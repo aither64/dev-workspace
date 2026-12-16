@@ -78,6 +78,7 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 		return op, nil
 	}
 	return &supervisor.TeamAuthority{
+		RoomIRC: snajpagentRoomAuthority(config, helper),
 		WatchIRC: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest, arm func(func() error)) error {
 			teams, err := teamruntime.NewStore(config.Scope.UserStateRoot, config.Scope.Workspace)
 			if err != nil {
@@ -253,7 +254,19 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 					return proof, nil
 				}
 			}
-			op, err := open(ctx, host, wire.Operation == supervisor.WorkerWireStart)
+			var op *SnajpagentTeamScope
+			var err error
+			if stage.IRCStartupPeer && stage.Action == supervisor.WorkerStart {
+				if host.Descriptor.Workspace != config.Scope.Workspace || host.Descriptor.AppStorePath != config.PackageRoot {
+					return proof, teamruntime.ErrSnajpagentTeamPolicy
+				}
+				scoped := config
+				scoped.Scope.Slug = host.Descriptor.Slug
+				op, err = openSnajpagentTeamScope(ctx, scoped, wire.Operation == supervisor.WorkerWireStart, false,
+					wire.Worker.AddID, nil, wire.Worker.Member)
+			} else {
+				op, err = open(ctx, host, wire.Operation == supervisor.WorkerWireStart)
+			}
 			if err != nil {
 				return proof, err
 			}
@@ -281,13 +294,30 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 				proof = supervisor.MemberLaunchAdmission{LeadRef: op.Custody.Worker,
 					Lead: supervisor.WorkerReceipt{RequestID: op.Custody.Worker.RequestID, State: supervisor.WorkerReady,
 						Owner: op.Custody.Owner, PreviousOwner: op.Custody.Spec.Worker.ManagedResume.Owner},
-					Instructions: member.Selection.Instructions, Check: op.Check, Release: func() { _ = op.Close(ctx) }}
+					Instructions: member.Selection.Instructions, ContextSHA256: member.HostContextSHA256, Check: op.Check, Release: func() { _ = op.Close(ctx) }}
 				return proof, op.Check(ctx)
 			}
 			if stage.Name != op.config.Scope.Slug+"/"+member.Selection.Address || wire.Worker.RequestID != member.AddID {
 				return proof, teamruntime.ErrSnajpagentTeamHeld
 			}
-			proof, err = teamruntime.VerifySnajpagentMemberStage(ctx, store, op.Custody, member, host, wire, stage)
+			if stage.IRCStartupPeer {
+				if op.partialPeerAdd {
+					return proof, teamruntime.ErrSnajpagentTeamHeld
+				}
+				receipt, _, receiptErr := readSnajpagentLifecycleReceipt(op.config.Scope)
+				if receiptErr != nil || receipt.ReceiptID != op.Custody.Spec.ReceiptID || receipt.Request.Team == nil {
+					return proof, teamruntime.ErrSnajpagentTeamHeld
+				}
+				selected, addID, found := receipt.Request.Team.member(member.Selection.Address)
+				packet, hash, contextErr := supervisor.TeamHostContext(member.Selection.Instructions, receipt.Request.Team.addresses())
+				if !found || selected != member.Selection || addID != member.AddID || contextErr != nil ||
+					packet != stage.HostContext || hash != stage.HostContextSHA256 {
+					return proof, teamruntime.ErrSnajpagentTeamHeld
+				}
+				proof, err = teamruntime.VerifySnajpagentPeerStage(ctx, store, op.Custody, member, host, wire, stage)
+			} else {
+				proof, err = teamruntime.VerifySnajpagentMemberStage(ctx, store, op.Custody, member, host, wire, stage)
+			}
 			proof.Check, proof.Release = op.Check, func() { _ = op.Close(ctx) }
 			return proof, errors.Join(err, op.Check(ctx))
 		},

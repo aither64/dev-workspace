@@ -80,7 +80,7 @@ func readWorkerAttempt(directory string, binding workerBinding, member string) (
 			!record.Request.ManagedResume.IsZero() && record.PreviousOwner != record.Request.ManagedResume.Owner) {
 		return workerAttempt{}, fmt.Errorf("%w: worker record does not match the retained predecessor", ErrWorkerHeld)
 	}
-	if record.Request.ManagedNewV1 != "" && binding.AuthDirectory == "" {
+	if record.Request.managed() && binding.AuthDirectory == "" {
 		return workerAttempt{}, fmt.Errorf("%w: managed New attempt lacks workspace auth custody", ErrWorkerHeld)
 	}
 	switch record.State {

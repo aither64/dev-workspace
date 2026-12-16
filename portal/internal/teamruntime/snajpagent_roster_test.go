@@ -11,6 +11,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
 func TestSnajpagentRosterFirstAddAndOutOfOrderReady(t *testing.T) {
@@ -125,5 +126,43 @@ func TestSnajpagentRosterFirstAddAndOutOfOrderReady(t *testing.T) {
 	foreign.Conversations[1], foreign.Conversations[2] = foreign.Conversations[2], foreign.Conversations[1]
 	if retained.VerifyBinding(original, foreign) == nil {
 		t.Fatal("ordered Add proof admitted a reordered suffix")
+	}
+}
+
+func TestSnajpagentPeerReadyUsesStartupAndExactAdd(t *testing.T) {
+	contextDigest := strings.Repeat("c", 64)
+	member := SnajpagentRosterMember{
+		Selection: MemberSpec{Role: "implementer", Address: "implementer0", Model: "model", Effort: "high",
+			Behavior: "implementer", Access: "workspace_write"},
+		AddID: "12345678-1234-4234-8234-123456789abc", Incarnation: strings.Repeat("a", 64),
+		AddedAt: time.Now().UTC(), PriorBindingRevision: 3, GrantDigest: strings.Repeat("d", 64),
+		CatalogDigest: strings.Repeat("e", 64), PackageRoot: "/nix/store/fixture", ExecutionAccess: "full_access",
+		HostContextSHA256: contextDigest, ConfigDigest: strings.Repeat("f", 64),
+		Ready: &SnajpagentRosterReady{RosterRevision: 2, BindingRevision: 5, SessionID: strings.Repeat("1", 32),
+			InstanceID: strings.Repeat("2", 32), Startup: &sessionview.StartupAnchor{
+				Sequence: 1, End: 235, SHA256: strings.Repeat("b", 64), ContextSHA256: contextDigest}},
+	}
+	roster := SnajpagentRoster{Schema: snajpagentRosterSchema, Backend: "snajpagent", BackendContract: 1,
+		Workspace: t.TempDir(), Slug: "2026-12-16-peer-start", RootCreationID: strings.Repeat("d", 64),
+		SessionIncarnation: strings.Repeat("b", 64), LeadIncarnation: strings.Repeat("9", 64),
+		Revision: 2, Members: []SnajpagentRosterMember{member}}
+	if err := roster.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	prior, ok := roster.BeforeLastPeerReady(member.Selection.Address, member.AddID)
+	if !ok || prior.Revision != 1 || prior.Members[0].Ready != nil {
+		t.Fatal("original Add could not rejoin its startup Ready")
+	}
+	if _, ok := roster.BeforeLastReady(member.Selection.Address, member.AddID); ok {
+		t.Fatal("legacy assignment could recover peer startup")
+	}
+	member.Ready.InputID = strings.Repeat("3", 32)
+	if roster.Validate() == nil {
+		t.Fatal("peer Ready accepted a synthetic input ID")
+	}
+	member.Ready.InputID = ""
+	member.Ready.Startup.ContextSHA256 = strings.Repeat("0", 64)
+	if roster.Validate() == nil {
+		t.Fatal("peer Ready accepted a substituted context")
 	}
 }

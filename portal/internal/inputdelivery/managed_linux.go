@@ -97,11 +97,13 @@ const managedDirectReadQuery = `SELECT
 CASE WHEN typeof(kind)='text' AND typeof(session_workspace)='text' AND typeof(session_slug)='text' AND
           typeof(session_incarnation)='text' AND typeof(member)='text'
      THEN substr(CAST(member AS BLOB),1,64+1) ELSE X'' END,
-CASE typeof(conversation) WHEN 'text' THEN substr(CAST(conversation AS BLOB),1,4096+1) ELSE X'' END,
-CASE typeof(external_id) WHEN 'text' THEN substr(CAST(external_id AS BLOB),1,36+1) ELSE X'' END,
-CASE typeof(native_session) WHEN 'text' THEN substr(CAST(native_session AS BLOB),1,32+1) ELSE X'' END,
-CASE typeof(native_instance) WHEN 'text' THEN substr(CAST(native_instance AS BLOB),1,32+1) ELSE X'' END,
-CASE typeof(native_id) WHEN 'text' THEN substr(CAST(native_id AS BLOB),1,32+1) ELSE X'' END,
+CASE WHEN typeof(conversation)!='text' THEN X'00' WHEN conversation='' THEN ''
+     ELSE substr(CAST(conversation AS BLOB),1,4096+1) END,
+CASE WHEN typeof(external_id)!='text' THEN X'00' WHEN external_id='' THEN ''
+     ELSE substr(CAST(external_id AS BLOB),1,36+1) END,
+CASE typeof(native_session) WHEN 'text' THEN substr(CAST(native_session AS BLOB),1,32+1) WHEN 'null' THEN NULL ELSE X'00' END,
+CASE typeof(native_instance) WHEN 'text' THEN substr(CAST(native_instance AS BLOB),1,32+1) WHEN 'null' THEN NULL ELSE X'00' END,
+CASE typeof(native_id) WHEN 'text' THEN substr(CAST(native_id AS BLOB),1,32+1) WHEN 'null' THEN NULL ELSE X'00' END,
 CASE WHEN typeof(body)='blob' THEN length(body) END,
 CASE WHEN typeof(body)='blob' AND length(body) BETWEEN 1 AND ? THEN body END
 FROM managed_attempts
@@ -113,7 +115,7 @@ ORDER BY kind,session_workspace,session_slug,session_incarnation,member,conversa
 
 const managedTeamExistsQuery = `SELECT EXISTS(
 SELECT 1 FROM managed_attempts
-WHERE kind IN (?1,CAST(?1 AS BLOB),?2,CAST(?2 AS BLOB),?6,CAST(?6 AS BLOB),?7,CAST(?7 AS BLOB))
+WHERE kind IN (?1,CAST(?1 AS BLOB),?2,CAST(?2 AS BLOB),?6,CAST(?6 AS BLOB),?7,CAST(?7 AS BLOB),?8,CAST(?8 AS BLOB))
   AND session_workspace IN (?3,CAST(?3 AS BLOB))
   AND session_slug IN (?4,CAST(?4 AS BLOB))
   AND session_incarnation IN (?5,CAST(?5 AS BLOB))
@@ -123,6 +125,7 @@ type ManagedKind string
 
 const (
 	ManagedAssignment    ManagedKind = "assignment"
+	ManagedPeerStartup   ManagedKind = "peer-startup"
 	ManagedReport        ManagedKind = "report"
 	ManagedDirect        ManagedKind = "direct"
 	ManagedCommunication ManagedKind = "communication"
@@ -540,7 +543,7 @@ func (s *ManagedStore) hasLifecycleAttempts(ctx context.Context, session agentba
 	var found bool
 	err := s.access(ctx, func(ctx context.Context) error {
 		return s.db.QueryRowContext(ctx, managedTeamExistsQuery, ManagedAssignment, ManagedReport,
-			session.Workspace, session.Slug, session.Incarnation, extra, ManagedIRC).Scan(&found)
+			session.Workspace, session.Slug, session.Incarnation, extra, ManagedIRC, ManagedPeerStartup).Scan(&found)
 	})
 	if err != nil {
 		return false, err
@@ -577,7 +580,7 @@ func (s *ManagedStore) ReadComposer(ctx context.Context, session agentbackend.Se
 // kind. A first-assignment reservation can exist before a native claim.
 func (s *ManagedStore) ReadTeamLifecycle(ctx context.Context, session agentbackend.SessionRef, kind ManagedKind, check func(ManagedAttempt) bool) error {
 	switch kind {
-	case ManagedAssignment, ManagedReport, ManagedIRC:
+	case ManagedAssignment, ManagedReport, ManagedIRC, ManagedPeerStartup:
 		return s.readLifecycleAttempts(ctx, session, kind, check)
 	default:
 		return ErrInvalid
@@ -613,7 +616,7 @@ func (s *ManagedStore) readLifecycleAttempts(ctx context.Context, session agentb
 			}
 			indexed := ManagedKey{Kind: kind, Session: session, Member: member, Conversation: conversation, ExternalID: external}
 			claim := ManagedClaim{SessionID: nativeSession.String, InstanceID: nativeInstance.String, RequestID: nativeID.String}
-			unclaimedAssignment := kind == ManagedAssignment && !nativeSession.Valid && !nativeInstance.Valid && !nativeID.Valid
+			unclaimedAssignment := (kind == ManagedAssignment || kind == ManagedPeerStartup) && !nativeSession.Valid && !nativeInstance.Valid && !nativeID.Valid
 			if indexed.validate(s.workspace) != nil || (!unclaimedAssignment && !claim.valid()) {
 				return closeRows(ErrInvalid)
 			}
@@ -905,7 +908,7 @@ func (k ManagedKey) validate(workspace string) error {
 		return ErrInvalid
 	}
 	switch k.Kind {
-	case ManagedAssignment:
+	case ManagedAssignment, ManagedPeerStartup:
 		if k.Member == "lead" || k.Conversation != "" || k.ExternalID != "" {
 			return ErrInvalid
 		}
@@ -950,7 +953,7 @@ func managedSessionValid(session agentbackend.SessionRef, workspace string) erro
 }
 
 func (i ManagedIntent) validate(key ManagedKey) error {
-	wireValid := managedWire(key.Kind, i.Wire)
+	wireValid := managedWire(key.Kind, i.Wire) || key.Kind == ManagedPeerStartup && i.Wire == ""
 	if key.Kind == ManagedComposer && i.ComposerAction == ComposerWithdraw {
 		wireValid = i.Wire == ""
 	}
@@ -961,7 +964,7 @@ func (i ManagedIntent) validate(key ManagedKey) error {
 		return ErrInvalid
 	}
 	switch key.Kind {
-	case ManagedAssignment:
+	case ManagedAssignment, ManagedPeerStartup:
 		if i.Caller != "lead" || i.Target != key.Member || i.TurnID != "" || i.ControllerGeneration != 0 ||
 			i.Frontier != (ManagedFrontier{}) || i.TextSHA256 != "" {
 			return ErrInvalid
@@ -1105,6 +1108,12 @@ func (r ManagedAttempt) Validate(workspace string) error {
 		if r.ReadyPublished && r.InputProof.State != ManagedProofAccepted {
 			return ErrInvalid
 		}
+	case ManagedPeerStartup:
+		if r.Claim != nil || r.InputIssued || r.InputProof.State != "" ||
+			r.WorkerProof.State != "" && (r.WorkerProof.State != ManagedProofReady || r.WorkerProof.RequestID != r.Intent.Operation) ||
+			r.ReadyPublished && r.WorkerProof.State != ManagedProofReady {
+			return ErrInvalid
+		}
 	case ManagedReport, ManagedDirect, ManagedCommunication, ManagedIRC, ManagedComposer:
 		if r.Claim == nil || r.WorkerIssued || !reflect.DeepEqual(r.WorkerProof, ManagedWorkerProof{}) || r.ReadyPublished {
 			return ErrInvalid
@@ -1120,7 +1129,7 @@ func (r ManagedAttempt) fresh() bool {
 	if r.Retired || r.WorkerIssued || r.WorkerProof.State != "" || r.InputIssued || r.InputProof.State != "" || r.ReadyPublished {
 		return false
 	}
-	if r.Key.Kind == ManagedAssignment {
+	if r.Key.Kind == ManagedAssignment || r.Key.Kind == ManagedPeerStartup {
 		return r.Claim == nil
 	}
 	return r.Claim != nil
@@ -1153,7 +1162,7 @@ func validManagedTransition(prior, next ManagedAttempt) bool {
 		return prior.Key.Kind == ManagedAssignment && prior.Claim == nil && next.Claim != nil && !prior.Retired &&
 			prior.WorkerProof.State == ManagedProofReady
 	case workerIssuedChanged:
-		return prior.Key.Kind == ManagedAssignment && !prior.WorkerIssued && next.WorkerIssued && !prior.Retired
+		return (prior.Key.Kind == ManagedAssignment || prior.Key.Kind == ManagedPeerStartup) && !prior.WorkerIssued && next.WorkerIssued && !prior.Retired
 	case workerProofChanged:
 		return prior.WorkerIssued && managedProofAdvance(prior.WorkerProof.State, next.WorkerProof.State, prior.WorkerProof, next.WorkerProof)
 	case inputIssuedChanged:
@@ -1162,8 +1171,9 @@ func validManagedTransition(prior, next ManagedAttempt) bool {
 	case inputProofChanged:
 		return prior.InputIssued && managedProofAdvance(prior.InputProof.State, next.InputProof.State, prior.InputProof, next.InputProof)
 	case readyChanged:
-		return prior.Key.Kind == ManagedAssignment && !prior.ReadyPublished && next.ReadyPublished && !prior.Retired &&
-			prior.InputProof.State == ManagedProofAccepted
+		return !prior.ReadyPublished && next.ReadyPublished && !prior.Retired &&
+			(prior.Key.Kind == ManagedAssignment && prior.InputProof.State == ManagedProofAccepted ||
+				prior.Key.Kind == ManagedPeerStartup && prior.WorkerProof.State == ManagedProofReady)
 	case retiredChanged:
 		return !prior.Retired && next.Retired
 	default:

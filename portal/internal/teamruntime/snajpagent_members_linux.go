@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
@@ -65,6 +66,7 @@ type SnajpagentReadyMember struct {
 	WorkerRef  supervisor.WorkerRequestRef
 	Worker     supervisor.WorkerReceipt
 	FirstInput sessionview.Receipt
+	Startup    *sessionview.StartupAnchor `json:",omitempty"`
 }
 
 func ReadSnajpagentReadyMember(ctx context.Context, store *inputdelivery.ManagedStore, ref agentbackend.SessionRef,
@@ -73,6 +75,9 @@ func ReadSnajpagentReadyMember(ctx context.Context, store *inputdelivery.Managed
 	var zero SnajpagentReadyMember
 	if store == nil {
 		return zero, ErrSnajpagentTeamUnavailable
+	}
+	if member.HostContextSHA256 != "" {
+		return readReadySnajpagentPeer(ctx, store, ref, member)
 	}
 	r, found, err := newSnajpagentManagedRecords(store, nil).Assignment(ctx, ref, member.Selection.Address)
 	if err != nil {
@@ -106,12 +111,18 @@ func CurrentSnajpagentReadyMember(ctx context.Context, store *inputdelivery.Mana
 		}
 		ref, refErr := supervisor.MemberStageRef(lead.Supervisor, worker)
 		prior := worker.ManagedResume
-		_, tool, toolErr := supervisor.MemberReportTool(member.Selection.Instructions)
+		policyOK := false
+		if original.Startup != nil {
+			policyOK = worker.IRCStartupPeer && worker.HostContextSHA256 == member.HostContextSHA256 &&
+				worker.HostToolSHA256 == "" && reflect.DeepEqual(current.Spec.Startup, original.Startup)
+		} else {
+			_, tool, toolErr := supervisor.MemberReportTool(member.Selection.Instructions)
+			policyOK = toolErr == nil && member.ToolPolicyDigest == tool && worker.HostToolSHA256 == tool
+		}
 		originalTransfer := prior.Predecessor.Worker == original.WorkerRef
-		if refErr != nil || toolErr != nil || ref != current.Worker || member.AddID != worker.AddID ||
+		if refErr != nil || !policyOK || ref != current.Worker || member.AddID != worker.AddID ||
 			member.Incarnation != worker.MemberIncarnation || member.ConfigDigest != worker.ConfigDigest ||
 			member.PackageRoot != lead.Spec.Descriptor.AppStorePath || member.ExecutionAccess != "full_access" ||
-			member.ToolPolicyDigest != tool || worker.HostToolSHA256 != tool ||
 			originalTransfer && (prior.ReadySHA256 != readySHA256 || prior.Owner != original.Worker.Owner) ||
 			prior.Predecessor.Worker.AddID != member.AddID || prior.Predecessor.Worker.MemberIncarnation != member.Incarnation ||
 			prior.Owner.SessionID != original.Worker.Owner.SessionID || current.Spec.FirstInput != original.FirstInput ||
@@ -248,7 +259,7 @@ func ReadSnajpagentLifecycleTeam(ctx context.Context, store *inputdelivery.Manag
 	if err := store.ReadTeamLifecycle(ctx, lead.Session, inputdelivery.ManagedAssignment, func(row inputdelivery.ManagedAttempt) bool {
 		address := row.Key.Member
 		saved, exists := members[address]
-		if !exists || seen[address] {
+		if !exists || seen[address] || saved.Member.HostContextSHA256 != "" {
 			return false
 		}
 		assignment, err := snajpagentAssignmentFromManaged(row)
@@ -279,9 +290,42 @@ func ReadSnajpagentLifecycleTeam(ctx context.Context, store *inputdelivery.Manag
 		}
 		seen[address] = true
 		return true
+	}); err != nil {
+		return errors.Join(err, ErrSnajpagentTeamHeld)
+	}
+	if err := store.ReadTeamLifecycle(ctx, lead.Session, inputdelivery.ManagedPeerStartup, func(row inputdelivery.ManagedAttempt) bool {
+		address := row.Key.Member
+		saved, exists := members[address]
+		if !exists || seen[address] || saved.Member.HostContextSHA256 == "" || saved.Member.Ready == nil ||
+			saved.Member.Ready.Startup == nil || !row.ReadyPublished {
+			return false
+		}
+		intent, proof, err := ReadSnajpagentPeerStartup(row, saved.Member)
+		original := saved.Original
+		if original.WorkerRef == (supervisor.WorkerRequestRef{}) {
+			original = saved.Ready
+		}
+		issuer, issued := from(leadProof, lead, intent.Lead)
+		if len(leadProof.Intervals) != 0 {
+			issued = issued && issuer.Supervisor.WorkerHost() == intent.Host
+		}
+		if err != nil || !issued || original.Startup == nil || proof.Anchor != *original.Startup ||
+			proof.Anchor != *saved.Member.Ready.Startup || proof.Anchor.Sequence > saved.Cut ||
+			intent.Worker != original.WorkerRef || proof.Worker != original.Worker {
+			return false
+		}
+		if len(saved.Continuity.Intervals) != 0 {
+			memberIssuer, ok := saved.Continuity.Issuer(original.Worker.Owner)
+			if !ok || memberIssuer.Supervisor != issuer.Supervisor || !memberIssuer.Contains(proof.Anchor.Sequence, saved.Cut) {
+				return false
+			}
+		}
+		seen[address] = true
+		return true
 	}); err != nil || len(seen) != len(members) {
 		return errors.Join(err, ErrSnajpagentTeamHeld)
 	}
+
 	return store.ReadTeamLifecycle(ctx, lead.Session, inputdelivery.ManagedReport, func(row inputdelivery.ManagedAttempt) bool {
 		saved, exists := members[row.Key.Member]
 		if !exists || saved.Member.Ready == nil {

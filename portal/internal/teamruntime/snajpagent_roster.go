@@ -13,6 +13,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
 )
 
@@ -35,6 +36,7 @@ type SnajpagentRoster struct {
 	Revision           uint64                   `json:"revision"`
 	Members            []SnajpagentRosterMember `json:"members"`
 	IRC                *SnajpagentIRCGrant      `json:"irc,omitempty"`
+	RoomIRC            *SnajpagentIRCRoom       `json:"roomIrc,omitempty"`
 }
 
 func NewSnajpagentRoster(original session.BackendBinding) SnajpagentRoster {
@@ -64,12 +66,22 @@ func (r SnajpagentRoster) BeforeLastAdd(addID string) (*SnajpagentRoster, bool) 
 // BeforeLastReady recovers the exact member/assignment that owns a partial
 // publication. Its caller still verifies the committed delivery record.
 func (r SnajpagentRoster) BeforeLastReady(address, messageID string) (*SnajpagentRoster, bool) {
+	return r.beforeLastReady(address, messageID, false)
+}
+
+// BeforeLastPeerReady admits only the exact Add that owns a partial startup Ready.
+func (r SnajpagentRoster) BeforeLastPeerReady(address, addID string) (*SnajpagentRoster, bool) {
+	return r.beforeLastReady(address, addID, true)
+}
+
+func (r SnajpagentRoster) beforeLastReady(address, id string, peer bool) (*SnajpagentRoster, bool) {
 	if r.Validate() != nil {
 		return nil, false
 	}
 	for i, member := range r.Members {
 		if member.Selection.Address == address && member.Ready != nil &&
-			member.Ready.MessageID == messageID && member.Ready.RosterRevision == r.Revision {
+			(!peer && member.Ready.Startup == nil && member.Ready.MessageID == id ||
+				peer && member.Ready.Startup != nil && member.AddID == id) && member.Ready.RosterRevision == r.Revision {
 			r.Members = append([]SnajpagentRosterMember(nil), r.Members...)
 			r.Members[i].Ready = nil
 			r.Revision--
@@ -91,18 +103,20 @@ type SnajpagentRosterMember struct {
 	CatalogDigest        string                 `json:"catalogDigest"`
 	PackageRoot          string                 `json:"packageRoot"`
 	ExecutionAccess      string                 `json:"executionAccess"`
-	ToolPolicyDigest     string                 `json:"toolPolicyDigest"`
+	ToolPolicyDigest     string                 `json:"toolPolicyDigest,omitempty"`
+	HostContextSHA256    string                 `json:"hostContextSha256,omitempty"`
 	ConfigDigest         string                 `json:"configDigest"`
 	Ready                *SnajpagentRosterReady `json:"ready,omitempty"`
 }
 
 type SnajpagentRosterReady struct {
-	RosterRevision  uint64 `json:"rosterRevision"`
-	BindingRevision uint64 `json:"bindingRevision"`
-	MessageID       string `json:"messageId"`
-	InputID         string `json:"inputId"`
-	SessionID       string `json:"sessionId"`
-	InstanceID      string `json:"instanceId"`
+	RosterRevision  uint64                     `json:"rosterRevision"`
+	BindingRevision uint64                     `json:"bindingRevision"`
+	MessageID       string                     `json:"messageId,omitempty"`
+	InputID         string                     `json:"inputId,omitempty"`
+	Startup         *sessionview.StartupAnchor `json:"startup,omitempty"`
+	SessionID       string                     `json:"sessionId"`
+	InstanceID      string                     `json:"instanceId"`
 }
 
 func (r SnajpagentRoster) Scope() agentbackend.SessionRef {
@@ -129,7 +143,7 @@ func (r SnajpagentRoster) Validate() error {
 			incarnations[m.Incarnation] || m.AddedAt.IsZero() || role.Model == "" || role.Effort == "" ||
 			validateMemberPolicy(role.Role, role.Behavior, role.Purpose, role.Instructions, role.Access) != nil ||
 			!digestPattern.MatchString(m.GrantDigest) || !digestPattern.MatchString(m.CatalogDigest) ||
-			!digestPattern.MatchString(m.ToolPolicyDigest) || !digestPattern.MatchString(m.ConfigDigest) ||
+			!m.validLaunchPolicy() || !digestPattern.MatchString(m.ConfigDigest) ||
 			!filepath.IsAbs(m.PackageRoot) || filepath.Clean(m.PackageRoot) != m.PackageRoot ||
 			(m.ExecutionAccess != "read_only" && m.ExecutionAccess != "workspace_write" && m.ExecutionAccess != "full_access") ||
 			m.PriorRosterRevision >= r.Revision || m.PriorBindingRevision != m.PriorRosterRevision+3 {
@@ -144,7 +158,7 @@ func (r SnajpagentRoster) Validate() error {
 		if ready := m.Ready; ready != nil {
 			n := ready.RosterRevision
 			if n <= add || n > r.Revision || revisions[n] || ready.BindingRevision != n+3 ||
-				!messageIDPattern.MatchString(ready.MessageID) || !snajpagentNativeID.MatchString(ready.InputID) ||
+				!m.validReadyOrigin() ||
 				!snajpagentNativeID.MatchString(ready.SessionID) || !snajpagentNativeID.MatchString(ready.InstanceID) ||
 				nativeSessions[ready.SessionID] || nativeInstances[ready.InstanceID] {
 				return errSnajpagentRosterConflict
@@ -162,7 +176,26 @@ func (r SnajpagentRoster) Validate() error {
 	if r.IRC != nil && !r.IRC.valid(r) {
 		return errSnajpagentRosterConflict
 	}
+	if r.RoomIRC != nil && (r.IRC != nil || !r.RoomIRC.valid(r)) {
+		return errSnajpagentRosterConflict
+	}
 	return nil
+}
+
+func (m SnajpagentRosterMember) validLaunchPolicy() bool {
+	if m.HostContextSHA256 != "" {
+		return m.ToolPolicyDigest == "" && digestPattern.MatchString(m.HostContextSHA256)
+	}
+	return digestPattern.MatchString(m.ToolPolicyDigest)
+}
+
+func (m SnajpagentRosterMember) validReadyOrigin() bool {
+	r := m.Ready
+	if m.HostContextSHA256 != "" {
+		return r.MessageID == "" && r.InputID == "" && r.Startup != nil &&
+			r.Startup.Valid() && r.Startup.ContextSHA256 == m.HostContextSHA256
+	}
+	return r.Startup == nil && messageIDPattern.MatchString(r.MessageID) && snajpagentNativeID.MatchString(r.InputID)
 }
 
 // VerifyBinding joins the full binding to the original r3 lead and ordered
@@ -338,7 +371,7 @@ func snajpagentRosterChange(previous *SnajpagentRoster, next SnajpagentRoster) (
 	switch len(next.Members) - len(previous.Members) {
 	case 1:
 		added := next.Members[len(previous.Members)]
-		if (previous.IRC == nil || previous.IRC.State == "revoked") &&
+		if previous.RoomIRC == nil && (previous.IRC == nil || previous.IRC.State == "revoked") &&
 			reflect.DeepEqual(next.Members[:len(previous.Members)], previous.Members) &&
 			added.Ready == nil && added.PriorRosterRevision == previous.Revision {
 			return added, nil

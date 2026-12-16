@@ -219,6 +219,9 @@ func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summa
 }
 
 func (s *Server) addSnajpagentTeamMember(ctx context.Context, op *SnajpagentTeamScope, request teamRequestBody) error {
+	if op.Custody.Spec.Worker.HostContextSHA256 != "" {
+		return teamruntime.ErrSnajpagentTeamPolicy
+	}
 	if request.Preset != "" || request.Address != "" || request.To != "" || request.Message != "" ||
 		(request.From != "" && request.From != "lead") || request.settingsNull || len(request.MessageID) != 36 ||
 		!queueClientMessageIDPattern.MatchString(request.MessageID) || request.modelProvided != request.effortProvided {

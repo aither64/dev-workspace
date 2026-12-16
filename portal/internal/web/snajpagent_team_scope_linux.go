@@ -77,12 +77,19 @@ type SnajpagentTeamScope struct {
 	admit              SnajpagentReceiptAdmit
 	write              bool
 	partialReady       *teamruntime.SnajpagentRoster
+	partialPeerAdd     bool
 }
 
 // OpenSnajpagentTeamScope opens an independently qualified Team operation.
 // The only exception to the full roster/binding join is retry of the same
 // roster-first Add. No delivery or reader calls this with an Add ID.
 func OpenSnajpagentTeamScope(ctx context.Context, config SnajpagentTeamConfig, write, exclusive bool, addID string, assignment *teamruntime.SnajpagentTeamAssignment) (_ *SnajpagentTeamScope, resultErr error) {
+	return openSnajpagentTeamScope(ctx, config, write, exclusive, addID, assignment, "")
+}
+
+func openSnajpagentTeamScope(ctx context.Context, config SnajpagentTeamConfig, write, exclusive bool, addID string,
+	assignment *teamruntime.SnajpagentTeamAssignment, startupAddress string,
+) (_ *SnajpagentTeamScope, resultErr error) {
 	scope := config.Scope
 	if !scope.valid() || config.Check == nil || !config.Catalog.FullExecutionAccess() ||
 		config.PackageRoot == "" || config.HostStateRoot == "" || config.AuthorityDir == "" {
@@ -111,7 +118,7 @@ func OpenSnajpagentTeamScope(ctx context.Context, config SnajpagentTeamConfig, w
 		return nil, err
 	}
 	defer lock.Close()
-	operation, err := openSnajpagentTeamScopeLocked(ctx, config, transition, lock, write, exclusive, addID, assignment)
+	operation, err := openSnajpagentTeamScopeLocked(ctx, config, transition, lock, write, exclusive, addID, assignment, startupAddress)
 	if err == nil {
 		operation.borrowedTransition = false
 		keep = true
@@ -125,11 +132,11 @@ func OpenSnajpagentTeamScope(ctx context.Context, config SnajpagentTeamConfig, w
 func OpenSnajpagentTeamScopeBorrowed(ctx context.Context, config SnajpagentTeamConfig, transition *os.File,
 	runtime *session.RuntimeLock,
 ) (*SnajpagentTeamScope, error) {
-	return openSnajpagentTeamScopeLocked(ctx, config, transition, runtime, false, false, "", nil)
+	return openSnajpagentTeamScopeLocked(ctx, config, transition, runtime, false, false, "", nil, "")
 }
 
 func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamConfig, transition *os.File,
-	lock *session.RuntimeLock, write, exclusive bool, addID string, assignment *teamruntime.SnajpagentTeamAssignment,
+	lock *session.RuntimeLock, write, exclusive bool, addID string, assignment *teamruntime.SnajpagentTeamAssignment, startupAddress string,
 ) (_ *SnajpagentTeamScope, resultErr error) {
 	scope := config.Scope
 	if !scope.valid() || config.Check == nil || !config.Catalog.FullExecutionAccess() ||
@@ -201,9 +208,17 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 		if roster.VerifyBinding(original, current) == nil {
 			return nil
 		}
-		if exclusive && write && addID != "" {
+		if (exclusive && write || startupAddress != "") && addID != "" {
 			if prior, ok := roster.BeforeLastAdd(addID); ok &&
 				(prior == nil && current.Revision == original.Revision || prior != nil && prior.VerifyBinding(original, current) == nil) {
+				operation.partialPeerAdd = startupAddress != ""
+				return nil
+			}
+		}
+		if startupAddress != "" {
+			if prior, ok := roster.BeforeLastPeerReady(startupAddress, addID); ok &&
+				prior.VerifyBinding(original, current) == nil {
+				operation.partialReady = prior
 				return nil
 			}
 		}

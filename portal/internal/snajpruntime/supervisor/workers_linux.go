@@ -124,6 +124,9 @@ type WorkerRequest struct {
 	Fork                  ownerlaunch.ForkSeed    `json:"fork,omitzero"`
 	ManagedResume         ManagedResumeProjection `json:"managed_resume,omitzero"`
 	HostToolSHA256        string                  `json:"host_tool_sha256,omitempty"`
+	HostContext           string                  `json:"host_context,omitempty"`
+	HostContextSHA256     string                  `json:"host_context_sha256,omitempty"`
+	IRCStartupPeer        bool                    `json:"irc_startup_peer,omitempty"`
 	IRCControl            bool                    `json:"irc_control,omitempty"`
 }
 
@@ -161,7 +164,7 @@ func inspectWorkerAttempt(scope WorkerScope, member string) (workerAttempt, erro
 // A legacy retry can return or reconcile the original request. Managed
 // recovery uses wire Inspect. Neither path launches a second worker.
 func LaunchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest) (WorkerReceipt, error) {
-	if request.HostToolSHA256 != "" || request.IRCControl {
+	if request.HostToolSHA256 != "" || request.HostContextSHA256 != "" || request.IRCControl {
 		return WorkerReceipt{}, ErrIdentity
 	}
 	return launchWorker(ctx, scope, request, ownerlaunch.Launch, ownerlaunch.VerifyDetached)
@@ -238,7 +241,7 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		if existing.Request != request {
 			return existing.receipt(), ErrWorkerConflict
 		}
-		if existing.Request.ManagedNewV1 != "" {
+		if existing.Request.managed() {
 			return existing.receipt(), ErrWorkerHeld
 		}
 		return replayWorker(ctx, directory, dotdir, &existing, verify)
@@ -247,7 +250,7 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		return WorkerReceipt{}, ErrWorkerConflict
 	}
 	if err == nil && !managedResume {
-		if existing.Request.ManagedNewV1 != "" || request.ManagedNewV1 != "" {
+		if existing.Request.managed() || request.managed() {
 			return existing.receipt(), ErrWorkerHeld
 		}
 		if existing.State != WorkerReady {
@@ -303,8 +306,9 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		Dotdir: dotdir, ConfigPath: frozen, AuthDirectory: binding.AuthDirectory,
 		Environment: scope.Environment, Name: request.Name, SessionID: request.SessionID,
 	}
-	if request.ManagedNewV1 != "" {
+	if request.managed() {
 		native.ManagedNewV1 = request.ManagedNewV1
+		native.IRCStartupPeer = request.IRCStartupPeer
 		native.ConfigDigest = request.ConfigDigest
 		native.Cgroup = binding.ControlGroup
 		native.ResumeCut = request.ManagedResume.Cut
@@ -351,7 +355,9 @@ func validateManagedResumePredecessor(request WorkerRequest, record workerAttemp
 	ref, err := stageRef(projection.Predecessor.Host, record.Request)
 	if err != nil || ref != projection.Predecessor.Worker || record.State != WorkerReady ||
 		record.Owner != projection.Owner || record.Request.Member != request.Member ||
-		record.Request.ManagedNewV1 == "" || record.Request.ManagedNewV1 != request.ManagedNewV1 ||
+		!record.Request.managed() || record.Request.ManagedNewV1 != request.ManagedNewV1 ||
+		record.Request.IRCStartupPeer != request.IRCStartupPeer || record.Request.HostContext != request.HostContext ||
+		record.Request.HostContextSHA256 != request.HostContextSHA256 ||
 		record.Request.ConfigDigest != request.ConfigDigest || record.Request.WorkingDirectory != request.WorkingDirectory ||
 		record.Request.AddID != request.AddID || record.Request.MemberIncarnation != request.MemberIncarnation ||
 		record.Request.HostToolSHA256 != request.HostToolSHA256 ||
@@ -402,10 +408,10 @@ func finishWorkerWithSync(directory string, record *workerAttempt, state WorkerS
 
 func (s WorkerScope) permitsLaunchMode(request WorkerRequest) bool {
 	if !s.managedSessionV1 && (request.GoalPolicyV1 || request.AllowPrimarySelection || !request.Fork.IsZero() ||
-		request.AddID != "" || request.IRCControl || request.HostToolSHA256 != "" || !request.ManagedResume.IsZero()) {
+		request.AddID != "" || request.IRCControl || request.HostToolSHA256 != "" || request.HostContextSHA256 != "" || !request.ManagedResume.IsZero()) {
 		return false
 	}
-	if request.ManagedNewV1 != "" {
+	if request.managed() {
 		return s.managedNew && s.AuthDirectory != "" &&
 			s.Executable == filepath.Join(s.Host.Descriptor.AppStorePath, "bin", "snajpagent") &&
 			s.Host.ControlGroup != "/" && validPath(s.Host.ControlGroup)
@@ -470,6 +476,8 @@ func privateDirectory(path string) error {
 	return nil
 }
 
+func (r WorkerRequest) managed() bool { return r.ManagedNewV1 != "" || r.IRCStartupPeer }
+
 func (r WorkerRequest) validate(workspace string) error {
 	relative, pathErr := filepath.Rel(workspace, r.WorkingDirectory)
 	if !idPattern.MatchString(r.ID) || !memberName.MatchString(r.Member) || !digestPattern.MatchString(r.ConfigDigest) ||
@@ -478,8 +486,8 @@ func (r WorkerRequest) validate(workspace string) error {
 	}
 	managedResume := !r.ManagedResume.IsZero()
 	managedFork := !r.Fork.IsZero()
-	if r.ManagedNewV1 != "" {
-		if !digestPattern.MatchString(r.ManagedNewV1) ||
+	if r.managed() {
+		if (!r.IRCStartupPeer && !digestPattern.MatchString(r.ManagedNewV1)) ||
 			(managedResume && r.Action != WorkerResume || !managedResume && r.Action != WorkerStart) {
 			return ErrIdentity
 		}
@@ -500,8 +508,15 @@ func (r WorkerRequest) validate(workspace string) error {
 	if r.GoalPolicyV1 && (r.Member != "lead" || r.ManagedNewV1 == "") {
 		return ErrIdentity
 	}
+	if (r.HostContext != "" || r.HostContextSHA256 != "") && (!r.managed() || !r.IRCControl || managedFork ||
+		r.AllowPrimarySelection || r.HostToolSHA256 != "" || !validTeamHostContext(r.HostContext, r.HostContextSHA256)) ||
+		r.IRCStartupPeer && (r.Member == "lead" || r.ManagedNewV1 != "" || r.HostContextSHA256 == "") ||
+		(r.Member != "lead" && !r.IRCStartupPeer && r.HostContextSHA256 != "") ||
+		(managedResume && r.IRCStartupPeer != ownerlaunch.IsPeerResumeCut(r.ManagedResume.Cut)) {
+		return ErrIdentity
+	}
 	if r.HostToolSHA256 != "" && (r.Member == "lead" || !digestPattern.MatchString(r.HostToolSHA256)) ||
-		((r.HostToolSHA256 != "" || r.IRCControl) && (r.ManagedNewV1 == "" || managedFork)) {
+		((r.HostToolSHA256 != "" || r.IRCControl) && (!r.managed() || managedFork)) {
 		return ErrIdentity
 	}
 	if r.Member == "lead" {
@@ -509,7 +524,7 @@ func (r WorkerRequest) validate(workspace string) error {
 			return ErrIdentity
 		}
 	} else if r.Action != WorkerStart && !managedResume || managedFork || r.AllowPrimarySelection ||
-		managedResume && r.HostToolSHA256 == "" ||
+		managedResume && r.HostToolSHA256 == "" && !r.IRCStartupPeer ||
 		!reservedMember(r.Member, r.AddID, r.MemberIncarnation) {
 		return ErrIdentity
 	}

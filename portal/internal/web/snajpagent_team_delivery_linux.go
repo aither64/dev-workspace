@@ -80,7 +80,7 @@ func (op *SnajpagentTeamScope) leadCaller() teamruntime.SnajpagentTeamCaller {
 }
 
 func (s *Server) assignSnajpagentTeamMember(ctx context.Context, op *SnajpagentTeamScope, request teamRequestBody) error {
-	if request.Address != "" || request.Role != "" || request.Preset != "" || request.modelProvided || request.effortProvided ||
+	if op.Custody.Spec.Worker.HostContextSHA256 != "" || request.Address != "" || request.Role != "" || request.Preset != "" || request.modelProvided || request.effortProvided ||
 		(request.From != "" && request.From != "lead") {
 		return teamruntime.ErrSnajpagentTeamPolicy
 	}
@@ -183,6 +183,10 @@ func (s *Server) stageSnajpagentMemberConfig(ctx context.Context, directory stri
 	if err != nil {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
+	return stageSnajpagentTeamWorkerConfig(directory, ini)
+}
+
+func stageSnajpagentTeamWorkerConfig(directory string, ini []byte) error {
 	for _, path := range []string{directory, filepath.Join(directory, "dotdir"), filepath.Join(directory, "requests")} {
 		if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 			return err

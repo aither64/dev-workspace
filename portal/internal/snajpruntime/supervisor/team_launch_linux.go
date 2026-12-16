@@ -21,6 +21,7 @@ type TeamAuthority struct {
 	Report   MemberReport
 	IRC      func(context.Context, Observation, WorkerRequest) error
 	GrantIRC IRCGrant
+	RoomIRC  IRCRoomAuthority
 	// WatchIRC follows only this supervisor's active cohort and returns on
 	// loss or uncertainty in its frozen external authority.
 	WatchIRC func(context.Context, Observation, IRCWireRequest, func(func() error)) error
@@ -30,11 +31,12 @@ type TeamAuthority struct {
 }
 
 type MemberLaunchAdmission struct {
-	LeadRef      WorkerRequestRef
-	Lead         WorkerReceipt
-	Instructions string
-	Check        func(context.Context) error
-	Release      func()
+	LeadRef       WorkerRequestRef
+	Lead          WorkerReceipt
+	Instructions  string
+	ContextSHA256 string
+	Check         func(context.Context) error
+	Release       func()
 }
 
 func (s *workerServer) bindTeam(ctx context.Context, team TeamAuthority) {
@@ -48,7 +50,7 @@ func (s *workerServer) checkMember(ctx context.Context, wire WorkerWireRequest, 
 	if s.team == nil {
 		return MemberLaunchAdmission{}, errors.Join(s.admitMember(ctx, s.scope.Host, wire, request), ctx.Err())
 	}
-	if request.HostToolSHA256 == "" || request.ManagedNewV1 == "" {
+	if !request.managed() || request.HostToolSHA256 == "" && !request.IRCStartupPeer {
 		return MemberLaunchAdmission{}, ErrIdentity
 	}
 	proof, err := s.team.Member(ctx, s.scope.Host, wire, request)
@@ -66,9 +68,15 @@ func (s *workerServer) checkMember(ctx context.Context, wire WorkerWireRequest, 
 		proof.Check == nil || proof.Release == nil {
 		return MemberLaunchAdmission{}, ErrIdentity
 	}
-	_, digest, err := MemberReportTool(proof.Instructions)
-	if err != nil || digest != request.HostToolSHA256 {
-		return MemberLaunchAdmission{}, ErrIdentity
+	if request.IRCStartupPeer {
+		if proof.ContextSHA256 != request.HostContextSHA256 {
+			return MemberLaunchAdmission{}, ErrIdentity
+		}
+	} else {
+		_, digest, err := MemberReportTool(proof.Instructions)
+		if err != nil || digest != request.HostToolSHA256 {
+			return MemberLaunchAdmission{}, ErrIdentity
+		}
 	}
 	if err := proof.Check(ctx); err != nil {
 		return MemberLaunchAdmission{}, err
@@ -78,11 +86,14 @@ func (s *workerServer) checkMember(ctx context.Context, wire WorkerWireRequest, 
 }
 
 type startedWriterChannels struct {
-	report *net.UnixConn
-	irc    *net.UnixConn
+	context *net.UnixConn
+	report  *net.UnixConn
+	irc     *net.UnixConn
 }
 
-func (channels *startedWriterChannels) close() { closeWriterChannels(channels.report, channels.irc) }
+func (channels *startedWriterChannels) close() {
+	closeWriterChannels(channels.context, channels.report, channels.irc)
+}
 
 func (channels startedWriterChannels) prove(request WorkerRequest) bool {
 	return (request.HostToolSHA256 == "" || writerChannelOpen(channels.report)) && (!request.IRCControl || writerChannelOpen(channels.irc))
@@ -111,16 +122,18 @@ func (s *workerServer) launchRequest(ctx context.Context, request WorkerRequest,
 		receipt, err := s.launch(ctx, s.scope, request)
 		return receipt, channels, err
 	}
-	if s.team == nil || request.IRCControl && s.team.IRC == nil {
+	if s.team == nil ||
+		request.HostContextSHA256 != "" && s.team.RoomIRC.Admit == nil ||
+		request.IRCControl && request.HostContextSHA256 == "" && s.team.IRC == nil {
 		return WorkerReceipt{}, channels, ErrIdentity
 	}
-	if request.IRCControl {
+	if request.IRCControl && request.HostContextSHA256 == "" {
 		if err := s.team.IRC(ctx, s.scope.Host, request); err != nil {
 			return WorkerReceipt{}, channels, err
 		}
 	}
 	receipt, err := launchWorker(ctx, s.scope, request, func(ctx context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
-		if request.IRCControl && request.Action == WorkerResume {
+		if request.IRCControl && request.Action == WorkerResume && request.HostContextSHA256 == "" {
 			if err := s.team.IRC(ctx, s.scope.Host, request); err != nil {
 				return ownerlaunch.Owner{}, err
 			}
@@ -132,6 +145,17 @@ func (s *workerServer) launchRequest(ctx context.Context, request WorkerRequest,
 				return ownerlaunch.Owner{}, createErr
 			}
 			native.HostToolSHA256 = request.HostToolSHA256
+		}
+		if request.HostContextSHA256 != "" {
+			channels.context, native.HostTool, createErr = newWriterChannel()
+			if createErr != nil {
+				return ownerlaunch.Owner{}, createErr
+			}
+			native.HostContextSHA256 = request.HostContextSHA256
+			if createErr = writeWriterPacket(ctx, channels.context, []byte(request.HostContext)); createErr != nil {
+				native.HostTool.Close()
+				return ownerlaunch.Owner{}, createErr
+			}
 		}
 		if request.IRCControl {
 			channels.irc, native.IRCControl, createErr = newWriterChannel()
@@ -178,7 +202,11 @@ func (s *workerServer) retainWriterChannels(ctx context.Context, witness workerO
 		return check(ctx)
 	}
 	if channels.irc != nil {
-		writer, err := registerIRCWriter(ctx, channels.irc, receipt.Owner, recheck)
+		version := byte(1)
+		if request.HostContextSHA256 != "" {
+			version = 2
+		}
+		writer, err := registerIRCWriterVersion(ctx, channels.irc, receipt.Owner, recheck, version)
 		if err != nil {
 			if require {
 				return witness, ErrWorkerHeld

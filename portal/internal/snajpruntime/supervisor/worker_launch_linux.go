@@ -54,7 +54,7 @@ func ReadWorkerLaunch(instanceDirectory string, host Observation, ref WorkerRequ
 	}
 	expectedRef, refErr := stageRef(host, record.Request)
 	if err != nil || refErr != nil || record.State != WorkerReady || record.Owner != owner || expectedRef != ref ||
-		record.Request.ManagedNewV1 == "" {
+		!record.Request.managed() {
 		return WorkerLaunchProjection{}, ErrIdentity
 	}
 	configPath := configSnapshot(directory, record.Request.ID)
@@ -69,7 +69,8 @@ func ReadWorkerLaunch(instanceDirectory string, host Observation, ref WorkerRequ
 		ManagedNewV1: record.Request.ManagedNewV1, ConfigDigest: record.Request.ConfigDigest,
 		Cgroup: host.ControlGroup, ResumeCut: record.Request.ManagedResume.Cut,
 		AllowPrimarySelection: record.Request.AllowPrimarySelection, Fork: record.Request.Fork,
-		GoalPolicyV1: record.Request.GoalPolicyV1,
+		GoalPolicyV1:      record.Request.GoalPolicyV1,
+		HostContextSHA256: record.Request.HostContextSHA256, IRCStartupPeer: record.Request.IRCStartupPeer,
 	}
 	return WorkerLaunchProjection{Request: record.Request, Native: native, Owner: record.Owner,
 		Predecessor:       ManagedResumePredecessor{Host: host, Worker: ref, EnvironmentDigest: record.Binding.EnvironmentDigest},

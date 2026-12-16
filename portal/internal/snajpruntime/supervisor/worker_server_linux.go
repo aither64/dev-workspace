@@ -28,6 +28,7 @@ type workerServer struct {
 	teamContext    context.Context
 	ircWriters     map[string]*ircWriter // writer mutation slot
 	ircPair        *ircPair
+	ircRoom        *ircRoom
 	ircReleased    ircReleaseWitness
 	ircActivation  string
 }
@@ -131,7 +132,7 @@ launch:
 		if memberResume && !reply.validForPrevious(request.ManagedResume.Owner) {
 			return WorkerWireReply{Request: wire, Outcome: WorkerHeld}
 		}
-		requireChannels := request.Action == WorkerResume && (memberResume || request.IRCControl)
+		requireChannels := request.HostContextSHA256 != "" || request.Action == WorkerResume && (memberResume || request.IRCControl)
 		witness, err = s.retainWriterChannels(ctx, witness, request, &started, requireChannels)
 		if err != nil {
 			return WorkerWireReply{Request: wire, Outcome: WorkerHeld}
@@ -169,7 +170,7 @@ func (s *workerServer) inspect(ctx context.Context, wire WorkerWireRequest, requ
 	if wire.Version == WorkerWireVersion && request.ManagedNewV1 != "" && receipt != nil && receipt.State == WorkerReady {
 		witness := s.managedReady.Load()
 		if witness == nil || witness.ref != wire.Worker || witness.receipt != *receipt ||
-			request.Action == WorkerResume && !witness.channels.prove(request) {
+			(request.HostContextSHA256 != "" || request.Action == WorkerResume) && !witness.channels.prove(request) {
 			return nil, WorkerHeld
 		}
 	}
@@ -179,7 +180,7 @@ func (s *workerServer) inspect(ctx context.Context, wire WorkerWireRequest, requ
 		if !ok || witness.ref != wire.Worker || witness.receipt != *receipt {
 			return nil, WorkerHeld
 		}
-		if receipt.State == WorkerReady && request.Action == WorkerResume && !witness.channels.prove(request) {
+		if receipt.State == WorkerReady && (request.HostContextSHA256 != "" || request.Action == WorkerResume) && !witness.channels.prove(request) {
 			return nil, WorkerHeld
 		}
 	}

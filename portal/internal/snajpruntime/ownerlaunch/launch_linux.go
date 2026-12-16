@@ -69,9 +69,11 @@ type Request struct {
 	Fork ForkSeed
 	// Launch consumes these fresh-writer endpoints on every result. They
 	// are never represented in a retained owner receipt.
-	HostTool       *os.File
-	HostToolSHA256 string
-	IRCControl     *os.File
+	HostTool          *os.File
+	HostToolSHA256    string
+	HostContextSHA256 string
+	IRCStartupPeer    bool
+	IRCControl        *os.File
 }
 
 // ForkWatermark is the closed source journal frontier inherited by a child.
@@ -204,7 +206,7 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 	var report net.Conn
 	var child *os.File
 	var forkFile *os.File
-	if req.ManagedNewV1 != "" {
+	if req.managed() {
 		group, err := workerCgroup(int32(os.Getpid()))
 		if err != nil {
 			return result, err
@@ -393,16 +395,20 @@ func ownerStarting(err error) bool {
 		errors.Is(err, unix.EAGAIN)
 }
 
+func (r Request) managed() bool { return r.ManagedNewV1 != "" || r.IRCStartupPeer }
+
 func (r Request) validate() error {
-	if (r.HostTool == nil) != (r.HostToolSHA256 == "") ||
-		(r.HostTool != nil && (!lowerHex(r.HostToolSHA256, 64) || r.AllowPrimarySelection)) ||
+	if (r.HostTool == nil) != (r.HostToolSHA256 == "" && r.HostContextSHA256 == "") ||
+		(r.HostToolSHA256 != "" && (!lowerHex(r.HostToolSHA256, 64) || r.AllowPrimarySelection)) ||
+		(r.HostContextSHA256 != "" && (!lowerHex(r.HostContextSHA256, 64) || r.HostToolSHA256 != "" || r.IRCControl == nil || r.AllowPrimarySelection)) ||
+		(r.IRCStartupPeer && (r.HostContextSHA256 == "" || r.ManagedNewV1 != "" || r.GoalPolicyV1)) ||
 		((r.HostTool != nil || r.IRCControl != nil) &&
-			(r.ManagedNewV1 == "" || !r.Fork.IsZero())) ||
+			(!r.managed() || !r.Fork.IsZero())) ||
 		(r.HostTool != nil && r.IRCControl != nil && r.HostTool.Fd() == r.IRCControl.Fd()) {
 		return errors.New("private Team channels require an exact managed owner")
 	}
-	if r.ManagedNewV1 != "" {
-		if r.AuthDirectory == "" || !lowerHex(r.ManagedNewV1, 64) ||
+	if r.managed() {
+		if r.AuthDirectory == "" || (!r.IRCStartupPeer && !lowerHex(r.ManagedNewV1, 64)) ||
 			!lowerHex(r.ConfigDigest, 64) || r.Cgroup == "/" || !filepath.IsAbs(r.Cgroup) || filepath.Clean(r.Cgroup) != r.Cgroup {
 			return errors.New("managed New requires exact auth, config, commitment and cgroup")
 		}
@@ -416,7 +422,8 @@ func (r Request) validate() error {
 			if r.ResumeCut != "" {
 				return errors.New("fresh managed New cannot carry a resume cut")
 			}
-		} else if !ValidResumeCut(r.ResumeCut) {
+		} else if !ValidResumeCut(r.ResumeCut) || r.IRCStartupPeer != IsPeerResumeCut(r.ResumeCut) ||
+			r.IRCStartupPeer && !strings.HasSuffix(r.ResumeCut, ":"+r.HostContextSHA256) {
 			return errors.New("managed resume requires an exact stopped cut")
 		}
 	} else if r.ConfigDigest != "" || r.Cgroup != "" || r.ResumeCut != "" || r.AllowPrimarySelection ||
@@ -452,11 +459,13 @@ func (r Request) command() *exec.Cmd {
 	} else {
 		args = append(args, "--resume", r.SessionID)
 	}
-	if r.ManagedNewV1 != "" {
+	if r.managed() {
 		args = append([]string{"--internal-managed-new-v1"}, args...)
 		args = append(args, "--config-sha256", r.ConfigDigest)
 		if r.Fork != (ForkSeed{}) {
 			args = append(args, "--fork-sha256", r.ManagedNewV1)
+		} else if r.ResumeCut == "" && r.IRCStartupPeer {
+			args = append(args, "--peer")
 		} else if r.ResumeCut == "" {
 			args = append(args, "--initial-sha256", r.ManagedNewV1)
 		} else {
@@ -468,11 +477,15 @@ func (r Request) command() *exec.Cmd {
 		if r.GoalPolicyV1 {
 			args = append(args, "--goal-policy-v1")
 		}
-		if r.HostTool != nil {
-			args = append(args, "--host-tool-v1", r.HostToolSHA256)
-		}
-		if r.IRCControl != nil {
-			args = append(args, "--irc-control-v1")
+		if r.HostContextSHA256 != "" {
+			args = append(args, "--host-context-v1", r.HostContextSHA256, "--irc-control-v2")
+		} else {
+			if r.HostTool != nil {
+				args = append(args, "--host-tool-v1", r.HostToolSHA256)
+			}
+			if r.IRCControl != nil {
+				args = append(args, "--irc-control-v1")
+			}
 		}
 	}
 	cmd := exec.Command(r.Executable, args...)
@@ -517,7 +530,8 @@ func forkPayloadFile(seed ForkSeed) (*os.File, error) {
 // not open any of the named files or grant a launch.
 func ValidResumeCut(value string) bool {
 	parts := strings.Split(value, ":")
-	if len(parts) != 11 && len(parts) != 12 || !lowerHex(parts[8], 64) || !nativeID(parts[10]) {
+	peer := IsPeerResumeCut(value)
+	if len(parts) != 11 && len(parts) != 12 && !peer || !lowerHex(parts[8], 64) || (!peer && !nativeID(parts[10])) {
 		return false
 	}
 	values := make([]uint64, 8)
@@ -530,14 +544,25 @@ func ValidResumeCut(value string) bool {
 			return false
 		}
 	}
-	initial := parseResumeUint(parts[9])
-	if initial == 0 || parts[9] != strconv.FormatUint(initial, 10) ||
-		values[0] == values[2] && values[1] == values[3] ||
+	if values[0] == values[2] && values[1] == values[3] ||
 		values[0] == values[4] && values[1] == values[5] ||
-		values[2] == values[4] && values[3] == values[5] || initial >= values[6] {
+		values[2] == values[4] && values[3] == values[5] {
 		return false
 	}
-	return len(parts) == 11 || validAuthRevision(parts[11])
+	if peer {
+		end := parseResumeUint(parts[10])
+		return parts[10] == strconv.FormatUint(end, 10) && end > 0 && end <= values[7] &&
+			lowerHex(parts[11], 64) && lowerHex(parts[12], 64)
+	}
+	initial := parseResumeUint(parts[9])
+	return initial > 0 && parts[9] == strconv.FormatUint(initial, 10) && initial < values[6] &&
+		(len(parts) == 11 || validAuthRevision(parts[11]))
+}
+
+// IsPeerResumeCut identifies the typed origin arm before full validation.
+func IsPeerResumeCut(value string) bool {
+	parts := strings.Split(value, ":")
+	return len(parts) == 13 && parts[9] == "peer"
 }
 
 func parseResumeUint(value string) uint64 {

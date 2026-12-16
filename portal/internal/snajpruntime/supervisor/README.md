@@ -123,3 +123,20 @@ after the complete frame and client disconnect does not cancel it. A shutdown
 retains the existing durable worker fence. The listener bounds concurrent
 peers and deadlines. Inspection reads two bounded files for a single member,
 without scans, probes or mutation.
+
+## Automatic IRC team peer startup
+
+An automatic IRC team uses the original committed lead input and one
+preselected Add UUID per peer. The member stage binds the frozen role
+context and native configuration. FD 4 contains the bounded host context
+packet, and FD 5 registers the writer for supervised IRC v2. These
+descriptors carry context and room custody. Agent messages use the native
+room.
+
+The peer starts without a rollout input. Its Ready publication joins the
+issued stage and observed owner with the native view's typed
+`session_created` anchor. The startup row has no input claim. Reconcile
+a lost Start reply by inspecting that exact issued stage. A missing
+witness keeps the operation held. A partial Add or Ready may finish only
+for the exact next slot in the frozen roster prefix. The room coordinator
+proves every JOIN before enabling model work.
