@@ -579,7 +579,7 @@ func archiveCohortRequestID() (string, error) {
 
 func reconcileSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArchivePreflightOptions, scope SnajpagentReceiptScope,
 	record SnajpagentArchiveRecord, sample SnajpagentArchiveSample, cut SnajpagentArchiveCohort,
-	team *snajpagentArchiveTeamRead, attempts archiveTeamAttempts, check func(context.Context) error,
+	team *snajpagentArchiveTeamRead, attempts archiveTeamAttempts, contactsClosed bool, check func(context.Context) error,
 ) (_ SnajpagentArchiveRecord, result error) {
 	zero := SnajpagentArchiveRecord{}
 	c := record.Cohort
@@ -601,7 +601,12 @@ func reconcileSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArc
 		}
 		members[i] = current.Sampled
 	}
+	if team.communication.cut.DisconnectPending && !contactsClosed {
+		return zero, sessionlaunch.ErrHeld
+	}
 	if newFinal {
+		// The caller publishes this exact cut and reenters quiescing before
+		// the archive can settle Communication or prepare shutdown.
 		return record.finalizeCohortIdleCut(ctx, team.roster, sample.Journal, members,
 			func(ctx context.Context, executable string) error {
 				if executable != record.Sample.Journal.Executable || matchingArchiveCohortOperation(options, record) != nil {
@@ -635,7 +640,7 @@ func reconcileSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArc
 		return zero, err
 	}
 	if sample.CommunicationSHA256 != "" {
-		if err := team.communication.expire(ctx, scope, archiveCommunicationRef(sample), store, sample.CommunicationSHA256, fenced); err != nil {
+		if err := team.communication.expire(ctx, scope, archiveCommunicationRef(sample), store, sample.CommunicationSHA256, contactsClosed, fenced); err != nil {
 			return zero, err
 		}
 	}

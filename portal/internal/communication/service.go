@@ -52,6 +52,7 @@ type Message struct {
 type Request struct {
 	Action    string `json:"action"`
 	Peer      string `json:"peer,omitempty"`
+	GrantID   string `json:"grantId,omitempty"`
 	Approval  string `json:"approval,omitempty"`
 	Message   string `json:"message,omitempty"`
 	MessageID string `json:"messageId,omitempty"`
@@ -86,6 +87,8 @@ type Service struct {
 	AuthorizeEndpoint func(context.Context, EndpointRecord) error
 	Pi                PiTransport
 	Snajpagent        SnajpagentTransport
+	Contact           func(context.Context, PiGrantRecord, bool) error
+	CheckContact      func(context.Context, EndpointRecord) error
 }
 
 var messageIDPattern = regexp.MustCompile(`^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`)

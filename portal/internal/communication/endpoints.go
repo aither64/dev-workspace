@@ -216,6 +216,9 @@ func validateRequest(caller EndpointRecord, req Request) error {
 	if req.Action != "allow" && req.Action != "revoke" && req.Action != "send" && req.Action != "reply" {
 		return errors.New("unknown communication operation")
 	}
+	if req.GrantID != "" && (req.Action != "revoke" || !messageIDPattern.MatchString(req.GrantID)) {
+		return piruntime.ErrScope
+	}
 	if req.Peer == caller.slug() {
 		return errors.New("choose another session")
 	}
@@ -306,32 +309,63 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 	if IsSnajpagentLegacySend(caller, peer, req) {
 		return s.ReadSnajpagentLegacySend(ctx, caller, peer, req)
 	}
+	contact := caller.Snajpagent != nil && peer.Snajpagent != nil
+	if contact && req.Action == "revoke" && req.GrantID == "" {
+		return EndpointView{}, errors.New("Select a specific Communication approval to revoke.")
+	}
+	if req.Action == "allow" && (caller.Snajpagent != nil || peer.Snajpagent != nil) && (!contact || s.Contact == nil || s.CheckContact == nil) {
+		return EndpointView{}, ErrSnajpagentNativeContact
+	}
 	for _, endpoint := range []EndpointRecord{caller, peer} {
 		if err := s.authorizeEndpoint(ctx, endpoint, req.Action != "revoke"); err != nil {
 			return EndpointView{}, err
 		}
+		if contact && req.Action == "allow" {
+			if err := s.CheckContact(ctx, endpoint); err != nil {
+				return EndpointView{}, err
+			}
+		}
 	}
 	mixed := caller.Codex == nil || peer.Codex == nil
+	var selected PiGrantRecord
 	err = s.writeEndpoints(ctx, mixed, func(st *state) error {
 		p := st.aggregate()
 		old, _ := json.Marshal(p)
 		var grant *PiGrantRecord
 		for i := range p.Grants {
 			g := &p.Grants[i]
-			if g.RevokedAt == nil && ((g.A.equal(caller) && g.B.equal(peer)) || (g.B.equal(caller) && g.A.equal(peer))) {
+			if (req.GrantID != "" && g.ID == req.GrantID || req.GrantID == "" && g.RevokedAt == nil) &&
+				((g.A.equal(caller) && g.B.equal(peer)) || (g.B.equal(caller) && g.A.equal(peer))) {
 				grant = g
 				break
 			}
 		}
 		if req.Action == "allow" {
 			if grant != nil {
+				selected = *grant
 				return nil
 			}
-			p.Grants = append(p.Grants, PiGrantRecord{ID: newID(), A: caller, B: peer, ApprovedBy: caller.slug(), Approval: req.Approval, CreatedAt: time.Now().UTC()})
+			selected = PiGrantRecord{ID: newID(), A: caller, B: peer, ApprovedBy: caller.slug(), Approval: req.Approval, CreatedAt: time.Now().UTC()}
+			p.Grants = append(p.Grants, selected)
 		} else if req.Action == "revoke" {
-			if grant != nil {
-				revokeEndpoint(&p, grant, "Revoked by user", time.Now().UTC())
+			if grant == nil && req.GrantID != "" {
+				return piruntime.ErrScope
 			}
+			if grant == nil {
+				return nil
+			}
+			if grant.RevokedAt != nil {
+				if grant.DisconnectPending() {
+					selected = *grant
+				}
+				return nil
+			}
+			revokeEndpoint(&p, grant, grantRevokedByUser, time.Now().UTC())
+			if contact {
+				// Save the authorization fence before attempting native closure.
+				grant.Reason = contactDisconnectPending
+			}
+			selected = *grant
 		} else {
 			for _, m := range p.Messages {
 				if m.ID == req.MessageID {
@@ -377,6 +411,19 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 	})
 	if err != nil {
 		return EndpointView{}, err
+	}
+	if contact && selected.ID != "" {
+		if s.Contact == nil {
+			return EndpointView{}, ErrSnajpagentNativeContact
+		}
+		if err := s.Contact(ctx, selected, req.Action == "revoke"); err != nil {
+			return EndpointView{}, err
+		}
+		if selected.DisconnectPending() {
+			if err := s.settleContactDisconnect(ctx, selected); err != nil {
+				return EndpointView{}, err
+			}
+		}
 	}
 	return s.ReadEndpoint(ctx, caller)
 }

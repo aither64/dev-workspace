@@ -164,6 +164,14 @@ func (s *Server) communicationAPI(w http.ResponseWriter, r *http.Request, summar
 			s.writeError(w, r, http.StatusServiceUnavailable, err.Error())
 			return
 		}
+		type presentedGrant struct {
+			communication.PiGrantRecord
+			DisconnectPending bool `json:"disconnectPending,omitempty"`
+		}
+		grants := make([]presentedGrant, 0, len(view.Grants))
+		for _, grant := range view.Grants {
+			grants = append(grants, presentedGrant{grant, grant.DisconnectPending()})
+		}
 		type presentedMessage struct {
 			communication.PiMessageRecord
 			HTML string `json:"html"`
@@ -181,7 +189,7 @@ func (s *Server) communicationAPI(w http.ResponseWriter, r *http.Request, summar
 			}
 			generation = authority.Generation
 		}
-		s.writeJSON(w, http.StatusOK, map[string]any{"grants": view.Grants, "messages": messages, "candidates": candidates, "generation": generation})
+		s.writeJSON(w, http.StatusOK, map[string]any{"grants": grants, "messages": messages, "candidates": candidates, "generation": generation})
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -266,18 +274,24 @@ func (s *Server) communicationCandidates(r *http.Request, caller communication.E
 		return nil, err
 	}
 	candidates := []string{}
-	for _, other := range ordinary {
-		if other.Slug != caller.Slug() && !other.Archived && other.Creation.State != "creating" {
-			if _, err := communication.EndpointFor(s.config.Workspace, s.config.UserStateRoot, other.Slug, false); err == nil {
-				candidates = append(candidates, other.Slug)
+	if caller.Snajpagent == nil {
+		for _, other := range ordinary {
+			if other.Slug != caller.Slug() && !other.Archived && other.Creation.State != "creating" {
+				if peer, err := communication.EndpointFor(s.config.Workspace, s.config.UserStateRoot, other.Slug, false); err == nil && peer.Snajpagent == nil {
+					candidates = append(candidates, other.Slug)
+				}
 			}
 		}
+		return candidates, nil
 	}
 	if !managed || s.checkSnajpagentTeamOperator(r.Context(), r) != nil {
 		return candidates, nil
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 200*time.Millisecond)
 	defer cancel()
+	if s.checkSnajpagentCommunicationCandidate(ctx, caller) != nil {
+		return candidates, nil
+	}
 	for _, slug := range native {
 		if ctx.Err() != nil {
 			break
@@ -286,13 +300,8 @@ func (s *Server) communicationCandidates(r *http.Request, caller communication.E
 			continue
 		}
 		peer, err := communication.EndpointFor(s.config.Workspace, s.config.UserStateRoot, slug, false)
-		if err != nil || peer.Snajpagent == nil {
-			continue
-		}
-		release, err := s.holdSnajpagentCommunicationRead(ctx, peer)
-		if err == nil {
+		if err == nil && peer.Snajpagent != nil && s.checkSnajpagentCommunicationCandidate(ctx, peer) == nil {
 			candidates = append(candidates, slug)
-			release()
 		}
 	}
 	return candidates, r.Context().Err()

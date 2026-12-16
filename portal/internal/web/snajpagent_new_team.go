@@ -40,8 +40,11 @@ func (team *snajpagentNewTeam) addresses() []string {
 	return addresses
 }
 
+const snajpagentContactLeadInstructions = "Send to an approved cross-session contact only when irc_state lists one current peer_session that exactly matches the requested session, using that route's explicit native irc_send target and peer nickname."
+
 func (team *snajpagentNewTeam) leadContext() (string, string, error) {
-	return supervisor.TeamHostContext(team.Preset.LeadInstructions, team.addresses())
+	instructions := team.Preset.LeadInstructions + "\n\n" + snajpagentContactLeadInstructions
+	return supervisor.TeamHostContext(instructions, team.addresses())
 }
 
 func matchesSnajpagentNewTeamWorker(worker supervisor.WorkerRequest, team *snajpagentNewTeam) bool {

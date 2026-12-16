@@ -3,10 +3,13 @@
 (() => {
   const body = document.body;
   const {session: slug, sessionBackend: backend, selectedMember: member = ""} = body.dataset;
-  const scopeKey = backend === "pi" ? "conversationScope" : "sessionObservation";
-  const scope = body.dataset[scopeKey];
-  if (!slug || !scope || !["codex", "pi"].includes(backend) || member && member !== "lead") return;
   const panel = document.getElementById("communication");
+  const nativeContact = Boolean(panel?.dataset.communicationScope);
+  const scopeKey = backend === "pi" ? "conversationScope" : "sessionObservation";
+  const currentScope = () => nativeContact ? panel.dataset.communicationScope : body.dataset[scopeKey];
+  const scope = currentScope();
+  if (!slug || !scope || (!nativeContact && !["codex", "pi"].includes(backend)) || (member && member !== "lead")) return;
+  const settingsDialog = nativeContact ? panel.closest("dialog") : null;
   const url = `/api/sessions/${encodeURIComponent(slug)}/communication`;
   const warning = panel?.querySelector("[data-communication-warning]");
   const selector = panel?.querySelector("select");
@@ -14,15 +17,19 @@
   const counters = panel?.querySelector("[data-communication-counts]");
   const transcriptWarning = document.getElementById("session-communication-warning");
   let filter = document.querySelector("[data-transcript-filter][aria-selected=true]")?.dataset.transcriptFilter;
-  const transcriptVisible = () => (!document.body.dataset.selectedMember || document.body.dataset.selectedMember === "lead") && ["all", "sessions"].includes(filter) && document.getElementById("codex")?.classList.contains("active");
-  const settingsVisible = () => panel && !panel.hidden && document.getElementById("settings")?.classList.contains("active");
+  const transcriptVisible = () => !nativeContact && (!document.body.dataset.selectedMember || document.body.dataset.selectedMember === "lead") && ["all", "sessions"].includes(filter) && document.getElementById("codex")?.classList.contains("active");
+  const settingsVisible = () => nativeContact ? settingsDialog?.open : panel && !panel.hidden && document.getElementById("settings")?.classList.contains("active");
   let active = true;
   const current = () => active && body.dataset.session === slug && body.dataset.sessionBackend === backend &&
-    (body.dataset.selectedMember || "") === member && body.dataset[scopeKey] === scope;
+    (body.dataset.selectedMember || "") === member && currentScope() === scope;
   const visible = () => current() && !document.hidden && (settingsVisible() || transcriptVisible());
   const showWarning = message => {
     if (warning) { warning.textContent = message; warning.hidden = !message; }
     if (transcriptWarning) { transcriptWarning.textContent = message; transcriptWarning.hidden = !message || !transcriptVisible(); }
+  };
+  const showContactStatus = message => {
+    const status = panel?.querySelector("[data-communication-status]");
+    if (status) { status.textContent = message; status.hidden = !message; }
   };
   const archived = document.body.dataset.archived === "true";
   let pending = null;
@@ -63,12 +70,14 @@
           const peer = endpointSlug(grant.a) === slug ? endpointSlug(grant.b) : endpointSlug(grant.a);
           const row = node("div", "", "panel");
           const heading = node("h3", peer);
-          row.append(heading, node("p", grant.revokedAt ? `Closed: ${grant.reason}` : "Communication allowed in both directions."),
+          const status = grant.disconnectPending ? "Access revoked. IRC disconnect pending." :
+            (grant.revokedAt ? `Closed: ${grant.reason}` : "Communication allowed in both directions.");
+          row.append(heading, node("p", status),
             node("p", `Approved from ${grant.approvedBy}: ${grant.approval}`, "muted"));
-          if (!grant.revokedAt && !archived) {
-            const revoke = node("button", "Revoke access", "quiet");
+          if ((!grant.revokedAt || grant.disconnectPending) && !archived) {
+            const revoke = node("button", grant.disconnectPending ? "Retry disconnect" : "Revoke access", "quiet");
             revoke.type = "button";
-            revoke.addEventListener("click", () => mutate({action: "revoke", peer}, revoke));
+            revoke.addEventListener("click", () => mutate({action: "revoke", peer, grantId: grant.id}, revoke));
             row.append(revoke);
           }
           rows.push(row);
@@ -76,9 +85,9 @@
         grants.replaceChildren(...(rows.length ? rows : [node("p", "No sessions have permission to communicate.", "muted")]));
         const sent = value.messages.filter(message => endpointSlug(message.from) === slug).length;
         const received = value.messages.filter(message => endpointSlug(message.to) === slug && message.status === "delivered").length;
-        counters.textContent = `${sent} sent · ${received} received`;
+        if (counters) counters.textContent = `${sent} sent · ${received} received`;
       }
-      document.dispatchEvent(new CustomEvent("session-communication-updated", {detail: {messages: value.messages}}));
+      if (!nativeContact) document.dispatchEvent(new CustomEvent("session-communication-updated", {detail: {messages: value.messages}}));
       showWarning("");
     } catch (error) {
       if (!read.signal.aborted && visible()) showWarning(error.message);
@@ -88,14 +97,20 @@
   async function mutate(request, button) {
     if (!current()) return;
     button.disabled = true;
+    showContactStatus("");
     try {
       const response = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json", ...sourceHeaders()}, body: JSON.stringify(request)});
       const value = await response.json();
       if (!current()) return;
       if (!response.ok) throw new Error(value.error || "Communication could not be updated.");
       await load();
-    } catch (error) { if (current()) showWarning(error.message); }
-    finally { if (current()) button.disabled = false; }
+      if (nativeContact && request.action === "allow" && current()) {
+        showContactStatus("Both leads joined the IRC contact.");
+      }
+    } catch (error) {
+      if (current() && nativeContact && request.action === "revoke") await load();
+      if (current()) showWarning(error.message);
+    } finally { if (current()) button.disabled = false; }
   }
   const allow = panel?.querySelector("[data-communication-allow]");
   if (allow && selector) {
@@ -103,16 +118,20 @@
     allow.addEventListener("click", () => { if (selector.value) mutate({action: "allow", peer: selector.value}, allow); });
   }
   const observer = panel ? new MutationObserver(() => refresh()) : null;
-  observer?.observe(panel, {attributes: true, attributeFilter: ["hidden"]});
+  const observeSettings = () => observer?.observe(settingsDialog || panel, {attributes: true, attributeFilter: [nativeContact ? "open" : "hidden"]});
+  observeSettings();
   const refresh = () => {
-    if (!visible()) pending?.abort();
+    if (!visible()) {
+      pending?.abort();
+      showContactStatus("");
+    }
     if (transcriptWarning) transcriptWarning.hidden = !transcriptWarning.textContent || !transcriptVisible();
     void load();
   };
   document.addEventListener("session-section-change", refresh);
   document.addEventListener("session-transcript-filter-change", event => { filter = event.detail; refresh(); });
   document.addEventListener("visibilitychange", refresh);
-  let timer = setInterval(refresh, 5000);
+  let timer = nativeContact ? null : setInterval(refresh, 5000);
   addEventListener("pagehide", () => {
     active = false;
     const read = pending;
@@ -124,8 +143,8 @@
   addEventListener("pageshow", () => {
     if (active) return;
     active = true;
-    observer?.observe(panel, {attributes: true, attributeFilter: ["hidden"]});
-    timer = setInterval(refresh, 5000);
+    observeSettings();
+    timer = nativeContact ? null : setInterval(refresh, 5000);
     refresh();
   });
   load();

@@ -14,6 +14,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
@@ -163,8 +164,13 @@ func TestManagedFullTeamNewLeadUsesExactRoomAndContext(t *testing.T) {
 	worker := spec.Worker
 	if !matchesSnajpagentNewTeamWorker(worker, team) || worker.ManagedNewV1 == "" ||
 		worker.HostToolSHA256 != "" || !strings.Contains(worker.HostContext, "architect0") ||
-		!strings.Contains(worker.HostContext, "implementer1") {
+		!strings.Contains(worker.HostContext, "implementer1") ||
+		!strings.Contains(worker.HostContext, snajpagentContactLeadInstructions) {
 		t.Fatal("held lead lacks its exact input proof and ordered role context")
+	}
+	memberPacket, _, err := supervisor.TeamHostContext(team.Preset.Members[0].Instructions, team.addresses())
+	if err != nil || strings.Contains(memberPacket, "peer_session") {
+		t.Fatal("peer context acquired lead-only contact instructions")
 	}
 	crossed := worker
 	crossed.HostContext = strings.ReplaceAll(crossed.HostContext, "implementer1", "substituted")

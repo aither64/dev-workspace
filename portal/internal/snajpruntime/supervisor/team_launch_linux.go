@@ -17,6 +17,7 @@ import (
 // policy as appropriate to the wire operation. Neither worker JSON nor the
 // uid of the control socket client supplies this authority.
 type TeamAuthority struct {
+	Contact  ContactAuthority
 	Member   func(context.Context, Observation, WorkerWireRequest, WorkerRequest) (MemberLaunchAdmission, error)
 	Report   MemberReport
 	IRC      func(context.Context, Observation, WorkerRequest) error

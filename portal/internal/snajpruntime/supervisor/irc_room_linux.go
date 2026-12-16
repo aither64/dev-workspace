@@ -101,7 +101,8 @@ func (c *ircRoomCommand) exchange(ctx context.Context, w *ircWriter, side, comma
 	if c.proved {
 		return ctx.Err()
 	}
-	if w.pendingRelease != nil || w.pendingRun != nil && w.pendingRun != c || !writerChannelOpen(w.channel) {
+	if w.pendingRelease != nil || w.pendingRun != nil && w.pendingRun != c ||
+		w.pendingContactRelease != nil || !writerChannelOpen(w.channel) {
 		return ErrIdentity
 	}
 	frame := w.frame(side, command, 0, endpoint)
@@ -513,6 +514,13 @@ func (s *workerServer) releaseIRCRoom(ctx context.Context, room *ircRoom) error 
 	room.stop()
 	if room.released {
 		return nil
+	}
+	// Lifecycle releases the Team room before fencing the contacts. Clear
+	// only the exact pending receipt on the shared lead lane first.
+	if lead := s.ircWriters["lead"]; lead != nil && lead.pendingContactRelease != nil {
+		if err := lead.pendingContactRelease.release(ctx); err != nil {
+			return err
+		}
 	}
 	for _, owner := range room.grant.Owners {
 		address := owner.Ref.Member

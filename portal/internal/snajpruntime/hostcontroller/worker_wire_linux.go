@@ -12,6 +12,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"golang.org/x/sys/unix"
 )
 
 // ErrWorkerUnknown reports a lost effect exchange after sending request bytes.
@@ -117,7 +118,7 @@ func (c *Controller) ExchangeIRC(ctx context.Context, fresh HostObservation, rea
 }
 
 func (c *Controller) exchangeVerifiedSupervisor(ctx context.Context, fresh HostObservation, ready supervisor.Observation,
-	workspaceUID uint32, data []byte, wait time.Duration, startAdmission, effect bool,
+	workspaceUID uint32, data []byte, wait time.Duration, startAdmission, effect bool, fds ...int,
 ) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
@@ -155,7 +156,17 @@ func (c *Controller) exchangeVerifiedSupervisor(ctx context.Context, fresh HostO
 		return nil, err
 	}
 
-	n, err := conn.Write(data)
+	var n int
+	if len(fds) == 0 {
+		n, err = conn.Write(data)
+	} else {
+		rights := unix.UnixRights(fds...)
+		var written int
+		n, written, err = conn.WriteMsgUnix(data, rights, nil)
+		if err == nil && written != len(rights) {
+			err = io.ErrShortWrite
+		}
+	}
 	lost := func(err error) ([]byte, error) {
 		if ctx.Err() != nil {
 			err = ctx.Err()

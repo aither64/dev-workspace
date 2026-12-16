@@ -264,7 +264,7 @@ func (s *Store) admit(value *state) error {
 	}
 	if value.Schema == 2 {
 		for _, g := range value.Pi.Grants {
-			if (g.A.Pi != nil || g.B.Pi != nil) && g.RevokedAt == nil {
+			if (g.A.Pi != nil || g.B.Pi != nil || g.nativeContact()) && g.RevokedAt == nil {
 				budget += transitionBytes
 			}
 		}

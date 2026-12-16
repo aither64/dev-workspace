@@ -364,6 +364,9 @@ func validatePiCommunicationTransition(old []byte, next PiCommunicationState) er
 				a, b := g, n
 				a.RevokedAt, b.RevokedAt = nil, nil
 				a.Reason, b.Reason = "", ""
+				if g.DisconnectPending() && n.Reason == grantRevokedByUser {
+					g.Reason = n.Reason
+				}
 				if !reflect.DeepEqual(a, b) || g.RevokedAt != nil && !reflect.DeepEqual(g, n) {
 					return piruntime.ErrConflict
 				}

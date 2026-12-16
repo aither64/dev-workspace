@@ -58,6 +58,20 @@ func (s *Server) borrowSnajpagentCommunicationLocks(service *communication.Servi
 			_ = lock.Close()
 		}, nil
 	}
+	service.Contact = func(ctx context.Context, grant communication.PiGrantRecord, revoke bool) error {
+		return s.updateSnajpagentContact(ctx, invocation.file, held, grant, revoke)
+	}
+	service.CheckContact = func(ctx context.Context, endpoint communication.EndpointRecord) error {
+		op, err := OpenSnajpagentTeamScopeBorrowed(ctx, s.snajpagentTeamConfig(endpoint.Slug()), invocation.file, held[endpoint.Slug()])
+		if err != nil {
+			return err
+		}
+		defer op.Close(ctx)
+		if err := verifySnajpagentCommunicationEndpoint(ctx, endpoint, op); err != nil {
+			return err
+		}
+		return s.checkSnajpagentContactEndpoint(ctx, op)
+	}
 	original := service.AuthorizeEndpoint
 	service.AuthorizeEndpoint = func(ctx context.Context, endpoint communication.EndpointRecord) error {
 		if endpoint.Snajpagent == nil {

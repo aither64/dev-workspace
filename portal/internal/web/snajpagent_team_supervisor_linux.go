@@ -79,6 +79,7 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 	}
 	return &supervisor.TeamAuthority{
 		RoomIRC: snajpagentRoomAuthority(config, helper),
+		Contact: SnajpagentSupervisorContact(config),
 		WatchIRC: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest, arm func(func() error)) error {
 			teams, err := teamruntime.NewStore(config.Scope.UserStateRoot, config.Scope.Workspace)
 			if err != nil {

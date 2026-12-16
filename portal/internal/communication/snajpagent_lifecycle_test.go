@@ -59,11 +59,11 @@ func TestSnajpagentLifecycleExpiresExactLeadAndRetainsCapturedReceipts(t *testin
 		t.Fatalf("read-only exact cut unavailable: %v", err)
 	}
 	service := Service{Store: store}
-	if err := service.ExpireSnajpagentLifecycle(ctx, original.Conversation(), strings.Repeat("x", 64), nil); err == nil {
+	if err := service.ExpireSnajpagentLifecycle(ctx, original.Conversation(), strings.Repeat("x", 64), nil, false); err == nil {
 		t.Fatal("a crossed cut expired Communication")
 	}
 	for range 2 {
-		if err := service.ExpireSnajpagentLifecycle(ctx, original.Conversation(), cut.Digest, map[string]string{inbound.ID: "accepted"}); err != nil {
+		if err := service.ExpireSnajpagentLifecycle(ctx, original.Conversation(), cut.Digest, map[string]string{inbound.ID: "accepted"}, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -84,5 +84,58 @@ func TestSnajpagentLifecycleExpiresExactLeadAndRetainsCapturedReceipts(t *testin
 		state.Messages[0].SnajpagentDelivery.RequestID != inbound.SnajpagentDelivery.RequestID ||
 		state.Messages[1].Status != "canceled" || !reflect.DeepEqual(state.Messages[2], cross) {
 		t.Fatal("expiry affected a replacement, lost receipt custody or left uncaptured local work")
+	}
+}
+
+func TestSnajpagentLifecycleSettlesPendingDisconnectOnlyWithFence(t *testing.T) {
+	s, _, _, _ := endpointServiceFixture(t)
+	ctx := t.Context()
+	lead := func(slug, hex string) EndpointRecord {
+		return EndpointRecord{Snajpagent: &SnajpagentEndpoint{
+			Backend: "snajpagent", LeadIncarnation: strings.Repeat(hex, 64), NativeID: strings.Repeat(hex, 32),
+			Session: monitoroperation.PiSessionRecord{Workspace: s.Store.workspace, Slug: slug, Incarnation: strings.Repeat(hex, 64)},
+		}}
+	}
+	local, peer, other := lead("local", "1"), lead("peer", "2"), lead("other", "3")
+	now := time.Now().UTC()
+	pending := PiGrantRecord{ID: newID(), A: local, B: peer, ApprovedBy: local.Slug(), Approval: "original reference",
+		CreatedAt: now, RevokedAt: &now, Reason: contactDisconnectPending}
+	unrelated := PiGrantRecord{ID: newID(), A: peer, B: other, ApprovedBy: peer.Slug(), Approval: "unrelated reference",
+		CreatedAt: now, RevokedAt: &now, Reason: contactDisconnectPending}
+	if err := s.writeEndpoints(ctx, true, func(st *state) error {
+		p := st.aggregate()
+		p.Grants = []PiGrantRecord{pending, unrelated}
+		if err := st.replaceAggregate(p); err != nil {
+			return err
+		}
+		return s.Store.save(st)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ref := local.Conversation()
+	cut, err := s.Store.ReadSnajpagentLifecycle(ctx, ref)
+	if err != nil || cut.Active || !cut.DisconnectPending || cut.Digest == "" {
+		t.Fatalf("pending-only cut unavailable: %#v %v", cut, err)
+	}
+	if err := s.ExpireSnajpagentLifecycle(ctx, ref, cut.Digest, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	stillPending, err := s.Store.ReadSnajpagentLifecycle(ctx, ref)
+	if err != nil || !reflect.DeepEqual(stillPending, cut) {
+		t.Fatal("expiry without closure discarded pending status", err)
+	}
+	for range 2 {
+		if err := s.ExpireSnajpagentLifecycle(ctx, ref, cut.Digest, nil, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settled, err := s.Store.ReadSnajpagentLifecycle(ctx, ref)
+	if err != nil || settled.Active || settled.DisconnectPending || settled.Digest != cut.Digest {
+		t.Fatalf("closure changed immutable cut: %#v %v", settled, err)
+	}
+	view, err := s.ReadEndpoint(ctx, peer)
+	if err != nil || len(view.Grants) != 2 || view.Grants[0].Reason != grantRevokedByUser ||
+		!view.Grants[0].RevokedAt.Equal(now) || !reflect.DeepEqual(view.Grants[1], unrelated) {
+		t.Fatalf("closure altered an unrelated grant: %#v %v", view, err)
 	}
 }

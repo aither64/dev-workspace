@@ -16,9 +16,10 @@ import (
 // Local incoming proof is joined to its native claims by the lifecycle owner.
 // Outbound native proof belongs to its destination and is preserved here.
 type SnajpagentLifecycle struct {
-	Digest   string
-	Active   bool
-	Incoming map[string]SnajpagentLifecycleInput
+	Digest            string
+	Active            bool
+	DisconnectPending bool
+	Incoming          map[string]SnajpagentLifecycleInput
 }
 
 type SnajpagentLifecycleInput struct {
@@ -46,6 +47,7 @@ func snajpagentLifecycleCut(lead agentbackend.ConversationRef, state PiCommunica
 	for _, grant := range state.Grants {
 		if snajpagentLifecycleMember(lead, grant.A) || snajpagentLifecycleMember(lead, grant.B) {
 			cut.Active = cut.Active || grant.RevokedAt == nil
+			cut.DisconnectPending = cut.DisconnectPending || grant.DisconnectPending()
 			grant.RevokedAt, grant.Reason = nil, ""
 			grants[grant.ID] = grant
 		}
@@ -134,8 +136,10 @@ func (s *Store) ReadSnajpagentLifecycle(ctx context.Context, lead agentbackend.C
 }
 
 // ExpireSnajpagentLifecycle runs only under the caller's durable lifecycle
-// fence and matching runtime exclusion. It never acquires a peer session lock.
-func (s Service) ExpireSnajpagentLifecycle(ctx context.Context, lead agentbackend.ConversationRef, expected string, outcomes map[string]string) error {
+// fence and matching runtime exclusion. contactsClosed requires the exact
+// cohort quiescing proof that native acknowledged shutdown of the local end.
+// It never acquires a peer session lock.
+func (s Service) ExpireSnajpagentLifecycle(ctx context.Context, lead agentbackend.ConversationRef, expected string, outcomes map[string]string, contactsClosed bool) error {
 	return s.Store.locked(ctx, true, func(st *state) error {
 		aggregate := st.aggregate()
 		cut, err := snajpagentLifecycleCut(lead, aggregate)
@@ -145,8 +149,14 @@ func (s Service) ExpireSnajpagentLifecycle(ctx context.Context, lead agentbacken
 		changed := cut.Active
 		for i := range aggregate.Grants {
 			grant := &aggregate.Grants[i]
-			if grant.RevokedAt == nil && (snajpagentLifecycleMember(lead, grant.A) || snajpagentLifecycleMember(lead, grant.B)) {
+			if !snajpagentLifecycleMember(lead, grant.A) && !snajpagentLifecycleMember(lead, grant.B) {
+				continue
+			}
+			if grant.RevokedAt == nil {
 				revokeEndpoint(&aggregate, grant, "Session archived or deleted", time.Now().UTC())
+			} else if contactsClosed && grant.DisconnectPending() {
+				grant.Reason = grantRevokedByUser
+				changed = true
 			}
 		}
 		for i, message := range aggregate.Messages {

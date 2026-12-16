@@ -9,14 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/communication"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
-func TestCommunicationListsOnlyAdmittedManagedPeer(t *testing.T) {
+func TestCommunicationOmitsMixedBackendCandidates(t *testing.T) {
 	f := newProtectedHistoryFixtureWithCommitment(t, false, false, true, "fixture-gateway")
 	s := f.server
 	scope := f.audience.receipt
@@ -78,12 +80,39 @@ func TestCommunicationListsOnlyAdmittedManagedPeer(t *testing.T) {
 		t.Fatal("ordinary discovery accepted managed tracking")
 	}
 	candidates := request()
-	if !slices.Contains(candidates, scope.Slug) || !slices.Contains(candidates, "peer-ordinary") || managedChecks == 0 {
-		t.Fatal("fresh managed admission omitted a valid peer", candidates, managedChecks)
+	if slices.Contains(candidates, scope.Slug) || !slices.Contains(candidates, "peer-ordinary") || managedChecks != 0 {
+		t.Fatal("ordinary lead advertised a native contact or lost its ordinary neighbor", candidates, managedChecks)
 	}
-	allow = false
-	candidates = request()
-	if slices.Contains(candidates, scope.Slug) || !slices.Contains(candidates, "peer-ordinary") {
-		t.Fatal("withdrawn managed pair stayed visible or affected the ordinary neighbor", candidates)
+}
+
+func TestSnajpagentContactWithdrawalRequiresTwoQualifiedEnds(t *testing.T) {
+	v2 := supervisor.WorkerRequest{IRCControl: true, HostContextSHA256: strings.Repeat("a", 64)}
+	legacy := snajpagentContactSupport{worker: supervisor.WorkerRequest{IRCControl: true}}
+	capable := snajpagentContactSupport{worker: v2, advertised: true}
+	readError := errors.New("test lost native capability reply")
+	for _, tc := range []struct {
+		name             string
+		ends             [2]snajpagentContactSupport
+		revoke, exchange bool
+		want             error
+	}{
+		{name: "two capable", ends: [2]snajpagentContactSupport{capable, capable}, revoke: true, exchange: true},
+		{name: "two verified legacy", ends: [2]snajpagentContactSupport{legacy, legacy}, revoke: true},
+		{name: "legacy cannot attach", ends: [2]snajpagentContactSupport{legacy, legacy}, want: communication.ErrSnajpagentNativeContact},
+		{name: "capable host only", ends: [2]snajpagentContactSupport{capable, legacy}, revoke: true, want: communication.ErrSnajpagentNativeContact},
+		{name: "capable client only", ends: [2]snajpagentContactSupport{legacy, capable}, revoke: true, want: communication.ErrSnajpagentNativeContact},
+		{name: "unqualified v2", ends: [2]snajpagentContactSupport{legacy, {worker: v2}}, revoke: true, want: communication.ErrSnajpagentNativeContact},
+		{name: "capability read failed", ends: [2]snajpagentContactSupport{legacy, {err: readError}}, revoke: true, want: readError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			err := updateQualifiedSnajpagentContact(tc.ends, tc.revoke, func() error {
+				called = true
+				return nil
+			})
+			if called != tc.exchange || !errors.Is(err, tc.want) {
+				t.Fatalf("transport exchange %v, error %v; want %v, %v", called, err, tc.exchange, tc.want)
+			}
+		})
 	}
 }

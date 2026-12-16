@@ -45,9 +45,9 @@
           {{if .GoalReadSupported}}<button id="goal-strip" type="button" class="quiet" data-goal-write="{{.GoalWriteSupported}}" data-goal-field="{{.ProtectedGoalField}}" data-goal-accounting="{{.ProtectedGoalAccounting}}" aria-haspopup="dialog" aria-controls="goal-dialog" hidden>Goals</button>{{end}}
           {{if and .GoalReadSupported .GoalWriteSupported (not .ProtectedSend)}}<button id="goal-set" type="button" class="quiet" aria-haspopup="dialog" aria-controls="goal-dialog" hidden disabled>Set goal</button>{{end}}
           {{if .ForkAvailable}}{{template "session-fork-open" .}}{{end}}
-          {{if or .ProtectedProviderSettings .GoalPolicySupported}}<button id="codex-settings-open" class="quiet" type="button" aria-haspopup="dialog" aria-controls="codex-settings-dialog">Settings</button>{{end}}
+          {{if or .ProtectedProviderSettings .GoalPolicySupported .CommunicationScope}}<button id="codex-settings-open" class="quiet" type="button" aria-haspopup="dialog" aria-controls="codex-settings-dialog">Settings</button>{{end}}
         </div>
-        {{if or .ProtectedProviderSettings .GoalPolicySupported}}{{template "session-settings-popup" .}}{{end}}
+        {{if or .ProtectedProviderSettings .GoalPolicySupported .CommunicationScope}}{{template "session-settings-popup" .}}{{end}}
         {{template "session-connection-notice"}}
         {{if .ProtectedActivity}}{{template "protected-worker-activity" "lead"}}{{end}}
         <div class="transcript-history">
@@ -259,14 +259,7 @@
         {{template "browser-notifications"}}
 
         </section>
-      {{if and .HasConversation (eq .SessionBackend "codex")}}<section id="communication" class="settings-panel" hidden role="tabpanel" aria-labelledby="settings-tab-communication">
-        <h2>Communication</h2>
-        <p>Allow this lead and another session's lead to exchange messages. Your approval here permits both directions until you revoke it or either session is archived.</p>
-        <p data-communication-warning class="notice warning" role="status" hidden></p>
-        <div class="communication-form"><label>Session <select aria-label="Session to communicate with"><option value="">Choose a session</option></select></label><button type="button" data-communication-allow>Allow communication</button></div>
-        <div data-communication-grants></div>
-        <p data-communication-counts class="muted">Loading message counts…</p>
-      </section>{{end}}
+      {{if and .HasConversation (eq .SessionBackend "codex")}}{{template "session-communication-panel" .}}{{end}}
 
       </section>
 
@@ -390,8 +383,8 @@
   <script src="/static/browser-notifications.js?v=6" defer></script>
   <script src="/static/session-attention.js?v=3" defer></script>
   <script src="/static/coordination.js?v=7" defer></script>
-  <script src="/static/communication.js?v=5" defer></script>
   {{end}}
+  {{if or (not .ProtectedLead) .CommunicationScope}}<script src="/static/communication.js?v=6" defer></script>{{end}}
 </body>
 </html>
 {{end}}
@@ -600,7 +593,21 @@
     {{if and .ProtectedLead .GoalPolicySupported}}
       <div id="codex-settings-automation"{{if .ProtectedProviderSettings}} hidden{{end}}>{{template "session-goal-policy" .}}</div>
     {{end}}
+    {{if .CommunicationScope}}{{template "session-communication-panel" .}}{{end}}
   </dialog>
+{{end}}
+
+{{define "session-communication-panel"}}
+  <section id="communication"{{if .CommunicationScope}} class="panel" data-communication-scope="{{.CommunicationScope}}"{{else}} class="settings-panel" hidden role="tabpanel" aria-labelledby="settings-tab-communication"{{end}}>
+    <h2>Communication</h2>
+    {{if .CommunicationScope}}<p>Allow the two leads to exchange messages over IRC. Either session can revoke access. Archiving or deleting either session ends access.</p>
+    {{else}}<p>Allow this lead and another session's lead to exchange messages. Your approval here permits both directions until you revoke it or either session is archived.</p>{{end}}
+    <p data-communication-warning class="notice warning" role="status" hidden></p>
+    {{if .CommunicationScope}}<p data-communication-status class="notice" role="status" hidden></p>{{end}}
+    <div class="communication-form"><label>Session <select aria-label="Session to communicate with"><option value="">Choose a session</option></select></label><button type="button" data-communication-allow>Allow communication</button></div>
+    <div data-communication-grants></div>
+    {{if not .CommunicationScope}}<p data-communication-counts class="muted">Loading message counts…</p>{{end}}
+  </section>
 {{end}}
 
 {{define "session-fork-dialog"}}

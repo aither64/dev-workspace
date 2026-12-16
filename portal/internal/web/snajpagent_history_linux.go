@@ -1152,6 +1152,9 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		CreationDate: time.Now().Format(time.DateOnly),
 	}
 	s.setSnajpagentTeamPage(ctx, req, &data, lead)
+	if data.ProtectedTeam {
+		data.CommunicationScope = PiConversationScope(lead.audience.handle.Conversation)
+	}
 	if trackingErr == nil {
 		s.setSnajpagentLifecyclePage(ctx, &data, summary)
 	}

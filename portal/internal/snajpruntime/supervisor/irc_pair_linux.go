@@ -48,13 +48,14 @@ type ircWriter struct {
 	paired   bool
 	version  byte
 	// Exact v2 commands awaiting their replies. The shared mutation slot
-	// protects both fields, including other endpoints on this control FD.
-	pendingRun     *ircRoomCommand
-	pendingRelease *ircPair
+	// protects the reservations, including other endpoints on this FD.
+	pendingRun            *ircRoomCommand
+	pendingRelease        *ircPair
+	pendingContactRelease *contactConnection
 }
 
 func (w *ircWriter) hasPendingIRC() bool {
-	return w.pendingRun != nil || w.pendingRelease != nil
+	return w.pendingRun != nil || w.pendingRelease != nil || w.pendingContactRelease != nil
 }
 
 func (w *ircWriter) frame(side, operation byte, transfer uint64, endpoint string) ircFrame {
@@ -235,7 +236,8 @@ func (p *ircPair) release(ctx context.Context) error {
 	defer cancel()
 	var issueErr error
 	for _, writer := range p.writers {
-		if writer.version == 2 && (writer.pendingRun != nil || writer.pendingRelease != nil && writer.pendingRelease != p) {
+		if writer.version == 2 && (writer.pendingRun != nil || writer.pendingRelease != nil && writer.pendingRelease != p ||
+			writer.pendingContactRelease != nil) {
 			return ErrIdentity
 		}
 	}

@@ -270,12 +270,18 @@ func servePeer(ctx context.Context, conn *net.UnixConn, data []byte, worker *wor
 	if !sameUID(conn) || conn.SetDeadline(time.Now().Add(observeTimeout)) != nil {
 		return
 	}
-	reader := bufio.NewReaderSize(conn, WorkerWireLimit)
+	var first [WorkerWireLimit]byte
+	n, fds, err := contactAncillary(conn, first[:])
+	if err != nil {
+		return
+	}
+	defer closeContactFDs(fds)
+	reader := bufio.NewReaderSize(io.MultiReader(bytes.NewReader(first[:n]), conn), WorkerWireLimit)
 	input, err := reader.ReadSlice('\n')
 	if err != nil {
 		return
 	}
-	if string(input) == observeRequest {
+	if string(input) == observeRequest && len(fds) == 0 {
 		_, _ = conn.Write(data)
 		return
 	}
@@ -288,14 +294,19 @@ func servePeer(ctx context.Context, conn *net.UnixConn, data []byte, worker *wor
 	}
 	var reply any
 	var request WorkerWireRequest
-	if decodeWorkerJSON(input, WorkerWireLimit, &request) == nil && request.valid() {
+	if len(fds) == 0 && decodeWorkerJSON(input, WorkerWireLimit, &request) == nil && request.valid() {
 		reply = worker.handle(ctx, request)
 	} else {
-		var irc IRCWireRequest
-		if decodeWorkerJSON(input, WorkerWireLimit, &irc) != nil || !irc.valid() {
-			return
+		var contact ContactRequest
+		if decodeWorkerJSON(input, WorkerWireLimit, &contact) == nil && contact.valid() {
+			reply = worker.handleContact(ctx, contact, fds)
+		} else {
+			var irc IRCWireRequest
+			if len(fds) != 0 || decodeWorkerJSON(input, WorkerWireLimit, &irc) != nil || !irc.valid() {
+				return
+			}
+			reply = worker.handleIRC(ctx, irc)
 		}
-		reply = worker.handleIRC(ctx, irc)
 	}
 	output, err := workerJSON(reply, WorkerWireLimit)
 	if err == nil && conn.SetWriteDeadline(time.Now().Add(observeTimeout)) == nil {

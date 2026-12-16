@@ -63,6 +63,27 @@ tasks and settings still apply. Existing persisted submissions keep their
 original authorization context for exact retries; new submissions use this
 clarified scope.
 
+## Snajpagent contacts
+
+In a managed Full Team, open **Settings** and find **Communication**. Choose
+another supported lead and select **Allow communication**. The leads use this
+IRC conversation for direct messages between their sessions. Each agent can
+find the contact with `irc_state` and address the other lead with `irc_send`.
+Either session can revoke access. If Settings still shows a pending IRC
+disconnect, select **Retry disconnect**. This closes only the connection for
+that approval. A later approval stays active. From the CLI, use
+`dev-session communication list SESSION --as-is --json` to read the approval ID,
+then run `dev-session communication revoke SESSION --as-is --peer PEER --grant-id ID`.
+Archiving or deleting either session ends approval.
+A revived, forked or recreated session needs its own approval.
+
+Stop or loss of either owner closes the contact. Select **Allow communication**
+again to reconnect under an approval that still matches both leads. A new
+connection starts with fresh streams. It does not replay messages. Each Team
+room keeps its own history and members. The portal and CLI can read retained
+Communication records. Fresh messages involving Snajpagent travel through the
+native contact, which requires two supported Snajpagent leads.
+
 ## Sending and reading
 
 The `session_communication` tool accepts `allow`, `revoke`, `list`, `send`,

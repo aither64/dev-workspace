@@ -243,7 +243,7 @@ module DevSession
       dev-session artifact add <name-or-slug> <path> [--label TEXT] [--as-is]
         Deprecated: session files appear automatically in Files.
       dev-session communication allow|revoke|list|send|reply|history <session> [--as-is]
-        [--peer SLUG] [--approval REFERENCE] [--message TEXT | --message-stdin]
+        [--peer SLUG] [--grant-id ID] [--approval REFERENCE] [--message TEXT | --message-stdin]
         [--message-id ID] [--reply-to ID] [--json]
       dev-session team list <name-or-slug> [--as-is] [--compact]
 	  dev-session team preset <name-or-slug> <package-team-id> [--as-is]
@@ -13972,6 +13972,7 @@ module DevSession
       OptionParser.new do |flags|
         flags.on('--as-is') { options[:as_is] = true }
         flags.on('--peer SLUG') { |v| request['peer'] = v }
+        flags.on('--grant-id ID') { |v| request['grantId'] = v }
         flags.on('--approval REFERENCE') { |v| request['approval'] = v }
         flags.on('--message TEXT') { |v| request['message'] = v }
         flags.on('--message-stdin') { options[:stdin] = true }

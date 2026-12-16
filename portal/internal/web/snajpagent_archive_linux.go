@@ -255,7 +255,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	last, communicationPlan, composer, err := readSnajpagentArchiveInputs(ctx, scope, ref, issued, proof, settled, services, menu, recheck, lead.Binding.Revision, continuity)
 	if err != nil || recheck(ctx) != nil ||
 		communicationPlan.cut.Digest != "" && (s.config.SnajpagentNew == nil || s.config.SnajpagentNew.CheckTeam == nil || s.config.SnajpagentNew.CheckTeam(ctx) != nil) ||
-		access.requireCommunicationExpired && communicationPlan.cut.Active {
+		access.requireCommunicationExpired && (communicationPlan.cut.Active || communicationPlan.cut.DisconnectPending) {
 		return sample, sessionlaunch.ErrHeld
 	}
 	reopen := func(ctx context.Context) error {
@@ -321,7 +321,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		if err != nil {
 			return SnajpagentArchiveSample{}, err
 		}
-		err = communicationPlan.expire(ctx, scope, ref, store, sample.CommunicationSHA256, recheck)
+		err = communicationPlan.expire(ctx, scope, ref, store, sample.CommunicationSHA256, false, recheck)
 		if err := errors.Join(err, store.Close(context.WithoutCancel(ctx))); err != nil {
 			return SnajpagentArchiveSample{}, err
 		}

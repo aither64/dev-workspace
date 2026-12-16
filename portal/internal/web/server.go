@@ -322,6 +322,7 @@ type pageData struct {
 	ProtectedResources           bool
 	ProtectedTeam                bool
 	ConversationScope            string
+	CommunicationScope           string
 	HasConversation              bool
 	CodexAutomaticGoalsSupported bool
 	GoalReadSupported            bool

@@ -603,6 +603,9 @@ func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, oper
 			} else if err := s.preflightSnajpagentStopRollover(ctx, access.transition, store, writer, target, *call.predecessor, pauseID, cancelID); err != nil {
 				return err
 			}
+			if _, err := fenceSnajpagentLeadContacts(ctx, access.host, writer); err != nil {
+				return err
+			}
 			call.intent.pauseID, call.intent.cancelID = pauseID, cancelID
 			return nil
 		},

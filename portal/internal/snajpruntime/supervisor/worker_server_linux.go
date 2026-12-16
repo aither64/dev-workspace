@@ -31,6 +31,7 @@ type workerServer struct {
 	ircRoom        *ircRoom
 	ircReleased    ircReleaseWitness
 	ircActivation  string
+	contacts       map[string]*contactConnection // writer mutation slot
 }
 
 type workerOutcomeWitness struct {

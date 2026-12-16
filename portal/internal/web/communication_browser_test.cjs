@@ -14,7 +14,13 @@ const {chromium, firefox, expect} = require("@playwright/test");
         if (request.method() === "POST") {
           const body = request.postDataJSON(); mutations.push(body);
           if (body.action === "allow") grants = [{id: "grant", a: {slug: "example"}, b: {slug: "peer"}, approvedBy: "example", approval: "User approved this pair in the portal"}];
-          else grants[0].revokedAt = "2026-10-28T12:00:00Z";
+          else {
+            const grant = grants.find(grant => grant.id === body.grantId);
+            assert(grant, "withdrawal must name the selected grant");
+            grant.revokedAt = "2026-10-28T12:00:00Z";
+            grant.reason = "Revoked by user";
+            delete grant.disconnectPending;
+          }
         }
         await route.fulfill({json: {candidates: ["peer"], grants, messages: [
           {id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", from: {slug: "peer", thread: "peer-thread"}, to: {slug: "example", thread: "thread-1"}, status: "delivered", createdAt: "2026-10-28T12:00:00Z", text: 'Shared session result <img src=x onerror="window.peerExecuted=true">', html: '<p>Shared <strong>session</strong> result &lt;img src=x&gt;</p>'},
@@ -61,12 +67,13 @@ const {chromium, firefox, expect} = require("@playwright/test");
       await page.locator('[data-settings-tab="automation"]').click();
       await expect(page.locator("#auto-archive-panel")).toBeVisible();
       await expect(page.locator("#settings-general")).toBeHidden();
-      await expect(page.locator(".settings-tabs")).toBeInViewport({ratio: 1});
+      const settingsCategories = page.getByRole("tablist", {name: "Settings categories", exact: true});
+      await expect(settingsCategories).toBeInViewport({ratio: 1});
       await page.goBack();
       await expect(page.locator("#settings-general")).toBeVisible();
       await page.goForward();
       await expect(page.locator("#settings-automation")).toBeVisible();
-      await expect(page.locator(".settings-tabs")).toBeInViewport({ratio: 1});
+      await expect(settingsCategories).toBeInViewport({ratio: 1});
       await page.locator('[data-settings-tab="automation"]').press("ArrowRight");
       await expect(page.locator('[data-settings-tab="notifications"]')).toBeFocused();
       await expect(page.locator("#session-notifications-enabled")).toBeVisible();
@@ -78,7 +85,7 @@ const {chromium, firefox, expect} = require("@playwright/test");
       await expect(panel).toContainText("Communication allowed in both directions");
       await panel.getByRole("button", {name: "Revoke access"}).click();
       await expect(panel).toContainText("Closed:");
-      assert.deepEqual(mutations, [{action: "allow", peer: "peer"}, {action: "revoke", peer: "peer"}]);
+      assert.deepEqual(mutations, [{action: "allow", peer: "peer"}, {action: "revoke", peer: "peer", grantId: "grant"}]);
       await expect(panel.locator("[data-communication-counts]")).toHaveText("1 sent · 1 received");
       await expect(panel).not.toContainText("Outbound CLI message");
       await expect(panel).not.toContainText("Shared session result");
@@ -89,6 +96,17 @@ const {chromium, firefox, expect} = require("@playwright/test");
       await page.evaluate(() => {location.hash = "communication";});
       await expect(panel).toBeVisible();
       await expect(page.locator('[data-session-tab="settings"]')).toHaveAttribute("aria-selected", "true");
+      grants = [
+        {...grants[0], disconnectPending: true, reason: "Revoked by user. IRC disconnect pending."},
+        {...grants[0], id: "replacement", approval: "New approval", revokedAt: undefined, reason: undefined},
+      ];
+      await page.reload();
+      await expect(panel).toContainText("Access revoked. IRC disconnect pending.");
+      await expect(panel.getByRole("button", {name: "Revoke access"})).toHaveCount(1);
+      await panel.getByRole("button", {name: "Retry disconnect"}).click();
+      await expect(panel.getByRole("button", {name: "Retry disconnect"})).toHaveCount(0);
+      await expect(panel.getByRole("button", {name: "Revoke access"})).toHaveCount(1);
+      assert.deepEqual(mutations.at(-1), {action: "revoke", peer: "peer", grantId: "grant"});
       assert.deepEqual(errors, []);
     } finally { await browser.close(); }
   }

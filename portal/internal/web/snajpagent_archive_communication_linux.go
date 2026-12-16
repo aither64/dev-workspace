@@ -269,7 +269,7 @@ func lookupArchiveCommunication(ctx context.Context, client *sessionview.Client,
 }
 
 func (p archiveCommunicationPlan) expire(ctx context.Context, scope SnajpagentReceiptScope, ref agentbackend.ConversationRef,
-	store *inputdelivery.ManagedStore, expected string, check func(context.Context) error,
+	store *inputdelivery.ManagedStore, expected string, contactsClosed bool, check func(context.Context) error,
 ) error {
 	if expected == "" || expected != p.cut.Digest || check(ctx) != nil {
 		return sessionlaunch.ErrHeld
@@ -308,7 +308,7 @@ func (p archiveCommunicationPlan) expire(ctx context.Context, scope SnajpagentRe
 			outcomes[attempt.row.Key.ExternalID] = string(attempt.proof.State)
 		}
 	}
-	if err := (communication.Service{Store: communications}).ExpireSnajpagentLifecycle(ctx, ref, expected, outcomes); err != nil {
+	if err := (communication.Service{Store: communications}).ExpireSnajpagentLifecycle(ctx, ref, expected, outcomes, contactsClosed); err != nil {
 		return err
 	}
 	return check(ctx)

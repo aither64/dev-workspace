@@ -140,3 +140,34 @@ a lost Start reply by inspecting that exact issued stage. A missing
 witness keeps the operation held. A partial Add or Ready may finish only
 for the exact next slot in the frozen roster prefix. The room coordinator
 proves every JOIN before enabling model work.
+
+## Approved native contacts
+
+A contact connects two current registered lead lineages under their saved
+Communication grant. Each lead must advertise `irc_contact_v1` on its
+owner-authenticated session view, and its matched supervisor must identify the
+same Ready lead. The controller orders the two slugs to select host and client.
+It allocates two Unix stream socketpairs and transfers the agent descriptor
+before the operator descriptor to each supervisor. The contact binding includes
+the grant generation, both conversation and owner identities, both supervisor
+invocations, and a fresh attempt ID. The endpoint name includes both registered
+slugs in host/client order and a digest of the binding. Native `irc_state`
+shows the opposite slug as `peer_session` so leads can distinguish contacts
+that use the same IRC nicks. The controller carries no chat payload.
+
+Each supervisor serializes its contact exchanges with Team exchanges on FD 5.
+The native v2 offer acknowledgment gives both descriptor identities in order.
+Activation keeps the same endpoint and transfer on that side. The operation
+succeeds only when both sides acknowledge that their native routes have joined.
+The supervisors hold shutdown descriptors and watch the exact grant and owner
+lifetimes. Stop, withdrawal and lifecycle drain shut down the streams before
+checking native release. An unread contact RELEASE timeout reserves FD 5 for
+that release. Retry reads the exact acknowledgment without resending the
+command. Control loss or a malformed reply fences the shared channel.
+
+A held or lost contact can reattach after an explicit operation confirms current
+consent, proves both owners and settles the former transfer. The route has no
+persistent delivery queue or replay. Stored Communication grants and historical
+message receipts keep their existing formats. Fresh portal delivery involving
+Snajpagent is disabled, including after a mixed-version restart of the portal
+onto a build that supports the native contact policy.

@@ -248,6 +248,16 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 	if err != nil || check(ctx) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
+	var contactsClosed bool
+	if team != nil && team.previous != nil && team.previous.Phase == "quiescing" && lead.Spec.Worker.IRCControl {
+		if matchingArchiveCohortOperation(options, *team.previous) != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
+		contactsClosed, err = fenceSnajpagentLeadContacts(ctx, host, lead)
+		if err != nil || check(ctx) != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
+	}
 	locks := snajpagentArchiveLocks{transition: options.Transition, creation: options.Creation, runtime: options.Runtime}
 	confirm := func(ctx context.Context, request sessionlifecycle.ArchiveRequest, current sessionlifecycle.StopTarget,
 		got snajpagentArchiveLocks,
@@ -293,7 +303,7 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		}
 		if team.previous != nil {
 			team.reconciled, err = reconcileSnajpagentArchiveCohort(ctx, options, scope, *team.previous, sample, team.cohort,
-				teamRead, attempts, teamCheck)
+				teamRead, attempts, contactsClosed, teamCheck)
 			if err != nil {
 				return zero, err
 			}

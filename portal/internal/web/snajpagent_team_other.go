@@ -27,6 +27,12 @@ func (s *Server) checkSnajpagentTeamOperator(context.Context, *http.Request) err
 
 func (s *Server) bindSnajpagentCommunication(*communication.Service) {}
 
+func (s *Server) borrowSnajpagentCommunicationLocks(*communication.Service, *piPackageInvocation) {}
+
+func (s *Server) checkSnajpagentCommunicationCandidate(context.Context, communication.EndpointRecord) error {
+	return communication.ErrSnajpagentNativeContact
+}
+
 func (s *Server) holdSnajpagentCommunicationRead(context.Context, communication.EndpointRecord) (func(), error) {
 	return nil, errors.New("communication backend is unavailable")
 }

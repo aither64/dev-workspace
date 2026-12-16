@@ -41,7 +41,7 @@ func freezeSnajpagentNewTeam(preset teamruntime.Preset, candidate *snajpagentNew
 func snajpagentNewTeamContextDigest(preset teamruntime.Preset) (string, error) {
 	team := snajpagentNewTeam{Preset: preset}
 	addresses := team.addresses()
-	_, digest, err := supervisor.TeamHostContext(preset.LeadInstructions, addresses)
+	_, digest, err := team.leadContext()
 	if err != nil {
 		return "", err
 	}
