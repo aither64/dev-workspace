@@ -282,6 +282,12 @@ func operationActive(op Operation) bool {
 	if op.Pi != nil {
 		return op.Pi.Launch.TerminatedAt == nil || op.Pi.Settlement == nil || op.Pi.Settlement.State != "settled"
 	}
+	// No worker observes termination for a turn that was never submitted.
+	// Keep unknown thread creation, uncertain sends and accepted turns fenced.
+	// Lifecycle retirement still needs its separate native idle proof.
+	if canceledPreparation(op) && (!op.Launch.CreateAttempted || op.Launch.ThreadID != "") && !HasUnresolvedEffects(op) {
+		return false
+	}
 	return op.Launch.TerminatedAt == nil && op.Disposition != "archived"
 }
 func validatePiTransition(old, next PiOperation) error {
