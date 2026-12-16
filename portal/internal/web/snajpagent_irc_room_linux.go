@@ -1,0 +1,284 @@
+//go:build linux
+
+package web
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"golang.org/x/sys/unix"
+)
+
+func (s *Server) finalizeSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, team *snajpagentNewTeam) error {
+	return s.openSnajpagentIRCRoom(ctx, config, team, false)
+}
+
+func (s *Server) inspectSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, team *snajpagentNewTeam) error {
+	return s.openSnajpagentIRCRoom(ctx, config, team, true)
+}
+
+func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, team *snajpagentNewTeam, statusOnly bool) (result error) {
+	op, err := OpenSnajpagentTeamScope(ctx, config, !statusOnly, !statusOnly, "", nil)
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, op.Close(ctx)) }()
+	grant, err := snajpagentRoomCohort(ctx, op, team)
+	if err != nil {
+		return err
+	}
+	lead := op.Custody
+	room, err := newSnajpagentIRCRoom(*op.Roster, lead.Supervisor, grant)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(op.Roster.RoomIRC, &room) {
+		if statusOnly || op.Roster.RoomIRC != nil || lead.Spec.Worker.Action != supervisor.WorkerStart {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		if _, err := op.teams.WriteSnajpagentIRCRoom(ctx, *op.Roster, room, op.Check); err != nil {
+			return err
+		}
+	}
+	// The supervisor opens its own exact read or write authority. In
+	// particular, the roster CAS above must drop runtime EX before FD 5.
+	if err := op.Close(ctx); err != nil {
+		return err
+	}
+	return exchangeSnajpagentIRCRoom(ctx, config, s.config.SnajpagentNew.HostHelper, lead, room, statusOnly)
+}
+
+func exchangeSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, helper string, lead sessionlaunch.LeadCustody,
+	room teamruntime.SnajpagentIRCRoom, statusOnly bool,
+) error {
+	host, err := hostcontroller.New(config.HostStateRoot, helper)
+	if err != nil {
+		return err
+	}
+	fresh, ready, _, err := observeSnajpagentHistoryOwner(ctx, host, lead)
+	if err != nil || room.SupervisorSHA256 != inputdelivery.Digest(ready.WorkerHost()) || room.State != "enabled" {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	exchange := func(operation, member, expected string) error {
+		reply, err := host.ExchangeIRC(ctx, fresh, ready, lead.Spec.WorkspaceUID, supervisor.IRCWireRequest{
+			Version: 2, Operation: operation, Host: ready.WorkerHost(), Member: member, Generation: room.Generation,
+		})
+		if err != nil || reply.Outcome != expected {
+			return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
+		}
+		return nil
+	}
+	if statusOnly {
+		return exchange(supervisor.IRCRoomStatus, "", "running")
+	}
+	for _, owner := range room.Owners[1:] {
+		if err := exchange(supervisor.IRCRoomAttach, owner.Address, "attached"); err != nil {
+			return err
+		}
+	}
+	return exchange(supervisor.IRCRoomRun, "", "running")
+}
+
+func newSnajpagentIRCRoom(roster teamruntime.SnajpagentRoster, host supervisor.Observation, grant supervisor.IRCRoomGrant) (teamruntime.SnajpagentIRCRoom, error) {
+	if len(grant.Owners) != len(roster.Members)+1 || len(grant.Owners) < 2 || grant.Owners[0].Ref.Member != "lead" ||
+		grant.Endpoint != snajpagentTeamIRCEndpoint(roster) || roster.IRC != nil {
+		return teamruntime.SnajpagentIRCRoom{}, teamruntime.ErrSnajpagentTeamHeld
+	}
+	hostSHA := inputdelivery.Digest(host.WorkerHost())
+	room := teamruntime.SnajpagentIRCRoom{State: "enabled", RosterRevision: roster.Revision, Endpoint: grant.Endpoint,
+		SupervisorSHA256: hostSHA, Generation: inputdelivery.Digest([]string{"full-team-irc-v2", roster.RootCreationID, hostSHA})[:32],
+		Owners: make([]teamruntime.SnajpagentIRCRoomOwner, 0, len(grant.Owners))}
+	for _, owner := range grant.Owners {
+		room.Owners = append(room.Owners, teamruntime.SnajpagentIRCRoomOwner{Address: owner.Ref.Member,
+			WorkerSHA256: inputdelivery.Digest(owner.Ref), Session: owner.Owner.SessionID, Instance: owner.Owner.InstanceID})
+	}
+	return room, nil
+}
+
+func (op *SnajpagentTeamScope) fullIRCTeam(ctx context.Context) (*snajpagentNewTeam, error) {
+	retained, err := openAdmittedSnajpagentReceipt(ctx, op.config.Scope, op.admit)
+	if err != nil {
+		return nil, err
+	}
+	defer retained.directory.Close()
+	return retained.receipt.Request.Team, nil
+}
+
+func snajpagentRoomCohort(ctx context.Context, op *SnajpagentTeamScope, expected *snajpagentNewTeam) (supervisor.IRCRoomGrant, error) {
+	var zero supervisor.IRCRoomGrant
+	team, err := op.fullIRCTeam(ctx)
+	if err != nil || team == nil || expected != nil && !reflect.DeepEqual(expected, team) || op.Roster == nil ||
+		len(team.Preset.Members) != len(team.AddIDs) || len(team.Preset.Members) != len(op.Roster.Members) ||
+		len(team.Preset.Members) == 0 || !snajpagentFixedIRCWorker(op.Custody.Spec.Worker) {
+		return zero, teamruntime.ErrSnajpagentTeamHeld
+	}
+	store, err := op.Delivery(ctx)
+	if err != nil {
+		return zero, err
+	}
+	grant := supervisor.IRCRoomGrant{Endpoint: snajpagentTeamIRCEndpoint(*op.Roster),
+		Owners: []supervisor.IRCRoomOwner{{Ref: op.Custody.Worker, Owner: op.Custody.Owner}}}
+	for i, selection := range team.Preset.Members {
+		member := op.Roster.Members[i]
+		if !reflect.DeepEqual(member.Selection, selection) || member.AddID != team.AddIDs[i] || member.Ready == nil {
+			return zero, teamruntime.ErrSnajpagentTeamHeld
+		}
+		current, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member, op.Custody)
+		if err != nil {
+			return zero, err
+		}
+		grant.Owners = append(grant.Owners, supervisor.IRCRoomOwner{Ref: current.WorkerRef, Owner: current.Worker.Owner})
+	}
+	return grant, op.Check(ctx)
+}
+
+func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervisor.IRCRoomAuthority {
+	match := func(host supervisor.Observation, request supervisor.IRCWireRequest) bool {
+		return host.Descriptor.Workspace == config.Scope.Workspace && host.Descriptor.AppStorePath == config.PackageRoot &&
+			request.Version == 2 && request.Host == host.WorkerHost()
+	}
+	return supervisor.IRCRoomAuthority{
+		Admit: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest, issue func(supervisor.IRCRoomGrant) error) (result error) {
+			if !match(host, request) {
+				return teamruntime.ErrSnajpagentTeamPolicy
+			}
+			scoped := config
+			scoped.Scope.Slug = host.Descriptor.Slug
+			progress, err := session.PendingLifecycleProgress(config.Scope.Workspace, scoped.Scope.Slug)
+			if err != nil {
+				return err
+			}
+			if progress != nil {
+				if request.Operation == supervisor.IRCRoomRelease {
+					return admitSnajpagentLifecycleIRCRoomRelease(ctx, scoped, host, request, issue)
+				}
+				return admitSnajpagentLifecycleIRCRoomRevive(ctx, scoped, host, request, issue)
+			}
+			write := request.Operation == supervisor.IRCRoomAttach || request.Operation == supervisor.IRCRoomRun
+			op, err := OpenSnajpagentTeamScope(ctx, scoped, write, false, "", nil)
+			if err != nil {
+				return err
+			}
+			defer func() { result = errors.Join(result, op.Close(ctx)) }()
+			if op.Custody.Supervisor != host || op.Roster == nil || op.Roster.RoomIRC == nil ||
+				op.Roster.RoomIRC.Generation != request.Generation {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+			grant, err := snajpagentRoomCohort(ctx, op, nil)
+			if err != nil {
+				return err
+			}
+			room, err := newSnajpagentIRCRoom(*op.Roster, host, grant)
+			if request.Operation == supervisor.IRCRoomRelease {
+				room.State = "closing"
+			}
+			if err != nil || !reflect.DeepEqual(room, *op.Roster.RoomIRC) {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+			return issue(grant)
+		},
+		Watch: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest, alive func() bool, arm func(func() error)) error {
+			if !match(host, request) {
+				return teamruntime.ErrSnajpagentTeamPolicy
+			}
+			return watchSnajpagentIRCRoom(ctx, config, host, request, alive, arm)
+		},
+		Fence: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest) error {
+			if !match(host, request) {
+				return teamruntime.ErrSnajpagentTeamPolicy
+			}
+			teams, err := teamruntime.NewStore(config.Scope.UserStateRoot, config.Scope.Workspace)
+			if err != nil {
+				return err
+			}
+			slug := host.Descriptor.Slug
+			unlock, err := teams.LockOperation(ctx, slug)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			roster, err := teams.LoadSnajpagent(slug)
+			if err != nil || !matchesSnajpagentRoomAuthority(roster, host, request) {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+			room := *roster.RoomIRC
+			if room.State != "enabled" {
+				return nil
+			}
+			room.State = "closing"
+			_, err = teams.WriteSnajpagentIRCRoom(ctx, roster, room, func(ctx context.Context) error { return ctx.Err() })
+			return err
+		},
+	}
+}
+
+func matchesSnajpagentRoomAuthority(roster teamruntime.SnajpagentRoster, host supervisor.Observation, request supervisor.IRCWireRequest) bool {
+	return roster.RoomIRC != nil && roster.SessionIncarnation == host.Descriptor.Incarnation &&
+		roster.RoomIRC.Generation == request.Generation && roster.RoomIRC.SupervisorSHA256 == inputdelivery.Digest(request.Host)
+}
+
+func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, host supervisor.Observation,
+	request supervisor.IRCWireRequest, alive func() bool, arm func(func() error),
+) error {
+	teams, err := teamruntime.NewStore(config.Scope.UserStateRoot, config.Scope.Workspace)
+	if err != nil || len(config.IRCWatchPaths) == 0 {
+		return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
+	}
+	slug, workspace := host.Descriptor.Slug, config.Scope.Workspace
+	config.Scope.Slug = slug
+	locks := filepath.Join(workspace, "worktrees", ".locks")
+	check := func(ctx context.Context) error {
+		if !alive() {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		roster, err := teams.LoadSnajpagent(slug)
+		if err != nil || !matchesSnajpagentRoomAuthority(roster, host, request) || roster.RoomIRC.State != "enabled" {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		progress, err := session.PendingLifecycleProgress(workspace, slug)
+		if err != nil {
+			return err
+		}
+		if progress != nil {
+			return checkSnajpagentLifecycleIRCRoomWatch(ctx, config, host, request)
+		}
+		path := filepath.Join(config.Scope.UserStateRoot, "transition.lock")
+		lock, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+			return err
+		}
+		return config.Check(ctx, lock, true)
+	}
+	digest := sha256.Sum256([]byte(workspace))
+	paths := append(slices.Clone(config.IRCWatchPaths),
+		filepath.Join(config.Scope.UserStateRoot, "session-backends", hex.EncodeToString(digest[:]), slug+".json"),
+		filepath.Join(userstate.WorkspaceDirectory(config.Scope.UserStateRoot, "codex-teams", workspace), slug+".json"),
+		filepath.Join(config.AuthorityDir, slug+".lock"), filepath.Join(locks, slug+".archive.json"), filepath.Join(locks, slug+".removal.json"))
+	watch, err := watchIRCAuthority(paths)
+	if err != nil {
+		return err
+	}
+	defer watch.close()
+	if err := errors.Join(check(ctx), watch.drain()); err != nil {
+		return err
+	}
+	arm(watch.drain)
+	return watch.wait(ctx, check)
+}

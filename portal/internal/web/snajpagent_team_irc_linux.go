@@ -35,6 +35,7 @@ func (s *Server) setSnajpagentIRC(ctx context.Context, w http.ResponseWriter, co
 		}
 	}()
 	if observed.Roster == nil || !observed.Custody.Spec.Worker.IRCControl ||
+		observed.Custody.Spec.Worker.HostContextSHA256 != "" ||
 		enable && !snajpagentFixedIRCWorker(observed.Custody.Spec.Worker) {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}

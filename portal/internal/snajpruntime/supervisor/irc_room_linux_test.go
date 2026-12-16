@@ -1,0 +1,263 @@
+//go:build linux
+
+package supervisor
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"golang.org/x/sys/unix"
+)
+
+func TestIRCRoomRequiresBothJoinedRoles(t *testing.T) {
+	agent := sessionview.IRCObservation{Route: sessionview.IRCRoute{Room: "#team", Identity: "agent"}, Connected: true, Joined: true}
+	operator := agent
+	operator.Route.Identity = "operator"
+	wrongRoom, connecting := operator, operator
+	wrongRoom.Route.Room = "#contact"
+	connecting.Joined = false
+	for _, c := range []struct {
+		name   string
+		routes []sessionview.IRCObservation
+		want   bool
+	}{
+		{"both", []sessionview.IRCObservation{agent, operator}, true},
+		{"only agent", []sessionview.IRCObservation{agent}, false},
+		{"wrong room", []sessionview.IRCObservation{agent, wrongRoom}, false},
+		{"partial join", []sessionview.IRCObservation{agent, connecting}, false},
+		{"ambiguous operator", []sessionview.IRCObservation{agent, operator, operator}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := joinedIRCRoom(c.routes); got != c.want {
+				t.Fatalf("joined = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestIRCRoomRunRecoversJoinObservationWithoutReissuing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	watch, stop := context.WithCancel(ctx)
+	defer stop()
+	const endpoint = "team/3f46cfabf6f74080a17c829e4f6e0015"
+	worker := workerServer{ircWriters: make(map[string]*ircWriter), teamContext: ctx}
+	room := &ircRoom{generation: strings.Repeat("a", 32), grant: IRCRoomGrant{Endpoint: endpoint},
+		pairs: make(map[string]*ircPair), run: make(map[string]*ircRoomCommand), watch: watch, stop: stop,
+		drain: func() error { return nil }, hostAttached: true}
+	worker.ircRoom = room
+	peers := make(map[string]*ircWriter)
+	addresses := []string{"lead", "implementer0", "implementer1"}
+	closing := false
+	fences := 0
+	worker.team = &TeamAuthority{RoomIRC: IRCRoomAuthority{
+		Admit: func(ctx context.Context, _ Observation, request IRCWireRequest, issue func(IRCRoomGrant) error) error {
+			if (request.Operation == IRCRoomRelease) != closing {
+				return ErrIdentity
+			}
+			return issue(room.grant)
+		},
+		Watch: func(context.Context, Observation, IRCWireRequest, func() bool, func(func() error)) error {
+			return ErrIdentity // The fixture starts after the watch is armed.
+		},
+		Fence: func(context.Context, Observation, IRCWireRequest) error {
+			fences++
+			closing = true
+			return nil
+		},
+	}}
+	for i, address := range addresses {
+		parent, file, err := newWriterChannel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = parent.Close() })
+		peer, err := net.FileConn(file)
+		file.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = peer.Close() })
+		owner := ownerlaunch.Owner{PID: int32(os.Getpid())}
+		writer := &ircWriter{owner: owner, channel: parent, version: 2, paired: true}
+		worker.ircWriters[address] = writer
+		peers[address] = &ircWriter{owner: owner, channel: peer.(*net.UnixConn), version: 2}
+		ref := WorkerRequestRef{Member: address}
+		room.grant.Owners = append(room.grant.Owners, IRCRoomOwner{Ref: ref, Owner: owner})
+		witness := workerOutcomeWitness{ref: ref, receipt: WorkerReceipt{State: WorkerReady, Owner: owner}}
+		if i == 0 {
+			worker.managedReady.Store(&witness)
+			continue
+		}
+		worker.memberOutcomes.Store(address, witness)
+		host := worker.ircWriters["lead"]
+		host.transfer, writer.transfer = uint64(i), 1
+		pair := &ircPair{writers: [2]*ircWriter{host, writer}, streams: [2][2]int{{-1, -1}, {-1, -1}},
+			offers: [2]ircFrame{host.frame(0, ircOffer, host.transfer, endpoint), writer.frame(1, ircOffer, writer.transfer, endpoint)}}
+		t.Cleanup(pair.shutdownStreams)
+		for role := range pair.streams {
+			streams, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pair.streams[role] = streams
+		}
+		room.pairs[address] = pair
+	}
+	request := IRCWireRequest{Version: 2, Operation: IRCRoomRun, Host: worker.scope.Host.WorkerHost(), Generation: room.generation}
+	for _, observation := range []error{io.ErrUnexpectedEOF, ErrIdentity} {
+		held := worker.handleIRCRoomRequest(ctx, request, func(context.Context, *ircRoom) error { return observation })
+		if held.Outcome != "held" || !room.live() || closing || fences != 0 || len(room.run) != 0 {
+			t.Fatalf("failed JOIN proof %v changed the admitted room: %v, live %v, closing %v, fences %d, RUNs %d",
+				observation, held.Outcome, room.live(), closing, fences, len(room.run))
+		}
+		for _, address := range addresses[1:] {
+			pair := room.pairs[address]
+			attach := request
+			attach.Operation, attach.Member = IRCRoomAttach, address
+			if result := worker.handleIRCRoom(ctx, attach); result.Outcome != "attached" || room.pairs[address] != pair || !pair.streamsLive() {
+				t.Fatalf("exact retry did not retain the live pair for %s: %v", address, result.Outcome)
+			}
+		}
+		for address, peer := range peers {
+			if err := assertNoIRCRoomFrame(peer.channel); err != nil {
+				t.Fatalf("failed JOIN proof or repeated attach sent control to %s: %v", address, err)
+			}
+		}
+	}
+	joinProof := func(context.Context, *ircRoom) error { return nil }
+	respond := func(address string, side, command, response byte, transfer uint64) {
+		t.Helper()
+		peer := peers[address]
+		if err := readIRCFrame(ctx, peer, peer.frame(side, command, transfer, endpoint)); err != nil {
+			t.Fatal(err)
+		}
+		frame := peer.frame(side, response, transfer, endpoint)
+		if err := writeWriterPacket(ctx, peer.channel, frame[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replies := make(chan IRCWireReply, 1)
+	go func() { replies <- worker.handleIRCRoomRequest(ctx, request, joinProof) }()
+	respond("implementer0", 1, ircRun, ircRunning, 0)
+	if err := assertNoIRCRoomFrame(peers["lead"].channel); err != nil {
+		t.Fatal("lead got a frame before last member RUNNING", err)
+	}
+	respond("implementer1", 1, ircRun, ircRunning, 0)
+	respond("lead", 0, ircRun, ircRunning, 0)
+	if outcome := (<-replies).Outcome; outcome != "running" || !room.running {
+		t.Fatalf("recovered RUN: %s, running %v", outcome, room.running)
+	}
+	if outcome := worker.handleIRCRoomRequest(ctx, request, joinProof).Outcome; outcome != "running" {
+		t.Fatalf("exact RUN retry: %s", outcome)
+	}
+	for address, peer := range peers {
+		if err := assertNoIRCRoomFrame(peer.channel); err != nil {
+			t.Fatalf("retry sent another RUN for %s: %v", address, err)
+		}
+	}
+	closing = true
+	release := request
+	release.Operation = IRCRoomRelease
+	go func() { replies <- worker.handleIRCRoom(ctx, release) }()
+	for i, address := range addresses[1:] {
+		respond("lead", 0, ircRelease, ircReleased, uint64(i+1))
+		respond(address, 1, ircRelease, ircReleased, 1)
+	}
+	respond("lead", 0, ircRelease, ircReleased, 0)
+	if outcome := (<-replies).Outcome; outcome != "released" || !room.released || room.live() || len(room.pairs) != 0 {
+		t.Fatalf("exact room closure after retry: %s, released %v, live %v, links %d", outcome, room.released, room.live(), len(room.pairs))
+	}
+}
+
+func assertNoIRCRoomFrame(conn *net.UnixConn) error {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var readErr error
+	err = raw.Control(func(fd uintptr) {
+		_, _, _, _, readErr = unix.Recvmsg(int(fd), make([]byte, len(ircFrame{})), nil, unix.MSG_DONTWAIT)
+	})
+	if err == nil && !errors.Is(readErr, unix.EAGAIN) {
+		return errors.New("control socket was readable")
+	}
+	return err
+}
+
+func TestIRCRoomWireSeparatesPairAndRoomOperations(t *testing.T) {
+	host := WorkerHostRef{InstanceID: "838162ff-5b58-495c-b5c4-5e1ba54ac19d", RequestID: "35f54ad9-3d4d-40bc-9379-c58e87b31e0a",
+		Digest: strings.Repeat("c", 64), BootID: "b2637cb7-17f0-424c-8a3d-368bd2cdcb7c", InvocationID: strings.Repeat("d", 32),
+		PID: 1, PIDStart: "1"}
+	for _, c := range []struct {
+		version int
+		op      string
+		member  string
+		want    bool
+	}{
+		{1, "irc-activate", "implementer0", true},
+		{1, IRCRoomRun, "", false},
+		{2, "irc-activate", "implementer0", false},
+		{2, IRCRoomRun, "", true},
+		{2, IRCRoomRelease, "", true},
+		{2, IRCRoomStatus, "", true},
+		{2, IRCRoomOperator, "", true},
+		{2, IRCRoomStatus, "implementer0", false},
+		{2, IRCRoomAttach, "implementer0", true},
+		{2, IRCRoomAttach, "lead", false},
+	} {
+		r := IRCWireRequest{Version: c.version, Operation: c.op, Member: c.member, Host: host, Generation: strings.Repeat("e", 32)}
+		if _, err := r.Encode(); (err == nil) != c.want {
+			t.Errorf("v%d %s %q: %v", c.version, c.op, c.member, err)
+		}
+	}
+}
+
+func TestIRCRoomLateRUNReceiptCannotAuthorizeAnotherCommand(t *testing.T) {
+	parent, file, err := newWriterChannel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	peer, err := net.FileConn(file)
+	file.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	owner := ownerlaunch.Owner{PID: int32(os.Getpid())}
+	writer := &ircWriter{owner: owner, channel: parent, version: 2}
+	receiver := &ircWriter{owner: owner, channel: peer.(*net.UnixConn), version: 2}
+	const endpoint = "team/3f46cfabf6f74080a17c829e4f6e0015"
+	var run, release ircRoomCommand
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	err = run.exchange(ctx, writer, 0, ircRun, ircRunning, endpoint, nil)
+	cancel()
+	if err == nil || !run.issued || run.proved || !writer.hasPendingIRC() {
+		t.Fatalf("first RUN should be issued with an unknown result: %v", err)
+	}
+	if err := release.exchange(t.Context(), writer, 0, ircRelease, ircReleased, endpoint, nil); !errors.Is(err, ErrIdentity) || release.issued {
+		t.Fatalf("release consumed an unrelated pending command: %v", err)
+	}
+	if err := readIRCFrame(t.Context(), receiver, receiver.frame(0, ircRun, 0, endpoint)); err != nil {
+		t.Fatal(err)
+	}
+	late := receiver.frame(0, ircRunning, 0, endpoint)
+	if err := writeWriterPacket(t.Context(), receiver.channel, late[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.exchange(t.Context(), writer, 0, ircRun, ircRunning, endpoint, nil); err != nil || writer.hasPendingIRC() {
+		t.Fatalf("late RUNNING did not settle the original command: %v", err)
+	}
+	if err := assertNoIRCRoomFrame(receiver.channel); err != nil {
+		t.Fatal("late-receipt recovery sent a second frame", err)
+	}
+}

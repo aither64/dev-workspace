@@ -21,9 +21,22 @@ type IRCWireRequest struct {
 }
 
 func (r IRCWireRequest) valid() bool {
-	return r.Version == 1 && r.Host.valid() && r.Member != "lead" && memberName.MatchString(r.Member) &&
-		(idPattern.MatchString(r.Generation) || invocationPattern.MatchString(r.Generation)) &&
-		(r.Operation == "irc-activate" || r.Operation == "irc-release")
+	if !r.Host.valid() || !(idPattern.MatchString(r.Generation) || invocationPattern.MatchString(r.Generation)) {
+		return false
+	}
+	switch r.Version {
+	case 1:
+		return r.Member != "lead" && memberName.MatchString(r.Member) &&
+			(r.Operation == "irc-activate" || r.Operation == "irc-release")
+	case 2:
+		switch r.Operation {
+		case IRCRoomAttach:
+			return r.Member != "lead" && memberName.MatchString(r.Member)
+		case IRCRoomRun, IRCRoomStatus, IRCRoomOperator, IRCRoomRelease:
+			return r.Member == ""
+		}
+	}
+	return false
 }
 
 func (r IRCWireRequest) Encode() ([]byte, error) {
@@ -40,10 +53,14 @@ type IRCWireReply struct {
 
 func DecodeIRCReply(input []byte, request IRCWireRequest) (IRCWireReply, error) {
 	var out IRCWireReply
-	if !request.valid() || decodeWorkerJSON(input, WorkerWireLimit, &out) != nil || out.Request != request ||
-		(out.Outcome != "attached" && out.Outcome != "released" && out.Outcome != "held") ||
-		(out.Outcome == "attached" && request.Operation != "irc-activate") ||
-		(out.Outcome == "released" && request.Operation != "irc-release") {
+	if !request.valid() || decodeWorkerJSON(input, WorkerWireLimit, &out) != nil || out.Request != request {
+		return IRCWireReply{}, ErrIdentity
+	}
+	want := map[string]string{
+		"irc-activate": "attached", "irc-release": "released",
+		IRCRoomAttach: "attached", IRCRoomRun: "running", IRCRoomStatus: "running", IRCRoomOperator: "running", IRCRoomRelease: "released",
+	}
+	if out.Outcome != "held" && out.Outcome != want[request.Operation] {
 		return IRCWireReply{}, ErrIdentity
 	}
 	return out, nil
@@ -65,6 +82,9 @@ type ircReleaseWitness struct {
 type IRCGrant func(ctx context.Context, host Observation, wire IRCWireRequest, cohort IRCCohort, issue func(endpoint string) error) error
 
 func (s *workerServer) handleIRC(ctx context.Context, request IRCWireRequest) IRCWireReply {
+	if request.Version == 2 {
+		return s.handleIRCRoom(ctx, request)
+	}
 	reply := IRCWireReply{Request: request, Outcome: "held"}
 	if request.Host != s.scope.Host.WorkerHost() || s.team == nil || s.team.GrantIRC == nil || s.team.WatchIRC == nil || s.team.FenceLostIRC == nil {
 		return reply
@@ -82,7 +102,7 @@ func (s *workerServer) handleIRC(ctx context.Context, request IRCWireRequest) IR
 	}
 	cohort := IRCCohort{LeadRef: lead.ref, MemberRef: member.ref, Lead: lead.receipt, Member: member.receipt}
 	host, client := s.ircWriters["lead"], s.ircWriters[request.Member]
-	if host == nil || client == nil || host.owner != cohort.Lead.Owner || client.owner != cohort.Member.Owner {
+	if host == nil || client == nil || host.version == 2 || client.version == 2 || host.owner != cohort.Lead.Owner || client.owner != cohort.Member.Owner {
 		return reply
 	}
 	grant := func(ctx context.Context, issue func(string) error) error {

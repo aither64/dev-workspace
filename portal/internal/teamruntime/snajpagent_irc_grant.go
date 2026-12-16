@@ -50,7 +50,7 @@ func (g SnajpagentIRCGrant) valid(r SnajpagentRoster) bool {
 // caller keeps transition, runtime and Team exclusion through the write.
 func (s *Store) WriteSnajpagentIRCGrant(ctx context.Context, roster SnajpagentRoster, next SnajpagentIRCGrant, check func(context.Context) error) (SnajpagentRoster, error) {
 	var zero SnajpagentRoster
-	if check == nil || roster.Workspace != s.workspace || roster.Validate() != nil || !next.valid(roster) {
+	if check == nil || roster.Workspace != s.workspace || roster.Validate() != nil || roster.RoomIRC != nil || !next.valid(roster) {
 		return zero, errSnajpagentRosterConflict
 	}
 	previous := roster.IRC

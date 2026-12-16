@@ -385,7 +385,7 @@ type pageData struct {
 	ProtectedProviderSettings         string
 	ProtectedProviderWrite            bool
 	TeamIRCMember, TeamIRCGeneration  string
-	TeamIRCSaved                      bool
+	TeamIRCSaved, TeamIRCAutomatic    bool
 	TeamOperatorScope                 string
 }
 

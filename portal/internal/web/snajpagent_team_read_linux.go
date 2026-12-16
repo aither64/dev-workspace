@@ -17,6 +17,7 @@ import (
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -355,7 +356,14 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 		view.Rows = append(view.Rows, row)
 	}
 	data.TeamIRCSaved = roster.Revision != 0 && snajpagentFixedIRCWorker(lead.custody.Spec.Worker)
-	if roster.IRC != nil && roster.IRC.State != "revoked" {
+	data.TeamIRCAutomatic = lead.receipt.Request.Team != nil
+	if data.TeamIRCAutomatic {
+		view.CanAdd = false
+		if room := roster.RoomIRC; room != nil && room.State == "enabled" &&
+			room.SupervisorSHA256 == inputdelivery.Digest(lead.custody.Supervisor.WorkerHost()) {
+			data.TeamIRCGeneration = room.Generation
+		}
+	} else if roster.IRC != nil && roster.IRC.State != "revoked" {
 		data.TeamIRCMember, data.TeamIRCGeneration = roster.IRC.Member, roster.IRC.Generation
 	}
 	data.TeamView, data.ProtectedTeam, data.TeamExecutionAccess = view, true, "full_access"

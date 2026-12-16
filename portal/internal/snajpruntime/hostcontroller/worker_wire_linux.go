@@ -104,15 +104,16 @@ func (c *Controller) ExchangeIRC(ctx context.Context, fresh HostObservation, rea
 	if err != nil || request.Host != ready.WorkerHost() {
 		return supervisor.IRCWireReply{}, ErrIdentity
 	}
-	body, err := c.exchangeVerifiedSupervisor(ctx, fresh, ready, uid, data, supervisor.WorkerWireLaunchWait, false, true)
+	effect := request.Operation != supervisor.IRCRoomStatus && request.Operation != supervisor.IRCRoomOperator
+	body, err := c.exchangeVerifiedSupervisor(ctx, fresh, ready, uid, data, supervisor.WorkerWireLaunchWait, false, effect)
 	if err != nil {
 		return supervisor.IRCWireReply{}, err
 	}
 	reply, err := supervisor.DecodeIRCReply(body, request)
-	if err != nil {
+	if err != nil && effect {
 		return supervisor.IRCWireReply{}, fmt.Errorf("%w: %w", ErrWorkerUnknown, err)
 	}
-	return reply, nil
+	return reply, err
 }
 
 func (c *Controller) exchangeVerifiedSupervisor(ctx context.Context, fresh HostObservation, ready supervisor.Observation,
