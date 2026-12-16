@@ -47,6 +47,10 @@ type SnajpagentArchiveRecord struct {
 	CompletedResume *sessionlaunch.ManagedResumeRecord  `json:"completed_resume,omitempty"`
 }
 
+func (r SnajpagentArchiveRecord) nativeTeamFallback() bool {
+	return r.Cohort != nil && r.Cohort.NativeTeamFallback
+}
+
 // Valid requires the exact lifecycle scope and every projected stopped key.
 func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 	journal := r.LeadCut().Journal
@@ -406,7 +410,8 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 		retained.facts.ReceiptSHA256 != record.Sample.ReceiptSHA256 ||
 		!snajpagentArchiveOriginSupported(retained.receipt, installed != nil && installed.ManagedSessionV1) ||
 		retained.receipt.Request.Fork != nil && record.Cohort != nil ||
-		(retained.receipt.Request.Team != nil) != (record.Cohort != nil && record.Cohort.RoomIRC != nil) {
+		(retained.receipt.Request.Team != nil) != (record.Cohort != nil && record.Cohort.RoomIRC != nil) ||
+		retained.receipt.Snajpagent.NativeTeamFallback != record.nativeTeamFallback() {
 		return nil, sessionlaunch.ErrHeld
 	}
 	binding := session.BackendBinding{Schema: 1, Backend: snajpagentNewBackend,
@@ -454,7 +459,7 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 		return nil, sessionlaunch.ErrHeld
 	}
 	lead, err := openSnajpagentArchivedPredecessor(ctx, scope, original, record)
-	if err != nil {
+	if err != nil || lead.Spec.Worker.NativeTeamFallback != record.nativeTeamFallback() {
 		return nil, err
 	}
 	archived.leadContinuity, err = loadSnajpagentLeadWriterContinuity(ctx, scope, lead, &record)

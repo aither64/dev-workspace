@@ -20,6 +20,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
 )
@@ -306,6 +307,18 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 		paths.HostProfile == options.hostProfile && paths.AuthorityDir == options.authorityDir {
 		services.CheckTeam = func(ctx context.Context) error {
 			return errors.Join(check(ctx), paths.check(ctx, options.packageRoot, authority, ""))
+		}
+		services.CheckNativeTeamFallback = func(ctx context.Context) error {
+			if services.CheckTeam(ctx) != nil {
+				return errSnajpagentArchive
+			}
+			if supported, err := supervisor.ReadNativeTeamMarker(options.packageRoot); err != nil || !supported {
+				return errSnajpagentArchive
+			}
+			if supported, err := supervisor.ReadNativeTeamFallbackMarker(options.packageRoot); err != nil || !supported {
+				return errSnajpagentArchive
+			}
+			return ctx.Err()
 		}
 	}
 	config := portalweb.Config{CheckSnajpagentColdAdmission: cold, Workspace: options.workspace, WorkspaceName: options.workspaceName,

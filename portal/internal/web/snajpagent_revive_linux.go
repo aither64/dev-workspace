@@ -57,7 +57,7 @@ func PreflightSnajpagentArchivedResume(ctx context.Context, options SnajpagentAr
 	if err != nil || launch.Owner != sample.Owner || launch.Predecessor != sample.Worker {
 		return "", sessionlaunch.ErrHeld
 	}
-	if _, err := snajpagentManagedResumeCut(record, launch.Request.AllowPrimarySelection); err != nil {
+	if _, err := snajpagentManagedResumeCut(record, launch.Request); err != nil {
 		return "", err
 	}
 	server := Server{config: options.Config}
@@ -115,10 +115,14 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 		return sessionlaunch.ErrHeld
 	}
 	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
-	worker, menu := launch.Request, installed.SelectionMenu
-	if receipt.Request.Fork != nil || receipt.Request.Team != nil {
-		// Inherited and Full Team origins always use their original fixed provider lane.
-		menu = nil
+	worker := launch.Request
+	var menu *providerconfig.LaunchMenu
+	if worker.AllowPrimarySelection || worker.NativeTeamFallback {
+		menu = installed.SelectionMenu
+		if menu == nil || len(menu.Profiles) != 2 || menu.Profiles[0].Native != providerconfig.Gateway ||
+			menu.Profiles[1].Native != providerconfig.Subscription {
+			return sessionlaunch.ErrHeld
+		}
 	}
 	if err != nil || receipt.ReceiptID != sample.ReceiptID || planDigest(string(raw)) != sample.ReceiptSHA256 ||
 		receipt.operationID() != sample.InitialRequestID ||
@@ -126,8 +130,10 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 		worker.ConfigDigest != receipt.Snajpagent.ConfigDigest || worker.IRCControl != (receipt.Snajpagent.IRCControlVersion != 0) ||
 		!matchesSnajpagentNewTeamWorker(worker, receipt.Request.Team) ||
 		worker.GoalPolicyV1 != receipt.Snajpagent.GoalPolicyV1 ||
-		worker.AllowPrimarySelection != (menu != nil) || worker.IRCControl && (installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) ||
-		menu != nil && (len(menu.Profiles) != 2 || menu.Profiles[0].Native != providerconfig.Gateway || menu.Profiles[1].Native != providerconfig.Subscription) {
+		worker.AllowPrimarySelection && (receipt.Request.Team != nil || receipt.Request.Fork != nil) ||
+		worker.NativeTeamFallback != receipt.Snajpagent.NativeTeamFallback ||
+		worker.NativeTeamFallback && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil) ||
+		worker.IRCControl && (installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) {
 		return sessionlaunch.ErrHeld
 	}
 	if fork := receipt.Request.Fork; fork != nil {
@@ -151,10 +157,18 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 	if err != nil || !bytes.Equal(ini, launch.Config) {
 		return sessionlaunch.ErrHeld
 	}
-	if receipt.Request.Fork != nil || receipt.Request.Team != nil {
-		return checkInstalledSnajpagentEnrollment(ctx, config, installed)
+	if worker.NativeTeamFallback {
+		if s.checkSnajpagentProviderMenu(ctx) != nil || installed.CheckSubscriptionEnrollment == nil {
+			return sessionlaunch.ErrHeld
+		}
+		state, err := installed.CheckSubscriptionEnrollment(ctx)
+		if err != nil || state != EnrollmentValid {
+			return sessionlaunch.ErrHeld
+		}
+	} else if menu != nil {
+		return s.admitInstalledSnajpagentConfig(ctx, config, receipt)
 	}
-	return s.admitInstalledSnajpagentConfig(ctx, config, receipt)
+	return checkInstalledSnajpagentEnrollment(ctx, config, installed)
 }
 
 func snajpagentArchiveDigest(record SnajpagentArchiveRecord) (string, error) {
@@ -189,7 +203,8 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		return zero, sessionlaunch.ErrHeld
 	}
 	record, _, err := readSnajpagentArchivedRecord(scope, options.ArchiveOperationID)
-	if err != nil || record.Receipt == nil || record.Phase != "drained" {
+	if err != nil || record.Receipt == nil || record.Phase != "drained" ||
+		record.nativeTeamFallback() && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	archiveSHA256, err := snajpagentArchiveDigest(record)
@@ -283,7 +298,8 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	if err != nil {
 		return zero, err
 	}
-	if predecessor.Spec.Descriptor.AppStorePath != config.PackageRoot {
+	if predecessor.Spec.Descriptor.AppStorePath != config.PackageRoot ||
+		predecessor.Spec.Worker.NativeTeamFallback != record.nativeTeamFallback() {
 		return zero, sessionlaunch.ErrHeld
 	}
 	requireTeam = requireTeam || predecessor.Spec.Worker.IRCControl
@@ -304,6 +320,10 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		sample.ReadySHA256 != hex.EncodeToString(readyDigest[:]) {
 		return zero, sessionlaunch.ErrHeld
 	}
+	cut, err := snajpagentManagedResumeCut(record, predecessor.Spec.Worker)
+	if err != nil {
+		return zero, err
+	}
 	if fullRoom && teamRead.roster.RoomIRC != nil && teamRead.roster.RoomIRC.State == "enabled" {
 		current, err := OpenSnajpagentTeamLead(ctx, scope, binding, admit, teamRead.verify)
 		if err != nil || !matchesSnajpagentRoomReviveLink(ctx, scope, current, record, options.OperationID, archiveSHA256) {
@@ -318,10 +338,6 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	if err != nil || checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, continuity) != nil ||
 		installed.ManagedSessionV1 && verifySnajpagentArchivedCommunication(ctx, scope, sample, continuity, check, installed.deliveryStoreVersion()) != nil {
 		return zero, sessionlaunch.ErrHeld
-	}
-	cut, err := snajpagentManagedResumeCut(record, predecessor.Spec.Worker.AllowPrimarySelection)
-	if err != nil {
-		return zero, err
 	}
 	controller := snajpagentContinuityController(scope)
 	controller.Host, controller.Worker, controller.RequireInstalledStartAdmission = host, host, true
@@ -507,20 +523,29 @@ func newSnajpagentManagedResume(operation string, predecessor sessionlaunch.Lead
 	return sessionlaunch.ManagedResumeSpec{OperationID: operation, Spec: next}, nil
 }
 
-func snajpagentManagedResumeCut(record SnajpagentArchiveRecord, selectable bool) (string, error) {
-	if record.Receipt == nil || record.Receipt.Status != sessionview.Prepared || !record.Receipt.ScopedFor(record.Request) {
+func snajpagentManagedResumeCut(record SnajpagentArchiveRecord, worker supervisor.WorkerRequest) (string, error) {
+	if worker.NativeTeamFallback != record.nativeTeamFallback() || record.Receipt == nil || record.Receipt.Status != sessionview.Prepared || !record.Receipt.ScopedFor(record.Request) {
 		return "", sessionlaunch.ErrHeld
 	}
 	proof, journal := record.Receipt.Proof, record.LeadCut().Journal
 	if !proof.DirectCovered || proof.InitialSequence != record.Sample.InitialSequence ||
-		proof.InitialRequestID != record.Sample.InitialRequestID || selectable != (proof.AuthRevision != "") {
+		proof.InitialRequestID != record.Sample.InitialRequestID || (worker.AllowPrimarySelection || worker.NativeTeamFallback) != (proof.AuthRevision != "") {
 		return "", sessionlaunch.ErrHeld
+	}
+	if worker.NativeTeamFallback {
+		for _, member := range record.Cohort.Members {
+			if member.Receipt == nil || member.Receipt.Status != sessionview.Prepared || !member.Receipt.ScopedFor(member.Request) ||
+				!member.matchesProof(member.Receipt.Proof, true) || !member.Receipt.Proof.DirectCovered ||
+				member.Receipt.Proof.AuthRevision != proof.AuthRevision {
+				return "", sessionlaunch.ErrHeld
+			}
+		}
 	}
 	return snajpagentResumeJournalCut(journal, proof)
 }
 
 func snajpagentResumeJournalCut(journal ownerlaunch.StoppedJournalSnapshot, proof sessionview.PrepareShutdownProof) (string, error) {
-	if proof.Watermark != archiveShutdownWatermark(journal) {
+	if !proof.DirectCovered || proof.Watermark != archiveShutdownWatermark(journal) {
 		return "", sessionlaunch.ErrHeld
 	}
 	parts := []string{
@@ -534,9 +559,9 @@ func snajpagentResumeJournalCut(journal ownerlaunch.StoppedJournalSnapshot, proo
 		parts = append(parts, "peer", strconv.FormatUint(proof.Startup.End, 10), proof.Startup.SHA256, proof.Startup.ContextSHA256)
 	} else {
 		parts = append(parts, strconv.FormatUint(proof.InitialSequence, 10), proof.InitialRequestID)
-		if proof.AuthRevision != "" {
-			parts = append(parts, proof.AuthRevision)
-		}
+	}
+	if proof.AuthRevision != "" {
+		parts = append(parts, proof.AuthRevision)
 	}
 	cut := strings.Join(parts, ":")
 	if !ownerlaunch.ValidResumeCut(cut) {

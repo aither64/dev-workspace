@@ -139,7 +139,9 @@ func openSnajpagentLifecycleRoomCohort(ctx context.Context, scope SnajpagentRece
 	})
 	receipt, raw, receiptErr := readSnajpagentLifecycleReceipt(scope)
 	if err != nil || receiptErr != nil || planDigest(string(raw)) != record.Sample.ReceiptSHA256 ||
-		!matchesSnajpagentFullLifecycleRoster(receipt, r) || !matchesSnajpagentNewTeamWorker(lead.Spec.Worker, receipt.Request.Team) {
+		!matchesSnajpagentFullLifecycleRoster(receipt, r) || !matchesSnajpagentNewTeamWorker(lead.Spec.Worker, receipt.Request.Team) ||
+		receipt.Snajpagent.NativeTeamFallback != record.nativeTeamFallback() ||
+		lead.Spec.Worker.NativeTeamFallback != record.nativeTeamFallback() {
 		unlock()
 		return fail()
 	}

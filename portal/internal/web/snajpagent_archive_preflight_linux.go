@@ -220,6 +220,7 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 	}
 	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
 	if err != nil || planDigest(string(raw)) != facts.ReceiptSHA256 ||
+		receipt.Snajpagent.NativeTeamFallback != lead.Spec.Worker.NativeTeamFallback ||
 		(receipt.Request.Team != nil) != (teamRead != nil && teamRead.roster.RoomIRC != nil) ||
 		receipt.Request.Team != nil && !matchesSnajpagentFullLifecycleRoster(receipt, teamRead.roster) {
 		return zero, sessionlaunch.ErrHeld
@@ -238,7 +239,8 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		}
 		if team != nil {
 			team.completed = completed
-			if team.previous != nil && !reflect.DeepEqual(team.previous.CompletedResume, completed) {
+			if team.previous != nil && (team.previous.nativeTeamFallback() != receipt.Snajpagent.NativeTeamFallback ||
+				!reflect.DeepEqual(team.previous.CompletedResume, completed)) {
 				return zero, sessionlaunch.ErrConflict
 			}
 		}

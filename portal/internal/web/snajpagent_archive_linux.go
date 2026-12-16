@@ -212,6 +212,11 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		}
 		menu = &frozen
 	}
+	if lead.Spec.Worker.NativeTeamFallback &&
+		(s.config.SnajpagentNew == nil || s.config.SnajpagentNew.CheckNativeTeamFallback == nil ||
+			s.config.SnajpagentNew.CheckNativeTeamFallback(ctx) != nil) {
+		return sample, sessionlaunch.ErrHeld
+	}
 	readLaunch := services.launch
 	if readLaunch == nil {
 		readLaunch = supervisor.ReadWorkerLaunch

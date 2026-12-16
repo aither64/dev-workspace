@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
@@ -102,7 +103,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 	tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
 	receipt, raw, readErr := readSnajpagentLifecycleReceipt(scope)
 	if err != nil || readErr != nil || planDigest(string(raw)) != sample.ReceiptSHA256 ||
-		(receipt.Request.Team != nil) != (c.RoomIRC != nil) ||
+		(receipt.Request.Team != nil) != (c.RoomIRC != nil) || receipt.Snajpagent.NativeTeamFallback != c.NativeTeamFallback ||
 		receipt.Request.Team != nil && !matchesSnajpagentFullLifecycleRoster(receipt, roster) {
 		return sessionlaunch.ErrHeld
 	}
@@ -134,11 +135,15 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 	if err != nil || lead.Phase != sessionlaunch.InputProved || lead.Owner != sample.Owner || lead.Worker != sample.Worker.Worker ||
 		lead.Supervisor != sample.Worker.Host || inputdelivery.Digest(lead) != sample.ReadySHA256 ||
 		lead.Input.RequestID != sample.InitialRequestID || lead.Input.Sequence != sample.InitialSequence ||
-		lead.Spec.Descriptor.AppStorePath != config.PackageRoot {
+		lead.Spec.Descriptor.AppStorePath != config.PackageRoot || lead.Spec.Worker.NativeTeamFallback != c.NativeTeamFallback {
 		return sessionlaunch.ErrHeld
 	}
 	if !snajpagentArchiveOriginSupported(receipt, installed.ManagedSessionV1) ||
 		verifySnajpagentLifecycleOrigin(scope, receipt, lead, team.original) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	if c.NativeTeamFallback && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil ||
+		checkSnajpagentMixedArchivedMembers(ctx, record, roster, installed.AuthDirectory) != nil) {
 		return sessionlaunch.ErrHeld
 	}
 	retained := sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor, Invocation: lead.Running.InvocationRef}
@@ -178,7 +183,6 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		return err
 	}
 	if !coldRead && installed.ManagedSessionV1 {
-
 		if err := proveSnajpagentStoppedProtectedPage(ctx, archiveCommunicationRef(sample), sample.Journal, continuity,
 			sample.InitialSequence, sample.InitialRequestID, nil, pageCheck); err != nil {
 			return err
@@ -294,6 +298,25 @@ func proveSnajpagentArchiveCohortFiles(ctx context.Context, record SnajpagentArc
 		}
 	}
 	return check(ctx)
+}
+
+// The startup and Ready evidence names each worker request. Reopen its
+// frozen launch to join the archive mode without consulting current enrollment.
+func checkSnajpagentMixedArchivedMembers(ctx context.Context, record SnajpagentArchiveRecord, roster teamruntime.SnajpagentRoster, authDirectory string) error {
+	for i, member := range roster.Members {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		seal := record.Cohort.Members[i]
+		launch, err := supervisor.ReadWorkerLaunch(filepath.Dir(record.Sample.Socket), seal.Worker.Host,
+			seal.Worker.Worker, seal.Sampled.Owner, seal.Sampled.Executable, authDirectory)
+		if err != nil || launch.Predecessor != seal.Worker || !launch.Request.NativeTeamFallback ||
+			!archivePeerLaunchMatches(member, launch.Request) || launch.Request.ConfigDigest != member.ConfigDigest ||
+			launch.Request.HostContextSHA256 != seal.Startup.ContextSHA256 {
+			return sessionlaunch.ErrHeld
+		}
+	}
+	return nil
 }
 
 // The immutable Full roster accounts for every member directory. An

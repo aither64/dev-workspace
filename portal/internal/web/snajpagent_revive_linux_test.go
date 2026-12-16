@@ -193,16 +193,16 @@ func TestSnajpagentManagedResumeCutBindsPreparedCoverage(t *testing.T) {
 	record.Receipt = &sessionview.PrepareShutdownReceipt{Request: request, Status: sessionview.Prepared,
 		Scoped: true, Proof: proof}
 	want := "1:2:3:4:5:6:42:8192:" + strings.Repeat("a", 64) + ":1:" + initial
-	cut, err := snajpagentManagedResumeCut(record, false)
+	cut, err := snajpagentManagedResumeCut(record, supervisor.WorkerRequest{})
 	if err != nil || cut != want || !ownerlaunch.ValidResumeCut(cut) {
 		t.Fatalf("gateway resume cut = %q, %v", cut, err)
 	}
 
 	record.Receipt.Proof.AuthRevision = strings.Repeat("b", 32) + ".7.8.9.10"
-	if _, err := snajpagentManagedResumeCut(record, false); !errors.Is(err, sessionlaunch.ErrHeld) {
+	if _, err := snajpagentManagedResumeCut(record, supervisor.WorkerRequest{}); !errors.Is(err, sessionlaunch.ErrHeld) {
 		t.Fatal("the fixed lane accepted a selectable cut", err)
 	}
-	cut, err = snajpagentManagedResumeCut(record, true)
+	cut, err = snajpagentManagedResumeCut(record, supervisor.WorkerRequest{AllowPrimarySelection: true})
 	if err != nil || cut != want+":"+record.Receipt.Proof.AuthRevision || !ownerlaunch.ValidResumeCut(cut) {
 		t.Fatalf("mixed resume cut = %q, %v", cut, err)
 	}
@@ -218,7 +218,7 @@ func TestSnajpagentManagedResumeCutBindsPreparedCoverage(t *testing.T) {
 		receipt := *record.Receipt
 		changed.Receipt = &receipt
 		change(&changed.Receipt.Proof)
-		if _, err := snajpagentManagedResumeCut(changed, true); !errors.Is(err, sessionlaunch.ErrHeld) {
+		if _, err := snajpagentManagedResumeCut(changed, supervisor.WorkerRequest{AllowPrimarySelection: true}); !errors.Is(err, sessionlaunch.ErrHeld) {
 			t.Fatalf("invalid prepared proof accepted: %+v, %v", changed.Receipt.Proof, err)
 		}
 	}
@@ -226,11 +226,12 @@ func TestSnajpagentManagedResumeCutBindsPreparedCoverage(t *testing.T) {
 
 func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T) {
 	for _, tc := range []struct {
-		name                     string
-		fixedGateway, selectable bool
+		name                                  string
+		fixedGateway, selectable, currentMenu bool
 	}{
 		{name: "original fixed gateway"},
 		{name: "gateway-only IRC", fixedGateway: true},
+		{name: "retained gateway with a new menu", currentMenu: true},
 		{name: "selectable gateway and subscription", selectable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -243,7 +244,7 @@ func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T)
 			installed.CheckTeam = installed.CheckHistoryPair
 			config.GatewayExactTokenCountOff = true
 			var base []byte
-			if tc.selectable {
+			if tc.selectable || tc.currentMenu {
 				menu := testSnajpagentSelectionMenu()
 				menu.Initial = config.Primary
 				gateway := &menu.Profiles[0]
@@ -252,8 +253,16 @@ func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T)
 				gateway.EndpointSHA256 = planDigest(gateway.BaseURL)
 				gateway.Models = []providerconfig.LaunchModel{{ID: config.Primary.Model.ID, Efforts: []string{config.Primary.Model.Effort}}}
 				installed.SelectionMenu = &menu
-				installed.CheckSubscriptionEnrollment = func(context.Context) (EnrollmentState, error) { return EnrollmentValid, nil }
-				prepared, err := providerconfig.PrepareSelectable(config, menu)
+				installed.CheckSubscriptionEnrollment = func(context.Context) (EnrollmentState, error) {
+					if !tc.selectable {
+						t.Error("the original fixed launch sampled subscription enrollment")
+						return EnrollmentExpired, nil
+					}
+					return EnrollmentValid, nil
+				}
+			}
+			if tc.selectable {
+				prepared, err := providerconfig.PrepareSelectable(config, *installed.SelectionMenu)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -162,6 +162,7 @@ func readSnajpagentForwardRecovery(ctx context.Context, options retainedInventor
 	}
 	scope.ManagedSessionV1 = pair.managedSessionV1
 	scope.HostStateRoot, scope.HostHelper, scope.NixStore = authority.StateRoot, authority.HostHelper, authority.NixStore
+	scope.AuthDirectory = snajpagentNewAuthDirectory(authority)
 	if retired {
 		scope.IncludeRetired = true
 	} else {

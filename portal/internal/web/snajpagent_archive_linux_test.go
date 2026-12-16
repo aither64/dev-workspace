@@ -2155,13 +2155,13 @@ func TestSnajpagentArchivedUploadRemainsColdOnly(t *testing.T) {
 		t.Error("cold read did not retain the original annotated Submit")
 	}
 	archived.release()
-	if _, err := snajpagentManagedResumeCut(record, false); !errors.Is(err, sessionlaunch.ErrHeld) {
+	if _, err := snajpagentManagedResumeCut(record, supervisor.WorkerRequest{}); !errors.Is(err, sessionlaunch.ErrHeld) {
 		t.Fatalf("Resume admitted cold-only coverage: %v", err)
 	}
 	covered := *record.Receipt
 	covered.Proof.DirectCovered = true
 	record.Receipt = &covered
-	if _, err := snajpagentManagedResumeCut(record, false); err != nil {
+	if _, err := snajpagentManagedResumeCut(record, supervisor.WorkerRequest{}); err != nil {
 		t.Fatal("upload refusal fixture did not otherwise carry positive coverage", err)
 	}
 	if err := s.checkSnajpagentResumeLaunch(ctx, scope, record.Sample, supervisor.WorkerLaunchProjection{Config: ini.INI, Request: spec.Worker}); !errors.Is(err, sessionlaunch.ErrHeld) {

@@ -26,6 +26,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
@@ -34,11 +35,11 @@ import (
 const retainedInventoryEntries = 32768
 
 type SnajpagentInventoryScope struct {
-	WorkspaceName, Workspace, UserStateRoot string
-	HostStateRoot, HostHelper               string
-	RecoveryApp, RecoveryNative, NixStore   string
-	IncludeRetired                          bool
-	ManagedSessionV1                        bool
+	WorkspaceName, Workspace, UserStateRoot  string
+	HostStateRoot, HostHelper, AuthDirectory string
+	RecoveryApp, RecoveryNative, NixStore    string
+	IncludeRetired                           bool
+	ManagedSessionV1                         bool
 	// A different selected native needs a verified foreign solo archive even
 	// when the rest of the stopped inventory is empty.
 	RequireForeignSoloArchive bool
@@ -790,7 +791,7 @@ func (inv *retainedInventory) inspectCompletedNativeRemovals() error {
 			}
 			roster = decoded.Snajpagent
 		}
-		if markerFields.Selectors["input"] == "" || record.CompletedResume != nil {
+		if markerFields.Selectors["input"] == "" || record.CompletedResume != nil || record.nativeTeamFallback() {
 			scope := SnajpagentReceiptScope{Workspace: inv.Workspace, WorkspaceName: inv.WorkspaceName,
 				UserStateRoot: inv.UserStateRoot, Slug: markerFields.Slug}
 			if err := inv.readRetiredArchiveIssuers(dir, scope, record, roster, markerFields.Selectors); err != nil {
@@ -821,7 +822,8 @@ func (inv *retainedInventory) readRetiredArchiveIssuers(dir string, scope Snajpa
 	}
 	raw, err = read("creation", 1<<20)
 	receipt, decodeErr := decodeSnajpagentCreationReceipt(raw, scope.WorkspaceName, scope.Workspace, scope.Slug)
-	if err != nil || decodeErr != nil || planDigest(string(raw)) != record.Sample.ReceiptSHA256 {
+	if err != nil || decodeErr != nil || planDigest(string(raw)) != record.Sample.ReceiptSHA256 ||
+		receipt.Snajpagent.NativeTeamFallback != record.nativeTeamFallback() {
 		return retainedInventoryUnsafe
 	}
 	if _, err := read("continuation", 64<<10); err != nil {
@@ -1144,6 +1146,9 @@ func (inv *retainedInventory) retainArchivedIssuers(scope SnajpagentReceiptScope
 	if err != nil {
 		return sessionlaunch.LeadCustody{}, err
 	}
+	if lead.Spec.Worker.NativeTeamFallback != record.nativeTeamFallback() {
+		return sessionlaunch.LeadCustody{}, retainedInventoryUnsafe
+	}
 	writer, err := controller.ReadWriterContinuity(inv.ctx, lead, &archive)
 	if err != nil {
 		return sessionlaunch.LeadCustody{}, err
@@ -1168,7 +1173,8 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 		return retainedInventoryUnsafe
 	}
 	record, finalized, err := readSnajpagentArchivedRecord(scope, tracking.ArchiveOperationID)
-	if err != nil || finalized != tracking.FinalizedAt || lead.Spec.ReceiptID != record.Sample.ReceiptID {
+	if err != nil || finalized != tracking.FinalizedAt || lead.Spec.ReceiptID != record.Sample.ReceiptID ||
+		receipt.Snajpagent.NativeTeamFallback != record.nativeTeamFallback() {
 		return retainedInventoryUnsafe
 	}
 	roster, hasRoster := inv.rosters[scope.Slug]
@@ -1253,6 +1259,15 @@ func (inv *retainedInventory) retainCohortDrain(id string, record SnajpagentArch
 		roster.RootCreationID != record.Sample.ReceiptID || roster.LeadIncarnation != record.Sample.LeadIncarnation ||
 		proveSnajpagentArchiveCohortFiles(inv.ctx, record, func(ctx context.Context) error { return ctx.Err() }) != nil {
 		return retainedInventoryUnsafe
+	}
+	if record.Cohort.NativeTeamFallback {
+		app := record.Sample.Worker.Host.Descriptor.AppStorePath
+		base, baseErr := supervisor.ReadNativeTeamMarker(app)
+		mixed, mixedErr := supervisor.ReadNativeTeamFallbackMarker(app)
+		if baseErr != nil || mixedErr != nil || !base || !mixed ||
+			checkSnajpagentMixedArchivedMembers(inv.ctx, record, roster, inv.AuthDirectory) != nil {
+			return retainedInventoryUnsafe
+		}
 	}
 	if _, duplicate := inv.cohorts[id]; duplicate {
 		return retainedInventoryUnsafe

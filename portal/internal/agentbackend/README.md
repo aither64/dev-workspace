@@ -437,6 +437,17 @@ snajpagent binding holds registration even when the runtime is stopped.
 Unreadable or invalid binding evidence holds registration until it can be
 reconciled. Valid Pi bindings continue through the existing unregister checks.
 
+Full Team archives bind the optional `native_team_fallback` cohort field to the
+accepted creation receipt and the retained worker launches. In this mode a
+prepared shutdown receipt with `DirectCovered=false` and no auth revision
+certifies a sealed typed prefix for stopped History and lifecycle retirement.
+The lead retains its input origin and a startup peer retains its startup
+anchor, including a peer with zero turns. Revive requires covered receipts
+with one identical revision across the cohort, and each native replacement
+checks that revision before appending. The stopped reader uses the original
+qualified executable and sealed masked receipts. Old archives omit the cohort
+field and keep their original proof requirements.
+
 The host/CLI guard continuation reads the same durable binding namespace through
 `libexec/workspace-session-backends.rb`. Legacy writers, lifecycle commands and
 web recovery/creation paths refuse Pi evidence before native or tracking effects,

@@ -35,7 +35,8 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 	c := record.Cohort
 	if installed == nil || installed.CheckTeam == nil || installed.CheckHistoryPair == nil ||
 		installed.CheckTeam(ctx) != nil || installed.CheckHistoryPair(ctx) != nil ||
-		c == nil || record.Phase != "drained" || issued < 0 || issued > len(c.Members) {
+		c == nil || c.NativeTeamFallback && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil ||
+		s.checkSnajpagentProviderMenu(ctx) != nil) || record.Phase != "drained" || issued < 0 || issued > len(c.Members) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	teams, err := agentteams.LoadInstalled(s.config.PackageRoot)
@@ -61,7 +62,8 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 	var team *snajpagentNewTeam
 	if c.RoomIRC != nil {
 		receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
-		if err != nil || planDigest(string(raw)) != record.Sample.ReceiptSHA256 || !matchesSnajpagentFullLifecycleRoster(receipt, roster) {
+		if err != nil || planDigest(string(raw)) != record.Sample.ReceiptSHA256 ||
+			receipt.Snajpagent.NativeTeamFallback != c.NativeTeamFallback || !matchesSnajpagentFullLifecycleRoster(receipt, roster) {
 			return zero, sessionlaunch.ErrHeld
 		}
 		team = receipt.Request.Team
@@ -78,6 +80,7 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 			launch, err = supervisor.ReadWorkerLaunch(filepath.Dir(record.Sample.Socket), seal.Worker.Host,
 				seal.Worker.Worker, seal.Sampled.Owner, seal.Sampled.Executable, installed.AuthDirectory)
 			if err != nil || launch.Predecessor != seal.Worker || launch.Owner != seal.Sampled.Owner ||
+				launch.Request.NativeTeamFallback != c.NativeTeamFallback ||
 				m.Ready == nil || m.Ready.SessionID != launch.Owner.SessionID ||
 				m.Ready.InputID != seal.FirstInput.RequestID || !seal.matchesOrigin(seal.FirstInput, m.Ready.Startup) || !matchesSnajpagentMemberPredecessor(record, i, m, launch) ||
 				s.checkSnajpagentResumeMemberLaunch(ctx, scope, teams.Catalog, m, launch, team) != nil {
@@ -86,7 +89,8 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 		}
 
 		if seal.Receipt == nil || seal.Receipt.Status != sessionview.Prepared || !seal.Receipt.ScopedFor(seal.Request) ||
-			!seal.matchesProof(seal.Receipt.Proof) {
+			!seal.matchesProof(seal.Receipt.Proof, c.NativeTeamFallback) ||
+			c.NativeTeamFallback && (record.Receipt == nil || seal.Receipt.Proof.AuthRevision != record.Receipt.Proof.AuthRevision) {
 			return zero, sessionlaunch.ErrHeld
 		}
 		cut, err := snajpagentResumeJournalCut(c.memberCut(i), seal.Receipt.Proof)
@@ -150,7 +154,9 @@ func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope Sn
 		return sessionlaunch.ErrHeld
 	}
 	var ini []byte
-	if worker.IRCStartupPeer {
+	if worker.NativeTeamFallback {
+		ini, err = prepareSnajpagentFullFallbackConfig(config, selected.Address, installed.SelectionMenu)
+	} else if worker.IRCStartupPeer {
 		ini, err = prepareSnajpagentFullIRCConfig(config, selected.Address)
 	} else {
 		ini, err = acceptedSnajpagentTeamIRCConfig(config, member.Incarnation, member.ConfigDigest)
@@ -221,7 +227,7 @@ func (p *snajpagentResumeTeamPins) close() {
 func (p *snajpagentResumeTeamPins) checkSpec(ctx context.Context, spec sessionlaunch.ManagedResumeSpec) error {
 	c := spec.Cohort
 	if p.check(ctx) != nil || c == nil || c.BindingSHA256 != p.record.Sample.Target.BindingDigest ||
-		c.RosterSHA256 != inputdelivery.Digest(p.plan.roster) || len(c.Members) != len(p.record.Cohort.Members) ||
+		c.RosterSHA256 != inputdelivery.Digest(p.plan.roster) || spec.Spec.Worker.NativeTeamFallback != p.record.nativeTeamFallback() || len(c.Members) != len(p.record.Cohort.Members) ||
 		len(c.Members) != len(p.plan.cuts) {
 		return sessionlaunch.ErrHeld
 	}
@@ -233,7 +239,7 @@ func (p *snajpagentResumeTeamPins) checkSpec(ctx context.Context, spec sessionla
 			w.AddID != roster.AddID || w.MemberIncarnation != roster.Incarnation || w.SessionID != seal.Sampled.Owner.SessionID ||
 			w.PreviousRequestID != seal.Worker.Worker.RequestID || w.Action != supervisor.WorkerResume || w.Name != "" ||
 			w.ConfigDigest != roster.ConfigDigest || !archivePeerLaunchMatches(roster, w) || !w.IRCControl || w.AllowPrimarySelection ||
-			w.WorkingDirectory != spec.Spec.Worker.WorkingDirectory {
+			w.WorkingDirectory != spec.Spec.Worker.WorkingDirectory || w.NativeTeamFallback != p.record.nativeTeamFallback() {
 			return sessionlaunch.ErrHeld
 		}
 		if expected := p.plan.launches[i].Request; expected.ID != "" {

@@ -73,7 +73,7 @@ func checkSnajpagentLeadResumeIRC(ctx context.Context, config SnajpagentTeamConf
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	digest, err := snajpagentArchiveDigest(archive)
-	cut, cutErr := snajpagentManagedResumeCut(archive, request.AllowPrimarySelection)
+	cut, cutErr := snajpagentManagedResumeCut(archive, request)
 	if err != nil || cutErr != nil || digest != journal.ManagedRevive.ArchiveSHA256 || request.ManagedResume.Cut != cut ||
 		archive.Sample.Owner != request.ManagedResume.Owner || archive.Sample.Worker != request.ManagedResume.Predecessor {
 		return teamruntime.ErrSnajpagentTeamHeld
@@ -207,7 +207,8 @@ func admitSnajpagentCohortResume(ctx context.Context, config SnajpagentTeamConfi
 		predecessor, err = openSnajpagentArchivedPredecessor(ctx, scope, predecessor, record)
 	}
 	if err != nil || inputdelivery.Digest(predecessor) != sample.ReadySHA256 || predecessor.Owner != sample.Owner ||
-		predecessor.Supervisor != sample.Worker.Host || predecessor.Worker != sample.Worker.Worker {
+		predecessor.Supervisor != sample.Worker.Host || predecessor.Worker != sample.Worker.Worker ||
+		predecessor.Spec.Worker.NativeTeamFallback != c.NativeTeamFallback || request.NativeTeamFallback != c.NativeTeamFallback {
 		return proof, teamruntime.ErrSnajpagentTeamHeld
 	}
 	controller := snajpagentContinuityController(scope)
@@ -232,7 +233,7 @@ func admitSnajpagentCohortResume(ctx context.Context, config SnajpagentTeamConfi
 		return proof, err
 	}
 	if request.Member == "lead" {
-		cut, err := snajpagentManagedResumeCut(record, request.AllowPrimarySelection)
+		cut, err := snajpagentManagedResumeCut(record, request)
 		if wire != nil || err != nil || current.Phase != sessionlaunch.WorkerIssued || current.Request.Spec.Worker != request ||
 			request.ManagedResume.Cut != cut || request.ManagedResume.Predecessor != sample.Worker || request.ManagedResume.Owner != sample.Owner ||
 			!predecessor.Spec.Worker.IRCControl || !request.IRCControl {
@@ -240,6 +241,11 @@ func admitSnajpagentCohortResume(ctx context.Context, config SnajpagentTeamConfi
 		}
 		release()
 		return proof, nil
+	}
+	if c.NativeTeamFallback {
+		if _, err := snajpagentManagedResumeCut(record, predecessor.Spec.Worker); err != nil {
+			return proof, err
+		}
 	}
 	if current.Phase != sessionlaunch.LeadProved && (wire == nil || wire.Operation != supervisor.WorkerWireInspect || current.Phase != sessionlaunch.Ready) ||
 		current.Owner == (ownerlaunch.Owner{}) || len(current.Members) > len(roster.Members) {
