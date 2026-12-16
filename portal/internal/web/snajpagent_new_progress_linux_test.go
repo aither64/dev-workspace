@@ -7,11 +7,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
@@ -49,7 +53,7 @@ func TestManagedNewProgressUsesRetainedSelectionMode(t *testing.T) {
 			}
 			s.config.SnajpagentNew = services
 			runtime.HostStateRoot, runtime.installedWeb = services.HostStateRoot, true
-			record := seedManagedNewProgressReceipt(t, s, input, runtime, provider)
+			record := seedManagedNewProgressReceipt(t, s, input, runtime, provider, nil)
 			receipt := record.managedReceipt()
 			execution := runtime
 			execution.SelectionMenu = services.SelectionMenu
@@ -191,7 +195,149 @@ func TestManagedNewProgressUsesRetainedSelectionMode(t *testing.T) {
 	}
 }
 
-func seedManagedNewProgressReceipt(t *testing.T, s *Server, input preparationInput, runtime snajpagentNewRuntime, provider providerconfig.Config) sessionPreparation {
+func TestManagedNewStatusUsesTeamBudgetOnlyAfterTrackedFullHandoff(t *testing.T) {
+	for _, test := range []struct {
+		name, state                             string
+		full, tracked, page, badReceipt, cancel bool
+	}{
+		{name: "settled Full API", state: "paused", full: true, tracked: true},
+		{name: "settled Full page", state: "paused", full: true, tracked: true, page: true},
+		{name: "Full before ready tracking", state: "paused", full: true},
+		{name: "running Full", state: "running", full: true, tracked: true},
+		{name: "solo with ready tracking", state: "paused", tracked: true},
+		{name: "wrong receipt header", full: true, tracked: true, badReceipt: true},
+		{name: "caller cancels settled proof", full: true, tracked: true, cancel: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, input, runtime := managedNewFixture(t)
+			var team *snajpagentNewTeam
+			if test.full {
+				preset := managedFullTeamFixture(2)
+				var err error
+				team, err = freezeSnajpagentNewTeam(preset, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				input.Team, input.Catalog = preparationValue{true, preset.ID}, preparationValue{true, preset.CatalogDigest}
+				input.Model, input.Effort = preparationValue{true, preset.LeadModel}, preparationValue{true, preset.LeadEffort}
+			}
+			services, provider, _ := installedWorkerFixture(t, s, snajpagentNewRequest{
+				HostProvider: input.Provider, Profile: providerconfig.Gateway, Model: input.Model.Value, Effort: input.Effort.Value,
+			})
+			services.GatewayTurns, services.ManagedSessionV1 = GatewayTurnsRead, true
+			services.CheckTeam = func(ctx context.Context) error { return ctx.Err() }
+			s.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
+			s.config.SnajpagentNew = services
+			runtime.HostStateRoot = services.HostStateRoot
+			s.config.snajpagentWebNew = &snajpagentWebNew{runtime: runtime, gateway: input.Provider}
+			record := seedManagedNewProgressReceipt(t, s, input, runtime, provider, team)
+
+			lock, err := session.LockRuntimeExclusive(s.config.AuthorityDir, record.Slug)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := lock.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if test.tracked {
+				dir := filepath.Join(record.Workspace, "work", record.Slug)
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				receipt := record.managedReceipt()
+				manifest := fmt.Sprintf("schema: 8\nslug: %s\nbackend:\n  kind: snajpagent\n  contract: 1\n  session_incarnation: %s\ncreation:\n  state: ready\n  goal_sha256: %s\n  initial_goal_sent: true\nrepositories: []\n",
+					record.Slug, receipt.Snajpagent.SessionIncarnation, planDigest(receipt.Request.InitialInput.Text))
+				for name, content := range map[string]string{
+					session.ManifestName: manifest, "plan.md": "# Fixture\n", "state.md": "---\nlifecycle: active\n---\n# Fixture\n",
+				} {
+					if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if summary, err := session.FindSnajpagentTracking(record.Workspace, record.Slug); err != nil || !matchesSnajpagentTracking(summary, receipt, "ready") {
+					t.Fatalf("fixture ready tracking: %v, %v", summary, err)
+				}
+			}
+			if test.state == "running" {
+				s.preparationWork[record.RequestID] = preparationWork{dispatched: true}
+			}
+
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			route := "/api/sessions/preparations/"
+			if test.page {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				route = "/creations/"
+			}
+			s.snajpagentHistory = &snajpagentHistoryRuntime{services: SnajpagentHistoryServices{protected: &snajpagentProtectedHistoryServices{
+				checkPair: func(ctx context.Context) error { return ctx.Err() },
+			}}}
+			var checks []time.Time
+			s.config.CheckWorkspaceRegistration = func(proof context.Context, _, _ string) error {
+				deadline, _ := proof.Deadline()
+				checks = append(checks, deadline)
+				if test.cancel && len(checks) == 2 {
+					stop()
+				}
+				return proof.Err()
+			}
+			req := httptest.NewRequest(http.MethodGet, s.config.BaseURL+route+record.RequestID, nil).WithContext(ctx)
+			if !test.page && !test.badReceipt {
+				req.Header.Set("X-Workspace-Preparation-Receipt", record.ReceiptID)
+			}
+			start := time.Now()
+			snapshot, handled, err := s.confirmManagedPreparationStatus(req, record.RequestID, test.page)
+			if snapshot.release != nil {
+				defer snapshot.release()
+			}
+			if !handled || len(checks) == 0 || !checks[0].After(start) || checks[0].After(start.Add(time.Second)) {
+				t.Fatalf("cheap admission = handled %v, deadlines %v, error %v", handled, checks, err)
+			}
+			if test.cancel || test.badReceipt {
+				wantChecks := 1
+				var wantErr error
+				if test.cancel {
+					wantChecks, wantErr = 2, errPreparationPersistenceUnconfirmed
+				}
+				if !errors.Is(err, wantErr) || snapshot.managed != nil || len(checks) != wantChecks {
+					t.Fatalf("held poll = %v, deadlines %v, error %v", snapshot.managed, checks, err)
+				}
+				return
+			}
+			wantChecks := 3 // Admission, status and final authority.
+			if test.state == "running" {
+				wantChecks = 2
+			}
+			if err != nil || snapshot.managed == nil || snapshot.managed.State != test.state || len(checks) != wantChecks {
+				t.Fatalf("poll projection = %v, deadlines %v, error %v", snapshot.managed, checks, err)
+			}
+			want := checks[0]
+			if test.full && test.tracked && test.state != "running" {
+				want = checks[1]
+				if snapshot.managed.Detail != "room-startup" || !want.After(checks[0]) {
+					t.Fatalf("settled Full proof still uses cheap admission deadline: %v", checks)
+				}
+				if test.page {
+					deadline, _ := ctx.Deadline()
+					if !want.Equal(deadline) {
+						t.Fatalf("caller deadline %v was replaced by %v", deadline, want)
+					}
+				} else if want.Before(start.Add(snajpagentTeamReadTimeout)) || want.After(time.Now().Add(snajpagentTeamReadTimeout)) {
+					t.Fatalf("settled Full proof does not use the bounded Team read interval: %v", want.Sub(start))
+				}
+			}
+			for _, deadline := range checks[1:] {
+				if !deadline.Equal(want) {
+					t.Fatalf("scope and final authority have different deadlines: %v", checks)
+				}
+			}
+		})
+	}
+}
+
+func seedManagedNewProgressReceipt(t *testing.T, s *Server, input preparationInput, runtime snajpagentNewRuntime, provider providerconfig.Config, team *snajpagentNewTeam) sessionPreparation {
 	t.Helper()
 	slug, err := creationDestination(input.CustomName, input.Date)
 	if err != nil {
@@ -203,12 +349,13 @@ func seedManagedNewProgressReceipt(t *testing.T, s *Server, input preparationInp
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	wire, _ := managedNewInput(input)
+	schema := managedNewInputVersion(input)
 	record := sessionPreparation{
-		Schema: managedNewPreparationSchema, InputVersion: managedNewPreparationSchema,
+		Schema: schema, InputVersion: schema,
 		Workspace: s.config.Workspace, RequestID: managedTestRequestID, Attempt: 1,
 		State: "handed_off", Phase: "initializing", StartedAt: now, UpdatedAt: now,
 		Base: input.CustomName, NamingOutcome: "custom", Slug: slug, Epoch: epoch,
-		InputDigest: versionedPreparationDigest(input, managedNewPreparationSchema), Snapshot: &preparationSnapshot{Input: input, Goal: wire},
+		InputDigest: versionedPreparationDigest(input, schema), Snapshot: &preparationSnapshot{Input: input, Goal: wire, ManagedTeam: team},
 		Managed: &managedNewReservation{WorkspaceName: s.config.WorkspaceName, Package: runtime.AppStorePath, HostStateRoot: runtime.HostStateRoot},
 	}
 	if _, err := s.freezeManagedPreparation(t.Context(), &record, provider); err != nil {

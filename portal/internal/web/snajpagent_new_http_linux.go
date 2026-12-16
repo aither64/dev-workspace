@@ -354,6 +354,13 @@ func (s *Server) confirmManagedPreparationStatus(r *http.Request, id string, pag
 		if err != nil {
 			return zero, true, errPreparationPersistenceUnconfirmed
 		}
+		// Once the Full lead is tracked, status must prove the live room.
+		// The receipt admission above keeps its short deadline.
+		if record.Schema == managedTeamPreparationSchema && snajpagentNewTeamLeadTracked(record.managedReceipt()) && ctx.Err() == nil {
+			roomCtx, stopReading := context.WithTimeout(r.Context(), snajpagentTeamReadTimeout)
+			defer stopReading()
+			ctx = roomCtx
+		}
 		status, err = s.managedPreparationStatus(ctx, transition, record)
 		if err != nil {
 			return zero, true, errPreparationPersistenceUnconfirmed
