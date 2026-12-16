@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/communication"
@@ -408,7 +409,8 @@ func TestPiTeamPreflightDirectObserversActualCommandIsReadOnly(t *testing.T) {
 func TestPiTeamPreflightNativeMonitorReceipts(t *testing.T) {
 	const id = "77777777-7777-4777-8777-777777777777"
 	const canceledID = "88888888-8888-4888-8888-888888888888"
-	for _, variant := range []string{"valid", "source-digest", "source-state", "source-orphan",
+	for _, variant := range []string{"valid", "wrong-launcher", "missing-utility", "lead-as-utility", "missing-receipt", "steered-receipt",
+		"queued-receipt", "source-digest", "source-state", "source-orphan",
 		"source-pi", "source-symlink", "cancel-id", "cancel-suffix", "cancel-foreign",
 		"cancel-mode", "budget", "temporary", "observer-sidecar"} {
 		t.Run(variant, func(t *testing.T) {
@@ -425,20 +427,48 @@ func TestPiTeamPreflightNativeMonitorReceipts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			const packageRoot = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture"
+			const utilityThread = "monitor-utility-thread"
+			messageID := piTeamHash(string(launchIdentity))[:32]
+			shellQuote := func(arg string) string { return "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'" }
+			command := strings.Join([]string{shellQuote(packageRoot + "/bin/workspace-portal"), "'monitor-source'",
+				shellQuote(s.root), shellQuote(scope.Workspace), shellQuote(id)}, " ")
 			op := monitoroperation.Operation{
 				Schema: 1, ID: id, Workspace: scope.Workspace, Source: req.Source, Brief: req.Brief,
 				RequestDigest: piTeamHash(string(request)), CreatedAt: now, Events: []monitoroperation.Event{},
 				Owner: piTeamDirectObserverFixture(scope).Owner,
 				UtilityPolicy: monitoroperation.UtilityPolicy{
-					PackageRoot: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture", CatalogDigest: strings.Repeat("a", 64),
+					PackageRoot: packageRoot, CatalogDigest: strings.Repeat("a", 64),
 					NativeName: "watcher", Model: "model", Effort: "low", Instructions: "Read fixture", Sandbox: "read-only",
 					ApprovalPolicy: "never", MaxConcurrent: 1,
 				},
-				Launch: monitoroperation.Launch{MessageID: piTeamHash(string(launchIdentity))[:32],
-					Envelope: "Invoke this exact launcher once with your command tool:\n'synthetic-launcher'\n", TerminatedAt: &now},
+				Launch: monitoroperation.Launch{
+					State: "terminated", ProjectID: id, ThreadID: utilityThread, CreateAttempted: true, BootstrapAttempted: true,
+					BootstrapMarker: fmt.Sprintf("Internal monitor operation initialization %s for exact utility %s. Bootstrap bookkeeping only. The following verification assignment defines the work to execute.", id, utilityThread),
+					MessageID:       messageID, Envelope: "Invoke this exact launcher once with your command tool:\n" + command + "\n\nRun Source.argv exactly once in Source.cwd through the launcher above.",
+					Options: codex.TurnOptions{Model: "model", ReasoningEffort: "low", ThreadPolicy: codex.ThreadPolicy{
+						DeveloperInstructions: "Read fixture", Sandbox: "read-only", ApprovalPolicy: "never",
+					}},
+					Receipt: &codex.SendReceipt{ClientUserMessageID: messageID, TurnID: "monitor-utility-turn"}, ActivatedEpoch: "epoch",
+					TerminatedAt: &now, Termination: "completed",
+				},
 			}
 			if err := monitoroperation.AddEvent(&op, monitoroperation.ReportRequest{Slot: "terminal", Outcome: "passed", ExitStatus: new(int)}, now); err != nil {
 				t.Fatal(err)
+			}
+			switch variant {
+			case "wrong-launcher":
+				op.Launch.Envelope = strings.Replace(op.Launch.Envelope, "'monitor-source'", "'other-command'", 1)
+			case "missing-utility":
+				op.Launch.ThreadID, op.Launch.BootstrapAttempted = "", false
+			case "lead-as-utility":
+				op.Launch.ThreadID = op.Owner.LeadTarget()
+			case "missing-receipt":
+				op.Launch.Receipt = nil
+			case "steered-receipt":
+				op.Launch.Receipt.Steered = true
+			case "queued-receipt":
+				op.Launch.Receipt.QueuedSubmissionID = "queued-submission"
 			}
 			dir := filepath.Join(s.root, "monitor-operations", piTeamHash(scope.Workspace))
 			path := filepath.Join(dir, id+".json")

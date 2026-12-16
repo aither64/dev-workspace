@@ -23,6 +23,10 @@ func (s *Store) sourceCommand(op Operation) string {
 	return strings.Join(args, " ")
 }
 
+func (s *Store) hasFrozenSourceLauncher(op Operation) bool {
+	return strings.HasPrefix(op.Launch.Envelope, sourceInstruction+s.sourceCommand(op)+"\n")
+}
+
 func (s *Store) sourceState(op Operation) (string, error) {
 	if op.Source.Kind != "local" {
 		return "", nil
@@ -64,7 +68,11 @@ func (s *Store) ValidateRetainedSourceReceipt(id string, operation, receipt []by
 		return err
 	}
 	op, err := s.decodeOperation(path, operation)
-	if err != nil || op.Pi != nil || op.Source.Kind != "local" || !strings.HasPrefix(op.Launch.Envelope, sourceInstruction) {
+	launch := op.Launch
+	if err != nil || op.Pi != nil || op.Source.Kind != "local" || !s.hasFrozenSourceLauncher(op) ||
+		launch.ThreadID == "" || launch.ThreadID == op.Owner.RootThreadID || launch.ThreadID == op.Owner.LeadTarget() ||
+		launch.Receipt == nil || launch.Receipt.ClientUserMessageID != launch.MessageID || launch.Receipt.TurnID == "" ||
+		launch.Receipt.QueuedSubmissionID != "" || launch.Receipt.Steered {
 		return errors.New("invalid retained monitor source owner")
 	}
 	_, err = decodeSourceReceipt(receipt, op.RequestDigest)
@@ -83,7 +91,7 @@ func (service *Service) StartSource(ctx context.Context, id, thread string) (*ex
 	defer tx.Close()
 	op := tx.Operation
 	if thread == "" || op.Pi != nil || op.Launch.ThreadID != thread || op.Source.Kind != "local" ||
-		!strings.HasPrefix(op.Launch.Envelope, sourceInstruction+s.sourceCommand(*op)+"\n") ||
+		!s.hasFrozenSourceLauncher(*op) ||
 		op.Launch.TerminatedAt != nil || op.CanceledAt != nil || op.Disposition != "" || len(op.Events) != 0 {
 		return nil, errors.New("monitor source has no active launch assignment")
 	}
