@@ -9,6 +9,94 @@ import (
 	"testing"
 )
 
+func TestFixedFullPeerStartupWithAdvertisedSelection(t *testing.T) {
+	anchor := StartupAnchor{Sequence: 1, End: 200, SHA256: strings.Repeat("a", 64), ContextSHA256: strings.Repeat("c", 64)}
+	fixedPolicy := wireObject{"selectable": false, "policy_generation": 1, "enabled": false, "phase": GoalPolicyHeld}
+	selectablePolicy := wireObject{"selectable": true, "policy_generation": 1, "enabled": false, "phase": GoalPolicyHeld}
+	invalidAnchor, changedAnchor := anchor, anchor
+	invalidAnchor.End++
+	changedAnchor.ContextSHA256 = strings.Repeat("e", 64)
+
+	peerState := func(seq int, turn any) wireObject {
+		reply := goalState(seq, 0, 0, turn)
+		state := reply["state"].(wireObject)
+		state["provider"], state["model"], state["effort"] = "gateway", "gpt-6.3-astra", "xhigh"
+		state["managed_new_off_v1"], state["startup"] = 1, anchor
+		state["settings_revision"] = strings.Repeat("d", 63) + fmt.Sprint(seq)
+		state["managed_auth_directory_v1"] = wireObject{"dev": "1", "ino": "2"}
+		return reply
+	}
+
+	for _, test := range []struct {
+		name       string
+		fields     wireObject
+		afterStart bool
+		initialSeq int
+		wantError  string
+	}{
+		{name: "fixed peer then active"},
+		{name: "missing fixed marker", fields: wireObject{"managed_new_off_v1": nil}, wantError: "managed IRC peer startup"},
+		{name: "selectable mode", fields: wireObject{"managed_new_off_v1": nil, "managed_new_select_v1": 1}, wantError: "managed IRC peer startup"},
+		{name: "conflicting modes", fields: wireObject{"managed_new_select_v1": 1}, wantError: "managed New policy"},
+		{name: "fixed goals", fields: wireObject{"managed_new_off_v1": nil, GoalPolicyMarker: fixedPolicy}, wantError: "managed IRC peer startup"},
+		{name: "selectable goals", fields: wireObject{"managed_new_off_v1": nil, GoalPolicyMarker: selectablePolicy}, wantError: "managed IRC peer startup"},
+		{name: "invalid revision", fields: wireObject{"settings_revision": "invalid"}, wantError: "primary settings"},
+		{name: "bad anchor", fields: wireObject{"startup": invalidAnchor}, wantError: "managed IRC peer startup"},
+		{name: "changed anchor", fields: wireObject{"startup": changedAnchor}, afterStart: true, wantError: "managed IRC peer startup changed"},
+		{name: "regressing watermark", fields: wireObject{"seq": 1, "end": 200}, afterStart: true, initialSeq: 2, wantError: "journal boundary regressed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			socket := startOwner(t, func(owner ownerFixture) {
+				features := []string{SelectPrimaryCapability, GoalPauseCapability, IRCReadCapability, IRCPrivateCapability}
+				if test.fields[GoalPolicyMarker] != nil {
+					features = append(features, GoalPolicyCapability, GoalReadCapability, GoalMutateCapability)
+				}
+				owner.hello(features...)
+				first := peerState(max(1, test.initialSeq), nil)
+				rest := peerState(2, testRequest)
+				target := first
+				if test.afterStart {
+					target = rest
+				}
+				fields := target["state"].(wireObject)
+				for key, value := range test.fields {
+					if value == nil {
+						delete(fields, key)
+					} else {
+						fields[key] = value
+					}
+				}
+				owner.reply(first)
+				if test.afterStart || test.wantError == "" {
+					owner.reply(rest)
+				}
+			})
+
+			client := dialTestOwner(t, socket)
+			if !client.Supports(SelectPrimaryCapability) || !client.SupportsPrivateIRC() {
+				t.Fatal("wire fixture did not advertise selection and private IRC")
+			}
+			state, err := client.NextState(t.Context())
+			if test.afterStart || test.wantError == "" {
+				if err != nil {
+					t.Fatalf("fixed peer startup state: %v", err)
+				}
+				if state.Active || state.Startup != anchor || !state.ManagedNewOffV1 || state.ManagedNewSelectV1 {
+					t.Fatal("initial state did not retain the fixed peer startup")
+				}
+				state, err = client.NextState(t.Context())
+			}
+			if test.wantError != "" {
+				if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), test.wantError) {
+					t.Fatalf("expected %q protocol refusal, got %v", test.wantError, err)
+				}
+			} else if err != nil || !state.Active || state.Sequence != 2 || state.Startup != anchor || !state.ManagedNewOffV1 {
+				t.Fatalf("fixed peer did not retain startup while the journal advanced: %v", err)
+			}
+		})
+	}
+}
+
 func managedNewStateMessage(suffix string) message {
 	return managedNewStateMessageWithPrimary("fixture", "none", "low", suffix)
 }

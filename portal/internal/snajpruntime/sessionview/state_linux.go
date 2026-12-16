@@ -156,7 +156,9 @@ func decodeState(reply message, previous stateObservation, goalOwner Identity, s
 	if raw, present := inner["startup"]; present {
 		anchor, ok := readStartupAnchor(raw)
 		state.Startup = anchor
-		if !ok || !anchor.Matches(DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) || selectPrimary {
+		// Native can advertise the command while the peer's launch policy keeps settings fixed.
+		if !ok || !anchor.Matches(DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) ||
+			(selectPrimary && !state.ManagedNewOffV1) {
 			return stateObservation{}, protocolField("managed IRC peer startup")
 		}
 	}
