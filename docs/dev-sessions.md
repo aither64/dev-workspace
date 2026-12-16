@@ -291,9 +291,16 @@ If the transport fails or storage cannot be verified, keep the same ID.
 For registered operations, check `phase` and `sourceState` separately.
 The phase tracks the utility through `registered`, `launching`, `launched`
 and `terminal`. Only a native turn receipt proves utility acceptance.
+If the runtime proves the assignment was never submitted, it returns
+`registered` and explains the failed stage in `launch.detail`. The lead can
+retry the unchanged request with the same ID when the current authority still
+admits that utility, or cancel it. A `launching` phase without a receipt leaves
+the launch unresolved. The portal makes bounded attempts to recover the
+original receipt without resending the assignment.
 Cancellation returns `cancelled_before_launch` when the source was still
-unlaunched and cannot start, or `cancelled` otherwise. Keep checking
-the original receipt if submission was uncertain.
+unlaunched and cannot start, or `cancelled` otherwise. The watcher still
+occupies a slot while thread creation or submission is unconfirmed. Keep
+checking the original operation when proof is delayed.
 
 For new local assignments the utility invokes the supplied launcher once.
 It runs the exact arguments in the requested directory. A source starts as

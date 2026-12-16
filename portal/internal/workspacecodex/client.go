@@ -780,6 +780,9 @@ func (c *Client) providerRequestSettings(ctx context.Context, request codex.Life
 		}
 		return codex.ThreadSettings{ModelProvider: proof.Provider, Model: settings.Model, ReasoningEffort: settings.ReasoningEffort}, nil
 	}
+	if purpose, ok := ctx.Value(monitorUtilityKey{}).(*monitorUtilityPurpose); ok {
+		return c.monitorUtilitySettings(ctx, request, purpose)
+	}
 	if proof, ok := ctx.Value(creatingMemberResumeKey{}).(CreatingMemberResume); ok {
 		return c.creatingMemberProviderSettings(ctx, request, proof)
 	}

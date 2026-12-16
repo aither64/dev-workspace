@@ -48,6 +48,7 @@ func (s *Server) monitorDeliveryService() (*monitoroperation.DeliveryService, er
 		PrepareLead: s.prepareMonitorLead,
 	}
 	return &monitoroperation.DeliveryService{Store: store, Transport: native, Observer: native,
+		LaunchProof: s.config.MonitorLaunchProof, LaunchSocket: s.config.CodexSocket,
 		Resolve: func(slug string) (monitoroperation.Owner, error) {
 			return monitoroperation.ResolveDeliveryOwner(s.config.Workspace, slug, monitoroperation.NativeAuthority{Workspace: s.config.Workspace, StateRoot: s.config.UserStateRoot, AuthorityDir: s.config.AuthorityDir, Socket: s.config.CodexSocket})
 		},

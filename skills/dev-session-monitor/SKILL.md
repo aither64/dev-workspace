@@ -109,6 +109,11 @@ A `not_found` cancellation fences late registration. A registered cancellation
 can return `cancelled_before_launch` or `cancelled`. Never infer that a command
 stopped from cancellation. Inspect `sourceState` separately from the native
 turn receipt and event delivery. Treat `launching` and `unknown` as unresolved.
+When `launch.detail` reports that the assignment was never submitted and the
+phase is `registered`, retry the unchanged request with the original ID if
+current authority admits it, or cancel it. The runtime makes bounded attempts
+to recover the original receipt, including after cancellation. Revocation can
+prevent a source launch while the watcher still occupies a slot pending proof.
 
 After confirmed registration, the runtime owns outcome delivery to the exact
 lead, including when its turn ends. A busy lead receives steering. A stopped or

@@ -2076,18 +2076,34 @@ manifest or submission database formats. Escalation is a one-way notification;
 the utility continues within its original brief. There is no reply or reassignment
 action.
 
-The runtime syncs the operation before native dispatch. An unchanged retry
-uses the original identity and receipts. A canceled preparation with proof
-that no assignment was submitted frees its watcher slot. Uncertain thread
-creation or submission still holds capacity. Retirement requires its own
-native idle proof.
+The runtime syncs the operation before native dispatch. For managed Codex
+bindings, it uses the effective lead provider when creating and resuming the
+operation's own utility. It checks the original project, utility, bootstrap,
+activation and current binding before submitting its keyed assignment.
+
+An unchanged retry uses the original identity and receipts and requires
+current execution authority. Receipt recovery can verify a schema-4
+predecessor utility created under a different provider by checking its
+original project, thread and bootstrap marker before reading the original
+ledger. If the SDK proves the assignment was never submitted, the phase is
+`registered` and `launch.detail` describes the failed stage. The portal
+checks unresolved submissions for the original receipt, including after
+cancellation. Only acceptance of a new turn for the saved message records
+`launched`. Each check runs one isolated SDK lookup and joins it within the
+item's budget. An expired or invalid result leaves the assignment uncertain
+until a later exact proof. A canceled preparation frees its watcher slot
+once the runtime accounts for the utility and proves the assignment was never
+submitted. A saved candidate ID alone leaves creation unresolved. Retirement
+requires its own native idle proof.
 
 For new local assignments, the utility runs the frozen package's
 `monitor-source` command. It checks the utility thread, locks the operation
 against cancellation, and saves the request digest and process state in
 `<id>.json.source` before and after process creation. The lock is released
 before waiting for exit. If the utility arrives before its acceptance receipt,
-the launcher recovers the original send without submitting another turn.
+the launcher can recover the original receipt under strict provider identity.
+A durable exact receipt retains the original one-shot authorization, which
+remains subject to the source lock, revocation and prior-attempt checks.
 Canceling an absent ID writes `<id>.json.canceled-<owner digest>` under the
 same lock used by both registration paths. The cancellation applies only to
 the same lead and session incarnation across reconnects. Preserve these files

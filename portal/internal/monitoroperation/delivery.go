@@ -23,12 +23,14 @@ type UtilityObserver interface {
 }
 
 type DeliveryService struct {
-	Store       *Store
-	Resolve     func(string) (Owner, error)
-	LockSession func(context.Context, string) (func(), error)
-	Transport   DeliveryTransport
-	Observer    UtilityObserver
-	Now         func() time.Time
+	Store        *Store
+	Resolve      func(string) (Owner, error)
+	LockSession  func(context.Context, string) (func(), error)
+	Transport    DeliveryTransport
+	Observer     UtilityObserver
+	LaunchProof  LaunchReceiptProof
+	LaunchSocket string
+	Now          func() time.Time
 }
 
 func (s *DeliveryService) now() time.Time {
@@ -197,8 +199,9 @@ func ReconcileMonitorEvents(ctx context.Context, op *Operation, transport Delive
 	return unresolved
 }
 
-// Observe never resumes a utility. Only an exact native terminal observation
-// releases live-watcher capacity, regardless of whether a report already exists.
+// Observe recovers exact assignment receipts and terminal evidence without
+// loading a utility. Revoked, positively accounted unsent preparations can settle
+// without a turn. An accepted utility holds capacity until termination is proved.
 func (s *DeliveryService) Observe(ctx context.Context, operationID string) error {
 	if s.Store == nil || s.LockSession == nil || s.Observer == nil {
 		return errors.New("monitor observation is unavailable")
@@ -207,7 +210,7 @@ func (s *DeliveryService) Observe(ctx context.Context, operationID string) error
 	if err != nil {
 		return err
 	}
-	if op.Launch.TerminatedAt != nil || op.Launch.Receipt == nil || op.Launch.Receipt.TurnID == "" {
+	if !needsLaunchObservation(op) {
 		return nil
 	}
 	unlock, err := s.LockSession(ctx, op.Owner.Slug)
@@ -220,12 +223,34 @@ func (s *DeliveryService) Observe(ctx context.Context, operationID string) error
 		return err
 	}
 	defer tx.Close()
-	op = *tx.Operation
-	if op.Launch.TerminatedAt != nil {
+	if !needsLaunchObservation(*tx.Operation) {
 		return nil
 	}
+	if tx.Operation.Launch.Receipt == nil {
+		if s.LaunchProof == nil || tx.Operation.Owner.Socket != s.LaunchSocket {
+			return errors.New("monitor launch receipt namespace is unavailable")
+		}
+		request, err := launchReceiptRequest(*tx.Operation)
+		if err != nil {
+			return err
+		}
+		result, err := s.LaunchProof(ctx, request)
+		if err != nil {
+			return errors.New("monitor assignment remains unconfirmed during passive observation")
+		}
+		if err := applyLaunchReceipt(ctx, tx, request, result); err != nil || tx.Operation.Launch.Receipt == nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	op = *tx.Operation
 	termination, terminal, err := s.Observer.ObserveUtility(ctx, op)
 	if err != nil || !terminal {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	at := s.now()

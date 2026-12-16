@@ -93,7 +93,7 @@ func (service *Service) StartSource(ctx context.Context, id, thread string) (*ex
 		if op.Launch.State != "submitting" {
 			return nil, errors.New("monitor source has no submitted assignment")
 		}
-		if err := service.reconcileLaunch(ctx, tx); err != nil {
+		if err := reconcileLaunchAssignment(ctx, tx, service.Client, false); err != nil {
 			return nil, err
 		}
 		if op.Launch.Receipt == nil {

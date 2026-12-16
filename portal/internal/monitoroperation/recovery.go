@@ -32,7 +32,7 @@ func (s *Store) submission(op Operation) (Submission, error) {
 		phase = "terminal"
 	case op.Launch.Receipt != nil:
 		phase = "launched"
-	case op.Launch.CreateAttempted || op.Launch.ProjectID != "":
+	case op.Launch.State != "unsubmitted" && (op.Launch.CreateAttempted || op.Launch.ProjectID != ""):
 		phase = "launching"
 	}
 	return Submission{Phase: phase, SourceState: source}, nil

@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/maintenance"
@@ -384,7 +385,13 @@ func newMonitorService(workspace, state, authorityDir, socket, packageRoot strin
 			return metadata.Thread.ModelProvider, nil
 		},
 	}
-	return &monitoroperation.Service{Store: store, Client: client.Client,
+	return &monitoroperation.Service{Store: store, Client: client.Client, LaunchSocket: socket,
+		StartUtility: func(ctx context.Context, op monitoroperation.Operation, environment map[string]string, settings codex.ThreadSettings) (string, error) {
+			return client.StartMonitorUtility(ctx, monitorUtilityProof(op), environment, settings)
+		},
+		SendUtility: func(ctx context.Context, op monitoroperation.Operation) (codex.SendReceipt, error) {
+			return client.SendMonitorUtility(ctx, monitorUtilityProof(op), op.Launch.Envelope, op.Launch.MessageID, op.Launch.Options)
+		},
 		ResolveLead: authority.ResolveLead, Resolve: authority.Resolve,
 		LockSession: func(ctx context.Context, slug string) (func(), error) {
 			release, err := authority.LockSession(ctx, slug)
@@ -437,6 +444,15 @@ func newMonitorService(workspace, state, authorityDir, socket, packageRoot strin
 			}
 			return monitoroperation.PolicyFromCatalog(packageRoot, &retained, installed.Catalog)
 		}}, nil
+}
+
+func monitorUtilityProof(op monitoroperation.Operation) workspacecodex.MonitorUtility {
+	return workspacecodex.MonitorUtility{
+		Workspace: op.Workspace, Slug: op.Owner.Slug, Root: op.Owner.RootThreadID, Lead: op.Owner.LeadTarget(),
+		Incarnation: op.Owner.Incarnation, Socket: op.Owner.Socket, SocketEpoch: op.Owner.SocketEpoch, Provider: op.Owner.Provider,
+		RuntimeSchema: op.Owner.RuntimeSchema, OperationID: op.ID, ProjectID: op.Launch.ProjectID, ThreadID: op.Launch.ThreadID,
+		BootstrapMarker: op.Launch.BootstrapMarker, ActivatedEpoch: op.Launch.ActivatedEpoch,
+	}
 }
 
 func monitorProviderState(workspace, stateRoot, socket string) (*codexproviders.State, error) {
@@ -603,7 +619,7 @@ func monitorSourceCommand(args []string) error {
 	if err != nil || epoch != op.Owner.SocketEpoch {
 		return errors.New("monitor source native runtime changed")
 	}
-	service := monitoroperation.Service{Store: store}
+	service := monitoroperation.Service{Store: store, LaunchSocket: op.Owner.Socket}
 	if op.Launch.Receipt == nil {
 		client := newTransitionClient(op.Owner.Socket, args[1], args[0])
 		defer client.Close()
@@ -624,4 +640,29 @@ func monitorSourceCommand(args []string) error {
 		os.Exit(cmd.ProcessState.ExitCode())
 	}
 	return waitErr
+}
+
+func monitorLaunchProof(workspace, stateRoot, socket string) monitoroperation.LaunchReceiptProof {
+	return func(ctx context.Context, request monitoroperation.LaunchReceiptRequest) (monitoroperation.LaunchReceiptResult, error) {
+		if request.Workspace != workspace || request.Owner.Socket != socket {
+			return monitoroperation.LaunchReceiptResult{}, errors.New("monitor receipt namespace changed")
+		}
+		executable, err := os.Executable()
+		if err != nil {
+			return monitoroperation.LaunchReceiptResult{}, err
+		}
+		return monitoroperation.RunLaunchReceiptProofProcess(ctx, executable, []string{"monitor-launch-proof"}, stateRoot, request)
+	}
+}
+
+func monitorLaunchProofCommand(args []string, input io.Reader, output io.Writer) error {
+	if len(args) != 0 {
+		return errors.New("monitor launch proof accepts only private input")
+	}
+	return monitoroperation.ServeLaunchReceiptProof(input, output,
+		func(stateRoot string, request monitoroperation.LaunchReceiptRequest) (monitoroperation.LaunchReceiptResult, error) {
+			client := newTransitionClient(request.Owner.Socket, request.Workspace, stateRoot)
+			defer client.Close()
+			return monitoroperation.LookupLaunchReceipt(context.Background(), client.Client, request)
+		})
 }
