@@ -2478,11 +2478,19 @@ local CLI uses the selected portal executable in the portal's host mount
 namespace outside managed worker units. The Linux kernel must expose the
 connected peer's PID file descriptor for this proof.
 
-Adding a member first reserves its distinct conversation. The first formal
-assignment starts that member and records the original input proof before
-publishing Ready. Reports use the member's private host-tool channel. Team IRC
-has a separate operator grant for the exact lead and member. A withdrawn or
-uncertain operation retains its evidence for exact recovery. Communication
+To start a Full team, select the fixed gateway and choose a preset under
+**Starting team**. This option requires a native runtime that supports the
+shared IRC room. The portal saves the ordered roster, lead and member settings,
+and each member’s startup ID with the creation request. If you retry, it reuses
+that selection and your original prompt. Keep a portal version that can read
+Full team requests and receipts. Solo sessions keep their existing format.
+
+In legacy managed Teams, adding a member first reserves its distinct
+conversation. The first formal assignment starts that member and records the
+original input proof before publishing Ready. Reports use the member's private
+host-tool channel. Team IRC has a separate operator grant for the exact lead
+and member. A withdrawn or uncertain operation retains its evidence for exact
+recovery. Communication
 keeps its existing pair approval and its own delivery receipt. The Team and
 member views reopen the admitted roster before showing a conversation. A
 replacement Team must be published before the portal can open its current
@@ -2497,14 +2505,31 @@ Granting IRC access or reviving the session preserves that configuration.
 
 ### Team IRC and saved private conversations
 
-The Team IRC grant applies to the selected lead and ready member. Both
-writers must support private IRC before the supervisor attaches the streams.
+When you choose a Full team in New, the lead hosts `#team` and every member
+joins automatically before the lead starts work. The agents use room mentions
+to assign work, ask each other questions and report back. You can mention a
+roster address such as `implementer0` to ask that agent to work. Reading history
+or posting without a mention doesn’t start a task.
+
+Open the Team tab to read `#team` in the Team IRC panel. Use the same
+panel to send a room message or open an authorized saved private conversation.
+A private request to an agent can start a reply-only exchange. The agent's
+reply goes to the sender, and the room view contains only public messages.
+If one peer disconnects, the supervisor can reconnect that peer under the
+current room grant. It keeps the other links and the room history in place.
+Archive withdraws the room, and a verified Revive joins the replacement
+writers before they resume work.
+
+For a manually enabled pair, the Team IRC grant applies to the selected lead
+and ready member. Both writers must support private IRC before the supervisor
+attaches the streams.
 Use a room mention or a formal assignment for shared work. A private message
 to an agent can start a separate reply-only request. The agent can reply to
 the sender with an IRC notice. Messages between human operators stay in chat.
 
-Open a live query in the terminal for the lead or member whose operator seat
-you want to use. In the portal's **Team IRC** panel, choose **Live IRC**, select
+To use a live query with this pair, open it in the terminal for the lead or
+member whose operator seat you want to use. In the portal's **Team IRC** panel,
+choose **Live IRC**, select
 that operator seat and click **Refresh**. Select the conversation you opened
 before sending. **Accepted locally** means the local writer committed the Send
 receipt. Peer delivery and agent processing have their own outcomes. If the

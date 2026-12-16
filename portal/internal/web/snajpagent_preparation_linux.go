@@ -13,6 +13,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
 	"github.com/google/uuid"
 )
@@ -67,7 +68,27 @@ func (s *Server) runAcceptedManagedNew(ctx context.Context, record sessionPrepar
 		}
 		return s.readManagedNewWire(ctx, record)
 	}
-	return s.runTrackedSnajpagentNew(ctx, record.managedReceipt(), runtime)
+	receipt := record.managedReceipt()
+	if receipt.Request.Team == nil {
+		return s.runTrackedSnajpagentNew(ctx, receipt, runtime)
+	}
+	if !runtime.nativeTeamNew {
+		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
+	}
+	var progress sessionlaunch.Progress
+	if !snajpagentNewTeamLeadTracked(receipt) {
+		var err error
+		progress, err = s.runTrackedSnajpagentNew(ctx, receipt, runtime)
+		if err != nil {
+			return progress, err
+		}
+		if progress.Phase != sessionlaunch.Ready || !snajpagentNewTeamLeadTracked(receipt) {
+			return progress, sessionlaunch.ErrHeld
+		}
+	}
+	// The initial input and r3 are durable. No creation or exclusive
+	// destination lock remains held across supervisor reentry.
+	return progress, s.continueSnajpagentNewTeam(ctx, receipt)
 }
 
 func managedNewStatus(record sessionPreparation, state string, err error) preparationStatus {
@@ -236,7 +257,8 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	if app != s.config.PackageRoot {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
-	digest := versionedPreparationDigest(input, managedNewPreparationSchema)
+	schema := managedNewInputVersion(input)
+	digest := versionedPreparationDigest(input, schema)
 	record, err = s.readManagedPreparation(id)
 	if errors.Is(err, os.ErrNotExist) {
 		if active || options.retryID != "" || runtime.managedPolicy == nil ||
@@ -245,7 +267,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		return s.publishManagedNewLocked(ctx, transition, sessionPreparation{
-			Schema: managedNewPreparationSchema, InputVersion: managedNewPreparationSchema, Workspace: s.config.Workspace,
+			Schema: schema, InputVersion: schema, Workspace: s.config.Workspace,
 			RequestID: id, InputDigest: digest, Attempt: 1, State: "running", Phase: "reserving", StartedAt: now, UpdatedAt: now,
 			Base: input.CustomName, NamingOutcome: "custom", Slug: slug, Snapshot: &preparationSnapshot{Input: input, Goal: wire},
 			Managed: &managedNewReservation{WorkspaceName: s.config.WorkspaceName, Package: app, HostStateRoot: state},
@@ -295,6 +317,29 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		// publish only that exact metadata under these locks. Recovery must
 		// carry no authority to write runtime config or register its GC root.
 		return record, nil, err
+	}
+	if receipt.Request.Team != nil && record.State == "handed_off" && snajpagentNewTeamLeadTracked(receipt) {
+		// Model work may still be held, or the roster may extend beyond
+		// r3. With the exact retained New already matched, a status POST
+		// can acknowledge it and an explicit retry can re-open startup.
+		if options.confirm {
+			if redeciding {
+				if err := s.confirmManagedNewPublication(ctx, record, work.managedProvision); err != nil {
+					return zero, nil, err
+				}
+				if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+					return zero, nil, err
+				}
+				if err := options.checkRead(ctx, transition); err != nil {
+					return zero, nil, err
+				}
+			}
+			return record, nil, nil
+		}
+		if options.retryID == "" || !runtime.nativeTeamNew || !s.snajpagentNewTeamAvailable(ctx) {
+			return record, nil, sessionlaunch.ErrHeld
+		}
+		return record, nil, nil
 	}
 	runtime.AppStorePath, runtime.HostStateRoot = app, state
 	runtime.gatewayTurns = s.snajpagentGatewayTurns()
@@ -505,6 +550,22 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 		}
 		record.Snapshot.Goal, record.Snapshot.PrivateInputSHA256 = wire, digest
 	}
+	if record.Schema == managedTeamPreparationSchema {
+		if !runtime.installedWeb || discovery == nil || !s.snajpagentNewTeamAvailable(ctx) {
+			return zero, nil, sessionlaunch.ErrHeld
+		}
+		input := record.Snapshot.Input
+		preset, err := teamruntime.FindCatalogPreset(*s.installedTeams.Catalog, input.Team.Value)
+		if err != nil || !s.eligibleSnajpagentNewPreset(preset) || preset.CatalogDigest != input.Catalog.Value ||
+			preset.LeadModel != input.Model.Value || preset.LeadEffort != input.Effort.Value {
+			return zero, nil, sessionlaunch.ErrConflict
+		}
+		team, err := freezeSnajpagentNewTeam(preset, discovery.receipt.Request.Team)
+		if err != nil {
+			return zero, nil, err
+		}
+		record.Snapshot.ManagedTeam = team
+	}
 	config, err := s.freezeManagedPreparation(ctx, &record, runtime.Provider)
 	if err != nil {
 		return zero, nil, err
@@ -575,6 +636,9 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	}
 	if err := s.requireSnajpagentNewActionWithPin(ctx, receipt, runtime.managedPolicy, admit, pin); err != nil {
 		return zero, nil, err
+	}
+	if receipt.Request.Team != nil && !s.snajpagentNewTeamAvailable(ctx) {
+		return zero, nil, sessionlaunch.ErrHeld
 	}
 	if err := s.publishManagedPreparationWithFiles(ctx, record, false, func() error {
 		if len(receipt.Request.InitialInput.AttachmentIDs) != 0 {
@@ -679,6 +743,12 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 			return config, err
 		}
 		identity.IRCControlVersion = 1
+	}
+	if record.Snapshot.ManagedTeam != nil {
+		if identity.IRCControlVersion != 1 || menu != nil {
+			return config, sessionlaunch.ErrHeld
+		}
+		identity.IRCControlVersion = 2
 	}
 	ini, err := prepareSnajpagentLeadConfig(config, identity, menu)
 	if err != nil {
@@ -806,6 +876,18 @@ func (s *Server) inspectManagedNewLocked(ctx context.Context, transition *os.Fil
 	}
 	if err := session.RequireNoPendingRemoval(record.Workspace, record.Slug, s.config.UserStateRoot); err != nil {
 		return managedNewStatus(record, "paused", err), err
+	}
+	if receipt.Request.Team != nil && snajpagentNewTeamLeadTracked(receipt) {
+		config := s.snajpagentTeamConfig(record.Slug)
+		if err := s.inspectSnajpagentIRCRoom(ctx, config, receipt.Request.Team); err != nil {
+			status := managedNewStatus(record, "paused", nil)
+			status.Detail = "room-startup"
+			return status, nil
+		}
+		if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+			return managedNewStatus(record, "paused", err), err
+		}
+		return managedNewStatus(record, "ready", nil), nil
 	}
 	runtime.AppStorePath, runtime.HostStateRoot = app, state
 	runtime.gatewayTurns = s.snajpagentGatewayTurns()

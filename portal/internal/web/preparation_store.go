@@ -30,6 +30,7 @@ import (
 
 const (
 	managedNewPreparationSchema  = 4
+	managedTeamPreparationSchema = 5
 	maxUnfinishedPreparations    = 512
 	maxPreparationMappings       = 10000
 	maxPreparationBytes          = 2*maxCreationReceiptBytes + 16384
@@ -67,6 +68,7 @@ type preparationInput struct {
 type preparationSnapshot struct {
 	Input              preparationInput    `json:"input"`
 	Preset             *teamruntime.Preset `json:"preset,omitempty"`
+	ManagedTeam        *snajpagentNewTeam  `json:"managedTeam,omitempty"`
 	Goal               string              `json:"goal"`
 	Pi                 *preparationPi      `json:"pi,omitempty"`
 	PrivateInputSHA256 string              `json:"privateInputSha256,omitempty"`
@@ -116,7 +118,14 @@ type managedNewReservation struct {
 }
 
 func (record sessionPreparation) managedNew() bool {
-	return record.Schema == managedNewPreparationSchema
+	return record.Schema == managedNewPreparationSchema || record.Schema == managedTeamPreparationSchema
+}
+
+func managedNewInputVersion(input preparationInput) int {
+	if input.Team.Present {
+		return managedTeamPreparationSchema
+	}
+	return managedNewPreparationSchema
 }
 
 func managedNewInput(input preparationInput) (string, bool) {
@@ -145,7 +154,7 @@ func managedNewInput(input preparationInput) (string, bool) {
 		}
 	}
 	return text, input.Backend == snajpagentNewBackend && input.PiProviderDigest == "" && !input.Daybreak && selection &&
-		input.Team == (preparationValue{}) && input.Catalog == (preparationValue{}) &&
+		validManagedNewTeamInput(input) &&
 		codexproviders.ValidID(input.Provider) && input.Model.Present && input.Effort.Present &&
 		validSnajpagentCreationSetting(input.Model.Value, 255) && validSnajpagentCreationSetting(input.Effort.Value, 63) &&
 		(files && text == "" || validCreationRequestText(input.RawPrompt, session.MaxMessageBytes) && validCreationRequestText(text, session.MaxMessageBytes)) &&
@@ -169,6 +178,10 @@ func (record sessionPreparation) managedReceipt() snajpagentCreationReceipt {
 		},
 		Snajpagent: record.Managed.Identity,
 	}
+	if record.Schema == managedTeamPreparationSchema {
+		receipt.Schema = snajpagentTeamNewReceiptSchema
+		receipt.Request.Team = record.Snapshot.ManagedTeam
+	}
 	if input.Plan != nil {
 		receipt.Schema, receipt.Request.Kind, receipt.Request.Plan = snajpagentPlanReceiptSchema, "plan", input.Plan
 	}
@@ -187,7 +200,9 @@ func validateManagedNewPreparation(record sessionPreparation) error {
 	text, valid := managedNewInput(input)
 	wire := record.Snapshot.Goal
 	slug, err := creationDestination(input.CustomName, input.Date)
-	if !valid || !validCreationRequestText(wire, session.MaxMessageBytes) ||
+	if !valid || record.Schema != managedNewInputVersion(input) ||
+		(record.Snapshot.ManagedTeam != nil) != (record.Schema == managedTeamPreparationSchema) ||
+		!validCreationRequestText(wire, session.MaxMessageBytes) ||
 		(len(input.Attachments) == 0 && wire != text) || err != nil || slug != record.Slug ||
 		record.Base != input.CustomName || record.NamingOutcome != "custom" {
 		return errors.New("managed New preparation input changed")
@@ -196,6 +211,10 @@ func validateManagedNewPreparation(record sessionPreparation) error {
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" || strings.ContainsAny(path, "\x00\n\r") {
 			return errors.New("invalid managed New package or state path")
 		}
+	}
+	if team := record.Snapshot.ManagedTeam; team != nil &&
+		(team.Preset.ID != input.Team.Value || team.Preset.CatalogDigest != input.Catalog.Value) {
+		return errors.New("managed New team input changed")
 	}
 	receipt := record.managedReceipt()
 	return receipt.validate(record.Managed.WorkspaceName, record.Workspace, record.Slug)
@@ -239,7 +258,7 @@ func validPreparationID(id string) bool {
 }
 
 func validatePreparation(record sessionPreparation, workspace string) error {
-	if (record.Schema < 1 || record.Schema > managedNewPreparationSchema) || record.Workspace != workspace || !validPreparationID(record.RequestID) || record.InputVersion != record.Schema ||
+	if (record.Schema < 1 || record.Schema > managedTeamPreparationSchema) || record.Workspace != workspace || !validPreparationID(record.RequestID) || record.InputVersion != record.Schema ||
 		!messageDigestPattern.MatchString(record.InputDigest) || !messageDigestPattern.MatchString(record.ReceiptID) || record.Attempt < 1 || len(record.Error) > 4096 {
 		return errors.New("invalid preparation identity")
 	}
@@ -251,7 +270,7 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 	if record.managedNew() {
 		return validateManagedNewPreparation(record)
 	}
-	if record.Managed != nil {
+	if record.Managed != nil || record.Snapshot != nil && record.Snapshot.ManagedTeam != nil {
 		return errors.New("managed reservation in an ordinary preparation")
 	}
 	if (record.Slug == "" && record.Epoch != "") || (record.Slug != "" && (!session.ValidSlug(record.Slug) || !messageDigestPattern.MatchString(record.Epoch))) {

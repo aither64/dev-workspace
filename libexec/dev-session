@@ -1035,10 +1035,13 @@ module DevSession
         return 'fork' if request['fork'].is_a?(Hash) && request.dig('fork', 'seed').is_a?(Hash) &&
                          valid_part?(request.dig('fork', 'sourceSlug')) && request.dig('fork', 'sourceSlug') != slug &&
                          %w[initialInput preparationId preparationDigest plan].none? { |key| request.key?(key) }
-      when [6, 'new'], [8, 'plan']
+      when [6, 'new'], [8, 'plan'], [9, 'new']
         kind = request['kind']
+        team = receipt['schema'] == 9
         return kind if request['initialInput'].is_a?(Hash) && request.dig('initialInput', 'text').is_a?(String) &&
-                       !request.key?('fork') && (kind == 'plan' ? request['plan'].is_a?(Hash) : !request.key?('plan'))
+                       !request.key?('fork') && (kind == 'plan' ? request['plan'].is_a?(Hash) : !request.key?('plan')) &&
+                       (team ? receipt.dig('snajpagent', 'ircControlVersion') == 2 &&
+                         managed_new_team_preset(request['team']) : !request.key?('team'))
       end
       nil
     end
@@ -1089,7 +1092,10 @@ module DevSession
              spec.values_at('receipt_id', 'lead_incarnation', 'initial_operation_id') == [id, identity['leadIncarnation'], input['operationId']] &&
              spec.dig('worker', 'id') == identity['workerRequestId'] && spec.dig('worker', 'config_digest') == identity['configDigest'] &&
              spec.dig('worker', 'goal_policy_v1') == identity['goalPolicyV1'] &&
-             spec.dig('worker', 'irc_control') == (identity['ircControlVersion'].eql?(1) ? true : nil) &&
+             spec.dig('worker', 'irc_control') == (identity.key?('ircControlVersion') ? true : nil) &&
+             spec.dig('worker', 'host_context_sha256') == receipt.dig('request', 'team', 'leadContextSha256') &&
+             (!identity['ircControlVersion'].eql?(2) || spec.dig('worker', 'host_context').is_a?(String) &&
+               Digest::SHA256.hexdigest(spec.dig('worker', 'host_context')) == receipt.dig('request', 'team', 'leadContextSha256')) &&
              spec.dig('descriptor', 'instance_id') == identity['hostInstanceId'] && spec.dig('descriptor', 'request_id') == identity['hostRequestId'] &&
              spec.dig('descriptor', 'workspace') == workspace && spec.dig('descriptor', 'slug') == slug &&
              spec.dig('descriptor', 'session_incarnation') == identity['sessionIncarnation'] &&
@@ -1882,6 +1888,8 @@ module DevSession
       creation_matches = case [schema, request&.fetch('kind', nil)]
                          when [6, 'new']
                            !work&.key?('forked_from') && !request.key?('fork') && !request.key?('plan')
+                         when [9, 'new']
+                           !work&.key?('forked_from') && snajpagent_creation_kind(receipt, slug) == 'new'
                          when [7, 'fork']
                            source = request.dig('fork', 'sourceSlug')
                            source.is_a?(String) && valid_part?(source) && source != slug &&
@@ -5858,14 +5866,14 @@ module DevSession
           record = read_private_json_object(record_path, 'portal session preparation', max_size: 2 * (12 * MAX_MESSAGE_BYTES + 16_384) + 16_384, mode: 0o600)
           # Match the exact schema/input version pairs in the portal's validatePreparation.
           schema = record['schema']
-          unless schema.is_a?(Integer) && [1, 2, 3, 4].include?(schema) && schema.eql?(record['inputVersion']) &&
+          unless schema.is_a?(Integer) && [1, 2, 3, 4, 5].include?(schema) && schema.eql?(record['inputVersion']) &&
                  record['workspace'] == workspace && record['requestId'] == name.delete_suffix('.json') &&
                  record['receiptId'].is_a?(String) && record['receiptId'].match?(/\A[0-9a-f]{64}\z/) &&
                  record['inputDigest'].is_a?(String) && record['inputDigest'].match?(/\A[0-9a-f]{64}\z/) &&
                  %w[accepting running paused failed handed_off terminal].include?(record['state'])
             raise Error, 'invalid portal session preparation identity'
           end
-          if schema == 4
+          if [4, 5].include?(schema)
             require_managed_new_reservation!(record)
             if record['slug'] == slug
               raise Error, "session name is reserved by an accepted managed portal request: #{slug}"
@@ -5905,6 +5913,9 @@ module DevSession
       identity = managed.is_a?(Hash) && managed['identity']
       snapshot = record['snapshot']
       input = snapshot.is_a?(Hash) && snapshot['input']
+      team = record['schema'] == 5
+      snapshot_optional = team ? %w[privateInputSha256 managedTeam] : %w[privateInputSha256]
+      preset = team && snapshot.is_a?(Hash) && managed_new_team_preset(snapshot['managedTeam'])
       uuid = /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/
       slug = record['slug']
       unless record.keys.sort == keys.sort && record['attempt'].eql?(1) &&
@@ -5920,13 +5931,14 @@ module DevSession
              identity.is_a?(Hash) &&
              (identity.keys - %w[goalPolicyV1 ircControlVersion]).sort == %w[backendContract configDigest hostInstanceId hostRequestId leadIncarnation sessionIncarnation workerRequestId] &&
              (!identity.key?('goalPolicyV1') || identity['goalPolicyV1'] == true) &&
-             (!identity.key?('ircControlVersion') || (identity['ircControlVersion'].eql?(1) && managed['profile'] == 'codex-lb')) &&
+             (!identity.key?('ircControlVersion') || (identity['ircControlVersion'].eql?(team ? 2 : 1) && managed['profile'] == 'codex-lb')) &&
              identity['backendContract'].eql?(1) &&
              identity.values_at('configDigest', 'leadIncarnation', 'sessionIncarnation').all? { |value| WorkspaceSessionBackends.hex?(value) } &&
              identity.values_at('hostInstanceId', 'hostRequestId', 'workerRequestId').all? { |value| value.is_a?(String) && value.match?(uuid) } &&
-             snapshot.is_a?(Hash) && (snapshot.keys - ['privateInputSha256']).sort == %w[goal input] &&
+             snapshot.is_a?(Hash) && (snapshot.keys - snapshot_optional).sort == %w[goal input] &&
+             (!team || preset && managed['profile'] == 'codex-lb' && identity['ircControlVersion'].eql?(2)) &&
              snapshot['goal'].is_a?(String) && !snapshot['goal'].empty? &&
-             managed_new_reservation_input?(input, snapshot, identity['goalPolicyV1'] == true) && input['customName'] == record['base'] &&
+             managed_new_reservation_input?(input, snapshot, identity['goalPolicyV1'] == true, preset) && input['customName'] == record['base'] &&
              slug == "#{input['date']}-#{input['customName']}"
         raise Error, 'invalid portal session preparation identity'
       end
@@ -5934,7 +5946,25 @@ module DevSession
       raise Error, 'invalid portal session preparation identity'
     end
 
-    def managed_new_reservation_input?(input, snapshot, goal_policy)
+    # This guard recognizes the snapshot and fences its destination. The
+    # installed portal validates the complete resolved role policy.
+    def managed_new_team_preset(team)
+      return unless team.is_a?(Hash) && team.keys.sort == %w[addIds leadContextSha256 preset] &&
+                    WorkspaceSessionBackends.hex?(team['leadContextSha256'])
+
+      preset = team['preset']
+      ids = team['addIds']
+      uuid = /\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/
+      return unless preset.is_a?(Hash) && preset['id'].is_a?(String) && preset['id'].match?(/\Adelegated(?:_[0-9]+)?\z/) &&
+                    WorkspaceSessionBackends.hex?(preset['catalogDigest']) && WorkspaceSessionBackends.hex?(preset['teamDigest']) &&
+                    preset['members'].is_a?(Array) && preset['members'].length.between?(1, 63) &&
+                    ids.is_a?(Array) && ids.length == preset['members'].length && ids.uniq == ids &&
+                    ids.all? { |id| id.is_a?(String) && id.match?(uuid) }
+
+      preset
+    end
+
+    def managed_new_reservation_input?(input, snapshot, goal_policy, preset)
       return false unless input.is_a?(Hash)
 
       goal = snapshot['goal']
@@ -5952,12 +5982,20 @@ module DevSession
       required = %w[attachments backend catalog customName date effort model provider rawPrompt team uploadScope]
       optional = %w[automaticGoals browserNotificationsEnabled sensitive]
       booleans = [true, false]
+      selection = if preset
+                    {'team' => preset['id'], 'catalog' => preset['catalogDigest'],
+                     'model' => preset['leadModel'], 'effort' => preset['leadEffort']}.all? do |field, value|
+                      input[field] == {'present' => true, 'value' => value}
+                    end
+                  else
+                    %w[team catalog].all? { |key| input[key] == {'present' => false, 'value' => ''} }
+                  end
       (required - input.keys).empty? && (input.keys - required - optional).empty? &&
         optional.all? { |key| !input.key?(key) || booleans.include?(input[key]) } && (input['automaticGoals'] != true || goal_policy) &&
         input['backend'] == 'snajpagent' && valid_files &&
         input['date'].is_a?(String) && Date.iso8601(input['date']).iso8601 == input['date'] &&
         input['provider'].is_a?(String) && input['provider'].match?(/\A[a-z0-9][a-z0-9_-]{0,62}\z/) &&
-        %w[team catalog].all? { |key| input[key] == { 'present' => false, 'value' => '' } } &&
+        selection &&
         %w[model effort].all? { |key| input[key].is_a?(Hash) && input[key].keys.sort == %w[present value] &&
           input[key]['present'] == true && input[key]['value'].is_a?(String) && !input[key]['value'].empty? } &&
         input['rawPrompt'].is_a?(String) && !input['rawPrompt'].include?("\0") &&

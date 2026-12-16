@@ -66,6 +66,9 @@ type SnajpagentNewServices struct {
 	// CheckTeam proves the same selected app/native pair also supports the
 	// managed member host-tool and IRC contracts. It grants no Team action.
 	CheckTeam func(context.Context) error
+	// CheckNativeTeam additionally proves that the selected pair can stage
+	// context-bound workers and release a qualified native IRC room.
+	CheckNativeTeam func(context.Context) error
 	// CheckOperator verifies the original request's transport-owned operator
 	// provenance. A nil callback holds operator actions for a qualified pair.
 	CheckOperator func(context.Context) error

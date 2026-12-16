@@ -255,10 +255,27 @@ func (slot creationSlot) matches(record sessionPreparation) bool {
 func (slot creationSlot) matchesBinding(binding session.BackendBinding) bool {
 	if receipt := slot.managed; receipt != nil {
 		identity := receipt.Snajpagent
-		return string(binding.Backend) == snajpagentNewBackend && binding.CreationReceiptID == receipt.ReceiptID &&
-			binding.BackendContract == identity.BackendContract && binding.SessionIncarnation == identity.SessionIncarnation &&
-			len(binding.Conversations) == 1 && binding.Conversations[0].Address == "lead" &&
-			binding.Conversations[0].Incarnation == identity.LeadIncarnation
+		if binding.Backend != snajpagentNewBackend || binding.CreationReceiptID != receipt.ReceiptID ||
+			binding.BackendContract != identity.BackendContract || binding.SessionIncarnation != identity.SessionIncarnation ||
+			len(binding.Conversations) == 0 || binding.Conversations[0].Address != "lead" ||
+			binding.Conversations[0].Incarnation != identity.LeadIncarnation {
+			return false
+		}
+		if len(binding.Conversations) == 1 {
+			return true
+		}
+		// Occupancy can recognize the ordered Full startup prefix. Action
+		// admission still reopens the original lead and exact Team proof.
+		team, members := receipt.Request.Team, binding.Conversations[1:]
+		if team == nil || binding.State != "ready" || len(members) > len(team.Preset.Members) {
+			return false
+		}
+		for i, member := range members {
+			if member.Address != team.Preset.Members[i].Address {
+				return false
+			}
+		}
+		return true
 	}
 	receipt := slot.ordinary
 	if receipt == nil || receipt.Pi == nil || binding.Backend != agentbackend.Pi ||
@@ -305,7 +322,7 @@ func (s *Server) readCreationSlot(slug string) (creationSlot, error) {
 	if json.Unmarshal(raw["schema"], &schema) != nil {
 		return zero, creationFilesHeld
 	}
-	if schema == snajpagentNewReceiptSchema || schema == snajpagentForkReceiptSchema || schema == snajpagentPlanReceiptSchema {
+	if schema == snajpagentNewReceiptSchema || schema == snajpagentForkReceiptSchema || schema == snajpagentPlanReceiptSchema || schema == snajpagentTeamNewReceiptSchema {
 		receipt, err := decodeSnajpagentCreationReceipt(data, s.config.WorkspaceName, s.config.Workspace, slug)
 		if err != nil {
 			return zero, creationFilesHeld

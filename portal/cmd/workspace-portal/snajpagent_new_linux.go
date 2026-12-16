@@ -259,6 +259,21 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 			}
 			return paths.check(ctx, app, authority, decision.packagePair.native)
 		}
+		if supported, err := supervisor.ReadNativeTeamMarker(app); err == nil && supported {
+			services.CheckNativeTeam = func(ctx context.Context) error {
+				if err := services.CheckTeam(ctx); err != nil {
+					return err
+				}
+				native, err := snajpagentReadNative(app)
+				if err != nil || native != decision.packagePair.native {
+					return errSnajpagentNewAuthority
+				}
+				if supported, err := supervisor.ReadNativeTeamMarker(app); err != nil || !supported {
+					return errSnajpagentNewAuthority
+				}
+				return ctx.Err()
+			}
+		}
 	}
 	if menu != nil && len(menu.Profiles) == 2 {
 		services.OpenSubscriptionEnrollment = bindSnajpagentEnrollmentPin(

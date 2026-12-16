@@ -32,7 +32,10 @@ func (s *Server) composeInstalledSnajpagentWebNew() {
 	if history == nil || !history.services.protected.requireCommittedLead {
 		return
 	}
-	runtime := snajpagentNewRuntime{installedWeb: true, gatewayTurns: installed.GatewayTurns}
+	runtime := snajpagentNewRuntime{
+		installedWeb: true, gatewayTurns: installed.GatewayTurns,
+		nativeTeamNew: installed.CheckNativeTeam != nil,
+	}
 	switch installed.GatewayTurns {
 	case "":
 		if installed.GatewayTextV1 {
@@ -402,6 +405,10 @@ func (s *Server) managedPreparationStatus(ctx context.Context, transition *os.Fi
 		return status, nil
 	}
 	if status.State == "paused" {
+		if status.Detail == "room-startup" {
+			canRetry = runtime.nativeTeamNew && s.snajpagentNewTeamAvailable(ctx)
+			return status, nil
+		}
 		runtime.AppStorePath, runtime.HostStateRoot = s.managedNewRuntimeScope(runtime)
 		spec := newSnajpagentLaunchSpec(record.managedReceipt(), runtime)
 		controller := &sessionlaunch.Controller{

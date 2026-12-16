@@ -459,15 +459,16 @@ type agentTeamsPage struct {
 }
 
 type agentTeamRow struct {
-	Name         string
-	Label        string
-	Description  string
-	MemberCount  int
-	RoleSummary  string
-	LeadModel    string
-	LeadEffort   string
-	PiLeadModel  string
-	PiLeadEffort string
+	Name           string
+	Label          string
+	Description    string
+	MemberCount    int
+	RoleSummary    string
+	LeadModel      string
+	LeadEffort     string
+	PiLeadModel    string
+	PiLeadEffort   string
+	SnajpagentTeam bool
 }
 
 func New(config Config) (*Server, error) {
@@ -1447,10 +1448,11 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	now := time.Now().UTC()
+	gateway := s.snajpagentNewGateway(r)
 	data := pageData{
 		BaseURL: s.config.BaseURL, CreationDate: now.Format(time.DateOnly),
 		IndexGeneratedAt: now.Format(time.RFC3339Nano), MaxMessageBytes: session.MaxMessageBytes,
-		AgentTeams: s.agentTeamsPage(), PiCreation: s.piCreationPage(), SnajpagentGateway: s.snajpagentNewGateway(r), CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
+		AgentTeams: s.agentTeamsPageWithManagedNew(gateway != "" && s.snajpagentNewTeamAvailable(r.Context())), PiCreation: s.piCreationPage(), SnajpagentGateway: gateway, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
 		SnajpagentAutomaticGoalsSupported: s.snajpagentAutomaticGoalsSupported(r.Context()),
 	}
 	if data.SnajpagentGateway != "" {
@@ -1891,6 +1893,10 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 // installed immutable catalog. Creation still resolves every submitted value
 // against the catalog and the live App Server inventory before any effect.
 func (s *Server) agentTeamsPage() *agentTeamsPage {
+	return s.agentTeamsPageWithManagedNew(false)
+}
+
+func (s *Server) agentTeamsPageWithManagedNew(managedTeamNew bool) *agentTeamsPage {
 	if s.installedTeams == nil || !s.installedTeams.Managed || s.installedTeams.Catalog == nil {
 		return &agentTeamsPage{}
 	}
@@ -1910,6 +1916,7 @@ func (s *Server) agentTeamsPage() *agentTeamsPage {
 			MemberCount: preset.MemberCount(), RoleSummary: preset.RoleSummary(),
 			LeadModel: preset.LeadModel, LeadEffort: preset.LeadEffort,
 			PiLeadModel: piPreset.LeadModel, PiLeadEffort: piPreset.LeadEffort,
+			SnajpagentTeam: managedTeamNew && s.eligibleSnajpagentNewPreset(preset),
 		})
 	}
 	return &agentTeamsPage{Managed: true, CatalogDigest: s.installedTeams.Catalog.CatalogDigest,

@@ -271,20 +271,34 @@ func TestManagedNewMarkerRefusesUnqualifiedFile(t *testing.T) {
 }
 
 func TestManagedSessionMarkerUsesExactSharedWire(t *testing.T) {
+	for _, test := range []struct {
+		name, file, wire string
+		read             func(string) (bool, error)
+	}{
+		{"managed-session", "snajpagent-managed-session.json", `{"schema":1,"managed_session_contract":1}`, ReadManagedSessionMarker},
+		{"native-team", "snajpagent-native-team.json", `{"schema":1,"native_team_contract":1}`, ReadNativeTeamMarker},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testExactManagedMarker(t, test.file, test.wire, test.read)
+		})
+	}
+}
+
+func testExactManagedMarker(t *testing.T, file, wire string, read func(string) (bool, error)) {
+	t.Helper()
 	root := t.TempDir()
-	path := filepath.Join(root, "share", "dev-workspace", "snajpagent-managed-session.json")
-	if enabled, err := ReadManagedSessionMarker(root); err != nil || enabled {
+	path := filepath.Join(root, "share", "dev-workspace", file)
+	if enabled, err := read(root); err != nil || enabled {
 		t.Fatalf("unmarked output: %v, %v", enabled, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	const wire = `{"schema":1,"managed_session_contract":1}`
 	for _, suffix := range []string{"", "\n\n", "\n"} {
 		if err := os.WriteFile(path, []byte(wire+suffix), 0444); err != nil {
 			t.Fatal(err)
 		}
-		enabled, err := ReadManagedSessionMarker(root)
+		enabled, err := read(root)
 		want := suffix == "\n" && os.Geteuid() == 0
 		if enabled != want || (err == nil) != want {
 			t.Fatalf("shared marker: %v, %v, want %v", enabled, err, want)

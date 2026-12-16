@@ -30,6 +30,7 @@ import (
 const snajpagentNewReceiptSchema = 6
 const snajpagentForkReceiptSchema = 7
 const snajpagentPlanReceiptSchema = 8
+const snajpagentTeamNewReceiptSchema = 9
 const snajpagentNewBackend = "snajpagent"
 
 var snajpagentNativeID = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -64,6 +65,7 @@ type snajpagentNewRequest struct {
 	InitialInput                snajpagentInitialInput   `json:"initialInput,omitzero"`
 	Fork                        *snajpagentForkRequest   `json:"fork,omitempty"`
 	Plan                        *snajpagentPlanRequest   `json:"plan,omitempty"`
+	Team                        *snajpagentNewTeam       `json:"team,omitempty"`
 }
 
 // snajpagentForkRequest freezes the exact admitted source and inherited seed.
@@ -194,7 +196,7 @@ func validSnajpagentCreationSetting(value string, limit int) bool {
 
 func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug string) error {
 	request, identity := r.Request, r.Snajpagent
-	if (r.Schema != snajpagentNewReceiptSchema && r.Schema != snajpagentForkReceiptSchema && r.Schema != snajpagentPlanReceiptSchema) ||
+	if (r.Schema != snajpagentNewReceiptSchema && r.Schema != snajpagentForkReceiptSchema && r.Schema != snajpagentPlanReceiptSchema && r.Schema != snajpagentTeamNewReceiptSchema) ||
 		request.Backend != snajpagentNewBackend || identity.BackendContract != 1 {
 		return agentbackend.ErrUnsupportedBinding
 	}
@@ -213,7 +215,7 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		!queueClientMessageIDPattern.MatchString(identity.WorkerRequestID) || !messageDigestPattern.MatchString(identity.ConfigDigest) {
 		return errors.New("invalid snajpagent New launch identity")
 	}
-	if identity.IRCControlVersion > 1 || identity.IRCControlVersion != 0 && (request.Fork != nil || request.Profile != providerconfig.Gateway) {
+	if identity.IRCControlVersion > 2 || identity.IRCControlVersion != 0 && (request.Fork != nil || request.Profile != providerconfig.Gateway) {
 		return errors.New("invalid snajpagent IRC launch identity")
 	}
 	if (request.Profile != providerconfig.Subscription && request.Profile != providerconfig.Gateway) ||
@@ -224,6 +226,13 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 	}
 	if request.AutomaticGoal && !identity.GoalPolicyV1 {
 		return errors.New("automatic goal policy requires a qualified managed owner")
+	}
+	if (request.Team != nil) != (r.Schema == snajpagentTeamNewReceiptSchema) ||
+		(identity.IRCControlVersion == 2) != (request.Team != nil) {
+		return errors.New("invalid managed New team variant")
+	}
+	if request.Team != nil && !request.Team.valid(request) {
+		return errors.New("invalid managed New team reservation")
 	}
 	switch {
 	case r.hasInitialInput():
@@ -251,7 +260,7 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 }
 
 func (r snajpagentCreationReceipt) hasInitialInput() bool {
-	return r.Request.Fork == nil && (r.Schema == snajpagentNewReceiptSchema && r.Request.Kind == "new" && r.Request.Plan == nil ||
+	return r.Request.Fork == nil && ((r.Schema == snajpagentNewReceiptSchema || r.Schema == snajpagentTeamNewReceiptSchema) && r.Request.Kind == "new" && r.Request.Plan == nil ||
 		r.Schema == snajpagentPlanReceiptSchema && r.Request.Kind == "plan" && r.Request.Plan != nil)
 }
 
@@ -286,7 +295,7 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	}
 	request, err := snajpagentReceiptFields(raw["request"], []string{
 		"kind", "backend", "slug", "sensitive", "automaticGoal", "profile", "model", "effort",
-	}, "browserNotificationsEnabled", "hostProvider", "preparationId", "preparationDigest", "initialInput", "fork", "plan")
+	}, "browserNotificationsEnabled", "hostProvider", "preparationId", "preparationDigest", "initialInput", "fork", "plan", "team")
 	if err != nil {
 		return receipt, err
 	}
@@ -299,8 +308,13 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	if v, present := identity["goalPolicyV1"]; present && string(v) != "true" {
 		return receipt, errors.New("invalid snajpagent goal policy launch marker")
 	}
-	if v, present := identity["ircControlVersion"]; present && string(v) != "1" {
+	if v, present := identity["ircControlVersion"]; present && string(v) != "1" && string(v) != "2" {
 		return receipt, errors.New("invalid snajpagent IRC launch marker")
+	}
+	if data, present := request["team"]; present {
+		if _, err := snajpagentReceiptFields(data, []string{"preset", "addIds", "leadContextSha256"}); err != nil {
+			return receipt, err
+		}
 	}
 	var kind string
 	if err := json.Unmarshal(request["kind"], &kind); err != nil {
@@ -376,6 +390,11 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	}
 	if err := json.Unmarshal(data, &receipt); err != nil {
 		return snajpagentCreationReceipt{}, err
+	}
+	if team, present := request["team"]; present {
+		if err := decodeCreationJSON(team, &receipt.Request.Team); err != nil {
+			return snajpagentCreationReceipt{}, err
+		}
 	}
 	if _, present := request["hostProvider"]; present && receipt.Request.HostProvider == "" {
 		return snajpagentCreationReceipt{}, errors.New("empty snajpagent host provider")

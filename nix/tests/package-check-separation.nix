@@ -56,6 +56,18 @@ let
     snajpagentManagedSessionRevision = revision;
   };
   withManagedSession = managedSession native native.sourceRevision;
+  withNativeTeam = withManagedSession.override {
+    snajpagentNativeTeamRevision = native.sourceRevision;
+  };
+  nativeTeamMarker = "snajpagent-native-team.json";
+  nativeTeamProbe = "tests/test_managed_team_irc.py";
+  hasNativeTeamProof = package:
+    let segments = lib.splitString nativeTeamProbe package.postFixup;
+    in builtins.length segments == 2
+      && lib.hasInfix "snajpagent-managed-session.json" (builtins.head segments)
+      && lib.hasInfix ''"$out/bin/snajpagent"'' (lib.last segments)
+      && lib.hasInfix "install -Dm444" (lib.last segments)
+      && lib.hasInfix nativeTeamMarker (lib.last segments);
   downstreamManagedSession = package.override {
     snajpagentPackage = native;
     snajpagentManagedSessionRevision = native.sourceRevision;
@@ -224,6 +236,13 @@ assert rejects (managedSession mismatchedNative native.sourceRevision);
 assert rejects (downstreamManagedSession.override { snajpagentPackage = null; });
 assert rejects (downstreamManagedSession.override { snajpagentPackage = native // { inherit (pkgs.hello) outPath; }; });
 assert rejects (downstreamManagedSession.override { codexWebSrc = pkgs.hello; });
+assert rejects (withTurns.override { snajpagentNativeTeamRevision = native.sourceRevision; });
+assert rejects (withNativeTeam.override { snajpagentNativeTeamRevision = wrongRevision; });
+assert rejects (withNativeTeam.override { snajpagentPackage = mismatchedNative; });
+assert !(lib.hasInfix nativeTeamMarker withManagedSession.postFixup ||
+  lib.hasInfix nativeTeamMarker withNativeTeam.postInstall);
+assert hasNativeTeamProof withNativeTeam && hasManagedSessionProof withNativeTeam &&
+  usesFixedNativeLink withNativeTeam && !withNativeTeam.doCheck && noTestInputs withNativeTeam;
 assert self.apps.${system}.workspace-host.program == "${package}/bin/workspace-host";
 assert checkedPackage.doCheck && self.checks.${system}.package.drvPath == checkedPackage.drvPath;
 assert package ? rubyChecks && builtins.all (name: builtins.elem name checkNames)

@@ -96,6 +96,7 @@
           snajpagentManagedNewRevision ? null,
           snajpagentGatewayTurnsRevision ? null,
           snajpagentManagedSessionRevision ? null,
+          snajpagentNativeTeamRevision ? null,
           userNamespace ? "dev-workspaces",
         }:
         let
@@ -147,7 +148,12 @@
           codexWebSrc = codex-web;
           inherit codexWebVersion;
           piWorker = mkPiWorker pkgs;
-          inherit piRuntimeManifest snajpagentPackage snajpagentManagedSessionRevision;
+          inherit
+            piRuntimeManifest
+            snajpagentPackage
+            snajpagentManagedSessionRevision
+            snajpagentNativeTeamRevision
+            ;
           inherit
             activationEnvironmentAliases
             extensions

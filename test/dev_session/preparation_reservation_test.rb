@@ -176,6 +176,24 @@ class DevSessionTest < Minitest::Test
       File.write(path, JSON.generate(record.merge('phase' => 'unknown')))
       error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
       assert_equal('invalid portal session preparation identity', error.message)
+
+      record.merge!('schema' => 5, 'inputVersion' => 5)
+      identity['ircControlVersion'] = 2
+      preset = {'id' => 'delegated', 'catalogDigest' => 'a' * 64, 'teamDigest' => 'b' * 64,
+        'leadModel' => 'fixture', 'leadEffort' => 'low', 'members' => [{'address' => 'reviewer0'}]}
+      snapshot['managedTeam'] = {'preset' => preset, 'addIds' => ['11111111-1111-4111-8111-111111111111'],
+        'leadContextSha256' => 'c' * 64}
+      input['team'] = {'present' => true, 'value' => preset.fetch('id')}
+      input['catalog'] = {'present' => true, 'value' => preset.fetch('catalogDigest')}
+      File.write(path, JSON.generate(record))
+      runner.send(:guard_portal_preparation_reservation!, destination, nil)
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, slug, nil) }
+      assert_match(/reserved by an accepted managed portal request/, error.message)
+
+      input['catalog']['value'] = 'c' * 64
+      File.write(path, JSON.generate(record))
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+      assert_equal('invalid portal session preparation identity', error.message)
     end
   end
 

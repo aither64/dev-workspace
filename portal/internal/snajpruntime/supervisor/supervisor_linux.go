@@ -121,6 +121,12 @@ func ReadManagedSessionMarker(app string) (bool, error) {
 	return readManagedMarker(app, "snajpagent-managed-session.json", "{\"schema\":1,\"managed_session_contract\":1}\n", true)
 }
 
+// ReadNativeTeamMarker checks optional proof for the app's managed native
+// executable. The caller also checks the immutable executable link.
+func ReadNativeTeamMarker(app string) (bool, error) {
+	return readManagedMarker(app, "snajpagent-native-team.json", "{\"schema\":1,\"native_team_contract\":1}\n", true)
+}
+
 func readManagedMarker(app, name, wire string, exact bool) (bool, error) {
 	path := filepath.Join(app, "share", "dev-workspace", name)
 	marker, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)

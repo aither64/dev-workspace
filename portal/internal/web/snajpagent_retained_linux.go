@@ -240,7 +240,8 @@ func verifySnajpagentLifecycleOrigin(scope SnajpagentReceiptScope, receipt snajp
 
 func matchesSnajpagentLeadCommitment(custody sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt) bool {
 	if custody.Spec.Worker.GoalPolicyV1 != receipt.Snajpagent.GoalPolicyV1 ||
-		custody.Spec.Worker.IRCControl != (receipt.Snajpagent.IRCControlVersion == 1) {
+		custody.Spec.Worker.IRCControl != (receipt.Snajpagent.IRCControlVersion != 0) ||
+		!matchesSnajpagentNewTeamWorker(custody.Spec.Worker, receipt.Request.Team) {
 		return false
 	}
 	commitment := custody.Spec.Worker.ManagedNewV1

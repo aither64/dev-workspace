@@ -62,6 +62,9 @@ type snajpagentNewRuntime struct {
 	retainedPolicy func(context.Context, *os.File) error
 	installedWeb   bool
 	gatewayTurns   GatewayTurnsMode
+	// Expose Full Team only once native room startup is qualified by the
+	// selected runtime composition.
+	nativeTeamNew bool
 
 	// The private caller opens only the already provisioned workspace store
 	// with this gate. Open, use and checked close run synchronously under
@@ -248,7 +251,14 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 	}
 	spec.Worker.GoalPolicyV1 = ids.GoalPolicyV1
 	spec.Worker.AllowPrimarySelection = request.Fork == nil && runtime.SelectionMenu != nil
-	spec.Worker.IRCControl = ids.IRCControlVersion == 1
+	spec.Worker.IRCControl = ids.IRCControlVersion != 0
+	if request.Team != nil {
+		spec.Worker.HostContextSHA256 = request.Team.LeadContextSHA256
+		packet, digest, err := request.Team.leadContext()
+		if err == nil && digest == spec.Worker.HostContextSHA256 {
+			spec.Worker.HostContext = packet
+		}
+	}
 	return spec
 }
 
@@ -806,6 +816,12 @@ func snajpagentMayHaveWorker(phase sessionlaunch.Phase) bool {
 func prepareSnajpagentLeadConfig(config providerconfig.Config, identity snajpagentCreationIdentity,
 	menu *providerconfig.LaunchMenu,
 ) ([]byte, error) {
+	if identity.IRCControlVersion == 2 {
+		if menu != nil {
+			return nil, sessionlaunch.ErrConflict
+		}
+		return prepareSnajpagentFullIRCConfig(config, "lead")
+	}
 	if menu == nil && identity.IRCControlVersion == 1 {
 		return prepareSnajpagentTeamIRCConfig(config, identity.LeadIncarnation, true)
 	}

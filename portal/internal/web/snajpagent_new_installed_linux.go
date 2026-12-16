@@ -147,17 +147,25 @@ func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt sna
 		if installed.GatewayTurns != GatewayTurnsWrite || installed.GatewayTextV1 || policy == nil ||
 			request.Profile != providerconfig.Gateway || request.HostProvider != installed.GatewayProvider ||
 			len(request.InitialInput.AttachmentIDs) != 0 && s.checkSnajpagentNewUpload(ctx) != nil ||
-			(receipt.Snajpagent.IRCControlVersion == 1 && !s.snajpagentTeamPackageAvailable()) {
+			(receipt.Snajpagent.IRCControlVersion != 0 && !s.snajpagentTeamPackageAvailable()) {
 			return sessionlaunch.ErrHeld
 		}
 		if request.Fork == nil && installed.SelectionMenu != nil &&
 			(!installed.ManagedSessionV1 || installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil) {
 			return sessionlaunch.ErrHeld
 		}
-		if receipt.Snajpagent.IRCControlVersion == 1 {
+		if receipt.Snajpagent.IRCControlVersion != 0 {
 			if err := installed.CheckTeam(ctx); err != nil {
 				return err
 			}
+		}
+	}
+	if receipt.Request.Team != nil {
+		capability := s.snajpagentWebCapability()
+		if !s.snajpagentTeamPackageAvailable() || capability == nil || !capability.runtime.nativeTeamNew ||
+			s.config.SnajpagentNew.GatewayTurns != GatewayTurnsWrite || s.config.SnajpagentNew.SelectionMenu != nil ||
+			s.config.SnajpagentNew.CheckNativeTeam == nil || s.config.SnajpagentNew.CheckNativeTeam(ctx) != nil {
+			return sessionlaunch.ErrHeld
 		}
 	}
 	if err := admit(ctx); err != nil {
@@ -410,6 +418,15 @@ func (s *Server) readSnajpagentNewModelMembership(ctx context.Context, request s
 		Model: request.Model, ReasoningEffort: request.Effort,
 	}, false); err != nil {
 		return errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	if request.Team != nil {
+		for _, member := range request.Team.Preset.Members {
+			if err := validateModelMembership(models, codex.ThreadSettings{
+				Model: member.Model, ReasoningEffort: member.Effort,
+			}, false); err != nil {
+				return errors.Join(sessionlaunch.ErrHeld, err)
+			}
+		}
 	}
 	return ctx.Err()
 }

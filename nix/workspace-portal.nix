@@ -36,6 +36,7 @@
   routerSocket,
   snajpagentPackage ? null,
   snajpagentManagedSessionRevision ? null,
+  snajpagentNativeTeamRevision ? null,
   systemd,
   teamConfig ? null,
   coordinationConfig ? null,
@@ -60,6 +61,7 @@ let
   });
   # Validate the effective package here, including after a caller uses override.
   managedSessionPackage = lockedLinuxNative "managed session" snajpagentManagedSessionRevision;
+  nativeTeamPackage = lockedLinuxNative "native Team" snajpagentNativeTeamRevision;
   attachPackage =
     if standaloneAttach != null then standaloneAttach.package else managedSessionPackage;
   attachLocales = if standaloneAttach != null then standaloneAttach.glibcLocales else nativeLocales;
@@ -393,6 +395,14 @@ assert lib.assertMsg (usesCanonicalNative managedNewPackage)
 assert lib.assertMsg (
   managedSessionPackage == null || (verifyComposer codexWebSrc codexWebVersion && usesCanonicalNative managedSessionPackage)
 ) "snajpagent managed sessions require the qualified shared composer and canonical locked native output";
+assert lib.assertMsg (
+  nativeTeamPackage == null || (
+    managedSessionPackage != null
+    && nativeTeamPackage.drvPath == managedSessionPackage.drvPath
+    && nativeTeamPackage.outPath == managedSessionPackage.outPath
+    && usesCanonicalNative nativeTeamPackage
+  )
+) "snajpagent native Team requires the exact locked managed session executable";
 assert lib.assertMsg (
   gatewayTurnsPackage == null || (managedNewPackage != null && usesCanonicalNative gatewayTurnsPackage)
 ) "snajpagent gateway turns require managed New with the canonical locked native derivation and output";
@@ -844,6 +854,21 @@ buildGoModule ({
         grep -Fxq 'managed session package proof passed' "$session_tmp/proof.log"
         printf '%s\n' '{"schema":1,"managed_session_contract":1}' >"$session_tmp/marker.json"
         install -Dm444 "$session_tmp/marker.json" "$out/share/dev-workspace/snajpagent-managed-session.json"
+      )
+    ''}
+    ${lib.optionalString (nativeTeamPackage != null) ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-managed-session.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${nativeTeamPackage}/bin/snajpagent
+        team_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-team.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$team_tmp"' EXIT
+        ${coreutils}/bin/timeout --kill-after=5s 90s \
+          ${coreutils}/bin/env -i HOME="$team_tmp" TMPDIR="$team_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
+          ${python3}/bin/python3 "${nativeTeamPackage.src}/tests/test_managed_team_irc.py" "$out/bin/snajpagent"
+        printf '%s\n' '{"schema":1,"native_team_contract":1}' >"$team_tmp/marker.json"
+        install -Dm444 "$team_tmp/marker.json" "$out/share/dev-workspace/snajpagent-native-team.json"
       )
     ''}
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"
