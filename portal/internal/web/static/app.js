@@ -5600,11 +5600,18 @@
   };
   const updateAutomaticGoalsCreation = form => {
     const field = form.elements.automaticGoals, row = form.querySelector("[data-automatic-goals]");
-    if (!field || !row) return;
+    const fullTeam = Boolean(fixedTeamOption(form));
+    const conflict = fullTeam && creationDraft?.automaticGoals === true;
+    if (!field || !row) return conflict;
     const backend = form.elements.backend;
-    const supported = !backend || backend.selectedOptions?.[0]?.dataset.automaticGoalsSupported === "true";
+    const supported = fullTeam ? conflict : !backend || backend.selectedOptions?.[0]?.dataset.automaticGoalsSupported === "true";
+    const notice = row.querySelector("[data-automatic-goals-conflict]");
+    const help = row.querySelector("[data-automatic-goals-help]");
+    if (notice) notice.hidden = !conflict;
+    if (help) help.hidden = conflict;
     row.hidden = !supported;
     field.disabled = !supported || form.dataset.requestLocked === "true";
+    return conflict;
   };
   const creationSelectionEpochs = new WeakMap();
   const creationSelectionEpoch = form => creationSelectionEpochs.get(form) || 0;
@@ -5710,7 +5717,7 @@
         (form.elements.team?.selectedOptions?.[0]?.dataset.savedDraftValue !== "true" &&
           (!isPiCreation(form) || (Boolean(form.elements.team?.value) && piCreationModels(form).some(model => model.model === form.elements.model.value && model.thinking.includes(form.elements.effort.value)) &&
             creationDraft?.piProviderDigest === form.elements.piProviderDigest?.value))),
-      recoveryPending: managedFormRecoveryPending(form),
+      recoveryPending: updateAutomaticGoalsCreation(form) || managedFormRecoveryPending(form),
       inFlight: state.inFlight || form.dataset.requestLocked === "true" || state.storageReady === false,
     });
     managedFormSubmitButtons(form).forEach((button) => { button.disabled = !eligible; });
@@ -6018,11 +6025,13 @@
             const selected = snajpagentDraft ? null : defaultCreationTeam(form);
             const policy = snajpagentDraft || {team: selected?.value || "", catalogDigest: selected ? managedCatalogDigest(form) : "",
               model: selected?.dataset.leadModel || "", effort: selected?.dataset.leadEffort || ""};
+            const retainedFullGoals = snajpagentDraft?.team ? snajpagentDraft.automaticGoals : undefined;
+            const automaticGoals = retainedFullGoals ?? (selectedCreationOption(form)?.dataset.automaticGoalsSupported === "true" ||
+              (original === "codex" && codexPair?.automaticGoals === false) ? false : undefined);
             ordinaryTeam = {team: savedRequest.draft.team, catalogDigest: savedRequest.draft.catalogDigest,
               catalogRejected: savedRequest.draft.catalogRejected};
             savedRequest.selectBackend(requested, {provider, ...policy,
-              ...(selectedCreationOption(form)?.dataset.automaticGoalsSupported === "true" ||
-                (original === "codex" && codexPair?.automaticGoals === false) ? {automaticGoals: false} : {})}, uploadCount, managedCreationAttachments(form));
+              ...(typeof automaticGoals === "boolean" ? {automaticGoals} : {})}, uploadCount, managedCreationAttachments(form));
             if (creationUploadsHeld(form)) ++uploadEpoch;
             applyFixedCreationProvider(form, provider);
             form.elements.model.replaceChildren();

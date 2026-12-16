@@ -98,6 +98,99 @@ func TestManagedNewFreezesFixedIRCConfig(t *testing.T) {
 	}
 }
 
+func TestManagedNewFreezesCompatibleIRCLeadPolicy(t *testing.T) {
+	s, input, runtime := managedNewFixture(t)
+	preset := managedFullTeamFixture(2)
+	input.Model.Value, input.Effort.Value = preset.LeadModel, preset.LeadEffort
+	request := snajpagentNewRequest{HostProvider: input.Provider, Profile: providerconfig.Gateway,
+		Model: input.Model.Value, Effort: input.Effort.Value}
+	installed, _, _ := installedWorkerFixture(t, s, request)
+	installed.GatewayTurns, installed.ManagedSessionV1 = GatewayTurnsWrite, true
+	installed.CheckTeam = func(ctx context.Context) error { return ctx.Err() }
+	s.config.SnajpagentNew = installed
+	s.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
+	team, err := freezeSnajpagentNewTeam(preset, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.installedWeb = true
+	off, on := false, true
+	digests := make(map[string]string)
+	for _, tc := range []struct {
+		name      string
+		team      *snajpagentNewTeam
+		automatic *bool
+		irc       uint8
+		goal      bool
+	}{
+		{name: "paired solo", irc: 1, goal: true},
+		{name: "paired solo explicit goals", automatic: &on, irc: 1, goal: true},
+		{name: "Full team omitted", team: team, irc: 2},
+		{name: "Full team off", team: team, automatic: &off, irc: 2},
+		{name: "Full team on", team: team, automatic: &on},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selected := input
+			selected.AutomaticGoals = tc.automatic
+			if tc.team != nil {
+				selected.Team = preparationValue{true, preset.ID}
+				selected.Catalog = preparationValue{true, preset.CatalogDigest}
+			}
+			version := managedNewInputVersion(selected)
+			now := time.Now().UTC().Format(time.RFC3339Nano)
+			record := sessionPreparation{
+				Schema: version, InputVersion: version, Workspace: s.config.Workspace,
+				RequestID: managedTestRequestID, InputDigest: versionedPreparationDigest(selected, version),
+				Attempt: 1, State: "running", Phase: "reserving", StartedAt: now, UpdatedAt: now,
+				Base: selected.CustomName, NamingOutcome: "custom", Slug: selected.Date + "-" + selected.CustomName,
+				Epoch:    strings.Repeat("a", 64),
+				Snapshot: &preparationSnapshot{Input: selected, Goal: strings.TrimSpace(selected.RawPrompt), ManagedTeam: tc.team},
+				Managed:  &managedNewReservation{WorkspaceName: s.config.WorkspaceName, Package: runtime.AppStorePath, HostStateRoot: runtime.HostStateRoot},
+			}
+			_, err := s.freezeManagedPreparation(t.Context(), &record, runtime.Provider)
+			if tc.irc == 0 {
+				if !errors.Is(err, sessionlaunch.ErrConflict) || record.ReceiptID != "" || record.Managed.OperationID != "" {
+					t.Fatalf("unsupported goal request acquired a creation identity: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt := record.managedReceipt()
+			worker := newSnajpagentLaunchSpec(receipt, runtime).Worker
+			if receipt.Snajpagent.IRCControlVersion != tc.irc || worker.GoalPolicyV1 != tc.goal ||
+				!worker.IRCControl || worker.ManagedNewV1 == "" || !matchesSnajpagentNewTeamWorker(worker, tc.team) {
+				t.Fatalf("frozen lead launch has IRC version %d and goal policy %t, want %d and %t",
+					receipt.Snajpagent.IRCControlVersion, worker.GoalPolicyV1, tc.irc, tc.goal)
+			}
+			data, err := receipt.encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := decodeSnajpagentCreationReceipt(data, receipt.WorkspaceName, receipt.Workspace, record.Slug)
+			if err != nil || newSnajpagentLaunchSpec(reopened, runtime).Worker != worker {
+				t.Fatalf("exact retry changed the frozen launch: %v", err)
+			}
+			digests[tc.name] = receipt.Request.PreparationDigest
+			if tc.team != nil {
+				receipt.Snajpagent.GoalPolicyV1 = true
+				previous, err := receipt.encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				retained, err := decodeSnajpagentCreationReceipt(previous, receipt.WorkspaceName, receipt.Workspace, record.Slug)
+				if err != nil || !retained.sameRequest(receipt) {
+					t.Fatalf("previous held Full receipt changed: %v", err)
+				}
+			}
+		})
+	}
+	if digests["Full team omitted"] == digests["Full team off"] {
+		t.Fatal("omitted and explicit off goal choices lost their distinct submission identities")
+	}
+}
+
 func TestManagedNewReservationAndPassiveAdoption(t *testing.T) {
 	s, input, runtime := managedNewFixture(t)
 	ctx := t.Context()

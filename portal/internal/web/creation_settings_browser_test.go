@@ -345,6 +345,7 @@ func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
 		}
 		s.render(w, "index", pageData{
 			AgentTeams: &view, SnajpagentGateway: "fixture-gateway",
+			CodexAutomaticGoalsSupported: true, SnajpagentAutomaticGoalsSupported: r.Header.Get("X-Fixture-Goals") == "enabled",
 			CreationDate: "2026-12-16", MaxMessageBytes: session.MaxMessageBytes,
 		})
 	})

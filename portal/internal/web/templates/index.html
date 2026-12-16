@@ -62,7 +62,13 @@
         <label class="checkbox"><input type="checkbox" name="sensitive" value="true"> Sensitive session (records stay local)</label>
         <label class="checkbox"><input type="checkbox" name="daybreak" value="true"> Enable Daybreak for the lead and starting team</label>
         <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox" checked> Browser notifications for this session</label>
-        {{if or .CodexAutomaticGoalsSupported .SnajpagentAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
+        {{if or .CodexAutomaticGoalsSupported .SnajpagentAutomaticGoalsSupported (and .AgentTeams.Managed .SnajpagentGateway)}}
+        <div data-automatic-goals{{if not .CodexAutomaticGoalsSupported}} hidden{{end}}>
+          <label class="checkbox"><input name="automaticGoals" type="checkbox"{{if or .CodexAutomaticGoalsSupported .SnajpagentAutomaticGoalsSupported}} checked{{end}}> Manage goals automatically</label>
+          <p class="muted" data-automatic-goals-help>Let the lead create and update a goal for work you request in chat.</p>
+          <p class="notice warning" data-automatic-goals-conflict role="status" hidden>Turn off automatic goals to start a Full team.</p>
+        </div>
+        {{end}}
         <details><summary>Options</summary>
         <div class="stack">
         <label>Custom short name<span data-creation-name-optional> (optional)</span><input name="name" maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="api-token-rotation"></label>
@@ -109,7 +115,7 @@
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
   <script src="/static/preparation.js?v=13" defer></script>
-  <script src="/static/app.js?v=131" defer></script>
+  <script src="/static/app.js?v=132" defer></script>
   <script src="/static/coordination.js?v=7" defer></script>
 </body>
 </html>

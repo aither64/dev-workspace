@@ -72,7 +72,7 @@ func (s *Server) runAcceptedManagedNew(ctx context.Context, record sessionPrepar
 	if receipt.Request.Team == nil {
 		return s.runTrackedSnajpagentNew(ctx, receipt, runtime)
 	}
-	if !runtime.nativeTeamNew {
+	if !runtime.nativeTeamNew || receipt.Snajpagent.GoalPolicyV1 {
 		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
 	}
 	var progress sessionlaunch.Progress
@@ -695,6 +695,10 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 
 func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPreparation, config providerconfig.Config) (providerconfig.Config, error) {
 	input := record.Snapshot.Input
+	fullTeam := record.Snapshot.ManagedTeam != nil
+	if fullTeam && input.AutomaticGoals != nil && *input.AutomaticGoals {
+		return config, sessionlaunch.ErrConflict
+	}
 	profile := providerconfig.Gateway
 	if input.Provider == "openai" {
 		profile = providerconfig.Subscription
@@ -736,7 +740,8 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 	identity := snajpagentCreationIdentity{
 		BackendContract: 1, SessionIncarnation: hex.EncodeToString(random[32:64]), LeadIncarnation: hex.EncodeToString(random[64:96]),
 		HostInstanceID: nativeRequests[0], HostRequestID: nativeRequests[1], WorkerRequestID: nativeRequests[2],
-		GoalPolicyV1: s.snajpagentGoalLaunchQualified(),
+		// The fixed native v2 room uses the managed New off policy marker.
+		GoalPolicyV1: !fullTeam && s.snajpagentGoalLaunchQualified(),
 	}
 	if s.snajpagentTeamPackageAvailable() {
 		if err := s.config.SnajpagentNew.CheckTeam(ctx); err != nil {
@@ -744,7 +749,7 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		}
 		identity.IRCControlVersion = 1
 	}
-	if record.Snapshot.ManagedTeam != nil {
+	if fullTeam {
 		if identity.IRCControlVersion != 1 || menu != nil {
 			return config, sessionlaunch.ErrHeld
 		}

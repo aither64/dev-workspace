@@ -414,6 +414,8 @@ async function snajpagentFullTeam(page, policy) {
   const model = form.locator("[name=model]"), effort = form.locator("[name=effort]");
   const gateway = form.locator("[name=provider]");
   const description = form.locator("[data-team-description]");
+  const automaticGoals = form.getByRole("checkbox", {name: "Manage goals automatically"});
+  const goalConflict = form.getByText("Turn off automatic goals to start a Full team.", {exact: true});
   const submit = form.getByRole("button", {name: "Create session", exact: true});
   const readDraft = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), draftKey);
   const errors = [], sent = [];
@@ -445,6 +447,7 @@ async function snajpagentFullTeam(page, policy) {
   });
   await page.goto(baseURL + "/fixture/full-team");
   await expect(backend).toBeEnabled();
+  await expect(automaticGoals).toBeChecked();
   await expect(form.locator("[name=uploadScope]")).not.toHaveValue("");
   await team.selectOption("lead_reviewed");
   await backend.selectOption("snajpagent");
@@ -463,6 +466,8 @@ async function snajpagentFullTeam(page, policy) {
   await form.locator("[name=goal]").fill("Start a full team.");
   await expect(submit).toBeEnabled();
   const first = await readDraft();
+  await expect(automaticGoals).toBeHidden();
+  assert.equal(Object.hasOwn(first, "automaticGoals"), false);
   assert.deepEqual([first.team, first.catalogDigest, first.model, first.effort],
     [policy.default, policy.digest, ...policy.presets[policy.default]]);
   await backend.selectOption("codex");
@@ -481,7 +486,31 @@ async function snajpagentFullTeam(page, policy) {
   await expect(submit).toBeEnabled();
 
   const variant = "delegated_6";
+  await page.setExtraHTTPHeaders({"X-Fixture-Goals": "enabled"});
+  await page.reload();
+  await expect(backend).toBeEnabled();
+  await expect(backend).toHaveValue("snajpagent");
+  await expect(automaticGoals).not.toBeChecked();
+  await automaticGoals.check();
+  assert.equal((await readDraft()).automaticGoals, true);
   await team.selectOption(variant);
+  await expect(goalConflict).toBeVisible();
+  await expect(submit).toBeDisabled();
+  assert.equal((await readDraft()).automaticGoals, true);
+  await backend.selectOption("codex");
+  await backend.selectOption("snajpagent");
+  await expect(goalConflict).toBeVisible();
+  assert.equal((await readDraft()).automaticGoals, true);
+  await page.setExtraHTTPHeaders({});
+  await page.reload();
+  await expect(goalConflict).toBeVisible();
+  await expect(automaticGoals).toBeChecked();
+  await expect(submit).toBeDisabled();
+  await automaticGoals.uncheck();
+  await expect(goalConflict).toBeHidden();
+  await expect(automaticGoals).toBeHidden();
+  await expect(submit).toBeEnabled();
+  assert.equal((await readDraft()).automaticGoals, false);
   soloOnly = true;
   await page.reload();
   await expect(team).toHaveValue(variant);
@@ -504,6 +533,7 @@ async function snajpagentFullTeam(page, policy) {
   assert.equal(frozen.requestId, first.requestId);
   assert.equal(frozen.body, sent[1]);
   const fields = new URLSearchParams(frozen.body);
+  assert.equal(fields.get("automaticGoals"), "false");
   assert.deepEqual(["team", "catalogDigest", "model", "effort", "provider", "backend"].map(key => fields.get(key)),
     [variant, policy.digest, ...policy.presets[variant], "fixture-gateway", "snajpagent"]);
   await page.setExtraHTTPHeaders({"X-Fixture-Team": "unavailable"});
