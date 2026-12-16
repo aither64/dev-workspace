@@ -583,15 +583,16 @@ module.exports = async () => {
     const source = require("node:fs").readFileSync("static/app.js", "utf8"), vm = require("node:vm");
     const begin = source.indexOf('      form.addEventListener("reset", event => {'), end = source.indexOf("      void initCreationUploads();", begin);
     assert(begin > 0 && end > begin);
-    for (const draft of [{schema: 3, body: null}, {schema: 6, automaticGoals: false, body: null}, {schema: 5, body: null}, {schema: 8, body: null}, {schema: 6, automaticGoals: true, body: "frozen"}]) {
+    for (const draft of [{schema: 3, body: null}, {schema: 6, automaticGoals: false, body: null}, {schema: 5, body: null}, {schema: 8, body: null}, {schema: 9, body: null}, {schema: 6, automaticGoals: true, body: "frozen"}]) {
       const field = {checked: false, defaultChecked: true, dataset: {}, closest: () => ({hidden: false})}, tasks = [], saved = [];
       let handler, prevented = false;
       const form = {elements: {automaticGoals: field}, addEventListener(_type, value) {handler = value;}};
       restoreAutomaticGoalsCreation(form, draft);
-      vm.runInNewContext(source.slice(begin, end), {form, savedRequest: {draft}, queueMicrotask: task => tasks.push(task),
-        restoreAutomaticGoalsCreation, saveCreationDraft: () => saved.push(automaticGoalsCreationFields(form))});
+      vm.runInNewContext(source.slice(begin, end), {form, sessionPreparation: helpers, savedRequest: {draft},
+        queueMicrotask: task => tasks.push(task), restoreAutomaticGoalsCreation,
+        saveCreationDraft: () => saved.push(automaticGoalsCreationFields(form))});
       handler({preventDefault() {prevented = true;}});
-      assert.equal(prevented, [5, 8].includes(draft.schema) || draft.body !== null);
+      assert.equal(prevented, [5, 8, 9].includes(draft.schema) || draft.body !== null);
       if (!prevented) {field.checked = true; tasks.forEach(task => task());}
       if (draft.schema === 3) {assert.equal(field.checked, false); assert.deepEqual(saved, [{}]);}
       if (draft.schema === 6 && draft.body === null) assert.deepEqual(saved, [{automaticGoals: true}]);

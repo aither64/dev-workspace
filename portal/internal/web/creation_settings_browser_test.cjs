@@ -408,10 +408,121 @@ async function managedNewCatalog(page, mode) {
   assert.deepEqual(errors, []);
 }
 
+async function snajpagentFullTeam(page, policy) {
+  const form = page.locator("#new-session-form");
+  const backend = form.locator("[name=backend]"), team = form.locator("[name=team]");
+  const model = form.locator("[name=model]"), effort = form.locator("[name=effort]");
+  const gateway = form.locator("[name=provider]");
+  const description = form.locator("[data-team-description]");
+  const submit = form.getByRole("button", {name: "Create session", exact: true});
+  const readDraft = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), draftKey);
+  const errors = [], sent = [];
+  let soloOnly = false, rejectCatalog = true;
+  page.on("pageerror", error => errors.push(error.message));
+  await page.route("**/api/models*", route => {
+    const models = new Map([["fixture-solo", new Set(["low"])]]);
+    if (!soloOnly) {
+      for (const [id, thinking] of Object.values(policy.presets)) {
+        if (!models.has(id)) models.set(id, new Set());
+        models.get(id).add(thinking);
+      }
+    }
+    return route.fulfill({json: [...models].map(([id, settings]) => ({
+      model: id, isDefault: id === "fixture-solo", defaultReasoningEffort: [...settings][0],
+      supportedReasoningEfforts: [...settings].map(reasoningEffort => ({reasoningEffort})),
+    }))});
+  });
+  await page.route("**/sessions", async route => {
+    const body = route.request().postData();
+    sent.push(body);
+    if (!rejectCatalog) return route.abort("connectionreset");
+    rejectCatalog = false;
+    const fields = new URLSearchParams(body);
+    return route.fulfill({status: 409, json: {
+      code: "preparation_catalog_stale", requestId: fields.get("clientRequestId"),
+      catalogDigest: fields.get("catalogDigest"),
+    }});
+  });
+  await page.goto(baseURL + "/fixture/full-team");
+  await expect(backend).toBeEnabled();
+  await expect(form.locator("[name=uploadScope]")).not.toHaveValue("");
+  await team.selectOption("lead_reviewed");
+  await backend.selectOption("snajpagent");
+  await expect(team).toHaveValue(policy.default);
+  await expect(gateway).toHaveValue("fixture-gateway");
+  await expect(gateway).toBeDisabled();
+  await expect(team.locator('option[value="lead_reviewed"]')).toHaveAttribute("disabled", "");
+  await form.getByText("Options", {exact: true}).click();
+  await expect(model).toHaveValue(policy.presets[policy.default][0]);
+  await expect(effort).toHaveValue(policy.presets[policy.default][1]);
+  await expect(model).toBeDisabled();
+  await expect(effort).toBeDisabled();
+  await expect(description).toContainText("Roles:");
+  await expect(description).toContainText("The lead hosts an IRC room. All team members join automatically. Follow their conversation in the Team tab.");
+  await form.locator("[name=name]").fill("full-team");
+  await form.locator("[name=goal]").fill("Start a full team.");
+  await expect(submit).toBeEnabled();
+  const first = await readDraft();
+  assert.deepEqual([first.team, first.catalogDigest, first.model, first.effort],
+    [policy.default, policy.digest, ...policy.presets[policy.default]]);
+  await backend.selectOption("codex");
+  await expect(team).toHaveValue("lead_reviewed");
+  await backend.selectOption("snajpagent");
+  await expect(team).toHaveValue(policy.default);
+  await team.selectOption("solo");
+  await expect(description).not.toContainText("hosts an IRC room");
+  await expect(model).toHaveValue("fixture-solo");
+  await expect(model).toBeEnabled();
+  const solo = await readDraft();
+  assert.deepEqual([solo.schema, solo.team, solo.catalogDigest], [8, "", ""]);
+  await page.reload();
+  await expect(backend).toHaveValue("snajpagent");
+  await expect(team).toHaveValue("solo");
+  await expect(submit).toBeEnabled();
+
+  const variant = "delegated_6";
+  await team.selectOption(variant);
+  soloOnly = true;
+  await page.reload();
+  await expect(team).toHaveValue(variant);
+  await expect(description).toContainText("does not support this team's lead settings");
+  await expect(submit).toBeDisabled();
+  soloOnly = false;
+  await page.reload();
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  const acknowledge = form.locator("[data-team-catalog-acknowledge]");
+  await expect(acknowledge).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await expect(team).toHaveValue(variant);
+  await acknowledge.check();
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect(page.locator("#new-session-recovery")).toBeVisible();
+  await expect(team).toBeDisabled();
+  const frozen = await readDraft();
+  assert.equal(frozen.requestId, first.requestId);
+  assert.equal(frozen.body, sent[1]);
+  const fields = new URLSearchParams(frozen.body);
+  assert.deepEqual(["team", "catalogDigest", "model", "effort", "provider", "backend"].map(key => fields.get(key)),
+    [variant, policy.digest, ...policy.presets[variant], "fixture-gateway", "snajpagent"]);
+  await page.setExtraHTTPHeaders({"X-Fixture-Team": "unavailable"});
+  await page.reload();
+  await expect.poll(() => sent.length).toBe(3);
+  assert.equal(sent[2], frozen.body);
+  assert.deepEqual(await readDraft(), frozen);
+  assert.deepEqual(errors, []);
+  console.log(`Rendered ${policy.default} and ${variant}; preserved Solo and exact Full team recovery.`);
+}
+
 (async () => {
   const browser = await chromium.launch({headless: true, channel: "chromium"});
   try {
     const page = await browser.newPage({ignoreHTTPSErrors: true});
+    if (process.argv[3] === "snajpagent-full-team") {
+      await snajpagentFullTeam(page, JSON.parse(process.argv[4]));
+      return;
+    }
     if (process.argv[3] === "snajpagent-catalog") {
       await managedNewCatalog(page, process.argv[4]);
       return;

@@ -120,7 +120,7 @@ async function managedNewHTTP(sensitive) {
   const page = await expectResponse(await get("/"), 200);
   assert.match(page, /value="codex"[^>]*selected/);
   assert.match(page, /value="snajpagent" data-fixed-provider="fixture-gateway"/);
-  const shipped = await expectResponse(await get("/static/preparation.js?v=12"), 200);
+  const shipped = await expectResponse(await get("/static/preparation.js?v=13"), 200);
   const context = {URLSearchParams, module: {exports: {}}};
   require("node:vm").runInNewContext(shipped, context);
   const {createRequestDraft, normalizeDraft} = context.module.exports;

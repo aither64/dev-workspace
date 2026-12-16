@@ -5530,6 +5530,22 @@
   const managedCreationAttachments = form => selectedCreationOption(form)?.hasAttribute("data-managed-attachments") === true;
   const creationUploadsHeld = form => textOnlyCreation(form) && !managedCreationAttachments(form);
   const fixedCreationProvider = form => selectedCreationOption(form)?.dataset.fixedProvider || "";
+  const fixedTeamOptions = form => Array.from(form.elements.team?.querySelectorAll("[data-snajpagent-team]") || []);
+  const defaultCreationTeam = form => {
+    const options = textOnlyCreation(form) ? fixedTeamOptions(form) : Array.from(form.elements.team?.options || []);
+    return options.find(option => option.defaultSelected) || options[0];
+  };
+  const creationTeamVisible = form => !textOnlyCreation(form) ||
+    Boolean(fixedTeamOptions(form).length || form.elements.team?.value && form.elements.team.value !== "solo");
+  const fixedPairAvailable = (form) => {
+    const {model, effort} = form.elements;
+    return selectModelCatalogs.get(model)?.some(candidate => candidate.model === model.value &&
+      candidate.supportedReasoningEfforts?.some(option => option.reasoningEffort === effort.value)) === true;
+  };
+  const fixedTeamOption = form => {
+    const selected = form.elements.team?.selectedOptions[0];
+    return textOnlyCreation(form) && selected?.hasAttribute("data-snajpagent-team") ? selected : null;
+  };
   const supportsCreationPreview = form => !isPiCreation(form) && selectedCreationOption(form)?.dataset.cliPreview !== "false";
   const applyFixedCreationProvider = (form, provider) => {
     const select = form.elements.provider;
@@ -5596,17 +5612,29 @@
     if (optionalName) optionalName.hidden = textOnly;
     const team = form.elements.team;
     if (team) {
-      team.closest("label").hidden = textOnly;
-      team.disabled = textOnly || form.dataset.requestLocked === "true";
+      const visible = creationTeamVisible(form);
+      for (const option of team.options) {
+        option.hidden = textOnly && option.value !== "solo" && !option.hasAttribute("data-snajpagent-team") && option !== team.selectedOptions[0];
+        option.disabled = textOnly && option.value !== "solo" && !option.hasAttribute("data-snajpagent-team");
+      }
+      team.closest("label").hidden = !visible;
+      team.disabled = !visible || form.dataset.requestLocked === "true";
       form.elements.catalogDigest.disabled = team.disabled;
-      form.querySelector("[data-team-description]").hidden = textOnly;
-      if (!textOnly) updateTeamDescription(team);
+      form.querySelector("[data-team-description]").hidden = !visible;
+      if (visible) updateTeamDescription(team);
       updateManagedCatalogRecoveryUI(form, managedDraftRecoveries.get(form));
     }
     if (pi) form.elements.provider.disabled = true;
     const modelLabel = form.querySelector("[data-creation-model-label]"), effortLabel = form.querySelector("[data-creation-effort-label]");
-    if (modelLabel) modelLabel.textContent = !pi && !textOnly && team ? "Lead model" : "Model";
-    if (effortLabel) effortLabel.textContent = pi ? "Thinking" : !textOnly && team ? "Lead reasoning effort" : "Reasoning effort";
+    const leadSettings = team && (!textOnly || Boolean(fixedTeamOption(form)));
+    if (modelLabel) modelLabel.textContent = !pi && leadSettings ? "Lead model" : "Model";
+    if (effortLabel) effortLabel.textContent = pi ? "Thinking" : leadSettings ? "Lead reasoning effort" : "Reasoning effort";
+    if (textOnly) {
+      const {model, effort} = form.elements;
+      if (model && effort) {
+        model.disabled = effort.disabled = form.dataset.requestLocked === "true" || Boolean(fixedTeamOption(form)) || !selectModelCatalogs.has(model);
+      }
+    }
     updateAutomaticGoalsCreation(form);
   };
   let creationDraft = null;
@@ -5620,7 +5648,7 @@
     (button.type || "submit") === "submit"
   ));
   const managedFormRecoveryPending = (form) => Boolean(
-    !textOnlyCreation(form) && managedDraftRecoveries.get(form)?.requiresAcknowledgement,
+    creationTeamVisible(form) && managedDraftRecoveries.get(form)?.requiresAcknowledgement,
   );
   const updateManagedFormSubmitEligibility = (form, changes = {}) => {
     if (!form) return false;
@@ -5628,15 +5656,17 @@
     Object.assign(state, changes);
     managedFormSubmissionState.set(form, state);
     const textOnly = textOnlyCreation(form);
+    const fixedTeam = fixedTeamOption(form);
+    const {model, effort, team} = form.elements;
     const eligible = creationSubmitEligible({
       uploadReady: state.uploadReady,
       // The installed catalog is authoritative for teams. Exact lead model
       // overrides remain usable when live model discovery is unavailable.
       selectionReady: textOnly ?
         (fixedCreationProvider(form) === creationProviderValue(form) && Boolean(fixedCreationProvider(form)) &&
-          !form.elements.model.disabled && !form.elements.effort.disabled &&
-          selectModelCatalogs.get(form.elements.model)?.some(model => model.model === form.elements.model.value &&
-            model.supportedReasoningEfforts?.some(effort => effort.reasoningEffort === form.elements.effort.value))) :
+          fixedPairAvailable(form) && (fixedTeam ?
+            model.value === fixedTeam.dataset.leadModel && effort.value === fixedTeam.dataset.leadEffort :
+            !model.disabled && !effort.disabled && (!team || !team.value || team.value === "solo") && (!creationDraft?.team || Boolean(team)))) :
         (form.elements.team?.selectedOptions?.[0]?.dataset.savedDraftValue !== "true" &&
           (!isPiCreation(form) || (Boolean(form.elements.team?.value) && piCreationModels(form).some(model => model.model === form.elements.model.value && model.thinking.includes(form.elements.effort.value)) &&
             creationDraft?.piProviderDigest === form.elements.piProviderDigest?.value))),
@@ -5709,7 +5739,7 @@
     initializeNewSession = () => {
       if (!form) return;
       let creationUploads = null, savedRequest = null, recovering = false, uploadEpoch = 0;
-      let codexPair = null, uploadCount = 0, uploadInitializing = false, switchError = "";
+      let codexPair = null, ordinaryTeam = null, snajpagentDraft = null, uploadCount = 0, uploadInitializing = false, switchError = "";
       const uploadBlock = () => {
         if (uploadInitializing || savedRequest.draft.migratedUploads ||
             (creationUploads ? !creationUploads.ready() : Boolean(savedRequest.draft.scope))) {
@@ -5725,7 +5755,7 @@
       const separateRequest = document.getElementById("new-session-separate");
       const readFields = () => {
         const {model, effort} = form.elements;
-        const retainedPair = textOnlyCreation(form) && (model.disabled || effort.disabled) ? savedRequest?.draft : null;
+        const retainedPair = textOnlyCreation(form) && !fixedTeamOption(form) && !selectModelCatalogs.has(model) ? savedRequest?.draft : null;
         return {
           daybreak: form.elements.daybreak?.checked ? "true" : "",
           sensitive: form.elements.sensitive?.checked ? "true" : "", name: form.elements.name.value, goal: form.elements.goal.value, date: form.elements.creation_date.value,
@@ -5849,13 +5879,20 @@
         restoreManagedCreationDraft(form, creationDraft);
         updateManagedFormSubmitEligibility(form, {storageReady: true, uploadReady: false});
         lockRequest();
+        if (!form.elements.team && restoredBackend === "snajpagent" && creationDraft.team && creationDraft.body === null) {
+          showFailure(new Error("The saved starting team is unavailable."));
+        }
         if (creationDraft.daybreakError) showFailure(new Error(creationDraft.daybreakError));
       } catch (error) {
         updateManagedFormSubmitEligibility(form, {storageReady: false});
         showFailure(error); return;
       }
-      form.addEventListener("input", () => { saveCreationDraft(); updateCreationCLI(); });
-      // Run after the model/team control listeners have set their paired values.
+      form.addEventListener("input", (event) => {
+        if (event.target === form.elements.backend) return;
+        saveCreationDraft();
+        updateCreationCLI();
+      });
+      // Run after backend and settings changes have set their paired values.
       form.addEventListener("change", () => { saveCreationDraft(); updateCreationCLI(); });
       updateCreationCLI();
       const initCreationUploads = async () => {
@@ -5936,28 +5973,50 @@
             codexPair = {model: form.elements.model.value, effort: form.elements.effort.value, provider: creationProviderValue(form),
               daybreak: Boolean(form.elements.daybreak?.checked), ...automaticGoalsCreationFields(form)};
           }
+          const team = form.elements.team;
           if (requested === "snajpagent") {
-            savedRequest.selectBackend(requested, {provider, model: "", effort: "",
+            const selected = snajpagentDraft ? null : defaultCreationTeam(form);
+            const policy = snajpagentDraft || {team: selected?.value || "", catalogDigest: selected ? managedCatalogDigest(form) : "",
+              model: selected?.dataset.leadModel || "", effort: selected?.dataset.leadEffort || ""};
+            ordinaryTeam = {team: savedRequest.draft.team, catalogDigest: savedRequest.draft.catalogDigest,
+              catalogRejected: savedRequest.draft.catalogRejected};
+            savedRequest.selectBackend(requested, {provider, ...policy,
               ...(selectedCreationOption(form)?.dataset.automaticGoalsSupported === "true" ||
                 (original === "codex" && codexPair?.automaticGoals === false) ? {automaticGoals: false} : {})}, uploadCount, managedCreationAttachments(form));
             if (creationUploadsHeld(form)) ++uploadEpoch;
             applyFixedCreationProvider(form, provider);
             form.elements.model.replaceChildren();
             form.elements.effort.replaceChildren();
+            selectModelCatalogs.delete(form.elements.model);
+            managedDraftRecoveries.delete(form);
+            restoreManagedCreationDraft(form, savedRequest.draft);
             form.elements.uploadScope.value = creationUploadsHeld(form) ? "" : savedRequest.draft.scope?.id || "";
             creationUploads?.lock(creationUploadsHeld(form));
             if (managedCreationAttachments(form) && !creationUploads) void initCreationUploads();
             void loadModels(form);
           } else if (requested === "pi") {
+            if (original === "snajpagent") {
+              snajpagentDraft = savedRequest.draft;
+              managedDraftRecoveries.delete(form);
+              restoreDraftSelect(team, ordinaryTeam?.team || defaultCreationTeam(form)?.value || "", "Saved team");
+            }
             const input = form.elements.piProviderDigest;
             if (!input) throw new Error("Pi is unavailable for this workspace.");
-            savedRequest.selectBackend("pi", {piProviderDigest: input.value, model: form.elements.team?.selectedOptions?.[0]?.dataset.piLeadModel || input.dataset.piModel, effort: form.elements.team?.selectedOptions?.[0]?.dataset.piLeadEffort || input.dataset.piThinking}, 0);
+            savedRequest.selectBackend("pi", {piProviderDigest: input.value, model: team?.selectedOptions[0]?.dataset.piLeadModel || input.dataset.piModel,
+              effort: team?.selectedOptions[0]?.dataset.piLeadEffort || input.dataset.piThinking,
+              ...(original === "snajpagent" ? ordinaryTeam || {team: team?.value || "", catalogDigest: managedCatalogDigest(form)} : {})}, 0);
             form.elements.uploadScope.value = savedRequest.draft.scope?.id || "";
             populatePiCreationSettings(form, savedRequest.draft.model, savedRequest.draft.effort);
           } else {
-            const team = form.elements.team?.selectedOptions?.[0];
-            const pair = codexPair || {model: team?.dataset.leadModel || "", effort: team?.dataset.leadEffort || "", provider: ""};
-            savedRequest.selectBackend("codex", pair);
+            if (original === "snajpagent") {
+              snajpagentDraft = savedRequest.draft;
+              managedDraftRecoveries.delete(form);
+              restoreDraftSelect(team, ordinaryTeam?.team || defaultCreationTeam(form)?.value || "", "Saved team");
+            }
+            const selected = team?.selectedOptions[0];
+            const pair = codexPair || {model: selected?.dataset.leadModel || "", effort: selected?.dataset.leadEffort || "", provider: ""};
+            savedRequest.selectBackend("codex", {...pair,
+              ...(original === "snajpagent" ? ordinaryTeam || {team: team?.value || "", catalogDigest: managedCatalogDigest(form)} : {})});
             const select = form.elements.provider;
             if (previous?.hasAttribute("data-text-only")) {
               if (form.elements.daybreak) form.elements.daybreak.checked = Boolean(pair.daybreak);
@@ -5977,7 +6036,9 @@
           }
           creationDraft = savedRequest.draft;
           restoreAutomaticGoalsCreation(form, creationDraft);
-          renderCreationBackend(form); saveCreationDraft();
+          renderCreationBackend(form);
+          if (original === "snajpagent") restoreManagedCatalogRecovery(form, creationDraft);
+          saveCreationDraft();
           updateManagedFormSubmitEligibility(form, {uploadReady: creationUploadsHeld(form) ? !uploadBlock() : true});
           if (switchError && progress.textContent === switchError) progress.hidden = true;
           switchError = "";
@@ -5988,7 +6049,7 @@
         }
       });
       form.addEventListener("reset", event => {
-        if ([4, 5, 8].includes(savedRequest.draft.schema) || savedRequest.draft.body !== null) {event.preventDefault(); return;}
+        if (sessionPreparation.draftBackend(savedRequest.draft) || savedRequest.draft.body !== null) {event.preventDefault(); return;}
         queueMicrotask(() => {
           if (!Object.hasOwn(savedRequest.draft, "automaticGoals")) restoreAutomaticGoalsCreation(form, savedRequest.draft);
           saveCreationDraft();
@@ -6007,7 +6068,7 @@
         const creationProgress = timedProgress(progress, "Preparing session");
         try {
           const pending = savedRequest.submit(creationUploadsHeld(form) ? [] : creationUploads?.ids() || [],
-            !textOnlyCreation(form) && Boolean(form.elements.team), managedCreationAttachments(form));
+            textOnlyCreation(form) ? Boolean(savedRequest.draft.team) : Boolean(form.elements.team), managedCreationAttachments(form));
           lockRequest();
           await pending;
           creationProgress.stop(); followAccepted();
@@ -6071,13 +6132,38 @@
     const model = pi ? selected.dataset.piLeadModel : selected.dataset.leadModel;
     const effort = pi ? selected.dataset.piLeadEffort : selected.dataset.leadEffort;
     const lead = model && effort ? ` Lead: ${model} / ${effort}.` : "";
-    description.textContent = `${selected.dataset.description || ""}${roles}${lead}`;
+    const form = teamSelect.closest("form");
+    const unavailable = textOnlyCreation(form) && selected.disabled ? " The saved starting team is unavailable." :
+      fixedTeamOption(form) && form.elements.model.dataset.catalogUnavailable === "true" ? " The gateway model list is unavailable." :
+      fixedTeamOption(form) && selectModelCatalogs.has(form.elements.model) && !fixedPairAvailable(form) ?
+        " The gateway does not support this team's lead settings." : "";
+    const irc = fixedTeamOption(form) ?
+      " The lead hosts an IRC room. All team members join automatically. Follow their conversation in the Team tab." : "";
+    description.textContent = `${selected.dataset.description || ""}${roles}${lead}${irc}${unavailable}`.trim();
   };
 
-  const applyTeamLeadSettings = (teamSelect) => {
+  const applyTeamLeadSettings = (teamSelect, selectedByUser = false) => {
     const form = teamSelect.closest("form");
-    if (textOnlyCreation(form)) return;
     const selected = teamSelect.selectedOptions[0];
+    if (textOnlyCreation(form)) {
+      if (form.dataset.requestLocked === "true") return;
+      if (fixedTeamOption(form)) {
+        const {model, effort} = form.elements;
+        selectCreationSetting(model, selected.dataset.leadModel);
+        populateEfforts(model, effort, selected.dataset.leadEffort);
+        selectCreationSetting(effort, selected.dataset.leadEffort);
+      } else if (selectedByUser && selected?.value === "solo") {
+        const {model, effort} = form.elements;
+        const available = selectModelCatalogs.get(model);
+        const defaultModel = available?.find(candidate => candidate.isDefault) || available?.[0];
+        if (defaultModel) {
+          model.value = defaultModel.model;
+          populateEfforts(model, effort);
+        }
+      }
+      renderCreationBackend(form);
+      return;
+    }
     if (isPiCreation(form)) {
       if (form.dataset.requestLocked !== "true" && selected) populatePiCreationSettings(form, selected.dataset.piLeadModel || "", selected.dataset.piLeadEffort || "");
       return;
@@ -6129,27 +6215,31 @@
   };
 
   const managedCatalogDigest = (form) => (
-    typeof form?.elements?.catalogDigest?.value === "string" ? form.elements.catalogDigest.value : ""
+    form?.elements?.catalogDigest?.dataset.currentCatalogDigest ?? form?.elements?.catalogDigest?.value ?? ""
   );
   const managedDraftPolicyForStorage = (form, policy) => {
-    if (textOnlyCreation(form)) return {...policy, team: "", catalogDigest: ""};
+    if (textOnlyCreation(form)) {
+      if (!form.elements.team && creationDraft?.team) return {...policy, team: creationDraft.team, catalogDigest: creationDraft.catalogDigest};
+      if (!policy.team || policy.team === "solo") return {...policy, team: "", catalogDigest: "", catalogRejected: false};
+      policy = {...policy, catalogDigest: managedCatalogDigest(form)};
+    }
     const recovery = managedDraftRecoveries.get(form);
-    if (!recovery?.requiresAcknowledgement) return policy;
-    return {...policy, ...recovery.savedPolicy};
+    if (recovery?.requiresAcknowledgement) return {...policy, ...recovery.savedPolicy};
+    return textOnlyCreation(form) ? {...policy, catalogRejected: false} : policy;
   };
   const updateManagedCatalogRecoveryUI = (form, recovery) => {
     const notice = form.querySelector("[data-team-catalog-changed]");
     const acknowledgement = form.querySelector("[data-team-catalog-acknowledgement]");
     const checkbox = form.querySelector("[data-team-catalog-acknowledge]");
-    const textOnly = textOnlyCreation(form);
-    const pending = !textOnly && recovery?.requiresAcknowledgement;
+    const visible = creationTeamVisible(form);
+    const pending = visible && recovery?.requiresAcknowledgement;
     if (notice) notice.hidden = !pending;
     if (acknowledgement) acknowledgement.hidden = !pending;
     // A newly pending recovery must start unacknowledged.  Do not clear an
     // acknowledgement while its change handler is completing: that would
     // immediately undo the user's explicit confirmation.
     if (checkbox) {
-      checkbox.disabled = textOnly || form.dataset.requestLocked === "true";
+      checkbox.disabled = !visible || form.dataset.requestLocked === "true";
       if (pending) checkbox.checked = false;
     }
     updateManagedFormSubmitEligibility(form);
@@ -6158,7 +6248,7 @@
     const team = form.elements.team;
     if (team) {
       team.querySelectorAll("[data-saved-draft-value]").forEach((option) => option.remove());
-      const defaultTeam = Array.from(team.options).find((option) => option.defaultSelected) || team.options[0];
+      const defaultTeam = defaultCreationTeam(form);
       if (defaultTeam) team.value = defaultTeam.value;
       updateTeamDescription(team);
       applyTeamLeadSettings(team);
@@ -6181,6 +6271,7 @@
     let recovery = managedDraftRecoveries.get(form);
     if (!recovery || recovery.key !== key) {
       const decision = creationDraftCatalogRecovery(draft, currentDigest);
+      if (textOnlyCreation(form) && draft.catalogRejected) decision.catalogChanged = true;
       recovery = {
         ...decision, key, acknowledged: false, reset: false,
         savedPolicy: {
@@ -6192,7 +6283,7 @@
     }
     recovery.requiresAcknowledgement = recovery.catalogChanged && !recovery.acknowledged;
     if (recovery.requiresAcknowledgement && !recovery.reset) {
-      if (draft.catalogRejected) {
+      if (draft.catalogRejected || textOnlyCreation(form)) {
         restoreDraftSelect(form.elements.team, draft.team, "Saved team is unavailable");
         updateTeamDescription(form.elements.team);
         restoreDraftSelect(form.elements.model, draft.model, "Saved model");
@@ -6206,9 +6297,14 @@
   };
   const acknowledgeManagedCatalogRecovery = (form) => {
     const recovery = managedDraftRecoveries.get(form);
-    if (textOnlyCreation(form) || !recovery?.requiresAcknowledgement) return;
+    if (!creationTeamVisible(form) || !recovery?.requiresAcknowledgement) return;
     recovery.acknowledged = true;
     recovery.requiresAcknowledgement = false;
+    if (textOnlyCreation(form)) {
+      if (fixedTeamOption(form)) applyTeamLeadSettings(form.elements.team);
+    } else {
+      form.elements.catalogDigest.value = managedCatalogDigest(form);
+    }
     updateManagedCatalogRecoveryUI(form, recovery);
     if (form.id === "new-session-form") persistCreationDraft?.();
     if (form.id === "plan-session-form") persistPlanSessionDraft?.();
@@ -6218,13 +6314,18 @@
     if (form && sessionPreparation.draftBackend(draft) === "snajpagent") {
       applyFixedCreationProvider(form, draft.provider);
       if (form.elements.sensitive) form.elements.sensitive.checked = draft.sensitive === "true";
-      const {model, effort} = form.elements;
-      if (model.dataset.catalogUnavailable !== "true") {
+      const {model, effort, team} = form.elements;
+      if (team) {
+        restoreDraftSelect(team, draft.team || "solo", "Saved team is unavailable");
+        if (draft.body === null && draft.team) restoreManagedCatalogRecovery(form, draft);
+      }
+      if (model.dataset.catalogUnavailable !== "true" || draft.team) {
         restoreDraftSelect(model, draft.model, "Saved model");
         if (!model.disabled && form.dataset.requestLocked !== "true") populateEfforts(model, effort, draft.effort);
         restoreDraftSelect(effort, draft.effort, "Saved reasoning effort");
       }
-      renderCreationBackend(form);
+      if (draft.body === null && fixedTeamOption(form) && !managedFormRecoveryPending(form)) applyTeamLeadSettings(team);
+      else renderCreationBackend(form);
       updateManagedFormSubmitEligibility(form);
       return;
     }
@@ -6354,7 +6455,9 @@
       const fork = modelSelect.closest("form")?.id === "fork-form";
       const forkModelEdited = fork && modelSelect.dataset.userEdited === "true";
       const forkEffort = fork && effortSelect?.dataset.userEdited === "true" ? effortSelect.value : null;
-      const team = modelSelect.closest("form")?.elements.team?.selectedOptions?.[0];
+      const form = modelSelect.closest("form");
+      if (textOnlyCreation(form)) return;
+      const team = form?.elements.team?.selectedOptions?.[0];
       const retainedValue = modelSelect.dataset.currentValue || "";
       if (!forkModelEdited && retainedValue && Array.from(modelSelect.options).some((option) => option.value === retainedValue)) {
         modelSelect.value = retainedValue;
@@ -6519,7 +6622,7 @@
     updateTeamDescription(teamSelect);
     teamSelect.addEventListener("change", () => {
       updateTeamDescription(teamSelect);
-      applyTeamLeadSettings(teamSelect);
+      applyTeamLeadSettings(teamSelect, true);
     });
   });
   const updateAddMemberEligibility = () => {

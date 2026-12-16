@@ -269,3 +269,75 @@ func TestManagedNewCatalogBrowser(t *testing.T) {
 		})
 	}
 }
+
+// Exercise the browser contract on a rendered index. The backend package's
+// checks own eligibility and admission, so this fixture only projects options.
+func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		t.Skip("set PORTAL_BROWSER_TEST=1 to run the Full team browser regression")
+	}
+	s := creationSettingsTestServer(t)
+	rows := &agentTeamsPage{
+		Managed: true, DefaultTeam: "delegated", CatalogDigest: strings.Repeat("a", 64),
+		Teams: []agentTeamRow{
+			{Name: "solo", Label: "Solo", MemberCount: 1, RoleSummary: "Lead"},
+			{Name: "lead_reviewed", Label: "Lead and reviewer", MemberCount: 2},
+			{Name: "delegated", Label: "Full team", MemberCount: 6, RoleSummary: "Lead and five specialists", LeadModel: "model-lead", LeadEffort: "high"},
+			{Name: "delegated_6", Label: "Full team (6 implementers)", MemberCount: 10, RoleSummary: "Lead and nine specialists", LeadModel: "model-lead", LeadEffort: "xhigh"},
+		},
+	}
+	if packageRoot := os.Getenv("SNAJP_TEST_NEW_CATALOG_PACKAGE"); packageRoot != "" {
+		installed, err := agentteams.LoadInstalled(packageRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.installedTeams = &installed
+		rows = s.agentTeamsPage()
+	}
+	presets := map[string][2]string{}
+	for i := range rows.Teams {
+		row := &rows.Teams[i]
+		row.SnajpagentTeam = row.Name == "delegated" || strings.HasPrefix(row.Name, "delegated_")
+		if row.SnajpagentTeam {
+			presets[row.Name] = [2]string{row.LeadModel, row.LeadEffort}
+		}
+	}
+	policy, err := json.Marshal(struct {
+		Default string               `json:"default"`
+		Digest  string               `json:"digest"`
+		Presets map[string][2]string `json:"presets"`
+	}{rows.DefaultTeam, rows.CatalogDigest, presets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(nil)
+	s.config.BaseURL = "https://" + server.Listener.Addr().String()
+	s.trustedOrigins = []string{s.config.BaseURL}
+	s.uploadStore.MinFreeBytes = 0
+	handler := s.Handler()
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/fixture/full-team" {
+			handler.ServeHTTP(w, r)
+			return
+		}
+		view := *rows
+		if r.Header.Get("X-Fixture-Team") == "unavailable" {
+			view.Teams = append([]agentTeamRow(nil), rows.Teams...)
+			for i := range view.Teams {
+				view.Teams[i].SnajpagentTeam = false
+			}
+		}
+		s.render(w, "index", pageData{
+			AgentTeams: &view, SnajpagentGateway: "fixture-gateway",
+			CreationDate: "2026-12-16", MaxMessageBytes: session.MaxMessageBytes,
+		})
+	})
+	server.StartTLS()
+	defer server.Close()
+	command := exec.CommandContext(t.Context(), "node", "creation_settings_browser_test.cjs", server.URL, "snajpagent-full-team", string(policy))
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("Full team browser: %v\n%s", err, output)
+	} else {
+		t.Log(string(output))
+	}
+}
