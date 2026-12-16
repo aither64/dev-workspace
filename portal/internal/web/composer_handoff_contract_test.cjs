@@ -940,7 +940,7 @@ if (require.main === module) (async () => {
       const warning = element(), selector = element(), grants = element(), counters = element(), allow = element();
       const controls = {"[data-communication-warning]": warning, select: selector, "[data-communication-grants]": grants,
         "[data-communication-counts]": counters, "[data-communication-allow]": allow};
-      const panel = backend === "codex" ? {hidden: true, querySelector: name => controls[name]} : null;
+      const panel = backend === "codex" ? {hidden: true, dataset: {}, querySelector: name => controls[name]} : null;
       const scope = backend === "pi" ? "pi-workflow-v1:exact" : "exact-codex-observation";
       const document = {hidden: false, body: {dataset: {session: "current", sessionBackend: backend, selectedMember,
           conversationScope: scope, sessionObservation: scope}},

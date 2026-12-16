@@ -1621,7 +1621,9 @@ func TestManagedReadDirectProjectionBoundsIndexedBytes(t *testing.T) {
 		{"native session", "native_session", strings.Repeat("a", 5000), 3, 33},
 		{"native instance", "native_instance", strings.Repeat("b", 5000), 4, 33},
 		{"native ID after NUL", "native_id", strings.Repeat("c", 32) + "\x00" + strings.Repeat("d", 5000), 5, 33},
-		{"native ID stored as blob", "native_id", []byte(fmt.Sprintf("%032x", 102)), 5, 0},
+		// A non-TEXT native ID projects to a one-byte invalid marker. A
+		// NULL projection is reserved for rows that have no native claim.
+		{"native ID stored as blob", "native_id", []byte(fmt.Sprintf("%032x", 102)), 5, 1},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
