@@ -44,12 +44,31 @@ func (s *Store) sourceState(op Operation) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return decodeSourceReceipt(data, op.RequestDigest)
+}
+
+func decodeSourceReceipt(data []byte, requestDigest string) (string, error) {
 	for _, state := range []string{"launching", "launched", "failed_to_start"} {
-		if string(data) == op.RequestDigest+" "+state+"\n" {
+		if string(data) == requestDigest+" "+state+"\n" {
 			return state, nil
 		}
 	}
 	return "", errors.New("invalid monitor source receipt")
+}
+
+// ValidateRetainedSourceReceipt binds the source receipt to its original
+// local operation. Package preflight supplies private, bounded bytes.
+func (s *Store) ValidateRetainedSourceReceipt(id string, operation, receipt []byte) error {
+	path, err := s.path(id)
+	if err != nil {
+		return err
+	}
+	op, err := s.decodeOperation(path, operation)
+	if err != nil || op.Pi != nil || op.Source.Kind != "local" || !strings.HasPrefix(op.Launch.Envelope, sourceInstruction) {
+		return errors.New("invalid retained monitor source owner")
+	}
+	_, err = decodeSourceReceipt(receipt, op.RequestDigest)
+	return err
 }
 
 // StartSource runs in the assigned utility's shell. The same lock protects

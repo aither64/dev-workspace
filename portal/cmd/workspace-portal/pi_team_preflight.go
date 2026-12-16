@@ -238,6 +238,15 @@ func (s *piTeamScanner) inventory(ctx context.Context, namespace, kind string, l
 				}
 				continue
 			}
+			if kind == "monitor" && owners[entry.Name()] != "" {
+				recognized, err := s.monitorSidecar(owners[entry.Name()], path, limit)
+				if err != nil {
+					return err
+				}
+				if recognized {
+					continue
+				}
+			}
 			// Roster discovery owns canonical JSON, not visible ancillary files.
 			// Hidden writer residues and unknown lock names remain unresolved.
 			if kind == "roster" && owners[entry.Name()] != "" && !strings.HasPrefix(file.Name(), ".") &&
@@ -276,6 +285,42 @@ func (s *piTeamScanner) inventory(ctx context.Context, namespace, kind string, l
 		}
 	}
 	return nil
+}
+
+func (s *piTeamScanner) monitorSidecar(workspace, path string, limit int) (bool, error) {
+	id, suffix, ok := strings.Cut(filepath.Base(path), ".json.")
+	if !ok || !piTeamID.MatchString(id) {
+		return false, nil
+	}
+	ownerDigest, canceled := strings.CutPrefix(suffix, "canceled-")
+	if suffix != "source" && (!canceled || !piTeamHex.MatchString(ownerDigest)) {
+		return false, nil
+	}
+	s.count++
+	if s.count > 65536 {
+		return false, errors.New("retained Pi record inventory exceeds limit")
+	}
+	receipt, err := piTeamRead(path, 128)
+	if err != nil {
+		return false, err
+	}
+	if canceled {
+		// The receipt can precede registration and fences only the named
+		// lead. An operation with another owner can still use the same ID.
+		if string(receipt) != id+"\n" {
+			return false, errors.New("invalid monitor cancellation receipt")
+		}
+		return true, nil
+	}
+	operation, err := piTeamRead(strings.TrimSuffix(path, ".source"), limit)
+	if err != nil {
+		return false, err
+	}
+	store, err := monitoroperation.NewStore(s.root, workspace)
+	if err != nil {
+		return false, err
+	}
+	return true, store.ValidateRetainedSourceReceipt(id, operation, receipt)
 }
 
 func (s *piTeamScanner) monitorObservers(ctx context.Context, directory, workspace string, limit int) error {

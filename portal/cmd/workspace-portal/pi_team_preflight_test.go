@@ -404,6 +404,118 @@ func TestPiTeamPreflightDirectObserversActualCommandIsReadOnly(t *testing.T) {
 		t.Fatal("failed actual CLI changed records")
 	}
 }
+
+func TestPiTeamPreflightNativeMonitorReceipts(t *testing.T) {
+	const id = "77777777-7777-4777-8777-777777777777"
+	const canceledID = "88888888-8888-4888-8888-888888888888"
+	for _, variant := range []string{"valid", "source-digest", "source-state", "source-orphan",
+		"source-pi", "source-symlink", "cancel-id", "cancel-suffix", "cancel-foreign",
+		"cancel-mode", "budget", "temporary", "observer-sidecar"} {
+		t.Run(variant, func(t *testing.T) {
+			s, scope := piTeamScannerFixture(t)
+			now := time.Now().UTC()
+			req := monitoroperation.StartRequest{ID: id, Brief: "Retained offline check", Source: monitoroperation.Source{
+				Kind: "local", Argv: []string{"never-executed"}, Cwd: scope.Workspace, InputIdentity: "fixture", Revision: "fixture", InvocationID: id,
+			}}
+			request, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			launchIdentity, err := json.Marshal([]string{"monitor", id, "launch"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			op := monitoroperation.Operation{
+				Schema: 1, ID: id, Workspace: scope.Workspace, Source: req.Source, Brief: req.Brief,
+				RequestDigest: piTeamHash(string(request)), CreatedAt: now, Events: []monitoroperation.Event{},
+				Owner: piTeamDirectObserverFixture(scope).Owner,
+				UtilityPolicy: monitoroperation.UtilityPolicy{
+					PackageRoot: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture", CatalogDigest: strings.Repeat("a", 64),
+					NativeName: "watcher", Model: "model", Effort: "low", Instructions: "Read fixture", Sandbox: "read-only",
+					ApprovalPolicy: "never", MaxConcurrent: 1,
+				},
+				Launch: monitoroperation.Launch{MessageID: piTeamHash(string(launchIdentity))[:32],
+					Envelope: "Invoke this exact launcher once with your command tool:\n'synthetic-launcher'\n", TerminatedAt: &now},
+			}
+			if err := monitoroperation.AddEvent(&op, monitoroperation.ReportRequest{Slot: "terminal", Outcome: "passed", ExitStatus: new(int)}, now); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(s.root, "monitor-operations", piTeamHash(scope.Workspace))
+			path := filepath.Join(dir, id+".json")
+			sourcePath := path + ".source"
+			switch variant {
+			case "source-orphan":
+			case "source-pi":
+				pi := piTeamMonitorFixture(t, scope)
+				piTeamWriteFixture(t, filepath.Join(dir, pi.ID+".json"), pi)
+				sourcePath = filepath.Join(dir, pi.ID+".json.source")
+			default:
+				piTeamWriteFixture(t, path, op)
+			}
+			source := op.RequestDigest + " launched\n"
+			if variant == "source-digest" {
+				source = strings.Repeat("b", 64) + " launched\n"
+			} else if variant == "source-state" {
+				source = op.RequestDigest + " exited\n"
+			}
+			write := func(path, contents string, mode os.FileMode) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(contents), mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if variant == "source-symlink" {
+				if err := os.Symlink(path, sourcePath); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				write(sourcePath, source, 0600)
+			}
+			cancelName := canceledID + ".json.canceled-" + strings.Repeat("a", 64)
+			cancelPath := filepath.Join(dir, cancelName)
+			payload := canceledID + "\n"
+			switch variant {
+			case "cancel-id":
+				payload = id + "\n"
+			case "cancel-suffix":
+				cancelPath += ".backup"
+			case "cancel-foreign":
+				cancelPath = filepath.Join(s.root, "monitor-operations", "orphan", cancelName)
+			case "temporary":
+				cancelPath = filepath.Join(dir, ".operation-123")
+			case "observer-sidecar":
+				cancelPath = filepath.Join(dir, "observers", cancelName)
+			case "budget":
+				s.count = 65534
+			}
+			write(cancelPath, payload, 0600)
+			if variant == "cancel-mode" {
+				if err := os.Chmod(cancelPath, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := piTeamFixtureSnapshot(t, s.root)
+			err = s.domains(t.Context())
+			allowed := variant == "valid"
+			if (err == nil) != allowed {
+				t.Fatalf("preflight error = %v, want accepted=%t", err, allowed)
+			}
+			if allowed {
+				result, err := s.result()
+				if err != nil || result.Required || len(result.Sessions) != 0 || s.count != 3 {
+					t.Fatalf("unexpected receipt inventory: %+v, %v", result, err)
+				}
+			}
+			if !reflect.DeepEqual(before, piTeamFixtureSnapshot(t, s.root)) {
+				t.Fatal("monitor inventory changed durable data")
+			}
+		})
+	}
+}
+
 func TestPiTeamPreflightInventoriesAllDomainStoresWithoutBindingOrEffects(t *testing.T) {
 	s, scope := piTeamScannerFixture(t)
 	roster := piTeamRosterFixture(scope)
