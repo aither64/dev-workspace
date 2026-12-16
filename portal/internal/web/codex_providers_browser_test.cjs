@@ -343,7 +343,9 @@ function creationSelectionHelpers() {
   const source=readFileSync(__dirname+"/static/app.js","utf8");
   const anchors=["  const isPiCreation = ","  const selectedCreationOption = ","  const textOnlyCreation = ",
     "  const managedCreationAttachments = ","  const creationUploadsHeld = ",
-    "  const fixedCreationProvider = ","  const supportsCreationPreview = ","  const applyFixedCreationProvider = ",
+    "  const fixedCreationProvider = ","  const fixedTeamOptions = ","  const defaultCreationTeam = ",
+    "  const creationTeamVisible = ","  const fixedPairAvailable = ","  const fixedTeamOption = ",
+    "  const supportsCreationPreview = ","  const applyFixedCreationProvider = ",
     "  const updateAutomaticGoalsCreation = ","  const creationSelectionEpochs = ",
     "  const creationSelectionEpoch = ","  const invalidateCreationSelection = ","  const piCreationModels = "];
   const offsets=anchors.map(anchor=>{
