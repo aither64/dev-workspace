@@ -81,6 +81,9 @@ func (l Lifecycle) revokeDirectObservers(ctx context.Context, slug, root string)
 		}
 		err = func() error {
 			r := tx.record
+			if r.Phase == "detached" {
+				return nil
+			}
 			if r.CanceledAt == nil {
 				now := l.now()
 				r.CanceledAt = &now
@@ -269,6 +272,9 @@ func (l Lifecycle) BeginArchiveQuiescence(ctx context.Context, a ArchiveAuthorit
 			if r.Owner.RootThreadID != a.RootThreadID {
 				return errors.New("observer archive owner changed")
 			}
+			if r.Phase == "detached" {
+				return nil
+			}
 			if r.Archive != nil && !reflect.DeepEqual(*r.Archive, a) {
 				return errors.New("observer belongs to a different accepted archive")
 			}
@@ -308,11 +314,11 @@ func (l Lifecycle) CompleteArchiveQuiescence(ctx context.Context, a ArchiveAutho
 		if record.Owner.RootThreadID != a.RootThreadID {
 			return view, errors.New("observer archive owner changed")
 		}
-		if record.Archive == nil || !reflect.DeepEqual(*record.Archive, a) {
-			return view, errors.New("observer quiescence intent is not this archive's")
-		}
 		if record.Phase == "detached" {
 			continue
+		}
+		if record.Archive == nil || !reflect.DeepEqual(*record.Archive, a) {
+			return view, errors.New("observer quiescence intent is not this archive's")
 		}
 		var joined *PollReceipt
 		var joinErr error

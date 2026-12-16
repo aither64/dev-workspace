@@ -142,7 +142,9 @@ readiness runs again after detachment, and the ordinary executor retains all
 native, resource, registered-service and removal checks. Local joins do not
 require a terminal remote run: queued CI may remain queued. There is no remote
 cancel call, fabricated terminal result or unsolicited lead wake. Revival does
-not reattach the reader; a new explicit monitor ID is needed to observe again.
+not reattach the reader. Use a new monitor ID to observe again. If you archive
+the revived session, the previous reader keeps its original receipt and stays
+detached. Only new observations need to stop.
 
 If a native watcher reported `incomplete` with an exit status or CI conclusion
 and no outstanding work listed, browser preparation can ask the original lead

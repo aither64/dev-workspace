@@ -149,6 +149,11 @@ func selectMonitorArchiveAuthority(ctx context.Context, store *monitoroperation.
 			continue
 		}
 		prior := *record.Archive
+		// A detached reader can recover the target of its own journal.
+		// It has no say in a new archive after revival.
+		if record.Phase == "detached" && prior.OperationID != a.OperationID {
+			continue
+		}
 		if prior.Slug != a.Slug || prior.RootThreadID != a.RootThreadID || a.TargetID != "" && prior.TargetID != a.TargetID || prior.Mode != a.Mode || prior.ReceiptID != a.ReceiptID || a.OperationID != "" && prior.OperationID != a.OperationID {
 			return a, errors.New("monitor records retain a conflicting accepted archive")
 		}

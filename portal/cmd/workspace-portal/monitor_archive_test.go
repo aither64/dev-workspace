@@ -146,16 +146,6 @@ func TestMonitorArchiveSelectionPreservesPartialBeginLostReplyAndDetachedBinding
 	if err := l.BeginArchiveQuiescence(ctx, retry); err != nil {
 		t.Fatal(err)
 	}
-	local, err := l.CompleteArchiveQuiescence(ctx, retry)
-	if err != nil || local.State != "quiescent" {
-		t.Fatal(local, err)
-	}
-	emptyTarget := a
-	emptyTarget.TargetID = ""
-	after, err := selectMonitorArchiveAuthority(ctx, s.Store, r.Workspace, emptyTarget)
-	if err != nil || after != chosen {
-		t.Fatal("detached binding was forgotten", after, err)
-	}
 	for _, kind := range []string{"target", "mode", "operation", "receipt", "root"} {
 		bad := a
 		switch kind {
@@ -173,6 +163,54 @@ func TestMonitorArchiveSelectionPreservesPartialBeginLostReplyAndDetachedBinding
 		if _, err := selectMonitorArchiveAuthority(ctx, s.Store, r.Workspace, bad); err == nil {
 			t.Fatal("conflicting binding accepted", kind)
 		}
+	}
+	local, err := l.CompleteArchiveQuiescence(ctx, retry)
+	if err != nil || local.State != "quiescent" {
+		t.Fatal(local, err)
+	}
+	emptyTarget := chosen
+	emptyTarget.TargetID = ""
+	after, err := selectMonitorArchiveAuthority(ctx, s.Store, r.Workspace, emptyTarget)
+	if err != nil || after != chosen {
+		t.Fatal("detached binding was forgotten", after, err)
+	}
+	// After revival the same session can archive again. The old joins are
+	// history, even if a CLI archive has the same target and mode.
+	before, err := s.Store.ListObservers(ctx, owner.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := selectMonitorArchiveAuthority(ctx, s.Store, r.Workspace, a)
+	if err != nil || fresh.OperationID == chosen.OperationID {
+		t.Fatal("fresh CLI archive adopted old binding", fresh, err)
+	}
+	fresh.ReceiptID = strings.Repeat("3", 64)
+	fresh.TargetID = "revived-target"
+	if selected, err := selectMonitorArchiveAuthority(ctx, s.Store, r.Workspace, fresh); err != nil || selected != fresh {
+		t.Fatal("previous archive blocked new browser receipt", selected, err)
+	}
+	third := req
+	third.ID = strings.Repeat("4", 32)
+	if _, err := s.StartCIObservation(ctx, owner.RootThreadID, third); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.BeginArchiveQuiescence(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if selected, err := selectMonitorArchiveAuthority(ctx, s.Store, r.Workspace, fresh); err != nil || selected != fresh {
+		t.Fatal("mixed history lost current binding", selected, err)
+	}
+	if local, err := l.CompleteArchiveQuiescence(ctx, fresh); err != nil || local.State != "quiescent" {
+		t.Fatal(local, err)
+	}
+	for _, old := range before {
+		if got, err := s.Store.GetObserver(ctx, old.ID); err != nil || !reflect.DeepEqual(got, old) {
+			t.Fatal("retired observer changed", old.ID, err)
+		}
+	}
+	got, err := s.Store.GetObserver(ctx, third.ID)
+	if err != nil || got.Phase != "detached" || got.Archive == nil || *got.Archive != fresh {
+		t.Fatal("new observer not retired under its own archive", err)
 	}
 }
 func TestMonitorArchivePendingIsTypedWithoutClaimingLiveOwner(t *testing.T) {

@@ -350,6 +350,14 @@ func TestObserverCrashIntentAndAcceptedBindingStayFenced(t *testing.T) {
 	if err != nil || len(inv.Unresolved) == 0 {
 		t.Fatal("transition inventory lost uncertain poll", inv, err)
 	}
+	other := a
+	other.OperationID = strings.Repeat("7", 64)
+	if err := l.BeginArchiveQuiescence(ctx, other); err == nil {
+		t.Fatal("unfinished observer rebound to another archive")
+	}
+	if _, err := l.CompleteArchiveQuiescence(ctx, other); err == nil {
+		t.Fatal("different archive accepted pending poll")
+	}
 	joined := joinedPoll(claim, time.Now().UTC().Add(time.Second))
 	if _, err := s.CommitCIPoll(ctx, claim, nil, joined, "joined original execution"); err != nil {
 		t.Fatal(err)
@@ -361,13 +369,18 @@ func TestObserverCrashIntentAndAcceptedBindingStayFenced(t *testing.T) {
 	if err := l.BeginArchiveQuiescence(ctx, a); err != nil {
 		t.Fatal("exact detached retry refused", err)
 	}
-	other := a
-	other.OperationID = strings.Repeat("7", 64)
-	if err := l.BeginArchiveQuiescence(ctx, other); err == nil {
-		t.Fatal("detached observer rebound to another archive")
+	before, err := s.Store.GetObserver(ctx, record.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := l.CompleteArchiveQuiescence(ctx, other); err == nil {
-		t.Fatal("different archive reused detached proof")
+	if err := l.BeginArchiveQuiescence(ctx, other); err != nil {
+		t.Fatal("detached history blocked a subsequent archive", err)
+	}
+	if view, err := l.CompleteArchiveQuiescence(ctx, other); err != nil || view.State != "quiescent" {
+		t.Fatal(view, err)
+	}
+	if after, err := s.Store.GetObserver(ctx, record.ID); err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatal("new archive modified a detached poll receipt", err)
 	}
 	inv, err = s.Store.Inventory(ctx, owner.Slug, owner.RootThreadID)
 	if err != nil || len(inv.Unresolved) != 0 {
