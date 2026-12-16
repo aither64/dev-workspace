@@ -1053,7 +1053,7 @@ test("a lost pre-journal revive retry never adopts unrelated or unchanged operat
 });
 
 function teamIRCLane({generation = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", scope = "original-team",
-  records = new Map(), blocked = false, uuid = "12345678-4321-4321-4321-123456789abc", transport} = {}) {
+  records = new Map(), blocked = false, uuid = "12345678-4321-4321-4321-123456789abc", transport, automatic = false} = {}) {
   const calls = [], controls = new Map();
   let active = true;
   const node = () => ({dataset: {}, hidden: false, disabled: false, selected: false, textContent: "", value: "",
@@ -1068,7 +1068,7 @@ function teamIRCLane({generation = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", scope
     if (!controls.has(name)) controls.set(name, node());
     return controls.get(name);
   };
-  const element = {dataset: {teamIrc: generation}, querySelector: control};
+  const element = {dataset: {teamIrc: generation, ...(automatic ? {teamIrcAutomatic: ""} : {})}, querySelector: control};
   const panel = {dataset: {protectedTeam: scope}, querySelector: () => element};
   const mode = control("[data-irc-mode]"), seat = control("[data-irc-seat]");
   const route = control("[data-irc-route]"), form = control("[data-irc-send]");
@@ -1093,7 +1093,7 @@ function teamIRCLane({generation = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", scope
   const start = source.indexOf("  const mountTeamIRC =");
   const end = source.indexOf("  const mountProtectedWorkerActivity", start);
   const mount = vm.runInNewContext(source.slice(start, end) + "\nmountTeamIRC", {createReadScope});
-  const clear = mount({panel, page: {createElement: node}, assets,
+  const irc = mount({panel, page: {createElement: node}, assets,
     browser: {sessionStorage: {}, crypto: {randomUUID: () => uuid}},
     active: () => active, send(body, signal) {
       if (transport) return transport(body, signal);
@@ -1109,7 +1109,8 @@ function teamIRCLane({generation = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", scope
     pageOlder() { return control("[data-irc-older]").listeners.click(); },
     submit(text) { form.elements.message.value = text; return form.listeners.submit({preventDefault() {}}); },
     check() { return lookup.listeners.click(); },
-    leave() { active = false; clear(); }};
+    open() { active = true; irc.open(); },
+    leave() { active = false; irc.reset(); }};
 }
 
 test("protected Team IRC Refresh gives status and its selected page separate through-body deadlines", async t => {
@@ -1226,6 +1227,29 @@ test("Team IRC saved queries select one original operator seat and exact convers
   assert.equal(h.route.value, "");
   assert.equal(h.history.children.length, 0);
   assert.equal(h.calls.length, 6);
+});
+
+test("automatic Team IRC reads the joined lead room once per open and holds ambiguous routes", async () => {
+  const h = teamIRCLane({automatic:true});
+  const generation = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const room = {token:"room", room:"#team", identity:"operator_lead", connected:true, canSend:true};
+  h.open();
+  h.open();
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(h.calls[0].body, {action:"irc-status", address:"lead", irc:{generation}});
+  h.calls[0].resolve({routes:[room, {token:"query", peer:"someone", connected:true}], boundary:"cut"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.calls[1].body, {action:"irc-read", address:"lead", irc:{generation, route:"room", boundary:"cut", before:0}});
+  h.leave();
+  assert(h.calls[1].signal.aborted);
+  h.calls[1].resolve({rows:[{kind:"message", nick:"stale", text:"old view"}]});
+  h.open();
+  h.calls[2].resolve({routes:[room, {...room, token:"other"}], boundary:"cut"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.history.children.length, 0);
+  assert.equal(h.status.textContent, "The team room is unavailable.");
+  assert(h.form.hidden);
 });
 
 async function selectLiveIRC(h, address = "implementer0") {

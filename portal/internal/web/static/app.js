@@ -2615,8 +2615,9 @@
 
   const mountTeamIRC = ({panel, send, page, browser, assets, active}) => {
     const irc = panel.querySelector("[data-team-irc]");
-    if (!irc) return () => {};
+    if (!irc) return {reset() {}, open() {}};
     const generation = irc.dataset.teamIrc;
+    const automatic = Object.hasOwn(irc.dataset, "teamIrcAutomatic");
     const mode = irc.querySelector("[data-irc-mode]");
     const seat = irc.querySelector("[data-irc-seat]");
     const routes = irc.querySelector("[data-irc-route]");
@@ -2636,12 +2637,13 @@
       decode: (id, value) => typeof value?.address === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(value.address) &&
         typeof value.generation === "string" && generationID.test(value.generation) ?
         {id, address: value.address, generation: value.generation} : null});
-    const keepCurrent = attempt => attempt && (!generation || attempt.generation === generation);
+    const keepCurrent = attempt => attempt && (!automatic || attempt.address === "lead") && (!generation || attempt.generation === generation);
     const sameAttempt = (a, b) => a?.id === b.id && a.address === b.address && a.generation === b.generation;
     const stored = store.load();
     const storageError = "Browser storage is unavailable; IRC messages cannot be submitted safely.";
     let original = keepCurrent(stored?.[0]) ? stored[0] : null;
     let blocked = !stored, sending = false, target, cursor;
+    let opened = false;
     const show = message => { status.textContent = message; status.hidden = !message; };
     const update = () => {
       form.hidden = !target?.canSend || blocked || Boolean(original) || sending;
@@ -2654,7 +2656,10 @@
       reads.pause(); target = null; routes.replaceChildren(); routes.disabled = true;
       form.reset(); clearHistory(); show(original ? "Message delivery could not be confirmed." : ""); update();
     };
-    const view = () => ({address: seat.value, retained: mode?.value === "saved"});
+    const view = () => {
+      const retained = mode?.value === "saved";
+      return {address: automatic && !retained ? "lead" : seat.value, retained};
+    };
     const request = (action, scope, selected = {}, extra = {}, signal) => send({action, address: scope.address,
       irc: {...(scope.retained ? {retained: true} : {generation: scope.generation || generation}), ...selected}, ...extra}, signal);
     const readHistory = async read => {
@@ -2696,8 +2701,17 @@
       const scope = view();
       const result = await request("irc-status", scope, {}, {}, read.signal);
       if (!read.isCurrent() || !active()) return;
+      const sharedRoom = automatic && !scope.retained;
+      const available = !automatic ? result.routes : sharedRoom ?
+        result.routes.filter(route => route.room === "#team" && !route.peer && route.connected === true) :
+        result.routes.filter(route => route.peer && !route.room);
+      if (sharedRoom && available.length !== 1) {
+        reset();
+        show("The team room is unavailable.");
+        return;
+      }
       const labels = new Map();
-      for (const route of result.routes) {
+      for (const route of available) {
         const label = route.room || route.peer;
         labels.set(label, (labels.get(label) || 0) + 1);
       }
@@ -2705,7 +2719,7 @@
       placeholder.value = "";
       placeholder.textContent = "Select a conversation";
       placeholder.selected = true;
-      routes.replaceChildren(placeholder, ...result.routes.map(route => {
+      routes.replaceChildren(placeholder, ...available.map(route => {
         const option = page.createElement("option");
         const label = route.room || route.peer;
         const key = route.key || route.token;
@@ -2718,12 +2732,11 @@
         option.selected = key === old;
         return option;
       }));
-      routes.disabled = result.routes.length === 0;
+      routes.disabled = available.length === 0;
       const same = Array.from(routes.options).find(option => option.value && option.dataset.key === old);
-      if (same) routes.value = same.value;
-      else routes.value = "";
-      await (same ? runRead(select) : select(read));
-      if (!result.routes.length && read.isCurrent() && active()) show("No conversations available.");
+      routes.value = sharedRoom ? available[0].token : same?.value || "";
+      await (same || sharedRoom ? runRead(select) : select(read));
+      if (!available.length && read.isCurrent() && active()) show("No conversations available.");
     });
     const select = async read => {
       const option = routes.selectedOptions[0];
@@ -2736,13 +2749,21 @@
       update();
       await readHistory(read);
     };
-    mode?.addEventListener("change", () => {
-      const retained = mode.value === "saved";
+    const updateRoutingControls = () => {
+      const retained = mode?.value === "saved";
+      if (automatic) {
+        irc.querySelector("[data-irc-seat-field]").hidden = !retained;
+        irc.querySelector("[data-irc-route-field]").hidden = !retained;
+      }
       for (const option of seat.options) {
         option.disabled = option.hidden = !retained && option.value !== "lead" && !option.hasAttribute("data-irc-live");
       }
       if (seat.selectedOptions[0]?.disabled) seat.value = "lead";
+    };
+    mode?.addEventListener("change", () => {
+      updateRoutingControls();
       reset();
+      if (automatic) void refresh();
     });
     seat.addEventListener("change", reset);
     irc.querySelector("[data-irc-refresh]").addEventListener("click", refresh);
@@ -2798,7 +2819,23 @@
     });
     if (original) show("Message delivery could not be confirmed.");
     update();
-    return reset;
+    return {
+      reset(memberChanged = false) {
+        if (automatic && memberChanged) return;
+        opened = false;
+        if (automatic && generation && mode) {
+          mode.value = "live";
+          seat.value = "lead";
+          updateRoutingControls();
+        }
+        reset();
+      },
+      open() {
+        if (!automatic || opened || !active() || !generation || view().retained) return;
+        opened = true;
+        void refresh();
+      },
+    };
   };
 
   const mountProtectedWorkerActivity = (element, browser) => {
@@ -2844,7 +2881,7 @@
       reload: () => browser.location.reload(),
     });
 
-    const clearIRC = mountTeamIRC({panel, send, page, browser, assets, active});
+    const irc = mountTeamIRC({panel, send, page, browser, assets, active});
     const historyPanel = page.getElementById("team-member-history");
     const title = page.getElementById("team-member-history-title");
     const entries = page.getElementById("team-member-history-entries");
@@ -2854,8 +2891,7 @@
     const memberActivity = mountProtectedWorkerActivity(page.getElementById("protected-member-activity"), browser);
     const activityReads = createReadScope();
     let selected, cursor;
-    const clear = () => {
-      clearIRC();
+    const clearMemberHistory = () => {
       reads.pause();
       activityReads.pause();
       memberActivity?.clear();
@@ -2864,6 +2900,7 @@
       entries.replaceChildren();
       older.hidden = status.hidden = true;
     };
+    const clear = () => { irc.reset(); clearMemberHistory(); };
     const observe = async () => {
       if (!memberActivity || !selected || !active()) return;
       activityReads.pause(); activityReads.resume();
@@ -2922,7 +2959,8 @@
     panel.addEventListener("click", event => {
       const control = event.target.closest("[data-team-member-history]");
       if (!control || !active()) return;
-      clear(); reads.resume(); suspended = false;
+      irc.reset(true);
+      clearMemberHistory(); reads.resume(); suspended = false;
       selected = {address: control.dataset.teamMemberHistory, scope: control.dataset.teamMemberScope};
       title.textContent = selected.address;
       historyPanel.hidden = false;
@@ -2932,13 +2970,14 @@
     older.addEventListener("click", load);
     let suspended = false;
     const suspend = () => {
-      clearIRC();
+      irc.reset();
       suspended = true;
       reads.pause(); activityReads.pause(); memberActivity?.clear();
       cursor = null; entries.replaceChildren(); older.hidden = status.hidden = true;
     };
     const resume = () => {
       if (!active()) { suspend(); return; }
+      irc.open();
       if (!suspended || !selected) return;
       suspended = false; reads.resume();
       void load(); void observe();
@@ -2948,6 +2987,7 @@
     browser.addEventListener("pagehide", suspend);
     browser.addEventListener("pageshow", resume);
     browser.addEventListener("focus", observe);
+    irc.open();
     return clear;
   };
 

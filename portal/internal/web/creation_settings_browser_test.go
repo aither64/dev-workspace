@@ -316,6 +316,22 @@ func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
 	s.uploadStore.MinFreeBytes = 0
 	handler := s.Handler()
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/fixture/team-room" {
+			s.render(w, "session", pageData{
+				Session:        &session.Summary{Manifest: session.Manifest{Slug: "fixture"}},
+				SessionBackend: "snajpagent", ConversationScope: strings.Repeat("a", 64),
+				ProtectedLead: true, ProtectedTeam: true, MaxMessageBytes: session.MaxMessageBytes,
+				TeamIRCAutomatic: r.URL.Query().Get("legacy") == "", TeamIRCSaved: true,
+				TeamIRCGeneration: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+				TeamIRCMember:     "implementer0", TeamOperatorScope: strings.Repeat("b", 64),
+				TeamView: &teamManagementView{CanAdd: true, Rows: []teamMemberView{
+					{Address: "lead", State: "ready"},
+					{Address: "implementer0", State: "ready"},
+					{Address: "implementer1", State: "creating"},
+				}},
+			})
+			return
+		}
 		if r.URL.Path != "/fixture/full-team" {
 			handler.ServeHTTP(w, r)
 			return

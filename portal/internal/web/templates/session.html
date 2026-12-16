@@ -74,18 +74,18 @@
       <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team" data-protected-team="{{.TeamOperatorScope}}">
         <div id="team-member-status">{{template "member-status" .}}</div>
         {{if or .TeamIRCGeneration .TeamIRCSaved}}
-        <section class="panel" data-team-irc="{{.TeamIRCGeneration}}">
+        <section class="panel" data-team-irc="{{.TeamIRCGeneration}}"{{if .TeamIRCAutomatic}} data-team-irc-automatic{{end}}>
           <div class="section-heading"><h3>Team IRC</h3><button type="button" class="quiet" data-irc-refresh>Refresh</button></div>
           {{if .TeamIRCSaved}}
-          <label>View<select data-irc-mode>{{if .TeamIRCGeneration}}<option value="live">Live IRC</option>{{end}}<option value="saved">Saved private conversations</option></select></label>
+          <label>View<select data-irc-mode>{{if .TeamIRCGeneration}}<option value="live">{{if .TeamIRCAutomatic}}Shared room{{else}}Live IRC{{end}}</option>{{end}}<option value="saved">Saved private conversations</option></select></label>
           {{end}}
-          <label>Operator seat<select data-irc-seat>
+          <label data-irc-seat-field{{if and .TeamIRCAutomatic .TeamIRCGeneration}} hidden{{end}}>Operator seat<select data-irc-seat>
             <option value="lead">lead</option>
             {{range .TeamView.Rows}}{{if and (ne .Address "lead") (eq .State "ready")}}
             <option value="{{.Address}}"{{if eq .Address $.TeamIRCMember}} data-irc-live{{else if $.TeamIRCGeneration}} hidden disabled{{end}}>{{.Address}}</option>
             {{end}}{{end}}
           </select></label>
-          <label>Conversation<select data-irc-route disabled></select></label>
+          <label data-irc-route-field{{if and .TeamIRCAutomatic .TeamIRCGeneration}} hidden{{end}}>Conversation<select data-irc-route disabled></select></label>
           <div data-irc-history role="log" aria-label="Team IRC"></div>
           <button type="button" class="quiet" data-irc-older hidden>Load older</button>
           <form class="stack" data-irc-send hidden>
@@ -453,7 +453,7 @@
     <button type="submit">Add member</button><p class="operation-progress" role="status" aria-live="polite" hidden></p>
   </form>
   {{end}}
-  {{if .ProtectedTeam}}
+  {{if and .ProtectedTeam (not .TeamIRCAutomatic)}}
   {{if .TeamManagement.CanAdd}}{{range .TeamManagement.Rows}}{{if eq .State "creating"}}
   <form class="stack managed-team-form" data-direct-team-form data-action="assign">
     <input type="hidden" name="to" value="{{.Address}}">
