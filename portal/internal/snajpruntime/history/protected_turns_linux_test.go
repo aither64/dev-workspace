@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
 func TestProtectedTurnsScopedPage(t *testing.T) {
@@ -30,7 +31,7 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 		tool   = "event/17/tool_started"
 	)
 	for _, name := range []string{
-		"mixed", "initial v4", "annotated initial", "annotation on terminal", "empty advancing", "irc", "no negotiation", "wrong envelope", "wrong initial", "duplicate group",
+		"mixed", "initial v4", "annotated initial", "annotation on terminal", "empty advancing", "irc", "peer oldest IRC", "peer oldest goal", "no negotiation", "wrong envelope", "wrong initial", "duplicate group",
 		"overlap", "wrong role", "wrong queue source", "wrong steer source", "tool payload", "assistant starts at one",
 		"normal without final", "before includes receipt", "wrong end", "missing groups",
 		"final answer", "final answer absent", "final answer missing", "final answer older group",
@@ -121,6 +122,15 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 					last["kind"] = "direct"
 					last["input"] = map[string]any{"seq": 15, "source": "irc"}
 				}
+			case "peer oldest IRC", "peer oldest goal":
+				req.Initial = protectedInitial{}
+				req.Startup = sessionview.StartupAnchor{Sequence: 1, End: 1010, SHA256: digest, ContextSHA256: strings.Repeat("a", 64)}
+				reply["request"], reply["proofs"], reply["rows"] = req, []map[string]any{last}, []map[string]string{}
+				last["outcome"], last["kind"], last["items"] = "turn_interrupted", "goal", []map[string]any{}
+				if name == "peer oldest IRC" {
+					last["kind"] = "direct"
+					last["input"] = map[string]any{"seq": 15, "source": "irc"}
+				}
 			case "no negotiation":
 				req.Turns = 0
 				reply["request"] = req
@@ -200,6 +210,10 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 			case "empty advancing", "irc":
 				if err != nil || len(result.page.Rows) != 0 || !result.page.More || result.page.NextBefore != 15 {
 					t.Fatalf("silent proof = %+v, %v", result.page, err)
+				}
+			case "peer oldest IRC":
+				if err != nil || len(result.page.Rows) != 0 || result.page.More {
+					t.Fatalf("first proved peer work after passive records = %+v, %v", result.page, err)
 				}
 			default:
 				if !errors.Is(err, ErrSourceLost) {
@@ -309,5 +323,39 @@ func TestProtectedTurnsProgressKeepsExactOptIn(t *testing.T) {
 				t.Fatalf("progress crossed negotiated scope: %v", err)
 			}
 		})
+	}
+}
+
+func TestProtectedTurnsIdlePeerStartup(t *testing.T) {
+	startup := sessionview.StartupAnchor{Sequence: 1, End: 184,
+		SHA256: strings.Repeat("a", 64), ContextSHA256: strings.Repeat("b", 64)}
+	bound := Watermark{Sequence: 4, End: 446, SHA256: strings.Repeat("c", 64)}
+	ref := testView().Conversation
+	req := protectedPagingRequest{Watermark: helperWatermark(bound), Instance: strings.Repeat("d", 32), Startup: startup,
+		Turns: 1, Through: bound.Sequence, Directory: protectedFileID{Device: "1", Inode: "2"},
+		Journal: protectedFileID{Device: "1", Inode: "3"}}
+	page := map[string]any{"type": "protected_turns_page", "session": ref.NativeID, "request": req,
+		"page_watermark": helperWatermark(bound), "proofs": []any{}, "rows": []any{}, "next_before": 0, "more": false}
+	read := func() (protectedPagingResult, error) {
+		raw, err := json.Marshal(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return new(protectedPagingState).accept(readProtectedObject(raw, 11), ref, req, bound)
+	}
+	got, err := read()
+	if err != nil || got.page.More || len(got.page.Rows) != 0 {
+		t.Fatalf("idle peer page = %+v, %v", got, err)
+	}
+	altered := req
+	altered.Startup.ContextSHA256 = strings.Repeat("e", 64)
+	page["request"] = altered
+	if _, err := read(); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("different startup context accepted: %v", err)
+	}
+	page["request"] = req
+	page["more"], page["next_before"] = true, 1
+	if _, err := read(); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("passive prefix became pageable: %v", err)
 	}
 }

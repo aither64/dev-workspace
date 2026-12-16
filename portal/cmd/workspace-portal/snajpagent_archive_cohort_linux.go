@@ -26,7 +26,7 @@ type prepareSnajpagentWriter func(context.Context, ownerlaunch.JournalSnapshot, 
 func prepareSnajpagentCohort(ctx context.Context, pair *snajpagentArchivePair, check func(context.Context) error, prepare prepareSnajpagentWriter) error {
 	record := pair.journal.record
 	if record.Cohort == nil || !record.Valid(record.OperationID, record.Sample.Target.Session.Workspace, record.Sample.Target.Session.Slug) ||
-		record.Phase != "quiescing" && record.Phase != "bound" || record.Cohort.IRC != nil && record.Cohort.Final == nil || check(ctx) != nil {
+		record.Phase != "quiescing" && record.Phase != "bound" || record.Cohort.ReleaseGeneration() != "" && record.Cohort.Final == nil || check(ctx) != nil {
 		return errSnajpagentArchive
 	}
 	for i := 0; i <= len(record.Cohort.Members); i++ {
@@ -181,9 +181,9 @@ func archiveCohortFitsTerminalPair(pair *snajpagentArchivePair) bool {
 		j.Sequence, j.End, j.SHA256 = watermark.Sequence, watermark.End, watermark.SHA256
 		return j
 	}
-	if cohort.IRC != nil {
+	if gen := cohort.ReleaseGeneration(); gen != "" {
 		cohort.Final = &portalweb.SnajpagentArchiveCohortCut{RosterSHA256: cohort.RosterSHA256,
-			ReleasedGeneration: cohort.IRC.Generation, Lead: finalCut(record.Sample.Journal)}
+			ReleasedGeneration: gen, Lead: finalCut(record.Sample.Journal)}
 	}
 	prepare := func(request *sessionview.PrepareShutdownRequest) *sessionview.PrepareShutdownReceipt {
 		request.Generation, request.Watermark = math.MaxInt64, watermark
@@ -195,6 +195,7 @@ func archiveCohortFitsTerminalPair(pair *snajpagentArchivePair) bool {
 	for i := range cohort.Members {
 		member := &cohort.Members[i]
 		member.Receipt = prepare(&member.Request)
+		member.Receipt.Proof.Startup = member.Startup
 		if cohort.Final != nil {
 			cohort.Final.Members = append(cohort.Final.Members, finalCut(member.Sampled))
 		}

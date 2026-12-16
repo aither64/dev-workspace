@@ -26,8 +26,9 @@ type ManagedResumeCohort struct {
 }
 
 type ManagedResumeMemberSpec struct {
-	Request    supervisor.WorkerRequest `json:"request"`
-	FirstInput sessionview.Receipt      `json:"first_input"`
+	Request    supervisor.WorkerRequest   `json:"request"`
+	FirstInput sessionview.Receipt        `json:"first_input"`
+	Startup    *sessionview.StartupAnchor `json:"startup,omitempty"`
 }
 
 type ManagedResumeMemberProgress struct {
@@ -117,7 +118,7 @@ func (r ManagedResumeRecord) validateMembers() error {
 			return ErrConflict
 		}
 		cut := strings.Split(prior.Cut, ":")
-		if len(cut) != 11 || !inputMatches(m.FirstInput, cut[10]) || strconv.FormatUint(m.FirstInput.Sequence, 10) != cut[9] {
+		if !m.matchesOrigin(cut) {
 			return ErrConflict
 		}
 		members[w.Member], adds[w.AddID], requests[w.ID], sessions[w.SessionID], instances[prior.Owner.InstanceID] = true, true, true, true, true
@@ -141,6 +142,21 @@ func (r ManagedResumeRecord) validateMembers() error {
 		instances[progress.Ready.Owner.InstanceID] = true
 	}
 	return nil
+}
+
+func (m ManagedResumeMemberSpec) matchesOrigin(cut []string) bool {
+	if m.Startup != nil {
+		return m.Startup.Valid() && m.FirstInput == (sessionview.Receipt{}) &&
+			m.Request.IRCStartupPeer && m.Request.HostContextSHA256 == m.Startup.ContextSHA256 &&
+			matchesStartupCut(cut, *m.Startup)
+	}
+	return !m.Request.IRCStartupPeer && len(cut) == 11 && inputMatches(m.FirstInput, cut[10]) &&
+		strconv.FormatUint(m.FirstInput.Sequence, 10) == cut[9]
+}
+
+func matchesStartupCut(cut []string, startup sessionview.StartupAnchor) bool {
+	return startup.Valid() && len(cut) == 13 && cut[9] == "peer" &&
+		strconv.FormatUint(startup.End, 10) == cut[10] && startup.SHA256 == cut[11] && startup.ContextSHA256 == cut[12]
 }
 
 func (m ManagedResumeMemberSpec) matchesReady(host supervisor.Observation, result supervisor.WorkerReceipt) bool {

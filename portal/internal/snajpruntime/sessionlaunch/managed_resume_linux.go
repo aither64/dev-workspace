@@ -379,7 +379,7 @@ func checkResumeRequest(request ManagedResumeSpec, original Spec, predecessor Le
 	if err != nil {
 		return err
 	}
-	cut, err := managedCut(request.Spec.Worker.ManagedResume, original, sequence, operation)
+	cut, err := managedCut(request.Spec.Worker.ManagedResume, original, sequence, operation, nil)
 	if err != nil || request.Archive != nil && !source.matches(request, predecessor.Binding, cut, sequence, operation) {
 		return ErrConflict
 	}

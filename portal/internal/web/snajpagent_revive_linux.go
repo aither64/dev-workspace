@@ -116,14 +116,15 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 	}
 	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
 	worker, menu := launch.Request, installed.SelectionMenu
-	if receipt.Request.Fork != nil {
-		// Inherited origins always use their original fixed provider lane.
+	if receipt.Request.Fork != nil || receipt.Request.Team != nil {
+		// Inherited and Full Team origins always use their original fixed provider lane.
 		menu = nil
 	}
 	if err != nil || receipt.ReceiptID != sample.ReceiptID || planDigest(string(raw)) != sample.ReceiptSHA256 ||
 		receipt.operationID() != sample.InitialRequestID ||
 		!snajpagentArchiveOriginSupported(receipt, installed.ManagedSessionV1) || len(receipt.Request.InitialInput.AttachmentIDs) != 0 ||
-		worker.ConfigDigest != receipt.Snajpagent.ConfigDigest || worker.IRCControl != (receipt.Snajpagent.IRCControlVersion == 1) ||
+		worker.ConfigDigest != receipt.Snajpagent.ConfigDigest || worker.IRCControl != (receipt.Snajpagent.IRCControlVersion != 0) ||
+		!matchesSnajpagentNewTeamWorker(worker, receipt.Request.Team) ||
 		worker.GoalPolicyV1 != receipt.Snajpagent.GoalPolicyV1 ||
 		worker.AllowPrimarySelection != (menu != nil) || worker.IRCControl && (installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) ||
 		menu != nil && (len(menu.Profiles) != 2 || menu.Profiles[0].Native != providerconfig.Gateway || menu.Profiles[1].Native != providerconfig.Subscription) {
@@ -150,7 +151,7 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 	if err != nil || !bytes.Equal(ini, launch.Config) {
 		return sessionlaunch.ErrHeld
 	}
-	if receipt.Request.Fork != nil {
+	if receipt.Request.Fork != nil || receipt.Request.Team != nil {
 		return checkInstalledSnajpagentEnrollment(ctx, config, installed)
 	}
 	return s.admitInstalledSnajpagentConfig(ctx, config, receipt)
@@ -197,6 +198,9 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	}
 	roster := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "codex-teams", scope.Workspace), scope.Slug+".json")
 	var teamRead *snajpagentArchiveTeamRead
+	releaseTeam := func() {}
+	fullRoom := record.Cohort != nil && record.Cohort.RoomIRC != nil
+	runningRoom := false
 	requireTeam := record.Cohort != nil
 	check := func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
@@ -217,7 +221,10 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		} else if teamRead != nil {
 			current, err := teamRead.store.LoadSnajpagent(scope.Slug)
 			archived, _, archiveErr := readSnajpagentArchivedRecord(scope, options.ArchiveOperationID)
-			if err != nil || !reflect.DeepEqual(current, teamRead.roster) || archiveErr != nil || !reflect.DeepEqual(archived, record) {
+			if err != nil || archiveErr != nil || !reflect.DeepEqual(archived, record) {
+				return sessionlaunch.ErrHeld
+			}
+			if !reflect.DeepEqual(current, teamRead.roster) && !runningRoom {
 				return sessionlaunch.ErrHeld
 			}
 		}
@@ -261,7 +268,8 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		if err != nil {
 			return zero, err
 		}
-		defer release()
+		releaseTeam = release
+		defer func() { releaseTeam() }()
 		predecessor, err = openSnajpagentLeadCustody(ctx, scope, binding, admit, true,
 			func(ctx context.Context, original, current session.BackendBinding) error {
 				teamRead.original = original
@@ -295,6 +303,16 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		sample.ReceiptID != facts.Creation.ReceiptID || sample.ReceiptSHA256 != facts.ReceiptSHA256 ||
 		sample.ReadySHA256 != hex.EncodeToString(readyDigest[:]) {
 		return zero, sessionlaunch.ErrHeld
+	}
+	if fullRoom && teamRead.roster.RoomIRC != nil && teamRead.roster.RoomIRC.State == "enabled" {
+		current, err := OpenSnajpagentTeamLead(ctx, scope, binding, admit, teamRead.verify)
+		if err != nil || !matchesSnajpagentRoomReviveLink(ctx, scope, current, record, options.OperationID, archiveSHA256) {
+			return zero, sessionlaunch.ErrHeld
+		}
+		releaseTeam()
+		releaseTeam = func() {}
+		runningRoom = true
+		return current, finishSnajpagentRoomRevive(ctx, options, scope, current, record, check)
 	}
 	continuity, err := loadSnajpagentLeadWriterContinuity(ctx, scope, predecessor, &record)
 	if err != nil || checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, continuity) != nil ||
@@ -421,6 +439,17 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	if err := verifySnajpagentManagedResume(ctx, result, record.Receipt.Proof.Watermark, check); err != nil {
 		return zero, err
 	}
+	if fullRoom {
+		if !matchesSnajpagentRoomReviveLink(ctx, scope, result, record, options.OperationID, archiveSHA256) {
+			return zero, sessionlaunch.ErrHeld
+		}
+		releaseTeam()
+		releaseTeam = func() {}
+		runningRoom = true
+		if err := finishSnajpagentRoomRevive(ctx, options, scope, result, record, check); err != nil {
+			return zero, err
+		}
+	}
 	return result, nil
 }
 
@@ -499,10 +528,15 @@ func snajpagentResumeJournalCut(journal ownerlaunch.StoppedJournalSnapshot, proo
 		strconv.FormatUint(journal.Lock.Device, 10), strconv.FormatUint(journal.Lock.Inode, 10),
 		strconv.FormatUint(journal.Journal.Device, 10), strconv.FormatUint(journal.Journal.Inode, 10),
 		strconv.FormatUint(proof.Watermark.Sequence, 10), strconv.FormatUint(proof.Watermark.End, 10),
-		proof.Watermark.SHA256, strconv.FormatUint(proof.InitialSequence, 10), proof.InitialRequestID,
+		proof.Watermark.SHA256,
 	}
-	if proof.AuthRevision != "" {
-		parts = append(parts, proof.AuthRevision)
+	if proof.Startup.Valid() {
+		parts = append(parts, "peer", strconv.FormatUint(proof.Startup.End, 10), proof.Startup.SHA256, proof.Startup.ContextSHA256)
+	} else {
+		parts = append(parts, strconv.FormatUint(proof.InitialSequence, 10), proof.InitialRequestID)
+		if proof.AuthRevision != "" {
+			parts = append(parts, proof.AuthRevision)
+		}
 	}
 	cut := strings.Join(parts, ":")
 	if !ownerlaunch.ValidResumeCut(cut) {

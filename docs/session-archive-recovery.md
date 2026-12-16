@@ -685,6 +685,20 @@ uncertain, recovery checks the original owner for a receipt. It cannot proceed
 without proof and never resends the message. After Revive, you must approve the
 pair again.
 
+For a managed Full Team, Archive and active Delete fence the room generation
+and require the original supervisor to acknowledge closure of the host and
+each peer link. They then verify and seal the lead and every saved role in
+preset order. An idle peer can have only its authenticated startup and passive
+IRC records. Its protected history can be empty, and its startup proof still
+binds the exact stopped journal and saved role context. An incomplete startup,
+substituted writer, or uncertain closure holds the operation for recovery.
+
+Revive restores that same set of writers and contexts in a held state. The
+matching successor supervisor must join the complete room and acknowledge
+release before Revive completes. Recovery uses the same successor and room
+authority after an interrupted acknowledgment. Work and messages from the old
+room are never replayed.
+
 The host checks each registered workspace before package selection and checks
 the selected workspace before unregistering it. Verified absence permits the
 ordinary host checks. Forward recovery with retained sessions requires paired

@@ -665,6 +665,7 @@ type snajpagentArchiveWriterIdle struct {
 	owner              ownerlaunch.Owner
 	ref                agentbackend.ConversationRef
 	initial            sessionview.Receipt
+	startup            sessionview.StartupAnchor
 	fork               *history.ForkPageOrigin
 	settled            stop.Settled
 	last               uint64
@@ -700,7 +701,9 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 		if !services.turns {
 			return zero, sessionlaunch.ErrHeld
 		}
-		if writer.fork != nil {
+		if writer.startup.Valid() {
+			continuity, err = snajpagentProtectedPeerContinuity(writer.continuity, writer.owner, writer.startup, nil)
+		} else if writer.fork != nil {
 			continuity, err = snajpagentProtectedForkContinuity(writer.continuity, writer.owner, nil)
 		} else {
 			continuity, err = snajpagentProtectedContinuity(writer.continuity, writer.owner, writer.initial.Sequence, writer.initial.RequestID, nil)
@@ -714,7 +717,7 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 	pin, err := services.open(ctx, pool, snajpagentProtectedSourceRequest{
 		dotdir: dotdir, executable: executable, cgroup: group, owner: writer.owner, ref: writer.ref,
 		policyRevision: "protected-pairs-v1", initialID: writer.initial.RequestID, initialSequence: writer.initial.Sequence, paging: true, turns: services.turns,
-		fork: writer.fork, continuity: continuity,
+		fork: writer.fork, startup: writer.startup, continuity: continuity,
 	})
 	if pin.close != nil {
 		defer pin.close()
@@ -742,7 +745,7 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 	}
 	idle := func(ctx context.Context) (sessionview.State, bool) {
 		state, err := pin.observe(ctx)
-		return state, err == nil && archiveIdleAt(state, writer.owner, bound, settled, writer.worker, writer.menu)
+		return state, err == nil && state.Startup == writer.startup && archiveIdleAt(state, writer.owner, bound, settled, writer.worker, writer.menu)
 	}
 	if services.queueEmpty == nil {
 		services.queueEmpty = verifySnajpagentArchiveQueueEmpty

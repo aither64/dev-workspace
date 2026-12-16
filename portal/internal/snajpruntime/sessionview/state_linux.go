@@ -43,6 +43,7 @@ type State struct {
 	// ProtectedDirectRevision is an idle one-shot offer for a conditional
 	// direct submission. It is empty when this exact observation has no offer.
 	ProtectedDirectRevision string
+	Startup                 StartupAnchor
 }
 
 // Directory evidence stays in the connection's observation. NextState exposes
@@ -151,6 +152,16 @@ func decodeState(reply message, previous stateObservation, goalOwner Identity, s
 	}
 	if !validJournalBoundary(state.Sequence, state.End, state.SHA256) {
 		return stateObservation{}, protocolField("journal boundary")
+	}
+	if raw, present := inner["startup"]; present {
+		anchor, ok := readStartupAnchor(raw)
+		state.Startup = anchor
+		if !ok || !anchor.Matches(DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) || selectPrimary {
+			return stateObservation{}, protocolField("managed IRC peer startup")
+		}
+	}
+	if previous.Schema != 0 && previous.Startup != state.Startup {
+		return stateObservation{}, protocolField("managed IRC peer startup changed")
 	}
 	state.LastCompleted = decodeCompletedResponseRoute(inner["last_completed_response"], state.Sequence)
 	state.FallbackDaybreak = decodeFallbackDaybreakObservation(inner["fallback_daybreak"])

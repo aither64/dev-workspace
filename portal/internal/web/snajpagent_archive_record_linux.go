@@ -405,7 +405,8 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 		retained.facts.Creation.LeadIncarnation != record.Sample.LeadIncarnation ||
 		retained.facts.ReceiptSHA256 != record.Sample.ReceiptSHA256 ||
 		!snajpagentArchiveOriginSupported(retained.receipt, installed != nil && installed.ManagedSessionV1) ||
-		retained.receipt.Request.Fork != nil && record.Cohort != nil {
+		retained.receipt.Request.Fork != nil && record.Cohort != nil ||
+		(retained.receipt.Request.Team != nil) != (record.Cohort != nil && record.Cohort.RoomIRC != nil) {
 		return nil, sessionlaunch.ErrHeld
 	}
 	binding := session.BackendBinding{Schema: 1, Backend: snajpagentNewBackend,

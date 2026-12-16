@@ -255,10 +255,10 @@ func admitSnajpagentCohortResume(ctx context.Context, config SnajpagentTeamConfi
 		seal, staged := c.Members[i], current.Request.Cohort.Members[i]
 		cut, cutErr := snajpagentResumeJournalCut(c.memberCut(i), seal.Receipt.Proof)
 		ref, refErr := supervisor.MemberStageRef(host, request)
-		if cutErr != nil || request.ManagedResume.Cut != cut || refErr != nil || ref != current.Members[i] || staged.Request != request || staged.FirstInput != seal.FirstInput ||
+		if cutErr != nil || request.ManagedResume.Cut != cut || refErr != nil || ref != current.Members[i] || staged.Request != request || !seal.matchesOrigin(staged.FirstInput, staged.Startup) ||
 			request.ManagedResume.Predecessor != seal.Worker || request.ManagedResume.Owner != seal.Sampled.Owner ||
 			request.ManagedResume.ReadySHA256 != seal.ReadySHA256 || !request.IRCControl || request.ConfigDigest != m.ConfigDigest ||
-			request.HostToolSHA256 != m.ToolPolicyDigest || m.CatalogDigest != config.Catalog.CatalogDigest || m.ExecutionAccess != "full_access" ||
+			!archivePeerLaunchMatches(m, request) || m.CatalogDigest != config.Catalog.CatalogDigest || m.ExecutionAccess != "full_access" ||
 			wire != nil && (wire.Worker != ref || wire.Host != host.WorkerHost() ||
 				wire.Operation != supervisor.WorkerWireResume && wire.Operation != supervisor.WorkerWireInspect) {
 			return proof, teamruntime.ErrSnajpagentTeamHeld
@@ -270,7 +270,7 @@ func admitSnajpagentCohortResume(ctx context.Context, config SnajpagentTeamConfi
 		ready, readyErr := teamruntime.CurrentSnajpagentReadyMember(ctx, store, roster.Scope(), m, predecessor)
 		closeErr := store.Close(context.WithoutCancel(ctx))
 		if readyErr != nil || closeErr != nil || ready.WorkerRef != seal.Worker.Worker || ready.Worker.Owner != seal.Sampled.Owner ||
-			ready.FirstInput != seal.FirstInput || inputdelivery.Digest(ready) != seal.ReadySHA256 || check(ctx) != nil {
+			!seal.matchesOrigin(ready.FirstInput, ready.Startup) || inputdelivery.Digest(ready) != seal.ReadySHA256 || check(ctx) != nil {
 			return proof, teamruntime.ErrSnajpagentTeamHeld
 		}
 		if wire == nil {
@@ -278,7 +278,7 @@ func admitSnajpagentCohortResume(ctx context.Context, config SnajpagentTeamConfi
 			return proof, nil
 		}
 		proof = supervisor.MemberLaunchAdmission{LeadRef: current.Worker, Lead: supervisor.WorkerReceipt{RequestID: current.Worker.RequestID,
-			State: supervisor.WorkerReady, Owner: current.Owner, PreviousOwner: sample.Owner}, Instructions: m.Selection.Instructions,
+			State: supervisor.WorkerReady, Owner: current.Owner, PreviousOwner: sample.Owner}, Instructions: m.Selection.Instructions, ContextSHA256: m.HostContextSHA256,
 			Release: release, Check: func(ctx context.Context) error {
 				again, err := inspect(ctx)
 				if err != nil || !reflect.DeepEqual(again, current) {

@@ -123,7 +123,7 @@ func RecheckSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArchi
 		(record.Phase != "quiescing" && record.Phase != "bound" && record.Phase != "prepared") {
 		return SnajpagentArchiveRecord{}, sessionlaunch.ErrHeld
 	}
-	if record.Phase == "quiescing" && record.Cohort.IRC != nil && record.Cohort.Final == nil {
+	if record.Phase == "quiescing" && record.Cohort.ReleaseGeneration() != "" && record.Cohort.Final == nil {
 		if _, err := revokeSnajpagentArchiveIRC(ctx, options, record); err != nil {
 			return SnajpagentArchiveRecord{}, err
 		}
@@ -216,6 +216,12 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		})
 	}
 	if err != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
+	if err != nil || planDigest(string(raw)) != facts.ReceiptSHA256 ||
+		(receipt.Request.Team != nil) != (teamRead != nil && teamRead.roster.RoomIRC != nil) ||
+		receipt.Request.Team != nil && !matchesSnajpagentFullLifecycleRoster(receipt, teamRead.roster) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	if team != nil || options.CompletedResume != nil || options.ExpectedRecord != nil {
@@ -612,7 +618,14 @@ func proveSnajpagentStoppedProtectedPage(ctx context.Context, ref agentbackend.C
 	var continuity *history.ProtectedContinuity
 	var err error
 	policy := "protected-pairs-v1"
-	if fork == nil {
+	var startup sessionview.StartupAnchor
+	if writers.Startup != nil {
+		if fork != nil || sequence != 0 || operation != "" {
+			return sessionlaunch.ErrHeld
+		}
+		startup = *writers.Startup
+		continuity, err = snajpagentProtectedPeerContinuity(writers, journal.Owner, startup, &journal)
+	} else if fork == nil {
 		continuity, err = snajpagentProtectedContinuity(writers, journal.Owner, sequence, operation, &journal)
 	} else {
 		if sequence != 2 || operation != fork.Operation {
@@ -627,7 +640,7 @@ func proveSnajpagentStoppedProtectedPage(ctx context.Context, ref agentbackend.C
 	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: ref.Incarnation, ConversationID: ref.NativeID,
 		Directory: filepath.Join(ref.Session.Workspace, "work", ref.Session.Slug), Generation: journal.Owner.InstanceID}
 	admission := history.StoppedProtectedAdmission{Conversation: ref, Identity: id, Journal: journal, PolicyRevision: policy,
-		InitialSequence: sequence, InitialID: operation, Turns: true, Continuity: continuity, Fork: fork}
+		InitialSequence: sequence, InitialID: operation, Turns: true, Continuity: continuity, Fork: fork, Startup: startup}
 	var key [32]byte
 	if _, err := rand.Read(key[:]); err != nil {
 		return err

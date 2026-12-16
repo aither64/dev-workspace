@@ -65,6 +65,9 @@ func readArchiveTeamAttempts(ctx context.Context, store *inputdelivery.ManagedSt
 				proof = continuity[0]
 			}
 			if row.Key.Member != "lead" {
+				if roster.RoomIRC != nil {
+					return false
+				}
 				m, exists := members[row.Key.Member]
 				if !exists {
 					return false
@@ -168,7 +171,7 @@ func archiveIRCIntentMatches(row inputdelivery.ManagedAttempt, roster teamruntim
 	var grant struct {
 		Generation string `json:"generation"`
 	}
-	if json.Unmarshal(intent.Detail, &grant) != nil || !queueClientMessageIDPattern.MatchString(grant.Generation) ||
+	if json.Unmarshal(intent.Detail, &grant) != nil || !(queueClientMessageIDPattern.MatchString(grant.Generation) || roster.RoomIRC != nil && snajpagentNativeID.MatchString(grant.Generation)) ||
 		string(intent.Detail) != string(snajpagentIRCDetail(owner, teamruntime.SnajpagentIRCGrant{Generation: grant.Generation})) {
 		return false
 	}
@@ -179,6 +182,11 @@ func archiveIRCIntentMatches(row inputdelivery.ManagedAttempt, roster teamruntim
 				owner.SessionID != current.MemberSession || owner.InstanceID != current.MemberInstance) {
 			return false
 		}
+	}
+	if current := roster.RoomIRC; current != nil && current.Generation == grant.Generation &&
+		(caller.Member != "lead" || len(current.Owners) == 0 || intent.BindingRevision != current.RosterRevision+3 ||
+			owner.SessionID != current.Owners[0].Session || owner.InstanceID != current.Owners[0].Instance) {
+		return false
 	}
 	if row.InputIssued && archiveTeamTerminal(row) && (proof.RequestID != key.ExternalID || string(proof.Detail) != `{"schema":1}`) {
 		return false

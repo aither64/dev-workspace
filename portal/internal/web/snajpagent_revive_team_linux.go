@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"slices"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
@@ -38,7 +39,7 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 		return zero, sessionlaunch.ErrHeld
 	}
 	teams, err := agentteams.LoadInstalled(s.config.PackageRoot)
-	if err != nil || !teams.Managed || !teams.Catalog.FullExecutionAccess() {
+	if err != nil || !teams.Managed || teams.Catalog == nil || !teams.Catalog.FullExecutionAccess() {
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
 	}
 	store, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
@@ -57,6 +58,18 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 		c.Final != nil && (inputdelivery.Digest(roster) != c.Final.RosterSHA256 || !c.matchesRevokedRoster(roster)) {
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
 	}
+	var team *snajpagentNewTeam
+	if c.RoomIRC != nil {
+		receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
+		if err != nil || planDigest(string(raw)) != record.Sample.ReceiptSHA256 || !matchesSnajpagentFullLifecycleRoster(receipt, roster) {
+			return zero, sessionlaunch.ErrHeld
+		}
+		team = receipt.Request.Team
+		current, err := teamruntime.FindCatalogPreset(*teams.Catalog, team.Preset.ID)
+		if err != nil || !reflect.DeepEqual(current, team.Preset) {
+			return zero, sessionlaunch.ErrHeld
+		}
+	}
 	plan := snajpagentResumeTeamPlan{roster: roster}
 	for i, m := range roster.Members {
 		seal := c.Members[i]
@@ -66,15 +79,14 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 				seal.Worker.Worker, seal.Sampled.Owner, seal.Sampled.Executable, installed.AuthDirectory)
 			if err != nil || launch.Predecessor != seal.Worker || launch.Owner != seal.Sampled.Owner ||
 				m.Ready == nil || m.Ready.SessionID != launch.Owner.SessionID ||
-				m.Ready.InputID != seal.FirstInput.RequestID || !matchesSnajpagentMemberPredecessor(record, i, m, launch) ||
-				s.checkSnajpagentResumeMemberLaunch(ctx, scope, teams.Catalog, m, launch) != nil {
+				m.Ready.InputID != seal.FirstInput.RequestID || !seal.matchesOrigin(seal.FirstInput, m.Ready.Startup) || !matchesSnajpagentMemberPredecessor(record, i, m, launch) ||
+				s.checkSnajpagentResumeMemberLaunch(ctx, scope, teams.Catalog, m, launch, team) != nil {
 				return zero, errors.Join(err, sessionlaunch.ErrHeld)
 			}
 		}
 
 		if seal.Receipt == nil || seal.Receipt.Status != sessionview.Prepared || !seal.Receipt.ScopedFor(seal.Request) ||
-			!seal.Receipt.Proof.DirectCovered || seal.Receipt.Proof.AuthRevision != "" ||
-			seal.Receipt.Proof.InitialSequence != seal.FirstInput.Sequence || seal.Receipt.Proof.InitialRequestID != seal.FirstInput.RequestID {
+			!seal.matchesProof(seal.Receipt.Proof) {
 			return zero, sessionlaunch.ErrHeld
 		}
 		cut, err := snajpagentResumeJournalCut(c.memberCut(i), seal.Receipt.Proof)
@@ -102,32 +114,47 @@ func matchesSnajpagentMemberPredecessor(record SnajpagentArchiveRecord, i int, m
 }
 
 func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope SnajpagentReceiptScope, catalog *agentteams.Catalog,
-	member teamruntime.SnajpagentRosterMember, launch supervisor.WorkerLaunchProjection,
+	member teamruntime.SnajpagentRosterMember, launch supervisor.WorkerLaunchProjection, team *snajpagentNewTeam,
 ) error {
 	installed := s.config.SnajpagentNew
 	selected, worker := member.Selection, launch.Request
-	current, err := teamruntime.ResolveRole(catalog, "", selected.Role, true)
-	if err != nil || member.ExecutionAccess != "full_access" || member.CatalogDigest != catalog.CatalogDigest ||
-		member.PackageRoot != s.config.PackageRoot || selected.Model != current.Model ||
-		(selected.Effort != current.Effort && !slices.Contains(current.AllowedEfforts, selected.Effort)) ||
-		selected.Behavior != current.Behavior || selected.Purpose != current.Purpose || selected.Access != current.Access ||
-		selected.Instructions != current.Instructions || worker.AllowPrimarySelection ||
+	if member.ExecutionAccess != "full_access" || member.CatalogDigest != catalog.CatalogDigest ||
+		member.PackageRoot != s.config.PackageRoot || worker.AllowPrimarySelection || (team != nil) != worker.IRCStartupPeer ||
 		worker.Member != selected.Address || worker.AddID != member.AddID || worker.MemberIncarnation != member.Incarnation ||
-		worker.ManagedNewV1 == "" || !worker.IRCControl ||
+		!worker.IRCControl || !archivePeerLaunchMatches(member, worker) ||
 		worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", scope.Slug) || worker.ConfigDigest != member.ConfigDigest ||
 		launch.Native.ConfigDigest != member.ConfigDigest || launch.Native.AuthDirectory != installed.AuthDirectory {
 		return sessionlaunch.ErrHeld
 	}
-	_, tool, err := supervisor.MemberReportTool(selected.Instructions)
-	if err != nil || tool != worker.HostToolSHA256 || tool != member.ToolPolicyDigest {
-		return sessionlaunch.ErrHeld
+	if team != nil {
+		packet, digest, err := supervisor.TeamHostContext(selected.Instructions, team.addresses())
+		if err != nil || worker.HostContext != packet || worker.HostContextSHA256 != digest {
+			return sessionlaunch.ErrHeld
+		}
+	} else {
+		current, err := teamruntime.ResolveRole(catalog, "", selected.Role, true)
+		if err != nil || selected.Model != current.Model ||
+			(selected.Effort != current.Effort && !slices.Contains(current.AllowedEfforts, selected.Effort)) ||
+			selected.Behavior != current.Behavior || selected.Purpose != current.Purpose || selected.Access != current.Access ||
+			selected.Instructions != current.Instructions {
+			return sessionlaunch.ErrHeld
+		}
+		_, tool, err := supervisor.MemberReportTool(selected.Instructions)
+		if err != nil || tool != worker.HostToolSHA256 || tool != member.ToolPolicyDigest {
+			return sessionlaunch.ErrHeld
+		}
 	}
 	config, err := s.installedSnajpagentSelection(snajpagentNewRequest{HostProvider: installed.GatewayProvider,
 		Profile: providerconfig.Gateway, Model: selected.Model, Effort: selected.Effort})
 	if err != nil || checkInstalledSnajpagentEnrollment(ctx, config, installed) != nil {
 		return sessionlaunch.ErrHeld
 	}
-	ini, err := acceptedSnajpagentTeamIRCConfig(config, member.Incarnation, member.ConfigDigest)
+	var ini []byte
+	if worker.IRCStartupPeer {
+		ini, err = prepareSnajpagentFullIRCConfig(config, selected.Address)
+	} else {
+		ini, err = acceptedSnajpagentTeamIRCConfig(config, member.Incarnation, member.ConfigDigest)
+	}
 	if err != nil || !bytes.Equal(ini, launch.Config) {
 		return sessionlaunch.ErrHeld
 	}
@@ -147,7 +174,11 @@ func (p snajpagentResumeTeamPlan) build(record SnajpagentArchiveRecord) (*sessio
 		request.SessionID, request.PreviousRequestID = launch.Owner.SessionID, launch.Request.ID
 		request.ManagedResume = supervisor.ManagedResumeProjection{Predecessor: launch.Predecessor, Owner: launch.Owner,
 			ReadySHA256: seal.ReadySHA256, Cut: p.cuts[i]}
-		cohort.Members = append(cohort.Members, sessionlaunch.ManagedResumeMemberSpec{Request: request, FirstInput: seal.FirstInput})
+		member := sessionlaunch.ManagedResumeMemberSpec{Request: request, FirstInput: seal.FirstInput}
+		if seal.Startup.Valid() {
+			member.Startup = &seal.Startup
+		}
+		cohort.Members = append(cohort.Members, member)
 	}
 	return cohort, nil
 }
@@ -197,11 +228,11 @@ func (p *snajpagentResumeTeamPins) checkSpec(ctx context.Context, spec sessionla
 	for i, m := range c.Members {
 		seal, roster := p.record.Cohort.Members[i], p.plan.roster.Members[i]
 		w, prior := m.Request, m.Request.ManagedResume
-		if m.FirstInput != seal.FirstInput || prior.Owner != seal.Sampled.Owner || prior.Predecessor != seal.Worker ||
+		if !seal.matchesOrigin(m.FirstInput, m.Startup) || prior.Owner != seal.Sampled.Owner || prior.Predecessor != seal.Worker ||
 			prior.ReadySHA256 != seal.ReadySHA256 || prior.Cut != p.plan.cuts[i] || w.Member != roster.Selection.Address ||
 			w.AddID != roster.AddID || w.MemberIncarnation != roster.Incarnation || w.SessionID != seal.Sampled.Owner.SessionID ||
 			w.PreviousRequestID != seal.Worker.Worker.RequestID || w.Action != supervisor.WorkerResume || w.Name != "" ||
-			w.ConfigDigest != roster.ConfigDigest || w.HostToolSHA256 != roster.ToolPolicyDigest || !w.IRCControl || w.AllowPrimarySelection ||
+			w.ConfigDigest != roster.ConfigDigest || !archivePeerLaunchMatches(roster, w) || !w.IRCControl || w.AllowPrimarySelection ||
 			w.WorkingDirectory != spec.Spec.Worker.WorkingDirectory {
 			return sessionlaunch.ErrHeld
 		}
@@ -236,7 +267,7 @@ func (p *snajpagentResumeTeamPins) verifyReady(ctx context.Context, member sessi
 		if prior.Worker.Worker.Member != member.Worker.Member {
 			continue
 		}
-		if member.Ready.PreviousOwner != prior.Sampled.Owner || member.Spec.FirstInput != prior.FirstInput || p.check(ctx) != nil {
+		if member.Ready.PreviousOwner != prior.Sampled.Owner || !prior.matchesOrigin(member.Spec.FirstInput, member.Spec.Startup) || p.check(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		want := p.record.Cohort.memberCut(i)
@@ -248,7 +279,7 @@ func (p *snajpagentResumeTeamPins) verifyReady(ctx context.Context, member sessi
 		defer pin.Close()
 		current, err := pin.Snapshot()
 		if err != nil || current != want.JournalSnapshot || state.Active || state.ActiveTurnID != "" ||
-			!state.ManagedNewOffV1 || state.ManagedNewSelectV1 ||
+			!state.ManagedNewOffV1 || state.Startup != prior.Startup || state.ManagedNewSelectV1 ||
 			ownerlaunch.VerifyDetached(ctx, want.Dotdir, p.executable, want.Owner) != nil {
 			return sessionlaunch.ErrHeld
 		}
@@ -259,4 +290,13 @@ func (p *snajpagentResumeTeamPins) verifyReady(ctx context.Context, member sessi
 		return p.check(ctx)
 	}
 	return sessionlaunch.ErrHeld
+}
+
+func archivePeerLaunchMatches(member teamruntime.SnajpagentRosterMember, worker supervisor.WorkerRequest) bool {
+	if member.HostContextSHA256 != "" {
+		return worker.IRCStartupPeer && worker.ManagedNewV1 == "" && worker.HostToolSHA256 == "" &&
+			worker.HostContextSHA256 == member.HostContextSHA256
+	}
+	return !worker.IRCStartupPeer && worker.ManagedNewV1 != "" && worker.HostContextSHA256 == "" &&
+		worker.HostToolSHA256 == member.ToolPolicyDigest
 }

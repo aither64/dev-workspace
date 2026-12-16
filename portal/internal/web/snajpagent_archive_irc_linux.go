@@ -154,7 +154,7 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 	var zero teamruntime.SnajpagentRoster
 	config, installed := options.Config, options.Config.SnajpagentNew
 	c := record.Cohort
-	if record.Phase != "quiescing" || c == nil || c.IRC == nil || c.Final != nil ||
+	if record.Phase != "quiescing" || c == nil || c.ReleaseGeneration() == "" || c.Final != nil ||
 		installed == nil || installed.CheckTeam == nil || options.Check == nil || checkSnajpagentArchiveOperation(options) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
@@ -170,7 +170,7 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 	}
 	load := func() (teamruntime.SnajpagentRoster, error) {
 		roster, err := teams.LoadSnajpagent(options.Slug)
-		if err != nil || roster.IRC == nil || check(ctx) != nil || !c.matchesRosterTransition(roster) {
+		if err != nil || check(ctx) != nil || !c.matchesRosterTransition(roster) {
 			return zero, sessionlaunch.ErrHeld
 		}
 		return roster, nil
@@ -184,13 +184,28 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 		lock()
 		return zero, err
 	}
-	closing := *roster.IRC
-	if closing.State == "enabled" {
-		closing.State = "closing"
-		roster, err = teams.WriteSnajpagentIRCGrant(ctx, roster, closing, check)
+	state, member, version := "", "", 1
+	operation := supervisor.IRCRoomRelease
+	write := func(roster teamruntime.SnajpagentRoster, state string) (teamruntime.SnajpagentRoster, error) {
+		if roster.RoomIRC != nil {
+			next := *roster.RoomIRC
+			next.State = state
+			return teams.WriteSnajpagentIRCRoom(ctx, roster, next, check)
+		}
+		next := *roster.IRC
+		next.State = state
+		return teams.WriteSnajpagentIRCGrant(ctx, roster, next, check)
+	}
+	if roster.RoomIRC != nil {
+		state, version = roster.RoomIRC.State, 2
+	} else {
+		state, member, operation = roster.IRC.State, roster.IRC.Member, "irc-release"
+	}
+	if state == "enabled" {
+		roster, err = write(roster, "closing")
 	}
 	lock()
-	if err != nil || closing.State == "revoked" {
+	if err != nil || state == "revoked" {
 		return roster, err
 	}
 	host, err := hostcontroller.New(installed.HostStateRoot, installed.HostHelper)
@@ -207,7 +222,7 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 	if err != nil || ready != wanted || check(ctx) != nil {
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
 	}
-	wire := supervisor.IRCWireRequest{Version: 1, Operation: "irc-release", Host: ready.WorkerHost(), Member: closing.Member, Generation: closing.Generation}
+	wire := supervisor.IRCWireRequest{Version: version, Operation: operation, Host: ready.WorkerHost(), Member: member, Generation: c.ReleaseGeneration()}
 	reply, err := host.ExchangeIRC(ctx, observed, ready, uint32(os.Geteuid()), wire)
 	if err != nil || reply.Request != wire || reply.Outcome != "released" || check(ctx) != nil {
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
@@ -221,8 +236,7 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 	if err != nil || !reflect.DeepEqual(current, roster) {
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
 	}
-	closing.State = "revoked"
-	return teams.WriteSnajpagentIRCGrant(ctx, current, closing, check)
+	return write(current, "revoked")
 }
 
 func matchingArchiveCohortOperation(options SnajpagentArchivePreflightOptions, record SnajpagentArchiveRecord) error {

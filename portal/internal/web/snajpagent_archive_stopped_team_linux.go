@@ -101,7 +101,9 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 	}
 	tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
 	receipt, raw, readErr := readSnajpagentLifecycleReceipt(scope)
-	if err != nil || readErr != nil || planDigest(string(raw)) != sample.ReceiptSHA256 {
+	if err != nil || readErr != nil || planDigest(string(raw)) != sample.ReceiptSHA256 ||
+		(receipt.Request.Team != nil) != (c.RoomIRC != nil) ||
+		receipt.Request.Team != nil && !matchesSnajpagentFullLifecycleRoster(receipt, roster) {
 		return sessionlaunch.ErrHeld
 	}
 	if tracking.Archived {
@@ -259,6 +261,15 @@ func proveSnajpagentArchiveCohortFiles(ctx context.Context, record SnajpagentArc
 	for i := range c.Members {
 		cuts = append(cuts, c.memberCut(i))
 	}
+	if c.RoomIRC != nil {
+		members := []string{"lead"}
+		for _, member := range c.Members {
+			members = append(members, member.Worker.Worker.Member)
+		}
+		if err := verifySnajpagentCohortDirectories(filepath.Dir(sample.Socket), members); err != nil {
+			return err
+		}
+	}
 	pins := make([]*ownerlaunch.StoppedJournalPin, 0, len(cuts))
 	defer func() {
 		for _, pin := range pins {
@@ -283,6 +294,31 @@ func proveSnajpagentArchiveCohortFiles(ctx context.Context, record SnajpagentArc
 		}
 	}
 	return check(ctx)
+}
+
+// The immutable Full roster accounts for every member directory. An
+// unmatched directory could contain a staged or running native writer.
+func verifySnajpagentCohortDirectories(instance string, members []string) error {
+	root, err := openRetainedSnajpagentDirectory(instance, "members")
+	if err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	defer root.Close()
+	entries, err := root.ReadDir(len(members) + 1)
+	if err != nil || len(entries) != len(members) {
+		return sessionlaunch.ErrHeld
+	}
+	want := make(map[string]bool, len(members))
+	for _, name := range members {
+		want[name] = true
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !want[entry.Name()] {
+			return sessionlaunch.ErrHeld
+		}
+		delete(want, entry.Name())
+	}
+	return nil
 }
 
 func checkSnajpagentArchiveCohortAttempts(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody,
@@ -365,7 +401,7 @@ func checkArchiveTeamAttemptCut(ctx context.Context, store *inputdelivery.Manage
 		}
 		seal := record.Cohort.Members[i]
 		if err != nil || ready.WorkerRef != seal.Worker.Worker || ready.Worker.Owner != seal.Sampled.Owner ||
-			ready.FirstInput != seal.FirstInput || inputdelivery.Digest(ready) != seal.ReadySHA256 {
+			!seal.matchesOrigin(ready.FirstInput, ready.Startup) || inputdelivery.Digest(ready) != seal.ReadySHA256 {
 			return errors.Join(err, sessionlaunch.ErrHeld)
 		}
 		roles[m.Selection.Address] = teamruntime.SnajpagentLifecycleMember{

@@ -31,6 +31,7 @@ type SnajpagentArchiveCohort struct {
 	RosterSHA256   string                          `json:"roster_sha256"`
 	AttemptsSHA256 string                          `json:"attempts_sha256"`
 	IRC            *teamruntime.SnajpagentIRCGrant `json:"irc,omitempty"`
+	RoomIRC        *teamruntime.SnajpagentIRCRoom  `json:"room_irc,omitempty"`
 	Members        []SnajpagentArchiveMemberSeal   `json:"members"`
 	Final          *SnajpagentArchiveCohortCut     `json:"final,omitempty"`
 }
@@ -38,6 +39,7 @@ type SnajpagentArchiveCohort struct {
 type SnajpagentArchiveMemberSeal struct {
 	ReadySHA256 string                              `json:"ready_sha256"`
 	FirstInput  sessionview.Receipt                 `json:"first_input"`
+	Startup     sessionview.StartupAnchor           `json:"startup,omitzero"`
 	Worker      supervisor.ManagedResumePredecessor `json:"worker"`
 	Sampled     ownerlaunch.StoppedJournalSnapshot  `json:"sampled"`
 	Request     sessionview.PrepareShutdownRequest  `json:"prepare"`
@@ -49,6 +51,36 @@ type SnajpagentArchiveCohortCut struct {
 	ReleasedGeneration string                               `json:"released_generation"`
 	Lead               ownerlaunch.StoppedJournalSnapshot   `json:"lead"`
 	Members            []ownerlaunch.StoppedJournalSnapshot `json:"members"`
+}
+
+// ReleaseGeneration names the retained live transport that requires a final cut.
+func (c SnajpagentArchiveCohort) ReleaseGeneration() string {
+	if c.RoomIRC != nil && c.RoomIRC.State != "revoked" {
+		return c.RoomIRC.Generation
+	}
+	if c.IRC != nil {
+		return c.IRC.Generation
+	}
+	return ""
+}
+
+func (m SnajpagentArchiveMemberSeal) matchesOrigin(input sessionview.Receipt, startup *sessionview.StartupAnchor) bool {
+	return m.FirstInput == input && (startup == nil && m.Startup == (sessionview.StartupAnchor{}) ||
+		startup != nil && m.Startup == *startup)
+}
+
+func (m SnajpagentArchiveMemberSeal) matchesProof(proof sessionview.PrepareShutdownProof) bool {
+	return proof.DirectCovered && proof.AuthRevision == "" && proof.Startup == m.Startup &&
+		proof.InitialSequence == m.FirstInput.Sequence && proof.InitialRequestID == m.FirstInput.RequestID
+}
+
+func (m SnajpagentArchiveMemberSeal) validOrigin(full bool) bool {
+	if full {
+		return m.FirstInput == (sessionview.Receipt{}) && m.Startup.Matches(archiveShutdownWatermark(m.Sampled))
+	}
+	return m.Startup == (sessionview.StartupAnchor{}) && m.FirstInput.Status == sessionview.Committed &&
+		m.FirstInput.Event == "input_received" && m.FirstInput.Sequence > 0 && m.FirstInput.Sequence < m.Sampled.Sequence &&
+		snajpagentNativeID.MatchString(m.FirstInput.RequestID)
 }
 
 func (r SnajpagentArchiveRecord) LeadCut() SnajpagentArchiveSample {
@@ -86,7 +118,8 @@ func (c SnajpagentArchiveCohort) valid(record SnajpagentArchiveRecord) bool {
 		return false
 	}
 	sampled := record.Phase == "sampled" || record.Phase == "quiescing"
-	if c.IRC == nil && c.Final != nil || c.IRC != nil && !sampled && c.Final == nil || record.Phase == "sampled" && c.Final != nil {
+	generation := c.ReleaseGeneration()
+	if generation == "" && c.Final != nil || generation != "" && !sampled && c.Final == nil || record.Phase == "sampled" && c.Final != nil {
 		return false
 	}
 	if c.IRC != nil && (c.IRC.State != "enabled" && c.IRC.State != "closing" || c.IRC.LeadSession != record.Sample.Owner.SessionID ||
@@ -94,8 +127,11 @@ func (c SnajpagentArchiveCohort) valid(record SnajpagentArchiveRecord) bool {
 		!strings.HasPrefix(c.IRC.Endpoint, "team/") || !snajpagentNativeID.MatchString(strings.TrimPrefix(c.IRC.Endpoint, "team/"))) {
 		return false
 	}
+	if c.RoomIRC != nil && (c.IRC != nil || !c.matchesRoom(record)) {
+		return false
+	}
 	if c.Final != nil && (!messageDigestPattern.MatchString(c.Final.RosterSHA256) || c.Final.RosterSHA256 == c.RosterSHA256 ||
-		c.Final.ReleasedGeneration != c.IRC.Generation || len(c.Final.Members) != len(c.Members) ||
+		c.Final.ReleasedGeneration != generation || len(c.Final.Members) != len(c.Members) ||
 		!archiveFinalJournalMatches(record.Sample.Journal, c.Final.Lead)) {
 		return false
 	}
@@ -112,8 +148,7 @@ func (c SnajpagentArchiveCohort) valid(record SnajpagentArchiveRecord) bool {
 		if !m.Worker.Valid() || ref.Member == "lead" || m.Worker.Host != record.Sample.Worker.Host || owner.BootID != m.Worker.Host.BootID ||
 			!snajpagentNativeID.MatchString(owner.SessionID) || !snajpagentNativeID.MatchString(owner.InstanceID) || owner.PID <= 0 || owner.StartTicks == 0 ||
 			addresses[ref.Member] || adds[ref.AddID] || incarnations[ref.MemberIncarnation] || sessions[owner.SessionID] || instances[owner.InstanceID] ||
-			!messageDigestPattern.MatchString(m.ReadySHA256) || m.FirstInput.Status != sessionview.Committed || m.FirstInput.Event != "input_received" ||
-			m.FirstInput.Sequence == 0 || m.FirstInput.Sequence >= m.Sampled.Sequence || !snajpagentNativeID.MatchString(m.FirstInput.RequestID) ||
+			!messageDigestPattern.MatchString(m.ReadySHA256) || !m.validOrigin(c.RoomIRC != nil) ||
 			m.Sampled.Dotdir != filepath.Join(filepath.Dir(record.Sample.Socket), "members", ref.Member, "dotdir") ||
 			m.Sampled.Executable != record.Sample.Journal.Executable || m.Sampled.Directory.Inode == 0 || m.Sampled.Journal.Inode == 0 || m.Sampled.Lock.Inode == 0 ||
 			m.Sampled.Directory == m.Sampled.Journal || m.Sampled.Directory == m.Sampled.Lock || m.Sampled.Journal == m.Sampled.Lock ||
@@ -123,7 +158,10 @@ func (c SnajpagentArchiveCohort) valid(record SnajpagentArchiveRecord) bool {
 			return false
 		}
 		addresses[ref.Member], adds[ref.AddID], incarnations[ref.MemberIncarnation] = true, true, true
-		sessions[owner.SessionID], instances[owner.InstanceID], ids[m.Request.RequestID], ids[m.FirstInput.RequestID] = true, true, true, true
+		sessions[owner.SessionID], instances[owner.InstanceID], ids[m.Request.RequestID] = true, true, true
+		if m.FirstInput.RequestID != "" {
+			ids[m.FirstInput.RequestID] = true
+		}
 		files[m.Sampled.Directory], files[m.Sampled.Journal], files[m.Sampled.Lock] = true, true, true
 		if c.IRC != nil && ref.Member == c.IRC.Member {
 			grantMatched = ref.AddID == c.IRC.AddID && ref.MemberIncarnation == c.IRC.MemberIncarnation &&
@@ -145,8 +183,7 @@ func (c SnajpagentArchiveCohort) valid(record SnajpagentArchiveRecord) bool {
 		switch m.Receipt.Status {
 		case sessionview.Prepared:
 			proof := m.Receipt.Proof
-			if !proof.DirectCovered || proof.AuthRevision != "" || proof.InitialSequence != m.FirstInput.Sequence ||
-				proof.InitialRequestID != m.FirstInput.RequestID {
+			if !m.matchesProof(proof) {
 				return false
 			}
 			readyCount++
@@ -171,6 +208,33 @@ func (c SnajpagentArchiveCohort) valid(record SnajpagentArchiveRecord) bool {
 	}
 }
 
+func (c SnajpagentArchiveCohort) matchesRoom(record SnajpagentArchiveRecord) bool {
+	room := c.RoomIRC
+	sample := record.Sample
+	if !snajpagentNativeID.MatchString(room.Generation) ||
+		(room.State != "enabled" && room.State != "closing" && room.State != "revoked") ||
+		!strings.HasPrefix(room.Endpoint, "team/") || !snajpagentNativeID.MatchString(strings.TrimPrefix(room.Endpoint, "team/")) ||
+		room.RosterRevision != sample.Target.BindingRevision-3 ||
+		room.SupervisorSHA256 != inputdelivery.Digest(sample.Worker.Host.WorkerHost()) || len(room.Owners) != len(c.Members)+1 {
+		return false
+	}
+	if !archiveRoomOwner(room.Owners[0], sample.Worker.Worker, sample.Owner) {
+		return false
+	}
+	for i, peer := range c.Members {
+		if !archiveRoomOwner(room.Owners[i+1], peer.Worker.Worker, peer.Sampled.Owner) {
+			return false
+		}
+	}
+	return true
+}
+
+func archiveRoomOwner(got teamruntime.SnajpagentIRCRoomOwner, ref supervisor.WorkerRequestRef, owner ownerlaunch.Owner) bool {
+	return got == (teamruntime.SnajpagentIRCRoomOwner{
+		Address: ref.Member, WorkerSHA256: inputdelivery.Digest(ref), Session: owner.SessionID, Instance: owner.InstanceID,
+	})
+}
+
 // AdvancesCohort compares both copies of a paired lifecycle record. Only one
 // persisted final cut or one prepare checkpoint may be added at a time.
 func (r SnajpagentArchiveRecord) AdvancesCohort(previous SnajpagentArchiveRecord) bool {
@@ -180,7 +244,7 @@ func (r SnajpagentArchiveRecord) AdvancesCohort(previous SnajpagentArchiveRecord
 		return false
 	}
 	a, b := previous.Cohort, r.Cohort
-	if a.RosterSHA256 != b.RosterSHA256 || a.AttemptsSHA256 != b.AttemptsSHA256 || !reflect.DeepEqual(a.IRC, b.IRC) || len(a.Members) != len(b.Members) ||
+	if a.RosterSHA256 != b.RosterSHA256 || a.AttemptsSHA256 != b.AttemptsSHA256 || !reflect.DeepEqual(a.IRC, b.IRC) || !reflect.DeepEqual(a.RoomIRC, b.RoomIRC) || len(a.Members) != len(b.Members) ||
 		r.Request.RequestID != previous.Request.RequestID || r.Request.Owner != previous.Request.Owner {
 		return false
 	}
@@ -211,7 +275,7 @@ func (r SnajpagentArchiveRecord) AdvancesCohort(previous SnajpagentArchiveRecord
 	}
 	for i, m := range b.Members {
 		prior := a.Members[i]
-		if m.ReadySHA256 != prior.ReadySHA256 || m.FirstInput != prior.FirstInput || m.Worker != prior.Worker || m.Sampled != prior.Sampled ||
+		if m.ReadySHA256 != prior.ReadySHA256 || m.FirstInput != prior.FirstInput || m.Startup != prior.Startup || m.Worker != prior.Worker || m.Sampled != prior.Sampled ||
 			!compare(prior.Request, m.Request, prior.Receipt, m.Receipt) {
 			return false
 		}
@@ -243,13 +307,13 @@ func finishSnajpagentCohortCut(ctx context.Context, record SnajpagentArchiveReco
 	chain func(context.Context, ownerlaunch.StoppedJournalSnapshot, ownerlaunch.StoppedJournalSnapshot) error,
 ) (SnajpagentArchiveRecord, error) {
 	c := record.Cohort
-	if ctx.Err() != nil || chain == nil || record.Phase != "quiescing" || c == nil || c.IRC == nil || c.Final != nil ||
+	if ctx.Err() != nil || chain == nil || record.Phase != "quiescing" || c == nil || c.ReleaseGeneration() == "" || c.Final != nil ||
 		!record.Valid(record.OperationID, record.Sample.Target.Session.Workspace, record.Sample.Target.Session.Slug) ||
 		len(c.Members) != len(members) || !c.matchesRevokedRoster(roster) {
 		return SnajpagentArchiveRecord{}, sessionlaunch.ErrHeld
 	}
 	final := *c
-	final.Final = &SnajpagentArchiveCohortCut{RosterSHA256: inputdelivery.Digest(roster), ReleasedGeneration: c.IRC.Generation,
+	final.Final = &SnajpagentArchiveCohortCut{RosterSHA256: inputdelivery.Digest(roster), ReleasedGeneration: c.ReleaseGeneration(),
 		Lead: lead, Members: slices.Clone(members)}
 	final.Members = slices.Clone(c.Members)
 	next := record
@@ -281,17 +345,35 @@ func archiveShutdownWatermark(j ownerlaunch.StoppedJournalSnapshot) sessionview.
 
 func (c SnajpagentArchiveCohort) matchesTerminalRoster(roster teamruntime.SnajpagentRoster) bool {
 	if c.Final == nil {
-		return c.IRC == nil && inputdelivery.Digest(roster) == c.RosterSHA256
+		return c.ReleaseGeneration() == "" && inputdelivery.Digest(roster) == c.RosterSHA256
 	}
 	return inputdelivery.Digest(roster) == c.Final.RosterSHA256 && c.matchesRevokedRoster(roster)
 }
 
 func (c SnajpagentArchiveCohort) matchesRevokedRoster(current teamruntime.SnajpagentRoster) bool {
+	if c.RoomIRC != nil {
+		return current.RoomIRC != nil && current.RoomIRC.State == "revoked" && c.matchesRosterTransition(current)
+	}
 	return current.IRC != nil && current.IRC.State == "revoked" && c.matchesRosterTransition(current)
 }
 
 func (c SnajpagentArchiveCohort) matchesRosterTransition(current teamruntime.SnajpagentRoster) bool {
-	if c.IRC == nil || current.IRC == nil || current.Validate() != nil ||
+	if current.Validate() != nil {
+		return false
+	}
+	if c.RoomIRC != nil {
+		if current.RoomIRC == nil || c.RoomIRC.State == "closing" && current.RoomIRC.State == "enabled" {
+			return false
+		}
+		grant := *c.RoomIRC
+		grant.State = current.RoomIRC.State
+		if !reflect.DeepEqual(*current.RoomIRC, grant) {
+			return false
+		}
+		current.RoomIRC = c.RoomIRC
+		return c.RosterSHA256 == inputdelivery.Digest(current)
+	}
+	if c.IRC == nil || current.IRC == nil ||
 		c.IRC.State == "closing" && current.IRC.State == "enabled" {
 		return false
 	}
@@ -328,6 +410,15 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		lead.Supervisor != leadSample.Worker.Host || check == nil || check(ctx) != nil {
 		return resultCohort, zeroPlan, sessionlaunch.ErrHeld
 	}
+	if roster.RoomIRC != nil {
+		members := []string{"lead"}
+		for _, member := range roster.Members {
+			members = append(members, member.Selection.Address)
+		}
+		if err := verifySnajpagentCohortDirectories(lead.Spec.InstanceDirectory, members); err != nil {
+			return resultCohort, zeroPlan, err
+		}
+	}
 	store, err := openSnajpagentArchiveDelivery(ctx, scope, services.storeVersion, check)
 	if err != nil {
 		return resultCohort, zeroPlan, err
@@ -341,6 +432,7 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		return verifySnajpagentHistoryOwner(ctx, host, lead)
 	}
 	resultCohort.RosterSHA256 = inputdelivery.Digest(roster)
+	resultCohort.RoomIRC = roster.RoomIRC
 	if roster.IRC != nil && roster.IRC.State != "revoked" {
 		resultCohort.IRC = roster.IRC
 	}
@@ -379,7 +471,11 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 			Host: lead.Supervisor.WorkerHost(), Worker: ready.WorkerRef}
 		switch worker.Request.Action {
 		case supervisor.WorkerStart:
-			if _, err := teamruntime.VerifySnajpagentMemberStage(ctx, store, lead, m, lead.Supervisor, wire, worker.Request); err != nil {
+			verify := teamruntime.VerifySnajpagentMemberStage
+			if ready.Startup != nil {
+				verify = teamruntime.VerifySnajpagentPeerStage
+			}
+			if _, err := verify(ctx, store, lead, m, lead.Supervisor, wire, worker.Request); err != nil {
 				return SnajpagentArchiveCohort{}, zeroPlan, err
 			}
 		case supervisor.WorkerResume:
@@ -406,14 +502,22 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		readySHA := inputdelivery.Digest(ready)
 		var requestID string
 		var queueCut *ownerlaunch.StoppedJournalSnapshot
+		var startup sessionview.StartupAnchor
+		last := ready.FirstInput.Sequence
+		if ready.Startup != nil {
+			startup, last = *ready.Startup, ready.Startup.Sequence
+		}
 		if previous != nil {
+			if !previous.Members[i].matchesOrigin(ready.FirstInput, ready.Startup) {
+				return resultCohort, zeroPlan, sessionlaunch.ErrHeld
+			}
 			requestID, queueCut, err = previous.memberQueueEvidence(i, worker.Predecessor, readySHA, ready.FirstInput)
 			if err != nil {
 				return resultCohort, zeroPlan, err
 			}
 		}
 		writer := snajpagentArchiveWriterIdle{dotdir: worker.Native.Dotdir, executable: executable, owner: ready.Worker.Owner,
-			ref: ref, initial: ready.FirstInput, last: ready.FirstInput.Sequence, worker: worker.Request,
+			ref: ref, initial: ready.FirstInput, startup: startup, last: last, worker: worker.Request,
 			emptyQueue: true, queueCut: queueCut, continuity: continuity}
 		cut, err := verifySnajpagentArchiveWriterIdle(ctx, services, writer, verifyHost, check, reopen, verifyLocal)
 		if err != nil {
@@ -434,7 +538,7 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 			Member: m, Original: original, Ready: ready, Continuity: continuity, Cut: cut.Sequence,
 		}
 		resultCohort.Members = append(resultCohort.Members, SnajpagentArchiveMemberSeal{ReadySHA256: readySHA,
-			FirstInput: ready.FirstInput, Worker: worker.Predecessor, Sampled: cut,
+			FirstInput: ready.FirstInput, Startup: startup, Worker: worker.Predecessor, Sampled: cut,
 			Request: sessionview.PrepareShutdownRequest{Owner: ready.Caller.Owner, RequestID: requestID, Watermark: archiveShutdownWatermark(cut)}})
 	}
 	caller := (&SnajpagentTeamScope{Custody: lead}).leadCaller()
@@ -482,7 +586,7 @@ func reconcileSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArc
 	want := record.LeadCut()
 	changed := want.Journal != sample.Journal
 	want.Journal = sample.Journal
-	newFinal := c.IRC != nil && c.Final == nil
+	newFinal := c.ReleaseGeneration() != "" && c.Final == nil
 	if c.AttemptsSHA256 != cut.AttemptsSHA256 || len(c.Members) != len(cut.Members) || want != sample ||
 		(!newFinal && changed) || check(ctx) != nil || matchingArchiveCohortOperation(options, record) != nil {
 		return zero, sessionlaunch.ErrHeld
@@ -490,7 +594,7 @@ func reconcileSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArc
 	members := make([]ownerlaunch.StoppedJournalSnapshot, len(c.Members))
 	for i, m := range c.Members {
 		current := cut.Members[i]
-		if current.ReadySHA256 != m.ReadySHA256 || current.FirstInput != m.FirstInput || current.Worker != m.Worker ||
+		if current.ReadySHA256 != m.ReadySHA256 || current.FirstInput != m.FirstInput || current.Startup != m.Startup || current.Worker != m.Worker ||
 			current.Request.RequestID != m.Request.RequestID || current.Request.Owner != m.Request.Owner ||
 			(!newFinal && current.Sampled != c.memberCut(i)) {
 			return zero, sessionlaunch.ErrHeld

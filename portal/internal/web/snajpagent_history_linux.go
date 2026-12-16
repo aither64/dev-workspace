@@ -611,6 +611,7 @@ type snajpagentProtectedSourceRequest struct {
 	ref                        agentbackend.ConversationRef
 	policyRevision, initialID  string
 	initialSequence            uint64
+	startup                    sessionview.StartupAnchor
 	paging                     bool
 	turns                      bool
 	fork                       *history.ForkPageOrigin
@@ -638,12 +639,12 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 	}
 	admission := history.ProtectedAdmission{
 		Conversation: request.ref, Pin: pin, PolicyRevision: request.policyRevision,
-		InitialSequence: request.initialSequence, InitialID: request.initialID,
+		InitialSequence: request.initialSequence, InitialID: request.initialID, Startup: request.startup,
 		Continuity: request.continuity,
 	}
 	open := pool.ProtectedSource
 	if request.fork != nil {
-		if request.initialSequence != 0 || request.initialID != "" {
+		if request.initialSequence != 0 || request.initialID != "" || request.startup != (sessionview.StartupAnchor{}) {
 			pin.Close()
 			return snajpagentPinnedHistory{}, history.ErrSourceLost
 		}

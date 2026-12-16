@@ -64,6 +64,16 @@ func snajpagentProtectedContinuity(continuity sessionlaunch.WriterContinuity, ow
 }
 
 // Fork callers have already admitted the exact ForkPageOrigin separately.
+func snajpagentProtectedPeerContinuity(continuity sessionlaunch.WriterContinuity, owner ownerlaunch.Owner,
+	startup sessionview.StartupAnchor, stopped *ownerlaunch.StoppedJournalSnapshot,
+) (*history.ProtectedContinuity, error) {
+	if !startup.Valid() || continuity.Startup == nil || *continuity.Startup != startup ||
+		continuity.FirstInput != (sessionview.Receipt{}) {
+		return nil, sessionlaunch.ErrHeld
+	}
+	return snajpagentProtectedWriterSeals(continuity, owner, stopped)
+}
+
 func snajpagentProtectedForkContinuity(continuity sessionlaunch.WriterContinuity, owner ownerlaunch.Owner,
 	stopped *ownerlaunch.StoppedJournalSnapshot,
 ) (*history.ProtectedContinuity, error) {

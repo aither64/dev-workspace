@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
 const (
@@ -37,6 +38,7 @@ type ProtectedAdmission struct {
 	PolicyRevision  string
 	InitialSequence uint64
 	InitialID       string
+	Startup         sessionview.StartupAnchor
 	Continuity      *ProtectedContinuity
 }
 
@@ -58,6 +60,7 @@ type StoppedProtectedAdmission struct {
 	PolicyRevision  string
 	InitialSequence uint64
 	InitialID       string
+	Startup         sessionview.StartupAnchor
 	Fork            *ForkPageOrigin
 	Turns           bool
 	Continuity      *ProtectedContinuity
@@ -84,7 +87,7 @@ func (p *HelperPool) OpenStoppedProtectedReader(ctx context.Context, admission S
 	}
 	scope := protectedScope{
 		source: admission.Journal.JournalSnapshot, stoppedLock: admission.Journal.Lock, stoppedIdentity: admission.Identity,
-		initial: protectedInitial{admission.InitialSequence, admission.InitialID}, paging: true, turns: admission.Turns,
+		initial: protectedInitial{admission.InitialSequence, admission.InitialID}, startup: admission.Startup, paging: true, turns: admission.Turns,
 	}
 	if admission.Fork != nil {
 		scope.fork = admission.Fork.protectedFork()
@@ -186,6 +189,7 @@ type protectedScope struct {
 	stoppedLock      ownerlaunch.JournalFileID
 	stoppedIdentity  backend.Identity
 	initial          protectedInitial
+	startup          sessionview.StartupAnchor
 	direct           uint64
 	paging           bool
 	turns            bool
@@ -316,6 +320,7 @@ func (p *HelperPool) openProtectedSource(admission ProtectedAdmission, scope pro
 		return nil, ErrSourceLost
 	}
 	scope.source = snapshot
+	scope.startup = admission.Startup
 	if scope.fork == (protectedFork{}) {
 		scope.initial = protectedInitial{admission.InitialSequence, admission.InitialID}
 	}
@@ -340,7 +345,10 @@ func (p *HelperPool) protectedSource(ref agentbackend.ConversationRef, revision 
 		snapshot.Owner.SessionID != ref.NativeID || !lowerHex(snapshot.Owner.InstanceID, 32) ||
 		snapshot.Directory.Inode == 0 || snapshot.Journal.Inode == 0 || snapshot.Directory == snapshot.Journal ||
 		!bound.valid() || bound.End <= binaryHeaderBytes ||
-		(scope.fork == (protectedFork{}) && (initial.Sequence == 0 || initial.Sequence >= bound.Sequence ||
+		(scope.startup != (sessionview.StartupAnchor{}) && (!scope.paging || !scope.turns ||
+			scope.fork != (protectedFork{}) || initial != (protectedInitial{}) ||
+			!scope.startup.Matches(sessionview.DirectWatermark(bound)))) ||
+		(scope.startup == (sessionview.StartupAnchor{}) && scope.fork == (protectedFork{}) && (initial.Sequence == 0 || initial.Sequence >= bound.Sequence ||
 			bound.Sequence-initial.Sequence < 3 || !lowerHex(initial.ID, 32))) ||
 		(scope.fork != (protectedFork{}) && (!scope.paging || scope.snapshot != 0 || scope.direct != 0 ||
 			!scope.fork.valid(ref.NativeID) || bound.Sequence < 2)) ||
@@ -826,6 +834,7 @@ type protectedPagingRequest struct {
 	Sealed    helperWatermark
 	Instance  string
 	Initial   protectedInitial
+	Startup   sessionview.StartupAnchor
 	Fork      protectedFork
 	Directory protectedFileID
 	Journal   protectedFileID
@@ -843,35 +852,39 @@ func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
 	if req.Sealed != (helperWatermark{}) {
 		sealed = &req.Sealed
 	}
-	if req.Fork != (protectedFork{}) {
+	var initial *protectedInitial
+	var fork *protectedFork
+	var startup *sessionview.StartupAnchor
+	switch {
+	case req.Startup != (sessionview.StartupAnchor{}):
+		if req.Initial != (protectedInitial{}) || req.Fork != (protectedFork{}) || req.Turns != 1 ||
+			!req.Startup.Matches(sessionview.DirectWatermark(req.Watermark)) ||
+			sealed != nil && !req.Startup.Matches(sessionview.DirectWatermark(*sealed)) {
+			return nil, ErrSourceLost
+		}
+		startup = &req.Startup
+	case req.Fork != (protectedFork{}):
 		if req.Initial != (protectedInitial{}) || sealed != nil && req.Sealed.Sequence < 2 {
 			return nil, ErrSourceLost
 		}
-		return json.Marshal(struct {
-			Watermark helperWatermark  `json:"watermark"`
-			Sealed    *helperWatermark `json:"sealed,omitempty"`
-			Instance  string           `json:"instance"`
-			Fork      protectedFork    `json:"fork"`
-			Directory protectedFileID  `json:"directory"`
-			Journal   protectedFileID  `json:"journal"`
-			Through   uint64           `json:"through"`
-			Before    uint64           `json:"before"`
-			Turns     uint8            `json:"turns,omitempty"`
-			Final     uint8            `json:"final,omitempty"`
-		}{req.Watermark, sealed, req.Instance, req.Fork, req.Directory, req.Journal, req.Through, req.Before, req.Turns, req.Final})
+		fork = &req.Fork
+	default:
+		initial = &req.Initial
 	}
 	return json.Marshal(struct {
-		Watermark helperWatermark  `json:"watermark"`
-		Sealed    *helperWatermark `json:"sealed,omitempty"`
-		Instance  string           `json:"instance"`
-		Initial   protectedInitial `json:"initial"`
-		Directory protectedFileID  `json:"directory"`
-		Journal   protectedFileID  `json:"journal"`
-		Through   uint64           `json:"through"`
-		Before    uint64           `json:"before"`
-		Turns     uint8            `json:"turns,omitempty"`
-		Final     uint8            `json:"final,omitempty"`
-	}{req.Watermark, sealed, req.Instance, req.Initial, req.Directory, req.Journal, req.Through, req.Before, req.Turns, req.Final})
+		Watermark helperWatermark            `json:"watermark"`
+		Sealed    *helperWatermark           `json:"sealed,omitempty"`
+		Instance  string                     `json:"instance"`
+		Initial   *protectedInitial          `json:"initial,omitempty"`
+		Fork      *protectedFork             `json:"fork,omitempty"`
+		Startup   *sessionview.StartupAnchor `json:"startup,omitempty"`
+		Directory protectedFileID            `json:"directory"`
+		Journal   protectedFileID            `json:"journal"`
+		Through   uint64                     `json:"through"`
+		Before    uint64                     `json:"before"`
+		Turns     uint8                      `json:"turns,omitempty"`
+		Final     uint8                      `json:"final,omitempty"`
+	}{req.Watermark, sealed, req.Instance, initial, fork, startup, req.Directory, req.Journal, req.Through, req.Before, req.Turns, req.Final})
 }
 
 func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
@@ -913,6 +926,18 @@ func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
 		}
 		req.Sealed = helperWatermark(seal)
 	}
+	if fields["startup"] != nil {
+		startup := readProtectedObject(fields["startup"], 4)
+		if fields["initial"] != nil || fields["fork"] != nil || req.Turns != 1 ||
+			len(startup) != 4 || !startup.read("seq", &req.Startup.Sequence) ||
+			!startup.read("end", &req.Startup.End) || !startup.read("sha256", &req.Startup.SHA256) ||
+			!startup.read("context_sha256", &req.Startup.ContextSHA256) ||
+			!req.Startup.Matches(sessionview.DirectWatermark(bound)) ||
+			req.Sealed != (helperWatermark{}) && !req.Startup.Matches(sessionview.DirectWatermark(req.Sealed)) {
+			return ErrSourceLost
+		}
+		return nil
+	}
 	if fields["fork"] != nil && fields["initial"] == nil {
 		if !readProtectedFork(fields["fork"], &req.Fork) ||
 			req.Sealed != (helperWatermark{}) && req.Sealed.Sequence < 2 {
@@ -950,6 +975,9 @@ func (source *helperSource) readProtectedPaging(ctx context.Context, page PageRe
 func (source *helperSource) readProtectedPagingMode(ctx context.Context, page PageRequest, final bool) (NativePage, error) {
 	scope, current, frozen := source.key.protected, source.pagingBound, page.Watermark
 	floor := scope.initial.Sequence
+	if scope.startup.Valid() {
+		floor = scope.startup.Sequence
+	}
 	if scope.fork != (protectedFork{}) {
 		floor = 2
 	}
@@ -963,7 +991,7 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 		return NativePage{}, ErrSourceLost
 	}
 	req := protectedPagingRequest{
-		Watermark: helperWatermark(current), Instance: scope.source.Owner.InstanceID, Initial: scope.initial,
+		Watermark: helperWatermark(current), Instance: scope.source.Owner.InstanceID, Initial: scope.initial, Startup: scope.startup,
 		Sealed: helperWatermark(scope.sealed), continuity: source.continuity,
 		Fork:      scope.fork,
 		Directory: protectedIdentity(scope.source.Directory), Journal: protectedIdentity(scope.source.Journal),
@@ -1007,7 +1035,7 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 }
 
 func (req protectedPagingRequest) requestLimit() int {
-	if req.Fork != (protectedFork{}) {
+	if req.Fork != (protectedFork{}) || req.Startup.Valid() {
 		if req.Sealed != (helperWatermark{}) {
 			return sealedForkRequestBytes
 		}
@@ -1080,7 +1108,7 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 	var next uint64
 	var more bool
 	if !fields.read("next_before", &next) || !fields.read("more", &more) ||
-		more != (first != req.floor()) || (more && next != first) || (!more && next != 0) {
+		!req.Startup.Valid() && more != (first != req.floor()) || (more && (next != first || first <= req.Startup.Sequence)) || (!more && next != 0) {
 		return result, ErrSourceLost
 	}
 	if req.Before == 0 && state.firstNewest.Sequence == 0 {

@@ -9962,7 +9962,7 @@ module DevSession
       # Allow 2 KiB for each prepare receipt and wider generation, then 2 KiB
       # for one escaped refusal, the drain target and outer phase metadata.
       growth = (journals.length + 1) * 2048
-      if cohort['irc']
+      if cohort['irc'] || cohort['room_irc']
         growth += journals.sum do |journal|
           rendered = JSON.pretty_generate(journal)
           rendered.bytesize + rendered.count("\n") * 8 + 512
@@ -10350,7 +10350,7 @@ module DevSession
           actual = snajpagent_removal_roster_digest(path)
           # The installed continuation proves the exact closing/revoked CAS
           # if it advanced between the captured sample and this retry.
-          next if !terminal && !move && record.dig('cohort', 'irc') && actual != digest
+          next if !terminal && !move && (record.dig('cohort', 'irc') || record.dig('cohort', 'room_irc')) && actual != digest
         else
           actual = snajpagent_removal_file_digest(path)
         end

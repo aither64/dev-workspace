@@ -137,6 +137,10 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 	policy := planDigest(grant.policyRevision + "\x00" + identity.ScopeKey)
 	identity.Generation = planDigest(policy + "\x00" + identity.Generation)
 	var continuity *history.ProtectedContinuity
+	var startup sessionview.StartupAnchor
+	if proof.Startup != nil {
+		startup = *proof.Startup
+	}
 	if proof.Worker.PreviousOwner != (ownerlaunch.Owner{}) {
 		writers, err := op.memberWriterContinuity(ctx, address[0], proof)
 		if err != nil || len(writers.Intervals) < 2 || writers.FirstOwner.SessionID != member.Ready.SessionID ||
@@ -144,7 +148,11 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 			http.NotFound(w, r)
 			return true
 		}
-		continuity, err = snajpagentProtectedContinuity(writers, proof.Worker.Owner, proof.FirstInput.Sequence, proof.FirstInput.RequestID, nil)
+		if startup.Valid() {
+			continuity, err = snajpagentProtectedPeerContinuity(writers, proof.Worker.Owner, startup, nil)
+		} else {
+			continuity, err = snajpagentProtectedContinuity(writers, proof.Worker.Owner, proof.FirstInput.Sequence, proof.FirstInput.RequestID, nil)
+		}
 		if err != nil {
 			http.NotFound(w, r)
 			return true
@@ -155,7 +163,7 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 		dotdir: identity.Directory, executable: filepath.Join(config.PackageRoot, "bin", "snajpagent"),
 		owner: proof.Worker.Owner, cgroup: op.Custody.Supervisor.ControlGroup, ref: ref,
 		policyRevision: policy, initialID: proof.FirstInput.RequestID, initialSequence: proof.FirstInput.Sequence,
-		paging: true, turns: turns, continuity: continuity,
+		paging: true, turns: turns, startup: startup, continuity: continuity,
 	})
 	if err != nil {
 		http.NotFound(w, r)
@@ -403,7 +411,8 @@ func (s *Server) serveSnajpagentArchivedMember(ctx context.Context, w http.Respo
 		memberScope := s.snajpagentTeamMemberScope(&roster, m, archived.record.OperationID)
 		authority := r.Header.Values(snajpagentConversationScopeHeader)
 		seal := archived.record.Cohort.Members[i]
-		if memberScope == "" || len(authority) != 1 || authority[0] != memberScope || m.Ready.InputID != seal.FirstInput.RequestID ||
+		if memberScope == "" || len(authority) != 1 || authority[0] != memberScope || m.Ready == nil || m.Ready.InputID != seal.FirstInput.RequestID ||
+			!seal.matchesOrigin(seal.FirstInput, m.Ready.Startup) ||
 			m.AddID != seal.Worker.Worker.AddID || m.Incarnation != seal.Worker.Worker.MemberIncarnation {
 			break
 		}
@@ -412,11 +421,16 @@ func (s *Server) serveSnajpagentArchivedMember(ctx context.Context, w http.Respo
 			break
 		}
 		writers, err := archived.memberContinuity(ctx, address)
-		if err != nil || writers.FirstInput != seal.FirstInput || writers.FirstOwner.SessionID != m.Ready.SessionID ||
+		if err != nil || !seal.matchesOrigin(writers.FirstInput, writers.Startup) || writers.FirstOwner.SessionID != m.Ready.SessionID ||
 			writers.FirstOwner.InstanceID != m.Ready.InstanceID {
 			break
 		}
-		continuity, err := snajpagentProtectedContinuity(writers, cut.Owner, seal.FirstInput.Sequence, seal.FirstInput.RequestID, &cut)
+		var continuity *history.ProtectedContinuity
+		if seal.Startup.Valid() {
+			continuity, err = snajpagentProtectedPeerContinuity(writers, cut.Owner, seal.Startup, &cut)
+		} else {
+			continuity, err = snajpagentProtectedContinuity(writers, cut.Owner, seal.FirstInput.Sequence, seal.FirstInput.RequestID, &cut)
+		}
 		if err != nil {
 			break
 		}
@@ -427,7 +441,7 @@ func (s *Server) serveSnajpagentArchivedMember(ctx context.Context, w http.Respo
 			Generation: planDigest(policy + "\x00" + cut.Owner.InstanceID), Directory: cut.Dotdir}
 		admission := history.StoppedProtectedAdmission{Conversation: ref, Identity: id, Journal: cut,
 			PolicyRevision: policy, InitialID: seal.FirstInput.RequestID, InitialSequence: seal.FirstInput.Sequence,
-			Turns: s.snajpagentLiveActivity(), Continuity: continuity}
+			Turns: s.snajpagentLiveActivity(), Continuity: continuity, Startup: seal.Startup}
 		reader, err := grant.helpers.OpenStoppedProtectedReader(ctx, admission, runtime.key,
 			func(ctx context.Context, current history.StoppedProtectedAdmission) error {
 				if current != admission || archived.recheck(ctx) != nil || s.checkSnajpagentTeamOperator(ctx, r) != nil {

@@ -33,9 +33,14 @@ type PrepareShutdownProof struct {
 	InitialSequence  uint64
 	InitialRequestID string
 	AuthRevision     string
+	Startup          StartupAnchor `json:",omitzero"`
 }
 
 func (p PrepareShutdownProof) valid(target PrepareShutdownRequest) bool {
+	if p.Startup != (StartupAnchor{}) {
+		return p.Watermark == target.Watermark && p.Startup.Matches(p.Watermark) && p.DirectCovered &&
+			p.InitialSequence == 0 && p.InitialRequestID == "" && p.AuthRevision == ""
+	}
 	return p.Watermark == target.Watermark && p.InitialSequence > 0 &&
 		p.InitialSequence <= p.Watermark.Sequence && lowerHex(p.InitialRequestID, 32) &&
 		(p.AuthRevision == "" || validAuthRevision(p.AuthRevision))
@@ -205,6 +210,9 @@ func decodePrepareShutdownReceipt(reply message, target PrepareShutdownRequest, 
 	switch receipt.Status {
 	case Prepared:
 		fields := 10
+		if _, present := reply["startup"]; present {
+			fields--
+		}
 		if _, present := reply["auth_revision"]; present {
 			fields++
 		}
@@ -241,8 +249,18 @@ func readPrepareShutdownProof(reply message, proof *PrepareShutdownProof) bool {
 	watermark, err := decodeObject(reply["watermark"])
 	if err != nil || len(watermark) != 3 || !watermark.read("seq", &proof.Watermark.Sequence) ||
 		!watermark.read("end", &proof.Watermark.End) || !watermark.read("sha256", &proof.Watermark.SHA256) ||
-		!reply.read("direct_covered", &proof.DirectCovered) || !reply.read("initial_seq", &proof.InitialSequence) ||
-		!reply.read("initial_request_id", &proof.InitialRequestID) {
+		!reply.read("direct_covered", &proof.DirectCovered) {
+		return false
+	}
+	if raw, present := reply["startup"]; present {
+		if reply["initial_seq"] != nil || reply["initial_request_id"] != nil || reply["auth_revision"] != nil {
+			return false
+		}
+		anchor, ok := readStartupAnchor(raw)
+		proof.Startup = anchor
+		return ok
+	}
+	if !reply.read("initial_seq", &proof.InitialSequence) || !reply.read("initial_request_id", &proof.InitialRequestID) {
 		return false
 	}
 	if _, present := reply["auth_revision"]; present && !reply.read("auth_revision", &proof.AuthRevision) {

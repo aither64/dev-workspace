@@ -77,12 +77,12 @@ func TestSnajpagentMemberStagesAndRevivesOriginalIRCConfig(t *testing.T) {
 			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, ini) {
 				t.Fatalf("staging changed the committed member config: %v", err)
 			}
-			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, member, launch); err != nil {
+			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, member, launch, nil); err != nil {
 				t.Fatalf("exact original member config did not pass restoration proof: %v", err)
 			}
 			crossed := launch
 			crossed.Config = snajpagentTeamIRCConfig(tc.other, member.Incarnation)
-			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, member, crossed); !errors.Is(err, sessionlaunch.ErrHeld) {
+			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, member, crossed, nil); !errors.Is(err, sessionlaunch.ErrHeld) {
 				t.Fatalf("member restoration accepted the other valid projection: %v", err)
 			}
 			changed := member

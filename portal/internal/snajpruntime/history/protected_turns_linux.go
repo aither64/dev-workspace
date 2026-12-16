@@ -21,6 +21,7 @@ type protectedTurnDecoder struct {
 	replies   map[string]bool
 	seed      protectedSeedIDs
 	finalTurn string
+	firstIRC  bool
 }
 
 func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protectedPagingRequest) ([]Row, uint64, *ProtectedFinalAnswer, error) {
@@ -42,7 +43,11 @@ func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protect
 		}
 	}
 	if end, err := proofs.Token(); err != nil || end != json.Delim(']') ||
-		d.start == 0 || len(d.rows) != 0 {
+		d.start == 0 && (!req.Startup.Valid() || req.Before != 0 || req.Final != 0) || len(d.rows) != 0 {
+		return nil, 0, nil, ErrSourceLost
+	}
+	var more bool
+	if req.Startup.Valid() && d.start != 0 && (!fields.read("more", &more) || !more && !d.firstIRC) {
 		return nil, 0, nil, ErrSourceLost
 	}
 	var final *ProtectedFinalAnswer
@@ -141,6 +146,9 @@ func (d *protectedTurnDecoder) turn(fields helperFields) bool {
 	default:
 		return false
 	}
+	if d.start == 0 {
+		d.firstIRC = kind == "direct" && leading == ""
+	}
 	if !d.validOrigin(start, input.ID, kind) || !d.bindTurn(turn, input.ID) {
 		return false
 	}
@@ -202,6 +210,9 @@ func (d *protectedTurnDecoder) inherited(id string) bool {
 }
 
 func (d *protectedTurnDecoder) validOrigin(start uint64, input, kind string) bool {
+	if d.request.Startup.Valid() {
+		return start > d.request.Startup.Sequence
+	}
 	if d.request.Fork != (protectedFork{}) {
 		return start > 2 && input != d.request.Fork.Operation
 	}

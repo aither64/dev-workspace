@@ -239,3 +239,37 @@ func TestPrepareShutdownProofValidation(t *testing.T) {
 func jsonMarshalWire(value wireObject) ([]byte, error) {
 	return json.Marshal(value)
 }
+
+func TestPrepareShutdownPeerUsesTypedStartup(t *testing.T) {
+	request := shutdownFixtureRequest()
+	want := StartupAnchor{Sequence: 1, End: 200, SHA256: strings.Repeat("a", 64), ContextSHA256: strings.Repeat("b", 64)}
+	fields := shutdownPrepared(request, "")
+	delete(fields, "initial_seq")
+	delete(fields, "initial_request_id")
+	fields["direct_covered"] = true
+	fields["startup"] = want
+	decode := func() (PrepareShutdownReceipt, error) {
+		raw, err := jsonMarshalWire(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		message, err := decodeObject(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decodePrepareShutdownReceipt(message, request, false)
+	}
+	got, err := decode()
+	if err != nil || got.Proof.Startup != want || got.Proof.InitialSequence != 0 || got.Proof.InitialRequestID != "" {
+		t.Fatalf("typed peer shutdown = %+v, %v", got, err)
+	}
+	fields["initial_seq"] = 0
+	if _, err := decode(); err == nil {
+		t.Fatal("mixed startup and legacy initial fields accepted")
+	}
+	delete(fields, "initial_seq")
+	fields["direct_covered"] = false
+	if _, err := decode(); err == nil {
+		t.Fatal("uncovered startup accepted")
+	}
+}

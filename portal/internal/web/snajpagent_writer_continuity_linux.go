@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"reflect"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
@@ -98,7 +99,7 @@ func resolveSnajpagentMemberContinuity(ctx context.Context, controller *sessionl
 	lead sessionlaunch.LeadCustody, member teamruntime.SnajpagentRosterMember, first, current teamruntime.SnajpagentReadyMember,
 	archive *SnajpagentArchiveRecord,
 ) (sessionlaunch.WriterContinuity, error) {
-	if member.Ready == nil || first.FirstInput != current.FirstInput {
+	if member.Ready == nil || first.FirstInput != current.FirstInput || !reflect.DeepEqual(first.Startup, current.Startup) {
 		return sessionlaunch.WriterContinuity{}, sessionlaunch.ErrHeld
 	}
 	var from *sessionlaunch.ManagedResumeArchive
@@ -113,7 +114,7 @@ func resolveSnajpagentMemberContinuity(ctx context.Context, controller *sessionl
 		return inputdelivery.Digest(proof)
 	}
 	return controller.ReadMemberWriterContinuity(ctx, lead, from, first.WorkerRef, first.Worker, current.Worker, current.WorkerRef,
-		first.FirstInput, member.Ready.BindingRevision, digest)
+		first.FirstInput, member.Ready.BindingRevision, digest, first.Startup)
 }
 
 func readSnajpagentMemberContinuity(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody,
