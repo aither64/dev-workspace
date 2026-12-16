@@ -202,8 +202,7 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		if err != nil || check(ctx) != nil || pin.Recheck(ctx) != nil {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
-		s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"rows": page.Rows, "before": page.NextBefore,
-			"more": page.More, "streamReset": page.StreamReset, "boundary": boundary},
+		s.publishSnajpagentTeamJSON(ctx, w, snajpagentLiveIRCPage(page, boundary, automatic),
 			func(ctx context.Context) error { return errors.Join(check(ctx), pin.Recheck(ctx)) })
 		return nil
 	}
@@ -213,6 +212,26 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 	}
 	s.publishSnajpagentTeamJSON(ctx, w, map[string]string{"state": outcome})
 	return nil
+}
+
+func snajpagentLiveIRCPage(page sessionview.IRCPage, boundary string, automatic bool) map[string]any {
+	if automatic {
+		// In the hosted room the stream echo carries the public chat.
+		// Local send transitions remain visible as delivery status.
+		for i := range page.Rows {
+			row := &page.Rows[i]
+			if (row.Kind != "message" && row.Kind != "notice") || row.Direction != "outgoing" ||
+				row.SendID == "" || row.Stream != "" || row.Sequence != 0 {
+				continue
+			}
+			switch row.State {
+			case "pending", "written", "acknowledged", "failed", "uncertain":
+				row.Kind, row.Nick, row.Text = "delivery", "", ""
+			}
+		}
+	}
+	return map[string]any{"rows": page.Rows, "before": page.NextBefore,
+		"more": page.More, "streamReset": page.StreamReset, "boundary": boundary}
 }
 
 func isSnajpagentRoomOperatorRoute(route sessionview.IRCObservation, endpoint string) bool {

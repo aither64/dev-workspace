@@ -3,6 +3,8 @@
 package web
 
 import (
+	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -36,4 +38,75 @@ func TestIRCRoomBrowserRouteUsesOnlyCurrentOperatorChannel(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIRCRoomBrowserPageSeparatesChatFromDelivery(t *testing.T) {
+	const stream = "0123456789abcdef0123456789abcdef"
+	const firstSend = "11111111111111111111111111111111"
+	const secondSend = "22222222222222222222222222222222"
+	const boundary = "retained-cut"
+	chat := func(seq, sequence uint64, nick, text string) sessionview.IRCRow {
+		return sessionview.IRCRow{Seq: seq, Kind: "message", Stream: stream, Sequence: sequence,
+			Direction: "incoming", State: "none", Nick: nick, Text: text}
+	}
+	send := func(seq uint64, id, state string) sessionview.IRCRow {
+		return sessionview.IRCRow{Seq: seq, Kind: "message", Direction: "outgoing", State: state,
+			SendID: id, Nick: "lead", Text: "Check the task"}
+	}
+	// The two lead sends each have local transitions around their stream echo.
+	// Their identical content still represents two distinct public messages.
+	rows := []sessionview.IRCRow{
+		send(11, firstSend, "pending"),
+		chat(12, 1, "lead", "Check the task"),
+		send(13, firstSend, "acknowledged"),
+		chat(14, 2, "implementer0", "Asked the peer"),
+		chat(15, 3, "implementer1", "Result is seven"),
+		chat(16, 4, "implementer0", "Confirmed"),
+		send(17, secondSend, "pending"),
+		chat(18, 5, "lead", "Check the task"),
+		send(19, secondSend, "acknowledged"),
+		chat(20, 6, "implementer0", "Done"),
+	}
+	want := slices.Clone(rows)
+	for _, i := range []int{0, 2, 6, 8} {
+		want[i].Kind, want[i].Nick, want[i].Text = "delivery", "", ""
+	}
+	check := func(t *testing.T, page sessionview.IRCPage, automatic bool, wantRows []sessionview.IRCRow) {
+		t.Helper()
+		expected := map[string]any{"rows": wantRows, "before": page.NextBefore,
+			"more": page.More, "streamReset": page.StreamReset, "boundary": boundary}
+		if got := snajpagentLiveIRCPage(page, boundary, automatic); !reflect.DeepEqual(got, expected) {
+			t.Fatalf("IRC page = %#v, want %#v", got, expected)
+		}
+	}
+	t.Run("hosted page", func(t *testing.T) {
+		check(t, sessionview.IRCPage{Rows: slices.Clone(rows)}, true, want)
+	})
+	t.Run("paired page", func(t *testing.T) {
+		check(t, sessionview.IRCPage{Rows: slices.Clone(rows)}, false, rows)
+	})
+	t.Run("split before echo", func(t *testing.T) {
+		check(t, sessionview.IRCPage{Rows: slices.Clone(rows[:1])}, true, want[:1])
+		check(t, sessionview.IRCPage{Rows: slices.Clone(rows[1:]), More: true, NextBefore: 12, StreamReset: true},
+			true, want[1:])
+	})
+	t.Run("explicit delivery states only", func(t *testing.T) {
+		written := send(21, firstSend, "written")
+		written.Kind = "notice"
+		failed := send(22, firstSend, "failed")
+		uncertain := send(23, secondSend, "uncertain")
+		noDeliveryState := send(24, firstSend, "none")
+		noSendID := send(25, "", "pending")
+		incoming := send(26, firstSend, "pending")
+		incoming.Direction = "incoming"
+		streamed := send(27, secondSend, "acknowledged")
+		streamed.Stream, streamed.Sequence = stream, 7
+		gap := sessionview.IRCRow{Seq: 28, Kind: "history_ready", Gap: true}
+		rows := []sessionview.IRCRow{written, failed, uncertain, noDeliveryState, noSendID, incoming, streamed, gap}
+		want := slices.Clone(rows)
+		for i := range want[:3] {
+			want[i].Kind, want[i].Nick, want[i].Text = "delivery", "", ""
+		}
+		check(t, sessionview.IRCPage{Rows: rows}, true, want)
+	})
 }

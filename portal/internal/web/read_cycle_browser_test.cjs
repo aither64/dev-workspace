@@ -1252,6 +1252,41 @@ test("automatic Team IRC reads the joined lead room once per open and holds ambi
   assert(h.form.hidden);
 });
 
+test("automatic Team IRC renders six canonical chat lines and four delivery states", async () => {
+  const h = teamIRCLane({automatic:true});
+  const room = {token:"room", room:"#team", identity:"operator", connected:true, canSend:true};
+  const stream = "0123456789abcdef0123456789abcdef";
+  const messages = [
+    ["lead", "Check the task"], ["implementer0", "Asked the peer"],
+    ["implementer1", "Result is seven"], ["implementer0", "Confirmed"],
+    ["lead", "Check the task"], ["implementer0", "Done"],
+  ];
+  const chat = messages.map(([nick, text], i) => ({
+    kind:"message", nick, text, stream, sequence:i + 1, direction:"incoming", state:"none",
+  }));
+  const delivery = (state, send_id) => ({kind:"delivery", state, send_id, direction:"outgoing"});
+  const rows = [
+    delivery("pending", "first"), chat[0], delivery("acknowledged", "first"),
+    ...chat.slice(1, 4), delivery("pending", "second"), chat[4],
+    delivery("acknowledged", "second"), chat[5],
+  ];
+
+  h.open();
+  h.calls[0].resolve({routes:[room], boundary:"cut"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.calls[1].body.action, "irc-read");
+  assert.equal(h.calls[1].body.address, "lead");
+  h.calls[1].resolve({rows, more:false, before:0, streamReset:false});
+  await new Promise(resolve => setImmediate(resolve));
+
+  const lines = messages.map(([nick, text]) => `${nick}: ${text}`);
+  assert.deepEqual(h.history.children.map(node => node.textContent), [
+    "pending", lines[0], "acknowledged", ...lines.slice(1, 4),
+    "pending", lines[4], "acknowledged", lines[5],
+  ]);
+  assert.equal(h.calls.length, 2);
+});
+
 async function selectLiveIRC(h, address = "implementer0") {
   h.selectSeat(address);
   const refresh = h.refresh();
