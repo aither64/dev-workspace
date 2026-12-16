@@ -393,6 +393,8 @@ func TestSnajpagentInventoryEmptyAndOrdinary(t *testing.T) {
 	assertInventory(t, scope, "unknown")
 	scope.RecoveryApp = "/nix/store/" + strings.Repeat("b", 32) + "-app"
 	assertInventory(t, scope, "recovery", "archive-drained")
+	scope.RequireForeignSoloArchive = true
+	assertInventory(t, scope, "unknown")
 }
 
 func TestSnajpagentInventoryArchivedApp(t *testing.T) {
@@ -428,6 +430,83 @@ func TestSnajpagentInventoryArchivedApp(t *testing.T) {
 				t.Fatalf("crossed app reader admitted = %t, want %t", got, tc.crossedOK)
 			}
 		})
+	}
+}
+
+func TestSnajpagentInventoryForeignStoppedSoloNew(t *testing.T) {
+	app := "/nix/store/" + strings.Repeat("a", 32) + "-original-app"
+	native := "/nix/store/" + strings.Repeat("b", 32) + "-original-native/bin/snajpagent"
+	for _, tc := range []struct {
+		name       string
+		alter      func(*snajpagentCreationReceipt, *SnajpagentArchiveRecord)
+		readError  bool
+		substitute bool
+		want       bool
+		reads      int
+	}{
+		{name: "cold coverage", want: true, reads: 1},
+		{name: "direct coverage", want: true, reads: 1, alter: func(_ *snajpagentCreationReceipt, r *SnajpagentArchiveRecord) {
+			r.Receipt.Proof.DirectCovered = true
+		}},
+		{name: "full team receipt without roster", alter: func(r *snajpagentCreationReceipt, _ *SnajpagentArchiveRecord) { r.Schema = 9 }},
+		{name: "retained cohort", alter: func(_ *snajpagentCreationReceipt, r *SnajpagentArchiveRecord) { r.Cohort = &SnajpagentArchiveCohort{} }},
+		{name: "replacement", alter: func(_ *snajpagentCreationReceipt, r *SnajpagentArchiveRecord) {
+			r.CompletedResume = &sessionlaunch.ManagedResumeRecord{}
+		}},
+		{name: "unfinished", alter: func(_ *snajpagentCreationReceipt, r *SnajpagentArchiveRecord) { r.Phase = "prepared" }},
+		{name: "wrong journal executable", alter: func(_ *snajpagentCreationReceipt, r *SnajpagentArchiveRecord) {
+			r.Sample.Journal.Executable = native
+		}},
+		{name: "unqualified app", readError: true, reads: 1},
+		{name: "substituted native", substitute: true, reads: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			receipt := snajpagentCreationReceipt{Schema: snajpagentNewReceiptSchema, Request: snajpagentNewRequest{Kind: "new"}}
+			record := SnajpagentArchiveRecord{Phase: "drained", Receipt: &sessionview.PrepareShutdownReceipt{Status: sessionview.Prepared}}
+			record.Sample.Journal.Executable = filepath.Join(app, "bin", "snajpagent")
+			if tc.alter != nil {
+				tc.alter(&receipt, &record)
+			}
+			reads := 0
+			readNative := func(got string) (string, error) {
+				reads++
+				if got != app {
+					t.Fatalf("read %q, want retained app %q", got, app)
+				}
+				if tc.readError {
+					return "", os.ErrNotExist
+				}
+				if tc.substitute {
+					return filepath.Join(app, "bin", "snajpagent"), nil
+				}
+				return native, nil
+			}
+			if got := readForeignStoppedSoloNew(app, native, receipt, record, readNative); got != tc.want || reads != tc.reads {
+				t.Fatalf("admitted %t with %d qualified reads, want %t with %d", got, reads, tc.want, tc.reads)
+			}
+		})
+	}
+}
+
+func TestSnajpagentArchiveForeignSoloDeleteOnly(t *testing.T) {
+	app := "/nix/store/" + strings.Repeat("a", 32) + "-original-app"
+	native := "/nix/store/" + strings.Repeat("b", 32) + "-original-native/bin/snajpagent"
+	receipt := snajpagentCreationReceipt{Schema: snajpagentNewReceiptSchema, Request: snajpagentNewRequest{Kind: "new"}}
+	record := SnajpagentArchiveRecord{Phase: "drained", Receipt: &sessionview.PrepareShutdownReceipt{Status: sessionview.Prepared}}
+	record.Receipt.Proof.DirectCovered = true
+	record.Sample.Journal.Executable = filepath.Join(app, "bin", "snajpagent")
+	options := SnajpagentArchivePreflightOptions{Operation: "delete", ArchivedFrom: strings.Repeat("a", 64), ExpectedRecord: &record,
+		ReadArchivedNative: func(string) (string, error) { return native, nil }}
+	if !readForeignSoloDelete(options, app, native, receipt) {
+		t.Fatal("foreign archived Delete held")
+	}
+	options.Operation = "revive"
+	if readForeignSoloDelete(options, app, native, receipt) {
+		t.Fatal("foreign archive granted Revive")
+	}
+	options.Operation, options.ArchivedFrom = "delete", ""
+	if readForeignSoloDelete(options, app, native, receipt) {
+		t.Fatal("foreign active Delete admitted")
 	}
 }
 

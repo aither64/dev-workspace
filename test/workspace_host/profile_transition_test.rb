@@ -355,7 +355,8 @@ class WorkspaceHostTest < Minitest::Test
         if recovery_reader
           raise 'recovery requires transition exclusion' unless mode == 'exclusive' && transition.flock(File::LOCK_EX | File::LOCK_NB)
           checks << recovery_reader
-          {registered.first.fetch('root') => dispositions.fetch(recovery_reader)}
+          disposition = dispositions.fetch(recovery_reader)
+          disposition == 'unknown' ? disposition : {registered.first.fetch('root') => disposition}
         else
           'retained'
         end
@@ -372,6 +373,25 @@ class WorkspaceHostTest < Minitest::Test
       assert_raises(DevWorkspaceHost::Error) { host.send(:rollback, []) }
       assert_equal(source, File.realpath(profile))
       refute(host.events.any? { |event| %i[configured sessions_quiesced profile_set].include?(event.first) })
+
+      # An ordinary forward comparison can select the retained app again
+      # when its strict reader still agrees with the now-selected reader.
+      File.unlink(profile)
+      File.symlink(target, profile)
+      host.executing_package = target
+      checks.clear
+      assert_equal([entries.first.fetch('root')], host.send(:require_no_retained_snajpagent!, entries, recovery_candidate: source))
+      assert_equal([target, source], checks)
+
+      # A rooted source whose strict reader refuses the new native cannot
+      # serve as the next app until both readers can verify the archive.
+      dispositions[source] = 'unknown'
+      checks.clear
+      assert_raises(DevWorkspaceHost::Error) do
+        host.send(:require_no_retained_snajpagent!, entries, recovery_candidate: source)
+      end
+      assert_equal([target, source], checks)
+      assert_equal(target, File.realpath(profile))
     end
   end
 

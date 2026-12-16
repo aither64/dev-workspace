@@ -143,14 +143,7 @@ func readSnajpagentForwardRecovery(ctx context.Context, options retainedInventor
 		return zero, errSnajpagentInventory
 	}
 	readPair := func(app string) (snajpagentPairedPackage, error) {
-		native, err := verifySnajpagentGatewayTurnsPackageWith(serveOptions{
-			packageRoot: app, workspace: scope.Workspace, workspaceName: scope.WorkspaceName,
-		}, authority, 0, verifySnajpagentNewPackageFiles, snajpagentReadNative)
-		if err != nil {
-			return snajpagentPairedPackage{}, err
-		}
-		managed, err := supervisor.ReadManagedSessionMarker(app)
-		return snajpagentPairedPackage{native: native, managedSessionV1: managed}, err
+		return readSnajpagentRecoveryPackage(app, authority)
 	}
 	selected, err := filepath.EvalSymlinks(options.profile)
 	if err != nil {
@@ -160,8 +153,10 @@ func readSnajpagentForwardRecovery(ctx context.Context, options retainedInventor
 	if err != nil {
 		return zero, err
 	}
+	selectedPair := pair
 	if selected != options.packageRoot {
-		if selectedPair, err := readPair(selected); err != nil || selectedPair != pair {
+		selectedPair, err = readPair(selected)
+		if err != nil || selectedPair.managedSessionV1 != pair.managedSessionV1 || retired && selectedPair != pair {
 			return zero, errSnajpagentInventory
 		}
 	}
@@ -171,6 +166,14 @@ func readSnajpagentForwardRecovery(ctx context.Context, options retainedInventor
 		scope.IncludeRetired = true
 	} else {
 		scope.RecoveryApp, scope.RecoveryNative = options.packageRoot, pair.native
+		scope.RequireForeignSoloArchive = selectedPair.native != pair.native
+		scope.ReadArchivedNative = func(app string) (string, error) {
+			archivedPair, err := readPair(app)
+			if err != nil || archivedPair.managedSessionV1 != pair.managedSessionV1 {
+				return "", errSnajpagentInventory
+			}
+			return archivedPair.native, nil
+		}
 	}
 	return portalweb.ReadSnajpagentInventory(ctx, scope, func(ctx context.Context) error {
 		current, err := loadInstalledSnajpagentNewAuthority()
@@ -181,12 +184,23 @@ func readSnajpagentForwardRecovery(ctx context.Context, options retainedInventor
 			return errSnajpagentInventory
 		}
 		if selected != options.packageRoot {
-			if installed, err := readPair(selected); err != nil || installed != pair {
+			if installed, err := readPair(selected); err != nil || installed != selectedPair {
 				return errSnajpagentInventory
 			}
 		}
 		return admit(ctx)
 	}), nil
+}
+
+func readSnajpagentRecoveryPackage(app string, authority snajpagentNewAuthority) (snajpagentPairedPackage, error) {
+	native, err := verifySnajpagentGatewayTurnsPackageWith(serveOptions{
+		packageRoot: app, workspace: authority.WorkspaceRoot, workspaceName: authority.WorkspaceName,
+	}, authority, 0, verifySnajpagentNewPackageFiles, snajpagentReadNative)
+	if err != nil {
+		return snajpagentPairedPackage{}, err
+	}
+	managed, err := supervisor.ReadManagedSessionMarker(app)
+	return snajpagentPairedPackage{native: native, managedSessionV1: managed}, err
 }
 
 func readRetainedSnajpagentInventory(ctx context.Context, scope portalweb.SnajpagentInventoryScope,
