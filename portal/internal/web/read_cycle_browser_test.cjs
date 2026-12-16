@@ -3,7 +3,7 @@ const {test} = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const {createRequest, createReadScope, createCodexLimitsReader, createThreadStatusBadge, resourceCountPresentation, teamWorkPresentation, createLifecycleTargetState, lifecyclePresentation} = require("./static/app.js");
+const {createRequest, createReadScope, createCodexLimitsReader, createThreadStatusBadge, resourceCountPresentation, teamWorkPresentation, createLifecycleTargetState, lifecyclePresentation, lifecycleOperationMatches, lifecycleRecoveryAction} = require("./static/app.js");
 const source = fs.readFileSync(__dirname + "/static/app.js", "utf8");
 const tick = () => new Promise(setImmediate);
 const deferred = () => {let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};};
@@ -145,20 +145,23 @@ function lifecycleDetails(pendingLifecycle = "") {
     lifecycle:"archived",location:"archive",threadId:"thread-1"};
   const operation={kind:"archive",state:"complete",phase:"complete",receiptId:"archive-receipt",
     options:{journalExpected:true,journalId:"a".repeat(64)},currentTarget:target};
-  const context={...h.context,createLifecycleTargetState,lifecyclePresentation,
+  const accepted={kind:"revive",state:"running",receiptId:"revive-receipt",redirect:"/example/",
+    options:{targetId:target.targetId,journalId:"b".repeat(64)}};
+  const context={...h.context,createLifecycleTargetState,lifecyclePresentation,lifecycleOperationMatches,lifecycleRecoveryAction,
+    setControlLabel:(node,label)=>{node.textContent=label;},
     body:{dataset:{pendingLifecycle,lifecycleTargetId:target.targetId,lifecycle:target.lifecycle,
       archived:"true",rootThreadId:target.threadId}},
     document:{...h.context.document,getElementById:id=>elements.get(id)||null,createElement:node},
     location:{reload(){navigations.push("reload");dialog.close();},assign:path=>navigations.push(path)},
-    client:{...h.context.client,operation:async()=>operation,revive:async(...args)=>{revivals.push(args);}},
+    client:{...h.context.client,operation:async()=>operation,revive:async(...args)=>{revivals.push(args);return accepted;}},
     setInterval:fn=>{context.clock=fn;return 1;},clearInterval(){context.clock=null;}};
   const section=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
   const script=section("  let lifecycleTargetId =","  let interactive =")+
     section("  const lifecycleStatus =","  const deleteDialog =")+
     section("  const countSnapshots =","  const suspendPageReads")+
-    section("  const reviveDialog =","  const reviveRetry =");
-  const api=vm.runInNewContext(script+"\n({open:openLifecycleConfirmation,refresh:refreshSessionDetails,show:showLifecycle,monitor:monitorLifecycle,pending:()=>pendingLifecycle,last:()=>lastLifecycleOperation})",context);
-  return {...h,api,context,dialog,form,submit,target,operation,navigations,revivals,
+    section("  const reviveDialog =","  reviveRetry?.addEventListener");
+  const api=vm.runInNewContext(script+"\n({retry:retryRevive,open:openLifecycleConfirmation,refresh:refreshSessionDetails,show:showLifecycle,monitor:monitorLifecycle,pending:()=>pendingLifecycle,last:()=>lastLifecycleOperation})",context);
+  return {...h,api,context,dialog,form,submit,target,operation,accepted,navigations,revivals,
     cancel:elements.get("archive-preparation-cancel"),detail:elements.get("lifecycle-operation-detail"),
     title:elements.get("lifecycle-operation-title")};
 }
@@ -232,6 +235,36 @@ test("completed archive history cannot reload away a fresh revival confirmation"
   await h.form.listeners.submit({preventDefault(){},submitter:h.submit});
   assert.deepEqual(h.revivals,[[false,h.target.targetId,""]]);
 });
+
+for (const path of ["confirm","retry","lost response"]) {
+  test(`revive via ${path} stays in the session through completion`,async(t)=>{
+    const h=lifecycleDetails();t.after(()=>h.context.pageReads.pause());
+    const complete={...h.accepted,state:"complete"};
+    if(path==="retry"){
+      h.api.show({...h.accepted,state:"failed",options:{...h.accepted.options,journalExpected:true}});
+      const calls=[];
+      h.context.client.retryOperation=async(...args)=>{calls.push(args);return h.accepted;};
+      await h.api.retry();
+      assert.deepEqual(calls,[[h.accepted.receiptId,h.accepted.options.journalId]]);
+    }else{
+      await h.api.open("revive");
+      if(path==="lost response"){
+        h.context.client.revive=async()=>{throw Error("reply lost");};
+        h.context.client.operation=async()=>complete;
+      }
+      await h.form.listeners.submit({preventDefault(){},submitter:h.submit});
+      assert.equal(h.dialog.open,false);
+    }
+    if(path!=="lost response"){
+      assert.deepEqual(h.navigations,[]);
+      assert.equal(h.api.last().receiptId,h.accepted.receiptId);
+      h.context.client.operation=async()=>complete;
+      await [...h.timers.values()].find(timer=>timer.delay===1200).fn();
+      assert.equal(h.context.clock,null);
+    }
+    assert.deepEqual(h.navigations,["reload"]);
+  });
+}
 
 test("a genuinely pending archive still reloads after its details confirm completion",async(t)=>{
   const h=lifecycleDetails("archive");t.after(()=>h.context.pageReads.pause());
@@ -935,4 +968,48 @@ test("all representative team states agree with matching transcript/activity evi
    else {const conflict=projectActivityDisplay({...input,transcript:{...transcript,status:"idle"}});assert.equal(conflict.available,false,state);}
   }
  }
+});
+
+for(const journalExpected of [undefined,false,true]){
+  for(const first of ["running","complete"]){
+    test(`lost revive retry response recovers ${first} with journalExpected=${journalExpected}`,async(t)=>{
+      const h=lifecycleDetails();t.after(()=>h.context.pageReads.pause());
+      const {receiptId,options}=h.accepted;
+      const before={...options};
+      if(journalExpected!==undefined)before.journalExpected=journalExpected;
+      h.api.show({...h.accepted,state:"failed",options:before});
+      const sent=[],states=[first,"complete"];
+      h.context.client.retryOperation=async(...args)=>{
+        sent.push(args);
+        if(first==="running")throw Error("transport failure");
+        return createRequest(async()=>new Response("{",{status:202}))("/retry");
+      };
+      let reads=0;
+      h.context.client.operation=async()=>({...h.accepted,state:states[reads++]});
+      await h.api.retry();
+      assert.equal(reads,1);
+      if(first==="running"){
+        assert.deepEqual(h.navigations,[]);
+        await [...h.timers.values()].find(timer=>timer.delay===1200).fn();
+      }
+      assert.equal(reads,first==="running"?2:1);
+      assert.deepEqual(sent,[[receiptId,options.journalId]]);
+      assert.deepEqual(h.navigations,["reload"]);
+    });
+  }
+}
+
+test("a lost pre-journal revive retry never adopts unrelated or unchanged operations",async(t)=>{
+  for (const change of [{kind:"archive"},{options:{journalId:"other"}},{receiptId:""},{receiptId:"other"},{state:"failed"},{state:"paused"}]){
+    const h=lifecycleDetails();t.after(()=>h.context.pageReads.pause());
+    h.api.show({...h.accepted,state:"failed"});
+    let reads=0;
+    h.context.client.retryOperation=async()=>{throw Error("reply lost");};
+    h.context.client.operation=async()=>{reads++;return {...h.accepted,...change};};
+    await h.api.retry();
+    assert.equal(reads,1);
+    assert.deepEqual(h.navigations,[]);
+    assert.equal(h.api.last().state,"failed");
+    assert.equal([...h.timers.values()].some(timer=>timer.delay===1200),false);
+  }
 });

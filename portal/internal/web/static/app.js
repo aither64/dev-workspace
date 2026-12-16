@@ -1206,6 +1206,7 @@
     let unchanged = false;
     if (expected.journalId) {
       if (operation.options?.journalId !== expected.journalId) return "none";
+      if (expected.requireSameReceipt && operation.receiptId !== expected.receiptId) return "none";
       if (expected.receiptId && operation.receiptId === expected.receiptId &&
           (operation.state === "failed" || operation.state === "paused")) unchanged = true;
     } else {
@@ -4578,6 +4579,14 @@
     }
     return confirmation;
   };
+  const finishLifecycle = (operation) => {
+    if (operation.kind === "revive") {
+      location.reload();
+      return;
+    }
+    if (operation.kind === "delete") clearBrowserThreadStorage(operation.options?.deletedThreadId);
+    location.assign(operation.redirect || "/");
+  };
   const adoptLifecycleAfterRequestFailure = async (kind, expected, error, resetControls) => {
     if (await recoverChangedLifecycleTarget(kind, error, resetControls)) return;
     error = error?.message || error;
@@ -4590,8 +4599,7 @@
           resetControls();
           return;
         case "complete":
-          if (kind === "delete") clearBrowserThreadStorage(operation.options?.deletedThreadId);
-          location.assign(operation.redirect || "/");
+          finishLifecycle(operation);
           return;
         case "monitor":
           monitorLifecycle(kind, operation, resetControls);
@@ -4640,10 +4648,7 @@
         }
         if (operation.state === "complete") {
           stopLifecycleTimers();
-          if (operation.kind === "delete") {
-            clearBrowserThreadStorage(operation.options?.deletedThreadId);
-          }
-          location.assign(operation.redirect || "/");
+          finishLifecycle(operation);
           return;
         }
         if (operation.state === "failed") {
@@ -5405,9 +5410,9 @@
     button.textContent = "Reviving…";
     try {
       const confirmation = confirmationForLifecycle("revive");
-      await client.revive(confirmation.lifecycle === "abandoned", confirmation.targetId, freshLifecycleConfirmation?.receiptId);
+      const started = await client.revive(confirmation.lifecycle === "abandoned", confirmation.targetId, freshLifecycleConfirmation?.receiptId);
       reviveDialog.close();
-      location.assign("/");
+      monitorLifecycle("revive", started, resetControls);
     } catch (error) {
       reviveDialog.close();
       await adoptLifecycleAfterRequestFailure("revive", {
@@ -5430,16 +5435,18 @@
     let operation = null;
     try {
       operation = await operationForRetry("revive");
-      await client.retryOperation(
+      const started = await client.retryOperation(
         operation.receiptId || "",
         operation.options?.journalId || "",
       );
-      location.assign("/");
+      monitorLifecycle("revive", started, resetControl);
     } catch (error) {
-      if (operation?.options?.journalExpected) {
+      // Retry can be accepted before the recovery journal exists.
+      if (operation?.receiptId && operation.options?.journalId) {
         await adoptLifecycleAfterRequestFailure("revive", {
           journalId: operation.options.journalId,
           receiptId: operation.receiptId,
+          requireSameReceipt: !operation.options.journalExpected,
         }, error, resetControl);
       } else {
         if (!(await recoverChangedLifecycleTarget("revive", error, resetControl))) failLifecycle("revive", error.message, resetControl);
