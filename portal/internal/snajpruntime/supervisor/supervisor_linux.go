@@ -284,24 +284,50 @@ func serve(ctx context.Context, dir *os.File, observation Observation, worker *w
 }
 
 func servePeer(ctx context.Context, conn *net.UnixConn, data []byte, worker *workerServer) {
+	started := time.Now()
 	defer conn.Close()
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopClose()
-	if !sameUID(conn) || conn.SetDeadline(time.Now().Add(observeTimeout)) != nil {
+	if !sameUID(conn) || conn.SetDeadline(started.Add(observeTimeout)) != nil {
 		return
 	}
 	var first [WorkerWireLimit]byte
 	n, fds, err := contactAncillary(conn, first[:])
-	if err != nil {
-		return
+	late := err != nil
+	if late {
+		// Final installed admission runs on this connection before Start sends
+		// any bytes. A retained maintenance owner can take longer than a frame.
+		if n > 0 || len(fds) != 0 || !errors.Is(err, os.ErrDeadlineExceeded) ||
+			ctx.Err() != nil || !worker.awaitingInitialLead() {
+			return
+		}
+		limit := started.Add(WorkerWireLaunchWait)
+		if conn.SetReadDeadline(limit) != nil {
+			return
+		}
+		n, fds, err = contactAncillary(conn, first[:])
+		if err != nil {
+			return
+		}
 	}
 	defer closeContactFDs(fds)
-	reader := bufio.NewReaderSize(io.MultiReader(bytes.NewReader(first[:n]), conn), WorkerWireLimit)
+	var rest io.Reader = conn
+	if late {
+		deadline := time.Now().Add(observeTimeout)
+		if limit := started.Add(WorkerWireLaunchWait); limit.Before(deadline) {
+			deadline = limit
+		}
+		if n == 0 || len(fds) != 0 || conn.SetReadDeadline(deadline) != nil {
+			return
+		}
+		rest = leadStartFrameReader{conn}
+	}
+	reader := bufio.NewReaderSize(io.MultiReader(bytes.NewReader(first[:n]), rest), WorkerWireLimit)
 	input, err := reader.ReadSlice('\n')
 	if err != nil {
 		return
 	}
-	if string(input) == observeRequest && len(fds) == 0 {
+	if !late && string(input) == observeRequest && len(fds) == 0 {
 		_, _ = conn.Write(data)
 		return
 	}
@@ -315,8 +341,14 @@ func servePeer(ctx context.Context, conn *net.UnixConn, data []byte, worker *wor
 	var reply any
 	var request WorkerWireRequest
 	if len(fds) == 0 && decodeWorkerJSON(input, WorkerWireLimit, &request) == nil && request.valid() {
+		if late && !worker.admitsLateLeadStart(ctx, request) {
+			return
+		}
 		reply = worker.handle(ctx, request)
 	} else {
+		if late {
+			return
+		}
 		var contact ContactRequest
 		if decodeWorkerJSON(input, WorkerWireLimit, &contact) == nil && contact.valid() {
 			reply = worker.handleContact(ctx, contact, fds)
@@ -332,6 +364,40 @@ func servePeer(ctx context.Context, conn *net.UnixConn, data []byte, worker *wor
 	if err == nil && conn.SetWriteDeadline(time.Now().Add(observeTimeout)) == nil {
 		_, _ = conn.Write(output)
 	}
+}
+
+func (s *workerServer) awaitingInitialLead() bool {
+	return s != nil && s.scope.managedNew && s.scope.Host.Descriptor.BindingRevision == 1 &&
+		s.scope.Host.Descriptor.ReplacesRequestID == "" && s.managedReady.Load() == nil
+}
+
+func (s *workerServer) admitsLateLeadStart(ctx context.Context, wire WorkerWireRequest) bool {
+	if !s.awaitingInitialLead() || wire.Version != WorkerWireVersion || wire.Operation != WorkerWireStart ||
+		wire.Host != s.scope.Host.WorkerHost() || ctx.Err() != nil {
+		return false
+	}
+	request, err := readStagedWorker(s.scope, wire)
+	return err == nil && request.Action == WorkerStart && request.ManagedNewV1 != "" &&
+		request.Fork.IsZero() && ctx.Err() == nil
+}
+
+// The extended connection admits only a rights-free Start, including any
+// fragments received after its first bytes.
+type leadStartFrameReader struct{ conn *net.UnixConn }
+
+func (r leadStartFrameReader) Read(data []byte) (int, error) {
+	n, fds, err := contactAncillary(r.conn, data)
+	closeContactFDs(fds)
+	if err != nil {
+		return 0, err
+	}
+	if len(fds) != 0 {
+		return 0, ErrIdentity
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
 }
 
 func sameUID(conn *net.UnixConn) bool {

@@ -21,6 +21,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"golang.org/x/sys/unix"
 )
 
 func serveWorkerFixture(t *testing.T, worker *workerServer) string {
@@ -76,6 +77,139 @@ func exchangeWorkerFixture(t *testing.T, address string, input []byte, drop bool
 		t.Fatal(err)
 	}
 	return body
+}
+
+func TestWorkerWireLateInitialLeadStart(t *testing.T) {
+	for _, name := range []string{
+		"start", "lost reply", "denied", "inspect", "stale host", "stale stage",
+		"early partial", "late partial", "late rights", "extra frame",
+		"replacement", "later binding", "already ready", "unmanaged",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			scope, request, member := workerFixture(t)
+			if scope.Host.ControlGroup == "/" || !validPath(scope.Host.ControlGroup) {
+				t.Skip("requires a non-root cgroup v2")
+			}
+			scope.Host.Descriptor.BindingRevision = 1
+			switch name {
+			case "replacement":
+				scope.Host.Descriptor.ReplacesRequestID = laterID
+			case "later binding":
+				scope.Host.Descriptor.BindingRevision = 2
+			}
+			scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+			scope.managedNew = name != "unmanaged"
+			request.ManagedNewV1 = strings.Repeat("a", 64)
+			if err := os.Mkdir(filepath.Join(member, "requests"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			ref, err := StageWorker(scope.InstanceDirectory, scope.Host, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var starts atomic.Int32
+			owner := workerIdentity(scope)
+			server := &workerServer{scope: scope, launch: func(ctx context.Context, runtime WorkerScope, staged WorkerRequest) (WorkerReceipt, error) {
+				return launchWorker(ctx, runtime, staged, func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+					starts.Add(1)
+					if staged != request || native.ManagedNewV1 != request.ManagedNewV1 {
+						return ownerlaunch.Owner{}, ErrIdentity
+					}
+					return owner, nil
+				}, prohibitVerify(t))
+			}}
+			if name == "already ready" {
+				server.managedReady.Store(&workerOutcomeWitness{})
+			}
+			address := serveWorkerFixture(t, server)
+			wire := WorkerWireRequest{Version: WorkerWireVersion, Operation: WorkerWireStart, Host: scope.Host.WorkerHost(), Worker: ref}
+			switch name {
+			case "inspect":
+				wire.Operation = WorkerWireInspect
+			case "stale host":
+				wire.Host.InvocationID = strings.Repeat("e", 32)
+			case "stale stage":
+				wire.Worker.Digest = strings.Repeat("e", 64)
+			}
+			frame, err := wire.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: address, Net: "unix"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			wait := observeTimeout + 250*time.Millisecond
+			if name != "early partial" {
+				time.Sleep(wait)
+			}
+			switch name {
+			case "denied":
+				// The admission returned without sending any worker bytes.
+			case "early partial", "late partial", "late rights":
+				if _, err = conn.Write(frame[:1]); err == nil {
+					if name == "late rights" {
+						file, openErr := os.Open(filepath.Join(member, "config.ini"))
+						if openErr != nil {
+							t.Fatal(openErr)
+						}
+						defer file.Close()
+						_, _, err = conn.WriteMsgUnix(frame[1:], unix.UnixRights(int(file.Fd())), nil)
+					} else {
+						time.Sleep(wait)
+						_, err = conn.Write(frame[1:])
+					}
+				}
+			default:
+				if name == "extra frame" {
+					frame = append(frame, frame...)
+				}
+				_, err = conn.Write(frame)
+			}
+			wantStart := name == "start" || name == "lost reply"
+			if err != nil && (wantStart || !errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET)) {
+				t.Fatalf("write initial lead frame: %v", err)
+			}
+			_ = conn.CloseWrite()
+			if name == "lost reply" {
+				_ = conn.Close()
+			} else {
+				body, err := io.ReadAll(conn)
+				if err != nil && !errors.Is(err, syscall.ECONNRESET) {
+					t.Fatal(err)
+				}
+				if !wantStart {
+					if len(body) != 0 || starts.Load() != 0 || server.mutation.Load() != 0 {
+						t.Fatalf("unadmitted frame dispatched: reply bytes=%d starts=%d", len(body), starts.Load())
+					}
+					return
+				}
+				reply, err := DecodeWorkerReply(body, wire)
+				if err != nil || reply.Outcome != WorkerFound || reply.Receipt == nil || reply.Receipt.Owner != owner {
+					t.Fatalf("late Start reply = %+v, %v", reply, err)
+				}
+			}
+			inspect := wire
+			inspect.Operation = WorkerWireInspect
+			inspectBody, err := inspect.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool {
+				body := exchangeWorkerFixture(t, address, inspectBody, false)
+				reply, err := DecodeWorkerReply(body, inspect)
+				return err == nil && reply.Outcome == WorkerFound && reply.Receipt != nil && reply.Receipt.Owner == owner
+			})
+			if starts.Load() != 1 {
+				t.Fatalf("late Start has %d native effects", starts.Load())
+			}
+		})
+	}
 }
 
 func TestWorkerWireStagesExactLeadAndInspectsLostReply(t *testing.T) {

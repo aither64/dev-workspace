@@ -31,7 +31,8 @@ installed application capability and host integration.
 
 Startup publishes the control listener and waits for admitted operations. A
 passive bootstrap accepts only `observe`. Work per request is constant with
-respect to retained members and history. Each peer has a one-second deadline.
+respect to retained members and history. The initial peer deadline is one
+second.
 On orderly shutdown the supervisor closes its listener and removes its own
 socket. An existing socket causes startup to fail, including a stale socket
 after hard termination. The host/controller must establish predecessor drain
@@ -105,6 +106,16 @@ private staged file. The wire takes no paths, credentials or command arguments.
 The supervisor binds its reply to the entire request, returns an outcome and
 an optional exact receipt, then closes the connection. The observe frame and
 reply remain unchanged.
+
+Final installed Start admission can wait for a retained maintenance owner
+while the socket is open. An original managed New supervisor at binding
+revision 1 may wait past the initial second if it has received zero bytes and
+no ancillary descriptors and has no Ready witness. The same connection has
+up to 18 seconds from the start of handling to receive the exact staged lead
+Start. Once its first bytes arrive it has at most one second within that same
+budget to finish the frame and close its write half. Other late frames are
+discarded before dispatch. Admission and lost outcomes keep the existing
+Inspect-only recovery rules.
 
 A successful mutation returns `found` with a `ready` receipt. An inspect
 can return `found` for any exact retained receipt state. For managed New
