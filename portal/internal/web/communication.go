@@ -233,7 +233,12 @@ func (s *Server) communicationAPI(w http.ResponseWriter, r *http.Request, summar
 	}
 	// RunEndpoint has durably saved the request and released its pair locks.
 	if request.Action == "send" || request.Action == "reply" {
-		s.wakeCommunication()
+		for _, message := range view.Messages {
+			if message.ID == request.MessageID && message.From.Snajpagent == nil && message.To.Snajpagent == nil {
+				s.wakeCommunication()
+				break
+			}
+		}
 	}
 	if request.Action == "list" {
 		view.Messages = nil

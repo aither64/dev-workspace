@@ -87,12 +87,24 @@ func communicationCommand(args []string) error {
 		return communication.EndpointFor(*workspace, *state, slug, false)
 	}
 	if caller.Snajpagent != nil && (request.Action == "list" || request.Action == "history") {
-		return forwardCommunication(ctx, *workspace, *state, *authority, *portalSocket, *portalOrigin, caller, request, admission, os.Stdout, *expected)
+		if admission == nil {
+			return errors.New("communication parent invocation is required")
+		}
+		if err := admission.recheck(); err != nil {
+			return err
+		}
 	}
 	if request.Action != "list" && request.Action != "history" {
 		peer, err := service.ResolveEndpoint(request.Peer)
 		if err != nil {
 			return err
+		}
+		if communication.IsSnajpagentLegacySend(caller, peer, request) {
+			view, err := service.ReadSnajpagentLegacySend(ctx, caller, peer, request)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(view)
 		}
 		forward := caller.Codex == nil || peer.Codex == nil
 		if request.MessageID != "" || request.ReplyTo != "" {

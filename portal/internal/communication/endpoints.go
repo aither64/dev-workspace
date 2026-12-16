@@ -303,6 +303,9 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 	if err != nil {
 		return EndpointView{}, err
 	}
+	if IsSnajpagentLegacySend(caller, peer, req) {
+		return s.ReadSnajpagentLegacySend(ctx, caller, peer, req)
+	}
 	for _, endpoint := range []EndpointRecord{caller, peer} {
 		if err := s.authorizeEndpoint(ctx, endpoint, req.Action != "revoke"); err != nil {
 			return EndpointView{}, err
@@ -455,6 +458,29 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 			old, _ = json.Marshal(p)
 			return nil
 		}
+		if m.From.Snajpagent != nil || m.To.Snajpagent != nil {
+			switch {
+			case m.SnajpagentDelivery != nil:
+				return errSnajpagentCommunicationDispatch
+			case m.PiDelivery != nil:
+				return errPiLookupRequired
+			case m.To.Codex != nil && m.Options != nil:
+				if s.Transport == nil {
+					return piruntime.ErrUnavailable
+				}
+				receipt, found, err := s.Transport.Reconcile(ctx, m.legacy())
+				if err != nil || !found {
+					return err
+				}
+				old, _ = json.Marshal(p)
+				legacy := m.legacy()
+				confirmDelivery(&legacy, receipt)
+				m.Status, m.Detail, m.Receipt = legacy.Status, legacy.Detail, legacy.Receipt
+				return save()
+			default:
+				return nil
+			}
+		}
 		if m.To.Pi != nil && m.PiDelivery != nil {
 			return errPiLookupRequired
 		}
@@ -487,9 +513,6 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 					return save()
 				}
 			}
-		}
-		if m.To.Snajpagent != nil {
-			return errSnajpagentCommunicationDispatch
 		}
 		if !allowed {
 			m.Status = "canceled"

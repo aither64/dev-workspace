@@ -107,11 +107,14 @@ func verifySnajpagentCommunicationEndpoint(ctx context.Context, endpoint communi
 	return op.Check(ctx)
 }
 
-func (c snajpagentCommunication) Deliver(ctx context.Context, grant communication.PiGrantRecord,
-	message communication.PiMessageRecord, recoverOnly bool, persist func(communication.SnajpagentDelivery) error, issue func(func() error) error,
+func (c snajpagentCommunication) Lookup(ctx context.Context, grant communication.PiGrantRecord,
+	message communication.PiMessageRecord,
 ) (outcome string, resultErr error) {
 	s := c.server
-	op, err := c.open(ctx, message.To, !recoverOnly)
+	if message.SnajpagentDelivery == nil {
+		return "", inputdelivery.ErrConflict
+	}
+	op, err := c.open(ctx, message.To, false)
 	if err != nil {
 		return "", err
 	}
@@ -136,10 +139,10 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 	digest := inputdelivery.ManagedTextSHA256(message.Envelope)
 	selection := communication.SnajpagentDeliverySelection(grant, message)
 	row, err := store.Load(ctx, key)
-	if err != nil && !errors.Is(err, inputdelivery.ErrNotFound) {
+	if err != nil {
 		return "", err
 	}
-	if recoverOnly && err == nil && row.Claim != nil && row.Claim.InstanceID != lead.Owner.InstanceID {
+	if row.Claim != nil && row.Claim.InstanceID != lead.Owner.InstanceID {
 		continuity, err := loadSnajpagentLeadWriterContinuity(ctx, op.config.Scope, lead, nil)
 		if err != nil {
 			return "unknown", err
@@ -164,7 +167,6 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 		}
 		return string(row.InputProof.State), op.Check(ctx)
 	}
-	found := err == nil
 	runtime, err := hostcontroller.New(op.config.HostStateRoot, s.config.SnajpagentNew.HostHelper)
 	if err != nil {
 		return "", err
@@ -195,76 +197,10 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 		}
 		return err
 	}
-	var selected sessionview.Controller
 	mode := "steer"
-	var directRevision string
-	if !recoverOnly {
-		if message.SnajpagentDelivery != nil || persist == nil || issue == nil {
-			return "", teamruntime.ErrSnajpagentTeamConflict
-		}
-		if found {
-			// A crash before publishing the Communication reference may
-			// reuse only the exact existing unissued destination reservation.
-			if row.InputIssued {
-				return "unknown", teamruntime.ErrSnajpagentTeamHeld
-			}
-		} else {
-			state, err := client.NextState(ctx)
-			if err != nil {
-				return "", err
-			}
-			var frontier sessionview.DirectWatermark
-			if !state.Active {
-				pin, err := openSnajpagentDirectPin(ctx, dotdir, executable, lead.Owner, group)
-				if err != nil {
-					return "", err
-				}
-				defer pin.close()
-				state = pin.initial
-				frontier = sessionview.DirectWatermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
-				if !snajpagentDirectIdle(state, frontier, client.Identity()) {
-					return "", teamruntime.ErrSnajpagentTeamHeld
-				}
-				mode, directRevision = "direct", state.ProtectedDirectRevision
-			}
-			if !state.Active && mode != "direct" || state.Active && !snajpagentNativeID.MatchString(state.ActiveTurnID) {
-				return "", teamruntime.ErrSnajpagentTeamHeld
-			}
-			if mode == "direct" && (!client.Supports(sessionview.DirectSubmitCapability) ||
-				state.ManagedNewSelectV1 && directRevision == "") || mode == "steer" && !client.Supports(string(sessionview.TurnSteer)) {
-				return "", teamruntime.ErrSnajpagentTeamHeld
-			}
-			selected, err = client.AcquireController(ctx)
-			if err != nil {
-				return "", err
-			}
-			id := inputdelivery.Digest([]string{"snajpagent-communication", selection, message.ID})[:32]
-			if id == lead.Input.RequestID {
-				return "", inputdelivery.ErrConflict
-			}
-			if err := s.requireSnajpagentWriterClaimMisses(ctx, snajpagentDeliveryStore{managed: store,
-				scope: inputdelivery.ManagedProvisionScope{WorkspaceName: op.config.Scope.WorkspaceName,
-					Workspace: ref.Session.Workspace, StoreVersion: s.config.SnajpagentNew.deliveryStoreVersion()}}, ref, lead.Owner, id); err != nil {
-				return "", err
-			}
-			row = inputdelivery.ManagedAttempt{Schema: 1, Key: key, Claim: &inputdelivery.ManagedClaim{
-				SessionID: lead.Owner.SessionID, InstanceID: lead.Owner.InstanceID, RequestID: id},
-				Intent: inputdelivery.ManagedIntent{Caller: message.From.Slug(), Target: ref.NativeID,
-					Incarnation: ref.Incarnation, BindingRevision: lead.Binding.Revision, Selection: selection, Operation: message.ID,
-					Mode: inputdelivery.ManagedCommunication, Wire: message.Envelope, TurnID: state.ActiveTurnID,
-					Frontier: inputdelivery.ManagedFrontier(frontier), TextSHA256: digest}}
-			if mode == "direct" {
-				row.Intent.ControllerGeneration = selected.Generation
-			}
-			row.Intent.Detail = snajpagentCommunicationDetail(lead.Owner, directRevision)
-			if err := save(nil, row); err != nil {
-				return "", err
-			}
-		}
-	}
 	if row.Claim == nil || row.Retired || row.Claim.InstanceID != lead.Owner.InstanceID || row.Claim.SessionID != lead.Owner.SessionID ||
 		row.Intent.Incarnation != ref.Incarnation || row.Intent.BindingRevision < op.Original.Revision ||
-		row.Intent.BindingRevision > lead.Binding.Revision || !recoverOnly && row.Intent.BindingRevision != lead.Binding.Revision ||
+		row.Intent.BindingRevision > lead.Binding.Revision ||
 		row.Intent.Wire != message.Envelope || row.Intent.TextSHA256 != digest || row.Intent.Selection != selection {
 		return "unknown", teamruntime.ErrSnajpagentTeamHeld
 	}
@@ -280,22 +216,13 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 	}
 	reference := communication.SnajpagentDelivery{Instance: row.Claim.InstanceID, RequestID: row.Claim.RequestID,
 		Mode: mode, WireSHA256: digest, Outcome: "unknown"}
-	if recoverOnly {
-		saved := message.SnajpagentDelivery
-		if saved == nil || saved.Instance != reference.Instance || saved.RequestID != reference.RequestID ||
-			saved.Mode != reference.Mode || saved.WireSHA256 != reference.WireSHA256 || !row.InputIssued {
-			return "unknown", teamruntime.ErrSnajpagentTeamHeld
-		}
-		if row.InputProof.State == inputdelivery.ManagedProofAccepted || row.InputProof.State == inputdelivery.ManagedProofRefused {
-			return string(row.InputProof.State), check(ctx)
-		}
-	} else if err := persist(reference); err != nil {
-		return "unknown", err
-	}
-	// A cold reservation no longer owns its original controller. Saving its
-	// reference permits inspection and never reacquires control to issue it.
-	if !recoverOnly && selected.Generation == 0 {
+	saved := message.SnajpagentDelivery
+	if saved.Instance != reference.Instance || saved.RequestID != reference.RequestID ||
+		saved.Mode != reference.Mode || saved.WireSHA256 != reference.WireSHA256 || !row.InputIssued {
 		return "unknown", teamruntime.ErrSnajpagentTeamHeld
+	}
+	if row.InputProof.State == inputdelivery.ManagedProofAccepted || row.InputProof.State == inputdelivery.ManagedProofRefused {
+		return string(row.InputProof.State), check(ctx)
 	}
 	observe := func() (inputdelivery.ManagedInputProof, error) {
 		input := inputdelivery.ManagedInputProof{RequestID: reference.RequestID, TurnID: row.Intent.TurnID, Detail: json.RawMessage(`{"schema":1}`)}
@@ -310,25 +237,14 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 			if err != nil {
 				return inputdelivery.ManagedInputProof{}, err
 			}
-			var receipt sessionview.DirectReceipt
-			if recoverOnly {
-				receipt, err = client.LookupDirectReceipt(ctx, target)
-			} else {
-				receipt, err = client.SubmitDirect(ctx, selected, target, row.Intent.Wire)
-			}
+			receipt, err := client.LookupDirectReceipt(ctx, target)
 			if err != nil || !receipt.ScopedFor(target) {
 				return inputdelivery.ManagedInputProof{}, err
 			}
 			status, input.Event, input.Sequence = receipt.Status, receipt.Event, receipt.Sequence
 		} else {
 			target := sessionview.TurnRequest{Owner: client.Identity(), RequestID: reference.RequestID, TurnID: row.Intent.TurnID}
-			var receipt sessionview.TurnReceipt
-			var err error
-			if recoverOnly {
-				receipt, err = client.LookupTurnReceipt(ctx, target, sessionview.TurnSteer)
-			} else {
-				receipt, err = client.Steer(ctx, selected, target, row.Intent.Wire)
-			}
+			receipt, err := client.LookupTurnReceipt(ctx, target, sessionview.TurnSteer)
 			if err != nil || receipt.Request != target || receipt.Operation != sessionview.TurnSteer {
 				return inputdelivery.ManagedInputProof{}, err
 			}
@@ -346,25 +262,7 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 		}
 		return input, nil
 	}
-	var proof inputdelivery.ManagedInputProof
-	if recoverOnly {
-		proof, err = observe()
-	} else {
-		err = issue(func() error {
-			next := row
-			next.InputIssued = true
-			if err := save(&row, next); err != nil {
-				return err
-			}
-			row = next
-			if err := check(ctx); err != nil {
-				return err
-			}
-			var err error
-			proof, err = observe()
-			return err
-		})
-	}
+	proof, err := observe()
 	if err != nil || proof.State == "" {
 		return "unknown", err
 	}
