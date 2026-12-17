@@ -336,6 +336,9 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 			}
 			return record, nil, nil
 		}
+		if options.retryID != "" && s.managedNewRoomClosing(record) {
+			return record, nil, sessionlaunch.ErrConflict
+		}
 		if options.retryID == "" || !runtime.nativeTeamNew || !s.snajpagentNewTeamAvailableFor(ctx, receipt.Snajpagent.NativeTeamFallback) {
 			return record, nil, sessionlaunch.ErrHeld
 		}
@@ -465,6 +468,18 @@ func (s *Server) confirmManagedNewPublication(ctx context.Context, record sessio
 		}
 		return s.syncPreparationDirectory(s.creationDirectory())
 	})
+}
+
+// Only an exact retained closing room can veto the existing Retry path.
+func (s *Server) managedNewRoomClosing(record sessionPreparation) bool {
+	store, err := teamruntime.NewStore(s.config.UserStateRoot, record.Workspace)
+	if err != nil {
+		return false
+	}
+	roster, err := store.LoadSnajpagent(record.Slug)
+	return err == nil && roster.RootCreationID == record.ReceiptID &&
+		roster.SessionIncarnation == record.Managed.Identity.SessionIncarnation &&
+		roster.RoomIRC != nil && roster.RoomIRC.State == "closing"
 }
 
 // A committed original input permits only completion of its existing

@@ -413,7 +413,8 @@ func (s *Server) managedPreparationStatus(ctx context.Context, transition *os.Fi
 	}
 	if status.State == "paused" {
 		if status.Detail == "room-startup" {
-			canRetry = runtime.nativeTeamNew && s.snajpagentNewTeamAvailableFor(ctx, record.Managed.Identity.NativeTeamFallback)
+			canRetry = runtime.nativeTeamNew && !s.managedNewRoomClosing(record) &&
+				s.snajpagentNewTeamAvailableFor(ctx, record.Managed.Identity.NativeTeamFallback)
 			return status, nil
 		}
 		runtime.AppStorePath, runtime.HostStateRoot = s.managedNewRuntimeScope(runtime)

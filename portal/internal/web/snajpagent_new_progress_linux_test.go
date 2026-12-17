@@ -17,11 +17,14 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 )
@@ -335,6 +338,173 @@ func TestManagedNewStatusUsesTeamBudgetOnlyAfterTrackedFullHandoff(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestManagedFullRoomRetryVeto(t *testing.T) {
+	s, input, runtime := managedNewFixture(t)
+	ctx := t.Context()
+	preset := managedFullTeamFixture(2)
+	team, err := freezeSnajpagentNewTeam(preset, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Team, input.Catalog = preparationValue{true, preset.ID}, preparationValue{true, preset.CatalogDigest}
+	input.Model, input.Effort = preparationValue{true, preset.LeadModel}, preparationValue{true, preset.LeadEffort}
+	services, provider, _ := installedWorkerFixture(t, s, snajpagentNewRequest{
+		HostProvider: input.Provider, Profile: providerconfig.Gateway, Model: input.Model.Value, Effort: input.Effort.Value,
+	})
+	services.GatewayTurns, services.ManagedSessionV1 = GatewayTurnsWrite, true
+	check := func(ctx context.Context) error { return ctx.Err() }
+	services.CheckTeam, services.CheckOperator, services.CheckNativeTeam = check, check, check
+	s.config.SnajpagentNew = services
+	s.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
+	runtime.HostStateRoot, runtime.nativeTeamNew = services.HostStateRoot, true
+	runtime.openProvisionedDelivery = func(context.Context, inputdelivery.Gate) (snajpagentDeliveryStore, error) {
+		t.Fatal("retry admission opened the worker delivery store")
+		return snajpagentDeliveryStore{}, sessionlaunch.ErrHeld
+	}
+	s.config.snajpagentWebNew = &snajpagentWebNew{runtime: runtime, gateway: input.Provider}
+	s.snajpagentHistory = &snajpagentHistoryRuntime{services: SnajpagentHistoryServices{
+		HostStateRoot: services.HostStateRoot,
+		protected:     &snajpagentProtectedHistoryServices{checkPair: check},
+	}}
+	record := seedManagedNewProgressReceipt(t, s, input, runtime, provider, team)
+	receipt := record.managedReceipt()
+	dir := filepath.Join(record.Workspace, "work", record.Slug)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf("schema: 8\nslug: %s\nbackend:\n  kind: snajpagent\n  contract: 1\n  session_incarnation: %s\ncreation:\n  state: ready\n  goal_sha256: %s\n  initial_goal_sent: true\nrepositories: []\n",
+		record.Slug, receipt.Snajpagent.SessionIncarnation, planDigest(receipt.Request.InitialInput.Text))
+	for name, content := range map[string]string{
+		session.ManifestName: manifest, "plan.md": "# Fixture\n", "state.md": "---\nlifecycle: active\n---\n# Fixture\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	roster := fullRoomRetryRoster(receipt, runtime.AppStorePath)
+	rosterDir := userstate.WorkspaceDirectory(s.config.UserStateRoot, "codex-teams", record.Workspace)
+	if err := os.MkdirAll(rosterDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := teamruntime.NewStore(s.config.UserStateRoot, record.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := session.LockRuntimeExclusive(s.config.AuthorityDir, record.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	transition, unlock, err := s.acquireTransitionContext(ctx, unix.LOCK_SH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	for _, tc := range []struct {
+		name   string
+		change func(*teamruntime.SnajpagentRoster)
+		hold   bool
+	}{
+		{name: "closing", change: func(r *teamruntime.SnajpagentRoster) { r.RoomIRC.State = "closing" }, hold: true},
+		{name: "enabled"},
+		{name: "closing with different receipt", change: func(r *teamruntime.SnajpagentRoster) {
+			r.RoomIRC.State, r.RootCreationID = "closing", planDigest("other receipt")
+		}},
+		{name: "closing with different incarnation", change: func(r *teamruntime.SnajpagentRoster) {
+			r.RoomIRC.State, r.SessionIncarnation = "closing", planDigest("other incarnation")
+		}},
+		{name: "room not published", change: func(r *teamruntime.SnajpagentRoster) { r.RoomIRC = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := roster
+			room := *roster.RoomIRC
+			current.RoomIRC = &room
+			if tc.change != nil {
+				tc.change(&current)
+			}
+			data, err := json.Marshal(current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(rosterDir, record.Slug+".json"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.LoadSnajpagent(record.Slug); err != nil {
+				t.Fatalf("invalid fixture roster: %v", err)
+			}
+			status, err := s.managedPreparationStatus(ctx, transition, record)
+			if err != nil || status.State != "paused" || status.Detail != "room-startup" {
+				t.Fatalf("room startup status = %s/%s, %v", status.State, status.Detail, err)
+			}
+			if status.CanRetry == nil || *status.CanRetry == tc.hold {
+				t.Errorf("canRetry = %v, want %t", status.CanRetry != nil && *status.CanRetry, !tc.hold)
+			}
+			accepted := 0
+			options := managedNewHandoffOptions{
+				checkRead: func(ctx context.Context, _ *os.File) error { return ctx.Err() },
+				retryID:   record.ReceiptID,
+				accept: func(sessionPreparation, *snajpagentProvisionGrant) error {
+					accepted++
+					return nil
+				},
+			}
+			_, _, err = s.handoffManagedNewLocked(ctx, transition, record.RequestID, input, runtime, options)
+			if tc.hold {
+				if !errors.Is(err, sessionlaunch.ErrConflict) || accepted != 0 {
+					t.Errorf("closing Retry = %v, accepted %d times", err, accepted)
+				}
+			} else if err != nil || accepted != 1 {
+				t.Errorf("eligible Retry = %v, accepted %d times", err, accepted)
+			}
+			options.confirm, options.retryID = true, ""
+			options.accept = nil
+			if _, _, err := s.handoffManagedNewLocked(ctx, transition, record.RequestID, input, runtime, options); err != nil {
+				t.Errorf("original confirmation held: %v", err)
+			}
+		})
+	}
+}
+
+func fullRoomRetryRoster(receipt snajpagentCreationReceipt, packageRoot string) teamruntime.SnajpagentRoster {
+	binding := session.BackendBinding{
+		Backend: snajpagentNewBackend, BackendContract: 1, Workspace: receipt.Workspace, Slug: receipt.Request.Slug,
+		CreationReceiptID: receipt.ReceiptID, SessionIncarnation: receipt.Snajpagent.SessionIncarnation,
+		Conversations: []session.BackendConversation{{Incarnation: receipt.Snajpagent.LeadIncarnation}},
+	}
+	roster := teamruntime.NewSnajpagentRoster(binding)
+	team := receipt.Request.Team
+	roster.Revision = 2 * uint64(len(team.Preset.Members))
+	roster.RoomIRC = &teamruntime.SnajpagentIRCRoom{
+		State: "enabled", RosterRevision: roster.Revision, Endpoint: snajpagentTeamIRCEndpoint(roster),
+		Generation: planDigest("room")[:32], SupervisorSHA256: planDigest("supervisor"),
+		Owners: []teamruntime.SnajpagentIRCRoomOwner{{Address: "lead", WorkerSHA256: planDigest("lead worker"),
+			Session: planDigest("lead session")[:32], Instance: planDigest("lead instance")[:32]}},
+	}
+	indices := make(map[string]uint64)
+	for i, selection := range team.Preset.Members {
+		prior := 2 * uint64(i)
+		contextSHA := planDigest(selection.Address + " context")
+		ready := &teamruntime.SnajpagentRosterReady{
+			RosterRevision: prior + 2, BindingRevision: prior + 5,
+			SessionID: planDigest(selection.Address + " session")[:32], InstanceID: planDigest(selection.Address + " instance")[:32],
+			Startup: &sessionview.StartupAnchor{Sequence: 1, End: 200, SHA256: planDigest(selection.Address + " cut"), ContextSHA256: contextSHA},
+		}
+		roster.Members = append(roster.Members, teamruntime.SnajpagentRosterMember{
+			Selection: selection, Index: indices[selection.Role], AddID: team.AddIDs[i], AddedAt: time.Unix(1, 0).UTC(),
+			Incarnation: planDigest(selection.Address + " incarnation"), PriorRosterRevision: prior, PriorBindingRevision: prior + 3,
+			GrantDigest: planDigest(selection.Address + " grant"), CatalogDigest: team.Preset.CatalogDigest, PackageRoot: packageRoot,
+			ExecutionAccess: "full_access", HostContextSHA256: contextSHA, ConfigDigest: planDigest(selection.Address + " config"), Ready: ready,
+		})
+		indices[selection.Role]++
+		roster.RoomIRC.Owners = append(roster.RoomIRC.Owners, teamruntime.SnajpagentIRCRoomOwner{
+			Address: selection.Address, WorkerSHA256: planDigest(selection.Address + " worker"), Session: ready.SessionID, Instance: ready.InstanceID,
+		})
+	}
+	return roster
 }
 
 func seedManagedNewProgressReceipt(t *testing.T, s *Server, input preparationInput, runtime snajpagentNewRuntime, provider providerconfig.Config, team *snajpagentNewTeam) sessionPreparation {
