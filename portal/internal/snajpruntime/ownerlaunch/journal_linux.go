@@ -28,7 +28,7 @@ type JournalFileID struct {
 }
 
 // JournalSnapshot binds the open journal and directory to the exact original
-// idle owner, its executable and one committed SV/1 bound.
+// owner, its executable and one committed SV/1 bound.
 type JournalSnapshot struct {
 	Dotdir, Executable string
 	Owner              Owner
@@ -60,7 +60,7 @@ type StoppedJournalPin struct {
 // own lifecycle and read admission.
 func SnapshotStoppedJournal(ctx context.Context, expected JournalSnapshot, controlGroup string) (StoppedJournalSnapshot, error) {
 	var zero StoppedJournalSnapshot
-	source, state, err := openJournalSource(ctx, expected.Dotdir, expected.Executable, expected.Owner, controlGroup, true)
+	source, state, err := openJournalSource(ctx, expected.Dotdir, expected.Executable, expected.Owner, controlGroup, journalStop)
 	if err != nil {
 		return zero, fmt.Errorf("%w: open stopped snapshot source: %v", journalRefusal(ctx), err)
 	}
@@ -280,6 +280,21 @@ type JournalPin struct {
 	*journalSource
 }
 
+// ActiveJournalPin retains a working History source and its frozen watermark.
+// Snapshot still needs the native History helper to verify journal ancestry.
+type ActiveJournalPin struct {
+	pin  JournalPin
+	last sessionview.State
+}
+
+type journalObservation uint8
+
+const (
+	journalIdle journalObservation = iota
+	journalStop
+	journalHistory
+)
+
 type journalSource struct {
 	snapshot     JournalSnapshot
 	controlGroup string
@@ -299,11 +314,26 @@ func PinJournal(ctx context.Context, dotdir, executable string, expected Owner, 
 // PinJournalWithState also returns the already verified initial idle state.
 // It makes the same passive observations as PinJournal.
 func PinJournalWithState(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string) (*JournalPin, sessionview.State, error) {
-	source, state, err := openJournalSource(ctx, dotdir, executable, expected, controlGroup, false)
+	source, state, err := openJournalSource(ctx, dotdir, executable, expected, controlGroup, journalIdle)
 	if err != nil {
 		return nil, sessionview.State{}, err
 	}
 	return &JournalPin{journalSource: source}, state, nil
+}
+
+// PinHistoryJournal observes the original owner once and returns the matching
+// idle or active pin. A working pin is only for the passive protected reader.
+func PinHistoryJournal(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string) (
+	*JournalPin, *ActiveJournalPin, sessionview.State, error,
+) {
+	source, state, err := openJournalSource(ctx, dotdir, executable, expected, controlGroup, journalHistory)
+	if err != nil {
+		return nil, nil, sessionview.State{}, err
+	}
+	if state.Active {
+		return nil, &ActiveJournalPin{pin: JournalPin{journalSource: source}, last: state}, state, nil
+	}
+	return &JournalPin{journalSource: source}, nil, state, nil
 }
 
 // OpenStopJournal transfers read-only files for one original live, active or
@@ -314,12 +344,12 @@ func PinJournalWithState(ctx context.Context, dotdir, executable string, expecte
 func OpenStopJournal(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string) (
 	*os.File, *os.File, sessionview.State, func(context.Context) error, error,
 ) {
-	source, state, err := openJournalSource(ctx, dotdir, executable, expected, controlGroup, true)
+	source, state, err := openJournalSource(ctx, dotdir, executable, expected, controlGroup, journalStop)
 	if err != nil {
 		return nil, nil, sessionview.State{}, nil, err
 	}
 	recheck := func(ctx context.Context) error {
-		current, err := source.observe(ctx, true)
+		current, err := source.observe(ctx, journalStop)
 		if err != nil {
 			return err
 		}
@@ -341,7 +371,7 @@ func PrepareShutdown(ctx context.Context, expected JournalSnapshot, controlGroup
 	bind func(context.Context, sessionview.PrepareShutdownRequest) error,
 ) (sessionview.PrepareShutdownRequest, sessionview.PrepareShutdownReceipt, error) {
 	unknown := sessionview.PrepareShutdownReceipt{Request: request, Status: sessionview.Unknown}
-	source, state, err := openJournalSource(ctx, expected.Dotdir, expected.Executable, expected.Owner, controlGroup, true)
+	source, state, err := openJournalSource(ctx, expected.Dotdir, expected.Executable, expected.Owner, controlGroup, journalStop)
 	if err != nil {
 		return request, unknown, err
 	}
@@ -395,7 +425,7 @@ func PrepareShutdown(ctx context.Context, expected JournalSnapshot, controlGroup
 	return request, receipt, nil
 }
 
-func openJournalSource(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string, stop bool) (*journalSource, sessionview.State, error) {
+func openJournalSource(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string, observation journalObservation) (*journalSource, sessionview.State, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, sessionview.State{}, err
 	}
@@ -428,7 +458,7 @@ func openJournalSource(ctx context.Context, dotdir, executable string, expected 
 		source.close()
 		return nil, sessionview.State{}, errJournalCustody
 	}
-	state, err := source.observe(ctx, stop)
+	state, err := source.observe(ctx, observation)
 	if err != nil {
 		source.close()
 		return nil, sessionview.State{}, err
@@ -469,7 +499,7 @@ func (pin *JournalPin) RecheckState(ctx context.Context) (sessionview.State, err
 	if pin.journalSource == nil {
 		return sessionview.State{}, errJournalCustody
 	}
-	state, err := pin.observe(ctx, false)
+	state, err := pin.observe(ctx, journalIdle)
 	if err != nil {
 		return sessionview.State{}, err
 	}
@@ -489,6 +519,54 @@ func (pin *JournalPin) Close() {
 	}
 }
 
+// Snapshot returns the initially captured watermark even after the owner advances.
+func (pin *ActiveJournalPin) Snapshot() (JournalSnapshot, error) {
+	if pin == nil {
+		return JournalSnapshot{}, errJournalCustody
+	}
+	return pin.pin.Snapshot()
+}
+
+// Recheck repeats the original writer, named file and SV/1 custody checks.
+func (pin *ActiveJournalPin) Recheck(ctx context.Context) error {
+	_, err := pin.RecheckState(ctx)
+	return err
+}
+
+// RecheckState permits the original writer to append, finish the turn or
+// start another. The reader must still prove the frozen watermark in the journal.
+func (pin *ActiveJournalPin) RecheckState(ctx context.Context) (sessionview.State, error) {
+	if err := ctx.Err(); err != nil {
+		return sessionview.State{}, err
+	}
+	if pin == nil {
+		return sessionview.State{}, errJournalCustody
+	}
+	pin.pin.mu.Lock()
+	defer pin.pin.mu.Unlock()
+	if pin.pin.journalSource == nil {
+		return sessionview.State{}, errJournalCustody
+	}
+	state, err := pin.pin.observe(ctx, journalHistory)
+	if err != nil {
+		return sessionview.State{}, err
+	}
+	last := pin.last
+	sameBound := state.Sequence == last.Sequence
+	if state.Sequence < last.Sequence || state.End < last.End || state.Schema < last.Schema ||
+		sameBound != (state.End == last.End) ||
+		sameBound && (state.SHA256 != last.SHA256 || state.ActiveTurnID != last.ActiveTurnID) {
+		return sessionview.State{}, errJournalCustody
+	}
+	pin.last = state
+	return state, nil
+}
+
+// Close releases both descriptors. It is safe to call again.
+func (pin *ActiveJournalPin) Close() {
+	pin.pin.Close()
+}
+
 func (source *journalSource) close() {
 	source.journal.Close()
 	source.directory.Close()
@@ -499,7 +577,7 @@ func (source *journalSource) sameBound(state sessionview.State) bool {
 	return state.Sequence == want.Sequence && state.End == want.End && state.SHA256 == want.SHA256
 }
 
-func (source *journalSource) observe(ctx context.Context, stop bool) (sessionview.State, error) {
+func (source *journalSource) observe(ctx context.Context, observation journalObservation) (sessionview.State, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -520,8 +598,10 @@ func (source *journalSource) observe(ctx context.Context, stop bool) (sessionvie
 		return sessionview.State{}, journalRefusal(ctx)
 	}
 	state, err := client.NextState(ctx)
-	if err != nil || state.Sequence == 0 || state.End == 0 || !stop && state.Active ||
-		stop && (state.ActiveGoals.Owner != identity || state.Active != (state.ActiveTurnID != "") ||
+	if err != nil || state.Sequence == 0 || state.End == 0 ||
+		observation == journalIdle && state.Active ||
+		observation != journalIdle && state.Active != (state.ActiveTurnID != "") ||
+		observation == journalStop && (state.ActiveGoals.Owner != identity ||
 			state.ActiveGoals.TurnID != state.ActiveTurnID) ||
 		!source.currentWriter(ctx) || !source.currentNames() {
 		return sessionview.State{}, journalRefusal(ctx)

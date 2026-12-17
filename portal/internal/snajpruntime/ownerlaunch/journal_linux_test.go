@@ -132,6 +132,105 @@ func TestJournalPinJoinsOriginalWriterDescriptors(t *testing.T) {
 	t.Run("Stop", func(t *testing.T) { testOpenStopJournal(t, executable, group, boot) })
 }
 
+func TestPinHistoryJournal(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := workerCgroup(int32(os.Getpid()))
+	if err != nil || group == "/" {
+		t.Skipf("requires an existing non-root cgroup v2: %q, %v", group, err)
+	}
+	boot, err := currentBootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		mode         string
+		observations int
+	}{
+		{"idle", 2}, {"timeline", 4}, {"missing turn", 1},
+		{"changed digest", 2}, {"changed turn", 2}, {"unchanged end", 2},
+		{"beyond EOF", 2}, {"rollback", 3}, {"lost writer", 1}, {"journal replaced", 1},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			ctx := t.Context()
+			dotdir := t.TempDir()
+			dir := filepath.Join(dotdir, "sessions", observeSession)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "journal.bin")
+			if err := os.WriteFile(path, make([]byte, 256), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			owner, stopWriter := startJournalFixture(t, executable, dir, "history "+tc.mode, boot, tc.observations)
+			idle, active, initial, err := PinHistoryJournal(ctx, dotdir, executable, owner, group)
+			if tc.mode == "missing turn" {
+				if idle != nil || active != nil || initial != (sessionview.State{}) ||
+					!errors.Is(err, errJournalCustody) {
+					t.Fatalf("History admitted an unidentified turn: %v", err)
+				}
+				assertNoJournalFiles(t, dir, path)
+				return
+			}
+			if tc.mode == "idle" {
+				if err != nil || idle == nil || active != nil || initial.Active {
+					t.Fatalf("History did not return the ordinary idle pin: %v", err)
+				}
+				defer idle.Close()
+				if err := idle.Recheck(ctx); !errors.Is(err, errJournalCustody) {
+					t.Fatalf("idle History recheck admitted a working owner: %v", err)
+				}
+				return
+			}
+			if err != nil || idle != nil || active == nil || !initial.Active || initial.ActiveTurnID == "" {
+				t.Fatalf("History did not pin the working source: %v", err)
+			}
+			defer active.Close()
+			snapshot, err := active.Snapshot()
+			if err != nil || snapshot.Owner != owner ||
+				snapshot.Sequence != initial.Sequence || snapshot.End != initial.End || snapshot.SHA256 != initial.SHA256 {
+				t.Fatalf("History snapshot differs from its first observation: %v", err)
+			}
+			switch tc.mode {
+			case "timeline":
+				for i, working := range []bool{true, false, true} {
+					state, err := active.RecheckState(ctx)
+					if err != nil || state.Sequence != initial.Sequence+uint64(i+1) || state.Active != working {
+						t.Fatalf("History recheck %d did not follow the original writer: %v", i, err)
+					}
+				}
+				if got, err := active.Snapshot(); err != nil || got != snapshot {
+					t.Fatalf("History moved its frozen watermark: %v", err)
+				}
+				active.Close()
+				if err := active.Recheck(ctx); !errors.Is(err, errJournalCustody) {
+					t.Fatalf("closed History source rechecked: %v", err)
+				}
+				assertNoJournalFiles(t, dir, path)
+				return
+			case "rollback":
+				if err := active.Recheck(ctx); err != nil {
+					t.Fatal(err)
+				}
+			case "lost writer":
+				stopWriter()
+			case "journal replaced":
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, make([]byte, 256), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := active.Recheck(ctx); !errors.Is(err, errJournalCustody) {
+				t.Fatalf("History rechecked an inconsistent source: %v", err)
+			}
+		})
+	}
+}
+
 func testOpenStopJournal(t *testing.T, executable, group, boot string) {
 	for _, tt := range []struct {
 		mode         string
@@ -564,6 +663,7 @@ func TestJournalPinOwnerProcess(t *testing.T) {
 	}
 	mode := os.Getenv("SNAJP_TEST_JOURNAL_MODE")
 	mode, stop := strings.CutPrefix(mode, "stop ")
+	mode, history := strings.CutPrefix(mode, "history ")
 	dir, err := os.Open(directory)
 	if err != nil {
 		t.Fatal(err)
@@ -639,7 +739,7 @@ func TestJournalPinOwnerProcess(t *testing.T) {
 		conn, err := listener.AcceptUnix()
 		if errors.Is(err, net.ErrClosed) {
 			<-done
-			if stop {
+			if stop || history {
 				fmt.Fprintln(os.Stdout, observation)
 			}
 			return
@@ -647,11 +747,11 @@ func TestJournalPinOwnerProcess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		serveJournalFixture(t, conn, mode, observation, stop)
+		serveJournalFixture(t, conn, mode, observation, stop, history)
 	}
 }
 
-func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observation int, stop bool) {
+func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observation int, stop, history bool) {
 	t.Helper()
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
@@ -701,6 +801,29 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 		fields = fmt.Sprintf(`,"active_goal_count":%d,"goal_set_revision":%d`, count, revision)
 		if mode != "missing turn" {
 			fields += `,"active_turn_id":` + turn
+		}
+	}
+	if history {
+		active = mode != "idle" || observation > 0
+		turn := "dddddddddddddddddddddddddddddddd"
+		switch {
+		case mode == "timeline":
+			sequence, end = 4+observation, 128+32*observation
+			active = observation != 2
+			if observation == 3 {
+				turn = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+			}
+		case mode == "changed turn" && observation > 0:
+			turn = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+		case mode == "unchanged end" && observation > 0:
+			sequence++
+		case mode == "beyond EOF" && observation > 0:
+			sequence, end = 5, 257
+		case mode == "rollback" && observation == 1:
+			sequence, end = 5, 192
+		}
+		if active && mode != "missing turn" {
+			fields = fmt.Sprintf(`,"active_turn_id":%q`, turn)
 		}
 	}
 	state := fmt.Sprintf(`{"type":"state","state":{"seq":%d,"end":%d,"schema":4,"sha256":%q,"active":%t,"provider":"fixture","model":"none","effort":"low","service_tier":""%s}}`,
