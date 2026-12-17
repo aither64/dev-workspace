@@ -252,13 +252,18 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 		paths.UserStateRoot == decision.options.userStateRoot && paths.HostProfile == decision.options.hostProfile &&
 		paths.AuthorityDir == decision.options.authorityDir && decision.options.transitionLock == filepath.Join(paths.UserStateRoot, "transition.lock") &&
 		paths.verifyPackage(decision.options.packageRoot, authority, decision.packagePair.native) == nil {
-		app := decision.options.packageRoot
-		services.CheckTeam = func(ctx context.Context) error {
-			if err := services.CheckAuthority(ctx); err != nil {
+		app, native := decision.options.packageRoot, decision.packagePair.native
+		// Stopped Team History rechecks authority at every writer pin. Qualify
+		// the immutable catalog and its role files once for this composition,
+		// so those checks do not scale catalog reads with the writer count.
+		services.CheckTeam = newSnajpagentArchiveTeamCheck(
+			func(ctx context.Context) error { return services.CheckAuthority(ctx) },
+			func(ctx context.Context) error { return paths.checkCurrent(ctx, app, authority, native) },
+			func() error {
+				_, err := loadSnajpagentTeamCatalog(app)
 				return err
-			}
-			return paths.check(ctx, app, authority, decision.packagePair.native)
-		}
+			},
+		)
 		if supported, err := supervisor.ReadNativeTeamMarker(app); err == nil && supported {
 			services.CheckNativeTeam = func(ctx context.Context) error {
 				if err := services.CheckTeam(ctx); err != nil {

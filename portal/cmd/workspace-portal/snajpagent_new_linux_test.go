@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
@@ -614,6 +616,88 @@ func TestSnajpagentColdDecisionFreezesSelectionAndOrdinaryAbsence(t *testing.T) 
 			t.Fatalf("failed preliminary pair recovered: %+v, %v, checks %d", services, err, pairChecks)
 		}
 	})
+}
+
+func TestSnajpagentServedTeamCatalogQualification(t *testing.T) {
+	ctx := t.Context()
+	authorityLost := errors.New("served authority changed")
+	projectionLost := errors.New("served package projection changed")
+	catalogDenied := errors.New("catalog qualification failed")
+	var authorities, projections, loads atomic.Int32
+	var noAuthority, noProjection, invalidCatalog atomic.Bool
+	compose := func() func(context.Context) error {
+		return newSnajpagentArchiveTeamCheck(func(ctx context.Context) error {
+			authorities.Add(1)
+			if noAuthority.Load() {
+				return authorityLost
+			}
+			return ctx.Err()
+		}, func(ctx context.Context) error {
+			projections.Add(1)
+			if noProjection.Load() {
+				return projectionLost
+			}
+			return ctx.Err()
+		}, func() error {
+			loads.Add(1)
+			if invalidCatalog.Load() {
+				return catalogDenied
+			}
+			return nil
+		})
+	}
+	check := compose()
+	const parallel = 12
+	start := make(chan struct{})
+	var reads sync.WaitGroup
+	for range parallel {
+		reads.Go(func() {
+			<-start
+			if err := check(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	close(start)
+	reads.Wait()
+	for range 3 {
+		if err := check(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if loads.Load() != 1 || authorities.Load() != parallel+3 || projections.Load() != parallel+3 {
+		t.Fatalf("warm catalog/authority/projection = %d/%d/%d", loads.Load(), authorities.Load(), projections.Load())
+	}
+	noAuthority.Store(true)
+	if err := check(ctx); !errors.Is(err, authorityLost) {
+		t.Fatalf("warm check ignored authority withdrawal: %v", err)
+	}
+	noAuthority.Store(false)
+	noProjection.Store(true)
+	if err := check(ctx); !errors.Is(err, projectionLost) {
+		t.Fatalf("warm check ignored package projection change: %v", err)
+	}
+	noProjection.Store(false)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := check(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("warm check ignored cancellation: %v", err)
+	}
+	if loads.Load() != 1 || authorities.Load() != parallel+6 || projections.Load() != parallel+6 {
+		t.Fatalf("guarded catalog/authority/projection = %d/%d/%d", loads.Load(), authorities.Load(), projections.Load())
+	}
+	invalidCatalog.Store(true)
+	bad := compose()
+	if err := bad(ctx); !errors.Is(err, catalogDenied) {
+		t.Fatalf("fresh composition ignored catalog refusal: %v", err)
+	}
+	invalidCatalog.Store(false)
+	if err := bad(ctx); !errors.Is(err, catalogDenied) {
+		t.Fatalf("failed composition reopened qualification: %v", err)
+	}
+	if err := compose()(ctx); err != nil || loads.Load() != 3 {
+		t.Fatalf("new composition catalog loads = %d, err = %v", loads.Load(), err)
+	}
 }
 
 func TestSnajpagentColdPairedServiceComposer(t *testing.T) {
