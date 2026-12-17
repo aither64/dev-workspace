@@ -32,6 +32,7 @@ const fs = require("node:fs"), vm = require("node:vm"), assert = require("node:a
     modelCatalogs:new Map(), selectModelCatalogs:new WeakMap(), selectModelReads:new WeakMap(),
     client:{models: () => {modelReads++; return new Promise((resolve, reject) => {resolveCatalog = resolve; rejectCatalog = reject;});}},
     isPiCreation: () => false, textOnlyCreation: () => false, fixedCreationProvider: () => "", creationSelectionEpoch: () => 0,
+    creationProviderProfile: () => undefined,
     pairedEffortSelect: () => elements.effort,
     restoreManagedCreationDrafts: () => {}, updateCreationCLI: () => {},
   };

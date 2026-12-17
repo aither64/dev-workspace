@@ -377,7 +377,7 @@ test("thread replacement retires goals until explicit page reload restores the n
   const {mountGoalView, mountGoalPolicyView} = await viewModule, f = fixture(), p = policyFixture();
   const app = fs.readFileSync(path.join(__dirname, "static/app.js"), "utf8");
   let releaseGoal, goalSignal, releasePolicy, policyReads = 0, reloads = 0, writes = 0, imageResets = 0;
-  const context = {goalPageInvalid: false, currentThreadId: "thread-1", piBackend: false,
+  const context = {goalPageInvalid: false, currentThreadId: "thread-1", piBackend: false, stopNotice: null,
     piWorkflows: null, resetMode() {}, resetImageViewer() {imageResets++;}, requestInputDrafts: new Map(), promptStatuses: new Map(), answeredOffers: new Map(),
     pendingMessages: new Map(), transcriptHistory: null, piLiveEntries: [], historyError: "", historyFailure: null};
   context.goalView = mountGoalView({document: f.document, isCurrent: () => !context.goalPageInvalid, canWrite: () => true,

@@ -343,10 +343,12 @@ function creationSelectionHelpers() {
   const source=readFileSync(__dirname+"/static/app.js","utf8");
   const anchors=["  const isPiCreation = ","  const selectedCreationOption = ","  const textOnlyCreation = ",
     "  const managedCreationAttachments = ","  const creationUploadsHeld = ",
-    "  const fixedCreationProvider = ","  const fixedTeamOptions = ","  const defaultCreationTeam = ",
+    "  const fixedCreationProvider = ","  const creationProviderProjections = ","  const creationProviderOptions = ",
+    "  const creationProviderProfile = ","  const piCreationDigest = ","  const creationProviderAllowed = ",
+    "  const creationDaybreakSupported = ","  const fixedTeamOptions = ","  const defaultCreationTeam = ",
     "  const creationTeamVisible = ","  const fixedPairAvailable = ","  const fixedTeamOption = ",
     "  const supportsCreationPreview = ","  const applyFixedCreationProvider = ",
-    "  const updateAutomaticGoalsCreation = ","  const creationSelectionEpochs = ",
+    "  const renderCreationProviders = ","  const updateAutomaticGoalsCreation = ","  const creationSelectionEpochs = ",
     "  const creationSelectionEpoch = ","  const invalidateCreationSelection = ","  const piCreationModels = "];
   const offsets=anchors.map(anchor=>{
     const start=source.indexOf(anchor);
@@ -356,7 +358,11 @@ function creationSelectionHelpers() {
   assert(offsets.every((offset,index)=>index===0 || offset>offsets[index-1]));
   const block=source.slice(offsets[0],offsets.at(-1));
   assert.equal(block.match(/^  const /gm).length,anchors.length-1);
-  return vm.runInNewContext(block+'\n({isPiCreation,textOnlyCreation,fixedCreationProvider,updateAutomaticGoalsCreation,creationSelectionEpoch,invalidateCreationSelection})');
+  const providerValue=source.indexOf("  const creationProviderValue = ");
+  const providerHelp=source.indexOf("  const updateCreationProviderHelp = ",providerValue);
+  assert(providerValue>0 && providerHelp>providerValue);
+  return vm.runInNewContext(block+source.slice(providerValue,providerHelp)+
+    '\n({isPiCreation,textOnlyCreation,fixedCreationProvider,fixedTeamOption,creationProviderOptions,creationProviderProfile,creationProviderAllowed,updateAutomaticGoalsCreation,creationSelectionEpoch,invalidateCreationSelection})');
 }
 
 test("20 one-second ticks coalesce catalog reads; pause retires old success/error/finally", async () => {
