@@ -151,17 +151,21 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 	member := filepath.Join(spec.InstanceDirectory, "members", "lead")
 	dotdir := filepath.Join(member, "dotdir")
 	executable := filepath.Join(runtime.AppStorePath, "bin", "snajpagent")
+	boundEndpoint := func(ctx context.Context, ref sessionlaunch.InitialInputRef, cgroup string) (*sessionview.Client, func(context.Context) error, error) {
+		if verify != nil {
+			return dialSnajpagentInputFixture(ctx, filepath.Join(dotdir, "sessions", ref.Owner.SessionID, "view.sock"), ref)
+		}
+		return ownerlaunch.ConnectView(ctx, dotdir, executable, ref.Owner, cgroup)
+	}
 	endpoint := func(ctx context.Context, ref sessionlaunch.InitialInputRef, cgroup string) (*sessionview.Client, func(context.Context) error, error) {
 		if verify != nil {
 			if err := verify(ctx, dotdir, executable, ref.Owner); err != nil {
 				return nil, nil, err
 			}
-			return dialSnajpagentInputFixture(ctx, filepath.Join(dotdir, "sessions", ref.Owner.SessionID, "view.sock"), ref)
-		}
-		if err := ownerlaunch.VerifyDetached(ctx, dotdir, executable, ref.Owner); err != nil {
+		} else if err := ownerlaunch.VerifyDetached(ctx, dotdir, executable, ref.Owner); err != nil {
 			return nil, nil, fmt.Errorf("%w: original native owner unavailable: %w", sessionlaunch.ErrHeld, err)
 		}
-		return ownerlaunch.ConnectView(ctx, dotdir, executable, ref.Owner, cgroup)
+		return boundEndpoint(ctx, ref, cgroup)
 	}
 	run := func() (sessionlaunch.Progress, error) {
 		return s.withSnajpagentCreationControllerLocksUsing(ctx, receipt, spec, host, host, runtime.withDestinationLocks, func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
@@ -203,7 +207,7 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 			if !track {
 				locks = snajpagentTrackingLocks{}
 			}
-			return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint, locks, receiptSHA, transition)
+			return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint, boundEndpoint, locks, receiptSHA, transition)
 		})
 	}
 	if runtime.accepted != nil {
@@ -268,7 +272,7 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 	return spec
 }
 
-func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, runtime snajpagentNewRuntime, dotdir string, endpoint snajpagentInitialInputEndpoint, locks snajpagentTrackingLocks, receiptSHA string, transition *os.File) (_ sessionlaunch.Progress, resultErr error) {
+func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, runtime snajpagentNewRuntime, dotdir string, endpoint, boundEndpoint snajpagentInitialInputEndpoint, locks snajpagentTrackingLocks, receiptSHA string, transition *os.File) (_ sessionlaunch.Progress, resultErr error) {
 	if profile, err := filepath.EvalSymlinks(s.config.HostProfile); err != nil || profile != runtime.AppStorePath {
 		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
 	}
@@ -550,7 +554,7 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	if needsEnrollment && pin == nil {
 		return progress, sessionlaunch.ErrHeld
 	}
-	if err := s.activateInitialSnajpagentGoalPolicy(ctx, receipt, progress, endpoint, admit); err != nil {
+	if err := s.activateInitialSnajpagentGoalPolicy(ctx, receipt, progress, endpoint, boundEndpoint, admit); err != nil {
 		return progress, err
 	}
 	if err := s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, spec, progress, wire, endpoint, preflight, pin, fileProof); err != nil {

@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 )
 
@@ -115,7 +117,7 @@ func TestInstalledNewJoinsOriginalEnrollment(t *testing.T) {
 			run := func(endpoint snajpagentInitialInputEndpoint) (sessionlaunch.Progress, error) {
 				return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, peer, peer,
 					func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
-						return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint, snajpagentTrackingLocks{}, locks.receiptSHA256, locks.transition)
+						return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint, endpoint, snajpagentTrackingLocks{}, locks.receiptSHA256, locks.transition)
 					})
 			}
 			var peers []<-chan error
@@ -234,6 +236,10 @@ func fixtureEnrollmentIdentity(fd *os.File) (sessionview.ManagedAuthDirectory, e
 }
 
 func qualifiedEnrollmentState(w *initialInputWirePeer, fixture *pairedNewFixture, directory sessionview.ManagedAuthDirectory) error {
+	return qualifiedEnrollmentStateWithPolicy(w, fixture, directory, nil)
+}
+
+func qualifiedEnrollmentStateWithPolicy(w *initialInputWirePeer, fixture *pairedNewFixture, directory sessionview.ManagedAuthDirectory, policy initialInputFrame) error {
 	owner := fixture.peer.owner
 	features := []string{"observe", "control", "submit", "receipts", sessionview.GoalPauseCapability}
 	request := fixture.receipt.Request
@@ -243,7 +249,10 @@ func qualifiedEnrollmentState(w *initialInputWirePeer, fixture *pairedNewFixture
 		"model": request.Model, "effort": request.Effort, "service_tier": "", "active_goal_count": 0, "goal_set_revision": 0,
 		"managed_auth_directory_v1": initialInputFrame{"dev": fmt.Sprint(directory.Device), "ino": fmt.Sprint(directory.Inode)},
 	}
-	if fixture.receipt.Snajpagent.NativeTeamFallback {
+	if policy != nil {
+		features = append(features, "detach", sessionview.GoalReadCapability, sessionview.GoalMutateCapability, sessionview.GoalPolicyCapability)
+		state[sessionview.GoalPolicyMarker] = policy
+	} else if fixture.receipt.Snajpagent.NativeTeamFallback {
 		state["managed_new_off_v1"] = 1
 	} else {
 		features = append(features, sessionview.GoalReadCapability, sessionview.GoalMutateCapability,
@@ -257,4 +266,156 @@ func qualifiedEnrollmentState(w *initialInputWirePeer, fixture *pairedNewFixture
 		return err
 	}
 	return w.reply(initialInputFrame{"type": "state", "state": state})
+}
+
+func TestFullNewGoalControlAllowsExactPassiveObservation(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		t.Run(fmt.Sprint("stale=", stale), func(t *testing.T) {
+			f := newPairedNewFixtureWithGoals(t, 2, false, true, true)
+			s, receipt, spec := f.server, f.receipt, f.spec
+			dotdir := filepath.Join(spec.InstanceDirectory, "members/lead/dotdir")
+			auth, err := os.Open(s.config.SnajpagentNew.AuthDirectory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer auth.Close()
+			directory, err := fixtureEnrollmentIdentity(auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.config.SnajpagentNew.OpenSubscriptionEnrollment = func(context.Context) (*SnajpagentEnrollmentPin, error) {
+				return &SnajpagentEnrollmentPin{
+					Directory: directory,
+					Sample:    func(ctx context.Context) (EnrollmentState, error) { return EnrollmentValid, ctx.Err() },
+					Recheck:   func(ctx context.Context) error { return ctx.Err() },
+					Close:     func() error { return nil },
+				}, nil
+			}
+
+			var attached atomic.Bool
+			var step atomic.Int32
+			policy := func(index int32) initialInputFrame {
+				phases := []string{"active", "held", "installed", "active"}
+				generation := 0
+				if index != 0 {
+					generation = 1
+				}
+				return initialInputFrame{"selectable": false, "policy_generation": generation, "enabled": index != 0, "phase": phases[index]}
+			}
+			exchange := func(w *initialInputWirePeer) error {
+				return qualifiedEnrollmentStateWithPolicy(w, f, directory, policy(step.Load()))
+			}
+			acquire := func(w *initialInputWirePeer) error {
+				if err := w.exchange(initialInputFrame{"type": "reserve"}, initialInputFrame{"type": "reserved", "generation": 7}); err != nil {
+					return err
+				}
+				return w.exchange(initialInputFrame{"type": "commit", "generation": 7},
+					initialInputFrame{"type": "bound", "generation": 7, "unrouted_drafts": false})
+			}
+			var peers []<-chan error
+			start := func(ctx context.Context, ref sessionlaunch.InitialInputRef, group string, run func(*initialInputWirePeer) error) (*sessionview.Client, func(context.Context) error, error) {
+				if group == "" || ref.Owner != f.peer.owner {
+					return nil, nil, sessionlaunch.ErrConflict
+				}
+				socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+					if err := exchange(w); err != nil {
+						return err
+					}
+					return run(w)
+				})
+				peers = append(peers, done)
+				return dialSnajpagentInputFixture(ctx, socket, ref)
+			}
+			detachedChecks, passiveChecks := 0, 0
+			detached := func(ctx context.Context, ref sessionlaunch.InitialInputRef, group string) (*sessionview.Client, func(context.Context) error, error) {
+				if attached.Load() {
+					return nil, nil, errors.New("owner STATUS reports an attached controller")
+				}
+				detachedChecks++
+				index := detachedChecks
+				return start(ctx, ref, group, func(w *initialInputWirePeer) error {
+					switch index {
+					case 1, 2:
+						return w.closed()
+					case 3:
+						// This controller retains the relay attachment until explicit detach.
+						if err := w.exchange(initialInputFrame{"type": "reserve"}, initialInputFrame{"type": "reserved", "generation": 7}); err != nil {
+							return err
+						}
+						if err := w.expect(initialInputFrame{"type": "commit", "generation": 7}); err != nil {
+							return err
+						}
+						attached.Store(true)
+						if err := w.reply(initialInputFrame{"type": "bound", "generation": 7, "unrouted_drafts": false}); err != nil {
+							return err
+						}
+						for i, action := range []string{"hold", "install", "activate"} {
+							frame, err := w.read()
+							if err != nil || frame["action"] != action || frame["type"] != "goal_policy" || frame["generation"] != float64(7) {
+								return fmt.Errorf("unexpected goal frame at %s: %v", action, err)
+							}
+							id := frame["id"]
+							if stale {
+								return w.reply(initialInputFrame{"type": "error", "id": id, "message": "stale controller generation"})
+							}
+							delete(frame, "type")
+							delete(frame, "id")
+							delete(frame, "generation")
+							phase := int32(i + 1)
+							step.Store(phase)
+							if err := w.reply(initialInputFrame{"type": "result", "id": id, "status": "committed", "operation": "goal_policy",
+								"expected": frame, "draft_cleared": 0, "seq": 0, "event": "", "goal_set_revision": 0,
+								"watermark":                  initialInputFrame{"seq": 1, "end": 64, "sha256": strings.Repeat("a", 64)},
+								sessionview.GoalPolicyMarker: policy(phase)}); err != nil {
+								return err
+							}
+						}
+						if err := w.expect(initialInputFrame{"type": "detach", "generation": 7}); err != nil {
+							return err
+						}
+						attached.Store(false)
+						return w.reply(initialInputFrame{"type": "detached"})
+					case 4:
+						if err := acquire(w); err != nil {
+							return err
+						}
+						id := receipt.Request.InitialInput.OperationID
+						issue, err := s.readSnajpagentInitialInput(receipt)
+						if err != nil || issue.Observation.OperationID != id || issue.Owner != f.peer.owner {
+							return errors.New("Submit missing the exact original issuance")
+						}
+						return w.exchange(initialInputFrame{"type": "submit", "generation": 7, "id": id, "text": f.prepared.Wire}, f.nativeResult("committed"))
+					case 5:
+						return w.exchange(initialInputFrame{"type": "receipt", "id": receipt.Request.InitialInput.OperationID}, f.nativeResult("committed"))
+					default:
+						return errors.New("unexpected detached access")
+					}
+				})
+			}
+			passive := func(ctx context.Context, ref sessionlaunch.InitialInputRef, group string) (*sessionview.Client, func(context.Context) error, error) {
+				if !attached.Load() {
+					return nil, nil, errors.New("passive read arrived outside the goal controller lease")
+				}
+				passiveChecks++
+				return start(ctx, ref, group, func(w *initialInputWirePeer) error { return w.closed() })
+			}
+			progress, err := s.withSnajpagentCreationControllerLocks(t.Context(), receipt, spec, f.peer, f.peer,
+				func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
+					return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, f.runtime, dotdir, detached, passive,
+						snajpagentTrackingLocks{}, locks.receiptSHA256, locks.transition)
+				})
+			if stale {
+				if !errors.Is(err, userstate.ErrGoalPolicyPending) || progress.Phase != sessionlaunch.LeadProved || passiveChecks != 0 {
+					t.Fatalf("stale control reached further work: phase=%s passive=%d err=%v", progress.Phase, passiveChecks, err)
+				}
+				f.noIssuance(t)
+			} else if err != nil || progress.Phase != sessionlaunch.Ready || detachedChecks != 5 || passiveChecks != 3 || attached.Load() {
+				t.Fatalf("Full first input: phase=%s detached=%d passive=%d attached=%t err=%v",
+					progress.Phase, detachedChecks, passiveChecks, attached.Load(), err)
+			}
+			for _, done := range peers {
+				awaitInitialInputPeer(t, done)
+			}
+		})
+	}
 }

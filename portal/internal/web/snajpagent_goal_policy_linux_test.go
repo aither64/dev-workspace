@@ -141,7 +141,7 @@ func TestManagedGoalPolicyCheckpointsFollowNativeHoldAndInstall(t *testing.T) {
 		client, err := sessionview.Dial(ctx, socket, owner)
 		return client, func(ctx context.Context) error { return ctx.Err() }, err
 	}
-	if err := reconcileSnajpagentGoalPolicy(t.Context(), store, original, true, connect,
+	if err := reconcileSnajpagentGoalPolicy(t.Context(), store, original, true, connect, connect, false,
 		func(ctx context.Context) error { return ctx.Err() }); err != nil {
 		t.Fatal(err)
 	}

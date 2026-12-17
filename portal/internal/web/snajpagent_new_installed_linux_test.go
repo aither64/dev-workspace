@@ -844,7 +844,7 @@ printf '%s\n' "$SNAJPAGENT_FIXTURE_MODELS"
 	run := func(endpoint snajpagentInitialInputEndpoint) (sessionlaunch.Progress, error) {
 		return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, peer, peer,
 			func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
-				return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, "", endpoint, snajpagentTrackingLocks{}, locks.receiptSHA256, locks.transition)
+				return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, "", endpoint, endpoint, snajpagentTrackingLocks{}, locks.receiptSHA256, locks.transition)
 			})
 	}
 	beforeCatalog := catalogReads
@@ -1139,7 +1139,7 @@ func TestInstalledSnajpagentHoldsUnissuedWorkerWithoutDirectoryProof(t *testing.
 			run := func(endpoint snajpagentInitialInputEndpoint) (sessionlaunch.Progress, error) {
 				return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, peer, peer,
 					func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
-						return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint, snajpagentTrackingLocks{}, locks.receiptSHA256, locks.transition)
+						return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint, endpoint, snajpagentTrackingLocks{}, locks.receiptSHA256, locks.transition)
 					})
 			}
 			contacted := 0

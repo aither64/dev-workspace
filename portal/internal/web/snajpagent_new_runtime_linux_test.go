@@ -384,6 +384,11 @@ func newPairedNewFixtureWithMenu(t *testing.T, storeVersion int, selectable bool
 
 func newPairedNewFixtureWithProviderMode(t *testing.T, storeVersion int, selectable, mixed bool) *pairedNewFixture {
 	t.Helper()
+	return newPairedNewFixtureWithGoals(t, storeVersion, selectable, mixed, false)
+}
+
+func newPairedNewFixtureWithGoals(t *testing.T, storeVersion int, selectable, mixed, automaticGoals bool) *pairedNewFixture {
+	t.Helper()
 	s, prepared, receipt, _ := snajpagentCompositionFixture(t)
 	receipt.Request.HostProvider = "fixture-gateway"
 	preparation := &prepared.Preparation
@@ -411,6 +416,10 @@ func newPairedNewFixtureWithProviderMode(t *testing.T, storeVersion int, selecta
 		preparation.Snapshot.ManagedTeam = team
 		preparation.Schema, preparation.InputVersion = managedTeamPreparationSchema, managedTeamPreparationSchema
 	}
+	if automaticGoals {
+		preparation.Snapshot.Input.AutomaticGoals = &automaticGoals
+		receipt.Request.AutomaticGoal, receipt.Snajpagent.GoalPolicyV1 = true, true
+	}
 	preparation.InputDigest = versionedPreparationDigest(preparation.Snapshot.Input, preparation.InputVersion)
 	preparation.SnapshotDigest = preparationDigest(preparation.Snapshot)
 	receipt.Request.PreparationDigest = preparation.SnapshotDigest
@@ -426,6 +435,7 @@ func newPairedNewFixtureWithProviderMode(t *testing.T, storeVersion int, selecta
 		services.CheckTeam = func(ctx context.Context) error { return ctx.Err() }
 		services.CheckNativeTeam = services.CheckTeam
 		services.CheckNativeTeamFallback = services.CheckTeam
+		services.CheckNativeTeamGoals, services.CheckGoalPolicy = services.CheckTeam, services.CheckTeam
 		services.CheckProviderMenu = services.CheckTeam
 		preparedConfig.INI, err = prepareSnajpagentFullFallbackConfig(provider, "lead", &menu)
 	case selectable:
