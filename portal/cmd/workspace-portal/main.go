@@ -946,6 +946,8 @@ type serveOptions struct {
 	trustedOrigins                                           trustedOriginValues
 	snajpagentReadAudience                                   workspaceRegistrationReader
 	clusterProviders                                         clusterProviderValues
+	compatibleServing                                        bool
+	serving                                                  *portalServingSelection
 }
 
 var clusterProviderName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -1001,6 +1003,7 @@ func newServeFlagSet() (*flag.FlagSet, *serveOptions) {
 	flags.StringVar(&options.registrationMarker, "registration-marker", "", "private host registration marker")
 	flags.StringVar(&options.hostProfile, "host-profile", "", "selected workspace host profile")
 	flags.StringVar(&options.transitionLock, "transition-lock", "", "host-wide runtime transition lock")
+	flags.BoolVar(&options.compatibleServing, "compatible-serving", false, "use the installed workspace serving selection")
 	flags.StringVar(&options.codexSocket, "codex-socket", codex.DefaultSocket(), "Codex App Server Unix socket")
 	flags.StringVar(&options.codexVersion, "codex-version", "", "Codex client version used by attached terminal sessions")
 	flags.StringVar(&options.gh, "gh", "gh", "GitHub CLI executable")
@@ -1044,6 +1047,11 @@ func serve(args []string) error {
 			return fmt.Errorf("%s must be absolute and canonical", flagName)
 		}
 	}
+	selection, err := openPortalServingSelection(*options)
+	if err != nil {
+		return err
+	}
+	options.serving = selection
 	piProviderConfig, piProviderError := loadServePiProviderConfiguration(options.packageRoot)
 	logger := log.New(os.Stderr, "workspace-portal: ", log.LstdFlags|log.LUTC)
 	stopContext, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -1061,8 +1069,31 @@ func serve(args []string) error {
 		logger.Print("installed snajpagent New authority is unavailable")
 	}
 	operatorConnection := installedPortalOperatorConnection(*options)
+	if selection := options.serving; selection != nil {
+		if operatorConnection == nil || snajpagentNew == nil || snajpagentNew.CheckHistoryPair == nil {
+			return errPortalServingSelection
+		}
+		checkPair := snajpagentNew.CheckHistoryPair
+		snajpagentNew.CheckHistoryPair = func(ctx context.Context) error {
+			if err := selection.check(); err != nil {
+				return err
+			}
+			return checkPair(ctx)
+		}
+		if selection.reader != "" {
+			snajpagentNew.OpenHistoryReader = selection.openHistoryReader
+		}
+	}
 	if snajpagentNew != nil && operatorConnection != nil {
 		snajpagentNew.CheckOperator = portalweb.RequireWorkspaceOperator
+	}
+	installed, catalogErr := agentteams.LoadInstalled(options.packageRoot)
+	var monitorExecutable string
+	if selection != nil {
+		if catalogErr != nil {
+			return catalogErr
+		}
+		monitorExecutable = filepath.Join(options.packageRoot, "bin", "workspace-portal")
 	}
 	naming := startNamingRuntime(options.packageRoot, options.unixSocket, options.workspaceName, options.codexVersion, logger)
 	closeNaming := sync.OnceFunc(func() { closePortalResource(logger, "naming", naming.Close) })
@@ -1076,12 +1107,12 @@ func serve(args []string) error {
 	closeHistory := sync.OnceFunc(func() { closePortalResource(logger, "history", history.Close) })
 	defer closeHistory()
 	codexClient := newCodexClientWithHistory(options.codexSocket, options.workspace, history, options.userStateRoot)
-	codexClient.HostProfile = options.hostProfile
-	if installed, loadErr := agentteams.LoadInstalled(options.packageRoot); loadErr == nil {
-		codexClient.RetryCatalog = installed.Catalog
-	}
 	closeClient := sync.OnceFunc(func() { closePortalResource(logger, "client", codexClient.Close) })
 	defer closeClient()
+	codexClient.HostProfile = options.hostProfile
+	if catalogErr == nil {
+		codexClient.RetryCatalog = installed.Catalog
+	}
 	application, err := portalweb.NewContext(stopContext, portalweb.Config{
 		ObserveActivity:    true,
 		QueueNoticeThreads: os.Getenv("DEV_WORKSPACE_QUEUE_NOTICE_THREADS"),
@@ -1101,7 +1132,7 @@ func serve(args []string) error {
 		NamingSocket: namingSocket, NamingModelCatalogFile: namingCatalog,
 		ClusterProviders: options.clusterProviders,
 		Logger:           logger, Codex: codexClient,
-		MonitorLaunchProof: monitorLaunchProof(options.workspace, options.userStateRoot, options.codexSocket),
+		MonitorLaunchProof: monitorLaunchProof(monitorExecutable, options.workspace, options.userStateRoot, options.codexSocket),
 
 		CheckWorkspaceRegistration:       checkRegistration,
 		CheckSnajpagentColdAdmission:     snajpagentColdAdmission,

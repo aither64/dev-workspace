@@ -1,0 +1,111 @@
+//go:build linux
+
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestPortalServingDeclaration(t *testing.T) {
+	root := "/nix/store/" + strings.Repeat("a", 32) + "-dev-workspace-runtime"
+	reader := "/nix/store/" + strings.Repeat("b", 32) + "-snajpagent-reader/bin/snajpagent"
+	options := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: root}
+	valid := portalServingDeclaration{Schema: 1, WorkspaceName: options.workspaceName, WorkspaceRoot: options.workspace,
+		RuntimeRoot: root, Reader: reader}
+	for _, name := range []string{"exact", "original-reader", "other-workspace", "other-root", "other-runtime", "wrong-reader"} {
+		t.Run(name, func(t *testing.T) {
+			decl := valid
+			switch name {
+			case "original-reader":
+				decl.Reader = ""
+			case "other-workspace":
+				decl.WorkspaceName = "other"
+			case "other-root":
+				decl.WorkspaceRoot = "/workspace/other"
+			case "other-runtime":
+				decl.RuntimeRoot = strings.Replace(root, "-runtime", "-other", 1)
+			case "wrong-reader":
+				decl.Reader = "/tmp/snajpagent"
+			}
+			data, err := json.Marshal(decl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := decodePortalServingDeclaration(data, options)
+			if name == "exact" || name == "original-reader" {
+				if err != nil || got != decl {
+					t.Fatalf("declared pair was refused: %v", err)
+				}
+			} else if err == nil {
+				t.Fatal("foreign pair was accepted")
+			}
+		})
+	}
+}
+
+func TestPortalServingSelectionRechecksProfileAndUnit(t *testing.T) {
+	directory := t.TempDir()
+	profile, unitLink := filepath.Join(directory, "profile"), filepath.Join(directory, "selected.service")
+	runtime, unit := filepath.Join(directory, "runtime"), filepath.Join(directory, "reviewed.service")
+	if err := os.Mkdir(runtime, 0700); err != nil {
+		t.Fatal(err)
+	}
+	relink := func(path, target string) {
+		t.Helper()
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	relink(profile, runtime)
+	relink(unitLink, unit)
+	stamp, err := readCommunicationProfileIdentity(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func() error { return checkPortalServingSelection(profile, stamp, runtime, unitLink, unit) }
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	relink(unitLink, unit+".other")
+	if check() == nil {
+		t.Fatal("replaced service link kept serving authority")
+	}
+	relink(unitLink, unit)
+	relink(profile, runtime)
+	if check() == nil {
+		t.Fatal("reselected profile kept stale authority")
+	}
+}
+
+func TestPortalServingReaderKeepsOriginalWriter(t *testing.T) {
+	writer := filepath.Join(t.TempDir(), "writer")
+	if err := os.WriteFile(writer, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reader := filepath.Join(t.TempDir(), "reader")
+	var withheld bool
+	selection := portalServingSelection{writer: writer, reader: reader, check: func() error {
+		if withheld {
+			return errPortalServingSelection
+		}
+		return nil
+	}}
+	if got, err := selection.openHistoryReader(t.Context(), writer); got != reader || err != nil {
+		t.Fatalf("original writer did not select the paired reader: %v", err)
+	}
+	if _, err := selection.openHistoryReader(t.Context(), reader); err == nil {
+		t.Fatal("reader was accepted as the writer")
+	}
+	withheld = true
+	if _, err := selection.openHistoryReader(t.Context(), writer); err == nil {
+		t.Fatal("withdrawn serving selection kept reader authority")
+	}
+}

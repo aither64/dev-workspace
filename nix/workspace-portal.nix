@@ -48,6 +48,7 @@
   piDirectProviderConfig ? null,
   piModelConfig ? null,
   providerFallbackConfig ? null,
+  portalServing ? null,
   tmux,
   userNamespace ? "dev-workspaces",
   util-linux,
@@ -56,6 +57,31 @@
   src,
 }:
 let
+  # A serving artifact cannot become the workspace runtime. Its instance unit
+  # and launcher bind the reviewed frontend to one existing runtime closure.
+  servingDeclaration =
+    if portalServing == null then null else
+    let reader = portalServing.historyReader or null;
+    in
+    assert lib.assertMsg (
+      builtins.isAttrs portalServing
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" ]) (builtins.attrNames portalServing)
+      && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
+      && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
+      && lib.isDerivation portalServing.runtimePackage
+      && (reader == null || (
+        builtins.attrNames reader == [ "package" "revision" ]
+        && lib.isDerivation reader.package
+        && builtins.match "[0-9a-f]{40}" reader.revision != null
+        && (reader.package.sourceRevision or null) == reader.revision
+      ))
+    ) "portal serving requires one exact workspace, runtime and optional reviewed reader";
+    writeText "workspace-portal-serving.json" (builtins.toJSON {
+      schema = 1;
+      inherit (portalServing) workspaceName workspaceRoot;
+      runtimeRoot = toString portalServing.runtimePackage;
+      reader = if reader == null then "" else "${reader.package}/bin/snajpagent";
+    });
   snajpagentRuntimeManifest = writeText "dev-workspace-snajpagent-runtime.json" (builtins.toJSON {
     schema = 1;
     host_launcher_contract = 1;
@@ -1057,6 +1083,18 @@ buildGoModule ({
       exit 1
     fi
     grep -q 'workspace activation is private' "$TMPDIR/hostile-activation"
+    ${lib.optionalString (servingDeclaration != null) ''
+      # Use the product unit's ordinary dependencies and shutdown behavior.
+      # Publish the unit for only the declared instance, outside the template
+      # directory scanned by ordinary profile installation.
+      install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving.json"
+      servingUnit="$out/share/dev-workspace/portal-serving/workspace-portal@${portalServing.workspaceName}.service"
+      install -Dm644 "$out/share/systemd/user/workspace-portal@.service" "$servingUnit"
+      substituteInPlace "$servingUnit" --replace-fail \
+        '%h/.local/state/${userNamespace}/profile/bin/workspace-host run-portal %i' \
+        "$out/bin/workspace-portal-serving run-selected-portal %i"
+      mv "$out/bin/workspace-host" "$out/bin/workspace-portal-serving"
+    ''}
   '';
 
   passthru.rubyChecks = rubyChecks.checks // {

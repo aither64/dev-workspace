@@ -246,6 +246,33 @@ helper rechecks the unit and cgroup before each new start. Broader package
 transitions and recovery of a previously unproved invocation after a boot
 change require a separate controller procedure.
 
+## Compatible portal serving
+
+A serving package can update the portal for one registered workspace while
+its selected runtime continues to own the router, native supervisors, workers,
+providers and saved sessions. The package declaration binds `workspaceName`,
+`workspaceRoot` and `runtimePackage`. An optional `historyReader` supplies
+the exact reviewed native package and source revision for protected History
+display. The original executable and writer proof still govern runtime
+actions, lifecycle and archive recovery. Use the same qualified display
+reader across active and idle pages when that reader is installed.
+
+Keep the original runtime and serving outputs rooted for as long as the
+selection is in use. Run the serving package's
+`bin/workspace-portal-serving portal-serving install` to replace the
+workspace portal instance's packaged unit entry. This stops and starts that
+portal service under the existing transition lock. The launcher checks the
+original profile and existing workspace registration before starting the
+reviewed executable. Operator admission continues to verify the original
+router and helper process identities.
+
+Verify portal readiness through its registered route before using it. Retry
+the same install after an interrupted service start. Use
+`bin/workspace-portal-serving portal-serving restore` from the same package
+to return the workspace to its original portal unit. Restore the ordinary
+unit before a later runtime transition. Reopen expired browser scopes through
+the workspace landing page.
+
 ## Source verification
 
 ```sh

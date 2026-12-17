@@ -122,18 +122,28 @@ func installedPortalOperatorConnection(options serveOptions) func(context.Contex
 	}
 	executable := filepath.Join(options.packageRoot, "bin", "workspace-portal")
 	router := filepath.Join(filepath.Dir(group), "workspace-router.service")
-	allow := portalOperatorPolicy(executable, router, uint32(os.Geteuid()))
+	serving := executable
+	if selection := options.serving; selection != nil {
+		serving = selection.executable
+	}
+	allow := portalOperatorPolicy(serving, executable, router, uint32(os.Geteuid()))
 	if allow == nil {
 		return nil
+	}
+	if selection := options.serving; selection != nil {
+		return workspaceOperatorConnection(func(peer operatorPeer) bool {
+			return selection.check() == nil && allow(peer)
+		})
 	}
 	return workspaceOperatorConnection(allow)
 }
 
-func portalOperatorPolicy(executable, router string, uid uint32) func(operatorPeer) bool {
-	app, err := os.Stat(executable)
+func portalOperatorPolicy(serving, original, router string, uid uint32) func(operatorPeer) bool {
+	app, err := os.Stat(serving)
+	peerApp, peerErr := os.Stat(original)
 	self, selfErr := os.Stat("/proc/self/exe")
 	hostMount, mountErr := os.Stat("/proc/self/ns/mnt")
-	if err != nil || selfErr != nil || mountErr != nil || !os.SameFile(app, self) {
+	if err != nil || peerErr != nil || selfErr != nil || mountErr != nil || !os.SameFile(app, self) {
 		return nil
 	}
 	return func(peer operatorPeer) bool {
@@ -142,7 +152,7 @@ func portalOperatorPolicy(executable, router string, uid uint32) func(operatorPe
 		}
 		proc := fmt.Sprintf("/proc/%d", peer.Pid)
 		binary, err := os.Stat(filepath.Join(proc, "exe"))
-		if err != nil || !os.SameFile(binary, app) {
+		if err != nil || !os.SameFile(binary, peerApp) {
 			return false
 		}
 		if peer.cgroup == router {

@@ -92,6 +92,7 @@
           piDirectProviderConfig ? null,
           piModelConfig ? null,
           providerFallbackConfig ? null,
+          portalServing ? null,
           snajpagentTerminalAttachRevision ? null,
           snajpagentCodexEnrollmentRevision ? null,
           snajpagentManagedNewRevision ? null,
@@ -171,6 +172,7 @@
             piDirectProviderConfig
             piModelConfig
             providerFallbackConfig
+            portalServing
             userNamespace
             ;
         };

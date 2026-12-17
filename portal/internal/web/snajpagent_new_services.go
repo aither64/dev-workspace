@@ -54,6 +54,9 @@ type SnajpagentNewServices struct {
 	// pair. It admits no action. The Web caller independently checks ingress
 	// and the installed audience under its transition lock.
 	CheckHistoryPair func(context.Context) error
+	// OpenHistoryReader qualifies a passive display helper for the proved writer.
+	// A nil callback keeps the original reader and grants no live display mode.
+	OpenHistoryReader func(context.Context, string) (string, error)
 	// CheckStop admits a fresh protected Stop. CheckStopRecovery admits only
 	// reconciliation of an exact retained Stop slot. Both are installed Web
 	// checks and grant nothing to CLI or legacy callers.

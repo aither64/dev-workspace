@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -45,7 +46,7 @@ func TestWorkspaceOperatorUnixProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy := portalOperatorPolicy("/proc/self/exe", filepath.Join(filepath.Dir(group), "workspace-router.service"), uint32(os.Geteuid()))
+	policy := portalOperatorPolicy("/proc/self/exe", "/proc/self/exe", filepath.Join(filepath.Dir(group), "workspace-router.service"), uint32(os.Geteuid()))
 	if policy == nil {
 		t.Fatal("could not establish fixture executable and mount identity")
 	}
@@ -109,5 +110,34 @@ func TestWorkspaceOperatorRouterIngress(t *testing.T) {
 	handler.ServeHTTP(proved, r.WithContext(ctx))
 	if proved.Code != http.StatusNoContent || upstreamRequests != 1 {
 		t.Fatal("ordinary routed request failed after ingress admission")
+	}
+}
+
+func TestPortalOperatorSeparatesServingAndOriginalPeerInodes(t *testing.T) {
+	original, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(original, "5")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	}()
+	const router = "/user.slice/workspace-router.service"
+	uid := uint32(os.Geteuid())
+	policy := portalOperatorPolicy("/proc/self/exe", original, router, uid)
+	if policy == nil {
+		t.Fatal("distinct installed executables refused")
+	}
+	trusted := operatorPeer{Ucred: unix.Ucred{Pid: int32(child.Process.Pid), Uid: uid}, cgroup: router}
+	if !policy(trusted) {
+		t.Fatal("original router executable refused")
+	}
+	trusted.Pid = int32(os.Getpid())
+	if policy(trusted) || portalOperatorPolicy(original, "/proc/self/exe", router, uid) != nil {
+		t.Fatal("serving executable could inherit original peer identity")
 	}
 }

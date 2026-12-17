@@ -453,6 +453,8 @@ module DevWorkspaceHost
         activate(argv)
       when 'run-router' then run_router(argv)
       when 'run-portal' then run_portal(argv)
+      when 'run-selected-portal' then run_selected_portal(argv)
+      when 'portal-serving' then portal_serving(argv)
       when 'run-saved-scope'
         entry = instance_argument(argv, 'run-saved-scope')
         runtime = instance_runtime(entry)
@@ -2058,7 +2060,7 @@ module DevWorkspaceHost
       )
     end
 
-    def run_portal(argv)
+    def run_portal(argv, runtime_package: package_root, compatible_serving: false)
       entry = instance_argument(argv, 'run-portal')
       runtime = instance_runtime(entry)
       workspace = workspace_configuration(entry)
@@ -2070,18 +2072,19 @@ module DevWorkspaceHost
         'DEV_WORKSPACES_CONFIG' => File.expand_path(@config),
         'DEV_WORKSPACES_STATE' => @state
       )
+      codex = compatible_serving ? active_codex(runtime_package) : active_codex
       arguments = [
         'serve',
         '--workspace', entry.fetch('root'), '--base-url', "https://#{entry.fetch('hostname')}",
         '--display-label', workspace.fetch('displayLabel'),
         '--host-label', workspace.fetch('hostLabel'),
-        '--unix-socket', runtime.fetch(:portal), '--dev-session', File.join(package_root, 'bin/dev-session'),
+        '--unix-socket', runtime.fetch(:portal), '--dev-session', File.join(runtime_package, 'bin/dev-session'),
         '--authority-dir', runtime.fetch(:authority), '--user-state-root', @state,
-        '--package-root', package_root, '--workspace-name', entry.fetch('name'),
+        '--package-root', runtime_package, '--workspace-name', entry.fetch('name'),
         '--registration-marker', registration_marker_path(entry),
         '--codex-socket', runtime.fetch(:codex),
         '--host-profile', @profile, '--transition-lock', transition_lock_file,
-        '--codex-version', codex_version(active_codex), '--tmux', find_command('tmux')
+        '--codex-version', codex_version(codex), '--tmux', find_command('tmux')
       ]
       pi_auth_dir = @env['DEV_WORKSPACES_PI_AUTH_DIR']
       arguments.concat(['--pi-auth-dir', pi_auth_dir]) if pi_auth_dir && !pi_auth_dir.empty?
@@ -2093,7 +2096,8 @@ module DevWorkspaceHost
       unless workspace.fetch('sshHost').empty?
         arguments.concat(['--ssh-host', workspace.fetch('sshHost')])
       end
-      catalog = extension_catalog
+      arguments << '--compatible-serving' if compatible_serving
+      catalog = compatible_serving ? extension_catalog(runtime_package) : extension_catalog
       workspace.fetch('developmentClusterProviders').each do |provider_id|
         provider = catalog.cluster_providers.fetch(provider_id)
         arguments.concat([
@@ -2102,6 +2106,105 @@ module DevWorkspaceHost
         ])
       end
       exec(environment, File.join(package_root, 'bin/workspace-portal'), *arguments)
+    end
+
+    def portal_serving_declaration
+      root = File.realpath(package_root)
+      path = File.join(root, 'share/dev-workspace/portal-serving.json')
+      data = parse_strict_json_object(File.binread(path, 16 * 1024 + 1), 'portal serving declaration', 16 * 1024)
+      valid = data.keys.sort == %w[reader runtimeRoot schema workspaceName workspaceRoot] &&
+              data['schema'] == 1 && data['workspaceName'].is_a?(String) && NAME.match?(data['workspaceName']) &&
+              data['workspaceRoot'].is_a?(String) && data['runtimeRoot'].is_a?(String) &&
+              data['reader'].is_a?(String) && canonical_absolute_path?(data['workspaceRoot']) &&
+              data['runtimeRoot'].match?(%r{\A/nix/store/[a-z0-9]{32}-[^/]+\z}) &&
+              data['runtimeRoot'] != root && root.match?(%r{\A/nix/store/[a-z0-9]{32}-[^/]+\z})
+      raise Error, 'portal serving declaration is invalid' unless valid
+
+      unit = "workspace-portal@#{data.fetch('workspaceName')}.service"
+      unit_file = File.join(root, 'share/dev-workspace/portal-serving', unit)
+      unit_link = File.join(@home, '.config/systemd/user', unit)
+      unless File.file?(unit_file) && File.realpath(unit_file) == unit_file &&
+             File.executable?(File.join(root, 'bin/workspace-portal'))
+        raise Error, 'portal serving package is incomplete'
+      end
+
+      [data, unit, unit_file, unit_link]
+    end
+
+    def require_portal_serving_runtime!(declaration)
+      runtime = declaration.fetch('runtimeRoot')
+      entry = instance_argument([declaration.fetch('workspaceName')], 'portal-serving')
+      unless entry.fetch('root') == declaration.fetch('workspaceRoot') && profile_selects_package?(runtime) &&
+             File.executable?(File.join(runtime, 'bin/workspace-host')) &&
+             File.executable?(File.join(runtime, 'bin/workspace-portal'))
+        raise Error, 'portal serving workspace or runtime changed'
+      end
+      runtime
+    end
+
+    def run_selected_portal(argv)
+      declaration, _, unit_file, unit_link = portal_serving_declaration
+      unless argv == [declaration.fetch('workspaceName')] && File.symlink?(unit_link) &&
+             File.readlink(unit_link) == unit_file
+        raise Error, 'portal serving selection is not installed for this workspace'
+      end
+      runtime = require_portal_serving_runtime!(declaration)
+      run_portal(argv, runtime_package: runtime, compatible_serving: true)
+    end
+
+    def portal_serving(argv)
+      unless [%w[install], %w[restore]].include?(argv)
+        raise Error, 'Usage: workspace-portal-serving portal-serving install|restore'
+      end
+      installing = argv.fetch(0) == 'install'
+      declaration, unit, unit_file, unit_link = portal_serving_declaration
+      with_candidate_generation_lock do
+        runtime = require_portal_serving_runtime!(declaration)
+        raise Error, 'workspace runtime transition is pending' if pending_codex_update
+
+        stock = File.join(runtime, 'share/systemd/user/workspace-portal@.service')
+        stock_link = File.join(File.dirname(unit_link), 'workspace-portal@.service')
+        unless File.file?(stock) && File.realpath(stock_link) == stock
+          raise Error, 'original workspace portal unit is unavailable'
+        end
+        if File.symlink?(unit_link)
+          target = File.readlink(unit_link)
+          stock_targets = [stock, stock_link, File.join(@profile, 'share/systemd/user/workspace-portal@.service')]
+          unless target == unit_file || (installing && stock_targets.include?(File.expand_path(target, File.dirname(unit_link))))
+            raise Error, 'portal serving selection does not own the installed unit'
+          end
+        elsif File.exist?(unit_link)
+          raise Error, 'portal serving selection does not own the installed unit'
+        end
+
+        state = portal_service_state(unit)
+        unless %w[active inactive failed].include?(state.fetch('ActiveState')) && state.fetch('ControlPID') == '0'
+          raise Error, 'portal service is not settled'
+        end
+        selected = File.symlink?(unit_link) && File.readlink(unit_link) == unit_file
+        desired = File.join(installing ? package_root : runtime, 'bin/workspace-portal')
+        if selected == installing && state.fetch('ActiveState') == 'active' &&
+           state.fetch('MainPID').match?(/\A[1-9][0-9]*\z/) &&
+           File.identical?("/proc/#{state.fetch('MainPID')}/exe", desired)
+          next
+        end
+        if state.fetch('ActiveState') == 'active'
+          system! 'systemctl', '--user', 'stop', unit
+          stopped = portal_service_state(unit)
+          unless %w[inactive failed].include?(stopped.fetch('ActiveState')) &&
+                 stopped.fetch('MainPID') == '0' && stopped.fetch('ControlPID') == '0'
+            raise Error, 'portal service did not drain'
+          end
+        end
+        require_portal_serving_runtime!(declaration)
+        if installing && !selected
+          atomic_symlink(unit_file, unit_link)
+        elsif !installing
+          remove_exact_link(unit_link, unit_file)
+        end
+        system! 'systemctl', '--user', 'daemon-reload'
+        system! 'systemctl', '--user', 'start', unit
+      end
     end
 
     def workspace_configuration(entry, registered: true)
@@ -4958,10 +5061,10 @@ module DevWorkspaceHost
       generation
     end
 
-    def active_codex
+    def active_codex(package = package_root)
       root = File.join(@state, 'codex/current')
       candidate = File.join(root, 'bin/codex')
-      File.executable?(candidate) ? candidate : @system_codex
+      File.executable?(candidate) ? candidate : (package == package_root ? @system_codex : codex_for_package(package))
     end
 
     # The registry identity, not the invoking CLI environment, owns native state.
