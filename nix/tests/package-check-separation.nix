@@ -59,6 +59,9 @@ let
   withNativeTeam = withManagedSession.override {
     snajpagentNativeTeamRevision = native.sourceRevision;
   };
+  withNativeTeamGoals = withNativeTeam.override {
+    snajpagentNativeTeamGoalsRevision = native.sourceRevision;
+  };
   nativeTeamMarker = "snajpagent-native-team.json";
   nativeTeamProbe = "tests/test_managed_team_irc.py";
   hasNativeTeamProof = package:
@@ -68,10 +71,26 @@ let
       && lib.hasInfix ''"$out/bin/snajpagent"'' (lib.last segments)
       && lib.hasInfix "install -Dm444" (lib.last segments)
       && lib.hasInfix nativeTeamMarker (lib.last segments);
+  nativeTeamGoalsMarker = "snajpagent-native-team-goals.json";
+  hasNativeTeamGoalsProof = package:
+    let
+      installedBinary = builtins.unsafeDiscardStringContext "${native}/bin/snajpagent";
+      fixture = builtins.unsafeDiscardStringContext "${native.src}/${nativeTeamProbe}";
+      stages = lib.splitString ''"${fixture}" "$out/bin/snajpagent" goals'' package.postFixup;
+    in builtins.length stages == 2
+      && lib.hasInfix ''test -f "$out/share/dev-workspace/${nativeTeamMarker}"'' (builtins.head stages)
+      && lib.hasInfix ''test "$(readlink "$out/bin/snajpagent")" = ${installedBinary}'' (builtins.head stages)
+      && lib.hasInfix ''grep -Fxq 'managed Team goal policy package proof passed' "$goals_tmp/proof.log"'' (lib.last stages)
+      && lib.hasInfix '' '{"schema":1,"native_team_goals_contract":1}' >"$goals_tmp/marker.json"'' (lib.last stages)
+      && lib.hasInfix ''install -Dm444 "$goals_tmp/marker.json" "$out/share/dev-workspace/${nativeTeamGoalsMarker}"'' (lib.last stages);
   nativeTeamFallbackMarker = "snajpagent-native-team-fallback.json";
   nativeTeamFallbackProbe = "tests/test_managed_team_fallback.py";
-  nativeTeamFallbackRevision = "2b177b849d910b9a2857a747448f402af13d73de";
-  nativeTeamFallbackSHA256 = "01ed3d0b531221ce4728c510bfaa6357c6fc82f254b3fa2a8a59064b53a3a5b3";
+  nativeDirectRevision = "3fd5bbef2f160f4ef6cde9072206de9b4bc63056";
+  nativeDirectSHA256 = "56fbe69519c300297319b99ddcb495318be8bd43087df15e8508ad93b7e520cf";
+  nativeTeamFallbackSHA256 = {
+    "2b177b849d910b9a2857a747448f402af13d73de" = "01ed3d0b531221ce4728c510bfaa6357c6fc82f254b3fa2a8a59064b53a3a5b3";
+    ${nativeDirectRevision} = nativeDirectSHA256;
+  }.${native.sourceRevision} or null;
   hasNativeTeamFallbackProof = package:
     let
       installedBinary = builtins.unsafeDiscardStringContext "${native}/bin/snajpagent";
@@ -87,6 +106,26 @@ let
       && lib.hasInfix "sha256sum --check" (builtins.head marker)
       && lib.hasInfix '' '{"schema":1,"native_team_fallback_contract":1}' >"$fallback_marker"'' (lib.last marker)
       && lib.hasInfix ''chmod 0444 "$fallback_marker"'' (lib.last marker);
+  nativeDirectMarker = "snajpagent-native-direct.json";
+  withNativeDirect = withManagedSession.override {
+    snajpagentNativeDirectRevision = native.sourceRevision;
+  };
+  withNativeTeamGoalsAndDirect = withNativeTeamGoals.override {
+    snajpagentNativeDirectRevision = native.sourceRevision;
+  };
+  hasNativeDirectProof = package:
+    let
+      installedBinary = builtins.unsafeDiscardStringContext "${native}/bin/snajpagent";
+      lockedFixture = builtins.unsafeDiscardStringContext "${native.src}/${nativeTeamFallbackProbe}";
+      stages = lib.splitString nativeDirectMarker package.postFixup;
+    in builtins.length stages == 2
+      && lib.hasInfix ''test -f "$out/share/dev-workspace/snajpagent-managed-session.json"'' (builtins.head stages)
+      && lib.hasInfix ''test "$(readlink "$out/bin/snajpagent")" = ${installedBinary}'' (builtins.head stages)
+      && lib.hasInfix "test -f ${lib.escapeShellArg lockedFixture}" (builtins.head stages)
+      && lib.hasInfix '' '${nativeDirectSHA256}' "$out/bin/snajpagent" |'' (builtins.head stages)
+      && lib.hasInfix "sha256sum --check" (builtins.head stages)
+      && lib.hasInfix '' '{"schema":1,"native_direct_contract":1}' >"$direct_marker"'' (lib.last stages)
+      && lib.hasInfix ''chmod 0444 "$direct_marker"'' (lib.last stages);
   downstreamManagedSession = package.override {
     snajpagentPackage = native;
     snajpagentManagedSessionRevision = native.sourceRevision;
@@ -262,9 +301,30 @@ assert !(lib.hasInfix nativeTeamMarker withManagedSession.postFixup ||
   lib.hasInfix nativeTeamMarker withNativeTeam.postInstall);
 assert hasNativeTeamProof withNativeTeam && hasManagedSessionProof withNativeTeam &&
   usesFixedNativeLink withNativeTeam && !withNativeTeam.doCheck && noTestInputs withNativeTeam;
+assert rejects (withManagedSession.override { snajpagentNativeTeamGoalsRevision = native.sourceRevision; });
+assert rejects (withNativeTeamGoals.override { snajpagentNativeTeamGoalsRevision = wrongRevision; });
+assert rejects (withNativeTeamGoals.override { snajpagentPackage = mismatchedNative; });
+assert !(lib.hasInfix nativeTeamGoalsMarker withNativeTeam.postFixup ||
+  lib.hasInfix nativeTeamGoalsMarker withNativeTeamGoals.postInstall);
+assert hasNativeTeamGoalsProof withNativeTeamGoals && hasManagedSessionProof withNativeTeamGoals &&
+  usesFixedNativeLink withNativeTeamGoals && !withNativeTeamGoals.doCheck && noTestInputs withNativeTeamGoals;
+assert !(lib.hasInfix nativeDirectMarker withNativeTeamGoals.postFixup);
+assert rejects (withNativeDirect.override { snajpagentManagedSessionRevision = null; });
+assert rejects (withNativeDirect.override { snajpagentNativeDirectRevision = wrongRevision; });
+assert rejects (withNativeDirect.override { snajpagentPackage = mismatchedNative; });
+assert if native.sourceRevision == nativeDirectRevision then
+  hasNativeDirectProof withNativeDirect && hasManagedSessionProof withNativeDirect
+    && usesFixedNativeLink withNativeDirect && noTestInputs withNativeDirect
+    && !(lib.hasInfix nativeTeamMarker withNativeDirect.postFixup
+      || lib.hasInfix nativeTeamGoalsMarker withNativeDirect.postFixup
+      || lib.hasInfix nativeTeamFallbackMarker withNativeDirect.postFixup)
+    && hasNativeTeamGoalsProof withNativeTeamGoalsAndDirect
+    && hasNativeDirectProof withNativeTeamGoalsAndDirect
+    && lib.hasInfix nativeTeamFallbackMarker withNativeTeamGoalsAndDirect.postFixup
+else rejects withNativeDirect;
 assert !(lib.hasInfix nativeTeamFallbackMarker withManagedSession.postFixup ||
   lib.hasInfix nativeTeamFallbackMarker withNativeTeam.postInstall);
-assert if native.sourceRevision == nativeTeamFallbackRevision then
+assert if nativeTeamFallbackSHA256 != null then
   hasNativeTeamFallbackProof withNativeTeam
 else !(lib.hasInfix nativeTeamFallbackMarker withNativeTeam.postFixup ||
   lib.hasInfix nativeTeamFallbackProbe withNativeTeam.postFixup);

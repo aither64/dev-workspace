@@ -98,6 +98,8 @@
           snajpagentGatewayTurnsRevision ? null,
           snajpagentManagedSessionRevision ? null,
           snajpagentNativeTeamRevision ? null,
+          snajpagentNativeTeamGoalsRevision ? null,
+          snajpagentNativeDirectRevision ? null,
           userNamespace ? "dev-workspaces",
         }:
         let
@@ -154,6 +156,8 @@
             snajpagentPackage
             snajpagentManagedSessionRevision
             snajpagentNativeTeamRevision
+            snajpagentNativeTeamGoalsRevision
+            snajpagentNativeDirectRevision
             ;
           inherit
             activationEnvironmentAliases

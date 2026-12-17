@@ -148,6 +148,21 @@ check. It says nothing about a workspace's current login or model access.
 The option defaults to `null` and works independently of terminal attach.
 If you enable both checks, use the same revision for both.
 
+For lead-managed goals in a fixed Full Team, pass
+`snajpagentNativeTeamGoalsRevision` with the same full locked revision as
+`snajpagentManagedSessionRevision` and `snajpagentNativeTeamRevision`.
+The package runs the Full Team goal policy check against the installed
+native executable and writes
+`share/dev-workspace/snajpagent-native-team-goals.json` after it passes.
+The option defaults to `null`. Workspaces grant goal access separately
+and operators choose whether to enable automatic goals in New.
+
+For managed direct subscription, set `snajpagentNativeDirectRevision` to
+the same full locked revision as `snajpagentManagedSessionRevision`. The
+package verifies the exact executable against the direct controls'
+qualified digest before writing `share/dev-workspace/snajpagent-native-direct.json`.
+The option defaults to `null`. Full Team also requires its Team proof.
+
 If `portal` names the dev-workspace input, setting
 `portal.inputs.snajpagent.follows = "native"` also selects the standalone
 `portal.packages.${system}.snajpagent` in that consumer graph. The stock

@@ -37,6 +37,8 @@
   snajpagentPackage ? null,
   snajpagentManagedSessionRevision ? null,
   snajpagentNativeTeamRevision ? null,
+  snajpagentNativeTeamGoalsRevision ? null,
+  snajpagentNativeDirectRevision ? null,
   systemd,
   teamConfig ? null,
   coordinationConfig ? null,
@@ -63,8 +65,26 @@ let
   # Validate the effective package here, including after a caller uses override.
   managedSessionPackage = lockedLinuxNative "managed session" snajpagentManagedSessionRevision;
   nativeTeamPackage = lockedLinuxNative "native Team" snajpagentNativeTeamRevision;
+  nativeTeamGoalsPackage = lockedLinuxNative "native Team goals" snajpagentNativeTeamGoalsRevision;
+  nativeDirectPackage = lockedLinuxNative "native direct subscription" snajpagentNativeDirectRevision;
+  # These proofs exercise real credential xattrs on the exact packaged native
+  # executable outside the Nix sandbox. Each marker keeps its own proof.
+  nativeProofs = {
+    "2b177b849d910b9a2857a747448f402af13d73de" = {
+      sha256 = "01ed3d0b531221ce4728c510bfaa6357c6fc82f254b3fa2a8a59064b53a3a5b3";
+      teamFallback = true;
+    };
+    "3fd5bbef2f160f4ef6cde9072206de9b4bc63056" = {
+      sha256 = "56fbe69519c300297319b99ddcb495318be8bd43087df15e8508ad93b7e520cf";
+      teamFallback = true;
+      directSubscription = true;
+    };
+  };
+  nativeProof =
+    if managedSessionPackage == null then { }
+    else nativeProofs.${managedSessionPackage.sourceRevision} or { };
   nativeTeamFallbackQualified = nativeTeamPackage != null
-    && nativeTeamPackage.sourceRevision == "2b177b849d910b9a2857a747448f402af13d73de";
+    && (nativeProof.teamFallback or false);
   attachPackage =
     if standaloneAttach != null then standaloneAttach.package else managedSessionPackage;
   attachLocales = if standaloneAttach != null then standaloneAttach.glibcLocales else nativeLocales;
@@ -419,6 +439,21 @@ assert lib.assertMsg (
     && usesCanonicalNative nativeTeamPackage
   )
 ) "snajpagent native Team requires the exact locked managed session executable";
+assert lib.assertMsg (
+  nativeTeamGoalsPackage == null || (
+    nativeTeamPackage != null
+    && nativeTeamGoalsPackage.drvPath == nativeTeamPackage.drvPath
+    && nativeTeamGoalsPackage.outPath == nativeTeamPackage.outPath
+  )
+) "snajpagent native Team goals require the exact locked native Team executable";
+assert lib.assertMsg (
+  nativeDirectPackage == null || (
+    managedSessionPackage != null
+    && nativeDirectPackage.drvPath == managedSessionPackage.drvPath
+    && nativeDirectPackage.outPath == managedSessionPackage.outPath
+    && (nativeProof.directSubscription or false)
+  )
+) "snajpagent native direct subscription requires a proved locked managed session executable";
 assert lib.assertMsg (
   gatewayTurnsPackage == null || (managedNewPackage != null && usesCanonicalNative gatewayTurnsPackage)
 ) "snajpagent gateway turns require managed New with the canonical locked native derivation and output";
@@ -909,11 +944,43 @@ buildGoModule ({
         test -f ${lib.escapeShellArg "${nativeTeamPackage.src}/tests/test_managed_team_fallback.py"}
         # Before updating the revision and digest, run this fixture against the
         # packaged executable outside the Nix build sandbox. It needs real xattrs.
-        printf '%s  %s\n' '01ed3d0b531221ce4728c510bfaa6357c6fc82f254b3fa2a8a59064b53a3a5b3' "$out/bin/snajpagent" | \
+        printf '%s  %s\n' '${nativeProof.sha256}' "$out/bin/snajpagent" | \
           ${coreutils}/bin/sha256sum --check
         fallback_marker="$out/share/dev-workspace/snajpagent-native-team-fallback.json"
         printf '%s\n' '{"schema":1,"native_team_fallback_contract":1}' >"$fallback_marker"
         chmod 0444 "$fallback_marker"
+      )
+    ''}${lib.optionalString (nativeTeamGoalsPackage != null) ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-managed-session.json"
+        test -f "$out/share/dev-workspace/snajpagent-native-team.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${nativeTeamGoalsPackage}/bin/snajpagent
+        goals_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-goals.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$goals_tmp"' EXIT
+        if ! ${coreutils}/bin/timeout --kill-after=5s 90s \
+          ${coreutils}/bin/env -i HOME="$goals_tmp" TMPDIR="$goals_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
+          ${python3}/bin/python3 "${nativeTeamGoalsPackage.src}/tests/test_managed_team_irc.py" "$out/bin/snajpagent" goals \
+          >"$goals_tmp/proof.log" 2>&1 ||
+          ! grep -Fxq 'managed Team goal policy package proof passed' "$goals_tmp/proof.log"; then
+          cat "$goals_tmp/proof.log" >&2
+          exit 1
+        fi
+        printf '%s\n' '{"schema":1,"native_team_goals_contract":1}' >"$goals_tmp/marker.json"
+        install -Dm444 "$goals_tmp/marker.json" "$out/share/dev-workspace/snajpagent-native-team-goals.json"
+      )
+    ''}${lib.optionalString (nativeDirectPackage != null) ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-managed-session.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${nativeDirectPackage}/bin/snajpagent
+        test -f ${lib.escapeShellArg "${nativeDirectPackage.src}/tests/test_managed_team_fallback.py"}
+        printf '%s  %s\n' '${nativeProof.sha256}' "$out/bin/snajpagent" | \
+          ${coreutils}/bin/sha256sum --check
+        direct_marker="$out/share/dev-workspace/snajpagent-native-direct.json"
+        printf '%s\n' '{"schema":1,"native_direct_contract":1}' >"$direct_marker"
+        chmod 0444 "$direct_marker"
       )
     ''}
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"
