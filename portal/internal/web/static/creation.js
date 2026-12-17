@@ -1,6 +1,8 @@
 (async () => {
   "use strict";
   const waitingForLeadNotice = "At the last check, the portal had saved your prompt but hadn’t sent it. The lead hadn’t confirmed it was ready.";
+  const roomUnavailableNotice = "The team’s IRC room is unavailable.";
+  const roomUnavailableWithoutRetry = `${roomUnavailableNotice} If the conversation is in your session list, you can still open it there.`;
   const phaseLabel = (next) => ({
     accepting: "Saving the request and files…",
     naming: "Choosing a session name…",
@@ -14,13 +16,17 @@
     const destination = helpers.sessionURL(next);
     if (next.state === "ready" && !destination) throw new Error("Unable to confirm the recorded session destination.");
     // Managed New has a saved input. Its lead must be proved before that input can be sent.
-    const waitingForLead = identity.backend === "snajpagent" && next.state === "paused" &&
-      next.phase === "initializing" && next.detail === "worker-issued";
+    const managedPause = identity.backend === "snajpagent" && next.state === "paused" && next.phase === "initializing";
+    const waitingForLead = managedPause && next.detail === "worker-issued";
+    const roomUnavailable = managedPause && next.detail === "room-startup";
+    let notice = "";
+    if (waitingForLead) notice = waitingForLeadNotice;
+    if (roomUnavailable) notice = next.canRetry === false ? roomUnavailableWithoutRetry : roomUnavailableNotice;
     return {
       destination,
-      phase: waitingForLead ? waitingForLeadNotice :
-        next.phase === "initializing" && typeof next.detail === "string" && next.detail ? next.detail : phaseLabel(next),
-      error: waitingForLead ? "" : next.error,
+      roomUnavailable,
+      phase: notice || (next.phase === "initializing" && typeof next.detail === "string" && next.detail ? next.detail : phaseLabel(next)),
+      error: notice ? "" : next.error,
       retry: next.canRetry !== false && ["failed", "paused"].includes(next.state),
       canSetName: next.canSetName === true && ["failed", "paused"].includes(next.state),
       stopped: ["gone", "conflict", "cancelled"].includes(next.state),
@@ -137,7 +143,7 @@
     retry.hidden = retry.disabled = true;
     if (nameForm) nameForm.hidden = true;
     if (!keepPausedStatus) {
-      if (phase.textContent === waitingForLeadNotice) phase.textContent = "";
+      if ([waitingForLeadNotice, roomUnavailableNotice, roomUnavailableWithoutRetry].includes(phase.textContent)) phase.textContent = "";
       showError("Unable to read initialization status.");
     }
   }
@@ -159,9 +165,9 @@
     stopped = Boolean(presentation?.stopped);
     title.textContent = ["running", "accepting", "handed_off"].includes(next.state) ? "Creating session" :
       next.state === "gone" ? "Session is no longer available" :
-      next.state === "conflict" ? "Session request needs attention" :
+      next.state === "conflict" || presentation?.roomUnavailable ? "Session request needs attention" :
       next.state === "cancelled" ? "Session was not created" : "Initialization stopped";
-    leaveNote.hidden = stopped || next.state === "cancelled" || presentation?.canSetName;
+    leaveNote.hidden = stopped || next.state === "cancelled" || presentation?.canSetName || presentation?.roomUnavailable;
     const phaseText = requestId ? presentation.phase : next.phase;
     if (phase.textContent !== phaseText) phase.textContent = phaseText;
     const startedAt = requestId ? identity.startedAt : next.startedAt;

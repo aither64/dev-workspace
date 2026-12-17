@@ -147,7 +147,7 @@ func TestManagedNewSettingsBrowser(t *testing.T) {
 	})
 	web.StartTLS()
 	defer web.Close()
-	for _, mode := range []string{"unavailable", "models", "draft-pair", "catalog-old-success", "catalog-old-failure", "uploads", "progress", "progress-retry"} {
+	for _, mode := range []string{"unavailable", "models", "draft-pair", "catalog-old-success", "catalog-old-failure", "uploads", "progress", "progress-retry", "progress-room"} {
 		t.Run(mode, func(t *testing.T) {
 			command := exec.Command("node", "creation_settings_browser_test.cjs", web.URL, "snajpagent-controls", mode)
 			if output, err := command.CombinedOutput(); err != nil {

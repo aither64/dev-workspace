@@ -83,15 +83,17 @@ async function managedNewControls(page, mode) {
   });
 
   try {
-    if (mode === "progress" || mode === "progress-retry") {
-      let response = "paused";
+    if (mode === "progress" || mode === "progress-retry" || mode === "progress-room") {
+      const room = mode === "progress-room";
+      let response = room ? "room-unavailable" : "paused";
       let heldPoll, retries = 0;
       const progressURL = "/api/session-creations/" + requestId;
       const status = (kind, state = "paused") => ({backend: "snajpagent", requestId, url: "/creations/"+requestId+"/",
         receiptId: (kind === "wrong-receipt" ? "0" : "f").repeat(64), attempt: 1,
         preparationAttempt: kind === "stale" ? 1 : 2,
-        startedAt: "2026-10-18T10:00:00Z", state, phase: "initializing", canRetry: true,
-        ...(state === "paused" && {detail: "worker-issued", error: "The original managed session initialization is held."})});
+        startedAt: "2026-10-18T10:00:00Z", state, phase: "initializing", canRetry: kind !== "room-unavailable",
+        ...(state === "paused" && {detail: room ? "room-startup" : "worker-issued",
+          error: "The original managed session initialization is held."})});
       await page.route("**" + progressURL, async route => {
         assert.equal(route.request().headers()["x-workspace-preparation-receipt"], "f".repeat(64));
         const kind = response, held = heldPoll;
@@ -115,6 +117,42 @@ async function managedNewControls(page, mode) {
       const retry = page.locator("#creation-retry");
       const notice = "At the last check, the portal had saved your prompt but hadn’t sent it. The lead hadn’t confirmed it was ready.";
       const phase = page.locator("#creation-phase");
+      const statusError = page.locator("#creation-error");
+      if (room) {
+        const roomNotice = "The team’s IRC room is unavailable.";
+        await expect(phase).toHaveText(roomNotice + " If the conversation is in your session list, you can still open it there.");
+        await expect(page.locator("#creation-title")).toHaveText("Session request needs attention");
+        await expect(page.locator("#creation-leave-note")).toBeHidden();
+        await expect(statusError).toBeHidden();
+        await expect(retry).toBeHidden();
+        assert.equal(retries, 0);
+
+        response = "paused";
+        await expect(phase).toHaveText(roomNotice);
+        await expect(retry).toBeVisible();
+        await expect(retry).toBeEnabled();
+        response = "unavailable";
+        const first = heldPoll = holdReply();
+        await first.ready;
+        const next = heldPoll = holdReply();
+        response = "paused";
+        first.release();
+        try {
+          await expect(phase).toHaveText(roomNotice);
+          await expect(statusError).toBeHidden();
+          await expect(retry).toBeHidden();
+          await expect(retry).toBeDisabled();
+        } finally { next.release(); }
+        await expect(retry).toBeVisible();
+        await expect(retry).toBeEnabled();
+        await retry.click();
+        await expect(page.locator("#creation-title")).toHaveText("Creating session");
+        await expect(phase).toHaveText("Initializing the session…");
+        await expect(statusError).toBeHidden();
+        assert.equal(retries, 1);
+        assert.equal(page.url(), baseURL + "/fixture/progress");
+        return;
+      }
       if (mode === "progress-retry") {
         for (const obsolete of ["paused", "html"]) {
           await expect(retry).toBeVisible();
@@ -140,7 +178,6 @@ async function managedNewControls(page, mode) {
         assert.equal(retries, 2);
         return;
       }
-      const statusError = page.locator("#creation-error");
       await expect(retry).toBeVisible();
       await expect(phase).toHaveText(notice);
       await expect(statusError).toBeHidden();
