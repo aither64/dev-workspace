@@ -1207,6 +1207,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.render(w, "operations", pageData{})
 	case r.Method == http.MethodPost && r.URL.Path == "/api/upload-drafts":
 		s.withCreationMutation(w, r, func(*os.File) { s.newUploadDraft(w, r) })
+	case r.Method == http.MethodPost && r.URL.Path == "/api/session-name":
+		s.suggestManagedSessionName(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/sessions":
 		var afterMutation func()
 		s.withCreationMutation(w, r, func(transition *os.File) { afterMutation = s.createSession(w, r, transition) })

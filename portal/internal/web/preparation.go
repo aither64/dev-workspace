@@ -409,10 +409,10 @@ func (s *Server) freezePreparationPreset(input preparationInput) (*teamruntime.P
 }
 
 func preparationForm(r *http.Request) (string, preparationInput, error) {
-	return preparationFormWithFiles(r, false)
+	return preparationFormWithFiles(r, false, false)
 }
 
-func preparationFormWithFiles(r *http.Request, allowManaged bool) (string, preparationInput, error) {
+func preparationFormWithFiles(r *http.Request, allowManagedFiles, suggestName bool) (string, preparationInput, error) {
 	var input preparationInput
 	for key, values := range r.Form {
 		if key != "attachmentIds" && len(values) != 1 {
@@ -463,7 +463,7 @@ func preparationFormWithFiles(r *http.Request, allowManaged bool) (string, prepa
 	}
 	if backend == snajpagentNewBackend {
 		if _, ok := managedNewInput(input); !ok || input.CustomName != r.FormValue("name") ||
-			!allowManaged && len(input.Attachments) != 0 {
+			!allowManagedFiles && len(input.Attachments) != 0 {
 			return "", preparationInput{}, errors.New("invalid session request")
 		}
 		if _, present := r.Form["daybreak"]; present {
@@ -474,7 +474,11 @@ func preparationFormWithFiles(r *http.Request, allowManaged bool) (string, prepa
 				return "", preparationInput{}, errors.New("invalid session request")
 			}
 		}
-		if _, err := creationDestination(input.CustomName, input.Date); err != nil {
+		name := input.CustomName
+		if suggestName && name == "" {
+			name = "session" // Validate the date before a short name is selected.
+		}
+		if _, err := creationDestination(name, input.Date); err != nil {
 			return "", preparationInput{}, errors.New("invalid session request")
 		}
 	}
@@ -857,15 +861,7 @@ func (s *Server) reservePreparationLocked(record *sessionPreparation) error {
 		if err != nil {
 			return err
 		}
-		for id, candidate := range records {
-			if candidate.Slug == "" || candidate.State == "terminal" {
-				continue
-			}
-			if bySlug[candidate.Slug] == nil {
-				bySlug[candidate.Slug] = make(map[string]sessionPreparation)
-			}
-			bySlug[candidate.Slug][id] = candidate
-		}
+		bySlug = indexCreationReservations(records)
 	}
 	for number := 1; number <= maxPreparationMappings+1; number++ {
 		slug := record.Slug
@@ -885,6 +881,20 @@ func (s *Server) reservePreparationLocked(record *sessionPreparation) error {
 		return err
 	}
 	return errors.New("session name collision limit reached")
+}
+
+func indexCreationReservations(records map[string]sessionPreparation) map[string]map[string]sessionPreparation {
+	bySlug := make(map[string]map[string]sessionPreparation)
+	for id, record := range records {
+		if record.Slug == "" || record.State == "terminal" {
+			continue
+		}
+		if bySlug[record.Slug] == nil {
+			bySlug[record.Slug] = make(map[string]sessionPreparation)
+		}
+		bySlug[record.Slug][id] = record
+	}
+	return bySlug
 }
 
 func (s *Server) reservePreparationCandidateLocked(record *sessionPreparation, slug string, records map[string]sessionPreparation) error {

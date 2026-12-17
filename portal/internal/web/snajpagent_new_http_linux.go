@@ -6,12 +6,14 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
 )
 
@@ -170,12 +172,158 @@ func (s *Server) writeManagedPreparationHold(w http.ResponseWriter, r *http.Requ
 	s.writePreparationError(w, r, id, http.StatusServiceUnavailable, errPreparationPersistenceUnconfirmed)
 }
 
+func (s *Server) suggestManagedSessionName(w http.ResponseWriter, r *http.Request) {
+	if !s.snajpagentWebIngress(r) || !s.snajpagentWebCanRead() {
+		http.NotFound(w, r)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, session.MaxFormRequestBodyBytes)
+	if err := r.ParseForm(); err != nil {
+		s.writeError(w, r, http.StatusBadRequest, "invalid session request")
+		return
+	}
+	id, input, err := preparationFormWithFiles(r, true, true)
+	if err != nil || input.Backend != snajpagentNewBackend || input.CustomName != "" ||
+		strings.TrimSpace(input.RawPrompt) == "" || s.uploadStore == nil ||
+		s.uploadStore.ValidateInitialText(input.RawPrompt) != nil {
+		s.writeError(w, r, http.StatusBadRequest, "invalid session request")
+		return
+	}
+	s.operationMu.Lock()
+	if s.closing {
+		s.operationMu.Unlock()
+		s.writeError(w, r, http.StatusServiceUnavailable, errSessionNaming.Error())
+		return
+	}
+	s.operationWG.Add(1)
+	s.operationMu.Unlock()
+	defer s.operationWG.Done()
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(s.operationContext, cancel)
+	defer stop()
+
+	// Only the two local admission passes borrow transition SH. Inference
+	// must run without that lock or any preparation/destination locks.
+	check := func(base string) (string, error) {
+		lockCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+		transition, unlock, err := s.acquireSnajpagentCreationTransition(lockCtx)
+		if err != nil {
+			return "", err
+		}
+		defer unlock()
+		if err := s.admitManagedNameSuggestion(ctx, transition, id, input); err != nil || base == "" {
+			return "", err
+		}
+		return s.availableManagedSessionName(ctx, transition, input.Date, base)
+	}
+	if _, err := check(""); err != nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, errSessionNaming.Error())
+		return
+	}
+	base, _, err := s.namePreparation(ctx, input.RawPrompt, input.Provider)
+	if err != nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, errSessionNaming.Error())
+		return
+	}
+	name, err := check(base)
+	if err != nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, errSessionNaming.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]string{"requestId": id, "name": name})
+}
+
+func (s *Server) admitManagedNameSuggestion(ctx context.Context, transition *os.File, id string, input preparationInput) error {
+	capability := s.snajpagentWebCapability()
+	installed := s.config.SnajpagentNew
+	if capability == nil || !capability.runtime.installedWeb || capability.gateway != input.Provider ||
+		installed == nil || installed.CheckOperator == nil || installed.CheckOperator(ctx) != nil ||
+		s.requireSnajpagentRetainedAuthority(ctx, transition) != nil || s.snajpagentWebRead(ctx, transition, false) != nil ||
+		s.requireProviderAdmission() != nil ||
+		len(input.Attachments) != 0 && s.checkSnajpagentNewUpload(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	if _, path, err := s.readPreparationUUID(id); err != nil || path != "" {
+		return sessionlaunch.ErrHeld
+	}
+	goals := input.AutomaticGoals != nil && *input.AutomaticGoals
+	config, err := s.installedSnajpagentSelection(snajpagentNewRequest{
+		HostProvider: input.Provider, Profile: providerconfig.Gateway, Model: input.Model.Value,
+		Effort: input.Effort.Value, AutomaticGoal: goals,
+	})
+	if err != nil {
+		return err
+	}
+	if input.Team.Present {
+		if goals || !s.snajpagentNewTeamActionAvailable(ctx, installed.SelectionMenu != nil) {
+			return sessionlaunch.ErrHeld
+		}
+		preset, err := teamruntime.FindCatalogPreset(*s.installedTeams.Catalog, input.Team.Value)
+		if err != nil || !s.eligibleSnajpagentNewPreset(preset) || preset.CatalogDigest != input.Catalog.Value ||
+			preset.LeadModel != input.Model.Value || preset.LeadEffort != input.Effort.Value {
+			return sessionlaunch.ErrHeld
+		}
+	} else {
+		if goals && !s.snajpagentAutomaticGoalsSupported(ctx) {
+			return sessionlaunch.ErrHeld
+		}
+		if menu := installed.SelectionMenu; menu != nil {
+			if !installed.ManagedSessionV1 || installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil {
+				return sessionlaunch.ErrHeld
+			}
+			if _, err := providerconfig.PrepareSelectable(config, menu.Clone()); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+func (s *Server) availableManagedSessionName(ctx context.Context, transition *os.File, date, base string) (string, error) {
+	records, err := s.scanCreationReservations(ctx)
+	if err != nil {
+		return "", err
+	}
+	bySlug := indexCreationReservations(records)
+	admit := func(ctx context.Context, slug string) error {
+		if err := s.requireSnajpagentRetainedAuthority(ctx, transition); err != nil {
+			return err
+		}
+		return s.requireCurrentHostProfileFor(slug)
+	}
+	for number := 1; number <= maxPreparationMappings+1; number++ {
+		name := suffixedSessionName(base, number)
+		slug := date + "-" + name
+		pending := bySlug[slug]
+		if pending == nil {
+			pending = map[string]sessionPreparation{}
+		}
+		occupancy, err := s.readCreationOccupancyFrom(ctx, slug, nil, admit, pending)
+		if err != nil {
+			return "", err
+		}
+		if occupancy.State == creationOccupied {
+			continue
+		}
+		if occupancy.State != creationFree {
+			return "", sessionlaunch.ErrHeld
+		}
+		if err := session.CheckCreationDestinationIdle(s.config.AuthorityDir, slug); err != nil {
+			return "", err
+		}
+		return name, ctx.Err()
+	}
+	return "", errPreparationOccupied
+}
+
 func (s *Server) createManagedPreparation(w http.ResponseWriter, r *http.Request, transition *os.File) (afterMutation func()) {
 	if !s.snajpagentWebIngress(r) || !s.snajpagentWebCanRead() {
 		http.NotFound(w, r)
 		return
 	}
-	id, input, err := preparationFormWithFiles(r, true)
+	id, input, err := preparationFormWithFiles(r, true, false)
 	if err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "invalid session request")
 		return

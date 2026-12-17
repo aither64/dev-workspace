@@ -89,6 +89,22 @@ func LockCreation(directory, slug string) (*RuntimeLock, error) {
 	return lockRuntime(directory, slug, ".creation.lock", unix.LOCK_EX)
 }
 
+// CheckCreationDestinationIdle passively probes both destination locks in
+// creation order. It does not create lock files or reserve the destination.
+func CheckCreationDestinationIdle(directory, slug string) error {
+	for _, suffix := range []string{".creation.lock", ".lock"} {
+		lock, err := acquireRuntimeLock(nil, directory, slug, suffix, unix.LOCK_EX, false)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+	}
+	return nil
+}
+
 func LockRuntimeExclusive(directory, slug string) (*RuntimeLock, error) {
 	return lockRuntime(directory, slug, ".lock", unix.LOCK_EX)
 }
