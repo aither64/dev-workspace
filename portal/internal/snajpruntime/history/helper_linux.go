@@ -70,6 +70,7 @@ const forwardMode = "forward"
 type helperMember struct {
 	workspace, slug, name string
 	forward, protected    bool
+	display               bool
 }
 
 type helperKey struct {
@@ -418,6 +419,9 @@ func (source *helperSource) readyChild(ctx context.Context, slot *helperSlot) er
 		return err
 	}
 	slot.child = child
+	if source.member.display {
+		return child.readyPublicDisplay(source.startup, source.key.ref.NativeID)
+	}
 	if source.member.protected {
 		return child.readyProtected(source.key.ref.NativeID)
 	}

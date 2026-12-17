@@ -1,0 +1,297 @@
+//go:build linux
+
+package web
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"golang.org/x/sys/unix"
+)
+
+const snajpagentPublicHistoryHeader = "X-Workspace-History-Projection"
+const snajpagentPublicHistoryVersion = "public-v1"
+
+var errSnajpagentPublicHistoryOutsideScope = errors.New("outside protected public history scope")
+
+const snajpagentPublicHistoryWitnessName = "snajpagent-display.witness"
+
+type snajpagentPublicHistoryWitness struct {
+	Schema             uint8  `json:"schema"`
+	OwnerSHA256        string `json:"owner_sha256"`
+	AuthRevisionSHA256 string `json:"auth_revision_sha256"`
+}
+
+type snajpagentPublicHistoryReader struct {
+	executable string
+	witness    snajpagentPublicHistoryWitness
+}
+
+func readSnajpagentPublicHistoryWitness(directory, ownerSHA256 string) (snajpagentPublicHistoryWitness, error) {
+	var witness snajpagentPublicHistoryWitness
+	file, err := os.OpenFile(filepath.Join(directory, snajpagentPublicHistoryWitnessName), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return witness, errSnajpagentPublicHistoryOutsideScope
+	}
+	defer file.Close()
+	data, err := readSnajpagentPrivateRecord(file, 256)
+	if err != nil || json.Unmarshal(data, &witness) != nil || witness.Schema != 1 ||
+		!messageDigestPattern.MatchString(ownerSHA256) || witness.OwnerSHA256 != ownerSHA256 ||
+		!messageDigestPattern.MatchString(witness.AuthRevisionSHA256) {
+		return snajpagentPublicHistoryWitness{}, errSnajpagentPublicHistoryOutsideScope
+	}
+	canonical, err := json.Marshal(witness)
+	if err != nil || !bytes.Equal(data, append(canonical, '\n')) {
+		return snajpagentPublicHistoryWitness{}, errSnajpagentPublicHistoryOutsideScope
+	}
+	return witness, nil
+}
+
+func snajpagentPublicHistoryOwnerKey(ref agentbackend.ConversationRef, receiptSHA256 string, owner ownerlaunch.Owner,
+	configSHA256, authDir string, directory sessionview.ManagedAuthDirectory,
+) string {
+	return planDigest(strings.Join([]string{
+		"snajpagent-display-v1", ref.Session.Workspace, ref.Session.Slug, ref.Session.Incarnation, ref.Incarnation,
+		receiptSHA256, owner.SessionID, owner.InstanceID, strconv.FormatInt(int64(owner.PID), 10),
+		strconv.FormatUint(owner.StartTicks, 10), owner.BootID, configSHA256, authDir,
+		strconv.FormatUint(directory.Device, 10), strconv.FormatUint(directory.Inode, 10),
+	}, "\x00"))
+}
+
+func (s *Server) snajpagentPublicHistoryWitness(lead *snajpagentHistoryLead, pinned snajpagentPinnedHistory) (snajpagentPublicHistoryWitness, error) {
+	worker := lead.custody.Spec.Worker
+	authDirectory := s.snajpagentHistory.services.protected.authDirectory
+	if s.config.AuthorityDir == "" || lead.receipt.Request.Team == nil || lead.receipt.Request.Kind != "new" ||
+		lead.receipt.Request.Profile != providerconfig.Gateway || worker.ManagedNewV1 == "" ||
+		worker.Action != supervisor.WorkerStart || !worker.NativeTeamFallback || worker.NativeDirect ||
+		worker.AllowPrimarySelection || len(lead.receipt.Request.InitialInput.AttachmentIDs) != 0 ||
+		lead.receipt.Request.InitialInput.PrivateInputSHA256 != "" ||
+		!ownerlaunch.MatchesManagedAuthDirectory(authDirectory, pinned.authDirectory) {
+		return snajpagentPublicHistoryWitness{}, errSnajpagentPublicHistoryOutsideScope
+	}
+	ownerSHA256 := snajpagentPublicHistoryOwnerKey(lead.audience.handle.Conversation, lead.audience.receiptSHA256,
+		lead.custody.Owner, worker.ConfigDigest, authDirectory, pinned.authDirectory)
+	return readSnajpagentPublicHistoryWitness(s.config.AuthorityDir, ownerSHA256)
+}
+
+func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
+	pinned snajpagentPinnedHistory, id backend.Identity, status, executable string, selected snajpagentPublicHistoryReader,
+) (*history.Reader, func(), error) {
+	worker := lead.custody.Spec.Worker
+	authDirectory := s.snajpagentHistory.services.protected.authDirectory
+	launch, err := supervisor.ReadWorkerLaunch(lead.custody.Spec.InstanceDirectory, lead.custody.Supervisor,
+		lead.custody.Worker, lead.custody.Owner, executable, authDirectory)
+	if err != nil || launch.Request != worker || launch.Native.ConfigDigest != lead.receipt.Snajpagent.ConfigDigest {
+		return nil, nil, sessionlaunch.ErrHeld
+	}
+	store, err := inputdelivery.OpenProvisionedManaged(ctx, s.config.UserStateRoot, inputdelivery.ManagedProvisionScope{
+		WorkspaceName: s.config.WorkspaceName, Workspace: grant.audience.receipt.Workspace,
+		StoreVersion: s.snajpagentHistory.services.protected.storeVersion,
+	}, func(_ context.Context, run func() error) error { return run() })
+	if err != nil {
+		return nil, nil, err
+	}
+	closeStore := func() { _ = store.Close(context.WithoutCancel(ctx)) }
+	inputs, inputSHA, err := readSnajpagentPublicInputs(ctx, lead, pinned.bound, store)
+	if err != nil {
+		closeStore()
+		return nil, nil, err
+	}
+	origin := lead.custody.Input
+	ref := grant.audience.handle.Conversation
+	source, err := grant.helpers.PublicDisplaySource(history.PublicDisplayAdmission{
+		ProtectedAdmission: history.ProtectedAdmission{
+			Conversation: ref, Pin: pinned.idlePin, PolicyRevision: grant.policyRevision,
+			InitialSequence: origin.Sequence, InitialID: origin.RequestID,
+		},
+		ActivePin: pinned.activePin, Reader: selected.executable,
+		Config: launch.Native.ConfigPath, ConfigSHA256: launch.Native.ConfigDigest, AuthDir: authDirectory,
+		AuthDirectory:      ownerlaunch.JournalFileID{Device: pinned.authDirectory.Device, Inode: pinned.authDirectory.Inode},
+		AuthRevisionSHA256: selected.witness.AuthRevisionSHA256, InputSHA256: inputSHA,
+	})
+	if err != nil {
+		closeStore()
+		return nil, nil, err
+	}
+	// A cursor for ungrouped public rows cannot select a strict turn page,
+	// even though both sources serve the same protected conversation scope.
+	publicKey := snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, selected)
+	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound},
+		snajpagentPublicHistorySource{Source: source, store: store, inputs: inputs,
+			initialSequence: origin.Sequence, initialCaption: lead.receipt.Request.InitialInput.Text}, publicKey)
+	if err != nil {
+		closeStore()
+		return nil, nil, err
+	}
+	return reader, closeStore, nil
+}
+
+func snajpagentPublicHistoryCursorKey(key [32]byte, reader snajpagentPublicHistoryReader) [32]byte {
+	return sha256.Sum256(append(key[:], strings.Join([]string{snajpagentPublicHistoryVersion, reader.executable,
+		reader.witness.OwnerSHA256, reader.witness.AuthRevisionSHA256}, "\x00")...))
+}
+
+type snajpagentPublicInput struct {
+	claim       inputdelivery.ManagedClaim
+	predecessor inputdelivery.ManagedFrontier
+	textSHA256  string
+}
+
+type snajpagentPublicHistorySource struct {
+	history.Source
+	store           *inputdelivery.ManagedStore
+	inputs          map[uint64]snajpagentPublicInput
+	initialSequence uint64
+	initialCaption  string
+}
+
+func (s snajpagentPublicHistorySource) ReadHistoryPage(ctx context.Context, req history.PageRequest) (history.NativePage, error) {
+	page, err := s.Source.ReadHistoryPage(ctx, req)
+	if err != nil {
+		return history.NativePage{}, err
+	}
+	for i := range page.Rows {
+		row := &page.Rows[i]
+		if row.Role != "user" {
+			continue
+		}
+		if row.Input.Sequence == s.initialSequence {
+			row.Text = s.initialCaption
+			continue
+		}
+		input, ok := s.inputs[row.Input.Sequence]
+		if !ok {
+			return history.NativePage{}, sessionlaunch.ErrHeld
+		}
+		delivery, err := s.store.Claimed(ctx, input.claim)
+		if err != nil || delivery.InputProof.State != inputdelivery.ManagedProofAccepted ||
+			delivery.InputProof.Sequence != row.Input.Sequence ||
+			inputdelivery.ManagedTextSHA256(delivery.Intent.Wire) != input.textSHA256 {
+			return history.NativePage{}, sessionlaunch.ErrHeld
+		}
+		row.Text = delivery.Intent.Wire
+	}
+	return page, nil
+}
+
+func readSnajpagentPublicInputs(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
+	store *inputdelivery.ManagedStore,
+) (map[uint64]snajpagentPublicInput, string, error) {
+	sequence, _, err := lead.custody.Origin()
+	initial := lead.receipt.Request.InitialInput
+	if err != nil || sequence > bound.Sequence || lead.receipt.Request.Kind != "new" ||
+		len(initial.AttachmentIDs) != 0 || initial.PrivateInputSHA256 != "" ||
+		!validCreationRequestText(initial.Text, session.MaxMessageBytes) || planDigest(initial.Text) != initial.WireSHA256 {
+		return nil, "", sessionlaunch.ErrHeld
+	}
+	ref := lead.audience.handle.Conversation
+	inputs := make(map[uint64]snajpagentPublicInput)
+	err = store.ReadDirect(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
+		if row.Key.Member != ref.Member || row.Key.Conversation != ref.Incarnation || !row.InputIssued ||
+			row.Intent.Frontier.Sequence >= bound.Sequence {
+			return true
+		}
+		input, seq, err := snajpagentPublicDirectInput(lead, row)
+		if err != nil {
+			return false
+		}
+		if seq == 0 {
+			return true
+		}
+		if _, duplicate := inputs[seq]; duplicate || seq <= sequence || seq > bound.Sequence {
+			return false
+		}
+		inputs[seq] = input
+		return true
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	if err := store.ReadComposer(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
+		// This display protocol covers only direct rollout inputs, not queued
+		// or steered messages. The native reader also checks the event stream.
+		return row.Key.Member != ref.Member || row.Key.Conversation != ref.Incarnation ||
+			!row.InputIssued || row.Intent.Frontier.Sequence >= bound.Sequence ||
+			row.InputProof.State == inputdelivery.ManagedProofRefused
+	}); err != nil {
+		return nil, "", err
+	}
+	return inputs, snajpagentPublicInputDigest(sequence, initial.WireSHA256, inputs), nil
+}
+
+func snajpagentPublicDirectInput(lead *snajpagentHistoryLead, row inputdelivery.ManagedAttempt) (snajpagentPublicInput, uint64, error) {
+	var zero snajpagentPublicInput
+	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
+	var detail snajpagentDirectIntentDetail
+	if row.Claim == nil || !row.InputIssued || row.Key.Kind != inputdelivery.ManagedDirect ||
+		row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
+		json.Unmarshal(row.Intent.Detail, &detail) != nil || detail.Files != nil ||
+		detail.PlanContext != "" || detail.ProtectedDirectRevision != "" {
+		return zero, 0, sessionlaunch.ErrHeld
+	}
+	delivery := snajpagentDirectDelivery{
+		key: row.Key,
+		intent: snajpagentDirectIntent{
+			Recipient: ref, BrowserID: row.Key.ExternalID, Text: row.Intent.Wire,
+			Selection: row.Intent.Selection, Frontier: sessionview.DirectWatermark(row.Intent.Frontier),
+		},
+		access: snajpagentDirectAccess{Owner: owner},
+		admission: SnajpagentReceiptAdmission{ExpectedReceiptID: lead.receipt.ReceiptID,
+			ExpectedReceiptSHA256: lead.audience.receiptSHA256},
+	}
+	exact := delivery.reservation(row.Claim.RequestID, row.Intent.ControllerGeneration)
+	if !reflect.DeepEqual(row.Intent, exact.Intent) || *row.Claim != *exact.Claim {
+		return zero, 0, sessionlaunch.ErrHeld
+	}
+	request, err := delivery.directRequest(row, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+	if err != nil {
+		return zero, 0, err
+	}
+	receipt, err := snajpagentSavedDirectReceipt(row.InputProof, request)
+	if err != nil || receipt.Status == sessionview.Committed && !receipt.ScopedFor(request) {
+		return zero, 0, sessionlaunch.ErrHeld
+	}
+	if receipt.Status != sessionview.Committed {
+		// The witness includes accepted inputs only. An unproved commit cannot
+		// match the native digest and cannot disclose a caption or response.
+		return zero, 0, nil
+	}
+	return snajpagentPublicInput{claim: *row.Claim, predecessor: row.Intent.Frontier,
+		textSHA256: inputdelivery.ManagedTextSHA256(row.Intent.Wire)}, receipt.Sequence, nil
+}
+
+func snajpagentPublicInputDigest(initialSeq uint64, initialSHA256 string, inputs map[uint64]snajpagentPublicInput) string {
+	ordered := make([]uint64, 0, len(inputs))
+	for seq := range inputs {
+		ordered = append(ordered, seq)
+	}
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
+	digest := sha256.New()
+	fmt.Fprintf(digest, "%d:%s\n", initialSeq, initialSHA256)
+	for _, seq := range ordered {
+		input := inputs[seq]
+		fmt.Fprintf(digest, "%d:%d:%s:%s\n", seq, input.predecessor.End, input.predecessor.SHA256, input.textSHA256)
+	}
+	return hex.EncodeToString(digest.Sum(nil))
+}

@@ -58,12 +58,13 @@ type PageRequest struct {
 // NativePage holds chronological rows. A continuation lowers Before and leaves
 // earlier sequences to read. A terminal page uses NextBefore 0 or 1.
 type NativePage struct {
-	Target     agentbackend.ConversationRef
-	Watermark  Watermark
-	NextBefore uint64
-	More       bool
-	Rows       []Row
-	final      *ProtectedFinalAnswer
+	Target         agentbackend.ConversationRef
+	Watermark      Watermark
+	NextBefore     uint64
+	More           bool
+	Rows           []Row
+	DisplayFinalID string `json:"-"` // masked display selection only
+	final          *ProtectedFinalAnswer
 }
 
 // ProtectedFinalAnswer is the separately negotiated native proof of the

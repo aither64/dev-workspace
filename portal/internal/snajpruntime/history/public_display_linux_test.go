@@ -1,0 +1,100 @@
+//go:build linux
+
+package history
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
+	ref := testView().Conversation
+	frozen := pagingTestBound(21)
+	req := publicDisplayRequest{Watermark: helperWatermark(pagingTestBound(27)),
+		Directory: protectedFileID{"1", "2"}, Journal: protectedFileID{"1", "3"}, Through: frozen.Sequence, Before: 19,
+		InputSHA: strings.Repeat("b", 64)}
+	for _, name := range []string{
+		"exact", "null final", "missing final", "empty final", "wrong final type",
+		"user final", "tool final", "off-page final", "duplicate final row",
+		"changed bound", "changed request", "wrong input digest", "proof field",
+		"user payload", "tool payload", "cursor at cut",
+	} {
+		t.Run(name, func(t *testing.T) {
+			rows := []Row{
+				{ID: "event/10/input_received", Role: "user"},
+				{ID: "event/12/tool_finished", Role: "tool", Text: "Tool finished"},
+				{ID: strings.Repeat("a", 32) + "/0", Role: "assistant", Text: "Answer [masked]"},
+				{ID: strings.Repeat("b", 32) + "/0", Role: "assistant", Text: "Later public row"},
+			}
+			// The native wire emits only these three lower-case row fields.
+			wireRows := make([]map[string]string, len(rows))
+			for i, row := range rows {
+				wireRows[i] = map[string]string{"id": row.ID, "role": row.Role, "text": row.Text}
+			}
+			reply := map[string]any{
+				"type": "protected_public_page", "session": ref.NativeID, "request": req,
+				"page_watermark": helperWatermark(frozen), "rows": wireRows, "next_before": 12, "more": true,
+				"final_id": rows[2].ID,
+			}
+			wantFinal := rows[2].ID
+			switch name {
+			case "null final":
+				reply["final_id"] = nil
+				wantFinal = ""
+			case "missing final":
+				delete(reply, "final_id")
+			case "empty final":
+				reply["final_id"] = ""
+			case "wrong final type":
+				reply["final_id"] = 2
+			case "user final":
+				reply["final_id"] = rows[0].ID
+			case "tool final":
+				reply["final_id"] = rows[1].ID
+			case "off-page final":
+				reply["final_id"] = strings.Repeat("c", 32) + "/0"
+			case "duplicate final row":
+				wireRows[3]["id"] = rows[2].ID
+			case "changed bound":
+				reply["page_watermark"] = req.Watermark
+			case "changed request":
+				changed := req
+				changed.Through++
+				reply["request"] = changed
+			case "wrong input digest":
+				changed := req
+				changed.InputSHA = strings.Repeat("c", 64)
+				reply["request"] = changed
+			case "proof field":
+				reply["final"] = nil
+			case "user payload":
+				wireRows[0]["text"] = "Unapproved caption"
+			case "tool payload":
+				wireRows[1]["text"] = "Unapproved payload"
+			case "cursor at cut":
+				reply["next_before"] = req.Before
+			}
+			wire, err := json.Marshal(reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, req, 2)
+			if name == "exact" || name == "null final" {
+				if err != nil || len(page.Rows) != 4 || page.Rows[0].Input.Sequence != 10 || page.Rows[2] != rows[2] ||
+					!page.More || page.NextBefore != 12 || page.Watermark != frozen ||
+					page.DisplayFinalID != wantFinal || page.final != nil {
+					t.Fatalf("public page = %+v, %v", page, err)
+				}
+				encoded, err := json.Marshal(page)
+				if err != nil || strings.Contains(string(encoded), "DisplayFinalID") ||
+					strings.Contains(string(encoded), "final_id") {
+					t.Fatalf("display final ID escaped into JSON: %v", err)
+				}
+			} else if !errors.Is(err, ErrSourceLost) {
+				t.Fatalf("unexpected result for a rejected display page: %v", err)
+			}
+		})
+	}
+}
