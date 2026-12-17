@@ -164,6 +164,12 @@ func managedHTTPStatus(record sessionPreparation, state string) preparationStatu
 }
 
 func (s *Server) writeManagedPreparationHold(w http.ResponseWriter, r *http.Request, id string, err error) {
+	if errors.Is(err, errPreparationDaybreakPreset) {
+		s.writeJSON(w, http.StatusConflict, map[string]string{
+			"requestId": id, "code": "preparation_daybreak_rejected", "error": err.Error(),
+		})
+		return
+	}
 	var enrollmentRefusal managedNewEnrollmentRefusal
 	if errors.As(err, &enrollmentRefusal) {
 		s.writeJSON(w, http.StatusConflict, map[string]string{
@@ -231,7 +237,7 @@ func (s *Server) suggestManagedSessionName(w http.ResponseWriter, r *http.Reques
 		return s.availableManagedSessionName(ctx, transition, input.Date, base)
 	}
 	if _, err := check(""); err != nil {
-		s.writeError(w, r, http.StatusServiceUnavailable, errSessionNaming.Error())
+		s.writeManagedNamingHold(w, r, id, input.DaybreakPreset != "", err)
 		return
 	}
 	base, _, err := s.namePreparation(ctx, input.RawPrompt, input.Provider)
@@ -241,10 +247,18 @@ func (s *Server) suggestManagedSessionName(w http.ResponseWriter, r *http.Reques
 	}
 	name, err := check(base)
 	if err != nil {
-		s.writeError(w, r, http.StatusServiceUnavailable, errSessionNaming.Error())
+		s.writeManagedNamingHold(w, r, id, input.DaybreakPreset != "", err)
 		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]string{"requestId": id, "name": name})
+}
+
+func (s *Server) writeManagedNamingHold(w http.ResponseWriter, r *http.Request, id string, marked bool, err error) {
+	if errors.Is(err, errPreparationDaybreakPreset) || marked && errors.Is(err, errManagedNewDirectPair) {
+		s.writeManagedPreparationHold(w, r, id, err)
+		return
+	}
+	s.writeError(w, r, http.StatusServiceUnavailable, errSessionNaming.Error())
 }
 
 func (s *Server) admitManagedNameSuggestion(ctx context.Context, transition *os.File, id string, input preparationInput) error {
@@ -274,11 +288,12 @@ func (s *Server) admitManagedNameSuggestion(ctx context.Context, transition *os.
 			return err
 		}
 	} else if input.Provider != "openai" {
-		if menu := installed.SelectionMenu; menu != nil {
-			if !installed.ManagedSessionV1 || installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil {
-				return sessionlaunch.ErrHeld
+		identity := s.freshSnajpagentProviderIdentity(input)
+		if menu := installed.providerMenu(identity); menu != nil {
+			if err := installed.checkSelectionMenu(ctx, identity); err != nil {
+				return err
 			}
-			if _, err := providerconfig.PrepareSelectable(config, menu.Clone()); err != nil {
+			if _, err := prepareSnajpagentLeadConfig(config, identity, menu); err != nil {
 				return err
 			}
 		}

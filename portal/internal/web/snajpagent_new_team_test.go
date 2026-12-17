@@ -339,3 +339,53 @@ func TestManagedFullFallbackRendersExactRoleAndRetainsKeyOnly(t *testing.T) {
 		t.Fatal("mixed receipt accepted a replaced menu authority")
 	}
 }
+
+func TestManagedOriginalEffortFallbackBindsLeadAndPeer(t *testing.T) {
+	fixture := snajpagentNewFixture()
+	fixture.Request.Effort = "high"
+	config := providerconfig.Config{
+		GatewayBaseURL: "https://gateway.invalid/v1", GatewayKeyFile: "/keys/gateway",
+		GatewayExactTokenCountOff: true,
+		Primary: providerconfig.Selection{Profile: providerconfig.Gateway,
+			Model: providerconfig.Model{ID: fixture.Request.Model, Effort: "high"}},
+	}
+	legacy := fullFallbackTestMenu(config, "fixture-gateway")
+	fresh := legacy.Clone()
+	fresh.AuthorityRevision = planDigest("separate root fallback authority")
+	fresh.FallbackOriginalEffort = true
+	fresh.Fallback.Model = providerconfig.Model{ID: "gpt-6-sol"}
+	fresh.Profiles[1].Models = append(fresh.Profiles[1].Models, providerconfig.LaunchModel{ID: "gpt-6-sol", Efforts: []string{"high", "xhigh"}})
+	original := fresh.Clone()
+	for _, test := range []struct{ address, effort string }{{"lead", "high"}, {"architect0", "xhigh"}} {
+		worker := config
+		worker.Primary.Model.Effort = test.effort
+		ini, err := prepareSnajpagentFullRoleConfig(worker, test.address, snajpagentCreationIdentity{
+			NativeTeamFallback: true, OriginalEffortFallback: true,
+		}, &fresh)
+		if err != nil || !bytes.Contains(ini, []byte(`fallback_model = codex/"gpt-6-sol"/"`+test.effort+`"`)) {
+			t.Fatalf("%s did not get its original fallback effort: %v", test.address, err)
+		}
+	}
+	fixture.Snajpagent.OriginalEffortFallback = true
+	fixture.Request.Effort, config.Primary.Model.Effort = "xhigh", "xhigh"
+	solo, err := prepareSnajpagentLeadConfig(config, fixture.Snajpagent, &fresh)
+	if err != nil || !bytes.Contains(solo, []byte(`fallback_model = codex/"gpt-6-sol"/"xhigh"`)) || !reflect.DeepEqual(fresh, original) {
+		t.Fatalf("manual Solo effort or immutable menu lost: %v", err)
+	}
+	fixture.Snajpagent.ConfigDigest = planDigest(string(solo))
+	selected, err := snajpagentSelectableOrigin(&fresh, fixture)
+	if err != nil || selected.Initial.Model.Effort != "xhigh" {
+		t.Fatalf("original retained Solo launch resolution: %v", err)
+	}
+	if ini, err := snajpagentAcceptedProvider(selectableProviderConfig(selected), fixture, &selected); err != nil || !bytes.Equal(ini, solo) {
+		t.Fatalf("retained Solo original config changed: %v", err)
+	}
+	if _, err := snajpagentAcceptedProvider(config, fixture, &legacy); err == nil {
+		t.Fatal("fresh origin admitted the legacy fallback menu")
+	}
+	unsupported := fresh.Clone()
+	unsupported.Profiles[1].Models[1].Efforts = []string{"high"}
+	if _, err := prepareSnajpagentLeadConfig(config, fixture.Snajpagent, &unsupported); err == nil {
+		t.Fatal("gateway xhigh silently downgraded to another fallback effort")
+	}
+}

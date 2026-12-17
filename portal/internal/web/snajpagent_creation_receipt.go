@@ -138,18 +138,20 @@ func (p snajpagentPlanRequest) valid(destination string) bool {
 }
 
 type snajpagentCreationIdentity struct {
-	BackendContract    int    `json:"backendContract"`
-	SessionIncarnation string `json:"sessionIncarnation"`
-	LeadIncarnation    string `json:"leadIncarnation"`
-	HostInstanceID     string `json:"hostInstanceId"`
-	HostRequestID      string `json:"hostRequestId"`
-	WorkerRequestID    string `json:"workerRequestId"`
-	ConfigDigest       string `json:"configDigest"`
-	GoalPolicyV1       bool   `json:"goalPolicyV1,omitempty"`
-	IRCControlVersion  uint8  `json:"ircControlVersion,omitempty"`
-	NativeTeamFallback bool   `json:"nativeTeamFallback,omitempty"`
-	NativeDirect       bool   `json:"nativeDirect,omitempty"`
-	PrimaryDaybreak    bool   `json:"primaryDaybreak,omitempty"`
+	BackendContract        int    `json:"backendContract"`
+	SessionIncarnation     string `json:"sessionIncarnation"`
+	LeadIncarnation        string `json:"leadIncarnation"`
+	HostInstanceID         string `json:"hostInstanceId"`
+	HostRequestID          string `json:"hostRequestId"`
+	WorkerRequestID        string `json:"workerRequestId"`
+	ConfigDigest           string `json:"configDigest"`
+	GoalPolicyV1           bool   `json:"goalPolicyV1,omitempty"`
+	IRCControlVersion      uint8  `json:"ircControlVersion,omitempty"`
+	NativeTeamFallback     bool   `json:"nativeTeamFallback,omitempty"`
+	NativeDirect           bool   `json:"nativeDirect,omitempty"`
+	PrimaryDaybreak        bool   `json:"primaryDaybreak,omitempty"`
+	OriginalEffortFallback bool   `json:"originalEffortFallback,omitempty"`
+	DaybreakPreset         string `json:"daybreakPreset,omitempty"`
 }
 
 func (identity snajpagentCreationIdentity) authBound() bool {
@@ -237,7 +239,10 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		!validSnajpagentCreationSetting(request.Effort, 63) {
 		return errors.New("invalid snajpagent New provider selection")
 	}
-	if identity.PrimaryDaybreak && !identity.NativeDirect ||
+	if identity.DaybreakPreset != "" && (identity.DaybreakPreset != "gpt-6-sol" || !identity.PrimaryDaybreak) ||
+		identity.OriginalEffortFallback && (identity.NativeDirect || request.Profile != providerconfig.Gateway ||
+			request.Kind != "new" || request.Plan != nil || request.Fork != nil || request.Team != nil && !identity.NativeTeamFallback) ||
+		identity.PrimaryDaybreak && !identity.NativeDirect ||
 		identity.NativeDirect && (identity.NativeTeamFallback || request.Profile != providerconfig.Subscription ||
 			request.HostProvider != "openai" || request.Kind != "new" || request.Plan != nil || request.Fork != nil || identity.IRCControlVersion == 0) {
 		return errors.New("invalid direct subscription launch identity")
@@ -321,17 +326,20 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	}
 	identity, err := snajpagentReceiptFields(raw["snajpagent"], []string{
 		"backendContract", "sessionIncarnation", "leadIncarnation", "hostInstanceId", "hostRequestId", "workerRequestId", "configDigest",
-	}, "goalPolicyV1", "ircControlVersion", "nativeTeamFallback", "nativeDirect", "primaryDaybreak")
+	}, "goalPolicyV1", "ircControlVersion", "nativeTeamFallback", "nativeDirect", "primaryDaybreak", "originalEffortFallback", "daybreakPreset")
 	if err != nil {
 		return receipt, err
 	}
 	if v, present := identity["goalPolicyV1"]; present && string(v) != "true" {
 		return receipt, errors.New("invalid snajpagent goal policy launch marker")
 	}
-	for _, key := range []string{"nativeTeamFallback", "nativeDirect", "primaryDaybreak"} {
+	for _, key := range []string{"nativeTeamFallback", "nativeDirect", "primaryDaybreak", "originalEffortFallback"} {
 		if v, present := identity[key]; present && string(v) != "true" {
 			return receipt, errors.New("invalid native provider launch flag")
 		}
+	}
+	if v, present := identity["daybreakPreset"]; present && string(v) != `"gpt-6-sol"` {
+		return receipt, errors.New("invalid Daybreak starting preset")
 	}
 	if v, present := identity["ircControlVersion"]; present && string(v) != "1" && string(v) != "2" {
 		return receipt, errors.New("invalid snajpagent IRC launch marker")

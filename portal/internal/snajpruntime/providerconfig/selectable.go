@@ -46,6 +46,8 @@ type LaunchMenu struct {
 	Initial           Selection
 	Profiles          []LaunchProfile
 	Fallback          *SubscriptionFallback
+	// FallbackOriginalEffort binds fallback to this worker's initial primary.
+	FallbackOriginalEffort bool
 }
 
 func (m LaunchMenu) Clone() LaunchMenu {
@@ -107,11 +109,23 @@ func (m LaunchMenu) Validate() error {
 			}
 		}
 	}
-	if !m.permits(m.Initial) || m.Fallback != nil &&
-		!m.permits(Selection{Profile: Subscription, Model: m.Fallback.Model}) {
+	if m.FallbackOriginalEffort && (m.Fallback == nil || m.Fallback.Model.Effort != "" ||
+		m.Initial.Profile != Gateway || !m.Fallback.Daybreak) {
+		return errors.New("invalid original-effort fallback policy")
+	}
+	if !m.permits(m.Initial) || m.Fallback != nil && !m.permits(Selection{
+		Profile: Subscription, Model: Model{ID: m.Fallback.Model.ID, Effort: m.fallbackEffort()},
+	}) {
 		return errors.New("invalid selectable initial or fallback selection")
 	}
 	return nil
+}
+
+func (m LaunchMenu) fallbackEffort() string {
+	if m.FallbackOriginalEffort {
+		return m.Initial.Model.Effort
+	}
+	return m.Fallback.Model.Effort
 }
 
 func (m LaunchMenu) permits(selection Selection) bool {
@@ -183,7 +197,7 @@ func prepareSelectable(config Config, menu LaunchMenu, primaryDaybreak bool) (Pr
 		menu.Initial.Profile, menu.Initial.Model.ID, menu.Initial.Model.Effort)
 	if menu.Fallback != nil {
 		fmt.Fprintf(&ini, "fallback_model = %s/\"%s\"/\"%s\"\n",
-			Subscription, menu.Fallback.Model.ID, menu.Fallback.Model.Effort)
+			Subscription, menu.Fallback.Model.ID, menu.fallbackEffort())
 	}
 	for _, profile := range menu.Profiles {
 		fmt.Fprintf(&ini, "\n[provider %s]\n", profile.Native)

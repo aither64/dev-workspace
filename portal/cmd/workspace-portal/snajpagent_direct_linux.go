@@ -4,7 +4,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"reflect"
+	"slices"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
@@ -13,36 +17,98 @@ import (
 
 const snajpagentDirectAuthorityPath = "/etc/dev-workspaces/snajpagent-direct.json"
 
-func resolveSnajpagentDirectMenu(data []byte, authority snajpagentNewAuthority) (*providerconfig.LaunchMenu, error) {
+type snajpagentCompanionMenus struct {
+	Direct, Gateway *providerconfig.LaunchMenu
+}
+
+func resolveSnajpagentCompanionMenus(data []byte, authority snajpagentNewAuthority) (snajpagentCompanionMenus, error) {
+	var menus snajpagentCompanionMenus
 	var companion struct {
-		Schema        int                     `json:"schema"`
-		WorkspaceName string                  `json:"workspace_name"`
-		SelectionMenu snajpagentSelectionMenu `json:"selection_menu"`
+		Schema               int                     `json:"schema"`
+		WorkspaceName        string                  `json:"workspace_name"`
+		SelectionMenu        snajpagentSelectionMenu `json:"selection_menu"`
+		GatewaySelectionMenu snajpagentSelectionMenu `json:"gateway_selection_menu"`
+		Fallback             json.RawMessage         `json:"fallback"`
 	}
-	if authority.Schema != snajpagentGatewayTurnsSchema ||
-		decodeSnajpagentInstalledObject(data, &companion, "schema", "workspace_name", "selection_menu") != nil ||
+	fields := []string{"schema", "workspace_name", "selection_menu"}
+	if authority.Schema != snajpagentGatewayTurnsSchema || decodeSnajpagentInstalledValue(data, &companion) != nil ||
 		companion.Schema != 1 || companion.WorkspaceName != authority.WorkspaceName {
-		return nil, errSnajpagentNewAuthority
+		return menus, errSnajpagentNewAuthority
+	}
+	newFallback := len(companion.Fallback) != 0 || companion.GatewaySelectionMenu != ""
+	if newFallback {
+		fields = append(fields, "fallback", "gateway_selection_menu")
+	}
+	if requireSnajpagentInstalledFields(data, fields) != nil {
+		return menus, errSnajpagentNewAuthority
 	}
 	legacy, err := authority.SelectionMenu.wire()
 	if err != nil || len(legacy.Profiles) != 2 {
-		return nil, errSnajpagentNewAuthority
+		return menus, errSnajpagentNewAuthority
 	}
 	direct, err := companion.SelectionMenu.wire()
 	if err != nil || len(direct.Profiles) != 2 || direct.Fallback != nil ||
-		!reflect.DeepEqual(direct.Profiles[0], legacy.Profiles[0]) ||
-		direct.Initial != (snajpagentSelectionWire{Provider: "openai", Model: "gpt-6-luna", Effort: "low"}) {
-		return nil, errSnajpagentNewAuthority
+		direct.Initial != (snajpagentSelectionWire{Provider: "openai", Model: "gpt-6-luna", Effort: "low"}) ||
+		!snajpagentDirectGatewayMatches(legacy.Profiles[0], direct.Profiles[0], newFallback) {
+		return menus, errSnajpagentNewAuthority
 	}
-	return resolveSnajpagentLaunchMenu(companion.SelectionMenu, authority.GatewayProvider, 1)
+	menus.Direct, err = resolveSnajpagentLaunchMenu(companion.SelectionMenu, authority.GatewayProvider, 1)
+	if err != nil || !newFallback {
+		return menus, err
+	}
+	gateway, err := companion.GatewaySelectionMenu.wire()
+	var fallback snajpagentSelectionFallbackWire
+	if err != nil || len(gateway.Profiles) != 2 || gateway.Fallback != nil || gateway.Initial != legacy.Initial ||
+		!reflect.DeepEqual(gateway.Profiles[0], legacy.Profiles[0]) ||
+		decodeSnajpagentInstalledObject(companion.Fallback, &fallback, "daybreak", "effort", "model") != nil ||
+		fallback != (snajpagentSelectionFallbackWire{Daybreak: true, Effort: "original", Model: "gpt-6-sol"}) {
+		return snajpagentCompanionMenus{}, errSnajpagentNewAuthority
+	}
+	menus.Gateway, err = resolveSnajpagentLaunchMenu(companion.GatewaySelectionMenu, authority.GatewayProvider, 0)
+	if err != nil {
+		return snajpagentCompanionMenus{}, err
+	}
+	menu := menus.Gateway
+	revision := sha256.Sum256([]byte(menu.AuthorityRevision + "\x00gpt-6-sol\x00original\x00daybreak"))
+	menu.AuthorityRevision = hex.EncodeToString(revision[:])
+	menu.FallbackOriginalEffort = true
+	menu.Fallback = &providerconfig.SubscriptionFallback{Model: providerconfig.Model{ID: fallback.Model}, Daybreak: fallback.Daybreak}
+	// Every offered gateway effort must also be authorized for the exact fallback.
+	var fallbackEfforts []string
+	for _, row := range menu.Profiles[1].Models {
+		if row.ID == fallback.Model {
+			fallbackEfforts = row.Efforts
+			break
+		}
+	}
+	for _, row := range menu.Profiles[0].Models {
+		if slices.ContainsFunc(row.Efforts, func(effort string) bool { return !slices.Contains(fallbackEfforts, effort) }) {
+			return snajpagentCompanionMenus{}, errSnajpagentNewAuthority
+		}
+	}
+	return menus, nil
 }
 
-func loadSnajpagentDirectMenu(authority snajpagentNewAuthority) (*providerconfig.LaunchMenu, error) {
+func snajpagentDirectGatewayMatches(legacy, direct snajpagentSelectionProfileWire, newFallback bool) bool {
+	if reflect.DeepEqual(legacy, direct) {
+		return true
+	}
+	if !newFallback || legacy.Provider != direct.Provider || len(direct.Models) != len(legacy.Models)+1 ||
+		!reflect.DeepEqual(legacy.Models, direct.Models[:len(legacy.Models)]) {
+		return false
+	}
+	sol := direct.Models[len(legacy.Models)]
+	return sol.Model == "gpt-6-sol" && len(sol.Efforts) != 0 && !slices.ContainsFunc(sol.Efforts, func(effort string) bool {
+		return effort != "high" && effort != "xhigh"
+	})
+}
+
+func loadSnajpagentCompanionMenus(authority snajpagentNewAuthority) (snajpagentCompanionMenus, error) {
 	data, err := readSnajpagentAuthorityFile(snajpagentDirectAuthorityPath, 0)
 	if err != nil {
-		return nil, err
+		return snajpagentCompanionMenus{}, err
 	}
-	return resolveSnajpagentDirectMenu(data, authority)
+	return resolveSnajpagentCompanionMenus(data, authority)
 }
 
 // Passive reads reprove the original package. New and covered Resume also
@@ -52,7 +118,18 @@ func configureSnajpagentDirect(services *portalweb.SnajpagentNewServices, app st
 		return
 	}
 	services.CheckNativeDirect = newSnajpagentNativeDirectCheck(app, services.CheckAuthority)
-	services.DirectSelectionMenu, services.CheckDirectProviderMenu = bindSnajpagentDirectMenu(authority, services.CheckNativeDirect)
+	menus, err := loadSnajpagentCompanionMenus(authority)
+	if err != nil {
+		return
+	}
+	if services.CheckNativeDirect != nil {
+		services.DirectSelectionMenu = menus.Direct
+		services.CheckDirectProviderMenu = checkSnajpagentCompanionMenu(authority, services.CheckNativeDirect, menus.Direct, true)
+	}
+	if menus.Gateway != nil {
+		services.OriginalEffortFallbackMenu = menus.Gateway
+		services.CheckOriginalEffortFallbackMenu = checkSnajpagentCompanionMenu(authority, services.CheckAuthority, menus.Gateway, false)
+	}
 }
 
 func newSnajpagentNativeDirectCheck(app string, checkAuthority func(context.Context) error) func(context.Context) error {
@@ -70,20 +147,30 @@ func newSnajpagentNativeDirectCheck(app string, checkAuthority func(context.Cont
 	}
 }
 
-func bindSnajpagentDirectMenu(authority snajpagentNewAuthority, checkNativeDirect func(context.Context) error) (*providerconfig.LaunchMenu, func(context.Context) error) {
+func bindSnajpagentDirectMenu(authority snajpagentNewAuthority, checkNativeDirect func(context.Context) error) func(context.Context) error {
 	if checkNativeDirect == nil {
-		return nil, nil
+		return nil
 	}
-	menu, err := loadSnajpagentDirectMenu(authority)
+	menus, err := loadSnajpagentCompanionMenus(authority)
 	if err != nil {
-		return nil, nil
+		return nil
 	}
-	return menu, func(ctx context.Context) error {
-		if err := checkNativeDirect(ctx); err != nil {
+	return checkSnajpagentCompanionMenu(authority, checkNativeDirect, menus.Direct, true)
+}
+
+func checkSnajpagentCompanionMenu(authority snajpagentNewAuthority, checkAuthority func(context.Context) error,
+	menu *providerconfig.LaunchMenu, direct bool,
+) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if err := checkAuthority(ctx); err != nil {
 			return err
 		}
-		current, err := loadSnajpagentDirectMenu(authority)
-		if err != nil || !reflect.DeepEqual(current, menu) {
+		current, err := loadSnajpagentCompanionMenus(authority)
+		selected := current.Gateway
+		if direct {
+			selected = current.Direct
+		}
+		if err != nil || !reflect.DeepEqual(selected, menu) {
 			return errSnajpagentNewAuthority
 		}
 		return ctx.Err()

@@ -198,7 +198,11 @@ class DevSessionTest < Minitest::Test
         assert_equal('invalid portal session preparation identity', error.message)
       end
       identity['nativeTeamFallback'] = true
+      identity['originalEffortFallback'] = true
+      runner.send(:require_managed_new_reservation!, record)
       identity.delete('nativeTeamFallback')
+      assert_raises(DevSession::Error) { runner.send(:require_managed_new_reservation!, record) }
+      identity.delete('originalEffortFallback')
       identity['nativeDirect'] = true
       record['managed']['profile'] = 'codex'
       input['provider'] = 'openai'
@@ -230,6 +234,14 @@ class DevSessionTest < Minitest::Test
       assert_equal('invalid portal session preparation identity', error.message)
 
       identity.delete('nativeTeamFallback')
+      identity['daybreakPreset'] = input['daybreakPreset'] = 'gpt-6-sol'
+      runner.send(:require_managed_new_reservation!, record)
+      identity['originalEffortFallback'] = true
+      assert_raises(DevSession::Error) { runner.send(:require_managed_new_reservation!, record) }
+      identity.delete('originalEffortFallback')
+      input['daybreakPreset'] = 'gpt-6-luna'
+      assert_raises(DevSession::Error) { runner.send(:require_managed_new_reservation!, record) }
+      input['daybreakPreset'] = 'gpt-6-sol'
       input['catalog']['value'] = 'c' * 64
       File.write(path, JSON.generate(record))
       error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }

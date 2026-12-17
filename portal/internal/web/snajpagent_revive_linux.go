@@ -177,7 +177,7 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 		return ctx.Err() // The caller holds the direct enrollment pin for this attempt.
 	}
 	if worker.NativeTeamFallback {
-		if s.checkSnajpagentProviderMenu(ctx) != nil || installed.CheckSubscriptionEnrollment == nil {
+		if installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil || installed.CheckSubscriptionEnrollment == nil {
 			return sessionlaunch.ErrHeld
 		}
 		state, err := installed.CheckSubscriptionEnrollment(ctx)

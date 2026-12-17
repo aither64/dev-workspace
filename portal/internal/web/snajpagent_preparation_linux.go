@@ -348,7 +348,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	runtime.gatewayTurns = s.snajpagentGatewayTurns()
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
 	if installed := s.config.SnajpagentNew; installed != nil {
-		spec.Worker.AllowPrimarySelection = !receipt.Snajpagent.NativeDirect && receipt.Request.Team == nil && receipt.Request.Fork == nil && installed.SelectionMenu != nil
+		spec.Worker.AllowPrimarySelection = !receipt.Snajpagent.NativeDirect && receipt.Request.Team == nil && receipt.Request.Fork == nil && installed.providerMenu(receipt.Snajpagent) != nil
 	}
 	freshSelectable := spec.Worker.AllowPrimarySelection
 	controller := &sessionlaunch.Controller{
@@ -643,8 +643,11 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 			discovery.receipt.Request.PreparationDigest != receipt.Request.PreparationDigest ||
 			discovery.receipt.Snajpagent.NativeDirect != receipt.Snajpagent.NativeDirect ||
 			discovery.receipt.Snajpagent.PrimaryDaybreak != receipt.Snajpagent.PrimaryDaybreak ||
-			receipt.Request.Team != nil && (discovery.receipt.Snajpagent.NativeTeamFallback != receipt.Snajpagent.NativeTeamFallback ||
-				discovery.receipt.Snajpagent.ConfigDigest != receipt.Snajpagent.ConfigDigest) {
+			discovery.receipt.Snajpagent.DaybreakPreset != receipt.Snajpagent.DaybreakPreset ||
+			discovery.receipt.Snajpagent.OriginalEffortFallback != receipt.Snajpagent.OriginalEffortFallback ||
+			(receipt.Request.Team != nil || receipt.Snajpagent.OriginalEffortFallback) &&
+				(discovery.receipt.Snajpagent.NativeTeamFallback != receipt.Snajpagent.NativeTeamFallback ||
+					discovery.receipt.Snajpagent.ConfigDigest != receipt.Snajpagent.ConfigDigest) {
 			return zero, nil, sessionlaunch.ErrConflict
 		}
 	}
@@ -732,7 +735,8 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 	}
 	profile := providerconfig.Gateway
 	installed := s.config.SnajpagentNew
-	direct := input.Provider == "openai" && installed != nil && installed.GatewayTurns != ""
+	identity := s.freshSnajpagentProviderIdentity(input)
+	direct := identity.NativeDirect
 	if input.Provider == "openai" {
 		profile = providerconfig.Subscription
 	}
@@ -756,13 +760,13 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		return config, sessionlaunch.ErrHeld
 	}
 	var menu *providerconfig.LaunchMenu
-	if direct {
-		menu = installed.DirectSelectionMenu
-	} else if installed != nil && installed.SelectionMenu != nil {
-		if !installed.ManagedSessionV1 || installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil {
-			return config, sessionlaunch.ErrHeld
+	if installed != nil {
+		menu = installed.providerMenu(identity)
+		if !direct && menu != nil {
+			if err := installed.checkSelectionMenu(ctx, identity); err != nil {
+				return config, err
+			}
 		}
-		menu = installed.SelectionMenu
 	}
 	var random [112]byte
 	if _, err := rand.Read(random[:]); err != nil {
@@ -776,12 +780,10 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		}
 		nativeRequests[i] = generated.String()
 	}
-	identity := snajpagentCreationIdentity{
-		BackendContract: 1, SessionIncarnation: hex.EncodeToString(random[32:64]), LeadIncarnation: hex.EncodeToString(random[64:96]),
-		HostInstanceID: nativeRequests[0], HostRequestID: nativeRequests[1], WorkerRequestID: nativeRequests[2],
-		GoalPolicyV1: fullTeamGoals || !fullTeam && s.snajpagentGoalLaunchQualified(),
-		NativeDirect: direct, PrimaryDaybreak: direct && input.Daybreak,
-	}
+	identity.BackendContract = 1
+	identity.SessionIncarnation, identity.LeadIncarnation = hex.EncodeToString(random[32:64]), hex.EncodeToString(random[64:96])
+	identity.HostInstanceID, identity.HostRequestID, identity.WorkerRequestID = nativeRequests[0], nativeRequests[1], nativeRequests[2]
+	identity.GoalPolicyV1 = fullTeamGoals || !fullTeam && s.snajpagentGoalLaunchQualified()
 	if s.snajpagentTeamPackageAvailable() {
 		if err := s.config.SnajpagentNew.CheckTeam(ctx); err != nil {
 			return config, err

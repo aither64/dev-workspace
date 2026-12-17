@@ -166,8 +166,8 @@ func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt sna
 			(receipt.Snajpagent.IRCControlVersion != 0 && !s.snajpagentTeamPackageAvailable()) {
 			return sessionlaunch.ErrHeld
 		}
-		if !receipt.Snajpagent.NativeDirect && request.Team == nil && request.Fork == nil && installed.SelectionMenu != nil &&
-			(!installed.ManagedSessionV1 || installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil) {
+		if !receipt.Snajpagent.NativeDirect && request.Team == nil && request.Fork == nil &&
+			(installed.SelectionMenu != nil || receipt.Snajpagent.OriginalEffortFallback) && installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		if receipt.Snajpagent.NativeDirect && installed.checkDirectProvider(ctx) != nil {

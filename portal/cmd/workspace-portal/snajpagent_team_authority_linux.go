@@ -49,7 +49,7 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 	}
 	options := serveOptions{transitionLock: filepath.Join(paths.UserStateRoot, "transition.lock")}
 	checkCurrent := func(ctx context.Context) error { return paths.checkCurrent(ctx, app, authority, native) }
-	_, checkDirectMenu := bindSnajpagentDirectMenu(authority, newSnajpagentNativeDirectCheck(app, checkCurrent))
+	checkDirectMenu := bindSnajpagentDirectMenu(authority, newSnajpagentNativeDirectCheck(app, checkCurrent))
 	config := portalweb.SnajpagentTeamConfig{PackageRoot: app, HostStateRoot: authority.StateRoot, AuthorityDir: paths.AuthorityDir,
 		Catalog: catalog, CheckDirectProviderMenu: checkDirectMenu,
 		IRCWatchPaths: []string{snajpagentNewAuthorityPath, paths.Registry, paths.HostProfile, options.transitionLock}, Scope: portalweb.SnajpagentReceiptScope{

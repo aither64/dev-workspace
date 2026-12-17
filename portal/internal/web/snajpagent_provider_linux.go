@@ -35,15 +35,16 @@ type snajpagentProviderRequestKey struct{}
 // shared handler's lock and release bookkeeping. It never outlives the HTTP
 // request and never replaces or cancels the underlying history grant.
 type snajpagentProviderRequest struct {
-	server    *Server
-	runtime   *snajpagentHistoryRuntime
-	grant     *snajpagentHistoryGrant
-	custody   sessionlaunch.LeadCustody
-	launch    *primaryselection.SelectionLaunch
-	identity  backend.Identity
-	method    string
-	operation string
-	ctx       context.Context
+	server           *Server
+	runtime          *snajpagentHistoryRuntime
+	grant            *snajpagentHistoryGrant
+	custody          sessionlaunch.LeadCustody
+	launch           *primaryselection.SelectionLaunch
+	providerIdentity snajpagentCreationIdentity
+	identity         backend.Identity
+	method           string
+	operation        string
+	ctx              context.Context
 
 	mu       sync.Mutex
 	locked   bool
@@ -130,14 +131,6 @@ func (s *Server) checkSnajpagentProviderOperator(ctx context.Context, write bool
 	return installed.CheckOperator(ctx)
 }
 
-func (s *Server) checkSnajpagentProviderMenu(ctx context.Context) error {
-	installed := s.config.SnajpagentNew
-	if installed == nil || installed.CheckProviderMenu == nil {
-		return sessionlaunch.ErrHeld
-	}
-	return installed.CheckProviderMenu(ctx)
-}
-
 func (s *Server) freezeSnajpagentProvider(ctx context.Context, method, operation, slug string) (*snajpagentProviderRequest, error) {
 	runtime := s.snajpagentHistory
 	grant := runtime.currentHistoryGrant(ctx)
@@ -152,14 +145,14 @@ func (s *Server) freezeSnajpagentProvider(ctx context.Context, method, operation
 	}
 	defer lead.release()
 	if lead.audience != grant.audience || !lead.custody.Spec.Worker.AllowPrimarySelection ||
-		(operation != "worker-provider/operation" && (s.checkSnajpagentProviderMenu(ctx) != nil ||
+		(operation != "worker-provider/operation" && (s.config.SnajpagentNew.checkSelectionMenu(ctx, lead.receipt.Snajpagent) != nil ||
 			s.bindSnajpagentSelectionLaunch(ctx, lead) != nil)) {
 		return nil, sessionlaunch.ErrHeld
 	}
 	ref := grant.audience.handle.Conversation
 	access := &snajpagentProviderRequest{
 		server: s, runtime: runtime, grant: grant, custody: lead.custody,
-		launch: lead.selectionLaunch, method: method, operation: operation, ctx: ctx,
+		launch: lead.selectionLaunch, providerIdentity: lead.receipt.Snajpagent, method: method, operation: operation, ctx: ctx,
 		identity: backend.Identity{
 			BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 			Directory: lead.custody.Spec.Worker.WorkingDirectory, Generation: grant.audience.handle.Generation,
@@ -185,8 +178,7 @@ func (a *snajpagentProviderRequest) check(ctx context.Context) error {
 		return sessionlaunch.ErrHeld
 	}
 	services := a.runtime.services.protected
-	if (a.operation != "worker-provider/operation" && (services.selectionMenu == nil ||
-		a.server.checkSnajpagentProviderMenu(ctx) != nil)) ||
+	if (a.operation != "worker-provider/operation" && a.server.config.SnajpagentNew.checkSelectionMenu(ctx, a.providerIdentity) != nil) ||
 		a.server.checkSnajpagentProviderOperator(ctx, a.method == http.MethodPost) != nil ||
 		services.checkPair == nil || services.checkPair(ctx) != nil || !a.current(ctx) {
 		return sessionlaunch.ErrHeld
@@ -317,7 +309,7 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 	result = primaryselection.Admission{
 		Scope: scope, Check: check, Release: release,
 		Live: func(ctx context.Context) (primaryselection.LiveLead, error) {
-			if a.server.checkSnajpagentProviderMenu(ctx) != nil {
+			if a.server.config.SnajpagentNew.checkSelectionMenu(ctx, a.providerIdentity) != nil {
 				return primaryselection.LiveLead{}, sessionlaunch.ErrHeld
 			}
 			current, err := lead.reopen(ctx, a.grant.audience.receipt)

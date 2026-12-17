@@ -87,6 +87,9 @@ func prepareSnajpagentFullRoleConfig(config providerconfig.Config, address strin
 		return appendSnajpagentFullIRCConfig(prepared.INI, address)
 	}
 	if identity.NativeTeamFallback {
+		if menu == nil || menu.FallbackOriginalEffort != identity.OriginalEffortFallback {
+			return nil, sessionlaunch.ErrHeld
+		}
 		return prepareSnajpagentFullFallbackConfig(config, address, menu)
 	}
 	return prepareSnajpagentFullIRCConfig(config, address)
@@ -141,7 +144,7 @@ func (s *Server) snajpagentNewTeamAvailableFor(ctx context.Context, identity sna
 
 // The accepted asynchronous worker has its original receipt and current
 // package authority. Operator transport provenance belongs to the Web action.
-func (s *Server) snajpagentNewTeamActionAvailable(ctx context.Context, mixed bool) bool {
+func (s *Server) snajpagentNewTeamActionAvailable(ctx context.Context, identity snajpagentCreationIdentity) bool {
 	installed := s.config.SnajpagentNew
 	capability := s.snajpagentWebCapability()
 	if !s.snajpagentTeamPackageAvailable() || capability == nil || !capability.runtime.nativeTeamNew ||
@@ -149,16 +152,16 @@ func (s *Server) snajpagentNewTeamActionAvailable(ctx context.Context, mixed boo
 		installed.CheckNativeTeam == nil {
 		return false
 	}
-	if !mixed {
+	if !identity.NativeTeamFallback {
 		return installed.CheckNativeTeam(ctx) == nil
 	}
-	return validSnajpagentFullFallbackMenu(installed.SelectionMenu) &&
+	return validSnajpagentFullFallbackMenu(installed.providerMenu(identity)) &&
 		installed.CheckNativeTeamFallback != nil && installed.CheckNativeTeamFallback(ctx) == nil &&
-		installed.CheckProviderMenu != nil && installed.CheckProviderMenu(ctx) == nil
+		installed.checkSelectionMenu(ctx, identity) == nil
 }
 
 func (s *Server) snajpagentNewTeamRouteAvailable(ctx context.Context, identity snajpagentCreationIdentity) bool {
-	return s.snajpagentNewTeamActionAvailable(ctx, identity.NativeTeamFallback) &&
+	return s.snajpagentNewTeamActionAvailable(ctx, identity) &&
 		(!identity.NativeDirect || s.config.SnajpagentNew.checkDirectProvider(ctx) == nil)
 }
 
@@ -178,18 +181,18 @@ func (s *Server) checkSnajpagentFixedProvider(ctx context.Context, lead *snajpag
 	}
 	installed := s.config.SnajpagentNew
 	if installed == nil || !lead.receipt.Snajpagent.NativeTeamFallback ||
-		lead.receipt.Snajpagent.ConfigDigest != lead.custody.Spec.Worker.ConfigDigest ||
-		!validSnajpagentFullFallbackMenu(installed.SelectionMenu) ||
-		installed.SelectionMenu.Profiles[0].HostProvider != lead.receipt.Request.HostProvider ||
-		installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil ||
-		installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil {
+		lead.receipt.Snajpagent.ConfigDigest != lead.custody.Spec.Worker.ConfigDigest {
 		return sessionlaunch.ErrHeld
 	}
-	config := selectableProviderConfig(*installed.SelectionMenu)
-	config.Primary = providerconfig.Selection{Profile: providerconfig.Gateway, Model: providerconfig.Model{
-		ID: lead.receipt.Request.Model, Effort: lead.receipt.Request.Effort,
-	}}
-	_, err := snajpagentAcceptedProvider(config, lead.receipt, installed.SelectionMenu)
+	menu := installed.providerMenu(lead.receipt.Snajpagent)
+	if !validSnajpagentFullFallbackMenu(menu) || menu.Profiles[0].HostProvider != lead.receipt.Request.HostProvider ||
+		installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil ||
+		installed.checkSelectionMenu(ctx, lead.receipt.Snajpagent) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	config := selectableProviderConfig(*menu)
+	config.Primary.Model = providerconfig.Model{ID: lead.receipt.Request.Model, Effort: lead.receipt.Request.Effort}
+	_, err := snajpagentAcceptedProvider(config, lead.receipt, menu)
 	return err
 }
 

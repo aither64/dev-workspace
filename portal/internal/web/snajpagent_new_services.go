@@ -79,6 +79,9 @@ type SnajpagentNewServices struct {
 	DirectSelectionMenu     *providerconfig.LaunchMenu
 	CheckDirectProviderMenu func(context.Context) error
 	CheckNativeDirect       func(context.Context) error
+	// OriginalEffortFallbackMenu is selected only at fresh New or by its exact receipt.
+	OriginalEffortFallbackMenu      *providerconfig.LaunchMenu
+	CheckOriginalEffortFallbackMenu func(context.Context) error
 	// CheckOperator verifies the original request's transport-owned operator
 	// provenance. A nil callback holds operator actions for a qualified pair.
 	CheckOperator func(context.Context) error

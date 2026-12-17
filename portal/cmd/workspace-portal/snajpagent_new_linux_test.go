@@ -76,7 +76,8 @@ func TestInstalledSnajpagentSelectionMenuIsSchemaThreeAndCanonical(t *testing.T)
 		subscriptionProfile := `{"models":[{"efforts":["low"],"model":"gpt-6-luna"},{"efforts":["high","xhigh"],"model":"gpt-6.2-sol"},{"efforts":["xhigh"],"model":"gpt-6.3-astra"}],"provider":"openai"}`
 		directWire := `{"initial":{"effort":"low","model":"gpt-6-luna","provider":"openai"},"profiles":[` + gatewayProfile + "," + subscriptionProfile + "]}"
 		directDeclaration := `{"schema":1,"workspace_name":"fixture","selection_menu":` + directWire + "}\n"
-		direct, err := resolveSnajpagentDirectMenu([]byte(directDeclaration), decoded)
+		menus, err := resolveSnajpagentCompanionMenus([]byte(directDeclaration), decoded)
+		direct := menus.Direct
 		directDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(directWire+"\x00"+catalogSHA)))
 		if err != nil || direct == nil || direct.Initial.Profile != providerconfig.Subscription ||
 			direct.Initial.Model != (providerconfig.Model{ID: "gpt-6-luna", Effort: "low"}) ||
@@ -92,14 +93,34 @@ func TestInstalledSnajpagentSelectionMenuIsSchemaThreeAndCanonical(t *testing.T)
 			strings.Replace(directDeclaration, `"low","model":"gpt-6-luna"`, `"xhigh","model":"gpt-6.3-astra"`, 1),
 			strings.Replace(directDeclaration, `"initial"`, `"fallback":{"daybreak":false,"effort":"low","model":"gpt-6-luna"},"initial"`, 1),
 		} {
-			if got, err := resolveSnajpagentDirectMenu([]byte(invalid), decoded); got != nil || err == nil {
+			if got, err := resolveSnajpagentCompanionMenus([]byte(invalid), decoded); got != (snajpagentCompanionMenus{}) || err == nil {
 				t.Fatal("direct companion accepted invalid scope or mode")
 			}
 		}
 		changedDeclaration := strings.Replace(directDeclaration, `"high","xhigh"`, `"high"`, 1)
-		changed, err := resolveSnajpagentDirectMenu([]byte(changedDeclaration), decoded)
-		if err != nil || changed.AuthorityRevision == direct.AuthorityRevision {
+		changed, err := resolveSnajpagentCompanionMenus([]byte(changedDeclaration), decoded)
+		if err != nil || changed.Direct.AuthorityRevision == direct.AuthorityRevision {
 			t.Fatal("changed subscription role rows kept the direct authority revision")
+		}
+		gatewayWire := strings.Replace(base, `"model":"gpt-6.1"`, `"model":"gpt-6.1"},{"efforts":["high","medium"],"model":"gpt-6-sol"`, 1)
+		privateGateway := strings.Replace(gatewayProfile, `"model":"gpt-6"}`, `"model":"gpt-6"},{"efforts":["high","xhigh"],"model":"gpt-6-sol"}`, 1)
+		directWithPrivate := strings.Replace(directWire, gatewayProfile, privateGateway, 1)
+		companion := `{"schema":1,"workspace_name":"fixture","selection_menu":` + directWithPrivate +
+			`,"gateway_selection_menu":` + gatewayWire + `,"fallback":{"daybreak":true,"effort":"original","model":"gpt-6-sol"}}` + "\n"
+		fresh, err := resolveSnajpagentCompanionMenus([]byte(companion), decoded)
+		if err != nil || fresh.Gateway == nil || !fresh.Gateway.FallbackOriginalEffort ||
+			fresh.Gateway.Fallback.Model.ID != "gpt-6-sol" || !reflect.DeepEqual(fresh.Gateway.Profiles[0], menu.Profiles[0]) ||
+			fresh.Direct.Fallback != nil || len(fresh.Direct.Profiles[0].Models) != 2 {
+			t.Fatalf("fresh companion gateways or fallback differ: %+v, %v", fresh, err)
+		}
+		for _, invalid := range []string{
+			strings.Replace(companion, `"effort":"original"`, `"effort":"high"`, 1),
+			strings.Replace(companion, `"high","medium"],"model":"gpt-6-sol"`, `"high"],"model":"gpt-6-sol"`, 1),
+			strings.Replace(companion, `"high","xhigh"],"model":"gpt-6-sol"`, `"low","xhigh"],"model":"gpt-6-sol"`, 1),
+		} {
+			if _, err := resolveSnajpagentCompanionMenus([]byte(invalid), decoded); err == nil {
+				t.Fatal("fresh companion accepted changed policy or unsupported pair")
+			}
 		}
 		reopened, err := resolveSnajpagentSelectionMenu(decoded)
 		if err != nil || !reflect.DeepEqual(reopened, menu) {

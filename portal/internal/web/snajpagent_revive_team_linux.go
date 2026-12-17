@@ -35,8 +35,8 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 	c := record.Cohort
 	if installed == nil || installed.CheckTeam == nil || installed.CheckHistoryPair == nil ||
 		installed.CheckTeam(ctx) != nil || installed.CheckHistoryPair(ctx) != nil ||
-		c == nil || c.NativeTeamFallback && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil ||
-		s.checkSnajpagentProviderMenu(ctx) != nil) || record.nativeDirect() && installed.checkDirectProvider(ctx) != nil ||
+		c == nil || c.NativeTeamFallback && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil) ||
+		record.nativeDirect() && installed.checkDirectProvider(ctx) != nil ||
 		record.Phase != "drained" || issued < 0 || issued > len(c.Members) {
 		return zero, sessionlaunch.ErrHeld
 	}
@@ -70,6 +70,10 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 		origin = receipt
 		team := receipt.Request.Team
 		current, err := teamruntime.FindCatalogPreset(*teams.Catalog, team.Preset.ID)
+		if err != nil || receipt.Snajpagent.NativeTeamFallback && installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
+		current, err = snajpagentResolveStartingRoles(current, receipt.Snajpagent, receipt.Request.Model, receipt.Request.Effort)
 		if err != nil || !reflect.DeepEqual(current, team.Preset) {
 			return zero, sessionlaunch.ErrHeld
 		}

@@ -2515,8 +2515,12 @@ terminal access to the same conversation.
 When the workspace enables native fallback for a Full team, each worker can
 use the Codex subscription for one request if the gateway reports an eligible
 outage. The next request starts on the gateway. Private replies stay on the
-gateway. Run `/fallback` in the attached terminal to check the route. The
-portal’s automatic provider switcher skips snajpagent sessions.
+gateway. Where the workspace offers fallback that uses the original effort,
+starting on `codex-lb` sets up `gpt-6-sol` fallback for each agent using that
+agent's initial reasoning effort. Changing the primary model or effort later
+leaves the fallback setting unchanged. Run `/fallback` in the attached terminal
+to check the route. The portal’s automatic provider switcher skips snajpagent
+sessions.
 
 Legacy managed IRC workers need a gateway-only configuration for the portal
 to show their protected IRC history. Granting IRC access or reviving a

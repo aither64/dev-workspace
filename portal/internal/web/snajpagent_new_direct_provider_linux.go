@@ -28,7 +28,38 @@ func (installed *SnajpagentNewServices) providerMenu(identity snajpagentCreation
 	if identity.NativeDirect {
 		return installed.DirectSelectionMenu
 	}
+	if identity.OriginalEffortFallback {
+		return installed.OriginalEffortFallbackMenu
+	}
 	return installed.SelectionMenu
+}
+
+func (installed *SnajpagentNewServices) checkSelectionMenu(ctx context.Context, identity snajpagentCreationIdentity) error {
+	if installed == nil || !installed.ManagedSessionV1 || installed.providerMenu(identity) == nil {
+		return sessionlaunch.ErrHeld
+	}
+	if identity.NativeDirect {
+		return installed.checkDirectProvider(ctx)
+	}
+	check := installed.CheckProviderMenu
+	if identity.OriginalEffortFallback {
+		check = installed.CheckOriginalEffortFallbackMenu
+	}
+	if check == nil {
+		return sessionlaunch.ErrHeld
+	}
+	return check(ctx)
+}
+
+func (s *Server) freshSnajpagentProviderIdentity(input preparationInput) snajpagentCreationIdentity {
+	installed := s.config.SnajpagentNew
+	direct := input.Provider == "openai" && installed != nil && installed.GatewayTurns != ""
+	original := !direct && input.Plan == nil && installed != nil && installed.OriginalEffortFallbackMenu != nil
+	return snajpagentCreationIdentity{
+		NativeDirect: direct, PrimaryDaybreak: direct && input.Daybreak, DaybreakPreset: input.DaybreakPreset,
+		OriginalEffortFallback: original,
+		NativeTeamFallback:     !direct && input.Team.Present && installed != nil && (original || installed.SelectionMenu != nil),
+	}
 }
 
 // The separate installed authority qualifies direct use without observing
@@ -48,27 +79,31 @@ func validSnajpagentDirectMenu(menu *providerconfig.LaunchMenu) bool {
 }
 
 func snajpagentDirectMenuAllowsPreset(menu *providerconfig.LaunchMenu, preset teamruntime.Preset) bool {
-	return validSnajpagentDirectMenu(menu) && snajpagentDirectPresetSelection(menu, preset) == nil
+	return validSnajpagentDirectMenu(menu) && snajpagentDirectPresetSelection(menu, preset, false) == nil
 }
 
-func snajpagentDirectPresetSelection(menu *providerconfig.LaunchMenu, preset teamruntime.Preset) error {
+func snajpagentProfileAllowsModel(profile providerconfig.LaunchProfile, model, effort string) bool {
+	return slices.ContainsFunc(profile.Models, func(row providerconfig.LaunchModel) bool {
+		return row.ID == model && slices.Contains(row.Efforts, effort)
+	})
+}
+
+func snajpagentDirectAllowsRole(menu *providerconfig.LaunchMenu, model, effort string, full, marked bool) bool {
+	if marked && model != "gpt-6-sol" && (model != "gpt-6-luna" || effort != "low") {
+		return false
+	}
+	return snajpagentProfileAllowsModel(menu.Profiles[1], model, effort) &&
+		(!full || snajpagentProfileAllowsModel(menu.Profiles[0], model, effort))
+}
+
+func snajpagentDirectPresetSelection(menu *providerconfig.LaunchMenu, preset teamruntime.Preset, marked bool) error {
 	// The separate gateway profile supplies the same literal pair for the
 	// isolated private IRC reply path.
-	allows := func(model, effort string) bool {
-		for _, profile := range menu.Profiles {
-			if !slices.ContainsFunc(profile.Models, func(row providerconfig.LaunchModel) bool {
-				return row.ID == model && slices.Contains(row.Efforts, effort)
-			}) {
-				return false
-			}
-		}
-		return true
-	}
-	if !allows(preset.LeadModel, preset.LeadEffort) {
+	if !snajpagentDirectAllowsRole(menu, preset.LeadModel, preset.LeadEffort, true, marked) {
 		return fmt.Errorf("%w for lead (%s/%s)", errManagedNewDirectPair, preset.LeadModel, preset.LeadEffort)
 	}
 	for _, member := range preset.Members {
-		if !allows(member.Model, member.Effort) {
+		if !snajpagentDirectAllowsRole(menu, member.Model, member.Effort, true, marked) {
 			return fmt.Errorf("%w for %s (%s/%s)", errManagedNewDirectPair, member.Address, member.Model, member.Effort)
 		}
 	}
@@ -77,6 +112,15 @@ func snajpagentDirectPresetSelection(menu *providerconfig.LaunchMenu, preset tea
 
 func (s *Server) managedNewProviderSelection(ctx context.Context, input preparationInput) (providerconfig.Config, error) {
 	installed := s.config.SnajpagentNew
+	identity := s.freshSnajpagentProviderIdentity(input)
+	if input.DaybreakPreset != "" {
+		if err := s.requireDaybreakStartingPreset(input); err != nil {
+			return providerconfig.Config{}, err
+		}
+		if !identity.PrimaryDaybreak || identity.DaybreakPreset != "gpt-6-sol" {
+			return providerconfig.Config{}, errPreparationDaybreakPreset
+		}
+	}
 	profile := providerconfig.Gateway
 	if input.Provider == "openai" {
 		if !s.snajpagentTeamPackageAvailable() || installed.CheckTeam(ctx) != nil {
@@ -94,7 +138,9 @@ func (s *Server) managedNewProviderSelection(ctx context.Context, input preparat
 		return config, err
 	}
 	if profile == providerconfig.Subscription {
-		if _, err := providerconfig.PrepareDirect(config, *installed.DirectSelectionMenu, input.Daybreak); err != nil {
+		menu := installed.providerMenu(identity)
+		_, err := providerconfig.PrepareDirect(config, *menu, input.Daybreak)
+		if err != nil || identity.DaybreakPreset != "" && !snajpagentDirectAllowsRole(menu, input.Model.Value, input.Effort.Value, input.Team.Present, true) {
 			return providerconfig.Config{}, fmt.Errorf("%w for lead (%s/%s)", errManagedNewDirectPair, input.Model.Value, input.Effort.Value)
 		}
 	}
@@ -103,8 +149,7 @@ func (s *Server) managedNewProviderSelection(ctx context.Context, input preparat
 
 func (s *Server) managedNewPreset(ctx context.Context, input preparationInput) (teamruntime.Preset, error) {
 	installed := s.config.SnajpagentNew
-	direct := input.Provider == "openai"
-	identity := snajpagentCreationIdentity{NativeDirect: direct, NativeTeamFallback: !direct && installed != nil && installed.SelectionMenu != nil}
+	identity := s.freshSnajpagentProviderIdentity(input)
 	if !s.snajpagentNewTeamRouteAvailable(ctx, identity) || s.installedTeams == nil || s.installedTeams.Catalog == nil {
 		return teamruntime.Preset{}, sessionlaunch.ErrHeld
 	}
@@ -112,29 +157,54 @@ func (s *Server) managedNewPreset(ctx context.Context, input preparationInput) (
 	if err != nil || !s.validSnajpagentNewPreset(preset) || preset.CatalogDigest != input.Catalog.Value {
 		return teamruntime.Preset{}, sessionlaunch.ErrConflict
 	}
-	if preset.LeadModel != input.Model.Value || preset.LeadEffort != input.Effort.Value {
-		if direct {
+	if identity.DaybreakPreset != "" || identity.OriginalEffortFallback {
+		preset, err = snajpagentResolveStartingRoles(preset, identity, input.Model.Value, input.Effort.Value)
+		if err != nil {
+			return teamruntime.Preset{}, err
+		}
+	} else if preset.LeadModel != input.Model.Value || preset.LeadEffort != input.Effort.Value {
+		if identity.NativeDirect {
 			return teamruntime.Preset{}, fmt.Errorf("%w for lead. This team uses %s/%s", errManagedNewDirectPair, preset.LeadModel, preset.LeadEffort)
 		}
 		return teamruntime.Preset{}, sessionlaunch.ErrConflict
 	}
-	if direct {
-		if err := snajpagentDirectPresetSelection(installed.DirectSelectionMenu, preset); err != nil {
+	menu := installed.providerMenu(identity)
+	if identity.NativeDirect {
+		if err := snajpagentDirectPresetSelection(menu, preset, identity.DaybreakPreset != ""); err != nil {
 			return teamruntime.Preset{}, err
 		}
-	} else if !snajpagentFullMenuAllowsPreset(installed.SelectionMenu, installed.GatewayProvider, preset) {
+	} else if !snajpagentFullMenuAllowsPreset(menu, installed.GatewayProvider, preset) {
 		return teamruntime.Preset{}, sessionlaunch.ErrConflict
 	}
 	return preset, nil
 }
 
+// Accepted cohorts keep their own model choices. This projection validates a
+// fresh choice or compares it against its original source preset on Revive.
+func snajpagentResolveStartingRoles(preset teamruntime.Preset, identity snajpagentCreationIdentity, model, effort string) (teamruntime.Preset, error) {
+	var err error
+	if identity.DaybreakPreset != "" {
+		preset, err = teamruntime.ProjectDaybreakPreset(preset, identity.DaybreakPreset)
+		if err != nil {
+			return teamruntime.Preset{}, err
+		}
+	}
+	if identity.DaybreakPreset != "" || identity.OriginalEffortFallback {
+		preset.LeadModel, preset.LeadEffort = model, effort
+	}
+	return preset, nil
+}
+
 type snajpagentNewProviderOption struct {
-	ID            string          `json:"id"`
-	Label         string          `json:"label"`
-	Daybreak      bool            `json:"daybreak"`
-	Models        []backend.Model `json:"models,omitempty"`
-	DefaultModel  string          `json:"defaultModel,omitempty"`
-	DefaultEffort string          `json:"defaultEffort,omitempty"`
+	ID                   string          `json:"id"`
+	Label                string          `json:"label"`
+	Daybreak             bool            `json:"daybreak"`
+	Models               []backend.Model `json:"models,omitempty"`
+	DaybreakModels       []backend.Model `json:"daybreakModels,omitempty"`
+	FullTeamModels       []backend.Model `json:"fullTeamModels,omitempty"`
+	StandardLeadOverride bool            `json:"standardLeadOverride,omitempty"`
+	DefaultModel         string          `json:"defaultModel,omitempty"`
+	DefaultEffort        string          `json:"defaultEffort,omitempty"`
 }
 
 func (s *Server) snajpagentNewProviderOptions(ctx context.Context, gateway string) string {
@@ -147,28 +217,53 @@ func (s *Server) snajpagentNewProviderOptions(ctx context.Context, gateway strin
 	if gatewayProfile.HostProvider != gateway {
 		return ""
 	}
+	gatewayOption := snajpagentNewProviderOption{ID: gateway, Label: gatewayProfile.Label}
+	if fallback := installed.OriginalEffortFallbackMenu; fallback != nil &&
+		s.snajpagentNewTeamRouteAvailable(ctx, snajpagentCreationIdentity{OriginalEffortFallback: true, NativeTeamFallback: true}) {
+		gatewayOption.StandardLeadOverride = true
+		gatewayOption.Models = snajpagentNewModels(fallback.Profiles[0].Models, fallback.Initial.Model, nil)
+	}
+	directOption := snajpagentNewProviderOption{
+		ID: direct.HostProvider, Label: direct.Label, Daybreak: true,
+		DefaultModel: menu.Initial.Model.ID, DefaultEffort: menu.Initial.Model.Effort,
+		Models: snajpagentNewModels(direct.Models, menu.Initial.Model, nil),
+	}
+	if model, err := teamruntime.LoadDaybreakStartingPreset(s.config.PackageRoot); err == nil && model == "gpt-6-sol" {
+		directOption.DaybreakModels = snajpagentNewModels(direct.Models, menu.Initial.Model, func(model, effort string) bool {
+			return snajpagentDirectAllowsRole(menu, model, effort, false, true)
+		})
+		directOption.FullTeamModels = snajpagentNewModels(direct.Models, menu.Initial.Model, func(model, effort string) bool {
+			return snajpagentDirectAllowsRole(menu, model, effort, true, true)
+		})
+	}
 	options := struct {
 		DefaultProvider string                        `json:"defaultProvider"`
 		Providers       []snajpagentNewProviderOption `json:"providers"`
 	}{
 		DefaultProvider: gateway,
-		Providers: []snajpagentNewProviderOption{
-			{ID: gateway, Label: gatewayProfile.Label},
-			{ID: direct.HostProvider, Label: direct.Label, Daybreak: true,
-				DefaultModel: menu.Initial.Model.ID, DefaultEffort: menu.Initial.Model.Effort},
-		},
-	}
-	for _, row := range direct.Models {
-		model := backend.Model{ID: row.ID, Model: row.ID, DisplayName: row.ID, DefaultReasoningEffort: row.Efforts[0]}
-		for _, effort := range row.Efforts {
-			model.SupportedReasoningEfforts = append(model.SupportedReasoningEfforts, backend.ReasoningEffortOption{ReasoningEffort: effort})
-		}
-		if row.ID == menu.Initial.Model.ID {
-			model.DefaultReasoningEffort = menu.Initial.Model.Effort
-			model.IsDefault = true
-		}
-		options.Providers[1].Models = append(options.Providers[1].Models, model)
+		Providers:       []snajpagentNewProviderOption{gatewayOption, directOption},
 	}
 	data, _ := json.Marshal(options)
 	return string(data)
+}
+
+func snajpagentNewModels(rows []providerconfig.LaunchModel, initial providerconfig.Model, allows func(string, string) bool) []backend.Model {
+	var models []backend.Model
+	for _, row := range rows {
+		model := backend.Model{ID: row.ID, Model: row.ID, DisplayName: row.ID}
+		for _, effort := range row.Efforts {
+			if allows == nil || allows(row.ID, effort) {
+				model.SupportedReasoningEfforts = append(model.SupportedReasoningEfforts, backend.ReasoningEffortOption{ReasoningEffort: effort})
+			}
+		}
+		if len(model.SupportedReasoningEfforts) == 0 {
+			continue
+		}
+		model.DefaultReasoningEffort = model.SupportedReasoningEfforts[0].ReasoningEffort
+		if row.ID == initial.ID && (allows == nil || allows(row.ID, initial.Effort)) {
+			model.DefaultReasoningEffort, model.IsDefault = initial.Effort, true
+		}
+		models = append(models, model)
+	}
+	return models
 }

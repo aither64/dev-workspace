@@ -201,12 +201,12 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	var menu *providerconfig.LaunchMenu
 	var selectableConfig []byte
 	if lead.Spec.Worker.AllowPrimarySelection {
-		if installed == nil || installed.SelectionMenu == nil || s.checkSnajpagentProviderMenu(ctx) != nil ||
+		if installed == nil || installed.checkSelectionMenu(ctx, retained.receipt.Snajpagent) != nil ||
 			lead.Spec.Worker.ConfigDigest != retained.receipt.Snajpagent.ConfigDigest {
 			return sample, sessionlaunch.ErrHeld
 		}
-		frozen := installed.SelectionMenu.Clone()
-		if frozen.Validate() != nil {
+		frozen, err := snajpagentSelectableOrigin(installed.providerMenu(retained.receipt.Snajpagent), retained.receipt)
+		if err != nil {
 			return sample, sessionlaunch.ErrHeld
 		}
 		selectableConfig, err = snajpagentAcceptedProvider(selectableProviderConfig(frozen), retained.receipt, &frozen)
@@ -277,7 +277,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	reopen := func(ctx context.Context) error {
 		current, retained, err := s.openSnajpagentArchiveLead(ctx, scope, request, access, services, admit)
 		if err != nil || retained.admission != proof || !reflect.DeepEqual(current, lead) ||
-			menu != nil && s.checkSnajpagentProviderMenu(ctx) != nil ||
+			menu != nil && installed.checkSelectionMenu(ctx, retained.receipt.Snajpagent) != nil ||
 			direct && installed.CheckNativeDirect(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}

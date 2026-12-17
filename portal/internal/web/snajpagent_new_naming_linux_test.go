@@ -246,6 +246,12 @@ func TestManagedNewNamingThenExactNamedHandoff(t *testing.T) {
 }
 
 func TestManagedNewDirectNamingThenExactNamedHandoff(t *testing.T) {
+	t.Run("legacy Team choice", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, false) })
+	t.Run("marked Daybreak preset", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, true) })
+}
+
+func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, marked bool) {
+	t.Helper()
 	f := newManagedNamingFixture(t)
 	s, ctx := f.server, t.Context()
 	installed := s.config.SnajpagentNew
@@ -261,7 +267,7 @@ func TestManagedNewDirectNamingThenExactNamedHandoff(t *testing.T) {
 	}
 
 	preset := managedFullTeamFixture(4)
-	const sol, astra, luna = "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"
+	const sol, astra, luna, daybreak = "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna", "gpt-6-sol"
 	roles := map[string]agentteams.Role{
 		"team_lead": {Model: sol, Effort: "high", Purpose: "lead", Instructions: preset.LeadInstructions},
 	}
@@ -294,6 +300,21 @@ func TestManagedNewDirectNamingThenExactNamedHandoff(t *testing.T) {
 	menu.Fallback = nil
 	menu.Profiles[0].Models = append(menu.Profiles[0].Models, providerconfig.LaunchModel{ID: astra, Efforts: []string{"xhigh"}})
 	menu.Profiles[1].Models = append(menu.Profiles[1].Models, menu.Profiles[0].Models...)
+	leadModel, leadEffort := sol, "high"
+	if marked {
+		markerDirectory := filepath.Join(s.config.PackageRoot, "share", "dev-workspace")
+		if err := os.MkdirAll(markerDirectory, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(markerDirectory, "daybreak-starting-preset.json"), []byte("{\"schema\":1,\"model\":\"gpt-6-sol\"}\n"), 0444); err != nil {
+			t.Fatal(err)
+		}
+		for i := range menu.Profiles {
+			menu.Profiles[i].Models = append(menu.Profiles[i].Models, providerconfig.LaunchModel{ID: daybreak, Efforts: []string{"high", "xhigh"}})
+		}
+		leadModel, leadEffort = daybreak, "xhigh"
+		f.form.Set("daybreakPreset", daybreak)
+	}
 	installed.DirectSelectionMenu = &menu
 
 	pinOpens, pinCloses, pinSamples := 0, 0, 0
@@ -321,8 +342,8 @@ func TestManagedNewDirectNamingThenExactNamedHandoff(t *testing.T) {
 	}
 
 	f.form.Set("provider", "openai")
-	f.form.Set("model", sol)
-	f.form.Set("effort", "high")
+	f.form.Set("model", leadModel)
+	f.form.Set("effort", leadEffort)
 	f.form.Set("team", preset.ID)
 	f.form.Set("catalogDigest", preset.CatalogDigest)
 	f.form.Set("sensitive", "true")
@@ -342,10 +363,27 @@ func TestManagedNewDirectNamingThenExactNamedHandoff(t *testing.T) {
 	}
 
 	f.form.Set("effort", "low")
-	if response := managedNamingResponse(f, ctx); response.Code != http.StatusServiceUnavailable || names != 0 {
+	rejected := http.StatusServiceUnavailable
+	if marked {
+		rejected = http.StatusConflict
+	}
+	if response := managedNamingResponse(f, ctx); response.Code != rejected || names != 0 {
 		t.Fatalf("unsupported lead effort reached naming: status=%d calls=%d", response.Code, names)
 	}
-	f.form.Set("effort", "high")
+	f.form.Set("effort", leadEffort)
+	if marked {
+		f.form.Set("model", sol)
+		if response := managedNamingResponse(f, ctx); response.Code != http.StatusConflict || names != 0 {
+			t.Fatalf("Standard-only lead reached naming: status=%d calls=%d", response.Code, names)
+		}
+		f.form.Set("model", leadModel)
+		privateRows := menu.Profiles[0].Models
+		menu.Profiles[0].Models = privateRows[:len(privateRows)-1]
+		if response := managedNamingResponse(f, ctx); response.Code != http.StatusConflict || names != 0 {
+			t.Fatalf("missing private IRC pair reached naming: status=%d calls=%d", response.Code, names)
+		}
+		menu.Profiles[0].Models = privateRows
+	}
 	withdrawCompanion = true
 	if response := managedNamingResponse(f, ctx); response.Code != http.StatusServiceUnavailable || names != 1 {
 		t.Fatalf("withdrawn direct companion returned a suggestion: status=%d calls=%d", response.Code, names)
@@ -395,13 +433,18 @@ func TestManagedNewDirectNamingThenExactNamedHandoff(t *testing.T) {
 	suggestedInput.CustomName = suggestion["name"]
 	if record.Slug != slug || record.InputDigest != versionedPreparationDigest(suggestedInput, record.InputVersion) ||
 		receipt.Request.HostProvider != "openai" || receipt.Request.Profile != providerconfig.Subscription ||
-		receipt.Request.Model != sol || receipt.Request.Effort != "high" || !receipt.Request.Sensitive || !receipt.Request.AutomaticGoal ||
+		receipt.Request.Model != leadModel || receipt.Request.Effort != leadEffort || !receipt.Request.Sensitive || !receipt.Request.AutomaticGoal ||
 		!worker.NativeDirect || !worker.PrimaryDaybreak || !worker.GoalPolicyV1 || worker.NativeTeamFallback || worker.AllowPrimarySelection {
 		t.Fatal("named handoff changed the suggested request or lost provider and goal consent")
 	}
-	if team := receipt.Request.Team; team == nil || len(team.Preset.Members) != 6 ||
-		team.Preset.Members[0].Model != astra || team.Preset.Members[0].Effort != "xhigh" ||
-		team.Preset.Members[4].Model != sol || team.Preset.Members[4].Effort != "xhigh" {
+	architectModel, implementerModel := astra, sol
+	marker := ""
+	if marked {
+		architectModel, implementerModel, marker = daybreak, daybreak, daybreak
+	}
+	if team := receipt.Request.Team; team == nil || len(team.Preset.Members) != 6 || receipt.Snajpagent.DaybreakPreset != marker ||
+		team.Preset.Members[0].Model != architectModel || team.Preset.Members[0].Effort != "xhigh" ||
+		team.Preset.Members[4].Model != implementerModel || team.Preset.Members[4].Effort != "xhigh" {
 		t.Fatal("named handoff changed the exact Full role choices")
 	}
 	if pinOpens == 0 || pinCloses != pinOpens || pinSamples == 0 || workerAttempts != 1 || f.calls(t) != 0 {
@@ -414,6 +457,12 @@ func TestManagedNewDirectNamingThenExactNamedHandoff(t *testing.T) {
 	}
 	if response := f.request(ctx); response.Code != http.StatusAccepted {
 		t.Fatalf("exact direct replay = %d %s", response.Code, response.Body.String())
+	}
+	f.form.Del("daybreakPreset")
+	if marked {
+		if response := f.request(ctx); response.Code != http.StatusConflict {
+			t.Fatalf("removed Daybreak preset replay = %d %s", response.Code, response.Body.String())
+		}
 	}
 	f.form.Del("daybreak")
 	if response := f.request(ctx); response.Code != http.StatusConflict {

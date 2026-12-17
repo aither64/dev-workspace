@@ -801,8 +801,12 @@ func inspectSnajpagentNewProgress(controller *sessionlaunch.Controller, spec ses
 
 func (s *Server) installedSnajpagentNeedsEnrollment(receipt snajpagentCreationReceipt) bool {
 	installed := s.config.SnajpagentNew
-	return installed != nil && (receipt.Snajpagent.NativeTeamFallback || receipt.Request.Profile == providerconfig.Subscription ||
-		receipt.Request.Team == nil && installed.SelectionMenu != nil && len(installed.SelectionMenu.Profiles) == 2)
+	if installed == nil {
+		return false
+	}
+	menu := installed.providerMenu(receipt.Snajpagent)
+	return receipt.Snajpagent.authBound() || receipt.Snajpagent.OriginalEffortFallback || receipt.Request.Profile == providerconfig.Subscription ||
+		receipt.Request.Team == nil && menu != nil && len(menu.Profiles) == 2
 }
 
 // Standalone callers have no operation pin and cannot adopt a worker that
@@ -826,6 +830,9 @@ func snajpagentMayHaveWorker(phase sessionlaunch.Phase) bool {
 func prepareSnajpagentLeadConfig(config providerconfig.Config, identity snajpagentCreationIdentity,
 	menu *providerconfig.LaunchMenu,
 ) ([]byte, error) {
+	if identity.OriginalEffortFallback && (menu == nil || !menu.FallbackOriginalEffort) {
+		return nil, sessionlaunch.ErrHeld
+	}
 	if identity.NativeDirect {
 		if identity.IRCControlVersion == 2 {
 			return prepareSnajpagentFullRoleConfig(config, "lead", identity, menu)
@@ -848,7 +855,11 @@ func prepareSnajpagentLeadConfig(config providerconfig.Config, identity snajpage
 	var prepared providerconfig.Prepared
 	var err error
 	if menu != nil {
-		prepared, err = providerconfig.PrepareSelectable(config, menu.Clone())
+		worker := menu.Clone()
+		if identity.OriginalEffortFallback {
+			worker.Initial = config.Primary
+		}
+		prepared, err = providerconfig.PrepareSelectable(config, worker)
 	} else {
 		prepared, err = providerconfig.Prepare(config)
 	}

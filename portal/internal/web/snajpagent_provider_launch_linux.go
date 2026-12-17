@@ -66,16 +66,34 @@ func selectionCatalog(menu providerconfig.LaunchMenu, owner ownerlaunch.Owner, c
 	return catalog
 }
 
+func snajpagentSelectableOrigin(selected *providerconfig.LaunchMenu, receipt snajpagentCreationReceipt) (providerconfig.LaunchMenu, error) {
+	if selected == nil {
+		return providerconfig.LaunchMenu{}, sessionlaunch.ErrHeld
+	}
+	menu := selected.Clone()
+	if receipt.Snajpagent.OriginalEffortFallback {
+		menu.Initial.Model = providerconfig.Model{ID: receipt.Request.Model, Effort: receipt.Request.Effort}
+	}
+	return menu, menu.Validate()
+}
+
 func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt) (
 	*primaryselection.SelectionLaunch, error,
 ) {
 	services := s.snajpagentHistory.services.protected
-	if services == nil || services.selectionMenu == nil || services.host == nil ||
-		!lead.Spec.Worker.AllowPrimarySelection {
+	if services == nil || services.host == nil || !lead.Spec.Worker.AllowPrimarySelection {
 		return nil, sessionlaunch.ErrHeld
 	}
-	menu := services.selectionMenu.Clone()
-	if err := menu.Validate(); err != nil {
+	selected := services.selectionMenu
+	if receipt.Snajpagent.OriginalEffortFallback {
+		installed := s.config.SnajpagentNew
+		if installed == nil {
+			return nil, sessionlaunch.ErrHeld
+		}
+		selected = installed.providerMenu(receipt.Snajpagent)
+	}
+	menu, err := snajpagentSelectableOrigin(selected, receipt)
+	if err != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
 	host, observed, worker, err := observeSnajpagentHistoryOwner(ctx, services.host, lead)

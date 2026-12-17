@@ -157,6 +157,7 @@ func managedNewInput(input preparationInput) (string, bool) {
 		}
 	}
 	return text, input.Backend == snajpagentNewBackend && input.PiProviderDigest == "" && (!input.Daybreak || input.Provider == "openai") && selection &&
+		(input.DaybreakPreset == "" || input.Daybreak && input.DaybreakPreset == "gpt-6-sol") &&
 		validManagedNewTeamInput(input) &&
 		codexproviders.ValidID(input.Provider) && input.Model.Present && input.Effort.Present &&
 		validSnajpagentCreationSetting(input.Model.Value, 255) && validSnajpagentCreationSetting(input.Effort.Value, 63) &&
@@ -205,6 +206,7 @@ func validateManagedNewPreparation(record sessionPreparation) error {
 	slug, err := creationDestination(input.CustomName, input.Date)
 	if !valid || record.Schema != managedNewInputVersion(input) ||
 		record.Managed.Identity.PrimaryDaybreak != input.Daybreak ||
+		record.Managed.Identity.DaybreakPreset != input.DaybreakPreset ||
 		record.Managed.Identity.NativeDirect && input.Provider != "openai" ||
 		(record.Snapshot.ManagedTeam != nil) != (record.Schema == managedTeamPreparationSchema) ||
 		!validCreationRequestText(wire, session.MaxMessageBytes) ||

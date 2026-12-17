@@ -5945,13 +5945,16 @@ module DevSession
              managed['workspaceName'].is_a?(String) && managed['workspaceName'].match?(/\A[a-z0-9][a-z0-9-]{0,62}\z/) &&
              %w[package hostStateRoot].all? { |key| managed[key].is_a?(String) && managed[key].start_with?('/') && File.expand_path(managed[key]) == managed[key] && managed[key] != '/' && !managed[key].match?(/[\r\n]/) } &&
              identity.is_a?(Hash) &&
-             (identity.keys - %w[goalPolicyV1 ircControlVersion nativeTeamFallback nativeDirect primaryDaybreak]).sort == %w[backendContract configDigest hostInstanceId hostRequestId leadIncarnation sessionIncarnation workerRequestId] &&
+             (identity.keys - %w[goalPolicyV1 ircControlVersion nativeTeamFallback nativeDirect primaryDaybreak originalEffortFallback daybreakPreset]).sort == %w[backendContract configDigest hostInstanceId hostRequestId leadIncarnation sessionIncarnation workerRequestId] &&
              (!identity.key?('goalPolicyV1') || identity['goalPolicyV1'] == true) &&
              (!identity.key?('nativeDirect') || identity['nativeDirect'] == true && managed['profile'] == 'codex' &&
                input.is_a?(Hash) && input['provider'] == 'openai' && identity['ircControlVersion'].eql?(team ? 2 : 1) &&
                !identity.key?('nativeTeamFallback')) &&
              (!identity.key?('primaryDaybreak') || identity['primaryDaybreak'] == true && identity['nativeDirect'] == true) &&
-             input.is_a?(Hash) && input['daybreak'] == identity['primaryDaybreak'] &&
+             (!identity.key?('originalEffortFallback') || identity['originalEffortFallback'] == true &&
+               managed['profile'] == 'codex-lb' && !identity.key?('nativeDirect') && (!team || identity['nativeTeamFallback'] == true)) &&
+             (!identity.key?('daybreakPreset') || identity['daybreakPreset'] == 'gpt-6-sol' && identity['primaryDaybreak'] == true) &&
+             input.is_a?(Hash) && input['daybreak'] == identity['primaryDaybreak'] && input['daybreakPreset'] == identity['daybreakPreset'] &&
              (!input.key?('daybreak') || input['daybreak'] == true) &&
              (!identity.key?('ircControlVersion') || (identity['ircControlVersion'].eql?(team ? 2 : 1) &&
                (managed['profile'] == 'codex-lb' || identity['nativeDirect'] == true))) &&
@@ -6014,7 +6017,8 @@ module DevSession
                   else
                     %w[team catalog].all? { |key| input[key] == {'present' => false, 'value' => ''} }
                   end
-      (required - input.keys).empty? && (input.keys - required - optional).empty? &&
+      (required - input.keys).empty? && (input.keys - required - optional - %w[daybreakPreset]).empty? &&
+        (!input.key?('daybreakPreset') || input['daybreakPreset'] == 'gpt-6-sol' && input['daybreak'] == true && input['provider'] == 'openai') &&
         optional.all? { |key| !input.key?(key) || booleans.include?(input[key]) } && (input['automaticGoals'] != true || goal_policy) &&
         input['backend'] == 'snajpagent' && valid_files &&
         input['date'].is_a?(String) && Date.iso8601(input['date']).iso8601 == input['date'] &&
