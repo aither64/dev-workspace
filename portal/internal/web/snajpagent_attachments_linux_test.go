@@ -73,15 +73,38 @@ func TestProtectedAttachmentHTTPLostReply(t *testing.T) {
 	if w := request(http.MethodPatch, "/"+file.ID, payload, headers); w.Code != http.StatusOK {
 		t.Fatalf("append: %d %s", w.Code, w.Body)
 	}
-	if w := request(http.MethodPost, "/"+file.ID, "", scoped); w.Code != http.StatusOK {
-		t.Fatalf("complete: %d %s", w.Code, w.Body)
+	allowDownload = false
+	w = request(http.MethodPost, "/"+file.ID, "", scoped)
+	var completed conversation.Upload
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &completed) != nil ||
+		completed.State != "ready" || completed.DownloadURL != "" || completed.DeleteURL == "" {
+		t.Fatalf("completion controls should respect separate permissions: %d", w.Code)
 	}
 	contentURL := "/" + file.ID + "/content?conversationScope=" + scope
-	allowDownload = false
+	checkListing := func(wantDownload bool) {
+		t.Helper()
+		w := request(http.MethodGet, "", "", scoped)
+		var listed struct {
+			Files []conversation.Upload `json:"files"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &listed) != nil || len(listed.Files) != 1 ||
+			listed.Files[0].ID != file.ID || (listed.Files[0].DownloadURL != "") != wantDownload ||
+			listed.Files[0].DeleteURL != "" {
+			t.Fatalf("listing controls should respect separate permissions: %d", w.Code)
+		}
+		w = request(http.MethodGet, "/"+file.ID, "", scoped)
+		var status conversation.Upload
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &status) != nil ||
+			status.ID != file.ID || (status.DownloadURL != "") != wantDownload || status.DeleteURL != "" {
+			t.Fatalf("status controls should respect separate permissions: %d", w.Code)
+		}
+	}
+	checkListing(false)
 	if w := request(http.MethodGet, contentURL, "", nil); w.Code != http.StatusNotFound || bytes.Contains(w.Body.Bytes(), []byte(payload)) {
 		t.Fatalf("upload authority granted download: %d %s", w.Code, w.Body)
 	}
 	allowDownload = true
+	checkListing(true)
 	if w := request(http.MethodGet, contentURL, "", nil); w.Code != http.StatusOK || w.Body.String() != payload ||
 		w.Header().Get("X-Content-Type-Options") != "nosniff" || !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment") {
 		t.Fatalf("download: %d %s", w.Code, w.Body)

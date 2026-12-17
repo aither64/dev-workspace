@@ -300,7 +300,7 @@ func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, muta
 	store := &snajpagentUploadBackend{
 		Backend: &uploads.Backend{Store: s.uploadStore, ScopeID: owner.ID, BaseURL: "/uploads/s-" + slug,
 			ConversationScope: grant.scope, ReadOnly: !mutation},
-		check: check,
+		check: check, checkDownload: runtime.services.protected.checkFileDownload,
 		createScope: func(ctx context.Context) (uploads.Scope, error) {
 			return s.uploadStore.SessionScope(ctx, slug, thread, epoch)
 		},
@@ -314,15 +314,41 @@ func snajpagentFileUnavailable() error {
 
 type snajpagentUploadBackend struct {
 	*uploads.Backend
-	check       func(context.Context) error
-	createScope func(context.Context) (uploads.Scope, error)
+	check         func(context.Context) error
+	checkDownload func(context.Context) error
+	createScope   func(context.Context) (uploads.Scope, error)
 }
 
 func (b *snajpagentUploadBackend) List(ctx context.Context) ([]conversation.Upload, error) {
 	if err := b.check(ctx); err != nil || b.ScopeID == "" {
 		return nil, err
 	}
-	return b.Backend.List(ctx)
+	files, err := b.Backend.List(ctx)
+	if err == nil && len(files) != 0 && !b.canDownload(ctx) {
+		for i := range files {
+			files[i].DownloadURL = ""
+		}
+	}
+	return files, err
+}
+
+func (b *snajpagentUploadBackend) canDownload(ctx context.Context) bool {
+	return b.checkDownload != nil && b.checkDownload(ctx) == nil
+}
+
+func (b *snajpagentUploadBackend) projectDownload(ctx context.Context, file conversation.Upload, err error) (conversation.Upload, error) {
+	if err == nil && file.DownloadURL != "" && !b.canDownload(ctx) {
+		file.DownloadURL = ""
+	}
+	return file, err
+}
+
+func (b *snajpagentUploadBackend) Status(ctx context.Context, id string) (conversation.Upload, error) {
+	if err := b.check(ctx); err != nil {
+		return conversation.Upload{}, err
+	}
+	file, err := b.Backend.Status(ctx, id)
+	return b.projectDownload(ctx, file, err)
 }
 
 func (b *snajpagentUploadBackend) Create(ctx context.Context, req conversation.UploadRequest) (conversation.Upload, error) {
@@ -336,14 +362,16 @@ func (b *snajpagentUploadBackend) Create(ctx context.Context, req conversation.U
 		}
 		b.ScopeID = scope.ID
 	}
-	return b.Backend.Create(ctx, req)
+	file, err := b.Backend.Create(ctx, req)
+	return b.projectDownload(ctx, file, err)
 }
 
 func (b *snajpagentUploadBackend) Complete(ctx context.Context, id string) (conversation.Upload, error) {
 	if err := b.check(ctx); err != nil {
 		return conversation.Upload{}, err
 	}
-	return b.Backend.Complete(ctx, id)
+	file, err := b.Backend.Complete(ctx, id)
+	return b.projectDownload(ctx, file, err)
 }
 
 func (b *snajpagentUploadBackend) Delete(ctx context.Context, id string, confirmed bool) error {
@@ -354,7 +382,8 @@ func (b *snajpagentUploadBackend) Delete(ctx context.Context, id string, confirm
 }
 
 func (b *snajpagentUploadBackend) Append(ctx context.Context, id string, offset int64, checksum string, data io.Reader) (conversation.Upload, error) {
-	return b.Backend.Append(ctx, id, offset, checksum, &snajpagentCheckedReader{Reader: data, check: func() error { return b.check(ctx) }})
+	file, err := b.Backend.Append(ctx, id, offset, checksum, &snajpagentCheckedReader{Reader: data, check: func() error { return b.check(ctx) }})
+	return b.projectDownload(ctx, file, err)
 }
 
 func (b *snajpagentUploadBackend) Open(ctx context.Context, id string) (conversation.UploadContent, error) {
