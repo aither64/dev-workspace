@@ -80,16 +80,42 @@ func validatePiExtendedBinding(intent session.PiCreationIntent, binding session.
 		if (roster.Schema != 3 && roster.Schema != 4 && roster.Schema != 5) || a == nil || a.RootCreationID != intent.ReceiptID || a.PriorBindingRevision >= binding.Revision {
 			return agentbackend.ErrBindingConflict
 		}
-		configuration, err := piproviders.LoadInstalled(a.PackageRoot)
-		if err != nil || configuration.Catalog.Digest != a.ProviderCatalogDigest || piproviders.ValidatePolicy(configuration.Catalog, a.Policy) != nil {
-			return errors.Join(piruntime.ErrHeld, err)
-		}
-		resolved, err := piproviders.Resolve(configuration.Catalog, a.Policy, piproviders.MemberKey{Address: member.Address, Incarnation: member.Incarnation}, 1)
-		if err != nil || resolved.Settings != a.Selection.Settings.Effective() || resolved.PolicyDigest != a.Selection.PolicyDigest || resolved.Source != a.Selection.Source {
-			return errors.Join(piruntime.ErrConflict, err)
+		if err := validatePiAdditionSelection(intent, member); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func validatePiAdditionSelection(intent session.PiCreationIntent, member teamruntime.PiRosterMember) error {
+	a := member.Addition
+	if a == nil || !piAdditionMatchesSubscription(intent, a.Selection.Settings) {
+		return agentbackend.ErrBindingConflict
+	}
+	isDirect := intent.DirectSubscription()
+	if isDirect {
+		if a.Policy.Default.Selection.Subscription != "standard" || len(a.Policy.Overrides) != 1 ||
+			a.Policy.Overrides[0].Value.Selection.Subscription != "standard" {
+			return agentbackend.ErrBindingConflict
+		}
+	}
+	configuration, err := loadPiInstalledCatalog(a.PackageRoot, isDirect)
+	if err != nil || configuration.Catalog.Digest != a.ProviderCatalogDigest || piproviders.ValidatePolicy(configuration.Catalog, a.Policy) != nil {
+		return errors.Join(piruntime.ErrHeld, err)
+	}
+	resolved, err := piproviders.Resolve(configuration.Catalog, a.Policy, piproviders.MemberKey{Address: member.Address, Incarnation: member.Incarnation}, 1)
+	if err != nil || resolved.Settings != a.Selection.Settings.Effective() || resolved.PolicyDigest != a.Selection.PolicyDigest || resolved.Source != a.Selection.Source {
+		return errors.Join(piruntime.ErrConflict, err)
+	}
+	return nil
+}
+
+func piAdditionMatchesSubscription(intent session.PiCreationIntent, settings session.PiCreationSettings) bool {
+	if !intent.DirectSubscription() {
+		return settings.Subscription == ""
+	}
+	lead := intent.ProviderSelection.Members[0].Settings
+	return settings.Subscription == "standard" && settings.Provider == lead.Provider && settings.AccountRef == lead.AccountRef
 }
 
 func piAddPayload(request teamRequestBody) string {
@@ -208,6 +234,16 @@ func (s *Server) addPiMember(ctx context.Context, requestHTTP *http.Request, sup
 	intent, err := readPiCreationIntent(s.creationEvidencePath(receipt) + ".request")
 	if err != nil {
 		return selected, roster, err
+	}
+	if selected.Addition != nil && intent.DirectSubscription() {
+		if !complete {
+			if err := s.requirePiIntentSubscriptionAccount(intent); err != nil {
+				return selected, roster, err
+			}
+		}
+		if err := validatePiAdditionSelection(intent, selected); err != nil {
+			return selected, roster, err
+		}
 	}
 	originalAbsent := absent || selected.Addition != nil && selected.Addition.OriginalSolo && !complete
 	if !originalAbsent && validatePiExtendedBinding(intent, priorBinding, priorRoster) != nil {
@@ -368,8 +404,17 @@ func (s *Server) newPiAddition(ctx context.Context, current piSessionAdmission, 
 		return m, err
 	}
 	p := s.config.PiCreation.providers
-	policy := piproviders.Policy{Session: current.intent.SessionRef(), Revision: 1, Default: piproviders.VersionedSelection{Revision: 1, Selection: copyPiSelection(p.configuration.Default)}, Overrides: []piproviders.Override{}}
+	if current.intent.DirectSubscription() {
+		p, err = s.config.PiCreation.preparationComposition("openai")
+		if err != nil {
+			return m, err
+		}
+		if err := s.requirePiIntentSubscriptionAccount(current.intent); err != nil {
+			return m, err
+		}
+	}
 	selection := copyPiSelection(p.configuration.Default)
+	policy := piproviders.Policy{Session: current.intent.SessionRef(), Revision: 1, Default: piproviders.VersionedSelection{Revision: 1, Selection: copyPiSelection(selection)}, Overrides: []piproviders.Override{}}
 	selection.Chain[0].ModelID = model
 	selection.Chain[0].Thinking = effort
 	key := piproviders.MemberKey{Address: address, Incarnation: incarnation}
@@ -396,7 +441,10 @@ func (s *Server) newPiAddition(ctx context.Context, current piSessionAdmission, 
 	if _, err := session.DecodePiRoleInstructionsContract(contract); err != nil {
 		return m, errPiAddRuntimeUpgrade
 	}
-	frozen, err := piproviders.LoadInstalled(start.AppStorePath)
+	if start.DirectSubscription != current.intent.DirectSubscription() || start.SubscriptionAccountProof != current.intent.ProviderSelection.SubscriptionAccountProof {
+		return m, errPiAddRuntimeUpgrade
+	}
+	frozen, err := loadPiInstalledCatalog(start.AppStorePath, start.DirectSubscription)
 	if err != nil {
 		return m, err
 	}
@@ -406,6 +454,23 @@ func (s *Server) newPiAddition(ctx context.Context, current piSessionAdmission, 
 	}
 	if piproviders.ValidatePolicy(frozen.Catalog, policy) != nil || requirePiSupportedTargets(frozen.Catalog, selection.Chain, accounts) != nil {
 		return m, errPiAddRuntimeUpgrade
+	}
+	if current.intent.DirectSubscription() {
+		journal, err := readPiCreationJournal(piJournalPath(current.intent.Workspace, current.intent.Slug))
+		if err != nil {
+			return m, err
+		}
+		initial, err := s.piReadyInitialStart(ctx, current.intent, journal)
+		if err != nil {
+			return m, err
+		}
+		if initial.AppStorePath != start.AppStorePath {
+			original, err := piproviders.LoadInstalledDirect(initial.AppStorePath)
+			if err != nil || original.Catalog.Digest != current.intent.ProviderSelection.CatalogDigest ||
+				piproviders.ValidatePolicy(original.Catalog, policy) != nil {
+				return m, errPiAddRuntimeUpgrade
+			}
+		}
 	}
 	resolved, err := piproviders.Resolve(p.configuration.Catalog, policy, key, 1)
 	if err != nil {
@@ -417,6 +482,10 @@ func (s *Server) newPiAddition(ctx context.Context, current piSessionAdmission, 
 	}
 	m = teamruntime.PiRosterMember{Address: address, Role: request.Role, Index: index, Model: model, Effort: effort, Behavior: role.Behavior, Purpose: role.Purpose, Instructions: role.Instructions, Access: role.Access, PolicyCatalogDigest: s.installedTeams.Catalog.CatalogDigest, State: "creating", AddedAt: time.Now().UTC(), Incarnation: incarnation, CreationID: creationID}
 	x := resolved.Settings
-	m.Addition = &teamruntime.PiAdditionReservation{RequestID: request.MessageID, PayloadDigest: piAddPayload(request), RootCreationID: current.intent.ReceiptID, OriginalSolo: roster == nil, PriorRosterRevision: priorRevision, PriorBindingRevision: current.Binding.Revision, Generation: current.Authority.Generation, PackageRoot: s.config.PackageRoot, ProviderCatalogDigest: p.configuration.Catalog.Digest, Policy: policy, Selection: session.PiCreationMemberSelection{Address: address, Incarnation: incarnation, Source: resolved.Source, PolicyDigest: resolved.PolicyDigest, Settings: session.PiCreationSettings{Provider: x.Provider, AccountRef: x.AccountRef, Model: x.Model, Thinking: x.Thinking, PolicyRevision: x.PolicyRevision, Revision: x.Revision}}, ToolPolicy: toolPolicy}
+	settings := session.PiCreationSettings{Provider: x.Provider, AccountRef: x.AccountRef, Model: x.Model, Thinking: x.Thinking, PolicyRevision: x.PolicyRevision, Revision: x.Revision, Subscription: x.Subscription}
+	if !piAdditionMatchesSubscription(current.intent, settings) {
+		return m, agentbackend.ErrBindingConflict
+	}
+	m.Addition = &teamruntime.PiAdditionReservation{RequestID: request.MessageID, PayloadDigest: piAddPayload(request), RootCreationID: current.intent.ReceiptID, OriginalSolo: roster == nil, PriorRosterRevision: priorRevision, PriorBindingRevision: current.Binding.Revision, Generation: current.Authority.Generation, PackageRoot: s.config.PackageRoot, ProviderCatalogDigest: p.configuration.Catalog.Digest, Policy: policy, Selection: session.PiCreationMemberSelection{Address: address, Incarnation: incarnation, Source: resolved.Source, PolicyDigest: resolved.PolicyDigest, Settings: settings}, ToolPolicy: toolPolicy}
 	return m, nil
 }

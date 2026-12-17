@@ -19,7 +19,7 @@ type runtimeRecords struct {
 }
 
 func (m *Manager) validateRuntimeRecord(record runtimeRecord, ref agentbackend.SessionRef) error {
-	if record.Schema != 1 || record.Runtime.Session != ref || record.Start.Session != ref || !hexPattern.MatchString(record.RuntimeConfigSHA256) || record.HostStateRoot != m.config.HostStateRoot || record.AuthDirectory != m.config.AuthDirectory || !equalJSON(record.AccountBindings, m.config.AccountBindings) || (record.Phase != "preparing" && record.Phase != "starting") {
+	if record.Schema != 1 || !record.Start.subscriptionProofValid() || record.Runtime.Session != ref || record.Start.Session != ref || !hexPattern.MatchString(record.RuntimeConfigSHA256) || record.HostStateRoot != m.config.HostStateRoot || record.AuthDirectory != m.config.AuthDirectory || validateAccountBindings(record.AccountBindings) != nil || !equalJSON(record.AccountBindings, m.startAccountBindings(record.Start)) || (record.Phase != "preparing" && record.Phase != "starting") {
 		return ErrScope
 	}
 	launch := launchFor(record.Start, record.Runtime)
@@ -32,7 +32,7 @@ func (m *Manager) validateRuntimeRecord(record runtimeRecord, ref agentbackend.S
 	if err != nil || digest != record.Runtime.Digest || record.Runtime.RequestID != record.Start.RequestID || !uuidPattern.MatchString(record.Runtime.InstanceID) {
 		return ErrScope
 	}
-	config, err := json.Marshal(m.runtimeConfiguration(launch, record.Runtime))
+	config, err := json.Marshal(m.runtimeConfiguration(launch, record.Runtime, record.Start))
 	if err != nil {
 		return err
 	}
@@ -91,7 +91,7 @@ func (m *Manager) records(ref agentbackend.SessionRef) (runtimeRecords, error) {
 		generations[record.Runtime.Generation] = true
 		if record.Start.ReplacesRequestID != "" {
 			previous, ok := result.Requests[record.Start.ReplacesRequestID]
-			if !ok || previous.Runtime.RequestID == id || previous.Phase != "starting" {
+			if !ok || previous.Runtime.RequestID == id || previous.Phase != "starting" || !sameSubscriptionStart(previous.Start, record.Start) {
 				return runtimeRecords{}, ErrConflict
 			}
 		}

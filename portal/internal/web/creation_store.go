@@ -86,6 +86,9 @@ type creationReceipt struct {
 	AgentTeamBinding       string              `json:"agentTeamBinding,omitempty"`
 	AgentTeamBindingDigest string              `json:"agentTeamBindingDigest,omitempty"`
 	DirectTeam             *teamruntime.Preset `json:"directTeam,omitempty"`
+
+	// Set only on the goroutine's receipt copy after accepting explicit Retry.
+	explicitRetry bool
 }
 
 type creationStatus struct {

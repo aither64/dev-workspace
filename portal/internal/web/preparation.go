@@ -63,7 +63,7 @@ type preparationStatusSnapshot struct {
 	release func()
 }
 
-var errPreparationPiStale = errors.New("Pi settings changed. Start a new request to use the current settings.")
+var errPreparationPiStale = errors.New("Pi provider settings have changed. Review your selection.")
 
 var errPreparationCatalogStale = errors.New("The starting team catalog changed. Reload the form to review your selection.")
 
@@ -325,10 +325,13 @@ func preparationReceiptMatches(record sessionPreparation, receipt creationReceip
 	if record.Schema >= 2 {
 		expectedSchema = 4
 		intent, err := receipt.piIntent()
-		if err != nil || request.directTeam == nil || record.Snapshot.Pi == nil || intent.ProviderSelection.CatalogDigest != record.Snapshot.Pi.CatalogDigest {
+		if err != nil || request.directTeam == nil || record.Snapshot.Pi == nil || intent.ProviderSelection.CatalogDigest != record.Snapshot.Pi.CatalogDigest || intent.ProviderSelection.SubscriptionAccountProof != record.Snapshot.Pi.SubscriptionAccountProof {
 			return false
 		}
 		frozen := record.Snapshot.Pi.Default
+		if request.Provider != "" {
+			frozen.Subscription = piRequestedSubscription(request.Provider, request.Daybreak)
+		}
 		policy := intent.ProviderSelection.Policy
 		if len(frozen.Chain) == 0 || len(intent.Conversations) != len(request.directTeam.Members)+1 || len(policy.Overrides) != len(intent.Conversations) ||
 			!reflect.DeepEqual(policy.Default, piproviders.VersionedSelection{Revision: 1, Selection: frozen}) {
@@ -533,7 +536,7 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 	defer unlockUploads()
 	s.operationMu.Lock()
 	record, exists := s.preparations[id]
-	catalogRejected, piRejected, codexSelectionRejected := false, false, false
+	catalogRejected, piRejected, codexSelectionRejected, piDirectRejected := false, false, false, false
 	digest := inputPreparationDigest(input)
 	var observed sessionPreparation
 	observe := func() (bool, error) {
@@ -609,6 +612,7 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 		if err == nil && input.Backend == "pi" {
 			pi, err = s.freezePiPreparation(input, preset)
 			piRejected = errors.Is(err, errPreparationPiStale)
+			piDirectRejected = input.Provider == "openai" && err != nil && !piRejected
 		}
 		if err == nil {
 			now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -658,6 +662,10 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 				code = "preparation_daybreak_rejected"
 			}
 			s.writeJSON(w, http.StatusConflict, map[string]string{"requestId": id, "code": code, "error": err.Error()})
+			return
+		}
+		if piDirectRejected {
+			s.writeJSON(w, http.StatusConflict, map[string]string{"requestId": id, "code": "preparation_provider_rejected", "error": err.Error()})
 			return
 		}
 		if piRejected {

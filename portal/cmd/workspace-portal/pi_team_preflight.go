@@ -675,10 +675,19 @@ func piTeamPreflightCommand(args []string) (resultErr error) {
 	flags := flag.NewFlagSet("pi-team-preflight", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	root := flags.String("state-root", "", "explicit private state root")
+	source := flags.String("source-package", "", "selected package for unissued Pi preparations")
+	target := flags.String("target-package", "", "candidate package for retained Pi subscription")
 	var workspaces piTeamWorkspaceFlags
 	flags.Var(&workspaces, "workspace", "registered canonical workspace (repeatable)")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || !piTeamCanonical(*root) || len(workspaces) > 1024 {
 		return errors.New("pi-team-preflight requires one canonical --state-root and unique --workspace roots")
+	}
+	var packages *web.PiDirectPackagePreflight
+	if *source != "" || *target != "" {
+		if !piTeamCanonical(*source) || !piTeamCanonical(*target) {
+			return errors.New("Pi package compatibility requires canonical source and target paths")
+		}
+		packages = &web.PiDirectPackagePreflight{Source: *source, Target: *target}
 	}
 	seen := map[string]bool{}
 	for _, workspace := range workspaces {
@@ -689,7 +698,7 @@ func piTeamPreflightCommand(args []string) (resultErr error) {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	preparations, err := web.InspectRetainedPiPreparations(ctx, *root, workspaces)
+	preparations, err := packages.InspectPreparations(ctx, *root, workspaces)
 	if err != nil {
 		return err
 	}
@@ -702,7 +711,7 @@ func piTeamPreflightCommand(args []string) (resultErr error) {
 	// The no-roots host path separately retains require_empty_team_namespaces!.
 	// Native readers require real registered scopes; a preparation has none.
 	if len(workspaces) != 0 {
-		result, err = piTeamSessionPreflight(ctx, *root, workspaces)
+		result, err = piTeamSessionPreflight(ctx, *root, workspaces, packages)
 		if err != nil {
 			return err
 		}
@@ -732,8 +741,10 @@ func piTeamPreflightCommand(args []string) (resultErr error) {
 	return err
 }
 
-func piTeamSessionPreflight(ctx context.Context, root string, workspaces []string) (piTeamPreflight, error) {
+func piTeamSessionPreflight(ctx context.Context, root string, workspaces []string, packages *web.PiDirectPackagePreflight) (piTeamPreflight, error) {
 	scanner := &piTeamScanner{root: root, workspaces: workspaces, claims: []piTeamClaim{}, monitors: map[string]monitoroperation.PiOperation{}, lifecycles: map[string]bool{}}
+	directLifecycles := map[monitoroperation.PiSessionRecord]bool{}
+	terminals := map[piruntime.RuntimeRef]session.PiLifecycleCapture{}
 	for _, workspace := range workspaces {
 		captures, err := session.InspectRetainedPiLifecycles(ctx, root, workspace, web.ValidateSnajpagentArchivedRecord)
 		if err != nil {
@@ -749,6 +760,12 @@ func piTeamSessionPreflight(ctx context.Context, root string, workspaces []strin
 				native := ""
 				if member.Conversation != nil {
 					native = member.Conversation.NativeID
+				}
+				if packages != nil && member.Slot.InitialSettings.Subscription != "" {
+					directLifecycles[scope] = true
+					if capture.Terminal != nil {
+						terminals[capture.Runtime] = capture
+					}
 				}
 				members = append(members, piTeamMember{Address: member.Slot.Member, Incarnation: member.Slot.Incarnation, CreationID: member.Slot.CreationID, InitialInputID: member.Slot.InitialInputID, NativeID: native})
 			}
@@ -802,13 +819,28 @@ func piTeamSessionPreflight(ctx context.Context, root string, workspaces []strin
 	}
 	for _, retained := range runtimes {
 		ref := retained.Runtime
+		scope := monitoroperation.PiSessionRecord{Workspace: ref.Session.Workspace, Slug: ref.Session.Slug, Incarnation: ref.Session.Incarnation}
+		if retained.DirectOriginPackage != "" {
+			delete(directLifecycles, scope)
+		}
+		terminal, stopped := terminals[ref]
+		var proof *session.PiLifecycleCapture
+		if stopped {
+			proof = &terminal
+		}
+		if err := packages.CheckRuntime(retained, proof); err != nil {
+			return piTeamPreflight{}, errors.New("retained Pi subscription runtime is incompatible with target package")
+		}
 		inputDelivery, err := piTeamInputDeliveryPackage(retained.AppStorePath)
 		if err != nil {
 			return piTeamPreflight{}, err
 		}
 		result.PiRuntimes = append(result.PiRuntimes, piTeamCurrentRuntime{
-			Session:    monitoroperation.PiSessionRecord{Workspace: ref.Session.Workspace, Slug: ref.Session.Slug, Incarnation: ref.Session.Incarnation},
+			Session:    scope,
 			Generation: ref.Generation, Phase: retained.Phase, InputDelivery: inputDelivery, TeamConflictRecovery: retained.TeamConflictRecovery})
+	}
+	if len(directLifecycles) != 0 {
+		return piTeamPreflight{}, errors.New("retained Pi subscription runtime is incompatible with target package")
 	}
 	sort.Slice(result.PiRuntimes, func(i, j int) bool {
 		a, b := result.PiRuntimes[i].Session, result.PiRuntimes[j].Session

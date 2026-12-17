@@ -14,6 +14,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/piproviders"
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
 type piCatalogInitialFixture struct {
@@ -277,5 +278,214 @@ func TestPiRetainedModelCapabilitiesAllowOnlyAdditionalOverrides(t *testing.T) {
 	}
 	if string(before) != old {
 		t.Fatal("comparison mutated original bytes")
+	}
+}
+
+func writePiDirectPreflightPackage(t *testing.T, root string, config piproviders.PackageConfiguration, version int) {
+	t.Helper()
+	write := func(relative string, value any) {
+		t.Helper()
+		path := filepath.Join(root, relative)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("share/dev-workspace/pi-initial-provider-selection.json", map[string]int{"schema": 1, "pi_initial_provider_selection": version})
+	write(piproviders.InstalledDirectConfigurationPath, map[string]any{"schema": 1, "catalog": config.Catalog, "default": config.Default})
+	models := []map[string]any{}
+	for _, row := range config.Catalog.Models {
+		if row.ID == "gpt-6-luna" {
+			continue
+		}
+		models = append(models, map[string]any{"id": row.ID, "name": row.ID, "reasoning": true, "contextWindow": 272000,
+			"input": []string{"text", "image"}, "samplingParams": map[string]bool{"parallel_tool_calls": false},
+			"thinkingLevelMap": map[string]any{"off": nil, "minimal": nil, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}})
+	}
+	write(piruntime.InstalledDirectModelsPath, map[string]any{"providers": map[string]any{"openai-codex": map[string]any{
+		"api": piruntime.DirectModelAPI, "baseUrl": piruntime.DirectModelBaseURL, "models": models,
+	}}})
+}
+
+func TestPiDirectPackagePreflightRetainedAndPending(t *testing.T) {
+	source, teams := piRetainedLeadPackage(t, "workspace_write", "Fixture")
+	writePiDirectPreflightPackage(t, source, directPiConfigFixture(t), 2)
+	installed, err := piproviders.LoadInstalledDirect(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preset, err := teamruntime.FindCatalogPreset(*teams.Catalog, "solo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	preset, err = teamruntime.ProjectPiPreset(preset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preset.LeadModel, preset.LeadEffort = "gpt-6.3-astra", "xhigh"
+	composition, err := newPiProviderComposition(installed, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen := composition.preparationProvider()
+	input := preparationInput{Backend: "pi", Provider: "openai", Daybreak: true,
+		Team: preparationValue{true, preset.ID}, Catalog: preparationValue{true, preset.CatalogDigest},
+		Model: preparationValue{true, preset.LeadModel}, Effort: preparationValue{true, preset.LeadEffort},
+		PiProviderDigest: piPreparationProviderDigest(frozen)}
+	frozen.SubscriptionAccountProof = strings.Repeat("a", 64)
+	snapshot := preparationSnapshot{Input: input, Preset: &preset, Pi: &frozen}
+	ref := agentbackend.SessionRef{Workspace: t.TempDir(), Slug: "example", Incarnation: strings.Repeat("b", 64)}
+	composition.workspace = ref.Workspace
+	reserved := []session.PiReservedConversation{{Address: "lead", Incarnation: strings.Repeat("c", 64)}}
+	policy, err := composition.initialPolicyWithMode(t.Context(), ref, reserved, preset, "daybreak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection, err := session.FreezePiCreationSelection(installed.Catalog, policy, reserved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var team session.PiCreationTeam
+	raw, _ := json.Marshal(preset)
+	if err := json.Unmarshal(raw, &team); err != nil {
+		t.Fatal(err)
+	}
+	initial := piruntime.RuntimeRef{Session: ref, RequestID: "12345678-1234-4234-8234-123456789abc", Generation: strings.Repeat("d", 64)}
+	intent := session.PiCreationIntent{Schema: 4, Workspace: ref.Workspace, Slug: ref.Slug, Backend: agentbackend.Pi, BackendContract: 1,
+		ReceiptID: strings.Repeat("e", 64), DeletionHistorySHA256: strings.Repeat("f", 64), SessionIncarnation: ref.Incarnation, Conversations: reserved,
+		GoalSHA256: strings.Repeat("1", 64), Model: preset.LeadModel, Effort: preset.LeadEffort, Provider: "openai-codex", ProviderSelection: selection,
+		InitialInputID: initial.RequestID, DirectTeam: team}
+	journal := session.PiCreationJournal{PiCreationIntent: intent, State: "ready", NativeCreateStarted: true,
+		NativeGeneration: initial.Generation, Native: &session.PiCreationNative{NativeID: "fixture", HistoryRef: strings.Repeat("2", 64)}}
+	path := piJournalPath(ref.Workspace, ref.Slug)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = json.Marshal(journal)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	retained := piruntime.RetainedRuntimeState{Runtime: initial, AppStorePath: source, DirectOriginPackage: source, DirectOriginalStart: initial}
+
+	for _, kind := range []string{"matching", "removed-selection", "changed-physical-model", "additive", "old-marker", "unknown-marker"} {
+		t.Run(kind, func(t *testing.T) {
+			target, _ := piRetainedLeadPackage(t, "workspace_write", "Fixture")
+			candidate := directPiConfigFixture(t)
+			version := 2
+			switch kind {
+			case "removed-selection":
+				candidate.Catalog.Models = candidate.Catalog.Models[:2]
+				candidate.Catalog.Routes = candidate.Catalog.Routes[:2]
+			case "additive":
+				row, route := candidate.Catalog.Models[2], candidate.Catalog.Routes[2]
+				row.ID, route.ModelID = "fixture-added-model", "fixture-added-model"
+				candidate.Catalog.Models = append(candidate.Catalog.Models, row)
+				candidate.Catalog.Routes = append(candidate.Catalog.Routes, route)
+			case "old-marker":
+				version = 1
+			case "unknown-marker":
+				version = 3
+			}
+			writePiDirectPreflightPackage(t, target, candidate, version)
+			if kind == "changed-physical-model" {
+				path := filepath.Join(target, piruntime.InstalledDirectModelsPath)
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, bytes.ReplaceAll(data, []byte("272000"), []byte("300000")), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := piproviders.LoadInstalledDirect(target); err != nil {
+				t.Fatal("candidate must still be a valid standalone package", err)
+			}
+			check := PiDirectPackagePreflight{Source: source, Target: target}
+			if err := check.CheckRuntime(retained, nil); (err == nil) != (kind == "matching" || kind == "additive") {
+				t.Fatalf("retained candidate compatibility: %v", err)
+			}
+			for _, accountProof := range []string{"", frozen.SubscriptionAccountProof} {
+				candidateSnapshot, candidateProvider := snapshot, frozen
+				candidateProvider.SubscriptionAccountProof = accountProof
+				candidateSnapshot.Pi = &candidateProvider
+				if err := check.checkPreparation(&candidateSnapshot); (err == nil) != (kind == "matching") {
+					t.Fatalf("pending candidate compatibility: %v", err)
+				}
+			}
+		})
+	}
+	for _, kind := range []string{"model", "effort"} {
+		t.Run("successor-"+kind, func(t *testing.T) {
+			configuration := directPiConfigFixture(t)
+			effective := piruntime.EffectiveSettings{Subscription: "daybreak", Model: preset.LeadModel, Thinking: "max"}
+			if kind == "model" {
+				row, route := configuration.Catalog.Models[2], configuration.Catalog.Routes[2]
+				row.ID, route.ModelID = "fixture-added-model", "fixture-added-model"
+				configuration.Catalog.Models = append(configuration.Catalog.Models, row)
+				configuration.Catalog.Routes = append(configuration.Catalog.Routes, route)
+				effective.Model, effective.Thinking = row.ID, preset.LeadEffort
+			} else {
+				row := &configuration.Catalog.Models[2]
+				row.ThinkingLevels = append(row.ThinkingLevels, effective.Thinking)
+			}
+			current := t.TempDir()
+			writePiDirectPreflightPackage(t, current, configuration, 2)
+			replacement := retained
+			replacement.AppStorePath = current
+			replacement.Runtime.RequestID = "12345678-1234-4234-8234-123456789abd"
+			replacement.Runtime.Generation = strings.Repeat("3", 64)
+			terminal := &session.PiLifecycleCapture{
+				Runtime:  replacement.Runtime,
+				Binding:  session.BackendBinding{Workspace: ref.Workspace, Slug: ref.Slug, SessionIncarnation: ref.Incarnation},
+				Terminal: &piruntime.HostObservation{},
+				Members: []piruntime.LifecycleMember{{
+					Slot:     piruntime.LifecycleSlot{InitialSettings: piruntime.EffectiveSettings{Subscription: "daybreak", Model: preset.LeadModel, Thinking: preset.LeadEffort}},
+					Settings: &effective,
+				}},
+			}
+			for _, capture := range []*session.PiLifecycleCapture{nil, terminal} {
+				compatible := PiDirectPackagePreflight{Source: current, Target: current}
+				if err := compatible.CheckRuntime(replacement, capture); err != nil {
+					t.Fatal("candidate covering the current package refused", err)
+				}
+				downgrade := PiDirectPackagePreflight{Source: current, Target: source}
+				if err := downgrade.CheckRuntime(replacement, capture); err == nil {
+					t.Errorf("candidate dropped a retained %s (terminal=%t)", kind, capture != nil)
+				}
+			}
+			// A terminal capture is independent evidence of the saved settings.
+			// Check it even when both package catalogs and the journal agree.
+			compatible := PiDirectPackagePreflight{Source: source, Target: source}
+			earlierPackage := replacement
+			earlierPackage.AppStorePath = source
+			if err := compatible.CheckRuntime(earlierPackage, terminal); err == nil {
+				t.Errorf("terminal effective %s was ignored beside the journal", kind)
+			}
+		})
+	}
+	check := PiDirectPackagePreflight{Source: source, Target: source}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := check.CheckRuntime(retained, nil); err == nil {
+		t.Fatal("retained runtime admitted without its original policy or exact terminal proof")
+	}
+	capture := session.PiLifecycleCapture{Runtime: initial, Binding: session.BackendBinding{
+		Workspace: ref.Workspace, Slug: ref.Slug, SessionIncarnation: ref.Incarnation,
+	}, Terminal: &piruntime.HostObservation{}, Members: []piruntime.LifecycleMember{{
+		Slot: piruntime.LifecycleSlot{InitialSettings: piruntime.EffectiveSettings{Subscription: "daybreak", Model: preset.LeadModel, Thinking: preset.LeadEffort}},
+	}}}
+	if err := check.CheckRuntime(retained, &capture); err != nil {
+		t.Fatal("exact stopped runtime rejected after journal retirement", err)
+	}
+	capture.Members[0].Settings = &piruntime.EffectiveSettings{Subscription: "daybreak", Model: preset.LeadModel, Thinking: "max"}
+	if err := check.CheckRuntime(retained, &capture); err == nil {
+		t.Fatal("terminal effective effort was ignored after journal retirement")
 	}
 }

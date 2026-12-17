@@ -89,6 +89,7 @@
           machineIdentityConfig ? null,
           integrationConfig ? null,
           piProviderConfig ? null,
+          piDirectProviderConfig ? null,
           piModelConfig ? null,
           providerFallbackConfig ? null,
           snajpagentTerminalAttachRevision ? null,
@@ -163,6 +164,7 @@
             machineIdentityConfig
             integrationConfig
             piProviderConfig
+            piDirectProviderConfig
             piModelConfig
             providerFallbackConfig
             userNamespace

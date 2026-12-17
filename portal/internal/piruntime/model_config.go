@@ -15,6 +15,30 @@ import (
 const installedModelsPath = "share/dev-workspace/pi-models.json"
 const installedModelsLimit = 64 << 10
 
+// ReadInitialProviderSelectionVersion reads the existing private package
+// marker without opening an auth store or contacting the provider.
+func ReadInitialProviderSelectionVersion(app string) (int, error) {
+	file := filepath.Join(app, "share/dev-workspace/pi-initial-provider-selection.json")
+	info, err := os.Lstat(file)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 256 {
+		return 0, ErrScope
+	}
+	stream, err := os.Open(file)
+	if err != nil {
+		return 0, err
+	}
+	defer stream.Close()
+	data, err := io.ReadAll(io.LimitReader(stream, 257))
+	var marker map[string]int
+	if err != nil || strictDecode(data, &marker, 256) != nil || len(marker) != 2 || marker["schema"] != 1 {
+		return 0, ErrScope
+	}
+	if version := marker["pi_initial_provider_selection"]; version == 1 || version == 2 {
+		return version, nil
+	}
+	return 0, ErrScope
+}
+
 var installedModelID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$`)
 
 // InstalledModelConfiguration is optional immutable package input, not member
@@ -42,23 +66,10 @@ type InstalledPhysicalModel struct {
 // LoadInstalledModelConfiguration never writes or consults a moving profile.
 // Absence preserves the legacy private models file; every other error refuses.
 func LoadInstalledModelConfiguration(app string) (InstalledModelConfiguration, error) {
-	if !validString(app) || !filepath.IsAbs(app) || filepath.Clean(app) != app {
-		return InstalledModelConfiguration{}, ErrScope
+	path, data, err := readInstalledModels(app, installedModelsPath)
+	if err != nil || path == "" {
+		return InstalledModelConfiguration{}, err
 	}
-	path := filepath.Join(app, installedModelsPath)
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return InstalledModelConfiguration{}, nil
-	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() > installedModelsLimit {
-		return InstalledModelConfiguration{}, ErrScope
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return InstalledModelConfiguration{}, ErrScope
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, installedModelsLimit+1))
 	var config struct {
 		Providers struct {
 			OpenAI struct {
@@ -102,24 +113,8 @@ func LoadInstalledModelConfiguration(app string) (InstalledModelConfiguration, e
 			return InstalledModelConfiguration{}, ErrScope
 		}
 		for _, physical := range config.Providers.OpenAI.Models {
-			if !installedModelID.MatchString(physical.ID) || seen[physical.ID] || !validString(physical.Name) ||
-				physical.ContextWindow <= 0 || physical.ContextWindow > 2000000 || !physical.Reasoning ||
-				len(physical.Input) != 2 || physical.Input[0] != "text" || physical.Input[1] != "image" ||
-				physical.SamplingParams.ParallelToolCalls == nil || *physical.SamplingParams.ParallelToolCalls ||
-				len(physical.ThinkingLevelMap) != 7 {
+			if seen[physical.ID] || !validInstalledPhysicalModel(physical) {
 				return InstalledModelConfiguration{}, ErrScope
-			}
-			for _, level := range []string{"low", "medium", "high", "xhigh", "max"} {
-				value := physical.ThinkingLevelMap[level]
-				if value == nil || *value != level {
-					return InstalledModelConfiguration{}, ErrScope
-				}
-			}
-			for _, level := range []string{"off", "minimal"} {
-				value, exists := physical.ThinkingLevelMap[level]
-				if !exists || value != nil {
-					return InstalledModelConfiguration{}, ErrScope
-				}
 			}
 			seen[physical.ID] = true
 		}
@@ -132,4 +127,83 @@ func LoadInstalledModelConfiguration(app string) (InstalledModelConfiguration, e
 		return InstalledModelConfiguration{}, ErrScope
 	}
 	return InstalledModelConfiguration{Path: path, BaseURL: endpoint, Model: model, OverrideIDs: overrideIDs, Models: config.Providers.OpenAI.Models}, nil
+}
+
+const InstalledDirectModelsPath = "share/dev-workspace/pi-direct-models.json"
+const DirectModelBaseURL = "https://chatgpt.com/backend-api"
+const DirectModelAPI = "openai-codex-responses"
+
+func LoadInstalledDirectModelConfiguration(app string) (string, []InstalledPhysicalModel, error) {
+	path, data, err := readInstalledModels(app, InstalledDirectModelsPath)
+	if err != nil || path == "" {
+		return "", nil, err
+	}
+	var config struct {
+		Providers struct {
+			Direct struct {
+				BaseURL string                   `json:"baseUrl"`
+				API     string                   `json:"api"`
+				Models  []InstalledPhysicalModel `json:"models"`
+			} `json:"openai-codex"`
+		} `json:"providers"`
+	}
+	if strictDecode(data, &config, installedModelsLimit) != nil {
+		return "", nil, ErrScope
+	}
+	direct := config.Providers.Direct
+	if direct.BaseURL != DirectModelBaseURL || direct.API != DirectModelAPI || len(direct.Models) < 1 || len(direct.Models) > 16 {
+		return "", nil, ErrScope
+	}
+	seen := map[string]bool{}
+	for _, model := range direct.Models {
+		if seen[model.ID] || !validInstalledPhysicalModel(model) {
+			return "", nil, ErrScope
+		}
+		seen[model.ID] = true
+	}
+	return path, direct.Models, nil
+}
+
+func readInstalledModels(app, relative string) (string, []byte, error) {
+	if !validString(app) || !filepath.IsAbs(app) || filepath.Clean(app) != app {
+		return "", nil, ErrScope
+	}
+	path := filepath.Join(app, relative)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil, nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Size() > installedModelsLimit {
+		return "", nil, ErrScope
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", nil, ErrScope
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, installedModelsLimit+1))
+	return path, data, err
+}
+
+func validInstalledPhysicalModel(physical InstalledPhysicalModel) bool {
+	if !installedModelID.MatchString(physical.ID) || !validString(physical.Name) ||
+		physical.ContextWindow <= 0 || physical.ContextWindow > 2000000 || !physical.Reasoning ||
+		len(physical.Input) != 2 || physical.Input[0] != "text" || physical.Input[1] != "image" ||
+		physical.SamplingParams.ParallelToolCalls == nil || *physical.SamplingParams.ParallelToolCalls ||
+		len(physical.ThinkingLevelMap) != 7 {
+		return false
+	}
+	for _, level := range []string{"low", "medium", "high", "xhigh", "max"} {
+		value := physical.ThinkingLevelMap[level]
+		if value == nil || *value != level {
+			return false
+		}
+	}
+	for _, level := range []string{"off", "minimal"} {
+		value, exists := physical.ThinkingLevelMap[level]
+		if !exists || value != nil {
+			return false
+		}
+	}
+	return true
 }

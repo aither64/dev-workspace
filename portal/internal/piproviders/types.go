@@ -70,9 +70,10 @@ type Budget struct {
 	MaxHops          uint32 `json:"max_hops"`
 }
 type Selection struct {
-	Chain      []Target          `json:"chain"`
-	Budget     Budget            `json:"budget"`
-	FallbackOn []FailureCategory `json:"fallback_on"`
+	Chain        []Target          `json:"chain"`
+	Budget       Budget            `json:"budget"`
+	FallbackOn   []FailureCategory `json:"fallback_on"`
+	Subscription string            `json:"subscription,omitempty"`
 }
 type VersionedSelection struct {
 	Revision  uint64    `json:"revision"`

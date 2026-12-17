@@ -191,6 +191,71 @@ class WorkspaceSessionBackendsTest < Minitest::Test
     assert_raises(WorkspaceSessionBackends::Error) { WorkspaceSessionBackends.team_preflight!(JSON.generate(output), root: '/unused', workspaces: []) }
   end
 
+  def test_pi_subscription_receipt_and_target_reader
+    receipt = pi_creation_records('/fixture/workspace').fetch(:receipt)
+    legacy = Marshal.load(Marshal.dump(receipt))
+    assert_equal('native', WorkspaceSessionBackends.receipt_intent!(legacy).fetch('provider'))
+    request = receipt.fetch('request')
+    pi = receipt.fetch('pi')
+    request.merge!('provider' => 'openai', 'daybreak' => true)
+    pi['provider'] = 'openai-codex'
+    selection = pi.fetch('selection')
+    policy = selection.fetch('policy').fetch('default').fetch('selection')
+    policy['subscription'] = 'daybreak'
+    policy.fetch('chain').first['provider_id'] = 'openai'
+    selection.fetch('members').each { |member| member.fetch('settings').merge!('provider' => 'openai-codex', 'subscription' => 'daybreak') }
+    assert_equal('openai-codex', WorkspaceSessionBackends.receipt_intent!(receipt).fetch('provider'))
+    proof = 'c' * 64
+    selection['subscription_account_proof'] = proof
+    accepted = WorkspaceSessionBackends.receipt_intent!(receipt)
+    assert_equal(proof, accepted.dig('provider_selection', 'subscription_account_proof'))
+    selection['subscription_account_proof'] = 'C' * 64
+    assert_raises(WorkspaceSessionBackends::Error) { WorkspaceSessionBackends.receipt_intent!(receipt) }
+    selection['subscription_account_proof'] = proof
+    request.delete('daybreak')
+    assert_raises(WorkspaceSessionBackends::Error) { WorkspaceSessionBackends.receipt_intent!(receipt) }
+    request['daybreak'] = true
+    selection.fetch('members').last.fetch('settings').delete('subscription')
+    assert_raises(WorkspaceSessionBackends::Error) { WorkspaceSessionBackends.receipt_intent!(receipt) }
+
+    Dir.mktmpdir('pi-subscription-reader-') do |package|
+      path = File.join(package, 'share/dev-workspace/pi-initial-provider-selection.json')
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, '{}')
+      assert_raises(WorkspaceSessionBackends::Error) { WorkspaceSessionBackends.require_pi_initial_provider_contract!(package, direct: false) }
+      File.write(path, JSON.generate('schema' => 1, 'pi_initial_provider_selection' => 1))
+      WorkspaceSessionBackends.require_pi_initial_provider_contract!(package, direct: false)
+      assert_raises(WorkspaceSessionBackends::Error) { WorkspaceSessionBackends.require_pi_initial_provider_contract!(package, direct: true) }
+      companion = File.join(package, 'share/dev-workspace')
+      FileUtils.mkdir_p(companion)
+      %w[pi-direct-providers.json pi-direct-models.json].each { |name| File.write(File.join(companion, name), '{}') }
+      assert_raises(WorkspaceSessionBackends::Error) { WorkspaceSessionBackends.require_pi_initial_provider_contract!(package, direct: true) }
+      File.write(path, JSON.generate('schema' => 1, 'pi_initial_provider_selection' => 2))
+      WorkspaceSessionBackends.require_pi_initial_provider_contract!(package, direct: true)
+      File.write(path, JSON.generate('schema' => 1, 'pi_initial_provider_selection' => 3))
+      assert_raises(WorkspaceSessionBackends::Error) { WorkspaceSessionBackends.require_pi_initial_provider_contract!(package, direct: true) }
+    end
+  end
+
+  def test_pi_qualification_refused_journal_requires_exact_direct_pending_shape
+    journal = pi_creation_records('/fixture/workspace', ready: false).fetch(:journal)
+    journal['provider'] = 'openai-codex'
+    selection = journal.fetch('provider_selection')
+    policy = selection.fetch('policy').fetch('default').fetch('selection')
+    policy['subscription'] = 'daybreak'
+    policy.fetch('chain').first['provider_id'] = 'openai'
+    selection.fetch('members').each { |member| member.fetch('settings').merge!('provider' => 'openai-codex', 'subscription' => 'daybreak') }
+    refusal = {'native_id' => 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa', 'history_ref' => '9' * 64}
+    journal.merge!('native_create_started' => true, 'native_generation' => 'e' * 64, 'qualification_refused' => refusal)
+    assert_raises(WorkspaceSessionBackends::Error) { WorkspaceSessionBackends.journal!(journal) }
+    selection['subscription_account_proof'] = 'b' * 64
+    assert_equal(journal, WorkspaceSessionBackends.journal!(journal))
+    [{'qualification_refused' => nil}, {'qualification_refused' => refusal.merge('native_id' => 'crossed')},
+     {'native' => refusal}, {'native_generation' => nil}, {'state' => 'ready'}].each do |change|
+      assert_raises(WorkspaceSessionBackends::Error) { WorkspaceSessionBackends.journal!(journal.merge(change)) }
+    end
+  end
+
   def test_preparation_target_requires_whole_creation_workflow_role_bundle
     Dir.mktmpdir('pi-preparation-contract-') do |package|
       path = File.join(package, 'share/workspace-portal/runtime-contract.json')

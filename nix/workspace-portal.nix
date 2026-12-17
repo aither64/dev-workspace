@@ -43,6 +43,7 @@
   machineIdentityConfig ? null,
   integrationConfig ? null,
   piProviderConfig ? null,
+  piDirectProviderConfig ? null,
   piModelConfig ? null,
   providerFallbackConfig ? null,
   tmux,
@@ -112,7 +113,16 @@ let
   };
   contractPython = python3.withPackages (pythonPackages: [ pythonPackages.jsonschema ]);
   piProviderJSON = if piProviderConfig == null then null else builtins.toJSON piProviderConfig;
-  piModelJSON = if piModelConfig == null then null else builtins.toJSON piModelConfig;
+  piModelJSON = if piModelConfig == null || !(piModelConfig.providers ? openai) then null
+    else builtins.toJSON { providers.openai = piModelConfig.providers.openai; };
+  piDirectModels = if piModelConfig == null || !(piModelConfig.providers ? openai-codex) then null
+    else writeText "dev-workspace-pi-direct-models.json" (builtins.toJSON {
+      providers.openai-codex = piModelConfig.providers.openai-codex;
+    });
+  piInitialProviderSelection = writeText "dev-workspace-pi-initial-provider-selection.json"
+    ((builtins.toJSON { schema = 1; pi_initial_provider_selection = 2; }) + "\n");
+  piDirectProviderCatalog = if piDirectProviderConfig == null then null
+    else writeText "dev-workspace-pi-direct-providers.json" (builtins.toJSON piDirectProviderConfig);
   validProviderFallbackConfig = (import ./provider-fallback.nix { inherit lib; }) providerFallbackConfig;
   providerFallbackJSON = if providerFallbackConfig == null then null else writeText
     "dev-workspace-provider-fallback.json" (builtins.toJSON providerFallbackConfig);
@@ -161,34 +171,38 @@ let
       builtins.isAttrs piModelConfig
       && builtins.attrNames piModelConfig == [ "providers" ]
       && builtins.isAttrs piModelConfig.providers
-      && builtins.attrNames piModelConfig.providers == [ "openai" ]
-      && builtins.isAttrs piModelConfig.providers.openai
-      && builtins.attrNames (builtins.removeAttrs piModelConfig.providers.openai [ "modelOverrides" "models" ]) == [ "api" "baseUrl" ]
-      && (
-        !(piModelConfig.providers.openai ? modelOverrides)
-        || validPiModelOverrides piModelConfig.providers.openai.modelOverrides
-      )
-      && (!(piModelConfig.providers.openai ? models) || validPiPhysicalModels piModelConfig.providers.openai)
-      && piModelConfig.providers.openai.api == "openai-responses"
-      && builtins.isString piModelConfig.providers.openai.baseUrl
-      && builtins.stringLength piModelJSON <= 65536
+      && builtins.attrNames piModelConfig.providers != []
+      && builtins.all (name: builtins.elem name [ "openai" "openai-codex" ]) (builtins.attrNames piModelConfig.providers)
+      && (!(piModelConfig.providers ? openai) || (
+        let gateway = piModelConfig.providers.openai;
+        in builtins.isAttrs gateway
+        && builtins.attrNames (builtins.removeAttrs gateway [ "modelOverrides" "models" ]) == [ "api" "baseUrl" ]
+        && (!(gateway ? modelOverrides) || validPiModelOverrides gateway.modelOverrides)
+        && (!(gateway ? models) || validPiPhysicalModels gateway)
+        && gateway.api == "openai-responses"
+        && builtins.isString gateway.baseUrl
+        && builtins.stringLength piModelJSON <= 65536
+      ))
+      && (!(piModelConfig.providers ? openai-codex) || (
+        let direct = piModelConfig.providers.openai-codex;
+        in builtins.isAttrs direct
+        && builtins.attrNames direct == [ "api" "baseUrl" "models" ]
+        && direct.api == "openai-codex-responses"
+        && direct.baseUrl == "https://chatgpt.com/backend-api"
+        && validPiPhysicalModels direct
+        && builtins.stringLength (builtins.toJSON direct) <= 65472
+      ))
     );
   piProviderCatalog =
     if piProviderJSON == null then null else writeText "dev-workspace-pi-providers.json" piProviderJSON;
-  validPiProviderConfig =
-    piProviderConfig == null
-    || (
-      builtins.isAttrs piProviderConfig
-      &&
-        builtins.attrNames piProviderConfig == [
-          "catalog"
-          "default"
-          "schema"
-        ]
-      && piProviderConfig.schema == 1
-      && builtins.isAttrs piProviderConfig.catalog
-      && builtins.isAttrs piProviderConfig.default
-      && builtins.stringLength piProviderJSON <= 1048576
+  validPiProviderConfig = config:
+    config == null || (
+      builtins.isAttrs config
+      && builtins.attrNames config == [ "catalog" "default" "schema" ]
+      && config.schema == 1
+      && builtins.isAttrs config.catalog
+      && builtins.isAttrs config.default
+      && builtins.stringLength (builtins.toJSON config) <= 1048576
     );
   validActivationEnvironmentAliases =
     builtins.isList activationEnvironmentAliases
@@ -408,10 +422,14 @@ assert lib.assertMsg (
 assert lib.assertMsg (
   gatewayTurnsPackage == null || (managedNewPackage != null && usesCanonicalNative gatewayTurnsPackage)
 ) "snajpagent gateway turns require managed New with the canonical locked native derivation and output";
-assert lib.assertMsg validPiProviderConfig
+assert lib.assertMsg (validPiProviderConfig piProviderConfig)
   "dev-workspace piProviderConfig requires a schema-1 catalog/default object bounded to 1 MiB";
+assert lib.assertMsg (validPiProviderConfig piDirectProviderConfig
+  && ((piDirectProviderCatalog == null) == (piDirectModels == null))
+  && (piDirectProviderCatalog == null || piProviderCatalog != null))
+  "dev-workspace direct Pi requires a paired model configuration and separate schema-1 provider catalog";
 assert lib.assertMsg validPiModelConfig
-  "dev-workspace piModelConfig requires one bounded native OpenAI Responses endpoint";
+  "dev-workspace piModelConfig requires bounded built-in OpenAI Responses configurations";
 assert lib.assertMsg validProviderFallbackConfig
   "dev-workspace providerFallbackConfig requires strict schema-1 rules with one transition and no effort override";
 assert lib.assertMsg validUserNamespace
@@ -466,6 +484,7 @@ buildGoModule ({
     ln -s ${codex} "$out/libexec/codex"
     ln -s ${piWorker}/libexec/pi-runtime "$out/libexec/pi-runtime"
     install -Dm444 ${piRuntimeManifest} "$out/share/dev-workspace/pi-runtime.json"
+    install -Dm444 ${piInitialProviderSelection} "$out/share/dev-workspace/pi-initial-provider-selection.json"
     install -Dm444 ${piWorker}/share/dev-workspace/pi-worker.json \
       "$out/share/dev-workspace/pi-worker.json"
     ${lib.optionalString (piModels != null) ''
@@ -473,6 +492,10 @@ buildGoModule ({
     ''}
     ${lib.optionalString (piProviderCatalog != null) ''
       install -Dm444 ${piProviderCatalog} "$out/share/dev-workspace/pi-providers.json"
+    ''}
+    ${lib.optionalString (piDirectProviderCatalog != null) ''
+      install -Dm444 ${piDirectProviderCatalog} "$out/share/dev-workspace/pi-direct-providers.json"
+      install -Dm444 ${piDirectModels} "$out/share/dev-workspace/pi-direct-models.json"
     ''}
     install -Dm444 ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"
     install -Dm755 ${src}/libexec/dev-session \
@@ -651,6 +674,7 @@ buildGoModule ({
     test -f "$out/share/dev-workspace/extensions.json"
     test -f "$out/share/dev-workspace/package.json"
     cmp ${piRuntimeManifest} "$out/share/dev-workspace/pi-runtime.json"
+    cmp ${piInitialProviderSelection} "$out/share/dev-workspace/pi-initial-provider-selection.json"
     cmp ${piWorker}/share/dev-workspace/pi-worker.json "$out/share/dev-workspace/pi-worker.json"
     ${
       if piModels == null then
@@ -678,6 +702,11 @@ buildGoModule ({
           "$out/bin/workspace-portal" pi-providers validate --package-root "$out"
         ''
     }
+    ${lib.optionalString (piDirectProviderCatalog != null) ''
+      cmp ${piDirectProviderCatalog} "$out/share/dev-workspace/pi-direct-providers.json"
+      cmp ${piDirectModels} "$out/share/dev-workspace/pi-direct-models.json"
+      ${coreutils}/bin/chmod 444 "$out/share/dev-workspace/pi-direct-providers.json" "$out/share/dev-workspace/pi-direct-models.json"
+    ''}
     test -r "$out/libexec/pi-runtime/worker.mjs"
     ${ruby}/bin/ruby -I "$out/libexec/workspace-portal" -r workspace-session-backends -e \
       'abort "missing installed session backend helper" unless defined?(WorkspaceSessionBackends)'

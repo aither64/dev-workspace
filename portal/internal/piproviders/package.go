@@ -3,10 +3,12 @@ package piproviders
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
@@ -36,31 +38,12 @@ func (c PackageConfiguration) Validate() error {
 // caller's admitted package root. Missing input wraps os.ErrNotExist; malformed
 // input is a refusal and never returns partial configuration or another default.
 func LoadInstalled(packageRoot string) (PackageConfiguration, error) {
-	if !textOK(packageRoot) || !filepath.IsAbs(packageRoot) || filepath.Clean(packageRoot) != packageRoot {
-		return PackageConfiguration{}, ErrInvalidCatalog
-	}
-	f, err := os.Open(filepath.Join(packageRoot, installedConfigurationPath))
-	if err != nil {
-		return PackageConfiguration{}, fmt.Errorf("read installed Pi provider configuration: %w", err)
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return PackageConfiguration{}, fmt.Errorf("inspect installed Pi provider configuration: %w", err)
-	}
-	if !info.Mode().IsRegular() || info.Size() > installedConfigurationLimit {
-		return PackageConfiguration{}, ErrInvalidCatalog
-	}
-	data, err := io.ReadAll(io.LimitReader(f, installedConfigurationLimit+1))
-	if err != nil {
-		return PackageConfiguration{}, fmt.Errorf("read installed Pi provider configuration: %w", err)
-	}
-	if len(data) > installedConfigurationLimit || !utf8.Valid(data) {
-		return PackageConfiguration{}, ErrInvalidCatalog
-	}
-	config, err := decodePackageConfiguration(data)
+	config, err := loadInstalledConfiguration(packageRoot, installedConfigurationPath)
 	if err != nil {
 		return PackageConfiguration{}, err
+	}
+	if config.Default.Subscription != "" {
+		return PackageConfiguration{}, ErrInvalidPolicy
 	}
 	models, err := piruntime.LoadInstalledModelConfiguration(packageRoot)
 	if err != nil {
@@ -100,6 +83,93 @@ func LoadInstalled(packageRoot string) (PackageConfiguration, error) {
 		if !matched {
 			return PackageConfiguration{}, ErrInvalidCatalog
 		}
+	}
+	return config, nil
+}
+
+const InstalledDirectConfigurationPath = "share/dev-workspace/pi-direct-providers.json"
+
+// LoadInstalledDirect admits the companion catalog without changing the saved
+// gateway catalog or its original raw digest.
+func LoadInstalledDirect(packageRoot string) (PackageConfiguration, error) {
+	if !textOK(packageRoot) || !filepath.IsAbs(packageRoot) || filepath.Clean(packageRoot) != packageRoot {
+		return PackageConfiguration{}, ErrInvalidCatalog
+	}
+	info, err := os.Lstat(filepath.Join(packageRoot, InstalledDirectConfigurationPath))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			models, _, modelErr := piruntime.LoadInstalledDirectModelConfiguration(packageRoot)
+			if modelErr != nil || models != "" {
+				return PackageConfiguration{}, ErrInvalidCatalog
+			}
+		}
+		return PackageConfiguration{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return PackageConfiguration{}, ErrInvalidCatalog
+	}
+	config, err := loadInstalledConfiguration(packageRoot, InstalledDirectConfigurationPath)
+	if err != nil {
+		return PackageConfiguration{}, err
+	}
+	if len(config.Catalog.Providers) != 1 || len(config.Catalog.Accounts) != 1 || config.Default.Subscription != "standard" {
+		return PackageConfiguration{}, ErrInvalidPolicy
+	}
+	path, models, err := piruntime.LoadInstalledDirectModelConfiguration(packageRoot)
+	if err != nil || path == "" {
+		return PackageConfiguration{}, ErrInvalidCatalog
+	}
+	// Luna is provided by the pinned built-in adapter. Additional rows each
+	// need an exact physical descriptor under that same adapter.
+	available := map[string]bool{"gpt-6-luna": true}
+	for _, model := range models {
+		if available[model.ID] {
+			return PackageConfiguration{}, ErrInvalidCatalog
+		}
+		available[model.ID] = true
+		if !slices.ContainsFunc(config.Catalog.Models, func(entry Model) bool { return entry.ID == model.ID }) {
+			return PackageConfiguration{}, ErrInvalidCatalog
+		}
+	}
+	for _, model := range config.Catalog.Models {
+		if !available[model.ID] || !model.Tools || !slices.Equal(model.Inputs, []string{"text", "image"}) {
+			return PackageConfiguration{}, ErrInvalidCatalog
+		}
+		for _, effort := range model.ThinkingLevels {
+			if !slices.Contains([]string{"low", "medium", "high", "xhigh", "max"}, effort) {
+				return PackageConfiguration{}, ErrInvalidCatalog
+			}
+		}
+	}
+	return config, nil
+}
+
+func loadInstalledConfiguration(packageRoot, relative string) (PackageConfiguration, error) {
+	if !textOK(packageRoot) || !filepath.IsAbs(packageRoot) || filepath.Clean(packageRoot) != packageRoot {
+		return PackageConfiguration{}, ErrInvalidCatalog
+	}
+	f, err := os.Open(filepath.Join(packageRoot, relative))
+	if err != nil {
+		return PackageConfiguration{}, fmt.Errorf("read installed Pi provider configuration: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return PackageConfiguration{}, fmt.Errorf("inspect installed Pi provider configuration: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Size() > installedConfigurationLimit {
+		return PackageConfiguration{}, ErrInvalidCatalog
+	}
+	data, err := io.ReadAll(io.LimitReader(f, installedConfigurationLimit+1))
+	if err != nil {
+		return PackageConfiguration{}, fmt.Errorf("read installed Pi provider configuration: %w", err)
+	}
+	if len(data) > installedConfigurationLimit || !utf8.Valid(data) {
+		return PackageConfiguration{}, ErrInvalidCatalog
+	}
+	config, err := decodePackageConfiguration(data)
+	if err != nil {
+		return PackageConfiguration{}, err
 	}
 	return config, nil
 }

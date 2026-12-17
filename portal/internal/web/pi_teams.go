@@ -198,6 +198,9 @@ func (p *piTeamInvocation) WithDelivery(ctx context.Context, caller teamruntime.
 				p.stage = "initial_reservation"
 				return teamruntime.ErrPiConflict
 			}
+			if err := s.requirePiIntentSubscriptionAccount(current.intent); err != nil {
+				return err
+			}
 			var settings piruntime.EffectiveSettings
 			for _, saved := range current.intent.ProviderSelection.Members {
 				if saved.Address == selected.Address && saved.Incarnation == selected.Incarnation {

@@ -20,6 +20,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/piproviders"
+	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
@@ -75,8 +76,9 @@ type preparationSnapshot struct {
 }
 
 type preparationPi struct {
-	CatalogDigest string                `json:"catalogDigest"`
-	Default       piproviders.Selection `json:"default"`
+	CatalogDigest            string                `json:"catalogDigest"`
+	Default                  piproviders.Selection `json:"default"`
+	SubscriptionAccountProof string                `json:"subscriptionAccountProof,omitempty"`
 }
 
 // A terminal record is replaced atomically with a compact mapping, then moved
@@ -314,7 +316,8 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 	} else {
 		if input.Backend != "pi" || !messageDigestPattern.MatchString(input.PiProviderDigest) || record.Snapshot.Pi == nil ||
 			!messageDigestPattern.MatchString(record.Snapshot.Pi.CatalogDigest) || input.PiProviderDigest != piPreparationProviderDigest(*record.Snapshot.Pi) ||
-			input.Provider != "" || (record.Schema == 2 && (input.UploadScope != "" || len(input.Attachments) != 0 || input.CustomName == "")) ||
+			validatePiPreparationChoice(input, record.Snapshot.Pi.Default) != nil ||
+			(record.Snapshot.Pi.SubscriptionAccountProof != "" && (input.Provider != "openai" || !piruntime.ValidSubscriptionAccountProof(record.Snapshot.Pi.SubscriptionAccountProof))) || (record.Schema == 2 && (input.Provider != "" || input.UploadScope != "" || len(input.Attachments) != 0 || input.CustomName == "")) ||
 			!input.Team.Present || !input.Catalog.Present || !input.Model.Present || !input.Effort.Present || input.Model.Value == "" || input.Effort.Value == "" ||
 			record.Snapshot.Preset == nil || requirePiRoster(*record.Snapshot.Preset) != nil ||
 			input.Team.Value != record.Snapshot.Preset.ID || input.Catalog.Value != record.Snapshot.Preset.CatalogDigest ||
@@ -326,7 +329,7 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 			return errors.New("Pi preparation cannot use automatic naming")
 		}
 	}
-	if input.Daybreak && input.Backend != "" {
+	if input.Daybreak && input.Backend != "" && input.Backend != "pi" {
 		return errors.New("invalid backend for Daybreak")
 	}
 	if input.Provider != "" && !codexproviders.ValidID(input.Provider) {
@@ -558,11 +561,16 @@ type PiPreparationReference struct {
 	Workspace string `json:"workspace"`
 	RequestID string `json:"requestId"`
 	Schema    int    `json:"schema,omitempty"`
+	Provider  string `json:"provider,omitempty"`
 }
 
 // InspectRetainedPiPreparations inspects both authoritative preparation stores
 // without constructing a Server, pausing records, or rewriting legacy state.
 func InspectRetainedPiPreparations(ctx context.Context, stateRoot string, workspaces []string) ([]PiPreparationReference, error) {
+	return (*PiDirectPackagePreflight)(nil).InspectPreparations(ctx, stateRoot, workspaces)
+}
+
+func (packages *PiDirectPackagePreflight) InspectPreparations(ctx context.Context, stateRoot string, workspaces []string) ([]PiPreparationReference, error) {
 	canonical := func(path string) bool {
 		return filepath.IsAbs(path) && filepath.Clean(path) == path && !strings.ContainsAny(path, "\x00\n\r") && utf8.ValidString(path)
 	}
@@ -636,7 +644,14 @@ func InspectRetainedPiPreparations(ctx context.Context, stateRoot string, worksp
 				if workspace == "" {
 					return nil, errors.New("Pi preparation has no registered workspace")
 				}
-				result = append(result, PiPreparationReference{Workspace: workspace, RequestID: id, Schema: record.Schema})
+				reference := PiPreparationReference{Workspace: workspace, RequestID: id, Schema: record.Schema}
+				if record.Snapshot != nil {
+					reference.Provider = record.Snapshot.Input.Provider
+					if packages != nil && reference.Provider == "openai" && packages.checkPreparation(record.Snapshot) != nil {
+						return nil, errors.New("retained Pi subscription preparation is incompatible with target package")
+					}
+				}
+				result = append(result, reference)
 			}
 		}
 		if len(result) > 65536 {

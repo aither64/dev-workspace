@@ -400,7 +400,7 @@ class WorkspaceHostTest < Minitest::Test
       executing_package || (File.symlink?(@profile) ? File.realpath(@profile) : super)
     end
 
-    def run_pi_team_preflight(_roots)
+    def run_pi_team_preflight(_roots, _target = nil)
       return team_preflight_output if team_preflight_output
       namespaces = %w[codex-teams monitor-operations session-communication progress-observers pi-runtime]
       if namespaces.any? { |name| File.directory?(File.join(@state, name)) && !Dir.empty?(File.join(@state, name)) }

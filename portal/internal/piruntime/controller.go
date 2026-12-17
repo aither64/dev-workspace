@@ -15,7 +15,18 @@ import (
 )
 
 func (m *Manager) call(ctx context.Context, ref RuntimeRef, operation string, body, result any) error {
-	status, err := m.Inspect(ctx, ref)
+	record, current, err := m.recordFor(ref)
+	if err != nil {
+		return err
+	}
+	switch operation {
+	case "create", "load", "configure", "send", "send_checked", "input_delivery_v1", "input_delivery_checked_v1",
+		"utility_create", "utility_load", "utility_send":
+		if err := m.checkSubscriptionExecution(record.Start); err != nil {
+			return err
+		}
+	}
+	status, err := m.inspectRecord(ctx, record, current)
 	if err != nil {
 		return err
 	}
@@ -176,7 +187,7 @@ func (m *Manager) readConversationIdentity(ctx context.Context, handle agentback
 		return proof, true, err
 	}
 	history := filepath.Join(directory, "members", handle.Conversation.Member, handle.Conversation.Incarnation, "history")
-	if proof.NativeID != handle.Conversation.NativeID || !filepath.IsAbs(proof.HistoryFile) || filepath.Clean(proof.HistoryFile) != proof.HistoryFile || filepath.Dir(proof.HistoryFile) != history || proof.Model != selection.Settings.Model || proof.Provider != selection.Settings.Provider || proof.Thinking != selection.Settings.Thinking || proof.InstructionsDigest != selection.InstructionsDigest {
+	if proof.NativeID != handle.Conversation.NativeID || !filepath.IsAbs(proof.HistoryFile) || filepath.Clean(proof.HistoryFile) != proof.HistoryFile || filepath.Dir(proof.HistoryFile) != history || proof.Model != selection.Settings.Model || proof.Provider != selection.Settings.Provider || proof.Subscription != selection.Settings.Subscription || proof.SubscriptionAccountProof != current.Start.SubscriptionAccountProof || proof.Thinking != selection.Settings.Thinking || proof.InstructionsDigest != selection.InstructionsDigest {
 		return workerIdentityProof{}, true, ErrScope
 	}
 	latest, err := m.ReadInputSelection(ctx, handle)

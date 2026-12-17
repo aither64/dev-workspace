@@ -23,6 +23,7 @@ module WorkspaceSessionBackends
   WORKFLOW_SOURCES = %w[questions plans tool_policy role_instructions fork].freeze
   BINDING_KEYS = %w[schema backend backend_contract workspace slug session_incarnation creation_receipt_id revision state conversations].freeze
   HEX = /\A[0-9a-f]{64}\z/
+  UUID = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
   SLUG = /\A[A-Za-z0-9][A-Za-z0-9_-]*\z/
   MEMBER = /\A[a-z][a-z0-9]{0,31}[0-9]+\z/
 
@@ -186,7 +187,7 @@ module WorkspaceSessionBackends
   end
 
   def selection!(value, workspace, slug, incarnation, conversations)
-    exact!(value, %w[schema catalog_digest policy members])
+    exact!(value, %w[schema catalog_digest policy members], %w[subscription_account_proof])
     raise Error, 'invalid Pi provider selection identity' unless value['schema'].is_a?(Integer) && value['schema'] == 1 && hex?(value['catalog_digest'])
     policy = value['policy']
     exact!(policy, %w[session revision default overrides])
@@ -198,7 +199,7 @@ module WorkspaceSessionBackends
       exact!(versioned, %w[revision selection])
       raise Error, 'invalid initial Pi policy revision' unless versioned['revision'].is_a?(Integer) && versioned['revision'] == 1
       selection = versioned['selection']
-      exact!(selection, %w[chain budget fallback_on])
+      exact!(selection, %w[chain budget fallback_on], %w[subscription])
       unless selection['chain'].is_a?(Array) && selection['chain'].length.between?(1, 8) && selection['fallback_on'].is_a?(Array) && selection['fallback_on'].uniq == selection['fallback_on'] && (selection['fallback_on'] - POLICY_CATEGORIES).empty?
         raise Error, 'invalid frozen Pi chain or categories'
       end
@@ -210,6 +211,10 @@ module WorkspaceSessionBackends
       exact!(budget, %w[max_extra_attempts max_hops])
       unless budget.values.all? { |item| item.is_a?(Integer) && item.between?(0, 7) } && budget['max_hops'] <= budget['max_extra_attempts']
         raise Error, 'invalid frozen Pi fallback budget'
+      end
+      if selection.key?('subscription') && (!%w[standard daybreak].include?(selection['subscription']) || selection['chain'].length != 1 ||
+          selection['chain'].first['provider_id'] != 'openai' || !selection['fallback_on'].empty? || budget.values.any?(&:nonzero?))
+        raise Error, 'invalid frozen Pi subscription selection'
       end
     end
     validate_selection.call(policy['default'])
@@ -224,12 +229,24 @@ module WorkspaceSessionBackends
     unless members.is_a?(Array) && members.length == conversations.length
       raise Error, 'Pi provider selection lost a reserved member'
     end
+    original_mode = policy['default']['selection']['subscription']
+    if value.key?('subscription_account_proof') && (!original_mode || !hex?(value['subscription_account_proof']))
+      raise Error, 'invalid Pi subscription account proof'
+    end
+    original_account = policy['default']['selection']['chain'].first['account_ref']
     members.each_with_index do |member, index|
       exact!(member, %w[address incarnation source policy_digest settings])
       expected = conversations.fetch(index)
       source = override_keys.include?(expected) ? 'member_override' : 'session_default'
       settings = member['settings']
-      exact!(settings, %w[provider account_ref model thinking policy_revision revision])
+      exact!(settings, %w[provider account_ref model thinking policy_revision revision], %w[subscription])
+      override = policy['overrides'].find { |item| item['member'] == expected }
+      target = override ? override['value']['selection'] : policy['default']['selection']
+      unless target['subscription'] == original_mode && settings['subscription'] == original_mode &&
+          (!original_mode || (settings['provider'] == 'openai-codex' && settings['account_ref'] == original_account &&
+            target['chain'].first.values_at('account_ref', 'model_id', 'thinking') == settings.values_at('account_ref', 'model', 'thinking')))
+        raise Error, 'Pi member subscription selection changed'
+      end
       unless member['address'] == expected['address'] && member['incarnation'] == expected['incarnation'] && member['source'] == source && hex?(member['policy_digest']) && settings['policy_revision'] == member['policy_digest'] && settings['revision'].is_a?(Integer) && settings['revision'] == 1 && settings.values_at('provider', 'account_ref', 'model', 'thinking').all? { |item| scalar?(item) }
         raise Error, 'Pi member provider selection changed'
       end
@@ -245,7 +262,7 @@ module WorkspaceSessionBackends
       (!workspace || record['workspace'] == workspace) && (!slug || record['slug'] == slug) &&
       %w[receipt_id deletion_history_sha256 session_incarnation goal_sha256].all? { |key| hex?(record[key]) } &&
       %w[model effort provider].all? { |key| scalar?(record[key]) } && [true, false].include?(record['sensitive']) &&
-      record['initial_input_id'].is_a?(String) && record['initial_input_id'].match?(/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/)
+      record['initial_input_id'].is_a?(String) && UUID.match?(record['initial_input_id'])
       raise Error, 'invalid Pi creation intent identity'
     end
     conversations = record['conversations']
@@ -283,7 +300,7 @@ module WorkspaceSessionBackends
   end
 
   def journal!(record, workspace: nil, slug: nil)
-    exact!(record, intent_keys(record) + %w[state native_create_started], %w[native_generation native])
+    exact!(record, intent_keys(record) + %w[state native_create_started], %w[native_generation native qualification_refused])
     intent!(record.slice(*intent_keys(record)), workspace:, slug:)
     unless %w[creating ready].include?(record['state']) && [true, false].include?(record['native_create_started'])
       raise Error, 'invalid Pi creation journal state'
@@ -297,6 +314,16 @@ module WorkspaceSessionBackends
       exact!(record['native'], %w[native_id history_ref])
       raise Error, 'invalid Pi native result' unless record['native'].values.all? { |v| scalar?(v) }
     end
+    if record.key?('qualification_refused')
+      refusal = record['qualification_refused']
+      exact!(refusal, %w[native_id history_ref])
+      unless record['schema'] == 4 && record.dig('provider_selection', 'members', 0, 'settings', 'subscription') &&
+             hex?(record.dig('provider_selection', 'subscription_account_proof')) &&
+             record['state'] == 'creating' && record['native_create_started'] && !record.key?('native') &&
+             refusal['native_id'].is_a?(String) && UUID.match?(refusal['native_id']) && hex?(refusal['history_ref'])
+        raise Error, 'invalid Pi qualification refusal'
+      end
+    end
     if record['state'] == 'ready' && (!record['native_create_started'] || !record['native'])
       raise Error, 'Pi ready journal lacks native identity'
     end
@@ -307,7 +334,7 @@ module WorkspaceSessionBackends
     return fork_receipt_intent!(record, workspace:, slug:) if record['schema'] == 5
     exact!(record, %w[schema workspace request receiptId deletionHistorySha256 attempt state phase startedAt updatedAt validated goal model effort directTeam pi], %w[error])
     request = record['request']; pi = record['pi']
-    exact!(request, %w[kind slug goal backend], %w[sensitive model effort provider team catalogDigest browserNotificationsEnabled])
+    exact!(request, %w[kind slug goal backend], %w[sensitive model effort provider team catalogDigest browserNotificationsEnabled daybreak])
     exact!(pi, PI_KEYS)
     unless record['schema'].is_a?(Integer) && record['schema'] == 4 && request['kind'] == 'new' && request['backend'] == 'pi' && record['validated'] == true &&
       record['attempt'].is_a?(Integer) && record['attempt'].positive? && %w[running paused failed ready conflict].include?(record['state']) &&
@@ -321,10 +348,27 @@ module WorkspaceSessionBackends
       'goal_sha256' => Digest::SHA256.hexdigest(record['goal']), 'model' => record['model'], 'effort' => record['effort'], 'provider' => pi['provider'], 'provider_selection' => pi['selection'],
       'direct_team' => record['directTeam'], 'initial_input_id' => pi['initialInputId'], 'sensitive' => request['sensitive'] == true}
     intent!(intent, workspace:, slug:)
-    {'model' => 'model', 'effort' => 'effort', 'provider' => 'provider', 'team' => 'id', 'catalogDigest' => 'catalogDigest'}.each do |key, frozen_key|
+    {'model' => 'model', 'effort' => 'effort', 'team' => 'id', 'catalogDigest' => 'catalogDigest'}.each do |key, frozen_key|
       next unless request.key?(key)
       expected = %w[team catalogDigest].include?(key) ? intent['direct_team'][frozen_key] : intent[frozen_key]
       raise Error, 'Pi request options changed' unless request[key] == expected
+    end
+    mode = intent['provider_selection']['members'].first['settings']['subscription']
+    provider = request['provider']
+    if request.key?('daybreak') && (request['daybreak'] != true || provider != 'openai')
+      raise Error, 'invalid Pi Daybreak choice'
+    end
+    if mode || request['daybreak']
+      selected = intent['provider_selection']['policy']['default']['selection']['chain'].first['provider_id']
+      requested = provider == 'openai' ? (request['daybreak'] ? 'daybreak' : 'standard') : nil
+      unless mode == requested && selected == 'openai' && intent['provider'] == 'openai-codex'
+        raise Error, 'Pi request subscription changed'
+      end
+    elsif provider == 'codex-lb' && intent['provider'] == 'openai'
+      selected = intent['provider_selection']['policy']['default']['selection']['chain'].first['provider_id']
+      raise Error, 'Pi request provider changed' unless selected == 'codex-lb'
+    elsif request.key?('provider') && provider != intent['provider']
+      raise Error, 'Pi request provider changed'
     end
     intent
   end
@@ -415,7 +459,7 @@ module WorkspaceSessionBackends
     record
   end
 
-  def inspect_pi_state!(root, workspace, slug, retained: false, stopped_creations: nil)
+  def inspect_pi_state!(root, workspace, slug, retained: false, stopped_creations: nil, target_package: nil)
     receipt_path, journal_path = creation_paths(root, workspace, slug)
     receipt = present?(receipt_path) && read!(receipt_path, maximum: 12 * 20_000 + 16_384)
     journal = present?(journal_path) && read!(journal_path, maximum: 1 << 20)
@@ -437,6 +481,11 @@ module WorkspaceSessionBackends
       intent ||= frozen
     end
     raise Error, "session backend conflict: Pi binding has no retained creation fence: #{slug}" unless intent
+    if target_package && intent['schema'] == 4
+      direct = intent.dig('provider_selection', 'policy', 'default', 'selection', 'subscription')
+      explicit_gateway = pi_receipt && receipt.dig('request', 'provider') == 'codex-lb' && intent['provider'] == 'openai'
+      require_pi_initial_provider_contract!(target_package, direct: !!direct) if direct || explicit_gateway
+    end
     if !selected && retained
       retained_creation_fence!(root, workspace, slug)
       return true
@@ -688,6 +737,23 @@ module WorkspaceSessionBackends
     end
   end
 
+  def require_pi_initial_provider_contract!(package, direct:)
+    marker = File.join(package, 'share/dev-workspace/pi-initial-provider-selection.json')
+    marker_fields = present?(marker) && read!(marker, maximum: 256, private_state: false)
+    versions = direct ? [2] : [1, 2]
+    unless versions.any? { |version| {'schema' => 1, 'pi_initial_provider_selection' => version}.eql?(marker_fields) }
+      raise Error, 'target package cannot preserve selected Pi New providers'
+    end
+    return unless direct
+
+    %w[pi-direct-providers.json pi-direct-models.json].each do |name|
+      file = File.lstat(File.join(package, 'share/dev-workspace', name))
+      raise Error, 'target package lacks the installed Pi subscription catalog or models' unless file.file?
+    end
+  rescue Errno::ENOENT
+    raise Error, 'target package lacks the installed Pi subscription catalog or models'
+  end
+
   TEAM_SOURCES = (%w[roster monitor communication_grant communication_message observer utility_mapping utility_receipt input_delivery input_recovery team_conflict_recovery team_conflict_terminal_refusal portal_delivery lifecycle] + WORKFLOW_SOURCES).freeze
   TEAM_INPUT_ID = /\A(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\z/
 
@@ -735,7 +801,10 @@ module WorkspaceSessionBackends
         raise Error, 'invalid retained Pi preparation inventory'
       end
       keys = preparations.map do |reference|
-        exact!(reference, schema == 3 ? %w[workspace requestId schema] : %w[workspace requestId])
+        exact!(reference, schema == 3 ? %w[workspace requestId schema] : %w[workspace requestId], schema == 3 ? %w[provider] : [])
+        if reference.key?('provider') && (reference['schema'] != 3 || !%w[codex-lb openai].include?(reference['provider']))
+          raise Error, 'invalid retained Pi preparation provider'
+        end
         raise Error, 'invalid Pi preparation schema' if schema == 3 && (!reference['schema'].is_a?(Integer) || ![2, 3].include?(reference['schema']))
         unless workspaces.include?(reference['workspace']) && reference['requestId'].is_a?(String) &&
           /\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/.match?(reference['requestId'])
@@ -936,6 +1005,12 @@ module WorkspaceSessionBackends
       native = member['Conversation']
       if native && (native['Session'] != capture['runtime']['Session'] || native['Member'] != slot['Member'] || native['Incarnation'] != slot['Incarnation'] || !scalar?(native['NativeID']))
         raise Error, 'Pi lifecycle native member changed'
+      end
+    end
+    if (successor = capture['successor'])
+      unless successor.is_a?(Hash) && (!successor.key?('SubscriptionAccountProof') ||
+          (successor['DirectSubscription'] == true && hex?(successor['SubscriptionAccountProof'])))
+        raise Error, 'invalid Pi lifecycle subscription account proof'
       end
     end
     capture

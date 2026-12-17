@@ -126,6 +126,9 @@ func newPiSelectionServices(config Config) (*PiCreationServices, error) {
 	if config.PiProviderConfig == nil {
 		return nil, nil
 	}
+	if config.PiProviderConfig.Default.Subscription != "" {
+		return nil, piproviders.ErrInvalidPolicy
+	}
 	composition, err := newPiProviderComposition(*config.PiProviderConfig, config.Workspace)
 	if err != nil {
 		return nil, err
@@ -137,6 +140,20 @@ func newPiSelectionServices(config Config) (*PiCreationServices, error) {
 		Selection: composition.initialPolicy, AccountBindings: append([]piruntime.AccountBinding{}, composition.accounts...),
 		UserStateRoot: config.UserStateRoot, HostStateRoot: config.PiHostStateRoot, AuthDirectory: config.PiAuthDirectory,
 		providers: composition}
+	if config.PackageRoot == "" {
+		return services, nil
+	}
+	direct, err := piproviders.LoadInstalledDirect(config.PackageRoot)
+	if err == nil {
+		services.directProviders, services.directProviderError = newPiProviderComposition(direct, config.Workspace)
+		if services.directProviderError == nil {
+			if _, err := piDirectRuntimeAccounts(services); err != nil {
+				services.directProviderError = err
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		services.directProviderError = err
+	}
 	return services, nil
 }
 
@@ -164,7 +181,11 @@ func newPiCreationManager(config Config, profile hostProfileIdentity, services *
 	if err := validatePiPackage(config, profile); err != nil {
 		return nil, err
 	}
-	manager, err := piruntime.NewManager(piManagerConfiguration(config, services.AccountBindings))
+	managerConfig := piManagerConfiguration(config, services.AccountBindings)
+	if services.directProviders != nil && services.directProviderError == nil {
+		managerConfig.DirectAccountBindings, services.directProviderError = piDirectRuntimeAccounts(services)
+	}
+	manager, err := piruntime.NewManager(managerConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -175,8 +196,11 @@ func newPiCreationManager(config Config, profile hostProfileIdentity, services *
 		if err := validatePiPackage(config, profile); err != nil {
 			return piruntime.StartRequest{}, err
 		}
-		if err := intent.Validate(services.Catalog); err != nil || intent.Workspace != config.Workspace {
+		if err := services.validateIntent(intent); err != nil || intent.Workspace != config.Workspace {
 			return piruntime.StartRequest{}, agentbackend.ErrBindingConflict
+		}
+		if intent.DirectSubscription() && !piruntime.ValidSubscriptionAccountProof(intent.ProviderSelection.SubscriptionAccountProof) {
+			return piruntime.StartRequest{}, piruntime.ErrHeld
 		}
 		binding, err := (session.BackendBindingStore{Root: config.UserStateRoot, Workspace: config.Workspace}).Load(intent.Slug)
 		if err != nil {
@@ -266,7 +290,7 @@ func admitPiFrozenPackage(config Config, profile hostProfileIdentity, intent ses
 	if err := validatePiPackage(config, profile); err != nil {
 		return err
 	}
-	if saved.Session != intent.SessionRef() || saved.RequestID != intent.RuntimeRequestID() || saved.BindingRevision != 1 || saved.ReplacesRequestID != "" || saved.ProfilePath != config.HostProfile ||
+	if saved.Session != intent.SessionRef() || saved.RequestID != intent.RuntimeRequestID() || saved.BindingRevision != 1 || saved.ReplacesRequestID != "" || saved.DirectSubscription != intent.DirectSubscription() || saved.SubscriptionAccountProof != intent.ProviderSelection.SubscriptionAccountProof || saved.ProfilePath != config.HostProfile ||
 		!strings.HasPrefix(saved.ProfileGeneration, "pi-profile-v1:") || !messageDigestPattern.MatchString(strings.TrimPrefix(saved.ProfileGeneration, "pi-profile-v1:")) {
 		return piruntime.ErrHeld
 	}
@@ -279,7 +303,11 @@ func admitPiFrozenPackage(config Config, profile hostProfileIdentity, intent ses
 	if err := validatePiPackageRoot(saved.AppStorePath); err != nil {
 		return err
 	}
-	for _, relative := range []string{"share/workspace-portal/runtime-contract.json", "share/dev-workspace/pi-runtime.json", "share/dev-workspace/pi-worker.json", "share/dev-workspace/pi-models.json", "share/dev-workspace/pi-providers.json"} {
+	files := []string{"share/workspace-portal/runtime-contract.json", "share/dev-workspace/pi-runtime.json", "share/dev-workspace/pi-worker.json", "share/dev-workspace/pi-models.json", "share/dev-workspace/pi-providers.json"}
+	if intent.DirectSubscription() {
+		files = append(files, piproviders.InstalledDirectConfigurationPath, piruntime.InstalledDirectModelsPath)
+	}
+	for _, relative := range files {
 		read := func(root string) ([]byte, error) {
 			file := filepath.Join(root, relative)
 			info, err := os.Lstat(file)
@@ -310,7 +338,7 @@ func admitPiFrozenPackage(config Config, profile hostProfileIdentity, intent ses
 		if _, err := piruntime.LoadInstalledModelConfiguration(root); err != nil {
 			return err
 		}
-		providers, err := piproviders.LoadInstalled(root)
+		providers, err := loadPiInstalledCatalog(root, intent.DirectSubscription())
 		if err != nil || providers.Catalog.Digest != intent.ProviderSelection.CatalogDigest {
 			return piruntime.ErrHeld
 		}
@@ -350,7 +378,7 @@ func piOriginalStart(config Config, profile hostProfileIdentity, intent session.
 	}
 	expected := piruntime.StartRequest{Session: intent.SessionRef(), BindingRevision: 1,
 		RequestID: intent.RuntimeRequestID(), AppStorePath: config.PackageRoot,
-		ProfilePath: config.HostProfile, ProfileGeneration: piProfileToken(profile)}
+		ProfilePath: config.HostProfile, ProfileGeneration: piProfileToken(profile), DirectSubscription: intent.DirectSubscription(), SubscriptionAccountProof: intent.ProviderSelection.SubscriptionAccountProof}
 	if readErr == nil {
 		if saved.AppStorePath != config.PackageRoot {
 			if err := admitPiFrozenPackage(config, profile, intent, saved); err != nil {
@@ -390,6 +418,10 @@ func (p *piProviderComposition) validatePolicy(policy piproviders.Policy) error 
 	return nil
 }
 func (p *piProviderComposition) initialPolicy(ctx context.Context, ref agentbackend.SessionRef, conversations []session.PiReservedConversation, preset teamruntime.Preset) (piproviders.Policy, error) {
+	return p.initialPolicyWithMode(ctx, ref, conversations, preset, p.configuration.Default.Subscription)
+}
+
+func (p *piProviderComposition) initialPolicyWithMode(ctx context.Context, ref agentbackend.SessionRef, conversations []session.PiReservedConversation, preset teamruntime.Preset, subscription string) (piproviders.Policy, error) {
 	if err := ctx.Err(); err != nil {
 		return piproviders.Policy{}, err
 	}
@@ -397,6 +429,7 @@ func (p *piProviderComposition) initialPolicy(ctx context.Context, ref agentback
 		return piproviders.Policy{}, piproviders.ErrInvalidPolicy
 	}
 	policy := piproviders.Policy{Session: ref, Revision: 1, Default: piproviders.VersionedSelection{Revision: 1, Selection: copyPiSelection(p.configuration.Default)}, Overrides: []piproviders.Override{}}
+	policy.Default.Selection.Subscription = subscription
 	incarnations := map[string]bool{}
 	for index, conversation := range conversations {
 		model, thinking := preset.LeadModel, preset.LeadEffort
@@ -411,7 +444,7 @@ func (p *piProviderComposition) initialPolicy(ctx context.Context, ref agentback
 			return piproviders.Policy{}, piproviders.ErrInvalidPolicy
 		}
 		incarnations[conversation.Incarnation] = true
-		selection := copyPiSelection(p.configuration.Default)
+		selection := copyPiSelection(policy.Default.Selection)
 		// Only the primary's exact saved model/thinking changes. Provider/account,
 		// complete fallback order, categories and budget retain package intent.
 		selection.Chain[0].ModelID = model
@@ -498,7 +531,12 @@ func piPreparationProviderDigest(frozen preparationPi) string {
 	return preparationDigest(struct {
 		Version  int           `json:"version"`
 		Provider preparationPi `json:"provider"`
-	}{1, frozen})
+	}{1, frozen.providerConfiguration()})
+}
+
+func (p preparationPi) providerConfiguration() preparationPi {
+	p.SubscriptionAccountProof = ""
+	return p
 }
 
 func (p *piProviderComposition) preparationProvider() preparationPi {
@@ -507,6 +545,9 @@ func (p *piProviderComposition) preparationProvider() preparationPi {
 
 func validatePreparationPiDefault(selection piproviders.Selection) error {
 	if len(selection.Chain) == 0 || len(selection.Chain) > 8 || selection.Budget.MaxExtraAttempts > 7 || selection.Budget.MaxHops > selection.Budget.MaxExtraAttempts || len(selection.FallbackOn) > 13 {
+		return piproviders.ErrInvalidPolicy
+	}
+	if selection.Subscription != "" && selection.Subscription != "standard" {
 		return piproviders.ErrInvalidPolicy
 	}
 	seen := map[piproviders.Target]bool{}
@@ -564,21 +605,34 @@ func (s *Server) piPreparationComposition() (*piProviderComposition, error) {
 // Recheck after every admission wait. Saved acceptance is never reconstructed
 // from current defaults, and an installed original receipt owns later recovery.
 func (s *Server) validatePiPreparation(snapshot *preparationSnapshot) error {
-	p, err := s.piPreparationComposition()
+	if _, err := s.piPreparationComposition(); err != nil {
+		return err
+	}
+	if snapshot == nil {
+		return piruntime.ErrHeld
+	}
+	p, err := s.config.PiCreation.preparationComposition(snapshot.Input.Provider)
 	if err != nil {
 		return err
 	}
 	if err := p.validateFrozenPreparation(snapshot); err != nil {
 		return err
 	}
-	return s.validatePiPreparationPreset(snapshot)
+	if err := s.validatePiPreparationPreset(snapshot); err != nil {
+		return err
+	}
+	return s.requirePiSubscriptionAccount(snapshot.Input.Provider == "openai", snapshot.Pi.SubscriptionAccountProof)
 }
 
 func (p *piProviderComposition) validateFrozenPreparation(snapshot *preparationSnapshot) error {
-	if snapshot == nil || snapshot.Pi == nil || snapshot.Preset == nil || snapshot.Input.PiProviderDigest != piPreparationProviderDigest(p.preparationProvider()) || !reflect.DeepEqual(*snapshot.Pi, p.preparationProvider()) {
+	if snapshot == nil || snapshot.Pi == nil || snapshot.Preset == nil || snapshot.Input.PiProviderDigest != piPreparationProviderDigest(*snapshot.Pi) ||
+		!reflect.DeepEqual(snapshot.Pi.providerConfiguration(), p.preparationProvider()) {
 		return fmt.Errorf("The original Pi request is held because its saved provider settings do not match the selected package: %w", piruntime.ErrHeld)
 	}
-	return p.validatePrimary(snapshot.Preset.LeadModel, snapshot.Preset.LeadEffort)
+	if err := validatePiPreparationChoice(snapshot.Input, snapshot.Pi.Default); err != nil {
+		return err
+	}
+	return p.validateStartingTargets(snapshot.Input.Provider, *snapshot.Preset)
 }
 
 func (s *Server) validatePiPreparationPreset(snapshot *preparationSnapshot) error {
@@ -597,7 +651,7 @@ func validatePiPreparationInput(input preparationInput, preset *teamruntime.Pres
 		input.Team.Value != preset.ID || requirePiRoster(*preset) != nil {
 		return errors.New("Select a starting team for Pi.")
 	}
-	if (strings.TrimSpace(input.RawPrompt) == "" && len(input.Attachments) == 0) || input.Provider != "" {
+	if strings.TrimSpace(input.RawPrompt) == "" && len(input.Attachments) == 0 {
 		return errors.New("For Pi, select a starting team, then enter an initial message or attach files.")
 	}
 	if input.Model.Value != preset.LeadModel || input.Effort.Value != preset.LeadEffort {
@@ -617,7 +671,10 @@ func freezePiPreparationProvider(input preparationInput, preset *teamruntime.Pre
 	if !messageDigestPattern.MatchString(input.PiProviderDigest) || input.PiProviderDigest != piPreparationProviderDigest(frozen) {
 		return nil, errPreparationPiStale
 	}
-	if err := p.validatePrimary(input.Model.Value, input.Effort.Value); err != nil {
+	if err := validatePiPreparationChoice(input, frozen.Default); err != nil {
+		return nil, err
+	}
+	if err := p.validateStartingTargets(input.Provider, *preset); err != nil {
 		return nil, err
 	}
 	return &frozen, nil
@@ -632,6 +689,7 @@ type piCreationModelOption struct {
 type piCreationPage struct {
 	Provider, Digest, Model, Thinking string
 	ModelsJSON                        string
+	ProviderOptionsJSON               string
 }
 
 func (s *Server) piCreationPage() *piCreationPage {
@@ -677,6 +735,7 @@ func (s *Server) piCreationPage() *piCreationPage {
 		return nil
 	}
 	result.ModelsJSON = string(data)
+	result.ProviderOptionsJSON = s.config.PiCreation.publicProviderOptions(options)
 	return result
 }
 
@@ -684,9 +743,23 @@ func (s *Server) freezePiPreparation(input preparationInput, preset *teamruntime
 	if err := validatePiPreparationInput(input, preset); err != nil {
 		return nil, err
 	}
-	p, err := s.piPreparationComposition()
-	if err != nil {
+	if _, err := s.piPreparationComposition(); err != nil {
 		return nil, errors.New("Pi is unavailable for this workspace.")
 	}
-	return freezePiPreparationProvider(input, preset, p)
+	p, err := s.config.PiCreation.preparationComposition(input.Provider)
+	if err != nil {
+		return nil, err
+	}
+	frozen, err := freezePiPreparationProvider(input, preset, p)
+	if err != nil {
+		return nil, err
+	}
+	if input.Provider == "openai" {
+		proof, err := s.readPiSubscriptionAccountProof()
+		if err != nil {
+			return nil, err
+		}
+		frozen.SubscriptionAccountProof = proof
+	}
+	return frozen, nil
 }

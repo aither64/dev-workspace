@@ -31,6 +31,7 @@ type piCreationRequestWire struct {
 	Model                       string `json:"model,omitempty"`
 	Effort                      string `json:"effort,omitempty"`
 	Provider                    string `json:"provider,omitempty"`
+	Daybreak                    bool   `json:"daybreak,omitempty"`
 	Team                        string `json:"team,omitempty"`
 	CatalogDigest               string `json:"catalogDigest,omitempty"`
 	BrowserNotificationsEnabled *bool  `json:"browserNotificationsEnabled,omitempty"`
@@ -93,14 +94,35 @@ func validatePiCreationReceiptShape(raw map[string]json.RawMessage) error {
 	if marker, present := request["sensitive"]; present && string(marker) != "true" {
 		return errors.New("invalid Pi sensitivity marker")
 	}
-	if receipt.Request.Team != "" && receipt.Request.Team != receipt.DirectTeam.ID || receipt.Request.CatalogDigest != "" && receipt.Request.CatalogDigest != receipt.DirectTeam.CatalogDigest || receipt.Request.Model != "" && receipt.Request.Model != receipt.Model || receipt.Request.Effort != "" && receipt.Request.Effort != receipt.Effort || receipt.Request.Provider != "" && receipt.Request.Provider != receipt.Pi.Provider {
+	if receipt.Request.Team != "" && receipt.Request.Team != receipt.DirectTeam.ID || receipt.Request.CatalogDigest != "" && receipt.Request.CatalogDigest != receipt.DirectTeam.CatalogDigest || receipt.Request.Model != "" && receipt.Request.Model != receipt.Model || receipt.Request.Effort != "" && receipt.Request.Effort != receipt.Effort {
 		return errors.New("Pi accepted request settings changed")
 	}
 	intent, err := receipt.piIntent()
 	if err != nil {
 		return err
 	}
-	return intent.ValidateShape()
+	mode := intent.ProviderSelection.Members[0].Settings.Subscription
+	if marker, present := request["daybreak"]; present && string(marker) != "true" {
+		return errors.New("invalid Pi Daybreak marker")
+	}
+	if receipt.Request.Daybreak && receipt.Request.Provider != "openai" {
+		return errors.New("Pi accepted subscription mode changed")
+	}
+	selected := intent.ProviderSelection.Policy.Default.Selection.Chain
+	switch {
+	case mode != "" || receipt.Request.Daybreak:
+		if mode != piRequestedSubscription(receipt.Request.Provider, receipt.Request.Daybreak) ||
+			len(selected) == 0 || selected[0].ProviderID != "openai" || receipt.Pi.Provider != "openai-codex" {
+			return errors.New("Pi accepted subscription selection changed")
+		}
+	case receipt.Request.Provider == "codex-lb" && receipt.Pi.Provider == "openai":
+		if len(selected) == 0 || selected[0].ProviderID != "codex-lb" {
+			return errors.New("Pi accepted provider changed")
+		}
+	case receipt.Request.Provider != "" && receipt.Request.Provider != receipt.Pi.Provider:
+		return errors.New("Pi accepted provider changed")
+	}
+	return nil
 }
 func (r creationReceipt) piIntent() (session.PiCreationIntent, error) {
 	if (r.Schema != 4 && r.Schema != 5) || r.Pi == nil || r.DirectTeam == nil || r.Request.Backend != "pi" || (r.Request.Kind != "new" && r.Request.Kind != "fork") || !r.Validated {

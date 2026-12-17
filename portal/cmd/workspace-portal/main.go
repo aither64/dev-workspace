@@ -2160,6 +2160,15 @@ func piProvidersCommand(args []string) error {
 	if configuration == nil {
 		return errors.New("Pi provider configuration is missing")
 	}
+	direct, err := piproviders.LoadInstalledDirect(*packageRoot)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil {
+		if err = portalweb.ValidatePiProviderConfiguration(direct); err != nil {
+			return err
+		}
+	}
 	fmt.Println("Pi provider configuration is valid")
 	return nil
 }

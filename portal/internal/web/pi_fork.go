@@ -157,6 +157,10 @@ func (s *Server) capturePiFork(ctx context.Context, request creationRequest, rec
 		return out, nil, err
 	}
 	defer release()
+
+	if current.intent.DirectSubscription() {
+		return out, nil, errors.New("Fork is unavailable for Pi sessions started with Codex subscription.")
+	}
 	if request.piForkSource != nil {
 		selected, e := current.Binding.Resolve(request.SelectedMember)
 		if e != nil || selected != *request.piForkSource {

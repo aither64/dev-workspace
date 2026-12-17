@@ -8,6 +8,7 @@ import (
 	"io"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -109,9 +110,11 @@ func validShape(value any, typ reflect.Type) bool {
 			return false
 		}
 		fields := map[string]reflect.Type{}
+		required := map[string]bool{}
 		for i := 0; i < typ.NumField(); i++ {
 			f := typ.Field(i)
-			key := strings.Split(f.Tag.Get("json"), ",")[0]
+			tag := strings.Split(f.Tag.Get("json"), ",")
+			key := tag[0]
 			if key == "-" {
 				continue
 			}
@@ -119,13 +122,16 @@ func validShape(value any, typ reflect.Type) bool {
 				key = f.Name
 			}
 			fields[key] = f.Type
+			required[key] = !slices.Contains(tag[1:], "omitempty")
 		}
-		if len(object) != len(fields) {
-			return false
+		for key, necessary := range required {
+			if _, present := object[key]; necessary && !present {
+				return false
+			}
 		}
 		for k, v := range object {
 			t, ok := fields[k]
-			if !ok || !validShape(v, t) {
+			if !ok || !validShape(v, t) || (!required[k] && v == "") {
 				return false
 			}
 		}

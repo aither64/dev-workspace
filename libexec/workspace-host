@@ -3625,8 +3625,13 @@ module DevWorkspaceHost
       daybreak_checked = false
       roots = entries.map { |entry| entry.fetch('root') }
       WorkspaceSessionBackends.require_empty_team_namespaces!(@state) if roots.empty?
-      team = WorkspaceSessionBackends.team_preflight!(run_pi_team_preflight(roots), root: @state, workspaces: roots)
+      preflight = roots.empty? ? run_pi_team_preflight(roots) : run_pi_team_preflight(roots, package)
+      team = WorkspaceSessionBackends.team_preflight!(preflight, root: @state, workspaces: roots)
       WorkspaceSessionBackends.require_preparation_contract!(package, required: team.fetch('piPreparations').map { |reference| reference.fetch('schema', 2) }.max) if team.fetch('piPreparations', []).any?
+      pi_initial_providers = team.fetch('piPreparations', []).filter_map { |reference| reference['provider'] }.uniq
+      if pi_initial_providers.any?
+        WorkspaceSessionBackends.require_pi_initial_provider_contract!(package, direct: pi_initial_providers.include?('openai'))
+      end
       WorkspaceSessionBackends.require_team_contract!(package, required: WorkspaceSessionBackends.required_roster_version(team, @state)) if team.fetch('required')
       if team.fetch('sessions').any? { |claim| WorkspaceSessionBackends::WORKFLOW_SOURCES.include?(claim.fetch('source').fetch('kind')) }
         WorkspaceSessionBackends.require_workflow_contract!(package)
@@ -3726,7 +3731,7 @@ module DevWorkspaceHost
             pi_present = true
             next
           end
-          present = WorkspaceSessionBackends.inspect_pi_state!(@state, workspace, slug, retained: retained.include?(slug), stopped_creations:) do |selected, journal|
+          present = WorkspaceSessionBackends.inspect_pi_state!(@state, workspace, slug, retained: retained.include?(slug), stopped_creations:, target_package: package) do |selected, journal|
             reference = runtimes.find { |value| value.fetch('session').fetch('slug') == slug && value.fetch('session').fetch('incarnation') == selected.fetch('session_incarnation') }
             proof = lifecycle.fetch(slug, []).find { |capture| capture['binding'] == selected && capture['terminal'] && capture.fetch('runtime').fetch('Generation') == reference&.fetch('generation') }
             unless !authorities[slug] && proof
@@ -4055,12 +4060,15 @@ module DevWorkspaceHost
       'unknown'
     end
 
-    def run_pi_team_preflight(roots)
+    def run_pi_team_preflight(roots, target = nil)
       raise Error, 'invalid registered workspace preflight set' if roots.length > 1024 || roots.uniq != roots
       helper = File.join(package_root, 'bin/workspace-portal')
       raise Error, 'workspace package has no Pi team preflight reader' unless File.executable?(helper)
       arguments = [helper, 'pi-team-preflight', '--state-root', @state]
       roots.each { |root| arguments.concat(['--workspace', root]) }
+      if target && roots.any?
+        arguments.concat(['--source-package', preselection_session_package, '--target-package', File.realpath(target)])
+      end
       input, output, diagnostic, child = Open3.popen3(*arguments, pgroup: true)
       input.close
       buffers = {output => +''.b, diagnostic => +''.b}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,7 +52,7 @@ func TestPiTeamPreflightRetainsNegativeOnlyPortalIdentitiesWithoutSourceWrites(t
 		t.Fatal("missing durable refusal", err)
 	}
 	before := piTeamFixtureSnapshot(t, s.root)
-	result, err := piTeamSessionPreflight(ctx, s.root, s.workspaces)
+	result, err := piTeamSessionPreflight(ctx, s.root, s.workspaces, nil)
 	if err != nil || !result.Required || len(result.Sessions) != 1 || result.Sessions[0].Source.Kind != "portal_delivery" {
 		t.Fatal(result, err)
 	}
@@ -964,10 +965,19 @@ func TestPiTeamPreflightArchivedPiThreadlessEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{"threadless", "null-scope", "null-pi", "duplicate-root", "trailing", "missing-drain", "null-other-envelope"} {
+	for _, kind := range []string{"threadless", "direct-missing-origin", "null-scope", "null-pi", "duplicate-root", "trailing", "missing-drain", "null-other-envelope"} {
 		t.Run(kind, func(t *testing.T) {
 			data := append([]byte{}, original...)
+			args := []string{"-test.run=^TestPiTeamPreflightProcess$", "--", "pi-team-preflight", "--state-root", s.root, "--workspace", scope.Workspace}
 			switch kind {
+			case "direct-missing-origin":
+				direct := capture
+				direct.Members = append([]piruntime.LifecycleMember{}, capture.Members...)
+				direct.Members[0].Slot.InitialSettings.Subscription = "standard"
+				wire := maps.Clone(journal)
+				wire["pi"] = direct
+				data, _ = json.Marshal(wire)
+				args = append(args, "--source-package", t.TempDir(), "--target-package", t.TempDir())
 			case "null-other-envelope":
 				data = []byte(strings.Replace(string(data), `"phase":"archived"`, `"phase":null`, 1))
 			case "null-scope":
@@ -987,7 +997,7 @@ func TestPiTeamPreflightArchivedPiThreadlessEnvelope(t *testing.T) {
 			if err := os.WriteFile(path, data, 0600); err != nil {
 				t.Fatal(err)
 			}
-			command := exec.Command(executable, "-test.run=^TestPiTeamPreflightProcess$", "--", "pi-team-preflight", "--state-root", s.root, "--workspace", scope.Workspace)
+			command := exec.Command(executable, args...)
 			command.Env = append(os.Environ(), "P2_TEAM_PREFLIGHT_PROCESS=1")
 			output, err := command.CombinedOutput()
 			if kind == "threadless" {
@@ -997,6 +1007,10 @@ func TestPiTeamPreflightArchivedPiThreadlessEnvelope(t *testing.T) {
 				var result piTeamPreflight
 				if json.Unmarshal(output, &result) != nil || len(result.Sessions) != 1 || result.Sessions[0].Source.Kind != "lifecycle" || result.Sessions[0].Session != scope {
 					t.Fatal("lost archived scope", string(output))
+				}
+			} else if kind == "direct-missing-origin" {
+				if err == nil || !strings.Contains(string(output), "retained Pi subscription runtime is incompatible") {
+					t.Fatalf("direct archive without original Start: %v: %s", err, output)
 				}
 			} else if err == nil {
 				t.Fatal("ambiguous archived Pi proof admitted", kind)

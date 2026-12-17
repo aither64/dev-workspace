@@ -341,7 +341,7 @@ func (s *supervisor) workflowRuntimeHistory() (runtimeRecords, error) {
 	if err := s.validateSuccessorStartup(s.verifiedInstanceDirectory); err != nil {
 		return runtimeRecords{}, err
 	}
-	m := Manager{config: Config{UserStateRoot: s.config.UserStateRoot, HostStateRoot: filepath.Dir(filepath.Dir(s.verifiedInstanceDirectory)), AuthDirectory: s.config.AuthDirectory, AccountBindings: s.config.AccountBindings}}
+	m := Manager{config: Config{UserStateRoot: s.config.UserStateRoot, HostStateRoot: filepath.Dir(filepath.Dir(s.verifiedInstanceDirectory)), AuthDirectory: s.config.AuthDirectory, AccountBindings: s.config.AccountBindings, DirectAccountBindings: s.config.AccountBindings}}
 	records, err := m.records(s.ref.Session)
 	if err != nil {
 		return runtimeRecords{}, err

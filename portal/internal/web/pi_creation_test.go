@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1443,6 +1444,156 @@ func TestPiCreationNativeUncertaintyNeverRedispatches(t *testing.T) {
 			}
 			if f.creates != 1 || f.sends != 1 {
 				t.Fatalf("redispatch %d/%d", f.creates, f.sends)
+			}
+		})
+	}
+}
+
+type piQualificationFixture struct {
+	*piCreationRuntimeFixture
+	deny        func(int, piruntime.ConversationState) (piruntime.ConversationState, error)
+	attempts    []piruntime.CreateRequest
+	beforeRetry func()
+}
+
+func (f *piQualificationFixture) Create(ctx context.Context, runtime piruntime.RuntimeRef, request piruntime.CreateRequest) (piruntime.ConversationState, error) {
+	f.attempts = append(f.attempts, request)
+	if request.RetryQualification != nil {
+		f.beforeRetry()
+	}
+	state := piruntime.ConversationState{Conversation: agentbackend.ConversationRef{Session: request.Session, Backend: agentbackend.Pi, Member: request.Member,
+		Incarnation: request.Incarnation, NativeID: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"}, Generation: runtime.Generation,
+		State: piruntime.SubscriptionInitRefusedState, HistoryRef: strings.Repeat("9", 64), Settings: request.Settings}
+	if len(f.attempts) > 2 {
+		return f.piCreationRuntimeFixture.Create(ctx, runtime, request)
+	}
+	return f.deny(len(f.attempts), state)
+}
+
+func TestPiCreationSubscriptionRefusalRetryResumesOriginal(t *testing.T) {
+	for _, mode := range []string{"restored", "lost reply", "crossed reply", "unknown retry"} {
+		t.Run(mode, func(t *testing.T) {
+			s, receipt, base := newPiCreationFixture(t)
+			preset := *receipt.DirectTeam
+			preset.LeadModel = "gpt-6.2-sol"
+			direct := directPiConfigFixture(t)
+			composition, err := newPiProviderComposition(direct, receipt.Workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := receipt.Pi.Selection.Policy.Public().Session
+			policy, err := composition.initialPolicyWithMode(context.Background(), ref, receipt.Pi.Conversations, preset, "daybreak")
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt.Pi.Selection, err = session.FreezePiCreationSelection(direct.Catalog, policy, receipt.Pi.Conversations)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt.Request.Provider, receipt.Request.Daybreak = "openai", true
+			receipt.DirectTeam, receipt.Request.directTeam = &preset, &preset
+			receipt.Model, receipt.Pi.Provider = preset.LeadModel, "openai-codex"
+			receipt.Pi.Selection.SubscriptionAccountProof = "ebad6f525d9f5cded591d57e2877634837a7d4314e6133362a25bdd347dab7bb"
+			if err = s.saveCreation(receipt); err != nil {
+				t.Fatal(err)
+			}
+			s.creations[receipt.Request.Slug] = receipt
+			s.installedTeams = piCreationTeamCatalogFixture(t, preset)
+			s.config.PiCreation.directProviders = composition
+			s.config.PiCreation.AuthDirectory = t.TempDir()
+			if err = os.Chmod(s.config.PiCreation.AuthDirectory, 0700); err != nil {
+				t.Fatal(err)
+			}
+			accountClaim := base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":"fixture-account_1"}}`))
+			auth, err := json.Marshal(map[string]any{"openai-codex": map[string]any{
+				"type": "oauth", "access": "e30." + accountClaim + ".AA", "refresh": "fixture", "expires": 1,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(s.config.PiCreation.AuthDirectory, "auth.json"), auth, 0600); err != nil {
+				t.Fatal(err)
+			}
+			startRequest := s.config.PiCreation.StartRequest
+			s.config.PiCreation.StartRequest = func(intent session.PiCreationIntent, revision uint64) (piruntime.StartRequest, error) {
+				start, err := startRequest(intent, revision)
+				start.DirectSubscription = intent.DirectSubscription()
+				start.SubscriptionAccountProof = intent.ProviderSelection.SubscriptionAccountProof
+				return start, err
+			}
+			journalPath := piJournalPath(receipt.Workspace, receipt.Request.Slug)
+			fixture := &piQualificationFixture{piCreationRuntimeFixture: base, deny: func(attempt int, state piruntime.ConversationState) (piruntime.ConversationState, error) {
+				if mode == "lost reply" || (mode == "unknown retry" && attempt == 2) {
+					return piruntime.ConversationState{}, context.DeadlineExceeded
+				}
+				if mode == "crossed reply" {
+					state.Generation = strings.Repeat("e", 64)
+				}
+				return state, piruntime.ErrSubscriptionInitRefused
+			}, beforeRetry: func() {
+				journal, err := readPiCreationJournal(journalPath)
+				if err != nil || journal.QualificationRefused != nil || !journal.NativeCreateStarted || journal.Native != nil {
+					t.Errorf("retry began before consuming durable refusal: %v", err)
+				}
+			}}
+			s.config.PiCreation.Runtime = fixture
+			s.operationWG.Add(1)
+			s.runCreation(receipt)
+			current := awaitCreation(t, s, receipt.Request.Slug)
+			known := mode == "restored" || mode == "unknown retry"
+			journal, err := readPiCreationJournal(journalPath)
+			if err != nil || !journal.NativeCreateStarted || journal.Native != nil || (journal.QualificationRefused != nil) != known ||
+				current.State != "failed" || base.sends != 0 || len(fixture.attempts) != 1 {
+				t.Fatalf("incorrect initial refusal: state=%s error=%q attempts=%d journal=%v", current.State, current.Error, len(fixture.attempts), err)
+			}
+			if mode == "restored" {
+				unattended := current
+				unattended.Attempt++
+				unattended.State = "running"
+				if err = s.saveCreation(unattended); err != nil {
+					t.Fatal(err)
+				}
+				s.creations[receipt.Request.Slug] = unattended
+				s.operationWG.Add(1)
+				s.runCreation(unattended)
+				current = awaitCreation(t, s, receipt.Request.Slug)
+				if current.State != "failed" || len(fixture.attempts) != 1 || base.sends != 0 {
+					t.Fatal("an unattended incremented attempt used the refusal")
+				}
+			}
+			retry := func() {
+				t.Helper()
+				response := postCreation(t, s, "/api/sessions/"+receipt.Request.Slug+"/creation/retry",
+					fmt.Sprintf(`{"receiptId":%q,"attempt":%d}`, receipt.ReceiptID, current.Attempt), "application/json")
+				if response.Code != http.StatusAccepted {
+					t.Fatal(response.Code, response.Body.String())
+				}
+				current = awaitCreation(t, s, receipt.Request.Slug)
+			}
+			retry()
+			if known {
+				if len(fixture.attempts) != 2 || fixture.attempts[1].RetryQualification == nil ||
+					fixture.attempts[1].RetryQualification.NativeID != journal.QualificationRefused.NativeID || base.sends != 0 {
+					t.Fatal("retry did not use the exact refusal")
+				}
+				original, retried := fixture.attempts[0], fixture.attempts[1]
+				retried.RetryQualification = nil
+				if !reflect.DeepEqual(original, retried) {
+					t.Fatal("retry changed the original native Create inputs")
+				}
+				retry()
+			}
+			if mode == "restored" {
+				if current.State != "ready" || current.ReceiptID != receipt.ReceiptID || current.Pi.InitialInputID != receipt.Pi.InitialInputID ||
+					base.creates != 1 || base.sends != 1 || len(fixture.attempts) != 3 || base.submission == nil || base.submission.Input.Message != receipt.Goal {
+					t.Fatalf("original creation did not complete exactly once: state=%s error=%q creates=%d sends=%d", current.State, current.Error, base.creates, base.sends)
+				}
+				retry()
+				if base.sends != 1 || len(fixture.attempts) != 3 {
+					t.Fatal("retry of ready session duplicated effects")
+				}
+			} else if want := map[string]int{"lost reply": 1, "crossed reply": 1, "unknown retry": 2}[mode]; len(fixture.attempts) != want || current.State != "failed" || base.sends != 0 {
+				t.Fatal("uncertain acceptance escaped the existing hold", len(fixture.attempts), current.State)
 			}
 		})
 	}

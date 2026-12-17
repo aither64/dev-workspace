@@ -515,6 +515,14 @@ class WorkspaceHostTest < Minitest::Test
       output = invoke.call
       assert_equal(%w[pi-team-preflight --state-root] + [host.instance_variable_get(:@state), '--workspace'] + roots, File.readlines(captured, chomp: true))
       assert_equal(false, WorkspaceSessionBackends.team_preflight!(output, root: host.instance_variable_get(:@state), workspaces: roots)['required'])
+      target = make_package(paths.fetch(:root), 'target-reader')
+      selected = make_package(paths.fetch(:root), 'selected-reader')
+      profile = host.instance_variable_get(:@profile)
+      FileUtils.mkdir_p(File.dirname(profile))
+      File.symlink(selected, profile)
+      DevWorkspaceHost::Host.instance_method(:run_pi_team_preflight).bind_call(host, roots, target)
+      assert_equal(%w[pi-team-preflight --state-root] + [host.instance_variable_get(:@state), '--workspace'] + roots +
+        ['--source-package', selected, '--target-package', target], File.readlines(captured, chomp: true))
       File.write(helper, "#!/bin/sh\nexit 1\n")
       assert_raises(DevWorkspaceHost::Error) { invoke.call }
       File.write(helper, "#!/bin/sh\nprintf 'bad output'\n")
@@ -2072,12 +2080,13 @@ class WorkspaceHostTest < Minitest::Test
           printf '%s\\n' "$0" "$@" > #{captured.shellescape}
         SH
       end
-      host.define_singleton_method(:run_pi_team_preflight) do |roots|
-        DevWorkspaceHost::Host.instance_method(:run_pi_team_preflight).bind_call(self, roots)
+      host.define_singleton_method(:run_pi_team_preflight) do |roots, target = nil|
+        DevWorkspaceHost::Host.instance_method(:run_pi_team_preflight).bind_call(self, roots, target)
       end
       arguments = ['switch', '--source', paths.fetch(:source), '--from-candidate']
       expected = [helper, 'pi-team-preflight', '--state-root', host.instance_variable_get(:@state),
-        '--workspace', host.send(:registry).entries.first.fetch('root')]
+        '--workspace', host.send(:registry).entries.first.fetch('root'),
+        '--source-package', selected, '--target-package', host.candidate]
       host.events.clear
       write_reader.call(false)
       assert_equal(1, host.run('workspace-host', arguments.dup))
@@ -2096,7 +2105,9 @@ class WorkspaceHostTest < Minitest::Test
       end
       write_reader.call(true)
       assert_equal(0, host.run('workspace-host', arguments.dup))
-      assert_equal(expected, File.readlines(captured, chomp: true))
+      expected_after_selection = expected.dup
+      expected_after_selection[expected.index('--source-package') + 1] = host.candidate
+      assert_equal(expected_after_selection, File.readlines(captured, chomp: true))
       assert_equal(File.realpath(host.candidate), File.realpath(host.instance_variable_get(:@profile)))
       assert_equal(2, host.send(:profile_generation))
       successor = host.events.find { |event| event.first == :pending_target }.fetch(1)

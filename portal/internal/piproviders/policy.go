@@ -7,6 +7,7 @@ import (
 	"reflect"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 )
 
 func sessionOK(s agentbackend.SessionRef) bool {
@@ -56,11 +57,19 @@ func validateSelection(c Catalog, v VersionedSelection) error {
 	if v.Revision == 0 || len(s.Chain) == 0 || len(s.Chain) > 8 || s.Budget.MaxExtraAttempts > 7 || s.Budget.MaxHops > 7 || s.Budget.MaxHops > s.Budget.MaxExtraAttempts || len(s.FallbackOn) > 13 {
 		return ErrInvalidPolicy
 	}
+	if s.Subscription != "" && (len(s.Chain) != 1 || s.Budget != (Budget{}) || len(s.FallbackOn) != 0) {
+		return ErrInvalidPolicy
+	}
 	seen := map[[3]string]bool{}
 	for _, t := range s.Chain {
 		p, a, err := findTarget(c, t)
 		if err != nil {
 			return err
+		}
+		if s.Subscription != "" && (!piruntime.ValidSubscription(p.NativeID, s.Subscription) ||
+			p.ID != "openai" || p.RuntimeConfigRef != "builtin" ||
+			a.AuthKind != "oauth" || a.CredentialRef != piruntime.CanonicalCredentialRef || a.CredentialKey != p.NativeID) {
+			return ErrInvalidPolicy
 		}
 		key := [3]string{p.NativeID, a.CredentialRef + ":" + a.CredentialKey, t.ModelID}
 		if seen[key] {

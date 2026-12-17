@@ -1138,7 +1138,9 @@ func (s *Server) retryCreationReceipt(ctx context.Context, slug, receiptID strin
 	}
 	delete(s.creationStopped, slug)
 	s.creations[slug] = current
-	s.launchCreationLocked(current)
+	retry := current
+	retry.explicitRetry = true
+	s.launchCreationLocked(retry)
 	return current, http.StatusAccepted, nil
 }
 
@@ -1370,6 +1372,7 @@ func (s *Server) creationProgressObserver(receipt creationReceipt) creationprogr
 func (s *Server) runCreation(receipt creationReceipt) {
 	defer s.operationWG.Done()
 	err := s.initializeCreation(&receipt)
+	receipt.explicitRetry = false
 	if err == nil {
 		receipt.State = "ready"
 		receipt.Phase = "Session is ready."

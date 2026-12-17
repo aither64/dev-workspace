@@ -1697,6 +1697,11 @@ func (a *piAdmittedConversation) Send(ctx context.Context, id backend.Identity, 
 		if err != nil || grant.current.Handle != a.handle {
 			return agentbackend.ErrStaleExecution
 		}
+		if !input.Retry {
+			if err := a.server.requirePiIntentSubscriptionAccount(grant.current.intent); err != nil {
+				return err
+			}
+		}
 		ops, err := a.server.config.PiCreation.Runtime.Bind(ctx, a.handle)
 		if err != nil || ops.Send == nil {
 			return errors.Join(piruntime.ErrUnavailable, err)
