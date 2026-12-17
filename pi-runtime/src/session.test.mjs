@@ -14,6 +14,7 @@ import { createSession, WorkerSession } from './session.mjs';
 import {trustedSessionBinding} from './protocol.mjs';
 import {toolPolicyDigest} from './tool-policy.mjs';
 import { WorkerActivity } from './activity.mjs';
+import { SubscriptionCapabilityDenied } from './subscription.mjs';
 import { setImmediate as immediate } from 'node:timers/promises';
 
 test('worker activity observes public settled lifecycle, steer, persistence and reload gaps', {timeout: 10000}, async () => {
@@ -558,6 +559,7 @@ test('installed builtin Responses uses immutable endpoint and private model cach
       historyDir:join(root,'history'),authDirectory:join(root,'auth'),accountBindings:[{provider:'openai',account_ref:'fixture-account'}],
       settings:{Provider:'openai',AccountRef:'fixture-account',Model:'gpt-4o-mini',Thinking:'off',PolicyRevision:'component-default',Revision:1}};
     worker=await createSession(sdk,{...config,modelsPath});
+    assert.equal(Object.hasOwn(worker.identity(), 'subscription'), false);
     // Must fail here on old production source, before any send/default route.
     assert.equal(worker.session.model.baseUrl,`http://127.0.0.1:${port}/primary/v1`);
     assert.equal(existsSync(join(root,'agent/models.json')),false);
@@ -651,4 +653,219 @@ test('installed builtin Responses uses immutable endpoint and private model cach
     rmSync(root,{recursive:true});
   }
   assert.equal(diagnostic,'');
+});
+
+test('direct subscription uses the same canonical bearer for role qualification and the real SDK request', {timeout: 10000}, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-direct-subscription-'));
+  for (const dir of ['repo', 'agent', 'auth', 'history']) mkdirSync(join(root, dir));
+  const modelsPath = join(root, 'pi-direct-models.json');
+  const provider = 'openai-codex', baseUrl = 'https://chatgpt.com/backend-api';
+  const lead = {Model: 'gpt-6.2-sol', Thinking: 'high'}, peer = {Model: 'gpt-6.3-astra', Thinking: 'xhigh'};
+  const accountProof = createHash('sha256').update('dev-workspace/pi-subscription-account/v1\0fixture-account').digest('hex');
+  const physical = [lead, peer].map(({Model}) => ({
+    id: Model, name: Model, contextWindow: Model === lead.Model ? 500000 : 272000, reasoning: true,
+    input: ['text', 'image'], samplingParams: {parallel_tool_calls: false},
+    thinkingLevelMap: {off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max'},
+  }));
+  const config = {nativeId: randomUUID(), emptyProven: true, cwd: join(root, 'repo'), agentDir: join(root, 'agent'),
+    historyDir: join(root, 'history'), authDirectory: join(root, 'auth'), modelsPath,
+    accountBindings: [{provider, account_ref: 'fixture'}], subscriptionRequirements: [lead, peer], subscriptionAccountProof: accountProof,
+    settings: {Provider: provider, AccountRef: 'fixture', ...lead, Subscription: 'daybreak', PolicyRevision: 'fixture', Revision: 1}};
+  const bearerFor = (number, account = 'fixture-account') => {
+    const claim = Buffer.from(JSON.stringify({'https://api.openai.com/auth': {chatgpt_account_id: account}})).toString('base64url');
+    return `fixture${number}.${claim}.signature`;
+  };
+  const bearers = [1, 2, 3].map(number => bearerFor(number));
+  const {renameSync} = await import('node:fs');
+  const writeAuth = (access) => {
+    const path = join(root, 'auth/auth.json');
+    writeFileSync(path + '.new', JSON.stringify({[provider]: {type: 'oauth', access, refresh: 'fixture', expires: Date.now() + 3600000}}), {mode: 0o600});
+    renameSync(path + '.new', path);
+  };
+  const writeModels = (url) => writeFileSync(modelsPath, JSON.stringify({providers: {[provider]: {api: 'openai-codex-responses', baseUrl: url, models: physical}}}));
+  const calls = [], originalFetch = globalThis.fetch, originalWebSocket = globalThis.WebSocket;
+  let badPeer = true, missingDaybreak = false, rotateDuringCatalog = false, overload = false, webSockets = 0;
+  let catalogFailure;
+  let blockedCatalog;
+  globalThis.WebSocket = class { constructor() { webSockets++; throw new Error('fixture WebSocket forbidden'); } };
+  const {zstdDecompressSync} = await import('node:zlib');
+  globalThis.fetch = async (url, request) => {
+    const headers = new Headers(request.headers);
+    const bearer = headers.get('authorization');
+    assert(bearers.some(token => bearer === `Bearer ${token}`));
+    assert.equal(headers.get('chatgpt-account-id'), 'fixture-account');
+    if (url === `${baseUrl}/codex/models?client_version=0.159.2`) {
+      calls.push({type: 'catalog', bearer});
+      assert.equal(request.redirect, 'error');
+      if (blockedCatalog) {
+        blockedCatalog.resolve();
+        await new Promise(resolve => request.signal.addEventListener('abort', resolve, {once: true}));
+        request.signal.throwIfAborted();
+      }
+      if (rotateDuringCatalog) writeAuth(bearers[2]);
+      if (catalogFailure) return catalogFailure();
+      const models = [lead, ...(badPeer ? [] : [peer])].map(pair => ({slug: pair.Model, visibility: 'list',
+        supported_reasoning_levels: [{effort: pair.Thinking}],
+        ...(!missingDaybreak ? {available_access_programs: {cyber: ['daybreak_red']}} : {})}));
+      return Response.json({models});
+    }
+    assert.equal(url, `${baseUrl}/codex/responses`);
+    assert.equal(request.redirect, 'error');
+    const bytes = typeof request.body === 'string' ? request.body : zstdDecompressSync(request.body).toString('utf8');
+    const body = JSON.parse(bytes);
+    calls.push({type: 'responses', bearer, body});
+    if (overload) return new Response('synthetic overload', {status: 503});
+    const id = `response-${calls.length}`;
+    const item = {type: 'message', role: 'assistant', id: `reply-${id}`, status: 'completed',
+      content: [{type: 'output_text', text: 'fixture reply', annotations: []}]};
+    const events = [{type: 'response.created', response: {id, status: 'in_progress', output: []}},
+      {type: 'response.output_item.done', output_index: 0, item},
+      {type: 'response.completed', response: {id, status: 'completed', output: [item],
+        usage: {input_tokens: 1, output_tokens: 1, total_tokens: 2}}}];
+    return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {headers: {'content-type': 'text/event-stream'}});
+  };
+  let worker;
+  const dispatch = async (input) => {
+    const accepted = await worker.send(input, randomUUID());
+    assert.equal(accepted.outcome, 'Accepted');
+    const original = sdk.SessionManager.open(worker.identity().historyFile).getEntry(accepted.witness.entryId);
+    assert.deepEqual(original.message.content, [{type: 'text', text: input}]);
+    await worker.run;
+    return worker.session.messages.filter(message => message.role === 'assistant').at(-1);
+  };
+  try {
+    writeAuth(bearers[0]);
+    writeModels('https://invalid.example');
+    await assert.rejects(createSession(sdk, config), /installed native model configuration unavailable/);
+    assert.equal(calls.length, 0);
+    writeModels(baseUrl);
+    const unresolved = error => !(error instanceof SubscriptionCapabilityDenied) && /Pi subscription capability unavailable/.test(error.message);
+    for (const proof of [undefined, accountProof.toUpperCase(), `${accountProof.slice(1)}\n`, '0'.repeat(64)]) {
+      await assert.rejects(createSession(sdk, {...config, subscriptionAccountProof: proof}), unresolved);
+    }
+    for (const claim of [
+      '{"https://api.openai.com/auth":{"chatgpt_account_id":"fixture-account","chatgpt_account_id":"fixture-account"}}',
+      '{"https://api.openai.com/auth":{},"https://api.openai.com/auth":{"chatgpt_account_id":"fixture-account"}}',
+      JSON.stringify({'https://api.openai.com/auth': {chatgpt_account_id: 'fixture-account\n'}}),
+      JSON.stringify({'https://api.openai.com/auth': {chatgpt_account_id: 'Fixture-account'}}),
+    ]) {
+      writeAuth(`fixture.${Buffer.from(claim).toString('base64url')}.signature`);
+      await assert.rejects(createSession(sdk, config), unresolved);
+    }
+    writeAuth(bearers[0]);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(readdirSync(config.historyDir), []);
+    await assert.rejects(createSession(sdk, config), SubscriptionCapabilityDenied);
+    assert.deepEqual(calls.map(call => call.type), ['catalog']);
+    assert.deepEqual(readdirSync(config.historyDir), []);
+    for (const failure of [
+      () => new Response('', {status: 503}),
+      () => Response.json({models: [null]}),
+      // The denied peer does not make the malformed lead result a known refusal.
+      () => Response.json({models: [{slug: lead.Model, visibility: 'list', supported_reasoning_levels: null}]}),
+    ]) {
+      catalogFailure = failure;
+      await assert.rejects(createSession(sdk, config), unresolved);
+    }
+    catalogFailure = undefined;
+    badPeer = false;
+    worker = await createSession(sdk, config);
+    badPeer = true;
+    const beforeBadFirst = calls.length;
+    assert.match((await dispatch('peer capability lost before first dispatch')).errorMessage, /Pi subscription capability unavailable/);
+    assert.deepEqual(calls.slice(beforeBadFirst).map(call => call.type), ['catalog']);
+    assert.equal(worker.identity().held, true);
+    worker.session.dispose(); worker = undefined;
+    badPeer = false;
+    worker = await createSession(sdk, {...config, nativeId: randomUUID()});
+    assert.equal(worker.identity().subscription, 'daybreak');
+    assert.equal(worker.identity().subscriptionAccountProof, accountProof);
+    assert.equal(Object.hasOwn(worker.settings, 'subscriptionAccountProof'), false);
+    assert.equal(Object.hasOwn(worker.snapshot(), 'subscriptionAccountProof'), false);
+    assert.equal(worker.storageSettings.getCacheWarmingMode(), 'off');
+    const originalSettings = {...worker.settings};
+    const incompatibleMode = {...originalSettings, Revision: 2, Subscription: 'standard'};
+    assert.equal((await worker.configure(incompatibleMode)).Outcome, 'rejected');
+    const incompatibleEffort = {...originalSettings, Revision: 2, Thinking: 'off'};
+    assert.equal((await worker.configure(incompatibleEffort)).Outcome, 'rejected');
+    assert.equal((await dispatch('first')).stopReason, 'stop');
+    assert.equal(calls.at(-1).type, 'responses');
+    assert.equal(calls.at(-1).bearer, calls.at(-2).bearer);
+    assert.deepEqual(calls.at(-1).body.access_programs, {cyber: 'daybreak_red'});
+    assert.equal(calls.at(-1).body.reasoning.effort, 'high');
+    assert.equal(calls.at(-1).body.parallel_tool_calls, false);
+    assert.equal(calls.at(-1).body.model, lead.Model);
+    badPeer = true;
+    writeAuth(bearers[1]);
+    assert.equal((await dispatch('rotated')).stopReason, 'stop');
+    assert.equal(calls.at(-1).bearer, `Bearer ${bearers[1]}`);
+    assert.equal(calls.at(-1).bearer, calls.at(-2).bearer);
+    overload = true;
+    const beforeOverload = calls.length;
+    assert.equal((await dispatch('overload')).stopReason, 'error');
+    assert.deepEqual(calls.slice(beforeOverload).map(call => call.type), ['catalog', 'responses']);
+    const beforeCancellation = calls.length;
+    blockedCatalog = Promise.withResolvers();
+    const cancelled = await worker.send('cancelled during qualification', randomUUID());
+    assert.equal(cancelled.outcome, 'Accepted');
+    await blockedCatalog.promise;
+    await worker.abort(); await worker.run;
+    blockedCatalog = undefined;
+    assert.deepEqual(calls.slice(beforeCancellation).map(call => call.type), ['catalog']);
+    assert.equal(worker.identity().held, false);
+    rotateDuringCatalog = true;
+    assert.match((await dispatch('changed during qualification')).errorMessage, /Pi subscription capability unavailable/);
+    assert.equal(calls.at(-1).type, 'catalog');
+    assert.equal(worker.identity().held, true);
+    assert.deepEqual(await worker.send('held', randomUUID()), {outcome: 'Unknown'});
+    rotateDuringCatalog = false;
+    worker.session.dispose(); worker = undefined;
+
+    missingDaybreak = true;
+    const lazy = {...config, nativeId: randomUUID(), subscriptionRequirements: undefined,
+      settings: {...config.settings, ...peer}};
+    const count = calls.length;
+    writeAuth(bearerFor(4, 'different-fixture-account'));
+    await assert.rejects(createSession(sdk, lazy), unresolved);
+    assert.equal(calls.length, count);
+    writeAuth(bearers[1]);
+    await assert.rejects(createSession(sdk, lazy), SubscriptionCapabilityDenied);
+    assert.deepEqual(calls.slice(count).map(call => call.type), ['catalog']);
+    badPeer = false; overload = false;
+    const beforeMissingProgram = calls.length;
+    await assert.rejects(createSession(sdk, lazy), SubscriptionCapabilityDenied);
+    assert.deepEqual(calls.slice(beforeMissingProgram).map(call => call.type), ['catalog']);
+    worker = await createSession(sdk, {...lazy, settings: {...lazy.settings, Subscription: 'standard'}});
+    assert.equal(worker.identity().subscription, 'standard');
+    assert.equal((await dispatch('ordinary subscription')).stopReason, 'stop');
+    assert.equal(calls.at(-1).body.model, peer.Model);
+    assert.equal(calls.at(-1).body.reasoning.effort, 'xhigh');
+    assert.equal(Object.hasOwn(calls.at(-1).body, 'access_programs'), false);
+    assert.equal(Object.hasOwn(calls.at(-1).body, 'max_output_tokens'), false);
+    assert.equal(worker.session.model.maxTokens, 16384, 'pinned SDK default only');
+    const historyFile = worker.identity().historyFile;
+    const originalHistory = readFileSync(historyFile);
+    const beforeResume = calls.length;
+    await worker.dispose(); worker = undefined;
+    writeAuth(bearerFor(4, 'different-fixture-account'));
+    await assert.rejects(createSession(sdk, {...lazy, historyFile}), unresolved);
+    assert.deepEqual(readFileSync(historyFile), originalHistory);
+    assert.equal(calls.length, beforeResume);
+    writeAuth(bearers[2]);
+    worker = await createSession(sdk, {...lazy, historyFile, settings: {...lazy.settings, Subscription: 'standard'}});
+    assert.equal(worker.identity().subscription, 'standard');
+    assert.equal(worker.identity().subscriptionAccountProof, accountProof);
+    assert.deepEqual(readFileSync(historyFile), originalHistory);
+    assert.deepEqual(calls.slice(beforeResume).map(call => call.type), ['catalog']);
+    writeAuth(bearerFor(4, 'different-fixture-account'));
+    const beforeReplacement = calls.length;
+    assert.match((await dispatch('changed account')).errorMessage, /Pi subscription capability unavailable/);
+    assert.equal(calls.length, beforeReplacement);
+    assert.equal(worker.identity().held, true);
+    assert.equal(webSockets, 0);
+  } finally {
+    if (worker) { await worker.abort(); await worker.run; worker.session.dispose(); }
+    globalThis.fetch = originalFetch; globalThis.WebSocket = originalWebSocket;
+    rmSync(root, {recursive: true});
+  }
 });

@@ -8,6 +8,7 @@ import { inspectHistoricalOrigin } from './lineage.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { loadSDK } from './package.mjs';
 import { createSession } from './session.mjs';
+import { SubscriptionCapabilityDenied } from './subscription.mjs';
 
 const canonicalIdentity = value => Array.isArray(value) ? value.map(canonicalIdentity) :
   value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonicalIdentity(value[key])])) : value;
@@ -20,6 +21,7 @@ export function modelRuntimeKey(config) {
 }
 
 const limit = 1024 * 1024;
+const subscriptionInitRefused = Symbol();
 
 // Validate supervisor pipe ownership before SDK construction or option injection.
 // The result belongs only to this slot, never the shared model runtime or env.
@@ -97,7 +99,18 @@ export async function runWorker(options = {}) {
           ...(extra.sessionOptions?.tools ? { tools: [...extra.sessionOptions.tools, ...names] } : {}) };
       }
       extra.acquireModelRuntime = acquireRuntime(slot, config);
-      worker = await createSession(sdk, config, extra, binding); slot.worker = worker; slot.bridge = bridge; slot.callbackSubject = callbackSubject;
+      try {
+        worker = await createSession(sdk, config, extra, binding);
+      } catch (error) {
+        if (!(error instanceof SubscriptionCapabilityDenied)) throw error;
+        // This refusal occurs before native session creation. Keep the slot
+        // reserved until its runtime reference has been successfully released.
+        bridge?.cancelAll();
+        await releaseRuntime(slot);
+        slots.delete(key);
+        return subscriptionInitRefused;
+      }
+      slot.worker = worker; slot.bridge = bridge; slot.callbackSubject = callbackSubject;
       if (bridge) { bridge.manager = worker.manager; worker.hostBridge = bridge; }
       worker.listeners.add((event) => {
         emit({ schema: 1, event: 'invalidate', identity,
@@ -150,8 +163,8 @@ export async function runWorker(options = {}) {
           continue;
         }
         const operation = handle(request).then((body) => {
-          emit({ schema: 1, id: request.id, identity: request.identity, body });
-
+          emit({ schema: 1, id: request.id, identity: request.identity,
+            ...(body === subscriptionInitRefused ? { error: 'subscription_init_refused' } : { body }) });
         }).catch((error) => { options.onError?.(error); emit({ schema: 1, id: request.id, identity: request.identity, error: 'worker operation unresolved' }); })
           .finally(() => pending.delete(operation));
         pending.add(operation);

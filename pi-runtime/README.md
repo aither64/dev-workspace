@@ -33,6 +33,14 @@ Configure applies to one member and can run while siblings are generating
 responses. Existing unresolved-input, callback, settings and descendant checks
 still apply.
 
+Direct subscription initialization and dispatch require the account proof from
+the accepted session. The worker verifies it against the current canonical
+OAuth credential. Token refresh for the same account preserves the proof. A
+different login holds direct work. A confirmed catalog denial during
+initialization returns `subscription_init_refused` after the failed slot
+releases its shared runtime reference. The supervisor still owns recovery
+and verifies the original conversation and input state before any retry.
+
 ## Historical P0 decision
 
 The probes in [test/pi_runtime/](../test/pi_runtime/) record the finite P0 choice
