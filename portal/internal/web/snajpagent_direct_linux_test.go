@@ -2103,6 +2103,103 @@ func TestSnajpagentProtectedDirectHTTPReceipts(t *testing.T) {
 	}
 }
 
+func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
+	for _, mode := range []string{"slow custody", "contended destination", "canceled custody"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			f.reopenPaired(t, GatewayTurnsWrite)
+			scope := f.directLanding(t)
+			frontier := f.newestFrontier(t, scope)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			wire := f.directFixture(directHTTPText)
+			ref := wire.claim.Recipient
+			if mode == "contended destination" {
+				targets, err := teamruntime.NewStore(f.config.UserStateRoot, ref.Session.Workspace)
+				if err != nil {
+					t.Fatal(err)
+				}
+				unlock, err := targets.LockConversation(ctx, ref.Session.Slug, ref.Session.Incarnation+"/"+ref.Incarnation)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unlock()
+			}
+
+			services := f.server.snajpagentHistory.services.protected
+			checkPair := services.checkPair
+			checked := false
+			services.checkPair = func(checkCtx context.Context) error {
+				if err := checkPair(checkCtx); err != nil || checked {
+					return err
+				}
+				checked = true
+				lock, err := session.LockRuntimeExclusive(f.config.AuthorityDir, ref.Session.Slug)
+				if err == nil {
+					_ = lock.Close()
+					t.Error("custody check ran outside runtime SH")
+				} else if !errors.Is(err, unix.EWOULDBLOCK) {
+					t.Errorf("could not check runtime lock custody: %v", err)
+				}
+				switch mode {
+				case "slow custody":
+					// Outlast the transition/runtime lock wait while the request is live.
+					timer := time.NewTimer(250 * time.Millisecond)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+					case <-checkCtx.Done():
+					}
+				case "canceled custody":
+					cancel()
+				}
+				return checkCtx.Err()
+			}
+			f.peer = func(w *initialInputWirePeer) error {
+				proved, err := wire.acceptWebSubmit(w)
+				if err != nil {
+					return err
+				}
+				if err := w.reply(proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			reply := f.post(t, scope, frontier, directHTTPBody(false), func(r *http.Request) {
+				*r = *r.WithContext(ctx)
+			}, nil)
+			if f.done != nil {
+				awaitInitialInputPeer(t, f.done)
+			}
+			if !checked {
+				t.Fatal("Send never reached the custody check")
+			}
+			if mode == "slow custody" {
+				if reply.Code != http.StatusAccepted || reply.flushes != 1 ||
+					!strings.Contains(reply.Body.String(), directHTTPBrowserID) || f.pins.Load() != 1 || f.connects.Load() != 1 {
+					t.Fatalf("Send after slow custody = %d, flushes %d, pins %d, connections %d",
+						reply.Code, reply.flushes, f.pins.Load(), f.connects.Load())
+				}
+				return
+			}
+			if mode == "contended destination" && (reply.Code != http.StatusNotFound || ctx.Err() != nil) ||
+				mode == "canceled custody" && (reply.flushes != 0 || reply.Body.Len() != 0) ||
+				f.pins.Load() != 0 || f.connects.Load() != 0 {
+				t.Fatalf("refused Send = %d, flushes %d, pins %d, connections %d, context %v",
+					reply.Code, reply.flushes, f.pins.Load(), f.connects.Load(), ctx.Err())
+			}
+			key := wire.key()
+			key.ExternalID = directHTTPBrowserID
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				if _, err := store.Load(t.Context(), key); !errors.Is(err, inputdelivery.ErrNotFound) {
+					return fmt.Errorf("refused Send left a claim: %v", err)
+				}
+				return nil
+			})
+		})
+	}
+}
+
 func TestSnajpagentProtectedDirectHTTPRefusesBeforeEffect(t *testing.T) {
 	f := newProtectedDirectHTTPFixture(t, false)
 	scope := f.directLanding(t)
