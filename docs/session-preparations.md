@@ -180,8 +180,7 @@ workspace is available. The error alone does not confirm a reservation.
 
 New session puts the initial request first, with team selection available below
 it. Options contains the custom short name and advanced lead settings. The name
-is optional for Pi and Codex; leaving it empty requests an automatic dated name
-from the prompt text.
+is optional. Leave it blank to generate a dated session name from your request.
 Custom names retain their case, underscores, syntax and 48-character limit.
 Codex and Pi requests may contain files without text; these offer manual name selection.
 The CLI preview requires a custom name; CLI, fork and plan session naming are
@@ -192,12 +191,13 @@ supports attachments with snajpagent, you can start with a message, files, or
 both. Otherwise, remove any attachments before switching and enter a text
 request.
 
-Select snajpagent under Backend. Under Options, enter a custom short name and
-check the gateway model and reasoning effort. The session starts with the lead
-alone. If your workspace allows you to add team members, you can do so once the
-session is ready.
+Select snajpagent under Backend and choose a starting team. Leave the name
+blank to generate a dated name from your request. To choose a name yourself,
+open Options and enter a custom short name. If you attach files without a
+request, enter a custom short name. If automatic naming fails, try again or
+enter a name yourself.
 
-The tab keeps a schema-8 draft with the selected gateway. If that gateway
+The tab keeps a draft with the selected gateway and starting team. If that gateway
 becomes unavailable before submission, copy the text to start a separate
 request or reload the tab when the gateway is available again. To recover a
 submitted request, keep the original tab and use Recover saved request.

@@ -563,6 +563,83 @@ module.exports = async () => {
     row.hidden = true; assert.deepEqual(automaticGoalsCreationFields(form), {});
     assert.deepEqual(automaticGoalsCreationFields({elements: {}}), {});
   });
+  const newManagedDraft = ({saved, fullTeam = false, fetch, goal = fields.goal}) => {
+    const draft = helpers.createRequestDraft({storage: saved, fields: {...fields, goal}, randomUUID: () => id, fetch});
+    draft.selectBackend("snajpagent", {provider: "codex-lb", model: "fixture-model", effort: "low",
+      ...(fullTeam ? {team: "delegated_4", catalogDigest: fields.catalogDigest} : {})});
+    return draft;
+  };
+  await test("managed Solo and Full name once, then recover the exact named body after a lost reply", async () => {
+    for (const fullTeam of [false, true]) {
+      const saved = storage(), calls = [];
+      const fetch = async (url, options) => {
+        calls.push([url, options.body]);
+        if (url === "/api/session-name") return response({requestId: id, name: "Generated_Name"});
+        const frozen = JSON.parse(saved.getItem(helpers.draftKey));
+        assert.equal(frozen.body, options.body);
+        assert.equal(frozen.name, "Generated_Name");
+        if (calls.length === 2) throw Error("lost named reply");
+        return response({...status, backend: "snajpagent"}, 202);
+      };
+      const request = newManagedDraft({saved, fullTeam, fetch});
+      request.bindScope(scope);
+      await assert.rejects(request.submit([attachment], fullTeam, true), /lost named reply/);
+      const suggestion = new URLSearchParams(calls[0][1]);
+      assert.deepEqual(suggestion.getAll("name"), [""]);
+      assert.deepEqual(suggestion.getAll("attachmentIds"), [attachment]);
+      assert.equal(suggestion.get("uploadScope"), scope.id);
+      assert.equal(suggestion.get("clientRequestId"), id);
+      assert.equal(suggestion.get("goal"), fields.goal);
+      assert.equal(suggestion.get("team"), fullTeam ? "delegated_4" : null);
+      suggestion.set("name", "Generated_Name");
+      assert.equal(calls[1][1], suggestion.toString());
+      const restored = helpers.createRequestDraft({storage: saved, fields,
+        randomUUID: () => assert.fail("changed identity"), fetch});
+      assert.equal(restored.draft.schema, fullTeam ? 9 : 8);
+      await restored.submit();
+      assert.deepEqual(calls.map(([url]) => url), ["/api/session-name", "/sessions", "/sessions"]);
+      assert.equal(calls[1][1], calls[2][1]);
+    }
+  });
+  await test("unconfirmed suggestions keep managed New editable and send no creation", async () => {
+    for (const reply of [response({requestId: otherID, name: "plausible"}), response({requestId: id, name: "../invalid"}),
+      response({requestId: id, name: "plausible"}, 202), response({}, 503)]) {
+      const saved = storage();
+      const request = newManagedDraft({saved, fetch: async url => { assert.equal(url, "/api/session-name"); return reply; }});
+      const before = saved.getItem(helpers.draftKey);
+      await assert.rejects(request.submit([], false), /Unable to name/);
+      assert.equal(saved.getItem(helpers.draftKey), before);
+      assert.equal(request.draft.body, null);
+    }
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const changed = newManagedDraft({saved: storage(), fetch: async url => { assert.equal(url, "/api/session-name"); return pending; }});
+    const attempt = changed.submit([], false);
+    assert.equal(changed.submit([], false), attempt);
+    changed.update({goal: "Changed request"});
+    release(response({requestId: id, name: "stale"}));
+    await assert.rejects(attempt, /Unable to name/);
+    assert.equal(changed.draft.goal, "Changed request");
+    assert.equal(changed.draft.body, null);
+  });
+  await test("managed names require verified storage and files-only drafts require an explicit name", async () => {
+    const saved = storage(), write = saved.setItem, calls = [];
+    const request = newManagedDraft({saved, fetch: async url => {
+      calls.push(url);
+      return response({requestId: id, name: "valid-name"});
+    }});
+    saved.setItem = (key, value) => {
+      if (JSON.parse(value).body !== null) throw Error("blocked freeze");
+      write(key, value);
+    };
+    await assert.rejects(request.submit([], false), /verify browser storage/);
+    assert.deepEqual(calls, ["/api/session-name"]);
+    assert.equal(request.draft.body, null);
+    const files = newManagedDraft({saved: storage(), goal: "", fetch: async () => assert.fail("files-only request sent")});
+    files.bindScope(scope);
+    await assert.rejects(files.submit([attachment], false, true), /custom short name/);
+    assert.equal(files.draft.body, null);
+  });
   await test("managed goal opt-in is frozen only when explicitly selected", async () => {
     const saved = storage();
     const draft = helpers.createRequestDraft({storage: saved, fields: {...fields, name: "managed-goals", automaticGoals: true},

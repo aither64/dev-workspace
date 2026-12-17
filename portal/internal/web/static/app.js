@@ -5648,17 +5648,10 @@
     if (preview) preview.hidden = !supportsCreationPreview(form);
     const guidance = document.querySelector("[data-codex-creation-guidance]");
     if (guidance) guidance.hidden = textOnly;
-    const textHelp = form.querySelector("[data-text-creation-help]");
-    if (textHelp) textHelp.hidden = !creationUploadsHeld(form);
-    const namingHelp = form.querySelector("[data-codex-naming-help]");
-    if (namingHelp && form.querySelector("[data-creation-backend] option[data-text-only]")) namingHelp.hidden = textOnly;
     const controls = document.getElementById("creation-upload-controls");
     if (controls) controls.hidden = creationUploadsHeld(form);
     if (creationUploadsHeld(form)) form.elements.goal.required = true;
     for (const selector of ["[data-pi-creation-help]", "[data-pi-provider]"]) { const node = form.querySelector(selector); if (node) node.hidden = !pi; }
-    form.elements.name.required = textOnly;
-    const optionalName = form.querySelector("[data-creation-name-optional]");
-    if (optionalName) optionalName.hidden = textOnly;
     const team = form.elements.team;
     if (team) {
       const visible = creationTeamVisible(form);
@@ -6099,6 +6092,14 @@
           showFailure(error);
         }
       });
+      const nameInput = form.elements.name;
+      const revealCustomName = () => {
+        nameInput.closest("details").open = true;
+        nameInput.focus();
+      };
+      nameInput.addEventListener("invalid", () => {
+        if (textOnlyCreation(form)) revealCustomName();
+      });
       form.addEventListener("reset", event => {
         if (sessionPreparation.draftBackend(savedRequest.draft) || savedRequest.draft.body !== null) {event.preventDefault(); return;}
         queueMicrotask(() => {
@@ -6114,18 +6115,33 @@
         const upload = creationUploadsHeld(form) ? {uploadReady: !uploadBlock()} :
           creationUploads ? {uploadReady: creationUploads.ready()} : {};
         if (!updateManagedFormSubmitEligibility(form, upload)) return;
+        const managed = textOnlyCreation(form), draft = savedRequest.draft;
+        const attachments = creationUploadsHeld(form) ? [] : creationUploads?.ids() || [];
+        const naming = managed && !draft.name;
+        if (naming && attachments.length && !draft.goal.trim()) {
+          revealCustomName();
+          showFailure(new Error("Enter a custom short name in Options when starting with files only."));
+          return;
+        }
         recovering = true; recoverButton.disabled = true;
         updateManagedFormSubmitEligibility(form, {inFlight: true});
         const creationProgress = timedProgress(progress, "Preparing session");
+        const namingFields = naming ? [...form.querySelectorAll("input:enabled, textarea:enabled, select:enabled")] : [];
+        if (naming) {
+          form.dataset.requestLocked = "true";
+          namingFields.forEach(field => { field.disabled = true; });
+          creationUploads?.lock(true);
+        }
         try {
-          const pending = savedRequest.submit(creationUploadsHeld(form) ? [] : creationUploads?.ids() || [],
-            textOnlyCreation(form) ? Boolean(savedRequest.draft.team) : Boolean(form.elements.team), managedCreationAttachments(form));
-          lockRequest();
+          const pending = savedRequest.submit(attachments, managed ? Boolean(draft.team) : Boolean(form.elements.team), managedCreationAttachments(form));
+          if (!naming) lockRequest();
           await pending;
           creationProgress.stop(); followAccepted();
         } catch (error) {
           creationProgress.fail(error.message); showFailure(error);
         } finally {
+          if (naming && savedRequest.draft.body !== null) nameInput.value = savedRequest.draft.name;
+          namingFields.forEach(field => { field.disabled = false; });
           recovering = false; recoverButton.disabled = false; lockRequest();
         }
       });

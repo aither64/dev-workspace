@@ -283,6 +283,7 @@ func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
 			{Name: "solo", Label: "Solo", MemberCount: 1, RoleSummary: "Lead"},
 			{Name: "lead_reviewed", Label: "Lead and reviewer", MemberCount: 2},
 			{Name: "delegated", Label: "Full team", MemberCount: 6, RoleSummary: "Lead and five specialists", LeadModel: "model-lead", LeadEffort: "high"},
+			{Name: "delegated_4", Label: "Full team (4 implementers)", MemberCount: 8, RoleSummary: "Lead and seven specialists", LeadModel: "model-lead", LeadEffort: "xhigh"},
 			{Name: "delegated_6", Label: "Full team (6 implementers)", MemberCount: 10, RoleSummary: "Lead and nine specialists", LeadModel: "model-lead", LeadEffort: "xhigh"},
 		},
 	}
@@ -344,8 +345,12 @@ func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
 			}
 		}
 		goals := r.Header.Get("X-Fixture-Goals")
+		gateway := "fixture-gateway"
+		if r.Header.Get("X-Fixture-New-Naming") == "enabled" {
+			gateway = "codex-lb"
+		}
 		s.render(w, "index", pageData{
-			AgentTeams: &view, SnajpagentGateway: "fixture-gateway",
+			AgentTeams: &view, SnajpagentGateway: gateway,
 			CodexAutomaticGoalsSupported: true, SnajpagentAutomaticGoalsSupported: goals != "",
 			SnajpagentFullGoalsSupported: goals == "full",
 			CreationDate:                 "2026-12-16", MaxMessageBytes: session.MaxMessageBytes,

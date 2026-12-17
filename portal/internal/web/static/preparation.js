@@ -40,8 +40,9 @@
   // Older portal assets must refuse to edit or recover Full-team requests.
   const snajpagentTeamDraft = value => value?.schema === 9;
   const draftBackend = value => snajpagentDraft(value) ? "snajpagent" : piDraft(value) ? "pi" : "";
-  const managedText = (value, fileCount = 0) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(value.name) &&
-    (value.goal.trim() || fileCount > 0) && !value.goal.trim().startsWith("/") && value.model && value.effort && value.provider;
+  const shortName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/;
+  const managedRequest = (value, fileCount) => (value.goal.trim() || fileCount > 0) &&
+    !value.goal.trim().startsWith("/") && value.model && value.effort && value.provider;
   const validFields = (value) => fieldNames.every((key) => typeof value[key] === "string") &&
     ["", "true"].includes(value.sensitive) && ["", "true"].includes(value.daybreak) && (value.provider === "" || /^[a-z0-9][a-z0-9_-]{0,62}$/.test(value.provider)) && /^\d{4}-\d{2}-\d{2}$/.test(value.date);
   const normalizeDraft = (value) => {
@@ -70,7 +71,7 @@
           Object.hasOwn(value, "backend")))) return null;
     if (value.body !== null) {
       if (legacyPi && (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(value.name) || !value.goal.trim() || value.team !== "solo")) return null;
-      if (managed && !managedText(value, value.attachmentIds.length)) return null;
+      if (managed && (!shortName.test(value.name) || !managedRequest(value, value.attachmentIds.length))) return null;
       if (value.attachmentIds.length && !value.scope) return null;
       const fields = new URLSearchParams(value.body);
       const scalars = ["clientRequestId", "name", "goal", "creation_date", "model", "effort", ...(Object.hasOwn(value, "automaticGoals") ? ["automaticGoals"] : []), ...(pi ? ["backend", "piProviderDigest", ...(legacyPi ? [] : ["uploadScope"])] : managed ? ["uploadScope", "backend", "provider"] : ["uploadScope"])];
@@ -132,8 +133,8 @@
       if (!draft) throw new Error("Unable to allocate a valid session request identity.");
     }
     const originalEncoding = snajpagentDraft(saved) ? JSON.stringify(draft) : null;
-    const persist = () => {
-      const encoded = JSON.stringify(draft);
+    const persist = (next = draft) => {
+      const encoded = JSON.stringify(next);
       verifyWrite(storage, draftKey, encoded === originalEncoding ? savedBytes : encoded);
     };
     try { persist(); } catch (error) { error.requestId = draft.requestId; throw error; }
@@ -239,7 +240,9 @@
           if (draft.body === null) {
             if (Boolean(draft.model) !== Boolean(draft.effort)) throw new Error("Choose both a model and reasoning effort, or use the team defaults.");
             const pi = piDraft(draft), managed = snajpagentDraft(draft);
-            if (managed && (!managedText(draft, managedFiles ? attachmentIds.length : 0) || attachmentIds.length && !managedFiles)) throw new Error("Enter a custom session name and a text request.");
+            if (managed && (!managedRequest(draft, managedFiles ? attachmentIds.length : 0) || attachmentIds.length && !managedFiles)) throw new Error("Enter an initial request and check the session settings.");
+            if (managed && draft.name && !shortName.test(draft.name)) throw new Error("Check the custom short name in Options.");
+            if (managed && !draft.name && !draft.goal.trim()) throw new Error("Enter a custom short name in Options when starting with files only.");
             if (managed && Boolean(includeTeam) !== snajpagentTeamDraft(draft)) throw new Error("Check the selected starting team before creating the session.");
             if (pi && ((!draft.goal.trim() && !attachmentIds.length) || !draft.team || !includeTeam)) throw new Error("For Pi, select a starting team, then enter an initial message or attach files.");
             if (draft.schema === 4) draft = {...draft,schema:5};
@@ -252,10 +255,28 @@
             if (draft.daybreak === "true") body.set("daybreak", "true");
             if (draft.sensitive === "true") body.set("sensitive", "true");
             for (const id of attachmentIds) body.append("attachmentIds", id);
-            draft = {...draft, attachmentIds: [...attachmentIds], body: body.toString()};
-            delete draft.daybreakError;
-            if (!normalizeDraft(draft)) throw new Error("The session request snapshot is invalid.");
-            persist(); // Lock and save the exact bytes before the first POST.
+            const needsName = managed && !draft.name;
+            if (needsName) {
+              const original = draft;
+              const failure = "Unable to name the session. Try again or enter a custom short name in Options.";
+              let suggestion;
+              try {
+                const response = await fetchRequest("/api/session-name", {
+                  method: "POST", credentials: "same-origin",
+                  headers: {Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded"}, body: body.toString(),
+                });
+                if (response.status === 200) suggestion = await response.json();
+              } catch (_) { throw new Error(failure); }
+              if (draft !== original || suggestion?.requestId !== original.requestId ||
+                  typeof suggestion.name !== "string" || !shortName.test(suggestion.name)) throw new Error(failure);
+              body.set("name", suggestion.name);
+            }
+            const next = {...draft, name: body.get("name"), attachmentIds: [...attachmentIds], body: body.toString()};
+            delete next.daybreakError;
+            if (!needsName) draft = next;
+            if (!normalizeDraft(next)) throw new Error("The session request snapshot is invalid.");
+            persist(next); // Lock and save the exact bytes before the creation POST.
+            draft = next;
             return receive(await fetchRequest("/sessions", {
               method: "POST", credentials: "same-origin",
               headers: {Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded"}, body: draft.body,
