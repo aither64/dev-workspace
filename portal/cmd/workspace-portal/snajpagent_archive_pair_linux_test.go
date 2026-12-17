@@ -530,9 +530,18 @@ func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name, kind, from, phase string
 		continuation, worktree  bool
+		room                    bool
+		members                 int
 		want                    time.Duration
 	}{
 		{name: "active Archive", kind: "archive", continuation: true, phase: "sampled", want: 90 * time.Second},
+		{name: "active six-writer room", kind: "archive", continuation: true, phase: "sampled", room: true, members: 5, want: 120 * time.Second},
+		{name: "six-writer room recovery", kind: "archive", continuation: true, phase: "draining", room: true, members: 5, want: 120 * time.Second},
+		{name: "different room size", kind: "archive", continuation: true, phase: "bound", room: true, members: 4, want: 90 * time.Second},
+		{name: "six writers without a room", kind: "archive", continuation: true, phase: "quiescing", members: 5, want: 90 * time.Second},
+		{name: "six-writer room Delete", kind: "delete", continuation: true, phase: "draining", room: true, members: 5, want: 90 * time.Second},
+		{name: "six-writer room initial sample", kind: "archive", phase: "sampled", room: true, members: 5, want: 30 * time.Second},
+		{name: "six-writer room passive reproof", kind: "archive", continuation: true, phase: "drained", room: true, members: 5, want: 30 * time.Second},
 		{name: "active Delete", kind: "delete", continuation: true, phase: "draining", want: 90 * time.Second},
 		{name: "prepared recovery", kind: "archive", continuation: true, phase: "prepared", want: 90 * time.Second},
 		{name: "initial sample", kind: "archive", phase: "sampled", want: 30 * time.Second},
@@ -547,7 +556,16 @@ func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 			options := snajpagentArchiveOptions{kind: tc.kind, archivedFrom: tc.from, continuation: tc.continuation, worktree: tc.worktree}
 			var pair *snajpagentArchivePair
 			if tc.phase != "" {
-				pair = &snajpagentArchivePair{sidecar: snajpagentArchiveDocument{record: snajpagentArchiveRecord{Phase: tc.phase}}}
+				record := snajpagentArchiveRecord{Phase: tc.phase}
+				if tc.members != 0 {
+					record.Cohort = &portalweb.SnajpagentArchiveCohort{Members: make([]portalweb.SnajpagentArchiveMemberSeal, tc.members)}
+					if tc.room {
+						record.Cohort.RoomIRC = &teamruntime.SnajpagentIRCRoom{
+							Owners: make([]teamruntime.SnajpagentIRCRoomOwner, tc.members+1),
+						}
+					}
+				}
+				pair = &snajpagentArchivePair{sidecar: snajpagentArchiveDocument{record: record}}
 			}
 			budget := snajpagentArchiveBudget(options, pair)
 			if budget != tc.want {
@@ -560,12 +578,25 @@ func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 				time.Sleep(5 * time.Second)
 				ctx, cancel := context.WithDeadline(t.Context(), started.Add(budget))
 				defer cancel()
-				for range 18 {
-					time.Sleep(1848 * time.Millisecond)
-				}
-				wantExpired := budget == 30*time.Second
+				// The phase estimate includes the setup above, three live
+				// cuts, seven other host calls, and six stopped pages.
+				const subtotal = 3*23964*time.Millisecond + 7*1662*time.Millisecond + 6*2*time.Second
+				time.Sleep(subtotal - 5*time.Second)
+				wantExpired := budget <= subtotal
 				if expired := errors.Is(ctx.Err(), context.DeadlineExceeded); expired != wantExpired {
-					t.Fatalf("modeled cohort host work expired=%t, want %t", expired, wantExpired)
+					t.Fatalf("modeled continuation expired=%t, want %t", expired, wantExpired)
+				}
+				if !wantExpired {
+					child, stop := context.WithCancel(ctx)
+					stop()
+					if !errors.Is(child.Err(), context.Canceled) || ctx.Err() != nil {
+						t.Fatal("cancellation did not hold under the longer deadline")
+					}
+					time.Sleep(time.Until(started.Add(budget)))
+					<-ctx.Done()
+					if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+						t.Fatal("active deadline did not expire from command entry")
+					}
 				}
 			})
 		})

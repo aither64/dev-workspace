@@ -370,8 +370,12 @@ func (s *snajpagentArchiveCommandScope) close() {
 func snajpagentArchiveBudget(options snajpagentArchiveOptions, pair *snajpagentArchivePair) time.Duration {
 	if options.continuation && !options.worktree && options.archivedFrom == "" &&
 		(options.kind == "archive" || options.kind == "delete") && pair != nil {
-		switch pair.sidecar.record.Phase {
+		record := pair.sidecar.record
+		switch record.Phase {
 		case "sampled", "quiescing", "bound", "prepared", "draining":
+			if options.kind == "archive" && record.Cohort != nil && record.Cohort.RoomIRC != nil && len(record.Cohort.Members) == 5 {
+				return 120 * time.Second
+			}
 			return 90 * time.Second
 		}
 	}
