@@ -157,16 +157,17 @@ func (s *Server) managedNewPreset(ctx context.Context, input preparationInput) (
 	if err != nil || !s.validSnajpagentNewPreset(preset) || preset.CatalogDigest != input.Catalog.Value {
 		return teamruntime.Preset{}, sessionlaunch.ErrConflict
 	}
-	if identity.DaybreakPreset != "" || identity.OriginalEffortFallback {
-		preset, err = snajpagentResolveStartingRoles(preset, identity, input.Model.Value, input.Effort.Value)
-		if err != nil {
-			return teamruntime.Preset{}, err
-		}
-	} else if preset.LeadModel != input.Model.Value || preset.LeadEffort != input.Effort.Value {
+	leadChanged := preset.LeadModel != input.Model.Value || preset.LeadEffort != input.Effort.Value
+	if leadChanged && (!identity.allowsStartingLeadOverride() ||
+		identity.standardDirect() && !installed.standardDirectLeadOverrideAvailable(ctx)) {
 		if identity.NativeDirect {
 			return teamruntime.Preset{}, fmt.Errorf("%w for lead. This team uses %s/%s", errManagedNewDirectPair, preset.LeadModel, preset.LeadEffort)
 		}
 		return teamruntime.Preset{}, sessionlaunch.ErrConflict
+	}
+	preset, err = snajpagentResolveStartingRoles(preset, identity, input.Model.Value, input.Effort.Value)
+	if err != nil {
+		return teamruntime.Preset{}, err
 	}
 	menu := installed.providerMenu(identity)
 	if identity.NativeDirect {
@@ -179,6 +180,20 @@ func (s *Server) managedNewPreset(ctx context.Context, input preparationInput) (
 	return preset, nil
 }
 
+func (identity snajpagentCreationIdentity) standardDirect() bool {
+	return identity.NativeDirect && !identity.PrimaryDaybreak
+}
+
+func (identity snajpagentCreationIdentity) allowsStartingLeadOverride() bool {
+	return identity.DaybreakPreset != "" || identity.OriginalEffortFallback || identity.standardDirect()
+}
+
+func (installed *SnajpagentNewServices) standardDirectLeadOverrideAvailable(ctx context.Context) bool {
+	// The new companion carries both menus. Recheck the new gateway stanza
+	// even when qualification of the direct menu itself is unchanged.
+	return installed.checkSelectionMenu(ctx, snajpagentCreationIdentity{OriginalEffortFallback: true}) == nil
+}
+
 // Accepted cohorts keep their own model choices. This projection validates a
 // fresh choice or compares it against its original source preset on Revive.
 func snajpagentResolveStartingRoles(preset teamruntime.Preset, identity snajpagentCreationIdentity, model, effort string) (teamruntime.Preset, error) {
@@ -189,22 +204,23 @@ func snajpagentResolveStartingRoles(preset teamruntime.Preset, identity snajpage
 			return teamruntime.Preset{}, err
 		}
 	}
-	if identity.DaybreakPreset != "" || identity.OriginalEffortFallback {
+	if identity.allowsStartingLeadOverride() {
 		preset.LeadModel, preset.LeadEffort = model, effort
 	}
 	return preset, nil
 }
 
 type snajpagentNewProviderOption struct {
-	ID                   string          `json:"id"`
-	Label                string          `json:"label"`
-	Daybreak             bool            `json:"daybreak"`
-	Models               []backend.Model `json:"models,omitempty"`
-	DaybreakModels       []backend.Model `json:"daybreakModels,omitempty"`
-	FullTeamModels       []backend.Model `json:"fullTeamModels,omitempty"`
-	StandardLeadOverride bool            `json:"standardLeadOverride,omitempty"`
-	DefaultModel         string          `json:"defaultModel,omitempty"`
-	DefaultEffort        string          `json:"defaultEffort,omitempty"`
+	ID                     string          `json:"id"`
+	Label                  string          `json:"label"`
+	Daybreak               bool            `json:"daybreak"`
+	Models                 []backend.Model `json:"models,omitempty"`
+	DaybreakModels         []backend.Model `json:"daybreakModels,omitempty"`
+	FullTeamModels         []backend.Model `json:"fullTeamModels,omitempty"`
+	StandardFullTeamModels []backend.Model `json:"standardFullTeamModels,omitempty"`
+	StandardLeadOverride   bool            `json:"standardLeadOverride,omitempty"`
+	DefaultModel           string          `json:"defaultModel,omitempty"`
+	DefaultEffort          string          `json:"defaultEffort,omitempty"`
 }
 
 func (s *Server) snajpagentNewProviderOptions(ctx context.Context, gateway string) string {
@@ -227,6 +243,12 @@ func (s *Server) snajpagentNewProviderOptions(ctx context.Context, gateway strin
 		ID: direct.HostProvider, Label: direct.Label, Daybreak: true,
 		DefaultModel: menu.Initial.Model.ID, DefaultEffort: menu.Initial.Model.Effort,
 		Models: snajpagentNewModels(direct.Models, menu.Initial.Model, nil),
+	}
+	if gatewayOption.StandardLeadOverride || installed.standardDirectLeadOverrideAvailable(ctx) {
+		directOption.StandardFullTeamModels = snajpagentNewModels(direct.Models, menu.Initial.Model, func(model, effort string) bool {
+			return snajpagentDirectAllowsRole(menu, model, effort, true, false)
+		})
+		directOption.StandardLeadOverride = len(directOption.StandardFullTeamModels) > 0
 	}
 	if model, err := teamruntime.LoadDaybreakStartingPreset(s.config.PackageRoot); err == nil && model == "gpt-6-sol" {
 		directOption.DaybreakModels = snajpagentNewModels(direct.Models, menu.Initial.Model, func(model, effort string) bool {

@@ -73,8 +73,7 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 		if err != nil || receipt.Snajpagent.NativeTeamFallback && installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
 			return zero, sessionlaunch.ErrHeld
 		}
-		current, err = snajpagentResolveStartingRoles(current, receipt.Snajpagent, receipt.Request.Model, receipt.Request.Effort)
-		if err != nil || !reflect.DeepEqual(current, team.Preset) {
+		if !matchesSnajpagentRetainedFullPreset(installed.providerMenu(receipt.Snajpagent), current, receipt) {
 			return zero, sessionlaunch.ErrHeld
 		}
 	}
@@ -106,6 +105,14 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 		plan.launches, plan.cuts = append(plan.launches, launch), append(plan.cuts, cut)
 	}
 	return plan, ctx.Err()
+}
+
+func matchesSnajpagentRetainedFullPreset(menu *providerconfig.LaunchMenu, current teamruntime.Preset, receipt snajpagentCreationReceipt) bool {
+	current, err := snajpagentResolveStartingRoles(current, receipt.Snajpagent, receipt.Request.Model, receipt.Request.Effort)
+	if err != nil || !reflect.DeepEqual(current, receipt.Request.Team.Preset) {
+		return false
+	}
+	return !receipt.Snajpagent.NativeDirect || snajpagentDirectPresetSelection(menu, current, receipt.Snajpagent.DaybreakPreset != "") == nil
 }
 
 func matchesSnajpagentMemberPredecessor(record SnajpagentArchiveRecord, i int, m teamruntime.SnajpagentRosterMember,

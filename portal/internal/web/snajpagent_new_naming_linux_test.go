@@ -8,14 +8,17 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
 )
 
@@ -246,11 +249,12 @@ func TestManagedNewNamingThenExactNamedHandoff(t *testing.T) {
 }
 
 func TestManagedNewDirectNamingThenExactNamedHandoff(t *testing.T) {
-	t.Run("legacy Team choice", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, false) })
-	t.Run("marked Daybreak preset", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, true) })
+	t.Run("legacy unmarked Daybreak", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, true, false) })
+	t.Run("marked Daybreak preset", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, true, true) })
+	t.Run("Standard direct lead override", func(t *testing.T) { testManagedNewDirectNamingThenExactNamedHandoff(t, false, false) })
 }
 
-func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, marked bool) {
+func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, daybreakEnabled, marked bool) {
 	t.Helper()
 	f := newManagedNamingFixture(t)
 	s, ctx := f.server, t.Context()
@@ -258,7 +262,7 @@ func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, marked bool) 
 	allow := installed.CheckOperator
 	installed.CheckTeam, installed.CheckNativeTeam = allow, allow
 	installed.CheckNativeTeamGoals, installed.CheckGoalPolicy, installed.CheckNativeDirect = allow, allow, allow
-	companionCurrent := true
+	companionCurrent, newAuthorityCurrent := true, true
 	installed.CheckDirectProviderMenu = func(ctx context.Context) error {
 		if !companionCurrent {
 			return sessionlaunch.ErrHeld
@@ -296,11 +300,25 @@ func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, marked bool) 
 		t.Fatal(err)
 	}
 	menu := fullFallbackTestMenu(config, installed.GatewayProvider)
+	fallbackMenu := menu.Clone()
+	fallbackMenu.FallbackOriginalEffort = true
+	fallbackMenu.Fallback.Model = providerconfig.Model{ID: daybreak}
+	fallbackMenu.Profiles[1].Models = append(fallbackMenu.Profiles[1].Models, providerconfig.LaunchModel{ID: daybreak, Efforts: []string{"high", "xhigh"}})
+	installed.OriginalEffortFallbackMenu = &fallbackMenu
 	menu.Initial = providerconfig.Selection{Profile: providerconfig.Subscription, Model: providerconfig.Model{ID: luna, Effort: "low"}}
+	installed.CheckOriginalEffortFallbackMenu = func(ctx context.Context) error {
+		if !newAuthorityCurrent {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
 	menu.Fallback = nil
 	menu.Profiles[0].Models = append(menu.Profiles[0].Models, providerconfig.LaunchModel{ID: astra, Efforts: []string{"xhigh"}})
 	menu.Profiles[1].Models = append(menu.Profiles[1].Models, menu.Profiles[0].Models...)
 	leadModel, leadEffort := sol, "high"
+	if !daybreakEnabled {
+		leadModel, leadEffort = astra, "xhigh"
+	}
 	if marked {
 		markerDirectory := filepath.Join(s.config.PackageRoot, "share", "dev-workspace")
 		if err := os.MkdirAll(markerDirectory, 0755); err != nil {
@@ -348,7 +366,9 @@ func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, marked bool) 
 	f.form.Set("catalogDigest", preset.CatalogDigest)
 	f.form.Set("sensitive", "true")
 	f.form.Set("automaticGoals", "true")
-	f.form.Set("daybreak", "true")
+	if daybreakEnabled {
+		f.form.Set("daybreak", "true")
+	}
 	names := 0
 	withdrawCompanion := false
 	s.config.SessionNamer = func(_ context.Context, prompt, provider string) (string, error) {
@@ -371,6 +391,36 @@ func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, marked bool) 
 		t.Fatalf("unsupported lead effort reached naming: status=%d calls=%d", response.Code, names)
 	}
 	f.form.Set("effort", leadEffort)
+	if !daybreakEnabled {
+		newAuthorityCurrent = false
+		if option := testSnajpagentDirectOptions(t, s, ctx); option.StandardLeadOverride || len(option.StandardFullTeamModels) != 0 {
+			t.Fatal("withdrawing the new companion left Standard overrides advertised")
+		}
+		if response := managedNamingResponse(f, ctx); response.Code != http.StatusServiceUnavailable || names != 0 {
+			t.Fatalf("withdrawn Standard override authority reached naming: status=%d calls=%d", response.Code, names)
+		}
+		newAuthorityCurrent = true
+		option := testSnajpagentDirectOptions(t, s, ctx)
+		if !option.StandardLeadOverride || !slices.ContainsFunc(option.StandardFullTeamModels, func(model backend.Model) bool {
+			return model.ID == astra && len(model.SupportedReasoningEfforts) == 1 && model.SupportedReasoningEfforts[0].ReasoningEffort == "xhigh"
+		}) || slices.ContainsFunc(option.StandardFullTeamModels, func(model backend.Model) bool { return model.ID == luna }) {
+			t.Fatal("Standard Full options did not match the paired model and effort authority")
+		}
+		privateRows := menu.Profiles[0].Models
+		menu.Profiles[0].Models = privateRows[:len(privateRows)-1]
+		if response := managedNamingResponse(f, ctx); response.Code != http.StatusServiceUnavailable || names != 0 {
+			t.Fatalf("missing Standard private IRC pair reached naming: status=%d calls=%d", response.Code, names)
+		}
+		menu.Profiles[0].Models = privateRows
+	} else if !marked {
+		f.form.Set("model", astra)
+		f.form.Set("effort", "xhigh")
+		if response := managedNamingResponse(f, ctx); response.Code != http.StatusServiceUnavailable || names != 0 {
+			t.Fatalf("legacy unmarked Daybreak override reached naming: status=%d calls=%d", response.Code, names)
+		}
+		f.form.Set("model", leadModel)
+		f.form.Set("effort", leadEffort)
+	}
 	if marked {
 		f.form.Set("model", sol)
 		if response := managedNamingResponse(f, ctx); response.Code != http.StatusConflict || names != 0 {
@@ -411,6 +461,14 @@ func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, marked bool) 
 	}
 
 	f.form.Set("name", suggestion["name"])
+	if !daybreakEnabled {
+		privateRows := menu.Profiles[0].Models
+		menu.Profiles[0].Models = privateRows[:len(privateRows)-1]
+		if response := f.request(ctx); response.Code != http.StatusConflict || pinOpens != 0 || workerAttempts != 0 {
+			t.Fatalf("unsupported Standard Full Create reached admission: status=%d opens=%d workers=%d", response.Code, pinOpens, workerAttempts)
+		}
+		menu.Profiles[0].Models = privateRows
+	}
 	if response := f.request(ctx); response.Code != http.StatusAccepted {
 		t.Fatalf("named direct handoff = %d %s", response.Code, response.Body.String())
 	}
@@ -434,7 +492,7 @@ func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, marked bool) 
 	if record.Slug != slug || record.InputDigest != versionedPreparationDigest(suggestedInput, record.InputVersion) ||
 		receipt.Request.HostProvider != "openai" || receipt.Request.Profile != providerconfig.Subscription ||
 		receipt.Request.Model != leadModel || receipt.Request.Effort != leadEffort || !receipt.Request.Sensitive || !receipt.Request.AutomaticGoal ||
-		!worker.NativeDirect || !worker.PrimaryDaybreak || !worker.GoalPolicyV1 || worker.NativeTeamFallback || worker.AllowPrimarySelection {
+		!worker.NativeDirect || worker.PrimaryDaybreak != daybreakEnabled || !worker.GoalPolicyV1 || worker.NativeTeamFallback || worker.AllowPrimarySelection {
 		t.Fatal("named handoff changed the suggested request or lost provider and goal consent")
 	}
 	architectModel, implementerModel := astra, sol
@@ -446,6 +504,23 @@ func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, marked bool) 
 		team.Preset.Members[0].Model != architectModel || team.Preset.Members[0].Effort != "xhigh" ||
 		team.Preset.Members[4].Model != implementerModel || team.Preset.Members[4].Effort != "xhigh" {
 		t.Fatal("named handoff changed the exact Full role choices")
+	}
+	source, err := teamruntime.FindCatalogPreset(*s.installedTeams.Catalog, preset.ID)
+	if err != nil || !matchesSnajpagentRetainedFullPreset(&menu, source, receipt) {
+		t.Fatal("Revive refused the exact saved lead and source roster")
+	}
+	if !daybreakEnabled {
+		missingPrivatePair := menu.Clone()
+		rows := missingPrivatePair.Profiles[0].Models
+		missingPrivatePair.Profiles[0].Models = rows[:len(rows)-1]
+		if matchesSnajpagentRetainedFullPreset(&missingPrivatePair, source, receipt) {
+			t.Fatal("Revive accepted a lead missing its private gateway pair")
+		}
+		source.Members = slices.Clone(source.Members)
+		source.Members[0].Effort = "high"
+		if matchesSnajpagentRetainedFullPreset(&menu, source, receipt) {
+			t.Fatal("Revive replaced a frozen Standard member's effort")
+		}
 	}
 	if pinOpens == 0 || pinCloses != pinOpens || pinSamples == 0 || workerAttempts != 1 || f.calls(t) != 0 {
 		t.Fatalf("named direct admission: opens=%d closes=%d samples=%d worker=%d model queries=%d",
@@ -464,7 +539,11 @@ func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, marked bool) 
 			t.Fatalf("removed Daybreak preset replay = %d %s", response.Code, response.Body.String())
 		}
 	}
-	f.form.Del("daybreak")
+	if daybreakEnabled {
+		f.form.Del("daybreak")
+	} else {
+		f.form.Set("daybreak", "true")
+	}
 	if response := f.request(ctx); response.Code != http.StatusConflict {
 		t.Fatalf("changed Daybreak consent replay = %d %s", response.Code, response.Body.String())
 	}
@@ -473,6 +552,21 @@ func testManagedNewDirectNamingThenExactNamedHandoff(t *testing.T, marked bool) 
 		f.peer.prepared != 0 || f.peer.started != 0 || f.peer.workersStarted != 0 {
 		t.Fatal("replay repeated naming or worker dispatch")
 	}
+}
+
+func testSnajpagentDirectOptions(t *testing.T, s *Server, ctx context.Context) snajpagentNewProviderOption {
+	t.Helper()
+	var options struct{ Providers []snajpagentNewProviderOption }
+	if err := json.Unmarshal([]byte(s.snajpagentNewProviderOptions(ctx, s.config.SnajpagentNew.GatewayProvider)), &options); err != nil {
+		t.Fatal(err)
+	}
+	for _, option := range options.Providers {
+		if option.ID == "openai" {
+			return option
+		}
+	}
+	t.Fatal("direct provider missing from New options")
+	return snajpagentNewProviderOption{}
 }
 
 func TestManagedNewNamingAdmissionAndCollisions(t *testing.T) {
