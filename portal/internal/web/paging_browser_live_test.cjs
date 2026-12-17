@@ -485,6 +485,13 @@ async function checkProtectedMember(page, baseURL, slug) {
   });
   await page.route("**/activity", route => route.fulfill({json: activity(leadThread, "idle")}));
   await page.route("**/queue", route => route.fulfill({json: []}));
+  let policyReads = 0;
+  await page.route("**/goal-policy", route => {
+    assert.equal(route.request().headers()["x-workspace-conversation-scope"], "e".repeat(64));
+    assert.equal(route.request().method(), "GET");
+    policyReads++;
+    return route.fulfill({json: {enabled: false, idle: true, pending: false}});
+  });
   const selection = request => {
     const params = new URL(request.url()).searchParams;
     const address = params.get("member"), scope = scopes[address];
@@ -538,6 +545,7 @@ async function checkProtectedMember(page, baseURL, slug) {
   await expect(status).toHaveText("Idle");
   await expect(editor).toHaveValue("Lead draft");
   await expect(send).toBeEnabled();
+  await expect(page.locator("#codex-settings-open")).toBeEnabled();
 
   await page.getByRole("tab", {name: "Team", exact: true}).click();
   await page.locator('[data-team-member-history="implementer1"]').click();
@@ -547,9 +555,16 @@ async function checkProtectedMember(page, baseURL, slug) {
   await expect(members).toHaveValue("implementer1");
   await expect(transcript).toContainText("implementer1 reply");
   await expect(editor).toBeHidden();
+  await page.evaluate(async () => { await import("/static/goal-ui.js?v=5"); });
+  assert.equal(policyReads, 0);
+  await members.selectOption("lead");
+  await expect(page.locator("#codex-settings-open")).toBeEnabled();
+  await page.locator("#session-tab-settings").click();
+  await page.locator("#settings-tab-automation").click();
+  await expect(page.locator("#goal-policy-enabled")).toBeEnabled();
 
   wrongScope = true;
-  await page.reload();
+  await page.goto(`${url}?member=implementer1#codex`);
   await expect(page.locator("#conversation-connection")).toContainText("Conversation backend is unavailable");
   await expect(transcript.locator(".message")).toHaveCount(0);
   await expect(status).toHaveText("Working");

@@ -259,6 +259,14 @@ native writer. The original executable and writer proof still govern runtime
 actions, lifecycle and archive recovery. Use the same qualified display
 reader across active and idle pages when that reader is installed.
 
+Some retained Team leads lack a protected history record for a long turn. To
+display those turns, the paired reader needs independent evidence of the original
+login revision and running owner. Keep the owner and revision digests in the
+private workspace authority directory in `snajpagent-display.witness` (mode
+`0600`). A current login or a file timestamp alone cannot establish the original
+revision. The reader checks the owner and login on each read. This recovery
+applies only to display. Send, Archive and Revive retain their own checks.
+
 Keep the original runtime and serving outputs rooted for as long as the
 selection is in use. Run the serving package's
 `bin/workspace-portal-serving portal-serving install` to replace the

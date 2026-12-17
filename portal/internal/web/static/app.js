@@ -2451,7 +2451,7 @@
 
   const loadGoalPolicy = () => import("/static/goal-ui.js?v=5");
 
-  function mountProtectedSettings({page, browser, assets, current, slug, scope, request, fetchRequest}) {
+  function mountProtectedSettings({page, browser, assets, current, bound = current, slug, scope, request, fetchRequest}) {
     const dialog = page.getElementById("codex-settings-dialog");
     const trigger = page.getElementById("codex-settings-open");
     const summary = page.getElementById("codex-settings-summary");
@@ -2487,7 +2487,7 @@
       });
       browser.addEventListener("pageshow", selectPolicy);
       void loadGoalPolicy().then(({mountGoalPolicyView}) => {
-        if (!current()) return;
+        if (!bound()) return;
         policy = mountGoalPolicyView({document: page, path: `/codex/conversations/${encodeURIComponent(slug)}/goal-policy`,
           isCurrent: policyActive, canChange: policyActive,
           pendingMessage: "The automatic goal setting is pending. Wait for the current turn to finish or use Stop, then select Retry change.",
@@ -3929,7 +3929,7 @@
         }});
     }
     protectedSettings = createSettingsPopup({protectedOptions: {
-      page, browser, assets, current: currentGoalScope, slug, scope, request, fetchRequest,
+      page, browser, assets, current: currentLeadScope, bound: () => !retired && boundScope(), slug, scope, request, fetchRequest,
     }});
     clearResources = mountProtectedResources({
       body, page, browser, assets, request, currentScope: () => !retired && currentScope(),
@@ -3960,7 +3960,8 @@
       if (memberSelect) memberSelect.value = address;
       for (const control of conversationPanel?.querySelectorAll?.("[data-protected-lead-only]") || []) control.hidden = Boolean(member);
       if (forkDialog?.open) forkDialog.close();
-      protectedSettings?.suspend();
+      if (member) protectedSettings?.suspend();
+      else protectedSettings?.resume();
       goalView?.refreshAccess?.();
       const planDialog = page.getElementById("plan-session-dialog");
       if (planDialog?.open) planDialog.close();
@@ -3972,7 +3973,6 @@
       publicHistory = historyLost = false;
       sync.retry();
       sync.scheduleRefresh(0);
-      if (!member) protectedSettings?.refresh();
     };
     memberSelect?.addEventListener("change", () => openMember(memberSelect.value, memberScopes.get(memberSelect.value)));
     const selectSection = () => {

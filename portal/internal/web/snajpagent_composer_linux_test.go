@@ -138,6 +138,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				ProtectedActivity: true, ProtectedStop: true, ProtectedSend: true, ProtectedComposer: true,
 				ProtectedTeam: true, ProtectedDirectKey: strings.Repeat("d", 64), ConversationScope: strings.Repeat("e", 64),
 				ProtectedSettingsModel: "fixture-model", ProtectedSettingsEffort: "high", MaxMessageBytes: session.MaxMessageBytes,
+				GoalPolicySupported: true,
 				TeamView: &teamManagementView{Rows: []teamMemberView{
 					{Address: "lead", State: "ready", StateLabel: "ready"},
 					{Address: "implementer0", State: "ready", StateLabel: "ready", ProtectedHistory: true, Scope: strings.Repeat("a", 64)},
