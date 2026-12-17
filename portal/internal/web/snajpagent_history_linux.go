@@ -904,6 +904,14 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 		}
 	}
 	provider := operation == "worker-provider" || operation == "worker-provider/models" || operation == "worker-provider/operation"
+	if provider && len(values) == 0 {
+		// Ordinary Codex workers use the same routes without a native scope.
+		// Let their dispatcher and resolver recheck the backend and worker.
+		summary, err := session.Find(s.config.Workspace, slug)
+		if err == nil && !summary.Archived && summary.Codex.ThreadID != "" && summary.Manifest.Backend == nil {
+			return false
+		}
+	}
 	goalRead := operation == "goal" && req.Method == http.MethodGet
 	goalWrite := operation == "goal" && req.Method == http.MethodPost && req.URL.RawQuery == "view=directory"
 	goalPolicy := operation == "goal-policy" && req.URL.RawQuery == "" &&

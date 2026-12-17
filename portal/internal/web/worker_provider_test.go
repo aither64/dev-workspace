@@ -27,6 +27,11 @@ type workerProviderTestCodex struct {
 	actual codex.ThreadSettings
 }
 
+type workerProviderResponse struct{ *httptest.ResponseRecorder }
+
+func (workerProviderResponse) SetWriteDeadline(time.Time) error { return nil }
+func (workerProviderResponse) SetReadDeadline(time.Time) error  { return nil }
+
 func (c *workerProviderTestCodex) ReadThreadSettings(context.Context, string) (codex.ThreadSettings, error) {
 	return c.actual, nil
 }
@@ -38,11 +43,6 @@ func workerProviderFixture(t *testing.T) (*Server, *workerProviderTestCodex, cod
 	providerTestCatalog(t, s, "http://127.0.0.1:1")
 	c := &workerProviderTestCodex{browserContractCodex: &browserContractCodex{}, actual: codex.ThreadSettings{Model: "model-1", ReasoningEffort: "high"}}
 	s.config.Codex = c
-	var err error
-	s.conversation, err = conversation.NewHandler(conversation.Options{BasePath: "/codex", AllowedOrigins: s.trustedOrigins, Shutdown: s.stopping, Resolver: conversation.ResolverFunc(s.resolveConversation)})
-	if err != nil {
-		t.Fatal(err)
-	}
 	p := codexWorkerProvider{server: s, slug: "example", address: "lead", identity: "example"}
 	return s, c, p, backend.Identity{ConversationID: "example"}
 }
@@ -206,13 +206,19 @@ func TestWorkerProviderDispatchDoesNotTakeConversationRuntimeLock(t *testing.T) 
 }
 
 func TestWorkerProviderHTTPHidesNativeIdentityAndRequiresTrustedOrigin(t *testing.T) {
-	s, native, _, _ := workerProviderFixture(t)
+	s, native, provider, id := workerProviderFixture(t)
 	native.actual.Daybreak = "on"
-	for _, path := range []string{"/codex/conversations/example/worker-provider", "/api/sessions/example/worker-provider"} {
-		response := httptest.NewRecorder()
+	const alias = "/api/sessions/example/worker-provider"
+	const canonical = "/codex/conversations/example/worker-provider"
+	var selection backend.WorkerProviderState
+	for _, path := range []string{canonical, alias} {
+		response := workerProviderResponse{httptest.NewRecorder()}
 		s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
-		var selection backend.WorkerProviderState
-		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &selection) != nil || selection.ProviderID != "pool" || selection.Daybreak != "on" {
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &selection) != nil ||
+			selection.ProviderID != "pool" || selection.Daybreak != "on" ||
+			!reflect.DeepEqual(selection.Choices, []backend.ProviderChoice{
+				{ID: "openai", Label: "Subscription"}, {ID: "pool", Label: "Pool"},
+			}) {
 			t.Fatal(response.Code, response.Body.String())
 		}
 		for _, private := range []string{s.config.Workspace, "thread-1", "baseURL", "tokenFile", "app-server.sock"} {
@@ -221,12 +227,80 @@ func TestWorkerProviderHTTPHidesNativeIdentityAndRequiresTrustedOrigin(t *testin
 			}
 		}
 	}
-	response := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/codex/conversations/example/worker-provider", strings.NewReader(`{}`))
+	response := workerProviderResponse{httptest.NewRecorder()}
+	request := httptest.NewRequest(http.MethodPost, canonical, strings.NewReader(`{}`))
 	request.Header.Set("Origin", "https://foreign.example.test")
 	s.Handler().ServeHTTP(response, request)
 	if response.Code != http.StatusForbidden {
 		t.Fatal("foreign provider change admitted", response.Code)
+	}
+	scoped := httptest.NewRequest(http.MethodGet, canonical, nil)
+	scoped.Header.Set("X-Workspace-Conversation-Scope", strings.Repeat("a", 64))
+	response = workerProviderResponse{httptest.NewRecorder()}
+	s.Handler().ServeHTTP(response, scoped)
+	if response.Code != http.StatusNotFound {
+		t.Fatal("unproved native scope reached the ordinary provider", response.Code)
+	}
+
+	const operationID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	snapshot, err := provider.snapshot(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := snapshot.state
+	state.Receipts = map[string]codexproviders.RequestReceipt{operationID: {
+		Target: "openai", CatalogDigest: snapshot.catalog.Digest, Session: "example", Worker: &snapshot.key,
+		SourceModel: selection.Model, SourceReasoningEffort: selection.ReasoningEffort,
+	}}
+	state.Operation = &codexproviders.Operation{ID: operationID, Target: "openai", CatalogDigest: snapshot.catalog.Digest, Phase: "waiting"}
+	statePath, err := codexproviders.StatePath(s.config.UserStateRoot, s.config.WorkspaceName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, directory := range []string{filepath.Dir(statePath), filepath.Join(s.config.HostProfile, "bin")} {
+		if err := os.MkdirAll(directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stateJSON, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The production handler must reach the host exactly once for the selected
+	// worker. A local fixture writes the host's waiting receipt.
+	script := "#!/bin/sh\nset -eu\n" +
+		"if [ \"$2\" = models ] && [ \"$4\" = openai ]; then\n" +
+		"  printf '%s\\n' '[{\"model\":\"model-1\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"high\"}]}]'\n  exit 0\nfi\n" +
+		"[ \"$2\" = request ] && [ \"$4\" = openai ] && [ \"$5\" = " + operationID + " ] && [ \"$7\" = example ] && [ \"$9\" = lead ] || exit 2\n" +
+		"[ ! -e '" + statePath + "' ]\numask 077\ncat > '" + statePath + "' <<'FIXTURE'\n" + string(stateJSON) + "\nFIXTURE\n"
+	if err := os.WriteFile(filepath.Join(s.config.HostProfile, "bin", "workspace-host"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	read := httptest.NewRecorder()
+	s.Handler().ServeHTTP(read, httptest.NewRequest(http.MethodGet, alias+"/models?providerId=openai", nil))
+	var models []backend.Model
+	if read.Code != http.StatusOK || json.Unmarshal(read.Body.Bytes(), &models) != nil ||
+		len(models) != 1 || models[0].Model != selection.Model {
+		t.Fatalf("provider model read: %d %s", read.Code, read.Body.String())
+	}
+	body := `{"operationId":"` + operationID + `","expectedRevision":"` + selection.Revision + `","providerId":"openai"}`
+	for _, call := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{http.MethodPost, alias, body, http.StatusAccepted},
+		{http.MethodGet, canonical + "/operation?operationId=" + operationID, "", http.StatusOK},
+		{http.MethodPost, canonical, body, http.StatusAccepted},
+	} {
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(call.method, call.path, strings.NewReader(call.body))
+		request.Header.Set("Origin", s.config.BaseURL)
+		s.Handler().ServeHTTP(response, request)
+		var operation backend.WorkerProviderOperation
+		if response.Code != call.status || json.Unmarshal(response.Body.Bytes(), &operation) != nil ||
+			operation.OperationID != operationID || operation.State != "waiting" || operation.Applied != nil {
+			t.Fatalf("%s %s: %d %s", call.method, call.path, response.Code, response.Body.String())
+		}
 	}
 }
 
