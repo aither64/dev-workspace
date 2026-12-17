@@ -268,6 +268,7 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       this.attributes = new Map();
     }
     get firstChild() { return this.childNodes[0] ?? null; }
+    get children() { return this.childNodes.filter(node => node instanceof Element); }
     get textContent() { return this.childNodes.map(node => node.textContent).join(""); }
     set textContent(value) { this.replaceChildren(...(value ? [{nodeType: 3, textContent: value}] : [])); }
     append(...nodes) {
@@ -285,11 +286,12 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     setAttribute(name, value) { this.attributes.set(name, value); }
   }
   const navigations = [];
-  const browser = Object.assign(new EventTarget(), {location: {replace: path => navigations.push(path)}});
+  const browser = Object.assign(new EventTarget(), {location: {hash: "", search: "", replace: path => navigations.push(path)}});
   const page = Object.assign(new EventTarget(), {hidden: false});
   const entries = new Element(), notice = new Element();
   page.createElement = () => new Element();
   page.getElementById = id => ({"transcript-entries": entries, "conversation-connection": notice})[id];
+  page.querySelectorAll = () => [];
   const body = {dataset: {session: "original-lead", conversationScope: "a".repeat(64)}};
   let sync, runImmediate, reads = 0, retries = 0, mode = "ready", started, finish;
   const sharedAssets = {...conversationAssets,
@@ -416,10 +418,11 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       new Response(JSON.stringify(value), {status, headers: frontier ? {"X-Workspace-Send-Frontier": frontier} : {}});
     const mountedPaging = fetchRequest => {
       const tab = Object.assign(new EventTarget(), {hidden: false});
-      const window = Object.assign(new EventTarget(), {location: {replace: path => navigations.push(path)}});
+      const window = Object.assign(new EventTarget(), {location: {hash: "", search: "", replace: path => navigations.push(path)}});
       const elements = Object.fromEntries(["transcript-entries", "conversation-connection", "load-older", "repair-history", "history-controls"].map(id => [id, new Element()]));
       tab.createElement = () => new Element();
       tab.getElementById = id => elements[id];
+      tab.querySelectorAll = () => [];
       const target = {dataset: {...body.dataset, protectedPaging: "true"}};
       const view = mountProtectedLeadConversation({body: target, page: tab, browser: window, assets: sharedAssets,
         request: createRequest((path, options) => {

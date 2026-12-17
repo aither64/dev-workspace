@@ -3508,12 +3508,16 @@
       /^event\/[1-9][0-9]*\/tool_started$/.test(entry.itemId) && entry.text === "Tool started" ||
       /^event\/[1-9][0-9]*\/tool_finished$/.test(entry.itemId) && entry.text === "Tool finished";
     const validPublicEntry = entry => {
+      const tool = entry?.kind === "tool";
       if (!entry || typeof entry.itemId !== "string" ||
-          Object.keys(entry).some(key => key !== "itemId" && key !== "kind" && key !== "text") ||
+          Object.keys(entry).some(key => key !== "itemId" && key !== "kind" && key !== "text" &&
+            !(tool && (key === "summary" || key === "activity"))) ||
           (entry.text !== undefined && typeof entry.text !== "string")) return false;
       if (firstInput(entry)) return true;
       if (entry.kind === "agentMessage") return /^[0-9a-f]{32}\/(0|[1-9][0-9]*)$/.test(entry.itemId);
-      return entry.kind === "tool" && validToolEntry(entry);
+      // The Go History projector gives fixed tool rows this presentation metadata.
+      return tool && validToolEntry(entry) && entry.summary === "Tool" && entry.activity !== null &&
+        typeof entry.activity === "object" && !Array.isArray(entry.activity) && !Object.keys(entry.activity).length;
     };
     const validTurnEntry = entry => {
       if (!entry || (entry.text !== undefined && typeof entry.text !== "string") ||

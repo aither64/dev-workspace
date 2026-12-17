@@ -16,6 +16,7 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -148,6 +149,10 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			})
 			return
 		}
+		if scenario == "public-v1" && r.URL.Path == "/codex/conversations/"+f.audience.receipt.Slug+"/thread/page" {
+			servePublicHistoryBrowserPage(t, f, w, r)
+			return
+		}
 		delay := r.Header.Get("X-Fixture-Activity-Delay")
 		if r.URL.Path != "/codex/conversations/"+f.audience.receipt.Slug+"/activity" || delay == "" {
 			portal.ServeHTTP(w, r)
@@ -186,6 +191,84 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 		t.Fatalf("mounted protected composer: %v\n%s", err, output)
 	}
 	t.Log(strings.TrimSpace(string(output)))
+}
+
+// Use the runtime History reader to project native rows and issue frozen cursors
+// for the mounted browser. The fixture controls the native snapshots only.
+func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	grant, _ := f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
+	scopes := r.Header.Values(snajpagentConversationScopeHeader)
+	if r.Method != http.MethodGet || grant == nil || len(scopes) != 1 || scopes[0] != grant.scope {
+		http.NotFound(w, r)
+		return
+	}
+	status, sequence, answer := "active", uint64(100), "Working preview"
+	stage := r.Header.Get("X-Fixture-Public-Stage")
+	switch stage {
+	case "working":
+	case "closed":
+		status, sequence, answer = "idle", 101, "Completed answer [masked]"
+	case "sent":
+		sequence, answer = 102, "Completed answer [masked]"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	ref := grant.audience.handle.Conversation
+	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
+		Directory: ref.Session.Workspace, Generation: grant.audience.handle.Generation}
+	bound := history.Watermark{Sequence: sequence, End: sequence * 16, SHA256: snajpagentHistoryTestDigest}
+	source := protectedHistorySourceFunc(func(_ context.Context, request history.PageRequest) (history.NativePage, error) {
+		page := history.NativePage{Target: request.Target, Watermark: request.Watermark}
+		switch request.Before {
+		case 30:
+			page.NextBefore = 20
+			page.Rows = []history.Row{
+				{ID: strings.Repeat("d", 32) + "/0", Role: "assistant", Text: "Earlier answer [masked]"},
+				{ID: "event/27/tool_finished", Role: "tool", Text: "Tool finished"},
+			}
+		case 20:
+			page.NextBefore = 10
+			page.Rows = []history.Row{{ID: "event/15/input_received", Role: "user", Text: "Another older prompt"}}
+		case 10:
+			page.Rows = []history.Row{{ID: "event/7/input_received", Role: "user", Text: "Oldest prompt"}}
+		case sequence + 1:
+			page.NextBefore = 30
+			page.Rows = []history.Row{
+				{ID: "event/31/input_received", Role: "user", Text: "Original prompt"},
+				{ID: "event/35/tool_started", Role: "tool", Text: "Tool started"},
+				{ID: strings.Repeat("b", 32) + "/0", Role: "assistant", Text: answer},
+			}
+			if stage == "sent" {
+				page.Rows = append(page.Rows,
+					history.Row{ID: "event/102/input_received", Role: "user", Text: "Follow up"},
+					history.Row{ID: strings.Repeat("e", 32) + "/0", Role: "assistant", Text: "Next reply"})
+			}
+		default:
+			return history.NativePage{}, history.ErrInvalidPage
+		}
+		page.More = page.NextBefore != 0
+		return page, nil
+	})
+	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: bound}, source, f.server.snajpagentHistory.key)
+	if err != nil {
+		t.Error(err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	cursor := backend.HistoryCursor(r.URL.Query().Get("cursor"))
+	page, err := reader.ReadPage(r.Context(), id, cursor)
+	if err != nil {
+		t.Error(err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set(snajpagentPublicHistoryHeader, snajpagentPublicHistoryVersion)
+	if cursor == "" && status == "idle" {
+		w.Header().Set(snajpagentSendFrontierHeader, strings.Repeat("c", 64))
+	}
+	f.server.writeJSON(w, http.StatusOK, page)
 }
 
 func testProtectedComposerHTTP(t *testing.T, action, event, text string) {

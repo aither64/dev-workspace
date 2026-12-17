@@ -336,12 +336,13 @@ async function checkPublicHistory(page, baseURL, slug) {
   const input = {itemId: "event/12/input_received", kind: "userMessage", text: "Original prompt"};
   const olderInput = {itemId: "event/7/input_received", kind: "userMessage", text: "Older prompt"};
   const assistant = {itemId: `${turn}/0`, kind: "agentMessage"};
-  const tool = {itemId: "event/15/tool_finished", kind: "tool", text: "Tool finished"};
+  const tool = {itemId: "event/15/tool_finished", kind: "tool", text: "Tool finished", summary: "Tool", activity: {}};
   const sends = [], errors = [];
   const olderStarted = Promise.withResolvers(), releaseOlder = Promise.withResolvers();
   const strictStarted = Promise.withResolvers(), releaseStrict = Promise.withResolvers();
   const closed = row => ({...row, turnId: turn, turnStatus: "completed"});
-  let working = false;
+  let working = false, httpStage = "";
+  const stageHeader = "X-Fixture-Public-Stage";
   const historyReply = (entries, {status = "active", cursor = null, marker = "public-v1", headers = {}, httpStatus = 200} = {}) => ({
     status: httpStatus,
     headers: {...(marker === null ? {} : {[projection]: marker}), ...headers},
@@ -353,7 +354,9 @@ async function checkPublicHistory(page, baseURL, slug) {
   page.setDefaultTimeout(5000);
   await page.clock.install();
   await page.route("**/thread/page**", async route => {
-    assert.match(route.request().headers()["x-workspace-conversation-scope"], /^[0-9a-f]{64}$/);
+    const headers = route.request().headers();
+    assert.match(headers["x-workspace-conversation-scope"], /^[0-9a-f]{64}$/);
+    if (httpStage) return route.continue({headers: {...headers, [stageHeader]: httpStage}});
     switch (new URL(route.request().url()).searchParams.get("cursor")) {
       case null: return route.fulfill(newest);
       case "strict-older": return route.fulfill(historyReply([
@@ -378,17 +381,20 @@ async function checkPublicHistory(page, baseURL, slug) {
     const request = route.request(), body = request.postDataJSON();
     sends.push({body, selection: request.headers()["x-workspace-send-frontier"]});
     working = true;
+    if (httpStage) httpStage = "sent";
     newest = historyReply([olderInput, input, tool, {...assistant, text: "Completed answer"},
       {itemId: "event/25/input_received", kind: "userMessage", text: "Follow up"},
       {itemId: `${"e".repeat(32)}/0`, kind: "agentMessage", text: "Next reply"}]);
     return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}});
   });
   const refresh = async reply => {
-    newest = reply;
+    if (reply) newest = reply;
     const read = page.waitForResponse(response => response.url().endsWith("/thread/page"));
     await page.clock.fastForward(300);
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
-    assert.equal((await read).status(), reply.status);
+    const response = await read;
+    assert.equal(response.status(), reply?.status ?? 200);
+    return response;
   };
   await page.goto(`${baseURL}/${slug}/`);
   const send = page.getByRole("button", {name: "Send", exact: true});
@@ -454,6 +460,9 @@ async function checkPublicHistory(page, baseURL, slug) {
     ["attachments", [{...input, attachments: []}], "public-v1", 200],
     ["noncanonical ID", [{...assistant, itemId: `${turn}/01`}], "public-v1", 200],
     ["forged tool", [{...tool, text: "Forged tool"}], "public-v1", 200],
+    ["forged summary", [{...tool, summary: "Unexpected details"}], "public-v1", 200],
+    ["structured tool activity", [{...tool, activity: {action: "Unexpected action"}}], "public-v1", 200],
+    ["tool metadata on message", [{...input, summary: tool.summary, activity: tool.activity}], "public-v1", 200],
     ["denied response", finalRows, "public-v1", 403],
   ]) {
     await refresh(historyReply(rows, {marker, httpStatus, status: "idle", headers: {"X-Workspace-Send-Frontier": sendFrontier}}));
@@ -462,8 +471,66 @@ async function checkPublicHistory(page, baseURL, slug) {
     await refresh(historyReply(finalRows, {status: "idle"}));
     await expect(assistantRow).toHaveText("Completed answer");
   }
+  // Repeat with the actual Go projection and cursor codec over local HTTP.
+  working = true;
+  httpStage = "working";
+  await page.reload();
+  await expect(assistantRow).toHaveText("Working preview");
+  const scope = await page.locator("body").getAttribute("data-conversation-scope");
+  const assertOlder = async (response, status) => {
+    assert.equal(response.status(), 200);
+    assert.equal(response.headers()[projection.toLowerCase()], "public-v1");
+    assert.equal(response.headers()["x-workspace-send-frontier"], undefined);
+    const body = await response.json();
+    assert.equal(body.status, status);
+    return body;
+  };
+  const mountOlder = async status => {
+    const pending = page.waitForResponse(response =>
+      new URL(response.url()).searchParams.has("cursor") && response.url().includes("/thread/page?"));
+    await older.click();
+    const response = await pending;
+    assert.equal(await response.request().headerValue("X-Workspace-Conversation-Scope"), scope);
+    return {url: response.url(), body: await assertOlder(response, status)};
+  };
+  const activeOlder = await mountOlder("active");
+  assert.deepEqual(activeOlder.body.entries.find(entry => entry.kind === "tool"), {
+    itemId: "event/27/tool_finished", kind: "tool", summary: "Tool", text: "Tool finished", activity: {},
+  });
+  const earlier = page.getByText("Earlier answer [masked]", {exact: true});
+  await expect(earlier).toHaveCount(1);
+  const rereadOlder = async status => {
+    const response = await page.request.get(activeOlder.url, {
+      headers: {"X-Workspace-Conversation-Scope": scope, [stageHeader]: httpStage},
+    });
+    assert.deepEqual(await assertOlder(response, status), {...activeOlder.body, status});
+  };
+  await expect(send).toBeDisabled();
+
+  working = false;
+  httpStage = "closed";
+  assert.equal((await refresh()).headers()[projection.toLowerCase()], "public-v1");
+  await expect(assistantRow).toHaveText(["Earlier answer [masked]", "Completed answer [masked]"]);
+  await rereadOlder("idle");
+  await mountOlder("idle");
+  await expect(page.getByText("Another older prompt", {exact: true})).toBeVisible();
+
+  await draft.fill("Follow up");
+  await expect(send).toBeEnabled();
+  await send.click();
+  await expect(page.locator("#message-submission-status")).toHaveText("Sent");
+  assert.equal(sends.length, 2);
+  assert.equal(sends[1].selection, sendFrontier);
+  await refresh();
+  await expect(assistantRow).toHaveText(["Earlier answer [masked]", "Completed answer [masked]", "Next reply"]);
+  await rereadOlder("active");
+  await mountOlder("active");
+  await expect(page.getByText("Oldest prompt", {exact: true})).toBeVisible();
+  await expect(earlier).toHaveCount(1);
+  await expect(older).toBeHidden();
+  await expect(send).toBeDisabled();
   assert.deepEqual(errors, []);
-  console.log("Mounted public History verified per-response validation, active refresh, Older overlap, idle and one scoped Send");
+  console.log("Mounted public History verified per-response validation and projected HTTP pages across close and Send");
 }
 
 async function checkProtectedMember(page, baseURL, slug) {
