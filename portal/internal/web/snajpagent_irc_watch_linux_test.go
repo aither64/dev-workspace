@@ -3,12 +3,21 @@
 package web
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
+	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"golang.org/x/sys/unix"
 )
 
 func TestIRCAuthorityWatchExistingTeamLockIsReadOnly(t *testing.T) {
@@ -68,6 +77,180 @@ func TestIRCAuthorityWatchExistingTeamLockIsReadOnly(t *testing.T) {
 	}
 	if err := watch.drain(); err == nil {
 		t.Fatal("the watch survived a real authority mode change that was restored")
+	}
+}
+
+func TestFullIRCRoomWatchTransitionContention(t *testing.T) {
+	for _, mode := range []string{"release", "sustained", "lifecycle", "canceled", "startup", "authority"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			state, workspace := t.TempDir(), t.TempDir()
+			receipt := snajpagentNewFixture()
+			receipt.Workspace = workspace
+			team, err := freezeSnajpagentNewTeam(managedFullTeamFixture(2), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt.Request.Team = team
+			slug := receipt.Request.Slug
+			const app = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture"
+			roster := fullRoomRetryRoster(receipt, app)
+			host := supervisor.Observation{}
+			host.Descriptor.Workspace, host.Descriptor.AppStorePath = workspace, app
+			host.Descriptor.Slug, host.Descriptor.Incarnation = slug, roster.SessionIncarnation
+			roster.RoomIRC.SupervisorSHA256 = inputdelivery.Digest(host.WorkerHost())
+			request := supervisor.IRCWireRequest{Version: 2, Operation: supervisor.IRCRoomAttach,
+				Host: host.WorkerHost(), Generation: roster.RoomIRC.Generation}
+			store, err := teamruntime.NewStore(state, workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock, err := store.LockOperation(ctx, slug)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock()
+			data, err := json.Marshal(roster)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rosterDir := userstate.WorkspaceDirectory(state, "codex-teams", workspace)
+			if err := os.WriteFile(filepath.Join(rosterDir, slug+".json"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			lifecycle := filepath.Join(workspace, "worktrees", ".locks")
+			if err := os.MkdirAll(lifecycle, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(state, "transition.lock")
+			lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			takeTransition := func() {
+				t.Helper()
+				if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "startup" {
+				takeTransition()
+			}
+			armed, ticks, recovered := make(chan struct{}), make(chan struct{}, 4), make(chan struct{}, 1)
+			checks := 0
+			config := SnajpagentTeamConfig{PackageRoot: app, HostStateRoot: state, AuthorityDir: filepath.Join(state, "authority"),
+				Catalog:       &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"},
+				Scope:         SnajpagentReceiptScope{WorkspaceName: "fixture", UserStateRoot: state, Workspace: workspace},
+				IRCWatchPaths: []string{path},
+				Check: func(checkCtx context.Context, _ *os.File, _ bool) error {
+					checks++
+					if mode == "authority" && checks > 1 {
+						return unix.EWOULDBLOCK // Only the transition syscall may wait.
+					}
+					if _, retry := checkCtx.Deadline(); retry {
+						recovered <- struct{}{}
+					}
+					return checkCtx.Err()
+				}}
+			authority := snajpagentRoomAuthority(config, "")
+			done := make(chan error, 1)
+			go func() {
+				done <- authority.Watch(ctx, host, request, func() bool {
+					select {
+					case ticks <- struct{}{}:
+					default:
+					}
+					return true
+				}, func(func() error) { close(armed) })
+			}()
+			if mode == "startup" {
+				if err := awaitPairedNewSplit(t, done); !errors.Is(err, unix.EWOULDBLOCK) {
+					t.Fatalf("busy startup watch returned %v", err)
+				}
+				return
+			}
+			awaitPairedNewSplit(t, armed)
+			awaitPairedNewSplit(t, ticks) // Initial check.
+			if mode != "authority" {
+				takeTransition()
+			}
+			awaitPairedNewSplit(t, ticks) // First armed check while the lock is held.
+			if mode == "release" {
+				err := authority.Admit(ctx, host, request, func(supervisor.IRCRoomGrant) error {
+					t.Error("transition contention admitted an IRC effect")
+					return nil
+				})
+				if !errors.Is(err, unix.EWOULDBLOCK) {
+					t.Fatalf("effect admission under transition EX returned %v", err)
+				}
+			}
+			want := error(unix.EWOULDBLOCK)
+			switch mode {
+			case "release", "lifecycle", "canceled":
+				timer := time.NewTimer(75 * time.Millisecond)
+				select {
+				case err := <-done:
+					timer.Stop()
+					t.Fatalf("transient contention stopped the room watch: %v", err)
+				case <-timer.C:
+				}
+				switch mode {
+				case "release":
+					if err := unix.Flock(int(lock.Fd()), unix.LOCK_UN); err != nil {
+						t.Fatal(err)
+					}
+					awaitPairedNewSplit(t, recovered)
+					current, err := store.LoadSnajpagent(slug)
+					if err != nil || !reflect.DeepEqual(current.RoomIRC, roster.RoomIRC) {
+						t.Fatalf("recheck changed the original room: %v", err)
+					}
+					cancel()
+					want = context.Canceled
+				case "lifecycle":
+					if err := os.WriteFile(filepath.Join(lifecycle, slug+".archive.json"), []byte("{}"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					want = teamruntime.ErrSnajpagentTeamHeld
+				case "canceled":
+					cancel()
+					want = context.Canceled
+				}
+			case "sustained":
+				// Unrelated inotify traffic must neither reset the budget nor
+				// keep the exact transition conflict from expiring.
+				traffic, stop := context.WithCancel(ctx)
+				stopped := make(chan struct{})
+				defer func() { stop(); <-stopped }()
+				go func() {
+					defer close(stopped)
+					ticker := time.NewTicker(10 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-traffic.Done():
+							return
+						case <-ticker.C:
+							_ = os.WriteFile(filepath.Join(lifecycle, "sibling.json"), nil, 0600)
+						}
+					}
+				}()
+			}
+			held := awaitPairedNewSplit(t, done)
+			if !errors.Is(held, want) {
+				t.Fatalf("watch returned %v, want %v", held, want)
+			}
+			if mode == "sustained" || mode == "lifecycle" || mode == "authority" {
+				if err := authority.Fence(ctx, host, request); err != nil {
+					t.Fatal(err)
+				}
+				current, err := store.LoadSnajpagent(slug)
+				if err != nil || current.RoomIRC.State != "closing" {
+					t.Fatalf("refused watch did not retain its close fence: %v", err)
+				}
+			}
+		})
 	}
 }
 

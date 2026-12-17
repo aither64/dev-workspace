@@ -339,31 +339,22 @@ func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, ho
 	slug, workspace := host.Descriptor.Slug, config.Scope.Workspace
 	config.Scope.Slug = slug
 	locks := filepath.Join(workspace, "worktrees", ".locks")
-	check := func(ctx context.Context) error {
+	checkRoom := func(ctx context.Context) (bool, error) {
 		if !alive() {
-			return teamruntime.ErrSnajpagentTeamHeld
+			return false, teamruntime.ErrSnajpagentTeamHeld
 		}
 		roster, err := teams.LoadSnajpagent(slug)
 		if err != nil || !matchesSnajpagentRoomAuthority(roster, host, request) || roster.RoomIRC.State != "enabled" {
-			return teamruntime.ErrSnajpagentTeamHeld
+			return false, teamruntime.ErrSnajpagentTeamHeld
 		}
 		progress, err := session.PendingLifecycleProgress(workspace, slug)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if progress != nil {
-			return checkSnajpagentLifecycleIRCRoomWatch(ctx, config, host, request)
+			return true, checkSnajpagentLifecycleIRCRoomWatch(ctx, config, host, request)
 		}
-		path := filepath.Join(config.Scope.UserStateRoot, "transition.lock")
-		lock, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return err
-		}
-		defer lock.Close()
-		if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
-			return err
-		}
-		return config.Check(ctx, lock, true)
+		return false, nil
 	}
 	digest := sha256.Sum256([]byte(workspace))
 	paths := append(slices.Clone(config.IRCWatchPaths),
@@ -375,7 +366,32 @@ func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, ho
 		return err
 	}
 	defer watch.close()
-	if err := errors.Join(check(ctx), watch.drain()); err != nil {
+	check := func(ctx context.Context, retryTransition retryIRCTransition) error {
+		if lifecycle, err := checkRoom(ctx); err != nil || lifecycle {
+			return err
+		}
+		path := filepath.Join(config.Scope.UserStateRoot, "transition.lock")
+		lock, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		acquire := func() error { return unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB) }
+		err = acquire()
+		if err == nil {
+			return config.Check(ctx, lock, true)
+		}
+		if retryTransition == nil || !errors.Is(err, unix.EWOULDBLOCK) {
+			return err
+		}
+		return retryTransition(acquire, func(ctx context.Context) error {
+			if lifecycle, err := checkRoom(ctx); err != nil || lifecycle {
+				return err
+			}
+			return config.Check(ctx, lock, true)
+		})
+	}
+	if err := errors.Join(check(ctx, nil), watch.drain()); err != nil {
 		return err
 	}
 	arm(watch.drain)

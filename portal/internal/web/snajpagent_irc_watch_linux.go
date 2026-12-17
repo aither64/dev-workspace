@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
@@ -18,6 +19,8 @@ import (
 
 const ircAuthorityEvents = unix.IN_ATTRIB | unix.IN_MODIFY | unix.IN_CREATE |
 	unix.IN_DELETE | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF | unix.IN_MOVED_FROM | unix.IN_MOVED_TO | unix.IN_UNMOUNT
+
+const ircAuthorityInterval = 500 * time.Millisecond
 
 // One watch belongs to one pair. Parents observe replacement of files and
 // symlink hops, including a change reverted before the next authority read.
@@ -143,7 +146,9 @@ func (w *ircAuthorityWatch) changed(events []byte) bool {
 	return len(events) != 0
 }
 
-func (w *ircAuthorityWatch) wait(ctx context.Context, recheck func(context.Context) error) error {
+type retryIRCTransition func(acquire func() error, recheck func(context.Context) error) error
+
+func (w *ircAuthorityWatch) wait(ctx context.Context, recheck func(context.Context, retryIRCTransition) error) error {
 	wake, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if err != nil {
 		return err
@@ -162,8 +167,11 @@ func (w *ircAuthorityWatch) wait(ctx context.Context, recheck func(context.Conte
 		}
 	}()
 	fds := []unix.PollFd{{Fd: int32(w.fd), Events: unix.POLLIN}, {Fd: int32(wake), Events: unix.POLLIN}}
+	retryTransition := func(acquire func() error, recheck func(context.Context) error) error {
+		return w.retryTransition(ctx, fds, acquire, recheck)
+	}
 	for ctx.Err() == nil {
-		count, err := unix.Poll(fds, 500)
+		count, err := unix.Poll(fds, int(ircAuthorityInterval/time.Millisecond))
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
@@ -174,10 +182,54 @@ func (w *ircAuthorityWatch) wait(ctx context.Context, recheck func(context.Conte
 			return err
 		}
 		if count == 0 {
-			if err := recheck(ctx); err != nil {
+			if err := recheck(ctx, retryTransition); err != nil {
 				return err
 			}
 		}
+	}
+	return ctx.Err()
+}
+
+// Keep listening for invalidation and cancellation while retrying the same
+// nonblocking lock. Events and repeated contention share one deadline.
+func (w *ircAuthorityWatch) retryTransition(ctx context.Context, fds []unix.PollFd,
+	acquire func() error, recheck func(context.Context) error,
+) error {
+	const spacing = 25 * time.Millisecond
+	now := time.Now()
+	end, next := now.Add(ircAuthorityInterval), now.Add(spacing)
+	for ctx.Err() == nil {
+		wait := max(0, min(time.Until(next), time.Until(end)))
+		_, err := unix.Poll(fds, int((wait+time.Millisecond-1)/time.Millisecond))
+		if !errors.Is(err, unix.EINTR) {
+			if err != nil || fds[0].Revents & ^int16(unix.POLLIN) != 0 {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+			if err := w.drain(); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		now = time.Now()
+		if !now.Before(end) {
+			return unix.EWOULDBLOCK
+		}
+		if now.Before(next) {
+			continue
+		}
+		err = acquire()
+		if err == nil {
+			recheckCtx, cancel := context.WithDeadline(ctx, end)
+			defer cancel()
+			err := recheck(recheckCtx)
+			return errors.Join(err, w.drain(), recheckCtx.Err())
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) {
+			return err
+		}
+		next = now.Add(spacing)
 	}
 	return ctx.Err()
 }
