@@ -36,8 +36,26 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 		return nil
 	}
 	paths, err := readSnajpagentTeamPaths(authority.HostHelper)
-	if err != nil || paths.checkCurrent(ctx, app, authority, "") != nil {
+	if err != nil {
 		return nil
+	}
+	original, err := filepath.EvalSymlinks(paths.HostProfile)
+	if err != nil {
+		return nil
+	}
+	var checkCurrent func(context.Context) error
+	if app != original {
+		options := serveOptions{packageRoot: original, workspace: authority.WorkspaceRoot,
+			workspaceName: authority.WorkspaceName, hostProfile: paths.HostProfile}
+		selection, err := openFreshPortalServingSelection(options)
+		if err != nil {
+			return nil
+		}
+		pair, err := preparePairedSnajpagentWriter(ctx, options, authority, selection)
+		if err != nil || pair.PackageRoot != app {
+			return nil
+		}
+		checkCurrent = pair.Check
 	}
 	catalog, err := loadSnajpagentTeamCatalog(app)
 	if err != nil {
@@ -48,7 +66,12 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 		return nil
 	}
 	options := serveOptions{transitionLock: filepath.Join(paths.UserStateRoot, "transition.lock")}
-	checkCurrent := func(ctx context.Context) error { return paths.checkCurrent(ctx, app, authority, native) }
+	if checkCurrent == nil {
+		checkCurrent = func(ctx context.Context) error { return paths.checkCurrent(ctx, app, authority, native) }
+	}
+	if checkCurrent(ctx) != nil {
+		return nil
+	}
 	checkDirectMenu := bindSnajpagentDirectMenu(authority, newSnajpagentNativeDirectCheck(app, checkCurrent))
 	config := portalweb.SnajpagentTeamConfig{PackageRoot: app, HostStateRoot: authority.StateRoot, AuthorityDir: paths.AuthorityDir,
 		Catalog: catalog, CheckDirectProviderMenu: checkDirectMenu,

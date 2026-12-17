@@ -59,6 +59,7 @@ func (s *Server) executeManagedNew(ctx context.Context, id string, input prepara
 
 func (s *Server) runAcceptedManagedNew(ctx context.Context, record sessionPreparation, runtime snajpagentNewRuntime, grant *snajpagentProvisionGrant) (sessionlaunch.Progress, error) {
 	runtime.provision = grant
+	runtime.AppStorePath = record.Managed.Package
 	if s.snajpagentGatewayTurns() != "" {
 		runtime.accepted = &record
 	}
@@ -111,6 +112,18 @@ func (s *Server) managedNewRuntimeScope(runtime snajpagentNewRuntime) (app, stat
 		return s.config.PackageRoot, installed.HostStateRoot
 	}
 	return runtime.AppStorePath, runtime.HostStateRoot
+}
+
+func (s *Server) freshSnajpagentWriter(ctx context.Context, input preparationInput, runtime snajpagentNewRuntime, original string) (string, error) {
+	installed := s.config.SnajpagentNew
+	if !runtime.installedWeb || input.Plan != nil || installed == nil || installed.PairedWriter == nil {
+		return original, nil
+	}
+	pair := installed.PairedWriter
+	if pair.Fresh == nil || pair.Fresh(ctx) != nil {
+		return "", sessionlaunch.ErrHeld
+	}
+	return pair.PackageRoot, s.requireSnajpagentWriter(ctx, pair.PackageRoot)
 }
 
 type managedNewHandoffOptions struct {
@@ -265,6 +278,10 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 			(runtime.gatewayTurns != "" && (runtime.gatewayTurns != GatewayTurnsWrite || options.checkRead == nil || options.discovery == nil || runtime.openProvisionedDelivery == nil)) {
 			return zero, nil, sessionlaunch.ErrHeld
 		}
+		app, err := s.freshSnajpagentWriter(ctx, input, runtime, app)
+		if err != nil {
+			return zero, nil, err
+		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		return s.publishManagedNewLocked(ctx, transition, sessionPreparation{
 			Schema: schema, InputVersion: schema, Workspace: s.config.Workspace,
@@ -276,8 +293,11 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	if err != nil {
 		return zero, nil, err
 	}
-	if record.Slug != slug || record.InputDigest != digest || record.Managed.Package != app || record.Managed.HostStateRoot != state {
+	if record.Slug != slug || record.InputDigest != digest || record.Managed.HostStateRoot != state {
 		return zero, nil, sessionlaunch.ErrConflict
+	}
+	if err := s.requireSnajpagentWriter(ctx, record.Managed.Package); err != nil {
+		return zero, nil, err
 	}
 	if options.checkRead != nil && record.Managed.Profile != providerconfig.Gateway && !record.Managed.Identity.NativeDirect {
 		return record, nil, sessionlaunch.ErrConflict
@@ -513,6 +533,9 @@ func (s *Server) readManagedPreparation(id string) (sessionPreparation, error) {
 
 func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.File, record sessionPreparation, runtime snajpagentNewRuntime, discovery *managedNewDiscovery, verifyPlan func(context.Context) error) (sessionPreparation, *snajpagentProvisionGrant, error) {
 	var zero sessionPreparation
+	if err := s.requireSnajpagentWriter(ctx, record.Managed.Package); err != nil {
+		return zero, nil, err
+	}
 	if record.Snapshot.Input.Plan != nil && verifyPlan == nil {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
@@ -587,6 +610,9 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	receipt := record.managedReceipt()
 	admit := func(ctx context.Context) error {
 		if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+			return err
+		}
+		if err := s.requireSnajpagentWriter(ctx, record.Managed.Package); err != nil {
 			return err
 		}
 		if runtime.retainedPolicy != nil {
@@ -912,9 +938,13 @@ func (s *Server) inspectManagedNewLocked(ctx context.Context, transition *os.Fil
 	if err != nil || record.ReceiptID != receiptID {
 		return preparationStatus{}, errors.Join(sessionlaunch.ErrHeld, err)
 	}
-	app, state := s.managedNewRuntimeScope(runtime)
-	if app != record.Managed.Package || state != record.Managed.HostStateRoot {
+	_, state := s.managedNewRuntimeScope(runtime)
+	app := record.Managed.Package
+	if state != record.Managed.HostStateRoot {
 		return managedNewStatus(record, "paused", sessionlaunch.ErrConflict), sessionlaunch.ErrConflict
+	}
+	if err := s.requireSnajpagentWriter(ctx, app); err != nil {
+		return managedNewStatus(record, "paused", err), err
 	}
 	if record.State != "handed_off" {
 		return managedNewStatus(record, "paused", nil), nil

@@ -76,11 +76,12 @@ func parseRetainedInventory(args []string) (retainedInventoryOptions, error) {
 
 func handleSnajpagentInventory(args []string) error {
 	recovery, retired := len(args) > 0 && args[0] == "--forward-recovery", len(args) > 0 && args[0] == "--verify-retired"
-	if recovery || retired {
+	release := len(args) > 0 && args[0] == "--paired-writer-release"
+	if recovery || retired || release {
 		args = args[1:]
 	}
 	options, err := parseRetainedInventory(args)
-	if err != nil || (recovery || retired) && (options.mode != "exclusive" || options.profileIdentity == nil) {
+	if err != nil || (recovery || retired || release) && (options.mode != "exclusive" || options.profileIdentity == nil) {
 		return errSnajpagentInventory
 	}
 	if _, err := unix.FcntlInt(retainedInventoryTransitionFD, unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
@@ -105,6 +106,8 @@ func handleSnajpagentInventory(args []string) error {
 	var answer portalweb.SnajpagentInventoryResult
 	if recovery || retired {
 		answer, err = readSnajpagentForwardRecovery(ctx, options, admit, retired)
+	} else if release {
+		answer, err = readPairedWriterRelease(ctx, options, admit)
 	} else {
 		answer, err = readRetainedSnajpagentInventory(ctx, options.scope, admit, loadInstalledSnajpagentNewAuthority)
 	}
@@ -115,6 +118,47 @@ func handleSnajpagentInventory(args []string) error {
 		return errSnajpagentInventory
 	}
 	return nil
+}
+
+func readPairedWriterRelease(ctx context.Context, options retainedInventoryOptions,
+	admit func(context.Context) error) (portalweb.SnajpagentInventoryResult, error) {
+	var zero portalweb.SnajpagentInventoryResult
+	if err := admit(ctx); err != nil {
+		return zero, err
+	}
+	runtime, err := filepath.EvalSymlinks(options.profile)
+	if err != nil || runtime == options.packageRoot {
+		return zero, errSnajpagentInventory
+	}
+	raw, err := readSnajpagentAuthorityFile(filepath.Join(options.packageRoot, "share/dev-workspace/portal-serving.json"), 0)
+	if err != nil {
+		return zero, err
+	}
+	scope := options.scope
+	decl, err := decodePortalServingDeclaration(raw, serveOptions{packageRoot: runtime,
+		workspace: scope.Workspace, workspaceName: scope.WorkspaceName})
+	if err != nil || !decl.FreshManagedNew {
+		return zero, errSnajpagentInventory
+	}
+	authority, err := loadInstalledSnajpagentNewAuthority()
+	if err != nil || authority.Schema != snajpagentGatewayTurnsSchema || authority.OwnerUID != os.Geteuid() ||
+		authority.WorkspaceRoot != scope.Workspace || authority.WorkspaceName != scope.WorkspaceName {
+		return zero, errSnajpagentInventory
+	}
+	original, err := readSnajpagentRecoveryPackage(runtime, authority)
+	if err != nil || !original.managedSessionV1 {
+		return zero, errSnajpagentInventory
+	}
+	scope.ReleaseApp, scope.HostStateRoot, scope.HostHelper = options.packageRoot, authority.StateRoot, authority.HostHelper
+	scope.NixStore, scope.AuthDirectory = authority.NixStore, snajpagentNewAuthDirectory(authority)
+	scope.ManagedSessionV1 = original.managedSessionV1
+	return portalweb.ReadSnajpagentInventory(ctx, scope, func(ctx context.Context) error {
+		current, err := loadInstalledSnajpagentNewAuthority()
+		if err != nil || current != authority {
+			return errSnajpagentInventory
+		}
+		return admit(ctx)
+	}), nil
 }
 
 func retainedInventoryReadContext(parent context.Context, recovery bool) (context.Context, context.CancelFunc) {

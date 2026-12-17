@@ -70,6 +70,7 @@ func (s *Server) snajpagentTeamConfig(slug string) SnajpagentTeamConfig {
 	return SnajpagentTeamConfig{Scope: s.snajpagentHistoryScope(slug), PackageRoot: s.config.PackageRoot,
 		HostStateRoot: installed.HostStateRoot, AuthorityDir: s.config.AuthorityDir, Catalog: teams.Catalog,
 		CheckDirectProviderMenu: installed.checkDirectProvider,
+		CheckWriterPackage:      s.requireSnajpagentWriter,
 		Check: func(ctx context.Context, transition *os.File, write bool) error {
 			if err := s.checkSnajpagentHistoryAuthority(ctx, transition, false); err != nil {
 				return err

@@ -264,6 +264,53 @@ runner.send(:require_managed_new_reservation!, record)
 	}
 }
 
+func TestManagedNewPairedWriterIntakeAndRetention(t *testing.T) {
+	server, input, runtime := managedNewFixture(t)
+	ctx := t.Context()
+	original := server.config.PackageRoot
+	replacement := filepath.Join(t.TempDir(), "serving")
+	intake, qualified := true, true
+	server.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{
+		PackageRoot: replacement,
+		Check: func(context.Context) error {
+			if !qualified {
+				return sessionlaunch.ErrHeld
+			}
+			return nil
+		},
+		Fresh: func(context.Context) error {
+			if !intake {
+				return sessionlaunch.ErrHeld
+			}
+			return nil
+		},
+	}}
+	if app, err := server.freshSnajpagentWriter(ctx, input, runtime, original); err != nil || app != original {
+		t.Fatal("ordinary intake changed")
+	}
+	runtime.installedWeb = true
+	if app, err := server.freshSnajpagentWriter(ctx, input, runtime, original); err != nil || app != replacement {
+		t.Fatal("fresh paired intake did not choose the serving writer")
+	}
+	intake = false
+	if _, err := server.freshSnajpagentWriter(ctx, input, runtime, original); err == nil {
+		t.Fatal("closed paired intake fell back to the original root")
+	}
+	if server.requireSnajpagentWriter(ctx, replacement) != nil || server.requireSnajpagentWriter(ctx, original) != nil {
+		t.Fatal("closing intake orphaned a retained writer")
+	}
+	if command, err := server.snajpagentArchiveCommand(ctx); err != nil || command != filepath.Join(replacement, "bin", "dev-session") {
+		t.Fatal("archive dispatcher lost paired routing after intake closed")
+	}
+	if server.requireSnajpagentWriter(ctx, filepath.Join(t.TempDir(), "foreign")) == nil {
+		t.Fatal("foreign package accepted")
+	}
+	qualified = false
+	if server.requireSnajpagentWriter(ctx, replacement) == nil || server.requireSnajpagentWriter(ctx, original) != nil {
+		t.Fatal("withdrawing the pair did not preserve the original writer alone")
+	}
+}
+
 func TestManagedNewReservationAndPassiveAdoption(t *testing.T) {
 	s, input, runtime := managedNewFixture(t)
 	ctx := t.Context()

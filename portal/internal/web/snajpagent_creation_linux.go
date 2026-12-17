@@ -342,6 +342,33 @@ func (s *Server) requireSnajpagentCreationAdmission(ctx context.Context, transit
 	return nil
 }
 
+// The caller obtains app from the locked reservation or verified custody.
+// The paired serving grant cannot stand in for that source.
+func (s *Server) requireSnajpagentWriter(ctx context.Context, app string) error {
+	if app == s.config.PackageRoot {
+		return ctx.Err()
+	}
+	installed := s.config.SnajpagentNew
+	if installed == nil || installed.PairedWriter == nil || app != installed.PairedWriter.PackageRoot ||
+		installed.PairedWriter.Check == nil || installed.PairedWriter.Check(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	return ctx.Err()
+}
+
+// The managed archive launcher still resolves the particular writer under
+// the lifecycle locks. Here we only qualify its installed routing entry.
+func (s *Server) snajpagentArchiveCommand(ctx context.Context) (string, error) {
+	app := s.config.PackageRoot
+	if installed := s.config.SnajpagentNew; installed != nil && installed.PairedWriter != nil {
+		app = installed.PairedWriter.PackageRoot
+	}
+	if err := s.requireSnajpagentWriter(ctx, app); err != nil {
+		return "", err
+	}
+	return filepath.Join(app, "bin", "dev-session"), nil
+}
+
 // matchesSnajpagentSpec binds the launch controller's projection to the receipt.
 // The trusted caller still provisions and verifies the exact package root and
 // private instance directories used by every attempt.

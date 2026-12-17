@@ -147,7 +147,7 @@ func (s *Server) captureSnajpagentPlan(ctx context.Context, grant *snajpagentHis
 		return zero, err
 	}
 	pin, err := services.open(ctx, grant.helpers, snajpagentProtectedSourceRequest{
-		dotdir: filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir"), executable: filepath.Join(s.config.PackageRoot, "bin", "snajpagent"),
+		dotdir: filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir"), executable: filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent"),
 		cgroup: group, owner: custody.Owner, ref: grant.audience.handle.Conversation, policyRevision: grant.policyRevision,
 		initialID: custody.Input.RequestID, initialSequence: custody.Input.Sequence, paging: true, turns: true,
 		fork: lead.fork, continuity: continuity,

@@ -1085,6 +1085,13 @@ func serve(args []string) error {
 		if selection.reader != "" {
 			snajpagentNew.OpenHistoryReader = selection.openHistoryReader
 		}
+		if selection.freshManagedNew {
+			paired, err := loadServePairedSnajpagentWriter(stopContext, *options, selection)
+			if err != nil {
+				return err
+			}
+			snajpagentNew.PairedWriter = paired
+		}
 	}
 	if snajpagentNew != nil && operatorConnection != nil {
 		snajpagentNew.CheckOperator = portalweb.RequireWorkspaceOperator

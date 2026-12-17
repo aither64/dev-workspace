@@ -162,7 +162,7 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 	}
 	turns := s.snajpagentLiveActivity()
 	pinned, err := runtime.services.protected.open(ctx, grant.helpers, snajpagentProtectedSourceRequest{
-		dotdir: identity.Directory, executable: filepath.Join(config.PackageRoot, "bin", "snajpagent"),
+		dotdir: identity.Directory, executable: filepath.Join(op.config.PackageRoot, "bin", "snajpagent"),
 		owner: proof.Worker.Owner, cgroup: op.Custody.Supervisor.ControlGroup, ref: ref,
 		policyRevision: policy, initialID: proof.FirstInput.RequestID, initialSequence: proof.FirstInput.Sequence,
 		paging: true, turns: turns, startup: startup, continuity: continuity,

@@ -44,6 +44,7 @@ type SnajpagentInventoryScope struct {
 	// when the rest of the stopped inventory is empty.
 	RequireForeignSoloArchive bool
 	ReadArchivedNative        func(app string) (string, error)
+	ReleaseApp                string
 }
 
 // SnajpagentInventoryResult contains only closed, scope-wide host diagnostics.
@@ -135,6 +136,16 @@ func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope
 	if inv.inspectSealed() != nil || (scope.RequireForeignSoloArchive && !inv.verifiedForeignSolo) ||
 		admit(ctx) != nil || ctx.Err() != nil {
 		return unknown
+	}
+	if scope.ReleaseApp != "" {
+		for _, fact := range inv.facts {
+			if (fact.prepared != nil && fact.prepared.Managed.Package == scope.ReleaseApp) ||
+				(fact.lead != nil && fact.lead.Spec.Descriptor.AppStorePath == scope.ReleaseApp) ||
+				(fact.current != nil && fact.current.Spec.Descriptor.AppStorePath == scope.ReleaseApp) {
+				return SnajpagentInventoryResult{Version: 1, Disposition: "retained", Phases: []string{"receipt-accepted"}, Reason: "retained"}
+			}
+		}
+		return SnajpagentInventoryResult{Version: 1, Disposition: "absent", Phases: []string{}}
 	}
 	phases := make([]string, 0, len(inv.phases))
 	for phase := range inv.phases {
@@ -930,7 +941,7 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 		if fact.marker != tracking.Sensitive {
 			return retainedInventoryUnsafe
 		}
-		if inv.drains != nil {
+		if inv.drains != nil || inv.ReleaseApp != "" && tracking.Archived {
 			if worktree || inv.inspectArchivedRecovery(scope, fact, *receipt) != nil {
 				return retainedInventoryUnsafe
 			}
@@ -1194,6 +1205,11 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 		return retainedInventoryUnsafe
 	}
 	fact.current, lead = &current, &current
+	if inv.ReleaseApp != "" {
+		// Release joins the original archive custody only to account for its
+		// writer dependency. It issues no cross-package recovery proof.
+		return nil
+	}
 	app := lead.Spec.Descriptor.AppStorePath
 	if app != inv.RecoveryApp && !receipt.supportsForeignArchivedRead() {
 		return retainedInventoryUnsafe

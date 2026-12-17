@@ -360,7 +360,8 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 			return op.runtime.services.protected.checkPair(ctx)
 		},
 		qualify: func(ctx context.Context, executable string) error {
-			if executable != filepath.Join(op.server.config.PackageRoot, "bin", "snajpagent") {
+			app := op.lead.custody.Spec.Descriptor.AppStorePath
+			if executable != filepath.Join(app, "bin", "snajpagent") || op.server.requireSnajpagentWriter(ctx, app) != nil {
 				return stop.ErrHeld
 			}
 			return op.runtime.services.protected.checkPair(ctx)
@@ -817,7 +818,7 @@ func (c *snajpagentStopCall) openLead(ctx context.Context) (sessionlaunch.LeadCu
 		current, err := c.reopenWebLead(ctx, op)
 		if err != nil ||
 			current.Spec.Worker.ManagedNewV1 == "" ||
-			current.Spec.Descriptor.AppStorePath != c.server.config.PackageRoot {
+			c.server.requireSnajpagentWriter(ctx, current.Spec.Descriptor.AppStorePath) != nil {
 			return zero, stop.ErrHeld
 		}
 		if _, _, err := current.Origin(); err != nil {
@@ -839,7 +840,7 @@ func (c *snajpagentStopCall) openLead(ctx context.Context) (sessionlaunch.LeadCu
 	}
 	lead, err := OpenSnajpagentReadyLead(ctx, scope, binding, c.read)
 	if err != nil || lead.Spec.Worker.ManagedNewV1 == "" ||
-		lead.Spec.Descriptor.AppStorePath != c.server.config.PackageRoot {
+		c.server.requireSnajpagentWriter(ctx, lead.Spec.Descriptor.AppStorePath) != nil {
 		return zero, stop.ErrHeld
 	}
 	if _, _, err := lead.Origin(); err != nil {

@@ -3,17 +3,27 @@
 package main
 
 import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
+	"golang.org/x/sys/unix"
 )
 
 type portalServingDeclaration struct {
-	Schema        int    `json:"schema"`
-	WorkspaceName string `json:"workspaceName"`
-	WorkspaceRoot string `json:"workspaceRoot"`
-	RuntimeRoot   string `json:"runtimeRoot"`
-	Reader        string `json:"reader"`
+	Schema          int    `json:"schema"`
+	WorkspaceName   string `json:"workspaceName"`
+	WorkspaceRoot   string `json:"workspaceRoot"`
+	RuntimeRoot     string `json:"runtimeRoot"`
+	Reader          string `json:"reader"`
+	FreshManagedNew bool   `json:"freshManagedNew,omitempty"`
 }
 
 func openPortalServingSelection(options serveOptions) (*portalServingSelection, error) {
@@ -34,9 +44,19 @@ func openPortalServingSelection(options serveOptions) (*portalServingSelection, 
 	}
 	name := "workspace-portal@" + options.workspaceName + ".service"
 	unitLink := filepath.Join(home, ".config/systemd/user", name)
-	unit := filepath.Join(filepath.Dir(filepath.Dir(selection.executable)), "share/dev-workspace/portal-serving", name)
+	root := filepath.Dir(filepath.Dir(selection.executable))
+	unit := filepath.Join(root, "share/dev-workspace/portal-serving", name)
 	selection.check = func() error {
-		return checkPortalServingSelection(options.hostProfile, profile, options.packageRoot, unitLink, unit)
+		if err := checkPortalServingSelection(options.hostProfile, profile, options.packageRoot, unitLink, unit); err != nil {
+			return err
+		}
+		if selection.freshManagedNew {
+			target, err := os.Readlink(filepath.Join(home, "bin", "dev-session"))
+			if err != nil || target != filepath.Join(root, "bin", "dev-session") {
+				return errPortalServingSelection
+			}
+		}
+		return nil
 	}
 	if err := selection.check(); err != nil {
 		return nil, err
@@ -75,7 +95,8 @@ func readPortalServingPair(options serveOptions) (*portalServingSelection, error
 	if err := checkPortalServingReader(decl.Reader, writer); err != nil {
 		return nil, err
 	}
-	return &portalServingSelection{executable: executable, reader: decl.Reader, writer: writer}, nil
+	return &portalServingSelection{executable: executable, reader: decl.Reader, writer: writer,
+		freshManagedNew: decl.FreshManagedNew}, nil
 }
 
 func checkPortalServingReader(reader, writer string) error {
@@ -100,7 +121,7 @@ func checkPortalServingReader(reader, writer string) error {
 
 func decodePortalServingDeclaration(raw []byte, options serveOptions) (portalServingDeclaration, error) {
 	var decl portalServingDeclaration
-	if decodeSnajpagentInstalledObject(raw, &decl, "schema", "workspaceName", "workspaceRoot", "runtimeRoot", "reader") != nil ||
+	if decodeSnajpagentInstalledValue(raw, &decl) != nil ||
 		decl.Schema != 1 || !workspaceNamePattern.MatchString(decl.WorkspaceName) ||
 		decl.WorkspaceName != options.workspaceName || decl.WorkspaceRoot != options.workspace ||
 		!canonicalAbsolutePath(decl.WorkspaceRoot) || decl.WorkspaceRoot == "/" ||
@@ -108,7 +129,127 @@ func decodePortalServingDeclaration(raw []byte, options serveOptions) (portalSer
 		decl.Reader != "" && !snajpagentStoreProgram(decl.Reader, "snajpagent") {
 		return portalServingDeclaration{}, errPortalServingSelection
 	}
+	fields := []string{"schema", "workspaceName", "workspaceRoot", "runtimeRoot", "reader"}
+	if decl.FreshManagedNew {
+		fields = append(fields, "freshManagedNew")
+	}
+	if requireSnajpagentInstalledFields(raw, fields) != nil {
+		return portalServingDeclaration{}, errPortalServingSelection
+	}
 	return decl, nil
+}
+
+func openFreshPortalServingSelection(options serveOptions) (*portalServingSelection, error) {
+	options.compatibleServing = true
+	selection, err := openPortalServingSelection(options)
+	if err != nil || !selection.freshManagedNew {
+		return nil, errPortalServingSelection
+	}
+	return selection, nil
+}
+
+func loadServePairedSnajpagentWriter(ctx context.Context, options serveOptions, selection *portalServingSelection) (*portalweb.SnajpagentPairedWriter, error) {
+	authority, err := loadInstalledSnajpagentNewAuthority()
+	if err != nil {
+		return nil, err
+	}
+	return preparePairedSnajpagentWriter(ctx, options, authority, selection)
+}
+
+func checkInstalledSnajpagentWriter(ctx context.Context, options serveOptions, authority snajpagentNewAuthority, app string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if app == options.packageRoot {
+		_, err := verifySnajpagentGatewayTurnsPackage(options, authority)
+		return err
+	}
+	selection, err := openFreshPortalServingSelection(options)
+	if err != nil || selection.executable != filepath.Join(app, "bin", "workspace-portal") {
+		return errPortalServingSelection
+	}
+	_, err = preparePairedSnajpagentWriter(ctx, options, authority, selection)
+	return err
+}
+
+func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, authority snajpagentNewAuthority,
+	selection *portalServingSelection) (*portalweb.SnajpagentPairedWriter, error) {
+	app := filepath.Dir(filepath.Dir(selection.executable))
+	original := options.packageRoot
+	replacement := options
+	replacement.packageRoot = app
+	paths, err := readSnajpagentTeamPaths(authority.HostHelper)
+	if err != nil || paths.HostProfile != options.hostProfile || authority.OwnerUID != os.Geteuid() ||
+		authority.WorkspaceRoot != options.workspace || authority.WorkspaceName != options.workspaceName {
+		return nil, errPortalServingSelection
+	}
+	check := func(ctx context.Context) error {
+		if err := selection.check(); err != nil {
+			return err
+		}
+		if err := paths.checkCurrent(ctx, original, authority, selection.writer); err != nil {
+			return err
+		}
+		_, err := verifySnajpagentGatewayTurnsPackageWith(replacement, authority, 0,
+			verifySnajpagentNewPackageFiles, snajpagentReadNative)
+		return err
+	}
+	if err := check(ctx); err != nil {
+		return nil, err
+	}
+	authoritative, err := agentteams.LoadInstalled(original)
+	proposed, nextErr := agentteams.LoadInstalled(app)
+	if err != nil || nextErr != nil || !authoritative.Managed || !proposed.Managed ||
+		authoritative.Catalog == nil || proposed.Catalog == nil ||
+		authoritative.Catalog.CatalogDigest != proposed.Catalog.CatalogDigest {
+		return nil, errPortalServingSelection
+	}
+	for _, marker := range []func(string) (bool, error){
+		supervisor.ReadManagedSessionMarker, supervisor.ReadNativeTeamMarker,
+		supervisor.ReadNativeTeamFallbackMarker, supervisor.ReadNativeTeamGoalsMarker, supervisor.ReadNativeDirectMarker,
+	} {
+		before, beforeErr := marker(original)
+		after, afterErr := marker(app)
+		if beforeErr != nil || afterErr != nil || before && !after {
+			return nil, errPortalServingSelection
+		}
+	}
+	native, err := snajpagentReadNative(app)
+	if err != nil {
+		return nil, err
+	}
+	selection.newWriter = native
+	servingDir := filepath.Join(paths.UserStateRoot, "portal-serving")
+	closed := filepath.Join(servingDir, fmt.Sprintf("%s-%x.closed", authority.WorkspaceName, sha256.Sum256([]byte(app))))
+	servingLock := filepath.Join(servingDir, authority.WorkspaceName+".lock")
+	return &portalweb.SnajpagentPairedWriter{PackageRoot: app, Check: check, Fresh: func(ctx context.Context) error {
+		if err := check(ctx); err != nil {
+			return err
+		}
+		// The portal can listen before its serving change is verified. The
+		// operator keeps the instance lock through readiness or rollback.
+		if err := checkPairedWriterIntakeLock(servingLock); err != nil {
+			return err
+		}
+		if _, err := os.Lstat(closed); !errors.Is(err, os.ErrNotExist) {
+			return errPortalServingSelection
+		}
+		return nil
+	}}, nil
+}
+
+func checkPairedWriterIntakeLock(path string) error {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return errPortalServingSelection
+	}
+	defer unix.Close(fd)
+	var info unix.Stat_t
+	if unix.Fstat(fd, &info) != nil || info.Mode&unix.S_IFMT != unix.S_IFREG ||
+		info.Uid != uint32(os.Geteuid()) || info.Mode&0777 != 0600 || unix.Flock(fd, unix.LOCK_SH|unix.LOCK_NB) != nil {
+		return errPortalServingSelection
+	}
+	return nil
 }
 
 func checkPortalServingSelection(profilePath string, profile communicationProfileIdentity, runtime, unitLink, unit string) error {

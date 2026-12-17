@@ -86,7 +86,7 @@ func (s *Server) withSnajpagentDeliveryClaim(ctx context.Context, transition *os
 		return proof, nil
 	}
 	lead, err := OpenSnajpagentReadyLead(ctx, scope, binding, authorize)
-	if err != nil || lead.Spec.Worker.ManagedNewV1 == "" || lead.Spec.Descriptor.AppStorePath != s.config.PackageRoot || lead.Owner != claim.Owner {
+	if err != nil || lead.Spec.Worker.ManagedNewV1 == "" || s.requireSnajpagentWriter(ctx, lead.Spec.Descriptor.AppStorePath) != nil || lead.Owner != claim.Owner {
 		return sessionlaunch.ErrHeld
 	}
 	if err := recheckSnajpagentReceiptAdmission(ctx, scope, authorize, first); err != nil {

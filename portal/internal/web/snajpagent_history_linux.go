@@ -298,7 +298,7 @@ func (s *Server) resolveSnajpagentHistory(ctx context.Context, request conversat
 		return target, err
 	}
 	instance := filepath.Join(runtime.services.HostStateRoot, "instances", custody.Spec.Descriptor.InstanceID)
-	if custody.Spec.InstanceDirectory != instance || custody.Spec.Descriptor.AppStorePath != s.config.PackageRoot ||
+	if custody.Spec.InstanceDirectory != instance || s.requireSnajpagentWriter(ctx, custody.Spec.Descriptor.AppStorePath) != nil ||
 		custody.Spec.Worker.WorkingDirectory != filepath.Join(binding.Workspace, "work", slug) ||
 		custody.Spec.WorkspaceUID != uint32(os.Geteuid()) {
 		return target, sessionlaunch.ErrConflict
@@ -1770,6 +1770,7 @@ type snajpagentHistoryLead struct {
 	teamHeld        bool
 	release         func()
 	authorityLost   bool
+	checkWriter     func(context.Context, string) error
 }
 
 func (lead *snajpagentHistoryLead) reopen(ctx context.Context, scope SnajpagentReceiptScope) (sessionlaunch.LeadCustody, error) {
@@ -1777,10 +1778,17 @@ func (lead *snajpagentHistoryLead) reopen(ctx context.Context, scope SnajpagentR
 }
 
 func (lead *snajpagentHistoryLead) reopenAdmitted(ctx context.Context, scope SnajpagentReceiptScope, admit SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error) {
+	var custody sessionlaunch.LeadCustody
+	var err error
 	if lead.team != nil {
-		return OpenSnajpagentTeamLead(ctx, scope, lead.binding, admit, lead.team)
+		custody, err = OpenSnajpagentTeamLead(ctx, scope, lead.binding, admit, lead.team)
+	} else {
+		custody, err = OpenSnajpagentReadyLead(ctx, scope, lead.binding, admit)
 	}
-	return OpenSnajpagentReadyLead(ctx, scope, lead.binding, admit)
+	if err == nil && lead.checkWriter != nil {
+		err = lead.checkWriter(ctx, custody.Spec.Descriptor.AppStorePath)
+	}
+	return custody, err
 }
 
 // Retained writer claims use the proved initial lead revision.
@@ -1924,7 +1932,7 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 	if err != nil || binding.Backend != snajpagentNewBackend || binding.State != "ready" {
 		return nil, sessionlaunch.ErrHeld
 	}
-	lead := &snajpagentHistoryLead{binding: binding, release: closeRuntime, runtimeLock: lockFile}
+	lead := &snajpagentHistoryLead{binding: binding, release: closeRuntime, runtimeLock: lockFile, checkWriter: s.requireSnajpagentWriter}
 	var verifyTeam sessionlaunch.TeamBindingRead
 	if s.snajpagentTeamPackageAvailable() || check != nil && s.snajpagentHistoryIssuer() != nil {
 		unlockTeam, verifyTeam, err = s.admitSnajpagentLeadTeam(ctx, scope, binding)
@@ -2008,7 +2016,7 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 		return nil, sessionlaunch.ErrHeld
 	}
 	instance := filepath.Join(s.snajpagentHistory.services.HostStateRoot, "instances", custody.Spec.Descriptor.InstanceID)
-	if custody.Spec.InstanceDirectory != instance || custody.Spec.Descriptor.AppStorePath != s.config.PackageRoot ||
+	if custody.Spec.InstanceDirectory != instance ||
 		custody.Spec.Worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", scope.Slug) ||
 		custody.Spec.WorkspaceUID == 0 || custody.Spec.WorkspaceUID != uint32(os.Geteuid()) {
 		return nil, sessionlaunch.ErrHeld

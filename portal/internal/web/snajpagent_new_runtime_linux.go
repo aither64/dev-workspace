@@ -118,7 +118,9 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 		if mode := runtime.gatewayTurns; mode != "" && ((mode != GatewayTurnsRead && mode != GatewayTurnsWrite) || installed.GatewayTextV1) {
 			return zero, sessionlaunch.ErrHeld
 		}
-		runtime.AppStorePath = s.config.PackageRoot
+		if runtime.AppStorePath == "" {
+			runtime.AppStorePath = s.config.PackageRoot
+		}
 		runtime.HostStateRoot = installed.HostStateRoot
 		runtime.HostHelper = installed.HostHelper
 		runtime.SelectionMenu = nil
@@ -127,9 +129,12 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 			runtime.SelectionMenu = &menu
 		}
 	}
-	if runtime.AppStorePath != s.config.PackageRoot || runtime.HostStateRoot == "/" ||
+	if runtime.HostStateRoot == "/" ||
 		!filepath.IsAbs(runtime.HostStateRoot) || filepath.Clean(runtime.HostStateRoot) != runtime.HostStateRoot {
 		return zero, sessionlaunch.ErrConflict
+	}
+	if err := s.requireSnajpagentWriter(ctx, runtime.AppStorePath); err != nil {
+		return zero, err
 	}
 
 	host, verify := runtime.host, runtime.verifyOwner
@@ -273,8 +278,11 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 }
 
 func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, runtime snajpagentNewRuntime, dotdir string, endpoint, boundEndpoint snajpagentInitialInputEndpoint, locks snajpagentTrackingLocks, receiptSHA string, transition *os.File) (_ sessionlaunch.Progress, resultErr error) {
-	if profile, err := filepath.EvalSymlinks(s.config.HostProfile); err != nil || profile != runtime.AppStorePath {
+	if profile, err := filepath.EvalSymlinks(s.config.HostProfile); err != nil || profile != s.config.PackageRoot {
 		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
+	}
+	if err := s.requireSnajpagentWriter(ctx, spec.Descriptor.AppStorePath); err != nil {
+		return sessionlaunch.Progress{}, err
 	}
 	if receipt.Request.Fork != nil {
 		return s.runSnajpagentForkLocked(ctx, controller, receipt, spec, runtime, dotdir, locks, receiptSHA, transition)

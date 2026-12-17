@@ -178,9 +178,56 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_fresh_portal_serving_keeps_cli_route_after_closing_intake
+    with_portal_serving_fixture(fresh: true) do |host, paths, commands|
+      original = File.readlink(paths.fetch(:profile))
+      entry = {'name' => 'fixture', 'root' => paths.fetch(:workspace)}
+      paired_cli = File.join(paths.fetch(:serving), 'bin/dev-session')
+      stock_cli = File.join(paths.fetch(:profile), 'bin/dev-session')
+      original_unit = './workspace-portal@.service'
+      File.symlink(original_unit, paths.fetch(:link))
+      host.send(:portal_serving, ['install'])
+      assert_equal(paired_cli, File.readlink(paths.fetch(:cli)))
+      assert_equal([original, original], host.send(:dispatch_serving_packages, entry, 'status'))
+      assert_equal([original, original], host.send(:dispatch_serving_packages, entry.merge('name' => 'other'), 'archive'))
+      assert_equal([original, paths.fetch(:serving)], host.send(:dispatch_serving_packages, entry, 'archive'))
+      commands.clear
+      host.send(:portal_serving, ['close-new'])
+      assert_empty(commands)
+      writer = Digest::SHA256.hexdigest(paths.fetch(:serving))
+      assert(File.file?(File.join(paths.fetch(:state), 'portal-serving', "fixture-#{writer}.closed")))
+      assert_equal([original, paths.fetch(:serving)], host.send(:dispatch_serving_packages, entry, 'revive'))
+
+      host.define_singleton_method(:require_no_paired_writer_references!) { |*_args| raise DevWorkspaceHost::Error, 'required' }
+      assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, ['restore']) }
+      assert_empty(commands)
+      assert_equal(paired_cli, File.readlink(paths.fetch(:cli)))
+      host.define_singleton_method(:require_no_paired_writer_references!) do |_declaration, _transition|
+        File.open(File.join(paths.fetch(:state), 'transition.lock'), File::RDONLY) do |probe|
+          raise 'restore inventory did not hold the exclusive transition' if probe.flock(File::LOCK_SH | File::LOCK_NB)
+        end
+      end
+      host.send(:portal_serving, ['restore'])
+      assert_equal(original_unit, File.readlink(paths.fetch(:link)))
+      assert_equal(stock_cli, File.readlink(paths.fetch(:cli)))
+      assert_equal(original, File.readlink(paths.fetch(:profile)))
+    end
+  end
+
+  def test_fresh_portal_serving_failed_start_restores_both_links
+    with_portal_serving_fixture(fresh: true) do |host, paths, _commands, service|
+      service[:candidate_fails] = true
+      original_cli = File.readlink(paths.fetch(:cli))
+      assert_match(/did not become ready/, assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, ['install']) }.message)
+      assert_equal(original_cli, File.readlink(paths.fetch(:cli)))
+      refute(File.symlink?(paths.fetch(:link)))
+      assert_equal('active', service[:state])
+    end
+  end
+
   private
 
-  def with_portal_serving_fixture
+  def with_portal_serving_fixture(fresh: false)
     Dir.mktmpdir('portal-serving-test') do |directory|
       runtime = make_package(directory, 'original')
       serving = make_package(directory, 'serving')
@@ -206,11 +253,16 @@ class WorkspaceHostTest < Minitest::Test
                                                "#{launcher} run-selected-portal %i"))
       link = File.join(units, unit)
       declaration = {'workspaceName' => 'fixture', 'workspaceRoot' => root, 'runtimeRoot' => runtime}
+      declaration['freshManagedNew'] = true if fresh
+      cli = File.join(directory, 'bin/dev-session')
+      FileUtils.mkdir_p(File.dirname(cli))
+      File.symlink(File.join(environment.fetch('DEV_WORKSPACES_PROFILE'), 'bin/dev-session'), cli)
       commands = []
       service = {state: 'active', ready_checks: 0}
       host = DevWorkspaceHost::Host.new(env: environment)
       host.define_singleton_method(:package_root) { serving }
       host.define_singleton_method(:portal_serving_declaration) { [declaration, unit, candidate, link] }
+      host.define_singleton_method(:serving_declaration_present?) { true }
       host.define_singleton_method(:portal_service_state) do |requested|
         raise 'foreign service' unless requested == unit
         {'ActiveState' => service.fetch(:state), 'MainPID' => service[:state] == 'active' ? '1' : '0', 'ControlPID' => '0'}
@@ -235,12 +287,16 @@ class WorkspaceHostTest < Minitest::Test
           raise 'profile transition admitted during portal serving selection' if lock.flock(File::LOCK_EX | File::LOCK_NB)
           raise 'portal startup cannot acquire its shared transition lock' unless lock.flock(File::LOCK_SH | File::LOCK_NB)
         end
+        File.open(File.join(environment.fetch('DEV_WORKSPACES_STATE'), 'portal-serving', 'fixture.lock'), File::RDONLY) do |lock|
+          raise 'fresh intake could use the pair before portal readiness' if lock.flock(File::LOCK_SH | File::LOCK_NB)
+        end
         selected = File.symlink?(link) && File.readlink(link) == candidate
         failed = selected ? service[:candidate_fails] : service[:stock_fails]
         service[:state] = failed ? 'failed' : 'active'
         service[:executable] = File.join(selected ? serving : runtime, 'bin/workspace-portal')
       end
-      yield host, {profile: environment.fetch('DEV_WORKSPACES_PROFILE'), other:, unit:, candidate:, link:}, commands, service
+      yield host, {profile: environment.fetch('DEV_WORKSPACES_PROFILE'), state: environment.fetch('DEV_WORKSPACES_STATE'),
+                   workspace: root, serving:, cli:, other:, unit:, candidate:, link:}, commands, service
     end
   end
 end

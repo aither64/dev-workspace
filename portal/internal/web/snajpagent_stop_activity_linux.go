@@ -289,7 +289,7 @@ func (s *Server) connectSnajpagentProtectedOwner(ctx context.Context, custody se
 func (s *Server) connectSnajpagentProvedOwner(ctx context.Context, custody sessionlaunch.LeadCustody, group string) (*sessionview.Client, func(context.Context) error, error) {
 	services := s.snajpagentHistory.services.protected
 	dotdir := filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir")
-	executable := filepath.Join(s.config.PackageRoot, "bin", "snajpagent")
+	executable := filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
 	connect := ownerlaunch.ConnectView
 	if services.direct != nil && services.direct.connect != nil {
 		connect = services.direct.connect
@@ -329,7 +329,7 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 	}
 	custody := op.lead.custody
 	dotdir := filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir")
-	executable := filepath.Join(s.config.PackageRoot, "bin", "snajpagent")
+	executable := filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
 	activity := &snajpagentStopActivity{ctx: op.ctx, id: op.identity, read: func(ctx context.Context) (backend.ActivitySnapshot, error) {
 		var withheld backend.ActivitySnapshot
 		group, err := op.proveSnapshot(nil)

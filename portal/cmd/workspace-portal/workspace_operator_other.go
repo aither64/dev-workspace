@@ -6,6 +6,8 @@ import (
 	"context"
 	"net"
 	"net/http"
+
+	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 )
 
 func nginxOperatorConnection() func(context.Context, net.Conn) context.Context { return nil }
@@ -14,6 +16,10 @@ func authenticatedWorkspaceRouter(next http.Handler) http.Handler { return next 
 
 func installedPortalOperatorConnection(serveOptions) func(context.Context, net.Conn) context.Context {
 	return nil
+}
+
+func loadServePairedSnajpagentWriter(context.Context, serveOptions, *portalServingSelection) (*portalweb.SnajpagentPairedWriter, error) {
+	return nil, errPortalServingSelection
 }
 
 func openPortalServingSelection(options serveOptions) (*portalServingSelection, error) {

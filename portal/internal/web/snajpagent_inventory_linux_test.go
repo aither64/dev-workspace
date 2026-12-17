@@ -38,6 +38,23 @@ func inventoryFixtureScope(s *Server) SnajpagentInventoryScope {
 
 func allowInventory(context.Context) error { return nil }
 
+func TestSnajpagentInventoryPairedWriterRelease(t *testing.T) {
+	server, input, runtime := managedNewFixture(t)
+	record, _, err := server.handoffManagedNew(t.Context(), managedTestRequestID, input, runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := inventoryFixtureScope(server)
+	scope.ReleaseApp = record.Managed.Package
+	if got := ReadSnajpagentInventory(t.Context(), scope, allowInventory); got.Disposition != "retained" {
+		t.Fatalf("release omitted an accepted reservation: %v", got)
+	}
+	scope.ReleaseApp = filepath.Join(t.TempDir(), "other")
+	if got := ReadSnajpagentInventory(t.Context(), scope, allowInventory); got.Disposition != "absent" {
+		t.Fatalf("release included an unrelated writer: %v", got)
+	}
+}
+
 func TestSnajpagentInventoryPortalTransitActivity(t *testing.T) {
 	for _, retained := range []bool{false, true} {
 		t.Run(fmt.Sprintf("retained=%t", retained), func(t *testing.T) {

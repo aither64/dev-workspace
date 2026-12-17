@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestPortalServingDeclaration(t *testing.T) {
@@ -17,10 +19,12 @@ func TestPortalServingDeclaration(t *testing.T) {
 	options := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: root}
 	valid := portalServingDeclaration{Schema: 1, WorkspaceName: options.workspaceName, WorkspaceRoot: options.workspace,
 		RuntimeRoot: root, Reader: reader}
-	for _, name := range []string{"exact", "original-reader", "other-workspace", "other-root", "other-runtime", "wrong-reader"} {
+	for _, name := range []string{"exact", "fresh-writer", "original-reader", "other-workspace", "other-root", "other-runtime", "wrong-reader"} {
 		t.Run(name, func(t *testing.T) {
 			decl := valid
 			switch name {
+			case "fresh-writer":
+				decl.FreshManagedNew = true
 			case "original-reader":
 				decl.Reader = ""
 			case "other-workspace":
@@ -37,7 +41,7 @@ func TestPortalServingDeclaration(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := decodePortalServingDeclaration(data, options)
-			if name == "exact" || name == "original-reader" {
+			if name == "exact" || name == "fresh-writer" || name == "original-reader" {
 				if err != nil || got != decl {
 					t.Fatalf("declared pair was refused: %v", err)
 				}
@@ -117,5 +121,29 @@ func TestPortalServingReaderRefusesOriginalNative(t *testing.T) {
 	}
 	if err := checkPortalServingReader("", writer); err != nil {
 		t.Fatalf("the optional reader was required: %v", err)
+	}
+}
+
+func TestPortalServingPairedIntakeWaitsForServingChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fixture.lock")
+	if err := checkPairedWriterIntakeLock(path); err == nil {
+		t.Fatal("fresh intake admitted without the workspace serving lock")
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPairedWriterIntakeLock(path); err == nil {
+		t.Fatal("fresh intake admitted while the serving operation was in progress")
+	}
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPairedWriterIntakeLock(path); err != nil {
+		t.Fatalf("completed serving selection held fresh intake: %v", err)
 	}
 }

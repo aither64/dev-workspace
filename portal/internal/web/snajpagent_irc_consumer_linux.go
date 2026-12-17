@@ -85,7 +85,7 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	group := op.Custody.Supervisor.ControlGroup
-	executable := filepath.Join(config.PackageRoot, "bin", "snajpagent")
+	executable := filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
 	var client *sessionview.Client
 	var checkPeer func(context.Context) error
 	if !automatic && (!lookup || request.Address != "lead") {
@@ -320,7 +320,7 @@ func (s *Server) snajpagentRetainedIRC(ctx context.Context, w http.ResponseWrite
 			return errors.Join(op.Check(ctx), checkSnajpagentIRCMember(ctx, op, member, proof))
 		}
 	}
-	executable := filepath.Join(config.PackageRoot, "bin", "snajpagent")
+	executable := filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
 	client, peer, err := ownerlaunch.ConnectView(ctx, caller.Identity.Directory, executable, owner, group)
 	if err != nil {
 		return err

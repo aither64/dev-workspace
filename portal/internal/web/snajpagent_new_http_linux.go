@@ -588,7 +588,8 @@ func (s *Server) managedPreparationStatus(ctx context.Context, transition *os.Fi
 				s.snajpagentNewTeamAvailableFor(ctx, record.Managed.Identity)
 			return status, nil
 		}
-		runtime.AppStorePath, runtime.HostStateRoot = s.managedNewRuntimeScope(runtime)
+		_, runtime.HostStateRoot = s.managedNewRuntimeScope(runtime)
+		runtime.AppStorePath = record.Managed.Package
 		spec := newSnajpagentLaunchSpec(record.managedReceipt(), runtime)
 		controller := &sessionlaunch.Controller{
 			Bindings: session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace},

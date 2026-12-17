@@ -414,7 +414,7 @@ func (s *Server) openSnajpagentArchiveLead(ctx context.Context, scope Snajpagent
 		lead, err = OpenSnajpagentTeamLead(ctx, scope, binding, frozen, access.team.verify)
 	}
 	if err != nil || lead.Spec.Worker.ManagedNewV1 == "" ||
-		lead.Spec.Descriptor.AppStorePath != s.config.PackageRoot || lead.Spec.WorkspaceUID == 0 ||
+		s.requireSnajpagentWriter(ctx, lead.Spec.Descriptor.AppStorePath) != nil || lead.Spec.WorkspaceUID == 0 ||
 		lead.Spec.WorkspaceUID != uint32(os.Geteuid()) ||
 		lead.Spec.InstanceDirectory != filepath.Join(services.hostRoot, "instances", lead.Spec.Descriptor.InstanceID) ||
 		lead.Spec.Worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", scope.Slug) {

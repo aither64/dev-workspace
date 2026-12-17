@@ -57,9 +57,20 @@ type SnajpagentTeamConfig struct {
 	AuthorityDir            string
 	Catalog                 *agentteams.Catalog
 	Check                   func(context.Context, *os.File, bool) error
+	CheckWriterPackage      func(context.Context, string) error
 	CheckGoalPolicy         func(context.Context) error
 	CheckDirectProviderMenu func(context.Context) error
 	IRCWatchPaths           []string
+}
+
+func (c SnajpagentTeamConfig) checkWriterPackage(ctx context.Context, app string) error {
+	if c.CheckWriterPackage != nil {
+		return c.CheckWriterPackage(ctx, app)
+	}
+	if app != c.PackageRoot {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	return ctx.Err()
 }
 
 // SnajpagentTeamScope keeps the exact current Team and receipt under the
@@ -237,11 +248,12 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 		return nil, err
 	}
 	spec := operation.Custody.Spec
-	if spec.Descriptor.AppStorePath != config.PackageRoot || spec.WorkspaceUID != uint32(os.Geteuid()) ||
+	if config.checkWriterPackage(ctx, spec.Descriptor.AppStorePath) != nil || spec.WorkspaceUID != uint32(os.Geteuid()) ||
 		spec.InstanceDirectory != filepath.Join(config.HostStateRoot, "instances", spec.Descriptor.InstanceID) ||
 		spec.Worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", scope.Slug) {
 		return nil, teamruntime.ErrSnajpagentTeamHeld
 	}
+	operation.config.PackageRoot = spec.Descriptor.AppStorePath
 	return operation, operation.Check(ctx)
 }
 
@@ -253,6 +265,11 @@ func (s *SnajpagentTeamScope) Check(ctx context.Context) error {
 	}
 	if err := s.config.Check(ctx, s.transition, s.write); err != nil {
 		return err
+	}
+	if app := s.Custody.Spec.Descriptor.AppStorePath; app != "" {
+		if err := s.config.checkWriterPackage(ctx, app); err != nil {
+			return err
+		}
 	}
 	if lifecycle, err := session.PendingLifecycle(scope.Workspace, scope.Slug); err != nil || lifecycle != "" ||
 		session.RequireNoPendingRemoval(scope.Workspace, scope.Slug, scope.UserStateRoot) != nil {

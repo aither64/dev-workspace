@@ -286,6 +286,22 @@ instance link when one existed and returns to template lookup otherwise.
 Restore the ordinary unit before a later runtime transition. Reopen expired
 browser scopes through the workspace landing page.
 
+After qualification of managed creation and lifecycle together, a serving
+package may declare `freshManagedNew = true`. New managed sessions then
+reserve its complete supervisor and native writer. Existing reservations
+and sessions still use their original writer. Install updates the portal unit
+and the product-managed `~/bin/dev-session` link, which must already point
+to the original profile's command. Managed commands carry the original
+profile generation and use retained custody to select the helper.
+
+`portal-serving close-new` closes intake for that serving package while
+retaining its existing sessions and command routing. `portal-serving restore`
+requires an exclusive inventory that proves the serving package has no
+retained writer dependencies. A paired install opens fresh intake after
+the portal passes its readiness check. Startup compensation restores both
+the instance unit and command links. Keep both package roots available
+through completion and recovery.
+
 ## Source verification
 
 ```sh

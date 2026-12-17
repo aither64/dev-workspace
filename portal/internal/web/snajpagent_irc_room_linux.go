@@ -37,6 +37,7 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 		return err
 	}
 	defer func() { result = errors.Join(result, op.Close(ctx)) }()
+	config = op.config
 	grant, err := snajpagentRoomCohort(ctx, op, team)
 	if err != nil {
 		return err

@@ -110,7 +110,7 @@ func (s *Server) preflightSnajpagentNew(ctx context.Context, transition *os.File
 	commitment, err := receipt.managedCommitment()
 	if store.managed == nil || progress.Phase != sessionlaunch.LeadProved || progress.Input != (sessionview.Receipt{}) ||
 		binding.Revision != 2 || binding.State != "creating" || s.config.PackageRoot == "" ||
-		spec.Descriptor.AppStorePath != s.config.PackageRoot ||
+		s.requireSnajpagentWriter(ctx, spec.Descriptor.AppStorePath) != nil ||
 		receipt.validate(s.config.WorkspaceName, s.config.Workspace, receipt.Request.Slug) != nil ||
 		!matchesSnajpagentSpec(receipt, spec) || err != nil || spec.Worker.ManagedNewV1 != commitment {
 		return sessionlaunch.ErrHeld
@@ -178,7 +178,7 @@ func (s *Server) checkSnajpagentWriterTarget(ctx context.Context, transition *os
 		len(binding.Conversations) != 1 || binding.Conversations[0] != (session.BackendConversation{
 		Address: ref.Member, Incarnation: ref.Incarnation, NativeID: ref.NativeID, State: "ready",
 	}) || owner != lead.Owner || ref.NativeID != owner.SessionID || target.Generation != owner.InstanceID ||
-		lead.Spec.Descriptor.AppStorePath != s.config.PackageRoot {
+		s.requireSnajpagentWriter(ctx, lead.Spec.Descriptor.AppStorePath) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	if err := s.requireRegisteredWorkspace(ctx, transition); err != nil {

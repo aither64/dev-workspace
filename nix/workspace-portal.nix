@@ -65,7 +65,8 @@ let
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "freshManagedNew" ]) (builtins.attrNames portalServing)
+      && builtins.isBool (portalServing.freshManagedNew or false)
       && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
       && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
       && lib.isDerivation portalServing.runtimePackage
@@ -76,12 +77,12 @@ let
         && (reader.package.sourceRevision or null) == reader.revision
       ))
     ) "portal serving requires one exact workspace, runtime and optional reviewed reader";
-    writeText "workspace-portal-serving.json" (builtins.toJSON {
+    writeText "workspace-portal-serving.json" (builtins.toJSON ({
       schema = 1;
       inherit (portalServing) workspaceName workspaceRoot;
       runtimeRoot = toString portalServing.runtimePackage;
       reader = if reader == null then "" else "${reader.package}/bin/snajpagent";
-    });
+    } // lib.optionalAttrs (portalServing.freshManagedNew or false) { freshManagedNew = true; }));
   snajpagentRuntimeManifest = writeText "dev-workspace-snajpagent-runtime.json" (builtins.toJSON {
     schema = 1;
     host_launcher_contract = 1;

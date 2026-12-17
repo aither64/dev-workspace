@@ -1892,24 +1892,30 @@ module DevWorkspaceHost
 
     def dispatch(argv, _program)
       if %w[-h --help].include?(argv.first)
-        exec(File.join(package_root, 'libexec/workspace-portal/dev-session'), *argv)
+        package = serving_declaration_present? ? File.realpath(@profile) : package_root
+        exec(File.join(package, 'libexec/workspace-portal/dev-session'), *argv)
       end
 
       name = extract_workspace_option!(argv)
       entry = registry.select(name:, cwd: Dir.pwd, environment_name: @env['DEV_WORKSPACE_NAME'])
+      runtime_package, command_package = dispatch_serving_packages(entry, argv.first)
       if argv.first == 'coordination'
+        if runtime_package != package_root
+          exec(File.join(runtime_package, 'bin/dev-session'), '--workspace', entry.fetch('name'), *argv)
+        end
         coordination_session_command(entry, argv.drop(1))
         return
       end
       if %w[archive delete revive auto-archive].include?(argv.first)
         if (inherited = inherited_exclusive_transition_file)
           environment, command, arguments = dev_session_invocation(
-            entry, argv, transition_lock: false, borrowed_transition: inherited
+            entry, argv, transition_lock: false, borrowed_transition: inherited,
+            package: runtime_package, command_package:
           )
           system_env!(environment, command, *arguments, pass_fds: [inherited])
         else
           environment, private_command, arguments = dev_session_invocation(
-            entry, argv, transition_lock: true
+            entry, argv, transition_lock: true, package: runtime_package, command_package:
           )
           exec_with_workspace(entry, private_command, *arguments, environment:)
         end
@@ -1918,21 +1924,22 @@ module DevWorkspaceHost
       environment, private_command, arguments = dev_session_invocation(
         entry,
         argv,
-        transition_lock: true
+        transition_lock: true, package: runtime_package, command_package:
       )
       exec_with_workspace(entry, private_command, *arguments, environment:)
     end
 
-    def dev_session_invocation(entry, argv, transition_lock:, package: package_root, borrowed_transition: nil)
+    def dev_session_invocation(entry, argv, transition_lock:, package: package_root, command_package: package, borrowed_transition: nil)
       runtime = instance_runtime(entry)
       FileUtils.mkdir_p(runtime.fetch(:authority), mode: 0o700)
-      version = codex_version(active_codex)
-      private_command = File.join(package, 'libexec/workspace-portal/dev-session')
+      codex = package == package_root ? active_codex : active_codex(package)
+      version = codex_version(codex)
+      private_command = File.join(command_package, 'libexec/workspace-portal/dev-session')
       arguments = [
         '--require-runtime', '--workspace', entry.fetch('root'),
         '--host-profile', @profile, '--expected-host-generation', package,
         '--authority-dir', runtime.fetch(:authority), '--tmux-socket', runtime.fetch(:tmux),
-        '--codex-command', active_codex, '--codex-socket', runtime.fetch(:codex),
+        '--codex-command', codex, '--codex-socket', runtime.fetch(:codex),
         '--codex-version', version, '--portal-command', File.join(package, 'bin/workspace-portal'),
         '--portal-base-url', "https://#{entry.fetch('hostname')}",
       ]
@@ -1961,7 +1968,7 @@ module DevWorkspaceHost
         'DEV_WORKSPACE_SAVED_SCOPE' => '1',
         'DEV_WORKSPACES_STATE' => @state
       )
-      if %w[attach archive revive delete].include?(argv.first)
+      if %w[attach archive revive delete].include?(argv.first) || command_package != package
         environment['DEV_WORKSPACES_CONFIG'] = File.expand_path(@config)
       end
       [environment, private_command, arguments]
@@ -2060,7 +2067,7 @@ module DevWorkspaceHost
       )
     end
 
-    def run_portal(argv, runtime_package: package_root, compatible_serving: false)
+    def run_portal(argv, runtime_package: package_root, compatible_serving: false, cli_package: runtime_package)
       entry = instance_argument(argv, 'run-portal')
       runtime = instance_runtime(entry)
       workspace = workspace_configuration(entry)
@@ -2078,7 +2085,7 @@ module DevWorkspaceHost
         '--workspace', entry.fetch('root'), '--base-url', "https://#{entry.fetch('hostname')}",
         '--display-label', workspace.fetch('displayLabel'),
         '--host-label', workspace.fetch('hostLabel'),
-        '--unix-socket', runtime.fetch(:portal), '--dev-session', File.join(runtime_package, 'bin/dev-session'),
+        '--unix-socket', runtime.fetch(:portal), '--dev-session', File.join(cli_package, 'bin/dev-session'),
         '--authority-dir', runtime.fetch(:authority), '--user-state-root', @state,
         '--package-root', runtime_package, '--workspace-name', entry.fetch('name'),
         '--registration-marker', registration_marker_path(entry),
@@ -2112,7 +2119,9 @@ module DevWorkspaceHost
       root = File.realpath(package_root)
       path = File.join(root, 'share/dev-workspace/portal-serving.json')
       data = parse_strict_json_object(File.binread(path, 16 * 1024 + 1), 'portal serving declaration', 16 * 1024)
-      valid = data.keys.sort == %w[reader runtimeRoot schema workspaceName workspaceRoot] &&
+      fields = %w[reader runtimeRoot schema workspaceName workspaceRoot]
+      fields << 'freshManagedNew' if data['freshManagedNew'] == true
+      valid = data.keys.sort == fields.sort &&
               data['schema'] == 1 && data['workspaceName'].is_a?(String) && NAME.match?(data['workspaceName']) &&
               data['workspaceRoot'].is_a?(String) && data['runtimeRoot'].is_a?(String) &&
               data['reader'].is_a?(String) && canonical_absolute_path?(data['workspaceRoot']) &&
@@ -2129,6 +2138,35 @@ module DevWorkspaceHost
       end
 
       [data, unit, unit_file, unit_link]
+    end
+
+    def serving_declaration_present?
+      File.file?(File.join(package_root, 'share/dev-workspace/portal-serving.json'))
+    end
+
+    def dispatch_serving_packages(entry, command)
+      return [package_root, package_root] unless serving_declaration_present?
+
+      declaration, _, unit_file, unit_link = portal_serving_declaration
+      original = File.realpath(@profile)
+      unless declaration['freshManagedNew'] && entry.fetch('name') == declaration.fetch('workspaceName') &&
+             %w[attach worktree team archive delete revive].include?(command)
+        return [original, original]
+      end
+      require_portal_serving_runtime!(declaration)
+      unless File.symlink?(unit_link) && File.readlink(unit_link) == unit_file &&
+             File.symlink?(serving_cli_link) && File.readlink(serving_cli_link) == serving_cli_target
+        raise Error, 'paired managed session commands are not selected'
+      end
+      [original, package_root]
+    end
+
+    def serving_cli_link
+      File.join(@home, 'bin/dev-session')
+    end
+
+    def serving_cli_target
+      File.join(package_root, 'bin/dev-session')
     end
 
     def require_portal_serving_runtime!(declaration)
@@ -2149,18 +2187,27 @@ module DevWorkspaceHost
         raise Error, 'portal serving selection is not installed for this workspace'
       end
       runtime = require_portal_serving_runtime!(declaration)
-      run_portal(argv, runtime_package: runtime, compatible_serving: true)
+      if declaration['freshManagedNew']
+        unless File.symlink?(serving_cli_link) && File.readlink(serving_cli_link) == serving_cli_target
+          raise Error, 'paired managed session commands are not selected'
+        end
+        run_portal(argv, runtime_package: runtime, compatible_serving: true, cli_package: package_root)
+      else
+        run_portal(argv, runtime_package: runtime, compatible_serving: true)
+      end
     end
 
     def portal_serving(argv)
-      unless [%w[install], %w[restore]].include?(argv)
-        raise Error, 'Usage: workspace-portal-serving portal-serving install|restore'
+      unless [%w[install], %w[restore], %w[close-new]].include?(argv)
+        raise Error, 'Usage: workspace-portal-serving portal-serving install|restore|close-new'
       end
-      installing = argv.fetch(0) == 'install'
+      action = argv.fetch(0)
       declaration, unit, unit_file, unit_link = portal_serving_declaration
-      # Portal startup takes the transition lock shared before opening IPC.
-      # Keep the generation stable while serializing this instance separately.
-      with_candidate_generation_lock(mode: File::LOCK_SH) do
+      paired = declaration['freshManagedNew'] == true
+      # Withdraw a paired writer only under the exclusive inventory lock.
+      # The portal needs a shared transition lock before it binds its socket.
+      mode = paired && action != 'install' ? File::LOCK_EX : File::LOCK_SH
+      with_candidate_generation_lock(mode:) do |transition|
         runtime = require_portal_serving_runtime!(declaration)
         raise Error, 'workspace runtime transition is pending' if pending_codex_update
 
@@ -2171,30 +2218,47 @@ module DevWorkspaceHost
           raise Error, 'workspace portal serving change is already in progress' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
 
           origin = File.join(directory, "#{name}-#{Digest::SHA256.hexdigest(unit_file)}.unit.json")
-          change_portal_serving(declaration, runtime, unit, unit_file, unit_link, origin:, installing:)
+          change_portal_serving(declaration, runtime, unit, unit_file, unit_link, origin:, action:, transition:)
         end
       end
     end
 
-    def change_portal_serving(declaration, runtime, unit, unit_file, unit_link, origin:, installing:)
+    def change_portal_serving(declaration, runtime, unit, unit_file, unit_link, origin:, action:, transition:)
+      installing = action == 'install'
+      paired = declaration['freshManagedNew'] == true
       stock = File.join(runtime, 'share/systemd/user/workspace-portal@.service')
       stock_link = File.join(File.dirname(unit_link), 'workspace-portal@.service')
       unless File.file?(stock) && File.realpath(stock_link) == stock
         raise Error, 'original workspace portal unit is unavailable'
       end
-      previous_link = File.readlink(unit_link) if File.symlink?(unit_link)
+      previous_link = portal_serving_link_target(unit_link)
       selected = previous_link == unit_file
       stock_targets = [stock, stock_link, File.join(@profile, 'share/systemd/user/workspace-portal@.service')]
-      if (previous_link.nil? && File.exist?(unit_link)) ||
-         !selected && !portal_serving_stock_target?(previous_link, unit_link, stock_targets)
+      unless selected || portal_serving_stock_target?(previous_link, unit_link, stock_targets)
         raise Error, 'portal serving selection does not own the installed unit'
       end
 
+      if paired
+        normal_cli = File.join(@profile, 'bin/dev-session')
+        previous_cli = portal_serving_link_target(serving_cli_link)
+        unless [normal_cli, serving_cli_target].include?(previous_cli)
+          raise Error, 'portal serving selection does not own the dev-session link'
+        end
+      end
+      if action == 'close-new'
+        unless paired && selected && previous_cli == serving_cli_target
+          raise Error, 'paired managed New is not selected'
+        end
+
+        close_paired_managed_new(declaration.fetch('workspaceName'))
+        return
+      end
       saved = read_portal_serving_origin(origin, unit_link, stock_targets)
       if (selected && !saved) || (!selected && saved && saved.fetch('target') != previous_link)
         raise Error, 'original workspace portal link cannot be verified'
       end
-      next_link = installing ? unit_file : (saved ? saved.fetch('target') : previous_link)
+      require_no_paired_writer_references!(declaration, transition) if paired && !installing
+
       entry = instance_argument([declaration.fetch('workspaceName')], 'portal-serving')
       socket = instance_runtime(entry).fetch(:portal)
       if installing
@@ -2208,12 +2272,15 @@ module DevWorkspaceHost
       end
       running = state.fetch('ActiveState') == 'active'
       desired = File.join(installing ? package_root : runtime, 'bin/workspace-portal')
-      if previous_link == next_link && portal_serving_ready?(unit, state, desired, socket)
+      next_link = installing ? unit_file : (saved ? saved.fetch('target') : previous_link)
+      next_cli = installing ? serving_cli_target : normal_cli if paired
+      if previous_link == next_link && previous_cli == next_cli && portal_serving_ready?(unit, state, desired, socket)
         retire_portal_serving_origin(origin, unit_link) if !installing && saved
         return
       end
 
       atomic_private_file(origin, JSON.generate('target' => previous_link) + "\n") if installing && !saved
+      profile = profile_link_token
       start_attempted = false
       begin
         stop_portal_serving_unit!(unit) if running
@@ -2221,9 +2288,9 @@ module DevWorkspaceHost
         if previous_link != next_link
           next_link ? atomic_symlink(next_link, unit_link) : remove_exact_link(unit_link, unit_file)
         end
-        unless (File.symlink?(unit_link) ? File.readlink(unit_link) == next_link : next_link.nil? && !File.exist?(unit_link))
-          raise Error, 'workspace portal unit link did not change'
-        end
+        atomic_symlink(next_cli, serving_cli_link) if previous_cli != next_cli
+        share_portal_serving_transition!(transition)
+        require_portal_serving_cut!(declaration, profile, unit_link, [next_link], [next_cli])
         system! 'systemctl', '--user', 'daemon-reload'
         start_attempted = true
         system! 'systemctl', '--user', 'start', unit
@@ -2231,12 +2298,16 @@ module DevWorkspaceHost
       rescue StandardError => primary
         errors = []
         capture_recovery_error(errors, 'failed to restore the previous workspace portal') do
+          require_portal_serving_cut!(declaration, profile, unit_link, [previous_link, next_link], [previous_cli, next_cli])
           stop_portal_serving_unit!(unit) if start_attempted
           if previous_link
             atomic_symlink(previous_link, unit_link)
           else
             remove_exact_link(unit_link, unit_file)
           end
+          atomic_symlink(previous_cli, serving_cli_link) if previous_cli != next_cli
+          share_portal_serving_transition!(transition)
+          require_portal_serving_cut!(declaration, profile, unit_link, [previous_link], [previous_cli])
           system! 'systemctl', '--user', 'daemon-reload'
           if running
             executable = File.join(selected ? package_root : runtime, 'bin/workspace-portal')
@@ -2249,6 +2320,36 @@ module DevWorkspaceHost
         raise Error, ([primary.message] + errors).join('; ')
       end
       retire_portal_serving_origin(origin, unit_link) if !installing && saved
+    end
+
+    def portal_serving_link_target(path)
+      File.readlink(path)
+    rescue Errno::ENOENT
+      nil
+    rescue Errno::EINVAL
+      raise Error, 'portal serving selection does not own the installed link'
+    end
+
+    def share_portal_serving_transition!(transition)
+      return if @inventory_lock_mode == File::LOCK_SH
+
+      raise Error, 'workspace portal transition lock changed' unless transition.flock(File::LOCK_SH)
+      @inventory_lock_mode = File::LOCK_SH
+    end
+
+    def require_portal_serving_cut!(declaration, profile, unit_link, unit_targets, cli_targets)
+      require_portal_serving_runtime!(declaration)
+      unless profile && profile_link_token == profile && unit_targets.include?(portal_serving_link_target(unit_link)) &&
+             (!declaration['freshManagedNew'] || cli_targets.include?(portal_serving_link_target(serving_cli_link)))
+        raise Error, 'workspace portal service selection changed'
+      end
+    end
+
+    def close_paired_managed_new(name)
+      writer = Digest::SHA256.hexdigest(File.realpath(package_root))
+      closed = File.join(@state, 'portal-serving', "#{name}-#{writer}.closed")
+      File.open(closed, File::WRONLY | File::CREAT | File::NOFOLLOW, 0o600) { |file| file.fsync }
+      File.open(File.dirname(closed), File::RDONLY) { |dir| dir.fsync }
     end
 
     def portal_serving_stock_target?(target, unit_link, stock_targets)
@@ -2330,6 +2431,22 @@ module DevWorkspaceHost
       end
     rescue SystemCallError
       false
+    end
+
+    def require_no_paired_writer_references!(declaration, transition)
+      entry = instance_argument([declaration.fetch('workspaceName')], 'portal-serving')
+      root = File.realpath(package_root)
+      args = [
+        File.join(root, 'bin/workspace-portal'), 'snajpagent-runtime', 'retained-inventory', '--paired-writer-release',
+        '--workspace', entry.fetch('root'), '--workspace-name', entry.fetch('name'),
+        '--registry', File.expand_path(@config), '--state-root', File.expand_path(@state),
+        '--package-root', root, '--host-profile', File.expand_path(@profile),
+        '--transition-lock', File.expand_path(transition_lock_file), '--lock-mode', 'exclusive',
+        '--profile-identity', JSON.generate(snajpagent_profile_identity)
+      ]
+      unless run_retained_snajpagent_reader(args, transition, retained_snajpagent_deadline(stopped_proofs: false)) == 'absent'
+        raise Error, 'the paired writer is still required by retained managed sessions'
+      end
     end
 
     def workspace_configuration(entry, registered: true)
@@ -5014,13 +5131,13 @@ module DevWorkspaceHost
     # same transition lock. No other command can enter from a candidate.
     def with_candidate_generation_lock(mode: File::LOCK_EX)
       observed_profile = profile_link_token
-      with_transition_lock(mode) do
+      with_transition_lock(mode) do |transition|
         unless observed_profile && profile_link_token == observed_profile &&
                File.symlink?(@profile) &&
                File.executable?(File.join(File.realpath(@profile), 'bin/workspace-host'))
           raise Error, 'selected workspace package changed or is unavailable; rerun the switch'
         end
-        yield
+        yield transition
       end
     end
 

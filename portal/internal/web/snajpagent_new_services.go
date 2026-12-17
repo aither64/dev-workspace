@@ -57,6 +57,9 @@ type SnajpagentNewServices struct {
 	// OpenHistoryReader qualifies a passive display helper for the proved writer.
 	// A nil callback keeps the original reader and grants no live display mode.
 	OpenHistoryReader func(context.Context, string) (string, error)
+	// PairedWriter admits the independently qualified serving app for managed
+	// New. A persisted reservation selects its writer on every continuation.
+	PairedWriter *SnajpagentPairedWriter
 	// CheckStop admits a fresh protected Stop. CheckStopRecovery admits only
 	// reconciliation of an exact retained Stop slot. Both are installed Web
 	// checks and grant nothing to CLI or legacy callers.
@@ -116,6 +119,12 @@ type SnajpagentNewServices struct {
 
 	// Tests supply an isolated catalog. The installed default is host-owned.
 	readProviderCatalog func() (codexproviders.Catalog, error)
+}
+
+type SnajpagentPairedWriter struct {
+	PackageRoot string
+	Check       func(context.Context) error
+	Fresh       func(context.Context) error
 }
 
 func (s *Server) snajpagentGatewayTurns() GatewayTurnsMode {
