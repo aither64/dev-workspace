@@ -195,7 +195,11 @@ class WorkspaceHostTest < Minitest::Test
       host.send(:portal_serving, ['close-new'])
       assert_empty(commands)
       writer = Digest::SHA256.hexdigest(paths.fetch(:serving))
-      assert(File.file?(File.join(paths.fetch(:state), 'portal-serving', "fixture-#{writer}.closed")))
+      intake = File.join(paths.fetch(:state), 'portal-serving', "fixture-#{writer}")
+      assert(File.file?("#{intake}.closed"))
+      host.send(:portal_serving, ['install'])
+      assert_empty(commands)
+      assert(File.file?("#{intake}.closed"))
       assert_equal([original, paths.fetch(:serving)], host.send(:dispatch_serving_packages, entry, 'revive'))
 
       host.define_singleton_method(:require_no_paired_writer_references!) { |*_args| raise DevWorkspaceHost::Error, 'required' }
@@ -211,6 +215,37 @@ class WorkspaceHostTest < Minitest::Test
       assert_equal(original_unit, File.readlink(paths.fetch(:link)))
       assert_equal(stock_cli, File.readlink(paths.fetch(:cli)))
       assert_equal(original, File.readlink(paths.fetch(:profile)))
+      refute(File.exist?("#{intake}.ready"))
+      assert(File.file?("#{intake}.closed"))
+    end
+  end
+
+  def test_fresh_portal_serving_resumes_after_start_without_readiness
+    %w[daemon-reload start].each do |interrupted|
+      with_portal_serving_fixture(fresh: true) do |host, paths, commands, service|
+        runtime = File.readlink(paths.fetch(:profile))
+        writer = paths.fetch(:serving)
+        state = File.join(paths.fetch(:state), 'portal-serving')
+        ready = File.join(state, "fixture-#{Digest::SHA256.hexdigest(writer)}.ready")
+        service[:interrupt_command] = interrupted
+
+        assert_raises(Interrupt) { host.send(:portal_serving, ['install']) }
+        assert_equal(interrupted == 'start' ? 'active' : 'inactive', service[:state])
+        assert_equal(paths.fetch(:candidate), File.readlink(paths.fetch(:link)))
+        assert_equal(File.join(writer, 'bin/dev-session'), File.readlink(paths.fetch(:cli)))
+        refute(File.exist?(ready))
+        assert_equal(0, service[:ready_checks])
+        File.open(File.join(state, 'fixture.lock'), File::RDONLY) do |lock|
+          assert(lock.flock(File::LOCK_SH | File::LOCK_NB))
+        end
+
+        commands.clear
+        host.send(:portal_serving, ['install'])
+        assert_equal(interrupted == 'start' ? [] : %w[daemon-reload start], commands.map { |command| command.fetch(2) })
+        assert_equal(1, service[:ready_checks])
+        assert_equal(['fixture', paths.fetch(:workspace), runtime, writer, ''].join("\n"), File.binread(ready))
+        assert_equal(0o600, File.stat(ready).mode & 0o777)
+      end
     end
   end
 
@@ -222,6 +257,7 @@ class WorkspaceHostTest < Minitest::Test
       assert_equal(original_cli, File.readlink(paths.fetch(:cli)))
       refute(File.symlink?(paths.fetch(:link)))
       assert_equal('active', service[:state])
+      assert_empty(Dir.glob(File.join(paths.fetch(:state), 'portal-serving', '*.ready')))
     end
   end
 
@@ -281,7 +317,12 @@ class WorkspaceHostTest < Minitest::Test
       host.define_singleton_method(:system!) do |*arguments|
         commands << arguments
         service[:state] = 'inactive' if arguments[2] == 'stop'
-        next unless arguments[2] == 'start'
+        interrupted = service[:interrupt_command] == arguments[2]
+        service.delete(:interrupt_command) if interrupted
+        unless arguments[2] == 'start'
+          raise Interrupt if interrupted
+          next
+        end
 
         File.open(File.join(environment.fetch('DEV_WORKSPACES_STATE'), 'transition.lock'), File::RDONLY) do |lock|
           raise 'profile transition admitted during portal serving selection' if lock.flock(File::LOCK_EX | File::LOCK_NB)
@@ -294,6 +335,7 @@ class WorkspaceHostTest < Minitest::Test
         failed = selected ? service[:candidate_fails] : service[:stock_fails]
         service[:state] = failed ? 'failed' : 'active'
         service[:executable] = File.join(selected ? serving : runtime, 'bin/workspace-portal')
+        raise Interrupt if interrupted
       end
       yield host, {profile: environment.fetch('DEV_WORKSPACES_PROFILE'), state: environment.fetch('DEV_WORKSPACES_STATE'),
                    workspace: root, serving:, cli:, other:, unit:, candidate:, link:}, commands, service

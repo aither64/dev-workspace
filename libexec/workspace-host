@@ -2274,13 +2274,27 @@ module DevWorkspaceHost
       desired = File.join(installing ? package_root : runtime, 'bin/workspace-portal')
       next_link = installing ? unit_file : (saved ? saved.fetch('target') : previous_link)
       next_cli = installing ? serving_cli_target : normal_cli if paired
+      profile = profile_link_token
+      ready = paired_managed_new_state_path(declaration.fetch('workspaceName'), 'ready') if paired
+      confirm_ready = if paired && installing
+                        lambda do
+                          require_portal_serving_cut!(declaration, profile, unit_link, [next_link], [next_cli])
+                          receipt = [entry.fetch('name'), entry.fetch('root'), runtime, File.realpath(package_root), ''].join("\n")
+                          atomic_private_file(ready, receipt)
+                        rescue StandardError
+                          withdraw_paired_managed_new_ready(ready)
+                          raise
+                        end
+                      end
       if previous_link == next_link && previous_cli == next_cli && portal_serving_ready?(unit, state, desired, socket)
+        confirm_ready&.call
+        withdraw_paired_managed_new_ready(ready) if paired && !installing
         retire_portal_serving_origin(origin, unit_link) if !installing && saved
         return
       end
 
+      withdraw_paired_managed_new_ready(ready) if paired
       atomic_private_file(origin, JSON.generate('target' => previous_link) + "\n") if installing && !saved
-      profile = profile_link_token
       start_attempted = false
       begin
         stop_portal_serving_unit!(unit) if running
@@ -2295,6 +2309,7 @@ module DevWorkspaceHost
         start_attempted = true
         system! 'systemctl', '--user', 'start', unit
         wait_for_portal_serving!(unit, desired, socket)
+        confirm_ready&.call
       rescue StandardError => primary
         errors = []
         capture_recovery_error(errors, 'failed to restore the previous workspace portal') do
@@ -2346,10 +2361,19 @@ module DevWorkspaceHost
     end
 
     def close_paired_managed_new(name)
-      writer = Digest::SHA256.hexdigest(File.realpath(package_root))
-      closed = File.join(@state, 'portal-serving', "#{name}-#{writer}.closed")
+      closed = paired_managed_new_state_path(name, 'closed')
       File.open(closed, File::WRONLY | File::CREAT | File::NOFOLLOW, 0o600) { |file| file.fsync }
       File.open(File.dirname(closed), File::RDONLY) { |dir| dir.fsync }
+    end
+
+    def paired_managed_new_state_path(name, suffix)
+      writer = Digest::SHA256.hexdigest(File.realpath(package_root))
+      File.join(@state, 'portal-serving', "#{name}-#{writer}.#{suffix}")
+    end
+
+    def withdraw_paired_managed_new_ready(path)
+      File.unlink(path) if File.exist?(path) || File.symlink?(path)
+      File.open(File.dirname(path), File::RDONLY) { |dir| dir.fsync }
     end
 
     def portal_serving_stock_target?(target, unit_link, stock_targets)

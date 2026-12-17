@@ -124,9 +124,15 @@ func TestPortalServingReaderRefusesOriginalNative(t *testing.T) {
 	}
 }
 
-func TestPortalServingPairedIntakeWaitsForServingChange(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "fixture.lock")
-	if err := checkPairedWriterIntakeLock(path); err == nil {
+func TestPortalServingPairedIntakeRequiresReadyPair(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fixture.lock")
+	intake := filepath.Join(dir, "fixture-writer")
+	ready := intake + ".ready"
+	expected := "fixture\n/workspace/fixture\n/nix/store/original\n/nix/store/paired\n"
+	checkPair := func() error { return nil }
+	check := func() error { return checkPairedWriterIntake(path, intake, expected, checkPair) }
+	if err := check(); err == nil {
 		t.Fatal("fresh intake admitted without the workspace serving lock")
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
@@ -137,13 +143,59 @@ func TestPortalServingPairedIntakeWaitsForServingChange(t *testing.T) {
 	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkPairedWriterIntakeLock(path); err == nil {
+	if err := os.WriteFile(ready, []byte(expected), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err == nil {
 		t.Fatal("fresh intake admitted while the serving operation was in progress")
+	}
+	if err := os.Remove(ready); err != nil {
+		t.Fatal(err)
 	}
 	if err := unix.Flock(int(file.Fd()), unix.LOCK_UN); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkPairedWriterIntakeLock(path); err != nil {
+	if err := check(); err == nil {
+		t.Fatal("interrupted installation admitted fresh intake without readiness proof")
+	}
+	if err := os.WriteFile(ready, []byte(strings.Replace(expected, "/nix/store/original", "/nix/store/other", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err == nil {
+		t.Fatal("fresh intake accepted another runtime's readiness proof")
+	}
+	if err := os.Rename(ready, ready+".other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ready+".other", []byte(expected), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(ready+".other", ready); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err == nil {
+		t.Fatal("fresh intake accepted redirected readiness proof")
+	}
+	if err := os.Rename(ready+".other", ready); err != nil {
+		t.Fatal(err)
+	}
+	checkPair = func() error {
+		if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+			t.Fatalf("pair recheck did not hold the shared lock: %v", err)
+		}
+		return errPortalServingSelection
+	}
+	if err := check(); err == nil {
+		t.Fatal("positive readiness proof bypassed current pair checks")
+	}
+	checkPair = func() error { return nil }
+	if err := check(); err != nil {
 		t.Fatalf("completed serving selection held fresh intake: %v", err)
+	}
+	if err := os.WriteFile(intake+".closed", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err == nil {
+		t.Fatal("positive readiness proof reopened closed intake")
 	}
 }

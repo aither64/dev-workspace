@@ -7,8 +7,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
@@ -227,21 +229,11 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 	}
 	selection.newWriter = native
 	servingDir := filepath.Join(paths.UserStateRoot, "portal-serving")
-	closed := filepath.Join(servingDir, fmt.Sprintf("%s-%x.closed", authority.WorkspaceName, sha256.Sum256([]byte(app))))
+	intake := filepath.Join(servingDir, fmt.Sprintf("%s-%x", authority.WorkspaceName, sha256.Sum256([]byte(app))))
 	servingLock := filepath.Join(servingDir, authority.WorkspaceName+".lock")
+	ready := strings.Join([]string{authority.WorkspaceName, authority.WorkspaceRoot, original, app, ""}, "\n")
 	return &portalweb.SnajpagentPairedWriter{PackageRoot: app, Check: check, Fresh: func(ctx context.Context) error {
-		if err := check(ctx); err != nil {
-			return err
-		}
-		// The portal can listen before its serving change is verified. The
-		// operator keeps the instance lock through readiness or rollback.
-		if err := checkPairedWriterIntakeLock(servingLock); err != nil {
-			return err
-		}
-		if _, err := os.Lstat(closed); !errors.Is(err, os.ErrNotExist) {
-			return errPortalServingSelection
-		}
-		return nil
+		return checkPairedWriterIntake(servingLock, intake, ready, func() error { return check(ctx) })
 	}, CheckFileContinuity: func(ctx context.Context) error {
 		if err := check(ctx); err != nil {
 			return err
@@ -253,18 +245,44 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 	}}, nil
 }
 
-func checkPairedWriterIntakeLock(path string) error {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+func checkPairedWriterIntake(lockPath, intake, expected string, checkPair func() error) error {
+	lock, err := openPairedWriterIntakeFile(lockPath)
 	if err != nil {
 		return errPortalServingSelection
 	}
-	defer unix.Close(fd)
-	var info unix.Stat_t
-	if unix.Fstat(fd, &info) != nil || info.Mode&unix.S_IFMT != unix.S_IFREG ||
-		info.Uid != uint32(os.Geteuid()) || info.Mode&0777 != 0600 || unix.Flock(fd, unix.LOCK_SH|unix.LOCK_NB) != nil {
+	defer lock.Close()
+	if unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB) != nil {
 		return errPortalServingSelection
 	}
-	return nil
+	// An interrupted installer can leave a listening portal and release the
+	// lock before verifying its readiness. Retained work uses Check directly.
+	if _, err := os.Lstat(intake + ".closed"); !errors.Is(err, os.ErrNotExist) {
+		return errPortalServingSelection
+	}
+	ready, err := openPairedWriterIntakeFile(intake + ".ready")
+	if err != nil {
+		return errPortalServingSelection
+	}
+	defer ready.Close()
+	data, err := io.ReadAll(io.LimitReader(ready, int64(len(expected)+1)))
+	if err != nil || string(data) != expected {
+		return errPortalServingSelection
+	}
+	return checkPair()
+}
+
+func openPairedWriterIntakeFile(path string) (*os.File, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, errPortalServingSelection
+	}
+	var info unix.Stat_t
+	if unix.Fstat(fd, &info) != nil || info.Mode&unix.S_IFMT != unix.S_IFREG ||
+		info.Uid != uint32(os.Geteuid()) || info.Mode&0777 != 0600 {
+		_ = unix.Close(fd)
+		return nil, errPortalServingSelection
+	}
+	return os.NewFile(uintptr(fd), path), nil
 }
 
 func checkPortalServingSelection(profilePath string, profile communicationProfileIdentity, runtime, unitLink, unit string) error {
