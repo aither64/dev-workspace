@@ -221,16 +221,26 @@ type Preset struct {
 	Members          []MemberSpec `json:"members"`
 }
 
+// DaybreakWorkerError identifies the first worker that failed validation.
+type DaybreakWorkerError struct {
+	Worker string
+	Model  string
+	Err    error
+}
+
+func (e *DaybreakWorkerError) Error() string { return fmt.Sprintf("%s: %v", e.Worker, e.Err) }
+func (e *DaybreakWorkerError) Unwrap() error { return e.Err }
+
 // ValidateDaybreakWorkers checks the frozen team against a single provider catalog.
 func ValidateDaybreakWorkers(models []codex.Model, lead codex.ThreadSettings, members []MemberSpec) error {
 	lead.Daybreak = "on"
 	if _, err := workspacecodex.ResolveNewThreadSettings(models, lead); err != nil {
-		return fmt.Errorf("lead: %w", err)
+		return &DaybreakWorkerError{Worker: "lead", Model: lead.Model, Err: err}
 	}
 	for _, member := range members {
 		settings := codex.ThreadSettings{Model: member.Model, ReasoningEffort: member.Effort, Daybreak: "on"}
 		if _, err := workspacecodex.ResolveNewThreadSettings(models, settings); err != nil {
-			return fmt.Errorf("%s: %w", member.Address, err)
+			return &DaybreakWorkerError{Worker: member.Address, Model: member.Model, Err: err}
 		}
 	}
 	return nil

@@ -77,6 +77,7 @@ echo '[{"model":"model-lead","supportedReasoningEfforts":[{"reasoningEffort":"xh
 		server.Handler().ServeHTTP(reply, request)
 		return reply
 	}
+	var acceptedBody, acceptedReceipt string
 	for index, provider := range []string{"openai", "codex-lb", "", "pool", "openai"} {
 		id := preparationTestID(index + 1)
 		daybreak := index != 4
@@ -104,6 +105,9 @@ echo '[{"model":"model-lead","supportedReasoningEfforts":[{"reasoningEffort":"xh
 		server.operationMu.Unlock()
 		if saved.Provider != provider || saved.Daybreak != daybreak {
 			t.Fatalf("provider %q or Daybreak changed in the accepted request", provider)
+		}
+		if index == 0 {
+			acceptedBody, acceptedReceipt = body, first.ReceiptID
 		}
 	}
 	server.codexLimitsMu.Lock()
@@ -137,6 +141,45 @@ echo '[{"model":"model-lead","supportedReasoningEfforts":[{"reasoningEffort":"xh
 	if reply.Code != http.StatusConflict || !strings.Contains(reply.Body.String(), "preparation_provider_rejected") ||
 		!strings.Contains(reply.Body.String(), rejectedID) || !strings.Contains(reply.Body.String(), "reviewer0") {
 		t.Fatalf("unsupported subscription starting member was not identified: %d %s", reply.Code, reply.Body)
+	}
+
+	const unavailable = `"cyber":["standard"],"daybreakAvailability":"unavailableForModel"`
+	leadUnavailable := strings.Replace(discovery, `"cyber":["daybreakBlue"]`, unavailable, 1)
+	peerUnavailable := strings.Replace(discovery, `"cyber":["daybreakRed"]`, unavailable, 1)
+	for _, test := range []struct {
+		name, catalog, effort, want string
+	}{
+		{"unavailable lead", leadUnavailable, "xhigh", `The selected provider doesn't offer Daybreak for lead's model "model-lead". Turn off Daybreak or choose a model and starting team that support it.`},
+		{"unavailable peer", peerUnavailable, "xhigh", `The selected provider doesn't offer Daybreak for reviewer0's model "model-review". Turn off Daybreak or choose a model and starting team that support it.`},
+		{"enrollment before unavailable peer", strings.Replace(peerUnavailable, `"cyber":["daybreakBlue"]`, `"cyber":["daybreakBlue"],"daybreakAvailability":"enrollmentRequired"`, 1), "xhigh",
+			`lead: the provider does not advertise the selected access program for "model-lead"`},
+		{"missing metadata before unavailable peer", strings.Replace(peerUnavailable, `,"availableAccessPrograms":{"cyber":["daybreakBlue"]}`, "", 1), "xhigh",
+			`lead: the provider does not advertise the selected access program for "model-lead"`},
+		{"invalid effort before unavailable model", leadUnavailable, "high", `lead: reasoning effort "high" is not available for `},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server.codexLimitsMu.Lock()
+			server.providerModels = nil
+			server.codexLimitsMu.Unlock()
+			if err := os.WriteFile(modelsPath, []byte(test.catalog), 0700); err != nil {
+				t.Fatal(err)
+			}
+			reply := post(strings.Replace(body, "effort=xhigh", "effort="+test.effort, 1))
+			var refusal map[string]string
+			server.operationMu.Lock()
+			_, accepted := server.preparations[rejectedID]
+			server.operationMu.Unlock()
+			if reply.Code != http.StatusConflict || json.Unmarshal(reply.Body.Bytes(), &refusal) != nil ||
+				refusal["requestId"] != rejectedID || refusal["code"] != "preparation_daybreak_rejected" ||
+				refusal["error"] != test.want || accepted {
+				t.Fatalf("Daybreak refusal changed: %d %s", reply.Code, reply.Body)
+			}
+		})
+	}
+	replayed := post(acceptedBody)
+	var status preparationStatus
+	if replayed.Code != http.StatusAccepted || json.Unmarshal(replayed.Body.Bytes(), &status) != nil || status.ReceiptID != acceptedReceipt {
+		t.Fatalf("catalog refusal changed exact accepted replay: %d %s", replayed.Code, replayed.Body)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -485,6 +486,19 @@ func preparationFormWithFiles(r *http.Request, allowManagedFiles, suggestName bo
 	return id, input, nil
 }
 
+func newDaybreakRejectionMessage(err error, models []codex.Model) string {
+	var failure *teamruntime.DaybreakWorkerError
+	if errors.Is(err, codex.ErrAccessProgramUnavailable) && errors.As(err, &failure) {
+		for _, model := range models {
+			if model.Model == failure.Model && model.AvailableAccessPrograms != nil &&
+				model.AvailableAccessPrograms.DaybreakAvailability == "unavailableForModel" {
+				return fmt.Sprintf("The selected provider doesn't offer Daybreak for %s's model %q. Turn off Daybreak or choose a model and starting team that support it.", failure.Worker, failure.Model)
+			}
+		}
+	}
+	return err.Error()
+}
+
 func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 	id, input, err := preparationForm(r)
 	if err == nil && input.Backend == snajpagentNewBackend {
@@ -658,10 +672,12 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if codexSelectionRejected {
 			code := "preparation_provider_rejected"
+			message := err.Error()
 			if codexDaybreak {
 				code = "preparation_daybreak_rejected"
+				message = newDaybreakRejectionMessage(err, providerModels)
 			}
-			s.writeJSON(w, http.StatusConflict, map[string]string{"requestId": id, "code": code, "error": err.Error()})
+			s.writeJSON(w, http.StatusConflict, map[string]string{"requestId": id, "code": code, "error": message})
 			return
 		}
 		if piDirectRejected {
