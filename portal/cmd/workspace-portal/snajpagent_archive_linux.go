@@ -48,6 +48,7 @@ type snajpagentArchiveCommandScope struct {
 	config                        portalweb.Config
 	gateway                       string
 	archiveFinalizedAt            string
+	archivePrivacyPending         bool
 	shutdownPair                  *snajpagentArchivePair
 	shutdownErr                   error
 	check                         func(context.Context) error
@@ -439,7 +440,8 @@ func (s *snajpagentArchiveCommandScope) preflightOptions(drain *portalweb.Snajpa
 		Transition: s.transition, Creation: s.creation, Runtime: s.runtime,
 		GatewayProvider: s.gateway, DrainSample: drain, Check: s.check,
 		Operation: s.options.kind, ArchivedFrom: s.options.archivedFrom,
-		InProgressFinalizedAt: s.archiveFinalizedAt, ReadArchivedNative: s.readArchivedNative,
+		InProgressFinalizedAt: s.archiveFinalizedAt, AllowPendingPrivacy: s.archivePrivacyPending,
+		ReadArchivedNative: s.readArchivedNative,
 	}
 }
 

@@ -527,6 +527,49 @@ end
 	}
 }
 
+func TestSnajpagentArchivePendingPrivacyRequiresExactDrainedPair(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase string
+		change      func(*snajpagentArchivePair, *snajpagentArchiveOptions)
+		want        bool
+	}{
+		{name: "moved before phase", phase: "clusters_released", want: true},
+		{name: "moved before save", phase: "tracking_archived", want: true},
+		{name: "already saved", phase: "tracking_saved"},
+		{name: "before move", phase: "prepared"},
+		{name: "incomplete drain", phase: "tracking_archived", change: func(p *snajpagentArchivePair, _ *snajpagentArchiveOptions) {
+			p.journal.record.Phase, p.sidecar.record.Phase = "draining", "draining"
+		}},
+		{name: "unequal pair", phase: "tracking_archived", change: func(p *snajpagentArchivePair, _ *snajpagentArchiveOptions) {
+			p.sidecar.record.OperationID = strings.Repeat("c", 64)
+		}},
+		{name: "completed sidecar", phase: "tracking_archived", change: func(p *snajpagentArchivePair, _ *snajpagentArchiveOptions) {
+			p.sidecar.value["completed"] = true
+		}},
+		{name: "named archived origin", phase: "tracking_archived", change: func(_ *snajpagentArchivePair, o *snajpagentArchiveOptions) {
+			o.archivedFrom = o.operation
+		}},
+		{name: "Delete", phase: "tracking_archived", change: func(_ *snajpagentArchivePair, o *snajpagentArchiveOptions) {
+			o.kind = "delete"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := snajpagentArchiveOptions{kind: "archive", continuation: true, operation: strings.Repeat("a", 64)}
+			record := snajpagentArchiveRecord{Phase: "drained", OperationID: options.operation}
+			pair := snajpagentArchivePair{
+				journal: snajpagentArchiveDocument{record: record, value: map[string]any{"phase": tc.phase}},
+				sidecar: snajpagentArchiveDocument{record: record, value: map[string]any{"completed": false}},
+			}
+			if tc.change != nil {
+				tc.change(&pair, &options)
+			}
+			if got := pair.allowsPendingArchivePrivacy(options); got != tc.want {
+				t.Fatalf("pending privacy = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 	const activeRoomWork = 112750*time.Millisecond + 6*8*time.Second + 2599*time.Millisecond
 	const drainedRoomWork = 6*8*time.Second + 2*2599*time.Millisecond

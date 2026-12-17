@@ -188,6 +188,35 @@ func TestArchiveCohortSensitiveTrackingAfterThreadRetirement(t *testing.T) {
 	if err := verifySnajpagentArchivedCohortTracking(scope, options, record, tracking, receipt, false, true); err == nil {
 		t.Fatal("live privacy marker admitted for archived tracking")
 	}
+	options.AllowPendingPrivacy = true
+	if err := verifySnajpagentArchivedCohortTracking(scope, options, record, tracking, receipt, false, true); err != nil {
+		t.Fatalf("exact pending live marker held: %v", err)
+	}
+	if matchesSnajpagentMovedArchivePrivacy(scope, options, true, false) {
+		t.Fatal("active drain admitted a pending live marker")
+	}
+	cold := options
+	cold.ArchivedFrom = record.OperationID
+	if matchesSnajpagentMovedArchivePrivacy(scope, cold, true, true) {
+		t.Fatal("archived-origin read admitted a pending live marker")
+	}
+	if err := os.Remove(f.marker); err != nil {
+		t.Fatal(err)
+	}
+	if matchesSnajpagentMovedArchivePrivacy(scope, options, true, true) {
+		t.Fatal("pending privacy admitted a missing marker")
+	}
+	for _, marker := range []string{
+		`{"schema":1,"workspace":"/wrong","slug":"wrong","archived":false}`,
+		`{"schema":1,"archived":false}`,
+	} {
+		if err := os.WriteFile(f.marker, []byte(marker), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if matchesSnajpagentMovedArchivePrivacy(scope, options, true, true) {
+			t.Fatal("pending privacy admitted an invalid marker")
+		}
+	}
 	data, err := json.Marshal(map[string]any{"schema": 1, "workspace": scope.Workspace, "slug": scope.Slug, "archived": true})
 	if err != nil {
 		t.Fatal(err)

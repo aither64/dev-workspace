@@ -3102,11 +3102,22 @@ module DevSession
             unless managed_archive
               raise Error, 'invalid managed snajpagent archive evidence'
             end
-            snajpagent_archive_command('archive-continue', slug, journal.fetch('operation_id')) do
-              recover_snajpagent_archive_privacy!(slug, journal, cleanup, sidecar)
+            pending_marker = nil
+            drained = snajpagent_archive_command('archive-continue', slug, journal.fetch('operation_id')) do
+              pending_marker = verify_pending_snajpagent_archive_privacy!(slug, journal, cleanup, sidecar)
+              if pending_marker
+                # The earlier executor may have died just after the move.
+                fsync_directory(File.dirname(work_dir(slug)))
+                fsync_directory(File.dirname(archive_dir(slug)))
+              end
             end
-            journal = load_archive_journal(slug, operation_id: journal.fetch('operation_id'))
-            sidecar = cleanup.load(journal:, operation_id: journal.fetch('operation_id'))
+            current_journal = load_archive_journal(slug, operation_id: journal.fetch('operation_id'))
+            current_sidecar = cleanup.load(journal: current_journal, operation_id: journal.fetch('operation_id'))
+            if pending_marker && (drained != journal['snajpagent'] || current_journal != journal || current_sidecar != sidecar ||
+                verify_pending_snajpagent_archive_privacy!(slug, current_journal, cleanup, current_sidecar) != pending_marker)
+              raise Error, "pending managed sensitive archive changed during stopped proof: #{slug}"
+            end
+            journal, sidecar = current_journal, current_sidecar
           elsif managed_archive
             raise Error, 'invalid managed snajpagent archive evidence'
           end
@@ -9865,7 +9876,7 @@ module DevSession
       manifest
     end
 
-    def recover_snajpagent_archive_privacy!(slug, journal, cleanup, sidecar)
+    def verify_pending_snajpagent_archive_privacy!(slug, journal, cleanup, sidecar)
       return if path_exists?(work_dir(slug)) || !path_exists?(archive_dir(slug))
 
       marker = sensitivity_record(slug, strict: true)
@@ -9894,7 +9905,7 @@ module DevSession
       end
       @communication_invocation.arguments
       revalidate_lifecycle_access!(slug)
-      validate_sensitive_transition!(slug, direction: 'archive')
+      File.binread(sensitivity_file(slug), 4097)
     rescue WorkspaceSessionBackends::Error, KeyError => e
       raise Error, e.message
     end

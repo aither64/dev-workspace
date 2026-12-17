@@ -63,11 +63,26 @@ func handleSnajpagentArchiveContinue(args []string) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(archived)
 	}
-	if err != nil || scope.check(scope.ctx) != nil || pair.reconcile() != nil {
+	if err != nil || scope.check(scope.ctx) != nil {
+		return errSnajpagentArchive
+	}
+	scope.archivePrivacyPending = pair.allowsPendingArchivePrivacy(options)
+	if pair.reconcile() != nil {
 		return errSnajpagentArchive
 	}
 	scope.archiveFinalizedAt, _ = pair.journal.value["finalized_at"].(string)
 	return continueSnajpagentShutdown(scope, pair)
+}
+
+func (pair *snajpagentArchivePair) allowsPendingArchivePrivacy(options snajpagentArchiveOptions) bool {
+	if options.kind != "archive" || !options.continuation || options.worktree || options.archivedFrom != "" ||
+		pair.journal.record.Phase != "drained" || pair.journal.record.OperationID != options.operation ||
+		pair.sidecar.value["completed"] != false ||
+		!reflect.DeepEqual(pair.journal.record, pair.sidecar.record) {
+		return false
+	}
+	phase := pair.journal.value["phase"]
+	return phase == "clusters_released" || phase == "tracking_archived"
 }
 
 func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snajpagentArchivePair) error {

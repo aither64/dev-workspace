@@ -40,6 +40,7 @@ type SnajpagentArchivePreflightOptions struct {
 	Operation             string
 	ArchivedFrom          string
 	InProgressFinalizedAt string
+	AllowPendingPrivacy   bool
 	DrainSample           *SnajpagentArchiveSample
 	CommunicationExpected *SnajpagentArchiveSample
 	CompletedResume       **sessionlaunch.ManagedResumeRecord
@@ -494,7 +495,7 @@ func recoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 		}
 		if tracking.Archived {
 			if !matchesSnajpagentArchivedTracking(tracking, receipt, origin) || tracking.FinalizedAt != finalized ||
-				!matchesRetainedSnajpagentArchivedPrivacy(scope, facts.Sensitive) {
+				!matchesSnajpagentMovedArchivePrivacy(scope, options, facts.Sensitive, !reconcile) {
 				return sessionlaunch.ErrHeld
 			}
 		} else {
@@ -609,6 +610,15 @@ func recoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 		return checkSnajpagentActiveDrain(ctx, options, *options.ExpectedRecord, check)
 	}
 	return nil
+}
+
+func matchesSnajpagentMovedArchivePrivacy(scope SnajpagentReceiptScope, options SnajpagentArchivePreflightOptions, sensitive, passive bool) bool {
+	if matchesRetainedSnajpagentArchivedPrivacy(scope, sensitive) {
+		return true
+	}
+	// The Ruby tracking save owns the marker update after the passive proof.
+	return sensitive && passive && options.AllowPendingPrivacy && options.Operation == "archive" &&
+		options.ArchivedFrom == "" && options.InProgressFinalizedAt != "" && matchesRetainedSnajpagentPrivacy(scope, true)
 }
 
 func readForeignSoloDelete(options SnajpagentArchivePreflightOptions, app, native string, receipt snajpagentCreationReceipt) bool {

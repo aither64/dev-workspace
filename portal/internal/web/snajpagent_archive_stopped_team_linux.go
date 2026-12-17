@@ -224,7 +224,7 @@ func verifySnajpagentArchivedCohortTracking(scope SnajpagentReceiptScope, option
 	record SnajpagentArchiveRecord, tracking *session.Summary, receipt snajpagentCreationReceipt, active, sensitive bool,
 ) error {
 	if active || !matchesSnajpagentArchivedTracking(tracking, receipt, record.OperationID) ||
-		!matchesRetainedSnajpagentArchivedPrivacy(scope, sensitive) {
+		!matchesSnajpagentMovedArchivePrivacy(scope, options, sensitive, !active) {
 		return sessionlaunch.ErrHeld
 	}
 	var finalized string

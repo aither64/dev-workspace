@@ -74,13 +74,31 @@ class DevSessionTest < Minitest::Test
       File.write(File.join(original, 'portal.yml'), YAML.dump(manifest))
       commit_terminal_tracking_only(workspace, slug, lifecycle: 'active') unless sensitive
       sensitivity_path = runner.send(:sensitivity_file, slug)
+      admission_hold = File.join(workspace, 'archive-admission-held')
+      change_tracking_during_proof = File.join(workspace, 'archive-change-tracking-during-proof')
+      archived_plan = File.join(workspace, 'archive', slug, 'plan.md')
+      tracking_parents = [File.join(workspace, 'work'), File.join(workspace, 'archive')]
+      parent_sync_hold = false
+      parent_syncs_at_marker = nil
+      successful_parent_syncs = []
       if interrupted_move == :moved
-        runner.define_singleton_method(:atomic_archive_move!) do |source, destination|
-          super(source, destination)
-          unless @fixture_move_interrupted
-            @fixture_move_interrupted = true
-            raise DevSession::Error, 'fixture interrupted before the privacy marker save'
+        runner.define_singleton_method(:fsync_directory) do |path|
+          if tracking_parents.include?(path) && !File.exist?(original)
+            unless @fixture_move_interrupted
+              @fixture_move_interrupted = true
+              raise DevSession::Error, 'fixture interrupted before the privacy marker save'
+            end
+            raise DevSession::Error, 'fixture tracking parent sync failed' if parent_sync_hold
+
+            super(path)
+            successful_parent_syncs << path
+          else
+            super(path)
           end
+        end
+        runner.define_singleton_method(:write_sensitivity_record!) do |target, marker|
+          parent_syncs_at_marker = successful_parent_syncs.dup if marker['archived']
+          super(target, marker)
         end
       elsif interrupted_move == :tracking_archived
         runner.define_singleton_method(:advance_archive!) do |target, journal, phase|
@@ -179,10 +197,8 @@ class DevSessionTest < Minitest::Test
           puts #{JSON.generate(record).inspect}
         elsif action == 'archive-continue'
           sidecar = JSON.parse(File.read(sidecar_path))
-          if #{sensitive} && !File.exist?(#{original.inspect})
-            abort 'fixture Go refuses live privacy marker on moved tracking' unless JSON.parse(File.read(#{sensitivity_path.inspect}))['archived']
-          end
           if !File.exist?(journal_path)
+            abort if #{sensitive} && !JSON.parse(File.read(#{sensitivity_path.inspect}))['archived']
             terminal = JSON.parse(File.read(#{terminal_path.inspect}))
             abort unless sidecar['completed'] && terminal['phase'] == 'archived' && terminal['snajpagent'] == sidecar['snajpagent']
             puts JSON.generate(terminal.fetch('snajpagent'))
@@ -191,6 +207,13 @@ class DevSessionTest < Minitest::Test
           journal = JSON.parse(File.read(journal_path))
           abort unless journal['schema'] == 6 && sidecar['schema'] == 5 && sidecar['sealed'] && !sidecar.key?('phase')
           record = journal.fetch('snajpagent')
+          if #{sensitive} && !File.exist?(#{original.inspect})
+            abort 'fixture installed admission held' if File.exist?(#{admission_hold.inspect})
+            marker = JSON.parse(File.read(#{sensitivity_path.inspect}))
+            pending = %w[clusters_released tracking_archived].include?(journal['phase']) &&
+              record['phase'] == 'drained' && record == sidecar['snajpagent'] && !sidecar['completed']
+            abort 'fixture Go refuses live privacy marker on moved tracking' unless marker['archived'] || pending
+          end
           case record['phase']
           when 'sampled'
             abort unless journal['phase'] == 'prepared'
@@ -209,6 +232,9 @@ class DevSessionTest < Minitest::Test
             abort unless record == sidecar['snajpagent']
           else
             abort
+          end
+          if File.exist?(#{change_tracking_during_proof.inspect})
+            File.write(#{archived_plan.inspect}, "# Changed during the stopped proof\n")
           end
           puts JSON.generate(record)
         else
@@ -257,7 +283,28 @@ class DevSessionTest < Minitest::Test
             refute(File.exist?(original))
             assert_equal(interrupted_move == :moved ? 'clusters_released' : 'tracking_archived', JSON.parse(File.read(journal_path))['phase'])
             refute(runner.send(:sensitivity_record, slug)['archived'])
+            marker_before = File.binread(sensitivity_path)
+            if interrupted_move == :moved
+              calls_before = File.binread(calls)
+              parent_sync_hold = true
+              assert_equal('fixture tracking parent sync failed', assert_raises(DevSession::Error, &archive).message)
+              assert_equal(calls_before, File.binread(calls))
+              assert_equal(marker_before, File.binread(sensitivity_path))
+              parent_sync_hold = false
+            end
             if cohort
+              File.write(admission_hold, '')
+              error = assert_raises(DevSession::CommandError, &archive)
+              assert_match(/fixture installed admission held/, error.message)
+              assert_equal(marker_before, File.binread(sensitivity_path), 'held installed authority rewrote marker')
+              File.unlink(admission_hold)
+              plan = File.binread(archived_plan)
+              File.write(change_tracking_during_proof, '')
+              error = assert_raises(DevSession::Error, &archive)
+              assert_match(/archived tracking changed during recovery/, error.message)
+              assert_equal(marker_before, File.binread(sensitivity_path), 'changed target rewrote marker')
+              File.unlink(change_tracking_during_proof)
+              File.binwrite(archived_plan, plan)
               archive_dir = File.join(workspace, 'archive', slug)
               assert_sensitive_archive_refuses_changed_recovery(archive, archive_dir, journal_path, sidecar_path, sensitivity_path, binding_path)
             end
@@ -265,6 +312,9 @@ class DevSessionTest < Minitest::Test
           assert_equal('fixture interrupted after terminal archive publication', assert_raises(DevSession::Error, &archive).message)
           refute(File.exist?(journal_path))
           assert(File.exist?(sidecar_path))
+          if interrupted_move == :moved
+            assert_equal(tracking_parents, parent_syncs_at_marker, 'both tracking parents must sync before the marker')
+          end
           marker_inode = File.stat(sensitivity_path).ino if sensitive
           input = StringIO.new("yes\n")
           input.define_singleton_method(:tty?) { true }
@@ -292,7 +342,7 @@ class DevSessionTest < Minitest::Test
           else
             refute(terminal.key?('completed_resume'))
           end
-          continuations = interrupted_move ? (cohort ? 7 : 6) : 5
+          continuations = interrupted_move ? (cohort ? 9 : 6) : 5
           assert_equal(['archive-preflight', *Array.new(continuations, 'archive-continue')],
                        File.readlines(calls, chomp: true))
         end
