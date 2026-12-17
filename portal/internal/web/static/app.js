@@ -5931,6 +5931,7 @@
     const invalidDaybreak = renderCreationStartingPreset(form);
     const teamReviewPending = managedFormRecoveryPending(form);
     const inFlight = state.inFlight || form.dataset.requestLocked === "true";
+    if (fixedTeam && provider === "openai" && !creationDaybreakEnabled(form)) updateTeamDescription(team);
     const piReview = form.querySelector("[data-pi-provider-settings-changed]");
     if (piReview) {
       piReview.hidden = !stalePiSettings || inFlight;
@@ -6548,12 +6549,17 @@
     const effort = pi ? selected.dataset.piLeadEffort : selected.dataset.leadEffort;
     const form = teamSelect.closest("form");
     const lead = !form.dataset.daybreakStartingModel && model && effort ? ` Lead: ${model} / ${effort}.` : "";
-    const gatewayTeam = fixedTeamOption(form) && creationProviderValue(form) !== "openai";
+    const fullTeam = fixedTeamOption(form);
+    const gatewayTeam = fullTeam && creationProviderValue(form) !== "openai";
+    const directStandardTeam = fullTeam && !gatewayTeam && !creationDaybreakEnabled(form) &&
+      !fixedCreationLead(form) && form.dataset.requestLocked !== "true";
     const unavailable = textOnlyCreation(form) && selected.disabled ? " The saved starting team is unavailable." :
       gatewayTeam && form.elements.model.dataset.catalogUnavailable === "true" ? " The gateway model list is unavailable." :
       gatewayTeam && selectModelCatalogs.has(form.elements.model) && !fixedPairAvailable(form) ?
-        " The gateway does not support this team's lead settings." : "";
-    const irc = fixedTeamOption(form) ?
+        " The gateway does not support this team's lead settings." :
+      directStandardTeam && !fixedPairAvailable(form) ?
+        " This team can’t use the selected lead model and reasoning effort. Open Options to choose a supported combination." : "";
+    const irc = fullTeam ?
       " The lead hosts an IRC room. All team members join automatically. Follow their conversation in the Team tab." : "";
     description.textContent = `${selected.dataset.description || ""}${roles}${lead}${irc}${unavailable}`.trim();
   };

@@ -921,15 +921,27 @@ async function automaticTeamRoom(page) {
       await field("team").selectOption("solo");
       await field("provider").selectOption("openai");
       await expect(field("model")).toHaveValue("model-solo");
+      const description = form.locator("[data-team-description]");
+      const conflict = "This team can’t use the selected lead model and reasoning effort. Open Options to choose a supported combination.";
+      await form.locator("summary").click();
+      await field("model").selectOption("model-override");
+      await expect(field("effort")).toHaveValue("low");
+      await form.locator("summary").click();
+      await expect(field("model")).toBeHidden();
       await field("team").selectOption("delegated_4");
       await expect(field("daybreak")).toHaveValue("");
+      await expect(preview).toContainText("Lead · model-override / low");
+      await expect(description).toBeVisible();
+      await expect(description).toContainText(conflict);
+      await expect(submit).toBeDisabled();
       await form.locator("summary").click();
       await expect(field("model")).toBeEnabled();
-      await expect(field("model")).toHaveValue("model-lead");
-      assert.deepEqual(await field("model").evaluate(select => Array.from(select.options, o => o.value)),
+      assert.deepEqual(await field("model").evaluate(select =>
+        Array.from(select.options).filter(option => !option.dataset.savedDraftValue).map(option => option.value)),
         ["model-lead", "model-architect", "gpt-6-sol"]);
       await field("model").selectOption("gpt-6-sol");
       await expect(field("effort")).toHaveValue("xhigh");
+      await expect(description).not.toContainText(conflict);
       await expect(field("effort").locator('option[value="high"]')).toHaveCount(0);
       await expect(preview).toContainText("Lead · gpt-6-sol / xhigh");
       await expect(preview).toContainText("Architect · model-architect / xhigh");
