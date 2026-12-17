@@ -2170,27 +2170,31 @@ module DevWorkspaceHost
         File.open(File.join(directory, "#{name}.lock"), File::RDWR | File::CREAT | File::NOFOLLOW, 0o600) do |lock|
           raise Error, 'workspace portal serving change is already in progress' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
 
-          change_portal_serving(declaration, runtime, unit, unit_file, unit_link, installing:)
+          origin = File.join(directory, "#{name}-#{Digest::SHA256.hexdigest(unit_file)}.unit.json")
+          change_portal_serving(declaration, runtime, unit, unit_file, unit_link, origin:, installing:)
         end
       end
     end
 
-    def change_portal_serving(declaration, runtime, unit, unit_file, unit_link, installing:)
+    def change_portal_serving(declaration, runtime, unit, unit_file, unit_link, origin:, installing:)
       stock = File.join(runtime, 'share/systemd/user/workspace-portal@.service')
       stock_link = File.join(File.dirname(unit_link), 'workspace-portal@.service')
       unless File.file?(stock) && File.realpath(stock_link) == stock
         raise Error, 'original workspace portal unit is unavailable'
       end
       previous_link = File.readlink(unit_link) if File.symlink?(unit_link)
-      if previous_link
-        stock_targets = [stock, stock_link, File.join(@profile, 'share/systemd/user/workspace-portal@.service')]
-        unless previous_link == unit_file || (installing && stock_targets.include?(File.expand_path(previous_link, File.dirname(unit_link))))
-          raise Error, 'portal serving selection does not own the installed unit'
-        end
-      elsif File.exist?(unit_link)
+      selected = previous_link == unit_file
+      stock_targets = [stock, stock_link, File.join(@profile, 'share/systemd/user/workspace-portal@.service')]
+      if (previous_link.nil? && File.exist?(unit_link)) ||
+         !selected && !portal_serving_stock_target?(previous_link, unit_link, stock_targets)
         raise Error, 'portal serving selection does not own the installed unit'
       end
 
+      saved = read_portal_serving_origin(origin, unit_link, stock_targets)
+      if (selected && !saved) || (!selected && saved && saved.fetch('target') != previous_link)
+        raise Error, 'original workspace portal link cannot be verified'
+      end
+      next_link = installing ? unit_file : (saved ? saved.fetch('target') : previous_link)
       entry = instance_argument([declaration.fetch('workspaceName')], 'portal-serving')
       socket = instance_runtime(entry).fetch(:portal)
       if installing
@@ -2202,19 +2206,23 @@ module DevWorkspaceHost
       unless %w[active inactive failed].include?(state.fetch('ActiveState')) && state.fetch('ControlPID') == '0'
         raise Error, 'portal service is not settled'
       end
-      selected = previous_link == unit_file
       running = state.fetch('ActiveState') == 'active'
       desired = File.join(installing ? package_root : runtime, 'bin/workspace-portal')
-      return if selected == installing && portal_serving_ready?(unit, state, desired, socket)
+      if previous_link == next_link && portal_serving_ready?(unit, state, desired, socket)
+        retire_portal_serving_origin(origin, unit_link) if !installing && saved
+        return
+      end
 
+      atomic_private_file(origin, JSON.generate('target' => previous_link) + "\n") if installing && !saved
       start_attempted = false
       begin
         stop_portal_serving_unit!(unit) if running
         require_portal_serving_runtime!(declaration)
-        if installing && !selected
-          atomic_symlink(unit_file, unit_link)
-        elsif !installing
-          remove_exact_link(unit_link, unit_file)
+        if previous_link != next_link
+          next_link ? atomic_symlink(next_link, unit_link) : remove_exact_link(unit_link, unit_file)
+        end
+        unless (File.symlink?(unit_link) ? File.readlink(unit_link) == next_link : next_link.nil? && !File.exist?(unit_link))
+          raise Error, 'workspace portal unit link did not change'
         end
         system! 'systemctl', '--user', 'daemon-reload'
         start_attempted = true
@@ -2240,6 +2248,36 @@ module DevWorkspaceHost
 
         raise Error, ([primary.message] + errors).join('; ')
       end
+      retire_portal_serving_origin(origin, unit_link) if !installing && saved
+    end
+
+    def portal_serving_stock_target?(target, unit_link, stock_targets)
+      return true if target.nil?
+      return false unless target.is_a?(String) && !target.empty?
+
+      dir = File.dirname(unit_link)
+      actual = target.start_with?('/') ? target : File.join(dir, target)
+      stock_targets.include?(File.expand_path(target, dir)) && File.realpath(actual) == stock_targets.first
+    rescue ArgumentError, Errno::ENOENT, Errno::EACCES, Errno::ELOOP
+      false
+    end
+
+    def read_portal_serving_origin(path, unit_link, stock_targets)
+      return unless File.exist?(path) || File.symlink?(path)
+
+      label = 'original workspace portal link record'
+      require_safe_private_file!(path, label)
+      data = parse_strict_json_object(File.binread(path, 16 * 1024 + 1), label, 16 * 1024)
+      unless data.keys == ['target'] && portal_serving_stock_target?(data['target'], unit_link, stock_targets)
+        raise Error, 'original workspace portal link cannot be verified'
+      end
+      data
+    end
+
+    def retire_portal_serving_origin(path, unit_link)
+      File.open(File.dirname(unit_link), File::RDONLY) { |directory| directory.fsync }
+      File.unlink(path)
+      File.open(File.dirname(path), File::RDONLY) { |directory| directory.fsync }
     end
 
     def require_portal_serving_unit!(stock, unit_file)

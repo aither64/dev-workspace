@@ -280,10 +280,11 @@ admission continues to verify the original router and helper identities.
 Verify access through the registered route. After an interrupted install,
 rerun it with the same package. Use
 `bin/workspace-portal-serving portal-serving restore` from the same package
-to return a selected workspace to its original portal unit, including when
-the candidate reader is unavailable. Restore the ordinary unit before a
-later runtime transition. Reopen expired browser scopes through the workspace
-landing page.
+to return a selected workspace to its original portal, including when
+the candidate reader is unavailable. Restore reinstates the original
+instance link when one existed and returns to template lookup otherwise.
+Restore the ordinary unit before a later runtime transition. Reopen expired
+browser scopes through the workspace landing page.
 
 ## Source verification
 

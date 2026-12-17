@@ -49,6 +49,47 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_portal_serving_restore_keeps_the_original_explicit_stock_link
+    with_portal_serving_fixture do |host, paths, commands|
+      original = 'workspace-portal@.service'
+      File.symlink(original, paths.fetch(:link))
+      host.send(:portal_serving, ['install'])
+      assert_equal(paths.fetch(:candidate), File.readlink(paths.fetch(:link)))
+      host.send(:portal_serving, ['install'])
+      host.send(:portal_serving, ['restore'])
+      assert_equal(original, File.readlink(paths.fetch(:link)))
+      commands.clear
+      host.send(:portal_serving, ['restore'])
+      assert_empty(commands)
+    end
+  end
+
+  def test_portal_serving_retry_restores_the_original_link_after_stock_start_fails
+    with_portal_serving_fixture do |host, paths, _commands, service|
+      original = './workspace-portal@.service'
+      File.symlink(original, paths.fetch(:link))
+      host.send(:portal_serving, ['install'])
+      service[:stock_fails] = true
+      assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, ['restore']) }
+      assert_equal(paths.fetch(:candidate), File.readlink(paths.fetch(:link)))
+      assert_equal('active', service[:state])
+      service[:stock_fails] = false
+      host.send(:portal_serving, ['restore'])
+      assert_equal(original, File.readlink(paths.fetch(:link)))
+    end
+  end
+
+  def test_portal_serving_holds_if_the_original_link_record_is_missing
+    with_portal_serving_fixture do |host, paths, commands|
+      File.symlink(paths.fetch(:candidate), paths.fetch(:link))
+      assert_match(/original workspace portal link/, assert_raises(DevWorkspaceHost::Error) {
+        host.send(:portal_serving, ['restore'])
+      }.message)
+      assert_equal(paths.fetch(:candidate), File.readlink(paths.fetch(:link)))
+      assert_empty(commands)
+    end
+  end
+
   def test_portal_serving_refuses_wrong_reader_or_generated_unit_before_stop
     with_portal_serving_fixture do |host, paths, commands, service|
       service[:pair_error] = true
@@ -91,7 +132,8 @@ class WorkspaceHostTest < Minitest::Test
 
   def test_portal_serving_restore_does_not_require_a_working_candidate_reader
     with_portal_serving_fixture do |host, paths, commands, service|
-      File.symlink(paths.fetch(:candidate), paths.fetch(:link))
+      host.send(:portal_serving, ['install'])
+      commands.clear
       service[:pair_error] = true
       host.send(:portal_serving, ['restore'])
       refute(File.symlink?(paths.fetch(:link)))
@@ -194,7 +236,8 @@ class WorkspaceHostTest < Minitest::Test
           raise 'portal startup cannot acquire its shared transition lock' unless lock.flock(File::LOCK_SH | File::LOCK_NB)
         end
         selected = File.symlink?(link) && File.readlink(link) == candidate
-        service[:state] = selected && service[:candidate_fails] ? 'failed' : 'active'
+        failed = selected ? service[:candidate_fails] : service[:stock_fails]
+        service[:state] = failed ? 'failed' : 'active'
         service[:executable] = File.join(selected ? serving : runtime, 'bin/workspace-portal')
       end
       yield host, {profile: environment.fetch('DEV_WORKSPACES_PROFILE'), other:, unit:, candidate:, link:}, commands, service
