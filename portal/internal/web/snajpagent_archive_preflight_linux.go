@@ -569,7 +569,11 @@ func recoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 		}
 		continuity = append(continuity, proof)
 	}
-	if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, continuity...); err != nil {
+	var files *snajpagentArchiveFiles
+	if options.Operation == "revive" {
+		files = &snajpagentArchiveFiles{epoch: receipt.DeletionHistorySHA256, storeVersion: installed.deliveryStoreVersion()}
+	}
+	if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, files, continuity...); err != nil {
 		return err
 	}
 	current, err := retainedSnajpagentDrainedLead(lead, facts.ReceiptSHA256, sample)

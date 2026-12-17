@@ -1869,6 +1869,32 @@ func (store *Store) VerifySendClaim(ctx context.Context, claim SendClaim) (*Uplo
 			Text: claim.Text, Wire: claim.Wire, Files: claim.FileIDs, State: "pending"})
 }
 
+// VerifyRetainedSendClaim reopens the original claim of a proved direct input.
+// The input receipt can lead the upload catalog's pending-to-observed update.
+func (store *Store) VerifyRetainedSendClaim(ctx context.Context, slug, thread, epoch string, proof HistoryClaim) (*UploadClaimProof, error) {
+	if proof.Kind != "send" || !idPattern.MatchString(proof.Attempt) || proof.ItemID == "" {
+		return nil, ErrUploadCustody
+	}
+	lock, err := store.lockCatalog(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	data, readErr := store.readCatalog(true)
+	lock.Close()
+	if readErr != nil || store.catalogUnconfirmed.Load() {
+		return nil, ErrUploadCustody
+	}
+	current := data.Submissions[proof.ScopeID+"/send/"+proof.Attempt]
+	if digestText(current.Text) != proof.TextSHA256 ||
+		!(current.State == "observed" && current.ItemID == proof.ItemID || current.State == "pending" && current.ItemID == "") {
+		return nil, ErrUploadCustody
+	}
+	return store.verifyUploadClaim(ctx,
+		Scope{ID: proof.ScopeID, Slug: slug, Thread: thread, Epoch: epoch},
+		submission{Scope: proof.ScopeID, Kind: "send", Attempt: proof.Attempt, Text: current.Text,
+			Wire: proof.Wire, Files: proof.FileIDs, State: current.State, ItemID: current.ItemID})
+}
+
 func (store *Store) verifyUploadClaim(ctx context.Context, scope Scope, claim submission) (*UploadClaimProof, error) {
 	limits := store.UploadLimits
 	if !idPattern.MatchString(scope.ID) || !session.ValidSlug(scope.Slug) || !validPreparationEpoch(scope.Epoch) ||
@@ -1988,7 +2014,8 @@ func (store *Store) readUploadClaim(ctx context.Context, scope Scope, claim subm
 	if current.ID != scope.ID || current.Deleted || current.Draft != scope.Draft || current.Slug != scope.Slug ||
 		current.Thread != scope.Thread || current.Epoch != scope.Epoch ||
 		entry.Scope != claim.Scope || entry.Kind != claim.Kind || entry.Attempt != claim.Attempt ||
-		entry.State != claim.State || entry.QueueID != "" || (entry.State == "pending" && entry.ItemID != "") ||
+		entry.State != claim.State || entry.QueueID != "" ||
+		(entry.State == "pending" && entry.ItemID != "" || claim.Kind == "send" && entry.ItemID != claim.ItemID) ||
 		entry.Text != claim.Text || entry.Wire != claim.Wire || !slices.Equal(entry.Files, claim.Files) {
 		return ErrUploadCustody
 	}

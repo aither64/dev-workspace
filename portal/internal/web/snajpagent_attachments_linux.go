@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -21,6 +23,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 type snajpagentDirectFiles struct {
@@ -199,6 +202,60 @@ func (d snajpagentDirectDelivery) settleFiles(ctx context.Context, item string) 
 		Thread: snajpagentUploadThread(ref), Epoch: d.admission.DeletionHistorySHA256,
 		Text: d.intent.Caption, Wire: d.intent.Text, FileIDs: files.IDs,
 	}, item)
+}
+
+// Keep file proofs local to one lifecycle operation. Cold History continues
+// to read only metadata and does not acquire file or mutation authority.
+type snajpagentArchiveFiles struct {
+	epoch        string
+	storeVersion int
+	proofs       []*uploads.UploadClaimProof
+}
+
+func (f *snajpagentArchiveFiles) admit(ctx context.Context, scope SnajpagentReceiptScope, ref agentbackend.ConversationRef,
+	row inputdelivery.ManagedAttempt, files *snajpagentDirectFiles, sequence uint64) error {
+	if f.epoch == "" {
+		epoch, err := session.CompletedRemovalHistory(scope.Workspace, scope.Slug, scope.UserStateRoot)
+		if err != nil {
+			return err
+		}
+		f.epoch = epoch
+	}
+	store, err := uploads.New(filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "portal", scope.Workspace), "uploads"), scope.Workspace)
+	if err != nil {
+		return err
+	}
+	proof, err := store.VerifyRetainedSendClaim(ctx, scope.Slug, snajpagentUploadThread(ref), f.epoch, uploads.HistoryClaim{
+		ScopeID: files.Scope, Kind: "send", Attempt: row.Key.ExternalID, ItemID: fmt.Sprintf("event/%d/input_received", sequence),
+		TextSHA256: files.CaptionSHA256, Wire: row.Intent.Wire, FileIDs: files.IDs,
+	})
+	if err != nil {
+		return err
+	}
+	_, digest, err := snajpagentAttachmentProjection(row.Intent.Wire, proof.Projection)
+	if err != nil || digest != files.PrivateInputSHA256 {
+		return sessionlaunch.ErrHeld
+	}
+	f.proofs = append(f.proofs, proof)
+	return nil
+}
+
+func (f *snajpagentArchiveFiles) recheck(ctx context.Context) error {
+	for _, proof := range f.proofs {
+		if err := proof.Recheck(ctx); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (f *snajpagentArchiveFiles) verifyMount(ctx context.Context, owner ownerlaunch.Owner, recheck func(context.Context) error) error {
+	for _, proof := range f.proofs {
+		if err := checkSnajpagentAttachmentVisibility(ctx, owner, proof, recheck); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 type snajpagentUploadRequestKey struct{}

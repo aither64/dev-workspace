@@ -152,7 +152,7 @@ func (inv *retainedInventory) verifyArchivedCommunication(cuts map[agentbackend.
 				Spec: sessionlaunch.Spec{InitialOperationID: sample.InitialRequestID},
 			}
 			proof := SnajpagentReceiptAdmission{ExpectedReceiptID: sample.ReceiptID, ExpectedReceiptSHA256: sample.ReceiptSHA256}
-			seq, err := readSnajpagentArchiveDirectCut(inv.ctx, store, ref, custody, proof, stop.Settled{}, chain...)
+			seq, err := readSnajpagentArchiveDirectCut(inv.ctx, store, SnajpagentReceiptScope{}, ref, custody, proof, stop.Settled{}, nil, chain...)
 			if err != nil || seq > sample.Journal.Sequence {
 				return retainedInventoryUnsafe
 			}

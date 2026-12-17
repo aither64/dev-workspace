@@ -1066,7 +1066,7 @@ func TestSnajpagentArchiveDirectProofKeepsApprovedPlanContext(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			seq, ok := snajpagentArchiveDirectSequence(ref, f.lead, f.admitted, stop.Settled{}, updated)
+			seq, _, ok := snajpagentArchiveDirectSequence(ref, f.lead, f.admitted, stop.Settled{}, updated)
 			if ok != candidate.want || ok && seq != receipt.Sequence {
 				t.Fatal("Direct archive proof disposition did not match")
 			}

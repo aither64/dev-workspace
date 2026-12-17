@@ -381,7 +381,8 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		return current, finishSnajpagentRoomRevive(ctx, options, scope, current, record, check)
 	}
 	continuity, err := loadSnajpagentLeadWriterContinuity(ctx, scope, predecessor, &record)
-	if err != nil || checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, continuity) != nil ||
+	files := snajpagentArchiveFiles{epoch: facts.DeletionHistorySHA256, storeVersion: installed.deliveryStoreVersion()}
+	if err != nil || checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, &files, continuity) != nil ||
 		installed.ManagedSessionV1 && verifySnajpagentArchivedCommunication(ctx, scope, sample, continuity, check, installed.deliveryStoreVersion()) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
@@ -397,7 +398,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	link := sessionlaunch.ManagedResumeLink{ArchiveOperation: options.ArchiveOperationID, ArchiveSHA256: archiveSHA256}
 	var teamPins *snajpagentResumeTeamPins
 	if teamRead != nil {
-		if err := checkSnajpagentArchiveCohortAttempts(ctx, scope, predecessor, teamRead, record, check); err != nil {
+		if err := checkSnajpagentArchiveCohortAttempts(ctx, scope, predecessor, teamRead, record, check, nil); err != nil {
 			return zero, err
 		}
 		teamPins = &snajpagentResumeTeamPins{record: record, check: check, executable: sample.Journal.Executable, enrollment: enrolled}
@@ -468,7 +469,10 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 			if err != nil || !reflect.DeepEqual(archived, record) {
 				return sessionlaunch.ErrHeld
 			}
-			if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, continuity); err != nil {
+			if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, nil, continuity); err != nil {
+				return err
+			}
+			if err := files.recheck(ctx); err != nil {
 				return err
 			}
 			observed, err := host.Inspect(ctx, sample.Target.Invocation.RequestRef)
@@ -501,7 +505,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	if enrolled != nil && enrolled.sampleValid(ctx) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
-	if err := verifySnajpagentManagedResume(ctx, result, record.Receipt.Proof.Watermark, check, enrolled, directModel); err != nil {
+	if err := verifySnajpagentManagedResume(ctx, result, record.Receipt.Proof.Watermark, check, enrolled, directModel, &files); err != nil {
 		return zero, err
 	}
 	if fullRoom {
@@ -519,7 +523,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 }
 
 func verifySnajpagentManagedResume(ctx context.Context, successor sessionlaunch.LeadCustody,
-	watermark sessionview.DirectWatermark, check func(context.Context) error, enrollment *SnajpagentEnrollmentPin, directModel providerconfig.Model,
+	watermark sessionview.DirectWatermark, check func(context.Context) error, enrollment *SnajpagentEnrollmentPin, directModel providerconfig.Model, files *snajpagentArchiveFiles,
 ) error {
 	dotdir := filepath.Join(successor.Spec.InstanceDirectory, "members", "lead", "dotdir")
 	executable := filepath.Join(successor.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
@@ -530,6 +534,9 @@ func verifySnajpagentManagedResume(ctx context.Context, successor sessionlaunch.
 	}
 	state, stateErr := client.NextState(ctx)
 	recheckErr := recheck(ctx)
+	if recheckErr == nil {
+		recheckErr = files.verifyMount(ctx, successor.Owner, recheck)
+	}
 	closeErr := client.Close()
 	authorityErr := check(ctx)
 	selectable := successor.Spec.Worker.AllowPrimarySelection

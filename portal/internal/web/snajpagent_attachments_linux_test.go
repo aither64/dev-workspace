@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 )
 
 func TestProtectedAttachmentHTTPLostReply(t *testing.T) {
@@ -201,8 +203,63 @@ func TestProtectedAttachmentHTTPLostReply(t *testing.T) {
 	}
 	checkPage(false)
 	grant.checkFileDownload = check(&allowDownload)
+	// A terminal native proof can coexist with a pending catalog claim
+	// when the acknowledgement was lost. Lifecycle reads cannot settle it.
+	ctx := t.Context()
+	store, err := openSnajpagentArchiveDelivery(ctx, f.audience.receipt, grant.storeVersion, func(ctx context.Context) error { return ctx.Err() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := store.Claimed(ctx, inputdelivery.ManagedClaim{SessionID: peer.owner.SessionID,
+		InstanceID: peer.owner.InstanceID, RequestID: proved.claim.RequestID})
+	closeErr := store.Close(context.WithoutCancel(ctx))
+	if err != nil || closeErr != nil {
+		t.Fatal(errors.Join(err, closeErr))
+	}
+	var detail snajpagentDirectIntentDetail
+	if json.Unmarshal(row.Intent.Detail, &detail) != nil || detail.Files == nil {
+		t.Fatal("missing file receipt binding")
+	}
+	ref := f.audience.handle.Conversation
+	admission := SnajpagentReceiptAdmission{DeletionHistorySHA256: f.audience.deletionEpoch,
+		ExpectedReceiptID: detail.ReceiptID, ExpectedReceiptSHA256: detail.ReceiptSHA256}
+	issuer := sessionlaunch.LeadCustody{Owner: peer.owner}
+	delivery := snajpagentDirectDelivery{intent: proved.intent}
+	var guard []string
+	if detail.ProtectedDirectRevision != "" {
+		guard = append(guard, detail.ProtectedDirectRevision)
+	}
+	directRequest, err := delivery.directRequest(row, sessionview.Identity{SessionID: peer.owner.SessionID, InstanceID: peer.owner.InstanceID}, guard...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directRequest.PrivateInputSHA256 = detail.Files.PrivateInputSHA256
+	row.InputProof, err = snajpagentDirectProof(sessionview.DirectReceipt{Request: directRequest, Scoped: true,
+		Status: sessionview.Committed, Sequence: seq, Event: "input_received"}, directRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sequence, selection, ok := snajpagentArchiveDirectSequence(ref, issuer, admission, stop.Settled{}, row)
+	if !ok || sequence != seq || selection == nil {
+		t.Fatal("archive did not retain the exact direct evidence")
+	}
+	files := snajpagentArchiveFiles{epoch: admission.DeletionHistorySHA256}
+	if err := files.admit(ctx, f.audience.receipt, ref, row, selection, sequence); err != nil {
+		t.Fatal("archive did not retain the exact file evidence", err)
+	}
+	if err := files.verifyMount(ctx, peer.owner, func(ctx context.Context) error { return ctx.Err() }); err != nil {
+		t.Fatal("restored file evidence did not match the mounted object", err)
+	}
+	wrong := *selection
+	wrong.PrivateInputSHA256 = strings.Repeat("d", 64)
+	if err := files.admit(ctx, f.audience.receipt, ref, row, &wrong, sequence); err == nil {
+		t.Fatal("archive accepted a different attachment commitment")
+	}
 	if err := os.Remove(filepath.Join(f.server.uploadStore.Directory, "files", file.ID, "file.txt")); err != nil {
 		t.Fatal(err)
+	}
+	if err := files.recheck(ctx); err == nil {
+		t.Fatal("lifecycle accepted a missing file")
 	}
 	// A passive history read never opens the file bytes.
 	checkPage(true)

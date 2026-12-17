@@ -151,7 +151,11 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 	if err != nil || target != sample.Target || team.verify(ctx, team.original, binding) != nil || check(ctx) != nil {
 		return sessionlaunch.ErrHeld
 	}
-	if err := checkSnajpagentArchiveCohortAttempts(ctx, scope, lead, team, record, check); err != nil {
+	var files *snajpagentArchiveFiles
+	if options.Operation == "revive" {
+		files = &snajpagentArchiveFiles{storeVersion: installed.deliveryStoreVersion()}
+	}
+	if err := checkSnajpagentArchiveCohortAttempts(ctx, scope, lead, team, record, check, files); err != nil {
 		return err
 	}
 	host, err := hostcontroller.New(installed.HostStateRoot, installed.HostHelper)
@@ -373,7 +377,7 @@ func verifySnajpagentCohortDirectories(instance string, members []string) error 
 }
 
 func checkSnajpagentArchiveCohortAttempts(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody,
-	team *snajpagentArchiveTeamRead, record SnajpagentArchiveRecord, check func(context.Context) error,
+	team *snajpagentArchiveTeamRead, record SnajpagentArchiveRecord, check func(context.Context) error, files *snajpagentArchiveFiles,
 ) (result error) {
 	sample := record.LeadCut()
 	controller := snajpagentContinuityReadController(scope)
@@ -382,7 +386,7 @@ func checkSnajpagentArchiveCohortAttempts(ctx context.Context, scope SnajpagentR
 	if err != nil {
 		return err
 	}
-	if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, continuity); err != nil {
+	if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, files, continuity); err != nil {
 		return err
 	}
 	store, err := openSnajpagentArchiveDelivery(ctx, scope, 2, check)

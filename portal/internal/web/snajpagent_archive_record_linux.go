@@ -536,7 +536,7 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 	if err != nil {
 		return nil, err
 	}
-	if record.Cohort == nil && checkSnajpagentArchiveDeliveries(ctx, scope, record.Sample, checkFrozen, archived.leadContinuity) != nil {
+	if record.Cohort == nil && checkSnajpagentArchiveDeliveries(ctx, scope, record.Sample, checkFrozen, nil, archived.leadContinuity) != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
 	if record.Cohort != nil {
