@@ -313,6 +313,74 @@ func writePiDirectPreflightPackage(t *testing.T, root string, config piproviders
 	}}})
 }
 
+func TestPiDirectPackagePreflightDaybreakPreparation(t *testing.T) {
+	s := newTestServer(t)
+	record := fixturePreparation(t, s, 921, "paused")
+	source, teams := piRetainedLeadPackage(t, "workspace_write", "Fixture")
+	target, _ := piRetainedLeadPackage(t, "workspace_write", "Fixture")
+	config := directPiConfigFixture(t)
+	sol, route := config.Catalog.Models[0], config.Catalog.Routes[0]
+	sol.ID, sol.Label, route.ModelID = "gpt-6-sol", "GPT-6-Sol", "gpt-6-sol"
+	config.Catalog.Models = append(config.Catalog.Models, sol)
+	config.Catalog.Routes = append(config.Catalog.Routes, route)
+	const policyPath = "share/dev-workspace/daybreak-starting-preset.json"
+	for _, root := range []string{source, target} {
+		writePiDirectPreflightPackage(t, root, config, 2)
+		if err := os.WriteFile(filepath.Join(root, policyPath), []byte("{\"schema\":1,\"model\":\"gpt-6-sol\"}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installed, err := piproviders.LoadInstalledDirect(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	composition, err := newPiProviderComposition(installed, s.config.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.config.PackageRoot, s.installedTeams = source, teams
+	input := record.Snapshot.Input
+	input.Provider, input.Daybreak, input.DaybreakPreset = "openai", true, sol.ID
+	input.Backend = "pi"
+	input.Team, input.Catalog = preparationValue{true, "solo"}, preparationValue{true, teams.Catalog.CatalogDigest}
+	input.Model, input.Effort = preparationValue{true, sol.ID}, preparationValue{true, "high"}
+	input.PiProviderDigest = piPreparationProviderDigest(composition.preparationProvider())
+	preset, err := s.freezePreparationPreset(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := freezePiPreparationProvider(input, preset, composition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.SubscriptionAccountProof = strings.Repeat("a", 64)
+	record.Schema, record.InputVersion = 3, 3
+	record.Snapshot.Input, record.Snapshot.Preset, record.Snapshot.Pi = input, preset, provider
+	record.InputDigest = versionedPreparationDigest(input, record.InputVersion)
+	record.SnapshotDigest = preparationDigest(record.Snapshot)
+	s.operationMu.Lock()
+	err = s.savePreparation(record)
+	s.operationMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inspect := func() ([]PiPreparationReference, error) {
+		check := PiDirectPackagePreflight{Source: source, Target: target}
+		return check.InspectPreparations(t.Context(), s.config.UserStateRoot, []string{s.config.Workspace})
+	}
+	want := []PiPreparationReference{{Workspace: s.config.Workspace, RequestID: record.RequestID, Schema: 3, Provider: "openai"}}
+	if got, err := inspect(); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("matching target inventory = %v, %v", got, err)
+	}
+	if err := os.Remove(filepath.Join(target, policyPath)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inspect(); err == nil || !strings.Contains(err.Error(), "saved Daybreak starting preset") {
+		t.Fatalf("target without the saved marker was accepted: %v", err)
+	}
+}
+
 func TestPiDirectPackagePreflightRetainedAndPending(t *testing.T) {
 	source, teams := piRetainedLeadPackage(t, "workspace_write", "Fixture")
 	writePiDirectPreflightPackage(t, source, directPiConfigFixture(t), 2)

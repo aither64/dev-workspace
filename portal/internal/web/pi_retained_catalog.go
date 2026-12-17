@@ -293,7 +293,7 @@ func (p *PiDirectPackagePreflight) checkPreparation(snapshot *preparationSnapsho
 	if err := p.targetProvider.validateFrozenPreparation(&frozen); err != nil {
 		return err
 	}
-	server := Server{installedTeams: p.teams}
+	server := Server{config: Config{PackageRoot: p.Target}, installedTeams: p.teams}
 	return server.validatePiPreparationPreset(snapshot)
 }
 
