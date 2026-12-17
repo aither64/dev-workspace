@@ -166,6 +166,7 @@ func newManagedSelectionFixture(t *testing.T, mode string, managed bool, policy 
 		WorkingDirectory: working, ConfigDigest: configDigest, Name: "fixture managed lead"}
 	if managed {
 		workerRequest.ManagedNewV1 = strings.Repeat("7", 64)
+		workerRequest.AllowPrimarySelection = true
 	}
 	worker, err := supervisor.LeadStageRef(super, workerRequest)
 	if err != nil {
@@ -207,7 +208,7 @@ func newManagedSelectionFixture(t *testing.T, mode string, managed bool, policy 
 			Executable: filepath.Join(app, "bin", "snajpagent"), WorkingDirectory: working,
 			Dotdir: dotdir, ConfigPath: configPath, AuthDirectory: auth, Name: workerRequest.Name,
 			ManagedNewV1: workerRequest.ManagedNewV1, ConfigDigest: configDigest, Cgroup: group,
-			AllowPrimarySelection: true,
+			AllowPrimarySelection: workerRequest.AllowPrimarySelection,
 		}, Catalog: launchCatalog, Initial: sessionview.PrimarySettings{Provider: "gateway", Model: "first", Effort: "low"}}
 	}
 	var lock sync.Mutex
