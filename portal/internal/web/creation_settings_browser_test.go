@@ -417,7 +417,8 @@ func TestStartingPresetBrowser(t *testing.T) {
 	}
 	const providerOptions = `{"defaultProvider":"codex-lb","providers":[
 {"id":"codex-lb","label":"Gateway","standardLeadOverride":true,"defaultModel":"model-solo","defaultEffort":"high","models":[{"model":"model-lead","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"model":"model-solo","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]},
-{"id":"openai","label":"Codex subscription","daybreak":true,"piProviderDigest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","defaultModel":"model-solo","defaultEffort":"high",
+{"id":"openai","label":"Codex subscription","daybreak":true,"standardLeadOverride":true,"piProviderDigest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","defaultModel":"model-solo","defaultEffort":"high",
+"standardFullTeamModels":[{"model":"model-lead","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"model":"model-architect","supportedReasoningEfforts":[{"reasoningEffort":"xhigh"}]},{"model":"gpt-6-sol","supportedReasoningEfforts":[{"reasoningEffort":"xhigh"}]}],
 "models":[{"model":"model-solo","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"model":"gpt-6-sol","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}]},{"model":"model-override","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}],
 "daybreakModels":[{"model":"gpt-6-sol","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}]},{"model":"model-override","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}],
 "fullTeamModels":[{"model":"gpt-6-sol","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}]},{"model":"model-override","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}]}]}`

@@ -793,6 +793,7 @@ async function automaticTeamRoom(page) {
   try {
     const page = await browser.newPage({ignoreHTTPSErrors: true});
     if (process.argv[3] === "starting-preset") {
+      page.setDefaultTimeout(7500);
       const url = baseURL + "/fixture/starting-preset";
       const form = page.locator("#new-session-form");
       const field = name => form.locator(`[name=${name}]`);
@@ -911,6 +912,58 @@ async function automaticTeamRoom(page) {
       await expect(submit).toBeEnabled();
       await expect(preview).toContainText("Lead · model-override / low");
       assert.equal((await draft()).daybreakPreset, "gpt-6-sol");
+
+      await page.evaluate(key => sessionStorage.removeItem(key), draftKey);
+      await page.goto(url);
+      await expect(field("uploadScope")).not.toHaveValue("");
+      await field("backend").selectOption("snajpagent");
+      await expect(field("backend")).toHaveValue("snajpagent");
+      await field("team").selectOption("solo");
+      await field("provider").selectOption("openai");
+      await expect(field("model")).toHaveValue("model-solo");
+      await field("team").selectOption("delegated_4");
+      await expect(field("daybreak")).toHaveValue("");
+      await form.locator("summary").click();
+      await expect(field("model")).toBeEnabled();
+      await expect(field("model")).toHaveValue("model-lead");
+      assert.deepEqual(await field("model").evaluate(select => Array.from(select.options, o => o.value)),
+        ["model-lead", "model-architect", "gpt-6-sol"]);
+      await field("model").selectOption("gpt-6-sol");
+      await expect(field("effort")).toHaveValue("xhigh");
+      await expect(field("effort").locator('option[value="high"]')).toHaveCount(0);
+      await expect(preview).toContainText("Lead · gpt-6-sol / xhigh");
+      await expect(preview).toContainText("Architect · model-architect / xhigh");
+      await expect(preview).toContainText("4 × Implementer · model-lead / high");
+      await expect(submit).toBeEnabled();
+      await page.reload();
+      await expect(preview).toContainText("Lead · gpt-6-sol / xhigh");
+      await expect(submit).toBeEnabled();
+
+      await page.evaluate(key => {
+        const stored = JSON.parse(sessionStorage.getItem(key));
+        stored.daybreak = "true";
+        delete stored.daybreakPreset;
+        sessionStorage.setItem(key, JSON.stringify(stored));
+      }, draftKey);
+      await page.reload();
+      await form.locator("summary").click();
+      await expect(field("model")).toBeDisabled();
+      await expect(field("effort")).toBeDisabled();
+      await expect(submit).toBeDisabled();
+      await field("daybreak").selectOption("");
+      await field("model").selectOption("gpt-6-sol");
+      await expect(field("effort")).toHaveValue("xhigh");
+      await field("goal").fill("Synthetic Standard direct start");
+      await expect(submit).toBeEnabled();
+      await submit.click();
+      await expect.poll(() => attempts.length).toBe(3);
+      const standard = new URLSearchParams(attempts[2]);
+      assert.equal(standard.get("provider"), "openai");
+      assert.equal(standard.get("team"), "delegated_4");
+      assert.equal(standard.get("model"), "gpt-6-sol");
+      assert.equal(standard.get("effort"), "xhigh");
+      assert.equal(standard.has("daybreak"), false);
+      assert.equal(standard.has("daybreakPreset"), false);
       assert.deepEqual(errors, []);
       return;
     }

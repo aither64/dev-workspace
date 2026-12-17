@@ -5736,12 +5736,19 @@
     const selected = form.elements.team?.selectedOptions[0];
     return textOnlyCreation(form) && selected?.hasAttribute("data-snajpagent-team") ? selected : null;
   };
-  const fixedCreationLead = form => Boolean(fixedTeamOption(form)) &&
-    !creationDaybreakPreset(form) && creationProviderProfile(form)?.standardLeadOverride !== true;
+  const fixedCreationLead = form => {
+    if (!fixedTeamOption(form) || creationDaybreakPreset(form)) return false;
+    const profile = creationProviderProfile(form);
+    return creationDaybreakEnabled(form) || profile?.standardLeadOverride !== true ||
+      Boolean(profile.daybreak && !profile.standardFullTeamModels?.length);
+  };
   const creationPresetModelOptions = form => {
     const profile = creationProviderProfile(form);
-    if (!textOnlyCreation(form) || !creationDaybreakPreset(form)) return profile?.models;
-    return fixedTeamOption(form) ? profile?.fullTeamModels : profile?.daybreakModels;
+    if (!textOnlyCreation(form)) return profile?.models;
+    const team = fixedTeamOption(form);
+    if (creationDaybreakPreset(form)) return team ? profile?.fullTeamModels : profile?.daybreakModels;
+    if (team && profile?.daybreak && !fixedCreationLead(form)) return profile.standardFullTeamModels;
+    return profile?.models;
   };
   const supportsCreationPreview = form => !isPiCreation(form) && selectedCreationOption(form)?.dataset.cliPreview !== "false";
   const applyFixedCreationProvider = (form, provider) => {
@@ -6133,7 +6140,8 @@
         if (form.dataset.requestLocked === "true") return;
         const {daybreak, model, effort} = form.elements;
         const preset = enabled && creationUsesSubscription(form) ? form.dataset.daybreakStartingModel || "" : "";
-        const switched = Boolean(daybreak.dataset.preset || preset);
+        const switched = Boolean(daybreak.dataset.preset || preset ||
+          fixedTeamOption(form) && creationProviderProfile(form)?.standardFullTeamModels?.length);
         const standard = creationPresetLead(form);
         const legacyEdited = enabled && creationDraft && !creationDraft.daybreakPreset && model.value && effort.value &&
           (model.value !== standard.model || effort.value !== standard.effort);
@@ -6243,10 +6251,10 @@
         const lead = creationPresetLead(form, team);
         const settings = {
           model: projection && !retained?.leadEdited ? projection : fixedCreationLead(form) ? fixed?.dataset.leadModel : (retained ? retained.model :
-            (isPiCreation(form) && team?.value !== "solo" ? team?.dataset.piLeadModel : profile?.defaultModel) ||
+            (fixed ? lead.model : isPiCreation(form) && team?.value !== "solo" ? team?.dataset.piLeadModel : profile?.defaultModel) ||
             team?.dataset.leadModel || ""),
           effort: projection && !retained?.leadEdited ? lead.effort : fixedCreationLead(form) ? fixed?.dataset.leadEffort : (retained ? retained.effort :
-            (isPiCreation(form) && team?.value !== "solo" ? team?.dataset.piLeadEffort : profile?.defaultEffort) ||
+            (fixed ? lead.effort : isPiCreation(form) && team?.value !== "solo" ? team?.dataset.piLeadEffort : profile?.defaultEffort) ||
             team?.dataset.leadEffort || ""),
         };
         if (!populateProjectedCreationSettings(form, settings)) {
@@ -6554,9 +6562,13 @@
     const form = teamSelect?.closest("form");
     if (!form) return;
     const selected = teamSelect.selectedOptions[0];
-    if (form.id === "new-session-form" && form.dataset.daybreakStartingModel && form.dataset.requestLocked !== "true") {
+    if (form.id === "new-session-form" && form.dataset.requestLocked !== "true") {
       const {model, effort} = form.elements;
-      if (creationDaybreakPreset(form) || creationLeadEdited(form) && !fixedCreationLead(form)) {
+      const profile = creationProviderProfile(form);
+      const standardDirect = textOnlyCreation(form) && !creationDaybreakEnabled(form) &&
+        profile?.daybreak && profile.standardLeadOverride === true;
+      if (standardDirect || form.dataset.daybreakStartingModel &&
+          (creationDaybreakPreset(form) || creationLeadEdited(form) && !fixedCreationLead(form))) {
         const pair = creationLeadEdited(form) ? {model: model.value, effort: effort.value} : creationPresetLead(form, selected);
         if (!populateProjectedCreationSettings(form, pair)) {
           selectCreationSetting(model, pair.model);
