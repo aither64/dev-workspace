@@ -14,6 +14,50 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestIRCActivationStepKeepsParentDeadline(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		version     uint8
+		parentAfter time.Duration
+		capStep     bool
+	}{
+		{name: "legacy keeps aggregate deadline", version: 1, parentAfter: time.Minute},
+		{name: "room bounds its step", version: 2, parentAfter: time.Minute, capStep: true},
+		{name: "room keeps shorter parent deadline", version: 2, parentAfter: time.Second},
+		{name: "room keeps expired parent deadline", version: 2, parentAfter: -time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parent, cancel := context.WithTimeout(t.Context(), tt.parentAfter)
+			defer cancel()
+			want, _ := parent.Deadline()
+			start := time.Now()
+			checked := false
+			admit := func(ctx context.Context, _ func() error) error {
+				checked = true
+				deadline, ok := ctx.Deadline()
+				if !ok {
+					t.Fatal("admission lost its deadline")
+				}
+				if tt.capStep {
+					if deadline.Before(start.Add(ircControlWait)) || deadline.After(time.Now().Add(ircControlWait)) {
+						t.Fatalf("step deadline = %v, want four-second bound", deadline)
+					}
+				} else if !deadline.Equal(want) {
+					t.Fatalf("parent deadline changed from %v to %v", want, deadline)
+				}
+				if tt.parentAfter < 0 && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					t.Fatalf("expired parent was replaced: %v", ctx.Err())
+				}
+				return ErrIdentity
+			}
+			pair := &ircPair{}
+			if err := pair.exchangeActivationStep(parent, &ircWriter{version: tt.version}, admit, ircFrame{}, ircFrame{}); !checked || !errors.Is(err, ErrIdentity) || pair.offered {
+				t.Fatalf("refused admission reached the offer: %v", err)
+			}
+		})
+	}
+}
+
 func TestIRCReleaseRecoversLateExactReplyWithoutResend(t *testing.T) {
 	pair := &ircPair{streams: [2][2]int{{-1, -1}, {-1, -1}}}
 	var peers [2]*net.UnixConn

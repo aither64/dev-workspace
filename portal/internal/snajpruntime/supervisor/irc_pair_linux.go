@@ -134,8 +134,13 @@ func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint stri
 		id == endpoint || !invocationPattern.MatchString(id) || admit == nil || retain == nil {
 		return nil, ErrIdentity
 	}
-	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
-	defer cancel()
+	// Legacy pairs share one deadline. A room attach keeps the handler's
+	// budget for its full cohort checks and bounds each writer exchange.
+	if host.version != 2 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ircControlWait)
+		defer cancel()
+	}
 	if err := issueIRCEffect(ctx, admit, ctx.Err); err != nil {
 		return nil, err
 	}
@@ -176,26 +181,16 @@ func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint stri
 			binary.LittleEndian.PutUint64(expected[at:at+8], stat.Dev)
 			binary.LittleEndian.PutUint64(expected[at+8:at+16], stat.Ino)
 		}
-		if err := issueIRCEffect(ctx, admit, func() error {
-			pair.offered = true
-			return writeWriterPacket(ctx, writer.channel, offer[:], fds[:]...)
-		}); err != nil {
-			return nil, err
-		}
-		if err := readIRCFrame(ctx, writer, expected); err != nil {
+		if err := pair.exchangeActivationStep(ctx, writer, admit, offer, expected, fds[:]...); err != nil {
 			return nil, err
 		}
 	}
 	for side, writer := range pair.writers {
 		activate := pair.offers[side]
 		activate[1] = ircActivate
-		if err := issueIRCEffect(ctx, admit, func() error {
-			return writeWriterPacket(ctx, writer.channel, activate[:])
-		}); err != nil {
-			return nil, err
-		}
-		activate[1] = ircActivated
-		if err := readIRCFrame(ctx, writer, activate); err != nil {
+		expected := activate
+		expected[1] = ircActivated
+		if err := pair.exchangeActivationStep(ctx, writer, admit, activate, expected); err != nil {
 			return nil, err
 		}
 	}
@@ -203,6 +198,25 @@ func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint stri
 		return nil, err
 	}
 	return pair, nil
+}
+
+func (p *ircPair) exchangeActivationStep(ctx context.Context, writer *ircWriter, admit admitIRCEffect,
+	request, expected ircFrame, fds ...int,
+) error {
+	if writer.version == 2 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ircControlWait)
+		defer cancel()
+	}
+	if err := issueIRCEffect(ctx, admit, func() error {
+		if request[1] == ircOffer {
+			p.offered = true
+		}
+		return writeWriterPacket(ctx, writer.channel, request[:], fds...)
+	}); err != nil {
+		return err
+	}
+	return readIRCFrame(ctx, writer, expected)
 }
 
 func issueIRCEffect(ctx context.Context, admit admitIRCEffect, issue func() error) error {
