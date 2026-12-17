@@ -660,16 +660,17 @@ test('direct subscription uses the same canonical bearer for role qualification 
   for (const dir of ['repo', 'agent', 'auth', 'history']) mkdirSync(join(root, dir));
   const modelsPath = join(root, 'pi-direct-models.json');
   const provider = 'openai-codex', baseUrl = 'https://chatgpt.com/backend-api';
-  const lead = {Model: 'gpt-6.2-sol', Thinking: 'high'}, peer = {Model: 'gpt-6.3-astra', Thinking: 'xhigh'};
+  const lead = {Model: 'gpt-6-sol', Thinking: 'high'}, peer = {Model: 'gpt-6.3-astra', Thinking: 'xhigh'};
+  const secondSol = {Model: lead.Model, Thinking: 'xhigh'};
   const accountProof = createHash('sha256').update('dev-workspace/pi-subscription-account/v1\0fixture-account').digest('hex');
-  const physical = [lead, peer].map(({Model}) => ({
-    id: Model, name: Model, contextWindow: Model === lead.Model ? 500000 : 272000, reasoning: true,
+  const physical = [{
+    id: peer.Model, name: peer.Model, contextWindow: 272000, reasoning: true,
     input: ['text', 'image'], samplingParams: {parallel_tool_calls: false},
     thinkingLevelMap: {off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max'},
-  }));
+  }];
   const config = {nativeId: randomUUID(), emptyProven: true, cwd: join(root, 'repo'), agentDir: join(root, 'agent'),
     historyDir: join(root, 'history'), authDirectory: join(root, 'auth'), modelsPath,
-    accountBindings: [{provider, account_ref: 'fixture'}], subscriptionRequirements: [lead, peer], subscriptionAccountProof: accountProof,
+    accountBindings: [{provider, account_ref: 'fixture'}], subscriptionRequirements: [lead, secondSol, peer], subscriptionAccountProof: accountProof,
     settings: {Provider: provider, AccountRef: 'fixture', ...lead, Subscription: 'daybreak', PolicyRevision: 'fixture', Revision: 1}};
   const bearerFor = (number, account = 'fixture-account') => {
     const claim = Buffer.from(JSON.stringify({'https://api.openai.com/auth': {chatgpt_account_id: account}})).toString('base64url');
@@ -685,6 +686,7 @@ test('direct subscription uses the same canonical bearer for role qualification 
   const writeModels = (url) => writeFileSync(modelsPath, JSON.stringify({providers: {[provider]: {api: 'openai-codex-responses', baseUrl: url, models: physical}}}));
   const calls = [], originalFetch = globalThis.fetch, originalWebSocket = globalThis.WebSocket;
   let badPeer = true, missingDaybreak = false, rotateDuringCatalog = false, overload = false, webSockets = 0;
+  let badSecondSol = false;
   let catalogFailure;
   let blockedCatalog;
   globalThis.WebSocket = class { constructor() { webSockets++; throw new Error('fixture WebSocket forbidden'); } };
@@ -705,7 +707,8 @@ test('direct subscription uses the same canonical bearer for role qualification 
       if (rotateDuringCatalog) writeAuth(bearers[2]);
       if (catalogFailure) return catalogFailure();
       const models = [lead, ...(badPeer ? [] : [peer])].map(pair => ({slug: pair.Model, visibility: 'list',
-        supported_reasoning_levels: [{effort: pair.Thinking}],
+        supported_reasoning_levels: [{effort: pair.Thinking},
+          ...(pair === lead && !badSecondSol ? [{effort: secondSol.Thinking}] : [])],
         ...(!missingDaybreak ? {available_access_programs: {cyber: ['daybreak_red']}} : {})}));
       return Response.json({models});
     }
@@ -769,6 +772,10 @@ test('direct subscription uses the same canonical bearer for role qualification 
     }
     catalogFailure = undefined;
     badPeer = false;
+    badSecondSol = true;
+    await assert.rejects(createSession(sdk, config), SubscriptionCapabilityDenied);
+    assert.deepEqual(readdirSync(config.historyDir), []);
+    badSecondSol = false;
     worker = await createSession(sdk, config);
     badPeer = true;
     const beforeBadFirst = calls.length;

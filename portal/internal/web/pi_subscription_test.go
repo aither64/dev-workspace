@@ -43,6 +43,120 @@ func directPiConfigFixture(t *testing.T) piproviders.PackageConfiguration {
 	}}
 }
 
+func TestPiDaybreakStartingPresetFreezesEveryRole(t *testing.T) {
+	fixture := historicalPiTeamPreset()
+	fixture.LeadModel = "gpt-6.2-sol"
+	fixture.Members[0].Model = "gpt-6.3-astra"
+	s := &Server{installedTeams: piCreationTeamCatalogFixture(t, fixture)}
+	s.config.PackageRoot = t.TempDir()
+	policyPath := filepath.Join(s.config.PackageRoot, "share", "dev-workspace", "daybreak-starting-preset.json")
+	if err := os.MkdirAll(filepath.Dir(policyPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyPath, []byte("{\"schema\":1,\"model\":\"gpt-6-sol\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base, err := teamruntime.FindCatalogPreset(*s.installedTeams.Catalog, fixture.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	standard, err := teamruntime.ProjectPiPreset(base)
+	if err != nil || s.requirePiNewPreset(standard, "") != nil {
+		t.Fatal("original Pi preset refused", err)
+	}
+	for _, mode := range []string{"standard", "daybreak"} {
+		t.Run(mode, func(t *testing.T) {
+			input := preparationInput{Backend: "pi", Provider: "openai", Team: preparationValue{true, standard.ID},
+				Catalog: preparationValue{true, standard.CatalogDigest}}
+			if mode == "daybreak" {
+				input.Daybreak, input.DaybreakPreset = true, "gpt-6-sol"
+			}
+			preset, err := s.freezePreparationPreset(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if preset.TeamDigest != standard.TeamDigest || preset.CatalogDigest != standard.CatalogDigest ||
+				preset.LeadEffort != standard.LeadEffort {
+				t.Fatal("starting preset changed catalog provenance or original lead effort")
+			}
+			if mode == "daybreak" {
+				if preset.LeadModel != input.DaybreakPreset {
+					t.Fatal("Daybreak did not project the original lead")
+				}
+				for i, member := range preset.Members {
+					want := standard.Members[i]
+					want.Model = input.DaybreakPreset
+					if !reflect.DeepEqual(member, want) {
+						t.Fatalf("Daybreak changed member policy beyond its model: %s", member.Address)
+					}
+				}
+			}
+			// A choice of lead settings must not rewrite provider or peer settings.
+			input.Model, input.Effort = preparationValue{true, "gpt-6-luna"}, preparationValue{true, "low"}
+			preset, err = s.freezePreparationPreset(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.requirePiNewPreset(*preset, input.DaybreakPreset); err != nil {
+				t.Fatal("legitimate lead override refused", err)
+			}
+			if mode == "daybreak" && s.requirePiNewPreset(*preset, "") == nil {
+				t.Fatal("model changes admitted without the frozen starting marker")
+			}
+			config := directPiConfigFixture(t)
+			stockSol := config.Catalog.Models[0]
+			stockSol.ID, stockSol.Label = "gpt-6-sol", "GPT-6-Sol"
+			config.Catalog.Models = append(config.Catalog.Models, stockSol)
+			route := config.Catalog.Routes[0]
+			route.ModelID = stockSol.ID
+			config.Catalog.Routes = append(config.Catalog.Routes, route)
+			packageRoot := t.TempDir()
+			writePiDirectPreflightPackage(t, packageRoot, config, 2)
+			installed, err := piproviders.LoadInstalledDirect(packageRoot)
+			if err != nil {
+				t.Fatal("stock Sol required a physical descriptor override", err)
+			}
+			ref, _, _ := piProviderTeamFixture()
+			composition, err := newPiProviderComposition(installed, ref.Workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := composition.validateStartingTargets("openai", *preset); err != nil {
+				t.Fatal("valid starting tuples refused", err)
+			}
+			reserved := make([]session.PiReservedConversation, len(preset.Roles))
+			for i, address := range preset.Roles {
+				reserved[i] = session.PiReservedConversation{Address: address, Incarnation: strings.Repeat(string(rune('a'+i)), 64)}
+			}
+			policy, err := composition.initialPolicyWithMode(t.Context(), ref, reserved, *preset, mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			selection, err := session.FreezePiCreationSelection(installed.Catalog, policy, reserved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, member := range selection.Members {
+				wantModel, wantEffort := preset.LeadModel, preset.LeadEffort
+				if i > 0 {
+					wantModel, wantEffort = preset.Members[i-1].Model, preset.Members[i-1].Effort
+				}
+				if member.Settings.Model != wantModel || member.Settings.Thinking != wantEffort ||
+					member.Settings.Subscription != mode || member.Settings.AccountRef != "subscription" {
+					t.Fatalf("incorrect frozen starting settings for %s", reserved[i].Address)
+				}
+			}
+			preset.Members[0].Effort = "ultra"
+			if err := composition.validateStartingTargets("openai", *preset); err == nil {
+				t.Fatal("unsupported member effort was accepted")
+			}
+			if err := s.requirePiNewPreset(*preset, input.DaybreakPreset); err == nil {
+				t.Fatal("changed member policy accepted against its source preset")
+			}
+		})
+	}
+}
+
 func TestPiSubscriptionFreezesRosterAndConsent(t *testing.T) {
 	_, receipt, _ := newPiCreationFixtureWithPreset(t, "example", historicalPiTeamPreset())
 	ref, reserved, preset := piProviderTeamFixture()

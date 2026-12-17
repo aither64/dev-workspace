@@ -132,8 +132,9 @@ category list. The legacy catalog and its raw digest keep their original bytes.
 Supply the built-in direct model section through
 `piModelConfig.providers.openai-codex`, with API `openai-codex-responses`, base
 `https://chatgpt.com/backend-api`, and an explicit `models` list. Installation
-writes that section to `share/dev-workspace/pi-direct-models.json`. Additional
-models use the physical descriptor keys described below. Keep `maxTokens`
+writes that section to `share/dev-workspace/pi-direct-models.json`. The pinned
+Pi SDK supplies GPT-6 Luna and GPT-6 Sol. Other models use the physical
+descriptor keys described below. Keep `maxTokens`
 absent. The pinned SDK supplies its own internal default, and its Codex Responses
 request carries no output-token parameter. A configured descriptor does not
 establish account eligibility. Direct workers compare the current authenticated

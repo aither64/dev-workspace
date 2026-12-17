@@ -126,7 +126,15 @@ func (s *Server) installPiCreationLocked(request creationRequest, receiptID, exp
 	if err := requirePiRoster(*request.directTeam); err != nil {
 		return creationReceipt{}, err
 	}
-	if err := s.requirePiNewPreset(*request.directTeam); err != nil {
+	var daybreakModel string
+	if request.Provider != "" || request.Daybreak {
+		if expected == nil || expected.Snapshot == nil || !sameCreationRequest(preparationCreationRequest(*expected), request) ||
+			!reflect.DeepEqual(expected.Snapshot.Preset, request.directTeam) {
+			return creationReceipt{}, errors.New("Select the Pi provider again in New.")
+		}
+		daybreakModel = expected.Snapshot.Input.DaybreakPreset
+	}
+	if err := s.requirePiNewPreset(*request.directTeam, daybreakModel); err != nil {
 		return creationReceipt{}, err
 	}
 	if err := s.requirePiRoleInstructions(request.directTeam.LeadInstructions); err != nil {
@@ -184,9 +192,6 @@ func (s *Server) installPiCreationLocked(request creationRequest, receiptID, exp
 	selectPolicy := services.Selection
 	var subscriptionAccountProof string
 	if request.Provider != "" || request.Daybreak {
-		if expected == nil || expected.Snapshot == nil || !sameCreationRequest(preparationCreationRequest(*expected), request) {
-			return creationReceipt{}, errors.New("Select the Pi provider again in New.")
-		}
 		composition, err := services.preparationComposition(request.Provider)
 		if err != nil {
 			return creationReceipt{}, err

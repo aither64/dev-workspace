@@ -301,7 +301,7 @@ func writePiDirectPreflightPackage(t *testing.T, root string, config piproviders
 	write(piproviders.InstalledDirectConfigurationPath, map[string]any{"schema": 1, "catalog": config.Catalog, "default": config.Default})
 	models := []map[string]any{}
 	for _, row := range config.Catalog.Models {
-		if row.ID == "gpt-6-luna" {
+		if row.ID == "gpt-6-luna" || row.ID == "gpt-6-sol" {
 			continue
 		}
 		models = append(models, map[string]any{"id": row.ID, "name": row.ID, "reasoning": true, "contextWindow": 272000,

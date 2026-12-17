@@ -45,6 +45,10 @@ all the selected settings, retry creation from the request's status page. If
 the supervisor stops or the account cannot get access, the unfinished request
 can block workspace package changes indefinitely.
 
+Where the workspace offers the Daybreak preset, it starts each role on
+GPT-6-Sol and keeps its usual reasoning effort. Changes to the model and effort
+in Options apply only to the lead.
+
 The direct provider uses its own installed catalog and the canonical
 `openai-codex` OAuth slot. The accepted request binds that catalog and the
 chosen subscription mode to every reserved role. The lead worker verifies the

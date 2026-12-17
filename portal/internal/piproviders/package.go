@@ -119,9 +119,9 @@ func LoadInstalledDirect(packageRoot string) (PackageConfiguration, error) {
 	if err != nil || path == "" {
 		return PackageConfiguration{}, ErrInvalidCatalog
 	}
-	// Luna is provided by the pinned built-in adapter. Additional rows each
-	// need an exact physical descriptor under that same adapter.
-	available := map[string]bool{"gpt-6-luna": true}
+	// The pinned adapter supplies Luna and Sol. Other models need an exact
+	// physical descriptor under the same adapter.
+	available := map[string]bool{"gpt-6-luna": true, "gpt-6-sol": true}
 	for _, model := range models {
 		if available[model.ID] {
 			return PackageConfiguration{}, ErrInvalidCatalog

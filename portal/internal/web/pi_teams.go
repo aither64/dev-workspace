@@ -744,7 +744,7 @@ func (s *Server) piSourceTeamMatches(intent session.PiCreationIntent) bool {
 	return s.installedTeams != nil && piTeamMatchesCatalog(intent, s.installedTeams.Catalog)
 }
 
-func (s *Server) requirePiNewPreset(selected teamruntime.Preset) error {
+func (s *Server) requirePiNewPreset(selected teamruntime.Preset, daybreakModel string) error {
 	if s.installedTeams == nil || s.installedTeams.Catalog == nil || selected.CatalogDigest != s.installedTeams.Catalog.CatalogDigest {
 		return piruntime.ErrUnavailable
 	}
@@ -755,6 +755,12 @@ func (s *Server) requirePiNewPreset(selected teamruntime.Preset) error {
 	projected, err := teamruntime.ProjectPiPreset(base)
 	if err != nil {
 		return err
+	}
+	if daybreakModel != "" {
+		projected, err = teamruntime.ProjectDaybreakPreset(projected, daybreakModel)
+		if err != nil {
+			return err
+		}
 	}
 	// An explicit lead pair is separately validated/frozen by provider policy.
 	projected.LeadModel, projected.LeadEffort = selected.LeadModel, selected.LeadEffort
