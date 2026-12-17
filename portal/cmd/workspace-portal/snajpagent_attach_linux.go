@@ -143,6 +143,15 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 		options: communicationAdmissionOptions{packageRoot: install.packageRoot, profile: install.hostProfile, lockPath: install.transitionLock},
 		fd:      int(transition.Fd()), profile: o.profile, executable: executable,
 	}
+	selection, err := selectSnajpagentLifecycleCommand(install, executable)
+	if err != nil {
+		return leadattach.ErrHeld
+	}
+	if selection != nil {
+		// The separate selection above admits the real executable. Reuse
+		// the original invocation proof for A's profile and transition FD.
+		invocation.executable = filepath.Join(install.packageRoot, "bin", "workspace-portal")
+	}
 	if err := verifySnajpagentAttachInvocation(&invocation); err != nil {
 		return err
 	}
@@ -160,6 +169,9 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 	checkInvocation := func(ctx context.Context) error {
 		if err := verifySnajpagentAttachInvocation(&invocation); err != nil {
 			return err
+		}
+		if selection != nil && selection.check() != nil {
+			return leadattach.ErrHeld
 		}
 		if err := registration(ctx, install.workspaceName, install.workspace); err != nil {
 			return fmt.Errorf("%w: current workspace registration unavailable", leadattach.ErrHeld)
@@ -179,7 +191,18 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 	if err != nil || services == nil || services.CheckAuthority == nil {
 		return fmt.Errorf("%w: installed managed authority unavailable", leadattach.ErrHeld)
 	}
-	if err := deps.verifyMarker(install.packageRoot); err != nil {
+	app := install.packageRoot
+	if selection != nil {
+		authority, err := loadInstalledSnajpagentNewAuthority()
+		if err != nil {
+			return leadattach.ErrHeld
+		}
+		app, err = resolveSnajpagentLifecyclePackage(ctx, selection, install, authority, o.slug, checkInvocation)
+		if err != nil {
+			return leadattach.ErrHeld
+		}
+	}
+	if err := deps.verifyMarker(app); err != nil {
 		return err
 	}
 	host, err := hostcontroller.New(services.HostStateRoot, services.HostHelper)
@@ -209,7 +232,7 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 		if !services.ManagedSessionV1 {
 			return leadattach.ErrHeld
 		}
-		return snajpagentAttachResult(runSnajpagentTeamAttach(ctx, o, binding, transition, runtime, checkInvocation, services,
+		return snajpagentAttachResult(runSnajpagentTeamAttach(ctx, o, app, binding, transition, runtime, checkInvocation, services,
 			streams, interrupt, func() error {
 				closed := errors.Join(runtime.Close(), transition.Close())
 				runtime, transition = nil, nil
@@ -246,7 +269,7 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 		return fmt.Errorf("%w: original ready lead custody unavailable: %w", leadattach.ErrHeld, err)
 	}
 	spec := lead.Spec
-	if spec.Descriptor.AppStorePath != install.packageRoot || spec.WorkspaceUID != uint32(os.Geteuid()) || spec.WorkspaceUID == 0 ||
+	if spec.Descriptor.AppStorePath != app || spec.WorkspaceUID != uint32(os.Geteuid()) || spec.WorkspaceUID == 0 ||
 		spec.InstanceDirectory != filepath.Join(services.HostStateRoot, "instances", spec.Descriptor.InstanceID) ||
 		spec.Worker.WorkingDirectory != filepath.Join(install.workspace, "work", o.slug) {
 		return fmt.Errorf("%w: retained lead differs from installed scope", leadattach.ErrHeld)
@@ -264,6 +287,9 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 	}
 	if services.GatewayTurns != "" && spec.Worker.ManagedNewV1 == "" {
 		return fmt.Errorf("%w: paired lead lacks its initial input commitment", leadattach.ErrHeld)
+	}
+	if err := checkInvocation(ctx); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %w", leadattach.ErrHeld, err)

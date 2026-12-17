@@ -666,6 +666,24 @@ An incomplete receipt without its journal remains a refusal.
 
 ## Package changes with retained snajpagent sessions
 
+A workspace can explicitly pair its selected runtime profile with a serving
+package for new managed Snajpagent launches. The selected profile still owns
+the host generation, transition token and workspace registration. The paired
+command checks its installed executable, portal unit and product CLI link.
+Under the existing lifecycle locks it joins the creation receipt, retained
+binding, original host request and registered package root. The retained writer
+package supplies the catalog, native executable and lifecycle capabilities.
+Archive and Delete resume the original operation, and Revive retains that
+writer package across repeated resumes. CLI Attach and worktree commands use
+the same package selection.
+
+Browser Archive keeps its supervised worker and existing operation receipt.
+Ordinary commands use the selected profile. Closing fresh intake leaves a
+valid pair available for retained workers. Keep both package roots and the
+pair in place while any reservation, session, archive or journal needs them.
+A changed profile or pair, missing package root or inconsistent custody holds
+the operation before it can act.
+
 Delete verifies that the original managed owner has stopped, then moves
 the session’s tracking data and private selectors into removal recovery.
 A retry continues the same removal. The instance, its original package

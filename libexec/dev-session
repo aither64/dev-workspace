@@ -259,10 +259,18 @@ module DevSession
 
   class Error < StandardError; end
 
+  # The paired CLI's own installed helper can route either retained package.
+  # The Go entry independently admits that executable and the selected profile.
+  def self.snajpagent_lifecycle_helper(profile_package)
+    installed = File.realpath(File.join(__dir__, '../..'))
+    package = installed.match?(%r{\A/nix/store/[0-9a-z]{32}-[^/]+\z}) ? installed : profile_package
+    File.join(package, 'bin/workspace-portal')
+  end
+
   # A synchronous child borrows this exact File. Only its parent owns flock and
   # lifetime. No environment value or cached approval substitutes for the File.
   class CommunicationInvocation
-    attr_reader :file, :package, :path, :profile
+    attr_reader :file, :package, :path, :profile, :identity_json
 
     def self.profile_identity(path)
       stat = File.lstat(path)
@@ -4161,12 +4169,15 @@ module DevSession
       end
       invocation.arguments
       file = runtime.fetch(:file)
-      command = [File.join(invocation.package, 'bin/workspace-portal'), 'snajpagent-runtime', 'worktree', action,
+      helper = DevSession.snajpagent_lifecycle_helper(invocation.package)
+      profile_proof = helper == File.join(invocation.package, 'bin/workspace-portal') ? [] :
+        ['--expected-profile-identity', invocation.identity_json]
+      command = [helper, 'snajpagent-runtime', 'worktree', action,
                  '--workspace', workspace, '--workspace-name', name, '--registry', registry,
                  '--state-root', @workspace_state_root, '--package-root', invocation.package,
                  '--host-profile', invocation.profile, '--transition-lock', invocation.path,
                  '--authority-dir', @authority_dir, '--slug', slug,
-                 '--transition-fd', invocation.file.fileno.to_s, '--runtime-fd', file.fileno.to_s, '--', *options]
+                 '--transition-fd', invocation.file.fileno.to_s, '--runtime-fd', file.fileno.to_s, *profile_proof, '--', *options]
       @command_runner.capture(command, pass_fds: [invocation.file, file]).first
     end
 
@@ -10502,10 +10513,13 @@ module DevSession
              operation_id&.match?(/\A[0-9a-f]{64}\z/)
         raise Error, 'managed snajpagent archive requires its installed admission'
       end
-      helper = File.join(invocation.package, 'bin/workspace-portal')
+      invocation.arguments
+      helper = DevSession.snajpagent_lifecycle_helper(invocation.package)
       unless File.file?(helper) && File.executable?(helper)
         raise Error, 'managed snajpagent archive helper is unavailable'
       end
+      profile_proof = helper == File.join(invocation.package, 'bin/workspace-portal') ? [] :
+        ['--expected-profile-identity', invocation.identity_json]
       command = [helper, 'snajpagent-runtime', action]
       command << revive_operation_id if revive
       command << (archived_from || '-') if action.start_with?('delete-')
@@ -10517,7 +10531,7 @@ module DevSession
                        '--slug', slug, '--operation-id', operation_id,
                        '--transition-fd', invocation.file.fileno.to_s,
                        '--creation-fd', creation.fetch(:file).fileno.to_s,
-                       '--runtime-fd', runtime.fetch(:file).fileno.to_s
+                       '--runtime-fd', runtime.fetch(:file).fileno.to_s, *profile_proof
                      ])
       yield if block_given?
       output, = @command_runner.capture(
@@ -14028,14 +14042,18 @@ module DevSession
         raise Error, 'managed snajpagent attach cannot verify the transition lock'
       end
       package = File.realpath(@expected_host_generation)
-      helper = File.join(package, 'bin/workspace-portal')
-      marker = WorkspaceSessionBackends.read!(
-        File.join(package, 'share/dev-workspace/snajpagent-terminal-attach.json'), maximum: 4096, private_state: false
-      )
-      unless marker.keys.sort == %w[schema terminal_fd_contract] &&
-             marker['schema'].eql?(1) && marker['terminal_fd_contract'].eql?(1) &&
-             File.file?(helper) && File.executable?(helper)
-        raise Error, 'selected package does not support managed snajpagent attach'
+      helper = DevSession.snajpagent_lifecycle_helper(package)
+      unless File.file?(helper) && File.executable?(helper)
+        raise Error, 'managed snajpagent attach helper is unavailable'
+      end
+      if helper == File.join(package, 'bin/workspace-portal')
+        marker = WorkspaceSessionBackends.read!(
+          File.join(package, 'share/dev-workspace/snajpagent-terminal-attach.json'), maximum: 4096, private_state: false
+        )
+        unless marker.keys.sort == %w[schema terminal_fd_contract] &&
+               marker['schema'].eql?(1) && marker['terminal_fd_contract'].eql?(1)
+          raise Error, 'selected package does not support managed snajpagent attach'
+        end
       end
       identity = JSON.generate(CommunicationInvocation.profile_identity(@host_profile))
       validate_selected_generation!

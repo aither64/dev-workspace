@@ -19,7 +19,7 @@ import (
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 )
 
-func runSnajpagentTeamAttach(ctx context.Context, args snajpagentAttachOptions, binding session.BackendBinding, transition *os.File, runtime *session.RuntimeLock,
+func runSnajpagentTeamAttach(ctx context.Context, args snajpagentAttachOptions, app string, binding session.BackendBinding, transition *os.File, runtime *session.RuntimeLock,
 	checkInvocation func(context.Context) error, services *portalweb.SnajpagentNewServices,
 	streams leadattach.Stdio, interrupts <-chan os.Signal, releaseOriginal func() error,
 ) error {
@@ -34,7 +34,7 @@ func runSnajpagentTeamAttach(ctx context.Context, args snajpagentAttachOptions, 
 		paths.AuthorityDir != install.authorityDir || paths.HostProfile != install.hostProfile {
 		return leadattach.ErrHeld
 	}
-	policy, err := agentteams.LoadInstalled(install.packageRoot)
+	policy, err := agentteams.LoadInstalled(app)
 	if err != nil || !policy.Managed || !policy.Catalog.FullExecutionAccess() {
 		return leadattach.ErrHeld
 	}
@@ -48,7 +48,7 @@ func runSnajpagentTeamAttach(ctx context.Context, args snajpagentAttachOptions, 
 	}
 	scope := portalweb.SnajpagentReceiptScope{WorkspaceName: install.workspaceName, Workspace: install.workspace,
 		UserStateRoot: install.userStateRoot, Slug: args.slug}
-	op, err := portalweb.OpenSnajpagentTeamScopeBorrowed(ctx, portalweb.SnajpagentTeamConfig{Scope: scope, PackageRoot: install.packageRoot,
+	op, err := portalweb.OpenSnajpagentTeamScopeBorrowed(ctx, portalweb.SnajpagentTeamConfig{Scope: scope, PackageRoot: app,
 		HostStateRoot: services.HostStateRoot, AuthorityDir: install.authorityDir, Catalog: policy.Catalog, Check: check},
 		transition, runtime)
 	if err != nil {
@@ -89,7 +89,7 @@ func runSnajpagentTeamAttach(ctx context.Context, args snajpagentAttachOptions, 
 			return leadattach.ErrHeld
 		}
 	}
-	return leadattach.RunTerminal(ctx, dotdir, filepath.Join(install.packageRoot, "bin", "snajpagent"),
+	return leadattach.RunTerminal(ctx, dotdir, filepath.Join(app, "bin", "snajpagent"),
 		owner, lead.Supervisor.ControlGroup, op.Check, func() error {
 			open = false
 			return errors.Join(op.Close(ctx), releaseOriginal())

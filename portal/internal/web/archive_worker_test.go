@@ -164,3 +164,51 @@ func TestLifecycleDisplayIncludesProgressForItsExactArchiveOperation(t *testing.
 		t.Fatalf("display adopted another operation's progress: %#v", view)
 	}
 }
+
+func TestArchiveWorkerCommandKeepsOrdinaryProfile(t *testing.T) {
+	workspace := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspace, "work", "ordinary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	ordinary := filepath.Join(workspace, "work", "ordinary")
+	writeWebTrackingFiles(t, ordinary, "active")
+	if err := os.WriteFile(filepath.Join(ordinary, "portal.yml"),
+		[]byte("schema: 1\nslug: ordinary\ncreation:\n  state: ready\nrepositories: []\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	managed := filepath.Join(workspace, "work", "managed")
+	if err := os.Mkdir(managed, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeWebTrackingFiles(t, managed, "active")
+	manifest := "schema: 8\nslug: managed\nbackend:\n  kind: snajpagent\n  contract: 1\n  session_incarnation: " +
+		strings.Repeat("a", 64) + "\ncreation:\n  state: ready\n  goal_sha256: " +
+		strings.Repeat("b", 64) + "\n  initial_goal_sent: true\nrepositories: []\n"
+	if err := os.WriteFile(filepath.Join(managed, "portal.yml"), []byte(manifest), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stale := false
+	server := &Server{config: Config{Workspace: workspace, PackageRoot: "/fixture/a",
+		SnajpagentNew: &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{
+			PackageRoot: "/fixture/b",
+			Check: func(context.Context) error {
+				if stale {
+					return errors.New("paired selection changed")
+				}
+				return nil
+			},
+		}}}}
+	for _, tc := range []struct{ slug, want string }{
+		{"ordinary", "/fixture/a/bin/dev-session"},
+		{"managed", "/fixture/b/bin/dev-session"},
+	} {
+		got, err := server.supervisedArchiveCommand(t.Context(), tc.slug)
+		if err != nil || got != tc.want {
+			t.Fatalf("%s archive entry = %q, %v", tc.slug, got, err)
+		}
+	}
+	stale = true
+	if _, err := server.supervisedArchiveCommand(t.Context(), "managed"); err == nil {
+		t.Fatal("managed archive fell back after the paired selection changed")
+	}
+}

@@ -33,6 +33,8 @@ type snajpagentArchiveOptions struct {
 	workspace, workspaceName, registry, stateRoot, packageRoot string
 	hostProfile, transitionLock, authorityDir, slug, operation string
 	kind, archivedFrom                                         string
+	profileIdentity                                            communicationProfileIdentity
+	hasProfileIdentity                                         bool
 	transitionFD, creationFD, runtimeFD                        int
 	worktree, continuation                                     bool
 }
@@ -61,7 +63,7 @@ func parseSnajpagentArchive(args []string) (snajpagentArchiveOptions, error) {
 
 func parseSnajpagentRuntimeLocks(args []string, worktree bool) (snajpagentArchiveOptions, error) {
 	options := snajpagentArchiveOptions{worktree: worktree}
-	var transitionFD, creationFD, runtimeFD string
+	var transitionFD, creationFD, runtimeFD, profileToken string
 	fields := map[string]*string{
 		"--workspace": &options.workspace, "--workspace-name": &options.workspaceName,
 		"--registry": &options.registry, "--state-root": &options.stateRoot,
@@ -73,6 +75,9 @@ func parseSnajpagentRuntimeLocks(args []string, worktree bool) (snajpagentArchiv
 	if !worktree {
 		fields["--operation-id"] = &options.operation
 		fields["--creation-fd"] = &creationFD
+	}
+	if len(args) == 2*len(fields)+2 {
+		fields["--expected-profile-identity"] = &profileToken
 	}
 	if len(args) != 2*len(fields) {
 		return options, errSnajpagentArchive
@@ -97,6 +102,13 @@ func parseSnajpagentRuntimeLocks(args []string, worktree bool) (snajpagentArchiv
 		return options, errSnajpagentArchive
 	}
 	var err error
+	if profileToken != "" {
+		options.profileIdentity, err = decodeCommunicationProfileIdentity(profileToken)
+		if err != nil {
+			return options, errSnajpagentArchive
+		}
+		options.hasProfileIdentity = true
+	}
 	if options.transitionFD, err = strconv.Atoi(transitionFD); err != nil || options.transitionFD < 3 {
 		return options, errSnajpagentArchive
 	}
@@ -127,7 +139,7 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 	defer scope.close()
 	if options.archivedFrom != "" {
 		record, err := portalweb.ProveSnajpagentArchivedStopped(scope.ctx, scope.preflightOptions(nil))
-		if err != nil {
+		if err != nil || scope.check(scope.ctx) != nil {
 			return errSnajpagentArchive
 		}
 		return json.NewEncoder(os.Stdout).Encode(record)
@@ -148,7 +160,10 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 	preflight := scope.preflightOptions(nil)
 	preflight.CompletedResume = &completed
 	sample, err := portalweb.PreflightSnajpagentArchive(scope.ctx, preflight)
-	if err != nil || scope.check(scope.ctx) != nil {
+	if err != nil {
+		return err
+	}
+	if err := scope.check(scope.ctx); err != nil {
 		return err
 	}
 	var id [16]byte
@@ -226,13 +241,17 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	if err != nil {
 		return fail()
 	}
-	resolved, err := filepath.EvalSymlinks(executable)
-	if err != nil || resolved != filepath.Join(options.packageRoot, "bin", "workspace-portal") {
-		return fail()
-	}
 	profileIdentity, err := readCommunicationProfileIdentity(options.hostProfile)
 	selected, selectErr := filepath.EvalSymlinks(options.hostProfile)
-	if err != nil || selectErr != nil || selected != options.packageRoot {
+	if err != nil || selectErr != nil || selected != options.packageRoot ||
+		options.hasProfileIdentity && profileIdentity != options.profileIdentity {
+		return fail()
+	}
+	serve := serveOptions{workspace: options.workspace, workspaceName: options.workspaceName,
+		userStateRoot: options.stateRoot, packageRoot: options.packageRoot, registrationMarker: options.registry,
+		hostProfile: options.hostProfile, transitionLock: options.transitionLock, authorityDir: options.authorityDir}
+	selection, err := selectSnajpagentLifecycleCommand(serve, executable)
+	if err != nil || selection != nil && !options.hasProfileIdentity {
 		return fail()
 	}
 	// Inspect the exact pair while holding the inherited locks. Selection
@@ -244,9 +263,21 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), started.Add(snajpagentArchiveBudget(options, pair)))
 	registration := workspaceRegistrationCheck(options.registry)
-	serve := serveOptions{workspace: options.workspace, workspaceName: options.workspaceName,
-		userStateRoot: options.stateRoot, packageRoot: options.packageRoot, registrationMarker: options.registry,
-		hostProfile: options.hostProfile, transitionLock: options.transitionLock, authorityDir: options.authorityDir}
+	check := func(ctx context.Context) error {
+		identity, err := readCommunicationProfileIdentity(options.hostProfile)
+		current, currentErr := filepath.EvalSymlinks(options.hostProfile)
+		if ctx.Err() != nil || !checkLocks() || err != nil || identity != profileIdentity ||
+			currentErr != nil || current != options.packageRoot || selection != nil && selection.check() != nil ||
+			registration(ctx, options.workspaceName, options.workspace) != nil ||
+			maintenance.RequireAdmission(options.stateRoot, options.hostProfile, options.workspace) != nil {
+			return errSnajpagentArchive
+		}
+		return nil
+	}
+	if selection != nil && check(ctx) != nil {
+		cancel()
+		return fail()
+	}
 	load := loadAttachSnajpagentNewCold
 	if options.worktree {
 		serve.snajpagentReadAudience = registration
@@ -263,14 +294,16 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 		cancel()
 		return fail()
 	}
-	check := func(ctx context.Context) error {
-		identity, err := readCommunicationProfileIdentity(options.hostProfile)
-		if ctx.Err() != nil || !checkLocks() || err != nil || identity != profileIdentity ||
-			registration(ctx, options.workspaceName, options.workspace) != nil ||
-			maintenance.RequireAdmission(options.stateRoot, options.hostProfile, options.workspace) != nil {
-			return errSnajpagentArchive
+	app, err := resolveSnajpagentLifecyclePackage(ctx, selection, serve, authority, options.slug, check)
+	if err != nil {
+		cancel()
+		return fail()
+	}
+	if selection != nil {
+		baseCheck := services.CheckAuthority
+		services.CheckAuthority = func(ctx context.Context) error {
+			return errors.Join(check(ctx), baseCheck(ctx))
 		}
-		return nil
 	}
 	services.NixStore = authority.NixStore
 	services.AuthDirectory = snajpagentNewAuthDirectory(authority)
@@ -301,11 +334,14 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 		if options.kind == "revive" {
 			services.CheckAuthority = checkMenu
 			if menu != nil {
-				services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(serve, services, registration, verifySnajpagentEnrollmentPair)
+				writer := serve
+				writer.packageRoot = app
+				services.OpenSubscriptionEnrollment = bindSnajpagentEnrollmentPin(writer, services, registration, verifySnajpagentEnrollmentPair)
+				services.CheckSubscriptionEnrollment = sampleSnajpagentEnrollment(services.OpenSubscriptionEnrollment)
 			}
 		}
 	}
-	configureSnajpagentDirect(services, options.packageRoot, authority)
+	configureSnajpagentDirect(services, app, authority)
 	services.CheckHistoryPair = services.CheckAuthority
 	paths, pathErr := readSnajpagentTeamPaths(authority.HostHelper)
 	if pathErr == nil && paths.Registry == options.registry && paths.UserStateRoot == options.stateRoot &&
@@ -314,7 +350,7 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 			services.CheckTeam = newSnajpagentArchiveTeamCheck(check, func(ctx context.Context) error {
 				return paths.checkCurrent(ctx, options.packageRoot, authority, "")
 			}, func() error {
-				_, err := loadSnajpagentTeamCatalog(options.packageRoot)
+				_, err := loadSnajpagentTeamCatalog(app)
 				return err
 			})
 		} else {
@@ -326,7 +362,7 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 			if services.CheckTeam(ctx) != nil {
 				return errSnajpagentArchive
 			}
-			if supported, err := supervisor.ReadNativeTeamMarker(options.packageRoot); err != nil || !supported {
+			if supported, err := supervisor.ReadNativeTeamMarker(app); err != nil || !supported {
 				return errSnajpagentArchive
 			}
 			return ctx.Err()
@@ -336,13 +372,13 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 			if err := checkNativeTeam(ctx); err != nil {
 				return err
 			}
-			if supported, err := supervisor.ReadNativeTeamFallbackMarker(options.packageRoot); err != nil || !supported {
+			if supported, err := supervisor.ReadNativeTeamFallbackMarker(app); err != nil || !supported {
 				return errSnajpagentArchive
 			}
 			return ctx.Err()
 		}
 		if services.ManagedSessionV1 {
-			services.CheckNativeTeamGoals = newSnajpagentNativeTeamGoalsCheck(options.packageRoot, func(ctx context.Context) error {
+			services.CheckNativeTeamGoals = newSnajpagentNativeTeamGoalsCheck(app, func(ctx context.Context) error {
 				if err := services.CheckAuthority(ctx); err != nil {
 					return err
 				}
@@ -351,7 +387,7 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 		}
 	}
 	config := portalweb.Config{CheckSnajpagentColdAdmission: cold, Workspace: options.workspace, WorkspaceName: options.workspaceName,
-		UserStateRoot: options.stateRoot, PackageRoot: options.packageRoot, AuthorityDir: options.authorityDir,
+		UserStateRoot: options.stateRoot, PackageRoot: app, AuthorityDir: options.authorityDir,
 		TransitionLock: options.transitionLock, SnajpagentNew: services}
 	readArchivedNative := func(app string) (string, error) {
 		pair, err := readSnajpagentRecoveryPackage(app, authority)

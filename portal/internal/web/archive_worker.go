@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/processgroup"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
 // The user manager owns the archive process independently of portal lifetime.
@@ -72,6 +74,19 @@ func archiveFinishTime(value string) string {
 	return time.Unix(int64(seconds), int64((seconds-float64(int64(seconds)))*1e9)).UTC().Format(time.RFC3339Nano)
 }
 
+func (s *Server) supervisedArchiveCommand(ctx context.Context, slug string) (string, error) {
+	if installed := s.config.SnajpagentNew; installed != nil && installed.PairedWriter != nil {
+		summary, err := session.FindDeletionTracking(s.config.Workspace, slug)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if summary != nil && summary.Schema == 8 && summary.Backend != nil && summary.Backend.Kind == snajpagentNewBackend {
+			return s.snajpagentArchiveCommand(ctx)
+		}
+	}
+	return filepath.Join(s.config.PackageRoot, "bin", "dev-session"), nil
+}
+
 func (s *Server) runSupervisedArchive(ctx context.Context, slug string, args []string) error {
 	s.operationMu.Lock()
 	operation, ok := s.operations[slug]
@@ -87,7 +102,11 @@ func (s *Server) runSupervisedArchive(ctx context.Context, slug string, args []s
 	if s.config.UserStateRoot != "" {
 		commandArgs = append(commandArgs, "--setenv=DEV_WORKSPACES_STATE="+s.config.UserStateRoot)
 	}
-	commandArgs = append(commandArgs, "--", filepath.Join(s.config.PackageRoot, "bin", "dev-session"))
+	command, err := s.supervisedArchiveCommand(ctx, slug)
+	if err != nil {
+		return err
+	}
+	commandArgs = append(commandArgs, "--", command)
 	commandArgs = append(commandArgs, args...)
 	startCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	output, err := processgroup.CombinedOutput(startCtx, exec.Command("systemd-run", commandArgs...))
