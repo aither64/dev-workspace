@@ -792,6 +792,128 @@ async function automaticTeamRoom(page) {
   const browser = await chromium.launch({headless: true, channel: "chromium"});
   try {
     const page = await browser.newPage({ignoreHTTPSErrors: true});
+    if (process.argv[3] === "starting-preset") {
+      const url = baseURL + "/fixture/starting-preset";
+      const form = page.locator("#new-session-form");
+      const field = name => form.locator(`[name=${name}]`);
+      const preview = form.locator("[data-creation-starting-models]");
+      const submit = form.getByRole("button", {name: "Create session", exact: true});
+      const draft = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), draftKey);
+      const errors = [], suggestions = [], attempts = [];
+      let memberEffort = true;
+      page.on("pageerror", error => errors.push(error.message));
+      await page.route("**/api/codex-providers", route => route.fulfill({json: {default: "openai", providers: [
+        {id: "codex-lb", label: "Gateway"}, {id: "openai", label: "Codex subscription"},
+      ]}}));
+      await page.route("**/api/models*", route => {
+        const model = (name, efforts, daybreak = false) => ({model: name, defaultReasoningEffort: efforts[0],
+          supportedReasoningEfforts: efforts.map(reasoningEffort => ({reasoningEffort})),
+          ...(daybreak ? {availableAccessPrograms: {cyber: ["daybreakBlue"], daybreakAvailability: "available"}} : {})});
+        return route.fulfill({json: [model("model-solo", ["high"]), model("model-lead", ["high"]),
+          model("gpt-6-sol", memberEffort ? ["high", "xhigh"] : ["high"], true), model("model-override", ["low"], true)]});
+      });
+      await page.route("**/api/session-name", route => {
+        const body = new URLSearchParams(route.request().postData());
+        suggestions.push(body);
+        return route.fulfill({json: {requestId: body.get("clientRequestId"), name: "fixture-preset"}});
+      });
+      await page.route("**/sessions", route => {
+        attempts.push(route.request().postData());
+        return route.abort("failed");
+      });
+      await page.goto(url);
+      await expect(field("backend")).toBeEnabled();
+      await expect(field("daybreak")).toHaveValue("");
+      await expect(preview).toContainText("model-lead / high");
+      await field("provider").selectOption("");
+      await expect(field("provider").locator("option:checked")).toHaveText("Workspace default (Codex subscription)");
+      await field("daybreak").selectOption("true");
+      await expect(preview).toContainText("Lead · gpt-6-sol / high");
+      await expect(preview).toContainText("Architect · gpt-6-sol / xhigh");
+      assert.equal((await draft()).provider, "");
+      assert.equal((await draft()).daybreakPreset, "gpt-6-sol");
+      await form.locator("summary").click();
+      await field("model").selectOption("model-override");
+      await expect(preview).toContainText("Architect · gpt-6-sol / xhigh");
+      await expect(preview).toContainText("Lead · model-override / low");
+      await page.reload();
+      await expect(field("backend")).toBeEnabled();
+      await expect(preview).toContainText("Lead · model-override / low");
+      await field("daybreak").selectOption("");
+      await expect(preview).toContainText("Lead · model-override / low");
+      await expect(preview).toContainText("Architect · model-architect / xhigh");
+
+      for (const backend of ["pi", "snajpagent"]) {
+        await field("backend").selectOption(backend);
+        await field("provider").selectOption("openai");
+        for (const [team, implementers] of [["solo", 0], ["delegated", 2], ["delegated_4", 4], ["delegated_6", 6]]) {
+          await field("team").selectOption(team);
+          await field("daybreak").selectOption("true");
+          await expect(preview).toContainText("Lead · gpt-6-sol / high");
+          if (team === "solo") await expect(preview).not.toContainText("Architect");
+          else {
+            await expect(preview).toContainText("Architect · gpt-6-sol / xhigh");
+            await expect(preview).toContainText(`${implementers} × Implementer · gpt-6-sol / high`);
+          }
+          await field("daybreak").selectOption("");
+        }
+      }
+      await field("daybreak").selectOption("true");
+      await form.locator("summary").click();
+      await field("effort").selectOption("xhigh");
+      await expect(preview).toContainText("Lead · gpt-6-sol / xhigh");
+      await expect(preview).toContainText("6 × Implementer · gpt-6-sol / high");
+      await field("goal").fill("Synthetic Daybreak preset start");
+      await expect(submit).toBeEnabled();
+      await submit.click();
+      await expect.poll(() => attempts.length).toBe(1);
+      const named = new URLSearchParams(attempts[0]);
+      assert.equal(named.get("daybreak"), "true");
+      assert.equal(named.get("daybreakPreset"), "gpt-6-sol");
+      assert.equal(named.get("model"), "gpt-6-sol");
+      assert.equal(named.get("effort"), "xhigh");
+      assert.equal(named.get("team"), "delegated_6");
+      assert.equal(suggestions.length, 1);
+      suggestions[0].set("name", named.get("name"));
+      assert.equal(suggestions[0].toString(), attempts[0]);
+      await page.reload();
+      await expect.poll(() => attempts.length).toBe(2);
+      assert.equal(attempts[1], attempts[0]);
+      await expect(form.getByRole("button", {name: "Recover saved request", exact: true})).toBeEnabled();
+      assert.equal(suggestions.length, 1);
+      await page.evaluate(key => sessionStorage.removeItem(key), draftKey);
+      memberEffort = false;
+      await page.goto(url);
+      await field("provider").selectOption("openai");
+      await expect(field("model")).toHaveValue("model-lead");
+      await field("daybreak").selectOption("true");
+      await expect(form.locator("[data-creation-daybreak-conflict]")).toContainText("architect setting (gpt-6-sol / xhigh)");
+      await expect(submit).toBeDisabled();
+      await field("team").selectOption("solo");
+      await expect(form.locator("[data-creation-daybreak-conflict]")).toBeHidden();
+      await expect(submit).toBeEnabled();
+      await form.locator("summary").click();
+      await field("model").selectOption("model-solo");
+      await expect(form.locator("[data-creation-daybreak-conflict]")).toContainText("lead's model");
+      await expect(submit).toBeDisabled();
+      await field("model").selectOption("model-override");
+      await expect(form.locator("[data-creation-daybreak-conflict]")).toBeHidden();
+      await page.evaluate(key => {
+        const stored = JSON.parse(sessionStorage.getItem(key));
+        stored.schema = 7;
+        delete stored.daybreakPreset;
+        sessionStorage.setItem(key, JSON.stringify(stored));
+      }, draftKey);
+      await page.reload();
+      await expect(submit).toBeDisabled();
+      await expect(preview).toContainText("Lead · model-override / low");
+      await form.getByRole("button", {name: "Use Daybreak settings"}).click();
+      await expect(submit).toBeEnabled();
+      await expect(preview).toContainText("Lead · model-override / low");
+      assert.equal((await draft()).daybreakPreset, "gpt-6-sol");
+      assert.deepEqual(errors, []);
+      return;
+    }
     if (process.argv[3] === "snajpagent-full-team") {
       const policy = JSON.parse(process.argv[4]);
       await snajpagentFullTeam(page, policy);

@@ -345,8 +345,13 @@ function creationSelectionHelpers() {
     "  const managedCreationAttachments = ","  const creationUploadsHeld = ",
     "  const fixedCreationProvider = ","  const creationProviderProjections = ","  const creationProviderOptions = ",
     "  const creationProviderProfile = ","  const piCreationDigest = ","  const creationProviderAllowed = ",
-    "  const creationDaybreakSupported = ","  const fixedTeamOptions = ","  const defaultCreationTeam = ",
+    "  const creationDaybreakSupported = ","  const creationDaybreakEnabled = ","  const creationUsesSubscription = ",
+    "  const creationDaybreakPreset = ","  const creationLeadEdited = ","  const creationPresetLead = ",
+    "  const applyCreationPresetDraft = ","  const startingModelRows = ","  const renderCreationStartingPreset = ",
+    "  const fixedTeamOptions = ","  const defaultCreationTeam = ",
     "  const creationTeamVisible = ","  const fixedPairAvailable = ","  const fixedTeamOption = ",
+    "  const fixedCreationLead = ",
+    "  const creationPresetModelOptions = ",
     "  const supportsCreationPreview = ","  const applyFixedCreationProvider = ",
     "  const renderCreationProviders = ","  const updateAutomaticGoalsCreation = ","  const creationSelectionEpochs = ",
     "  const creationSelectionEpoch = ","  const invalidateCreationSelection = ","  const piCreationModels = "];
@@ -362,7 +367,7 @@ function creationSelectionHelpers() {
   const providerHelp=source.indexOf("  const updateCreationProviderHelp = ",providerValue);
   assert(providerValue>0 && providerHelp>providerValue);
   return vm.runInNewContext(block+source.slice(providerValue,providerHelp)+
-    '\n({isPiCreation,textOnlyCreation,fixedCreationProvider,fixedTeamOption,creationProviderOptions,creationProviderProfile,creationProviderAllowed,updateAutomaticGoalsCreation,creationSelectionEpoch,invalidateCreationSelection})');
+    '\n({isPiCreation,textOnlyCreation,fixedCreationProvider,fixedTeamOption,fixedCreationLead,creationProviderOptions,creationProviderProfile,creationProviderAllowed,creationPresetLead,applyCreationPresetDraft,updateAutomaticGoalsCreation,creationSelectionEpoch,invalidateCreationSelection})');
 }
 
 test("20 one-second ticks coalesce catalog reads; pause retires old success/error/finally", async () => {

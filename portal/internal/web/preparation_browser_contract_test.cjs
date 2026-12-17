@@ -781,7 +781,7 @@ module.exports = async () => {
     for (const draft of [{schema: 3, body: null}, {schema: 6, automaticGoals: false, body: null}, {schema: 5, body: null}, {schema: 8, body: null}, {schema: 9, body: null}, {schema: 6, automaticGoals: true, body: "frozen"}]) {
       const field = {checked: false, defaultChecked: true, dataset: {}, closest: () => ({hidden: false})}, tasks = [], saved = [];
       let handler, prevented = false;
-      const form = {elements: {automaticGoals: field}, addEventListener(_type, value) {handler = value;}};
+      const form = {dataset: {}, elements: {automaticGoals: field}, addEventListener(_type, value) {handler = value;}};
       restoreAutomaticGoalsCreation(form, draft);
       vm.runInNewContext(source.slice(begin, end), {form, sessionPreparation: helpers, savedRequest: {draft},
         queueMicrotask: task => tasks.push(task), restoreAutomaticGoalsCreation,

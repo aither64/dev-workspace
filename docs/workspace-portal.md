@@ -2492,6 +2492,12 @@ session. You can enable Daybreak for the lead and starting team. Private IRC
 replies use the gateway. The gateway remains the default. If you start on
 `codex-lb`, native fallback to the subscription applies where configured.
 
+Where **Starting preset** is available, **Standard** uses the starting team's
+usual models. **Daybreak** starts the team on the workspace's Daybreak model
+at each role's preset reasoning effort. **Starting models** shows these
+settings before creation. A supported model and effort chosen in **Options**
+apply to the lead only.
+
 Full teams require a native runtime that supports the shared IRC room. The
 portal saves the ordered roster, lead and member settings, and each member’s
 startup ID with the creation request. If you retry, it reuses that selection

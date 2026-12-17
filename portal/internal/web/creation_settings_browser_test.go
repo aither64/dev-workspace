@@ -16,6 +16,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
 func TestNewSessionSettingsBrowser(t *testing.T) {
@@ -390,5 +391,55 @@ func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
 		t.Fatalf("Full team browser: %v\n%s", err, output)
 	} else {
 		t.Log(string(output))
+	}
+}
+
+func TestStartingPresetBrowser(t *testing.T) {
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		t.Skip("set PORTAL_BROWSER_TEST=1 to run the starting preset regression")
+	}
+	s := creationSettingsTestServer(t)
+	defer s.Close()
+	s.uploadStore.MinFreeBytes = 0
+	rows := s.agentTeamsPage()
+	rows.DefaultTeam = "delegated"
+	for i, id := range []string{"delegated", "delegated_4", "delegated_6"} {
+		preset := teamruntime.Preset{Members: []teamruntime.MemberSpec{{Role: "architect", Model: "model-architect", Effort: "xhigh"}}}
+		for range 2 * (i + 1) {
+			preset.Members = append(preset.Members, teamruntime.MemberSpec{Role: "implementer", Model: "model-lead", Effort: "high"})
+		}
+		members := startingMemberSettings(preset)
+		rows.Teams = append(rows.Teams, agentTeamRow{
+			Name: id, Label: id, LeadModel: "model-lead", LeadEffort: "high", PiLeadModel: "model-lead", PiLeadEffort: "high",
+			MemberCount: preset.MemberCount(), StartingMembers: members, PiStartingMembers: members,
+			SnajpagentTeam: true, SnajpagentProviderIDs: `["codex-lb","openai"]`,
+		})
+	}
+	const providerOptions = `{"defaultProvider":"codex-lb","providers":[
+{"id":"codex-lb","label":"Gateway","standardLeadOverride":true,"defaultModel":"model-solo","defaultEffort":"high","models":[{"model":"model-lead","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"model":"model-solo","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]},
+{"id":"openai","label":"Codex subscription","daybreak":true,"piProviderDigest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","defaultModel":"model-solo","defaultEffort":"high",
+"models":[{"model":"model-solo","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"model":"gpt-6-sol","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}]},{"model":"model-override","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}],
+"daybreakModels":[{"model":"gpt-6-sol","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}]},{"model":"model-override","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}],
+"fullTeamModels":[{"model":"gpt-6-sol","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}]},{"model":"model-override","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}]}]}`
+	server := httptest.NewUnstartedServer(nil)
+	s.config.BaseURL = "https://" + server.Listener.Addr().String()
+	s.trustedOrigins = []string{s.config.BaseURL}
+	handler := s.Handler()
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/fixture/starting-preset" {
+			handler.ServeHTTP(w, r)
+			return
+		}
+		data := pageData{AgentTeams: rows, SnajpagentGateway: "codex-lb", SnajpagentProviderOptions: providerOptions,
+			CreationDate: "2026-12-17", MaxMessageBytes: session.MaxMessageBytes, NewCodexProviderDefault: "codex-lb",
+			DaybreakStartingModel: "gpt-6-sol"}
+		data.PiCreation = &piCreationPage{Digest: strings.Repeat("a", 64), ProviderOptionsJSON: providerOptions}
+		s.render(w, "index", data)
+	})
+	server.StartTLS()
+	defer server.Close()
+	command := exec.CommandContext(t.Context(), "node", "creation_settings_browser_test.cjs", server.URL, "starting-preset")
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("starting preset browser: %v\n%s", err, output)
 	}
 }

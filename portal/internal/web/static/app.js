@@ -5605,6 +5605,121 @@
     creationProviderValue(form) === "openai" && creationProviderAllowed(form, "openai") &&
       creationProviderProfile(form)?.daybreak === true :
     selectedCreationOption(form)?.hasAttribute("data-supports-daybreak");
+  const creationDaybreakEnabled = form => form.elements.daybreak?.type === "checkbox" ?
+    form.elements.daybreak.checked : form.elements.daybreak?.value === "true";
+  const creationUsesSubscription = form => (creationProviderValue(form) ||
+    form.elements.provider?.dataset.providerDefault) === "openai";
+  const creationDaybreakPreset = form => creationDaybreakEnabled(form) ?
+    form.elements.daybreak.dataset.preset || "" : "";
+  const creationLeadEdited = form => form.elements.model?.dataset.userEdited === "true" ||
+    form.elements.effort?.dataset.userEdited === "true";
+  const creationPresetLead = (form, team = form.elements.team?.selectedOptions?.[0]) => {
+    const profile = creationProviderProfile(form);
+    const pi = isPiCreation(form);
+    const projection = creationDaybreakPreset(form);
+    const useProviderDefault = !projection && team?.value === "solo" && (pi || textOnlyCreation(form));
+    const model = (useProviderDefault && profile?.defaultModel) ||
+      (pi ? team?.dataset.piLeadModel : team?.dataset.leadModel) || form.elements.model.value;
+    const effort = (useProviderDefault && profile?.defaultEffort) ||
+      (pi ? team?.dataset.piLeadEffort : team?.dataset.leadEffort) || form.elements.effort.value;
+    return {model: projection || model, effort};
+  };
+  const applyCreationPresetDraft = (form, draft) => {
+    const field = form.elements.daybreak;
+    if (!field) return;
+    if (field.type === "checkbox") field.checked = draft.daybreak === "true";
+    else field.value = draft.daybreak || "";
+    field.dataset.preset = draft.daybreakPreset || "";
+    if (form.dataset.daybreakStartingModel) {
+      form.elements.model.dataset.userEdited = String(draft.leadEdited === true);
+      form.elements.effort.dataset.userEdited = String(draft.leadEdited === true);
+    }
+  };
+  const startingModelRows = form => {
+    const team = form.elements.team?.selectedOptions?.[0];
+    const projected = creationDaybreakPreset(form);
+    const {model, effort} = form.elements;
+    const lead = {role: "lead", model: model.value, effort: effort.value};
+    let members = [];
+    try { members = JSON.parse((isPiCreation(form) ? team?.dataset.piStartingMembers : team?.dataset.startingMembers) || "[]"); }
+    catch (_) { /* A missing display projection cannot add starting members. */ }
+    return [lead, ...members.map(member => projected ? {...member, model: projected} : member)];
+  };
+  const renderCreationStartingPreset = form => {
+    const field = form.elements.daybreak;
+    if (!field) return false;
+    const supported = creationDaybreakSupported(form);
+    const locked = form.dataset.requestLocked === "true";
+    if (field.type === "checkbox") field.closest("label").hidden = !supported;
+    field.disabled = locked || field.type === "checkbox" && !supported;
+    const mode = field.querySelector('option[value="true"]');
+    if (mode) mode.disabled = !supported && !creationDaybreakEnabled(form);
+    const help = form.querySelector("[data-creation-daybreak-help]");
+    if (help) help.hidden = locked || supported || creationDaybreakEnabled(form) ||
+      !creationProviderAllowed(form, "openai") || creationProviderProfile(form, "openai")?.daybreak !== true;
+    const preview = form.querySelector("[data-creation-starting-models]");
+    const rows = preview ? startingModelRows(form) : [];
+    if (preview) {
+      const settings = JSON.stringify(rows);
+      if (preview.dataset.settings !== settings) {
+        preview.dataset.settings = settings;
+        const groups = new Map();
+        for (const {role, model, effort} of rows) {
+          if (!model || !effort) continue;
+          const label = `${role.charAt(0).toUpperCase()}${role.slice(1)} · ${model} / ${effort}`;
+          groups.set(label, (groups.get(label) || 0) + 1);
+        }
+        preview.hidden = groups.size === 0;
+        preview.querySelector("ul").replaceChildren(...Array.from(groups, ([pair, count]) => {
+          const item = document.createElement("li");
+          item.textContent = count > 1 ? `${count} × ${pair}` : pair;
+          return item;
+        }));
+      }
+      preview.querySelector("[data-starting-lead-override]").hidden =
+        !creationDaybreakPreset(form) || !creationLeadEdited(form) || rows.length < 2;
+    }
+    const conflict = form.querySelector("[data-creation-daybreak-conflict]");
+    if (!conflict) return false;
+    const preset = creationDaybreakPreset(form);
+    const installed = form.dataset.daybreakStartingModel;
+    const subscription = creationUsesSubscription(form);
+    const legacy = creationDaybreakEnabled(form) && supported && subscription && installed && !preset;
+    let issue = "";
+    if (creationDaybreakEnabled(form) && !locked) {
+      if (installed && !creationProviderValue(form) && !form.elements.provider?.dataset.providerDefault) {
+        issue = "Checking Daybreak availability…";
+      } else if (!supported || preset && !subscription) issue = "Choose Codex subscription to enable Daybreak.";
+      else if (legacy || preset && preset !== installed) issue = "Use the current Daybreak preset or switch to Standard.";
+      else if (installed) {
+        const projectedProvider = creationProviderProfile(form);
+        const catalog = textOnlyCreation(form) ? creationPresetModelOptions(form) || [] :
+          projectedProvider?.models || selectModelCatalogs.get(form.elements.model);
+        const unavailable = row => !catalog?.some(model => {
+          if (model.model !== row.model ||
+              !model.supportedReasoningEfforts?.some(effort => effort.reasoningEffort === row.effort)) return false;
+          if (projectedProvider) return projectedProvider.daybreak === true;
+          const programs = model.availableAccessPrograms;
+          return programs?.cyber?.some(program => program === "daybreakBlue" || program === "daybreakRed") &&
+            !["enrollmentRequired", "unavailableForModel"].includes(programs.daybreakAvailability);
+        });
+        if (!catalog && form.elements.model.dataset.catalogUnavailable !== "true") issue = "Checking Daybreak availability…";
+        else if (unavailable(rows[0])) issue =
+          "Daybreak is unavailable for the lead's model and reasoning effort. Choose a supported combination in Options or switch to Standard.";
+        else {
+          const member = rows.slice(1).find(unavailable);
+          if (member) issue = `Daybreak is unavailable for the ${member.role} setting (${member.model} / ${member.effort}). Choose a compatible provider or switch to Standard.`;
+        }
+      }
+    }
+    conflict.hidden = !issue;
+    if (issue) conflict.querySelector("p").textContent = issue;
+    const clear = conflict.querySelector("[data-clear-creation-daybreak]");
+    if (clear) clear.hidden = field.type !== "checkbox" && !legacy && (!preset || preset === installed);
+    const useCurrent = conflict.querySelector("[data-use-creation-daybreak]");
+    if (useCurrent) useCurrent.hidden = !issue || !supported || !subscription || !installed || preset === installed;
+    return Boolean(issue);
+  };
   const fixedTeamOptions = form => Array.from(form.elements.team?.querySelectorAll("[data-snajpagent-team]") || []);
   const defaultCreationTeam = form => {
     const options = textOnlyCreation(form) ? fixedTeamOptions(form) : Array.from(form.elements.team?.options || []);
@@ -5620,6 +5735,13 @@
   const fixedTeamOption = form => {
     const selected = form.elements.team?.selectedOptions[0];
     return textOnlyCreation(form) && selected?.hasAttribute("data-snajpagent-team") ? selected : null;
+  };
+  const fixedCreationLead = form => Boolean(fixedTeamOption(form)) &&
+    !creationDaybreakPreset(form) && creationProviderProfile(form)?.standardLeadOverride !== true;
+  const creationPresetModelOptions = form => {
+    const profile = creationProviderProfile(form);
+    if (!textOnlyCreation(form) || !creationDaybreakPreset(form)) return profile?.models;
+    return fixedTeamOption(form) ? profile?.fullTeamModels : profile?.daybreakModels;
   };
   const supportsCreationPreview = form => !isPiCreation(form) && selectedCreationOption(form)?.dataset.cliPreview !== "false";
   const applyFixedCreationProvider = (form, provider) => {
@@ -5699,13 +5821,13 @@
     modelSelect.disabled = effortSelect.disabled = form.dataset.requestLocked === "true";
   };
   const populateProjectedCreationSettings = (form, settings) => {
-    const profile = creationProviderProfile(form);
-    if (!profile?.models?.length) return false;
+    const choices = creationPresetModelOptions(form);
+    if (!choices?.length) return false;
     const {model, effort} = form.elements;
     delete model.dataset.catalogUnavailable;
-    if (selectModelCatalogs.get(model) !== profile.models) {
-      selectModelCatalogs.set(model, profile.models);
-      model.replaceChildren(...profile.models.map(choice => {
+    if (selectModelCatalogs.get(model) !== choices) {
+      selectModelCatalogs.set(model, choices);
+      model.replaceChildren(...choices.map(choice => {
         const option = document.createElement("option");
         option.value = choice.model;
         option.textContent = choice.displayName || choice.model;
@@ -5723,18 +5845,7 @@
     const options = creationProviderOptions(form);
     const provider = creationProviderValue(form);
     if (options) renderCreationProviders(form, provider);
-    const daybreak = form.elements.daybreak;
-    if (daybreak) {
-      const supported = creationDaybreakSupported(form);
-      daybreak.closest("label").hidden = !supported;
-      daybreak.disabled = !supported || form.dataset.requestLocked === "true";
-      const conflict = form.querySelector("[data-creation-daybreak-conflict]");
-      if (conflict) {
-        conflict.hidden = !daybreak.checked || supported || form.dataset.requestLocked === "true";
-        if (!conflict.hidden) conflict.querySelector("p").textContent = provider === "openai" ?
-          "Daybreak is unavailable for this selection." : "Choose Codex subscription to enable Daybreak.";
-      }
-    }
+    renderCreationStartingPreset(form);
     const providerField = form.querySelector("[data-creation-provider-label]");
     if (providerField) providerField.hidden = pi && !options;
     const providerHelp = form.querySelector("[data-creation-provider-help]");
@@ -5773,7 +5884,7 @@
     if (textOnly) {
       const {model, effort} = form.elements;
       if (model && effort) {
-        model.disabled = effort.disabled = form.dataset.requestLocked === "true" || Boolean(fixedTeamOption(form)) || !selectModelCatalogs.has(model);
+        model.disabled = effort.disabled = form.dataset.requestLocked === "true" || fixedCreationLead(form) || !selectModelCatalogs.has(model);
       }
     }
     updateAutomaticGoalsCreation(form);
@@ -5810,7 +5921,7 @@
     const teamAvailable = team?.selectedOptions?.[0]?.dataset.savedDraftValue !== "true";
     const piSettingsAvailable = pi && Boolean(team?.value) && teamAvailable && piCreationPairAvailable(form);
     const stalePiSettings = pi && Boolean(creationDraft) && creationDraft.piProviderDigest !== piCreationDigest(form);
-    const invalidDaybreak = Boolean(form.elements.daybreak?.checked && !creationDaybreakSupported(form));
+    const invalidDaybreak = renderCreationStartingPreset(form);
     const teamReviewPending = managedFormRecoveryPending(form);
     const inFlight = state.inFlight || form.dataset.requestLocked === "true";
     const piReview = form.querySelector("[data-pi-provider-settings-changed]");
@@ -5827,7 +5938,7 @@
         ((creationProviderOptions(form) ? creationProviderAllowed(form, provider) :
           fixedCreationProvider(form) === provider && Boolean(fixedCreationProvider(form))) &&
           fixedPairAvailable(form) && (fixedTeam ?
-            model.value === fixedTeam.dataset.leadModel && effort.value === fixedTeam.dataset.leadEffort :
+            (!fixedCreationLead(form) || model.value === fixedTeam.dataset.leadModel && effort.value === fixedTeam.dataset.leadEffort) :
             !model.disabled && !effort.disabled && (!team || !team.value || team.value === "solo") && (!creationDraft?.team || Boolean(team)))) :
         (teamAvailable && (!pi || piSettingsAvailable && creationDraft && !stalePiSettings)),
       recoveryPending: invalidProvider || invalidDaybreak || updateAutomaticGoalsCreation(form) || teamReviewPending,
@@ -5882,6 +5993,10 @@
       delete select.dataset.creationProviderOptions;
       restoreDraftSelect(select, intent, "Saved provider is unavailable");
       select.disabled = form.dataset.requestLocked === "true";
+      if (defaultChanged && !intent && form.dataset.daybreakStartingModel && form.dataset.requestLocked !== "true") {
+        invalidateCreationSelection(form);
+        selectModelCatalogs.delete(form.elements.model);
+      }
       updateCreationProviderHelp(form);
       if (form.id === "new-session-form") {
         renderCreationBackend(form);
@@ -5941,7 +6056,9 @@
         const {model, effort} = form.elements;
         const retainedPair = textOnlyCreation(form) && !fixedTeamOption(form) && !selectModelCatalogs.has(model) ? savedRequest?.draft : null;
         return {
-          daybreak: form.elements.daybreak?.checked ? "true" : "",
+          daybreak: creationDaybreakEnabled(form) ? "true" : "",
+          daybreakPreset: creationDaybreakPreset(form),
+          leadEdited: Boolean(form.dataset.daybreakStartingModel && creationLeadEdited(form)),
           sensitive: form.elements.sensitive?.checked ? "true" : "", name: form.elements.name.value, goal: form.elements.goal.value, date: form.elements.creation_date.value,
           browserNotificationsEnabled: form.elements.browserNotificationsEnabled?.checked !== false,
           ...automaticGoalsCreationFields(form),
@@ -6012,11 +6129,30 @@
         saveCreationDraft({piProviderDigest: piCreationDigest(form)});
         if (creationDraft.piProviderDigest === piCreationDigest(form)) progress.hidden = true;
       });
-      form.querySelector("[data-clear-creation-daybreak]")?.addEventListener("click", () => {
-        form.elements.daybreak.checked = false;
+      const changeStartingPreset = enabled => {
+        if (form.dataset.requestLocked === "true") return;
+        const {daybreak, model, effort} = form.elements;
+        const preset = enabled && creationUsesSubscription(form) ? form.dataset.daybreakStartingModel || "" : "";
+        const switched = Boolean(daybreak.dataset.preset || preset);
+        const standard = creationPresetLead(form);
+        const legacyEdited = enabled && creationDraft && !creationDraft.daybreakPreset && model.value && effort.value &&
+          (model.value !== standard.model || effort.value !== standard.effort);
+        const preserve = creationLeadEdited(form) || legacyEdited;
+        applyCreationPresetDraft(form, {daybreak: enabled ? "true" : "", daybreakPreset: preset, leadEdited: preserve});
+        if (switched) {
+          const pair = preserve ? {model: model.value, effort: effort.value} : creationPresetLead(form);
+          if (!populateProjectedCreationSettings(form, pair) && !preserve) {
+            selectCreationSetting(model, pair.model);
+            populateEfforts(model, effort, pair.effort);
+            selectCreationSetting(effort, pair.effort);
+          }
+        }
         renderCreationBackend(form);
         saveCreationDraft();
-      });
+        updateCreationCLI();
+      };
+      form.querySelector("[data-clear-creation-daybreak]")?.addEventListener("click", () => changeStartingPreset(false));
+      form.querySelector("[data-use-creation-daybreak]")?.addEventListener("click", () => changeStartingPreset(true));
       persistCreationDraft = saveCreationDraft;
       updateCreationCLI = () => {
         const output = form.querySelector("[data-cli-command]");
@@ -6025,7 +6161,7 @@
         const team = form.elements.team?.selectedOptions?.[0];
         const defaultPair = !form.elements.model.value && !form.elements.effort.value;
         const command = creationCLICommand({
-          daybreak: Boolean(form.elements.daybreak?.checked),
+          daybreak: creationDaybreakEnabled(form),
           sensitive: Boolean(form.elements.sensitive?.checked), name: form.elements.name.value.trim(), team: form.elements.team?.value || "",
           provider:creationProviderValue(form),
           model: defaultPair ? team?.dataset.leadModel : form.elements.model.value,
@@ -6082,17 +6218,17 @@
         showFailure(error); return;
       }
       form.addEventListener("input", (event) => {
-        if (event.target === form.elements.backend) return;
+        if ([form.elements.backend, form.elements.daybreak, form.elements.provider, form.elements.team, form.elements.model, form.elements.effort].includes(event.target)) return;
         saveCreationDraft();
         updateCreationCLI();
       });
       // Run after backend and settings changes have set their paired values.
       form.addEventListener("change", () => { saveCreationDraft(); updateCreationCLI(); });
-      form.elements.daybreak?.addEventListener("change", () => updateManagedFormSubmitEligibility(form));
+      form.elements.daybreak?.addEventListener("change", () => changeStartingPreset(creationDaybreakEnabled(form)));
       form.elements.provider?.addEventListener("change", () => {
         if (form.dataset.requestLocked === "true") return;
         const backend = form.elements.backend.value;
-        const {provider, model, effort, daybreak} = form.elements;
+        const {provider, model, effort} = form.elements;
         const previous = creationProviderValue(form);
         const selected = provider.value;
         if (selected === previous) return;
@@ -6101,16 +6237,18 @@
         const profile = creationProviderProfile(form);
         const team = form.elements.team?.selectedOptions?.[0];
         const retained = savedProviderChoice(backend, selected);
+        applyCreationPresetDraft(form, retained || {});
         const fixed = fixedTeamOption(form);
+        const projection = creationDaybreakPreset(form);
+        const lead = creationPresetLead(form, team);
         const settings = {
-          model: fixed?.dataset.leadModel || (retained ? retained.model :
+          model: projection && !retained?.leadEdited ? projection : fixedCreationLead(form) ? fixed?.dataset.leadModel : (retained ? retained.model :
             (isPiCreation(form) && team?.value !== "solo" ? team?.dataset.piLeadModel : profile?.defaultModel) ||
             team?.dataset.leadModel || ""),
-          effort: fixed?.dataset.leadEffort || (retained ? retained.effort :
+          effort: projection && !retained?.leadEdited ? lead.effort : fixedCreationLead(form) ? fixed?.dataset.leadEffort : (retained ? retained.effort :
             (isPiCreation(form) && team?.value !== "solo" ? team?.dataset.piLeadEffort : profile?.defaultEffort) ||
             team?.dataset.leadEffort || ""),
         };
-        if (daybreak) daybreak.checked = retained?.daybreak === "true";
         if (!populateProjectedCreationSettings(form, settings)) {
           selectModelCatalogs.delete(model);
           model.replaceChildren();
@@ -6202,7 +6340,8 @@
           invalidateCreationSelection(form);
           if (original === "codex") {
             codexPair = {model: form.elements.model.value, effort: form.elements.effort.value, provider: creationProviderValue(form),
-              daybreak: form.elements.daybreak?.checked ? "true" : "", ...automaticGoalsCreationFields(form)};
+              daybreak: creationDaybreakEnabled(form) ? "true" : "", daybreakPreset: creationDaybreakPreset(form),
+              leadEdited: creationLeadEdited(form), ...automaticGoalsCreationFields(form)};
           }
           if (original === "pi") piPair = savedRequest.draft;
           const team = form.elements.team;
@@ -6270,7 +6409,7 @@
             }
             restoreDraftSelect(select, pair.provider, "Saved provider is unavailable");
             select.dataset.providerIntent = pair.provider;
-            if (form.elements.daybreak) form.elements.daybreak.checked = pair.daybreak === "true";
+            applyCreationPresetDraft(form, pair);
             restoreDraftSelect(form.elements.model, pair.model, "Saved model");
             populateEfforts(form.elements.model, form.elements.effort, pair.effort);
             void refreshCreationProvider(form); void loadModels(form); void initCreationUploads();
@@ -6300,6 +6439,10 @@
       form.addEventListener("reset", event => {
         if (sessionPreparation.draftBackend(savedRequest.draft) || savedRequest.draft.body !== null) {event.preventDefault(); return;}
         queueMicrotask(() => {
+          if (form.dataset.daybreakStartingModel) {
+            applyCreationPresetDraft(form, {});
+            applyTeamLeadSettings(form.elements.team, true);
+          }
           if (!Object.hasOwn(savedRequest.draft, "automaticGoals")) restoreAutomaticGoalsCreation(form, savedRequest.draft);
           saveCreationDraft();
         });
@@ -6395,8 +6538,8 @@
     const pi = isPiCreation(teamSelect.closest("form"));
     const model = pi ? selected.dataset.piLeadModel : selected.dataset.leadModel;
     const effort = pi ? selected.dataset.piLeadEffort : selected.dataset.leadEffort;
-    const lead = model && effort ? ` Lead: ${model} / ${effort}.` : "";
     const form = teamSelect.closest("form");
+    const lead = !form.dataset.daybreakStartingModel && model && effort ? ` Lead: ${model} / ${effort}.` : "";
     const gatewayTeam = fixedTeamOption(form) && creationProviderValue(form) !== "openai";
     const unavailable = textOnlyCreation(form) && selected.disabled ? " The saved starting team is unavailable." :
       gatewayTeam && form.elements.model.dataset.catalogUnavailable === "true" ? " The gateway model list is unavailable." :
@@ -6408,8 +6551,22 @@
   };
 
   const applyTeamLeadSettings = (teamSelect, selectedByUser = false) => {
-    const form = teamSelect.closest("form");
+    const form = teamSelect?.closest("form");
+    if (!form) return;
     const selected = teamSelect.selectedOptions[0];
+    if (form.id === "new-session-form" && form.dataset.daybreakStartingModel && form.dataset.requestLocked !== "true") {
+      const {model, effort} = form.elements;
+      if (creationDaybreakPreset(form) || creationLeadEdited(form) && !fixedCreationLead(form)) {
+        const pair = creationLeadEdited(form) ? {model: model.value, effort: effort.value} : creationPresetLead(form, selected);
+        if (!populateProjectedCreationSettings(form, pair)) {
+          selectCreationSetting(model, pair.model);
+          populateEfforts(model, effort, pair.effort);
+          selectCreationSetting(effort, pair.effort);
+        }
+        renderCreationBackend(form);
+        return;
+      }
+    }
     if (textOnlyCreation(form)) {
       if (form.dataset.requestLocked === "true") return;
       if (fixedTeamOption(form)) {
@@ -6556,7 +6713,7 @@
     }
     recovery.requiresAcknowledgement = recovery.catalogChanged && !recovery.acknowledged;
     if (recovery.requiresAcknowledgement && !recovery.reset) {
-      if (draft.catalogRejected || textOnlyCreation(form)) {
+      if (draft.catalogRejected || textOnlyCreation(form) || form.dataset.daybreakStartingModel && draft.daybreak) {
         restoreDraftSelect(form.elements.team, draft.team, "Saved team is unavailable");
         updateTeamDescription(form.elements.team);
         restoreDraftSelect(form.elements.model, draft.model, "Saved model");
@@ -6574,9 +6731,10 @@
     recovery.acknowledged = true;
     recovery.requiresAcknowledgement = false;
     if (textOnlyCreation(form)) {
-      if (fixedTeamOption(form)) applyTeamLeadSettings(form.elements.team);
+      if (fixedCreationLead(form) || creationDaybreakPreset(form)) applyTeamLeadSettings(form.elements.team);
     } else {
       form.elements.catalogDigest.value = managedCatalogDigest(form);
+      if (creationDaybreakPreset(form)) applyTeamLeadSettings(form.elements.team);
     }
     updateManagedCatalogRecoveryUI(form, recovery);
     if (form.id === "new-session-form") persistCreationDraft?.();
@@ -6586,7 +6744,7 @@
   const restoreManagedCreationDraft = (form, draft) => {
     if (form && sessionPreparation.draftBackend(draft) === "snajpagent") {
       renderCreationProviders(form, draft.provider);
-      if (form.elements.daybreak) form.elements.daybreak.checked = draft.daybreak === "true";
+      applyCreationPresetDraft(form, draft);
       if (form.elements.sensitive) form.elements.sensitive.checked = draft.sensitive === "true";
       const {model, effort, team} = form.elements;
       if (team) {
@@ -6598,15 +6756,15 @@
         if (!model.disabled && form.dataset.requestLocked !== "true") populateEfforts(model, effort, draft.effort);
         restoreDraftSelect(effort, draft.effort, "Saved reasoning effort");
       }
-      if (draft.body === null && fixedTeamOption(form) && !managedFormRecoveryPending(form)) applyTeamLeadSettings(team);
+      if (draft.body === null && fixedCreationLead(form) && !managedFormRecoveryPending(form)) applyTeamLeadSettings(team);
       else renderCreationBackend(form);
       updateManagedFormSubmitEligibility(form);
       return;
     }
-    if (form && [4, 5].includes(draft?.schema)) {
+    if (form && sessionPreparation.draftBackend(draft) === "pi") {
       restoreDraftSelect(form.elements.backend, "pi", "Pi");
       renderCreationProviders(form, draft.provider);
-      if (form.elements.daybreak) form.elements.daybreak.checked = draft.daybreak === "true";
+      applyCreationPresetDraft(form, draft);
       if (form.elements.piProviderDigest) form.elements.piProviderDigest.value = draft.piProviderDigest;
       if (draft.body !== null) form.dataset.requestLocked = "true";
       else if (restoreManagedCatalogRecovery(form, draft)?.catalogChanged) {
@@ -6632,7 +6790,7 @@
     if (!form || !draft) return;
     if (form.id === "new-session-form") {
       if (form.elements.sensitive) form.elements.sensitive.checked = draft.sensitive === "true";
-      if (form.elements.daybreak) form.elements.daybreak.checked = draft.daybreak === "true";
+      applyCreationPresetDraft(form, draft);
       renderCreationBackend(form);
       // An attempted request is independent of the current installed catalog.
       if (form.dataset.requestLocked === "true" || draft.body !== null) form.dataset.requestLocked = "true";
@@ -6647,6 +6805,7 @@
       restoreDraftSelect(form.elements.model, draft.model, "Saved model");
       if (form.dataset.requestLocked !== "true") populateEfforts(form.elements.model, form.elements.effort, draft.effort);
       restoreDraftSelect(form.elements.effort, draft.effort, "Saved reasoning effort");
+      renderCreationBackend(form);
       return;
     }
     const catalogDigest = form.elements.catalogDigest;
@@ -6846,7 +7005,9 @@
           }
           const form = select.closest("form");
           const team = creation && !textOnlyCreation(form) ? form?.elements.team?.selectedOptions?.[0] : null;
-          if (team && select.dataset.userEdited !== "true") selectCreationSetting(select, team.dataset.leadModel || "");
+          const startingLead = form?.id === "new-session-form" && form.dataset.daybreakStartingModel && form.elements.daybreak ?
+            creationPresetLead(form, team) : null;
+          if (team && select.dataset.userEdited !== "true") selectCreationSetting(select, startingLead?.model || team.dataset.leadModel || "");
           else if (creation && saved) selectCreationSetting(select, saved);
           else if (fork && select.dataset.userEdited === "true" && available.some(model => model.model === saved)) select.value = saved;
           else if ((destination || !currentModel) && select.required) {
@@ -6854,7 +7015,7 @@
             if (fallback) select.value = fallback.model;
           }
           select.disabled = false;
-          populateEfforts(select, effort, team && select.dataset.userEdited !== "true" ? team.dataset.leadEffort || "" : "");
+          populateEfforts(select, effort, team && select.dataset.userEdited !== "true" ? startingLead?.effort || team.dataset.leadEffort || "" : "");
           if (savedEffort !== null && Array.from(effort.options).some(option => option.value === savedEffort)) effort.value = savedEffort;
         }
       } catch (_) {
@@ -6863,6 +7024,9 @@
         for (const {select, creation, epoch} of entries) {
           const form = select.closest("form");
           if (restorePiAdditionSelection(form)) continue;
+          if (form?.id === "new-session-form" && form.dataset.daybreakStartingModel &&
+              creationSelectionEpoch(form) === epoch && selectModelReads.get(select) === pending &&
+              form.dataset.requestLocked !== "true") select.dataset.catalogUnavailable = "true";
           if (isPiCreation(form) || creationSelectionEpoch(form) !== epoch || selectModelReads.get(select) !== pending ||
               (creation && !fixedCreationProvider(form)) || form?.dataset.requestLocked === "true") continue;
           selectModelCatalogs.delete(select);

@@ -305,6 +305,7 @@ type pageData struct {
 	ForkInheritsSettings         bool
 	PiCreation                   *piCreationPage
 	NewCodexProviderDefault      string
+	DaybreakStartingModel        string
 	SnajpagentGateway            string
 	SnajpagentProviderOptions    string
 	ManagedNewAttachments        bool
@@ -472,8 +473,24 @@ type agentTeamRow struct {
 	LeadEffort            string
 	PiLeadModel           string
 	PiLeadEffort          string
+	StartingMembers       string
+	PiStartingMembers     string
 	SnajpagentTeam        bool
 	SnajpagentProviderIDs string
+}
+
+func startingMemberSettings(preset teamruntime.Preset) string {
+	type memberSettings struct {
+		Role   string `json:"role"`
+		Model  string `json:"model"`
+		Effort string `json:"effort"`
+	}
+	members := make([]memberSettings, 0, len(preset.Members))
+	for _, member := range preset.Members {
+		members = append(members, memberSettings{Role: member.Role, Model: member.Model, Effort: member.Effort})
+	}
+	encoded, _ := json.Marshal(members)
+	return string(encoded)
 }
 
 func New(config Config) (*Server, error) {
@@ -1473,6 +1490,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			data.NewCodexProviderDefault = "codex-lb"
 		}
 	}
+	data.DaybreakStartingModel, _ = teamruntime.LoadDaybreakStartingPreset(s.config.PackageRoot)
 	if data.SnajpagentGateway != "" {
 		data.ManagedNewAttachments = s.checkSnajpagentNewUpload(r.Context()) == nil
 	}
@@ -1948,6 +1966,7 @@ func (s *Server) agentTeamsPageWithManagedNew(managedTeamNew bool, directTeamNew
 			MemberCount: preset.MemberCount(), RoleSummary: preset.RoleSummary(),
 			LeadModel: preset.LeadModel, LeadEffort: preset.LeadEffort,
 			PiLeadModel: piPreset.LeadModel, PiLeadEffort: piPreset.LeadEffort,
+			StartingMembers: startingMemberSettings(preset), PiStartingMembers: startingMemberSettings(piPreset),
 			SnajpagentTeam: managed || direct, SnajpagentProviderIDs: providerIDs,
 		})
 	}

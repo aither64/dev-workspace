@@ -35,10 +35,10 @@
     } catch (_) { throw storageError(); }
   };
   const fieldNames = ["name", "goal", "date", "model", "effort", "team", "catalogDigest", "sensitive", "daybreak", "provider"];
-  const piDraft = value => [4, 5].includes(value?.schema);
-  const snajpagentDraft = value => [8, 9].includes(value?.schema);
+  const piDraft = value => [4, 5].includes(value?.schema) || value?.schema === 10 && value.backend === "pi";
+  const snajpagentDraft = value => [8, 9].includes(value?.schema) || value?.schema === 10 && value.backend === "snajpagent";
   // Older portal assets must refuse to edit or recover Full-team requests.
-  const snajpagentTeamDraft = value => value?.schema === 9;
+  const snajpagentTeamDraft = value => value?.schema === 9 || value?.schema === 10 && Boolean(value.team);
   const draftBackend = value => snajpagentDraft(value) ? "snajpagent" : piDraft(value) ? "pi" : "";
   const providerID = /^(?:[a-z0-9][a-z0-9_-]{0,62})?$/;
   const validProviderChoices = (choices) => {
@@ -50,19 +50,30 @@
       Object.entries(saved.pairs).every(([provider, pair]) =>
         providerID.test(provider) && pair &&
         typeof pair.model === "string" && typeof pair.effort === "string" &&
-        ["", "true"].includes(pair.daybreak) &&
+        ["", "true"].includes(pair.daybreak) && validDaybreakDraft(pair) &&
         (pair.piProviderDigest === undefined || backend === "pi" && /^[0-9a-f]{64}$/.test(pair.piProviderDigest))));
   };
   const rememberProviderChoice = (draft, next) => {
     const backend = draftBackend(draft) || "codex";
-    const {provider, model, effort, daybreak, piProviderDigest} = draft;
+    const {provider, model, effort, daybreak, daybreakPreset, leadEdited, piProviderDigest} = draft;
     const choices = draft.providerChoices || {};
     const pairs = choices[backend]?.pairs || {};
-    const selection = {model, effort, daybreak, ...(piProviderDigest ? {piProviderDigest} : {})};
+    const selection = {model, effort, daybreak, ...(daybreakPreset ? {daybreakPreset} : {}),
+      ...(leadEdited ? {leadEdited} : {}), ...(piProviderDigest ? {piProviderDigest} : {})};
     next.providerChoices = {...choices, [backend]: {provider, pairs: {...pairs, [provider]: selection}}};
     return next;
   };
   const shortName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/;
+  const validDaybreakDraft = value =>
+    (value.daybreakPreset === undefined || value.daybreak === "true" && typeof value.daybreakPreset === "string" &&
+      /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value.daybreakPreset)) &&
+    (value.leadEdited === undefined || value.leadEdited === true);
+  const setDaybreakDraft = (draft, fields) => {
+    if (fields.daybreakPreset) draft.daybreakPreset = fields.daybreakPreset;
+    else delete draft.daybreakPreset;
+    if (fields.leadEdited) draft.leadEdited = true;
+    else delete draft.leadEdited;
+  };
   const managedRequest = (value, fileCount) => (value.goal.trim() || fileCount > 0) &&
     !value.goal.trim().startsWith("/") && value.model && value.effort && value.provider;
   const validFields = (value) => fieldNames.every((key) => typeof value[key] === "string") &&
@@ -72,12 +83,12 @@
     if (value && value.daybreak === undefined) value = {...value, daybreak: ""};
     if (value && value.sensitive === undefined) value = {...value, sensitive: ""};
     if (value && value.browserNotificationsEnabled === undefined) value = {...value, browserNotificationsEnabled: true};
-    if (!value || ![2, 3, 4, 5, 6, 7, 8, 9].includes(value.schema) || typeof value.requestId !== "string" || !uuid.test(value.requestId) || !validFields(value) || typeof value.browserNotificationsEnabled !== "boolean" ||
-        (Object.hasOwn(value, "automaticGoals") ? ![6, 7, 8, 9].includes(value.schema) || typeof value.automaticGoals !== "boolean" : value.schema === 6 && !value.daybreak) ||
+    if (!value || ![2, 3, 4, 5, 6, 7, 8, 9, 10].includes(value.schema) || typeof value.requestId !== "string" || !uuid.test(value.requestId) || !validFields(value) || typeof value.browserNotificationsEnabled !== "boolean" ||
+        (Object.hasOwn(value, "automaticGoals") ? ![6, 7, 8, 9, 10].includes(value.schema) || typeof value.automaticGoals !== "boolean" : value.schema === 6 && !value.daybreak) ||
         (value.migratedUploads !== undefined && typeof value.migratedUploads !== "boolean") ||
         (value.daybreakError !== undefined && (typeof value.daybreakError !== "string" || value.daybreakError.length > 4096)) ||
         (value.catalogRejected !== undefined && typeof value.catalogRejected !== "boolean") ||
-        (value.providerChoices !== undefined && !validProviderChoices(value.providerChoices)) ||
+        !validDaybreakDraft(value) || (value.providerChoices !== undefined && !validProviderChoices(value.providerChoices)) ||
         (value.scope !== null && !uploadScope(value.scope)) ||
         !Array.isArray(value.attachmentIds) || value.attachmentIds.length > 50 ||
         value.attachmentIds.some((id) => typeof id !== "string" || !uuid.test(id)) ||
@@ -100,7 +111,7 @@
       if (value.attachmentIds.length && !value.scope) return null;
       const fields = new URLSearchParams(value.body);
       const scalars = ["clientRequestId", "name", "goal", "creation_date", "model", "effort", ...(Object.hasOwn(value, "automaticGoals") ? ["automaticGoals"] : []), ...(pi ? ["backend", "piProviderDigest", ...(legacyPi ? [] : ["uploadScope"])] : managed ? ["uploadScope", "backend", "provider"] : ["uploadScope"])];
-      const optional = ["team", "catalogDigest", "sensitive", "daybreak", "browserNotificationsEnabled", "provider"];
+      const optional = ["team", "catalogDigest", "sensitive", "daybreak", "daybreakPreset", "browserNotificationsEnabled", "provider"];
       const hasTeamFields = fields.has("team") || fields.has("catalogDigest");
       if (scalars.some((key) => fields.getAll(key).length !== 1) ||
           optional.some((key) => fields.getAll(key).length > 1) ||
@@ -108,6 +119,7 @@
           (managed && (fields.get("backend") !== "snajpagent" || hasTeamFields !== snajpagentTeamDraft(value))) ||
           [...fields.keys()].some((key) => ![...scalars, ...optional, "attachmentIds"].includes(key)) ||
           fields.get("clientRequestId") !== value.requestId ||
+          fields.get("daybreakPreset") !== (value.daybreakPreset || null) ||
           (fields.has("browserNotificationsEnabled") && fields.get("browserNotificationsEnabled") !== String(value.browserNotificationsEnabled)) ||
           (Object.hasOwn(value, "automaticGoals") && fields.get("automaticGoals") !== String(value.automaticGoals)) ||
           ((!pi || !legacyPi) && fields.get("uploadScope") !== ((!managed || value.attachmentIds.length) && value.scope?.id || "")) ||
@@ -119,7 +131,11 @@
     // Older readers must reject provider-aware editable records too. Upgrade
     // only the envelope; retain attempted request IDs and body bytes.
     // Envelope 7 preserves Daybreak alongside the optional goal preference.
-    return {...value, schema: (pi || managed) ? value.schema : value.daybreak ? 7 : Object.hasOwn(value, "automaticGoals") ? 6 : 3};
+    // A prior browser must hold marked drafts instead of dropping the preset.
+    const schema = value.daybreakPreset ? 10 :
+      pi ? (legacyPi ? 4 : 5) : managed ? (snajpagentTeamDraft(value) ? 9 : 8) :
+      value.daybreak ? 7 : Object.hasOwn(value, "automaticGoals") ? 6 : 3;
+    return {...value, schema};
   };
   const createRequestDraft = ({storage, fields, legacyStorage, randomUUID = () => globalThis.crypto.randomUUID(), fetch: fetchRequest}) => {
     let saved, savedBytes;
@@ -221,6 +237,7 @@
         if (draft.body !== null) throw new Error("Recover the saved request before starting another session.");
         const next = {...draft, browserNotificationsEnabled: fields.browserNotificationsEnabled ?? draft.browserNotificationsEnabled, ...Object.fromEntries(fieldNames.map((key) => [key, fields[key] ?? draft[key]]))};
         if (next.provider !== draft.provider) rememberProviderChoice(draft, next);
+        setDaybreakDraft(next, {...draft, ...fields});
         if (piDraft(draft) && Object.hasOwn(fields, "piProviderDigest")) next.piProviderDigest = fields.piProviderDigest;
         if (draft.schema === 4 && next.provider) next.schema = 5;
         if (Object.hasOwn(fields, "automaticGoals")) {
@@ -265,6 +282,7 @@
             next.schema = 6; next.automaticGoals = fields.automaticGoals;
           }
         }
+        setDaybreakDraft(next, fields);
         const normalized = normalizeDraft(rememberProviderChoice(draft, next));
         if (!normalized) throw new Error("Pi is unavailable for this workspace.");
         verifyWrite(storage, draftKey, JSON.stringify(normalized)); draft = normalized;
@@ -292,6 +310,7 @@
             if (includeTeam) { body.set("team", draft.team); body.set("catalogDigest", draft.catalogDigest); }
             if (draft.provider) body.set("provider", draft.provider);
             if (draft.daybreak === "true") body.set("daybreak", "true");
+            if (draft.daybreakPreset) body.set("daybreakPreset", draft.daybreakPreset);
             if (draft.sensitive === "true") body.set("sensitive", "true");
             for (const id of attachmentIds) body.append("attachmentIds", id);
             const needsName = managed && !draft.name;
