@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
@@ -527,21 +528,27 @@ end
 }
 
 func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
+	const activeRoomWork = 112750*time.Millisecond + 6*8*time.Second + 2599*time.Millisecond
+	const drainedRoomWork = 6*8*time.Second + 2*2599*time.Millisecond
 	for _, tc := range []struct {
 		name, kind, from, phase string
 		continuation, worktree  bool
 		room                    bool
 		members                 int
 		want                    time.Duration
+		work                    time.Duration
 	}{
 		{name: "active Archive", kind: "archive", continuation: true, phase: "sampled", want: 90 * time.Second},
-		{name: "active six-writer room", kind: "archive", continuation: true, phase: "sampled", room: true, members: 5, want: 120 * time.Second},
-		{name: "six-writer room recovery", kind: "archive", continuation: true, phase: "draining", room: true, members: 5, want: 120 * time.Second},
+		{name: "active six-writer room", kind: "archive", continuation: true, phase: "sampled", room: true, members: 5, want: 180 * time.Second, work: activeRoomWork},
+		{name: "six-writer room recovery", kind: "archive", continuation: true, phase: "draining", room: true, members: 5, want: 180 * time.Second, work: activeRoomWork},
 		{name: "different room size", kind: "archive", continuation: true, phase: "bound", room: true, members: 4, want: 90 * time.Second},
 		{name: "six writers without a room", kind: "archive", continuation: true, phase: "quiescing", members: 5, want: 90 * time.Second},
 		{name: "six-writer room Delete", kind: "delete", continuation: true, phase: "draining", room: true, members: 5, want: 90 * time.Second},
 		{name: "six-writer room initial sample", kind: "archive", phase: "sampled", room: true, members: 5, want: 30 * time.Second},
-		{name: "six-writer room passive reproof", kind: "archive", continuation: true, phase: "drained", room: true, members: 5, want: 30 * time.Second},
+		{name: "six-writer room passive reproof", kind: "archive", continuation: true, phase: "drained", room: true, members: 5, want: 60 * time.Second, work: drainedRoomWork},
+		{name: "different room size passive reproof", kind: "archive", continuation: true, phase: "drained", room: true, members: 4, want: 30 * time.Second},
+		{name: "six-writer room passive Delete", kind: "delete", continuation: true, phase: "drained", room: true, members: 5, want: 30 * time.Second},
+		{name: "six-writer worktree", kind: "archive", continuation: true, worktree: true, phase: "drained", room: true, members: 5, want: 30 * time.Second},
 		{name: "active Delete", kind: "delete", continuation: true, phase: "draining", want: 90 * time.Second},
 		{name: "prepared recovery", kind: "archive", continuation: true, phase: "prepared", want: 90 * time.Second},
 		{name: "initial sample", kind: "archive", phase: "sampled", want: 30 * time.Second},
@@ -568,9 +575,6 @@ func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 				pair = &snajpagentArchivePair{sidecar: snajpagentArchiveDocument{record: record}}
 			}
 			budget := snajpagentArchiveBudget(options, pair)
-			if budget != tc.want {
-				t.Fatalf("budget = %v, want %v", budget, tc.want)
-			}
 			synctest.Test(t, func(t *testing.T) {
 				started := time.Now()
 				// The initial pair and scope work has consumed five seconds
@@ -578,11 +582,12 @@ func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 				time.Sleep(5 * time.Second)
 				ctx, cancel := context.WithDeadline(t.Context(), started.Add(budget))
 				defer cancel()
-				// The phase estimate includes the setup above, three live
-				// cuts, seven other host calls, and six stopped pages.
-				const subtotal = 3*23964*time.Millisecond + 7*1662*time.Millisecond + 6*2*time.Second
+				subtotal := tc.work
+				if subtotal == 0 {
+					subtotal = 3*23964*time.Millisecond + 7*1662*time.Millisecond + 6*2*time.Second
+				}
 				time.Sleep(subtotal - 5*time.Second)
-				wantExpired := budget <= subtotal
+				wantExpired := tc.want <= subtotal
 				if expired := errors.Is(ctx.Err(), context.DeadlineExceeded); expired != wantExpired {
 					t.Fatalf("modeled continuation expired=%t, want %t", expired, wantExpired)
 				}
@@ -597,6 +602,69 @@ func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 					if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 						t.Fatal("active deadline did not expire from command entry")
 					}
+				}
+			})
+			if budget != tc.want {
+				t.Fatalf("budget = %v, want %v", budget, tc.want)
+			}
+		})
+	}
+}
+
+func TestSnajpagentArchiveSampleDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind string
+		revision   uint64
+		elapsed    time.Duration
+		canceled   bool
+		want       time.Duration
+	}{
+		{name: "ready six writers", kind: "archive", revision: 13, elapsed: 28 * time.Second, want: 45 * time.Second},
+		{name: "incomplete revision", kind: "archive", revision: 12, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "Delete", kind: "delete", revision: 13, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "opening expired", kind: "archive", revision: 13, elapsed: 31 * time.Second, want: 30 * time.Second},
+		{name: "opening canceled", kind: "archive", revision: 13, elapsed: time.Second, canceled: true, want: 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				options := snajpagentArchiveOptions{kind: tc.kind}
+				started := time.Now()
+				opening := snajpagentArchiveBudget(options, nil)
+				if opening != 30*time.Second {
+					t.Fatalf("opening budget = %v", opening)
+				}
+				ctx, cancel := context.WithDeadline(t.Context(), started.Add(opening))
+				scope := snajpagentArchiveCommandScope{ctx: ctx, cancel: cancel, started: started, options: options}
+				defer func() { scope.cancel() }()
+				binding := session.BackendBinding{Backend: "snajpagent", State: "ready", Revision: tc.revision}
+				for _, address := range []string{"lead", "implementer1", "implementer2", "implementer3", "implementer4", "implementer5"} {
+					binding.Conversations = append(binding.Conversations, session.BackendConversation{Address: address, State: "ready", NativeID: address})
+				}
+				time.Sleep(tc.elapsed)
+				if tc.canceled {
+					cancel()
+				}
+				scope.extendArchiveSampleDeadline(binding)
+				if tc.canceled {
+					if !errors.Is(scope.ctx.Err(), context.Canceled) {
+						t.Fatalf("canceled opening reached sample: %v", scope.ctx.Err())
+					}
+					return
+				}
+				if remaining := 35*time.Second - tc.elapsed; tc.want > opening {
+					time.Sleep(remaining)
+					if scope.ctx.Err() != nil {
+						t.Fatalf("sample expired after 35 seconds from entry: %v", scope.ctx.Err())
+					}
+				}
+				deadline, _ := scope.ctx.Deadline()
+				if got := deadline.Sub(started); got != tc.want {
+					t.Fatalf("budget from entry = %v, want %v", got, tc.want)
+				}
+				time.Sleep(time.Until(deadline))
+				<-scope.ctx.Done()
+				if !errors.Is(scope.ctx.Err(), context.DeadlineExceeded) {
+					t.Fatalf("sample deadline error = %v", scope.ctx.Err())
 				}
 			})
 		})

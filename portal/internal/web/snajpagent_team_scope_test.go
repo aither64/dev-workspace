@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -17,6 +19,76 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
+
+func TestSnajpagentTeamThreadDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		archived      bool
+		bindingChange func(*session.BackendBinding)
+		parentBudget  time.Duration
+		want          time.Duration
+	}{
+		{name: "archived six writers", archived: true, want: 30 * time.Second},
+		{name: "live six writers", want: 8 * time.Second},
+		{name: "earlier caller", archived: true, parentBudget: 6 * time.Second, want: 6 * time.Second},
+		{name: "wrong size", archived: true, want: 8 * time.Second,
+			bindingChange: func(b *session.BackendBinding) { b.Conversations = b.Conversations[:5] }},
+		{name: "incomplete member", archived: true, want: 8 * time.Second,
+			bindingChange: func(b *session.BackendBinding) { b.Conversations[5].State = "creating" }},
+		{name: "wrong lead order", archived: true, want: 8 * time.Second,
+			bindingChange: func(b *session.BackendBinding) {
+				b.Conversations[0], b.Conversations[1] = b.Conversations[1], b.Conversations[0]
+			}},
+		{name: "wrong backend", archived: true, want: 8 * time.Second,
+			bindingChange: func(b *session.BackendBinding) { b.Backend = "pi" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				binding := session.BackendBinding{Backend: "snajpagent", State: "ready", Revision: 13}
+				for _, address := range []string{"lead", "implementer1", "implementer2", "implementer3", "implementer4", "implementer5"} {
+					binding.Conversations = append(binding.Conversations, session.BackendConversation{Address: address, State: "ready", NativeID: address})
+				}
+				if tc.bindingChange != nil {
+					tc.bindingChange(&binding)
+				}
+				started := time.Now()
+				parent := t.Context()
+				if tc.parentBudget != 0 {
+					var cancel context.CancelFunc
+					parent, cancel = context.WithTimeout(parent, tc.parentBudget)
+					defer cancel()
+				}
+				parent, stop := context.WithCancel(parent)
+				defer stop()
+				ctx, cancel := snajpagentTeamThreadContext(parent, tc.archived, binding)
+				defer cancel()
+				if tc.want == 30*time.Second {
+					// These are two stopped inspections and one bounded pager.
+					time.Sleep(2*2599*time.Millisecond + 8*time.Second)
+					if ctx.Err() != nil {
+						t.Fatalf("archived member expired before the modeled page: %v", ctx.Err())
+					}
+					stoppedParent, interrupt := context.WithCancel(parent)
+					interrupted, finish := snajpagentTeamThreadContext(stoppedParent, tc.archived, binding)
+					defer finish()
+					interrupt()
+					if !errors.Is(interrupted.Err(), context.Canceled) || ctx.Err() != nil {
+						t.Fatal("caller cancellation did not reach the selected read")
+					}
+				}
+				deadline, _ := ctx.Deadline()
+				if got := deadline.Sub(started); got != tc.want {
+					t.Fatalf("budget = %v, want %v", got, tc.want)
+				}
+				time.Sleep(time.Until(deadline))
+				<-ctx.Done()
+				if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					t.Fatalf("thread deadline error = %v", ctx.Err())
+				}
+			})
+		})
+	}
+}
 
 func TestSnajpagentTeamOperatorRequiresIndependentTransport(t *testing.T) {
 	binding := session.BackendBinding{Backend: "snajpagent", Workspace: t.TempDir(), Slug: "2026-12-13-team",

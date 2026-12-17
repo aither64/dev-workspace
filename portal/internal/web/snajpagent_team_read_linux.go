@@ -82,7 +82,8 @@ func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.Respons
 }
 
 func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) bool {
-	if !s.retainedSnajpagentTeam(summary.Slug) {
+	binding, ok := s.loadRetainedSnajpagentTeam(summary.Slug)
+	if !ok {
 		return false
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -97,7 +98,7 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 	if len(cursors) == 1 {
 		cursor = backend.HistoryCursor(cursors[0])
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), snajpagentTeamReadTimeout)
+	ctx, cancel := snajpagentTeamThreadContext(r.Context(), summary.Archived, binding)
 	defer cancel()
 	if summary.Archived {
 		s.serveSnajpagentArchivedMember(ctx, w, r, summary.Slug, address[0], cursor)
@@ -190,8 +191,35 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) retainedSnajpagentTeam(slug string) bool {
+	_, ok := s.loadRetainedSnajpagentTeam(slug)
+	return ok
+}
+
+func (s *Server) loadRetainedSnajpagentTeam(slug string) (session.BackendBinding, bool) {
 	binding, err := (session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}).LoadRetained(slug)
-	return err == nil && binding.Backend == snajpagentNewBackend
+	return binding, err == nil && binding.Backend == snajpagentNewBackend
+}
+
+// SnajpagentSixWriterBinding sizes deadlines using an already validated
+// retained binding. It grants no lifecycle or History authority.
+func SnajpagentSixWriterBinding(binding session.BackendBinding) bool {
+	if binding.Backend != snajpagentNewBackend || binding.State != "ready" || binding.Revision != 13 ||
+		len(binding.Conversations) != 6 || binding.Conversations[0].Address != "lead" {
+		return false
+	}
+	for _, row := range binding.Conversations {
+		if row.State != "ready" {
+			return false
+		}
+	}
+	return true
+}
+
+func snajpagentTeamThreadContext(parent context.Context, archived bool, binding session.BackendBinding) (context.Context, context.CancelFunc) {
+	if archived && SnajpagentSixWriterBinding(binding) {
+		return context.WithTimeout(parent, 30*time.Second)
+	}
+	return context.WithTimeout(parent, snajpagentTeamReadTimeout)
 }
 
 // Roster polling publishes retained membership only. Exact selected-member

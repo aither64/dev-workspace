@@ -42,6 +42,7 @@ type snajpagentArchiveRecord = portalweb.SnajpagentArchiveRecord
 type snajpagentArchiveCommandScope struct {
 	ctx                           context.Context
 	cancel                        context.CancelFunc
+	started                       time.Time
 	options                       snajpagentArchiveOptions
 	transition, creation, runtime *os.File
 	config                        portalweb.Config
@@ -135,6 +136,7 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 		return errSnajpagentArchive
 	}
 	if binding.Revision > 3 {
+		scope.extendArchiveSampleDeadline(binding)
 		record, err := portalweb.SampleSnajpagentArchiveCohort(scope.ctx, scope.preflightOptions(nil))
 		if err != nil || scope.check(scope.ctx) != nil {
 			return errSnajpagentArchive
@@ -341,7 +343,7 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 		}
 		return pair.native, nil
 	}
-	return &snajpagentArchiveCommandScope{ctx: ctx, cancel: cancel, options: options,
+	return &snajpagentArchiveCommandScope{ctx: ctx, cancel: cancel, started: started, options: options,
 		transition: transition, creation: creation, runtime: runtime, config: config,
 		gateway: authority.GatewayProvider, check: check, readArchivedNative: readArchivedNative, shutdownPair: pair, shutdownErr: pairErr}, nil
 }
@@ -367,16 +369,34 @@ func (s *snajpagentArchiveCommandScope) close() {
 	s.runtime.Close()
 }
 
+func (s *snajpagentArchiveCommandScope) extendArchiveSampleDeadline(binding session.BackendBinding) {
+	options := s.options
+	if options.kind != "archive" || options.continuation || options.worktree || options.archivedFrom != "" ||
+		!portalweb.SnajpagentSixWriterBinding(binding) || s.ctx.Err() != nil {
+		return
+	}
+	// Opening admission had its own shorter allowance. The sample still
+	// expires relative to the original command entry.
+	s.cancel()
+	s.ctx, s.cancel = context.WithDeadline(context.Background(), s.started.Add(45*time.Second))
+}
+
 func snajpagentArchiveBudget(options snajpagentArchiveOptions, pair *snajpagentArchivePair) time.Duration {
 	if options.continuation && !options.worktree && options.archivedFrom == "" &&
 		(options.kind == "archive" || options.kind == "delete") && pair != nil {
 		record := pair.sidecar.record
+		sixWriterRoom := options.kind == "archive" && record.Cohort != nil &&
+			record.Cohort.RoomIRC != nil && len(record.Cohort.Members) == 5
 		switch record.Phase {
 		case "sampled", "quiescing", "bound", "prepared", "draining":
-			if options.kind == "archive" && record.Cohort != nil && record.Cohort.RoomIRC != nil && len(record.Cohort.Members) == 5 {
-				return 120 * time.Second
+			if sixWriterRoom {
+				return 180 * time.Second
 			}
 			return 90 * time.Second
+		case "drained":
+			if sixWriterRoom {
+				return 60 * time.Second
+			}
 		}
 	}
 	return 30 * time.Second
