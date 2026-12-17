@@ -19,7 +19,8 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 		"exact", "null final", "missing final", "empty final", "wrong final type",
 		"user final", "tool final", "off-page final", "duplicate final row",
 		"changed bound", "changed request", "wrong input digest", "proof field",
-		"legacy empty user", "tool payload", "cursor at cut",
+		"legacy empty user", "tool payload", "cursor at cut", "timed newest", "missing timing",
+		"wrong timing echo", "unsolicited timing",
 	} {
 		t.Run(name, func(t *testing.T) {
 			rows := []Row{
@@ -39,7 +40,26 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 				"final_id": rows[2].ID,
 			}
 			wantFinal := rows[2].ID
+			var wantTiming TurnTiming
+			localRequest := req
 			switch name {
+			case "timed newest", "missing timing", "wrong timing echo":
+				localRequest.Before, localRequest.Timing = 0, 1
+				reply["request"] = localRequest
+				wantTiming = TurnTiming{TurnID: strings.Repeat("d", 32), StartedAtMS: 123}
+				reply["timing"] = map[string]any{
+					"turn_id": wantTiming.TurnID, "started_at_ms": 123, "completed_at_ms": nil,
+				}
+				if name == "missing timing" {
+					delete(reply, "timing")
+				} else if name == "wrong timing echo" {
+					changed := localRequest
+					changed.Timing = 0
+					reply["request"] = changed
+				}
+			case "unsolicited timing":
+				reply["timing"] = nil
+
 			case "null final":
 				reply["final_id"] = nil
 				wantFinal = ""
@@ -80,11 +100,11 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, req, 2)
-			if name == "exact" || name == "null final" {
+			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, localRequest, 2)
+			if name == "exact" || name == "null final" || name == "timed newest" {
 				if err != nil || len(page.Rows) != 4 || page.Rows[0].Input.Sequence != 10 || page.Rows[0].Text != rows[0].Text || page.Rows[2] != rows[2] ||
 					!page.More || page.NextBefore != 12 || page.Watermark != frozen ||
-					page.DisplayFinalID != wantFinal || page.final != nil {
+					page.DisplayFinalID != wantFinal || page.Timing != wantTiming || page.final != nil {
 					t.Fatalf("public page = %+v, %v", page, err)
 				}
 				encoded, err := json.Marshal(page)

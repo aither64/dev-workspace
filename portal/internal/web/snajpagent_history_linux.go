@@ -761,6 +761,7 @@ type snajpagentHistoryGrant struct {
 	helpers        *history.HelperPool
 	resources      *snajpagentResourceGrant
 	publicReader   atomic.Pointer[snajpagentPublicHistoryReader]
+	timing         atomic.Pointer[snajpagentHistoryTiming]
 }
 
 type snajpagentHistoryGrantKey struct{}
@@ -2089,6 +2090,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	var publicProjection bool
 	var publicReader snajpagentPublicHistoryReader
 	var publicFiles snajpagentPublicHistoryFiles
+	var timing *snajpagentHistoryTiming
 	readerExecutable := ""
 	var retire bool
 	var withdrawThrough uint64
@@ -2121,6 +2123,9 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}()
 		if unlockPublication != nil {
 			transport.finish()
+			if timing != nil && transport.status == http.StatusOK {
+				grant.rememberHistoryTiming(timing)
+			}
 		}
 	}
 	defer func() {
@@ -2200,8 +2205,14 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}}
 		source = annotated
 	}
+	withTiming := func(source history.Source) history.Source {
+		if !mounted || readerExecutable == "" {
+			return source
+		}
+		return snajpagentHistoryTimingSource{Source: source, owner: custody.Owner, sample: &timing}
+	}
 	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound},
-		source, history.ProtectedPageCursorKey(runtime.key, lead.fork, continuity))
+		withTiming(source), history.ProtectedPageCursorKey(runtime.key, lead.fork, continuity))
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
 	}
@@ -2220,7 +2231,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			if err != nil {
 				return backend.TranscriptPage{}, err
 			}
-			display, err := s.openSnajpagentPublicHistory(ctx, grant, lead, pinned, id, status, executable, candidate)
+			display, err := s.openSnajpagentPublicHistory(ctx, grant, lead, pinned, id, status, executable, candidate, withTiming)
 			if err != nil {
 				return backend.TranscriptPage{}, err
 			}

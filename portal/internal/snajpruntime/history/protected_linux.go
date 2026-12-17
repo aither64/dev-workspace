@@ -890,13 +890,16 @@ type protectedPagingRequest struct {
 	Turns     uint8
 	Live      uint8
 	Final     uint8
+	Timing    uint8
 
 	// This proof is held by Go admission and never serialized to the helper.
 	continuity *ProtectedContinuity
 }
 
 func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
-	if req.Live != 0 && (req.Live != 1 || req.Turns != 1 || req.Final != 0) {
+	if req.Live != 0 && (req.Live != 1 || req.Turns != 1 || req.Final != 0) ||
+		req.Timing != 0 && (req.Timing != 1 || req.Turns != 1 || req.Before != 0 ||
+			req.Through != req.Watermark.Sequence) {
 		return nil, ErrSourceLost
 	}
 	var sealed *helperWatermark
@@ -936,11 +939,13 @@ func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
 		Turns     uint8                      `json:"turns,omitempty"`
 		Live      uint8                      `json:"live,omitempty"`
 		Final     uint8                      `json:"final,omitempty"`
-	}{req.Watermark, sealed, req.Instance, initial, fork, startup, req.Directory, req.Journal, req.Through, req.Before, req.Turns, req.Live, req.Final})
+		Timing    uint8                      `json:"timing,omitempty"`
+	}{req.Watermark, sealed, req.Instance, initial, fork, startup, req.Directory, req.Journal,
+		req.Through, req.Before, req.Turns, req.Live, req.Final, req.Timing})
 }
 
 func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
-	fields := readProtectedObject(body, 10)
+	fields := readProtectedObject(body, 11)
 	*req = protectedPagingRequest{}
 	fieldCount := 7
 	if fields["turns"] != nil {
@@ -961,6 +966,12 @@ func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
 			return ErrSourceLost
 		}
 	}
+	if fields["timing"] != nil {
+		fieldCount++
+		if req.Turns != 1 || !fields.read("timing", &req.Timing) || req.Timing != 1 {
+			return ErrSourceLost
+		}
+	}
 	if fields["sealed"] != nil {
 		fieldCount++
 	}
@@ -973,7 +984,7 @@ func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
 		!readProtectedFile(fields["journal"], &req.Journal) {
 		return ErrSourceLost
 	}
-	if req.Final == 1 && (req.Before != 0 || req.Through != bound.Sequence) {
+	if (req.Final == 1 || req.Timing == 1) && (req.Before != 0 || req.Through != bound.Sequence) {
 		return ErrSourceLost
 	}
 	req.Watermark = helperWatermark(bound)
@@ -1064,6 +1075,12 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 		}
 		req.Final = 1
 	}
+	if page.Timing {
+		if !scope.turns || older || stopped || !source.liveOlder {
+			return NativePage{}, ErrSourceLost
+		}
+		req.Timing = 1
+	}
 	if older {
 		req.Before = page.Before
 	}
@@ -1098,16 +1115,17 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 }
 
 func (req protectedPagingRequest) requestLimit() int {
+	extra := int(req.Timing) * timingRequestBytes
 	if req.Fork != (protectedFork{}) || req.Startup.Valid() {
 		if req.Sealed != (helperWatermark{}) {
-			return sealedForkRequestBytes
+			return sealedForkRequestBytes + extra
 		}
-		return forkRequestBytes
+		return forkRequestBytes + extra
 	}
 	if req.Sealed != (helperWatermark{}) {
-		return sealedRequestBytes
+		return sealedRequestBytes + extra
 	}
-	return helperRequestBytes
+	return helperRequestBytes + extra
 }
 
 // The helper verifies the hashes and ancestor relation against journal bytes.
@@ -1148,7 +1166,9 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 	if req.Turns == 1 {
 		wantKind = "protected_turns_page"
 	}
-	if kind != wantKind || len(fields) != 8+int(req.Final) || req.Final == 0 && fields["final"] != nil {
+	timing, timingOK := readTurnTiming(fields["timing"], req.Timing)
+	if kind != wantKind || len(fields) != 8+int(req.Final)+int(req.Timing) ||
+		req.Final == 0 && fields["final"] != nil || !timingOK {
 		return result, ErrSourceLost
 	}
 	ancestor, ok := readHelperWatermark(fields["page_watermark"])
@@ -1179,7 +1199,9 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 		state.firstNewest = ancestor
 	}
 	state.current, state.staged, state.checked = current, current.Sequence, current.Sequence
-	return protectedPagingResult{page: NativePage{Target: ref, Watermark: ancestor, Rows: rows, NextBefore: next, More: more, final: final}}, nil
+	return protectedPagingResult{page: NativePage{
+		Target: ref, Watermark: ancestor, Rows: rows, NextBefore: next, More: more, Timing: timing, final: final,
+	}}, nil
 }
 
 func echoesProtectedPaging(raw json.RawMessage, want protectedPagingRequest) bool {

@@ -53,6 +53,7 @@ type PageRequest struct {
 	Target    agentbackend.ConversationRef
 	Watermark Watermark
 	Before    uint64
+	Timing    bool // qualified live Newest only
 }
 
 // NativePage holds chronological rows. A continuation lowers Before and leaves
@@ -63,8 +64,17 @@ type NativePage struct {
 	NextBefore     uint64
 	More           bool
 	Rows           []Row
-	DisplayFinalID string `json:"-"` // masked display selection only
+	DisplayFinalID string     `json:"-"` // masked display selection only
+	Timing         TurnTiming `json:"-"`
 	final          *ProtectedFinalAnswer
+}
+
+// TurnTiming identifies the latest local turn at the page watermark.
+// A zero value is unmeasured. An open turn has no completion time.
+type TurnTiming struct {
+	TurnID        string
+	StartedAtMS   int64
+	CompletedAtMS int64
 }
 
 // ProtectedFinalAnswer is the separately negotiated native proof of the

@@ -288,12 +288,13 @@ func TestProtectedTurnsProgressKeepsExactOptIn(t *testing.T) {
 	bound := pagingTestBound(24)
 	req := protectedPagingRequest{Watermark: helperWatermark(bound), Instance: protectedInstance,
 		Initial: protectedInitial{Sequence: 2, ID: protectedInitialID}, Directory: protectedFileID{"1", "2"},
-		Journal: protectedFileID{"1", "3"}, Through: 24, Turns: 1}
+		Journal: protectedFileID{"1", "3"}, Through: 24, Turns: 1, Timing: 1}
 	request, err := json.Marshal(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(request)+1 > helperRequestBytes || !strings.Contains(string(request), `"turns":1`) {
+	if len(request)+1 > req.requestLimit() || !strings.Contains(string(request), `"turns":1`) ||
+		!strings.Contains(string(request), `"timing":1`) {
 		t.Fatalf("negotiated request length or field: %s", request)
 	}
 	decode := func(raw json.RawMessage) helperFields {
@@ -311,9 +312,11 @@ func TestProtectedTurnsProgressKeepsExactOptIn(t *testing.T) {
 		t.Fatalf("negotiated progress: %+v, %v", progress, err)
 	}
 	for name, modify := range map[string]func(string) string{
-		"omission": func(s string) string { return strings.Replace(s, `,"turns":1`, "", 1) },
-		"boolean":  func(s string) string { return strings.Replace(s, `"turns":1`, `"turns":true`, 1) },
-		"nil":      func(s string) string { return strings.Replace(s, `"turns":1`, `"turns":null`, 1) },
+		"timing omitted": func(s string) string { return strings.Replace(s, `,"timing":1`, "", 1) },
+		"timing changed": func(s string) string { return strings.Replace(s, `"timing":1`, `"timing":2`, 1) },
+		"omission":       func(s string) string { return strings.Replace(s, `,"turns":1`, "", 1) },
+		"boolean":        func(s string) string { return strings.Replace(s, `"turns":1`, `"turns":true`, 1) },
+		"nil":            func(s string) string { return strings.Replace(s, `"turns":1`, `"turns":null`, 1) },
 		"duplicate": func(s string) string {
 			return strings.Replace(s, `"turns":1`, `"turns":1,"turns":1`, 1)
 		},

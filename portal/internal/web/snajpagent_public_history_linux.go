@@ -173,6 +173,7 @@ type snajpagentOpenedPublicHistory struct {
 
 func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
 	pinned snajpagentPinnedHistory, id backend.Identity, status, executable string, selected snajpagentPublicHistoryReader,
+	wrap func(history.Source) history.Source,
 ) (snajpagentOpenedPublicHistory, error) {
 	worker := lead.custody.Spec.Worker
 	authDirectory := s.snajpagentHistory.services.protected.authDirectory
@@ -214,8 +215,8 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	// even though both sources serve the same protected conversation scope.
 	publicKey := snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, selected)
 	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound},
-		snajpagentPublicHistorySource{Source: source, store: store, inputs: inputs,
-			initialSequence: origin.Sequence}, publicKey)
+		wrap(snajpagentPublicHistorySource{Source: source, store: store, inputs: inputs,
+			initialSequence: origin.Sequence}), publicKey)
 	if err != nil {
 		closeStore()
 		return snajpagentOpenedPublicHistory{}, err
