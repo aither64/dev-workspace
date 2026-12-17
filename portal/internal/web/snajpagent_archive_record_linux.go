@@ -498,7 +498,7 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 			if incarnation == "" {
 				return zero, sessionlaunch.ErrHeld
 			}
-			unlock, err := teams.LockConversation(ctx, scope.Slug, roster.SessionIncarnation+"/"+incarnation)
+			unlock, err := teams.LockConversationShared(ctx, scope.Slug, roster.SessionIncarnation+"/"+incarnation)
 			if err != nil {
 				return zero, err
 			}

@@ -206,7 +206,7 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 			return zero, sessionlaunch.ErrHeld
 		}
 		var release func()
-		teamRead, release, err = openSnajpagentArchiveTeamRead(ctx, scope, binding)
+		teamRead, release, err = openSnajpagentArchiveTeamRead(ctx, scope, binding, false)
 		if err != nil {
 			return zero, err
 		}
@@ -853,7 +853,7 @@ func proveSnajpagentArchiveStopped(ctx context.Context, sample SnajpagentArchive
 
 // openSnajpagentArchiveTeamRead borrows the caller's runtime exclusion. It
 // retains the roster and takes destination locks in literal key order.
-func openSnajpagentArchiveTeamRead(ctx context.Context, scope SnajpagentReceiptScope, binding session.BackendBinding) (
+func openSnajpagentArchiveTeamRead(ctx context.Context, scope SnajpagentReceiptScope, binding session.BackendBinding, coldRead bool) (
 	*snajpagentArchiveTeamRead, func(), error,
 ) {
 	store, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
@@ -884,8 +884,14 @@ func openSnajpagentArchiveTeamRead(ctx context.Context, scope SnajpagentReceiptS
 		keys = append(keys, roster.SessionIncarnation+"/"+m.Incarnation)
 	}
 	slices.Sort(keys)
+	lockConversation := store.LockConversation
+	if coldRead {
+		// Each cold opener reproves every stopped writer. Sharing these
+		// locks prevents overlapping History reads from serializing that work.
+		lockConversation = store.LockConversationShared
+	}
 	for _, key := range keys {
-		unlock, err := store.LockConversation(ctx, scope.Slug, key)
+		unlock, err := lockConversation(ctx, scope.Slug, key)
 		if err != nil {
 			release()
 			return nil, nil, err

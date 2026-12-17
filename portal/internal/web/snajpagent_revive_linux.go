@@ -279,7 +279,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		predecessor, err = openSnajpagentReadyLead(ctx, scope, binding, admit, true)
 	} else {
 		var release func()
-		teamRead, release, err = openSnajpagentArchiveTeamRead(ctx, scope, binding)
+		teamRead, release, err = openSnajpagentArchiveTeamRead(ctx, scope, binding, false)
 		if err != nil {
 			return zero, err
 		}

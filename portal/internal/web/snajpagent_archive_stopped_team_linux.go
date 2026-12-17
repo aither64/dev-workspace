@@ -77,7 +77,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 	if err != nil || check(ctx) != nil {
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
-	team, release, err := openSnajpagentArchiveTeamRead(ctx, scope, binding)
+	team, release, err := openSnajpagentArchiveTeamRead(ctx, scope, binding, coldRead)
 	if err != nil {
 		return err
 	}

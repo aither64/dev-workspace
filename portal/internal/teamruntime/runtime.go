@@ -912,11 +912,21 @@ func (store *Store) ensureDirectoryMode() error {
 // LockConversation serializes CLI and portal mutations for one native target,
 // including same-ID receipt recovery. Acquire after runtime -> team ownership.
 func (store *Store) LockConversation(ctx context.Context, slug, thread string) (func(), error) {
+	return store.lockConversation(ctx, slug, thread, unix.LOCK_EX)
+}
+
+// LockConversationShared excludes mutations while independent stopped readers
+// reprove the same destination under their runtime and Team read locks.
+func (store *Store) LockConversationShared(ctx context.Context, slug, thread string) (func(), error) {
+	return store.lockConversation(ctx, slug, thread, unix.LOCK_SH)
+}
+
+func (store *Store) lockConversation(ctx context.Context, slug, thread string, mode int) (func(), error) {
 	if ctx == nil || !session.ValidSlug(slug) || strings.TrimSpace(thread) == "" {
 		return nil, errors.New("invalid team conversation")
 	}
 	digest := sha256.Sum256([]byte(thread))
-	return lockTeamFile(ctx, filepath.Join(store.directory, slug+".conversation-"+hex.EncodeToString(digest[:])+".lock"), unix.LOCK_EX)
+	return lockTeamFile(ctx, filepath.Join(store.directory, slug+".conversation-"+hex.EncodeToString(digest[:])+".lock"), mode)
 }
 
 func lockTeamFile(ctx context.Context, path string, mode int) (func(), error) {

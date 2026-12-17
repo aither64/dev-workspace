@@ -800,7 +800,7 @@ func (f *archiveFixture) retainTeam(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	read, release, err := openSnajpagentArchiveTeamRead(ctx, scope, current)
+	read, release, err := openSnajpagentArchiveTeamRead(ctx, scope, current, false)
 	if err != nil {
 		t.Fatal(err)
 	}
