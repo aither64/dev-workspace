@@ -432,6 +432,10 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
 	}
+	connect := ownerlaunch.ConnectView
+	if services.direct != nil && services.direct.connect != nil {
+		connect = services.direct.connect
+	}
 	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: custody.Spec.Worker.WorkingDirectory, Generation: audience.handle.Generation}
 	read := func(ctx context.Context, got backend.Identity) error {
@@ -457,7 +461,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 		owner:    sessionview.Identity{SessionID: custody.Owner.SessionID, InstanceID: custody.Owner.InstanceID},
 		audience: grant.scope, grant: grant.policyRevision, key: runtime.key, read: read, managed: managed,
 		connect: func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
-			return ownerlaunch.ConnectView(ctx,
+			return connect(ctx,
 				filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir"),
 				filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), custody.Owner, group)
 		},
@@ -521,6 +525,10 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 	}
 	target = conversation.BackendTarget{Identity: id, Operations: operations,
 		Capabilities: conversation.Capabilities{GoalRead: true, GoalWrite: write}, Release: release}
+	if write {
+		// The resolver already holds the conversation lease through Release.
+		target.MutationLock = conversation.NewMutationLock()
+	}
 	if directory.field != nil {
 		target.PresentGoalField = func(ctx context.Context, got backend.Identity, scope backend.GoalDirectoryScope,
 			goal string, field backend.GoalDirectoryField, value *string,
