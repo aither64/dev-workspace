@@ -110,10 +110,12 @@ func (s *Server) preflightSnajpagentNew(ctx context.Context, transition *os.File
 	commitment, err := receipt.managedCommitment()
 	if store.managed == nil || progress.Phase != sessionlaunch.LeadProved || progress.Input != (sessionview.Receipt{}) ||
 		binding.Revision != 2 || binding.State != "creating" || s.config.PackageRoot == "" ||
-		s.requireSnajpagentWriter(ctx, spec.Descriptor.AppStorePath) != nil ||
 		receipt.validate(s.config.WorkspaceName, s.config.Workspace, receipt.Request.Slug) != nil ||
 		!matchesSnajpagentSpec(receipt, spec) || err != nil || spec.Worker.ManagedNewV1 != commitment {
 		return sessionlaunch.ErrHeld
+	}
+	if err := s.requireSnajpagentWriter(ctx, spec.Descriptor.AppStorePath); err != nil {
+		return err
 	}
 	ref := snajpagentRetainedInitialInputRef(progress, receipt)
 	if !issuance.matches(receipt, binding, ref) {

@@ -350,10 +350,20 @@ func (s *Server) requireSnajpagentWriter(ctx context.Context, app string) error 
 	}
 	installed := s.config.SnajpagentNew
 	if installed == nil || installed.PairedWriter == nil || app != installed.PairedWriter.PackageRoot ||
-		installed.PairedWriter.Check == nil || installed.PairedWriter.Check(ctx) != nil {
+		installed.PairedWriter.Check == nil {
 		return sessionlaunch.ErrHeld
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	checkErr := installed.PairedWriter.Check(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if checkErr != nil {
+		return sessionlaunch.ErrHeld
+	}
+	return nil
 }
 
 // The managed archive launcher still resolves the particular writer under

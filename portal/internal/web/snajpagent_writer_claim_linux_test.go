@@ -76,7 +76,7 @@ func (f deliveryClaimFixture) reciprocalStopLock(ctx context.Context, ref agentb
 func TestSnajpagentReciprocalNewClaim(t *testing.T) {
 	for _, mode := range []string{"exact-miss", "changed-receipt", "changed-spec", "changed-package",
 		"changed-owner", "changed-binding", "ready-binding", "already-proved", "missing-commitment", "changed-commitment",
-		"changed-issuance", "canceled", "orphan-stop", "provider-one", "provider-many", "unavailable-directory",
+		"changed-issuance", "canceled", "paired-canceled", "paired-refused", "orphan-stop", "provider-one", "provider-many", "unavailable-directory",
 		"missing-store", "closed-store", "live-collision", "retired-collision", "other-instance", "one-row", "many-rows",
 		"v2-exact-miss", "v2-pending-other-slug", "v2-terminal-claim", "v2-terminal-many", "v2-mixed-file", "v2-wrong-scope"} {
 		t.Run(mode, func(t *testing.T) {
@@ -216,6 +216,22 @@ func TestSnajpagentReciprocalNewClaim(t *testing.T) {
 				ctx, cancel = context.WithCancel(ctx)
 				cancel()
 				want = context.Canceled
+			case "paired-canceled", "paired-refused":
+				spec.Descriptor.AppStorePath = t.TempDir()
+				check := func(context.Context) error { return sessionlaunch.ErrHeld }
+				if mode == "paired-canceled" {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithCancel(ctx)
+					defer cancel()
+					check = func(context.Context) error {
+						cancel()
+						return sessionlaunch.ErrHeld
+					}
+					want = context.Canceled
+				}
+				s.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{
+					PackageRoot: spec.Descriptor.AppStorePath, Check: check,
+				}}
 			case "orphan-stop", "provider-one", "provider-many", "unavailable-directory":
 				dir := (primaryselection.Store{Root: root}).RetainedDirectory(workspace)
 				count := 1
