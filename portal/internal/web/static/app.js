@@ -2458,15 +2458,17 @@
     const providerPanel = page.getElementById("codex-settings-provider");
     const settings = page.getElementById("settings");
     const automation = page.getElementById("settings-automation");
-    const active = () => current() && dialog?.open;
-    const policyActive = () => current() && !page.hidden && settings?.classList.contains("active") && automation && !automation.hidden;
+    let suspended = !current();
+    const available = () => !suspended && current();
+    const active = () => available() && dialog?.open;
+    const policyActive = () => available() && settings?.classList.contains("active") && automation && !automation.hidden;
     const options = init => {
       const headers = new Headers(init?.headers);
       headers.set("X-Workspace-Conversation-Scope", scope);
       return {...init, headers, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store"};
     };
     let policy = null, worker = null, providerSetup = null, catalogRead = 0, openGeneration = 0;
-    let policyVisible = false, summaryRead = null;
+    let policyVisible = false, summaryRead = null, readSummary = null;
     const updatePolicy = () => {
       if (policyActive()) void policy?.refresh();
     };
@@ -2594,17 +2596,19 @@
         return fetchRequest(path, options(init));
       }});
       const renderSummary = value => {
-        if (!summary || !current() || !value?.providerId || !value.model || !value.reasoningEffort ||
+        if (!summary || !available() || !value?.providerId || !value.model || !value.reasoningEffort ||
             !Array.isArray(value.choices)) return;
         const label = value.choices.find(choice => choice.id === value.providerId)?.label || value.providerId;
         summary.textContent = [label, value.model, value.reasoningEffort].join(" · ");
       };
-      if (summary) {
+      readSummary = () => {
+        if (!summary || !available() || summaryRead || dialog.open) return;
         const read = summaryRead = new AbortController();
         void providerClient.workerProvider({signal: read.signal}).then(value => {
           if (summaryRead === read && !read.signal.aborted) renderSummary(value);
         }).catch(() => {}).finally(() => { if (summaryRead === read) summaryRead = null; });
-      }
+      };
+      readSummary();
       let storage;
       try {storage = browser.sessionStorage;} catch (_) {}
       providerSetup = import("/static/codex-providers.js?v=14").then(({createExplicitWorkerProviderSettings}) => {
@@ -2647,9 +2651,9 @@
       ++catalogRead;
       worker?.close();
     };
-    if (trigger && dialog) trigger.disabled = false;
+    if (trigger && dialog) trigger.disabled = !available();
     trigger?.addEventListener("click", async () => {
-      if (!current() || !dialog || dialog.open) return;
+      if (!available() || !dialog || dialog.open) return;
       summaryRead?.abort();
       summaryRead = null;
       const opening = ++openGeneration;
@@ -2659,15 +2663,22 @@
     });
     page.getElementById("codex-settings-close")?.addEventListener("click", () => dialog.close());
     dialog?.addEventListener("close", closeProvider);
-    return {suspend() {
+    return {suspend(retired = false) {
+      suspended = true;
       summaryRead?.abort();
       summaryRead = null;
       if (dialog?.open) dialog.close();
       closeProvider();
       policyVisible = false;
       policy?.suspend();
-      if (!current() && trigger) trigger.disabled = true;
-      if (!current() && summary) summary.textContent = "Settings unavailable";
+      if (trigger) trigger.disabled = true;
+      if (retired && summary) summary.textContent = "Settings unavailable";
+    }, resume() {
+      if (!suspended || !current()) return;
+      suspended = false;
+      if (trigger && dialog) trigger.disabled = false;
+      readSummary?.();
+      selectPolicy();
     }, refresh: updatePolicy};
   }
 
@@ -3479,7 +3490,7 @@
       stop?.clear();
       queueView?.clear(true);
       goalView?.invalidate?.();
-      protectedSettings?.suspend();
+      protectedSettings?.suspend(true);
       clearResources?.();
       clearTeam?.();
       clearNavigation?.();
@@ -3973,9 +3984,17 @@
     browser.addEventListener("popstate", selectSection);
     selectSection();
     if (!tabs.length) observeLead();
-    const suspend = () => { clear(); composer?.pause(); stop?.clear(); protectedSettings?.suspend(); clearResources?.(); clearMonitors?.(); };
+    const suspend = () => { clear(); composer?.pause(); stop?.clear(); protectedSettings?.suspend(!boundScope()); clearResources?.(); clearMonitors?.(); };
+    const resumeSettings = () => {
+      if (!boundScope()) protectedSettings?.suspend(true);
+      else protectedSettings?.resume();
+    };
     browser.addEventListener("pagehide", suspend);
-    page.addEventListener("visibilitychange", () => { if (page.hidden) suspend(); });
+    browser.addEventListener("pageshow", resumeSettings);
+    page.addEventListener("visibilitychange", () => {
+      if (page.hidden) suspend();
+      else resumeSettings();
+    });
     return {sendFrontier: () => {
       if (retired || !currentScope()) displayedFrontier = "";
       return displayedFrontier;

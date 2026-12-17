@@ -1063,7 +1063,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
       page.setDefaultTimeout(5000);
       const scope = "a".repeat(64), goalID = "0".repeat(31) + "1", secondID = "0".repeat(31) + "2";
       const operations = [], policyChanges = [], goals = [], reads = [];
-      let modelReads = 0, policyReads = 0;
+      let providerReads = 0, modelReads = 0, policyReads = 0, retireGoals = false;
       let idle = false, auto = false, selection = {revision: "settings-revision", providerId: "pool", inherited: false,
         defaultProviderId: "", model: "primary-model", reasoningEffort: "high", choices: [{id: "pool", label: "Gateway"}]};
       let rows = [goalID, secondID].map(id => ({id, status: "active", revision: "1", locked: false, turns: "0", parent: null, replacedBy: null}));
@@ -1073,7 +1073,10 @@ test("protected Settings and goal placement matches the session workflow", {skip
         const operation = url.pathname.split("/parity-fixture/")[1];
         switch (operation) {
           case "worker-provider":
-            if (method === "GET") return route.fulfill({json: selection});
+            if (method === "GET") {
+              providerReads++;
+              return route.fulfill({json: selection});
+            }
             operations.push(request.postDataJSON());
             selection = {...selection, revision: "new-revision", model: "other-model", reasoningEffort: "xhigh"};
             return route.fulfill({json: {operationId: operations.at(-1).operationId, state: "completed", requested: operations.at(-1), applied: selection}});
@@ -1092,6 +1095,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
             return route.fulfill({json: {enabled: auto, idle, pending: false}});
           case "goal":
             assert.equal(url.searchParams.get("view"), "directory");
+            if (retireGoals) return route.fulfill({status: 404, json: {code: "conversation_scope_retired"}});
             if (method === "POST") {
               goals.push(request.postDataJSON());
               rows = rows.map(row => row.id === secondID ? {...row, status: "paused"} : row);
@@ -1104,8 +1108,24 @@ test("protected Settings and goal placement matches the session workflow", {skip
         }
       });
       await page.goto(`${baseURL}/parity-fixture/?mode=editable`);
+      const pencil = page.locator("#codex-settings-open");
+      const summary = page.locator("#codex-settings-summary");
+      const hide = () => page.evaluate(() => {
+        Object.defineProperty(document, "hidden", {configurable: true, value: true});
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      const show = () => page.evaluate(() => {
+        delete document.hidden;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
       await expect(page.locator("#message-form .composer-controls #codex-settings-open")).toBeEnabled();
-      await expect(page.locator("#codex-settings-summary")).toHaveText("Gateway · primary-model · high");
+      await expect(summary).toHaveText("Gateway · primary-model · high");
+      await hide();
+      await expect(pencil).toBeDisabled();
+      await show();
+      await expect(pencil).toBeEnabled();
+      await expect(summary).toHaveText("Gateway · primary-model · high");
+      await expect.poll(() => providerReads).toBe(2);
       assert.equal(modelReads, 0);
       assert.equal(policyReads, 0);
       await page.locator("#codex-settings-open").click();
@@ -1143,8 +1163,25 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await expect(goalDialog.getByRole("button", {name: "Resume", exact: true})).toBeVisible();
       assert.deepEqual(goals, [{action: "pause", id: secondID, scope: "goal-revision"}]);
       assert(reads.every(query => !query.has("field")));
+      await page.locator("#goal-close").click();
+      retireGoals = true;
+      await page.locator("#message-form #goal-strip").click();
+      await expect(pencil).toBeDisabled();
+      await expect(summary).toHaveText("Settings unavailable");
+      const readCount = providerReads;
+      await hide();
+      await show();
+      await expect(pencil).toBeDisabled();
+      await expect(summary).toHaveText("Settings unavailable");
+      assert.equal(providerReads, readCount);
       await page.goto(`${baseURL}/parity-fixture/?mode=readonly`);
-      await page.locator("#codex-settings-open").click();
+      await expect(summary).toHaveText("fixed-model · high");
+      await hide();
+      await expect(pencil).toBeDisabled();
+      await show();
+      await expect(pencil).toBeEnabled();
+      await expect(summary).toHaveText("fixed-model · high");
+      await pencil.click();
       await expect(settings.getByLabel("Model")).toBeDisabled();
       await expect(settings.getByLabel("Model")).toHaveValue("fixed-model");
       await expect(settings.getByLabel("Reasoning")).toHaveValue("high");
