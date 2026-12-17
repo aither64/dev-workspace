@@ -525,6 +525,100 @@ test("optional goal failure leaves required transcript semantics intact", async 
 });
 
 const baseURL = process.argv[2]?.startsWith("https://") ? process.argv[2] : null;
+
+test("the Codex composer retires a confirmed Stop when the conversation continues", {skip: !baseURL}, async () => {
+  const {chromium, expect} = require("@playwright/test");
+  const browser = await chromium.launch({headless: true, channel: "chromium"});
+  try {
+    const page = await browser.newPage({ignoreHTTPSErrors: true});
+    await page.addInitScript(() => {
+      window.EventSource = class {
+        constructor() { window.stopFixtureEvents = this; queueMicrotask(() => this.onopen?.()); }
+        addEventListener() {}
+        close() {}
+      };
+    });
+    let threadId = "thread-1", turn = "turn-1", status = "active", state = "First turn", finishStop;
+    await page.route("**/codex/conversations/**", async route => {
+      const operation = new URL(route.request().url()).pathname.split("/").at(-1);
+      const json = (data, status = 200) => route.fulfill({status, json: data});
+      if (operation === "thread" || operation === "page") {
+        return json({threadId, latestTurnId: turn, status, collaborationMode: "default",
+          model: "fixture-model", reasoningEffort: "low", hasOlder: false,
+          entries: [{turnId: turn, itemId: turn, kind: "agentMessage", text: state, turnStatus: status === "active" ? "inProgress" : "interrupted"}]});
+      }
+      if (operation === "interrupt") {
+        const reply = await new Promise(resolve => { finishStop = resolve; });
+        return json(reply.body, reply.status);
+      }
+      if (operation === "goal") return json({threadId, goal: null});
+      if (operation === "pending" || operation === "queue") return json([]);
+      return route.continue();
+    });
+    const stop = page.locator("#interrupt"), notice = page.locator("#message-stop-status");
+    const update = async (id, nativeStatus, text, thread = threadId) => {
+      threadId = thread; turn = id; status = nativeStatus; state = text;
+      await page.evaluate(() => window.stopFixtureEvents.onmessage());
+      await expect(page.locator("#transcript-entries")).toContainText(state);
+    };
+    const begin = async () => {
+      finishStop = null;
+      await stop.click();
+      await expect(notice).toHaveText("Stopping…");
+      await expect.poll(() => Boolean(finishStop)).toBe(true);
+    };
+    const confirmed = {goalPaused: true, interrupted: true, idle: false};
+    const openOriginalThread = async () => {
+      threadId = "thread-1"; turn = "turn-1"; status = "active"; state = "First turn";
+      await page.goto(`${baseURL}/goal-fixture/?capable=true`);
+      await expect(page.locator("#transcript-entries")).toContainText(state);
+    };
+    await openOriginalThread();
+
+    await begin();
+    await update("turn-1", "active", "Same turn while stopping");
+    finishStop({body: confirmed});
+    await expect(notice).toHaveText("Stop confirmed.");
+    await update("turn-1", "idle", "Stopped turn");
+    await expect(notice).toHaveText("Stop confirmed.");
+    await update("turn-2", "active", "Continued turn");
+    await expect(notice).toBeHidden();
+
+    await begin();
+    await update("turn-3", "active", "New turn before the Stop reply");
+    await expect(notice).toHaveText("Stopping…");
+    finishStop({body: confirmed});
+    await expect(notice).toBeHidden();
+
+    await begin();
+    await update("turn-4", "active", "New turn after an incomplete Stop");
+    finishStop({body: {stop: {goalPaused: true, interrupted: false, idle: false, interruptError: "unknown"}}, status: 503});
+    await expect(notice).toContainText("The current turn may still be running.");
+    await update("turn-5", "active", "Work after the refusal");
+    await expect(notice).toBeVisible();
+    await update("turn-1", "active", "Replacement after the refusal", "thread-2");
+    await expect(notice).toContainText("The current turn may still be running.");
+
+    await openOriginalThread();
+    await begin();
+    finishStop({body: confirmed});
+    await expect(notice).toHaveText("Stop confirmed.");
+    await update("turn-1", "active", "Replacement after the confirmation", "thread-2");
+    await expect(notice).toBeHidden();
+
+    await openOriginalThread();
+    await begin();
+    await update("turn-1", "active", "Replacement before the reply", "thread-2");
+    await expect(notice).toBeHidden();
+    await expect(stop).toHaveText("Stop");
+    const oldReply = page.waitForResponse(response => response.url().endsWith("/interrupt"));
+    finishStop({body: confirmed});
+    await (await oldReply).finished();
+    await update("turn-2", "active", "More work in the replacement");
+    await expect(notice).toBeHidden();
+  } finally { await browser.close(); }
+});
+
 async function withGoalDirectoryFixture(run) {
   const {chromium, expect} = require("@playwright/test");
   const browser = await chromium.launch({headless: true, channel: "chromium"});

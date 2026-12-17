@@ -154,9 +154,11 @@
     return {state, reason, ready: interactive === true && !reason,
       executionHeld: typeof recovery.executionHeld === "boolean" ? recovery.executionHeld : state !== "active"};
   };
+  const stopOutcomeConfirmed = result => result?.goalPaused === true &&
+    !result.pauseError && !result.interruptError && !result.reconcileError && (result.interrupted || result.idle);
   const stopOutcomeMessage = (result, error = null) => {
     if (!result || typeof result.goalPaused !== "boolean") return error?.message || "";
-    if (result.goalPaused && !result.pauseError && !result.interruptError && !result.reconcileError && (result.interrupted || result.idle)) return "Stop confirmed.";
+    if (stopOutcomeConfirmed(result)) return "Stop confirmed.";
     if (result.goalPaused && !result.pauseError && !result.interrupted && !result.idle) return "Goal paused. The current turn may still be running.";
     if (!result.goalPaused || result.pauseError) return "Stop is incomplete. Goal continuation may still be active.";
     return "Stop could not be fully confirmed. Check the current goal and turn.";
@@ -7922,6 +7924,14 @@
   const composerView = document.getElementById("message-form") ? createComposerView(
     document.getElementById("plan-actions"), document.getElementById("message-form"), pending,
   ) : null;
+  const stopFeedback = document.getElementById("message-stop-status");
+  let stopNotice = null;
+  const showStopFeedback = (message, failed = false) => {
+    if (!stopFeedback) return;
+    stopFeedback.textContent = message;
+    stopFeedback.className = failed ? "notice warning" : "notice";
+    stopFeedback.hidden = !message;
+  };
   let sync = null;
   let transcriptInitialized = false;
   const pagingHelpersAvailable = hasTranscriptPagingHelpers(conversationAssets);
@@ -9011,6 +9021,11 @@
     if (piBackend && !composerReady && kind !== "newest") return;
     const threadChanged = Boolean(currentThreadId && currentThreadId !== payload.threadId);
     if (threadChanged) {
+      if (stopNotice && stopNotice.threadId !== payload.threadId) {
+        stopNotice = null;
+        composerView?.setInterruptPending(false);
+        showStopFeedback("");
+      }
       resetImageViewer();
       invalidateGoalPage({reloadRequired: true});
       piWorkflows?.invalidate();
@@ -9066,6 +9081,15 @@
     view.scrollTop = transcript.scrollTop;
     view.initialized = true;
     if (kind === "newest") {
+      // The interrupted turn can still appear active until its state catches up.
+      // A newer turn supersedes the confirmation, even before the Stop reply.
+      if (stopNotice?.threadId === payload.threadId && payload.latestTurnId && payload.latestTurnId !== stopNotice.turnId) {
+        stopNotice.continued = true;
+        if (stopNotice.confirmed) {
+          stopNotice = null;
+          showStopFeedback("");
+        }
+      }
       latestThreadPayload = payload;
       transcriptDisplayBinding = activityDisplayBinding();
       pagingUnavailable = !pagingHelpersAvailable || Boolean(payload.legacy);
@@ -10517,19 +10541,24 @@
     listen(queueButton, "click", () => submitMessage(true));
     listen(interruptButton, "click", async () => {
       if (!dispatchCurrent() || interruptButton.disabled || piBackend && (!interactive || executionHeld)) return;
-      const feedback = document.getElementById("message-stop-status");
-      const show = (message, failed = false) => {
-        if (feedback && dispatchCurrent()) { feedback.textContent = message; feedback.className = failed ? "notice warning" : "notice"; feedback.hidden = !message; }
-      };
+      const notice = stopNotice = {threadId: currentThreadId, turnId: latestThreadPayload?.latestTurnId, continued: false, confirmed: false};
       composerView?.setInterruptPending(true);
-      show("Stopping…");
+      showStopFeedback("Stopping…");
       try {
         const result = await client.interrupt();
-        if (dispatchCurrent()) show(stopOutcomeMessage(result));
-      } catch (error) { if (dispatchCurrent()) show(stopOutcomeMessage(error.stop, error), true); }
-      finally {
-        composerView?.setInterruptPending(false);
-        if (dispatchCurrent()) { updateMessageActions(); scheduleRefresh(0); }
+        if (stopNotice !== notice || !dispatchCurrent()) return;
+        const confirmed = stopOutcomeConfirmed(result);
+        const obsolete = confirmed && notice.continued;
+        notice.confirmed = confirmed && !obsolete;
+        showStopFeedback(obsolete ? "" : stopOutcomeMessage(result));
+      } catch (error) {
+        if (stopNotice === notice && dispatchCurrent()) showStopFeedback(stopOutcomeMessage(error.stop, error), true);
+      } finally {
+        if (stopNotice === notice) {
+          if (!notice.confirmed) stopNotice = null;
+          composerView?.setInterruptPending(false);
+          if (dispatchCurrent()) { updateMessageActions(); scheduleRefresh(0); }
+        }
       }
     });
     composerReady = true;
