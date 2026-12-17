@@ -380,6 +380,7 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 		return s.checkSnajpagentHistoryAuthority(ctx, op.transition, false)
 	}
 	slugLock, err := session.LockExistingRuntimeSharedContext(wait, s.config.AuthorityDir, slug)
+	stopWaiting()
 	if err != nil {
 		return target, err
 	}
@@ -391,11 +392,14 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 		return target, err
 	}
 	ref := grant.audience.handle.Conversation
-	unlockDestination, err = op.lead.lockDeliveryDestination(wait, s, ref)
+	// Custody verification uses the operation context. Start the destination
+	// lock wait only when the verified lead is ready to acquire it.
+	destinationWait, stopDestination := context.WithTimeout(ctx, 200*time.Millisecond)
+	unlockDestination, err = op.lead.lockDeliveryDestination(destinationWait, s, ref)
+	stopDestination()
 	if err != nil {
 		return target, err
 	}
-	stopWaiting()
 	if err := op.recheck(ctx); err != nil {
 		return target, err
 	}
