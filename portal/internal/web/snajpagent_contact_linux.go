@@ -11,6 +11,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/communication"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
@@ -271,9 +272,27 @@ func fenceSnajpagentLeadContacts(ctx context.Context, runtime snajpagentHistoryH
 	if err != nil || !capable {
 		return false, err
 	}
-	ref, err := lead.Binding.Resolve("lead")
-	if err != nil || ref.NativeID != lead.Owner.SessionID {
+	return exchangeSnajpagentContactFence(ctx, runtime, fresh, observation, lead)
+}
+
+func exchangeSnajpagentContactFence(ctx context.Context, runtime snajpagentHistoryHost, fresh hostcontroller.HostObservation,
+	observation supervisor.Observation, lead sessionlaunch.LeadCustody,
+) (bool, error) {
+	// The custody reader admits the complete retained binding. Join its
+	// ready lead to the original receipt and this exact current owner.
+	binding, descriptor := lead.Binding, lead.Spec.Descriptor
+	row := session.BackendConversation{Address: "lead", State: "ready",
+		Incarnation: lead.Spec.LeadIncarnation, NativeID: lead.Owner.SessionID}
+	if binding.Schema != 1 || binding.BackendContract != 1 || binding.Backend != snajpagentNewBackend ||
+		binding.State != "ready" || binding.Revision < 3 || binding.CreationReceiptID != lead.Spec.ReceiptID ||
+		binding.Workspace != descriptor.Workspace || binding.Slug != descriptor.Slug ||
+		binding.SessionIncarnation != descriptor.Incarnation ||
+		len(binding.Conversations) == 0 || binding.Conversations[0] != row {
 		return false, teamruntime.ErrSnajpagentTeamHeld
+	}
+	ref := agentbackend.ConversationRef{
+		Session: agentbackend.SessionRef{Workspace: descriptor.Workspace, Slug: descriptor.Slug, Incarnation: descriptor.Incarnation},
+		Backend: snajpagentNewBackend, Member: row.Address, Incarnation: row.Incarnation, NativeID: row.NativeID,
 	}
 	exchange, ok := runtime.(interface {
 		ExchangeContact(context.Context, hostcontroller.HostObservation, supervisor.Observation, uint32, supervisor.ContactRequest, ...int) (supervisor.ContactReply, error)
