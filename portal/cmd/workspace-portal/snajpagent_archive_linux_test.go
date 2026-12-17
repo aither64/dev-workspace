@@ -3,11 +3,74 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestSnajpagentArchiveTeamCatalogQualification(t *testing.T) {
+	catalogDenied := errors.New("catalog unavailable")
+	authorityChanged := errors.New("Team paths changed")
+	exclusionLost := errors.New("Archive exclusion lost")
+	var loads, admissions, currentChecks int
+	var catalogErr, authorityErr, admissionErr error
+	command := func() func(context.Context) error {
+		return newSnajpagentArchiveTeamCheck(func(ctx context.Context) error {
+			admissions++
+			return errors.Join(admissionErr, ctx.Err())
+		}, func(ctx context.Context) error {
+			currentChecks++
+			return errors.Join(authorityErr, ctx.Err())
+		}, func() error {
+			loads++
+			return catalogErr
+		})
+	}
+	ctx := t.Context()
+	check := command()
+	if loads != 0 {
+		t.Fatal("catalog loaded before Team use")
+	}
+	for range 3 {
+		if err := check(ctx); err != nil {
+			t.Fatalf("valid Team check: %v", err)
+		}
+	}
+	authorityErr = authorityChanged
+	if err := check(ctx); !errors.Is(err, authorityChanged) {
+		t.Fatalf("changed Team authority: %v", err)
+	}
+	authorityErr, admissionErr = nil, exclusionLost
+	if err := check(ctx); !errors.Is(err, exclusionLost) {
+		t.Fatalf("lost Archive exclusion: %v", err)
+	}
+	admissionErr = nil
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := check(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled Team check: %v", err)
+	}
+
+	// A new command has to qualify even if the previous Archive had
+	// already proved the catalog and left a drained receipt.
+	catalogErr = catalogDenied
+	reentry := command()
+	if err := reentry(ctx); !errors.Is(err, catalogDenied) {
+		t.Fatalf("fresh command bypassed missing catalog: %v", err)
+	}
+	catalogErr = nil
+	if err := reentry(ctx); !errors.Is(err, catalogDenied) {
+		t.Errorf("failed qualification was not retained: %v", err)
+	}
+	if err := command()(ctx); err != nil {
+		t.Fatalf("further fresh command could not qualify: %v", err)
+	}
+	if loads != 3 || admissions != 9 || currentChecks != 9 {
+		t.Errorf("catalog loads=%d, Archive checks=%d, current checks=%d, want 3, 9, 9", loads, admissions, currentChecks)
+	}
+}
 
 func TestParseSnajpagentArchiveRequiresExactBorrowedScope(t *testing.T) {
 	root := t.TempDir()

@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -305,8 +306,17 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	paths, pathErr := readSnajpagentTeamPaths(authority.HostHelper)
 	if pathErr == nil && paths.Registry == options.registry && paths.UserStateRoot == options.stateRoot &&
 		paths.HostProfile == options.hostProfile && paths.AuthorityDir == options.authorityDir {
-		services.CheckTeam = func(ctx context.Context) error {
-			return errors.Join(check(ctx), paths.check(ctx, options.packageRoot, authority, ""))
+		if options.kind == "archive" {
+			services.CheckTeam = newSnajpagentArchiveTeamCheck(check, func(ctx context.Context) error {
+				return paths.checkCurrent(ctx, options.packageRoot, authority, "")
+			}, func() error {
+				_, err := loadSnajpagentTeamCatalog(options.packageRoot)
+				return err
+			})
+		} else {
+			services.CheckTeam = func(ctx context.Context) error {
+				return errors.Join(check(ctx), paths.check(ctx, options.packageRoot, authority, ""))
+			}
 		}
 		services.CheckNativeTeamFallback = func(ctx context.Context) error {
 			if services.CheckTeam(ctx) != nil {
@@ -334,6 +344,18 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	return &snajpagentArchiveCommandScope{ctx: ctx, cancel: cancel, options: options,
 		transition: transition, creation: creation, runtime: runtime, config: config,
 		gateway: authority.GatewayProvider, check: check, readArchivedNative: readArchivedNative, shutdownPair: pair, shutdownErr: pairErr}, nil
+}
+
+// Archive holds a single selected store root for the life of the command.
+// Each use still checks current authority before using its catalog qualification.
+func newSnajpagentArchiveTeamCheck(check, checkCurrent func(context.Context) error, qualify func() error) func(context.Context) error {
+	qualifyOnce := sync.OnceValue(qualify)
+	return func(ctx context.Context) error {
+		if err := errors.Join(check(ctx), checkCurrent(ctx)); err != nil {
+			return err
+		}
+		return errors.Join(qualifyOnce(), ctx.Err())
+	}
 }
 
 func (s *snajpagentArchiveCommandScope) close() {
