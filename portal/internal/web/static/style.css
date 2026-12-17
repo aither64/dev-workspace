@@ -272,7 +272,9 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .chat-heading { display: flex; align-items: center; gap: .5rem; }
 .chat-heading .transcript-filters { margin-left: .5rem; margin-right: 0; }
 .transcript { flex: 1; overflow-y: auto; min-height: 0; padding: 1.2rem .3rem; overscroll-behavior: contain; overflow-anchor: none; display: flex; flex-direction: column; }
-#transcript-entries { flex: 1 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: .7rem; }
+/* A long transcript can exceed the browser's implicit grid track limit. */
+#transcript-entries { flex: 1 0 auto; display: flex; flex-direction: column; gap: .7rem; }
+#transcript-entries > * { flex: none; }
 #automatic-turn-retry { flex: 0 0 auto; --codex-border: var(--line); --codex-accent: var(--accent-2); --codex-surface: var(--panel-2); --codex-muted: var(--muted); }
 #automatic-turn-retry .codex-retry-activity-notice { margin: 0; }
 #automatic-turn-retry .codex-retry-activity-dismiss { color: var(--muted); }
