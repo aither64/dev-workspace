@@ -135,7 +135,9 @@ class DevSessionTest < Minitest::Test
   end
 
   def test_portal_direct_creation_preserves_provider_through_initialization_and_retry
-    [nil, 'openai', 'pool'].each do |provider|
+    [nil, 'openai', 'pool', :inherited_daybreak].each do |choice|
+      inherited_daybreak = choice == :inherited_daybreak
+      provider = inherited_daybreak ? nil : choice
       with_workspace do |workspace|
         slug = '2026-09-22-portal-provider'
         preset = recovery_direct_team_preset
@@ -175,7 +177,7 @@ class DevSessionTest < Minitest::Test
                         'team' => preset.fetch('id'), 'catalogDigest' => preset.fetch('catalogDigest'),
                         'browserNotificationsEnabled' => false}
         }
-        daybreak = provider == 'pool'
+        daybreak = provider == 'pool' || inherited_daybreak
         current['request']['daybreak'] = true if daybreak
         current['request']['provider'] = provider if provider
         path = File.join(directory, "#{slug}.json")
@@ -185,8 +187,65 @@ class DevSessionTest < Minitest::Test
                    goal_text: 'Work', daybreak:, json: true, exclusive: true, team_preset: preset_path,
                    model: preset.fetch('leadModel'), effort: preset.fetch('leadEffort'), provider:,
                    creation_receipt_id: id, creation_evidence: File.join(directory, "#{slug}.#{id}.complete.json")}
+        if inherited_daybreak
+          state_root = File.join(workspace, '.xdg-state', 'dev-workspaces')
+          preparation_dir = File.join(state_root, 'portal', "#{File.basename(workspace)}-#{Digest::SHA256.hexdigest(workspace)[0, 16]}")
+          pending = File.join(preparation_dir, 'session-preparations')
+          creations = File.join(preparation_dir, 'creations')
+          FileUtils.mkdir_p([pending, creations], mode: 0o700)
+          FileUtils.cp(path, creations, preserve: true)
+          preparation_id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+          preparation = {
+            'schema' => 1, 'inputVersion' => 1, 'workspace' => workspace, 'requestId' => preparation_id,
+            'receiptId' => id, 'inputDigest' => 'a' * 64, 'state' => 'handed_off', 'slug' => slug,
+            'epoch' => current.fetch('deletionHistorySha256'), 'handoff' => current.fetch('request'),
+            'snapshot' => {'input' => {'daybreak' => true, 'daybreakPreset' => 'model-lead'}, 'preset' => preset}
+          }
+          File.write(File.join(pending, "#{preparation_id}.json"), JSON.generate(preparation), perm: 0o600)
+          runner.instance_variable_set(:@workspace_state_root, state_root)
+          runner.instance_variable_get(:@env).merge!('DEV_WORKSPACES_STATE' => state_root, 'DEV_WORKSPACE_NAME' => 'demo')
+          lock_path = File.join(state_root, 'providers', 'demo', 'creation-admission.lock')
+          status = {'active' => 'pool', 'providers' => [{'id' => 'openai', 'kind' => 'subscription'}]}
+          capture = runner.instance_variable_get(:@command_runner)
+          original_capture = capture.method(:capture)
+          capture.define_singleton_method(:capture) do |argv, **keywords|
+            next original_capture.call(argv, **keywords) unless argv.drop(1) == %w[provider status demo]
+
+            File.open(lock_path, File::RDWR) do |file|
+              raise 'creation admission was released before the provider check' if file.flock(File::LOCK_EX | File::LOCK_NB)
+            end
+            [JSON.generate(status), '', nil]
+          end
+          journal_path = runner.send(:creation_journal_file, slug)
+          error = assert_raises(DevSession::Error) { runner.start(slug, **options) }
+          assert_includes(error.message, 'inherited Daybreak preparation does not match')
+          options[:required_provider] = 'openai'
+          error = assert_raises(DevSession::Error) { runner.start(slug, **options) }
+          assert_includes(error.message, 'workspace default must be Codex subscription')
+          refute(File.exist?(journal_path))
+          assert_empty(scenario.events)
+
+          status['active'] = 'openai'
+          status['operation'] = {'phase' => 'applying'}
+          error = assert_raises(DevSession::Error) { runner.start(slug, **options) }
+          assert_includes(error.message, 'provider transition is reserved')
+          refute(File.exist?(journal_path))
+          status.delete('operation')
+          scenario.lose_root_response = true
+          error = assert_raises(DevSession::Error) { runner.start(slug, **options) }
+          assert_includes(error.message, 'successful root helper JSON was lost')
+          journal = File.binread(journal_path)
+          status['active'] = 'pool'
+          error = assert_raises(DevSession::Error) { runner.start(slug, **options) }
+          assert_includes(error.message, 'workspace default must be Codex subscription')
+          assert_equal(journal, File.binread(journal_path))
+          assert_equal(0, scenario.turn_starts)
+          status['active'] = 'openai'
+          selections.clear
+        end
         scenario.queue_send(:success)
         runner.start(slug, **options)
+        status['active'] = 'pool' if inherited_daybreak
         runner.start(slug, **options)
         assert_equal(1, scenario.events.count(:root_created))
         assert_equal(1, scenario.turn_starts)
@@ -199,7 +258,7 @@ class DevSessionTest < Minitest::Test
         assert_raises(DevSession::Error) { runner.start(slug, **options.merge(daybreak: !daybreak)) }
         provider ? assert_equal(provider, journal['provider']) : assert_nil(journal['provider'])
         assert_equal([provider], selections)
-        [nil, 'openai', 'pool'].reject { |value| value == provider }.each do |changed|
+        [nil, 'openai', 'pool'].reject { |value| value == provider || inherited_daybreak }.each do |changed|
           error = assert_raises(DevSession::Error) { runner.start(slug, **options.merge(provider: changed)) }
           assert_includes(error.message, 'provider does not match the accepted request')
         end

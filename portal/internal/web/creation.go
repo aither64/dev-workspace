@@ -1437,6 +1437,10 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 		return s.bindCreationUploads(ctx, *receipt)
 	}
 	request := receipt.Request
+	requiredProvider, err := s.inheritedDaybreakStartingProvider(ctx, *receipt)
+	if err != nil {
+		return err
+	}
 	var unlockSnapshot func()
 	defer func() {
 		if unlockSnapshot != nil {
@@ -1562,7 +1566,7 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 		if request.Kind != "fork" && (receipt.Goal == "" || len(receipt.Goal) > session.MaxMessageBytes) {
 			return errors.New("initial request is too large or empty")
 		}
-		if err := s.validateCreationModels(ctx, *receipt, codex.ThreadSettings{Model: receipt.Model, ReasoningEffort: receipt.Effort}, true); err != nil {
+		if err := s.validateCreationModels(ctx, *receipt, requiredProvider, codex.ThreadSettings{Model: receipt.Model, ReasoningEffort: receipt.Effort}, true); err != nil {
 			return err
 		}
 		if err := s.confirmCreationWorkUploads(ctx, *receipt); err != nil {
@@ -1583,7 +1587,7 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 		allowCapturedDefault := request.Kind == "new" &&
 			request.Model == "" && request.Effort == "" &&
 			receipt.Model == "" && receipt.Effort == ""
-		if err := s.validateCreationModels(ctx, *receipt, codex.ThreadSettings{Model: receipt.Model, ReasoningEffort: receipt.Effort}, allowCapturedDefault); err != nil {
+		if err := s.validateCreationModels(ctx, *receipt, requiredProvider, codex.ThreadSettings{Model: receipt.Model, ReasoningEffort: receipt.Effort}, allowCapturedDefault); err != nil {
 			return err
 		}
 	}
@@ -1636,6 +1640,9 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 	}
 	if request.Provider != "" {
 		args = append(args, "--provider", request.Provider)
+	}
+	if requiredProvider != "" {
+		args = append(args, "--require-inherited-provider", requiredProvider)
 	}
 	args = append(args, "--creation-receipt-id", receipt.ReceiptID, "--creation-evidence", s.creationEvidencePath(*receipt))
 	if request.Source != "" {
@@ -1857,9 +1864,13 @@ func (s *Server) readCreationBinding(receipt creationReceipt) (bool, error) {
 	return true, nil
 }
 
-func (s *Server) validateCreationModels(ctx context.Context, receipt creationReceipt, settings codex.ThreadSettings, allowDefault bool) error {
+func (s *Server) validateCreationModels(ctx context.Context, receipt creationReceipt, requiredProvider string, settings codex.ThreadSettings, allowDefault bool) error {
 	if receipt.Request.Daybreak {
-		return s.validateDaybreakCreation(ctx, receipt.Request.Provider, settings, receipt.DirectTeam)
+		provider := receipt.Request.Provider
+		if requiredProvider != "" {
+			provider = requiredProvider
+		}
+		return s.validateDaybreakCreation(ctx, provider, settings, receipt.DirectTeam)
 	}
 	if receipt.Request.SourceFork != nil {
 		return s.validateAcceptedForkModelSettings(ctx, receipt, settings, allowDefault)

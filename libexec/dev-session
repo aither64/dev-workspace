@@ -1314,6 +1314,7 @@ module DevSession
       model: nil,
       effort: nil,
       provider: nil,
+      required_provider: nil,
       allow_empty_thread: false,
       lifecycle_operation: nil,
       lifecycle_operation_id: nil,
@@ -1327,6 +1328,9 @@ module DevSession
       expected_source_thread: nil,
       expected_source_identity: nil
     )
+      if required_provider && (required_provider != 'openai' || provider || !daybreak || !creation_receipt_id || !creation_evidence)
+        raise Error, 'invalid inherited Daybreak provider requirement'
+      end
       if daybreak && (!run_codex || (!goal_file && !goal_text) || lifecycle_operation || expected_source)
         raise Error, '--daybreak requires a new Codex session with an initial request'
       end
@@ -1404,7 +1408,7 @@ module DevSession
 		if journal_exists && recover_managed_creation!(slug, goal_file)
 		  raise Error, 'unfinished virtual team creation cannot be resumed after the direct-team cutover'
 		end
-		frozen_direct_creation = journal_exists && recover_direct_creation!(slug, goal_file)
+		frozen_direct_creation = recover_direct_creation!(slug, goal_file) if journal_exists
 		if (team || direct_team) && !fresh_destination && !journal_exists
 		  raise Error, 'agent team selection is only valid for a fresh session destination'
 		end
@@ -1444,7 +1448,10 @@ module DevSession
         revive_runtime_journal = nil
 
         selected_session = with_slug_lock(slug, diagnose_contention: goal_file.nil?) do
-          guard_portal_preparation_reservation!(slug, receipt)
+          guard_portal_preparation_reservation!(slug, receipt, required_provider:)
+          if required_provider && frozen_direct_creation&.fetch('state') != 'ready'
+            require_inherited_creation_provider!(slug, required_provider)
+          end
           require_service_root_creation_allowed!(slug) if run_codex
           select_sensitivity!(slug, requested: sensitive)
           preparation_started = creation_progress_begin('prepare')
@@ -5862,8 +5869,12 @@ module DevSession
 
     # Called only under creation-then-slug locks. Compact mappings never reserve
     # a name and live in a separate directory, so this scan stays bounded.
-    def guard_portal_preparation_reservation!(slug, receipt)
+    def guard_portal_preparation_reservation!(slug, receipt, required_provider: nil)
+      if required_provider && !@workspace_state_root
+        raise Error, 'inherited Daybreak preparation is unavailable'
+      end
       return unless @workspace_state_root
+      inherited_daybreak = nil
       workspace_id = "#{File.basename(workspace)}-#{Digest::SHA256.hexdigest(workspace)[0, 16]}"
       root = File.join(@workspace_state_root, 'portal', workspace_id)
       pending = File.join(root, 'session-preparations')
@@ -5904,16 +5915,39 @@ module DevSession
           unless receipt && receipt['receipt_id'] == record['receiptId']
             raise Error, "session name is reserved by an accepted portal request: #{slug}"
           end
+          input = record.dig('snapshot', 'input')
+          if schema == 1 && input.is_a?(Hash) && input.key?('daybreakPreset') && !input.key?('provider')
+            unless !inherited_daybreak && input['daybreak'] == true && !input.key?('backend') &&
+                   input['daybreakPreset'].is_a?(String) && !input['daybreakPreset'].empty?
+              raise Error, 'invalid inherited Daybreak preparation'
+            end
+            inherited_daybreak = record
+          end
         end
       end
+      expected_provider = inherited_daybreak ? 'openai' : nil
+      unless required_provider == expected_provider
+        raise Error, 'inherited Daybreak preparation does not match the accepted request'
+      end
       receipt_path = File.join(root, 'creations', "#{slug}.json")
-      return unless path_exists?(receipt_path)
+      unless path_exists?(receipt_path)
+        raise Error, 'inherited Daybreak creation receipt is unavailable' if inherited_daybreak
+        return
+      end
       raise Error, 'portal creation receipt is a symlink' if File.symlink?(receipt_path)
       current = read_private_json_object(receipt_path, 'portal creation receipt', max_size: 12 * MAX_MESSAGE_BYTES + 16_384, mode: 0o600)
       unless [1, 2, 3].include?(current['schema']) && current['workspace'] == workspace && current['request'].is_a?(Hash) && current.dig('request', 'slug') == slug &&
              current['receiptId'].is_a?(String) && current['receiptId'].match?(/\A[0-9a-f]{64}\z/) &&
              %w[running paused failed ready conflict cancelled].include?(current['state'])
         raise Error, 'invalid portal creation reservation'
+      end
+      if inherited_daybreak
+        request = current.fetch('request')
+        unless current['schema'] == 3 && current['receiptId'] == inherited_daybreak['receiptId'] && current['deletionHistorySha256'] == inherited_daybreak['epoch'] &&
+               request == inherited_daybreak['handoff'] && request['kind'] == 'new' && request['daybreak'] == true &&
+               !request.key?('provider') && current['directTeam'] == inherited_daybreak.dig('snapshot', 'preset')
+          raise Error, 'inherited Daybreak preparation does not match the accepted request'
+        end
       end
       return if %w[ready conflict cancelled].include?(current['state'])
       unless receipt && receipt['receipt_id'] == current['receiptId']
@@ -7441,6 +7475,22 @@ module DevSession
         metadata['client_version'] = @codex_version
       end
       metadata
+    end
+
+    # The creation owner holds shared provider admission through the initial
+    # dispatch. A previously fenced workspace switch may still be applying.
+    def require_inherited_creation_provider!(slug, provider)
+      name = @env['DEV_WORKSPACE_NAME']
+      raise Error, 'provider selection requires a registered workspace' unless name && @env['DEV_WORKSPACES_STATE']
+      stdout, = @command_runner.capture([File.join(@host_profile, 'bin/workspace-host'), 'provider', 'status', name], env: @env)
+      status = JSON.parse(stdout)
+      operation = status['operation']
+      if operation && !operation['session'] && %w[applying recovery-required].include?(operation['phase'])
+        raise Error, 'workspace provider transition is reserved; wait for completion or recover it'
+      end
+      unless status['active'] == provider && !status.fetch('sessions', {}).key?(slug) && status.fetch('providers').any? { |entry| entry.values_at('id', 'kind') == [provider, 'subscription'] }
+        raise Error, 'The workspace default must be Codex subscription to start this Daybreak session.'
+      end
     end
 
     def prepare_provider_selection!(slug, journal, provider)
@@ -13877,6 +13927,7 @@ module DevSession
         parser_opts.on('--model MODEL') { |value| opts[:model] = value }
         parser_opts.on('--effort EFFORT') { |value| opts[:effort] = value }
         parser_opts.on('--provider PROVIDER') { |value| opts[:provider] = value }
+        parser_opts.on('--require-inherited-provider PROVIDER') { |value| opts[:required_provider] = value }
 		parser_opts.on('--team TEAM') { |value| opts[:team] = value }
 		parser_opts.on('--team-binding TOKEN') { |value| opts[:team_binding] = value }
 		# Browser creation passes its accepted immutable snapshot through this
@@ -13890,7 +13941,7 @@ module DevSession
       input = @argv.fetch(0)
       if opts[:backend] == 'pi'
         unless opts[:as_is] && opts[:json] && !opts[:new] && opts[:attach].nil? && opts[:run_codex] && !opts[:exclusive] &&
-               %i[model effort provider daybreak team team_binding team_preset goal_text expected_source expected_source_thread expected_source_identity].all? { |key| opts[key].nil? }
+               %i[model effort provider required_provider daybreak team team_binding team_preset goal_text expected_source expected_source_thread expected_source_identity].all? { |key| opts[key].nil? }
           raise Error, 'Pi tracking cannot use legacy start options'
         end
         runner.pi_creation_tracking(input, phase: opts[:creation_phase], creation_receipt_id: opts[:creation_receipt_id],

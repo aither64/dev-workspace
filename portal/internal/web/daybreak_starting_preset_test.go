@@ -2,6 +2,8 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -84,6 +86,32 @@ echo '[{"model":"fixture-model","supportedReasoningEfforts":[{"reasoningEffort":
 		if test.members == 1 && (preset.Members[0].Model != "fixture-model" ||
 			preset.Members[0].Effort != "xhigh" || preset.Members[0].Address != "reviewer0") {
 			t.Fatal("lead override or projection changed the starting member's effort or address")
+		}
+		record.RequestID = preparationTestID(930 + index)
+		record.State, record.Phase = "handed_off", "initializing"
+		record.Base = fmt.Sprintf("frozen-%d", index)
+		record.Slug = record.Snapshot.Input.Date + "-" + record.Base
+		record.Epoch = strings.Repeat("d", 64)
+		handoff := preparationCreationRequest(record)
+		record.Handoff = &handoff
+		if err := server.savePreparation(record); err != nil {
+			t.Fatal(err)
+		}
+		receipt := creationReceipt{Schema: 3, Workspace: record.Workspace, Request: handoff, ReceiptID: record.ReceiptID,
+			DeletionHistorySHA256: record.Epoch, DirectTeam: preset, Model: preset.LeadModel, Effort: preset.LeadEffort}
+		wantRequiredProvider := ""
+		if test.fields.Get("provider") == "" {
+			wantRequiredProvider = "openai"
+		}
+		required, err := server.inheritedDaybreakStartingProvider(t.Context(), receipt)
+		if err != nil || required != wantRequiredProvider || handoff.Provider != test.fields.Get("provider") {
+			t.Fatalf("handoff provider = %q, requirement = %q, error = %v", handoff.Provider, required, err)
+		}
+		if wantRequiredProvider != "" {
+			receipt.DeletionHistorySHA256 = strings.Repeat("e", 64)
+			if _, err := server.inheritedDaybreakStartingProvider(t.Context(), receipt); !errors.Is(err, creationIdentityHeld) {
+				t.Fatalf("creation from a different epoch inherited the subscription requirement: %v", err)
+			}
 		}
 	}
 	stateRoot := filepath.Dir(filepath.Dir(server.operationStore.directory))

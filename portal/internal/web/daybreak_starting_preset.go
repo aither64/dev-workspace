@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"strings"
 
@@ -36,4 +37,25 @@ func (s *Server) requireDaybreakStartingPreset(input preparationInput) error {
 		}
 	}
 	return nil
+}
+
+// A marked preparation owns the subscription requirement until creation is
+// settled. The submitted provider and both durable creation formats remain
+// inherited; the CLI independently checks this requirement under admission.
+func (s *Server) inheritedDaybreakStartingProvider(ctx context.Context, receipt creationReceipt) (string, error) {
+	request := receipt.Request
+	if request.Kind != "new" || !request.Daybreak || request.Provider != "" {
+		return "", nil
+	}
+	record, err := s.readCreationReservation(ctx, request.Slug, nil, nil)
+	if err != nil || record == nil {
+		return "", err
+	}
+	if record.Schema != 1 || !preparationReceiptMatches(*record, receipt) {
+		return "", creationIdentityHeld
+	}
+	if record.Snapshot.Input.DaybreakPreset != "" {
+		return "openai", nil
+	}
+	return "", nil
 }
