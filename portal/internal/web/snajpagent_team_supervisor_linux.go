@@ -182,6 +182,9 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 			if request.Action != supervisor.WorkerStart {
 				return teamruntime.ErrSnajpagentTeamPolicy
 			}
+			if request.NativeDirect && (config.CheckDirectProviderMenu == nil || config.CheckDirectProviderMenu(ctx) != nil) {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
 			return config.Check(ctx, lock, true)
 		},
 		GrantIRC: func(ctx context.Context, host supervisor.Observation, wire supervisor.IRCWireRequest,
@@ -307,8 +310,7 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 				}
 				receipt, _, receiptErr := readSnajpagentLifecycleReceipt(op.config.Scope)
 				if receiptErr != nil || receipt.ReceiptID != op.Custody.Spec.ReceiptID || receipt.Request.Team == nil ||
-					stage.NativeTeamFallback != receipt.Snajpagent.NativeTeamFallback ||
-					stage.NativeTeamFallback != op.Custody.Spec.Worker.NativeTeamFallback {
+					!receipt.Snajpagent.matchesProvider(stage) || !receipt.Snajpagent.matchesProvider(op.Custody.Spec.Worker) {
 					return proof, teamruntime.ErrSnajpagentTeamHeld
 				}
 				selected, addID, found := receipt.Request.Team.member(member.Selection.Address)
@@ -321,8 +323,17 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 			} else {
 				proof, err = teamruntime.VerifySnajpagentMemberStage(ctx, store, op.Custody, member, host, wire, stage)
 			}
-			proof.Check, proof.Release = op.Check, func() { _ = op.Close(ctx) }
-			return proof, errors.Join(err, op.Check(ctx))
+			check := op.Check
+			if stage.NativeDirect && wire.Operation == supervisor.WorkerWireStart {
+				check = func(ctx context.Context) error {
+					if op.config.CheckDirectProviderMenu == nil || op.config.CheckDirectProviderMenu(ctx) != nil {
+						return teamruntime.ErrSnajpagentTeamHeld
+					}
+					return op.Check(ctx)
+				}
+			}
+			proof.Check, proof.Release = check, func() { _ = op.Close(ctx) }
+			return proof, errors.Join(err, check(ctx))
 		},
 		Report: func(ctx context.Context, host supervisor.Observation, worker supervisor.WorkerRequestRef, owner ownerlaunch.Owner, turn, id, message string) supervisor.MemberReportResult {
 			op, err := open(ctx, host, true)

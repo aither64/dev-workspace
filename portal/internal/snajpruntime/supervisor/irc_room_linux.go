@@ -248,7 +248,8 @@ func (s *workerServer) matchesIRCRoom(grant IRCRoomGrant) bool {
 		seen[address] = true
 		writer := s.ircWriters[address]
 		if writer == nil || writer.version != 2 || writer.owner != owner.Owner ||
-			writer.nativeTeamFallback != leadWriter.nativeTeamFallback {
+			writer.nativeTeamFallback != leadWriter.nativeTeamFallback ||
+			writer.nativeDirect != leadWriter.nativeDirect || writer.primaryDaybreak != leadWriter.primaryDaybreak {
 			return false
 		}
 		if address == "lead" {
@@ -425,7 +426,8 @@ func (p *ircPair) streamsLive() bool {
 
 func (s *workerServer) proveIRCRoomJoins(ctx context.Context, room *ircRoom) (sessionview.ManagedAuthDirectory, error) {
 	var directory sessionview.ManagedAuthDirectory
-	mixed := !room.running && s.ircWriters["lead"].nativeTeamFallback
+	lead := s.ircWriters["lead"]
+	enrolled := !room.running && (lead.nativeTeamFallback || lead.nativeDirect)
 	for _, owner := range room.grant.Owners {
 		if address := owner.Ref.Member; address != "lead" {
 			pair := room.pairs[address]
@@ -437,7 +439,7 @@ func (s *workerServer) proveIRCRoomJoins(ctx context.Context, room *ircRoom) (se
 		if err != nil {
 			return sessionview.ManagedAuthDirectory{}, err
 		}
-		if mixed {
+		if enrolled {
 			if current.Inode == 0 || directory.Inode != 0 && current != directory {
 				return sessionview.ManagedAuthDirectory{}, ErrIdentity
 			}
@@ -500,7 +502,8 @@ func joinedIRCRoom(routes []sessionview.IRCObservation) bool {
 }
 
 func (s *workerServer) runIRCRoom(ctx context.Context, room *ircRoom, admit admitIRCEffect, directory sessionview.ManagedAuthDirectory) error {
-	if s.ircWriters["lead"].nativeTeamFallback {
+	lead := s.ircWriters["lead"]
+	if lead.nativeTeamFallback || lead.nativeDirect {
 		roomAdmit := admit
 		admit = func(ctx context.Context, issue func() error) error {
 			return roomAdmit(ctx, func() error {

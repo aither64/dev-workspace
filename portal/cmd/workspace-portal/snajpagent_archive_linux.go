@@ -305,6 +305,7 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 			}
 		}
 	}
+	configureSnajpagentDirect(services, options.packageRoot, authority)
 	services.CheckHistoryPair = services.CheckAuthority
 	paths, pathErr := readSnajpagentTeamPaths(authority.HostHelper)
 	if pathErr == nil && paths.Registry == options.registry && paths.UserStateRoot == options.stateRoot &&
@@ -330,6 +331,7 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 			}
 			return ctx.Err()
 		}
+		services.CheckNativeTeam = checkNativeTeam
 		services.CheckNativeTeamFallback = func(ctx context.Context) error {
 			if err := checkNativeTeam(ctx); err != nil {
 				return err

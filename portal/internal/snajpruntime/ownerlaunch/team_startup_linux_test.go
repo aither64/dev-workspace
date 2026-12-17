@@ -147,3 +147,42 @@ func TestManagedIRCPeerStartupArgumentsAndResumeCut(t *testing.T) {
 		t.Fatal("peer Resume accepted an anchor outside the retained cut")
 	}
 }
+
+func TestManagedDirectOwnerArgumentsAndResumeCut(t *testing.T) {
+	r := makeRequest(t, "/bin/snajpagent")
+	r.AuthDirectory = t.TempDir()
+	r.Cgroup = "/user.slice/managed-fixture"
+	r.ManagedNewV1, r.ConfigDigest = strings.Repeat("a", 64), strings.Repeat("b", 64)
+	want := r.command().Args
+	r.NativeDirect, r.PrimaryDaybreak = true, true
+	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, want) {
+		t.Fatalf("direct Solo changed argv or refused: %v", err)
+	}
+	r.AllowPrimarySelection = true
+	if r.validate() == nil {
+		t.Fatal("fixed direct owner accepted primary selection")
+	}
+	r.AllowPrimarySelection, r.NativeDirect = false, false
+	if r.validate() == nil {
+		t.Fatal("Daybreak accepted on a gateway owner")
+	}
+	r.NativeDirect = true
+	r.Name, r.SessionID = "", strings.Repeat("c", 32)
+	r.ResumeCut = "1:2:1:3:1:4:3:8192:" + strings.Repeat("d", 64) + ":2:" + strings.Repeat("e", 32)
+	if r.validate() == nil {
+		t.Fatal("direct Solo accepted a key-only cut")
+	}
+	r.ResumeCut += ":" + strings.Repeat("f", 32) + ".1.2.3.4"
+	if err := r.validate(); err != nil {
+		t.Fatalf("direct Solo refused the enrollment cut: %v", err)
+	}
+	r.HostContextSHA256 = strings.Repeat("1", 64)
+	r.HostTool, r.IRCControl = os.Stdin, os.Stdout
+	if err := r.validate(); err != nil {
+		t.Fatalf("direct Full refused the enrollment cut: %v", err)
+	}
+	r.NativeTeamFallback = true
+	if r.validate() == nil {
+		t.Fatal("direct Full accepted gateway fallback")
+	}
+}

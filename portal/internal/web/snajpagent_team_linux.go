@@ -69,6 +69,7 @@ func (s *Server) snajpagentTeamConfig(slug string) SnajpagentTeamConfig {
 	}
 	return SnajpagentTeamConfig{Scope: s.snajpagentHistoryScope(slug), PackageRoot: s.config.PackageRoot,
 		HostStateRoot: installed.HostStateRoot, AuthorityDir: s.config.AuthorityDir, Catalog: teams.Catalog,
+		CheckDirectProviderMenu: installed.checkDirectProvider,
 		Check: func(ctx context.Context, transition *os.File, write bool) error {
 			if err := s.checkSnajpagentHistoryAuthority(ctx, transition, false); err != nil {
 				return err
@@ -219,7 +220,7 @@ func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summa
 }
 
 func (s *Server) addSnajpagentTeamMember(ctx context.Context, op *SnajpagentTeamScope, request teamRequestBody) error {
-	if op.Custody.Spec.Worker.HostContextSHA256 != "" {
+	if op.Custody.Spec.Worker.HostContextSHA256 != "" || op.Custody.Spec.Worker.NativeDirect {
 		return teamruntime.ErrSnajpagentTeamPolicy
 	}
 	if request.Preset != "" || request.Address != "" || request.To != "" || request.Message != "" ||

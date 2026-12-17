@@ -2486,11 +2486,19 @@ clear it before you select **Create**. See
 [managed snajpagent goals](automatic-goals.md#managed-snajpagent-leads) for
 the Goals dialog and settings.
 
+When the workspace offers it, choose **Codex subscription** in **New session**
+to start on your subscription. The primary provider stays fixed for the
+session. You can enable Daybreak for the lead and starting team. Private IRC
+replies use the gateway. The gateway remains the default. If you start on
+`codex-lb`, native fallback to the subscription applies where configured.
+
 Full teams require a native runtime that supports the shared IRC room. The
 portal saves the ordered roster, lead and member settings, and each member’s
 startup ID with the creation request. If you retry, it reuses that selection
 and your original prompt. Keep a portal version that can read Full team
-requests and receipts. Solo sessions keep their existing format.
+requests and receipts. Existing Solo sessions keep their original format.
+New Solo sessions that start on Codex subscription also record the provider
+and Daybreak choice.
 
 In legacy managed Teams, adding a member first reserves its distinct
 conversation. The first formal assignment starts that member and records the

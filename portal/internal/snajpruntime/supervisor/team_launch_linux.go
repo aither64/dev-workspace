@@ -214,6 +214,8 @@ func (s *workerServer) retainWriterChannels(ctx context.Context, witness workerO
 			}
 		} else {
 			writer.nativeTeamFallback = request.NativeTeamFallback
+			writer.nativeDirect = request.NativeDirect
+			writer.primaryDaybreak = request.PrimaryDaybreak
 			s.ircWriters[ref.Member] = writer
 			conn := writer.channel
 			context.AfterFunc(s.teamContext, func() { _ = conn.Close() })

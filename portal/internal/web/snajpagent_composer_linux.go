@@ -379,7 +379,7 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 
 func snajpagentComposerDependsOnEnrollment(installed *SnajpagentNewServices, selection snajpagentFrontierSelection, worker supervisor.WorkerRequest) bool {
 	if worker.HostContextSHA256 != "" {
-		return worker.NativeTeamFallback
+		return worker.NativeTeamFallback || worker.NativeDirect
 	}
 	return selection.Provider == string(providerconfig.Subscription) ||
 		installed.SelectionMenu != nil && installed.SelectionMenu.Fallback != nil
@@ -448,7 +448,7 @@ func (op *snajpagentObservation) composerOffers(ctx context.Context, client *ses
 	}
 	selection, err := s.snajpagentComposerSelection(ctx, op.lead, state)
 	installed := s.config.SnajpagentNew
-	if err != nil || s.checkSnajpagentFullFallback(ctx, op.lead) != nil ||
+	if err != nil || s.checkSnajpagentFixedProvider(ctx, op.lead) != nil ||
 		snajpagentComposerDependsOnEnrollment(installed, selection, op.lead.custody.Spec.Worker) &&
 			(installed.CheckSubscriptionEnrollment == nil || state.AuthDirectory.Inode == 0) ||
 		services.admitSend(ctx, scope, op.lead.custody, selection) != nil {
@@ -469,7 +469,7 @@ func (s *Server) snajpagentComposerSelection(ctx context.Context, lead *snajpage
 	state sessionview.State,
 ) (snajpagentFrontierSelection, error) {
 	selection := lead.selection
-	if lead.receipt.Request.Team == nil && s.snajpagentHistory.services.protected.selectionMenu != nil {
+	if !lead.custody.Spec.Worker.NativeDirect && lead.receipt.Request.Team == nil && s.snajpagentHistory.services.protected.selectionMenu != nil {
 		if err := s.bindSnajpagentSelectionLaunch(ctx, lead); err != nil {
 			return selection, err
 		}

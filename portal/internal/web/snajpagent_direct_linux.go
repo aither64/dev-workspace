@@ -399,7 +399,7 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 	if err := op.recheck(ctx); err != nil {
 		return target, err
 	}
-	selectionReady := op.lead.receipt.Request.Team != nil || runtime.services.protected.selectionMenu == nil ||
+	selectionReady := op.lead.custody.Spec.Worker.NativeDirect || op.lead.receipt.Request.Team != nil || runtime.services.protected.selectionMenu == nil ||
 		s.bindSnajpagentSelectionLaunch(ctx, op.lead) == nil
 	lead := op.lead.custody
 	op.identity = backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
@@ -493,10 +493,10 @@ func (op *snajpagentWebDirect) checkAction(ctx context.Context) error {
 	if admit == nil || op.server.installedTeams == nil || op.server.installedTeams.Managed && !op.lead.teamHeld {
 		return sessionlaunch.ErrHeld
 	}
-	if err := op.server.checkSnajpagentFullFallback(ctx, op.lead); err != nil {
+	if err := op.server.checkSnajpagentFixedProvider(ctx, op.lead); err != nil {
 		return err
 	}
-	if _, plan := ctx.Value(snajpagentPlanRequestKey{}).(implementPlanRequest); plan && op.server.checkSnajpagentPlan(ctx, "same") != nil {
+	if _, plan := ctx.Value(snajpagentPlanRequestKey{}).(implementPlanRequest); plan && (op.lead.custody.Spec.Worker.NativeDirect || op.server.checkSnajpagentPlan(ctx, "same") != nil) {
 		return sessionlaunch.ErrHeld
 	}
 	return admit(ctx, op.grant.audience.receipt, op.lead.custody, op.lead.selection)
@@ -604,7 +604,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				return ctx.Err()
 			},
 		}
-		if lead.Spec.Worker.NativeTeamFallback {
+		if lead.Spec.Worker.NativeTeamFallback || lead.Spec.Worker.NativeDirect {
 			issue.enrollment = func(ctx context.Context, state sessionview.State) (string, error) {
 				installed := op.server.config.SnajpagentNew
 				value, err := snajpagentWriterEnrollment(ctx, installed, state, op.checkAction)

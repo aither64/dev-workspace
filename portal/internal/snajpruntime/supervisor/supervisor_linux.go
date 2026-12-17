@@ -105,12 +105,17 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 		if err != nil {
 			return err
 		}
-		if nativeTeamFallback || nativeTeamGoals {
-			nativeTeam, err := ReadNativeTeamMarker(descriptor.AppStorePath)
+		nativeDirect, err := ReadNativeDirectMarker(descriptor.AppStorePath)
+		if err != nil {
+			return err
+		}
+		var nativeTeam bool
+		if nativeTeamFallback || nativeTeamGoals || nativeDirect {
+			nativeTeam, err = ReadNativeTeamMarker(descriptor.AppStorePath)
 			if err != nil {
 				return err
 			}
-			if !managedSessionV1 || !nativeTeam {
+			if !managedSessionV1 || !nativeTeam && (nativeTeamFallback || nativeTeamGoals) {
 				return ErrIdentity
 			}
 		}
@@ -118,7 +123,7 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 			Host: observation, InstanceDirectory: launch.InstanceDirectory,
 			Executable:    filepath.Join(descriptor.AppStorePath, "bin", "snajpagent"),
 			AuthDirectory: launch.AuthDirectory, Environment: workerEnvironment(), managedNew: managedNew, managedSessionV1: managedSessionV1,
-			nativeTeamFallback: nativeTeamFallback, nativeTeamGoals: nativeTeamGoals,
+			nativeTeam: nativeTeam, nativeTeamFallback: nativeTeamFallback, nativeTeamGoals: nativeTeamGoals, nativeDirect: nativeDirect,
 		}, launch: LaunchWorker}
 		if launch.Team != nil && managedSessionV1 {
 			worker.bindTeam(ctx, *launch.Team)
@@ -155,6 +160,12 @@ func ReadNativeTeamFallbackMarker(app string) (bool, error) {
 // lead goal policy. The caller also checks the base Team qualification.
 func ReadNativeTeamGoalsMarker(app string) (bool, error) {
 	return readManagedMarker(app, "snajpagent-native-team-goals.json", "{\"schema\":1,\"native_team_goals_contract\":1}\n", true)
+}
+
+// ReadNativeDirectMarker checks the package proof for fixed direct native
+// subscription. Team writers also require the native Team proof.
+func ReadNativeDirectMarker(app string) (bool, error) {
+	return readManagedMarker(app, "snajpagent-native-direct.json", "{\"schema\":1,\"native_direct_contract\":1}\n", true)
 }
 
 func readManagedMarker(app, name, wire string, exact bool) (bool, error) {

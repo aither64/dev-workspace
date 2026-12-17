@@ -279,7 +279,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	if record.Slug != slug || record.InputDigest != digest || record.Managed.Package != app || record.Managed.HostStateRoot != state {
 		return zero, nil, sessionlaunch.ErrConflict
 	}
-	if options.checkRead != nil && record.Managed.Profile != providerconfig.Gateway {
+	if options.checkRead != nil && record.Managed.Profile != providerconfig.Gateway && !record.Managed.Identity.NativeDirect {
 		return record, nil, sessionlaunch.ErrConflict
 	}
 	if options.retryID != "" && (record.State != "handed_off" || record.ReceiptID != options.retryID) {
@@ -339,7 +339,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		if options.retryID != "" && s.managedNewRoomClosing(record) {
 			return record, nil, sessionlaunch.ErrConflict
 		}
-		if options.retryID == "" || !runtime.nativeTeamNew || !s.snajpagentNewTeamAvailableFor(ctx, receipt.Snajpagent.NativeTeamFallback) {
+		if options.retryID == "" || !runtime.nativeTeamNew || !s.snajpagentNewTeamAvailableFor(ctx, receipt.Snajpagent) {
 			return record, nil, sessionlaunch.ErrHeld
 		}
 		return record, nil, nil
@@ -348,7 +348,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	runtime.gatewayTurns = s.snajpagentGatewayTurns()
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
 	if installed := s.config.SnajpagentNew; installed != nil {
-		spec.Worker.AllowPrimarySelection = receipt.Request.Team == nil && receipt.Request.Fork == nil && installed.SelectionMenu != nil
+		spec.Worker.AllowPrimarySelection = !receipt.Snajpagent.NativeDirect && receipt.Request.Team == nil && receipt.Request.Fork == nil && installed.SelectionMenu != nil
 	}
 	freshSelectable := spec.Worker.AllowPrimarySelection
 	controller := &sessionlaunch.Controller{
@@ -416,6 +416,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
 		return record, nil, err
 	}
+
 	if runtime.gatewayTurns != "" {
 		if err := s.checkSnajpagentNewDelivery(ctx, transition, runtime, admit); err != nil {
 			return record, nil, err
@@ -543,7 +544,7 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 		// Check the borrowed transition and exact installed action before
 		// reading the provider selection that will become the frozen config.
 		capability := s.snajpagentWebCapability()
-		if capability == nil || capability.gateway != record.Snapshot.Input.Provider {
+		if capability == nil || capability.gateway != record.Snapshot.Input.Provider && record.Snapshot.Input.Provider != "openai" {
 			return zero, nil, sessionlaunch.ErrHeld
 		}
 		if err := s.snajpagentWebRead(ctx, transition, false); err != nil {
@@ -566,14 +567,12 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 		record.Snapshot.Goal, record.Snapshot.PrivateInputSHA256 = wire, digest
 	}
 	if record.Schema == managedTeamPreparationSchema {
-		if !runtime.installedWeb || discovery == nil || !s.snajpagentNewTeamAvailable(ctx) {
+		if !runtime.installedWeb || discovery == nil {
 			return zero, nil, sessionlaunch.ErrHeld
 		}
-		input := record.Snapshot.Input
-		preset, err := teamruntime.FindCatalogPreset(*s.installedTeams.Catalog, input.Team.Value)
-		if err != nil || !s.eligibleSnajpagentNewPreset(preset) || preset.CatalogDigest != input.Catalog.Value ||
-			preset.LeadModel != input.Model.Value || preset.LeadEffort != input.Effort.Value {
-			return zero, nil, sessionlaunch.ErrConflict
+		preset, err := s.managedNewPreset(ctx, record.Snapshot.Input)
+		if err != nil {
+			return zero, nil, err
 		}
 		team, err := freezeSnajpagentNewTeam(preset, discovery.receipt.Request.Team)
 		if err != nil {
@@ -606,7 +605,13 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	}
 	if pin != nil {
 		defer pin.Close()
-		if err := pin.sampleValid(ctx); err != nil {
+		var err error
+		if receipt.Snajpagent.NativeDirect && runtime.installedWeb {
+			err = s.sampleFreshManagedNewEnrollment(ctx, receipt, runtime.managedPolicy, admit, pin)
+		} else {
+			err = pin.sampleValid(ctx)
+		}
+		if err != nil {
 			return zero, nil, err
 		}
 	}
@@ -636,9 +641,16 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 		}
 		if discovery.config != config || discovery.receipt.DeletionHistorySHA256 != receipt.DeletionHistorySHA256 ||
 			discovery.receipt.Request.PreparationDigest != receipt.Request.PreparationDigest ||
+			discovery.receipt.Snajpagent.NativeDirect != receipt.Snajpagent.NativeDirect ||
+			discovery.receipt.Snajpagent.PrimaryDaybreak != receipt.Snajpagent.PrimaryDaybreak ||
 			receipt.Request.Team != nil && (discovery.receipt.Snajpagent.NativeTeamFallback != receipt.Snajpagent.NativeTeamFallback ||
 				discovery.receipt.Snajpagent.ConfigDigest != receipt.Snajpagent.ConfigDigest) {
 			return zero, nil, sessionlaunch.ErrConflict
+		}
+	}
+	if discovery != nil && receipt.Snajpagent.NativeDirect {
+		if _, err := s.installedSnajpagentProviderConfig(discovery.receipt); err != nil {
+			return zero, nil, err
 		}
 	}
 	if runtime.gatewayTurns != "" {
@@ -654,7 +666,7 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	if err := s.requireSnajpagentNewActionWithPin(ctx, receipt, runtime.managedPolicy, admit, pin); err != nil {
 		return zero, nil, err
 	}
-	if receipt.Request.Team != nil && !s.snajpagentNewTeamAvailable(ctx) {
+	if receipt.Request.Team != nil && !s.snajpagentNewTeamAvailableFor(ctx, receipt.Snajpagent) {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
 	if err := s.publishManagedPreparationWithFiles(ctx, record, false, func() error {
@@ -719,17 +731,23 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		return config, sessionlaunch.ErrConflict
 	}
 	profile := providerconfig.Gateway
+	installed := s.config.SnajpagentNew
+	direct := input.Provider == "openai" && installed != nil && installed.GatewayTurns != ""
 	if input.Provider == "openai" {
 		profile = providerconfig.Subscription
 	}
-	if installed := s.config.SnajpagentNew; installed != nil {
+	if installed != nil {
 		if installed.CheckAuthority == nil || installed.CheckAuthority(ctx) != nil {
 			return config, sessionlaunch.ErrHeld
 		}
 		var err error
-		config, err = s.installedSnajpagentSelection(snajpagentNewRequest{
-			HostProvider: input.Provider, Profile: profile, Model: input.Model.Value, Effort: input.Effort.Value,
-		})
+		if direct {
+			config, err = s.managedNewProviderSelection(ctx, input)
+		} else {
+			config, err = s.installedSnajpagentSelection(snajpagentNewRequest{
+				HostProvider: input.Provider, Profile: profile, Model: input.Model.Value, Effort: input.Effort.Value,
+			})
+		}
 		if err != nil {
 			return config, err
 		}
@@ -738,7 +756,9 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		return config, sessionlaunch.ErrHeld
 	}
 	var menu *providerconfig.LaunchMenu
-	if installed := s.config.SnajpagentNew; installed != nil && installed.SelectionMenu != nil {
+	if direct {
+		menu = installed.DirectSelectionMenu
+	} else if installed != nil && installed.SelectionMenu != nil {
 		if !installed.ManagedSessionV1 || installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil {
 			return config, sessionlaunch.ErrHeld
 		}
@@ -760,6 +780,7 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		BackendContract: 1, SessionIncarnation: hex.EncodeToString(random[32:64]), LeadIncarnation: hex.EncodeToString(random[64:96]),
 		HostInstanceID: nativeRequests[0], HostRequestID: nativeRequests[1], WorkerRequestID: nativeRequests[2],
 		GoalPolicyV1: fullTeamGoals || !fullTeam && s.snajpagentGoalLaunchQualified(),
+		NativeDirect: direct, PrimaryDaybreak: direct && input.Daybreak,
 	}
 	if s.snajpagentTeamPackageAvailable() {
 		if err := s.config.SnajpagentNew.CheckTeam(ctx); err != nil {
@@ -767,15 +788,20 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		}
 		identity.IRCControlVersion = 1
 	}
+	if direct && identity.IRCControlVersion != 1 {
+		return config, sessionlaunch.ErrHeld
+	}
 	if fullTeam {
+		preset := record.Snapshot.ManagedTeam.Preset
 		if identity.IRCControlVersion != 1 ||
-			menu != nil && (s.config.SnajpagentNew.CheckNativeTeamFallback == nil ||
-				s.config.SnajpagentNew.CheckNativeTeamFallback(ctx) != nil) ||
-			!snajpagentFullMenuAllowsPreset(menu, input.Provider, record.Snapshot.ManagedTeam.Preset) {
+			direct && !snajpagentDirectMenuAllowsPreset(menu, preset) ||
+			!direct && (menu != nil && (installed.CheckNativeTeamFallback == nil ||
+				installed.CheckNativeTeamFallback(ctx) != nil) ||
+				!snajpagentFullMenuAllowsPreset(menu, input.Provider, preset)) {
 			return config, sessionlaunch.ErrHeld
 		}
 		identity.IRCControlVersion = 2
-		identity.NativeTeamFallback = menu != nil
+		identity.NativeTeamFallback = !direct && menu != nil
 	}
 	ini, err := prepareSnajpagentLeadConfig(config, identity, menu)
 	if err != nil {

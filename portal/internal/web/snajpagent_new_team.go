@@ -28,7 +28,7 @@ func validManagedNewTeamInput(input preparationInput) bool {
 	}
 	return input.Team.Present && managedFullTeamID.MatchString(input.Team.Value) &&
 		input.Catalog.Present && messageDigestPattern.MatchString(input.Catalog.Value) &&
-		input.Provider != "openai" && input.Plan == nil
+		input.Plan == nil
 }
 
 func (team *snajpagentNewTeam) addresses() []string {
@@ -70,8 +70,9 @@ func (team *snajpagentNewTeam) member(address string) (teamruntime.MemberSpec, s
 
 func (team *snajpagentNewTeam) valid(request snajpagentNewRequest) bool {
 	preset := team.Preset
-	if request.Kind != "new" || request.Profile != providerconfig.Gateway || request.HostProvider == "" ||
-		request.HostProvider == "openai" || request.Fork != nil || request.Plan != nil ||
+	if request.Kind != "new" || request.HostProvider == "" ||
+		(request.Profile != providerconfig.Gateway || request.HostProvider == "openai") &&
+			(request.Profile != providerconfig.Subscription || request.HostProvider != "openai") || request.Fork != nil || request.Plan != nil ||
 		!managedFullTeamID.MatchString(preset.ID) || validDirectTeamPreset(preset) != nil ||
 		preset.ValidateCreationSize() != nil || preset.LeadInstructions == "" ||
 		request.Model != preset.LeadModel || request.Effort != preset.LeadEffort ||

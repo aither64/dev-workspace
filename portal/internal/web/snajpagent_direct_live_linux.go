@@ -166,18 +166,18 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if client.Identity() != id || !client.Supports(sessionview.DirectSubmitCapability) || !client.Supports("receipts") {
 		return zero, sessionview.ErrUnsupported
 	}
-	mixed := lead.Spec.Worker.NativeTeamFallback
+	authBound := lead.Spec.Worker.NativeTeamFallback || lead.Spec.Worker.NativeDirect
 	var checkEnrollment func(context.Context) error
-	if intent.ProtectedDirectRevision != "" || mixed {
+	if intent.ProtectedDirectRevision != "" || authBound {
 		state, err := client.NextState(ctx)
-		if err != nil || !snajpagentGoalMarkerMatches(state, lead.Spec.Worker.GoalPolicyV1, !mixed) ||
+		if err != nil || !snajpagentGoalMarkerMatches(state, lead.Spec.Worker.GoalPolicyV1, !authBound) ||
 			state.GoalPolicy != pin.initial.GoalPolicy || state.Active || state.ActiveTurnID != "" ||
 			state.ProtectedDirectRevision != intent.ProtectedDirectRevision ||
 			(sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) != intent.Frontier ||
 			state.Provider != pin.initial.Provider || state.Model != pin.initial.Model || state.Effort != pin.initial.Effort {
 			return zero, errors.Join(errSnajpagentDirectBeforeEffect, err)
 		}
-		if mixed {
+		if authBound {
 			if state.AuthDirectory != pin.initial.AuthDirectory || issue.enrollment == nil {
 				return zero, errSnajpagentDirectSelection
 			}

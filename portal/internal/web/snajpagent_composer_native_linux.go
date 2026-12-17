@@ -32,6 +32,8 @@ type snajpagentSavedSelection struct {
 	Effort            string `json:"effort"`
 	HostProvider      string `json:"host_provider"`
 	Model             string `json:"model"`
+	NativeDirect      bool   `json:"native_direct,omitempty"`
+	PrimaryDaybreak   bool   `json:"primary_daybreak,omitempty"`
 	Provider          string `json:"provider"`
 	Selectable        bool   `json:"selectable"`
 }
@@ -39,13 +41,13 @@ type snajpagentSavedSelection struct {
 func savedSnajpagentComposerSelection(selection snajpagentFrontierSelection) snajpagentSavedSelection {
 	return snajpagentSavedSelection{AuthorityRevision: selection.AuthorityRevision, CatalogRevision: selection.CatalogRevision,
 		ConfigDigest: selection.ConfigDigest, Effort: selection.Effort, HostProvider: selection.HostProvider,
-		Model: selection.Model, Provider: selection.Provider, Selectable: selection.Selectable}
+		Model: selection.Model, Provider: selection.Provider, Selectable: selection.Selectable, NativeDirect: selection.NativeDirect, PrimaryDaybreak: selection.PrimaryDaybreak}
 }
 
 func (s snajpagentSavedSelection) valid() bool {
 	return validSnajpagentFrontierSelection(snajpagentFrontierSelection{
 		AuthorityRevision: s.AuthorityRevision, CatalogRevision: s.CatalogRevision, ConfigDigest: s.ConfigDigest,
-		Effort: s.Effort, HostProvider: s.HostProvider, Model: s.Model, Provider: s.Provider, Selectable: s.Selectable,
+		Effort: s.Effort, HostProvider: s.HostProvider, Model: s.Model, Provider: s.Provider, Selectable: s.Selectable, NativeDirect: s.NativeDirect, PrimaryDaybreak: s.PrimaryDaybreak,
 	})
 }
 

@@ -58,7 +58,7 @@ func (p snajpagentPreparedNew) matches(receipt snajpagentCreationReceipt) bool {
 		record.Snapshot.Preset == nil && input.Team == (preparationValue{}) && input.Catalog == (preparationValue{}) &&
 		(len(input.Attachments) == 0 || queueClientMessageIDPattern.MatchString(input.UploadScope)) &&
 		input.Sensitive == request.Sensitive && reflect.DeepEqual(input.BrowserNotificationsEnabled, request.BrowserNotificationsEnabled) &&
-		input.Provider == request.preparedProvider() && input.Model.Present && input.Model.Value == request.Model &&
+		input.Provider == request.preparedProvider() && input.Daybreak == receipt.Snajpagent.PrimaryDaybreak && input.Model.Present && input.Model.Value == request.Model &&
 		input.Effort.Present && input.Effort.Value == request.Effort && p.AutomaticGoal == request.AutomaticGoal &&
 		normalizedCreationGoal(input.RawPrompt) == request.InitialInput.Text && slices.Equal(input.Attachments, request.InitialInput.AttachmentIDs)
 }
@@ -354,7 +354,7 @@ func matchesSnajpagentSpec(receipt snajpagentCreationReceipt, spec sessionlaunch
 		descriptor.RequestID == identity.HostRequestID && worker.ID == identity.WorkerRequestID &&
 		worker.ConfigDigest == identity.ConfigDigest && worker.Name == receipt.Request.Slug &&
 		worker.GoalPolicyV1 == identity.GoalPolicyV1 && worker.IRCControl == (identity.IRCControlVersion != 0) &&
-		worker.NativeTeamFallback == identity.NativeTeamFallback && matchesSnajpagentNewTeamWorker(worker, receipt.Request.Team) &&
+		identity.matchesProvider(worker) && matchesSnajpagentNewTeamWorker(worker, receipt.Request.Team) &&
 		worker.WorkingDirectory == filepath.Join(receipt.Workspace, "work", receipt.Request.Slug)
 }
 

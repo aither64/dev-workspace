@@ -45,16 +45,22 @@ func TestIRCRoomRequiresBothJoinedRoles(t *testing.T) {
 }
 
 func TestIRCRoomRunRecoversJoinObservationWithoutReissuing(t *testing.T) {
-	testIRCRoomRunAfterJoin(t, "")
+	testIRCRoomRunAfterJoin(t, "", false)
 }
 
 func TestMixedIRCRoomRechecksEnrollmentBeforeEachRun(t *testing.T) {
 	for _, change := range []string{"renewed", "replaced during JOIN", "removed during peer RUN"} {
-		t.Run(change, func(t *testing.T) { testIRCRoomRunAfterJoin(t, change) })
+		t.Run(change, func(t *testing.T) { testIRCRoomRunAfterJoin(t, change, false) })
 	}
 }
 
-func testIRCRoomRunAfterJoin(t *testing.T, change string) {
+func TestDirectIRCRoomRechecksEnrollmentBeforeEachRun(t *testing.T) {
+	for _, change := range []string{"renewed", "replaced during JOIN", "removed during peer RUN"} {
+		t.Run(change, func(t *testing.T) { testIRCRoomRunAfterJoin(t, change, true) })
+	}
+}
+
+func testIRCRoomRunAfterJoin(t *testing.T, change string, direct bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -111,7 +117,8 @@ func testIRCRoomRunAfterJoin(t *testing.T, change string) {
 		}
 		t.Cleanup(func() { _ = peer.Close() })
 		owner := ownerlaunch.Owner{PID: int32(os.Getpid())}
-		writer := &ircWriter{owner: owner, channel: parent, version: 2, paired: true, nativeTeamFallback: change != ""}
+		writer := &ircWriter{owner: owner, channel: parent, version: 2, paired: true,
+			nativeTeamFallback: change != "" && !direct, nativeDirect: direct, primaryDaybreak: direct}
 		worker.ircWriters[address] = writer
 		peers[address] = &ircWriter{owner: owner, channel: peer.(*net.UnixConn), version: 2}
 		ref := WorkerRequestRef{Member: address}
@@ -137,6 +144,18 @@ func testIRCRoomRunAfterJoin(t *testing.T, change string) {
 		room.pairs[address] = pair
 	}
 	request := IRCWireRequest{Version: 2, Operation: IRCRoomRun, Host: worker.scope.Host.WorkerHost(), Generation: room.generation}
+	if direct {
+		member := worker.ircWriters["implementer0"]
+		member.primaryDaybreak = false
+		if worker.matchesIRCRoom(room.grant) {
+			t.Fatal("room accepted a different Daybreak choice")
+		}
+		member.nativeDirect, member.primaryDaybreak = false, true
+		if worker.matchesIRCRoom(room.grant) {
+			t.Fatal("room accepted a different provider route")
+		}
+		member.nativeDirect = true
+	}
 	for _, observation := range []error{io.ErrUnexpectedEOF, ErrIdentity} {
 		held := worker.handleIRCRoomRequest(ctx, request, func(context.Context, *ircRoom) (sessionview.ManagedAuthDirectory, error) {
 			return directory, observation

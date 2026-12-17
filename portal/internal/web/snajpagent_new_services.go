@@ -75,6 +75,10 @@ type SnajpagentNewServices struct {
 	// CheckNativeTeamGoals proves the fixed Full lead goal contract on the
 	// selected package. Goal policy, writes and fields remain separate grants.
 	CheckNativeTeamGoals func(context.Context) error
+	// Direct New uses a separate root declaration and package qualification.
+	DirectSelectionMenu     *providerconfig.LaunchMenu
+	CheckDirectProviderMenu func(context.Context) error
+	CheckNativeDirect       func(context.Context) error
 	// CheckOperator verifies the original request's transport-owned operator
 	// provenance. A nil callback holds operator actions for a qualified pair.
 	CheckOperator func(context.Context) error

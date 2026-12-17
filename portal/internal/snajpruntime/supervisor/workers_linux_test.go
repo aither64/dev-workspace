@@ -444,6 +444,95 @@ func testNativeTeamLead(t *testing.T, fallback, goals bool) {
 	}
 }
 
+func TestNativeDirectRequiresQualificationAndExactPredecessor(t *testing.T) {
+	t.Run("Solo without Daybreak", func(t *testing.T) { testNativeDirect(t, false) })
+	t.Run("Full with goals and Daybreak", func(t *testing.T) { testNativeDirect(t, true) })
+}
+
+func testNativeDirect(t *testing.T, full bool) {
+	t.Helper()
+	scope, request, directory := workerFixture(t)
+	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+	scope.managedNew, scope.managedSessionV1 = true, true
+	request.ManagedNewV1 = strings.Repeat("c", 64)
+	request.NativeDirect, request.PrimaryDaybreak = true, full
+	if full {
+		request.IRCControl = true
+		request.GoalPolicyV1 = true
+		hostContext, digest, err := TeamHostContext("Lead the team.", []string{"lead", "implementer0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.HostContext, request.HostContextSHA256 = hostContext, digest
+	}
+	if err := os.Mkdir(filepath.Join(directory, "requests"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := StageWorker(scope.InstanceDirectory, scope.Host, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := workerIdentity(scope)
+	successor := owner
+	successor.InstanceID = strings.Repeat("8", 32)
+	starts := 0
+	start := func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		starts++
+		if !native.NativeDirect || native.PrimaryDaybreak != full || native.GoalPolicyV1 != full || native.NativeTeamFallback ||
+			native.AllowPrimarySelection || native.ConfigDigest != request.ConfigDigest {
+			t.Fatal("direct launch changed the frozen mode")
+		}
+		if native.SessionID == "" {
+			return owner, nil
+		}
+		return successor, nil
+	}
+	requireRefused := func(scope WorkerScope, request WorkerRequest, want error, calls int) {
+		t.Helper()
+		if _, err := launchWorker(t.Context(), scope, request, start, prohibitVerify(t)); !errors.Is(err, want) || starts != calls {
+			t.Fatalf("direct launch = %v, starts=%d, want %v and %d", err, starts, want, calls)
+		}
+	}
+	requireRefused(scope, request, ErrIdentity, 0)
+	scope.nativeDirect = true
+	if full {
+		scope.nativeTeamGoals = true
+		requireRefused(scope, request, ErrIdentity, 0)
+		scope.nativeTeam = true
+		withoutGoals := scope
+		withoutGoals.nativeTeamGoals = false
+		requireRefused(withoutGoals, request, ErrIdentity, 0)
+	}
+	if receipt, err := launchWorker(t.Context(), scope, request, start, prohibitVerify(t)); err != nil || receipt.State != WorkerReady {
+		t.Fatalf("direct launch = %+v, %v", receipt, err)
+	}
+	requireRefused(scope, request, ErrWorkerHeld, 1)
+	old, err := ReadWorkerLaunch(scope.InstanceDirectory, scope.Host, ref, owner, scope.Executable, scope.AuthDirectory)
+	if err != nil || old.Request != request || !old.Native.NativeDirect || old.Native.PrimaryDaybreak != full {
+		t.Fatalf("direct projection changed launch mode: %v", err)
+	}
+	next := scope
+	next.Host.Descriptor.RequestID, next.Host.Descriptor.ReplacesRequestID = resumeID, scope.Host.Descriptor.RequestID
+	next.Host.Digest, next.Host.InvocationID = strings.Repeat("e", 64), strings.Repeat("f", 32)
+	resume := request
+	resume.ID, resume.Action, resume.Name, resume.SessionID, resume.PreviousRequestID = resumeID, WorkerResume, "", owner.SessionID, request.ID
+	resume.ManagedResume = ManagedResumeProjection{Predecessor: old.Predecessor, Owner: owner, ReadySHA256: strings.Repeat("b", 64),
+		Cut: "1:2:1:3:1:4:42:8192:" + strings.Repeat("a", 64) + ":1:" + strings.Repeat("d", 32)}
+	requireRefused(next, resume, ErrIdentity, 1)
+	keyOnly := resume
+	keyOnly.NativeDirect, keyOnly.PrimaryDaybreak = false, false
+	requireRefused(next, keyOnly, ErrWorkerHeld, 1)
+	resume.ManagedResume.Cut += ":" + strings.Repeat("e", 32) + ".7.8.9.10"
+	changed := resume
+	changed.PrimaryDaybreak = !request.PrimaryDaybreak
+	requireRefused(next, changed, ErrWorkerHeld, 1)
+	if receipt, err := launchWorker(t.Context(), next, resume, start, prohibitVerify(t)); err != nil ||
+		receipt.PreviousOwner != owner || receipt.Owner != successor || starts != 2 {
+		t.Fatalf("direct Resume = %+v, %v, starts=%d", receipt, err, starts)
+	}
+	requireRefused(next, resume, ErrWorkerHeld, 2)
+}
+
 func TestManagedMemberResumePreservesTheExactNamedPredecessor(t *testing.T) {
 	scope, request, _ := workerFixture(t)
 	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")

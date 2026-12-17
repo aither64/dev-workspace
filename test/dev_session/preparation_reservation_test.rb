@@ -198,6 +198,38 @@ class DevSessionTest < Minitest::Test
         assert_equal('invalid portal session preparation identity', error.message)
       end
       identity['nativeTeamFallback'] = true
+      identity.delete('nativeTeamFallback')
+      identity['nativeDirect'] = true
+      record['managed']['profile'] = 'codex'
+      input['provider'] = 'openai'
+      [false, true].each do |daybreak|
+        if daybreak
+          identity['primaryDaybreak'] = input['daybreak'] = true
+        end
+        File.write(path, JSON.generate(record))
+        runner.send(:guard_portal_preparation_reservation!, destination, nil)
+        error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, slug, nil) }
+        assert_match(/reserved by an accepted managed portal request/, error.message)
+      end
+      [false, nil, 'true'].each do |invalid|
+        identity['primaryDaybreak'] = invalid
+        File.write(path, JSON.generate(record))
+        error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+        assert_equal('invalid portal session preparation identity', error.message)
+      end
+      identity['primaryDaybreak'] = true
+      input.delete('daybreak')
+      File.write(path, JSON.generate(record))
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+      assert_equal('invalid portal session preparation identity', error.message)
+
+      input['daybreak'] = true
+      identity['nativeTeamFallback'] = true
+      File.write(path, JSON.generate(record))
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+      assert_equal('invalid portal session preparation identity', error.message)
+
+      identity.delete('nativeTeamFallback')
       input['catalog']['value'] = 'c' * 64
       File.write(path, JSON.generate(record))
       error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }

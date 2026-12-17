@@ -13,7 +13,6 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
-	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
 )
 
@@ -143,7 +142,7 @@ func (s *Server) snajpagentWebRuntime() snajpagentNewRuntime {
 	if policy != nil && s.snajpagentWebCapability() != nil {
 		runtime.managedPolicy = func(ctx context.Context, receipt snajpagentCreationReceipt) error {
 			capability := s.snajpagentWebCapability()
-			if capability == nil || receipt.Request.HostProvider != capability.gateway || receipt.Request.Profile != providerconfig.Gateway {
+			if capability == nil || !receipt.matchesInstalledProvider(capability.gateway) {
 				return sessionlaunch.ErrHeld
 			}
 			return policy(ctx, receipt)
@@ -165,6 +164,19 @@ func managedHTTPStatus(record sessionPreparation, state string) preparationStatu
 }
 
 func (s *Server) writeManagedPreparationHold(w http.ResponseWriter, r *http.Request, id string, err error) {
+	var enrollmentRefusal managedNewEnrollmentRefusal
+	if errors.As(err, &enrollmentRefusal) {
+		s.writeJSON(w, http.StatusConflict, map[string]string{
+			"requestId": id, "code": "preparation_provider_rejected", "error": enrollmentRefusal.Error(),
+		})
+		return
+	}
+	if errors.Is(err, errManagedNewDirectPair) {
+		s.writeJSON(w, http.StatusConflict, map[string]string{
+			"requestId": id, "code": "preparation_provider_rejected", "error": err.Error(),
+		})
+		return
+	}
 	if errors.Is(err, sessionlaunch.ErrConflict) || errors.Is(err, errPreparationOccupied) {
 		s.writeError(w, r, http.StatusConflict, "Creation status changed. Reload before retrying.")
 		return
@@ -238,7 +250,7 @@ func (s *Server) suggestManagedSessionName(w http.ResponseWriter, r *http.Reques
 func (s *Server) admitManagedNameSuggestion(ctx context.Context, transition *os.File, id string, input preparationInput) error {
 	capability := s.snajpagentWebCapability()
 	installed := s.config.SnajpagentNew
-	if capability == nil || !capability.runtime.installedWeb || capability.gateway != input.Provider ||
+	if capability == nil || !capability.runtime.installedWeb || input.Provider != capability.gateway && input.Provider != "openai" ||
 		installed == nil || installed.CheckOperator == nil || installed.CheckOperator(ctx) != nil ||
 		s.requireSnajpagentRetainedAuthority(ctx, transition) != nil || s.snajpagentWebRead(ctx, transition, false) != nil ||
 		s.requireProviderAdmission() != nil ||
@@ -249,10 +261,7 @@ func (s *Server) admitManagedNameSuggestion(ctx context.Context, transition *os.
 		return sessionlaunch.ErrHeld
 	}
 	goals := input.AutomaticGoals != nil && *input.AutomaticGoals
-	config, err := s.installedSnajpagentSelection(snajpagentNewRequest{
-		HostProvider: input.Provider, Profile: providerconfig.Gateway, Model: input.Model.Value,
-		Effort: input.Effort.Value, AutomaticGoal: goals,
-	})
+	config, err := s.managedNewProviderSelection(ctx, input)
 	if err != nil {
 		return err
 	}
@@ -261,15 +270,10 @@ func (s *Server) admitManagedNameSuggestion(ctx context.Context, transition *os.
 		return sessionlaunch.ErrHeld
 	}
 	if input.Team.Present {
-		if !s.snajpagentNewTeamActionAvailable(ctx, installed.SelectionMenu != nil) {
-			return sessionlaunch.ErrHeld
+		if _, err := s.managedNewPreset(ctx, input); err != nil {
+			return err
 		}
-		preset, err := teamruntime.FindCatalogPreset(*s.installedTeams.Catalog, input.Team.Value)
-		if err != nil || !s.eligibleSnajpagentNewPreset(preset) || preset.CatalogDigest != input.Catalog.Value ||
-			preset.LeadModel != input.Model.Value || preset.LeadEffort != input.Effort.Value {
-			return sessionlaunch.ErrHeld
-		}
-	} else {
+	} else if input.Provider != "openai" {
 		if menu := installed.SelectionMenu; menu != nil {
 			if !installed.ManagedSessionV1 || installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil {
 				return sessionlaunch.ErrHeld
@@ -329,16 +333,19 @@ func (s *Server) createManagedPreparation(w http.ResponseWriter, r *http.Request
 		s.writeError(w, r, http.StatusBadRequest, "invalid session request")
 		return
 	}
-	if input.Provider == "openai" {
-		s.writeError(w, r, http.StatusBadRequest, "invalid session request")
-		return
-	}
 	if err := s.snajpagentWebRead(r.Context(), transition, false); err != nil {
 		http.NotFound(w, r)
 		return
 	}
+	if installed := s.config.SnajpagentNew; input.Provider == "openai" && (installed == nil || installed.DirectSelectionMenu == nil) {
+		saved, err := s.readManagedPreparation(id)
+		if errors.Is(err, os.ErrNotExist) || err == nil && !saved.Managed.Identity.NativeDirect {
+			s.writeError(w, r, http.StatusBadRequest, "invalid session request")
+			return
+		}
+	}
 	runtime := s.snajpagentWebRuntime()
-	if capability := s.snajpagentWebCapability(); capability == nil || capability.gateway != input.Provider {
+	if capability := s.snajpagentWebCapability(); capability == nil || capability.gateway != input.Provider && input.Provider != "openai" {
 		runtime.managedPolicy = nil
 	}
 	var discovery *managedNewDiscovery
@@ -489,7 +496,7 @@ func (s *Server) confirmManagedPreparationStatus(r *http.Request, id string, pag
 	if record.State != "handed_off" {
 		return zero, true, errPreparationPersistenceUnconfirmed
 	}
-	if record.Managed.Profile != providerconfig.Gateway {
+	if record.Managed.Profile != providerconfig.Gateway && !record.Managed.Identity.NativeDirect {
 		return zero, true, nil
 	}
 	if !s.operationMu.TryLock() {
@@ -563,7 +570,7 @@ func (s *Server) managedPreparationStatus(ctx context.Context, transition *os.Fi
 	if status.State == "paused" {
 		if status.Detail == "room-startup" {
 			canRetry = runtime.nativeTeamNew && !s.managedNewRoomClosing(record) &&
-				s.snajpagentNewTeamAvailableFor(ctx, record.Managed.Identity.NativeTeamFallback)
+				s.snajpagentNewTeamAvailableFor(ctx, record.Managed.Identity)
 			return status, nil
 		}
 		runtime.AppStorePath, runtime.HostStateRoot = s.managedNewRuntimeScope(runtime)
@@ -597,7 +604,7 @@ func (s *Server) mutateManagedPreparation(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		return false
 	}
-	if action != "retry" || record.State != "handed_off" || record.Managed.Profile != providerconfig.Gateway {
+	if action != "retry" || record.State != "handed_off" || record.Managed.Profile != providerconfig.Gateway && !record.Managed.Identity.NativeDirect {
 		http.NotFound(w, r)
 		return true
 	}

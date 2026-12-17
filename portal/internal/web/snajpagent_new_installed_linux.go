@@ -72,8 +72,7 @@ func (s *Server) bindInstalledPairedNew(runtime *snajpagentNewRuntime, installed
 		request, input := receipt.Request, receipt.Request.InitialInput
 		text := strings.TrimSpace(input.Text)
 		if s.config.SnajpagentNew != installed || installed.GatewayTurns != GatewayTurnsWrite || installed.GatewayTextV1 ||
-			installed.GatewayProvider != gateway || request.HostProvider != gateway || gateway == "openai" ||
-			request.Profile != providerconfig.Gateway ||
+			installed.GatewayProvider != gateway || !receipt.matchesInstalledProvider(gateway) || gateway == "openai" ||
 			input.BrowserID != request.PreparationID || strings.HasPrefix(text, "/") ||
 			(len(input.AttachmentIDs) == 0 && (text == "" || input.WireSHA256 != planDigest(text))) {
 			return sessionlaunch.ErrHeld
@@ -112,7 +111,7 @@ func (s *Server) snajpagentActionController(retained *sessionlaunch.Controller, 
 }
 
 func (s *Server) requireSnajpagentNewAction(ctx context.Context, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error, admit func(context.Context) error) (result error) {
-	if !receipt.Snajpagent.NativeTeamFallback {
+	if !receipt.Snajpagent.authBound() {
 		return s.requireSnajpagentNewActionWithPin(ctx, receipt, policy, admit, nil)
 	}
 	if err := s.checkSnajpagentNewActionPolicy(ctx, receipt, policy, admit); err != nil {
@@ -162,13 +161,16 @@ func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt sna
 	if installed := s.config.SnajpagentNew; installed != nil && installed.GatewayTurns != "" {
 		request := receipt.Request
 		if installed.GatewayTurns != GatewayTurnsWrite || installed.GatewayTextV1 || policy == nil ||
-			request.Profile != providerconfig.Gateway || request.HostProvider != installed.GatewayProvider ||
+			!receipt.matchesInstalledProvider(installed.GatewayProvider) ||
 			len(request.InitialInput.AttachmentIDs) != 0 && s.checkSnajpagentNewUpload(ctx) != nil ||
 			(receipt.Snajpagent.IRCControlVersion != 0 && !s.snajpagentTeamPackageAvailable()) {
 			return sessionlaunch.ErrHeld
 		}
-		if request.Team == nil && request.Fork == nil && installed.SelectionMenu != nil &&
+		if !receipt.Snajpagent.NativeDirect && request.Team == nil && request.Fork == nil && installed.SelectionMenu != nil &&
 			(!installed.ManagedSessionV1 || installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil) {
+			return sessionlaunch.ErrHeld
+		}
+		if receipt.Snajpagent.NativeDirect && installed.checkDirectProvider(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		if receipt.Snajpagent.IRCControlVersion != 0 {
@@ -178,7 +180,7 @@ func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt sna
 		}
 	}
 	if receipt.Request.Team != nil {
-		if !s.snajpagentNewTeamActionAvailable(ctx, receipt.Snajpagent.NativeTeamFallback) {
+		if !s.snajpagentNewTeamRouteAvailable(ctx, receipt.Snajpagent) {
 			return sessionlaunch.ErrHeld
 		}
 	}
@@ -218,7 +220,7 @@ func (s *Server) installedSnajpagentProviderConfig(receipt snajpagentCreationRec
 	if err != nil {
 		return nil, err
 	}
-	return snajpagentAcceptedProvider(config, receipt, s.config.SnajpagentNew.SelectionMenu)
+	return snajpagentAcceptedProvider(config, receipt, s.config.SnajpagentNew.providerMenu(receipt.Snajpagent))
 }
 
 func (s *Server) installedSnajpagentSelection(request snajpagentNewRequest) (providerconfig.Config, error) {
@@ -236,8 +238,10 @@ func (s *Server) installedSnajpagentSelection(request snajpagentNewRequest) (pro
 	} else if countOff && !installed.GatewayTextV1 {
 		return providerconfig.Config{}, sessionlaunch.ErrHeld
 	}
-	if countOff && (request.HostProvider != installed.GatewayProvider ||
-		request.Profile != providerconfig.Gateway || request.AutomaticGoal && !s.snajpagentGoalLaunchQualified()) {
+	if countOff && ((request.HostProvider != installed.GatewayProvider || request.Profile != providerconfig.Gateway) &&
+		(installed.GatewayTurns == "" || installed.DirectSelectionMenu == nil ||
+			request.HostProvider != "openai" || request.Profile != providerconfig.Subscription) ||
+		request.AutomaticGoal && !s.snajpagentGoalLaunchQualified()) {
 		return providerconfig.Config{}, sessionlaunch.ErrHeld
 	}
 	read := installed.readProviderCatalog
@@ -306,8 +310,9 @@ func (s *Server) admitInstalledSnajpagentConfig(ctx context.Context, config prov
 }
 
 func (s *Server) admitInstalledSnajpagentConfigWithPin(ctx context.Context, config providerconfig.Config, receipt snajpagentCreationReceipt, pin *SnajpagentEnrollmentPin) error {
-	menu := s.config.SnajpagentNew.SelectionMenu
-	if receipt.Snajpagent.NativeTeamFallback && pin == nil {
+	menu := s.config.SnajpagentNew.providerMenu(receipt.Snajpagent)
+	if receipt.Snajpagent.authBound() && pin == nil ||
+		receipt.Snajpagent.NativeDirect && !snajpagentGatewayKeyReadable(config.GatewayKeyFile) {
 		return sessionlaunch.ErrHeld
 	}
 	if _, err := snajpagentAcceptedProvider(config, receipt, menu); err != nil {
@@ -345,7 +350,7 @@ func (s *Server) authorizeInstalledSnajpagentProviderWithPin(ctx context.Context
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if pin == nil && s.installedSnajpagentNeedsEnrollment(receipt) && s.config.SnajpagentNew.OpenSubscriptionEnrollment != nil {
-		if _, err := snajpagentAcceptedProvider(config, receipt, s.config.SnajpagentNew.SelectionMenu); err != nil {
+		if _, err := snajpagentAcceptedProvider(config, receipt, s.config.SnajpagentNew.providerMenu(receipt.Snajpagent)); err != nil {
 			return providerconfig.Config{}, err
 		}
 		if err := check(ctx); err != nil {
@@ -366,8 +371,10 @@ func (s *Server) authorizeInstalledSnajpagentProviderWithPin(ctx context.Context
 	if err := check(ctx); err != nil {
 		return providerconfig.Config{}, err
 	}
-	if err := s.readSnajpagentNewModelMembership(ctx, request); err != nil {
-		return providerconfig.Config{}, err
+	if !receipt.Snajpagent.NativeDirect {
+		if err := s.readSnajpagentNewModelMembership(ctx, request); err != nil {
+			return providerconfig.Config{}, err
+		}
 	}
 	// Match a fresh catalog projection after the model query. This holds a
 	// withdrawn or changed source even if the old catalog returned a model.
@@ -414,6 +421,62 @@ func (s *Server) openInstalledSnajpagentNewEnrollment(ctx context.Context, recei
 		return nil, sessionlaunch.ErrHeld
 	}
 	return pin, nil
+}
+
+type managedNewEnrollmentRefusal string
+
+func (refusal managedNewEnrollmentRefusal) Error() string { return string(refusal) }
+
+const (
+	managedNewEnrollmentSignIn managedNewEnrollmentRefusal = "Sign in to Codex for Snajpagent, or choose the gateway."
+	managedNewEnrollmentRenew  managedNewEnrollmentRefusal = "Renew the Snajpagent Codex login, or choose the gateway."
+)
+
+// Only the fresh New path calls this before any reservation or attachment
+// claim. Re-open editing only for a closed observation of the original
+// enrollment directory and an exact UUID with no accepted or uncertain write.
+func (s *Server) sampleFreshManagedNewEnrollment(ctx context.Context, receipt snajpagentCreationReceipt,
+	policy func(context.Context, snajpagentCreationReceipt) error, admit func(context.Context) error, pin *SnajpagentEnrollmentPin,
+) error {
+	state, err := pin.Sample(ctx)
+	if err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	var refusal managedNewEnrollmentRefusal
+	switch state {
+	case EnrollmentValid:
+		return pin.check(ctx)
+	case EnrollmentAbsent:
+		refusal = managedNewEnrollmentSignIn
+	case EnrollmentExpired, EnrollmentRefreshDue:
+		refusal = managedNewEnrollmentRenew
+	default:
+		return sessionlaunch.ErrHeld
+	}
+
+	if s.checkSnajpagentNewActionPolicy(ctx, receipt, policy, admit) != nil ||
+		receipt.Request.Team != nil && !s.snajpagentNewTeamAvailableFor(ctx, receipt.Snajpagent) ||
+		pin.check(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	request := receipt.Request
+	// Another portal process might have published this UUID at a different
+	// destination during sampling. Check using the publishers' exclusion.
+	err = s.withExistingCreationMetadataContext(ctx, func() error {
+		_, path, err := s.readPreparationUUID(request.PreparationID)
+		if err != nil || path != "" {
+			return sessionlaunch.ErrHeld
+		}
+		slot, err := s.readCreationSlot(request.Slug)
+		if err != nil || slot.present() {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	return refusal
 }
 
 func (pin *SnajpagentEnrollmentPin) sampleValid(ctx context.Context) error {

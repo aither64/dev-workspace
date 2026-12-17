@@ -297,6 +297,7 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 			decision.options, services, decision.ordinary, verifySnajpagentEnrollmentPair)
 		services.CheckSubscriptionEnrollment = sampleSnajpagentEnrollment(services.OpenSubscriptionEnrollment)
 	}
+	configureSnajpagentDirect(services, decision.options.packageRoot, authority)
 	if authority.ForkTransfer && services.GatewayTurns == portalweb.GatewayTurnsWrite {
 		services.CheckForkTransfer = baseCheck
 	}

@@ -5945,15 +5945,22 @@ module DevSession
              managed['workspaceName'].is_a?(String) && managed['workspaceName'].match?(/\A[a-z0-9][a-z0-9-]{0,62}\z/) &&
              %w[package hostStateRoot].all? { |key| managed[key].is_a?(String) && managed[key].start_with?('/') && File.expand_path(managed[key]) == managed[key] && managed[key] != '/' && !managed[key].match?(/[\r\n]/) } &&
              identity.is_a?(Hash) &&
-             (identity.keys - %w[goalPolicyV1 ircControlVersion nativeTeamFallback]).sort == %w[backendContract configDigest hostInstanceId hostRequestId leadIncarnation sessionIncarnation workerRequestId] &&
+             (identity.keys - %w[goalPolicyV1 ircControlVersion nativeTeamFallback nativeDirect primaryDaybreak]).sort == %w[backendContract configDigest hostInstanceId hostRequestId leadIncarnation sessionIncarnation workerRequestId] &&
              (!identity.key?('goalPolicyV1') || identity['goalPolicyV1'] == true) &&
-             (!identity.key?('ircControlVersion') || (identity['ircControlVersion'].eql?(team ? 2 : 1) && managed['profile'] == 'codex-lb')) &&
+             (!identity.key?('nativeDirect') || identity['nativeDirect'] == true && managed['profile'] == 'codex' &&
+               input.is_a?(Hash) && input['provider'] == 'openai' && identity['ircControlVersion'].eql?(team ? 2 : 1) &&
+               !identity.key?('nativeTeamFallback')) &&
+             (!identity.key?('primaryDaybreak') || identity['primaryDaybreak'] == true && identity['nativeDirect'] == true) &&
+             input.is_a?(Hash) && input['daybreak'] == identity['primaryDaybreak'] &&
+             (!input.key?('daybreak') || input['daybreak'] == true) &&
+             (!identity.key?('ircControlVersion') || (identity['ircControlVersion'].eql?(team ? 2 : 1) &&
+               (managed['profile'] == 'codex-lb' || identity['nativeDirect'] == true))) &&
              (!identity.key?('nativeTeamFallback') || (team && identity['nativeTeamFallback'] == true)) &&
              identity['backendContract'].eql?(1) &&
              identity.values_at('configDigest', 'leadIncarnation', 'sessionIncarnation').all? { |value| WorkspaceSessionBackends.hex?(value) } &&
              identity.values_at('hostInstanceId', 'hostRequestId', 'workerRequestId').all? { |value| value.is_a?(String) && value.match?(uuid) } &&
              snapshot.is_a?(Hash) && (snapshot.keys - snapshot_optional).sort == %w[goal input] &&
-             (!team || preset && managed['profile'] == 'codex-lb' && identity['ircControlVersion'].eql?(2)) &&
+             (!team || preset && (managed['profile'] == 'codex-lb' || identity['nativeDirect'] == true) && identity['ircControlVersion'].eql?(2)) &&
              snapshot['goal'].is_a?(String) && !snapshot['goal'].empty? &&
              managed_new_reservation_input?(input, snapshot, identity['goalPolicyV1'] == true, preset) && input['customName'] == record['base'] &&
              slug == "#{input['date']}-#{input['customName']}"
@@ -5997,7 +6004,7 @@ module DevSession
                     end
 
       required = %w[attachments backend catalog customName date effort model provider rawPrompt team uploadScope]
-      optional = %w[automaticGoals browserNotificationsEnabled sensitive]
+      optional = %w[automaticGoals browserNotificationsEnabled daybreak sensitive]
       booleans = [true, false]
       selection = if preset
                     {'team' => preset['id'], 'catalog' => preset['catalogDigest'],

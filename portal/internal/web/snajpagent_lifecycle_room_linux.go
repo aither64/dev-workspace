@@ -139,9 +139,8 @@ func openSnajpagentLifecycleRoomCohort(ctx context.Context, scope SnajpagentRece
 	})
 	receipt, raw, receiptErr := readSnajpagentLifecycleReceipt(scope)
 	if err != nil || receiptErr != nil || planDigest(string(raw)) != record.Sample.ReceiptSHA256 ||
-		!matchesSnajpagentFullLifecycleRoster(receipt, r) || !matchesSnajpagentNewTeamWorker(lead.Spec.Worker, receipt.Request.Team) ||
-		receipt.Snajpagent.NativeTeamFallback != record.nativeTeamFallback() ||
-		lead.Spec.Worker.NativeTeamFallback != record.nativeTeamFallback() {
+		!matchesSnajpagentFullLifecycleRoster(receipt, r) || !matchesSnajpagentLeadCommitment(lead, receipt) ||
+		receipt.Snajpagent.NativeTeamFallback != record.nativeTeamFallback() {
 		unlock()
 		return fail()
 	}
@@ -264,6 +263,10 @@ func proveSnajpagentLifecycleIRCRoomRevive(ctx context.Context, config Snajpagen
 			return sessionlaunch.ErrHeld
 		}
 		if current, err := store.LoadSnajpagent(scope.Slug); err != nil || !reflect.DeepEqual(current, roster) || check(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		if effect && wire.Operation == supervisor.IRCRoomRun && lead.Spec.Worker.NativeDirect &&
+			(config.CheckDirectProviderMenu == nil || config.CheckDirectProviderMenu(ctx) != nil) {
 			return sessionlaunch.ErrHeld
 		}
 		grant.Endpoint = derived.Endpoint

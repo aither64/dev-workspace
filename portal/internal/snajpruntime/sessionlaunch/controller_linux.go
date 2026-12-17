@@ -174,6 +174,8 @@ func (s Spec) validate(workspace string) error {
 		!utf8.ValidString(w.Name) || strings.ContainsFunc(w.Name, unicode.IsControl) ||
 		w.SessionID != "" || w.PreviousRequestID != "" ||
 		(w.AllowPrimarySelection && w.ManagedNewV1 == "") ||
+		(w.PrimaryDaybreak && !w.NativeDirect) ||
+		(w.NativeDirect && (w.ManagedNewV1 == "" || w.NativeTeamFallback || w.AllowPrimarySelection || w.HostToolSHA256 != "" || !w.Fork.IsZero())) ||
 		(w.GoalPolicyV1 && (w.Member != "lead" || w.ManagedNewV1 == "")) ||
 		(w.ManagedNewV1 != "" && (!hex64.MatchString(w.ManagedNewV1) || w.AddID != "" || w.MemberIncarnation != "")) {
 		return ErrConflict

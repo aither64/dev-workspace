@@ -11,6 +11,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
 const snajpagentSendFrontierHeader = "X-Workspace-Send-Frontier"
@@ -19,6 +20,8 @@ type snajpagentFrontierSelection struct {
 	HostProvider, Provider, Model, Effort, ConfigDigest string
 	AuthorityRevision, CatalogRevision                  string
 	Selectable                                          bool
+	NativeDirect                                        bool `json:",omitempty"`
+	PrimaryDaybreak                                     bool `json:",omitempty"`
 }
 
 func snajpagentSendFrontier(key [32]byte, grant *snajpagentHistoryGrant, owner ownerlaunch.Owner, pinned snajpagentPinnedHistory,
@@ -66,6 +69,13 @@ func validSnajpagentFrontierSelection(selection snajpagentFrontierSelection) boo
 	if !codexproviders.ValidID(selection.HostProvider) || !messageDigestPattern.MatchString(selection.ConfigDigest) {
 		return false
 	}
+	if selection.NativeDirect {
+		return !selection.Selectable && selection.HostProvider == "openai" && selection.Provider == string(providerconfig.Subscription) &&
+			selection.AuthorityRevision == "" && selection.CatalogRevision == ""
+	}
+	if selection.PrimaryDaybreak {
+		return false
+	}
 	if selection.Selectable {
 		return selection.AuthorityRevision == "" && selection.CatalogRevision == "" ||
 			messageDigestPattern.MatchString(selection.AuthorityRevision) &&
@@ -73,4 +83,9 @@ func validSnajpagentFrontierSelection(selection snajpagentFrontierSelection) boo
 	}
 	return selection.Provider == string(providerconfig.Gateway) && selection.HostProvider != "openai" &&
 		selection.AuthorityRevision == "" && selection.CatalogRevision == ""
+}
+
+func validSnajpagentFixedDirectSelection(worker supervisor.WorkerRequest, selection snajpagentFrontierSelection) bool {
+	return worker.NativeDirect && selection.NativeDirect && worker.PrimaryDaybreak == selection.PrimaryDaybreak &&
+		worker.ConfigDigest == selection.ConfigDigest && validSnajpagentFrontierSelection(selection)
 }

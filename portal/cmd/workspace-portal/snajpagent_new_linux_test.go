@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,6 +71,41 @@ func TestInstalledSnajpagentSelectionMenuIsSchemaThreeAndCanonical(t *testing.T)
 		menu.Initial.Model.ID != "gpt-6" || menu.AuthorityRevision != baseDigest || menu.Fallback != nil {
 		t.Fatalf("selection menu resolution = %+v, %v", menu, err)
 	}
+	t.Run("separate direct authority", func(t *testing.T) {
+		gatewayProfile := `{"models":[{"efforts":["high","medium"],"model":"gpt-6"}],"provider":"fixture-gateway"}`
+		subscriptionProfile := `{"models":[{"efforts":["low"],"model":"gpt-6-luna"},{"efforts":["high","xhigh"],"model":"gpt-6.2-sol"},{"efforts":["xhigh"],"model":"gpt-6.3-astra"}],"provider":"openai"}`
+		directWire := `{"initial":{"effort":"low","model":"gpt-6-luna","provider":"openai"},"profiles":[` + gatewayProfile + "," + subscriptionProfile + "]}"
+		directDeclaration := `{"schema":1,"workspace_name":"fixture","selection_menu":` + directWire + "}\n"
+		direct, err := resolveSnajpagentDirectMenu([]byte(directDeclaration), decoded)
+		directDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(directWire+"\x00"+catalogSHA)))
+		if err != nil || direct == nil || direct.Initial.Profile != providerconfig.Subscription ||
+			direct.Initial.Model != (providerconfig.Model{ID: "gpt-6-luna", Effort: "low"}) ||
+			direct.AuthorityRevision != directDigest || direct.Fallback != nil ||
+			!reflect.DeepEqual(direct.Profiles[0], menu.Profiles[0]) || len(direct.Profiles[1].Models) != 3 {
+			t.Fatalf("direct companion resolution = %+v, %v", direct, err)
+		}
+		for _, invalid := range []string{
+			"",
+			strings.Replace(directDeclaration, `"schema":1`, `"schema":1,"schema":1`, 1),
+			strings.Replace(directDeclaration, `"workspace_name":"fixture"`, `"workspace_name":"different"`, 1),
+			strings.Replace(directDeclaration, `"high","medium"`, `"high"`, 1),
+			strings.Replace(directDeclaration, `"low","model":"gpt-6-luna"`, `"xhigh","model":"gpt-6.3-astra"`, 1),
+			strings.Replace(directDeclaration, `"initial"`, `"fallback":{"daybreak":false,"effort":"low","model":"gpt-6-luna"},"initial"`, 1),
+		} {
+			if got, err := resolveSnajpagentDirectMenu([]byte(invalid), decoded); got != nil || err == nil {
+				t.Fatal("direct companion accepted invalid scope or mode")
+			}
+		}
+		changedDeclaration := strings.Replace(directDeclaration, `"high","xhigh"`, `"high"`, 1)
+		changed, err := resolveSnajpagentDirectMenu([]byte(changedDeclaration), decoded)
+		if err != nil || changed.AuthorityRevision == direct.AuthorityRevision {
+			t.Fatal("changed subscription role rows kept the direct authority revision")
+		}
+		reopened, err := resolveSnajpagentSelectionMenu(decoded)
+		if err != nil || !reflect.DeepEqual(reopened, menu) {
+			t.Fatal("direct companion changed the original menu")
+		}
+	})
 	for _, mode := range []string{"read", "write"} {
 		for _, daybreak := range []bool{false, true} {
 			field := fmt.Sprintf(`"fallback":{"daybreak":%t,"effort":"high","model":"gpt-6.1"}`, daybreak)

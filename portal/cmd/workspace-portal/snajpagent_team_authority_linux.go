@@ -48,8 +48,11 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 		return nil
 	}
 	options := serveOptions{transitionLock: filepath.Join(paths.UserStateRoot, "transition.lock")}
+	checkCurrent := func(ctx context.Context) error { return paths.checkCurrent(ctx, app, authority, native) }
+	_, checkDirectMenu := bindSnajpagentDirectMenu(authority, newSnajpagentNativeDirectCheck(app, checkCurrent))
 	config := portalweb.SnajpagentTeamConfig{PackageRoot: app, HostStateRoot: authority.StateRoot, AuthorityDir: paths.AuthorityDir,
-		Catalog: catalog, IRCWatchPaths: []string{snajpagentNewAuthorityPath, paths.Registry, paths.HostProfile, options.transitionLock}, Scope: portalweb.SnajpagentReceiptScope{
+		Catalog: catalog, CheckDirectProviderMenu: checkDirectMenu,
+		IRCWatchPaths: []string{snajpagentNewAuthorityPath, paths.Registry, paths.HostProfile, options.transitionLock}, Scope: portalweb.SnajpagentReceiptScope{
 			WorkspaceName: authority.WorkspaceName, Workspace: authority.WorkspaceRoot, UserStateRoot: paths.UserStateRoot,
 		}, Check: func(ctx context.Context, transition *os.File, write bool) error {
 			if !validSnajpagentColdTransition(options, transition) || (write && authority.GatewayTurns != "write") {
@@ -60,12 +63,12 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 			}
 			// The canonical startup app supplies this invocation's immutable
 			// catalog. Recheck current authority and selection on every use.
-			return paths.checkCurrent(ctx, app, authority, native)
+			return checkCurrent(ctx)
 		}, CheckGoalPolicy: func(ctx context.Context) error {
 			if !authority.GoalPolicy {
 				return errSnajpagentNewAuthority
 			}
-			return paths.checkCurrent(ctx, app, authority, native)
+			return checkCurrent(ctx)
 		}}
 	return portalweb.SnajpagentSupervisorTeam(config, authority.HostHelper)
 }

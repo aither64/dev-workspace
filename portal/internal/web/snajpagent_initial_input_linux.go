@@ -359,7 +359,7 @@ func (s *Server) observeInstalledSnajpagentInput(ctx context.Context, client *se
 		state.Provider != string(request.Profile) || state.Model != request.Model || state.Effort != request.Effort {
 		return errors.Join(sessionlaunch.ErrHeld, err)
 	}
-	if receipt.Snajpagent.NativeTeamFallback && pin == nil {
+	if receipt.Snajpagent.authBound() && pin == nil {
 		return sessionlaunch.ErrHeld
 	}
 	if pin != nil {

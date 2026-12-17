@@ -24,6 +24,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"golang.org/x/sys/unix"
 )
 
@@ -147,6 +148,17 @@ type snajpagentCreationIdentity struct {
 	GoalPolicyV1       bool   `json:"goalPolicyV1,omitempty"`
 	IRCControlVersion  uint8  `json:"ircControlVersion,omitempty"`
 	NativeTeamFallback bool   `json:"nativeTeamFallback,omitempty"`
+	NativeDirect       bool   `json:"nativeDirect,omitempty"`
+	PrimaryDaybreak    bool   `json:"primaryDaybreak,omitempty"`
+}
+
+func (identity snajpagentCreationIdentity) authBound() bool {
+	return identity.NativeTeamFallback || identity.NativeDirect
+}
+
+func (identity snajpagentCreationIdentity) matchesProvider(worker supervisor.WorkerRequest) bool {
+	return identity.NativeTeamFallback == worker.NativeTeamFallback &&
+		identity.NativeDirect == worker.NativeDirect && identity.PrimaryDaybreak == worker.PrimaryDaybreak
 }
 
 type snajpagentInitialInput struct {
@@ -216,7 +228,7 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		!queueClientMessageIDPattern.MatchString(identity.WorkerRequestID) || !messageDigestPattern.MatchString(identity.ConfigDigest) {
 		return errors.New("invalid snajpagent New launch identity")
 	}
-	if identity.IRCControlVersion > 2 || identity.IRCControlVersion != 0 && (request.Fork != nil || request.Profile != providerconfig.Gateway) {
+	if identity.IRCControlVersion > 2 || identity.IRCControlVersion != 0 && (request.Fork != nil || request.Profile != providerconfig.Gateway && !identity.NativeDirect) {
 		return errors.New("invalid snajpagent IRC launch identity")
 	}
 	if (request.Profile != providerconfig.Subscription && request.Profile != providerconfig.Gateway) ||
@@ -225,12 +237,18 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		!validSnajpagentCreationSetting(request.Effort, 63) {
 		return errors.New("invalid snajpagent New provider selection")
 	}
+	if identity.PrimaryDaybreak && !identity.NativeDirect ||
+		identity.NativeDirect && (identity.NativeTeamFallback || request.Profile != providerconfig.Subscription ||
+			request.HostProvider != "openai" || request.Kind != "new" || request.Plan != nil || request.Fork != nil || identity.IRCControlVersion == 0) {
+		return errors.New("invalid direct subscription launch identity")
+	}
 	if request.AutomaticGoal && !identity.GoalPolicyV1 {
 		return errors.New("automatic goal policy requires a qualified managed owner")
 	}
 	if (request.Team != nil) != (r.Schema == snajpagentTeamNewReceiptSchema) ||
 		(identity.IRCControlVersion == 2) != (request.Team != nil) ||
-		identity.NativeTeamFallback && request.Team == nil {
+		identity.NativeTeamFallback && request.Team == nil ||
+		request.Team != nil && (request.Profile == providerconfig.Subscription) != identity.NativeDirect {
 		return errors.New("invalid managed New team variant")
 	}
 	if request.Team != nil && !request.Team.valid(request) {
@@ -303,15 +321,17 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	}
 	identity, err := snajpagentReceiptFields(raw["snajpagent"], []string{
 		"backendContract", "sessionIncarnation", "leadIncarnation", "hostInstanceId", "hostRequestId", "workerRequestId", "configDigest",
-	}, "goalPolicyV1", "ircControlVersion", "nativeTeamFallback")
+	}, "goalPolicyV1", "ircControlVersion", "nativeTeamFallback", "nativeDirect", "primaryDaybreak")
 	if err != nil {
 		return receipt, err
 	}
 	if v, present := identity["goalPolicyV1"]; present && string(v) != "true" {
 		return receipt, errors.New("invalid snajpagent goal policy launch marker")
 	}
-	if v, present := identity["nativeTeamFallback"]; present && string(v) != "true" {
-		return receipt, errors.New("invalid snajpagent native Team fallback marker")
+	for _, key := range []string{"nativeTeamFallback", "nativeDirect", "primaryDaybreak"} {
+		if v, present := identity[key]; present && string(v) != "true" {
+			return receipt, errors.New("invalid native provider launch flag")
+		}
 	}
 	if v, present := identity["ircControlVersion"]; present && string(v) != "1" && string(v) != "2" {
 		return receipt, errors.New("invalid snajpagent IRC launch marker")

@@ -141,6 +141,20 @@ type selectionPrologueProfile struct {
 // PrepareSelectable renders the complete finite menu into the same immutable
 // worker config as the initial selection. It performs no discovery or I/O.
 func PrepareSelectable(config Config, menu LaunchMenu) (Prepared, error) {
+	return prepareSelectable(config, menu, false)
+}
+
+// PrepareDirect commits a fixed subscription primary and independent consent.
+func PrepareDirect(config Config, menu LaunchMenu, daybreak bool) (Prepared, error) {
+	if menu.Fallback != nil || config.Primary.Profile != Subscription {
+		return Prepared{}, errors.New("invalid direct provider configuration")
+	}
+	menu = menu.Clone()
+	menu.Initial = config.Primary
+	return prepareSelectable(config, menu, daybreak)
+}
+
+func prepareSelectable(config Config, menu LaunchMenu, primaryDaybreak bool) (Prepared, error) {
 	if err := menu.Validate(); err != nil || config.Primary != menu.Initial || config.Fallback != nil ||
 		!config.GatewayExactTokenCountOff {
 		return Prepared{}, errors.New("invalid selectable provider configuration")
@@ -178,6 +192,9 @@ func PrepareSelectable(config Config, menu LaunchMenu) (Prepared, error) {
 			fmt.Fprintf(&ini, "auth = api_key\nbase_url = %s\napi_key = %s\n", profile.BaseURL, profile.KeyFile)
 		case Subscription:
 			fmt.Fprintf(&ini, "auth = chatgpt\nbase_url = %s\n", profile.BaseURL)
+			if primaryDaybreak {
+				ini.WriteString("primary_daybreak = true\n")
+			}
 			if menu.Fallback != nil && menu.Fallback.Daybreak {
 				ini.WriteString("fallback_daybreak = true\n")
 			}

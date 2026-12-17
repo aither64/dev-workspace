@@ -153,7 +153,7 @@ func managedNewInput(input preparationInput) (string, bool) {
 			seen[id] = true
 		}
 	}
-	return text, input.Backend == snajpagentNewBackend && input.PiProviderDigest == "" && !input.Daybreak && selection &&
+	return text, input.Backend == snajpagentNewBackend && input.PiProviderDigest == "" && (!input.Daybreak || input.Provider == "openai") && selection &&
 		validManagedNewTeamInput(input) &&
 		codexproviders.ValidID(input.Provider) && input.Model.Present && input.Effort.Present &&
 		validSnajpagentCreationSetting(input.Model.Value, 255) && validSnajpagentCreationSetting(input.Effort.Value, 63) &&
@@ -201,6 +201,8 @@ func validateManagedNewPreparation(record sessionPreparation) error {
 	wire := record.Snapshot.Goal
 	slug, err := creationDestination(input.CustomName, input.Date)
 	if !valid || record.Schema != managedNewInputVersion(input) ||
+		record.Managed.Identity.PrimaryDaybreak != input.Daybreak ||
+		record.Managed.Identity.NativeDirect && input.Provider != "openai" ||
 		(record.Snapshot.ManagedTeam != nil) != (record.Schema == managedTeamPreparationSchema) ||
 		!validCreationRequestText(wire, session.MaxMessageBytes) ||
 		(len(input.Attachments) == 0 && wire != text) || err != nil || slug != record.Slug ||

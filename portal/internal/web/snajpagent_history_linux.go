@@ -105,8 +105,9 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 			if check == nil || gateway == "" {
 				return nil
 			}
-			return func(ctx context.Context, _ SnajpagentReceiptScope, _ sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
-				if selection.HostProvider != gateway || selection.Provider != string(providerconfig.Gateway) {
+			return func(ctx context.Context, _ SnajpagentReceiptScope, lead sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
+				if !validSnajpagentFixedDirectSelection(lead.Spec.Worker, selection) &&
+					(selection.HostProvider != gateway || selection.Provider != string(providerconfig.Gateway)) {
 					return sessionlaunch.ErrHeld
 				}
 				return check(ctx)
@@ -118,15 +119,22 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 		if installed.GatewayTurns == GatewayTurnsWrite {
 			protected.checkUpload = installed.CheckAttachmentUpload
 			protected.admitStop = admit(installed.CheckStop)
-			protected.admitForkTransfer = admit(installed.CheckForkTransfer)
+			if fork := admit(installed.CheckForkTransfer); fork != nil {
+				protected.admitForkTransfer = func(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
+					if lead.Spec.Worker.NativeDirect {
+						return sessionlaunch.ErrHeld
+					}
+					return fork(ctx, scope, lead, selection)
+				}
+			}
 			check := installed.CheckAuthority
 			if check == nil || gateway == "" {
 				return nil
 			}
-			protected.admitSend = func(ctx context.Context, _ SnajpagentReceiptScope, _ sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
+			protected.admitSend = func(ctx context.Context, _ SnajpagentReceiptScope, lead sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
 				selectable := protected.selectionMenu != nil && selection.Selectable &&
 					selection.AuthorityRevision == protected.selectionMenu.AuthorityRevision
-				if !selectable && (selection.HostProvider != gateway || selection.Provider != string(providerconfig.Gateway)) {
+				if !selectable && !validSnajpagentFixedDirectSelection(lead.Spec.Worker, selection) && (selection.HostProvider != gateway || selection.Provider != string(providerconfig.Gateway)) {
 					return sessionlaunch.ErrHeld
 				}
 				return check(ctx)
@@ -1112,7 +1120,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		directKey = planDigest("snajpagent-direct-v1\x00" + ref.Session.Incarnation + ref.Incarnation + grant.audience.receiptSHA256)
 	}
 	planGateway := ""
-	planRecovery := runtime.services.protected.turns && s.checkSnajpagentPlan(ctx, "recover") == nil
+	planRecovery := !lead.custody.Spec.Worker.NativeDirect && runtime.services.protected.turns && s.checkSnajpagentPlan(ctx, "recover") == nil
 	if planRecovery && s.snajpagentWebCanRead() {
 		planGateway = s.config.snajpagentWebNew.gateway
 	}
@@ -1938,6 +1946,12 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 		custody.Spec.WorkspaceUID == 0 || custody.Spec.WorkspaceUID != uint32(os.Geteuid()) {
 		return nil, sessionlaunch.ErrHeld
 	}
+	if retained.receipt.Snajpagent.NativeDirect {
+		installed := s.config.SnajpagentNew
+		if installed == nil || installed.CheckNativeDirect == nil || installed.CheckNativeDirect(ctx) != nil {
+			return nil, sessionlaunch.ErrHeld
+		}
+	}
 	lead.custody = custody
 	lead.receipt = retained.receipt
 	policyRevision := "protected-initial-v2"
@@ -1947,7 +1961,8 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 		lead.selection = snajpagentFrontierSelection{
 			HostProvider: request.HostProvider, Provider: string(request.Profile),
 			Model: request.Model, Effort: request.Effort, ConfigDigest: custody.Spec.Worker.ConfigDigest,
-			Selectable: s.snajpagentHistory.services.protected.selectedDirectBound,
+			Selectable:   !retained.receipt.Snajpagent.NativeDirect && s.snajpagentHistory.services.protected.selectedDirectBound,
+			NativeDirect: retained.receipt.Snajpagent.NativeDirect, PrimaryDaybreak: retained.receipt.Snajpagent.PrimaryDaybreak,
 		}
 		policyRevision = "protected-pairs-v1"
 		if forkRequest != nil {
@@ -2149,8 +2164,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}
 		var state sessionview.State
 		selection := lead.selection
-		planReady := newest && planPage != nil && planPage.answer != nil && pinned.observe != nil
-		if sendEligible && lead.receipt.Request.Team == nil && services.selectionMenu != nil &&
+		planReady := !custody.Spec.Worker.NativeDirect && newest && planPage != nil && planPage.answer != nil && pinned.observe != nil
+		if sendEligible && !lead.custody.Spec.Worker.NativeDirect && lead.receipt.Request.Team == nil && services.selectionMenu != nil &&
 			s.bindSnajpagentSelectionLaunch(ctx, lead) != nil {
 			sendEligible = false
 		}
@@ -2188,7 +2203,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		var frontier string
 		if sendEligible && (services.direct == nil || s.installedTeams != nil && (lead.teamHeld || !s.installedTeams.Managed)) &&
 			services.admitSend(ctx, scope, custody, selection) == nil &&
-			s.checkSnajpagentFullFallback(ctx, lead) == nil &&
+			s.checkSnajpagentFixedProvider(ctx, lead) == nil &&
 			s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state) == nil {
 			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state, stopCut.OperationID, lead.binding.Revision)
 		}

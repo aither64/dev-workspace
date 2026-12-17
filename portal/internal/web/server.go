@@ -305,6 +305,7 @@ type pageData struct {
 	ForkInheritsSettings         bool
 	PiCreation                   *piCreationPage
 	SnajpagentGateway            string
+	SnajpagentProviderOptions    string
 	ManagedNewAttachments        bool
 	SessionBackend               string
 	PiWorkflow                   string
@@ -461,16 +462,17 @@ type agentTeamsPage struct {
 }
 
 type agentTeamRow struct {
-	Name           string
-	Label          string
-	Description    string
-	MemberCount    int
-	RoleSummary    string
-	LeadModel      string
-	LeadEffort     string
-	PiLeadModel    string
-	PiLeadEffort   string
-	SnajpagentTeam bool
+	Name                  string
+	Label                 string
+	Description           string
+	MemberCount           int
+	RoleSummary           string
+	LeadModel             string
+	LeadEffort            string
+	PiLeadModel           string
+	PiLeadEffort          string
+	SnajpagentTeam        bool
+	SnajpagentProviderIDs string
 }
 
 func New(config Config) (*Server, error) {
@@ -1454,13 +1456,16 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	gateway := s.snajpagentNewGateway(r)
 	managedTeamNew := gateway != "" && s.snajpagentNewTeamAvailable(r.Context())
+	providerOptions := s.snajpagentNewProviderOptions(r.Context(), gateway)
+	directTeamNew := providerOptions != "" && s.snajpagentNewTeamAvailableFor(r.Context(), snajpagentCreationIdentity{NativeDirect: true})
 	automaticGoals := s.snajpagentAutomaticGoalsSupported(r.Context())
 	data := pageData{
 		BaseURL: s.config.BaseURL, CreationDate: now.Format(time.DateOnly),
 		IndexGeneratedAt: now.Format(time.RFC3339Nano), MaxMessageBytes: session.MaxMessageBytes,
-		AgentTeams: s.agentTeamsPageWithManagedNew(managedTeamNew), PiCreation: s.piCreationPage(), SnajpagentGateway: gateway, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
+		AgentTeams: s.agentTeamsPageWithManagedNew(managedTeamNew, directTeamNew), PiCreation: s.piCreationPage(), SnajpagentGateway: gateway, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
 		SnajpagentAutomaticGoalsSupported: automaticGoals,
-		SnajpagentFullGoalsSupported:      managedTeamNew && automaticGoals && s.config.SnajpagentNew.checkNativeTeamGoals(r.Context()) == nil,
+		SnajpagentProviderOptions:         providerOptions,
+		SnajpagentFullGoalsSupported:      (managedTeamNew || directTeamNew) && automaticGoals && s.config.SnajpagentNew.checkNativeTeamGoals(r.Context()) == nil,
 	}
 	if data.SnajpagentGateway != "" {
 		data.ManagedNewAttachments = s.checkSnajpagentNewUpload(r.Context()) == nil
@@ -1900,10 +1905,10 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 // installed immutable catalog. Creation still resolves every submitted value
 // against the catalog and the live App Server inventory before any effect.
 func (s *Server) agentTeamsPage() *agentTeamsPage {
-	return s.agentTeamsPageWithManagedNew(false)
+	return s.agentTeamsPageWithManagedNew(false, false)
 }
 
-func (s *Server) agentTeamsPageWithManagedNew(managedTeamNew bool) *agentTeamsPage {
+func (s *Server) agentTeamsPageWithManagedNew(managedTeamNew bool, directTeamNew bool) *agentTeamsPage {
 	if s.installedTeams == nil || !s.installedTeams.Managed || s.installedTeams.Catalog == nil {
 		return &agentTeamsPage{}
 	}
@@ -1918,12 +1923,26 @@ func (s *Server) agentTeamsPageWithManagedNew(managedTeamNew bool) *agentTeamsPa
 		if err != nil {
 			return &agentTeamsPage{}
 		}
+		managed := managedTeamNew && s.eligibleSnajpagentNewPreset(preset)
+		direct := directTeamNew && s.eligibleSnajpagentPresetFor(preset, true)
+		var providerIDs string
+		if managed || direct {
+			providers := []string{}
+			if managed {
+				providers = append(providers, s.config.SnajpagentNew.GatewayProvider)
+			}
+			if direct {
+				providers = append(providers, "openai")
+			}
+			encoded, _ := json.Marshal(providers)
+			providerIDs = string(encoded)
+		}
 		rows = append(rows, agentTeamRow{
 			Name: preset.ID, Label: preset.Name, Description: preset.Description,
 			MemberCount: preset.MemberCount(), RoleSummary: preset.RoleSummary(),
 			LeadModel: preset.LeadModel, LeadEffort: preset.LeadEffort,
 			PiLeadModel: piPreset.LeadModel, PiLeadEffort: piPreset.LeadEffort,
-			SnajpagentTeam: managedTeamNew && s.eligibleSnajpagentNewPreset(preset),
+			SnajpagentTeam: managed || direct, SnajpagentProviderIDs: providerIDs,
 		})
 	}
 	return &agentTeamsPage{Managed: true, CatalogDigest: s.installedTeams.Catalog.CatalogDigest,

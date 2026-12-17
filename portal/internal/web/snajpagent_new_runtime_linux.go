@@ -122,8 +122,8 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 		runtime.HostStateRoot = installed.HostStateRoot
 		runtime.HostHelper = installed.HostHelper
 		runtime.SelectionMenu = nil
-		if installed.SelectionMenu != nil {
-			menu := installed.SelectionMenu.Clone()
+		if selected := installed.providerMenu(receipt.Snajpagent); selected != nil {
+			menu := selected.Clone()
 			runtime.SelectionMenu = &menu
 		}
 	}
@@ -213,18 +213,20 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 	if !errors.Is(err, errSnajpagentWorkerNeedsDiscovery) {
 		return progress, err
 	}
-	// The locked callback cleared the local winner and closed its store.
-	// Use a single bounded query, then redecide the original issuance even
-	// if the query failed. No helper call inherits the parent's locks.
-	query, cancel := context.WithTimeout(ctx, 20*time.Second)
-	stop := context.AfterFunc(s.operationContext, cancel)
-	if err := s.operationContext.Err(); err != nil {
-		runtime.discovery.err = err
-	} else {
-		runtime.discovery.err = s.readSnajpagentNewModelMembership(query, receipt.Request)
+	// The locked callback cleared its winner and closed the store. A
+	// gateway attempt discovers models without its locks. Direct uses
+	// the qualified native account at startup rather than this helper.
+	if !receipt.Snajpagent.NativeDirect {
+		query, cancel := context.WithTimeout(ctx, 20*time.Second)
+		stop := context.AfterFunc(s.operationContext, cancel)
+		if err := s.operationContext.Err(); err != nil {
+			runtime.discovery.err = err
+		} else {
+			runtime.discovery.err = s.readSnajpagentNewModelMembership(query, receipt.Request)
+		}
+		stop()
+		cancel()
 	}
-	stop()
-	cancel()
 	return run()
 }
 
@@ -251,8 +253,10 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 		spec.Worker.ManagedNewV1, _ = receipt.managedCommitment()
 	}
 	spec.Worker.GoalPolicyV1 = ids.GoalPolicyV1
-	spec.Worker.AllowPrimarySelection = request.Team == nil && request.Fork == nil && runtime.SelectionMenu != nil
+	spec.Worker.AllowPrimarySelection = !ids.NativeDirect && request.Team == nil && request.Fork == nil && runtime.SelectionMenu != nil
 	spec.Worker.NativeTeamFallback = ids.NativeTeamFallback
+	spec.Worker.NativeDirect = ids.NativeDirect
+	spec.Worker.PrimaryDaybreak = ids.PrimaryDaybreak
 	spec.Worker.IRCControl = ids.IRCControlVersion != 0
 	if request.Team != nil {
 		spec.Worker.HostContextSHA256 = request.Team.LeadContextSHA256
@@ -818,11 +822,21 @@ func snajpagentMayHaveWorker(phase sessionlaunch.Phase) bool {
 func prepareSnajpagentLeadConfig(config providerconfig.Config, identity snajpagentCreationIdentity,
 	menu *providerconfig.LaunchMenu,
 ) ([]byte, error) {
-	if identity.IRCControlVersion == 2 {
-		if identity.NativeTeamFallback {
-			return prepareSnajpagentFullFallbackConfig(config, "lead", menu)
+	if identity.NativeDirect {
+		if identity.IRCControlVersion == 2 {
+			return prepareSnajpagentFullRoleConfig(config, "lead", identity, menu)
 		}
-		return prepareSnajpagentFullIRCConfig(config, "lead")
+		if menu == nil {
+			return nil, sessionlaunch.ErrHeld
+		}
+		prepared, err := providerconfig.PrepareDirect(config, *menu, identity.PrimaryDaybreak)
+		if err != nil {
+			return nil, err
+		}
+		return snajpagentTeamIRCConfig(prepared.INI, identity.LeadIncarnation), nil
+	}
+	if identity.IRCControlVersion == 2 {
+		return prepareSnajpagentFullRoleConfig(config, "lead", identity, menu)
 	}
 	if menu == nil && identity.IRCControlVersion == 1 {
 		return prepareSnajpagentTeamIRCConfig(config, identity.LeadIncarnation, true)
@@ -850,7 +864,7 @@ func snajpagentAcceptedProvider(config providerconfig.Config, receipt snajpagent
 	if config.Primary != (providerconfig.Selection{Profile: request.Profile, Model: providerconfig.Model{ID: request.Model, Effort: request.Effort}}) {
 		return nil, sessionlaunch.ErrConflict
 	}
-	if menu == nil && identity.IRCControlVersion == 1 {
+	if !identity.NativeDirect && menu == nil && identity.IRCControlVersion == 1 {
 		return acceptedSnajpagentTeamIRCConfig(config, identity.LeadIncarnation, identity.ConfigDigest)
 	}
 	ini, err := prepareSnajpagentLeadConfig(config, identity, menu)

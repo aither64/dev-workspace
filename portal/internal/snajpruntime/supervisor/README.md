@@ -180,6 +180,15 @@ generation and waits for explicit idle confirmation. Peers use the
 goals-off contract. Resume checks the capability against the exact
 predecessor along with the config digest and existing cut.
 
+Direct subscription launches use the separate
+`snajpagent-native-direct.json` package proof and a fixed provider config.
+The worker request binds `native_direct` and the optional
+`primary_daybreak` choice to its config digest. Full Team writers also
+require the native Team proof. Every writer agrees on route and Daybreak
+consent. Direct and mixed writers use the same shared auth-directory
+proof through JOIN and peers-first RUN, and retain the same credential
+suffix in covered Resume cuts.
+
 ## Approved native contacts
 
 A contact connects two current registered lead lineages under their saved

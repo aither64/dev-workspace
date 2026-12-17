@@ -94,10 +94,14 @@ func resolveSnajpagentSelectionMenu(authority snajpagentNewAuthority) (*provider
 	if authority.SelectionMenu == "" {
 		return nil, nil
 	}
-	wire, err := authority.SelectionMenu.wire()
+	return resolveSnajpagentLaunchMenu(authority.SelectionMenu, authority.GatewayProvider, 0)
+}
+
+func resolveSnajpagentLaunchMenu(declaration snajpagentSelectionMenu, gateway string, initialProfile int) (*providerconfig.LaunchMenu, error) {
+	wire, err := declaration.wire()
 	if err != nil || len(wire.Profiles) != 2 ||
-		wire.Profiles[0].Provider != authority.GatewayProvider ||
-		wire.Profiles[1].Provider != "openai" {
+		wire.Profiles[0].Provider != gateway || wire.Profiles[1].Provider != "openai" ||
+		wire.Initial.Provider != wire.Profiles[initialProfile].Provider {
 		return nil, errSnajpagentNewAuthority
 	}
 	catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
@@ -113,7 +117,7 @@ func resolveSnajpagentSelectionMenu(authority snajpagentNewAuthority) (*provider
 		profile := providerconfig.LaunchProfile{HostProvider: provider.ID, Label: provider.Label,
 			BaseURL: provider.BaseURL, KeyFile: provider.TokenFile}
 		switch {
-		case provider.ID == authority.GatewayProvider && provider.Kind == "codex-lb":
+		case provider.ID == gateway && provider.Kind == "codex-lb":
 			profile.Native, profile.Protocol = providerconfig.Gateway, providerconfig.ProtocolResponses
 		case provider.ID == "openai" && provider.Kind == "subscription":
 			profile.Native, profile.Protocol = providerconfig.Subscription, providerconfig.ProtocolCodex
@@ -128,12 +132,6 @@ func resolveSnajpagentSelectionMenu(authority snajpagentNewAuthority) (*provider
 		}
 		menu.Profiles = append(menu.Profiles, profile)
 	}
-	initialProfile := slices.IndexFunc(menu.Profiles, func(profile providerconfig.LaunchProfile) bool {
-		return profile.HostProvider == wire.Initial.Provider
-	})
-	if initialProfile != 0 {
-		return nil, errSnajpagentNewAuthority
-	}
 	menu.Initial = providerconfig.Selection{Profile: menu.Profiles[initialProfile].Native,
 		Model: providerconfig.Model{ID: wire.Initial.Model, Effort: wire.Initial.Effort}}
 	if wire.Fallback != nil {
@@ -141,7 +139,7 @@ func resolveSnajpagentSelectionMenu(authority snajpagentNewAuthority) (*provider
 			Model: providerconfig.Model{ID: wire.Fallback.Model, Effort: wire.Fallback.Effort}, Daybreak: wire.Fallback.Daybreak,
 		}
 	}
-	revision := sha256.Sum256([]byte(string(authority.SelectionMenu) + "\x00" + catalog.Digest))
+	revision := sha256.Sum256([]byte(string(declaration) + "\x00" + catalog.Digest))
 	menu.AuthorityRevision = hex.EncodeToString(revision[:])
 	if err := menu.Validate(); err != nil {
 		return nil, errors.Join(errSnajpagentNewAuthority, err)

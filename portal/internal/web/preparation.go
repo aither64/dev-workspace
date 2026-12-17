@@ -466,9 +466,6 @@ func preparationFormWithFiles(r *http.Request, allowManagedFiles, suggestName bo
 			!allowManagedFiles && len(input.Attachments) != 0 {
 			return "", preparationInput{}, errors.New("invalid session request")
 		}
-		if _, present := r.Form["daybreak"]; present {
-			return "", preparationInput{}, errors.New("invalid session request")
-		}
 		for _, key := range []string{"uploadScope", "name", "goal", "creation_date", "model", "effort", "provider"} {
 			if _, present := r.Form[key]; !present {
 				return "", preparationInput{}, errors.New("invalid session request")

@@ -22,6 +22,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
 )
@@ -76,7 +77,11 @@ type Request struct {
 	// NativeTeamFallback binds validation to the accepted mixed v2 mode.
 	// The native launcher uses the frozen INI and the existing arguments.
 	NativeTeamFallback bool
-	IRCControl         *os.File
+	// NativeDirect and PrimaryDaybreak identify the frozen subscription
+	// primary and its explicit access-program choice.
+	NativeDirect    bool
+	PrimaryDaybreak bool
+	IRCControl      *os.File
 }
 
 // ForkWatermark is the closed source journal frontier inherited by a child.
@@ -382,6 +387,10 @@ func verifyManagedNewPolicy(ctx context.Context, req Request, owner Owner, attac
 			state.ManagedNewOffV1 == req.AllowPrimarySelection)) {
 		return errors.New("native owner did not attest effective managed New policy")
 	}
+	if req.NativeDirect && (state.Provider != string(providerconfig.Subscription) ||
+		!MatchesManagedAuthDirectory(req.AuthDirectory, state.AuthDirectory)) {
+		return errors.New("native owner did not attest the direct subscription launch")
+	}
 	current, err := terminalStatus(ctx, filepath.Join(req.Dotdir, "sessions", owner.SessionID), owner.PID)
 	if err != nil {
 		return err
@@ -401,6 +410,10 @@ func ownerStarting(err error) bool {
 func (r Request) managed() bool { return r.ManagedNewV1 != "" || r.IRCStartupPeer }
 
 func (r Request) validate() error {
+	if (r.PrimaryDaybreak && !r.NativeDirect) ||
+		(r.NativeDirect && (!r.managed() || r.NativeTeamFallback || r.AllowPrimarySelection || r.HostToolSHA256 != "" || !r.Fork.IsZero())) {
+		return errors.New("direct subscription requires an exact fixed managed owner")
+	}
 	if (r.HostTool == nil) != (r.HostToolSHA256 == "" && r.HostContextSHA256 == "") ||
 		(r.HostToolSHA256 != "" && (!lowerHex(r.HostToolSHA256, 64) || r.AllowPrimarySelection)) ||
 		(r.HostContextSHA256 != "" && (!lowerHex(r.HostContextSHA256, 64) || r.HostToolSHA256 != "" || r.IRCControl == nil || r.AllowPrimarySelection)) ||
@@ -427,7 +440,8 @@ func (r Request) validate() error {
 				return errors.New("fresh managed New cannot carry a resume cut")
 			}
 		} else if !ValidResumeCut(r.ResumeCut) || r.IRCStartupPeer != IsPeerResumeCut(r.ResumeCut) ||
-			r.HostContextSHA256 != "" && !MatchesNativeTeamResumeCut(r.ResumeCut, r.HostContextSHA256, r.IRCStartupPeer, r.NativeTeamFallback) {
+			r.NativeDirect && r.HostContextSHA256 == "" && !ResumeCutHasAuthRevision(r.ResumeCut) ||
+			r.HostContextSHA256 != "" && !MatchesNativeTeamResumeCut(r.ResumeCut, r.HostContextSHA256, r.IRCStartupPeer, r.NativeTeamFallback || r.NativeDirect) {
 			return errors.New("managed resume requires an exact stopped cut")
 		}
 	} else if r.ConfigDigest != "" || r.Cgroup != "" || r.ResumeCut != "" || r.AllowPrimarySelection ||
@@ -570,16 +584,22 @@ func IsPeerResumeCut(value string) bool {
 }
 
 // MatchesNativeTeamResumeCut checks a validated cut against the already
-// admitted mode and context. Only an exact mixed launch uses an auth revision.
-func MatchesNativeTeamResumeCut(cut, contextSHA256 string, peer, mixed bool) bool {
+// admitted mode and context. Mixed fallback and direct launches bind auth.
+func MatchesNativeTeamResumeCut(cut, contextSHA256 string, peer, enrolled bool) bool {
 	if !ValidResumeCut(cut) || !lowerHex(contextSHA256, 64) || peer != IsPeerResumeCut(cut) {
 		return false
 	}
 	parts := strings.Split(cut, ":")
 	if peer {
-		return parts[12] == contextSHA256 && (len(parts) == 14) == mixed
+		return parts[12] == contextSHA256 && (len(parts) == 14) == enrolled
 	}
-	return (len(parts) == 12) == mixed
+	return (len(parts) == 12) == enrolled
+}
+
+// ResumeCutHasAuthRevision checks the credential suffix of a validated cut.
+func ResumeCutHasAuthRevision(cut string) bool {
+	i := strings.LastIndexByte(cut, ':')
+	return i >= 0 && validAuthRevision(cut[i+1:])
 }
 
 func parseResumeUint(value string) uint64 {

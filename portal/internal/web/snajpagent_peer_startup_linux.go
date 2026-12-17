@@ -106,17 +106,17 @@ func (s *Server) startSnajpagentIRCMember(ctx context.Context, config Snajpagent
 		return err
 	}
 	provider, err := s.installedSnajpagentSelection(snajpagentNewRequest{HostProvider: receipt.Request.HostProvider,
-		Profile: providerconfig.Gateway, Model: member.Model, Effort: member.Effort})
-	if err != nil || checkInstalledSnajpagentEnrollment(ctx, provider, s.config.SnajpagentNew) != nil {
+		Profile: receipt.Request.Profile, Model: member.Model, Effort: member.Effort})
+	if err != nil || !receipt.Snajpagent.NativeDirect && checkInstalledSnajpagentEnrollment(ctx, provider, s.config.SnajpagentNew) != nil {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	installed := s.config.SnajpagentNew
-	if !s.snajpagentNewTeamActionAvailable(ctx, receipt.Snajpagent.NativeTeamFallback) {
+	if !s.snajpagentNewTeamRouteAvailable(ctx, receipt.Snajpagent) {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	var pin *SnajpagentEnrollmentPin
 	var ini []byte
-	if receipt.Snajpagent.NativeTeamFallback {
+	if receipt.Snajpagent.authBound() {
 		if _, err := s.installedSnajpagentProviderConfig(receipt); err != nil {
 			return err
 		}
@@ -128,10 +128,8 @@ func (s *Server) startSnajpagentIRCMember(ctx context.Context, config Snajpagent
 		if err := pin.sampleValid(ctx); err != nil {
 			return err
 		}
-		ini, err = prepareSnajpagentFullFallbackConfig(provider, member.Address, installed.SelectionMenu)
-	} else {
-		ini, err = prepareSnajpagentFullIRCConfig(provider, member.Address)
 	}
+	ini, err = prepareSnajpagentFullRoleConfig(provider, member.Address, receipt.Snajpagent, installed.providerMenu(receipt.Snajpagent))
 	if err != nil {
 		return err
 	}
@@ -150,7 +148,7 @@ func (s *Server) startSnajpagentIRCMember(ctx context.Context, config Snajpagent
 	if launch.ref == (supervisor.WorkerRequestRef{}) {
 		return nil
 	}
-	if pin != nil && (!s.snajpagentNewTeamActionAvailable(ctx, true) || pin.check(ctx) != nil) {
+	if pin != nil && (!s.snajpagentNewTeamRouteAvailable(ctx, receipt.Snajpagent) || pin.check(ctx) != nil) {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	// The supervisor opens this scope again to verify the issued startup.
@@ -162,7 +160,7 @@ func (s *Server) startSnajpagentIRCMember(ctx context.Context, config Snajpagent
 		return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
 	}
 	worker := *reply.Receipt
-	if pin != nil && (!s.snajpagentNewTeamActionAvailable(ctx, true) || pin.check(ctx) != nil) {
+	if pin != nil && (!s.snajpagentNewTeamRouteAvailable(ctx, receipt.Snajpagent) || pin.check(ctx) != nil) {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 
@@ -193,8 +191,8 @@ func reserveSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, ho
 		return launch, err
 	}
 	team := receipt.Request.Team
-	mixed := receipt.Snajpagent.NativeTeamFallback
-	if mixed != (pin != nil) || mixed != op.Custody.Spec.Worker.NativeTeamFallback {
+	identity := receipt.Snajpagent
+	if identity.authBound() != (pin != nil) || !identity.matchesProvider(op.Custody.Spec.Worker) {
 		return launch, teamruntime.ErrSnajpagentTeamHeld
 	}
 	slot := slices.Index(team.AddIDs, addID)
@@ -251,7 +249,7 @@ func reserveSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, ho
 		WorkingDirectory: op.Custody.Spec.Worker.WorkingDirectory, ConfigDigest: member.ConfigDigest,
 		Name: op.config.Scope.Slug + "/" + selection.Address, AddID: member.AddID, MemberIncarnation: member.Incarnation,
 		HostContext: packet, HostContextSHA256: contextDigest, IRCControl: true, IRCStartupPeer: true,
-		NativeTeamFallback: mixed}
+		NativeTeamFallback: identity.NativeTeamFallback, NativeDirect: identity.NativeDirect, PrimaryDaybreak: identity.PrimaryDaybreak}
 	ref, err := supervisor.MemberStageRef(observed, stage)
 	if err != nil {
 		return launch, err
@@ -359,7 +357,7 @@ func completeSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, l
 ) error {
 	member, found := op.member(launch.ref.Member)
 	if !found || op.Custody.Supervisor != launch.host || worker.RequestID != launch.ref.RequestID ||
-		op.Custody.Spec.Worker.NativeTeamFallback != (pin != nil) {
+		(op.Custody.Spec.Worker.NativeTeamFallback || op.Custody.Spec.Worker.NativeDirect) != (pin != nil) {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	dir := filepath.Join(op.Custody.Spec.InstanceDirectory, "members", member.Selection.Address, "dotdir")
@@ -370,9 +368,13 @@ func completeSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, l
 	}
 	defer view.Close()
 	state, err := view.NextState(ctx)
+	profile := providerconfig.Gateway
+	if op.Custody.Spec.Worker.NativeDirect {
+		profile = providerconfig.Subscription
+	}
 	if err != nil || state.Active || !state.Startup.Valid() || state.Startup.ContextSHA256 != member.HostContextSHA256 ||
 		(savedAnchor.Valid() && savedAnchor != state.Startup) ||
-		pin != nil && (!pin.matches(state) || state.Provider != string(providerconfig.Gateway) ||
+		pin != nil && (!pin.matches(state) || state.Provider != string(profile) ||
 			state.Model != member.Selection.Model || state.Effort != member.Selection.Effort) {
 		return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
 	}

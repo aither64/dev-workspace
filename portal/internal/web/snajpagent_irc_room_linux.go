@@ -62,10 +62,12 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 		}
 	}
 	var enrollment *SnajpagentEnrollmentPin
-	if !statusOnly && lead.Spec.Worker.NativeTeamFallback {
-		receipt, _, err := readSnajpagentLifecycleReceipt(config.Scope)
+	var receipt snajpagentCreationReceipt
+	if !statusOnly && (lead.Spec.Worker.NativeTeamFallback || lead.Spec.Worker.NativeDirect) {
+		var err error
+		receipt, _, err = readSnajpagentLifecycleReceipt(config.Scope)
 		if err != nil || receipt.ReceiptID != lead.Spec.ReceiptID || !matchesSnajpagentLeadCommitment(lead, receipt) ||
-			!s.snajpagentNewTeamActionAvailable(ctx, true) {
+			!s.snajpagentNewTeamRouteAvailable(ctx, receipt.Snajpagent) {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
 		if _, err := s.installedSnajpagentProviderConfig(receipt); err != nil {
@@ -111,7 +113,7 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 	if err := op.Close(ctx); err != nil {
 		return err
 	}
-	if enrollment != nil && (!s.snajpagentNewTeamActionAvailable(ctx, true) || enrollment.check(ctx) != nil) {
+	if enrollment != nil && (!s.snajpagentNewTeamRouteAvailable(ctx, receipt.Snajpagent) || enrollment.check(ctx) != nil) {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	err = exchangeSnajpagentIRCRoom(ctx, config, s.config.SnajpagentNew.HostHelper, lead, room, statusOnly)
@@ -253,6 +255,10 @@ func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervi
 				if err := op.checkInitialFullGoalRelease(ctx); err != nil {
 					return err
 				}
+			}
+			if request.Operation == supervisor.IRCRoomRun && op.Custody.Spec.Worker.NativeDirect &&
+				(scoped.CheckDirectProviderMenu == nil || scoped.CheckDirectProviderMenu(ctx) != nil) {
+				return teamruntime.ErrSnajpagentTeamHeld
 			}
 			return issue(grant)
 		},

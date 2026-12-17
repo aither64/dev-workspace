@@ -426,6 +426,24 @@ text. Rendered input retains its separate digest. A retry after ready
 binding publication reads the durable proof and preserves plan, state,
 repositories and artifacts without contacting the native owner.
 
+When you choose Codex subscription in New, the portal reads the protected
+selection menu in `/etc/dev-workspaces/snajpagent-direct.json`. The app and
+native executable require the direct package marker. The original managed
+receipt and each launch bind the fixed provider, exact role model and effort,
+and the optional explicit primary Daybreak consent. The frozen INI orders the
+gateway first for isolated Full private IRC replies and the subscription
+second. The lead and team members use the subscription for shared work.
+Only isolated private IRC replies use the gateway.
+The existing gateway menu still controls gateway-first starts.
+
+Fresh direct creation checks the installed companion and the pinned local
+enrollment. The native worker checks the subscription catalog for its actual
+account before inference and verifies the selected access program when
+Daybreak is enabled. The portal naming utility uses the chosen public
+provider through its own private invocation. Create owns the enrollment
+check and the request reservation. Any accepted attempt
+continues under its original request and receipt.
+
 Before enabling snajpagent creation, the owning lifecycle and
 supervisor paths must verify exact receipt and runtime ownership. Package
 transitions need a target capability for preserving those records and a

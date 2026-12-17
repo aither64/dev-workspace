@@ -48,6 +48,8 @@ type ircWriter struct {
 	paired             bool
 	version            byte
 	nativeTeamFallback bool
+	nativeDirect       bool
+	primaryDaybreak    bool
 	// Exact v2 commands awaiting their replies. The shared mutation slot
 	// protects the reservations, including other endpoints on this FD.
 	pendingRun            *ircRoomCommand

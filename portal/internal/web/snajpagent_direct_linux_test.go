@@ -39,8 +39,9 @@ const directFixtureGeneration = 7
 
 type snajpagentDirectFixture struct {
 	deliveryClaimFixture
-	intent        snajpagentDirectIntent
-	authDirectory sessionview.ManagedAuthDirectory
+	intent          snajpagentDirectIntent
+	authDirectory   sessionview.ManagedAuthDirectory
+	primaryProvider string
 }
 
 func newSnajpagentDirectFixture(t *testing.T) snajpagentDirectFixture {
@@ -200,9 +201,13 @@ func (f snajpagentDirectFixture) live(t *testing.T, transition *os.File, run fun
 ) (snajpagentDirectAccess, *snajpagentDirectIssue, *directLiveFixture) {
 	t.Helper()
 	calls := &directLiveFixture{}
+	provider := f.primaryProvider
+	if provider == "" {
+		provider = "gateway"
+	}
 	state := sessionview.State{
 		Sequence: f.intent.Frontier.Sequence, End: f.intent.Frontier.End, SHA256: f.intent.Frontier.SHA256,
-		ManagedNewOffV1: true, Provider: "gateway", Model: "fixture", Effort: "high",
+		ManagedNewOffV1: true, Provider: provider, Model: "fixture", Effort: "high",
 		AuthDirectory: f.authDirectory,
 		ActiveGoals:   sessionview.ActiveGoals{Owner: sessionview.Identity{SessionID: f.claim.Owner.SessionID, InstanceID: f.claim.Owner.InstanceID}},
 	}
@@ -395,9 +400,22 @@ func TestSnajpagentDirectStoresOnlyExactSettlement(t *testing.T) {
 }
 
 func TestMixedDirectRechecksEnrollmentBeforeSubmit(t *testing.T) {
+	testAuthBoundDirectRechecksEnrollment(t, false)
+}
+
+func TestSubscriptionDirectRechecksEnrollmentBeforeSubmit(t *testing.T) {
+	testAuthBoundDirectRechecksEnrollment(t, true)
+}
+
+func testAuthBoundDirectRechecksEnrollment(t *testing.T, subscription bool) {
+	t.Helper()
 	for _, change := range []string{"unchanged", "renewed", "replaced", "withdrawn", "withdrawn after Submit"} {
 		t.Run(change, func(t *testing.T) {
 			f := newSnajpagentDirectFixture(t)
+			f.primaryProvider = "gateway"
+			if subscription {
+				f.primaryProvider = "codex"
+			}
 			ctx := t.Context()
 			path := filepath.Join(t.TempDir(), "auth")
 			if err := os.Mkdir(path, 0700); err != nil {
@@ -423,7 +441,7 @@ func TestMixedDirectRechecksEnrollmentBeforeSubmit(t *testing.T) {
 				access, issue, wire := f.live(t, transition, func(w *initialInputWirePeer) error {
 					if err := w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
 						"seq": f.intent.Frontier.Sequence, "end": f.intent.Frontier.End, "sha256": f.intent.Frontier.SHA256,
-						"schema": 4, "active": false, "active_turn_id": nil, "provider": "gateway", "model": "fixture",
+						"schema": 4, "active": false, "active_turn_id": nil, "provider": f.primaryProvider, "model": "fixture",
 						"effort": "high", "service_tier": "", "active_goal_count": 0, "goal_set_revision": 0, "managed_new_off_v1": 1,
 						"managed_auth_directory_v1": initialInputFrame{"dev": fmt.Sprint(directory.Device), "ino": fmt.Sprint(directory.Inode)},
 					}}); err != nil {
@@ -488,7 +506,8 @@ func TestMixedDirectRechecksEnrollmentBeforeSubmit(t *testing.T) {
 					checkRead: context.Context.Err}
 				openLead := func(ctx context.Context) (sessionlaunch.LeadCustody, error) {
 					lead, err := d.readyLead(ctx, scope, f.admit)
-					lead.Spec.Worker.NativeTeamFallback = true
+					lead.Spec.Worker.NativeTeamFallback = !subscription
+					lead.Spec.Worker.NativeDirect = subscription
 					return lead, err
 				}
 				live, err := openSnajpagentDirectLive(ctx, &d.intent, *issue, d.checkRead, openLead)

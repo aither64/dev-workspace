@@ -37,13 +37,20 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 	}
 	for _, mode := range []string{"exact", "lost-report", "wrong-session", "wrong-config", "no-policy", "wrong-cgroup",
 		"select-exact", "select-no-policy", "select-wrong-policy", "select-both-policy", "select-malformed-policy",
-		"select-no-capability", "select-missing-revision", "select-flip-policy", "select-lost-attachment"} {
+		"select-no-capability", "select-missing-revision", "select-flip-policy", "select-lost-attachment",
+		"direct-exact", "direct-wrong-provider", "direct-wrong-directory"} {
 		t.Run(mode, func(t *testing.T) {
 			req := makeRequest(t, executable)
 			req.AuthDirectory = t.TempDir()
 			req.Environment = []string{"SNAJP_TEST_MANAGED_FRONTEND=" + mode}
 			req.Cgroup, req.ManagedNewV1 = group, managedFixtureCommitment
 			req.AllowPrimarySelection = strings.HasPrefix(mode, "select-")
+			req.NativeDirect = strings.HasPrefix(mode, "direct-")
+			if req.NativeDirect {
+				if err := os.Chmod(req.AuthDirectory, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			req.ConfigDigest = fmt.Sprintf("%x", sha256.Sum256([]byte("[agent]\nmodel = none\n")))
 			if mode == "wrong-cgroup" {
 				req.Cgroup += "/unadmitted"
@@ -67,7 +74,7 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 				t.Cleanup(func() { cleanupNativeOwner(t, owner) })
 			}
 			switch mode {
-			case "exact", "select-exact":
+			case "exact", "select-exact", "direct-exact":
 				if err != nil || owner.SessionID != observeSession || owner.InstanceID != observeInstance ||
 					owner.PID <= 0 || owner.StartTicks == 0 || owner.BootID == "" {
 					t.Fatalf("managed launch = %+v, %v", owner, err)
@@ -84,7 +91,7 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 					t.Fatalf("digest refusal = %+v, %v", owner, err)
 				}
 			default:
-				wantOwner := mode == "no-policy" || strings.HasPrefix(mode, "select-") && mode != "select-lost-attachment"
+				wantOwner := mode == "no-policy" || strings.HasPrefix(mode, "select-") && mode != "select-lost-attachment" || req.NativeDirect
 				if !errors.Is(err, ErrUncertain) || owner.SessionID != observeSession ||
 					(owner.PID > 0) != wantOwner {
 					t.Fatalf("startup refusal = %+v, %v", owner, err)
@@ -306,6 +313,9 @@ func managedFrontendFixture(mode string) int {
 	}
 	child := exec.Command(os.Args[0], "-test.run=^TestManagedNewOwnerPeer$")
 	child.Env = []string{"SNAJP_MANAGED_FIXTURE_OWNER=" + dir, "SNAJP_MANAGED_FIXTURE_MODE=" + mode}
+	if strings.HasPrefix(mode, "direct-") {
+		child.Env = append(child.Env, "SNAJP_MANAGED_FIXTURE_AUTH="+os.Args[7])
+	}
 	if allowSelection {
 		child.Env = append(child.Env, "SNAJP_MANAGED_FIXTURE_SELECT=1")
 	}
@@ -350,6 +360,20 @@ func TestManagedNewOwnerPeer(t *testing.T) {
 	}()
 	mode := os.Getenv("SNAJP_MANAGED_FIXTURE_MODE")
 	allowSelection := os.Getenv("SNAJP_MANAGED_FIXTURE_SELECT") == "1"
+	provider, authDirectory := "fixture", ""
+	if dir := os.Getenv("SNAJP_MANAGED_FIXTURE_AUTH"); dir != "" {
+		var info unix.Stat_t
+		if err := unix.Lstat(dir, &info); err != nil {
+			t.Fatal(err)
+		}
+		if mode != "direct-wrong-provider" {
+			provider = "codex"
+		}
+		if mode == "direct-wrong-directory" {
+			info.Ino++
+		}
+		authDirectory = fmt.Sprintf(`,"managed_auth_directory_v1":{"dev":"%d","ino":"%d"}`, info.Dev, info.Ino)
+	}
 	go serveManagedFixture(view, func(conn *net.UnixConn) bool {
 		hello := fixtureStateFrame(`{"type":"hello","version":1}`)
 		got := make([]byte, len(hello))
@@ -383,7 +407,7 @@ func TestManagedNewOwnerPeer(t *testing.T) {
 			settings = `,"settings_revision":"` + strings.Repeat("a", 64) + `"`
 		}
 		caps := fmt.Sprintf(`{"type":"capabilities","version":1,"session":%q,"instance":%q,"features":[%s]}`, observeSession, observeInstance, features)
-		state := fmt.Sprintf(`{"type":"state","state":{"seq":0,"end":0,"schema":4,"sha256":%q,"active":false,"provider":"fixture","model":"none","effort":"low","service_tier":""%s%s}}`, strings.Repeat("0", 64), settings, managedFlag)
+		state := fmt.Sprintf(`{"type":"state","state":{"seq":0,"end":0,"schema":4,"sha256":%q,"active":false,"provider":%q,"model":"none","effort":"low","service_tier":""%s%s%s}}`, strings.Repeat("0", 64), provider, settings, managedFlag, authDirectory)
 		_, _ = conn.Write(fixtureStateFrame(caps))
 		_, _ = conn.Write(fixtureStateFrame(state))
 		var extra [1]byte
