@@ -12,9 +12,14 @@
         next.startedAt !== identity.startedAt) throw new Error("The saved session request identity changed. Keep this page for recovery.");
     const destination = helpers.sessionURL(next);
     if (next.state === "ready" && !destination) throw new Error("Unable to confirm the recorded session destination.");
+    // Managed New has a saved input. Its lead must be proved before that input can be sent.
+    const waitingForLead = identity.backend === "snajpagent" && next.state === "paused" &&
+      next.phase === "initializing" && next.detail === "worker-issued";
     return {
       destination,
-      phase: next.phase === "initializing" && typeof next.detail === "string" && next.detail ? next.detail : phaseLabel(next),
+      phase: waitingForLead ? "The portal couldn’t confirm that the lead is ready. Your prompt is saved and hasn’t been sent." :
+        next.phase === "initializing" && typeof next.detail === "string" && next.detail ? next.detail : phaseLabel(next),
+      error: waitingForLead ? "" : next.error,
       retry: next.canRetry !== false && ["failed", "paused"].includes(next.state),
       canSetName: next.canSetName === true && ["failed", "paused"].includes(next.state),
       stopped: ["gone", "conflict", "cancelled"].includes(next.state),
@@ -105,6 +110,7 @@
     errorCopy.append(createCopyButton({getText: () => error.textContent, label: "Copy error"}));
   }).catch(() => {});
   let receipt, statusCurrent = false, retrying = false, stopped = false, pollGeneration = 0;
+  const unavailableStatusRead = new Error("Unable to read initialization status.");
   function showError(message) {
     // Replacing an unchanged text node clears the user's selection each poll.
     if (error.textContent !== message) error.textContent = message;
@@ -114,14 +120,22 @@
   async function request(url, options) {
     const response = await fetch(url, {credentials: "same-origin", cache: "no-store", ...options});
     const result = await response.json().catch(() => { throw new Error("Unable to read initialization status."); });
-    if (!response.ok) throw new Error(result.error || "Unable to read initialization status.");
+    if (!response.ok) {
+      if (requestId && identity.backend === "snajpagent" && url === endpoint && !response.redirected && response.status === 503 &&
+          (result?.code === "preparation_persistence_unconfirmed" && result.requestId === requestId ||
+            result?.error === "Service Unavailable" && result.code === undefined && result.requestId === undefined)) {
+        throw unavailableStatusRead;
+      }
+      throw new Error(result?.error || "Unable to read initialization status.");
+    }
     return result;
   }
-  function suspendStatus() {
+  function suspendStatus(unavailable = false) {
+    const keepPausedStatus = unavailable && statusCurrent && receipt?.state === "paused";
     statusCurrent = false;
     retry.hidden = retry.disabled = true;
     if (nameForm) nameForm.hidden = true;
-    showError("Unable to read initialization status.");
+    if (!keepPausedStatus) showError("Unable to read initialization status.");
   }
   function render(next, actionsCurrent = true) {
     const presentation = requestId ? preparationProgress(next, identity, sessionPreparation) : null;
@@ -144,7 +158,8 @@
       next.state === "conflict" ? "Session request needs attention" :
       next.state === "cancelled" ? "Session was not created" : "Initialization stopped";
     leaveNote.hidden = stopped || next.state === "cancelled" || presentation?.canSetName;
-    phase.textContent = requestId ? presentation.phase : next.phase;
+    const phaseText = requestId ? presentation.phase : next.phase;
+    if (phase.textContent !== phaseText) phase.textContent = phaseText;
     const startedAt = requestId ? identity.startedAt : next.startedAt;
     const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(startedAt)) / 1000));
     elapsed.textContent = Number.isFinite(seconds) ? `Elapsed: ${Math.floor(seconds / 60)}m ${seconds % 60}s` : "";
@@ -152,7 +167,7 @@
     source.hidden = !sourceURL || next.state === "running";
     if (sourceURL) source.href = sourceURL;
     else source.removeAttribute("href");
-    showError(nameStorageError || next.error || "");
+    showError(nameStorageError || (presentation?.error ?? next.error) || "");
     retry.hidden = !statusCurrent || (requestId ? !presentation.retry : !["failed", "paused"].includes(next.state));
     retry.textContent = presentation?.canSetName ? "Retry naming" : requestId ? "Retry creation" : "Retry initialization";
     retry.disabled = !statusCurrent || retrying || Boolean(nameSelection?.pending);
@@ -172,8 +187,8 @@
       if (retrying) return;
       const next = await request(endpoint, requestId ? {headers: {"X-Workspace-Preparation-Receipt": identity.receiptId}} : undefined);
       if (generation === pollGeneration) render(next);
-    } catch (_) {
-      if (generation === pollGeneration) suspendStatus();
+    } catch (failure) {
+      if (generation === pollGeneration) suspendStatus(failure === unavailableStatusRead);
     }
     finally { if (!stopped) window.setTimeout(poll, 1000); }
   }
