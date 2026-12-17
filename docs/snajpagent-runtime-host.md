@@ -302,6 +302,31 @@ the portal passes its readiness check. Startup compensation restores both
 the instance unit and command links. Keep both package roots available
 through completion and recovery.
 
+### Direct file permissions for the paired portal
+
+The paired portal reads the optional root-owned regular file
+`/etc/dev-workspaces/snajpagent-paired-files.json` for immediate Direct files
+on its exact retained writer. Install it with mode `0444`. Schema `1` requires
+`workspace_name` and `workspace_root` from the existing managed New declaration
+and the booleans `direct_upload`, `recovery` and `download`. Each is checked
+independently when used. Upload also requires the qualified native file
+continuity proof and the supported fixed typed lead. Recovery looks up exact
+previously accepted Direct inputs. Download covers proved files for active
+conversations. Ordinary A permissions and accepted New preparations use the
+original authority.
+
+Qualify the paired app and native writer on the installed file lifecycle before
+adding the companion through the site configuration. Preserve the existing
+managed New declaration and original profile. Changing only the companion
+needs no portal or worker restart. A host activation that replaces a watched
+managed declaration can interrupt live IRC even if the replacement has the
+same contents. Validate that behavior separately before a host cut.
+Withdraw `direct_upload` first and retain recovery, download and package
+roots while accepted inputs still need them. Turning off
+one read right leaves the other subject to its own check. Removing the
+companion withdraws all three paired rights. Closing New intake and restoring
+the original portal still follow the separate procedures above.
+
 ## Source verification
 
 ```sh

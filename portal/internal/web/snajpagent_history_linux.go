@@ -1148,8 +1148,6 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		hold()
 		return true
 	}
-	upload := runtime.services.protected.checkUpload
-	allowAttachments := upload != nil && upload(ctx) == nil && s.checkPairedSnajpagentDirectFiles(ctx, lead) == nil
 	allowComposer := s.snajpagentProtectedComposer() && s.config.SnajpagentNew.CheckOperator(ctx) == nil
 	runtime.publication.RLock()
 	current, err := lead.reopen(ctx, scope)
@@ -1201,6 +1199,8 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 			settingsModel, settingsEffort = request.Model, request.Effort
 		}
 	}
+	upload := s.snajpagentDirectFileChecks(lead, runtime.services.protected).upload
+	allowAttachments := upload != nil && upload(ctx) == nil && s.checkPairedSnajpagentDirectFiles(ctx, lead) == nil
 	data := pageData{
 		ProtectedLead: true, ProtectedNavigation: trackingErr == nil, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
 		ProtectedTurns:            s.snajpagentProtectedPaging() && runtime.services.protected.turns,
@@ -2362,14 +2362,15 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		// Send admission may block independently. Re-read the exact protected
 		// lead and installed pair after it, then bind the response while the
 		// original publication slot is still held.
+		download := s.snajpagentDirectFileChecks(lead, services).download
 		for i := range page.Entries {
 			if len(page.Entries[i].Attachments) == 0 {
 				continue
 			}
-			if services.checkFileDownload == nil || services.checkFileDownload(ctx) != nil {
+			if download == nil || download(ctx) != nil {
 				clearSnajpagentHistoryAttachments(page)
 			} else {
-				transport.checkPublication = services.checkFileDownload
+				transport.checkPublication = download
 			}
 			break
 		}

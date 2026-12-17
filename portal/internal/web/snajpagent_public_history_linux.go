@@ -160,7 +160,11 @@ func (s *Server) bindSnajpagentPublicHistoryPublication(transport *snajpagentHis
 	reader snajpagentPublicHistoryReader, files snajpagentPublicHistoryFiles,
 ) {
 	transport.Header().Set(snajpagentPublicHistoryHeader, snajpagentPublicHistoryVersion)
+	previousCheck := transport.checkPublication
 	transport.checkPublication = func(ctx context.Context) error {
+		if previousCheck != nil && previousCheck(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
 		witness, witnessErr := readSnajpagentPublicHistoryWitness(s.config.AuthorityDir, reader.witness.OwnerSHA256)
 		current, sourceErr := sampleSnajpagentPublicHistoryFiles(files.configPath, files.gatewayPath, files.authPath, files.directory)
 		if witnessErr != nil || witness != reader.witness || sourceErr != nil || current != files || ctx.Err() != nil {

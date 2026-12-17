@@ -66,6 +66,10 @@ func TestPairedProtectedAttachmentHoldsOriginalWriter(t *testing.T) {
 	services.checkUpload = func(ctx context.Context) error { return ctx.Err() }
 	f.server.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{
 		PackageRoot: t.TempDir(),
+		CheckDirectUpload: func(context.Context) error {
+			t.Error("original writer reached the paired upload authority")
+			return nil
+		},
 		CheckFileContinuity: func(context.Context) error {
 			t.Fatal("original writer reached the paired file qualification")
 			return nil
@@ -110,9 +114,23 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired bool) {
 		}
 	}
 	grant.turns = true
-	grant.checkUpload = check(&allowUpload)
-	grant.checkFileDownload = check(&allowDownload)
-	grant.checkFileRecovery = check(&allowRecovery)
+	downloadCheck := &grant.checkFileDownload
+	if paired {
+		pair := f.server.config.SnajpagentNew.PairedWriter
+		pair.CheckDirectUpload = check(&allowUpload)
+		pair.CheckFileRecovery = check(&allowRecovery)
+		downloadCheck = &pair.CheckFileDownload
+		// These must never authorize the paired writer after denial.
+		unexpected := func(context.Context) error {
+			t.Error("used the shared permission for the paired writer")
+			return nil
+		}
+		grant.checkUpload, grant.checkFileDownload, grant.checkFileRecovery = unexpected, unexpected, unexpected
+	} else {
+		grant.checkUpload = check(&allowUpload)
+		grant.checkFileRecovery = check(&allowRecovery)
+	}
+	*downloadCheck = check(&allowDownload)
 	scope := f.directLanding(t)
 	frontier := f.newestFrontier(t, scope)
 	base := "/uploads/s-" + f.audience.receipt.Slug
@@ -204,6 +222,21 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired bool) {
 			t.Fatalf("writer proof withdrawal broke authorized download: %d", w.Code)
 		}
 		continuity.Store(true)
+		pair := f.server.config.SnajpagentNew.PairedWriter
+		checks := 0
+		pair.CheckDirectUpload = func(ctx context.Context) error {
+			checks++
+			// The three preparation checks cover admission, selection and
+			// the claim. Withdraw when the delivery owner next checks issue.
+			if checks > 3 {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		}
+		if w := post("", file.ID, false); w.Code == http.StatusAccepted || checks != 4 || f.pins.Load() != 0 || f.connects.Load() != 0 {
+			t.Fatalf("upload withdrawal reached native issue: %d (%d grant checks)", w.Code, checks)
+		}
+		pair.CheckDirectUpload = check(&allowUpload)
 	}
 	var proved snajpagentDirectFixture
 	f.peer = func(w *initialInputWirePeer) error {
@@ -276,7 +309,7 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired bool) {
 	checkPage(false)
 	digest = originalDigest
 	var fileReads int
-	grant.checkFileDownload = func(ctx context.Context) error {
+	*downloadCheck = func(ctx context.Context) error {
 		fileReads++
 		if fileReads > 1 {
 			return sessionlaunch.ErrHeld
@@ -284,7 +317,7 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired bool) {
 		return ctx.Err()
 	}
 	checkPage(false)
-	grant.checkFileDownload = check(&allowDownload)
+	*downloadCheck = check(&allowDownload)
 	// A terminal native proof can coexist with a pending catalog claim
 	// when the acknowledgement was lost. Lifecycle reads cannot settle it.
 	ctx := t.Context()

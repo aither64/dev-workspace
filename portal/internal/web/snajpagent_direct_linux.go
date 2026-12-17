@@ -423,10 +423,11 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 		target.LookupDelivery = op.Send
 		target.Capabilities.InputDelivery = canSend
 	}
-	if runtime.services.protected.checkUpload != nil {
+	files := s.snajpagentDirectFileChecks(op.lead, runtime.services.protected)
+	if files.upload != nil {
 		target.Attachments = op
 	}
-	if runtime.services.protected.checkFileRecovery != nil {
+	if files.recovery != nil {
 		target.LookupSendAttachments = op.lookupFiles
 	}
 	return target, nil
@@ -674,6 +675,11 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 	}
 	if sentFresh && (op.checkAction(ctx) != nil || files != nil && op.checkUpload(ctx) != nil) {
 		return held, sessionlaunch.ErrHeld
+	}
+	if files != nil && request.Retry {
+		op.transport.checkPublication = op.checkFileRecovery
+	} else if files != nil && sentFresh {
+		op.transport.checkPublication = op.checkUpload
 	}
 	if isPlan {
 		op.transport.checkPublication = func(ctx context.Context) error {

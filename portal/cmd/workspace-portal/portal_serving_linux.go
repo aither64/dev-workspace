@@ -153,7 +153,14 @@ func loadServePairedSnajpagentWriter(ctx context.Context, options serveOptions, 
 	if err != nil {
 		return nil, err
 	}
-	return preparePairedSnajpagentWriter(ctx, options, authority, selection)
+	pair, err := preparePairedSnajpagentWriter(ctx, options, authority, selection)
+	if err != nil {
+		return nil, err
+	}
+	bindSnajpagentPairedFiles(pair, authority, func() ([]byte, error) {
+		return readSnajpagentAuthorityFile(snajpagentPairedFilesPath, 0)
+	})
+	return pair, nil
 }
 
 func checkInstalledSnajpagentWriter(ctx context.Context, options serveOptions, authority snajpagentNewAuthority, app string) error {

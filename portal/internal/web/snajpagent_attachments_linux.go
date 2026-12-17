@@ -70,8 +70,27 @@ func (s *Server) checkPairedSnajpagentDirectFiles(ctx context.Context, lead *sna
 	return pair.CheckFileContinuity(ctx)
 }
 
+type snajpagentDirectFileChecks struct {
+	upload, recovery, download func(context.Context) error
+}
+
+func (s *Server) snajpagentDirectFileChecks(lead *snajpagentHistoryLead, services *snajpagentProtectedHistoryServices) snajpagentDirectFileChecks {
+	installed := s.config.SnajpagentNew
+	if installed != nil && installed.PairedWriter != nil && lead != nil {
+		pair := installed.PairedWriter
+		app := lead.custody.Spec.Descriptor.AppStorePath
+		if app != "" && app != s.config.PackageRoot && app == pair.PackageRoot {
+			if lead.audience.archived || !lead.audience.lookupSend {
+				return snajpagentDirectFileChecks{}
+			}
+			return snajpagentDirectFileChecks{pair.CheckDirectUpload, pair.CheckFileRecovery, pair.CheckFileDownload}
+		}
+	}
+	return snajpagentDirectFileChecks{services.checkUpload, services.checkFileRecovery, services.checkFileDownload}
+}
+
 func (op *snajpagentWebDirect) checkUpload(ctx context.Context) error {
-	check := op.runtime.services.protected.checkUpload
+	check := op.server.snajpagentDirectFileChecks(op.lead, op.runtime.services.protected).upload
 	if check == nil || op.server.uploadStore == nil {
 		return sessionlaunch.ErrHeld
 	}
@@ -82,7 +101,7 @@ func (op *snajpagentWebDirect) checkUpload(ctx context.Context) error {
 }
 
 func (op *snajpagentWebDirect) checkFileRecovery(ctx context.Context) error {
-	check := op.runtime.services.protected.checkFileRecovery
+	check := op.server.snajpagentDirectFileChecks(op.lead, op.runtime.services.protected).recovery
 	if check == nil {
 		return sessionlaunch.ErrHeld
 	}
@@ -337,13 +356,6 @@ func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, muta
 	if runtime == nil || req.scope == "" || s.uploadStore == nil {
 		return conversation.UploadTarget{}, snajpagentFileUnavailable()
 	}
-	permission := runtime.services.protected.checkUpload
-	if req.operation == "content" {
-		permission = runtime.services.protected.checkFileDownload
-	}
-	if permission == nil || permission(ctx) != nil {
-		return conversation.UploadTarget{}, snajpagentFileUnavailable()
-	}
 	lead, err := s.openProtectedHistoryLead(ctx, scope)
 	if err != nil {
 		return conversation.UploadTarget{}, snajpagentFileUnavailable()
@@ -362,10 +374,18 @@ func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, muta
 			release()
 		}
 	}()
+	permissions := s.snajpagentDirectFileChecks(lead, runtime.services.protected)
+	permission := permissions.upload
+	if req.operation == "content" {
+		permission = permissions.download
+	}
+	if permission == nil {
+		return conversation.UploadTarget{}, snajpagentFileUnavailable()
+	}
 	grant, _ := runtime.observedHistoryGrant(scope)
 	check := func(ctx context.Context) error {
 		if ctx.Err() != nil || grant == nil || grant.scope != req.scope || grant.audience.archived ||
-			grant.audience != lead.audience || permission(ctx) != nil {
+			grant.audience != lead.audience {
 			return snajpagentFileUnavailable()
 		}
 		runtime.publication.RLock()
@@ -374,7 +394,7 @@ func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, muta
 		if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, lead.custody) {
 			return snajpagentFileUnavailable()
 		}
-		if req.operation != "content" && s.checkPairedSnajpagentDirectFiles(ctx, lead) != nil {
+		if permission(ctx) != nil || req.operation != "content" && s.checkPairedSnajpagentDirectFiles(ctx, lead) != nil {
 			return snajpagentFileUnavailable()
 		}
 		return ctx.Err()
@@ -390,7 +410,7 @@ func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, muta
 	store := &snajpagentUploadBackend{
 		Backend: &uploads.Backend{Store: s.uploadStore, ScopeID: owner.ID, BaseURL: "/uploads/s-" + slug,
 			ConversationScope: grant.scope, ReadOnly: !mutation},
-		check: check, checkDownload: runtime.services.protected.checkFileDownload,
+		check: check, checkDownload: permissions.download,
 		createScope: func(ctx context.Context) (uploads.Scope, error) {
 			return s.uploadStore.SessionScope(ctx, slug, thread, epoch)
 		},
@@ -414,7 +434,13 @@ func (b *snajpagentUploadBackend) List(ctx context.Context) ([]conversation.Uplo
 		return nil, err
 	}
 	files, err := b.Backend.List(ctx)
-	if err == nil && len(files) != 0 && !b.canDownload(ctx) {
+	if err != nil {
+		return nil, err
+	}
+	if err := b.check(ctx); err != nil {
+		return nil, err
+	}
+	if len(files) != 0 && !b.canDownload(ctx) {
 		for i := range files {
 			files[i].DownloadURL = ""
 		}
@@ -427,10 +453,16 @@ func (b *snajpagentUploadBackend) canDownload(ctx context.Context) bool {
 }
 
 func (b *snajpagentUploadBackend) projectDownload(ctx context.Context, file conversation.Upload, err error) (conversation.Upload, error) {
-	if err == nil && file.DownloadURL != "" && !b.canDownload(ctx) {
+	if err != nil {
+		return file, err
+	}
+	if err := b.check(ctx); err != nil {
+		return conversation.Upload{}, err
+	}
+	if file.DownloadURL != "" && !b.canDownload(ctx) {
 		file.DownloadURL = ""
 	}
-	return file, err
+	return file, nil
 }
 
 func (b *snajpagentUploadBackend) Status(ctx context.Context, id string) (conversation.Upload, error) {

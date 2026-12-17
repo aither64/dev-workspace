@@ -47,7 +47,7 @@ func (s *Server) snajpagentHistoryAttachments(ctx context.Context, grant *snajpa
 		return
 	}
 	ref := grant.audience.handle.Conversation
-	check := s.snajpagentHistory.services.protected.checkFileDownload
+	check := s.snajpagentDirectFileChecks(lead, s.snajpagentHistory.services.protected).download
 	if check == nil || s.uploadStore == nil || lead.transition == nil {
 		return
 	}
