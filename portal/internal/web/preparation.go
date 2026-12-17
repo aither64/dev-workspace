@@ -507,16 +507,19 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 	}
 	// Saved IDs replay their frozen input. A concurrent POST may accept this
 	// ID during discovery, so decide replay and admission under the locks below.
-	var daybreakModels []codex.Model
+	var providerModels []codex.Model
 	var discoveryErr error
-	if input.Daybreak {
+	codexDaybreak := input.Backend == "" && input.Daybreak
+	codexDirect := input.Backend == "" && input.Provider == "openai" &&
+		(input.Team.Present || strings.TrimSpace(input.Model.Value) != "")
+	if codexDaybreak || codexDirect {
 		s.operationMu.Lock()
 		_, saved := s.preparations[id]
 		s.operationMu.Unlock()
 		if !saved {
 			_, path, err := s.readPreparationUUID(id)
 			if err == nil && path == "" {
-				daybreakModels, discoveryErr = s.daybreakCreationModels(r.Context(), input.Provider)
+				providerModels, discoveryErr = s.creationProviderModels(r.Context(), input.Provider)
 			} else {
 				discoveryErr = err
 			}
@@ -530,7 +533,7 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 	defer unlockUploads()
 	s.operationMu.Lock()
 	record, exists := s.preparations[id]
-	catalogRejected, piRejected, daybreakRejected := false, false, false
+	catalogRejected, piRejected, codexSelectionRejected := false, false, false
 	digest := inputPreparationDigest(input)
 	var observed sessionPreparation
 	observe := func() (bool, error) {
@@ -591,13 +594,17 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 			preset, err = s.freezePreparationPreset(input)
 			catalogRejected = errors.Is(err, errPreparationCatalogStale)
 		}
-		if err == nil && input.Daybreak {
+		if err == nil && (codexDaybreak || codexDirect) {
 			err = discoveryErr
 			if err == nil {
 				lead := codex.ThreadSettings{Model: strings.TrimSpace(input.Model.Value), ReasoningEffort: strings.TrimSpace(input.Effort.Value)}
-				err = validateDaybreakCreationModels(daybreakModels, lead, preset)
+				if codexDaybreak {
+					err = validateDaybreakCreationModels(providerModels, lead, preset)
+				} else {
+					err = validateDirectCreationModels(providerModels, lead, preset)
+				}
 			}
-			daybreakRejected = err != nil
+			codexSelectionRejected = err != nil
 		}
 		if err == nil && input.Backend == "pi" {
 			pi, err = s.freezePiPreparation(input, preset)
@@ -645,8 +652,12 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 
 	s.operationMu.Unlock()
 	if err != nil {
-		if daybreakRejected {
-			s.writeJSON(w, http.StatusConflict, map[string]string{"requestId": id, "code": "preparation_daybreak_rejected", "error": err.Error()})
+		if codexSelectionRejected {
+			code := "preparation_provider_rejected"
+			if codexDaybreak {
+				code = "preparation_daybreak_rejected"
+			}
+			s.writeJSON(w, http.StatusConflict, map[string]string{"requestId": id, "code": code, "error": err.Error()})
 			return
 		}
 		if piRejected {

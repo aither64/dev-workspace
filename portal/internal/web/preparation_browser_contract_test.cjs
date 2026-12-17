@@ -111,6 +111,59 @@ module.exports = async () => {
     await assert.rejects(request.submit([],true),/storage/);assert.notEqual(request.draft.body,null);
     assert.notEqual(JSON.parse(saved.getItem(helpers.draftKey)).body,null);
   });
+  await test("only the unaccepted matching Pi digest rejection reopens the original draft", async () => {
+    const oldDigest = "b".repeat(64), currentDigest = "c".repeat(64);
+    for (const [provider, changes, httpStatus] of [
+      ["", {}, 409], ["codex-lb", {}, 409], ["openai", {}, 409],
+      ["openai", {requestId: otherID}, 409], ["openai", {piProviderDigest: currentDigest}, 409],
+      ["openai", {piProviderDigest: undefined}, 409], ["openai", {}, 503],
+    ]) {
+      const saved = storage(), bodies = [];
+      const options = {storage: saved, randomUUID: () => id,
+        fields: {...fields, backend: "pi", provider, piProviderDigest: oldDigest, model: "fixture", effort: "high"},
+        fetch: async (_url, request) => {
+          if (request.method !== "POST") return response({}, 404);
+          bodies.push(request.body);
+          if (bodies.length === 1) return response({requestId: id, code: "preparation_pi_settings_stale",
+            piProviderDigest: oldDigest, ...changes}, httpStatus);
+          return response({...status, backend: "pi"}, 202);
+        }};
+      const original = helpers.createRequestDraft(options);
+      original.bindScope(scope);
+      if (provider === "openai") original.update({daybreak: "true"});
+      const exact = httpStatus === 409 && Object.keys(changes).length === 0;
+      await assert.rejects(original.submit([attachment], true), error => Boolean(error.piSettingsStale) === exact);
+      const reopened = helpers.createRequestDraft({...options, randomUUID: () => assert.fail("changed identity")});
+      assert.equal(reopened.draft.body, exact ? null : bodies[0]);
+      assert.equal(reopened.draft.piProviderDigest, oldDigest);
+      assert.deepEqual(reopened.draft.scope, scope);
+      if (exact) {
+        reopened.update({piProviderDigest: currentDigest});
+        await reopened.submit([attachment], true);
+        const expected = new URLSearchParams(bodies[0]);
+        expected.set("piProviderDigest", currentDigest);
+        assert.equal(bodies[1], expected.toString());
+      } else {
+        assert.throws(() => reopened.update({piProviderDigest: currentDigest}), /Recover the saved request/);
+        await reopened.submit();
+        assert.equal(bodies[1], bodies[0]);
+      }
+    }
+  });
+  await test("Snajpagent direct enrollment refusal is editable only on a matching 409", async () => {
+    for (const [requestId, code] of [[id, 409], [otherID, 409], [id, 503]]) {
+      const draft = helpers.createRequestDraft({storage: storage(), fields: {...fields, name: "fixture"},
+        randomUUID: () => id, fetch: async () => response({requestId, code: "preparation_provider_rejected",
+          error: "Sign in to Codex for Snajpagent, or choose the gateway."}, code)});
+      draft.selectBackend("snajpagent", {provider: "openai", model: "fixture", effort: "high"});
+      draft.bindScope(scope);
+      const exact = requestId === id && code === 409;
+      await assert.rejects(draft.submit([attachment], false, true), error => Boolean(error.providerRejected) === exact);
+      assert.equal(draft.draft.body === null, exact);
+      assert.equal(draft.draft.requestId, id);
+      assert.deepEqual(draft.draft.scope, scope);
+    }
+  });
   await test("blank and custom names freeze before nonblocking POST", async () => {
     for (const name of ["", "Custom_name"]) {
       const saved = storage(); let posted;
@@ -518,6 +571,71 @@ module.exports = async () => {
     const restored = helpers.createRequestDraft(options);
     assert.equal(restored.draft.schema, 7); assert.equal(restored.draft.automaticGoals, automaticGoals);
     await restored.submit(); assert.deepEqual(bodies, [bodies[0], bodies[0]]);
+  });
+  for (const backend of ["pi", "snajpagent"]) for (const daybreak of ["", "true"]) {
+    await test(`${backend} keeps direct selection and explicit Daybreak through retry`, async () => {
+      const saved = storage(), bodies = [], piProviderDigest = "b".repeat(64);
+      const options = {storage: saved, fields: {...fields, name: "direct", provider: "codex-lb"},
+        randomUUID: () => id, fetch: async (_url, request) => {
+          if (request.method !== "POST") return response({}, 404);
+          bodies.push(request.body);
+          if (bodies.length === 1) throw Error("lost reply");
+          return response({...status, backend}, 202);
+        }};
+      const draft = helpers.createRequestDraft(options);
+      draft.selectBackend(backend, {provider: "codex-lb", model: "fixture", effort: "high",
+        team: fields.team, catalogDigest: fields.catalogDigest, piProviderDigest});
+      assert.throws(() => draft.update({daybreak: "true"}), /draft is invalid/);
+      const directDigest = "c".repeat(64);
+      draft.update({provider: "openai", model: "fixture-subscription", effort: "low", daybreak,
+        ...(backend === "pi" ? {piProviderDigest: directDigest} : {})});
+      draft.bindScope(scope);
+      await assert.rejects(draft.submit([attachment], true, true), /lost reply/);
+      const body = new URLSearchParams(bodies[0]);
+      assert.deepEqual(body.getAll("provider"), ["openai"]);
+      assert.deepEqual(body.getAll("daybreak"), daybreak ? ["true"] : []);
+      assert.equal(body.get("piProviderDigest"), backend === "pi" ? directDigest : null);
+      assert.deepEqual(body.getAll("attachmentIds"), [attachment]);
+      const restored = helpers.createRequestDraft({...options, randomUUID: () => assert.fail("changed identity")});
+      assert.throws(() => restored.update({daybreak: ""}), /Recover the saved request/);
+      await restored.submit();
+      assert.deepEqual(bodies, [bodies[0], bodies[0]]);
+    });
+  }
+  await test("new default stays separate from saved inheritance and unsent provider settings", () => {
+    const saved = storage(), options = {storage: saved, fields: {...fields, provider: "codex-lb"}, randomUUID: () => id};
+    assert.equal(helpers.createRequestDraft(options).draft.provider, "codex-lb");
+    const legacy = {...fields};
+    saved.setItem(helpers.draftKey, JSON.stringify(legacy));
+    const inherited = helpers.createRequestDraft(options);
+    assert.equal(inherited.draft.provider, "");
+    inherited.update({provider: "openai", daybreak: "true", model: "fixture-direct", effort: "low"});
+    inherited.selectBackend("pi", {provider: "codex-lb", piProviderDigest: "b".repeat(64), model: "fixture-pi", effort: "high"});
+    const reopened = helpers.createRequestDraft({...options, randomUUID: () => assert.fail("changed identity")});
+    assert.equal(reopened.draft.daybreak, "");
+    const {codex} = reopened.draft.providerChoices;
+    assert.equal(codex.provider, "openai");
+    assert.deepEqual(codex.pairs.openai, {daybreak: "true", model: "fixture-direct", effort: "low"});
+    reopened.selectBackend("codex", {provider: codex.provider, ...codex.pairs[codex.provider]});
+    assert.equal(reopened.draft.daybreak, "true");
+    assert.equal(reopened.draft.model, "fixture-direct");
+  });
+  await test("only a matching unaccepted direct refusal unlocks the selected provider draft", async () => {
+    for (const requestId of [id, otherID]) {
+      const saved = storage(), provider = "openai";
+      const draft = helpers.createRequestDraft({storage: saved, fields: {...fields, provider},
+        randomUUID: () => id, fetch: async () => response({
+          requestId, code: "preparation_provider_rejected", error: "reviewer0: Codex model is unavailable",
+        }, 409)});
+      draft.bindScope(scope);
+      await assert.rejects(draft.submit([attachment], true), error =>
+        Boolean(error.providerRejected) === (requestId === id));
+      assert.equal(draft.draft.provider, provider);
+      assert.equal(draft.draft.requestId, id);
+      assert.deepEqual(draft.draft.scope, scope);
+      if (requestId === id) assert.equal(draft.draft.body, null);
+      else assert.deepEqual(new URLSearchParams(draft.draft.body).getAll("attachmentIds"), [attachment]);
+    }
   });
   await test("old absent choice stays off and preserves exact frozen bytes and ID", async () => {
     const saved = storage();

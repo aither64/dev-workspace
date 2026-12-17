@@ -43,11 +43,11 @@
     <p data-coordination-warning class="notice warning" role="status" hidden></p>
     <section class="panel new-session">
       <div><p class="eyebrow">Start work</p><h2>New session</h2><p class="muted" data-codex-creation-guidance>Codex will decide which repositories the request affects. From {{.HostLabel}}, use <code>dev-session start &lt;short-name&gt;</code>.</p></div>
-      <form id="new-session-form" method="post" action="/sessions" class="stack">
+      <form id="new-session-form" method="post" action="/sessions" class="stack" data-new-codex-provider-default="{{.NewCodexProviderDefault}}">
         <input type="hidden" name="creation_date" value="{{.CreationDate}}">
         <label>Backend<select name="backend" data-creation-backend disabled><option value="codex" data-automatic-goals-supported="{{.CodexAutomaticGoalsSupported}}" data-supports-daybreak selected>Codex</option>{{if .PiCreation}}<option value="pi" data-automatic-goals-supported="false">Pi</option>{{end}}{{if .SnajpagentGateway}}<option value="snajpagent" {{if .SnajpagentProviderOptions}}data-creation-provider-options="{{.SnajpagentProviderOptions}}"{{else}}data-fixed-provider="{{.SnajpagentGateway}}"{{end}} data-text-only{{if .ManagedNewAttachments}} data-managed-attachments{{end}} data-cli-preview="false" data-automatic-goals-supported="{{.SnajpagentAutomaticGoalsSupported}}" data-full-automatic-goals-supported="{{.SnajpagentFullGoalsSupported}}">snajpagent</option>{{end}}</select></label>
         <p class="muted" data-pi-creation-help hidden>For Pi, select Solo and add a message or files. Leave the name blank for automatic naming. If you attach files without a message, enter a name.</p>
-        {{if .PiCreation}}<input type="hidden" name="piProviderDigest" disabled value="{{.PiCreation.Digest}}" data-pi-models="{{.PiCreation.ModelsJSON}}" data-pi-model="{{.PiCreation.Model}}" data-pi-thinking="{{.PiCreation.Thinking}}"><p class="muted" data-pi-provider hidden>Provider: {{.PiCreation.Provider}}</p>{{end}}
+        {{if .PiCreation}}<input type="hidden" name="piProviderDigest" disabled value="{{.PiCreation.Digest}}" data-legacy-digest="{{.PiCreation.Digest}}" data-pi-models="{{.PiCreation.ModelsJSON}}" data-pi-model="{{.PiCreation.Model}}" data-pi-thinking="{{.PiCreation.Thinking}}"><p class="muted" data-pi-provider hidden>Provider: {{.PiCreation.Provider}}</p>{{end}}
         <label>Initial request<textarea name="goal" required maxlength="{{.MaxMessageBytes}}" rows="5" placeholder="Describe the outcome you want…"></textarea></label>
         {{if .AgentTeams.Managed}}
         <input type="hidden" name="catalogDigest" value="{{.AgentTeams.CatalogDigest}}" data-current-catalog-digest="{{.AgentTeams.CatalogDigest}}">
@@ -58,9 +58,17 @@
         {{end}}
         <label data-creation-provider-label>Provider<select name="provider" data-creation-provider disabled><option value="">Loading providers…</option></select></label>
         <p class="muted" data-creation-provider-help></p>
+        {{if .PiCreation}}<div class="notice warning" role="status" data-pi-provider-settings-changed hidden>
+          <p>Pi provider settings have changed. Check the provider, starting team, model, and Thinking.</p>
+          <button type="button" class="quiet" data-confirm-pi-provider-settings>Use current provider settings</button>
+        </div>{{end}}
         <label class="checkbox"><input type="checkbox" name="sensitive" value="true"> Sensitive session (records stay local)</label>
         <label class="checkbox"><input type="checkbox" name="daybreak" value="true"> Enable Daybreak for the lead and starting team</label>
         <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox" checked> Browser notifications for this session</label>
+        <div class="notice warning" role="status" data-creation-daybreak-conflict hidden>
+          <p>Choose Codex subscription to enable Daybreak.</p>
+          <button type="button" class="quiet" data-clear-creation-daybreak>Turn off Daybreak</button>
+        </div>
         {{if or .CodexAutomaticGoalsSupported .SnajpagentAutomaticGoalsSupported (and .AgentTeams.Managed .SnajpagentGateway)}}
         <div data-automatic-goals{{if not .CodexAutomaticGoalsSupported}} hidden{{end}}>
           <label class="checkbox"><input name="automaticGoals" type="checkbox"{{if or .CodexAutomaticGoalsSupported .SnajpagentAutomaticGoalsSupported}} checked{{end}}> Manage goals automatically</label>

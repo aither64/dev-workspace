@@ -1865,20 +1865,37 @@ func (s *Server) validateCreationModels(ctx context.Context, receipt creationRec
 }
 
 func (s *Server) validateDaybreakCreation(ctx context.Context, provider string, lead codex.ThreadSettings, preset *teamruntime.Preset) error {
-	models, err := s.daybreakCreationModels(ctx, provider)
+	models, err := s.creationProviderModels(ctx, provider)
 	if err != nil {
 		return err
 	}
 	return validateDaybreakCreationModels(models, lead, preset)
 }
 
-func (s *Server) daybreakCreationModels(ctx context.Context, provider string) ([]codex.Model, error) {
+func (s *Server) creationProviderModels(ctx context.Context, provider string) ([]codex.Model, error) {
 	if s.config.Codex == nil {
 		return nil, errors.New("Codex model catalog is unavailable")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	return s.modelsForSession(ctx, "", provider)
+}
+
+func validateDirectCreationModels(models []codex.Model, lead codex.ThreadSettings, preset *teamruntime.Preset) error {
+	if preset == nil {
+		return validateModelMembership(models, lead, true)
+	}
+	lead.Model, lead.ReasoningEffort = preset.LeadModel, preset.LeadEffort
+	if _, err := workspacecodex.ResolveNewThreadSettings(models, lead); err != nil {
+		return fmt.Errorf("lead: %w", err)
+	}
+	for _, member := range preset.Members {
+		settings := codex.ThreadSettings{Model: member.Model, ReasoningEffort: member.Effort}
+		if _, err := workspacecodex.ResolveNewThreadSettings(models, settings); err != nil {
+			return fmt.Errorf("%s: %w", member.Address, err)
+		}
+	}
+	return nil
 }
 
 func validateDaybreakCreationModels(models []codex.Model, lead codex.ThreadSettings, preset *teamruntime.Preset) error {

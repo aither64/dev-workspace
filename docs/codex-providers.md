@@ -85,8 +85,14 @@ existing provider dialog. See [Worker provider settings](worker-provider-setting
 for the controls, inheritance, pending requests and confirmed settings.
 
 New-session, plan and fork forms show the provider directly in the form.
-**Workspace default (Codex subscription)** follows the current workspace default;
-the name in parentheses updates with the actual default. Choosing an individual
+New sessions default to `codex-lb` when the workspace offers it. Choose
+**Codex subscription** to use your subscription from the first request.
+Daybreak starts unchecked. You can enable
+it for the lead and starting team when their models and reasoning efforts
+support it on the chosen provider.
+
+**Workspace default (Codex subscription)** follows the current workspace default.
+The name in parentheses updates with the actual default. Choosing an individual
 provider pins the session to it, including when it equals the current default.
 Fork selection belongs to the new session independently of the source provider.
 You can also use:

@@ -304,6 +304,7 @@ type pageData struct {
 	ForkAvailable                bool
 	ForkInheritsSettings         bool
 	PiCreation                   *piCreationPage
+	NewCodexProviderDefault      string
 	SnajpagentGateway            string
 	SnajpagentProviderOptions    string
 	ManagedNewAttachments        bool
@@ -1467,6 +1468,11 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		SnajpagentProviderOptions:         providerOptions,
 		SnajpagentFullGoalsSupported:      (managedTeamNew || directTeamNew) && automaticGoals && s.config.SnajpagentNew.checkNativeTeamGoals(r.Context()) == nil,
 	}
+	if catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath()); err == nil {
+		if _, err := catalog.Find("codex-lb"); err == nil {
+			data.NewCodexProviderDefault = "codex-lb"
+		}
+	}
 	if data.SnajpagentGateway != "" {
 		data.ManagedNewAttachments = s.checkSnajpagentNewUpload(r.Context()) == nil
 	}
@@ -2172,8 +2178,11 @@ func (s *Server) repositories(ctx context.Context, summary *session.Summary) []r
 
 func creationDaybreak(r *http.Request) (bool, error) {
 	values, selected := r.Form["daybreak"]
-	if selected && (len(values) != 1 || values[0] != "true" || r.FormValue("backend") == "pi") {
-		return false, errors.New("Daybreak requires a Codex session and an explicit selection")
+	if selected && (len(values) != 1 || values[0] != "true") {
+		return false, errors.New("Daybreak requires an explicit selection")
+	}
+	if selected && r.FormValue("backend") == "pi" && r.FormValue("provider") != "openai" {
+		return false, errors.New("Choose Codex subscription to enable Daybreak.")
 	}
 	return selected, nil
 }

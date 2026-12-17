@@ -38,6 +38,108 @@ func preparationTestID(number int) string {
 	return fmt.Sprintf("00000000-0000-4000-8000-%012d", number)
 }
 
+func TestNewCodexDaybreakKeepsProviderChoiceAndChecksStartingMembers(t *testing.T) {
+	server := creationSettingsTestServer(t)
+	defer server.Close()
+	path := codexproviders.CatalogPath()
+	catalog, err := codexproviders.ReadCatalog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := catalog.Providers[1]
+	gateway.ID, gateway.Label = "codex-lb", "Gateway"
+	catalog.Providers = append(catalog.Providers, gateway)
+	data, err := json.Marshal(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	index := httptest.NewRecorder()
+	server.Handler().ServeHTTP(index, httptest.NewRequest(http.MethodGet, "/", nil))
+	if index.Code != http.StatusOK || !strings.Contains(index.Body.String(), `data-new-codex-provider-default="codex-lb"`) {
+		t.Fatal("New did not default to the configured codex-lb provider")
+	}
+	const discovery = `#!/bin/sh
+echo '[{"model":"model-lead","supportedReasoningEfforts":[{"reasoningEffort":"xhigh"}],"availableAccessPrograms":{"cyber":["daybreakBlue"]}},{"model":"model-review","supportedReasoningEfforts":[{"reasoningEffort":"xhigh"}],"availableAccessPrograms":{"cyber":["daybreakRed"]}}]'
+`
+	modelsPath := filepath.Join(server.config.HostProfile, "bin", "workspace-host")
+	if err := os.WriteFile(modelsPath, []byte(discovery), 0700); err != nil {
+		t.Fatal(err)
+	}
+	post := func(body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/sessions", strings.NewReader(body))
+		request.Header.Set("Accept", "application/json")
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		request.Header.Set("Origin", server.config.BaseURL)
+		reply := httptest.NewRecorder()
+		server.Handler().ServeHTTP(reply, request)
+		return reply
+	}
+	for index, provider := range []string{"openai", "codex-lb", "", "pool", "openai"} {
+		id := preparationTestID(index + 1)
+		daybreak := index != 4
+		form := url.Values{
+			"clientRequestId": {id}, "goal": {"Test chosen provider"}, "creation_date": {"2026-12-17"},
+			"team": {"lead_reviewed"}, "catalogDigest": {strings.Repeat("a", 64)},
+			"model": {"model-lead"}, "effort": {"xhigh"},
+		}
+		if provider != "" {
+			form.Set("provider", provider)
+		}
+		if daybreak {
+			form.Set("daybreak", "true")
+		}
+		body := form.Encode()
+		reply, replay := post(body), post(body)
+		var first, second preparationStatus
+		if reply.Code != http.StatusAccepted || replay.Code != http.StatusAccepted ||
+			json.Unmarshal(reply.Body.Bytes(), &first) != nil || json.Unmarshal(replay.Body.Bytes(), &second) != nil ||
+			first.RequestID != id || first.ReceiptID == "" || first.ReceiptID != second.ReceiptID {
+			t.Fatalf("provider %q original %d %s, replay %d %s", provider, reply.Code, reply.Body, replay.Code, replay.Body)
+		}
+		server.operationMu.Lock()
+		saved := server.preparations[id].Snapshot.Input
+		server.operationMu.Unlock()
+		if saved.Provider != provider || saved.Daybreak != daybreak {
+			t.Fatalf("provider %q or Daybreak changed in the accepted request", provider)
+		}
+	}
+	server.codexLimitsMu.Lock()
+	server.providerModels = nil
+	server.codexLimitsMu.Unlock()
+	if err := os.WriteFile(modelsPath, []byte(strings.Replace(discovery, `"daybreakRed"`, `"standard"`, 1)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rejectedID := preparationTestID(6)
+	body := "clientRequestId=" + rejectedID + "&goal=Unsupported+starting+member&creation_date=2026-12-17" +
+		"&team=lead_reviewed&catalogDigest=" + strings.Repeat("a", 64) +
+		"&model=model-lead&effort=xhigh&daybreak=true&provider=openai"
+	reply := post(body)
+	if reply.Code != http.StatusConflict || !strings.Contains(reply.Body.String(), "preparation_daybreak_rejected") ||
+		!strings.Contains(reply.Body.String(), rejectedID) || !strings.Contains(reply.Body.String(), "reviewer0") {
+		t.Fatalf("unsupported starting member did not get an actionable refusal: %d %s", reply.Code, reply.Body)
+	}
+	server.operationMu.Lock()
+	_, accepted := server.preparations[rejectedID]
+	server.operationMu.Unlock()
+	if accepted {
+		t.Fatal("unsupported Daybreak request published a preparation")
+	}
+	server.codexLimitsMu.Lock()
+	server.providerModels = nil
+	server.codexLimitsMu.Unlock()
+	if err := os.WriteFile(modelsPath, []byte(strings.Replace(discovery, `"model-review"`, `"other-model"`, 1)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	reply = post(strings.ReplaceAll(body, "daybreak=true&", ""))
+	if reply.Code != http.StatusConflict || !strings.Contains(reply.Body.String(), "preparation_provider_rejected") ||
+		!strings.Contains(reply.Body.String(), rejectedID) || !strings.Contains(reply.Body.String(), "reviewer0") {
+		t.Fatalf("unsupported subscription starting member was not identified: %d %s", reply.Code, reply.Body)
+	}
+}
+
 func TestSessionPreparationNamingReceivesAcceptedProvider(t *testing.T) {
 	for _, selected := range []string{"", "openai", "pool"} {
 		t.Run("provider="+selected, func(t *testing.T) {
@@ -1800,6 +1902,13 @@ func TestPreparationBackendWireIdentity(t *testing.T) {
 	}
 	if inputPreparationDigest(pi) == inputPreparationDigest(legacy) {
 		t.Fatal("Pi and Codex input identities collapsed")
+	}
+	fields.Set("provider", "openai")
+	fields.Set("daybreak", "true")
+	directPi, err := parse(fields)
+	if err != nil || directPi.Provider != "openai" || !directPi.Daybreak ||
+		inputPreparationDigest(directPi) == inputPreparationDigest(pi) {
+		t.Fatalf("Pi direct Daybreak lost parse identity: %v", err)
 	}
 	for _, invalid := range []url.Values{
 		{"daybreak": {"false"}}, {"daybreak": {"true", "true"}}, {"daybreak": {"true"}, "backend": {"pi"}, "piProviderDigest": {strings.Repeat("a", 64)}},

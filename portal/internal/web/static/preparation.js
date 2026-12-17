@@ -40,11 +40,33 @@
   // Older portal assets must refuse to edit or recover Full-team requests.
   const snajpagentTeamDraft = value => value?.schema === 9;
   const draftBackend = value => snajpagentDraft(value) ? "snajpagent" : piDraft(value) ? "pi" : "";
+  const providerID = /^(?:[a-z0-9][a-z0-9_-]{0,62})?$/;
+  const validProviderChoices = (choices) => {
+    if (!choices || typeof choices !== "object" || Array.isArray(choices)) return false;
+    return Object.entries(choices).every(([backend, saved]) =>
+      ["codex", "pi", "snajpagent"].includes(backend) && saved &&
+      typeof saved.provider === "string" && providerID.test(saved.provider) &&
+      saved.pairs && typeof saved.pairs === "object" && !Array.isArray(saved.pairs) &&
+      Object.entries(saved.pairs).every(([provider, pair]) =>
+        providerID.test(provider) && pair &&
+        typeof pair.model === "string" && typeof pair.effort === "string" &&
+        ["", "true"].includes(pair.daybreak) &&
+        (pair.piProviderDigest === undefined || backend === "pi" && /^[0-9a-f]{64}$/.test(pair.piProviderDigest))));
+  };
+  const rememberProviderChoice = (draft, next) => {
+    const backend = draftBackend(draft) || "codex";
+    const {provider, model, effort, daybreak, piProviderDigest} = draft;
+    const choices = draft.providerChoices || {};
+    const pairs = choices[backend]?.pairs || {};
+    const selection = {model, effort, daybreak, ...(piProviderDigest ? {piProviderDigest} : {})};
+    next.providerChoices = {...choices, [backend]: {provider, pairs: {...pairs, [provider]: selection}}};
+    return next;
+  };
   const shortName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/;
   const managedRequest = (value, fileCount) => (value.goal.trim() || fileCount > 0) &&
     !value.goal.trim().startsWith("/") && value.model && value.effort && value.provider;
   const validFields = (value) => fieldNames.every((key) => typeof value[key] === "string") &&
-    ["", "true"].includes(value.sensitive) && ["", "true"].includes(value.daybreak) && (value.provider === "" || /^[a-z0-9][a-z0-9_-]{0,62}$/.test(value.provider)) && /^\d{4}-\d{2}-\d{2}$/.test(value.date);
+    ["", "true"].includes(value.sensitive) && ["", "true"].includes(value.daybreak) && providerID.test(value.provider) && /^\d{4}-\d{2}-\d{2}$/.test(value.date);
   const normalizeDraft = (value) => {
     if (value?.schema === 2 && value.provider === undefined) value = {...value, provider: ""};
     if (value && value.daybreak === undefined) value = {...value, daybreak: ""};
@@ -55,6 +77,7 @@
         (value.migratedUploads !== undefined && typeof value.migratedUploads !== "boolean") ||
         (value.daybreakError !== undefined && (typeof value.daybreakError !== "string" || value.daybreakError.length > 4096)) ||
         (value.catalogRejected !== undefined && typeof value.catalogRejected !== "boolean") ||
+        (value.providerChoices !== undefined && !validProviderChoices(value.providerChoices)) ||
         (value.scope !== null && !uploadScope(value.scope)) ||
         !Array.isArray(value.attachmentIds) || value.attachmentIds.length > 50 ||
         value.attachmentIds.some((id) => typeof id !== "string" || !uuid.test(id)) ||
@@ -63,9 +86,11 @@
         (value.accepted !== null && !acceptedStatus(value.accepted, value.requestId, "", draftBackend(value)))) return null;
     const pi = piDraft(value);
     const legacyPi = value.schema === 4, managed = snajpagentDraft(value);
-    if (pi ? (value.daybreak !== "" || value.backend !== "pi" || !/^[0-9a-f]{64}$/.test(value.piProviderDigest) || !value.model || !value.effort || value.provider !== "" || legacyPi && (value.scope !== null || value.attachmentIds.length)) :
+    if (pi ? (value.backend !== "pi" || !/^[0-9a-f]{64}$/.test(value.piProviderDigest) || !value.model || !value.effort ||
+          !["", "codex-lb", "openai"].includes(value.provider) || value.daybreak && value.provider !== "openai" ||
+          legacyPi && (value.provider || value.scope !== null || value.attachmentIds.length)) :
         (Object.hasOwn(value, "piProviderDigest") || (managed ?
-          value.backend !== "snajpagent" || !value.provider || value.provider === "openai" || value.daybreak !== "" ||
+          value.backend !== "snajpagent" || !value.provider || value.daybreak && value.provider !== "openai" ||
           (snajpagentTeamDraft(value) ? !value.team || value.team === "solo" || !/^[0-9a-f]{64}$/.test(value.catalogDigest) :
             value.team !== "" || value.catalogDigest !== "") :
           Object.hasOwn(value, "backend")))) return null;
@@ -79,13 +104,15 @@
       const hasTeamFields = fields.has("team") || fields.has("catalogDigest");
       if (scalars.some((key) => fields.getAll(key).length !== 1) ||
           optional.some((key) => fields.getAll(key).length > 1) ||
-          (managed && (fields.get("backend") !== "snajpagent" || fields.has("daybreak") || hasTeamFields !== snajpagentTeamDraft(value))) ||
+          (fields.has("daybreak") && fields.get("daybreak") !== "true") ||
+          (managed && (fields.get("backend") !== "snajpagent" || hasTeamFields !== snajpagentTeamDraft(value))) ||
           [...fields.keys()].some((key) => ![...scalars, ...optional, "attachmentIds"].includes(key)) ||
           fields.get("clientRequestId") !== value.requestId ||
           (fields.has("browserNotificationsEnabled") && fields.get("browserNotificationsEnabled") !== String(value.browserNotificationsEnabled)) ||
           (Object.hasOwn(value, "automaticGoals") && fields.get("automaticGoals") !== String(value.automaticGoals)) ||
           ((!pi || !legacyPi) && fields.get("uploadScope") !== ((!managed || value.attachmentIds.length) && value.scope?.id || "")) ||
-          (pi && (fields.get("backend") !== "pi" || fields.get("piProviderDigest") !== value.piProviderDigest || fields.has("provider"))) ||
+          (pi && (fields.get("backend") !== "pi" || fields.get("piProviderDigest") !== value.piProviderDigest ||
+            fields.has("provider") !== Boolean(value.provider))) ||
           fieldNames.some((key) => (fields.get(key === "date" ? "creation_date" : key) || "") !== value[key]) ||
           JSON.stringify(fields.getAll("attachmentIds")) !== JSON.stringify(value.attachmentIds)) return null;
     } else if (value.accepted || value.attachmentIds.length) return null;
@@ -122,7 +149,7 @@
           }
         } catch (_) { /* Unreadable legacy storage cannot block this tab's draft. */ }
       }
-      const original = saved ? {...fields, ...saved} : fields;
+      const original = saved ? {...fields, ...saved, provider: saved.provider || ""} : fields;
       draft = {schema: 3, requestId: randomUUID(), ...Object.fromEntries(fieldNames.map((key) => [key, original[key] || ""])),
         browserNotificationsEnabled: original.browserNotificationsEnabled !== false, scope: null, attachmentIds: [], body: null, accepted: null, migratedUploads};
       // Only a genuinely new supported request adopts the visible default.
@@ -143,15 +170,22 @@
       const status = decoded ?? await response.json().catch(() => ({}));
       if (allowCatalogRejection && response.status === 409 && !draft.accepted && draft.body !== null && status.requestId === draft.requestId) {
         const staleCatalog = status.code === "preparation_catalog_stale" && status.catalogDigest === draft.catalogDigest;
+        const stalePiSettings = piDraft(draft) && status.code === "preparation_pi_settings_stale" &&
+          status.piProviderDigest === draft.piProviderDigest;
         const daybreakRejected = status.code === "preparation_daybreak_rejected" && draft.daybreak === "true";
-        if (staleCatalog || daybreakRejected) {
-          const message = staleCatalog ? "The starting team catalog changed. Reload the form to review your selection." : "Check the selected workers' Daybreak access.";
+        const providerRejected = status.code === "preparation_provider_rejected" && draft.provider === "openai";
+        if (staleCatalog || stalePiSettings || daybreakRejected || providerRejected) {
+          const message = staleCatalog ? "The starting team catalog changed. Reload the form to review your selection." :
+            stalePiSettings ? "Pi provider settings have changed. Review your selection." :
+            providerRejected ? "Check the model and reasoning effort for each starting worker." : "Check the selected workers' Daybreak access.";
           const error = new Error(typeof status.error === "string" && status.error ? status.error.slice(0, 4096) : message);
           const next = {...draft, body: null, attachmentIds: [], ...(staleCatalog ? {catalogRejected: true} : {daybreakError: error.message})};
           verifyWrite(storage, draftKey, JSON.stringify(next));
           draft = next;
           error.catalogRejected = staleCatalog;
+          error.piSettingsStale = stalePiSettings;
           error.daybreakRejected = daybreakRejected;
+          error.providerRejected = providerRejected;
           throw error;
         }
       }
@@ -186,6 +220,9 @@
       update(fields) {
         if (draft.body !== null) throw new Error("Recover the saved request before starting another session.");
         const next = {...draft, browserNotificationsEnabled: fields.browserNotificationsEnabled ?? draft.browserNotificationsEnabled, ...Object.fromEntries(fieldNames.map((key) => [key, fields[key] ?? draft[key]]))};
+        if (next.provider !== draft.provider) rememberProviderChoice(draft, next);
+        if (piDraft(draft) && Object.hasOwn(fields, "piProviderDigest")) next.piProviderDigest = fields.piProviderDigest;
+        if (draft.schema === 4 && next.provider) next.schema = 5;
         if (Object.hasOwn(fields, "automaticGoals")) {
           if (piDraft(draft) || typeof fields.automaticGoals !== "boolean") throw new Error("The session draft is invalid.");
           if (!snajpagentDraft(draft)) next.schema = 6;
@@ -210,23 +247,25 @@
         }
         if (fields.team !== undefined) Object.assign(next, {team: fields.team, catalogDigest: fields.catalogDigest});
         if (backend === "pi") {
-          Object.assign(next, {backend, daybreak: "", piProviderDigest: fields.piProviderDigest, provider: "", model: fields.model, effort: fields.effort});
+          Object.assign(next, {backend, daybreak: fields.daybreak || "", piProviderDigest: fields.piProviderDigest,
+            provider: fields.provider || "", model: fields.model, effort: fields.effort});
         } else if (backend === "snajpagent") {
           if (attachmentCount !== 0 && !managedFiles) throw new Error("The session draft is invalid.");
           Object.assign(next, {schema: fields.team ? 9 : 8, backend, team: fields.team || "", catalogDigest: fields.catalogDigest || "",
-            daybreak: "", provider: fields.provider, model: fields.model, effort: fields.effort});
+            daybreak: fields.daybreak || "", provider: fields.provider, model: fields.model, effort: fields.effort});
           if (Object.hasOwn(fields, "automaticGoals")) {
             if (typeof fields.automaticGoals !== "boolean") throw new Error("The session draft is invalid.");
             next.automaticGoals = fields.automaticGoals;
           }
         } else {
-          Object.assign(next, {model: fields.model, effort: fields.effort, provider: fields.provider || ""});
+          Object.assign(next, {model: fields.model, effort: fields.effort,
+            provider: fields.provider || "", daybreak: fields.daybreak || ""});
           if (Object.hasOwn(fields, "automaticGoals")) {
             if (typeof fields.automaticGoals !== "boolean") throw new Error("The session draft is invalid.");
             next.schema = 6; next.automaticGoals = fields.automaticGoals;
           }
         }
-        const normalized = normalizeDraft(next);
+        const normalized = normalizeDraft(rememberProviderChoice(draft, next));
         if (!normalized) throw new Error("Pi is unavailable for this workspace.");
         verifyWrite(storage, draftKey, JSON.stringify(normalized)); draft = normalized;
       },
