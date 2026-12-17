@@ -283,26 +283,41 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		requireCommunicationExpired: options.DrainSample != nil, team: teamRead}
 	services := snajpagentArchiveServices{host: host, hostRoot: installed.HostStateRoot, gateway: options.GatewayProvider,
 		authDirectory: installed.AuthDirectory, storeVersion: installed.deliveryStoreVersion(), turns: installed.ManagedSessionV1}
-	sample, err := server.preflightSnajpagentArchive(ctx, archiveRequest, access, services)
-	if err != nil || check(ctx) != nil {
-		return zero, errors.Join(err, sessionlaunch.ErrHeld)
-	}
+	var teamCheck func(context.Context) error
 	if team != nil {
-		teamCheck := func(ctx context.Context) error {
+		teamCheck = func(ctx context.Context) error {
 			if check(ctx) != nil || installed.CheckTeam(ctx) != nil || !server.archiveLocksCurrent(scope.Slug, locks) {
 				return sessionlaunch.ErrHeld
 			}
 			return teamRead.verify(ctx, teamRead.original, binding)
 		}
+		if teamRead.roster.RoomIRC != nil {
+			fresh, err := inspectSnajpagentArchiveBoundary(ctx, host, lead, teamCheck)
+			if err != nil {
+				return zero, err
+			}
+			services.running = &fresh
+		}
+	}
+	sample, err := server.preflightSnajpagentArchive(ctx, archiveRequest, access, services)
+	if err != nil || check(ctx) != nil {
+		return zero, errors.Join(err, sessionlaunch.ErrHeld)
+	}
+	if team != nil {
 		var previous *SnajpagentArchiveCohort
 		if team.previous != nil {
 			previous = team.previous.Cohort
 		}
-		var attempts archiveTeamAttempts
-		team.cohort, attempts, err = sampleSnajpagentArchiveMembers(ctx, services, scope, lead, sample, teamRead.roster, previous, teamCheck)
+		cohort, attempts, err := sampleSnajpagentArchiveMembers(ctx, services, scope, lead, sample, teamRead.roster, previous, teamCheck)
 		if err != nil || teamCheck(ctx) != nil {
 			return zero, errors.Join(err, sessionlaunch.ErrHeld)
 		}
+		if services.running != nil {
+			if _, err := inspectSnajpagentArchiveBoundary(ctx, host, lead, teamCheck); err != nil {
+				return zero, err
+			}
+		}
+		team.cohort = cohort
 		if team.previous != nil {
 			team.reconciled, err = reconcileSnajpagentArchiveCohort(ctx, options, scope, *team.previous, sample, team.cohort,
 				teamRead, attempts, contactsClosed, teamCheck)

@@ -81,6 +81,7 @@ type snajpagentArchiveHost interface {
 
 type snajpagentArchiveServices struct {
 	host              snajpagentArchiveHost
+	running           *hostcontroller.HostObservation // Only within one passive Full sample.
 	hostRoot, gateway string
 	authDirectory     string
 	storeVersion      int
@@ -615,6 +616,7 @@ func snajpagentArchiveDirectSequence(ref agentbackend.ConversationRef, lead sess
 type snajpagentArchiveCurrentHost struct {
 	snajpagentArchiveHost
 	invocation hostcontroller.InvocationRef
+	running    *hostcontroller.HostObservation
 	check      func(context.Context) error
 }
 
@@ -622,7 +624,40 @@ func (h snajpagentArchiveCurrentHost) Inspect(ctx context.Context, request hostc
 	if request != h.invocation.RequestRef || h.check(ctx) != nil {
 		return hostcontroller.HostObservation{}, sessionlaunch.ErrHeld
 	}
+	if h.running != nil {
+		if h.running.InvocationRef != h.invocation {
+			return hostcontroller.HostObservation{}, sessionlaunch.ErrHeld
+		}
+		return *h.running, nil
+	}
 	return h.InspectCurrent(ctx, h.invocation)
+}
+
+// inspectSnajpagentArchiveBoundary proves the retained host and lead afresh.
+// The observation can cover only the passive checks between these boundaries.
+func inspectSnajpagentArchiveBoundary(ctx context.Context, host snajpagentArchiveHost, lead sessionlaunch.LeadCustody,
+	check func(context.Context) error,
+) (hostcontroller.HostObservation, error) {
+	var zero hostcontroller.HostObservation
+	if check(ctx) != nil || host.ValidateRequest(lead.Spec.Descriptor, lead.Host) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	fresh, err := host.InspectCurrent(ctx, lead.Running.InvocationRef)
+	if err != nil || fresh != lead.Running || fresh.Outcome != hostcontroller.Running {
+		return zero, sessionlaunch.ErrHeld
+	}
+	current := snajpagentArchiveCurrentHost{snajpagentArchiveHost: host, invocation: lead.Running.InvocationRef, check: check}
+	if _, err := verifySnajpagentRunningOwner(ctx, current, lead, fresh); err != nil || check(ctx) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	return fresh, nil
+}
+
+func (h snajpagentArchiveCurrentHost) verifyOwner(ctx context.Context, lead sessionlaunch.LeadCustody) (string, error) {
+	if h.check(ctx) != nil || h.ValidateRequest(lead.Spec.Descriptor, lead.Host) != nil {
+		return "", sessionlaunch.ErrHeld
+	}
+	return verifySnajpagentHistoryOwner(ctx, h, lead)
 }
 
 func (h snajpagentArchiveCurrentHost) ObserveReady(ctx context.Context, descriptor supervisor.Descriptor,
@@ -649,13 +684,8 @@ func verifySnajpagentArchiveIdle(ctx context.Context, services snajpagentArchive
 	verifySettled func(context.Context, ownerlaunch.JournalSnapshot, string, sessionview.State) error,
 	menu *providerconfig.LaunchMenu, fork *history.ForkPageOrigin, queueCut *ownerlaunch.StoppedJournalSnapshot,
 ) (ownerlaunch.StoppedJournalSnapshot, error) {
-	host := snajpagentArchiveCurrentHost{snajpagentArchiveHost: services.host, invocation: lead.Running.InvocationRef, check: check}
-	verifyOwner := func(ctx context.Context) (string, error) {
-		if check(ctx) != nil || host.ValidateRequest(lead.Spec.Descriptor, lead.Host) != nil {
-			return "", sessionlaunch.ErrHeld
-		}
-		return verifySnajpagentHistoryOwner(ctx, host, lead)
-	}
+	host := snajpagentArchiveCurrentHost{snajpagentArchiveHost: services.host, invocation: lead.Running.InvocationRef, running: services.running, check: check}
+	verifyOwner := func(ctx context.Context) (string, error) { return host.verifyOwner(ctx, lead) }
 	writer := snajpagentArchiveWriterIdle{dotdir: filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir"),
 		executable: filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), owner: lead.Owner,
 		ref: ref, initial: lead.Input, fork: fork, settled: settled, worker: lead.Spec.Worker, menu: menu, last: last,

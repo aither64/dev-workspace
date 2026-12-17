@@ -434,13 +434,8 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		return resultCohort, zeroPlan, err
 	}
 	defer func() { result = errors.Join(result, store.Close(context.WithoutCancel(ctx))) }()
-	host := snajpagentArchiveCurrentHost{snajpagentArchiveHost: services.host, invocation: lead.Running.InvocationRef, check: check}
-	verifyHost := func(ctx context.Context) (string, error) {
-		if check(ctx) != nil || host.ValidateRequest(lead.Spec.Descriptor, lead.Host) != nil {
-			return "", sessionlaunch.ErrHeld
-		}
-		return verifySnajpagentHistoryOwner(ctx, host, lead)
-	}
+	host := snajpagentArchiveCurrentHost{snajpagentArchiveHost: services.host, invocation: lead.Running.InvocationRef, running: services.running, check: check}
+	verifyHost := func(ctx context.Context) (string, error) { return host.verifyOwner(ctx, lead) }
 	resultCohort.NativeTeamFallback = lead.Spec.Worker.NativeTeamFallback
 	resultCohort.RosterSHA256 = inputdelivery.Digest(roster)
 	resultCohort.RoomIRC = roster.RoomIRC

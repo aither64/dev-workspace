@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
@@ -270,7 +271,10 @@ func newArchiveFixtureForHistory(t *testing.T, historyFixture *protectedHistoryF
 			want := snajpagentProtectedSourceRequest{dotdir: f.snapshot.Dotdir, executable: f.snapshot.Executable,
 				cgroup: f.lead.Running.ControlGroup, owner: f.snapshot.Owner, ref: f.audience.handle.Conversation,
 				policyRevision: "protected-pairs-v1", initialID: f.initialID, initialSequence: f.initialSeq, paging: true,
-				turns: f.services.turns}
+				turns: f.services.turns, startup: f.state.Startup}
+			if want.startup.Valid() {
+				want.initialID, want.initialSequence = "", 0
+			}
 			if fork := receipt.Request.Fork; fork != nil {
 				origin, err := snajpagentForkPageOrigin(*fork)
 				if err != nil {
@@ -306,10 +310,14 @@ func newArchiveFixtureForHistory(t *testing.T, historyFixture *protectedHistoryF
 					if f.readFailure != nil {
 						return history.NativePage{}, f.readFailure
 					}
-					return history.NativePage{Target: req.Target, Watermark: req.Watermark, Rows: []history.Row{
-						{ID: "original-input", Role: "user", Text: "[masked]"},
-						{ID: "reply", Role: "assistant", Text: "[masked]"},
-					}}, ctx.Err()
+					page := history.NativePage{Target: req.Target, Watermark: req.Watermark}
+					if want.startup.Sequence != f.bound.Sequence {
+						page.Rows = []history.Row{
+							{ID: "original-input", Role: "user", Text: "[masked]"},
+							{ID: "reply", Role: "assistant", Text: "[masked]"},
+						}
+					}
+					return page, ctx.Err()
 				}),
 			}, ctx.Err()
 		},
@@ -1084,6 +1092,128 @@ func TestSnajpagentArchivePreflightOneBoundedSample(t *testing.T) {
 			tryArchiveLock(t, f.server.config.TransitionLock, unix.LOCK_EX, true)
 			tryArchiveLock(t, f.runtimeLockName(".creation.lock"), unix.LOCK_SH, true)
 			tryArchiveLock(t, f.runtimeLockName(".lock"), unix.LOCK_SH, true)
+		})
+	}
+}
+
+func TestArchiveRoomLiveSampleHostBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		writers    int
+		holdWriter bool
+		holdClose  bool
+		cancel     bool
+	}{
+		{name: "one writer", writers: 1},
+		{name: "six writers including an unused peer", writers: 6},
+		{name: "last peer startup drift", writers: 6, holdWriter: true},
+		{name: "closing invocation drift", writers: 6, holdClose: true},
+		{name: "canceled during closing inspection", writers: 6, holdClose: true, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writers := make([]*archiveFixture, 0, tc.writers)
+			for i := range tc.writers {
+				peer := newSnajpagentCompositionPeer()
+				peer.owner.SessionID = fmt.Sprintf("%032x", i+1)
+				writer := newArchiveFixtureWithPeer(t, peer, 1)
+				writer.services.turns = true
+				if i != 0 {
+					writer.state.Startup = sessionview.StartupAnchor{
+						Sequence: 1, End: 200, SHA256: planDigest("startup"), ContextSHA256: planDigest("context"),
+					}
+					if i == tc.writers-1 {
+						writer.state.Startup.End, writer.state.Startup.SHA256 = writer.bound.End, writer.bound.SHA256
+						writer.bound.Sequence, writer.state.Sequence, writer.snapshot.Sequence, writer.stopped.Sequence = 1, 1, 1, 1
+						writer.state.ActiveGoals.GoalSetRevision = 1
+					}
+				}
+				writers = append(writers, writer)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+				defer cancel()
+				start := time.Now()
+				lead := writers[0]
+				host := lead.services.host
+				lead.host.inspect = func(ctx context.Context, n int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+					time.Sleep(1800 * time.Millisecond)
+					if n == 2 && tc.holdClose {
+						if tc.cancel {
+							// A reply racing cancellation must still be held.
+							cancel()
+							return fresh, nil
+						} else {
+							fresh.InvocationID = strings.Repeat("a", 32)
+						}
+					}
+					return fresh, ctx.Err()
+				}
+				checks := 0
+				check := func(ctx context.Context) error { checks++; return ctx.Err() }
+				fresh, err := inspectSnajpagentArchiveBoundary(ctx, host, lead.lead, check)
+				if err != nil {
+					t.Fatal("opening host proof:", err)
+				}
+				sampled := snajpagentArchiveCurrentHost{snajpagentArchiveHost: host, invocation: fresh.InvocationRef, running: &fresh, check: check}
+				for i, f := range writers {
+					f.lead.Running.ControlGroup = fresh.ControlGroup
+					var queues, seals, reopens int
+					f.services.queueEmpty = func(ctx context.Context, pin ownerlaunch.JournalSnapshot, group string, check func(context.Context) error) error {
+						queues++
+						if pin != f.snapshot || group != fresh.ControlGroup {
+							t.Fatal("queue used another writer's cut")
+						}
+						return check(ctx)
+					}
+					seal := f.services.snapshot
+					f.services.snapshot = func(ctx context.Context, pin ownerlaunch.JournalSnapshot, group string) (ownerlaunch.StoppedJournalSnapshot, error) {
+						seals++
+						return seal(ctx, pin, group)
+					}
+					f.beforePage = func() { time.Sleep(2 * time.Second) }
+					writer := snajpagentArchiveWriterIdle{dotdir: f.snapshot.Dotdir, executable: f.snapshot.Executable,
+						owner: f.lead.Owner, ref: f.audience.handle.Conversation, initial: f.lead.Input,
+						startup: f.state.Startup, last: f.lead.Input.Sequence, worker: f.lead.Spec.Worker, emptyQueue: true}
+					if writer.startup.Valid() {
+						writer.initial, writer.last = sessionview.Receipt{}, writer.startup.Sequence
+					}
+					hold := tc.holdWriter && i == len(writers)-1
+					if hold {
+						f.finalState = func() { f.state.Startup.ContextSHA256 = planDigest("changed context") }
+					}
+					cut, err := verifySnajpagentArchiveWriterIdle(ctx, f.services, writer,
+						func(ctx context.Context) (string, error) { return sampled.verifyOwner(ctx, lead.lead) },
+						check, func(ctx context.Context) error { reopens++; return check(ctx) },
+						func(ctx context.Context) bool { return check(ctx) == nil })
+					if hold {
+						if !errors.Is(err, sessionlaunch.ErrHeld) || cut != (ownerlaunch.StoppedJournalSnapshot{}) ||
+							f.observations != 2 || queues != 1 || reopens != 1 || seals != 0 || lead.current != 1 {
+							t.Fatalf("drifting peer proof: %v, states=%d queues=%d reopens=%d seals=%d inspections=%d",
+								err, f.observations, queues, reopens, seals, lead.current)
+						}
+						return
+					}
+					if err != nil || cut != f.stopped || queues != 1 || reopens != 1 || seals != 1 || f.detached != 2 ||
+						f.observations != 2 || f.opens.Load() != 1 || f.reads.Load() != 1 || f.closed != 1 {
+						t.Fatalf("writer %d did not finish its exact idle proof: %v, queues=%d reopens=%d seals=%d", i, err, queues, reopens, seals)
+					}
+				}
+				closed, err := inspectSnajpagentArchiveBoundary(ctx, host, lead.lead, check)
+				if tc.holdClose {
+					if !errors.Is(err, sessionlaunch.ErrHeld) || closed != (hostcontroller.HostObservation{}) || lead.current != 2 {
+						t.Fatalf("closing proof accepted drift or cancellation: %v, inspections=%d", err, lead.current)
+					}
+					return
+				}
+				wantOwnerProofs := 2*len(writers) + 2
+				if err != nil || closed != fresh || lead.current != 2 || lead.validated != wantOwnerProofs || lead.ready != wantOwnerProofs ||
+					int(lead.host.inspections.Load()) != wantOwnerProofs {
+					t.Fatalf("unexpected host proof: %v, current=%d request=%d ready=%d worker=%d", err,
+						lead.current, lead.validated, lead.ready, lead.host.inspections.Load())
+				}
+				t.Logf("%d writer cuts in %s modeled time: %d inspections, %d Ready and worker checks, %d authority callbacks",
+					len(writers), time.Since(start), lead.current, wantOwnerProofs, checks)
+			})
 		})
 	}
 }
