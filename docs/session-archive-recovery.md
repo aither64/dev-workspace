@@ -61,6 +61,9 @@ checks the selected package generation, target and lead identity again. Portal
 restart resumes the same preparation and reconciles any accepted repair message
 before sending; it does not create another archive request or repeat that repair.
 
+If the only problem is a conversation identity check, the portal checks again
+without asking the lead to repair it.
+
 A blocker that requires operator action, or three repair turns without progress,
 still needs attention. Review the reported reason and preparation details, resolve the
 blocker, then retry the accepted request. Registered service cleanup has not
