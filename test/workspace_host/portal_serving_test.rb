@@ -49,6 +49,37 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_selected_portal_uses_the_original_runtime_cluster_providers
+    with_portal_serving_fixture do |host, paths, commands|
+      serving = paths.fetch(:serving)
+      runtime = File.realpath(paths.fetch(:profile))
+      catalog_path = File.join(serving, 'share/dev-workspace/extensions.json')
+      catalog = JSON.parse(File.read(catalog_path))
+      File.write(catalog_path, JSON.generate(catalog.merge('clusterProviders' => [])))
+      host.instance_variable_get(:@env)['DEV_WORKSPACES_EXTENSION_CATALOG'] = catalog_path
+      File.write(File.join(paths.fetch(:workspace), '.dev-workspace.json'), JSON.generate(
+        'schema' => 2, 'displayLabel' => 'Development workspace',
+        'hostLabel' => 'build host', 'sshHost' => '',
+        'developmentClusterProviders' => %w[alpha beta],
+        'portal' => {'hostname' => 'fixture.workspace.example.test', 'aliases' => []}
+      ))
+      File.symlink(paths.fetch(:candidate), paths.fetch(:link))
+      host.define_singleton_method(:codex_version) { |_command| '1.2.3' }
+      host.define_singleton_method(:find_command) { |_command| '/fixture/bin/tmux' }
+      execution = []
+      host.define_singleton_method(:exec) { |_environment, *argv| execution.replace(argv) }
+
+      host.send(:run_selected_portal, ['fixture'])
+
+      assert_equal(File.join(serving, 'bin/workspace-portal'), execution.first)
+      assert_equal(runtime, execution.fetch(execution.index('--package-root') + 1))
+      assert_includes(execution, '--compatible-serving')
+      providers = execution.each_cons(2).filter_map { |flag, value| value if flag == '--cluster-provider' }
+      assert_equal(%w[alpha beta].map { |id| "#{id}=#{id.capitalize}=#{runtime}/libexec/workspace-portal/#{id}-devcluster" }, providers)
+      assert_empty(commands)
+    end
+  end
+
   def test_portal_serving_restore_keeps_the_original_explicit_stock_link
     with_portal_serving_fixture do |host, paths, commands|
       original = 'workspace-portal@.service'
@@ -240,7 +271,9 @@ class WorkspaceHostTest < Minitest::Test
         service[:state] = failed ? 'failed' : 'active'
         service[:executable] = File.join(selected ? serving : runtime, 'bin/workspace-portal')
       end
-      yield host, {profile: environment.fetch('DEV_WORKSPACES_PROFILE'), other:, unit:, candidate:, link:}, commands, service
+      paths = {profile: environment.fetch('DEV_WORKSPACES_PROFILE'), other:, unit:, candidate:, link:,
+               serving:, workspace: root}
+      yield host, paths, commands, service
     end
   end
 end

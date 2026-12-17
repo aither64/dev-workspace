@@ -2063,7 +2063,8 @@ module DevWorkspaceHost
     def run_portal(argv, runtime_package: package_root, compatible_serving: false)
       entry = instance_argument(argv, 'run-portal')
       runtime = instance_runtime(entry)
-      workspace = workspace_configuration(entry)
+      catalog = extension_catalog(runtime_package)
+      workspace = workspace_configuration(entry, catalog:)
       FileUtils.mkdir_p(runtime.fetch(:root), mode: 0o700)
       FileUtils.mkdir_p(runtime.fetch(:authority), mode: 0o700)
       environment = codex_environment(entry).merge(
@@ -2097,7 +2098,6 @@ module DevWorkspaceHost
         arguments.concat(['--ssh-host', workspace.fetch('sshHost')])
       end
       arguments << '--compatible-serving' if compatible_serving
-      catalog = compatible_serving ? extension_catalog(runtime_package) : extension_catalog
       workspace.fetch('developmentClusterProviders').each do |provider_id|
         provider = catalog.cluster_providers.fetch(provider_id)
         arguments.concat([
@@ -2332,7 +2332,7 @@ module DevWorkspaceHost
       false
     end
 
-    def workspace_configuration(entry, registered: true)
+    def workspace_configuration(entry, registered: true, catalog: nil)
       path = File.join(entry.fetch('root'), '.dev-workspace.json')
       return {
         'displayLabel' => 'Development workspace', 'hostLabel' => 'this host',
@@ -2349,7 +2349,7 @@ module DevWorkspaceHost
       expected = %w[developmentClusterProviders displayLabel hostLabel portal schema sshHost]
       providers = data['developmentClusterProviders']
       portal = data['portal']
-      available_providers = extension_catalog.cluster_providers.keys
+      available_providers = (catalog || extension_catalog).cluster_providers.keys
       unless data.is_a?(Hash) && data.keys.sort == expected && data['schema'] == 2 &&
              data['displayLabel'].is_a?(String) && !data['displayLabel'].empty? &&
              data['displayLabel'].bytesize <= 128 && data['hostLabel'].is_a?(String) &&
