@@ -67,18 +67,20 @@ func readArchiveComposerCut(ctx context.Context, store *inputdelivery.ManagedSto
 }
 
 type archiveComposerScope struct {
-	ref          agentbackend.ConversationRef
-	owner        ownerlaunch.Owner
-	binding      uint64
-	receipt      SnajpagentReceiptAdmission
-	initialID    string
-	configDigest string
-	provider     string
-	menu         *providerconfig.LaunchMenu
-	stop         stop.Settled
-	stopID       string
-	retiredStops map[string]stop.Intent
-	continuity   sessionlaunch.WriterContinuity
+	ref                           agentbackend.ConversationRef
+	owner                         ownerlaunch.Owner
+	binding                       uint64
+	receipt                       SnajpagentReceiptAdmission
+	initialID                     string
+	configDigest                  string
+	provider                      string
+	menu                          *providerconfig.LaunchMenu
+	nativeDirect, primaryDaybreak bool
+	directModel                   providerconfig.Model
+	stop                          stop.Settled
+	stopID                        string
+	retiredStops                  map[string]stop.Intent
+	continuity                    sessionlaunch.WriterContinuity
 }
 
 type archiveComposerStopHistory interface {
@@ -223,14 +225,19 @@ func (s archiveComposerScope) matchesStop(operation string, frontier inputdelive
 }
 
 func (s archiveComposerScope) matchesSettings(raw json.RawMessage) bool {
-	if _, err := snajpagentReceiptFields(raw, []string{"authority_revision", "catalog_revision", "config_digest",
-		"effort", "host_provider", "model", "provider", "selectable"}); err != nil {
+	fields, err := snajpagentReceiptFields(raw, []string{"authority_revision", "catalog_revision", "config_digest",
+		"effort", "host_provider", "model", "provider", "selectable"}, "native_direct", "primary_daybreak")
+	if err != nil || !optionalArchiveProviderFlags(fields) {
 		return false
 	}
 	var settings snajpagentSavedSelection
 	if json.Unmarshal(raw, &settings) != nil || !settings.valid() ||
-		settings.ConfigDigest != s.configDigest || settings.Selectable != (s.menu != nil) {
+		settings.ConfigDigest != s.configDigest || settings.Selectable != (s.menu != nil) ||
+		settings.NativeDirect != s.nativeDirect || settings.PrimaryDaybreak != s.primaryDaybreak {
 		return false
+	}
+	if s.nativeDirect {
+		return settings.Model == s.directModel.ID && settings.Effort == s.directModel.Effort
 	}
 	if s.menu == nil {
 		return settings.HostProvider == s.provider

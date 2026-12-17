@@ -95,8 +95,8 @@ func TestArchiveMixedRoomRetiresColdButRevivesOnlyWithOneCoveredRevision(t *test
 	lead, idle := &record.Receipt.Proof, &record.Cohort.Members[0].Receipt.Proof
 	revision, other := strings.Repeat("c", 32)+".7.8.9.10", strings.Repeat("d", 32)+".7.8.9.11"
 	for _, tc := range []struct {
-		name, lead, peer         string
-		mixed, archived, revived bool
+		name, lead, peer                           string
+		mixed, direct, daybreak, archived, revived bool
 	}{
 		{name: "both covered", lead: revision, peer: revision, mixed: true, archived: true, revived: true},
 		{name: "unused peer cold after renewal", lead: revision, mixed: true, archived: true},
@@ -104,22 +104,39 @@ func TestArchiveMixedRoomRetiresColdButRevivesOnlyWithOneCoveredRevision(t *test
 		{name: "both cold", mixed: true, archived: true},
 		{name: "independent revisions", lead: revision, peer: other, mixed: true, archived: true},
 		{name: "cold peer from old launch", lead: revision},
+		{name: "plain direct", lead: revision, peer: revision, direct: true, archived: true, revived: true},
+		{name: "direct Daybreak", lead: revision, peer: revision, direct: true, daybreak: true, archived: true, revived: true},
+		{name: "direct cold peer", lead: revision, direct: true, archived: true},
+		{name: "direct crossed revisions", lead: revision, peer: other, direct: true, daybreak: true, archived: true},
+		{name: "direct with mixed flag", lead: revision, peer: revision, mixed: true, direct: true},
+		{name: "Daybreak without direct", lead: revision, peer: revision, mixed: true, daybreak: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			record.Cohort.NativeTeamFallback = tc.mixed
+			record.Cohort.NativeDirect, record.Cohort.PrimaryDaybreak = tc.direct, tc.daybreak
 			lead.AuthRevision, lead.DirectCovered = tc.lead, tc.lead != ""
 			idle.AuthRevision, idle.DirectCovered = tc.peer, tc.peer != ""
 			scope := record.Sample.Target.Session
 			if got := record.Valid(record.OperationID, scope.Workspace, scope.Slug); got != tc.archived {
 				t.Fatalf("terminal archive validity = %v, want %v", got, tc.archived)
 			}
-			cut, err := snajpagentManagedResumeCut(record, supervisor.WorkerRequest{NativeTeamFallback: tc.mixed})
+			if !tc.archived {
+				return
+			}
+			worker := supervisor.WorkerRequest{NativeTeamFallback: tc.mixed, NativeDirect: tc.direct, PrimaryDaybreak: tc.daybreak}
+			cut, err := snajpagentManagedResumeCut(record, worker)
 			if (err == nil) != tc.revived || tc.revived && !strings.HasSuffix(cut, ":"+revision) {
 				t.Fatalf("whole-room Resume cut = %q, %v, want admissible=%v", cut, err, tc.revived)
+			}
+			worker.PrimaryDaybreak = !worker.PrimaryDaybreak
+			if _, err := snajpagentManagedResumeCut(record, worker); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatal("covered Resume accepted changed Daybreak consent", err)
 			}
 		})
 	}
 	record.Cohort.NativeTeamFallback = true
+	record.Cohort.NativeDirect, record.Cohort.PrimaryDaybreak = false, false
+	idle.AuthRevision, idle.DirectCovered = "", false
 	lead.AuthRevision, lead.DirectCovered = revision, true
 	record.Phase, record.Drained = "bound", nil
 	previous := record
@@ -140,7 +157,29 @@ func TestArchiveMixedRoomRetiresColdButRevivesOnlyWithOneCoveredRevision(t *test
 	if record.AdvancesCohort(previous) {
 		t.Fatal("a mixed covered peer advanced without a credential revision")
 	}
+}
 
+func TestArchiveDirectProviderFlagsAreOptionalTrueOnly(t *testing.T) {
+	for _, scope := range []string{"sample", "cohort"} {
+		for _, field := range []string{"native_direct", "primary_daybreak"} {
+			for _, value := range []string{"true", "false", "null", "1", `"true"`} {
+				var record SnajpagentArchiveRecord
+				input := fmt.Sprintf(`{"%s":{"%s":%s}}`, scope, field, value)
+				if err := json.Unmarshal([]byte(input), &record); (err == nil) != (value == "true") {
+					t.Fatalf("decode %s: %v", input, err)
+				}
+			}
+			var record SnajpagentArchiveRecord
+			input := fmt.Sprintf(`{"%s":{"%s":true}}`, scope, strings.ToUpper(field))
+			if err := json.Unmarshal([]byte(input), &record); err == nil {
+				t.Fatalf("accepted noncanonical provider flag %s", input)
+			}
+		}
+	}
+	legacy, err := json.Marshal(SnajpagentArchiveRecord{Cohort: &SnajpagentArchiveCohort{}})
+	if err != nil || strings.Contains(string(legacy), "native_direct") || strings.Contains(string(legacy), "primary_daybreak") {
+		t.Fatal("legacy Archive bytes acquired new fields", err)
+	}
 }
 
 func TestArchiveRoomHoldsUnmatchedWriterDirectory(t *testing.T) {

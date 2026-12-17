@@ -77,12 +77,12 @@ func TestSnajpagentMemberStagesAndRevivesOriginalIRCConfig(t *testing.T) {
 			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, ini) {
 				t.Fatalf("staging changed the committed member config: %v", err)
 			}
-			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, member, launch, nil); err != nil {
+			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, member, launch, snajpagentCreationReceipt{}); err != nil {
 				t.Fatalf("exact original member config did not pass restoration proof: %v", err)
 			}
 			crossed := launch
 			crossed.Config = snajpagentTeamIRCConfig(tc.other, member.Incarnation)
-			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, member, crossed, nil); !errors.Is(err, sessionlaunch.ErrHeld) {
+			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, member, crossed, snajpagentCreationReceipt{}); !errors.Is(err, sessionlaunch.ErrHeld) {
 				t.Fatalf("member restoration accepted the other valid projection: %v", err)
 			}
 			changed := member
@@ -205,6 +205,18 @@ func TestSnajpagentManagedResumeCutBindsPreparedCoverage(t *testing.T) {
 	cut, err = snajpagentManagedResumeCut(record, supervisor.WorkerRequest{AllowPrimarySelection: true})
 	if err != nil || cut != want+":"+record.Receipt.Proof.AuthRevision || !ownerlaunch.ValidResumeCut(cut) {
 		t.Fatalf("mixed resume cut = %q, %v", cut, err)
+	}
+	for _, daybreak := range []bool{false, true} {
+		direct := record
+		direct.Sample.NativeDirect, direct.Sample.PrimaryDaybreak = true, daybreak
+		worker := supervisor.WorkerRequest{NativeDirect: true, PrimaryDaybreak: daybreak}
+		cut, err := snajpagentManagedResumeCut(direct, worker)
+		if err != nil || cut != want+":"+record.Receipt.Proof.AuthRevision || !ownerlaunch.ValidResumeCut(cut) {
+			t.Fatalf("fixed direct Resume cut (Daybreak %t) = %q, %v", daybreak, cut, err)
+		}
+		if _, err := snajpagentManagedResumeCut(direct, supervisor.WorkerRequest{NativeDirect: true, PrimaryDaybreak: !daybreak}); !errors.Is(err, sessionlaunch.ErrHeld) {
+			t.Fatal("direct Resume accepted changed Daybreak consent", err)
+		}
 	}
 
 	for _, change := range []func(*sessionview.PrepareShutdownProof){

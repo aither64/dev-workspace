@@ -61,6 +61,17 @@ func PreflightSnajpagentArchivedResume(ctx context.Context, options SnajpagentAr
 		return "", err
 	}
 	server := Server{config: options.Config}
+	var pin *SnajpagentEnrollmentPin
+	if record.nativeDirect() {
+		pin, _, err = server.openSnajpagentDirectResumeEnrollment(ctx, scope, record)
+		if err != nil {
+			return "", err
+		}
+		defer pin.Close()
+		if err := pin.sampleValid(ctx); err != nil {
+			return "", err
+		}
+	}
 	if err := server.checkSnajpagentResumeLaunch(ctx, scope, sample, launch); err != nil {
 		return "", err
 	}
@@ -68,6 +79,9 @@ func PreflightSnajpagentArchivedResume(ctx context.Context, options SnajpagentAr
 		if _, err := server.readSnajpagentResumeTeam(ctx, scope, record, 0); err != nil {
 			return "", err
 		}
+	}
+	if pin != nil && pin.check(ctx) != nil {
+		return "", sessionlaunch.ErrHeld
 	}
 	return snajpagentArchiveDigest(record)
 }
@@ -117,8 +131,8 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
 	worker := launch.Request
 	var menu *providerconfig.LaunchMenu
-	if worker.AllowPrimarySelection || worker.NativeTeamFallback {
-		menu = installed.SelectionMenu
+	if worker.AllowPrimarySelection || worker.NativeTeamFallback || worker.NativeDirect {
+		menu = installed.providerMenu(receipt.Snajpagent)
 		if menu == nil || len(menu.Profiles) != 2 || menu.Profiles[0].Native != providerconfig.Gateway ||
 			menu.Profiles[1].Native != providerconfig.Subscription {
 			return sessionlaunch.ErrHeld
@@ -131,8 +145,9 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 		!matchesSnajpagentNewTeamWorker(worker, receipt.Request.Team) ||
 		worker.GoalPolicyV1 != receipt.Snajpagent.GoalPolicyV1 ||
 		worker.AllowPrimarySelection && (receipt.Request.Team != nil || receipt.Request.Fork != nil) ||
-		worker.NativeTeamFallback != receipt.Snajpagent.NativeTeamFallback ||
+		!receipt.Snajpagent.matchesProvider(worker) ||
 		worker.NativeTeamFallback && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil) ||
+		worker.NativeDirect && installed.checkDirectProvider(ctx) != nil ||
 		receipt.Request.Team != nil && worker.GoalPolicyV1 && installed.checkNativeTeamGoals(ctx) != nil ||
 		worker.IRCControl && (installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) {
 		return sessionlaunch.ErrHeld
@@ -158,6 +173,9 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 	if err != nil || !bytes.Equal(ini, launch.Config) {
 		return sessionlaunch.ErrHeld
 	}
+	if worker.NativeDirect {
+		return ctx.Err() // The caller holds the direct enrollment pin for this attempt.
+	}
 	if worker.NativeTeamFallback {
 		if s.checkSnajpagentProviderMenu(ctx) != nil || installed.CheckSubscriptionEnrollment == nil {
 			return sessionlaunch.ErrHeld
@@ -170,6 +188,21 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 		return s.admitInstalledSnajpagentConfig(ctx, config, receipt)
 	}
 	return checkInstalledSnajpagentEnrollment(ctx, config, installed)
+}
+
+func (s *Server) openSnajpagentDirectResumeEnrollment(ctx context.Context, scope SnajpagentReceiptScope, record SnajpagentArchiveRecord) (*SnajpagentEnrollmentPin, providerconfig.Model, error) {
+	var model providerconfig.Model
+	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
+	if err != nil || !record.nativeDirect() || !record.matchesReceiptProvider(receipt.Snajpagent) ||
+		receipt.ReceiptID != record.Sample.ReceiptID || planDigest(string(raw)) != record.Sample.ReceiptSHA256 ||
+		s.config.SnajpagentNew.checkDirectProvider(ctx) != nil {
+		return nil, model, sessionlaunch.ErrHeld
+	}
+	pin, err := s.openInstalledSnajpagentNewEnrollment(ctx, receipt)
+	if err != nil || pin == nil {
+		return nil, model, sessionlaunch.ErrHeld
+	}
+	return pin, providerconfig.Model{ID: receipt.Request.Model, Effort: receipt.Request.Effort}, nil
 }
 
 func snajpagentArchiveDigest(record SnajpagentArchiveRecord) (string, error) {
@@ -218,12 +251,15 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	fullRoom := record.Cohort != nil && record.Cohort.RoomIRC != nil
 	runningRoom := false
 	requireTeam := record.Cohort != nil
+	var enrolled *SnajpagentEnrollmentPin
+	var directModel providerconfig.Model
 	check := func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if options.Check(ctx) != nil || installed.CheckAuthority(ctx) != nil || installed.CheckHistoryPair(ctx) != nil ||
-			requireTeam && (installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) {
+			requireTeam && (installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) ||
+			enrolled != nil && (installed.checkDirectProvider(ctx) != nil || enrolled.check(ctx) != nil) {
 			return sessionlaunch.ErrHeld
 		}
 		current, err := session.PendingLifecycleProgress(scope.Workspace, scope.Slug)
@@ -299,8 +335,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	if err != nil {
 		return zero, err
 	}
-	if predecessor.Spec.Descriptor.AppStorePath != config.PackageRoot ||
-		predecessor.Spec.Worker.NativeTeamFallback != record.nativeTeamFallback() {
+	if predecessor.Spec.Descriptor.AppStorePath != config.PackageRoot || !record.matchesProvider(predecessor.Spec.Worker) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	requireTeam = requireTeam || predecessor.Spec.Worker.IRCControl
@@ -324,6 +359,16 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	cut, err := snajpagentManagedResumeCut(record, predecessor.Spec.Worker)
 	if err != nil {
 		return zero, err
+	}
+	if record.nativeDirect() {
+		enrolled, directModel, err = server.openSnajpagentDirectResumeEnrollment(ctx, scope, record)
+		if err != nil {
+			return zero, err
+		}
+		defer enrolled.Close()
+		if err := enrolled.sampleValid(ctx); err != nil {
+			return zero, err
+		}
 	}
 	if fullRoom && teamRead.roster.RoomIRC != nil && teamRead.roster.RoomIRC.State == "enabled" {
 		current, err := OpenSnajpagentTeamLead(ctx, scope, binding, admit, teamRead.verify)
@@ -355,7 +400,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		if err := checkSnajpagentArchiveCohortAttempts(ctx, scope, predecessor, teamRead, record, check); err != nil {
 			return zero, err
 		}
-		teamPins = &snajpagentResumeTeamPins{record: record, check: check, executable: sample.Journal.Executable}
+		teamPins = &snajpagentResumeTeamPins{record: record, check: check, executable: sample.Journal.Executable, enrollment: enrolled}
 		defer teamPins.close()
 		controller.ResumeTeam = &sessionlaunch.ManagedResumeTeamAdmission{Binding: teamRead.verify,
 			Check: teamPins.checkSpec, ReleaseStopped: teamPins.release, VerifyReady: teamPins.verifyReady}
@@ -453,7 +498,10 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	if err != nil || checkErr != nil {
 		return zero, errors.Join(err, checkErr)
 	}
-	if err := verifySnajpagentManagedResume(ctx, result, record.Receipt.Proof.Watermark, check); err != nil {
+	if enrolled != nil && enrolled.sampleValid(ctx) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	if err := verifySnajpagentManagedResume(ctx, result, record.Receipt.Proof.Watermark, check, enrolled, directModel); err != nil {
 		return zero, err
 	}
 	if fullRoom {
@@ -471,7 +519,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 }
 
 func verifySnajpagentManagedResume(ctx context.Context, successor sessionlaunch.LeadCustody,
-	watermark sessionview.DirectWatermark, check func(context.Context) error,
+	watermark sessionview.DirectWatermark, check func(context.Context) error, enrollment *SnajpagentEnrollmentPin, directModel providerconfig.Model,
 ) error {
 	dotdir := filepath.Join(successor.Spec.InstanceDirectory, "members", "lead", "dotdir")
 	executable := filepath.Join(successor.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
@@ -487,6 +535,8 @@ func verifySnajpagentManagedResume(ctx context.Context, successor sessionlaunch.
 	selectable := successor.Spec.Worker.AllowPrimarySelection
 	if stateErr != nil || recheckErr != nil || closeErr != nil || authorityErr != nil || state.Active || state.ActiveTurnID != "" ||
 		state.Sequence != watermark.Sequence || state.End != watermark.End || state.SHA256 != watermark.SHA256 ||
+		successor.Spec.Worker.NativeDirect && (enrollment == nil || !enrollment.matches(state) ||
+			state.Provider != string(providerconfig.Subscription) || state.Model != directModel.ID || state.Effort != directModel.Effort) ||
 		!snajpagentGoalMarkerMatches(state, successor.Spec.Worker.GoalPolicyV1, selectable) ||
 		(successor.Spec.Worker.GoalPolicyV1 &&
 			state.GoalPolicy != (sessionview.ManagedGoalPolicy{Selectable: selectable, Phase: sessionview.GoalPolicyHeld})) {
@@ -525,15 +575,15 @@ func newSnajpagentManagedResume(operation string, predecessor sessionlaunch.Lead
 }
 
 func snajpagentManagedResumeCut(record SnajpagentArchiveRecord, worker supervisor.WorkerRequest) (string, error) {
-	if worker.NativeTeamFallback != record.nativeTeamFallback() || record.Receipt == nil || record.Receipt.Status != sessionview.Prepared || !record.Receipt.ScopedFor(record.Request) {
+	if !record.matchesProvider(worker) || record.Receipt == nil || record.Receipt.Status != sessionview.Prepared || !record.Receipt.ScopedFor(record.Request) {
 		return "", sessionlaunch.ErrHeld
 	}
 	proof, journal := record.Receipt.Proof, record.LeadCut().Journal
 	if !proof.DirectCovered || proof.InitialSequence != record.Sample.InitialSequence ||
-		proof.InitialRequestID != record.Sample.InitialRequestID || (worker.AllowPrimarySelection || worker.NativeTeamFallback) != (proof.AuthRevision != "") {
+		proof.InitialRequestID != record.Sample.InitialRequestID || (worker.AllowPrimarySelection || record.authBound()) != (proof.AuthRevision != "") {
 		return "", sessionlaunch.ErrHeld
 	}
-	if worker.NativeTeamFallback {
+	if record.Cohort != nil && record.authBound() {
 		for _, member := range record.Cohort.Members {
 			if member.Receipt == nil || member.Receipt.Status != sessionview.Prepared || !member.Receipt.ScopedFor(member.Request) ||
 				!member.matchesProof(member.Receipt.Proof, true) || !member.Receipt.Proof.DirectCovered ||

@@ -407,12 +407,15 @@ func TestSnajpagentInventoryArchivedApp(t *testing.T) {
 		name      string
 		cohort    bool
 		covered   bool
+		direct    bool
 		crossedOK bool
 	}{
 		{name: "resumable solo", covered: true},
 		{name: "resumable team", cohort: true, covered: true},
 		{name: "cold team", cohort: true},
 		{name: "cold solo", crossedOK: true},
+		{name: "cold subscription Solo", direct: true},
+		{name: "covered subscription Solo", direct: true, covered: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			record := SnajpagentArchiveRecord{Receipt: &sessionview.PrepareShutdownReceipt{
@@ -421,6 +424,7 @@ func TestSnajpagentInventoryArchivedApp(t *testing.T) {
 			if tc.cohort {
 				record.Cohort = &SnajpagentArchiveCohort{}
 			}
+			record.Sample.NativeDirect = tc.direct
 			inv := retainedInventory{SnajpagentInventoryScope: SnajpagentInventoryScope{RecoveryApp: original}}
 			if !inv.canRecoverArchivedApp(original, record) {
 				t.Fatal("original app reader held")

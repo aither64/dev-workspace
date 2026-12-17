@@ -791,7 +791,7 @@ func (inv *retainedInventory) inspectCompletedNativeRemovals() error {
 			}
 			roster = decoded.Snajpagent
 		}
-		if markerFields.Selectors["input"] == "" || record.CompletedResume != nil || record.nativeTeamFallback() {
+		if markerFields.Selectors["input"] == "" || record.CompletedResume != nil || record.authBound() {
 			scope := SnajpagentReceiptScope{Workspace: inv.Workspace, WorkspaceName: inv.WorkspaceName,
 				UserStateRoot: inv.UserStateRoot, Slug: markerFields.Slug}
 			if err := inv.readRetiredArchiveIssuers(dir, scope, record, roster, markerFields.Selectors); err != nil {
@@ -823,7 +823,7 @@ func (inv *retainedInventory) readRetiredArchiveIssuers(dir string, scope Snajpa
 	raw, err = read("creation", 1<<20)
 	receipt, decodeErr := decodeSnajpagentCreationReceipt(raw, scope.WorkspaceName, scope.Workspace, scope.Slug)
 	if err != nil || decodeErr != nil || planDigest(string(raw)) != record.Sample.ReceiptSHA256 ||
-		receipt.Snajpagent.NativeTeamFallback != record.nativeTeamFallback() {
+		!record.matchesReceiptProvider(receipt.Snajpagent) {
 		return retainedInventoryUnsafe
 	}
 	if _, err := read("continuation", 64<<10); err != nil {
@@ -1146,8 +1146,15 @@ func (inv *retainedInventory) retainArchivedIssuers(scope SnajpagentReceiptScope
 	if err != nil {
 		return sessionlaunch.LeadCustody{}, err
 	}
-	if lead.Spec.Worker.NativeTeamFallback != record.nativeTeamFallback() {
+	if !record.matchesProvider(lead.Spec.Worker) {
 		return sessionlaunch.LeadCustody{}, retainedInventoryUnsafe
+	}
+	if record.nativeDirect() {
+		app := lead.Spec.Descriptor.AppStorePath
+		direct, err := supervisor.ReadNativeDirectMarker(app)
+		if err != nil || !direct {
+			return sessionlaunch.LeadCustody{}, retainedInventoryUnsafe
+		}
 	}
 	writer, err := controller.ReadWriterContinuity(inv.ctx, lead, &archive)
 	if err != nil {
@@ -1174,7 +1181,7 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 	}
 	record, finalized, err := readSnajpagentArchivedRecord(scope, tracking.ArchiveOperationID)
 	if err != nil || finalized != tracking.FinalizedAt || lead.Spec.ReceiptID != record.Sample.ReceiptID ||
-		receipt.Snajpagent.NativeTeamFallback != record.nativeTeamFallback() {
+		!record.matchesReceiptProvider(receipt.Snajpagent) {
 		return retainedInventoryUnsafe
 	}
 	roster, hasRoster := inv.rosters[scope.Slug]
@@ -1229,13 +1236,14 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 // receipt carries the stopped lead's coverage. Keep the existing same-native
 // policy for archives outside the original solo New read path.
 func (inv *retainedInventory) canRecoverArchivedApp(app string, record SnajpagentArchiveRecord) bool {
-	return app == inv.RecoveryApp || (record.Cohort == nil && !record.Receipt.Proof.DirectCovered)
+	return app == inv.RecoveryApp || (record.Cohort == nil && !record.nativeDirect() && !record.Receipt.Proof.DirectCovered)
 }
 
 // Keep foreign app recovery bounded to the established New, Fork and Plan
 // receipts. Later receipt versions can carry cohort custody without a roster.
 func (r snajpagentCreationReceipt) supportsForeignArchivedRead() bool {
-	return r.Schema == snajpagentNewReceiptSchema || r.Schema == snajpagentForkReceiptSchema || r.Schema == snajpagentPlanReceiptSchema
+	return !r.Snajpagent.NativeDirect &&
+		(r.Schema == snajpagentNewReceiptSchema || r.Schema == snajpagentForkReceiptSchema || r.Schema == snajpagentPlanReceiptSchema)
 }
 
 // A foreign app may inspect an original solo New archive without accepting
@@ -1244,7 +1252,7 @@ func (r snajpagentCreationReceipt) supportsForeignArchivedRead() bool {
 func readForeignStoppedSoloNew(app, native string, receipt snajpagentCreationReceipt, record SnajpagentArchiveRecord,
 	readNative func(string) (string, error),
 ) bool {
-	if receipt.Schema != snajpagentNewReceiptSchema || !receipt.hasInitialInput() ||
+	if receipt.Schema != snajpagentNewReceiptSchema || !receipt.hasInitialInput() || receipt.Snajpagent.NativeDirect || record.nativeDirect() ||
 		record.Phase != "drained" || record.Receipt == nil || record.Receipt.Status != sessionview.Prepared ||
 		record.Cohort != nil || record.CompletedResume != nil || readNative == nil ||
 		record.Sample.Journal.Executable != filepath.Join(app, "bin", "snajpagent") {
@@ -1260,12 +1268,16 @@ func (inv *retainedInventory) retainCohortDrain(id string, record SnajpagentArch
 		proveSnajpagentArchiveCohortFiles(inv.ctx, record, func(ctx context.Context) error { return ctx.Err() }) != nil {
 		return retainedInventoryUnsafe
 	}
-	if record.Cohort.NativeTeamFallback {
+	if record.authBound() {
 		app := record.Sample.Worker.Host.Descriptor.AppStorePath
 		base, baseErr := supervisor.ReadNativeTeamMarker(app)
-		mixed, mixedErr := supervisor.ReadNativeTeamFallbackMarker(app)
-		if baseErr != nil || mixedErr != nil || !base || !mixed ||
-			checkSnajpagentMixedArchivedMembers(inv.ctx, record, roster, inv.AuthDirectory) != nil {
+		readMarker := supervisor.ReadNativeTeamFallbackMarker
+		if record.nativeDirect() {
+			readMarker = supervisor.ReadNativeDirectMarker
+		}
+		qualified, markerErr := readMarker(app)
+		if baseErr != nil || markerErr != nil || !base || !qualified ||
+			checkSnajpagentAuthBoundArchivedMembers(inv.ctx, record, roster, inv.AuthDirectory) != nil {
 			return retainedInventoryUnsafe
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
@@ -29,12 +30,20 @@ import (
 // second, immutable idle cut. The sampled files and owner remain original.
 type SnajpagentArchiveCohort struct {
 	NativeTeamFallback bool                            `json:"native_team_fallback,omitempty"`
+	NativeDirect       bool                            `json:"native_direct,omitempty"`
+	PrimaryDaybreak    bool                            `json:"primary_daybreak,omitempty"`
 	RosterSHA256       string                          `json:"roster_sha256"`
 	AttemptsSHA256     string                          `json:"attempts_sha256"`
 	IRC                *teamruntime.SnajpagentIRCGrant `json:"irc,omitempty"`
 	RoomIRC            *teamruntime.SnajpagentIRCRoom  `json:"room_irc,omitempty"`
 	Members            []SnajpagentArchiveMemberSeal   `json:"members"`
 	Final              *SnajpagentArchiveCohortCut     `json:"final,omitempty"`
+}
+
+func (c SnajpagentArchiveCohort) providerIdentity() snajpagentCreationIdentity {
+	return snajpagentCreationIdentity{
+		NativeTeamFallback: c.NativeTeamFallback, NativeDirect: c.NativeDirect, PrimaryDaybreak: c.PrimaryDaybreak,
+	}
 }
 
 type SnajpagentArchiveMemberSeal struct {
@@ -70,8 +79,8 @@ func (m SnajpagentArchiveMemberSeal) matchesOrigin(input sessionview.Receipt, st
 		startup != nil && m.Startup == *startup)
 }
 
-func (m SnajpagentArchiveMemberSeal) matchesProof(proof sessionview.PrepareShutdownProof, mixed bool) bool {
-	return (mixed || proof.DirectCovered) && (mixed && proof.DirectCovered) == (proof.AuthRevision != "") && proof.Startup == m.Startup &&
+func (m SnajpagentArchiveMemberSeal) matchesProof(proof sessionview.PrepareShutdownProof, authBound bool) bool {
+	return (authBound || proof.DirectCovered) && (authBound && proof.DirectCovered) == (proof.AuthRevision != "") && proof.Startup == m.Startup &&
 		proof.InitialSequence == m.FirstInput.Sequence && proof.InitialRequestID == m.FirstInput.RequestID
 }
 
@@ -118,12 +127,13 @@ func (c SnajpagentArchiveCohort) valid(record SnajpagentArchiveRecord) bool {
 		!archiveFinalJournalMatches(record.Sample.Journal, record.LeadCut().Journal) {
 		return false
 	}
-	if c.NativeTeamFallback && c.RoomIRC == nil {
+	authBound := c.providerIdentity().authBound()
+	if authBound && c.RoomIRC == nil || c.NativeDirect && c.NativeTeamFallback || c.PrimaryDaybreak && !c.NativeDirect {
 		return false
 	}
 	if c.RoomIRC != nil && record.Receipt != nil && record.Receipt.Status == sessionview.Prepared {
 		proof := record.Receipt.Proof
-		if (c.NativeTeamFallback && proof.DirectCovered) != (proof.AuthRevision != "") {
+		if (authBound && proof.DirectCovered) != (proof.AuthRevision != "") {
 			return false
 		}
 	}
@@ -193,7 +203,7 @@ func (c SnajpagentArchiveCohort) valid(record SnajpagentArchiveRecord) bool {
 		switch m.Receipt.Status {
 		case sessionview.Prepared:
 			proof := m.Receipt.Proof
-			if !m.matchesProof(proof, c.NativeTeamFallback) {
+			if !m.matchesProof(proof, authBound) {
 				return false
 			}
 			readyCount++
@@ -254,7 +264,7 @@ func (r SnajpagentArchiveRecord) AdvancesCohort(previous SnajpagentArchiveRecord
 		return false
 	}
 	a, b := previous.Cohort, r.Cohort
-	if a.NativeTeamFallback != b.NativeTeamFallback || a.RosterSHA256 != b.RosterSHA256 || a.AttemptsSHA256 != b.AttemptsSHA256 || !reflect.DeepEqual(a.IRC, b.IRC) || !reflect.DeepEqual(a.RoomIRC, b.RoomIRC) || len(a.Members) != len(b.Members) ||
+	if a.providerIdentity() != b.providerIdentity() || a.RosterSHA256 != b.RosterSHA256 || a.AttemptsSHA256 != b.AttemptsSHA256 || !reflect.DeepEqual(a.IRC, b.IRC) || !reflect.DeepEqual(a.RoomIRC, b.RoomIRC) || len(a.Members) != len(b.Members) ||
 		r.Request.RequestID != previous.Request.RequestID || r.Request.Owner != previous.Request.Owner {
 		return false
 	}
@@ -437,6 +447,8 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 	host := snajpagentArchiveCurrentHost{snajpagentArchiveHost: services.host, invocation: lead.Running.InvocationRef, running: services.running, check: check}
 	verifyHost := func(ctx context.Context) (string, error) { return host.verifyOwner(ctx, lead) }
 	resultCohort.NativeTeamFallback = lead.Spec.Worker.NativeTeamFallback
+	resultCohort.NativeDirect = lead.Spec.Worker.NativeDirect
+	resultCohort.PrimaryDaybreak = lead.Spec.Worker.PrimaryDaybreak
 	resultCohort.RosterSHA256 = inputdelivery.Digest(roster)
 	resultCohort.RoomIRC = roster.RoomIRC
 	if roster.IRC != nil && roster.IRC.State != "revoked" {
@@ -470,7 +482,7 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		if err != nil || worker.Owner != ready.Worker.Owner ||
 			worker.Request.ConfigDigest != m.ConfigDigest || worker.Native.AuthDirectory != services.authDirectory ||
 			worker.Native.Dotdir != ready.Caller.Identity.Directory || worker.Request.AllowPrimarySelection ||
-			worker.Request.NativeTeamFallback != resultCohort.NativeTeamFallback ||
+			!resultCohort.providerIdentity().matchesProvider(worker.Request) ||
 			worker.Predecessor.Worker != ready.WorkerRef || worker.Predecessor.Host != lead.Supervisor {
 			return SnajpagentArchiveCohort{}, zeroPlan, errors.Join(err, sessionlaunch.ErrHeld)
 		}
@@ -525,7 +537,8 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		}
 		writer := snajpagentArchiveWriterIdle{dotdir: worker.Native.Dotdir, executable: executable, owner: ready.Worker.Owner,
 			ref: ref, initial: ready.FirstInput, startup: startup, last: last, worker: worker.Request,
-			emptyQueue: true, queueCut: queueCut, continuity: continuity}
+			directModel: providerconfig.Model{ID: m.Selection.Model, Effort: m.Selection.Effort},
+			emptyQueue:  true, queueCut: queueCut, continuity: continuity}
 		cut, err := verifySnajpagentArchiveWriterIdle(ctx, services, writer, verifyHost, check, reopen, verifyLocal)
 		if err != nil {
 			return SnajpagentArchiveCohort{}, zeroPlan, err
@@ -594,7 +607,7 @@ func reconcileSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArc
 	changed := want.Journal != sample.Journal
 	want.Journal = sample.Journal
 	newFinal := c.ReleaseGeneration() != "" && c.Final == nil
-	if c.NativeTeamFallback != cut.NativeTeamFallback || c.AttemptsSHA256 != cut.AttemptsSHA256 || len(c.Members) != len(cut.Members) || want != sample ||
+	if c.providerIdentity() != cut.providerIdentity() || c.AttemptsSHA256 != cut.AttemptsSHA256 || len(c.Members) != len(cut.Members) || want != sample ||
 		(!newFinal && changed) || check(ctx) != nil || matchingArchiveCohortOperation(options, record) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}

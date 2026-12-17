@@ -108,6 +108,8 @@ type SnajpagentArchiveSample struct {
 	CommunicationSHA256 string                              `json:"communication_sha256,omitempty"`
 	ComposerSHA256      string                              `json:"composer_sha256,omitempty"`
 	Worker              supervisor.ManagedResumePredecessor `json:"worker"`
+	NativeDirect        bool                                `json:"native_direct,omitempty"`
+	PrimaryDaybreak     bool                                `json:"primary_daybreak,omitempty"`
 }
 
 // preflightSnajpagentArchive samples the original closed lead before any
@@ -195,10 +197,10 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		forkOrigin = &origin
 	}
 	proof := retained.admission
+	installed := s.config.SnajpagentNew
 	var menu *providerconfig.LaunchMenu
 	var selectableConfig []byte
 	if lead.Spec.Worker.AllowPrimarySelection {
-		installed := s.config.SnajpagentNew
 		if installed == nil || installed.SelectionMenu == nil || s.checkSnajpagentProviderMenu(ctx) != nil ||
 			lead.Spec.Worker.ConfigDigest != retained.receipt.Snajpagent.ConfigDigest {
 			return sample, sessionlaunch.ErrHeld
@@ -214,8 +216,12 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		menu = &frozen
 	}
 	if lead.Spec.Worker.NativeTeamFallback &&
-		(s.config.SnajpagentNew == nil || s.config.SnajpagentNew.CheckNativeTeamFallback == nil ||
-			s.config.SnajpagentNew.CheckNativeTeamFallback(ctx) != nil) {
+		(installed == nil || installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil) {
+		return sample, sessionlaunch.ErrHeld
+	}
+	direct := lead.Spec.Worker.NativeDirect
+	if direct && (!retained.receipt.Snajpagent.matchesProvider(lead.Spec.Worker) ||
+		installed == nil || installed.CheckNativeDirect == nil || installed.CheckNativeDirect(ctx) != nil) {
 		return sample, sessionlaunch.ErrHeld
 	}
 	if retained.receipt.Request.Team != nil && lead.Spec.Worker.GoalPolicyV1 && s.config.SnajpagentNew.checkNativeTeamGoals(ctx) != nil {
@@ -261,7 +267,8 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	recheck := func(ctx context.Context) error {
 		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, proof)
 	}
-	last, communicationPlan, composer, err := readSnajpagentArchiveInputs(ctx, scope, ref, issued, proof, settled, services, menu, recheck, lead.Binding.Revision, continuity)
+	model := providerconfig.Model{ID: retained.receipt.Request.Model, Effort: retained.receipt.Request.Effort}
+	last, communicationPlan, composer, err := readSnajpagentArchiveInputs(ctx, scope, ref, issued, proof, settled, services, menu, model, recheck, lead.Binding.Revision, continuity)
 	if err != nil || recheck(ctx) != nil ||
 		communicationPlan.cut.Digest != "" && (s.config.SnajpagentNew == nil || s.config.SnajpagentNew.CheckTeam == nil || s.config.SnajpagentNew.CheckTeam(ctx) != nil) ||
 		access.requireCommunicationExpired && (communicationPlan.cut.Active || communicationPlan.cut.DisconnectPending) {
@@ -270,7 +277,8 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	reopen := func(ctx context.Context) error {
 		current, retained, err := s.openSnajpagentArchiveLead(ctx, scope, request, access, services, admit)
 		if err != nil || retained.admission != proof || !reflect.DeepEqual(current, lead) ||
-			menu != nil && s.checkSnajpagentProviderMenu(ctx) != nil {
+			menu != nil && s.checkSnajpagentProviderMenu(ctx) != nil ||
+			direct && installed.CheckNativeDirect(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		return nil
@@ -302,6 +310,9 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		Worker: projection.Predecessor, CommunicationSHA256: communicationPlan.cut.Digest,
 		ComposerSHA256: composer.Digest,
 	}
+	if access.team == nil {
+		sample.NativeDirect, sample.PrimaryDaybreak = direct, lead.Spec.Worker.PrimaryDaybreak
+	}
 	var queueCut *ownerlaunch.StoppedJournalSnapshot
 	if previous := access.previous; previous != nil && previous.Request.Generation != 0 {
 		expected := previous.LeadCut()
@@ -312,7 +323,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		}
 		queueCut = &cut
 	}
-	snapshot, err := verifySnajpagentArchiveIdle(ctx, services, lead, ref, settled, last, recheck, reopen, local, access.team, continuity, verifySettled, menu, forkOrigin, queueCut)
+	snapshot, err := verifySnajpagentArchiveIdle(ctx, services, lead, ref, settled, last, recheck, reopen, local, access.team, continuity, verifySettled, menu, forkOrigin, queueCut, model)
 	if err != nil || !local(ctx) || !composer.coveredBy(history.Watermark{
 		Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256,
 	}) {
@@ -375,8 +386,10 @@ func (s *Server) openSnajpagentArchiveLead(ctx context.Context, scope Snajpagent
 	}
 	retained.directory = nil
 	input := retained.receipt.Request
-	if retained.facts.Creation != request.Creation || input.Profile != providerconfig.Gateway ||
-		input.HostProvider != services.gateway || !snajpagentArchiveOriginSupported(retained.receipt, services.turns) ||
+	direct := retained.receipt.Snajpagent.NativeDirect
+	providerMatches := !direct && input.Profile == providerconfig.Gateway && input.HostProvider == services.gateway ||
+		direct && input.Profile == providerconfig.Subscription && input.HostProvider == "openai"
+	if retained.facts.Creation != request.Creation || !providerMatches || !snajpagentArchiveOriginSupported(retained.receipt, services.turns) ||
 		input.Fork != nil && access.team != nil {
 		return zero, noReceipt, sessionlaunch.ErrHeld
 	}
@@ -470,7 +483,7 @@ func openSnajpagentArchiveDelivery(ctx context.Context, scope SnajpagentReceiptS
 
 func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptScope, ref agentbackend.ConversationRef,
 	lead sessionlaunch.LeadCustody, proof SnajpagentReceiptAdmission, settled stop.Settled, services snajpagentArchiveServices,
-	menu *providerconfig.LaunchMenu, check func(context.Context) error, bindingThrough uint64, continuity ...sessionlaunch.WriterContinuity,
+	menu *providerconfig.LaunchMenu, model providerconfig.Model, check func(context.Context) error, bindingThrough uint64, continuity ...sessionlaunch.WriterContinuity,
 ) (uint64, archiveCommunicationPlan, archiveComposerCut, error) {
 	var zero archiveCommunicationPlan
 	var composer archiveComposerCut
@@ -516,7 +529,8 @@ func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptSco
 		if err == nil {
 			composerScope := archiveComposerScope{ref: ref, owner: lead.Owner, binding: lead.Binding.Revision,
 				receipt: proof, initialID: operation, configDigest: lead.Spec.Worker.ConfigDigest,
-				provider: services.gateway, menu: menu, stop: settled, stopID: stopID}
+				provider: services.gateway, menu: menu, stop: settled, stopID: stopID,
+				nativeDirect: lead.Spec.Worker.NativeDirect, primaryDaybreak: lead.Spec.Worker.PrimaryDaybreak, directModel: model}
 			if len(continuity) == 1 {
 				composerScope.continuity = continuity[0]
 			}
@@ -685,14 +699,15 @@ func verifySnajpagentArchiveIdle(ctx context.Context, services snajpagentArchive
 	ref agentbackend.ConversationRef, settled stop.Settled, last uint64, check, reopen func(context.Context) error,
 	local func(context.Context) bool, team *snajpagentArchiveTeamRead, continuity sessionlaunch.WriterContinuity,
 	verifySettled func(context.Context, ownerlaunch.JournalSnapshot, string, sessionview.State) error,
-	menu *providerconfig.LaunchMenu, fork *history.ForkPageOrigin, queueCut *ownerlaunch.StoppedJournalSnapshot,
+	menu *providerconfig.LaunchMenu, fork *history.ForkPageOrigin, queueCut *ownerlaunch.StoppedJournalSnapshot, model providerconfig.Model,
 ) (ownerlaunch.StoppedJournalSnapshot, error) {
 	host := snajpagentArchiveCurrentHost{snajpagentArchiveHost: services.host, invocation: lead.Running.InvocationRef, running: services.running, check: check}
 	verifyOwner := func(ctx context.Context) (string, error) { return host.verifyOwner(ctx, lead) }
 	writer := snajpagentArchiveWriterIdle{dotdir: filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir"),
 		executable: filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), owner: lead.Owner,
 		ref: ref, initial: lead.Input, fork: fork, settled: settled, worker: lead.Spec.Worker, menu: menu, last: last,
-		emptyQueue: team != nil || fork != nil || continuity.Incoming != nil, queueCut: queueCut,
+		directModel: model,
+		emptyQueue:  team != nil || fork != nil || continuity.Incoming != nil, queueCut: queueCut,
 		continuity: continuity, verifySettled: verifySettled}
 	return verifySnajpagentArchiveWriterIdle(ctx, services, writer, verifyOwner, check, reopen, local)
 }
@@ -709,6 +724,7 @@ type snajpagentArchiveWriterIdle struct {
 	last               uint64
 	worker             supervisor.WorkerRequest
 	menu               *providerconfig.LaunchMenu
+	directModel        providerconfig.Model
 	emptyQueue         bool
 	// A validated binding names this exact cut. Prepared proves its Queue;
 	// an unresolved binding defers that proof to the caller's passive lookup.
@@ -783,7 +799,8 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 	}
 	idle := func(ctx context.Context) (sessionview.State, bool) {
 		state, err := pin.observe(ctx)
-		return state, err == nil && state.Startup == writer.startup && archiveIdleAt(state, writer.owner, bound, settled, writer.worker, writer.menu)
+		return state, err == nil && state.Startup == writer.startup &&
+			archiveIdleAt(state, writer.owner, bound, settled, writer.worker, writer.menu, writer.directModel)
 	}
 	if services.queueEmpty == nil {
 		services.queueEmpty = verifySnajpagentArchiveQueueEmpty
@@ -828,12 +845,12 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 }
 
 func archiveIdleAt(state sessionview.State, owner ownerlaunch.Owner, bound history.Watermark, settled stop.Settled,
-	worker supervisor.WorkerRequest, menu *providerconfig.LaunchMenu,
+	worker supervisor.WorkerRequest, menu *providerconfig.LaunchMenu, directModel providerconfig.Model,
 ) bool {
 	goals := state.ActiveGoals
 	return !state.Active && state.ActiveTurnID == "" &&
 		snajpagentGoalMarkerMatches(state, worker.GoalPolicyV1, worker.AllowPrimarySelection) &&
-		archiveProviderAt(state, worker.AllowPrimarySelection, menu) &&
+		archiveProviderAt(state, worker, menu, directModel) &&
 		goals.Owner == (sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}) &&
 		goals.TurnID == "" && goals.ActiveGoalCount == 0 && goals.GoalSetRevision <= bound.Sequence &&
 		bound == (history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) &&
@@ -841,8 +858,11 @@ func archiveIdleAt(state sessionview.State, owner ownerlaunch.Owner, bound histo
 			settled.FinalIdle == stop.Bound(bound) && settled.GoalSetRevision == goals.GoalSetRevision)
 }
 
-func archiveProviderAt(state sessionview.State, selectable bool, menu *providerconfig.LaunchMenu) bool {
-	if !selectable {
+func archiveProviderAt(state sessionview.State, worker supervisor.WorkerRequest, menu *providerconfig.LaunchMenu, directModel providerconfig.Model) bool {
+	if worker.NativeDirect {
+		return state.Provider == string(providerconfig.Subscription) && state.Model == directModel.ID && state.Effort == directModel.Effort
+	}
+	if !worker.AllowPrimarySelection {
 		return state.Provider == string(providerconfig.Gateway)
 	}
 	return messageDigestPattern.MatchString(state.SettingsRevision) &&

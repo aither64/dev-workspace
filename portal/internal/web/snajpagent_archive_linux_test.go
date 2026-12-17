@@ -678,6 +678,29 @@ func TestSnajpagentArchiveComposerBindsOriginalWriterActionAndCut(t *testing.T) 
 	}
 }
 
+func TestSnajpagentArchiveComposerBindsDirectConsent(t *testing.T) {
+	for _, daybreak := range []bool{false, true} {
+		proof := archiveComposerScope{configDigest: strings.Repeat("a", 64),
+			nativeDirect: true, primaryDaybreak: daybreak, directModel: providerconfig.Model{ID: "gpt-6-luna", Effort: "low"}}
+		settings := snajpagentSavedSelection{ConfigDigest: proof.configDigest,
+			HostProvider: "openai", Provider: string(providerconfig.Subscription), Model: proof.directModel.ID,
+			Effort: proof.directModel.Effort, NativeDirect: true, PrimaryDaybreak: daybreak}
+		check := func(want bool) {
+			t.Helper()
+			data, err := json.Marshal(settings)
+			if err != nil || proof.matchesSettings(data) != want {
+				t.Fatalf("direct composer proof (Daybreak %t) = %s, %v", daybreak, data, err)
+			}
+		}
+		check(true)
+		settings.PrimaryDaybreak = !daybreak
+		check(false)
+		settings.PrimaryDaybreak = daybreak
+		settings.Effort = "high"
+		check(false)
+	}
+}
+
 func TestSnajpagentArchiveIdleRequiresTheOriginalProviderPolicy(t *testing.T) {
 	owner := ownerlaunch.Owner{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32)}
 	member := supervisor.WorkerRequest{Member: "implementer0"}
@@ -685,7 +708,7 @@ func TestSnajpagentArchiveIdleRequiresTheOriginalProviderPolicy(t *testing.T) {
 		Provider: string(providerconfig.Gateway), ManagedNewOffV1: true,
 		ActiveGoals: sessionview.ActiveGoals{Owner: sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}}}
 	bound := history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
-	if !archiveIdleAt(state, owner, bound, stop.Settled{}, member, nil) {
+	if !archiveIdleAt(state, owner, bound, stop.Settled{}, member, nil, providerconfig.Model{}) {
 		t.Fatal("the legacy fixed member was refused")
 	}
 	for _, change := range []func(*sessionview.State){
@@ -698,9 +721,23 @@ func TestSnajpagentArchiveIdleRequiresTheOriginalProviderPolicy(t *testing.T) {
 	} {
 		crossed := state
 		change(&crossed)
-		if archiveIdleAt(crossed, owner, bound, stop.Settled{}, member, nil) {
+		if archiveIdleAt(crossed, owner, bound, stop.Settled{}, member, nil, providerconfig.Model{}) {
 			t.Fatal("the fixed member admitted a crossed marker or provider")
 		}
+	}
+	member.NativeDirect = true
+	model := providerconfig.Model{ID: "gpt-6.2-sol", Effort: "xhigh"}
+	state.Model, state.Effort = model.ID, model.Effort
+	if archiveIdleAt(state, owner, bound, stop.Settled{}, member, nil, model) {
+		t.Fatal("a direct member admitted the gateway")
+	}
+	state.Provider = string(providerconfig.Subscription)
+	if !archiveIdleAt(state, owner, bound, stop.Settled{}, member, nil, model) {
+		t.Fatal("the direct member's original role was refused")
+	}
+	state.Effort = "high"
+	if archiveIdleAt(state, owner, bound, stop.Settled{}, member, nil, model) {
+		t.Fatal("the direct member admitted a changed effort")
 	}
 }
 
@@ -2184,7 +2221,7 @@ func TestSnajpagentArchiveResumedQueueEvidence(t *testing.T) {
 	ref := f.audience.handle.Conversation
 	for _, cut := range []*ownerlaunch.StoppedJournalSnapshot{nil, &f.stopped} {
 		got, err := verifySnajpagentArchiveIdle(ctx, f.services, f.lead, ref, stop.Settled{}, f.initialSeq, check, check,
-			func(ctx context.Context) bool { return ctx.Err() == nil }, nil, continuity, nil, nil, nil, cut)
+			func(ctx context.Context) bool { return ctx.Err() == nil }, nil, continuity, nil, nil, nil, cut, providerconfig.Model{})
 		if err != nil || got != f.stopped {
 			t.Fatalf("recheck resumed writer: %v", err)
 		}

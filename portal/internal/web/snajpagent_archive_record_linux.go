@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
@@ -21,6 +22,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
@@ -51,6 +53,63 @@ func (r SnajpagentArchiveRecord) nativeTeamFallback() bool {
 	return r.Cohort != nil && r.Cohort.NativeTeamFallback
 }
 
+func (r SnajpagentArchiveRecord) providerIdentity() snajpagentCreationIdentity {
+	if r.Cohort != nil {
+		return r.Cohort.providerIdentity()
+	}
+	return snajpagentCreationIdentity{NativeDirect: r.Sample.NativeDirect, PrimaryDaybreak: r.Sample.PrimaryDaybreak}
+}
+
+func (r SnajpagentArchiveRecord) nativeDirect() bool {
+	return r.providerIdentity().NativeDirect
+}
+
+func (r SnajpagentArchiveRecord) authBound() bool {
+	return r.providerIdentity().authBound()
+}
+
+func (r SnajpagentArchiveRecord) matchesProvider(worker supervisor.WorkerRequest) bool {
+	return r.providerIdentity().matchesProvider(worker)
+}
+
+func (r SnajpagentArchiveRecord) matchesReceiptProvider(identity snajpagentCreationIdentity) bool {
+	frozen := r.providerIdentity()
+	return frozen.NativeTeamFallback == identity.NativeTeamFallback && frozen.NativeDirect == identity.NativeDirect &&
+		frozen.PrimaryDaybreak == identity.PrimaryDaybreak
+}
+
+func optionalArchiveProviderFlags(fields map[string]json.RawMessage) bool {
+	for field, value := range fields {
+		canonical := strings.ToLower(field)
+		if (canonical == "native_direct" || canonical == "primary_daybreak") && (field != canonical || string(value) != "true") {
+			return false
+		}
+	}
+	return true
+}
+
+// Decode both the terminal and in-progress archive records with the same
+// true-only provider flags. Explicit false cannot stand in for old omission.
+func (r *SnajpagentArchiveRecord) UnmarshalJSON(data []byte) error {
+	type record SnajpagentArchiveRecord
+	var next record
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&next); err != nil {
+		return err
+	}
+	var flags struct {
+		Sample map[string]json.RawMessage `json:"sample"`
+		Cohort map[string]json.RawMessage `json:"cohort"`
+	}
+	if err := json.Unmarshal(data, &flags); err != nil || !optionalArchiveProviderFlags(flags.Sample) ||
+		!optionalArchiveProviderFlags(flags.Cohort) {
+		return sessionlifecycle.ErrHeld
+	}
+	*r = SnajpagentArchiveRecord(next)
+	return nil
+}
+
 // Valid requires the exact lifecycle scope and every projected stopped key.
 func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 	journal := r.LeadCut().Journal
@@ -79,8 +138,15 @@ func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 	if (r.Schema == 5) != (r.CompletedResume != nil) || r.Schema == 4 && r.Cohort == nil {
 		return false
 	}
+	if r.Sample.PrimaryDaybreak && !r.Sample.NativeDirect || r.Cohort != nil && r.Sample.NativeDirect {
+		return false
+	}
 	if r.Receipt != nil && r.Receipt.Status == sessionview.Prepared &&
 		(r.Receipt.Proof.InitialSequence != r.Sample.InitialSequence || r.Receipt.Proof.InitialRequestID != r.Sample.InitialRequestID) {
+		return false
+	}
+	if r.Sample.NativeDirect && r.Receipt != nil && r.Receipt.Status == sessionview.Prepared &&
+		r.Receipt.Proof.DirectCovered != (r.Receipt.Proof.AuthRevision != "") {
 		return false
 	}
 	if prior := r.CompletedResume; prior != nil {
@@ -411,7 +477,8 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 		!snajpagentArchiveOriginSupported(retained.receipt, installed != nil && installed.ManagedSessionV1) ||
 		retained.receipt.Request.Fork != nil && record.Cohort != nil ||
 		(retained.receipt.Request.Team != nil) != (record.Cohort != nil && record.Cohort.RoomIRC != nil) ||
-		retained.receipt.Snajpagent.NativeTeamFallback != record.nativeTeamFallback() {
+		!record.matchesReceiptProvider(retained.receipt.Snajpagent) ||
+		record.nativeDirect() && (installed == nil || installed.CheckNativeDirect == nil || installed.CheckNativeDirect(ctx) != nil) {
 		return nil, sessionlaunch.ErrHeld
 	}
 	binding := session.BackendBinding{Schema: 1, Backend: snajpagentNewBackend,
@@ -459,8 +526,11 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 		return nil, sessionlaunch.ErrHeld
 	}
 	lead, err := openSnajpagentArchivedPredecessor(ctx, scope, original, record)
-	if err != nil || lead.Spec.Worker.NativeTeamFallback != record.nativeTeamFallback() {
+	if err != nil {
 		return nil, err
+	}
+	if !record.matchesProvider(lead.Spec.Worker) {
+		return nil, sessionlaunch.ErrHeld
 	}
 	archived.leadContinuity, err = loadSnajpagentLeadWriterContinuity(ctx, scope, lead, &record)
 	if err != nil {

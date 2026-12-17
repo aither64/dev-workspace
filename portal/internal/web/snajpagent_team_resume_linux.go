@@ -63,6 +63,9 @@ func checkSnajpagentLeadResumeIRC(ctx context.Context, config SnajpagentTeamConf
 		if _, err := os.Lstat(roster); !errors.Is(err, os.ErrNotExist) {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
+		if request.NativeDirect && (config.CheckDirectProviderMenu == nil || config.CheckDirectProviderMenu(ctx) != nil) {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
 		return ctx.Err()
 	}
 	if check(ctx) != nil {
@@ -152,6 +155,7 @@ func admitSnajpagentCohortResume(ctx context.Context, config SnajpagentTeamConfi
 			release()
 		}
 	}()
+	directEffect := request.NativeDirect && (wire == nil || wire.Operation == supervisor.WorkerWireResume)
 	check := func(ctx context.Context) error {
 		if ctx.Err() != nil || !sameSnajpagentHistoryLock(runtime, runtimePath) ||
 			!errors.Is(unix.Flock(int(runtime.Fd()), unix.LOCK_SH|unix.LOCK_NB), unix.EWOULDBLOCK) || config.Check(ctx, transition, true) != nil {
@@ -161,6 +165,9 @@ func admitSnajpagentCohortResume(ctx context.Context, config SnajpagentTeamConfi
 		if err != nil || current == nil || current.JournalID != progress.JournalID || current.Evidence != progress.Evidence ||
 			current.Operation != progress.Operation || current.Phase != progress.Phase ||
 			session.RequireNoPendingRemoval(scope.Workspace, scope.Slug, scope.UserStateRoot) != nil {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		if directEffect && (config.CheckDirectProviderMenu == nil || config.CheckDirectProviderMenu(ctx) != nil) {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
 		return ctx.Err()
@@ -208,7 +215,7 @@ func admitSnajpagentCohortResume(ctx context.Context, config SnajpagentTeamConfi
 	}
 	if err != nil || inputdelivery.Digest(predecessor) != sample.ReadySHA256 || predecessor.Owner != sample.Owner ||
 		predecessor.Supervisor != sample.Worker.Host || predecessor.Worker != sample.Worker.Worker ||
-		predecessor.Spec.Worker.NativeTeamFallback != c.NativeTeamFallback || request.NativeTeamFallback != c.NativeTeamFallback {
+		!record.matchesProvider(predecessor.Spec.Worker) || !record.matchesProvider(request) {
 		return proof, teamruntime.ErrSnajpagentTeamHeld
 	}
 	controller := snajpagentContinuityController(scope)
@@ -242,7 +249,7 @@ func admitSnajpagentCohortResume(ctx context.Context, config SnajpagentTeamConfi
 		release()
 		return proof, nil
 	}
-	if c.NativeTeamFallback {
+	if record.authBound() {
 		if _, err := snajpagentManagedResumeCut(record, predecessor.Spec.Worker); err != nil {
 			return proof, err
 		}

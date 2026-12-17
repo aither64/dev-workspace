@@ -221,7 +221,7 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 	}
 	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
 	if err != nil || planDigest(string(raw)) != facts.ReceiptSHA256 ||
-		receipt.Snajpagent.NativeTeamFallback != lead.Spec.Worker.NativeTeamFallback ||
+		!receipt.Snajpagent.matchesProvider(lead.Spec.Worker) ||
 		(receipt.Request.Team != nil) != (teamRead != nil && teamRead.roster.RoomIRC != nil) ||
 		receipt.Request.Team != nil && !matchesSnajpagentFullLifecycleRoster(receipt, teamRead.roster) {
 		return zero, sessionlaunch.ErrHeld
@@ -240,7 +240,7 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		}
 		if team != nil {
 			team.completed = completed
-			if team.previous != nil && (team.previous.nativeTeamFallback() != receipt.Snajpagent.NativeTeamFallback ||
+			if team.previous != nil && (!team.previous.matchesReceiptProvider(receipt.Snajpagent) ||
 				!reflect.DeepEqual(team.previous.CompletedResume, completed)) {
 				return zero, sessionlaunch.ErrConflict
 			}
@@ -459,6 +459,8 @@ func recoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 	}
 	receipt, raw, receiptErr := readSnajpagentLifecycleReceipt(scope)
 	if receiptErr != nil || planDigest(string(raw)) != facts.ReceiptSHA256 ||
+		!(SnajpagentArchiveRecord{Sample: sample}).matchesReceiptProvider(receipt.Snajpagent) ||
+		sample.NativeDirect && (installed.CheckNativeDirect == nil || installed.CheckNativeDirect(ctx) != nil) ||
 		!snajpagentArchiveOriginSupported(receipt, installed.ManagedSessionV1) {
 		return sessionlaunch.ErrHeld
 	}
@@ -531,7 +533,8 @@ func recoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 	} else {
 		lead, err = OpenSnajpagentReadyLead(ctx, scope, binding, admit)
 	}
-	if err != nil || verifySnajpagentLifecycleOrigin(scope, receipt, lead, binding) != nil {
+	if err != nil || !receipt.Snajpagent.matchesProvider(lead.Spec.Worker) ||
+		verifySnajpagentLifecycleOrigin(scope, receipt, lead, binding) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	app := lead.Spec.Descriptor.AppStorePath

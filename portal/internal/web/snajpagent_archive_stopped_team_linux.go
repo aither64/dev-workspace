@@ -103,7 +103,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 	tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
 	receipt, raw, readErr := readSnajpagentLifecycleReceipt(scope)
 	if err != nil || readErr != nil || planDigest(string(raw)) != sample.ReceiptSHA256 ||
-		(receipt.Request.Team != nil) != (c.RoomIRC != nil) || receipt.Snajpagent.NativeTeamFallback != c.NativeTeamFallback ||
+		(receipt.Request.Team != nil) != (c.RoomIRC != nil) || !record.matchesReceiptProvider(receipt.Snajpagent) ||
 		receipt.Request.Team != nil && !matchesSnajpagentFullLifecycleRoster(receipt, roster) {
 		return sessionlaunch.ErrHeld
 	}
@@ -133,7 +133,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 	if err != nil || lead.Phase != sessionlaunch.InputProved || lead.Owner != sample.Owner || lead.Worker != sample.Worker.Worker ||
 		lead.Supervisor != sample.Worker.Host || inputdelivery.Digest(lead) != sample.ReadySHA256 ||
 		lead.Input.RequestID != sample.InitialRequestID || lead.Input.Sequence != sample.InitialSequence ||
-		lead.Spec.Descriptor.AppStorePath != config.PackageRoot || lead.Spec.Worker.NativeTeamFallback != c.NativeTeamFallback {
+		lead.Spec.Descriptor.AppStorePath != config.PackageRoot || !record.matchesProvider(lead.Spec.Worker) {
 		return sessionlaunch.ErrHeld
 	}
 	if !snajpagentArchiveOriginSupported(receipt, installed.ManagedSessionV1) ||
@@ -141,8 +141,9 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		verifySnajpagentLifecycleOrigin(scope, receipt, lead, team.original) != nil {
 		return sessionlaunch.ErrHeld
 	}
-	if c.NativeTeamFallback && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil ||
-		checkSnajpagentMixedArchivedMembers(ctx, record, roster, installed.AuthDirectory) != nil) {
+	if c.NativeTeamFallback && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil) ||
+		c.NativeDirect && (installed.CheckNativeDirect == nil || installed.CheckNativeDirect(ctx) != nil) ||
+		record.authBound() && checkSnajpagentAuthBoundArchivedMembers(ctx, record, roster, installed.AuthDirectory) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	retained := sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor, Invocation: lead.Running.InvocationRef}
@@ -329,7 +330,7 @@ func proveSnajpagentArchiveCohortFiles(ctx context.Context, record SnajpagentArc
 
 // The startup and Ready evidence names each worker request. Reopen its
 // frozen launch to join the archive mode without consulting current enrollment.
-func checkSnajpagentMixedArchivedMembers(ctx context.Context, record SnajpagentArchiveRecord, roster teamruntime.SnajpagentRoster, authDirectory string) error {
+func checkSnajpagentAuthBoundArchivedMembers(ctx context.Context, record SnajpagentArchiveRecord, roster teamruntime.SnajpagentRoster, authDirectory string) error {
 	for i, member := range roster.Members {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -337,7 +338,7 @@ func checkSnajpagentMixedArchivedMembers(ctx context.Context, record SnajpagentA
 		seal := record.Cohort.Members[i]
 		launch, err := supervisor.ReadWorkerLaunch(filepath.Dir(record.Sample.Socket), seal.Worker.Host,
 			seal.Worker.Worker, seal.Sampled.Owner, seal.Sampled.Executable, authDirectory)
-		if err != nil || launch.Predecessor != seal.Worker || !launch.Request.NativeTeamFallback ||
+		if err != nil || launch.Predecessor != seal.Worker || !record.matchesProvider(launch.Request) ||
 			!archivePeerLaunchMatches(member, launch.Request) || launch.Request.ConfigDigest != member.ConfigDigest ||
 			launch.Request.HostContextSHA256 != seal.Startup.ContextSHA256 {
 			return sessionlaunch.ErrHeld

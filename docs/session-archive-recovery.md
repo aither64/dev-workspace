@@ -699,6 +699,13 @@ release before Revive completes. Recovery uses the same successor and room
 authority after an interrupted acknowledgment. Work and messages from the old
 room are never replayed.
 
+For sessions started on a Codex subscription, Archive keeps the original
+provider and Daybreak choice. Protected History can still open a verified,
+sealed journal after the original login changes. Revive requires the
+original subscription credential revision and the currently authorized
+provider settings. For a Full team, every stopped worker must have a
+recovery point tied to that same credential revision.
+
 The host checks each registered workspace before package selection and checks
 the selected workspace before unregistering it. Verified absence permits the
 ordinary host checks. Forward recovery with retained sessions requires paired
@@ -706,11 +713,13 @@ read mode, an unchanged maintenance setting, and matching inventory results
 from the selected and candidate packages under the exclusive transition lock.
 Each retained session needs its completed archive drain, the exact stopped
 journal, and its original app root with the qualified native executable.
-Both packages must use the original app for a retained Team. A completed,
-original solo New archive can cross a qualified app and native executable
-change when both package readers prove the same stopped inventory. The archive
-keeps its original shutdown and resumability proof. Protected History and
-explicit archived Delete still verify the original stopped journal using the
+Both packages must use the original app for a retained Team or an archived
+Solo session that started on Codex subscription. Existing Solo archives keep
+their original format. A completed Solo New archive in that format can cross
+a qualified app and native executable change when both package readers prove
+the same stopped inventory. The archive keeps its original shutdown and
+resumability proof. Protected History and explicit archived Delete still
+verify the original stopped journal using the
 original app. Revive requires that app to be selected. Keep the original app
 and its roots. Reselecting the original app requires a fresh forward switch
 and agreement from both inventory readers. An original reader that requires
