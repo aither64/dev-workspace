@@ -217,11 +217,14 @@ class WorkspaceHostTest < Minitest::Test
       stock_cli = File.join(paths.fetch(:profile), 'bin/dev-session')
       original_unit = './workspace-portal@.service'
       File.symlink(original_unit, paths.fetch(:link))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'list') }
       host.send(:portal_serving, ['install'])
       assert_equal(paired_cli, File.readlink(paths.fetch(:cli)))
       assert_equal([original, original], host.send(:dispatch_serving_packages, entry, 'status'))
       assert_equal([original, original], host.send(:dispatch_serving_packages, entry.merge('name' => 'other'), 'archive'))
+      assert_equal([original, original], host.send(:dispatch_serving_packages, entry.merge('name' => 'other'), 'list'))
       assert_equal([original, paths.fetch(:serving)], host.send(:dispatch_serving_packages, entry, 'archive'))
+      assert_equal([original, paths.fetch(:serving)], host.send(:dispatch_serving_packages, entry, 'list'))
       commands.clear
       host.send(:portal_serving, ['close-new'])
       assert_empty(commands)
@@ -232,6 +235,7 @@ class WorkspaceHostTest < Minitest::Test
       assert_empty(commands)
       assert(File.file?("#{intake}.closed"))
       assert_equal([original, paths.fetch(:serving)], host.send(:dispatch_serving_packages, entry, 'revive'))
+      assert_equal([original, paths.fetch(:serving)], host.send(:dispatch_serving_packages, entry, 'list'))
 
       host.define_singleton_method(:require_no_paired_writer_references!) { |*_args| raise DevWorkspaceHost::Error, 'required' }
       assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, ['restore']) }

@@ -484,6 +484,52 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_list_reads_retained_snajpagent_full_without_ordinary_authority
+    with_workspace do |workspace|
+      root, authority = File.join(workspace, '.test-state'), File.join(workspace, '.test-authority')
+      slug = '2026-12-17-retained-full'
+      binding = {'schema' => 1, 'backend' => 'snajpagent', 'backend_contract' => 1, 'workspace' => workspace, 'slug' => slug,
+                 'session_incarnation' => 'a' * 64, 'creation_receipt_id' => 'd' * 64, 'revision' => 5, 'state' => 'ready',
+                 'conversations' => [
+                   {'address' => 'lead', 'incarnation' => 'b' * 64, 'native_id' => 'e' * 32, 'state' => 'ready'},
+                   {'address' => 'implementer0', 'incarnation' => 'c' * 64, 'native_id' => 'f' * 32, 'state' => 'ready'}
+                 ]}
+      directory = WorkspaceSessionBackends.binding_directory(root, workspace)
+      FileUtils.mkdir_p(directory, mode: 0700)
+      FileUtils.mkdir_p(authority, mode: 0700)
+      FileUtils.mkdir_p(File.join(workspace, 'work', slug))
+      path = File.join(directory, "#{slug}.json")
+      bytes = JSON.generate(binding)
+      File.write(path, bytes, mode: 'w', perm: 0600)
+      tmux = NullTmux.new
+      tmux.define_singleton_method(:session) { |name| raise "unexpected tmux query for #{name}" }
+      out = StringIO.new
+      runner = runner_for(workspace, tmux:, authority_dir: authority, env: {'DEV_WORKSPACES_STATE' => root}, out:)
+
+      runner.list(as_is: true)
+      assert_match(/#{slug}.*none/, out.string)
+      assert_equal(bytes, File.binread(path))
+      assert_empty(Dir.children(authority))
+      assert_raises(DevSession::Error) do
+        runner.send(:with_ready_session_lock, slug) { flunk('passive binding granted ordinary readiness') }
+      end
+
+      ordinary_authority = {'schema' => 2, 'backend' => 'pi', 'backend_contract' => 1,
+        'workspace' => workspace, 'slug' => slug, 'session_incarnation' => binding.fetch('session_incarnation'),
+        'binding_revision' => 5, 'generation' => 'd' * 64, 'state' => 'ready'}
+      authority_path = File.join(authority, "#{slug}.json")
+      File.write(authority_path, JSON.generate(ordinary_authority), mode: 'w', perm: 0600)
+      conflict = assert_raises(DevSession::Error) { runner.list(slug, as_is: true) }
+      assert_match(/ordinary runtime authority conflicts/, conflict.message)
+      File.unlink(authority_path)
+
+      invalid = JSON.generate(binding.merge('backend_contract' => 2))
+      File.write(path, invalid, mode: 'w', perm: 0600)
+      assert_raises(DevSession::Error) { runner.list(slug, as_is: true) }
+      assert_equal(invalid, File.binread(path))
+    end
+  end
+
   def test_pi_manifest_schema4_preserves_explicit_scope_without_codex_metadata
     with_workspace do |workspace|
       runner = runner_for(workspace)

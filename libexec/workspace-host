@@ -2150,7 +2150,7 @@ module DevWorkspaceHost
       declaration, _, unit_file, unit_link = portal_serving_declaration
       original = File.realpath(@profile)
       unless declaration['freshManagedNew'] && entry.fetch('name') == declaration.fetch('workspaceName') &&
-             %w[attach worktree team archive delete revive].include?(command)
+             %w[attach worktree team archive delete revive list].include?(command)
         return [original, original]
       end
       require_portal_serving_runtime!(declaration)

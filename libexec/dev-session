@@ -3807,7 +3807,7 @@ module DevSession
               end
 
       rows = slugs.sort.map do |slug|
-        selected = pi_inventory_binding(slug)
+        selected = inventory_binding(slug, retained: true)
         select_tmux_for_slug!(slug) unless selected
         identity = selected ? nil : @tmux.session(slug)
         session = if identity.nil?
@@ -4098,12 +4098,24 @@ module DevSession
       end
     end
 
-    # Inventory has no native readiness claim. Any present authority still has
-    # to agree with the same strict durable Pi binding.
     def pi_inventory_binding(slug)
-      selected = WorkspaceSessionBackends.binding(@workspace_state_root, workspace, slug)
+      inventory_binding(slug, retained: false)
+    end
+
+    # Inventory confers no native readiness. Only the passive list admits a
+    # retained Snajpagent binding, which cannot own ordinary runtime authority.
+    def inventory_binding(slug, retained:)
+      selected = if retained
+                   WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
+                 else
+                   WorkspaceSessionBackends.binding(@workspace_state_root, workspace, slug)
+                 end
       return nil unless selected
+
       if @authority_dir && path_exists?(authority_file(slug))
+        unless selected.fetch('backend') == 'pi'
+          raise Error, "ordinary runtime authority conflicts with the retained session binding: #{slug}"
+        end
         WorkspaceSessionBackends.runtime_authority!(WorkspaceSessionBackends.read!(authority_file(slug)), selected, workspace, slug)
       end
       selected
