@@ -105,6 +105,11 @@ following permissions separately. They default to off.
 | `new.goalWrite` | `write` | Edit the managed goal directory. |
 | `new.goalPolicy` | `write` | Manage automatic goal continuation. |
 
+With a paired portal, sessions running the original writer can still send text.
+They cannot accept new uploads, even if the original configuration allows them,
+because the writer cannot restore those inputs after shutdown. Recovery and
+downloads for previously accepted files still use the original permissions.
+
 Each operation still checks the original conversation, current authority and
 native proof. Automatic continuation requires a separate explicit choice.
 

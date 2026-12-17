@@ -25,11 +25,15 @@ import (
 )
 
 func TestProtectedAttachmentHTTPLostReply(t *testing.T) {
-	checkProtectedAttachmentHTTPLostReply(t, false)
+	checkProtectedAttachmentHTTPLostReply(t, false, false)
 }
 
 func TestPairedProtectedAttachmentHTTPLostReply(t *testing.T) {
-	checkProtectedAttachmentHTTPLostReply(t, true)
+	checkProtectedAttachmentHTTPLostReply(t, true, false)
+}
+
+func TestPairedOriginalProtectedAttachmentHTTPLostReply(t *testing.T) {
+	checkProtectedAttachmentHTTPLostReply(t, false, true)
 }
 
 func pairedAttachmentFixture(t *testing.T, f *protectedDirectHTTPFixture) *atomic.Bool {
@@ -60,21 +64,27 @@ func pairedAttachmentFixture(t *testing.T, f *protectedDirectHTTPFixture) *atomi
 	return &continuity
 }
 
+func pairOriginalAttachmentFixture(t *testing.T, f *protectedDirectHTTPFixture) {
+	t.Helper()
+	unexpected := func(context.Context) error {
+		t.Error("original writer reached the paired file callback")
+		return sessionlaunch.ErrHeld
+	}
+	f.server.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{
+		PackageRoot:         t.TempDir(),
+		Check:               func(ctx context.Context) error { return ctx.Err() },
+		CheckDirectUpload:   unexpected,
+		CheckFileRecovery:   unexpected,
+		CheckFileDownload:   unexpected,
+		CheckFileContinuity: unexpected,
+	}}
+}
+
 func TestPairedProtectedAttachmentHoldsOriginalWriter(t *testing.T) {
 	f := newProtectedDirectHTTPFixture(t, true)
 	services := f.server.snajpagentHistory.services.protected
 	services.checkUpload = func(ctx context.Context) error { return ctx.Err() }
-	f.server.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{
-		PackageRoot: t.TempDir(),
-		CheckDirectUpload: func(context.Context) error {
-			t.Error("original writer reached the paired upload authority")
-			return nil
-		},
-		CheckFileContinuity: func(context.Context) error {
-			t.Fatal("original writer reached the paired file qualification")
-			return nil
-		},
-	}}
+	pairOriginalAttachmentFixture(t, f)
 	page := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
 	grant, _ := f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
 	if page.Code != http.StatusOK || grant == nil || !strings.Contains(page.Body.String(), `id="message-form"`) ||
@@ -92,7 +102,7 @@ func TestPairedProtectedAttachmentHoldsOriginalWriter(t *testing.T) {
 	}
 }
 
-func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired bool) {
+func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal bool) {
 	t.Helper()
 	peer := newSnajpagentCompositionPeer()
 	// Use a real same-UID mount view for path visibility. The protocol is
@@ -152,18 +162,23 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired bool) {
 	if w := request(http.MethodGet, "", "", scoped); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"files":[]`) {
 		t.Fatalf("empty scoped upload listing: %d %s", w.Code, w.Body)
 	}
+	stage := func(clientID, payload string) conversation.Upload {
+		t.Helper()
+		w := request(http.MethodPost, "", fmt.Sprintf(`{"clientId":%q,"name":"readme.txt","size":%d}`, clientID, len(payload)), scoped)
+		var file conversation.Upload
+		if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &file) != nil || file.ID == "" {
+			t.Fatalf("create upload: %d %s", w.Code, w.Body)
+		}
+		headers := map[string]string{snajpagentConversationScopeHeader: scope, "Upload-Offset": "0", "Upload-Checksum": planDigest(payload)}
+		if w := request(http.MethodPatch, "/"+file.ID, payload, headers); w.Code != http.StatusOK {
+			t.Fatalf("append: %d %s", w.Code, w.Body)
+		}
+		return file
+	}
 	payload := "original attachment"
-	w := request(http.MethodPost, "", fmt.Sprintf(`{"clientId":"00000000-0000-4000-8000-000000000057","name":"readme.txt","size":%d}`, len(payload)), scoped)
-	var file conversation.Upload
-	if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &file) != nil || file.ID == "" {
-		t.Fatalf("create upload: %d %s", w.Code, w.Body)
-	}
-	headers := map[string]string{snajpagentConversationScopeHeader: scope, "Upload-Offset": "0", "Upload-Checksum": planDigest(payload)}
-	if w := request(http.MethodPatch, "/"+file.ID, payload, headers); w.Code != http.StatusOK {
-		t.Fatalf("append: %d %s", w.Code, w.Body)
-	}
+	file := stage("00000000-0000-4000-8000-000000000057", payload)
 	allowDownload = false
-	w = request(http.MethodPost, "/"+file.ID, "", scoped)
+	w := request(http.MethodPost, "/"+file.ID, "", scoped)
 	var completed conversation.Upload
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &completed) != nil ||
 		completed.State != "ready" || completed.DownloadURL != "" || completed.DeleteURL == "" {
@@ -197,6 +212,16 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired bool) {
 	if w := request(http.MethodGet, contentURL, "", nil); w.Code != http.StatusOK || w.Body.String() != payload ||
 		w.Header().Get("X-Content-Type-Options") != "nosniff" || !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment") {
 		t.Fatalf("download: %d %s", w.Code, w.Body)
+	}
+
+	var unclaimed conversation.Upload
+	if pairOriginal {
+		staged := stage("00000000-0000-4000-8000-000000000060", "unclaimed attachment")
+		w := request(http.MethodPost, "/"+staged.ID, "", scoped)
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &unclaimed) != nil ||
+			unclaimed.ID != staged.ID || unclaimed.State != "ready" {
+			t.Fatalf("file-ID refusal fixture did not stage a ready unclaimed file: %d", w.Code)
+		}
 	}
 
 	const attempt = "00000000-0000-4000-8000-000000000058"
@@ -258,6 +283,40 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired bool) {
 	awaitInitialInputPeer(t, f.done)
 	if sent.Code != http.StatusConflict || proved.claim.RequestID == "" || f.pins.Load() != 1 || f.connects.Load() != 1 {
 		t.Fatalf("file-only Send: %d %s", sent.Code, sent.Body)
+	}
+	if pairOriginal {
+		// These files were staged before pairing. The first has an issued
+		// receipt, while the other can test denial of a genuinely fresh claim.
+		pairOriginalAttachmentFixture(t, f)
+		frontier = f.newestFrontier(t, scope)
+		const denied = "00000000-0000-4000-8000-000000000061"
+		body := fmt.Sprintf(`{"clientUserMessageId":%q,"message":"Do not send this caption alone","attachmentIds":[%q]}`, denied, unclaimed.ID)
+		w := f.post(t, scope, frontier, body, nil, nil)
+		if w.Code < 400 || f.pins.Load() != 1 || f.connects.Load() != 1 {
+			t.Fatalf("fresh original-writer file Send reached issue: status=%d", w.Code)
+		}
+		if _, err := f.readAttachmentWire(denied); !errors.Is(err, inputdelivery.ErrNotFound) {
+			t.Fatalf("refused file Send left an upload claim: %v", err)
+		}
+		ref := f.audience.handle.Conversation
+		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+			key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedDirect, Session: ref.Session,
+				Member: ref.Member, Conversation: ref.Incarnation, ExternalID: denied}
+			if _, err := store.Load(t.Context(), key); !errors.Is(err, inputdelivery.ErrNotFound) {
+				return fmt.Errorf("refused file Send left a delivery row: %v", err)
+			}
+			return nil
+		})
+
+		allowUpload = false
+		allowDownload = false
+		if w := request(http.MethodGet, contentURL, "", nil); w.Code != http.StatusNotFound {
+			t.Fatalf("withdrawn original download grant allowed content: %d", w.Code)
+		}
+		allowDownload = true
+		if w := request(http.MethodGet, contentURL, "", nil); w.Code != http.StatusOK || w.Body.String() != payload {
+			t.Fatalf("separate original download grant held the accepted file: %d", w.Code)
+		}
 	}
 	// Only the protected producer's caption is shown. A proved submitted
 	// input can resolve the saved file claim before a lost reply is recovered.
