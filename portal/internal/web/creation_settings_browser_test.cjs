@@ -90,13 +90,20 @@ async function managedNewControls(page, mode) {
       const status = (kind, state = "paused") => ({backend: "snajpagent", requestId, url: "/creations/"+requestId+"/",
         receiptId: (kind === "wrong-receipt" ? "0" : "f").repeat(64), attempt: 1,
         preparationAttempt: kind === "stale" ? 1 : 2,
-        startedAt: "2026-10-18T10:00:00Z", state, phase: "initializing", canRetry: true});
+        startedAt: "2026-10-18T10:00:00Z", state, phase: "initializing", canRetry: true,
+        ...(state === "paused" && {detail: "worker-issued", error: "The original managed session initialization is held."})});
       await page.route("**" + progressURL, async route => {
+        assert.equal(route.request().headers()["x-workspace-preparation-receipt"], "f".repeat(64));
         const kind = response, held = heldPoll;
         heldPoll = null;
         if (held) await held.wait();
         if (kind === "html") return route.fulfill({status: 503, contentType: "text/html", body: "<h1>Restricted fixture</h1>"});
         if (kind === "denied") return route.fulfill({status: 403, json: {error: "Restricted fixture"}});
+        if (kind === "unavailable") return route.fulfill({status: 503, json: {error: "Service Unavailable"}});
+        if (kind === "unconfirmed" || kind === "wrong-request") return route.fulfill({status: 503, json: {
+          requestId: kind === "unconfirmed" ? requestId : scopeID, code: "preparation_persistence_unconfirmed",
+          error: "The portal could not confirm the saved request. Try again.",
+        }});
         return route.fulfill({json: status(kind)});
       });
       await page.route("**" + progressURL + "/retry", route => {
@@ -106,6 +113,8 @@ async function managedNewControls(page, mode) {
       });
       await page.goto(baseURL + "/fixture/progress");
       const retry = page.locator("#creation-retry");
+      const notice = "At the last check, the portal had saved your prompt but hadn’t sent it. The lead hadn’t confirmed it was ready.";
+      const phase = page.locator("#creation-phase");
       if (mode === "progress-retry") {
         for (const obsolete of ["paused", "html"]) {
           await expect(retry).toBeVisible();
@@ -121,23 +130,59 @@ async function managedNewControls(page, mode) {
           try {
             await fresh.ready;
             await expect(page.locator("#creation-title")).toHaveText("Creating session");
+            await expect(phase).toHaveText("Initializing the session…");
             await expect(page.locator("#creation-error")).toBeHidden();
             await expect(retry).toBeHidden();
           } finally { fresh.release(); }
           await expect(retry).toBeVisible();
+          await expect(phase).toHaveText(notice);
         }
         assert.equal(retries, 2);
         return;
       }
-      for (const invalid of ["stale", "wrong-receipt", "html", "denied"]) {
+      const statusError = page.locator("#creation-error");
+      await expect(retry).toBeVisible();
+      await expect(phase).toHaveText(notice);
+      await expect(statusError).toBeHidden();
+
+      for (const transient of ["unavailable", "unconfirmed"]) {
+        response = transient;
+        const first = heldPoll = holdReply();
+        await first.ready;
+        const next = heldPoll = holdReply();
+        if (transient === "unavailable") response = "paused";
+        first.release();
+        try {
+          await expect(retry).toBeHidden({timeout: 3000});
+          await expect(retry).toBeDisabled();
+          await expect(page.locator("#creation-title")).toHaveText("Initialization stopped");
+          await expect(phase).toHaveText(notice);
+          await expect(statusError).toBeHidden();
+        } finally { next.release(); }
+        if (transient === "unconfirmed") {
+          await expect(statusError).toHaveText("Unable to read initialization status.");
+          await expect(phase).toBeEmpty();
+          await expect(retry).toBeDisabled();
+        }
+        response = "paused";
+        await expect(retry).toBeVisible();
+        await expect(retry).toBeEnabled();
+        await expect(phase).toHaveText(notice);
+        await expect(statusError).toBeHidden();
+      }
+
+      for (const invalid of ["stale", "wrong-receipt", "html", "denied", "wrong-request"]) {
         await expect(retry).toBeVisible();
         response = invalid;
         await expect(retry).toBeHidden({timeout: 3000});
         await expect(retry).toBeDisabled();
-        await expect(page.locator("#creation-error")).toHaveText("Unable to read initialization status.");
+        await expect(statusError).toHaveText("Unable to read initialization status.");
+        await expect(phase).toBeEmpty();
         response = "paused";
       }
       await expect(retry).toBeVisible();
+      await expect(phase).toHaveText(notice);
+      assert.equal(retries, 0);
       return;
     }
 
