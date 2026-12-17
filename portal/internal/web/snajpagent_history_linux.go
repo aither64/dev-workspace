@@ -2080,6 +2080,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	var unpin, unlockPublication, unlockDestination func()
 	var publicProjection bool
 	var publicReader snajpagentPublicHistoryReader
+	var publicFiles snajpagentPublicHistoryFiles
 	readerExecutable := ""
 	var retire bool
 	var withdrawThrough uint64
@@ -2211,14 +2212,14 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			if err != nil {
 				return backend.TranscriptPage{}, err
 			}
-			display, closeDisplay, err := s.openSnajpagentPublicHistory(ctx, grant, lead, pinned, id, status, executable, candidate)
+			display, err := s.openSnajpagentPublicHistory(ctx, grant, lead, pinned, id, status, executable, candidate)
 			if err != nil {
 				return backend.TranscriptPage{}, err
 			}
-			defer closeDisplay()
-			result, err := display.ReadPage(ctx, id, cursor)
+			defer display.close()
+			result, err := display.reader.ReadPage(ctx, id, cursor)
 			if err == nil {
-				publicProjection, publicReader = true, candidate
+				publicProjection, publicReader, publicFiles = true, candidate, display.files
 			}
 			return result, err
 		}
@@ -2372,36 +2373,11 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				return sessionlaunch.ErrHeld
 			}
 		}
-		// In the first working turn, the live helper can prove there are no
-		// closed rows yet. The already-verified original issuance binds the
-		// user's accepted caption independently of the unclosed native output.
-		if !publicProjection && newest && pinned.active && len(page.Entries) == 0 && !page.HasOlder &&
-			lead.receipt.Request.Kind == "new" && validCreationRequestText(lead.receipt.Request.InitialInput.Text, session.MaxMessageBytes) {
-			page.Entries = append(page.Entries, backend.TranscriptEntry{
-				ItemID: "event/" + strconv.FormatUint(custody.Input.Sequence, 10) + "/input_received",
-				Kind:   "userMessage", Text: lead.receipt.Request.InitialInput.Text,
-			})
-		}
 		if transport.boundJSON(ctx) != nil || ctx.Err() != nil {
 			return sessionlaunch.ErrHeld
 		}
 		if publicProjection {
-			transport.Header().Set(snajpagentPublicHistoryHeader, snajpagentPublicHistoryVersion)
-			transport.checkPublication = func(ctx context.Context) error {
-				witness, err := readSnajpagentPublicHistoryWitness(s.config.AuthorityDir, publicReader.witness.OwnerSHA256)
-				if err != nil || witness != publicReader.witness || ctx.Err() != nil {
-					if !transport.wrote {
-						transport.Header().Del(snajpagentPublicHistoryHeader)
-						transport.Header().Del(snajpagentSendFrontierHeader)
-					}
-					return sessionlaunch.ErrHeld
-				}
-				// Remember the checked reader before its cursor can reach a client.
-				if !transport.wrote && transport.status == http.StatusOK {
-					grant.publicReader.Store(&publicReader)
-				}
-				return nil
-			}
+			s.bindSnajpagentPublicHistoryPublication(transport, grant, publicReader, publicFiles)
 		}
 		if frontier != "" {
 			transport.Header().Set(snajpagentSendFrontierHeader, frontier)

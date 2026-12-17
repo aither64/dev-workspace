@@ -391,13 +391,9 @@ func TestSnajpagentProtectedWorkingHistoryAndIdleFrontier(t *testing.T) {
 	f.send.Store(true)
 	f.working.Store(true)
 	f.emptyWorking.Store(true)
-	first := read("", "active", 1, false)
-	receipt, _, err := f.server.readSnajpagentCreationReceipt(f.audience.receipt.Slug)
-	caption := first.Entries[0]
-	if err != nil || first.HasOlder || caption.ItemID != fmt.Sprintf("event/%d/input_received", f.initialSeq) ||
-		caption.Kind != "userMessage" || caption.Text != receipt.Request.InitialInput.Text ||
-		caption.TurnID != "" || caption.TurnStatus != "" || len(caption.Attachments) != 0 {
-		t.Fatal("first working page did not show the exact visible accepted caption")
+	first := read("", "active", 0, false)
+	if first.HasOlder {
+		t.Fatal("an empty proved active prefix published unexpected pagination")
 	}
 	f.emptyWorking.Store(false)
 	working := read("", "active", 2, false)

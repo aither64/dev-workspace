@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -20,13 +22,19 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	publicGatewayCanary = "gateway-fixture-canary"
+	publicLoginCanary   = "login-fixture-canary"
 )
 
 func TestSnajpagentPublicInputWitnessBindsAcceptedOrdinarySend(t *testing.T) {
 	owner := ownerlaunch.Owner{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32),
 		PID: 1, StartTicks: 1, BootID: "12345678-2222-4222-8222-123456789012"}
 	ref := agentbackend.ConversationRef{
-		Session: agentbackend.SessionRef{Workspace: "/fixture", Slug: "workspace", Incarnation: strings.Repeat("f", 64)},
+		Session: agentbackend.SessionRef{Workspace: "/fixture", Slug: "2026-12-17-fixture", Incarnation: strings.Repeat("f", 64)},
 		Backend: snajpagentNewBackend, Member: "lead", Incarnation: strings.Repeat("e", 64), NativeID: owner.SessionID,
 	}
 	lead := &snajpagentHistoryLead{
@@ -42,7 +50,7 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedOrdinarySend(t *testing.T) {
 		admission: SnajpagentReceiptAdmission{ExpectedReceiptID: lead.receipt.ReceiptID,
 			ExpectedReceiptSHA256: lead.audience.receiptSHA256},
 		intent: snajpagentDirectIntent{
-			Recipient: ref, BrowserID: "12345678-2222-4222-8222-123456789012", Text: "Later synthetic input",
+			Recipient: ref, BrowserID: "12345678-2222-4222-8222-123456789012", Text: "Later synthetic input " + publicGatewayCanary + " and " + publicLoginCanary,
 			Selection: strings.Repeat("a", 64),
 			Frontier:  sessionview.DirectWatermark{Sequence: 125, End: 6400, SHA256: strings.Repeat("e", 64)},
 		},
@@ -63,7 +71,7 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedOrdinarySend(t *testing.T) {
 	if err != nil || seq != 126 || input.claim != *row.Claim || input.predecessor != row.Intent.Frontier {
 		t.Fatalf("committed later input evidence: seq=%d, error=%v", seq, err)
 	}
-	first := inputdelivery.ManagedTextSHA256("Initial synthetic input")
+	first := inputdelivery.ManagedTextSHA256("Initial synthetic input " + publicGatewayCanary + " and " + publicLoginCanary)
 	want := planDigest(fmt.Sprintf("3:%s\n126:6400:%s:%s\n127:6800:%s:%s\n", first,
 		row.Intent.Frontier.SHA256, row.Intent.TextSHA256, strings.Repeat("f", 64), strings.Repeat("b", 64)))
 	later := snajpagentPublicInput{predecessor: inputdelivery.ManagedFrontier{End: 6800, SHA256: strings.Repeat("f", 64)},
@@ -71,9 +79,151 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedOrdinarySend(t *testing.T) {
 	if got := snajpagentPublicInputDigest(3, first, map[uint64]snajpagentPublicInput{127: later, seq: input}); got != want {
 		t.Fatal("input witness does not bind the exact canonical ordered prefix")
 	}
+	t.Run("mounted masked inputs and source publication", func(t *testing.T) {
+		testSnajpagentPublicMaskedInputsHTTP(t, ref, row, input)
+	})
 	row.InputProof.Sequence++
 	if _, _, err := snajpagentPublicDirectInput(lead, row); err == nil {
 		t.Fatal("commit at a different frontier was accepted")
+	}
+}
+
+func testSnajpagentPublicMaskedInputsHTTP(t *testing.T, ref agentbackend.ConversationRef, row inputdelivery.ManagedAttempt, input snajpagentPublicInput) {
+	t.Helper()
+	ctx := t.Context()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedPath(root, ref.Session.Workspace)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := inputdelivery.CreateManaged(ctx, root, ref.Session.Workspace, func(_ context.Context, run func() error) error { return run() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(context.WithoutCancel(ctx))
+	reserved, issued := row, row
+	reserved.InputIssued, reserved.InputProof = false, inputdelivery.ManagedInputProof{}
+	issued.InputProof = inputdelivery.ManagedInputProof{}
+	admit := func(context.Context, inputdelivery.ManagedAttempt) error { return nil }
+	for i, step := range []struct {
+		prior *inputdelivery.ManagedAttempt
+		next  inputdelivery.ManagedAttempt
+	}{{nil, reserved}, {&reserved, issued}, {&issued, row}} {
+		if won, err := store.CAS(ctx, step.prior, step.next, admit); err != nil || !won {
+			t.Fatalf("store exact committed delivery at step %d: won=%t, err=%v", i, won, err)
+		}
+	}
+	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: "scope", ConversationID: ref.NativeID, Directory: "/fixture"}
+	view := history.View{Identity: id, Conversation: ref, Status: "idle",
+		Watermark: history.Watermark{Sequence: 131, End: 6800, SHA256: strings.Repeat("d", 64)}}
+	strict, err := history.NewReader(view, protectedHistorySourceFunc(func(context.Context, history.PageRequest) (history.NativePage, error) {
+		return history.NativePage{}, history.ErrProtectedCoverage
+	}), [32]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The paired native reader supplies these masked strings after validating
+	// the exact input digest. Keep the synthetic raw Direct wire in the store.
+	const maskedInitial = "Initial synthetic input <redacted:secret> and <redacted:secret>"
+	const maskedDirect = "Later synthetic input <redacted:secret> and <redacted:secret>"
+	publicSource := snajpagentPublicHistorySource{Source: protectedHistorySourceFunc(func(_ context.Context, req history.PageRequest) (history.NativePage, error) {
+		return history.NativePage{Target: req.Target, Watermark: req.Watermark, Rows: []history.Row{
+			{ID: "event/3/input_received", Role: "user", Text: maskedInitial, Input: history.ProtectedTurnInput{Sequence: 3}},
+			{ID: "event/126/input_received", Role: "user", Text: maskedDirect, Input: history.ProtectedTurnInput{Sequence: 126}},
+		}}, nil
+	}), store: store, inputs: map[uint64]snajpagentPublicInput{126: input}, initialSequence: 3}
+	for _, change := range []string{"unchanged", "config replacement", "login replacement", "preferred login appeared"} {
+		t.Run(change, func(t *testing.T) {
+			root := t.TempDir()
+			server := &Server{config: Config{AuthorityDir: root}}
+			grant := &snajpagentHistoryGrant{ctx: t.Context()}
+			auth := filepath.Join(root, "auth")
+			if err := os.Mkdir(auth, 0700); err != nil {
+				t.Fatal(err)
+			}
+			var stat unix.Stat_t
+			if err := unix.Lstat(auth, &stat); err != nil {
+				t.Fatal(err)
+			}
+			dir := sessionview.ManagedAuthDirectory{Device: uint64(stat.Dev), Inode: stat.Ino}
+			config, login := filepath.Join(root, "frozen.ini"), filepath.Join(auth, "codex.json")
+			reader := snajpagentPublicHistoryReader{executable: "/fixture/reader", witness: snajpagentPublicHistoryWitness{
+				Schema: 1, OwnerSHA256: strings.Repeat("e", 64), AuthRevisionSHA256: strings.Repeat("f", 64)}}
+			witness, err := json.Marshal(reader.witness)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for path, data := range map[string][]byte{config: []byte("synthetic configuration"), login: []byte("synthetic login"),
+				filepath.Join(root, snajpagentPublicHistoryWitnessName): append(witness, '\n')} {
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			public, err := history.NewReader(view, publicSource, snajpagentPublicHistoryCursorKey([32]byte{1}, reader))
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+			transport := newSnajpagentHistoryTransport(w)
+			var files snajpagentPublicHistoryFiles
+			var selected bool
+			page := &snajpagentProtectedHistoryPage{Reader: strict, ctx: ctx, paging: true, turns: true,
+				readPublic: func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
+					files, err = sampleSnajpagentPublicHistoryFiles(config, auth, dir)
+					if err != nil {
+						return backend.TranscriptPage{}, err
+					}
+					page, err := public.ReadPage(ctx, id, cursor)
+					selected = err == nil
+					return page, err
+				}, publish: func(_ bool, _ *backend.TranscriptPage) error {
+					path := map[string]string{"config replacement": config, "login replacement": login,
+						"preferred login appeared": filepath.Join(auth, "codex.chatgpt.json")}[change]
+					if path != "" {
+						if err := os.WriteFile(path+".pending", []byte("synthetic replacement"), 0600); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Rename(path+".pending", path); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := transport.boundJSON(ctx); err != nil {
+						return err
+					}
+					server.bindSnajpagentPublicHistoryPublication(transport, grant, reader, files)
+					transport.Header().Set(snajpagentSendFrontierHeader, "synthetic idle offer")
+					return nil
+				}}
+			const origin = "https://fixture.example"
+			handler, err := conversation.NewBackendHandler(conversation.BackendOptions{AllowedOrigins: []string{origin}, Resolver: conversation.BackendResolverFunc(
+				func(context.Context, conversation.ResolveRequest) (conversation.BackendTarget, error) {
+					return conversation.BackendTarget{Identity: id, Capabilities: conversation.Capabilities{Read: true},
+						Operations: backend.Operations{Verify: strict, Page: page}, Release: transport.finish}, nil
+				})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, origin+"/codex/conversations/"+ref.Session.Slug+"/thread/page", nil)
+			req.Header.Set("Origin", origin)
+			aborted := recordProtectedHistoryAbort(handler, transport, req)
+			if !selected || grant.ctx.Err() != nil {
+				t.Fatal("public source did not return a page under the same grant")
+			}
+			if change != "unchanged" {
+				if !aborted || w.Body.Len() != 0 || w.flushes != 0 || grant.publicReader.Load() != nil ||
+					w.Header().Get(snajpagentPublicHistoryHeader) != "" || w.Header().Get(snajpagentSendFrontierHeader) != "" {
+					t.Fatal("source replacement was published or adopted")
+				}
+				return
+			}
+			var result backend.TranscriptPage
+			if aborted || w.Code != http.StatusOK || grant.publicReader.Load() == nil ||
+				w.Header().Get(snajpagentPublicHistoryHeader) != snajpagentPublicHistoryVersion ||
+				w.Header().Get(snajpagentSendFrontierHeader) == "" || json.Unmarshal(w.Body.Bytes(), &result) != nil ||
+				len(result.Entries) != 2 || result.Entries[0].Text != maskedInitial || result.Entries[1].Text != maskedDirect ||
+				strings.Contains(w.Body.String(), publicGatewayCanary) || strings.Contains(w.Body.String(), publicLoginCanary) {
+				t.Fatal("HTTP history did not preserve the masked New and Direct input text")
+			}
+		})
 	}
 }
 

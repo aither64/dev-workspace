@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -95,28 +96,103 @@ func (s *Server) snajpagentPublicHistoryWitness(lead *snajpagentHistoryLead, pin
 	return readSnajpagentPublicHistoryWitness(s.config.AuthorityDir, ownerSHA256)
 }
 
+// snajpagentPublicHistoryFile retains only identity and modification metadata.
+// The native reader alone opens and authenticates the login contents.
+type snajpagentPublicHistoryFile struct {
+	device, inode uint64
+	size          int64
+	mode          uint32
+	mtime, ctime  unix.Timespec
+}
+
+func snajpagentPublicHistoryFileOf(st unix.Stat_t) snajpagentPublicHistoryFile {
+	return snajpagentPublicHistoryFile{device: uint64(st.Dev), inode: st.Ino, size: st.Size,
+		mode: st.Mode, mtime: st.Mtim, ctime: st.Ctim}
+}
+
+type snajpagentPublicHistoryFiles struct {
+	configPath, authPath, loginName string
+	directory                       sessionview.ManagedAuthDirectory
+	config, login                   snajpagentPublicHistoryFile
+}
+
+func sampleSnajpagentPublicHistoryFiles(configPath, authPath string, directory sessionview.ManagedAuthDirectory) (snajpagentPublicHistoryFiles, error) {
+	var config, auth, login unix.Stat_t
+	if unix.Lstat(configPath, &config) != nil || config.Mode&unix.S_IFMT != unix.S_IFREG {
+		return snajpagentPublicHistoryFiles{}, sessionlaunch.ErrHeld
+	}
+	fd, err := unix.Open(authPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return snajpagentPublicHistoryFiles{}, sessionlaunch.ErrHeld
+	}
+	defer unix.Close(fd)
+	if unix.Fstat(fd, &auth) != nil || auth.Ino != directory.Inode || uint64(auth.Dev) != directory.Device {
+		return snajpagentPublicHistoryFiles{}, sessionlaunch.ErrHeld
+	}
+	name := "codex.chatgpt.json"
+	err = unix.Fstatat(fd, name, &login, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		name = "codex.json"
+		err = unix.Fstatat(fd, name, &login, unix.AT_SYMLINK_NOFOLLOW)
+	}
+	if err != nil || login.Mode&unix.S_IFMT != unix.S_IFREG || login.Mode&0077 != 0 ||
+		login.Uid != uint32(os.Geteuid()) || login.Nlink != 1 {
+		return snajpagentPublicHistoryFiles{}, sessionlaunch.ErrHeld
+	}
+	return snajpagentPublicHistoryFiles{configPath: configPath, authPath: authPath, loginName: name, directory: directory,
+		config: snajpagentPublicHistoryFileOf(config), login: snajpagentPublicHistoryFileOf(login)}, nil
+}
+
+func (s *Server) bindSnajpagentPublicHistoryPublication(transport *snajpagentHistoryTransport, grant *snajpagentHistoryGrant,
+	reader snajpagentPublicHistoryReader, files snajpagentPublicHistoryFiles,
+) {
+	transport.Header().Set(snajpagentPublicHistoryHeader, snajpagentPublicHistoryVersion)
+	transport.checkPublication = func(ctx context.Context) error {
+		witness, witnessErr := readSnajpagentPublicHistoryWitness(s.config.AuthorityDir, reader.witness.OwnerSHA256)
+		current, sourceErr := sampleSnajpagentPublicHistoryFiles(files.configPath, files.authPath, files.directory)
+		if witnessErr != nil || witness != reader.witness || sourceErr != nil || current != files || ctx.Err() != nil {
+			if !transport.wrote {
+				transport.Header().Del(snajpagentPublicHistoryHeader)
+				transport.Header().Del(snajpagentSendFrontierHeader)
+			}
+			return sessionlaunch.ErrHeld
+		}
+		// Remember the checked reader before its cursor can reach a client.
+		if !transport.wrote && transport.status == http.StatusOK {
+			grant.publicReader.Store(&reader)
+		}
+		return nil
+	}
+}
+
+type snajpagentOpenedPublicHistory struct {
+	reader *history.Reader
+	files  snajpagentPublicHistoryFiles
+	close  func()
+}
+
 func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
 	pinned snajpagentPinnedHistory, id backend.Identity, status, executable string, selected snajpagentPublicHistoryReader,
-) (*history.Reader, func(), error) {
+) (snajpagentOpenedPublicHistory, error) {
 	worker := lead.custody.Spec.Worker
 	authDirectory := s.snajpagentHistory.services.protected.authDirectory
 	launch, err := supervisor.ReadWorkerLaunch(lead.custody.Spec.InstanceDirectory, lead.custody.Supervisor,
 		lead.custody.Worker, lead.custody.Owner, executable, authDirectory)
 	if err != nil || launch.Request != worker || launch.Native.ConfigDigest != lead.receipt.Snajpagent.ConfigDigest {
-		return nil, nil, sessionlaunch.ErrHeld
+		return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
 	}
 	store, err := inputdelivery.OpenProvisionedManaged(ctx, s.config.UserStateRoot, inputdelivery.ManagedProvisionScope{
 		WorkspaceName: s.config.WorkspaceName, Workspace: grant.audience.receipt.Workspace,
 		StoreVersion: s.snajpagentHistory.services.protected.storeVersion,
 	}, func(_ context.Context, run func() error) error { return run() })
 	if err != nil {
-		return nil, nil, err
+		return snajpagentOpenedPublicHistory{}, err
 	}
 	closeStore := func() { _ = store.Close(context.WithoutCancel(ctx)) }
 	inputs, inputSHA, err := readSnajpagentPublicInputs(ctx, lead, pinned.bound, store)
 	if err != nil {
 		closeStore()
-		return nil, nil, err
+		return snajpagentOpenedPublicHistory{}, err
 	}
 	origin := lead.custody.Input
 	ref := grant.audience.handle.Conversation
@@ -132,19 +208,24 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	})
 	if err != nil {
 		closeStore()
-		return nil, nil, err
+		return snajpagentOpenedPublicHistory{}, err
 	}
 	// A cursor for ungrouped public rows cannot select a strict turn page,
 	// even though both sources serve the same protected conversation scope.
 	publicKey := snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, selected)
 	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound},
 		snajpagentPublicHistorySource{Source: source, store: store, inputs: inputs,
-			initialSequence: origin.Sequence, initialCaption: lead.receipt.Request.InitialInput.Text}, publicKey)
+			initialSequence: origin.Sequence}, publicKey)
 	if err != nil {
 		closeStore()
-		return nil, nil, err
+		return snajpagentOpenedPublicHistory{}, err
 	}
-	return reader, closeStore, nil
+	files, err := sampleSnajpagentPublicHistoryFiles(launch.Native.ConfigPath, authDirectory, pinned.authDirectory)
+	if err != nil {
+		closeStore()
+		return snajpagentOpenedPublicHistory{}, err
+	}
+	return snajpagentOpenedPublicHistory{reader: reader, files: files, close: closeStore}, nil
 }
 
 func snajpagentPublicHistoryCursorKey(key [32]byte, reader snajpagentPublicHistoryReader) [32]byte {
@@ -163,7 +244,6 @@ type snajpagentPublicHistorySource struct {
 	store           *inputdelivery.ManagedStore
 	inputs          map[uint64]snajpagentPublicInput
 	initialSequence uint64
-	initialCaption  string
 }
 
 func (s snajpagentPublicHistorySource) ReadHistoryPage(ctx context.Context, req history.PageRequest) (history.NativePage, error) {
@@ -171,13 +251,11 @@ func (s snajpagentPublicHistorySource) ReadHistoryPage(ctx context.Context, req 
 	if err != nil {
 		return history.NativePage{}, err
 	}
-	for i := range page.Rows {
-		row := &page.Rows[i]
+	for _, row := range page.Rows {
 		if row.Role != "user" {
 			continue
 		}
 		if row.Input.Sequence == s.initialSequence {
-			row.Text = s.initialCaption
 			continue
 		}
 		input, ok := s.inputs[row.Input.Sequence]
@@ -190,7 +268,6 @@ func (s snajpagentPublicHistorySource) ReadHistoryPage(ctx context.Context, req 
 			inputdelivery.ManagedTextSHA256(delivery.Intent.Wire) != input.textSHA256 {
 			return history.NativePage{}, sessionlaunch.ErrHeld
 		}
-		row.Text = delivery.Intent.Wire
 	}
 	return page, nil
 }

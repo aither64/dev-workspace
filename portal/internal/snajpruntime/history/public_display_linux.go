@@ -191,7 +191,7 @@ func publicDisplayRowSequence(row Row) (uint64, bool) {
 		return 0, false
 	}
 	if row.Role == "user" {
-		return seq, kind == "input_received" && row.Text == ""
+		return seq, kind == "input_received" && row.Text != ""
 	}
 	return seq, row.Role == "tool" &&
 		(kind == "tool_started" && row.Text == "Tool started" || kind == "tool_finished" && row.Text == "Tool finished")

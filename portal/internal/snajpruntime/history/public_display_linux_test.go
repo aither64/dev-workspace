@@ -19,11 +19,11 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 		"exact", "null final", "missing final", "empty final", "wrong final type",
 		"user final", "tool final", "off-page final", "duplicate final row",
 		"changed bound", "changed request", "wrong input digest", "proof field",
-		"user payload", "tool payload", "cursor at cut",
+		"legacy empty user", "tool payload", "cursor at cut",
 	} {
 		t.Run(name, func(t *testing.T) {
 			rows := []Row{
-				{ID: "event/10/input_received", Role: "user"},
+				{ID: "event/10/input_received", Role: "user", Text: "Accepted prompt [masked]"},
 				{ID: "event/12/tool_finished", Role: "tool", Text: "Tool finished"},
 				{ID: strings.Repeat("a", 32) + "/0", Role: "assistant", Text: "Answer [masked]"},
 				{ID: strings.Repeat("b", 32) + "/0", Role: "assistant", Text: "Later public row"},
@@ -69,8 +69,8 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 				reply["request"] = changed
 			case "proof field":
 				reply["final"] = nil
-			case "user payload":
-				wireRows[0]["text"] = "Unapproved caption"
+			case "legacy empty user":
+				wireRows[0]["text"] = ""
 			case "tool payload":
 				wireRows[1]["text"] = "Unapproved payload"
 			case "cursor at cut":
@@ -82,7 +82,7 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 			}
 			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, req, 2)
 			if name == "exact" || name == "null final" {
-				if err != nil || len(page.Rows) != 4 || page.Rows[0].Input.Sequence != 10 || page.Rows[2] != rows[2] ||
+				if err != nil || len(page.Rows) != 4 || page.Rows[0].Input.Sequence != 10 || page.Rows[0].Text != rows[0].Text || page.Rows[2] != rows[2] ||
 					!page.More || page.NextBefore != 12 || page.Watermark != frozen ||
 					page.DisplayFinalID != wantFinal || page.final != nil {
 					t.Fatalf("public page = %+v, %v", page, err)
