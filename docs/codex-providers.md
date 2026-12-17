@@ -40,6 +40,12 @@ each starting team member uses it for assignments. Each keeps its selected
 provider, model and reasoning effort. All selected models must support Daybreak
 on that provider. The option is available for Codex sessions.
 
+If your workspace offers a Daybreak preset for the Codex subscription,
+choosing it sets the Daybreak model for the lead and all starting members.
+Each role keeps its usual reasoning effort. In **Options**, you can change
+the lead's model and effort independently. The portal checks that the
+provider supports each team member's settings before it creates the session.
+
 From a terminal, select a team or model, for example
 `dev-session start my-task --team solo --daybreak`.
 

@@ -2214,6 +2214,10 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request, held ...*
 		s.createPreparation(w, r)
 		return
 	}
+	if _, present := r.Form["daybreakPreset"]; present {
+		s.writeError(w, r, http.StatusBadRequest, "The Daybreak preset requires a session request ID")
+		return
+	}
 	if r.FormValue("backend") == "pi" {
 		s.writeError(w, r, http.StatusBadRequest, "Pi requires a session request ID")
 		return

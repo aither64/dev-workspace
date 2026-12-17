@@ -49,6 +49,7 @@ type preparationInput struct {
 	Backend                     string           `json:"backend,omitempty"`
 	PiProviderDigest            string           `json:"piProviderDigest,omitempty"`
 	Daybreak                    bool             `json:"daybreak,omitempty"`
+	DaybreakPreset              string           `json:"daybreakPreset,omitempty"`
 	Sensitive                   bool             `json:"sensitive,omitempty"`
 	RawPrompt                   string           `json:"rawPrompt"`
 	Date                        string           `json:"date"`
@@ -332,6 +333,18 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 	if input.Daybreak && input.Backend != "" && input.Backend != "pi" {
 		return errors.New("invalid backend for Daybreak")
 	}
+	if input.DaybreakPreset != "" {
+		preset := record.Snapshot.Preset
+		if !validDaybreakPresetInput(input) || preset == nil ||
+			strings.TrimSpace(input.Model.Value) == "" && preset.LeadModel != input.DaybreakPreset {
+			return errors.New("invalid Daybreak starting settings")
+		}
+		for _, member := range preset.Members {
+			if member.Model != input.DaybreakPreset {
+				return errors.New("invalid Daybreak starting member")
+			}
+		}
+	}
 	if input.Provider != "" && !codexproviders.ValidID(input.Provider) {
 		return errors.New("preparation has an invalid provider")
 	}
@@ -587,6 +600,7 @@ func (packages *PiDirectPackagePreflight) InspectPreparations(ctx context.Contex
 		owners[filepath.Base(userstate.WorkspaceDirectory(stateRoot, "portal", workspace))] = workspace
 	}
 	result := []PiPreparationReference{}
+	var targetDaybreakModel string
 	inventoried := 0
 	base := filepath.Join(stateRoot, "portal")
 	info, err := os.Lstat(base)
@@ -639,6 +653,14 @@ func (packages *PiDirectPackagePreflight) InspectPreparations(ctx context.Contex
 		for id, record := range records {
 			if filepath.Base(userstate.WorkspaceDirectory(stateRoot, "portal", record.Workspace)) != entry.Name() {
 				return nil, errors.New("preparation namespace identity mismatch")
+			}
+			if packages != nil && record.Snapshot != nil && record.Snapshot.Input.DaybreakPreset != "" {
+				if targetDaybreakModel == "" {
+					targetDaybreakModel, err = teamruntime.LoadDaybreakStartingPreset(packages.Target)
+				}
+				if err != nil || targetDaybreakModel != record.Snapshot.Input.DaybreakPreset {
+					return nil, errors.New("target package cannot continue a saved Daybreak starting preset")
+				}
 			}
 			if record.Schema == 2 || record.Schema == 3 {
 				if workspace == "" {

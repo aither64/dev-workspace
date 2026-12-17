@@ -886,9 +886,31 @@ func teamPresetCommand(args []string) error {
 		defer client.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		models, err := client.ModelsForDirectory(ctx, "", *packageRoot, *provider)
+		effectiveProvider, models, err := client.ModelsForDirectoryWithProvider(ctx, "", *packageRoot, *provider)
 		if err != nil {
 			return fmt.Errorf("load live Codex models: %w", err)
+		}
+		if *daybreak && effectiveProvider == "openai" {
+			daybreakModel, err := teamruntime.LoadDaybreakStartingPreset(*packageRoot)
+			if err != nil {
+				return err
+			}
+			if daybreakModel != "" {
+				catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
+				if err != nil {
+					return err
+				}
+				subscription, err := catalog.Find(effectiveProvider)
+				if err != nil {
+					return err
+				}
+				if subscription.Kind == "subscription" {
+					preset, err = teamruntime.ProjectDaybreakPreset(preset, daybreakModel)
+					if err != nil {
+						return err
+					}
+				}
+			}
 		}
 		if *model != "" {
 			settings, err := workspacecodex.ResolveNewThreadSettings(models, codex.ThreadSettings{

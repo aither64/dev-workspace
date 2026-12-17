@@ -363,6 +363,9 @@ func preparationReceiptMatches(record sessionPreparation, receipt creationReceip
 
 func (s *Server) freezePreparationPreset(input preparationInput) (*teamruntime.Preset, error) {
 	if !input.Team.Present && !input.Catalog.Present {
+		if input.DaybreakPreset != "" {
+			return nil, errPreparationDaybreakPreset
+		}
 		if s.installedTeams != nil && s.installedTeams.Managed {
 			return nil, errors.New("select a starting team and reload the form")
 		}
@@ -384,6 +387,15 @@ func (s *Server) freezePreparationPreset(input preparationInput) (*teamruntime.P
 	}
 	if input.Backend == "pi" {
 		preset, err = teamruntime.ProjectPiPreset(preset)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if input.DaybreakPreset != "" {
+		if err := s.requireDaybreakStartingPreset(input); err != nil {
+			return nil, err
+		}
+		preset, err = teamruntime.ProjectDaybreakPreset(preset, input.DaybreakPreset)
 		if err != nil {
 			return nil, err
 		}
@@ -423,7 +435,7 @@ func preparationFormWithFiles(r *http.Request, allowManagedFiles, suggestName bo
 			return "", input, errors.New("duplicate session request field")
 		}
 		switch key {
-		case "backend", "piProviderDigest", "clientRequestId", "goal", "creation_date", "name", "uploadScope", "attachmentIds", "team", "catalogDigest", "model", "effort", "sensitive", "daybreak", "browserNotificationsEnabled", "automaticGoals", "provider":
+		case "backend", "piProviderDigest", "clientRequestId", "goal", "creation_date", "name", "uploadScope", "attachmentIds", "team", "catalogDigest", "model", "effort", "sensitive", "daybreak", "daybreakPreset", "browserNotificationsEnabled", "automaticGoals", "provider":
 		default:
 			return "", input, errors.New("unknown session request field")
 		}
@@ -448,9 +460,12 @@ func preparationFormWithFiles(r *http.Request, allowManagedFiles, suggestName bo
 	if err != nil {
 		return "", input, err
 	}
-	input = preparationInput{Daybreak: daybreak, Backend: backend, PiProviderDigest: r.FormValue("piProviderDigest"), Sensitive: r.FormValue("sensitive") == "true", RawPrompt: r.FormValue("goal"), Date: r.FormValue("creation_date"), CustomName: strings.TrimSpace(r.FormValue("name")),
+	input = preparationInput{Daybreak: daybreak, DaybreakPreset: r.FormValue("daybreakPreset"), Backend: backend, PiProviderDigest: r.FormValue("piProviderDigest"), Sensitive: r.FormValue("sensitive") == "true", RawPrompt: r.FormValue("goal"), Date: r.FormValue("creation_date"), CustomName: strings.TrimSpace(r.FormValue("name")),
 		UploadScope: r.FormValue("uploadScope"), Attachments: append([]string{}, r.Form["attachmentIds"]...),
 		Team: present("team"), Catalog: present("catalogDigest"), Model: present("model"), Effort: present("effort"), Provider: r.FormValue("provider")}
+	if _, present := r.Form["daybreakPreset"]; present && !validDaybreakPresetInput(input) {
+		return "", preparationInput{}, errPreparationDaybreakPreset
+	}
 	if value, found := r.Form["browserNotificationsEnabled"]; found {
 		if len(value) != 1 || (value[0] != "true" && value[0] != "false") {
 			return "", input, errors.New("invalid browser notification preference")
@@ -536,7 +551,14 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 		if !saved {
 			_, path, err := s.readPreparationUUID(id)
 			if err == nil && path == "" {
-				providerModels, discoveryErr = s.creationProviderModels(r.Context(), input.Provider)
+				provider := input.Provider
+				if input.DaybreakPreset != "" {
+					discoveryErr = s.requireDaybreakStartingPreset(input)
+					provider = "openai"
+				}
+				if discoveryErr == nil {
+					providerModels, discoveryErr = s.creationProviderModels(r.Context(), provider)
+				}
 			} else {
 				discoveryErr = err
 			}
@@ -670,6 +692,10 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 
 	s.operationMu.Unlock()
 	if err != nil {
+		if errors.Is(err, errPreparationDaybreakPreset) {
+			s.writeJSON(w, http.StatusConflict, map[string]string{"requestId": id, "code": "preparation_daybreak_rejected", "error": err.Error()})
+			return
+		}
 		if codexSelectionRejected {
 			code := "preparation_provider_rejected"
 			message := err.Error()
