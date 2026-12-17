@@ -756,9 +756,11 @@ refresh and has no effect on delivery.
 
 Snajpagent shows activity above the message box and queued messages inline. You
 can edit or remove a queued message there. To start the next message from the
-terminal, use `/next`.
+terminal, use `/next`. Use **Check delivery** to check a queued Snajpagent
+message before trying again. For a serving-only portal update, see the
+[host guide](snajpagent-runtime-host.md#compatible-portal-serving).
 
-Reloading the same tab retains submission order. A saved message that has not
+In Codex, reloading the same tab retains submission order. A saved message that has not
 been dispatched resumes automatically when the current conversation is ready.
 The portal keeps its original action, ID, text, attachments and delivery mode.
 Uncertain outcomes remain blocked; use **Retry original** to reconcile the

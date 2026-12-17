@@ -2954,35 +2954,7 @@
     };
   };
 
-  const mountProtectedWorkerActivity = (element, browser) => {
-    if (!element) return null;
-    const activity = element.querySelector("[data-worker-activity]");
-    const controller = element.querySelector("[data-worker-control]");
-    const timeLabel = element.querySelector("[data-worker-observed-at]");
-    let expiry = null;
-    const cancel = () => { if (expiry !== null) browser.clearTimeout(expiry); expiry = null; };
-    const show = (snapshot, attached) => {
-      cancel();
-      const observed = snapshot?.observedAtMs;
-      const sampleTime = Number.isSafeInteger(observed) && observed > 0 ? new Date(observed) : null;
-      const age = sampleTime ? Math.max(0, Date.now() - observed) : Infinity;
-      const expired = Boolean(sampleTime) && (snapshot.stale || age >= 30_000);
-      const label = {working: "Turn in progress", goals_active: "Goals active", idle: "Idle"}[snapshot?.currentState];
-      activity.textContent = expired ? "Activity is out of date." : label || "Activity unavailable";
-      controller.textContent = !expired && sampleTime && attached === "1" ? "Another client had input control at the last check." :
-        !expired && sampleTime && attached === "0" ? "No other client had input control at the last check." : "Input control status is unknown.";
-      timeLabel.hidden = !sampleTime;
-      if (sampleTime) {
-        timeLabel.dateTime = sampleTime.toISOString();
-        timeLabel.textContent = sampleTime.toLocaleTimeString();
-        if (!expired) expiry = browser.setTimeout(() => show({...snapshot, stale: true}), 30_000 - age);
-      }
-      element.hidden = false;
-    };
-    return {show, clear() { cancel(); element.hidden = true; }};
-  };
-
-  const mountProtectedTeam = ({body, page, browser, assets, request, currentScope}) => {
+  const mountProtectedTeam = ({body, page, browser, assets, request, currentScope, openMember}) => {
     const panel = page.getElementById("team");
     if (!panel?.hasAttribute("data-protected-team")) return null;
     const slug = body.dataset.session;
@@ -2998,113 +2970,17 @@
     });
 
     const irc = mountTeamIRC({panel, send, page, browser, assets, active});
-    const historyPanel = page.getElementById("team-member-history");
-    const title = page.getElementById("team-member-history-title");
-    const entries = page.getElementById("team-member-history-entries");
-    const older = page.getElementById("team-member-history-older");
-    const status = page.getElementById("team-member-history-status");
-    const reads = createReadScope();
-    const memberActivity = mountProtectedWorkerActivity(page.getElementById("protected-member-activity"), browser);
-    const activityReads = createReadScope();
-    let selected, cursor;
-    const clearMemberHistory = () => {
-      reads.pause();
-      activityReads.pause();
-      memberActivity?.clear();
-      selected = cursor = null;
-      historyPanel.hidden = true;
-      entries.replaceChildren();
-      older.hidden = status.hidden = true;
-    };
-    const clear = () => { irc.reset(); clearMemberHistory(); };
-    const observe = async () => {
-      if (!memberActivity || !selected || !active()) return;
-      activityReads.pause(); activityReads.resume();
-      const read = activityReads.begin(assets.refreshPolicy?.detailsDeadlineMs), target = selected;
-      const current = () => read.isCurrent() && active() && selected === target;
-      try {
-        const result = await request(`${apiPath(slug, "team-stats")}?member=${encodeURIComponent(target.address)}`, {
-          signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
-          headers: {"X-Workspace-Conversation-Scope": target.scope}, readControllerAttached: true,
-        });
-        if (!current()) return;
-        const row = result?.members?.length === 1 ? result.members[0] : null;
-        const sample = row?.address === target.address && row.snapshot?.threadId === target.scope ? row.snapshot : null;
-        memberActivity.show(sample, result?.[protectedControllerAttached]);
-      } catch {
-        if (current()) memberActivity.show();
-      } finally { read.finish(); }
-    };
-    const load = async () => {
-      if (!selected || !active()) return;
-      const target = selected, before = cursor;
-      const read = reads.begin(assets.refreshPolicy?.transcriptDeadlineMs);
-      const current = () => read.isCurrent() && active() && selected === target;
-      const params = new URLSearchParams({member: target.address});
-      if (before) params.set("cursor", before);
-      older.disabled = true;
-      status.hidden = true;
-      try {
-        const result = await request(`${apiPath(slug, "team-thread")}?${params}`, {
-          signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
-          headers: {"X-Workspace-Conversation-Scope": target.scope},
-        });
-        if (!current()) return;
-        const transcript = result.transcript;
-        if (result.member !== target.address || transcript?.threadId !== target.scope || !Array.isArray(transcript.entries)) throw Error();
-        const nodes = transcript.entries.map(entry => {
-          const node = page.createElement("article");
-          node.className = `message ${assets.transcriptEntryPresentation(entry).kind}`;
-          renderMessageMarkdown(node, {text: entry.text});
-          return node;
-        });
-        entries.prepend(...nodes);
-        cursor = transcript.olderCursor || null;
-        older.hidden = !cursor;
-      } catch (_) {
-        if (!current()) return;
-        entries.replaceChildren();
-        older.hidden = true;
-        status.textContent = "Conversation backend is unavailable.";
-        status.hidden = false;
-      } finally {
-        if (current()) older.disabled = false;
-        read.finish();
-      }
-    };
     panel.addEventListener("click", event => {
       const control = event.target.closest("[data-team-member-history]");
-      if (!control || !active()) return;
-      irc.reset(true);
-      clearMemberHistory(); reads.resume(); suspended = false;
-      selected = {address: control.dataset.teamMemberHistory, scope: control.dataset.teamMemberScope};
-      title.textContent = selected.address;
-      historyPanel.hidden = false;
-      void load();
-      void observe();
+      if (control && active()) openMember(control.dataset.teamMemberHistory, control.dataset.teamMemberScope);
     });
-    older.addEventListener("click", load);
-    let suspended = false;
-    const suspend = () => {
-      irc.reset();
-      suspended = true;
-      reads.pause(); activityReads.pause(); memberActivity?.clear();
-      cursor = null; entries.replaceChildren(); older.hidden = status.hidden = true;
-    };
-    const resume = () => {
-      if (!active()) { suspend(); return; }
-      irc.open();
-      if (!suspended || !selected) return;
-      suspended = false; reads.resume();
-      void load(); void observe();
-    };
+    const resume = () => { if (active()) irc.open(); else irc.reset(); };
     page.addEventListener("session-section-change", resume);
     page.addEventListener("visibilitychange", resume);
-    browser.addEventListener("pagehide", suspend);
+    browser.addEventListener("pagehide", () => irc.reset());
     browser.addEventListener("pageshow", resume);
-    browser.addEventListener("focus", observe);
     irc.open();
-    return clear;
+    return () => irc.reset();
   };
 
   const updateTranscriptTimestamp = (time, timestamp) => {
@@ -3194,13 +3070,13 @@
     };
   };
 
-  const mountProtectedStop = ({page, browser, client, currentScope, consume, refresh, setComposerOffers, onActivity}) => {
+  const mountProtectedStop = ({page, browser, client, currentScope, canStop = currentScope, consume, refresh, setComposerOffers, onActivity}) => {
     const button = page.getElementById("interrupt");
     const notice = page.getElementById("message-stop-status");
     const display = mountProtectedLeadActivity({page, browser, currentScope});
     if (!client.activity || !button && !display && !setComposerOffers) return null;
     let frontier = "", reading = null, stopping = null, timer = null, lastRead = -Infinity;
-    const update = () => { if (button) button.disabled = !currentScope() || !frontier || Boolean(stopping); };
+    const update = () => { if (button) button.disabled = !canStop() || !frontier || Boolean(stopping); };
     const show = (message, failed = false) => {
       if (!notice || !currentScope()) return;
       notice.textContent = message;
@@ -3230,7 +3106,7 @@
         if (reading !== request || !currentScope()) return;
         display?.show(activity, activity[protectedControllerAttached]);
         const offered = activity[protectedStopFrontier];
-        frontier = typeof offered === "string" && /^[0-9a-f]{32}$/.test(offered) ? offered : "";
+        frontier = canStop() && typeof offered === "string" && /^[0-9a-f]{32}$/.test(offered) ? offered : "";
         setComposerOffers?.(activity[protectedComposerFrontiers]);
         onActivity?.(activity);
         if (activity.currentState === "working" || activity.currentState === "goals_active") {
@@ -3247,7 +3123,7 @@
       }
     };
     button?.addEventListener("click", async () => {
-      if (!currentScope() || !frontier || stopping) return;
+      if (!canStop() || !frontier || stopping) return;
       const selection = frontier;
       reading?.abort();
       reading = null;
@@ -3469,7 +3345,13 @@
     const composerEnabled = direct && body.dataset.protectedComposer === "true";
     const entries = page.getElementById("transcript-entries");
     const notice = page.getElementById("conversation-connection");
-    const transcript = paging ? page.getElementById("transcript") : null;
+    const conversationPanel = page.getElementById("codex");
+    const memberSelect = page.getElementById("codex-member");
+    const transcript = paging || memberSelect ? page.getElementById("transcript") : null;
+    const memberScopes = new Map(Array.from(memberSelect?.options || []).filter(option =>
+      /^[0-9a-f]{64}$/.test(option.dataset.memberScope || "")).map(option => [option.value, option.dataset.memberScope]));
+    if (memberSelect) memberSelect.closest("label").hidden = !memberScopes.size;
+    let member = null;
     let retired = false, navigating = false, goalView = null, protectedSettings = null;
     const stopAvailable = Boolean(page.getElementById("interrupt"));
     const client = createProtectedLeadClient({slug, scope, paging, direct, composer: composerEnabled, stop: stopAvailable,
@@ -3479,12 +3361,33 @@
       entries.textContent = "Conversation backend is unavailable.";
       return;
     }
+    const readMember = (operation, target, signal, cursor) => {
+      if (!target.scope) throw new Error("Conversation backend is unavailable");
+      const params = new URLSearchParams({member: target.address});
+      if (cursor) params.set("cursor", cursor);
+      return request(`${apiPath(slug, operation)}?${params}`, {
+        signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+        headers: {"X-Workspace-Conversation-Scope": target.scope}, readControllerAttached: operation === "team-stats",
+      });
+    };
+    const memberClient = target => ({
+      async threadPage({cursor, signal}) {
+        const result = await readMember("team-thread", target, signal, cursor);
+        if (result.member !== target.address || result.transcript?.threadId !== target.scope ||
+            result.transcript.status !== "unknown" || result.transcript.assistantPreview !== undefined ||
+            result.transcript.hasOlder !== (result.transcript.olderCursor != null)) {
+          throw new Error("Conversation backend is unavailable");
+        }
+        return result.transcript;
+      },
+    });
     const forkDialog = page.getElementById("fork-dialog");
     const forkForm = page.getElementById("fork-form");
-    page.getElementById("fork-open")?.addEventListener("click", () => forkDialog?.showModal());
+    page.getElementById("fork-open")?.addEventListener("click", () => { if (currentLeadScope()) forkDialog?.showModal(); });
     forkDialog?.querySelector("[data-dialog-close]")?.addEventListener("click", () => forkDialog.close());
     forkForm?.addEventListener("submit", async event => {
       event.preventDefault();
+      if (!currentLeadScope()) return;
       const controls = Array.from(forkForm.querySelectorAll("button, input, select"));
       controls.forEach(control => { control.disabled = true; });
       const progress = timedProgress(page.getElementById("fork-progress"), "Creating fork");
@@ -3522,7 +3425,11 @@
       (body.dataset.protectedComposer === "true") === composerEnabled;
     const currentScope = () => !page.hidden && boundScope();
     const currentGoalScope = () => !retired && currentScope();
-    const planView = mountProtectedPlan({page, browser, assets, request, client, key: directKey || scope, currentScope: () => !retired && currentScope(), composer: () => composer});
+    const currentLeadScope = () => !member && currentGoalScope();
+    const activeConversation = () => !retired && currentScope() && (conversationPanel?.classList.contains("active") ?? true);
+    const leadConversation = () => !member && activeConversation();
+    const currentHistoryScope = () => currentScope() && (!member || activeConversation());
+    const planView = mountProtectedPlan({page, browser, assets, request, client, key: directKey || scope, currentScope: currentLeadScope, composer: () => composer});
     const invalidateHistoryOffer = () => {
       displayedFrontier = "";
       planView?.clear();
@@ -3619,12 +3526,14 @@
       }
     };
     const readPage = async (signal, cursor) => {
-      if (retired || !currentScope()) throw new Error("Conversation backend is unavailable");
-      const result = await assets.readTranscriptPage(client, {
-        signal, cursor, expectedThreadId: threadID || undefined,
+      if (retired || !currentHistoryScope()) throw new Error("Conversation backend is unavailable");
+      const selected = member;
+      const result = await assets.readTranscriptPage(selected ? memberClient(selected) : client, {
+        signal, cursor, expectedThreadId: selected?.scope || threadID || undefined,
         // Preserve the scoped error instead of trying an unprotected reader.
         onPageFallback: error => { throw error; },
       });
+      if (selected) return result;
       const projection = result[protectedHistoryProjection];
       const projected = projection === "public-v1";
       const active = result.status === "active" && turns;
@@ -3748,7 +3657,7 @@
         planView?.clear();
         history.clear(result.threadId);
       }
-      if (paging) {
+      if (paging || member) {
         const rowContent = entry => {
           if (!turns) return JSON.stringify(entry);
           const {attachments: _attachments, ...content} = entry;
@@ -3794,7 +3703,7 @@
         else updateOutput();
       }
       if (kind === "newest") {
-        if (result.status !== newestStatus) {
+        if (!member && result.status !== newestStatus) {
           newestStatus = result.status;
           void stop?.read();
         }
@@ -3803,7 +3712,7 @@
         retryKind = "";
         planView?.setOffer(result.status === "idle" && !projected ? result[protectedPlanOffer] : null, result.entries);
         composer?.update();
-        if (reset || changed.size) protectedSettings?.refresh();
+        if (!member && (reset || changed.size)) protectedSettings?.refresh();
       }
       renderHistoryControls();
       if (anchorID) {
@@ -3815,7 +3724,7 @@
     };
     const pageCursor = kind => kind === "older" ? history.olderCursor : history.repairCursor;
     const readEarlier = async kind => {
-      if (retired || !currentScope() || historyRead) return;
+      if (retired || !currentHistoryScope() || historyRead) return;
       const cursor = pageCursor(kind);
       if (!cursor) return;
       const version = history.repairVersion;
@@ -3823,7 +3732,7 @@
       const read = reads.begin(assets.refreshPolicy?.transcriptDeadlineMs);
       historyRead = read;
       retryKind = "";
-      const isCurrent = () => historyRead === read && read.isCurrent() && currentScope() && !retired;
+      const isCurrent = () => historyRead === read && read.isCurrent() && currentHistoryScope() && !retired;
       const samePage = () => isCurrent() && version === history.repairVersion && cursor === pageCursor(kind);
       renderHistoryControls();
       try {
@@ -3860,9 +3769,18 @@
       activeOffers = {followUp: offered(offers?.followUp), steer: turn ? offered(offers?.steer) : "", turn};
       composer?.update();
     };
-    const activeConversation = () => !retired && currentScope() && (page.getElementById("codex")?.classList.contains("active") ?? true);
-    stop = mountProtectedStop({page, browser, client, currentScope: activeConversation, consume, refresh: () => sync?.retry(),
+    const activityClient = client.activity && {...client, async activity(signal) {
+      const selected = member;
+      if (!selected) return client.activity(signal);
+      const result = await readMember("team-stats", selected, signal);
+      const row = result?.members?.length === 1 ? result.members[0] : null;
+      if (row?.address !== selected.address || row.snapshot?.threadId !== selected.scope) throw new Error("Conversation backend is unavailable");
+      return {...row.snapshot, [protectedControllerAttached]: result[protectedControllerAttached]};
+    }};
+    stop = mountProtectedStop({page, browser, client: activityClient || client, currentScope: activeConversation,
+      canStop: leadConversation, consume, refresh: () => sync?.retry(),
       setComposerOffers: composerEnabled ? setComposerOffers : null, onActivity: snapshot => {
+        if (member) return;
         const previous = activitySnapshot;
         activitySnapshot = snapshot;
         if (previous?.currentState === "working" && snapshot?.currentState === "idle") {
@@ -3881,8 +3799,11 @@
       sync?.retry();
     };
     const observeLead = () => {
-      if (activeConversation()) { void stop?.read(); void queueView?.read(); }
-      else { activitySnapshot = null; stop?.invalidate(); queueView?.clear(); }
+      if (activeConversation()) {
+        void stop?.read();
+        if (member) sync?.scheduleRefresh(0);
+        else void queueView?.read();
+      } else { activitySnapshot = null; stop?.invalidate(); queueView?.clear(); }
     };
     browser.addEventListener("focus", observeLead);
     browser.addEventListener("pageshow", observeLead);
@@ -3893,9 +3814,10 @@
       window: browser,
       document: page,
       read: async signal => {
+        if (member && !activeConversation()) return null;
         const fence = newestFence.signal;
         try {
-          const result = await readPage(paging ? AbortSignal.any([signal, fence]) : signal);
+          const result = await readPage(paging || memberSelect ? AbortSignal.any([signal, fence]) : signal);
           return {result, fence};
         } catch (error) {
           if (!fence.aborted) throw error;
@@ -3903,7 +3825,7 @@
         }
       },
       apply: (reply, {isCurrent}) => {
-        if (!reply || reply.fence.aborted) return;
+        if (!reply || reply.fence.aborted || !currentHistoryScope()) return;
         try {
           applyPage(reply.result, isCurrent, "newest");
         } catch (error) {
@@ -3918,6 +3840,11 @@
       },
       onStateChange: state => {
         if (retired || historyLost) return;
+        if (member && (state.error || state.httpStatus)) {
+          clear(true);
+          showConnectionLoss("Conversation backend is unavailable", () => sync.retry());
+          return;
+        }
         if (state.error || state.httpStatus || state.status === "offline" || !currentScope()) {
           const heldNewest = (state.httpStatus === 404 || state.httpStatus === 503) &&
             state.status !== "offline" && activeConversation();
@@ -3928,7 +3855,7 @@
       },
     });
     if (direct) {
-      const current = () => !retired && currentScope();
+      const current = currentLeadScope;
       const uploadClient = page.getElementById("message-uploads") && assets.createUploadClient &&
         assets.createUploadClient(`/uploads/s-${encodeURIComponent(slug)}`, {
           fetch: (path, options) => {
@@ -3950,7 +3877,7 @@
         frontier: () => displayedFrontier, composerOffers: composerEnabled ? () => activeOffers : null, consume, refresh,
       });
       if (composerEnabled) {
-        queueView = mountProtectedQueue({page, client, currentScope: activeConversation, composer: () => composer,
+        queueView = mountProtectedQueue({page, client, currentScope: leadConversation, composer: () => composer,
           canWrite: Boolean(page.getElementById("message-form")), activity: () => activitySnapshot});
       }
       new browser.MutationObserver(() => {
@@ -3961,7 +3888,7 @@
     if (goalStrip && typeof fetchRequest === "function" &&
         typeof assets.createConversationClient === "function" && typeof assets.mountGoalView === "function") {
       const scopedFetch = (path, options = {}) => {
-        if (retired || !currentScope()) return Promise.reject(new Error("Conversation backend is unavailable"));
+        if (!currentLeadScope()) return Promise.reject(new Error("Conversation backend is unavailable"));
         const headers = new Headers(options.headers);
         if (headers.has("X-Workspace-Conversation-Scope") && headers.get("X-Workspace-Conversation-Scope") !== scope) {
           return Promise.reject(new Error("Conversation backend is unavailable"));
@@ -3974,14 +3901,14 @@
       const scopedGoal = call => async (...args) => {
         try { return await call(...args); }
         catch (error) {
-          if (currentGoalScope() && error.status === 404 && error.code === "conversation_scope_retired") retire();
+          if (currentLeadScope() && error.status === 404 && error.code === "conversation_scope_retired") retire();
           throw error;
         }
       };
-      const canWrite = () => currentGoalScope() && goalStrip.dataset.goalWrite === "true";
-      const canReadField = () => currentGoalScope() && goalStrip.dataset.goalField === "true";
+      const canWrite = () => currentLeadScope() && goalStrip.dataset.goalWrite === "true";
+      const canReadField = () => currentLeadScope() && goalStrip.dataset.goalField === "true";
       const goalField = scopedGoal(goals.goalField);
-      goalView = assets.mountGoalView({document: page, isCurrent: currentGoalScope,
+      goalView = assets.mountGoalView({document: page, isCurrent: currentLeadScope,
         confirm: text => browser.confirm(text), directory: {
           goalPage: scopedGoal(goals.goalPage), accounting: goalStrip.dataset.goalAccounting === "true",
           goalField, canReadField, canWrite,
@@ -3997,7 +3924,7 @@
       body, page, browser, assets, request, currentScope: () => !retired && currentScope(),
       isRetired: () => retired, onRetired: retire,
     });
-    clearTeam = mountProtectedTeam({body, page, browser, assets, request, currentScope: () => !retired && currentScope()});
+    clearTeam = mountProtectedTeam({body, page, browser, assets, request, currentScope: () => !retired && currentScope(), openMember});
     clearMonitors = mountProtectedMonitors({page, browser, assets, request, slug, scope, current: currentGoalScope});
     if (body.dataset.protectedNavigation === "true") {
       clearNavigation = mountProtectedNavigation({page, browser, assets, request, slug, scope, current: currentGoalScope, retire});
@@ -4005,8 +3932,43 @@
     const rail = mountSessionRail(page, browser);
     const tabs = rail.sessionTabs.map(tab => tab.dataset.sessionTab);
     const activateSettingsHash = mountSettingsTabs(page, browser);
-    const selectSection = () => rail.activateSessionTab(activateSettingsHash() ? "settings" :
-      sessionTabFromLocation(browser.location, tabs, rail.defaultSessionTab));
+    function openMember(address, memberScope) {
+      if (retired || (address !== "lead" && (!memberScope || memberScopes.get(address) !== memberScope))) return;
+      const target = new URL(browser.location.href);
+      if (address === "lead") target.searchParams.delete("member");
+      else target.searchParams.set("member", address);
+      target.hash = "codex";
+      if (target.href !== browser.location.href) browser.history.pushState(null, "", target.href);
+      selectSection();
+    }
+    const selectMember = () => {
+      const requested = new URLSearchParams(browser.location.search).getAll("member");
+      const address = requested.length === 0 ? "lead" : requested.length === 1 ? requested[0] : "";
+      if (address === (member?.address ?? "lead")) return;
+      member = address === "lead" ? null : {address, scope: memberScopes.get(address)};
+      if (memberSelect) memberSelect.value = address;
+      for (const control of conversationPanel?.querySelectorAll?.("[data-protected-lead-only]") || []) control.hidden = Boolean(member);
+      if (forkDialog?.open) forkDialog.close();
+      protectedSettings?.suspend();
+      goalView?.refreshAccess?.();
+      const planDialog = page.getElementById("plan-session-dialog");
+      if (planDialog?.open) planDialog.close();
+      composer?.pause();
+      stop?.clear();
+      clear();
+      invalidateHistoryOffer();
+      threadID = newestStatus = "";
+      publicHistory = historyLost = false;
+      sync.retry();
+      sync.scheduleRefresh(0);
+      if (!member) protectedSettings?.refresh();
+    };
+    memberSelect?.addEventListener("change", () => openMember(memberSelect.value, memberScopes.get(memberSelect.value)));
+    const selectSection = () => {
+      selectMember();
+      rail.activateSessionTab(activateSettingsHash() ? "settings" :
+        sessionTabFromLocation(browser.location, tabs, rail.defaultSessionTab));
+    };
     browser.addEventListener("hashchange", selectSection);
     browser.addEventListener("popstate", selectSection);
     selectSection();

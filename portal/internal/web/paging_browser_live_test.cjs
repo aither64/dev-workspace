@@ -466,6 +466,101 @@ async function checkPublicHistory(page, baseURL, slug) {
   console.log("Mounted public History verified per-response validation, active refresh, Older overlap, idle and one scoped Send");
 }
 
+async function checkProtectedMember(page, baseURL, slug) {
+  const scopes = {implementer0: "a".repeat(64), implementer1: "b".repeat(64)};
+  const turn = "1".repeat(32), leadThread = "2".repeat(32);
+  const held = Promise.withResolvers(), release = Promise.withResolvers();
+  const errors = [], reads = [];
+  const entry = (ordinal, text) => ({itemId: `${turn}/${ordinal}`, kind: "agentMessage", text, turnId: turn, turnStatus: "completed"});
+  const history = (threadId, entries, status, cursor = null) => ({threadId, status, entries, hasOlder: cursor !== null, olderCursor: cursor});
+  const activity = (threadId, currentState) => ({threadId, currentState, observedAtMs: Date.now(),
+    currentTurnId: currentState === "working" ? turn : ""});
+  page.on("pageerror", error => errors.push(error.message));
+  page.setDefaultTimeout(5000);
+  await page.route("**/thread/page**", route => {
+    assert.equal(route.request().headers()["x-workspace-conversation-scope"], "e".repeat(64));
+    reads.push("lead");
+    return route.fulfill({json: history(leadThread, [entry(0, "Lead answer")], "idle"),
+      headers: {"X-Workspace-Send-Frontier": "f".repeat(64)}});
+  });
+  await page.route("**/activity", route => route.fulfill({json: activity(leadThread, "idle")}));
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  const selection = request => {
+    const params = new URL(request.url()).searchParams;
+    const address = params.get("member"), scope = scopes[address];
+    assert.ok(scope);
+    assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+    return {address, scope, cursor: params.get("cursor")};
+  };
+  let wrongScope = false;
+  await page.route("**/team-thread?**", async route => {
+    const {address, scope, cursor} = selection(route.request());
+    reads.push(address);
+    if (address === "implementer0") { held.resolve(); await release.promise; }
+    const json = {member: address, transcript: history(wrongScope ? leadThread : scope,
+      [entry(cursor ? 3 : 1, cursor ? "Older peer reply" : `${address} reply`)], "unknown", cursor ? null : "older")};
+    await route.fulfill({json}).catch(error => { if (address !== "implementer0") throw error; });
+  });
+  await page.route("**/team-stats?**", route => {
+    const {address, scope} = selection(route.request());
+    return route.fulfill({json: {members: [{address, snapshot: activity(scope, "working")}]}});
+  });
+  const url = `${baseURL}/${slug}/`;
+  await page.goto(url);
+  const members = page.locator("#codex-member"), transcript = page.locator("#transcript");
+  const editor = page.locator("#message-form textarea");
+  const send = page.getByRole("button", {name: "Send", exact: true}), stop = page.locator("#interrupt");
+  const status = page.locator("#codex-status");
+  await expect(members).toBeVisible();
+  await expect(members.locator("option")).toHaveText(["lead", "implementer0", "implementer1"]);
+  await expect(transcript).toContainText("Lead answer");
+  await expect(status).toHaveText("Idle");
+  await editor.fill("Lead draft");
+  await expect(send).toBeEnabled();
+  await members.selectOption("implementer0");
+  await held.promise;
+  await expect(transcript).not.toContainText("Lead answer");
+  await expect(editor).toBeHidden();
+  await expect(stop).toBeHidden();
+  await expect(page.locator("#codex-settings-open")).toBeHidden();
+  await members.selectOption("implementer1");
+  await expect(transcript).toContainText("implementer1 reply");
+  await expect(status).toHaveText("Working");
+  release.resolve();
+  await page.getByRole("button", {name: "Load older", exact: true}).click();
+  await expect(transcript).toContainText("Older peer reply");
+  await expect(transcript).not.toContainText("implementer0 reply");
+  await page.goBack();
+  await expect(members).toHaveValue("implementer0");
+  await expect(transcript).toContainText("implementer0 reply");
+  await members.selectOption("lead");
+  await expect(transcript).toContainText("Lead answer");
+  await expect(status).toHaveText("Idle");
+  await expect(editor).toHaveValue("Lead draft");
+  await expect(send).toBeEnabled();
+
+  await page.getByRole("tab", {name: "Team", exact: true}).click();
+  await page.locator('[data-team-member-history="implementer1"]').click();
+  await expect(members).toHaveValue("implementer1");
+  await expect(transcript).toContainText("implementer1 reply");
+  await page.reload();
+  await expect(members).toHaveValue("implementer1");
+  await expect(transcript).toContainText("implementer1 reply");
+  await expect(editor).toBeHidden();
+
+  wrongScope = true;
+  await page.reload();
+  await expect(page.locator("#conversation-connection")).toContainText("Conversation backend is unavailable");
+  await expect(transcript.locator(".message")).toHaveCount(0);
+  await expect(status).toHaveText("Working");
+  await page.goto(`${url}?member=reviewer0#codex`);
+  await expect(page.locator("#conversation-connection")).toContainText("Conversation backend is unavailable");
+  await expect(transcript.locator(".message")).toHaveCount(0);
+  await expect(editor).toBeHidden();
+  assert.ok(reads.includes("lead") && reads.includes("implementer0") && reads.includes("implementer1"));
+  assert.deepEqual(errors, []);
+}
+
 async function checkPostSendStop(page, baseURL, slug, order) {
   const turn = "a".repeat(32), sendFrontier = "b".repeat(64), stopFrontier = "c".repeat(32);
   const sends = [], stops = [];
@@ -857,6 +952,15 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     if (protectedSlug && process.argv[4] === "plan") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkProtectedPlan(page, baseURL, protectedSlug);
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "member") {
+      for (const viewport of [{width: 1280, height: 720}, {width: 390, height: 844}]) {
+        const page = await browser.newPage({ignoreHTTPSErrors: true, viewport});
+        try { await checkProtectedMember(page, baseURL, protectedSlug); }
+        finally { await page.close(); }
+      }
+      console.log("Mounted Member selector verified scoped History and Activity, stale replies, non-ready refusal and retained lead draft at both widths");
       return;
     }
     if (protectedSlug && process.argv[4] === "public-v1") {

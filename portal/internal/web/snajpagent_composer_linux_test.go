@@ -15,6 +15,7 @@ import (
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -107,7 +108,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
 		t.Skip("set PORTAL_BROWSER_TEST=1 to run mounted protected composer")
 	}
-	for _, scenario := range []string{"composer", "public-v1"} {
+	for _, scenario := range []string{"composer", "public-v1", "member"} {
 		t.Run(scenario, func(t *testing.T) { testProtectedComposerBrowser(t, scenario) })
 	}
 }
@@ -130,6 +131,22 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
 	portal := f.server.Handler()
 	web.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if scenario == "member" && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
+			f.server.render(w, "session", pageData{
+				Session:        &session.Summary{Manifest: session.Manifest{Slug: f.audience.receipt.Slug}},
+				SessionBackend: "snajpagent", ProtectedLead: true, ProtectedPaging: true, ProtectedTurns: true,
+				ProtectedActivity: true, ProtectedStop: true, ProtectedSend: true, ProtectedComposer: true,
+				ProtectedTeam: true, ProtectedDirectKey: strings.Repeat("d", 64), ConversationScope: strings.Repeat("e", 64),
+				ProtectedSettingsModel: "fixture-model", ProtectedSettingsEffort: "high", MaxMessageBytes: session.MaxMessageBytes,
+				TeamView: &teamManagementView{Rows: []teamMemberView{
+					{Address: "lead", State: "ready", StateLabel: "ready"},
+					{Address: "implementer0", State: "ready", StateLabel: "ready", ProtectedHistory: true, Scope: strings.Repeat("a", 64)},
+					{Address: "implementer1", State: "ready", StateLabel: "ready", ProtectedHistory: true, Scope: strings.Repeat("b", 64)},
+					{Address: "reviewer0", State: "creating", StateLabel: "Awaiting first assignment"},
+				}},
+			})
+			return
+		}
 		delay := r.Header.Get("X-Fixture-Activity-Delay")
 		if r.URL.Path != "/codex/conversations/"+f.audience.receipt.Slug+"/activity" || delay == "" {
 			portal.ServeHTTP(w, r)
