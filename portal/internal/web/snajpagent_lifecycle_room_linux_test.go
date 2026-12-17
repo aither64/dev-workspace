@@ -3,6 +3,7 @@
 package web
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -89,39 +91,8 @@ func TestArchivePeerStartupAtJournalOrigin(t *testing.T) {
 
 func TestArchiveMixedRoomRetiresColdButRevivesOnlyWithOneCoveredRevision(t *testing.T) {
 	f := newArchiveFixture(t)
-	record, _, _ := writeTerminalSnajpagentArchiveFixture(t, f, true)
-	record.Schema, record.Sample.Target.BindingRevision = 4, 5
-	record.Drained = &record.Sample.Target
-
-	peer := record.Sample.Journal
-	peer.Owner.SessionID, peer.Owner.InstanceID = strings.Repeat("a", 32), strings.Repeat("b", 32)
-	peer.Directory, peer.Journal, peer.Lock = ownerlaunch.JournalFileID{Inode: 31}, ownerlaunch.JournalFileID{Inode: 32}, ownerlaunch.JournalFileID{Inode: 33}
-	ref := supervisor.WorkerRequestRef{Member: "implementer0", RequestID: "66666666-6666-4666-8666-666666666666",
-		Digest: strings.Repeat("a", 64), AddID: "77777777-7777-4777-8777-777777777777", MemberIncarnation: strings.Repeat("1", 64)}
-	peer.Dotdir = filepath.Join(filepath.Dir(record.Sample.Socket), "members", ref.Member, "dotdir")
-	anchor := sessionview.StartupAnchor{Sequence: 1, End: 200, SHA256: strings.Repeat("e", 64), ContextSHA256: strings.Repeat("f", 64)}
-	peer.Sequence, peer.End, peer.SHA256 = anchor.Sequence, anchor.End, anchor.SHA256
-	memberRequest := sessionview.PrepareShutdownRequest{
-		Owner:     sessionview.Identity{SessionID: peer.Owner.SessionID, InstanceID: peer.Owner.InstanceID},
-		RequestID: strings.Repeat("9", 32), Generation: 7, Watermark: archiveShutdownWatermark(peer),
-	}
-	memberReceipt := sessionview.PrepareShutdownReceipt{Request: memberRequest, Scoped: true, Status: sessionview.Prepared,
-		Proof: sessionview.PrepareShutdownProof{Watermark: memberRequest.Watermark, Startup: anchor}}
-	roomOwner := func(ref supervisor.WorkerRequestRef, owner ownerlaunch.Owner) teamruntime.SnajpagentIRCRoomOwner {
-		return teamruntime.SnajpagentIRCRoomOwner{Address: ref.Member, WorkerSHA256: inputdelivery.Digest(ref),
-			Session: owner.SessionID, Instance: owner.InstanceID}
-	}
-	memberWorker := record.Sample.Worker
-	memberWorker.Worker = ref
-	record.Cohort = &SnajpagentArchiveCohort{NativeTeamFallback: true,
-		RosterSHA256: strings.Repeat("3", 64), AttemptsSHA256: strings.Repeat("4", 64),
-		RoomIRC: &teamruntime.SnajpagentIRCRoom{State: "revoked", RosterRevision: 2,
-			Generation: strings.Repeat("a", 32), Endpoint: "team/" + strings.Repeat("b", 32),
-			SupervisorSHA256: inputdelivery.Digest(record.Sample.Worker.Host.WorkerHost()),
-			Owners:           []teamruntime.SnajpagentIRCRoomOwner{roomOwner(record.Sample.Worker.Worker, record.Sample.Owner), roomOwner(ref, peer.Owner)}},
-		Members: []SnajpagentArchiveMemberSeal{{Worker: memberWorker, Sampled: peer, ReadySHA256: strings.Repeat("2", 64),
-			Startup: anchor, Request: memberRequest, Receipt: &memberReceipt}}}
-	lead, idle := &record.Receipt.Proof, &memberReceipt.Proof
+	record, _, _ := writeDrainedMixedRoomFixture(t, f)
+	lead, idle := &record.Receipt.Proof, &record.Cohort.Members[0].Receipt.Proof
 	revision, other := strings.Repeat("c", 32)+".7.8.9.10", strings.Repeat("d", 32)+".7.8.9.11"
 	for _, tc := range []struct {
 		name, lead, peer         string
@@ -191,4 +162,190 @@ func TestArchiveRoomHoldsUnmatchedWriterDirectory(t *testing.T) {
 	if err := verifySnajpagentCohortDirectories(instance, members); !errors.Is(err, sessionlaunch.ErrHeld) {
 		t.Fatalf("orphan directory accepted: %v", err)
 	}
+}
+
+func TestArchiveCohortSensitiveTrackingAfterThreadRetirement(t *testing.T) {
+	f := newArchiveFixtureForHistory(t, newProtectedHistoryFixtureWithPeer(t, true, false, true,
+		newSnajpagentCompositionPeer(), "fixture-gateway"), 1)
+	record, recoveryPath, _ := writeDrainedMixedRoomFixture(t, f)
+	lead, idle := &record.Receipt.Proof, &record.Cohort.Members[0].Receipt.Proof
+	lead.AuthRevision = strings.Repeat("c", 32) + ".7.8.9.10"
+	idle.AuthRevision, idle.DirectCovered = lead.AuthRevision, true
+	scope := f.audience.receipt
+	receipt, _, err := f.server.readSnajpagentCreationReceipt(scope.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
+	if err != nil || !tracking.Archived || !tracking.Sensitive {
+		t.Fatalf("moved sensitive tracking not selected: %v", err)
+	}
+	if err := os.Rename(recoveryPath, recoveryPath+".held"); err != nil {
+		t.Fatal(err)
+	}
+	options := SnajpagentArchivePreflightOptions{Operation: "archive", OperationID: record.OperationID,
+		InProgressFinalizedAt: tracking.FinalizedAt}
+	if err := verifySnajpagentArchivedCohortTracking(scope, options, record, tracking, receipt, false, true); err == nil {
+		t.Fatal("live privacy marker admitted for archived tracking")
+	}
+	data, err := json.Marshal(map[string]any{"schema": 1, "workspace": scope.Workspace, "slug": scope.Slug, "archived": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.marker, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifySnajpagentArchivedCohortTracking(scope, options, record, tracking, receipt, false, true); err != nil {
+		t.Fatalf("exact archived privacy marker held: %v", err)
+	}
+}
+
+func TestArchiveCohortTrackingAfterThreadRetirement(t *testing.T) {
+	f := newArchiveFixture(t)
+	record, recoveryPath, archivedJSON := writeDrainedMixedRoomFixture(t, f)
+	lead, idle := &record.Receipt.Proof, &record.Cohort.Members[0].Receipt.Proof
+
+	lead.AuthRevision = strings.Repeat("c", 32) + ".7.8.9.10"
+	idle.AuthRevision, idle.DirectCovered = lead.AuthRevision, true
+	scope := f.audience.receipt
+	creation, _, err := f.server.readSnajpagentCreationReceipt(scope.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
+	if err != nil || !tracking.Archived || !tracking.Terminal || tracking.ArchiveOperationID != record.OperationID {
+		t.Fatalf("moved archive tracking not selected: %v", err)
+	}
+	if !record.Valid(record.OperationID, scope.Workspace, scope.Slug) {
+		t.Fatal("invalid drained cohort")
+	}
+	var document map[string]any
+	if err := json.Unmarshal(archivedJSON, &document); err != nil {
+		t.Fatal(err)
+	}
+	document["snajpagent"] = record
+	options := SnajpagentArchivePreflightOptions{Config: f.config, Slug: scope.Slug,
+		Operation: "archive", OperationID: record.OperationID, InProgressFinalizedAt: tracking.FinalizedAt}
+	journal := filepath.Join(scope.Workspace, "worktrees", ".locks", scope.Slug+".archive.json")
+	if err := os.MkdirAll(filepath.Dir(journal), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, phase string) {
+		t.Helper()
+		document["phase"] = phase
+		data, err := json.Marshal(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(journal, "thread_retired")
+	if err := matchingArchiveCohortOperation(options, record); err != nil {
+		t.Fatalf("drained operation guard failed: %v", err)
+	}
+	changed := record
+	changedCohort := *record.Cohort
+	changedCohort.AttemptsSHA256 = strings.Repeat("7", 64)
+	changed.Cohort = &changedCohort
+	if err := matchingArchiveCohortOperation(options, changed); err == nil {
+		t.Fatal("changed drained record reused the existing operation")
+	}
+	if err := os.Rename(recoveryPath, recoveryPath+".held"); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("paired continuation before terminal publication", func(t *testing.T) {
+		if err := verifySnajpagentArchivedCohortTracking(scope, options, record, tracking, creation, false, false); err != nil {
+			t.Fatalf("exact drained continuation did not admit moved tracking: %v", err)
+		}
+	})
+	for _, name := range []string{"wrong finalized time", "missing finalized time", "wrong operation id", "missing operation id", "Delete", "active", "cold", "cold with timestamp", "privacy contradiction", "wrong receipt"} {
+		t.Run(name, func(t *testing.T) {
+			test := options
+			active, sensitive := false, false
+			receipt := creation
+			switch name {
+			case "wrong finalized time":
+				test.InProgressFinalizedAt = "2026-12-13T12:01:00Z"
+			case "missing finalized time":
+				test.InProgressFinalizedAt = ""
+			case "wrong operation id":
+				test.OperationID = strings.Repeat("f", 64)
+			case "missing operation id":
+				test.OperationID = ""
+			case "Delete":
+				test.Operation = "delete"
+			case "active":
+				active = true
+			case "cold":
+				test.Operation, test.ArchivedFrom, test.InProgressFinalizedAt = "", record.OperationID, ""
+			case "cold with timestamp":
+				test.ArchivedFrom = record.OperationID
+			case "privacy contradiction":
+				sensitive = true
+			case "wrong receipt":
+				receipt.Snajpagent.SessionIncarnation = strings.Repeat("3", 64)
+			}
+			if err := verifySnajpagentArchivedCohortTracking(scope, test, record, tracking, receipt, active, sensitive); err == nil {
+				t.Fatal("accepted moved tracking without its required witness")
+			}
+		})
+	}
+	t.Run("cold rejects nonterminal publication", func(t *testing.T) {
+		write(recoveryPath, "thread_retired")
+		cold := SnajpagentArchivePreflightOptions{ArchivedFrom: record.OperationID}
+		if err := verifySnajpagentArchivedCohortTracking(scope, cold, record, tracking, creation, false, false); err == nil {
+			t.Fatal("cold reader accepted a nonterminal recovery file")
+		}
+	})
+	t.Run("cold with terminal publication", func(t *testing.T) {
+		write(recoveryPath, "archived")
+		cold := SnajpagentArchivePreflightOptions{ArchivedFrom: record.OperationID, InProgressFinalizedAt: "2026-12-13T12:01:00Z"}
+		if err := verifySnajpagentArchivedCohortTracking(scope, cold, record, tracking, creation, false, false); err != nil {
+			t.Fatalf("valid published terminal proof held: %v", err)
+		}
+		document["finalized_at"] = cold.InProgressFinalizedAt
+		write(recoveryPath, "archived")
+		if err := verifySnajpagentArchivedCohortTracking(scope, cold, record, tracking, creation, false, false); err == nil {
+			t.Fatal("cold reader accepted terminal time different from archived tracking")
+		}
+	})
+}
+
+func writeDrainedMixedRoomFixture(t *testing.T, f *archiveFixture) (SnajpagentArchiveRecord, string, []byte) {
+	t.Helper()
+	record, path, data := writeTerminalSnajpagentArchiveFixture(t, f, true)
+	record.Schema, record.Sample.Target.BindingRevision = 4, 5
+	record.Drained = &record.Sample.Target
+
+	peer := record.Sample.Journal
+	peer.Owner.SessionID, peer.Owner.InstanceID = strings.Repeat("a", 32), strings.Repeat("b", 32)
+	peer.Directory, peer.Journal, peer.Lock = ownerlaunch.JournalFileID{Inode: 31}, ownerlaunch.JournalFileID{Inode: 32}, ownerlaunch.JournalFileID{Inode: 33}
+	ref := supervisor.WorkerRequestRef{Member: "implementer0", RequestID: "66666666-6666-4666-8666-666666666666",
+		Digest: strings.Repeat("a", 64), AddID: "77777777-7777-4777-8777-777777777777", MemberIncarnation: strings.Repeat("1", 64)}
+	peer.Dotdir = filepath.Join(filepath.Dir(record.Sample.Socket), "members", ref.Member, "dotdir")
+	anchor := sessionview.StartupAnchor{Sequence: 1, End: 200, SHA256: strings.Repeat("e", 64), ContextSHA256: strings.Repeat("f", 64)}
+	peer.Sequence, peer.End, peer.SHA256 = anchor.Sequence, anchor.End, anchor.SHA256
+	memberRequest := sessionview.PrepareShutdownRequest{
+		Owner:     sessionview.Identity{SessionID: peer.Owner.SessionID, InstanceID: peer.Owner.InstanceID},
+		RequestID: strings.Repeat("9", 32), Generation: 7, Watermark: archiveShutdownWatermark(peer),
+	}
+	memberReceipt := sessionview.PrepareShutdownReceipt{Request: memberRequest, Scoped: true, Status: sessionview.Prepared,
+		Proof: sessionview.PrepareShutdownProof{Watermark: memberRequest.Watermark, Startup: anchor}}
+	roomOwner := func(ref supervisor.WorkerRequestRef, owner ownerlaunch.Owner) teamruntime.SnajpagentIRCRoomOwner {
+		return teamruntime.SnajpagentIRCRoomOwner{Address: ref.Member, WorkerSHA256: inputdelivery.Digest(ref),
+			Session: owner.SessionID, Instance: owner.InstanceID}
+	}
+	memberWorker := record.Sample.Worker
+	memberWorker.Worker = ref
+	record.Cohort = &SnajpagentArchiveCohort{NativeTeamFallback: true,
+		RosterSHA256: strings.Repeat("3", 64), AttemptsSHA256: strings.Repeat("4", 64),
+		RoomIRC: &teamruntime.SnajpagentIRCRoom{State: "revoked", RosterRevision: 2,
+			Generation: strings.Repeat("a", 32), Endpoint: "team/" + strings.Repeat("b", 32),
+			SupervisorSHA256: inputdelivery.Digest(record.Sample.Worker.Host.WorkerHost()),
+			Owners:           []teamruntime.SnajpagentIRCRoomOwner{roomOwner(record.Sample.Worker.Worker, record.Sample.Owner), roomOwner(ref, peer.Owner)}},
+		Members: []SnajpagentArchiveMemberSeal{{Worker: memberWorker, Sampled: peer, ReadySHA256: strings.Repeat("2", 64),
+			Startup: anchor, Request: memberRequest, Receipt: &memberReceipt}}}
+	return record, path, data
 }

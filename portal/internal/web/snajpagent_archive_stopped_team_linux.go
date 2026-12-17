@@ -108,10 +108,8 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		return sessionlaunch.ErrHeld
 	}
 	if tracking.Archived {
-		_, finalized, err := readSnajpagentArchivedRecord(scope, record.OperationID)
-		if err != nil || !matchesSnajpagentArchivedTracking(tracking, receipt, record.OperationID) || tracking.FinalizedAt != finalized ||
-			!matchesRetainedSnajpagentArchivedPrivacy(scope, facts.Sensitive) || active {
-			return sessionlaunch.ErrHeld
+		if err := verifySnajpagentArchivedCohortTracking(scope, options, record, tracking, receipt, active, facts.Sensitive); err != nil {
+			return err
 		}
 	} else {
 		projected := *tracking
@@ -220,6 +218,34 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
 	return finalCheck(ctx)
+}
+
+func verifySnajpagentArchivedCohortTracking(scope SnajpagentReceiptScope, options SnajpagentArchivePreflightOptions,
+	record SnajpagentArchiveRecord, tracking *session.Summary, receipt snajpagentCreationReceipt, active, sensitive bool,
+) error {
+	if active || !matchesSnajpagentArchivedTracking(tracking, receipt, record.OperationID) ||
+		!matchesRetainedSnajpagentArchivedPrivacy(scope, sensitive) {
+		return sessionlaunch.ErrHeld
+	}
+	var finalized string
+	if options.Operation == "archive" && options.ArchivedFrom == "" {
+		// The paired operation must finish this proof before publishing its
+		// terminal receipt. Its reconciled journal supplies the timestamp.
+		if options.OperationID != record.OperationID || options.InProgressFinalizedAt == "" {
+			return sessionlaunch.ErrHeld
+		}
+		finalized = options.InProgressFinalizedAt
+	} else {
+		_, at, err := readSnajpagentArchivedRecord(scope, record.OperationID)
+		if err != nil {
+			return sessionlaunch.ErrHeld
+		}
+		finalized = at
+	}
+	if tracking.FinalizedAt != finalized {
+		return sessionlaunch.ErrHeld
+	}
+	return nil
 }
 
 // Hold the same cohort exclusion across the current observation, optional
