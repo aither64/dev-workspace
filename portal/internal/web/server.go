@@ -1494,7 +1494,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	}
 	data.DaybreakStartingModel, _ = teamruntime.LoadDaybreakStartingPreset(s.config.PackageRoot)
 	if data.SnajpagentGateway != "" {
-		data.ManagedNewAttachments = s.checkSnajpagentNewUpload(r.Context()) == nil
+		data.ManagedNewAttachments = s.checkFreshSnajpagentNewUpload(r.Context()) == nil
 	}
 	if !cached.created.IsZero() {
 		data.IndexGeneratedAt = cached.created.Format(time.RFC3339Nano)

@@ -532,6 +532,7 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 	fixture := f.useInstalledComposition(t, func(services *SnajpagentNewServices) {
 		if files {
 			services.CheckAttachmentUpload = func(ctx context.Context) error { return ctx.Err() }
+			services.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
 		}
 	})
 	s, ctx := f.server, t.Context()
@@ -584,6 +585,43 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 			checkRead: runtime.retainedPolicy, confirm: true, discovery: discovery,
 		})
 	}
+	var paired *SnajpagentPairedWriter
+	if files {
+		installed := s.config.SnajpagentNew
+		paired = &SnajpagentPairedWriter{
+			PackageRoot: t.TempDir(),
+			Check:       func(ctx context.Context) error { return ctx.Err() },
+			Fresh:       func(ctx context.Context) error { return ctx.Err() },
+		}
+		catalogPath := filepath.Join(s.uploadStore.Directory, "catalog.json")
+		before, err := os.ReadFile(catalogPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admitName := func() error {
+			transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			return s.admitManagedNameSuggestion(ctx, transition, managedTestRequestID, input)
+		}
+		if err := admitName(); err != nil {
+			t.Fatalf("ordinary file naming admission failed: %v", err)
+		}
+		installed.PairedWriter = paired
+		if err := admitName(); !errors.Is(err, sessionlaunch.ErrHeld) {
+			t.Fatalf("paired file naming admission: %v", err)
+		}
+		if _, grant, err := handoff(); !errors.Is(err, sessionlaunch.ErrHeld) || grant != nil {
+			t.Fatalf("paired fresh attachment reservation: %v", err)
+		}
+		if _, err := s.readManagedPreparation(managedTestRequestID); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("denied fresh upload left a preparation: %v", err)
+		}
+		assertManagedNewFile(t, catalogPath, before)
+		installed.PairedWriter = nil
+	}
 	if _, _, err := handoff(); !errors.Is(err, errManagedNewNeedsDiscovery) {
 		t.Fatalf("first handoff decision = %v", err)
 	}
@@ -603,6 +641,12 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 	// fixture omits the installed system-unit guard, which is independently
 	// covered by the existing installed contract.
 	runtime.installedWeb = false
+	if paired != nil {
+		// Introducing a pair after acceptance must keep the original file
+		// authority available to its already reserved A preparation.
+		paired.Fresh = func(context.Context) error { return sessionlaunch.ErrHeld }
+		s.config.SnajpagentNew.PairedWriter = paired
+	}
 	receipt := record.managedReceipt()
 	if version == 2 && !files {
 		f.retainSelection(t, receipt, collision && terminal, terminal)

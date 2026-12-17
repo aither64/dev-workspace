@@ -1149,7 +1149,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		return true
 	}
 	upload := runtime.services.protected.checkUpload
-	allowAttachments := upload != nil && upload(ctx) == nil
+	allowAttachments := upload != nil && upload(ctx) == nil && s.checkPairedSnajpagentDirectFiles(ctx, lead) == nil
 	allowComposer := s.snajpagentProtectedComposer() && s.config.SnajpagentNew.CheckOperator(ctx) == nil
 	runtime.publication.RLock()
 	current, err := lead.reopen(ctx, scope)

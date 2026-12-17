@@ -278,6 +278,9 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 			(runtime.gatewayTurns != "" && (runtime.gatewayTurns != GatewayTurnsWrite || options.checkRead == nil || options.discovery == nil || runtime.openProvisionedDelivery == nil)) {
 			return zero, nil, sessionlaunch.ErrHeld
 		}
+		if len(input.Attachments) != 0 && s.checkFreshSnajpagentNewUpload(ctx) != nil {
+			return zero, nil, sessionlaunch.ErrHeld
+		}
 		app, err := s.freshSnajpagentWriter(ctx, input, runtime, app)
 		if err != nil {
 			return zero, nil, err

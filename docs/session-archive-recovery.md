@@ -684,6 +684,12 @@ pair in place while any reservation, session, archive or journal needs them.
 A changed profile or pair, missing package root or inconsistent custody holds
 the operation before it can act.
 
+On a paired portal, new files are available for immediate Send by an active,
+fixed-provider managed lead on the qualified paired writer. Closing fresh
+intake preserves that file action for retained leads. Fresh managed New
+keeps attachments unavailable. Existing file recovery and downloads use
+their own grants and the original saved claim.
+
 Delete verifies that the original managed owner has stopped, then moves
 the session’s tracking data and private selectors into removal recovery.
 A retry continues the same removal. The instance, its original package

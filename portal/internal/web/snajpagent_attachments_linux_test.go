@@ -25,11 +25,80 @@ import (
 )
 
 func TestProtectedAttachmentHTTPLostReply(t *testing.T) {
+	checkProtectedAttachmentHTTPLostReply(t, false)
+}
+
+func TestPairedProtectedAttachmentHTTPLostReply(t *testing.T) {
+	checkProtectedAttachmentHTTPLostReply(t, true)
+}
+
+func pairedAttachmentFixture(t *testing.T, f *protectedDirectHTTPFixture) *atomic.Bool {
+	t.Helper()
+	runtime := t.TempDir()
+	profile := filepath.Join(t.TempDir(), "profile")
+	if err := os.Symlink(runtime, profile); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := readHostProfileIdentity(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var continuity atomic.Bool
+	continuity.Store(true)
+	f.server.config.PackageRoot, f.server.config.HostProfile, f.server.hostProfile = runtime, profile, identity
+	f.server.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{
+		PackageRoot: f.config.PackageRoot,
+		Check:       func(ctx context.Context) error { return ctx.Err() },
+		Fresh:       func(context.Context) error { return sessionlaunch.ErrHeld },
+		CheckFileContinuity: func(ctx context.Context) error {
+			if !continuity.Load() {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		},
+	}}
+	return &continuity
+}
+
+func TestPairedProtectedAttachmentHoldsOriginalWriter(t *testing.T) {
+	f := newProtectedDirectHTTPFixture(t, true)
+	services := f.server.snajpagentHistory.services.protected
+	services.checkUpload = func(ctx context.Context) error { return ctx.Err() }
+	f.server.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{
+		PackageRoot: t.TempDir(),
+		CheckFileContinuity: func(context.Context) error {
+			t.Fatal("original writer reached the paired file qualification")
+			return nil
+		},
+	}}
+	page := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+	grant, _ := f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
+	if page.Code != http.StatusOK || grant == nil || !strings.Contains(page.Body.String(), `id="message-form"`) ||
+		strings.Contains(page.Body.String(), `id="message-upload-controls"`) {
+		t.Fatalf("original writer's text and file controls: %d", page.Code)
+	}
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, f.config.BaseURL+"/uploads/s-"+f.audience.receipt.Slug,
+		strings.NewReader(`{"clientId":"00000000-0000-4000-8000-000000000057","name":"readme.txt","size":1}`))
+	r.Header.Set("Origin", f.config.BaseURL)
+	r.Header.Set(snajpagentConversationScopeHeader, grant.scope)
+	w := httptest.NewRecorder()
+	f.server.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("original writer admitted staging: %d", w.Code)
+	}
+}
+
+func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired bool) {
+	t.Helper()
 	peer := newSnajpagentCompositionPeer()
 	// Use a real same-UID mount view for path visibility. The protocol is
 	// still the existing scripted original native endpoint.
 	peer.owner.PID = int32(os.Getpid())
 	f := newProtectedDirectHTTPFixtureWithPeer(t, true, peer)
+	var continuity *atomic.Bool
+	if paired {
+		continuity = pairedAttachmentFixture(t, f)
+	}
 	grant := f.server.snajpagentHistory.services.protected
 	allowUpload, allowDownload, allowRecovery := true, true, true
 	check := func(allow *bool) func(context.Context) error {
@@ -122,6 +191,19 @@ func TestProtectedAttachmentHTTPLostReply(t *testing.T) {
 	}
 	if w := post("/retry", file.ID, false); w.Code == http.StatusAccepted || f.pins.Load() != 0 || f.connects.Load() != 0 {
 		t.Fatalf("command-like caption reached native Send: %d", w.Code)
+	}
+	if paired {
+		continuity.Store(false)
+		if w := post("", file.ID, false); w.Code == http.StatusAccepted || f.pins.Load() != 0 || f.connects.Load() != 0 {
+			t.Fatalf("withdrawn writer proof reached native Send: %d", w.Code)
+		}
+		if w := request(http.MethodPost, "", `{"clientId":"00000000-0000-4000-8000-000000000059","name":"readme.txt","size":1}`, scoped); w.Code != http.StatusNotFound {
+			t.Fatalf("withdrawn writer proof admitted a new upload: %d", w.Code)
+		}
+		if w := request(http.MethodGet, contentURL, "", nil); w.Code != http.StatusOK || w.Body.String() != payload {
+			t.Fatalf("writer proof withdrawal broke authorized download: %d", w.Code)
+		}
+		continuity.Store(true)
 	}
 	var proved snajpagentDirectFixture
 	f.peer = func(w *initialInputWirePeer) error {
@@ -264,6 +346,9 @@ func TestProtectedAttachmentHTTPLostReply(t *testing.T) {
 	// A passive history read never opens the file bytes.
 	checkPage(true)
 	allowUpload = false
+	if paired {
+		continuity.Store(false)
+	}
 	allowRecovery = false
 	if w := post("", file.ID, true); w.Code == http.StatusAccepted || f.connects.Load() != 1 {
 		t.Fatalf("withdrawn recovery: %d %s", w.Code, w.Body)
@@ -323,6 +408,7 @@ func TestProtectedAttachmentMountedBrowser(t *testing.T) {
 	f := newProtectedDirectHTTPFixtureWithPeer(t, true, host)
 	f.config.BaseURL = "https://" + web.Listener.Addr().String()
 	f.reopenDirect(t)
+	pairedAttachmentFixture(t, f)
 	permissions := f.server.snajpagentHistory.services.protected
 	permissions.checkUpload = func(ctx context.Context) error { return ctx.Err() }
 	permissions.checkFileRecovery = func(ctx context.Context) error { return ctx.Err() }

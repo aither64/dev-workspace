@@ -43,12 +43,42 @@ func snajpagentUploadThread(ref agentbackend.ConversationRef) string {
 	return "snajpagent:" + ref.Session.Incarnation + "/" + ref.Incarnation + "/" + ref.NativeID
 }
 
+// Only an active, fixed typed lead on the exact paired writer may stage
+// or issue new files. Callers hold and recheck the protected lead custody.
+func (s *Server) checkPairedSnajpagentDirectFiles(ctx context.Context, lead *snajpagentHistoryLead) error {
+	installed := s.config.SnajpagentNew
+	if installed == nil || installed.PairedWriter == nil {
+		return ctx.Err()
+	}
+	pair := installed.PairedWriter
+	if lead == nil || lead.audience.archived || !lead.audience.lookupSend || pair.CheckFileContinuity == nil {
+		return sessionlaunch.ErrHeld
+	}
+	spec := lead.custody.Spec
+	app := spec.Descriptor.AppStorePath
+	if app == "" || app == s.config.PackageRoot || app != pair.PackageRoot ||
+		spec.Worker.Member != "lead" || spec.Worker.ManagedNewV1 == "" || spec.Worker.AllowPrimarySelection {
+		return sessionlaunch.ErrHeld
+	}
+	if lead.receipt.Request.Team != nil {
+		if !lead.teamHeld || lead.team == nil {
+			return sessionlaunch.ErrHeld
+		}
+	} else if len(lead.binding.Conversations) != 1 {
+		return sessionlaunch.ErrHeld
+	}
+	return pair.CheckFileContinuity(ctx)
+}
+
 func (op *snajpagentWebDirect) checkUpload(ctx context.Context) error {
 	check := op.runtime.services.protected.checkUpload
 	if check == nil || op.server.uploadStore == nil {
 		return sessionlaunch.ErrHeld
 	}
-	return check(ctx)
+	if err := check(ctx); err != nil {
+		return err
+	}
+	return op.server.checkPairedSnajpagentDirectFiles(ctx, op.lead)
 }
 
 func (op *snajpagentWebDirect) checkFileRecovery(ctx context.Context) error {
@@ -344,6 +374,9 @@ func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, muta
 		if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, lead.custody) {
 			return snajpagentFileUnavailable()
 		}
+		if req.operation != "content" && s.checkPairedSnajpagentDirectFiles(ctx, lead) != nil {
+			return snajpagentFileUnavailable()
+		}
 		return ctx.Err()
 	}
 	if err := check(ctx); err != nil {
@@ -499,6 +532,13 @@ func (s *Server) checkSnajpagentNewUpload(ctx context.Context) error {
 		return sessionlaunch.ErrHeld
 	}
 	return installed.CheckAttachmentUpload(ctx)
+}
+
+func (s *Server) checkFreshSnajpagentNewUpload(ctx context.Context) error {
+	if installed := s.config.SnajpagentNew; installed != nil && installed.PairedWriter != nil {
+		return sessionlaunch.ErrHeld
+	}
+	return s.checkSnajpagentNewUpload(ctx)
 }
 
 func managedNewFileClaim(record sessionPreparation) uploads.PreparationClaim {

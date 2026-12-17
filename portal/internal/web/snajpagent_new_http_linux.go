@@ -268,7 +268,7 @@ func (s *Server) admitManagedNameSuggestion(ctx context.Context, transition *os.
 		installed == nil || installed.CheckOperator == nil || installed.CheckOperator(ctx) != nil ||
 		s.requireSnajpagentRetainedAuthority(ctx, transition) != nil || s.snajpagentWebRead(ctx, transition, false) != nil ||
 		s.requireProviderAdmission() != nil ||
-		len(input.Attachments) != 0 && s.checkSnajpagentNewUpload(ctx) != nil {
+		len(input.Attachments) != 0 && s.checkFreshSnajpagentNewUpload(ctx) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	if _, path, err := s.readPreparationUUID(id); err != nil || path != "" {
