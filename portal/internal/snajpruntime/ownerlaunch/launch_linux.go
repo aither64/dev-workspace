@@ -405,7 +405,7 @@ func (r Request) validate() error {
 		(r.HostToolSHA256 != "" && (!lowerHex(r.HostToolSHA256, 64) || r.AllowPrimarySelection)) ||
 		(r.HostContextSHA256 != "" && (!lowerHex(r.HostContextSHA256, 64) || r.HostToolSHA256 != "" || r.IRCControl == nil || r.AllowPrimarySelection)) ||
 		(r.IRCStartupPeer && (r.HostContextSHA256 == "" || r.ManagedNewV1 != "" || r.GoalPolicyV1)) ||
-		(r.NativeTeamFallback && (r.HostContextSHA256 == "" || r.GoalPolicyV1)) ||
+		(r.NativeTeamFallback && r.HostContextSHA256 == "") ||
 		((r.HostTool != nil || r.IRCControl != nil) &&
 			(!r.managed() || !r.Fork.IsZero())) ||
 		(r.HostTool != nil && r.IRCControl != nil && r.HostTool.Fd() == r.IRCControl.Fd()) {

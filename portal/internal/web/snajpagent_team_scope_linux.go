@@ -51,13 +51,14 @@ func (s *Server) admitSnajpagentLeadTeam(ctx context.Context, scope SnajpagentRe
 }
 
 type SnajpagentTeamConfig struct {
-	Scope         SnajpagentReceiptScope
-	PackageRoot   string
-	HostStateRoot string
-	AuthorityDir  string
-	Catalog       *agentteams.Catalog
-	Check         func(context.Context, *os.File, bool) error
-	IRCWatchPaths []string
+	Scope           SnajpagentReceiptScope
+	PackageRoot     string
+	HostStateRoot   string
+	AuthorityDir    string
+	Catalog         *agentteams.Catalog
+	Check           func(context.Context, *os.File, bool) error
+	CheckGoalPolicy func(context.Context) error
+	IRCWatchPaths   []string
 }
 
 // SnajpagentTeamScope keeps the exact current Team and receipt under the

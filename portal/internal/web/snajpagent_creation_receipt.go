@@ -230,7 +230,7 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 	}
 	if (request.Team != nil) != (r.Schema == snajpagentTeamNewReceiptSchema) ||
 		(identity.IRCControlVersion == 2) != (request.Team != nil) ||
-		identity.NativeTeamFallback && (request.Team == nil || identity.GoalPolicyV1) {
+		identity.NativeTeamFallback && request.Team == nil {
 		return errors.New("invalid managed New team variant")
 	}
 	if request.Team != nil && !request.Team.valid(request) {

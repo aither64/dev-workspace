@@ -109,7 +109,8 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 		return zero, sessionlaunch.ErrHeld
 	}
 	if receipt.Snajpagent.GoalPolicyV1 && (s.config.SnajpagentNew == nil ||
-		!s.config.SnajpagentNew.ManagedSessionV1) {
+		!s.config.SnajpagentNew.ManagedSessionV1 ||
+		receipt.Request.Team != nil && s.config.SnajpagentNew.checkNativeTeamGoals(ctx) != nil) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	runtime.gatewayTurns = s.snajpagentGatewayTurns()

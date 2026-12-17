@@ -43,6 +43,24 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 	}
 	lead := op.Custody
 	check := op.Check
+	if !statusOnly && lead.Spec.Worker.GoalPolicyV1 {
+		receipt, err := op.fullGoalReceipt()
+		if err != nil {
+			return err
+		}
+		view, peer, err := ownerlaunch.ConnectView(ctx, op.leadCaller().Identity.Directory,
+			filepath.Join(config.PackageRoot, "bin", "snajpagent"), lead.Owner, lead.Supervisor.ControlGroup)
+		if err != nil {
+			return err
+		}
+		state, stateErr := view.NextState(ctx)
+		if err := errors.Join(stateErr, peer(ctx), view.Close()); err != nil {
+			return err
+		}
+		if err := s.checkSnajpagentLeadGoalPolicy(ctx, receipt, lead, receipt.Request.AutomaticGoal, state); err != nil {
+			return err
+		}
+	}
 	var enrollment *SnajpagentEnrollmentPin
 	if !statusOnly && lead.Spec.Worker.NativeTeamFallback {
 		receipt, _, err := readSnajpagentLifecycleReceipt(config.Scope)
@@ -230,6 +248,12 @@ func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervi
 			if err != nil || !reflect.DeepEqual(room, *op.Roster.RoomIRC) {
 				return teamruntime.ErrSnajpagentTeamHeld
 			}
+			if request.Operation == supervisor.IRCRoomRun && op.Custody.Spec.Worker.GoalPolicyV1 &&
+				op.Custody.Spec.Worker.Action == supervisor.WorkerStart {
+				if err := op.checkInitialFullGoalRelease(ctx); err != nil {
+					return err
+				}
+			}
 			return issue(grant)
 		},
 		Watch: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest, alive func() bool, arm func(func() error)) error {
@@ -265,6 +289,32 @@ func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervi
 			return err
 		},
 	}
+}
+
+func (op *SnajpagentTeamScope) fullGoalReceipt() (snajpagentCreationReceipt, error) {
+	receipt, _, err := readSnajpagentLifecycleReceipt(op.config.Scope)
+	if err != nil || receipt.Request.Team == nil || !receipt.Snajpagent.GoalPolicyV1 ||
+		receipt.ReceiptID != op.Custody.Spec.ReceiptID || receipt.Snajpagent.ConfigDigest != op.Custody.Spec.Worker.ConfigDigest ||
+		!matchesSnajpagentLeadCommitment(op.Custody, receipt) {
+		return snajpagentCreationReceipt{}, teamruntime.ErrSnajpagentTeamHeld
+	}
+	return receipt, nil
+}
+
+func (op *SnajpagentTeamScope) checkInitialFullGoalRelease(ctx context.Context) error {
+	receipt, err := op.fullGoalReceipt()
+	if err != nil {
+		return err
+	}
+	saved, err := (userstate.GoalPolicyStore{Root: op.config.Scope.UserStateRoot, Workspace: receipt.Workspace}).
+		Load(snajpagentGoalPreference(receipt, op.Custody.Owner.SessionID))
+	if err != nil || saved.Pending || saved.Enabled != receipt.Request.AutomaticGoal {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	if saved.Enabled && (op.config.CheckGoalPolicy == nil || op.config.CheckGoalPolicy(ctx) != nil) {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	return ctx.Err()
 }
 
 func matchesSnajpagentRoomAuthority(roster teamruntime.SnajpagentRoster, host supervisor.Observation, request supervisor.IRCWireRequest) bool {

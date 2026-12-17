@@ -7,9 +7,57 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
+
+func TestSnajpagentFullLeadGoalPolicyFencesPendingWork(t *testing.T) {
+	s := newTestServer(t)
+	defer s.Close()
+	available := func(ctx context.Context) error { return ctx.Err() }
+	s.config.SnajpagentNew = &SnajpagentNewServices{
+		ManagedSessionV1: true, GatewayTurns: GatewayTurnsWrite,
+		CheckNativeTeamGoals: available, CheckGoalPolicy: available,
+	}
+	receipt := snajpagentCreationReceipt{Workspace: s.config.Workspace,
+		Request:    snajpagentNewRequest{Slug: "full-goals", Team: &snajpagentNewTeam{}},
+		Snajpagent: snajpagentCreationIdentity{SessionIncarnation: strings.Repeat("a", 64), GoalPolicyV1: true},
+	}
+	var lead sessionlaunch.LeadCustody
+	lead.Owner.SessionID = strings.Repeat("b", 32)
+	lead.Spec.Worker.GoalPolicyV1 = true
+	active := sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyActive}
+	check := func(initial bool, policy sessionview.ManagedGoalPolicy, want error) {
+		t.Helper()
+		err := s.checkSnajpagentLeadGoalPolicy(t.Context(), receipt, lead, initial, sessionview.State{GoalPolicy: policy})
+		if !errors.Is(err, want) {
+			t.Fatalf("initial=%t policy=%+v: got %v, want %v", initial, policy, err, want)
+		}
+	}
+	check(false, active, nil)
+	check(true, active, sessionlaunch.ErrHeld)
+	held := sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyHeld}
+	check(false, held, sessionlaunch.ErrHeld)
+
+	saved := userstate.GoalPolicy{Schema: 1, Scope: snajpagentGoalPreference(receipt, lead.Owner.SessionID), Enabled: true, Pending: true}
+	store := s.snajpagentGoalStore()
+	if err := store.Save(saved); err != nil {
+		t.Fatal(err)
+	}
+	active.Enabled = true
+	check(true, active, sessionlaunch.ErrHeld)
+	saved.Pending = false
+	if err := store.Save(saved); err != nil {
+		t.Fatal(err)
+	}
+	check(true, held, sessionlaunch.ErrHeld)
+	check(true, active, nil)
+	s.config.SnajpagentNew.CheckGoalPolicy = nil
+	check(true, active, sessionlaunch.ErrHeld)
+	s.config.SnajpagentNew.CheckNativeTeamGoals = nil
+	check(false, active, sessionlaunch.ErrHeld)
+}
 
 func TestManagedGoalPolicyCheckpointsFollowNativeHoldAndInstall(t *testing.T) {
 	root := t.TempDir()

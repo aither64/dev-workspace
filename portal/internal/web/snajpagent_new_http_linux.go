@@ -256,8 +256,12 @@ func (s *Server) admitManagedNameSuggestion(ctx context.Context, transition *os.
 	if err != nil {
 		return err
 	}
+	if goals && (!s.snajpagentAutomaticGoalsSupported(ctx) ||
+		input.Team.Present && installed.checkNativeTeamGoals(ctx) != nil) {
+		return sessionlaunch.ErrHeld
+	}
 	if input.Team.Present {
-		if goals || !s.snajpagentNewTeamActionAvailable(ctx, installed.SelectionMenu != nil) {
+		if !s.snajpagentNewTeamActionAvailable(ctx, installed.SelectionMenu != nil) {
 			return sessionlaunch.ErrHeld
 		}
 		preset, err := teamruntime.FindCatalogPreset(*s.installedTeams.Catalog, input.Team.Value)
@@ -266,9 +270,6 @@ func (s *Server) admitManagedNameSuggestion(ctx context.Context, transition *os.
 			return sessionlaunch.ErrHeld
 		}
 	} else {
-		if goals && !s.snajpagentAutomaticGoalsSupported(ctx) {
-			return sessionlaunch.ErrHeld
-		}
 		if menu := installed.SelectionMenu; menu != nil {
 			if !installed.ManagedSessionV1 || installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil {
 				return sessionlaunch.ErrHeld

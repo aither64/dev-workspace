@@ -61,6 +61,11 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 			// The canonical startup app supplies this invocation's immutable
 			// catalog. Recheck current authority and selection on every use.
 			return paths.checkCurrent(ctx, app, authority, native)
+		}, CheckGoalPolicy: func(ctx context.Context) error {
+			if !authority.GoalPolicy {
+				return errSnajpagentNewAuthority
+			}
+			return paths.checkCurrent(ctx, app, authority, native)
 		}}
 	return portalweb.SnajpagentSupervisorTeam(config, authority.HostHelper)
 }

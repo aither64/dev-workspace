@@ -197,3 +197,9 @@ A qualified Fork can copy the verified exchange and its goals. Unfinished
 goals start paused and usage and turn counts start at zero. The child has its
 own policy. A resumed writer and a qualified Fork start with policy held and
 require explicit policy confirmation before admitting new work.
+
+In a Full team, only the lead can manage the shared goals. Usage and time cover
+only the lead's work. Leave **Manage goals automatically** unchecked to use the
+Goals dialog manually when your permissions allow changes. After Revive, go to
+**Settings → Automation** and select **Retry change** to confirm the saved
+setting before sending new work.

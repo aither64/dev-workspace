@@ -133,6 +133,7 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 		worker.AllowPrimarySelection && (receipt.Request.Team != nil || receipt.Request.Fork != nil) ||
 		worker.NativeTeamFallback != receipt.Snajpagent.NativeTeamFallback ||
 		worker.NativeTeamFallback && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil) ||
+		receipt.Request.Team != nil && worker.GoalPolicyV1 && installed.checkNativeTeamGoals(ctx) != nil ||
 		worker.IRCControl && (installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) {
 		return sessionlaunch.ErrHeld
 	}

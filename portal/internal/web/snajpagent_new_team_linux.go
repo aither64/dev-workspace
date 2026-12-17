@@ -200,6 +200,10 @@ func (s *Server) continueSnajpagentNewTeam(ctx context.Context, receipt snajpage
 	if !s.snajpagentNewTeamActionAvailable(ctx, receipt.Snajpagent.NativeTeamFallback) {
 		return sessionlaunch.ErrHeld
 	}
+	if receipt.Snajpagent.GoalPolicyV1 && (installed.checkNativeTeamGoals(ctx) != nil ||
+		receipt.Request.AutomaticGoal && (installed.CheckGoalPolicy == nil || installed.CheckGoalPolicy(ctx) != nil)) {
+		return sessionlaunch.ErrHeld
+	}
 	next, err := s.snajpagentIRCStartupFrontier(ctx, config)
 	if err != nil {
 		return err

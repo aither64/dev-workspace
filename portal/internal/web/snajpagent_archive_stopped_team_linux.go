@@ -137,6 +137,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		return sessionlaunch.ErrHeld
 	}
 	if !snajpagentArchiveOriginSupported(receipt, installed.ManagedSessionV1) ||
+		receipt.Request.Team != nil && lead.Spec.Worker.GoalPolicyV1 && installed.checkNativeTeamGoals(ctx) != nil ||
 		verifySnajpagentLifecycleOrigin(scope, receipt, lead, team.original) != nil {
 		return sessionlaunch.ErrHeld
 	}

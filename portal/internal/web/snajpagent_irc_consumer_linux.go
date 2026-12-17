@@ -144,6 +144,12 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 	if err != nil {
 		return err
 	}
+	if send && automatic && op.Custody.Spec.Worker.GoalPolicyV1 {
+		receipt, err := op.fullGoalReceipt()
+		if err != nil || s.checkSnajpagentLeadGoalPolicy(ctx, receipt, op.Custody, receipt.Request.AutomaticGoal, state) != nil {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+	}
 	routes, err := client.IRCRoutes(ctx, grant.Endpoint)
 	if err != nil {
 		return err

@@ -185,11 +185,19 @@ class DevSessionTest < Minitest::Test
         'leadContextSha256' => 'c' * 64}
       input['team'] = {'present' => true, 'value' => preset.fetch('id')}
       input['catalog'] = {'present' => true, 'value' => preset.fetch('catalogDigest')}
+      identity['nativeTeamFallback'] = true
       File.write(path, JSON.generate(record))
       runner.send(:guard_portal_preparation_reservation!, destination, nil)
       error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, slug, nil) }
       assert_match(/reserved by an accepted managed portal request/, error.message)
 
+      [false, nil, 'true'].each do |invalid|
+        identity['nativeTeamFallback'] = invalid
+        File.write(path, JSON.generate(record))
+        error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+        assert_equal('invalid portal session preparation identity', error.message)
+      end
+      identity['nativeTeamFallback'] = true
       input['catalog']['value'] = 'c' * 64
       File.write(path, JSON.generate(record))
       error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }

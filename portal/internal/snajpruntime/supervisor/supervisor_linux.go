@@ -101,7 +101,11 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 		if err != nil {
 			return err
 		}
-		if nativeTeamFallback {
+		nativeTeamGoals, err := ReadNativeTeamGoalsMarker(descriptor.AppStorePath)
+		if err != nil {
+			return err
+		}
+		if nativeTeamFallback || nativeTeamGoals {
 			nativeTeam, err := ReadNativeTeamMarker(descriptor.AppStorePath)
 			if err != nil {
 				return err
@@ -114,7 +118,7 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 			Host: observation, InstanceDirectory: launch.InstanceDirectory,
 			Executable:    filepath.Join(descriptor.AppStorePath, "bin", "snajpagent"),
 			AuthDirectory: launch.AuthDirectory, Environment: workerEnvironment(), managedNew: managedNew, managedSessionV1: managedSessionV1,
-			nativeTeamFallback: nativeTeamFallback,
+			nativeTeamFallback: nativeTeamFallback, nativeTeamGoals: nativeTeamGoals,
 		}, launch: LaunchWorker}
 		if launch.Team != nil && managedSessionV1 {
 			worker.bindTeam(ctx, *launch.Team)
@@ -145,6 +149,12 @@ func ReadNativeTeamMarker(app string) (bool, error) {
 // on managed Team writers. The caller also checks the base Team qualification.
 func ReadNativeTeamFallbackMarker(app string) (bool, error) {
 	return readManagedMarker(app, "snajpagent-native-team-fallback.json", "{\"schema\":1,\"native_team_fallback_contract\":1}\n", true)
+}
+
+// ReadNativeTeamGoalsMarker checks the package proof for fixed native Team
+// lead goal policy. The caller also checks the base Team qualification.
+func ReadNativeTeamGoalsMarker(app string) (bool, error) {
+	return readManagedMarker(app, "snajpagent-native-team-goals.json", "{\"schema\":1,\"native_team_goals_contract\":1}\n", true)
 }
 
 func readManagedMarker(app, name, wire string, exact bool) (bool, error) {

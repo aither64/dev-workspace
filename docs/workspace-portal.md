@@ -2478,10 +2478,13 @@ local CLI uses the selected portal executable in the portal's host mount
 namespace outside managed worker units. The Linux kernel must expose the
 connected peer's PID file descriptor for this proof.
 
-In New, select snajpagent, keep the gateway as primary and choose a preset
-under **Starting team**. Full teams start with automatic goals off. If a
-saved draft has automatic goals checked, clear the checkbox before you select
-**Create**. You can still view Goals.
+In New, select snajpagent and choose a preset under **Starting team**.
+On an eligible Full team, check **Manage goals automatically** to let the
+lead create and update a goal for work you request. The checkbox is off by
+default. If the option is unavailable and a saved draft has it checked,
+clear it before you select **Create**. See
+[managed snajpagent goals](automatic-goals.md#managed-snajpagent-leads) for
+the Goals dialog and settings.
 
 Full teams require a native runtime that supports the shared IRC room. The
 portal saves the ordered roster, lead and member settings, and each member’s

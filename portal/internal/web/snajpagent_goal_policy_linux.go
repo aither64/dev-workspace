@@ -53,22 +53,29 @@ func snajpagentGoalMarkerMatches(state sessionview.State, qualified, selectable 
 }
 
 func (s *Server) checkSnajpagentEffectiveGoalPolicy(ctx context.Context, lead *snajpagentHistoryLead, state sessionview.State) error {
-	worker := lead.custody.Spec.Worker
+	return s.checkSnajpagentLeadGoalPolicy(ctx, lead.receipt, lead.custody, lead.automaticGoal, state)
+}
+
+func (s *Server) checkSnajpagentLeadGoalPolicy(ctx context.Context, receipt snajpagentCreationReceipt, lead sessionlaunch.LeadCustody,
+	initial bool, state sessionview.State,
+) error {
+	worker := lead.Spec.Worker
 	if worker.GoalPolicyV1 != state.GoalPolicy.Present() {
 		return sessionlaunch.ErrHeld
 	}
 	if !worker.GoalPolicyV1 {
 		return nil
 	}
-	if !s.snajpagentGoalLaunchQualified() || state.GoalPolicy.Selectable != worker.AllowPrimarySelection {
-		return sessionlaunch.ErrHeld
-	}
-	preference := snajpagentGoalPreference(lead.receipt, lead.custody.Owner.SessionID)
-	saved, err := s.snajpagentGoalStore().Load(preference)
-	if err != nil || !snajpagentGoalEffective(saved, lead.automaticGoal, state.GoalPolicy) {
-		return sessionlaunch.ErrHeld
-	}
 	installed := s.config.SnajpagentNew
+	if !s.snajpagentGoalLaunchQualified() || state.GoalPolicy.Selectable != worker.AllowPrimarySelection ||
+		receipt.Request.Team != nil && installed.checkNativeTeamGoals(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	preference := snajpagentGoalPreference(receipt, lead.Owner.SessionID)
+	saved, err := s.snajpagentGoalStore().Load(preference)
+	if err != nil || !snajpagentGoalEffective(saved, initial, state.GoalPolicy) {
+		return sessionlaunch.ErrHeld
+	}
 	if saved.Enabled && (installed.CheckGoalPolicy == nil || installed.CheckGoalPolicy(ctx) != nil) {
 		return sessionlaunch.ErrHeld
 	}
@@ -234,6 +241,7 @@ func (s *Server) activateInitialSnajpagentGoalPolicy(ctx context.Context, receip
 	installed := s.config.SnajpagentNew
 	gate := func(ctx context.Context) error {
 		if !s.snajpagentGoalLaunchQualified() || installed != s.config.SnajpagentNew ||
+			receipt.Request.Team != nil && installed.checkNativeTeamGoals(ctx) != nil ||
 			installed.CheckGoalPolicy == nil || installed.CheckGoalPolicy(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
@@ -336,7 +344,8 @@ func (s *Server) serveSnajpagentGoalPolicy(w http.ResponseWriter, req *http.Requ
 		return
 	}
 	defer lead.release()
-	if lead.audience != grant.audience || !lead.custody.Spec.Worker.GoalPolicyV1 || checkAuthority(ctx) != nil {
+	if lead.audience != grant.audience || !lead.custody.Spec.Worker.GoalPolicyV1 ||
+		lead.receipt.Request.Team != nil && installed.checkNativeTeamGoals(ctx) != nil || checkAuthority(ctx) != nil {
 		unavailable()
 		return
 	}
@@ -355,6 +364,9 @@ func (s *Server) serveSnajpagentGoalPolicy(w http.ResponseWriter, req *http.Requ
 		if err != nil || !reflect.DeepEqual(current, custody) {
 			return sessionlaunch.ErrHeld
 		}
+		if lead.receipt.Request.Team != nil && installed.checkNativeTeamGoals(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
 		return checkAuthority(ctx)
 	}
 	store := s.snajpagentGoalStore()
@@ -365,7 +377,7 @@ func (s *Server) serveSnajpagentGoalPolicy(w http.ResponseWriter, req *http.Requ
 			return saved, false, false, false, err
 		}
 		state, err := observeSnajpagentGoal(ctx, connect, gate)
-		if err != nil || !state.GoalPolicy.Present() {
+		if err != nil || !snajpagentGoalMarkerMatches(state, true, custody.Spec.Worker.AllowPrimarySelection) {
 			return saved, false, false, false, userstate.ErrGoalPolicyUnavailable
 		}
 		desired := saved.Enabled || saved.Schema == 0 && lead.automaticGoal

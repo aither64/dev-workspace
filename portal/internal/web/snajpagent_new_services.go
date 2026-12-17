@@ -72,6 +72,9 @@ type SnajpagentNewServices struct {
 	// CheckNativeTeamFallback proves that the same package qualified fixed Full
 	// workers with an enrolled native fallback. It grants no provider action.
 	CheckNativeTeamFallback func(context.Context) error
+	// CheckNativeTeamGoals proves the fixed Full lead goal contract on the
+	// selected package. Goal policy, writes and fields remain separate grants.
+	CheckNativeTeamGoals func(context.Context) error
 	// CheckOperator verifies the original request's transport-owned operator
 	// provenance. A nil callback holds operator actions for a qualified pair.
 	CheckOperator func(context.Context) error
@@ -130,6 +133,13 @@ func (s *Server) snajpagentAutomaticGoalsSupported(ctx context.Context) bool {
 	return s.verifySnajpagentGoalOperator(ctx) == nil &&
 		s.config.SnajpagentNew.CheckGoalPolicy != nil &&
 		s.config.SnajpagentNew.CheckGoalPolicy(ctx) == nil
+}
+
+func (services *SnajpagentNewServices) checkNativeTeamGoals(ctx context.Context) error {
+	if services == nil || !services.ManagedSessionV1 || services.CheckNativeTeamGoals == nil {
+		return userstate.ErrGoalPolicyUnavailable
+	}
+	return services.CheckNativeTeamGoals(ctx)
 }
 
 const SnajpagentTeamScopeHeader = "X-Workspace-Team-Scope"

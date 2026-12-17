@@ -218,6 +218,9 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 			s.config.SnajpagentNew.CheckNativeTeamFallback(ctx) != nil) {
 		return sample, sessionlaunch.ErrHeld
 	}
+	if retained.receipt.Request.Team != nil && lead.Spec.Worker.GoalPolicyV1 && s.config.SnajpagentNew.checkNativeTeamGoals(ctx) != nil {
+		return sample, sessionlaunch.ErrHeld
+	}
 	readLaunch := services.launch
 	if readLaunch == nil {
 		readLaunch = supervisor.ReadWorkerLaunch

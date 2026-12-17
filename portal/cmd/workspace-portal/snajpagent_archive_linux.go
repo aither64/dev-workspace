@@ -321,17 +321,31 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 				return errors.Join(check(ctx), paths.check(ctx, options.packageRoot, authority, ""))
 			}
 		}
-		services.CheckNativeTeamFallback = func(ctx context.Context) error {
+		checkNativeTeam := func(ctx context.Context) error {
 			if services.CheckTeam(ctx) != nil {
 				return errSnajpagentArchive
 			}
 			if supported, err := supervisor.ReadNativeTeamMarker(options.packageRoot); err != nil || !supported {
 				return errSnajpagentArchive
 			}
+			return ctx.Err()
+		}
+		services.CheckNativeTeamFallback = func(ctx context.Context) error {
+			if err := checkNativeTeam(ctx); err != nil {
+				return err
+			}
 			if supported, err := supervisor.ReadNativeTeamFallbackMarker(options.packageRoot); err != nil || !supported {
 				return errSnajpagentArchive
 			}
 			return ctx.Err()
+		}
+		if services.ManagedSessionV1 {
+			services.CheckNativeTeamGoals = newSnajpagentNativeTeamGoalsCheck(options.packageRoot, func(ctx context.Context) error {
+				if err := services.CheckAuthority(ctx); err != nil {
+					return err
+				}
+				return checkNativeTeam(ctx)
+			})
 		}
 	}
 	config := portalweb.Config{CheckSnajpagentColdAdmission: cold, Workspace: options.workspace, WorkspaceName: options.workspaceName,

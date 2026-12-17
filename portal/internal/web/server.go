@@ -381,6 +381,7 @@ type pageData struct {
 	ProviderOverviewJSON         string
 
 	SnajpagentAutomaticGoalsSupported bool
+	SnajpagentFullGoalsSupported      bool
 	ProtectedGoalField                bool
 	ProtectedGoalAccounting           bool
 	ProtectedProviderSettings         string
@@ -1452,11 +1453,14 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	gateway := s.snajpagentNewGateway(r)
+	managedTeamNew := gateway != "" && s.snajpagentNewTeamAvailable(r.Context())
+	automaticGoals := s.snajpagentAutomaticGoalsSupported(r.Context())
 	data := pageData{
 		BaseURL: s.config.BaseURL, CreationDate: now.Format(time.DateOnly),
 		IndexGeneratedAt: now.Format(time.RFC3339Nano), MaxMessageBytes: session.MaxMessageBytes,
-		AgentTeams: s.agentTeamsPageWithManagedNew(gateway != "" && s.snajpagentNewTeamAvailable(r.Context())), PiCreation: s.piCreationPage(), SnajpagentGateway: gateway, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
-		SnajpagentAutomaticGoalsSupported: s.snajpagentAutomaticGoalsSupported(r.Context()),
+		AgentTeams: s.agentTeamsPageWithManagedNew(managedTeamNew), PiCreation: s.piCreationPage(), SnajpagentGateway: gateway, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
+		SnajpagentAutomaticGoalsSupported: automaticGoals,
+		SnajpagentFullGoalsSupported:      managedTeamNew && automaticGoals && s.config.SnajpagentNew.checkNativeTeamGoals(r.Context()) == nil,
 	}
 	if data.SnajpagentGateway != "" {
 		data.ManagedNewAttachments = s.checkSnajpagentNewUpload(r.Context()) == nil

@@ -87,6 +87,9 @@ func (s *Server) bindInstalledPairedNew(runtime *snajpagentNewRuntime, installed
 			installed.CheckGoalPolicy(ctx) != nil) {
 			return sessionlaunch.ErrHeld
 		}
+		if request.Team != nil && receipt.Snajpagent.GoalPolicyV1 && installed.checkNativeTeamGoals(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
 		return receipt.validate(scope.WorkspaceName, scope.Workspace, request.Slug)
 	}
 	runtime.openProvisionedDelivery = func(ctx context.Context, gate inputdelivery.Gate) (snajpagentDeliveryStore, error) {

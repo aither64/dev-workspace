@@ -57,6 +57,7 @@ type WorkerScope struct {
 	managedNew         bool
 	managedSessionV1   bool
 	nativeTeamFallback bool
+	nativeTeamGoals    bool
 }
 
 // ManagedResumePredecessor identifies the exact retained Ready record that a
@@ -410,7 +411,8 @@ func finishWorkerWithSync(directory string, record *workerAttempt, state WorkerS
 }
 
 func (s WorkerScope) permitsLaunchMode(request WorkerRequest) bool {
-	if request.NativeTeamFallback && !s.nativeTeamFallback {
+	if request.NativeTeamFallback && !s.nativeTeamFallback ||
+		request.GoalPolicyV1 && request.HostContextSHA256 != "" && !s.nativeTeamGoals {
 		return false
 	}
 	if !s.managedSessionV1 && (request.GoalPolicyV1 || request.AllowPrimarySelection || !request.Fork.IsZero() ||
@@ -518,7 +520,7 @@ func (r WorkerRequest) validate(workspace string) error {
 		r.AllowPrimarySelection || r.HostToolSHA256 != "" || !validTeamHostContext(r.HostContext, r.HostContextSHA256)) ||
 		r.IRCStartupPeer && (r.Member == "lead" || r.ManagedNewV1 != "" || r.HostContextSHA256 == "") ||
 		(r.Member != "lead" && !r.IRCStartupPeer && r.HostContextSHA256 != "") ||
-		(r.NativeTeamFallback && (r.HostContextSHA256 == "" || r.GoalPolicyV1)) ||
+		(r.NativeTeamFallback && r.HostContextSHA256 == "") ||
 		(managedResume && (r.IRCStartupPeer != ownerlaunch.IsPeerResumeCut(r.ManagedResume.Cut) ||
 			r.HostContextSHA256 != "" && !ownerlaunch.MatchesNativeTeamResumeCut(r.ManagedResume.Cut, r.HostContextSHA256, r.IRCStartupPeer, r.NativeTeamFallback))) {
 		return ErrIdentity

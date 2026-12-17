@@ -335,12 +335,19 @@ func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
 	}
 }
 
-func TestNativeTeamFallbackRequiresQualificationAndExactPredecessor(t *testing.T) {
+func TestNativeTeamLeadRequiresQualificationAndExactPredecessor(t *testing.T) {
+	t.Run("legacy mixed fallback", func(t *testing.T) { testNativeTeamLead(t, true, false) })
+	t.Run("goals with fixed gateway", func(t *testing.T) { testNativeTeamLead(t, false, true) })
+	t.Run("goals with mixed fallback", func(t *testing.T) { testNativeTeamLead(t, true, true) })
+}
+
+func testNativeTeamLead(t *testing.T, fallback, goals bool) {
+	t.Helper()
 	scope, request, directory := workerFixture(t)
 	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
 	scope.managedNew, scope.managedSessionV1 = true, true
 	request.ManagedNewV1 = strings.Repeat("c", 64)
-	request.IRCControl, request.NativeTeamFallback = true, true
+	request.IRCControl, request.NativeTeamFallback, request.GoalPolicyV1 = true, fallback, goals
 	var err error
 	request.HostContext, request.HostContextSHA256, err = TeamHostContext("Lead the team.", []string{"lead", "implementer0"})
 	if err != nil {
@@ -359,8 +366,9 @@ func TestNativeTeamFallbackRequiresQualificationAndExactPredecessor(t *testing.T
 	starts := 0
 	start := func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
 		starts++
-		if !native.NativeTeamFallback || native.ConfigDigest != request.ConfigDigest || native.AllowPrimarySelection || native.GoalPolicyV1 {
-			t.Fatalf("native launch changed the frozen mixed mode: %+v", native)
+		if native.NativeTeamFallback != fallback || native.ConfigDigest != request.ConfigDigest ||
+			native.AllowPrimarySelection || native.GoalPolicyV1 != goals {
+			t.Fatalf("native launch changed the frozen lead mode: %+v", native)
 		}
 		if native.SessionID == "" {
 			return oldOwner, nil
@@ -368,15 +376,29 @@ func TestNativeTeamFallbackRequiresQualificationAndExactPredecessor(t *testing.T
 		return newOwner, nil
 	}
 	if _, err := launchWorker(t.Context(), scope, request, start, prohibitVerify(t)); !errors.Is(err, ErrIdentity) || starts != 0 {
-		t.Fatalf("unqualified mixed launch = %v, starts=%d", err, starts)
+		t.Fatalf("unqualified lead launch = %v, starts=%d", err, starts)
 	}
-	scope.nativeTeamFallback = true
+	if goals && fallback {
+		partiallyQualified := scope
+		partiallyQualified.nativeTeamFallback = true
+		if _, err := launchWorker(t.Context(), partiallyQualified, request, start, prohibitVerify(t)); !errors.Is(err, ErrIdentity) || starts != 0 {
+			t.Fatalf("fallback marker admitted unqualified goals: %v, starts=%d", err, starts)
+		}
+		partiallyQualified.nativeTeamFallback, partiallyQualified.nativeTeamGoals = false, true
+		if _, err := launchWorker(t.Context(), partiallyQualified, request, start, prohibitVerify(t)); !errors.Is(err, ErrIdentity) || starts != 0 {
+			t.Fatalf("goals marker admitted unqualified fallback: %v, starts=%d", err, starts)
+		}
+	}
+	scope.nativeTeamFallback, scope.nativeTeamGoals = fallback, goals
 	if receipt, err := launchWorker(t.Context(), scope, request, start, prohibitVerify(t)); err != nil || receipt.State != WorkerReady {
-		t.Fatalf("mixed predecessor = %+v, %v", receipt, err)
+		t.Fatalf("lead predecessor = %+v, %v", receipt, err)
+	}
+	if _, err := launchWorker(t.Context(), scope, request, start, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) || starts != 1 {
+		t.Fatalf("second native launch = %v, starts=%d", err, starts)
 	}
 	old, err := ReadWorkerLaunch(scope.InstanceDirectory, scope.Host, oldRef, oldOwner, scope.Executable, scope.AuthDirectory)
-	if err != nil || old.Request != request || !old.Native.NativeTeamFallback {
-		t.Fatalf("mixed predecessor projection = %+v, %v", old, err)
+	if err != nil || old.Request != request || old.Native.NativeTeamFallback != fallback || old.Native.GoalPolicyV1 != goals {
+		t.Fatalf("lead predecessor projection = %+v, %v", old, err)
 	}
 	next := scope
 	next.Host.Descriptor.RequestID, next.Host.Descriptor.ReplacesRequestID = resumeID, scope.Host.Descriptor.RequestID
@@ -385,21 +407,40 @@ func TestNativeTeamFallbackRequiresQualificationAndExactPredecessor(t *testing.T
 	resume.ID, resume.Action, resume.Name, resume.SessionID, resume.PreviousRequestID = resumeID, WorkerResume, "", oldOwner.SessionID, request.ID
 	resume.ManagedResume = ManagedResumeProjection{Predecessor: old.Predecessor, Owner: oldOwner, ReadySHA256: strings.Repeat("b", 64),
 		Cut: "1:2:1:3:1:4:42:8192:" + strings.Repeat("a", 64) + ":1:" + strings.Repeat("d", 32)}
-	if _, err := StageWorker(next.InstanceDirectory, next.Host, resume); !errors.Is(err, ErrIdentity) {
-		t.Fatalf("mixed mode accepted a key-only cut: %v", err)
+	if fallback {
+		if _, err := StageWorker(next.InstanceDirectory, next.Host, resume); !errors.Is(err, ErrIdentity) {
+			t.Fatalf("mixed mode accepted a key-only cut: %v", err)
+		}
+		keyOnly := resume
+		keyOnly.NativeTeamFallback = false
+		if _, err := launchWorker(t.Context(), next, keyOnly, start, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) || starts != 1 {
+			t.Fatalf("launch shed original mixed mode: %v, starts=%d", err, starts)
+		}
+		resume.ManagedResume.Cut += ":" + strings.Repeat("e", 32) + ".7.8.9.10"
 	}
-	keyOnly := resume
-	keyOnly.NativeTeamFallback = false
-	if _, err := launchWorker(t.Context(), next, keyOnly, start, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) || starts != 1 {
-		t.Fatalf("launch shed original mixed mode: %v, starts=%d", err, starts)
+	changedPolicy := resume
+	changedPolicy.GoalPolicyV1 = !goals
+	qualified := next
+	qualified.nativeTeamGoals = true
+	if _, err := launchWorker(t.Context(), qualified, changedPolicy, start, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) || starts != 1 {
+		t.Fatalf("successor changed goal capability: %v, starts=%d", err, starts)
 	}
-	resume.ManagedResume.Cut += ":" + strings.Repeat("e", 32) + ".7.8.9.10"
+	if goals {
+		unqualified := next
+		unqualified.nativeTeamGoals = false
+		if _, err := launchWorker(t.Context(), unqualified, resume, start, prohibitVerify(t)); !errors.Is(err, ErrIdentity) || starts != 1 {
+			t.Fatalf("unqualified goal successor: %v, starts=%d", err, starts)
+		}
+	}
 	if _, err := StageWorker(next.InstanceDirectory, next.Host, resume); err != nil {
 		t.Fatal(err)
 	}
 	if receipt, err := launchWorker(t.Context(), next, resume, start, prohibitVerify(t)); err != nil ||
 		receipt.State != WorkerReady || receipt.PreviousOwner != oldOwner || receipt.Owner != newOwner || starts != 2 {
-		t.Fatalf("mixed successor = %+v, %v, starts=%d", receipt, err, starts)
+		t.Fatalf("lead successor = %+v, %v, starts=%d", receipt, err, starts)
+	}
+	if _, err := launchWorker(t.Context(), next, resume, start, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) || starts != 2 {
+		t.Fatalf("second Resume = %v, starts=%d", err, starts)
 	}
 }
 

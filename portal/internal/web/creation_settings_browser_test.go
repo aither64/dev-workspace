@@ -343,10 +343,12 @@ func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
 				view.Teams[i].SnajpagentTeam = false
 			}
 		}
+		goals := r.Header.Get("X-Fixture-Goals")
 		s.render(w, "index", pageData{
 			AgentTeams: &view, SnajpagentGateway: "fixture-gateway",
-			CodexAutomaticGoalsSupported: true, SnajpagentAutomaticGoalsSupported: r.Header.Get("X-Fixture-Goals") == "enabled",
-			CreationDate: "2026-12-16", MaxMessageBytes: session.MaxMessageBytes,
+			CodexAutomaticGoalsSupported: true, SnajpagentAutomaticGoalsSupported: goals != "",
+			SnajpagentFullGoalsSupported: goals == "full",
+			CreationDate:                 "2026-12-16", MaxMessageBytes: session.MaxMessageBytes,
 		})
 	})
 	server.StartTLS()

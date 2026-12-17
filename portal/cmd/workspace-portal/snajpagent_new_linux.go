@@ -278,6 +278,7 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 				}
 				return ctx.Err()
 			}
+			services.CheckNativeTeamGoals = newSnajpagentNativeTeamGoalsCheck(app, services.CheckNativeTeam)
 			if supported, err := supervisor.ReadNativeTeamFallbackMarker(app); err == nil && supported {
 				services.CheckNativeTeamFallback = func(ctx context.Context) error {
 					if err := services.CheckNativeTeam(ctx); err != nil {
@@ -326,6 +327,21 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 		}
 	}
 	return services, nil
+}
+
+func newSnajpagentNativeTeamGoalsCheck(app string, checkNativeTeam func(context.Context) error) func(context.Context) error {
+	if supported, err := supervisor.ReadNativeTeamGoalsMarker(app); err != nil || !supported {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		if err := checkNativeTeam(ctx); err != nil {
+			return err
+		}
+		if supported, err := supervisor.ReadNativeTeamGoalsMarker(app); err != nil || !supported {
+			return errSnajpagentNewAuthority
+		}
+		return ctx.Err()
+	}
 }
 
 // composePairedCLI returns the independently qualified command candidate. The

@@ -28,6 +28,16 @@ func TestManagedIRCLeadArgumentsForNewAndResume(t *testing.T) {
 	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, want) {
 		t.Fatalf("mixed lead launch arguments = %q, error %v", r.command().Args, err)
 	}
+	r.GoalPolicyV1 = true
+	wantGoals := slices.Insert(slices.Clone(want), len(want)-3, "--goal-policy-v1")
+	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, wantGoals) {
+		t.Fatalf("mixed lead goal arguments = %q, error %v", r.command().Args, err)
+	}
+	r.AllowPrimarySelection = true
+	if r.validate() == nil {
+		t.Fatal("Full lead goals admitted primary selection")
+	}
+	r.AllowPrimarySelection, r.GoalPolicyV1 = false, false
 	r.NativeTeamFallback = false
 	r.Name, r.SessionID = "", strings.Repeat("d", 32)
 	r.ResumeCut = "1:2:1:3:1:4:3:8192:" + strings.Repeat("e", 64) + ":2:" + strings.Repeat("f", 32)
@@ -40,14 +50,25 @@ func TestManagedIRCLeadArgumentsForNewAndResume(t *testing.T) {
 	if r.validate() == nil {
 		t.Fatal("mixed lead Resume accepted a key-only cut")
 	}
+	keyOnlyCut := r.ResumeCut
 	r.ResumeCut += ":" + strings.Repeat("a", 32) + ".1.2.3.4"
 	want[13] = r.ResumeCut
 	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, want) {
 		t.Fatalf("mixed lead Resume arguments = %q, error %v", r.command().Args, err)
 	}
+	r.GoalPolicyV1 = true
+	wantGoals[8], wantGoals[9], wantGoals[12], wantGoals[13] = "--resume", r.SessionID, "--resume-cut", r.ResumeCut
+	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, wantGoals) {
+		t.Fatalf("mixed lead goal Resume arguments = %q, error %v", r.command().Args, err)
+	}
 	r.NativeTeamFallback = false
 	if r.validate() == nil {
 		t.Fatal("key-only lead Resume accepted a mixed cut")
+	}
+	r.ResumeCut = keyOnlyCut
+	wantGoals[13] = r.ResumeCut
+	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, wantGoals) {
+		t.Fatalf("fixed gateway lead goal Resume arguments = %q, error %v", r.command().Args, err)
 	}
 }
 
@@ -72,6 +93,11 @@ func TestManagedIRCPeerStartupArgumentsAndResumeCut(t *testing.T) {
 	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, args) {
 		t.Fatalf("mixed peer launch arguments = %q, error %v", r.command().Args, err)
 	}
+	r.GoalPolicyV1 = true
+	if r.validate() == nil {
+		t.Fatal("fresh Full peer accepted goal policy")
+	}
+	r.GoalPolicyV1 = false
 	r.NativeTeamFallback = false
 	r.Name, r.SessionID = "", strings.Repeat("c", 32)
 	r.ResumeCut = "1:2:1:3:1:4:2:8192:" + strings.Repeat("d", 64) +
@@ -91,6 +117,11 @@ func TestManagedIRCPeerStartupArgumentsAndResumeCut(t *testing.T) {
 	if err := r.validate(); err != nil || !IsPeerResumeCut(r.ResumeCut) || !slices.Equal(args[len(args)-len(want):], want) {
 		t.Fatalf("mixed peer Resume arguments = %q, error %v", args, err)
 	}
+	r.GoalPolicyV1 = true
+	if r.validate() == nil {
+		t.Fatal("resumed Full peer accepted goal policy")
+	}
+	r.GoalPolicyV1 = false
 	r.NativeTeamFallback = false
 	if r.validate() == nil {
 		t.Fatal("key-only peer Resume accepted a mixed cut")

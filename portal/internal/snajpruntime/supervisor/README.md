@@ -171,6 +171,15 @@ launch and requires a covered proof for Resume. Key-only Team workers keep
 their existing cuts, and standalone or selectable solo launch arguments
 retain their format.
 
+A fixed IRC v2 lead can carry `goal_policy_v1` when its original app supplies
+the managed-session, native Team and `snajpagent-native-team-goals.json`
+proofs. The worker request freezes capability independently of the owner's
+saved choice. A qualified fresh lead attests a disabled active policy at
+generation zero. A restored lead attests a held policy at the same initial
+generation and waits for explicit idle confirmation. Peers use the
+goals-off contract. Resume checks the capability against the exact
+predecessor along with the config digest and existing cut.
+
 ## Approved native contacts
 
 A contact connects two current registered lead lineages under their saved

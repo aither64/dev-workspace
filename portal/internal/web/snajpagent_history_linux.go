@@ -407,8 +407,11 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 	ref := audience.handle.Conversation
 	installed := s.config.SnajpagentNew
 	managed := custody.Spec.Worker.GoalPolicyV1
+	qualified := func(ctx context.Context) bool {
+		return managed && (lead.receipt.Request.Team == nil || installed.checkNativeTeamGoals(ctx) == nil)
+	}
 	if write {
-		if !managed || s.verifySnajpagentGoalOperator(ctx) != nil || installed.CheckGoalWrite == nil {
+		if !qualified(ctx) || s.verifySnajpagentGoalOperator(ctx) != nil || installed.CheckGoalWrite == nil {
 			return target, sessionlaunch.ErrHeld
 		}
 		unlockDelivery, err = lead.lockDeliveryDestination(ctx, s, ref)
@@ -455,7 +458,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 		directory.field = func(ctx context.Context, got backend.Identity, _ backend.GoalDirectoryScope,
 			_ string, _ backend.GoalDirectoryField,
 		) error {
-			if got != id || s.config.SnajpagentNew != installed {
+			if got != id || s.config.SnajpagentNew != installed || !qualified(ctx) {
 				return sessionlaunch.ErrHeld
 			}
 			return installed.CheckGoalField(ctx)
@@ -464,7 +467,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 	if write {
 		directory.write = func(ctx context.Context, got backend.Identity, state sessionview.State, action backend.GoalAction) error {
 			if got != id || s.config.SnajpagentNew != installed ||
-				s.verifySnajpagentGoalOperator(ctx) != nil || installed.CheckGoalWrite(ctx) != nil {
+				!qualified(ctx) || s.verifySnajpagentGoalOperator(ctx) != nil || installed.CheckGoalWrite(ctx) != nil {
 				return sessionlaunch.ErrHeld
 			}
 			if action == backend.GoalPause {
@@ -1119,6 +1122,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	}
 	managedGoals := lead.custody.Spec.Worker.GoalPolicyV1
 	installed := s.config.SnajpagentNew
+	managedGoals = managedGoals && (lead.receipt.Request.Team == nil || installed.checkNativeTeamGoals(ctx) == nil)
 	operator := managedGoals && s.verifySnajpagentGoalOperator(ctx) == nil
 	providerSettings := ""
 	if runtime.provider != nil && lead.custody.Spec.Worker.AllowPrimarySelection &&

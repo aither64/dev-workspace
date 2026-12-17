@@ -124,6 +124,8 @@ func TestManagedNewFreezesCompatibleIRCLeadPolicy(t *testing.T) {
 		goal      bool
 		menu      func(*providerconfig.LaunchMenu)
 		marker    bool
+		goals     bool
+		grant     bool
 		mixed     bool
 		held      bool
 	}{
@@ -132,13 +134,27 @@ func TestManagedNewFreezesCompatibleIRCLeadPolicy(t *testing.T) {
 		{name: "Full team omitted", team: team, irc: 2},
 		{name: "Full team off", team: team, automatic: &off, irc: 2},
 		{name: "Full team on", team: team, automatic: &on},
+		{name: "qualified Full omitted", team: team, irc: 2, goal: true, goals: true},
+		{name: "qualified Full off", team: team, automatic: &off, irc: 2, goal: true, goals: true},
+		{name: "qualified Full on", team: team, automatic: &on, irc: 2, goal: true, goals: true, grant: true},
+		{name: "qualified Full missing grant", team: team, automatic: &on, goals: true},
 		{name: "mixed Full", team: team, irc: 2, menu: func(*providerconfig.LaunchMenu) {}, marker: true, mixed: true},
+		{name: "qualified mixed Full on", team: team, automatic: &on, irc: 2, goal: true, goals: true, grant: true,
+			menu: func(*providerconfig.LaunchMenu) {}, marker: true, mixed: true},
 		{name: "no fallback marker", team: team, menu: func(*providerconfig.LaunchMenu) {}, held: true},
 		{name: "Daybreak off", team: team, menu: func(m *providerconfig.LaunchMenu) { m.Fallback.Daybreak = false }, marker: true, held: true},
 		{name: "missing role effort", team: team, menu: func(m *providerconfig.LaunchMenu) { m.Profiles[0].Models[0].Efforts = []string{"high"} }, marker: true, held: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			installed.SelectionMenu, installed.CheckNativeTeamFallback = nil, nil
+			installed.CheckNativeTeamGoals, installed.CheckOperator, installed.CheckGoalPolicy = nil, nil, nil
+			allow := func(ctx context.Context) error { return ctx.Err() }
+			if tc.goals {
+				installed.CheckNativeTeamGoals = allow
+			}
+			if tc.grant {
+				installed.CheckOperator, installed.CheckGoalPolicy = allow, allow
+			}
 			if tc.menu != nil {
 				menu := fullFallbackTestMenu(config, input.Provider)
 				tc.menu(&menu)
@@ -182,6 +198,9 @@ func TestManagedNewFreezesCompatibleIRCLeadPolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 			receipt := record.managedReceipt()
+			if receipt.Request.AutomaticGoal != (tc.automatic != nil && *tc.automatic) {
+				t.Fatal("frozen goal consent changed")
+			}
 			runtime.SelectionMenu = installed.SelectionMenu
 			worker := newSnajpagentLaunchSpec(receipt, runtime).Worker
 			if worker.NativeTeamFallback != tc.mixed || receipt.Snajpagent.NativeTeamFallback != tc.mixed ||
@@ -208,6 +227,23 @@ func TestManagedNewFreezesCompatibleIRCLeadPolicy(t *testing.T) {
 					if _, err := decodeSnajpagentCreationReceipt(changed, receipt.WorkspaceName, receipt.Workspace, record.Slug); err == nil {
 						t.Fatalf("accepted noncanonical mixed marker %s", invalid)
 					}
+				}
+			}
+			if tc.mixed && tc.goal {
+				reservation, err := json.Marshal(record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				script := `load ARGV.fetch(0)
+record = JSON.parse(STDIN.read)
+runner = DevSession::Runner.new(workspace: record.fetch('workspace'),
+  env: {'DEV_WORKSPACES_STATE' => ARGV.fetch(1)})
+runner.send(:require_managed_new_reservation!, record)
+`
+				ruby := exec.CommandContext(t.Context(), "ruby", "-e", script, "../../../libexec/dev-session", s.config.UserStateRoot)
+				ruby.Stdin = bytes.NewReader(reservation)
+				if output, err := ruby.CombinedOutput(); err != nil {
+					t.Fatalf("Ruby failed to recognize the exact Full New reservation: %v\n%s", err, output)
 				}
 			}
 			if tc.team != nil && !tc.mixed {

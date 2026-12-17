@@ -5601,16 +5601,18 @@
   const updateAutomaticGoalsCreation = form => {
     const field = form.elements.automaticGoals, row = form.querySelector("[data-automatic-goals]");
     const fullTeam = Boolean(fixedTeamOption(form));
-    const conflict = fullTeam && creationDraft?.automaticGoals === true;
-    if (!field || !row) return conflict;
     const backend = form.elements.backend;
-    const supported = fullTeam ? conflict : !backend || backend.selectedOptions?.[0]?.dataset.automaticGoalsSupported === "true";
+    const settings = selectedCreationOption(form)?.dataset;
+    const supported = fullTeam ? settings?.fullAutomaticGoalsSupported === "true" :
+      !backend || settings?.automaticGoalsSupported === "true";
+    const conflict = fullTeam && !supported && creationDraft?.automaticGoals === true;
+    if (!field || !row) return conflict;
     const notice = row.querySelector("[data-automatic-goals-conflict]");
     const help = row.querySelector("[data-automatic-goals-help]");
     if (notice) notice.hidden = !conflict;
     if (help) help.hidden = conflict;
-    row.hidden = !supported;
-    field.disabled = !supported || form.dataset.requestLocked === "true";
+    row.hidden = !supported && !conflict;
+    field.disabled = row.hidden || form.dataset.requestLocked === "true";
     return conflict;
   };
   const creationSelectionEpochs = new WeakMap();
