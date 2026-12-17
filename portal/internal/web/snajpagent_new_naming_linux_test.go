@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
 )
 
@@ -41,12 +42,16 @@ func managedNamingResponse(f *pairedNewSplitFixture, ctx context.Context) *httpt
 }
 
 func TestManagedNewNamingThenExactNamedHandoff(t *testing.T) {
-	for _, full := range []bool{false, true} {
-		label := "solo"
-		if full {
-			label = "delegated_4"
-		}
-		t.Run(label, func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		full, goals bool
+	}{
+		{name: "solo"},
+		{name: "delegated_4", full: true},
+		{name: "delegated_4_goals", full: true, goals: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			full := tc.full
 			f := newManagedNamingFixture(t)
 			s, ctx := f.server, t.Context()
 			installed := s.config.SnajpagentNew
@@ -95,8 +100,12 @@ func TestManagedNewNamingThenExactNamedHandoff(t *testing.T) {
 				}
 			}
 			names := 0
+			withdrawGoals := false
 			s.config.SessionNamer = func(ctx context.Context, prompt, gateway string) (string, error) {
 				names++
+				if withdrawGoals {
+					installed.CheckGoalPolicy = nil
+				}
 				if prompt != f.form.Get("goal") || gateway != f.form.Get("provider") {
 					t.Error("naming received something other than the original text and admitted gateway")
 				}
@@ -121,8 +130,10 @@ func TestManagedNewNamingThenExactNamedHandoff(t *testing.T) {
 				return `{"name":"fixture-naming"}`, nil
 			}
 			f.form.Set("sensitive", "true")
-			f.form.Set("uploadScope", preparationTestID(2))
-			f.form.Add("attachmentIds", preparationTestID(3))
+			if !tc.goals {
+				f.form.Set("uploadScope", preparationTestID(2))
+				f.form.Add("attachmentIds", preparationTestID(3))
+			}
 			if full {
 				wanted := f.form.Get("catalogDigest")
 				f.form.Set("catalogDigest", strings.Repeat("c", 64))
@@ -138,6 +149,23 @@ func TestManagedNewNamingThenExactNamedHandoff(t *testing.T) {
 				}
 				f.form.Set("effort", wanted)
 			}
+			wantNames := 1
+			if tc.goals {
+				f.form.Set("automaticGoals", "true")
+				installed.CheckGoalPolicy = installed.CheckOperator
+				if status := managedNamingResponse(f, ctx).Code; status != http.StatusServiceUnavailable || names != 0 {
+					t.Fatalf("Full goals without native qualification = %d, naming calls = %d", status, names)
+				}
+				installed.CheckNativeTeamGoals = installed.CheckOperator
+				withdrawGoals = true
+				if status := managedNamingResponse(f, ctx).Code; status != http.StatusServiceUnavailable || names != 1 {
+					t.Fatalf("Full goals withdrawn during naming = %d, naming calls = %d", status, names)
+				}
+				withdrawGoals = false
+				installed.CheckGoalPolicy = installed.CheckOperator
+				wantNames++
+			}
+			unnamed := f.form.Encode()
 			response := managedNamingResponse(f, ctx)
 			var body map[string]string
 			if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" ||
@@ -152,8 +180,10 @@ func TestManagedNewNamingThenExactNamedHandoff(t *testing.T) {
 			if status := f.request(ctx).Code; status != http.StatusBadRequest {
 				t.Fatalf("blank name bypassed final creation admission: %d", status)
 			}
-			f.form.Del("attachmentIds")
-			f.form.Set("uploadScope", "")
+			if !tc.goals {
+				f.form.Del("attachmentIds")
+				f.form.Set("uploadScope", "")
+			}
 			f.form.Set("name", body["name"])
 			f.file(t, "fail-2") // Stop the worker at its existing offline discovery seam.
 			if response := f.request(ctx); response.Code != http.StatusAccepted {
@@ -168,6 +198,17 @@ func TestManagedNewNamingThenExactNamedHandoff(t *testing.T) {
 			}
 			if full && len(record.Snapshot.ManagedTeam.Preset.Members) != 6 {
 				t.Fatal("the Full preset lost a member")
+			}
+			if tc.goals {
+				if !record.Managed.Identity.GoalPolicyV1 || record.Snapshot.Input.AutomaticGoals == nil ||
+					!*record.Snapshot.Input.AutomaticGoals || !record.managedReceipt().Request.AutomaticGoal {
+					t.Fatal("named Full handoff lost automatic goals consent or capability")
+				}
+				f.form.Set("name", "")
+				if f.form.Encode() != unnamed {
+					t.Fatal("the named creation form changed a field other than the name")
+				}
+				f.form.Set("name", body["name"])
 			}
 			if !full && enrollments == 0 {
 				t.Fatal("named selectable Solo skipped its ordinary enrollment proof")
@@ -197,10 +238,191 @@ func TestManagedNewNamingThenExactNamedHandoff(t *testing.T) {
 				t.Fatal("an already accepted request obtained another suggestion")
 			}
 			assertManagedNewFile(t, s.creationPath(record.Slug), receipt)
-			if names != 1 || f.calls(t) != discoveries || f.roots.Load() != 0 || f.owners.Load() != 0 {
+			if names != wantNames || f.calls(t) != discoveries || f.roots.Load() != 0 || f.owners.Load() != 0 {
 				t.Fatalf("name=%d discovery=%d roots=%d owner=%d", names, f.calls(t), f.roots.Load(), f.owners.Load())
 			}
 		})
+	}
+}
+
+func TestManagedNewDirectNamingThenExactNamedHandoff(t *testing.T) {
+	f := newManagedNamingFixture(t)
+	s, ctx := f.server, t.Context()
+	installed := s.config.SnajpagentNew
+	allow := installed.CheckOperator
+	installed.CheckTeam, installed.CheckNativeTeam = allow, allow
+	installed.CheckNativeTeamGoals, installed.CheckGoalPolicy, installed.CheckNativeDirect = allow, allow, allow
+	companionCurrent := true
+	installed.CheckDirectProviderMenu = func(ctx context.Context) error {
+		if !companionCurrent {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+
+	preset := managedFullTeamFixture(4)
+	const sol, astra, luna = "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"
+	roles := map[string]agentteams.Role{
+		"team_lead": {Model: sol, Effort: "high", Purpose: "lead", Instructions: preset.LeadInstructions},
+	}
+	for _, member := range preset.Members {
+		model := sol
+		if member.Role == "architect" {
+			model = astra
+		}
+		roles[member.Role] = agentteams.Role{
+			Model: model, Effort: "xhigh", Behavior: member.Behavior, Purpose: member.Purpose,
+			Instructions: member.Instructions, Access: member.Access,
+		}
+	}
+	s.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{
+		SchemaVersion: 6, ExecutionAccess: "full_access", CatalogDigest: preset.CatalogDigest,
+		Teams: map[string]agentteams.Team{preset.ID: {
+			Description: preset.Description, TeamDigest: preset.TeamDigest, Mode: "development",
+			MaxOpenAgents: len(preset.Members), Roles: roles, InitialMemberCounts: map[string]int{"implementer": 4},
+			Lifecycle: agentteams.Lifecycle{Startup: "on_demand", Communication: "lead_mediated"},
+		}},
+	}}
+	config, err := s.installedSnajpagentSelection(snajpagentNewRequest{
+		HostProvider: installed.GatewayProvider, Profile: providerconfig.Gateway, Model: sol, Effort: "high",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	menu := fullFallbackTestMenu(config, installed.GatewayProvider)
+	menu.Initial = providerconfig.Selection{Profile: providerconfig.Subscription, Model: providerconfig.Model{ID: luna, Effort: "low"}}
+	menu.Fallback = nil
+	menu.Profiles[0].Models = append(menu.Profiles[0].Models, providerconfig.LaunchModel{ID: astra, Efforts: []string{"xhigh"}})
+	menu.Profiles[1].Models = append(menu.Profiles[1].Models, menu.Profiles[0].Models...)
+	installed.DirectSelectionMenu = &menu
+
+	pinOpens, pinCloses, pinSamples := 0, 0, 0
+	installed.OpenSubscriptionEnrollment = func(context.Context) (*SnajpagentEnrollmentPin, error) {
+		pinOpens++
+		return &SnajpagentEnrollmentPin{
+			Directory: sessionview.ManagedAuthDirectory{Device: 1, Inode: 42},
+			Sample: func(ctx context.Context) (EnrollmentState, error) {
+				pinSamples++
+				return EnrollmentValid, ctx.Err()
+			},
+			Recheck: allow,
+			Close:   func() error { pinCloses++; return nil },
+		}, nil
+	}
+	workerAttempts := 0
+	runtime := &s.config.snajpagentWebNew.runtime
+	openStore := runtime.openProvisionedDelivery
+	s.bindInstalledPairedNew(runtime, installed)
+	runtime.openProvisionedDelivery = openStore
+	runtime.nativeTeamNew = true
+	runtime.withDestinationLocks = func(context.Context, *os.File, snajpagentCreationReceipt, func(*session.RuntimeLock, *session.RuntimeLock) error) error {
+		workerAttempts++
+		return sessionlaunch.ErrHeld // Stop the disposable worker before it can act.
+	}
+
+	f.form.Set("provider", "openai")
+	f.form.Set("model", sol)
+	f.form.Set("effort", "high")
+	f.form.Set("team", preset.ID)
+	f.form.Set("catalogDigest", preset.CatalogDigest)
+	f.form.Set("sensitive", "true")
+	f.form.Set("automaticGoals", "true")
+	f.form.Set("daybreak", "true")
+	names := 0
+	withdrawCompanion := false
+	s.config.SessionNamer = func(_ context.Context, prompt, provider string) (string, error) {
+		names++
+		if provider != "openai" || prompt != f.form.Get("goal") {
+			t.Error("direct naming changed the selected utility provider or original text")
+		}
+		if withdrawCompanion {
+			companionCurrent = false
+		}
+		return `{"name":"direct-team"}`, nil
+	}
+
+	f.form.Set("effort", "low")
+	if response := managedNamingResponse(f, ctx); response.Code != http.StatusServiceUnavailable || names != 0 {
+		t.Fatalf("unsupported lead effort reached naming: status=%d calls=%d", response.Code, names)
+	}
+	f.form.Set("effort", "high")
+	withdrawCompanion = true
+	if response := managedNamingResponse(f, ctx); response.Code != http.StatusServiceUnavailable || names != 1 {
+		t.Fatalf("withdrawn direct companion returned a suggestion: status=%d calls=%d", response.Code, names)
+	}
+	withdrawCompanion, companionCurrent = false, true
+	unnamed := f.form.Encode()
+	response := managedNamingResponse(f, ctx)
+	var suggestion map[string]string
+	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" ||
+		json.Unmarshal(response.Body.Bytes(), &suggestion) != nil || len(suggestion) != 2 ||
+		suggestion["requestId"] != managedTestRequestID || suggestion["name"] != "direct-team" {
+		t.Fatalf("direct naming = %d %s", response.Code, response.Body.String())
+	}
+	slug := f.form.Get("creation_date") + "-" + suggestion["name"]
+	if _, err := s.readManagedPreparation(managedTestRequestID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("naming reserved the request: %v", err)
+	}
+	if _, err := os.Lstat(s.creationPath(slug)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("naming published a creation receipt: %v", err)
+	}
+	if names != 2 || pinOpens != 0 || pinSamples != 0 || workerAttempts != 0 ||
+		f.calls(t) != 0 || f.opens.Load() != 0 || f.roots.Load() != 0 || f.owners.Load() != 0 ||
+		f.peer.prepared != 0 || f.peer.started != 0 || f.peer.workersStarted != 0 {
+		t.Fatal("direct naming used native enrollment, model discovery or creation work")
+	}
+
+	f.form.Set("name", suggestion["name"])
+	if response := f.request(ctx); response.Code != http.StatusAccepted {
+		t.Fatalf("named direct handoff = %d %s", response.Code, response.Body.String())
+	}
+	s.operationWG.Wait()
+	record, err := s.readManagedPreparation(managedTestRequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := record.managedReceipt()
+	worker := newSnajpagentLaunchSpec(receipt, *runtime).Worker
+	request := httptest.NewRequest(http.MethodPost, s.config.BaseURL+"/sessions", strings.NewReader(unnamed))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if err := request.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+	_, suggestedInput, err := preparationFormWithFiles(request, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suggestedInput.CustomName = suggestion["name"]
+	if record.Slug != slug || record.InputDigest != versionedPreparationDigest(suggestedInput, record.InputVersion) ||
+		receipt.Request.HostProvider != "openai" || receipt.Request.Profile != providerconfig.Subscription ||
+		receipt.Request.Model != sol || receipt.Request.Effort != "high" || !receipt.Request.Sensitive || !receipt.Request.AutomaticGoal ||
+		!worker.NativeDirect || !worker.PrimaryDaybreak || !worker.GoalPolicyV1 || worker.NativeTeamFallback || worker.AllowPrimarySelection {
+		t.Fatal("named handoff changed the suggested request or lost provider and goal consent")
+	}
+	if team := receipt.Request.Team; team == nil || len(team.Preset.Members) != 6 ||
+		team.Preset.Members[0].Model != astra || team.Preset.Members[0].Effort != "xhigh" ||
+		team.Preset.Members[4].Model != sol || team.Preset.Members[4].Effort != "xhigh" {
+		t.Fatal("named handoff changed the exact Full role choices")
+	}
+	if pinOpens == 0 || pinCloses != pinOpens || pinSamples == 0 || workerAttempts != 1 || f.calls(t) != 0 {
+		t.Fatalf("named direct admission: opens=%d closes=%d samples=%d worker=%d model queries=%d",
+			pinOpens, pinCloses, pinSamples, workerAttempts, f.calls(t))
+	}
+	raw, err := os.ReadFile(s.creationPath(slug))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := f.request(ctx); response.Code != http.StatusAccepted {
+		t.Fatalf("exact direct replay = %d %s", response.Code, response.Body.String())
+	}
+	f.form.Del("daybreak")
+	if response := f.request(ctx); response.Code != http.StatusConflict {
+		t.Fatalf("changed Daybreak consent replay = %d %s", response.Code, response.Body.String())
+	}
+	assertManagedNewFile(t, s.creationPath(slug), raw)
+	if names != 2 || workerAttempts != 1 || f.calls(t) != 0 || f.roots.Load() != 0 ||
+		f.peer.prepared != 0 || f.peer.started != 0 || f.peer.workersStarted != 0 {
+		t.Fatal("replay repeated naming or worker dispatch")
 	}
 }
 

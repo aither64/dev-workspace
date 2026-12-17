@@ -415,8 +415,9 @@ async function snajpagentNewNaming(page, policy, variant) {
   const submit = form.getByRole("button", {name: "Create session", exact: true});
   const readDraft = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), draftKey);
   const naming = holdReply(), names = [], creates = [];
-  const manual = variant === "manual", selectedTeam = manual ? "delegated_4" : variant;
-  await page.setExtraHTTPHeaders({"X-Fixture-New-Naming": "enabled"});
+  const manual = variant === "manual", direct = variant === "direct";
+  const selectedTeam = manual || direct ? "delegated_4" : variant;
+  await page.setExtraHTTPHeaders(direct ? {"X-Fixture-New-Naming": "direct", "X-Fixture-Goals": "full"} : {"X-Fixture-New-Naming": "enabled"});
   await page.route("**/api/models*", route => {
     const models = new Map([["fixture-solo", new Set(["low"])]]);
     for (const [model, effort] of Object.values(policy.presets)) {
@@ -438,6 +439,7 @@ async function snajpagentNewNaming(page, policy, variant) {
   await page.route("**/sessions", async route => {
     const body = route.request().postData(), fields = new URLSearchParams(body);
     creates.push({body, draft: await readDraft()});
+    if (direct && creates.length === 1) return route.abort("connectionreset");
     const requestId = fields.get("clientRequestId"), url = `/creations/${requestId}/`;
     await page.route(url => url.pathname === `/creations/${requestId}/`, destination => destination.fulfill({body: "Fixture accepted"}));
     return route.fulfill({status: 202, json: {backend: "snajpagent", requestId, url, attempt: 1, receiptId: "f".repeat(64)}});
@@ -448,7 +450,35 @@ async function snajpagentNewNaming(page, policy, variant) {
   await expect(submit).toBeEnabled();
   await backend.selectOption("snajpagent");
   await team.selectOption(selectedTeam);
-  await expect(form.locator("[name=provider]")).toHaveValue("codex-lb");
+  const provider = form.locator("[name=provider]");
+  await expect(provider).toHaveValue("codex-lb");
+  if (direct) {
+    const daybreak = form.locator("[name=daybreak]"), goals = form.locator("[name=automaticGoals]");
+    await expect(daybreak).toBeHidden();
+    await expect(goals).not.toBeChecked();
+    await provider.selectOption("openai");
+    await expect(daybreak).toBeVisible();
+    await expect(daybreak).not.toBeChecked();
+    await daybreak.check();
+    await goals.check();
+    await backend.selectOption("codex");
+    await expect(daybreak).not.toBeChecked();
+    await backend.selectOption("snajpagent");
+    await expect(team).toHaveValue(selectedTeam);
+    await expect(provider).toHaveValue("openai");
+    await expect(daybreak).toBeChecked();
+    await expect(goals).toBeChecked();
+    if (policy.default !== selectedTeam) {
+      await team.selectOption(policy.default);
+      await expect(provider).toHaveValue("openai");
+      await expect(form.locator("[data-creation-provider-help]")).toContainText("unavailable for the selected starting team");
+      await expect(submit).toBeDisabled();
+      await team.selectOption(selectedTeam);
+      await expect(daybreak).toBeChecked();
+      await expect(goals).toBeChecked();
+      await expect(submit).toBeEnabled();
+    }
+  }
   if (manual) {
     await backend.selectOption("codex");
     await backend.selectOption("snajpagent");
@@ -486,7 +516,9 @@ async function snajpagentNewNaming(page, policy, variant) {
   assert.equal(nameBody.get("creation_date"), original.date);
   assert.equal(nameBody.get("goal"), original.goal);
   assert.equal(nameBody.get("browserNotificationsEnabled"), "true");
-  assert.equal(nameBody.get("provider"), "codex-lb");
+  assert.equal(nameBody.get("provider"), direct ? "openai" : "codex-lb");
+  assert.equal(nameBody.get("daybreak"), direct ? "true" : null);
+  assert.equal(nameBody.get("automaticGoals"), direct ? "true" : null);
   if (selectedTeam === "solo") {
     assert.equal(nameBody.has("team"), false);
     assert.deepEqual([nameBody.get("model"), nameBody.get("effort")], ["fixture-solo", "low"]);
@@ -506,8 +538,14 @@ async function snajpagentNewNaming(page, policy, variant) {
     await options.locator("summary").click();
     await submit.click();
   }
+  if (direct) {
+    await expect(form.getByRole("button", {name: "Recover saved request"})).toBeVisible();
+    assert.deepEqual([names.length, creates.length], [1, 1]);
+    await page.reload();
+  }
   await expect(page).toHaveURL(baseURL + `/creations/${original.requestId}/`);
-  assert.deepEqual([names.length, creates.length], [1, 1]);
+  assert.deepEqual([names.length, creates.length], [1, direct ? 2 : 1]);
+  if (direct) assert.equal(creates[1].body, creates[0].body);
   nameBody.set("name", manual ? "Explicit_Name" : "Dated-request");
   assert.equal(creates[0].body, nameBody.toString());
   assert.equal(creates[0].draft.body, creates[0].body);
@@ -757,7 +795,7 @@ async function automaticTeamRoom(page) {
     if (process.argv[3] === "snajpagent-full-team") {
       const policy = JSON.parse(process.argv[4]);
       await snajpagentFullTeam(page, policy);
-      for (const variant of ["delegated_4", "solo", "manual"]) {
+      for (const variant of ["delegated_4", "solo", "manual", "direct"]) {
         const namingPage = await browser.newPage({ignoreHTTPSErrors: true});
         await snajpagentNewNaming(namingPage, policy, variant);
         await namingPage.close();

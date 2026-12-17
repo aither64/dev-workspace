@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
@@ -311,6 +312,19 @@ func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	directPair := presets["delegated_4"]
+	providerOptions, err := json.Marshal(struct {
+		DefaultProvider string                        `json:"defaultProvider"`
+		Providers       []snajpagentNewProviderOption `json:"providers"`
+	}{"codex-lb", []snajpagentNewProviderOption{
+		{ID: "codex-lb", Label: "Development gateway"},
+		{ID: "openai", Label: "Codex subscription", Daybreak: true, DefaultModel: directPair[0], DefaultEffort: directPair[1],
+			Models: []backend.Model{{Model: directPair[0], DisplayName: directPair[0], IsDefault: true, DefaultReasoningEffort: directPair[1],
+				SupportedReasoningEfforts: []backend.ReasoningEffortOption{{ReasoningEffort: directPair[1]}}}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	server := httptest.NewUnstartedServer(nil)
 	s.config.BaseURL = "https://" + server.Listener.Addr().String()
 	s.trustedOrigins = []string{s.config.BaseURL}
@@ -349,8 +363,21 @@ func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
 		if r.Header.Get("X-Fixture-New-Naming") == "enabled" {
 			gateway = "codex-lb"
 		}
+		var directOptions string
+		if r.Header.Get("X-Fixture-New-Naming") == "direct" {
+			gateway, directOptions = "codex-lb", string(providerOptions)
+			view.Teams = append([]agentTeamRow(nil), rows.Teams...)
+			for i := range view.Teams {
+				if view.Teams[i].SnajpagentTeam {
+					view.Teams[i].SnajpagentProviderIDs = `["codex-lb"]`
+					if view.Teams[i].Name == "delegated_4" {
+						view.Teams[i].SnajpagentProviderIDs = `["codex-lb","openai"]`
+					}
+				}
+			}
+		}
 		s.render(w, "index", pageData{
-			AgentTeams: &view, SnajpagentGateway: gateway,
+			AgentTeams: &view, SnajpagentGateway: gateway, SnajpagentProviderOptions: directOptions,
 			CodexAutomaticGoalsSupported: true, SnajpagentAutomaticGoalsSupported: goals != "",
 			SnajpagentFullGoalsSupported: goals == "full",
 			CreationDate:                 "2026-12-16", MaxMessageBytes: session.MaxMessageBytes,
