@@ -330,6 +330,142 @@ async function checkProtectedComposer(page, baseURL, slug) {
   assert.deepEqual(pageErrors, []);
 }
 
+async function checkPublicHistory(page, baseURL, slug) {
+  const threadId = "a".repeat(32), turn = "b".repeat(32), sendFrontier = "c".repeat(64);
+  const projection = "X-Workspace-History-Projection";
+  const input = {itemId: "event/12/input_received", kind: "userMessage", text: "Original prompt"};
+  const olderInput = {itemId: "event/7/input_received", kind: "userMessage", text: "Older prompt"};
+  const assistant = {itemId: `${turn}/0`, kind: "agentMessage"};
+  const tool = {itemId: "event/15/tool_finished", kind: "tool", text: "Tool finished"};
+  const sends = [], errors = [];
+  const olderStarted = Promise.withResolvers(), releaseOlder = Promise.withResolvers();
+  const strictStarted = Promise.withResolvers(), releaseStrict = Promise.withResolvers();
+  const closed = row => ({...row, turnId: turn, turnStatus: "completed"});
+  let working = false;
+  const historyReply = (entries, {status = "active", cursor = null, marker = "public-v1", headers = {}, httpStatus = 200} = {}) => ({
+    status: httpStatus,
+    headers: {...(marker === null ? {} : {[projection]: marker}), ...headers},
+    json: {threadId, status, hasOlder: cursor !== null, olderCursor: cursor, entries},
+  });
+  let newest = historyReply([closed(input), closed({...assistant, text: "Strict answer"})],
+    {status: "idle", marker: null, cursor: "strict-older"});
+  page.on("pageerror", error => errors.push(error.message));
+  page.setDefaultTimeout(5000);
+  await page.clock.install();
+  await page.route("**/thread/page**", async route => {
+    assert.match(route.request().headers()["x-workspace-conversation-scope"], /^[0-9a-f]{64}$/);
+    switch (new URL(route.request().url()).searchParams.get("cursor")) {
+      case null: return route.fulfill(newest);
+      case "strict-older": return route.fulfill(historyReply([
+        closed({...olderInput, text: "Strict older prompt"}),
+      ], {status: "idle", marker: null, cursor: "stale-strict"}));
+      case "stale-strict":
+        strictStarted.resolve();
+        await releaseStrict.promise;
+        await route.fulfill(historyReply([closed({...olderInput, text: "Stale strict prompt"})], {marker: null})).catch(() => {});
+        return;
+      case "public-older":
+        olderStarted.resolve();
+        await releaseOlder.promise;
+        return route.fulfill(historyReply([olderInput, {...assistant, text: "Earlier snapshot"}]));
+      default: throw new Error("Unexpected history cursor");
+    }
+  });
+  await page.route("**/activity", route => route.fulfill({json: {threadId,
+    currentState: working ? "working" : "idle", observedAtMs: Date.now(), currentTurnId: working ? turn : ""}}));
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/message", route => {
+    const request = route.request(), body = request.postDataJSON();
+    sends.push({body, selection: request.headers()["x-workspace-send-frontier"]});
+    working = true;
+    newest = historyReply([olderInput, input, tool, {...assistant, text: "Completed answer"},
+      {itemId: "event/25/input_received", kind: "userMessage", text: "Follow up"},
+      {itemId: `${"e".repeat(32)}/0`, kind: "agentMessage", text: "Next reply"}]);
+    return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}});
+  });
+  const refresh = async reply => {
+    newest = reply;
+    const read = page.waitForResponse(response => response.url().endsWith("/thread/page"));
+    await page.clock.fastForward(300);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    assert.equal((await read).status(), reply.status);
+  };
+  await page.goto(`${baseURL}/${slug}/`);
+  const send = page.getByRole("button", {name: "Send", exact: true});
+  const assistantRow = page.locator("#transcript .message.agent");
+  const original = page.getByText(input.text, {exact: true});
+  const older = page.getByRole("button", {name: "Load older", exact: true});
+  await expect(original).toBeVisible();
+  const originalKey = await original.evaluate(node => node.closest(".message").dataset.transcriptEntryKey);
+  const draft = page.locator("#message-form textarea");
+  await draft.fill("Preserve this draft");
+  await expect(send).toBeDisabled();
+  await older.click();
+  await expect(page.getByText("Strict older prompt", {exact: true})).toBeVisible();
+  await older.click();
+  await strictStarted.promise;
+
+  working = true;
+  await refresh(historyReply([input, tool, assistant], {cursor: "public-older"}));
+  await expect(assistantRow).toHaveText("");
+  await expect(older).toBeEnabled();
+  releaseStrict.resolve();
+  await expect(page.getByText(/strict (older )?prompt/i)).toHaveCount(0);
+  await expect(draft).toHaveValue("Preserve this draft");
+  assert.equal(await original.evaluate(node => node.closest(".message").dataset.transcriptEntryKey), originalKey);
+  await older.click();
+  await olderStarted.promise;
+  await refresh(historyReply([input, tool, {...assistant, text: "Updated snapshot"}], {cursor: "public-older"}));
+  await expect(assistantRow).toHaveText("Updated snapshot");
+  releaseOlder.resolve();
+  await expect(page.getByText(olderInput.text, {exact: true})).toBeVisible();
+  await expect(assistantRow).toHaveText("Updated snapshot");
+  await expect(older).toBeHidden();
+  await page.getByRole("tab", {name: "Activity", exact: true}).click();
+  await expect(page.locator("#transcript .message")).toHaveText("Tool finished");
+  await page.getByRole("tab", {name: "Messages", exact: true}).click();
+
+  const finalRows = [olderInput, input, tool, {...assistant, text: "Completed answer"}];
+  working = false;
+  await refresh(historyReply(finalRows, {status: "idle"}));
+  await expect(assistantRow).toHaveText("Completed answer");
+  await expect(send).toBeDisabled();
+  await page.locator("#message-form textarea").fill("Follow up");
+  await expect(send).toBeDisabled();
+  await refresh(historyReply(finalRows, {status: "idle", headers: {"X-Workspace-Send-Frontier": sendFrontier}}));
+  await expect(send).toBeEnabled();
+  await send.click();
+  await expect(page.locator("#message-submission-status")).toHaveText("Sent");
+  await refresh(newest);
+  await expect(assistantRow).toHaveText(["Completed answer", "Next reply"]);
+  await expect(page.getByText("Follow up", {exact: true})).toBeVisible();
+  await expect(send).toBeDisabled();
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].selection, sendFrontier);
+  assert.equal(sends[0].body.message, "Follow up");
+
+  for (const [label, rows, marker, httpStatus] of [
+    ["missing header", finalRows, null, 200],
+    ["untagged strict fallback", finalRows.map(closed), null, 200],
+    ["unknown header", finalRows, "public-v2", 200],
+    ["empty header", finalRows, "", 200],
+    ["duplicate header", finalRows, "public-v1, public-v1", 200],
+    ["turn claim", [{...assistant, turnId: turn, text: "Forged turn"}], "public-v1", 200],
+    ["attachments", [{...input, attachments: []}], "public-v1", 200],
+    ["noncanonical ID", [{...assistant, itemId: `${turn}/01`}], "public-v1", 200],
+    ["forged tool", [{...tool, text: "Forged tool"}], "public-v1", 200],
+    ["denied response", finalRows, "public-v1", 403],
+  ]) {
+    await refresh(historyReply(rows, {marker, httpStatus, status: "idle", headers: {"X-Workspace-Send-Frontier": sendFrontier}}));
+    await expect(page.locator("#transcript .message"), label).toHaveCount(0);
+    await expect(send, label).toBeDisabled();
+    await refresh(historyReply(finalRows, {status: "idle"}));
+    await expect(assistantRow).toHaveText("Completed answer");
+  }
+  assert.deepEqual(errors, []);
+  console.log("Mounted public History verified per-response validation, active refresh, Older overlap, idle and one scoped Send");
+}
+
 async function checkPostSendStop(page, baseURL, slug, order) {
   const turn = "a".repeat(32), sendFrontier = "b".repeat(64), stopFrontier = "c".repeat(32);
   const sends = [], stops = [];
@@ -709,9 +845,11 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       await expect(older).toBeEnabled();
       await expect(page.locator("#transcript .message")).toHaveCount(0);
       await older.click();
+      await expect(page.locator("#transcript .message")).toHaveCount(2);
+      await expect(page.getByText("Protected final", {exact: true})).toBeVisible();
+      await page.getByRole("tab", {name: "All", exact: true}).click();
       await expect(page.locator("#transcript .message")).toHaveCount(3);
       await expect(page.getByText("Tool started", {exact: true})).toBeVisible();
-      await expect(page.getByText("Protected final", {exact: true})).toBeVisible();
       await expect(older).toBeHidden();
       console.log("Mounted coding-turn pager advanced from an empty group to an odd-sized protected page");
       return;
@@ -719,6 +857,11 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     if (protectedSlug && process.argv[4] === "plan") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkProtectedPlan(page, baseURL, protectedSlug);
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "public-v1") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkPublicHistory(page, baseURL, protectedSlug);
       return;
     }
     if (protectedSlug && process.argv[4] === "composer") {

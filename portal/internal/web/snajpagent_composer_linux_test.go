@@ -107,6 +107,13 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
 		t.Skip("set PORTAL_BROWSER_TEST=1 to run mounted protected composer")
 	}
+	for _, scenario := range []string{"composer", "public-v1"} {
+		t.Run(scenario, func(t *testing.T) { testProtectedComposerBrowser(t, scenario) })
+	}
+}
+
+func testProtectedComposerBrowser(t *testing.T, scenario string) {
+	t.Helper()
 	web := httptest.NewUnstartedServer(nil)
 	f := newProtectedDirectHTTPFixture(t, true)
 	f.config.BaseURL = "https://" + web.Listener.Addr().String()
@@ -155,7 +162,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	})
 	web.StartTLS()
 	defer web.Close()
-	cmd := exec.CommandContext(t.Context(), "node", "paging_browser_live_test.cjs", web.URL, f.audience.receipt.Slug, "composer")
+	cmd := exec.CommandContext(t.Context(), "node", "paging_browser_live_test.cjs", web.URL, f.audience.receipt.Slug, scenario)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("mounted protected composer: %v\n%s", err, output)

@@ -6,8 +6,9 @@
   const protectedComposerFrontiers = Symbol("protectedComposerFrontiers");
   const protectedControllerAttached = Symbol("protectedControllerAttached");
   const protectedPlanOffer = Symbol("protectedPlanOffer");
+  const protectedHistoryProjection = Symbol("protectedHistoryProjection");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
-  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, readComposerFrontiers, readControllerAttached, readControllerBusy, expectedStatus, ...options} = {}) => {
+  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, readComposerFrontiers, readControllerAttached, readControllerBusy, readHistoryProjection, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     const response = await fetchRequest(path, {
@@ -28,6 +29,9 @@
     if (!response.ok) { const error = new Error(data.error || `Request failed (${response.status})`); error.status = response.status; error.code = data.code; error.currentTarget = data.currentTarget; error.receiptId = data.receiptId; error.notSent = data.notSent === true; error.retryable = typeof data.retryable === "boolean" ? data.retryable : undefined; error.pending = data.pending === true; error.clientUserMessageId = data.clientUserMessageId; error.delivery = data.delivery; error.stop = data.stop;
       if (readControllerBusy) error.controllerBusy = response.headers.get("X-Workspace-Controller-Busy") === "1";
       throw error;
+    }
+    if (readHistoryProjection && data && typeof data === "object") {
+      data[protectedHistoryProjection] = response.headers.get("X-Workspace-History-Projection");
     }
     if (readSendFrontier && data && typeof data === "object") {
       data[protectedSendFrontier] = response.headers.get("X-Workspace-Send-Frontier");
@@ -1834,7 +1838,7 @@
       threadPage({cursor, signal}) {
         if (!paging && cursor != null) throw unavailable();
         const query = cursor == null ? "" : `?cursor=${encodeURIComponent(cursor)}`;
-        return readOrSend(`thread/page${query}`, signal, {readSendFrontier: paging && cursor == null});
+        return readOrSend(`thread/page${query}`, signal, {readHistoryProjection: true, readSendFrontier: paging && cursor == null});
       },
       ...(direct ? {message(attempt, retry, signal) {
         return readOrSend("message", signal, {
@@ -3509,6 +3513,8 @@
     let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, stop = null;
     let activeOffers = {}, queueView = null, activitySnapshot = null;
     const changedHistory = new Error("Conversation history changed");
+    const publicRows = new WeakMap();
+    let newestGeneration = 0, publicHistory = false;
     const boundScope = () => body.dataset.session === slug && body.dataset.sessionBackend === backend &&
       body.dataset.conversationScope === scope &&
       (body.dataset.protectedPaging === "true") === paging &&
@@ -3580,6 +3586,17 @@
       // Only a transient failure uses the notice's automatic retry wording.
       notice.firstChild.textContent = "Conversation backend is unavailable.";
     }
+    const validToolEntry = entry =>
+      /^event\/[1-9][0-9]*\/tool_started$/.test(entry.itemId) && entry.text === "Tool started" ||
+      /^event\/[1-9][0-9]*\/tool_finished$/.test(entry.itemId) && entry.text === "Tool finished";
+    const validPublicEntry = entry => {
+      if (!entry || typeof entry.itemId !== "string" ||
+          Object.keys(entry).some(key => key !== "itemId" && key !== "kind" && key !== "text") ||
+          (entry.text !== undefined && typeof entry.text !== "string")) return false;
+      if (firstInput(entry)) return true;
+      if (entry.kind === "agentMessage") return /^[0-9a-f]{32}\/(0|[1-9][0-9]*)$/.test(entry.itemId);
+      return entry.kind === "tool" && validToolEntry(entry);
+    };
     const validTurnEntry = entry => {
       if (!entry || (entry.text !== undefined && typeof entry.text !== "string") ||
         !/^[0-9a-f]{32}$/.test(entry.turnId) ||
@@ -3597,8 +3614,7 @@
         case "agentMessage":
           return /^([0-9a-f]{32}\/(0|[1-9][0-9]*)|fork\/[0-9a-f]{32}\/assistant)$/.test(entry.itemId);
         case "tool":
-          return /^event\/[1-9][0-9]*\/tool_started$/.test(entry.itemId) && entry.text === "Tool started" ||
-            /^event\/[1-9][0-9]*\/tool_finished$/.test(entry.itemId) && entry.text === "Tool finished";
+          return validToolEntry(entry);
         default: return false;
       }
     };
@@ -3609,6 +3625,8 @@
         // Preserve the scoped error instead of trying an unprotected reader.
         onPageFallback: error => { throw error; },
       });
+      const projection = result[protectedHistoryProjection];
+      const projected = projection === "public-v1";
       const active = result.status === "active" && turns;
       const firstActiveInput = active && !cursor && !result.hasOlder && result.entries.length === 1 &&
         provisionalInput(result.entries[0]);
@@ -3616,7 +3634,11 @@
           active && (result[protectedSendFrontier] || Object.values(result[protectedPlanOffer] || {}).some(Boolean)) ||
           result.hasOlder !== (result.olderCursor != null) ||
           (!paging && (result.hasOlder || result.entries.length !== 2)) ||
-          (turns ? result.entries.length > 100 || !firstActiveInput && result.entries.some(entry => !validTurnEntry(entry)) :
+          (turns && result.entries.length > 100) ||
+          (projection != null && (!projected || !paging || !turns || result.assistantPreview !== undefined)) ||
+          (projected ? result.entries.some(entry => !validPublicEntry(entry)) ||
+            new Set(result.entries.map(entry => entry.itemId)).size !== result.entries.length :
+          turns ? !firstActiveInput && result.entries.some(entry => !validTurnEntry(entry)) :
             !result.entries.length || result.entries.length % 2 !== 0 ||
             result.entries.some((entry, index) => typeof entry?.text !== "string" ||
               (index % 2 === 0 ? entry.kind !== "userMessage" || !/^(?:event\/[1-9][0-9]*\/input_received|fork\/[0-9a-f]{32}\/user)$/.test(entry.itemId) :
@@ -3705,9 +3727,27 @@
         selectFilter(filters[next]); filters[next].focus();
       });
     });
-    const applyPage = (result, isCurrent, kind) => {
+    const applyPage = (result, isCurrent, kind, requestedGeneration) => {
       if (!isCurrent()) return;
       if (retired || !currentScope()) { clear(); return; }
+      const projected = result[protectedHistoryProjection] === "public-v1";
+      const adopting = projected && !publicHistory && kind === "newest";
+      if (projected !== publicHistory && !adopting) throw changedHistory;
+      const view = views.get(filter) || allView;
+      let anchor = transcript && (kind !== "newest" || adopting && !view.follows) ?
+        firstVisibleTranscriptRow(transcript, entries.children) : null;
+      const offset = anchor ? anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top : 0;
+      const anchorID = adopting && anchor ?
+        history.rows.find(row => row.key === anchor.dataset.transcriptEntryKey)?.entry.itemId : "";
+      if (adopting) {
+        // Each reader has its own cursor and row shape. Replace the cached pages
+        // only after the current tagged Newest has passed validation.
+        reads.pause(); reads.resume();
+        historyRead = null; retryKind = "";
+        displayedFrontier = "";
+        planView?.clear();
+        history.clear(result.threadId);
+      }
       if (paging) {
         const rowContent = entry => {
           if (!turns) return JSON.stringify(entry);
@@ -3715,18 +3755,32 @@
           return JSON.stringify(content);
         };
         const previous = new Map(history.entries.map(entry => [entry.itemId, entry]));
-        if (result.entries.some(entry => {
+        const generation = kind === "newest" ? ++newestGeneration : 0;
+        const reconciled = result.entries.map(entry => {
           const existing = previous.get(entry.itemId);
-          const promoted = provisionalInput(existing) && firstInput(entry) &&
+          const priorGeneration = existing && publicRows.get(existing);
+          const samePublicAssistant = projected && priorGeneration !== undefined &&
+            entry.kind === "agentMessage" && existing.kind === "agentMessage";
+          const promoted = !projected && provisionalInput(existing) && firstInput(entry) &&
             Boolean(entry.turnId) && ["completed", "interrupted"].includes(entry.turnStatus);
-          return existing && !promoted && rowContent(existing) !== rowContent(entry);
-        })) throw changedHistory;
+          const equal = !existing || rowContent(existing) === rowContent(entry);
+          if (!equal && !promoted) {
+            if (!samePublicAssistant) throw changedHistory;
+            if (kind !== "newest") {
+              // Older cursors can finish after a newer view of the same assistant row.
+              if (priorGeneration > requestedGeneration) return existing;
+              throw changedHistory;
+            }
+          }
+          if (projected) publicRows.set(entry, equal ? priorGeneration ?? generation : generation);
+          return entry;
+        });
+        result = {...result, entries: reconciled};
       }
       threadID = result.threadId;
       const {changed, reset} = kind === "older" ? history.applyOlder(result) :
         kind === "repair" ? history.applyRepair(result) : history.applyNewest(result);
-      const anchor = kind !== "newest" && transcript ? firstVisibleTranscriptRow(transcript, entries.children) : null;
-      const offset = anchor ? anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top : 0;
+      if (adopting) publicHistory = true;
       if (kind === "newest" && renderedPage && !reset) {
         for (const [name, view] of views.size ? views : [["all", allView]]) {
           if (!view.follows && history.rows.some(({key, entry}) => changed.has(key) && visible(entry, name))) view.unread = true;
@@ -3747,11 +3801,15 @@
         const value = result[protectedSendFrontier];
         displayedFrontier = result.status === "idle" && paging && !history.gap && typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : "";
         retryKind = "";
-        planView?.setOffer(result.status === "idle" ? result[protectedPlanOffer] : null, result.entries);
+        planView?.setOffer(result.status === "idle" && !projected ? result[protectedPlanOffer] : null, result.entries);
         composer?.update();
         if (reset || changed.size) protectedSettings?.refresh();
       }
       renderHistoryControls();
+      if (anchorID) {
+        const row = history.rows.find(({entry}) => entry.itemId === anchorID);
+        anchor = row && [...entries.children].find(node => node.dataset.transcriptEntryKey === row.key);
+      }
       if (anchor?.isConnected) transcript.scrollTop +=
         anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top - offset;
     };
@@ -3761,6 +3819,7 @@
       const cursor = pageCursor(kind);
       if (!cursor) return;
       const version = history.repairVersion;
+      const requestedGeneration = newestGeneration;
       const read = reads.begin(assets.refreshPolicy?.transcriptDeadlineMs);
       historyRead = read;
       retryKind = "";
@@ -3771,7 +3830,7 @@
         const result = await readPage(read.signal, cursor);
         if (!samePage()) return;
         read.signal.throwIfAborted();
-        applyPage(result, isCurrent, kind);
+        applyPage(result, isCurrent, kind, requestedGeneration);
         retryKind = "";
       } catch (error) {
         if (!samePage()) return;
