@@ -111,14 +111,26 @@ func snajpagentPublicHistoryFileOf(st unix.Stat_t) snajpagentPublicHistoryFile {
 }
 
 type snajpagentPublicHistoryFiles struct {
-	configPath, authPath, loginName string
-	directory                       sessionview.ManagedAuthDirectory
-	config, login                   snajpagentPublicHistoryFile
+	configPath, gatewayPath, authPath, loginName string
+	directory                                    sessionview.ManagedAuthDirectory
+	config, gateway, gatewayLink, login          snajpagentPublicHistoryFile
 }
 
-func sampleSnajpagentPublicHistoryFiles(configPath, authPath string, directory sessionview.ManagedAuthDirectory) (snajpagentPublicHistoryFiles, error) {
-	var config, auth, login unix.Stat_t
-	if unix.Lstat(configPath, &config) != nil || config.Mode&unix.S_IFMT != unix.S_IFREG {
+func sampleSnajpagentPublicHistoryFiles(configPath, gatewayPath, authPath string, directory sessionview.ManagedAuthDirectory) (snajpagentPublicHistoryFiles, error) {
+	var config, gateway, auth, login unix.Stat_t
+	if unix.Lstat(configPath, &config) != nil || config.Mode&unix.S_IFMT != unix.S_IFREG ||
+		unix.Lstat(gatewayPath, &gateway) != nil {
+		return snajpagentPublicHistoryFiles{}, sessionlaunch.ErrHeld
+	}
+	var gatewayLink snajpagentPublicHistoryFile
+	if gateway.Mode&unix.S_IFMT == unix.S_IFLNK {
+		// The native key loader follows links. Bind the name and the file it selects.
+		gatewayLink = snajpagentPublicHistoryFileOf(gateway)
+		if unix.Stat(gatewayPath, &gateway) != nil {
+			return snajpagentPublicHistoryFiles{}, sessionlaunch.ErrHeld
+		}
+	}
+	if gateway.Mode&unix.S_IFMT != unix.S_IFREG {
 		return snajpagentPublicHistoryFiles{}, sessionlaunch.ErrHeld
 	}
 	fd, err := unix.Open(authPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -139,8 +151,9 @@ func sampleSnajpagentPublicHistoryFiles(configPath, authPath string, directory s
 		login.Uid != uint32(os.Geteuid()) || login.Nlink != 1 {
 		return snajpagentPublicHistoryFiles{}, sessionlaunch.ErrHeld
 	}
-	return snajpagentPublicHistoryFiles{configPath: configPath, authPath: authPath, loginName: name, directory: directory,
-		config: snajpagentPublicHistoryFileOf(config), login: snajpagentPublicHistoryFileOf(login)}, nil
+	return snajpagentPublicHistoryFiles{configPath: configPath, gatewayPath: gatewayPath, authPath: authPath, loginName: name, directory: directory,
+		config: snajpagentPublicHistoryFileOf(config), gateway: snajpagentPublicHistoryFileOf(gateway),
+		gatewayLink: gatewayLink, login: snajpagentPublicHistoryFileOf(login)}, nil
 }
 
 func (s *Server) bindSnajpagentPublicHistoryPublication(transport *snajpagentHistoryTransport, grant *snajpagentHistoryGrant,
@@ -149,7 +162,7 @@ func (s *Server) bindSnajpagentPublicHistoryPublication(transport *snajpagentHis
 	transport.Header().Set(snajpagentPublicHistoryHeader, snajpagentPublicHistoryVersion)
 	transport.checkPublication = func(ctx context.Context) error {
 		witness, witnessErr := readSnajpagentPublicHistoryWitness(s.config.AuthorityDir, reader.witness.OwnerSHA256)
-		current, sourceErr := sampleSnajpagentPublicHistoryFiles(files.configPath, files.authPath, files.directory)
+		current, sourceErr := sampleSnajpagentPublicHistoryFiles(files.configPath, files.gatewayPath, files.authPath, files.directory)
 		if witnessErr != nil || witness != reader.witness || sourceErr != nil || current != files || ctx.Err() != nil {
 			if !transport.wrote {
 				transport.Header().Del(snajpagentPublicHistoryHeader)
@@ -180,6 +193,10 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	launch, err := supervisor.ReadWorkerLaunch(lead.custody.Spec.InstanceDirectory, lead.custody.Supervisor,
 		lead.custody.Worker, lead.custody.Owner, executable, authDirectory)
 	if err != nil || launch.Request != worker || launch.Native.ConfigDigest != lead.receipt.Snajpagent.ConfigDigest {
+		return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
+	}
+	gatewayPath, ok := providerconfig.ManagedGatewayKeyPath(launch.Config)
+	if !ok {
 		return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
 	}
 	store, err := inputdelivery.OpenProvisionedManaged(ctx, s.config.UserStateRoot, inputdelivery.ManagedProvisionScope{
@@ -221,7 +238,7 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		closeStore()
 		return snajpagentOpenedPublicHistory{}, err
 	}
-	files, err := sampleSnajpagentPublicHistoryFiles(launch.Native.ConfigPath, authDirectory, pinned.authDirectory)
+	files, err := sampleSnajpagentPublicHistoryFiles(launch.Native.ConfigPath, gatewayPath, authDirectory, pinned.authDirectory)
 	if err != nil {
 		closeStore()
 		return snajpagentOpenedPublicHistory{}, err

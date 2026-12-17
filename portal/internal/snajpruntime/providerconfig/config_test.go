@@ -62,6 +62,32 @@ api_key = /run/example-credentials/gateway key
 	}
 }
 
+func TestManagedGatewayKeyPath(t *testing.T) {
+	config, menu := selectableFixture()
+	prepared, err := PrepareSelectable(config, menu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ini := string(prepared.INI) + "\n[irc]\nroom_name = #team\n"
+	if path, ok := ManagedGatewayKeyPath([]byte(ini)); !ok || path != config.GatewayKeyFile {
+		t.Fatal("managed selectable INI did not retain the exact gateway path")
+	}
+	key := "api_key = " + config.GatewayKeyFile
+	for _, tc := range []struct{ name, ini string }{
+		{"environment", strings.Replace(ini, key, "api_key = ${FIXTURE_KEY}", 1)},
+		{"literal", strings.Replace(ini, key, `api_key = "fixture literal"`, 1)},
+		{"relative", strings.Replace(ini, key, "api_key = fixture-key", 1)},
+		{"another path", strings.Replace(ini, key, key+"\napi_key = /other/file", 1)},
+		{"duplicate provider", ini + "\n[provider codex-lb]\nauth = api_key\nbase_url = https://fixture.example/v1\napi_key = /other/file\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if path, ok := ManagedGatewayKeyPath([]byte(tc.ini)); ok || path != "" {
+				t.Fatal("noncanonical managed source supplied a gateway path")
+			}
+		})
+	}
+}
+
 func TestPrepareFixedGateway(t *testing.T) {
 	config := sampleConfig()
 	config.Fallback = nil

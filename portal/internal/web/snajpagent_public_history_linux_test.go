@@ -131,7 +131,7 @@ func testSnajpagentPublicMaskedInputsHTTP(t *testing.T, ref agentbackend.Convers
 			{ID: "event/126/input_received", Role: "user", Text: maskedDirect, Input: history.ProtectedTurnInput{Sequence: 126}},
 		}}, nil
 	}), store: store, inputs: map[uint64]snajpagentPublicInput{126: input}, initialSequence: 3}
-	for _, change := range []string{"unchanged", "config replacement", "login replacement", "preferred login appeared"} {
+	for _, change := range []string{"unchanged", "config replacement", "login replacement", "preferred login appeared", "gateway replacement", "gateway target replacement"} {
 		t.Run(change, func(t *testing.T) {
 			root := t.TempDir()
 			server := &Server{config: Config{AuthorityDir: root}}
@@ -146,13 +146,23 @@ func testSnajpagentPublicMaskedInputsHTTP(t *testing.T, ref agentbackend.Convers
 			}
 			dir := sessionview.ManagedAuthDirectory{Device: uint64(stat.Dev), Inode: stat.Ino}
 			config, login := filepath.Join(root, "frozen.ini"), filepath.Join(auth, "codex.json")
+			gatewayFile := filepath.Join(root, "gateway-key")
+			gatewayPath := gatewayFile
+			if change == "gateway target replacement" {
+				gatewayPath = filepath.Join(root, "gateway-link")
+				if err := os.Symlink(gatewayFile, gatewayPath); err != nil {
+					t.Fatal(err)
+				}
+			}
 			reader := snajpagentPublicHistoryReader{executable: "/fixture/reader", witness: snajpagentPublicHistoryWitness{
 				Schema: 1, OwnerSHA256: strings.Repeat("e", 64), AuthRevisionSHA256: strings.Repeat("f", 64)}}
 			witness, err := json.Marshal(reader.witness)
 			if err != nil {
 				t.Fatal(err)
 			}
+			const syntheticGateway = "synthetic gateway"
 			for path, data := range map[string][]byte{config: []byte("synthetic configuration"), login: []byte("synthetic login"),
+				gatewayFile: []byte(syntheticGateway),
 				filepath.Join(root, snajpagentPublicHistoryWitnessName): append(witness, '\n')} {
 				if err := os.WriteFile(path, data, 0600); err != nil {
 					t.Fatal(err)
@@ -168,7 +178,7 @@ func testSnajpagentPublicMaskedInputsHTTP(t *testing.T, ref agentbackend.Convers
 			var selected bool
 			page := &snajpagentProtectedHistoryPage{Reader: strict, ctx: ctx, paging: true, turns: true,
 				readPublic: func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
-					files, err = sampleSnajpagentPublicHistoryFiles(config, auth, dir)
+					files, err = sampleSnajpagentPublicHistoryFiles(config, gatewayPath, auth, dir)
 					if err != nil {
 						return backend.TranscriptPage{}, err
 					}
@@ -177,9 +187,15 @@ func testSnajpagentPublicMaskedInputsHTTP(t *testing.T, ref agentbackend.Convers
 					return page, err
 				}, publish: func(_ bool, _ *backend.TranscriptPage) error {
 					path := map[string]string{"config replacement": config, "login replacement": login,
-						"preferred login appeared": filepath.Join(auth, "codex.chatgpt.json")}[change]
+						"preferred login appeared": filepath.Join(auth, "codex.chatgpt.json"),
+						"gateway replacement":      gatewayFile, "gateway target replacement": gatewayFile}[change]
 					if path != "" {
-						if err := os.WriteFile(path+".pending", []byte("synthetic replacement"), 0600); err != nil {
+						data := "synthetic replacement"
+						if path == gatewayFile {
+							// Use the original length so a size comparison alone cannot reject the replacement.
+							data = strings.Repeat("x", len(syntheticGateway))
+						}
+						if err := os.WriteFile(path+".pending", []byte(data), 0600); err != nil {
 							t.Fatal(err)
 						}
 						if err := os.Rename(path+".pending", path); err != nil {

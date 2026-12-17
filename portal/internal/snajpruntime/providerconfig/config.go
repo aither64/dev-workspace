@@ -140,6 +140,28 @@ func render(config Config, includeSubscription bool) ([]byte, error) {
 	return []byte(ini.String()), nil
 }
 
+// ManagedGatewayKeyPath projects the file reference from an already verified
+// INI rendered by this package. It does not interpret other secret sources.
+func ManagedGatewayKeyPath(ini []byte) (string, bool) {
+	const section = "\n[provider " + string(Gateway) + "]\n"
+	_, rest, found := strings.Cut(string(ini), section)
+	if !found || strings.Contains(rest, section) {
+		return "", false
+	}
+	block, _, _ := strings.Cut(rest, "\n[")
+	lines := strings.Split(strings.TrimSuffix(block, "\n"), "\n")
+	if len(lines) < 3 || len(lines) > 4 || lines[0] != "auth = api_key" ||
+		!strings.HasPrefix(lines[1], "base_url = ") || len(lines) == 4 && lines[3] != "exact_token_count = false" {
+		return "", false
+	}
+	path, found := strings.CutPrefix(lines[2], "api_key = ")
+	if !found || !validINIValue(path, maxKeyPathBytes) ||
+		!filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+		return "", false
+	}
+	return path, true
+}
+
 func validateModel(role string, model Model) error {
 	if !validINIValue(model.ID, maxModelBytes) || strings.ContainsAny(model.ID, `"'`) ||
 		model.ID == "default" || model.ID == "none" || strings.HasPrefix(model.ID, "gpt-daybreak-") {
