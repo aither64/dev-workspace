@@ -24,7 +24,23 @@ class DevSessionTest < Minitest::Test
     assert_snajpagent_archive_recovers_exact_sidecar(resumed: true, cohort: true)
   end
 
-  def assert_snajpagent_archive_recovers_exact_sidecar(resumed:, fork: false, cohort: false)
+  def test_sensitive_snajpagent_solo_archive_marks_moved_tracking
+    assert_snajpagent_archive_recovers_exact_sidecar(resumed: false, sensitive: true)
+  end
+
+  def test_sensitive_snajpagent_full_archive_marks_moved_tracking
+    assert_snajpagent_archive_recovers_exact_sidecar(resumed: false, cohort: true, sensitive: true)
+  end
+
+  def test_sensitive_snajpagent_solo_retries_the_moved_tracking
+    assert_snajpagent_archive_recovers_exact_sidecar(resumed: false, sensitive: true, interrupted_move: :moved)
+  end
+
+  def test_sensitive_snajpagent_full_retries_the_moved_tracking
+    assert_snajpagent_archive_recovers_exact_sidecar(resumed: false, cohort: true, sensitive: true, interrupted_move: :tracking_archived)
+  end
+
+  def assert_snajpagent_archive_recovers_exact_sidecar(resumed:, fork: false, cohort: false, sensitive: false, interrupted_move: false)
     with_workspace do |workspace|
       slug, operation = '2026-06-06-managed-archive', 'a' * 64
       state = File.join(workspace, '.xdg-state', 'dev-workspaces')
@@ -35,6 +51,15 @@ class DevSessionTest < Minitest::Test
                             'DEV_WORKSPACE_NAME' => 'fixture', 'DEV_WORKSPACES_CONFIG' => File.join(workspace, 'registry'),
                             'DEV_WORKSPACE_DEFER_TRACKING' => '1'
                           })
+      if sensitive
+        assert_git_success('git', 'init', '-b', 'master', workspace)
+        configure_git_identity(workspace)
+        File.write(File.join(workspace, '.gitignore'), ".xdg-state/\nworktrees/\n")
+        assert_git_success('git', '-C', workspace, 'add', '.gitignore')
+        assert_git_success('git', '-C', workspace, 'commit', '-m', 'workspace fixture')
+        runner.send(:select_sensitivity!, slug, requested: true)
+        starting_head = git_capture_success('git', '-C', workspace, 'rev-parse', 'HEAD')
+      end
       runner.ensure_tracking_files(slug)
       original = File.join(workspace, 'work', slug)
       manifest = {
@@ -45,8 +70,27 @@ class DevSessionTest < Minitest::Test
         manifest['creation'] = {'state' => 'ready'}
         manifest['forked_from'] = '2026-06-05-fork-parent'
       end
+      manifest['sensitive'] = true if sensitive
       File.write(File.join(original, 'portal.yml'), YAML.dump(manifest))
-      commit_terminal_tracking_only(workspace, slug, lifecycle: 'active')
+      commit_terminal_tracking_only(workspace, slug, lifecycle: 'active') unless sensitive
+      sensitivity_path = runner.send(:sensitivity_file, slug)
+      if interrupted_move == :moved
+        runner.define_singleton_method(:atomic_archive_move!) do |source, destination|
+          super(source, destination)
+          unless @fixture_move_interrupted
+            @fixture_move_interrupted = true
+            raise DevSession::Error, 'fixture interrupted before the privacy marker save'
+          end
+        end
+      elsif interrupted_move == :tracking_archived
+        runner.define_singleton_method(:advance_archive!) do |target, journal, phase|
+          super(target, journal, phase)
+          if phase == 'tracking_archived' && !@fixture_move_interrupted
+            @fixture_move_interrupted = true
+            raise DevSession::Error, 'fixture interrupted before the privacy marker save'
+          end
+        end
+      end
       binding_dir = WorkspaceSessionBackends.binding_directory(state, workspace)
       FileUtils.mkdir_p(binding_dir, mode: 0700)
       binding = {
@@ -57,12 +101,16 @@ class DevSessionTest < Minitest::Test
       binding_path = File.join(binding_dir, slug + '.json')
       roster = runner.send(:direct_team_state_path, slug)
       if cohort
-        binding['revision'] = 5
-        binding['conversations'] << {'address' => 'implementer0', 'incarnation' => '3' * 64, 'native_id' => '2' * 32, 'state' => 'ready'}
+        peer_count = sensitive ? 5 : 1
+        binding['revision'] = 3 + 2 * peer_count
+        peer_count.times do |index|
+          binding['conversations'] << {'address' => "implementer#{index}", 'incarnation' => (sensitive ? format('%064x', index + 3) : '3' * 64),
+                                       'native_id' => format('%032x', index + 2), 'state' => 'ready'}
+        end
         FileUtils.mkdir_p(File.dirname(roster), mode: 0700)
         # The installed helper owns the roster proof. The Ruby writer only
         # uses presence when choosing the managed lifecycle route.
-        File.write(roster, JSON.generate('schema' => 6, 'revision' => 2), perm: 0600)
+        File.write(roster, JSON.generate('schema' => 6, 'revision' => 2 * peer_count), perm: 0600)
       end
       File.write(binding_path, JSON.generate(binding), perm: 0600)
       %i[require_codex_session_backend! require_archive_check! quiesce_explicit_archive! quiesce_and_require_idle!
@@ -85,13 +133,19 @@ class DevSessionTest < Minitest::Test
       helper = File.join(package, 'bin', 'workspace-portal')
       FileUtils.mkdir_p(File.dirname(helper))
       sample = {'communication_sha256' => 'f' * 64}
+      if sensitive
+        sample['receipt_id'] = binding.fetch('creation_receipt_id')
+        sample['lead_incarnation'] = binding.fetch('conversations').first.fetch('incarnation')
+        sample['target'] = {'session' => {'Workspace' => workspace, 'Slug' => slug, 'Incarnation' => binding.fetch('session_incarnation')},
+                            'binding_revision' => binding.fetch('revision')}
+      end
       sample.merge!('initial_seq' => 2, 'initial_request_id' => '9' * 32) if fork
       record = {'schema' => resumed ? 5 : 2, 'phase' => 'sampled', 'operation_id' => operation,
                 'sample' => sample, 'prepare' => {'Generation' => 0}}
       if cohort
         record['schema'] = 4 unless resumed
         sample['journal'] = {}
-        record['cohort'] = {'members' => [{'sampled' => {}}]}
+        record['cohort'] = {'members' => Array.new(peer_count) { {'sampled' => {}} }}
       end
       if resumed
         sample['journal'] = {}
@@ -125,6 +179,9 @@ class DevSessionTest < Minitest::Test
           puts #{JSON.generate(record).inspect}
         elsif action == 'archive-continue'
           sidecar = JSON.parse(File.read(sidecar_path))
+          if #{sensitive} && !File.exist?(#{original.inspect})
+            abort 'fixture Go refuses live privacy marker on moved tracking' unless JSON.parse(File.read(#{sensitivity_path.inspect}))['archived']
+          end
           if !File.exist?(journal_path)
             terminal = JSON.parse(File.read(#{terminal_path.inspect}))
             abort unless sidecar['completed'] && terminal['phase'] == 'archived' && terminal['snajpagent'] == sidecar['snajpagent']
@@ -144,7 +201,7 @@ class DevSessionTest < Minitest::Test
               exit 9
             end
             abort unless copy['phase'] == 'quiescing'
-            record.update('phase' => 'drained', 'prepare' => {'Generation' => 7}, 'receipt' => {}, 'drained' => {})
+            record.update('phase' => 'drained', 'prepare' => {'Generation' => 7}, 'receipt' => {}, 'drained' => record.fetch('sample').fetch('target', {}))
             sidecar['snajpagent'] = record
             File.write(sidecar_path, JSON.generate(sidecar))
             File.write(journal_path, JSON.generate(journal))
@@ -195,9 +252,20 @@ class DevSessionTest < Minitest::Test
           assert_equal(manifest, YAML.safe_load_file(File.join(original, 'portal.yml')))
 
           assert_raises(DevSession::Error) { runner.archive(slug, as_is: true, explicit: true, operation_id: '9' * 64) }
+          if interrupted_move
+            assert_equal('fixture interrupted before the privacy marker save', assert_raises(DevSession::Error, &archive).message)
+            refute(File.exist?(original))
+            assert_equal(interrupted_move == :moved ? 'clusters_released' : 'tracking_archived', JSON.parse(File.read(journal_path))['phase'])
+            refute(runner.send(:sensitivity_record, slug)['archived'])
+            if cohort
+              archive_dir = File.join(workspace, 'archive', slug)
+              assert_sensitive_archive_refuses_changed_recovery(archive, archive_dir, journal_path, sidecar_path, sensitivity_path, binding_path)
+            end
+          end
           assert_equal('fixture interrupted after terminal archive publication', assert_raises(DevSession::Error, &archive).message)
           refute(File.exist?(journal_path))
           assert(File.exist?(sidecar_path))
+          marker_inode = File.stat(sensitivity_path).ino if sensitive
           input = StringIO.new("yes\n")
           input.define_singleton_method(:tty?) { true }
           err = StringIO.new
@@ -206,6 +274,13 @@ class DevSessionTest < Minitest::Test
           assert_equal(0, cli.run, err.string)
           refute(File.exist?(journal_path))
           refute(File.exist?(sidecar_path))
+          if sensitive
+            assert(runner.send(:sensitivity_record, slug)['archived'])
+            assert_equal(marker_inode, File.stat(sensitivity_path).ino)
+            assert_equal(starting_head, git_capture_success('git', '-C', workspace, 'rev-parse', 'HEAD'))
+            assert_empty(git_capture_success('git', '-C', workspace, 'status', '--porcelain', '--',
+                                            File.join('archive', slug), File.join('work', slug)))
+          end
           result = YAML.safe_load_file(File.join(workspace, 'archive', slug, 'portal.yml'))
           assert_equal([8, operation, manifest['creation']], result.values_at('schema', 'archive_operation_id', 'creation'))
           assert_equal(manifest['forked_from'], result['forked_from']) if fork
@@ -217,11 +292,62 @@ class DevSessionTest < Minitest::Test
           else
             refute(terminal.key?('completed_resume'))
           end
-          assert_equal(%w[archive-preflight archive-continue archive-continue archive-continue archive-continue archive-continue],
+          continuations = interrupted_move ? (cohort ? 7 : 6) : 5
+          assert_equal(['archive-preflight', *Array.new(continuations, 'archive-continue')],
                        File.readlines(calls, chomp: true))
         end
       end
     end
+  end
+
+  def assert_sensitive_archive_refuses_changed_recovery(archive, archive_dir, journal, sidecar, marker, binding)
+    original_marker = File.binread(marker)
+    journal_bytes = File.binread(journal)
+    sidecar_bytes = File.binread(sidecar)
+    failed = lambda do
+      expected_marker = File.binread(marker) if File.exist?(marker)
+      expected_journal = File.binread(journal)
+      expected_sidecar = File.binread(sidecar)
+      assert_raises(DevSession::Error, &archive)
+      if expected_marker
+        assert_equal(expected_marker, File.binread(marker))
+      else
+        refute(File.exist?(marker))
+      end
+      assert_equal(expected_journal, File.binread(journal))
+      assert_equal(expected_sidecar, File.binread(sidecar))
+    end
+
+    [
+      [journal, JSON.generate(JSON.parse(journal_bytes).merge('phase' => 'tracking_saved'))],
+      [sidecar, JSON.generate(JSON.parse(sidecar_bytes).merge('finalized_at' => '2025-01-01T00:00:00Z'))],
+      [marker, JSON.generate(JSON.parse(original_marker).merge('slug' => 'foreign'))],
+      [marker, JSON.generate(JSON.parse(original_marker).merge('schema' => 1.0))],
+      [binding, JSON.generate(JSON.parse(File.read(binding)).merge('session_incarnation' => '7' * 64))],
+      [File.join(archive_dir, 'plan.md'), "# Changed archived plan\n"]
+    ].each do |path, changed|
+      original = File.binread(path)
+      File.binwrite(path, changed)
+      failed.call
+      File.binwrite(path, original)
+    end
+
+    moved = archive_dir + '.fixture-original'
+    File.rename(archive_dir, moved)
+    FileUtils.cp_r(moved, archive_dir, preserve: true)
+    failed.call
+    File.rename(archive_dir, archive_dir + '.fixture-copy')
+    File.rename(moved, archive_dir)
+
+    retained_marker = marker + '.fixture-original'
+    File.rename(marker, retained_marker)
+    failed.call
+    File.symlink(retained_marker, marker)
+    failed.call
+    assert(File.symlink?(marker))
+    File.unlink(marker)
+    File.rename(retained_marker, marker)
+    assert_equal(original_marker, File.binread(marker))
   end
 
   def test_stop_rejects_an_archive_without_committed_active_history

@@ -324,6 +324,13 @@ module DevSession
       end
     end
 
+    def verify_moved_tracking_directory!(sidecar, journal)
+      match_journal!(sidecar, journal)
+      if exists?(source_path) || directory_identity(archive_path) != sidecar.fetch('inventory').fetch('tracking_identity')
+        raise Error, "archive tracking directory identity changed: #{@slug}"
+      end
+    end
+
     def prepared_journal(sidecar)
       raise Error, "completed archive cleanup cannot start another archive: #{@slug}" if sidecar.fetch('completed')
 

@@ -3102,7 +3102,9 @@ module DevSession
             unless managed_archive
               raise Error, 'invalid managed snajpagent archive evidence'
             end
-            snajpagent_archive_command('archive-continue', slug, journal.fetch('operation_id'))
+            snajpagent_archive_command('archive-continue', slug, journal.fetch('operation_id')) do
+              recover_snajpagent_archive_privacy!(slug, journal, cleanup, sidecar)
+            end
             journal = load_archive_journal(slug, operation_id: journal.fetch('operation_id'))
             sidecar = cleanup.load(journal:, operation_id: journal.fetch('operation_id'))
           elsif managed_archive
@@ -3308,6 +3310,9 @@ module DevSession
             if manifest['schema'] == 8
               operation_id ||= SecureRandom.hex(32)
               archive_sha256 = snajpagent_revive_preflight!(slug, manifest, operation_id)
+              if manifest['sensitive'] && !sensitivity_record(slug, strict: true)&.fetch('archived')
+                raise Error, "managed sensitive Revive requires its archived marker: #{slug}"
+              end
             else
               require_ordinary_manifest_ready!(slug, manifest)
             end
@@ -9857,6 +9862,41 @@ module DevSession
       unless manifest&.dig('codex', 'thread_id') == journal['retained_thread_id']
         raise Error, "archived Codex thread identity changed during recovery: #{slug}"
       end
+      manifest
+    end
+
+    def recover_snajpagent_archive_privacy!(slug, journal, cleanup, sidecar)
+      return if path_exists?(work_dir(slug)) || !path_exists?(archive_dir(slug))
+
+      marker = sensitivity_record(slug, strict: true)
+      return unless marker && !marker.fetch('archived')
+
+      sample = journal.dig('snajpagent', 'sample')
+      target = sample['target']
+      scope = target['session'] if target.is_a?(Hash)
+      unless journal['schema'] == 6 && %w[clusters_released tracking_archived].include?(journal['phase']) &&
+             journal.dig('snajpagent', 'phase') == 'drained' && scope.is_a?(Hash) && journal.dig('snajpagent', 'drained') == target &&
+             sidecar&.values_at('schema', 'sealed', 'completed') == [5, true, false]
+        raise Error, "invalid pending managed sensitive archive: #{slug}"
+      end
+
+      cleanup.verify_moved_tracking_directory!(sidecar, journal)
+      manifest = verify_archived_tracking_tree!(slug, journal)
+      binding = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
+      unless manifest&.values_at('schema', 'sensitive', 'archive_operation_id', 'finalized_at') ==
+             [8, true, journal.fetch('operation_id'), journal.fetch('finalized_at')] &&
+             manifest.dig('creation', 'state') == 'ready' &&
+             scope.values_at('Workspace', 'Slug', 'Incarnation') == [workspace, slug, manifest.dig('backend', 'session_incarnation')] &&
+             binding&.values_at('backend', 'session_incarnation', 'creation_receipt_id', 'revision') ==
+             ['snajpagent', scope.fetch('Incarnation'), sample['receipt_id'], target.fetch('binding_revision')] &&
+             binding.fetch('conversations').first.fetch('incarnation') == sample['lead_incarnation']
+        raise Error, "managed sensitive archive tracking changed: #{slug}"
+      end
+      @communication_invocation.arguments
+      revalidate_lifecycle_access!(slug)
+      validate_sensitive_transition!(slug, direction: 'archive')
+    rescue WorkspaceSessionBackends::Error, KeyError => e
+      raise Error, e.message
     end
 
     def load_archive_journal(slug, operation_id: nil)
@@ -10406,6 +10446,7 @@ module DevSession
                        '--creation-fd', creation.fetch(:file).fileno.to_s,
                        '--runtime-fd', runtime.fetch(:file).fileno.to_s
                      ])
+      yield if block_given?
       output, = @command_runner.capture(
         command, pass_fds: [invocation.file, creation.fetch(:file), runtime.fetch(:file)]
       )

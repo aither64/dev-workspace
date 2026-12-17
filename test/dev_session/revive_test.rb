@@ -43,7 +43,15 @@ class DevSessionTest < Minitest::Test
     assert_snajpagent_revive_tracking(cohort: true)
   end
 
-  def assert_snajpagent_revive_tracking(fork: false, cold_only: false, cohort: false)
+  def test_sensitive_snajpagent_solo_revive_keeps_the_original_operation_after_lost_reply
+    assert_snajpagent_revive_tracking(sensitive: true)
+  end
+
+  def test_sensitive_snajpagent_full_revive_keeps_the_original_operation_after_lost_reply
+    assert_snajpagent_revive_tracking(cohort: true, sensitive: true)
+  end
+
+  def assert_snajpagent_revive_tracking(fork: false, cold_only: false, cohort: false, sensitive: false)
     with_workspace do |workspace|
       slug = '2026-06-06-managed-revive'
       archive_operation = 'a' * 64
@@ -57,8 +65,15 @@ class DevSessionTest < Minitest::Test
                             'DEV_WORKSPACE_NAME' => 'fixture', 'DEV_WORKSPACES_CONFIG' => File.join(workspace, 'registry'),
                             'DEV_WORKSPACE_DEFER_TRACKING' => '1'
                           })
+      if sensitive
+        assert_git_success('git', 'init', '-b', 'master', workspace)
+        configure_git_identity(workspace)
+        assert_git_success('git', '-C', workspace, 'commit', '--allow-empty', '-m', 'fixture base')
+        initial_head = git_capture_success('git', '-C', workspace, 'rev-parse', 'HEAD')
+        runner.send(:select_sensitivity!, slug, requested: true)
+      end
       runner.ensure_tracking_files(slug)
-      commit_terminal_tracking_only(workspace, slug, lifecycle: 'active')
+      commit_terminal_tracking_only(workspace, slug, lifecycle: 'active') unless sensitive
       manifest = {
         'schema' => 8, 'slug' => slug, 'backend' => {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => 'd' * 64},
         'repositories' => [], 'creation' => {'state' => 'ready', 'goal_sha256' => 'e' * 64, 'initial_goal_sent' => true}
@@ -69,6 +84,7 @@ class DevSessionTest < Minitest::Test
       elsif cold_only
         manifest['creation']['goal_sha256'] = Digest::SHA256.hexdigest('')
       end
+      manifest['sensitive'] = true if sensitive
       runner.send(:write_portal_manifest, slug, manifest, snajpagent_new: true)
       runner.instance_variable_set(:@explicit_archive_operation_id, archive_operation)
       runner.send(:finalize_portal_manifest, slug, nil, finalized_at: '2026-06-06T00:00:00Z')
@@ -80,8 +96,15 @@ class DevSessionTest < Minitest::Test
       Dir.rmdir(File.join(workspace, 'worktrees', slug))
       archive_portal = File.join(archived, 'portal.yml')
       archive_bytes = File.binread(archive_portal)
-      local_archive = fork || cohort
-      if local_archive
+      local_archive = !sensitive && (fork || cohort)
+      marker_path = runner.send(:sensitivity_file, slug)
+      if sensitive
+        active_marker = runner.send(:sensitivity_record, slug)
+        archived_marker = active_marker.merge('archived' => true)
+        runner.send(:write_sensitivity_record!, slug, archived_marker)
+        error = assert_raises(DevSession::Error) { runner.send(:validate_archive_committed!, slug) }
+        assert_equal("unsupported portal manifest: #{archive_portal}", error.message)
+      elsif local_archive
         runner.save_tracking_transition!(slug, {
           'schema' => 6, 'operation_id' => archive_operation, 'mode' => 'archived',
           'target_tracking_sha256' => runner.send(:tracking_tree_sha256, archived)
@@ -101,8 +124,13 @@ class DevSessionTest < Minitest::Test
         'conversations' => [{'address' => 'lead', 'incarnation' => 'a' * 64, 'native_id' => '1' * 32, 'state' => 'ready'}]
       }
       if cohort
-        binding['revision'] = 5
-        binding['conversations'] << {'address' => 'implementer0', 'incarnation' => '9' * 64, 'native_id' => '2' * 32, 'state' => 'ready'}
+        addresses = sensitive ? %w[architect0 implementer0 implementer1 observer0 reviewer0] : %w[implementer0]
+        binding['revision'] += 2 * addresses.length
+        addresses.each_with_index do |address, index|
+          binding['conversations'] << {
+            'address' => address, 'incarnation' => (index + 2).to_s * 64, 'native_id' => (index + 2).to_s * 32, 'state' => 'ready'
+          }
+        end
       end
       File.write(File.join(binding_dir, slug + '.json'), JSON.generate(binding), perm: 0600)
       roster = runner.send(:direct_team_state_path, slug)
@@ -123,6 +151,7 @@ class DevSessionTest < Minitest::Test
         flags = remainder.each_slice(2).to_h
         abort unless verb == 'snajpagent-runtime' && operation == #{revive_operation.inspect} &&
           flags.fetch('--operation-id') == #{archive_operation.inspect} && flags.fetch('--slug') == #{slug.inspect}
+        abort unless flags.values_at('--package-root', '--host-profile') == [#{package.inspect}, #{profile.inspect}]
         %w[transition creation runtime].each { |name| IO.for_fd(Integer(flags.fetch('--' + name + '-fd')), autoclose: false).stat }
         File.open(#{calls.inspect}, 'a') { |file| file.puts(action) }
         if action == 'revive-preflight'
@@ -131,6 +160,7 @@ class DevSessionTest < Minitest::Test
         elsif action == 'revive-continue'
           journal = JSON.parse(File.read(#{journal_path.inspect}))
           abort unless journal.values_at('schema', 'phase', 'snajpagent_archive_sha256') == [7, 'runtime_starting', #{sealed_archive.inspect}]
+          abort if #{sensitive} && JSON.parse(File.read(#{marker_path.inspect})) != #{active_marker.inspect}
           exit 9 if File.readlines(#{calls.inspect}, chomp: true).count(action) == 1
           puts JSON.generate('schema' => 1, 'operation_id' => operation, 'status' => 'resumed')
         else
@@ -142,15 +172,31 @@ class DevSessionTest < Minitest::Test
       File.open(transition_path, File::RDWR | File::CREAT, 0600) do |file|
         file.flock(File::LOCK_SH)
         invocation = DevSession::CommunicationInvocation.new(file:, path: transition_path, package:, profile:)
+        revive = -> { runner.revive(slug, as_is: true, operation_id: revive_operation) }
         runner.with_communication_invocation(invocation) do
-          revive = -> { runner.revive(slug, as_is: true, operation_id: revive_operation) }
           assert_raises(DevSession::Error, &revive)
           assert_equal(archive_bytes, File.binread(archive_portal))
           refute(File.exist?(journal_path))
           refute(File.exist?(calls))
+        end
+        if cohort
+          File.write(roster, JSON.generate('schema' => 6, 'revision' => binding['revision'] - 3), perm: 0600)
+        else
+          File.unlink(roster)
+        end
+        if sensitive
+          denied = assert_raises(DevSession::Error, &revive)
+          assert_equal('managed snajpagent archive requires its installed admission', denied.message)
+          assert_equal(archive_bytes, File.binread(archive_portal))
+          assert_equal(archived_marker, runner.send(:sensitivity_record, slug))
+          refute(File.exist?(journal_path))
+          refute(File.exist?(calls))
+        end
+        runner.with_communication_invocation(invocation) do
           expected_calls = %w[revive-preflight revive-preflight revive-continue revive-continue]
-          if cohort
-            File.write(roster, JSON.generate('schema' => 6, 'revision' => 2), perm: 0600)
+          if sensitive
+            assert_sensitive_snajpagent_revive_holds(runner, revive, slug, archived_marker, calls:, preflight_hold:)
+          elsif cohort
             assert_equal({lifecycle: 'archived', pending: false}, runner.revive_confirmation(slug))
             receipt = runner.tracking_sync_receipt(slug)
             File.write(preflight_hold, '')
@@ -169,8 +215,6 @@ class DevSessionTest < Minitest::Test
             refute(File.exist?(journal_path))
             runner.send(:write_tracking_sync!, slug, receipt)
             expected_calls.unshift('revive-preflight')
-          else
-            File.unlink(roster)
           end
           if cold_only
             held = assert_raises(DevSession::CommandError, &revive)
@@ -198,6 +242,7 @@ class DevSessionTest < Minitest::Test
           assert_equal([revive_operation, 'runtime_starting', sealed_archive], journal.values_at('operation_id', 'phase', 'snajpagent_archive_sha256'))
           revived = YAML.safe_load_file(File.join(workspace, 'work', slug, 'portal.yml'))
           assert_equal(manifest, revived)
+          assert_equal(active_marker, runner.send(:sensitivity_record, slug)) if sensitive
 
           assert_raises(DevSession::Error) { runner.revive(slug, as_is: true, operation_id: '9' * 64) }
           err = StringIO.new
@@ -209,10 +254,52 @@ class DevSessionTest < Minitest::Test
             assert_equal([revive_operation, 'revive', 'pending'],
                          runner.tracking_sync_receipt(slug).values_at('operation_id', 'direction', 'state'))
           end
+          if sensitive
+            assert_equal(active_marker, runner.send(:sensitivity_record, slug))
+            assert_equal(initial_head, git_capture_success('git', '-C', workspace, 'rev-parse', 'HEAD'))
+            paths = ["work/#{slug}/portal.yml", "archive/#{slug}/portal.yml", "worktrees/.locks/#{slug}.revive.json"]
+            paths.each { |path| assert_git_success('git', '-C', workspace, 'check-ignore', '--quiet', '--', path) }
+            assert_empty(git_capture_success('git', '-C', workspace, 'ls-files', '--', *paths))
+            assert_nil(runner.tracking_sync_receipt(slug))
+          end
           assert_equal(expected_calls, File.readlines(calls, chomp: true))
         end
       end
     end
+  end
+
+  def assert_sensitive_snajpagent_revive_holds(runner, revive, slug, archived_marker, calls:, preflight_hold:)
+    archive_portal = File.join(runner.workspace, 'archive', slug, 'portal.yml')
+    archive_bytes = File.binread(archive_portal)
+    journal_path = runner.send(:lifecycle_journal_file, slug, 'revive')
+    marker_path = runner.send(:sensitivity_file, slug)
+    [nil, archived_marker.merge('archived' => false), archived_marker.merge('slug' => 'wrong-slug')].each do |marker|
+      if marker
+        runner.send(:write_sensitivity_record!, slug, marker)
+      else
+        File.unlink(marker_path)
+      end
+      before = File.binread(marker_path) if marker
+      assert_raises(DevSession::Error, &revive)
+      assert_equal(archive_bytes, File.binread(archive_portal))
+      refute(File.exist?(journal_path))
+      refute(File.exist?(File.join(runner.workspace, 'work', slug)))
+      if marker
+        assert_equal(before, File.binread(marker_path))
+      else
+        refute(File.exist?(marker_path))
+      end
+      refute_includes(File.readlines(calls, chomp: true), 'revive-continue') if File.exist?(calls)
+    end
+    runner.send(:write_sensitivity_record!, slug, archived_marker)
+    File.write(preflight_hold, '')
+    held = assert_raises(DevSession::CommandError, &revive)
+    assert_equal(8, held.status.exitstatus, held.message)
+    assert_equal(archive_bytes, File.binread(archive_portal))
+    assert_equal(archived_marker, runner.send(:sensitivity_record, slug))
+    refute(File.exist?(journal_path))
+    File.unlink(preflight_hold)
+    File.unlink(calls)
   end
 
   def test_pi_lifecycle_revive_retry_uses_one_frozen_successor_without_create_or_send
