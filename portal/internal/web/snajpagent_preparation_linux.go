@@ -606,6 +606,11 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 		}
 		record.Snapshot.ManagedTeam = team
 	}
+	if discovery != nil && discovery.receipt.ReceiptID != "" {
+		// Solo IRC names use the lead incarnation in the discovered config.
+		// Keep that identity while freezing the current selection again.
+		record.Managed.Identity.LeadIncarnation = discovery.receipt.Snajpagent.LeadIncarnation
+	}
 	config, err := s.freezeManagedPreparation(ctx, &record, runtime.Provider)
 	if err != nil {
 		return zero, nil, err
@@ -810,7 +815,11 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		nativeRequests[i] = generated.String()
 	}
 	identity.BackendContract = 1
-	identity.SessionIncarnation, identity.LeadIncarnation = hex.EncodeToString(random[32:64]), hex.EncodeToString(random[64:96])
+	identity.SessionIncarnation = hex.EncodeToString(random[32:64])
+	identity.LeadIncarnation = record.Managed.Identity.LeadIncarnation
+	if identity.LeadIncarnation == "" {
+		identity.LeadIncarnation = hex.EncodeToString(random[64:96])
+	}
 	identity.HostInstanceID, identity.HostRequestID, identity.WorkerRequestID = nativeRequests[0], nativeRequests[1], nativeRequests[2]
 	identity.GoalPolicyV1 = fullTeamGoals || !fullTeam && s.snajpagentGoalLaunchQualified()
 	if s.snajpagentTeamPackageAvailable() {

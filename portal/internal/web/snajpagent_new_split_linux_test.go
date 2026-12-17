@@ -18,9 +18,11 @@ import (
 	"time"
 
 	"github.com/aither64/codex-web/conversation"
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
 	"golang.org/x/sys/unix"
@@ -309,6 +311,94 @@ func TestPairedNewSplitHandoffPolicyAndDiscovery(t *testing.T) {
 			}
 			if f.calls(t) != wantCalls || f.opens.Load() != wantOpens || f.roots.Load() != 0 || f.owners.Load() != 0 {
 				t.Fatalf("held handoff: calls=%d opens=%d roots=%d owners=%d", f.calls(t), f.opens.Load(), f.roots.Load(), f.owners.Load())
+			}
+		})
+	}
+}
+
+func TestPairedNewSplitOriginalEffortFallback(t *testing.T) {
+	for _, changedMenu := range []bool{false, true} {
+		t.Run(fmt.Sprintf("changed_menu=%t", changedMenu), func(t *testing.T) {
+			f := newPairedNewSplitFixture(t, GatewayTurnsWrite, 2)
+			s, ctx := f.server, t.Context()
+			input := managedNewFixtureInput(f.form.Get("name"))
+			config, err := s.installedSnajpagentSelection(snajpagentNewRequest{
+				HostProvider: input.Provider, Profile: providerconfig.Gateway,
+				Model: input.Model.Value, Effort: input.Effort.Value,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			menu := fullFallbackTestMenu(config, input.Provider)
+			menu.Profiles[0].Models[0].Efforts = []string{input.Effort.Value}
+			menu.Profiles[1].Models = []providerconfig.LaunchModel{{ID: "gpt-6-sol", Efforts: []string{input.Effort.Value}}}
+			menu.Fallback.Model = providerconfig.Model{ID: "gpt-6-sol"}
+			menu.FallbackOriginalEffort = true
+			installed := s.config.SnajpagentNew
+			installed.OriginalEffortFallbackMenu = &menu
+			installed.CheckOriginalEffortFallbackMenu = func(ctx context.Context) error { return ctx.Err() }
+			installed.CheckTeam = installed.CheckOriginalEffortFallbackMenu
+			installed.CheckSubscriptionEnrollment = func(ctx context.Context) (EnrollmentState, error) {
+				return EnrollmentValid, ctx.Err()
+			}
+			s.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
+
+			runtime := s.snajpagentWebRuntime()
+			discovery := &managedNewDiscovery{}
+			handoff := func() (sessionPreparation, error) {
+				transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
+				if err != nil {
+					return sessionPreparation{}, err
+				}
+				defer unlock()
+				record, _, err := s.handoffManagedNewLocked(ctx, transition, managedTestRequestID, input, runtime,
+					managedNewHandoffOptions{checkRead: runtime.retainedPolicy, confirm: true, discovery: discovery})
+				return record, err
+			}
+			if _, err := handoff(); !errors.Is(err, errManagedNewNeedsDiscovery) {
+				t.Fatalf("first handoff did not require discovery: %v", err)
+			}
+			first := discovery.receipt.Snajpagent
+			if !first.OriginalEffortFallback || first.IRCControlVersion != 1 {
+				t.Fatal("first handoff did not freeze gateway Solo with original-effort fallback and IRC")
+			}
+			if _, err := s.readManagedPreparation(managedTestRequestID); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("discovery reserved the request prematurely: %v", err)
+			}
+			if err := s.discoverManagedNewModels(ctx, discovery, runtime); err != nil {
+				t.Fatalf("model discovery failed: %v", err)
+			}
+			if changedMenu {
+				menu.Profiles[1].Models = append(menu.Profiles[1].Models,
+					providerconfig.LaunchModel{ID: "fixture-new-model", Efforts: []string{"low"}})
+			}
+			record, err := handoff()
+			if f.calls(t) != 1 {
+				t.Fatal("New did not perform exactly one model query")
+			}
+			if changedMenu {
+				if !errors.Is(err, sessionlaunch.ErrConflict) {
+					t.Fatalf("changed rendered menu returned %v, want conflict", err)
+				}
+				if _, err := s.readManagedPreparation(managedTestRequestID); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("changed menu left a preparation: %v", err)
+				}
+				return
+			}
+			if err != nil || record.State != "handed_off" {
+				t.Fatalf("unchanged gateway Solo did not hand off: %v", err)
+			}
+			final := record.Managed.Identity
+			if final.LeadIncarnation != first.LeadIncarnation || final.ConfigDigest != first.ConfigDigest {
+				t.Fatal("handoff changed the discovered IRC identity or config")
+			}
+			saved := record.managedReceipt()
+			if _, err := s.installedSnajpagentProviderConfig(saved); err != nil {
+				t.Fatalf("accepted config did not reconstruct: %v", err)
+			}
+			replay, err := handoff()
+			if err != nil || !replay.managedReceipt().sameRequest(saved) || f.calls(t) != 1 {
+				t.Fatalf("exact request replay changed the saved handoff: %v", err)
 			}
 		})
 	}
