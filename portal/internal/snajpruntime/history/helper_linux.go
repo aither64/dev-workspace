@@ -112,6 +112,8 @@ type helperSource struct {
 	pagingBound    Watermark
 	continuity     *ProtectedContinuity
 	checkPagingPin func(context.Context) error
+	liveNewest     bool
+	liveOlder      bool
 	admissionOrder uint64
 	slot           *helperSlot // protected by pool.mu, pinned once used
 	closed         bool        // protected by pool.mu

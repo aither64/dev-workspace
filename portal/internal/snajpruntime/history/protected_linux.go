@@ -231,7 +231,12 @@ func (scope protectedScope) watermark() Watermark {
 // caller keeps its independently admitted pin through use of the result.
 type ProtectedSource struct {
 	source *helperSource
-	pin    *ownerlaunch.JournalPin
+	pin    liveJournalPin
+}
+
+type liveJournalPin interface {
+	Snapshot() (ownerlaunch.JournalSnapshot, error)
+	Recheck(context.Context) error
 }
 
 // ProtectedSource prepares an exact bound without starting a child. The caller
@@ -256,6 +261,13 @@ func (p *HelperPool) ProtectedPagingSource(admission ProtectedAdmission) (*Prote
 // independently qualify the helper producer and use a distinct page scope.
 func (p *HelperPool) ProtectedTurnsSource(admission ProtectedAdmission) (*ProtectedSource, error) {
 	return p.openProtectedSource(admission, protectedScope{paging: true, turns: true})
+}
+
+// ProtectedLiveTurnsSource opts a qualified reader into closed-group paging
+// at an active bound and at retained cursors from an earlier active bound.
+// The caller authenticates the original input and keeps the supplied pin open.
+func (p *HelperPool) ProtectedLiveTurnsSource(admission ProtectedAdmission, active *ownerlaunch.ActiveJournalPin, reader string) (*ProtectedSource, error) {
+	return p.openLiveProtectedSource(admission, protectedScope{paging: true, turns: true}, active, reader)
 }
 
 // ProtectedSnapshotSource prepares the exact original pair at one closed
@@ -290,6 +302,16 @@ func (p *HelperPool) ProtectedForkTurnsSource(admission ForkProtectedAdmission, 
 	return p.protectedForkPagingSource(admission, origin, true)
 }
 
+func (p *HelperPool) ProtectedLiveForkTurnsSource(admission ForkProtectedAdmission, origin ForkPageOrigin, active *ownerlaunch.ActiveJournalPin, reader string) (*ProtectedSource, error) {
+	fork := origin.protectedFork()
+	if !fork.valid(admission.Conversation.NativeID) {
+		return nil, ErrSourceLost
+	}
+	return p.openLiveProtectedSource(ProtectedAdmission{Conversation: admission.Conversation, Pin: admission.Pin,
+		PolicyRevision: admission.PolicyRevision, Continuity: admission.Continuity},
+		protectedScope{paging: true, turns: true, fork: fork}, active, reader)
+}
+
 func (p *HelperPool) protectedForkPagingSource(admission ForkProtectedAdmission, origin ForkPageOrigin, turns bool) (*ProtectedSource, error) {
 	fork := origin.protectedFork()
 	if !fork.valid(admission.Conversation.NativeID) {
@@ -315,7 +337,23 @@ func (p *HelperPool) newProtectedPagingSource(admission ProtectedAdmission) (*Pr
 }
 
 func (p *HelperPool) openProtectedSource(admission ProtectedAdmission, scope protectedScope) (*ProtectedSource, error) {
-	snapshot, err := admission.Pin.Snapshot()
+	return p.openPinnedProtectedSource(admission, scope, admission.Pin, false, "")
+}
+
+func (p *HelperPool) openLiveProtectedSource(admission ProtectedAdmission, scope protectedScope, active *ownerlaunch.ActiveJournalPin, reader string) (*ProtectedSource, error) {
+	if !canonicalPath(reader) || (admission.Pin == nil) == (active == nil) {
+		return nil, ErrSourceLost
+	}
+	if active != nil {
+		return p.openPinnedProtectedSource(admission, scope, active, true, reader)
+	}
+	return p.openPinnedProtectedSource(admission, scope, admission.Pin, false, reader)
+}
+
+func (p *HelperPool) openPinnedProtectedSource(admission ProtectedAdmission, scope protectedScope, pin liveJournalPin,
+	active bool, reader string,
+) (*ProtectedSource, error) {
+	snapshot, err := pin.Snapshot()
 	if err != nil {
 		return nil, ErrSourceLost
 	}
@@ -327,18 +365,22 @@ func (p *HelperPool) openProtectedSource(admission ProtectedAdmission, scope pro
 	if err := scope.bindContinuity(admission.Continuity); err != nil {
 		return nil, err
 	}
-	source, err := p.protectedSource(admission.Conversation, admission.PolicyRevision, scope)
+	source, err := p.admitProtectedSource(admission.Conversation, admission.PolicyRevision, scope, active, reader)
 	if err != nil {
 		return nil, err
 	}
 	if scope.paging {
-		source.checkPagingPin = admission.Pin.Recheck
+		source.checkPagingPin = pin.Recheck
 	}
 	source.continuity = admission.Continuity
-	return &ProtectedSource{source: source, pin: admission.Pin}, nil
+	return &ProtectedSource{source: source, pin: pin}, nil
 }
 
 func (p *HelperPool) protectedSource(ref agentbackend.ConversationRef, revision string, scope protectedScope) (*helperSource, error) {
+	return p.admitProtectedSource(ref, revision, scope, false, "")
+}
+
+func (p *HelperPool) admitProtectedSource(ref agentbackend.ConversationRef, revision string, scope protectedScope, active bool, reader string) (*helperSource, error) {
 	snapshot, bound, initial := scope.source, scope.watermark(), scope.initial
 	if !validConversation(ref) || !validScopePart(revision) ||
 		!canonicalPath(snapshot.Executable) || !canonicalPath(snapshot.Dotdir) ||
@@ -348,8 +390,9 @@ func (p *HelperPool) protectedSource(ref agentbackend.ConversationRef, revision 
 		(scope.startup != (sessionview.StartupAnchor{}) && (!scope.paging || !scope.turns ||
 			scope.fork != (protectedFork{}) || initial != (protectedInitial{}) ||
 			!scope.startup.Matches(sessionview.DirectWatermark(bound)))) ||
-		(scope.startup == (sessionview.StartupAnchor{}) && scope.fork == (protectedFork{}) && (initial.Sequence == 0 || initial.Sequence >= bound.Sequence ||
-			bound.Sequence-initial.Sequence < 3 || !lowerHex(initial.ID, 32))) ||
+		(scope.startup == (sessionview.StartupAnchor{}) && scope.fork == (protectedFork{}) &&
+			(initial.Sequence == 0 || initial.Sequence > bound.Sequence ||
+				!active && bound.Sequence-initial.Sequence < 3 || !lowerHex(initial.ID, 32))) ||
 		(scope.fork != (protectedFork{}) && (!scope.paging || scope.snapshot != 0 || scope.direct != 0 ||
 			!scope.fork.valid(ref.NativeID) || bound.Sequence < 2)) ||
 		(scope.direct != 0 && (scope.direct != protectedDirectTurns || scope.paging || scope.snapshot != 0)) ||
@@ -374,11 +417,15 @@ func (p *HelperPool) protectedSource(ref agentbackend.ConversationRef, revision 
 		return nil, ErrSourceLost
 	}
 	p.order++
+	executable := snapshot.Executable
+	if reader != "" {
+		executable = reader
+	}
 	return &helperSource{
-		pool: p, admissionOrder: p.order, pagingBound: pagingBound,
+		pool: p, admissionOrder: p.order, pagingBound: pagingBound, liveNewest: active, liveOlder: reader != "",
 		member: helperMember{workspace: ref.Session.Workspace, slug: ref.Session.Slug, name: ref.Member, protected: true},
 		key: helperKey{
-			ref: ref, executable: snapshot.Executable, dotdir: snapshot.Dotdir,
+			ref: ref, executable: executable, dotdir: snapshot.Dotdir,
 			mode: protectedMode, redactionRevision: revision, protected: scope,
 		},
 	}, nil
@@ -841,6 +888,7 @@ type protectedPagingRequest struct {
 	Through   uint64
 	Before    uint64
 	Turns     uint8
+	Live      uint8
 	Final     uint8
 
 	// This proof is held by Go admission and never serialized to the helper.
@@ -848,6 +896,9 @@ type protectedPagingRequest struct {
 }
 
 func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
+	if req.Live != 0 && (req.Live != 1 || req.Turns != 1 || req.Final != 0) {
+		return nil, ErrSourceLost
+	}
 	var sealed *helperWatermark
 	if req.Sealed != (helperWatermark{}) {
 		sealed = &req.Sealed
@@ -883,8 +934,9 @@ func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
 		Through   uint64                     `json:"through"`
 		Before    uint64                     `json:"before"`
 		Turns     uint8                      `json:"turns,omitempty"`
+		Live      uint8                      `json:"live,omitempty"`
 		Final     uint8                      `json:"final,omitempty"`
-	}{req.Watermark, sealed, req.Instance, initial, fork, startup, req.Directory, req.Journal, req.Through, req.Before, req.Turns, req.Final})
+	}{req.Watermark, sealed, req.Instance, initial, fork, startup, req.Directory, req.Journal, req.Through, req.Before, req.Turns, req.Live, req.Final})
 }
 
 func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
@@ -894,6 +946,12 @@ func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
 	if fields["turns"] != nil {
 		fieldCount++
 		if !fields.read("turns", &req.Turns) || req.Turns != 1 {
+			return ErrSourceLost
+		}
+	}
+	if fields["live"] != nil {
+		fieldCount++
+		if req.Turns != 1 || fields["final"] != nil || !fields.read("live", &req.Live) || req.Live != 1 {
 			return ErrSourceLost
 		}
 	}
@@ -1001,13 +1059,18 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 		req.Turns = 1
 	}
 	if final {
-		if !scope.turns || older || stopped {
+		if !scope.turns || older || stopped || source.liveNewest {
 			return NativePage{}, ErrSourceLost
 		}
 		req.Final = 1
 	}
 	if older {
 		req.Before = page.Before
+	}
+	// Older pages can keep a bound inside a previously open turn even after
+	// Newest has advanced to an idle, closed bound. Do not change the slot key.
+	if !final && (older && source.liveOlder || !older && source.liveNewest) {
+		req.Live = 1
 	}
 	result, err := runHelper(ctx, source, older, func(slot *helperSlot) (protectedPagingResult, error) {
 		state := &slot.paging
@@ -1108,7 +1171,8 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 	var next uint64
 	var more bool
 	if !fields.read("next_before", &next) || !fields.read("more", &more) ||
-		!req.Startup.Valid() && more != (first != req.floor()) || (more && (next != first || first <= req.Startup.Sequence)) || (!more && next != 0) {
+		!req.Startup.Valid() && more != (first != 0 && first != req.floor()) ||
+		(more && (next != first || first <= req.Startup.Sequence)) || (!more && next != 0) {
 		return result, ErrSourceLost
 	}
 	if req.Before == 0 && state.firstNewest.Sequence == 0 {

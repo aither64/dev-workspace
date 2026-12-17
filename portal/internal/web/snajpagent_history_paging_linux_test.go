@@ -28,6 +28,7 @@ import (
 type privateProtectedPagingFixture struct {
 	*protectedHistoryFixture
 	checkpoint, send, goals, pair, selected, withdraw atomic.Bool
+	working, emptyWorking                             atomic.Bool
 	withdrawSend                                      atomic.Bool
 	expired                                           atomic.Bool
 	observations, sendChecks                          atomic.Int32
@@ -80,7 +81,7 @@ func newPrivateProtectedPagingFixtureWithPeer(t *testing.T, baseURL string, peer
 			return ctx.Err()
 		}
 		return snajpagentPinnedHistory{
-			bound: bound, close: func() { f.livePins.Add(-1) }, recheck: check,
+			bound: bound, close: func() { f.livePins.Add(-1) }, recheck: check, active: f.working.Load(),
 			snapshot: ownerlaunch.JournalSnapshot{
 				Owner: req.owner, Directory: ownerlaunch.JournalFileID{Device: 1, Inode: 2},
 				Journal:  ownerlaunch.JournalFileID{Device: 1, Inode: 3},
@@ -136,6 +137,9 @@ func newPrivateProtectedPagingFixtureWithPeer(t *testing.T, baseURL string, peer
 				case read.Target != req.ref:
 					return history.NativePage{}, history.ErrSourceLost
 				case read.Before == bound.Sequence+1 && read.Watermark == bound:
+					if f.emptyWorking.Load() && f.working.Load() {
+						return history.NativePage{Target: req.ref, Watermark: bound}, nil
+					}
 					return history.NativePage{Target: req.ref, Watermark: bound, NextBefore: cut, More: true, Rows: pair(cut, "c", "Latest")}, nil
 				case read.Before == cut && (read.Watermark == frozen || read.Watermark == bound):
 					if f.expired.Load() {
@@ -357,6 +361,61 @@ func TestSnajpagentProtectedHistoryPrivatePaging(t *testing.T) {
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "transcript_reset_required") ||
 		w.Header().Get(snajpagentSendFrontierHeader) != "" || f.reads.Load() != before {
 		t.Fatalf("cursor from withdrawn scope reached the helper: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestSnajpagentProtectedWorkingHistoryAndIdleFrontier(t *testing.T) {
+	f := newPrivateProtectedPagingFixture(t, "")
+	services := f.server.snajpagentHistory.services.protected
+	services.turns = true
+	services.openReader = func(ctx context.Context, writer string) (string, error) {
+		if writer != filepath.Join(f.config.PackageRoot, "bin", "snajpagent") {
+			t.Error("passive reader selected a different writer")
+			return "", sessionlaunch.ErrHeld
+		}
+		return filepath.Join(f.config.PackageRoot, "bin", "passive-reader"), ctx.Err()
+	}
+	scope := f.mountedLanding(t)
+	read := func(query, status string, wantRows int, wantSend bool) backend.TranscriptPage {
+		t.Helper()
+		w := f.mountedRequest(t, f.path+query, scope, nil)
+		var page backend.TranscriptPage
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &page) != nil ||
+			page.Status != status || len(page.Entries) != wantRows ||
+			(w.Header().Get(snajpagentSendFrontierHeader) != "") != wantSend ||
+			w.Header().Get(snajpagentPlanSameHeader) != "" || w.Header().Get(snajpagentPlanTransferHeader) != "" {
+			t.Fatalf("history status %d, page state %q, wanted %q", w.Code, page.Status, status)
+		}
+		return page
+	}
+	f.send.Store(true)
+	f.working.Store(true)
+	f.emptyWorking.Store(true)
+	first := read("", "active", 1, false)
+	receipt, _, err := f.server.readSnajpagentCreationReceipt(f.audience.receipt.Slug)
+	caption := first.Entries[0]
+	if err != nil || first.HasOlder || caption.ItemID != fmt.Sprintf("event/%d/input_received", f.initialSeq) ||
+		caption.Kind != "userMessage" || caption.Text != receipt.Request.InitialInput.Text ||
+		caption.TurnID != "" || caption.TurnStatus != "" || len(caption.Attachments) != 0 {
+		t.Fatal("first working page did not show the exact visible accepted caption")
+	}
+	f.emptyWorking.Store(false)
+	working := read("", "active", 2, false)
+	if f.sendChecks.Load() != 0 || f.observations.Load() != 0 || working.OlderCursor == nil {
+		t.Fatal("working history reached idle Send admission or lost its cursor")
+	}
+	f.working.Store(false)
+	f.checkpoint.Store(true)
+	read("", "idle", 2, true)
+	read("?cursor="+url.QueryEscape(string(*working.OlderCursor)), "idle", 2, false)
+	if f.sendChecks.Load() != 1 {
+		t.Fatal("older history reached idle Send admission")
+	}
+	f.read = func(context.Context) error { return history.ErrProtectedCoverage }
+	w := f.mountedRequest(t, f.path, scope, nil)
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get(snajpagentSendFrontierHeader) != "" ||
+		strings.Contains(w.Body.String(), "[masked]") {
+		t.Fatalf("missing closed coverage was published: status %d", w.Code)
 	}
 }
 

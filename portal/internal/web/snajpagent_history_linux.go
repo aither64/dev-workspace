@@ -80,7 +80,8 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 	protected := &snajpagentProtectedHistoryServices{
 		hostHelper: installed.HostHelper, authDirectory: installed.AuthDirectory,
 		checkPair: installed.CheckHistoryPair, requireCommittedLead: true,
-		resources: &snajpagentResourceReader{},
+		openReader: installed.OpenHistoryReader,
+		resources:  &snajpagentResourceReader{},
 	}
 	if installed.SelectionMenu != nil {
 		if installed.GatewayTurns == "" {
@@ -604,6 +605,7 @@ type snajpagentProtectedHistoryServices struct {
 	// app and native executable. Private test callers can supply a grant
 	// directly without enabling a browser issuer.
 	checkPair            func(context.Context) error
+	openReader           func(context.Context, string) (string, error)
 	requireCommittedLead bool
 	resources            *snajpagentResourceReader
 	open                 func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
@@ -626,6 +628,7 @@ type snajpagentProtectedHistoryServices struct {
 
 type snajpagentProtectedSourceRequest struct {
 	dotdir, executable, cgroup string
+	reader                     string
 	owner                      ownerlaunch.Owner
 	ref                        agentbackend.ConversationRef
 	policyRevision, initialID  string
@@ -644,17 +647,41 @@ type snajpagentPinnedHistory struct {
 	recheck  func(context.Context) error
 	observe  func(context.Context) (sessionview.State, error)
 	close    func()
+	active   bool
 }
 
 func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool, request snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
-	pin, err := ownerlaunch.PinJournal(ctx, request.dotdir, request.executable, request.owner, request.cgroup)
+	var pin *ownerlaunch.JournalPin
+	var active *ownerlaunch.ActiveJournalPin
+	var err error
+	liveTurns := request.reader != "" && request.paging && request.turns
+	if liveTurns {
+		pin, active, _, err = ownerlaunch.PinHistoryJournal(ctx, request.dotdir, request.executable, request.owner, request.cgroup)
+	} else {
+		pin, err = ownerlaunch.PinJournal(ctx, request.dotdir, request.executable, request.owner, request.cgroup)
+	}
 	if err != nil {
 		return snajpagentPinnedHistory{}, err
 	}
-	snapshot, err := pin.Snapshot()
+	var selected interface {
+		Snapshot() (ownerlaunch.JournalSnapshot, error)
+		Recheck(context.Context) error
+		Close()
+	} = pin
+	if active != nil {
+		selected = active
+	}
+	snapshot, err := selected.Snapshot()
 	if err != nil {
-		pin.Close()
+		selected.Close()
 		return snajpagentPinnedHistory{}, err
+	}
+	pinned := snajpagentPinnedHistory{
+		bound:    history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256},
+		snapshot: snapshot, recheck: selected.Recheck, close: selected.Close, active: active != nil,
+	}
+	if active == nil {
+		pinned.observe = pin.RecheckState
 	}
 	admission := history.ProtectedAdmission{
 		Conversation: request.ref, Pin: pin, PolicyRevision: request.policyRevision,
@@ -664,7 +691,7 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 	open := pool.ProtectedSource
 	if request.fork != nil {
 		if request.initialSequence != 0 || request.initialID != "" || request.startup != (sessionview.StartupAnchor{}) {
-			pin.Close()
+			pinned.close()
 			return snajpagentPinnedHistory{}, history.ErrSourceLost
 		}
 		forkAdmission := history.ForkProtectedAdmission{
@@ -674,30 +701,35 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 		if request.turns {
 			openFork = pool.ProtectedForkTurnsSource
 		}
+		if liveTurns {
+			openFork = func(admission history.ForkProtectedAdmission, origin history.ForkPageOrigin) (*history.ProtectedSource, error) {
+				return pool.ProtectedLiveForkTurnsSource(admission, origin, active, request.reader)
+			}
+		}
 		source, err := openFork(forkAdmission, *request.fork)
 		if err != nil {
-			pin.Close()
+			pinned.close()
 			return snajpagentPinnedHistory{}, err
 		}
-		return snajpagentPinnedHistory{
-			source: source, bound: history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256},
-			snapshot: snapshot, recheck: pin.Recheck, observe: pin.RecheckState, close: pin.Close,
-		}, nil
+		pinned.source = source
+		return pinned, nil
 	}
-	if request.turns {
+	if liveTurns {
+		open = func(admission history.ProtectedAdmission) (*history.ProtectedSource, error) {
+			return pool.ProtectedLiveTurnsSource(admission, active, request.reader)
+		}
+	} else if request.turns {
 		open = pool.ProtectedTurnsSource
 	} else if request.paging {
 		open = pool.ProtectedPagingSource
 	}
 	source, err := open(admission)
 	if err != nil {
-		pin.Close()
+		pinned.close()
 		return snajpagentPinnedHistory{}, err
 	}
-	return snajpagentPinnedHistory{
-		source: source, bound: history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256},
-		snapshot: snapshot, recheck: pin.Recheck, observe: pin.RecheckState, close: pin.Close,
-	}, nil
+	pinned.source = source
+	return pinned, nil
 }
 
 const maxSnajpagentHistoryGrants = 8 // One protected lead per warm helper slot.
@@ -2093,8 +2125,19 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
 	}
+	executable := filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
+	readerExecutable := ""
+	if paging && services.turns && services.openReader != nil {
+		if _, _, err := custody.Origin(); err != nil {
+			return target, sessionlaunch.ErrHeld
+		}
+		readerExecutable, err = services.openReader(ctx, executable)
+		if err != nil || readerExecutable == "" {
+			return target, sessionlaunch.ErrHeld
+		}
+	}
 	pinned, err := services.open(ctx, grant.helpers, snajpagentProtectedSourceRequest{
-		dotdir: filepath.Join(instance, "members", "lead", "dotdir"), executable: filepath.Join(s.config.PackageRoot, "bin", "snajpagent"),
+		dotdir: filepath.Join(instance, "members", "lead", "dotdir"), executable: executable, reader: readerExecutable,
 		cgroup: group, owner: custody.Owner, ref: ref, policyRevision: grant.policyRevision,
 		initialID: custody.Input.RequestID, initialSequence: custody.Input.Sequence,
 		paging: paging, turns: paging && services.turns, fork: lead.fork, continuity: continuity,
@@ -2103,10 +2146,19 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	if err != nil || pinned.source == nil || pinned.close == nil || pinned.recheck == nil {
 		return target, sessionlaunch.ErrHeld
 	}
+	if pinned.active && readerExecutable == "" {
+		return target, sessionlaunch.ErrHeld
+	}
 	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: custody.Spec.Worker.WorkingDirectory, Generation: audience.handle.Generation}
 	source := pinned.source
-	planPage := s.snajpagentPlanHistory(pinned)
+	status := "idle"
+	var planPage *snajpagentPlanPageSource
+	if pinned.active {
+		status = "active"
+	} else {
+		planPage = s.snajpagentPlanHistory(pinned)
+	}
 	if planPage != nil {
 		source = planPage
 	}
@@ -2118,7 +2170,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}}
 		source = annotated
 	}
-	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: "idle", Watermark: pinned.bound},
+	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound},
 		source, history.ProtectedPageCursorKey(runtime.key, lead.fork, continuity))
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
@@ -2135,7 +2187,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		stopTarget := stop.Target{
 			Execution: audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: lead.originalBinding.Revision, Owner: custody.Owner,
 		}
-		sendEligible := paging && newest && custody.Spec.Worker.ManagedNewV1 != "" && pinned.observe != nil && services.admitSend != nil
+		sendEligible := !pinned.active && paging && newest && custody.Spec.Worker.ManagedNewV1 != "" && pinned.observe != nil && services.admitSend != nil
 		if sendEligible && services.direct != nil {
 			store := stop.Store{Root: scope.UserStateRoot}
 			directory, err := store.RetainedDirectory(ref)
@@ -2266,6 +2318,22 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				withdrawThrough = runtime.nextGrant
 			}
 			return sessionlaunch.ErrHeld
+		}
+		if readerExecutable != "" {
+			currentReader, err := services.openReader(ctx, executable)
+			if err != nil || currentReader != readerExecutable {
+				return sessionlaunch.ErrHeld
+			}
+		}
+		// In the first working turn, the live helper can prove there are no
+		// closed rows yet. The already-verified original issuance binds the
+		// user's accepted caption independently of the unclosed native output.
+		if newest && pinned.active && len(page.Entries) == 0 && !page.HasOlder &&
+			lead.receipt.Request.Kind == "new" && validCreationRequestText(lead.receipt.Request.InitialInput.Text, session.MaxMessageBytes) {
+			page.Entries = append(page.Entries, backend.TranscriptEntry{
+				ItemID: "event/" + strconv.FormatUint(custody.Input.Sequence, 10) + "/input_received",
+				Kind:   "userMessage", Text: lead.receipt.Request.InitialInput.Text,
+			})
 		}
 		if transport.boundJSON(ctx) != nil || ctx.Err() != nil {
 			return sessionlaunch.ErrHeld

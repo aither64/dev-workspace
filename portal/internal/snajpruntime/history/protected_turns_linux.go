@@ -42,8 +42,9 @@ func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protect
 			return nil, 0, nil, ErrSourceLost
 		}
 	}
+	allowEmpty := req.Before == 0 && req.Final == 0 && (req.Startup.Valid() || req.Live == 1)
 	if end, err := proofs.Token(); err != nil || end != json.Delim(']') ||
-		d.start == 0 && (!req.Startup.Valid() || req.Before != 0 || req.Final != 0) || len(d.rows) != 0 {
+		d.start == 0 && !allowEmpty || len(d.rows) != 0 {
 		return nil, 0, nil, ErrSourceLost
 	}
 	var more bool

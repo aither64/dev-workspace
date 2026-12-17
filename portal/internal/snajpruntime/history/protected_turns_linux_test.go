@@ -359,3 +359,44 @@ func TestProtectedTurnsIdlePeerStartup(t *testing.T) {
 		t.Fatalf("passive prefix became pageable: %v", err)
 	}
 }
+
+func TestProtectedTurnsLiveEmptyPageRequiresExactNegotiation(t *testing.T) {
+	bound := pagingTestBound(2)
+	ref := testView().Conversation
+	req := protectedPagingRequest{Watermark: helperWatermark(bound), Instance: protectedInstance,
+		Initial: protectedInitial{Sequence: 2, ID: protectedInitialID}, Directory: protectedFileID{"1", "2"},
+		Journal: protectedFileID{"1", "3"}, Through: bound.Sequence, Turns: 1, Live: 1}
+	accept := func(t *testing.T, want protectedPagingRequest, echo any, more bool) (protectedPagingResult, error) {
+		t.Helper()
+		wire, err := json.Marshal(map[string]any{
+			"type": "protected_turns_page", "session": ref.NativeID, "request": echo, "page_watermark": helperWatermark(bound),
+			"proofs": []any{}, "rows": []any{}, "next_before": 0, "more": more,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return new(protectedPagingState).accept(readProtectedObject(wire, 11), ref, want, bound)
+	}
+	got, err := accept(t, req, req, false)
+	if err != nil || len(got.page.Rows) != 0 || got.page.More || got.page.Watermark != bound {
+		t.Fatalf("first live page = %+v, %v", got, err)
+	}
+	strict := req
+	strict.Live = 0
+	if _, err := accept(t, strict, strict, false); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("ordinary closed read accepted an unproved empty page: %v", err)
+	}
+	if _, err := accept(t, req, strict, false); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("omitted live echo admitted: %v", err)
+	}
+	if _, err := accept(t, req, req, true); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("empty page offered an older cursor: %v", err)
+	}
+	for _, invalid := range []protectedPagingRequest{
+		{Turns: 1, Live: 2}, {Live: 1}, {Turns: 1, Live: 1, Final: 1},
+	} {
+		if _, err := json.Marshal(invalid); !errors.Is(err, ErrSourceLost) {
+			t.Fatalf("invalid negotiated request encoded: %+v, %v", invalid, err)
+		}
+	}
+}
