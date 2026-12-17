@@ -5,6 +5,14 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const {createRequest, createSessionClient, createReadScope, createCodexLimitsReader, createThreadStatusBadge, resourceCountPresentation, teamWorkPresentation, createLifecycleTargetState, lifecyclePresentation, lifecycleOperationMatches, lifecycleRecoveryAction} = require("./static/app.js");
 const source = fs.readFileSync(__dirname + "/static/app.js", "utf8");
+const appSection = (start, end) => {
+  const first = source.indexOf(start);
+  assert(first >= 0, `Missing browser source start: ${start}`);
+  const last = source.indexOf(end, first + start.length);
+  assert(last > first, `Missing browser source end: ${end}`);
+  return source.slice(first, last);
+};
+const conversationWorkSource = () => appSection("  const mountConversationWork =", "  const mountProtectedLeadActivity =");
 const tick = () => new Promise(setImmediate);
 const deferred = () => {let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};};
 
@@ -663,8 +671,8 @@ function activityPage({pi=false}={}) {
   threadActive:true,messageDispatchInFlight:false,piWorkflows:null,goalView:null,goalPolicyView:null,messageDispatcher:null,
   refreshPending(){},refreshQueue(){},scheduleHistoryRepair(){},updateMessageActions(){},reconcilePiPendingMessages(){}};
  const badgeStart=source.indexOf("  const threadStatusBadge ="),badgeEnd=source.indexOf(";",badgeStart)+1;
- const start=source.indexOf("  const codexWork ="),end=source.indexOf("  const loadMessageReceipts =",start);assert(start>0&&end>start);
- const api=vm.runInNewContext(source.slice(badgeStart,badgeEnd)+source.slice(start,end)+`\n({refresh:refreshActivity,update:updateCodexWork,
+ const activitySource = appSection("  const renderConversationWork =", "  const loadMessageReceipts =");
+ const api=vm.runInNewContext(source.slice(badgeStart,badgeEnd)+conversationWorkSource()+activitySource+`\n({refresh:refreshActivity,update:updateCodexWork,
   badge:threadStatusBadge,
   hide(){pageReads.pause();pauseTiming();},resume(){pageReads.resume();resumeTiming();},
   transcript(payload,completed=true){latestThreadPayload=payload;threadStatusBadge.transcript(payload.threadId,payload.status);transcriptDisplayBinding=activityDisplayBinding();if(completed)transcriptReadFailed=false;updateCodexWork(completed);},
@@ -971,23 +979,27 @@ test("retired activity failure cannot replace a resumed success and invalid Pi s
 
 test("mounted work line keeps idle and classified-wait duration coherent beside team status", () => {
  const {activityPresentation,activityStatusPresentation}=require("./static/app.js");
- const begin=source.indexOf("  const updateCodexWork ="),end=source.indexOf("  updateTeamWork =",begin);
+ const workSource = conversationWorkSource() + appSection("  const renderConversationWork =", "  const codexTab =") +
+  appSection("  const updateCodexWork =", "  updateTeamWork =");
  for(const [state, peers, origin] of [["idle",true,true],["waiting",true,true],["idle",false,true],["idle",false,false]]) {
   const attrs=()=>({textContent:"",title:"",setAttribute(k,v){this[k]=v;}});
   const classes=new Map(), label=attrs(), elapsed=attrs(),counts=attrs(),summary=attrs();
   const snapshot={threadId:"thread-1",currentState:state,latestTurnStatus:state==="idle"?"completed":"inProgress",observedAtMs:2000,stateSinceMs:origin?1000:0,openWaitingMs:1000,workingMs:3000,waitingMs:1000,idleMs:1000};
   const display={available:true,active:state!=="idle",snapshot,completion:null};let tabDisplay;
-  const context={codexWork:{classList:{toggle:(k,v)=>classes.set(k,v)},setAttribute(){}},codexWorkElapsed:elapsed,codexWorkLabel:label,codexWorkCounts:counts,durationSummary:summary,
+  const work = {classList:{toggle:(k,v)=>classes.set(k,v)},setAttribute(){}};
+  const elements = {"codex-work": work, "codex-work-elapsed": elapsed, "codex-work-label": label,
+   "codex-work-counts": counts, "codex-duration": summary};
+  const context={document:{getElementById:id=>elements[id]},
    timingClock:{view:()=>({elapsed:0})},activityFreshnessBudget:()=>15000,currentActivityDisplay:()=>display,
    otherTeamWork:()=>({present:peers,label:"peer working",text:"peer is working"}),activityBackendLabel:"Codex",activityStatusPresentation,activityPresentation,
    activitySnapshot:snapshot,interactive:true,updateCodexWaitingIndicator:value=>{tabDisplay=value;},
    activityDisplayBinding:()=>"fixture",activityReadBinding:"fixture",piBackend:false,pageReads:{paused:false},activityRead:null,transcriptActivityRead:null,
    activityReadFailed:false,transcriptReadFailed:false,activityPresentationState:require("./static/app.js").createActivityPresentation()};
-  vm.runInNewContext(source.slice(begin,end)+";updateCodexWork();",context);
+  vm.runInNewContext(workSource+"\nupdateCodexWork();",context);
   if(origin) assert(elapsed.textContent.endsWith(" "+state));assert.equal(elapsed.title,elapsed.textContent);assert.equal(elapsed["aria-label"],elapsed.textContent);
-  assert.equal(classes.get("waiting"),state==="waiting");assert.equal(tabDisplay,display);assert.equal(context.codexWork.hidden,!peers&&!origin);
+  assert.equal(classes.get("waiting"),state==="waiting");assert.equal(tabDisplay,display);assert.equal(work.hidden,!peers&&!origin);
   // This visibility condition is the unchanged pre-D6 rule for idle evidence.
-  const oldVisible=display.active || Boolean(origin) || peers;assert.equal(context.codexWork.hidden,!oldVisible);
+  const oldVisible=display.active || Boolean(origin) || peers;assert.equal(work.hidden,!oldVisible);
  }
 });
 
@@ -1090,9 +1102,8 @@ function teamIRCLane({generation = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", scope
     store(attempt) { if (blocked === "write") return false; records.set(key, {...attempt}); return true; },
     remove(id) { return records.get(key)?.id === id && records.delete(key); },
   })};
-  const start = source.indexOf("  const mountTeamIRC =");
-  const end = source.indexOf("  const mountProtectedWorkerActivity", start);
-  const mount = vm.runInNewContext(source.slice(start, end) + "\nmountTeamIRC", {createReadScope});
+  const ircSource = appSection("  const mountTeamIRC =", "  const mountProtectedTeam =");
+  const mount = vm.runInNewContext(ircSource + "\nmountTeamIRC", {createReadScope});
   const irc = mount({panel, page: {createElement: node}, assets,
     browser: {sessionStorage: {}, crypto: {randomUUID: () => uuid}},
     active: () => active, send(body, signal) {
