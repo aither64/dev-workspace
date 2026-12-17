@@ -71,9 +71,10 @@ func ReadWorkerLaunch(instanceDirectory string, host Observation, ref WorkerRequ
 		AllowPrimarySelection: record.Request.AllowPrimarySelection, Fork: record.Request.Fork,
 		GoalPolicyV1:      record.Request.GoalPolicyV1,
 		HostContextSHA256: record.Request.HostContextSHA256, IRCStartupPeer: record.Request.IRCStartupPeer,
-		NativeTeamFallback: record.Request.NativeTeamFallback,
-		NativeDirect:       record.Request.NativeDirect,
-		PrimaryDaybreak:    record.Request.PrimaryDaybreak,
+		NativeTeamFallback:    record.Request.NativeTeamFallback,
+		FixedPrimarySelection: record.Request.FixedPrimarySelection,
+		NativeDirect:          record.Request.NativeDirect,
+		PrimaryDaybreak:       record.Request.PrimaryDaybreak,
 	}
 	return WorkerLaunchProjection{Request: record.Request, Native: native, Owner: record.Owner,
 		Predecessor:       ManagedResumePredecessor{Host: host, Worker: ref, EnvironmentDigest: record.Binding.EnvironmentDigest},

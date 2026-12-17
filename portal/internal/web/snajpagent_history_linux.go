@@ -1189,8 +1189,8 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	operator := managedGoals && s.verifySnajpagentGoalOperator(ctx) == nil
 	var providerSettings, settingsModel, settingsEffort string
 	request := lead.receipt.Request
-	selectable := runtime.provider != nil && lead.custody.Spec.Worker.AllowPrimarySelection
-	fixed := !lead.custody.Spec.Worker.AllowPrimarySelection && request.Model != "" && request.Effort != ""
+	selectable := runtime.provider != nil && snajpagentCanSelectPrimary(lead.custody.Spec.Worker)
+	fixed := !snajpagentCanSelectPrimary(lead.custody.Spec.Worker) && request.Model != "" && request.Effort != ""
 	if (selectable || fixed) && s.checkSnajpagentProviderOperator(ctx, false) == nil {
 		if selectable {
 			ref := lead.audience.handle.Conversation
@@ -2289,8 +2289,9 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		selection := lead.selection
 		planReady := !publicProjection && !custody.Spec.Worker.NativeDirect && newest &&
 			planPage != nil && planPage.answer != nil && pinned.observe != nil
-		if sendEligible && !lead.custody.Spec.Worker.NativeDirect && lead.receipt.Request.Team == nil && services.selectionMenu != nil &&
-			s.bindSnajpagentSelectionLaunch(ctx, lead) != nil {
+		if sendEligible && (custody.Spec.Worker.FixedPrimarySelection ||
+			!custody.Spec.Worker.NativeDirect && lead.receipt.Request.Team == nil && services.selectionMenu != nil) &&
+			s.bindSnajpagentDeliverySelection(ctx, lead) != nil {
 			sendEligible = false
 		}
 		if sendEligible || planReady {
@@ -2303,12 +2304,12 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				planReady = false
 			}
 			selection = lead.selection
-			if sendEligible && selection.Selectable && services.selectionMenu != nil {
+			if sendEligible && (custody.Spec.Worker.FixedPrimarySelection || selection.Selectable && services.selectionMenu != nil) {
 				selection, err = observedSnajpagentSelection(lead, state)
 				if err != nil {
 					return sessionlaunch.ErrHeld
 				}
-				sendEligible = state.ProtectedDirectRevision != ""
+				sendEligible = custody.Spec.Worker.FixedPrimarySelection || state.ProtectedDirectRevision != ""
 			}
 		} else if pinned.recheck(ctx) != nil {
 			return sessionlaunch.ErrHeld

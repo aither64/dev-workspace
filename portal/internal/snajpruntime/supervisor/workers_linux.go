@@ -49,17 +49,18 @@ const (
 // configuration. It is an internal API; arguments from a control socket or
 // browser must first pass the portal's member and host admission checks.
 type WorkerScope struct {
-	Host               Observation
-	InstanceDirectory  string
-	Executable         string
-	AuthDirectory      string
-	Environment        []string
-	managedNew         bool
-	managedSessionV1   bool
-	nativeTeam         bool
-	nativeTeamFallback bool
-	nativeTeamGoals    bool
-	nativeDirect       bool
+	Host                  Observation
+	InstanceDirectory     string
+	Executable            string
+	AuthDirectory         string
+	Environment           []string
+	managedNew            bool
+	managedSessionV1      bool
+	nativeTeam            bool
+	nativeTeamFallback    bool
+	fixedPrimarySelection bool
+	nativeTeamGoals       bool
+	nativeDirect          bool
 }
 
 // ManagedResumePredecessor identifies the exact retained Ready record that a
@@ -124,6 +125,7 @@ type WorkerRequest struct {
 	MemberIncarnation     string                  `json:"member_incarnation,omitempty"`
 	ManagedNewV1          string                  `json:"managed_new_v1,omitempty"`
 	AllowPrimarySelection bool                    `json:"allow_primary_selection,omitempty"`
+	FixedPrimarySelection bool                    `json:"fixed_primary_selection,omitempty"`
 	GoalPolicyV1          bool                    `json:"goal_policy_v1,omitempty"`
 	Fork                  ownerlaunch.ForkSeed    `json:"fork,omitzero"`
 	ManagedResume         ManagedResumeProjection `json:"managed_resume,omitzero"`
@@ -323,6 +325,7 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		native.Cgroup = binding.ControlGroup
 		native.ResumeCut = request.ManagedResume.Cut
 		native.AllowPrimarySelection = request.AllowPrimarySelection
+		native.FixedPrimarySelection = request.FixedPrimarySelection
 		native.GoalPolicyV1 = request.GoalPolicyV1
 		native.Fork = request.Fork
 	}
@@ -374,6 +377,7 @@ func validateManagedResumePredecessor(request WorkerRequest, record workerAttemp
 		record.Request.HostToolSHA256 != request.HostToolSHA256 ||
 		record.Request.IRCControl != request.IRCControl ||
 		record.Request.AllowPrimarySelection != request.AllowPrimarySelection ||
+		record.Request.FixedPrimarySelection != request.FixedPrimarySelection ||
 		record.Request.GoalPolicyV1 != request.GoalPolicyV1 || record.Owner.SessionID != request.SessionID {
 		return ErrWorkerHeld
 	}
@@ -419,6 +423,7 @@ func finishWorkerWithSync(directory string, record *workerAttempt, state WorkerS
 
 func (s WorkerScope) permitsLaunchMode(request WorkerRequest) bool {
 	if request.NativeTeamFallback && !s.nativeTeamFallback ||
+		request.FixedPrimarySelection && !s.fixedPrimarySelection ||
 		request.NativeDirect && (!s.nativeDirect || request.HostContextSHA256 != "" && !s.nativeTeam) ||
 		request.GoalPolicyV1 && request.HostContextSHA256 != "" && !s.nativeTeamGoals {
 		return false
@@ -519,6 +524,11 @@ func (r WorkerRequest) validate(workspace string) error {
 		}
 	}
 	if r.AllowPrimarySelection && r.ManagedNewV1 == "" {
+		return ErrIdentity
+	}
+	if r.FixedPrimarySelection && (r.Member != "lead" || r.ManagedNewV1 == "" ||
+		r.HostContextSHA256 == "" || !r.IRCControl || r.IRCStartupPeer ||
+		r.AllowPrimarySelection || managedFork || !(r.NativeTeamFallback || r.NativeDirect)) {
 		return ErrIdentity
 	}
 	if r.GoalPolicyV1 && (r.Member != "lead" || r.ManagedNewV1 == "") {

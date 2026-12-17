@@ -117,6 +117,12 @@ func configureSnajpagentDirect(services *portalweb.SnajpagentNewServices, app st
 	if !services.ManagedSessionV1 {
 		return
 	}
+	services.CheckFixedPrimarySelection = func(ctx context.Context, writerApp string) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return supervisor.ReadFixedPrimarySelectionMarker(writerApp)
+	}
 	services.CheckNativeDirect = newSnajpagentNativeDirectCheck(app, services.CheckAuthority)
 	menus, err := loadSnajpagentCompanionMenus(authority)
 	if err != nil {

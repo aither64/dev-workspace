@@ -324,12 +324,16 @@ func selectionLaunch(live LiveLead, origin Origin) (*SelectionLaunch, error) {
 		Dotdir: filepath.Join(member, "dotdir"), ConfigPath: filepath.Join(member, "config-"+request.ID+".ini"),
 		AuthDirectory: native.AuthDirectory, Environment: slices.Clone(native.Environment), Name: request.Name,
 		ManagedNewV1: request.ManagedNewV1, ConfigDigest: request.ConfigDigest,
-		Cgroup: live.Supervisor.ControlGroup, AllowPrimarySelection: true, GoalPolicyV1: request.GoalPolicyV1,
+		Cgroup: live.Supervisor.ControlGroup, AllowPrimarySelection: request.AllowPrimarySelection,
+		FixedPrimarySelection: request.FixedPrimarySelection, GoalPolicyV1: request.GoalPolicyV1,
+		HostContextSHA256: request.HostContextSHA256, NativeTeamFallback: request.NativeTeamFallback,
+		NativeDirect: request.NativeDirect, PrimaryDaybreak: request.PrimaryDaybreak,
 		SessionID: request.SessionID, ResumeCut: request.ManagedResume.Cut,
 	}
 	if native.Environment != nil || !absolute(native.AuthDirectory) || !reflect.DeepEqual(native, expected) ||
 		launch.Catalog.Owner != origin.Owner || launch.Catalog.SettingsRevision != "" ||
 		!launch.Catalog.staticValid() || !validTuple(launch.Initial) ||
+		!request.AllowPrimarySelection && (!request.FixedPrimarySelection || len(launch.Catalog.Profiles) != 1) ||
 		!launch.Catalog.permitsTuple(launch.Initial) {
 		return nil, errEvidence
 	}
@@ -408,11 +412,12 @@ func (l SelectionLaunch) permitsRecord(saved record) bool {
 func validateManagedState(state sessionview.State, launch *SelectionLaunch, issue bool) error {
 	if launch != nil {
 		if launch.Request.GoalPolicyV1 {
-			if state.GoalPolicy.Present() && state.GoalPolicy.Selectable &&
+			if state.GoalPolicy.Present() && state.GoalPolicy.Selectable == launch.Request.AllowPrimarySelection &&
 				(!issue || state.GoalPolicy.Phase == sessionview.GoalPolicyActive) {
 				return nil
 			}
-		} else if state.ManagedNewSelectV1 && !state.ManagedNewOffV1 {
+		} else if state.ManagedNewSelectV1 == launch.Request.AllowPrimarySelection &&
+			state.ManagedNewOffV1 == launch.Request.FixedPrimarySelection {
 			return nil
 		}
 	} else if !state.ManagedNewSelectV1 && !state.ManagedNewOffV1 && !state.GoalPolicy.Present() {

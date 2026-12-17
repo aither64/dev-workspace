@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
 func testSnajpagentSelectionMenu() providerconfig.LaunchMenu {
@@ -76,6 +77,49 @@ func TestSnajpagentSelectableLaunchMapsCurrentPrimaryForSend(t *testing.T) {
 		Provider: string(providerconfig.Subscription), Model: "other", Effort: "high",
 	}); err == nil {
 		t.Fatal("accepted a native tuple outside the frozen launch menu")
+	}
+}
+
+func TestSnajpagentFixedPrimarySelectionKeepsOriginalRoute(t *testing.T) {
+	menu := testSnajpagentSelectionMenu()
+	menu.Profiles[0].Models = append(menu.Profiles[0].Models, providerconfig.LaunchModel{
+		ID: "subscription-model", Efforts: []string{"high"},
+	})
+	for _, profile := range []providerconfig.ProfileID{providerconfig.Gateway, providerconfig.Subscription} {
+		t.Run(string(profile), func(t *testing.T) {
+			original := menu.Clone()
+			original.Initial.Profile = profile
+			projected := snajpagentFixedProfileMenu(original)
+			if len(projected.Profiles) != 1 || projected.Profiles[0].Native != profile ||
+				len(original.Profiles[1].Models[0].Efforts) != 2 {
+				t.Fatal("fixed settings changed the original menu or offered another profile")
+			}
+			model := projected.Profiles[0].Models[0].ID
+			worker := supervisor.WorkerRequest{FixedPrimarySelection: true,
+				NativeDirect: profile == providerconfig.Subscription, NativeTeamFallback: profile == providerconfig.Gateway}
+			state := sessionview.State{ManagedNewOffV1: true, SettingsRevision: strings.Repeat("c", 64),
+				Provider: string(profile), Model: model, Effort: "high"}
+			lead := &snajpagentHistoryLead{
+				selectionLaunch: &primaryselection.SelectionLaunch{Catalog: selectionCatalog(projected, ownerlaunch.Owner{}, nil)},
+				selection:       snajpagentFrontierSelection{ConfigDigest: strings.Repeat("b", 64), NativeDirect: worker.NativeDirect},
+			}
+			lead.custody.Spec.Worker = worker
+			current, err := currentSnajpagentSelection(lead, state)
+			if err != nil || current.Selectable || current.Provider != string(profile) ||
+				current.Model != model || current.Effort != "high" || !validSnajpagentFrontierSelection(current) ||
+				!archiveProviderAt(state, worker, &projected, providerconfig.Model{}) {
+				t.Fatalf("fixed selection not admitted on the original route: %+v, %v", current, err)
+			}
+			if worker.NativeDirect {
+				state.Effort = "low"
+			} else {
+				state.Provider = string(providerconfig.Subscription)
+			}
+			if _, err := currentSnajpagentSelection(lead, state); err == nil ||
+				archiveProviderAt(state, worker, &projected, providerconfig.Model{}) {
+				t.Fatal("admitted a tuple outside the retained primary and private route intersection")
+			}
+		})
 	}
 }
 

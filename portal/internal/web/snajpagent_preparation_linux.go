@@ -830,6 +830,13 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		}
 		identity.IRCControlVersion = 2
 		identity.NativeTeamFallback = !direct && menu != nil
+		if identity.authBound() && menu != nil && installed.CheckFixedPrimarySelection != nil {
+			qualified, err := installed.CheckFixedPrimarySelection(ctx, record.Managed.Package)
+			if err != nil {
+				return config, sessionlaunch.ErrHeld
+			}
+			identity.FixedPrimarySelection = qualified
+		}
 	}
 	ini, err := prepareSnajpagentLeadConfig(config, identity, menu)
 	if err != nil {

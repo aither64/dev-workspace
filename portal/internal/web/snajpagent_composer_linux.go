@@ -469,8 +469,9 @@ func (s *Server) snajpagentComposerSelection(ctx context.Context, lead *snajpage
 	state sessionview.State,
 ) (snajpagentFrontierSelection, error) {
 	selection := lead.selection
-	if !lead.custody.Spec.Worker.NativeDirect && lead.receipt.Request.Team == nil && s.snajpagentHistory.services.protected.selectionMenu != nil {
-		if err := s.bindSnajpagentSelectionLaunch(ctx, lead); err != nil {
+	if lead.custody.Spec.Worker.FixedPrimarySelection ||
+		!lead.custody.Spec.Worker.NativeDirect && lead.receipt.Request.Team == nil && s.snajpagentHistory.services.protected.selectionMenu != nil {
+		if err := s.bindSnajpagentDeliverySelection(ctx, lead); err != nil {
 			return selection, err
 		}
 		current, err := currentSnajpagentSelection(lead, state)

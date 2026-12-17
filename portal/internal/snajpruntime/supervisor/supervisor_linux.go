@@ -109,13 +109,17 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 		if err != nil {
 			return err
 		}
+		fixedPrimarySelection, err := ReadFixedPrimarySelectionMarker(descriptor.AppStorePath)
+		if err != nil {
+			return err
+		}
 		var nativeTeam bool
-		if nativeTeamFallback || nativeTeamGoals || nativeDirect {
+		if nativeTeamFallback || nativeTeamGoals || nativeDirect || fixedPrimarySelection {
 			nativeTeam, err = ReadNativeTeamMarker(descriptor.AppStorePath)
 			if err != nil {
 				return err
 			}
-			if !managedSessionV1 || !nativeTeam && (nativeTeamFallback || nativeTeamGoals) {
+			if !managedSessionV1 || !nativeTeam && (nativeTeamFallback || nativeTeamGoals || fixedPrimarySelection) {
 				return ErrIdentity
 			}
 		}
@@ -124,6 +128,7 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 			Executable:    filepath.Join(descriptor.AppStorePath, "bin", "snajpagent"),
 			AuthDirectory: launch.AuthDirectory, Environment: workerEnvironment(), managedNew: managedNew, managedSessionV1: managedSessionV1,
 			nativeTeam: nativeTeam, nativeTeamFallback: nativeTeamFallback, nativeTeamGoals: nativeTeamGoals, nativeDirect: nativeDirect,
+			fixedPrimarySelection: fixedPrimarySelection,
 		}, launch: LaunchWorker}
 		if launch.Team != nil && managedSessionV1 {
 			worker.bindTeam(ctx, *launch.Team)
@@ -166,6 +171,11 @@ func ReadNativeTeamGoalsMarker(app string) (bool, error) {
 // subscription. Team writers also require the native Team proof.
 func ReadNativeDirectMarker(app string) (bool, error) {
 	return readManagedMarker(app, "snajpagent-native-direct.json", "{\"schema\":1,\"native_direct_contract\":1}\n", true)
+}
+
+// ReadFixedPrimarySelectionMarker checks qualification for the Full lead writer.
+func ReadFixedPrimarySelectionMarker(app string) (bool, error) {
+	return readManagedMarker(app, "snajpagent-native-team-primary-selection.json", "{\"schema\":1,\"native_team_primary_selection_contract\":1}\n", true)
 }
 
 func readManagedMarker(app, name, wire string, exact bool) (bool, error) {

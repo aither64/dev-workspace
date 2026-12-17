@@ -265,6 +265,7 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 	spec.Worker.AllowPrimarySelection = !ids.NativeDirect && request.Team == nil && request.Fork == nil && runtime.SelectionMenu != nil
 	spec.Worker.NativeTeamFallback = ids.NativeTeamFallback
 	spec.Worker.NativeDirect = ids.NativeDirect
+	spec.Worker.FixedPrimarySelection = ids.FixedPrimarySelection
 	spec.Worker.PrimaryDaybreak = ids.PrimaryDaybreak
 	spec.Worker.IRCControl = ids.IRCControlVersion != 0
 	if request.Team != nil {

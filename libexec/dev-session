@@ -5990,12 +5990,14 @@ module DevSession
              managed['workspaceName'].is_a?(String) && managed['workspaceName'].match?(/\A[a-z0-9][a-z0-9-]{0,62}\z/) &&
              %w[package hostStateRoot].all? { |key| managed[key].is_a?(String) && managed[key].start_with?('/') && File.expand_path(managed[key]) == managed[key] && managed[key] != '/' && !managed[key].match?(/[\r\n]/) } &&
              identity.is_a?(Hash) &&
-             (identity.keys - %w[goalPolicyV1 ircControlVersion nativeTeamFallback nativeDirect primaryDaybreak originalEffortFallback daybreakPreset]).sort == %w[backendContract configDigest hostInstanceId hostRequestId leadIncarnation sessionIncarnation workerRequestId] &&
+             (identity.keys - %w[goalPolicyV1 ircControlVersion nativeTeamFallback nativeDirect primaryDaybreak originalEffortFallback daybreakPreset fixedPrimarySelection]).sort == %w[backendContract configDigest hostInstanceId hostRequestId leadIncarnation sessionIncarnation workerRequestId] &&
              (!identity.key?('goalPolicyV1') || identity['goalPolicyV1'] == true) &&
              (!identity.key?('nativeDirect') || identity['nativeDirect'] == true && managed['profile'] == 'codex' &&
                input.is_a?(Hash) && input['provider'] == 'openai' && identity['ircControlVersion'].eql?(team ? 2 : 1) &&
                !identity.key?('nativeTeamFallback')) &&
              (!identity.key?('primaryDaybreak') || identity['primaryDaybreak'] == true && identity['nativeDirect'] == true) &&
+             (!identity.key?('fixedPrimarySelection') || identity['fixedPrimarySelection'] == true && team &&
+               identity['ircControlVersion'].eql?(2) && (identity['nativeDirect'] == true || identity['nativeTeamFallback'] == true)) &&
              (!identity.key?('originalEffortFallback') || identity['originalEffortFallback'] == true &&
                managed['profile'] == 'codex-lb' && !identity.key?('nativeDirect') && (!team || identity['nativeTeamFallback'] == true)) &&
              (!identity.key?('daybreakPreset') || identity['daybreakPreset'] == 'gpt-6-sol' && identity['primaryDaybreak'] == true) &&

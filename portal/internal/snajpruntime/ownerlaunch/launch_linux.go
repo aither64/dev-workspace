@@ -63,6 +63,8 @@ type Request struct {
 	// AllowPrimarySelection opts the committed fresh managed owner into exact
 	// idle selection.
 	AllowPrimarySelection bool
+	// FixedPrimarySelection limits typed selection to the Full lead primary profile.
+	FixedPrimarySelection bool
 	// GoalPolicyV1 identifies a qualified managed lead, independently of consent.
 	GoalPolicyV1 bool
 	// Fork is the exact inherited pair supplied to a fresh managed child on
@@ -410,6 +412,10 @@ func ownerStarting(err error) bool {
 func (r Request) managed() bool { return r.ManagedNewV1 != "" || r.IRCStartupPeer }
 
 func (r Request) validate() error {
+	if r.FixedPrimarySelection && (!r.managed() || r.HostContextSHA256 == "" || r.IRCStartupPeer ||
+		r.AllowPrimarySelection || !r.Fork.IsZero() || !(r.NativeTeamFallback || r.NativeDirect)) {
+		return errors.New("private Team channels require an exact managed owner")
+	}
 	if (r.PrimaryDaybreak && !r.NativeDirect) ||
 		(r.NativeDirect && (!r.managed() || r.NativeTeamFallback || r.AllowPrimarySelection || r.HostToolSHA256 != "" || !r.Fork.IsZero())) {
 		return errors.New("direct subscription requires an exact fixed managed owner")
@@ -491,6 +497,8 @@ func (r Request) command() *exec.Cmd {
 		}
 		if r.AllowPrimarySelection {
 			args = append(args, "--allow-primary-selection")
+		} else if r.FixedPrimarySelection {
+			args = append(args, "--allow-fixed-primary-selection")
 		}
 		if r.GoalPolicyV1 {
 			args = append(args, "--goal-policy-v1")

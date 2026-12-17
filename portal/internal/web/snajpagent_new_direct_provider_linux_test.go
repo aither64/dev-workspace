@@ -67,18 +67,27 @@ func TestManagedNewDirectProviderCommitsRoleAndConsent(t *testing.T) {
 		daybreak  bool
 		authority bool
 		marker    bool
+		fixed     bool
 		badRole   bool
 	}{
 		{name: "Solo ordinary", authority: true, marker: true},
 		{name: "Solo with Daybreak", daybreak: true, authority: true, marker: true},
 		{name: "Full ordinary", team: team, authority: true, marker: true},
 		{name: "Full with Daybreak", team: team, daybreak: true, authority: true, marker: true},
+		{name: "qualified Full", team: team, daybreak: true, authority: true, marker: true, fixed: true},
+		{name: "qualified package keeps Solo fixed", authority: true, marker: true, fixed: true},
 		{name: "withdrawn companion", marker: true},
 		{name: "missing marker", authority: true},
 		{name: "missing private gateway role", team: team, daybreak: true, authority: true, marker: true, badRole: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			installed.CheckNativeDirect, installed.CheckDirectProviderMenu = nil, nil
+			installed.CheckFixedPrimarySelection = func(ctx context.Context, app string) (bool, error) {
+				if app != runtime.AppStorePath {
+					t.Fatal("looked up the qualification for another writer")
+				}
+				return tc.fixed, ctx.Err()
+			}
 			if tc.marker {
 				installed.CheckNativeDirect = allow
 			}
@@ -116,6 +125,7 @@ func TestManagedNewDirectProviderCommitsRoleAndConsent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			runtime.installedWeb = true
 			receipt := record.managedReceipt()
 			ini, err := s.installedSnajpagentProviderConfig(receipt)
 			if err != nil || !bytes.Contains(ini, []byte("\nprovider = codex\nmodel = "+selected.Model.Value+"\n")) ||
@@ -125,10 +135,25 @@ func TestManagedNewDirectProviderCommitsRoleAndConsent(t *testing.T) {
 				bytes.Index(ini, []byte("[provider codex-lb]")) >= bytes.Index(ini, []byte("[provider codex]")) {
 				t.Fatalf("direct render did not bind the exact selection: %v", err)
 			}
-			worker := newSnajpagentLaunchSpec(receipt, runtime).Worker
+			spec := newSnajpagentLaunchSpec(receipt, runtime)
+			worker := spec.Worker
 			if !worker.NativeDirect || worker.NativeTeamFallback || worker.AllowPrimarySelection || worker.PrimaryDaybreak != tc.daybreak ||
+				worker.FixedPrimarySelection != (tc.team != nil && tc.fixed) ||
 				worker.ConfigDigest != planDigest(string(ini)) || !s.installedSnajpagentNeedsEnrollment(receipt) {
 				t.Fatal("unexpected direct launch projection")
+			}
+			lead := sessionlaunch.LeadCustody{Spec: spec}
+			if worker.FixedPrimarySelection {
+				projected, frozen, err := s.snajpagentFixedPrimaryMenu(t.Context(), lead, receipt)
+				if err != nil || len(projected.Profiles) != 1 || projected.Profiles[0].Native != providerconfig.Subscription ||
+					!bytes.Equal(frozen, ini) {
+					t.Fatalf("fixed selection did not bind the accepted direct configuration: %v", err)
+				}
+				unmarked := receipt
+				unmarked.Snajpagent.FixedPrimarySelection = false
+				if _, _, err := s.snajpagentFixedPrimaryMenu(t.Context(), lead, unmarked); err == nil {
+					t.Fatal("an installed marker retroactively qualified a retained receipt")
+				}
 			}
 			data, err := receipt.encode()
 			if err != nil {

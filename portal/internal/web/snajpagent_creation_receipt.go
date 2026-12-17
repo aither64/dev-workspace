@@ -150,6 +150,7 @@ type snajpagentCreationIdentity struct {
 	NativeTeamFallback     bool   `json:"nativeTeamFallback,omitempty"`
 	NativeDirect           bool   `json:"nativeDirect,omitempty"`
 	PrimaryDaybreak        bool   `json:"primaryDaybreak,omitempty"`
+	FixedPrimarySelection  bool   `json:"fixedPrimarySelection,omitempty"`
 	OriginalEffortFallback bool   `json:"originalEffortFallback,omitempty"`
 	DaybreakPreset         string `json:"daybreakPreset,omitempty"`
 }
@@ -253,6 +254,7 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 	if (request.Team != nil) != (r.Schema == snajpagentTeamNewReceiptSchema) ||
 		(identity.IRCControlVersion == 2) != (request.Team != nil) ||
 		identity.NativeTeamFallback && request.Team == nil ||
+		identity.FixedPrimarySelection && (request.Team == nil || !identity.authBound()) ||
 		request.Team != nil && (request.Profile == providerconfig.Subscription) != identity.NativeDirect {
 		return errors.New("invalid managed New team variant")
 	}
@@ -326,14 +328,14 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	}
 	identity, err := snajpagentReceiptFields(raw["snajpagent"], []string{
 		"backendContract", "sessionIncarnation", "leadIncarnation", "hostInstanceId", "hostRequestId", "workerRequestId", "configDigest",
-	}, "goalPolicyV1", "ircControlVersion", "nativeTeamFallback", "nativeDirect", "primaryDaybreak", "originalEffortFallback", "daybreakPreset")
+	}, "goalPolicyV1", "ircControlVersion", "nativeTeamFallback", "nativeDirect", "primaryDaybreak", "originalEffortFallback", "daybreakPreset", "fixedPrimarySelection")
 	if err != nil {
 		return receipt, err
 	}
 	if v, present := identity["goalPolicyV1"]; present && string(v) != "true" {
 		return receipt, errors.New("invalid snajpagent goal policy launch marker")
 	}
-	for _, key := range []string{"nativeTeamFallback", "nativeDirect", "primaryDaybreak", "originalEffortFallback"} {
+	for _, key := range []string{"nativeTeamFallback", "nativeDirect", "primaryDaybreak", "originalEffortFallback", "fixedPrimarySelection"} {
 		if v, present := identity[key]; present && string(v) != "true" {
 			return receipt, errors.New("invalid native provider launch flag")
 		}

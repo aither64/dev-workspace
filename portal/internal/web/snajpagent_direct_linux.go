@@ -399,8 +399,9 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 	if err := op.recheck(ctx); err != nil {
 		return target, err
 	}
-	selectionReady := op.lead.custody.Spec.Worker.NativeDirect || op.lead.receipt.Request.Team != nil || runtime.services.protected.selectionMenu == nil ||
-		s.bindSnajpagentSelectionLaunch(ctx, op.lead) == nil
+	worker := op.lead.custody.Spec.Worker
+	isFixed := worker.NativeDirect || op.lead.receipt.Request.Team != nil || runtime.services.protected.selectionMenu == nil
+	selectionReady := isFixed && !worker.FixedPrimarySelection || s.bindSnajpagentDeliverySelection(ctx, op.lead) == nil
 	lead := op.lead.custody
 	op.identity = backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: lead.Spec.Worker.WorkingDirectory, Generation: grant.audience.handle.Generation}
@@ -590,7 +591,8 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 					snapshot: snapshot, bound: history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256},
 				}
 				selection := op.lead.selection
-				if selection.Selectable && op.runtime.services.protected.selectionMenu != nil {
+				if lead.Spec.Worker.FixedPrimarySelection ||
+					selection.Selectable && op.runtime.services.protected.selectionMenu != nil {
 					var err error
 					selection, err = currentSnajpagentSelection(op.lead, state)
 					if err != nil {

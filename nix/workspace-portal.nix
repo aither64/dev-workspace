@@ -112,6 +112,10 @@ let
     else nativeProofs.${managedSessionPackage.sourceRevision} or { };
   nativeTeamFallbackQualified = nativeTeamPackage != null
     && (nativeProof.teamFallback or false);
+  # Qualify the exact packaged writer with the fixed-primary fixture on the
+  # host before recording its digest and proof, as for the other xattr cases.
+  nativeTeamPrimarySelectionQualified = nativeTeamPackage != null
+    && (nativeProof.fixedPrimarySelection or false);
   attachPackage =
     if standaloneAttach != null then standaloneAttach.package else managedSessionPackage;
   attachLocales = if standaloneAttach != null then standaloneAttach.glibcLocales else nativeLocales;
@@ -1008,6 +1012,16 @@ buildGoModule ({
         direct_marker="$out/share/dev-workspace/snajpagent-native-direct.json"
         printf '%s\n' '{"schema":1,"native_direct_contract":1}' >"$direct_marker"
         chmod 0444 "$direct_marker"
+      )
+    ''}${lib.optionalString nativeTeamPrimarySelectionQualified ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-native-team.json"
+        printf '%s  %s\n' '${nativeProof.sha256}' "$out/bin/snajpagent" | \
+          ${coreutils}/bin/sha256sum --check
+        selection_marker="$out/share/dev-workspace/snajpagent-native-team-primary-selection.json"
+        printf '%s\n' '{"schema":1,"native_team_primary_selection_contract":1}' >"$selection_marker"
+        chmod 0444 "$selection_marker"
       )
     ''}
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"

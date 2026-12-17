@@ -360,6 +360,14 @@ func CheckSnajpagentManagedDeliveryAbsent(ctx context.Context, scope SnajpagentI
 var retainedCreationCompanion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*\.[0-9a-f]{64}\.complete\.json(\.request)?$`)
 var retainedCreationPreset = regexp.MustCompile(`^\.direct-team-[0-9]+\.json$`)
 
+func (inv *retainedInventory) fixedPrimaryCompatible(identity snajpagentCreationIdentity) bool {
+	if !identity.FixedPrimarySelection || inv.RecoveryApp == "" {
+		return true
+	}
+	qualified, err := supervisor.ReadFixedPrimarySelectionMarker(inv.RecoveryApp)
+	return err == nil && qualified
+}
+
 func (inv *retainedInventory) inspectCreations() error {
 	path := filepath.Join(inv.namespace("portal"), "creations")
 	names, err := inv.list(inv.UserStateRoot, path)
@@ -409,6 +417,9 @@ func (inv *retainedInventory) inspectCreations() error {
 				receipt, data, err := readSnajpagentCreationReceiptAt(receiptDir, inv.WorkspaceName, inv.Workspace, slug)
 				if err != nil {
 					return err
+				}
+				if !inv.fixedPrimaryCompatible(receipt.Snajpagent) {
+					return retainedInventoryUnsafe
 				}
 				fact.record, fact.raw = &receipt, data
 			} else {
@@ -487,7 +498,8 @@ func (inv *retainedInventory) inspectPreparations() error {
 			continue
 		}
 		fact := inv.fact(record.Slug)
-		if fact.prepared != nil || record.Managed.WorkspaceName != inv.WorkspaceName {
+		if fact.prepared != nil || record.Managed.WorkspaceName != inv.WorkspaceName ||
+			!inv.fixedPrimaryCompatible(record.Managed.Identity) {
 			return retainedInventoryUnsafe
 		}
 		projection := record.managedReceipt()

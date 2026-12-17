@@ -144,7 +144,7 @@ func (s *Server) freezeSnajpagentProvider(ctx context.Context, method, operation
 		return nil, err
 	}
 	defer lead.release()
-	if lead.audience != grant.audience || !lead.custody.Spec.Worker.AllowPrimarySelection ||
+	if lead.audience != grant.audience || !snajpagentCanSelectPrimary(lead.custody.Spec.Worker) ||
 		(operation != "worker-provider/operation" && (s.config.SnajpagentNew.checkSelectionMenu(ctx, lead.receipt.Snajpagent) != nil ||
 			s.bindSnajpagentSelectionLaunch(ctx, lead) != nil)) {
 		return nil, sessionlaunch.ErrHeld
@@ -339,8 +339,16 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 			return catalog, nil
 		},
 	}
+	menu := a.runtime.services.protected.selectionMenu
+	if lead.custody.Spec.Worker.FixedPrimarySelection {
+		menu = a.server.config.SnajpagentNew.providerMenu(a.providerIdentity)
+	}
+	if menu == nil && (access == primaryselection.ReadSelection || access == primaryselection.Change) {
+		release()
+		return primaryselection.Admission{}, sessionlaunch.ErrHeld
+	}
 	if access == primaryselection.ReadSelection {
-		menu := a.runtime.services.protected.selectionMenu.Clone()
+		menu := menu.Clone()
 		result.Observations = func(ctx context.Context, owner ownerlaunch.Owner, state sessionview.State) (*backend.WorkerProviderObservations, error) {
 			if owner != lead.custody.Owner {
 				return nil, sessionlaunch.ErrHeld
@@ -349,12 +357,12 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 		}
 	}
 	if access == primaryselection.Change {
-		menu := a.runtime.services.protected.selectionMenu
 		result.BeforeSelection = func(ctx context.Context, state sessionview.State, target sessionview.PrimarySettings) error {
 			if check(ctx) != nil {
 				return sessionlaunch.ErrHeld
 			}
-			if target.Provider == string(providerconfig.Gateway) && !snajpagentGatewayKeyReadable(menu.Profiles[0].KeyFile) {
+			if (target.Provider == string(providerconfig.Gateway) || lead.custody.Spec.Worker.FixedPrimarySelection) &&
+				!snajpagentGatewayKeyReadable(menu.Profiles[0].KeyFile) {
 				return &backend.WorkerProviderError{Code: "invalid_target"}
 			}
 			if target.Provider != string(providerconfig.Subscription) && menu.Fallback == nil {

@@ -445,17 +445,19 @@ func testNativeTeamLead(t *testing.T, fallback, goals bool) {
 }
 
 func TestNativeDirectRequiresQualificationAndExactPredecessor(t *testing.T) {
-	t.Run("Solo without Daybreak", func(t *testing.T) { testNativeDirect(t, false) })
-	t.Run("Full with goals and Daybreak", func(t *testing.T) { testNativeDirect(t, true) })
+	t.Run("Solo without Daybreak", func(t *testing.T) { testNativeDirect(t, false, false) })
+	t.Run("Full with goals and Daybreak", func(t *testing.T) { testNativeDirect(t, true, false) })
+	t.Run("Full with fixed primary selection", func(t *testing.T) { testNativeDirect(t, true, true) })
 }
 
-func testNativeDirect(t *testing.T, full bool) {
+func testNativeDirect(t *testing.T, full, fixedPrimary bool) {
 	t.Helper()
 	scope, request, directory := workerFixture(t)
 	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
 	scope.managedNew, scope.managedSessionV1 = true, true
 	request.ManagedNewV1 = strings.Repeat("c", 64)
 	request.NativeDirect, request.PrimaryDaybreak = true, full
+	request.FixedPrimarySelection = fixedPrimary
 	if full {
 		request.IRCControl = true
 		request.GoalPolicyV1 = true
@@ -479,7 +481,7 @@ func testNativeDirect(t *testing.T, full bool) {
 	start := func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
 		starts++
 		if !native.NativeDirect || native.PrimaryDaybreak != full || native.GoalPolicyV1 != full || native.NativeTeamFallback ||
-			native.AllowPrimarySelection || native.ConfigDigest != request.ConfigDigest {
+			native.AllowPrimarySelection || native.FixedPrimarySelection != fixedPrimary || native.ConfigDigest != request.ConfigDigest {
 			t.Fatal("direct launch changed the frozen mode")
 		}
 		if native.SessionID == "" {
@@ -503,12 +505,17 @@ func testNativeDirect(t *testing.T, full bool) {
 		withoutGoals.nativeTeamGoals = false
 		requireRefused(withoutGoals, request, ErrIdentity, 0)
 	}
+	if fixedPrimary {
+		requireRefused(scope, request, ErrIdentity, 0)
+		scope.fixedPrimarySelection = true
+	}
 	if receipt, err := launchWorker(t.Context(), scope, request, start, prohibitVerify(t)); err != nil || receipt.State != WorkerReady {
 		t.Fatalf("direct launch = %+v, %v", receipt, err)
 	}
 	requireRefused(scope, request, ErrWorkerHeld, 1)
 	old, err := ReadWorkerLaunch(scope.InstanceDirectory, scope.Host, ref, owner, scope.Executable, scope.AuthDirectory)
-	if err != nil || old.Request != request || !old.Native.NativeDirect || old.Native.PrimaryDaybreak != full {
+	if err != nil || old.Request != request || !old.Native.NativeDirect || old.Native.PrimaryDaybreak != full ||
+		old.Native.FixedPrimarySelection != fixedPrimary {
 		t.Fatalf("direct projection changed launch mode: %v", err)
 	}
 	next := scope
@@ -520,9 +527,17 @@ func testNativeDirect(t *testing.T, full bool) {
 		Cut: "1:2:1:3:1:4:42:8192:" + strings.Repeat("a", 64) + ":1:" + strings.Repeat("d", 32)}
 	requireRefused(next, resume, ErrIdentity, 1)
 	keyOnly := resume
-	keyOnly.NativeDirect, keyOnly.PrimaryDaybreak = false, false
+	keyOnly.NativeDirect, keyOnly.PrimaryDaybreak, keyOnly.FixedPrimarySelection = false, false, false
 	requireRefused(next, keyOnly, ErrWorkerHeld, 1)
 	resume.ManagedResume.Cut += ":" + strings.Repeat("e", 32) + ".7.8.9.10"
+	if fixedPrimary {
+		withoutProof := next
+		withoutProof.fixedPrimarySelection = false
+		requireRefused(withoutProof, resume, ErrIdentity, 1)
+		changed := resume
+		changed.FixedPrimarySelection = false
+		requireRefused(next, changed, ErrWorkerHeld, 1)
+	}
 	changed := resume
 	changed.PrimaryDaybreak = !request.PrimaryDaybreak
 	requireRefused(next, changed, ErrWorkerHeld, 1)

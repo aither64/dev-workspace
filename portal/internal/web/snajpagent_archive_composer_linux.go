@@ -76,6 +76,7 @@ type archiveComposerScope struct {
 	provider                      string
 	menu                          *providerconfig.LaunchMenu
 	nativeDirect, primaryDaybreak bool
+	fixedPrimarySelection         bool
 	directModel                   providerconfig.Model
 	stop                          stop.Settled
 	stopID                        string
@@ -232,9 +233,12 @@ func (s archiveComposerScope) matchesSettings(raw json.RawMessage) bool {
 	}
 	var settings snajpagentSavedSelection
 	if json.Unmarshal(raw, &settings) != nil || !settings.valid() ||
-		settings.ConfigDigest != s.configDigest || settings.Selectable != (s.menu != nil) ||
+		settings.ConfigDigest != s.configDigest || settings.Selectable != (s.menu != nil && !s.fixedPrimarySelection) ||
 		settings.NativeDirect != s.nativeDirect || settings.PrimaryDaybreak != s.primaryDaybreak {
 		return false
+	}
+	if s.fixedPrimarySelection {
+		return settings.HostProvider == snajpagentArchiveMenuHost(s.menu, settings.Provider, settings.Model, settings.Effort)
 	}
 	if s.nativeDirect {
 		return settings.Model == s.directModel.ID && settings.Effort == s.directModel.Effort

@@ -727,6 +727,12 @@ original subscription credential revision and the currently authorized
 provider settings. For a Full team, every stopped worker must have a
 recovery point tied to that same credential revision.
 
+For Full leads with editable model and reasoning settings, the stopped
+journal records the last saved selection. Revive checks the selection history
+against the original provider profile and the stopped journal. If a retained
+session or reservation uses this feature, the candidate package must support
+Full lead selection.
+
 The host checks each registered workspace before package selection and checks
 the selected workspace before unregistering it. Verified absence permits the
 ordinary host checks. Forward recovery with retained sessions requires paired

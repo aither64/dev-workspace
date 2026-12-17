@@ -174,6 +174,9 @@ func (s Spec) validate(workspace string) error {
 		!utf8.ValidString(w.Name) || strings.ContainsFunc(w.Name, unicode.IsControl) ||
 		w.SessionID != "" || w.PreviousRequestID != "" ||
 		(w.AllowPrimarySelection && w.ManagedNewV1 == "") ||
+		(w.FixedPrimarySelection && (w.ManagedNewV1 == "" || w.AllowPrimarySelection ||
+			w.HostContextSHA256 == "" || !w.IRCControl || w.IRCStartupPeer || !w.Fork.IsZero() ||
+			!(w.NativeTeamFallback || w.NativeDirect))) ||
 		(w.PrimaryDaybreak && !w.NativeDirect) ||
 		(w.NativeDirect && (w.ManagedNewV1 == "" || w.NativeTeamFallback || w.AllowPrimarySelection || w.HostToolSHA256 != "" || !w.Fork.IsZero())) ||
 		(w.GoalPolicyV1 && (w.Member != "lead" || w.ManagedNewV1 == "")) ||

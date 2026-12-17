@@ -77,26 +77,91 @@ func snajpagentSelectableOrigin(selected *providerconfig.LaunchMenu, receipt sna
 	return menu, menu.Validate()
 }
 
+func snajpagentCanSelectPrimary(worker supervisor.WorkerRequest) bool {
+	return worker.AllowPrimarySelection || worker.FixedPrimarySelection
+}
+
+func snajpagentFixedProfileMenu(menu providerconfig.LaunchMenu) providerconfig.LaunchMenu {
+	menu = menu.Clone()
+	if menu.Initial.Profile == providerconfig.Gateway {
+		menu.Profiles = menu.Profiles[:1]
+		return menu
+	}
+	gateway, primary := menu.Profiles[0], menu.Profiles[1]
+	for i := range primary.Models {
+		model := &primary.Models[i]
+		model.Efforts = slices.DeleteFunc(model.Efforts, func(effort string) bool {
+			return !snajpagentProfileAllowsModel(gateway, model.ID, effort)
+		})
+	}
+	primary.Models = slices.DeleteFunc(primary.Models, func(model providerconfig.LaunchModel) bool {
+		return len(model.Efforts) == 0
+	})
+	menu.Profiles = []providerconfig.LaunchProfile{primary}
+	return menu
+}
+
+// The accepted digest binds the complete native profile, including the fallback
+// settings. The projected menu is only for the lead's current primary pair.
+func (s *Server) snajpagentFixedPrimaryMenu(ctx context.Context, lead sessionlaunch.LeadCustody,
+	receipt snajpagentCreationReceipt,
+) (providerconfig.LaunchMenu, []byte, error) {
+	var zero providerconfig.LaunchMenu
+	worker, installed := lead.Spec.Worker, s.config.SnajpagentNew
+	if installed == nil || installed.CheckFixedPrimarySelection == nil ||
+		!worker.FixedPrimarySelection || !receipt.Snajpagent.FixedPrimarySelection ||
+		receipt.Request.Team == nil || !matchesSnajpagentLeadCommitment(lead, receipt) ||
+		installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
+		return zero, nil, sessionlaunch.ErrHeld
+	}
+	qualified, err := installed.CheckFixedPrimarySelection(ctx, lead.Spec.Descriptor.AppStorePath)
+	if err != nil || !qualified {
+		return zero, nil, sessionlaunch.ErrHeld
+	}
+	config, err := s.installedSnajpagentSelection(receipt.Request)
+	if err != nil {
+		return zero, nil, err
+	}
+	menu := *installed.providerMenu(receipt.Snajpagent)
+	ini, err := snajpagentAcceptedProvider(config, receipt, &menu)
+	if err != nil {
+		return zero, nil, err
+	}
+	menu.Initial = config.Primary
+	return snajpagentFixedProfileMenu(menu), ini, nil
+}
+
 func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt) (
 	*primaryselection.SelectionLaunch, error,
 ) {
 	services := s.snajpagentHistory.services.protected
-	if services == nil || services.host == nil || !lead.Spec.Worker.AllowPrimarySelection {
+	worker := lead.Spec.Worker
+	if services == nil || services.host == nil || !snajpagentCanSelectPrimary(worker) {
 		return nil, sessionlaunch.ErrHeld
 	}
-	selected := services.selectionMenu
-	if receipt.Snajpagent.OriginalEffortFallback {
-		installed := s.config.SnajpagentNew
-		if installed == nil {
-			return nil, sessionlaunch.ErrHeld
+	var menu providerconfig.LaunchMenu
+	var config []byte
+	var err error
+	if worker.FixedPrimarySelection {
+		menu, config, err = s.snajpagentFixedPrimaryMenu(ctx, lead, receipt)
+	} else {
+		selected := services.selectionMenu
+		if receipt.Snajpagent.OriginalEffortFallback {
+			installed := s.config.SnajpagentNew
+			if installed == nil {
+				return nil, sessionlaunch.ErrHeld
+			}
+			selected = installed.providerMenu(receipt.Snajpagent)
 		}
-		selected = installed.providerMenu(receipt.Snajpagent)
+		menu, err = snajpagentSelectableOrigin(selected, receipt)
+		if err == nil {
+			config, err = snajpagentAcceptedProvider(selectableProviderConfig(menu), receipt, &menu)
+		}
 	}
-	menu, err := snajpagentSelectableOrigin(selected, receipt)
 	if err != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
-	host, observed, worker, err := observeSnajpagentHistoryOwner(ctx, services.host, lead)
+	host, observed, observedWorker, err := observeSnajpagentHistoryOwner(ctx, services.host, lead)
 	if err != nil {
 		return nil, err
 	}
@@ -105,11 +170,10 @@ func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaun
 		filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), services.authDirectory,
 	)
 	if err != nil || projection.Request != lead.Spec.Worker || projection.Native.Cgroup != host.ControlGroup ||
-		projection.Native.AuthDirectory != services.authDirectory || worker.Receipt == nil || worker.Receipt.Owner != lead.Owner {
+		projection.Native.AuthDirectory != services.authDirectory || observedWorker.Receipt == nil || observedWorker.Receipt.Owner != lead.Owner {
 		return nil, sessionlaunch.ErrHeld
 	}
-	config, err := snajpagentAcceptedProvider(selectableProviderConfig(menu), receipt, &menu)
-	if err != nil || !bytes.Equal(projection.Config, config) || projection.Native.ConfigDigest != lead.Spec.Worker.ConfigDigest ||
+	if !bytes.Equal(projection.Config, config) || projection.Native.ConfigDigest != lead.Spec.Worker.ConfigDigest ||
 		receipt.Snajpagent.ConfigDigest != lead.Spec.Worker.ConfigDigest {
 		return nil, sessionlaunch.ErrHeld
 	}
@@ -152,14 +216,30 @@ func (s *Server) bindSnajpagentSelectionLaunch(ctx context.Context, lead *snajpa
 		return sessionlaunch.ErrHeld
 	}
 	lead.selectionLaunch = launch
-	lead.selection.Selectable = true
-	lead.selection.AuthorityRevision = launch.Catalog.AuthorityRevision
-	lead.selection.CatalogRevision = launch.Catalog.Revision
+	if lead.custody.Spec.Worker.AllowPrimarySelection {
+		lead.selection.Selectable = true
+		lead.selection.AuthorityRevision = launch.Catalog.AuthorityRevision
+		lead.selection.CatalogRevision = launch.Catalog.Revision
+	}
+	return nil
+}
+
+// Delivery already proves the current native owner and reads its scoped state.
+// A fixed profile adds no native round trip to newest or queue observations.
+func (s *Server) bindSnajpagentDeliverySelection(ctx context.Context, lead *snajpagentHistoryLead) error {
+	if !lead.custody.Spec.Worker.FixedPrimarySelection {
+		return s.bindSnajpagentSelectionLaunch(ctx, lead)
+	}
+	menu, config, err := s.snajpagentFixedPrimaryMenu(ctx, lead.custody, lead.receipt)
+	if err != nil {
+		return err
+	}
+	lead.selectionLaunch = &primaryselection.SelectionLaunch{Catalog: selectionCatalog(menu, lead.custody.Owner, config)}
 	return nil
 }
 
 func currentSnajpagentSelection(lead *snajpagentHistoryLead, state sessionview.State) (snajpagentFrontierSelection, error) {
-	if state.ProtectedDirectRevision == "" {
+	if lead == nil || state.ProtectedDirectRevision == "" && !lead.custody.Spec.Worker.FixedPrimarySelection {
 		return snajpagentFrontierSelection{}, sessionlaunch.ErrHeld
 	}
 	return observedSnajpagentSelection(lead, state)
@@ -167,7 +247,7 @@ func currentSnajpagentSelection(lead *snajpagentHistoryLead, state sessionview.S
 
 func observedSnajpagentSelection(lead *snajpagentHistoryLead, state sessionview.State) (snajpagentFrontierSelection, error) {
 	if lead == nil || lead.selectionLaunch == nil ||
-		!snajpagentGoalMarkerMatches(state, lead.custody.Spec.Worker.GoalPolicyV1, true) ||
+		!snajpagentGoalMarkerMatches(state, lead.custody.Spec.Worker.GoalPolicyV1, !lead.custody.Spec.Worker.FixedPrimarySelection) ||
 		state.SettingsRevision == "" ||
 		state.ProtectedDirectRevision != "" && (state.Active || state.ProtectedDirectRevision != state.SettingsRevision) {
 		return snajpagentFrontierSelection{}, sessionlaunch.ErrHeld

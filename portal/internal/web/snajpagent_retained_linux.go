@@ -240,6 +240,7 @@ func verifySnajpagentLifecycleOrigin(scope SnajpagentReceiptScope, receipt snajp
 
 func matchesSnajpagentLeadCommitment(custody sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt) bool {
 	if custody.Spec.Worker.GoalPolicyV1 != receipt.Snajpagent.GoalPolicyV1 ||
+		custody.Spec.Worker.FixedPrimarySelection != receipt.Snajpagent.FixedPrimarySelection ||
 		!receipt.Snajpagent.matchesProvider(custody.Spec.Worker) ||
 		receipt.Snajpagent.NativeDirect && custody.Spec.Worker.AllowPrimarySelection ||
 		receipt.Snajpagent.authBound() && custody.Spec.Worker.ConfigDigest != receipt.Snajpagent.ConfigDigest ||

@@ -95,6 +95,11 @@ Solo sessions can change the next turn’s provider, model and reasoning effort.
 Fixed sessions show their saved model and reasoning effort. To change
 automatic goals, use **Settings → Automation**.
 
+Eligible new Full sessions support changes within their original provider.
+When the lead is idle, open **Settings** beside the composer to change its
+model and reasoning effort. The choices depend on the session's provider and
+access settings.
+
 **Next turn** shows the writer's confirmed primary selection. **Fallback** describes the
 frozen launch configuration. **Local readiness** describes the gateway key
 reference and the workspace's subscription enrollment when the portal can

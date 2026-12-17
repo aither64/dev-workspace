@@ -131,6 +131,15 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
 	worker := launch.Request
 	var menu *providerconfig.LaunchMenu
+	if worker.FixedPrimarySelection {
+		if installed.CheckFixedPrimarySelection == nil {
+			return sessionlaunch.ErrHeld
+		}
+		qualified, err := installed.CheckFixedPrimarySelection(ctx, launch.Predecessor.Host.Descriptor.AppStorePath)
+		if err != nil || !qualified {
+			return sessionlaunch.ErrHeld
+		}
+	}
 	if worker.AllowPrimarySelection || worker.NativeTeamFallback || worker.NativeDirect {
 		menu = installed.providerMenu(receipt.Snajpagent)
 		if menu == nil || len(menu.Profiles) != 2 || menu.Profiles[0].Native != providerconfig.Gateway ||
@@ -145,7 +154,7 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 		!matchesSnajpagentNewTeamWorker(worker, receipt.Request.Team) ||
 		worker.GoalPolicyV1 != receipt.Snajpagent.GoalPolicyV1 ||
 		worker.AllowPrimarySelection && (receipt.Request.Team != nil || receipt.Request.Fork != nil) ||
-		!receipt.Snajpagent.matchesProvider(worker) ||
+		!receipt.Snajpagent.matchesProvider(worker) || receipt.Snajpagent.FixedPrimarySelection != worker.FixedPrimarySelection ||
 		worker.NativeTeamFallback && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil) ||
 		worker.NativeDirect && installed.checkDirectProvider(ctx) != nil ||
 		receipt.Request.Team != nil && worker.GoalPolicyV1 && installed.checkNativeTeamGoals(ctx) != nil ||
@@ -505,7 +514,19 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	if enrolled != nil && enrolled.sampleValid(ctx) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
-	if err := verifySnajpagentManagedResume(ctx, result, record.Receipt.Proof.Watermark, check, enrolled, directModel, &files); err != nil {
+	var fixedMenu *providerconfig.LaunchMenu
+	if result.Spec.Worker.FixedPrimarySelection {
+		origin, _, err := readSnajpagentLifecycleReceipt(scope)
+		if err != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
+		menu, _, err := server.snajpagentFixedPrimaryMenu(ctx, result, origin)
+		if err != nil {
+			return zero, err
+		}
+		fixedMenu = &menu
+	}
+	if err := verifySnajpagentManagedResume(ctx, result, record.Receipt.Proof.Watermark, check, enrolled, directModel, fixedMenu, &files); err != nil {
 		return zero, err
 	}
 	if fullRoom {
@@ -523,7 +544,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 }
 
 func verifySnajpagentManagedResume(ctx context.Context, successor sessionlaunch.LeadCustody,
-	watermark sessionview.DirectWatermark, check func(context.Context) error, enrollment *SnajpagentEnrollmentPin, directModel providerconfig.Model, files *snajpagentArchiveFiles,
+	watermark sessionview.DirectWatermark, check func(context.Context) error, enrollment *SnajpagentEnrollmentPin, directModel providerconfig.Model, fixedMenu *providerconfig.LaunchMenu, files *snajpagentArchiveFiles,
 ) error {
 	dotdir := filepath.Join(successor.Spec.InstanceDirectory, "members", "lead", "dotdir")
 	executable := filepath.Join(successor.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
@@ -542,8 +563,9 @@ func verifySnajpagentManagedResume(ctx context.Context, successor sessionlaunch.
 	selectable := successor.Spec.Worker.AllowPrimarySelection
 	if stateErr != nil || recheckErr != nil || closeErr != nil || authorityErr != nil || state.Active || state.ActiveTurnID != "" ||
 		state.Sequence != watermark.Sequence || state.End != watermark.End || state.SHA256 != watermark.SHA256 ||
-		successor.Spec.Worker.NativeDirect && (enrollment == nil || !enrollment.matches(state) ||
-			state.Provider != string(providerconfig.Subscription) || state.Model != directModel.ID || state.Effort != directModel.Effort) ||
+		successor.Spec.Worker.NativeDirect && (enrollment == nil || !enrollment.matches(state)) ||
+		(successor.Spec.Worker.NativeDirect || successor.Spec.Worker.FixedPrimarySelection) &&
+			!archiveProviderAt(state, successor.Spec.Worker, fixedMenu, directModel) ||
 		!snajpagentGoalMarkerMatches(state, successor.Spec.Worker.GoalPolicyV1, selectable) ||
 		(successor.Spec.Worker.GoalPolicyV1 &&
 			state.GoalPolicy != (sessionview.ManagedGoalPolicy{Selectable: selectable, Phase: sessionview.GoalPolicyHeld})) {

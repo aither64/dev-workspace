@@ -78,6 +78,9 @@ type SnajpagentNewServices struct {
 	// CheckNativeTeamFallback proves that the same package qualified fixed Full
 	// workers with an enrolled native fallback. It grants no provider action.
 	CheckNativeTeamFallback func(context.Context) error
+	// CheckFixedPrimarySelection reads the exact writer package's optional
+	// same-provider selection proof. It grants no Settings operation.
+	CheckFixedPrimarySelection func(context.Context, string) (bool, error)
 	// CheckNativeTeamGoals proves the fixed Full lead goal contract on the
 	// selected package. Goal policy, writes and fields remain separate grants.
 	CheckNativeTeamGoals func(context.Context) error

@@ -200,7 +200,13 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	installed := s.config.SnajpagentNew
 	var menu *providerconfig.LaunchMenu
 	var selectableConfig []byte
-	if lead.Spec.Worker.AllowPrimarySelection {
+	if lead.Spec.Worker.FixedPrimarySelection {
+		projected, ini, err := s.snajpagentFixedPrimaryMenu(ctx, lead, retained.receipt)
+		if err != nil {
+			return sample, err
+		}
+		menu, selectableConfig = &projected, ini
+	} else if lead.Spec.Worker.AllowPrimarySelection {
 		if installed == nil || installed.checkSelectionMenu(ctx, retained.receipt.Snajpagent) != nil ||
 			lead.Spec.Worker.ConfigDigest != retained.receipt.Snajpagent.ConfigDigest {
 			return sample, sessionlaunch.ErrHeld
@@ -531,7 +537,8 @@ func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptSco
 			composerScope := archiveComposerScope{ref: ref, owner: lead.Owner, binding: lead.Binding.Revision,
 				receipt: proof, initialID: operation, configDigest: lead.Spec.Worker.ConfigDigest,
 				provider: services.gateway, menu: menu, stop: settled, stopID: stopID,
-				nativeDirect: lead.Spec.Worker.NativeDirect, primaryDaybreak: lead.Spec.Worker.PrimaryDaybreak, directModel: model}
+				nativeDirect: lead.Spec.Worker.NativeDirect, primaryDaybreak: lead.Spec.Worker.PrimaryDaybreak,
+				fixedPrimarySelection: lead.Spec.Worker.FixedPrimarySelection, directModel: model}
 			if len(continuity) == 1 {
 				composerScope.continuity = continuity[0]
 			}
@@ -824,7 +831,7 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 		return zero, sessionlaunch.ErrHeld
 	}
 	final, ok := idle(ctx)
-	if !ok || writer.worker.AllowPrimarySelection && (first.SettingsRevision != final.SettingsRevision ||
+	if !ok || snajpagentCanSelectPrimary(writer.worker) && (first.SettingsRevision != final.SettingsRevision ||
 		first.Provider != final.Provider || first.Model != final.Model || first.Effort != final.Effort) ||
 		!archiveJournalAtEOF(pin.snapshot) {
 		return zero, sessionlaunch.ErrHeld
@@ -859,6 +866,10 @@ func archiveIdleAt(state sessionview.State, owner ownerlaunch.Owner, bound histo
 }
 
 func archiveProviderAt(state sessionview.State, worker supervisor.WorkerRequest, menu *providerconfig.LaunchMenu, directModel providerconfig.Model) bool {
+	if worker.FixedPrimarySelection {
+		return messageDigestPattern.MatchString(state.SettingsRevision) &&
+			snajpagentArchiveMenuHost(menu, state.Provider, state.Model, state.Effort) != ""
+	}
 	if worker.NativeDirect {
 		return state.Provider == string(providerconfig.Subscription) && state.Model == directModel.ID && state.Effort == directModel.Effort
 	}
