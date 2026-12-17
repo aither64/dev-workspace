@@ -754,6 +754,10 @@ has seen it in the queue. Codex supplies no enqueue timestamp. Reloading
 starts the displayed time over. The display follows the existing queue
 refresh and has no effect on delivery.
 
+Snajpagent shows activity above the message box and queued messages inline. You
+can edit or remove a queued message there. To start the next message from the
+terminal, use `/next`.
+
 Reloading the same tab retains submission order. A saved message that has not
 been dispatched resumes automatically when the current conversation is ready.
 The portal keeps its original action, ID, text, attachments and delivery mode.

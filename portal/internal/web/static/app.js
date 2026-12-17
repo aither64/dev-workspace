@@ -1885,7 +1885,7 @@
     };
   };
 
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, frontier, composerOffers, consume, refresh, uploadClient}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, frontier, composerOffers, consume, refresh, uploadClient}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -1948,6 +1948,7 @@
         const available = !blocked && !attempt && !active && currentScope() && text !== null;
         const direct = frontier(), offers = composerOffers?.() || {};
         textarea.required = count === 0;
+        send.textContent = offers.steer ? "Steer now" : "Send";
         send.disabled = !available || (offers.steer ? count !== 0 : !direct) ||
           (!text && !count) || uploads?.ready() === false;
         if (queue) {
@@ -1961,7 +1962,7 @@
     };
     const pause = () => {
       submissions.pause(); submissions.resume(); active = null;
-      if (!currentScope()) { uploads?.destroy(); uploads = null; }
+      if (!ownsScope()) { uploads?.destroy(); uploads = null; }
       update();
     };
     const submit = async (retry, requested = "", mutation = null, plan = null) => {
@@ -2275,30 +2276,45 @@
     return clear;
   };
 
-  const mountProtectedQueue = ({page, client, currentScope, canWrite, composer}) => {
+  const mountProtectedQueue = ({page, client, currentScope, canWrite, composer, activity}) => {
     const panel = page.getElementById("queue-panel");
     const list = page.getElementById("queue-list");
     const notice = page.getElementById("queue-status");
-    const retry = page.getElementById("queue-retry");
-    if (!panel || !list || !notice || !retry || !client.queue) return null;
+    const status = notice?.querySelector("span");
+    const retry = page.getElementById("queue-retry"), wait = page.getElementById("queue-wait");
+    if (!panel || !list || !status || !retry || !client.queue) return null;
     const reads = createReadScope();
-    let active = null, entries = [], editing = null;
+    let active = null, entries = [], editing = null, firstSeen = new Map(), pendingRefresh = false, lastRead = -Infinity;
+    const renderWait = () => {
+      if (!wait) return;
+      const state = activity()?.currentState;
+      wait.textContent = entries.length ? queueWaitPresentation(performance.now() - firstSeen.get(entries[0].id), {
+        interactive: canWrite && Boolean(state), active: state === "working",
+      }) : "";
+    };
+    const show = (text, retryable = false) => {
+      status.textContent = text;
+      notice.hidden = !text;
+      retry.hidden = !retryable;
+    };
     const render = () => {
       list.replaceChildren();
       const staleEdit = editing && !entries.some(entry => entry.id === editing.id);
       const rows = staleEdit ? [...entries, {id: editing.id, text: "", editable: false, stale: true}] : entries;
       for (const entry of rows) {
         const row = page.createElement("li"), text = page.createElement("span");
+        const actions = page.createElement("div");
+        actions.className = "approval-actions";
         text.textContent = entry.text || "Queued input";
         row.append(text);
         const control = (label, run) => {
           const button = page.createElement("button");
           button.type = "button";
-          button.className = "quiet";
+          button.className = "quiet queue-remove";
           if (label !== "Cancel") button.dataset.protectedQueueMutation = "";
           button.textContent = label;
           button.addEventListener("click", run);
-          row.append(button);
+          actions.append(button);
           return button;
         };
         if (canWrite && editing?.id === entry.id) {
@@ -2307,7 +2323,10 @@
           edit.maxLength = Number(page.getElementById("message-check-delivery").dataset.maxMessageBytes);
           edit.value = editing.text;
           edit.addEventListener("input", () => { editing.text = edit.value; });
-          row.append(edit);
+          const content = page.createElement("div");
+          content.className = "stack";
+          content.append(text, edit);
+          row.append(content);
           if (entry.editable) control("Save", () => composer()?.mutateQueue({action: "edit", selection: entry.id, message: edit.value}));
           control("Cancel", () => { editing = null; render(); });
         } else if (canWrite && entry.editable) {
@@ -2320,17 +2339,20 @@
         if (canWrite && !entry.stale) {
           control("Remove", () => composer()?.mutateQueue({action: "withdraw", selection: entry.id, message: ""}));
         }
+        if (actions.childElementCount) row.append(actions);
         list.append(row);
       }
+      panel.hidden = rows.length === 0;
+      renderWait();
       composer()?.update();
     };
-    const readQueue = async () => {
-      if (!currentScope() || !panel.open || active) return;
+    const readQueue = async (force = false) => {
+      if (!currentScope() || active || !force && Date.now() - lastRead < refreshPolicy.activityActiveMs) return;
+      lastRead = Date.now();
       const read = reads.begin(6_000);
       active = read;
-      notice.textContent = "Loading queued messages…";
-      retry.hidden = true;
-      const current = () => active === read && panel.open && currentScope() && read.isCurrent();
+      retry.disabled = true;
+      const current = () => active === read && currentScope() && read.isCurrent();
       let abort;
       const aborted = new Promise((_, reject) => {
         abort = () => reject(read.signal.reason);
@@ -2343,35 +2365,47 @@
           /^[0-9a-f]{64}$/.test(row.id) && typeof row.text === "string" && typeof row.editable === "boolean")) {
           throw new Error("Queued messages could not be loaded.");
         }
-        entries = rows;
-        notice.textContent = entries.length ? "" : "No queued messages.";
-        render();
+        firstSeen = new Map(rows.map(({id}) => [id, firstSeen.get(id) ?? performance.now()]));
+        // A refresh of the same queue must not replace the operator's editor.
+        if (JSON.stringify(entries) !== JSON.stringify(rows)) {
+          entries = rows;
+          render();
+        } else renderWait();
+        show("");
       } catch (error) {
         if (!current()) return;
-        entries = [];
-        if (error.status === 401 || error.status === 403 || error.status === 404) editing = null;
-        render();
-        notice.textContent = "Queued messages could not be loaded.";
-        retry.hidden = false;
+        if (error.status === 401 || error.status === 403 || error.status === 404) {
+          editing = null;
+          entries = [];
+          firstSeen.clear();
+          render();
+        }
+        show(entries.length ? "Queued messages could not be refreshed. The last result may be out of date." :
+          "Queued messages could not be loaded.", true);
       } finally {
         read.signal.removeEventListener("abort", abort);
         read.finish();
-        if (active === read) active = null;
+        if (active === read) {
+          active = null;
+          retry.disabled = false;
+          if (pendingRefresh) { pendingRefresh = false; void readQueue(true); }
+        }
       }
     };
     const clear = (retired = false) => {
-      reads.pause(); reads.resume(); active = null;
-      entries = []; notice.textContent = ""; retry.hidden = true;
+      reads.pause(); reads.resume(); active = null; pendingRefresh = false; lastRead = -Infinity;
+      entries = []; firstSeen.clear(); show("");
       if (retired) editing = null;
-      list.replaceChildren();
+      list.replaceChildren(); panel.hidden = true; renderWait();
     };
-    panel.addEventListener("toggle", () => { if (panel.open) void readQueue(); else clear(); });
-    retry.addEventListener("click", () => { void readQueue(); });
-    return {clear, changed(sent, attempt) {
-      if (sent && attempt?.action && editing?.id === attempt.selection) editing = null;
-      if (!panel.open) return;
-      clear();
-      void readQueue();
+    retry.addEventListener("click", () => { void readQueue(true); });
+    return {clear, read: readQueue, changed(sent, attempt) {
+      if (sent && attempt?.action && editing?.id === attempt.selection) {
+        editing = null;
+        render();
+      }
+      if (active) pendingRefresh = true;
+      else void readQueue(true);
     }};
   };
 
@@ -3069,12 +3103,99 @@
     return clear;
   };
 
-  const mountProtectedStop = ({page, browser, client, currentScope, consume, refresh, setComposerOffers}) => {
+  const updateTranscriptTimestamp = (time, timestamp) => {
+    if (time.textContent !== timestamp.text) time.textContent = timestamp.text;
+    if (timestamp.dateTime) {
+      if (time.dateTime !== timestamp.dateTime) time.dateTime = timestamp.dateTime;
+    } else time.removeAttribute("datetime");
+    if (time.title !== timestamp.title) time.title = timestamp.title;
+  };
+
+  const mountConversationWork = page => {
+    const work = page.getElementById("codex-work"), duration = page.getElementById("codex-duration");
+    if (!work || !duration) return null;
+    const label = page.getElementById("codex-work-label"), counts = page.getElementById("codex-work-counts");
+    const elapsed = page.getElementById("codex-work-elapsed");
+    const detail = (node, value, title = value) => {
+      node.textContent = value;
+      node.title = title;
+      if (node !== counts) node.setAttribute("aria-label", title);
+    };
+    return ({status, count, time, total, totalTitle, hidden, refreshing, teamWork, waiting}) => {
+      work.classList.toggle("team-work", Boolean(teamWork));
+      work.classList.toggle("waiting", Boolean(waiting));
+      work.setAttribute("aria-busy", String(Boolean(refreshing)));
+      work.hidden = Boolean(hidden);
+      detail(label, status.label, status.detail);
+      detail(counts, count);
+      detail(elapsed, time);
+      duration.textContent = total;
+      duration.title = totalTitle || "";
+    };
+  };
+
+  const mountProtectedLeadActivity = ({page, browser, currentScope}) => {
+    const renderWork = mountConversationWork(page);
+    const badge = page.getElementById("codex-status");
+    if (!renderWork || !badge) return null;
+    const clock = createTimingClock();
+    let snapshot = null, attached = "", timer = null, received = false;
+    const cancel = () => { if (timer !== null) browser.clearTimeout(timer); timer = null; };
+    const render = () => {
+      cancel();
+      if (!currentScope()) return;
+      const budget = snapshot?.currentState === "idle" ? refreshPolicy.activityIdleFreshMs : refreshPolicy.activityActiveFreshMs;
+      const tick = clock.view(budget);
+      const age = snapshot ? Math.max(0, Date.now() - snapshot.observedAtMs) : Infinity;
+      const available = snapshot && !snapshot.stale && !tick.stale && age <= budget;
+      const state = available ? snapshot.currentState : "";
+      const active = state === "working";
+      const status = state === "goals_active" ? {label: "Goals active", detail: "Goals active"} :
+        available ? activityStatusPresentation(snapshot, active, {}, "Snajpagent") :
+          received ? {label: "Activity unavailable", detail: "Activity update unavailable."} :
+            {label: "Loading activity…", detail: "Loading activity…"};
+      const view = available ? activityPresentation(snapshot, tick.elapsed) : null;
+      const time = active && view?.turnElapsed ? `${view.turnElapsed} this turn` :
+        state === "idle" && view?.openWait ? `${view.openWait} idle` : "";
+      const total = view && (snapshot.coverageComplete || snapshot.coverageStartMs > 0) ?
+        `Working ${view.working} · Waiting ${view.waiting} · Idle ${view.idle}` +
+          (snapshot.coverageComplete ? "" : " · Partial timing") :
+        received ? "Timing unavailable" : "Loading timing…";
+      badge.textContent = available ? status.label : received ? "Activity unavailable" : "Connecting";
+      badge.classList.toggle("active", active);
+      badge.title = available && attached === "1" ? "Another client had input control at the last check." :
+        available && attached === "0" ? "No other client had input control at the last check." : status.detail;
+      renderWork({status, count: active && snapshot.countsComplete ? view.counts : "", time, total,
+        totalTitle: available ? snapshot.coverageReason : ""});
+      if (available) timer = browser.setTimeout(render, time ? 1000 : Math.max(1, budget - age + 1));
+    };
+    return {
+      show(value, controller) {
+        received = true;
+        snapshot = value && ["idle", "working", "goals_active"].includes(value.currentState) &&
+          Number.isSafeInteger(value.observedAtMs) && value.observedAtMs > 0 ? value : null;
+        attached = controller;
+        if (snapshot) clock.received(); else clock.failed();
+        render();
+      },
+      clear() {
+        cancel();
+        snapshot = null; attached = ""; received = false; clock.failed();
+        badge.textContent = "Connecting";
+        badge.classList.remove("active");
+        badge.removeAttribute("title");
+        renderWork({status: {label: "Loading activity…", detail: "Loading activity…"},
+          count: "", time: "", total: "Loading timing…", hidden: true});
+      },
+    };
+  };
+
+  const mountProtectedStop = ({page, browser, client, currentScope, consume, refresh, setComposerOffers, onActivity}) => {
     const button = page.getElementById("interrupt");
     const notice = page.getElementById("message-stop-status");
-    const display = mountProtectedWorkerActivity(page.getElementById("protected-lead-activity"), browser);
+    const display = mountProtectedLeadActivity({page, browser, currentScope});
     if (!client.activity || !button && !display && !setComposerOffers) return null;
-    let frontier = "", reading = null, stopping = null;
+    let frontier = "", reading = null, stopping = null, timer = null, lastRead = -Infinity;
     const update = () => { if (button) button.disabled = !currentScope() || !frontier || Boolean(stopping); };
     const show = (message, failed = false) => {
       if (!notice || !currentScope()) return;
@@ -3082,11 +3203,23 @@
       notice.className = failed ? "notice warning" : "notice";
       notice.hidden = !message;
     };
-    const read = async () => {
-      if (!currentScope() || stopping) return;
-      reading?.abort();
+    const cancelTimer = () => { if (timer !== null) browser.clearTimeout(timer); timer = null; };
+    const schedule = delay => {
+      cancelTimer();
+      if (currentScope()) timer = browser.setTimeout(() => { timer = null; void read(); }, delay);
+    };
+    const read = async (afterMutation = false) => {
+      if (!currentScope() || stopping || reading) return;
+      const elapsed = Date.now() - lastRead;
+      if (!afterMutation && elapsed < refreshPolicy.activityActiveMs) {
+        if (timer === null) schedule(refreshPolicy.activityActiveMs - elapsed);
+        return;
+      }
+      cancelTimer();
+      lastRead = Date.now();
       const request = new AbortController();
       reading = request;
+      let interval = refreshPolicy.activityIdleMs;
       try {
         // Allow one second for delivery beyond the five-second server snapshot.
         const activity = await client.activity(AbortSignal.any([request.signal, AbortSignal.timeout(6000)]));
@@ -3095,10 +3228,17 @@
         const offered = activity[protectedStopFrontier];
         frontier = typeof offered === "string" && /^[0-9a-f]{32}$/.test(offered) ? offered : "";
         setComposerOffers?.(activity[protectedComposerFrontiers]);
+        onActivity?.(activity);
+        if (activity.currentState === "working" || activity.currentState === "goals_active") {
+          interval = refreshPolicy.activityActiveMs;
+        }
       } catch {
         if (reading === request && currentScope()) { frontier = ""; display?.show(); setComposerOffers?.(); }
       } finally {
-        if (reading === request) reading = null;
+        if (reading === request) {
+          reading = null;
+          schedule(interval);
+        }
         update();
       }
     };
@@ -3128,9 +3268,13 @@
         if (currentScope()) refresh();
       }
     });
-    const invalidate = () => {
+    const invalidate = (clearDisplay = true) => {
       reading?.abort(); reading = null;
-      frontier = ""; display?.clear(); setComposerOffers?.(); update();
+      cancelTimer();
+      lastRead = -Infinity;
+      frontier = "";
+      if (clearDisplay) display?.clear();
+      setComposerOffers?.(); update();
     };
     return {read, invalidate, clear() {
       invalidate();
@@ -3325,7 +3469,7 @@
     let retired = false, navigating = false, goalView = null, protectedSettings = null;
     const stopAvailable = Boolean(page.getElementById("interrupt"));
     const client = createProtectedLeadClient({slug, scope, paging, direct, composer: composerEnabled, stop: stopAvailable,
-      activity: stopAvailable || Boolean(page.getElementById("protected-lead-activity")), request, onRetired: retire});
+      activity: stopAvailable || Boolean(page.getElementById("codex-work")), request, onRetired: retire});
     if (!entries || !notice) return;
     if (!client || !hasTranscriptPagingHelpers(assets)) {
       entries.textContent = "Conversation backend is unavailable.";
@@ -3350,30 +3494,39 @@
         controls.forEach(control => { control.disabled = false; });
       }
     });
-    const history = assets.createTranscriptHistory();
+    const firstInput = entry => entry?.kind === "userMessage" &&
+      /^event\/[1-9][0-9]*\/input_received$/.test(entry.itemId);
+    const provisionalInput = entry => firstInput(entry) && entry.turnId === undefined && entry.turnStatus === undefined &&
+      entry.attachments === undefined && typeof entry.text === "string";
+    const history = assets.createTranscriptHistory({keyFor: (entry, index, entries) =>
+      turns && firstInput(entry) ? entry.itemId : assets.transcriptEntryKey(entry, index, entries)});
     const reads = createReadScope();
     const controls = page.getElementById("history-controls");
     const older = page.getElementById("load-older");
     const repair = page.getElementById("repair-history");
-    let threadID = "", sync = null;
+    let threadID = "", newestStatus = "", sync = null;
     let historyRead = null, displayedFrontier = "", retryKind = "";
     let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, stop = null;
-    let activeOffers = {}, queueView = null;
+    let activeOffers = {}, queueView = null, activitySnapshot = null;
     const changedHistory = new Error("Conversation history changed");
-    const currentScope = () => !page.hidden && body.dataset.session === slug && body.dataset.sessionBackend === backend &&
+    const boundScope = () => body.dataset.session === slug && body.dataset.sessionBackend === backend &&
       body.dataset.conversationScope === scope &&
       (body.dataset.protectedPaging === "true") === paging &&
       (body.dataset.protectedTurns === "true") === turns && (body.dataset.protectedDirectKey || "") === directKey &&
       (body.dataset.protectedComposer === "true") === composerEnabled;
+    const currentScope = () => !page.hidden && boundScope();
     const currentGoalScope = () => !retired && currentScope();
     const planView = mountProtectedPlan({page, browser, assets, request, client, key: directKey || scope, currentScope: () => !retired && currentScope(), composer: () => composer});
-    const consume = () => {
+    const invalidateHistoryOffer = () => {
       displayedFrontier = "";
       planView?.clear();
-      if (composerEnabled) stop?.invalidate();
       newestFence.abort();
       newestFence = new AbortController();
       composer?.update();
+    };
+    const consume = () => {
+      if (composerEnabled) stop?.invalidate(false);
+      invalidateHistoryOffer();
     };
     const renderHistoryControls = () => {
       if (!controls) return;
@@ -3385,20 +3538,23 @@
     const clear = (keepActivity = false) => {
       displayedFrontier = "";
       planView?.clear();
-      if (composerEnabled && !keepActivity) stop?.invalidate();
+      if (!keepActivity) { activitySnapshot = null; stop?.invalidate(); }
       queueView?.clear();
       reads.pause(); reads.resume();
       historyRead = null; retryKind = "";
       history.clear(); entries.replaceChildren(); renderHistoryControls(); composer?.update();
+      renderedPage = false;
+      for (const view of [...views.values(), allView]) view.unread = false;
+      updateOutput();
     };
     const showConnectionLoss = (error, retry) => assets.renderConnectionStatus(notice, {
       status: "reconnecting", error, showWarning: true, lastSuccessAt: null,
     }, retry);
     const loseHistory = error => {
-      clear();
+      clear(true);
       // Keep the shared sync lane. A Newest that started before the loss
       // cannot restore its rows, status or selection even if abort arrives late.
-      consume();
+      invalidateHistoryOffer();
       historyLost = true;
       showConnectionLoss(error, () => sync?.retry());
     };
@@ -3450,14 +3606,17 @@
       if (retired || !currentScope()) throw new Error("Conversation backend is unavailable");
       const result = await assets.readTranscriptPage(client, {
         signal, cursor, expectedThreadId: threadID || undefined,
-        onPageFallback: error => {
-          // Protected history has no legacy fallback. Keep the 404 for this lane.
-          if (composerEnabled && error.status === 404) throw error;
-        },
+        // Preserve the scoped error instead of trying an unprotected reader.
+        onPageFallback: error => { throw error; },
       });
-      if (result.legacy || result.status !== "idle" || result.hasOlder !== (result.olderCursor != null) ||
+      const active = result.status === "active" && turns;
+      const firstActiveInput = active && !cursor && !result.hasOlder && result.entries.length === 1 &&
+        provisionalInput(result.entries[0]);
+      if (result.legacy || (!active && result.status !== "idle") ||
+          active && (result[protectedSendFrontier] || Object.values(result[protectedPlanOffer] || {}).some(Boolean)) ||
+          result.hasOlder !== (result.olderCursor != null) ||
           (!paging && (result.hasOlder || result.entries.length !== 2)) ||
-          (turns ? result.entries.length > 100 || result.entries.some(entry => !validTurnEntry(entry)) :
+          (turns ? result.entries.length > 100 || !firstActiveInput && result.entries.some(entry => !validTurnEntry(entry)) :
             !result.entries.length || result.entries.length % 2 !== 0 ||
             result.entries.some((entry, index) => typeof entry?.text !== "string" ||
               (index % 2 === 0 ? entry.kind !== "userMessage" || !/^(?:event\/[1-9][0-9]*\/input_received|fork\/[0-9a-f]{32}\/user)$/.test(entry.itemId) :
@@ -3466,6 +3625,86 @@
       }
       return result;
     };
+    const filters = Array.from(page.querySelectorAll("#transcript-filters [data-transcript-filter]"));
+    const newOutput = page.getElementById("new-output");
+    const views = new Map(filters.map(button => [button.dataset.transcriptFilter, {top: 0, follows: true, unread: false}]));
+    const allView = {top: 0, follows: true, unread: false};
+    let filter = filters.length ? "messages" : "all", renderedPage = false;
+    const visible = (entry, name = filter) => transcriptEntryVisible(entry, name);
+    const updateOutput = () => { if (newOutput) newOutput.hidden = !(views.get(filter) || allView).unread; };
+    const follow = () => {
+      if (!transcript) return;
+      const view = views.get(filter) || allView;
+      view.follows = true; view.unread = false;
+      transcript.scrollTop = transcript.scrollHeight;
+      updateOutput();
+    };
+    const renderRows = (changed, reset) => {
+      const current = new Map([...entries.children].filter(node => node.dataset.transcriptEntryKey)
+        .map(node => [node.dataset.transcriptEntryKey, node]));
+      const nodes = history.rows.filter(({entry}) => visible(entry)).map(({entry, key}) => {
+        const existing = current.get(key);
+        if (!reset && existing && !changed.has(key)) return existing;
+        const message = page.createElement("div");
+        message.className = `message ${assets.transcriptEntryPresentation(entry).kind}`;
+        message.dataset.transcriptEntryKey = key;
+        renderMessageMarkdown(message, {text: entry.text});
+        wrapPlainMessageText(message, entry);
+        if (turns && entry.attachments?.length) message.append(assets.renderAttachments(entry.attachments));
+        const footer = page.createElement("div");
+        footer.className = "message-footer";
+        footer.append(assets.createTranscriptCopyButton(entry));
+        if (entry.timestamp && assets.formatTranscriptTimestamp) {
+          const time = page.createElement("time");
+          time.className = "message-time";
+          updateTranscriptTimestamp(time, assets.formatTranscriptTimestamp(entry));
+          footer.append(time);
+        }
+        message.append(footer);
+        return message;
+      });
+      if (nodes.length !== entries.children.length || nodes.some((node, i) => entries.children[i] !== node)) {
+        entries.replaceChildren(...nodes);
+      }
+    };
+    if (transcript) {
+      transcript.tabIndex = 0;
+      transcript.addEventListener("scroll", () => {
+        const view = views.get(filter) || allView;
+        view.top = transcript.scrollTop;
+        view.follows = shouldFollowTranscript(transcript);
+        if (view.follows) view.unread = false;
+        updateOutput();
+      }, {passive: true});
+    }
+    newOutput?.addEventListener("click", follow);
+    const selectFilter = button => {
+      if (button.dataset.transcriptFilter === filter) return;
+      filter = button.dataset.transcriptFilter;
+      for (const control of filters) {
+        const selected = control === button;
+        control.classList.toggle("active", selected);
+        control.setAttribute("aria-selected", String(selected));
+        control.tabIndex = selected ? 0 : -1;
+      }
+      const view = views.get(filter);
+      renderRows(new Set(), false);
+      if (view.follows) follow();
+      else if (transcript) transcript.scrollTop = view.top;
+      updateOutput();
+    };
+    filters.forEach((button, index) => {
+      button.tabIndex = button.dataset.transcriptFilter === filter ? 0 : -1;
+      button.addEventListener("click", () => selectFilter(button));
+      button.addEventListener("keydown", event => {
+        const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+        const next = event.key === "Home" ? 0 : event.key === "End" ? filters.length - 1 :
+          step ? (index + step + filters.length) % filters.length : -1;
+        if (next < 0) return;
+        event.preventDefault();
+        selectFilter(filters[next]); filters[next].focus();
+      });
+    });
     const applyPage = (result, isCurrent, kind) => {
       if (!isCurrent()) return;
       if (retired || !currentScope()) { clear(); return; }
@@ -3478,51 +3717,43 @@
         const previous = new Map(history.entries.map(entry => [entry.itemId, entry]));
         if (result.entries.some(entry => {
           const existing = previous.get(entry.itemId);
-          return existing && rowContent(existing) !== rowContent(entry);
+          const promoted = provisionalInput(existing) && firstInput(entry) &&
+            Boolean(entry.turnId) && ["completed", "interrupted"].includes(entry.turnStatus);
+          return existing && !promoted && rowContent(existing) !== rowContent(entry);
         })) throw changedHistory;
       }
       threadID = result.threadId;
       const {changed, reset} = kind === "older" ? history.applyOlder(result) :
         kind === "repair" ? history.applyRepair(result) : history.applyNewest(result);
-      let anchor, anchorOffset;
-      if (reset || changed.size || entries.childNodes.length !== history.rows.length) {
-        if (kind !== "newest" && transcript) {
-          anchor = firstVisibleTranscriptRow(transcript, entries.children);
-          if (anchor) anchorOffset = anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top;
+      const anchor = kind !== "newest" && transcript ? firstVisibleTranscriptRow(transcript, entries.children) : null;
+      const offset = anchor ? anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top : 0;
+      if (kind === "newest" && renderedPage && !reset) {
+        for (const [name, view] of views.size ? views : [["all", allView]]) {
+          if (!view.follows && history.rows.some(({key, entry}) => changed.has(key) && visible(entry, name))) view.unread = true;
         }
-        const previousNodes = new Map([...entries.childNodes].filter(node => node.dataset?.transcriptEntryKey)
-          .map(node => [node.dataset.transcriptEntryKey, node]));
-        const nodes = history.rows.map(({entry, key}) => {
-          const existing = previousNodes.get(key);
-          if (!reset && existing && !changed.has(key)) return existing;
-          const message = page.createElement("div");
-          message.className = `message ${assets.transcriptEntryPresentation(entry).kind}`;
-          message.dataset.transcriptEntryKey = key;
-          renderMessageMarkdown(message, {text: entry.text});
-          wrapPlainMessageText(message, entry);
-          if (turns && entry.attachments?.length) message.append(assets.renderAttachments(entry.attachments));
-          const footer = page.createElement("div");
-          footer.className = "message-footer";
-          footer.append(assets.createTranscriptCopyButton(entry));
-          message.append(footer);
-          return message;
-        });
-        if (!isCurrent() || !currentScope()) { clear(); return; }
-        entries.replaceChildren(...nodes);
+      }
+      if (!isCurrent() || !currentScope()) { clear(); return; }
+      renderRows(changed, reset);
+      if (kind === "newest") {
+        renderedPage = true;
+        if ((views.get(filter) || allView).follows) follow();
+        else updateOutput();
       }
       if (kind === "newest") {
+        if (result.status !== newestStatus) {
+          newestStatus = result.status;
+          void stop?.read();
+        }
         const value = result[protectedSendFrontier];
-        displayedFrontier = paging && !history.gap && typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : "";
+        displayedFrontier = result.status === "idle" && paging && !history.gap && typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : "";
         retryKind = "";
-        planView?.setOffer(result[protectedPlanOffer], result.entries);
+        planView?.setOffer(result.status === "idle" ? result[protectedPlanOffer] : null, result.entries);
         composer?.update();
         if (reset || changed.size) protectedSettings?.refresh();
       }
       renderHistoryControls();
-      if (anchor?.isConnected) {
-        const offset = anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top;
-        transcript.scrollTop += offset - anchorOffset;
-      }
+      if (anchor?.isConnected) transcript.scrollTop +=
+        anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top - offset;
     };
     const pageCursor = kind => kind === "older" ? history.olderCursor : history.repairCursor;
     const readEarlier = async kind => {
@@ -3572,13 +3803,28 @@
     };
     const activeConversation = () => !retired && currentScope() && (page.getElementById("codex")?.classList.contains("active") ?? true);
     stop = mountProtectedStop({page, browser, client, currentScope: activeConversation, consume, refresh: () => sync?.retry(),
-      setComposerOffers: composerEnabled ? setComposerOffers : null});
+      setComposerOffers: composerEnabled ? setComposerOffers : null, onActivity: snapshot => {
+        const previous = activitySnapshot;
+        activitySnapshot = snapshot;
+        if (previous?.currentState === "working" && snapshot?.currentState === "idle") {
+          sync?.scheduleRefresh(0);
+        }
+        if (snapshot?.currentState === "working" || snapshot?.currentState === "goals_active") {
+          displayedFrontier = "";
+          planView?.clear();
+          composer?.update();
+        }
+        void queueView?.read();
+      }});
     const refresh = (queueChanged, sent, attempt) => {
       if (queueChanged === true) queueView?.changed(sent, attempt);
-      void stop?.read();
+      void stop?.read(true);
       sync?.retry();
     };
-    const observeLead = () => { if (activeConversation()) void stop?.read(); else stop?.invalidate(); };
+    const observeLead = () => {
+      if (activeConversation()) { void stop?.read(); void queueView?.read(); }
+      else { activitySnapshot = null; stop?.invalidate(); queueView?.clear(); }
+    };
     browser.addEventListener("focus", observeLead);
     browser.addEventListener("pageshow", observeLead);
     page.addEventListener("visibilitychange", observeLead);
@@ -3614,8 +3860,10 @@
       onStateChange: state => {
         if (retired || historyLost) return;
         if (state.error || state.httpStatus || state.status === "offline" || !currentScope()) {
-          const heldNewest = composerEnabled && state.httpStatus === 404 && state.status !== "offline" && activeConversation();
-          clear(heldNewest);
+          const heldNewest = (state.httpStatus === 404 || state.httpStatus === 503) &&
+            state.status !== "offline" && activeConversation();
+          if (heldNewest && state.httpStatus === 503) invalidateHistoryOffer();
+          else clear(heldNewest);
         }
         assets.renderConnectionStatus(notice, state, refresh);
       },
@@ -3639,16 +3887,16 @@
           } : undefined,
         });
       composer = mountProtectedDirectComposer({
-        page, browser, client, assets, key: directKey, currentScope: current, uploadClient,
+        page, browser, client, assets, key: directKey, currentScope: current, ownsScope: () => !retired && boundScope(), uploadClient,
         frontier: () => displayedFrontier, composerOffers: composerEnabled ? () => activeOffers : null, consume, refresh,
       });
       if (composerEnabled) {
-        queueView = mountProtectedQueue({page, client, currentScope: current, composer: () => composer,
-          canWrite: Boolean(page.getElementById("message-form"))});
+        queueView = mountProtectedQueue({page, client, currentScope: activeConversation, composer: () => composer,
+          canWrite: Boolean(page.getElementById("message-form")), activity: () => activitySnapshot});
       }
       new browser.MutationObserver(() => {
         if (!currentScope()) { clear(); composer?.pause(); stop?.clear(); queueView?.clear(true); }
-      }).observe(body, {attributes: true, attributeFilter: ["data-session", "data-conversation-scope", "data-protected-paging", "data-protected-turns", "data-protected-direct-key", "data-protected-composer"]});
+      }).observe(body, {attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope", "data-protected-paging", "data-protected-turns", "data-protected-direct-key", "data-protected-composer"]});
     }
     const goalStrip = page.getElementById("goal-strip");
     if (goalStrip && typeof fetchRequest === "function" &&
@@ -8242,11 +8490,7 @@
   const inFlightMessageIDs = new Set();
   const requestInputDrafts = new Map(), promptStatuses = new Map(), respondingPrompts = new Set(), answeredOffers = new Set();
   let currentPrompts = [];
-  const codexWork = document.getElementById("codex-work");
-  const codexWorkElapsed = document.getElementById("codex-work-elapsed");
-  const codexWorkLabel = document.getElementById("codex-work-label");
-  const codexWorkCounts = document.getElementById("codex-work-counts");
-  const durationSummary = document.getElementById("codex-duration");
+  const renderConversationWork = mountConversationWork(document);
   const codexTab = document.getElementById("session-tab-codex");
   const codexWaitingIndicator = document.getElementById("codex-waiting-indicator");
   let activitySnapshot = null;
@@ -8296,7 +8540,7 @@
     codexTab?.setAttribute("title", label);
   };
   const updateCodexWork = (completed = false) => {
-    if (!codexWork || !codexWorkElapsed) return;
+    if (!renderConversationWork) return;
     const timing = timingClock.view(activityFreshnessBudget()), display = currentActivityDisplay();
     if (display.completion) {
       const key = JSON.stringify([activityDisplayBinding(), ...display.completion]);
@@ -8337,21 +8581,16 @@
         hidden: display.available && !display.active && !(state === "idle" && interactive && display.snapshot.stateSinceMs) && !peerStatus,
         counts: display.available && display.active ? view.counts : "", elapsed, duration,
         durationTitle: snapshot?.coverageReason || "Waiting includes blocking requests, sleep and team waits. Idle is time between turns. Unobserved turn time stays unclassified."}});
-    codexWork.classList.toggle("team-work", shown.value.peerStatus);
-    codexWork.classList.toggle("waiting", display.available && state === "waiting");
-    codexWork.setAttribute("aria-busy", String(shown.refreshing));
-    codexWork.hidden = shown.loading ? false : shown.value.hidden;
     const detail = shown.loading ? "Loading activity…" : shown.refreshing ? "Refreshing activity…" : shown.value.status.detail;
-    codexWorkLabel.textContent = shown.loading ? "Loading activity…" : shown.value.status.label;
-    codexWorkLabel.title = detail;
-    codexWorkLabel.setAttribute("aria-label", detail);
-    codexWorkCounts.textContent = shown.loading ? "" : shown.value.counts;
-    codexWorkCounts.title = codexWorkCounts.textContent;
-    codexWorkElapsed.textContent = shown.loading ? "Loading timing…" : shown.value.elapsed;
-    codexWorkElapsed.title = codexWorkElapsed.textContent;
-    codexWorkElapsed.setAttribute("aria-label", codexWorkElapsed.textContent);
-    durationSummary.textContent = shown.loading ? "Loading timing…" : shown.value.duration;
-    durationSummary.title = shown.value.durationTitle;
+    renderConversationWork({
+      status: {label: shown.loading ? "Loading activity…" : shown.value.status.label, detail},
+      count: shown.loading ? "" : shown.value.counts,
+      time: shown.loading ? "Loading timing…" : shown.value.elapsed,
+      total: shown.loading ? "Loading timing…" : shown.value.duration,
+      totalTitle: shown.value.durationTitle,
+      hidden: !shown.loading && shown.value.hidden, refreshing: shown.refreshing,
+      teamWork: shown.value.peerStatus, waiting: display.available && state === "waiting",
+    });
     updateCodexWaitingIndicator(display);
   };
   updateTeamWork = () => updateCodexWork();
@@ -8948,13 +9187,7 @@
 
   const transcriptNodeEntries = new WeakMap();
   const transcriptContent = ({timestamp, timestampApproximate, piPlanRequest, ...content}) => JSON.stringify(content);
-  const updateTranscriptTimestamp = (time, timestamp) => {
-    if (time.textContent !== timestamp.text) time.textContent = timestamp.text;
-    if (timestamp.dateTime) {
-      if (time.dateTime !== timestamp.dateTime) time.dateTime = timestamp.dateTime;
-    } else time.removeAttribute("datetime");
-    if (time.title !== timestamp.title) time.title = timestamp.title;
-  };
+
   const renderPiPlanRequest = (element, entry) => {
     if (!entry.piPlanId) return;
     element.dataset.planId = entry.piPlanId;

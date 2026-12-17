@@ -192,21 +192,38 @@ async function checkProtectedComposer(page, baseURL, slug) {
   page.setDefaultTimeout(5000);
   let activityReads = 0;
   let queueReads = 0;
-  const lateQueue = Promise.withResolvers(), timelyQueue = Promise.withResolvers();
+  const timelyQueue = Promise.withResolvers();
   let queued = [{id: "e".repeat(64), text: "literal <em>queued</em>", editable:true}];
-  const turn = "d".repeat(32);
+  const turn = "d".repeat(32), threadId = "a".repeat(32);
+  const firstPage = Promise.withResolvers();
+  let idle = false, measured = false, bound = false;
+  await page.setViewportSize({width: 390, height: 844});
+  await page.clock.install();
+  await page.route("**/thread/page", async route => {
+    await firstPage.promise;
+    return route.fulfill({json: {threadId, status: idle ? "idle" : "active", hasOlder: false, olderCursor: null,
+      entries: idle ? [
+        {itemId: "event/12/input_received", kind: "userMessage", text: "Protected first message", turnId: turn, turnStatus: "completed"},
+        {itemId: "event/15/tool_started", kind: "tool", text: "Tool started", turnId: turn, turnStatus: "completed"},
+        {itemId: `${turn}/0`, kind: "agentMessage", text: "Completed response", turnId: turn, turnStatus: "completed"},
+      ] : [{itemId: "event/12/input_received", kind: "userMessage", text: "First message"}]}});
+  });
   await page.route("**/activity", route => {
     activityReads++;
-    return route.fulfill({json: {currentTurnId: turn}, headers: {
+    bound ||= /^[0-9a-f]{64}$/.test(route.request().headers()["x-workspace-conversation-scope"]);
+    const observedAtMs = Date.now();
+    const timing = measured ? {startedAtMs: observedAtMs - 12_000, stateSinceMs: observedAtMs - 6_000,
+      coverageStartMs: observedAtMs - 20_000, coverageComplete: true, workingMs: 12_000,
+      idleMs: 6000, countsComplete: true, messages: 1, toolCalls: 2} : {};
+    return route.fulfill({json: {threadId, currentState: idle ? "idle" : "working", observedAtMs,
+      currentTurnId: idle ? "" : turn, ...timing}, headers: idle ? {} : {
       "X-Workspace-Queue-Frontier": "b".repeat(64), "X-Workspace-Steer-Frontier": "c".repeat(64),
     }});
   });
   await page.route("**/queue", async route => {
     switch (++queueReads) {
       case 1:
-        await lateQueue.promise;
-        // The browser may already have canceled the request at this point.
-        return route.fulfill({json: queued}).catch(() => {});
+        return route.fulfill({status: 503, json: {error: "Queue unavailable"}});
       case 2:
         await timelyQueue.promise;
         break;
@@ -230,7 +247,28 @@ async function checkProtectedComposer(page, baseURL, slug) {
   const message = page.locator("#message-form textarea");
   const check = page.getByRole("button", {name: "Check delivery", exact:true});
   await expect(page.locator("body")).toHaveAttribute("data-protected-composer", "true");
-  await expect.poll(() => activityReads, {message: "the mounted composer observes scoped activity"}).toBeGreaterThan(0);
+  await expect(page.locator("#codex-status")).toHaveText("Working");
+  await expect(page.locator("#codex-work-label")).toHaveText("Working");
+  await expect(page.locator("#codex-work-counts")).toBeEmpty();
+  await expect(page.locator("#codex-duration")).toHaveText("Timing unavailable");
+  await expect(page.locator("#transcript .message")).toHaveCount(0);
+  assert.equal(bound, true);
+
+  const panel = page.locator("#queue-panel");
+  const queueRetry = page.locator("#queue-retry");
+  await expect.poll(() => queueReads).toBe(1);
+  await expect(queueRetry).toBeVisible();
+  await expect(panel).toBeHidden();
+  await queueRetry.click();
+  await expect.poll(() => queueReads).toBe(2);
+  timelyQueue.resolve();
+  await expect(panel.getByRole("heading", {name: "Queued messages"})).toBeVisible();
+  await expect(panel.locator("#queue-wait")).toContainText("Waiting for this turn to finish");
+  await expect(panel.locator("li")).toContainText("literal <em>queued</em>");
+  await expect(panel.locator("em")).toHaveCount(0);
+  await expect(panel.getByRole("button", {name: "Start next"})).toHaveCount(0);
+  firstPage.resolve();
+  await expect(page.locator("#transcript .message.user")).toHaveText("First message");
   await message.fill("queue work");
   try {
     await page.getByRole("button", {name:"Queue next", exact:true}).click();
@@ -239,7 +277,6 @@ async function checkProtectedComposer(page, baseURL, slug) {
       {cause: error});
   }
   await expect(check).toBeEnabled();
-  assert.equal(queueReads, 0, "the mounted list read before it was opened");
   assert.equal(calls.length, 1);
   assert.equal(calls[0].body.delivery, "followUp");
   assert.equal(calls[0].frontier, "b".repeat(64));
@@ -249,22 +286,6 @@ async function checkProtectedComposer(page, baseURL, slug) {
   assert.deepEqual(calls[1], {...calls[0], body:{...calls[0].body, retry:true}});
   await expect(message).toHaveValue("keep this separate draft");
 
-  const panel = page.locator("#queue-panel");
-  const queueRetry = panel.locator("#queue-retry");
-  await page.clock.install();
-  await panel.locator("summary").click();
-  await expect.poll(() => queueReads).toBe(1);
-  await page.clock.fastForward(6_000);
-  await expect(queueRetry).toBeVisible();
-  lateQueue.resolve();
-  await expect(panel.locator("li")).toHaveCount(0);
-  assert.equal(queueReads, 1, "an expired queue read did not issue another request");
-  await queueRetry.click();
-  await expect.poll(() => queueReads).toBe(2);
-  await page.clock.fastForward(5_000);
-  timelyQueue.resolve();
-  await expect(panel.locator("li")).toContainText("literal <em>queued</em>");
-  await expect(panel.locator("em")).toHaveCount(0);
   await panel.getByRole("button", {name:"Edit", exact:true}).click();
   const edit = panel.getByRole("textbox", {name:"Message", exact:true});
   await expect(edit).toHaveValue("literal <em>queued</em>");
@@ -283,13 +304,30 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await expect(message).toHaveValue("keep this separate draft");
 
   await panel.getByRole("button", {name:"Remove", exact:true}).click();
-  await expect(panel.locator("#queue-status")).toHaveText("No queued messages.");
+  await expect(panel).toBeHidden();
   assert.equal(calls[4].body.action, "withdraw");
   assert.equal(Object.hasOwn(calls[4].body, "message"), false);
-  await page.getByRole("button", {name:"Send", exact:true}).click();
+  await page.getByRole("button", {name:"Steer now", exact:true}).click();
   await expect(message).toHaveValue("");
   assert.equal(calls[5].frontier, "c".repeat(64));
   assert.equal(calls[5].body.delivery, "steer");
+
+  measured = true;
+  await page.clock.fastForward(5_100);
+  await expect(page.locator("#codex-work-counts")).toHaveText("1 message · 2 tool calls");
+  await expect(page.locator("#codex-work-elapsed")).toContainText("this turn");
+  idle = true;
+  await page.clock.fastForward(5_100);
+  await expect(page.locator("#codex-status")).toHaveText("Idle");
+  await expect(page.locator("#codex-work-elapsed")).toContainText("idle");
+  await expect(page.getByRole("button", {name:"Send", exact:true})).toBeDisabled();
+  await expect(page.locator("#transcript .message.user")).toHaveText("Protected first message");
+  await expect(page.locator("#transcript .message.agent")).toHaveText("Completed response");
+  await page.getByRole("tab", {name:"Activity", exact:true}).click();
+  await expect(page.locator("#transcript .message")).toHaveText("Tool started");
+  await page.getByRole("tab", {name:"All", exact:true}).click();
+  await expect(page.locator("#transcript .message")).toHaveCount(3);
+  assert.deepEqual(pageErrors, []);
 }
 
 async function checkPostSendStop(page, baseURL, slug, order) {
@@ -303,6 +341,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   const activity = {currentState: "working", currentTurnId: turn};
   const stopOffer = {json: activity, headers: {"X-Workspace-Stop-Frontier": stopFrontier}};
   const withdrawOffer = order === "failed-activity" || order === "missing-offer";
+  if (withdrawOffer) await page.clock.install();
   await page.addInitScript(({trackBody, holdOffer, trackStopTimeout}) => {
     const fetch = window.fetch;
     if (trackStopTimeout) {
@@ -380,14 +419,13 @@ async function checkPostSendStop(page, baseURL, slug, order) {
 
   await page.goto(`${baseURL}/${slug}/`);
   const body = page.locator("body"), rows = page.locator("#transcript .message"), queue = page.locator("#queue-list li");
-  const send = page.getByRole("button", {name: "Send", exact: true}), stop = page.locator("#interrupt");
+  const send = page.locator("#message-send"), stop = page.locator("#interrupt");
   const queueNext = page.locator("#message-queue");
   const draft = page.locator("#message-form textarea");
   const scope = await body.getAttribute("data-conversation-scope");
   await expect(body).toHaveAttribute("data-protected-composer", "true");
   await expect(rows).toHaveText("Last settled answer");
   await expect(stop).toBeDisabled();
-  await page.locator("#queue-panel summary").click();
   await expect(queue).toContainText("Pending follow-up");
   await draft.fill("Start a turn");
   await send.click();
@@ -404,7 +442,8 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   }
   if (withdrawOffer) {
     historyReply.resolve({json: readOnly});
-    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.clock.fastForward(5_100);
+    await expect.poll(() => activityReads).toBe(2);
     await expect(stop).toBeDisabled();
     assert.deepEqual(stops, []);
     console.log(`Mounted post-Send Stop: ${order} cleared the action`);
@@ -415,10 +454,14 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   } else if (order === "scope-change") {
     await page.evaluate(() => { document.body.dataset.conversationScope = "0".repeat(64); });
   } else if (order !== "click") {
-    historyReply.resolve(order === "retired" ? {status: 404, json: {code: "conversation_scope_retired"}} : {status: 404});
+    historyReply.resolve(order === "retired" ? {status: 404, json: {code: "conversation_scope_retired"}} :
+      {status: order === "history-first" ? 503 : 404});
   }
 
-  if (order !== "click") {
+  if (order === "history-first") {
+    await expect(rows).toHaveText("Last settled answer");
+    await expect(draft).toHaveValue("");
+  } else if (order !== "click") {
     await expect(rows).toHaveCount(0);
     await expect(queue).toHaveCount(0);
   }
@@ -444,9 +487,10 @@ async function checkPostSendStop(page, baseURL, slug, order) {
     await expect.poll(async () => (await read()).complete, {timeout: 6500}).toBe(true);
   } else if (order === "superseded") {
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-    await expect.poll(() => observed.evaluate(signal => signal.reason?.name)).toBe("AbortError");
-    await expect(stop).toBeEnabled();
+    assert.equal(await observed.evaluate(signal => signal.aborted), false);
+    assert.equal(activityReads, 1, "focus joins the outstanding activity read");
     activityReply.resolve(stopOffer);
+    await expect(stop).toBeEnabled();
   } else if (order === "scope-change-pending") {
     activityReply.resolve(stopOffer);
     await expect.poll(async () => (await read()).complete).toBe(true);
@@ -482,11 +526,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   if (order === "click") {
     assert((await page.evaluate(prior => window.fixtureTimeouts.slice(prior), priorTimeouts)).includes(35000));
   }
-  const frontier = order === "superseded" ? "d".repeat(32) : stopFrontier;
-  assert.deepEqual(stops, [{method: "POST", body: {}, scope, frontier}]);
-  if (delayed || order === "superseded") {
-    assert.equal(activityReads, order === "superseded" ? 2 : 1);
-  }
+  assert.deepEqual(stops, [{method: "POST", body: {}, scope, frontier: stopFrontier}]);
   assert.equal(sends.length, 1);
   console.log(`Mounted post-Send Stop: ${order} sent one exact scoped interrupt`);
 }
@@ -573,6 +613,9 @@ async function checkFileDelivery(page, baseURL, slug) {
   const replyToMessage = () => page.waitForResponse(response => response.url().endsWith("/message"));
   const send = page.getByRole("button", {name: "Send", exact: true});
   const check = page.getByRole("button", {name: "Check delivery", exact: true});
+  // Keep the native fixture's two scripted contacts specific to Send and
+  // passive delivery lookup while the mounted status uses its own lane.
+  await page.route("**/activity", route => route.fulfill({json: {currentState: "idle", observedAtMs: Date.now()}}));
   await page.goto(`${baseURL}/${slug}/`);
   await expect(page.getByRole("button", {name: "Add attachments"})).toBeEnabled();
   await page.locator('#message-form input[type="file"]').setInputFiles({
@@ -618,7 +661,7 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
   await page.goto(url);
   await expect(page.locator("#transcript .message")).toHaveCount(2);
   await expect(page.locator("#message-form, #message-send")).toHaveCount(0);
-  await expect(page.locator("#protected-lead-activity [data-worker-activity]")).toHaveText("Idle");
+  await expect(page.locator("#codex-status")).toHaveText("Idle");
   await expect(check).toBeHidden();
   // Seed the durable attempt saved by the write-mode tab before the lost reply.
   await page.evaluate(async attempt => {
