@@ -90,9 +90,12 @@ reasoning dialog keeps its separate **Save** action.
 
 ## Managed lead settings
 
-On a qualified managed lead, **Settings** opens the provider controls,
-automatic goals, or both, according to the current grants. **Next turn**
-shows the writer's confirmed primary selection. **Fallback** describes the
+Use the pencil beside the message box to open Snajpagent settings. Eligible
+Solo sessions can change the next turn’s provider, model and reasoning effort.
+Fixed sessions show their saved model and reasoning effort. To change
+automatic goals, use **Settings → Automation**.
+
+**Next turn** shows the writer's confirmed primary selection. **Fallback** describes the
 frozen launch configuration. **Local readiness** describes the gateway key
 reference and the workspace's subscription enrollment when the portal can
 verify them. The portal leaves enrollment to the native command line.

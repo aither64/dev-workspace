@@ -1180,12 +1180,18 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	installed := s.config.SnajpagentNew
 	managedGoals = managedGoals && (lead.receipt.Request.Team == nil || installed.checkNativeTeamGoals(ctx) == nil)
 	operator := managedGoals && s.verifySnajpagentGoalOperator(ctx) == nil
-	providerSettings := ""
-	if runtime.provider != nil && lead.custody.Spec.Worker.AllowPrimarySelection &&
-		s.checkSnajpagentProviderOperator(ctx, false) == nil {
-		ref := lead.audience.handle.Conversation
-		providerSettings = planDigest("snajpagent-provider-v1\x00" + ref.Session.Incarnation +
-			ref.Incarnation + lead.audience.handle.Generation + lead.audience.receiptSHA256)
+	var providerSettings, settingsModel, settingsEffort string
+	request := lead.receipt.Request
+	selectable := runtime.provider != nil && lead.custody.Spec.Worker.AllowPrimarySelection
+	fixed := !lead.custody.Spec.Worker.AllowPrimarySelection && request.Model != "" && request.Effort != ""
+	if (selectable || fixed) && s.checkSnajpagentProviderOperator(ctx, false) == nil {
+		if selectable {
+			ref := lead.audience.handle.Conversation
+			providerSettings = planDigest("snajpagent-provider-v1\x00" + ref.Session.Incarnation +
+				ref.Incarnation + lead.audience.handle.Generation + lead.audience.receiptSHA256)
+		} else {
+			settingsModel, settingsEffort = request.Model, request.Effort
+		}
 	}
 	data := pageData{
 		ProtectedLead: true, ProtectedNavigation: trackingErr == nil, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
@@ -1204,6 +1210,8 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		ProtectedGoalField:        managedGoals && installed != nil && installed.CheckGoalField != nil && installed.CheckGoalField(ctx) == nil,
 		ProtectedGoalAccounting:   managedGoals,
 		ProtectedProviderSettings: providerSettings,
+		ProtectedSettingsModel:    settingsModel,
+		ProtectedSettingsEffort:   settingsEffort,
 		ProtectedProviderWrite:    providerSettings != "" && s.checkSnajpagentProviderOperator(ctx, true) == nil,
 		ForkAvailable:             runtime.services.protected.admitForkTransfer != nil,
 		ForkInheritsSettings:      runtime.services.protected.admitForkTransfer != nil,

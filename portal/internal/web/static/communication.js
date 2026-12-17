@@ -9,7 +9,6 @@
   const currentScope = () => nativeContact ? panel.dataset.communicationScope : body.dataset[scopeKey];
   const scope = currentScope();
   if (!slug || !scope || (!nativeContact && !["codex", "pi"].includes(backend)) || (member && member !== "lead")) return;
-  const settingsDialog = nativeContact ? panel.closest("dialog") : null;
   const url = `/api/sessions/${encodeURIComponent(slug)}/communication`;
   const warning = panel?.querySelector("[data-communication-warning]");
   const selector = panel?.querySelector("select");
@@ -18,7 +17,7 @@
   const transcriptWarning = document.getElementById("session-communication-warning");
   let filter = document.querySelector("[data-transcript-filter][aria-selected=true]")?.dataset.transcriptFilter;
   const transcriptVisible = () => !nativeContact && (!document.body.dataset.selectedMember || document.body.dataset.selectedMember === "lead") && ["all", "sessions"].includes(filter) && document.getElementById("codex")?.classList.contains("active");
-  const settingsVisible = () => nativeContact ? settingsDialog?.open : panel && !panel.hidden && document.getElementById("settings")?.classList.contains("active");
+  const settingsVisible = () => panel && !panel.hidden && document.getElementById("settings")?.classList.contains("active");
   let active = true;
   const current = () => active && body.dataset.session === slug && body.dataset.sessionBackend === backend &&
     (body.dataset.selectedMember || "") === member && currentScope() === scope;
@@ -118,7 +117,7 @@
     allow.addEventListener("click", () => { if (selector.value) mutate({action: "allow", peer: selector.value}, allow); });
   }
   const observer = panel ? new MutationObserver(() => refresh()) : null;
-  const observeSettings = () => observer?.observe(settingsDialog || panel, {attributes: true, attributeFilter: [nativeContact ? "open" : "hidden"]});
+  const observeSettings = () => observer?.observe(panel, {attributes: true, attributeFilter: ["hidden"]});
   observeSettings();
   const refresh = () => {
     if (!visible()) {

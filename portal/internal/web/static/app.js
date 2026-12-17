@@ -2102,6 +2102,46 @@
     return {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab};
   };
 
+  const mountSettingsTabs = (page, browser) => {
+    const settingsTabs = [...page.querySelectorAll("[data-settings-tab]")];
+    const activateSettingsTab = name => {
+      settingsTabs.forEach(tab => {
+        const selected = tab.dataset.settingsTab === name;
+        tab.classList.toggle("active", selected);
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        page.getElementById(tab.getAttribute("aria-controls")).hidden = !selected;
+      });
+    };
+    settingsTabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => {
+        activateSettingsTab(tab.dataset.settingsTab);
+        // Preserve the tab bar's position instead of scrolling to the panel.
+        const oldURL = browser.location.href;
+        const hash = `#settings-${tab.dataset.settingsTab}`;
+        if (browser.location.hash !== hash) browser.history.pushState(null, "", hash);
+        browser.dispatchEvent(new browser.HashChangeEvent("hashchange", {oldURL, newURL: browser.location.href}));
+      });
+      tab.addEventListener("keydown", event => {
+        const next = event.key === "ArrowRight" ? (index + 1) % settingsTabs.length :
+          event.key === "ArrowLeft" ? (index + settingsTabs.length - 1) % settingsTabs.length :
+            event.key === "Home" ? 0 : event.key === "End" ? settingsTabs.length - 1 : -1;
+        if (next < 0) return;
+        event.preventDefault(); settingsTabs[next].click(); settingsTabs[next].focus();
+      });
+    });
+    return () => {
+      const {hash} = browser.location;
+      const category = hash === "#communication" ? "communication" : hash.slice("#settings-".length);
+      if ((hash === "#communication" || hash.startsWith("#settings-")) &&
+          settingsTabs.some(tab => tab.dataset.settingsTab === category)) {
+        activateSettingsTab(category);
+        return true;
+      }
+      return false;
+    };
+  };
+
   const mountProtectedNavigation = ({page, browser, assets, request, slug, scope, current, retire}) => {
     const element = page.getElementById("repositories");
     const scopedRequest = async (path, options = {}) => {
@@ -2375,46 +2415,56 @@
 
   function mountProtectedSettings({page, browser, assets, current, slug, scope, request, fetchRequest}) {
     const dialog = page.getElementById("codex-settings-dialog");
-    if (!dialog) return null;
+    const trigger = page.getElementById("codex-settings-open");
+    const summary = page.getElementById("codex-settings-summary");
     const providerPanel = page.getElementById("codex-settings-provider");
-    const automationPanel = page.getElementById("codex-settings-automation");
-    const providerTab = page.getElementById("codex-settings-provider-tab");
-    const automationTab = page.getElementById("codex-settings-automation-tab");
-    const active = () => current() && dialog.open;
+    const settings = page.getElementById("settings");
+    const automation = page.getElementById("settings-automation");
+    const active = () => current() && dialog?.open;
+    const policyActive = () => current() && !page.hidden && settings?.classList.contains("active") && automation && !automation.hidden;
     const options = init => {
       const headers = new Headers(init?.headers);
       headers.set("X-Workspace-Conversation-Scope", scope);
       return {...init, headers, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store"};
     };
     let policy = null, worker = null, providerSetup = null, catalogRead = 0, openGeneration = 0;
+    let policyVisible = false, summaryRead = null;
     const updatePolicy = () => {
-      if (active() && automationPanel && !automationPanel.hidden) void policy?.refresh();
+      if (policyActive()) void policy?.refresh();
     };
-    const selectPanel = automation => {
-      if (!providerTab || !automationTab) return;
-      providerPanel.hidden = automation;
-      automationPanel.hidden = !automation;
-      providerTab.setAttribute("aria-pressed", String(!automation));
-      automationTab.setAttribute("aria-pressed", String(automation));
-      providerTab.classList.toggle("active", !automation);
-      automationTab.classList.toggle("active", automation);
-      if (automation) updatePolicy();
+    const selectPolicy = () => {
+      const visible = Boolean(policyActive());
+      if (visible === policyVisible) return;
+      policyVisible = visible;
+      if (visible) updatePolicy();
       else policy?.suspend();
     };
-    providerTab?.addEventListener("click", () => selectPanel(false));
-    automationTab?.addEventListener("click", () => selectPanel(true));
-    if (automationPanel) void loadGoalPolicy().then(({mountGoalPolicyView}) => {
-      if (!current()) return;
-      policy = mountGoalPolicyView({document: page, path: `/codex/conversations/${encodeURIComponent(slug)}/goal-policy`,
-        isCurrent: active, canChange: () => active() && !automationPanel.hidden,
-        pendingMessage: "The automatic goal setting is pending. Wait for the current turn to finish or use Stop, then select Retry change.",
-        request: async (target, init) => {
-          const value = await request(target, options(init));
-          policy.setIdle(active() && value.idle === true);
-          return value;
-        }});
-      updatePolicy();
-    });
+    if (automation) {
+      page.addEventListener("session-section-change", selectPolicy);
+      browser.addEventListener("focus", () => {
+        if (policyVisible) updatePolicy();
+        else selectPolicy();
+      });
+      browser.addEventListener("pageshow", selectPolicy);
+      void loadGoalPolicy().then(({mountGoalPolicyView}) => {
+        if (!current()) return;
+        policy = mountGoalPolicyView({document: page, path: `/codex/conversations/${encodeURIComponent(slug)}/goal-policy`,
+          isCurrent: policyActive, canChange: policyActive,
+          pendingMessage: "The automatic goal setting is pending. Wait for the current turn to finish or use Stop, then select Retry change.",
+          request: async (target, init) => {
+            const value = await request(target, options(init));
+            if (policyActive() && !init?.signal?.aborted) policy.setIdle(value.idle === true);
+            return value;
+          }});
+        updatePolicy();
+      }).catch(() => {
+        if (!current()) return;
+        page.getElementById("goal-policy").hidden = false;
+        const status = page.getElementById("goal-policy-status");
+        status.textContent = "Automatic goal settings are unavailable.";
+        status.hidden = false;
+      });
+    }
     if (providerPanel) {
       const provider = page.getElementById("codex-provider");
       const model = page.getElementById("codex-model");
@@ -2479,8 +2529,14 @@
         }
       };
       const renderModels = () => {
-        select(model, catalog.map(value => ({value:value.model, label:value.displayName || value.model})), draft?.model);
-        select(effort, efforts().map(value => ({value:value.reasoningEffort, label:value.reasoningEffort})), draft?.reasoningEffort);
+        const models = catalog.map(value => ({value:value.model, label:value.displayName || value.model}));
+        const reasoning = efforts().map(value => ({value:value.reasoningEffort, label:value.reasoningEffort}));
+        if (!writable && draft) {
+          models.push({value: draft.model, label: draft.model});
+          reasoning.push({value: draft.reasoningEffort, label: draft.reasoningEffort});
+        }
+        select(model, models, draft?.model);
+        select(effort, reasoning, draft?.reasoningEffort);
         render();
       };
       const readTargetModels = async () => {
@@ -2496,9 +2552,21 @@
         }
       };
       const providerClient = assets.createConversationClient({id: slug, basePath: "/codex", fetch: (path, init) => {
-        if (!active()) return Promise.reject(new Error("Conversation backend is unavailable"));
+        if (!current()) return Promise.reject(new Error("Conversation backend is unavailable"));
         return fetchRequest(path, options(init));
       }});
+      const renderSummary = value => {
+        if (!summary || !current() || !value?.providerId || !value.model || !value.reasoningEffort ||
+            !Array.isArray(value.choices)) return;
+        const label = value.choices.find(choice => choice.id === value.providerId)?.label || value.providerId;
+        summary.textContent = [label, value.model, value.reasoningEffort].join(" · ");
+      };
+      if (summary) {
+        const read = summaryRead = new AbortController();
+        void providerClient.workerProvider({signal: read.signal}).then(value => {
+          if (summaryRead === read && !read.signal.aborted) renderSummary(value);
+        }).catch(() => {}).finally(() => { if (summaryRead === read) summaryRead = null; });
+      }
       let storage;
       try {storage = browser.sessionStorage;} catch (_) {}
       providerSetup = import("/static/codex-providers.js?v=14").then(({createExplicitWorkerProviderSettings}) => {
@@ -2509,6 +2577,7 @@
             const previous = state;
             state = next;
             if (next.current && next.current !== previous.current) {
+              renderSummary(next.current);
               if (!draft || next.receipt?.state === "completed") draft = {...next.current};
               select(provider, next.current.choices.map(value => ({value:value.id, label:value.label})), draft.providerId);
               void readTargetModels();
@@ -2535,25 +2604,32 @@
         draft = null; catalog = []; state = {}; renderModels();
       });
     }
-    const suspend = () => {
+    const closeProvider = () => {
       ++openGeneration;
       ++catalogRead;
-      worker?.close(); policy?.suspend();
+      worker?.close();
     };
-    page.getElementById("codex-settings-open")?.addEventListener("click", async () => {
-      if (!current() || dialog.open) return;
+    if (trigger && dialog) trigger.disabled = false;
+    trigger?.addEventListener("click", async () => {
+      if (!current() || !dialog || dialog.open) return;
+      summaryRead?.abort();
+      summaryRead = null;
       const opening = ++openGeneration;
       dialog.showModal();
-      updatePolicy();
-      if (!providerSetup) return;
       await providerSetup;
-      if (opening === openGeneration && active()) void worker.open();
+      if (opening === openGeneration && active()) void worker?.open();
     });
     page.getElementById("codex-settings-close")?.addEventListener("click", () => dialog.close());
-    dialog.addEventListener("close", suspend);
+    dialog?.addEventListener("close", closeProvider);
     return {suspend() {
-      if (dialog.open) dialog.close();
-      suspend();
+      summaryRead?.abort();
+      summaryRead = null;
+      if (dialog?.open) dialog.close();
+      closeProvider();
+      policyVisible = false;
+      policy?.suspend();
+      if (!current() && trigger) trigger.disabled = true;
+      if (!current() && summary) summary.textContent = "Settings unavailable";
     }, refresh: updatePolicy};
   }
 
@@ -3621,7 +3697,9 @@
     }
     const rail = mountSessionRail(page, browser);
     const tabs = rail.sessionTabs.map(tab => tab.dataset.sessionTab);
-    const selectSection = () => rail.activateSessionTab(sessionTabFromLocation(browser.location, tabs, rail.defaultSessionTab));
+    const activateSettingsHash = mountSettingsTabs(page, browser);
+    const selectSection = () => rail.activateSessionTab(activateSettingsHash() ? "settings" :
+      sessionTabFromLocation(browser.location, tabs, rail.defaultSessionTab));
     browser.addEventListener("hashchange", selectSection);
     browser.addEventListener("popstate", selectSection);
     selectSection();
@@ -7167,33 +7245,7 @@
   });
 
   const {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab} = mountSessionRail(document, window);
-  const settingsTabs = [...document.querySelectorAll("[data-settings-tab]")];
-  const activateSettingsTab = name => {
-    settingsTabs.forEach(tab => {
-      const selected = tab.dataset.settingsTab === name;
-      tab.classList.toggle("active", selected);
-      tab.setAttribute("aria-selected", String(selected));
-      tab.tabIndex = selected ? 0 : -1;
-      document.getElementById(tab.getAttribute("aria-controls")).hidden = !selected;
-    });
-  };
-  settingsTabs.forEach((tab, index) => {
-    tab.addEventListener("click", () => {
-      activateSettingsTab(tab.dataset.settingsTab);
-      // Preserve the tab bar's position instead of scrolling to the panel.
-      const oldURL = location.href;
-      const hash = `#settings-${tab.dataset.settingsTab}`;
-      if (location.hash !== hash) history.pushState(null, "", hash);
-      dispatchEvent(new HashChangeEvent("hashchange", {oldURL, newURL: location.href}));
-    });
-    tab.addEventListener("keydown", event => {
-      const next = event.key === "ArrowRight" ? (index + 1) % settingsTabs.length :
-        event.key === "ArrowLeft" ? (index + settingsTabs.length - 1) % settingsTabs.length :
-          event.key === "Home" ? 0 : event.key === "End" ? settingsTabs.length - 1 : -1;
-      if (next < 0) return;
-      event.preventDefault(); settingsTabs[next].click(); settingsTabs[next].focus();
-    });
-  });
+  const activateSettingsHash = mountSettingsTabs(document, window);
   const resourceTabs = [...document.querySelectorAll("[data-resource-tab]")];
   const activateResourceTab = name => {
     resourceTabs.forEach(tab => {
@@ -7223,11 +7275,8 @@
     if (child === "resources" || resourceTabs.some(tab => tab.dataset.resourceTab === child)) {
       activateResourceTab(child === "resources" ? "clusters" : child); activateSessionTab("resources"); return;
     }
-    const category = location.hash === "#communication" ? "communication" : location.hash.slice("#settings-".length);
-    if ((location.hash === "#communication" || location.hash.startsWith("#settings-")) &&
-        settingsTabs.some(tab => tab.dataset.settingsTab === category)) {
-      activateSettingsTab(category); activateSessionTab("settings");
-    } else activateSessionTab(sessionTabFromLocation(
+    if (activateSettingsHash()) activateSessionTab("settings");
+    else activateSessionTab(sessionTabFromLocation(
       location, sessionTabs.map(tab => tab.dataset.sessionTab), defaultSessionTab,
     ));
   };

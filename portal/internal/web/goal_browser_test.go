@@ -107,31 +107,6 @@ func TestGoalViewProjectionAndBrowser(t *testing.T) {
 			t.Fatal("new-session automatic management must remain outside collapsed Options after notifications")
 		}
 	}
-	policyOnly := httptest.NewRecorder()
-	server.render(policyOnly, "session", pageData{
-		Session:       &session.Summary{Manifest: session.Manifest{Slug: "goal-fixture"}},
-		ProtectedLead: true, SessionBackend: "snajpagent", GoalPolicySupported: true,
-	})
-	if markup := policyOnly.Body.String(); policyOnly.Code != http.StatusOK ||
-		strings.Count(markup, `id="codex-settings-dialog"`) != 1 ||
-		!strings.Contains(markup, `id="goal-policy"`) || strings.Contains(markup, `id="goal-strip"`) ||
-		strings.Contains(markup, `id="codex-provider"`) {
-		t.Fatal("protected automatic settings require only their own capability")
-	}
-	both := httptest.NewRecorder()
-	server.render(both, "session", pageData{
-		Session:       &session.Summary{Manifest: session.Manifest{Slug: "goal-fixture"}},
-		ProtectedLead: true, SessionBackend: "snajpagent", GoalPolicySupported: true,
-		ProtectedProviderSettings: strings.Repeat("a", 64), ProtectedProviderWrite: true,
-	})
-	if markup := both.Body.String(); both.Code != http.StatusOK ||
-		strings.Count(markup, `id="codex-settings-dialog"`) != 1 ||
-		!strings.Contains(markup, `id="codex-settings-provider-tab"`) ||
-		!strings.Contains(markup, `id="codex-settings-automation-tab"`) ||
-		!strings.Contains(markup, `id="goal-policy"`) ||
-		!strings.Contains(markup, `id="codex-settings-save"`) {
-		t.Fatal("provider and Automation must share one dialog and one Save")
-	}
 	args := []string{"--test", "goal_browser_test.cjs"}
 	if os.Getenv("PORTAL_BROWSER_TEST") == "1" {
 		browserServer := httptest.NewTLSServer(fixture)
@@ -164,5 +139,55 @@ func TestGoalViewProjectionAndBrowser(t *testing.T) {
 	}
 	if len(native.writes) != 1 || native.goal == nil || native.goal.Objective != "Create through the ordinary lead route" || native.goal.Status != codex.GoalActive || native.writes[0].Origin != codex.GoalOriginUser || native.writes[0].TokenBudget.Present {
 		t.Fatal("shipped manual creation did not reach exactly one scoped user/default-budget write", native.writes, native.goal)
+	}
+}
+
+func TestProtectedSettingsAndGoalPlacement(t *testing.T) {
+	s := newTestServer(t)
+	portal := s.Handler()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/parity-fixture/" {
+			portal.ServeHTTP(w, r)
+			return
+		}
+		mode := r.URL.Query().Get("mode")
+		data := pageData{
+			Session:       &session.Summary{Manifest: session.Manifest{Slug: "parity-fixture"}, Lifecycle: "active"},
+			ProtectedLead: true, ProtectedPaging: true, ProtectedNavigation: true,
+			SessionBackend: "snajpagent", ProtectedSend: true, ProtectedDirectKey: strings.Repeat("d", 64),
+			ConversationScope: strings.Repeat("a", 64), MaxMessageBytes: session.MaxMessageBytes,
+			GoalReadSupported: true, GoalWriteSupported: mode != "readonly", GoalPolicySupported: mode != "readonly",
+		}
+		switch mode {
+		case "editable":
+			data.ProtectedProviderSettings, data.ProtectedProviderWrite = strings.Repeat("b", 64), true
+		case "readonly":
+			data.ProtectedSettingsModel, data.ProtectedSettingsEffort = "fixed-model", "high"
+		}
+		s.render(w, "session", data)
+	})
+	for _, mode := range []string{"editable", "readonly", "policy"} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/parity-fixture/?mode="+mode, nil))
+		markup := w.Body.String()
+		if w.Code != http.StatusOK || strings.Count(markup, `id="session-tab-settings"`) != 1 ||
+			strings.Count(markup, `id="goal-strip"`) != 1 ||
+			(strings.Count(markup, `id="goal-policy"`) == 1) != (mode != "readonly") ||
+			(strings.Count(markup, `id="codex-settings-dialog"`) == 1) != (mode != "policy") ||
+			(strings.Count(markup, `id="codex-settings-save"`) == 1) != (mode == "editable") {
+			t.Fatalf("protected settings or goal headers are misplaced in %s mode", mode)
+		}
+	}
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		return
+	}
+	browser := httptest.NewTLSServer(handler)
+	defer browser.Close()
+	cmd := exec.CommandContext(t.Context(), "node", "--test-name-pattern=protected Settings and goal placement",
+		"goal_browser_test.cjs", browser.URL)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("protected settings and goal browser check: %v\n%s", err, output)
+	} else {
+		t.Log(string(output))
 	}
 }

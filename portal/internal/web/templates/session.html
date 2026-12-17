@@ -211,14 +211,7 @@
           <button id="settings-tab-communication" type="button" class="quiet" role="tab" aria-controls="communication" aria-selected="false" tabindex="-1" data-settings-tab="communication">Communication</button>
           {{end}}
         </div>
-        <section id="settings-general" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-general">
-        <section class="panel">
-          <h3>Session</h3>
-          <dl><dt>Sensitive</dt><dd data-session-sensitivity>{{if .Session.Sensitive}}Yes{{else}}No{{end}}</dd></dl>
-          <p class="muted">Sensitivity is set when the session is created.</p>
-        </section>
-
-        </section>
+        {{template "session-settings-general" .}}
         <section id="settings-automation" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-automation" hidden>
         {{template "session-goal-policy" .}}
         {{if and .HasConversation (eq .SessionBackend "codex")}}
@@ -564,15 +557,9 @@
 
 {{define "session-settings-popup"}}
   <dialog id="codex-settings-dialog" aria-labelledby="codex-settings-title"{{if .ProtectedProviderSettings}} data-provider-settings="{{.ProtectedProviderSettings}}" data-provider-write="{{.ProtectedProviderWrite}}"{{end}}>
-    <div class="section-heading"><h2 id="codex-settings-title">{{if .ProtectedLead}}Settings{{else}}{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings{{end}}</h2><button id="codex-settings-close" type="button" class="quiet" aria-label="Close settings">Close</button></div>
-    {{if and .ProtectedProviderSettings .GoalPolicySupported}}
-      <nav class="tabs" aria-label="Settings sections">
-        <button type="button" class="tab active" id="codex-settings-provider-tab" aria-controls="codex-settings-provider" aria-pressed="true">Provider</button>
-        <button type="button" class="tab" id="codex-settings-automation-tab" aria-controls="codex-settings-automation" aria-pressed="false">Automation</button>
-      </nav>
-    {{end}}
+    <div class="section-heading"><h2 id="codex-settings-title">{{if .ProtectedLead}}Snajpagent settings{{else}}{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings{{end}}</h2><button id="codex-settings-close" type="button" class="quiet" aria-label="Close settings">Close</button></div>
+    {{if .ProtectedProviderSettings}}<div id="codex-settings-provider">{{end}}
     {{if or (not .ProtectedLead) .ProtectedProviderSettings}}
-    {{if .ProtectedLead}}<div id="codex-settings-provider">{{end}}
       {{if .ProtectedLead}}<dl id="codex-provider-observations" hidden></dl>{{end}}
       <div id="codex-worker-provider"{{if not .ProtectedLead}} hidden{{end}}>
         <label>Provider<select id="codex-provider" disabled></select></label>
@@ -580,25 +567,23 @@
         <div id="codex-provider-status" class="lane-status" role="status" aria-live="polite"></div>
         <button id="codex-provider-save" type="button" disabled>Change provider</button>{{end}}
       </div>
-      <label>Model<select id="codex-model"{{if not .ProtectedLead}} data-model-select data-existing-settings="true"{{end}} required><option value="">Loading models…</option></select></label>
-      <label>Reasoning<select id="codex-effort"{{if not .ProtectedLead}} data-effort-select data-existing-settings="true"{{end}}><option value="">Loading efforts…</option></select></label>
+    {{end}}
+    {{if or (not .ProtectedLead) .ProtectedProviderSettings .ProtectedSettingsModel}}
+      <label>Model<select id="codex-model"{{if not .ProtectedLead}} data-model-select data-existing-settings="true"{{end}} required{{if .ProtectedSettingsModel}} disabled{{end}}>{{if .ProtectedSettingsModel}}<option>{{.ProtectedSettingsModel}}</option>{{else}}<option value="">Loading models…</option>{{end}}</select></label>
+      <label>Reasoning<select id="codex-effort"{{if not .ProtectedLead}} data-effort-select data-existing-settings="true"{{end}}{{if .ProtectedSettingsEffort}} disabled{{end}}>{{if .ProtectedSettingsEffort}}<option>{{.ProtectedSettingsEffort}}</option>{{else}}<option value="">Loading efforts…</option>{{end}}</select></label>
       {{if not .ProtectedLead}}<p class="muted">{{.TeamManagement.SettingsHelp}}</p>
       <button type="button" class="quiet" id="codex-daybreak" aria-describedby="codex-daybreak-help" hidden disabled>Enable Daybreak</button>
       <p class="muted" id="codex-daybreak-help" hidden></p>{{end}}
       <p id="codex-settings-status" class="lane-status" role="status"></p>
-      {{if .ProtectedLead}}<button id="codex-settings-check" type="button" class="quiet" hidden>Check status</button>{{end}}
+      {{if .ProtectedProviderSettings}}<button id="codex-settings-check" type="button" class="quiet" hidden>Check status</button>{{end}}
       {{if or (not .ProtectedLead) .ProtectedProviderWrite}}<button id="codex-settings-save" type="button" disabled>{{if .ProtectedLead}}Save{{else}}Save model and reasoning{{end}}</button>{{end}}
-    {{if .ProtectedLead}}</div>{{end}}
     {{end}}
-    {{if and .ProtectedLead .GoalPolicySupported}}
-      <div id="codex-settings-automation"{{if .ProtectedProviderSettings}} hidden{{end}}>{{template "session-goal-policy" .}}</div>
-    {{end}}
-    {{if .CommunicationScope}}{{template "session-communication-panel" .}}{{end}}
+    {{if .ProtectedProviderSettings}}</div>{{end}}
   </dialog>
 {{end}}
 
 {{define "session-communication-panel"}}
-  <section id="communication"{{if .CommunicationScope}} class="panel" data-communication-scope="{{.CommunicationScope}}"{{else}} class="settings-panel" hidden role="tabpanel" aria-labelledby="settings-tab-communication"{{end}}>
+  <section id="communication" class="settings-panel" hidden role="tabpanel" aria-labelledby="settings-tab-communication"{{if .CommunicationScope}} data-communication-scope="{{.CommunicationScope}}"{{end}}>
     <h2>Communication</h2>
     {{if .CommunicationScope}}<p>Allow the two leads to exchange messages over IRC. Either session can revoke access. Archiving or deleting either session ends access.</p>
     {{else}}<p>Allow this lead and another session's lead to exchange messages. Your approval here permits both directions until you revoke it or either session is archived.</p>{{end}}

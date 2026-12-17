@@ -1052,3 +1052,104 @@ test("goal detail metrics separate label/value rows and wrap on small screens", 
     }
   } finally { await browser.close(); }
 });
+
+
+test("protected Settings and goal placement matches the session workflow", {skip: !baseURL}, async () => {
+  const {chromium, expect} = require("@playwright/test");
+  const browser = await chromium.launch({headless: true, channel: "chromium"});
+  try {
+    for (const width of [1100, 360]) {
+      const page = await browser.newPage({ignoreHTTPSErrors: true, viewport: {width, height: 900}, hasTouch: width === 360});
+      page.setDefaultTimeout(5000);
+      const scope = "a".repeat(64), goalID = "0".repeat(31) + "1", secondID = "0".repeat(31) + "2";
+      const operations = [], policyChanges = [], goals = [], reads = [];
+      let modelReads = 0, policyReads = 0;
+      let idle = false, auto = false, selection = {revision: "settings-revision", providerId: "pool", inherited: false,
+        defaultProviderId: "", model: "primary-model", reasoningEffort: "high", choices: [{id: "pool", label: "Gateway"}]};
+      let rows = [goalID, secondID].map(id => ({id, status: "active", revision: "1", locked: false, turns: "0", parent: null, replacedBy: null}));
+      await page.route("**/codex/conversations/parity-fixture/**", async route => {
+        const request = route.request(), url = new URL(request.url()), method = request.method();
+        assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+        const operation = url.pathname.split("/parity-fixture/")[1];
+        switch (operation) {
+          case "worker-provider":
+            if (method === "GET") return route.fulfill({json: selection});
+            operations.push(request.postDataJSON());
+            selection = {...selection, revision: "new-revision", model: "other-model", reasoningEffort: "xhigh"};
+            return route.fulfill({json: {operationId: operations.at(-1).operationId, state: "completed", requested: operations.at(-1), applied: selection}});
+          case "worker-provider/models":
+            modelReads++;
+            assert.equal(url.searchParams.get("providerId"), "pool");
+            return route.fulfill({json: [
+              {model: "primary-model", supportedReasoningEfforts: [{reasoningEffort: "high"}]},
+              {model: "other-model", supportedReasoningEfforts: [{reasoningEffort: "xhigh"}]},
+            ]});
+          case "goal-policy":
+            policyReads++;
+            if (method === "POST") {
+              policyChanges.push(request.postDataJSON()); auto = policyChanges.at(-1).enabled;
+            }
+            return route.fulfill({json: {enabled: auto, idle, pending: false}});
+          case "goal":
+            assert.equal(url.searchParams.get("view"), "directory");
+            if (method === "POST") {
+              goals.push(request.postDataJSON());
+              rows = rows.map(row => row.id === secondID ? {...row, status: "paused"} : row);
+              return route.fulfill({json: {id: secondID, scope: "goal-revision"}});
+            }
+            reads.push(url.searchParams);
+            return route.fulfill({json: {scope: "goal-revision", goals: rows, next: null}});
+          default:
+            return route.fulfill({status: 409, json: {error: "Fixture observation unavailable"}});
+        }
+      });
+      await page.goto(`${baseURL}/parity-fixture/?mode=editable`);
+      await expect(page.locator("#message-form .composer-controls #codex-settings-open")).toBeEnabled();
+      await expect(page.locator("#codex-settings-summary")).toHaveText("Gateway · primary-model · high");
+      assert.equal(modelReads, 0);
+      assert.equal(policyReads, 0);
+      await page.locator("#codex-settings-open").click();
+      const settings = page.getByRole("dialog", {name: "Snajpagent settings"});
+      await expect(settings).toBeVisible();
+      await settings.getByLabel("Model").selectOption("other-model");
+      await settings.getByLabel("Reasoning").selectOption("xhigh");
+      await settings.getByRole("button", {name: "Save", exact: true}).click();
+      await expect(settings.getByRole("status").last()).toHaveText("Settings change confirmed.");
+      assert.deepEqual(operations.map(({operationId, ...body}) => body), [
+        {expectedRevision: "settings-revision", providerId: "pool", model: "other-model", reasoningEffort: "xhigh"},
+      ]);
+      await settings.getByRole("button", {name: "Close settings"}).click();
+      await expect(page.locator("#codex-settings-summary")).toHaveText("Gateway · other-model · xhigh");
+      await page.locator("#session-tab-settings").click();
+      await page.locator("#settings-tab-automation").click();
+      const policy = page.locator("#settings-automation #goal-policy-enabled");
+      await expect(policy).toBeVisible();
+      await expect(policy).toBeDisabled();
+      assert.deepEqual(policyChanges, []);
+      idle = true;
+      await page.locator("#settings-tab-general").click();
+      await page.locator("#settings-tab-automation").click();
+      await expect(policy).toBeEnabled();
+      await policy.click();
+      await expect(policy).toBeChecked();
+      assert.deepEqual(policyChanges, [{enabled: true, expectedEnabled: false, expectedPending: false}]);
+      await page.locator("#session-tab-codex").click();
+      assert.deepEqual(reads, []);
+      await page.locator("#message-form #goal-strip").click();
+      const goalDialog = page.getByRole("dialog", {name: "Goals"});
+      await expect(goalDialog.getByRole("button", {name: "Set goal"})).toBeEnabled();
+      await goalDialog.getByRole("combobox").selectOption(secondID);
+      await goalDialog.getByRole("button", {name: "Pause", exact: true}).click();
+      await expect(goalDialog.getByRole("button", {name: "Resume", exact: true})).toBeVisible();
+      assert.deepEqual(goals, [{action: "pause", id: secondID, scope: "goal-revision"}]);
+      assert(reads.every(query => !query.has("field")));
+      await page.goto(`${baseURL}/parity-fixture/?mode=readonly`);
+      await page.locator("#codex-settings-open").click();
+      await expect(settings.getByLabel("Model")).toBeDisabled();
+      await expect(settings.getByLabel("Model")).toHaveValue("fixed-model");
+      await expect(settings.getByLabel("Reasoning")).toHaveValue("high");
+      await expect(settings.getByRole("button", {name: "Save", exact: true})).toHaveCount(0);
+      await page.close();
+    }
+  } finally { await browser.close(); }
+});

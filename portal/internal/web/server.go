@@ -388,6 +388,8 @@ type pageData struct {
 	ProtectedGoalField                bool
 	ProtectedGoalAccounting           bool
 	ProtectedProviderSettings         string
+	ProtectedSettingsModel            string
+	ProtectedSettingsEffort           string
 	ProtectedProviderWrite            bool
 	TeamIRCMember, TeamIRCGeneration  string
 	TeamIRCSaved, TeamIRCAutomatic    bool
