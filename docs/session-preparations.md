@@ -197,10 +197,15 @@ open Options and enter a custom short name. If you attach files without a
 request, enter a custom short name. If automatic naming fails, try again or
 enter a name yourself.
 
-The tab keeps a draft with the selected gateway and starting team. If that gateway
-becomes unavailable before submission, copy the text to start a separate
-request or reload the tab when the gateway is available again. To recover a
-submitted request, keep the original tab and use Recover saved request.
+The tab keeps a draft with the selected provider and starting team. If that
+provider becomes unavailable before submission, copy the text to start a
+separate request or reload the tab when the provider is available again. To
+recover a submitted request, keep the original tab and use Recover saved request.
+
+If Pi provider settings have changed, check the selected provider, team, model,
+and Thinking, then choose **Use current provider settings** in the draft. The
+form keeps the request ID and attachments. A submitted request becomes editable
+only when the portal confirms it rejected that exact selection before acceptance.
 
 For a managed team, leaving both lead settings empty uses the installed team
 defaults captured by admission. Model discovery is needed to offer new explicit

@@ -811,6 +811,85 @@ async function automaticTeamRoom(page) {
       await managedNewControls(page, process.argv[4]);
       return;
     }
+    if (process.argv[3] === "pi-direct") {
+      const form = page.locator("#new-session-form");
+      const backend = form.locator("[name=backend]"), provider = form.locator("[name=provider]");
+      const team = form.locator("[name=team]"), thinking = form.locator("[name=effort]");
+      const daybreak = form.getByLabel("Enable Daybreak for the lead and starting team");
+      const submit = form.getByRole("button", {name: "Create session", exact: true});
+      const review = form.getByRole("button", {name: "Use current provider settings"});
+      const draft = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), draftKey);
+      const bodies = [];
+      await page.route("**/api/index-status*", route => route.fulfill({json: {sessions: [], operations: [], authoritative: true}}));
+      await page.route("**/api/codex-providers*", route => route.fulfill({json: {
+        default: "codex-lb", providers: [{id: "codex-lb", label: "codex-lb"}],
+      }}));
+      await page.route("**/api/models*", route => route.fulfill({json: []}));
+      await page.route("**/api/upload-drafts", route => route.fulfill({status: 503, json: {error: "Fixture has no files"}}));
+      await page.route("**/sessions", route => {
+        const fields = new URLSearchParams(route.request().postData());
+        bodies.push(fields);
+        if (bodies.length > 1) return route.fulfill({status: 503, json: {error: "Fixture keeps the exact request"}});
+        return route.fulfill({status: 409, json: {requestId: fields.get("clientRequestId"),
+          code: "preparation_pi_settings_stale", piProviderDigest: fields.get("piProviderDigest"),
+          error: "Pi provider settings have changed. Review your selection."}});
+      });
+      await page.goto(baseURL + "/fixture/pi-form?previous=1");
+      await backend.selectOption("pi");
+      await expect(provider).toHaveValue("codex-lb");
+      await expect(daybreak).toBeHidden();
+      await provider.selectOption("openai");
+      await expect(daybreak).toBeVisible();
+      await expect(daybreak).not.toBeChecked();
+      await expect(team).toHaveValue("lead_reviewed");
+      await daybreak.check();
+      await form.locator("[name=goal]").fill("Review the Pi team's settings");
+      await page.reload({waitUntil: "domcontentloaded"});
+      await expect(provider).toHaveValue("openai");
+      await expect(team).toHaveValue("lead_reviewed");
+      await expect(daybreak).toBeChecked();
+      await expect(thinking).toHaveValue("xhigh");
+      const reloaded = page.waitForEvent("framenavigated", frame => frame === page.mainFrame());
+      await submit.click();
+      await reloaded;
+      await expect.poll(() => bodies.length).toBe(1);
+      await expect(backend).toBeEnabled();
+      await expect.poll(async () => (await draft()).body).toBeNull();
+      const originalID = (await draft()).requestId;
+      assert.equal(bodies[0].get("piProviderDigest"), "d".repeat(64));
+      assert.equal(bodies[0].get("daybreak"), "true");
+
+      await page.goto(baseURL + "/fixture/pi-form");
+      await expect(review).toBeVisible();
+      await expect(review).toBeDisabled();
+      await expect(submit).toBeDisabled();
+      await provider.selectOption("codex-lb");
+      await expect(daybreak).toBeHidden();
+      await provider.selectOption("openai");
+      await expect(daybreak).toBeChecked();
+      await expect(review).toBeVisible();
+      await form.locator("summary").click();
+      await thinking.selectOption("high");
+      await expect(review).toBeEnabled();
+      await expect(submit).toBeDisabled();
+      assert.equal((await draft()).piProviderDigest, "d".repeat(64));
+      await review.click();
+      await expect(review).toBeHidden();
+      await expect(submit).toBeEnabled();
+      assert.equal((await draft()).requestId, originalID);
+      assert.equal((await draft()).piProviderDigest, "c".repeat(64));
+      assert.equal(bodies.length, 1);
+      await expect(provider).toHaveValue("openai");
+      await expect(daybreak).toBeChecked();
+      await submit.click();
+      await expect.poll(() => bodies.length).toBe(2);
+      const expected = new URLSearchParams(bodies[0]);
+      expected.set("effort", "high");
+      expected.set("piProviderDigest", "c".repeat(64));
+      assert.equal(bodies[1].toString(), expected.toString());
+      console.log("Pi direct default, opt-in and reload, exact stale refusal and explicit settings review passed.");
+      return;
+    }
     if (process.argv[3] === "attachment-controls") {
       const errors = [], bodies = [];
       page.on("pageerror", error => errors.push(error.message));
@@ -1064,6 +1143,8 @@ async function automaticTeamRoom(page) {
     await provider.selectOption("pool");
     await expect(model.locator("option[value=pool-marker]")).toHaveCount(1);
     await expect(provider).toHaveValue("pool");
+    await expect(daybreak).not.toBeChecked();
+    await daybreak.check();
     await expect.poll(()=>page.evaluate(key=>JSON.parse(sessionStorage.getItem(key)).provider,draftKey)).toBe("pool");
     await page.evaluate(()=>document.dispatchEvent(new CustomEvent("workspace-provider-changed")));
     await expect(model.locator("option[value=pool-marker]")).toHaveCount(1);
@@ -1077,8 +1158,10 @@ async function automaticTeamRoom(page) {
     await expect.poll(()=>page.evaluate(key=>JSON.parse(sessionStorage.getItem(key)).provider,draftKey)).toBe("openai");
     await expect(model.locator("option[value=pool-marker]")).toHaveCount(0);
     await expect(provider).toHaveValue("openai");
+    await expect(daybreak).not.toBeChecked();
     await provider.selectOption("");
     await expect.poll(()=>page.evaluate(key=>JSON.parse(sessionStorage.getItem(key)).provider,draftKey)).toBe("");
+    await expect(daybreak).toBeChecked();
     await model.selectOption("model-lead");
     await pair("model-lead", "high");
     await effort.selectOption("xhigh");

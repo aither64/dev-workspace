@@ -5292,7 +5292,7 @@ func TestPiNewSessionFormBrowser(t *testing.T) {
 	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
 		t.Skip("set PORTAL_BROWSER_TEST=1 for the existing Playwright fixture")
 	}
-	for _, mode := range []string{"pi-only", "attachment-controls"} {
+	for _, mode := range []string{"pi-only", "pi-direct", "attachment-controls"} {
 		t.Run(mode, func(t *testing.T) {
 			s := creationSettingsTestServer(t)
 			httpServer := httptest.NewUnstartedServer(nil)
@@ -5304,6 +5304,15 @@ func TestPiNewSessionFormBrowser(t *testing.T) {
 					data := pageData{CreationDate: "2026-11-13", AgentTeams: s.agentTeamsPage(), MaxMessageBytes: session.MaxMessageBytes}
 					if r.URL.Query().Get("unavailable") == "" {
 						data.PiCreation = &piCreationPage{Provider: "Builtin fixture", Digest: strings.Repeat("b", 64), Model: "model-lead", Thinking: "xhigh", ModelsJSON: `[{"model":"model-lead","label":"Lead model","thinking":["high","xhigh"]},{"model":"gpt-6.2-sol","label":"Solo model","thinking":["high"]}]`}
+						if mode == "pi-direct" {
+							digest, effort := strings.Repeat("c", 64), "high"
+							if r.URL.Query().Get("previous") == "1" {
+								digest, effort = strings.Repeat("d", 64), "xhigh"
+							}
+							data.PiCreation.ProviderOptionsJSON = fmt.Sprintf(`{"defaultProvider":"codex-lb","providers":[
+								{"id":"codex-lb","label":"codex-lb","daybreak":false,"piProviderDigest":%q,"defaultModel":"model-lead","defaultEffort":"xhigh","models":[{"model":"model-lead","supportedReasoningEfforts":[{"reasoningEffort":"xhigh"}]}]},
+								{"id":"openai","label":"Codex subscription","daybreak":true,"piProviderDigest":%q,"defaultModel":"model-lead","defaultEffort":%q,"models":[{"model":"model-lead","supportedReasoningEfforts":[{"reasoningEffort":%q}]}]}]}`, data.PiCreation.Digest, digest, effort, effort)
+						}
 					}
 					s.render(w, "index", data)
 					return
