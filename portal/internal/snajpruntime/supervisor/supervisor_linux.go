@@ -173,6 +173,12 @@ func ReadNativeDirectMarker(app string) (bool, error) {
 	return readManagedMarker(app, "snajpagent-native-direct.json", "{\"schema\":1,\"native_direct_contract\":1}\n", true)
 }
 
+// ReadNativeFileContinuityMarker checks the package proof for retaining
+// private file input through managed shutdown and Resume.
+func ReadNativeFileContinuityMarker(app string) (bool, error) {
+	return readManagedMarker(app, "snajpagent-native-file-continuity.json", "{\"schema\":1,\"native_file_continuity_contract\":1}\n", true)
+}
+
 // ReadFixedPrimarySelectionMarker checks qualification for the Full lead writer.
 func ReadFixedPrimarySelectionMarker(app string) (bool, error) {
 	return readManagedMarker(app, "snajpagent-native-team-primary-selection.json", "{\"schema\":1,\"native_team_primary_selection_contract\":1}\n", true)

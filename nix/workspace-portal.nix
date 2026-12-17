@@ -106,12 +106,21 @@ let
       teamFallback = true;
       directSubscription = true;
     };
+    "013582ae032b62ecdecdeb9f47a594e400010930" = {
+      sha256 = "206153dfdad41c803852b7dcf0fe5461da56433d971ee32c308a40ac49a3c1da";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+    };
   };
   nativeProof =
     if managedSessionPackage == null then { }
     else nativeProofs.${managedSessionPackage.sourceRevision} or { };
   nativeTeamFallbackQualified = nativeTeamPackage != null
     && (nativeProof.teamFallback or false);
+  nativeFileContinuityQualified = managedSessionPackage != null
+    && (nativeProof.fileContinuity or false);
   # Qualify the exact packaged writer with the fixed-primary fixture on the
   # host before recording its digest and proof, as for the other xattr cases.
   nativeTeamPrimarySelectionQualified = nativeTeamPackage != null
@@ -1012,6 +1021,17 @@ buildGoModule ({
         direct_marker="$out/share/dev-workspace/snajpagent-native-direct.json"
         printf '%s\n' '{"schema":1,"native_direct_contract":1}' >"$direct_marker"
         chmod 0444 "$direct_marker"
+      )
+    ''}${lib.optionalString nativeFileContinuityQualified ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-managed-session.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${managedSessionPackage}/bin/snajpagent
+        printf '%s  %s\n' '${nativeProof.sha256}' "$out/bin/snajpagent" | \
+          ${coreutils}/bin/sha256sum --check
+        marker="$out/share/dev-workspace/snajpagent-native-file-continuity.json"
+        printf '%s\n' '{"schema":1,"native_file_continuity_contract":1}' >"$marker"
+        chmod 0444 "$marker"
       )
     ''}${lib.optionalString nativeTeamPrimarySelectionQualified ''
       (

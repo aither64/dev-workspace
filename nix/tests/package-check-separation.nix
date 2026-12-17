@@ -85,12 +85,16 @@ let
       && lib.hasInfix ''install -Dm444 "$goals_tmp/marker.json" "$out/share/dev-workspace/${nativeTeamGoalsMarker}"'' (lib.last stages);
   nativeTeamFallbackMarker = "snajpagent-native-team-fallback.json";
   nativeTeamFallbackProbe = "tests/test_managed_team_fallback.py";
-  nativeDirectRevision = "3fd5bbef2f160f4ef6cde9072206de9b4bc63056";
-  nativeDirectSHA256 = "56fbe69519c300297319b99ddcb495318be8bd43087df15e8508ad93b7e520cf";
-  nativeTeamFallbackSHA256 = {
+  fileContinuityRevision = "013582ae032b62ecdecdeb9f47a594e400010930";
+  fileContinuitySHA256 = "206153dfdad41c803852b7dcf0fe5461da56433d971ee32c308a40ac49a3c1da";
+  nativeDirectProofs = {
+    "3fd5bbef2f160f4ef6cde9072206de9b4bc63056" = "56fbe69519c300297319b99ddcb495318be8bd43087df15e8508ad93b7e520cf";
+    ${fileContinuityRevision} = fileContinuitySHA256;
+  };
+  nativeDirectSHA256 = nativeDirectProofs.${native.sourceRevision} or null;
+  nativeTeamFallbackSHA256 = (nativeDirectProofs // {
     "2b177b849d910b9a2857a747448f402af13d73de" = "01ed3d0b531221ce4728c510bfaa6357c6fc82f254b3fa2a8a59064b53a3a5b3";
-    ${nativeDirectRevision} = nativeDirectSHA256;
-  }.${native.sourceRevision} or null;
+  }).${native.sourceRevision} or null;
   hasNativeTeamFallbackProof = package:
     let
       installedBinary = builtins.unsafeDiscardStringContext "${native}/bin/snajpagent";
@@ -126,6 +130,18 @@ let
       && lib.hasInfix "sha256sum --check" (builtins.head stages)
       && lib.hasInfix '' '{"schema":1,"native_direct_contract":1}' >"$direct_marker"'' (lib.last stages)
       && lib.hasInfix ''chmod 0444 "$direct_marker"'' (lib.last stages);
+  nativeFileContinuityMarker = "snajpagent-native-file-continuity.json";
+  hasNativeFileContinuityProof = package:
+    let
+      installedBinary = builtins.unsafeDiscardStringContext "${native}/bin/snajpagent";
+      stages = lib.splitString nativeFileContinuityMarker package.postFixup;
+    in builtins.length stages == 2
+      && lib.hasInfix ''test -f "$out/share/dev-workspace/snajpagent-managed-session.json"'' (builtins.head stages)
+      && lib.hasInfix ''test "$(readlink "$out/bin/snajpagent")" = ${installedBinary}'' (builtins.head stages)
+      && lib.hasInfix '' '${fileContinuitySHA256}' "$out/bin/snajpagent" |'' (builtins.head stages)
+      && lib.hasInfix "sha256sum --check" (builtins.head stages)
+      && lib.hasInfix '' '{"schema":1,"native_file_continuity_contract":1}' >"$marker"'' (lib.last stages)
+      && lib.hasInfix ''chmod 0444 "$marker"'' (lib.last stages);
   downstreamManagedSession = package.override {
     snajpagentPackage = native;
     snajpagentManagedSessionRevision = native.sourceRevision;
@@ -312,7 +328,7 @@ assert !(lib.hasInfix nativeDirectMarker withNativeTeamGoals.postFixup);
 assert rejects (withNativeDirect.override { snajpagentManagedSessionRevision = null; });
 assert rejects (withNativeDirect.override { snajpagentNativeDirectRevision = wrongRevision; });
 assert rejects (withNativeDirect.override { snajpagentPackage = mismatchedNative; });
-assert if native.sourceRevision == nativeDirectRevision then
+assert if nativeDirectSHA256 != null then
   hasNativeDirectProof withNativeDirect && hasManagedSessionProof withNativeDirect
     && usesFixedNativeLink withNativeDirect && noTestInputs withNativeDirect
     && !(lib.hasInfix nativeTeamMarker withNativeDirect.postFixup
@@ -322,6 +338,10 @@ assert if native.sourceRevision == nativeDirectRevision then
     && hasNativeDirectProof withNativeTeamGoalsAndDirect
     && lib.hasInfix nativeTeamFallbackMarker withNativeTeamGoalsAndDirect.postFixup
 else rejects withNativeDirect;
+assert !lib.hasInfix nativeFileContinuityMarker package.postFixup;
+assert if native.sourceRevision == fileContinuityRevision then
+  hasNativeFileContinuityProof withManagedSession
+else !lib.hasInfix nativeFileContinuityMarker withManagedSession.postFixup;
 assert !(lib.hasInfix nativeTeamFallbackMarker withManagedSession.postFixup ||
   lib.hasInfix nativeTeamFallbackMarker withNativeTeam.postInstall);
 assert if nativeTeamFallbackSHA256 != null then

@@ -235,6 +235,14 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 			return errPortalServingSelection
 		}
 		return nil
+	}, CheckFileContinuity: func(ctx context.Context) error {
+		if err := check(ctx); err != nil {
+			return err
+		}
+		if supported, err := supervisor.ReadNativeFileContinuityMarker(app); err != nil || !supported {
+			return errPortalServingSelection
+		}
+		return ctx.Err()
 	}}, nil
 }
 

@@ -128,6 +128,9 @@ type SnajpagentPairedWriter struct {
 	PackageRoot string
 	Check       func(context.Context) error
 	Fresh       func(context.Context) error
+	// CheckFileContinuity revalidates the retained pair and its writer's file
+	// proof. The caller still joins the exact lead and its upload permission.
+	CheckFileContinuity func(context.Context) error
 }
 
 func (s *Server) snajpagentGatewayTurns() GatewayTurnsMode {
