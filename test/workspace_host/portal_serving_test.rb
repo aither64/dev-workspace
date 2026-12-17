@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'timeout'
 require_relative '../support/workspace_host_test_case'
 
 class WorkspaceHostTest < Minitest::Test
@@ -206,6 +207,32 @@ class WorkspaceHostTest < Minitest::Test
           ready.join
         end
       end
+    end
+  end
+
+  def test_paired_close_new_shares_transition_and_excludes_reservation
+    with_portal_serving_fixture(fresh: true) do |host, paths, commands|
+      host.send(:portal_serving, ['install'])
+      commands.clear
+      state = paths.fetch(:state)
+      serving = File.join(state, 'portal-serving')
+      writer = Digest::SHA256.hexdigest(paths.fetch(:serving))
+      closed = File.join(serving, "fixture-#{writer}.closed")
+
+      File.open(File.join(state, 'transition.lock'), File::RDONLY) do |transition|
+        assert(transition.flock(File::LOCK_SH | File::LOCK_NB))
+        File.open(File.join(serving, 'fixture.lock'), File::RDONLY) do |reservation|
+          assert(reservation.flock(File::LOCK_SH | File::LOCK_NB))
+          error = assert_raises(DevWorkspaceHost::Error) do
+            Timeout.timeout(2) { host.send(:portal_serving, ['close-new']) }
+          end
+          assert_match(/serving change is already in progress/, error.message)
+          refute(File.exist?(closed))
+        end
+        Timeout.timeout(2) { host.send(:portal_serving, ['close-new']) }
+        assert(File.file?(closed))
+      end
+      assert_empty(commands)
     end
   end
 

@@ -302,13 +302,17 @@ carry the original profile generation and use retained custody to select the
 helper.
 
 `portal-serving close-new` closes intake for that serving package while
-retaining its existing sessions and command routing. Reinstalling the same
-pair keeps New closed if you ran `portal-serving close-new`. A paired install
-opens fresh intake after recording verified readiness for that exact pair.
-If the install is interrupted before that record is saved, New stays held.
-On retry, the installer can verify an already healthy portal in place.
-`portal-serving restore` requires an exclusive inventory that proves the
-serving package has no retained writer dependencies. Startup compensation
+retaining its existing sessions and command routing. If a fresh reservation
+holds the workspace serving lock, retry after the reservation finishes.
+Reinstalling the same pair keeps New closed. A paired install opens fresh
+intake after recording verified readiness for that exact pair. If the install
+is interrupted before that record is saved, New stays held. On retry, the
+installer can verify an already healthy portal in place.
+
+Paired `portal-serving restore` takes the exclusive transition lock.
+Restore requires proof that no retained session or reservation depends on the
+paired writer. Stop all IRC rooms through their normal lifecycle before
+attempting restore, even if you expect it to refuse. Startup compensation
 restores both the instance unit and command links. Keep both package roots
 available through completion and recovery.
 

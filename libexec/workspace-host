@@ -2204,9 +2204,9 @@ module DevWorkspaceHost
       action = argv.fetch(0)
       declaration, unit, unit_file, unit_link = portal_serving_declaration
       paired = declaration['freshManagedNew'] == true
-      # Withdraw a paired writer only under the exclusive inventory lock.
-      # The portal needs a shared transition lock before it binds its socket.
-      mode = paired && action != 'install' ? File::LOCK_EX : File::LOCK_SH
+      # Paired restore needs an exclusive inventory. Closing New uses the
+      # workspace serving lock to exclude fresh reservations.
+      mode = paired && action == 'restore' ? File::LOCK_EX : File::LOCK_SH
       with_candidate_generation_lock(mode:) do |transition|
         runtime = require_portal_serving_runtime!(declaration)
         raise Error, 'workspace runtime transition is pending' if pending_codex_update

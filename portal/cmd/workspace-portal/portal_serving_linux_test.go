@@ -131,7 +131,14 @@ func TestPortalServingPairedIntakeRequiresReadyPair(t *testing.T) {
 	ready := intake + ".ready"
 	expected := "fixture\n/workspace/fixture\n/nix/store/original\n/nix/store/paired\n"
 	checkPair := func() error { return nil }
-	check := func() error { return checkPairedWriterIntake(path, intake, expected, checkPair) }
+	lock := func() (func(), error) { return lockPairedWriterIntake(path, intake, expected, checkPair) }
+	check := func() error {
+		release, err := lock()
+		if release != nil {
+			release()
+		}
+		return err
+	}
 	if err := check(); err == nil {
 		t.Fatal("fresh intake admitted without the workspace serving lock")
 	}
@@ -189,10 +196,22 @@ func TestPortalServingPairedIntakeRequiresReadyPair(t *testing.T) {
 		t.Fatal("positive readiness proof bypassed current pair checks")
 	}
 	checkPair = func() error { return nil }
-	if err := check(); err != nil {
+	release, err := lock()
+	if err != nil || release == nil {
 		t.Fatalf("completed serving selection held fresh intake: %v", err)
 	}
+	busy := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	release()
+	if !errors.Is(busy, unix.EWOULDBLOCK) {
+		t.Fatalf("admitted intake did not hold the serving lock: %v", busy)
+	}
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatalf("releasing fresh intake blocked a serving change: %v", err)
+	}
 	if err := os.WriteFile(intake+".closed", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_UN); err != nil {
 		t.Fatal(err)
 	}
 	if err := check(); err == nil {

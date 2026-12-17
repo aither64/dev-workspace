@@ -114,16 +114,24 @@ func (s *Server) managedNewRuntimeScope(runtime snajpagentNewRuntime) (app, stat
 	return runtime.AppStorePath, runtime.HostStateRoot
 }
 
-func (s *Server) freshSnajpagentWriter(ctx context.Context, input preparationInput, runtime snajpagentNewRuntime, original string) (string, error) {
+func (s *Server) lockFreshSnajpagentWriter(ctx context.Context, input preparationInput, runtime snajpagentNewRuntime, original string) (string, func(), error) {
 	installed := s.config.SnajpagentNew
 	if !runtime.installedWeb || input.Plan != nil || installed == nil || installed.PairedWriter == nil {
-		return original, nil
+		return original, nil, nil
 	}
 	pair := installed.PairedWriter
-	if pair.Fresh == nil || pair.Fresh(ctx) != nil {
-		return "", sessionlaunch.ErrHeld
+	if pair.Fresh == nil {
+		return "", nil, sessionlaunch.ErrHeld
 	}
-	return pair.PackageRoot, s.requireSnajpagentWriter(ctx, pair.PackageRoot)
+	release, err := pair.Fresh(ctx)
+	if err != nil || release == nil {
+		return "", nil, sessionlaunch.ErrHeld
+	}
+	if err := s.requireSnajpagentWriter(ctx, pair.PackageRoot); err != nil {
+		release()
+		return "", nil, err
+	}
+	return pair.PackageRoot, release, nil
 }
 
 type managedNewHandoffOptions struct {
@@ -281,9 +289,14 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		if len(input.Attachments) != 0 && s.checkFreshSnajpagentNewUpload(ctx) != nil {
 			return zero, nil, sessionlaunch.ErrHeld
 		}
-		app, err := s.freshSnajpagentWriter(ctx, input, runtime, app)
+		app, release, err := s.lockFreshSnajpagentWriter(ctx, input, runtime, app)
 		if err != nil {
 			return zero, nil, err
+		}
+		if release != nil {
+			// Exclude close-new through reservation publication. Return
+			// the lock before running any model discovery.
+			defer release()
 		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		return s.publishManagedNewLocked(ctx, transition, sessionPreparation{

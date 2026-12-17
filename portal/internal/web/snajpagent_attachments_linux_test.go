@@ -53,7 +53,7 @@ func pairedAttachmentFixture(t *testing.T, f *protectedDirectHTTPFixture) *atomi
 	f.server.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{
 		PackageRoot: f.config.PackageRoot,
 		Check:       func(ctx context.Context) error { return ctx.Err() },
-		Fresh:       func(context.Context) error { return sessionlaunch.ErrHeld },
+		Fresh:       func(context.Context) (func(), error) { return nil, sessionlaunch.ErrHeld },
 		CheckFileContinuity: func(ctx context.Context) error {
 			if !continuity.Load() {
 				return sessionlaunch.ErrHeld

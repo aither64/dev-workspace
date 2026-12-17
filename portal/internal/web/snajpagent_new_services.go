@@ -127,7 +127,8 @@ type SnajpagentNewServices struct {
 type SnajpagentPairedWriter struct {
 	PackageRoot string
 	Check       func(context.Context) error
-	Fresh       func(context.Context) error
+	// Fresh validates intake and returns the release function for its serving lock.
+	Fresh func(context.Context) (release func(), err error)
 	// CheckFileContinuity revalidates the retained pair and its writer's file
 	// proof. The caller still joins the exact lead and its upload permission.
 	CheckFileContinuity func(context.Context) error

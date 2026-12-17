@@ -316,6 +316,110 @@ func TestPairedNewSplitHandoffPolicyAndDiscovery(t *testing.T) {
 	}
 }
 
+func TestPairedNewServingLockCoversReservation(t *testing.T) {
+	for _, closeDuringDiscovery := range []bool{false, true} {
+		name := "reservation holds serving lock"
+		if closeDuringDiscovery {
+			name = "close wins during discovery"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newPairedNewSplitFixture(t, GatewayTurnsWrite, 1)
+			s, ctx := f.server, t.Context()
+			path := filepath.Join(t.TempDir(), "serving.lock")
+			closer, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closer.Close()
+			exclusive := func() error { return unix.Flock(int(closer.Fd()), unix.LOCK_EX|unix.LOCK_NB) }
+			checks := 0
+			pair := &SnajpagentPairedWriter{
+				PackageRoot: t.TempDir(),
+				Fresh: func(ctx context.Context) (func(), error) {
+					lock, err := os.Open(path)
+					if err != nil {
+						return nil, err
+					}
+					if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+						lock.Close()
+						return nil, err
+					}
+					checks++
+					_, err = os.Stat(path + ".closed")
+					if !errors.Is(err, os.ErrNotExist) {
+						lock.Close()
+						return nil, sessionlaunch.ErrHeld
+					}
+					return func() { lock.Close() }, nil
+				},
+				Check: func(ctx context.Context) error { return ctx.Err() },
+			}
+			s.config.SnajpagentNew.PairedWriter = pair
+			input := managedNewFixtureInput("managed")
+			runtime := s.snajpagentWebRuntime()
+			open := runtime.openProvisionedDelivery
+			var closeProbe error
+			runtime.openProvisionedDelivery = func(ctx context.Context, gate inputdelivery.Gate) (snajpagentDeliveryStore, error) {
+				// This is the confirmed pass, after intake and before the
+				// reservation is written. Probe with the close operation's EX.
+				closeProbe = exclusive()
+				return open(ctx, gate)
+			}
+			discovery := &managedNewDiscovery{}
+			handoff := func() (sessionPreparation, *snajpagentProvisionGrant, error) {
+				transition, release, err := s.acquireSnajpagentCreationTransition(ctx)
+				if err != nil {
+					return sessionPreparation{}, nil, err
+				}
+				defer release()
+				return s.handoffManagedNewLocked(ctx, transition, managedTestRequestID, input, runtime, managedNewHandoffOptions{
+					checkRead: runtime.retainedPolicy, confirm: true, discovery: discovery,
+				})
+			}
+			if _, grant, err := handoff(); !errors.Is(err, errManagedNewNeedsDiscovery) || grant != nil {
+				t.Fatalf("first handoff: grant=%t, %v", grant != nil, err)
+			}
+			if err := exclusive(); err != nil {
+				t.Fatalf("first pass retained the serving lock across discovery: %v", err)
+			}
+			if closeDuringDiscovery {
+				if err := os.WriteFile(path+".closed", nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := unix.Flock(int(closer.Fd()), unix.LOCK_UN); err != nil {
+				t.Fatal(err)
+			}
+			discovery.err = s.discoverManagedNewModels(ctx, discovery, runtime)
+			record, grant, err := handoff()
+			if checks != 2 {
+				t.Fatalf("expected a fresh intake check on each pass, got %d", checks)
+			}
+			if closeDuringDiscovery {
+				if !errors.Is(err, sessionlaunch.ErrHeld) || grant != nil {
+					t.Fatalf("closed intake: grant=%t, %v", grant != nil, err)
+				}
+				if _, err := s.readManagedPreparation(managedTestRequestID); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("closed intake left a reservation: %v", err)
+				}
+				if f.opens.Load() != 0 || f.roots.Load() != 0 || f.owners.Load() != 0 || f.peer.started != 0 {
+					t.Fatal("closed intake entered delivery or worker admission")
+				}
+				return
+			}
+			if !errors.Is(closeProbe, unix.EWOULDBLOCK) {
+				t.Fatalf("close could take the serving lock before reservation publication: %v", closeProbe)
+			}
+			if err != nil || grant == nil || record.Managed.Package != pair.PackageRoot || record.State != "handed_off" {
+				t.Fatalf("confirmed paired reservation: state=%s grant=%t, %v", record.State, grant != nil, err)
+			}
+			if err := exclusive(); err != nil {
+				t.Fatalf("completed reservation blocked a close retry: %v", err)
+			}
+		})
+	}
+}
+
 func TestPairedNewSplitOriginalEffortFallback(t *testing.T) {
 	for _, changedMenu := range []bool{false, true} {
 		t.Run(fmt.Sprintf("changed_menu=%t", changedMenu), func(t *testing.T) {
@@ -681,7 +785,7 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 		paired = &SnajpagentPairedWriter{
 			PackageRoot: t.TempDir(),
 			Check:       func(ctx context.Context) error { return ctx.Err() },
-			Fresh:       func(ctx context.Context) error { return ctx.Err() },
+			Fresh:       func(ctx context.Context) (func(), error) { return func() {}, ctx.Err() },
 		}
 		catalogPath := filepath.Join(s.uploadStore.Directory, "catalog.json")
 		before, err := os.ReadFile(catalogPath)
@@ -734,7 +838,7 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 	if paired != nil {
 		// Introducing a pair after acceptance must keep the original file
 		// authority available to its already reserved A preparation.
-		paired.Fresh = func(context.Context) error { return sessionlaunch.ErrHeld }
+		paired.Fresh = func(context.Context) (func(), error) { return nil, sessionlaunch.ErrHeld }
 		s.config.SnajpagentNew.PairedWriter = paired
 	}
 	receipt := record.managedReceipt()

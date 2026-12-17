@@ -232,8 +232,8 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 	intake := filepath.Join(servingDir, fmt.Sprintf("%s-%x", authority.WorkspaceName, sha256.Sum256([]byte(app))))
 	servingLock := filepath.Join(servingDir, authority.WorkspaceName+".lock")
 	ready := strings.Join([]string{authority.WorkspaceName, authority.WorkspaceRoot, original, app, ""}, "\n")
-	return &portalweb.SnajpagentPairedWriter{PackageRoot: app, Check: check, Fresh: func(ctx context.Context) error {
-		return checkPairedWriterIntake(servingLock, intake, ready, func() error { return check(ctx) })
+	return &portalweb.SnajpagentPairedWriter{PackageRoot: app, Check: check, Fresh: func(ctx context.Context) (func(), error) {
+		return lockPairedWriterIntake(servingLock, intake, ready, func() error { return check(ctx) })
 	}, CheckFileContinuity: func(ctx context.Context) error {
 		if err := check(ctx); err != nil {
 			return err
@@ -245,30 +245,37 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 	}}, nil
 }
 
-func checkPairedWriterIntake(lockPath, intake, expected string, checkPair func() error) error {
+func lockPairedWriterIntake(lockPath, intake, expected string, checkPair func() error) (release func(), err error) {
 	lock, err := openPairedWriterIntakeFile(lockPath)
 	if err != nil {
-		return errPortalServingSelection
+		return nil, errPortalServingSelection
 	}
-	defer lock.Close()
+	defer func() {
+		if release == nil {
+			lock.Close()
+		}
+	}()
 	if unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB) != nil {
-		return errPortalServingSelection
+		return nil, errPortalServingSelection
 	}
 	// An interrupted installer can leave a listening portal and release the
 	// lock before verifying its readiness. Retained work uses Check directly.
 	if _, err := os.Lstat(intake + ".closed"); !errors.Is(err, os.ErrNotExist) {
-		return errPortalServingSelection
+		return nil, errPortalServingSelection
 	}
 	ready, err := openPairedWriterIntakeFile(intake + ".ready")
 	if err != nil {
-		return errPortalServingSelection
+		return nil, errPortalServingSelection
 	}
 	defer ready.Close()
 	data, err := io.ReadAll(io.LimitReader(ready, int64(len(expected)+1)))
 	if err != nil || string(data) != expected {
-		return errPortalServingSelection
+		return nil, errPortalServingSelection
 	}
-	return checkPair()
+	if err := checkPair(); err != nil {
+		return nil, err
+	}
+	return func() { lock.Close() }, nil
 }
 
 func openPairedWriterIntakeFile(path string) (*os.File, error) {

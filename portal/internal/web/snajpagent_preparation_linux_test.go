@@ -278,22 +278,24 @@ func TestManagedNewPairedWriterIntakeAndRetention(t *testing.T) {
 			}
 			return nil
 		},
-		Fresh: func(context.Context) error {
+		Fresh: func(context.Context) (func(), error) {
 			if !intake {
-				return sessionlaunch.ErrHeld
+				return nil, sessionlaunch.ErrHeld
 			}
-			return nil
+			return func() {}, nil
 		},
 	}}
-	if app, err := server.freshSnajpagentWriter(ctx, input, runtime, original); err != nil || app != original {
+	if app, release, err := server.lockFreshSnajpagentWriter(ctx, input, runtime, original); err != nil || app != original || release != nil {
 		t.Fatal("ordinary intake changed")
 	}
 	runtime.installedWeb = true
-	if app, err := server.freshSnajpagentWriter(ctx, input, runtime, original); err != nil || app != replacement {
-		t.Fatal("fresh paired intake did not choose the serving writer")
+	app, release, err := server.lockFreshSnajpagentWriter(ctx, input, runtime, original)
+	if err != nil || app != replacement || release == nil {
+		t.Fatal("fresh paired intake did not choose and lock the serving writer")
 	}
+	release()
 	intake = false
-	if _, err := server.freshSnajpagentWriter(ctx, input, runtime, original); err == nil {
+	if _, _, err := server.lockFreshSnajpagentWriter(ctx, input, runtime, original); err == nil {
 		t.Fatal("closed paired intake fell back to the original root")
 	}
 	if server.requireSnajpagentWriter(ctx, replacement) != nil || server.requireSnajpagentWriter(ctx, original) != nil {
