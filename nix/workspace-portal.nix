@@ -1087,6 +1087,12 @@ buildGoModule ({
       # Use the product unit's ordinary dependencies and shutdown behavior.
       # Publish the unit for only the declared instance, outside the template
       # directory scanned by ordinary profile installation.
+      ${lib.optionalString ((portalServing.historyReader or null) != null) ''
+        if [ "${portalServing.historyReader.package}/bin/snajpagent" -ef "${portalServing.runtimePackage}/bin/snajpagent" ]; then
+          echo 'portal serving requires a passive reader distinct from the original native writer' >&2
+          exit 1
+        fi
+      ''}
       install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving.json"
       servingUnit="$out/share/dev-workspace/portal-serving/workspace-portal@${portalServing.workspaceName}.service"
       install -Dm644 "$out/share/systemd/user/workspace-portal@.service" "$servingUnit"

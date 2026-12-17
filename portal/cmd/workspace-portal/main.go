@@ -773,6 +773,8 @@ func run(args []string) error {
 		return handlePiRuntime(args[1:])
 	case "snajpagent-runtime":
 		return handleSnajpagentRuntime(args[1:])
+	case "portal-serving-check":
+		return checkPortalServingPair(args[1:])
 	case "serve":
 		return serve(args[1:])
 	case "coordination-notify":

@@ -2158,44 +2158,58 @@ module DevWorkspaceHost
       end
       installing = argv.fetch(0) == 'install'
       declaration, unit, unit_file, unit_link = portal_serving_declaration
-      with_candidate_generation_lock do
+      # Portal startup takes the transition lock shared before opening IPC.
+      # Keep the generation stable while serializing this instance separately.
+      with_candidate_generation_lock(mode: File::LOCK_SH) do
         runtime = require_portal_serving_runtime!(declaration)
         raise Error, 'workspace runtime transition is pending' if pending_codex_update
 
-        stock = File.join(runtime, 'share/systemd/user/workspace-portal@.service')
-        stock_link = File.join(File.dirname(unit_link), 'workspace-portal@.service')
-        unless File.file?(stock) && File.realpath(stock_link) == stock
-          raise Error, 'original workspace portal unit is unavailable'
+        name = declaration.fetch('workspaceName')
+        directory = File.join(@state, 'portal-serving')
+        FileUtils.mkdir_p(directory, mode: 0o700)
+        File.open(File.join(directory, "#{name}.lock"), File::RDWR | File::CREAT | File::NOFOLLOW, 0o600) do |lock|
+          raise Error, 'workspace portal serving change is already in progress' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+
+          change_portal_serving(declaration, runtime, unit, unit_file, unit_link, installing:)
         end
-        if File.symlink?(unit_link)
-          target = File.readlink(unit_link)
-          stock_targets = [stock, stock_link, File.join(@profile, 'share/systemd/user/workspace-portal@.service')]
-          unless target == unit_file || (installing && stock_targets.include?(File.expand_path(target, File.dirname(unit_link))))
-            raise Error, 'portal serving selection does not own the installed unit'
-          end
-        elsif File.exist?(unit_link)
+      end
+    end
+
+    def change_portal_serving(declaration, runtime, unit, unit_file, unit_link, installing:)
+      stock = File.join(runtime, 'share/systemd/user/workspace-portal@.service')
+      stock_link = File.join(File.dirname(unit_link), 'workspace-portal@.service')
+      unless File.file?(stock) && File.realpath(stock_link) == stock
+        raise Error, 'original workspace portal unit is unavailable'
+      end
+      previous_link = File.readlink(unit_link) if File.symlink?(unit_link)
+      if previous_link
+        stock_targets = [stock, stock_link, File.join(@profile, 'share/systemd/user/workspace-portal@.service')]
+        unless previous_link == unit_file || (installing && stock_targets.include?(File.expand_path(previous_link, File.dirname(unit_link))))
           raise Error, 'portal serving selection does not own the installed unit'
         end
+      elsif File.exist?(unit_link)
+        raise Error, 'portal serving selection does not own the installed unit'
+      end
 
-        state = portal_service_state(unit)
-        unless %w[active inactive failed].include?(state.fetch('ActiveState')) && state.fetch('ControlPID') == '0'
-          raise Error, 'portal service is not settled'
-        end
-        selected = File.symlink?(unit_link) && File.readlink(unit_link) == unit_file
-        desired = File.join(installing ? package_root : runtime, 'bin/workspace-portal')
-        if selected == installing && state.fetch('ActiveState') == 'active' &&
-           state.fetch('MainPID').match?(/\A[1-9][0-9]*\z/) &&
-           File.identical?("/proc/#{state.fetch('MainPID')}/exe", desired)
-          next
-        end
-        if state.fetch('ActiveState') == 'active'
-          system! 'systemctl', '--user', 'stop', unit
-          stopped = portal_service_state(unit)
-          unless %w[inactive failed].include?(stopped.fetch('ActiveState')) &&
-                 stopped.fetch('MainPID') == '0' && stopped.fetch('ControlPID') == '0'
-            raise Error, 'portal service did not drain'
-          end
-        end
+      entry = instance_argument([declaration.fetch('workspaceName')], 'portal-serving')
+      socket = instance_runtime(entry).fetch(:portal)
+      if installing
+        require_portal_serving_unit!(stock, unit_file)
+        capture!(File.join(package_root, 'bin/workspace-portal'), 'portal-serving-check',
+                 entry.fetch('name'), entry.fetch('root'), runtime)
+      end
+      state = portal_service_state(unit)
+      unless %w[active inactive failed].include?(state.fetch('ActiveState')) && state.fetch('ControlPID') == '0'
+        raise Error, 'portal service is not settled'
+      end
+      selected = previous_link == unit_file
+      running = state.fetch('ActiveState') == 'active'
+      desired = File.join(installing ? package_root : runtime, 'bin/workspace-portal')
+      return if selected == installing && portal_serving_ready?(unit, state, desired, socket)
+
+      start_attempted = false
+      begin
+        stop_portal_serving_unit!(unit) if running
         require_portal_serving_runtime!(declaration)
         if installing && !selected
           atomic_symlink(unit_file, unit_link)
@@ -2203,8 +2217,81 @@ module DevWorkspaceHost
           remove_exact_link(unit_link, unit_file)
         end
         system! 'systemctl', '--user', 'daemon-reload'
+        start_attempted = true
         system! 'systemctl', '--user', 'start', unit
+        wait_for_portal_serving!(unit, desired, socket)
+      rescue StandardError => primary
+        errors = []
+        capture_recovery_error(errors, 'failed to restore the previous workspace portal') do
+          stop_portal_serving_unit!(unit) if start_attempted
+          if previous_link
+            atomic_symlink(previous_link, unit_link)
+          else
+            remove_exact_link(unit_link, unit_file)
+          end
+          system! 'systemctl', '--user', 'daemon-reload'
+          if running
+            executable = File.join(selected ? package_root : runtime, 'bin/workspace-portal')
+            system! 'systemctl', '--user', 'start', unit
+            wait_for_portal_serving!(unit, executable, socket)
+          end
+        end
+        raise primary if errors.empty?
+
+        raise Error, ([primary.message] + errors).join('; ')
       end
+    end
+
+    def require_portal_serving_unit!(stock, unit_file)
+      template = File.binread(stock)
+      original = %r{^ExecStart=%h/\.local/state/[^/\s]+/profile/bin/workspace-host run-portal %i$}
+      expected = "ExecStart=#{File.join(package_root, 'bin/workspace-portal-serving')} run-selected-portal %i"
+      unless template.scan(original).length == 1 && File.binread(unit_file) == template.sub(original) { expected }
+        raise Error, 'workspace portal serving unit does not match the original service'
+      end
+    end
+
+    def stop_portal_serving_unit!(unit)
+      system! 'systemctl', '--user', 'stop', unit
+      stopped = portal_service_state(unit)
+      unless %w[inactive failed].include?(stopped.fetch('ActiveState')) &&
+             stopped.fetch('MainPID') == '0' && stopped.fetch('ControlPID') == '0'
+        raise Error, 'portal service did not drain'
+      end
+    end
+
+    def wait_for_portal_serving!(unit, executable, socket)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30
+      loop do
+        state = portal_service_state(unit)
+        return if portal_serving_ready?(unit, state, executable, socket)
+        if %w[inactive failed].include?(state.fetch('ActiveState')) ||
+           Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+          raise Error, 'workspace portal did not become ready'
+        end
+        sleep 0.1
+      end
+    end
+
+    def portal_serving_ready?(unit, state, executable, path)
+      pid = state.fetch('MainPID')
+      return false unless state.fetch('ActiveState') == 'active' && state.fetch('ControlPID') == '0' &&
+                          pid.match?(/\A[1-9][0-9]*\z/) && File.identical?("/proc/#{pid}/exe", executable)
+
+      Socket.open(Socket::AF_UNIX, Socket::SOCK_STREAM) do |socket|
+        return false unless socket.connect_nonblock(Socket.sockaddr_un(path), exception: false) == 0
+
+        peer, uid = socket.getsockopt(Socket::SOL_SOCKET, Socket::SO_PEERCRED).data.unpack('i!I!')
+        return false unless peer == pid.to_i && uid == Process.euid
+
+        request = "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        return false unless socket.write_nonblock(request, exception: false) == request.bytesize && IO.select([socket], nil, nil, 0.25)
+
+        reply = socket.read_nonblock(128, exception: false)
+        reply.is_a?(String) && reply.start_with?("HTTP/1.1 200 OK\r\n") && portal_service_state(unit) == state
+      end
+    rescue SystemCallError
+      false
     end
 
     def workspace_configuration(entry, registered: true)

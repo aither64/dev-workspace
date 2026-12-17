@@ -20,6 +20,41 @@ func openPortalServingSelection(options serveOptions) (*portalServingSelection, 
 	if !options.compatibleServing {
 		return nil, nil
 	}
+	selection, err := readPortalServingPair(options)
+	if err != nil {
+		return nil, err
+	}
+	profile, err := readCommunicationProfileIdentity(options.hostProfile)
+	if err != nil {
+		return nil, errPortalServingSelection
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || !canonicalAbsolutePath(home) {
+		return nil, errPortalServingSelection
+	}
+	name := "workspace-portal@" + options.workspaceName + ".service"
+	unitLink := filepath.Join(home, ".config/systemd/user", name)
+	unit := filepath.Join(filepath.Dir(filepath.Dir(selection.executable)), "share/dev-workspace/portal-serving", name)
+	selection.check = func() error {
+		return checkPortalServingSelection(options.hostProfile, profile, options.packageRoot, unitLink, unit)
+	}
+	if err := selection.check(); err != nil {
+		return nil, err
+	}
+	return selection, nil
+}
+
+// The host checks the profile and unit separately before changing the link.
+// Preflight only reads the immutable executable and native pair used at serve.
+func checkPortalServingPair(args []string) error {
+	if len(args) != 3 {
+		return errPortalServingSelection
+	}
+	_, err := readPortalServingPair(serveOptions{workspaceName: args[0], workspace: args[1], packageRoot: args[2]})
+	return err
+}
+
+func readPortalServingPair(options serveOptions) (*portalServingSelection, error) {
 	executable, err := os.Executable()
 	if err != nil || !snajpagentStoreProgram(executable, "workspace-portal") {
 		return nil, errPortalServingSelection
@@ -33,42 +68,34 @@ func openPortalServingSelection(options serveOptions) (*portalServingSelection, 
 	if err != nil || root == decl.RuntimeRoot {
 		return nil, errPortalServingSelection
 	}
-	profile, err := readCommunicationProfileIdentity(options.hostProfile)
-	if err != nil {
-		return nil, errPortalServingSelection
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || !canonicalAbsolutePath(home) {
-		return nil, errPortalServingSelection
-	}
-	name := "workspace-portal@" + decl.WorkspaceName + ".service"
-	unitLink := filepath.Join(home, ".config/systemd/user", name)
-	unit := filepath.Join(root, "share/dev-workspace/portal-serving", name)
-	check := func() error {
-		return checkPortalServingSelection(options.hostProfile, profile, decl.RuntimeRoot, unitLink, unit)
-	}
-	if err := check(); err != nil {
-		return nil, err
-	}
 	writer, err := snajpagentReadNative(decl.RuntimeRoot)
 	if err != nil {
 		return nil, errPortalServingSelection
 	}
-	if decl.Reader != "" {
-		// The package declaration owns reader selection. The original owner
-		// executable remains part of the journal pin even when this differs.
-		info, err := os.Lstat(decl.Reader)
-		actual, resolveErr := filepath.EvalSymlinks(decl.Reader)
-		if err != nil || resolveErr != nil || actual != decl.Reader || decl.Reader == writer {
-			return nil, errPortalServingSelection
-		}
-		stat, owned := info.Sys().(*syscall.Stat_t)
-		if !owned || stat.Uid != 0 || !info.Mode().IsRegular() ||
-			info.Mode().Perm()&0111 == 0 || info.Mode().Perm()&0222 != 0 {
-			return nil, errPortalServingSelection
-		}
+	if err := checkPortalServingReader(decl.Reader, writer); err != nil {
+		return nil, err
 	}
-	return &portalServingSelection{executable: executable, reader: decl.Reader, writer: writer, check: check}, nil
+	return &portalServingSelection{executable: executable, reader: decl.Reader, writer: writer}, nil
+}
+
+func checkPortalServingReader(reader, writer string) error {
+	if reader == "" {
+		return nil
+	}
+	if reader == writer {
+		return errPortalServingSelection
+	}
+	info, err := os.Lstat(reader)
+	actual, resolveErr := filepath.EvalSymlinks(reader)
+	if err != nil || resolveErr != nil || actual != reader {
+		return errPortalServingSelection
+	}
+	stat, owned := info.Sys().(*syscall.Stat_t)
+	if !owned || stat.Uid != 0 || !info.Mode().IsRegular() ||
+		info.Mode().Perm()&0111 == 0 || info.Mode().Perm()&0222 != 0 {
+		return errPortalServingSelection
+	}
+	return nil
 }
 
 func decodePortalServingDeclaration(raw []byte, options serveOptions) (portalServingDeclaration, error) {

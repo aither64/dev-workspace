@@ -24,6 +24,8 @@ class WorkspaceHostTest < Minitest::Test
       assert_equal([[['fixture'], {runtime_package: original_profile, compatible_serving: true}]], launch)
 
       commands.clear
+      host.send(:portal_serving, ['install'])
+      assert_empty(commands)
       host.send(:portal_serving, ['restore'])
       refute(File.symlink?(paths.fetch(:link)))
       assert_equal(original_profile, File.readlink(paths.fetch(:profile)))
@@ -47,6 +49,93 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_portal_serving_refuses_wrong_reader_or_generated_unit_before_stop
+    with_portal_serving_fixture do |host, paths, commands, service|
+      service[:pair_error] = true
+      assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, ['install']) }
+      assert_empty(commands)
+      assert_equal('active', service[:state])
+      refute(File.symlink?(paths.fetch(:link)))
+
+      service[:pair_error] = false
+      File.open(paths.fetch(:candidate), 'a') { |unit| unit.write("Restart=no\n") }
+      assert_match(/does not match/, assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, ['install']) }.message)
+      assert_empty(commands)
+      assert_equal('active', service[:state])
+    end
+  end
+
+  def test_portal_serving_failed_start_restores_exact_stock_link_and_readiness
+    with_portal_serving_fixture do |host, paths, commands, service|
+      old_target = 'workspace-portal@.service'
+      File.symlink(old_target, paths.fetch(:link))
+      service[:candidate_fails] = true
+      assert_match(/did not become ready/, assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, ['install']) }.message)
+      assert_equal(old_target, File.readlink(paths.fetch(:link)))
+      assert_equal('active', service[:state])
+      assert_equal(%w[stop daemon-reload start stop daemon-reload start], commands.map { |args| args.fetch(2) })
+      assert_equal(1, service.fetch(:ready_checks))
+    end
+  end
+
+  def test_portal_serving_failed_start_preserves_absent_link_and_inactive_service
+    with_portal_serving_fixture do |host, paths, commands, service|
+      service[:state] = 'inactive'
+      service[:candidate_fails] = true
+      assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, ['install']) }
+      refute(File.symlink?(paths.fetch(:link)))
+      assert_equal('inactive', service[:state])
+      assert_equal(%w[daemon-reload start stop daemon-reload], commands.map { |args| args.fetch(2) })
+    end
+  end
+
+  def test_portal_serving_restore_does_not_require_a_working_candidate_reader
+    with_portal_serving_fixture do |host, paths, commands, service|
+      File.symlink(paths.fetch(:candidate), paths.fetch(:link))
+      service[:pair_error] = true
+      host.send(:portal_serving, ['restore'])
+      refute(File.symlink?(paths.fetch(:link)))
+      assert_equal(%w[stop daemon-reload start], commands.map { |args| args.fetch(2) })
+    end
+  end
+
+  def test_portal_serving_checks_http_health_and_the_socket_peer
+    with_portal_serving_fixture do |host, paths, _commands, _service|
+      host.singleton_class.remove_method(:portal_serving_ready?)
+      executable = File.realpath('/proc/self/exe')
+      state = {'ActiveState' => 'active', 'MainPID' => Process.pid.to_s, 'ControlPID' => '0'}
+      host.define_singleton_method(:portal_service_state) { |_unit| state }
+      socket = File.join(File.dirname(paths.fetch(:profile)), 'ready.sock')
+      UNIXServer.open(socket) do |listener|
+        ready = Thread.new do
+          ['503 Service Unavailable', '200 OK'].map do |status|
+            client = listener.accept
+            begin
+              line = client.gets
+              while (header = client.gets) && header != "\r\n"
+                # Consume the request headers before answering.
+              end
+              client.write("HTTP/1.1 #{status}\r\nContent-Length: 0\r\n\r\n")
+              line
+            ensure
+              client.close
+            end
+          end
+        end
+        begin
+          refute(host.send(:portal_serving_ready?, paths.fetch(:unit), state, executable, socket))
+          assert(host.send(:portal_serving_ready?, paths.fetch(:unit), state, executable, socket))
+          assert_equal(["GET /healthz HTTP/1.1\r\n"] * 2, ready.value)
+          wrong_pid = state.merge('MainPID' => Process.ppid.to_s)
+          refute(host.send(:portal_serving_ready?, paths.fetch(:unit), wrong_pid, File.realpath("/proc/#{Process.ppid}/exe"), socket))
+        ensure
+          ready.kill
+          ready.join
+        end
+      end
+    end
+  end
+
   private
 
   def with_portal_serving_fixture
@@ -61,7 +150,7 @@ class WorkspaceHostTest < Minitest::Test
       environment = install_source_profile(host_environment(directory, config:), package: runtime)
       stock = File.join(runtime, 'share/systemd/user/workspace-portal@.service')
       FileUtils.mkdir_p(File.dirname(stock))
-      File.write(stock, '')
+      FileUtils.cp(File.expand_path('../../nix/systemd/workspace-portal@.service', __dir__), stock)
       units = File.join(directory, '.config/systemd/user')
       FileUtils.mkdir_p(units)
       File.symlink(stock, File.join(units, 'workspace-portal@.service'))
@@ -70,24 +159,45 @@ class WorkspaceHostTest < Minitest::Test
       unit = 'workspace-portal@fixture.service'
       candidate = File.join(serving, 'share/dev-workspace/portal-serving', unit)
       FileUtils.mkdir_p(File.dirname(candidate))
-      File.write(candidate, '')
+      launcher = File.join(serving, 'bin/workspace-portal-serving')
+      File.write(candidate, File.read(stock).sub('%h/.local/state/dev-workspaces/profile/bin/workspace-host run-portal %i',
+                                               "#{launcher} run-selected-portal %i"))
       link = File.join(units, unit)
       declaration = {'workspaceName' => 'fixture', 'workspaceRoot' => root, 'runtimeRoot' => runtime}
       commands = []
+      service = {state: 'active', ready_checks: 0}
       host = DevWorkspaceHost::Host.new(env: environment)
       host.define_singleton_method(:package_root) { serving }
       host.define_singleton_method(:portal_serving_declaration) { [declaration, unit, candidate, link] }
-      active = true
       host.define_singleton_method(:portal_service_state) do |requested|
         raise 'foreign service' unless requested == unit
-        {'ActiveState' => active ? 'active' : 'inactive', 'MainPID' => active ? '1' : '0', 'ControlPID' => '0'}
+        {'ActiveState' => service.fetch(:state), 'MainPID' => service[:state] == 'active' ? '1' : '0', 'ControlPID' => '0'}
+      end
+      host.define_singleton_method(:capture!) do |*arguments|
+        expected = [File.join(serving, 'bin/workspace-portal'), 'portal-serving-check', 'fixture', root, runtime]
+        raise 'foreign preflight' unless arguments == expected
+        raise DevWorkspaceHost::Error, 'unqualified history reader' if service[:pair_error]
+      end
+      host.define_singleton_method(:portal_serving_ready?) do |_unit, state, executable, _socket|
+        next false unless state.fetch('ActiveState') == 'active'
+
+        service[:ready_checks] += 1
+        executable == service[:executable]
       end
       host.define_singleton_method(:system!) do |*arguments|
         commands << arguments
-        active = false if arguments[2] == 'stop'
-        active = true if arguments[2] == 'start'
+        service[:state] = 'inactive' if arguments[2] == 'stop'
+        next unless arguments[2] == 'start'
+
+        File.open(File.join(environment.fetch('DEV_WORKSPACES_STATE'), 'transition.lock'), File::RDONLY) do |lock|
+          raise 'profile transition admitted during portal serving selection' if lock.flock(File::LOCK_EX | File::LOCK_NB)
+          raise 'portal startup cannot acquire its shared transition lock' unless lock.flock(File::LOCK_SH | File::LOCK_NB)
+        end
+        selected = File.symlink?(link) && File.readlink(link) == candidate
+        service[:state] = selected && service[:candidate_fails] ? 'failed' : 'active'
+        service[:executable] = File.join(selected ? serving : runtime, 'bin/workspace-portal')
       end
-      yield host, {profile: environment.fetch('DEV_WORKSPACES_PROFILE'), other:, unit:, candidate:, link:}, commands
+      yield host, {profile: environment.fetch('DEV_WORKSPACES_PROFILE'), other:, unit:, candidate:, link:}, commands, service
     end
   end
 end

@@ -109,3 +109,13 @@ func TestPortalServingReaderKeepsOriginalWriter(t *testing.T) {
 		t.Fatal("withdrawn serving selection kept reader authority")
 	}
 }
+
+func TestPortalServingReaderRefusesOriginalNative(t *testing.T) {
+	writer := "/nix/store/" + strings.Repeat("a", 32) + "-snajpagent/bin/snajpagent"
+	if err := checkPortalServingReader(writer, writer); !errors.Is(err, errPortalServingSelection) {
+		t.Fatalf("the original writer was admitted as the passive reader: %v", err)
+	}
+	if err := checkPortalServingReader("", writer); err != nil {
+		t.Fatalf("the optional reader was required: %v", err)
+	}
+}

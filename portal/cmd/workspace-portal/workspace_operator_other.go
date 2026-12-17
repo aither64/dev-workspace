@@ -22,3 +22,7 @@ func openPortalServingSelection(options serveOptions) (*portalServingSelection, 
 	}
 	return nil, nil
 }
+
+func checkPortalServingPair([]string) error {
+	return errPortalServingSelection
+}
