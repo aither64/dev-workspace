@@ -12,7 +12,9 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
 func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
@@ -163,5 +165,100 @@ func TestSnajpagentHistoryTimingRequiresMatchingActivity(t *testing.T) {
 	grant.rememberHistoryTiming(open)
 	if grant.timing.Load() != closed {
 		t.Fatal("late timing replaced the newer sample")
+	}
+}
+
+func TestSnajpagentWorkingInitialPromptAndResponse(t *testing.T) {
+	operation := strings.Repeat("a", 32)
+	turn := strings.Repeat("b", 32)
+	bound := history.Watermark{Sequence: 6, End: 256, SHA256: strings.Repeat("c", 64)}
+	text := "Synthetic accepted request"
+	lead := snajpagentHistoryLead{
+		receipt: snajpagentCreationReceipt{Request: snajpagentNewRequest{
+			Kind: "new", Sensitive: true, AutomaticGoal: true, Team: &snajpagentNewTeam{},
+			InitialInput: snajpagentInitialInput{OperationID: operation, Text: text, WireSHA256: planDigest(text)},
+		}},
+		custody: sessionlaunch.LeadCustody{
+			Phase: sessionlaunch.InputProved, Owner: ownerlaunch.Owner{PID: 1},
+			Spec: sessionlaunch.Spec{InitialOperationID: operation, Worker: supervisor.WorkerRequest{
+				Action: supervisor.WorkerStart, ManagedNewV1: strings.Repeat("d", 64),
+			}},
+			Input: sessionview.Receipt{RequestID: operation, Status: sessionview.Committed, Sequence: 3, Event: "input_received"},
+		},
+	}
+	active := backend.TranscriptPage{Transcript: backend.Transcript{Status: "active"}}
+	timing := snajpagentHistoryTiming{owner: lead.custody.Owner, bound: bound,
+		turn: history.TurnTiming{TurnID: turn, StartedAtMS: 100}}
+	row := snajpagentWorkingInitialPrompt(&lead, &active, &timing, bound)
+	if row.ItemID != "event/3/input_received" || row.Kind != "userMessage" || row.Text != text ||
+		row.TurnID != "" || row.TurnStatus != "" || len(row.Attachments) != 0 {
+		t.Fatalf("initial active page did not select exactly one provisional user row: %+v", row)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*snajpagentHistoryLead, *backend.TranscriptPage, *snajpagentHistoryTiming)
+	}{
+		{"idle", func(_ *snajpagentHistoryLead, p *backend.TranscriptPage, _ *snajpagentHistoryTiming) {
+			p.Status = "idle"
+		}},
+		{"older", func(_ *snajpagentHistoryLead, p *backend.TranscriptPage, _ *snajpagentHistoryTiming) {
+			p.HasOlder = true
+		}},
+		{"existing row", func(_ *snajpagentHistoryLead, p *backend.TranscriptPage, _ *snajpagentHistoryTiming) {
+			p.Entries = []backend.TranscriptEntry{row}
+		}},
+		{"successor", func(l *snajpagentHistoryLead, _ *backend.TranscriptPage, _ *snajpagentHistoryTiming) {
+			l.custody.Spec.Worker.Action = supervisor.WorkerResume
+		}},
+		{"owner", func(_ *snajpagentHistoryLead, _ *backend.TranscriptPage, t *snajpagentHistoryTiming) { t.owner.PID++ }},
+		{"cut", func(_ *snajpagentHistoryLead, _ *backend.TranscriptPage, t *snajpagentHistoryTiming) {
+			t.bound.Sequence++
+		}},
+		{"no start", func(_ *snajpagentHistoryLead, _ *backend.TranscriptPage, t *snajpagentHistoryTiming) {
+			t.turn.StartedAtMS = 0
+		}},
+		{"closed turn", func(_ *snajpagentHistoryLead, _ *backend.TranscriptPage, t *snajpagentHistoryTiming) {
+			t.turn.CompletedAtMS = 101
+		}},
+		{"different receipt", func(l *snajpagentHistoryLead, _ *backend.TranscriptPage, _ *snajpagentHistoryTiming) {
+			l.custody.Input.RequestID = turn
+		}},
+		{"unmatched wire", func(l *snajpagentHistoryLead, _ *backend.TranscriptPage, _ *snajpagentHistoryTiming) {
+			l.receipt.Request.InitialInput.Text += " changed"
+		}},
+		{"attachment", func(l *snajpagentHistoryLead, _ *backend.TranscriptPage, _ *snajpagentHistoryTiming) {
+			l.receipt.Request.InitialInput.AttachmentIDs = []string{"private fixture"}
+		}},
+		{"private input", func(l *snajpagentHistoryLead, _ *backend.TranscriptPage, _ *snajpagentHistoryTiming) {
+			l.receipt.Request.InitialInput.PrivateInputSHA256 = strings.Repeat("d", 64)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, p, sample := lead, active, timing
+			tc.change(&l, &p, &sample)
+			if result := snajpagentWorkingInitialPrompt(&l, &p, &sample, bound); result.ItemID != "" {
+				t.Fatal("an ineligible observation selected the initial prompt")
+			}
+		})
+	}
+	if result := snajpagentWorkingInitialPrompt(&lead, &active, nil, bound); result.ItemID != "" {
+		t.Fatal("missing active timing selected the initial prompt")
+	}
+
+	state := sessionview.State{Sequence: bound.Sequence, Active: true, ActiveTurnID: turn}
+	if snajpagentWorkingResponseReceived(lead.custody, state) {
+		t.Fatal("missing response was shown as received")
+	}
+	state.LastCompleted = sessionview.CompletedResponseRoute{Turn: turn, Sequence: 5}
+	if !snajpagentWorkingResponseReceived(lead.custody, state) {
+		t.Fatal("same-turn response inside the verified bound was missed")
+	}
+	for _, response := range []sessionview.CompletedResponseRoute{
+		{Turn: operation, Sequence: 5}, {Turn: turn, Sequence: 3}, {Turn: turn, Sequence: 7},
+	} {
+		state.LastCompleted = response
+		if snajpagentWorkingResponseReceived(lead.custody, state) {
+			t.Fatal("an unrelated response was shown as received")
+		}
 	}
 }

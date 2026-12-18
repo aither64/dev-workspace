@@ -5,10 +5,11 @@
   const protectedStopFrontier = Symbol("protectedStopFrontier");
   const protectedComposerFrontiers = Symbol("protectedComposerFrontiers");
   const protectedControllerAttached = Symbol("protectedControllerAttached");
+  const protectedResponseReceived = Symbol("protectedResponseReceived");
   const protectedPlanOffer = Symbol("protectedPlanOffer");
   const protectedHistoryProjection = Symbol("protectedHistoryProjection");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
-  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, readComposerFrontiers, readControllerAttached, readControllerBusy, readHistoryProjection, expectedStatus, ...options} = {}) => {
+  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, readComposerFrontiers, readControllerAttached, readResponseReceived, readControllerBusy, readHistoryProjection, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     const response = await fetchRequest(path, {
@@ -46,6 +47,9 @@
     }
     if (readControllerAttached && data && typeof data === "object") {
       data[protectedControllerAttached] = response.headers.get("X-Workspace-Controller-Attached");
+    }
+    if (readResponseReceived && data && typeof data === "object") {
+      data[protectedResponseReceived] = response.headers.get("X-Workspace-Response-Received") === "1";
     }
     if (readComposerFrontiers && data && typeof data === "object") {
       data[protectedComposerFrontiers] = {
@@ -1853,7 +1857,8 @@
         });
       }} : {}),
       ...(activity || composer ? {activity(signal) {
-        return readOrSend("activity", signal, {readStopFrontier: stop, readComposerFrontiers: composer, readControllerAttached: true});
+        return readOrSend("activity", signal, {readStopFrontier: stop, readComposerFrontiers: composer,
+          readControllerAttached: true, readResponseReceived: true});
       }} : {}),
       ...(stop ? {
         interrupt(frontier, signal) {
@@ -3121,8 +3126,9 @@
       badge.classList.toggle("active", active);
       badge.title = available && attached === "1" ? "Another client had input control at the last check." :
         available && attached === "0" ? "No other client had input control at the last check." : status.detail;
-      renderWork({status, count: active && snapshot.countsComplete ? view.counts : "", time, total,
-        totalTitle: available ? snapshot.coverageReason : ""});
+      const count = active ? [snapshot.countsComplete ? view.counts : "",
+        snapshot[protectedResponseReceived] ? "Response received" : ""].filter(Boolean).join(" · ") : "";
+      renderWork({status, count, time, total, totalTitle: available ? snapshot.coverageReason : ""});
       if (available) timer = browser.setTimeout(render, time ? 1000 : Math.max(1, budget - age + 1));
     };
     return {

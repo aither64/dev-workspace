@@ -690,6 +690,8 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 	}
 	if active == nil {
 		pinned.observe = pin.RecheckState
+	} else {
+		pinned.observe = active.RecheckState
 	}
 	admission := history.ProtectedAdmission{
 		Conversation: request.ref, Pin: pin, PolicyRevision: request.policyRevision,
@@ -2398,6 +2400,12 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		if err != nil || currentGroup != group {
 			return sessionlaunch.ErrHeld
 		}
+		var initialPrompt backend.TranscriptEntry
+		var checkOperator func(context.Context) error
+		if mounted && newest && pinned.active && !publicProjection && pinned.observe != nil && s.config.SnajpagentNew != nil {
+			initialPrompt = snajpagentWorkingInitialPrompt(lead, page, timing, pinned.bound)
+			checkOperator = s.config.SnajpagentNew.CheckOperator
+		}
 		var state sessionview.State
 		selection := lead.selection
 		planReady := !publicProjection && !custody.Spec.Worker.NativeDirect && newest &&
@@ -2423,6 +2431,15 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 					return sessionlaunch.ErrHeld
 				}
 				sendEligible = custody.Spec.Worker.FixedPrimarySelection || state.ProtectedDirectRevision != ""
+			}
+		} else if initialPrompt.ItemID != "" && checkOperator != nil {
+			state, err = pinned.observe(ctx)
+			if err != nil {
+				return sessionlaunch.ErrHeld
+			}
+			if state.Active && state.ActiveTurnID == timing.turn.TurnID && checkOperator(ctx) == nil {
+				page.Entries = []backend.TranscriptEntry{initialPrompt}
+				transport.checkPublication = checkOperator
 			}
 		} else if pinned.recheck(ctx) != nil {
 			return sessionlaunch.ErrHeld
@@ -2715,6 +2732,32 @@ func observeSnajpagentRunningOwner(ctx context.Context, host snajpagentHistoryHo
 		return supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
 	return ready, reply, nil
+}
+
+// Only the first live strict page can carry the already accepted New caption.
+// A successful empty live prefix proves the original input sequence. The
+// timing sample ties that prefix to the turn checked again at publication.
+func snajpagentWorkingInitialPrompt(lead *snajpagentHistoryLead, page *backend.TranscriptPage,
+	timing *snajpagentHistoryTiming, bound history.Watermark,
+) backend.TranscriptEntry {
+	var empty backend.TranscriptEntry
+	request, custody := lead.receipt.Request, lead.custody
+	if page.Status != "active" || len(page.Entries) != 0 || page.HasOlder || page.OlderCursor != nil ||
+		timing == nil || timing.owner != custody.Owner || timing.bound != bound ||
+		!snajpagentNativeID.MatchString(timing.turn.TurnID) || timing.turn.StartedAtMS <= 0 || timing.turn.CompletedAtMS != 0 ||
+		request.Kind != "new" || request.Team == nil || request.Fork != nil || request.Plan != nil ||
+		custody.Spec.Worker.Action != supervisor.WorkerStart || custody.Spec.Worker.ManagedNewV1 == "" {
+		return empty
+	}
+	input := request.InitialInput
+	seq, id, err := custody.Origin()
+	if err != nil || seq >= bound.Sequence || id != input.OperationID ||
+		len(input.AttachmentIDs) != 0 || input.PrivateInputSHA256 != "" ||
+		!validCreationRequestText(input.Text, session.MaxMessageBytes) || normalizedCreationGoal(input.Text) != input.Text ||
+		planDigest(input.Text) != input.WireSHA256 {
+		return empty
+	}
+	return backend.TranscriptEntry{ItemID: "event/" + strconv.FormatUint(seq, 10) + "/input_received", Kind: "userMessage", Text: input.Text}
 }
 
 type snajpagentProtectedHistoryPage struct {

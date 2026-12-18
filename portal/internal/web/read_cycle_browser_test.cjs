@@ -1011,6 +1011,7 @@ test("mounted protected Work shows authenticated elapsed time without claiming c
     setAttribute(name, value) { this[name] = value; }, removeAttribute(name) { delete this[name]; },
   }]));
   const showText = id => elements.get(id).textContent;
+  const protectedResponseReceived = Symbol("protectedResponseReceived");
   const summary = elements.get("codex-duration");
   let now = 30_000, timer = null;
   const browser = {
@@ -1023,6 +1024,7 @@ test("mounted protected Work shows authenticated elapsed time without claiming c
     page: {getElementById: id => elements.get(id)}, browser, Date: {now: () => now},
     refreshPolicy: {activityIdleFreshMs: 15_000, activityActiveFreshMs: 15_000},
     createTimingClock: () => createTimingClock(() => now), activityPresentation, activityStatusPresentation,
+    protectedResponseReceived,
   });
 
   display.clear();
@@ -1035,12 +1037,16 @@ test("mounted protected Work shows authenticated elapsed time without claiming c
   assert.equal(showText("codex-work-counts"), "");
   assert.equal(summary.textContent, "");
   assert.equal(summary.hidden, true);
+  display.show({...uncovered, currentState: "working", observedAtMs: now, startedAtMs: now - 12_000,
+    [protectedResponseReceived]: true}, "0");
+  assert.equal(showText("codex-work-counts"), "Response received");
   now += 1_000;
   timer();
   assert.equal(showText("codex-work-elapsed"), "13s this turn");
 
   display.show({...uncovered, currentState: "idle", observedAtMs: now, stateSinceMs: now - 6_000}, "0");
   assert.equal(showText("codex-work-label"), "Idle");
+  assert.equal(showText("codex-work-counts"), "");
   assert.equal(showText("codex-work-elapsed"), "6s idle");
   assert.equal(summary.hidden, true);
   // A later observation without a matching History anchor supplies state only.
