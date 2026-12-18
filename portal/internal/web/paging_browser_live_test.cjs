@@ -1064,13 +1064,17 @@ async function checkProtectedMember(page, baseURL, slug) {
     const {address, scope, cursor} = selection(route.request());
     reads.push(address);
     if (address === "implementer0") { held.resolve(); await release.promise; }
+    const row = entry(cursor ? 3 : 1, cursor ? "Older peer reply" : `${address} reply`);
+    row.html = address === "implementer1" ? `<strong>${row.text}</strong>` : "<strong>Unmarked HTML</strong>";
     const json = {member: address, transcript: history(wrongScope ? leadThread : scope,
-      [entry(cursor ? 3 : 1, cursor ? "Older peer reply" : `${address} reply`)], "unknown", cursor ? null : "older")};
-    await route.fulfill({json}).catch(error => { if (address !== "implementer0") throw error; });
+      [row], "unknown", cursor ? null : "older")};
+    const headers = address === "implementer1" ? {"X-Workspace-History-Markdown": "1"} : {};
+    await route.fulfill({json, headers}).catch(error => { if (address !== "implementer0") throw error; });
   });
   await page.route("**/team-stats?**", route => {
     const {address, scope} = selection(route.request());
     const snapshot = {...activity(scope, "working"), messages: 0, toolCalls: 1};
+    if (address === "implementer1") snapshot.startedAtMs = snapshot.observedAtMs - 12_000;
     return route.fulfill({json: {members: [{address, snapshot}]}, headers: address === "implementer1" ?
       {"X-Workspace-Turn-Counts": "1"} : {}});
   });
@@ -1080,6 +1084,7 @@ async function checkProtectedMember(page, baseURL, slug) {
   const editor = page.locator("#message-form textarea");
   const send = page.getByRole("button", {name: "Send", exact: true}), stop = page.locator("#interrupt");
   const status = page.locator("#codex-status"), counts = page.locator("#codex-work-counts");
+  const elapsed = page.locator("#codex-work-elapsed");
   await expect(members).toBeVisible();
   await expect(members.locator("option")).toHaveText(["lead", "implementer0", "implementer1"]);
   await expect(transcript).toContainText("Lead answer");
@@ -1093,9 +1098,10 @@ async function checkProtectedMember(page, baseURL, slug) {
   await expect(stop).toBeHidden();
   await expect(page.locator("#codex-settings-open")).toBeHidden();
   await members.selectOption("implementer1");
-  await expect(transcript).toContainText("implementer1 reply");
+  await expect(transcript.locator("strong")).toHaveText("implementer1 reply");
   await expect(status).toHaveText("Working");
   await expect(counts).toHaveText("0 messages · 1 tool call");
+  await expect(elapsed).toContainText("this turn");
   release.resolve();
   await page.getByRole("button", {name: "Load older", exact: true}).click();
   await expect(transcript).toContainText("Older peer reply");
@@ -1105,10 +1111,13 @@ async function checkProtectedMember(page, baseURL, slug) {
   await expect(transcript).toContainText("implementer0 reply");
   await expect(status).toHaveText("Working");
   await expect(counts).toBeEmpty();
+  await expect(transcript.locator("strong")).toHaveCount(0);
+  await expect(elapsed).toBeEmpty();
   await members.selectOption("lead");
   await expect(transcript).toContainText("Lead answer");
   await expect(status).toHaveText("Idle");
   await expect(counts).toBeEmpty();
+  await expect(elapsed).toBeEmpty();
   await expect(editor).toHaveValue("Lead draft");
   await expect(send).toBeEnabled();
   await expect(page.locator("#codex-settings-open")).toBeEnabled();

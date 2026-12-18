@@ -3755,6 +3755,7 @@
         headers: {"X-Workspace-Conversation-Scope": target.scope}, readControllerAttached: operation === "team-stats",
         readSendFrontier: operation === "team-stats",
         readTurnCounts: operation === "team-stats",
+        readHistoryProjection: operation === "team-thread",
       });
     };
     const memberClient = target => ({
@@ -3776,6 +3777,7 @@
             result.transcript.hasOlder !== (result.transcript.olderCursor != null)) {
           throw changedHistory;
         }
+        result.transcript[protectedHistoryMarkdown] = result[protectedHistoryMarkdown];
         return result.transcript;
       },
     });
@@ -3976,7 +3978,7 @@
         onPageFallback: error => { throw error; },
       });
       // Only a scoped page marked by the portal's renderer supplies HTML.
-      if (selected || !result[protectedHistoryMarkdown]) {
+      if (!result[protectedHistoryMarkdown]) {
         for (const entry of result.entries) delete entry.html;
       } else if (result.entries.some(entry => entry.html !== undefined &&
           (typeof entry.html !== "string" || !["userMessage", "agentMessage"].includes(entry.kind)))) throw changedHistory;

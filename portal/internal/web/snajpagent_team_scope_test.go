@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -14,13 +15,18 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/microcosm-cc/bluemonday"
+	"github.com/yuin/goldmark"
 )
 
 func TestSnajpagentFullClassicAssignmentStopsBeforeDelivery(t *testing.T) {
@@ -220,6 +226,178 @@ func TestSnajpagentMemberHistoryScopeRotatesAcrossArchiveAndResume(t *testing.T)
 	}
 }
 
+func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testing.T) {
+	ctx := t.Context()
+	workspace, stateRoot, authorityDir, writer := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	const slug = "2026-12-18-team"
+	openLock := func(path string) *os.File {
+		t.Helper()
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = file.Close() })
+		return file
+	}
+	scope := SnajpagentReceiptScope{Workspace: workspace, Slug: slug, UserStateRoot: stateRoot}
+	ref := agentbackend.SessionRef{Workspace: workspace, Slug: slug, Incarnation: planDigest("fixture team")}
+	lead := ownerlaunch.Owner{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32)}
+	grant := &snajpagentHistoryGrant{ctx: ctx, audience: snajpagentHistoryAudience{
+		receipt: scope, handle: agentbackend.ExecutionHandle{Generation: lead.InstanceID,
+			Conversation: agentbackend.ConversationRef{Session: ref, Member: "lead"}},
+	}}
+	roster := &teamruntime.SnajpagentRoster{Revision: 4, Workspace: workspace, Slug: slug}
+	op := &SnajpagentTeamScope{
+		config: SnajpagentTeamConfig{Scope: scope, PackageRoot: writer, AuthorityDir: authorityDir,
+			Check: func(ctx context.Context, _ *os.File, _ bool) error { return ctx.Err() }},
+		transition: openLock(filepath.Join(stateRoot, "transition.lock")),
+		runtime:    openLock(filepath.Join(authorityDir, slug+".lock")),
+		Roster:     roster, Custody: sessionlaunch.LeadCustody{Owner: lead},
+	}
+	services := &snajpagentProtectedHistoryServices{turns: true}
+	s := &Server{markdown: goldmark.New(), sanitizer: bluemonday.UGCPolicy(), snajpagentHistory: &snajpagentHistoryRuntime{
+		key: [32]byte{1}, services: SnajpagentHistoryServices{protected: services},
+		grants: map[SnajpagentReceiptScope]*snajpagentHistoryGrant{scope: grant},
+	}}
+	bound := history.Watermark{Sequence: 20, End: 6400, SHA256: planDigest("fixture bound")}
+	var previousScope string
+	var previousCursor backend.HistoryCursor
+	for _, current := range []struct {
+		address, letter  string
+		working, startup bool
+	}{
+		{"implementer0", "c", false, true},
+		{"implementer1", "d", true, true},
+		{"implementer2", "e", false, false},
+	} {
+		member := teamruntime.SnajpagentRosterMember{
+			Selection: teamruntime.MemberSpec{Address: current.address}, Incarnation: planDigest(current.address),
+			PackageRoot: writer, AddID: current.address, Ready: &teamruntime.SnajpagentRosterReady{
+				SessionID: strings.Repeat(current.letter, 32), InstanceID: planDigest(current.address)[:32],
+			},
+		}
+		owner := ownerlaunch.Owner{SessionID: member.Ready.SessionID, InstanceID: member.Ready.InstanceID}
+		turn := planDigest(member.Incarnation)[:32]
+		startup := sessionview.StartupAnchor{Sequence: 1, End: 240, SHA256: planDigest("startup cut"), ContextSHA256: planDigest("startup context")}
+		identity := backend.Identity{BackendID: "snajpagent", ConversationID: owner.SessionID, Generation: owner.InstanceID, Directory: filepath.Join(workspace, current.address)}
+		proof := teamruntime.SnajpagentReadyMember{Caller: teamruntime.SnajpagentTeamCaller{
+			Session: ref, Member: current.address, Incarnation: member.Incarnation, Identity: identity,
+		}, Worker: supervisor.WorkerReceipt{Owner: owner}, Startup: &startup}
+		if !current.startup {
+			proof.Startup = nil
+			proof.FirstInput = sessionview.Receipt{RequestID: strings.Repeat("e", 32), Sequence: 5, Event: "input_received", Status: sessionview.Committed}
+		}
+		memberScope := s.snajpagentTeamMemberScope(roster, member, lead.InstanceID)
+		reader, checks, reads, closes := filepath.Join(workspace, "matched-reader"), 0, 0, 0
+		swapReader := false
+		services.activityReader = func(executable string) bool { return executable == reader }
+		services.openReader = func(ctx context.Context, executable string) (string, error) {
+			checks++
+			if executable != filepath.Join(writer, "bin", "snajpagent") {
+				t.Fatalf("reader was selected for the wrong writer: %s", executable)
+			}
+			if swapReader && checks > 1 {
+				return reader + "-replacement", nil
+			}
+			return reader, ctx.Err()
+		}
+		services.open = func(ctx context.Context, _ *history.HelperPool, req snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
+			if req.reader != reader || req.ref.Member != current.address || req.ref.NativeID != owner.SessionID || req.owner != owner ||
+				req.dotdir != identity.Directory || !req.turns || !req.paging || req.initialID != proof.FirstInput.RequestID ||
+				req.initialSequence != proof.FirstInput.Sequence || req.startup.Valid() != current.startup {
+				t.Fatalf("member source received a different owner, reader or anchor: %+v", req)
+			}
+			return snajpagentPinnedHistory{bound: bound, active: current.working, close: func() { closes++ }, recheck: context.Context.Err,
+				source: protectedHistorySourceFunc(func(ctx context.Context, request history.PageRequest) (history.NativePage, error) {
+					reads++
+					newest := request.Before == bound.Sequence+1
+					if request.Timing != newest || request.Activity != newest || request.Target != req.ref {
+						t.Fatalf("member page requested timing or source from a different scope: %+v", request)
+					}
+					page := history.NativePage{Target: request.Target, Watermark: request.Watermark, Rows: []history.Row{
+						{ID: turn + "/0", Role: "assistant", Text: "**" + current.address + "** [masked]"},
+					}}
+					if newest {
+						page.More, page.NextBefore = true, 10
+						page.Timing = history.TurnTiming{TurnID: turn, StartedAtMS: 100}
+						if current.working {
+							page.Activity = history.TurnActivity{TurnID: turn, Messages: 1, ToolCalls: 2}
+						} else {
+							page.Timing.CompletedAtMS = 200
+						}
+					}
+					return page, ctx.Err()
+				}),
+			}, nil
+		}
+		request := func(cursor backend.HistoryCursor) *protectedHistoryResponse {
+			t.Helper()
+			w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+			r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/sessions/"+slug+"/team-thread?member="+current.address, nil)
+			id := identity
+			id.ScopeKey = memberScope
+			id.Generation = planDigest(id.Generation)
+			request := snajpagentProtectedSourceRequest{
+				dotdir: identity.Directory, executable: filepath.Join(writer, "bin", "snajpagent"), owner: owner,
+				ref: agentbackend.ConversationRef{Session: ref, Backend: snajpagentNewBackend,
+					Member: current.address, Incarnation: member.Incarnation, NativeID: owner.SessionID},
+				initialID: proof.FirstInput.RequestID, initialSequence: proof.FirstInput.Sequence,
+				paging: true, turns: true,
+			}
+			if proof.Startup != nil {
+				request.startup = *proof.Startup
+			}
+			s.serveSnajpagentReadyMemberThread(ctx, w, r, op, grant, id, request, cursor)
+			return w
+		}
+		w := request("")
+		var page struct {
+			Member     string
+			Transcript backend.TranscriptPage
+		}
+		if w.Code != http.StatusOK || w.flushes != 1 || checks < 2 || closes != 1 || reads != 1 ||
+			w.Header().Get(snajpagentSendFrontierHeader) != "" || w.Header().Get(snajpagentHistoryMarkdownHeader) != "1" ||
+			json.Unmarshal(w.Body.Bytes(), &page) != nil || page.Member != current.address || page.Transcript.ThreadID != memberScope ||
+			page.Transcript.Status != "unknown" || page.Transcript.OlderCursor == nil || len(page.Transcript.Entries) != 1 ||
+			!strings.Contains(page.Transcript.Entries[0].HTML, "<strong>"+current.address+"</strong> [masked]") {
+			t.Fatalf("member scope publication = %d, rows=%d, checks=%d", w.Code, len(page.Transcript.Entries), checks)
+		}
+		sample := grant.memberTiming.load(roster.Revision, memberScope)
+		if sample == nil || sample.owner != owner || sample.bound != bound || grant.timing.Load() != nil {
+			t.Fatal("member page did not publish an isolated timing sample after flush")
+		}
+		state := sessionview.State{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256, ActiveTurnID: turn}
+		snapshot := backend.ActivitySnapshot{CurrentState: "idle", ObservedAtMS: 350}
+		if current.working {
+			snapshot.CurrentState, snapshot.CurrentTurnID = "working", turn
+			state.Active = true
+		}
+		counts := sample.apply(&snapshot, owner, state)
+		if counts != current.working || current.working && (snapshot.StartedAtMS != 100 || snapshot.ToolCalls != 2) ||
+			!current.working && snapshot.StateSinceMS != 200 {
+			t.Fatal("sample did not match the selected owner's STATE")
+		}
+		if earlier := request(*page.Transcript.OlderCursor); earlier.Code != http.StatusOK || grant.memberTiming.load(roster.Revision, memberScope) != sample {
+			t.Fatal("member Older changed its Newest observation")
+		}
+		if previousScope != "" {
+			if wrong := request(previousCursor); wrong.Code != http.StatusNotFound {
+				t.Fatal("another peer's cursor was accepted")
+			}
+			other := backend.ActivitySnapshot{CurrentState: "working", ObservedAtMS: 350}
+			grant.memberTiming.load(roster.Revision, previousScope).apply(&other, owner, state)
+			if other.StartedAtMS != 0 {
+				t.Fatal("previous member's sample reached the current activity")
+			}
+		}
+		previousScope, previousCursor = memberScope, *page.Transcript.OlderCursor
+		checks, swapReader = 0, true
+		if withdrawn := request(""); withdrawn.Code != http.StatusNotFound || grant.memberTiming.load(roster.Revision, memberScope) != sample {
+			t.Fatal("changed native reader published rows or a new timing sample")
+		}
+	}
+}
+
 func TestSnajpagentMemberActivitySamplesAfterSelectedProof(t *testing.T) {
 	for _, mode := range []string{"delayed proof", "caller cancelled", "proof withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
@@ -269,8 +447,8 @@ func TestSnajpagentMemberActivitySamplesAfterSelectedProof(t *testing.T) {
 				}
 				defer client.Close()
 				recheck := func(ctx context.Context) error { return ctx.Err() }
-				snapshot, _, _, err := readSnajpagentMemberActivity(native, client, recheck, "", "", selected.Worker.Owner, "", "selected-member-scope")
-				if err != nil || snapshot.ThreadID != "selected-member-scope" || snapshot.CurrentState != "idle" {
+				snapshot, state, _, err := readSnajpagentMemberActivity(native, client, recheck, "", "", selected.Worker.Owner, "", "selected-member-scope")
+				if err != nil || snapshot.ThreadID != "selected-member-scope" || snapshot.CurrentState != "idle" || state.Sequence != 2 || state.SHA256 != planDigest("member-cut") {
 					t.Fatalf("read selected-member activity = %+v, %v", snapshot, err)
 				}
 				return recheck(native)

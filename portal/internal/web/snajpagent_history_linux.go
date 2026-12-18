@@ -783,6 +783,7 @@ type snajpagentHistoryGrant struct {
 	resources      *snajpagentResourceGrant
 	publicReader   atomic.Pointer[snajpagentPublicHistoryReader]
 	timing         atomic.Pointer[snajpagentHistoryTiming]
+	memberTiming   snajpagentMemberHistoryTiming
 }
 
 type snajpagentHistoryGrantKey struct{}

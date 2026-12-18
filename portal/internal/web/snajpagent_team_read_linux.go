@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
@@ -28,15 +29,15 @@ import (
 
 const snajpagentTeamReadTimeout = 8 * time.Second
 
-func (s *Server) publishSnajpagentTeamJSON(ctx context.Context, w http.ResponseWriter, value any, rechecks ...func(context.Context) error) {
-	s.publishSnajpagentTeamJSONStatus(ctx, w, http.StatusOK, value, rechecks...)
+func (s *Server) publishSnajpagentTeamJSON(ctx context.Context, w http.ResponseWriter, value any, rechecks ...func(context.Context) error) bool {
+	return s.publishSnajpagentTeamJSONStatus(ctx, w, http.StatusOK, value, rechecks...)
 }
 
-func (s *Server) publishSnajpagentTeamJSONStatus(ctx context.Context, w http.ResponseWriter, status int, value any, rechecks ...func(context.Context) error) {
+func (s *Server) publishSnajpagentTeamJSONStatus(ctx context.Context, w http.ResponseWriter, status int, value any, rechecks ...func(context.Context) error) bool {
 	transport := newSnajpagentHistoryTransport(w)
 	if transport == nil || transport.boundJSON(ctx) != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
-		return
+		return false
 	}
 	if len(rechecks) != 0 {
 		transport.checkPublication = rechecks[0]
@@ -44,6 +45,7 @@ func (s *Server) publishSnajpagentTeamJSONStatus(ctx context.Context, w http.Res
 	defer transport.abortUnfinished()
 	s.writeJSON(transport, status, value)
 	transport.finish()
+	return true
 }
 
 func (s *Server) snajpagentTeamMemberScope(roster *teamruntime.SnajpagentRoster, member teamruntime.SnajpagentRosterMember, custody string) string {
@@ -73,8 +75,39 @@ func (runtime *snajpagentHistoryRuntime) memberHistoryGrant(scope SnajpagentRece
 	return grant
 }
 
+type snajpagentMemberHistoryTiming struct {
+	mu       sync.Mutex
+	revision uint64
+	samples  map[string]*snajpagentHistoryTiming
+}
+
+func (timing *snajpagentMemberHistoryTiming) remember(revision uint64, scope string, sample *snajpagentHistoryTiming) {
+	timing.mu.Lock()
+	defer timing.mu.Unlock()
+	if revision < timing.revision {
+		return
+	}
+	if timing.samples == nil || revision > timing.revision {
+		timing.revision = revision
+		timing.samples = make(map[string]*snajpagentHistoryTiming)
+	}
+	prior := timing.samples[scope]
+	if prior == nil || (sample.owner == prior.owner && timingBoundAdvances(sample.bound, prior.bound)) {
+		timing.samples[scope] = sample
+	}
+}
+
+func (timing *snajpagentMemberHistoryTiming) load(revision uint64, scope string) *snajpagentHistoryTiming {
+	timing.mu.Lock()
+	defer timing.mu.Unlock()
+	if revision != timing.revision {
+		return nil
+	}
+	return timing.samples[scope]
+}
+
 func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.ResponseWriter, grant *snajpagentHistoryGrant,
-	address string, page backend.TranscriptPage, recheck func(context.Context) error,
+	address string, page backend.TranscriptPage, recheck func(context.Context) error, afterFlush func(),
 ) {
 	runtime := s.snajpagentHistory
 	runtime.publication.RLock()
@@ -83,7 +116,15 @@ func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.Respons
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"member": address, "transcript": page}, recheck)
+	if recheck(ctx) != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	s.presentSnajpagentHistory(&page)
+	w.Header().Set(snajpagentHistoryMarkdownHeader, "1")
+	if s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"member": address, "transcript": page}, recheck) && afterFlush != nil {
+		afterFlush()
+	}
 }
 
 func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) bool {
@@ -136,7 +177,7 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 	identity.ScopeKey = authority[0]
 	ref := agentbackend.ConversationRef{Session: proof.Caller.Session, Backend: snajpagentNewBackend,
 		Member: proof.Caller.Member, Incarnation: proof.Caller.Incarnation, NativeID: proof.Worker.Owner.SessionID}
-	grant := runtime.memberHistoryGrant(config.Scope, ref.Session, op.Custody.Owner.InstanceID, false)
+	grant := runtime.memberHistoryGrant(op.config.Scope, ref.Session, op.Custody.Owner.InstanceID, false)
 	if grant == nil {
 		http.NotFound(w, r)
 		return true
@@ -183,34 +224,69 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 			return true
 		}
 	}
-	turns := s.snajpagentLiveActivity()
-	pinned, err := runtime.services.protected.open(ctx, grant.helpers, snajpagentProtectedSourceRequest{
+	s.serveSnajpagentReadyMemberThread(ctx, w, r, op, grant, identity, snajpagentProtectedSourceRequest{
 		dotdir: identity.Directory, executable: filepath.Join(op.config.PackageRoot, "bin", "snajpagent"),
 		owner: proof.Worker.Owner, cgroup: op.Custody.Supervisor.ControlGroup, ref: ref,
 		policyRevision: policy, initialID: proof.FirstInput.RequestID, initialSequence: proof.FirstInput.Sequence,
-		paging: true, turns: turns, startup: startup, continuity: continuity, memberDirect: memberDirect,
-	})
-	if err != nil {
+		paging: true, turns: runtime.services.protected.turns, startup: startup, continuity: continuity, memberDirect: memberDirect,
+	}, cursor)
+	return true
+}
+
+func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.ResponseWriter, r *http.Request,
+	op *SnajpagentTeamScope, grant *snajpagentHistoryGrant, identity backend.Identity, request snajpagentProtectedSourceRequest,
+	cursor backend.HistoryCursor,
+) {
+	runtime := s.snajpagentHistory
+	services := runtime.services.protected
+	if request.turns && services.openReader != nil {
+		reader, err := services.openReader(ctx, request.executable)
+		if err != nil || reader == "" {
+			http.NotFound(w, r)
+			return
+		}
+		request.reader = reader
+	}
+	pinned, err := services.open(ctx, grant.helpers, request)
+	if err != nil || pinned.source == nil || pinned.recheck == nil || pinned.close == nil {
 		http.NotFound(w, r)
-		return true
+		return
 	}
 	defer pinned.close()
-	reader, err := history.NewReader(history.View{Identity: identity, Conversation: ref, Status: "unknown", Watermark: pinned.bound},
-		pinned.source, continuity.CursorKey(runtime.key))
+	source := pinned.source
+	var timing *snajpagentHistoryTiming
+	if request.reader != "" && cursor == "" {
+		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing, activity: services.historyActivity(request.reader)}
+	}
+	reader, err := history.NewReader(history.View{Identity: identity, Conversation: request.ref, Status: "unknown", Watermark: pinned.bound},
+		source, request.continuity.CursorKey(runtime.key))
 	if err != nil {
 		http.NotFound(w, r)
-		return true
+		return
 	}
 	page, err := reader.ReadPage(ctx, identity, cursor)
-	if err != nil || op.Check(ctx) != nil || pinned.recheck(ctx) != nil {
+	if err != nil {
 		http.NotFound(w, r)
-		return true
+		return
 	}
 	page.ThreadID = identity.ScopeKey
-	s.publishSnajpagentMemberPage(ctx, w, grant, address[0], page, func(ctx context.Context) error {
-		return errors.Join(op.Check(ctx), pinned.recheck(ctx))
+	recheck := func(ctx context.Context) error {
+		if err := op.Check(ctx); err != nil {
+			return err
+		}
+		if request.reader != "" {
+			current, err := services.openReader(ctx, request.executable)
+			if err != nil || current != request.reader {
+				return history.ErrSourceLost
+			}
+		}
+		return pinned.recheck(ctx)
+	}
+	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, func() {
+		if timing != nil {
+			grant.memberTiming.remember(op.Roster.Revision, identity.ScopeKey, timing)
+		}
 	})
-	return true
 }
 
 func (s *Server) retainedSnajpagentTeam(slug string) bool {
@@ -337,7 +413,6 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		if err := recheck(sample); err != nil {
 			return err
 		}
-		row.Snapshot = &snapshot
 		if attached != "" {
 			w.Header().Set(snajpagentControllerAttachedHeader, attached)
 		}
@@ -352,6 +427,16 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 				w.Header().Set(snajpagentSendFrontierHeader, offer)
 			}
 		}
+		runtime := s.snajpagentHistory
+		grant := runtime.memberHistoryGrant(op.config.Scope, proof.Caller.Session, op.Custody.Owner.InstanceID, false)
+		runtime.publication.RLock()
+		defer runtime.publication.RUnlock()
+		if grant != nil && runtime.grants[op.config.Scope] == grant {
+			if grant.memberTiming.load(op.Roster.Revision, scopes[0]).apply(&snapshot, owner, state) {
+				w.Header().Set(snajpagentTurnCountsHeader, "1")
+			}
+		}
+		row.Snapshot = &snapshot
 		s.publishSnajpagentTeamJSON(sample, w, map[string]any{"members": []teamActivity{row}}, recheck)
 		return nil
 	}); err != nil {
@@ -546,7 +631,7 @@ func (s *Server) serveSnajpagentArchivedMember(ctx context.Context, w http.Respo
 		page.ThreadID = memberScope
 		s.publishSnajpagentMemberPage(ctx, w, grant, address, page, func(ctx context.Context) error {
 			return errors.Join(reader.Recheck(ctx), s.checkSnajpagentTeamOperator(ctx, r))
-		})
+		}, nil)
 		return
 	}
 	http.NotFound(w, r)
