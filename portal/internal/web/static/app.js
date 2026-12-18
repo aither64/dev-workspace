@@ -8,6 +8,7 @@
   const protectedResponseReceived = Symbol("protectedResponseReceived");
   const protectedPlanOffer = Symbol("protectedPlanOffer");
   const protectedHistoryProjection = Symbol("protectedHistoryProjection");
+  const protectedHistoryMarkdown = Symbol("protectedHistoryMarkdown");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
   const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, readComposerFrontiers, readControllerAttached, readResponseReceived, readControllerBusy, readHistoryProjection, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
@@ -33,6 +34,7 @@
     }
     if (readHistoryProjection && data && typeof data === "object") {
       data[protectedHistoryProjection] = response.headers.get("X-Workspace-History-Projection");
+      data[protectedHistoryMarkdown] = response.headers.get("X-Workspace-History-Markdown") === "1";
     }
     if (readSendFrontier && data && typeof data === "object") {
       data[protectedSendFrontier] = response.headers.get("X-Workspace-Send-Frontier");
@@ -3604,7 +3606,7 @@
     const validPublicEntry = entry => {
       const tool = entry?.kind === "tool";
       if (!entry || typeof entry.itemId !== "string" ||
-          Object.keys(entry).some(key => key !== "itemId" && key !== "kind" && key !== "text" && key !== "timestamp" &&
+          Object.keys(entry).some(key => key !== "itemId" && key !== "kind" && key !== "text" && key !== "timestamp" && key !== "html" &&
             !(tool && (key === "summary" || key === "activity"))) ||
           (entry.text !== undefined && typeof entry.text !== "string")) return false;
       if (firstInput(entry)) return true;
@@ -3648,6 +3650,11 @@
         // Preserve the scoped error instead of trying an unprotected reader.
         onPageFallback: error => { throw error; },
       });
+      // Only a scoped page marked by the portal's renderer supplies HTML.
+      if (selected || !result[protectedHistoryMarkdown]) {
+        for (const entry of result.entries) delete entry.html;
+      } else if (result.entries.some(entry => entry.html !== undefined &&
+          (typeof entry.html !== "string" || !["userMessage", "agentMessage"].includes(entry.kind)))) throw changedHistory;
       if (result.entries.some(({timestamp}) => timestamp !== undefined &&
           (typeof timestamp !== "string" || timestamp.length > 35 ||
            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp) ||
@@ -3877,7 +3884,7 @@
             status.textContent = entry.sessionDelivery;
             message.append(status);
           }
-        } else renderMessageMarkdown(message, {text: entry.text});
+        } else renderMessageMarkdown(message, {html: entry.html, text: entry.text});
         wrapPlainMessageText(message, entry);
         if (turns && entry.attachments?.length) message.append(assets.renderAttachments(entry.attachments));
         const footer = page.createElement("div");
@@ -3986,8 +3993,8 @@
       }
       if (paging || member) {
         const rowContent = entry => {
-          if (!turns) return JSON.stringify(entry);
-          const {attachments: _attachments, ...content} = entry;
+          const {html: _html, ...content} = entry;
+          if (turns) delete content.attachments;
           return JSON.stringify(content);
         };
         const previous = new Map(history.entries.map(entry => [entry.itemId, entry]));

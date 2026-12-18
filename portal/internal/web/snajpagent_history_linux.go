@@ -2322,7 +2322,11 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		return target, sessionlaunch.ErrHeld
 	}
 
-	historyPage := &snajpagentProtectedHistoryPage{Reader: reader, ctx: ctx, paging: paging, turns: paging && services.turns}
+	historyPage := &snajpagentProtectedHistoryPage{Reader: reader, ctx: ctx, paging: paging, turns: paging && services.turns,
+		present: func(page *backend.TranscriptPage) {
+			s.presentSnajpagentHistory(page)
+			transport.Header().Set(snajpagentHistoryMarkdownHeader, "1")
+		}}
 	selectedReader := grant.publicReader.Load()
 	if selectedReader != snajpagentStrictHistorySelection && (readerExecutable != "" || selectedReader != nil) {
 		historyPage.preferPublic = selectedReader != nil
@@ -2675,7 +2679,12 @@ func (s *Server) resolveSnajpagentArchivedHistory(ctx context.Context, scope Sna
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
 	}
-	page := &snajpagentProtectedHistoryPage{Reader: reader.Reader, ctx: ctx, paging: true, turns: admission.Turns, publish: func(bool, *backend.TranscriptPage) error {
+	page := &snajpagentProtectedHistoryPage{Reader: reader.Reader, ctx: ctx, paging: true, turns: admission.Turns,
+		present: func(page *backend.TranscriptPage) {
+			s.presentSnajpagentHistory(page)
+			transport.Header().Set(snajpagentHistoryMarkdownHeader, "1")
+		}}
+	page.publish = func(bool, *backend.TranscriptPage) error {
 		runtime.publication.RLock()
 		publish := false
 		defer func() {
@@ -2697,7 +2706,7 @@ func (s *Server) resolveSnajpagentArchivedHistory(ctx context.Context, scope Sna
 		unlockPublication = runtime.publication.RUnlock
 		publish = true
 		return nil
-	}}
+	}
 	return conversation.BackendTarget{Identity: id, Operations: backend.Operations{Verify: reader, Page: page},
 		Capabilities: conversation.Capabilities{Read: true}, Release: release}, nil
 }
@@ -2789,6 +2798,7 @@ type snajpagentProtectedHistoryPage struct {
 	paging  bool
 	turns   bool
 	publish func(newest bool, page *backend.TranscriptPage) error
+	present func(*backend.TranscriptPage)
 
 	readPublic       func(backend.HistoryCursor) (backend.TranscriptPage, error)
 	preferPublic     bool
@@ -2833,5 +2843,30 @@ func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backen
 	if err := p.publish(cursor == "", &page); err != nil {
 		return backend.TranscriptPage{}, err
 	}
+	if p.present != nil {
+		p.present(&page)
+	}
 	return page, nil
+}
+
+const snajpagentHistoryMarkdownHeader = "X-Workspace-History-Markdown"
+
+func (s *Server) presentSnajpagentHistory(page *backend.TranscriptPage) {
+	rendered := false
+	for i := range page.Entries {
+		entry := &page.Entries[i]
+		if entry.Text != "" && (entry.Kind == "userMessage" || entry.Kind == "agentMessage") {
+			entry.HTML = string(s.renderMarkdown(entry.Text, false))
+			rendered = true
+		}
+	}
+	if !rendered {
+		return
+	}
+	// Keep the verified rows and files when the optional HTML would overflow the page.
+	if data, err := json.Marshal(page); err != nil || len(data)+1 > history.MaxPageBytes {
+		for i := range page.Entries {
+			page.Entries[i].HTML = ""
+		}
+	}
 }

@@ -504,8 +504,27 @@ async function checkPublicHistory(page, baseURL, slug) {
   // Repeat with the actual Go projection and cursor codec over local HTTP.
   working = true;
   httpStage = "working";
+  const imageRequests = [];
+  page.on("request", request => {
+    if (new URL(request.url()).pathname === "/markdown-unrequested.png") imageRequests.push(request.url());
+  });
+  const workingPage = page.waitForResponse(response => response.url().endsWith("/thread/page"));
   await page.reload();
-  await expect(assistantRow).toHaveText("Working preview");
+  await expect(page.locator("#transcript .message.user strong")).toHaveText("Original prompt");
+  await expect(assistantRow.locator("strong")).toHaveText("Working preview");
+  await expect(assistantRow.locator("code")).toHaveText("inline code");
+  await expect(assistantRow.getByRole("link", {name: "docs"})).toHaveAttribute("href", "https://example.com/docs");
+  await expect(assistantRow).toContainText("image label");
+  await expect(assistantRow.locator("img, #markdown-raw")).toHaveCount(0);
+  const workingText = (await (await workingPage).json()).entries.find(entry => entry.kind === "agentMessage").text;
+  assert.match(workingText, /^\*\*Working preview\*\*/);
+  await page.evaluate(() => {
+    Object.defineProperty(navigator.clipboard, "writeText", {
+      value: async text => { window.fixtureCopiedMessage = text; },
+    });
+  });
+  await assistantRow.getByRole("button", {name: "Copy message", exact: true}).click();
+  assert.equal(await page.evaluate(() => window.fixtureCopiedMessage), workingText);
   const scope = await page.locator("body").getAttribute("data-conversation-scope");
   const assertOlder = async (response, status) => {
     assert.equal(response.status(), 200);
@@ -565,6 +584,10 @@ async function checkPublicHistory(page, baseURL, slug) {
   const strict = await refresh();
   assert.equal(strict.headers()[projection.toLowerCase()], "strict-v1");
   await expect(assistantRow).toHaveText(["Completed answer [masked]", "Strict answer after queued input"]);
+  await expect(page.locator("#transcript .message.user strong")).toHaveText("Original prompt");
+  await expect(assistantRow.last().locator("strong")).toHaveText("Strict answer");
+  await expect(assistantRow.last().locator("code")).toHaveText("queued");
+  assert.deepEqual(imageRequests, []);
   await expect(page.getByText("Queued input", {exact: true})).toHaveCount(1);
   await expect(earlier).toHaveCount(0);
   await expect(draft).toHaveValue("Preserve this after switching readers");
