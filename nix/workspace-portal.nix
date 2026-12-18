@@ -1034,6 +1034,7 @@ buildGoModule ({
             ${coreutils}/bin/sha256sum --check
           mkdir "$team_tmp/tests"
           cp -R "$team_fixture_root/tests/." "$team_tmp/tests/"
+          chmod -R u+w "$team_tmp/tests"
           ln -s ${nativeTeamTestStore} "$team_tmp/tests/test_store"
           team_fixture_root="$team_tmp"
         ''}
