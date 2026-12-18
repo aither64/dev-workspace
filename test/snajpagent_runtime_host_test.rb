@@ -449,6 +449,27 @@ class SnajpagentRuntimeHostTest < Minitest::Test
     assert_equal [UNIT, UNIT], @manager.starts
   end
 
+  def test_cold_refuses_a_predecessor_with_a_recorded_drain
+    digest = publish
+    old = { boot: BOOT, invocation: INVOCATION }
+    @manager.on_start = -> { @manager.running }
+    @manager.on_stop = lambda do
+      @manager.terminal
+      @manager.empty = true
+    end
+    assert_equal 'running', operate('start', digest).fetch('outcome')
+    assert_equal 'stopped', operate('stop', digest, **old).fetch('outcome')
+    original = File.binread(host_file('requests.json'))
+    @manager.state['boot_id'] = COLD_BOOT
+    assert_equal 'stopped', operate('inspect-current', digest, **old).fetch('outcome')
+    assert_equal 'cold_predecessor_drained', operate('inspect-cold', digest, **old).fetch('error_code')
+    successor = publish(NEXT_REQUEST, replaces_request_id: REQUEST)
+    cold = old.merge(request: REQUEST, digest: digest, current_boot: COLD_BOOT)
+    assert_equal 'cold_predecessor_drained', operate('start-cold', successor, NEXT_REQUEST, cold:).fetch('error_code')
+    assert_equal original, File.binread(host_file('requests.json'))
+    assert_equal [UNIT], @manager.starts
+  end
+
   def test_refuses_unsafe_or_inexact_input_before_native_start
     good_digest = publish
     assert_equal 'launch_identity_mismatch', operate('start', 'f' * 64).fetch('error_code')

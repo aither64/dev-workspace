@@ -379,6 +379,8 @@ module WorkspaceSnajpagentHost
     end
 
     def observe_cold(store, instance, unit, request, entry, boot, invocation, current_boot: nil)
+      raise Invalid, 'cold_predecessor_drained' if entry['drained']
+
       group = "/system.slice/#{unit}"
       # Start can persist intent before systemd has an invocation to record.
       # Saved Ready custody for this case belongs to the managed caller.

@@ -258,7 +258,8 @@ use `inspect-cold` with the same arguments as `inspect-current` to verify that
 the current host request belongs to an earlier boot. The helper checks its
 original root-owned launch snapshot and requires the exact loaded unit to be
 terminal, with no pending job, invocation, main process or processes left in its
-cgroup or descendants.
+cgroup or descendants. A request with a recorded drain stays on the ordinary
+resume path.
 
 The `cold` reply identifies the original request and gives its `boot_id` and the
 freshly observed `current_boot_id`. It includes the earlier invocation and
