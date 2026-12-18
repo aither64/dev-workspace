@@ -635,7 +635,7 @@ func TestSnajpagentMemberPublicProjectionPublication(t *testing.T) {
 	check := func(ctx context.Context) error { return ctx.Err() }
 	publish := func(check func(context.Context) error, projection *snajpagentMemberProjection) *protectedHistoryResponse {
 		w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
-		s.publishSnajpagentMemberPage(t.Context(), w, grant, "implementer0", page, check, nil, projection)
+		s.publishSnajpagentMemberPage(t.Context(), w, grant, "implementer0", page, check, nil, nil, projection)
 		return w
 	}
 	denied := publish(func(context.Context) error { return history.ErrSourceLost }, &chosen)
