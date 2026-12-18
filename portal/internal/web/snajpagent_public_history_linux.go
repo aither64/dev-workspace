@@ -91,6 +91,12 @@ func snajpagentPublicHistoryOwnerKey(ref agentbackend.ConversationRef, receiptSH
 func (s *Server) snajpagentPublicHistoryWitness(ctx context.Context, lead *snajpagentHistoryLead,
 	pinned snajpagentPinnedHistory, selected *snajpagentPublicHistoryReader,
 ) (snajpagentPublicHistoryWitness, error) {
+	return s.readSnajpagentPublicHistoryWitness(ctx, lead, pinned, selected, false)
+}
+
+func (s *Server) readSnajpagentPublicHistoryWitness(ctx context.Context, lead *snajpagentHistoryLead,
+	pinned snajpagentPinnedHistory, selected *snajpagentPublicHistoryReader, startupOnly bool,
+) (snajpagentPublicHistoryWitness, error) {
 	worker := lead.custody.Spec.Worker
 	authDirectory := s.snajpagentHistory.services.protected.authDirectory
 	if s.config.AuthorityDir == "" || lead.receipt.Request.Team == nil || lead.receipt.Request.Kind != "new" ||
@@ -103,7 +109,7 @@ func (s *Server) snajpagentPublicHistoryWitness(ctx context.Context, lead *snajp
 	}
 	ownerSHA256 := snajpagentPublicHistoryOwnerKey(lead.audience.handle.Conversation, lead.audience.receiptSHA256,
 		lead.custody.Owner, worker.ConfigDigest, authDirectory, pinned.authDirectory)
-	if selected == nil || selected.witness.startup.AuthRevisionSHA256 == "" {
+	if !startupOnly && (selected == nil || selected.witness.startup.AuthRevisionSHA256 == "") {
 		legacy, err := readSnajpagentPublicHistoryWitness(s.config.AuthorityDir, ownerSHA256)
 		if err == nil || selected != nil {
 			return legacy, err

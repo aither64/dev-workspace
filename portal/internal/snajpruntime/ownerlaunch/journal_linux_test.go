@@ -245,14 +245,15 @@ func TestPinExactRoomHistoryAfterPassiveStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
-		name, mode                string
-		active, moved, wrongOwner bool
+		name, mode                          string
+		active, moved, wrongOwner, leftRoom bool
 	}{
 		{name: "stable idle", mode: "stable idle"},
 		{name: "stable active", mode: "stable", active: true},
 		{name: "moves before pin", mode: "timeline", active: true, moved: true},
 		{name: "moves after pin", mode: "changes after pin", active: true, moved: true},
 		{name: "wrong owner", mode: "stable", active: true, wrongOwner: true},
+		{name: "route left at same cut", mode: "left after pin", active: true, leftRoom: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -274,14 +275,18 @@ func TestPinExactRoomHistoryAfterPassiveStatus(t *testing.T) {
 			if err != nil || state.Active != test.active || peer(ctx) != nil {
 				t.Fatalf("passive status: active %v, %v", state.Active, err)
 			}
+			routes, err := client.IRCRoutes(ctx, observeRoomEndpoint)
+			if err != nil || len(routes) != 1 || !routes[0].Joined {
+				t.Fatalf("initial joined room: %d routes, %v", len(routes), err)
+			}
 			client.Close()
 			cut := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
 			if test.wrongOwner {
 				owner.InstanceID = strings.Repeat("e", 32)
 			}
-			check, closePin, err := PinExactHistoryJournal(ctx, dotdir, executable, owner, group, cut)
-			if closePin != nil {
-				defer closePin()
+			pin, err := PinExactHistoryJournal(ctx, dotdir, executable, owner, group, cut)
+			if pin != nil {
+				defer pin.Close()
 			}
 			if test.mode == "timeline" || test.wrongOwner {
 				if !errors.Is(err, errJournalCustody) {
@@ -292,12 +297,16 @@ func TestPinExactRoomHistoryAfterPassiveStatus(t *testing.T) {
 			if err != nil {
 				t.Fatalf("room pin after successful status: %v", err)
 			}
-			if err := check(ctx); test.moved != errors.Is(err, errJournalCustody) || !test.moved && err != nil {
+			if err := pin.Recheck(ctx); test.moved != errors.Is(err, errJournalCustody) || !test.moved && err != nil {
 				t.Fatalf("room publication at fixed cut: %v", err)
+			}
+			held := test.moved || test.leftRoom
+			if err := pin.RecheckRoom(ctx, routes[0]); held != errors.Is(err, errJournalCustody) || !held && err != nil {
+				t.Fatalf("fallback room publication at fixed cut: %v", err)
 			}
 			canceled, cancel := context.WithCancel(ctx)
 			cancel()
-			if err := check(canceled); !errors.Is(err, context.Canceled) {
+			if err := pin.RecheckRoom(canceled, routes[0]); !errors.Is(err, context.Canceled) {
 				t.Fatalf("canceled room publication: %v", err)
 			}
 		})
@@ -824,6 +833,8 @@ func TestJournalPinOwnerProcess(t *testing.T) {
 	}
 }
 
+const observeRoomEndpoint = "team/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
 func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observation int, stop, history bool) {
 	t.Helper()
 	defer conn.Close()
@@ -900,6 +911,11 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 		if active && mode != "missing turn" {
 			fields = fmt.Sprintf(`,"active_turn_id":%q`, turn)
 		}
+		fields += fmt.Sprintf(`,"channels":[{"endpoint":%[1]q,"connected":{"agent":false,"operator":true},
+			"joined":%[2]t,"route":{"connection":"11111111111111111111111111111111",
+			"conversation":"22222222222222222222222222222222","generation":1,
+			"identity":"operator","room":"#team","membership":"33333333333333333333333333333333",
+			"endpoint":%[1]q,"casemapping":0}}]`, observeRoomEndpoint, mode != "left after pin" || observation <= 1)
 	}
 	state := fmt.Sprintf(`{"type":"state","state":{"seq":%d,"end":%d,"schema":4,"sha256":%q,"active":%t,"provider":"fixture","model":"none","effort":"low","service_tier":""%s}}`,
 		sequence, end, digest, active, fields)

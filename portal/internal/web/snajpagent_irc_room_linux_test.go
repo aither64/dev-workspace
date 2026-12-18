@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -153,4 +154,27 @@ func TestIRCRoomStaleBoundaryRechecksPublication(t *testing.T) {
 			return context.Canceled
 		})
 	})
+}
+
+func TestIRCRoomFallbackRequiresExactNativeRefusal(t *testing.T) {
+	const endpoint = "team/3f46cfabf6f74080a17c829e4f6e0015"
+	route := sessionview.IRCObservation{Endpoint: endpoint, Connected: true, Joined: true,
+		Route: sessionview.IRCRoute{Endpoint: endpoint, Room: "#team", Identity: "operator"}}
+	unavailable := sessionview.ErrIRCHistoryUnavailable
+	if !useSnajpagentPublicRoom(unavailable, true, route, endpoint) {
+		t.Fatal("an unavailable automatic lead room cannot use the passive reader")
+	}
+	for _, err := range []error{nil, errors.Join(unavailable), sessionview.ErrIdentity, sessionview.ErrProtocol, context.Canceled} {
+		if useSnajpagentPublicRoom(err, true, route, endpoint) {
+			t.Fatalf("unrelated read result started the passive reader: %v", err)
+		}
+	}
+	if useSnajpagentPublicRoom(unavailable, false, route, endpoint) ||
+		useSnajpagentPublicRoom(unavailable, true, route, "team/different") {
+		t.Fatal("retained or foreign route started the passive reader")
+	}
+	route.Joined = false
+	if useSnajpagentPublicRoom(unavailable, true, route, endpoint) {
+		t.Fatal("a left room started the passive reader")
+	}
 }

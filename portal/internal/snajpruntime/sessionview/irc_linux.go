@@ -29,7 +29,8 @@ type IRCRoute struct {
 	CaseMapping                        uint8
 }
 
-func (r IRCRoute) fields() map[string]any {
+// WireFields returns this route in the SV/1 encoding.
+func (r IRCRoute) WireFields() map[string]any {
 	fields := map[string]any{"connection": r.Connection, "conversation": r.Conversation,
 		"generation": r.Generation, "identity": r.Identity}
 	switch {
@@ -225,7 +226,7 @@ func (c *Client) SubmitIRC(ctx context.Context, controller Controller, target IR
 	}
 	unknown := Receipt{RequestID: id, Status: Unknown}
 	reply, err := c.sendSubmission(ctx, map[string]any{"type": "submit", "generation": c.generation,
-		"id": id, "text": text, "route": target.Route.fields()}, id)
+		"id": id, "text": text, "route": target.Route.WireFields()}, id)
 	if err != nil {
 		return unknown, err
 	}
@@ -308,7 +309,7 @@ func (c *Client) readIRC(ctx context.Context, target IRCObservation, watermark D
 		return IRCPage{}, ErrIdentity
 	}
 	request := map[string]any{"type": "irc_read", "session": c.identity.SessionID, "instance": c.identity.InstanceID,
-		"watermark": watermark, "route": target.Route.fields(), "before": before}
+		"watermark": watermark, "route": target.Route.WireFields(), "before": before}
 	if retained {
 		request["retained"] = 1
 	}
@@ -318,6 +319,32 @@ func (c *Client) readIRC(ctx context.Context, target IRCObservation, watermark D
 	reply, err := c.expect(ctx, "irc_read", "")
 	if err != nil {
 		return IRCPage{}, err
+	}
+	page, err := decodeIRCReadReply(reply, c.identity, target.Route, watermark, before, retained)
+	if err != nil {
+		if err == ErrIRCHistoryUnavailable {
+			return IRCPage{}, err
+		}
+		return IRCPage{}, c.fail(ctx, err)
+	}
+	if !c.hasIRCRoute(target, false) || !c.matchesIRCWatermark(watermark) {
+		return IRCPage{}, ErrIdentity
+	}
+	return page, ctx.Err()
+}
+
+// DecodeIRCReadReply validates the same reply for an independently pinned
+// passive room reader. Its caller owns continued route and peer admission.
+func DecodeIRCReadReply(fields map[string]json.RawMessage, identity Identity, route IRCRoute,
+	watermark DirectWatermark, before uint64,
+) (IRCPage, error) {
+	return decodeIRCReadReply(fields, identity, route, watermark, before, false)
+}
+
+func decodeIRCReadReply(reply message, identity Identity, target IRCRoute, watermark DirectWatermark, before uint64, retained bool) (IRCPage, error) {
+	var kind string
+	if !reply.read("type", &kind) || kind != "irc_read" {
+		return IRCPage{}, ErrProtocol
 	}
 	var status string
 	if len(reply) == 2 && reply.read("status", &status) && status == "unavailable" {
@@ -333,18 +360,18 @@ func (c *Client) readIRC(ctx context.Context, target IRCObservation, watermark D
 		wantFields++
 		var echoed int
 		if !reply.read("retained", &echoed) || echoed != 1 {
-			return IRCPage{}, c.fail(ctx, ErrProtocol)
+			return IRCPage{}, ErrProtocol
 		}
 	} else if reply["retained"] != nil {
-		return IRCPage{}, c.fail(ctx, ErrProtocol)
+		return IRCPage{}, ErrProtocol
 	}
 	if len(reply) != wantFields || !reply.read("status", &status) || status != "ok" ||
-		!reply.read("session", &owner.SessionID) || !reply.read("instance", &owner.InstanceID) || owner != c.identity ||
-		!reply.read("watermark", &w) || w != watermark || routeErr != nil || route != target.Route ||
+		!reply.read("session", &owner.SessionID) || !reply.read("instance", &owner.InstanceID) || owner != identity ||
+		!reply.read("watermark", &w) || w != watermark || routeErr != nil || route != target ||
 		!reply.read("rows", &rawRows) || rawRows == nil || !reply.read("next_before", &page.NextBefore) || !reply.read("more", &page.More) ||
 		(page.More && (page.NextBefore == 0 || page.NextBefore > watermark.Sequence || (before != 0 && page.NextBefore >= before))) ||
 		(!page.More && page.NextBefore != 0) {
-		return IRCPage{}, c.fail(ctx, ErrProtocol)
+		return IRCPage{}, ErrProtocol
 	}
 	page.Rows = make([]IRCRow, 0, len(rawRows))
 	var last uint64
@@ -365,10 +392,10 @@ func (c *Client) readIRC(ctx context.Context, target IRCObservation, watermark D
 			!fields.read("nick", &row.Nick) || !fields.read("text", &row.Text) ||
 			!fields.read("direction", &row.Direction) || !fields.read("send_id", &row.SendID) ||
 			!fields.read("state", &row.State) || !fields.read("gap", &row.Gap) || !validIRCRowMetadata(row) {
-			return IRCPage{}, c.fail(ctx, ErrProtocol)
+			return IRCPage{}, ErrProtocol
 		}
 		last = row.Seq
-		if target.Route.Room != "" && row.Stream != "" && row.Sequence != 0 {
+		if target.Room != "" && row.Stream != "" && row.Sequence != 0 {
 			key := roomMessage{row.Stream, row.Sequence}
 			if seen[key] && (row.Kind == "message" || row.Kind == "notice") {
 				continue
@@ -381,10 +408,7 @@ func (c *Client) readIRC(ctx context.Context, target IRCObservation, watermark D
 		}
 		page.Rows = append(page.Rows, row)
 	}
-	if !c.hasIRCRoute(target, false) || !c.matchesIRCWatermark(watermark) {
-		return IRCPage{}, ErrIdentity
-	}
-	return page, ctx.Err()
+	return page, nil
 }
 
 func validIRCRowKind(kind string) bool {

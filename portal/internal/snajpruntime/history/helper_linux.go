@@ -70,7 +70,7 @@ const forwardMode = "forward"
 type helperMember struct {
 	workspace, slug, name string
 	forward, protected    bool
-	display               bool
+	display, room         bool
 }
 
 type helperKey struct {

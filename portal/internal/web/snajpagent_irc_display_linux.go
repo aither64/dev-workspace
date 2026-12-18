@@ -1,0 +1,144 @@
+//go:build linux
+
+package web
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+)
+
+func useSnajpagentPublicRoom(err error, automatic bool, route sessionview.IRCObservation, endpoint string) bool {
+	return err == sessionview.ErrIRCHistoryUnavailable && automatic && isSnajpagentRoomOperatorRoute(route, endpoint)
+}
+
+// The Team operation owns transition, runtime and roster exclusion. The
+// mounted grant lends only the already admitted lead's passive helper pool.
+func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.ResponseWriter, op *SnajpagentTeamScope,
+	pin *ownerlaunch.ExactHistoryJournalPin, executable string, route sessionview.IRCObservation, boundary string, before uint64,
+	checkTeam func(context.Context) error,
+) error {
+	runtime := s.snajpagentHistoryIssuer()
+	scope, custody, caller := op.config.Scope, op.Custody, op.leadCaller()
+	if runtime == nil || runtime.services.protected.openReader == nil || scope != s.snajpagentHistoryScope(scope.Slug) {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	grant := runtime.memberHistoryGrant(scope, caller.Session, caller.Owner.InstanceID, false)
+	ref := agentbackend.ConversationRef{Session: caller.Session, Member: caller.Member, Incarnation: caller.Incarnation,
+		Backend: snajpagentNewBackend, NativeID: caller.Owner.SessionID}
+	if grant == nil || grant.audience.handle.Conversation != ref || grant.helpers == nil {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	ctx, cancel := context.WithTimeout(ctx, snajpagentTeamReadTimeout)
+	defer cancel()
+	stopGrant := context.AfterFunc(grant.ctx, cancel)
+	defer stopGrant()
+	check := func(ctx context.Context) error {
+		if grant.ctx.Err() != nil || checkTeam(ctx) != nil ||
+			s.checkSnajpagentHistoryAuthority(ctx, op.transition, true) != nil || pin.RecheckRoom(ctx, route) != nil {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		return ctx.Err()
+	}
+	if err := check(ctx); err != nil {
+		return err
+	}
+	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, op.admit)
+	if err != nil {
+		return err
+	}
+	defer retained.directory.Close()
+	if retained.facts.ReceiptSHA256 != grant.audience.receiptSHA256 ||
+		retained.facts.DeletionHistorySHA256 != grant.audience.deletionEpoch ||
+		retained.receipt.Request.Sensitive != grant.audience.sensitive ||
+		!matchesSnajpagentLeadCommitment(custody, retained.receipt) {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	lead := &snajpagentHistoryLead{audience: grant.audience, custody: custody, originalBinding: op.Original, receipt: retained.receipt}
+	snapshot := pin.Idle.Snapshot
+	if pin.Active != nil {
+		snapshot = pin.Active.Snapshot
+	}
+	journal, err := snapshot()
+	if err != nil || journal.Owner != custody.Owner || journal.Executable != executable {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	pinned := snajpagentPinnedHistory{bound: history.Watermark{Sequence: journal.Sequence, End: journal.End, SHA256: journal.SHA256},
+		snapshot: journal, state: pin.State, authDirectory: pin.State.AuthDirectory, recheck: pin.Recheck,
+		idlePin: pin.Idle, activePin: pin.Active, active: pin.Active != nil}
+	services := runtime.services.protected
+	reader, err := services.openReader(ctx, executable)
+	if err != nil || reader == "" {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	readWitness := func(ctx context.Context) (snajpagentPublicHistoryWitness, error) {
+		return s.readSnajpagentPublicHistoryWitness(ctx, lead, pinned, nil, true)
+	}
+	witness, err := readWitness(ctx)
+	if err != nil || witness.startup.AuthRevisionSHA256 == "" {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	launch, err := supervisor.ReadWorkerLaunch(custody.Spec.InstanceDirectory, custody.Supervisor,
+		custody.Worker, custody.Owner, executable, services.authDirectory)
+	if err != nil || launch.Request != custody.Spec.Worker || launch.Native.ConfigDigest != retained.receipt.Snajpagent.ConfigDigest {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	selected := snajpagentPublicHistoryReader{executable: reader, witness: witness}
+	if s.verifySnajpagentPublicStartup(ctx, grant, lead, pinned, selected) != nil {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	gatewayPath, ok := providerconfig.ManagedGatewayKeyPath(launch.Config)
+	if !ok {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	files, err := sampleSnajpagentPublicHistoryFiles(launch.Native.ConfigPath, gatewayPath, services.authDirectory, pinned.authDirectory)
+	if err != nil {
+		return err
+	}
+	store, err := inputdelivery.OpenProvisionedManaged(ctx, scope.UserStateRoot, inputdelivery.ManagedProvisionScope{
+		WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, StoreVersion: services.storeVersion,
+	}, func(_ context.Context, run func() error) error { return run() })
+	if err != nil {
+		return err
+	}
+	defer store.Close(context.WithoutCancel(ctx))
+	_, inputSHA, err := readSnajpagentPublicInputs(ctx, lead, pinned.bound, store)
+	if err != nil {
+		return err
+	}
+	page, err := grant.helpers.ReadPublicRoom(ctx, history.PublicDisplayAdmission{
+		ProtectedAdmission: history.ProtectedAdmission{Conversation: ref, Pin: pin.Idle, PolicyRevision: grant.policyRevision,
+			InitialSequence: custody.Input.Sequence, InitialID: custody.Input.RequestID},
+		ActivePin: pin.Active, Reader: reader, Config: launch.Native.ConfigPath, ConfigSHA256: launch.Native.ConfigDigest,
+		AuthDir: services.authDirectory, AuthDirectory: ownerlaunch.JournalFileID(pinned.authDirectory),
+		AuthRevisionSHA256: witness.AuthRevisionSHA256, InputSHA256: inputSHA,
+	}, caller.Owner, route.Route, before, pin)
+	if err != nil {
+		return err
+	}
+	runtime.publication.RLock()
+	defer runtime.publication.RUnlock()
+	if runtime.grants[scope] != grant || ctx.Err() != nil {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	s.publishSnajpagentTeamJSON(ctx, w, snajpagentLiveIRCPage(page, boundary, true), func(ctx context.Context) error {
+		current, readerErr := services.openReader(ctx, executable)
+		currentWitness, witnessErr := readWitness(ctx)
+		currentFiles, filesErr := sampleSnajpagentPublicHistoryFiles(files.configPath, files.gatewayPath, files.authPath, files.directory)
+		receipt, receiptErr := readAdmittedSnajpagentReceipt(ctx, scope, op.admit, retained.admission, retained.directory)
+		if readerErr != nil || current != reader || witnessErr != nil || currentWitness != witness ||
+			filesErr != nil || currentFiles != files || receiptErr != nil || receipt.facts != retained.facts {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		return check(ctx)
+	})
+	return nil
+}

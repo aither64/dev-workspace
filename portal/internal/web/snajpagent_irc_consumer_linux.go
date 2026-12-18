@@ -202,13 +202,14 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 	}
 	if read {
 		var recheckPin func(context.Context) error
+		var exactPin *ownerlaunch.ExactHistoryJournalPin
 		if automatic {
-			recheck, release, err := ownerlaunch.PinExactHistoryJournal(ctx, caller.Identity.Directory, executable, owner, group, watermark)
+			exactPin, err = ownerlaunch.PinExactHistoryJournal(ctx, caller.Identity.Directory, executable, owner, group, watermark)
 			if err != nil {
 				return err
 			}
-			defer release()
-			recheckPin = recheck
+			defer exactPin.Close()
+			recheckPin = exactPin.Recheck
 		} else {
 			pin, err := ownerlaunch.PinJournal(ctx, caller.Identity.Directory, executable, owner, group)
 			if err != nil {
@@ -222,6 +223,9 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 			recheckPin = pin.Recheck
 		}
 		page, err := client.ReadIRC(ctx, selected, watermark, request.IRC.Before)
+		if request.MessageID == "" && useSnajpagentPublicRoom(err, exactPin != nil, selected, grant.Endpoint) {
+			return s.publishSnajpagentPublicRoom(ctx, w, op, exactPin, executable, selected, boundary, request.IRC.Before, check)
+		}
 		if err != nil || check(ctx) != nil || recheckPin(ctx) != nil {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
