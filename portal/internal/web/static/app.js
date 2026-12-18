@@ -3784,6 +3784,7 @@
             result.transcript.hasOlder !== (result.transcript.olderCursor != null)) {
           throw changedHistory;
         }
+        result.transcript[protectedHistoryProjection] = result[protectedHistoryProjection];
         result.transcript[protectedHistoryMarkdown] = result[protectedHistoryMarkdown];
         return result.transcript;
       },
@@ -3993,9 +3994,14 @@
           (typeof timestamp !== "string" || timestamp.length > 35 ||
            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp) ||
            !Number.isFinite(Date.parse(timestamp))))) throw new Error("Conversation backend is unavailable");
-      if (selected) return result;
       const projection = result[protectedHistoryProjection];
       const projected = projection === "public-v1";
+      if (selected) {
+        if (projection != null && (!projected || result.entries.length > 100 ||
+            result.entries.some(entry => entry.kind === "userMessage" || !validPublicEntry(entry)) ||
+            new Set(result.entries.map(entry => entry.itemId)).size !== result.entries.length)) throw changedHistory;
+        return result;
+      }
       const strict = projection === "strict-v1" && !cursor;
       const active = result.status === "active" && turns;
       const firstActiveInput = active && !cursor && !result.hasOlder && provisionalInput(result.entries[0]) &&

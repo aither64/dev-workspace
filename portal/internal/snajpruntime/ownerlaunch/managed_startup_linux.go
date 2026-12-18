@@ -40,6 +40,19 @@ type managedStartupRecord struct {
 }
 
 func (pin *JournalPin) ReadManagedStartupWitness(initialSequence uint64) (ManagedStartupWitness, error) {
+	return pin.readManagedStartupWitness(initialSequence, sessionview.StartupAnchor{})
+}
+
+// ReadManagedPeerStartupWitness reads the original peer's named auth
+// witness. Its cut may follow Ready Startup after the initial metadata.
+func (pin *JournalPin) ReadManagedPeerStartupWitness(anchor sessionview.StartupAnchor) (ManagedStartupWitness, error) {
+	if !anchor.Valid() {
+		return ManagedStartupWitness{}, errJournalCustody
+	}
+	return pin.readManagedStartupWitness(0, anchor)
+}
+
+func (pin *JournalPin) readManagedStartupWitness(initialSequence uint64, anchor sessionview.StartupAnchor) (ManagedStartupWitness, error) {
 	if pin == nil {
 		return ManagedStartupWitness{}, errJournalCustody
 	}
@@ -48,7 +61,7 @@ func (pin *JournalPin) ReadManagedStartupWitness(initialSequence uint64) (Manage
 	if pin.journalSource == nil || !pin.currentNames() {
 		return ManagedStartupWitness{}, errJournalCustody
 	}
-	return pin.journalSource.readManagedStartupWitness(initialSequence)
+	return pin.journalSource.readManagedStartupWitness(initialSequence, anchor)
 }
 
 func (pin *ActiveJournalPin) ReadManagedStartupWitness(initialSequence uint64) (ManagedStartupWitness, error) {
@@ -58,7 +71,14 @@ func (pin *ActiveJournalPin) ReadManagedStartupWitness(initialSequence uint64) (
 	return pin.pin.ReadManagedStartupWitness(initialSequence)
 }
 
-func (source *journalSource) readManagedStartupWitness(initialSequence uint64) (ManagedStartupWitness, error) {
+func (pin *ActiveJournalPin) ReadManagedPeerStartupWitness(anchor sessionview.StartupAnchor) (ManagedStartupWitness, error) {
+	if pin == nil {
+		return ManagedStartupWitness{}, errJournalCustody
+	}
+	return pin.pin.ReadManagedPeerStartupWitness(anchor)
+}
+
+func (source *journalSource) readManagedStartupWitness(initialSequence uint64, anchor sessionview.StartupAnchor) (ManagedStartupWitness, error) {
 	var empty ManagedStartupWitness
 	file, err := openStoppedAt(source.directory, managedStartupWitnessName, unix.O_NONBLOCK)
 	if err != nil {
@@ -90,20 +110,29 @@ func (source *journalSource) readManagedStartupWitness(initialSequence uint64) (
 		!privateJournalStat(&namedLock, unix.S_IFREG) || journalFileID(&namedLock) != lockID || !source.currentNames() {
 		return empty, errJournalCustody
 	}
-	witness, err := decodeManagedStartupWitness(data, source.snapshot, lockID, initialSequence)
+	witness, err := decodeManagedStartupWitness(data, source.snapshot, lockID, initialSequence, anchor)
 	witness.file = journalFileID(&before)
 	return witness, err
 }
 
-func decodeManagedStartupWitness(data []byte, snapshot JournalSnapshot, lock JournalFileID, initialSequence uint64) (ManagedStartupWitness, error) {
+func decodeManagedStartupWitness(data []byte, snapshot JournalSnapshot, lock JournalFileID, initialSequence uint64, anchor sessionview.StartupAnchor) (ManagedStartupWitness, error) {
 	var raw managedStartupRecord
 	var empty ManagedStartupWitness
 	if json.Unmarshal(data, &raw) != nil || raw.Schema != 1 || raw.Session != snapshot.Owner.SessionID ||
 		raw.Instance != snapshot.Owner.InstanceID || JournalFileID(raw.Directory) != snapshot.Directory ||
 		JournalFileID(raw.Journal) != snapshot.Journal || JournalFileID(raw.Lock) != lock ||
 		!validAuthRevision(raw.AuthRevision) || !lowerHex(raw.Startup.SHA256, 64) ||
-		raw.Startup.Sequence == 0 || raw.Startup.Sequence >= initialSequence || initialSequence > snapshot.Sequence ||
-		raw.Startup.End == 0 || raw.Startup.End >= snapshot.End {
+		raw.Startup.Sequence == 0 ||
+		raw.Startup.End == 0 {
+		return empty, errJournalCustody
+	}
+	if anchor.Valid() {
+		bound := sessionview.DirectWatermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256}
+		if !anchor.Matches(raw.Startup) || raw.Startup != bound &&
+			(raw.Startup.Sequence >= bound.Sequence || raw.Startup.End >= bound.End) {
+			return empty, errJournalCustody
+		}
+	} else if raw.Startup.Sequence >= initialSequence || initialSequence > snapshot.Sequence || raw.Startup.End >= snapshot.End {
 		return empty, errJournalCustody
 	}
 	canonical, err := json.Marshal(raw)

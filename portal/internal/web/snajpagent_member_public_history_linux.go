@@ -1,0 +1,181 @@
+//go:build linux
+
+package web
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+)
+
+func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.ResponseWriter, r *http.Request,
+	op *SnajpagentTeamScope, grant *snajpagentHistoryGrant, ready teamruntime.SnajpagentReadyMember, identity backend.Identity,
+	request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory, cursor backend.HistoryCursor,
+	selected *snajpagentPublicHistoryReader, checkScope func(context.Context) error,
+) {
+	installed := s.config.SnajpagentNew
+	lead := op.Custody.Spec.Worker
+	member, found := op.member(request.ref.Member)
+	if installed == nil || !installed.isRetainedPairedWriter(op.Custody.Spec.Descriptor.AppStorePath) ||
+		!found || member.Ready == nil || member.Ready.Startup == nil || ready.Startup == nil ||
+		*member.Ready.Startup != request.startup || *ready.Startup != request.startup ||
+		ready.Worker.Owner != request.owner || ready.Worker.PreviousOwner != (ownerlaunch.Owner{}) ||
+		member.Ready.InstanceID != request.owner.InstanceID || member.Ready.SessionID != request.owner.SessionID ||
+		request.continuity != nil || request.reader == "" || pinned.observe == nil ||
+		pinned.state.Startup != request.startup || lead.Action != supervisor.WorkerStart || !lead.Fork.IsZero() ||
+		!lead.NativeTeamFallback || !lead.FixedPrimarySelection || lead.NativeDirect || lead.AllowPrimarySelection || lead.PrimaryDaybreak {
+		http.NotFound(w, r)
+		return
+	}
+	authDirectory := s.snajpagentHistory.services.protected.authDirectory
+	if !ownerlaunch.MatchesManagedAuthDirectory(authDirectory, pinned.authDirectory) {
+		http.NotFound(w, r)
+		return
+	}
+	retained, err := openAdmittedSnajpagentReceipt(ctx, op.config.Scope, op.admit)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer retained.directory.Close()
+	receipt := retained.receipt
+	if receipt.ReceiptID != op.Roster.RootCreationID || retained.facts.ReceiptSHA256 != grant.audience.receiptSHA256 ||
+		receipt.Request.Kind != "new" || receipt.Request.Team == nil || receipt.Request.Fork != nil ||
+		receipt.Request.Profile != providerconfig.Gateway || len(receipt.Request.InitialInput.AttachmentIDs) != 0 ||
+		receipt.Request.InitialInput.PrivateInputSHA256 != "" || !matchesSnajpagentLeadCommitment(op.Custody, receipt) {
+		http.NotFound(w, r)
+		return
+	}
+	role, addID, found := receipt.Request.Team.member(request.ref.Member)
+	if !found || role != member.Selection || addID != member.AddID || request.startup.ContextSHA256 != member.HostContextSHA256 {
+		http.NotFound(w, r)
+		return
+	}
+	config, err := s.installedSnajpagentSelection(snajpagentNewRequest{HostProvider: receipt.Request.HostProvider,
+		Profile: receipt.Request.Profile, Model: role.Model, Effort: role.Effort})
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	expected, err := prepareSnajpagentFullRoleConfig(config, role.Address, receipt.Snajpagent, installed.providerMenu(receipt.Snajpagent))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	launch, err := supervisor.ReadWorkerLaunch(op.Custody.Spec.InstanceDirectory, op.Custody.Supervisor,
+		ready.WorkerRef, request.owner, request.executable, authDirectory)
+	worker := launch.Request
+	if err != nil || worker.Action != supervisor.WorkerStart || !worker.IRCStartupPeer ||
+		!worker.NativeTeamFallback || worker.NativeDirect || worker.AllowPrimarySelection || worker.PrimaryDaybreak ||
+		worker.HostContextSHA256 != request.startup.ContextSHA256 || worker.ConfigDigest != member.ConfigDigest ||
+		launch.Native.Dotdir != request.dotdir || !bytes.Equal(launch.Config, expected) {
+		http.NotFound(w, r)
+		return
+	}
+	gateway, ok := providerconfig.ManagedGatewayKeyPath(launch.Config)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	files, err := sampleSnajpagentPublicHistoryFiles(launch.Native.ConfigPath, gateway, authDirectory, pinned.authDirectory)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	readStartup := pinned.idlePin.ReadManagedPeerStartupWitness
+	if pinned.active {
+		readStartup = pinned.activePin.ReadManagedPeerStartupWitness
+	}
+	startup, err := readStartup(request.startup)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	ownerKey := snajpagentPublicHistoryOwnerKey(request.ref, grant.audience.receiptSHA256, request.owner,
+		worker.ConfigDigest, authDirectory, pinned.authDirectory)
+	// Ready and the later named startup witness both participate in cursor selection.
+	witness := snajpagentPublicHistoryWitness{Schema: 1, startup: startup, AuthRevisionSHA256: startup.AuthRevisionSHA256,
+		OwnerSHA256: planDigest(ownerKey + "\x00" + inputdelivery.Digest(request.startup))}
+	display := snajpagentPublicHistoryReader{executable: request.reader, witness: witness}
+	if selected != nil && *selected != display {
+		http.NotFound(w, r)
+		return
+	}
+
+	store, err := op.Delivery(ctx)
+	if err != nil || requireSnajpagentMemberPublicInputs(ctx, store, request) != nil {
+		http.NotFound(w, r)
+		return
+	}
+	source, err := grant.helpers.PublicDisplaySource(history.PublicDisplayAdmission{
+		ProtectedAdmission: history.ProtectedAdmission{Conversation: request.ref, Pin: pinned.idlePin,
+			PolicyRevision: request.policyRevision, Startup: request.startup},
+		ActivePin: pinned.activePin, Reader: request.reader, Config: launch.Native.ConfigPath, ConfigSHA256: worker.ConfigDigest,
+		AuthDir: authDirectory, AuthDirectory: ownerlaunch.JournalFileID{Device: pinned.authDirectory.Device, Inode: pinned.authDirectory.Inode},
+		AuthRevisionSHA256: startup.AuthRevisionSHA256, InputSHA256: planDigest(""), StartupWitness: startup.Startup,
+	})
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	var timing *snajpagentHistoryTiming
+	if cursor == "" {
+		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing,
+			activity: s.snajpagentHistory.services.protected.historyActivity(request.reader)}
+	}
+	reader, err := history.NewReader(history.View{Identity: identity, Conversation: request.ref, Status: "unknown", Watermark: pinned.bound},
+		source, snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, display))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	page, err := reader.ReadPage(ctx, identity, cursor)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	page.ThreadID = identity.ScopeKey
+	recheck := func(ctx context.Context) error {
+		if err := checkScope(ctx); err != nil {
+			return err
+		}
+		currentReceipt, err := readAdmittedSnajpagentReceipt(ctx, op.config.Scope, op.admit, retained.admission, retained.directory)
+		if err != nil || currentReceipt.facts != retained.facts {
+			return history.ErrSourceLost
+		}
+		current, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, request.ref.Session, member)
+		if err != nil || current.Startup == nil || *current.Startup != request.startup ||
+			current.Caller != ready.Caller || current.WorkerRef != ready.WorkerRef || current.Worker != ready.Worker {
+			return history.ErrSourceLost
+		}
+		state, err := pinned.observe(ctx)
+		if err != nil || state.Startup != request.startup || state.AuthDirectory != pinned.authDirectory {
+			return history.ErrSourceLost
+		}
+		currentStartup, err := readStartup(request.startup)
+		if err != nil || currentStartup != startup || !files.unchanged() {
+			return history.ErrSourceLost
+		}
+		return requireSnajpagentMemberPublicInputs(ctx, store, request)
+	}
+	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, func() {
+		if timing != nil {
+			grant.memberTiming.remember(op.Roster.Revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing})
+		}
+	}, &snajpagentMemberProjection{revision: op.Roster.Revision, reader: display})
+}
+
+func requireSnajpagentMemberPublicInputs(ctx context.Context, store *inputdelivery.ManagedStore, request snajpagentProtectedSourceRequest) error {
+	return store.ReadDirect(ctx, request.ref.Session, func(row inputdelivery.ManagedAttempt) bool {
+		return row.Key.Member != request.ref.Member || row.Key.Conversation == request.ref.Incarnation && !row.InputIssued
+	})
+}

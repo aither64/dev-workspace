@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strconv"
 	"unicode/utf8"
@@ -28,6 +29,9 @@ const (
 
 // ErrProtectedCoverage means the native helper withheld the entire page.
 var ErrProtectedCoverage = errors.New("native protection does not cover this history page")
+
+// ErrProtectedUnsupported identifies an empty, typed native coverage refusal.
+var ErrProtectedUnsupported = fmt.Errorf("%w: unsupported", ErrProtectedCoverage)
 
 // ProtectedAdmission identifies the original receipt-proved New input and an
 // independently admitted live source. Keep the caller's authority and the pin
@@ -735,7 +739,9 @@ func protectedRefusal(fields helperFields, kind string) error {
 		return ErrSourceLost
 	}
 	switch reason {
-	case "unsupported", "contradiction":
+	case "unsupported":
+		return ErrProtectedUnsupported
+	case "contradiction":
 		return ErrProtectedCoverage
 	case "limit":
 		return ErrHelperLimit

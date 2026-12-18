@@ -33,10 +33,30 @@ func TestManagedStartupWitness(t *testing.T) {
 			value.Journal.Device, value.Journal.Inode, value.Startup.Sequence, value.Startup.End,
 			value.Startup.SHA256, value.AuthRevision))
 	}
-	resolved, err := decodeManagedStartupWitness(encode(record), snapshot, lock, 2)
+	resolved, err := decodeManagedStartupWitness(encode(record), snapshot, lock, 2, sessionview.StartupAnchor{})
 	digest := sha256.Sum256([]byte(record.AuthRevision))
 	if err != nil || resolved.Startup != record.Startup || resolved.AuthRevisionSHA256 != hex.EncodeToString(digest[:]) {
 		t.Fatal("original startup did not yield a bound revision digest")
+	}
+	anchor := sessionview.StartupAnchor{
+		Sequence: record.Startup.Sequence, End: record.Startup.End, SHA256: record.Startup.SHA256,
+		ContextSHA256: observeDigest,
+	}
+	if peer, err := decodeManagedStartupWitness(encode(record), snapshot, lock, 0, anchor); err != nil || peer != resolved {
+		t.Fatal("exact peer startup did not bind the same immutable witness")
+	}
+	later := record
+	later.Startup = sessionview.DirectWatermark{Sequence: 4, End: 128, SHA256: observeDigest}
+	if peer, err := decodeManagedStartupWitness(encode(later), snapshot, lock, 0, anchor); err != nil || peer.Startup != later.Startup {
+		t.Fatal("later peer auth witness did not retain its distinct pinned startup cut")
+	}
+	later.Startup.End++
+	if _, err := decodeManagedStartupWitness(encode(later), snapshot, lock, 0, anchor); err == nil {
+		t.Fatal("auth witness after the pinned tip was accepted")
+	}
+	anchor.End++
+	if _, err := decodeManagedStartupWitness(encode(record), snapshot, lock, 0, anchor); err == nil {
+		t.Fatal("different peer startup cut was accepted")
 	}
 	for _, tc := range []struct {
 		name   string
@@ -53,7 +73,7 @@ func TestManagedStartupWitness(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := record
 			tc.change(&changed)
-			if _, err := decodeManagedStartupWitness(encode(changed), snapshot, lock, 2); err == nil {
+			if _, err := decodeManagedStartupWitness(encode(changed), snapshot, lock, 2, sessionview.StartupAnchor{}); err == nil {
 				t.Fatal("ineligible startup evidence admitted")
 			}
 		})
