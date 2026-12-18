@@ -354,10 +354,12 @@ available through completion and recovery.
 
 When a selected pair must keep serving its existing workers, a successor
 portal can set `portalServing.pairedPackage` to that exact selected package.
-Use the same workspace, original runtime, History reader and
-`freshManagedNew = true`. The launcher and portal verify the immutable
-declarations, the original runtime profile and the selected unit and CLI
-links. The portal also verifies its own executable and service cgroup and
+Use the same workspace, original runtime and `freshManagedNew = true`.
+The successor can declare a different qualified reader for protected
+History display of the exact paired writer. Conversations owned by the
+original runtime continue using the reader declared by the selected pair.
+The launcher and portal verify the immutable declarations, the original
+runtime profile and the selected unit and CLI links. The portal also verifies its own executable and service cgroup and
 continues to authenticate the original runtime's operator peers. The selected
 pair still owns the CLI, fresh writer, intake and readiness, and file rights.
 Each retained worker keeps its existing package authority.

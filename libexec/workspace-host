@@ -2194,7 +2194,9 @@ module DevWorkspaceHost
       selected = declaration.fetch('pairedPackage', package_root)
       if declaration.key?('pairedPackage')
         incumbent, _, unit_file, unit_link = portal_serving_declaration(selected)
-        unless incumbent == declaration.reject { |key, _| key == 'pairedPackage' }
+        expected = declaration.reject { |key, _| key == 'pairedPackage' }.merge('reader' => incumbent.fetch('reader'))
+        readers = [declaration.fetch('reader'), incumbent.fetch('reader')]
+        unless incumbent == expected && (readers.first == readers.last || readers.none?(&:empty?))
           raise Error, 'portal serving declaration does not match the selected pair'
         end
       end

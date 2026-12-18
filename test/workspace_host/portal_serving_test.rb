@@ -95,7 +95,8 @@ class WorkspaceHostTest < Minitest::Test
         'runtimeRoot' => runtime, 'reader' => '/fixture/bin/snajpagent', 'freshManagedNew' => true
       }
       File.write(paired_marker, JSON.generate(declaration))
-      File.write(web_marker, JSON.generate(declaration.merge('pairedPackage' => paired)))
+      web_declaration = declaration.merge('pairedPackage' => paired, 'reader' => '/fixture/bin/display-child')
+      File.write(web_marker, JSON.generate(web_declaration))
       File.symlink(paths.fetch(:candidate), paths.fetch(:link))
       File.unlink(paths.fetch(:cli))
       cli = File.join(paired, 'bin/dev-session')
@@ -129,7 +130,12 @@ class WorkspaceHostTest < Minitest::Test
         File.unlink(link)
         File.symlink(original, link)
       end
-      File.write(paired_marker, JSON.generate(declaration.merge('reader' => '/fixture/other/snajpagent')))
+      [{'reader' => ''}, {'workspaceRoot' => '/fixture/other'}, {'freshManagedNew' => false}].each do |drift|
+        File.write(paired_marker, JSON.generate(declaration.merge(drift)))
+        assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      end
+      File.write(paired_marker, JSON.generate(declaration))
+      File.write(web_marker, JSON.generate(web_declaration.merge('reader' => '')))
       assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
       assert_empty(execution)
       assert_empty(commands)

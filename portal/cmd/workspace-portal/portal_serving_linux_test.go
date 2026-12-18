@@ -94,14 +94,16 @@ func TestPortalServingPackagePinsIncumbent(t *testing.T) {
 	incumbent := portalServingDeclaration{Schema: 1, WorkspaceName: options.workspaceName, WorkspaceRoot: options.workspace,
 		RuntimeRoot: runtime, Reader: reader, FreshManagedNew: true}
 	for _, name := range []string{
-		"exact", "ordinary", "command", "wrong-cli", "missing-pair", "foreign-workspace", "foreign-runtime",
-		"other-reader", "without-intake", "chained-pair", "self-pair", "runtime-pair",
+		"exact", "ordinary", "display-child", "command", "wrong-cli", "missing-pair", "foreign-workspace", "foreign-runtime",
+		"missing-original-reader", "missing-display-reader", "invalid-display-reader", "without-intake",
+		"chained-pair", "self-pair", "runtime-pair",
 	} {
 		t.Run(name, func(t *testing.T) {
 			opts := options
 			declaration, selected := incumbent, incumbent
 			declaration.PairedPackage = paired
 			root := web
+			child := strings.Replace(reader, "-reader", "-child", 1)
 			switch name {
 			case "ordinary":
 				root = paired
@@ -111,8 +113,14 @@ func TestPortalServingPackagePinsIncumbent(t *testing.T) {
 				selected.WorkspaceRoot = "/workspace/other"
 			case "foreign-runtime":
 				selected.RuntimeRoot = web
-			case "other-reader":
+			case "display-child":
+				declaration.Reader = child
+			case "missing-original-reader":
 				selected.Reader = ""
+			case "missing-display-reader":
+				declaration.Reader = ""
+			case "invalid-display-reader":
+				declaration.Reader = "/tmp/snajpagent"
 			case "without-intake":
 				selected.FreshManagedNew = false
 			case "chained-pair":
@@ -135,10 +143,19 @@ func TestPortalServingPackagePinsIncumbent(t *testing.T) {
 				return nil, os.ErrNotExist
 			}
 			allowServeOnly := name != "command" && name != "ordinary"
-			got, pkg, err := readPortalServingPackage(opts, root, allowServeOnly, read)
-			if name == "exact" || name == "ordinary" {
-				if err != nil || pkg != paired || got != incumbent {
+			executable := filepath.Join(root, "bin", "workspace-portal")
+			got, err := readPortalServingPackage(opts, executable, allowServeOnly, read)
+			if name == "exact" || name == "ordinary" || name == "display-child" {
+				if err != nil || got.packageRoot != paired || got.executable != executable ||
+					!got.freshManagedNew || got.reader != incumbent.Reader {
 					t.Fatalf("selected package was not the incumbent: %v", err)
+				}
+				want := ""
+				if name == "display-child" {
+					want = child
+				}
+				if got.pairedReader != want {
+					t.Fatalf("selected different display reader: %q, want %q", got.pairedReader, want)
 				}
 			} else if !errors.Is(err, errPortalServingSelection) {
 				t.Fatalf("invalid serving pair was not refused: %v", err)
@@ -189,9 +206,14 @@ func TestPortalServingReaderKeepsOriginalWriter(t *testing.T) {
 	if err := os.WriteFile(writer, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	newWriter := filepath.Join(filepath.Dir(writer), "paired-writer")
+	if err := os.WriteFile(newWriter, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	reader := filepath.Join(t.TempDir(), "reader")
+	child := filepath.Join(filepath.Dir(reader), "child")
 	var withheld bool
-	selection := portalServingSelection{writer: writer, reader: reader, check: func() error {
+	selection := portalServingSelection{writer: writer, newWriter: newWriter, reader: reader, pairedReader: child, check: func() error {
 		if withheld {
 			return errPortalServingSelection
 		}
@@ -200,12 +222,22 @@ func TestPortalServingReaderKeepsOriginalWriter(t *testing.T) {
 	if got, err := selection.openHistoryReader(t.Context(), writer); got != reader || err != nil {
 		t.Fatalf("original writer did not select the paired reader: %v", err)
 	}
-	if _, err := selection.openHistoryReader(t.Context(), reader); err == nil {
-		t.Fatal("reader was accepted as the writer")
+	if got, err := selection.openHistoryReader(t.Context(), newWriter); got != child || err != nil {
+		t.Fatalf("paired writer did not select the child display reader: %v", err)
+	}
+	for _, foreign := range []string{reader, child} {
+		if err := os.WriteFile(foreign, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := selection.openHistoryReader(t.Context(), foreign); err == nil {
+			t.Fatal("display executable was accepted as a writer")
+		}
 	}
 	withheld = true
-	if _, err := selection.openHistoryReader(t.Context(), writer); err == nil {
-		t.Fatal("withdrawn serving selection kept reader authority")
+	for _, native := range []string{writer, newWriter} {
+		if _, err := selection.openHistoryReader(t.Context(), native); err == nil {
+			t.Fatal("withdrawn serving selection kept reader authority")
+		}
 	}
 }
 

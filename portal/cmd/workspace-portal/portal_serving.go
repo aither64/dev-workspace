@@ -11,7 +11,7 @@ var errPortalServingSelection = errors.New("workspace portal serving selection i
 type portalServingSelection struct {
 	executable, packageRoot, reader, writer string
 	freshManagedNew                         bool
-	newWriter                               string
+	newWriter, pairedReader                 string
 	check                                   func() error
 }
 
@@ -22,6 +22,9 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 	actual, err := filepath.EvalSymlinks(writer)
 	if err != nil || actual != s.writer && actual != s.newWriter || s.reader == "" || s.check() != nil {
 		return "", errPortalServingSelection
+	}
+	if actual == s.newWriter && s.pairedReader != "" {
+		return s.pairedReader, nil
 	}
 	return s.reader, nil
 }

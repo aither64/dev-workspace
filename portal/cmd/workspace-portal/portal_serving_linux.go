@@ -82,54 +82,69 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 	if err != nil || !snajpagentStoreProgram(executable, "workspace-portal") {
 		return nil, errPortalServingSelection
 	}
-	decl, root, err := readPortalServingPackage(options, filepath.Dir(filepath.Dir(executable)), allowServeOnly,
-		func(root string) ([]byte, error) {
-			return readSnajpagentAuthorityFile(filepath.Join(root, "share/dev-workspace/portal-serving.json"), 0)
-		})
+	selection, err := readPortalServingPackage(options, executable, allowServeOnly, func(root string) ([]byte, error) {
+		return readSnajpagentAuthorityFile(filepath.Join(root, "share/dev-workspace/portal-serving.json"), 0)
+	})
 	if err != nil {
 		return nil, err
 	}
-	writer, err := snajpagentReadNative(decl.RuntimeRoot)
+	writer, err := snajpagentReadNative(options.packageRoot)
 	if err != nil {
 		return nil, errPortalServingSelection
 	}
-	if err := checkPortalServingReader(decl.Reader, writer); err != nil {
-		return nil, err
+	for _, reader := range []string{selection.reader, selection.pairedReader} {
+		if err := checkPortalServingReader(reader, writer); err != nil {
+			return nil, err
+		}
 	}
-	return &portalServingSelection{executable: executable, packageRoot: root, reader: decl.Reader, writer: writer,
-		freshManagedNew: decl.FreshManagedNew}, nil
+	selection.writer = writer
+	return selection, nil
 }
 
 // The HTTP executable may pin an existing paired package without becoming
-// the selected package. The incumbent must independently describe the same
-// pair and cannot itself delegate to a different package.
-func readPortalServingPackage(options serveOptions, root string, allowServeOnly bool,
-	readDeclaration func(string) ([]byte, error)) (portalServingDeclaration, string, error) {
+// the selected package. The incumbent retains its own declaration and reader.
+func readPortalServingPackage(options serveOptions, executable string, allowServeOnly bool,
+	readDeclaration func(string) ([]byte, error)) (*portalServingSelection, error) {
+	root := filepath.Dir(filepath.Dir(executable))
 	raw, err := readDeclaration(root)
 	if err != nil {
-		return portalServingDeclaration{}, "", errPortalServingSelection
+		return nil, errPortalServingSelection
 	}
 	decl, err := decodePortalServingDeclaration(raw, options, allowServeOnly)
 	if err != nil || root == decl.RuntimeRoot {
-		return portalServingDeclaration{}, "", errPortalServingSelection
+		return nil, errPortalServingSelection
 	}
+	selection := &portalServingSelection{executable: executable, packageRoot: root, reader: decl.Reader,
+		freshManagedNew: decl.FreshManagedNew}
 	paired := decl.PairedPackage
 	if paired == "" {
-		return decl, root, nil
+		return selection, nil
 	}
 	if paired == root || options.devSession != filepath.Join(paired, "bin", "dev-session") {
-		return portalServingDeclaration{}, "", errPortalServingSelection
+		return nil, errPortalServingSelection
 	}
 	raw, err = readDeclaration(paired)
 	if err != nil {
-		return portalServingDeclaration{}, "", errPortalServingSelection
+		return nil, errPortalServingSelection
 	}
 	incumbent, err := decodePortalServingDeclaration(raw, options, false)
-	decl.PairedPackage = ""
-	if err != nil || incumbent != decl {
-		return portalServingDeclaration{}, "", errPortalServingSelection
+	if err != nil {
+		return nil, errPortalServingSelection
 	}
-	return incumbent, paired, nil
+	if incumbent.Reader != decl.Reader {
+		if incumbent.Reader == "" || decl.Reader == "" {
+			return nil, errPortalServingSelection
+		}
+		selection.pairedReader = decl.Reader
+	}
+	decl.PairedPackage = ""
+	decl.Reader = incumbent.Reader
+	if incumbent != decl {
+		return nil, errPortalServingSelection
+	}
+	selection.reader = incumbent.Reader
+	selection.packageRoot = paired
+	return selection, nil
 }
 
 func checkPortalServingReader(reader, writer string) error {
@@ -261,6 +276,9 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 	native, err := snajpagentReadNative(app)
 	if err != nil {
 		return nil, err
+	}
+	if selection.pairedReader != "" && (native == selection.pairedReader || native == selection.writer) {
+		return nil, errPortalServingSelection
 	}
 	selection.newWriter = native
 	servingDir := filepath.Join(paths.UserStateRoot, "portal-serving")
