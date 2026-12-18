@@ -652,9 +652,15 @@
         {{if not (or .HasConversation .ProtectedLead)}}<p class="notice warning">This session has no shared Codex conversation. Start new sessions with <code>dev-session start &lt;short-name&gt;</code>.</p>{{end}}
         {{if and (not .ProtectedLead) .Session.ForkedFrom}}<p>Forked from <a href="/{{.Session.ForkedFrom}}/">{{.Session.ForkedFrom}}</a>.</p>{{end}}
         <label>Portal URL<div class="copy-row"><input readonly value="{{.BaseURL}}/{{.Session.Slug}}/"><button type="button" data-copy>Copy</button></div></label>
-        {{if and (not .ProtectedLead) .Session.Interactive .Session.Tmux.SocketPath}}
-        <label>Attach from {{.HostLabel}}<div class="copy-row"><input readonly value="dev-session attach {{.Session.Slug}}"><button type="button" data-copy>Copy</button></div></label>
-        {{if .SSHHost}}<label>Attach over SSH<div class="copy-row"><input readonly value="ssh -t {{.SSHHost}} &quot;dev-session attach {{.Session.Slug}}&quot;"><button type="button" data-copy>Copy</button></div></label>{{end}}
+        {{$attach := ""}}
+        {{if .ProtectedLead}}
+          {{if and .ProtectedAttachCLI .ProtectedAttachWorkspace}}{{$attach = printf "%s --workspace %s attach --as-is %s" .ProtectedAttachCLI .ProtectedAttachWorkspace .Session.Slug}}{{end}}
+        {{else if and .Session.Interactive .Session.Tmux.SocketPath}}
+          {{$attach = printf "dev-session attach %s" .Session.Slug}}
+        {{end}}
+        {{if $attach}}
+        <label>Attach from {{.HostLabel}}<div class="copy-row"><input readonly value="{{$attach}}"><button type="button" data-copy>Copy</button></div></label>
+        {{if .SSHHost}}<label>Attach over SSH<div class="copy-row"><input readonly value="ssh -t {{.SSHHost}} &quot;{{$attach}}&quot;"><button type="button" data-copy>Copy</button></div></label>{{end}}
         {{end}}
       </section>
 {{end}}
