@@ -6333,7 +6333,10 @@ module DevSession
       operations = Dir.children(root).filter_map do |name|
         next unless name.include?("-#{slug}-")
         directory = File.join(root, name)
-        metadata = JSON.parse(read_bounded_file(File.join(directory, 'recovery.json'), 'removal recovery marker', max_size: AUTHORITY_MAX_SIZE), object_class: StrictJSONHash)
+        path = File.join(directory, 'recovery.json')
+        encoded = read_bounded_file(path, 'removal recovery marker', max_size: ArchiveCleanup::MAX_BYTES)
+        metadata = JSON.parse(encoded, object_class: StrictJSONHash)
+        raise Error, "removal recovery marker exceeds its size limit: #{path}" if encoded.bytesize > removal_record_limit(metadata)
         next unless metadata.is_a?(Hash) && [1, 2, 3].include?(metadata['schema']) && metadata['workspace'] == workspace &&
                     metadata['slug'] == slug && metadata['state'] == 'removed' &&
                     metadata['phase'] == 'removed' && metadata['recovery'] == directory &&
@@ -6828,6 +6831,7 @@ module DevSession
       raise Error, "#{label} exceeds its size limit: #{path}" if data.bytesize > max_size
       object = JSON.parse(data, create_additions: false, object_class: StrictJSONHash)
       raise Error, "#{label} must be a JSON object: #{path}" unless object.is_a?(Hash)
+      yield object, data.bytesize if block_given?
 
       # Duplicate detection belongs to decoding. Owners advance validated
       # progress in ordinary mutable Hashes after that check.
@@ -8183,7 +8187,7 @@ module DevSession
 
       snapshot_registered_removal_heads(slug, plan, inventory) unless removal['snajpagent']
       candidate = removal.merge('worktrees' => inventory, 'worktrees_sealed' => false)
-      if JSON.generate(candidate).bytesize + 1 > AUTHORITY_MAX_SIZE
+      if JSON.generate(candidate).bytesize + 1 > removal_record_limit(candidate)
         raise Error, "worktree inventory is too large for deletion recovery: #{slug}"
       end
       removal['worktrees'] = inventory
@@ -8853,8 +8857,7 @@ module DevSession
           raise Error, "session deletion operation changed: #{slug}"
         end
         if journal_present && existing['schema'] == 3
-          saved = read_private_json_object(File.join(existing.fetch('recovery'), 'recovery.json'),
-                                           'removal recovery owner', max_size: AUTHORITY_MAX_SIZE, mode: 0o600)
+          saved = read_removal_metadata(File.join(existing.fetch('recovery'), 'recovery.json'))
           if REMOVAL_PHASES.index(saved['phase']) == REMOVAL_PHASES.index(existing.fetch('phase')) + 1
             validate_removal_record!(slug, saved, File.join(existing.fetch('recovery'), 'recovery.json'))
             existing = saved
@@ -8937,12 +8940,11 @@ module DevSession
       unless stat.file? && stat.uid == Process.euid && (stat.mode & 0o777) == 0o600
         raise Error, "removal journal must be a uid #{Process.euid} mode-0600 file: #{path}"
       end
-      encoded = File.binread(path, AUTHORITY_MAX_SIZE + 1)
-      if encoded.bytesize > AUTHORITY_MAX_SIZE
-        raise Error, "removal journal exceeds 64 KiB: #{path}"
-      end
+      encoded = File.binread(path, ArchiveCleanup::MAX_BYTES + 1)
+      raise Error, "removal journal exceeds 1 MiB: #{path}" if encoded.bytesize > ArchiveCleanup::MAX_BYTES
       JSON.parse(encoded, object_class: StrictJSONHash)
       data = JSON.parse(encoded, create_additions: false)
+      raise Error, "removal journal exceeds 64 KiB: #{path}" if encoded.bytesize > removal_record_limit(data)
       validate_removal_record!(slug, data, path)
       data
     rescue JSON::ParserError => e
@@ -8985,7 +8987,7 @@ module DevSession
       end
       metadata_path = File.join(data.fetch('recovery'), 'recovery.json')
       if path != metadata_path && path_exists?(metadata_path)
-        metadata = read_private_json_object(metadata_path, 'removal recovery owner', max_size: AUTHORITY_MAX_SIZE, mode: 0o600)
+        metadata = read_removal_metadata(metadata_path)
         validate_codex_targets_record!(metadata, 'delete')
         unless data.values_at('workspace', 'slug', 'operation_id', 'tracking', 'recovery') == metadata.values_at('workspace', 'slug', 'operation_id', 'tracking', 'recovery') &&
             data.key?('codex_targets') == metadata.key?('codex_targets') && data['codex_targets'] == metadata['codex_targets'] &&
@@ -9016,7 +9018,7 @@ module DevSession
         end
         path = File.join(directory, 'recovery.json')
         next if !path_exists?(path) && Dir.children(directory).empty?
-        record = read_private_json_object(path, 'removal recovery owner', max_size: AUTHORITY_MAX_SIZE, mode: 0o600)
+        record = read_removal_metadata(path)
         owner, operation_id = record.values_at('slug', 'operation_id')
         unless record.values_at('workspace', 'recovery') == [workspace, directory] && valid_part?(owner) &&
                operation_id.is_a?(String) && operation_id.match?(/\A[0-9a-f]{64}\z/)
@@ -9096,11 +9098,28 @@ module DevSession
       destination
     end
 
+    def removal_record_limit(record)
+      return AUTHORITY_MAX_SIZE unless record.is_a?(Hash) && record['schema'].eql?(3)
+
+      operation_id = case record['tracking']
+                     when 'work' then record['operation_id'] unless record.key?('snajpagent_archive_operation')
+                     when 'archive' then record['snajpagent_archive_operation']
+                     end
+      managed_lifecycle_record_limit(record, operation_id)
+    end
+
+    def read_removal_metadata(path)
+      read_private_json_object(path, 'removal recovery owner', max_size: ArchiveCleanup::MAX_BYTES, mode: 0o600) do |record, size|
+        raise Error, "removal recovery owner exceeds its size limit: #{path}" if size > removal_record_limit(record)
+      end
+    end
+
     def write_removal_journal!(slug, removal)
       validate_codex_targets_record!(removal, 'delete')
-      require_snajpagent_cohort_capacity!(removal, AUTHORITY_MAX_SIZE)
+      limit = removal_record_limit(removal)
+      require_snajpagent_cohort_capacity!(removal, limit)
       encoded = JSON.generate(removal) + "\n"
-      raise Error, 'removal journal exceeds 64 KiB' if encoded.bytesize > AUTHORITY_MAX_SIZE
+      raise Error, "removal journal exceeds #{limit / 1024} KiB" if encoded.bytesize > limit
       path = lifecycle_journal_file(slug, 'delete')
       temporary = "#{path}.#{$$}.tmp"
       File.open(temporary, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |file|
@@ -9118,9 +9137,10 @@ module DevSession
 
     def write_removal_metadata!(destination, metadata)
       validate_codex_targets_record!(metadata, 'delete')
-      require_snajpagent_cohort_capacity!(metadata, AUTHORITY_MAX_SIZE, pretty: true)
+      limit = removal_record_limit(metadata)
+      require_snajpagent_cohort_capacity!(metadata, limit, pretty: true)
       encoded = JSON.pretty_generate(metadata) + "\n"
-      raise Error, 'removal metadata exceeds 64 KiB' if encoded.bytesize > AUTHORITY_MAX_SIZE
+      raise Error, "removal metadata exceeds #{limit / 1024} KiB" if encoded.bytesize > limit
       path = File.join(destination, 'recovery.json')
       temporary = "#{path}.#{$$}.tmp"
       File.open(temporary, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |file|
@@ -9397,8 +9417,7 @@ module DevSession
       return false unless journal && journal['schema'] == 3 && !removal_phase_before?(journal, 'tracking_committed')
 
       recovery = journal.fetch('recovery')
-      saved = read_private_json_object(File.join(recovery, 'recovery.json'), 'removal recovery owner',
-                                       max_size: AUTHORITY_MAX_SIZE, mode: 0o600)
+      saved = read_removal_metadata(File.join(recovery, 'recovery.json'))
       return false unless saved['phase'] == 'removed' && saved['state'] == 'removed'
       unless (!operation_id || operation_id == saved['operation_id']) && force == saved['force'] &&
              valid_rfc3339_timestamp?(saved['removed_at']) &&
@@ -10011,7 +10030,7 @@ module DevSession
       path = lifecycle_journal_file(slug, 'archive')
       return nil unless path_exists?(path)
 
-      journal = load_lifecycle_journal(path, slug)
+      journal = load_lifecycle_journal(path, slug, archive: true)
       keys = %w[
         schema slug workspace operation_id phase mode proven_heads finalized_at
         retained_thread_id target_tracking_sha256
@@ -10086,8 +10105,9 @@ module DevSession
       end
       journal['codex_targets'] = WorkspaceCodexTargets.copy(codex_targets) unless codex_targets.nil?
       validate_codex_targets_record!(journal, 'archive')
-      raise Error, 'archive journal exceeds 64 KiB' if JSON.generate(journal).bytesize + 1 > AUTHORITY_MAX_SIZE
-      require_snajpagent_cohort_capacity!(journal, AUTHORITY_MAX_SIZE)
+      limit = archive_journal_limit(journal)
+      raise Error, "archive journal exceeds #{limit / 1024} KiB" if JSON.generate(journal).bytesize + 1 > limit
+      require_snajpagent_cohort_capacity!(journal, limit)
       # Sidecar first: a crash here reserves the exact prepared intent, while
       # leaving the ordinary schema-2 journal's format and phase order intact.
       cleanup.create(journal, inventory) if cleanup
@@ -10561,7 +10581,8 @@ module DevSession
       output, = @command_runner.capture(
         command, pass_fds: [invocation.file, creation.fetch(:file), runtime.fetch(:file)]
       )
-      raise Error, 'managed snajpagent archive evidence exceeds its bound' if output.bytesize > AUTHORITY_MAX_SIZE
+      maximum = revive ? AUTHORITY_MAX_SIZE : ArchiveCleanup::MAX_BYTES
+      raise Error, 'managed snajpagent archive evidence exceeds its bound' if output.bytesize > maximum
       record = JSON.parse(output, object_class: StrictJSONHash)
       if action == 'revive-preflight'
         unless record.is_a?(Hash) && record.keys.sort == %w[archive_sha256 schema] && record['schema'] == 1 &&
@@ -10575,6 +10596,9 @@ module DevSession
           raise Error, 'managed snajpagent revive helper returned invalid evidence'
         end
         return record
+      end
+      if output.bytesize > snajpagent_archive_record_limit(record)
+        raise Error, 'managed snajpagent archive evidence exceeds its bound'
       end
       unless snajpagent_archive_record?(record, operation_id: archived_from || operation_id)
         raise Error, 'managed snajpagent archive helper returned invalid evidence'
@@ -10606,6 +10630,55 @@ module DevSession
         raise Error, "invalid managed snajpagent revive tracking: #{slug}"
       end
       snajpagent_archive_command('revive-preflight', slug, archive_operation, revive_operation_id: operation_id)
+    end
+
+    def snajpagent_archive_record_limit(record)
+      return AUTHORITY_MAX_SIZE unless record.is_a?(Hash) && (record['schema'].eql?(4) || record['schema'].eql?(5))
+
+      cohort = record['cohort']
+      members = cohort['members'] if cohort.is_a?(Hash)
+      return AUTHORITY_MAX_SIZE unless members.is_a?(Array) && !members.empty? && members.all?(Hash)
+      if record['schema'] == 5
+        completed = record['completed_resume']
+        requested = completed.dig('request', 'cohort', 'members') if completed.is_a?(Hash)
+        if !requested.is_a?(Array) || requested.empty? || completed['phase'] != 'ready' ||
+           !completed['members'].is_a?(Array) || completed['members'].length != requested.length ||
+           (cohort['room_irc'] && requested.length != members.length)
+          return AUTHORITY_MAX_SIZE
+        end
+      elsif record.key?('completed_resume')
+        return AUTHORITY_MAX_SIZE
+      end
+      ArchiveCleanup::MAX_BYTES
+    rescue TypeError
+      AUTHORITY_MAX_SIZE
+    end
+
+    def archive_journal_limit(journal)
+      unless journal.is_a?(Hash) && journal['schema'].eql?(6) && journal['mode'] == 'archived' &&
+             journal.key?('retained_thread_id') && journal['retained_thread_id'].nil?
+        return AUTHORITY_MAX_SIZE
+      end
+
+      managed_lifecycle_record_limit(journal, journal['operation_id'])
+    end
+
+    def managed_lifecycle_record_limit(envelope, operation_id)
+      return AUTHORITY_MAX_SIZE if envelope.key?('pi') || envelope.key?('codex_targets')
+      return AUTHORITY_MAX_SIZE unless WorkspaceSessionBackends.hex?(operation_id) &&
+                                       WorkspaceSessionBackends.hex?(envelope['operation_id'])
+
+      record = envelope['snajpagent']
+      return AUTHORITY_MAX_SIZE unless record.is_a?(Hash) && record['operation_id'] == operation_id
+
+      target = record.dig('sample', 'target', 'session')
+      unless target.is_a?(Hash) && target.values_at('Workspace', 'Slug') == envelope.values_at('workspace', 'slug')
+        return AUTHORITY_MAX_SIZE
+      end
+
+      snajpagent_archive_record_limit(record)
+    rescue TypeError
+      AUTHORITY_MAX_SIZE
     end
 
     def snajpagent_archive_record?(record, operation_id:)
@@ -10647,7 +10720,7 @@ module DevSession
         (%w[sampled quiescing].include?(record['phase']) ? generation.zero? : generation.positive?) &&
         (!record.key?('receipt') || record['receipt'].is_a?(Hash)) &&
         (!record.key?('drained') || record['drained'].is_a?(Hash)) &&
-        JSON.generate(record).bytesize + 1 <= AUTHORITY_MAX_SIZE
+        JSON.generate(record).bytesize + 1 <= snajpagent_archive_record_limit(record)
     rescue JSON::GeneratorError, TypeError
       false
     end
@@ -11401,17 +11474,21 @@ module DevSession
       @command_runner.capture(command, input: encoded, env: environment, pass_fds: [file])
     end
 
-    def load_lifecycle_journal(path, slug)
+    def load_lifecycle_journal(path, slug, archive: false)
       raise Error, "lifecycle journal is a symlink: #{path}" if File.symlink?(path)
       stat = File.stat(path)
       unless stat.file? && stat.uid == Process.euid && (stat.mode & 0o777) == 0o600
         raise Error, "lifecycle journal must be a uid #{Process.euid} mode-0600 file: #{path}"
       end
-      encoded = File.binread(path, AUTHORITY_MAX_SIZE + 1)
-      raise Error, "lifecycle journal exceeds 64 KiB: #{path}" if encoded.bytesize > AUTHORITY_MAX_SIZE
+      maximum = archive ? ArchiveCleanup::MAX_BYTES : AUTHORITY_MAX_SIZE
+      encoded = File.binread(path, maximum + 1)
+      raise Error, "lifecycle journal exceeds #{maximum / 1024} KiB: #{path}" if encoded.bytesize > maximum
 
       JSON.parse(encoded, object_class: StrictJSONHash)
       journal = JSON.parse(encoded, create_additions: false)
+      if archive && encoded.bytesize > archive_journal_limit(journal)
+        raise Error, "lifecycle journal exceeds 64 KiB: #{path}"
+      end
       unless journal.is_a?(Hash) && journal['slug'] == slug && journal['workspace'] == workspace
         raise Error, "invalid lifecycle journal: #{path}"
       end
@@ -11452,7 +11529,8 @@ module DevSession
         raise Error, "invalid lifecycle journal fields: #{path}"
       end
       encoded = JSON.generate(journal) + "\n"
-      raise Error, 'lifecycle journal exceeds 64 KiB' if encoded.bytesize > AUTHORITY_MAX_SIZE
+      limit = command == 'archive' ? archive_journal_limit(journal) : AUTHORITY_MAX_SIZE
+      raise Error, "lifecycle journal exceeds #{limit / 1024} KiB" if encoded.bytesize > limit
       temporary = "#{path}.#{$$}.tmp"
       File.open(temporary, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |file|
         file.write(encoded)

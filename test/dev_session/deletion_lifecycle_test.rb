@@ -17,6 +17,10 @@ class DevSessionTest < Minitest::Test
     assert_managed_delete_retains_selectors(cohort: false, resumed: :legacy)
   end
 
+  def test_snajpagent_large_cohort_removal_recovers_the_pretty_metadata
+    assert_managed_delete_retains_selectors(cohort: true, resumed: true, archive_width: 68_875)
+  end
+
   def test_snajpagent_fork_delete_requires_absence_in_original_and_retired_selectors
     assert_managed_delete_retains_selectors(cohort: false, kind: 'fork')
   end
@@ -63,7 +67,8 @@ class DevSessionTest < Minitest::Test
     end
   end
 
-  def assert_managed_delete_retains_selectors(cohort:, resumed: false, kind: 'new', invalid: nil, archived: false, upload_command: nil, state_home: nil)
+  def assert_managed_delete_retains_selectors(cohort:, resumed: false, kind: 'new', invalid: nil, archived: false,
+                                             upload_command: nil, state_home: nil, archive_width: nil)
     with_workspace do |workspace|
       slug = '2026-06-06-managed-delete'
       operation = 'a' * 64
@@ -188,6 +193,12 @@ class DevSessionTest < Minitest::Test
         'binding_revision' => binding.fetch('revision'), 'binding_digest' => Digest::SHA256.hexdigest(binding_bytes)
       )
       sample.fetch('sample')['owner'] ||= {'SessionID' => invalid == :upload_owner ? '5' * 32 : lead}
+      if archive_width
+        spec = sample['completed_resume']['request']['spec']
+        spec['fixture_context'] = ''
+        spec['fixture_context'] = 'x' * (archive_width - JSON.generate(sample).bytesize - 1)
+        assert_equal(archive_width, JSON.generate(sample).bytesize + 1)
+      end
       expected = {'creation' => receipt_bytes, 'binding' => binding_bytes + "\n", 'continuation' => JSON.generate(continuation)}
       expected['input'] = '{}' unless fork || invalid == :missing_input
       expected['roster'] = original_roster if cohort
@@ -253,6 +264,7 @@ class DevSessionTest < Minitest::Test
       recoveries = Dir.glob(File.join(runner.send(:removal_recovery_root_path), "*-#{slug}-*"))
       assert_equal(1, recoveries.length)
       recovery = recoveries.fetch(0)
+      assert_operator(File.size(File.join(recovery, 'recovery.json')), :>, DevSession::AUTHORITY_MAX_SIZE) if archive_width
       assert_equal(sample.fetch('phase'), JSON.parse(File.read(File.join(recovery, 'recovery.json'))).dig('snajpagent', 'phase'))
       refute(File.exist?(runner.send(:lifecycle_journal_file, slug, 'delete')))
       assert_raises(DevSession::Error) { runner.delete(slug, as_is: true, force: false, operation_id: 'f' * 64) }

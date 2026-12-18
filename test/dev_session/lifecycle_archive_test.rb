@@ -24,6 +24,69 @@ class DevSessionTest < Minitest::Test
     assert_snajpagent_archive_recovers_exact_sidecar(resumed: true, cohort: true)
   end
 
+  def test_snajpagent_full_archive_recovers_both_measured_envelope_widths
+    # Sampled and drained backend sizes including LF, for 6 through 10 writers.
+    first = [[17_333, 26_753], [19_755, 30_630], [22_181, 34_513], [24_607, 38_396], [27_027, 42_270]]
+    second = [[59_455, 68_875], [67_850, 78_725], [76_277, 88_609], [84_732, 98_521], [93_209, 108_452]]
+    first.zip(second).each_with_index do |(original, revived), index|
+      assert_snajpagent_archive_recovers_exact_sidecar(resumed: false, cohort: true, writers: index + 6, widths: original)
+      assert_snajpagent_archive_recovers_exact_sidecar(resumed: true, cohort: true, writers: index + 6, widths: revived)
+    end
+  end
+
+  def test_large_lifecycle_journal_requires_a_managed_archive_cohort
+    with_workspace do |workspace|
+      runner = runner_for(workspace)
+      slug = '2026-06-06-managed-archive'
+      operation = 'a' * 64
+      path = runner.send(:lifecycle_journal_file, slug, 'archive')
+      FileUtils.mkdir_p(File.dirname(path))
+      proof = {'fixture_detail' => ''}
+      target = {'session' => {'Workspace' => workspace, 'Slug' => slug}}
+      backend = {'schema' => 4, 'phase' => 'sampled', 'operation_id' => operation,
+                 'cohort' => {'members' => [{'sampled' => {}}]}, 'sample' => {'journal' => proof, 'target' => target},
+                 'prepare' => {'Generation' => 0}}
+      heads = (1..1500).to_h { |index| ["repo#{index}", '1' * 40] }
+      record = {'schema' => 6, 'slug' => slug, 'workspace' => workspace, 'operation_id' => operation,
+                'phase' => 'prepared', 'mode' => 'archived', 'proven_heads' => heads,
+                'finalized_at' => '2026-12-18T12:00:00Z', 'retained_thread_id' => nil,
+                'target_tracking_sha256' => 'b' * 64, 'snajpagent' => backend}
+      maximum = DevSession::ArchiveCleanup::MAX_BYTES
+      proof['fixture_detail'] = 'x' * (maximum - JSON.generate(record).bytesize - 1)
+      File.write(path, JSON.generate(record) + "\n", perm: 0600)
+      assert_equal(maximum, File.size(path))
+      assert_equal(record, runner.send(:load_archive_journal, slug, operation_id: operation))
+      assert_raises(DevSession::Error) { runner.send(:load_archive_journal, slug, operation_id: 'c' * 64) }
+      assert_raises(DevSession::Error) { runner.send(:load_lifecycle_journal, path, slug) }
+      File.open(path, 'a') { |file| file.write(' ') }
+      assert_raises(DevSession::Error) { runner.send(:load_archive_journal, slug) }
+      proof['fixture_detail'] = 'x' * DevSession::AUTHORITY_MAX_SIZE
+      [nil, {'members' => []}, {'members' => [true]}].each do |cohort|
+        backend['cohort'] = cohort
+        File.write(path, JSON.generate(record) + "\n")
+        assert_raises(DevSession::Error) { runner.send(:load_archive_journal, slug) }
+      end
+      backend['cohort'] = {'members' => [{'sampled' => {}}]}
+      target['session']['Slug'] = 'other'
+      File.write(path, JSON.generate(record) + "\n")
+      assert_raises(DevSession::Error) { runner.send(:load_archive_journal, slug) }
+
+      target['session']['Slug'] = slug
+      backend['schema'] = 5
+      backend['cohort']['members'] << {'sampled' => {}}
+      backend['completed_resume'] = {
+        'request' => {'operation_id' => 'd' * 64, 'spec' => {}, 'cohort' => {'members' => [{}]}},
+        'phase' => 'ready', 'host' => {}, 'owner' => nil, 'running' => {}, 'supervisor' => nil,
+        'worker' => nil, 'members' => [{}]
+      }
+      File.write(path, JSON.generate(record) + "\n")
+      assert_equal(record, runner.send(:load_archive_journal, slug))
+      backend['cohort']['room_irc'] = {'generation' => 'e' * 32}
+      File.write(path, JSON.generate(record) + "\n")
+      assert_raises(DevSession::Error) { runner.send(:load_archive_journal, slug) }
+    end
+  end
+
   def test_sensitive_snajpagent_solo_archive_marks_moved_tracking
     assert_snajpagent_archive_recovers_exact_sidecar(resumed: false, sensitive: true)
   end
@@ -40,7 +103,8 @@ class DevSessionTest < Minitest::Test
     assert_snajpagent_archive_recovers_exact_sidecar(resumed: false, cohort: true, sensitive: true, interrupted_move: :tracking_archived)
   end
 
-  def assert_snajpagent_archive_recovers_exact_sidecar(resumed:, fork: false, cohort: false, sensitive: false, interrupted_move: false)
+  def assert_snajpagent_archive_recovers_exact_sidecar(resumed:, fork: false, cohort: false, sensitive: false, interrupted_move: false,
+                                                      writers: nil, widths: nil)
     with_workspace do |workspace|
       slug, operation = '2026-06-06-managed-archive', 'a' * 64
       state = File.join(workspace, '.xdg-state', 'dev-workspaces')
@@ -119,10 +183,10 @@ class DevSessionTest < Minitest::Test
       binding_path = File.join(binding_dir, slug + '.json')
       roster = runner.send(:direct_team_state_path, slug)
       if cohort
-        peer_count = sensitive ? 5 : 1
+        peer_count = writers ? writers - 1 : (sensitive ? 5 : 1)
         binding['revision'] = 3 + 2 * peer_count
         peer_count.times do |index|
-          binding['conversations'] << {'address' => "implementer#{index}", 'incarnation' => (sensitive ? format('%064x', index + 3) : '3' * 64),
+          binding['conversations'] << {'address' => "implementer#{index}", 'incarnation' => format('%064x', index + 3),
                                        'native_id' => format('%032x', index + 2), 'state' => 'ready'}
         end
         FileUtils.mkdir_p(File.dirname(roster), mode: 0700)
@@ -177,9 +241,17 @@ class DevSessionTest < Minitest::Test
         }
         if cohort
           record['completed_resume']['phase'] = 'ready'
-          record['completed_resume']['request']['cohort'] = {'members' => [{}]}
-          record['completed_resume']['members'] = [{'worker' => {}, 'ready' => {}}]
+          record['completed_resume']['request']['cohort'] = {'members' => Array.new(peer_count) { {} }}
+          record['completed_resume']['members'] = Array.new(peer_count) { {'worker' => {}, 'ready' => {}} }
         end
+      end
+      if widths
+        record['cohort']['room_irc'] = {'generation' => 'e' * 32}
+        sample['target'] = {'session' => {'Workspace' => workspace, 'Slug' => slug}}
+        proof = resumed ? record['completed_resume']['request']['spec'] : record['cohort']['members'].last['worker'] = {}
+        proof['fixture_context'] = ''
+        proof['fixture_context'] = 'x' * (widths.first - JSON.generate(record).bytesize - 1)
+        assert_equal(widths.first, JSON.generate(record).bytesize + 1)
       end
       File.write(helper, <<~RUBY, perm: 0700)
         #!#{RbConfig.ruby}
@@ -225,6 +297,12 @@ class DevSessionTest < Minitest::Test
             end
             abort unless copy['phase'] == 'quiescing'
             record.update('phase' => 'drained', 'prepare' => {'Generation' => 7}, 'receipt' => {}, 'drained' => record.fetch('sample').fetch('target', {}))
+            if (width = #{widths&.last.inspect})
+              record['receipt']['fixture_detail'] = ''
+              remaining = width - JSON.generate(record).bytesize - 1
+              record['receipt']['fixture_detail'] = '"' * (remaining / 2) + 'x' * (remaining % 2)
+              abort unless JSON.generate(record).bytesize + 1 == width
+            end
             sidecar['snajpagent'] = record
             File.write(sidecar_path, JSON.generate(sidecar))
             File.write(journal_path, JSON.generate(journal))
