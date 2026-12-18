@@ -20,6 +20,88 @@ const conversationWorkSource = () => appSection("  const mountConversationWork =
 const tick = () => new Promise(setImmediate);
 const deferred = () => {let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};};
 
+test("protected composer checks the original delivery once and fences its result", async t => {
+  const {mountProtectedDirectComposer, createProtectedLeadClient} = require("./static/app.js");
+  const id = "00112233-4455-4677-8899-aabbccddeeff", selection = "a".repeat(64), scope = "b".repeat(64);
+  const message = "saved draft", turn = "c".repeat(32);
+  const receipt = attempt => ({clientUserMessageId: id, turnId: attempt.turn || "", steered: Boolean(attempt.turn)});
+  function mount({saved = null, visible = true, steer = false} = {}) {
+    const textarea = Object.assign(new EventTarget(), {maxLength: 100, value: saved ? "" : message});
+    const form = Object.assign(new EventTarget(), {elements: {message: textarea}, querySelector: () => null});
+    const check = new EventTarget(), send = new EventTarget();
+    const notice = {classList: {toggle() {}}};
+    const nodes = {"message-form": form, "message-send": send, "message-check-delivery": check, "message-submission-status": notice};
+    const requests = [], refreshes = [];
+    let activeScope = true, uuidCalls = 0;
+    const client = createProtectedLeadClient({slug: "fixture", scope, direct: true, request: (path, options) => {
+      const request = deferred();
+      requests.push({...request, path, body: JSON.parse(options.body), signal: options.signal, headers: options.headers});
+      return request.promise;
+    }});
+    const browser = {sessionStorage: {}, crypto: {randomUUID() { uuidCalls++; return id; }}};
+    const store = {load: () => saved ? [structuredClone(saved)] : [], store(attempt) { saved = attempt; return true; },
+      remove(value) { assert.equal(value, saved.id); saved = null; return true; }};
+    const assets = {createDurableAttemptStore: () => store};
+    const composer = mountProtectedDirectComposer({page: {getElementById: name => nodes[name]}, browser, client, assets, key: scope,
+      currentScope: () => visible && activeScope, ownsScope: () => activeScope, frontier: () => selection,
+      composerOffers: () => steer ? {steer: selection, turn} : {}, consume() {}, refresh: (...args) => refreshes.push(args)});
+    t.after(() => {activeScope = false; composer.pause();});
+    return {textarea, form, check, requests, refreshes, composer, store, saved: () => saved, uuidCalls: () => uuidCalls,
+      visible(value) { visible = value; composer.update(); }, leave() { activeScope = false; composer.pause(); }};
+  }
+  function sameLookup(original, lookup) {
+    assert.equal(lookup.path, original.path);
+    assert.deepEqual(lookup.headers, original.headers);
+    assert.deepEqual(lookup.body, {...original.body, retry: true});
+  }
+  for (const steer of [false, true]) {
+    const f = mount({steer});
+    f.form.dispatchEvent(new Event("submit", {cancelable: true}));
+    const [original] = f.requests;
+    assert.equal(original.body.retry, false);
+    f.textarea.value = "later edit";
+    f.textarea.dispatchEvent(new Event("input"));
+    f.textarea.value = message;
+    f.textarea.dispatchEvent(new Event("input"));
+    original.reject(new TypeError("dispatch response lost"));
+    await tick();
+    assert.equal(f.requests.length, 2);
+    sameLookup(original, f.requests[1]);
+    f.check.dispatchEvent(new Event("click"));
+    for (let i = 0; i < 10; i++) f.composer.update();
+    assert.equal(f.requests.length, 2);
+    f.requests[1].resolve(receipt(f.saved()));
+    await tick();
+    assert.equal(f.saved(), null);
+    assert.equal(f.textarea.value, message, "an equal-text edit is still a newer draft");
+    assert.equal(f.uuidCalls(), 1);
+    assert.equal(f.refreshes.length, 1);
+  }
+  const saved = {id, selection, message};
+  const restored = mount({saved, visible: false});
+  await tick();
+  assert.equal(restored.requests.length, 0);
+  restored.visible(true);
+  await tick();
+  assert.deepEqual(restored.requests[0].body, {message, clientUserMessageId: id, retry: true});
+  restored.leave();
+  assert(restored.requests[0].signal.aborted);
+  restored.requests[0].resolve(receipt(saved));
+  await tick();
+  assert.deepEqual(restored.saved(), saved);
+  assert.equal(restored.refreshes.length, 0);
+  assert.equal(restored.uuidCalls(), 0);
+
+  const unknown = mount({saved});
+  await tick();
+  unknown.requests[0].resolve({...receipt(saved), clientUserMessageId: "another request"});
+  await tick();
+  for (let i = 0; i < 10; i++) unknown.composer.update();
+  assert.equal(unknown.requests.length, 1);
+  assert.deepEqual(unknown.saved(), saved);
+  assert.equal(unknown.check.disabled, false);
+});
+
 test("only entering Conversation schedules an immediate snapshot, independently of layout", () => {
   const slice = (start, end) => {
     const first = source.indexOf(start), last = source.indexOf(end, first + start.length);

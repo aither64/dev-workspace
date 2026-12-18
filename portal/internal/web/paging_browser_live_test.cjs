@@ -24,10 +24,10 @@ async function checkDirectComposer(browser, baseURL, slug) {
           window.fixtureRealSend = false;
           return fetchPage(input, options);
         }
-        return new Promise(resolve => {
+        return new Promise((resolve, reject) => {
           const headers = new Headers(options.headers);
           window.fixtureSends.push({body: JSON.parse(options.body), scope: headers.get("X-Workspace-Conversation-Scope"),
-            selection: headers.get("X-Workspace-Send-Frontier"), resolve});
+            selection: headers.get("X-Workspace-Send-Frontier"), resolve, reject});
         });
       }
       const response = await fetchPage(input, options);
@@ -85,28 +85,31 @@ async function checkDirectComposer(browser, baseURL, slug) {
   await answer(b, 0, 202, committed);
   await expect(notice(b)).toBeHidden();
   await expect(message(b)).toHaveValue("");
-  await answer(a, 0, 409, {code: "message_pending", pending: true, delivery: ""});
-  await expect(notice(a)).toHaveText("Message delivery is pending.");
-  await expect(message(a)).toHaveValue("Later draft");
-  await expect(send(a)).toBeDisabled();
-  await check(a).click();
+  await a.evaluate(() => window.fixtureSends[0].reject(new TypeError("Fixture lost the original response")));
   await count(a, 2);
   const retry = (await sends(a))[1];
   assert.deepEqual(retry, {...original, body: {...original.body, retry: true}});
-  await answer(a, 1, 202, committed);
+  await expect(check(a)).toBeDisabled();
+  await answer(a, 1, 409, {code: "message_pending", pending: true, delivery: ""});
+  await expect(notice(a)).toHaveText("Message delivery is pending.");
+  await expect(message(a)).toHaveValue("Later draft");
+  await expect(send(a)).toBeDisabled();
+  await count(a, 2);
+  await check(a).click();
+  await count(a, 3);
+  assert.deepEqual((await sends(a))[2], retry);
+  await answer(a, 2, 202, committed);
   await expect(notice(a)).toBeHidden();
   await expect(message(a)).toHaveValue("Later draft");
 
   await send(a).click();
-  await count(a, 3);
-  const changedScopeAttempt = (await sends(a))[2];
+  await count(a, 4);
+  const changedScopeAttempt = (await sends(a))[3];
   await a.evaluate(() => { document.body.dataset.conversationScope = "e".repeat(64); });
-  await answer(a, 2, 202, committed);
+  await answer(a, 3, 202, committed);
   await expect(message(a)).toHaveValue("Later draft");
   await expect(check(a)).toBeDisabled();
   await a.reload();
-  await expect(check(a)).toBeEnabled();
-  await check(a).click();
   await count(a, 1);
   assert.deepEqual((await sends(a))[0], {...changedScopeAttempt, body: {...changedScopeAttempt.body, retry: true}});
   await answer(a, 0, 503, {code: "message_not_sent", notSent: true, retryable: false});
@@ -161,10 +164,9 @@ async function checkDirectComposer(browser, baseURL, slug) {
   assert.equal(stalled.body.message, "//retry");
   await message(d).fill("Edited while sending");
   await d.clock.fastForward(36_000);
-  await expect(notice(d)).toHaveText("Message delivery could not be confirmed.");
-  await expect(check(d)).toBeEnabled();
+  await expect(notice(d)).toHaveText("Checking delivery…");
+  await expect(check(d)).toBeDisabled();
   await expect(send(d)).toBeDisabled();
-  await check(d).click();
   await count(d, 2);
   assert.deepEqual((await sends(d))[1], {...stalled, body: {...stalled.body, retry: true}});
   await answer(d, 0, 404, {code: "conversation_scope_retired"});
@@ -1471,14 +1473,10 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
   await expect(other.locator("#transcript .message")).toHaveCount(2);
   await expect(other.getByRole("button", {name: "Check delivery", exact: true})).toBeHidden();
 
+  const reply = page.waitForResponse(response => response.url().endsWith("/message"));
   await page.reload();
   await expect(page.locator("#transcript .message")).toHaveCount(2);
   await expect(page.locator("#message-form, #message-send")).toHaveCount(0);
-  await expect(check).toBeEnabled();
-  assert.equal(messages.length, 0);
-  await check.focus();
-  const reply = page.waitForResponse(response => response.url().endsWith("/message"));
-  await check.press("Enter");
   assert.equal((await reply).status(), 202);
   await expect(page.locator("#message-submission-status")).toBeHidden();
   await expect(check).toBeHidden();
@@ -1489,7 +1487,7 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
   await expect(page.locator("#transcript .message")).toHaveCount(2);
   await expect(check).toBeHidden();
   assert.equal(messages.length, 1);
-  console.log("Mounted read-only Check delivery recovered the exact issued attempt via HTTP and kept the other tab independent");
+  console.log("Mounted read-only reload checked the exact issued attempt via HTTP and kept the other tab independent");
 }
 
 (async () => {

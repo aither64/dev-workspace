@@ -2166,6 +2166,19 @@
       if (textarea && !textarea.value && !attempt.action && !attempt.plan) textarea.value = attempt.message;
       show(unknown);
     }
+    let deliveryCheck = null, attemptDraft = null;
+    const checkOriginalDelivery = () => {
+      const original = attempt;
+      if (blocked || active || !original || deliveryCheck === original || !currentScope() || !ownsScope() ||
+          original.plan || original.action || original.attachmentIds?.length || original.delivery === "followUp") return;
+      const originalStore = store;
+      deliveryCheck = original;
+      queueMicrotask(() => {
+        if (attempt !== original || store !== originalStore || active) return;
+        if (ownsScope() && currentScope()) void submit(true);
+        else if (deliveryCheck === original) deliveryCheck = null;
+      });
+    };
     const update = () => {
       check.hidden = !attempt;
       check.disabled = blocked || Boolean(active) || !currentScope();
@@ -2185,6 +2198,7 @@
       for (const control of page.querySelectorAll?.("[data-protected-queue-mutation], [data-protected-plan-mutation]") || []) {
         control.disabled = blocked || Boolean(attempt || active) || !currentScope();
       }
+      checkOriginalDelivery();
     };
     const pause = () => {
       if (active && attempt && ownsScope()) show(unknown);
@@ -2193,7 +2207,7 @@
       update();
     };
     const submit = async (retry, requested = "", mutation = null, plan = null) => {
-      if (blocked || active || !currentScope() || Boolean(attempt) !== retry) return;
+      if (blocked || active || !currentScope() || !ownsScope() || Boolean(attempt) !== retry) return;
       const offers = composerOffers?.() || {}, direct = frontier();
       const delivery = mutation || plan ? "" : requested || (offers.steer ? "steer" : "");
       const selection = plan?.selection ?? mutation?.selection ?? (delivery ? offers[delivery] : direct);
@@ -2204,7 +2218,8 @@
           delivery && (uploads?.count() || !text) ||
           !mutation && !plan && ((!text && !ids.length) || uploads?.ready() === false) ||
           mutation?.action === "edit" && !text)) return;
-      attempts = store.load();
+      const originalStore = store;
+      attempts = originalStore.load();
       if (!attempts || (retry ? JSON.stringify(attempts[0]) !== JSON.stringify(attempt) : attempts.length !== 0)) {
         blocked = true; show(form ? storageError : unknown); update(); return;
       }
@@ -2214,26 +2229,33 @@
           ...(delivery ? {delivery, ...(delivery === "steer" ? {turn: offers.turn} : {})} : {}),
           ...(mutation ? {action: mutation.action} : {}),
           ...(plan ? {plan: {turn: plan.turn, digest: plan.digest}} : {})};
-        if (!store.store(next)) { blocked = true; show(storageError); update(); return; }
+        if (!originalStore.store(next)) { blocked = true; show(storageError); update(); return; }
         attempt = next;
+        attemptDraft = {attempt, generation};
       }
       const original = attempt;
+      if (retry) deliveryCheck = original;
       // Allow the server's 30-second operation after its bounded body read.
       const read = submissions.begin(35_000);
       active = read;
       consume();
       show(retry ? "Checking delivery…" : "Sending…", false);
       update();
-      const current = () => currentScope() && active === read && read.isCurrent();
+      const current = () => currentScope() && ownsScope() && attempt === original && store === originalStore &&
+        active === read && read.isCurrent();
       const settle = (failure = null) => {
         const sent = !failure;
         consume();
-        const saved = store.load();
-        if (!saved || JSON.stringify(saved[0]) !== JSON.stringify(original) || !store.remove(original.id)) {
+        const saved = originalStore.load();
+        if (!saved || JSON.stringify(saved[0]) !== JSON.stringify(original) || !originalStore.remove(original.id)) {
           blocked = true; show(form ? storageError : unknown); return;
         }
         attempt = null;
-        if (sent && !original.action && !original.plan && textarea && draftGeneration === generation && textarea.value === draft &&
+        deliveryCheck = null;
+        const originalGeneration = attemptDraft?.attempt === original ? attemptDraft.generation : 0;
+        attemptDraft = null;
+        if (sent && !original.action && !original.plan && textarea && draftGeneration === generation &&
+          draftGeneration === originalGeneration && textarea.value === draft &&
           (text === original.message || retry && draft === original.message)) {
           textarea.value = "";
           draftGeneration++;
@@ -2261,6 +2283,7 @@
         } else settle();
       } catch (error) {
         if (!current()) return;
+        if ([401, 403, 404].includes(error.status)) deliveryCheck = original;
         if (read.signal.aborted) show(unknown);
         else if (error.status === 503 && error.code === "message_not_sent" && error.notSent) settle(error);
         else if (error.status === 409 && error.code === "message_pending" && error.pending &&
