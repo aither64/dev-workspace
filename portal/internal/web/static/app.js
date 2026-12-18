@@ -3655,6 +3655,7 @@
       if (selected) return result;
       const projection = result[protectedHistoryProjection];
       const projected = projection === "public-v1";
+      const strict = projection === "strict-v1" && !cursor;
       const active = result.status === "active" && turns;
       const firstActiveInput = active && !cursor && !result.hasOlder && result.entries.length === 1 &&
         provisionalInput(result.entries[0]);
@@ -3663,7 +3664,7 @@
           result.hasOlder !== (result.olderCursor != null) ||
           (!paging && (result.hasOlder || result.entries.length !== 2)) ||
           (turns && result.entries.length > 100) ||
-          (projection != null && (!projected || !paging || !turns || result.assistantPreview !== undefined)) ||
+          (projection != null && ((!projected && !strict) || !paging || !turns || result.assistantPreview !== undefined)) ||
           (projected ? result.entries.some(entry => !validPublicEntry(entry)) ||
             new Set(result.entries.map(entry => entry.itemId)).size !== result.entries.length :
           turns ? !firstActiveInput && result.entries.some(entry => !validTurnEntry(entry)) :
@@ -3964,16 +3965,17 @@
     const applyPage = (result, isCurrent, kind, requestedGeneration) => {
       if (!isCurrent()) return;
       if (retired || !currentHistoryScope()) return;
-      const projected = result[protectedHistoryProjection] === "public-v1";
-      const adopting = projected && !publicHistory && kind === "newest";
-      if (projected !== publicHistory && !adopting) throw changedHistory;
+      const projection = result[protectedHistoryProjection];
+      const projected = projection === "public-v1";
+      const switching = projected !== publicHistory;
+      if (switching && (kind !== "newest" || !projected && projection !== "strict-v1")) throw changedHistory;
       const view = views.get(filter) || allView;
       let anchor = transcript && (kind !== "newest" || !view.follows) ?
         firstVisibleTranscriptRow(transcript, [...entries.children].filter(row => row.dataset.transcriptEntryKey)) : null;
       const offset = anchor ? anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top : 0;
-      const anchorID = adopting && anchor ?
+      const anchorID = switching && anchor ?
         history.rows.find(row => row.key === anchor.dataset.transcriptEntryKey)?.entry.itemId : "";
-      if (adopting) {
+      if (switching) {
         // Each reader has its own cursor and row shape. Replace the cached pages
         // only after the current tagged Newest has passed validation.
         reads.pause(); reads.resume();
@@ -4014,7 +4016,7 @@
       threadID = result.threadId;
       const {changed, reset} = kind === "older" ? history.applyOlder(result) :
         kind === "repair" ? history.applyRepair(result) : history.applyNewest(result);
-      if (adopting) publicHistory = true;
+      if (switching) publicHistory = projected;
       if (kind === "newest" && renderedPage && !reset) {
         for (const [name, view] of views.size ? views : [["all", allView]]) {
           if (!view.follows && history.rows.some(({key, entry}) => changed.has(key) && visible(entry, name))) view.unread = true;

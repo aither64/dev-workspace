@@ -559,8 +559,25 @@ async function checkPublicHistory(page, baseURL, slug) {
   await expect(earlier).toHaveCount(1);
   await expect(older).toBeHidden();
   await expect(send).toBeDisabled();
+  await draft.fill("Preserve this after switching readers");
+  working = false;
+  httpStage = "strict";
+  const strict = await refresh();
+  assert.equal(strict.headers()[projection.toLowerCase()], "strict-v1");
+  await expect(assistantRow).toHaveText(["Completed answer [masked]", "Strict answer after queued input"]);
+  await expect(page.getByText("Queued input", {exact: true})).toHaveCount(1);
+  await expect(earlier).toHaveCount(0);
+  await expect(draft).toHaveValue("Preserve this after switching readers");
+  const staleCursor = await page.request.get(activeOlder.url, {
+    headers: {"X-Workspace-Conversation-Scope": scope, [stageHeader]: httpStage},
+  });
+  assert.equal(staleCursor.status(), 409);
+  assert.equal((await staleCursor.json()).code, "transcript_cursor_invalid");
+  await older.click();
+  await expect(page.getByText("Strict older row", {exact: true})).toHaveCount(1);
+  await expect(older).toBeHidden();
   assert.deepEqual(errors, []);
-  console.log("Mounted public History verified per-response validation and projected HTTP pages across close and Send");
+  console.log("Mounted public History verified a strict Newest transition with fresh cursors and the retained draft");
 }
 
 async function checkProtectedTabRetention(page, baseURL, slug) {

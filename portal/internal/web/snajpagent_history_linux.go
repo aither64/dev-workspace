@@ -2322,12 +2322,12 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		return target, sessionlaunch.ErrHeld
 	}
 
-	page := &snajpagentProtectedHistoryPage{Reader: reader, ctx: ctx, paging: paging, turns: paging && services.turns}
+	historyPage := &snajpagentProtectedHistoryPage{Reader: reader, ctx: ctx, paging: paging, turns: paging && services.turns}
 	selectedReader := grant.publicReader.Load()
-	if readerExecutable != "" || selectedReader != nil {
-		page.preferPublic = selectedReader != nil
-		page.tryWorkingPublic = pinned.active
-		page.readPublic = func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
+	if selectedReader != snajpagentStrictHistorySelection && (readerExecutable != "" || selectedReader != nil) {
+		historyPage.preferPublic = selectedReader != nil
+		historyPage.tryWorkingPublic = pinned.active
+		historyPage.readPublic = func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
 			witness, err := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, selectedReader)
 			candidate := snajpagentPublicHistoryReader{executable: readerExecutable, witness: witness}
 			if selectedReader != nil && (err != nil || candidate != *selectedReader) {
@@ -2348,7 +2348,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			return result, err
 		}
 	}
-	page.publish = func(newest bool, page *backend.TranscriptPage) error {
+	historyPage.publish = func(newest bool, page *backend.TranscriptPage) error {
 		if annotated != nil && !publicProjection {
 			s.snajpagentHistoryAttachments(ctx, grant, lead, continuity, annotated.rows, page)
 		}
@@ -2517,6 +2517,25 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		if transport.boundJSON(ctx) != nil || ctx.Err() != nil {
 			return sessionlaunch.ErrHeld
 		}
+		if newest && (historyPage.strictFallback || selectedReader == snajpagentStrictHistorySelection) {
+			transport.Header().Set(snajpagentPublicHistoryHeader, snajpagentStrictHistoryVersion)
+			previousCheck := transport.checkPublication
+			transport.checkPublication = func(ctx context.Context) error {
+				if (previousCheck != nil && previousCheck(ctx) != nil) || ctx.Err() != nil {
+					return sessionlaunch.ErrHeld
+				}
+				if historyPage.strictFallback && selectedReader != nil {
+					witness, err := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, selectedReader)
+					if err != nil || witness != selectedReader.witness {
+						return sessionlaunch.ErrHeld
+					}
+				}
+				if !transport.wrote && transport.status == http.StatusOK {
+					grant.publicReader.Store(snajpagentStrictHistorySelection)
+				}
+				return nil
+			}
+		}
 		if publicProjection {
 			s.bindSnajpagentPublicHistoryPublication(transport, grant, publicReader, publicFiles,
 				func(ctx context.Context) (snajpagentPublicHistoryWitness, error) {
@@ -2564,7 +2583,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		publish = true
 		return nil
 	}
-	return conversation.BackendTarget{Identity: id, Operations: backend.Operations{Verify: reader, Page: page},
+	return conversation.BackendTarget{Identity: id, Operations: backend.Operations{Verify: reader, Page: historyPage},
 		Capabilities: conversation.Capabilities{Read: true}, Release: release}, nil
 }
 
@@ -2774,6 +2793,7 @@ type snajpagentProtectedHistoryPage struct {
 	readPublic       func(backend.HistoryCursor) (backend.TranscriptPage, error)
 	preferPublic     bool
 	tryWorkingPublic bool
+	strictFallback   bool
 }
 
 func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backend.Identity, cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
@@ -2786,19 +2806,18 @@ func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backen
 	var page backend.TranscriptPage
 	var err error
 	switch {
-	case p.preferPublic:
+	case p.preferPublic || p.tryWorkingPublic && cursor == "":
 		page, err = p.readPublic(cursor)
-	case p.tryWorkingPublic && cursor == "":
-		page, err = p.readPublic(cursor)
-		if errors.Is(err, errSnajpagentPublicHistoryOutsideScope) || errors.Is(err, history.ErrProtectedCoverage) ||
-			errors.Is(err, history.ErrHelperUnavailable) {
+		p.strictFallback = cursor == "" && errors.Is(err, errSnajpagentPublicHistoryDelivery)
+		if p.strictFallback || !p.preferPublic && (errors.Is(err, errSnajpagentPublicHistoryOutsideScope) ||
+			errors.Is(err, history.ErrProtectedCoverage) || errors.Is(err, history.ErrHelperUnavailable)) {
 			page, err = p.Reader.ReadPage(p.ctx, id, cursor)
 		}
 	default:
 		page, err = p.Reader.ReadPage(p.ctx, id, cursor)
 		if p.readPublic != nil && cursor == "" && errors.Is(err, history.ErrProtectedCoverage) {
 			public, publicErr := p.readPublic(cursor)
-			if !errors.Is(publicErr, errSnajpagentPublicHistoryOutsideScope) {
+			if !errors.Is(publicErr, errSnajpagentPublicHistoryOutsideScope) && !errors.Is(publicErr, errSnajpagentPublicHistoryDelivery) {
 				page, err = public, publicErr
 			}
 		}

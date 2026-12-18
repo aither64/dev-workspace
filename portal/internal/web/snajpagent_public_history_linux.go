@@ -34,8 +34,10 @@ import (
 
 const snajpagentPublicHistoryHeader = "X-Workspace-History-Projection"
 const snajpagentPublicHistoryVersion = "public-v1"
+const snajpagentStrictHistoryVersion = "strict-v1"
 
 var errSnajpagentPublicHistoryOutsideScope = errors.New("outside protected public history scope")
+var errSnajpagentPublicHistoryDelivery = errors.New("delivery outside protected public history coverage")
 
 const snajpagentPublicHistoryWitnessName = "snajpagent-display.witness"
 
@@ -50,6 +52,10 @@ type snajpagentPublicHistoryReader struct {
 	executable string
 	witness    snajpagentPublicHistoryWitness
 }
+
+// Keep the grant on strict History after a verified page has replaced a
+// projection that cannot cover an issued delivery.
+var snajpagentStrictHistorySelection = &snajpagentPublicHistoryReader{}
 
 func readSnajpagentPublicHistoryWitness(directory, ownerSHA256 string) (snajpagentPublicHistoryWitness, error) {
 	var witness snajpagentPublicHistoryWitness
@@ -197,16 +203,18 @@ func (s *Server) bindSnajpagentPublicHistoryPublication(transport *snajpagentHis
 		}
 		witness, witnessErr := readWitness(ctx)
 		current, sourceErr := sampleSnajpagentPublicHistoryFiles(files.configPath, files.gatewayPath, files.authPath, files.directory)
-		if witnessErr != nil || witness != reader.witness || sourceErr != nil || current != files || ctx.Err() != nil {
+		currentProof := witnessErr == nil && witness == reader.witness && sourceErr == nil && current == files && ctx.Err() == nil
+		if currentProof && !transport.wrote && transport.status == http.StatusOK {
+			// An older in-flight page cannot reselect public History after strict Newest.
+			grant.publicReader.CompareAndSwap(nil, &reader)
+		}
+		selected := grant.publicReader.Load()
+		if !currentProof || selected != nil && *selected != reader {
 			if !transport.wrote {
 				transport.Header().Del(snajpagentPublicHistoryHeader)
 				transport.Header().Del(snajpagentSendFrontierHeader)
 			}
 			return sessionlaunch.ErrHeld
-		}
-		// Remember the checked reader before its cursor can reach a client.
-		if !transport.wrote && transport.status == http.StatusOK {
-			grant.publicReader.Store(&reader)
 		}
 		return nil
 	}
@@ -380,12 +388,20 @@ func readSnajpagentPublicInputs(ctx context.Context, lead *snajpagentHistoryLead
 	}
 	ref := lead.audience.handle.Conversation
 	inputs := make(map[uint64]snajpagentPublicInput)
+	outsideCoverage := false
+	inScope := func(row inputdelivery.ManagedAttempt) bool {
+		return row.Key.Member == ref.Member && row.Key.Conversation == ref.Incarnation && row.InputIssued &&
+			row.Intent.Frontier.Sequence < bound.Sequence
+	}
 	err = store.ReadDirect(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
-		if row.Key.Member != ref.Member || row.Key.Conversation != ref.Incarnation || !row.InputIssued ||
-			row.Intent.Frontier.Sequence >= bound.Sequence {
+		if !inScope(row) {
 			return true
 		}
 		input, seq, err := snajpagentPublicDirectInput(lead, row)
+		if errors.Is(err, errSnajpagentPublicHistoryDelivery) {
+			outsideCoverage = true
+			return seq == 0 || seq > sequence && seq <= bound.Sequence
+		}
 		if err != nil {
 			return false
 		}
@@ -402,13 +418,26 @@ func readSnajpagentPublicInputs(ctx context.Context, lead *snajpagentHistoryLead
 		return nil, "", err
 	}
 	if err := store.ReadComposer(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
-		// This display protocol covers only direct rollout inputs, not queued
-		// or steered messages. The native reader also checks the event stream.
-		return row.Key.Member != ref.Member || row.Key.Conversation != ref.Incarnation ||
-			!row.InputIssued || row.Intent.Frontier.Sequence >= bound.Sequence ||
-			row.InputProof.State == inputdelivery.ManagedProofRefused
+		if !inScope(row) || row.InputProof.State == inputdelivery.ManagedProofRefused {
+			return true
+		}
+		var detail snajpagentComposerDetail
+		owner := lead.custody.Owner
+		if row.Claim == nil || row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
+			row.Intent.BindingRevision != lead.originalBinding.Revision || json.Unmarshal(row.Intent.Detail, &detail) != nil ||
+			detail.Schema != 1 || detail.ReceiptID != lead.receipt.ReceiptID || detail.ReceiptSHA256 != lead.audience.receiptSHA256 ||
+			detail.Boot != owner.BootID || detail.PID != owner.PID || detail.Start != owner.StartTicks {
+			return false
+		}
+		canonical, err := json.Marshal(detail)
+		outsideCoverage = true
+		seq := row.InputProof.Sequence
+		return err == nil && bytes.Equal(canonical, row.Intent.Detail) && (seq == 0 || seq > sequence && seq <= bound.Sequence)
 	}); err != nil {
 		return nil, "", err
+	}
+	if outsideCoverage {
+		return nil, "", errSnajpagentPublicHistoryDelivery
 	}
 	return inputs, snajpagentPublicInputDigest(sequence, initial.WireSHA256, inputs), nil
 }
@@ -419,8 +448,8 @@ func snajpagentPublicDirectInput(lead *snajpagentHistoryLead, row inputdelivery.
 	var detail snajpagentDirectIntentDetail
 	if row.Claim == nil || !row.InputIssued || row.Key.Kind != inputdelivery.ManagedDirect ||
 		row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
-		json.Unmarshal(row.Intent.Detail, &detail) != nil || detail.Files != nil ||
-		detail.PlanContext != "" || detail.ProtectedDirectRevision != "" {
+		json.Unmarshal(row.Intent.Detail, &detail) != nil || detail.PlanContext != "" ||
+		detail.Files == nil && detail.ProtectedDirectRevision != "" {
 		return zero, 0, sessionlaunch.ErrHeld
 	}
 	delivery := snajpagentDirectDelivery{
@@ -428,6 +457,7 @@ func snajpagentPublicDirectInput(lead *snajpagentHistoryLead, row inputdelivery.
 		intent: snajpagentDirectIntent{
 			Recipient: ref, BrowserID: row.Key.ExternalID, Text: row.Intent.Wire,
 			Selection: row.Intent.Selection, Frontier: sessionview.DirectWatermark(row.Intent.Frontier),
+			Files: detail.Files, ProtectedDirectRevision: detail.ProtectedDirectRevision,
 		},
 		access: snajpagentDirectAccess{Owner: owner},
 		admission: SnajpagentReceiptAdmission{ExpectedReceiptID: lead.receipt.ReceiptID,
@@ -437,13 +467,20 @@ func snajpagentPublicDirectInput(lead *snajpagentHistoryLead, row inputdelivery.
 	if !reflect.DeepEqual(row.Intent, exact.Intent) || *row.Claim != *exact.Claim {
 		return zero, 0, sessionlaunch.ErrHeld
 	}
-	request, err := delivery.directRequest(row, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+	var guard []string
+	if detail.ProtectedDirectRevision != "" {
+		guard = append(guard, detail.ProtectedDirectRevision)
+	}
+	request, err := delivery.directRequest(row, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}, guard...)
 	if err != nil {
 		return zero, 0, err
 	}
 	receipt, err := snajpagentSavedDirectReceipt(row.InputProof, request)
 	if err != nil || receipt.Status == sessionview.Committed && !receipt.ScopedFor(request) {
 		return zero, 0, sessionlaunch.ErrHeld
+	}
+	if receipt.Status != sessionview.Rejected && detail.Files != nil {
+		return zero, receipt.Sequence, errSnajpagentPublicHistoryDelivery
 	}
 	if receipt.Status != sessionview.Committed {
 		// The witness includes accepted inputs only. An unproved commit cannot

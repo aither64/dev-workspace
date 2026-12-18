@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -308,6 +309,8 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 		status, sequence, answer = "idle", 101, "Completed answer [masked]"
 	case "sent":
 		sequence, answer = 102, "Completed answer [masked]"
+	case "strict":
+		status, sequence, answer = "idle", 110, "Strict answer after queued input"
 	default:
 		http.NotFound(w, r)
 		return
@@ -318,6 +321,24 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 	bound := history.Watermark{Sequence: sequence, End: sequence * 16, SHA256: snajpagentHistoryTestDigest}
 	source := protectedHistorySourceFunc(func(_ context.Context, request history.PageRequest) (history.NativePage, error) {
 		page := history.NativePage{Target: request.Target, Watermark: request.Watermark}
+		if stage == "strict" {
+			turn := strings.Repeat("b", 32)
+			if request.Before == sequence+1 {
+				page.More, page.NextBefore = true, 31
+				page.Rows = []history.Row{
+					{ID: "event/31/input_received", Role: "user", Text: "Original prompt", TurnID: turn, TurnStatus: "completed"},
+					{ID: turn + "/0", Role: "assistant", Text: "Completed answer [masked]", TurnID: turn, TurnStatus: "completed"},
+					{ID: "event/105/future_turn_queued", Role: "user", Text: "Queued input", TurnID: turn, TurnStatus: "completed"},
+					{ID: turn + "/1", Role: "assistant", Text: answer, TurnID: turn, TurnStatus: "completed"},
+				}
+			} else if request.Before == 31 {
+				page.Rows = []history.Row{{ID: "event/19/input_received", Role: "user", Text: "Strict older row",
+					TurnID: strings.Repeat("f", 32), TurnStatus: "completed"}}
+			} else {
+				return history.NativePage{}, history.ErrInvalidPage
+			}
+			return page, nil
+		}
 		switch request.Before {
 		case 30:
 			page.NextBefore = 20
@@ -348,7 +369,11 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 		page.More = page.NextBefore != 0
 		return page, nil
 	})
-	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: bound}, source, f.server.snajpagentHistory.key)
+	key := f.server.snajpagentHistory.key
+	if stage == "strict" {
+		key[0] ^= 1
+	}
+	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: bound}, source, key)
 	if err != nil {
 		t.Error(err)
 		w.WriteHeader(http.StatusInternalServerError)
@@ -357,12 +382,23 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 	cursor := backend.HistoryCursor(r.URL.Query().Get("cursor"))
 	page, err := reader.ReadPage(r.Context(), id, cursor)
 	if err != nil {
+		var cursorErr *backend.CursorError
+		if errors.As(err, &cursorErr) {
+			f.server.writeJSON(w, http.StatusConflict, map[string]string{"code": cursorErr.Code})
+			return
+		}
 		t.Error(err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set(snajpagentPublicHistoryHeader, snajpagentPublicHistoryVersion)
-	if cursor == "" && status == "idle" {
+	if stage == "strict" {
+		if cursor == "" {
+			w.Header().Set(snajpagentPublicHistoryHeader, snajpagentStrictHistoryVersion)
+		}
+	} else {
+		w.Header().Set(snajpagentPublicHistoryHeader, snajpagentPublicHistoryVersion)
+	}
+	if cursor == "" && status == "idle" && stage != "strict" {
 		w.Header().Set(snajpagentSendFrontierHeader, strings.Repeat("c", 64))
 	}
 	f.server.writeJSON(w, http.StatusOK, page)

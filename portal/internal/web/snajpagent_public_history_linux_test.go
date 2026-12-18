@@ -82,6 +82,82 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedOrdinarySend(t *testing.T) {
 	t.Run("mounted masked inputs and source publication", func(t *testing.T) {
 		testSnajpagentPublicMaskedInputsHTTP(t, ref, row, input)
 	})
+	t.Run("delivery outside public coverage", func(t *testing.T) {
+		lead.custody = sessionlaunch.LeadCustody{Owner: owner, Phase: sessionlaunch.InputProved,
+			Input: sessionview.Receipt{RequestID: row.Claim.RequestID, Status: sessionview.Committed, Event: "input_received", Sequence: 3},
+			Spec:  sessionlaunch.Spec{InitialOperationID: row.Claim.RequestID}}
+		lead.originalBinding.Revision = 3
+		lead.receipt.Request = snajpagentNewRequest{Kind: "new", InitialInput: snajpagentInitialInput{
+			Text: "Synthetic initial input", WireSHA256: planDigest("Synthetic initial input"),
+		}}
+		for _, kind := range []string{"files", "composer", "wrong owner"} {
+			t.Run(kind, func(t *testing.T) {
+				ctx := t.Context()
+				root := t.TempDir()
+				if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedProvisionPath(root, ref.Session.Workspace)), 0700); err != nil {
+					t.Fatal(err)
+				}
+				store, err := inputdelivery.ProvisionManaged(ctx, root, inputdelivery.ManagedProvisionScope{
+					WorkspaceName: "fixture", Workspace: ref.Session.Workspace, StoreVersion: 2,
+				}, func(_ context.Context, run func() error) error { return run() },
+					func(ctx context.Context, _ inputdelivery.ManagedProvisionScope) error { return ctx.Err() })
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer store.Close(context.WithoutCancel(ctx))
+				fixture := delivery
+				fixture.intent.Files = &snajpagentDirectFiles{PrivateInputSHA256: strings.Repeat("d", 64),
+					CaptionSHA256: strings.Repeat("e", 64), IDs: []string{"fixture-file"}}
+				if kind == "wrong owner" {
+					fixture.access.Owner.PID++
+				}
+				reserved := fixture.reservation(row.Claim.RequestID, row.Intent.ControllerGeneration)
+				if kind == "composer" {
+					reserved.Key.Kind, reserved.Intent.Mode = inputdelivery.ManagedComposer, inputdelivery.ManagedComposer
+					reserved.Intent.ComposerAction = inputdelivery.ComposerEnqueue
+					reserved.Intent.Detail, err = json.Marshal(snajpagentComposerDetail{Schema: 1,
+						Boot: owner.BootID, PID: owner.PID, Start: owner.StartTicks,
+						ReceiptID: lead.receipt.ReceiptID, ReceiptSHA256: lead.audience.receiptSHA256})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				issued := reserved
+				issued.InputIssued = true
+				admit := func(context.Context, inputdelivery.ManagedAttempt) error { return nil }
+				if won, err := store.CAS(ctx, nil, reserved, admit); err != nil || !won {
+					t.Fatalf("reserve fixture delivery: %v", err)
+				}
+				if won, err := store.CAS(ctx, &reserved, issued, admit); err != nil || !won {
+					t.Fatalf("issue fixture delivery: %v", err)
+				}
+				accepted := issued
+				if kind == "composer" {
+					accepted.InputProof = inputdelivery.ManagedInputProof{State: inputdelivery.ManagedProofAccepted,
+						RequestID: issued.Claim.RequestID, Sequence: 127, Event: "future_turn_queued",
+						Detail: json.RawMessage(`{"diagnostic":"","schema":1}`)}
+				} else {
+					request, err := fixture.directRequest(issued, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+					if err != nil {
+						t.Fatal(err)
+					}
+					accepted.InputProof, err = snajpagentDirectProof(sessionview.DirectReceipt{
+						Request: request, Status: sessionview.Committed, Scoped: true, Sequence: 126, Event: "input_received",
+					}, request)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if won, err := store.CAS(ctx, &issued, accepted, admit); err != nil || !won {
+					t.Fatalf("accept fixture delivery: %v", err)
+				}
+				_, _, err = readSnajpagentPublicInputs(ctx, lead, history.Watermark{Sequence: 131}, store)
+				if outside := errors.Is(err, errSnajpagentPublicHistoryDelivery); outside != (kind != "wrong owner") || err == nil {
+					t.Fatalf("wrong refusal classification: %v", err)
+				}
+			})
+		}
+	})
 	row.InputProof.Sequence++
 	if _, _, err := snajpagentPublicDirectInput(lead, row); err == nil {
 		t.Fatal("commit at a different frontier was accepted")
@@ -131,7 +207,7 @@ func testSnajpagentPublicMaskedInputsHTTP(t *testing.T, ref agentbackend.Convers
 			{ID: "event/126/input_received", Role: "user", Text: maskedDirect, Input: history.ProtectedTurnInput{Sequence: 126}},
 		}}, nil
 	}), store: store, inputs: map[uint64]snajpagentPublicInput{126: input}, initialSequence: 3}
-	for _, change := range []string{"unchanged", "config replacement", "login replacement", "preferred login appeared", "gateway replacement", "gateway target replacement", "witness replacement"} {
+	for _, change := range []string{"unchanged", "config replacement", "login replacement", "preferred login appeared", "gateway replacement", "gateway target replacement", "witness replacement", "strict selected during public read"} {
 		t.Run(change, func(t *testing.T) {
 			root := t.TempDir()
 			server := &Server{config: Config{AuthorityDir: root}}
@@ -203,6 +279,9 @@ func testSnajpagentPublicMaskedInputsHTTP(t *testing.T, ref agentbackend.Convers
 							t.Fatal(err)
 						}
 					}
+					if change == "strict selected during public read" {
+						grant.publicReader.Store(snajpagentStrictHistorySelection)
+					}
 					if err := transport.boundJSON(ctx); err != nil {
 						return err
 					}
@@ -229,7 +308,11 @@ func testSnajpagentPublicMaskedInputsHTTP(t *testing.T, ref agentbackend.Convers
 				t.Fatal("public source did not return a page under the same grant")
 			}
 			if change != "unchanged" {
-				if !aborted || w.Body.Len() != 0 || w.flushes != 0 || grant.publicReader.Load() != nil ||
+				var expected *snajpagentPublicHistoryReader
+				if change == "strict selected during public read" {
+					expected = snajpagentStrictHistorySelection
+				}
+				if !aborted || w.Body.Len() != 0 || w.flushes != 0 || grant.publicReader.Load() != expected ||
 					w.Header().Get(snajpagentPublicHistoryHeader) != "" || w.Header().Get(snajpagentSendFrontierHeader) != "" {
 					t.Fatal("source replacement was published or adopted")
 				}
@@ -315,9 +398,26 @@ func TestSnajpagentPublicHistoryReaderSelection(t *testing.T) {
 		t.Fatalf("strict cursor reached the selected public reader: %v", err)
 	}
 
+	page.readPublic = func(backend.HistoryCursor) (backend.TranscriptPage, error) {
+		return backend.TranscriptPage{}, errSnajpagentPublicHistoryDelivery
+	}
+	if _, err := page.ReadPage(ctx, id, *newest.OlderCursor); !errors.Is(err, errSnajpagentPublicHistoryDelivery) || strictReads != 2 {
+		t.Fatalf("public Older fell back to the strict reader: %v", err)
+	}
+	if next, err := page.ReadPage(ctx, id, ""); err != nil || !page.strictFallback ||
+		next.OlderCursor == nil || *next.OlderCursor != *strictPage.OlderCursor || strictReads != 3 {
+		t.Fatalf("unsupported delivery kept Newest pinned to the public reader: %v", err)
+	}
+	page.readPublic = func(backend.HistoryCursor) (backend.TranscriptPage, error) {
+		return backend.TranscriptPage{}, sessionlaunch.ErrHeld
+	}
+	if _, err := page.ReadPage(ctx, id, ""); !errors.Is(err, sessionlaunch.ErrHeld) || page.strictFallback || strictReads != 3 {
+		t.Fatalf("public authority loss fell back to the strict reader: %v", err)
+	}
+	page.readPublic = readPublic
 	page.preferPublic = false
 	strictErr = history.ErrSourceLost
-	if _, err := page.ReadPage(ctx, id, ""); err == nil || publicReads != 2 || strictReads != 3 {
+	if _, err := page.ReadPage(ctx, id, ""); err == nil || publicReads != 2 || strictReads != 4 {
 		t.Fatalf("malformed strict result retried as public: %v", err)
 	}
 	strictErr = nil
@@ -325,13 +425,13 @@ func TestSnajpagentPublicHistoryReaderSelection(t *testing.T) {
 	page.readPublic = func(backend.HistoryCursor) (backend.TranscriptPage, error) {
 		return backend.TranscriptPage{}, history.ErrSourceLost
 	}
-	if _, err := page.ReadPage(ctx, id, ""); !errors.Is(err, history.ErrSourceLost) || strictReads != 3 {
+	if _, err := page.ReadPage(ctx, id, ""); !errors.Is(err, history.ErrSourceLost) || strictReads != 4 {
 		t.Fatalf("malformed public result retried as strict: %v", err)
 	}
 	page.readPublic = func(backend.HistoryCursor) (backend.TranscriptPage, error) {
 		return backend.TranscriptPage{}, history.ErrProtectedCoverage
 	}
-	if _, err := page.ReadPage(ctx, id, ""); err != nil || strictReads != 4 {
+	if _, err := page.ReadPage(ctx, id, ""); err != nil || strictReads != 5 {
 		t.Fatalf("working prefix without public proof lost its strict projection: %v", err)
 	}
 }
