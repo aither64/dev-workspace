@@ -77,13 +77,23 @@ func TestSnajpagentMemberStagesAndRevivesOriginalIRCConfig(t *testing.T) {
 			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, ini) {
 				t.Fatalf("staging changed the committed member config: %v", err)
 			}
-			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, member, launch, snajpagentCreationReceipt{}); err != nil {
+			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, s.config.PackageRoot, member, launch, snajpagentCreationReceipt{}); err != nil {
 				t.Fatalf("exact original member config did not pass restoration proof: %v", err)
 			}
 			crossed := launch
 			crossed.Config = snajpagentTeamIRCConfig(tc.other, member.Incarnation)
-			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, member, crossed, snajpagentCreationReceipt{}); !errors.Is(err, sessionlaunch.ErrHeld) {
+			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, s.config.PackageRoot, member, crossed, snajpagentCreationReceipt{}); !errors.Is(err, sessionlaunch.ErrHeld) {
 				t.Fatalf("member restoration accepted the other valid projection: %v", err)
+			}
+			for _, retainedApp := range []string{t.TempDir(), t.TempDir()} {
+				retained := member
+				retained.PackageRoot = retainedApp
+				if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, retainedApp, retained, launch, snajpagentCreationReceipt{}); err != nil {
+					t.Fatalf("member on the retained writer under another profile: %v", err)
+				}
+				if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, retainedApp, member, launch, snajpagentCreationReceipt{}); !errors.Is(err, sessionlaunch.ErrHeld) {
+					t.Fatalf("member on the profile instead of the retained writer: %v", err)
+				}
 			}
 			changed := member
 			changed.Incarnation = strings.Repeat("d", 64)

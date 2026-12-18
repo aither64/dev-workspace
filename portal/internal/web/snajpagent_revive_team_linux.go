@@ -88,7 +88,7 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 				!record.matchesProvider(launch.Request) ||
 				m.Ready == nil || m.Ready.SessionID != launch.Owner.SessionID ||
 				m.Ready.InputID != seal.FirstInput.RequestID || !seal.matchesOrigin(seal.FirstInput, m.Ready.Startup) || !matchesSnajpagentMemberPredecessor(record, i, m, launch) ||
-				s.checkSnajpagentResumeMemberLaunch(ctx, scope, teams.Catalog, m, launch, origin) != nil {
+				s.checkSnajpagentResumeMemberLaunch(ctx, scope, teams.Catalog, s.config.PackageRoot, m, launch, origin) != nil {
 				return zero, errors.Join(err, sessionlaunch.ErrHeld)
 			}
 		}
@@ -131,13 +131,13 @@ func matchesSnajpagentMemberPredecessor(record SnajpagentArchiveRecord, i int, m
 }
 
 func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope SnajpagentReceiptScope, catalog *agentteams.Catalog,
-	member teamruntime.SnajpagentRosterMember, launch supervisor.WorkerLaunchProjection, origin snajpagentCreationReceipt,
+	writerApp string, member teamruntime.SnajpagentRosterMember, launch supervisor.WorkerLaunchProjection, origin snajpagentCreationReceipt,
 ) error {
 	installed := s.config.SnajpagentNew
 	selected, worker := member.Selection, launch.Request
 	team := origin.Request.Team
 	if member.ExecutionAccess != "full_access" || member.CatalogDigest != catalog.CatalogDigest ||
-		member.PackageRoot != s.config.PackageRoot || worker.AllowPrimarySelection || (team != nil) != worker.IRCStartupPeer ||
+		member.PackageRoot != writerApp || worker.AllowPrimarySelection || (team != nil) != worker.IRCStartupPeer ||
 		worker.Member != selected.Address || worker.AddID != member.AddID || worker.MemberIncarnation != member.Incarnation ||
 		!worker.IRCControl || !archivePeerLaunchMatches(member, worker) ||
 		team != nil && !origin.Snajpagent.matchesProvider(worker) ||

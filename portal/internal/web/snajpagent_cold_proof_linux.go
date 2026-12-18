@@ -196,7 +196,7 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 			p.lead.launch.Native.Executable, installed.AuthDirectory)
 		if err != nil || launch.Owner != ready.Worker.Owner || launch.Predecessor.Worker != ready.WorkerRef ||
 			launch.Request.NativeTeamFallback != prior.Spec.Worker.NativeTeamFallback || launch.Request.NativeDirect != prior.Spec.Worker.NativeDirect ||
-			s.checkSnajpagentResumeMemberLaunch(ctx, a.scope, catalog, member, launch, a.receipt) != nil {
+			s.checkSnajpagentResumeMemberLaunch(ctx, a.scope, catalog, prior.Spec.Descriptor.AppStorePath, member, launch, a.receipt) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		writers, err := resolveSnajpagentMemberContinuity(ctx, &a.controller, prior, member, first, ready, nil)
