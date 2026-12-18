@@ -8655,7 +8655,10 @@ module DevSession
       candidates = Dir.children(root).sort.filter_map do |name|
         next unless name.include?("-#{slug}-")
         directory = File.join(root, name)
-        metadata = failed_creation_delete_json(File.join(directory, 'recovery.json'), 'completed removal receipt')
+        path = File.join(directory, 'recovery.json')
+        raise Error, "completed removal receipt is a symlink: #{path}" if File.symlink?(path)
+
+        metadata = read_removal_metadata(path, label: 'completed removal receipt', completed_slug: slug)
         next unless metadata['schema'] == 1 && metadata['slug'] == slug && metadata['workspace'] == workspace &&
                     metadata['state'] == 'removed' && metadata['phase'] == 'removed' && metadata['tracking'] == 'work' &&
                     metadata['recovery'] == directory && metadata['operation_id'].is_a?(String) && metadata['operation_id'].match?(/\A[0-9a-f]{64}\z/)
@@ -9108,9 +9111,18 @@ module DevSession
       managed_lifecycle_record_limit(record, operation_id)
     end
 
-    def read_removal_metadata(path)
-      read_private_json_object(path, 'removal recovery owner', max_size: ArchiveCleanup::MAX_BYTES, mode: 0o600) do |record, size|
-        raise Error, "removal recovery owner exceeds its size limit: #{path}" if size > removal_record_limit(record)
+    def read_removal_metadata(path, label: 'removal recovery owner', completed_slug: nil)
+      read_private_json_object(path, label, max_size: ArchiveCleanup::MAX_BYTES, mode: 0o600) do |record, size|
+        next if size <= AUTHORITY_MAX_SIZE
+
+        raise Error, "#{label} exceeds its size limit: #{path}" if size > removal_record_limit(record)
+        if completed_slug
+          unless record.values_at('workspace', 'slug', 'recovery', 'state', 'phase') ==
+                 [workspace, completed_slug, File.dirname(path), 'removed', 'removed']
+            raise Error, "#{label} has a different recovery target: #{path}"
+          end
+          validate_removal_recovery!(completed_slug, record)
+        end
       end
     end
 

@@ -261,6 +261,22 @@ func readLargeManagedLifecycleObject(data []byte, operation string) (map[string]
 	return fields, nil
 }
 
+// ValidateLargeManagedArchive checks the expanded managed envelope. The
+// caller binds it to the inventory location and validates terminal evidence.
+func ValidateLargeManagedArchive(data []byte) error {
+	fields, err := readLargeManagedLifecycleObject(data, "archive")
+	if err != nil {
+		return err
+	}
+	// The qualifying managed envelope records the absent Codex root as null.
+	delete(fields, "retained_thread_id")
+	if _, err := validateLifecycleFields(fields); err != nil {
+		return err
+	}
+	_, err = managedDrainEvidence(fields["snajpagent"])
+	return err
+}
+
 func validateLifecycleFields(fields map[string]json.RawMessage) (*CodexTargets, error) {
 	var targets *CodexTargets
 	for name, raw := range fields {

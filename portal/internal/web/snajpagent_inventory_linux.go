@@ -1396,18 +1396,32 @@ func (inv *retainedInventory) inspectLifecycle() error {
 			}
 			continue
 		}
-		if !session.ValidSlug(slug) || inv.required(path, true, 64<<10) != nil {
+		if !session.ValidSlug(slug) || inv.required(path, true, session.MaxManagedCohortLifecycleBytes) != nil {
 			return retainedInventoryUnsafe
 		}
 		file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
 		if err != nil {
 			return err
 		}
-		data, err := readSnajpagentPrivateRecord(file, 64<<10)
+		data, err := readSnajpagentPrivateRecord(file, session.MaxManagedCohortLifecycleBytes)
 		file.Close()
+		if err != nil {
+			return retainedInventoryUnsafe
+		}
+		if len(data) > 64<<10 {
+			var journal struct {
+				Workspace, Slug, Phase string
+			}
+			if session.ValidateLargeManagedArchive(data) != nil || json.Unmarshal(data, &journal) != nil ||
+				journal.Workspace != inv.Workspace || journal.Slug != slug || !session.ValidLifecyclePhase("archive", journal.Phase) {
+				return retainedInventoryUnsafe
+			}
+			inv.fact(slug).archive = true
+			continue
+		}
 		var fields map[string]json.RawMessage
 		var schema int
-		if err != nil || decodeCreationJSON(data, &fields) != nil || json.Unmarshal(fields["schema"], &schema) != nil {
+		if decodeCreationJSON(data, &fields) != nil || json.Unmarshal(fields["schema"], &schema) != nil {
 			return retainedInventoryUnsafe
 		}
 		fact := inv.fact(slug)

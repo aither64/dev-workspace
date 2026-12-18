@@ -200,6 +200,10 @@ type bindingFileIdentity struct {
 }
 
 func readBackendRecordIdentity(directory, name string, identity *bindingFileIdentity) ([]byte, error) {
+	return readBoundedBackendRecord(directory, name, authorityMaxSize, identity)
+}
+
+func readBoundedBackendRecord(directory, name string, maximum int, identity *bindingFileIdentity) ([]byte, error) {
 	directoryFD, err := openAuthorityDirectory(directory)
 	if err != nil {
 		return nil, backendReadError(err)
@@ -218,12 +222,12 @@ func readBackendRecordIdentity(directory, name string, identity *bindingFileIden
 	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Uid != uint32(os.Geteuid()) || stat.Mode&0o777 != 0o600 {
 		return nil, errors.New("backend record must be a portal-uid mode-0600 regular file")
 	}
-	data, err := io.ReadAll(io.LimitReader(file, authorityMaxSize+1))
+	data, err := io.ReadAll(io.LimitReader(file, int64(maximum)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > authorityMaxSize {
-		return nil, errors.New("backend record exceeds 64 KiB")
+	if len(data) > maximum {
+		return nil, fmt.Errorf("backend record exceeds %d KiB", maximum/1024)
 	}
 	if identity != nil {
 		*identity = bindingFileIdentity{device: uint64(stat.Dev), inode: uint64(stat.Ino)}

@@ -1137,6 +1137,53 @@ func (h inventoryStagedHost) ValidateRequest(d supervisor.Descriptor, ref hostco
 	return h.controller.ValidateRequest(d, ref)
 }
 
+func TestSnajpagentInventoryLargePendingArchive(t *testing.T) {
+	workspace := t.TempDir()
+	const slug = "example"
+	operation := strings.Repeat("a", 64)
+	record := map[string]any{
+		"schema": 4, "phase": "sampled", "operation_id": operation,
+		"prepare": map[string]any{"Generation": 0},
+		"sample": map[string]any{"target": map[string]any{
+			"session": map[string]any{"Workspace": workspace, "Slug": slug},
+		}},
+		"cohort": map[string]any{"members": []map[string]any{
+			{"prepare": map[string]any{"RequestID": strings.Repeat("b", 32), "Owner": map[string]any{}}},
+		}},
+	}
+	journal := map[string]any{
+		"schema": 6, "mode": "archived", "phase": "prepared", "operation_id": operation,
+		"workspace": workspace, "slug": slug, "retained_thread_id": nil, "snajpagent": record,
+	}
+	data, err := json.Marshal(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, bytes.Repeat([]byte(" "), (64<<10)-len(data))...)
+	data = append(data, '\n')
+	dir := filepath.Join(workspace, "worktrees", ".locks")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, slug+".archive.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	inv := retainedInventory{
+		ctx: t.Context(), seal: make(map[string]inventoryStamp), facts: make(map[string]*retainedSession),
+		SnajpagentInventoryScope: SnajpagentInventoryScope{Workspace: workspace},
+	}
+	if err := inv.inspectLifecycle(); err != nil {
+		t.Fatalf("scan pending managed Archive: %v", err)
+	}
+	fact := inv.facts[slug]
+	if fact == nil || !fact.archive || fact.otherLifecycle {
+		t.Fatal("the managed Archive was not classified as pending")
+	}
+	if err := inv.join(slug, fact); !errors.Is(err, retainedInventoryUnsafe) {
+		t.Fatalf("pending Archive without retained custody was not held: %v", err)
+	}
+}
+
 func TestSnajpagentInventoryReadyAndArchiveDrain(t *testing.T) {
 	// Use a known existing local store closure for the staged descriptor test.
 	// This fixture neither registers a root nor invokes the host executable.

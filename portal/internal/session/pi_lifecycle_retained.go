@@ -21,7 +21,7 @@ func InspectRetainedPiLifecycles(ctx context.Context, root, workspace string,
 ) ([]PiLifecycleCapture, error) {
 	result := []PiLifecycleCapture{}
 	visited := 0
-	read := func(path, slug string, piSchema int, terminal bool, archiveOperation string) error {
+	read := func(path, slug string, piSchema, limit int, terminal bool, archiveOperation string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -29,12 +29,34 @@ func InspectRetainedPiLifecycles(ctx context.Context, root, workspace string,
 		if visited > 65536 {
 			return errors.New("Pi lifecycle inventory exceeds limit")
 		}
-		data, err := readPrivateLifecycleRecord(path)
+		data, err := readPrivateLifecycleRecord(path, limit)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if len(data) > maxLifecycleJournalBytes {
+			if piSchema == 2 {
+				return validateRetainedLargeManagedRemoval(data, workspace, slug, "")
+			}
+			if err := ValidateLargeManagedArchive(data); err != nil {
+				return err
+			}
+			var scope struct{ Workspace, Slug, Phase string }
+			if json.Unmarshal(data, &scope) != nil || scope.Workspace != workspace || scope.Slug != slug ||
+				!ValidLifecyclePhase("archive", scope.Phase) {
+				return errors.New("managed archive in lifecycle preflight has the wrong scope")
+			}
+			if archiveOperation != "" {
+				if validateManagedArchive == nil {
+					return errors.New("invalid managed archive in lifecycle preflight")
+				}
+				return validateManagedArchive(data, workspace, slug, archiveOperation)
+			}
+			// Pending Archive has no Pi claim. The host checks pending
+			// operations independently before allowing a transition.
+			return nil
 		}
 		fields, err := readLifecycleObject(data, maxLifecycleJournalBytes)
 		if err != nil {
@@ -93,15 +115,19 @@ func InspectRetainedPiLifecycles(ctx context.Context, root, workspace string,
 	}
 	for _, entry := range entries {
 		for _, spec := range []struct {
-			suffix string
-			schema int
-		}{{".archive.json", 5}, {".removal.json", 2}, {".revive.json", 6}} {
+			suffix        string
+			schema, limit int
+		}{
+			{".archive.json", 5, MaxManagedCohortLifecycleBytes},
+			{".removal.json", 2, MaxManagedCohortLifecycleBytes},
+			{".revive.json", 6, maxLifecycleJournalBytes},
+		} {
 			if strings.HasSuffix(entry.Name(), spec.suffix) {
 				slug := strings.TrimSuffix(entry.Name(), spec.suffix)
 				if !ValidSlug(slug) {
 					return nil, errors.New("invalid Pi lifecycle slug")
 				}
-				if err := read(filepath.Join(locks, entry.Name()), slug, spec.schema, false, ""); err != nil {
+				if err := read(filepath.Join(locks, entry.Name()), slug, spec.schema, spec.limit, false, ""); err != nil {
 					return nil, err
 				}
 			}
@@ -124,7 +150,7 @@ func InspectRetainedPiLifecycles(ctx context.Context, root, workspace string,
 			if !validLifecycleJournalID(op.Name()) {
 				return nil, errors.New("invalid Pi archive operation")
 			}
-			if err := read(filepath.Join(archive, slug.Name(), op.Name(), "lifecycle.json"), slug.Name(), 5, true, op.Name()); err != nil {
+			if err := read(filepath.Join(archive, slug.Name(), op.Name(), "lifecycle.json"), slug.Name(), 5, MaxManagedCohortLifecycleBytes, true, op.Name()); err != nil {
 				return nil, err
 			}
 		}
@@ -135,10 +161,19 @@ func InspectRetainedPiLifecycles(ctx context.Context, root, workspace string,
 		return nil, err
 	}
 	for _, entry := range removals {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		path := filepath.Join(removed, entry.Name(), "recovery.json")
-		data, err := readPrivateLifecycleRecord(path)
+		data, err := readPrivateLifecycleRecord(path, MaxManagedCohortLifecycleBytes)
 		if err != nil {
 			return nil, err
+		}
+		if len(data) > maxLifecycleJournalBytes {
+			if err := validateRetainedLargeManagedRemoval(data, workspace, "", filepath.Dir(path)); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		var identity struct{ Slug string }
 		if json.Unmarshal(data, &identity) != nil || !ValidSlug(identity.Slug) {
@@ -153,14 +188,30 @@ func InspectRetainedPiLifecycles(ctx context.Context, root, workspace string,
 		}
 		var phase string
 		_ = json.Unmarshal(fields["phase"], &phase)
-		if err := read(path, identity.Slug, 2, phase == "removed", ""); err != nil {
+		if err := read(path, identity.Slug, 2, maxLifecycleJournalBytes, phase == "removed", ""); err != nil {
 			return nil, err
 		}
 	}
 	return result, nil
 }
 
-func readPrivateLifecycleRecord(path string) ([]byte, error) {
+func validateRetainedLargeManagedRemoval(data []byte, workspace, slug, recovery string) error {
+	if err := ValidateLargeManagedRemoval(data); err != nil {
+		return err
+	}
+	var marker removalRecoveryMarker
+	if json.Unmarshal(data, &marker) != nil || marker.Workspace != workspace ||
+		!ValidLifecyclePhase("delete", marker.Phase) ||
+		(marker.Phase == "removed" && marker.State != "removed") ||
+		(marker.Phase != "removed" && marker.State != "prepared") ||
+		(recovery == "" && marker.Slug != slug) ||
+		(recovery != "" && (marker.Recovery != recovery || !matchesRemovalDirectoryName(recovery, marker.Slug))) {
+		return errors.New("managed removal in lifecycle preflight has the wrong scope")
+	}
+	return nil
+}
+
+func readPrivateLifecycleRecord(path string, limit int) ([]byte, error) {
 	// Reuse the existing bounded owner/mode/no-follow backend record reader.
-	return readBackendRecord(filepath.Dir(path), filepath.Base(path))
+	return readBoundedBackendRecord(filepath.Dir(path), filepath.Base(path), limit, nil)
 }

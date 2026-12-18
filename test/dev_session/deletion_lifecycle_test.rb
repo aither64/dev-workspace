@@ -21,6 +21,50 @@ class DevSessionTest < Minitest::Test
     assert_managed_delete_retains_selectors(cohort: true, resumed: true, archive_width: 68_875)
   end
 
+  def test_failed_creation_recovery_skips_large_managed_removal_for_same_slug
+    assert_managed_delete_retains_selectors(cohort: true, resumed: true, archive_width: 68_875) do |runner, workspace, slug, recovery|
+      managed_path = File.join(recovery, 'recovery.json')
+      managed_bytes = File.binread(managed_path)
+      epoch = runner.send(:completed_removal_history, slug)
+      assert_nil(runner.send(:failed_creation_delete_removal, slug, epoch:))
+
+      current = File.join(File.dirname(recovery), "20260607T010203.000000Z-#{slug}-1")
+      Dir.mkdir(current, 0o700)
+      Dir.mkdir(File.join(current, 'work'), 0o700)
+      marker = {
+        'schema' => 1, 'workspace' => workspace, 'slug' => slug, 'recovery' => current,
+        'operation_id' => 'f' * 64, 'state' => 'removed', 'phase' => 'removed',
+        'tracking' => 'work', 'force' => false, 'created_at' => '2026-06-07T01:02:00Z',
+        'removed_at' => '2026-06-07T01:02:03Z'
+      }
+      path = File.join(current, 'recovery.json')
+      bytes = JSON.generate(marker) + "\n"
+      File.write(path, bytes, perm: 0o600)
+      assert_equal(marker, runner.send(:failed_creation_delete_removal, slug, epoch:))
+      assert_equal(managed_bytes, File.binread(managed_path))
+      assert_equal(bytes, File.binread(path))
+      assert_nil(runner.send(:failed_creation_delete_removal, slug, epoch: '0' * 64))
+
+      File.open(path, 'a') { |file| file.write(' ' * DevSession::AUTHORITY_MAX_SIZE) }
+      assert_raises(DevSession::Error) { runner.send(:failed_creation_delete_removal, slug, epoch:) }
+      File.write(path, bytes)
+
+      saved_path = managed_path + '.saved'
+      File.rename(managed_path, saved_path)
+      File.symlink(saved_path, managed_path)
+      error = assert_raises(DevSession::Error) { runner.send(:failed_creation_delete_removal, slug, epoch:) }
+      assert_match(/completed removal receipt is a symlink/, error.message)
+      File.rename(saved_path, managed_path)
+
+      foreign = File.join(File.dirname(recovery), "20260608T010203.000000Z-#{slug}-1")
+      Dir.mkdir(foreign, 0o700)
+      File.write(File.join(foreign, 'recovery.json'), managed_bytes, perm: 0o600)
+      error = assert_raises(DevSession::Error) { runner.send(:failed_creation_delete_removal, slug, epoch:) }
+      assert_match(/completed removal receipt has a different recovery target/, error.message)
+      assert_equal(managed_bytes, File.binread(managed_path))
+    end
+  end
+
   def test_snajpagent_fork_delete_requires_absence_in_original_and_retired_selectors
     assert_managed_delete_retains_selectors(cohort: false, kind: 'fork')
   end
@@ -319,6 +363,7 @@ class DevSessionTest < Minitest::Test
       end
       assert_equal('retained workspace claim', File.read(shared))
       assert_equal(Digest::SHA256.hexdigest(operation), runner.send(:completed_removal_history, slug))
+      yield runner, workspace, slug, recovery if block_given?
       if resumed && archived
         moved = File.join(recovery, 'snajpagent-selectors', 'continuation.json')
         stale = continuation.merge('resume' => continuation.fetch('resume').merge('phase' => 'worker-issued'))

@@ -744,6 +744,17 @@ the selected workspace before unregistering it. Verified absence permits the
 ordinary host checks. Forward recovery with retained sessions requires paired
 read mode, an unchanged maintenance setting, and matching inventory results
 from the selected and candidate packages under the exclusive transition lock.
+
+The running `workspace-host` uses its own `pi-team-preflight` reader. This
+check still reads retained Archive records after Revive. To read managed team
+records larger than 64 KiB before selection, run the verified candidate
+through the supported candidate entry. Passing a target path alone only
+supplies compatibility metadata. A paired portal update leaves the selected
+profile in place. Forward recovery still requires both the selected and
+candidate inventory readers to agree. If either reader refuses a record,
+keep both packages and the journals and resolve the incompatibility before
+switching.
+
 Each retained session needs its completed archive drain, the exact stopped
 journal, and its original app root with the qualified native executable.
 Both packages must use the original app for a retained Team or an archived
