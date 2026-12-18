@@ -111,10 +111,23 @@ func writerChannelOpen(conn *net.UnixConn) bool {
 	var open bool
 	err = raw.Control(func(fd uintptr) {
 		poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLRDHUP}}
-		_, err := unix.Poll(poll, 0)
+		_, err := pollWriterFDs(poll, unix.Poll)
 		open = err == nil && poll[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLRDHUP|unix.POLLNVAL) == 0
 	})
 	return err == nil && open
+}
+
+// An interrupted poll gives no readiness sample. Resample the same FDs
+// without waiting. The caller keeps them borrowed until this returns.
+func pollWriterFDs(fds []unix.PollFd, poll func([]unix.PollFd, int) (int, error)) (int, error) {
+	const maxSamples = 3
+	for range maxSamples - 1 {
+		n, err := poll(fds, 0)
+		if !errors.Is(err, unix.EINTR) {
+			return n, err
+		}
+	}
+	return poll(fds, 0)
 }
 
 func (s *workerServer) launchRequest(ctx context.Context, request WorkerRequest, proof MemberLaunchAdmission) (WorkerReceipt, startedWriterChannels, error) {

@@ -452,7 +452,7 @@ func (p *ircPair) streamsLive() bool {
 			poll[role*2+side] = unix.PollFd{Fd: int32(fd), Events: unix.POLLRDHUP}
 		}
 	}
-	n, err := unix.Poll(poll[:], 0)
+	n, err := pollWriterFDs(poll[:], unix.Poll)
 	return err == nil && n == 0
 }
 

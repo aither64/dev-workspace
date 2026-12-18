@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -292,15 +293,29 @@ func TestIRCRoomWatchFencesClosedPeerControl(t *testing.T) {
 	defer stop()
 	lead, _ := rejoinTestWriter(t, int32(os.Getpid()), "a")
 	member, memberPeer := rejoinTestWriter(t, int32(os.Getpid())+1, "b")
-	s := &workerServer{teamContext: ctx, ircWriters: map[string]*ircWriter{"lead": lead, "implementer0": member}}
+	sibling, _ := rejoinTestWriter(t, int32(os.Getpid())+2, "c")
+	s := &workerServer{teamContext: ctx, ircWriters: map[string]*ircWriter{
+		"lead": lead, "implementer0": member, "implementer1": sibling,
+	}}
 	grant := IRCRoomGrant{Owners: []IRCRoomOwner{
 		{Ref: WorkerRequestRef{Member: "lead"}, Owner: lead.owner},
 		{Ref: WorkerRequestRef{Member: "implementer0"}, Owner: member.owner},
+		{Ref: WorkerRequestRef{Member: "implementer1"}, Owner: sibling.owner},
 	}}
+	sample, healthy := make(chan struct{}), make(chan bool, 1)
 	lost, fenced := make(chan struct{}), make(chan struct{})
 	authority := IRCRoomAuthority{
 		Watch: func(ctx context.Context, _ Observation, _ IRCWireRequest, alive func() bool, arm func(func() error)) error {
+			// Keep the samples on one thread for the syscall interruption control.
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
 			arm(func() error { return nil })
+			select {
+			case <-sample:
+				healthy <- alive()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			select {
 			case <-lost:
 				if alive() {
@@ -316,9 +331,19 @@ func TestIRCRoomWatchFencesClosedPeerControl(t *testing.T) {
 			return ErrIdentity
 		},
 	}
-	room := s.startIRCRoom(ctx, IRCWireRequest{}, grant, authority)
+	generation := strings.Repeat("a", 32)
+	room := s.startIRCRoom(ctx, IRCWireRequest{Generation: generation}, grant, authority)
 	if room == nil || !room.live() {
 		t.Fatal("watch did not arm")
+	}
+	close(sample)
+	select {
+	case open := <-healthy:
+		if !open || !room.live() || room.generation != generation {
+			t.Fatal("armed watch lost an open required control")
+		}
+	case <-ctx.Done():
+		t.Fatal("watch did not sample the open controls", ctx.Err())
 	}
 	if err := memberPeer.Close(); err != nil {
 		t.Fatal(err)
@@ -326,11 +351,67 @@ func TestIRCRoomWatchFencesClosedPeerControl(t *testing.T) {
 	close(lost)
 	select {
 	case <-fenced:
-		if room.live() || !writerChannelOpen(lead.channel) {
+		if room.live() || !writerChannelOpen(lead.channel) || !writerChannelOpen(sibling.channel) {
 			t.Fatal("watch failed to fence the room without closing the healthy control")
 		}
 	case <-ctx.Done():
 		t.Fatal("watch did not fence the room", ctx.Err())
+	}
+}
+
+func TestIRCWriterZeroTimePollAfterInterruption(t *testing.T) {
+	for _, mode := range []string{"open", "two interruptions", "hangup", "interrupted", "other error"} {
+		t.Run(mode, func(t *testing.T) {
+			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(fds[0])
+			if mode == "hangup" {
+				if err := unix.Close(fds[1]); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				defer unix.Close(fds[1])
+			}
+			sample := []unix.PollFd{{Fd: int32(fds[0]), Events: unix.POLLRDHUP}}
+			calls := 0
+			n, err := pollWriterFDs(sample, func(borrowed []unix.PollFd, timeout int) (int, error) {
+				calls++
+				if len(borrowed) != 1 || &borrowed[0] != &sample[0] || borrowed[0].Fd != int32(fds[0]) || timeout != 0 {
+					t.Fatal("resample changed the borrowed descriptor or waited")
+				}
+				if mode == "other error" {
+					return -1, unix.EBADF
+				}
+				if calls == 1 || mode == "two interruptions" && calls == 2 || mode == "interrupted" {
+					return -1, unix.EINTR
+				}
+				return unix.Poll(borrowed, timeout)
+			})
+			switch mode {
+			case "open", "two interruptions":
+				wantCalls := 2
+				if mode == "two interruptions" {
+					wantCalls = 3
+				}
+				if calls != wantCalls || err != nil || n != 0 || sample[0].Revents != 0 {
+					t.Fatalf("open control did not survive EINTR: samples=%d events=%d err=%v", calls, sample[0].Revents, err)
+				}
+			case "hangup":
+				if calls != 2 || err != nil || n != 1 || sample[0].Revents&(unix.POLLHUP|unix.POLLRDHUP) == 0 {
+					t.Fatalf("resample hid the real hangup: samples=%d events=%d err=%v", calls, sample[0].Revents, err)
+				}
+			case "interrupted":
+				if calls != 3 || !errors.Is(err, unix.EINTR) {
+					t.Fatalf("interruption exhaustion did not hold: samples=%d err=%v", calls, err)
+				}
+			case "other error":
+				if calls != 1 || !errors.Is(err, unix.EBADF) {
+					t.Fatalf("unrelated poll failure was resampled: samples=%d err=%v", calls, err)
+				}
+			}
+		})
 	}
 }
 
