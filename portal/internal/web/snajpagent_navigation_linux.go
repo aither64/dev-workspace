@@ -23,6 +23,11 @@ func (s *Server) dispatchSnajpagentNavigation(w http.ResponseWriter, r *http.Req
 		if r.URL.RawQuery != "section=repositories" {
 			return false
 		}
+	case "provider-limits":
+		if r.URL.RawQuery != "" || r.URL.ForceQuery {
+			http.NotFound(w, r)
+			return true
+		}
 	case "file", "file/download", "files", "directory", "artifact-preview",
 		"repository-history", "repository-histories", "repository-summary", "repository-counts",
 		"repository-comparison", "repository-file", "repository-files", "repository-state", "repository-states":
@@ -32,9 +37,13 @@ func (s *Server) dispatchSnajpagentNavigation(w http.ResponseWriter, r *http.Req
 	return s.withSnajpagentNavigation(w, r, parts[0], bookmark, false,
 		r.URL.EscapedPath() == "/api/sessions/"+strings.Join(parts, "/") &&
 			(r.Method == http.MethodGet || post && route == "repository-comparison"),
-		func(writer http.ResponseWriter, request *http.Request, summary *session.Summary, scope string) {
+		func(writer http.ResponseWriter, request *http.Request, summary *session.Summary, scope string, lead *snajpagentHistoryLead) {
 			if route == "details" {
 				s.snajpagentRepositories(writer, request, summary, scope)
+				return
+			}
+			if route == "provider-limits" {
+				s.snajpagentProviderLimits(writer, request, lead)
 				return
 			}
 			s.sessionAPIForSummary(writer, request, parts, summary)
@@ -43,7 +52,7 @@ func (s *Server) dispatchSnajpagentNavigation(w http.ResponseWriter, r *http.Req
 
 func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Request, slug string,
 	bookmark, issueScope, validRoute bool,
-	handler func(http.ResponseWriter, *http.Request, *session.Summary, string),
+	handler func(http.ResponseWriter, *http.Request, *session.Summary, string, *snajpagentHistoryLead),
 ) bool {
 	scopeValues := req.Header.Values(snajpagentConversationScopeHeader)
 	found, err := session.FindSnajpagentTracking(s.config.Workspace, slug)
@@ -92,6 +101,7 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 			return true
 		}
 	}
+	var lead *snajpagentHistoryLead
 	var audience snajpagentHistoryAudience
 	var tracking *session.Summary
 	var recheck func(context.Context) error
@@ -103,7 +113,6 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 			audience, tracking, recheck = archived.audience, &archived.tracking, archived.recheck
 		}
 	} else if err == nil {
-		var lead *snajpagentHistoryLead
 		lead, err = s.openProtectedHistoryLead(ctx, scope)
 		if err == nil {
 			defer lead.release()
@@ -167,7 +176,7 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 	if scoped {
 		pageScope = grant.scope
 	}
-	handler(transport, req.WithContext(ctx), tracking, pageScope)
+	handler(transport, req.WithContext(ctx), tracking, pageScope, lead)
 	transport.finish()
 	return true
 }
@@ -179,6 +188,14 @@ func readySnajpagentNavigationTracking(lead *snajpagentHistoryLead) (*session.Su
 		return nil, sessionlaunch.ErrHeld
 	}
 	return tracking, nil
+}
+
+func (s *Server) snajpagentRepositoryCount(ctx context.Context, summary *session.Summary) countSnapshot {
+	if summary.Archived {
+		return countSnapshot{Known: true, Value: len(summary.Repositories)}
+	}
+	repositories, err := s.activeRepositories(ctx, summary)
+	return countSnapshot{Known: err == nil, Value: len(repositories)}
 }
 
 func (s *Server) snajpagentRepositories(w http.ResponseWriter, r *http.Request, summary *session.Summary, scope string) {
@@ -197,7 +214,7 @@ func (s *Server) snajpagentRepositories(w http.ResponseWriter, r *http.Request, 
 		s.writeReviewError(w, summary, err)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"repositoriesHTML": fragment.String(), "conversationScope": scope})
+	s.writeJSON(w, http.StatusOK, map[string]any{"repositoriesHTML": fragment.String(), "conversationScope": scope, "repositoryCount": len(statuses)})
 }
 
 func validSnajpagentNavigationQuery(raw string) bool {

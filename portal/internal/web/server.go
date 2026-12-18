@@ -359,6 +359,7 @@ type pageData struct {
 	Services                     *serviceProjection
 	ServiceCount                 countSnapshot
 	TeamCount                    countSnapshot
+	RepositoryCount              countSnapshot
 	Artifacts                    []session.Artifact
 	PendingLifecycle             string
 	LifecycleOnly                bool
@@ -2596,7 +2597,7 @@ func (s *Server) serveArtifactFile(w http.ResponseWriter, r *http.Request, remai
 	}
 	if s.withSnajpagentNavigation(w, r, parts[0], true, false,
 		r.URL.RawQuery == "" && !r.URL.ForceQuery,
-		func(writer http.ResponseWriter, request *http.Request, summary *session.Summary, _ string) {
+		func(writer http.ResponseWriter, request *http.Request, summary *session.Summary, _ string, _ *snajpagentHistoryLead) {
 			s.serveTrackingArtifact(writer, request, summary, parts[1], imageOnly)
 		}) {
 		return

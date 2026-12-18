@@ -244,19 +244,20 @@ func (s *Server) installedSnajpagentSelection(request snajpagentNewRequest) (pro
 		request.AutomaticGoal && !s.snajpagentGoalLaunchQualified()) {
 		return providerconfig.Config{}, sessionlaunch.ErrHeld
 	}
-	read := installed.readProviderCatalog
-	if read == nil {
-		read = func() (codexproviders.Catalog, error) {
-			return codexproviders.ReadCatalog(codexproviders.DefaultCatalog)
-		}
-	}
-	catalog, err := read()
+	catalog, err := installed.snajpagentProviderCatalog()
 	if err != nil {
 		return providerconfig.Config{}, fmt.Errorf("%w: installed provider catalog unavailable", sessionlaunch.ErrHeld)
 	}
 	config, err := projectSnajpagentProvider(catalog, installed.GatewayProvider, request)
 	config.GatewayExactTokenCountOff = countOff
 	return config, err
+}
+
+func (services *SnajpagentNewServices) snajpagentProviderCatalog() (codexproviders.Catalog, error) {
+	if services.readProviderCatalog != nil {
+		return services.readProviderCatalog()
+	}
+	return codexproviders.ReadCatalog(codexproviders.DefaultCatalog)
 }
 
 // The gateway uses an installed file reference. Keep credential contents

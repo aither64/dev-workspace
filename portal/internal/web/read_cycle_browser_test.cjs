@@ -12,6 +12,10 @@ const appSection = (start, end) => {
   assert(last > first, `Missing browser source end: ${end}`);
   return source.slice(first, last);
 };
+const updateRailCount = vm.runInNewContext(
+  appSection("  const updateRailCount =", "  const mountProtectedNavigation =") + "\nupdateRailCount",
+  {resourceCountPresentation},
+);
 const conversationWorkSource = () => appSection("  const mountConversationWork =", "  const mountProtectedLeadActivity =");
 const tick = () => new Promise(setImmediate);
 const deferred = () => {let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};};
@@ -93,7 +97,7 @@ function lane(name, typed = false) {
   const request=(_url, options) => {const read=deferred(); reads.push({...read,signal:options.signal}); return read.promise;};
   const element={hidden:true,textContent:"",querySelector:()=>({textContent:""}),querySelectorAll:()=>[],classList:{contains:()=>true},addEventListener(){}};
   const notice={begin(){},success(){applied.push("success");},failure(error){failures.push(error);applied.push(error.message);},cancel(){}};
-  const context={createReadScope,resourceCountPresentation,Date:class extends Date {static now(){return time;}},document:{hidden:false,getElementById:()=>element,querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){}},
+  const context={createReadScope,resourceCountPresentation,updateRailCount,Date:class extends Date {static now(){return time;}},document:{hidden:false,getElementById:()=>element,querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){}},
     setTimeout:(fn,delay)=>{timers.set(++timerID,{fn,delay});return timerID;},clearTimeout:id=>timers.delete(id),
     refreshPolicy:{detailsDeadlineMs:10000,pendingDeadlineMs:10000,queueDeadlineMs:10000,detailsMs:5000,retryInitialMs:2000,retryMaxMs:30000,activityIdleMs:5000,activityActiveMs:1000},
     pendingStatus:element,pageReads:createReadScope(),client:{details:options=>request("details",options),pending:options=>request("pending",options),reconcileQueue:async()=>{},queue:options=>request("queue",options),activity:options=>request("activity",options)},request,

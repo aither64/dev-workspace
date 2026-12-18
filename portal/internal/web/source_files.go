@@ -146,7 +146,7 @@ func (s *Server) sourcePage(w http.ResponseWriter, r *http.Request) {
 	data := pageData{}
 	_, ok := sourceTarget(r.URL.RawQuery)
 	if s.withSnajpagentNavigation(w, r, slug, true, true, ok && r.URL.EscapedPath() == "/files/"+slug,
-		func(writer http.ResponseWriter, _ *http.Request, summary *session.Summary, scope string) {
+		func(writer http.ResponseWriter, _ *http.Request, summary *session.Summary, scope string, _ *snajpagentHistoryLead) {
 			s.render(writer, "source-file", pageData{Session: summary, ConversationScope: scope})
 		}) {
 		return

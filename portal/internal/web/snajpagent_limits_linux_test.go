@@ -1,0 +1,164 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+)
+
+func TestSnajpagentSidebarLimitsUseAcceptedGateway(t *testing.T) {
+	s := newTestServer(t)
+	key := filepath.Join(t.TempDir(), "api-key")
+	if err := os.WriteFile(key, []byte("fixture-gateway-key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	var rotate atomic.Bool
+	var admitted atomic.Bool
+	admitted.Store(true)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/usage" || r.Header.Get("Authorization") != "Bearer fixture-gateway-key" {
+			t.Error("limits used an unexpected method, route or credential")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if rotate.Load() {
+			if err := os.WriteFile(key, []byte("rotated-gateway-key"), 0600); err != nil {
+				t.Error(err)
+			}
+		}
+		_, _ = fmt.Fprint(w, `{"account_pool_usage":{"primary":75,"secondary":0}}`)
+	}))
+	defer upstream.Close()
+	provider := codexproviders.Provider{ID: "fixture-gateway", Kind: "codex-lb", Label: "Fixture Gateway", BaseURL: upstream.URL + "/v1", TokenFile: key}
+	catalog := codexproviders.Catalog{Digest: "fixture-1", InitialProvider: "openai", Providers: []codexproviders.Provider{
+		{ID: "openai", Kind: "subscription", Label: "Unrelated account"}, provider,
+	}}
+	s.config.SnajpagentNew = &SnajpagentNewServices{
+		GatewayProvider: provider.ID, GatewayTurns: GatewayTurnsRead, ManagedSessionV1: true,
+		CheckOperator: func(ctx context.Context) error {
+			if !admitted.Load() {
+				return errors.New("operator withdrawn")
+			}
+			return ctx.Err()
+		},
+		readProviderCatalog: func() (codexproviders.Catalog, error) { return catalog, nil },
+	}
+	request := snajpagentNewRequest{HostProvider: provider.ID, Profile: providerconfig.Gateway, Model: "fixture-model", Effort: "high"}
+	config, err := s.installedSnajpagentSelection(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead := &snajpagentHistoryLead{receipt: snajpagentCreationReceipt{Request: request, AcceptedAt: time.Now().UTC().Format(time.RFC3339Nano)}}
+	ini, err := prepareSnajpagentLeadConfig(config, lead.receipt.Snajpagent, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead.receipt.Snajpagent.ConfigDigest = planDigest(string(ini))
+	lead.custody.Spec.Worker.ConfigDigest = lead.receipt.Snajpagent.ConfigDigest
+	read := func(want int) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.snajpagentProviderLimits(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/provider-limits", nil), lead)
+		if w.Code != want || strings.Contains(w.Body.String(), key) || strings.Contains(w.Body.String(), "gateway-key") || strings.Contains(w.Body.String(), "Unrelated account") {
+			t.Fatalf("limits status %d, want %d", w.Code, want)
+		}
+		return w
+	}
+	var result codexLimitsSnapshot
+	if err := json.Unmarshal(read(http.StatusOK).Body.Bytes(), &result); err != nil || result.Provider != provider.Public() ||
+		len(result.Windows) != 2 || result.Windows[0].UsedPercent != 25 || result.Windows[1].UsedPercent != 100 || result.CanReset {
+		t.Fatalf("limits snapshot = %+v, %v", result, err)
+	}
+	read(http.StatusOK)
+	admitted.Store(false)
+	read(http.StatusServiceUnavailable)
+	admitted.Store(true)
+	lead.receipt.Request.Profile = providerconfig.Subscription
+	read(http.StatusServiceUnavailable)
+	lead.receipt.Request.Profile = providerconfig.Gateway
+	lead.custody.Spec.Worker.AllowPrimarySelection = true
+	read(http.StatusServiceUnavailable)
+	lead.custody.Spec.Worker.AllowPrimarySelection = false
+	catalog.Providers[1].BaseURL += "/changed"
+	read(http.StatusServiceUnavailable)
+	catalog.Providers[1] = provider
+	if calls.Load() != 1 {
+		t.Fatalf("unexpected upstream calls on cache or refusal: %d", calls.Load())
+	}
+	catalog.Digest = "fixture-2"
+	rotate.Store(true)
+	read(http.StatusServiceUnavailable)
+	read(http.StatusServiceUnavailable)
+	if calls.Load() != 2 {
+		t.Fatalf("unexpected upstream calls after credential rotation: %d", calls.Load())
+	}
+}
+
+func TestProtectedSidebarBrowser(t *testing.T) {
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		t.Skip("set PORTAL_BROWSER_TEST=1 to run the protected sidebar fixture")
+	}
+	s := newTestServer(t)
+	scope, teamScope := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	portal := s.Handler()
+	browser := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sidebar-fixture/":
+			s.render(w, "session", pageData{
+				Session: &session.Summary{Manifest: session.Manifest{Slug: "sidebar-fixture", Sensitive: true}},
+				BaseURL: "https://workspace.example", SessionBackend: "snajpagent", ProtectedLead: true,
+				ProtectedPaging: true, ProtectedNavigation: true, ProtectedTeam: true, TeamOperatorScope: teamScope,
+				ConversationScope: scope, TeamCount: countSnapshot{Known: true, Value: 2},
+				TeamView: &teamManagementView{Rows: []teamMemberView{{Address: "lead"}}},
+			})
+		case "/api/sessions/sidebar-fixture/provider-limits", "/api/sessions/sidebar-fixture/details":
+			if r.Method != http.MethodGet || r.Header.Get(snajpagentConversationScopeHeader) != scope {
+				http.NotFound(w, r)
+				return
+			}
+			if r.URL.Path == "/api/sessions/sidebar-fixture/provider-limits" {
+				if r.Header.Get("X-Fixture-Limits") == "unavailable" {
+					s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Limits unavailable."})
+					return
+				}
+				s.writeJSON(w, http.StatusOK, map[string]any{"provider": map[string]any{"label": "Fixture Gateway"},
+					"windows": []map[string]int{{"windowDurationMins": 10080, "usedPercent": 24}}})
+				return
+			}
+			if r.URL.RawQuery != "section=repositories" {
+				http.NotFound(w, r)
+				return
+			}
+			s.writeJSON(w, http.StatusOK, map[string]any{"conversationScope": scope, "repositoriesHTML": "", "repositoryCount": 3})
+		case "/api/sessions/sidebar-fixture/team":
+			if r.Method != http.MethodGet || r.Header.Get(SnajpagentTeamScopeHeader) != teamScope {
+				http.NotFound(w, r)
+				return
+			}
+			s.writeJSON(w, http.StatusOK, map[string]any{"roster": map[string]any{"members": []map[string]string{{"address": "implementer0"}, {"address": "reviewer0"}}}})
+		default:
+			portal.ServeHTTP(w, r)
+		}
+	}))
+	defer browser.Close()
+	cmd := exec.CommandContext(t.Context(), "node", "snajpagent_sidebar_browser_test.cjs", browser.URL)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("protected sidebar browser: %v\n%s", err, output)
+	}
+}

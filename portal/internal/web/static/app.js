@@ -1716,6 +1716,162 @@
     return {message: presentation.blockers.join(" "), attemptedAt: state.last_attempt_at || state.checked_at};
   };
 
+  const formatLimitDate = (date) => date.toLocaleString(undefined, {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+  });
+  const renderLimitWindows = (target, windows) => {
+    const summaries = [];
+    for (const window of windows) {
+      if (typeof window.usedPercent !== "number" || !Number.isFinite(window.usedPercent)) continue;
+      const remaining = Math.max(0, Math.min(100, 100 - window.usedPercent));
+      const label = window.windowDurationMins === 10080 ? "Weekly" : window.windowDurationMins === 300 ? "5h" : `${window.windowDurationMins}m`;
+      summaries.push(`${label}: ${remaining}% left`);
+      const item = target.ownerDocument.createElement("div");
+      item.className = "limits-window";
+      item.dataset.limitDuration = String(window.windowDurationMins);
+      const heading = target.ownerDocument.createElement("div");
+      heading.className = "limits-window-heading";
+      const name = target.ownerDocument.createElement("strong");
+      name.textContent = label;
+      const amount = target.ownerDocument.createElement("span");
+      amount.textContent = `${remaining}% left`;
+      heading.append(name, amount);
+      const meter = target.ownerDocument.createElement("meter");
+      meter.min = 0;
+      meter.max = 100;
+      meter.value = remaining;
+      meter.setAttribute("aria-label", `${label} remaining`);
+      item.append(heading, meter);
+      if (window.resetsAt != null) {
+        const reset = new Date(window.resetsAt * 1000);
+        const resetLine = target.ownerDocument.createElement("p");
+        resetLine.className = "limits-reset";
+        const time = target.ownerDocument.createElement("time");
+        time.dateTime = reset.toISOString();
+        time.textContent = formatLimitDate(reset);
+        time.title = reset.toLocaleString();
+        resetLine.append("Resets ", time);
+        item.append(resetLine);
+      }
+      target.append(item);
+    }
+    return summaries;
+  };
+  const createLimitsPresentation = ({document, limitsPanel, toggle, creditFormatter, formatCreditBalance,
+    providerResetSummary, retry, catalog: currentCatalog, nativeOverview = false}) => {
+    const content = limitsPanel.querySelector("[data-limits-content]");
+    const compactLabel = toggle.querySelector("[data-limits-compact-label]");
+    const compactValue = toggle.querySelector("[data-limits-compact-value]");
+    return (snapshot, failed) => {
+      const catalog = currentCatalog?.();
+      const activeLabel = catalog?.providers.find(provider => provider.id === catalog.active)?.label;
+      const providerLabel = limitsPanel.querySelector("[data-limits-provider]");
+      providerLabel.textContent = snapshot?.provider?.label || activeLabel || "";
+      providerLabel.hidden = Boolean(catalog || nativeOverview);
+      content.replaceChildren();
+      content.hidden = Boolean(catalog || nativeOverview);
+      const windows = snapshot?.windows || [];
+      const summaries = renderLimitWindows(content, windows);
+      if (snapshot?.providerInfo?.accountRef) {
+        const account = document.createElement("p"); account.className = "muted";
+        account.textContent = `Account: ${snapshot.providerInfo.accountLabel || snapshot.providerInfo.accountRef}`;
+        content.append(account);
+      }
+      if (!windows.length) {
+        const status = document.createElement("p");
+        status.className = "limits-status";
+        status.textContent = snapshot?.providerInfo?.usage.state !== undefined && snapshot.providerInfo.usage.state !== "available" ? "Usage is unavailable for this account." : snapshot ? "No limits reported." : failed ? "Limits unavailable." : "";
+        if (status.textContent) content.append(status);
+      }
+      if (failed && snapshot) {
+        const stale = document.createElement("p");
+        stale.className = "limits-status stale";
+        stale.textContent = `Update failed. Last updated ${formatLimitDate(new Date(snapshot.updatedAt))}.`;
+        content.append(stale);
+      }
+      const credits = snapshot?.credits;
+      const resets = snapshot?.rateLimitResetCredits;
+      const extra = [];
+      for (const quota of snapshot?.metrics?.keyQuotas || []) {
+        extra.push(`${(quota.remaining_value == null ? "Not reported" : creditFormatter.format(quota.remaining_value))} ${quota.limit_type} remaining · ${quota.limit_window}${quota.model_filter ? ` · ${quota.model_filter}` : ""}`);
+      }
+      if (credits?.unlimited) extra.push("Unlimited credits");
+      else if (credits) {
+        const balance = formatCreditBalance(credits.balance);
+        if (balance != null) extra.push(`${balance} credits`);
+        else if (credits.hasCredits) extra.push("Credits available");
+      }
+      const resetSummary = providerResetSummary?.(resets).text;
+      if (resetSummary) extra.push(resetSummary);
+      if (extra.length) {
+        const summary = document.createElement("div"); summary.className = "limits-account-summary";
+        for (const text of extra) {
+          const line = document.createElement("span"); line.textContent = text; summary.append(line);
+        }
+        content.append(summary);
+      }
+      if (failed) {
+        const button = document.createElement("button"); button.type = "button"; button.className = "quiet"; button.textContent = "Retry";
+        button.addEventListener("click", retry); content.append(button);
+      }
+      const compactWindow = windows.find((window) => window.windowDurationMins === 10080) || windows[0];
+      compactLabel.textContent = compactWindow ? (compactWindow.windowDurationMins === 10080 ? "Weekly" : "5h") : "Limits";
+      compactValue.textContent = compactWindow ? `${Math.max(0, Math.min(100, 100 - compactWindow.usedPercent))}%` : "?";
+      toggle.dataset.stale = String(failed);
+      const summary = summaries.length ? summaries.join(". ") : content.textContent;
+      toggle.title = `Provider and limits${snapshot?.provider?.label || activeLabel ? ` · ${snapshot?.provider?.label || activeLabel}` : ""}. ${summary}${failed && snapshot ? ". Update failed." : ""}`;
+      toggle.setAttribute("aria-label", toggle.title);
+    };
+  };
+
+  const mountProtectedLimits = ({page, browser, assets, request, slug, scope, current, bound, retire}) => {
+    const limitsPanel = page.getElementById("codex-limits-panel");
+    if (!limitsPanel) return null;
+    const toggle = page.querySelector(".codex-limits-toggle");
+    limitsPanel.querySelector("[data-limits-details]").hidden = true;
+    const updateLayout = () => {
+      if (page.body.classList.contains("compact-sidebar")) limitsPanel.setAttribute("popover", "auto");
+      else {
+        if (limitsPanel.matches(":popover-open")) limitsPanel.hidePopover();
+        limitsPanel.removeAttribute("popover");
+      }
+    };
+    const render = createLimitsPresentation({document: page, limitsPanel, toggle,
+      creditFormatter: new Intl.NumberFormat(undefined, {maximumFractionDigits: 0}),
+      retry: () => { void limits.refresh(true); }});
+    const limits = createCodexLimitsReader(async (path, options) => {
+      try {
+        return await request(path, {...options, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+          headers: {"X-Workspace-Conversation-Scope": scope}});
+      } catch (error) {
+        if (error.status === 404 && error.code === "conversation_scope_retired") retire();
+        throw error;
+      }
+    }, (snapshot, failed) => {
+      if (current()) render(failed ? null : snapshot, failed);
+    }, {url: apiPath(slug, "provider-limits"), isVisible: current, freshnessMs: assets.refreshPolicy.limitsMs,
+      deadlineMs: assets.refreshPolicy.limitsDeadlineMs});
+    const clear = () => { limits.pause(); limits.invalidate({clearSnapshot: true}); render(null, false); };
+    const refresh = () => {
+      if (!bound()) clear();
+      else if (current()) void limits.refresh();
+      else limits.pause();
+    };
+    limitsPanel.addEventListener("toggle", event => {
+      toggle.setAttribute("aria-expanded", String(event.newState === "open"));
+      if (event.newState === "open") refresh();
+    });
+    browser.matchMedia("(max-width: 760px)").addEventListener("change", updateLayout);
+    browser.addEventListener("focus", refresh);
+    browser.addEventListener("pagehide", refresh);
+    browser.addEventListener("pageshow", refresh);
+    page.addEventListener("visibilitychange", refresh);
+    page.addEventListener("session-transcript-filter-change", refresh);
+    updateLayout();
+    refresh();
+    return clear;
+  };
+
   const createCodexLimitsReader = (request, render, options = {}) => {
     let snapshot = null, pending = null, generation = 0, rerun = false;
     let lastSuccessAt = -Infinity, retryTimer = null;
@@ -2255,6 +2411,18 @@
     };
   };
 
+  const updateRailCount = (page, section, label, count, previous) => {
+    const snapshot = resourceCountPresentation(count, previous);
+    const tab = page.querySelector(`[data-session-tab="${section}"]`);
+    if (tab) {
+      const title = `${label} (${snapshot.text})`;
+      tab.querySelector(".rail-label").textContent = title;
+      tab.title = snapshot.stale ? `${title}, last known count (${snapshot.observedAt || "time unavailable"})` : title;
+      tab.setAttribute("aria-label", tab.title);
+    }
+    return snapshot;
+  };
+
   const mountProtectedNavigation = ({page, browser, assets, request, slug, scope, current, retire}) => {
     const element = page.getElementById("repositories");
     const scopedRequest = async (path, options = {}) => {
@@ -2291,6 +2459,7 @@
         const module = await import("/static/repository-review.js?v=13");
         if (!active() || !read.isCurrent()) return;
         element.innerHTML = payload.repositoriesHTML;
+        updateRailCount(page, "repositories", "Repositories", {known: true, value: payload.repositoryCount});
         review = module.mount({slug, element, requestReview: scopedRequest, createCopyButton: assets.createCopyButton,
           nonce: page.querySelector('meta[name="style-nonce"]')?.content || ""});
       } catch (error) {
@@ -2315,7 +2484,11 @@
     new browser.MutationObserver(() => { if (!current()) update(); }).observe(page.body, {
       attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope"],
     });
-    return () => { clear(); files.clear(); };
+    return () => {
+      clear(); files.clear();
+      updateRailCount(page, "repositories", "Repositories", null);
+      page.getElementById("handoff")?.replaceChildren();
+    };
   };
 
   const mountProtectedResources = ({body, page, browser, assets, request, currentScope, isRetired, onRetired}) => {
@@ -3100,13 +3273,43 @@
       const control = event.target.closest("[data-team-member-history]");
       if (control && active()) openMember(control.dataset.teamMemberHistory, control.dataset.teamMemberScope);
     });
-    const resume = () => { if (active()) irc.open(); else irc.reset(); };
+    const counts = createReadScope();
+    let readingCount = false;
+    const refreshCount = async () => {
+      if (!panel.dataset.protectedTeam || readingCount) return;
+      counts.resume();
+      const read = counts.begin(assets.refreshPolicy.detailsDeadlineMs);
+      readingCount = true;
+      try {
+        const result = await request(apiPath(slug, "team"), {signal: read.signal, mode: "same-origin", credentials: "same-origin",
+          redirect: "error", cache: "no-store", headers: {"X-Workspace-Team-Scope": panel.dataset.protectedTeam}});
+        if (active() && read.isCurrent() && !read.signal.aborted && Array.isArray(result?.roster?.members)) {
+          updateRailCount(page, "team", "Team", {known: true, value: 1 + result.roster.members.length});
+        }
+      } catch (error) {
+        if (active() && read.isCurrent() && (error.status === 401 || error.status === 403 || error.status === 404)) {
+          updateRailCount(page, "team", "Team", null);
+        }
+      } finally {
+        if (read.isCurrent()) readingCount = false;
+        read.finish();
+      }
+    };
+    const pause = () => { irc.reset(); counts.pause(); readingCount = false; };
+    const resume = () => {
+      if (!active()) { pause(); return; }
+      irc.open();
+      void refreshCount();
+    };
     page.addEventListener("session-section-change", resume);
     page.addEventListener("visibilitychange", resume);
-    browser.addEventListener("pagehide", () => irc.reset());
+    browser.addEventListener("pagehide", pause);
     browser.addEventListener("pageshow", resume);
     irc.open();
-    return () => irc.reset();
+    return () => {
+      pause();
+      updateRailCount(page, "team", "Team", null);
+    };
   };
 
   const updateTranscriptTimestamp = (time, timestamp) => {
@@ -3546,7 +3749,7 @@
     const repair = page.getElementById("repair-history");
     let threadID = "", newestStatus = "", sync = null;
     let historyRead = null, displayedFrontier = "", retryKind = "";
-    let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, stop = null;
+    let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, clearLimits = null, stop = null;
     let activeOffers = {}, queueView = null, activitySnapshot = null;
     const changedHistory = new Error("Conversation history changed");
     const publicRows = new WeakMap();
@@ -3638,6 +3841,7 @@
       clearTeam?.();
       clearNavigation?.();
       clearMonitors?.();
+      clearLimits?.();
       sync?.destroy();
       showConnectionLoss("Conversation backend is unavailable", () => {
         if (navigating || !currentScope()) return;
@@ -4400,6 +4604,8 @@
     browser.addEventListener("pagehide", () => { inPage = false; observeVisibility(); });
     browser.addEventListener("pageshow", () => { inPage = true; observeVisibility(); });
     page.addEventListener("visibilitychange", observeVisibility);
+    clearLimits = mountProtectedLimits({page, browser, assets, request, slug, scope,
+      current: currentLeadScope, bound: () => !member && !retired && boundScope(), retire});
     return {sendFrontier: () => {
       if (!leadConversation()) displayedFrontier = "";
       return displayedFrontier;
@@ -5119,6 +5325,33 @@
   const body = document.body;
   const positionSidebarMenu = mountSessionActions(document, window);
   const narrowSidebar = globalThis.matchMedia("(max-width: 760px)");
+  document.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-copy]");
+    if (!button) return;
+    const row = button.closest(".copy-row") || button.parentElement;
+    const value = button.dataset.copyValue ?? row.querySelector("input, textarea")?.value;
+    if (value == null) return;
+    const icon = button.classList.contains("icon-button");
+    const feedback = row.querySelector(".copy-feedback");
+    const label = button.dataset.copyLabel ||= button.getAttribute("aria-label") || button.title || "Copy";
+    const subject = label.replace(/^Copy\s+/i, "");
+    const old = button.textContent;
+    try {
+      await navigator.clipboard.writeText(value);
+      if (icon) {
+        button.title = "Copied";
+        if (feedback) feedback.textContent = `${subject.charAt(0).toUpperCase() + subject.slice(1)} copied`;
+      } else button.textContent = "Copied";
+      setTimeout(() => {
+        if (icon) { button.title = label; if (feedback) feedback.textContent = ""; }
+        else button.textContent = old;
+      }, 1000);
+    } catch (_) {
+      if (icon) { button.title = "Copy failed"; if (feedback) feedback.textContent = `Could not copy ${subject}`; }
+      else button.textContent = "Copy failed";
+    }
+  });
+
   const imageDialog = document.getElementById("chat-image-dialog");
   const resetImageViewer = () => {
     if (!imageDialog) return;
@@ -5492,109 +5725,8 @@
       line(`Updated ${new Date(snapshot.updatedAt).toLocaleString()}`);
     };
     const content = limitsPanel.querySelector("[data-limits-content]");
-    const compactLabel = toggle.querySelector("[data-limits-compact-label]");
-    const compactValue = toggle.querySelector("[data-limits-compact-value]");
-    const formatLimitDate = (date) => date.toLocaleString(undefined, {
-      month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
-    });
-    const renderLimitWindows = (target, windows) => {
-      const summaries = [];
-      for (const window of windows) {
-        if (typeof window.usedPercent !== "number" || !Number.isFinite(window.usedPercent)) continue;
-        const remaining = Math.max(0, Math.min(100, 100 - window.usedPercent));
-        const label = window.windowDurationMins === 10080 ? "Weekly" : window.windowDurationMins === 300 ? "5h" : `${window.windowDurationMins}m`;
-        summaries.push(`${label}: ${remaining}% left`);
-        const item = document.createElement("div");
-        item.className = "limits-window";
-        item.dataset.limitDuration = String(window.windowDurationMins);
-        const heading = document.createElement("div");
-        heading.className = "limits-window-heading";
-        const name = document.createElement("strong");
-        name.textContent = label;
-        const amount = document.createElement("span");
-        amount.textContent = `${remaining}% left`;
-        heading.append(name, amount);
-        const meter = document.createElement("meter");
-        meter.min = 0;
-        meter.max = 100;
-        meter.value = remaining;
-        meter.setAttribute("aria-label", `${label} remaining`);
-        item.append(heading, meter);
-        if (window.resetsAt != null) {
-          const reset = new Date(window.resetsAt * 1000);
-          const resetLine = document.createElement("p");
-          resetLine.className = "limits-reset";
-          const time = document.createElement("time");
-          time.dateTime = reset.toISOString();
-          time.textContent = formatLimitDate(reset);
-          time.title = reset.toLocaleString();
-          resetLine.append("Resets ", time);
-          item.append(resetLine);
-        }
-        target.append(item);
-      }
-      return summaries;
-    };
-    const renderLimits = (snapshot, failed) => {
-      const catalog = providers?.state().catalog;
-      const activeLabel = catalog?.providers.find(provider => provider.id === catalog.active)?.label;
-      const providerLabel = limitsPanel.querySelector("[data-limits-provider]");
-      const nativeOverview = Boolean(slug && limitsPanel.dataset.nativeControls === "true");
-      providerLabel.textContent = snapshot?.provider?.label || activeLabel || "";
-      providerLabel.hidden = Boolean(catalog || nativeOverview);
-      content.replaceChildren();
-      content.hidden = Boolean(catalog || nativeOverview);
-      const windows = snapshot?.windows || [];
-      const summaries = renderLimitWindows(content, windows);
-      if (snapshot?.providerInfo?.accountRef) {
-        const account = document.createElement("p"); account.className = "muted";
-        account.textContent = `Account: ${snapshot.providerInfo.accountLabel || snapshot.providerInfo.accountRef}`;
-        content.append(account);
-      }
-      if (!windows.length) {
-        const status = document.createElement("p");
-        status.className = "limits-status";
-        status.textContent = snapshot?.providerInfo?.usage.state !== undefined && snapshot.providerInfo.usage.state !== "available" ? "Usage is unavailable for this account." : snapshot ? "No limits reported." : failed ? "Limits unavailable." : "";
-        if (status.textContent) content.append(status);
-      }
-      if (failed && snapshot) {
-        const stale = document.createElement("p");
-        stale.className = "limits-status stale";
-        stale.textContent = `Update failed. Last updated ${formatLimitDate(new Date(snapshot.updatedAt))}.`;
-        content.append(stale);
-      }
-      const credits = snapshot?.credits;
-      const resets = snapshot?.rateLimitResetCredits;
-      const extra = [];
-      for (const quota of snapshot?.metrics?.keyQuotas || []) {
-        extra.push(`${(quota.remaining_value == null ? "Not reported" : creditFormatter.format(quota.remaining_value))} ${quota.limit_type} remaining · ${quota.limit_window}${quota.model_filter ? ` · ${quota.model_filter}` : ""}`);
-      }
-      if (credits?.unlimited) extra.push("Unlimited credits");
-      else if (credits) {
-        const balance = formatCreditBalance(credits.balance);
-        if (balance != null) extra.push(`${balance} credits`);
-        else if (credits.hasCredits) extra.push("Credits available");
-      }
-      extra.push(providerResetSummary(resets).text);
-      if (extra.length) {
-        const summary = document.createElement("div"); summary.className = "limits-account-summary";
-        for (const text of extra) {
-          const line = document.createElement("span"); line.textContent = text; summary.append(line);
-        }
-        content.append(summary);
-      }
-      if (failed) {
-        const retry = document.createElement("button"); retry.type = "button"; retry.className = "quiet"; retry.textContent = "Retry";
-        retry.addEventListener("click", () => { void limits?.refresh(true); }); content.append(retry);
-      }
-      const compactWindow = windows.find((window) => window.windowDurationMins === 10080) || windows[0];
-      compactLabel.textContent = compactWindow ? (compactWindow.windowDurationMins === 10080 ? "Weekly" : "5h") : "Limits";
-      compactValue.textContent = compactWindow ? `${Math.max(0, Math.min(100, 100 - compactWindow.usedPercent))}%` : "?";
-      toggle.dataset.stale = String(failed);
-      const summary = summaries.length ? summaries.join(". ") : content.textContent;
-      toggle.title = `Provider and limits${snapshot?.provider?.label || activeLabel ? ` · ${snapshot?.provider?.label || activeLabel}` : ""}. ${summary}${failed && snapshot ? ". Update failed." : ""}`;
-      toggle.setAttribute("aria-label", toggle.title);
-    };
+    const renderLimits = createLimitsPresentation({document, limitsPanel, toggle, creditFormatter, formatCreditBalance, providerResetSummary,
+      retry: () => { void limits?.refresh(true); }, catalog: () => providers?.state().catalog, nativeOverview: Boolean(slug && limitsPanel.dataset.nativeControls === "true")});
     const notice = conversationAssets.createRefreshNotice({render: state => {
       renderLimits(limitsSnapshot, state.warning);
       if (state.loading && !limitsSnapshot) {
@@ -7878,33 +8010,6 @@
   restoreManagedCreationDrafts();
   if (document.querySelector("[data-model-select]")) loadModels();
 
-  document.addEventListener("click", async (event) => {
-    const button = event.target.closest("[data-copy]");
-    if (!button) return;
-    const row = button.closest(".copy-row") || button.parentElement;
-    const value = button.dataset.copyValue ?? row.querySelector("input, textarea")?.value;
-    if (value == null) return;
-    const icon = button.classList.contains("icon-button");
-    const feedback = row.querySelector(".copy-feedback");
-    const label = button.dataset.copyLabel ||= button.getAttribute("aria-label") || button.title || "Copy";
-    const subject = label.replace(/^Copy\s+/i, "");
-    const old = button.textContent;
-    try {
-      await navigator.clipboard.writeText(value);
-      if (icon) {
-        button.title = "Copied";
-        if (feedback) feedback.textContent = `${subject.charAt(0).toUpperCase() + subject.slice(1)} copied`;
-      } else button.textContent = "Copied";
-      setTimeout(() => {
-        if (icon) { button.title = label; if (feedback) feedback.textContent = ""; }
-        else button.textContent = old;
-      }, 1000);
-    } catch (_) {
-      if (icon) { button.title = "Copy failed"; if (feedback) feedback.textContent = `Could not copy ${subject}`; }
-      else button.textContent = "Copy failed";
-    }
-  });
-
   const {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab} = mountSessionRail(document, window);
   const activateSettingsHash = mountSettingsTabs(document, window);
   const resourceTabs = [...document.querySelectorAll("[data-resource-tab]")];
@@ -8539,13 +8644,7 @@
   let lastTeamCount = resourceCountPresentation({known: initialTeamTab?.dataset.teamCountKnown === "true",
     value: Number(initialTeamTab?.dataset.teamCountValue), observedAt: initialTeamTab?.dataset.teamCountObservedAt});
   const applyTeamCount = snapshot => {
-    lastTeamCount = resourceCountPresentation(snapshot, lastTeamCount);
-    const tab = document.querySelector('[data-session-tab="team"]');
-    if (!tab) return;
-    const title = `Team (${lastTeamCount.text})`;
-    tab.querySelector(".rail-label").textContent = title;
-    tab.title = lastTeamCount.stale ? `${title}, last known count (${lastTeamCount.observedAt || "time unavailable"})` : title;
-    tab.setAttribute("aria-label", tab.title);
+    lastTeamCount = updateRailCount(document, "team", "Team", snapshot, lastTeamCount);
   };
   let detailsTimer = null;
   let detailsRead = null;
@@ -8692,17 +8791,7 @@
           }
         }
       }
-      for (const [section, label, count] of [
-        ["repositories", "Repositories", payload.repositoryCount],
-      ]) {
-        const tab = document.querySelector(`[data-session-tab="${section}"]`);
-        const title = `${label} (${count})`;
-        if (tab) {
-          tab.querySelector(".rail-label").textContent = title;
-          tab.title = title;
-          tab.setAttribute("aria-label", title);
-        }
-      }
+      updateRailCount(document, "repositories", "Repositories", {known: true, value: payload.repositoryCount});
       detailsNotice.success();
     } catch (error) {
       if (!read.isCurrent()) return;

@@ -71,7 +71,7 @@ func (s *Server) snajpagentMonitorRead(w http.ResponseWriter, req *http.Request,
 	// The same protected audience and passive publication guard establish the
 	// unsupported state. Utility/CI storage has no managed producer here.
 	if !s.withSnajpagentNavigation(w, r, slug, false, false, r.Method == http.MethodGet,
-		func(writer http.ResponseWriter, _ *http.Request, summary *session.Summary, scope string) {
+		func(writer http.ResponseWriter, _ *http.Request, summary *session.Summary, scope string, _ *snajpagentHistoryLead) {
 			if summary.Archived {
 				http.NotFound(writer, r)
 				return

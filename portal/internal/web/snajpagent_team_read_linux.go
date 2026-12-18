@@ -398,6 +398,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 	} else if roster.IRC != nil && roster.IRC.State != "revoked" {
 		data.TeamIRCMember, data.TeamIRCGeneration = roster.IRC.Member, roster.IRC.Generation
 	}
+	data.TeamCount = countSnapshot{Known: true, Value: len(view.Rows), ObservedAt: time.Now().UTC().Format(time.RFC3339)}
 	data.TeamView, data.ProtectedTeam, data.TeamExecutionAccess = view, true, "full_access"
 	data.TeamRoles = teamRoles(s.directTeamPresets())
 	data.TeamOperatorScope = SnajpagentTeamScopeKey(lead.binding)
@@ -541,5 +542,6 @@ func (s *Server) setSnajpagentArchivedTeamPage(ctx context.Context, r *http.Requ
 			Model: m.Selection.Model, Effort: m.Selection.Effort, Access: m.Selection.Access, ProtectedHistory: true,
 			Scope: s.snajpagentTeamMemberScope(&roster, m, archived.record.OperationID)})
 	}
+	data.TeamCount = countSnapshot{Known: true, Value: len(view.Rows), ObservedAt: time.Now().UTC().Format(time.RFC3339)}
 	data.TeamView, data.ProtectedTeam = view, true
 }

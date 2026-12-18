@@ -23,13 +23,15 @@
         {{if not .LifecycleOnly}}
         <nav class="tabs" role="tablist" aria-label="Session sections" aria-orientation="vertical">
           <a id="session-tab-codex" class="tab active" href="#codex" role="tab" aria-selected="true" aria-controls="codex" data-session-tab="codex" title="Conversation"><span class="rail-icon" aria-hidden="true">◇</span><span class="rail-label">Conversation</span></a>
-          {{if .ProtectedTeam}}<a id="session-tab-team" class="tab" href="#team" role="tab" aria-selected="false" aria-controls="team" data-session-tab="team" tabindex="-1"><span class="rail-icon" aria-hidden="true">♙</span><span class="rail-label">Team</span></a>{{end}}
+          {{if .ProtectedNavigation}}{{template "session-tab-handoff" .}}{{end}}
+          {{if .ProtectedTeam}}{{template "session-tab-team" .}}{{end}}
           {{if .ProtectedResources}}<a id="session-tab-resources" class="tab" href="#resources" role="tab" aria-selected="false" aria-controls="resources" data-session-tab="resources" title="Resources" tabindex="-1"><span class="rail-icon" aria-hidden="true">▦</span><span class="rail-label">Resources</span></a>{{end}}
-          {{if .ProtectedNavigation}}{{template "session-tab-repositories"}}{{template "session-tab-files"}}{{end}}
+          {{if .ProtectedNavigation}}{{template "session-tab-repositories" .}}{{template "session-tab-files"}}{{end}}
           {{template "session-tab-settings"}}
         </nav>
         {{end}}
       </div>
+      {{if and .ProtectedNavigation (not .LifecycleOnly) (not .Session.Archived)}}{{template "codex-limits" .}}{{end}}
       {{if or .ProtectedLifecycle .ForkAvailable}}
       <div class="sidebar-actions">{{template "session-actions" .}}</div>
       {{end}}
@@ -99,6 +101,7 @@
       </section>
       {{end}}
       {{if .ProtectedNavigation}}
+      {{template "session-handoff" .}}
       <section id="repositories" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-repositories"></section>
       {{template "session-files-panel" .}}
       {{end}}
@@ -119,9 +122,9 @@
     {{if not .LifecycleOnly}}
       <nav class="tabs" role="tablist" aria-label="Session sections" aria-orientation="vertical">
         {{if .HasConversation}}<a id="session-tab-codex" class="tab active" href="#codex" role="tab" aria-selected="true" aria-controls="codex" data-session-tab="codex" title="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}" aria-label="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}"><span class="rail-icon" aria-hidden="true">◇<span id="codex-waiting-indicator" class="codex-waiting-indicator" hidden></span></span><span class="rail-label">{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}</span></a>{{end}}
-        <a id="session-tab-handoff" class="tab {{if not .HasConversation}}active{{end}}" href="#handoff" role="tab" aria-selected="{{if .HasConversation}}false{{else}}true{{end}}" aria-controls="handoff" data-session-tab="handoff" title="Handoff" aria-label="Handoff"><span class="rail-icon" aria-hidden="true">↗</span><span class="rail-label">Handoff</span></a>
-        {{if .HasConversation}}<a id="session-tab-team" class="tab" href="#team" role="tab" aria-selected="false" aria-controls="team" data-session-tab="team" data-team-count-known="{{.TeamCount.Known}}" data-team-count-value="{{.TeamCount.Value}}" data-team-count-observed-at="{{.TeamCount.ObservedAt}}" title="Team ({{.TeamCount.Display}})" aria-label="Team ({{.TeamCount.Display}})"><span class="rail-icon" aria-hidden="true">♙</span><span class="rail-label">Team ({{.TeamCount.Display}})</span></a>{{end}}
-        {{template "session-tab-repositories"}}
+        {{template "session-tab-handoff" .}}
+        {{if .HasConversation}}{{template "session-tab-team" .}}{{end}}
+        {{template "session-tab-repositories" .}}
         <a id="session-tab-resources" class="tab" href="#resources" role="tab" aria-selected="false" aria-controls="resources" data-session-tab="resources" title="Resources" aria-label="Resources. {{.ClusterCount.Description "Clusters"}}. Held machines: count unavailable. {{.ServiceCount.Description "Services"}}"><span class="rail-icon" aria-hidden="true">▦</span><span class="rail-label">Resources</span><span class="resource-counts">
           <span data-resource-count="clusters" data-count-known="{{.ClusterCount.Known}}" data-count-value="{{.ClusterCount.Value}}" data-count-stale="{{.ClusterCount.Stale}}" data-count-observed-at="{{.ClusterCount.ObservedAt}}" title="{{.ClusterCount.Description "Clusters"}}" aria-label="{{.ClusterCount.Description "Clusters"}}"{{if .ClusterCount.Hidden}} hidden{{end}}><span aria-hidden="true">▦ </span><span data-count-text>{{.ClusterCount.Display}}</span></span>
           <span data-resource-count="reservations" title="Held machines: count unavailable" aria-label="Held machines: count unavailable"><span aria-hidden="true">▣ </span><span data-count-text>?</span></span>
@@ -258,17 +261,7 @@
       </section>
       {{end}}
 
-      <section id="handoff" class="tab-panel {{if not .HasConversation}}active{{end}}" role="tabpanel" aria-labelledby="session-tab-handoff">
-        <p><a href="/operations">View operations</a></p>
-        <div class="section-heading"><h2>Handoff</h2></div>
-        {{if not .HasConversation}}<p class="notice warning">This session has no shared Codex conversation. Start new sessions with <code>dev-session start &lt;short-name&gt;</code>.</p>{{end}}
-        {{if .Session.ForkedFrom}}<p>Forked from <a href="/{{.Session.ForkedFrom}}/">{{.Session.ForkedFrom}}</a>.</p>{{end}}
-        <label>Portal URL<div class="copy-row"><input readonly value="{{.BaseURL}}/{{.Session.Slug}}/"><button type="button" data-copy>Copy</button></div></label>
-        {{if and .Session.Interactive .Session.Tmux.SocketPath}}
-        <label>Attach from {{.HostLabel}}<div class="copy-row"><input readonly value="dev-session attach {{.Session.Slug}}"><button type="button" data-copy>Copy</button></div></label>
-        {{if .SSHHost}}<label>Attach over SSH<div class="copy-row"><input readonly value="ssh -t {{.SSHHost}} &quot;dev-session attach {{.Session.Slug}}&quot;"><button type="button" data-copy>Copy</button></div></label>{{end}}
-        {{end}}
-      </section>
+      {{template "session-handoff" .}}
 
       {{if .HasConversation}}
       <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team">
@@ -648,8 +641,30 @@
       </section>
 {{end}}
 
+{{define "session-tab-handoff"}}
+<a id="session-tab-handoff" class="tab {{if not (or .HasConversation .ProtectedLead)}}active{{end}}" href="#handoff" role="tab" aria-selected="{{if or .HasConversation .ProtectedLead}}false{{else}}true{{end}}" aria-controls="handoff" data-session-tab="handoff" title="Handoff" aria-label="Handoff"><span class="rail-icon" aria-hidden="true">↗</span><span class="rail-label">Handoff</span></a>
+{{end}}
+
+{{define "session-handoff"}}
+      <section id="handoff" class="tab-panel {{if not (or .HasConversation .ProtectedLead)}}active{{end}}" role="tabpanel" aria-labelledby="session-tab-handoff">
+        <p><a href="/operations">View operations</a></p>
+        <div class="section-heading"><h2>Handoff</h2></div>
+        {{if not (or .HasConversation .ProtectedLead)}}<p class="notice warning">This session has no shared Codex conversation. Start new sessions with <code>dev-session start &lt;short-name&gt;</code>.</p>{{end}}
+        {{if and (not .ProtectedLead) .Session.ForkedFrom}}<p>Forked from <a href="/{{.Session.ForkedFrom}}/">{{.Session.ForkedFrom}}</a>.</p>{{end}}
+        <label>Portal URL<div class="copy-row"><input readonly value="{{.BaseURL}}/{{.Session.Slug}}/"><button type="button" data-copy>Copy</button></div></label>
+        {{if and (not .ProtectedLead) .Session.Interactive .Session.Tmux.SocketPath}}
+        <label>Attach from {{.HostLabel}}<div class="copy-row"><input readonly value="dev-session attach {{.Session.Slug}}"><button type="button" data-copy>Copy</button></div></label>
+        {{if .SSHHost}}<label>Attach over SSH<div class="copy-row"><input readonly value="ssh -t {{.SSHHost}} &quot;dev-session attach {{.Session.Slug}}&quot;"><button type="button" data-copy>Copy</button></div></label>{{end}}
+        {{end}}
+      </section>
+{{end}}
+
+{{define "session-tab-team"}}
+<a id="session-tab-team" class="tab" href="#team" role="tab" aria-selected="false" aria-controls="team" data-session-tab="team" data-team-count-known="{{.TeamCount.Known}}" data-team-count-value="{{.TeamCount.Value}}" data-team-count-observed-at="{{.TeamCount.ObservedAt}}" tabindex="-1" title="Team ({{.TeamCount.Display}})" aria-label="Team ({{.TeamCount.Display}})"><span class="rail-icon" aria-hidden="true">♙</span><span class="rail-label">Team ({{.TeamCount.Display}})</span></a>
+{{end}}
+
 {{define "session-tab-repositories"}}
-        <a id="session-tab-repositories" class="tab" href="#repositories" role="tab" aria-selected="false" aria-controls="repositories" data-session-tab="repositories" title="Repositories" aria-label="Repositories"><span class="rail-icon" aria-hidden="true">⌘</span><span class="rail-label">Repositories</span></a>
+        <a id="session-tab-repositories" class="tab" href="#repositories" role="tab" aria-selected="false" aria-controls="repositories" data-session-tab="repositories" title="Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}" aria-label="Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}"><span class="rail-icon" aria-hidden="true">⌘</span><span class="rail-label">Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}</span></a>
 {{end}}
 
 {{define "session-tab-files"}}
