@@ -32,6 +32,8 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/uploads"
+	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 )
 
@@ -1054,13 +1056,18 @@ func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Reque
 	}
 	ctx := context.WithValue(req.Context(), snajpagentWebDirectKey{}, selection)
 	ctx = context.WithValue(ctx, snajpagentWebQueueMutationKey{}, queueMutation)
-	ctx = context.WithValue(ctx, snajpagentWebDirectRetryKey{}, snajpagentStagedRetry(body))
+	retry, fileLookup := snajpagentStagedDirectBody(body)
+	ctx = context.WithValue(ctx, snajpagentWebDirectRetryKey{}, retry)
+	if !queueMutation && fileLookup {
+		ctx = context.WithValue(ctx, snajpagentWebDirectFileLookupKey{}, true)
+	}
 	*req = *req.WithContext(ctx)
 	return true
 }
 
 type snajpagentWebStopKey struct{}
 type snajpagentWebDirectRetryKey struct{}
+type snajpagentWebDirectFileLookupKey struct{}
 type snajpagentWebQueueMutationKey struct{}
 
 func (s *Server) stageSnajpagentWebStop(w http.ResponseWriter, req *http.Request) bool {
@@ -1509,44 +1516,76 @@ func stageSnajpagentHTTPBody(ctx context.Context, req *http.Request, transport *
 	return data, 0
 }
 
-// snajpagentStagedRetry is only a conservative capability restriction. The
-// shared conversation decoder remains the sole dispatcher and validator.
-func snajpagentStagedRetry(data []byte) bool {
+// The retry flag conservatively restricts fresh Send. A positive file lookup
+// hint only selects a wait budget. The shared decoder still owns dispatch.
+func snajpagentStagedDirectBody(data []byte) (retry, fileLookup bool) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	token, err := decoder.Token()
 	if err != nil || token != json.Delim('{') {
-		return true
+		return true, false
 	}
-	seen := false
-	retry := false
+	fields := make(map[string]json.RawMessage, 5)
+	uniqueMessage := true
 	for decoder.More() {
 		name, err := decoder.Token()
 		if err != nil {
-			return true
+			return true, false
 		}
 		key, ok := name.(string)
 		if !ok {
-			return true
+			return true, false
 		}
 		var value json.RawMessage
 		if decoder.Decode(&value) != nil {
-			return true
+			return true, false
 		}
-		if key != "retry" {
-			continue
+		_, duplicate := fields[key]
+		if key == "retry" && (duplicate || json.Unmarshal(value, &retry) != nil) {
+			return true, false
 		}
-		if seen || json.Unmarshal(value, &retry) != nil {
-			return true
+		switch key {
+		case "retry", "attachmentIds", "delivery", "clientUserMessageId", "message":
+			uniqueMessage = uniqueMessage && !duplicate
+			fields[key] = value
+		default:
+			uniqueMessage = false
 		}
-		seen = true
 	}
 	if token, err = decoder.Token(); err != nil || token != json.Delim('}') {
-		return true
+		return true, false
 	}
 	if decoder.Decode(&struct{}{}) != io.EOF {
-		return true
+		return true, false
 	}
-	return retry
+	return retry, retry && uniqueMessage && snajpagentStagedFileLookup(fields)
+}
+
+func snajpagentStagedFileLookup(fields map[string]json.RawMessage) bool {
+	if delivery := fields["delivery"]; delivery != nil && !bytes.Equal(delivery, []byte(`""`)) {
+		return false
+	}
+	var caption string
+	if message := fields["message"]; message != nil &&
+		(json.Unmarshal(message, &caption) != nil || len(strings.TrimSpace(caption)) > session.MaxMessageBytes) {
+		return false
+	}
+	var attempt string
+	if json.Unmarshal(fields["clientUserMessageId"], &attempt) != nil || !queueClientMessageIDPattern.MatchString(attempt) {
+		return false
+	}
+	var ids []string
+	if json.Unmarshal(fields["attachmentIds"], &ids) != nil || len(ids) == 0 || len(ids) > uploads.DefaultPromptFiles {
+		return false
+	}
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		parsed, err := uuid.Parse(id)
+		if _, duplicate := seen[id]; err != nil || parsed.String() != id || duplicate {
+			return false
+		}
+		seen[id] = struct{}{}
+	}
+	return true
 }
 
 type snajpagentHTTPDeadline struct {

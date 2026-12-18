@@ -394,7 +394,14 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 	ref := grant.audience.handle.Conversation
 	// Custody verification uses the operation context. Start the destination
 	// lock wait only when the verified lead is ready to acquire it.
-	destinationWait, stopDestination := context.WithTimeout(ctx, 200*time.Millisecond)
+	destinationBudget := 200 * time.Millisecond
+	if fileLookup, _ := ctx.Value(snajpagentWebDirectFileLookupKey{}).(bool); fileLookup &&
+		!queueMutation && op.lead.audience == grant.audience && !op.lead.audience.archived {
+		if pair := s.pairedSnajpagentFileWriter(op.lead); pair != nil && pair.CheckFileRecovery != nil {
+			destinationBudget = snajpagentSnapshotTimeout
+		}
+	}
+	destinationWait, stopDestination := context.WithTimeout(ctx, destinationBudget)
 	unlockDestination, err = op.lead.lockDeliveryDestination(destinationWait, s, ref)
 	stopDestination()
 	if err != nil {

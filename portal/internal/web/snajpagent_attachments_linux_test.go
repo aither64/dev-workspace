@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,6 +38,35 @@ func TestPairedProtectedAttachmentHTTPLostReply(t *testing.T) {
 
 func TestPairedOriginalProtectedAttachmentHTTPLostReply(t *testing.T) {
 	checkProtectedAttachmentHTTPLostReply(t, false, true)
+}
+
+func TestSnajpagentStagedFileLookup(t *testing.T) {
+	const file = "00000000-0000-4000-8000-000000000057"
+	const body = `{"retry":true,"message":"","clientUserMessageId":"00000000-0000-4000-8000-000000000058","attachmentIds":["` + file + `"]}`
+	for _, sample := range []struct {
+		name, body    string
+		retry, lookup bool
+	}{
+		{"file lookup", body, true, true},
+		{"explicit empty delivery", body[:len(body)-1] + `,"delivery":""}`, true, true},
+		{"fresh Send", strings.Replace(body, "true", "false", 1), false, false},
+		{"text retry", directHTTPBody(true), true, false},
+		{"invalid ID", strings.Replace(body, file, "bad-id", 1), true, false},
+		{"duplicate ID", strings.Replace(body, file, file+`","`+file, 1), true, false},
+		{"duplicate retry", body[:len(body)-1] + `,"retry":false}`, true, false},
+		{"duplicate files", body[:len(body)-1] + `,"attachmentIds":[]}`, true, false},
+		{"delivery", body[:len(body)-1] + `,"delivery":"followUp"}`, true, false},
+		{"unknown field", body[:len(body)-1] + `,"queue":true}`, true, false},
+		{"truncated", body[:len(body)-1], true, false},
+		{"trailing body", body + `{}`, true, false},
+	} {
+		t.Run(sample.name, func(t *testing.T) {
+			retry, lookup := snajpagentStagedDirectBody([]byte(sample.body))
+			if retry != sample.retry || lookup != sample.lookup {
+				t.Fatalf("staged retry = %t, file lookup = %t", retry, lookup)
+			}
+		})
+	}
 }
 
 func TestPairedProtectedAttachmentDestinationWait(t *testing.T) {
@@ -742,7 +772,7 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal bo
 	if w := post("different caption", file.ID, true); w.Code == http.StatusAccepted || f.connects.Load() != 1 {
 		t.Fatalf("changed caption recovered: %d %s", w.Code, w.Body)
 	}
-	f.peer = func(w *initialInputWirePeer) error {
+	receiptPeer := func(w *initialInputWirePeer) error {
 		if err := w.expect(initialInputFrame{"type": "receipt", "id": proved.claim.RequestID}); err != nil {
 			return err
 		}
@@ -751,11 +781,171 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal bo
 		}
 		return w.closed()
 	}
+	f.peer = receiptPeer
 	sent = post("", file.ID, true)
 	awaitInitialInputPeer(t, f.done)
 	if sent.Code != http.StatusAccepted || !strings.Contains(sent.Body.String(), attempt) || f.pins.Load() != 1 || f.connects.Load() != 2 {
 		t.Fatalf("passive attachment lookup: %d %s", sent.Code, sent.Body)
 	}
+	if !paired {
+		return
+	}
+
+	loadReceipt := func(t *testing.T) inputdelivery.ManagedAttempt {
+		t.Helper()
+		var rows []inputdelivery.ManagedAttempt
+		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+			return store.ReadDirect(t.Context(), proved.claim.Recipient.Session, func(row inputdelivery.ManagedAttempt) bool {
+				rows = append(rows, row)
+				return true
+			})
+		})
+		if len(rows) != 1 || rows[0].Key.ExternalID != attempt || rows[0].InputProof.State != inputdelivery.ManagedProofAccepted {
+			t.Fatal("expected only the original settled file receipt")
+		}
+		return rows[0]
+	}
+	saved := loadReceipt(t)
+	catalogPath := filepath.Join(f.server.uploadStore.Directory, "catalog.json")
+	catalog, err := os.ReadFile(catalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRetainedReceipt := func(t *testing.T) {
+		t.Helper()
+		current, err := os.ReadFile(catalogPath)
+		if err != nil || !bytes.Equal(current, catalog) || !reflect.DeepEqual(loadReceipt(t), saved) || f.pins.Load() != 1 {
+			t.Fatalf("receipt lookup changed the settled Direct or file claim: %v, pins=%d", err, f.pins.Load())
+		}
+	}
+	grant.admitStop = func(ctx context.Context, _ SnajpagentReceiptScope, _ sessionlaunch.LeadCustody, _ snajpagentFrontierSelection) error {
+		return ctx.Err()
+	}
+	for _, mode := range []struct {
+		name    string
+		allowed bool
+		want    int
+	}{
+		{"allowed", true, http.StatusAccepted},
+		{"withdrawn", false, http.StatusConflict},
+	} {
+		t.Run("settled receipt during Activity/"+mode.name, func(t *testing.T) {
+			allowRecovery = mode.allowed
+			entered, resume := make(chan struct{}), make(chan struct{})
+			f.peer = func(w *initialInputWirePeer) error {
+				close(entered)
+				<-resume
+				if err := w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
+					"seq": 70, "end": 7000, "schema": 4, "sha256": planDigest("70"), "active": false,
+					"provider": "codex-lb", "model": "gpt-6", "effort": "high", "service_tier": "",
+					"managed_new_off_v1": 1,
+				}}); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			activity := make(chan *protectedHistoryResponse, 1)
+			before := f.connects.Load()
+			go func() {
+				activity <- f.mountedRequest(t, "/codex/conversations/"+f.audience.receipt.Slug+"/activity", scope, nil)
+			}()
+			select {
+			case <-entered:
+			case <-time.After(snajpagentSnapshotTimeout):
+				close(resume)
+				<-activity
+				t.Fatal("idle Activity did not reach its native observation")
+			}
+			activityDone := f.done
+			f.peer = receiptPeer
+			time.AfterFunc(350*time.Millisecond, func() { close(resume) })
+			w := post("", file.ID, true)
+			active := <-activity
+			awaitInitialInputPeer(t, activityDone)
+			if active.Code != http.StatusOK || !strings.Contains(active.Body.String(), `"currentState":"idle"`) {
+				t.Fatalf("idle Activity = %d %s", active.Code, active.Body)
+			}
+			if w.Code != mode.want {
+				t.Fatalf("receipt lookup under Activity = %d (%d bytes), want %d", w.Code, w.Body.Len(), mode.want)
+			}
+			wantContacts, body := int32(1), `"code":"message_delivery_unknown"`
+			if mode.allowed {
+				wantContacts++
+				body = `"clientUserMessageId":"` + attempt + `"`
+				awaitInitialInputPeer(t, f.done)
+			}
+			if !strings.Contains(w.Body.String(), body) || f.connects.Load()-before != wantContacts {
+				t.Fatalf("unexpected receipt response or native contacts: status=%d, contacts=%d", w.Code, f.connects.Load()-before)
+			}
+			checkRetainedReceipt(t)
+		})
+	}
+
+	allowRecovery = true
+	fileLookup := fmt.Sprintf(`{"clientUserMessageId":%q,"message":"","attachmentIds":[%q],"retry":true}`, attempt, file.ID)
+	for _, control := range []struct {
+		name, body string
+		timeout    time.Duration
+		expired    bool
+	}{
+		{"malformed hint", strings.Replace(fileLookup, file.ID, "bad-id", 1), time.Second, false},
+		{"text retry", directHTTPBody(true), time.Second, false},
+		{"fresh Send", directHTTPBody(false), time.Second, false},
+		{"caller deadline", fileLookup, 350 * time.Millisecond, true},
+		{"sustained destination contention", fileLookup, snajpagentSnapshotTimeout + time.Second, false},
+	} {
+		t.Run(control.name, func(t *testing.T) {
+			unlock, err := f.server.lockSnajpagentDeliveryDestination(t.Context(), ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unlock()
+			ctx, cancel := context.WithTimeout(t.Context(), control.timeout)
+			defer cancel()
+			before := f.connects.Load()
+			w := f.post(t, scope, frontier, control.body, func(r *http.Request) {
+				*r = *r.WithContext(ctx)
+			}, nil)
+			refused := w.Code == http.StatusNotFound && ctx.Err() == nil
+			if control.expired {
+				// The expired protected transport withholds the response.
+				refused = errors.Is(ctx.Err(), context.DeadlineExceeded) && w.Body.Len() == 0 &&
+					!w.deadline.IsZero() && !w.deadline.After(time.Now())
+			}
+			if !refused || f.connects.Load() != before {
+				t.Fatalf("held lookup = %d, context %v, native contacts %d", w.Code, ctx.Err(), f.connects.Load()-before)
+			}
+			checkRetainedReceipt(t)
+		})
+	}
+
+	t.Run("grant retired during wait", func(t *testing.T) {
+		unlock, err := f.server.lockSnajpagentDeliveryDestination(t.Context(), ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		before := f.connects.Load()
+		result := make(chan *protectedHistoryResponse, 1)
+		go func() {
+			result <- f.post(t, scope, frontier, fileLookup, func(r *http.Request) {
+				*r = *r.WithContext(ctx)
+			}, nil)
+		}()
+		select {
+		case <-result:
+			t.Fatal("receipt lookup returned before the contended destination or grant was released")
+		case <-time.After(350 * time.Millisecond):
+		}
+		f.server.snajpagentHistory.retireHistoryGrant(f.grant)
+		w := <-result
+		if w.Code != http.StatusNotFound || ctx.Err() != nil || f.connects.Load() != before {
+			t.Fatalf("retired grant lookup = %d, context %v, native contacts %d", w.Code, ctx.Err(), f.connects.Load()-before)
+		}
+		checkRetainedReceipt(t)
+	})
 }
 
 func (f *protectedDirectHTTPFixture) readAttachmentWire(attempt string) (string, error) {
