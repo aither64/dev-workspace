@@ -57,12 +57,12 @@ func handleSnajpagentManagedResume(args []string, preflight bool) error {
 }
 
 func (s *snajpagentArchiveCommandScope) extendReviveDeadline(binding session.BackendBinding, preflight bool) {
-	if s.ctx.Err() != nil || !portalweb.SnajpagentSixWriterBinding(binding) {
+	if s.ctx.Err() != nil || !snajpagentFullLifecycleBudgetBinding(binding) {
 		return
 	}
-	// Opening admission must finish in its original budget. Six stopped
-	// journals need a larger passive proof window, and continuation also
-	// has to start the original cohort and prove the replacement room.
+	// Opening admission must finish in its original budget. Verifying the
+	// stopped cohort needs a larger window. Continuation also starts the
+	// original cohort and proves the replacement room.
 	budget := 180 * time.Second
 	if preflight {
 		budget = 60 * time.Second

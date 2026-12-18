@@ -573,23 +573,26 @@ func TestSnajpagentArchivePendingPrivacyRequiresExactDrainedPair(t *testing.T) {
 func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 	const activeRoomWork = 112750*time.Millisecond + 6*8*time.Second + 2599*time.Millisecond
 	const drainedRoomWork = 6*8*time.Second + 2*2599*time.Millisecond
-	for _, tc := range []struct {
+	type testCase struct {
 		name, kind, from, phase string
 		continuation, worktree  bool
 		room                    bool
 		members                 int
 		want                    time.Duration
 		work                    time.Duration
-	}{
+	}
+	cases := []testCase{
 		{name: "active Archive", kind: "archive", continuation: true, phase: "sampled", want: 90 * time.Second},
 		{name: "active six-writer room", kind: "archive", continuation: true, phase: "sampled", room: true, members: 5, want: 180 * time.Second, work: activeRoomWork},
 		{name: "six-writer room recovery", kind: "archive", continuation: true, phase: "draining", room: true, members: 5, want: 180 * time.Second, work: activeRoomWork},
-		{name: "different room size", kind: "archive", continuation: true, phase: "bound", room: true, members: 4, want: 90 * time.Second},
+		{name: "five writers", kind: "archive", continuation: true, phase: "bound", room: true, members: 4, want: 90 * time.Second},
+		{name: "eleven writers", kind: "archive", continuation: true, phase: "bound", room: true, members: 10, want: 90 * time.Second},
+		{name: "eleven writers passive reproof", kind: "archive", continuation: true, phase: "drained", room: true, members: 10, want: 30 * time.Second},
 		{name: "six writers without a room", kind: "archive", continuation: true, phase: "quiescing", members: 5, want: 90 * time.Second},
 		{name: "six-writer room Delete", kind: "delete", continuation: true, phase: "draining", room: true, members: 5, want: 90 * time.Second},
 		{name: "six-writer room initial sample", kind: "archive", phase: "sampled", room: true, members: 5, want: 30 * time.Second},
 		{name: "six-writer room passive reproof", kind: "archive", continuation: true, phase: "drained", room: true, members: 5, want: 60 * time.Second, work: drainedRoomWork},
-		{name: "different room size passive reproof", kind: "archive", continuation: true, phase: "drained", room: true, members: 4, want: 30 * time.Second},
+		{name: "five writers passive reproof", kind: "archive", continuation: true, phase: "drained", room: true, members: 4, want: 30 * time.Second},
 		{name: "six-writer room passive Delete", kind: "delete", continuation: true, phase: "drained", room: true, members: 5, want: 30 * time.Second},
 		{name: "six-writer worktree", kind: "archive", continuation: true, worktree: true, phase: "drained", room: true, members: 5, want: 30 * time.Second},
 		{name: "active Delete", kind: "delete", continuation: true, phase: "draining", want: 90 * time.Second},
@@ -601,7 +604,16 @@ func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 		{name: "rejected", kind: "archive", continuation: true, phase: "rejected", want: 30 * time.Second},
 		{name: "Revive", kind: "revive", from: "archive", phase: "drained", want: 30 * time.Second},
 		{name: "worktree", worktree: true, want: 30 * time.Second},
-	} {
+	}
+	for writers := 7; writers <= 10; writers++ {
+		cases = append(cases,
+			testCase{name: fmt.Sprintf("%d writers draining", writers), kind: "archive", continuation: true,
+				phase: "draining", room: true, members: writers - 1, want: 180 * time.Second, work: activeRoomWork},
+			testCase{name: fmt.Sprintf("%d writers drained", writers), kind: "archive", continuation: true,
+				phase: "drained", room: true, members: writers - 1, want: 60 * time.Second, work: drainedRoomWork},
+		)
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			options := snajpagentArchiveOptions{kind: tc.kind, archivedFrom: tc.from, continuation: tc.continuation, worktree: tc.worktree}
 			var pair *snajpagentArchivePair
@@ -654,40 +666,72 @@ func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
 	}
 }
 
+func snajpagentReadyLifecycleBinding(writers int) session.BackendBinding {
+	binding := session.BackendBinding{Backend: "snajpagent", State: "ready", Revision: uint64(2*writers + 1)}
+	for writer := 0; writer < writers; writer++ {
+		address := "lead"
+		if writer > 0 {
+			address = fmt.Sprintf("implementer%d", writer)
+		}
+		binding.Conversations = append(binding.Conversations, session.BackendConversation{
+			Address: address, State: "ready", NativeID: address,
+		})
+	}
+	return binding
+}
+
 func TestSnajpagentArchiveSampleDeadline(t *testing.T) {
-	for _, tc := range []struct {
-		name, kind string
-		revision   uint64
-		elapsed    time.Duration
-		canceled   bool
-		want       time.Duration
-	}{
-		{name: "ready six writers", kind: "archive", revision: 13, elapsed: 28 * time.Second, want: 45 * time.Second},
-		{name: "incomplete revision", kind: "archive", revision: 12, elapsed: 28 * time.Second, want: 30 * time.Second},
-		{name: "Delete", kind: "delete", revision: 13, elapsed: 28 * time.Second, want: 30 * time.Second},
-		{name: "opening expired", kind: "archive", revision: 13, elapsed: 31 * time.Second, want: 30 * time.Second},
-		{name: "opening canceled", kind: "archive", revision: 13, elapsed: time.Second, canceled: true, want: 30 * time.Second},
-	} {
+	type testCase struct {
+		name     string
+		options  snajpagentArchiveOptions
+		binding  session.BackendBinding
+		elapsed  time.Duration
+		canceled bool
+		want     time.Duration
+	}
+	archive := snajpagentArchiveOptions{kind: "archive"}
+	ready := snajpagentReadyLifecycleBinding(10)
+	incomplete := snajpagentReadyLifecycleBinding(10)
+	incomplete.Conversations[9].State = "creating"
+	wrongRevision := ready
+	wrongRevision.Revision--
+	wrongLead := snajpagentReadyLifecycleBinding(10)
+	wrongLead.Conversations[0], wrongLead.Conversations[1] = wrongLead.Conversations[1], wrongLead.Conversations[0]
+	wrongBackend := ready
+	wrongBackend.Backend = agentbackend.Pi
+	cases := []testCase{
+		{name: "five writers", options: archive, binding: snajpagentReadyLifecycleBinding(5), elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "eleven writers", options: archive, binding: snajpagentReadyLifecycleBinding(11), elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "incomplete revision", options: archive, binding: wrongRevision, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "incomplete row", options: archive, binding: incomplete, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "wrong lead order", options: archive, binding: wrongLead, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "wrong backend", options: archive, binding: wrongBackend, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "Delete", options: snajpagentArchiveOptions{kind: "delete"}, binding: ready, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "worktree", options: snajpagentArchiveOptions{kind: "archive", worktree: true}, binding: ready, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "archived source", options: snajpagentArchiveOptions{kind: "archive", archivedFrom: "archive"}, binding: ready, elapsed: 28 * time.Second, want: 30 * time.Second},
+		{name: "opening expired", options: archive, binding: ready, elapsed: 31 * time.Second, want: 30 * time.Second},
+		{name: "opening canceled", options: archive, binding: ready, elapsed: time.Second, canceled: true, want: 30 * time.Second},
+	}
+	for writers := 6; writers <= 10; writers++ {
+		cases = append(cases, testCase{name: fmt.Sprintf("ready %d writers", writers), options: archive,
+			binding: snajpagentReadyLifecycleBinding(writers), elapsed: 28 * time.Second, want: 45 * time.Second})
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				options := snajpagentArchiveOptions{kind: tc.kind}
 				started := time.Now()
-				opening := snajpagentArchiveBudget(options, nil)
+				opening := snajpagentArchiveBudget(tc.options, nil)
 				if opening != 30*time.Second {
 					t.Fatalf("opening budget = %v", opening)
 				}
 				ctx, cancel := context.WithDeadline(t.Context(), started.Add(opening))
-				scope := snajpagentArchiveCommandScope{ctx: ctx, cancel: cancel, started: started, options: options}
+				scope := snajpagentArchiveCommandScope{ctx: ctx, cancel: cancel, started: started, options: tc.options}
 				defer func() { scope.cancel() }()
-				binding := session.BackendBinding{Backend: "snajpagent", State: "ready", Revision: tc.revision}
-				for _, address := range []string{"lead", "implementer1", "implementer2", "implementer3", "implementer4", "implementer5"} {
-					binding.Conversations = append(binding.Conversations, session.BackendConversation{Address: address, State: "ready", NativeID: address})
-				}
 				time.Sleep(tc.elapsed)
 				if tc.canceled {
 					cancel()
 				}
-				scope.extendArchiveSampleDeadline(binding)
+				scope.extendArchiveSampleDeadline(tc.binding)
 				if tc.canceled {
 					if !errors.Is(scope.ctx.Err(), context.Canceled) {
 						t.Fatalf("canceled opening reached sample: %v", scope.ctx.Err())

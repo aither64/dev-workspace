@@ -422,10 +422,32 @@ func (s *snajpagentArchiveCommandScope) close() {
 	s.runtime.Close()
 }
 
+const (
+	snajpagentLifecycleMinWriters = 6
+	snajpagentLifecycleMaxWriters = 10
+)
+
+// snajpagentFullLifecycleBudgetBinding sizes command deadlines from a validated
+// retained binding. The lifecycle operation still checks the exact cohort.
+func snajpagentFullLifecycleBudgetBinding(binding session.BackendBinding) bool {
+	writers := len(binding.Conversations)
+	if writers < snajpagentLifecycleMinWriters || writers > snajpagentLifecycleMaxWriters ||
+		binding.Backend != "snajpagent" || binding.State != "ready" ||
+		binding.Revision != uint64(2*writers+1) || binding.Conversations[0].Address != "lead" {
+		return false
+	}
+	for _, conversation := range binding.Conversations {
+		if conversation.State != "ready" {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *snajpagentArchiveCommandScope) extendArchiveSampleDeadline(binding session.BackendBinding) {
 	options := s.options
 	if options.kind != "archive" || options.continuation || options.worktree || options.archivedFrom != "" ||
-		!portalweb.SnajpagentSixWriterBinding(binding) || s.ctx.Err() != nil {
+		!snajpagentFullLifecycleBudgetBinding(binding) || s.ctx.Err() != nil {
 		return
 	}
 	// Opening admission had its own shorter allowance. The sample still
@@ -438,16 +460,18 @@ func snajpagentArchiveBudget(options snajpagentArchiveOptions, pair *snajpagentA
 	if options.continuation && !options.worktree && options.archivedFrom == "" &&
 		(options.kind == "archive" || options.kind == "delete") && pair != nil {
 		record := pair.sidecar.record
-		sixWriterRoom := options.kind == "archive" && record.Cohort != nil &&
-			record.Cohort.RoomIRC != nil && len(record.Cohort.Members) == 5
+		cohort := record.Cohort
+		fullRoom := options.kind == "archive" && cohort != nil && cohort.RoomIRC != nil &&
+			len(cohort.Members) >= snajpagentLifecycleMinWriters-1 &&
+			len(cohort.Members) <= snajpagentLifecycleMaxWriters-1
 		switch record.Phase {
 		case "sampled", "quiescing", "bound", "prepared", "draining":
-			if sixWriterRoom {
+			if fullRoom {
 				return 180 * time.Second
 			}
 			return 90 * time.Second
 		case "drained":
-			if sixWriterRoom {
+			if fullRoom {
 				return 60 * time.Second
 			}
 		}
