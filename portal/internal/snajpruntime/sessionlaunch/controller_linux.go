@@ -140,6 +140,7 @@ type ForkRef struct {
 	Conversation agentbackend.ConversationRef
 	Owner        ownerlaunch.Owner
 	Seed         ownerlaunch.ForkSeed
+	ForkRole     ownerlaunch.ForkRoleRef
 }
 
 type VerifyFork func(context.Context, ForkRef) error
@@ -184,7 +185,11 @@ func (s Spec) validate(workspace string) error {
 		(w.ManagedNewV1 != "" && (!hex64.MatchString(w.ManagedNewV1) || w.AddID != "" || w.MemberIncarnation != "")) {
 		return ErrConflict
 	}
-	if s.isFork() {
+	if !w.ForkRole.IsZero() {
+		if !w.ValidForkRole() || w.ForkRole.Operation != s.InitialOperationID {
+			return ErrConflict
+		}
+	} else if !w.Fork.IsZero() {
 		digest, err := w.Fork.SHA256()
 		if err != nil || digest != w.ManagedNewV1 || s.InitialOperationID != w.Fork.Operation ||
 			w.AllowPrimarySelection || w.Fork.Child == w.Fork.Source || w.Fork.Goals != "" && !w.GoalPolicyV1 {
@@ -194,7 +199,11 @@ func (s Spec) validate(workspace string) error {
 	return nil
 }
 
-func (s Spec) isFork() bool { return !s.Worker.Fork.IsZero() }
+func (s Spec) isFork() bool { return !s.Worker.Fork.IsZero() || !s.Worker.ForkRole.IsZero() }
+
+func (s Spec) isWholeTeamFork() bool {
+	return !s.Worker.ForkRole.IsZero() && s.Worker.HostContextSHA256 != ""
+}
 
 func absolute(path string) bool {
 	return len(path) <= 4096 && filepath.IsAbs(path) && filepath.Clean(path) == path &&
@@ -391,7 +400,7 @@ func (c *Controller) PublishReady(ctx context.Context, spec Spec, verify VerifyI
 	})
 }
 
-// PublishForkReady proves the inert inherited pair after the one durable child
+// PublishForkReady proves the inert inherited seed after the one durable child
 // launch. It never submits input and is safe to repeat after a lost reply.
 func (c *Controller) PublishForkReady(ctx context.Context, spec Spec, verify VerifyFork) (Progress, error) {
 	if verify == nil || !spec.isFork() {
@@ -443,12 +452,18 @@ func (c *Controller) publishReady(ctx context.Context, spec Spec, proved Phase,
 		if err := c.admission(ctx, spec); err != nil {
 			return Progress{}, err
 		}
-		ref := ForkRef{OperationID: spec.InitialOperationID, Owner: owner, Seed: spec.Worker.Fork, Conversation: agentbackend.ConversationRef{
-			Session: spec.sessionRef(), Backend: snajpagent, Member: "lead", Incarnation: spec.LeadIncarnation, NativeID: owner.SessionID,
-		}}
+		ref := ForkRef{OperationID: spec.InitialOperationID, Owner: owner, Seed: spec.Worker.Fork,
+			ForkRole: spec.Worker.ForkRole, Conversation: agentbackend.ConversationRef{
+				Session: spec.sessionRef(), Backend: snajpagent, Member: "lead", Incarnation: spec.LeadIncarnation, NativeID: owner.SessionID,
+			}}
 		proof, err := verify(ctx, ref)
 		if err != nil {
 			return Progress{}, err
+		}
+		if !ref.ForkRole.IsZero() {
+			if err := c.admission(ctx, spec); err != nil {
+				return Progress{}, err
+			}
 		}
 		if err := c.checkpoint(record, func(next *continuation) {
 			next.Phase, next.Input = proved, proof
@@ -687,6 +702,7 @@ func (c *Controller) exchangeOriginalLead(ctx context.Context, record *continuat
 	}
 	owner := reply.Receipt.Owner
 	if reply.Receipt.RequestID != record.Worker.RequestID || reply.Receipt.PreviousOwner != (ownerlaunch.Owner{}) ||
+		(!record.Spec.Worker.ForkRole.IsZero() && owner.SessionID != record.Spec.Worker.ForkRole.Child) ||
 		!ownerMatches(owner, ready) || (record.Owner != nil && *record.Owner != owner) {
 		return ownerlaunch.Owner{}, ErrConflict
 	}

@@ -98,10 +98,18 @@ func (r ManagedResumeSpec) validateShape(original Spec) error {
 		w.Member != "lead" || !uuid.MatchString(w.ID) || w.ID == w.PreviousRequestID ||
 		w.Action != supervisor.WorkerResume || w.Name != "" || w.SessionID != projection.Owner.SessionID ||
 		w.PreviousRequestID != projection.Predecessor.Worker.RequestID || w.ManagedNewV1 == "" || !w.Fork.IsZero() ||
-		original.isFork() && (r.Cohort != nil || r.Archive == nil) ||
+		!w.ForkRole.IsZero() || original.isFork() &&
+		(r.Archive == nil || (r.Cohort != nil) != original.isWholeTeamFork()) ||
 		!projection.Predecessor.Valid() || !ownerlaunch.ValidResumeCut(projection.Cut) ||
 		!hex64.MatchString(projection.ReadySHA256) {
 		return ErrConflict
+	}
+	if original.isWholeTeamFork() {
+		for _, member := range r.Cohort.Members {
+			if member.Startup == nil {
+				return ErrConflict
+			}
+		}
 	}
 	next.Descriptor.RequestID, next.Descriptor.ReplacesRequestID = old.Descriptor.RequestID, old.Descriptor.ReplacesRequestID
 	next.PackageRoot = old.PackageRoot
@@ -109,6 +117,7 @@ func (r ManagedResumeSpec) validateShape(original Spec) error {
 	next.Worker.SessionID, next.Worker.PreviousRequestID = old.Worker.SessionID, old.Worker.PreviousRequestID
 	next.Worker.ManagedResume = old.Worker.ManagedResume
 	next.Worker.Fork = old.Worker.Fork
+	next.Worker.ForkRole = old.Worker.ForkRole
 	if next != old {
 		return ErrConflict
 	}

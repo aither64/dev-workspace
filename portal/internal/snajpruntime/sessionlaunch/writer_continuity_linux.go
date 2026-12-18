@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -113,7 +114,8 @@ func (p WriterContinuity) Through(pin ownerlaunch.JournalSnapshot) bool {
 	}
 	if p.Incoming == nil {
 		if p.ForkOrigin != (ForkWriterOrigin{}) {
-			return pin.Sequence >= 2 && pin.Owner.SessionID == p.ForkOrigin.Child
+			return pin.Sequence >= 2 && pin.Owner.SessionID == p.ForkOrigin.Child &&
+				(p.Startup == nil || p.Startup.Matches(sessionview.DirectWatermark{Sequence: pin.Sequence, End: pin.End, SHA256: pin.SHA256}))
 		}
 		if p.Startup != nil {
 			return p.Startup.Matches(sessionview.DirectWatermark{Sequence: pin.Sequence, End: pin.End, SHA256: pin.SHA256})
@@ -442,10 +444,13 @@ func (c *Controller) OriginalInputOwner(current LeadCustody) (ownerlaunch.Owner,
 
 // ReadMemberWriterContinuity joins each transfer to the member's original
 // accepted assignment and the exact Ready of its current invocation.
+// ReadMemberWriterContinuity uses the admitted original and current Ready
+// evidence. A whole-session Fork also needs the exact role ref from the
+// accepted receipt and original worker stage, together with the peer Startup.
 func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCustody, archive *ManagedResumeArchive,
 	firstRef supervisor.WorkerRequestRef, first, current supervisor.WorkerReceipt, currentRef supervisor.WorkerRequestRef,
 	input sessionview.Receipt, readyRevision uint64, digest func(supervisor.WorkerRequestRef, supervisor.WorkerReceipt) string,
-	startup *sessionview.StartupAnchor,
+	startup *sessionview.StartupAnchor, forkRoles ...ownerlaunch.ForkRoleRef,
 ) (WriterContinuity, error) {
 	var zero WriterContinuity
 	record, err := c.loadOriginalForCustody(lead)
@@ -455,6 +460,23 @@ func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCu
 		first.RequestID != firstRef.RequestID {
 		return zero, ErrHeld
 	}
+	var fork ForkWriterOrigin
+	if record.Spec.isWholeTeamFork() {
+		if len(forkRoles) != 1 || startup == nil {
+			return zero, ErrHeld
+		}
+		role, root := forkRoles[0], record.Spec.Worker.ForkRole
+		bound := slices.Contains(lead.Binding.Conversations, session.BackendConversation{
+			Address: firstRef.Member, Incarnation: firstRef.MemberIncarnation, NativeID: first.Owner.SessionID, State: "ready",
+		})
+		if !bound || !role.Valid() || role.Address != firstRef.Member || role.Address == "lead" || role.Operation != root.Operation ||
+			role.Child != first.Owner.SessionID || role.Child == root.Child || role.Source == root.Source {
+			return zero, ErrConflict
+		}
+		fork = ForkWriterOrigin{Child: role.Child, Operation: role.Operation, SeedSHA256: role.SHA256, Role: role}
+	} else if len(forkRoles) != 0 {
+		return zero, ErrConflict
+	}
 	last := record.Resume
 	if archive != nil {
 		last = archive.Completed
@@ -463,7 +485,7 @@ func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCu
 	if err != nil || !reflect.DeepEqual(got, lead) {
 		return zero, ErrConflict
 	}
-	proof := WriterContinuity{FirstOwner: first.Owner, FirstInput: input, Startup: startup}
+	proof := WriterContinuity{FirstOwner: first.Owner, FirstInput: input, Startup: startup, ForkOrigin: fork}
 	ready, ref := first, firstRef
 	host := *record.Supervisor
 	fromRevision := readyRevision

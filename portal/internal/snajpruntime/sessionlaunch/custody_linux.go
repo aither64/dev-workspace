@@ -66,12 +66,13 @@ type LeadCustody struct {
 // ForkWriterOrigin identifies the original seed without carrying its payload.
 type ForkWriterOrigin struct {
 	Child, Operation, SeedSHA256 string
+	Role                         ownerlaunch.ForkRoleRef `json:",omitzero"`
 }
 
 // Origin returns the shutdown and replacement anchor of admitted custody.
-// Fork anchors its inherited pair without acquiring an initial input receipt.
+// Fork anchors its inherited seed without acquiring an initial input receipt.
 func (lead LeadCustody) Origin() (sequence uint64, operation string, err error) {
-	if lead.Phase == InputProved && lead.Spec.Worker.Fork.IsZero() && inputMatches(lead.Input, lead.Spec.InitialOperationID) {
+	if lead.Phase == InputProved && !lead.Spec.isFork() && inputMatches(lead.Input, lead.Spec.InitialOperationID) {
 		return lead.Input.Sequence, lead.Input.RequestID, nil
 	}
 	if lead.Phase != ForkProved || lead.Input != (sessionview.Receipt{}) {
@@ -85,9 +86,20 @@ func (lead LeadCustody) Origin() (sequence uint64, operation string, err error) 
 		}
 		origin = ForkWriterOrigin{Child: seed.Child, Operation: seed.Operation, SeedSHA256: digest}
 	}
+	if role := lead.Spec.Worker.ForkRole; !role.IsZero() {
+		if !lead.Spec.Worker.ValidForkRole() {
+			return 0, "", ErrConflict
+		}
+		origin = ForkWriterOrigin{Child: role.Child, Operation: role.Operation, SeedSHA256: role.SHA256, Role: role}
+	}
+	if !origin.Role.IsZero() && (!origin.Role.Valid() || origin.Role.Address != "lead" ||
+		origin.Role.Child != origin.Child || origin.Role.Operation != origin.Operation || origin.Role.SHA256 != origin.SeedSHA256) {
+		return 0, "", ErrConflict
+	}
 	if !hex32.MatchString(origin.Child) || !hex32.MatchString(origin.Operation) || !hex64.MatchString(origin.SeedSHA256) ||
 		origin.Child != lead.Owner.SessionID || origin.Operation != lead.Spec.InitialOperationID ||
-		origin.SeedSHA256 != lead.Spec.Worker.ManagedNewV1 || lead.Spec.Worker.AllowPrimarySelection || len(lead.Members) != 0 {
+		origin.SeedSHA256 != lead.Spec.Worker.ManagedNewV1 || lead.Spec.Worker.AllowPrimarySelection ||
+		len(lead.Members) != 0 && (origin.Role.IsZero() || lead.Spec.Worker.HostContextSHA256 == "") {
 		return 0, "", ErrConflict
 	}
 	return 2, origin.Operation, nil
@@ -100,8 +112,8 @@ func (c *Controller) OpenLead(ctx context.Context, accepted CreationRef, expecte
 	return c.openLead(ctx, accepted, expected, admit, false, nil)
 }
 
-// OpenTeamLead retains the immutable InputProved lead and requires the Team
-// reader to verify the ordered binding. It returns only published custody.
+// OpenTeamLead retains the immutable lead proof and requires the Team reader
+// to verify the ordered binding. It returns only published custody.
 func (c *Controller) OpenTeamLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
 	admit ReadAdmission, verify TeamBindingRead,
 ) (LeadCustody, error) {
@@ -175,7 +187,7 @@ func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expecte
 		return LeadCustody{}, ErrHeld
 	}
 	if verifyTeam != nil {
-		if record.Phase != InputProved || record.Owner == nil {
+		if !record.provedTeamLead() {
 			return LeadCustody{}, ErrHeld
 		}
 		binding, err := c.Bindings.LoadRetained(spec.Descriptor.Slug)
@@ -226,8 +238,12 @@ func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expecte
 	return proof, nil
 }
 
+func (r continuation) provedTeamLead() bool {
+	return r.Owner != nil && (r.Phase == InputProved || r.Phase == ForkProved && r.Spec.isWholeTeamFork())
+}
+
 func (r continuation) verifyTeamBinding(ctx context.Context, binding session.BackendBinding, verify TeamBindingRead) error {
-	if r.Phase != InputProved || r.Owner == nil || verify == nil || len(binding.Conversations) == 0 {
+	if !r.provedTeamLead() || verify == nil || len(binding.Conversations) == 0 {
 		return ErrHeld
 	}
 	ready := readyBinding(r.Spec, *r.Owner)

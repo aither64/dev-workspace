@@ -40,7 +40,7 @@ type continuation struct {
 }
 
 func (r continuation) sizeLimit() int {
-	if r.Phase == InputProved && r.Resume != nil {
+	if r.Resume != nil && (r.Phase == InputProved || r.Phase == ForkProved && r.Spec.isWholeTeamFork()) {
 		request := r.Resume.Request
 		linked := r.Schema == 4 && request.Cold == nil && request.Archive != nil && request.Archive.Valid() ||
 			r.Schema == 5 && request.Archive == nil && request.Cold != nil &&
@@ -93,6 +93,7 @@ func (r continuation) validate(spec Spec) error {
 			r.Supervisor.BootID != r.Running.BootID || r.Supervisor.InvocationID != r.Running.InvocationID ||
 			r.Supervisor.PID != r.Running.MainPID)) ||
 		(requireOwner && !ownerMatches(*r.Owner, *r.Supervisor)) ||
+		(requireOwner && !spec.Worker.ForkRole.IsZero() && r.Owner.SessionID != spec.Worker.ForkRole.Child) ||
 		(r.Input != nil && !inputMatches(*r.Input, spec.InitialOperationID)) {
 		return ErrConflict
 	}
@@ -117,8 +118,11 @@ func (r continuation) validate(spec Spec) error {
 func (r continuation) custody() LeadCustody {
 	proof := LeadCustody{Spec: r.Spec, Phase: r.Phase}
 	if r.Phase == ForkProved {
-		seed := r.Spec.Worker.Fork
-		proof.forkOrigin = ForkWriterOrigin{Child: seed.Child, Operation: seed.Operation, SeedSHA256: r.Spec.Worker.ManagedNewV1}
+		worker := r.Spec.Worker
+		proof.forkOrigin = ForkWriterOrigin{Child: worker.Fork.Child, Operation: worker.Fork.Operation, SeedSHA256: worker.ManagedNewV1}
+		if role := worker.ForkRole; !role.IsZero() {
+			proof.forkOrigin = ForkWriterOrigin{Child: role.Child, Operation: role.Operation, SeedSHA256: role.SHA256, Role: role}
+		}
 	}
 	if r.Host != nil {
 		proof.Host = *r.Host
