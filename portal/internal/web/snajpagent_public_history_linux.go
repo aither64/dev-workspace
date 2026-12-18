@@ -285,7 +285,7 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	publicKey := snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, selected)
 	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound},
 		wrap(snajpagentPublicHistorySource{Source: source, store: store, inputs: inputs,
-			initialSequence: origin.Sequence}), publicKey)
+			initialSequence: origin.Sequence, lead: lead}), publicKey)
 	if err != nil {
 		closeStore()
 		return snajpagentOpenedPublicHistory{}, err
@@ -347,6 +347,7 @@ type snajpagentPublicInput struct {
 	claim       inputdelivery.ManagedClaim
 	predecessor inputdelivery.ManagedFrontier
 	textSHA256  string
+	steerTurn   string
 }
 
 type snajpagentPublicHistorySource struct {
@@ -354,6 +355,7 @@ type snajpagentPublicHistorySource struct {
 	store           *inputdelivery.ManagedStore
 	inputs          map[uint64]snajpagentPublicInput
 	initialSequence uint64
+	lead            *snajpagentHistoryLead
 }
 
 func (s snajpagentPublicHistorySource) ReadHistoryPage(ctx context.Context, req history.PageRequest) (history.NativePage, error) {
@@ -365,16 +367,26 @@ func (s snajpagentPublicHistorySource) ReadHistoryPage(ctx context.Context, req 
 		if row.Role != "user" {
 			continue
 		}
-		if row.Input.Sequence == s.initialSequence {
+		seq := row.Input.Sequence
+		eventPrefix := "event/" + strconv.FormatUint(seq, 10) + "/"
+		if seq == s.initialSequence && row.ID == eventPrefix+"input_received" {
 			continue
 		}
-		input, ok := s.inputs[row.Input.Sequence]
+		input, ok := s.inputs[seq]
 		if !ok {
 			return history.NativePage{}, sessionlaunch.ErrHeld
 		}
 		delivery, err := s.store.Claimed(ctx, input.claim)
 		if err != nil || delivery.InputProof.State != inputdelivery.ManagedProofAccepted ||
-			delivery.InputProof.Sequence != row.Input.Sequence ||
+			delivery.InputProof.Sequence != seq || row.ID != eventPrefix+delivery.InputProof.Event {
+			return history.NativePage{}, sessionlaunch.ErrHeld
+		}
+		if input.steerTurn != "" {
+			current, err := snajpagentPublicSteerInput(s.lead, delivery)
+			if err != nil || current != input {
+				return history.NativePage{}, sessionlaunch.ErrHeld
+			}
+		} else if delivery.Key.Kind != inputdelivery.ManagedDirect || delivery.InputProof.Event != "input_received" ||
 			inputdelivery.ManagedTextSHA256(delivery.Intent.Wire) != input.textSHA256 {
 			return history.NativePage{}, sessionlaunch.ErrHeld
 		}
@@ -425,6 +437,15 @@ func readSnajpagentPublicInputs(ctx context.Context, lead *snajpagentHistoryLead
 	}
 	if err := store.ReadComposer(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
 		if !inScope(row) || row.InputProof.State == inputdelivery.ManagedProofRefused {
+			return true
+		}
+		if row.Intent.ComposerAction == inputdelivery.ComposerSteer {
+			input, err := snajpagentPublicSteerInput(lead, row)
+			seq := row.InputProof.Sequence
+			if _, duplicate := inputs[seq]; err != nil || duplicate || seq <= sequence || seq > bound.Sequence {
+				return false
+			}
+			inputs[seq] = input
 			return true
 		}
 		var detail snajpagentComposerDetail
@@ -497,6 +518,51 @@ func snajpagentPublicDirectInput(lead *snajpagentHistoryLead, row inputdelivery.
 		textSHA256: inputdelivery.ManagedTextSHA256(row.Intent.Wire)}, receipt.Sequence, nil
 }
 
+// Operator Steer is scoped to an open turn, so its accepted event can be
+// later than the next event at the offered frontier.
+func snajpagentPublicSteerInput(lead *snajpagentHistoryLead, row inputdelivery.ManagedAttempt) (snajpagentPublicInput, error) {
+	var zero snajpagentPublicInput
+	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
+	intent, proof, claim := row.Intent, row.InputProof, row.Claim
+	var detail snajpagentComposerDetail
+	var evidence snajpagentDirectProofDetail
+	if row.Key.Kind != inputdelivery.ManagedComposer || row.Key.Session != ref.Session ||
+		row.Key.Member != ref.Member || row.Key.Conversation != ref.Incarnation ||
+		row.Validate(ref.Session.Workspace) != nil || !row.InputIssued || row.Retired || claim == nil ||
+		claim.SessionID != owner.SessionID || claim.InstanceID != owner.InstanceID ||
+		intent.ComposerAction != inputdelivery.ComposerSteer || intent.BindingRevision != lead.originalBinding.Revision ||
+		proof.State != inputdelivery.ManagedProofAccepted || proof.Event != "steering_added" || proof.Sequence <= intent.Frontier.Sequence ||
+		json.Unmarshal(intent.Detail, &detail) != nil || json.Unmarshal(proof.Detail, &evidence) != nil ||
+		detail.Schema != 1 || detail.Queue != nil || detail.Boot != owner.BootID || detail.PID != owner.PID ||
+		detail.Start != owner.StartTicks || detail.ReceiptID != lead.receipt.ReceiptID ||
+		detail.ReceiptSHA256 != lead.audience.receiptSHA256 || evidence.Schema != 1 || evidence.Diagnostic != "" ||
+		detail.StopOperation != "" && !snajpagentNativeID.MatchString(detail.StopOperation) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	recorded, request := detail.Settings, lead.receipt.Request
+	if !recorded.valid() || recorded.NativeDirect || recorded.PrimaryDaybreak ||
+		recorded.ConfigDigest != lead.custody.Spec.Worker.ConfigDigest ||
+		recorded.Provider != string(request.Profile) || recorded.HostProvider != request.HostProvider ||
+		recorded.Model != request.Model || recorded.Effort != request.Effort {
+		return zero, sessionlaunch.ErrHeld
+	}
+	canonical, err := json.Marshal(detail)
+	accepted, proofErr := json.Marshal(evidence)
+	if err != nil || proofErr != nil || !bytes.Equal(canonical, intent.Detail) || !bytes.Equal(accepted, proof.Detail) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	text := intent.Wire
+	// Native Steer accepts an escaped leading slash and commits one fewer slash.
+	if strings.HasPrefix(text, "/") {
+		if !strings.HasPrefix(text, "//") {
+			return zero, sessionlaunch.ErrHeld
+		}
+		text = text[1:]
+	}
+	return snajpagentPublicInput{claim: *claim, predecessor: intent.Frontier,
+		textSHA256: inputdelivery.ManagedTextSHA256(text), steerTurn: intent.TurnID}, nil
+}
+
 func snajpagentPublicInputDigest(initialSeq uint64, initialSHA256 string, inputs map[uint64]snajpagentPublicInput) string {
 	ordered := make([]uint64, 0, len(inputs))
 	for seq := range inputs {
@@ -507,7 +573,11 @@ func snajpagentPublicInputDigest(initialSeq uint64, initialSHA256 string, inputs
 	fmt.Fprintf(digest, "%d:%s\n", initialSeq, initialSHA256)
 	for _, seq := range ordered {
 		input := inputs[seq]
-		fmt.Fprintf(digest, "%d:%d:%s:%s\n", seq, input.predecessor.End, input.predecessor.SHA256, input.textSHA256)
+		if input.steerTurn != "" {
+			fmt.Fprintf(digest, "steer:%d:%s:%s:%s\n", seq, input.steerTurn, input.claim.RequestID, input.textSHA256)
+		} else {
+			fmt.Fprintf(digest, "%d:%d:%s:%s\n", seq, input.predecessor.End, input.predecessor.SHA256, input.textSHA256)
+		}
 	}
 	return hex.EncodeToString(digest.Sum(nil))
 }

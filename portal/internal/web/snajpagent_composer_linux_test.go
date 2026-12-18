@@ -317,7 +317,7 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 	case "closed":
 		status, sequence, answer = "idle", 101, "Completed answer [masked]"
 	case "sent":
-		sequence, answer = 102, "Completed answer [masked]"
+		sequence, answer = 108, "Completed answer [masked]"
 	case "strict":
 		status, sequence, answer = "idle", 110, "**Strict answer** after `queued` input"
 	default:
@@ -370,6 +370,7 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 			if stage == "sent" {
 				page.Rows = append(page.Rows,
 					history.Row{ID: "event/102/input_received", Role: "user", Text: "Follow up"},
+					history.Row{ID: "event/105/steering_added", Role: "user", Text: "Steered [masked]"},
 					history.Row{ID: strings.Repeat("e", 32) + "/0", Role: "assistant", Text: "Next reply"})
 			}
 		default:
