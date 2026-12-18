@@ -1887,7 +1887,7 @@ module DevSession
       native_binding = binding && binding['backend'] == 'snajpagent'
       if receipt
         schema, request = receipt.values_at('schema', 'request')
-        unless schema.is_a?(Integer) && (1..8).cover?(schema) && receipt['workspace'] == workspace &&
+        unless schema.is_a?(Integer) && (1..9).cover?(schema) && receipt['workspace'] == workspace &&
                request.is_a?(Hash) && request['slug'] == slug
           raise Error, 'invalid attach receipt identity'
         end

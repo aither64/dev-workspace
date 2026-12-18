@@ -649,6 +649,56 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_managed_attach_ruby_dispatch_requires_valid_full_new_evidence
+    with_managed_attach_fixture do |fixture|
+      receipt_path, binding_path, slug = fixture.values_at(:receipt, :binding, :slug)
+      receipt = JSON.parse(File.read(receipt_path))
+      binding = JSON.parse(File.read(binding_path))
+      binding['revision'] = 5
+      binding.fetch('conversations') << {
+        'address' => 'reviewer0', 'incarnation' => '1' * 64, 'state' => 'ready', 'native_id' => '2' * 32
+      }
+      File.write(binding_path, JSON.generate(binding))
+
+      request = receipt.fetch('request').merge(
+        'initialInput' => {'text' => 'Fixture input'},
+        'team' => {
+          'preset' => {'id' => 'delegated', 'catalogDigest' => 'a' * 64, 'teamDigest' => 'b' * 64,
+                       'members' => [{'address' => 'reviewer0'}]},
+          'addIds' => ['11111111-1111-4111-8111-111111111111'], 'leadContextSha256' => 'c' * 64
+        }
+      )
+      identity = receipt.fetch('snajpagent').merge('ircControlVersion' => 2)
+      receipt.merge!('schema' => 9, 'request' => request, 'snajpagent' => identity)
+      File.write(receipt_path, JSON.generate(receipt))
+
+      [nil, 'reviewer0'].each do |member|
+        args = ['--as-is', slug]
+        args += ['--member', member] if member
+        status, output = run_managed_attach_fixture(fixture, args)
+        assert_equal(0, status.exitstatus, output)
+        evidence = JSON.parse(File.read(fixture.fetch(:evidence)))
+        assert_equal(%w[snajpagent-runtime attach-lead], evidence.fetch('command'))
+        assert_equal(member.to_s, evidence.fetch('options')['--member'].to_s)
+        assert(evidence.fetch('same_lock'))
+        assert(evidence.fetch('shared_lock'))
+        File.unlink(fixture.fetch(:evidence))
+      end
+
+      [
+        receipt.merge('schema' => 10),
+        receipt.merge('request' => request.reject { |key, _| key == 'team' }),
+        receipt.merge('snajpagent' => identity.merge('ircControlVersion' => 1))
+      ].each do |invalid|
+        File.write(receipt_path, JSON.generate(invalid))
+        status, output = run_managed_attach_fixture(fixture, ['--as-is', slug, '--member', 'reviewer0'])
+        assert_equal(1, status.exitstatus, output)
+        assert_includes(output, 'attach evidence is unavailable or conflicting')
+        refute_path_exists(fixture.fetch(:evidence))
+      end
+    end
+  end
+
   def test_managed_attach_ruby_dispatch_refuses_ambiguous_disabled_and_unavailable_targets
     with_managed_attach_fixture do |fixture|
       workspace, slug, marker = fixture.values_at(:workspace, :slug, :marker)
