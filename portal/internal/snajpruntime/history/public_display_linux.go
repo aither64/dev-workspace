@@ -11,6 +11,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
 // PublicDisplayAdmission is bound by the caller to the original fixed mixed
@@ -30,12 +31,18 @@ type PublicDisplayAdmission struct {
 }
 
 type publicDisplaySetup struct {
-	Config             string          `json:"config"`
-	ConfigSHA256       string          `json:"config_sha256"`
-	AuthDir            string          `json:"auth_dir"`
-	AuthDirectory      protectedFileID `json:"auth_directory"`
-	AuthRevisionSHA256 string          `json:"auth_revision_sha256"`
-	InitialSeq         uint64          `json:"initial_seq"`
+	Config             string                  `json:"config"`
+	ConfigSHA256       string                  `json:"config_sha256"`
+	AuthDir            string                  `json:"auth_dir"`
+	AuthDirectory      protectedFileID         `json:"auth_directory"`
+	AuthRevisionSHA256 string                  `json:"auth_revision_sha256"`
+	InitialSeq         uint64                  `json:"initial_seq"`
+	Room               *publicDisplayRoomSetup `json:"room,omitempty"`
+}
+
+type publicDisplayRoomSetup struct {
+	Instance string         `json:"instance"`
+	Route    map[string]any `json:"route"`
 }
 
 const publicDisplayMode = "display"
@@ -43,29 +50,41 @@ const publicDisplayMode = "display"
 // PublicDisplaySource starts no worker and returns only the native reader's
 // separately proved projection. It retains neither mutation nor final proof.
 func (p *HelperPool) PublicDisplaySource(admission PublicDisplayAdmission) (Source, error) {
+	source, err := p.openPublicDisplaySource(admission, nil)
+	if err != nil {
+		return nil, err
+	}
+	return source, nil
+}
+
+func (p *HelperPool) openPublicDisplaySource(admission PublicDisplayAdmission, room *publicDisplayRoomSetup) (publicDisplaySource, error) {
 	if !canonicalPath(admission.Config) || !canonicalPath(admission.AuthDir) ||
 		!lowerHex(admission.ConfigSHA256, 64) || !lowerHex(admission.InputSHA256, 64) || admission.AuthDirectory.Inode == 0 ||
 		!lowerHex(admission.AuthRevisionSHA256, 64) || admission.Startup.Valid() {
-		return nil, ErrSourceLost
+		return publicDisplaySource{}, ErrSourceLost
 	}
 	source, err := p.openLiveProtectedSource(admission.ProtectedAdmission,
 		protectedScope{paging: true, turns: true}, admission.ActivePin, admission.Reader)
 	if err != nil {
-		return nil, err
+		return publicDisplaySource{}, err
 	}
+	return preparePublicDisplayScope(source.source, admission, room)
+}
+
+func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmission, room *publicDisplayRoomSetup) (publicDisplaySource, error) {
 	setup, err := json.Marshal(publicDisplaySetup{
 		Config: admission.Config, ConfigSHA256: admission.ConfigSHA256,
 		AuthDir: admission.AuthDir, AuthDirectory: protectedIdentity(admission.AuthDirectory),
-		AuthRevisionSHA256: admission.AuthRevisionSHA256, InitialSeq: admission.InitialSequence,
+		AuthRevisionSHA256: admission.AuthRevisionSHA256, InitialSeq: admission.InitialSequence, Room: room,
 	})
 	if err != nil || len(setup)+1 > helperSetupBytes {
-		return nil, ErrSourceLost
+		return publicDisplaySource{}, ErrSourceLost
 	}
-	helper := source.source
 	helper.startup = append(setup, '\n')
 	helper.key.mode = publicDisplayMode
 	helper.key.redactionHash = sha256.Sum256(setup)
 	helper.member.display = true
+	helper.member.room = room != nil
 	return publicDisplaySource{helper: helper, inputSHA256: admission.InputSHA256}, nil
 }
 
@@ -113,6 +132,58 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 			return NativePage{}, err
 		}
 		return decodePublicDisplayPage(fields, page.Target, page.Watermark, req, scope.initial.Sequence)
+	})
+}
+
+// ReadPublicRoom uses the separate display lane for an already admitted lead
+// room. The caller must keep exact room and journal custody through publication.
+func (p *HelperPool) ReadPublicRoom(ctx context.Context, admission PublicDisplayAdmission, owner sessionview.Identity,
+	route sessionview.IRCRoute, before uint64, pin *ownerlaunch.ExactHistoryJournalPin,
+) (sessionview.IRCPage, error) {
+	if pin == nil || pin.Idle != admission.Pin || pin.Active != admission.ActivePin || route.Room != "#team" || route.Identity != "operator" || route.Peer != "" {
+		return sessionview.IRCPage{}, ErrSourceLost
+	}
+	source, err := p.openPublicDisplaySource(admission, &publicDisplayRoomSetup{Instance: owner.InstanceID, Route: route.WireFields()})
+	if err != nil {
+		return sessionview.IRCPage{}, err
+	}
+	source.helper.checkPagingPin = pin.Recheck
+	return source.readRoom(ctx, owner, route, before)
+}
+
+func (source publicDisplaySource) readRoom(ctx context.Context, owner sessionview.Identity, route sessionview.IRCRoute, before uint64) (sessionview.IRCPage, error) {
+	helper := source.helper
+	snapshot, bound := helper.key.protected.source, helper.pagingBound
+	if snapshot.Owner.SessionID != owner.SessionID || snapshot.Owner.InstanceID != owner.InstanceID || before > bound.Sequence {
+		return sessionview.IRCPage{}, ErrSourceLost
+	}
+	req := publicDisplayRequest{Watermark: helperWatermark(bound), Directory: protectedIdentity(snapshot.Directory),
+		Journal: protectedIdentity(snapshot.Journal), Through: bound.Sequence, Before: before, InputSHA: source.inputSHA256}
+	// IRC Before is an exclusive position in the exact current signed journal,
+	// so a request can open a fresh bounded scan after helper eviction.
+	return runHelper(ctx, helper, false, func(slot *helperSlot) (sessionview.IRCPage, error) {
+		fields, err := slot.child.exchangeProtected(req)
+		if err != nil {
+			return sessionview.IRCPage{}, err
+		}
+		var kind string
+		if fields.read("type", &kind) && (kind == "coverage_hold" || kind == "error") {
+			return sessionview.IRCPage{}, protectedRefusal(fields, kind)
+		}
+		page, err := sessionview.DecodeIRCReadReply(fields, owner, route, sessionview.DirectWatermark(bound), before)
+		if err != nil {
+			return sessionview.IRCPage{}, err
+		}
+		if len(page.Rows) > MaxEntries {
+			return sessionview.IRCPage{}, ErrInvalidPage
+		}
+		for _, row := range page.Rows {
+			if row.Direction != "incoming" ||
+				(row.Kind != "history_ready" && (row.Kind != "message" && row.Kind != "notice" || row.Stream == "")) {
+				return sessionview.IRCPage{}, ErrInvalidPage
+			}
+		}
+		return page, nil
 	})
 }
 

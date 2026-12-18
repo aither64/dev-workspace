@@ -80,7 +80,7 @@ func TestRetainedIRCReadNegotiatesExactModeAndCut(t *testing.T) {
 		{name: "no read echo", feature: true, route: local, mutate: func(reply wireObject) { delete(reply, "retained") }, want: ErrProtocol},
 		{name: "noninteger echo", feature: true, route: local, mutate: func(reply wireObject) { reply["retained"] = true }, want: ErrProtocol},
 		{name: "live response changed mode", live: true, route: local, mutate: func(reply wireObject) { reply["retained"] = 1 }, want: ErrProtocol},
-		{name: "reply changed route", feature: true, route: local, mutate: func(reply wireObject) { reply["route"] = second.fields() }, want: ErrProtocol},
+		{name: "reply changed route", feature: true, route: local, mutate: func(reply wireObject) { reply["route"] = second.WireFields() }, want: ErrProtocol},
 		{name: "reply changed boundary", feature: true, route: local, mutate: func(reply wireObject) {
 			reply["watermark"] = DirectWatermark{Sequence: cut.Sequence + 1, End: cut.End, SHA256: cut.SHA256}
 		}, want: ErrProtocol},
@@ -100,7 +100,7 @@ func TestRetainedIRCReadNegotiatesExactModeAndCut(t *testing.T) {
 				state := nativeState(int(cut.Sequence), int(cut.End), cut.SHA256, false)
 				queries := make([]wireObject, 0, 3)
 				for _, route := range []IRCRoute{local, second, agent} {
-					queries = append(queries, wireObject{"endpoint": endpoint, "route": route.fields(),
+					queries = append(queries, wireObject{"endpoint": endpoint, "route": route.WireFields(),
 						"connected": wireObject{"agent": nil, "operator": false}})
 				}
 				state["state"].(wireObject)["queries"] = queries
@@ -110,9 +110,9 @@ func TestRetainedIRCReadNegotiatesExactModeAndCut(t *testing.T) {
 					return
 				}
 				request := wireObject{"type": "irc_read", "session": testSession, "instance": testInstance, "watermark": cut,
-					"route": tc.route.fields(), "before": 8}
+					"route": tc.route.WireFields(), "before": 8}
 				reply := wireObject{"type": "irc_read", "status": "ok", "session": testSession, "instance": testInstance,
-					"watermark": cut, "route": tc.route.fields(), "rows": []IRCRow{}, "next_before": 4, "more": true}
+					"watermark": cut, "route": tc.route.WireFields(), "rows": []IRCRow{}, "next_before": 4, "more": true}
 				if !tc.live {
 					request["retained"], reply["retained"] = 1, 1
 				}

@@ -3,10 +3,16 @@
 package history
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
 func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
@@ -126,4 +132,103 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPublicRoomDisplayUsesSeparateHelperAndCurrentCutForOlder(t *testing.T) {
+	pool := NewHelperPool()
+	t.Cleanup(pool.Close)
+	fixture := fakeAdmission(t, "public-room")
+	bound := pagingTestBound(44)
+	bind := func(room *publicDisplayRoomSetup) publicDisplaySource {
+		t.Helper()
+		helper := pagingTestSource(t, pool, fixture, bound)
+		source, err := preparePublicDisplayScope(helper, PublicDisplayAdmission{
+			InputSHA256: strings.Repeat("a", 64), ProtectedAdmission: ProtectedAdmission{InitialSequence: 2},
+		}, room)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return source
+	}
+	room := sessionview.IRCRoute{Endpoint: "team/" + strings.Repeat("1", 32), Room: "#team", Identity: "operator",
+		Generation: 1, Connection: strings.Repeat("2", 32), Conversation: strings.Repeat("3", 32), Membership: strings.Repeat("4", 32)}
+	owner := sessionview.Identity{SessionID: fixture.Conversation.NativeID, InstanceID: protectedInstance}
+	messageRequest := PageRequest{Target: fixture.Conversation, Watermark: bound, Before: bound.Sequence + 1}
+	readMessages := func() {
+		t.Helper()
+		if _, err := bind(nil).ReadHistoryPage(t.Context(), messageRequest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readRoom := func(before uint64) sessionview.IRCPage {
+		t.Helper()
+		page, err := bind(&publicDisplayRoomSetup{Instance: owner.InstanceID, Route: room.WireFields()}).readRoom(t.Context(), owner, room, before)
+		if err != nil || len(page.Rows) != 1 || page.Rows[0].Text != "Team [masked]" {
+			t.Fatalf("room read returned %d rows: %v", len(page.Rows), err)
+		}
+		return page
+	}
+	readMessages()
+	newest := readRoom(0)
+	if !newest.More || newest.NextBefore != 20 {
+		t.Fatalf("room cursor: %d, %t", newest.NextBefore, newest.More)
+	}
+	readMessages()
+	if older := readRoom(newest.NextBefore); older.More || older.Rows[0].Seq >= newest.NextBefore {
+		t.Fatal("older room page used a different journal cut")
+	}
+	room.Generation++
+	readRoom(newest.NextBefore)
+	log := traffic(t, fixture)
+	if strings.Count(log, "display-messages\n") != 1 || strings.Count(log, "display-room\n") != 2 ||
+		strings.Count(log, "public-read 44 20\n") != 2 {
+		t.Fatalf("unexpected helper starts or misses: %q", log)
+	}
+}
+
+func fakePublicRoomDisplay(dotdir, session string) int {
+	input, output := bufio.NewScanner(os.Stdin), json.NewEncoder(os.Stdout)
+	var setup publicDisplaySetup
+	if !input.Scan() || json.Unmarshal(input.Bytes(), &setup) != nil {
+		return 2
+	}
+	log, err := os.OpenFile(filepath.Join(dotdir, "traffic"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return 2
+	}
+	defer log.Close()
+	if setup.Room == nil {
+		fmt.Fprintln(log, "display-messages")
+	} else {
+		fmt.Fprintln(log, "display-room")
+	}
+	if output.Encode(map[string]any{"type": "display_ready", "session": session}) != nil {
+		return 2
+	}
+	for input.Scan() {
+		var req publicDisplayRequest
+		if json.Unmarshal(input.Bytes(), &req) != nil || req.Through != req.Watermark.Sequence || req.Timing != 0 {
+			return 2
+		}
+		fmt.Fprintf(log, "public-read %d %d\n", req.Through, req.Before)
+		if setup.Room == nil {
+			if output.Encode(map[string]any{"type": "protected_public_page", "session": session, "request": req,
+				"page_watermark": req.Watermark, "rows": []Row{}, "next_before": 0, "more": false, "final_id": nil}) != nil {
+				return 2
+			}
+			continue
+		}
+		row := sessionview.IRCRow{Seq: 20, Kind: "message", Stream: strings.Repeat("a", 32),
+			Sequence: 2, Nick: "lead", Text: "Team [masked]", Direction: "incoming", State: "none"}
+		var next uint64 = 20
+		if req.Before != 0 {
+			row.Seq, row.Sequence, next = 11, 1, 0
+		}
+		if output.Encode(map[string]any{"type": "irc_read", "status": "ok", "session": session, "instance": setup.Room.Instance,
+			"route": setup.Room.Route, "watermark": req.Watermark, "rows": []sessionview.IRCRow{row},
+			"next_before": next, "more": next != 0}) != nil {
+			return 2
+		}
+	}
+	return 0
 }
