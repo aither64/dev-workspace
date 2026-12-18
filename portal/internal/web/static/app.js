@@ -9,6 +9,7 @@
   const protectedPlanOffer = Symbol("protectedPlanOffer");
   const protectedHistoryProjection = Symbol("protectedHistoryProjection");
   const protectedHistoryMarkdown = Symbol("protectedHistoryMarkdown");
+  const protectedHistoryRetry = Symbol("protectedHistoryRetry");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
   const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, readComposerFrontiers, readControllerAttached, readResponseReceived, readControllerBusy, readHistoryProjection, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
@@ -30,6 +31,9 @@
     options.signal?.throwIfAborted();
     if (!response.ok) { const error = new Error(data.error || `Request failed (${response.status})`); error.status = response.status; error.code = data.code; error.currentTarget = data.currentTarget; error.receiptId = data.receiptId; error.notSent = data.notSent === true; error.retryable = typeof data.retryable === "boolean" ? data.retryable : undefined; error.pending = data.pending === true; error.clientUserMessageId = data.clientUserMessageId; error.delivery = data.delivery; error.stop = data.stop;
       if (readControllerBusy) error.controllerBusy = response.headers.get("X-Workspace-Controller-Busy") === "1";
+      if (readHistoryProjection && response.status === 503) {
+        error[protectedHistoryRetry] = response.headers.get("X-Workspace-History-Retry") === "1";
+      }
       throw error;
     }
     if (readHistoryProjection && data && typeof data === "object") {
@@ -4134,7 +4138,9 @@
         } else if (error.code === "transcript_cursor_expired") {
           history.invalidateCursor();
           sync.scheduleRefresh(0);
-        } else if (error instanceof TypeError || read.error(error)?.name === "TimeoutError") {
+        } else if (publicHistory && error[protectedHistoryRetry] ||
+            error instanceof TypeError || read.error(error)?.name === "TimeoutError") {
+          planView?.clear();
           retryKind = kind;
         } else {
           loseHistory(error === changedHistory ? error.message : "Conversation backend is unavailable");
@@ -4226,7 +4232,7 @@
           const changed = error === changedHistory || error.code === "transcript_reset_required";
           if (member && (changed || denied)) {
             loseHistory("Conversation backend is unavailable");
-          } else if (changed || denied || publicHistory && error.status === 503) {
+          } else if (changed || denied || publicHistory && error.status === 503 && !error[protectedHistoryRetry]) {
             clear(error.status !== 401 && error.status !== 403);
           } else {
             displayedFrontier = "";

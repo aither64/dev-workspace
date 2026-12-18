@@ -444,7 +444,7 @@ async function checkPublicHistory(page, baseURL, slug) {
   const olderStarted = Promise.withResolvers(), releaseOlder = Promise.withResolvers();
   const strictStarted = Promise.withResolvers(), releaseStrict = Promise.withResolvers();
   const closed = row => ({...row, turnId: turn, turnStatus: "completed"});
-  let working = false, httpStage = "";
+  let working = false, httpStage = "", failOlder = true;
   const stageHeader = "X-Fixture-Public-Stage";
   const historyReply = (entries, {status = "active", cursor = null, marker = "public-v1", headers = {}, httpStatus = 200} = {}) => ({
     status: httpStatus,
@@ -471,6 +471,9 @@ async function checkPublicHistory(page, baseURL, slug) {
         await route.fulfill(historyReply([closed({...olderInput, text: "Stale strict prompt"})], {marker: null})).catch(() => {});
         return;
       case "public-older":
+        if (failOlder) return route.fulfill(historyReply([], {
+          httpStatus: 503, marker: null, headers: {"X-Workspace-History-Retry": "1"},
+        }));
         olderStarted.resolve();
         await releaseOlder.promise;
         return route.fulfill(historyReply([olderInput, {...assistant, text: "Earlier snapshot"}]));
@@ -523,6 +526,12 @@ async function checkPublicHistory(page, baseURL, slug) {
   await expect(draft).toHaveValue("Preserve this draft");
   assert.equal(await original.evaluate(node => node.closest(".message").dataset.transcriptEntryKey), originalKey);
   await older.click();
+  const retryHistory = page.getByRole("button", {name: "Retry history", exact: true});
+  await expect(retryHistory).toBeVisible();
+  await expect(original).toBeVisible();
+  await expect(draft).toHaveValue("Preserve this draft");
+  failOlder = false;
+  await retryHistory.click();
   await olderStarted.promise;
   await refresh(historyReply([input, tool, {...assistant, text: "Updated snapshot"}], {cursor: "public-older"}));
   await expect(assistantRow).toHaveText("Updated snapshot");
@@ -553,6 +562,12 @@ async function checkPublicHistory(page, baseURL, slug) {
   assert.equal(sends[0].selection, sendFrontier);
   assert.equal(sends[0].body.message, "Follow up");
 
+  await draft.fill("Keep draft during History retry");
+  await refresh(historyReply([], {httpStatus: 503, marker: null, headers: {"X-Workspace-History-Retry": "1"}}));
+  await expect(assistantRow).toHaveText(["Completed answer", "Next reply"]);
+  await expect(draft).toHaveValue("Keep draft during History retry");
+  await expect(send).toBeDisabled();
+
   for (const [label, rows, marker, httpStatus] of [
     ["missing header", finalRows, null, 200],
     ["untagged strict fallback", finalRows.map(closed), null, 200],
@@ -566,6 +581,7 @@ async function checkPublicHistory(page, baseURL, slug) {
     ["forged summary", [{...tool, summary: "Unexpected details"}], "public-v1", 200],
     ["structured tool activity", [{...tool, activity: {action: "Unexpected action"}}], "public-v1", 200],
     ["tool metadata on message", [{...input, summary: tool.summary, activity: tool.activity}], "public-v1", 200],
+    ["unproved unavailable response", finalRows, null, 503],
     ["denied response", finalRows, "public-v1", 403],
   ]) {
     await refresh(historyReply(rows, {marker, httpStatus, status: "idle", headers: {"X-Workspace-Send-Frontier": sendFrontier}}));

@@ -2348,6 +2348,37 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			result, err := display.reader.ReadPage(ctx, id, cursor)
 			if err == nil {
 				publicProjection, publicReader, publicFiles = true, candidate, display.files
+			} else if selectedReader != nil && (errors.Is(err, history.ErrHelperUnavailable) || errors.Is(err, context.DeadlineExceeded)) {
+				// Bind a retry response to the same authority as a public page.
+				// A generic refusal carries no indication about retained rows.
+				runtime.publication.RLock()
+				check := func(ctx context.Context) error {
+					selected := grant.publicReader.Load()
+					installed := s.config.SnajpagentNew
+					if ctx.Err() != nil || runtime.grants[scope] != grant || grant.audience != audience ||
+						selected == nil || *selected != candidate || installed == nil || installed.CheckOperator == nil ||
+						installed.CheckOperator(ctx) != nil {
+						return sessionlaunch.ErrHeld
+					}
+					current, err := lead.reopen(ctx, scope)
+					if err != nil || !reflect.DeepEqual(current, custody) || pinned.recheck(ctx) != nil {
+						return sessionlaunch.ErrHeld
+					}
+					currentReader, err := services.openReader(ctx, executable)
+					currentWitness, witnessErr := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, selected)
+					if err != nil || currentReader != candidate.executable || witnessErr != nil ||
+						currentWitness != candidate.witness || !display.files.unchanged() {
+						return sessionlaunch.ErrHeld
+					}
+					return ctx.Err()
+				}
+				if check(ctx) == nil && transport.boundJSON(ctx) == nil {
+					unlockPublication = runtime.publication.RUnlock
+					transport.checkPublication = check
+					transport.Header().Set("X-Workspace-History-Retry", "1")
+				} else {
+					runtime.publication.RUnlock()
+				}
 			}
 			return result, err
 		}

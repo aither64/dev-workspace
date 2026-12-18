@@ -197,6 +197,11 @@ func sampleSnajpagentPublicHistoryFiles(configPath, gatewayPath, authPath string
 		gatewayLink: gatewayLink, login: snajpagentPublicHistoryFileOf(login)}, nil
 }
 
+func (files snajpagentPublicHistoryFiles) unchanged() bool {
+	current, err := sampleSnajpagentPublicHistoryFiles(files.configPath, files.gatewayPath, files.authPath, files.directory)
+	return err == nil && current == files
+}
+
 func (s *Server) bindSnajpagentPublicHistoryPublication(transport *snajpagentHistoryTransport, grant *snajpagentHistoryGrant,
 	reader snajpagentPublicHistoryReader, files snajpagentPublicHistoryFiles,
 	readWitness func(context.Context) (snajpagentPublicHistoryWitness, error),
@@ -208,8 +213,7 @@ func (s *Server) bindSnajpagentPublicHistoryPublication(transport *snajpagentHis
 			return sessionlaunch.ErrHeld
 		}
 		witness, witnessErr := readWitness(ctx)
-		current, sourceErr := sampleSnajpagentPublicHistoryFiles(files.configPath, files.gatewayPath, files.authPath, files.directory)
-		currentProof := witnessErr == nil && witness == reader.witness && sourceErr == nil && current == files && ctx.Err() == nil
+		currentProof := witnessErr == nil && witness == reader.witness && files.unchanged() && ctx.Err() == nil
 		if currentProof && !transport.wrote && transport.status == http.StatusOK {
 			// An older in-flight page cannot reselect public History after strict Newest.
 			grant.publicReader.CompareAndSwap(nil, &reader)
