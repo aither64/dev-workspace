@@ -1934,10 +1934,10 @@
     const store = assets.createDurableAttemptStore?.({storage, key: `workspace-portal.protected-direct.${key}`, decode});
     let attempts = store?.load(), attempt = attempts?.[0] || null;
     let blocked = !attempts, active = null, draftGeneration = 0, uploads = null;
-    const show = message => {
+    const show = (message, warning = Boolean(message)) => {
       notice.textContent = message;
       notice.hidden = !message;
-      notice.classList.toggle("warning", message !== "Sent");
+      notice.classList.toggle("warning", warning);
     };
     if (blocked && form) show(storageError);
     else if (attempt) {
@@ -1965,6 +1965,7 @@
       }
     };
     const pause = () => {
+      if (active && attempt && ownsScope()) show(unknown);
       submissions.pause(); submissions.resume(); active = null;
       if (!ownsScope()) { uploads?.destroy(); uploads = null; }
       update();
@@ -1999,10 +2000,11 @@
       const read = submissions.begin(35_000);
       active = read;
       consume();
-      show(retry ? "Checking delivery…" : "Sending…");
+      show(retry ? "Checking delivery…" : "Sending…", false);
       update();
       const current = () => currentScope() && active === read && read.isCurrent();
-      const settle = (sent, busy = false) => {
+      const settle = (failure = null) => {
+        const sent = !failure;
         consume();
         const saved = store.load();
         if (!saved || JSON.stringify(saved[0]) !== JSON.stringify(original) || !store.remove(original.id)) {
@@ -2015,8 +2017,9 @@
           draftGeneration++;
           if (uploads?.ready() && sameAttemptAttachments(uploads.ids(), original.attachmentIds)) uploads.clear();
         }
-        show(sent ? "Sent" : busy && (textarea?.value || original.action === "edit") ?
-          "Another client has input control. Your draft is still here." : "The message was not sent.");
+        show(sent ? "" : failure.controllerBusy && (textarea?.value || original.action === "edit") ?
+          "Another client has input control. Your draft is still here." :
+          assets.submissionFailurePresentation({code: failure.code, notSent: true}).message);
         refresh(Boolean(original.action || original.delivery), sent, original);
       };
       let abortRead;
@@ -2033,13 +2036,13 @@
         if (receipt?.clientUserMessageId !== original.id || receipt.turnId !== (steered ? original.turn : "") ||
             receipt.steered !== steered || receipt.queuedSubmissionId) {
           show(unknown);
-        } else settle(true);
+        } else settle();
       } catch (error) {
         if (!current()) return;
         if (read.signal.aborted) show(unknown);
-        else if (error.status === 503 && error.code === "message_not_sent" && error.notSent) settle(false, error.controllerBusy);
+        else if (error.status === 503 && error.code === "message_not_sent" && error.notSent) settle(error);
         else if (error.status === 409 && error.code === "message_pending" && error.pending &&
-          error.clientUserMessageId === original.id && error.delivery === (original.delivery || "")) show("Message delivery is pending.");
+          error.clientUserMessageId === original.id && error.delivery === (original.delivery || "")) show("Message delivery is pending.", false);
         else show(unknown);
       } finally {
         read.signal.removeEventListener("abort", abortRead);
@@ -2324,7 +2327,7 @@
     return clear;
   };
 
-  const mountProtectedQueue = ({page, client, currentScope, canWrite, composer, activity}) => {
+  const mountProtectedQueue = ({page, browser, assets, client, currentScope, canWrite, composer, activity}) => {
     const panel = page.getElementById("queue-panel");
     const list = page.getElementById("queue-list");
     const notice = page.getElementById("queue-status");
@@ -2333,6 +2336,7 @@
     if (!panel || !list || !status || !retry || !client.queue) return null;
     const reads = createReadScope();
     let active = null, entries = [], editing = null, firstSeen = new Map(), pendingRefresh = false, lastRead = -Infinity;
+    let refreshNotice = null;
     const renderWait = () => {
       if (!wait) return;
       const state = activity()?.currentState;
@@ -2344,6 +2348,16 @@
       status.textContent = text;
       notice.hidden = !text;
       retry.hidden = !retryable;
+    };
+    const queueNotice = () => refreshNotice ||= assets.createRefreshNotice({document: page, window: browser, render: state => {
+      show(state.warning ? state.hasValue ?
+        "Queued messages could not be refreshed. The last result may be out of date." :
+        "Queued messages could not be loaded." : "", state.warning);
+    }});
+    const resetNotice = () => {
+      refreshNotice?.destroy();
+      refreshNotice = null;
+      show("");
     };
     const render = () => {
       list.replaceChildren();
@@ -2394,11 +2408,12 @@
       renderWait();
       composer()?.update();
     };
-    const readQueue = async (force = false) => {
+    const readQueue = async (force = false, manual = false) => {
       if (!currentScope() || active || !force && Date.now() - lastRead < refreshPolicy.activityActiveMs) return;
       lastRead = Date.now();
       const read = reads.begin(6_000);
       active = read;
+      queueNotice().begin({manual});
       retry.disabled = true;
       const current = () => active === read && currentScope() && read.isCurrent();
       let abort;
@@ -2419,17 +2434,17 @@
           entries = rows;
           render();
         } else renderWait();
-        show("");
+        queueNotice().success();
       } catch (error) {
         if (!current()) return;
-        if (error.status === 401 || error.status === 403 || error.status === 404) {
+        if (error.status === 401 || error.status === 403) {
           editing = null;
           entries = [];
           firstSeen.clear();
           render();
+          resetNotice();
         }
-        show(entries.length ? "Queued messages could not be refreshed. The last result may be out of date." :
-          "Queued messages could not be loaded.", true);
+        queueNotice().failure(read.error(error), {immediate: manual});
       } finally {
         read.signal.removeEventListener("abort", abort);
         read.finish();
@@ -2442,11 +2457,11 @@
     };
     const clear = (retired = false) => {
       reads.pause(); reads.resume(); active = null; pendingRefresh = false; lastRead = -Infinity;
-      entries = []; firstSeen.clear(); show("");
+      entries = []; firstSeen.clear(); resetNotice();
       if (retired) editing = null;
       list.replaceChildren(); panel.hidden = true; renderWait();
     };
-    retry.addEventListener("click", () => { void readQueue(true); });
+    retry.addEventListener("click", () => { void readQueue(true, true); });
     return {clear, read: readQueue, changed(sent, attempt) {
       if (sent && attempt?.action && editing?.id === attempt.selection) {
         editing = null;
@@ -3947,7 +3962,7 @@
         frontier: () => displayedFrontier, composerOffers: composerEnabled ? () => activeOffers : null, consume, refresh,
       });
       if (composerEnabled) {
-        queueView = mountProtectedQueue({page, client, currentScope: leadConversation, composer: () => composer,
+        queueView = mountProtectedQueue({page, browser, assets, client, currentScope: leadConversation, composer: () => composer,
           canWrite: Boolean(page.getElementById("message-form")), activity: () => activitySnapshot});
       }
       new browser.MutationObserver(() => {

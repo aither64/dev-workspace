@@ -83,7 +83,7 @@ async function checkDirectComposer(browser, baseURL, slug) {
   assert.equal(other.selection, frontierB);
   assert.notEqual(other.body.clientUserMessageId, original.body.clientUserMessageId);
   await answer(b, 0, 202, committed);
-  await expect(notice(b)).toHaveText("Sent");
+  await expect(notice(b)).toBeHidden();
   await expect(message(b)).toHaveValue("");
   await answer(a, 0, 409, {code: "message_pending", pending: true, delivery: ""});
   await expect(notice(a)).toHaveText("Message delivery is pending.");
@@ -94,7 +94,7 @@ async function checkDirectComposer(browser, baseURL, slug) {
   const retry = (await sends(a))[1];
   assert.deepEqual(retry, {...original, body: {...original.body, retry: true}});
   await answer(a, 1, 202, committed);
-  await expect(notice(a)).toHaveText("Sent");
+  await expect(notice(a)).toBeHidden();
   await expect(message(a)).toHaveValue("Later draft");
 
   await send(a).click();
@@ -110,7 +110,7 @@ async function checkDirectComposer(browser, baseURL, slug) {
   await count(a, 1);
   assert.deepEqual((await sends(a))[0], {...changedScopeAttempt, body: {...changedScopeAttempt.body, retry: true}});
   await answer(a, 0, 503, {code: "message_not_sent", notSent: true, retryable: false});
-  await expect(notice(a)).toHaveText("The message was not sent.");
+  await expect(notice(a)).toHaveText("The message was not sent. Try again.");
   await expect(message(a)).toHaveValue("Later draft");
 
   await send(a).click();
@@ -121,6 +121,15 @@ async function checkDirectComposer(browser, baseURL, slug) {
   await expect(message(a)).toHaveValue("Later draft");
   await expect(check(a)).toBeHidden();
   await expect(send(a)).toBeEnabled();
+
+  await a.clock.install();
+  await send(a).click();
+  await count(a, 3);
+  await answer(a, 2, 503, {code: "message_not_sent", notSent: true, retryable: true});
+  await expect(notice(a)).toHaveText("The message was not sent. Try again.");
+  await expect(message(a)).toHaveValue("Later draft");
+  await a.clock.fastForward(10_000);
+  await count(a, 3);
 
   const d = await context.newPage();
   await d.goto(url);
@@ -139,7 +148,7 @@ async function checkDirectComposer(browser, baseURL, slug) {
   const activeReply = d.waitForResponse(response => response.url().endsWith("/message"));
   await send(d).click();
   assert.equal((await activeReply).status(), 503);
-  await expect(notice(d)).toHaveText("The message was not sent.");
+  await expect(notice(d)).toHaveText("The message was not sent. Try again.");
   await expect(message(d)).toHaveValue("CLI became active");
   await expect(check(d)).toBeHidden();
 
@@ -161,7 +170,7 @@ async function checkDirectComposer(browser, baseURL, slug) {
   await answer(d, 0, 404, {code: "conversation_scope_retired"});
   await expect(notice(d)).toHaveText("Checking delivery…");
   await answer(d, 1, 202, committed);
-  await expect(notice(d)).toHaveText("Sent");
+  await expect(notice(d)).toBeHidden();
   await expect(message(d)).toHaveValue("Edited while sending");
   await expect(check(d)).toBeHidden();
   await expect(d.locator("#transcript .message")).toHaveCount(2);
@@ -192,6 +201,7 @@ async function checkProtectedComposer(page, baseURL, slug) {
   page.setDefaultTimeout(5000);
   let activityReads = 0;
   let queueReads = 0;
+  let queueFailure = 0;
   const timelyQueue = Promise.withResolvers();
   let queued = [{id: "e".repeat(64), text: "literal <em>queued</em>", editable:true}];
   const turn = "d".repeat(32), threadId = "a".repeat(32);
@@ -208,10 +218,10 @@ async function checkProtectedComposer(page, baseURL, slug) {
         {itemId: `${turn}/0`, kind: "agentMessage", text: "Completed response", turnId: turn, turnStatus: "completed"},
       ] : [{itemId: "event/12/input_received", kind: "userMessage", text: "First message"}]}});
   });
-  await page.route("**/activity", route => {
+  await page.route("**/activity", async route => {
     activityReads++;
     bound ||= /^[0-9a-f]{64}$/.test(route.request().headers()["x-workspace-conversation-scope"]);
-    const observedAtMs = Date.now();
+    const observedAtMs = await page.evaluate(() => Date.now());
     const timing = measured ? {startedAtMs: observedAtMs - 12_000, stateSinceMs: observedAtMs - 6_000,
       coverageStartMs: observedAtMs - 20_000, coverageComplete: true, workingMs: 12_000,
       idleMs: 6000, countsComplete: true, messages: 1, toolCalls: 2} : {};
@@ -228,6 +238,7 @@ async function checkProtectedComposer(page, baseURL, slug) {
         await timelyQueue.promise;
         break;
     }
+    if (queueFailure) return route.fulfill({status: queueFailure, json: {error: "Queue unavailable"}});
     return route.fulfill({json: queued});
   });
   const reply = (route, operation) => {
@@ -243,6 +254,7 @@ async function checkProtectedComposer(page, baseURL, slug) {
   };
   await page.route("**/message", route => reply(route, "message"));
   await page.route("**/queue/mutate", route => reply(route, "edit queue"));
+  const firstQueue = page.waitForResponse(response => response.url().endsWith("/queue") && response.status() === 503);
   await page.goto(`${baseURL}/${slug}/`);
   const message = page.locator("#message-form textarea");
   const check = page.getByRole("button", {name: "Check delivery", exact:true});
@@ -256,10 +268,11 @@ async function checkProtectedComposer(page, baseURL, slug) {
 
   const panel = page.locator("#queue-panel");
   const queueRetry = page.locator("#queue-retry");
+  await firstQueue;
   await expect.poll(() => queueReads).toBe(1);
-  await expect(queueRetry).toBeVisible();
+  await expect(queueRetry).toBeHidden();
   await expect(panel).toBeHidden();
-  await queueRetry.click();
+  await page.clock.fastForward(5_100);
   await expect.poll(() => queueReads).toBe(2);
   timelyQueue.resolve();
   await expect(panel.getByRole("heading", {name: "Queued messages"})).toBeVisible();
@@ -269,6 +282,23 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await expect(panel.getByRole("button", {name: "Start next"})).toHaveCount(0);
   firstPage.resolve();
   await expect(page.locator("#transcript .message.user")).toHaveText("First message");
+
+  queueFailure = 404;
+  const staleQueue = page.waitForResponse(response => response.url().endsWith("/queue") && response.status() === 404);
+  await page.clock.fastForward(5_100);
+  await staleQueue;
+  await expect(panel.locator("li")).toContainText("literal <em>queued</em>");
+  await expect(queueRetry).toBeHidden();
+  await page.clock.fastForward(30_100);
+  await expect(queueRetry).toBeVisible();
+  await expect(page.locator("#queue-status span")).toHaveText(
+    "Queued messages could not be refreshed. The last result may be out of date.");
+  await expect(panel.locator("li")).toContainText("literal <em>queued</em>");
+  queueFailure = 0;
+  await queueRetry.click();
+  await expect(queueRetry).toBeHidden();
+  await expect(panel.locator("li")).toContainText("literal <em>queued</em>");
+
   await message.fill("queue work");
   try {
     await page.getByRole("button", {name:"Queue next", exact:true}).click();
@@ -441,7 +471,7 @@ async function checkPublicHistory(page, baseURL, slug) {
   await refresh(historyReply(finalRows, {status: "idle", headers: {"X-Workspace-Send-Frontier": sendFrontier}}));
   await expect(send).toBeEnabled();
   await send.click();
-  await expect(page.locator("#message-submission-status")).toHaveText("Sent");
+  await expect(page.locator("#message-submission-status")).toBeHidden();
   await refresh(newest);
   await expect(assistantRow).toHaveText(["Completed answer", "Next reply"]);
   await expect(page.getByText("Follow up", {exact: true})).toBeVisible();
@@ -518,7 +548,7 @@ async function checkPublicHistory(page, baseURL, slug) {
   await draft.fill("Follow up");
   await expect(send).toBeEnabled();
   await send.click();
-  await expect(page.locator("#message-submission-status")).toHaveText("Sent");
+  await expect(page.locator("#message-submission-status")).toBeHidden();
   assert.equal(sends.length, 2);
   assert.equal(sends[1].selection, sendFrontier);
   await refresh();
@@ -742,7 +772,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   await expect(queue).toContainText("Pending follow-up");
   await draft.fill("Start a turn");
   await send.click();
-  await expect(page.locator("#message-submission-status")).toHaveText("Sent");
+  await expect(page.locator("#message-submission-status")).toBeHidden();
   assert.equal(sends.length, 1);
   assert.equal(sends[0].frontier, sendFrontier);
   assert.equal(sends[0].body.delivery, undefined);
@@ -951,7 +981,7 @@ async function checkFileDelivery(page, baseURL, slug) {
   const second = replyToMessage();
   await check.click();
   assert.equal((await second).status(), 202);
-  await expect(page.locator("#message-submission-status")).toHaveText("Sent");
+  await expect(page.locator("#message-submission-status")).toBeHidden();
   await expect(check).toBeHidden();
   await expect(page.getByRole("textbox", {name: "Message"})).toHaveValue("Keep this newer draft");
   assert.equal(requests.length, 2);
@@ -998,7 +1028,7 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
   const reply = page.waitForResponse(response => response.url().endsWith("/message"));
   await check.press("Enter");
   assert.equal((await reply).status(), 202);
-  await expect(page.locator("#message-submission-status")).toHaveText("Sent");
+  await expect(page.locator("#message-submission-status")).toBeHidden();
   await expect(check).toBeHidden();
   assert.equal(messages.length, 1);
   assert.deepEqual(messages[0].postDataJSON(), {message: attempt.message, clientUserMessageId: attempt.id, retry: true});
