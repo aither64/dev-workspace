@@ -3610,6 +3610,8 @@
             !(tool && (key === "summary" || key === "activity"))) ||
           (entry.text !== undefined && typeof entry.text !== "string")) return false;
       if (firstInput(entry)) return true;
+      if (entry.kind === "userMessage") return typeof entry.text === "string" && entry.text.length > 0 &&
+        /^event\/[1-9][0-9]*\/steering_added$/.test(entry.itemId);
       if (entry.kind === "agentMessage") return /^[0-9a-f]{32}\/(0|[1-9][0-9]*)$/.test(entry.itemId);
       // The Go History projector gives fixed tool rows this presentation metadata.
       return tool && validToolEntry(entry) && entry.summary === "Tool" && entry.activity !== null &&

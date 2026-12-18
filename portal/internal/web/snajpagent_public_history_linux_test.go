@@ -20,8 +20,10 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"golang.org/x/sys/unix"
 )
 
@@ -85,6 +87,119 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedOrdinarySend(t *testing.T) {
 	row.InputProof.Sequence++
 	if _, _, err := snajpagentPublicDirectInput(lead, row); err == nil {
 		t.Fatal("commit at a different frontier was accepted")
+	}
+}
+
+func TestSnajpagentPublicInputWitnessBindsAcceptedSteer(t *testing.T) {
+	ctx := t.Context()
+	owner := ownerlaunch.Owner{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32), PID: 13,
+		StartTicks: 99, BootID: "12345678-2222-4222-8222-123456789012"}
+	ref := agentbackend.ConversationRef{
+		Session: agentbackend.SessionRef{Workspace: "/fixture", Slug: "2026-12-17-fixture", Incarnation: strings.Repeat("f", 64)},
+		Backend: snajpagentNewBackend, Member: "lead", Incarnation: strings.Repeat("e", 64), NativeID: owner.SessionID,
+	}
+	origin, requestID, turn := strings.Repeat("1", 32), strings.Repeat("2", 32), strings.Repeat("3", 32)
+	config := strings.Repeat("a", 64)
+	lead := &snajpagentHistoryLead{
+		audience: snajpagentHistoryAudience{handle: agentbackend.ExecutionHandle{Conversation: ref}, receiptSHA256: strings.Repeat("c", 64)},
+		custody: sessionlaunch.LeadCustody{Owner: owner, Phase: sessionlaunch.InputProved,
+			Input: sessionview.Receipt{RequestID: origin, Status: sessionview.Committed, Event: "input_received", Sequence: 3},
+			Spec:  sessionlaunch.Spec{InitialOperationID: origin, Worker: supervisor.WorkerRequest{ConfigDigest: config}}},
+		receipt: snajpagentCreationReceipt{ReceiptID: strings.Repeat("d", 64),
+			Request: snajpagentNewRequest{Kind: "new", HostProvider: "gateway-fixture", Profile: providerconfig.Gateway, Model: "test-model", Effort: "high",
+				InitialInput: snajpagentInitialInput{Text: "Synthetic initial input", WireSHA256: planDigest("Synthetic initial input")}}},
+	}
+	lead.originalBinding.Revision = 4
+	detail, err := json.Marshal(snajpagentComposerDetail{Schema: 1, Boot: owner.BootID, PID: owner.PID, Start: owner.StartTicks,
+		ReceiptID: lead.receipt.ReceiptID, ReceiptSHA256: lead.audience.receiptSHA256,
+		Settings: snajpagentSavedSelection{ConfigDigest: config, HostProvider: "gateway-fixture", Provider: string(providerconfig.Gateway),
+			Model: "test-model", Effort: "high"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wire = "//fixture command"
+	const external = "23456789-2222-4222-8222-123456789012"
+	reserved := inputdelivery.ManagedAttempt{
+		Schema: 1, Key: inputdelivery.ManagedKey{Kind: inputdelivery.ManagedComposer, Session: ref.Session,
+			Member: ref.Member, Conversation: ref.Incarnation, ExternalID: external},
+		Claim: &inputdelivery.ManagedClaim{SessionID: owner.SessionID, InstanceID: owner.InstanceID, RequestID: requestID},
+		Intent: inputdelivery.ManagedIntent{Mode: inputdelivery.ManagedComposer, ComposerAction: inputdelivery.ComposerSteer,
+			Caller: ref.Member, Target: ref.Incarnation, Incarnation: ref.Incarnation, BindingRevision: 4, ControllerGeneration: 7,
+			Selection: strings.Repeat("b", 64), Operation: external, Wire: wire, TurnID: turn, TextSHA256: planDigest(wire), Detail: detail,
+			Frontier: inputdelivery.ManagedFrontier{Sequence: 11, End: 6400, SHA256: strings.Repeat("e", 64)}},
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedProvisionPath(root, ref.Session.Workspace)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := inputdelivery.ProvisionManaged(ctx, root, inputdelivery.ManagedProvisionScope{
+		WorkspaceName: "fixture", Workspace: ref.Session.Workspace, StoreVersion: 2,
+	}, func(_ context.Context, run func() error) error { return run() },
+		func(ctx context.Context, _ inputdelivery.ManagedProvisionScope) error { return ctx.Err() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(context.WithoutCancel(ctx))
+	admit := func(context.Context, inputdelivery.ManagedAttempt) error { return nil }
+	save := func(prior *inputdelivery.ManagedAttempt, next inputdelivery.ManagedAttempt) {
+		t.Helper()
+		if won, err := store.CAS(ctx, prior, next, admit); err != nil || !won {
+			t.Fatalf("save fixture: won=%t error=%v", won, err)
+		}
+	}
+	save(nil, reserved)
+	issued := reserved
+	issued.InputIssued = true
+	save(&reserved, issued)
+	bound := history.Watermark{Sequence: 20, End: 8000, SHA256: strings.Repeat("d", 64)}
+	if _, _, err := readSnajpagentPublicInputs(ctx, lead, bound, store); err == nil {
+		t.Fatal("unproved Steer supplied public history")
+	}
+	accepted := issued
+	accepted.InputProof, err = snajpagentComposerProof(issued, snajpagentComposerReceipt{Receipt: sessionview.Receipt{
+		RequestID: requestID, Status: sessionview.Committed, Sequence: 15, Event: "steering_added",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	save(&issued, accepted)
+	inputs, digest, err := readSnajpagentPublicInputs(ctx, lead, bound, store)
+	want := planDigest(fmt.Sprintf("3:%s\nsteer:15:%s:%s:%s\n", lead.receipt.Request.InitialInput.WireSHA256, turn, requestID, planDigest(wire[1:])))
+	if err != nil || len(inputs) != 1 || digest != want {
+		t.Fatalf("wrong Steer digest: rows=%d error=%v", len(inputs), err)
+	}
+
+	native := history.Row{ID: "event/15/steering_added", Role: "user", Text: "Masked native Steer",
+		Input: history.ProtectedTurnInput{Sequence: 15}}
+	source := snajpagentPublicHistorySource{Source: protectedHistorySourceFunc(func(_ context.Context, req history.PageRequest) (history.NativePage, error) {
+		return history.NativePage{Target: req.Target, Watermark: req.Watermark, Rows: []history.Row{native}}, nil
+	}), store: store, lead: lead, inputs: inputs, initialSequence: 3}
+	page, err := source.ReadHistoryPage(ctx, history.PageRequest{Target: ref, Watermark: bound})
+	if err != nil || len(page.Rows) != 1 || page.Rows[0] != native {
+		t.Fatalf("exact masked Steer unavailable: %v", err)
+	}
+	native.ID = "event/15/input_received"
+	if _, err := source.ReadHistoryPage(ctx, history.PageRequest{Target: ref, Watermark: bound}); err == nil {
+		t.Fatal("wrong event kind accepted at an exact sequence")
+	}
+	for name, mutate := range map[string]func(*inputdelivery.ManagedAttempt){
+		"wrong turn":    func(r *inputdelivery.ManagedAttempt) { r.InputProof.TurnID = strings.Repeat("4", 32) },
+		"wrong binding": func(r *inputdelivery.ManagedAttempt) { r.Intent.BindingRevision++ },
+		"wrong owner": func(r *inputdelivery.ManagedAttempt) {
+			claim := *r.Claim
+			claim.InstanceID = strings.Repeat("4", 32)
+			r.Claim = &claim
+		},
+		"before frontier": func(r *inputdelivery.ManagedAttempt) { r.InputProof.Sequence = 9 },
+		"queued":          func(r *inputdelivery.ManagedAttempt) { r.Intent.ComposerAction = inputdelivery.ComposerEnqueue },
+	} {
+		t.Run(name, func(t *testing.T) {
+			crossed := accepted
+			mutate(&crossed)
+			if _, err := snajpagentPublicSteerInput(lead, crossed); err == nil {
+				t.Fatal("crossed Steer accepted")
+			}
+		})
 	}
 }
 

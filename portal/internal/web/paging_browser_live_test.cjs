@@ -572,6 +572,7 @@ async function checkPublicHistory(page, baseURL, slug) {
   assert.equal(sends[1].selection, sendFrontier);
   await refresh();
   await expect(assistantRow).toHaveText(["Earlier answer [masked]", "Completed answer [masked]", "Next reply"]);
+  await expect(page.getByText("Steered [masked]", {exact: true})).toHaveCount(1);
   await rereadOlder("active");
   await mountOlder("active");
   await expect(page.getByText("Oldest prompt", {exact: true})).toBeVisible();
