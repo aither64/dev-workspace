@@ -231,6 +231,79 @@ func TestPinHistoryJournal(t *testing.T) {
 	}
 }
 
+func TestPinExactRoomHistoryAfterPassiveStatus(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := workerCgroup(int32(os.Getpid()))
+	if err != nil || group == "/" {
+		t.Skipf("requires an existing non-root cgroup v2: %q, %v", group, err)
+	}
+	boot, err := currentBootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, mode                string
+		active, moved, wrongOwner bool
+	}{
+		{name: "stable idle", mode: "stable idle"},
+		{name: "stable active", mode: "stable", active: true},
+		{name: "moves before pin", mode: "timeline", active: true, moved: true},
+		{name: "moves after pin", mode: "changes after pin", active: true, moved: true},
+		{name: "wrong owner", mode: "stable", active: true, wrongOwner: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			dotdir := t.TempDir()
+			dir := filepath.Join(dotdir, "sessions", observeSession)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "journal.bin"), make([]byte, 256), 0600); err != nil {
+				t.Fatal(err)
+			}
+			owner, _ := startJournalFixture(t, executable, dir, "history "+test.mode, boot, -1)
+
+			client, peer, err := ConnectView(ctx, dotdir, executable, owner, group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := client.NextState(ctx)
+			if err != nil || state.Active != test.active || peer(ctx) != nil {
+				t.Fatalf("passive status: active %v, %v", state.Active, err)
+			}
+			client.Close()
+			cut := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
+			if test.wrongOwner {
+				owner.InstanceID = strings.Repeat("e", 32)
+			}
+			check, closePin, err := PinExactHistoryJournal(ctx, dotdir, executable, owner, group, cut)
+			if closePin != nil {
+				defer closePin()
+			}
+			if test.mode == "timeline" || test.wrongOwner {
+				if !errors.Is(err, errJournalCustody) {
+					t.Fatalf("room pin admitted a different cut or owner: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("room pin after successful status: %v", err)
+			}
+			if err := check(ctx); test.moved != errors.Is(err, errJournalCustody) || !test.moved && err != nil {
+				t.Fatalf("room publication at fixed cut: %v", err)
+			}
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			if err := check(canceled); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled room publication: %v", err)
+			}
+		})
+	}
+}
+
 func testOpenStopJournal(t *testing.T, executable, group, boot string) {
 	for _, tt := range []struct {
 		mode         string
@@ -804,7 +877,7 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 		}
 	}
 	if history {
-		active = mode != "idle" || observation > 0
+		active = mode != "stable idle" && (mode != "idle" || observation > 0)
 		turn := "dddddddddddddddddddddddddddddddd"
 		switch {
 		case mode == "timeline":
@@ -813,6 +886,8 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 			if observation == 3 {
 				turn = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 			}
+		case mode == "changes after pin" && observation > 1:
+			sequence, end = 5, 192
 		case mode == "changed turn" && observation > 0:
 			turn = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 		case mode == "unchanged end" && observation > 0:

@@ -201,21 +201,32 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		return s.publishSnajpagentRoomBoundaryStale(ctx, w, request.IRC.Boundary, check)
 	}
 	if read {
-		pin, err := ownerlaunch.PinJournal(ctx, caller.Identity.Directory, executable, owner, group)
-		if err != nil {
-			return err
-		}
-		defer pin.Close()
-		snapshot, err := pin.Snapshot()
-		if err != nil || snapshot.Sequence != watermark.Sequence || snapshot.End != watermark.End || snapshot.SHA256 != watermark.SHA256 {
-			return teamruntime.ErrSnajpagentTeamHeld
+		var recheckPin func(context.Context) error
+		if automatic {
+			recheck, release, err := ownerlaunch.PinExactHistoryJournal(ctx, caller.Identity.Directory, executable, owner, group, watermark)
+			if err != nil {
+				return err
+			}
+			defer release()
+			recheckPin = recheck
+		} else {
+			pin, err := ownerlaunch.PinJournal(ctx, caller.Identity.Directory, executable, owner, group)
+			if err != nil {
+				return err
+			}
+			defer pin.Close()
+			snapshot, err := pin.Snapshot()
+			if err != nil || snapshot.Sequence != watermark.Sequence || snapshot.End != watermark.End || snapshot.SHA256 != watermark.SHA256 {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+			recheckPin = pin.Recheck
 		}
 		page, err := client.ReadIRC(ctx, selected, watermark, request.IRC.Before)
-		if err != nil || check(ctx) != nil || pin.Recheck(ctx) != nil {
+		if err != nil || check(ctx) != nil || recheckPin(ctx) != nil {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
 		s.publishSnajpagentTeamJSON(ctx, w, snajpagentLiveIRCPage(page, boundary, automatic),
-			func(ctx context.Context) error { return errors.Join(check(ctx), pin.Recheck(ctx)) })
+			func(ctx context.Context) error { return errors.Join(check(ctx), recheckPin(ctx)) })
 		return nil
 	}
 	outcome, err := s.submitSnajpagentIRC(ctx, op, caller, owner, client, selected, request, grant, check)

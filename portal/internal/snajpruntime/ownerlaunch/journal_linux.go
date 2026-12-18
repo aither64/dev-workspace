@@ -336,6 +336,41 @@ func PinHistoryJournal(ctx context.Context, dotdir, executable string, expected 
 	return &JournalPin{journalSource: source}, nil, state, nil
 }
 
+// PinExactHistoryJournal keeps a passive room read at one cut even if its
+// owner is working. Both the initial and later observations must match it.
+func PinExactHistoryJournal(ctx context.Context, dotdir, executable string, owner Owner, cgroup string,
+	cut sessionview.DirectWatermark,
+) (recheck func(context.Context) error, release func(), err error) {
+	idle, active, state, err := PinHistoryJournal(ctx, dotdir, executable, owner, cgroup)
+	if err != nil {
+		return nil, nil, err
+	}
+	var pin interface {
+		RecheckState(context.Context) (sessionview.State, error)
+		Close()
+	} = idle
+	if active != nil {
+		pin = active
+	}
+	matches := func(state sessionview.State) bool {
+		return state.Sequence == cut.Sequence && state.End == cut.End && state.SHA256 == cut.SHA256
+	}
+	if !matches(state) {
+		pin.Close()
+		return nil, nil, errJournalCustody
+	}
+	return func(ctx context.Context) error {
+		state, err := pin.RecheckState(ctx)
+		if err != nil {
+			return err
+		}
+		if !matches(state) {
+			return errJournalCustody
+		}
+		return nil
+	}, pin.Close, nil
+}
+
 // OpenStopJournal transfers read-only files for one original live, active or
 // idle owner. The caller must close both files on every path and retain its
 // separate Stop authority and exclusion through publication. Recheck borrows
