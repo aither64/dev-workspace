@@ -1156,7 +1156,10 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   const offers = {implementer0: "1".repeat(64), implementer1: "2".repeat(64)};
   const lead = "3".repeat(32);
   const calls = [];
-  const sent = Promise.withResolvers(), delayed = Promise.withResolvers();
+  const memberDelivery = () => ({
+    sent: Promise.withResolvers(), delayed: Promise.withResolvers(), receipt: Promise.withResolvers(),
+  });
+  let firstMemberDelivery = memberDelivery();
   const history = (threadId, status) => ({threadId, status, entries: [], hasOlder: false, olderCursor: null});
   const activity = threadId => ({threadId, currentState: "idle", currentTurnId: "", observedAtMs: Date.now()});
   await page.route("**/thread/page**", route => route.fulfill({json: history(lead, "idle"),
@@ -1180,9 +1183,12 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
     assert.equal(request.headers()["x-workspace-send-frontier"], offers[address]);
     const body = request.postDataJSON();
     calls.push({address, body});
-    if (!body.retry && address === "implementer0") {
-      sent.resolve();
-      await delayed.promise;
+    if (address === "implementer0") {
+      if (body.retry) await firstMemberDelivery.receipt.promise;
+      else {
+        firstMemberDelivery.sent.resolve();
+        await firstMemberDelivery.delayed.promise;
+      }
     }
     await route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}})
       .catch(error => { if (body.retry || address !== "implementer0") throw error; });
@@ -1199,12 +1205,12 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   await editor.fill("Only first member");
   await expect(send).toBeEnabled();
   await send.click();
-  await sent.promise;
+  await firstMemberDelivery.sent.promise;
   await picker.selectOption("implementer1");
   await expect(editor).toHaveValue("");
   await expect(check).toBeHidden();
   await editor.fill("Only second member");
-  delayed.resolve();
+  firstMemberDelivery.delayed.resolve();
   await expect(editor).toHaveValue("Only second member");
   await send.click();
   await expect(editor).toHaveValue("");
@@ -1212,11 +1218,14 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   await expect(editor).toHaveValue("Lead draft");
   await expect(check).toBeHidden();
   await picker.selectOption("implementer0");
+  await expect.poll(() => calls.filter(({body}) => body.retry).length).toBe(1);
   await expect(editor).toHaveValue("Only first member");
   await expect(check).toBeVisible();
+  await expect(check).toBeDisabled();
   await expect(send).toBeDisabled();
-  await check.click();
+  firstMemberDelivery.receipt.resolve();
   await expect(editor).toHaveValue("");
+  await expect(check).toBeHidden();
   assert.deepEqual(calls.map(({address, body}) => [address, body.message, body.retry]), [
     ["implementer0", "Only first member", false],
     ["implementer1", "Only second member", false],
@@ -1224,6 +1233,26 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   ]);
   assert.equal(calls[0].body.clientUserMessageId, calls[2].body.clientUserMessageId);
   assert.notEqual(calls[0].body.clientUserMessageId, calls[1].body.clientUserMessageId);
+
+  firstMemberDelivery = memberDelivery();
+  const edited = "Second attempt for first member";
+  await editor.fill(edited);
+  await expect(send).toBeEnabled();
+  await send.click();
+  await firstMemberDelivery.sent.promise;
+  await editor.fill("Changed draft");
+  await editor.fill(edited);
+  await picker.selectOption("lead");
+  await expect(editor).toHaveValue("Lead draft");
+  firstMemberDelivery.delayed.resolve();
+  await picker.selectOption("implementer0");
+  await expect.poll(() => calls.filter(({body}) => body.retry).length).toBe(2);
+  firstMemberDelivery.receipt.resolve();
+  await expect(check).toBeHidden();
+  await expect(editor).toHaveValue(edited);
+  assert.equal(calls.at(-1).body.clientUserMessageId, calls.at(-2).body.clientUserMessageId);
+  assert.notEqual(calls.at(-1).body.clientUserMessageId, calls[0].body.clientUserMessageId);
+
   await page.goto(`${baseURL}/${slug}/?member-send-only=1`);
   await expect(editor).toBeHidden();
   await expect(page.locator("#interrupt")).toBeVisible();

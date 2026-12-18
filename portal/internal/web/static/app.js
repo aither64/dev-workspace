@@ -2167,7 +2167,8 @@
       if (textarea && !textarea.value && !attempt.action && !attempt.plan) textarea.value = attempt.message;
       show(unknown);
     }
-    let deliveryCheck = null, attemptDraft = null;
+    let deliveryCheck = null;
+    let attemptDraft = attempt ? {attempt, generation: draftGeneration} : null;
     const checkOriginalDelivery = () => {
       const original = attempt;
       if (blocked || active || !original || deliveryCheck === original || !currentScope() || !ownsScope() ||
@@ -2316,7 +2317,11 @@
     const drafts = new Map();
     const selectTarget = (nextKey, nextClient) => {
       if (nextKey === key) { client = nextClient; return; }
-      if (key && textarea) drafts.set(key, textarea.value);
+      if (key && textarea) {
+        const submittedID = attempt && attemptDraft?.attempt === attempt &&
+          attemptDraft.generation === draftGeneration ? attempt.id : "";
+        drafts.set(key, {text: textarea.value, submittedID});
+      }
       pause();
       uploads?.destroy();
       uploads = null;
@@ -2326,11 +2331,13 @@
       attempts = store?.load();
       attempt = attempts?.[0] || null;
       blocked = !attempts;
+      const draft = drafts.get(key);
       if (textarea) {
-        textarea.value = drafts.get(key) ?? attempt?.message ?? "";
+        textarea.value = draft?.text ?? attempt?.message ?? "";
         textarea.placeholder = key === leadKey ? leadPlaceholder : "Send a message…";
       }
       draftGeneration++;
+      attemptDraft = attempt && (!draft || draft.submittedID === attempt.id) ? {attempt, generation: draftGeneration} : null;
       show(attempt ? unknown : key && blocked ? storageError : "");
       leadUploads();
       update();
