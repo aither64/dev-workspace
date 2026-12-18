@@ -337,6 +337,13 @@ assert !(lib.hasInfix nativeTeamMarker withManagedSession.postFixup ||
   lib.hasInfix nativeTeamMarker withNativeTeam.postInstall);
 assert hasNativeTeamProof withNativeTeam && hasManagedSessionProof withNativeTeam &&
   usesFixedNativeLink withNativeTeam && !withNativeTeam.doCheck && noTestInputs withNativeTeam;
+assert if native.sourceRevision == "4b807ecf82496e2460489300ac34350e788a5008" then
+  lib.hasInfix "b29494c7be66bdc10f0b9fea32ed75f1b3272cc9e895da56479678524abc44d4" withNativeTeam.postFixup
+  && lib.hasInfix ''cp -R "$team_fixture_root/tests/." "$team_tmp/tests/"'' withNativeTeam.postFixup
+  && lib.hasInfix ''"$team_tmp/tests/test_store"'' withNativeTeam.postFixup
+  && lib.hasInfix ''team_fixture_root="$team_tmp"'' withNativeTeam.postFixup
+  && !(lib.hasInfix ''"$team_tmp/tests/test_store"'' withManagedSession.postFixup)
+else !(lib.hasInfix ''"$team_tmp/tests/test_store"'' withNativeTeam.postFixup);
 assert rejects (withManagedSession.override { snajpagentNativeTeamGoalsRevision = native.sourceRevision; });
 assert rejects (withNativeTeamGoals.override { snajpagentNativeTeamGoalsRevision = wrongRevision; });
 assert rejects (withNativeTeamGoals.override { snajpagentPackage = mismatchedNative; });

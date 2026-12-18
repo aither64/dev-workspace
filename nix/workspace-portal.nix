@@ -147,6 +147,7 @@ let
     };
     "4b807ecf82496e2460489300ac34350e788a5008" = {
       sha256 = "cd26f2132c86ad9e2fe5d3990483a91d0b6b350b01f983413a9a05c5e527e537";
+      testStoreSHA256 = "b29494c7be66bdc10f0b9fea32ed75f1b3272cc9e895da56479678524abc44d4";
       teamFallback = true;
       directSubscription = true;
       fixedPrimarySelection = true;
@@ -158,6 +159,17 @@ let
   nativeProof =
     if managedSessionPackage == null then { }
     else nativeProofs.${managedSessionPackage.sourceRevision} or { };
+  # Match the proof decoder built alongside the qualified native writer.
+  nativeTeamTestStore =
+    if nativeTeamPackage == null || !(nativeProof ? testStoreSHA256) then null
+    else nativeTeamPackage.overrideAttrs {
+      pname = "snajpagent-writer-proof-test-store";
+      buildFlags = [ "tests/test_store" ];
+      installPhase = ''install -m0555 tests/test_store "$out"'';
+      postInstall = "";
+      dontFixup = true;
+      doInstallCheck = false;
+    };
   nativeTeamFallbackQualified = nativeTeamPackage != null
     && (nativeProof.teamFallback or false);
   nativeFileContinuityQualified = managedSessionPackage != null
@@ -1014,10 +1026,21 @@ buildGoModule ({
         test "$(readlink "$out/bin/snajpagent")" = ${nativeTeamPackage}/bin/snajpagent
         team_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-team.XXXXXXXX)
         trap '${coreutils}/bin/rm -rf -- "$team_tmp"' EXIT
+        team_fixture_root=${lib.escapeShellArg (toString nativeTeamPackage.src)}
+        ${lib.optionalString (nativeTeamTestStore != null) ''
+          # store_history resolves its own file path before looking for test_store.
+          test -x ${nativeTeamTestStore}
+          printf '%s  %s\n' '${nativeProof.testStoreSHA256}' '${nativeTeamTestStore}' | \
+            ${coreutils}/bin/sha256sum --check
+          mkdir "$team_tmp/tests"
+          cp -R "$team_fixture_root/tests/." "$team_tmp/tests/"
+          ln -s ${nativeTeamTestStore} "$team_tmp/tests/test_store"
+          team_fixture_root="$team_tmp"
+        ''}
         ${coreutils}/bin/timeout --kill-after=5s 90s \
           ${coreutils}/bin/env -i HOME="$team_tmp" TMPDIR="$team_tmp" LC_ALL=C.UTF-8 \
           LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
-          ${python3}/bin/python3 "${nativeTeamPackage.src}/tests/test_managed_team_irc.py" "$out/bin/snajpagent"
+          ${python3}/bin/python3 "$team_fixture_root/tests/test_managed_team_irc.py" "$out/bin/snajpagent"
         printf '%s\n' '{"schema":1,"native_team_contract":1}' >"$team_tmp/marker.json"
         install -Dm444 "$team_tmp/marker.json" "$out/share/dev-workspace/snajpagent-native-team.json"
       )
