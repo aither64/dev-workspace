@@ -113,6 +113,10 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 		if err != nil {
 			return err
 		}
+		nativeWholeFork, err := ReadNativeWholeForkMarker(descriptor.AppStorePath)
+		if err != nil || nativeWholeFork && !managedSessionV1 {
+			return errors.Join(err, ErrIdentity)
+		}
 		var nativeTeam bool
 		if nativeTeamFallback || nativeTeamGoals || nativeDirect || fixedPrimarySelection {
 			nativeTeam, err = ReadNativeTeamMarker(descriptor.AppStorePath)
@@ -129,6 +133,7 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 			AuthDirectory: launch.AuthDirectory, Environment: workerEnvironment(), managedNew: managedNew, managedSessionV1: managedSessionV1,
 			nativeTeam: nativeTeam, nativeTeamFallback: nativeTeamFallback, nativeTeamGoals: nativeTeamGoals, nativeDirect: nativeDirect,
 			fixedPrimarySelection: fixedPrimarySelection,
+			nativeWholeFork:       nativeWholeFork,
 		}, launch: LaunchWorker}
 		if launch.Team != nil && managedSessionV1 {
 			worker.bindTeam(ctx, *launch.Team)
@@ -182,6 +187,11 @@ func ReadNativeFileContinuityMarker(app string) (bool, error) {
 // ReadFixedPrimarySelectionMarker checks qualification for the Full lead writer.
 func ReadFixedPrimarySelectionMarker(app string) (bool, error) {
 	return readManagedMarker(app, "snajpagent-native-team-primary-selection.json", "{\"schema\":1,\"native_team_primary_selection_contract\":1}\n", true)
+}
+
+// ReadNativeWholeForkMarker qualifies the installed v3 private role import.
+func ReadNativeWholeForkMarker(app string) (bool, error) {
+	return readManagedMarker(app, "snajpagent-native-whole-fork.json", "{\"schema\":1,\"native_whole_fork_contract\":3}\n", true)
 }
 
 func readManagedMarker(app, name, wire string, exact bool) (bool, error) {

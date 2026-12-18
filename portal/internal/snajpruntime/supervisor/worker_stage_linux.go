@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 )
 
 // The stage is bounded by the same name and path limits as the receipt.
@@ -84,7 +86,12 @@ func stageWorker(instanceDirectory string, host Observation, request WorkerReque
 			return WorkerRequestRef{}, err
 		}
 	}
-	if err := publishWorkerStage(path, data); err != nil {
+	if !request.ForkRole.IsZero() {
+		if _, err := readForkRoleSeed(filepath.Dir(path), request); err != nil {
+			return WorkerRequestRef{}, err
+		}
+	}
+	if err := publishWorkerFile(path, data, workerStageLimit); err != nil {
 		return WorkerRequestRef{}, err
 	}
 	return ref, nil
@@ -112,10 +119,10 @@ func stagedWorkerPath(scope WorkerScope, ref WorkerRequestRef, version int) (str
 	return filepath.Join(requests, ref.RequestID+".json"), nil
 }
 
-func publishWorkerStage(path string, data []byte) error {
+func publishWorkerFile(path string, data []byte, limit int64) error {
 	directory := filepath.Dir(path)
 	verify := func() error {
-		retained, err := readPrivateWorkerFile(path, workerStageLimit)
+		retained, err := readPrivateWorkerFile(path, limit)
 		if err != nil {
 			return err
 		}
@@ -142,6 +149,51 @@ func publishWorkerStage(path string, data []byte) error {
 		return err
 	}
 	return syncWorkerDirectory(directory)
+}
+
+// StageForkRoleSeed publishes the exact private bytes for one accepted role.
+// The caller holds the destination and role admission and stages before issue.
+func StageForkRoleSeed(instanceDirectory string, request WorkerRequest, seed ownerlaunch.ForkRoleSeed) error {
+	if !request.ValidForkRole() || !validPath(instanceDirectory) ||
+		!idPattern.MatchString(filepath.Base(instanceDirectory)) || filepath.Base(filepath.Dir(instanceDirectory)) != "instances" ||
+		!idPattern.MatchString(request.ID) || !memberName.MatchString(request.Member) {
+		return ErrIdentity
+	}
+	body, ref, err := seed.Encode()
+	if err != nil || ref != request.ForkRole || seed.Goals != "" && !request.GoalPolicyV1 {
+		return ErrWorkerConflict
+	}
+	members := filepath.Join(instanceDirectory, "members")
+	member := filepath.Join(members, request.Member)
+	requests := filepath.Join(member, "requests")
+	for _, dir := range []string{instanceDirectory, members, member, requests} {
+		if err := privateDirectory(dir); err != nil {
+			return err
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(member, workerRecordName)); !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(ErrWorkerHeld, err)
+	}
+	return publishWorkerFile(forkRoleSeedPath(requests, request), body, ownerlaunch.ForkSeedLimit)
+}
+
+func forkRoleSeedPath(requests string, request WorkerRequest) string {
+	return filepath.Join(requests, request.ID+".fork-seed.json")
+}
+
+func readForkRoleSeed(requests string, request WorkerRequest) ([]byte, error) {
+	if err := privateDirectory(requests); err != nil {
+		return nil, err
+	}
+	body, err := readPrivateWorkerFile(forkRoleSeedPath(requests, request), int64(request.ForkRole.Bytes))
+	if err != nil {
+		return nil, err
+	}
+	seed, err := ownerlaunch.VerifyForkRoleSeed(body, request.ForkRole)
+	if err != nil || seed.Goals != "" && !request.GoalPolicyV1 {
+		return nil, ErrWorkerConflict
+	}
+	return body, nil
 }
 
 func readStagedWorker(scope WorkerScope, wire WorkerWireRequest) (WorkerRequest, error) {

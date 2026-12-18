@@ -69,6 +69,7 @@ func ReadWorkerLaunch(instanceDirectory string, host Observation, ref WorkerRequ
 		ManagedNewV1: record.Request.ManagedNewV1, ConfigDigest: record.Request.ConfigDigest,
 		Cgroup: host.ControlGroup, ResumeCut: record.Request.ManagedResume.Cut,
 		AllowPrimarySelection: record.Request.AllowPrimarySelection, Fork: record.Request.Fork,
+		ForkRole:          record.Request.ForkRole,
 		GoalPolicyV1:      record.Request.GoalPolicyV1,
 		HostContextSHA256: record.Request.HostContextSHA256, IRCStartupPeer: record.Request.IRCStartupPeer,
 		NativeTeamFallback:    record.Request.NativeTeamFallback,

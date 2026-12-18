@@ -44,6 +44,7 @@ func (r workerAttempt) receipt() WorkerReceipt {
 
 func (r workerAttempt) completeOwner() bool {
 	return completeWorkerOwner(r.Owner, r.Binding.BootID) &&
+		(r.Request.ForkRole.IsZero() || r.Owner.SessionID == r.Request.ForkRole.Child) &&
 		(r.Request.Action == WorkerStart ||
 			r.Owner.SessionID == r.Request.SessionID && r.Owner.InstanceID != r.PreviousOwner.InstanceID)
 }

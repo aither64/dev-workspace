@@ -70,6 +70,10 @@ type Request struct {
 	// Fork is the exact inherited pair supplied to a fresh managed child on
 	// sealed descriptor 4. Its canonical digest is ManagedNewV1.
 	Fork ForkSeed
+	// ForkRole and ForkRolePayload are the admitted v3 commitment and bytes.
+	// Full workers receive those bytes on FD 6 after context and IRC control.
+	ForkRole        ForkRoleRef
+	ForkRolePayload []byte
 	// Launch consumes these fresh-writer endpoints on every result. They
 	// are never represented in a retained owner receipt.
 	HostTool          *os.File
@@ -229,23 +233,10 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 			return result, err
 		}
 		defer report.Close()
-		command.ExtraFiles = []*os.File{child}
-		if req.Fork != (ForkSeed{}) {
-			forkFile, err = forkPayloadFile(req.Fork)
-			if err != nil {
-				child.Close()
-				return result, err
-			}
-			command.ExtraFiles = append(command.ExtraFiles, forkFile)
-		}
-		if req.HostTool != nil {
-			command.ExtraFiles = append(command.ExtraFiles, req.HostTool)
-		}
-		if req.IRCControl != nil {
-			if len(command.ExtraFiles) == 1 {
-				command.ExtraFiles = append(command.ExtraFiles, nil)
-			}
-			command.ExtraFiles = append(command.ExtraFiles, req.IRCControl)
+		command.ExtraFiles, forkFile, err = req.managedFiles(child)
+		if err != nil {
+			child.Close()
+			return result, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -286,7 +277,7 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 		if err != nil {
 			return uncertain(err)
 		}
-		if discovered != reported {
+		if discovered != reported || !req.ForkRole.IsZero() && reported != req.ForkRole.Child {
 			return uncertain(errors.New("native startup report does not match the sole new session"))
 		}
 		result.SessionID = discovered
@@ -380,7 +371,7 @@ func verifyManagedNewPolicy(ctx context.Context, req Request, owner Owner, attac
 	expected := sessionview.ManagedGoalPolicy{}
 	if req.GoalPolicyV1 {
 		expected = sessionview.ManagedGoalPolicy{Selectable: req.AllowPrimarySelection, Phase: sessionview.GoalPolicyActive}
-		if req.ResumeCut != "" || !req.Fork.IsZero() {
+		if req.ResumeCut != "" || !req.Fork.IsZero() || !req.ForkRole.IsZero() {
 			expected.Phase = sessionview.GoalPolicyHeld
 		}
 	}
@@ -412,6 +403,19 @@ func ownerStarting(err error) bool {
 func (r Request) managed() bool { return r.ManagedNewV1 != "" || r.IRCStartupPeer }
 
 func (r Request) validate() error {
+	roleFork := !r.ForkRole.IsZero()
+	if roleFork {
+		seed, err := VerifyForkRoleSeed(r.ForkRolePayload, r.ForkRole)
+		peer := r.ForkRole.Address != "lead"
+		if err != nil || !r.Fork.IsZero() || r.SessionID != "" || r.ResumeCut != "" || r.AllowPrimarySelection ||
+			peer != r.IRCStartupPeer || !peer && r.ManagedNewV1 != r.ForkRole.SHA256 ||
+			r.HostToolSHA256 != "" || (r.HostContextSHA256 != "") != (r.IRCControl != nil) ||
+			seed.Goals != "" && !r.GoalPolicyV1 {
+			return errors.New("managed role Fork requires the exact fresh owner and private seed")
+		}
+	} else if len(r.ForkRolePayload) != 0 {
+		return errors.New("managed role Fork payload requires an accepted reference")
+	}
 	if r.FixedPrimarySelection && (!r.managed() || r.HostContextSHA256 == "" || r.IRCStartupPeer ||
 		r.AllowPrimarySelection || !r.Fork.IsZero() || !(r.NativeTeamFallback || r.NativeDirect)) {
 		return errors.New("private Team channels require an exact managed owner")
@@ -488,6 +492,8 @@ func (r Request) command() *exec.Cmd {
 		args = append(args, "--config-sha256", r.ConfigDigest)
 		if r.Fork != (ForkSeed{}) {
 			args = append(args, "--fork-sha256", r.ManagedNewV1)
+		} else if !r.ForkRole.IsZero() {
+			args = append(args, "--fork-sha256", r.ForkRole.SHA256, "--fork-address", r.ForkRole.Address)
 		} else if r.ResumeCut == "" && r.IRCStartupPeer {
 			args = append(args, "--peer")
 		} else if r.ResumeCut == "" {
@@ -520,11 +526,40 @@ func (r Request) command() *exec.Cmd {
 	return cmd
 }
 
+func (r Request) managedFiles(ready *os.File) ([]*os.File, *os.File, error) {
+	files := []*os.File{ready} // FD 3.
+	if !r.Fork.IsZero() {
+		seed, err := forkPayloadFile(r.Fork)
+		if err != nil {
+			return nil, nil, err
+		}
+		return append(files, seed), seed, nil // Legacy FD 4.
+	}
+	if r.HostTool != nil || r.IRCControl != nil {
+		files = append(files, r.HostTool) // FD 4, reserved if absent.
+	}
+	if r.IRCControl != nil {
+		files = append(files, r.IRCControl) // FD 5.
+	}
+	if !r.ForkRole.IsZero() {
+		seed, err := sealForkPayload(r.ForkRolePayload)
+		if err != nil {
+			return nil, nil, err
+		}
+		return append(files, seed), seed, nil // Solo FD 4 or Full FD 6.
+	}
+	return files, nil, nil
+}
+
 func forkPayloadFile(seed ForkSeed) (*os.File, error) {
 	body, _, err := seed.payload()
 	if err != nil {
 		return nil, err
 	}
+	return sealForkPayload(body)
+}
+
+func sealForkPayload(body []byte) (*os.File, error) {
 	fd, err := unix.MemfdCreate("snajpagent-fork", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
 	if err != nil {
 		return nil, fmt.Errorf("create managed Fork payload: %w", err)

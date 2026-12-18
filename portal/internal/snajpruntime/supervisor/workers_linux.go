@@ -61,6 +61,7 @@ type WorkerScope struct {
 	fixedPrimarySelection bool
 	nativeTeamGoals       bool
 	nativeDirect          bool
+	nativeWholeFork       bool
 }
 
 // ManagedResumePredecessor identifies the exact retained Ready record that a
@@ -128,6 +129,7 @@ type WorkerRequest struct {
 	FixedPrimarySelection bool                    `json:"fixed_primary_selection,omitempty"`
 	GoalPolicyV1          bool                    `json:"goal_policy_v1,omitempty"`
 	Fork                  ownerlaunch.ForkSeed    `json:"fork,omitzero"`
+	ForkRole              ownerlaunch.ForkRoleRef `json:"fork_role,omitzero"`
 	ManagedResume         ManagedResumeProjection `json:"managed_resume,omitzero"`
 	HostToolSHA256        string                  `json:"host_tool_sha256,omitempty"`
 	HostContext           string                  `json:"host_context,omitempty"`
@@ -299,6 +301,13 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 	if err != nil {
 		return WorkerReceipt{}, err
 	}
+	var forkPayload []byte
+	if !request.ForkRole.IsZero() {
+		forkPayload, err = readForkRoleSeed(filepath.Join(directory, "requests"), request)
+		if err != nil {
+			return WorkerReceipt{}, err
+		}
+	}
 	record := workerAttempt{Schema: 1, Binding: binding, Request: request, State: WorkerPending,
 		PreviousOwner: existing.Owner}
 	if err := writeWorkerAttempt(directory, record, syncWorkerDirectory); err != nil {
@@ -328,6 +337,7 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		native.FixedPrimarySelection = request.FixedPrimarySelection
 		native.GoalPolicyV1 = request.GoalPolicyV1
 		native.Fork = request.Fork
+		native.ForkRole, native.ForkRolePayload = request.ForkRole, forkPayload
 	}
 	owner, err := start(ctx, native)
 	record.Owner = owner
@@ -425,7 +435,9 @@ func (s WorkerScope) permitsLaunchMode(request WorkerRequest) bool {
 	if request.NativeTeamFallback && !s.nativeTeamFallback ||
 		request.FixedPrimarySelection && !s.fixedPrimarySelection ||
 		request.NativeDirect && (!s.nativeDirect || request.HostContextSHA256 != "" && !s.nativeTeam) ||
-		request.GoalPolicyV1 && request.HostContextSHA256 != "" && !s.nativeTeamGoals {
+		request.GoalPolicyV1 && request.HostContextSHA256 != "" && !s.nativeTeamGoals ||
+		!request.ForkRole.IsZero() && (!s.nativeWholeFork || !s.managedSessionV1 ||
+			request.HostContextSHA256 != "" && !s.nativeTeam) {
 		return false
 	}
 	if !s.managedSessionV1 && (request.GoalPolicyV1 || request.NativeDirect || request.AllowPrimarySelection || !request.Fork.IsZero() ||
@@ -499,6 +511,21 @@ func privateDirectory(path string) error {
 
 func (r WorkerRequest) managed() bool { return r.ManagedNewV1 != "" || r.IRCStartupPeer }
 
+// ValidForkRole matches a fresh role commitment to its worker mode. It is
+// independent of the exact staged bytes, which are checked before issue.
+func (r WorkerRequest) ValidForkRole() bool {
+	ref := r.ForkRole
+	if !ref.Valid() || ref.Address != r.Member || !r.Fork.IsZero() || !r.ManagedResume.IsZero() ||
+		r.Action != WorkerStart || r.PreviousRequestID != "" || r.SessionID != "" || r.Name == "" ||
+		r.AllowPrimarySelection || r.HostToolSHA256 != "" || r.IRCControl != (r.HostContextSHA256 != "") {
+		return false
+	}
+	if r.Member == "lead" {
+		return !r.IRCStartupPeer && r.ManagedNewV1 == ref.SHA256
+	}
+	return r.IRCStartupPeer && r.HostContextSHA256 != "" && r.ManagedNewV1 == "" && !r.GoalPolicyV1
+}
+
 func (r WorkerRequest) validate(workspace string) error {
 	relative, pathErr := filepath.Rel(workspace, r.WorkingDirectory)
 	if !idPattern.MatchString(r.ID) || !memberName.MatchString(r.Member) || !digestPattern.MatchString(r.ConfigDigest) ||
@@ -507,6 +534,9 @@ func (r WorkerRequest) validate(workspace string) error {
 	}
 	managedResume := !r.ManagedResume.IsZero()
 	managedFork := !r.Fork.IsZero()
+	if !r.ForkRole.IsZero() && !r.ValidForkRole() {
+		return ErrIdentity
+	}
 	if r.managed() {
 		if (!r.IRCStartupPeer && !digestPattern.MatchString(r.ManagedNewV1)) ||
 			(managedResume && r.Action != WorkerResume || !managedResume && r.Action != WorkerStart) {

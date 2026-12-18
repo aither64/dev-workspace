@@ -3,6 +3,7 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -61,6 +62,99 @@ func prohibitVerify(t *testing.T) func(context.Context, string, string, ownerlau
 	return func(context.Context, string, string, ownerlaunch.Owner) error {
 		t.Error("unexpected passive native probe")
 		return ErrIdentity
+	}
+}
+
+func TestForkRoleLaunchPinsOnePrivateStageAndInspectsLostReply(t *testing.T) {
+	scope, request, directory := workerFixture(t)
+	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+	scope.managedNew, scope.managedSessionV1, scope.nativeWholeFork = true, true, true
+	seed := ownerlaunch.ForkRoleSeed{Address: "lead", Child: strings.Repeat("1", 32), Source: strings.Repeat("2", 32),
+		Watermark: ownerlaunch.ForkWatermark{Sequence: 4, End: 300, SHA256: strings.Repeat("a", 64)},
+		Operation: strings.Repeat("3", 32)}
+	canary := "private inherited text"
+	for i := 0; i < 10; i++ {
+		seed.Rows = append(seed.Rows, ownerlaunch.ForkRoleRow{Role: "user", Text: canary + strings.Repeat("x", 14000)})
+	}
+	payload, commitment, err := seed.Encode()
+	if err != nil || len(payload) <= workerStageLimit {
+		t.Fatalf("test seed must exceed stage record bound: %v", err)
+	}
+	request.ForkRole, request.ManagedNewV1 = commitment, commitment.SHA256
+	requests := filepath.Join(directory, "requests")
+	if err := os.Mkdir(requests, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StageWorker(scope.InstanceDirectory, scope.Host, request); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing role payload staged a worker: %v", err)
+	}
+	if err := StageForkRoleSeed(scope.InstanceDirectory, request, seed); err != nil {
+		t.Fatal(err)
+	}
+	if err := StageForkRoleSeed(scope.InstanceDirectory, request, seed); err != nil {
+		t.Fatalf("same accepted bytes before issue: %v", err)
+	}
+	foreign := seed
+	foreign.Address, foreign.Rows = "implementer0", []ownerlaunch.ForkRoleRow{}
+	if err := StageForkRoleSeed(scope.InstanceDirectory, request, foreign); !errors.Is(err, ErrWorkerConflict) {
+		t.Fatalf("foreign payload staged: %v", err)
+	}
+	ref, err := StageWorker(scope.InstanceDirectory, scope.Host, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := os.ReadFile(filepath.Join(requests, request.ID+".json"))
+	if err != nil || bytes.Contains(stage, []byte(canary)) || !bytes.Contains(stage, []byte(commitment.SHA256)) {
+		t.Fatal("worker stage did not carry only the seed commitment")
+	}
+	owner := workerIdentity(scope)
+	owner.SessionID = seed.Child
+	starts := 0
+	server := workerServer{scope: scope, launch: func(ctx context.Context, scope WorkerScope, request WorkerRequest) (WorkerReceipt, error) {
+		return launchWorker(ctx, scope, request, func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+			starts++
+			pending, err := InspectWorker(scope, "lead")
+			if err != nil || pending.State != WorkerPending || native.ForkRole != commitment || !bytes.Equal(native.ForkRolePayload, payload) {
+				t.Fatalf("wrong issued role or payload: %v", err)
+			}
+			return owner, nil
+		}, prohibitVerify(t))
+	}}
+	wire := WorkerWireRequest{Version: WorkerWireVersion, Host: scope.Host.WorkerHost(), Worker: ref, Operation: WorkerWireStart}
+	server.scope.nativeWholeFork = false
+	if got := server.handle(t.Context(), wire); got.Outcome != WorkerRejected || starts != 0 {
+		t.Fatalf("unqualified role dispatched: %s", got.Outcome)
+	}
+	server.scope.nativeWholeFork = true
+	payloadPath := forkRoleSeedPath(requests, request)
+	bad := bytes.Replace(payload, []byte(canary), []byte(strings.Repeat("z", len(canary))), 1)
+	if err := os.WriteFile(payloadPath, bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := server.handle(t.Context(), wire); got.Outcome != WorkerConflict || starts != 0 {
+		t.Fatalf("mutated stage dispatched: %s", got.Outcome)
+	}
+	if _, err := InspectWorker(scope, "lead"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid seed reached the issue checkpoint: %v", err)
+	}
+	if err := os.WriteFile(payloadPath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = server.handle(t.Context(), wire) // Lose the successful reply.
+	if got := server.handle(t.Context(), wire); got.Outcome != WorkerHeld || starts != 1 {
+		t.Fatalf("repeated Start produced another launch: %s, %d", got.Outcome, starts)
+	}
+	wire.Operation = WorkerWireInspect
+	if found := server.handle(t.Context(), wire); found.Outcome != WorkerFound || found.Receipt == nil ||
+		found.Receipt.State != WorkerReady || found.Receipt.Owner != owner || starts != 1 {
+		t.Fatalf("passive reconciliation failed: %+v, %d", found, starts)
+	}
+	if err := StageForkRoleSeed(scope.InstanceDirectory, request, seed); !errors.Is(err, ErrWorkerHeld) {
+		t.Fatalf("issued role could be restaged: %v", err)
+	}
+	saved, err := os.ReadFile(filepath.Join(directory, workerRecordName))
+	if err != nil || bytes.Contains(saved, []byte(canary)) {
+		t.Fatal("worker attempt retained plaintext seed rows")
 	}
 }
 
