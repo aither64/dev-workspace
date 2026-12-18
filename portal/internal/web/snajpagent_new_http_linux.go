@@ -532,7 +532,19 @@ func (s *Server) confirmManagedPreparationStatus(r *http.Request, id string, pag
 			defer stopReading()
 			ctx = roomCtx
 		}
-		status, err = s.managedPreparationStatus(ctx, transition, record)
+		runtime := s.snajpagentWebRuntime()
+		status, err = s.inspectManagedNewLocked(ctx, transition, record.RequestID, record.ReceiptID, runtime)
+		if err != nil {
+			return zero, true, errPreparationPersistenceUnconfirmed
+		}
+		if status.State == "ready" && record.Schema == managedNewPreparationSchema && ctx.Err() == nil {
+			// Use one bounded request context for the landing proof and final
+			// authority check after the short read has confirmed Ready.
+			landingCtx, stopReading := context.WithTimeout(r.Context(), snajpagentTeamReadTimeout)
+			defer stopReading()
+			ctx = landingCtx
+		}
+		status, err = s.managedPreparationStatus(ctx, transition, record, status, runtime)
 		if err != nil {
 			return zero, true, errPreparationPersistenceUnconfirmed
 		}
@@ -550,12 +562,7 @@ func (s *Server) confirmManagedPreparationStatus(r *http.Request, id string, pag
 	return preparationStatusSnapshot{managed: &status, release: release}, true, nil
 }
 
-func (s *Server) managedPreparationStatus(ctx context.Context, transition *os.File, record sessionPreparation) (preparationStatus, error) {
-	runtime := s.snajpagentWebRuntime()
-	status, err := s.inspectManagedNewLocked(ctx, transition, record.RequestID, record.ReceiptID, runtime)
-	if err != nil {
-		return preparationStatus{}, err
-	}
+func (s *Server) managedPreparationStatus(ctx context.Context, transition *os.File, record sessionPreparation, status preparationStatus, runtime snajpagentNewRuntime) (preparationStatus, error) {
 	status.URL = "/creations/" + record.RequestID + "/"
 	status.Slug = ""
 	canRetry := false

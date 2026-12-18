@@ -110,7 +110,12 @@ func TestManagedNewProgressUsesRetainedSelectionMode(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer lock.Close()
-				status, err := s.managedPreparationStatus(ctx, transition, record)
+				runtime := s.snajpagentWebRuntime()
+				status, err := s.inspectManagedNewLocked(ctx, transition, record.RequestID, record.ReceiptID, runtime)
+				if err != nil {
+					t.Fatal(err)
+				}
+				status, err = s.managedPreparationStatus(ctx, transition, record, status, runtime)
 				if err != nil || status.State != "paused" || status.Detail != string(phase) ||
 					status.ReceiptID != record.ReceiptID || status.CanRetry == nil || *status.CanRetry != retry {
 					t.Fatalf("%s status = %+v, %v", phase, status, err)
@@ -436,7 +441,12 @@ func TestManagedFullRoomRetryVeto(t *testing.T) {
 			if _, err := store.LoadSnajpagent(record.Slug); err != nil {
 				t.Fatalf("invalid fixture roster: %v", err)
 			}
-			status, err := s.managedPreparationStatus(ctx, transition, record)
+			runtime := s.snajpagentWebRuntime()
+			status, err := s.inspectManagedNewLocked(ctx, transition, record.RequestID, record.ReceiptID, runtime)
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, err = s.managedPreparationStatus(ctx, transition, record, status, runtime)
 			if err != nil || status.State != "paused" || status.Detail != "room-startup" {
 				t.Fatalf("room startup status = %s/%s, %v", status.State, status.Detail, err)
 			}

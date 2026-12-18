@@ -898,6 +898,9 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 		}
 		awaitInitialInputPeer(t, wireDone)
 		wantOwners = 2
+		if version == 2 && !files {
+			checkManagedSoloReadyStatus(t, s, record)
+		}
 		if files {
 			ref := snajpagentRetainedInitialInputRef(progress, receipt).Conversation
 			scope, err := s.uploadStore.ExistingSessionScope(ctx, ref.Session.Slug, snajpagentUploadThread(ref), record.Epoch)
@@ -934,6 +937,112 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 		f.opens.Load() != 3 || f.gates.Load() != wantGates || f.owners.Load() != wantOwners {
 		t.Fatalf("paired read replay = %d %s", response.Code, response.Body.String())
 	}
+}
+
+func checkManagedSoloReadyStatus(t *testing.T, s *Server, record sessionPreparation) {
+	t.Helper()
+	services := s.snajpagentHistory.services.protected
+	checkPair := services.checkPair
+	defer func() { services.checkPair = checkPair }()
+
+	var deadlines []time.Time
+	progressURL := s.config.BaseURL + "/api/session-creations/" + record.RequestID
+	get := func(ctx context.Context, address, receipt string, check func(context.Context, int) error) *httptest.ResponseRecorder {
+		deadlines = nil
+		services.checkPair = func(ctx context.Context) error {
+			deadline, _ := ctx.Deadline()
+			deadlines = append(deadlines, deadline)
+			if check != nil {
+				if err := check(ctx, len(deadlines)); err != nil {
+					return err
+				}
+			}
+			return checkPair(ctx)
+		}
+		req := httptest.NewRequest(http.MethodGet, address, nil).WithContext(ctx)
+		req.Header.Set("X-Workspace-Preparation-Receipt", receipt)
+		response := httptest.NewRecorder()
+		s.Handler().ServeHTTP(response, req)
+		return response
+	}
+	checkReady := func(response *httptest.ResponseRecorder) {
+		t.Helper()
+		var status preparationStatus
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &status) != nil ||
+			status.State != "ready" || status.CanonicalURL != "/"+record.Slug+"/" ||
+			status.RequestID != record.RequestID || status.ReceiptID != record.ReceiptID || status.Attempt != record.Attempt ||
+			len(deadlines) != 6 {
+			t.Fatalf("exact Solo Ready status = %d, state %q, authority checks %d", response.Code, status.State, len(deadlines))
+		}
+	}
+	delayLanding := func(ctx context.Context, check int) error {
+		if check != 2 {
+			return nil
+		}
+		timer := time.NewTimer(250 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	ctx := t.Context()
+	checkReady(get(ctx, progressURL, record.ReceiptID, nil))
+	checkReady(get(ctx, progressURL, record.ReceiptID, delayLanding))
+	if !deadlines[1].After(deadlines[0]) {
+		t.Fatal("landing reused the cheap receipt deadline")
+	}
+	for _, deadline := range deadlines[2:] {
+		if !deadline.Equal(deadlines[1]) {
+			t.Fatal("landing and final authority checks used separate deadlines")
+		}
+	}
+	page := get(ctx, s.config.BaseURL+"/creations/"+record.RequestID+"/", "", delayLanding)
+	if page.Code != http.StatusOK || len(deadlines) != 6 || !strings.Contains(page.Body.String(), `data-preparation="`+record.RequestID+`"`) {
+		t.Fatalf("exact Solo Ready page = %d, authority checks %d", page.Code, len(deadlines))
+	}
+
+	if rejected := get(ctx, progressURL, record.ReceiptID, func(ctx context.Context, _ int) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}); rejected.Code == http.StatusOK || len(deadlines) != 1 {
+		t.Fatalf("expired receipt proof = %d, authority checks %d", rejected.Code, len(deadlines))
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if rejected := get(cancelled, progressURL, record.ReceiptID, func(ctx context.Context, check int) error {
+		if check == 2 {
+			cancel()
+		}
+		return ctx.Err()
+	}); rejected.Code == http.StatusOK || len(deadlines) != 2 {
+		t.Fatalf("cancelled landing = %d, authority checks %d", rejected.Code, len(deadlines))
+	}
+	if rejected := get(ctx, progressURL, record.ReceiptID, func(_ context.Context, check int) error {
+		if check == 6 {
+			return sessionlaunch.ErrHeld
+		}
+		return nil
+	}); rejected.Code != http.StatusNotFound || len(deadlines) != 6 {
+		t.Fatalf("withdrawn publication authority = %d, authority checks %d", rejected.Code, len(deadlines))
+	}
+	if rejected := get(ctx, progressURL, strings.Repeat("0", 64), nil); rejected.Code != http.StatusNotFound || len(deadlines) != 1 {
+		t.Fatalf("foreign receipt = %d, authority checks %d", rejected.Code, len(deadlines))
+	}
+	locked, err := session.LockRuntimeExclusive(s.config.AuthorityDir, record.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy := get(ctx, progressURL, record.ReceiptID, nil)
+	if err := locked.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if busy.Code != http.StatusServiceUnavailable || len(deadlines) != 1 {
+		t.Fatalf("busy runtime = %d, authority checks %d", busy.Code, len(deadlines))
+	}
+	checkReady(get(ctx, progressURL, record.ReceiptID, nil))
 }
 
 // Seed through an independent handle under transition EX. Check the original
