@@ -47,7 +47,7 @@ func TestSnajpagentProviderObservationsStayWithOriginalWriter(t *testing.T) {
 		FallbackDaybreak: sessionview.FallbackDaybreakObservation{Turn: turn, Response: response, Status: "accepted", Program: "daybreak_blue"},
 	}
 	check := func(ctx context.Context) error { return ctx.Err() }
-	got, err := snajpagentProviderObservations(t.Context(), installed, menu, state, check)
+	got, err := snajpagentProviderObservations(t.Context(), installed, menu, "", state, check)
 	if err != nil || got == nil || len(got.Profiles) != 2 || calls != 1 ||
 		got.Profiles[0].State != "key_readable" || got.Profiles[1].State != "expired" ||
 		got.LastCompleted == nil || got.LastCompleted.ProviderID != "openai" || !got.LastCompleted.Fallback ||
@@ -55,7 +55,7 @@ func TestSnajpagentProviderObservationsStayWithOriginalWriter(t *testing.T) {
 		t.Fatalf("observations = %+v, %v; enrollment calls = %d", got, err, calls)
 	}
 	state.FallbackDaybreak.Response = strings.Repeat("c", 32)
-	got, err = snajpagentProviderObservations(t.Context(), installed, menu, state, check)
+	got, err = snajpagentProviderObservations(t.Context(), installed, menu, "", state, check)
 	if err != nil || got.LastCompleted == nil || got.FallbackStatus != nil {
 		t.Fatalf("unrelated response was joined: %+v, %v", got, err)
 	}
@@ -63,7 +63,7 @@ func TestSnajpagentProviderObservationsStayWithOriginalWriter(t *testing.T) {
 		installed.AuthDirectory = t.TempDir()
 		return EnrollmentValid, nil
 	}
-	if got, err = snajpagentProviderObservations(t.Context(), installed, menu, state, check); got != nil || !errors.Is(err, sessionlaunch.ErrHeld) {
+	if got, err = snajpagentProviderObservations(t.Context(), installed, menu, "", state, check); got != nil || !errors.Is(err, sessionlaunch.ErrHeld) {
 		t.Fatalf("replacement auth directory inherited observations: %+v, %v", got, err)
 	}
 }

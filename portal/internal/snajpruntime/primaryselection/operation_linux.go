@@ -102,15 +102,15 @@ type Catalog struct {
 	Loaded            []LoadedModel
 }
 
-// Admission holds transition SH then the exact slug's runtime EX. Check
+// Admission holds transition SH then the exact slug's runtime lock. Check
 // revalidates the registration, package, grant, scope and lifecycle/Stop holds
 // at use. Live separately authorizes an original-owner observation or lookup,
 // and Catalog only returns admitted source evidence. Check also keeps an opened
 // catalog witness authorized through issue. All run under these locks. Reading
 // saved terminal evidence does not require Live or Catalog.
-// In the private pairing the caller takes transition EX from the outset for
-// Change, supplies Preflight for the fresh native ID before the first save and
-// supplies AdmitDispatch to re-enter the same grant under the dispatch locks.
+// In the private pairing passive Settings and models hold runtime SH. Change
+// and operation recovery hold runtime EX. Preflight retains the fresh claim
+// exclusion until Release, before AdmitDispatch re-enters the same grant.
 type Admission struct {
 	Scope           Scope
 	Check           func(context.Context) error

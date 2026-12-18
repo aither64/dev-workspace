@@ -252,11 +252,7 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 		access == primaryselection.Change && a.runtime.services.protected.gatewayTurns != GatewayTurnsWrite {
 		return result, sessionlaunch.ErrHeld
 	}
-	mode := unix.LOCK_SH
-	if access == primaryselection.Change && !dispatch {
-		mode = unix.LOCK_EX
-	}
-	transition, unlockTransition, err := a.server.acquireTransitionContext(ctx, mode)
+	transition, unlockTransition, err := a.server.acquireTransitionContext(ctx, unix.LOCK_SH)
 	if err != nil {
 		return result, err
 	}
@@ -266,9 +262,12 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 			unlockTransition()
 		}
 	}()
+	var checkClaim func() error
+	var releaseClaim func()
 	check := func(ctx context.Context) error {
 		if !sameSnajpagentHistoryLock(transition, a.server.config.TransitionLock) ||
-			a.server.checkSnajpagentHistoryAuthority(ctx, transition, false) != nil || a.check(ctx) != nil {
+			a.server.checkSnajpagentHistoryAuthority(ctx, transition, false) != nil || a.check(ctx) != nil ||
+			(checkClaim != nil && checkClaim() != nil) {
 			return sessionlaunch.ErrHeld
 		}
 		return nil
@@ -276,7 +275,11 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 	if err := check(ctx); err != nil {
 		return result, err
 	}
-	runtimeLock, err := session.LockRuntimeExclusiveContext(ctx, a.server.config.AuthorityDir, a.grant.audience.receipt.Slug)
+	lockRuntime := session.LockRuntimeExclusiveContext
+	if access == primaryselection.ReadSelection || access == primaryselection.ReadModels {
+		lockRuntime = session.LockExistingRuntimeSharedContext
+	}
+	runtimeLock, err := lockRuntime(ctx, a.server.config.AuthorityDir, a.grant.audience.receipt.Slug)
 	if err != nil {
 		return result, err
 	}
@@ -297,6 +300,9 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 			return
 		}
 		released = true
+		if releaseClaim != nil {
+			releaseClaim()
+		}
 		lead.release()
 		unlockTransition()
 	}
@@ -340,7 +346,7 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 		},
 	}
 	menu := a.runtime.services.protected.selectionMenu
-	if lead.custody.Spec.Worker.FixedPrimarySelection {
+	if lead.custody.Spec.Worker.FixedPrimarySelection || a.providerIdentity.OriginalEffortFallback {
 		menu = a.server.config.SnajpagentNew.providerMenu(a.providerIdentity)
 	}
 	if menu == nil && (access == primaryselection.ReadSelection || access == primaryselection.Change) {
@@ -349,11 +355,19 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 	}
 	if access == primaryselection.ReadSelection {
 		menu := menu.Clone()
+		var originalEffort string
+		if menu.FallbackOriginalEffort {
+			if a.launch == nil {
+				release()
+				return primaryselection.Admission{}, sessionlaunch.ErrHeld
+			}
+			originalEffort = a.launch.Initial.Effort
+		}
 		result.Observations = func(ctx context.Context, owner ownerlaunch.Owner, state sessionview.State) (*backend.WorkerProviderObservations, error) {
 			if owner != lead.custody.Owner {
 				return nil, sessionlaunch.ErrHeld
 			}
-			return snajpagentProviderObservations(ctx, a.server.config.SnajpagentNew, menu, state, check)
+			return snajpagentProviderObservations(ctx, a.server.config.SnajpagentNew, menu, originalEffort, state, check)
 		}
 	}
 	if access == primaryselection.Change {
@@ -383,11 +397,17 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 		result.Preflight = func(ctx context.Context, selected primaryselection.Scope, origin primaryselection.Origin,
 			requestID string, store *inputdelivery.ManagedStore,
 		) error {
-			return a.server.preflightSnajpagentProvider(ctx, transition, snajpagentDeliveryStore{
+			guard := snajpagentDeliveryStore{
 				managed: store, scope: inputdelivery.ManagedProvisionScope{
 					WorkspaceName: a.server.config.WorkspaceName, Workspace: a.server.config.Workspace, StoreVersion: 2,
 				},
-			}, lead.custody, selected, origin, requestID)
+			}
+			var err error
+			checkClaim, releaseClaim, err = a.server.lockSnajpagentWriterClaims(ctx, guard, unix.LOCK_EX)
+			if err != nil {
+				return err
+			}
+			return a.server.preflightSnajpagentProvider(ctx, transition, guard, lead.writerCustody(), selected, origin, requestID)
 		}
 		result.AdmitDispatch = func(ctx context.Context) (primaryselection.Admission, error) {
 			return a.admitLocked(ctx, identity, primaryselection.Change, true)

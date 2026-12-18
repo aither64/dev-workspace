@@ -12,7 +12,7 @@ import (
 )
 
 func snajpagentProviderObservations(ctx context.Context, installed *SnajpagentNewServices,
-	menu providerconfig.LaunchMenu, state sessionview.State, check func(context.Context) error,
+	menu providerconfig.LaunchMenu, originalEffort string, state sessionview.State, check func(context.Context) error,
 ) (*backend.WorkerProviderObservations, error) {
 	if installed == nil || check(ctx) != nil {
 		return nil, sessionlaunch.ErrHeld
@@ -27,9 +27,16 @@ func snajpagentProviderObservations(ctx context.Context, installed *SnajpagentNe
 	}
 	if menu.Fallback != nil {
 		fallback := menu.Fallback
+		effort := fallback.Model.Effort
+		if menu.FallbackOriginalEffort {
+			if originalEffort == "" {
+				return nil, sessionlaunch.ErrHeld
+			}
+			effort = originalEffort
+		}
 		result.Fallback = &backend.WorkerProviderFallbackObservation{
 			ProviderID: menu.Profiles[1].HostProvider, Model: fallback.Model.ID,
-			ReasoningEffort: fallback.Model.Effort, Daybreak: fallback.Daybreak,
+			ReasoningEffort: effort, Daybreak: fallback.Daybreak,
 		}
 	}
 	if len(menu.Profiles) == 2 && installed.CheckSubscriptionEnrollment != nil && state.AuthDirectory.Inode != 0 {

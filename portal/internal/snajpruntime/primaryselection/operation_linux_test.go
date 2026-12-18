@@ -168,6 +168,19 @@ func newManagedSelectionFixture(t *testing.T, mode string, managed bool, policy 
 		workerRequest.ManagedNewV1 = strings.Repeat("7", 64)
 		workerRequest.AllowPrimarySelection = true
 	}
+	if policy == "fixed-full" {
+		workerRequest.AllowPrimarySelection = false
+		workerRequest.FixedPrimarySelection = true
+		workerRequest.NativeTeamFallback = true
+		workerRequest.IRCControl = true
+		workerRequest.GoalPolicyV1 = true
+		var err error
+		workerRequest.HostContext, workerRequest.HostContextSHA256, err =
+			supervisor.TeamHostContext("Lead the synthetic team.", []string{"lead", "implementer0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	worker, err := supervisor.LeadStageRef(super, workerRequest)
 	if err != nil {
 		t.Fatal(err)
@@ -209,6 +222,9 @@ func newManagedSelectionFixture(t *testing.T, mode string, managed bool, policy 
 			Dotdir: dotdir, ConfigPath: configPath, AuthDirectory: auth, Name: workerRequest.Name,
 			ManagedNewV1: workerRequest.ManagedNewV1, ConfigDigest: configDigest, Cgroup: group,
 			AllowPrimarySelection: workerRequest.AllowPrimarySelection,
+			FixedPrimarySelection: workerRequest.FixedPrimarySelection,
+			GoalPolicyV1:          workerRequest.GoalPolicyV1,
+			NativeTeamFallback:    workerRequest.NativeTeamFallback, HostContextSHA256: workerRequest.HostContextSHA256,
 		}, Catalog: launchCatalog, Initial: sessionview.PrimarySettings{Provider: "gateway", Model: "first", Effort: "low"}}
 	}
 	var lock sync.Mutex
@@ -705,6 +721,88 @@ func TestManagedPrimarySharedProviderHandler(t *testing.T) {
 	})
 }
 
+func TestManagedFixedFullProviderHTTP(t *testing.T) {
+	f := newSelectableManagedFixture(t, "loss", "fixed-full")
+	f.live.OriginalBinding = f.live.Custody.Binding
+	full := f.live.OriginalBinding
+	full.Revision = 5
+	full.Conversations = append(slices.Clone(full.Conversations), session.BackendConversation{
+		Address: "implementer0", Incarnation: strings.Repeat("a", 64),
+		NativeID: strings.Repeat("b", 32), State: "ready",
+	})
+	f.live.Custody.Binding = full
+	f.useProvisionedSelectionStore(t)
+	preflights := 0
+	transition := f.withPreflight(t, func(ctx context.Context, scope Scope, origin Origin, requestID string, store *inputdelivery.ManagedStore) error {
+		if scope != f.scope || origin.Owner != f.live.Custody.Owner || origin.Worker != f.live.Custody.Worker ||
+			!hex32.MatchString(requestID) || store == nil {
+			t.Fatal("fresh claim lost the original lead and current owner")
+		}
+		preflights++
+		return ctx.Err()
+	})
+
+	for range 2 {
+		room, err := os.Open(transition)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = room.Close() })
+		if err := unix.Flock(int(room.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h := newManagedProviderHandler(t, f, f.Client, f.id)
+	before := decodeManagedProvider[backend.WorkerProviderState](t,
+		managedProviderHTTP(h, http.MethodGet, "worker-provider", ""), http.StatusOK)
+	if before.Model != "first" || before.ReasoningEffort != "low" ||
+		len(before.Choices) != 1 || before.ProviderID != before.Choices[0].ID {
+		t.Fatal("fixed Full exposed an unexpected primary selection")
+	}
+	models := decodeManagedProvider[[]backend.Model](t,
+		managedProviderHTTP(h, http.MethodGet, "worker-provider/models?providerId="+before.ProviderID, ""), http.StatusOK)
+	if len(models) != 2 || models[1].Model != "second" || len(models[1].SupportedReasoningEfforts) != 1 ||
+		models[1].SupportedReasoningEfforts[0].ReasoningEffort != "high" {
+		t.Fatal("fixed Full did not expose the admitted model and effort")
+	}
+	model, effort := "second", "high"
+	change := backend.WorkerProviderChange{OperationID: browserID, ExpectedRevision: before.Revision,
+		ProviderID: &before.ProviderID, Model: &model, ReasoningEffort: &effort}
+	first := decodeManagedProvider[backend.WorkerProviderOperation](t,
+		managedProviderHTTP(h, http.MethodPost, "worker-provider", managedProviderBody(t, change)), http.StatusOK)
+	if first.State != "recovery_required" || first.Applied != nil || preflights != 1 {
+		t.Fatal("lost reply did not leave exactly one recoverable Save")
+	}
+	got := decodeManagedProvider[backend.WorkerProviderOperation](t,
+		managedProviderHTTP(h, http.MethodGet, "worker-provider/operation?operationId="+browserID, ""), http.StatusOK)
+	if got.State != "completed" || got.Applied == nil || !reflect.DeepEqual(got.Requested, change) ||
+		got.Applied.ProviderID != before.ProviderID || got.Applied.Model != model || got.Applied.ReasoningEffort != effort ||
+		got.Applied.Revision == before.Revision {
+		t.Fatal("same-owner lookup did not recover the selected tuple")
+	}
+	after := decodeManagedProvider[backend.WorkerProviderState](t,
+		managedProviderHTTP(h, http.MethodGet, "worker-provider", ""), http.StatusOK)
+	if !reflect.DeepEqual(after, *got.Applied) || managedSelectionRowCount(t, f) != 1 ||
+		fixtureFile(t, f.events) != "RSL" || !reflect.DeepEqual(f.live.Custody.Binding, full) {
+		t.Fatal("readback changed the expanded binding or issued a second Save")
+	}
+
+	f.live.OriginalBinding.Conversations = slices.Clone(f.live.OriginalBinding.Conversations)
+	f.live.OriginalBinding.Conversations[0].NativeID = strings.Repeat("c", 32)
+	if response := managedProviderHTTP(h, http.MethodGet, "worker-provider", ""); response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("changed Ready prefix returned %d", response.Code)
+	}
+	f.live.OriginalBinding.Conversations[0] = full.Conversations[0]
+	f.id.Generation = strings.Repeat("f", 32)
+	foreign := newManagedProviderHandler(t, f, f.Client, f.id)
+	change.OperationID, change.ExpectedRevision = browserNext, after.Revision
+	if response := managedProviderHTTP(foreign, http.MethodPost, "worker-provider", managedProviderBody(t, change)); response.Code != http.StatusServiceUnavailable ||
+		preflights != 1 || fixtureFile(t, f.events) != "RSL" || managedSelectionRowCount(t, f) != 1 {
+		t.Fatal("another generation reached first publication")
+	}
+}
+
 func TestManagedPrimaryResolveRechecksAdmissionAfterPeer(t *testing.T) {
 	t.Run("Await peer failure and cancellation", func(t *testing.T) {
 		f := newManagedFixture(t, "peer-fail")
@@ -844,7 +942,7 @@ func (f *managedFixture) withPreflight(t *testing.T, preflight func(context.Cont
 			return Admission{}, err
 		}
 		mode := unix.LOCK_SH
-		if access == Change && !dispatch {
+		if access == Change && !dispatch && !f.live.Custody.Spec.Worker.FixedPrimarySelection {
 			mode = unix.LOCK_EX
 		}
 		if err := unix.Flock(int(file.Fd()), mode|unix.LOCK_NB); err != nil {
@@ -2894,6 +2992,9 @@ func (p *fixturePeer) serve(t *testing.T, conn *net.UnixConn) {
 	if p.mode != "old owner" {
 		features = append(features, "select_primary")
 	}
+	if p.policy == "fixed-full" {
+		features = append(features, sessionview.GoalReadCapability, sessionview.GoalMutateCapability, sessionview.GoalPolicyCapability)
+	}
 	if !writeFixture(t, conn, wire{"type": "capabilities", "version": 1, "session": nativeRoot, "instance": nativeOwner, "features": features}) {
 		return
 	}
@@ -2910,6 +3011,9 @@ func (p *fixturePeer) serve(t *testing.T, conn *net.UnixConn) {
 		state["managed_new_select_v1"] = 1
 	case "off":
 		state["managed_new_off_v1"] = 1
+	case "fixed-full":
+		state["active_turn_id"], state["active_goal_count"], state["goal_set_revision"] = nil, 0, 0
+		state[sessionview.GoalPolicyMarker] = wire{"selectable": false, "policy_generation": 0, "enabled": false, "phase": "active"}
 	case "both":
 		state["managed_new_select_v1"], state["managed_new_off_v1"] = 1, 1
 	}
