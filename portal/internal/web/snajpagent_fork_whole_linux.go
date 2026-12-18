@@ -276,11 +276,13 @@ func (s *Server) withSnajpagentWholeForkLaunchLocks(ctx context.Context, transit
 	}
 	return s.withSnajpagentForkRuntimeLocks(ctx, fork.SourceSlug, receipt.Request.Slug, func(creation, source, destination *session.RuntimeLock) error {
 		if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+			_ = source.Close()
 			return err
 		}
 		// A concurrent retry may have advanced the destination between
 		// the two lock scopes. Reconcile it before opening the source.
 		if err := operation(creation, destination); !errors.Is(err, errSnajpagentWholeForkSourceRequired) {
+			_ = source.Close()
 			return err
 		}
 		return withSource(creation, source, destination)

@@ -70,6 +70,7 @@ func TestSnajpagentWholeForkRetriesOnlyBeforeIssue(t *testing.T) {
 		) error {
 			return s.withSnajpagentWholeForkLaunchLocks(ctx, transition, got, runtime, operation,
 				func(creation, source, destination *session.RuntimeLock) error {
+					defer source.Close()
 					sourceChecks++
 					if err := recheck(); err != nil {
 						return err
@@ -111,6 +112,77 @@ func TestSnajpagentWholeForkRetriesOnlyBeforeIssue(t *testing.T) {
 	if _, current, err := s.readSnajpagentCreationReceipt(receipt.Request.Slug); err != nil ||
 		!bytes.Equal(original, current) || sourceChecks != 3 {
 		t.Fatalf("retry changed the saved receipt or source work count: %d, %v", sourceChecks, err)
+	}
+}
+
+func TestSnajpagentWholeForkReleasesUnusedSourceLock(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		refuse      bool
+		needsSource bool
+		wantProbes  int
+		wantErr     error
+	}{
+		{name: "destination admission refused", refuse: true, wantProbes: 1, wantErr: sessionlaunch.ErrHeld},
+		{name: "destination already advanced", wantProbes: 2},
+		{name: "transfer to source", needsSource: true, wantProbes: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newPairedNewFixture(t, 2)
+			s := f.server
+			receipt := f.receipt
+			const sourceSlug = "2026-12-19-original-source"
+			receipt.Request.WholeFork = &snajpagentWholeForkRequest{SourceSlug: sourceSlug, DestinationApp: s.config.PackageRoot}
+			initial, err := session.LockRuntimeExclusive(s.config.AuthorityDir, sourceSlug)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := initial.Close(); err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unlock()
+			probes := 0
+			check := s.config.SnajpagentNew.CheckAuthority
+			s.config.SnajpagentNew.CheckAuthority = func(ctx context.Context) error {
+				if test.refuse && probes != 0 {
+					return sessionlaunch.ErrHeld
+				}
+				return check(ctx)
+			}
+			transferred := false
+			err = s.withSnajpagentWholeForkLaunchLocks(ctx, transition, receipt, f.runtime,
+				func(*session.RuntimeLock, *session.RuntimeLock) error {
+					probes++
+					if probes == 1 || test.needsSource {
+						return errSnajpagentWholeForkSourceRequired
+					}
+					return nil
+				},
+				func(_, source, _ *session.RuntimeLock) error {
+					defer source.Close()
+					transferred = true
+					if lock, err := session.LockRuntimeExclusive(s.config.AuthorityDir, sourceSlug); err == nil {
+						lock.Close()
+						t.Fatal("source lock released before ownership transfer")
+					}
+					return nil
+				})
+			if !errors.Is(err, test.wantErr) || probes != test.wantProbes || transferred != test.needsSource {
+				t.Fatalf("unexpected lock path: probes %d, transfer %t, %v", probes, transferred, err)
+			}
+			exclusive, err := session.LockRuntimeExclusive(s.config.AuthorityDir, sourceSlug)
+			if err != nil {
+				t.Fatalf("source lock unavailable immediately after return: %v", err)
+			}
+			if err := exclusive.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
