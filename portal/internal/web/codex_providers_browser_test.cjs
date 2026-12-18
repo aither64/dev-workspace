@@ -1046,10 +1046,33 @@ test("scoped provider reads use the common optional client and retain identity w
 test("scoped credits reach both real renderers without losing zero or availability", async () => {
   const {createScopedProviderReader}=require("./static/app.js");
   const source=readFileSync(__dirname+"/static/app.js","utf8");
-  const slice=(from,to)=>{const a=source.indexOf(from),b=source.indexOf(to,a);assert(a>=0&&b>a);return source.slice(a,b);};
+  const {providerResetSummary}=await import(moduleURL);
+  const slice=(from,to)=>{
+    const a=source.indexOf(from),b=source.indexOf(to,a);
+    assert(a>=0&&b>a,`missing renderer bounds ${from.trim()} and ${to.trim()}`);
+    return source.slice(a,b);
+  };
+  const renderers=[
+    slice("\n  const formatLimitDate = ","\n  const mountProtectedLimits = "),
+    slice("\n    const creditFormatter = ","\n    const detailsButton = "),
+    slice("\n    const renderAccountDetails = ","\n    const content = limitsPanel.querySelector"),
+    slice("\n    const renderLimits = ","\n    const notice = "),
+  ].join("\n");
   const control=()=>({ownText:"",children:[],dataset:{},setAttribute(){},addEventListener(){},
     get textContent(){return this.ownText+this.children.map(c=>c.textContent??String(c)).join("");},
     set textContent(v){this.ownText=v;this.children=[];},append(...c){this.children.push(...c);},replaceChildren(...c){this.ownText="";this.children=c;}});
+  const mount=nativeControls=>{
+    const details=control(),content=control(),provider=control(),toggle=control();toggle.hidden=false;
+    const compactLabel=control(),compactValue=control();
+    toggle.querySelector=selector=>({"[data-limits-compact-label]":compactLabel,"[data-limits-compact-value]":compactValue})[selector];
+    const limitsPanel={dataset:{nativeControls:String(nativeControls)},
+      querySelector:selector=>({"[data-limits-content]":content,"[data-limits-provider]":provider})[selector]};
+    const context={providerResetSummary,details,toggle,limitsPanel,slug:"fixture",providers:null,limits:null,resetAction:null,limitsSnapshot:null,
+      document:{createElement:control},resetDetailContext:()=>"fixture-context"};
+    if(nativeControls)context.providers={state:()=>({catalog,snapshot:context.limitsSnapshot,selected:"route"})};
+    const render=vm.runInNewContext(renderers+"\n(s=>{limitsSnapshot=s;renderLimits(s,false);renderAccountDetails();})",context);
+    return {render,details,content,provider,toggle};
+  };
   for(const [credits,detail,compact] of [
     [{hasCredits:true,unlimited:false,balance:"17.25"},"Credits: 17","17 credits"],
     [{hasCredits:false,unlimited:false,balance:"0"},"Credits: 0","0 credits"],
@@ -1058,16 +1081,10 @@ test("scoped credits reach both real renderers without losing zero or availabili
     [{hasCredits:false,unlimited:false,balance:null},"No credits",null],
     [undefined,null,null],
   ]) {
-    const details=control(),content=control(),provider=control(),toggle=control();toggle.hidden=false;
-    let context;
-    context={...(await import(moduleURL)),details,content,toggle,compactLabel:control(),compactValue:control(),slug:"fixture",providers:{state:()=>({catalog,snapshot:context.limitsSnapshot,selected:"route"})},resetAction:null,limitsSnapshot:null,
-      document:{createElement:control},limitsPanel:{dataset:{nativeControls:"true"},querySelector:()=>provider},resetDetailContext:()=>"fixture-context"};
-    const api=vm.runInNewContext(slice("    const creditFormatter = ","    const openDetails = ")+
-      slice("    const renderAccountDetails = ","    const content = ")+
-      slice("    const formatLimitDate = ","    const notice = ")+"\n({render:s=>{limitsSnapshot=s;renderLimits(s,false);renderAccountDetails();}})",context);
+    const {render,details,content,toggle}=mount(true);
     let info={threadId:"member",generation:"g1",providerId:"route",usage:{state:"available",metrics:{windows:[],...(credits?{credits}:{})}}};
     let snapshot;
-    const reader=createScopedProviderReader({provider:async()=>info},value=>{snapshot=value;api.render(value);},{threadId:"member",isCurrent:()=>true});
+    const reader=createScopedProviderReader({provider:async()=>info},value=>{snapshot=value;render(value);},{threadId:"member",isCurrent:()=>true});
     await reader.refresh(); assert.deepEqual(snapshot.credits,credits);
     assert.equal(toggle.hidden,false,"catalog limits render hid the compact overview opener");
     assert.equal(content.hidden,true,"session raw limits fallback remained visible beside the confirmed overview");
@@ -1078,13 +1095,8 @@ test("scoped credits reach both real renderers without losing zero or availabili
     assert(!content.textContent.includes("0 credits"));reader.pause();
   }
   {
-    const details=control(),content=control(),provider=control(),toggle=control();
-    const context={...(await import(moduleURL)),details,content,toggle,compactLabel:control(),compactValue:control(),slug:"fixture",providers:null,resetAction:null,limitsSnapshot:null,
-      document:{createElement:control},limitsPanel:{dataset:{nativeControls:"false"},querySelector:()=>provider},resetDetailContext:()=>"fixture-context"};
-    const api=vm.runInNewContext(slice("    const creditFormatter = ","    const openDetails = ")+
-      slice("    const renderAccountDetails = ","    const content = ")+
-      slice("    const formatLimitDate = ","    const notice = ")+"\n({render:s=>{limitsSnapshot=s;renderLimits(s,false);}})",context);
-    api.render({provider:{id:"pi",label:"Pi provider"},providerInfo:{usage:{state:"unavailable"}},windows:[]});
+    const {render,provider,content}=mount(false);
+    render({provider:{id:"pi",label:"Pi provider"},providerInfo:{providerLabel:"Pi provider",usage:{state:"unavailable"}},windows:[]});
     assert.equal(provider.hidden,false,"Pi provider label was hidden without a native provider overview");
     assert.equal(content.hidden,false,"Pi provider usage was hidden without a native provider overview");
     assert.equal(provider.textContent,"Pi provider");assert.match(content.textContent,/Usage is unavailable/);
