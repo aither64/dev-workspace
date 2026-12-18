@@ -388,16 +388,19 @@ func checkResumeRequest(request ManagedResumeSpec, original Spec, predecessor Le
 
 // Reserve room for the immutable completed arm before any host issue.
 func reserveResumeCapacity(record *continuation, request ManagedResumeSpec) error {
-	// All variable strings in completed host, worker and owner witnesses are
-	// bounded by the matching request, with room for their repeated keys.
-	data, err := json.Marshal(record.custody())
-	if err != nil {
-		return err
-	}
+	// The original launch data is already in shape. Size the additional
+	// lead witnesses using their validated original widths and the new
+	// descriptor. The allowance covers phase and numeric growth plus each
+	// completed member reference and receipt.
 	shape := *record
-	shape.Resume = &ManagedResumeRecord{Request: request, Phase: Ready}
+	supervisor := *record.Supervisor
+	supervisor.Descriptor = request.Spec.Descriptor
+	shape.Resume = &ManagedResumeRecord{
+		Request: request, Phase: Ready, Host: record.Host, Running: record.Running,
+		Supervisor: &supervisor, Worker: record.Worker, Owner: record.Owner,
+	}
 	encoded, err := encode(shape)
-	if err != nil || len(encoded)+len(data)+4096+2048*request.memberCount() > continuationLimit {
+	if err != nil || len(encoded)+4096+2048*request.memberCount() > continuationLimit {
 		return ErrHeld
 	}
 	return nil
