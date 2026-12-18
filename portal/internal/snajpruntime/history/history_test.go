@@ -157,7 +157,7 @@ func TestCursorValidationWithoutSourceRead(t *testing.T) {
 		return NativePage{}, nil
 	})
 	reader := testReader(t, view, unused)
-	token := reader.encodeCursor(view.Watermark, 7)
+	token := reader.encodeCursor(view.Watermark, 7, 0)
 	raw, err := base64.RawURLEncoding.DecodeString(string(token))
 	if err != nil {
 		t.Fatal(err)
@@ -180,11 +180,11 @@ func TestCursorValidationWithoutSourceRead(t *testing.T) {
 		{"long", backend.HistoryCursor(strings.Repeat("a", 5463)), "transcript_cursor_invalid"},
 		{"tampered", tampered, "transcript_cursor_invalid"},
 		{"newline", token[:10] + "\n" + token[11:], "transcript_cursor_invalid"},
-		{"cut at tail", reader.encodeCursor(view.Watermark, 11), "transcript_cursor_invalid"},
-		{"cut at start", reader.encodeCursor(view.Watermark, 1), "transcript_cursor_invalid"},
-		{"replaced bound", reader.encodeCursor(changedDigest, 7), "transcript_reset_required"},
-		{"contradictory bound", reader.encodeCursor(contradictory, 7), "transcript_reset_required"},
-		{"future bound", reader.encodeCursor(future, 7), "transcript_reset_required"},
+		{"cut at tail", reader.encodeCursor(view.Watermark, 11, 0), "transcript_cursor_invalid"},
+		{"cut at start", reader.encodeCursor(view.Watermark, 1, 0), "transcript_cursor_invalid"},
+		{"replaced bound", reader.encodeCursor(changedDigest, 7, 0), "transcript_reset_required"},
+		{"contradictory bound", reader.encodeCursor(contradictory, 7, 0), "transcript_reset_required"},
+		{"future bound", reader.encodeCursor(future, 7, 0), "transcript_reset_required"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			page, err := reader.ReadPage(context.Background(), view.Identity, tt.token)
@@ -246,7 +246,7 @@ func TestNativeProofFailureReturnsNoRows(t *testing.T) {
 				err := tt.edit(&page)
 				return page, err
 			}))
-			page, err := reader.ReadPage(context.Background(), view.Identity, reader.encodeCursor(view.Watermark, 7))
+			page, err := reader.ReadPage(context.Background(), view.Identity, reader.encodeCursor(view.Watermark, 7, 0))
 			assertCursorError(t, page, err, tt.code)
 		})
 	}

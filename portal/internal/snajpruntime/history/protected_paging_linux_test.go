@@ -447,7 +447,7 @@ func TestStoppedProtectedReaderFrozenMaskedPages(t *testing.T) {
 	// A live cursor can cover the same original conversation and final W.
 	live := testReader(t, reader.view, reader.Reader.source)
 	// The production live view uses the same scope before its mode changes.
-	liveCursor := live.encodeCursor(reader.view.Watermark, 22)
+	liveCursor := live.encodeCursor(reader.view.Watermark, 22, 0)
 	if liveCursor == retained {
 		t.Fatal("stopped cursor reused the live scope")
 	}
@@ -461,7 +461,7 @@ func TestStoppedProtectedReaderFrozenMaskedPages(t *testing.T) {
 		t.Fatalf("stopped older page: %+v, %v", older, err)
 	}
 	prior := pagingTestBound(30)
-	cursor := reader.encodeCursor(prior, 22)
+	cursor := reader.encodeCursor(prior, 22, 0)
 	projected, err = reader.ReadPage(ctx, id, cursor)
 	assertCursorError(t, projected, err, "transcript_reset_required")
 	allowed = false

@@ -45,16 +45,19 @@ type View struct {
 	Conversation agentbackend.ConversationRef
 	Watermark    Watermark
 	Status       string
+	// ForkRoleSHA256 binds v3 pagination to the exact admitted private seed.
+	ForkRoleSHA256 string
 }
 
 // PageRequest has a trusted target. Before is an exclusive canonical sequence,
 // starting at Watermark.Sequence+1 for the newest page.
 type PageRequest struct {
-	Target    agentbackend.ConversationRef
-	Watermark Watermark
-	Before    uint64
-	Timing    bool // qualified live Newest only
-	Activity  bool // matched Activity reader on live Newest only
+	Target     agentbackend.ConversationRef
+	Watermark  Watermark
+	Before     uint64
+	SeedBefore uint64 // exclusive ordinal within a v3 seed, at sequence 2
+	Timing     bool   // qualified live Newest only
+	Activity   bool   // matched Activity reader on live Newest only
 }
 
 // NativePage holds chronological rows. A continuation lowers Before and leaves
@@ -63,6 +66,7 @@ type NativePage struct {
 	Target         agentbackend.ConversationRef
 	Watermark      Watermark
 	NextBefore     uint64
+	NextSeedBefore uint64 `json:"-"`
 	More           bool
 	Rows           []Row
 	DisplayFinalID string       `json:"-"` // masked display selection only
@@ -140,7 +144,7 @@ func NewReader(view View, source Source, key [32]byte) (*Reader, error) {
 		!validConversation(ref) || id.BackendID != string(ref.Backend) ||
 		!validScopePart(id.ScopeKey) || id.ConversationID != ref.NativeID ||
 		!canonicalPath(id.Directory) ||
-		!view.Watermark.valid() {
+		!view.Watermark.valid() || (view.ForkRoleSHA256 != "" && !lowerHex(view.ForkRoleSHA256, 64)) {
 		return nil, errors.New("invalid admitted history view")
 	}
 	switch view.Status {
@@ -178,7 +182,7 @@ func (r *Reader) ReadPage(ctx context.Context, id backend.Identity, cursor backe
 	request := PageRequest{Target: r.view.Conversation, Watermark: bound, Before: bound.Sequence + 1}
 	if cursor != "" {
 		var err error
-		request.Watermark, request.Before, err = r.decodeCursor(cursor)
+		request.Watermark, request.Before, request.SeedBefore, err = r.decodeCursor(cursor)
 		if err != nil {
 			return backend.TranscriptPage{}, err
 		}
@@ -199,7 +203,13 @@ func (r *Reader) ReadPage(ctx context.Context, id backend.Identity, cursor backe
 	if native.Target != request.Target || native.Watermark != request.Watermark {
 		return backend.TranscriptPage{}, cursorReset()
 	}
-	if native.NextBefore >= request.Before || native.More != (native.NextBefore > 1) ||
+	progress := native.NextBefore < request.Before
+	if native.NextSeedBefore != 0 {
+		progress = r.view.ForkRoleSHA256 != "" && native.NextBefore == 2 && native.NextSeedBefore >= 2 &&
+			(request.Before > 2 || request.Before == 2 && native.NextSeedBefore < request.SeedBefore)
+	}
+	if !progress || native.More != (native.NextBefore > 1) ||
+		(r.view.ForkRoleSHA256 != "" && native.NextBefore == 2 && native.NextSeedBefore == 0) ||
 		(request.Before == 1 && len(native.Rows) != 0) {
 		return backend.TranscriptPage{}, ErrInvalidPage
 	}
@@ -212,7 +222,7 @@ func (r *Reader) ReadPage(ctx context.Context, id backend.Identity, cursor backe
 		HasOlder:   native.More,
 	}
 	if native.More {
-		token := r.encodeCursor(request.Watermark, native.NextBefore)
+		token := r.encodeCursor(request.Watermark, native.NextBefore, native.NextSeedBefore)
 		result.OlderCursor = &token
 	}
 	encoded, err := json.Marshal(result)

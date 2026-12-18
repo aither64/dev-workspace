@@ -115,6 +115,8 @@ type helperSource struct {
 	pagingBound    Watermark
 	continuity     *ProtectedContinuity
 	memberDirect   *MemberDirectInputs
+	forkRole       *forkRoleProof
+	forkSeedOnly   bool
 	checkPagingPin func(context.Context) error
 	liveNewest     bool
 	liveOlder      bool

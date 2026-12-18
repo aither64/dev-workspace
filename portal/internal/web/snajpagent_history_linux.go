@@ -699,7 +699,8 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 	var active *ownerlaunch.ActiveJournalPin
 	var state sessionview.State
 	var err error
-	liveTurns := request.reader != "" && request.paging && request.turns
+	roleFork := snajpagentHistoryForkRoleSHA256(request.fork) != ""
+	liveTurns := request.reader != "" && request.paging && request.turns && !roleFork
 	if liveTurns {
 		pin, active, state, err = ownerlaunch.PinHistoryJournal(ctx, request.dotdir, request.executable, request.owner, request.cgroup)
 	} else {
@@ -746,18 +747,21 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 	}
 	open := pool.ProtectedSource
 	if request.fork != nil {
-		if request.initialSequence != 0 || request.initialID != "" || request.startup != (sessionview.StartupAnchor{}) {
+		if request.initialSequence != 0 || request.initialID != "" ||
+			(!roleFork && request.startup != (sessionview.StartupAnchor{})) ||
+			(roleFork && (!request.turns || !request.paging)) {
 			pinned.close()
 			return snajpagentPinnedHistory{}, history.ErrSourceLost
 		}
 		forkAdmission := history.ForkProtectedAdmission{
 			Conversation: request.ref, Pin: pin, PolicyRevision: request.policyRevision, Continuity: request.continuity,
+			Startup: request.startup, MemberDirect: admission.MemberDirect,
 		}
 		openFork := pool.ProtectedForkPagingSource
 		if request.turns {
 			openFork = pool.ProtectedForkTurnsSource
 		}
-		if liveTurns {
+		if liveTurns || roleFork && request.reader != "" {
 			openFork = func(admission history.ForkProtectedAdmission, origin history.ForkPageOrigin) (*history.ProtectedSource, error) {
 				return pool.ProtectedLiveForkTurnsSource(admission, origin, active, request.reader)
 			}
@@ -2156,8 +2160,8 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 		return nil, sessionlaunch.ErrHeld
 	}
 	_ = retained.directory.Close()
-	forkRequest := retained.receipt.Request.Fork
-	if forkRequest == nil {
+	forkRequest, wholeFork := retained.receipt.Request.Fork, retained.receipt.Request.WholeFork
+	if forkRequest == nil && wholeFork == nil {
 		input := retained.receipt.Request.InitialInput
 		if len(input.AttachmentIDs) != 0 {
 			if input.PrivateInputSHA256 == "" || !s.snajpagentProtectedPaging() || !s.snajpagentHistory.services.protected.turns {
@@ -2193,6 +2197,17 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 	}
 	lead.custody = custody
 	lead.receipt = retained.receipt
+	if wholeFork != nil {
+		ref, err := custody.ForkRole()
+		if err != nil || !s.snajpagentProtectedPaging() || !s.snajpagentHistory.services.protected.turns ||
+			wholeFork.DestinationApp != custody.Spec.Descriptor.AppStorePath {
+			return nil, sessionlaunch.ErrHeld
+		}
+		lead.fork, err = snajpagentHistoryForkRoleOrigin(retained.receipt, ref)
+		if err != nil {
+			return nil, err
+		}
+	}
 	policyRevision := "protected-initial-v2"
 	if s.snajpagentProtectedPaging() {
 		request := retained.receipt.Request
@@ -2204,7 +2219,9 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 			NativeDirect: retained.receipt.Snajpagent.NativeDirect, PrimaryDaybreak: retained.receipt.Snajpagent.PrimaryDaybreak,
 		}
 		policyRevision = "protected-pairs-v1"
-		if forkRequest != nil {
+		if wholeFork != nil {
+			policyRevision = "protected-fork-v3"
+		} else if forkRequest != nil {
 			origin, err := snajpagentForkPageOrigin(*forkRequest)
 			if err != nil {
 				return nil, sessionlaunch.ErrHeld
@@ -2320,6 +2337,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	instance := custody.Spec.InstanceDirectory
 	services := runtime.services.protected
 	paging := s.snajpagentProtectedPaging()
+	roleSHA256 := snajpagentHistoryForkRoleSHA256(lead.fork)
 	group, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
@@ -2373,13 +2391,14 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		source = annotated
 	}
 	withTiming := func(source history.Source) history.Source {
-		if !mounted || readerExecutable == "" {
+		if !mounted || readerExecutable == "" || roleSHA256 != "" {
 			return source
 		}
 		return snajpagentHistoryTimingSource{Source: source, owner: custody.Owner, sample: &timing,
 			activity: services.historyActivity(readerExecutable)}
 	}
-	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound},
+	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound,
+		ForkRoleSHA256: roleSHA256},
 		withTiming(source), history.ProtectedPageCursorKey(runtime.key, lead.fork, continuity))
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
@@ -2391,7 +2410,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			transport.Header().Set(snajpagentHistoryMarkdownHeader, "1")
 		}}
 	selectedReader := grant.publicReader.Load()
-	if selectedReader != snajpagentStrictHistorySelection && (readerExecutable != "" || selectedReader != nil) {
+	if roleSHA256 == "" && selectedReader != snajpagentStrictHistorySelection && (readerExecutable != "" || selectedReader != nil) {
 		historyPage.preferPublic = selectedReader != nil
 		historyPage.tryWorkingPublic = pinned.active
 		historyPage.readPublic = func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
@@ -2768,6 +2787,7 @@ func (s *Server) resolveSnajpagentArchivedHistory(ctx context.Context, scope Sna
 	if admission.Fork != nil {
 		fork := archived.leadContinuity.ForkOrigin
 		if cut.InitialSequence != 2 || cut.InitialRequestID != admission.Fork.Operation || fork.Operation != admission.Fork.Operation ||
+			fork.Role != admission.Fork.RoleRef() ||
 			admission.Fork.SeedSHA256 != "" && fork.SeedSHA256 != admission.Fork.SeedSHA256 {
 			return target, sessionlaunch.ErrHeld
 		}

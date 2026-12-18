@@ -22,58 +22,73 @@ type protectedTurnDecoder struct {
 	seed           protectedSeedIDs
 	finalTurn      string
 	firstPeerInput bool
+	nextSeedBefore uint64
 }
 
-func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protectedPagingRequest, activityTurn string, tools []Row) ([]Row, uint64, *ProtectedFinalAnswer, error) {
+func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protectedPagingRequest, activityTurn string, tools []Row) ([]Row, uint64, uint64, *ProtectedFinalAnswer, error) {
 	rows, err := readHelperRows(fields["rows"], true)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, 0, 0, nil, err
 	}
 	d := protectedTurnDecoder{request: req, bound: bound, rows: rows,
 		turns: make(map[string]bool), inputs: make(map[string]bool), replies: make(map[string]bool)}
 	proofs := json.NewDecoder(bytes.NewReader(fields["proofs"]))
 	if start, err := proofs.Token(); err != nil || start != json.Delim('[') {
-		return nil, 0, nil, ErrSourceLost
+		return nil, 0, 0, nil, ErrSourceLost
 	}
+	groupLimit := MaxEntries
 	for count := 0; proofs.More(); count++ {
 		var raw json.RawMessage
-		if count == MaxEntries || proofs.Decode(&raw) != nil ||
-			!d.group(readProtectedObject(raw, 11)) {
-			return nil, 0, nil, ErrSourceLost
+		if count == groupLimit || proofs.Decode(&raw) != nil {
+			return nil, 0, 0, nil, ErrSourceLost
+		}
+		group := readProtectedObject(raw, 11)
+		if !d.group(group) {
+			return nil, 0, 0, nil, ErrSourceLost
+		}
+		// Native counts the sequence-2 seed separately from local turn groups.
+		if count == 0 && req.forkRole != nil && group["fork"] != nil {
+			groupLimit++
 		}
 	}
 	allowEmpty := req.Before == 0 && req.Final == 0 && (req.Startup.Valid() || req.Live == 1)
 	if end, err := proofs.Token(); err != nil || end != json.Delim(']') ||
 		d.start == 0 && !allowEmpty || len(d.rows) != 0 {
-		return nil, 0, nil, ErrSourceLost
+		return nil, 0, 0, nil, ErrSourceLost
 	}
 	var more bool
 	if req.Startup.Valid() && d.start != 0 && (!fields.read("more", &more) || !more && !d.firstPeerInput) {
-		return nil, 0, nil, ErrSourceLost
+		return nil, 0, 0, nil, ErrSourceLost
 	}
 	var final *ProtectedFinalAnswer
 	if req.Final == 1 {
 		final, err = readProtectedFinalMarker(fields["final"], rows, fields["rows"])
 		if err != nil || final != nil && final.TurnID != d.finalTurn {
-			return nil, 0, nil, ErrSourceLost
+			return nil, 0, 0, nil, ErrSourceLost
 		}
 	}
 	if len(tools) != 0 {
 		firstTool, _, _ := protectedTurnEventID(tools[0].ID)
 		if len(rows)+len(tools) > MaxEntries || firstTool <= d.end || firstTool <= req.floor() ||
 			firstTool <= req.Startup.Sequence || d.turns[activityTurn] {
-			return nil, 0, nil, ErrSourceLost
+			return nil, 0, 0, nil, ErrSourceLost
 		}
 		rows = append(rows, tools...)
 	}
-	return rows, d.start, final, nil
+	return rows, d.start, d.nextSeedBefore, final, nil
 }
 
 func (d *protectedTurnDecoder) group(proof helperFields) bool {
 	d.finalTurn = ""
 	switch {
 	case proof["fork"] != nil:
-		if d.start != 0 || d.request.Fork == (protectedFork{}) || len(d.rows) < 2 {
+		if d.start != 0 || d.request.Fork == (protectedFork{}) {
+			return false
+		}
+		if d.request.Fork.Version == forkRoleVersion {
+			return d.roleSeed(proof)
+		}
+		if len(d.rows) < 2 {
 			return false
 		}
 		seed, ok := bindProtectedSeed(proof, d.request.Fork, d.rows[:2])
@@ -82,10 +97,12 @@ func (d *protectedTurnDecoder) group(proof helperFields) bool {
 		}
 		d.seed, d.rows = seed, d.rows[2:]
 		return true
+	case d.request.SeedBefore != 0 || d.request.forkSeedOnly:
+		return false
 	case proof["v"] != nil:
 		return d.turn(proof)
 	default:
-		return d.pair(proof)
+		return d.request.Fork.Version != forkRoleVersion && d.pair(proof)
 	}
 }
 
@@ -156,7 +173,8 @@ func (d *protectedTurnDecoder) turn(fields helperFields) bool {
 		return false
 	}
 	memberDirect := false
-	if d.request.Startup.Valid() && leading == "input_received" && input.ID != "" {
+	peer := d.request.Startup.Valid() || d.request.forkRole != nil && d.request.forkRole.ref.Address != "lead"
+	if peer && leading == "input_received" && input.ID != "" {
 		if d.request.memberDirect == nil || privateSHA != "" ||
 			(*d.request.memberDirect)[start] != (MemberDirectInput{Request: input.ID, Instance: instance}) {
 			return false

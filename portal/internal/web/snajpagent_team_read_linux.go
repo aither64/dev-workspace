@@ -293,11 +293,19 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 			return true
 		}
 	}
+	fork, err := readSnajpagentMemberHistoryFork(op.config.Scope, op.Roster.RootCreationID,
+		grant.audience.receiptSHA256, address[0], proof.Worker.Owner, writers)
+	leadRole, roleErr := op.Custody.ForkRole()
+	if err != nil || (roleErr != nil && !errors.Is(roleErr, sessionlaunch.ErrHeld)) ||
+		(roleErr == nil) != (fork != nil) || fork != nil && fork.Operation != leadRole.Operation {
+		http.NotFound(w, r)
+		return true
+	}
 	s.serveSnajpagentReadyMemberThread(ctx, w, r, op, grant, identity, snajpagentProtectedSourceRequest{
 		dotdir: identity.Directory, executable: filepath.Join(op.config.PackageRoot, "bin", "snajpagent"),
 		owner: proof.Worker.Owner, cgroup: op.Custody.Supervisor.ControlGroup, ref: ref,
 		policyRevision: policy, initialID: proof.FirstInput.RequestID, initialSequence: proof.FirstInput.Sequence,
-		paging: true, turns: runtime.services.protected.turns, startup: startup, continuity: continuity,
+		paging: true, turns: runtime.services.protected.turns, startup: startup, fork: fork, continuity: continuity,
 		memberDirect: memberDirect, memberCaption: caption,
 	}, cursor, proof)
 	return true
@@ -332,12 +340,13 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 	defer pinned.close()
 	source := pinned.source
 	var timing *snajpagentHistoryTiming
-	if request.reader != "" && cursor == "" {
+	roleSHA256 := snajpagentHistoryForkRoleSHA256(request.fork)
+	if request.reader != "" && cursor == "" && roleSHA256 == "" {
 		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing, activity: services.historyActivity(request.reader)}
 	}
-	cursorKey := request.continuity.CursorKey(runtime.key)
-	reader, err := history.NewReader(history.View{Identity: identity, Conversation: request.ref, Status: "unknown", Watermark: pinned.bound},
-		source, cursorKey)
+	cursorKey := history.ProtectedPageCursorKey(runtime.key, request.fork, request.continuity)
+	reader, err := history.NewReader(history.View{Identity: identity, Conversation: request.ref, Status: "unknown", Watermark: pinned.bound,
+		ForkRoleSHA256: roleSHA256}, source, cursorKey)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -776,6 +785,13 @@ func (s *Server) serveSnajpagentArchivedMember(ctx context.Context, w http.Respo
 		admission := history.StoppedProtectedAdmission{Conversation: ref, Identity: id, Journal: cut,
 			PolicyRevision: policy, InitialID: seal.FirstInput.RequestID, InitialSequence: seal.FirstInput.Sequence,
 			Turns: s.snajpagentLiveActivity(), Continuity: continuity, Startup: seal.Startup}
+		admission.Fork, err = readSnajpagentMemberHistoryFork(archived.audience.receipt, roster.RootCreationID,
+			archived.record.LeadCut().ReceiptSHA256, address, cut.Owner, writers)
+		leadRole := archived.leadContinuity.ForkOrigin.Role
+		if err != nil || (!leadRole.IsZero()) != (admission.Fork != nil) ||
+			admission.Fork != nil && admission.Fork.Operation != leadRole.Operation {
+			break
+		}
 		if seal.Startup.Valid() {
 			store, err := openSnajpagentArchiveDelivery(ctx, archived.audience.receipt, 2, archived.recheck)
 			if err != nil {

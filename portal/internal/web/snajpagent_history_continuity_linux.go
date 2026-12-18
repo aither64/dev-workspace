@@ -29,6 +29,13 @@ func (lead *snajpagentHistoryLead) historyWriterContinuity(ctx context.Context, 
 		forkOrigin = sessionlaunch.ForkWriterOrigin{
 			Child: custody.Owner.SessionID, Operation: operation, SeedSHA256: custody.Spec.Worker.ManagedNewV1,
 		}
+		if role := lead.fork.RoleRef(); !role.IsZero() {
+			proved, err := custody.ForkRole()
+			if err != nil || proved != role {
+				return sessionlaunch.WriterContinuity{}, nil, sessionlaunch.ErrHeld
+			}
+			forkOrigin.Role = role
+		}
 	}
 	if custody.Spec.Worker.ManagedResume.IsZero() {
 		return sessionlaunch.WriterContinuity{
