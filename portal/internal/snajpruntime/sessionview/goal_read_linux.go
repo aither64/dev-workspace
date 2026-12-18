@@ -183,7 +183,9 @@ func (c *Client) readGoal(ctx context.Context, scope GoalReadScope, requestType,
 		if errors.Is(err, ErrProtocol) || errors.Is(err, ErrIdentity) {
 			return c.fail(ctx, err)
 		}
-		if err == ErrGoalMissing && c.state.ActiveGoals.GoalSetRevision > scope.GoalSetRevision {
+		if requestType == "goal_field" && (err == ErrGoalMissing || err == ErrGoalUnavailable) &&
+			(c.state.ActiveGoals.GoalSetRevision > scope.GoalSetRevision ||
+				scope.Policy.Present() && scope.Policy != c.state.GoalPolicy) {
 			return ErrGoalConflict
 		}
 		return err
@@ -223,6 +225,9 @@ func decodeGoalReply(reply message, scope GoalReadScope, field bool) error {
 	case "conflict":
 		return ErrGoalConflict
 	case "unavailable":
+		if field && revision != scope.GoalSetRevision {
+			return ErrGoalConflict
+		}
 		return ErrGoalUnavailable
 	case "invalid":
 		return ErrInvalidInput

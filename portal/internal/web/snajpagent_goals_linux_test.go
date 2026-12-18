@@ -64,13 +64,22 @@ func installSnajpagentGoalPeer(t *testing.T, d *snajpagentGoalDirectory, feature
 		if feature != "" {
 			features = append(features, feature)
 		}
+		if d.managed && feature == sessionview.GoalReadCapability {
+			features = append(features, sessionview.GoalPolicyCapability, sessionview.GoalMutateCapability)
+		}
 		if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
 			"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID, "features": features,
 		}); err != nil {
 			return err
 		}
 		if feature == sessionview.GoalReadCapability {
-			if err := w.reply(snajpagentGoalState(revision, true)); err != nil {
+			state := snajpagentGoalState(revision, true)
+			if d.managed {
+				state["state"].(initialInputFrame)["managed_goal_policy_v1"] = initialInputFrame{
+					"phase": "active", "policy_generation": 1, "enabled": true, "selectable": false,
+				}
+			}
+			if err := w.reply(state); err != nil {
 				return err
 			}
 		}
@@ -351,6 +360,123 @@ func TestSnajpagentGoalDirectoryFieldsStayIndependentlyAdmitted(t *testing.T) {
 			}
 			if permits != wantPermits {
 				t.Fatalf("field grant checked %d times, want %d", permits, wantPermits)
+			}
+		})
+	}
+}
+
+func TestSnajpagentGoalDirectoryCompactedObjective(t *testing.T) {
+	const revision = 8
+	policy := sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyActive, Generation: 1, Enabled: true}
+	selection, parent := strings.Repeat("1", 32), strings.Repeat("2", 32)
+	for _, tc := range []struct {
+		name      string
+		want      error
+		directory bool
+		fallback  bool
+	}{
+		{name: "exact refusal", directory: true, fallback: true},
+		{name: "different revision", want: backend.ErrGoalStale},
+		{name: "missing goal", want: backend.ErrGoalMissing},
+		{name: "missing directory row", directory: true, want: backend.ErrGoalUnavailable},
+		{name: "wrong owner", want: backend.ErrGoalUnavailable},
+		{name: "extra refusal field", want: backend.ErrGoalUnavailable},
+		{name: "other field", want: backend.ErrGoalUnavailable},
+		{name: "right denied", want: backend.ErrGoalUnavailable},
+		{name: "right withdrawn after read", directory: true, fallback: true, want: backend.ErrGoalUnavailable},
+		{name: "interrupted read", directory: true, fallback: true, want: backend.ErrGoalUnavailable},
+		{name: "stale scope", want: backend.ErrGoalStale},
+		{name: "legacy peer", want: backend.ErrGoalUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := snajpagentGoalFixture()
+			d.managed = true
+			scope, field := d.observationAt(revision, policy), backend.GoalDirectoryObjective
+			if tc.name == "stale scope" {
+				scope = d.observationAt(revision-1, policy)
+			}
+			if tc.name == "other field" {
+				field = backend.GoalDirectoryBlocker
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls, publications := 0, 0
+			d.field = func(ctx context.Context, _ backend.Identity, _ backend.GoalDirectoryScope,
+				_ string, _ backend.GoalDirectoryField,
+			) error {
+				if tc.name == "right denied" || tc.name == "right withdrawn after read" && calls > 0 {
+					return backend.ErrGoalUnavailable
+				}
+				return ctx.Err()
+			}
+			d.publish = func(ctx context.Context, _ backend.Identity) error {
+				publications++
+				return ctx.Err()
+			}
+			objective := "  retained objective\n"
+			d.objective = func(_ context.Context, read snajpagentGoalRead, row sessionview.GoalRow) (*string, error) {
+				calls++
+				if read.scope != scope || read.native.GoalSetRevision != revision || read.native.Policy != policy ||
+					read.native.Owner != d.owner || row.ID != selection || row.Revision != 2 || row.Status != sessionview.GoalPaused ||
+					row.Parent == nil || *row.Parent != parent || row.ReplacedBy != nil {
+					t.Errorf("fallback used a different admitted selection: %+v", row)
+				}
+				if tc.name == "interrupted read" {
+					cancel()
+				}
+				return &objective, nil
+			}
+			feature := sessionview.GoalReadCapability
+			var script func(*initialInputWirePeer) error
+			switch tc.name {
+			case "legacy peer":
+				feature = ""
+			case "stale scope", "right denied":
+			default:
+				script = func(w *initialInputWirePeer) error {
+					request := snajpagentGoalWire(d.owner, "goal_field", revision)
+					request["goal_id"], request["field"] = selection, string(field)
+					reply := maps.Clone(request)
+					delete(reply, "goal_id")
+					delete(reply, "field")
+					reply["status"] = "unavailable"
+					switch tc.name {
+					case "different revision":
+						reply["goal_set_revision"] = revision + 1
+					case "missing goal":
+						reply["status"] = "missing"
+					case "wrong owner":
+						reply["instance"] = strings.Repeat("f", 32)
+					case "extra refusal field":
+						reply["value"] = "unexpected"
+					}
+					if err := w.exchange(request, reply); err != nil || !tc.directory {
+						return err
+					}
+					pageRequest := snajpagentGoalWire(d.owner, "goal_read", revision)
+					pageRequest["after"], pageRequest["accounting"] = nil, true
+					rows := []initialInputFrame{}
+					if tc.fallback {
+						rows = append(rows, initialInputFrame{"id": selection, "status": "paused",
+							"revision": 2, "locked": false, "turns": 1, "parent": parent, "replaced_by": nil})
+					}
+					pageReply := snajpagentGoalWire(d.owner, "goal_page", revision)
+					pageReply["status"], pageReply["goals"], pageReply["next"] = "ok", rows, nil
+					return w.exchange(pageRequest, pageReply)
+				}
+			}
+			done := installSnajpagentGoalPeer(t, &d, feature, revision, script)
+			value, err := d.ReadGoalField(ctx, d.identity, scope, selection, field)
+			awaitInitialInputPeer(t, done)
+			if err != tc.want || (calls == 1) != tc.fallback || calls > 1 {
+				t.Fatalf("got error %v and %d fallback calls, want %v and fallback %v", err, calls, tc.want, tc.fallback)
+			}
+			if tc.want == nil {
+				if value == nil || *value != objective || publications != 1 {
+					t.Fatal("proved objective did not publish once")
+				}
+			} else if value != nil || publications != 0 {
+				t.Fatal("held objective was published")
 			}
 		})
 	}

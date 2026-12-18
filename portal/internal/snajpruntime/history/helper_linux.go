@@ -71,6 +71,7 @@ type helperMember struct {
 	workspace, slug, name string
 	forward, protected    bool
 	display, room         bool
+	objective             bool
 }
 
 type helperKey struct {

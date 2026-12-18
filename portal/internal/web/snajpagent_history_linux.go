@@ -375,7 +375,8 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 	stopServer := context.AfterFunc(s.operationContext, cancel)
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
 	var lead *snajpagentHistoryLead
-	var unlockDelivery func()
+	var unlockDelivery, closeObjective func()
+	var checkObjective func(context.Context) error
 	publicationLocked := false
 	retire := false
 	withdrawThrough := uint64(0)
@@ -383,6 +384,9 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 		defer func() {
 			if publicationLocked {
 				runtime.publication.RUnlock()
+			}
+			if closeObjective != nil {
+				closeObjective()
 			}
 			if unlockDelivery != nil {
 				unlockDelivery()
@@ -486,6 +490,19 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 			}
 			return installed.CheckGoalField(ctx)
 		}
+		if !write {
+			directory.objective = func(ctx context.Context, read snajpagentGoalRead, row sessionview.GoalRow) (*string, error) {
+				fieldRight := func(ctx context.Context) error {
+					return directory.field(ctx, id, read.scope, row.ID, backend.GoalDirectoryObjective)
+				}
+				value, check, close, err := s.readSnajpagentCompactedGoalObjective(ctx, grant, lead, group, read, row, fieldRight)
+				if err != nil {
+					return nil, backend.ErrGoalUnavailable
+				}
+				checkObjective, closeObjective = check, close
+				return &value, nil
+			}
+		}
 	}
 	if write {
 		directory.write = func(ctx context.Context, got backend.Identity, state sessionview.State, action backend.GoalAction) error {
@@ -525,6 +542,15 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 		if err != nil || currentGroup != group || services.checkPair != nil && services.checkPair(ctx) != nil ||
 			transport.boundJSON(ctx) != nil || ctx.Err() != nil {
 			return sessionlaunch.ErrHeld
+		}
+		if checkObjective != nil {
+			previous := transport.checkPublication
+			transport.checkPublication = func(ctx context.Context) error {
+				if previous != nil && previous(ctx) != nil {
+					return sessionlaunch.ErrHeld
+				}
+				return checkObjective(ctx)
+			}
 		}
 		publicationLocked = true
 		keep = true

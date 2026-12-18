@@ -89,14 +89,22 @@ func snajpagentPublicHistoryOwnerKey(ref agentbackend.ConversationRef, receiptSH
 	}, "\x00"))
 }
 
+type snajpagentPublicWitnessKind uint8
+
+const (
+	snajpagentPublicHistoryStartup snajpagentPublicWitnessKind = iota
+	snajpagentPublicRoomStartup
+	snajpagentPublicObjectiveStartup
+)
+
 func (s *Server) snajpagentPublicHistoryWitness(ctx context.Context, lead *snajpagentHistoryLead,
 	pinned snajpagentPinnedHistory, selected *snajpagentPublicHistoryReader,
 ) (snajpagentPublicHistoryWitness, error) {
-	return s.readSnajpagentPublicHistoryWitness(ctx, lead, pinned, selected, false)
+	return s.readSnajpagentPublicHistoryWitness(ctx, lead, pinned, selected, snajpagentPublicHistoryStartup)
 }
 
 func (s *Server) readSnajpagentPublicHistoryWitness(ctx context.Context, lead *snajpagentHistoryLead,
-	pinned snajpagentPinnedHistory, selected *snajpagentPublicHistoryReader, startupOnly bool,
+	pinned snajpagentPinnedHistory, selected *snajpagentPublicHistoryReader, kind snajpagentPublicWitnessKind,
 ) (snajpagentPublicHistoryWitness, error) {
 	worker := lead.custody.Spec.Worker
 	authDirectory := s.snajpagentHistory.services.protected.authDirectory
@@ -110,7 +118,7 @@ func (s *Server) readSnajpagentPublicHistoryWitness(ctx context.Context, lead *s
 	}
 	ownerSHA256 := snajpagentPublicHistoryOwnerKey(lead.audience.handle.Conversation, lead.audience.receiptSHA256,
 		lead.custody.Owner, worker.ConfigDigest, authDirectory, pinned.authDirectory)
-	if !startupOnly && (selected == nil || selected.witness.startup.AuthRevisionSHA256 == "") {
+	if kind == snajpagentPublicHistoryStartup && (selected == nil || selected.witness.startup.AuthRevisionSHA256 == "") {
 		legacy, err := readSnajpagentPublicHistoryWitness(s.config.AuthorityDir, ownerSHA256)
 		if err == nil || selected != nil {
 			return legacy, err
@@ -118,7 +126,7 @@ func (s *Server) readSnajpagentPublicHistoryWitness(ctx context.Context, lead *s
 	}
 	installed := s.config.SnajpagentNew
 	sequence, _, err := lead.custody.Origin()
-	if err != nil || pinned.state.LastCompleted.Sequence <= sequence || !worker.FixedPrimarySelection ||
+	if err != nil || kind != snajpagentPublicObjectiveStartup && pinned.state.LastCompleted.Sequence <= sequence || !worker.FixedPrimarySelection ||
 		installed == nil || installed.CheckOperator == nil ||
 		installed.CheckOperator(ctx) != nil {
 		return snajpagentPublicHistoryWitness{}, errSnajpagentPublicHistoryOutsideScope
@@ -238,33 +246,68 @@ type snajpagentOpenedPublicHistory struct {
 	checkInputs func(context.Context) error
 }
 
-func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
-	pinned snajpagentPinnedHistory, id backend.Identity, status, executable string, selected snajpagentPublicHistoryReader,
-	wrap func(history.Source) history.Source,
-) (snajpagentOpenedPublicHistory, error) {
+type snajpagentPublicDisplayProof struct {
+	admission history.PublicDisplayAdmission
+	files     snajpagentPublicHistoryFiles
+	store     *inputdelivery.ManagedStore
+	close     func()
+}
+
+func (s *Server) openSnajpagentPublicDisplay(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
+	pinned snajpagentPinnedHistory, executable string, selected snajpagentPublicHistoryReader,
+) (snajpagentPublicDisplayProof, error) {
 	worker := lead.custody.Spec.Worker
 	authDirectory := s.snajpagentHistory.services.protected.authDirectory
 	launch, err := supervisor.ReadWorkerLaunch(lead.custody.Spec.InstanceDirectory, lead.custody.Supervisor,
 		lead.custody.Worker, lead.custody.Owner, executable, authDirectory)
 	if err != nil || launch.Request != worker || launch.Native.ConfigDigest != lead.receipt.Snajpagent.ConfigDigest {
-		return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
+		return snajpagentPublicDisplayProof{}, sessionlaunch.ErrHeld
 	}
 	if selected.witness.startup.AuthRevisionSHA256 != "" &&
 		s.verifySnajpagentPublicStartup(ctx, grant, lead, pinned, selected) != nil {
-		return snajpagentOpenedPublicHistory{}, errSnajpagentPublicHistoryOutsideScope
+		return snajpagentPublicDisplayProof{}, errSnajpagentPublicHistoryOutsideScope
 	}
 	gatewayPath, ok := providerconfig.ManagedGatewayKeyPath(launch.Config)
 	if !ok {
-		return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
+		return snajpagentPublicDisplayProof{}, sessionlaunch.ErrHeld
 	}
 	store, err := inputdelivery.OpenProvisionedManaged(ctx, s.config.UserStateRoot, inputdelivery.ManagedProvisionScope{
 		WorkspaceName: s.config.WorkspaceName, Workspace: grant.audience.receipt.Workspace,
 		StoreVersion: s.snajpagentHistory.services.protected.storeVersion,
 	}, func(_ context.Context, run func() error) error { return run() })
 	if err != nil {
-		return snajpagentOpenedPublicHistory{}, err
+		return snajpagentPublicDisplayProof{}, err
 	}
 	closeStore := func() { _ = store.Close(context.WithoutCancel(ctx)) }
+	origin := lead.custody.Input
+	ref := grant.audience.handle.Conversation
+	admission := history.PublicDisplayAdmission{
+		ProtectedAdmission: history.ProtectedAdmission{
+			Conversation: ref, Pin: pinned.idlePin, PolicyRevision: grant.policyRevision,
+			InitialSequence: origin.Sequence, InitialID: origin.RequestID,
+		},
+		ActivePin: pinned.activePin, Reader: selected.executable,
+		Config: launch.Native.ConfigPath, ConfigSHA256: launch.Native.ConfigDigest, AuthDir: authDirectory,
+		AuthDirectory:      ownerlaunch.JournalFileID{Device: pinned.authDirectory.Device, Inode: pinned.authDirectory.Inode},
+		AuthRevisionSHA256: selected.witness.AuthRevisionSHA256,
+	}
+	files, err := sampleSnajpagentPublicHistoryFiles(launch.Native.ConfigPath, gatewayPath, authDirectory, pinned.authDirectory)
+	if err != nil {
+		closeStore()
+		return snajpagentPublicDisplayProof{}, err
+	}
+	return snajpagentPublicDisplayProof{admission: admission, files: files, store: store, close: closeStore}, nil
+}
+
+func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
+	pinned snajpagentPinnedHistory, id backend.Identity, status, executable string, selected snajpagentPublicHistoryReader,
+	wrap func(history.Source) history.Source,
+) (snajpagentOpenedPublicHistory, error) {
+	proof, err := s.openSnajpagentPublicDisplay(ctx, grant, lead, pinned, executable, selected)
+	if err != nil {
+		return snajpagentOpenedPublicHistory{}, err
+	}
+	store, closeStore := proof.store, proof.close
 	recovery := snajpagentPublicInputRecovery{
 		connect: func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
 			installed := s.config.SnajpagentNew
@@ -280,24 +323,16 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		closeStore()
 		return snajpagentOpenedPublicHistory{}, err
 	}
-	origin := lead.custody.Input
-	ref := grant.audience.handle.Conversation
-	source, err := grant.helpers.PublicDisplaySource(history.PublicDisplayAdmission{
-		ProtectedAdmission: history.ProtectedAdmission{
-			Conversation: ref, Pin: pinned.idlePin, PolicyRevision: grant.policyRevision,
-			InitialSequence: origin.Sequence, InitialID: origin.RequestID,
-		},
-		ActivePin: pinned.activePin, Reader: selected.executable,
-		Config: launch.Native.ConfigPath, ConfigSHA256: launch.Native.ConfigDigest, AuthDir: authDirectory,
-		AuthDirectory:      ownerlaunch.JournalFileID{Device: pinned.authDirectory.Device, Inode: pinned.authDirectory.Inode},
-		AuthRevisionSHA256: selected.witness.AuthRevisionSHA256, InputSHA256: inputSHA,
-	})
+	proof.admission.InputSHA256 = inputSHA
+	source, err := grant.helpers.PublicDisplaySource(proof.admission)
 	if err != nil {
 		closeStore()
 		return snajpagentOpenedPublicHistory{}, err
 	}
 	// A cursor for ungrouped public rows cannot select a strict turn page,
 	// even though both sources serve the same protected conversation scope.
+	origin := lead.custody.Input
+	ref := grant.audience.handle.Conversation
 	publicKey := snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, selected)
 	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound},
 		wrap(snajpagentPublicHistorySource{Source: source, store: store, inputs: inputs,
@@ -306,12 +341,7 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		closeStore()
 		return snajpagentOpenedPublicHistory{}, err
 	}
-	files, err := sampleSnajpagentPublicHistoryFiles(launch.Native.ConfigPath, gatewayPath, authDirectory, pinned.authDirectory)
-	if err != nil {
-		closeStore()
-		return snajpagentOpenedPublicHistory{}, err
-	}
-	display := snajpagentOpenedPublicHistory{reader: reader, files: files, close: closeStore}
+	display := snajpagentOpenedPublicHistory{reader: reader, files: proof.files, close: closeStore}
 	if len(recovery.proofs) != 0 {
 		display.checkInputs = func(ctx context.Context) error {
 			installed := s.config.SnajpagentNew

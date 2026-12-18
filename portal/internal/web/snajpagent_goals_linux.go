@@ -26,12 +26,13 @@ type snajpagentGoalDirectory struct {
 	grant    string
 	key      [sha256.Size]byte
 
-	read    func(context.Context, backend.Identity) error
-	connect func(context.Context) (*sessionview.Client, func(context.Context) error, error)
-	field   func(context.Context, backend.Identity, backend.GoalDirectoryScope, string, backend.GoalDirectoryField) error
-	publish func(context.Context, backend.Identity) error
-	managed bool
-	write   func(context.Context, backend.Identity, sessionview.State, backend.GoalAction) error
+	read      func(context.Context, backend.Identity) error
+	connect   func(context.Context) (*sessionview.Client, func(context.Context) error, error)
+	field     func(context.Context, backend.Identity, backend.GoalDirectoryScope, string, backend.GoalDirectoryField) error
+	publish   func(context.Context, backend.Identity) error
+	objective func(context.Context, snajpagentGoalRead, sessionview.GoalRow) (*string, error)
+	managed   bool
+	write     func(context.Context, backend.Identity, sessionview.State, backend.GoalAction) error
 }
 
 var _ backend.GoalDirectoryReader = snajpagentGoalDirectory{}
@@ -197,6 +198,16 @@ func (d snajpagentGoalDirectory) ReadGoalField(ctx context.Context, id backend.I
 		return nil, err
 	}
 	value, err := read.client.ReadGoalField(ctx, read.native, goal, sessionview.GoalField(field))
+	if err == sessionview.ErrGoalUnavailable && field == backend.GoalDirectoryObjective && d.managed && d.objective != nil {
+		if err := permit(); err != nil {
+			return nil, err
+		}
+		row, rowErr := read.objectiveRow(ctx, goal)
+		if rowErr != nil {
+			return nil, backend.ErrGoalUnavailable
+		}
+		value, err = d.objective(ctx, read, row)
+	}
 	if err == nil && !field.Valid(value) {
 		err = backend.ErrGoalUnavailable
 	}
@@ -210,6 +221,30 @@ func (d snajpagentGoalDirectory) ReadGoalField(ctx context.Context, id backend.I
 		return nil, backend.ErrGoalUnavailable
 	}
 	return value, nil
+}
+
+func (read snajpagentGoalRead) objectiveRow(ctx context.Context, id string) (sessionview.GoalRow, error) {
+	var after *string
+	seen := make(map[string]bool)
+	for {
+		page, err := read.client.ReadGoalAccountingPage(ctx, read.native, after)
+		if err != nil {
+			return sessionview.GoalRow{}, err
+		}
+		for _, row := range page.Goals {
+			if row.ID == id {
+				return row, nil
+			}
+		}
+		if page.Next == nil {
+			return sessionview.GoalRow{}, sessionview.ErrGoalMissing
+		}
+		if seen[*page.Next] {
+			return sessionview.GoalRow{}, sessionview.ErrGoalUnavailable
+		}
+		seen[*page.Next] = true
+		after = page.Next
+	}
 }
 
 func snajpagentGoalReadError(err error) error {

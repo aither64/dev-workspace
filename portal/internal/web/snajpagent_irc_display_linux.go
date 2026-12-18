@@ -80,7 +80,7 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	readWitness := func(ctx context.Context) (snajpagentPublicHistoryWitness, error) {
-		return s.readSnajpagentPublicHistoryWitness(ctx, lead, pinned, nil, true)
+		return s.readSnajpagentPublicHistoryWitness(ctx, lead, pinned, nil, snajpagentPublicRoomStartup)
 	}
 	witness, err := readWitness(ctx)
 	if err != nil || witness.startup.AuthRevisionSHA256 == "" {
