@@ -123,11 +123,11 @@ func proveSnajpagentUnissuedArchiveResume(ctx context.Context, scope SnajpagentR
 func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope SnajpagentReceiptScope, sample SnajpagentArchiveSample,
 	launch supervisor.WorkerLaunchProjection,
 ) error {
-	return s.checkSnajpagentRetainedLaunch(ctx, scope, sample, launch, false)
+	return s.checkSnajpagentRetainedLaunch(ctx, scope, sample, launch, false, false)
 }
 
 func (s *Server) checkSnajpagentRetainedLaunch(ctx context.Context, scope SnajpagentReceiptScope, sample SnajpagentArchiveSample,
-	launch supervisor.WorkerLaunchProjection, initialFilesProved bool,
+	launch supervisor.WorkerLaunchProjection, initialFilesProved, cold bool,
 ) error {
 	installed := s.config.SnajpagentNew
 	if installed == nil || installed.CheckHistoryPair == nil || installed.CheckHistoryPair(ctx) != nil ||
@@ -197,7 +197,7 @@ func (s *Server) checkSnajpagentRetainedLaunch(ctx context.Context, scope Snajpa
 			return sessionlaunch.ErrHeld
 		}
 		state, err := installed.CheckSubscriptionEnrollment(ctx)
-		if err != nil || state != EnrollmentValid {
+		if err != nil || !snajpagentEnrollmentAdmitsGateway(state, cold && snajpagentFixedGatewayFallback(worker, receipt)) {
 			return sessionlaunch.ErrHeld
 		}
 	} else if menu != nil {

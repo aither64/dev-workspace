@@ -9,6 +9,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
 func snajpagentProviderObservations(ctx context.Context, installed *SnajpagentNewServices,
@@ -78,6 +79,25 @@ func snajpagentProviderObservations(ctx context.Context, installed *SnajpagentNe
 		return nil, sessionlaunch.ErrHeld
 	}
 	return result, nil
+}
+
+func snajpagentFixedGatewayFallback(worker supervisor.WorkerRequest, receipt snajpagentCreationReceipt) bool {
+	return worker.Member == "lead" && worker.FixedPrimarySelection && worker.NativeTeamFallback &&
+		!worker.NativeDirect && !worker.AllowPrimarySelection && receipt.Request.Team != nil && receipt.Request.Fork == nil &&
+		receipt.Request.Profile == providerconfig.Gateway && receipt.Snajpagent.FixedPrimarySelection &&
+		receipt.Snajpagent.matchesProvider(worker) && receipt.Snajpagent.ConfigDigest == worker.ConfigDigest
+}
+
+func snajpagentGatewayDeliveryAllowsExpiry(worker supervisor.WorkerRequest, receipt snajpagentCreationReceipt, selection snajpagentFrontierSelection) bool {
+	return snajpagentFixedGatewayFallback(worker, receipt) && !selection.NativeDirect &&
+		selection.Provider == string(providerconfig.Gateway) && selection.HostProvider == receipt.Request.HostProvider &&
+		selection.ConfigDigest == worker.ConfigDigest
+}
+
+// The passive state describes time eligibility. Cold recovery also requires
+// the native owner to match its saved auth revision.
+func snajpagentEnrollmentAdmitsGateway(state EnrollmentState, allowExpiry bool) bool {
+	return state == EnrollmentValid || allowExpiry && (state == EnrollmentExpired || state == EnrollmentRefreshDue)
 }
 
 func snajpagentWriterEnrollment(ctx context.Context, installed *SnajpagentNewServices, state sessionview.State,

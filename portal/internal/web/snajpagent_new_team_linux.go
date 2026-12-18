@@ -9,6 +9,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/google/uuid"
 )
@@ -168,21 +169,28 @@ func (s *Server) checkSnajpagentFixedProvider(ctx context.Context, lead *snajpag
 	if !lead.custody.Spec.Worker.NativeTeamFallback {
 		return ctx.Err()
 	}
-	installed := s.config.SnajpagentNew
-	if installed == nil || !lead.receipt.Snajpagent.NativeTeamFallback ||
-		lead.receipt.Snajpagent.ConfigDigest != lead.custody.Spec.Worker.ConfigDigest {
+	return s.config.SnajpagentNew.checkFixedFallbackProvider(ctx, lead.custody.Spec.Worker, lead.receipt)
+}
+
+func (installed *SnajpagentNewServices) checkFixedFallbackProvider(ctx context.Context, worker supervisor.WorkerRequest, receipt snajpagentCreationReceipt) error {
+	if installed == nil || !receipt.Snajpagent.NativeTeamFallback || receipt.Snajpagent.ConfigDigest != worker.ConfigDigest {
 		return sessionlaunch.ErrHeld
 	}
-	menu := installed.providerMenu(lead.receipt.Snajpagent)
-	if !validSnajpagentFullFallbackMenu(menu) || menu.Profiles[0].HostProvider != lead.receipt.Request.HostProvider ||
+	menu := installed.providerMenu(receipt.Snajpagent)
+	if !validSnajpagentFullFallbackMenu(menu) || menu.Profiles[0].HostProvider != receipt.Request.HostProvider ||
 		installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil ||
-		installed.checkSelectionMenu(ctx, lead.receipt.Snajpagent) != nil {
+		installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	config := selectableProviderConfig(*menu)
-	config.Primary.Model = providerconfig.Model{ID: lead.receipt.Request.Model, Effort: lead.receipt.Request.Effort}
-	_, err := snajpagentAcceptedProvider(config, lead.receipt, menu)
-	return err
+	config.Primary.Model = providerconfig.Model{ID: receipt.Request.Model, Effort: receipt.Request.Effort}
+	if _, err := snajpagentAcceptedProvider(config, receipt, menu); err != nil {
+		return err
+	}
+	if snajpagentFixedGatewayFallback(worker, receipt) && !snajpagentGatewayKeyReadable(config.GatewayKeyFile) {
+		return sessionlaunch.ErrHeld
+	}
+	return ctx.Err()
 }
 
 func (s *Server) eligibleSnajpagentNewPreset(preset teamruntime.Preset) bool {

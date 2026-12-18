@@ -207,14 +207,17 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 	roomPending := source.Room != nil && a.roster.RoomIRC.SupervisorSHA256 == source.Room.SupervisorSHA256
 	verifyLead := phase != sessionlaunch.Ready && phase != sessionlaunch.LeadProved || roomPending
 	var enrollment *SnajpagentEnrollmentPin
+	worker := prior.Spec.Worker
+	gatewayFallback := verifyLead && snajpagentFixedGatewayFallback(worker, a.receipt)
 	if verifyLead && s.installedSnajpagentNeedsEnrollment(a.receipt) {
 		enrollment, err = s.openInstalledSnajpagentNewEnrollment(ctx, a.receipt)
 		if err != nil || enrollment == nil {
 			return sessionlaunch.ErrHeld
 		}
 		defer enrollment.Close()
-		if err := enrollment.sampleValid(ctx); err != nil {
-			return err
+		state, err := enrollment.Sample(ctx)
+		if err != nil || !snajpagentEnrollmentAdmitsGateway(state, gatewayFallback) || enrollment.check(ctx) != nil {
+			return sessionlaunch.ErrHeld
 		}
 	}
 	files := &snajpagentArchiveFiles{epoch: a.proof.DeletionHistorySHA256, storeVersion: installed.deliveryStoreVersion()}
@@ -224,7 +227,8 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 	checkSource := func(ctx context.Context) error {
 		current, err := readSnajpagentColdSource(ctx, a.scope, link)
 		if err != nil || !reflect.DeepEqual(current, source) || s.requireSnajpagentWriter(ctx, prior.Spec.Descriptor.AppStorePath) != nil ||
-			enrollment != nil && enrollment.check(ctx) != nil || files.recheck(ctx) != nil {
+			enrollment != nil && enrollment.check(ctx) != nil ||
+			gatewayFallback && installed.checkFixedFallbackProvider(ctx, worker, a.receipt) != nil || files.recheck(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		return a.check(ctx)
@@ -382,7 +386,7 @@ func verifySnajpagentColdWriter(ctx context.Context, old ownerlaunch.StoppedJour
 	current, err := pin.Snapshot()
 	if err != nil || current != old.JournalSnapshot || state.Active || state.ActiveTurnID != "" ||
 		startup != nil && (state.Startup != *startup || !state.ManagedNewOffV1 || state.ManagedNewSelectV1) ||
-		worker.NativeDirect && (enrollment == nil || !enrollment.matches(state)) ||
+		(worker.NativeDirect || worker.NativeTeamFallback) && (enrollment == nil || !enrollment.matches(state)) ||
 		!snajpagentGoalMarkerMatches(state, worker.GoalPolicyV1, worker.AllowPrimarySelection) ||
 		worker.GoalPolicyV1 && state.GoalPolicy != (sessionview.ManagedGoalPolicy{Selectable: worker.AllowPrimarySelection, Phase: sessionview.GoalPolicyHeld}) {
 		return sessionlaunch.ErrHeld

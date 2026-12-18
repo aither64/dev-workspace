@@ -124,7 +124,7 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 	launch, err := supervisor.ReadWorkerLaunch(prior.Spec.InstanceDirectory, prior.Supervisor, prior.Worker, prior.Owner, executable, installed.AuthDirectory)
 	if err != nil || launch.Request != prior.Spec.Worker || launch.Owner != prior.Owner ||
 		s.checkSnajpagentRetainedLaunch(ctx, a.scope, SnajpagentArchiveSample{ReceiptID: a.receipt.ReceiptID,
-			ReceiptSHA256: a.proof.ExpectedReceiptSHA256, InitialRequestID: op, InitialSequence: seq}, launch, len(p.files.proofs) != 0) != nil {
+			ReceiptSHA256: a.proof.ExpectedReceiptSHA256, InitialRequestID: op, InitialSequence: seq}, launch, len(p.files.proofs) != 0, true) != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
 	completed, err := a.controller.CompletedResume(ctx, prior)

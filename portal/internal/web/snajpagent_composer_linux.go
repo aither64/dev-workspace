@@ -360,7 +360,7 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 	if err != nil || prior.Status != sessionview.Unknown || action(ctx) != nil {
 		return held, sessionlaunch.ErrHeld
 	}
-	if err := recheckSnajpagentComposerEnrollment(ctx, srv.config.SnajpagentNew, state, selection, input.action, action, lead.Spec.Worker); err != nil {
+	if err := recheckSnajpagentComposerEnrollment(ctx, srv.config.SnajpagentNew, state, selection, input.action, action, lead.Spec.Worker, op.lead.receipt); err != nil {
 		if action(ctx) == nil {
 			return backend.SendResult{Outcome: backend.NotSubmitted}, nil
 		}
@@ -380,7 +380,7 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 	if err := action(ctx); err != nil {
 		return held, err
 	}
-	if err := recheckSnajpagentComposerEnrollment(ctx, srv.config.SnajpagentNew, state, selection, input.action, action, lead.Spec.Worker); err != nil {
+	if err := recheckSnajpagentComposerEnrollment(ctx, srv.config.SnajpagentNew, state, selection, input.action, action, lead.Spec.Worker, op.lead.receipt); err != nil {
 		return held, err
 	}
 	// Only the original Steer Send can enter this passive path, once the
@@ -474,13 +474,14 @@ func snajpagentComposerDependsOnEnrollment(installed *SnajpagentNewServices, sel
 }
 
 func recheckSnajpagentComposerEnrollment(ctx context.Context, installed *SnajpagentNewServices, state sessionview.State,
-	selection snajpagentFrontierSelection, action inputdelivery.ComposerAction, check func(context.Context) error, worker supervisor.WorkerRequest,
+	selection snajpagentFrontierSelection, action inputdelivery.ComposerAction, check func(context.Context) error,
+	worker supervisor.WorkerRequest, receipt snajpagentCreationReceipt,
 ) error {
 	if action == inputdelivery.ComposerWithdraw || !snajpagentComposerDependsOnEnrollment(installed, selection, worker) {
 		return ctx.Err()
 	}
 	enrollment, err := snajpagentWriterEnrollment(ctx, installed, state, check)
-	if err != nil || enrollment != EnrollmentValid {
+	if err != nil || !snajpagentEnrollmentAdmitsGateway(enrollment, snajpagentGatewayDeliveryAllowsExpiry(worker, receipt, selection)) {
 		return errors.Join(sessionlaunch.ErrHeld, err)
 	}
 	return ctx.Err()

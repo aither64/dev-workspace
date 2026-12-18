@@ -358,3 +358,60 @@ func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T)
 		})
 	}
 }
+
+func TestSnajpagentColdFixedGatewayEnrollment(t *testing.T) {
+	f := retainedFullComposerFixture(t)
+	s, scope := f.server, f.audience.receipt
+	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installed := s.config.SnajpagentNew
+	config, err := s.installedSnajpagentSelection(receipt.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ini, err := snajpagentAcceptedProvider(config, receipt, installed.providerMenu(receipt.Snajpagent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch := supervisor.WorkerLaunchProjection{
+		Config: ini, Request: newSnajpagentLaunchSpec(receipt, snajpagentNewRuntime{installedWeb: true}).Worker,
+	}
+	launch.Predecessor.Host.Descriptor.AppStorePath = installed.PairedWriter.PackageRoot
+	sample := SnajpagentArchiveSample{ReceiptID: receipt.ReceiptID, ReceiptSHA256: planDigest(string(raw)), InitialRequestID: receipt.operationID()}
+	for _, tc := range []struct {
+		state        EnrollmentState
+		cold, revive bool
+	}{
+		{EnrollmentValid, true, true},
+		{EnrollmentRefreshDue, true, false},
+		{EnrollmentExpired, true, false},
+		{EnrollmentAbsent, false, false},
+		{EnrollmentUnknown, false, false},
+	} {
+		t.Run(string(tc.state), func(t *testing.T) {
+			installed.CheckSubscriptionEnrollment = func(ctx context.Context) (EnrollmentState, error) {
+				return tc.state, ctx.Err()
+			}
+			if err := s.checkSnajpagentRetainedLaunch(t.Context(), scope, sample, launch, false, true); (err == nil) != tc.cold {
+				t.Fatalf("changed-boot admission = %v", err)
+			}
+			if err := s.checkSnajpagentResumeLaunch(t.Context(), scope, sample, launch); (err == nil) != tc.revive {
+				t.Fatalf("ordinary Revive admission = %v", err)
+			}
+		})
+	}
+	installed.CheckSubscriptionEnrollment = func(ctx context.Context) (EnrollmentState, error) {
+		return EnrollmentExpired, ctx.Err()
+	}
+	if err := os.Truncate(config.GatewayKeyFile, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.checkSnajpagentRetainedLaunch(t.Context(), scope, sample, launch, false, true); err == nil {
+		t.Fatal("an unreadable gateway key qualified the expired team for discovery")
+	}
+	if err := installed.checkFixedFallbackProvider(t.Context(), launch.Request, receipt); err == nil {
+		t.Fatal("an unusable gateway key qualified the expired team for issue")
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -50,7 +51,7 @@ func TestProtectedComposerEnrollmentFencesDependentEffects(t *testing.T) {
 		return value, nil
 	}
 	for _, action := range []inputdelivery.ComposerAction{inputdelivery.ComposerEnqueue, inputdelivery.ComposerSteer, inputdelivery.ComposerEdit} {
-		if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, action, check, supervisor.WorkerRequest{}); err != nil {
+		if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, action, check, supervisor.WorkerRequest{}, snajpagentCreationReceipt{}); err != nil {
 			t.Fatalf("gateway %s required enrollment: %v", action, err)
 		}
 	}
@@ -59,7 +60,7 @@ func TestProtectedComposerEnrollmentFencesDependentEffects(t *testing.T) {
 	}
 	installed.SelectionMenu = &providerconfig.LaunchMenu{Fallback: &providerconfig.SubscriptionFallback{}}
 	for _, action := range []inputdelivery.ComposerAction{inputdelivery.ComposerEnqueue, inputdelivery.ComposerSteer, inputdelivery.ComposerEdit} {
-		if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, action, check, supervisor.WorkerRequest{}); err != nil {
+		if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, action, check, supervisor.WorkerRequest{}, snajpagentCreationReceipt{}); err != nil {
 			t.Fatalf("enrolled fallback %s held: %v", action, err)
 		}
 	}
@@ -67,28 +68,90 @@ func TestProtectedComposerEnrollmentFencesDependentEffects(t *testing.T) {
 		t.Fatalf("fallback actions sampled enrollment %d times", samples)
 	}
 	value = EnrollmentExpired
-	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check, supervisor.WorkerRequest{}); err == nil || samples != 4 {
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check, supervisor.WorkerRequest{}, snajpagentCreationReceipt{}); err == nil || samples != 4 {
 		t.Fatalf("expired enrollment qualified edit: %v, samples %d", err, samples)
 	}
 	state.AuthDirectory.Inode++
-	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerSteer, check, supervisor.WorkerRequest{}); err == nil || samples != 4 {
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerSteer, check, supervisor.WorkerRequest{}, snajpagentCreationReceipt{}); err == nil || samples != 4 {
 		t.Fatalf("changed live enrollment directory was sampled: %v, samples %d", err, samples)
 	}
-	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerWithdraw, check, supervisor.WorkerRequest{}); err != nil || samples != 4 {
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerWithdraw, check, supervisor.WorkerRequest{}, snajpagentCreationReceipt{}); err != nil || samples != 4 {
 		t.Fatalf("withdrawal sampled or required provider enrollment: %v, samples %d", err, samples)
 	}
 	full := supervisor.WorkerRequest{HostContextSHA256: strings.Repeat("a", 64)}
-	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check, full); err != nil || samples != 4 {
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check, full, snajpagentCreationReceipt{}); err != nil || samples != 4 {
 		t.Fatalf("installed mixed menu reinterpreted the old fixed Full worker: %v, samples %d", err, samples)
 	}
 	full.NativeTeamFallback = true
-	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check, full); err == nil || samples != 4 {
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check, full, snajpagentCreationReceipt{}); err == nil || samples != 4 {
 		t.Fatalf("mixed Full action accepted the wrong live auth directory: %v, samples %d", err, samples)
 	}
 	value = EnrollmentValid
 	state.AuthDirectory.Inode--
-	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check, full); err != nil || samples != 5 {
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check, full, snajpagentCreationReceipt{}); err != nil || samples != 5 {
 		t.Fatalf("mixed Full action did not check its exact enrollment: %v, samples %d", err, samples)
+	}
+}
+
+func TestProtectedComposerFixedGatewayAllowsOnlyTimeExpiry(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.Chmod(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var info unix.Stat_t
+	if err := unix.Lstat(directory, &info); err != nil {
+		t.Fatal(err)
+	}
+	state := sessionview.State{AuthDirectory: sessionview.ManagedAuthDirectory{Device: uint64(info.Dev), Inode: info.Ino}}
+	digest := strings.Repeat("a", 64)
+	worker := supervisor.WorkerRequest{Member: "lead", HostContextSHA256: digest, ConfigDigest: digest,
+		FixedPrimarySelection: true, NativeTeamFallback: true}
+	receipt := snajpagentCreationReceipt{
+		Request:    snajpagentNewRequest{Team: &snajpagentNewTeam{}, HostProvider: "fixture-gateway", Profile: providerconfig.Gateway},
+		Snajpagent: snajpagentCreationIdentity{ConfigDigest: digest, FixedPrimarySelection: true, NativeTeamFallback: true},
+	}
+	selection := snajpagentFrontierSelection{HostProvider: receipt.Request.HostProvider, Provider: string(providerconfig.Gateway), ConfigDigest: digest}
+	check := func(ctx context.Context) error { return ctx.Err() }
+	for _, tc := range []struct {
+		name    string
+		state   EnrollmentState
+		mutate  func(*supervisor.WorkerRequest, *snajpagentCreationReceipt, *snajpagentFrontierSelection, *sessionview.State)
+		allowed bool
+	}{
+		{name: "expired", state: EnrollmentExpired, allowed: true},
+		{name: "refresh due", state: EnrollmentRefreshDue, allowed: true},
+		{name: "absent", state: EnrollmentAbsent},
+		{name: "unknown", state: EnrollmentUnknown},
+		{name: "foreign host", state: EnrollmentExpired, mutate: func(_ *supervisor.WorkerRequest, _ *snajpagentCreationReceipt, selection *snajpagentFrontierSelection, _ *sessionview.State) {
+			selection.HostProvider = "other-gateway"
+		}},
+		{name: "selectable primary", state: EnrollmentExpired, mutate: func(worker *supervisor.WorkerRequest, _ *snajpagentCreationReceipt, _ *snajpagentFrontierSelection, _ *sessionview.State) {
+			worker.AllowPrimarySelection = true
+		}},
+		{name: "subscription primary", state: EnrollmentExpired, mutate: func(worker *supervisor.WorkerRequest, receipt *snajpagentCreationReceipt, selection *snajpagentFrontierSelection, _ *sessionview.State) {
+			worker.NativeDirect, receipt.Snajpagent.NativeDirect = true, true
+			selection.Provider = string(providerconfig.Subscription)
+		}},
+		{name: "Solo", state: EnrollmentExpired, mutate: func(_ *supervisor.WorkerRequest, receipt *snajpagentCreationReceipt, _ *snajpagentFrontierSelection, _ *sessionview.State) {
+			receipt.Request.Team = nil
+		}},
+		{name: "changed auth directory", state: EnrollmentExpired, mutate: func(_ *supervisor.WorkerRequest, _ *snajpagentCreationReceipt, _ *snajpagentFrontierSelection, state *sessionview.State) {
+			state.AuthDirectory.Inode++
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker, receipt, selection, state := worker, receipt, selection, state
+			if tc.mutate != nil {
+				tc.mutate(&worker, &receipt, &selection, &state)
+			}
+			installed := &SnajpagentNewServices{AuthDirectory: directory, CheckSubscriptionEnrollment: func(ctx context.Context) (EnrollmentState, error) {
+				return tc.state, ctx.Err()
+			}}
+			err := recheckSnajpagentComposerEnrollment(t.Context(), installed, state, selection, inputdelivery.ComposerSteer, check, worker, receipt)
+			if (err == nil) != tc.allowed {
+				t.Fatalf("Steer enrollment = %v", err)
+			}
+		})
 	}
 }
 
@@ -469,7 +532,11 @@ func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gateway := codexproviders.Provider{ID: "fixture-gateway", Kind: "codex-lb", BaseURL: "https://gateway.invalid/v1", TokenFile: "/keys/gateway"}
+	key := filepath.Join(t.TempDir(), "gateway-key")
+	if err := os.WriteFile(key, []byte("offline fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gateway := codexproviders.Provider{ID: "fixture-gateway", Kind: "codex-lb", BaseURL: "https://gateway.invalid/v1", TokenFile: key}
 	catalog := codexproviders.Catalog{Providers: []codexproviders.Provider{{ID: "openai", Kind: "subscription"}, gateway}}
 	var menu providerconfig.LaunchMenu
 	peer.configureRetained = func(receipt *snajpagentCreationReceipt, spec *sessionlaunch.Spec) {
@@ -521,6 +588,9 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 	retainedFull := overlapWriter == "retained-full" || overlapWriter == "display-full"
 	if retainedFull {
 		f = retainedFullComposerFixture(t)
+		f.server.config.SnajpagentNew.CheckSubscriptionEnrollment = func(ctx context.Context) (EnrollmentState, error) {
+			return EnrollmentExpired, ctx.Err()
+		}
 	} else {
 		f = newProtectedDirectHTTPFixture(t, true)
 		f.reopenPaired(t, GatewayTurnsWrite)

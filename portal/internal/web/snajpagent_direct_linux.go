@@ -593,6 +593,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 	sentFresh := false
 	var issue *snajpagentDirectIssue
 	if !request.Retry {
+		allowGatewayExpiry := false
 		issue = &snajpagentDirectIssue{
 			host: services.host, native: *services.direct,
 			action: func(ctx context.Context, _ snajpagentDirectIntent) error {
@@ -627,6 +628,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				if current == "" || !hmac.Equal([]byte(current), []byte(op.selection)) {
 					return errSnajpagentDirectSelection
 				}
+				allowGatewayExpiry = snajpagentGatewayDeliveryAllowsExpiry(lead.Spec.Worker, op.lead.receipt, selection)
 				return ctx.Err()
 			},
 		}
@@ -634,7 +636,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 			issue.enrollment = func(ctx context.Context, state sessionview.State) (string, error) {
 				installed := op.server.config.SnajpagentNew
 				value, err := snajpagentWriterEnrollment(ctx, installed, state, op.checkAction)
-				if err != nil || value != EnrollmentValid {
+				if err != nil || !snajpagentEnrollmentAdmitsGateway(value, allowGatewayExpiry) {
 					return "", errors.Join(sessionlaunch.ErrHeld, err)
 				}
 				return installed.AuthDirectory, ctx.Err()
