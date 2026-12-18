@@ -736,6 +736,51 @@ func (inv *retainedInventory) inspect() error {
 	return nil
 }
 
+type inventoryRemovalRecovery struct {
+	Schema                    int
+	Workspace, Slug, Recovery string
+	OperationID               string                  `json:"operation_id"`
+	Record                    SnajpagentArchiveRecord `json:"snajpagent"`
+	ArchiveOperation          string                  `json:"snajpagent_archive_operation"`
+	Selectors                 map[string]string       `json:"snajpagent_selectors"`
+}
+
+func (inv *retainedInventory) readRemovalRecovery(dir string) (inventoryRemovalRecovery, error) {
+	var marker inventoryRemovalRecovery
+	path := filepath.Join(dir, "recovery.json")
+	if err := inv.required(path, true, session.MaxManagedCohortLifecycleBytes); err != nil {
+		return marker, err
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return marker, retainedInventoryUnsafe
+	}
+	raw, err := readSnajpagentPrivateRecord(file, session.MaxManagedCohortLifecycleBytes)
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		return marker, retainedInventoryUnsafe
+	}
+	if len(raw) > 64<<10 {
+		err = session.ValidateLargeManagedRemoval(raw)
+	} else {
+		err = rejectDuplicateCreationJSONKeys(raw)
+	}
+	if err != nil || json.Unmarshal(raw, &marker) != nil || marker.Workspace != inv.Workspace || marker.Recovery != dir {
+		return marker, retainedInventoryUnsafe
+	}
+	if marker.Schema == 1 || marker.Schema == 2 {
+		return marker, nil
+	}
+	operation := marker.OperationID
+	if marker.ArchiveOperation != "" {
+		operation = marker.ArchiveOperation
+	}
+	if marker.Schema != 3 || marker.Record.Phase != "drained" || !marker.Record.Valid(operation, inv.Workspace, marker.Slug) {
+		return marker, retainedInventoryUnsafe
+	}
+	return marker, nil
+}
+
 func (inv *retainedInventory) inspectCompletedNativeRemovals() error {
 	path := inv.namespace("removed")
 	names, err := inv.list(inv.UserStateRoot, path)
@@ -747,45 +792,18 @@ func (inv *retainedInventory) inspectCompletedNativeRemovals() error {
 		if exists, err := inv.directory(inv.UserStateRoot, dir); err != nil || !exists {
 			return retainedInventoryUnsafe
 		}
-		marker := filepath.Join(dir, "recovery.json")
-		if err := inv.required(marker, true, 64<<10); err != nil {
-			return err
-		}
-		file, err := os.OpenFile(marker, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+		marker, err := inv.readRemovalRecovery(dir)
 		if err != nil {
 			return err
 		}
-		raw, err := readSnajpagentPrivateRecord(file, 64<<10)
-		closeErr := file.Close()
-		if err != nil || closeErr != nil || rejectDuplicateCreationJSONKeys(raw) != nil {
-			return retainedInventoryUnsafe
-		}
-		var markerFields struct {
-			Schema                    int
-			Workspace, Slug, Recovery string
-			OperationID               string                  `json:"operation_id"`
-			Record                    SnajpagentArchiveRecord `json:"snajpagent"`
-			ArchiveOperation          string                  `json:"snajpagent_archive_operation"`
-			Selectors                 map[string]string       `json:"snajpagent_selectors"`
-		}
-		if json.Unmarshal(raw, &markerFields) != nil || markerFields.Workspace != inv.Workspace || markerFields.Recovery != dir {
-			return retainedInventoryUnsafe
-		}
-		if markerFields.Schema == 1 || markerFields.Schema == 2 {
+		if marker.Schema == 1 || marker.Schema == 2 {
 			continue
 		}
-		if markerFields.Schema != 3 {
+		valid, err := session.CompletedRemoval(inv.Workspace, marker.Slug, inv.UserStateRoot, marker.OperationID, time.Time{})
+		if err != nil || !valid {
 			return retainedInventoryUnsafe
 		}
-		valid, err := session.CompletedRemoval(inv.Workspace, markerFields.Slug, inv.UserStateRoot, markerFields.OperationID, time.Time{})
-		record := markerFields.Record
-		operation := markerFields.OperationID
-		if markerFields.ArchiveOperation != "" {
-			operation = markerFields.ArchiveOperation
-		}
-		if err != nil || !valid || record.Phase != "drained" || !record.Valid(operation, inv.Workspace, markerFields.Slug) {
-			return retainedInventoryUnsafe
-		}
+		record := marker.Record
 		sample := record.LeadCut()
 		id := sample.Target.Invocation.InstanceID
 		if _, duplicate := inv.retired[id]; duplicate {
@@ -814,10 +832,10 @@ func (inv *retainedInventory) inspectCompletedNativeRemovals() error {
 			}
 			roster = decoded.Snajpagent
 		}
-		if markerFields.Selectors["input"] == "" || record.CompletedResume != nil || record.authBound() {
+		if marker.Selectors["input"] == "" || record.CompletedResume != nil || record.authBound() {
 			scope := SnajpagentReceiptScope{Workspace: inv.Workspace, WorkspaceName: inv.WorkspaceName,
-				UserStateRoot: inv.UserStateRoot, Slug: markerFields.Slug}
-			if err := inv.readRetiredArchiveIssuers(dir, scope, record, roster, markerFields.Selectors); err != nil {
+				UserStateRoot: inv.UserStateRoot, Slug: marker.Slug}
+			if err := inv.readRetiredArchiveIssuers(dir, scope, record, roster, marker.Selectors); err != nil {
 				return err
 			}
 		}
