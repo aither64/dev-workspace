@@ -134,6 +134,16 @@ func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
 				if err != nil || !found || phase != HostIssued || got != link || reads != sourceReads {
 					t.Fatalf("host issue lacked passive durable checkpoint: %v %s %t %v", got, phase, found, err)
 				}
+				continuity, err := c.ReadColdWriterContinuity(ctx, original, link)
+				interval, ok := continuity.Issuer(prior.Owner)
+				if err != nil || !ok || continuity.Owner != prior.Owner || continuity.FirstInput != original.Input ||
+					!reflect.DeepEqual(interval.Outgoing, &sealed) ||
+					!interval.Contains(sealed.Sequence, sealed.Sequence+1) || interval.Contains(sealed.Sequence+1, sealed.Sequence+1) {
+					t.Fatalf("pending successor lost its sealed predecessor claim proof: %v", err)
+				}
+				if transfer == 3 && (len(continuity.Intervals) != 3 || continuity.Intervals[0].Owner != original.Owner) {
+					t.Fatal("cold claim proof lost prior mixed writer intervals")
+				}
 			}}
 			if previous, err := c.ColdLead(ctx, original, link); err != nil || !reflect.DeepEqual(previous, prior) {
 				t.Fatalf("cold source did not reopen its exact predecessor: %v", err)
@@ -150,6 +160,12 @@ func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
 				sources[link] = wrongCut
 				if _, err := start(ctx, prior, request, func() error { t.Fatal("wrong cut released a journal"); return nil }); !errors.Is(err, ErrConflict) {
 					t.Fatalf("substituted cut admitted: %v", err)
+				}
+				missingLock := source
+				missingLock.Cut.Lead.Journal.Lock.Inode = 0
+				sources[link] = missingLock
+				if _, err := c.ReadColdWriterContinuity(ctx, original, link); !errors.Is(err, ErrConflict) {
+					t.Fatalf("unsealed predecessor cut admitted for claim reproof: %v", err)
 				}
 				sources[link] = source
 				if _, err := c.ResumeManaged(ctx, prior, request, func() error { t.Fatal("Archive used cold source"); return nil }); !errors.Is(err, ErrConflict) {

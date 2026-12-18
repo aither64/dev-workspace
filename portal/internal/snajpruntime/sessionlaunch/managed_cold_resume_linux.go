@@ -102,23 +102,43 @@ func (c *Controller) CurrentColdLink(ctx context.Context, original LeadCustody) 
 // ColdLead selects the prior published writer from the exact source even if the
 // successor is only partially issued. It does not inspect the old host.
 func (c *Controller) ColdLead(ctx context.Context, original LeadCustody, link ManagedColdResumeLink) (LeadCustody, error) {
+	lead, _, _, err := c.resolveColdPredecessor(ctx, original, link)
+	return lead, err
+}
+
+// ReadColdWriterContinuity ends the predecessor's writer intervals at the exact
+// saved cold cut. It can reprove earlier claims while the successor is partial
+// and never includes the successor's own deliveries.
+func (c *Controller) ReadColdWriterContinuity(ctx context.Context, original LeadCustody, link ManagedColdResumeLink) (WriterContinuity, error) {
+	_, proof, cut, err := c.resolveColdPredecessor(ctx, original, link)
+	if err != nil {
+		return WriterContinuity{}, err
+	}
+	return proof.Seal(cut.Lead.Journal)
+}
+
+func (c *Controller) resolveColdPredecessor(ctx context.Context, original LeadCustody, link ManagedColdResumeLink) (
+	LeadCustody, WriterContinuity, *ManagedResumeCutProof, error,
+) {
+	var zero LeadCustody
+	var empty WriterContinuity
 	record, binding, err := c.loadColdOriginal(ctx, original)
 	if err != nil {
-		return LeadCustody{}, err
+		return zero, empty, nil, err
 	}
 	source, err := c.loadResumeSource(ctx, nil, &link)
 	if err != nil {
-		return LeadCustody{}, err
+		return zero, empty, nil, err
 	}
 	if !reflect.DeepEqual(record.Resume, source.completed()) &&
 		(record.Resume == nil || record.Resume.Request.Cold == nil || *record.Resume.Request.Cold != link) {
-		return LeadCustody{}, ErrConflict
+		return zero, empty, nil, ErrConflict
 	}
 	lead, proof, _, err := c.resolveResumeChain(ctx, *record, binding, source.completed())
 	if err != nil || !source.matchesPredecessor(lead) || !source.cut.matchesLead(lead, proof) {
-		return LeadCustody{}, ErrHeld
+		return zero, empty, nil, ErrHeld
 	}
-	return lead, ctx.Err()
+	return lead, proof, source.cut, ctx.Err()
 }
 
 func (c *Controller) loadColdOriginal(ctx context.Context, original LeadCustody) (*continuation, session.BackendBinding, error) {
