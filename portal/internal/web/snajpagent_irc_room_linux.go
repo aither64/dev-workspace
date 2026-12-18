@@ -109,8 +109,14 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 			return err
 		}
 	}
-	// The supervisor opens its own exact read or write authority. In
-	// particular, the roster CAS above must drop runtime EX before FD 5.
+	// Drop runtime EX before the supervisor independently admits each FD 5
+	// effect. Keep transition SH across the original Full New exchange so a
+	// package transition cannot interrupt admission between peer attaches.
+	if !statusOnly && lead.Spec.Worker.Action == supervisor.WorkerStart {
+		transition := op.transition
+		op.transition = nil
+		defer func() { result = errors.Join(result, transition.Close()) }()
+	}
 	if err := op.Close(ctx); err != nil {
 		return err
 	}
