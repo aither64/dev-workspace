@@ -18,14 +18,15 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
-// ManagedResumeSpec is one archived lifecycle operation's exact successor.
+// ManagedResumeSpec selects one exact successor for a managed writer transfer.
 // Spec retains the original creation identity while replacing only the host
-// request and worker launch. The archive caller owns stopped-file admission.
+// request and worker launch. The caller owns stopped-file admission.
 type ManagedResumeSpec struct {
-	OperationID string               `json:"operation_id"`
-	Spec        Spec                 `json:"spec"`
-	Cohort      *ManagedResumeCohort `json:"cohort,omitempty"`
-	Archive     *ManagedResumeLink   `json:"archive,omitempty"`
+	OperationID string                 `json:"operation_id"`
+	Spec        Spec                   `json:"spec"`
+	Cohort      *ManagedResumeCohort   `json:"cohort,omitempty"`
+	Archive     *ManagedResumeLink     `json:"archive,omitempty"`
+	Cold        *ManagedColdResumeLink `json:"cold,omitempty"`
 }
 
 // ManagedResumeLink selects one immutable drained archive in the admitted
@@ -63,6 +64,19 @@ type ManagedResumeProgress struct {
 	Members    []supervisor.WorkerRequestRef
 }
 
+func (r ManagedResumeSpec) continuationSchema() int {
+	switch {
+	case r.Cold != nil:
+		return 5
+	case r.Archive != nil:
+		return 4
+	case r.Cohort != nil:
+		return 3
+	default:
+		return 2
+	}
+}
+
 func (r ManagedResumeSpec) memberCount() int {
 	if r.Cohort == nil {
 		return 0
@@ -76,6 +90,7 @@ func (r ManagedResumeSpec) validateShape(original Spec) error {
 	projection := w.ManagedResume
 	if !hex64.MatchString(r.OperationID) || r.Archive != nil &&
 		(!r.Archive.Valid() || r.Archive.ArchiveOperation == r.OperationID) ||
+		r.Cold != nil && (r.Archive != nil || !r.Cold.Valid() || r.Cold.OperationID != r.OperationID) ||
 		!uuid.MatchString(d.RequestID) || d.RequestID == d.ReplacesRequestID ||
 		d.ReplacesRequestID != projection.Predecessor.Host.Descriptor.RequestID ||
 		next.PackageRoot != filepath.Join(next.InstanceDirectory, "requests", d.RequestID, "package-root") ||
@@ -138,7 +153,7 @@ func (r ManagedResumeRecord) validate(original continuation) error {
 	prior := r.Request.Spec.Worker.ManagedResume
 	if original.Owner == nil || prior.Owner.SessionID != original.Owner.SessionID ||
 		!ownerMatches(prior.Owner, prior.Predecessor.Host) ||
-		r.Request.Archive == nil && r.Request.validateIdentity(original.Spec, original.custody()) != nil {
+		r.Request.Archive == nil && r.Request.Cold == nil && r.Request.validateIdentity(original.Spec, original.custody()) != nil {
 		return ErrConflict
 	}
 	var host, running, ready, worker, owner bool
@@ -194,13 +209,22 @@ func (r ManagedResumeRecord) validate(original continuation) error {
 func (c *Controller) InspectManagedResume(ctx context.Context, predecessor LeadCustody,
 	operationID string, links ...ManagedResumeLink,
 ) (ManagedResumeProgress, bool, error) {
-	var zero ManagedResumeProgress
-	if _, _, err := predecessor.Origin(); err != nil || !hex64.MatchString(operationID) || len(links) > 1 {
-		return zero, false, ErrConflict
+	if len(links) > 1 {
+		return ManagedResumeProgress{}, false, ErrConflict
 	}
 	var link *ManagedResumeLink
 	if len(links) == 1 {
 		link = &links[0]
+	}
+	return c.inspectManagedResume(ctx, predecessor, operationID, link, nil)
+}
+
+func (c *Controller) inspectManagedResume(ctx context.Context, predecessor LeadCustody, operationID string,
+	archive *ManagedResumeLink, cold *ManagedColdResumeLink,
+) (ManagedResumeProgress, bool, error) {
+	var zero ManagedResumeProgress
+	if _, _, err := predecessor.Origin(); err != nil || !hex64.MatchString(operationID) {
+		return zero, false, ErrConflict
 	}
 	record, err := c.loadOriginalForCustody(predecessor)
 	if err != nil {
@@ -213,11 +237,11 @@ func (c *Controller) InspectManagedResume(ctx context.Context, predecessor LeadC
 	if err != nil {
 		return zero, false, err
 	}
-	source, err := c.resumeSource(ctx, record, binding, predecessor, link)
+	source, err := c.resumeSource(ctx, record, binding, predecessor, archive, cold)
 	if err != nil {
 		return zero, false, err
 	}
-	if reflect.DeepEqual(record.Resume, source.Completed) {
+	if reflect.DeepEqual(record.Resume, source.completed()) {
 		return zero, false, nil
 	}
 	if record.Resume == nil {
@@ -225,8 +249,10 @@ func (c *Controller) InspectManagedResume(ctx context.Context, predecessor LeadC
 	}
 	request := record.Resume.Request
 	if request.OperationID != operationID ||
-		request.Archive != nil && !reflect.DeepEqual(request.Archive, link) ||
-		request.Archive == nil && source.Completed != nil ||
+		!reflect.DeepEqual(request.Cold, cold) ||
+		request.Archive != nil && !reflect.DeepEqual(request.Archive, archive) ||
+		request.Archive == nil && request.Cold == nil && source.completed() != nil ||
+		!source.matchesSuccessor(record.Resume.Running) ||
 		checkResumeRequest(request, record.Spec, predecessor, source) != nil {
 		return zero, false, ErrConflict
 	}
@@ -247,6 +273,15 @@ func (c *Controller) InspectManagedResume(ctx context.Context, predecessor LeadC
 // releaseStopped closes the caller's stopped-journal OFD immediately before
 // the worker exchange. After either issue checkpoint, recovery only inspects.
 func (c *Controller) ResumeManaged(ctx context.Context, predecessor LeadCustody, request ManagedResumeSpec,
+	releaseStopped func() error,
+) (LeadCustody, error) {
+	if request.Cold != nil {
+		return LeadCustody{}, ErrConflict
+	}
+	return c.beginManagedResume(ctx, predecessor, request, releaseStopped)
+}
+
+func (c *Controller) beginManagedResume(ctx context.Context, predecessor LeadCustody, request ManagedResumeSpec,
 	releaseStopped func() error,
 ) (LeadCustody, error) {
 	if c.Host == nil || c.Worker == nil || releaseStopped == nil ||
@@ -287,33 +322,33 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 	if err != nil {
 		return LeadCustody{}, err
 	}
-	source, err := c.resumeSource(ctx, record, binding, predecessor, request.Archive)
+	source, err := c.resumeSource(ctx, record, binding, predecessor, request.Archive, request.Cold)
 	if err != nil {
 		return LeadCustody{}, err
 	}
 	if err := checkResumeRequest(request, original, predecessor, source); err != nil {
 		return LeadCustody{}, err
 	}
-	if reflect.DeepEqual(record.Resume, source.Completed) {
+	if reflect.DeepEqual(record.Resume, source.completed()) {
 		if record.Resume != nil && record.Resume.Request.OperationID == request.OperationID {
 			return LeadCustody{}, ErrConflict
+		}
+		if request.Cold != nil {
+			if _, ok := c.Host.(coldResumeHost); !ok {
+				return LeadCustody{}, ErrHeld
+			}
 		}
 		if err := reserveResumeCapacity(record, request); err != nil {
 			return LeadCustody{}, err
 		}
 		if err := c.checkpoint(record, func(next *continuation) {
-			next.Schema = 2
-			if request.Cohort != nil {
-				next.Schema = 3
-			}
-			if request.Archive != nil {
-				next.Schema = 4
-			}
+			next.Schema = request.continuationSchema()
 			next.Resume = &ManagedResumeRecord{Request: request, Phase: Accepted}
 		}); err != nil {
 			return LeadCustody{}, err
 		}
-	} else if record.Resume == nil || !reflect.DeepEqual(record.Resume.Request, request) {
+	} else if record.Resume == nil || !reflect.DeepEqual(record.Resume.Request, request) ||
+		!source.matchesSuccessor(record.Resume.Running) {
 		return LeadCustody{}, ErrConflict
 	}
 	if record.Resume.Phase == Ready || record.Resume.Phase == LeadProved && request.Cohort == nil {
@@ -330,7 +365,7 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 		c = bound
 	}
 	resume := record.Resume
-	running, ready, err := c.continueManagedResumeHost(ctx, record, predecessor)
+	running, ready, err := c.continueManagedResumeHost(ctx, record, predecessor, source.cold)
 	if err != nil {
 		return LeadCustody{}, err
 	}
@@ -351,27 +386,20 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 }
 
 func (c *Controller) resumeSource(ctx context.Context, record *continuation, binding session.BackendBinding,
-	predecessor LeadCustody, link *ManagedResumeLink,
-) (ManagedResumeArchive, error) {
-	var source ManagedResumeArchive
-	if link != nil {
-		if !link.Valid() || c.ResumeArchive == nil {
-			return source, ErrHeld
-		}
-		archive, err := c.ResumeArchive(ctx, *link)
-		if err != nil {
-			return source, err
-		}
-		source = archive
+	predecessor LeadCustody, archive *ManagedResumeLink, cold *ManagedColdResumeLink,
+) (managedResumeSource, error) {
+	source, err := c.loadResumeSource(ctx, archive, cold)
+	if err != nil {
+		return managedResumeSource{}, err
 	}
-	prior, _, _, err := c.resolveResumeChain(ctx, *record, binding, source.Completed)
-	if err != nil || !reflect.DeepEqual(prior, predecessor) {
-		return ManagedResumeArchive{}, ErrConflict
+	prior, _, _, err := c.resolveResumeChain(ctx, *record, binding, source.completed())
+	if err != nil || !reflect.DeepEqual(prior, predecessor) || !source.matchesPredecessor(prior) {
+		return managedResumeSource{}, ErrConflict
 	}
 	return source, nil
 }
 
-func checkResumeRequest(request ManagedResumeSpec, original Spec, predecessor LeadCustody, source ManagedResumeArchive) error {
+func checkResumeRequest(request ManagedResumeSpec, original Spec, predecessor LeadCustody, source managedResumeSource) error {
 	if err := request.validate(original, predecessor); err != nil {
 		return err
 	}
@@ -380,7 +408,8 @@ func checkResumeRequest(request ManagedResumeSpec, original Spec, predecessor Le
 		return err
 	}
 	cut, err := managedCut(request.Spec.Worker.ManagedResume, original, sequence, operation, nil, "")
-	if err != nil || request.Archive != nil && !source.matches(request, predecessor.Binding, cut, sequence, operation) {
+	if err != nil || (request.Archive != nil || request.Cold != nil) &&
+		(source.cut == nil || !source.cut.matches(request, predecessor.Binding, cut, sequence, operation)) {
 		return ErrConflict
 	}
 	return nil
@@ -393,9 +422,7 @@ func reserveResumeCapacity(record *continuation, request ManagedResumeSpec) erro
 	// descriptor. The allowance covers phase and numeric growth plus each
 	// completed member reference and receipt.
 	shape := *record
-	if request.Archive != nil {
-		shape.Schema = 4
-	}
+	shape.Schema = request.continuationSchema()
 	supervisor := *record.Supervisor
 	supervisor.Descriptor = request.Spec.Descriptor
 	shape.Resume = &ManagedResumeRecord{
@@ -424,7 +451,7 @@ func (c *Controller) managedResumeBinding(ctx context.Context, r *continuation, 
 }
 
 func (c *Controller) continueManagedResumeHost(ctx context.Context, record *continuation,
-	predecessor LeadCustody,
+	predecessor LeadCustody, cold *hostcontroller.ColdObservation,
 ) (hostcontroller.HostObservation, supervisor.Observation, error) {
 	r := record.Resume
 	spec := r.Request.Spec
@@ -434,8 +461,8 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 		if err := c.admission(ctx, record.Spec); err != nil {
 			return running, supervisor.Observation{}, err
 		}
-		ref, err := c.Host.Prepare(spec.Descriptor, spec.PackageRoot)
-		if err != nil || !hostRefMatches(ref, spec.Descriptor) {
+		ref, prepareErr := c.Host.Prepare(spec.Descriptor, spec.PackageRoot)
+		if prepareErr != nil || !hostRefMatches(ref, spec.Descriptor) {
 			return running, supervisor.Observation{}, ErrConflict
 		}
 		if err := c.checkpoint(record, func(next *continuation) {
@@ -449,7 +476,15 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 		}
 		startCtx, cancel := context.WithTimeout(ctx, hostcontroller.HelperTimeout)
 		defer cancel()
-		running, err = c.Host.Start(startCtx, spec.Descriptor, ref, &predecessor.Running.InvocationRef)
+		if cold != nil {
+			host, ok := c.Host.(coldResumeHost)
+			if !ok {
+				return running, supervisor.Observation{}, ErrHeld
+			}
+			running, err = host.StartCold(startCtx, spec.Descriptor, ref, *cold)
+		} else {
+			running, err = c.Host.Start(startCtx, spec.Descriptor, ref, &predecessor.Running.InvocationRef)
+		}
 		if err == nil && startingMatches(running, ref) {
 			if err := c.admission(startCtx, record.Spec); err != nil {
 				return running, supervisor.Observation{}, err
@@ -466,7 +501,8 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 		}
 		running, err = c.Host.Inspect(ctx, *r.Host)
 	}
-	if err != nil || r.Host == nil || running.RequestRef != *r.Host || !runningMatches(running, *r.Host) {
+	if err != nil || r.Host == nil || running.RequestRef != *r.Host || !runningMatches(running, *r.Host) ||
+		cold != nil && running.BootID != cold.CurrentBootID {
 		return running, supervisor.Observation{}, fmt.Errorf("%w: successor host unavailable", ErrHeld)
 	}
 	if r.Phase == HostIssued {

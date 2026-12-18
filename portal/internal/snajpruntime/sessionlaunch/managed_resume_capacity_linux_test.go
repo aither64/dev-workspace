@@ -151,3 +151,68 @@ func TestFixedPrimaryFullContinuationSize(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedColdFullCapacityMatchesCanonicalLimit(t *testing.T) {
+	_, spec, peer := fixture(t)
+	spec.Worker.FixedPrimarySelection = true
+	record := continuation{Schema: 1, Spec: spec, Phase: InputProved, Host: &peer.host.RequestRef,
+		Running: &peer.host, Supervisor: &peer.supervisor, Worker: &peer.worker, Owner: &peer.owner}
+	operation := strings.Repeat("a", 64)
+	link := ManagedColdResumeLink{OperationID: operation, SourceSHA256: strings.Repeat("b", 64)}
+	request := ManagedResumeSpec{OperationID: operation, Spec: spec, Cold: &link}
+	request.Spec.Worker.HostContext = "x"
+	for peers := 5; peers <= 9; peers++ {
+		request.Cohort = &ManagedResumeCohort{Members: make([]ManagedResumeMemberSpec, peers)}
+		shape := record
+		shape.Schema = 5
+		shape.Resume = &ManagedResumeRecord{Phase: Ready, Request: request, Host: record.Host, Running: record.Running,
+			Supervisor: record.Supervisor, Worker: record.Worker, Owner: record.Owner}
+		raw, err := encode(shape)
+		if err != nil {
+			t.Fatal(err)
+		}
+		padding := ContinuationReadLimit - len(raw) - 4096 - 2048*peers
+		fit := request
+		fit.Spec.Worker.HostContext += strings.Repeat("x", padding)
+		if err := reserveResumeCapacity(&record, fit); err != nil {
+			t.Fatalf("%d peers: exact-fit cold reservation refused: %v", peers, err)
+		}
+		fit.Spec.Worker.HostContext += "x"
+		if err := reserveResumeCapacity(&record, fit); !errors.Is(err, ErrHeld) {
+			t.Fatalf("%d peers: oversized cold reservation admitted: %v", peers, err)
+		}
+		shape.Resume.Request.Spec.Worker.HostContext += strings.Repeat("x", ContinuationReadLimit-len(raw))
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "continuation.json")
+		if err := publish(path, shape, true); err != nil {
+			t.Fatalf("%d peers: exact cold limit refused: %v", peers, err)
+		}
+		if read, err := readContinuation(path); err != nil || !reflect.DeepEqual(read, &shape) {
+			t.Fatalf("%d peers: limit disagreed across canonical reads and writes: %v", peers, err)
+		}
+		if peers == 5 {
+			for _, change := range []func(*continuation){
+				func(r *continuation) { r.Schema = 4 },
+				func(r *continuation) { r.Resume.Request.Cohort = nil },
+				func(r *continuation) { r.Resume.Request.Spec.Worker.FixedPrimarySelection = false },
+				func(r *continuation) { r.Resume.Request.OperationID = strings.Repeat("c", 64) },
+				func(r *continuation) { r.Resume.Request.Archive = &ManagedResumeLink{} },
+			} {
+				crossed := shape
+				arm := *shape.Resume
+				crossed.Resume = &arm
+				change(&crossed)
+				if _, err := encode(crossed); !errors.Is(err, ErrConflict) {
+					t.Fatalf("nonqualifying cold shape admitted at Full limit: %v", err)
+				}
+			}
+		}
+		shape.Resume.Request.Spec.Worker.HostContext += "x"
+		if err := publish(path, shape, false); !errors.Is(err, ErrConflict) {
+			t.Fatalf("%d peers: one byte over cold limit admitted: %v", peers, err)
+		}
+	}
+}

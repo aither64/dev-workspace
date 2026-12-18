@@ -75,6 +75,7 @@ type Controller struct {
 	Worker        Worker
 	ResumeTeam    *ManagedResumeTeamAdmission
 	ResumeArchive ResumeArchiveReader
+	ResumeCold    ResumeColdReader
 
 	retiredContinuation string
 

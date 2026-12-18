@@ -165,3 +165,23 @@ includes its outgoing cut. Equal cuts contain no events for that issuer. A live
 reader establishes the last endpoint with its authenticated pin. A stopped
 reader uses the seal of the exact stopped invocation. Existing claims retain
 their original writer and request IDs.
+
+## Cold recovery of a previously running owner
+
+An admitted same-package reboot recovery uses a separate continuation
+schema and a digest link to its immutable cold source. The source binds
+the previous host and writer identities, the new boot, the exact stopped
+journal cuts, and the previous completed arm. The caller verifies and
+retains that source, including for later lifecycle and continuity reads.
+
+The controller checkpoints the exact successor request before starting
+the host. After that checkpoint it inspects only the saved successor
+request on the recorded boot. Verify the replacement supervisor and
+keep the existing per-writer issue and Ready checks. Release a journal
+lock only at its authorized worker issue. The current custody reader
+returns the replacement only after every required writer is proved.
+
+A continuation can link across Archive and cold sources. The reader
+follows the exact links under the caller's context. It opens each
+linked record once per walk and rejects a repeated link. The stored initial
+input, peer startup proofs and prior writer intervals stay available.

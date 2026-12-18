@@ -69,7 +69,7 @@ func TestManagedResumeStartupCutAcrossTwoTransfers(t *testing.T) {
 				}
 				request.Spec.Worker.ManagedResume = lead
 				leadSeal := ownerlaunch.StoppedJournalSnapshot{}
-				archive := ManagedResumeArchive{
+				proof := ManagedResumeCutProof{
 					BindingRevision: binding.Revision, BindingSHA256: digestValue(binding),
 					OriginSequence: 1, OriginOperation: spec.InitialOperationID,
 					Lead: SealedResumeWriter{Worker: lead.Predecessor, Journal: leadSeal, ReadySHA256: lead.ReadySHA256},
@@ -91,7 +91,7 @@ func TestManagedResumeStartupCutAcrossTwoTransfers(t *testing.T) {
 				if err := record.validateMembers(); err != nil {
 					t.Fatalf("transfer %d rejected the original startup arm: %v", transfer, err)
 				}
-				if !archive.matches(request, binding, leadSeal, 1, spec.InitialOperationID) {
+				if !proof.matches(request, binding, leadSeal, 1, spec.InitialOperationID) {
 					t.Fatalf("transfer %d lost startup writer continuity", transfer)
 				}
 				bare := strings.TrimSuffix(peerCut, auth)
@@ -106,13 +106,13 @@ func TestManagedResumeStartupCutAcrossTwoTransfers(t *testing.T) {
 				} {
 					member := &request.Cohort.Members[0]
 					member.Request.ManagedResume.Cut = changed
-					if err := record.validateMembers(); err == nil || archive.matches(request, binding, leadSeal, 1, spec.InitialOperationID) {
+					if err := record.validateMembers(); err == nil || proof.matches(request, binding, leadSeal, 1, spec.InitialOperationID) {
 						t.Errorf("transfer %d admitted %s", transfer, name)
 					}
 				}
 				if auth != "" {
 					request.Cohort.Members[0].Request.ManagedResume.Cut = bare
-					if err := record.validateMembers(); err == nil || archive.matches(request, binding, leadSeal, 1, spec.InitialOperationID) {
+					if err := record.validateMembers(); err == nil || proof.matches(request, binding, leadSeal, 1, spec.InitialOperationID) {
 						t.Errorf("transfer %d admitted missing authorization", transfer)
 					}
 				}

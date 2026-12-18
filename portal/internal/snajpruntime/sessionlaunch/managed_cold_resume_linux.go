@@ -1,0 +1,160 @@
+package sessionlaunch
+
+import (
+	"context"
+	"reflect"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+)
+
+// ManagedColdResumeLink selects the exact immutable source of one reboot
+// recovery. The digest includes the canonical source file's final newline.
+type ManagedColdResumeLink struct {
+	OperationID  string `json:"operation_id"`
+	SourceSHA256 string `json:"source_sha256"`
+}
+
+func (l ManagedColdResumeLink) Valid() bool {
+	return hex64.MatchString(l.OperationID) && hex64.MatchString(l.SourceSHA256)
+}
+
+// ResumeColdReader opens and authenticates a saved cold source under the
+// caller's admission. It must remain passive after the predecessor is replaced.
+type ResumeColdReader func(context.Context, ManagedColdResumeLink) (ManagedColdResumeSource, error)
+
+type ManagedColdResumeSource struct {
+	Host hostcontroller.ColdObservation
+	Cut  ManagedResumeCutProof
+}
+
+type coldResumeHost interface {
+	StartCold(context.Context, supervisor.Descriptor, hostcontroller.RequestRef, hostcontroller.ColdObservation) (hostcontroller.HostObservation, error)
+}
+
+type managedResumeSource struct {
+	cut  *ManagedResumeCutProof
+	cold *hostcontroller.ColdObservation
+}
+
+func (s managedResumeSource) completed() *ManagedResumeRecord {
+	if s.cut == nil {
+		return nil
+	}
+	return s.cut.Completed
+}
+
+func (s managedResumeSource) matchesPredecessor(prior LeadCustody) bool {
+	return s.cold == nil || s.cold.Predecessor == prior.Running.InvocationRef &&
+		uuid.MatchString(s.cold.CurrentBootID) && s.cold.CurrentBootID != prior.Running.BootID
+}
+
+func (s managedResumeSource) matchesSuccessor(running *hostcontroller.HostObservation) bool {
+	return s.cold == nil || running == nil || running.BootID == s.cold.CurrentBootID
+}
+
+func (c *Controller) loadResumeSource(ctx context.Context, archive *ManagedResumeLink, cold *ManagedColdResumeLink) (managedResumeSource, error) {
+	if err := ctx.Err(); err != nil {
+		return managedResumeSource{}, err
+	}
+	if cold != nil {
+		if archive != nil || !cold.Valid() || c.ResumeCold == nil {
+			return managedResumeSource{}, ErrHeld
+		}
+		source, err := c.ResumeCold(ctx, *cold)
+		if err != nil {
+			return managedResumeSource{}, err
+		}
+		return managedResumeSource{cut: &source.Cut, cold: &source.Host}, ctx.Err()
+	}
+	if archive != nil {
+		if !archive.Valid() || c.ResumeArchive == nil {
+			return managedResumeSource{}, ErrHeld
+		}
+		source, err := c.ResumeArchive(ctx, *archive)
+		if err != nil {
+			return managedResumeSource{}, err
+		}
+		proof := ManagedResumeCutProof(source)
+		return managedResumeSource{cut: &proof}, ctx.Err()
+	}
+	return managedResumeSource{}, nil
+}
+
+// CurrentColdLink reads only the current arm's selector and phase from exact
+// original custody. The selector alone grants no host or worker operation.
+func (c *Controller) CurrentColdLink(ctx context.Context, original LeadCustody) (ManagedColdResumeLink, Phase, bool, error) {
+	var zero ManagedColdResumeLink
+	record, binding, err := c.loadColdOriginal(ctx, original)
+	if err != nil {
+		return zero, "", false, err
+	}
+	if record.Resume == nil || record.Resume.Request.Cold == nil {
+		return zero, "", false, nil
+	}
+	if !record.Resume.Complete() && record.Resume.Request.verifyCohortBinding(binding) != nil {
+		return zero, "", false, ErrConflict
+	}
+	return *record.Resume.Request.Cold, record.Resume.Phase, true, nil
+}
+
+// ColdLead selects the prior published writer from the exact source even if the
+// successor is only partially issued. It does not inspect the old host.
+func (c *Controller) ColdLead(ctx context.Context, original LeadCustody, link ManagedColdResumeLink) (LeadCustody, error) {
+	record, binding, err := c.loadColdOriginal(ctx, original)
+	if err != nil {
+		return LeadCustody{}, err
+	}
+	source, err := c.loadResumeSource(ctx, nil, &link)
+	if err != nil {
+		return LeadCustody{}, err
+	}
+	if !reflect.DeepEqual(record.Resume, source.completed()) &&
+		(record.Resume == nil || record.Resume.Request.Cold == nil || *record.Resume.Request.Cold != link) {
+		return LeadCustody{}, ErrConflict
+	}
+	lead, proof, _, err := c.resolveResumeChain(ctx, *record, binding, source.completed())
+	if err != nil || !source.matchesPredecessor(lead) || !source.cut.matchesLead(lead, proof) {
+		return LeadCustody{}, ErrHeld
+	}
+	return lead, ctx.Err()
+}
+
+func (c *Controller) loadColdOriginal(ctx context.Context, original LeadCustody) (*continuation, session.BackendBinding, error) {
+	record, err := c.loadOriginalForCustody(original)
+	if err != nil {
+		return nil, session.BackendBinding{}, err
+	}
+	if record.Phase != InputProved || !reflect.DeepEqual(record.custodyWithBinding(original.Binding), original) {
+		return nil, session.BackendBinding{}, ErrConflict
+	}
+	if err := c.admission(ctx, record.Spec); err != nil {
+		return nil, session.BackendBinding{}, err
+	}
+	binding, err := c.managedResumeBinding(ctx, record, len(original.Binding.Conversations) > 1)
+	if err != nil {
+		return nil, session.BackendBinding{}, err
+	}
+	if !reflect.DeepEqual(binding, original.Binding) {
+		return nil, session.BackendBinding{}, ErrConflict
+	}
+	return record, binding, ctx.Err()
+}
+
+// InspectManagedColdResume reads the exact saved operation without invoking the
+// host helper or worker, including after an uncertain issue.
+func (c *Controller) InspectManagedColdResume(ctx context.Context, predecessor LeadCustody, link ManagedColdResumeLink) (ManagedResumeProgress, bool, error) {
+	return c.inspectManagedResume(ctx, predecessor, link.OperationID, nil, &link)
+}
+
+// ResumeManagedCold advances an explicitly admitted cold transfer. The caller
+// keeps its usual exclusion and releases the checked cut only at worker issue.
+func (c *Controller) ResumeManagedCold(ctx context.Context, predecessor LeadCustody, request ManagedResumeSpec,
+	releaseStopped func() error,
+) (LeadCustody, error) {
+	if request.Cold == nil || request.Archive != nil {
+		return LeadCustody{}, ErrConflict
+	}
+	return c.beginManagedResume(ctx, predecessor, request, releaseStopped)
+}

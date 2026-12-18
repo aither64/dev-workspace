@@ -40,10 +40,13 @@ type continuation struct {
 }
 
 func (r continuation) sizeLimit() int {
-	if r.Schema == 4 && r.Phase == InputProved && r.Resume != nil {
+	if r.Phase == InputProved && r.Resume != nil {
 		request := r.Resume.Request
+		linked := r.Schema == 4 && request.Cold == nil && request.Archive != nil && request.Archive.Valid() ||
+			r.Schema == 5 && request.Archive == nil && request.Cold != nil &&
+				request.Cold.Valid() && request.Cold.OperationID == request.OperationID
 		peers := request.memberCount()
-		if request.Archive != nil && request.Archive.Valid() && peers >= 5 && peers <= 9 &&
+		if linked && peers >= 5 && peers <= 9 &&
 			r.Spec.Worker.FixedPrimarySelection && request.Spec.Worker.FixedPrimarySelection &&
 			r.Spec.Descriptor.AppStorePath == request.Spec.Descriptor.AppStorePath {
 			return ContinuationReadLimit
@@ -104,14 +107,7 @@ func (r continuation) validate(spec Spec) error {
 			return ErrConflict
 		}
 	} else {
-		schema := 2
-		if r.Resume.Request.Cohort != nil {
-			schema = 3
-		}
-		if r.Resume.Request.Archive != nil {
-			schema = 4
-		}
-		if r.Schema != schema || !proved || r.Resume.validate(r) != nil {
+		if r.Schema != r.Resume.Request.continuationSchema() || !proved || r.Resume.validate(r) != nil {
 			return ErrConflict
 		}
 	}

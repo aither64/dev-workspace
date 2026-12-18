@@ -21,7 +21,11 @@ import (
 // operation, digest and scope under the caller's lifecycle or reader exclusion.
 type ResumeArchiveReader func(context.Context, ManagedResumeLink) (ManagedResumeArchive, error)
 
-type ManagedResumeArchive struct {
+type ManagedResumeArchive ManagedResumeCutProof
+
+// ManagedResumeCutProof binds the ready roster and exact journal cuts used to
+// transfer writer custody. The source loader proves the kind of predecessor.
+type ManagedResumeCutProof struct {
 	BindingRevision uint64
 	BindingSHA256   string
 	OriginSequence  uint64
@@ -215,12 +219,12 @@ func (r ManagedResumeRecord) custody(previous LeadCustody, binding session.Backe
 }
 
 type resumeTransfer struct {
-	Resume  *ManagedResumeRecord
-	Archive *ManagedResumeArchive
+	Resume *ManagedResumeRecord
+	Source managedResumeSource
 }
 
-// resolveResumeChain opens each explicitly linked archive once, then checks
-// its transfer against the creation and ordered, fully published prefixes.
+// resolveResumeChain opens each explicit source link once, then checks its
+// transfer against the creation and ordered, fully published prefixes.
 func (c *Controller) resolveResumeChain(ctx context.Context, original continuation, binding session.BackendBinding,
 	last *ManagedResumeRecord,
 ) (LeadCustody, WriterContinuity, []resumeTransfer, error) {
@@ -254,25 +258,30 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 		if !arm.Complete() || arm.validate(original) != nil {
 			return zero, empty, nil, ErrHeld
 		}
-		link := arm.Request.Archive
-		if link == nil {
-			reverse = append(reverse, resumeTransfer{Resume: arm})
-			break
+		var key string
+		switch {
+		case arm.Request.Archive != nil:
+			key = "archive:" + arm.Request.Archive.ArchiveOperation
+		case arm.Request.Cold != nil:
+			key = "cold:" + arm.Request.Cold.OperationID
 		}
-		if c.ResumeArchive == nil || seen[link.ArchiveOperation] {
+		if key != "" && seen[key] {
 			return zero, empty, nil, ErrHeld
 		}
-		seen[link.ArchiveOperation] = true
-		archive, err := c.ResumeArchive(ctx, *link)
+		seen[key] = true
+		source, err := c.loadResumeSource(ctx, arm.Request.Archive, arm.Request.Cold)
 		if err != nil {
 			return zero, empty, nil, err
 		}
-		reverse = append(reverse, resumeTransfer{Resume: arm, Archive: &archive})
-		arm = archive.Completed
+		reverse = append(reverse, resumeTransfer{Resume: arm, Source: source})
+		arm = source.completed()
 	}
 	transfers := make([]resumeTransfer, 0, len(reverse))
 	owners := map[string]bool{lead.Owner.InstanceID: true}
 	for i := len(reverse) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return zero, empty, nil, err
+		}
 		step := reverse[i]
 		r := step.Resume
 		prefix, err := completeBindingPrefix(binding, r.memberCount())
@@ -283,7 +292,8 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 			return zero, empty, nil, ErrConflict
 		}
 		lead.Binding = prefix
-		if r.Request.validate(original.Spec, lead) != nil {
+		if r.Request.validate(original.Spec, lead) != nil || !step.Source.matchesPredecessor(lead) ||
+			!step.Source.matchesSuccessor(r.Running) {
 			return zero, empty, nil, ErrConflict
 		}
 		for j, previous := range lead.Members {
@@ -296,7 +306,7 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 		}
 		projection := r.Request.Spec.Worker.ManagedResume
 		cut, err := managedCut(projection, original.Spec, originSequence, originOperation, nil, "")
-		if err != nil || step.Archive != nil && !step.Archive.matches(r.Request, prefix, cut, originSequence, originOperation) {
+		if err != nil || step.Source.cut != nil && !step.Source.cut.matches(r.Request, prefix, cut, originSequence, originOperation) {
 			return zero, empty, nil, ErrConflict
 		}
 		current := &writer.Intervals[len(writer.Intervals)-1]
@@ -317,7 +327,7 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 	return lead, writer, transfers, nil
 }
 
-func (a ManagedResumeArchive) matches(request ManagedResumeSpec, binding session.BackendBinding, cut ownerlaunch.StoppedJournalSnapshot,
+func (a ManagedResumeCutProof) matches(request ManagedResumeSpec, binding session.BackendBinding, cut ownerlaunch.StoppedJournalSnapshot,
 	sequence uint64, operation string,
 ) bool {
 	lead := request.Spec.Worker.ManagedResume
@@ -394,14 +404,18 @@ func (c *Controller) ArchivedLead(ctx context.Context, original LeadCustody, arc
 	if err != nil {
 		return LeadCustody{}, ErrHeld
 	}
-	sequence, operation, err := lead.Origin()
-	if err != nil || archive.OriginSequence != sequence || archive.OriginOperation != operation ||
-		archive.BindingRevision != lead.Binding.Revision || archive.BindingSHA256 != digestValue(lead.Binding) ||
-		archive.Lead.ReadySHA256 != digestValue(lead) || archive.Lead.Worker.Host != lead.Supervisor ||
-		archive.Lead.Worker.Worker != lead.Worker || !proof.Through(archive.Lead.Journal.JournalSnapshot) {
+	if !ManagedResumeCutProof(archive).matchesLead(lead, proof) {
 		return LeadCustody{}, ErrHeld
 	}
 	return lead, nil
+}
+
+func (a ManagedResumeCutProof) matchesLead(lead LeadCustody, proof WriterContinuity) bool {
+	sequence, operation, err := lead.Origin()
+	return err == nil && a.OriginSequence == sequence && a.OriginOperation == operation &&
+		a.BindingRevision == lead.Binding.Revision && a.BindingSHA256 == digestValue(lead.Binding) &&
+		a.Lead.ReadySHA256 == digestValue(lead) && a.Lead.Worker.Host == lead.Supervisor &&
+		a.Lead.Worker.Worker == lead.Worker && proof.Through(a.Lead.Journal.JournalSnapshot)
 }
 
 // CompletedResume returns the whole arm for a new terminal archive. Partial
