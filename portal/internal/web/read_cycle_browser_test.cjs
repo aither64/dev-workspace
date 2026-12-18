@@ -1089,7 +1089,7 @@ test("mounted work line keeps idle and classified-wait duration coherent beside 
  }
 });
 
-test("mounted protected Work shows authenticated elapsed time without claiming cumulative coverage", () => {
+test("mounted protected Work shows authenticated timing and retries unavailable Activity promptly", async () => {
   const {activityPresentation, activityStatusPresentation, createTimingClock} = require("./static/app.js");
   const elements = new Map(["codex-work", "codex-duration", "codex-work-elapsed", "codex-work-label",
     "codex-work-counts", "codex-status"].map(id => [id, {
@@ -1099,18 +1099,22 @@ test("mounted protected Work shows authenticated elapsed time without claiming c
   const showText = id => elements.get(id).textContent;
   const protectedTurnCounts = Symbol("protectedTurnCounts");
   const summary = elements.get("codex-duration");
-  let now = 30_000, timer = null;
+  let now = 30_000, timer = null, delay = null;
   const browser = {
-    setTimeout(run) { timer = run; return 1; },
+    setTimeout(run, after) { timer = run; delay = after; return 1; },
     clearTimeout() { timer = null; },
   };
-  const display = vm.runInNewContext(conversationWorkSource() +
-    appSection("  const mountProtectedLeadActivity =", "  const mountProtectedStop =") +
-    "\nmountProtectedLeadActivity({page, browser, currentScope: () => true});", {
+  const {display, mountStop} = vm.runInNewContext(conversationWorkSource() +
+    appSection("  const mountProtectedLeadActivity =", "  const mountProtectedPlan =") + `
+    ({
+      display: mountProtectedLeadActivity({page, browser, currentScope: () => true}),
+      mountStop: client => mountProtectedStop({page, browser, client, currentScope: () => true}),
+    });`, {
     page: {getElementById: id => elements.get(id)}, browser, Date: {now: () => now},
-    refreshPolicy: {activityIdleFreshMs: 15_000, activityActiveFreshMs: 15_000},
+    refreshPolicy: {activityIdleMs: 30_000, activityActiveMs: 5_000, activityIdleFreshMs: 35_000, activityActiveFreshMs: 15_000},
     createTimingClock: () => createTimingClock(() => now), activityPresentation, activityStatusPresentation,
-    protectedTurnCounts,
+    protectedTurnCounts, AbortController, AbortSignal,
+    protectedControllerAttached: Symbol(), protectedStopFrontier: Symbol(), protectedComposerFrontiers: Symbol(),
   });
 
   display.clear();
@@ -1169,6 +1173,31 @@ test("mounted protected Work shows authenticated elapsed time without claiming c
   display.show(null, "");
   assert.equal(showText("codex-work-label"), "Activity unavailable");
   assert.equal(summary.textContent, "Timing unavailable");
+
+  const stop = mountStop({async activity() {
+    if (!response) throw new Error("Missing selected member snapshot");
+    return response;
+  }});
+  let response = null;
+  await stop.read();
+  assert.equal(showText("codex-work-label"), "Activity unavailable");
+  assert.equal(delay, 5_000, "a missing member snapshot must not choose the Idle interval");
+  now += delay;
+  response = {currentState: "idle", observedAtMs: now};
+  await stop.read();
+  assert.equal(showText("codex-work-label"), "Idle");
+  assert.equal(showText("codex-work-counts"), "");
+  assert.equal(showText("codex-work-elapsed"), "");
+  assert.equal(delay, 30_000, "fresh Idle without a timing anchor keeps the Idle interval");
+  now += delay;
+  await stop.read();
+  assert.equal(delay, 30_000, "Idle activity can remain valid until its freshness budget ends");
+  now += delay;
+  await stop.read();
+  assert.equal(showText("codex-work-label"), "Activity unavailable");
+  assert.equal(delay, 5_000, "an expired Idle sample must not choose the Idle interval");
+  stop.clear();
+  assert.equal(timer, null, "scope invalidation cancels the pending retry");
 });
 
 test("all representative team states agree with matching transcript/activity evidence", () => {

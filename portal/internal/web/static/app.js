@@ -3441,6 +3441,7 @@
       const count = active && hasProtectedTurnCounts(snapshot) ? view.counts : "";
       renderWork({status, count, time, total, totalTitle: available ? snapshot.coverageReason : ""});
       if (available) timer = browser.setTimeout(render, time ? 1000 : Math.max(1, budget - age + 1));
+      return Boolean(available);
     };
     return {
       show(value, controller) {
@@ -3449,7 +3450,7 @@
           Number.isSafeInteger(value.observedAtMs) && value.observedAtMs > 0 ? value : null;
         attached = controller;
         if (snapshot) clock.received(); else clock.failed();
-        render();
+        return render();
       },
       clear() {
         cancel();
@@ -3490,18 +3491,18 @@
       lastRead = Date.now();
       const request = new AbortController();
       reading = request;
-      let interval = refreshPolicy.activityIdleMs;
+      let interval = refreshPolicy.activityActiveMs;
       try {
         // Allow one second for delivery beyond the five-second server snapshot.
         const activity = await client.activity(AbortSignal.any([request.signal, AbortSignal.timeout(6000)]));
         if (reading !== request || !currentScope()) return;
-        display?.show(activity, activity[protectedControllerAttached]);
+        const available = display?.show(activity, activity[protectedControllerAttached]) ?? !activity.stale;
         const offered = activity[protectedStopFrontier];
         frontier = canStop() && typeof offered === "string" && /^[0-9a-f]{32}$/.test(offered) ? offered : "";
         setComposerOffers?.(activity[protectedComposerFrontiers]);
         onActivity?.(activity);
-        if (activity.currentState === "working" || activity.currentState === "goals_active") {
-          interval = refreshPolicy.activityActiveMs;
+        if (available && activity.currentState === "idle") {
+          interval = refreshPolicy.activityIdleMs;
         }
       } catch {
         if (reading === request && currentScope()) { frontier = ""; display?.show(); setComposerOffers?.(); }
