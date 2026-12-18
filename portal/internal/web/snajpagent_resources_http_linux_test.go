@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
@@ -147,6 +148,31 @@ func TestSnajpagentResourcesHTTPAdmissionAndCosts(t *testing.T) {
 	})
 	if f.host.hostReads != 6 || f.connects != 3 {
 		t.Fatal("stopped replay performed running work")
+	}
+}
+
+func TestSnajpagentResourcesHTTPReadyTeam(t *testing.T) {
+	f := mountResourceFixture(t, resourceFixtureAllow)
+	f.server.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
+	f.server.config.SnajpagentNew = &SnajpagentNewServices{ManagedSessionV1: true, CheckTeam: resourceFixtureAllow}
+	retained := retainReadySnajpagentTestTeam(t, f.audience.receipt, f.lead.Binding, f.config.PackageRoot)
+	if retained.Revision != 5 || len(retained.Conversations) != 2 || retained.Conversations[1].State != "ready" {
+		t.Fatal("fixture did not publish an exact ready Team binding")
+	}
+	scope := f.mountedLanding(t)
+	for _, wantHostReads := range []int{2, 3} {
+		w := f.mountedRequest(t, f.path, scope, nil)
+		fragment := checkResourcePayload(t, w.Code, w.Body.Bytes(), scope)
+		if !strings.Contains(fragment, "<dd>246</dd>") || !strings.Contains(fragment, "Logical scratch (bytes)</dt><dd>3</dd>") ||
+			w.flushes != 1 || f.host.hostReads != wantHostReads {
+			t.Fatalf("wrong Team measurements or read costs: reads=%d fragment=%s", f.host.hostReads, fragment)
+		}
+	}
+	f.server.config.SnajpagentNew.CheckTeam = func(context.Context) error { return sessionlaunch.ErrHeld }
+	w := f.mountedRequest(t, f.path, scope, nil)
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "conversation_scope_retired") ||
+		strings.Contains(w.Body.String(), "resourcesHTML") || f.host.hostReads != 3 {
+		t.Fatalf("withdrawn Team published an observation: %d %s", w.Code, w.Body)
 	}
 }
 

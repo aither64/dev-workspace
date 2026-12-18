@@ -984,10 +984,9 @@ func newQualifiedArchiveFixture(t *testing.T, selectable bool) *archiveFixture {
 	return f
 }
 
-func (f *archiveFixture) retainTeam(t *testing.T) {
+func retainReadySnajpagentTestTeam(t *testing.T, scope SnajpagentReceiptScope, original session.BackendBinding, packageRoot string) session.BackendBinding {
 	t.Helper()
-	ctx, scope := t.Context(), f.audience.receipt
-	original := f.lead.Binding
+	ctx := t.Context()
 	teams, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
 	if err != nil {
 		t.Fatal(err)
@@ -1003,7 +1002,7 @@ func (f *archiveFixture) retainTeam(t *testing.T) {
 		AddID: "12345678-1234-4234-8234-123456789abc", Incarnation: planDigest("archive member"),
 		AddedAt: time.Now().UTC(), PriorBindingRevision: original.Revision,
 		GrantDigest: planDigest("archive add"), CatalogDigest: planDigest("archive catalog"), ToolPolicyDigest: planDigest("archive member tool"),
-		ConfigDigest: planDigest("archive member config"), PackageRoot: f.server.config.PackageRoot, ExecutionAccess: "full_access",
+		ConfigDigest: planDigest("archive member config"), PackageRoot: packageRoot, ExecutionAccess: "full_access",
 	}}
 	unlock, err := teams.LockOperation(ctx, scope.Slug)
 	if err != nil {
@@ -1028,6 +1027,14 @@ func (f *archiveFixture) retainTeam(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return current
+}
+
+func (f *archiveFixture) retainTeam(t *testing.T) {
+	t.Helper()
+	ctx, scope := t.Context(), f.audience.receipt
+	original := f.lead.Binding
+	current := retainReadySnajpagentTestTeam(t, scope, original, f.server.config.PackageRoot)
 	read, release, err := openSnajpagentArchiveTeamRead(ctx, scope, current, false)
 	if err != nil {
 		t.Fatal(err)

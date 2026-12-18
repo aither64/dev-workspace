@@ -263,7 +263,7 @@ func (s *Server) snajpagentResources(req *http.Request, transport *snajpagentHis
 		refuse(sessionlaunch.ErrHeld)
 		return
 	}
-	current, err := OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+	current, err := lead.reopen(ctx, scope)
 	switch {
 	case lead.authorityLost:
 		order = runtime.nextGrant
@@ -325,7 +325,7 @@ func (s *Server) observeSnajpagentResources(ctx context.Context, runtime *snajpa
 		if runtime.currentHistoryGrant(ctx) != grant {
 			return sessionlaunch.ErrHeld
 		}
-		current, err := OpenSnajpagentReadyLead(ctx, grant.audience.receipt, lead.binding, lead.admit)
+		current, err := lead.reopen(ctx, grant.audience.receipt)
 		if lead.authorityLost {
 			recheckErr = errSnajpagentHistoryAuthority
 		} else if ctx.Err() == nil && (err != nil || !reflect.DeepEqual(current, custody)) {

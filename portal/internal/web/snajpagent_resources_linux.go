@@ -68,7 +68,7 @@ type snajpagentResourceObservation struct {
 	historical bool
 }
 
-// observe borrows an already admitted original Ready lead. The caller retains
+// observe borrows an already admitted Ready lead. The caller retains
 // its locks and supplies a recheck of the same custody and current read grant.
 // A stopped result can use only a prior observation of that exact source.
 func (r snajpagentResourceReader) observe(ctx context.Context, lead sessionlaunch.LeadCustody,
@@ -83,7 +83,7 @@ func (r snajpagentResourceReader) observe(ctx context.Context, lead sessionlaunc
 	group := "/system.slice/workspace-snajpagent-session@" + lead.Host.InstanceID + ".service"
 	if r.host == nil || admit == nil || !filepath.IsAbs(r.hostStateRoot) || filepath.Clean(r.hostStateRoot) != r.hostStateRoot ||
 		r.hostStateRoot == "/" || spec.InstanceDirectory != instance ||
-		lead.Phase != sessionlaunch.InputProved || lead.Binding.State != "ready" || lead.Binding.Revision != 3 ||
+		lead.Phase != sessionlaunch.InputProved || lead.Binding.State != "ready" || lead.Binding.Revision < 3 ||
 		lead.Running.Outcome != hostcontroller.Running || lead.Running.RequestRef != lead.Host ||
 		lead.Running.MainPID <= 0 || lead.Running.ControlGroup != group || filepath.Clean(group) != group ||
 		lead.Running.BootID == "" || lead.Running.InvocationID == "" {
