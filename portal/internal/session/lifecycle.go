@@ -179,7 +179,7 @@ func readLargeManagedLifecycleObject(data []byte, operation string) (map[string]
 		return nil, err
 	}
 	invalid := errors.New("oversize lifecycle record has no matching managed cohort")
-	if len(data)-len(fields["snajpagent"]) > maxLifecycleJournalBytes || fields["pi"] != nil || fields["codex_targets"] != nil {
+	if fields["pi"] != nil || fields["codex_targets"] != nil {
 		return nil, invalid
 	}
 	var envelope struct {
@@ -195,7 +195,10 @@ func readLargeManagedLifecycleObject(data []byte, operation string) (map[string]
 					Session struct{ Workspace, Slug string }
 				}
 			}
-			Cohort          *struct{ Members []json.RawMessage }
+			Cohort *struct {
+				Members []json.RawMessage
+				RoomIRC json.RawMessage `json:"room_irc"`
+			}
 			CompletedResume json.RawMessage `json:"completed_resume"`
 		}
 	}
@@ -243,8 +246,13 @@ func readLargeManagedLifecycleObject(data []byte, operation string) (map[string]
 			}
 		}
 		if json.Unmarshal(record.CompletedResume, &completed) != nil || completed.Phase != "ready" ||
-			completed.Request.Cohort == nil || len(completed.Members) != len(record.Cohort.Members) ||
-			len(completed.Request.Cohort.Members) != len(record.Cohort.Members) {
+			completed.Request.Cohort == nil || len(completed.Members) == 0 ||
+			len(completed.Request.Cohort.Members) != len(completed.Members) {
+			return nil, invalid
+		}
+		// Classic Teams can add members after Resume. Fixed Full rooms
+		// retain the same roster through the current seal.
+		if record.Cohort.RoomIRC != nil && len(completed.Members) != len(record.Cohort.Members) {
 			return nil, invalid
 		}
 	default:

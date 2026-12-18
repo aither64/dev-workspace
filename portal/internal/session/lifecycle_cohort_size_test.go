@@ -34,6 +34,7 @@ func TestManagedCohortOuterLifecycleSize(t *testing.T) {
 			}
 			for i := range size.archive {
 				record := outerCohortSizeRecord(workspace, slug, id, size.writers, i == 1)
+				record["cohort"].(map[string]any)["room_irc"] = map[string]string{"generation": strings.Repeat("b", 32)}
 				archive := map[string]any{"schema": 6, "workspace": workspace, "slug": slug,
 					"operation_id": id, "phase": "prepared", "mode": "archived", "retained_thread_id": nil, "snajpagent": record}
 				archivePath := filepath.Join(locks, slug+".archive.json")
@@ -129,6 +130,11 @@ func TestManagedCohortOuterLifecycleSizeLimits(t *testing.T) {
 	workspace := t.TempDir()
 	const slug = "example"
 	id := strings.Repeat("a", 64)
+	addMember := func(record map[string]any) {
+		cohort := record["cohort"].(map[string]any)
+		members := cohort["members"].([]map[string]any)
+		cohort["members"] = append(members, members[0])
+	}
 	for _, tc := range []struct {
 		name string
 		size int
@@ -163,6 +169,17 @@ func TestManagedCohortOuterLifecycleSizeLimits(t *testing.T) {
 		{"empty cohort", 64<<10 + 1, func(_, record map[string]any) {
 			record["cohort"] = map[string]any{"members": []any{}}
 		}, false},
+		{"classic Team added a member after Resume", 64<<10 + 1, func(_, record map[string]any) {
+			addMember(record)
+		}, true},
+		{"fixed Full changed its member count", 64<<10 + 1, func(_, record map[string]any) {
+			addMember(record)
+			record["cohort"].(map[string]any)["room_irc"] = map[string]string{"generation": strings.Repeat("b", 32)}
+		}, false},
+		{"completed Ready lost a member", 64<<10 + 1, func(_, record map[string]any) {
+			completed := record["completed_resume"].(map[string]any)
+			completed["members"] = completed["members"].([]map[string]any)[1:]
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			record := outerCohortSizeRecord(workspace, slug, id, 6, true)
@@ -183,6 +200,51 @@ func TestManagedCohortOuterLifecycleSizeLimits(t *testing.T) {
 			for _, err := range []error{markerErr, progressErr, envelopeErr} {
 				if (err == nil) != tc.want {
 					t.Fatalf("accept %t, bytes=%d: %v", tc.want, tc.size, err)
+				}
+			}
+		})
+	}
+}
+
+func TestManagedCohortOuterMetadataUsesWholeEnvelopeLimit(t *testing.T) {
+	workspace := t.TempDir()
+	const slug = "example"
+	operation := strings.Repeat("a", 64)
+	record := outerCohortSizeRecord(workspace, slug, operation, 6, false)
+	heads := map[string]string{}
+	var worktrees []map[string]any
+	for i := 0; i < 1000; i++ {
+		name := fmt.Sprintf("project-%04d", i)
+		heads[name] = operation
+		worktrees = append(worktrees, map[string]any{
+			"name": name, "project": name, "path": filepath.Join(workspace, "worktrees", slug, name),
+			"git_common_dir": filepath.Join(workspace, "repos", name+".git"), "branch": "example",
+			"head_sha": operation, "dirty": false, "removed": false,
+		})
+	}
+	const size = 768 << 10
+	for _, tc := range []struct {
+		operation, phase string
+		fields           map[string]any
+	}{
+		{"archive", "prepared", map[string]any{"schema": 6, "mode": "archived", "retained_thread_id": nil, "proven_heads": heads}},
+		{"delete", "thread_retiring", map[string]any{"schema": 3, "state": "prepared", "force": false, "tracking": "work", "worktrees": worktrees, "worktrees_sealed": true}},
+	} {
+		t.Run(tc.operation, func(t *testing.T) {
+			tc.fields["workspace"], tc.fields["slug"], tc.fields["operation_id"] = workspace, slug, operation
+			tc.fields["snajpagent"], tc.fields["phase"] = record, tc.phase
+			path := filepath.Join(t.TempDir(), "lifecycle.json")
+			data := writeCohortSizeFixture(t, path, tc.fields, size, true)
+			fields, err := readLifecycleObject(data, 1<<20)
+			if err != nil || len(data)-len(fields["snajpagent"]) <= 64<<10 {
+				t.Fatalf("fixture did not exceed the former metadata limit: %v", err)
+			}
+			if progress, found, err := readLifecycleProgressFile(path, slug, workspace, tc.operation, nil); err != nil || !found || !progress.ManagedDrain {
+				t.Fatalf("matching wide envelope: %v", err)
+			}
+			if tc.operation == "delete" {
+				if _, _, err := readRemovalMarkerFile(path); err != nil {
+					t.Fatalf("matching wide recovery copy: %v", err)
 				}
 			}
 		})
