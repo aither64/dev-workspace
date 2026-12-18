@@ -4463,7 +4463,7 @@
       const requestedGeneration = newestGeneration;
       const read = reads.begin(assets.refreshPolicy?.transcriptDeadlineMs);
       historyRead = read;
-      const retryMember = member && retryKind === kind;
+      const retryMember = retryKind === kind ? member : null;
       retryKind = "";
       const isCurrent = () => historyRead === read && read.isCurrent() && currentHistoryScope() && !retired;
       const samePage = () => isCurrent() && version === history.repairVersion && cursor === pageCursor(kind);
@@ -4471,7 +4471,15 @@
       try {
         if (retryMember) {
           // A timeout can retire the strict reader's paging lane.
-          await readPage(read.signal);
+          const newest = await readPage(read.signal);
+          if (!isCurrent()) return;
+          read.signal.throwIfAborted();
+          if (newest[protectedHistoryProjection] === "public-v1") {
+            if (publicHistory && newestGeneration !== requestedGeneration) return;
+            if (!publicHistory) invalidateHistoryOffer();
+            // Publishing the new reader retires this Older read, but keeps the selected member.
+            applyPage(newest, () => member === retryMember, "newest");
+          }
           if (!samePage()) return;
         }
         const result = await readPage(read.signal, cursor);
