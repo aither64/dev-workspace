@@ -12,6 +12,7 @@ import (
 	"slices"
 
 	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
@@ -131,7 +132,9 @@ func (s *Server) snajpagentFixedPrimaryMenu(ctx context.Context, lead sessionlau
 	return snajpagentFixedProfileMenu(menu), ini, nil
 }
 
-func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt) (
+func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt,
+	fresh *hostcontroller.HostObservation,
+) (
 	*primaryselection.SelectionLaunch, error,
 ) {
 	services := s.snajpagentHistory.services.protected
@@ -161,7 +164,7 @@ func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaun
 	if err != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
-	host, observed, observedWorker, err := observeSnajpagentHistoryOwner(ctx, services.host, lead)
+	host, observed, observedWorker, err := observeSnajpagentSelectionOwner(ctx, services.host, lead, fresh)
 	if err != nil {
 		return nil, err
 	}
@@ -187,15 +190,31 @@ func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaun
 	}, nil
 }
 
+// A supplied sample belongs to one continuously locked provider admission.
+// Keep reauthenticating the supervisor and worker at each use.
+func observeSnajpagentSelectionOwner(ctx context.Context, host snajpagentHistoryHost, lead sessionlaunch.LeadCustody,
+	fresh *hostcontroller.HostObservation,
+) (hostcontroller.HostObservation, supervisor.Observation, supervisor.WorkerWireReply, error) {
+	if fresh != nil && fresh.Outcome == hostcontroller.Running {
+		ready, worker, err := observeSnajpagentRunningOwner(ctx, host, lead, *fresh)
+		return *fresh, ready, worker, err
+	}
+	observed, ready, worker, err := observeSnajpagentHistoryOwner(ctx, host, lead)
+	if err == nil && fresh != nil {
+		*fresh = observed
+	}
+	return observed, ready, worker, err
+}
+
 func sameSnajpagentSelectionLaunch(left, right *primaryselection.SelectionLaunch) bool {
 	return left != nil && right != nil && reflect.DeepEqual(left, right)
 }
 
-func (s *Server) bindSnajpagentSelectionLaunch(ctx context.Context, lead *snajpagentHistoryLead) error {
+func (s *Server) bindSnajpagentSelectionLaunch(ctx context.Context, lead *snajpagentHistoryLead, fresh *hostcontroller.HostObservation) error {
 	if lead == nil {
 		return sessionlaunch.ErrHeld
 	}
-	launch, err := s.snajpagentSelectionLaunch(ctx, lead.custody, lead.receipt)
+	launch, err := s.snajpagentSelectionLaunch(ctx, lead.custody, lead.receipt, fresh)
 	if err != nil {
 		return err
 	}
@@ -228,7 +247,7 @@ func (s *Server) bindSnajpagentSelectionLaunch(ctx context.Context, lead *snajpa
 // A fixed profile adds no native round trip to newest or queue observations.
 func (s *Server) bindSnajpagentDeliverySelection(ctx context.Context, lead *snajpagentHistoryLead) error {
 	if !lead.custody.Spec.Worker.FixedPrimarySelection {
-		return s.bindSnajpagentSelectionLaunch(ctx, lead)
+		return s.bindSnajpagentSelectionLaunch(ctx, lead, nil)
 	}
 	menu, config, err := s.snajpagentFixedPrimaryMenu(ctx, lead.custody, lead.receipt)
 	if err != nil {

@@ -162,8 +162,8 @@ func newPrivateProtectedPagingFixtureWithPeer(t *testing.T, baseURL string, peer
 	return f
 }
 
-func TestSnajpagentSelectableHistoryWithoutSendOffer(t *testing.T) {
-	peer := newSnajpagentCompositionPeer()
+func newSelectableProtectedPagingFixture(t *testing.T, peer *snajpagentCompositionPeer) (*privateProtectedPagingFixture, *providerconfig.LaunchMenu) {
+	t.Helper()
 	peer.selectable = true
 	menu := testSnajpagentSelectionMenu()
 	var config []byte
@@ -224,9 +224,14 @@ func TestSnajpagentSelectableHistoryWithoutSendOffer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := f.server.snajpagentSelectionLaunch(t.Context(), custody, lead.receipt); err != nil {
+	if _, err := f.server.snajpagentSelectionLaunch(t.Context(), custody, lead.receipt, nil); err != nil {
 		t.Fatalf("fixture did not admit its exact selectable launch: %v", err)
 	}
+	return f, &menu
+}
+
+func TestSnajpagentSelectableHistoryWithoutSendOffer(t *testing.T) {
+	f, _ := newSelectableProtectedPagingFixture(t, newSnajpagentCompositionPeer())
 	f.selected.Store(true)
 	f.send.Store(true)
 	scope := f.mountedLanding(t)

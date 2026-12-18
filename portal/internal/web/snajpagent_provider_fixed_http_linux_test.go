@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
@@ -331,5 +333,163 @@ func TestSnajpagentFullProviderAdmissionPreservesRoomAndGoalReads(t *testing.T) 
 	}
 	if err := admission.Check(saving); err != nil {
 		t.Fatalf("directory proof did not survive checked database close: %v", err)
+	}
+}
+
+func TestSnajpagentProviderFreshHostProofPerAdmission(t *testing.T) {
+	f, menu := newSelectableProtectedPagingFixture(t, newSnajpagentCompositionPeer())
+	s := f.server
+	runtime := s.snajpagentHistory
+	allow := func(ctx context.Context) error { return ctx.Err() }
+	s.config.SnajpagentNew = &SnajpagentNewServices{
+		GatewayTurns: GatewayTurnsWrite, ManagedSessionV1: true,
+		CheckOperator: allow, CheckProviderMenu: allow, SelectionMenu: menu,
+	}
+	runtime.services.protected.gatewayTurns = GatewayTurnsWrite
+	scope := f.mountedLanding(t)
+	base := f.config.BaseURL + "/codex/conversations/" + f.audience.receipt.Slug + "/worker-provider"
+
+	for _, tc := range []struct {
+		name, method, suffix string
+		kind                 primaryselection.Access
+		fresh, workers       int32
+		status               int
+		driftDispatch        bool
+		changeLaunch         bool
+		changeWorker         bool
+		withdraw             bool
+		cancel               bool
+	}{
+		{name: "current with slow Inspect", method: http.MethodGet, kind: primaryselection.ReadSelection, fresh: 3, workers: 6, status: http.StatusOK},
+		{name: "models", method: http.MethodGet, suffix: "/models?providerId=fixture-gateway", kind: primaryselection.ReadModels, fresh: 3, workers: 6, status: http.StatusOK},
+		{name: "first and dispatch admissions", method: http.MethodPost, kind: primaryselection.Change, fresh: 4, workers: 10, status: http.StatusOK},
+		{name: "terminal lookup", method: http.MethodGet, suffix: "/operation?operationId=fixture", kind: primaryselection.ReadOperation, status: http.StatusOK},
+		{name: "pending live lookup", method: http.MethodGet, suffix: "/operation?operationId=fixture", kind: primaryselection.ReadOperation, fresh: 1, workers: 2, status: http.StatusOK},
+		{name: "host drift between admissions", method: http.MethodPost, kind: primaryselection.Change, fresh: 4, workers: 6, status: http.StatusServiceUnavailable, driftDispatch: true},
+		{name: "changed launch in admission", method: http.MethodGet, kind: primaryselection.ReadSelection, fresh: 3, workers: 5, status: http.StatusServiceUnavailable, changeLaunch: true},
+		{name: "changed worker in admission", method: http.MethodGet, kind: primaryselection.ReadSelection, fresh: 3, workers: 4, status: http.StatusServiceUnavailable, changeWorker: true},
+		{name: "grant withdrawal before publication", method: http.MethodGet, kind: primaryselection.ReadSelection, fresh: 2, workers: 5, status: http.StatusServiceUnavailable, withdraw: true},
+		{name: "canceled during Inspect", method: http.MethodGet, kind: primaryselection.ReadSelection, fresh: 1, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeInspect, beforeWorkers := f.host.hostInspects.Load(), f.host.inspections.Load()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			hostDrift := false
+			f.host.inspect = func(ctx context.Context, n int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+				if tc.cancel {
+					cancel()
+					return fresh, ctx.Err()
+				}
+				if hostDrift {
+					hostDrift = false
+					fresh.MainPID++
+				}
+				if tc.name == "current with slow Inspect" && n == beforeInspect+2 {
+					return fresh, delayProtectedHostInspect(ctx)
+				}
+				return fresh, ctx.Err()
+			}
+			defer func() { f.host.inspect = nil }()
+			controls := 0
+			runtime.provider = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				// Use the real mounted provider ingress and publisher and the
+				// same admission stages as primaryselection. Its separate paired
+				// peer tests exercise native control, storage and receipt replay.
+				ctx := req.Context()
+				access := ctx.Value(snajpagentProviderRequestKey{}).(*snajpagentProviderRequest)
+				defer access.release()
+				operation := func() error {
+					a, err := access.admit(ctx, access.identity, tc.kind)
+					if err != nil {
+						return err
+					}
+					defer a.Release()
+					if tc.name == "terminal lookup" {
+						return a.Check(ctx)
+					}
+					if tc.changeWorker {
+						f.host.replaced.Store(true)
+						defer f.host.replaced.Store(false)
+					}
+					if tc.changeLaunch {
+						path := access.launch.Request.ConfigPath
+						previous, err := os.ReadFile(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(path, []byte("changed fixture config"), 0600); err != nil {
+							t.Fatal(err)
+						}
+						defer func() {
+							if err := os.WriteFile(path, previous, 0600); err != nil {
+								t.Fatal(err)
+							}
+						}()
+					}
+					live, err := a.Live(ctx)
+					if err != nil || tc.kind == primaryselection.ReadOperation {
+						return err
+					}
+					state := sessionview.State{SettingsRevision: strings.Repeat("d", 64)}
+					if _, err := a.Catalog(ctx, live.Custody.Owner, state); err != nil {
+						return err
+					}
+					if tc.kind == primaryselection.Change {
+						a.Release()
+						hostDrift = tc.driftDispatch
+						dispatch, err := a.AdmitDispatch(ctx)
+						if err != nil {
+							return err
+						}
+						defer dispatch.Release()
+						if _, err := dispatch.Live(ctx); err != nil {
+							return err
+						}
+						if _, err := dispatch.Catalog(ctx, live.Custody.Owner, state); err != nil {
+							return err
+						}
+						controls++
+					}
+					if tc.withdraw {
+						f.pair.Store(false)
+					}
+					return nil
+				}
+				w.Header().Set("Content-Type", "application/json")
+				status := http.StatusOK
+				if err := operation(); err != nil {
+					status = http.StatusServiceUnavailable
+				}
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte("{}"))
+			})
+
+			var request *http.Request
+			if tc.method == http.MethodPost {
+				request = httptest.NewRequestWithContext(ctx, tc.method, base+tc.suffix, strings.NewReader("{}"))
+				request.Header.Set("Origin", f.config.BaseURL)
+			} else {
+				request = httptest.NewRequestWithContext(ctx, tc.method, base+tc.suffix, nil)
+			}
+			request.Header.Set(snajpagentConversationScopeHeader, scope)
+			response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+			if tc.cancel {
+				defer func() {
+					if recovered := recover(); recovered != http.ErrAbortHandler || f.host.hostInspects.Load()-beforeInspect != tc.fresh {
+						t.Errorf("canceled Settings: abort=%v, Inspect count=%d", recovered, f.host.hostInspects.Load()-beforeInspect)
+					}
+				}()
+			}
+			s.Handler().ServeHTTP(response, request)
+			f.pair.Store(true)
+			wantControl := 0
+			if tc.kind == primaryselection.Change && tc.status == http.StatusOK {
+				wantControl = 1
+			}
+			if fresh, workers := f.host.hostInspects.Load()-beforeInspect, f.host.inspections.Load()-beforeWorkers; response.Code != tc.status || fresh != tc.fresh || workers != tc.workers || controls != wantControl {
+				t.Fatalf("Settings status=%d, host Inspect=%d, worker Inspect=%d, controls=%d", response.Code, fresh, workers, controls)
+			}
+		})
 	}
 }

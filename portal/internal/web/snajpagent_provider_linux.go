@@ -16,6 +16,7 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
@@ -146,7 +147,7 @@ func (s *Server) freezeSnajpagentProvider(ctx context.Context, method, operation
 	defer lead.release()
 	if lead.audience != grant.audience || !snajpagentCanSelectPrimary(lead.custody.Spec.Worker) ||
 		(operation != "worker-provider/operation" && (s.config.SnajpagentNew.checkSelectionMenu(ctx, lead.receipt.Snajpagent) != nil ||
-			s.bindSnajpagentSelectionLaunch(ctx, lead) != nil)) {
+			s.bindSnajpagentSelectionLaunch(ctx, lead, nil) != nil)) {
 		return nil, sessionlaunch.ErrHeld
 	}
 	ref := grant.audience.handle.Conversation
@@ -287,8 +288,10 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 	if err != nil {
 		return result, err
 	}
+	// Separate admission entries, including post-sync dispatch, inspect independently.
+	var fresh hostcontroller.HostObservation
 	if lead.audience != a.grant.audience || !reflect.DeepEqual(lead.custody, a.custody) ||
-		(a.launch != nil && (a.server.bindSnajpagentSelectionLaunch(ctx, lead) != nil ||
+		(a.launch != nil && (a.server.bindSnajpagentSelectionLaunch(ctx, lead, &fresh) != nil ||
 			!sameSnajpagentSelectionLaunch(lead.selectionLaunch, a.launch))) {
 		lead.release()
 		return result, sessionlaunch.ErrHeld
@@ -300,6 +303,7 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 			return
 		}
 		released = true
+		fresh = hostcontroller.HostObservation{}
 		if releaseClaim != nil {
 			releaseClaim()
 		}
@@ -315,28 +319,28 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 	result = primaryselection.Admission{
 		Scope: scope, Check: check, Release: release,
 		Live: func(ctx context.Context) (primaryselection.LiveLead, error) {
-			if a.server.config.SnajpagentNew.checkSelectionMenu(ctx, a.providerIdentity) != nil {
+			if released || a.server.config.SnajpagentNew.checkSelectionMenu(ctx, a.providerIdentity) != nil {
 				return primaryselection.LiveLead{}, sessionlaunch.ErrHeld
 			}
 			current, err := lead.reopen(ctx, a.grant.audience.receipt)
 			if err != nil || !reflect.DeepEqual(current, lead.custody) {
 				return primaryselection.LiveLead{}, sessionlaunch.ErrHeld
 			}
-			host, observed, worker, err := observeSnajpagentHistoryOwner(ctx, a.runtime.services.protected.host, current)
+			host, observed, worker, err := observeSnajpagentSelectionOwner(ctx, a.runtime.services.protected.host, current, &fresh)
 			if err != nil {
 				return primaryselection.LiveLead{}, err
 			}
-			launch, err := a.server.snajpagentSelectionLaunch(ctx, current, lead.receipt)
+			launch, err := a.server.snajpagentSelectionLaunch(ctx, current, lead.receipt, &fresh)
 			if err != nil || a.launch != nil && !sameSnajpagentSelectionLaunch(launch, a.launch) {
 				return primaryselection.LiveLead{}, sessionlaunch.ErrHeld
 			}
 			return primaryselection.LiveLead{Custody: current, OriginalBinding: lead.originalBinding, Host: host, Supervisor: observed, Worker: worker, Selection: launch}, nil
 		},
 		Catalog: func(ctx context.Context, owner ownerlaunch.Owner, state sessionview.State) (primaryselection.Catalog, error) {
-			if owner != lead.custody.Owner || state.SettingsRevision == "" {
+			if released || owner != lead.custody.Owner || state.SettingsRevision == "" {
 				return primaryselection.Catalog{}, sessionlaunch.ErrHeld
 			}
-			launch, err := a.server.snajpagentSelectionLaunch(ctx, lead.custody, lead.receipt)
+			launch, err := a.server.snajpagentSelectionLaunch(ctx, lead.custody, lead.receipt, &fresh)
 			if err != nil || !sameSnajpagentSelectionLaunch(launch, a.launch) {
 				return primaryselection.Catalog{}, sessionlaunch.ErrHeld
 			}
@@ -447,7 +451,7 @@ func (s *Server) publishSnajpagentProvider(ctx context.Context, transport *snajp
 	}
 	defer lead.release()
 	if lead.audience != access.grant.audience || !reflect.DeepEqual(lead.custody, access.custody) ||
-		(access.launch != nil && (s.bindSnajpagentSelectionLaunch(ctx, lead) != nil ||
+		(access.launch != nil && (s.bindSnajpagentSelectionLaunch(ctx, lead, nil) != nil ||
 			!sameSnajpagentSelectionLaunch(lead.selectionLaunch, access.launch))) ||
 		access.check(ctx) != nil || transport.boundWrite(ctx) != nil {
 		return false
