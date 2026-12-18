@@ -5054,7 +5054,7 @@
     return;
   }
 
-  const conversationAssets = await import("/codex/assets/conversation.js?v=39");
+  const conversationAssets = await import("/codex/assets/conversation.js?v=40");
   sharedTranscriptPresentation = conversationAssets.transcriptEntryPresentation;
   sharedTranscriptVisible = conversationAssets.transcriptEntryVisible;
   refreshPolicy = conversationAssets.refreshPolicy;
