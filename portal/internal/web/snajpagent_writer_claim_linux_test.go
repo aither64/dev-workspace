@@ -22,6 +22,67 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func probeSnajpagentClaimsExclusive(s *Server) error {
+	path := inputdelivery.ManagedPath(s.config.UserStateRoot, s.config.Workspace)
+	directory, err := openCreationDirectory(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	return unix.Flock(int(directory.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+}
+
+func TestSnajpagentWriterClaimsDirectoryLease(t *testing.T) {
+	f := newDeliveryClaimFixture(t, true)
+	ctx := t.Context()
+	err := f.withProvisionedManagedStore(ctx, unix.LOCK_SH, true, nil, func(_ *os.File, store snajpagentDeliveryStore) error {
+		s := f.server
+		check, release, err := s.lockSnajpagentWriterClaims(ctx, store, unix.LOCK_SH)
+		if err != nil {
+			return err
+		}
+		defer release()
+		wait, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, _, err := s.lockSnajpagentWriterClaims(wait, store, unix.LOCK_EX); !errors.Is(err, context.Canceled) {
+			return fmt.Errorf("canceled writer claim lease: %v", err)
+		}
+		if err := store.managed.Close(ctx); err != nil {
+			return err
+		}
+		if err := check(); err != nil {
+			return fmt.Errorf("checked store close revoked the directory lease: %w", err)
+		}
+		if err := probeSnajpagentClaimsExclusive(s); !errors.Is(err, unix.EWOULDBLOCK) {
+			return fmt.Errorf("closed store dropped the directory lease: %v", err)
+		}
+		path := filepath.Dir(inputdelivery.ManagedPath(s.config.UserStateRoot, s.config.Workspace))
+		if err := os.Rename(path, path+".moved"); err != nil {
+			return err
+		}
+		if err := os.Mkdir(path, 0700); err != nil {
+			return err
+		}
+		if err := check(); !errors.Is(err, sessionlaunch.ErrHeld) {
+			return fmt.Errorf("replaced directory retained authority: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := f.server
+	path := filepath.Dir(inputdelivery.ManagedPath(s.config.UserStateRoot, s.config.Workspace))
+	former, err := openCreationDirectory(path + ".moved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer former.Close()
+	if err := unix.Flock(int(former.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatalf("the replaced inode retained a lease: %v", err)
+	}
+}
+
 func (f deliveryClaimFixture) reciprocalLead(ctx context.Context) (sessionlaunch.LeadCustody, error) {
 	config, ref := f.server.config, f.claim.Recipient
 	scope := SnajpagentReceiptScope{

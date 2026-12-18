@@ -528,13 +528,19 @@ func (f *stopJoinFixture) run(ctx context.Context, operation string, roles ...st
 			open = inputdelivery.CreateManaged
 		}
 		gateCalls := 0
-		store, err := open(ctx, f.server.config.UserStateRoot, f.server.config.Workspace, func(ctx context.Context, run func() error) error {
+		gate := func(ctx context.Context, run func() error) error {
 			gateCalls++
 			if err := f.server.requireRegisteredWorkspace(ctx, transition); err != nil {
 				return err
 			}
 			return run()
-		})
+		}
+		var store *inputdelivery.ManagedStore
+		if f.access.provision.StoreVersion == 2 {
+			store, err = inputdelivery.OpenProvisionedManaged(ctx, f.server.config.UserStateRoot, f.access.provision, gate)
+		} else {
+			store, err = open(ctx, f.server.config.UserStateRoot, f.server.config.Workspace, gate)
+		}
 		if err != nil {
 			return err
 		}
@@ -568,6 +574,84 @@ func (f *stopJoinFixture) run(ctx context.Context, operation string, roles ...st
 	}
 	f.files = nil
 	return outcome, err
+}
+
+func TestSnajpagentV2StopClaimsDirectoryPublication(t *testing.T) {
+	for _, mode := range []string{"first Stop", "rollover", "selection first"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newStopJoinFixture(t)
+			ctx := t.Context()
+			err := f.withProvisionedManagedStore(ctx, unix.LOCK_SH, true, nil, func(_ *os.File, store snajpagentDeliveryStore) error {
+				f.access.provision = store.scope
+				if mode != "selection first" {
+					return nil
+				}
+				_, release, err := f.server.lockSnajpagentWriterClaims(ctx, store, unix.LOCK_EX)
+				if err != nil {
+					return err
+				}
+				defer release()
+				ref := f.target.Execution.Conversation
+				ref.Session.Slug = "2026-12-11-other"
+				seedSnajpagentSelection(t, ctx, store.managed, ref, f.target.Owner, managedTestRequestID, strings.Repeat("e", 32), false)
+				return store.managed.Close(ctx)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "selection first" {
+				if _, err := f.run(ctx, "", "state"); !errors.Is(err, errSnajpagentDeliveryClaimCollision) {
+					t.Fatalf("pending selection did not hold fresh Stop: %v", err)
+				}
+				if _, err := f.store.ReadCurrent(f.target); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("held Stop published an intent: %v", err)
+				}
+			} else {
+				if mode == "rollover" {
+					if err := os.MkdirAll(f.stopDir, 0700); err != nil {
+						t.Fatal(err)
+					}
+					writeDeliveryClaimStop(t, f.deliveryClaimFixture, true)
+					prior, err := f.store.ReadCurrent(f.target)
+					if err != nil {
+						t.Fatal(err)
+					}
+					f.access.predecessor = &prior
+					f.access.selection = &stop.Selected{OperationID: strings.Repeat("d", 32),
+						Authorize: func(ctx context.Context, got *stop.Intent, _ sessionview.State) error {
+							if got == nil || *got != prior {
+								return stop.ErrConflict
+							}
+							return ctx.Err()
+						}}
+				}
+				action := f.access.action
+				var heldBeforeSave, heldAfterSave, releasedBeforeControl bool
+				f.access.action = func(ctx context.Context, target stop.Target) error {
+					intent, err := f.store.ReadCurrent(target)
+					probe := probeSnajpagentClaimsExclusive(f.server)
+					busy := errors.Is(probe, unix.EWOULDBLOCK)
+					predecessor := f.access.predecessor
+					if errors.Is(err, os.ErrNotExist) || (err == nil && predecessor != nil && intent == *predecessor) {
+						heldBeforeSave = heldBeforeSave || busy
+					} else if err == nil && busy {
+						heldAfterSave = true
+					} else if err == nil && probe == nil && !f.pauseIssued {
+						releasedBeforeControl = true
+					}
+					return action(ctx, target)
+				}
+				outcome, err := f.run(ctx, "", "state", "pause", "state", "cancel", "state", "state")
+				if err != nil || !outcome.Result.Complete() || !heldBeforeSave || !heldAfterSave || !releasedBeforeControl {
+					t.Fatalf("Stop lock across intent publication: before=%t after=%t released=%t, %v",
+						heldBeforeSave, heldAfterSave, releasedBeforeControl, err)
+				}
+			}
+			if err := probeSnajpagentClaimsExclusive(f.server); err != nil {
+				t.Fatalf("Stop leaked its directory lease: %v", err)
+			}
+		})
+	}
 }
 
 func TestSnajpagentStopJoinsOriginalActiveOutcome(t *testing.T) {

@@ -488,6 +488,8 @@ type snajpagentStopCall struct {
 	intent             snajpagentStopIntent
 	intentRequired     bool
 	predecessor        *stop.Intent
+	checkClaims        func() error
+	releaseClaims      func()
 }
 
 // These fields survive every Stop checkpoint. The full target is held by the call.
@@ -552,6 +554,7 @@ func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, oper
 	}
 	call := &snajpagentStopCall{server: s, access: access, scope: scope, target: target, recovery: operationID != "",
 		runtimeLock: runtimeLock, runtimeLockPath: filepath.Join(s.config.AuthorityDir, scope.Slug+".lock")}
+	defer call.closeClaims()
 	lead, err := call.openLead(ctx)
 	if err != nil {
 		return stop.Outcome{}, err
@@ -593,6 +596,11 @@ func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, oper
 				return err
 			}
 			store := snajpagentDeliveryStore{managed: access.store, scope: access.provision}
+			check, release, err := s.lockSnajpagentWriterClaims(ctx, store, unix.LOCK_SH)
+			if err != nil {
+				return err
+			}
+			call.checkClaims, call.releaseClaims = check, release
 			writer := call.lead
 			if access.web != nil {
 				writer = access.web.lead.writerCustody()
@@ -957,12 +965,32 @@ func (c *snajpagentStopCall) admit(ctx context.Context, target stop.Target) erro
 	if err := c.checkAction(ctx, nil); err != nil {
 		return err
 	}
+	if c.checkClaims != nil {
+		if err := c.checkClaims(); err != nil {
+			return err
+		}
+		if c.intentRequired {
+			// A rollover can still read its predecessor before publication.
+			// Release only once checkIntent has proved the new intent.
+			if c.intent.operationID == "" {
+				return stop.ErrHeld
+			}
+			c.closeClaims()
+		}
+	}
 	if !c.intentRequired && c.intent.pauseID != "" {
 		// The coordinator calls Admit once after reciprocal preflight, then
 		// syncs publication. The next check requires that exact intent.
 		c.intentRequired = true
 	}
 	return nil
+}
+
+func (c *snajpagentStopCall) closeClaims() {
+	if c.releaseClaims != nil {
+		c.releaseClaims()
+		c.checkClaims, c.releaseClaims = nil, nil
+	}
 }
 
 func (c *snajpagentStopCall) admitNative(ctx context.Context, target stop.Target) error {

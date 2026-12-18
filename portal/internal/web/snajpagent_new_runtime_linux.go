@@ -445,18 +445,28 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	}
 	var preflight snajpagentInitialInputPreflight
 	if paired {
-		preflight = func(ctx context.Context, spec sessionlaunch.Spec, progress sessionlaunch.Progress, issuance snajpagentInitialInputIssuance) (err error) {
+		preflight = func(ctx context.Context, spec sessionlaunch.Spec, progress sessionlaunch.Progress, issuance snajpagentInitialInputIssuance) (check func() error, release func(), err error) {
 			if store.managed == nil {
 				store, err = s.openSnajpagentNewDelivery(ctx, transition, runtime)
 				if err != nil {
-					return err
+					return nil, nil, err
 				}
 			}
-			defer func() { err = joinSnajpagentNewClose(err, closeStore()) }()
-			if err := s.preflightSnajpagentNew(ctx, transition, store, receipt, spec, progress, issuance); err != nil {
-				return errors.Join(sessionlaunch.ErrHeld, err)
+			defer func() {
+				err = joinSnajpagentNewClose(err, closeStore())
+				if err != nil && release != nil {
+					release()
+					check, release = nil, nil
+				}
+			}()
+			check, release, err = s.lockSnajpagentWriterClaims(ctx, store, unix.LOCK_SH)
+			if err == nil {
+				err = s.preflightSnajpagentNew(ctx, transition, store, receipt, spec, progress, issuance)
 			}
-			return nil
+			if err != nil {
+				err = errors.Join(sessionlaunch.ErrHeld, err)
+			}
+			return check, release, err
 		}
 	}
 

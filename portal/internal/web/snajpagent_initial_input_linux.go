@@ -155,7 +155,7 @@ func readSnajpagentPrivateRecord(file *os.File, limit int64) ([]byte, error) {
 	return raw, nil
 }
 
-type snajpagentInitialInputPreflight func(context.Context, sessionlaunch.Spec, sessionlaunch.Progress, snajpagentInitialInputIssuance) error
+type snajpagentInitialInputPreflight func(context.Context, sessionlaunch.Spec, sessionlaunch.Progress, snajpagentInitialInputIssuance) (check func() error, release func(), err error)
 
 // dispatchSnajpagentInitialInput is the standalone unpaired Submit path. The trusted
 // caller passes the originally authorized rendered wire, and its private
@@ -219,13 +219,22 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 		return sessionlaunch.ErrHeld
 	}
 	mode := s.snajpagentGatewayTurns()
+	var checkClaims func() error
+	var releaseClaims func()
 	if mode != "" {
 		if mode != GatewayTurnsWrite || preflight == nil {
 			return sessionlaunch.ErrHeld
 		}
-		if err := preflight(ctx, spec, progress, issuance); err != nil {
+		var err error
+		checkClaims, releaseClaims, err = preflight(ctx, spec, progress, issuance)
+		if err != nil {
 			return err
 		}
+		defer func() {
+			if releaseClaims != nil {
+				releaseClaims()
+			}
+		}()
 	}
 	adapter, identity, err := issuance.bind(ref)
 	if err != nil {
@@ -285,8 +294,17 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 			return err
 		}
 	}
+	if checkClaims != nil {
+		if err := checkClaims(); err != nil {
+			return err
+		}
+	}
 	if err := publishSnajpagentPrivateFileWithSync(s.snajpagentInitialInputPath(receipt), data, s.syncPreparationDirectory); err != nil {
 		return fmt.Errorf("%w: cannot confirm initial input issuance: %w", sessionlaunch.ErrHeld, err)
+	}
+	if releaseClaims != nil {
+		releaseClaims()
+		releaseClaims = nil
 	}
 	checkFrame := recheck
 	if files != nil {

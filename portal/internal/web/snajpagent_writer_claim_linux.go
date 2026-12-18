@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -13,6 +14,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"golang.org/x/sys/unix"
 )
 
 // snajpagentDeliveryStore keeps the trusted provisioning scope next to the
@@ -48,6 +50,51 @@ func (s *Server) snajpagentDeliveryStoreV2(store snajpagentDeliveryStore) (bool,
 	}
 }
 
+// File-backed New and Stop publications serialize with a v2 provider
+// reservation on the existing workspace delivery directory. The returned
+// lease remains valid independently of the borrowed store's checked close.
+func (s *Server) lockSnajpagentWriterClaims(ctx context.Context, store snajpagentDeliveryStore, mode int) (check func() error, release func(), err error) {
+	if mode != unix.LOCK_SH && mode != unix.LOCK_EX {
+		return nil, nil, sessionlaunch.ErrHeld
+	}
+	v2, err := s.snajpagentDeliveryStoreV2(store)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if !v2 {
+		if mode != unix.LOCK_SH {
+			return nil, nil, sessionlaunch.ErrHeld
+		}
+		return nil, nil, nil
+	}
+	directory := filepath.Dir(inputdelivery.ManagedPath(s.config.UserStateRoot, store.scope.Workspace))
+	file, err := openCreationDirectory(directory)
+	if err != nil {
+		return nil, nil, err
+	}
+	release = func() { _ = file.Close() }
+	check = func() error {
+		var held, named unix.Stat_t
+		if unix.Fstat(int(file.Fd()), &held) != nil || held.Mode != unix.S_IFDIR|0700 ||
+			held.Uid != uint32(os.Geteuid()) || unix.Lstat(directory, &named) != nil ||
+			held.Dev != named.Dev || held.Ino != named.Ino {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	if err = flockCreationDirectory(ctx, file, mode); err == nil {
+		err = check()
+	}
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return check, release, nil
+}
+
 func (s *Server) preflightSnajpagentStop(ctx context.Context, transition *os.File, store snajpagentDeliveryStore, lead sessionlaunch.LeadCustody,
 	target stop.Target, pauseID, cancelID string,
 ) error {
@@ -80,8 +127,8 @@ func (s *Server) preflightSnajpagentStopRollover(ctx context.Context, transition
 	return s.requireSnajpagentManagedClaimMisses(ctx, store, target.Execution.Conversation, target.Owner, pauseID, cancelID)
 }
 
-// The paired Change caller takes transition EX before admitting the workspace.
-// This also excludes publications for other slugs in the provider directory.
+// The paired Change caller excludes competing publications in this
+// workspace before this preflight.
 func (s *Server) preflightSnajpagentProvider(ctx context.Context, transition *os.File, store snajpagentDeliveryStore,
 	lead sessionlaunch.LeadCustody, scope primaryselection.Scope, origin primaryselection.Origin, requestID string,
 ) error {

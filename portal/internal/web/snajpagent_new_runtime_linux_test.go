@@ -1038,6 +1038,66 @@ func TestSnajpagentPairedNewReciprocalSend(t *testing.T) {
 	}
 }
 
+func TestSnajpagentPairedNewHoldsPendingSelectionOnOtherSlug(t *testing.T) {
+	f := newPairedNewFixture(t, 2)
+	progress := f.stage(t)
+	ctx := t.Context()
+	gate := func(_ context.Context, run func() error) error { return run() }
+	managed, err := inputdelivery.OpenProvisionedManaged(ctx, f.server.config.UserStateRoot, f.scope, gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = managed.Close(context.WithoutCancel(ctx)) })
+	store := snajpagentDeliveryStore{managed: managed, scope: f.scope}
+	_, release, err := f.server.lockSnajpagentWriterClaims(ctx, store, unix.LOCK_EX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer release()
+		ref := snajpagentRetainedInitialInputRef(progress, f.receipt)
+		ref.Conversation.Session.Slug = "2026-12-11-other"
+		seedSnajpagentSelection(t, ctx, managed, ref.Conversation, ref.Owner, managedTestRequestID, strings.Repeat("e", 32), false)
+		err = managed.Close(ctx)
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.run(ctx); !errors.Is(err, errSnajpagentDeliveryClaimCollision) || f.owners != 0 {
+		t.Fatalf("pending selection allowed New to reach the worker: %v, owners=%d", err, f.owners)
+	}
+	f.noIssuance(t)
+	if err := probeSnajpagentClaimsExclusive(f.server); err != nil {
+		t.Fatalf("held New leaked the directory lease: %v", err)
+	}
+}
+
+func TestSnajpagentPairedNewReleasesClaimsOnCheckedCloseFailure(t *testing.T) {
+	f := newPairedNewFixture(t, 2)
+	f.stage(t)
+	lostClose := errors.New("fixture could not confirm delivery close")
+	open := f.runtime.openProvisionedDelivery
+	f.runtime.openProvisionedDelivery = func(ctx context.Context, gate inputdelivery.Gate) (snajpagentDeliveryStore, error) {
+		return open(ctx, func(ctx context.Context, run func() error) error {
+			err := gate(ctx, run)
+			if f.storeUses == 6 {
+				if got := probeSnajpagentClaimsExclusive(f.server); !errors.Is(got, unix.EWOULDBLOCK) {
+					t.Errorf("checked close lost the directory lease: %v", got)
+				}
+				return errors.Join(err, lostClose)
+			}
+			return err
+		})
+	}
+	if _, err := f.run(t.Context()); !errors.Is(err, lostClose) || !errors.Is(err, sessionlaunch.ErrHeld) || f.owners != 0 {
+		t.Fatalf("close failure reached New's input owner: %v, owners=%d", err, f.owners)
+	}
+	f.noIssuance(t)
+	if err := probeSnajpagentClaimsExclusive(f.server); err != nil {
+		t.Fatalf("failed close leaked the directory lease: %v", err)
+	}
+}
+
 func TestSnajpagentPairedNewUnconfirmedCompoundSync(t *testing.T) {
 	f := newPairedNewFixture(t, 2)
 	f.stage(t)
@@ -1046,6 +1106,9 @@ func TestSnajpagentPairedNewUnconfirmedCompoundSync(t *testing.T) {
 	syncs := 0
 	f.server.preparationSync = func(dir string) error {
 		syncs++
+		if err := probeSnajpagentClaimsExclusive(f.server); !errors.Is(err, unix.EWOULDBLOCK) {
+			t.Errorf("provider could reserve before New issuance sync: %v", err)
+		}
 		issuance, err := f.server.readSnajpagentInitialInput(f.receipt)
 		if dir != f.server.creationDirectory() || err != nil || issuance.Wire != f.prepared.Wire {
 			t.Errorf("sync cut missed the compound publication: %v", err)
@@ -1063,6 +1126,9 @@ func TestSnajpagentPairedNewUnconfirmedCompoundSync(t *testing.T) {
 	})
 	if _, err := f.run(ctx); !errors.Is(err, lostSync) || !errors.Is(err, sessionlaunch.ErrHeld) || syncs != 1 {
 		t.Fatalf("unconfirmed compound publication = %v, syncs=%d", err, syncs)
+	}
+	if err := probeSnajpagentClaimsExclusive(f.server); err != nil {
+		t.Fatalf("New retained the lock after uncertain publication: %v", err)
 	}
 	path := f.server.snajpagentInitialInputPath(f.receipt)
 	original, err := os.ReadFile(path)
