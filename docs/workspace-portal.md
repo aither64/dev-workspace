@@ -1756,6 +1756,15 @@ The layout changes only where these controls appear: every action retains its
 availability, confirmation, retry and permission checks. Closing an action
 dialog returns keyboard focus to the control that opened it.
 
+After a held whole-session Snajpagent Fork, submit the same destination
+and settings to reopen the saved request. Before the first host start
+was reserved, the portal can continue if the original source still
+matches the accepted history and settings and both sides still allow
+the transfer. It uses the original destination and seeds. If a lead
+worker start was already reserved, the portal checks that exact attempt
+without asking the source to be idle or issuing another start. A reserved
+host start with no recorded worker attempt stays held.
+
 ## Automatic archival overview
 
 The ⋮ menu at the top of the workspace and session sidebars contains

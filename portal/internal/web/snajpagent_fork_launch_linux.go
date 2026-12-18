@@ -16,6 +16,8 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
+var errSnajpagentWholeForkSourceRequired = errors.New("unissued whole-session Fork requires its frozen source")
+
 func (s *Server) runSnajpagentWholeForkLocked(ctx context.Context, controller *sessionlaunch.Controller,
 	receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, runtime snajpagentNewRuntime, dotdir string,
 	locks snajpagentTrackingLocks, receiptSHA string, transition *os.File,
@@ -34,9 +36,15 @@ func (s *Server) runSnajpagentWholeForkLocked(ctx context.Context, controller *s
 		return s.finishSnajpagentForkTracking(ctx, controller, receipt, spec, progress, nil, locks)
 	}
 	possibleWorker := snajpagentMayHaveWorker(progress.Phase)
-	if runtime.provision == nil && !possibleWorker {
-		// A repeated HTTP request has no fresh provision or source lease.
-		return progress, sessionlaunch.ErrHeld
+	if !possibleWorker {
+		// HostIssued is already a possible Start. Do not recover it through
+		// the pre-issue path, which could create a lead on a later invocation.
+		if !missing && progress.Phase != sessionlaunch.Accepted {
+			return progress, sessionlaunch.ErrHeld
+		}
+		if grant := runtime.provision; grant == nil || grant.server != s || grant.receiptSHA != receiptSHA {
+			return progress, errSnajpagentWholeForkSourceRequired
+		}
 	}
 	enrollment, err := s.openInstalledSnajpagentNewEnrollment(ctx, receipt)
 	if err != nil {

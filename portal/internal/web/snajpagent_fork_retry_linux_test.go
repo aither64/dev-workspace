@@ -1,0 +1,128 @@
+//go:build linux
+
+package web
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+)
+
+func TestSnajpagentWholeForkRetriesOnlyBeforeIssue(t *testing.T) {
+	f := newPairedNewFixture(t, 2)
+	s := f.server
+	receipt := wholeForkReceiptFixture(t, false)
+	receipt.WorkspaceName, receipt.Workspace = f.receipt.WorkspaceName, f.receipt.Workspace
+	receipt.Request.HostProvider = f.receipt.Request.HostProvider
+	receipt.Request.Model, receipt.Request.Effort = f.receipt.Request.Model, f.receipt.Request.Effort
+	receipt.Snajpagent.ConfigDigest = f.receipt.Snajpagent.ConfigDigest
+	receipt.Request.WholeFork.DestinationApp = s.config.PackageRoot
+	epoch, err := session.CompletedRemovalHistory(receipt.Workspace, receipt.Request.Slug, s.config.UserStateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.DeletionHistorySHA256 = epoch
+	if err := s.publishSnajpagentCreationReceipt(receipt); err != nil {
+		t.Fatal(err)
+	}
+	_, original, err := s.readSnajpagentCreationReceipt(receipt.Request.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := session.LockRuntimeExclusiveContext(t.Context(), s.config.AuthorityDir, receipt.Request.WholeFork.SourceSlug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	lostReply := errors.New("fixture lost worker issue reply")
+	peer := &wholeForkRetryPeer{snajpagentCompositionPeer: newSnajpagentCompositionPeer(), replyError: lostReply}
+	runtime := f.runtime
+	runtime.managedPolicy = func(ctx context.Context, got snajpagentCreationReceipt) error {
+		if !got.sameRequest(receipt) {
+			return sessionlaunch.ErrConflict
+		}
+		return ctx.Err()
+	}
+	spec := newSnajpagentLaunchSpec(receipt, runtime)
+	dotdir := filepath.Join(spec.InstanceDirectory, "members", "lead", "dotdir")
+	if err := os.MkdirAll(spec.Worker.WorkingDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	sourceChecks := 0
+	run := func(ctx context.Context, recheck func() error) (sessionlaunch.Progress, error) {
+		provision := &snajpagentProvisionGrant{}
+		runtime.provision = provision
+		withLocks := func(ctx context.Context, transition *os.File, got snajpagentCreationReceipt,
+			operation func(*session.RuntimeLock, *session.RuntimeLock) error,
+		) error {
+			return s.withSnajpagentWholeForkLaunchLocks(ctx, transition, got, runtime, operation,
+				func(creation, source, destination *session.RuntimeLock) error {
+					sourceChecks++
+					if err := recheck(); err != nil {
+						return err
+					}
+					provision.server, provision.receiptSHA = s, planDigest(string(original))
+					return operation(creation, destination)
+				})
+		}
+		return s.withSnajpagentCreationControllerLocksUsing(ctx, receipt, spec, peer, peer, withLocks,
+			func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
+				return s.runSnajpagentWholeForkLocked(ctx, controller, receipt, spec, runtime, dotdir,
+					snajpagentTrackingLocks{}, locks.receiptSHA256, locks.transition)
+			})
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if _, err := run(ctx, func() error { cancel(); return ctx.Err() }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted source reacquisition = %v", err)
+	}
+	if _, err := os.Stat(spec.InstanceDirectory); !errors.Is(err, os.ErrNotExist) || peer.started != 0 {
+		t.Fatalf("interrupted retry provisioned its destination: %v", err)
+	}
+	if _, err := run(t.Context(), func() error { return sessionlaunch.ErrHeld }); !errors.Is(err, sessionlaunch.ErrHeld) ||
+		len(peer.operations) != 0 {
+		t.Fatalf("changed source reached the worker: %v, %v", peer.operations, err)
+	}
+	if _, err := run(t.Context(), func() error { return nil }); !errors.Is(err, lostReply) || peer.started != 1 ||
+		!reflect.DeepEqual(peer.operations, []supervisor.WorkerOperation{supervisor.WorkerWireStart}) {
+		t.Fatalf("exact retry did not issue once: host starts %d, worker operations %v, %v", peer.started, peer.operations, err)
+	}
+	if progress, err := run(t.Context(), func() error {
+		t.Fatal("possibly issued retry tried to reopen the source")
+		return nil
+	}); !errors.Is(err, lostReply) || progress.Phase != sessionlaunch.WorkerIssued || peer.started != 1 ||
+		!reflect.DeepEqual(peer.operations, []supervisor.WorkerOperation{supervisor.WorkerWireStart, supervisor.WorkerWireInspect}) {
+		t.Fatalf("possibly issued retry did not inspect the original: %+v, %v, %v", progress, peer.operations, err)
+	}
+	if _, current, err := s.readSnajpagentCreationReceipt(receipt.Request.Slug); err != nil ||
+		!bytes.Equal(original, current) || sourceChecks != 3 {
+		t.Fatalf("retry changed the saved receipt or source work count: %d, %v", sourceChecks, err)
+	}
+}
+
+type wholeForkRetryPeer struct {
+	*snajpagentCompositionPeer
+	operations []supervisor.WorkerOperation
+	replyError error
+}
+
+func (p *wholeForkRetryPeer) ExchangeWorker(_ context.Context, _ hostcontroller.HostObservation,
+	_ supervisor.Observation, _ uint32, op supervisor.WorkerOperation, _ supervisor.WorkerRequestRef,
+) (supervisor.WorkerWireReply, error) {
+	p.operations = append(p.operations, op)
+	return supervisor.WorkerWireReply{}, p.replyError
+}
