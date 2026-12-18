@@ -75,13 +75,27 @@ func (runtime *snajpagentHistoryRuntime) memberHistoryGrant(scope SnajpagentRece
 	return grant
 }
 
+// The strict reader verifies the masked rows against this journal cut. Keep
+// the source metadata alongside the Newest timing sample after publication.
+type snajpagentMemberHistoryProof struct {
+	identity  backend.Identity
+	reader    string
+	cursorKey [32]byte
+	snapshot  ownerlaunch.JournalSnapshot
+}
+
+type snajpagentMemberHistorySample struct {
+	timing *snajpagentHistoryTiming
+	proof  snajpagentMemberHistoryProof
+}
+
 type snajpagentMemberHistoryTiming struct {
 	mu       sync.Mutex
 	revision uint64
-	samples  map[string]*snajpagentHistoryTiming
+	samples  map[string]snajpagentMemberHistorySample
 }
 
-func (timing *snajpagentMemberHistoryTiming) remember(revision uint64, scope string, sample *snajpagentHistoryTiming) {
+func (timing *snajpagentMemberHistoryTiming) remember(revision uint64, scope string, sample snajpagentMemberHistorySample) {
 	timing.mu.Lock()
 	defer timing.mu.Unlock()
 	if revision < timing.revision {
@@ -89,19 +103,19 @@ func (timing *snajpagentMemberHistoryTiming) remember(revision uint64, scope str
 	}
 	if timing.samples == nil || revision > timing.revision {
 		timing.revision = revision
-		timing.samples = make(map[string]*snajpagentHistoryTiming)
+		timing.samples = make(map[string]snajpagentMemberHistorySample)
 	}
-	prior := timing.samples[scope]
-	if prior == nil || (sample.owner == prior.owner && timingBoundAdvances(sample.bound, prior.bound)) {
+	prior := timing.samples[scope].timing
+	if prior == nil || (sample.timing.owner == prior.owner && timingBoundAdvances(sample.timing.bound, prior.bound)) {
 		timing.samples[scope] = sample
 	}
 }
 
-func (timing *snajpagentMemberHistoryTiming) load(revision uint64, scope string) *snajpagentHistoryTiming {
+func (timing *snajpagentMemberHistoryTiming) load(revision uint64, scope string) snajpagentMemberHistorySample {
 	timing.mu.Lock()
 	defer timing.mu.Unlock()
 	if revision != timing.revision {
-		return nil
+		return snajpagentMemberHistorySample{}
 	}
 	return timing.samples[scope]
 }
@@ -258,19 +272,14 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 	if request.reader != "" && cursor == "" {
 		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing, activity: services.historyActivity(request.reader)}
 	}
+	cursorKey := request.continuity.CursorKey(runtime.key)
 	reader, err := history.NewReader(history.View{Identity: identity, Conversation: request.ref, Status: "unknown", Watermark: pinned.bound},
-		source, request.continuity.CursorKey(runtime.key))
+		source, cursorKey)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	page, err := reader.ReadPage(ctx, identity, cursor)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	page.ThreadID = identity.ScopeKey
-	recheck := func(ctx context.Context) error {
+	checkScope := func(ctx context.Context) error {
 		if err := op.Check(ctx); err != nil {
 			return err
 		}
@@ -280,13 +289,69 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 				return history.ErrSourceLost
 			}
 		}
+		return nil
+	}
+	proof := snajpagentMemberHistoryProof{identity: identity, reader: request.reader, cursorKey: cursorKey, snapshot: pinned.snapshot}
+	page, err := reader.ReadPage(ctx, identity, cursor)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && s.retrySnajpagentMemberPage(r.Context(), w, grant,
+			op.Roster.Revision, proof, pinned, checkScope) {
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	page.ThreadID = identity.ScopeKey
+	recheck := func(ctx context.Context) error {
+		if err := checkScope(ctx); err != nil {
+			return err
+		}
 		return pinned.recheck(ctx)
 	}
 	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, func() {
 		if timing != nil {
-			grant.memberTiming.remember(op.Roster.Revision, identity.ScopeKey, timing)
+			grant.memberTiming.remember(op.Roster.Revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: proof})
 		}
 	})
+}
+
+func (s *Server) retrySnajpagentMemberPage(parent context.Context, w http.ResponseWriter, grant *snajpagentHistoryGrant,
+	revision uint64, proof snajpagentMemberHistoryProof, pinned snajpagentPinnedHistory, checkScope func(context.Context) error,
+) bool {
+	if proof.reader == "" || proof.snapshot.Directory.Inode == 0 || proof.snapshot.Journal.Inode == 0 || pinned.observe == nil {
+		return false
+	}
+	// The page deadline may have expired. Keep the same Team authority
+	// and pin, and bound the refusal separately under the HTTP request.
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	runtime := s.snajpagentHistory
+	runtime.publication.RLock()
+	defer runtime.publication.RUnlock()
+	check := func(ctx context.Context) error {
+		if ctx.Err() != nil || runtime.grants[grant.audience.receipt] != grant ||
+			grant.memberTiming.load(revision, proof.identity.ScopeKey).proof != proof {
+			return history.ErrSourceLost
+		}
+		if err := checkScope(ctx); err != nil {
+			return err
+		}
+		state, err := pinned.observe(ctx)
+		if err != nil || (history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) != pinned.bound {
+			return history.ErrSourceLost
+		}
+		return ctx.Err()
+	}
+	transport := newSnajpagentHistoryTransport(w)
+	if transport == nil || check(ctx) != nil || transport.boundJSON(ctx) != nil {
+		return false
+	}
+	defer transport.abortUnfinished()
+	transport.checkPublication = check
+	transport.Header().Set("X-Workspace-History-Retry", "1")
+	s.writeJSON(transport, http.StatusServiceUnavailable, struct{}{})
+	transport.finish()
+	return true
 }
 
 func (s *Server) retainedSnajpagentTeam(slug string) bool {
@@ -432,7 +497,7 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		runtime.publication.RLock()
 		defer runtime.publication.RUnlock()
 		if grant != nil && runtime.grants[op.config.Scope] == grant {
-			if grant.memberTiming.load(op.Roster.Revision, scopes[0]).apply(&snapshot, owner, state) {
+			if grant.memberTiming.load(op.Roster.Revision, scopes[0]).timing.apply(&snapshot, owner, state) {
 				w.Header().Set(snajpagentTurnCountsHeader, "1")
 			}
 		}
