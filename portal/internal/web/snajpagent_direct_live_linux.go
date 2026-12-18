@@ -50,6 +50,7 @@ type snajpagentDirectLive struct {
 	recheck         func(context.Context) error
 	checkAction     func(context.Context) error
 	checkEnrollment func(context.Context) error
+	idle            func(sessionview.State, sessionview.DirectWatermark, sessionview.Identity) bool
 }
 
 // Only a denial from the independent Send grant can leave a newly observed
@@ -246,7 +247,11 @@ func (l snajpagentDirectLive) admit(ctx context.Context, request sessionview.Dir
 	}
 	state, err := l.pin.observe(ctx)
 	initial := l.pin.initial
-	if err != nil || !snajpagentDirectIdle(state, request.Watermark, request.Owner) ||
+	idle := l.idle
+	if idle == nil {
+		idle = snajpagentDirectIdle
+	}
+	if err != nil || !idle(state, request.Watermark, request.Owner) ||
 		state.GoalPolicy != initial.GoalPolicy ||
 		state.ActiveGoals.GoalSetRevision != initial.ActiveGoals.GoalSetRevision || state.ProtectedDirectRevision != request.ProtectedDirectRevision ||
 		state.Provider != initial.Provider || state.Model != initial.Model || state.Effort != initial.Effort {

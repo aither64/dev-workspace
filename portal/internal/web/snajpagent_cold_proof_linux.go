@@ -36,6 +36,7 @@ type snajpagentColdWriter struct {
 func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerLaunchProjection,
 	ref agentbackend.ConversationRef, writers sessionlaunch.WriterContinuity, readySHA string,
 	sequence uint64, operation string, startup sessionview.StartupAnchor, check func(context.Context) error,
+	memberInputs ...func(context.Context, uint64) (*history.MemberDirectInputs, error),
 ) (snajpagentColdWriter, string, error) {
 	var zero snajpagentColdWriter
 	var revision string
@@ -52,8 +53,12 @@ func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerL
 	authRequired := w.NativeDirect || w.NativeTeamFallback || w.AllowPrimarySelection
 	cut, err := encodeSnajpagentResumeCut(journal, sequence, operation, startup, revision)
 	sealed, sealErr := writers.Seal(journal)
+	var inputs *history.MemberDirectInputs
+	if err == nil && len(memberInputs) == 1 {
+		inputs, err = memberInputs[0](ctx, journal.Sequence)
+	}
 	if err != nil || sealErr != nil || authRequired != (revision != "") ||
-		proveSnajpagentStoppedProtectedPage(ctx, ref, journal, sealed, sequence, operation, nil, check) != nil || pin.Recheck(ctx) != nil {
+		proveSnajpagentStoppedProtectedPage(ctx, ref, journal, sealed, sequence, operation, nil, check, inputs) != nil || pin.Recheck(ctx) != nil {
 		pin.Close()
 		return zero, "", sessionlaunch.ErrHeld
 	}
@@ -205,7 +210,10 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 		}
 		ref := agentbackend.ConversationRef{Session: roster.Scope(), Backend: snajpagentNewBackend, Member: member.Selection.Address,
 			Incarnation: member.Incarnation, NativeID: ready.Worker.Owner.SessionID}
-		writer, revision, err := discoverSnajpagentColdWriter(ctx, launch, ref, writers, inputdelivery.Digest(ready), 0, "", *ready.Startup, check)
+		writer, revision, err := discoverSnajpagentColdWriter(ctx, launch, ref, writers, inputdelivery.Digest(ready), 0, "", *ready.Startup, check,
+			func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {
+				return readSnajpagentMemberDirectInputs(ctx, store, ref, writers, through, a.proof)
+			})
 		if err != nil {
 			return err
 		}
@@ -227,7 +235,7 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 	}
 	lead := (&SnajpagentTeamScope{Custody: prior}).leadCaller()
 	attempts, err := readArchiveTeamAttempts(ctx, store, roster, lead, p.lead.seal.Journal, prior.Input.RequestID,
-		prior.Supervisor.ControlGroup, roles, nil, leadWriters)
+		prior.Supervisor.ControlGroup, roles, a.proof.ExpectedReceiptSHA256, nil, leadWriters)
 	if err != nil || len(attempts.retire) != 0 || len(attempts.settle) != 0 {
 		return sessionlaunch.ErrHeld
 	}
@@ -280,12 +288,15 @@ func (s *Server) proveSnajpagentColdDeliveries(ctx context.Context, a *snajpagen
 	if err != nil || !plan.settledAt(journal.Sequence) {
 		return "", sessionlaunch.ErrHeld
 	}
-	last, err := readSnajpagentArchiveDirectCut(ctx, store, a.scope, ref, issuer, a.proof, settled, files, writers)
+	last, err := readSnajpagentArchiveDirectCut(ctx, store, a.scope, ref, issuer, a.proof, settled, files, a.roster != nil, writers)
 	if err != nil || last > journal.Sequence || files.recheck(ctx) != nil {
 		return "", sessionlaunch.ErrHeld
 	}
 	direct := sha256.New()
 	if err := store.ReadDirect(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
+		if row.Key.Member != "lead" && a.roster != nil {
+			return true
+		}
 		_, _ = direct.Write([]byte(inputdelivery.Digest(row)))
 		return true
 	}); err != nil {

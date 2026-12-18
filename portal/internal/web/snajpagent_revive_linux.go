@@ -398,7 +398,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	}
 	continuity, err := loadSnajpagentLeadWriterContinuity(ctx, scope, predecessor, &record)
 	files := snajpagentArchiveFiles{epoch: facts.DeletionHistorySHA256, storeVersion: installed.deliveryStoreVersion()}
-	if err != nil || checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, &files, continuity) != nil ||
+	if err != nil || checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, &files, record.Cohort != nil, continuity) != nil ||
 		installed.ManagedSessionV1 && verifySnajpagentArchivedCommunication(ctx, scope, sample, continuity, check, installed.deliveryStoreVersion()) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
@@ -485,7 +485,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 			if err != nil || !reflect.DeepEqual(archived, record) {
 				return sessionlaunch.ErrHeld
 			}
-			if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, nil, continuity); err != nil {
+			if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, nil, record.Cohort != nil, continuity); err != nil {
 				return err
 			}
 			if err := files.recheck(ctx); err != nil {

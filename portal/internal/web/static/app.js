@@ -2115,14 +2115,14 @@
     };
   };
 
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, frontier, composerOffers, consume, refresh, uploadClient}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, frontier, composerOffers, consume, refresh, uploadClient, memberDirect = false}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
     const queue = page.getElementById("message-queue");
     const check = page.getElementById("message-check-delivery");
     const notice = page.getElementById("message-submission-status");
-    if (!client.message || !check || !notice || (form && (!textarea || !send))) return null;
+    if ((!client.message && !memberDirect) || !check || !notice || (form && (!textarea || !send))) return null;
     const maxBytes = Number(textarea?.maxLength ?? check.dataset.maxMessageBytes);
     const storageError = "Browser storage is unavailable; messages cannot be submitted safely.";
     const unknown = "Message delivery could not be confirmed.";
@@ -2157,11 +2157,12 @@
       }
       return value.message || value.attachmentIds?.length ? value : null;
     };
-    const store = assets.createDurableAttemptStore?.({storage, key: `workspace-portal.protected-direct.${key}`, decode});
+    const attemptStore = target => target ? assets.createDurableAttemptStore?.({storage, key: `workspace-portal.protected-direct.${target}`, decode}) : null;
+    let store = attemptStore(key);
     let attempts = store?.load(), attempt = attempts?.[0] || null;
     let blocked = !attempts, active = null, draftGeneration = 0, uploads = null;
     const show = (message, warning = Boolean(message)) => renderComposerStatus(notice, message, warning);
-    if (blocked && form) show(storageError);
+    if (blocked && form && key) show(storageError);
     else if (attempt) {
       if (textarea && !textarea.value && !attempt.action && !attempt.plan) textarea.value = attempt.message;
       show(unknown);
@@ -2302,13 +2303,41 @@
       submit: () => submit(false), queue: () => submit(false, "followUp"),
     });
     check.addEventListener("click", () => { void submit(true); });
-    if (form && uploadClient) uploads = mountComposerUploads(form, assets, {
-      client: uploadClient,
-      storageKey: `workspace-portal.protected-uploads.${key}`,
-      onChange: update,
-    });
+    const leadKey = key;
+    const leadPlaceholder = textarea?.placeholder ?? "";
+    const leadUploads = () => {
+      const selected = new URLSearchParams(browser.location?.search).getAll("member");
+      if (form && uploadClient && key === leadKey && (selected.length === 0 || selected.length === 1 && selected[0] === "lead")) uploads = mountComposerUploads(form, assets, {
+        client: uploadClient,
+        storageKey: `workspace-portal.protected-uploads.${key}`,
+        onChange: update,
+      });
+    };
+    const drafts = new Map();
+    const selectTarget = (nextKey, nextClient) => {
+      if (nextKey === key) { client = nextClient; return; }
+      if (key && textarea) drafts.set(key, textarea.value);
+      pause();
+      uploads?.destroy();
+      uploads = null;
+      key = nextKey;
+      client = nextClient;
+      store = attemptStore(key);
+      attempts = store?.load();
+      attempt = attempts?.[0] || null;
+      blocked = !attempts;
+      if (textarea) {
+        textarea.value = drafts.get(key) ?? attempt?.message ?? "";
+        textarea.placeholder = key === leadKey ? leadPlaceholder : "Send a message…";
+      }
+      draftGeneration++;
+      show(attempt ? unknown : key && blocked ? storageError : "");
+      leadUploads();
+      update();
+    };
+    leadUploads();
     update();
-    return {update, pause, mutateQueue: mutation => submit(false, "", mutation),
+    return {update, pause, selectTarget, mutateQueue: mutation => submit(false, "", mutation),
       implementPlan: plan => submit(false, "", null, plan)};
   };
 
@@ -3703,8 +3732,10 @@
     const transcript = paging || memberSelect ? page.getElementById("transcript") : null;
     const memberScopes = new Map(Array.from(memberSelect?.options || []).filter(option =>
       /^[0-9a-f]{64}$/.test(option.dataset.memberScope || "")).map(option => [option.value, option.dataset.memberScope]));
+    const memberDirectKeys = new Map(Array.from(memberSelect?.options || []).filter(option =>
+      /^[0-9a-f]{64}$/.test(option.dataset.memberDirectKey || "")).map(option => [option.value, option.dataset.memberDirectKey]));
     if (memberSelect) memberSelect.closest("label").hidden = !memberScopes.size;
-    let member = null;
+    let member = null, memberFrontier = "";
     let retired = false, navigating = false, goalView = null, protectedSettings = null;
     const stopAvailable = Boolean(page.getElementById("interrupt"));
     const client = createProtectedLeadClient({slug, scope, paging, direct, composer: composerEnabled, stop: stopAvailable,
@@ -3721,9 +3752,20 @@
       return request(`${apiPath(slug, operation)}?${params}`, {
         signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
         headers: {"X-Workspace-Conversation-Scope": target.scope}, readControllerAttached: operation === "team-stats",
+        readSendFrontier: operation === "team-stats",
       });
     };
     const memberClient = target => ({
+      message(attempt, retry, signal) {
+        if (member !== target || !target.scope || !memberDirectKeys.has(target.address)) throw changedHistory;
+        const id = encodeURIComponent(`${slug}~${target.address}`);
+        return request(`/codex/conversations/${id}/message`, {
+          method: "POST", expectedStatus: 202, signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+          readControllerBusy: !retry,
+          headers: {"X-Workspace-Conversation-Scope": target.scope, "X-Workspace-Send-Frontier": attempt.selection},
+          body: JSON.stringify({message: attempt.message, clientUserMessageId: attempt.id, retry}),
+        });
+      },
       async threadPage({cursor, signal}) {
         if (!target.scope) throw changedHistory;
         const result = await readMember("team-thread", target, signal, cursor);
@@ -3823,6 +3865,7 @@
     };
     const clear = (keepActivity = false) => {
       pauseHistoryReads();
+      memberFrontier = "";
       if (!keepActivity) { activitySnapshot = null; stop?.invalidate(); }
       queueView?.clear();
       if (historyVisible) { reads.resume(); roomReads.resume(); }
@@ -4391,10 +4434,18 @@
     const activityClient = client.activity && {...client, async activity(signal) {
       const selected = member;
       if (!selected) return client.activity(signal);
-      const result = await readMember("team-stats", selected, signal);
-      const row = result?.members?.length === 1 ? result.members[0] : null;
-      if (row?.address !== selected.address || row.snapshot?.threadId !== selected.scope) throw new Error("Conversation backend is unavailable");
-      return {...row.snapshot, [protectedControllerAttached]: result[protectedControllerAttached]};
+      try {
+        const result = await readMember("team-stats", selected, signal);
+        const row = result?.members?.length === 1 ? result.members[0] : null;
+        if (member !== selected || signal?.aborted || row?.address !== selected.address || row.snapshot?.threadId !== selected.scope) throw changedHistory;
+        const offer = result[protectedSendFrontier];
+        memberFrontier = row.snapshot.currentState === "idle" && /^[0-9a-f]{64}$/.test(offer || "") ? offer : "";
+        composer?.update();
+        return {...row.snapshot, [protectedControllerAttached]: result[protectedControllerAttached]};
+      } catch (error) {
+        if (member === selected && !signal?.aborted) { memberFrontier = ""; composer?.update(); }
+        throw error;
+      }
     }};
     stop = mountProtectedStop({page, browser, client: activityClient || client, view: composerView, currentScope: activeConversation,
       canStop: leadConversation, consume, refresh: () => sync?.retry(),
@@ -4494,27 +4545,29 @@
         assets.renderConnectionStatus(notice, state, refresh);
       },
     });
-    if (direct) {
-      const current = leadConversation;
+    if (direct || memberDirectKeys.size) {
+      const current = () => member ? activeConversation() && Boolean(member.scope && memberDirectKeys.get(member.address)) : direct && leadConversation();
       const uploadClient = page.getElementById("message-uploads") && assets.createUploadClient &&
         assets.createUploadClient(`/uploads/s-${encodeURIComponent(slug)}`, {
           fetch: (path, options) => {
-            if (!current()) return Promise.reject(Object.assign(new Error("File is unavailable"), {status: 403}));
+            if (!leadConversation()) return Promise.reject(Object.assign(new Error("File is unavailable"), {status: 403}));
             const headers = new Headers(options.headers);
             headers.set("X-Workspace-Conversation-Scope", scope);
             return fetchRequest(path, {...options, headers});
           },
           XMLHttpRequest: browser.XMLHttpRequest ? class extends browser.XMLHttpRequest {
             send(content) {
-              if (!current()) { this.dispatchEvent(new Event("abort")); return; }
+              if (!leadConversation()) { this.dispatchEvent(new Event("abort")); return; }
               this.setRequestHeader("X-Workspace-Conversation-Scope", scope);
               return super.send(content);
             }
           } : undefined,
         });
       composer = mountProtectedDirectComposer({
-        page, browser, client, assets, key: directKey, currentScope: current, ownsScope: () => !retired && boundScope(), uploadClient,
-        frontier: () => displayedFrontier, composerOffers: composerEnabled ? () => activeOffers : null, consume, refresh,
+        page, browser, client, assets, key: directKey, currentScope: current, ownsScope: () => !retired && boundScope(), uploadClient, memberDirect: memberDirectKeys.size > 0,
+        frontier: () => member ? memberFrontier : displayedFrontier,
+        composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
+        consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh,
       });
       if (composerEnabled) {
         queueView = mountProtectedQueue({page, browser, assets, client, currentScope: leadConversation, composer: () => composer,
@@ -4586,6 +4639,10 @@
       const address = requested.length === 0 ? "lead" : requested.length === 1 ? requested[0] : "";
       if (address === (member?.address ?? "lead")) return;
       member = address === "lead" ? null : {address, scope: memberScopes.get(address)};
+      memberFrontier = "";
+      const memberKey = member?.scope && memberDirectKeys.get(address);
+      conversationPanel?.toggleAttribute("data-protected-member-composer", Boolean(memberKey));
+      composer?.selectTarget(member ? memberKey || "" : directKey, member ? memberClient(member) : client);
       page.dispatchEvent(new browser.CustomEvent("session-transcript-filter-change", {detail: member ? "" : filter}));
       if (memberSelect) memberSelect.value = address;
       conversationPanel?.toggleAttribute("data-protected-member", Boolean(member));

@@ -562,9 +562,9 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 			Request: sessionview.PrepareShutdownRequest{Owner: ready.Caller.Owner, RequestID: requestID, Watermark: archiveShutdownWatermark(cut)}})
 	}
 	caller := (&SnajpagentTeamScope{Custody: lead}).leadCaller()
-	plan, err := readArchiveTeamAttempts(ctx, store, roster, caller, leadSample.Journal, leadSample.InitialRequestID, leadSample.ControlGroup, roleProofs,
+	plan, err := readArchiveTeamAttempts(ctx, store, roster, caller, leadSample.Journal, leadSample.InitialRequestID, leadSample.ControlGroup, roleProofs, leadSample.ReceiptSHA256,
 		func(ctx context.Context, row inputdelivery.ManagedAttempt) (inputdelivery.ManagedInputProof, error) {
-			return lookupArchiveTeamAttempt(ctx, row, roster, cuts, leadSample.ControlGroup, check)
+			return lookupArchiveTeamAttempt(ctx, row, roster, cuts, leadSample.ControlGroup, leadSample.ReceiptSHA256, check)
 		}, leadContinuity)
 	if err != nil {
 		return SnajpagentArchiveCohort{}, zeroPlan, err

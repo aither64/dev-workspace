@@ -127,7 +127,8 @@ func (inv *retainedInventory) verifyArchivedCommunication(cuts map[agentbackend.
 			if hasProof {
 				chain = append(chain, issuer.proof)
 			}
-			if team, exists := inv.cohorts[id]; exists {
+			team, cohort := inv.cohorts[id]
+			if cohort {
 				rev = 3
 				caller := teamruntime.SnajpagentTeamCaller{Session: ref.Session, Incarnation: ref.Incarnation, Member: "lead",
 					Owner: sessionview.Identity{SessionID: sample.Owner.SessionID, InstanceID: sample.Owner.InstanceID},
@@ -152,7 +153,7 @@ func (inv *retainedInventory) verifyArchivedCommunication(cuts map[agentbackend.
 				Spec: sessionlaunch.Spec{InitialOperationID: sample.InitialRequestID},
 			}
 			proof := SnajpagentReceiptAdmission{ExpectedReceiptID: sample.ReceiptID, ExpectedReceiptSHA256: sample.ReceiptSHA256}
-			seq, err := readSnajpagentArchiveDirectCut(inv.ctx, store, SnajpagentReceiptScope{}, ref, custody, proof, stop.Settled{}, nil, chain...)
+			seq, err := readSnajpagentArchiveDirectCut(inv.ctx, store, SnajpagentReceiptScope{}, ref, custody, proof, stop.Settled{}, nil, cohort, chain...)
 			if err != nil || seq > sample.Journal.Sequence {
 				return retainedInventoryUnsafe
 			}

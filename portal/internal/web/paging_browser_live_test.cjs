@@ -1124,6 +1124,87 @@ async function checkProtectedMember(page, baseURL, slug) {
   assert.deepEqual(errors, []);
 }
 
+async function checkProtectedMemberDirect(page, baseURL, slug) {
+  const scopes = {implementer0: "a".repeat(64), implementer1: "b".repeat(64)};
+  const offers = {implementer0: "1".repeat(64), implementer1: "2".repeat(64)};
+  const lead = "3".repeat(32);
+  const calls = [];
+  const sent = Promise.withResolvers(), delayed = Promise.withResolvers();
+  const history = (threadId, status) => ({threadId, status, entries: [], hasOlder: false, olderCursor: null});
+  const activity = threadId => ({threadId, currentState: "idle", currentTurnId: "", observedAtMs: Date.now()});
+  await page.route("**/thread/page**", route => route.fulfill({json: history(lead, "idle"),
+    headers: {"X-Workspace-Send-Frontier": "f".repeat(64)}}));
+  await page.route("**/activity", route => route.fulfill({json: activity(lead)}));
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  const member = request => new URL(request.url()).searchParams.get("member");
+  await page.route("**/team-thread?**", route => {
+    const address = member(route.request());
+    return route.fulfill({json: {member: address, transcript: history(scopes[address], "unknown")}});
+  });
+  await page.route("**/team-stats?**", route => {
+    const address = member(route.request());
+    return route.fulfill({json: {members: [{address, snapshot: activity(scopes[address])}]},
+      headers: {"X-Workspace-Send-Frontier": offers[address]}});
+  });
+  await page.route("**/message", async route => {
+    const request = route.request(), address = new URL(request.url()).pathname.split("~")[1]?.split("/")[0];
+    assert.ok(address in scopes);
+    assert.equal(request.headers()["x-workspace-conversation-scope"], scopes[address]);
+    assert.equal(request.headers()["x-workspace-send-frontier"], offers[address]);
+    const body = request.postDataJSON();
+    calls.push({address, body});
+    if (!body.retry && address === "implementer0") {
+      sent.resolve();
+      await delayed.promise;
+    }
+    await route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}})
+      .catch(error => { if (body.retry || address !== "implementer0") throw error; });
+  });
+  await page.goto(`${baseURL}/${slug}/`);
+  const picker = page.locator("#codex-member"), editor = page.locator("#message-form textarea");
+  const send = page.getByRole("button", {name: "Send", exact: true}), check = page.locator("#message-check-delivery");
+  await editor.fill("Lead draft");
+  await picker.selectOption("implementer0");
+  await expect(editor).toHaveValue("");
+  await expect(page.locator("#interrupt")).toBeHidden();
+  await expect(page.locator("#message-queue")).toBeHidden();
+  await expect(page.locator("#codex-settings-open")).toBeHidden();
+  await editor.fill("Only first member");
+  await expect(send).toBeEnabled();
+  await send.click();
+  await sent.promise;
+  await picker.selectOption("implementer1");
+  await expect(editor).toHaveValue("");
+  await expect(check).toBeHidden();
+  await editor.fill("Only second member");
+  delayed.resolve();
+  await expect(editor).toHaveValue("Only second member");
+  await send.click();
+  await expect(editor).toHaveValue("");
+  await picker.selectOption("lead");
+  await expect(editor).toHaveValue("Lead draft");
+  await expect(check).toBeHidden();
+  await picker.selectOption("implementer0");
+  await expect(editor).toHaveValue("Only first member");
+  await expect(check).toBeVisible();
+  await expect(send).toBeDisabled();
+  await check.click();
+  await expect(editor).toHaveValue("");
+  assert.deepEqual(calls.map(({address, body}) => [address, body.message, body.retry]), [
+    ["implementer0", "Only first member", false],
+    ["implementer1", "Only second member", false],
+    ["implementer0", "Only first member", true],
+  ]);
+  assert.equal(calls[0].body.clientUserMessageId, calls[2].body.clientUserMessageId);
+  assert.notEqual(calls[0].body.clientUserMessageId, calls[1].body.clientUserMessageId);
+  await page.goto(`${baseURL}/${slug}/?member-send-only=1`);
+  await expect(editor).toBeHidden();
+  await expect(page.locator("#interrupt")).toBeVisible();
+  await picker.selectOption("implementer1");
+  await expect(editor).toBeVisible();
+  await expect(page.locator("#interrupt")).toBeHidden();
+}
+
 async function checkPostSendStop(page, baseURL, slug, order) {
   const turn = "a".repeat(32), sendFrontier = "b".repeat(64), stopFrontier = "c".repeat(32);
   const sends = [], stops = [];
@@ -1523,6 +1604,12 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
         finally { await page.close(); }
       }
       console.log("Mounted Member selector verified scoped History and Activity, stale replies, non-ready refusal and retained lead draft at both widths");
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "member-direct") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedMemberDirect(page, baseURL, protectedSlug);
+      console.log("Mounted member Send and receipt lookup stayed on the selected conversation");
       return;
     }
     if (protectedSlug && process.argv[4] === "public-v1") {

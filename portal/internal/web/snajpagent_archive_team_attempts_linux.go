@@ -10,6 +10,7 @@ import (
 	"errors"
 	"reflect"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -36,7 +37,7 @@ type archiveTeamLookup func(context.Context, inputdelivery.ManagedAttempt) (inpu
 // claims and intent stay frozen on both sides of the lifecycle fence.
 func readArchiveTeamAttempts(ctx context.Context, store *inputdelivery.ManagedStore, roster teamruntime.SnajpagentRoster,
 	lead teamruntime.SnajpagentTeamCaller, leadCut ownerlaunch.StoppedJournalSnapshot, leadInitial, cgroup string,
-	members map[string]teamruntime.SnajpagentLifecycleMember, lookup archiveTeamLookup,
+	members map[string]teamruntime.SnajpagentLifecycleMember, receiptSHA string, lookup archiveTeamLookup,
 	continuity ...sessionlaunch.WriterContinuity,
 ) (archiveTeamAttempts, error) {
 	var plan archiveTeamAttempts
@@ -56,6 +57,24 @@ func readArchiveTeamAttempts(ctx context.Context, store *inputdelivery.ManagedSt
 				return row.Claim != nil && row.Claim.RequestID != leadInitial && record(row, leadCut.Sequence)
 			}, continuity...)
 		if err != nil {
+			return err
+		}
+		receipt := SnajpagentReceiptAdmission{ExpectedReceiptID: roster.RootCreationID, ExpectedReceiptSHA256: receiptSHA}
+		if err := store.ReadDirect(ctx, roster.Scope(), func(row inputdelivery.ManagedAttempt) bool {
+			if row.Key.Member == "lead" {
+				return true
+			}
+			member, exists := members[row.Key.Member]
+			if !exists {
+				return false
+			}
+			interval, ok := snajpagentMemberDirectInterval(row, member.Continuity, member.Cut)
+			if !ok {
+				return false
+			}
+			_, err := snajpagentMemberDirectReceipt(row, snajpagentMemberDirectRef(member.Ready), interval.Owner, receipt)
+			return err == nil && record(row, member.Cut)
+		}); err != nil {
 			return err
 		}
 		return store.ReadTeamLifecycle(ctx, roster.Scope(), inputdelivery.ManagedIRC, func(row inputdelivery.ManagedAttempt) bool {
@@ -239,7 +258,7 @@ func archiveTeamTerminal(row inputdelivery.ManagedAttempt) bool {
 }
 
 func lookupArchiveTeamAttempt(ctx context.Context, row inputdelivery.ManagedAttempt, roster teamruntime.SnajpagentRoster,
-	cuts map[string]ownerlaunch.StoppedJournalSnapshot, cgroup string, check func(context.Context) error,
+	cuts map[string]ownerlaunch.StoppedJournalSnapshot, cgroup, receiptSHA string, check func(context.Context) error,
 ) (_ inputdelivery.ManagedInputProof, result error) {
 	var zero inputdelivery.ManagedInputProof
 	address := row.Key.Member
@@ -271,6 +290,26 @@ func lookupArchiveTeamAttempt(ctx context.Context, row inputdelivery.ManagedAtte
 	if row.Key.Kind == inputdelivery.ManagedReport {
 		proof, err := teamruntime.LookupSnajpagentLifecycleReport(ctx, client, row)
 		return proof, errors.Join(err, peer(ctx), check(ctx))
+	}
+	if row.Key.Kind == inputdelivery.ManagedDirect {
+		for _, member := range roster.Members {
+			if member.Selection.Address != address || member.Ready == nil || member.Ready.Startup == nil {
+				continue
+			}
+			ref := agentbackend.ConversationRef{Session: roster.Scope(), Backend: snajpagentNewBackend,
+				Member: address, Incarnation: member.Incarnation, NativeID: cut.Owner.SessionID}
+			saved, err := snajpagentMemberDirectReceipt(row, ref, cut.Owner, SnajpagentReceiptAdmission{
+				ExpectedReceiptID: roster.RootCreationID, ExpectedReceiptSHA256: receiptSHA})
+			if err != nil {
+				return zero, err
+			}
+			observed, err := client.LookupDirectReceipt(ctx, saved.Request)
+			if err != nil || peer(ctx) != nil || check(ctx) != nil {
+				return zero, errors.Join(err, sessionlaunch.ErrHeld)
+			}
+			return snajpagentDirectProof(observed, saved.Request)
+		}
+		return zero, sessionlaunch.ErrHeld
 	}
 	receipt, err := client.LookupReceipt(ctx, row.Claim.RequestID)
 	if err != nil || receipt.RequestID != row.Claim.RequestID || peer(ctx) != nil || check(ctx) != nil {

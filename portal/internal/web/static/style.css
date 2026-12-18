@@ -451,6 +451,11 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .workspace-shell > .page { width: 100%; max-width: none; margin: 0; min-width: 0; min-height: 0; }
 .session-page > .notice { flex: none; margin: .6rem .8rem 0; }
 [data-protected-member] [data-protected-lead-only] { display: none; }
+#codex:not([data-protected-member]) [data-protected-member-form] :is(textarea, #message-send, #message-queue, #goal-strip, #goal-set, .composer-settings) { display: none; }
+[data-protected-member-composer] #message-form:not([hidden]),
+[data-protected-member-composer] #message-submission-status:not([hidden]) { display: block; }
+[data-protected-member-composer] #message-check-delivery:not([hidden]) { display: inline-flex; }
+[data-protected-member-composer] :is(#goal-strip, #goal-set, #message-uploads, #message-upload-controls, .composer-controls) { display: none; }
 .composer-context { flex: none; max-height: min(34dvh, 22rem); overflow-y: auto; overscroll-behavior: contain; }
 .composer-context > :last-child { margin-bottom: .6rem; }
 .codex-work { margin: .5rem 0; }

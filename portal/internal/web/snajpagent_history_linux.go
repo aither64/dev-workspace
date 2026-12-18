@@ -223,7 +223,14 @@ func (s *Server) resolveSnajpagentHistory(ctx context.Context, request conversat
 	defer readStage(ctx, "resolve")()
 	runtime := s.snajpagentHistory
 	slug, member, valid := parseTeamConversationID(request.ID)
-	if runtime == nil || !valid || member != "" || s.config.TransitionLock == "" {
+	if runtime == nil || !valid || s.config.TransitionLock == "" {
+		return target, sessionlaunch.ErrHeld
+	}
+	if member != "" {
+		if selected, ok := ctx.Value(snajpagentMemberDirectRequest{}).(snajpagentMemberDirectRequest); ok &&
+			request.Method == http.MethodPost && request.Mutation && request.Operation == "message" {
+			return s.resolveSnajpagentMemberDirect(ctx, slug, member, selected)
+		}
 		return target, sessionlaunch.ErrHeld
 	}
 	if request.Method == http.MethodPost && request.Mutation &&
@@ -641,6 +648,7 @@ type snajpagentProtectedSourceRequest struct {
 	turns                      bool
 	fork                       *history.ForkPageOrigin
 	continuity                 *history.ProtectedContinuity
+	memberDirect               func(context.Context, uint64) (*history.MemberDirectInputs, error)
 }
 
 type snajpagentPinnedHistory struct {
@@ -698,6 +706,13 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 		Conversation: request.ref, Pin: pin, PolicyRevision: request.policyRevision,
 		InitialSequence: request.initialSequence, InitialID: request.initialID, Startup: request.startup,
 		Continuity: request.continuity,
+	}
+	if request.memberDirect != nil {
+		admission.MemberDirect, err = request.memberDirect(ctx, snapshot.Sequence)
+		if err != nil {
+			pinned.close()
+			return snajpagentPinnedHistory{}, err
+		}
 	}
 	open := pool.ProtectedSource
 	if request.fork != nil {
@@ -981,8 +996,12 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if member != "" {
+		s.dispatchSnajpagentMemberDirect(w, req, handler, slug, member, operation)
+		return true
+	}
 	if handler == nil || s.snajpagentHistory.services.protected == nil ||
-		len(values) != 1 || member != "" || req.URL.ForceQuery ||
+		len(values) != 1 || req.URL.ForceQuery ||
 		req.URL.EscapedPath() != "/codex/conversations/"+slug+"/"+operation ||
 		(!send && !stop && !provider && !activity && !goalRead && !goalWrite && !goalPolicy && !queue && !queueMutation &&
 			(operation != "thread/page" || req.Method != http.MethodGet ||
@@ -1435,7 +1454,8 @@ func (r *snajpagentHistoryRuntime) protectedHandler(handler http.Handler) http.H
 		w.Header().Set("Cache-Control", "no-store")
 		grant := r.currentHistoryGrant(req.Context())
 		scope := req.Header.Values(snajpagentConversationScopeHeader)
-		if grant == nil || len(scope) != 1 || scope[0] != grant.scope {
+		_, memberSend := req.Context().Value(snajpagentMemberDirectRequest{}).(snajpagentMemberDirectRequest)
+		if !memberSend && (grant == nil || len(scope) != 1 || scope[0] != grant.scope) {
 			refuseSnajpagentHTTP(w, req, http.NotFound)
 			return
 		}
@@ -1443,7 +1463,7 @@ func (r *snajpagentHistoryRuntime) protectedHandler(handler http.Handler) http.H
 		_, send := req.Context().Value(snajpagentWebDirectKey{}).(string)
 		_, stop := req.Context().Value(snajpagentWebStopKey{}).(bool)
 		_, goal := req.Context().Value(snajpagentWebGoalWriteKey{}).(bool)
-		if (send || stop || goal) && snajpagentPrivateHTTP1(req) {
+		if (send || stop || goal || memberSend) && snajpagentPrivateHTTP1(req) {
 			transport = newSnajpagentHistoryTransport(w)
 		} else {
 			transport = snajpagentHistoryRequestTransport(w, req)

@@ -21,6 +21,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
@@ -144,12 +145,30 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 	identity.Generation = planDigest(policy + "\x00" + identity.Generation)
 	var continuity *history.ProtectedContinuity
 	var startup sessionview.StartupAnchor
+	var memberDirect func(context.Context, uint64) (*history.MemberDirectInputs, error)
+	var writers sessionlaunch.WriterContinuity
+	resumed := proof.Worker.PreviousOwner != (ownerlaunch.Owner{})
+	if proof.Startup != nil || resumed {
+		writers, err = op.memberWriterContinuity(ctx, address[0], proof)
+		if err != nil {
+			http.NotFound(w, r)
+			return true
+		}
+	}
 	if proof.Startup != nil {
 		startup = *proof.Startup
+		store, err := op.Delivery(ctx)
+		if err != nil {
+			http.NotFound(w, r)
+			return true
+		}
+		receipt := SnajpagentReceiptAdmission{ExpectedReceiptID: op.Roster.RootCreationID, ExpectedReceiptSHA256: grant.audience.receiptSHA256}
+		memberDirect = func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {
+			return readSnajpagentMemberDirectInputs(ctx, store, ref, writers, through, receipt)
+		}
 	}
-	if proof.Worker.PreviousOwner != (ownerlaunch.Owner{}) {
-		writers, err := op.memberWriterContinuity(ctx, address[0], proof)
-		if err != nil || len(writers.Intervals) < 2 || writers.FirstOwner.SessionID != member.Ready.SessionID ||
+	if resumed {
+		if len(writers.Intervals) < 2 || writers.FirstOwner.SessionID != member.Ready.SessionID ||
 			writers.FirstOwner.InstanceID != member.Ready.InstanceID || proof.FirstInput.RequestID != member.Ready.InputID {
 			http.NotFound(w, r)
 			return true
@@ -169,7 +188,7 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 		dotdir: identity.Directory, executable: filepath.Join(op.config.PackageRoot, "bin", "snajpagent"),
 		owner: proof.Worker.Owner, cgroup: op.Custody.Supervisor.ControlGroup, ref: ref,
 		policyRevision: policy, initialID: proof.FirstInput.RequestID, initialSequence: proof.FirstInput.Sequence,
-		paging: true, turns: turns, startup: startup, continuity: continuity,
+		paging: true, turns: turns, startup: startup, continuity: continuity, memberDirect: memberDirect,
 	})
 	if err != nil {
 		http.NotFound(w, r)
@@ -310,7 +329,7 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 			return err
 		}
 		defer client.Close()
-		snapshot, attached, err := readSnajpagentMemberActivity(sample, client, peer, dotdir, executable, owner, group, scopes[0])
+		snapshot, state, attached, err := readSnajpagentMemberActivity(sample, client, peer, dotdir, executable, owner, group, scopes[0])
 		if err != nil {
 			return err
 		}
@@ -321,6 +340,17 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		row.Snapshot = &snapshot
 		if attached != "" {
 			w.Header().Set(snajpagentControllerAttachedHeader, attached)
+		}
+		if attached == "0" {
+			// A send offer is optional and its status proof must leave time
+			// for publishing the independently admitted Activity sample.
+			deadline, _ := sample.Deadline()
+			offerCtx, cancel := context.WithDeadline(sample, deadline.Add(-150*time.Millisecond))
+			offer := s.snajpagentMemberDirectOffer(offerCtx, op, proof, client, state, scopes[0])
+			cancel()
+			if offer != "" {
+				w.Header().Set(snajpagentSendFrontierHeader, offer)
+			}
 		}
 		s.publishSnajpagentTeamJSON(sample, w, map[string]any{"members": []teamActivity{row}}, recheck)
 		return nil
@@ -348,13 +378,13 @@ func withSnajpagentMemberActivitySample(ctx context.Context,
 
 func readSnajpagentMemberActivity(ctx context.Context, client *sessionview.Client, peer func(context.Context) error,
 	dotdir, executable string, owner ownerlaunch.Owner, group, scope string,
-) (backend.ActivitySnapshot, string, error) {
+) (backend.ActivitySnapshot, sessionview.State, string, error) {
 	state, err := client.NextState(ctx)
 	snapshot, proved := snajpagentActivitySnapshot(state, client.Identity(), scope)
 	if err != nil || !proved || peer == nil || client.Identity() != (sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}) {
-		return backend.ActivitySnapshot{}, "", sessionview.ErrIdentity
+		return backend.ActivitySnapshot{}, sessionview.State{}, "", sessionview.ErrIdentity
 	}
-	return snapshot, sampleSnajpagentController(ctx, dotdir, executable, owner, group), nil
+	return snapshot, state, sampleSnajpagentController(ctx, dotdir, executable, owner, group), nil
 }
 
 // The protected lead already holds registered transition, runtime and Team
@@ -384,6 +414,10 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 			row.State, row.StateLabel = "ready", "ready"
 			row.Scope = s.snajpagentTeamMemberScope(&roster, member, lead.custody.Owner.InstanceID)
 			row.ProtectedHistory = true
+			if member.Ready.Startup != nil && roster.RoomIRC != nil && s.snajpagentProtectedDirect() {
+				row.DirectKey = inputdelivery.Digest([]string{"member-direct-browser-v1", roster.SessionIncarnation, member.Incarnation})
+				data.ProtectedMemberSend = true
+			}
 		}
 		view.Rows = append(view.Rows, row)
 	}
@@ -483,6 +517,17 @@ func (s *Server) serveSnajpagentArchivedMember(ctx context.Context, w http.Respo
 		admission := history.StoppedProtectedAdmission{Conversation: ref, Identity: id, Journal: cut,
 			PolicyRevision: policy, InitialID: seal.FirstInput.RequestID, InitialSequence: seal.FirstInput.Sequence,
 			Turns: s.snajpagentLiveActivity(), Continuity: continuity, Startup: seal.Startup}
+		if seal.Startup.Valid() {
+			store, err := openSnajpagentArchiveDelivery(ctx, archived.audience.receipt, 2, archived.recheck)
+			if err != nil {
+				break
+			}
+			receipt := SnajpagentReceiptAdmission{ExpectedReceiptID: roster.RootCreationID, ExpectedReceiptSHA256: archived.record.LeadCut().ReceiptSHA256}
+			admission.MemberDirect, err = readSnajpagentMemberDirectInputs(ctx, store, ref, writers, cut.Sequence, receipt)
+			if errors.Join(err, store.Close(context.WithoutCancel(ctx))) != nil {
+				break
+			}
+		}
 		reader, err := grant.helpers.OpenStoppedProtectedReader(ctx, admission, runtime.key,
 			func(ctx context.Context, current history.StoppedProtectedAdmission) error {
 				if current != admission || archived.recheck(ctx) != nil || s.checkSnajpagentTeamOperator(ctx, r) != nil {

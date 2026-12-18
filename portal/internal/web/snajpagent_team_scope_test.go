@@ -269,7 +269,7 @@ func TestSnajpagentMemberActivitySamplesAfterSelectedProof(t *testing.T) {
 				}
 				defer client.Close()
 				recheck := func(ctx context.Context) error { return ctx.Err() }
-				snapshot, _, err := readSnajpagentMemberActivity(native, client, recheck, "", "", selected.Worker.Owner, "", "selected-member-scope")
+				snapshot, _, _, err := readSnajpagentMemberActivity(native, client, recheck, "", "", selected.Worker.Owner, "", "selected-member-scope")
 				if err != nil || snapshot.ThreadID != "selected-member-scope" || snapshot.CurrentState != "idle" {
 					t.Fatalf("read selected-member activity = %+v, %v", snapshot, err)
 				}

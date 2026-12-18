@@ -40,6 +40,15 @@ type ProtectedAdmission struct {
 	InitialID       string
 	Startup         sessionview.StartupAnchor
 	Continuity      *ProtectedContinuity
+	MemberDirect    *MemberDirectInputs
+}
+
+// MemberDirectInputs are committed plain input receipts independently joined
+// to this peer's Startup and writer intervals by the caller.
+type MemberDirectInputs map[uint64]MemberDirectInput
+
+type MemberDirectInput struct {
+	Request, Instance string
 }
 
 // ForkProtectedAdmission identifies one child source without fabricating an
@@ -64,6 +73,7 @@ type StoppedProtectedAdmission struct {
 	Fork            *ForkPageOrigin
 	Turns           bool
 	Continuity      *ProtectedContinuity
+	MemberDirect    *MemberDirectInputs
 }
 
 // StoppedProtectedReader owns one pin. Close after the bounded read and any
@@ -103,6 +113,7 @@ func (p *HelperPool) OpenStoppedProtectedReader(ctx context.Context, admission S
 		return nil, err
 	}
 	source.continuity = admission.Continuity
+	source.memberDirect = admission.MemberDirect
 	protected := &ProtectedSource{source: source}
 	reader, err := NewReader(View{
 		Identity: admission.Identity, Conversation: admission.Conversation, Watermark: scope.watermark(), Status: "idle",
@@ -373,6 +384,7 @@ func (p *HelperPool) openPinnedProtectedSource(admission ProtectedAdmission, sco
 		source.checkPagingPin = pin.Recheck
 	}
 	source.continuity = admission.Continuity
+	source.memberDirect = admission.MemberDirect
 	return &ProtectedSource{source: source, pin: pin}, nil
 }
 
@@ -893,7 +905,8 @@ type protectedPagingRequest struct {
 	Timing    uint8
 
 	// This proof is held by Go admission and never serialized to the helper.
-	continuity *ProtectedContinuity
+	continuity   *ProtectedContinuity
+	memberDirect *MemberDirectInputs
 }
 
 func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
@@ -1061,7 +1074,7 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 	}
 	req := protectedPagingRequest{
 		Watermark: helperWatermark(current), Instance: scope.source.Owner.InstanceID, Initial: scope.initial, Startup: scope.startup,
-		Sealed: helperWatermark(scope.sealed), continuity: source.continuity,
+		Sealed: helperWatermark(scope.sealed), continuity: source.continuity, memberDirect: source.memberDirect,
 		Fork:      scope.fork,
 		Directory: protectedIdentity(scope.source.Directory), Journal: protectedIdentity(scope.source.Journal),
 		Through: frozen.Sequence,
@@ -1207,6 +1220,7 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 func echoesProtectedPaging(raw json.RawMessage, want protectedPagingRequest) bool {
 	var got protectedPagingRequest
 	want.continuity = nil
+	want.memberDirect = nil
 	// The v2 pair digest is for local row validation. The helper echoes
 	// the original seed digest and the other wire fields.
 	want.Fork.PairSHA256 = ""

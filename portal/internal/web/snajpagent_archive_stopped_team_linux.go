@@ -205,7 +205,12 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 				ref := archiveCommunicationRef(sample)
 				cut := record.Cohort.memberCut(i)
 				ref.Member, ref.Incarnation, ref.NativeID = address, m.Worker.Worker.MemberIncarnation, cut.Owner.SessionID
-				if err := proveSnajpagentStoppedProtectedPage(ctx, ref, cut, writers, m.FirstInput.Sequence, m.FirstInput.RequestID, nil, pageCheck); err != nil {
+				receipt := SnajpagentReceiptAdmission{ExpectedReceiptID: sample.ReceiptID, ExpectedReceiptSHA256: sample.ReceiptSHA256}
+				inputs, err := readSnajpagentMemberDirectInputs(ctx, store, ref, writers, cut.Sequence, receipt)
+				if err != nil {
+					return err
+				}
+				if err := proveSnajpagentStoppedProtectedPage(ctx, ref, cut, writers, m.FirstInput.Sequence, m.FirstInput.RequestID, nil, pageCheck, inputs); err != nil {
 					return err
 				}
 			}
@@ -386,7 +391,7 @@ func checkSnajpagentArchiveCohortAttempts(ctx context.Context, scope SnajpagentR
 	if err != nil {
 		return err
 	}
-	if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, files, continuity); err != nil {
+	if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, files, true, continuity); err != nil {
 		return err
 	}
 	store, err := openSnajpagentArchiveDelivery(ctx, scope, 2, check)
@@ -463,7 +468,7 @@ func checkArchiveTeamAttemptCut(ctx context.Context, store *inputdelivery.Manage
 			Member: m, Original: original, Ready: ready, Continuity: proof, Cut: record.Cohort.memberCut(i).Sequence,
 		}
 	}
-	plan, err := readArchiveTeamAttempts(ctx, store, roster, caller, sample.Journal, sample.InitialRequestID, sample.ControlGroup, roles, nil, chain...)
+	plan, err := readArchiveTeamAttempts(ctx, store, roster, caller, sample.Journal, sample.InitialRequestID, sample.ControlGroup, roles, sample.ReceiptSHA256, nil, chain...)
 	if err != nil || plan.Digest != record.Cohort.AttemptsSHA256 || len(plan.retire) > 0 {
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}

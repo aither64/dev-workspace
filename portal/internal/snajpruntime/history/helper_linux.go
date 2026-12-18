@@ -112,6 +112,7 @@ type helperSource struct {
 	startup        []byte
 	pagingBound    Watermark
 	continuity     *ProtectedContinuity
+	memberDirect   *MemberDirectInputs
 	checkPagingPin func(context.Context) error
 	liveNewest     bool
 	liveOlder      bool

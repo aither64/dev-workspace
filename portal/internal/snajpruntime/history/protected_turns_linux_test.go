@@ -31,7 +31,7 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 		tool   = "event/17/tool_started"
 	)
 	for _, name := range []string{
-		"mixed", "initial v4", "annotated initial", "annotation on terminal", "empty advancing", "irc", "peer oldest IRC", "peer oldest goal", "no negotiation", "wrong envelope", "wrong initial", "duplicate group",
+		"mixed", "initial v4", "annotated initial", "annotation on terminal", "empty advancing", "irc", "peer oldest IRC", "peer oldest goal", "peer oldest direct", "peer wrong direct issuer", "peer unproved direct", "no negotiation", "wrong envelope", "wrong initial", "duplicate group",
 		"overlap", "wrong role", "wrong queue source", "wrong steer source", "tool payload", "assistant starts at one",
 		"normal without final", "before includes receipt", "wrong end", "missing groups",
 		"final answer", "final answer absent", "final answer missing", "final answer older group",
@@ -134,6 +134,20 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 					last["kind"] = "direct"
 					last["input"] = map[string]any{"seq": 15, "source": "irc"}
 				}
+			case "peer oldest direct", "peer wrong direct issuer", "peer unproved direct":
+				req.Initial = protectedInitial{}
+				req.Startup = sessionview.StartupAnchor{Sequence: 1, End: 1010, SHA256: digest, ContextSHA256: strings.Repeat("a", 64)}
+				receipt := MemberDirectInput{Request: requestID, Instance: instance}
+				if name == "peer wrong direct issuer" {
+					receipt.Instance = strings.Repeat("c", 32)
+				}
+				if name != "peer unproved direct" {
+					req.memberDirect = &MemberDirectInputs{7: receipt}
+				}
+				last["start"], last["kind"] = 7, "direct"
+				last["input"] = first["input"]
+				last["items"] = []map[string]any{item(7, direct, "user"), item(22, final+"/0", "assistant")}
+				reply["request"], reply["proofs"], reply["rows"] = req, []map[string]any{last}, []map[string]string{rows[0], rows[5]}
 			case "no negotiation":
 				req.Turns = 0
 				reply["request"] = req
@@ -203,7 +217,7 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 				if entries[0].Timestamp != rows[0]["timestamp"] || entries[5].Timestamp != rows[5]["timestamp"] || entries[1].Timestamp != "" {
 					t.Fatalf("strict timestamp projection = %+v", entries)
 				}
-			case "initial v4", "annotated initial":
+			case "initial v4", "annotated initial", "peer oldest direct":
 				want := ProtectedTurnInput{Sequence: 7, Request: requestID}
 				if name == "annotated initial" {
 					want.PrivateInputSHA256 = digest

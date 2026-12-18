@@ -747,14 +747,15 @@ func (op *snajpagentWebDirect) publishSend(ctx context.Context, result backend.S
 }
 
 type snajpagentDirectDelivery struct {
-	intent    snajpagentDirectIntent
-	key       inputdelivery.ManagedKey
-	access    snajpagentDirectAccess
-	uploads   *uploads.Store
-	admission SnajpagentReceiptAdmission
-	store     *inputdelivery.ManagedStore
-	checkRead func(context.Context) error
-	recheck   func(context.Context) error
+	intent          snajpagentDirectIntent
+	key             inputdelivery.ManagedKey
+	access          snajpagentDirectAccess
+	uploads         *uploads.Store
+	admission       SnajpagentReceiptAdmission
+	store           *inputdelivery.ManagedStore
+	checkRead       func(context.Context) error
+	recheck         func(context.Context) error
+	bindingRevision uint64
 }
 
 type snajpagentDirectIntentDetail struct {
@@ -771,6 +772,10 @@ type snajpagentDirectIntentDetail struct {
 
 func (d snajpagentDirectDelivery) reservation(id string, generation uint64) inputdelivery.ManagedAttempt {
 	owner := d.access.Owner
+	revision := d.bindingRevision
+	if revision == 0 {
+		revision = 3
+	}
 	// Flat canonical detail extends the indexed native identity with the
 	// process and exact accepted receipt that qualified it.
 	detail, _ := json.Marshal(snajpagentDirectIntentDetail{
@@ -782,7 +787,7 @@ func (d snajpagentDirectDelivery) reservation(id string, generation uint64) inpu
 		Schema: 1, Key: d.key,
 		Intent: inputdelivery.ManagedIntent{
 			Caller: d.key.Member, Target: d.key.Conversation, Incarnation: d.intent.Recipient.Incarnation,
-			BindingRevision: 3, Selection: d.intent.Selection, Operation: d.intent.BrowserID,
+			BindingRevision: revision, Selection: d.intent.Selection, Operation: d.intent.BrowserID,
 			Mode: inputdelivery.ManagedDirect, Wire: d.intent.Text, ControllerGeneration: generation,
 			Frontier: inputdelivery.ManagedFrontier(d.intent.Frontier), TextSHA256: inputdelivery.ManagedTextSHA256(d.intent.Text), Detail: detail,
 		},

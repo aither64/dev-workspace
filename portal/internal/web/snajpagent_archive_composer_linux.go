@@ -309,7 +309,7 @@ func checkArchivedComposerCut(ctx context.Context, store *inputdelivery.ManagedS
 }
 
 func checkSnajpagentArchiveDeliveries(ctx context.Context, scope SnajpagentReceiptScope, sample SnajpagentArchiveSample,
-	check func(context.Context) error, files *snajpagentArchiveFiles, continuity ...sessionlaunch.WriterContinuity,
+	check func(context.Context) error, files *snajpagentArchiveFiles, cohort bool, continuity ...sessionlaunch.WriterContinuity,
 ) error {
 	if err := checkSnajpagentArchiveCommunication(ctx, scope.UserStateRoot, sample); err != nil {
 		return err
@@ -331,7 +331,7 @@ func checkSnajpagentArchiveDeliveries(ctx context.Context, scope SnajpagentRecei
 	ref := archiveCommunicationRef(sample)
 	lead := sessionlaunch.LeadCustody{Owner: sample.Owner, Spec: sessionlaunch.Spec{InitialOperationID: sample.InitialRequestID}}
 	proof := SnajpagentReceiptAdmission{ExpectedReceiptID: sample.ReceiptID, ExpectedReceiptSHA256: sample.ReceiptSHA256}
-	seq, directErr := readSnajpagentArchiveDirectCut(ctx, store, scope, ref, lead, proof, stop.Settled{}, files, continuity...)
+	seq, directErr := readSnajpagentArchiveDirectCut(ctx, store, scope, ref, lead, proof, stop.Settled{}, files, cohort, continuity...)
 	if directErr == nil && seq > sample.Journal.Sequence {
 		directErr = sessionlaunch.ErrHeld
 	}

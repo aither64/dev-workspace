@@ -573,7 +573,7 @@ func recoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 	if options.Operation == "revive" {
 		files = &snajpagentArchiveFiles{epoch: receipt.DeletionHistorySHA256, storeVersion: installed.deliveryStoreVersion()}
 	}
-	if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, files, continuity...); err != nil {
+	if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, files, false, continuity...); err != nil {
 		return err
 	}
 	current, err := retainedSnajpagentDrainedLead(lead, facts.ReceiptSHA256, sample)
@@ -658,6 +658,7 @@ func proveSnajpagentTerminalLeadPage(ctx context.Context, scope SnajpagentReceip
 
 func proveSnajpagentStoppedProtectedPage(ctx context.Context, ref agentbackend.ConversationRef, journal ownerlaunch.StoppedJournalSnapshot,
 	writers sessionlaunch.WriterContinuity, sequence uint64, operation string, fork *history.ForkPageOrigin, check func(context.Context) error,
+	memberInputs ...*history.MemberDirectInputs,
 ) error {
 	var continuity *history.ProtectedContinuity
 	var err error
@@ -685,6 +686,9 @@ func proveSnajpagentStoppedProtectedPage(ctx context.Context, ref agentbackend.C
 		Directory: filepath.Join(ref.Session.Workspace, "work", ref.Session.Slug), Generation: journal.Owner.InstanceID}
 	admission := history.StoppedProtectedAdmission{Conversation: ref, Identity: id, Journal: journal, PolicyRevision: policy,
 		InitialSequence: sequence, InitialID: operation, Turns: true, Continuity: continuity, Fork: fork, Startup: startup}
+	if len(memberInputs) == 1 {
+		admission.MemberDirect = memberInputs[0]
+	}
 	var key [32]byte
 	if _, err := rand.Read(key[:]); err != nil {
 		return err

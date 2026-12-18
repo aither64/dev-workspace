@@ -1969,6 +1969,12 @@ questions to `lead` through the package-owned `report_to_lead` tool. Each
 message has a unique ID that the member reuses only if delivery needs a retry.
 The member's work remains in its own transcript.
 
+For a ready Snajpagent team member using the fixed gateway, select that
+member in the Codex tab and use **Send** once the member is idle. Each
+conversation keeps its own draft and delivery status. If the portal
+cannot confirm delivery, return to that member and use **Check delivery**
+to look up the original message.
+
 When the focused conversation is idle or waiting, the Codex panel shows ongoing
 work by other ready members. A single peer appears as `architect0 is working`,
 `architect0 is sleeping (auto)`, `architect0 is waiting for team (auto)` or

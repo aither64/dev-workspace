@@ -10,18 +10,18 @@ import (
 // Each group consumes exactly its own chronological rows. An empty group
 // still moves the cursor across a proved close.
 type protectedTurnDecoder struct {
-	request   protectedPagingRequest
-	bound     Watermark
-	rows      []Row
-	start     uint64
-	end       uint64
-	endByte   uint64
-	turns     map[string]bool
-	inputs    map[string]bool
-	replies   map[string]bool
-	seed      protectedSeedIDs
-	finalTurn string
-	firstIRC  bool
+	request        protectedPagingRequest
+	bound          Watermark
+	rows           []Row
+	start          uint64
+	end            uint64
+	endByte        uint64
+	turns          map[string]bool
+	inputs         map[string]bool
+	replies        map[string]bool
+	seed           protectedSeedIDs
+	finalTurn      string
+	firstPeerInput bool
 }
 
 func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protectedPagingRequest) ([]Row, uint64, *ProtectedFinalAnswer, error) {
@@ -48,7 +48,7 @@ func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protect
 		return nil, 0, nil, ErrSourceLost
 	}
 	var more bool
-	if req.Startup.Valid() && d.start != 0 && (!fields.read("more", &more) || !more && !d.firstIRC) {
+	if req.Startup.Valid() && d.start != 0 && (!fields.read("more", &more) || !more && !d.firstPeerInput) {
 		return nil, 0, nil, ErrSourceLost
 	}
 	var final *ProtectedFinalAnswer
@@ -147,8 +147,16 @@ func (d *protectedTurnDecoder) turn(fields helperFields) bool {
 	default:
 		return false
 	}
+	memberDirect := false
+	if d.request.Startup.Valid() && leading == "input_received" && input.ID != "" {
+		if d.request.memberDirect == nil || privateSHA != "" ||
+			(*d.request.memberDirect)[start] != (MemberDirectInput{Request: input.ID, Instance: instance}) {
+			return false
+		}
+		memberDirect = true
+	}
 	if d.start == 0 {
-		d.firstIRC = kind == "direct" && leading == ""
+		d.firstPeerInput = kind == "direct" && (leading == "" || memberDirect)
 	}
 	if !d.validOrigin(start, input.ID, kind) || !d.bindTurn(turn, input.ID) {
 		return false

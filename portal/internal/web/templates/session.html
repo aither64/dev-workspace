@@ -458,9 +458,9 @@
 
 {{define "session-composer"}}
         {{if not .ProtectedLead}}<p id="message-input-status" class="notice warning" role="status" hidden></p>{{end}}
-        {{if or (not .ProtectedLead) .ProtectedDirectKey}}<p id="message-submission-status" class="notice warning" role="status" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}></p>{{end}}
+        {{if or (not .ProtectedLead) .ProtectedDirectKey .ProtectedMemberSend}}<p id="message-submission-status" class="notice warning" role="status" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}></p>{{end}}
         {{if or (not .ProtectedLead) .ProtectedStop}}<p id="message-stop-status" class="notice warning" role="status" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}></p>{{end}}
-        {{if or (not .ProtectedLead) .ProtectedSend}}
+        {{if or (not .ProtectedLead) .ProtectedSend .ProtectedMemberSend}}
           {{template "session-message-form" .}}
         {{else}}
           {{if .ProtectedDirectKey}}{{template "session-check-delivery" .}}{{end}}
@@ -469,8 +469,8 @@
 {{end}}
 
 {{define "session-message-form"}}
-        {{$attachments := or (not .ProtectedLead) .ProtectedAttachments}}
-        <form id="message-form" class="chat-form"{{if .ProtectedLead}} data-protected-lead-only{{end}}>
+        {{$attachments := or (not .ProtectedLead) (and .ProtectedSend .ProtectedAttachments)}}
+        <form id="message-form" class="chat-form"{{if .ProtectedLead}} data-protected-lead-only{{end}}{{if and .ProtectedMemberSend (not .ProtectedSend)}} data-protected-member-form{{end}}>
           {{template "session-goal-strip" .}}
           <textarea name="message" required rows="3" maxlength="{{.MaxMessageBytes}}" aria-label="Message"{{if or (not .ProtectedLead) .ProtectedComposer}} placeholder="Send a message or steer the current turn…"{{end}}></textarea>
           {{if $attachments}}<div id="message-uploads"></div>{{end}}
@@ -730,7 +730,7 @@
 <label class="member-selector"{{if .ProtectedLead}} hidden{{end}}><span>Member</span><select id="codex-member">
   <option value="lead">lead</option>
   {{if .ProtectedLead}}
-    {{range .TeamView.Rows}}{{if and .ProtectedHistory .Scope}}<option value="{{.Address}}" data-member-scope="{{.Scope}}">{{.Address}}</option>{{end}}{{end}}
+    {{range .TeamView.Rows}}{{if and .ProtectedHistory .Scope}}<option value="{{.Address}}" data-member-scope="{{.Scope}}"{{if .DirectKey}} data-member-direct-key="{{.DirectKey}}"{{end}}>{{.Address}}</option>{{end}}{{end}}
   {{else}}
     {{range .ReadyMembers}}<option value="{{.Address}}"{{if eq .Address $.SelectedMember}} selected{{end}}>{{.Address}}</option>{{end}}
   {{end}}

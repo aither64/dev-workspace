@@ -322,6 +322,7 @@ type pageData struct {
 	ProtectedActivity            bool
 	ProtectedDirectKey           string
 	ProtectedSend                bool
+	ProtectedMemberSend          bool
 	ProtectedAttachments         bool
 	ProtectedResources           bool
 	ProtectedTeam                bool

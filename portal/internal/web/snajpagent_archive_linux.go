@@ -275,7 +275,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	}
 	model := providerconfig.Model{ID: retained.receipt.Request.Model, Effort: retained.receipt.Request.Effort}
 	files := snajpagentArchiveFiles{epoch: proof.DeletionHistorySHA256}
-	last, communicationPlan, composer, err := readSnajpagentArchiveInputs(ctx, scope, ref, issued, proof, settled, services, menu, model, recheck, lead.Binding.Revision, &files, continuity)
+	last, communicationPlan, composer, err := readSnajpagentArchiveInputs(ctx, scope, ref, issued, proof, settled, services, menu, model, recheck, lead.Binding.Revision, &files, retained.receipt.Request.Team != nil, continuity)
 	if err != nil || recheck(ctx) != nil ||
 		communicationPlan.cut.Digest != "" && (s.config.SnajpagentNew == nil || s.config.SnajpagentNew.CheckTeam == nil || s.config.SnajpagentNew.CheckTeam(ctx) != nil) ||
 		access.requireCommunicationExpired && (communicationPlan.cut.Active || communicationPlan.cut.DisconnectPending) {
@@ -490,7 +490,7 @@ func openSnajpagentArchiveDelivery(ctx context.Context, scope SnajpagentReceiptS
 
 func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptScope, ref agentbackend.ConversationRef,
 	lead sessionlaunch.LeadCustody, proof SnajpagentReceiptAdmission, settled stop.Settled, services snajpagentArchiveServices,
-	menu *providerconfig.LaunchMenu, model providerconfig.Model, check func(context.Context) error, bindingThrough uint64, files *snajpagentArchiveFiles, continuity ...sessionlaunch.WriterContinuity,
+	menu *providerconfig.LaunchMenu, model providerconfig.Model, check func(context.Context) error, bindingThrough uint64, files *snajpagentArchiveFiles, cohort bool, continuity ...sessionlaunch.WriterContinuity,
 ) (uint64, archiveCommunicationPlan, archiveComposerCut, error) {
 	var zero archiveCommunicationPlan
 	var composer archiveComposerCut
@@ -527,7 +527,7 @@ func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptSco
 	}
 	if err == nil && !pending && !team {
 		var seq uint64
-		seq, err = readSnajpagentArchiveDirectCut(ctx, store, scope, ref, lead, proof, settled, files, continuity...)
+		seq, err = readSnajpagentArchiveDirectCut(ctx, store, scope, ref, lead, proof, settled, files, cohort, continuity...)
 		last = max(last, seq)
 	}
 	if err == nil && !pending && !team {
@@ -559,11 +559,15 @@ func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptSco
 }
 
 func readSnajpagentArchiveDirectCut(ctx context.Context, store *inputdelivery.ManagedStore, scope SnajpagentReceiptScope, ref agentbackend.ConversationRef,
-	lead sessionlaunch.LeadCustody, proof SnajpagentReceiptAdmission, settled stop.Settled, files *snajpagentArchiveFiles,
+	lead sessionlaunch.LeadCustody, proof SnajpagentReceiptAdmission, settled stop.Settled, files *snajpagentArchiveFiles, cohort bool,
 	continuity ...sessionlaunch.WriterContinuity,
 ) (uint64, error) {
 	var last uint64
 	err := store.ReadDirect(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
+		if cohort && row.Key.Member != "lead" {
+			// The cohort scan joins member attempts to their own sealed writers.
+			return true
+		}
 		issuer := lead
 		var interval sessionlaunch.WriterInterval
 		if len(continuity) == 1 && row.Claim != nil {
