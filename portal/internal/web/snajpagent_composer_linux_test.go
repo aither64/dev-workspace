@@ -428,7 +428,11 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 }
 
 func TestProtectedComposerHTTPRetainedFullQueue(t *testing.T) {
-	testProtectedComposerHTTP(t, "followUp", "future_turn_queued", "queue work", "retained-full", "")
+	for _, writer := range []string{"retained-full", "display-full"} {
+		t.Run(writer, func(t *testing.T) {
+			testProtectedComposerHTTP(t, "followUp", "future_turn_queued", "queue work", writer, "")
+		})
+	}
 }
 
 func TestDisplayPairHoldsQueueForIncumbent(t *testing.T) {
@@ -438,8 +442,13 @@ func TestDisplayPairHoldsQueueForIncumbent(t *testing.T) {
 	}
 	var lead sessionlaunch.LeadCustody
 	lead.Spec.Descriptor.AppStorePath = "/incumbent"
+	if !services.composerEnqueueAllowed(lead) {
+		t.Fatal("the display pair held an incumbent Solo writer")
+	}
+	lead.Spec.Worker.FixedPrimarySelection = true
+	lead.Spec.Worker.NativeTeamFallback = true
 	if services.composerEnqueueAllowed(lead) {
-		t.Fatal("the incumbent offered Queue without fixed-primary or fallback flags")
+		t.Fatal("the display pair offered Queue for its incumbent fixed gateway Full writer")
 	}
 	lead.Spec.Descriptor.AppStorePath = "/runtime"
 	if !services.composerEnqueueAllowed(lead) {
@@ -504,7 +513,7 @@ func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
 func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter, recovery string) {
 	t.Helper()
 	var f *protectedDirectHTTPFixture
-	retainedFull := overlapWriter == "retained-full"
+	retainedFull := overlapWriter == "retained-full" || overlapWriter == "display-full"
 	if retainedFull {
 		f = retainedFullComposerFixture(t)
 	} else {
@@ -848,9 +857,13 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		return
 	}
 	if retainedFull {
-		// The same original owner is now selected through the retained slot.
-		// Keep its issued queue receipt and the still-valid old offer.
-		installed.PairedWriter, installed.RetainedPairedWriter = installed.RetainedPairedWriter, installed.PairedWriter
+		// Preserve the same owner, its issued receipt and the old offer.
+		if overlapWriter == "display-full" {
+			installed.HoldPairedQueue = true
+			installed.RetainedPairedWriter = nil
+		} else {
+			installed.PairedWriter, installed.RetainedPairedWriter = installed.RetainedPairedWriter, installed.PairedWriter
+		}
 		run = (*initialInputWirePeer).closed
 		heldActivity := f.mountedRequest(t, base+"activity", scope, nil)
 		await("retained activity", heldActivity)

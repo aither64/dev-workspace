@@ -46,13 +46,15 @@ func (p snajpagentQueueProjection) offer(action inputdelivery.ComposerAction, tu
 // The retained fixed gateway Full writer can still offer steering after
 // losing strict History coverage for a queued turn.
 func (installed *SnajpagentNewServices) composerEnqueueAllowed(lead sessionlaunch.LeadCustody) bool {
-	app := lead.Spec.Descriptor.AppStorePath
-	if pair := installed.PairedWriter; installed.HoldPairedQueue && pair != nil && app != "" && pair.PackageRoot == app {
-		return false
+	worker := lead.Spec.Worker
+	if !worker.FixedPrimarySelection || !worker.NativeTeamFallback {
+		return true
 	}
-	pair, worker := installed.RetainedPairedWriter, lead.Spec.Worker
-	return pair == nil || pair.PackageRoot == "" || pair.PackageRoot != app ||
-		!worker.FixedPrimarySelection || !worker.NativeTeamFallback
+	pair := installed.RetainedPairedWriter
+	if installed.HoldPairedQueue {
+		pair = installed.PairedWriter
+	}
+	return pair == nil || pair.PackageRoot == "" || pair.PackageRoot != lead.Spec.Descriptor.AppStorePath
 }
 
 type snajpagentComposerInput struct {
