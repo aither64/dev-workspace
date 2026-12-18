@@ -13,6 +13,38 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestServeCodexClientUsesSelectedRuntime(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stock := filepath.Dir(filepath.Dir(exe))
+	root := t.TempDir()
+	options := serveOptions{
+		workspace: root, hostProfile: filepath.Join(root, "profile"),
+		packageRoot: filepath.Join(root, "runtime"), codexSocket: filepath.Join(root, "codex.sock"),
+		userStateRoot: filepath.Join(root, "state"),
+	}
+	for _, tc := range []struct {
+		name      string
+		selection *portalServingSelection
+		want      string
+	}{
+		{"stock", nil, stock},
+		{"display", &portalServingSelection{executable: exe}, options.packageRoot},
+		{"paired", &portalServingSelection{executable: exe, freshManagedNew: true}, options.packageRoot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options.serving = tc.selection
+			client := newServeCodexClient(&options, nil)
+			defer client.Close()
+			if client.PackageRoot != tc.want || client.HostProfile != options.hostProfile {
+				t.Fatalf("Codex package %q, profile %q", client.PackageRoot, client.HostProfile)
+			}
+		})
+	}
+}
+
 func TestPortalServingDeclaration(t *testing.T) {
 	root := "/nix/store/" + strings.Repeat("a", 32) + "-dev-workspace-runtime"
 	reader := "/nix/store/" + strings.Repeat("b", 32) + "-snajpagent-reader/bin/snajpagent"

@@ -1026,6 +1026,17 @@ func configurePortalParallelism() {
 	}
 }
 
+func newServeCodexClient(options *serveOptions, history codex.HistoryReader) *workspacecodex.Client {
+	client := newCodexClientWithHistory(options.codexSocket, options.workspace, history, options.userStateRoot)
+	client.HostProfile = options.hostProfile
+	if options.serving != nil {
+		// The verified serving pair runs a different portal executable.
+		// Codex providers and the saved reader still belong to the selected runtime.
+		client.PackageRoot = options.packageRoot
+	}
+	return client
+}
+
 func serve(args []string) error {
 	configurePortalParallelism()
 	flags, options := newServeFlagSet()
@@ -1115,10 +1126,9 @@ func serve(args []string) error {
 	history := codex.NewHistoryPool(options.codexSocket)
 	closeHistory := sync.OnceFunc(func() { closePortalResource(logger, "history", history.Close) })
 	defer closeHistory()
-	codexClient := newCodexClientWithHistory(options.codexSocket, options.workspace, history, options.userStateRoot)
+	codexClient := newServeCodexClient(options, history)
 	closeClient := sync.OnceFunc(func() { closePortalResource(logger, "client", codexClient.Close) })
 	defer closeClient()
-	codexClient.HostProfile = options.hostProfile
 	if catalogErr == nil {
 		codexClient.RetryCatalog = installed.Catalog
 	}
