@@ -76,13 +76,22 @@ func (runtime *snajpagentHistoryRuntime) memberHistoryGrant(scope SnajpagentRece
 	return grant
 }
 
-// The strict reader verifies the masked rows against this journal cut. Keep
-// the source metadata alongside the Newest timing sample after publication.
+// Keep the verified source metadata with the published Newest sample.
+// Public display also binds the selected reader's witness and mask files.
 type snajpagentMemberHistoryProof struct {
 	identity  backend.Identity
 	reader    string
 	cursorKey [32]byte
 	snapshot  ownerlaunch.JournalSnapshot
+	display   snajpagentPublicHistoryReader
+	files     snajpagentPublicHistoryFiles
+}
+
+func (proof snajpagentMemberHistoryProof) matchesSelection(selected *snajpagentPublicHistoryReader) bool {
+	if selected == nil {
+		return proof.display == (snajpagentPublicHistoryReader{})
+	}
+	return proof.display == *selected && proof.files != (snajpagentPublicHistoryFiles{})
 }
 
 type snajpagentMemberHistorySample struct {
@@ -108,6 +117,11 @@ func (timing *snajpagentMemberHistoryTiming) remember(revision uint64, scope str
 	if prior == nil || (sample.timing.owner == prior.owner && timingBoundAdvances(sample.timing.bound, prior.bound)) {
 		sample.display = current.display
 		timing.samples[scope] = sample
+	} else if prior.owner == sample.timing.owner && prior.bound == sample.timing.bound &&
+		current.display != nil && sample.proof.matchesSelection(current.display) {
+		// The first public Newest can replace a strict page at the same cut.
+		current.proof = sample.proof
+		timing.samples[scope] = current
 	}
 }
 
@@ -374,9 +388,16 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 		return
 	}
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && s.retrySnajpagentMemberPage(r.Context(), w, grant,
-			op.Roster.Revision, proof, pinned, checkScope) {
-			return
+		if errors.Is(err, context.DeadlineExceeded) && pinned.observe != nil {
+			observe := func(ctx context.Context) (sessionview.State, error) {
+				if err := checkScope(ctx); err != nil {
+					return sessionview.State{}, err
+				}
+				return pinned.observe(ctx)
+			}
+			if s.retrySnajpagentMemberPage(r.Context(), w, grant, revision, proof, pinned.bound, observe) {
+				return
+			}
 		}
 		http.NotFound(w, r)
 		return
@@ -435,9 +456,10 @@ func snajpagentOptionalMemberRead(ctx context.Context) (context.Context, context
 }
 
 func (s *Server) retrySnajpagentMemberPage(parent context.Context, w http.ResponseWriter, grant *snajpagentHistoryGrant,
-	revision uint64, proof snajpagentMemberHistoryProof, pinned snajpagentPinnedHistory, checkScope func(context.Context) error,
+	revision uint64, proof snajpagentMemberHistoryProof, bound history.Watermark,
+	observe func(context.Context) (sessionview.State, error),
 ) bool {
-	if proof.reader == "" || proof.snapshot.Directory.Inode == 0 || proof.snapshot.Journal.Inode == 0 || pinned.observe == nil {
+	if proof.reader == "" || proof.snapshot.Directory.Inode == 0 || proof.snapshot.Journal.Inode == 0 {
 		return false
 	}
 	// The page deadline may have expired. Keep the same Team authority
@@ -449,14 +471,12 @@ func (s *Server) retrySnajpagentMemberPage(parent context.Context, w http.Respon
 	defer runtime.publication.RUnlock()
 	check := func(ctx context.Context) error {
 		current := grant.memberTiming.load(revision, proof.identity.ScopeKey)
-		if ctx.Err() != nil || runtime.grants[grant.audience.receipt] != grant || current.display != nil || current.proof != proof {
+		if ctx.Err() != nil || runtime.grants[grant.audience.receipt] != grant ||
+			current.proof != proof || !proof.matchesSelection(current.display) {
 			return history.ErrSourceLost
 		}
-		if err := checkScope(ctx); err != nil {
-			return err
-		}
-		state, err := pinned.observe(ctx)
-		if err != nil || (history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) != pinned.bound {
+		state, err := observe(ctx)
+		if err != nil || (history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) != bound {
 			return history.ErrSourceLost
 		}
 		return ctx.Err()
