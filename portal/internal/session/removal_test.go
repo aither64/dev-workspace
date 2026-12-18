@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"maps"
 	"os"
@@ -709,6 +711,20 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 		{"Fork crossed successor", "fork", "crossed-successor", 5, true, false},
 		{"New after Cold", "new", "", 5, false, true},
 		{"Archived Fork after Cold", "fork", "", 5, true, true},
+		{"Whole Fork live Solo", "whole", "", 3, false, false},
+		{"Whole Fork archived Solo", "whole", "", 3, true, false},
+		{"Whole Fork archived Full", "whole-team", "", 4, true, false},
+		{"Whole Fork linked Full", "whole-team", "", 5, false, false},
+		{"Whole Fork cold Full", "whole-team", "", 5, false, true},
+		{"Whole Fork crossed lead role", "whole", "crossed-role", 3, false, false},
+		{"Whole Fork crossed peer", "whole-team", "crossed-seat", 4, false, false},
+		{"Whole Fork missing roster", "whole-team", "missing-roster", 4, false, false},
+		{"Whole Fork lost Startup", "whole-team", "missing-startup", 4, false, false},
+		{"Whole Fork stranger digest", "whole-team", "crossed-binding", 4, false, false},
+		{"Whole Fork stray issuance", "whole", "stray-input", 3, false, false},
+		{"Whole Fork replayed seed", "whole-team", "replayed-seed", 5, false, true},
+		{"Whole Fork crossed resumed peer", "whole-team", "crossed-peer-ready", 5, false, true},
+		{"Whole Fork crossed cold link", "whole-team", "changed-source", 5, false, true},
 		{"Cold in older schema", "new", "old-schema", 5, false, true},
 		{"Cold without matching completion", "new", "missing-completion", 5, false, true},
 		{"Cold with changed source", "new", "changed-source", 5, false, true},
@@ -751,6 +767,9 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 				t.Fatal(err)
 			}
 			stat := info.Sys().(*syscall.Stat_t)
+			whole := strings.HasPrefix(tc.kind, "whole")
+			full := tc.kind == "whole-team"
+			fork := tc.kind == "fork" || whole
 			origin, seq := strings.Repeat("c", 32), 7
 			owner := map[string]any{"SessionID": strings.Repeat("d", 32), "InstanceID": strings.Repeat("a", 32)}
 			request := map[string]any{"backend": "snajpagent", "kind": tc.kind, "slug": marker.Slug}
@@ -759,7 +778,60 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 				"receipt_id": id("e"), "lead_incarnation": id("f"), "initial_operation_id": origin, "worker": worker,
 			}}
 			receiptSchema := 6
-			if tc.kind == "fork" {
+			identity := map[string]any{"sessionIncarnation": id("d"), "leadIncarnation": id("f")}
+			app := "/nix/store/" + strings.Repeat("s", 32) + "-fork"
+			descriptor := removedForkDescriptor{Workspace: marker.Workspace, Slug: marker.Slug, Incarnation: id("d"), App: app}
+			binding := BackendBinding{Schema: 1, Backend: snajpagentBindingKind, BackendContract: 1, Workspace: marker.Workspace, Slug: marker.Slug,
+				SessionIncarnation: id("d"), CreationReceiptID: id("e"), Revision: 3, State: "ready",
+				Conversations: []BackendConversation{{Address: "lead", Incarnation: id("f"), State: "ready", NativeID: strings.Repeat("d", 32)}}}
+			startup := sessionview.StartupAnchor{Sequence: 1, End: 100, SHA256: id("1"), ContextSHA256: id("2")}
+			var leadRole, peerRole ownerlaunch.ForkRoleRef
+			peerRef := removedForkWorkerRef{Member: "peer0", MemberIncarnation: id("7"), AddID: "peer-add",
+				RequestID: "peer-worker", Digest: id("6")}
+			var peerOwner ownerlaunch.Owner
+			if whole {
+				seq, receiptSchema = 2, 10
+				request["kind"] = "fork"
+				identity["backendContract"] = 1
+				makeRole := func(address, child, source string, rows []ownerlaunch.ForkRoleRow) (ownerlaunch.ForkRoleRef, map[string]any) {
+					t.Helper()
+					seed := ownerlaunch.ForkRoleSeed{Address: address, Child: child, Source: source, Operation: origin, Rows: rows,
+						Watermark: ownerlaunch.ForkWatermark{Sequence: 3, End: 128, SHA256: id("3")}}
+					ref, err := seed.Ref()
+					if err != nil {
+						t.Fatal(err)
+					}
+					return ref, map[string]any{"ref": ref, "seed": seed}
+				}
+				var leadPayload map[string]any
+				leadRole, leadPayload = makeRole("lead", strings.Repeat("d", 32), strings.Repeat("9", 32),
+					[]ownerlaunch.ForkRoleRow{{Role: "assistant", Text: "inherited α <&>"}})
+				roles := []map[string]any{leadPayload}
+				wholeRequest := map[string]any{"sourceSlug": "parent", "destinationApp": app}
+				start := removedForkWorker{Member: "lead", Action: "start", ManagedNew: leadRole.SHA256}
+				if full {
+					var peerPayload map[string]any
+					peerRole, peerPayload = makeRole("peer0", strings.Repeat("1", 32), strings.Repeat("8", 32), []ownerlaunch.ForkRoleRow{})
+					peerOwner = ownerlaunch.Owner{SessionID: peerRole.Child, InstanceID: strings.Repeat("5", 32)}
+					roles = append(roles, peerPayload)
+					wholeRequest["sourceRosterSha256"] = id("9")
+					request["team"] = map[string]any{"addIds": []string{"peer-add"}, "preset": map[string]any{
+						"members": []map[string]any{{"address": "peer0"}}}}
+					identity["ircControlVersion"] = 2
+					start.IRC, start.HostContextSHA = true, id("2")
+					binding.Revision = 5
+					binding.Conversations = append(binding.Conversations, BackendConversation{Address: "peer0", Incarnation: id("7"), State: "ready", NativeID: peerRole.Child})
+				}
+				ref := leadRole
+				if tc.change == "crossed-role" {
+					ref.Child = strings.Repeat("7", 32)
+				}
+				start.ForkRole, _ = json.Marshal(ref)
+				request["wholeFork"], wholeRequest["roles"] = wholeRequest, roles
+				continuation["phase"] = "fork-proved"
+				continuation["spec"].(map[string]any)["descriptor"] = descriptor
+				continuation["spec"].(map[string]any)["worker"] = start
+			} else if fork {
 				seq, receiptSchema = 2, 7
 				seed := map[string]any{"operation": origin, "child": owner["SessionID"]}
 				request["fork"] = map[string]any{"sourceSlug": "parent", "seed": seed}
@@ -773,10 +845,10 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 				}
 			}
 			creation := map[string]any{"schema": receiptSchema, "workspace": marker.Workspace, "receiptId": id("e"),
-				"snajpagent": map[string]any{"sessionIncarnation": id("d"), "leadIncarnation": id("f")}, "request": request}
+				"snajpagent": identity, "request": request}
 			selector := func(name string, value any) string { return write(filepath.Join(selectorDir, name+".json"), value) }
 			selectors := map[string]string{"creation": selector("creation", creation), "binding": selector("binding", map[string]any{})}
-			if tc.kind != "fork" && tc.change != "missing-input" {
+			if !fork && tc.change != "missing-input" {
 				selectors["input"] = selector("input", map[string]any{})
 			}
 			if tc.change == "stray-input" {
@@ -802,11 +874,72 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 				"worker": map[string]any{"host": host, "worker": workerRef},
 				"target": map[string]any{"session": map[string]any{"workspace": marker.Workspace, "slug": marker.Slug, "incarnation": id("d")}}}
 			record := map[string]any{"schema": tc.schema, "phase": "drained", "operation_id": operation, "sample": sample}
+			if whole {
+				selectors["binding"] = selector("binding", binding)
+				target := sample["target"].(map[string]any)
+				target["binding_revision"], target["binding_digest"] = binding.Revision, selectors["binding"]
+				if tc.change == "crossed-binding" {
+					target["binding_digest"] = id("0")
+				}
+			}
+			if full {
+				sampledPeer := peerOwner
+				if tc.change == "crossed-seat" {
+					sampledPeer.SessionID = strings.Repeat("7", 32)
+				}
+				anchor := startup
+				if tc.change == "missing-startup" {
+					anchor = sessionview.StartupAnchor{}
+				}
+				roster := map[string]any{"schema": 6, "backend": "snajpagent", "backendContract": 1,
+					"workspace": marker.Workspace, "slug": marker.Slug, "rootCreationId": id("e"), "sessionIncarnation": id("d"),
+					"leadIncarnation": id("f"), "roomIrc": map[string]string{"state": "revoked"}, "members": []map[string]any{{
+						"selection": map[string]string{"address": "peer0"}, "addId": "peer-add", "incarnation": id("7"),
+						"packageRoot": app, "hostContextSha256": startup.ContextSHA256,
+						"ready": map[string]any{"sessionId": peerRole.Child, "startup": startup},
+					}}}
+				raw, err := json.Marshal(roster)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rosterDigest := fmt.Sprintf("%x", sha256.Sum256(raw))
+				if tc.change != "missing-roster" {
+					if err := os.WriteFile(filepath.Join(selectorDir, "roster.json"), append(raw, '\n'), 0600); err != nil {
+						t.Fatal(err)
+					}
+					selectors["roster"] = rosterDigest
+				}
+				record["cohort"] = map[string]any{"roster_sha256": rosterDigest, "room_irc": map[string]any{}, "members": []map[string]any{{
+					"worker":  map[string]any{"worker": peerRef},
+					"startup": anchor, "first_input": sessionview.Receipt{},
+					"sampled": ownerlaunch.JournalSnapshot{Owner: sampledPeer, Sequence: 3, End: 128, SHA256: id("4")},
+				}}}
+			}
 			if tc.schema == 5 {
 				resumeRequest := map[string]any{"operation_id": id("1"), "spec": map[string]any{},
 					"archive": map[string]any{"archive_operation": id("2"), "archive_sha256": id("3")}}
 				completed := map[string]any{"phase": "lead-proved", "owner": owner, "host": host, "running": host,
 					"supervisor": host, "worker": workerRef, "request": resumeRequest}
+				if whole {
+					successor := removedForkWorker{Member: "lead", SessionID: leadRole.Child, Action: "resume", ManagedNew: leadRole.SHA256}
+					successor.IRC = full
+					if tc.change == "replayed-seed" {
+						successor.ForkRole, _ = json.Marshal(leadRole)
+					}
+					resumeRequest["spec"] = map[string]any{"descriptor": descriptor, "worker": successor,
+						"receipt_id": id("e"), "lead_incarnation": id("f"), "initial_operation_id": origin}
+				}
+				if full {
+					peer := removedForkWorker{Member: peerRole.Address, SessionID: peerRole.Child, Action: "resume", IRC: true, Peer: true}
+					resumeRequest["cohort"] = map[string]any{"members": []map[string]any{{
+						"request": peer, "startup": startup, "first_input": sessionview.Receipt{},
+					}}}
+					ready := removedForkWorkerReady{RequestID: peerRef.RequestID, Owner: peerOwner, State: "ready"}
+					if tc.change == "crossed-peer-ready" {
+						ready.Owner.InstanceID = strings.Repeat("6", 32)
+					}
+					completed["phase"], completed["members"] = "ready", []map[string]any{{"worker": peerRef, "ready": ready}}
+				}
 				continuation["schema"], continuation["resume"] = 4, completed
 				if tc.cold {
 					delete(resumeRequest, "archive")

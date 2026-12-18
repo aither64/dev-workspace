@@ -454,6 +454,72 @@ func TestSnajpagentInventoryArchivedApp(t *testing.T) {
 	}
 }
 
+func TestSnajpagentInventoryRetiredForkUsesItsOwnReceipt(t *testing.T) {
+	fixture, receipt := newRetainedForkArchiveFixture(t, "/nix/store/"+strings.Repeat("a", 32)+"-fixture")
+	record, _, _ := writeTerminalSnajpagentArchiveFixture(t, fixture, true)
+	scope := fixture.audience.receipt
+	inv := retainedInventory{ctx: t.Context(), seal: make(map[string]inventoryStamp),
+		SnajpagentInventoryScope: inventoryFixtureScope(fixture.server)}
+	dir := filepath.Join(inv.namespace("removed"), record.OperationID)
+	saved := filepath.Join(dir, "snajpagent-selectors")
+	if err := os.MkdirAll(saved, 0700); err != nil {
+		t.Fatal(err)
+	}
+	creationPath := fixture.server.creationPath(scope.Slug)
+	continuationPath := filepath.Join(inv.namespace("snajpagent"), "creation", scope.Slug+".json")
+	binding, err := json.Marshal(fixture.lead.Binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creation, err := os.ReadFile(creationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	continuation, err := os.ReadFile(continuationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selectors := make(map[string]string)
+	for name, data := range map[string][]byte{"binding": binding, "creation": creation, "continuation": continuation} {
+		if err := os.WriteFile(filepath.Join(saved, name+".json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		selectors[name] = planDigest(string(data))
+	}
+	if err := os.Remove(creationPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(continuationPath); err != nil {
+		t.Fatal(err)
+	}
+	check := func(t *testing.T) {
+		t.Helper()
+		if err := inv.readRetiredArchiveIssuers(dir, scope, record, nil, selectors); err != nil {
+			t.Fatal(err)
+		}
+		issuer := inv.issuers[fixture.lead.Spec.Descriptor.InstanceID]
+		if issuer.lead.Spec.ReceiptID != receipt.ReceiptID || issuer.proof.ForkOrigin.Child != receipt.Request.Fork.Seed.Child {
+			t.Fatal("retired issuer lost original Fork custody")
+		}
+	}
+	t.Run("removed", check)
+	t.Run("reused slug", func(t *testing.T) {
+		replacement := receipt
+		replacement.ReceiptID = planDigest("unrelated creation")
+		if err := fixture.server.publishSnajpagentCreationReceipt(replacement); err != nil {
+			t.Fatal(err)
+		}
+		check(t)
+	})
+	t.Run("crossed receipt digest", func(t *testing.T) {
+		crossed := record
+		crossed.Sample.ReceiptSHA256 = planDigest("unrelated receipt bytes")
+		if err := inv.readRetiredArchiveIssuers(dir, scope, crossed, nil, selectors); !errors.Is(err, retainedInventoryUnsafe) {
+			t.Fatalf("crossed receipt digest returned %v", err)
+		}
+	})
+}
+
 func TestSnajpagentInventoryForeignStoppedSoloNew(t *testing.T) {
 	app := "/nix/store/" + strings.Repeat("a", 32) + "-original-app"
 	native := "/nix/store/" + strings.Repeat("b", 32) + "-original-native/bin/snajpagent"

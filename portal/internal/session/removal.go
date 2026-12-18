@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 )
@@ -726,17 +728,12 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 		Selectors map[string]string `json:"snajpagent_selectors"`
 		Archive   string            `json:"snajpagent_archive_operation"`
 		Record    struct {
-			Schema          int             `json:"schema"`
-			Phase           string          `json:"phase"`
-			Operation       string          `json:"operation_id"`
-			CompletedResume json.RawMessage `json:"completed_resume"`
-			Cohort          *struct {
-				RosterSHA256 string `json:"roster_sha256"`
-				Final        *struct {
-					RosterSHA256 string `json:"roster_sha256"`
-				} `json:"final"`
-			} `json:"cohort"`
-			Sample struct {
+			Schema          int                      `json:"schema"`
+			Phase           string                   `json:"phase"`
+			Operation       string                   `json:"operation_id"`
+			CompletedResume json.RawMessage          `json:"completed_resume"`
+			Cohort          *removedSnajpagentCohort `json:"cohort"`
+			Sample          struct {
 				ReceiptSHA      string          `json:"receipt_sha256"`
 				OriginSequence  uint64          `json:"initial_seq"`
 				OriginID        string          `json:"initial_request_id"`
@@ -748,7 +745,9 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 					Worker json.RawMessage `json:"worker"`
 				} `json:"worker"`
 				Target struct {
-					Session struct{ Workspace, Slug, Incarnation string } `json:"session"`
+					BindingRevision uint64                                        `json:"binding_revision"`
+					BindingDigest   string                                        `json:"binding_digest"`
+					Session         struct{ Workspace, Slug, Incarnation string } `json:"session"`
 				} `json:"target"`
 			} `json:"sample"`
 		} `json:"snajpagent"`
@@ -848,15 +847,16 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 			return held
 		}
 	}
-	inputRequired, err := removedSnajpagentInputRequired(marker, native.Selectors["creation"], identity.Incarnation,
+	origin, err := readRemovedSnajpagentOrigin(marker, native.Selectors["creation"], identity.Incarnation,
 		record.Sample.ReceiptID, record.Sample.LeadIncarnation, record.Sample.OriginSequence, record.Sample.OriginID,
-		native.Selectors["continuation"], coldCompleted)
-	if err != nil || inputRequired != (native.Selectors["input"] != "") {
+		native.Selectors["continuation"], record.CompletedResume, coldCompleted)
+	if err != nil || origin.inputRequired != (native.Selectors["input"] != "") {
 		return held
 	}
-	if !inputRequired {
+	if !origin.inputRequired {
 		_, err := os.Lstat(filepath.Join(marker.Recovery, "snajpagent-selectors", "input.json"))
-		if !errors.Is(err, os.ErrNotExist) || record.Cohort != nil || native.Selectors["mapping"] != "" || native.Selectors["preparation"] != "" {
+		if !errors.Is(err, os.ErrNotExist) || record.Cohort != nil && origin.fork == nil ||
+			native.Selectors["mapping"] != "" || native.Selectors["preparation"] != "" {
 			return held
 		}
 	}
@@ -867,18 +867,31 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 	if (native.Selectors["roster"] != "") != (record.Cohort != nil) {
 		return held
 	}
+	var forkBinding BackendBinding
+	if origin.fork != nil {
+		raw, err := readRemovedSnajpagentObject(marker, "binding", native.Selectors["binding"])
+		if err != nil || json.Unmarshal(raw, &forkBinding) != nil ||
+			!origin.fork.matchesBinding(marker, forkBinding, record.Sample.Target.BindingDigest, record.Sample.Target.BindingRevision,
+				identity.Incarnation, record.Sample.ReceiptID, record.Sample.LeadIncarnation, record.Sample.Owner, record.Cohort) {
+			return held
+		}
+	}
 	for name, digest := range native.Selectors {
 		switch name {
 		case "creation", "continuation":
 			continue // The typed origin was verified against these digests above.
 		case "roster":
-			if record.Cohort == nil || verifyRemovedSnajpagentRoster(marker, native.Archive != "", digest,
+			if record.Cohort == nil {
+				return held
+			}
+			roster, err := readRemovedSnajpagentRoster(marker, native.Archive != "", digest,
 				record.Cohort.RosterSHA256, func() string {
 					if record.Cohort.Final != nil {
 						return record.Cohort.Final.RosterSHA256
 					}
 					return ""
-				}()) != nil {
+				}())
+			if err != nil || origin.fork != nil && !origin.fork.matchesRoster(roster, forkBinding, record.Cohort) {
 				return held
 			}
 			continue
@@ -937,19 +950,311 @@ func readRemovedSnajpagentObject(marker removalRecoveryMarker, name, digest stri
 	return data, nil
 }
 
-// Select the retired arm using the original receipt and continuation. A
-// continuation can carry a completed first transfer without changing its origin.
-func removedSnajpagentInputRequired(marker removalRecoveryMarker, digest, incarnation, receiptID, lead string,
-	sequence uint64, operation, continuationDigest string, coldCompleted json.RawMessage,
-) (bool, error) {
+type removedSnajpagentOrigin struct {
+	inputRequired bool
+	fork          *removedWholeFork
+}
+
+type removedSnajpagentCohort struct {
+	RosterSHA256 string `json:"roster_sha256"`
+	Final        *struct {
+		RosterSHA256 string `json:"roster_sha256"`
+	} `json:"final"`
+	RoomIRC json.RawMessage `json:"room_irc"`
+	Members []struct {
+		Worker struct {
+			Ref removedForkWorkerRef `json:"worker"`
+		} `json:"worker"`
+		Sampled    ownerlaunch.JournalSnapshot `json:"sampled"`
+		Startup    sessionview.StartupAnchor   `json:"startup"`
+		FirstInput sessionview.Receipt         `json:"first_input"`
+	} `json:"members"`
+}
+
+type removedForkDescriptor struct {
+	Workspace   string `json:"workspace"`
+	Slug        string `json:"slug"`
+	Incarnation string `json:"session_incarnation"`
+	App         string `json:"app_store_path"`
+}
+
+func (d removedForkDescriptor) matches(marker removalRecoveryMarker, incarnation, app string) bool {
+	return d == (removedForkDescriptor{Workspace: marker.Workspace, Slug: marker.Slug, Incarnation: incarnation, App: app})
+}
+
+type removedForkWorker struct {
+	Fork           json.RawMessage `json:"fork,omitempty"`
+	ForkRole       json.RawMessage `json:"fork_role,omitempty"`
+	ManagedNew     string          `json:"managed_new_v1"`
+	Action         string          `json:"action"`
+	Member         string          `json:"member"`
+	SessionID      string          `json:"session_id"`
+	IRC            bool            `json:"irc_control"`
+	Peer           bool            `json:"irc_startup_peer"`
+	SelectPrimary  bool            `json:"allow_primary_selection"`
+	HostContextSHA string          `json:"host_context_sha256"`
+}
+
+func (w removedForkWorker) matchesOriginal(role ownerlaunch.ForkRoleRef, irc uint8) bool {
+	ref, err := json.Marshal(role)
+	return err == nil && w.Action == "start" && w.Member == "lead" && w.SessionID == "" &&
+		len(w.Fork) == 0 && sameRemovedSnajpagentObject(w.ForkRole, ref) && w.ManagedNew == role.SHA256 &&
+		w.IRC == (irc != 0) && !w.Peer && !w.SelectPrimary &&
+		(irc == 2 && validLifecycleJournalID(w.HostContextSHA) || irc != 2 && w.HostContextSHA == "")
+}
+
+func (w removedForkWorker) matchesSuccessor(role ownerlaunch.ForkRoleRef) bool {
+	return w.Action == "resume" && w.Member == role.Address && w.SessionID == role.Child &&
+		len(w.Fork) == 0 && len(w.ForkRole) == 0 && !w.SelectPrimary
+}
+
+type removedWholeFork struct {
+	app     string
+	irc     uint8
+	roles   []ownerlaunch.ForkRoleRef
+	addIDs  []string
+	resumed []removedForkResumeMember
+}
+
+type removedForkResumeMember struct {
+	Worker  removedForkWorkerRef    `json:"worker"`
+	Ready   *removedForkWorkerReady `json:"ready"`
+	startup sessionview.StartupAnchor
+}
+
+type removedForkWorkerRef struct {
+	Member            string `json:"member"`
+	MemberIncarnation string `json:"member_incarnation"`
+	AddID             string `json:"add_id"`
+	RequestID         string `json:"request_id"`
+	Digest            string `json:"digest"`
+}
+
+type removedForkWorkerReady struct {
+	RequestID string            `json:"request_id"`
+	State     string            `json:"state"`
+	Owner     ownerlaunch.Owner `json:"owner"`
+}
+
+func decodeRemovedWholeFork(raw, teamRaw json.RawMessage, slug, operation string, irc uint8, goalPolicy bool) (*removedWholeFork, bool) {
+	var whole struct {
+		SourceSlug   string `json:"sourceSlug"`
+		SourceRoster string `json:"sourceRosterSha256"`
+		App          string `json:"destinationApp"`
+		Roles        []struct {
+			Ref  json.RawMessage `json:"ref"`
+			Seed json.RawMessage `json:"seed"`
+		} `json:"roles"`
+	}
+	if !removedSnajpagentObject(raw) || json.Unmarshal(raw, &whole) != nil ||
+		!ValidSlug(whole.SourceSlug) || whole.SourceSlug == slug || !backendCanonicalPath(whole.App) || len(whole.Roles) == 0 {
+		return nil, false
+	}
+	var team struct {
+		AddIDs []string `json:"addIds"`
+		Preset struct {
+			Members []struct{ Address string }
+		} `json:"preset"`
+	}
+	if len(teamRaw) == 0 {
+		if irc > 1 || whole.SourceRoster != "" || len(whole.Roles) != 1 {
+			return nil, false
+		}
+	} else if irc != 2 || !validLifecycleJournalID(whole.SourceRoster) || !removedSnajpagentObject(teamRaw) ||
+		json.Unmarshal(teamRaw, &team) != nil || len(team.AddIDs) == 0 || len(team.AddIDs)+1 != len(whole.Roles) ||
+		len(team.Preset.Members) != len(team.AddIDs) {
+		return nil, false
+	}
+	fork := &removedWholeFork{app: whole.App, irc: irc, addIDs: team.AddIDs}
+	seen := map[string]bool{operation: true}
+	for i, role := range whole.Roles {
+		address := "lead"
+		if i > 0 {
+			address = team.Preset.Members[i-1].Address
+			if address == "lead" || team.AddIDs[i-1] == "" {
+				return nil, false
+			}
+		}
+		var seed ownerlaunch.ForkRoleSeed
+		decoder := json.NewDecoder(bytes.NewReader(role.Seed))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&seed) != nil || seed.Goals != "" && !goalPolicy {
+			return nil, false
+		}
+		ref, err := seed.Ref()
+		canonical, marshalErr := json.Marshal(ref)
+		if err != nil || marshalErr != nil || ref.Address != address || ref.Operation != operation ||
+			seen[ref.Child] || seen[ref.Source] || !sameRemovedSnajpagentObject(role.Ref, canonical) {
+			return nil, false
+		}
+		fork.roles = append(fork.roles, ref)
+		seen[ref.Child], seen[ref.Source] = true, true
+	}
+	return fork, true
+}
+
+func (f *removedWholeFork) matchesResume(schema int, resume, completed json.RawMessage, cold bool,
+	marker removalRecoveryMarker, incarnation, receiptID, lead, operation string,
+) bool {
+	if len(completed) == 0 {
+		return schema == 1 && len(resume) == 0
+	}
+	if !sameRemovedSnajpagentObject(resume, completed) || (cold && schema != 5) || (!cold && schema != 4) {
+		return false
+	}
+	var finished struct {
+		Members []removedForkResumeMember `json:"members"`
+		Request struct {
+			Archive json.RawMessage `json:"archive"`
+			Cold    json.RawMessage `json:"cold"`
+			Spec    struct {
+				ReceiptID  string                `json:"receipt_id"`
+				Lead       string                `json:"lead_incarnation"`
+				Operation  string                `json:"initial_operation_id"`
+				Descriptor removedForkDescriptor `json:"descriptor"`
+				Worker     removedForkWorker     `json:"worker"`
+			} `json:"spec"`
+			Cohort *struct {
+				Members []struct {
+					Worker     removedForkWorker         `json:"request"`
+					Startup    sessionview.StartupAnchor `json:"startup"`
+					FirstInput sessionview.Receipt       `json:"first_input"`
+				} `json:"members"`
+			} `json:"cohort"`
+		} `json:"request"`
+	}
+	if json.Unmarshal(completed, &finished) != nil {
+		return false
+	}
+	request := finished.Request
+	spec := request.Spec
+	if (cold && (len(request.Archive) != 0 || !removedSnajpagentObject(request.Cold))) ||
+		(!cold && (len(request.Cold) != 0 || !removedSnajpagentObject(request.Archive))) ||
+		spec.ReceiptID != receiptID || spec.Lead != lead || spec.Operation != operation ||
+		!spec.Descriptor.matches(marker, incarnation, f.app) ||
+		!spec.Worker.matchesSuccessor(f.roles[0]) || spec.Worker.ManagedNew != f.roles[0].SHA256 ||
+		spec.Worker.IRC != (f.irc != 0) || spec.Worker.Peer {
+		return false
+	}
+	if len(f.roles) == 1 {
+		return request.Cohort == nil
+	}
+	if request.Cohort == nil || len(request.Cohort.Members) != len(f.addIDs) || len(finished.Members) != len(f.addIDs) {
+		return false
+	}
+	for i, member := range request.Cohort.Members {
+		ready := finished.Members[i].Ready
+		if !member.Worker.matchesSuccessor(f.roles[i+1]) || !member.Worker.IRC || !member.Worker.Peer ||
+			!member.Startup.Valid() || member.FirstInput != (sessionview.Receipt{}) || ready == nil ||
+			ready.State != "ready" || ready.RequestID != finished.Members[i].Worker.RequestID ||
+			ready.Owner.SessionID != f.roles[i+1].Child {
+			return false
+		}
+		finished.Members[i].startup = member.Startup
+	}
+	f.resumed = finished.Members
+	return true
+}
+
+func (f *removedWholeFork) matchesBinding(marker removalRecoveryMarker, binding BackendBinding, digest string, revision uint64,
+	incarnation, receiptID, lead string, sampledOwner json.RawMessage, cohort *removedSnajpagentCohort,
+) bool {
+	data, err := json.Marshal(binding)
+	hash := sha256.Sum256(data)
+	if err != nil || digest != hex.EncodeToString(hash[:]) || binding.validate(marker.Workspace, marker.Slug, true) != nil ||
+		binding.Backend != snajpagentBindingKind || binding.State != "ready" || binding.SessionIncarnation != incarnation ||
+		binding.CreationReceiptID != receiptID || binding.Revision != revision || revision != 3+2*uint64(len(f.addIDs)) ||
+		len(binding.Conversations) != len(f.roles) || binding.Conversations[0].Incarnation != lead ||
+		(cohort != nil) != (len(f.addIDs) != 0) {
+		return false
+	}
+	var owner ownerlaunch.Owner
+	if json.Unmarshal(sampledOwner, &owner) != nil || owner.SessionID != f.roles[0].Child {
+		return false
+	}
+	for i, seat := range binding.Conversations {
+		if seat.Address != f.roles[i].Address || seat.NativeID != f.roles[i].Child || seat.State != "ready" {
+			return false
+		}
+	}
+	if cohort == nil {
+		return true
+	}
+	if !removedSnajpagentObject(cohort.RoomIRC) || len(cohort.Members) != len(f.addIDs) {
+		return false
+	}
+	for i, member := range cohort.Members {
+		seat, ref := binding.Conversations[i+1], member.Worker.Ref
+		sample := member.Sampled
+		bound := sessionview.DirectWatermark{Sequence: sample.Sequence, End: sample.End, SHA256: sample.SHA256}
+		if ref.Member != seat.Address || ref.MemberIncarnation != seat.Incarnation || ref.AddID != f.addIDs[i] ||
+			sample.Owner.SessionID != seat.NativeID || sample.Sequence < 2 ||
+			!member.Startup.Matches(bound) || member.FirstInput != (sessionview.Receipt{}) {
+			return false
+		}
+		if len(f.resumed) != 0 {
+			resumed := f.resumed[i]
+			if resumed.Worker != ref || resumed.Ready.Owner != sample.Owner || resumed.startup != member.Startup {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (f *removedWholeFork) matchesRoster(data []byte, binding BackendBinding, cohort *removedSnajpagentCohort) bool {
+	var roster struct {
+		Schema             int
+		Backend            string
+		BackendContract    int
+		Workspace, Slug    string
+		RootCreationID     string
+		SessionIncarnation string
+		LeadIncarnation    string
+		IRC                json.RawMessage
+		RoomIRC            *struct{ State string }
+		Members            []struct {
+			Selection          struct{ Address string }
+			AddID, Incarnation string
+			PackageRoot        string
+			HostContextSHA256  string
+			Ready              *struct {
+				InputID, SessionID string
+				Startup            sessionview.StartupAnchor
+			}
+		}
+	}
+	if _, err := readLifecycleObject(data, 256<<10); err != nil || json.Unmarshal(data, &roster) != nil ||
+		roster.Schema != 6 || roster.Backend != string(binding.Backend) || roster.BackendContract != 1 ||
+		roster.Workspace != binding.Workspace || roster.Slug != binding.Slug || roster.RootCreationID != binding.CreationReceiptID ||
+		roster.SessionIncarnation != binding.SessionIncarnation || roster.LeadIncarnation != binding.Conversations[0].Incarnation ||
+		len(roster.IRC) != 0 || roster.RoomIRC == nil || roster.RoomIRC.State != "revoked" || len(roster.Members) != len(f.addIDs) {
+		return false
+	}
+	for i, member := range roster.Members {
+		seat := binding.Conversations[i+1]
+		if member.Selection.Address != seat.Address || member.Incarnation != seat.Incarnation || member.AddID != f.addIDs[i] ||
+			member.PackageRoot != f.app || member.Ready == nil || member.Ready.InputID != "" || member.Ready.SessionID != seat.NativeID ||
+			member.Ready.Startup != cohort.Members[i].Startup || member.HostContextSHA256 != member.Ready.Startup.ContextSHA256 {
+			return false
+		}
+	}
+	return true
+}
+
+// Select the retired arm using the original receipt and continuation.
+func readRemovedSnajpagentOrigin(marker removalRecoveryMarker, digest, incarnation, receiptID, lead string,
+	sequence uint64, operation, continuationDigest string, completed, coldCompleted json.RawMessage,
+) (removedSnajpagentOrigin, error) {
+	var zero removedSnajpagentOrigin
 	held := errors.New("invalid managed snajpagent removal origin")
 	creation, err := readRemovedSnajpagentObject(marker, "creation", digest)
 	if err != nil {
-		return false, err
+		return zero, err
 	}
 	continuation, err := readRemovedSnajpagentObject(marker, "continuation", continuationDigest)
 	if err != nil {
-		return false, err
+		return zero, err
 	}
 	var receipt struct {
 		Schema    int    `json:"schema"`
@@ -959,6 +1264,8 @@ func removedSnajpagentInputRequired(marker removalRecoveryMarker, digest, incarn
 			Kind, Backend, Slug string
 			InitialInput        json.RawMessage `json:"initialInput"`
 			Fork                json.RawMessage `json:"fork"`
+			WholeFork           json.RawMessage `json:"wholeFork"`
+			Team                json.RawMessage `json:"team"`
 			Plan                json.RawMessage `json:"plan"`
 			PreparationID       json.RawMessage `json:"preparationId"`
 			PreparationDigest   json.RawMessage `json:"preparationDigest"`
@@ -966,18 +1273,21 @@ func removedSnajpagentInputRequired(marker removalRecoveryMarker, digest, incarn
 		Native struct {
 			Incarnation string `json:"sessionIncarnation"`
 			Lead        string `json:"leadIncarnation"`
+			Contract    int    `json:"backendContract"`
+			IRC         uint8  `json:"ircControlVersion"`
+			Direct      bool   `json:"nativeDirect"`
+			GoalPolicy  bool   `json:"goalPolicyV1"`
 		} `json:"snajpagent"`
 	}
 	var original struct {
 		Schema int    `json:"schema"`
 		Phase  string `json:"phase"`
 		Spec   struct {
-			ReceiptID string `json:"receipt_id"`
-			Lead      string `json:"lead_incarnation"`
-			Operation string `json:"initial_operation_id"`
-			Worker    struct {
-				Fork json.RawMessage `json:"fork"`
-			} `json:"worker"`
+			ReceiptID  string                `json:"receipt_id"`
+			Lead       string                `json:"lead_incarnation"`
+			Operation  string                `json:"initial_operation_id"`
+			Descriptor removedForkDescriptor `json:"descriptor"`
+			Worker     removedForkWorker     `json:"worker"`
 		} `json:"spec"`
 		Input  json.RawMessage `json:"input"`
 		Resume json.RawMessage `json:"resume"`
@@ -991,11 +1301,11 @@ func removedSnajpagentInputRequired(marker removalRecoveryMarker, digest, incarn
 		json.Unmarshal(continuation, &original) != nil || original.Schema < 1 || original.Schema > 5 ||
 		original.Spec.ReceiptID != receiptID || original.Spec.Lead != lead || original.Spec.Operation != operation ||
 		len(operation) != 32 || !validLifecycleJournalID(operation+operation) || sequence == 0 {
-		return false, held
+		return zero, held
 	}
 	if original.Schema == 5 || len(coldCompleted) != 0 {
 		if original.Schema != 5 || !sameRemovedSnajpagentObject(coldCompleted, original.Resume) {
-			return false, held
+			return zero, held
 		}
 	} else if len(original.Resume) != 0 {
 		var resume struct {
@@ -1004,10 +1314,29 @@ func removedSnajpagentInputRequired(marker removalRecoveryMarker, digest, incarn
 			} `json:"request"`
 		}
 		if json.Unmarshal(original.Resume, &resume) != nil || len(resume.Request.Cold) != 0 {
-			return false, held
+			return zero, held
 		}
 	}
 	request := receipt.Request
+	if receipt.Schema == 10 {
+		if request.Kind != "fork" || receipt.Native.Contract != 1 || receipt.Native.IRC == 1 && !receipt.Native.Direct ||
+			sequence != 2 || original.Phase != "fork-proved" ||
+			len(original.Input) != 0 || len(request.Fork) != 0 || len(request.InitialInput) != 0 ||
+			len(request.Plan) != 0 || len(request.PreparationID) != 0 || len(request.PreparationDigest) != 0 {
+			return zero, held
+		}
+		fork, ok := decodeRemovedWholeFork(request.WholeFork, request.Team, marker.Slug, operation, receipt.Native.IRC, receipt.Native.GoalPolicy)
+		if !ok || original.Owner.SessionID != fork.roles[0].Child ||
+			!original.Spec.Descriptor.matches(marker, incarnation, fork.app) ||
+			!original.Spec.Worker.matchesOriginal(fork.roles[0], receipt.Native.IRC) ||
+			!fork.matchesResume(original.Schema, original.Resume, completed, len(coldCompleted) != 0, marker, incarnation, receiptID, lead, operation) {
+			return zero, held
+		}
+		return removedSnajpagentOrigin{fork: fork}, nil
+	}
+	if len(request.WholeFork) != 0 || len(original.Spec.Worker.ForkRole) != 0 {
+		return zero, held
+	}
 	if receipt.Schema == 7 && request.Kind == "fork" {
 		var fork struct {
 			Source string          `json:"sourceSlug"`
@@ -1021,9 +1350,9 @@ func removedSnajpagentInputRequired(marker removalRecoveryMarker, digest, incarn
 			!sameRemovedSnajpagentObject(fork.Seed, original.Spec.Worker.Fork) || json.Unmarshal(fork.Seed, &seed) != nil ||
 			sequence != 2 || seed.Operation != operation || seed.Child != original.Owner.SessionID ||
 			original.Phase != "fork-proved" || len(original.Input) != 0 {
-			return false, held
+			return zero, held
 		}
-		return false, nil
+		return zero, nil
 	}
 	newInput := receipt.Schema == 6 && request.Kind == "new" && len(request.Plan) == 0
 	planInput := receipt.Schema == 8 && request.Kind == "plan" && removedSnajpagentObject(request.Plan)
@@ -1040,41 +1369,41 @@ func removedSnajpagentInputRequired(marker removalRecoveryMarker, digest, incarn
 		initial.Text == nil || initial.Operation != operation || (planInput && *initial.Text == "") ||
 		!removedSnajpagentObject(original.Input) || json.Unmarshal(original.Input, &committed) != nil ||
 		committed.RequestID != operation || committed.Status != "committed" || committed.Event != "input_received" || committed.Sequence != sequence {
-		return false, held
+		return zero, held
 	}
-	return true, nil
+	return removedSnajpagentOrigin{inputRequired: true}, nil
 }
 
-func verifyRemovedSnajpagentRoster(marker removalRecoveryMarker, archived bool, selector, sampled, final string) error {
+func readRemovedSnajpagentRoster(marker removalRecoveryMarker, archived bool, selector, sampled, final string) ([]byte, error) {
 	held := errors.New("invalid managed snajpagent roster removal proof")
 	if !validLifecycleJournalID(sampled) || final != "" && !validLifecycleJournalID(final) {
-		return held
+		return nil, held
 	}
 	want := sampled
 	if final != "" {
 		want = final
 	}
 	if (archived && selector != want) || (!archived && selector != sampled) {
-		return held
+		return nil, held
 	}
 	file, info, err := OpenRegularFile(marker.Recovery, "snajpagent-selectors/roster.json")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer file.Close()
 	const maximum = 256 << 10
 	if info.Size() > maximum {
-		return held
+		return nil, held
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maximum+1))
 	if err != nil || len(data) < 2 || int64(len(data)) != info.Size() || data[len(data)-1] != '\n' {
-		return held
+		return nil, held
 	}
 	sum := sha256.Sum256(data[:len(data)-1])
 	if hex.EncodeToString(sum[:]) != want {
-		return held
+		return nil, held
 	}
-	return nil
+	return data, nil
 }
 
 func validatePrivateRemovalDirectory(info os.FileInfo) error {

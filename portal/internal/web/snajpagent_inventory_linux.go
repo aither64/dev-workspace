@@ -869,6 +869,13 @@ func (inv *retainedInventory) readRetiredArchiveIssuers(dir string, scope Snajpa
 		!record.matchesReceiptProvider(receipt.Snajpagent) {
 		return retainedInventoryUnsafe
 	}
+	if fork := receipt.Request.WholeFork; fork != nil {
+		if !snajpagentArchiveOriginSupported(receipt, inv.ManagedSessionV1) ||
+			(receipt.Request.Team != nil) != (roster != nil) || !matchesWholeForkBinding(fork, binding, true) ||
+			roster != nil && !matchesSnajpagentFullLifecycleRoster(receipt, *roster) {
+			return retainedInventoryUnsafe
+		}
+	}
 	if _, err := read("continuation", sessionlaunch.ContinuationReadLimit); err != nil {
 		return err
 	}
@@ -887,7 +894,7 @@ func (inv *retainedInventory) readRetiredArchiveIssuers(dir string, scope Snajpa
 		if _, err := read("input", 1<<20); err != nil {
 			return err
 		}
-	} else if receipt.Request.Fork == nil || selectors["input"] != "" {
+	} else if receipt.retainedForkSource() == "" || selectors["input"] != "" {
 		return retainedInventoryUnsafe
 	}
 	inputDir, err := openRetainedSnajpagentDirectory(inv.UserStateRoot, "removed", filepath.Base(inv.namespace("removed")), filepath.Base(dir), "snajpagent-selectors")
@@ -900,7 +907,7 @@ func (inv *retainedInventory) readRetiredArchiveIssuers(dir string, scope Snajpa
 	if closeErr := inputDir.Close(); err != nil || closeErr != nil {
 		return retainedInventoryUnsafe
 	}
-	_, err = inv.retainArchivedIssuers(scope, controller, original, record)
+	_, err = inv.retainArchivedIssuers(controller, original, record, receipt)
 	return err
 }
 
@@ -1201,8 +1208,8 @@ func (inv *retainedInventory) continuityController(scope SnajpagentReceiptScope)
 	return controller
 }
 
-func (inv *retainedInventory) retainArchivedIssuers(scope SnajpagentReceiptScope, controller sessionlaunch.Controller,
-	original sessionlaunch.LeadCustody, record SnajpagentArchiveRecord,
+func (inv *retainedInventory) retainArchivedIssuers(controller sessionlaunch.Controller,
+	original sessionlaunch.LeadCustody, record SnajpagentArchiveRecord, receipt snajpagentCreationReceipt,
 ) (sessionlaunch.LeadCustody, error) {
 	archive := record.resumeArchive()
 	lead, err := controller.ArchivedLead(inv.ctx, original, archive)
@@ -1210,6 +1217,11 @@ func (inv *retainedInventory) retainArchivedIssuers(scope SnajpagentReceiptScope
 		return sessionlaunch.LeadCustody{}, err
 	}
 	if !record.matchesProvider(lead.Spec.Worker) {
+		return sessionlaunch.LeadCustody{}, retainedInventoryUnsafe
+	}
+	fork := receipt.Request.WholeFork
+	if lead.Phase == sessionlaunch.ForkProved && (receipt.ReceiptID != lead.Spec.ReceiptID || !matchesSnajpagentLeadCommitment(lead, receipt)) ||
+		fork != nil && (lead.Phase != sessionlaunch.ForkProved || !matchesWholeForkBinding(fork, lead.Binding, true)) {
 		return sessionlaunch.LeadCustody{}, retainedInventoryUnsafe
 	}
 	if record.nativeDirect() {
@@ -1225,10 +1237,6 @@ func (inv *retainedInventory) retainArchivedIssuers(scope SnajpagentReceiptScope
 	}
 	if inv.issuers == nil {
 		inv.issuers = make(map[string]archiveTeamContinuity)
-	}
-	fork, err := readWholeForkForCustody(scope, lead, record.Sample.ReceiptSHA256)
-	if err != nil || !matchesWholeForkBinding(fork, lead.Binding, true) {
-		return sessionlaunch.LeadCustody{}, retainedInventoryUnsafe
 	}
 	inv.issuers[lead.Spec.Descriptor.InstanceID] = archiveTeamContinuity{
 		controller: &controller, lead: lead, proof: writer, fork: fork}
@@ -1252,6 +1260,7 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 	}
 	record, finalized, err := readSnajpagentArchivedRecord(scope, tracking.ArchiveOperationID)
 	if err != nil || finalized != tracking.FinalizedAt || lead.Spec.ReceiptID != record.Sample.ReceiptID ||
+		lead.Phase == sessionlaunch.ForkProved && planDigest(string(fact.raw)) != record.Sample.ReceiptSHA256 ||
 		!record.matchesReceiptProvider(receipt.Snajpagent) {
 		return retainedInventoryUnsafe
 	}
@@ -1260,7 +1269,7 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 		return retainedInventoryUnsafe
 	}
 	controller := inv.continuityController(scope)
-	current, err := inv.retainArchivedIssuers(scope, controller, *lead, record)
+	current, err := inv.retainArchivedIssuers(controller, *lead, record, receipt)
 	if err != nil {
 		return retainedInventoryUnsafe
 	}

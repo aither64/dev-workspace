@@ -1149,32 +1149,12 @@ module DevSession
       worker = spec['worker'] if spec.is_a?(Hash)
       owner = record['owner']
       lead = binding['conversations'].first
-      payload = {'version' => whole ? 3 : 1, 'child' => seed['child'], 'source' => seed['source'],
-        'watermark' => seed['watermark'], 'operation' => seed['operation']}
-      if whole
-        payload.merge!('address' => seed['address'], 'rows' => seed['rows'])
-      else
-        payload.merge!('user' => seed['user'], 'assistant' => seed['assistant'])
-      end
-      if seed.key?('goals') || seed.key?('goal_set_revision')
-        unless identity['goalPolicyV1'] == true && seed['goal_set_revision'].is_a?(Integer) &&
-               seed['goal_set_revision'].positive? && seed['goals'].is_a?(Array) && !seed['goals'].empty?
-          raise Error, 'snajpagent Fork tracking lacks exact goal seed proof'
-        end
-        payload['version'] = 2 unless whole
-        payload['goal_set_revision'] = seed['goal_set_revision']
-        payload['goals'] = seed['goals']
-      end
-      wire = JSON.generate(payload).gsub(/[<>&\u2028\u2029]/) { |character| format('\\u%04x', character.ord) }
-      commitment = Digest::SHA256.hexdigest(wire)
-      if whole
-        ref = payload.slice(*%w[child source watermark operation address]).merge('bytes' => wire.bytesize, 'sha256' => commitment)
-        exact_seed = ref['address'] == 'lead' && seed['rows'].is_a?(Array) && !seed['rows'].empty? &&
-                     role['ref'] == ref && worker&.fetch('fork_role', nil) == ref && !worker.key?('fork') &&
-                     whole['destinationApp'] == spec.dig('descriptor', 'app_store_path')
-      else
-        exact_seed = worker&.fetch('fork', nil) == seed && !worker.key?('fork_role')
-      end
+      commitment, ref = snajpagent_fork_seed_commitment(seed, whole: !!whole, goal_policy: identity['goalPolicyV1'])
+      exact_seed = if whole
+                     snajpagent_whole_fork_lead_matches?(whole, role, spec, ref)
+                   else
+                     worker&.fetch('fork', nil) == seed && !worker.key?('fork_role')
+                   end
       unless record['schema'].eql?(1) && record['phase'] == 'fork-proved' && spec.is_a?(Hash) &&
              spec.values_at('receipt_id', 'lead_incarnation', 'initial_operation_id') == [id, identity['leadIncarnation'], seed['operation']] &&
              worker.is_a?(Hash) && worker['id'] == identity['workerRequestId'] && worker['config_digest'] == identity['configDigest'] &&
@@ -1189,6 +1169,40 @@ module DevSession
              lead.values_at('address', 'incarnation', 'native_id', 'state') == ['lead', identity['leadIncarnation'], owner['SessionID'], 'ready']
         raise Error, 'snajpagent Fork tracking lacks exact inherited seed proof'
       end
+    end
+
+    private def snajpagent_fork_seed_commitment(seed, whole:, goal_policy:)
+      payload = {'version' => whole ? 3 : 1, 'child' => seed['child'], 'source' => seed['source'],
+                 'watermark' => seed['watermark'], 'operation' => seed['operation']}
+      if whole
+        payload.merge!('address' => seed['address'], 'rows' => seed['rows'])
+      else
+        payload.merge!('user' => seed['user'], 'assistant' => seed['assistant'])
+      end
+      if seed.key?('goals') || seed.key?('goal_set_revision')
+        unless goal_policy == true && seed['goal_set_revision'].is_a?(Integer) &&
+               seed['goal_set_revision'].positive? && seed['goals'].is_a?(Array) && !seed['goals'].empty?
+          raise Error, 'snajpagent Fork tracking lacks exact goal seed proof'
+        end
+        payload['version'] = 2 unless whole
+        payload['goal_set_revision'] = seed['goal_set_revision']
+        payload['goals'] = seed['goals']
+      end
+      wire = JSON.generate(payload).gsub(/[<>&\u2028\u2029]/) { |character| format('\\u%04x', character.ord) }
+      digest = Digest::SHA256.hexdigest(wire)
+      ref = payload.slice(*%w[child source watermark operation address]).merge('bytes' => wire.bytesize, 'sha256' => digest) if whole
+      [digest, ref]
+    end
+
+    private def snajpagent_whole_fork_lead_matches?(whole, role, spec, ref)
+      worker = spec['worker'] if spec.is_a?(Hash)
+      app = whole['destinationApp']
+      rows = role.dig('seed', 'rows')
+      child = ref['child']
+      child.is_a?(String) && child.match?(/\A[0-9a-f]{32}\z/) &&
+        ref['address'] == 'lead' && ref['bytes'].between?(1, 512 * 1024) && rows.is_a?(Array) && !rows.empty? &&
+        role['ref'] == ref && worker.is_a?(Hash) && worker['fork_role'] == ref && !worker.key?('fork') &&
+        app.is_a?(String) && app.start_with?('/') && File.expand_path(app) == app && app == spec.dig('descriptor', 'app_store_path')
     end
 
     private :require_snajpagent_tracking_exclusive!, :validate_snajpagent_tracking_privacy!,
@@ -10286,7 +10300,7 @@ module DevSession
       preparation = receipt.dig('request', 'preparationId')
       expected_creation = {'state' => 'ready'}
       if kind == 'fork'
-        source = receipt.dig('request', 'fork', 'sourceSlug')
+        source = receipt.dig('request', receipt['schema'] == 10 ? 'wholeFork' : 'fork', 'sourceSlug')
       else
         expected_creation.merge!('goal_sha256' => Digest::SHA256.hexdigest(receipt.dig('request', 'initialInput', 'text')),
                                  'initial_goal_sent' => true)
@@ -10424,7 +10438,19 @@ module DevSession
     def require_snajpagent_removal_origin!(record, receipt, kind, continuation)
       sample = record.fetch('sample')
       request = receipt.fetch('request')
-      if kind == 'fork'
+      if receipt['schema'] == 10
+        whole = request.fetch('wholeFork')
+        role = whole.fetch('roles').first
+        seed = role.fetch('seed')
+        sequence, operation = 2, seed['operation']
+        commitment, ref = snajpagent_fork_seed_commitment(seed, whole: true, goal_policy: receipt.dig('snajpagent', 'goalPolicyV1'))
+        proved = kind == 'fork' && continuation['phase'] == 'fork-proved' && !continuation.key?('input') &&
+          continuation.dig('owner', 'SessionID') == ref['child'] && sample.dig('owner', 'SessionID') == ref['child'] &&
+          snajpagent_whole_fork_lead_matches?(whole, role, continuation['spec'], ref) &&
+          continuation.dig('spec', 'worker', 'managed_new_v1') == commitment &&
+          !continuation.dig('spec', 'worker', 'allow_primary_selection') &&
+          snajpagent_whole_fork_removed_resume?(record, whole, ref)
+      elsif kind == 'fork'
         seed = request.fetch('fork').fetch('seed')
         sequence, operation = 2, seed['operation']
         proved = continuation['phase'] == 'fork-proved' && !continuation.key?('input') &&
@@ -10443,6 +10469,34 @@ module DevSession
              operation.is_a?(String) && operation.match?(/\A[0-9a-f]{32}\z/) && sequence.is_a?(Integer) && sequence.positive? &&
              sample['initial_seq'].eql?(sequence) && sample['initial_request_id'] == operation
         raise Error, 'invalid managed snajpagent removal evidence'
+      end
+    rescue KeyError, TypeError, NoMethodError
+      raise Error, 'invalid managed snajpagent removal evidence'
+    end
+
+    private def snajpagent_whole_fork_removed_resume?(record, whole, lead)
+      full = whole['roles'].length > 1
+      return false unless full == record.key?('cohort')
+      return true unless record.key?('completed_resume')
+
+      request = record.fetch('completed_resume').fetch('request')
+      spec = request.fetch('spec')
+      worker = spec.fetch('worker')
+      linked = (request['archive'].is_a?(Hash) && !request.key?('cold')) ||
+        (request['cold'].is_a?(Hash) && !request.key?('archive'))
+      return false unless linked && spec.dig('descriptor', 'app_store_path') == whole['destinationApp'] &&
+                          worker.values_at('action', 'session_id', 'managed_new_v1') == ['resume', lead['child'], lead['sha256']] &&
+                          !worker.key?('fork') && !worker.key?('fork_role')
+
+      return !request.key?('cohort') unless full
+
+      members = request.dig('cohort', 'members')
+      roles = whole.fetch('roles').drop(1)
+      members.is_a?(Array) && members.length == roles.length && members.zip(roles).all? do |member, role|
+        worker = member.fetch('request')
+        worker.values_at('action', 'member', 'session_id') == ['resume', role.dig('ref', 'address'), role.dig('ref', 'child')] &&
+          !worker.key?('fork') && !worker.key?('fork_role') &&
+          member['first_input'] == {'RequestID' => '', 'Status' => '', 'Sequence' => 0, 'Event' => ''}
       end
     end
 

@@ -91,6 +91,18 @@ class DevSessionTest < Minitest::Test
     assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', archived: true, resumed: true)
   end
 
+  def test_snajpagent_whole_fork_delete_recovers_exact_child_selectors
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', whole_fork: true)
+    assert_managed_delete_retains_selectors(cohort: true, kind: 'fork', whole_fork: true, archived: true, resumed: true)
+    assert_managed_delete_retains_selectors(cohort: true, kind: 'fork', whole_fork: true, resumed: :cold)
+  end
+
+  def test_snajpagent_whole_fork_delete_refuses_crossed_or_replayed_seed
+    %i[crossed_role crossed_seed replayed_seed cold_changed_source].each do |invalid|
+      assert_managed_delete_retains_selectors(cohort: true, kind: 'fork', whole_fork: true, resumed: :cold, invalid:)
+    end
+  end
+
   def test_snajpagent_archived_new_delete_preserves_original_input
     assert_managed_delete_retains_selectors(cohort: false, archived: true)
   end
@@ -128,7 +140,7 @@ class DevSessionTest < Minitest::Test
     end
   end
 
-  def assert_managed_delete_retains_selectors(cohort:, resumed: false, kind: 'new', invalid: nil, archived: false,
+  def assert_managed_delete_retains_selectors(cohort:, resumed: false, kind: 'new', invalid: nil, archived: false, whole_fork: false,
                                              upload_command: nil, state_home: nil, archive_width: nil)
     with_workspace do |workspace|
       slug = '2026-06-06-managed-delete'
@@ -152,6 +164,11 @@ class DevSessionTest < Minitest::Test
       input_operation = '4' * 32
       initial_sequence = fork ? 2 : 7
       source = '2026-06-05-fork-parent'
+      if whole_fork
+        source_plan = File.join(workspace, 'work', source, 'plan.md')
+        FileUtils.mkdir_p(File.dirname(source_plan))
+        File.write(source_plan, 'retained source plan')
+      end
       lead = '1' * 32
       manifest = {
         'schema' => 8, 'slug' => slug, 'backend' => {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => 'b' * 64},
@@ -175,8 +192,26 @@ class DevSessionTest < Minitest::Test
       continuation = {'schema' => 1, 'spec' => spec, 'owner' => {'SessionID' => lead, 'InstanceID' => '3' * 32}}
       if fork
         seed = {'child' => lead, 'operation' => input_operation}
-        request['fork'] = {'sourceSlug' => source, 'seed' => seed}
-        spec['worker']['fork'] = seed
+        if whole_fork
+          app = '/nix/store/' + 'a' * 32 + '-qualified-fork'
+          create_role = lambda do |address, child, origin, rows|
+            seed = {'child' => child, 'source' => origin, 'watermark' => {'seq' => 3, 'end' => 128, 'sha256' => 'f' * 64},
+                    'operation' => input_operation, 'address' => address, 'rows' => rows}
+            wire = JSON.generate({'version' => 3}.merge(seed))
+            {'seed' => seed, 'ref' => seed.reject { |key, _| key == 'rows' }.merge('bytes' => wire.bytesize, 'sha256' => Digest::SHA256.hexdigest(wire))}
+          end
+          roles = [create_role.call('lead', lead, '5' * 32, [{'role' => 'assistant', 'text' => 'inherited row'}])]
+          roles << create_role.call('implementer0', '2' * 32, '6' * 32, []) if cohort
+          request['wholeFork'] = {'sourceSlug' => source, 'destinationApp' => app, 'roles' => roles}
+          spec['descriptor'] = {'app_store_path' => app}
+          lead_ref = roles.first.fetch('ref')
+          spec.fetch('worker').merge!('fork_role' => lead_ref, 'managed_new_v1' => lead_ref.fetch('sha256'))
+          spec['worker']['fork_role'] = lead_ref.merge('child' => '7' * 32) if invalid == :crossed_role
+          roles.first['seed']['rows'] = [{'role' => 'assistant', 'text' => 'changed inherited row'}] if invalid == :crossed_seed
+        else
+          request['fork'] = {'sourceSlug' => source, 'seed' => seed}
+          spec['worker']['fork'] = seed
+        end
         continuation['phase'] = invalid == :phase ? 'input-proved' : 'fork-proved'
       else
         request['initialInput'] = {'text' => caption, 'operationId' => input_operation}
@@ -187,6 +222,7 @@ class DevSessionTest < Minitest::Test
       end
       receipt = {'schema' => {'new' => 6, 'fork' => 7, 'plan' => 8}.fetch(kind), 'workspace' => workspace, 'receiptId' => receipt_id,
                  'request' => request, 'snajpagent' => {'backendContract' => 1, 'sessionIncarnation' => 'b' * 64, 'leadIncarnation' => 'd' * 64}}
+      receipt['schema'] = 10 if whole_fork
       receipt['schema'] = 7.0 if invalid == :schema
       receipt_bytes = JSON.generate(receipt) + "\n"
       sample = {
@@ -209,6 +245,15 @@ class DevSessionTest < Minitest::Test
         sample['sample']['worker'] = {'worker' => {'request_id' => 'fixture'}, 'host' => {'version' => 1}}
         resume_request = {'operation_id' => 'b' * 64, 'spec' => {}}
         resume_request['cohort'] = {'members' => [{}]} if cohort
+        if whole_fork
+          successor = {'action' => 'resume', 'session_id' => lead, 'managed_new_v1' => lead_ref.fetch('sha256')}
+          successor['fork_role'] = lead_ref if invalid == :replayed_seed
+          resume_request['spec'] = {'descriptor' => spec.fetch('descriptor'), 'worker' => successor}
+          if cohort
+            peer = {'action' => 'resume', 'member' => 'implementer0', 'session_id' => '2' * 32}
+            resume_request['cohort']['members'] = [{'request' => peer, 'first_input' => {'RequestID' => '', 'Status' => '', 'Sequence' => 0, 'Event' => ''}}]
+          end
+        end
         if resumed == :cold
           link = {'operation_id' => resume_request.fetch('operation_id'), 'source_sha256' => 'e' * 64}
           link['operation_id'] = 'f' * 64 if invalid == :cold_crossed_operation
@@ -249,7 +294,10 @@ class DevSessionTest < Minitest::Test
           continuation['schema'] = 1
         end
       end
-      sample.merge!('phase' => 'drained', 'prepare' => {'Generation' => 7}, 'receipt' => {}, 'drained' => {}) if archived
+      if archived
+        sample.merge!('phase' => 'drained', 'prepare' => {'Generation' => 7}, 'receipt' => {}, 'drained' => {})
+        sample.fetch('cohort')['final'] = {'roster_sha256' => Digest::SHA256.hexdigest(revoked_roster.chomp)} if cohort
+      end
       paths = runner.send(:snajpagent_removal_paths, slug, {'snajpagent' => sample, 'snajpagent_tracking' => {},
                                                           'snajpagent_archive_operation' => archive_operation})
       binding = {
@@ -274,7 +322,7 @@ class DevSessionTest < Minitest::Test
       end
       expected = {'creation' => receipt_bytes, 'binding' => binding_bytes + "\n", 'continuation' => JSON.generate(continuation)}
       expected['input'] = '{}' unless fork || invalid == :missing_input
-      expected['roster'] = original_roster if cohort
+      expected['roster'] = archived ? revoked_roster : original_roster if cohort
       expected['archive'] = JSON.generate(sample) if archived
       expected.each do |name, bytes|
         FileUtils.mkdir_p(File.dirname(paths.fetch(name)), mode: 0700)
@@ -383,7 +431,8 @@ class DevSessionTest < Minitest::Test
       assert_equal(sample.fetch('completed_resume'), marker.dig('snajpagent', 'completed_resume')) if resumed
       assert_equal(digest, Digest::SHA256.file(File.join(recovery, archived ? 'archive' : 'work', 'portal.yml')).hexdigest)
       if cohort
-        assert_equal(sample.dig('cohort', 'roster_sha256'), marker.dig('snajpagent_selectors', 'roster'))
+        expected_digest = archived ? sample.dig('cohort', 'final', 'roster_sha256') : sample.dig('cohort', 'roster_sha256')
+        assert_equal(expected_digest, marker.dig('snajpagent_selectors', 'roster'))
         expected['roster'] = revoked_roster
       end
       expected.each do |name, bytes|
@@ -391,6 +440,7 @@ class DevSessionTest < Minitest::Test
         assert_equal(bytes, File.binread(File.join(recovery, 'snajpagent-selectors', name + '.json')))
       end
       assert_equal('retained workspace claim', File.read(shared))
+      assert_equal('retained source plan', File.read(source_plan)) if whole_fork
       assert_equal(Digest::SHA256.hexdigest(operation), runner.send(:completed_removal_history, slug))
       yield runner, workspace, slug, recovery if block_given?
       if resumed && archived
