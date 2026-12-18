@@ -366,23 +366,33 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedSteer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	save(&issued, pending)
 	want := planDigest(fmt.Sprintf("3:%s\nsteer:15:%s:%s:%s\n", lead.receipt.Request.InitialInput.WireSHA256, turn, requestID, planDigest(wire[1:])))
 	initialDigest := planDigest(fmt.Sprintf("3:%s\n", lead.receipt.Request.InitialInput.WireSHA256))
 	var recovered snajpagentPublicInputRecovery
+	pendingSaved := false
 	for _, tc := range []struct {
 		name, ownerInstance, replyTurn string
 		status                         sessionview.ReceiptStatus
 		seq                            uint64
 		digest                         string
+		issuedOnly                     bool
 	}{
-		{"committed", owner.InstanceID, turn, sessionview.Committed, 15, want},
-		{"definitely pending", owner.InstanceID, turn, sessionview.Pending, 0, initialDigest},
-		{"after pinned cut", owner.InstanceID, turn, sessionview.Committed, 21, initialDigest},
-		{"wrong turn", owner.InstanceID, origin, sessionview.Committed, 15, ""},
-		{"wrong owner", origin, turn, sessionview.Committed, 15, ""},
-		{"missing proof", owner.InstanceID, "", sessionview.Unknown, 0, ""},
+		{"committed before Pending saved", owner.InstanceID, turn, sessionview.Committed, 15, want, true},
+		{"missing before Pending saved", owner.InstanceID, "", sessionview.Unknown, 0, initialDigest, true},
+		{"committed", owner.InstanceID, turn, sessionview.Committed, 15, want, false},
+		{"definitely pending", owner.InstanceID, turn, sessionview.Pending, 0, initialDigest, false},
+		{"after pinned cut", owner.InstanceID, turn, sessionview.Committed, 21, initialDigest, false},
+		{"wrong turn", owner.InstanceID, origin, sessionview.Committed, 15, "", false},
+		{"wrong owner", origin, turn, sessionview.Committed, 15, "", false},
+		{"missing proof", owner.InstanceID, "", sessionview.Unknown, 0, "", false},
 	} {
+		saved := pending
+		if tc.issuedOnly {
+			saved = issued
+		} else if !pendingSaved {
+			save(&issued, pending)
+			pendingSaved = true
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
 				if err := w.exchange(initialInputFrame{"type": "hello", "version": 1},
@@ -405,10 +415,12 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedSteer(t *testing.T) {
 				}
 				return w.closed()
 			})
+			connects := 0
 			recovery := snajpagentPublicInputRecovery{
 				connect: func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
-					current, err := store.Claimed(ctx, *pending.Claim)
-					if err != nil || !reflect.DeepEqual(current, pending) {
+					connects++
+					current, err := store.Claimed(ctx, *saved.Claim)
+					if err != nil || !reflect.DeepEqual(current, saved) {
 						return nil, nil, fmt.Errorf("lookup did not use the closed scan's original claim: %v", err)
 					}
 					client, err := sessionview.Dial(ctx, socket, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
@@ -416,6 +428,9 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedSteer(t *testing.T) {
 				},
 			}
 			inputs, digest, err := readSnajpagentPublicInputs(ctx, lead, bound, store, &recovery)
+			if connects != 1 {
+				t.Fatalf("expected one passive lookup connection, got %d: %v", connects, err)
+			}
 			awaitInitialInputPeer(t, done)
 			if tc.digest == "" {
 				if err == nil {
@@ -426,13 +441,23 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedSteer(t *testing.T) {
 			if err != nil || digest != tc.digest || (len(inputs) == 1) != (tc.digest == want) {
 				t.Fatalf("passive Steer digest: rows=%d error=%v", len(inputs), err)
 			}
-			if current, err := store.Claimed(ctx, *pending.Claim); err != nil || !reflect.DeepEqual(current, pending) {
+			if current, err := store.Claimed(ctx, *saved.Claim); err != nil || !reflect.DeepEqual(current, saved) {
 				t.Fatalf("History changed the original pending claim: %v", err)
 			}
 			if tc.digest == want {
-				recovered = recovery
+				proof := recovery.proofs[*saved.Claim]
+				if !proof.matches(saved) || !proof.matches(accepted) {
+					t.Fatal("original claim or identical promotion did not bind to publication")
+				}
+				if !tc.issuedOnly {
+					recovered = recovery
+				}
 			}
 		})
+	}
+	if len(recovered.proofs) == 0 {
+		// The committed Pending subtest may be excluded by -run.
+		return
 	}
 	inputs := map[uint64]snajpagentPublicInput{}
 	input, err := snajpagentPublicSteerInput(lead, accepted)

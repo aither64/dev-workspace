@@ -477,6 +477,11 @@ func (attempt snajpagentPublicPendingInput) lookup(ctx context.Context, client *
 		return zero, err
 	}
 	observed, err := snajpagentComposerProof(row, got)
+	if err == nil && row.InputProof.State == "" && got.Status == sessionview.Unknown {
+		// A reply can be lost before Pending was saved. The full native
+		// digest still has to prove this cut without the unobserved input.
+		return zero, nil
+	}
 	_, publish, compareErr := snajpagentComposerCompare(row.InputProof, observed)
 	if err != nil || compareErr != nil || !publish || observed.State == inputdelivery.ManagedProofRefused {
 		return zero, sessionlaunch.ErrHeld
@@ -611,9 +616,10 @@ func readSnajpagentPublicInputs(ctx context.Context, lead *snajpagentHistoryLead
 			return true
 		}
 		if row.Intent.ComposerAction == inputdelivery.ComposerSteer {
-			if recovery != nil && row.InputProof.State == inputdelivery.ManagedProofPending {
+			proof := row.InputProof
+			if recovery != nil && (proof.State == "" || proof.State == inputdelivery.ManagedProofPending) {
 				_, detail, err := snajpagentPublicSteerIntent(lead, row)
-				if err != nil || !snajpagentPublicSteerProof(row.InputProof) {
+				if err != nil || (proof.State == inputdelivery.ManagedProofPending && !snajpagentPublicSteerProof(proof)) {
 					return false
 				}
 				return addPending(snajpagentPublicPendingInput{row: row, steer: detail})
