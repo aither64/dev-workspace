@@ -81,8 +81,13 @@ func TestIRCAuthorityWatchExistingTeamLockIsReadOnly(t *testing.T) {
 }
 
 func TestFullIRCRoomWatchTransitionContention(t *testing.T) {
-	for _, mode := range []string{"release", "sustained", "lifecycle", "canceled", "startup", "authority"} {
-		t.Run(mode, func(t *testing.T) {
+	const noisyRelease = "release with sibling traffic"
+	for _, name := range []string{"release", noisyRelease, "sustained", "lifecycle", "canceled", "startup", "authority"} {
+		t.Run(name, func(t *testing.T) {
+			mode := name
+			if name == noisyRelease {
+				mode = "release"
+			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			state, workspace := t.TempDir(), t.TempDir()
@@ -176,6 +181,30 @@ func TestFullIRCRoomWatchTransitionContention(t *testing.T) {
 			if mode != "authority" {
 				takeTransition()
 			}
+			if name == noisyRelease || mode == "sustained" || mode == "lifecycle" {
+				// Wake the watch before the first recheck is due and keep
+				// waking it through contention or real invalidation.
+				sibling := filepath.Join(lifecycle, "sibling.json")
+				if err := os.WriteFile(sibling, []byte("unrelated"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				traffic, stop := context.WithCancel(ctx)
+				stopped := make(chan struct{})
+				defer func() { stop(); <-stopped }()
+				go func() {
+					defer close(stopped)
+					ticker := time.NewTicker(10 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-traffic.Done():
+							return
+						case <-ticker.C:
+							_ = os.WriteFile(sibling, []byte("unrelated"), 0600)
+						}
+					}
+				}()
+			}
 			awaitPairedNewSplit(t, ticks) // First armed check while the lock is held.
 			if mode == "release" {
 				err := authority.Admit(ctx, host, request, func(supervisor.IRCRoomGrant) error {
@@ -217,25 +246,6 @@ func TestFullIRCRoomWatchTransitionContention(t *testing.T) {
 					cancel()
 					want = context.Canceled
 				}
-			case "sustained":
-				// Unrelated inotify traffic must neither reset the budget nor
-				// keep the exact transition conflict from expiring.
-				traffic, stop := context.WithCancel(ctx)
-				stopped := make(chan struct{})
-				defer func() { stop(); <-stopped }()
-				go func() {
-					defer close(stopped)
-					ticker := time.NewTicker(10 * time.Millisecond)
-					defer ticker.Stop()
-					for {
-						select {
-						case <-traffic.Done():
-							return
-						case <-ticker.C:
-							_ = os.WriteFile(filepath.Join(lifecycle, "sibling.json"), nil, 0600)
-						}
-					}
-				}()
 			}
 			held := awaitPairedNewSplit(t, done)
 			if !errors.Is(held, want) {

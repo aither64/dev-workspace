@@ -149,6 +149,7 @@ func (w *ircAuthorityWatch) changed(events []byte) bool {
 type retryIRCTransition func(acquire func() error, recheck func(context.Context) error) error
 
 func (w *ircAuthorityWatch) wait(ctx context.Context, recheck func(context.Context, retryIRCTransition) error) error {
+	next := time.Now().Add(ircAuthorityInterval)
 	wake, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if err != nil {
 		return err
@@ -171,21 +172,26 @@ func (w *ircAuthorityWatch) wait(ctx context.Context, recheck func(context.Conte
 		return w.retryTransition(ctx, fds, acquire, recheck)
 	}
 	for ctx.Err() == nil {
-		count, err := unix.Poll(fds, int(ircAuthorityInterval/time.Millisecond))
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
-		if err != nil || fds[0].Revents & ^int16(unix.POLLIN) != 0 {
+		wait := max(0, time.Until(next))
+		_, err := unix.Poll(fds, int((wait+time.Millisecond-1)/time.Millisecond))
+		if !errors.Is(err, unix.EINTR) && (err != nil || fds[0].Revents & ^int16(unix.POLLIN) != 0) {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
 		if err := w.drain(); err != nil {
 			return err
 		}
-		if count == 0 {
-			if err := recheck(ctx, retryTransition); err != nil {
-				return err
-			}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		// Unrelated events can wake every poll without changing authority.
+		// Recheck on the original schedule after draining those events.
+		if time.Now().Before(next) {
+			continue
+		}
+		if err := recheck(ctx, retryTransition); err != nil {
+			return err
+		}
+		next = time.Now().Add(ircAuthorityInterval)
 	}
 	return ctx.Err()
 }
