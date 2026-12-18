@@ -1348,6 +1348,49 @@ async function checkProtectedMemberCaption(page, baseURL, slug) {
   await expect(input).toHaveCount(1);
 }
 
+async function checkProtectedWholeFork(page, baseURL, slug) {
+  page.setDefaultTimeout(5000);
+  const calls = [];
+  const scope = "a".repeat(64), rootScope = "e".repeat(64), lead = "3".repeat(32);
+  const history = (threadId, status) => ({threadId, status, entries: [], hasOlder: false, olderCursor: null});
+  const activity = threadId => ({threadId, currentState: "idle", currentTurnId: "", observedAtMs: Date.now()});
+  await page.route("**/thread/page**", route => route.fulfill({json: history(lead, "idle")}));
+  await page.route("**/activity", route => route.fulfill({json: activity(lead)}));
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/team-thread?**", route => route.fulfill({json: {
+    member: "implementer0", transcript: history(scope, "unknown"),
+  }}));
+  await page.route("**/team-stats?**", route => route.fulfill({json: {
+    members: [{address: "implementer0", snapshot: activity(scope)}],
+  }}));
+  await page.route("**/api/sessions/*/fork", route => {
+    const request = route.request();
+    calls.push({url: request.url(), scope: request.headers()["x-workspace-conversation-scope"], body: request.postDataJSON()});
+    return route.fulfill({status: 409, json: {error: "Session fork is unavailable."}});
+  });
+  await page.goto(`${baseURL}/${slug}/`);
+  const picker = page.locator("#codex-member"), fork = page.locator("#fork-open"), dialog = page.locator("#fork-dialog");
+  const submit = dialog.getByRole("button", {name: "Create fork"}), privacy = dialog.getByLabel("Sensitive session");
+  for (const address of ["lead", "implementer0"]) {
+    await picker.selectOption(address);
+    await page.locator("#session-actions-toggle").click();
+    await fork.click();
+    await expect(dialog.getByRole("heading", {name: "Fork session", exact: true})).toBeVisible();
+    await expect(dialog).toContainText("Each keeps their own verified conversation and settings.");
+    await expect(privacy).toBeChecked();
+    await expect(privacy).toBeDisabled();
+    await dialog.getByLabel("Short name").fill("fork-fixture");
+    await submit.click();
+    await expect(dialog.locator("#fork-progress")).toContainText("Session fork is unavailable.");
+    await expect(privacy).toBeDisabled();
+    await dialog.getByRole("button", {name: "Cancel"}).click();
+  }
+  assert.deepEqual(calls, Array(2).fill({url: `${baseURL}/api/sessions/${slug}/fork`, scope: rootScope,
+    body: {name: "fork-fixture", creationDate: "2026-12-18", browserNotificationsEnabled: true, sensitive: true, wholeSession: true}}));
+  await page.goto(`${baseURL}/${slug}/?member=reviewer0#codex`);
+  await expect(fork).toBeHidden();
+}
+
 async function checkProtectedMemberDirect(page, baseURL, slug) {
   const scopes = {implementer0: "a".repeat(64), implementer1: "b".repeat(64)};
   const offers = {implementer0: "1".repeat(64), implementer1: "2".repeat(64)};
@@ -1873,6 +1916,12 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkProtectedMemberCaption(page, baseURL, protectedSlug);
       console.log("Mounted member caption used one stable row across open, retry and seal");
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "whole-fork") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedWholeFork(page, baseURL, protectedSlug);
+      console.log("Mounted lead and member use the same whole-session dialog and root grant");
       return;
     }
     if (protectedSlug && process.argv[4] === "public-v1") {

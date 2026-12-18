@@ -593,8 +593,12 @@
 {{define "session-fork-dialog"}}
   {{if or .ForkAvailable (and (not .ProtectedLead) .Session.Interactive)}}
   <dialog id="fork-dialog">
-    <form id="fork-form" class="stack"{{if .ForkInheritsSettings}} data-inherits-settings="true"{{end}}>
+    <form id="fork-form" class="stack"{{if .ForkInheritsSettings}} data-inherits-settings="true"{{end}}{{if .ForkWholeSession}} data-whole-session="true"{{end}}>
+      {{if .ForkWholeSession}}
+      <div><h2>Fork session</h2><p class="muted">Copy the lead and all team members to a new session. Each keeps their own verified conversation and settings. Wait until everyone is idle. Worktrees, files and development clusters stay with this session.</p></div>
+      {{else}}
       <div><p class="eyebrow">New session</p><h2>Fork conversation</h2><p class="muted">{{if .ProtectedLead}}{{if .ProtectedGoalAccounting}}The fork copies the verified exchange and its goals. Unfinished goals start paused. Usage and turn counts start at zero. Worktrees, files and development clusters stay with this session.{{else}}The fork copies the verified exchange and the lead’s session settings. Worktrees, files and development clusters stay with this session.{{end}}{{else if .ForkInheritsSettings}}The fork inherits each member’s provider, model, reasoning level, access and instructions. Worktrees, files and development clusters stay with this session.{{else}}The conversation and Codex settings are copied. Choose a provider for the new session. Worktrees, files, and development clusters stay with this session.{{end}}</p></div>
+      {{end}}
       <input type="hidden" name="creationDate" value="{{.CreationDate}}">
       {{if and .ForkInheritsSettings (not .ProtectedLead)}}<p class="muted">All started team members must be loaded and idle.</p>{{else if not .ForkInheritsSettings}}
       <label data-creation-provider-label>Provider<select name="provider" data-creation-provider disabled><option value="">Loading providers…</option></select></label>

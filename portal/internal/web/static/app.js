@@ -2105,9 +2105,10 @@
               planTurnId: attempt.plan.turn, planSha256: attempt.plan.digest, clientUserMessageId: attempt.id}),
         });
       },
-      fork(name, creationDate, sensitive = false, browserNotificationsEnabled = true) {
+      fork(name, creationDate, sensitive = false, browserNotificationsEnabled = true, wholeSession = false) {
         return request(`/api/sessions/${encodeURIComponent(slug)}/fork`, {
-          method: "POST", body: JSON.stringify({name, creationDate, browserNotificationsEnabled, ...(sensitive ? {sensitive: true} : {})}),
+          method: "POST", body: JSON.stringify({name, creationDate, browserNotificationsEnabled,
+            ...(sensitive ? {sensitive: true} : {}), ...(wholeSession ? {wholeSession: true} : {})}),
           headers: {"X-Workspace-Conversation-Scope": scope},
         });
       },
@@ -3807,24 +3808,28 @@
     const forkForm = page.getElementById("fork-form");
     const forkOpen = page.getElementById("fork-open");
     const forkOnlyMenu = forkOpen && !page.getElementById("delete-session-open") ? page.getElementById("session-actions-toggle") : null;
-    const canFork = () => forkOpen && !forkOpen.disabled && currentLeadScope();
+    const wholeFork = forkForm?.dataset.wholeSession === "true";
+    const canFork = () => forkOpen && !forkOpen.disabled && currentGoalScope() &&
+      (!member || (wholeFork && Boolean(member.scope)));
     forkOpen?.addEventListener("click", () => { if (canFork()) forkDialog?.showModal(); });
     forkDialog?.querySelector("[data-dialog-close]")?.addEventListener("click", () => forkDialog.close());
     forkForm?.addEventListener("submit", async event => {
       event.preventDefault();
       if (!canFork() || forkForm.dataset.requestLocked === "true") return;
       forkForm.dataset.requestLocked = "true";
-      const controls = Array.from(forkForm.querySelectorAll("button, input, select"));
+      const controls = Array.from(forkForm.querySelectorAll("button, input, select")).filter(control => !control.disabled);
       controls.forEach(control => { control.disabled = true; });
       const progress = timedProgress(page.getElementById("fork-progress"), "Creating fork");
       try {
         const result = await client.fork(forkForm.elements.name.value, forkForm.elements.creationDate.value,
-          Boolean(forkForm.elements.sensitive?.checked), forkForm.elements.browserNotificationsEnabled?.checked !== false);
+          Boolean(forkForm.elements.sensitive?.checked), forkForm.elements.browserNotificationsEnabled?.checked !== false, wholeFork);
         progress.stop();
-        browser.location.assign(result.url);
+        if (forkDialog.open && currentGoalScope()) browser.location.assign(result.url);
       } catch (error) {
+        if (forkDialog.open && currentGoalScope()) progress.fail(error.message);
+        else progress.stop();
+      } finally {
         forkForm.dataset.requestLocked = "false";
-        progress.fail(error.message);
         controls.forEach(control => { control.disabled = false; });
       }
     });
@@ -4424,7 +4429,7 @@
       if (kind === "newest") {
         if (!member && result.status !== newestStatus) {
           newestStatus = result.status;
-          if (forkOpen) {
+          if (forkOpen && !wholeFork) {
             forkOpen.disabled = result.status === "active";
             if (forkOpen.disabled && forkDialog?.open && forkForm.dataset.requestLocked !== "true") forkDialog.close();
           }
@@ -4734,8 +4739,9 @@
       page.dispatchEvent(new browser.CustomEvent("session-transcript-filter-change", {detail: member ? "" : filter}));
       if (memberSelect) memberSelect.value = address;
       conversationPanel?.toggleAttribute("data-protected-member", Boolean(member));
-      if (forkOpen) forkOpen.hidden = Boolean(member);
-      if (forkOnlyMenu) forkOnlyMenu.hidden = Boolean(member);
+      const hideFork = Boolean(member && (!wholeFork || !member.scope));
+      if (forkOpen) forkOpen.hidden = hideFork;
+      if (forkOnlyMenu) forkOnlyMenu.hidden = hideFork;
       if (forkDialog?.open) forkDialog.close();
       if (member) protectedSettings?.suspend();
       else protectedSettings?.resume();

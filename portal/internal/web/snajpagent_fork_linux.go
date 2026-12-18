@@ -32,6 +32,7 @@ type snajpagentForkForm struct {
 	CreationDate                string `json:"creationDate"`
 	Sensitive                   bool   `json:"sensitive,omitempty"`
 	BrowserNotificationsEnabled *bool  `json:"browserNotificationsEnabled,omitempty"`
+	WholeSession                bool   `json:"wholeSession,omitempty"`
 }
 
 type snajpagentForkSource struct {
@@ -72,6 +73,12 @@ func (s *Server) snajpagentForkRequest(w http.ResponseWriter, r *http.Request, s
 	}
 	var form snajpagentForkForm
 	if !s.decodeJSON(w, r, &form) {
+		return true
+	}
+	if form.WholeSession {
+		// Whole-session transfer needs a qualified snapshot of every seat.
+		// The legacy pair cannot satisfy this request.
+		s.writeError(w, r, http.StatusConflict, "Session fork is unavailable.")
 		return true
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), snajpagentForkRequestTimeout)

@@ -200,7 +200,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
 		t.Skip("set PORTAL_BROWSER_TEST=1 to run mounted protected composer")
 	}
-	for _, scenario := range []string{"composer", "public-v1", "member", "member-direct", "member-caption", "tabs"} {
+	for _, scenario := range []string{"composer", "public-v1", "member", "member-direct", "member-caption", "tabs", "whole-fork"} {
 		t.Run(scenario, func(t *testing.T) { testProtectedComposerBrowser(t, scenario) })
 	}
 }
@@ -231,7 +231,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			})
 			return
 		}
-		if (scenario == "member" || scenario == "member-direct" || scenario == "member-caption" || scenario == "tabs") && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
+		if (scenario == "member" || scenario == "member-direct" || scenario == "member-caption" || scenario == "tabs" || scenario == "whole-fork") && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
 			team := &teamManagementView{Rows: []teamMemberView{
 				{Address: "lead", State: "ready", StateLabel: "ready"},
 				{Address: "implementer0", State: "ready", StateLabel: "ready", ProtectedHistory: true, Scope: strings.Repeat("a", 64)},
@@ -241,8 +241,9 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			if scenario == "member-direct" {
 				team.Rows[1].DirectKey, team.Rows[2].DirectKey = strings.Repeat("1", 64), strings.Repeat("2", 64)
 			}
+			wholeFork := scenario == "whole-fork"
 			f.server.render(w, "session", pageData{
-				Session:        &session.Summary{Manifest: session.Manifest{Slug: f.audience.receipt.Slug}},
+				Session:        &session.Summary{Manifest: session.Manifest{Slug: f.audience.receipt.Slug, Sensitive: wholeFork}},
 				SessionBackend: "snajpagent", ProtectedLead: true, ProtectedPaging: true, ProtectedTurns: true,
 				ProtectedActivity: true, ProtectedStop: true, ProtectedSend: r.URL.Query().Get("member-send-only") == "", ProtectedComposer: true,
 				ProtectedMemberSend: scenario == "member-direct",
@@ -251,7 +252,8 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				GoalPolicySupported: true,
 				TeamOperatorScope:   strings.Repeat("b", 64), CommunicationScope: "fixture-contact-scope",
 				TeamIRCAutomatic: true, TeamIRCGeneration: strings.Repeat("c", 32),
-				TeamView: team,
+				TeamView: team, ForkAvailable: wholeFork, ForkInheritsSettings: wholeFork, ForkWholeSession: wholeFork,
+				CreationDate: "2026-12-18",
 			})
 			return
 		}

@@ -17,8 +17,46 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
+
+func TestSnajpagentWholeForkSeatRetainsOriginalAnchorAndIdleCut(t *testing.T) {
+	anchor := sessionview.StartupAnchor{Sequence: 1, End: 64, SHA256: strings.Repeat("a", 64), ContextSHA256: strings.Repeat("b", 64)}
+	state := sessionview.State{Sequence: anchor.Sequence, End: anchor.End, SHA256: anchor.SHA256,
+		Provider: "gateway", Model: "fixture", Effort: "high", Startup: anchor}
+	peer := snajpagentForkSeat{startup: &anchor, state: state}
+	if !peer.matchesState(state) {
+		t.Fatal("an unused peer with its exact Startup anchor was denied")
+	}
+	for name, change := range map[string]func(*sessionview.State){
+		"working":  func(s *sessionview.State) { s.Active = true },
+		"advanced": func(s *sessionview.State) { s.Sequence++ },
+		"settings": func(s *sessionview.State) { s.Effort = "low" },
+		"startup":  func(s *sessionview.State) { s.Startup.ContextSHA256 = strings.Repeat("c", 64) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			current := state
+			change(&current)
+			if peer.matchesState(current) {
+				t.Fatal("changed seat matched the original cut")
+			}
+		})
+	}
+	leadState := state
+	leadState.Startup = sessionview.StartupAnchor{}
+	leadState.Sequence = 3
+	lead := snajpagentForkSeat{state: leadState, initial: sessionview.Receipt{
+		RequestID: strings.Repeat("d", 32), Status: sessionview.Committed, Event: "input_received", Sequence: 2,
+	}}
+	if !lead.matchesState(leadState) {
+		t.Fatal("the lead's committed initial input was denied")
+	}
+	peer.initial = lead.initial
+	if peer.matchesState(state) {
+		t.Fatal("a Startup peer accepted an unrelated initial input")
+	}
+}
 
 func TestSnajpagentForkMountedSourceAndPermission(t *testing.T) {
 	for _, writer := range []string{"original", "paired", "selectable"} {
@@ -83,9 +121,9 @@ func TestSnajpagentForkMountedSourceAndPermission(t *testing.T) {
 			}
 			allowed = false
 			starts := f.host.started
-			post := func(origin, token string) int {
+			post := func(origin, token string, fields ...string) int {
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, s.config.BaseURL+"/api/sessions/"+scope.Slug+"/fork",
-					strings.NewReader(`{"name":"fork","creationDate":"2026-12-11"}`))
+					strings.NewReader(`{"name":"fork","creationDate":"2026-12-11"`+strings.Join(fields, "")+`}`))
 				req.Header.Set("Origin", origin)
 				req.Header.Set("Content-Type", "application/json")
 				req.Header.Set(snajpagentConversationScopeHeader, token)
@@ -102,6 +140,9 @@ func TestSnajpagentForkMountedSourceAndPermission(t *testing.T) {
 			}
 			if checks != before {
 				t.Fatal("unbound Fork reached transfer admission")
+			}
+			if got := post(s.config.BaseURL, grant.scope, `,"wholeSession":true`); got != http.StatusConflict || checks != before {
+				t.Fatalf("unqualified whole-session Fork fell through to legacy transfer: status %d, checks %d -> %d", got, before, checks)
 			}
 			if got := post(s.config.BaseURL, grant.scope); got != http.StatusConflict || (checks == before+1) != offered {
 				t.Fatalf("unavailable Fork returned %d, admission checks %d -> %d", got, before, checks)

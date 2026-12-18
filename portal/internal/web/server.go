@@ -304,6 +304,7 @@ type pageData struct {
 	TeamView                     *teamManagementView
 	ForkAvailable                bool
 	ForkInheritsSettings         bool
+	ForkWholeSession             bool
 	PiCreation                   *piCreationPage
 	NewCodexProviderDefault      string
 	DaybreakStartingModel        string
