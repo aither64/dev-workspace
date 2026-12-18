@@ -699,6 +699,68 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_managed_attach_ruby_dispatch_binds_whole_fork_to_exact_seats
+    with_managed_attach_fixture do |fixture|
+      receipt_path, manifest_path, binding_path, slug = fixture.values_at(:receipt, :manifest, :binding, :slug)
+      receipt = JSON.parse(File.read(receipt_path))
+      binding = JSON.parse(File.read(binding_path))
+      manifest = YAML.safe_load_file(manifest_path)
+      manifest.merge!('creation' => {'state' => 'ready'}, 'forked_from' => 'source')
+      File.write(manifest_path, YAML.dump(manifest))
+
+      role = lambda do |address, child, parent, rows|
+        seed = {'address' => address, 'child' => child, 'source' => parent, 'operation' => 'a' * 32,
+                'watermark' => {'seq' => 4, 'end' => 128, 'sha256' => 'b' * 64}, 'rows' => rows}
+        {'seed' => seed, 'ref' => seed.reject { |key, _| key == 'rows' }.merge('bytes' => 300, 'sha256' => 'c' * 64)}
+      end
+      lead = role.call('lead', 'd' * 32, 'e' * 32, [{'role' => 'user', 'text' => 'synthetic lead'}])
+      peer = role.call('reviewer0', '2' * 32, '3' * 32, [])
+      whole = {'sourceSlug' => 'source', 'roles' => [lead]}
+      request = receipt.fetch('request').merge('kind' => 'fork', 'wholeFork' => whole)
+      receipt.merge!('schema' => 10, 'request' => request)
+      File.write(receipt_path, JSON.generate(receipt))
+      args = ['--as-is', slug]
+      status, output = run_managed_attach_fixture(fixture, args)
+      assert_equal(0, status.exitstatus, output)
+      File.unlink(fixture.fetch(:evidence))
+
+      whole.merge!('roles' => [lead, peer], 'sourceRosterSha256' => 'f' * 64)
+      request['team'] = {
+        'preset' => {'id' => 'delegated', 'catalogDigest' => 'a' * 64, 'teamDigest' => 'b' * 64,
+                     'members' => [{'address' => 'reviewer0'}]},
+        'addIds' => ['11111111-1111-4111-8111-111111111111'], 'leadContextSha256' => 'c' * 64
+      }
+      receipt.fetch('snajpagent')['ircControlVersion'] = 2
+      binding['revision'] = 5
+      binding.fetch('conversations') << {
+        'address' => 'reviewer0', 'incarnation' => '1' * 64, 'state' => 'ready', 'native_id' => '2' * 32
+      }
+      File.write(binding_path, JSON.generate(binding))
+      File.write(receipt_path, JSON.generate(receipt))
+      status, output = run_managed_attach_fixture(fixture, args + ['--member', 'reviewer0'])
+      assert_equal(0, status.exitstatus, output)
+      evidence = JSON.parse(File.read(fixture.fetch(:evidence)))
+      assert_equal('reviewer0', evidence.fetch('options').fetch('--member'))
+      File.unlink(fixture.fetch(:evidence))
+      status, output = run_managed_attach_fixture(fixture, args + ['--member', 'implementer0'])
+      assert_equal(1, status.exitstatus, output)
+      refute_path_exists(fixture.fetch(:evidence))
+
+      [
+        request.merge('initialInput' => {}),
+        request.merge('wholeFork' => whole.merge('sourceSlug' => 'other')),
+        request.merge('wholeFork' => whole.merge('roles' => [peer, lead])),
+        request.merge('wholeFork' => whole.merge('roles' => [lead, peer.merge('seed' => lead.fetch('seed'))])),
+        request.merge('wholeFork' => whole.merge('roles' => [lead]))
+      ].each do |invalid|
+        File.write(receipt_path, JSON.generate(receipt.merge('request' => invalid)))
+        status, output = run_managed_attach_fixture(fixture, args + ['--member', 'reviewer0'])
+        assert_equal(1, status.exitstatus, output)
+        refute_path_exists(fixture.fetch(:evidence))
+      end
+    end
+  end
+
   def test_managed_attach_ruby_dispatch_refuses_ambiguous_disabled_and_unavailable_targets
     with_managed_attach_fixture do |fixture|
       workspace, slug, marker = fixture.values_at(:workspace, :slug, :marker)

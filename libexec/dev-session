@@ -1852,7 +1852,7 @@ module DevSession
 
     def attach(input, as_is:, ordinary_admission: nil, member: nil)
       slug = lookup_slug(input, as_is:)
-      if (incarnation = managed_attach_incarnation(slug))
+      if (incarnation = managed_attach_incarnation(slug, member:))
         raise Error, 'managed snajpagent attach requires the installed command' unless block_given?
 
         return yield slug, incarnation
@@ -1871,7 +1871,7 @@ module DevSession
       attach_to_session(session)
     end
 
-    private def managed_attach_incarnation(slug)
+    private def managed_attach_incarnation(slug, member: nil)
       binding = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
       work = load_portal_manifest(portal_file(slug), required: false, expected_slug: slug, passive_snajpagent: true)
       archived = load_portal_manifest(File.join(archive_dir(slug), PORTAL_MANIFEST),
@@ -1887,7 +1887,7 @@ module DevSession
       native_binding = binding && binding['backend'] == 'snajpagent'
       if receipt
         schema, request = receipt.values_at('schema', 'request')
-        unless schema.is_a?(Integer) && (1..9).cover?(schema) && receipt['workspace'] == workspace &&
+        unless schema.is_a?(Integer) && (1..10).cover?(schema) && receipt['workspace'] == workspace &&
                request.is_a?(Hash) && request['slug'] == slug
           raise Error, 'invalid attach receipt identity'
         end
@@ -1912,11 +1912,14 @@ module DevSession
                          when [8, 'plan']
                            request['plan'].is_a?(Hash) && request['initialInput'].is_a?(Hash) &&
                              !request.key?('fork') && !work&.key?('forked_from')
+                         when [10, 'fork']
+                           managed_whole_fork_attach?(receipt, binding, work, member)
                          end
       unless native_binding && binding['revision'] >= 3 && binding['state'] == 'ready' &&
              lead.first.values_at('address', 'state') == %w[lead ready] &&
              work&.fetch('schema') == 8 && work.dig('backend', 'session_incarnation') == incarnation &&
              work.dig('creation', 'state') == 'ready' && creation_matches &&
+             (schema == 10 || !request.key?('wholeFork')) &&
              !work.key?('finalized_at') && !work.key?('archive_operation_id') && !archived &&
              receipt['receiptId'] == binding['creation_receipt_id'] && request['backend'] == 'snajpagent' &&
              receipt.dig('snajpagent', 'sessionIncarnation') == incarnation && has_continuation
@@ -1933,6 +1936,63 @@ module DevSession
       incarnation
     rescue Error, WorkspaceSessionBackends::Error, SystemCallError, KeyError, TypeError
       raise Error, 'session attach evidence is unavailable or conflicting'
+    end
+
+    # Screen the selected binding before dispatch. The installed portal
+    # authorizes the full receipt, original package and exact owner under lock.
+    private def managed_whole_fork_attach?(receipt, binding, work, member)
+      request = receipt.fetch('request')
+      fork = request['wholeFork']
+      return false unless fork.is_a?(Hash) && binding && work &&
+                          %w[fork initialInput preparationId preparationDigest plan].none? { |key| request.key?(key) }
+
+      source = fork['sourceSlug']
+      return false unless valid_part?(source) && source != request['slug'] && work['forked_from'] == source
+
+      addresses = ['lead']
+      if request.key?('team')
+        preset = managed_new_team_preset(request['team'])
+        return false unless preset && receipt.dig('snajpagent', 'ircControlVersion') == 2 &&
+                            WorkspaceSessionBackends.hex?(fork['sourceRosterSha256'])
+
+        addresses += preset.fetch('members').map { |seat| seat.fetch('address') }
+      elsif receipt.fetch('snajpagent').key?('ircControlVersion') || fork.key?('sourceRosterSha256') || binding['revision'] != 3
+        return false
+      end
+      seats, roles = binding['conversations'], fork['roles']
+      return false unless roles.is_a?(Array) && roles.length == addresses.length && seats.length == roles.length &&
+                          addresses.uniq == addresses && (!member || addresses.include?(member))
+
+      native_id = /\A[0-9a-f]{32}\z/
+      operation = roles.first.dig('ref', 'operation')
+      seen = [operation]
+      return false unless operation.is_a?(String) && operation.match?(native_id)
+
+      roles.zip(seats, addresses).all? do |role, seat, address|
+        ref, seed = role.values_at('ref', 'seed')
+        next false unless ref.is_a?(Hash) && seed.is_a?(Hash) &&
+                          ref.keys.sort == %w[address bytes child operation sha256 source watermark]
+
+        child, parent = ref.values_at('child', 'source')
+        ids = [child, parent]
+        cut = ref['watermark']
+        next false unless ids.all? { |id| id.is_a?(String) && id.match?(native_id) } && ids.uniq == ids &&
+                          (ids & seen).empty? && address.is_a?(String) && address.match?(/\A[a-z][a-z0-9]{0,63}\z/) &&
+                          seat.values_at('address', 'native_id', 'state') == [address, child, 'ready'] &&
+                          ref.values_at('address', 'operation') == [address, operation] &&
+                          ref['bytes'].is_a?(Integer) && ref['bytes'].between?(1, 512 * 1024) &&
+                          WorkspaceSessionBackends.hex?(ref['sha256']) && cut.is_a?(Hash) &&
+                          cut.keys.sort == %w[end seq sha256] && cut['seq'].is_a?(Integer) && cut['seq'] >= (address == 'lead' ? 2 : 1) &&
+                          cut['end'].is_a?(Integer) && cut['end'] >= 96 && WorkspaceSessionBackends.hex?(cut['sha256']) &&
+                          seed.values_at('address', 'operation', 'child', 'source', 'watermark') ==
+                            ref.values_at('address', 'operation', 'child', 'source', 'watermark') &&
+                          seed['rows'].is_a?(Array) && (address != 'lead' || !seed['rows'].empty?)
+
+        seen.concat(ids)
+        true
+      end
+    rescue KeyError, TypeError, NoMethodError
+      false
     end
 
     # Rebuild terminal authority without thread/resume or a native client. The
