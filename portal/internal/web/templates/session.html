@@ -372,7 +372,7 @@
 {{end}}
 
 {{define "session-lifecycle-primary"}}
-      <button id="archive-session-open" type="button" class="quiet session-action-primary" title="Archive session" aria-label="Archive session"{{if not (or (eq .PendingLifecycle "archive") (and (not .PendingLifecycle) (not .Session.Archived)))}} hidden{{end}}><span class="rail-icon" aria-hidden="true">▣</span><span class="rail-label">{{if eq .PendingLifecycle "archive"}}Retry archive{{else}}Archive session{{end}}</span></button>
+      <button id="archive-session-open" type="button" class="quiet session-action-primary" title="Archive session" aria-label="Archive session"{{if not (or (eq .PendingLifecycle "archive") (and (not .PendingLifecycle) (not .Session.Archived)))}} hidden{{end}}{{if and .ProtectedLead .ProtectedLifecycle}} disabled{{end}}><span class="rail-icon" aria-hidden="true">▣</span><span class="rail-label">{{if eq .PendingLifecycle "archive"}}Retry archive{{else}}Archive session{{end}}</span></button>
       <button id="revive-session-open" type="button" class="quiet session-action-primary" title="Revive session" aria-label="Revive session"{{if or .PendingLifecycle (not .Session.Archived)}} hidden{{end}}><span class="rail-icon" aria-hidden="true">↻</span><span class="rail-label">Revive session</span></button>
       {{if eq .PendingLifecycle "revive"}}<button id="revive-session-retry" type="button" class="quiet session-action-primary" title="Retry revive" aria-label="Retry revive"><span class="rail-icon" aria-hidden="true">↻</span><span class="rail-label">Retry revive</span></button>{{end}}
 {{end}}

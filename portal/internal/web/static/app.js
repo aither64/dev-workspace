@@ -4886,6 +4886,7 @@
         }, error, resetControls);
       }
     });
+    if (protectedSession && archiveOpen && archiveDialog && archiveForm) archiveOpen.disabled = false;
 
     const reviveDialog = document.getElementById("revive-session-dialog");
     const reviveForm = document.getElementById("revive-session-form");

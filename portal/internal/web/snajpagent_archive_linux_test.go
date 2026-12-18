@@ -299,6 +299,11 @@ func TestSnajpagentProtectedLifecyclePageRequiresOperatorAndSoleLead(t *testing.
 		response := httptest.NewRecorder()
 		server.render(response, "session", page)
 		body := response.Body.String()
+		_, archiveButton, found := strings.Cut(body, `<button id="archive-session-open"`)
+		attributes, _, _ := strings.Cut(archiveButton, ">")
+		if !found || !strings.Contains(attributes, " disabled") || strings.Contains(attributes, " hidden") {
+			t.Errorf("protected Archive must be visible and disabled before mounting (pending=%t)", pending)
+		}
 		for _, control := range []string{`data-protected-lifecycle`, `id="archive-session-form"`, `id="revive-session-form"`,
 			`id="delete-session-form"`, `id="lifecycle-operation-status"`, `Force deletion of dirty worktrees`} {
 			if !strings.Contains(body, control) {
