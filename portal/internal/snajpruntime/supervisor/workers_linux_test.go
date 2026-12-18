@@ -158,6 +158,82 @@ func TestForkRoleLaunchPinsOnePrivateStageAndInspectsLostReply(t *testing.T) {
 	}
 }
 
+func TestSoloDirectV3ForkWorkerAdmission(t *testing.T) {
+	scope, request, directory := workerFixture(t)
+	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+	scope.managedNew, scope.managedSessionV1, scope.nativeDirect, scope.nativeWholeFork = true, true, true, true
+	seed := ownerlaunch.ForkRoleSeed{Address: "lead", Child: strings.Repeat("1", 32), Source: strings.Repeat("2", 32),
+		Watermark: ownerlaunch.ForkWatermark{Sequence: 4, End: 300, SHA256: strings.Repeat("a", 64)},
+		Operation: strings.Repeat("3", 32), Rows: []ownerlaunch.ForkRoleRow{{Role: "user", Text: "inherited"}}}
+	ref, err := seed.Ref()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.ForkRole, request.ManagedNewV1 = ref, ref.SHA256
+	request.NativeDirect, request.IRCControl = true, true
+	if !request.ValidForkRole() {
+		t.Fatal("exact Solo Direct IRC v1 role rejected")
+	}
+	if _, err := LeadStageRef(scope.Host, request); err != nil {
+		t.Fatalf("exact Solo Direct IRC v1 request rejected: %v", err)
+	}
+	for _, invalidate := range []func(*WorkerRequest){
+		func(r *WorkerRequest) { r.NativeDirect = false },
+		func(r *WorkerRequest) { r.IRCStartupPeer = true },
+		func(r *WorkerRequest) { r.HostToolSHA256 = strings.Repeat("b", 64) },
+		func(r *WorkerRequest) { r.HostContext = "unexpected context without a digest" },
+		func(r *WorkerRequest) { r.Action, r.PreviousRequestID = WorkerResume, resumeID },
+	} {
+		wrong := request
+		invalidate(&wrong)
+		if wrong.ValidForkRole() {
+			t.Fatal("foreign worker mode accepted with Solo IRC v1")
+		}
+	}
+	if err := os.Mkdir(filepath.Join(directory, "requests"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := StageForkRoleSeed(scope.InstanceDirectory, request, seed); err != nil {
+		t.Fatal(err)
+	}
+	worker, err := StageWorker(scope.InstanceDirectory, scope.Host, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := scope.binding()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := workerIdentity(scope)
+	owner.SessionID = ref.Child
+	ready := workerAttempt{Schema: 1, Binding: binding, Request: request, Owner: owner, State: WorkerReady}
+	if err := writeWorkerAttempt(directory, ready, syncWorkerDirectory); err != nil {
+		t.Fatal(err)
+	}
+	server := &workerServer{scope: scope}
+	wire := WorkerWireRequest{Version: WorkerWireVersion, Host: scope.Host.WorkerHost(), Worker: worker, Operation: WorkerWireInspect}
+	server.managedReady.Store(&workerOutcomeWitness{ref: worker, receipt: ready.receipt()})
+	if receipt, outcome := server.inspect(t.Context(), wire, request); receipt != nil || outcome != WorkerHeld {
+		t.Fatal("the synced startup report was sufficient without IRC custody")
+	}
+	control, peer, err := newWriterChannel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	defer peer.Close()
+	server.managedReady.Store(&workerOutcomeWitness{ref: worker, receipt: ready.receipt(), channels: startedWriterChannels{irc: control}})
+	if receipt, outcome := server.inspect(t.Context(), wire, request); receipt == nil || *receipt != ready.receipt() || outcome != WorkerFound {
+		t.Fatal("the exact open IRC custody was not usable for passive reconciliation")
+	}
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if receipt, outcome := server.inspect(t.Context(), wire, request); receipt != nil || outcome != WorkerHeld {
+		t.Fatal("Ready survived loss of IRC custody")
+	}
+}
+
 func TestReadForkMemberRoleChecksOriginalStageOnly(t *testing.T) {
 	scope, request, leadDirectory := workerFixture(t)
 	request.Member, request.AddID, request.MemberIncarnation = "implementer0", laterID, strings.Repeat("a", 64)

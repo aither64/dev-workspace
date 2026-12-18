@@ -407,9 +407,10 @@ func (r Request) validate() error {
 	if roleFork {
 		seed, err := VerifyForkRoleSeed(r.ForkRolePayload, r.ForkRole)
 		peer := r.ForkRole.Address != "lead"
+		soloDirectIRC := r.NativeDirect && !r.NativeTeamFallback && !peer && r.HostContextSHA256 == "" && r.HostTool == nil
 		if err != nil || !r.Fork.IsZero() || r.SessionID != "" || r.ResumeCut != "" || r.AllowPrimarySelection ||
 			peer != r.IRCStartupPeer || !peer && r.ManagedNewV1 != r.ForkRole.SHA256 ||
-			r.HostToolSHA256 != "" || (r.HostContextSHA256 != "") != (r.IRCControl != nil) ||
+			r.HostToolSHA256 != "" || !soloDirectIRC && (r.HostContextSHA256 != "") != (r.IRCControl != nil) ||
 			seed.Goals != "" && !r.GoalPolicyV1 {
 			return errors.New("managed role Fork requires the exact fresh owner and private seed")
 		}
@@ -546,7 +547,7 @@ func (r Request) managedFiles(ready *os.File) ([]*os.File, *os.File, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		return append(files, seed), seed, nil // Solo FD 4 or Full FD 6.
+		return append(files, seed), seed, nil // FD 6 with IRC control, otherwise FD 4.
 	}
 	return files, nil, nil
 }

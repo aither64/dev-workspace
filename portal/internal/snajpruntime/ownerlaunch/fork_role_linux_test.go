@@ -17,7 +17,7 @@ func TestForkRolePayloadAndDescriptors(t *testing.T) {
 	seed := ForkRoleSeed{Address: "lead", Child: strings.Repeat("1", 32), Source: strings.Repeat("2", 32),
 		Watermark: ForkWatermark{Sequence: 4, End: 300, SHA256: strings.Repeat("a", 64)},
 		Operation: strings.Repeat("3", 32), Rows: []ForkRoleRow{{"user", "ordinary"}, {"user", "steered"}, {"assistant", "reply"}}}
-	for _, kind := range []string{"solo", "full-lead", "full-peer"} {
+	for _, kind := range []string{"solo", "solo-direct-irc", "full-lead", "full-peer"} {
 		t.Run(kind, func(t *testing.T) {
 			seed := seed
 			if kind == "full-peer" {
@@ -49,7 +49,12 @@ func TestForkRolePayloadAndDescriptors(t *testing.T) {
 			ready := forkTestFile(t)
 			want := []*os.File{ready}
 			wantArgs := []string{"--fork-sha256", ref.SHA256, "--fork-address", ref.Address}
-			if kind != "solo" {
+			switch kind {
+			case "solo-direct-irc":
+				req.NativeDirect, req.IRCControl = true, forkTestFile(t)
+				want = append(want, nil, req.IRCControl)
+				wantArgs = append(wantArgs, "--irc-control-v1")
+			case "full-lead", "full-peer":
 				req.HostTool, req.IRCControl = forkTestFile(t), forkTestFile(t)
 				req.HostContextSHA256, req.NativeTeamFallback = strings.Repeat("c", 64), true
 				want = append(want, req.HostTool, req.IRCControl)
@@ -83,6 +88,21 @@ func TestForkRolePayloadAndDescriptors(t *testing.T) {
 			seals, err := unix.FcntlInt(memfd.Fd(), unix.F_GET_SEALS, 0)
 			if err != nil || seals != unix.F_SEAL_WRITE|unix.F_SEAL_GROW|unix.F_SEAL_SHRINK|unix.F_SEAL_SEAL {
 				t.Fatalf("unexpected role seals %#x: %v", seals, err)
+			}
+			if kind == "solo-direct-irc" {
+				for _, invalidate := range []func(*Request){
+					func(r *Request) { r.NativeDirect = false },
+					func(r *Request) { r.IRCStartupPeer = true },
+					func(r *Request) { r.HostTool = forkTestFile(t) },
+					func(r *Request) { r.HostContextSHA256 = strings.Repeat("d", 64) },
+					func(r *Request) { r.SessionID, r.Name = ref.Child, "" },
+				} {
+					wrong := req
+					invalidate(&wrong)
+					if wrong.validate() == nil {
+						t.Fatal("foreign launch mode accepted with Solo IRC v1")
+					}
+				}
 			}
 			req.AllowPrimarySelection = true
 			if req.validate() == nil {

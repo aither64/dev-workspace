@@ -515,9 +515,11 @@ func (r WorkerRequest) managed() bool { return r.ManagedNewV1 != "" || r.IRCStar
 // independent of the exact staged bytes, which are checked before issue.
 func (r WorkerRequest) ValidForkRole() bool {
 	ref := r.ForkRole
+	soloDirectIRC := r.NativeDirect && !r.NativeTeamFallback && r.Member == "lead" && !r.IRCStartupPeer &&
+		r.HostContext == "" && r.HostContextSHA256 == ""
 	if !ref.Valid() || ref.Address != r.Member || !r.Fork.IsZero() || !r.ManagedResume.IsZero() ||
 		r.Action != WorkerStart || r.PreviousRequestID != "" || r.SessionID != "" || r.Name == "" ||
-		r.AllowPrimarySelection || r.HostToolSHA256 != "" || r.IRCControl != (r.HostContextSHA256 != "") {
+		r.AllowPrimarySelection || r.HostToolSHA256 != "" || !soloDirectIRC && r.IRCControl != (r.HostContextSHA256 != "") {
 		return false
 	}
 	if r.Member == "lead" {

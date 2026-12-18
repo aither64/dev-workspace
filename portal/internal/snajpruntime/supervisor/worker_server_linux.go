@@ -133,7 +133,7 @@ launch:
 		if memberResume && !reply.validForPrevious(request.ManagedResume.Owner) {
 			return WorkerWireReply{Request: wire, Outcome: WorkerHeld}
 		}
-		requireChannels := request.HostContextSHA256 != "" || request.Action == WorkerResume && (memberResume || request.IRCControl)
+		requireChannels := request.requiresStartIRCProof() || request.Action == WorkerResume && (memberResume || request.IRCControl)
 		witness, err = s.retainWriterChannels(ctx, witness, request, &started, requireChannels)
 		if err != nil {
 			return WorkerWireReply{Request: wire, Outcome: WorkerHeld}
@@ -151,6 +151,11 @@ launch:
 		s.memberOutcomes.Store(request.Member, witness)
 	}
 	return reply
+}
+
+// A controlled Fork must prove IRC custody independently of the startup report.
+func (r WorkerRequest) requiresStartIRCProof() bool {
+	return r.HostContextSHA256 != "" || r.IRCControl && !r.ForkRole.IsZero()
 }
 
 func (s *workerServer) inspect(ctx context.Context, wire WorkerWireRequest, request WorkerRequest) (*WorkerReceipt, WorkerOutcome) {
@@ -171,7 +176,7 @@ func (s *workerServer) inspect(ctx context.Context, wire WorkerWireRequest, requ
 	if wire.Version == WorkerWireVersion && request.ManagedNewV1 != "" && receipt != nil && receipt.State == WorkerReady {
 		witness := s.managedReady.Load()
 		if witness == nil || witness.ref != wire.Worker || witness.receipt != *receipt ||
-			(request.HostContextSHA256 != "" || request.Action == WorkerResume) && !witness.channels.prove(request) {
+			(request.requiresStartIRCProof() || request.Action == WorkerResume) && !witness.channels.prove(request) {
 			return nil, WorkerHeld
 		}
 	}
