@@ -247,9 +247,15 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 			Conversation: agentbackend.ConversationRef{Session: ref, Member: "lead"}},
 	}}
 	roster := &teamruntime.SnajpagentRoster{Revision: 4, Workspace: workspace, Slug: slug}
+	access := true
 	op := &SnajpagentTeamScope{
 		config: SnajpagentTeamConfig{Scope: scope, PackageRoot: writer, AuthorityDir: authorityDir,
-			Check: func(ctx context.Context, _ *os.File, _ bool) error { return ctx.Err() }},
+			Check: func(ctx context.Context, _ *os.File, _ bool) error {
+				if !access {
+					return teamruntime.ErrSnajpagentTeamHeld
+				}
+				return ctx.Err()
+			}},
 		transition: openLock(filepath.Join(stateRoot, "transition.lock")),
 		runtime:    openLock(filepath.Join(authorityDir, slug+".lock")),
 		Roster:     roster, Custody: sessionlaunch.LeadCustody{Owner: lead},
@@ -289,7 +295,9 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 		}
 		memberScope := s.snajpagentTeamMemberScope(roster, member, lead.InstanceID)
 		reader, checks, reads, closes := filepath.Join(workspace, "matched-reader"), 0, 0, 0
-		swapReader := false
+		swapReader, moveCut, lostPin, replacedJournal := false, false, false, false
+		observes := 0
+		var readErr error
 		services.activityReader = func(executable string) bool { return executable == reader }
 		services.openReader = func(ctx context.Context, executable string) (string, error) {
 			checks++
@@ -307,12 +315,38 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 				req.initialSequence != proof.FirstInput.Sequence || req.startup.Valid() != current.startup {
 				t.Fatalf("member source received a different owner, reader or anchor: %+v", req)
 			}
-			return snajpagentPinnedHistory{bound: bound, active: current.working, close: func() { closes++ }, recheck: context.Context.Err,
+			snapshot := ownerlaunch.JournalSnapshot{
+				Dotdir: req.dotdir, Executable: req.executable, Owner: req.owner,
+				Directory: ownerlaunch.JournalFileID{Device: 1, Inode: 2},
+				Journal:   ownerlaunch.JournalFileID{Device: 1, Inode: 3},
+				Sequence:  bound.Sequence, End: bound.End, SHA256: bound.SHA256,
+			}
+			if replacedJournal {
+				snapshot.Journal.Inode++
+			}
+			return snajpagentPinnedHistory{
+				bound: bound, snapshot: snapshot, active: current.working, close: func() { closes++ }, recheck: context.Context.Err,
+				observe: func(ctx context.Context) (sessionview.State, error) {
+					observes++
+					if lostPin {
+						return sessionview.State{}, history.ErrSourceLost
+					}
+					state := sessionview.State{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256}
+					if moveCut {
+						state.Sequence++
+						state.End += 240
+						state.SHA256 = planDigest("later cut")
+					}
+					return state, ctx.Err()
+				},
 				source: protectedHistorySourceFunc(func(ctx context.Context, request history.PageRequest) (history.NativePage, error) {
 					reads++
 					newest := request.Before == bound.Sequence+1
 					if request.Timing != newest || request.Activity != newest || request.Target != req.ref {
 						t.Fatalf("member page requested timing or source from a different scope: %+v", request)
+					}
+					if readErr != nil {
+						return history.NativePage{}, readErr
 					}
 					page := history.NativePage{Target: request.Target, Watermark: request.Watermark, Rows: []history.Row{
 						{ID: turn + "/0", Role: "assistant", Text: "**" + current.address + "** [masked]"},
@@ -350,19 +384,27 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 			s.serveSnajpagentReadyMemberThread(ctx, w, r, op, grant, id, request, cursor)
 			return w
 		}
+		if previousScope == "" {
+			readErr = context.DeadlineExceeded
+			unproved := request("")
+			if unproved.Code != http.StatusNotFound || unproved.Header().Get("X-Workspace-History-Retry") != "" || observes != 0 {
+				t.Fatal("an unpublished member cut allowed retry retention")
+			}
+			readErr, reads, closes = nil, 0, 0
+		}
 		w := request("")
 		var page struct {
 			Member     string
 			Transcript backend.TranscriptPage
 		}
-		if w.Code != http.StatusOK || w.flushes != 1 || checks < 2 || closes != 1 || reads != 1 ||
+		if w.Code != http.StatusOK || w.flushes != 1 || checks < 2 || closes != 1 || reads != 1 || observes != 0 ||
 			w.Header().Get(snajpagentSendFrontierHeader) != "" || w.Header().Get(snajpagentHistoryMarkdownHeader) != "1" ||
 			json.Unmarshal(w.Body.Bytes(), &page) != nil || page.Member != current.address || page.Transcript.ThreadID != memberScope ||
 			page.Transcript.Status != "unknown" || page.Transcript.OlderCursor == nil || len(page.Transcript.Entries) != 1 ||
 			!strings.Contains(page.Transcript.Entries[0].HTML, "<strong>"+current.address+"</strong> [masked]") {
 			t.Fatalf("member scope publication = %d, rows=%d, checks=%d", w.Code, len(page.Transcript.Entries), checks)
 		}
-		sample := grant.memberTiming.load(roster.Revision, memberScope)
+		sample := grant.memberTiming.load(roster.Revision, memberScope).timing
 		if sample == nil || sample.owner != owner || sample.bound != bound || grant.timing.Load() != nil {
 			t.Fatal("member page did not publish an isolated timing sample after flush")
 		}
@@ -377,7 +419,7 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 			!current.working && snapshot.StateSinceMS != 200 {
 			t.Fatal("sample did not match the selected owner's STATE")
 		}
-		if earlier := request(*page.Transcript.OlderCursor); earlier.Code != http.StatusOK || grant.memberTiming.load(roster.Revision, memberScope) != sample {
+		if earlier := request(*page.Transcript.OlderCursor); earlier.Code != http.StatusOK || grant.memberTiming.load(roster.Revision, memberScope).timing != sample {
 			t.Fatal("member Older changed its Newest observation")
 		}
 		if previousScope != "" {
@@ -385,14 +427,48 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 				t.Fatal("another peer's cursor was accepted")
 			}
 			other := backend.ActivitySnapshot{CurrentState: "working", ObservedAtMS: 350}
-			grant.memberTiming.load(roster.Revision, previousScope).apply(&other, owner, state)
+			grant.memberTiming.load(roster.Revision, previousScope).timing.apply(&other, owner, state)
 			if other.StartedAtMS != 0 {
 				t.Fatal("previous member's sample reached the current activity")
 			}
 		}
+		readErr = context.DeadlineExceeded
+		for _, cursor := range []backend.HistoryCursor{"", *page.Transcript.OlderCursor} {
+			priorReads, priorObserves := reads, observes
+			retry := request(cursor)
+			if retry.Code != http.StatusServiceUnavailable || retry.flushes != 1 || reads != priorReads+1 || observes != priorObserves+3 ||
+				retry.Header().Get("X-Workspace-History-Retry") != "1" || strings.TrimSpace(retry.Body.String()) != "{}" ||
+				retry.Header().Get(snajpagentSendFrontierHeader) != "" || grant.memberTiming.load(roster.Revision, memberScope).timing != sample {
+				t.Fatalf("member timeout response = %d, flushes=%d, reads=%d, observations=%d", retry.Code, retry.flushes, reads-priorReads, observes-priorObserves)
+			}
+		}
+
+		deniedRetry := func(cause string) {
+			t.Helper()
+			denied := request("")
+			if denied.Code != http.StatusNotFound || denied.Header().Get("X-Workspace-History-Retry") != "" {
+				t.Fatalf("member History allowed retry retention after %s: %d", cause, denied.Code)
+			}
+		}
+		access = false
+		deniedRetry("access withdrawal")
+		access, lostPin = true, true
+		deniedRetry("lost pin")
+		lostPin, moveCut = false, true
+		deniedRetry("changed cut")
+		moveCut, replacedJournal = false, true
+		deniedRetry("replaced journal")
+		replacedJournal = false
+		delete(s.snajpagentHistory.grants, scope)
+		deniedRetry("grant withdrawal")
+		s.snajpagentHistory.grants[scope] = grant
+		readErr = history.ErrHelperUnavailable
+		deniedRetry("generic helper hold")
+
 		previousScope, previousCursor = memberScope, *page.Transcript.OlderCursor
+		readErr = context.DeadlineExceeded
 		checks, swapReader = 0, true
-		if withdrawn := request(""); withdrawn.Code != http.StatusNotFound || grant.memberTiming.load(roster.Revision, memberScope) != sample {
+		if withdrawn := request(""); withdrawn.Code != http.StatusNotFound || grant.memberTiming.load(roster.Revision, memberScope).timing != sample {
 			t.Fatal("changed native reader published rows or a new timing sample")
 		}
 	}

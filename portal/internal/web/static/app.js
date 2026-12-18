@@ -4413,11 +4413,17 @@
       const requestedGeneration = newestGeneration;
       const read = reads.begin(assets.refreshPolicy?.transcriptDeadlineMs);
       historyRead = read;
+      const retryMember = member && retryKind === kind;
       retryKind = "";
       const isCurrent = () => historyRead === read && read.isCurrent() && currentHistoryScope() && !retired;
       const samePage = () => isCurrent() && version === history.repairVersion && cursor === pageCursor(kind);
       renderHistoryControls();
       try {
+        if (retryMember) {
+          // A timeout can retire the strict reader's paging lane.
+          await readPage(read.signal);
+          if (!samePage()) return;
+        }
         const result = await readPage(read.signal, cursor);
         if (!samePage()) return;
         read.signal.throwIfAborted();
@@ -4433,8 +4439,8 @@
         } else if (error.code === "transcript_cursor_expired") {
           history.invalidateCursor();
           sync.scheduleRefresh(0);
-        } else if (publicHistory && error[protectedHistoryRetry] ||
-            error instanceof TypeError || read.error(error)?.name === "TimeoutError") {
+        } else if ((member || publicHistory) && error[protectedHistoryRetry] ||
+            !member && (error instanceof TypeError || read.error(error)?.name === "TimeoutError")) {
           planView?.clear();
           retryKind = kind;
         } else {
@@ -4534,7 +4540,7 @@
           if (fence.aborted || signal.aborted || !currentHistoryScope()) return null;
           const denied = [401, 403, 404].includes(error.status);
           const changed = error === changedHistory || error.code === "transcript_reset_required";
-          if (member && (changed || denied)) {
+          if (member && (changed || denied || !error[protectedHistoryRetry])) {
             loseHistory("Conversation backend is unavailable");
           } else if (changed || denied || publicHistory && error.status === 503 && !error[protectedHistoryRetry]) {
             clear(error.status !== 401 && error.status !== 403);

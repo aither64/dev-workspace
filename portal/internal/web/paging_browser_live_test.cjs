@@ -1037,6 +1037,7 @@ async function checkProtectedMember(page, baseURL, slug) {
     currentTurnId: currentState === "working" ? turn : ""});
   page.on("pageerror", error => errors.push(error.message));
   page.setDefaultTimeout(5000);
+  await page.clock.install();
   await page.route("**/thread/page**", route => {
     assert.equal(route.request().headers()["x-workspace-conversation-scope"], "e".repeat(64));
     reads.push("lead");
@@ -1059,11 +1060,20 @@ async function checkProtectedMember(page, baseURL, slug) {
     assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
     return {address, scope, cursor: params.get("cursor")};
   };
-  let wrongScope = false;
+  let wrongScope = false, olderNeedsNewest = false, newestFailure, olderFailure;
   await page.route("**/team-thread?**", async route => {
     const {address, scope, cursor} = selection(route.request());
     reads.push(address);
     if (address === "implementer0") { held.resolve(); await release.promise; }
+    const failure = cursor ? olderFailure : newestFailure;
+    if (failure) {
+      if (cursor) olderNeedsNewest = true;
+      return route.fulfill(failure);
+    }
+    if (address === "implementer1") {
+      if (!cursor) olderNeedsNewest = false;
+      if (olderNeedsNewest) return route.fulfill({status: 404, json: {}});
+    }
     const row = entry(cursor ? 3 : 1, cursor ? "Older peer reply" : `${address} reply`);
     row.html = address === "implementer1" ? `<strong>${row.text}</strong>` : "<strong>Unmarked HTML</strong>";
     const json = {member: address, transcript: history(wrongScope ? leadThread : scope,
@@ -1103,9 +1113,34 @@ async function checkProtectedMember(page, baseURL, slug) {
   await expect(counts).toHaveText("0 messages · 1 tool call");
   await expect(elapsed).toContainText("this turn");
   release.resolve();
+  const retryResponse = {status: 503, headers: {"X-Workspace-History-Retry": "1"}, json: {}};
+  olderFailure = retryResponse;
   await page.getByRole("button", {name: "Load older", exact: true}).click();
+  const retryHistory = page.getByRole("button", {name: "Retry history", exact: true});
+  await expect(retryHistory).toBeVisible();
+  await expect(transcript).toContainText("implementer1 reply");
+  olderFailure = undefined;
+  await retryHistory.click();
   await expect(transcript).toContainText("Older peer reply");
   await expect(transcript).not.toContainText("implementer0 reply");
+  const refreshMember = async response => {
+    newestFailure = response;
+    const refreshed = page.waitForResponse(reply => reply.url().includes("/team-thread?member=implementer1") &&
+      !new URL(reply.url()).searchParams.has("cursor") && reply.status() === (response?.status ?? 200));
+    await page.clock.fastForward(300);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    const reply = await refreshed;
+    assert.equal(await reply.finished(), null);
+  };
+  await refreshMember(retryResponse);
+  await expect(transcript.locator(".message")).toHaveCount(2);
+  await refreshMember({status: 503, json: {}});
+  await expect(transcript.locator(".message")).toHaveCount(0);
+  await refreshMember();
+  await expect(transcript).toContainText("implementer1 reply");
+  await refreshMember({status: 404, json: {}});
+  await expect(transcript.locator(".message")).toHaveCount(0);
+  newestFailure = undefined;
   await page.goBack();
   await expect(members).toHaveValue("implementer0");
   await expect(transcript).toContainText("implementer0 reply");
