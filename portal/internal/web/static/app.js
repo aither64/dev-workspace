@@ -3823,6 +3823,10 @@
       try {
         const result = await client.fork(forkForm.elements.name.value, forkForm.elements.creationDate.value,
           Boolean(forkForm.elements.sensitive?.checked), forkForm.elements.browserNotificationsEnabled?.checked !== false, wholeFork);
+        if (wholeFork && result.state === "held" && forkDialog.open && currentGoalScope()) {
+          progress.fail("The fork is waiting. Submit the same destination again to check its progress.");
+          return;
+        }
         progress.stop();
         if (forkDialog.open && currentGoalScope()) browser.location.assign(result.url);
       } catch (error) {

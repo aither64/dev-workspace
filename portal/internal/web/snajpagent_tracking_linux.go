@@ -77,9 +77,14 @@ func (s *Server) finishSnajpagentForkTracking(ctx context.Context, controller *s
 	if err != nil {
 		return progress, err
 	}
-	request := receipt.Request.Fork
-	if request == nil || progress.Phase != sessionlaunch.Ready || progress.Binding.Revision != 3 ||
-		progress.Lead.SessionID != request.Seed.Child || progress.Input != (sessionview.Receipt{}) {
+	var child string
+	if request := receipt.Request.Fork; request != nil {
+		child = request.Seed.Child
+	} else if role := receipt.Request.WholeFork.role("lead"); role != nil {
+		child = role.Ref.Child
+	}
+	if child == "" || progress.Phase != sessionlaunch.Ready || progress.Binding.Revision != 3 ||
+		progress.Lead.SessionID != child || progress.Input != (sessionview.Receipt{}) {
 		return progress, sessionlaunch.ErrHeld
 	}
 	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
@@ -130,7 +135,14 @@ func (s *Server) writeSnajpagentTracking(ctx context.Context, receipt snajpagent
 
 	// The package-private writer is from the exact selected closure verified
 	// under the shared transition lock. The public wrapper supplies no lock handoff for this verb.
-	path := filepath.Join(s.config.PackageRoot, "libexec", "workspace-portal", "dev-session")
+	commandPackage := s.config.PackageRoot
+	if fork := receipt.Request.WholeFork; fork != nil {
+		if !s.qualifiedSnajpagentWholeForkWriter(ctx, fork.DestinationApp) {
+			return sessionlaunch.ErrHeld
+		}
+		commandPackage = fork.DestinationApp
+	}
+	path := filepath.Join(commandPackage, "libexec", "workspace-portal", "dev-session")
 	args := []string{"--workspace", receipt.Workspace, "--authority-dir", s.config.AuthorityDir,
 		"--transition-lock", s.config.TransitionLock, "--host-profile", s.config.HostProfile,
 		"--expected-host-generation", s.config.PackageRoot, "--", "_snajpagent-new-tracking", receipt.Request.Slug, phase}

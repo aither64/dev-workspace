@@ -74,9 +74,9 @@ func (s *Server) pinSnajpagentForkCohort(ctx context.Context, lead *snajpagentHi
 			if member.Ready == nil {
 				return nil, sessionlaunch.ErrHeld
 			}
-			ref := ref
-			ref.Member, ref.Incarnation, ref.NativeID = member.Selection.Address, member.Incarnation, member.Ready.SessionID
-			cohort.seats = append(cohort.seats, snajpagentForkSeat{ref: ref, selection: member.Selection})
+			memberRef := ref
+			memberRef.Member, memberRef.Incarnation, memberRef.NativeID = member.Selection.Address, member.Incarnation, member.Ready.SessionID
+			cohort.seats = append(cohort.seats, snajpagentForkSeat{ref: memberRef, selection: member.Selection})
 		}
 	}
 	for _, seat := range cohort.seats {
@@ -100,7 +100,7 @@ func (s *Server) pinSnajpagentForkCohort(ctx context.Context, lead *snajpagentHi
 		dotdir := op.leadCaller().Identity.Directory
 		if seat.ref.Member != "lead" {
 			proof, err := op.VerifyReadyMember(ctx, seat.ref.Member, installed.HostHelper)
-			if err != nil || proof.Worker.PreviousOwner != (ownerlaunch.Owner{}) || snajpagentMemberDirectRef(proof) != seat.ref {
+			if err != nil || proof.Startup == nil || proof.Worker.PreviousOwner != (ownerlaunch.Owner{}) || snajpagentMemberDirectRef(proof) != seat.ref {
 				return nil, sessionlaunch.ErrHeld
 			}
 			seat.member, seat.owner, seat.initial, seat.startup = proof, proof.Worker.Owner, proof.FirstInput, proof.Startup
@@ -127,6 +127,13 @@ func (c *snajpagentForkCohort) recheck(ctx context.Context, lead *snajpagentHist
 	current, err := lead.reopen(ctx, lead.audience.receipt)
 	if err != nil || !reflect.DeepEqual(current, lead.custody) {
 		return sessionlaunch.ErrHeld
+	}
+	if op.Roster != nil && op.Roster.RoomIRC != nil {
+		room := op.Roster.RoomIRC
+		if room.State != "enabled" || room.RosterRevision != op.Roster.Revision ||
+			exchangeSnajpagentIRCRoom(ctx, op.config, helper, current, *room, true) != nil {
+			return sessionlaunch.ErrHeld
+		}
 	}
 	for i := range c.seats {
 		seat := &c.seats[i]

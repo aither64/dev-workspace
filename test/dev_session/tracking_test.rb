@@ -851,6 +851,59 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_snajpagent_whole_fork_tracking_checks_seed_reference_and_package
+    with_workspace do |workspace|
+      slug = '2026-09-03-fork'
+      source = '2026-09-02-source'
+      app = '/nix/store/example-workspace-portal'
+      id = 'a' * 64
+      seed = {
+        'child' => '1' * 32, 'source' => '2' * 32,
+        'watermark' => {'seq' => 3, 'end' => 256, 'sha256' => '3' * 64},
+        'operation' => '4' * 32, 'address' => 'lead',
+        'rows' => [{'role' => 'user', 'text' => '<fixture>'}]
+      }
+      wire = JSON.generate({'version' => 3}.merge(seed)).gsub('<', '\\u003c').gsub('>', '\\u003e')
+      ref = seed.reject { |key, _| key == 'rows' }.merge('bytes' => wire.bytesize, 'sha256' => Digest::SHA256.hexdigest(wire))
+      identity = {
+        'leadIncarnation' => 'b' * 64, 'sessionIncarnation' => 'c' * 64,
+        'hostInstanceId' => 'host', 'hostRequestId' => 'request', 'workerRequestId' => 'worker',
+        'configDigest' => 'd' * 64
+      }
+      request = {'backend' => 'snajpagent', 'kind' => 'fork', 'slug' => slug, 'wholeFork' => {
+        'sourceSlug' => source, 'destinationApp' => app, 'roles' => [{'ref' => ref, 'seed' => seed}]
+      }}
+      receipt = {'schema' => 10, 'request' => request, 'receiptId' => id, 'snajpagent' => identity}
+      worker = {'id' => 'worker', 'config_digest' => identity['configDigest'], 'fork_role' => ref.dup, 'managed_new_v1' => ref['sha256']}
+      descriptor = {'instance_id' => 'host', 'request_id' => 'request', 'workspace' => workspace, 'slug' => slug,
+                    'session_incarnation' => identity['sessionIncarnation'], 'app_store_path' => app}
+      record = {'schema' => 1, 'phase' => 'fork-proved',
+                'spec' => {'receipt_id' => id, 'lead_incarnation' => identity['leadIncarnation'],
+                           'initial_operation_id' => ref['operation'], 'worker' => worker, 'descriptor' => descriptor},
+                'owner' => {'SessionID' => ref['child'], 'InstanceID' => '5' * 32, 'PID' => 123, 'StartTicks' => 456, 'BootID' => 'boot'}}
+      binding = {'revision' => 3, 'state' => 'ready', 'conversations' => [
+        {'address' => 'lead', 'incarnation' => identity['leadIncarnation'], 'native_id' => ref['child'], 'state' => 'ready'}
+      ]}
+      runner = runner_for(workspace)
+      root = File.join(runner.instance_variable_get(:@workspace_state_root), 'snajpagent', 'fixture', 'creation')
+      FileUtils.mkdir_p(root, mode: 0o700)
+      save = -> { File.write(File.join(root, "#{slug}.json"), JSON.generate(record), perm: 0o600) }
+      verify = -> { runner.send(:require_snajpagent_tracking_fork!, slug, receipt, binding, 'fixture') }
+      assert_equal('fork', runner.send(:snajpagent_creation_kind, receipt, slug))
+      save.call
+      verify.call
+      descriptor['app_store_path'] = '/nix/store/other-workspace-portal'
+      save.call
+      assert_raises(DevSession::Error, &verify)
+      descriptor['app_store_path'] = app
+      worker['fork_role']['address'] = 'implementer0'
+      save.call
+      assert_raises(DevSession::Error, &verify)
+      request['initialInput'] = {'text' => 'foreign'}
+      assert_nil(runner.send(:snajpagent_creation_kind, receipt, slug))
+    end
+  end
+
   def test_schema8_tracking_rejects_malformed_content_and_wrong_filename
     with_workspace do |workspace|
       slug = '2026-09-03-example'

@@ -234,7 +234,8 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		!queueClientMessageIDPattern.MatchString(identity.WorkerRequestID) || !messageDigestPattern.MatchString(identity.ConfigDigest) {
 		return errors.New("invalid snajpagent New launch identity")
 	}
-	if identity.IRCControlVersion > 2 || identity.IRCControlVersion != 0 && (request.Fork != nil || request.Profile != providerconfig.Gateway && !identity.NativeDirect) {
+	if identity.IRCControlVersion > 2 || wholeFork && identity.IRCControlVersion == 1 && !identity.NativeDirect ||
+		identity.IRCControlVersion != 0 && (request.Fork != nil || request.Profile != providerconfig.Gateway && !identity.NativeDirect) {
 		return errors.New("invalid snajpagent IRC launch identity")
 	}
 	if (request.Profile != providerconfig.Subscription && request.Profile != providerconfig.Gateway) ||

@@ -305,6 +305,7 @@ type pageData struct {
 	ForkAvailable                bool
 	ForkInheritsSettings         bool
 	ForkWholeSession             bool
+	ForkNotificationsDisabled    bool
 	PiCreation                   *piCreationPage
 	NewCodexProviderDefault      string
 	DaybreakStartingModel        string

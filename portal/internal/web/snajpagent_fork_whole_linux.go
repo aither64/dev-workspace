@@ -1,0 +1,284 @@
+//go:build linux
+
+package web
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"reflect"
+
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+)
+
+func (s *Server) qualifiedSnajpagentWholeForkWriter(ctx context.Context, app string) bool {
+	installed := s.config.SnajpagentNew
+	if installed == nil || s.config.snajpagentWebNew == nil || !installed.ManagedSessionV1 || installed.GatewayTurns != GatewayTurnsWrite ||
+		installed.OpenHistoryReader == nil || installed.CheckOperator == nil || installed.CheckForkTransfer == nil ||
+		s.requireSnajpagentWriter(ctx, app) != nil {
+		return false
+	}
+	supported, err := supervisor.ReadNativeWholeForkMarker(app)
+	return err == nil && supported
+}
+
+func (s *Server) freshSnajpagentWholeForkApp() string {
+	if installed := s.config.SnajpagentNew; installed != nil && installed.PairedWriter != nil {
+		if installed.PairedWriter.Fresh == nil {
+			return ""
+		}
+		return installed.PairedWriter.PackageRoot
+	}
+	return s.config.PackageRoot
+}
+
+func qualifiedSnajpagentWholeForkMode(app string, identity snajpagentCreationIdentity) bool {
+	if identity.IRCControlVersion != 1 {
+		return true
+	}
+	if !identity.NativeDirect || identity.NativeTeamFallback {
+		return false
+	}
+	qualified, err := supervisor.ReadNativeWholeForkDirectV1Marker(app)
+	return err == nil && qualified
+}
+
+func (s *Server) wholeForkSourceEligible(ctx context.Context, lead *snajpagentHistoryLead) bool {
+	request := lead.receipt.Request
+	app := s.freshSnajpagentWholeForkApp()
+	return request.Kind == "new" && request.Plan == nil && request.Fork == nil && request.WholeFork == nil &&
+		lead.custody.Phase == sessionlaunch.InputProved && lead.custody.Spec.Worker.ManagedResume.IsZero() &&
+		len(request.InitialInput.AttachmentIDs) == 0 && request.InitialInput.PrivateInputSHA256 == "" &&
+		s.qualifiedSnajpagentWholeForkWriter(ctx, app) && qualifiedSnajpagentWholeForkMode(app, lead.receipt.Snajpagent) &&
+		s.config.SnajpagentNew.CheckForkTransfer(ctx) == nil
+}
+
+func (s *Server) serveSnajpagentWholeFork(ctx context.Context, w http.ResponseWriter, r *http.Request,
+	grant *snajpagentHistoryGrant, form snajpagentForkForm,
+) {
+	slug, err := creationDestination(form.Name, form.CreationDate)
+	if err != nil || slug == grant.audience.receipt.Slug || r.URL.RawQuery != "" || r.URL.ForceQuery || r.URL.RawPath != "" {
+		s.writeError(w, r, http.StatusBadRequest, "Invalid session request.")
+		return
+	}
+	receipt, _, err := s.readSnajpagentCreationReceipt(slug)
+	var provision *snajpagentProvisionGrant
+	var config providerconfig.Config
+	if errors.Is(err, os.ErrNotExist) {
+		receipt, config, provision, err = s.acceptSnajpagentWholeFork(ctx, r, grant, form, slug)
+	} else if err == nil {
+		if !sameSnajpagentWholeForkSubmission(receipt, grant, form) {
+			err = sessionlaunch.ErrConflict
+		} else {
+			config, err = s.installedSnajpagentSelection(receipt.Request)
+		}
+	}
+	if err != nil || receipt.Request.WholeFork == nil ||
+		!s.qualifiedSnajpagentWholeForkWriter(ctx, receipt.Request.WholeFork.DestinationApp) ||
+		!qualifiedSnajpagentWholeForkMode(receipt.Request.WholeFork.DestinationApp, receipt.Snajpagent) {
+		s.writeError(w, r, http.StatusConflict, "Session fork is unavailable.")
+		return
+	}
+	err = s.continueSnajpagentWholeFork(ctx, r, grant, receipt, config, provision)
+	if ctx.Err() != nil {
+		return
+	}
+	state := "ready"
+	if err != nil {
+		state = "held"
+	}
+	s.writeJSON(w, http.StatusAccepted, map[string]string{
+		"slug": slug, "receiptId": receipt.ReceiptID, "state": state, "url": "/" + slug + "/",
+	})
+}
+
+func sameSnajpagentWholeForkSubmission(receipt snajpagentCreationReceipt, grant *snajpagentHistoryGrant, form snajpagentForkForm) bool {
+	request, source := receipt.Request, receipt.Request.WholeFork
+	return receipt.Schema == snajpagentWholeForkReceiptSchema && source != nil &&
+		source.SourceSlug == grant.audience.receipt.Slug && source.SourceReceiptSHA256 == grant.audience.receiptSHA256 &&
+		source.SourceSessionIncarnation == grant.audience.handle.Conversation.Session.Incarnation && request.Sensitive == form.Sensitive &&
+		(form.Provider == "" || form.Provider == request.HostProvider) && (form.Model == "" || form.Model == request.Model) &&
+		(form.Effort == "" || form.Effort == request.Effort) && (form.AutomaticGoals == nil || *form.AutomaticGoals == request.AutomaticGoal) &&
+		(form.BrowserNotificationsEnabled == nil || reflect.DeepEqual(form.BrowserNotificationsEnabled, request.BrowserNotificationsEnabled))
+}
+
+func (s *Server) acceptSnajpagentWholeFork(ctx context.Context, r *http.Request, grant *snajpagentHistoryGrant,
+	form snajpagentForkForm, slug string,
+) (receipt snajpagentCreationReceipt, config providerconfig.Config, provision *snajpagentProvisionGrant, err error) {
+	if !s.qualifiedSnajpagentWholeForkWriter(ctx, s.freshSnajpagentWholeForkApp()) {
+		return receipt, config, nil, sessionlaunch.ErrHeld
+	}
+	transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
+	if err != nil {
+		return receipt, config, nil, err
+	}
+	defer unlock()
+	if err := s.uploadCreationMu.Lock(ctx); err != nil {
+		return receipt, config, nil, err
+	}
+	defer s.uploadCreationMu.Unlock()
+	s.operationMu.Lock()
+	defer s.operationMu.Unlock()
+	if s.closing || ctx.Err() != nil {
+		return receipt, config, nil, sessionlaunch.ErrHeld
+	}
+	app, release, err := s.lockFreshSnajpagentWriter(ctx, preparationInput{}, s.snajpagentWebRuntime(), s.config.PackageRoot)
+	if release != nil {
+		defer release()
+	}
+	if err != nil || !s.qualifiedSnajpagentWholeForkWriter(ctx, app) {
+		return receipt, config, nil, sessionlaunch.ErrHeld
+	}
+	err = s.withSnajpagentForkRuntimeLocks(ctx, grant.audience.receipt.Slug, slug, func(_, source, _ *session.RuntimeLock) error {
+		return s.withSnajpagentWholeForkSource(ctx, r, grant, transition, source, func(lead *snajpagentHistoryLead, op *SnajpagentTeamScope, check func(context.Context) error) error {
+			capture, close, err := s.captureSnajpagentForkSnapshots(ctx, grant, lead, op, check)
+			if err != nil {
+				return err
+			}
+			defer close()
+			candidate, selected, err := s.newSnajpagentWholeForkReceipt(ctx, lead, op, capture, form, app)
+			if err != nil {
+				return err
+			}
+			policy := func(ctx context.Context, got snajpagentCreationReceipt) error {
+				if !candidate.sameRequest(got) || !s.qualifiedSnajpagentWholeForkWriter(ctx, app) {
+					return sessionlaunch.ErrHeld
+				}
+				return capture.cohort.recheck(ctx, lead, op, s.config.SnajpagentNew.HostHelper, capture.check)
+			}
+			receipt, provision, err = s.acceptSnajpagentReceiptLockedPolicy(ctx, transition, candidate, nil, policy)
+			config = selected
+			return err
+		})
+	})
+	return receipt, config, provision, err
+}
+
+func (s *Server) withSnajpagentWholeForkSource(ctx context.Context, r *http.Request, grant *snajpagentHistoryGrant,
+	transition *os.File, source *session.RuntimeLock,
+	operation func(*snajpagentHistoryLead, *SnajpagentTeamScope, func(context.Context) error) error,
+) (err error) {
+	scope := grant.audience.receipt
+	lead, err := s.openProtectedHistoryLeadLocked(ctx, scope, source, func(ctx context.Context) error {
+		return s.checkSnajpagentHistoryAuthority(ctx, transition, false)
+	})
+	if err != nil {
+		return err
+	}
+	defer lead.release()
+	check := func(ctx context.Context) error {
+		runtime := s.snajpagentHistoryIssuer()
+		if runtime == nil || ctx.Err() != nil || grant.ctx.Err() != nil || lead.audience != grant.audience {
+			return sessionlaunch.ErrHeld
+		}
+		runtime.publication.RLock()
+		current := runtime.grants[scope] == grant
+		runtime.publication.RUnlock()
+		if !current || s.checkSnajpagentTeamOperator(ctx, r) != nil || !s.wholeForkSourceEligible(ctx, lead) {
+			return sessionlaunch.ErrHeld
+		}
+		return nil
+	}
+	if err := check(ctx); err != nil {
+		return err
+	}
+	op, err := OpenSnajpagentTeamScopeBorrowed(ctx, s.snajpagentTeamRequestConfig(r, scope.Slug), transition, source)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, op.Close(ctx)) }()
+	return operation(lead, op, check)
+}
+
+func (s *Server) continueSnajpagentWholeFork(ctx context.Context, r *http.Request, grant *snajpagentHistoryGrant,
+	receipt snajpagentCreationReceipt, config providerconfig.Config, provision *snajpagentProvisionGrant,
+) error {
+	fork := receipt.Request.WholeFork
+	run := s.snajpagentWebRuntime()
+	run.AppStorePath, run.Provider, run.provision = fork.DestinationApp, config, provision
+	var sourceCheck func(context.Context) error
+	run.managedPolicy = func(ctx context.Context, got snajpagentCreationReceipt) error {
+		if !got.sameRequest(receipt) || s.checkSnajpagentTeamOperator(ctx, r) != nil ||
+			!s.qualifiedSnajpagentWholeForkWriter(ctx, fork.DestinationApp) ||
+			!qualifiedSnajpagentWholeForkMode(fork.DestinationApp, got.Snajpagent) {
+			return sessionlaunch.ErrHeld
+		}
+		if sourceCheck != nil {
+			return sourceCheck(ctx)
+		}
+		return nil
+	}
+	if provision != nil {
+		run.withDestinationLocks = func(ctx context.Context, transition *os.File, got snajpagentCreationReceipt,
+			operation func(*session.RuntimeLock, *session.RuntimeLock) error,
+		) error {
+			app, release, err := s.lockFreshSnajpagentWriter(ctx, preparationInput{}, run, s.config.PackageRoot)
+			if release != nil {
+				defer release()
+			}
+			if err != nil || app != fork.DestinationApp {
+				return sessionlaunch.ErrHeld
+			}
+			return s.withSnajpagentForkRuntimeLocks(ctx, fork.SourceSlug, got.Request.Slug, func(creation, source, destination *session.RuntimeLock) error {
+				return s.withSnajpagentWholeForkSource(ctx, r, grant, transition, source, func(lead *snajpagentHistoryLead, op *SnajpagentTeamScope, check func(context.Context) error) error {
+					capture, close, err := s.captureSnajpagentForkSnapshots(ctx, grant, lead, op, check)
+					if err != nil {
+						return err
+					}
+					defer close()
+					if !sameSnajpagentWholeForkCapture(fork, lead, op, capture) {
+						return sessionlaunch.ErrHeld
+					}
+					sourceCheck = func(ctx context.Context) error {
+						return capture.cohort.recheck(ctx, lead, op, s.config.SnajpagentNew.HostHelper, capture.check)
+					}
+					defer func() { sourceCheck = nil }()
+					return operation(creation, destination)
+				})
+			})
+		}
+	}
+	if receipt.Request.Team == nil || !snajpagentNewTeamLeadTracked(receipt) {
+		progress, err := s.runTrackedSnajpagentNew(ctx, receipt, run)
+		if err != nil || progress.Phase != sessionlaunch.Ready || !snajpagentNewTeamLeadTracked(receipt) {
+			return errors.Join(err, sessionlaunch.ErrHeld)
+		}
+	}
+	if receipt.Request.Team != nil {
+		if err := run.managedPolicy(ctx, receipt); err != nil {
+			return err
+		}
+		return s.continueSnajpagentNewTeam(ctx, receipt)
+	}
+	return nil
+}
+
+func sameSnajpagentWholeForkCapture(fork *snajpagentWholeForkRequest, lead *snajpagentHistoryLead, op *SnajpagentTeamScope, capture snajpagentForkCapture) bool {
+	if fork.SourceReceiptID != lead.receipt.ReceiptID || fork.SourceReceiptSHA256 != lead.audience.receiptSHA256 ||
+		fork.SourceBindingSHA256 != inputdelivery.Digest(lead.binding) || fork.SourceApp != lead.custody.Spec.Descriptor.AppStorePath ||
+		fork.SourceDeletionHistorySHA256 != lead.audience.deletionEpoch || len(fork.Roles) != len(capture.cohort.seats) ||
+		(op.Roster == nil) != (fork.SourceRosterSHA256 == "") || op.Roster != nil && inputdelivery.Digest(*op.Roster) != fork.SourceRosterSHA256 {
+		return false
+	}
+	for _, seat := range capture.cohort.seats {
+		role := fork.role(seat.ref.Member)
+		worker := seat.member.WorkerRef
+		if seat.ref.Member == "lead" {
+			worker = lead.custody.Worker
+			if role == nil || role.Seed.Goals != capture.goals || role.Seed.GoalSetRevision != capture.goalRev {
+				return false
+			}
+		}
+		if role == nil || role.SourceOwner != seat.owner || role.SourceIncarnation != seat.ref.Incarnation ||
+			role.SourceWorkerSHA256 != inputdelivery.Digest(worker) || role.SourceSettingsSHA256 != inputdelivery.Digest(seat.state) ||
+			!reflect.DeepEqual(role.Seed.Rows, capture.rows[seat.ref.Member]) {
+			return false
+		}
+	}
+	return true
+}

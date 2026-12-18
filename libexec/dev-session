@@ -960,6 +960,9 @@ module DevSession
              receipt['deletionHistorySha256'] == completed_removal_history(slug)
         raise Error, 'accepted snajpagent New receipt changed'
       end
+      if receipt['schema'] == 10 && request.dig('wholeFork', 'destinationApp') != File.expand_path('../..', __dir__)
+        raise Error, 'snajpagent Fork tracking requires the accepted destination package'
+      end
       binding = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
       if binding && (binding.values_at('backend', 'backend_contract', 'creation_receipt_id', 'session_incarnation') !=
                      ['snajpagent', 1, receipt['receiptId'], identity['sessionIncarnation']])
@@ -983,7 +986,7 @@ module DevSession
       raise Error, 'snajpagent New tracking has a foreign runtime owner' if paths.any? { |path| path_exists?(path) }
       backend = {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => identity.fetch('sessionIncarnation')}
       goal_sha = fork ? nil : Digest::SHA256.hexdigest(request.fetch('initialInput').fetch('text'))
-      source_slug = fork ? request.fetch('fork').fetch('sourceSlug') : nil
+      source_slug = fork ? request.fetch(receipt['schema'] == 10 ? 'wholeFork' : 'fork').fetch('sourceSlug') : nil
       sensitive = request.fetch('sensitive')
       path = portal_file(slug)
       manifest = load_portal_manifest(path, required: phase == 'ready', passive_snajpagent: true)
@@ -1042,12 +1045,18 @@ module DevSession
       when [7, 'fork']
         return 'fork' if request['fork'].is_a?(Hash) && request.dig('fork', 'seed').is_a?(Hash) &&
                          valid_part?(request.dig('fork', 'sourceSlug')) && request.dig('fork', 'sourceSlug') != slug &&
-                         %w[initialInput preparationId preparationDigest plan].none? { |key| request.key?(key) }
+                         %w[initialInput preparationId preparationDigest plan wholeFork].none? { |key| request.key?(key) }
+      when [10, 'fork']
+        whole = request['wholeFork']
+        return 'fork' if whole.is_a?(Hash) && whole['roles'].is_a?(Array) && whole['roles'].first.is_a?(Hash) &&
+                         valid_part?(whole['sourceSlug']) && whole['sourceSlug'] != slug &&
+                         %w[initialInput preparationId preparationDigest plan fork].none? { |key| request.key?(key) }
       when [6, 'new'], [8, 'plan'], [9, 'new']
         kind = request['kind']
         team = receipt['schema'] == 9
         return kind if request['initialInput'].is_a?(Hash) && request.dig('initialInput', 'text').is_a?(String) &&
-                       !request.key?('fork') && (kind == 'plan' ? request['plan'].is_a?(Hash) : !request.key?('plan')) &&
+                       !request.key?('fork') && !request.key?('wholeFork') &&
+                       (kind == 'plan' ? request['plan'].is_a?(Hash) : !request.key?('plan')) &&
                        (team ? receipt.dig('snajpagent', 'ircControlVersion') == 2 &&
                          managed_new_team_preset(request['team']) : !request.key?('team'))
       end
@@ -1131,31 +1140,46 @@ module DevSession
       end
       id = receipt.fetch('receiptId')
       identity = receipt.fetch('snajpagent')
-      fork = receipt.fetch('request').fetch('fork')
-      seed = fork.fetch('seed')
+      request = receipt.fetch('request')
+      whole = request['wholeFork']
+      role = whole ? whole.fetch('roles').first : request.fetch('fork')
+      seed = role.fetch('seed')
       record = WorkspaceSessionBackends.read!(File.join(@workspace_state_root, 'snajpagent', workspace_id, 'creation', "#{slug}.json"))
       spec = record['spec']
       worker = spec['worker'] if spec.is_a?(Hash)
       owner = record['owner']
       lead = binding['conversations'].first
-      payload = {'version' => 1, 'child' => seed['child'], 'source' => seed['source'], 'watermark' => seed['watermark'],
-        'operation' => seed['operation'], 'user' => seed['user'], 'assistant' => seed['assistant']}
+      payload = {'version' => whole ? 3 : 1, 'child' => seed['child'], 'source' => seed['source'],
+        'watermark' => seed['watermark'], 'operation' => seed['operation']}
+      if whole
+        payload.merge!('address' => seed['address'], 'rows' => seed['rows'])
+      else
+        payload.merge!('user' => seed['user'], 'assistant' => seed['assistant'])
+      end
       if seed.key?('goals') || seed.key?('goal_set_revision')
         unless identity['goalPolicyV1'] == true && seed['goal_set_revision'].is_a?(Integer) &&
                seed['goal_set_revision'].positive? && seed['goals'].is_a?(Array) && !seed['goals'].empty?
           raise Error, 'snajpagent Fork tracking lacks exact goal seed proof'
         end
-        payload['version'] = 2
+        payload['version'] = 2 unless whole
         payload['goal_set_revision'] = seed['goal_set_revision']
         payload['goals'] = seed['goals']
       end
       wire = JSON.generate(payload).gsub(/[<>&\u2028\u2029]/) { |character| format('\\u%04x', character.ord) }
       commitment = Digest::SHA256.hexdigest(wire)
+      if whole
+        ref = payload.slice(*%w[child source watermark operation address]).merge('bytes' => wire.bytesize, 'sha256' => commitment)
+        exact_seed = ref['address'] == 'lead' && seed['rows'].is_a?(Array) && !seed['rows'].empty? &&
+                     role['ref'] == ref && worker&.fetch('fork_role', nil) == ref && !worker.key?('fork') &&
+                     whole['destinationApp'] == spec.dig('descriptor', 'app_store_path')
+      else
+        exact_seed = worker&.fetch('fork', nil) == seed && !worker.key?('fork_role')
+      end
       unless record['schema'].eql?(1) && record['phase'] == 'fork-proved' && spec.is_a?(Hash) &&
              spec.values_at('receipt_id', 'lead_incarnation', 'initial_operation_id') == [id, identity['leadIncarnation'], seed['operation']] &&
              worker.is_a?(Hash) && worker['id'] == identity['workerRequestId'] && worker['config_digest'] == identity['configDigest'] &&
              worker['goal_policy_v1'] == identity['goalPolicyV1'] &&
-             worker['fork'] == seed && worker['managed_new_v1'] == commitment && !worker['allow_primary_selection'] &&
+             exact_seed && worker['managed_new_v1'] == commitment && !worker['allow_primary_selection'] &&
              spec.dig('descriptor', 'instance_id') == identity['hostInstanceId'] && spec.dig('descriptor', 'request_id') == identity['hostRequestId'] &&
              spec.dig('descriptor', 'workspace') == workspace && spec.dig('descriptor', 'slug') == slug &&
              spec.dig('descriptor', 'session_incarnation') == identity['sessionIncarnation'] &&

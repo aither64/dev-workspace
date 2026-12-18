@@ -194,6 +194,11 @@ func ReadNativeWholeForkMarker(app string) (bool, error) {
 	return readManagedMarker(app, "snajpagent-native-whole-fork.json", "{\"schema\":1,\"native_whole_fork_contract\":3}\n", true)
 }
 
+// ReadNativeWholeForkDirectV1Marker qualifies v3 import with Solo Direct IRC v1.
+func ReadNativeWholeForkDirectV1Marker(app string) (bool, error) {
+	return readManagedMarker(app, "snajpagent-native-whole-fork-direct-v1.json", "{\"schema\":1,\"native_whole_fork_direct_v1_contract\":1}\n", true)
+}
+
 func readManagedMarker(app, name, wire string, exact bool) (bool, error) {
 	path := filepath.Join(app, "share", "dev-workspace", name)
 	marker, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)

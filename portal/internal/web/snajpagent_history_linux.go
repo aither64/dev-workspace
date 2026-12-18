@@ -1272,6 +1272,8 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	fork := runtime.services.protected.admitForkTransfer
 	forkAvailable := fork != nil && lead.forkSourceExecutable() != "" &&
 		fork(ctx, scope, current, lead.selection) == nil
+	wholeFork := s.wholeForkSourceEligible(ctx, lead)
+	forkNotifications := lead.receipt.Request.BrowserNotificationsEnabled
 	data := pageData{
 		ProtectedLead: true, ProtectedNavigation: trackingErr == nil, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
 		ProtectedTurns:            s.snajpagentProtectedPaging() && runtime.services.protected.turns,
@@ -1292,8 +1294,10 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		ProtectedSettingsModel:    settingsModel,
 		ProtectedSettingsEffort:   settingsEffort,
 		ProtectedProviderWrite:    providerSettings != "" && s.checkSnajpagentProviderOperator(ctx, true) == nil,
-		ForkAvailable:             forkAvailable,
-		ForkInheritsSettings:      forkAvailable,
+		ForkAvailable:             forkAvailable || wholeFork,
+		ForkInheritsSettings:      forkAvailable || wholeFork,
+		ForkWholeSession:          wholeFork,
+		ForkNotificationsDisabled: wholeFork && forkNotifications != nil && !*forkNotifications,
 		MaxMessageBytes:           session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
 		Session:      summary,
 		BaseURL:      s.config.BaseURL,

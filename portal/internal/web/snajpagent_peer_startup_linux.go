@@ -180,6 +180,7 @@ type snajpagentPeerLaunch struct {
 	operation supervisor.WorkerOperation
 	row       inputdelivery.ManagedAttempt
 	saved     teamruntime.SnajpagentPeerStartupProof
+	fork      *snajpagentWholeForkRole
 }
 
 func reserveSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, host *hostcontroller.Controller,
@@ -250,6 +251,14 @@ func reserveSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, ho
 		Name: op.config.Scope.Slug + "/" + selection.Address, AddID: member.AddID, MemberIncarnation: member.Incarnation,
 		HostContext: packet, HostContextSHA256: contextDigest, IRCControl: true, IRCStartupPeer: true,
 		NativeTeamFallback: identity.NativeTeamFallback, NativeDirect: identity.NativeDirect, PrimaryDaybreak: identity.PrimaryDaybreak}
+	fork := receipt.Request.WholeFork.role(member.Selection.Address)
+	if receipt.Request.WholeFork != nil {
+		if fork == nil || receipt.Request.WholeFork.DestinationApp != observed.Descriptor.AppStorePath ||
+			receipt.Request.WholeFork.Roles[0].Ref != op.Custody.Spec.Worker.ForkRole {
+			return launch, teamruntime.ErrSnajpagentTeamHeld
+		}
+		stage.ForkRole = fork.Ref
+	}
 	ref, err := supervisor.MemberStageRef(observed, stage)
 	if err != nil {
 		return launch, err
@@ -283,6 +292,14 @@ func reserveSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, ho
 		if err := stageSnajpagentTeamWorkerConfig(dir, ini); err != nil {
 			return launch, err
 		}
+		if fork != nil {
+			if err := check(ctx); err != nil {
+				return launch, err
+			}
+			if err := supervisor.StageForkRoleSeed(op.Custody.Spec.InstanceDirectory, stage, fork.Seed); err != nil {
+				return launch, err
+			}
+		}
 		staged, err := host.StageMember(observed, stage)
 		if err != nil || staged != ref {
 			return launch, errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
@@ -295,7 +312,7 @@ func reserveSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, ho
 		foundRow, operation = issued, supervisor.WorkerWireStart
 	}
 	return snajpagentPeerLaunch{ref: ref, fresh: fresh, host: observed, uid: op.Custody.Spec.WorkspaceUID,
-		operation: operation, row: foundRow, saved: saved}, nil
+		operation: operation, row: foundRow, saved: saved, fork: fork}, nil
 }
 
 func requireAbsentSnajpagentPeerStart(ctx context.Context, store *inputdelivery.ManagedStore,
@@ -383,6 +400,19 @@ func completeSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, l
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
 		return errors.Join(op.Check(ctx), peer(ctx))
+	}
+	if launch.fork != nil {
+		current, _, err := readSnajpagentLifecycleReceipt(op.config.Scope)
+		if err != nil || current.ReceiptID != op.Custody.Spec.ReceiptID ||
+			!reflect.DeepEqual(current.Request.WholeFork.role(member.Selection.Address), launch.fork) || check(ctx) != nil {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		ref := agentbackend.ConversationRef{Session: op.leadCaller().Session, Backend: snajpagentNewBackend,
+			Member: member.Selection.Address, Incarnation: member.Incarnation, NativeID: worker.Owner.SessionID}
+		if err := verifySnajpagentWholeForkImport(ctx, op.config.PackageRoot, dir, launch.fresh.ControlGroup,
+			ref, worker.Owner, state.Startup, *launch.fork, false, pin); err != nil {
+			return err
+		}
 	}
 	store, err := op.Delivery(ctx)
 	if err != nil {

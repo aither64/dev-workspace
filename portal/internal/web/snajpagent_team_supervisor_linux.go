@@ -323,6 +323,15 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 					packet != stage.HostContext || hash != stage.HostContextSHA256 {
 					return proof, teamruntime.ErrSnajpagentTeamHeld
 				}
+				if fork := receipt.Request.WholeFork; fork != nil {
+					role := fork.role(member.Selection.Address)
+					if role == nil || stage.ForkRole != role.Ref || fork.Roles[0].Ref != op.Custody.Spec.Worker.ForkRole ||
+						fork.DestinationApp != host.Descriptor.AppStorePath {
+						return proof, teamruntime.ErrSnajpagentTeamHeld
+					}
+				} else if !stage.ForkRole.IsZero() {
+					return proof, teamruntime.ErrSnajpagentTeamHeld
+				}
 				proof, err = teamruntime.VerifySnajpagentPeerStage(ctx, store, op.Custody, member, host, wire, stage)
 			} else {
 				proof, err = teamruntime.VerifySnajpagentMemberStage(ctx, store, op.Custody, member, host, wire, stage)

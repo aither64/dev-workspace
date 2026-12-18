@@ -33,6 +33,10 @@ type snajpagentForkForm struct {
 	Sensitive                   bool   `json:"sensitive,omitempty"`
 	BrowserNotificationsEnabled *bool  `json:"browserNotificationsEnabled,omitempty"`
 	WholeSession                bool   `json:"wholeSession,omitempty"`
+	Provider                    string `json:"provider,omitempty"`
+	Model                       string `json:"model,omitempty"`
+	Effort                      string `json:"reasoningEffort,omitempty"`
+	AutomaticGoals              *bool  `json:"automaticGoals,omitempty"`
 }
 
 type snajpagentForkSource struct {
@@ -75,10 +79,8 @@ func (s *Server) snajpagentForkRequest(w http.ResponseWriter, r *http.Request, s
 	if !s.decodeJSON(w, r, &form) {
 		return true
 	}
-	if form.WholeSession {
-		// Whole-session transfer needs a qualified snapshot of every seat.
-		// The legacy pair cannot satisfy this request.
-		s.writeError(w, r, http.StatusConflict, "Session fork is unavailable.")
+	if !form.WholeSession && (form.Provider != "" || form.Model != "" || form.Effort != "" || form.AutomaticGoals != nil) {
+		s.writeError(w, r, http.StatusBadRequest, "Invalid session request.")
 		return true
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), snajpagentForkRequestTimeout)
@@ -87,6 +89,10 @@ func (s *Server) snajpagentForkRequest(w http.ResponseWriter, r *http.Request, s
 	defer stopServer()
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
 	defer stopGrant()
+	if form.WholeSession {
+		s.serveSnajpagentWholeFork(ctx, w, r, grant, form)
+		return true
+	}
 
 	source, releaseSource, err := s.captureSnajpagentFork(ctx, grant, nil, false)
 	if err != nil {
@@ -426,7 +432,45 @@ func (s *Server) withSnajpagentForkDestinationLocks(ctx context.Context, transit
 	frozen snajpagentForkSource, receipt snajpagentCreationReceipt,
 	operation func(*session.RuntimeLock, *session.RuntimeLock) error,
 ) error {
-	creation, err := session.LockCreation(s.config.AuthorityDir, receipt.Request.Slug)
+	return s.withSnajpagentForkRuntimeLocks(ctx, frozen.scope.Slug, receipt.Request.Slug, func(creation, sourceLock, destinationLock *session.RuntimeLock) error {
+		lead, err := s.openProtectedHistoryLeadLocked(ctx, frozen.scope, sourceLock, func(ctx context.Context) error {
+			return s.checkSnajpagentHistoryAuthority(ctx, transition, false)
+		})
+		if err != nil {
+			return err
+		}
+		defer lead.release()
+		releaseDelivery, err := lead.lockDeliveryDestination(ctx, s, lead.audience.handle.Conversation)
+		if err != nil {
+			return err
+		}
+		defer releaseDelivery()
+		current, releaseSource, err := s.captureSnajpagentFork(ctx, grant, lead, true)
+		if err != nil || !reflect.DeepEqual(current, frozen) {
+			if releaseSource != nil {
+				_ = releaseSource(context.WithoutCancel(ctx))
+			}
+			return sessionlaunch.ErrHeld
+		}
+		if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+			_ = releaseSource(context.WithoutCancel(ctx))
+			return err
+		}
+		operationErr := operation(creation, destinationLock)
+		if releaseErr := releaseSource(ctx); operationErr == nil {
+			operationErr = releaseErr
+		}
+		return operationErr
+	})
+}
+
+func (s *Server) withSnajpagentForkRuntimeLocks(ctx context.Context, source, destination string,
+	operation func(creation, source, destination *session.RuntimeLock) error,
+) error {
+	if source == destination {
+		return sessionlaunch.ErrConflict
+	}
+	creation, err := session.LockCreation(s.config.AuthorityDir, destination)
 	if err != nil {
 		return err
 	}
@@ -434,14 +478,14 @@ func (s *Server) withSnajpagentForkDestinationLocks(ctx context.Context, transit
 
 	var sourceLock, destinationLock *session.RuntimeLock
 	lockSource := func() error {
-		sourceLock, err = session.LockExistingRuntimeSharedContext(ctx, s.config.AuthorityDir, frozen.scope.Slug)
+		sourceLock, err = session.LockExistingRuntimeSharedContext(ctx, s.config.AuthorityDir, source)
 		return err
 	}
 	lockDestination := func() error {
-		destinationLock, err = session.LockRuntimeExclusiveContext(ctx, s.config.AuthorityDir, receipt.Request.Slug)
+		destinationLock, err = session.LockRuntimeExclusiveContext(ctx, s.config.AuthorityDir, destination)
 		return err
 	}
-	if frozen.scope.Slug < receipt.Request.Slug {
+	if source < destination {
 		if err = lockSource(); err == nil {
 			err = lockDestination()
 		}
@@ -460,34 +504,8 @@ func (s *Server) withSnajpagentForkDestinationLocks(ctx context.Context, transit
 		return err
 	}
 	defer destinationLock.Close()
-	lead, err := s.openProtectedHistoryLeadLocked(ctx, frozen.scope, sourceLock, func(ctx context.Context) error {
-		return s.checkSnajpagentHistoryAuthority(ctx, transition, false)
-	})
-	if err != nil {
-		return err
-	}
-	defer lead.release()
-	releaseDelivery, err := lead.lockDeliveryDestination(ctx, s, lead.audience.handle.Conversation)
-	if err != nil {
-		return err
-	}
-	defer releaseDelivery()
-	current, releaseSource, err := s.captureSnajpagentFork(ctx, grant, lead, true)
-	if err != nil || !reflect.DeepEqual(current, frozen) {
-		if releaseSource != nil {
-			_ = releaseSource(context.WithoutCancel(ctx))
-		}
-		return sessionlaunch.ErrHeld
-	}
-	if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
-		_ = releaseSource(context.WithoutCancel(ctx))
-		return err
-	}
-	operationErr := operation(creation, destinationLock)
-	if releaseErr := releaseSource(ctx); operationErr == nil {
-		operationErr = releaseErr
-	}
-	return operationErr
+	// The admitted lead opener takes ownership of the source lock.
+	return operation(creation, sourceLock, destinationLock)
 }
 
 func sameSnajpagentForkIntent(prior, candidate snajpagentCreationReceipt, source snajpagentForkSource) bool {

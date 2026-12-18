@@ -122,8 +122,14 @@ func VerifySnajpagentPeerStage(ctx context.Context, store *inputdelivery.Managed
 	member SnajpagentRosterMember, host supervisor.Observation, wire supervisor.WorkerWireRequest, stage supervisor.WorkerRequest,
 ) (supervisor.MemberLaunchAdmission, error) {
 	var zero supervisor.MemberLaunchAdmission
+	validOrigin := custody.Phase == sessionlaunch.InputProved && stage.ForkRole.IsZero()
+	if custody.Phase == sessionlaunch.ForkProved {
+		loaded, err := supervisor.MemberStageRef(host, stage)
+		validOrigin = err == nil && loaded == wire.Worker && custody.Spec.Worker.ValidForkRole() && stage.ValidForkRole() &&
+			stage.ForkRole.Operation == custody.Spec.Worker.ForkRole.Operation && stage.ForkRole.Address == member.Selection.Address
+	}
 	if !stage.IRCStartupPeer || stage.Name != custody.Binding.Slug+"/"+member.Selection.Address ||
-		custody.Phase != sessionlaunch.InputProved || custody.Spec.Worker.HostContextSHA256 == "" ||
+		!validOrigin || custody.Spec.Worker.HostContextSHA256 == "" ||
 		custody.Supervisor != host || wire.Host != host.WorkerHost() || stage.ConfigDigest != member.ConfigDigest ||
 		member.PackageRoot != host.Descriptor.AppStorePath || member.ExecutionAccess != "full_access" ||
 		stage.WorkingDirectory != custody.Spec.Worker.WorkingDirectory {

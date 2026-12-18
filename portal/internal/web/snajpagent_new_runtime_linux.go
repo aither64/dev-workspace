@@ -292,7 +292,7 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 		return s.runSnajpagentForkLocked(ctx, controller, receipt, spec, runtime, dotdir, locks, receiptSHA, transition)
 	}
 	if receipt.Request.WholeFork != nil {
-		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
+		return s.runSnajpagentWholeForkLocked(ctx, controller, receipt, spec, runtime, dotdir, locks, receiptSHA, transition)
 	}
 	freshSelectable := spec.Worker.AllowPrimarySelection
 	spec, err := inspectSnajpagentNewLaunchSpec(ctx, controller, spec)

@@ -1366,6 +1366,7 @@ async function checkProtectedWholeFork(page, baseURL, slug) {
   await page.route("**/api/sessions/*/fork", route => {
     const request = route.request();
     calls.push({url: request.url(), scope: request.headers()["x-workspace-conversation-scope"], body: request.postDataJSON()});
+    if (calls.length === 2) return route.fulfill({status: 202, json: {state: "held", url: "/fork-fixture/"}});
     return route.fulfill({status: 409, json: {error: "Session fork is unavailable."}});
   });
   await page.goto(`${baseURL}/${slug}/`);
@@ -1381,7 +1382,8 @@ async function checkProtectedWholeFork(page, baseURL, slug) {
     await expect(privacy).toBeDisabled();
     await dialog.getByLabel("Short name").fill("fork-fixture");
     await submit.click();
-    await expect(dialog.locator("#fork-progress")).toContainText("Session fork is unavailable.");
+    await expect(dialog.locator("#fork-progress")).toContainText(address === "lead" ?
+      "Session fork is unavailable." : "Submit the same destination again");
     await expect(privacy).toBeDisabled();
     await dialog.getByRole("button", {name: "Cancel"}).click();
   }
