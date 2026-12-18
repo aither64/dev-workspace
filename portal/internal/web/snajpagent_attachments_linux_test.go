@@ -20,8 +20,10 @@ import (
 
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
@@ -748,6 +750,53 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal bo
 	if err := files.verifyMount(ctx, peer.owner, func(ctx context.Context) error { return ctx.Err() }); err != nil {
 		t.Fatal("restored file evidence did not match the mounted object", err)
 	}
+	t.Run("reopened cold file proof", func(t *testing.T) {
+		cut := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
+			Owner: peer.owner, Sequence: seq, End: row.Intent.Frontier.End + 1, SHA256: planDigest("sealed file cut"),
+		}}
+		writers := sessionlaunch.WriterContinuity{Owner: peer.owner, Intervals: []sessionlaunch.WriterInterval{{Owner: peer.owner, Outgoing: &cut}}}
+		successor := peer.owner
+		successor.InstanceID = strings.Repeat("d", 32)
+		later := row
+		laterClaim := *row.Claim
+		laterClaim.InstanceID = successor.InstanceID
+		later.Claim = &laterClaim
+		later.Intent.Frontier = inputdelivery.ManagedFrontier{Sequence: cut.Sequence, End: cut.End, SHA256: cut.SHA256}
+		later.InputProof.Sequence = cut.Sequence + 1
+		readFiles := func(later inputdelivery.ManagedAttempt, available ownerlaunch.Owner) (snajpagentArchiveFiles, error) {
+			reopened := snajpagentArchiveFiles{epoch: admission.DeletionHistorySHA256}
+			read := func(_ context.Context, target agentbackend.SessionRef, use func(inputdelivery.ManagedAttempt) bool) error {
+				if target != ref.Session || !use(row) || !use(later) {
+					return inputdelivery.ErrInvalid
+				}
+				return nil
+			}
+			err := readSnajpagentColdDirectFiles(t.Context(), read, f.audience.receipt, ref, admission, issuer, cut, writers, available, &reopened)
+			return reopened, err
+		}
+		reopened, err := readFiles(later, successor)
+		if err != nil || len(reopened.proofs) != 1 {
+			t.Fatalf("reopen only the predecessor claim: %v", err)
+		}
+		checkMount := func(ctx context.Context) error { return ctx.Err() }
+		if err := reopened.verifyMount(t.Context(), peer.owner, checkMount); err != nil {
+			t.Fatalf("restored file evidence did not match the mounted object: %v", err)
+		}
+		// The catalog still proves the claim. Model a different inode in
+		// the successor's mount by changing only the expected mount identity.
+		proof := reopened.proofs[0]
+		proof.Files[0].Inode++
+		if err := reopened.verifyMount(t.Context(), peer.owner, checkMount); err == nil {
+			t.Fatal("reopened file proof was satisfied by the wrong mount")
+		}
+		if _, err := readFiles(later, ownerlaunch.Owner{}); err == nil {
+			t.Fatal("unknown newer writer was skipped")
+		}
+		later.InputProof.Sequence = cut.Sequence
+		if _, err := readFiles(later, successor); err == nil {
+			t.Fatal("successor input at the predecessor cut was skipped")
+		}
+	})
 	wrong := *selection
 	wrong.PrivateInputSHA256 = strings.Repeat("d", 64)
 	if err := files.admit(ctx, f.audience.receipt, ref, row, &wrong, sequence); err == nil {

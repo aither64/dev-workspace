@@ -343,3 +343,55 @@ func (s *Server) proveSnajpagentColdInitialFiles(ctx context.Context, receipt sn
 	files.proofs = append(files.proofs, proof)
 	return ctx.Err()
 }
+
+// Rebuild the upload proofs on the sealed predecessor chain. A published
+// successor can have its own newer attempts by the time the portal reopens.
+func (s *Server) reopenSnajpagentColdFiles(ctx context.Context, a *snajpagentColdAdmission, prior sessionlaunch.LeadCustody,
+	journal ownerlaunch.StoppedJournalSnapshot, writers sessionlaunch.WriterContinuity, available ownerlaunch.Owner,
+	files *snajpagentArchiveFiles, check func(context.Context) error,
+) (result error) {
+	ref := agentbackend.ConversationRef{Session: (&SnajpagentTeamScope{Custody: prior}).leadCaller().Session,
+		Backend: snajpagentNewBackend, Member: "lead", Incarnation: prior.Spec.LeadIncarnation, NativeID: prior.Owner.SessionID}
+	if !writers.Through(journal.JournalSnapshot) || check(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	if err := s.proveSnajpagentColdInitialFiles(ctx, a.receipt, ref, files); err != nil {
+		return err
+	}
+	store, err := openSnajpagentArchiveDelivery(ctx, a.scope, files.storeVersion, check)
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, store.Close(context.WithoutCancel(ctx))) }()
+	if err := readSnajpagentColdDirectFiles(ctx, store.ReadDirect, a.scope, ref, a.proof, prior, journal, writers, available, files); err != nil {
+		return err
+	}
+	return check(ctx)
+}
+
+func readSnajpagentColdDirectFiles(ctx context.Context,
+	read func(context.Context, agentbackend.SessionRef, func(inputdelivery.ManagedAttempt) bool) error, scope SnajpagentReceiptScope,
+	ref agentbackend.ConversationRef, admission SnajpagentReceiptAdmission, prior sessionlaunch.LeadCustody,
+	journal ownerlaunch.StoppedJournalSnapshot, writers sessionlaunch.WriterContinuity, available ownerlaunch.Owner, files *snajpagentArchiveFiles,
+) error {
+	successor := sessionlaunch.WriterInterval{Incoming: &journal}
+	return read(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
+		if row.Claim == nil || row.Key.Member != ref.Member || row.Key.Conversation != ref.Incarnation {
+			return false
+		}
+		frontier := sessionview.DirectWatermark(row.Intent.Frontier)
+		interval, found := writers.ClaimedBy(row.Claim.SessionID, row.Claim.InstanceID)
+		if !found {
+			return row.Claim.SessionID == available.SessionID && row.Claim.InstanceID == available.InstanceID &&
+				successor.ContainsFrontier(frontier) && (row.InputProof.Sequence == 0 || row.InputProof.Sequence > journal.Sequence)
+		}
+		if !interval.ContainsFrontier(frontier) {
+			return false
+		}
+		issuer := prior
+		issuer.Owner = interval.Owner
+		seq, selection, ok := snajpagentArchiveDirectSequence(ref, issuer, admission, stop.Settled{}, row)
+		return ok && (seq == 0 || interval.Contains(seq, 0) &&
+			(selection == nil || files.admit(ctx, scope, ref, row, selection, seq) == nil))
+	})
+}

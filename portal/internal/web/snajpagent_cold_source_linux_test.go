@@ -13,6 +13,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
@@ -113,5 +114,49 @@ func TestSnajpagentColdSweepHoldsExistingProviderReservation(t *testing.T) {
 	if s.recoverSnajpagentRuntimeSession(t.Context(), scope.Slug, boot, time.Time{}, make(chan struct{}, 2)) {
 		s.operationWG.Wait()
 		t.Fatal("reserved workspace entered automatic managed recovery")
+	}
+}
+
+func TestSnajpagentColdAdmissionHoldsUnfinishedBrowserLifecycleReceipt(t *testing.T) {
+	f := newArchiveFixture(t)
+	scope := f.audience.receipt
+	ctx := t.Context()
+	store, err := newLifecycleOperationStore(scope.Workspace, scope.UserStateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(ctx context.Context) error { return ctx.Err() }
+	admission, err := openSnajpagentColdAdmission(ctx, scope, check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, tc := range []struct {
+		name, slug, kind, state, mode string
+		held                          bool
+	}{
+		{"running archive", scope.Slug, "archive", "running", "archived", true},
+		{"paused delete", scope.Slug, "delete", "paused", "", true},
+		{"failed delete", scope.Slug, "delete", "failed", "", true},
+		{"complete archive", scope.Slug, "archive", "complete", "archived", false},
+		{"running elsewhere", "2026-12-18-other", "archive", "running", "archived", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			operation := lifecycleOperation{Slug: tc.slug, Kind: tc.kind, Managed: true, State: tc.state,
+				Phase: "starting", StartedAt: now, UpdatedAt: now, Redirect: "/", ReceiptID: planDigest(tc.name),
+				Options: lifecycleOperationOptions{Mode: tc.mode, JournalID: planDigest(tc.name + " journal")}}
+			if err := store.save(map[string]lifecycleOperation{tc.slug: operation}); err != nil {
+				t.Fatal(err)
+			}
+			if pending, err := session.PendingLifecycleProgress(scope.Workspace, scope.Slug); err != nil || pending != nil {
+				t.Fatalf("expected a receipt before any CLI journal: %+v %v", pending, err)
+			}
+			if err := admission.check(t.Context()); (err != nil) != tc.held {
+				t.Fatalf("cold recheck: held=%v, err=%v", tc.held, err)
+			}
+			if _, err := openSnajpagentColdAdmission(t.Context(), scope, check); (err != nil) != tc.held {
+				t.Fatalf("cold open: held=%v, err=%v", tc.held, err)
+			}
+		})
 	}
 }

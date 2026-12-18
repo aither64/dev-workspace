@@ -44,6 +44,10 @@ func openSnajpagentColdAdmission(ctx context.Context, scope SnajpagentReceiptSco
 	a := &snajpagentColdAdmission{scope: scope, receipt: receipt, controller: snajpagentContinuityController(scope),
 		proof: SnajpagentReceiptAdmission{DeletionHistorySHA256: receipt.DeletionHistorySHA256,
 			ExpectedReceiptID: receipt.ReceiptID, ExpectedReceiptSHA256: planDigest(string(raw))}}
+	operations, err := newLifecycleOperationStore(scope.Workspace, scope.UserStateRoot)
+	if err != nil {
+		return nil, err
+	}
 	binding, err := a.controller.Bindings.LoadRetained(scope.Slug)
 	if err != nil {
 		return nil, err
@@ -73,6 +77,13 @@ func openSnajpagentColdAdmission(ctx context.Context, scope SnajpagentReceiptSco
 	}
 	a.check = func(ctx context.Context) error {
 		if ctx.Err() != nil || check(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		// Browser acceptance can reserve this session before the CLI has
+		// written a lifecycle journal. Reread the durable receipt at issue.
+		accepted, err := operations.loadReadOnly()
+		operation := accepted[scope.Slug]
+		if err != nil || operation.State != "complete" && (operation.Kind == "archive" || operation.Kind == "delete") {
 			return sessionlaunch.ErrHeld
 		}
 		if progress, err := session.PendingLifecycleProgress(scope.Workspace, scope.Slug); err != nil || progress != nil {

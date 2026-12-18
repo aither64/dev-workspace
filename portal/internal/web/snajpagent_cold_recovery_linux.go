@@ -217,16 +217,33 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 			return err
 		}
 	}
+	files := &snajpagentArchiveFiles{epoch: a.proof.DeletionHistorySHA256, storeVersion: installed.deliveryStoreVersion()}
+	if plan != nil {
+		files = &plan.files
+	}
 	checkSource := func(ctx context.Context) error {
 		current, err := readSnajpagentColdSource(ctx, a.scope, link)
 		if err != nil || !reflect.DeepEqual(current, source) || s.requireSnajpagentWriter(ctx, prior.Spec.Descriptor.AppStorePath) != nil ||
-			enrollment != nil && enrollment.check(ctx) != nil || plan != nil && plan.files.recheck(ctx) != nil {
+			enrollment != nil && enrollment.check(ctx) != nil || files.recheck(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		return a.check(ctx)
 	}
 	if checkSource(ctx) != nil {
 		return sessionlaunch.ErrHeld
+	}
+	if found {
+		writers, err := a.controller.ReadColdWriterContinuity(ctx, a.original, link)
+		if err != nil {
+			return err
+		}
+		var available ownerlaunch.Owner
+		if !verifyLead {
+			available = progress.Owner
+		}
+		if err := s.reopenSnajpagentColdFiles(ctx, a, prior, source.Source.Cut.Lead.Journal, writers, available, files, checkSource); err != nil {
+			return err
+		}
 	}
 	admit := a.controller.Admit
 	a.controller.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
@@ -291,10 +308,20 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 		if err := verifySnajpagentColdWriter(ctx, source.Source.Cut.Lead.Journal, result.Owner, result.Supervisor.ControlGroup, nil, result.Spec.Worker, enrollment, checkSource); err != nil {
 			return err
 		}
-		if plan != nil {
-			if err := plan.files.verifyMount(ctx, result.Owner, checkSource); err != nil {
-				return err
-			}
+	}
+	if len(files.proofs) != 0 {
+		// Bind the mount observation to the exact successor even when its
+		// Ready checkpoint already exists and its journal can have grown.
+		journal := source.Source.Cut.Lead.Journal
+		client, ownerCheck, err := ownerlaunch.ConnectView(ctx, journal.Dotdir, journal.Executable, result.Owner, result.Supervisor.ControlGroup)
+		if err != nil {
+			return err
+		}
+		mountErr := files.verifyMount(ctx, result.Owner, func(ctx context.Context) error {
+			return errors.Join(ownerCheck(ctx), checkSource(ctx))
+		})
+		if err := errors.Join(mountErr, client.Close()); err != nil {
+			return err
 		}
 	}
 	if source.Room == nil {
