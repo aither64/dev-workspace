@@ -503,10 +503,14 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       const newest = withTime(latest, "2026-12-18T10:12:34.125Z", "d".repeat(32));
       const older = withTime(original, "2026-12-16T10:12:34.125Z", "e".repeat(32));
       let invalid = false;
+      const unverifiedText = "Unverified invalid timestamp payload";
       const viewport = Object.assign(new Element(), {scrollHeight: 0, getBoundingClientRect: () => ({top: 0})});
       const fixture = mountedPaging(cursor => new Response(JSON.stringify(cursor ? privatePage(older) :
-        privatePage(invalid ? [{...newest[0], timestamp: null}, newest[1]] : newest, "old")), {
-        headers: projected ? {"X-Workspace-History-Projection": "public-v1"} : {},
+        privatePage(invalid ? [{...newest[0], timestamp: null, text: unverifiedText}, newest[1]] : newest, "old")), {
+        headers: {
+          ...(projected ? {"X-Workspace-History-Projection": "public-v1"} : {}),
+          ...(!cursor ? {"X-Workspace-Send-Frontier": invalid ? tokenTab : tokenA} : {}),
+        },
       }), true, viewport);
       const mounted = fixture.elements["transcript-entries"];
       assert.equal(await fixture.sync.refresh(), true);
@@ -532,9 +536,14 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       assert.equal(mounted.children[1].children.at(-1).children.at(-1).dateTime, older[0].timestamp);
       assert.equal(await fixture.sync.refresh(), true);
       assert.equal(mounted.children[4], message, "timestamp refresh must preserve the rendered row");
+      const lastGoodRows = [...mounted.children];
+      assert.equal(fixture.view.sendFrontier(), tokenA);
       invalid = true;
       assert.equal(await fixture.sync.refresh(), false);
-      assert.equal(mounted.children.length, 0, "invalid timestamp must not publish");
+      assert.equal(fixture.view.sendFrontier(), "", "invalid data must clear the Send offer");
+      assert.deepEqual(mounted.children, lastGoodRows, "same-scope failure must keep the last verified rows");
+      assert(!mounted.textContent.includes(unverifiedText), "invalid timestamp must not publish new text");
+      assert.equal(message.children.at(-1).children.at(-1).dateTime, newest[0].timestamp);
       fixture.sync.destroy();
     }
     const later = pair(22, "d", "Later");
