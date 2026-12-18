@@ -724,7 +724,7 @@ func TestSnajpagentMemberPublicTimeoutRequiresPublishedProof(t *testing.T) {
 			page := backend.TranscriptPage{Transcript: backend.Transcript{ThreadID: identity.ScopeKey, Status: "unknown"}}
 			published := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
 			s.publishSnajpagentMemberPage(ctx, published, grant, "implementer0", page,
-				func(ctx context.Context) error { _, err := observe(ctx); return err },
+				func(ctx context.Context) error { _, err := observe(ctx); return err }, nil,
 				func() {
 					grant.memberTiming.remember(revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: proof})
 				}, &snajpagentMemberProjection{revision: revision, reader: display})
