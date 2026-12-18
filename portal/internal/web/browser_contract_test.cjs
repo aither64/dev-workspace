@@ -285,8 +285,14 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     }
     setAttribute(name, value) { this.attributes.set(name, value); }
   }
+  class MutationObserver {
+    observe() {}
+    disconnect() {}
+  }
   const navigations = [];
-  const browser = Object.assign(new EventTarget(), {location: {hash: "", search: "", replace: path => navigations.push(path)}});
+  const browser = Object.assign(new EventTarget(), {
+    MutationObserver, location: {hash: "", search: "", replace: path => navigations.push(path)},
+  });
   const page = Object.assign(new EventTarget(), {hidden: false});
   const entries = new Element(), notice = new Element();
   page.createElement = () => new Element();
@@ -368,11 +374,12 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     const began = new Promise(resolve => { started = resolve; });
     const inFlight = sync.refresh();
     const signal = await began;
+    const retained = [...entries.childNodes];
     browser.dispatchEvent(new Event("pagehide"));
     assert.equal(signal.aborted, true);
     finish();
     assert.equal(await inFlight, false);
-    assert.equal(entries.textContent, "");
+    assert.deepEqual(entries.childNodes, retained);
     sync.destroy();
 
     mode = "ready";
@@ -418,7 +425,9 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       new Response(JSON.stringify(value), {status, headers: frontier ? {"X-Workspace-Send-Frontier": frontier} : {}});
     const mountedPaging = (fetchRequest, turns = false) => {
       const tab = Object.assign(new EventTarget(), {hidden: false});
-      const window = Object.assign(new EventTarget(), {location: {hash: "", search: "", replace: path => navigations.push(path)}});
+      const window = Object.assign(new EventTarget(), {
+        MutationObserver, location: {hash: "", search: "", replace: path => navigations.push(path)},
+      });
       const elements = Object.fromEntries(["transcript-entries", "conversation-connection", "load-older", "repair-history", "history-controls"].map(id => [id, new Element()]));
       tab.createElement = () => new Element();
       tab.getElementById = id => elements[id];

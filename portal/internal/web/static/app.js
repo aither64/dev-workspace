@@ -3766,23 +3766,25 @@
       }
     };
     let filter = filters.length ? "messages" : "all", renderedPage = false;
-    const scopedSources = new browser.MutationObserver(() => {
-      if (!roomBound()) {
-        roomReads.pause();
-        if (historyVisible) roomReads.resume();
-        roomRead = null;
-        discardRoom();
+    if (room || communicationScope) {
+      const scopedSources = new browser.MutationObserver(() => {
+        if (!roomBound()) {
+          roomReads.pause();
+          if (historyVisible) roomReads.resume();
+          roomRead = null;
+          discardRoom();
+        }
+        if (!communicationBound()) { sessionRows = []; sessionRead = false; }
+        if (!retired) renderRows(new Set(), false);
+        renderHistoryControls();
+        sourceWarning();
+      });
+      if (room) {
+        scopedSources.observe(teamPanel, {attributes: true, attributeFilter: ["data-protected-team"]});
+        scopedSources.observe(room, {attributes: true, attributeFilter: ["data-team-irc"]});
       }
-      if (!communicationBound()) { sessionRows = []; sessionRead = false; }
-      if (!retired) renderRows(new Set(), false);
-      renderHistoryControls();
-      sourceWarning();
-    });
-    if (room && teamPanel) {
-      scopedSources.observe(teamPanel, {attributes: true, attributeFilter: ["data-protected-team"]});
-      scopedSources.observe(room, {attributes: true, attributeFilter: ["data-team-irc"]});
+      if (communicationScope) scopedSources.observe(communicationPanel, {attributes: true, attributeFilter: ["data-communication-scope"]});
     }
-    if (communicationScope) scopedSources.observe(communicationPanel, {attributes: true, attributeFilter: ["data-communication-scope"]});
     const visible = (entry, name = filter) => transcriptEntryVisible(entry, name);
     const updateOutput = () => { if (newOutput) newOutput.hidden = !(views.get(filter) || allView).unread; };
     const follow = () => {
