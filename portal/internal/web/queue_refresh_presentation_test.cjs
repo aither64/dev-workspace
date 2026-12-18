@@ -35,6 +35,7 @@ function mount(assets) {
     "message-receipts", "message-submission-status"].map(id => [id, new Element()]));
   for (const id of ["queue-panel", "queue-status", "queue-retry", "message-receipts", "message-submission-status"]) ids.get(id).hidden = true;
   ids.get("queue-status").append(new Element("span"));
+  ids.get("message-submission-status").classList = {toggle() {}};
   const page = {
     hidden: false, getElementById: id => ids.get(id), createElement: tag => new Element(tag),
     addEventListener(name, callback) {
@@ -81,6 +82,7 @@ function mount(assets) {
     return source.slice(first, last);
   };
   const api = vm.runInNewContext(
+    section("  const renderComposerStatus =", "  const shouldFollowTranscript =") +
     section("  let piDispatchRevision =", "  let bindMessageComposer =") +
     section("  const createReadScope =", "  const createTimingClock =") +
     "\nconst pageReads = createReadScope();\n" +
