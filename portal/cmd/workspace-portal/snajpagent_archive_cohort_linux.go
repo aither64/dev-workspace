@@ -164,9 +164,9 @@ func continueSnajpagentCohortShutdown(scope *snajpagentArchiveCommandScope, pair
 	return json.NewEncoder(os.Stdout).Encode(record)
 }
 
-// archiveCohortFitsTerminalPair reserves space in both existing 64 KiB
-// readers before consent is withdrawn. It models the largest final W and
-// generation, plus a bounded refusal for each possible prepare outcome.
+// archiveCohortFitsTerminalPair reserves space in both enclosing documents
+// before consent is withdrawn. It models the largest final W and generation,
+// plus a bounded refusal for each possible prepare outcome.
 func archiveCohortFitsTerminalPair(pair *snajpagentArchivePair) bool {
 	record := pair.journal.record
 	var cohort portalweb.SnajpagentArchiveCohort
@@ -202,14 +202,17 @@ func archiveCohortFitsTerminalPair(pair *snajpagentArchivePair) bool {
 	}
 	for _, current := range []snajpagentArchiveDocument{pair.journal, pair.sidecar} {
 		limit := 64 << 10
-		if current.value["schema"] == json.Number("5") && current.path == pair.sidecar.path {
+		schema := current.value["schema"]
+		if schema == json.Number("5") && current.path == pair.sidecar.path ||
+			record.Cohort != nil && (record.Schema == 4 || record.Schema == 5) &&
+				(schema == json.Number("6") || schema == json.Number("3")) {
 			limit = snajpagentArchivePairLimit
 		}
 		document := maps.Clone(current.value)
 		document["snajpagent"] = record
 		data, err := json.MarshalIndent(document, "", "  ")
-		// Reserve space for the existing operating phase and terminal metadata.
-		if err != nil || len(data) > limit-2048 {
+		// Count the newline and reserve space for phase and terminal metadata.
+		if err != nil || len(data)+1 > limit-2048 {
 			return false
 		}
 	}

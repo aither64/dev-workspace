@@ -192,7 +192,7 @@ func InspectRemovedPreparation(ctx context.Context, workspace, slug, stateRoot s
 		}
 		if terminal != nil {
 			if beforeJournal {
-				if _, _, err := decodeLifecycleObject(data, removalRecoveryMaxBytes); err != nil {
+				if _, _, err := decodeRemovalLifecycleObject(data); err != nil {
 					return false, err
 				}
 			}
@@ -229,7 +229,7 @@ func InspectRemovedPreparation(ctx context.Context, workspace, slug, stateRoot s
 		if owner.OperationID != "" || marker.Schema != 1 || len(marker.Pi) != 0 || (terminal == nil && marker.State != "prepared") {
 			return false, held
 		}
-		fields, targets, err := decodeLifecycleObject(data, removalRecoveryMaxBytes)
+		fields, targets, err := decodeRemovalLifecycleObject(data)
 		if err != nil {
 			return false, err
 		}
@@ -272,7 +272,7 @@ func InspectRemovedPreparation(ctx context.Context, workspace, slug, stateRoot s
 		if err != nil {
 			return false, err
 		}
-		fields, targets, err := decodeLifecycleObject(data, removalRecoveryMaxBytes)
+		fields, targets, err := decodeRemovalLifecycleObject(data)
 		if err != nil {
 			return false, err
 		}
@@ -344,7 +344,7 @@ func provedUnrelatedRemoval(directory, workspace string, marker removalRecoveryM
 	if !ValidSlug(marker.Slug) || marker.State != "removed" || marker.Phase != "removed" || !matchesRemovalDirectoryName(directory, marker.Slug) {
 		return false, nil
 	}
-	if _, _, err := decodeLifecycleObject(data, removalRecoveryMaxBytes); err != nil {
+	if _, _, err := decodeRemovalLifecycleObject(data); err != nil {
 		return false, err
 	}
 	completed, err := completedRemovalCandidate(directory, workspace, marker.Slug, "", time.Time{}, nil)
@@ -426,7 +426,7 @@ func RequireNoPendingRemoval(workspace, slug, configuredStateRoot string) error 
 			}
 			continue
 		}
-		_, targets, err := decodeLifecycleObject(data, removalRecoveryMaxBytes)
+		_, targets, err := decodeRemovalLifecycleObject(data)
 		if err != nil {
 			return err
 		}
@@ -555,6 +555,28 @@ func readRemovalRecoveryMarker(directory string) (removalRecoveryMarker, []byte,
 	return readRemovalMarkerFile(filepath.Join(directory, "recovery.json"))
 }
 
+// ValidateLargeManagedRemoval checks the managed envelope when a reader needs
+// the larger limit. The caller still verifies recovery location and custody.
+func ValidateLargeManagedRemoval(data []byte) error {
+	_, _, err := decodeRemovalLifecycleObject(data)
+	return err
+}
+
+func decodeRemovalLifecycleObject(data []byte) (map[string]json.RawMessage, *CodexTargets, error) {
+	if len(data) <= removalRecoveryMaxBytes {
+		return decodeLifecycleObject(data, removalRecoveryMaxBytes)
+	}
+	fields, err := readLargeManagedLifecycleObject(data, "delete")
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := managedDrainEvidence(fields["snajpagent"]); err != nil {
+		return nil, nil, err
+	}
+	targets, err := validateLifecycleFields(fields)
+	return fields, targets, err
+}
+
 func readRemovalMarkerFile(path string) (removalRecoveryMarker, []byte, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
@@ -568,15 +590,17 @@ func readRemovalMarkerFile(path string) (removalRecoveryMarker, []byte, error) {
 	}
 	stat, ok := opened.Sys().(*syscall.Stat_t)
 	if !opened.Mode().IsRegular() || !ok || stat.Uid != uint32(os.Geteuid()) ||
-		opened.Mode().Perm() != 0o600 || opened.Size() > removalRecoveryMaxBytes {
+		opened.Mode().Perm() != 0o600 || opened.Size() > MaxManagedCohortLifecycleBytes {
 		return removalRecoveryMarker{}, nil, errors.New("removal recovery marker is unsafe")
 	}
-	data, err := io.ReadAll(io.LimitReader(file, removalRecoveryMaxBytes+1))
+	data, err := io.ReadAll(io.LimitReader(file, MaxManagedCohortLifecycleBytes+1))
 	if err != nil {
 		return removalRecoveryMarker{}, nil, fmt.Errorf("read removal recovery marker: %w", err)
 	}
 	if len(data) > removalRecoveryMaxBytes {
-		return removalRecoveryMarker{}, nil, errors.New("removal recovery marker exceeds 64 KiB")
+		if err := ValidateLargeManagedRemoval(data); err != nil {
+			return removalRecoveryMarker{}, nil, err
+		}
 	}
 	var marker removalRecoveryMarker
 	if err := json.Unmarshal(data, &marker); err != nil {
@@ -595,7 +619,7 @@ func completedRemovalCandidate(
 	}
 	var captured *CodexTargets
 	if target != nil && target.trackingID == "" && marker.OperationID == operationID {
-		_, value, err := decodeLifecycleObject(data, removalRecoveryMaxBytes)
+		_, value, err := decodeRemovalLifecycleObject(data)
 		if err != nil {
 			return nil, err
 		}
@@ -689,7 +713,7 @@ func validRemovalSchema(schema int) bool {
 
 func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, tracking os.FileInfo, trackingID string) error {
 	held := errors.New("invalid managed snajpagent removal proof")
-	fields, targets, err := decodeLifecycleObject(data, removalRecoveryMaxBytes)
+	fields, targets, err := decodeRemovalLifecycleObject(data)
 	if err != nil || targets != nil {
 		return held
 	}

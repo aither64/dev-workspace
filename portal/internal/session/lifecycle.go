@@ -21,6 +21,10 @@ import (
 
 const maxLifecycleJournalBytes = 64 * 1024
 
+// MaxManagedCohortLifecycleBytes matches the native archive pair and cleanup
+// budget. The larger envelope can carry a completed Resume with all custody.
+const MaxManagedCohortLifecycleBytes = 1 << 20
+
 // CodexTargets is immutable selection owned by the first lifecycle receipt,
 // prelude or journal. Absence remains an accepted legacy choice forever.
 type CodexTargets struct {
@@ -163,6 +167,88 @@ func readLifecycleObject(data []byte, maximum int) (map[string]json.RawMessage, 
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
 		return nil, errors.New("lifecycle record must be one object")
+	}
+	return fields, nil
+}
+
+// readLargeManagedLifecycleObject projects the managed envelope only. The
+// owning command still validates native proofs before using the retained record.
+func readLargeManagedLifecycleObject(data []byte, operation string) (map[string]json.RawMessage, error) {
+	fields, err := readLifecycleObject(data, MaxManagedCohortLifecycleBytes)
+	if err != nil {
+		return nil, err
+	}
+	invalid := errors.New("oversize lifecycle record has no matching managed cohort")
+	if len(data)-len(fields["snajpagent"]) > maxLifecycleJournalBytes || fields["pi"] != nil || fields["codex_targets"] != nil {
+		return nil, invalid
+	}
+	var envelope struct {
+		Schema                          int
+		Workspace, Slug, Mode, Tracking string
+		OperationID                     string `json:"operation_id"`
+		ArchiveOperation                string `json:"snajpagent_archive_operation"`
+		Snajpagent                      struct {
+			Schema      int
+			OperationID string `json:"operation_id"`
+			Sample      struct {
+				Target struct {
+					Session struct{ Workspace, Slug string }
+				}
+			}
+			Cohort          *struct{ Members []json.RawMessage }
+			CompletedResume json.RawMessage `json:"completed_resume"`
+		}
+	}
+	if json.Unmarshal(data, &envelope) != nil || !validLifecycleJournalID(envelope.OperationID) ||
+		envelope.Workspace == "" || !ValidSlug(envelope.Slug) {
+		return nil, invalid
+	}
+	record := envelope.Snajpagent
+	expectedOperation := envelope.OperationID
+	switch operation {
+	case "archive":
+		if envelope.Schema != 6 || envelope.Mode != "archived" || string(fields["retained_thread_id"]) != "null" {
+			return nil, invalid
+		}
+	case "delete":
+		if envelope.Schema != 3 || (envelope.Tracking != "work" && envelope.Tracking != "archive") {
+			return nil, invalid
+		}
+		if envelope.Tracking == "archive" {
+			expectedOperation = envelope.ArchiveOperation
+			if !validLifecycleJournalID(expectedOperation) {
+				return nil, invalid
+			}
+		} else if envelope.ArchiveOperation != "" {
+			return nil, invalid
+		}
+	default:
+		return nil, invalid
+	}
+	if record.OperationID != expectedOperation || record.Cohort == nil || len(record.Cohort.Members) == 0 ||
+		record.Sample.Target.Session.Workspace != envelope.Workspace || record.Sample.Target.Session.Slug != envelope.Slug {
+		return nil, invalid
+	}
+	switch record.Schema {
+	case 4:
+		if record.CompletedResume != nil {
+			return nil, invalid
+		}
+	case 5:
+		var completed struct {
+			Phase   string
+			Members []json.RawMessage
+			Request struct {
+				Cohort *struct{ Members []json.RawMessage }
+			}
+		}
+		if json.Unmarshal(record.CompletedResume, &completed) != nil || completed.Phase != "ready" ||
+			completed.Request.Cohort == nil || len(completed.Members) != len(record.Cohort.Members) ||
+			len(completed.Request.Cohort.Members) != len(record.Cohort.Members) {
+			return nil, invalid
+		}
+	default:
+		return nil, invalid
 	}
 	return fields, nil
 }
@@ -353,8 +439,15 @@ func PendingLifecycle(workspace, slug string) (string, error) {
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || !ok ||
 			stat.Uid != uint32(os.Geteuid()) || info.Mode().Perm() != 0o600 ||
-			info.Size() > 64*1024 {
+			info.Size() > MaxManagedCohortLifecycleBytes {
 			return "", fmt.Errorf("lifecycle journal is unsafe: %s", path)
+		}
+		if info.Size() > maxLifecycleJournalBytes {
+			if _, found, err := readLifecycleProgressFile(path, slug, workspace, journal.Command, nil); err != nil {
+				return "", err
+			} else if !found {
+				continue
+			}
 		}
 		if operation != "" && operation != journal.Command {
 			return "", fmt.Errorf("conflicting lifecycle journals reserve session %s", slug)
@@ -453,18 +546,27 @@ func readLifecycleProgressFile(
 		return nil, false, fmt.Errorf("inspect open lifecycle journal progress: %w", err)
 	}
 	stat, ok := opened.Sys().(*syscall.Stat_t)
+	limit := maxLifecycleJournalBytes
+	if operation == "archive" || operation == "delete" {
+		limit = MaxManagedCohortLifecycleBytes
+	}
 	if !opened.Mode().IsRegular() || !ok || stat.Uid != uint32(os.Geteuid()) ||
-		opened.Mode().Perm() != 0o600 || opened.Size() > maxLifecycleJournalBytes {
+		opened.Mode().Perm() != 0o600 || opened.Size() > int64(limit) {
 		return nil, false, errors.New("open lifecycle journal progress is unsafe")
 	}
-	data, err := io.ReadAll(io.LimitReader(file, maxLifecycleJournalBytes+1))
+	data, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
 	if err != nil {
 		return nil, false, fmt.Errorf("read lifecycle journal progress: %w", err)
 	}
-	if len(data) > maxLifecycleJournalBytes {
-		return nil, false, errors.New("lifecycle journal progress exceeds 64 KiB")
+	if len(data) > limit {
+		return nil, false, errors.New("lifecycle journal progress exceeds its size limit")
 	}
-	fields, err := readLifecycleObject(data, maxLifecycleJournalBytes)
+	var fields map[string]json.RawMessage
+	if len(data) <= maxLifecycleJournalBytes {
+		fields, err = readLifecycleObject(data, maxLifecycleJournalBytes)
+	} else {
+		fields, err = readLargeManagedLifecycleObject(data, operation)
+	}
 	if err != nil {
 		return nil, false, err
 	}
