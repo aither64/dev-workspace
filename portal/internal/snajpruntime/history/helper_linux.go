@@ -72,6 +72,7 @@ type helperMember struct {
 	forward, protected    bool
 	display, room         bool
 	objective             bool
+	forkTransfer          bool
 }
 
 type helperKey struct {
