@@ -13,11 +13,132 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
 )
+
+func TestSnajpagentMemberDirectGatewayEnrollment(t *testing.T) {
+	f := retainedFullComposerFixture(t)
+	server := f.server
+	installed := server.config.SnajpagentNew
+	receipt, _, err := readSnajpagentLifecycleReceipt(f.audience.receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead := newSnajpagentLaunchSpec(receipt, snajpagentNewRuntime{installedWeb: true}).Worker
+	selected := receipt.Request.Team.Preset.Members[0]
+	member := teamruntime.SnajpagentRosterMember{
+		Selection:   selected,
+		AddID:       receipt.Request.Team.AddIDs[0],
+		PackageRoot: installed.PairedWriter.PackageRoot,
+	}
+	menu := installed.SelectionMenu
+	config := selectableProviderConfig(*menu)
+	config.Primary.Model = providerconfig.Model{ID: selected.Model, Effort: selected.Effort}
+	ini, err := prepareSnajpagentFullRoleConfig(config, selected.Address, receipt.Snajpagent, menu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	member.ConfigDigest = planDigest(string(ini))
+	if member.ConfigDigest == lead.ConfigDigest {
+		t.Fatal("fixture must bind the role independently of the lead")
+	}
+	auth := sessionview.ManagedAuthDirectory{Device: 1, Inode: 2}
+	state := sessionview.State{
+		Provider: string(providerconfig.Gateway), Model: selected.Model, Effort: selected.Effort, AuthDirectory: auth,
+	}
+	for _, tc := range []struct {
+		name       string
+		enrollment EnrollmentState
+		allowed    bool
+	}{
+		{name: "valid", enrollment: EnrollmentValid, allowed: true},
+		{name: "refresh due", enrollment: EnrollmentRefreshDue, allowed: true},
+		{name: "expired", enrollment: EnrollmentExpired, allowed: true},
+		{name: "absent", enrollment: EnrollmentAbsent},
+		{name: "unknown", enrollment: EnrollmentUnknown},
+		{name: "retained writer", enrollment: EnrollmentExpired},
+		{name: "crossed role digest", enrollment: EnrollmentExpired},
+		{name: "crossed role selection", enrollment: EnrollmentExpired},
+		{name: "changed observed effort", enrollment: EnrollmentExpired},
+		{name: "crossed directory", enrollment: EnrollmentExpired},
+		{name: "unusable gateway key", enrollment: EnrollmentExpired},
+		{name: "withdrawn menu", enrollment: EnrollmentExpired},
+		{name: "subscription primary", enrollment: EnrollmentExpired},
+		{name: "unsafe pin", enrollment: EnrollmentExpired},
+		{name: "offer deadline", enrollment: EnrollmentExpired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalServices := *installed
+			t.Cleanup(func() { *installed = originalServices })
+			lead, receipt, member, state := lead, receipt, member, state
+			asError := func(context.Context) error { return sessionlaunch.ErrHeld }
+			recheck := context.Context.Err
+			switch tc.name {
+			case "retained writer":
+				member.PackageRoot = installed.RetainedPairedWriter.PackageRoot
+			case "crossed role digest":
+				member.ConfigDigest = lead.ConfigDigest
+			case "crossed role selection":
+				member.Selection.Model = "other-fixture-model"
+				state.Model = member.Selection.Model
+			case "changed observed effort":
+				state.Effort = "other-fixture-effort"
+			case "crossed directory":
+				state.AuthDirectory.Inode++
+			case "unusable gateway key":
+				key, err := os.ReadFile(config.GatewayKeyFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Truncate(config.GatewayKeyFile, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := os.WriteFile(config.GatewayKeyFile, key, 0600); err != nil {
+						t.Error(err)
+					}
+				})
+			case "withdrawn menu":
+				installed.CheckProviderMenu = asError
+			case "subscription primary":
+				receipt.Request.Profile = providerconfig.Subscription
+				state.Provider = string(providerconfig.Subscription)
+			case "unsafe pin":
+				recheck = asError
+			}
+			opens, samples, closes := 0, 0, 0
+			installed.OpenSubscriptionEnrollment = func(ctx context.Context) (*SnajpagentEnrollmentPin, error) {
+				opens++
+				return &SnajpagentEnrollmentPin{Directory: auth, Recheck: recheck,
+					Sample: func(ctx context.Context) (EnrollmentState, error) {
+						samples++
+						if tc.name == "offer deadline" {
+							return EnrollmentUnknown, context.DeadlineExceeded
+						}
+						return tc.enrollment, ctx.Err()
+					},
+					Close: func() error { closes++; return nil },
+				}, ctx.Err()
+			}
+			pin, err := server.admitSnajpagentMemberDirectEnrollment(t.Context(), lead, receipt, member, state)
+			if (err == nil) != tc.allowed || (pin != nil) != tc.allowed {
+				t.Fatalf("member enrollment = %v, pin = %t", err, pin != nil)
+			}
+			if pin != nil {
+				if err := errors.Join(pin.check(t.Context()), pin.Close()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if opens != closes || samples > 1 || tc.allowed && samples != 1 {
+				t.Fatalf("opened %d, sampled %d, closed %d", opens, samples, closes)
+			}
+		})
+	}
+}
 
 func TestSnajpagentMemberDirectEvidence(t *testing.T) {
 	root := agentbackend.SessionRef{Workspace: t.TempDir(), Slug: "2026-12-18-member",

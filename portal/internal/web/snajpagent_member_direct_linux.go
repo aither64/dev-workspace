@@ -19,6 +19,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
@@ -109,7 +110,59 @@ func (s *Server) snajpagentMemberDirectOffer(ctx context.Context, op *Snajpagent
 		op.config.Check(ctx, op.transition, true) != nil || s.checkSnajpagentMemberDirectRun(ctx, op, proof) != nil {
 		return ""
 	}
+	retained, err := openAdmittedSnajpagentReceipt(ctx, op.config.Scope, op.admit)
+	if err != nil {
+		return ""
+	}
+	defer retained.directory.Close()
+	if !s.snajpagentNewTeamRouteAvailable(ctx, retained.receipt.Snajpagent) {
+		return ""
+	}
+	enrollment, err := s.admitSnajpagentMemberDirectEnrollment(ctx, op.Custody.Spec.Worker, retained.receipt, member, state)
+	if err != nil || enrollment != nil && enrollment.Close() != nil || ctx.Err() != nil {
+		return ""
+	}
 	return s.snajpagentMemberDirectSelection(op, proof, scope, state)
+}
+
+// Both callers have independently proved the selected Ready member and idle STATE.
+func (s *Server) admitSnajpagentMemberDirectEnrollment(ctx context.Context, lead supervisor.WorkerRequest, receipt snajpagentCreationReceipt,
+	member teamruntime.SnajpagentRosterMember, state sessionview.State,
+) (*SnajpagentEnrollmentPin, error) {
+	if !receipt.Snajpagent.authBound() {
+		return nil, ctx.Err()
+	}
+	installed := s.config.SnajpagentNew
+	// The expiry exception is qualified for the fresh paired writer.
+	allowExpiry := installed != nil && installed.PairedWriter != nil &&
+		member.PackageRoot == installed.PairedWriter.PackageRoot && snajpagentFixedGatewayFallback(lead, receipt)
+	if allowExpiry {
+		selected, addID, found := receipt.Request.Team.member(member.Selection.Address)
+		if !found || member.Selection != selected || member.AddID != addID ||
+			state.Provider != string(providerconfig.Gateway) || state.Model != selected.Model || state.Effort != selected.Effort ||
+			installed.checkFixedFallbackProvider(ctx, lead, receipt) != nil {
+			return nil, sessionlaunch.ErrHeld
+		}
+		menu := installed.providerMenu(receipt.Snajpagent)
+		config := selectableProviderConfig(*menu)
+		config.Primary.Model = providerconfig.Model{ID: selected.Model, Effort: selected.Effort}
+		ini, err := prepareSnajpagentFullRoleConfig(config, selected.Address, receipt.Snajpagent, menu)
+		if err != nil || planDigest(string(ini)) != member.ConfigDigest {
+			return nil, sessionlaunch.ErrHeld
+		}
+	}
+	enrollment, err := s.openInstalledSnajpagentNewEnrollment(ctx, receipt)
+	if err != nil || enrollment == nil {
+		return nil, errors.Join(err, sessionlaunch.ErrHeld)
+	}
+	if !enrollment.matches(state) {
+		return nil, errors.Join(sessionlaunch.ErrHeld, enrollment.Close())
+	}
+	timeState, err := enrollment.Sample(ctx)
+	if err != nil || !snajpagentEnrollmentAdmitsGateway(timeState, allowExpiry) || enrollment.check(ctx) != nil {
+		return nil, errors.Join(sessionlaunch.ErrHeld, enrollment.Close())
+	}
+	return enrollment, nil
 }
 
 type snajpagentMemberDirect struct {
@@ -276,15 +329,12 @@ func (op *snajpagentMemberDirect) deliver(ctx context.Context, request backend.S
 		return notSent, nil
 	}
 	var checkEnrollment func(context.Context) error
-	if retained.receipt.Snajpagent.authBound() {
-		enrollment, err := op.server.openInstalledSnajpagentNewEnrollment(ctx, retained.receipt)
-		if err != nil || enrollment == nil {
-			return notSent, errors.Join(err, sessionlaunch.ErrHeld)
-		}
+	enrollment, err := op.server.admitSnajpagentMemberDirectEnrollment(ctx, team.Custody.Spec.Worker, retained.receipt, op.member, pin.initial)
+	if err != nil {
+		return notSent, err
+	}
+	if enrollment != nil {
 		defer enrollment.Close()
-		if !enrollment.matches(pin.initial) || enrollment.sampleValid(ctx) != nil {
-			return notSent, sessionlaunch.ErrHeld
-		}
 		checkEnrollment = enrollment.check
 	}
 	var nativeID [16]byte
