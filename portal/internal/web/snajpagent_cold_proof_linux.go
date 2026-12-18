@@ -26,10 +26,11 @@ import (
 )
 
 type snajpagentColdWriter struct {
-	launch supervisor.WorkerLaunchProjection
-	seal   sessionlaunch.SealedResumeWriter
-	cut    string
-	pin    *ownerlaunch.StoppedJournalPin
+	launch     supervisor.WorkerLaunchProjection
+	seal       sessionlaunch.SealedResumeWriter
+	continuity sessionlaunch.WriterContinuity
+	cut        string
+	pin        *ownerlaunch.StoppedJournalPin
 }
 
 func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerLaunchProjection,
@@ -50,12 +51,13 @@ func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerL
 	w := launch.Request
 	authRequired := w.NativeDirect || w.NativeTeamFallback || w.AllowPrimarySelection
 	cut, err := encodeSnajpagentResumeCut(journal, sequence, operation, startup, revision)
-	if err != nil || authRequired != (revision != "") ||
-		proveSnajpagentStoppedProtectedPage(ctx, ref, journal, writers, sequence, operation, nil, check) != nil || pin.Recheck(ctx) != nil {
+	sealed, sealErr := writers.Seal(journal)
+	if err != nil || sealErr != nil || authRequired != (revision != "") ||
+		proveSnajpagentStoppedProtectedPage(ctx, ref, journal, sealed, sequence, operation, nil, check) != nil || pin.Recheck(ctx) != nil {
 		pin.Close()
 		return zero, "", sessionlaunch.ErrHeld
 	}
-	return snajpagentColdWriter{launch: launch, cut: cut, pin: pin,
+	return snajpagentColdWriter{launch: launch, cut: cut, pin: pin, continuity: sealed,
 		seal: sessionlaunch.SealedResumeWriter{Worker: launch.Predecessor, Journal: journal, ReadySHA256: readySHA}}, revision, nil
 }
 
@@ -138,10 +140,6 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 		ReceiptSHA256: a.proof.ExpectedReceiptSHA256, Source: sessionlaunch.ManagedColdResumeSource{Host: host,
 			Cut: sessionlaunch.ManagedResumeCutProof{BindingRevision: prior.Binding.Revision, BindingSHA256: inputdelivery.Digest(prior.Binding),
 				OriginSequence: seq, OriginOperation: op, Lead: p.lead.seal, Completed: completed}}}
-	sealed, err := writers.Seal(p.lead.seal.Journal)
-	if err != nil {
-		return nil, err
-	}
 	store, err := openSnajpagentArchiveDelivery(ctx, a.scope, installed.deliveryStoreVersion(), check)
 	if err != nil {
 		return nil, err
@@ -151,12 +149,12 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 	if a.roster != nil {
 		issuer.Binding = a.initialBinding
 	}
-	p.source.DeliveriesSHA256, err = s.proveSnajpagentColdDeliveries(ctx, a, store, issuer, ref, p.lead.seal.Journal, sealed, &p.files, check)
+	p.source.DeliveriesSHA256, err = s.proveSnajpagentColdDeliveries(ctx, a, store, issuer, ref, p.lead.seal.Journal, p.lead.continuity, &p.files, check)
 	if err != nil {
 		return nil, err
 	}
 	if a.roster != nil {
-		if err := s.proveSnajpagentColdMembers(ctx, a, store, prior, sealed, leadRevision, p, check); err != nil {
+		if err := s.proveSnajpagentColdMembers(ctx, a, store, prior, p.lead.continuity, leadRevision, p, check); err != nil {
 			return nil, err
 		}
 	}
@@ -215,16 +213,12 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 		if revision != leadRevision {
 			return sessionlaunch.ErrHeld
 		}
-		sealed, err := writers.Seal(writer.seal.Journal)
-		if err != nil {
-			return err
-		}
 		p.source.Source.Cut.Members = append(p.source.Source.Cut.Members, writer.seal)
 		id := coldRequestID(p.source.operationID(), member.Selection.Address)
 		p.cohort.Members = append(p.cohort.Members, sessionlaunch.ManagedResumeMemberSpec{
 			Request: coldWorkerRequest(launch.Request, writer, id), FirstInput: ready.FirstInput, Startup: ready.Startup})
 		roles[member.Selection.Address] = teamruntime.SnajpagentLifecycleMember{Member: member, Original: first, Ready: ready,
-			Continuity: sealed, Cut: writer.seal.Journal.Sequence}
+			Continuity: writer.continuity, Cut: writer.seal.Journal.Sequence}
 		grant.Owners = append(grant.Owners, supervisor.IRCRoomOwner{Ref: ready.WorkerRef, Owner: ready.Worker.Owner})
 	}
 	room, err := newSnajpagentIRCRoom(roster, prior.Supervisor, grant)
