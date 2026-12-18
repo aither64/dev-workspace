@@ -248,8 +248,40 @@ Ordinary resume may submit a new request naming the verified drained
 predecessor under the same retained instance. Preserve the workspace,
 session incarnation, binding revision and exact application closure. The
 helper rechecks the unit and cgroup before each new start. Broader package
-transitions and recovery of a previously unproved invocation after a boot
-change require a separate controller procedure.
+transitions require a separate controller procedure.
+
+### Same-package admission after a host reboot
+
+The managed recovery caller verifies its saved Ready custody and exact native
+journal cuts under the lifecycle locks before requesting a successor. It can
+use `inspect-cold` with the same arguments as `inspect-current` to verify that
+the current host request belongs to an earlier boot. The helper checks its
+original root-owned launch snapshot and requires the exact loaded unit to be
+terminal, with no pending job, invocation, main process or processes left in its
+cgroup or descendants.
+
+The `cold` reply identifies the original request and gives its `boot_id` and the
+freshly observed `current_boot_id`. It includes the earlier invocation and
+cgroup only when both were already recorded by the host. A delayed native
+start can leave the host ledger with only the launch binding, digest and boot.
+In that case the caller still needs independently authenticated saved Ready
+custody for the original invocation. The host observation leaves the original
+ledger unchanged. Journal continuity and prior input effects require separate
+managed evidence.
+
+Once the caller durably records the staged successor as issued, it can use
+`start-cold` with the ordinary start flags plus `--predecessor-request`,
+`--predecessor-digest`, `--boot-id`, `--invocation-id` and `--current-boot-id`.
+The helper rechecks the same predecessor and new boot under its exclusive
+instance lock. It requires the same workspace, session incarnation, binding
+revision and application closure. It records the new request before the single
+systemd start. After an uncertain reply, use `inspect` on that successor request.
+The host confines recovery to the admitted instance and preserves the earlier
+request record.
+
+This path needs a runtime-host package containing the two cold helper verbs
+and a compatible managed caller. Earlier helpers refuse these requests.
+Activation and installed reboot verification are separate from source checks.
 
 ## Compatible portal serving
 

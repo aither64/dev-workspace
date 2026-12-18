@@ -64,6 +64,16 @@ type HostObservation struct {
 	ErrorCode string
 }
 
+// ColdObservation proves the current host request is from an earlier boot and
+// its unit is now empty. Predecessor comes from the caller's saved Ready
+// custody. InvocationRecorded says whether the host ledger also proved that
+// invocation and cgroup. ColdObservation carries no drain or worker proof.
+type ColdObservation struct {
+	Predecessor        InvocationRef
+	CurrentBootID      string
+	InvocationRecorded bool
+}
+
 type helperRunner func(context.Context, string, []string) ([]byte, int, error)
 
 type Controller struct {
@@ -162,6 +172,70 @@ func (c *Controller) InspectCurrent(ctx context.Context, ref InvocationRef) (Hos
 	return result, nil
 }
 
+// InspectCold checks for a boot change and absence of the current request's
+// systemd invocation. The caller must independently verify its saved Ready.
+func (c *Controller) InspectCold(ctx context.Context, old InvocationRef) (ColdObservation, error) {
+	if !old.valid() {
+		return ColdObservation{}, fmt.Errorf("%w: invalid cold predecessor reference", ErrIdentity)
+	}
+	output, exitCode, err := c.exchange(ctx, hostArgs("inspect-cold", old.RequestRef, &old))
+	if err != nil {
+		return ColdObservation{}, err
+	}
+	var ref InvocationRef
+	var currentBoot, outcome string
+	var schema int
+	fields := map[string]any{
+		"schema": &schema, "instance_id": &ref.InstanceID, "request_id": &ref.RequestID,
+		"digest": &ref.Digest, "outcome": &outcome, "boot_id": &ref.BootID,
+		"invocation_id": &ref.InvocationID, "control_group": &ref.ControlGroup, "current_boot_id": &currentBoot,
+	}
+	if exitCode != 0 || len(output) > replyLimit || !utf8.Valid(output) ||
+		decodeExactFields(output, fields) != nil || schema != 1 || outcome != "cold" ||
+		ref.RequestRef != old.RequestRef || ref.BootID != old.BootID ||
+		!uuidPattern.MatchString(currentBoot) || currentBoot == old.BootID {
+		return ColdObservation{}, ErrUnavailable
+	}
+	_, invocationOmitted := fields["invocation_id"]
+	_, groupOmitted := fields["control_group"]
+	if invocationOmitted != groupOmitted || (!invocationOmitted && ref != old) {
+		return ColdObservation{}, ErrUnavailable
+	}
+	return ColdObservation{Predecessor: old, CurrentBootID: currentBoot, InvocationRecorded: !invocationOmitted}, nil
+}
+
+// StartCold requests the staged same-package successor. The caller must
+// durably record HostIssued before calling and reconcile uncertainty through
+// Inspect of the same request. The helper rechecks the cold boundary under its
+// exclusive lock before issue.
+func (c *Controller) StartCold(ctx context.Context, d supervisor.Descriptor, ref RequestRef, cold ColdObservation) (HostObservation, error) {
+	if err := ctx.Err(); err != nil {
+		return HostObservation{}, err
+	}
+	old := cold.Predecessor
+	if !old.valid() || old.InstanceID != ref.InstanceID || old.RequestID != d.ReplacesRequestID ||
+		!uuidPattern.MatchString(cold.CurrentBootID) || cold.CurrentBootID == old.BootID {
+		return HostObservation{}, fmt.Errorf("%w: invalid cold predecessor reference", ErrIdentity)
+	}
+	if err := c.ValidateRequest(d, ref); err != nil {
+		return HostObservation{}, err
+	}
+	args := append(hostArgs("start-cold", ref, &old),
+		"--predecessor-request", old.RequestID, "--predecessor-digest", old.Digest, "--current-boot-id", cold.CurrentBootID)
+	output, exitCode, err := c.exchange(ctx, args)
+	if err != nil {
+		return HostObservation{}, err
+	}
+	reply, err := decodeHostReply(output, exitCode, ref)
+	if err != nil {
+		return HostObservation{}, err
+	}
+	if (reply.BootID != "" && reply.BootID != cold.CurrentBootID) || reply.InvocationID == old.InvocationID {
+		return HostObservation{}, ErrUnavailable
+	}
+	return reply, nil
+}
+
 // Stop first compares the exact invocation against a fresh host observation,
 // then submits the helper's conditional stop. Even a stopped observation can
 // need the exact stop replay to persist the host drain receipt.
@@ -190,28 +264,40 @@ func (c *Controller) request(ctx context.Context, verb string, ref RequestRef, e
 	if !ref.valid() {
 		return HostObservation{}, fmt.Errorf("%w: invalid host request reference", ErrIdentity)
 	}
-	if err := ctx.Err(); err != nil {
+	output, exitCode, err := c.exchange(ctx, hostArgs(verb, ref, exact))
+	if err != nil {
 		return HostObservation{}, err
 	}
+	return decodeHostReply(output, exitCode, ref)
+}
+
+func hostArgs(verb string, ref RequestRef, exact *InvocationRef) []string {
 	args := []string{verb, "--instance", ref.InstanceID, "--request", ref.RequestID, "--digest", ref.Digest}
 	if exact != nil {
 		args = append(args, "--boot-id", exact.BootID, "--invocation-id", exact.InvocationID)
 	}
+	return args
+}
+
+func (c *Controller) exchange(ctx context.Context, args []string) ([]byte, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, HelperTimeout)
 	defer cancel()
-	if verb == "start" {
+	if args[0] == "start" || args[0] == "start-cold" {
 		if err := c.checkStartAdmission(ctx); err != nil {
-			return HostObservation{}, err
+			return nil, 0, err
 		}
 	}
 	output, exitCode, err := c.run(ctx, c.helper, args)
 	if ctx.Err() != nil {
-		return HostObservation{}, errors.Join(ErrUnavailable, ctx.Err())
+		return nil, 0, errors.Join(ErrUnavailable, ctx.Err())
 	}
 	if err != nil {
-		return HostObservation{}, ErrUnavailable
+		return nil, 0, ErrUnavailable
 	}
-	return decodeHostReply(output, exitCode, ref)
+	return output, exitCode, nil
 }
 
 func decodeHostReply(data []byte, exitCode int, expected RequestRef) (HostObservation, error) {

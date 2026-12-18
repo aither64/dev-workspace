@@ -389,6 +389,130 @@ func TestInspectCurrentRefusesUnprovedAndOlderHelperReplies(t *testing.T) {
 	}
 }
 
+func TestInspectColdSeparatesSavedReadyFromHostProof(t *testing.T) {
+	c, _, _ := testLayout(t)
+	old := invocation(RequestRef{instance, previous, strings.Repeat("a", 64)})
+	want := []string{"inspect-cold", "--instance", instance, "--request", previous,
+		"--digest", old.Digest, "--boot-id", boot, "--invocation-id", old.InvocationID}
+	for _, tc := range []struct {
+		name        string
+		fields      map[string]string
+		exit        int
+		unavailable bool
+		recorded    bool
+	}{
+		{name: "boot-only ledger"},
+		{name: "recorded", fields: map[string]string{"invocation_id": old.InvocationID, "control_group": group}, recorded: true},
+		{name: "partial", fields: map[string]string{"invocation_id": old.InvocationID}, unavailable: true},
+		{name: "empty pair", fields: map[string]string{"invocation_id": "", "control_group": ""}, unavailable: true},
+		{name: "wrong invocation", fields: map[string]string{"invocation_id": strings.Repeat("2", 32), "control_group": group}, unavailable: true},
+		{name: "same boot", fields: map[string]string{"current_boot_id": boot}, unavailable: true},
+		{name: "wrong digest", fields: map[string]string{"digest": strings.Repeat("f", 64)}, unavailable: true},
+		{name: "ordinary result", fields: map[string]string{"outcome": "stopped"}, unavailable: true},
+		{name: "unexpected field", fields: map[string]string{"extra": "value"}, unavailable: true},
+		{name: "helper rejection", fields: map[string]string{"outcome": "rejected"}, exit: 1, unavailable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := map[string]any{
+				"schema": 1, "instance_id": instance, "request_id": previous, "digest": old.Digest,
+				"boot_id": boot, "outcome": "cold", "current_boot_id": instance,
+			}
+			for key, value := range tc.fields {
+				reply[key] = value
+			}
+			raw, err := json.Marshal(reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			c.run = func(ctx context.Context, helper string, args []string) ([]byte, int, error) {
+				calls++
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) > HelperTimeout || helper != c.helper || !reflect.DeepEqual(args, want) {
+					t.Fatalf("unexpected cold inspection: %q %v", helper, args)
+				}
+				return raw, tc.exit, nil
+			}
+			got, err := c.InspectCold(t.Context(), old)
+			if calls != 1 {
+				t.Fatalf("cold inspection performed %d calls", calls)
+			}
+			if tc.unavailable {
+				if !errors.Is(err, ErrUnavailable) || got != (ColdObservation{}) {
+					t.Fatalf("unproved cold result: %+v %v", got, err)
+				}
+			} else if err != nil || got != (ColdObservation{old, instance, tc.recorded}) {
+				t.Fatalf("cold result: %+v %v", got, err)
+			}
+		})
+	}
+}
+
+func TestStartColdUsesOneFencedIssueAndPassiveReconciliation(t *testing.T) {
+	c, d, _ := testLayout(t)
+	d.ReplacesRequestID = previous
+	ref := testPrepare(t, c, d)
+	old := invocation(RequestRef{instance, previous, strings.Repeat("a", 64)})
+	cold := ColdObservation{Predecessor: old, CurrentBootID: instance}
+	expected := HostObservation{
+		InvocationRef: InvocationRef{ref, instance, strings.Repeat("2", 32), group},
+		Outcome:       Running, MainPID: 42,
+	}
+	want := []string{"start-cold", "--instance", instance, "--request", request, "--digest", ref.Digest,
+		"--boot-id", boot, "--invocation-id", old.InvocationID, "--predecessor-request", previous,
+		"--predecessor-digest", old.Digest, "--current-boot-id", instance}
+	calls, admissions := 0, 0
+	refusal := errors.New("caller admission refused")
+	admitted := false
+	c.run = func(_ context.Context, helper string, args []string) ([]byte, int, error) {
+		calls++
+		if helper != c.helper || admissions != 2 {
+			t.Fatalf("helper was not invoked after admission: %d %v", admissions, args)
+		}
+		if calls == 1 {
+			if !reflect.DeepEqual(args, want) {
+				t.Fatalf("unexpected issue: %v", args)
+			}
+			return nil, 0, errors.New("reply lost")
+		}
+		if calls != 2 || !reflect.DeepEqual(args, []string{"inspect", "--instance", instance, "--request", request, "--digest", ref.Digest}) {
+			t.Fatalf("unexpected continuation: %v", args)
+		}
+		return wire(t, expected), 0, nil
+	}
+	bound, err := c.WithStartAdmission(func(context.Context) error {
+		admissions++
+		if !admitted {
+			return refusal
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bound.StartCold(t.Context(), d, ref, ColdObservation{Predecessor: old, CurrentBootID: boot}); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("accepted same boot: %v", err)
+	}
+	bad := ref
+	bad.Digest = old.Digest
+	if _, err := bound.StartCold(t.Context(), d, bad, cold); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("accepted unstaged request: %v", err)
+	}
+	if calls != 0 || admissions != 0 {
+		t.Fatal("invalid start reached admission or helper")
+	}
+	if _, err := bound.StartCold(t.Context(), d, ref, cold); !errors.Is(err, refusal) || calls != 0 {
+		t.Fatalf("start ignored caller refusal: %v", err)
+	}
+	admitted = true
+	if _, err := bound.StartCold(t.Context(), d, ref, cold); !errors.Is(err, ErrUnavailable) || calls != 1 {
+		t.Fatalf("lost reply retried or accepted: %v", err)
+	}
+	if got, err := bound.Inspect(t.Context(), ref); err != nil || got != expected {
+		t.Fatalf("passive reconciliation: %+v %v", got, err)
+	}
+}
+
 func TestHostReplyRefusesMalformedOrUnboundResult(t *testing.T) {
 	ref := RequestRef{instance, request, strings.Repeat("a", 64)}
 	active := HostObservation{InvocationRef: invocation(ref), Outcome: Running, MainPID: 42}

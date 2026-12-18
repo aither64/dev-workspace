@@ -11,6 +11,7 @@ class SnajpagentRuntimeHostTest < Minitest::Test
   REQUEST = '11111111-2222-4333-8444-aaaaaaaaaaaa'
   NEXT_REQUEST = '11111111-2222-4333-8444-bbbbbbbbbbbb'
   BOOT = '11111111-2222-4333-8444-cccccccccccc'
+  COLD_BOOT = '11111111-2222-4333-8444-dddddddddddd'
   INVOCATION = '1' * 32
   UNIT = "workspace-snajpagent-session@#{INSTANCE}.service"
   GROUP = "/system.slice/#{UNIT}"
@@ -331,6 +332,123 @@ class SnajpagentRuntimeHostTest < Minitest::Test
     assert_equal [0, 0, [], []], [@manager.observations, @manager.cgroup_checks, @manager.starts, @manager.stops]
   end
 
+  def test_cold_successor_preserves_the_original_intent_without_a_drain
+    digest = publish
+    @manager.on_start = -> { @manager.running }
+    assert_equal 'running', operate('start', digest).fetch('outcome')
+    original = File.binread(host_file('requests.json'))
+    old = { boot: BOOT, invocation: INVOCATION }
+    @manager.terminal
+    @manager.empty = true
+    assert_equal 'unknown', operate('inspect-cold', digest, **old).fetch('outcome')
+    @manager.state['boot_id'] = COLD_BOOT
+    assert_equal 'unknown', operate('inspect-current', digest, **old).fetch('outcome')
+    next_digest = publish(NEXT_REQUEST, replaces_request_id: REQUEST)
+    assert_equal 'rejected', operate('start', next_digest, NEXT_REQUEST).fetch('outcome')
+    observation = operate('inspect-cold', digest, **old)
+    assert_equal ['cold', BOOT, INVOCATION, GROUP, COLD_BOOT],
+                 observation.values_at('outcome', 'boot_id', 'invocation_id', 'control_group', 'current_boot_id')
+    assert_equal original, File.binread(host_file('requests.json'))
+    assert_equal digest, Digest::SHA256.file(host_file('launch.json')).hexdigest
+
+    @manager.on_start = lambda do
+      ledger = JSON.parse(File.read(host_file('requests.json')))
+      assert_equal NEXT_REQUEST, ledger.fetch('current')
+      assert_equal JSON.parse(original).dig('requests', REQUEST), ledger.dig('requests', REQUEST)
+      assert_equal next_digest, Digest::SHA256.file(host_file('launch.json')).hexdigest
+      raise Host::Unavailable, 'manager_unavailable'
+    end
+    cold = old.merge(request: REQUEST, digest: digest, current_boot: COLD_BOOT)
+    assert_equal 'unknown', operate('start-cold', next_digest, NEXT_REQUEST, cold:).fetch('outcome')
+    @manager.running('2' * 32)
+    assert_equal 'running', operate('inspect', next_digest, NEXT_REQUEST).fetch('outcome')
+    assert_equal 'rejected', operate('inspect-cold', digest, **old).fetch('outcome')
+    assert_equal 'request_already_issued', operate('start-cold', next_digest, NEXT_REQUEST, cold:).fetch('error_code')
+    @manager.state['boot_id'] = INSTANCE
+    @manager.terminal
+    @manager.empty = true
+    assert_equal 'request_already_issued', operate('start-cold', next_digest, NEXT_REQUEST, cold:).fetch('error_code')
+    assert_equal [UNIT, UNIT], @manager.starts
+    assert_empty @manager.stops
+  end
+
+  def test_cold_checks_repeated_evidence_before_issue
+    digest = publish
+    @manager.on_start = -> { @manager.running }
+    operate('start', digest)
+    @manager.terminal
+    @manager.empty = true
+    @manager.state['boot_id'] = COLD_BOOT
+    old = { boot: BOOT, invocation: INVOCATION }
+    cold = old.merge(request: REQUEST, digest: digest, current_boot: COLD_BOOT)
+    assert_equal 'cold', operate('inspect-cold', digest, **old).fetch('outcome')
+    assert_equal 'request_digest_mismatch', operate('inspect-cold', 'f' * 64, **old).fetch('error_code')
+    original = File.binread(host_file('requests.json'))
+    next_digest = publish(NEXT_REQUEST, replaces_request_id: REQUEST)
+    { boot: INSTANCE, invocation: '2' * 32, digest: 'f' * 64, request: INSTANCE, current_boot: INSTANCE }.each do |key, value|
+      result = operate('start-cold', next_digest, NEXT_REQUEST, cold: cold.merge(key => value))
+      assert_includes %w[unknown rejected], result.fetch('outcome'), key.to_s
+    end
+    { 'job' => '42', 'main_pid' => 123, 'invocation_id' => '2' * 32, 'boot_id' => INSTANCE,
+      'active_state' => 'active', 'control_group' => '/system.slice/foreign.service' }.each do |key, value|
+      before = @manager.state.fetch(key)
+      @manager.state[key] = value
+      assert_equal 'unknown', operate('start-cold', next_digest, NEXT_REQUEST, cold:).fetch('outcome'), key.to_s
+      @manager.state[key] = before
+    end
+    @manager.empty = false
+    assert_equal 'unknown', operate('start-cold', next_digest, NEXT_REQUEST, cold:).fetch('outcome')
+    @manager.empty = true
+    changed = publish(NEXT_REQUEST, replaces_request_id: REQUEST, binding_revision: 2)
+    assert_equal 'cold_predecessor_mismatch', operate('start-cold', changed, NEXT_REQUEST, cold:).fetch('error_code')
+    other_app = File.join(@store_root, "#{'b' * 32}-fixture")
+    FileUtils.cp_r(@package, other_app)
+    package_link = File.join(@instance, 'requests', NEXT_REQUEST, 'package-root')
+    File.unlink(package_link)
+    File.symlink(other_app, package_link)
+    changed = publish(NEXT_REQUEST, replaces_request_id: REQUEST, app_store_path: other_app)
+    assert_equal 'cold_predecessor_mismatch', operate('start-cold', changed, NEXT_REQUEST, cold:).fetch('error_code')
+    assert_equal original, File.binread(host_file('requests.json'))
+    assert_equal digest, Digest::SHA256.file(host_file('launch.json')).hexdigest
+    assert_equal [UNIT], @manager.starts
+  end
+
+  def test_cold_starting_only_ledger_proves_only_the_prior_request
+    digest = publish
+    @manager.on_start = -> { @manager.state.merge!('active_state' => 'activating', 'job' => '42') }
+    assert_equal 'starting', operate('start', digest).fetch('outcome')
+    @manager.running
+    assert_equal 'running', operate('inspect', digest).fetch('outcome')
+    original = File.binread(host_file('requests.json'))
+    @manager.terminal
+    @manager.empty = true
+    @manager.state['boot_id'] = COLD_BOOT
+    old = { boot: BOOT, invocation: INVOCATION }
+    result = operate('inspect-cold', digest, **old)
+    assert_equal ['cold', BOOT, COLD_BOOT], result.values_at('outcome', 'boot_id', 'current_boot_id')
+    refute result.key?('invocation_id')
+    refute result.key?('control_group')
+    assert_equal original, File.binread(host_file('requests.json'))
+    ledger = JSON.parse(original)
+    entry = ledger.fetch('requests').fetch(REQUEST)
+    entry['invocation_id'] = INVOCATION
+    File.write(host_file('requests.json'), JSON.generate(ledger))
+    assert_equal 'stale_cold_reference', operate('inspect-cold', digest, **old).fetch('error_code')
+    File.write(host_file('requests.json'), original)
+    snapshot = File.binread(host_file('launch.json'))
+    File.write(host_file('launch.json'), snapshot + " ")
+    assert_equal 'cold_launch_mismatch', operate('inspect-cold', digest, **old).fetch('error_code')
+    File.write(host_file('launch.json'), snapshot)
+
+    next_digest = publish(NEXT_REQUEST, replaces_request_id: REQUEST)
+    cold = old.merge(request: REQUEST, digest: digest, current_boot: COLD_BOOT)
+    @manager.on_start = -> { @manager.running('2' * 32) }
+    assert_equal 'running', operate('start-cold', next_digest, NEXT_REQUEST, cold:).fetch('outcome')
+    assert_equal JSON.parse(original).dig('requests', REQUEST),
+                 JSON.parse(File.read(host_file('requests.json'))).dig('requests', REQUEST)
+    assert_equal [UNIT, UNIT], @manager.starts
+  end
+
   def test_refuses_unsafe_or_inexact_input_before_native_start
     good_digest = publish
     assert_equal 'launch_identity_mismatch', operate('start', 'f' * 64).fetch('error_code')
@@ -376,13 +494,18 @@ class SnajpagentRuntimeHostTest < Minitest::Test
     flags = ['--instance', INSTANCE, '--request', REQUEST, '--digest', '1' * 64]
     assert_equal 'inspect', Host.arguments(['inspect', *flags]).first
     exact = [*flags, '--boot-id', BOOT, '--invocation-id', INVOCATION]
-    %w[stop inspect-current].each do |verb|
+    %w[stop inspect-current inspect-cold].each do |verb|
       assert_equal [verb, INSTANCE, REQUEST, '1' * 64, { boot: BOOT, invocation: INVOCATION }],
                    Host.arguments([verb, *exact])
       assert_raises(Host::Invalid) { Host.arguments([verb, *exact[0...-1], '0' * 32]) }
       assert_raises(Host::Invalid) { Host.arguments([verb, *exact, '--control-group', GROUP]) }
     end
-    [%w[restart], %w[stop], %w[inspect-current], %w[start --help]].each do |prefix|
+    cold = [*exact, '--predecessor-request', NEXT_REQUEST, '--predecessor-digest', '2' * 64, '--current-boot-id', COLD_BOOT]
+    assert_equal ['start-cold', INSTANCE, REQUEST, '1' * 64,
+                  { cold: { request: NEXT_REQUEST, digest: '2' * 64, boot: BOOT, invocation: INVOCATION, current_boot: COLD_BOOT } }],
+                 Host.arguments(['start-cold', *cold])
+    assert_raises(Host::Invalid) { Host.arguments(['start-cold', *cold[0...-1], BOOT]) }
+    [%w[restart], %w[stop], %w[inspect-current], %w[inspect-cold], %w[start-cold], %w[start --help]].each do |prefix|
       assert_raises(Host::Invalid) { Host.arguments(prefix + flags) }
     end
     assert_raises(Host::Invalid) do
