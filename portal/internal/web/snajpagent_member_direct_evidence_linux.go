@@ -58,6 +58,17 @@ func snajpagentMemberDirectInterval(row inputdelivery.ManagedAttempt, writers se
 // receipts. The native helper still owns the public text and masking.
 func readSnajpagentMemberDirectInputs(ctx context.Context, store *inputdelivery.ManagedStore, ref agentbackend.ConversationRef,
 	writers sessionlaunch.WriterContinuity, through uint64, proof SnajpagentReceiptAdmission) (*history.MemberDirectInputs, error) {
+	return readSnajpagentMemberDirectEvidence(ctx, store, ref, writers, through, proof, nil)
+}
+
+type snajpagentMemberDirectCommit struct {
+	attempt inputdelivery.ManagedAttempt
+	receipt sessionview.DirectReceipt
+}
+
+func readSnajpagentMemberDirectEvidence(ctx context.Context, store *inputdelivery.ManagedStore, ref agentbackend.ConversationRef,
+	writers sessionlaunch.WriterContinuity, through uint64, proof SnajpagentReceiptAdmission, latest *snajpagentMemberDirectCommit,
+) (*history.MemberDirectInputs, error) {
 	inputs := history.MemberDirectInputs{}
 	err := store.ReadDirect(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
 		if row.Key.Member != ref.Member {
@@ -84,6 +95,11 @@ func readSnajpagentMemberDirectInputs(ctx context.Context, store *inputdelivery.
 			return false
 		}
 		inputs[receipt.Sequence] = history.MemberDirectInput{Request: receipt.Request.RequestID, Instance: issuer.Owner.InstanceID}
+		if latest != nil && issuer.Owner == writers.Owner && receipt.Sequence > latest.receipt.Sequence {
+			// A member Direct can commit only from idle, so an open Direct
+			// turn must follow the latest committed Direct from this writer.
+			*latest = snajpagentMemberDirectCommit{attempt: row, receipt: receipt}
+		}
 		return true
 	})
 	return &inputs, err

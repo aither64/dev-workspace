@@ -152,6 +152,7 @@ func TestPinHistoryJournal(t *testing.T) {
 		{"idle", 2}, {"timeline", 4}, {"missing turn", 1},
 		{"changed digest", 2}, {"changed turn", 2}, {"unchanged end", 2},
 		{"beyond EOF", 2}, {"rollback", 3}, {"lost writer", 1}, {"journal replaced", 1},
+		{"direct tail", 2}, {"direct tail moved", 2}, {"direct tail closed", 2},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			ctx := t.Context()
@@ -194,6 +195,16 @@ func TestPinHistoryJournal(t *testing.T) {
 				t.Fatalf("History snapshot differs from its first observation: %v", err)
 			}
 			switch tc.mode {
+			case "direct tail", "direct tail moved", "direct tail closed":
+				tail, present, err := active.ReadDirectTail(ctx)
+				if err != nil || present != (tc.mode == "direct tail") {
+					t.Fatalf("unexpected active tail at the frozen cut: %v, %v", present, err)
+				}
+				if present && (tail.User == nil || tail.User.ID != "event/3/input_received" ||
+					tail.User.Text != "Masked fixture" || tail.Preview != nil || tail.TurnID != initial.ActiveTurnID) {
+					t.Fatalf("unexpected passive tail: %+v", tail)
+				}
+				return
 			case "timeline":
 				for i, working := range []bool{true, false, true} {
 					state, err := active.RecheckState(ctx)
@@ -848,6 +859,9 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 	if stop && mode != "old owner" {
 		features += `,"pause_active_goals"`
 	}
+	if strings.HasPrefix(mode, "direct tail") {
+		features += `,"direct_tail"`
+	}
 	capabilities := fmt.Sprintf(`{"type":"capabilities","version":1,"session":%q,"instance":%q,"features":[%s]}`,
 		observeSession, observeInstance, features)
 	if _, err := conn.Write(fixtureStateFrame(capabilities)); err != nil {
@@ -899,6 +913,10 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 			}
 		case mode == "changes after pin" && observation > 1:
 			sequence, end = 5, 192
+		case observation > 0 && mode == "direct tail moved":
+			sequence, end = 5, 192
+		case observation > 0 && mode == "direct tail closed":
+			active = false
 		case mode == "changed turn" && observation > 0:
 			turn = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 		case mode == "unchanged end" && observation > 0:
@@ -921,6 +939,24 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 		sequence, end, digest, active, fields)
 	if _, err := conn.Write(fixtureStateFrame(state)); err != nil && !errors.Is(err, unix.EPIPE) {
 		t.Fatal(err)
+	}
+	if mode == "direct tail" && observation == 1 {
+		cut := fmt.Sprintf(`{"seq":4,"end":128,"sha256":%q}`, observeDigest)
+		want := fixtureStateFrame(fmt.Sprintf(`{"instance":%q,"session":%q,"type":"direct_tail","watermark":%s}`,
+			observeInstance, observeSession, cut))
+		request := make([]byte, len(want))
+		if _, err := io.ReadFull(conn, request); err != nil || string(request) != string(want) {
+			t.Fatalf("unexpected passive tail request: %s, %v", request, err)
+		}
+		response := fmt.Sprintf(`{"type":"direct_tail","status":"ok","session":%q,"instance":%q,"watermark":%s,"tail":{
+			"origin":"submit","phase":"active","policy":1,"request":"11111111111111111111111111111111",
+			"preceding":{"seq":2,"end":64,"sha256":%q},"input_seq":3,"turn_id":"dddddddddddddddddddddddddddddddd",
+			"response_id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","end_seq":null,
+			"user":{"role":"user","id":"event/3/input_received","text":"Masked fixture"},"preview":null}}`,
+			observeSession, observeInstance, cut, strings.Repeat("f", 64))
+		if _, err := conn.Write(fixtureStateFrame(response)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var extra [1]byte
 	n, err := conn.Read(extra[:])

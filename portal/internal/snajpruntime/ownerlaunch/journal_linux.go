@@ -393,7 +393,13 @@ func (pin *ExactHistoryJournalPin) RecheckRoom(ctx context.Context, room session
 	if selected.journalSource == nil {
 		return errJournalCustody
 	}
-	state, err := selected.journalSource.observeWithRoom(ctx, observation, &room)
+	state, err := selected.journalSource.observeWith(ctx, observation, func(ctx context.Context, client *sessionview.Client, _ sessionview.State) error {
+		routes, err := client.IRCRoutes(ctx, room.Endpoint)
+		if err != nil || !slices.Contains(routes, room) {
+			return journalRefusal(ctx)
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
@@ -660,6 +666,39 @@ func (pin *ActiveJournalPin) RecheckState(ctx context.Context) (sessionview.Stat
 	return state, nil
 }
 
+// ReadDirectTail observes only the original active cut through the pinned
+// owner's passive view. A moved or closed turn has no tail at this cut.
+func (pin *ActiveJournalPin) ReadDirectTail(ctx context.Context) (sessionview.DirectTail, bool, error) {
+	var tail sessionview.DirectTail
+	if pin == nil {
+		return tail, false, errJournalCustody
+	}
+	pin.pin.mu.Lock()
+	defer pin.pin.mu.Unlock()
+	source := pin.pin.journalSource
+	if source == nil {
+		return tail, false, errJournalCustody
+	}
+	var present bool
+	_, err := source.observeWith(ctx, journalHistory, func(ctx context.Context, client *sessionview.Client, state sessionview.State) error {
+		if !source.sameBound(state) || !state.Active || state.ActiveTurnID != pin.last.ActiveTurnID ||
+			!client.Supports(sessionview.DirectTailCapability) {
+			return nil
+		}
+		cut := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
+		var err error
+		tail, present, err = client.ReadDirectTail(ctx, client.Identity(), cut)
+		if err == nil && (!source.currentNames() || !source.currentWriter(ctx)) {
+			return journalRefusal(ctx)
+		}
+		return err
+	})
+	if err != nil {
+		return sessionview.DirectTail{}, false, err
+	}
+	return tail, present, nil
+}
+
 // Close releases both descriptors. It is safe to call again.
 func (pin *ActiveJournalPin) Close() {
 	pin.pin.Close()
@@ -676,10 +715,12 @@ func (source *journalSource) sameBound(state sessionview.State) bool {
 }
 
 func (source *journalSource) observe(ctx context.Context, observation journalObservation) (sessionview.State, error) {
-	return source.observeWithRoom(ctx, observation, nil)
+	return source.observeWith(ctx, observation, nil)
 }
 
-func (source *journalSource) observeWithRoom(ctx context.Context, observation journalObservation, room *sessionview.IRCObservation) (sessionview.State, error) {
+func (source *journalSource) observeWith(ctx context.Context, observation journalObservation,
+	read func(context.Context, *sessionview.Client, sessionview.State) error,
+) (sessionview.State, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -708,10 +749,9 @@ func (source *journalSource) observeWithRoom(ctx context.Context, observation jo
 		!source.currentWriter(ctx) || !source.currentNames() {
 		return sessionview.State{}, journalRefusal(ctx)
 	}
-	if room != nil {
-		routes, err := client.IRCRoutes(ctx, room.Endpoint)
-		if err != nil || !slices.Contains(routes, *room) {
-			return sessionview.State{}, journalRefusal(ctx)
+	if read != nil {
+		if err := read(ctx, client, state); err != nil {
+			return sessionview.State{}, err
 		}
 	}
 	stat, err := source.journal.Stat()

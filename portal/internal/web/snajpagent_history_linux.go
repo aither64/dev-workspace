@@ -676,6 +676,7 @@ type snajpagentProtectedSourceRequest struct {
 	fork                       *history.ForkPageOrigin
 	continuity                 *history.ProtectedContinuity
 	memberDirect               func(context.Context, uint64) (*history.MemberDirectInputs, error)
+	memberCaption              *snajpagentMemberCaption
 }
 
 type snajpagentPinnedHistory struct {
@@ -685,6 +686,7 @@ type snajpagentPinnedHistory struct {
 	state         sessionview.State
 	recheck       func(context.Context) error
 	observe       func(context.Context) (sessionview.State, error)
+	readTail      func(context.Context) (sessionview.DirectTail, bool, error)
 	close         func()
 	active        bool
 	idlePin       *ownerlaunch.JournalPin
@@ -728,6 +730,7 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 		pinned.observe = pin.RecheckState
 	} else {
 		pinned.observe = active.RecheckState
+		pinned.readTail = active.ReadDirectTail
 	}
 	admission := history.ProtectedAdmission{
 		Conversation: request.ref, Pin: pin, PolicyRevision: request.policyRevision,

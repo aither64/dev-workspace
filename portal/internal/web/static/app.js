@@ -3829,7 +3829,8 @@
     let activeOffers = {}, queueView = null, activitySnapshot = null;
     const changedHistory = new Error("Conversation history changed");
     const publicRows = new WeakMap();
-    let workingToolRows = [];
+    let workingToolRows = [], workingCaption = null;
+    const workingRows = () => workingCaption ? [workingCaption, ...workingToolRows] : workingToolRows;
     let newestGeneration = 0, publicHistory = false;
     let inPage = true, historyVisible = false;
     const boundScope = () => body.dataset.session === slug && body.dataset.sessionBackend === backend &&
@@ -3884,6 +3885,7 @@
       retryKind = "";
       history.clear();
       workingToolRows = [];
+      workingCaption = null;
       discardRoom();
       sessionRows = [];
       sessionRead = false;
@@ -4183,7 +4185,7 @@
       const current = new Map([...entries.children].filter(node => node.dataset.transcriptEntryKey)
         .map(node => [node.dataset.transcriptEntryKey, node]));
       const historyRows = filter === "team" || filter === "sessions" ? [] :
-        [...history.rows, ...workingToolRows].filter(({entry}) => visible(entry));
+        [...history.rows, ...workingRows()].filter(({entry}) => visible(entry));
       const visibleSessions = showSessions() ? sessionRows : [];
       const visibleRows = [...historyRows, ...(showRoom() ? roomRows : []), ...visibleSessions];
       const separators = new Map([...entries.children].filter(node => node.dataset.transcriptDateKey)
@@ -4236,6 +4238,11 @@
       if (nodes.length !== entries.children.length || nodes.some((node, i) => entries.children[i] !== node)) {
         entries.replaceChildren(...nodes);
       }
+    };
+    const clearWorkingCaption = () => {
+      if (!workingCaption) return;
+      workingCaption = null;
+      renderRows(new Set(), false);
     };
     if (transcript) {
       transcript.tabIndex = 0;
@@ -4310,10 +4317,17 @@
       const projected = projection === "public-v1";
       const switching = projected !== publicHistory;
       if (switching && (kind !== "newest" || !projected && projection !== "strict-v1")) throw changedHistory;
-      // Open tool rows have no sealed turn group and cannot anchor paging.
+      // Open rows have no sealed turn group and cannot anchor paging.
       const tools = projected ? [] : result.entries.filter(openToolEntry);
+      const captions = member ? result.entries.filter(provisionalInput) : [];
+      const caption = captions[0];
       if (tools.length && (kind !== "newest" || result.status !== "active" && !member)) throw changedHistory;
-      if (tools.length) result = {...result, entries: result.entries.filter(entry => !openToolEntry(entry))};
+      if (captions.length > 1 || caption && (kind !== "newest" || !turns ||
+          result.entries.some(entry => entry !== caption && entry.itemId === caption.itemId))) throw changedHistory;
+      if (tools.length || caption) {
+        const open = new Set([...captions, ...tools]);
+        result = {...result, entries: result.entries.filter(entry => !open.has(entry))};
+      }
       const view = views.get(filter) || allView;
       let anchor = transcript && (kind !== "newest" || !view.follows) ?
         firstVisibleTranscriptRow(transcript, [...entries.children].filter(row => row.dataset.transcriptEntryKey)) : null;
@@ -4366,9 +4380,12 @@
         const previous = new Set(workingToolRows.map(row => row.key));
         workingToolRows = tools.map(entry => ({entry, key: assets.transcriptEntryKey(entry)}));
         for (const {key} of workingToolRows) if (!previous.has(key)) changed.add(key);
+        if (caption && (caption.itemId !== workingCaption?.key || caption.text !== workingCaption.entry.text ||
+            caption.html !== workingCaption.entry.html)) changed.add(caption.itemId);
+        workingCaption = caption ? {entry: caption, key: caption.itemId} : null;
       }
       if (kind === "newest" && renderedPage && !reset) {
-        const changedRows = [...history.rows, ...workingToolRows].filter(({key}) => changed.has(key));
+        const changedRows = [...history.rows, ...workingRows()].filter(({key}) => changed.has(key));
         for (const [name, view] of views.size ? views : [["all", allView]]) {
           if (!view.follows && changedRows.some(({entry}) => visible(entry, name))) view.unread = true;
         }
@@ -4441,6 +4458,7 @@
           sync.scheduleRefresh(0);
         } else if ((member || publicHistory) && error[protectedHistoryRetry] ||
             !member && (error instanceof TypeError || read.error(error)?.name === "TimeoutError")) {
+          if (member) clearWorkingCaption();
           planView?.clear();
           retryKind = kind;
         } else {
@@ -4545,6 +4563,7 @@
           } else if (changed || denied || publicHistory && error.status === 503 && !error[protectedHistoryRetry]) {
             clear(error.status !== 401 && error.status !== 403);
           } else {
+            if (member) clearWorkingCaption();
             displayedFrontier = "";
             planView?.clear();
             composer?.update();

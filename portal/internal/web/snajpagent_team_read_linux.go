@@ -28,6 +28,7 @@ import (
 )
 
 const snajpagentTeamReadTimeout = 8 * time.Second
+const snajpagentTeamPublishReserve = 150 * time.Millisecond
 
 func (s *Server) publishSnajpagentTeamJSON(ctx context.Context, w http.ResponseWriter, value any, rechecks ...func(context.Context) error) bool {
 	return s.publishSnajpagentTeamJSONStatus(ctx, w, http.StatusOK, value, rechecks...)
@@ -121,7 +122,8 @@ func (timing *snajpagentMemberHistoryTiming) load(revision uint64, scope string)
 }
 
 func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.ResponseWriter, grant *snajpagentHistoryGrant,
-	address string, page backend.TranscriptPage, recheck func(context.Context) error, afterFlush func(),
+	address string, page backend.TranscriptPage, recheck func(context.Context) error,
+	addCaption func(context.Context, *backend.TranscriptPage), afterFlush func(),
 ) {
 	runtime := s.snajpagentHistory
 	runtime.publication.RLock()
@@ -133,6 +135,9 @@ func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.Respons
 	if recheck(ctx) != nil {
 		w.WriteHeader(http.StatusNotFound)
 		return
+	}
+	if addCaption != nil {
+		addCaption(ctx, &page)
 	}
 	s.presentSnajpagentHistory(&page)
 	w.Header().Set(snajpagentHistoryMarkdownHeader, "1")
@@ -201,6 +206,7 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 	var continuity *history.ProtectedContinuity
 	var startup sessionview.StartupAnchor
 	var memberDirect func(context.Context, uint64) (*history.MemberDirectInputs, error)
+	var caption *snajpagentMemberCaption
 	var writers sessionlaunch.WriterContinuity
 	resumed := proof.Worker.PreviousOwner != (ownerlaunch.Owner{})
 	if proof.Startup != nil || resumed {
@@ -218,8 +224,13 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 			return true
 		}
 		receipt := SnajpagentReceiptAdmission{ExpectedReceiptID: op.Roster.RootCreationID, ExpectedReceiptSHA256: grant.audience.receiptSHA256}
+		var latest *snajpagentMemberDirectCommit
+		if cursor == "" && runtime.services.protected.turns && s.canReadSnajpagentMemberCaption(op) {
+			caption = &snajpagentMemberCaption{store: store}
+			latest = &caption.commit
+		}
 		memberDirect = func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {
-			return readSnajpagentMemberDirectInputs(ctx, store, ref, writers, through, receipt)
+			return readSnajpagentMemberDirectEvidence(ctx, store, ref, writers, through, receipt, latest)
 		}
 	}
 	if resumed {
@@ -242,7 +253,8 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 		dotdir: identity.Directory, executable: filepath.Join(op.config.PackageRoot, "bin", "snajpagent"),
 		owner: proof.Worker.Owner, cgroup: op.Custody.Supervisor.ControlGroup, ref: ref,
 		policyRevision: policy, initialID: proof.FirstInput.RequestID, initialSequence: proof.FirstInput.Sequence,
-		paging: true, turns: runtime.services.protected.turns, startup: startup, continuity: continuity, memberDirect: memberDirect,
+		paging: true, turns: runtime.services.protected.turns, startup: startup, continuity: continuity,
+		memberDirect: memberDirect, memberCaption: caption,
 	}, cursor)
 	return true
 }
@@ -302,17 +314,53 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 		return
 	}
 	page.ThreadID = identity.ScopeKey
+	var caption backend.TranscriptEntry
+	if cursor == "" && request.memberCaption != nil && request.reader != "" {
+		sample, cancel := snajpagentOptionalMemberRead(ctx)
+		caption = s.readSnajpagentMemberCaption(sample, op, grant, request, pinned, timing)
+		cancel()
+	}
+	var observed sessionview.State
+	captionAdded := false
 	recheck := func(ctx context.Context) error {
 		if err := checkScope(ctx); err != nil {
 			return err
 		}
-		return pinned.recheck(ctx)
+		if caption.ItemID == "" {
+			return pinned.recheck(ctx)
+		}
+		state, err := pinned.observe(ctx)
+		if err != nil {
+			return err
+		}
+		observed = state
+		if captionAdded {
+			return request.memberCaption.recheck(ctx, op, grant, state, pinned.state, timing)
+		}
+		return nil
 	}
-	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, func() {
+	var addCaption func(context.Context, *backend.TranscriptPage)
+	if caption.ItemID != "" {
+		addCaption = func(ctx context.Context, page *backend.TranscriptPage) {
+			sample, cancel := snajpagentOptionalMemberRead(ctx)
+			defer cancel()
+			if request.memberCaption.recheck(sample, op, grant, observed, pinned.state, timing) == nil {
+				captionAdded = appendSnajpagentMemberCaption(page, request.ref.Member, caption, timing.turn.TurnID)
+			}
+		}
+	}
+	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, addCaption, func() {
 		if timing != nil {
 			grant.memberTiming.remember(op.Roster.Revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: proof})
 		}
 	})
+}
+
+func snajpagentOptionalMemberRead(ctx context.Context) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok {
+		return context.WithDeadline(ctx, deadline.Add(-snajpagentTeamPublishReserve))
+	}
+	return context.WithCancel(ctx)
 }
 
 func (s *Server) retrySnajpagentMemberPage(parent context.Context, w http.ResponseWriter, grant *snajpagentHistoryGrant,
@@ -484,8 +532,7 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		if attached == "0" {
 			// A send offer is optional and its status proof must leave time
 			// for publishing the independently admitted Activity sample.
-			deadline, _ := sample.Deadline()
-			offerCtx, cancel := context.WithDeadline(sample, deadline.Add(-150*time.Millisecond))
+			offerCtx, cancel := snajpagentOptionalMemberRead(sample)
 			offer := s.snajpagentMemberDirectOffer(offerCtx, op, proof, client, state, scopes[0])
 			cancel()
 			if offer != "" {
@@ -696,7 +743,7 @@ func (s *Server) serveSnajpagentArchivedMember(ctx context.Context, w http.Respo
 		page.ThreadID = memberScope
 		s.publishSnajpagentMemberPage(ctx, w, grant, address, page, func(ctx context.Context) error {
 			return errors.Join(reader.Recheck(ctx), s.checkSnajpagentTeamOperator(ctx, r))
-		}, nil)
+		}, nil, nil)
 		return
 	}
 	http.NotFound(w, r)

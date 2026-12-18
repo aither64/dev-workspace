@@ -1186,6 +1186,72 @@ async function checkProtectedMember(page, baseURL, slug) {
   assert.deepEqual(errors, []);
 }
 
+async function checkProtectedMemberCaption(page, baseURL, slug) {
+  const member = "implementer0";
+  const scopes = {implementer0: "a".repeat(64), implementer1: "b".repeat(64)};
+  const turn = "d".repeat(32), prior = "e".repeat(32);
+  const settled = {kind: "agentMessage", itemId: `${prior}/0`, turnId: prior, turnStatus: "completed", text: "Closed peer reply"};
+  const older = {...settled, itemId: `${prior}/1`, text: "Earlier peer reply"};
+  const caption = {kind: "userMessage", itemId: "event/9/input_received", text: "Masked peer input"};
+  const tool = {kind: "tool", itemId: "event/10/tool_started", turnId: turn, text: "Tool started", summary: "Tool", activity: {}};
+  let stage = "active";
+  await page.clock.install();
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/team-stats?**", route => {
+    const address = new URL(route.request().url()).searchParams.get("member");
+    const snapshot = {threadId: scopes[address], currentState: "working", currentTurnId: turn, observedAtMs: Date.now()};
+    return route.fulfill({json: {members: [{address, snapshot}]}});
+  });
+  await page.route("**/team-thread?**", route => {
+    const query = new URL(route.request().url()).searchParams;
+    const address = query.get("member"), threadId = scopes[address];
+    assert.ok(threadId);
+    assert.equal(route.request().headers()["x-workspace-conversation-scope"], threadId);
+    const earlier = query.has("cursor");
+    if (address === member && !earlier && stage === "retry") {
+      return route.fulfill({status: 503, headers: {"X-Workspace-History-Retry": "1"}, json: {}});
+    }
+    const hasOlder = address === member && !earlier;
+    const entries = address !== member ? [{...settled, text: "Other peer reply"}] : earlier ? [older] :
+      stage === "sealed" ? [settled, {...caption, turnId: turn, turnStatus: "completed"}, {...tool, turnStatus: "completed"}] :
+        [settled, caption, tool];
+    return route.fulfill({json: {member: address, transcript: {threadId, entries, status: "unknown", hasOlder,
+      olderCursor: hasOlder ? "fixture-older" : null}}});
+  });
+  const refresh = async (next, status) => {
+    stage = next;
+    const reply = page.waitForResponse(response => response.url().includes(`/team-thread?member=${member}`) &&
+      !new URL(response.url()).searchParams.has("cursor") && response.status() === status);
+    await page.clock.fastForward(300);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    assert.equal(await (await reply).finished(), null);
+  };
+  await page.goto(`${baseURL}/${slug}/?member=${member}#codex`);
+  const picker = page.locator("#codex-member");
+  const rows = page.locator("#transcript .message"), input = page.locator('[data-transcript-entry-key="event/9/input_received"]');
+  await expect(picker).toHaveValue(member);
+  await page.getByRole("tab", {name: "All", exact: true}).click();
+  await expect(rows).toHaveText(["Closed peer reply", "Masked peer input", "Tool started"]);
+  await page.getByRole("tab", {name: "Messages", exact: true}).click();
+  await expect(rows).toHaveText(["Closed peer reply", "Masked peer input"]);
+  await page.getByRole("button", {name: "Load older", exact: true}).click();
+  await expect(rows).toHaveText(["Earlier peer reply", "Closed peer reply", "Masked peer input"]);
+  await picker.selectOption("implementer1");
+  await expect(rows).toHaveText(["Other peer reply"]);
+  await expect(input).toHaveCount(0);
+  await picker.selectOption(member);
+  await expect(input).toHaveCount(1);
+  await refresh("retry", 503);
+  await expect(input).toHaveCount(0);
+  await expect(rows).toContainText(["Closed peer reply"]);
+  await refresh("active", 200);
+  await expect(input).toHaveCount(1);
+  await refresh("sealed", 200);
+  await page.getByRole("tab", {name: "All", exact: true}).click();
+  await expect(rows).toHaveText(["Closed peer reply", "Masked peer input", "Tool started"]);
+  await expect(input).toHaveCount(1);
+}
+
 async function checkProtectedMemberDirect(page, baseURL, slug) {
   const scopes = {implementer0: "a".repeat(64), implementer1: "b".repeat(64)};
   const offers = {implementer0: "1".repeat(64), implementer1: "2".repeat(64)};
@@ -1701,6 +1767,12 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkProtectedMemberDirect(page, baseURL, protectedSlug);
       console.log("Mounted member Send and receipt lookup stayed on the selected conversation");
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "member-caption") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedMemberCaption(page, baseURL, protectedSlug);
+      console.log("Mounted member caption used one stable row across open, retry and seal");
       return;
     }
     if (protectedSlug && process.argv[4] === "public-v1") {

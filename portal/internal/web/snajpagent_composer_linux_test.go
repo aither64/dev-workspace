@@ -200,7 +200,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
 		t.Skip("set PORTAL_BROWSER_TEST=1 to run mounted protected composer")
 	}
-	for _, scenario := range []string{"composer", "public-v1", "member", "member-direct", "tabs"} {
+	for _, scenario := range []string{"composer", "public-v1", "member", "member-direct", "member-caption", "tabs"} {
 		t.Run(scenario, func(t *testing.T) { testProtectedComposerBrowser(t, scenario) })
 	}
 }
@@ -231,7 +231,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			})
 			return
 		}
-		if (scenario == "member" || scenario == "member-direct" || scenario == "tabs") && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
+		if (scenario == "member" || scenario == "member-direct" || scenario == "member-caption" || scenario == "tabs") && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
 			team := &teamManagementView{Rows: []teamMemberView{
 				{Address: "lead", State: "ready", StateLabel: "ready"},
 				{Address: "implementer0", State: "ready", StateLabel: "ready", ProtectedHistory: true, Scope: strings.Repeat("a", 64)},

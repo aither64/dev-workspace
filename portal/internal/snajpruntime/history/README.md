@@ -100,6 +100,14 @@ strict tool rows stay outside the sealed transcript's paging and proof state.
 Counts cover the sampled turn independently of the visible row limit. The
 reader excludes tool details, hosted search and private IRC from this display.
 
+For a selected Full member on the qualified fresh writer, strict Newest can
+also show the masked input for a committed plain Send while its turn is
+open. The portal binds one passive native observation and the original
+delivery receipt to the same member, journal cut and active turn. This
+optional user row stays outside the paging cursor. The sealed turn supplies
+the same row ID, and the browser clears the open caption when the proof or
+selection changes.
+
 ## Private live preview fixture
 
 `ForwardFixture` opens a separate forward lane for an authorized live fixture.
