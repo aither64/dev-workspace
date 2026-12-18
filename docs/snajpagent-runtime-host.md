@@ -365,6 +365,9 @@ original runtime's operator peers. By default, the selected pair still owns the
 CLI, fresh writer, intake and readiness, and file rights. Each retained worker
 keeps its existing package authority.
 
+For a running Snajpagent team, use the command in Handoff. It selects the
+workspace and the CLI that can attach to that team.
+
 For a reviewed compatible rollout, keep the original runtime, selected pair
 and successor rooted. Put an `ExecStart` override on only the existing portal
 instance. Clear the inherited command and use the successor's
