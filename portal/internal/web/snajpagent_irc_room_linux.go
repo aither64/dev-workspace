@@ -230,6 +230,9 @@ func snajpagentRoomAuthority(config SnajpagentTeamConfig, helper string) supervi
 				}
 				return admitSnajpagentLifecycleIRCRoomRevive(ctx, scoped, host, request, issue)
 			}
+			if handled, err := trySnajpagentColdRoom(ctx, scoped, host, request, issue); handled {
+				return err
+			}
 			write := request.Operation == supervisor.IRCRoomAttach || request.Operation == supervisor.IRCRoomRun
 			op, err := OpenSnajpagentTeamScope(ctx, scoped, write, false, "", nil)
 			if err != nil {
