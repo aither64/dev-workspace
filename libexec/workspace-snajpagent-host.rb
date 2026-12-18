@@ -380,6 +380,7 @@ module WorkspaceSnajpagentHost
 
     def observe_cold(store, instance, unit, request, entry, boot, invocation, current_boot: nil)
       raise Invalid, 'cold_predecessor_drained' if entry['drained']
+      raise Invalid, 'cold_predecessor_stop_requested' if entry.key?('stop_requested')
 
       group = "/system.slice/#{unit}"
       # Start can persist intent before systemd has an invocation to record.
@@ -459,9 +460,12 @@ module WorkspaceSnajpagentHost
         return observed_result(entry, 'unknown')
       end
 
+      issue_stop = !entry['drained'] && native['job'].empty?
+      # Preserve the exact Stop intent if the host goes down before drain.
+      entry['stop_requested'] = true if issue_stop
       store.publish(ledger)
       return observed_result(entry, 'stopped') if entry['drained']
-      return observed_result(entry, 'unknown') unless native['job'].empty?
+      return observed_result(entry, 'unknown') unless issue_stop
 
       begin
         @manager.stop(unit)

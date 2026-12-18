@@ -470,6 +470,37 @@ class SnajpagentRuntimeHostTest < Minitest::Test
     assert_equal [UNIT], @manager.starts
   end
 
+  def test_cold_refuses_an_interrupted_stop_before_drain
+    digest = publish
+    old = { boot: BOOT, invocation: INVOCATION }
+    @manager.on_start = -> { @manager.running }
+    assert_equal 'running', operate('start', digest).fetch('outcome')
+    original = JSON.parse(File.binread(host_file('requests.json')))
+    at_issue = nil
+    @manager.on_stop = lambda do
+      at_issue = File.binread(host_file('requests.json'))
+      raise Interrupt
+    end
+    assert_raises(Interrupt) { operate('stop', digest, **old) }
+    assert_equal [UNIT], @manager.stops
+
+    @manager.on_start = nil
+    @manager.terminal
+    @manager.empty = true
+    @manager.state['boot_id'] = COLD_BOOT
+    successor = publish(NEXT_REQUEST, replaces_request_id: REQUEST)
+    cold = old.merge(request: REQUEST, digest: digest, current_boot: COLD_BOOT)
+    replies = [operate('inspect-cold', digest, **old),
+               operate('start-cold', successor, NEXT_REQUEST, cold:)]
+    assert_equal [%w[rejected cold_predecessor_stop_requested]] * 2,
+                 replies.map { |reply| reply.values_at('outcome', 'error_code') }
+    original.fetch('requests').fetch(REQUEST)['stop_requested'] = true
+    assert_equal original, JSON.parse(at_issue)
+    assert_equal at_issue, File.binread(host_file('requests.json'))
+    assert_equal digest, Digest::SHA256.file(host_file('launch.json')).hexdigest
+    assert_equal [UNIT], @manager.starts
+  end
+
   def test_refuses_unsafe_or_inexact_input_before_native_start
     good_digest = publish
     assert_equal 'launch_identity_mismatch', operate('start', 'f' * 64).fetch('error_code')

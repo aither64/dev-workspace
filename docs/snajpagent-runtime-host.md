@@ -229,11 +229,12 @@ remain `unknown` even if the unit currently looks idle. Preserve the
 request and its scratch while effects are uncertain.
 
 For whole-unit teardown, fence new work before calling `stop`. The helper
-checks the boot, exact invocation and cgroup before requesting native stop.
-A completed drain requires a loaded terminal unit without a job or main
-process, and an empty or absent exact cgroup. Retry the original exact
-stop to record drain after an asynchronous stop. A stored terminal reply
-can be replayed after a later request without stopping the later unit.
+checks the boot, exact invocation and cgroup, then records the Stop intent
+before requesting native stop. A completed drain requires a loaded terminal
+unit without a job or main process, and an empty or absent exact cgroup.
+Retry the original exact stop on the same boot to record drain after an
+asynchronous stop. A stored terminal reply can be replayed after a later
+request without stopping the later unit.
 
 Use `inspect-current` with the same arguments as `stop` to check whether the
 original request is still current. The helper rejects a superseded request
@@ -258,8 +259,9 @@ use `inspect-cold` with the same arguments as `inspect-current` to verify that
 the current host request belongs to an earlier boot. The helper checks its
 original root-owned launch snapshot and requires the exact loaded unit to be
 terminal, with no pending job, invocation, main process or processes left in its
-cgroup or descendants. A request with a recorded drain stays on the ordinary
-resume path.
+cgroup or descendants. Both cold operations refuse a recorded Stop intent.
+If the host rebooted before recording drain, preserve the request for
+reconciliation. A recorded drain supports the ordinary resume path.
 
 The `cold` reply identifies the original request and gives its `boot_id` and the
 freshly observed `current_boot_id`. It includes the earlier invocation and
@@ -280,9 +282,8 @@ systemd start. After an uncertain reply, use `inspect` on that successor request
 The host confines recovery to the admitted instance and preserves the earlier
 request record.
 
-This path needs a runtime-host package containing the two cold helper verbs
-and a compatible managed caller. Earlier helpers refuse these requests.
-Activation and installed reboot verification are separate from source checks.
+Use a runtime-host package that records Stop intent and supports both cold
+verbs, with a compatible managed caller.
 
 ## Compatible portal serving
 
