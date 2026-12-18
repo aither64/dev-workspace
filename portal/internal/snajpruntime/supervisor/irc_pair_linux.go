@@ -111,22 +111,27 @@ func registerIRCWriterVersion(ctx context.Context, conn *net.UnixConn, owner own
 // each synchronous write with withdrawal. It releases record locks before
 // returning to a peer wait. Attachment proves no message or JOIN.
 type ircPair struct {
-	writers         [2]*ircWriter
-	offers          [2]ircFrame
-	streams         [2][2]int // fixed [agent, operator][host, client] topology
-	releaseIssued   [2]bool
-	releaseProved   [2]bool
-	releaseInvalid  bool
-	offered         bool
-	grant, endpoint string
-	streamMu        sync.Mutex
-	cut             bool
-	stopWatch       context.CancelFunc
+	writers           [2]*ircWriter
+	offers            [2]ircFrame
+	streams           [2][2]int // fixed [agent, operator][host, client] topology
+	releaseIssued     [2]bool
+	releaseProved     [2]bool
+	releaseInvalid    bool
+	offered           bool
+	offerAccepted     [2]bool
+	activationPending bool
+	rejoinHeld        bool
+	grant, endpoint   string
+	streamMu          sync.Mutex
+	cut               bool
+	stopWatch         context.CancelFunc
 }
 
 type admitIRCEffect func(context.Context, func() error) error
 
-func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint string, admit admitIRCEffect, retain func(*ircPair)) (_ *ircPair, err error) {
+func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint string, admit admitIRCEffect, retain func(*ircPair),
+	checkRejoiningClient func(context.Context) error,
+) (_ *ircPair, err error) {
 	id := strings.TrimPrefix(endpoint, "team/")
 	if host == nil || client == nil || host.channel == nil || client.channel == nil ||
 		host.channel == client.channel || host.owner.PID == client.owner.PID ||
@@ -150,7 +155,12 @@ func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint stri
 	hostWasPaired := host.paired
 	defer func() {
 		if err != nil {
-			if host.version != 2 || pair.offered {
+			// A refused next action leaves each acknowledged transfer
+			// eligible for exact RELEASE. An unknown packet still fences.
+			if checkRejoiningClient != nil && pair.offered && !pair.activationPending {
+				pair.rejoinHeld = true
+				pair.shutdownStreams()
+			} else if host.version != 2 || pair.offered {
 				pair.abort()
 			} else {
 				pair.shutdownStreams()
@@ -167,6 +177,17 @@ func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint stri
 	}
 	retain(pair)
 	host.paired, client.paired = true, true
+	admissions := [2]admitIRCEffect{admit, admit}
+	if checkRejoiningClient != nil {
+		admissions[1] = func(ctx context.Context, issue func() error) error {
+			return admit(ctx, func() error {
+				if err := checkRejoiningClient(ctx); err != nil {
+					return err
+				}
+				return issue()
+			})
+		}
+	}
 	for side, writer := range pair.writers {
 		writer.transfer++
 		offer := writer.frame(byte(side), ircOffer, writer.transfer, endpoint)
@@ -183,7 +204,7 @@ func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint stri
 			binary.LittleEndian.PutUint64(expected[at:at+8], stat.Dev)
 			binary.LittleEndian.PutUint64(expected[at+8:at+16], stat.Ino)
 		}
-		if err := pair.exchangeActivationStep(ctx, writer, admit, offer, expected, fds[:]...); err != nil {
+		if err := pair.exchangeActivationStep(ctx, writer, admissions[side], offer, expected, fds[:]...); err != nil {
 			return nil, err
 		}
 	}
@@ -192,7 +213,7 @@ func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint stri
 		activate[1] = ircActivate
 		expected := activate
 		expected[1] = ircActivated
-		if err := pair.exchangeActivationStep(ctx, writer, admit, activate, expected); err != nil {
+		if err := pair.exchangeActivationStep(ctx, writer, admissions[side], activate, expected); err != nil {
 			return nil, err
 		}
 	}
@@ -211,6 +232,7 @@ func (p *ircPair) exchangeActivationStep(ctx context.Context, writer *ircWriter,
 		defer cancel()
 	}
 	if err := issueIRCEffect(ctx, admit, func() error {
+		p.activationPending = true
 		if request[1] == ircOffer {
 			p.offered = true
 		}
@@ -218,7 +240,14 @@ func (p *ircPair) exchangeActivationStep(ctx context.Context, writer *ircWriter,
 	}); err != nil {
 		return err
 	}
-	return readIRCFrame(ctx, writer, expected)
+	if err := readIRCFrame(ctx, writer, expected); err != nil {
+		return err
+	}
+	p.activationPending = false
+	if request[1] == ircOffer {
+		p.offerAccepted[request[2]] = true
+	}
+	return nil
 }
 
 func issueIRCEffect(ctx context.Context, admit admitIRCEffect, issue func() error) error {
@@ -252,14 +281,17 @@ func (p *ircPair) release(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
 	defer cancel()
 	var issueErr error
-	for _, writer := range p.writers {
+	for side, writer := range p.writers {
+		if p.rejoinHeld && !p.offerAccepted[side] {
+			continue
+		}
 		if writer.version == 2 && (writer.pendingRun != nil || writer.pendingRelease != nil && writer.pendingRelease != p ||
 			writer.pendingContactRelease != nil) {
 			return ErrIdentity
 		}
 	}
 	for side, writer := range p.writers {
-		if p.releaseIssued[side] {
+		if p.releaseIssued[side] || p.rejoinHeld && !p.offerAccepted[side] {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -276,7 +308,7 @@ func (p *ircPair) release(ctx context.Context) error {
 		issueErr = errors.Join(issueErr, writeWriterPacket(ctx, writer.channel, frame[:]))
 	}
 	for side, writer := range p.writers {
-		if p.releaseProved[side] {
+		if p.releaseProved[side] || p.rejoinHeld && !p.offerAccepted[side] {
 			continue
 		}
 		frame := p.offers[side]
