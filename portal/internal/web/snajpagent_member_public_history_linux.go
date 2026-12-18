@@ -5,6 +5,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/aither64/codex-web/conversation/backend"
@@ -12,6 +13,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
@@ -132,46 +134,60 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing,
 			activity: s.snajpagentHistory.services.protected.historyActivity(request.reader)}
 	}
+	cursorKey := snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, display)
 	reader, err := history.NewReader(history.View{Identity: identity, Conversation: request.ref, Status: "unknown", Watermark: pinned.bound},
-		source, snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, display))
+		source, cursorKey)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
+	observe := func(ctx context.Context) (sessionview.State, error) {
+		if err := checkScope(ctx); err != nil {
+			return sessionview.State{}, err
+		}
+		currentReceipt, err := readAdmittedSnajpagentReceipt(ctx, op.config.Scope, op.admit, retained.admission, retained.directory)
+		if err != nil || currentReceipt.facts != retained.facts {
+			return sessionview.State{}, history.ErrSourceLost
+		}
+		current, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, request.ref.Session, member)
+		if err != nil || current.Startup == nil || *current.Startup != request.startup ||
+			current.Caller != ready.Caller || current.WorkerRef != ready.WorkerRef || current.Worker != ready.Worker {
+			return sessionview.State{}, history.ErrSourceLost
+		}
+		state, err := pinned.observe(ctx)
+		if err != nil || state.Startup != request.startup || state.AuthDirectory != pinned.authDirectory {
+			return sessionview.State{}, history.ErrSourceLost
+		}
+		currentStartup, err := readStartup(request.startup)
+		if err != nil || currentStartup != startup || !files.unchanged() {
+			return sessionview.State{}, history.ErrSourceLost
+		}
+		return state, requireSnajpagentMemberPublicInputs(ctx, store, request)
+	}
+	proof := snajpagentMemberHistoryProof{
+		identity: identity, reader: request.reader, cursorKey: cursorKey, snapshot: pinned.snapshot,
+		display: display, files: files,
+	}
+	revision := op.Roster.Revision
 	page, err := reader.ReadPage(ctx, identity, cursor)
 	if err != nil {
+		if selected != nil && errors.Is(err, context.DeadlineExceeded) &&
+			s.retrySnajpagentMemberPage(r.Context(), w, grant, revision, proof, pinned.bound, observe) {
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}
 	page.ThreadID = identity.ScopeKey
 	recheck := func(ctx context.Context) error {
-		if err := checkScope(ctx); err != nil {
-			return err
-		}
-		currentReceipt, err := readAdmittedSnajpagentReceipt(ctx, op.config.Scope, op.admit, retained.admission, retained.directory)
-		if err != nil || currentReceipt.facts != retained.facts {
-			return history.ErrSourceLost
-		}
-		current, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, request.ref.Session, member)
-		if err != nil || current.Startup == nil || *current.Startup != request.startup ||
-			current.Caller != ready.Caller || current.WorkerRef != ready.WorkerRef || current.Worker != ready.Worker {
-			return history.ErrSourceLost
-		}
-		state, err := pinned.observe(ctx)
-		if err != nil || state.Startup != request.startup || state.AuthDirectory != pinned.authDirectory {
-			return history.ErrSourceLost
-		}
-		currentStartup, err := readStartup(request.startup)
-		if err != nil || currentStartup != startup || !files.unchanged() {
-			return history.ErrSourceLost
-		}
-		return requireSnajpagentMemberPublicInputs(ctx, store, request)
+		_, err := observe(ctx)
+		return err
 	}
 	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, func() {
 		if timing != nil {
-			grant.memberTiming.remember(op.Roster.Revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing})
+			grant.memberTiming.remember(revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: proof})
 		}
-	}, &snajpagentMemberProjection{revision: op.Roster.Revision, reader: display})
+	}, &snajpagentMemberProjection{revision: revision, reader: display})
 }
 
 func requireSnajpagentMemberPublicInputs(ctx context.Context, store *inputdelivery.ManagedStore, request snajpagentProtectedSourceRequest) error {

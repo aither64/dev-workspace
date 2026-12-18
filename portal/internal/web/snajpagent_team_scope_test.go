@@ -27,6 +27,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/microcosm-cc/bluemonday"
 	"github.com/yuin/goldmark"
+	"golang.org/x/sys/unix"
 )
 
 func TestSnajpagentFullClassicAssignmentStopsBeforeDelivery(t *testing.T) {
@@ -655,5 +656,115 @@ func TestSnajpagentMemberPublicProjectionPublication(t *testing.T) {
 	wrong.executable += "-replacement"
 	if grant.memberTiming.selectDisplay(4, page.ThreadID, wrong) || grant.memberTiming.selectDisplay(3, page.ThreadID, chosen.reader) {
 		t.Fatal("member display selection accepted a changed reader or stale roster")
+	}
+}
+
+func TestSnajpagentMemberPublicTimeoutRequiresPublishedProof(t *testing.T) {
+	for _, loss := range []string{"none", "gateway key", "login", "access", "witness", "grant", "cut"} {
+		t.Run(loss, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			config, gateway, login := filepath.Join(dir, "config.ini"), filepath.Join(dir, "key"), filepath.Join(dir, "codex.chatgpt.json")
+			for _, name := range []string{config, gateway, login} {
+				if err := os.WriteFile(name, []byte("fixture"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var auth unix.Stat_t
+			if err := unix.Stat(dir, &auth); err != nil {
+				t.Fatal(err)
+			}
+			files, err := sampleSnajpagentPublicHistoryFiles(config, gateway, dir, sessionview.ManagedAuthDirectory{
+				Device: uint64(auth.Dev), Inode: auth.Ino,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			scope := SnajpagentReceiptScope{Slug: "2026-12-18-team"}
+			grant := &snajpagentHistoryGrant{audience: snajpagentHistoryAudience{receipt: scope}}
+			s := &Server{snajpagentHistory: &snajpagentHistoryRuntime{grants: map[SnajpagentReceiptScope]*snajpagentHistoryGrant{scope: grant}}}
+			const revision = 4
+			identity := backend.Identity{ScopeKey: "member-scope"}
+			bound := history.Watermark{Sequence: 4, End: 640, SHA256: planDigest("verified cut")}
+			display := snajpagentPublicHistoryReader{executable: "/paired-reader",
+				witness: snajpagentPublicHistoryWitness{Schema: 1, AuthRevisionSHA256: planDigest("original revision")}}
+			strict := snajpagentMemberHistoryProof{identity: identity, reader: display.executable,
+				snapshot: ownerlaunch.JournalSnapshot{
+					Directory: ownerlaunch.JournalFileID{Device: 1, Inode: 2}, Journal: ownerlaunch.JournalFileID{Device: 1, Inode: 3},
+					Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256,
+				},
+			}
+			proof := strict
+			proof.display, proof.files = display, files
+			witness := display.witness
+			allowed := true
+			observed := sessionview.State{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256}
+			observe := func(ctx context.Context) (sessionview.State, error) {
+				if !allowed || witness != display.witness || !files.unchanged() {
+					return sessionview.State{}, history.ErrSourceLost
+				}
+				return observed, ctx.Err()
+			}
+			retry := func(proof snajpagentMemberHistoryProof) (*protectedHistoryResponse, bool) {
+				w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+				return w, s.retrySnajpagentMemberPage(ctx, w, grant, revision, proof, bound, observe)
+			}
+			timing := &snajpagentHistoryTiming{bound: bound}
+			grant.memberTiming.remember(revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: strict})
+			if _, ok := retry(proof); ok {
+				t.Fatal("strict publication qualified a public retry")
+			}
+			if !grant.memberTiming.selectDisplay(revision, identity.ScopeKey, display) {
+				t.Fatal("fixture could not reserve the public selection")
+			}
+			if _, ok := retry(proof); ok {
+				t.Fatal("selected display qualified before public publication")
+			}
+
+			page := backend.TranscriptPage{Transcript: backend.Transcript{ThreadID: identity.ScopeKey, Status: "unknown"}}
+			published := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+			s.publishSnajpagentMemberPage(ctx, published, grant, "implementer0", page,
+				func(ctx context.Context) error { _, err := observe(ctx); return err },
+				func() {
+					grant.memberTiming.remember(revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: proof})
+				}, &snajpagentMemberProjection{revision: revision, reader: display})
+			if published.Code != http.StatusOK || published.flushes != 1 {
+				t.Fatal("fixture could not publish the exact public cut")
+			}
+			if _, ok := retry(strict); ok {
+				t.Fatal("public selection accepted the strict proof")
+			}
+			switch loss {
+			case "gateway key", "login":
+				name := gateway
+				if loss == "login" {
+					name = login
+				}
+				if err := os.WriteFile(name, []byte("changed fixture"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "access":
+				allowed = false
+			case "witness":
+				witness.AuthRevisionSHA256 = planDigest("different revision")
+			case "grant":
+				delete(s.snajpagentHistory.grants, scope)
+			case "cut":
+				observed.Sequence++
+				observed.End++
+			}
+			reply, ok := retry(proof)
+			if loss != "none" {
+				if ok || reply.Header().Get("X-Workspace-History-Retry") != "" {
+					t.Fatalf("public retry allowed after %s changed", loss)
+				}
+				return
+			}
+			if !ok || reply.Code != http.StatusServiceUnavailable || reply.flushes != 1 ||
+				reply.Header().Get("X-Workspace-History-Retry") != "1" || reply.Header().Get(snajpagentPublicHistoryHeader) != "" ||
+				strings.TrimSpace(reply.Body.String()) != "{}" || reply.Header().Get(snajpagentSendFrontierHeader) != "" {
+				t.Fatalf("public retry was not empty and scoped: status=%d, flushes=%d", reply.Code, reply.flushes)
+			}
+		})
 	}
 }
