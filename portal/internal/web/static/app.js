@@ -3086,6 +3086,7 @@
       detail(elapsed, time);
       duration.textContent = total;
       duration.title = totalTitle || "";
+      duration.hidden = !total;
     };
   };
 
@@ -3115,7 +3116,7 @@
       const total = view && (snapshot.coverageComplete || snapshot.coverageStartMs > 0) ?
         `Working ${view.working} · Waiting ${view.waiting} · Idle ${view.idle}` +
           (snapshot.coverageComplete ? "" : " · Partial timing") :
-        received ? "Timing unavailable" : "Loading timing…";
+        time ? "" : received ? "Timing unavailable" : "Loading timing…";
       badge.textContent = available ? status.label : received ? "Activity unavailable" : "Connecting";
       badge.classList.toggle("active", active);
       badge.title = available && attached === "1" ? "Another client had input control at the last check." :

@@ -1003,6 +1003,78 @@ test("mounted work line keeps idle and classified-wait duration coherent beside 
  }
 });
 
+test("mounted protected Work shows authenticated elapsed time without claiming cumulative coverage", () => {
+  const {activityPresentation, activityStatusPresentation, createTimingClock} = require("./static/app.js");
+  const elements = new Map(["codex-work", "codex-duration", "codex-work-elapsed", "codex-work-label",
+    "codex-work-counts", "codex-status"].map(id => [id, {
+    textContent: "", hidden: false, classList: {toggle() {}, remove() {}},
+    setAttribute(name, value) { this[name] = value; }, removeAttribute(name) { delete this[name]; },
+  }]));
+  const showText = id => elements.get(id).textContent;
+  const summary = elements.get("codex-duration");
+  let now = 30_000, timer = null;
+  const browser = {
+    setTimeout(run) { timer = run; return 1; },
+    clearTimeout() { timer = null; },
+  };
+  const display = vm.runInNewContext(conversationWorkSource() +
+    appSection("  const mountProtectedLeadActivity =", "  const mountProtectedStop =") +
+    "\nmountProtectedLeadActivity({page, browser, currentScope: () => true});", {
+    page: {getElementById: id => elements.get(id)}, browser, Date: {now: () => now},
+    refreshPolicy: {activityIdleFreshMs: 15_000, activityActiveFreshMs: 15_000},
+    createTimingClock: () => createTimingClock(() => now), activityPresentation, activityStatusPresentation,
+  });
+
+  display.clear();
+  assert.equal(summary.textContent, "Loading timing…");
+  assert.equal(summary.hidden, false);
+  const uncovered = {countsComplete: false, coverageComplete: false, workingMs: 0, waitingMs: 0, idleMs: 0};
+  display.show({...uncovered, currentState: "working", observedAtMs: now, startedAtMs: now - 12_000}, "0");
+  assert.equal(showText("codex-work-label"), "Working");
+  assert.equal(showText("codex-work-elapsed"), "12s this turn");
+  assert.equal(showText("codex-work-counts"), "");
+  assert.equal(summary.textContent, "");
+  assert.equal(summary.hidden, true);
+  now += 1_000;
+  timer();
+  assert.equal(showText("codex-work-elapsed"), "13s this turn");
+
+  display.show({...uncovered, currentState: "idle", observedAtMs: now, stateSinceMs: now - 6_000}, "0");
+  assert.equal(showText("codex-work-label"), "Idle");
+  assert.equal(showText("codex-work-elapsed"), "6s idle");
+  assert.equal(summary.hidden, true);
+  // A later observation without a matching History anchor supplies state only.
+  display.show({...uncovered, currentState: "idle", observedAtMs: now}, "0");
+  assert.equal(showText("codex-work-label"), "Idle");
+  assert.equal(showText("codex-work-elapsed"), "");
+  assert.equal(summary.textContent, "Timing unavailable");
+  assert.equal(summary.hidden, false);
+
+  const covered = {...uncovered, currentState: "working", observedAtMs: now, startedAtMs: now - 4_000,
+    coverageStartMs: now - 9_000, workingMs: 4_000, waitingMs: 2_000, idleMs: 3_000,
+    countsComplete: true, messages: 1, toolCalls: 2};
+  display.show(covered, "0");
+  assert.equal(summary.textContent, "Working 4s · Waiting 2s · Idle 3s · Partial timing");
+  assert.equal(summary.hidden, false);
+  assert.equal(showText("codex-work-counts"), "1 message · 2 tool calls");
+  display.show({...covered, coverageComplete: true}, "0");
+  assert.equal(summary.textContent, "Working 4s · Waiting 2s · Idle 3s");
+
+  now += 15_001;
+  timer();
+  assert.equal(showText("codex-work-label"), "Activity unavailable");
+  assert.equal(showText("codex-work-elapsed"), "");
+  assert.equal(summary.textContent, "Timing unavailable");
+  assert.equal(timer, null);
+
+  display.show({...covered, observedAtMs: now, stale: true}, "0");
+  assert.equal(showText("codex-work-label"), "Activity unavailable");
+  assert.equal(summary.textContent, "Timing unavailable");
+  display.show(null, "");
+  assert.equal(showText("codex-work-label"), "Activity unavailable");
+  assert.equal(summary.textContent, "Timing unavailable");
+});
+
 test("all representative team states agree with matching transcript/activity evidence", () => {
  const {projectActivityDisplay,activityStatusPresentation}=require("./static/app.js");
  const team={present:true,label:"peer working",text:"peer is working"};
