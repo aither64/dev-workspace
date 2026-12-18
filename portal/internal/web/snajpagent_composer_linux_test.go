@@ -300,7 +300,8 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 		http.NotFound(w, r)
 		return
 	}
-	status, sequence, answer := "active", uint64(100), "Working preview"
+	status, sequence, answer := "active", uint64(100),
+		"**Working preview** `inline code` [docs](https://example.com/docs) ![image label](/markdown-unrequested.png)\n\n<div id=\"markdown-raw\">Raw HTML</div>"
 	stage := r.Header.Get("X-Fixture-Public-Stage")
 	switch stage {
 	case "working":
@@ -333,7 +334,7 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 		case sequence + 1:
 			page.NextBefore = 30
 			page.Rows = []history.Row{
-				{ID: "event/31/input_received", Role: "user", Text: "Original prompt"},
+				{ID: "event/31/input_received", Role: "user", Text: "**Original prompt**"},
 				{ID: "event/35/tool_started", Role: "tool", Text: "Tool started"},
 				{ID: strings.Repeat("b", 32) + "/0", Role: "assistant", Text: answer},
 			}
@@ -355,7 +356,9 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 		return
 	}
 	cursor := backend.HistoryCursor(r.URL.Query().Get("cursor"))
-	page, err := reader.ReadPage(r.Context(), id, cursor)
+	protected := &snajpagentProtectedHistoryPage{Reader: reader, ctx: r.Context(), paging: true, turns: true,
+		present: f.server.presentSnajpagentHistory, publish: func(bool, *backend.TranscriptPage) error { return nil }}
+	page, err := protected.ReadPage(r.Context(), id, cursor)
 	if err != nil {
 		t.Error(err)
 		w.WriteHeader(http.StatusInternalServerError)
@@ -365,6 +368,7 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 	if cursor == "" && status == "idle" {
 		w.Header().Set(snajpagentSendFrontierHeader, strings.Repeat("c", 64))
 	}
+	w.Header().Set(snajpagentHistoryMarkdownHeader, "1")
 	f.server.writeJSON(w, http.StatusOK, page)
 }
 

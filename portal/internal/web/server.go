@@ -48,6 +48,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 	"github.com/microcosm-cc/bluemonday"
 	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	goldmarktext "github.com/yuin/goldmark/text"
 	"golang.org/x/sys/unix"
@@ -5251,9 +5252,31 @@ func (s *Server) messageLock(threadID string) conversation.MutationLocker {
 }
 
 func (s *Server) renderTextMarkdown(text string) template.HTML {
+	return s.renderMarkdown(text, true)
+}
+
+func (s *Server) renderMarkdown(text string, allowImages bool) template.HTML {
 	var output strings.Builder
 	source := []byte(text)
 	document := s.markdown.Parser().Parse(goldmarktext.NewReader(source))
+	if !allowImages {
+		// Protected History renders image captions without loading their URLs.
+		var images []*ast.Image
+		_ = ast.Walk(document, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+			if image, ok := node.(*ast.Image); ok && entering {
+				images = append(images, image)
+			}
+			return ast.WalkContinue, nil
+		})
+		for _, image := range images {
+			parent := image.Parent()
+			for child := image.FirstChild(); child != nil; child = image.FirstChild() {
+				image.RemoveChild(image, child)
+				parent.InsertBefore(parent, image, child)
+			}
+			parent.RemoveChild(parent, image)
+		}
+	}
 	s.rewriteSourceLinks(document)
 	if err := s.markdown.Renderer().Render(&output, source, document); err != nil {
 		return template.HTML("<p class=\"notice error\">Unable to render document.</p>")
