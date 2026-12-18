@@ -482,8 +482,15 @@ func (op *snajpagentWebDirect) recheck(ctx context.Context) error {
 }
 
 func (op *snajpagentWebDirect) recheckLocked(ctx context.Context) error {
+	if op.ctx.Err() != nil {
+		return sessionlaunch.ErrHeld
+	}
+	return op.recheckCustodyLocked(ctx)
+}
+
+func (op *snajpagentWebDirect) recheckCustodyLocked(ctx context.Context) error {
 	scope := op.grant.audience.receipt
-	if op.runtime.grants[scope] != op.grant || ctx.Err() != nil || op.ctx.Err() != nil {
+	if op.runtime.grants[scope] != op.grant || ctx.Err() != nil {
 		return sessionlaunch.ErrHeld
 	}
 	lead := op.lead

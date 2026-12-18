@@ -104,7 +104,15 @@ func TestProtectedComposerHTTPKeepsOriginalAdmission(t *testing.T) {
 		{"withdraw", "future_turn_cancelled", ""},
 	} {
 		t.Run(test.action, func(t *testing.T) {
-			testProtectedComposerHTTP(t, test.action, test.event, test.text, "")
+			testProtectedComposerHTTP(t, test.action, test.event, test.text, "", "")
+		})
+	}
+}
+
+func TestProtectedSteerRecoversOriginalSend(t *testing.T) {
+	for _, mode := range []string{"lost-dispatch", "lost-pending", "canceled-http", "wrong-turn", "still-pending"} {
+		t.Run(mode, func(t *testing.T) {
+			testProtectedComposerHTTP(t, "steer", "steering_added", "steer current work", "", mode)
 		})
 	}
 }
@@ -113,13 +121,13 @@ func TestProtectedComposerHTTPDuringActivity(t *testing.T) {
 	for _, writer := range []string{"original", "paired"} {
 		t.Run(writer, func(t *testing.T) {
 			t.Run("queue next", func(t *testing.T) {
-				testProtectedComposerHTTP(t, "followUp", "future_turn_queued", "queue work", writer)
+				testProtectedComposerHTTP(t, "followUp", "future_turn_queued", "queue work", writer, "")
 			})
 			t.Run("edit", func(t *testing.T) {
-				testProtectedComposerHTTP(t, "edit", "future_turn_edited", "replacement", writer)
+				testProtectedComposerHTTP(t, "edit", "future_turn_edited", "replacement", writer, "")
 			})
 			t.Run("list and remove", func(t *testing.T) {
-				testProtectedComposerHTTP(t, "withdraw", "future_turn_cancelled", "", writer)
+				testProtectedComposerHTTP(t, "withdraw", "future_turn_cancelled", "", writer, "")
 			})
 		})
 	}
@@ -420,7 +428,7 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 }
 
 func TestProtectedComposerHTTPRetainedFullQueue(t *testing.T) {
-	testProtectedComposerHTTP(t, "followUp", "future_turn_queued", "queue work", "retained-full")
+	testProtectedComposerHTTP(t, "followUp", "future_turn_queued", "queue work", "retained-full", "")
 }
 
 func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
@@ -477,7 +485,7 @@ func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
 	return f
 }
 
-func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter string) {
+func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter, recovery string) {
 	t.Helper()
 	var f *protectedDirectHTTPFixture
 	retainedFull := overlapWriter == "retained-full"
@@ -513,6 +521,7 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter 
 	textSequence := 19
 	isMode := action == "followUp" || action == "steer"
 	var nativeID string
+	var connections []<-chan error
 	var run func(*initialInputWirePeer) error
 	await := func(phase string, response *protectedHistoryResponse) {
 		t.Helper()
@@ -560,6 +569,7 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter 
 			return run(w)
 		})
 		f.done = done
+		connections = append(connections, done)
 		client, err := sessionview.Dial(ctx, socket, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
 		return client, func(ctx context.Context) error { return ctx.Err() }, err
 	}
@@ -604,11 +614,15 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter 
 	}
 	seq++ // The selector outlives streaming W when the action target still matches.
 	attempt := "f3a5e166-6ead-48f0-bc21-ff1996977b20"
+	requestCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	post := func(retry bool) *protectedHistoryResponse {
 		t.Helper()
 		if isMode {
 			body, _ := json.Marshal(map[string]any{"delivery": action, "message": text, "clientUserMessageId": attempt, "retry": retry})
-			return f.post(t, scope, selector, string(body), nil, nil)
+			return f.post(t, scope, selector, string(body), func(req *http.Request) {
+				*req = *req.WithContext(requestCtx)
+			}, nil)
 		}
 		body := map[string]any{"action": action, "queuedSubmissionId": selector, "clientUserMessageId": attempt, "retry": retry}
 		if action == "edit" {
@@ -695,7 +709,31 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter 
 		textSequence--
 		staleContacts++
 	}
+	issued := make(chan struct{})
 	run = func(w *initialInputWirePeer) error {
+		select {
+		case <-issued:
+			if action != "steer" {
+				return errors.New("non-Steer unexpectedly entered automatic recovery")
+			}
+			var reply initialInputFrame
+			switch recovery {
+			case "lost-dispatch", "lost-pending", "canceled-http":
+				reply = terminal(sessionview.Committed)
+			case "wrong-turn":
+				reply = terminal(sessionview.Committed)
+				reply["turn_id"] = strings.Repeat("d", 32)
+			case "still-pending":
+				reply = terminal(sessionview.Pending)
+			default:
+				reply = initialInputFrame{"type": "result", "id": nativeID, "status": "unknown"}
+			}
+			if err := w.exchange(initialInputFrame{"type": "receipt", "id": nativeID}, reply); err != nil {
+				return err
+			}
+			return w.closed()
+		default:
+		}
 		if err := f.directFixture(text).bindWire(w); err != nil {
 			return fmt.Errorf("controller: %w", err)
 		}
@@ -731,25 +769,68 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter 
 		if err := w.expect(request); err != nil {
 			return fmt.Errorf("after original receipt probe: %w", err)
 		}
-		// Native records Pending, then the original connection disappears.
-		return w.reply(terminal(sessionview.Pending))
+		close(issued)
+		// Simulate the original socket closing immediately after native issue
+		// or after the initial Pending frame has reached the portal.
+		switch recovery {
+		case "canceled-http":
+			cancel()
+			return nil
+		case "lost-dispatch":
+			return nil
+		default:
+			return w.reply(terminal(sessionview.Pending))
+		}
 	}
+	firstConnection := len(connections)
 	lost := overlap(func() *protectedHistoryResponse { return post(false) })
-	await("fresh POST", lost)
-	if lost.Code != http.StatusConflict || !strings.Contains(lost.Body.String(), "message_delivery_unknown") {
+	fresh := connections[firstConnection:]
+	// The overlap fixture opens its Activity client independently.
+	if overlapWriter == "original" || overlapWriter == "paired" {
+		await("fresh POST", lost)
+	} else {
+		for _, done := range fresh {
+			awaitInitialInputPeer(t, done)
+		}
+	}
+	settled := recovery == "lost-dispatch" || recovery == "lost-pending" || recovery == "canceled-http"
+	if recovery == "canceled-http" {
+		if lost.Body.Len() != 0 {
+			t.Fatalf("published to a canceled request: %d %s", lost.Code, lost.Body)
+		}
+	} else if settled {
+		var receipt backend.SendReceipt
+		if lost.Code != http.StatusAccepted || json.Unmarshal(lost.Body.Bytes(), &receipt) != nil ||
+			receipt.ClientUserMessageID != attempt || !receipt.Steered || receipt.TurnID != turn {
+			t.Fatalf("original Send did not settle: %d %s", lost.Code, lost.Body)
+		}
+	} else if lost.Code != http.StatusConflict || !strings.Contains(lost.Body.String(), "message_delivery_unknown") {
 		t.Fatalf("lost initial response = %d %s", lost.Code, lost.Body)
+	}
+	if action == "steer" {
+		if len(fresh) != 2 {
+			t.Fatalf("expected one dispatch and one passive connection, got %d", len(fresh))
+		}
+		staleContacts++ // The existing Check delivery assertion counts this lookup.
 	}
 	ref := f.audience.handle.Conversation
 	key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedComposer, Session: ref.Session,
 		Member: ref.Member, Conversation: ref.Incarnation, ExternalID: attempt}
 	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
 		row, err := store.Load(t.Context(), key)
-		if err != nil || row.Claim == nil || row.Claim.RequestID != nativeID || !row.InputIssued ||
-			row.InputProof.State != inputdelivery.ManagedProofPending {
-			t.Fatalf("typed pending claim = %+v, %v", row, err)
+		wantState := inputdelivery.ManagedProofPending
+		if settled {
+			wantState = inputdelivery.ManagedProofAccepted
+		}
+		if err != nil || row.Claim == nil || row.Claim.RequestID != nativeID || !row.InputIssued || row.InputProof.State != wantState ||
+			settled && (row.InputProof.Sequence != seq+10 || row.InputProof.Event != event || row.InputProof.TurnID != turn) {
+			t.Fatalf("typed retained claim = %+v, %v", row, err)
 		}
 		return nil
 	})
+	if recovery != "" {
+		return
+	}
 	if retainedFull {
 		// The same original owner is now selected through the retained slot.
 		// Keep its issued queue receipt and the still-valid old offer.

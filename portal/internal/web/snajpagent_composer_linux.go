@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"reflect"
+	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -370,22 +372,86 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 	if err := recheckSnajpagentComposerEnrollment(ctx, srv.config.SnajpagentNew, state, selection, input.action, action, lead.Spec.Worker); err != nil {
 		return held, err
 	}
+	// Only the original Steer Send can enter this passive path, once the
+	// issued claim is durable and dispatch has returned an uncertain outcome.
+	recoverSteer := func(cause error) (backend.SendResult, error) {
+		if input.action != inputdelivery.ComposerSteer {
+			return held, cause
+		}
+		_ = client.Close()
+		return op.recoverIssuedSend(ctx, delivery.store, issued, cause, func(ctx context.Context, saved inputdelivery.ManagedAttempt) (backend.SendResult, error) {
+			delivery.checkRead = op.checkIssuedSendReceipt
+			return op.recoverComposer(ctx, input, saved, delivery)
+		})
+	}
 	got, err := exchange.dispatch(ctx, controller)
 	if err != nil {
-		return held, err
+		return recoverSteer(err)
 	}
 	result, err := retainSnajpagentComposer(ctx, delivery, &issued, got, read)
-	if err != nil || action(ctx) != nil {
-		return held, errors.Join(sessionlaunch.ErrHeld, err)
+	if err != nil {
+		return recoverSteer(errors.Join(sessionlaunch.ErrHeld, err))
+	}
+	if action(ctx) != nil {
+		if result.Outcome == backend.Pending && ctx.Err() != nil {
+			return recoverSteer(sessionlaunch.ErrHeld)
+		}
+		return held, sessionlaunch.ErrHeld
+	}
+	if result.Outcome == backend.Unknown {
+		return recoverSteer(nil)
 	}
 	if result.Outcome != backend.Pending {
 		return result, nil
 	}
 	got, err = exchange.await(ctx)
 	if err != nil {
-		return held, err
+		return recoverSteer(err)
 	}
-	return retainSnajpagentComposer(ctx, delivery, &issued, got, read)
+	result, err = retainSnajpagentComposer(ctx, delivery, &issued, got, read)
+	if input.action == inputdelivery.ComposerSteer && (err != nil || result.Outcome == backend.Unknown || result.Outcome == backend.Pending) {
+		return recoverSteer(err)
+	}
+	return result, err
+}
+
+// The caller still owns destination and lifecycle exclusion. This window can
+// retain an already issued receipt after HTTP cancellation. Only the original
+// request context can authorize input or publish a response.
+func (op *snajpagentWebDirect) recoverIssuedSend(parent context.Context, store *inputdelivery.ManagedStore,
+	issued inputdelivery.ManagedAttempt, cause error,
+	lookup func(context.Context, inputdelivery.ManagedAttempt) (backend.SendResult, error),
+) (backend.SendResult, error) {
+	held := backend.SendResult{Outcome: backend.Unknown}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), time.Second)
+	stopServer := context.AfterFunc(op.server.operationContext, cancel)
+	stopGrant := context.AfterFunc(op.grant.ctx, cancel)
+	defer func() { stopServer(); stopGrant(); cancel() }()
+	if err := op.checkIssuedSendReceipt(ctx); err != nil {
+		return held, errors.Join(cause, err)
+	}
+	saved, err := store.Load(ctx, issued.Key)
+	original := saved
+	original.InputProof = issued.InputProof
+	if err != nil || !issued.InputIssued || issued.Retired || issued.Claim == nil || !reflect.DeepEqual(original, issued) {
+		return held, errors.Join(cause, err, sessionlaunch.ErrHeld)
+	}
+	result, err := lookup(ctx, saved)
+	if err != nil || result.Outcome != backend.Accepted && result.Outcome != backend.NotSubmitted {
+		return held, errors.Join(cause, err)
+	}
+	return result, nil
+}
+
+func (op *snajpagentWebDirect) checkIssuedSendReceipt(ctx context.Context) error {
+	installed := op.server.config.SnajpagentNew
+	if !op.held || ctx.Err() != nil || op.server.operationContext.Err() != nil || op.grant.ctx.Err() != nil ||
+		installed == nil || installed.CheckOperator == nil || installed.CheckOperator(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	op.runtime.publication.RLock()
+	defer op.runtime.publication.RUnlock()
+	return op.recheckCustodyLocked(ctx)
 }
 
 func snajpagentComposerDependsOnEnrollment(installed *SnajpagentNewServices, selection snajpagentFrontierSelection, worker supervisor.WorkerRequest) bool {
