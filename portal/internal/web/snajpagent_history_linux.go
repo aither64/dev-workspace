@@ -1212,6 +1212,9 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	}
 	upload := s.snajpagentDirectFileChecks(lead, runtime.services.protected).upload
 	allowAttachments := upload != nil && upload(ctx) == nil && s.checkPairedSnajpagentDirectFiles(ctx, lead) == nil
+	fork := runtime.services.protected.admitForkTransfer
+	forkAvailable := fork != nil && lead.forkSourceExecutable() != "" &&
+		fork(ctx, scope, current, lead.selection) == nil
 	data := pageData{
 		ProtectedLead: true, ProtectedNavigation: trackingErr == nil, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
 		ProtectedTurns:            s.snajpagentProtectedPaging() && runtime.services.protected.turns,
@@ -1232,8 +1235,8 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		ProtectedSettingsModel:    settingsModel,
 		ProtectedSettingsEffort:   settingsEffort,
 		ProtectedProviderWrite:    providerSettings != "" && s.checkSnajpagentProviderOperator(ctx, true) == nil,
-		ForkAvailable:             runtime.services.protected.admitForkTransfer != nil,
-		ForkInheritsSettings:      runtime.services.protected.admitForkTransfer != nil,
+		ForkAvailable:             forkAvailable,
+		ForkInheritsSettings:      forkAvailable,
 		MaxMessageBytes:           session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
 		Session:      summary,
 		CreationDate: time.Now().Format(time.DateOnly),

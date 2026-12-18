@@ -30,11 +30,8 @@
         </nav>
         {{end}}
       </div>
-      {{if .ProtectedLifecycle}}
-      <div class="sidebar-actions">
-        <div class="session-action-split">{{template "session-lifecycle-primary" .}}</div>
-        {{template "session-delete-action" .}}
-      </div>
+      {{if or .ProtectedLifecycle .ForkAvailable}}
+      <div class="sidebar-actions">{{template "session-actions" .}}</div>
       {{end}}
     </aside>
     <main class="page session-page">
@@ -46,12 +43,9 @@
           {{if .ProtectedTurns}}{{template "session-conversation-filters" .}}{{end}}
           {{if .ProtectedTeam}}{{template "session-conversation-member" .}}{{end}}
           {{if .ProtectedActivity}}<span id="codex-status" class="badge">Connecting</span>{{end}}
-          {{if or .ForkAvailable (not .ProtectedSend)}}<div class="chat-heading-actions" data-protected-lead-only>
-            {{if .ForkAvailable}}{{template "session-fork-open" .}}{{end}}
-            {{if not .ProtectedSend}}
-              {{template "session-goal-strip" .}}{{template "session-goal-set" .}}
-              {{if or .ProtectedProviderSettings .ProtectedSettingsModel}}{{template "session-live-settings-trigger" .}}{{end}}
-            {{end}}
+          {{if not .ProtectedSend}}<div class="chat-heading-actions" data-protected-lead-only>
+            {{template "session-goal-strip" .}}{{template "session-goal-set" .}}
+            {{if or .ProtectedProviderSettings .ProtectedSettingsModel}}{{template "session-live-settings-trigger" .}}{{end}}
           </div>{{end}}
         </div>
         {{if or .ProtectedProviderSettings .ProtectedSettingsModel}}{{template "session-settings-popup" .}}{{end}}
@@ -151,14 +145,7 @@
     </div>
     {{template "codex-limits" .}}
     <div class="sidebar-actions">
-      <div class="session-action-split">
-      {{template "session-lifecycle-primary" .}}
-      <button id="session-actions-toggle" class="quiet session-action-more" type="button" popovertarget="session-actions" title="More session actions" aria-label="More session actions"><span aria-hidden="true">⌄</span></button>
-      </div>
-      <nav id="session-actions" class="sidebar-menu session-actions-popover" popover="auto" aria-label="Session actions">
-      {{if or .Session.Interactive .ForkAvailable}}{{template "session-fork-open" .}}{{end}}
-      {{template "session-delete-action" .}}
-      </nav>
+      {{template "session-actions" .}}
       {{if .Session.Sensitive}}<span class="badge">Sensitive</span>{{end}}
       <span class="badge {{if .PendingLifecycle}}warning{{else if .Session.Archived}}archived{{else if .ConversationInteractive}}active{{else}}warning{{end}}">{{if .PendingLifecycle}}{{.PendingLifecycle}} pending{{else if .Session.Archived}}Archived{{else if eq .Session.Lifecycle "complete"}}Complete · open{{else if eq .Session.Lifecycle "abandoned"}}Abandoned · open{{else if .ConversationInteractive}}Active{{else if or .ConversationReady .Session.PersistedThread}}Read-only{{else}}Creating{{end}}</span>
     </div>
@@ -370,6 +357,17 @@
   {{if or (not .ProtectedLead) .CommunicationScope}}<script src="/static/communication.js?v=7" defer></script>{{end}}
 </body>
 </html>
+{{end}}
+
+{{define "session-actions"}}
+      <div class="session-action-split">
+      {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-primary" .}}{{end}}
+      <button id="session-actions-toggle" class="quiet session-action-more" type="button" popovertarget="session-actions" title="More session actions" aria-label="More session actions"><span aria-hidden="true">⌄</span></button>
+      </div>
+      <nav id="session-actions" class="sidebar-menu session-actions-popover" popover="auto" aria-label="Session actions">
+      {{if or .ForkAvailable (and (not .ProtectedLead) .Session.Interactive)}}{{template "session-fork-open" .}}{{end}}
+      {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-delete-action" .}}{{end}}
+      </nav>
 {{end}}
 
 {{define "session-lifecycle-primary"}}
@@ -586,7 +584,7 @@
 {{end}}
 
 {{define "session-fork-dialog"}}
-  {{if or .Session.Interactive .ForkAvailable}}
+  {{if or .ForkAvailable (and (not .ProtectedLead) .Session.Interactive)}}
   <dialog id="fork-dialog">
     <form id="fork-form" class="stack"{{if .ForkInheritsSettings}} data-inherits-settings="true"{{end}}>
       <div><p class="eyebrow">New session</p><h2>Fork conversation</h2><p class="muted">{{if .ProtectedLead}}{{if .ProtectedGoalAccounting}}The fork copies the verified exchange and its goals. Unfinished goals start paused. Usage and turn counts start at zero. Worktrees, files and development clusters stay with this session.{{else}}The fork copies the verified exchange and the lead’s session settings. Worktrees, files and development clusters stay with this session.{{end}}{{else if .ForkInheritsSettings}}The fork inherits each member’s provider, model, reasoning level, access and instructions. Worktrees, files and development clusters stay with this session.{{else}}The conversation and Codex settings are copied. Choose a provider for the new session. Worktrees, files, and development clusters stay with this session.{{end}}</p></div>

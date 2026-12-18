@@ -20,6 +20,103 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
+func TestSnajpagentForkMountedSourceAndPermission(t *testing.T) {
+	for _, writer := range []string{"original", "paired", "selectable"} {
+		t.Run(writer, func(t *testing.T) {
+			peer := newSnajpagentCompositionPeer()
+			if writer == "paired" {
+				peer.launchAppStorePath = t.TempDir()
+			}
+			peer.selectable = writer == "selectable"
+			f := newPrivateProtectedPagingFixtureWithPeer(t, "", peer)
+			s, scope := f.server, f.audience.receipt
+			runtime := s.snajpagentHistory
+			services := runtime.services.protected
+			app := s.config.PackageRoot
+			if writer == "paired" {
+				app = peer.launchAppStorePath
+				s.config.SnajpagentNew = &SnajpagentNewServices{
+					PairedWriter: &SnajpagentPairedWriter{PackageRoot: app, Check: func(ctx context.Context) error { return ctx.Err() }},
+				}
+			}
+			index := "/" + scope.Slug + "/"
+			f.mountedLanding(t)
+			lead, err := s.openProtectedHistoryLead(t.Context(), scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			executable := lead.forkSourceExecutable()
+			lead.release()
+			expected := filepath.Join(app, "bin", "snajpagent")
+			if peer.selectable {
+				expected = ""
+			}
+			if executable != expected {
+				t.Fatal("Fork did not select the admitted source executable")
+			}
+
+			allowed, checks := true, 0
+			services.admitForkTransfer = func(ctx context.Context, got SnajpagentReceiptScope, custody sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
+				checks++
+				if got != scope || custody.Spec.Descriptor.AppStorePath != app || custody.Owner != peer.owner || selection != lead.selection {
+					t.Fatal("Fork admission did not use the exact source")
+				}
+				if !allowed {
+					return sessionlaunch.ErrHeld
+				}
+				return ctx.Err()
+			}
+			landing := f.mountedRequest(t, index, "", nil)
+			body := landing.Body.String()
+			if landing.Code != http.StatusOK {
+				t.Fatalf("landing returned %d", landing.Code)
+			}
+			offered := !peer.selectable
+			for _, control := range []string{`id="session-actions-toggle"`, `id="session-actions"`, `id="fork-open"`, `id="fork-dialog"`, `data-inherits-settings="true"`} {
+				if count := strings.Count(body, control); offered && count != 1 || !offered && count != 0 {
+					t.Errorf("rendered %d instances of %s, offered=%t", count, control, offered)
+				}
+			}
+			grant, _ := runtime.observedHistoryGrant(scope)
+			if grant == nil || (checks == 1) != offered || f.opens.Load() != 0 {
+				t.Fatal("landing ran the wrong capability checks")
+			}
+			allowed = false
+			starts := f.host.started
+			post := func(origin, token string) int {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, s.config.BaseURL+"/api/sessions/"+scope.Slug+"/fork",
+					strings.NewReader(`{"name":"fork","creationDate":"2026-12-11"}`))
+				req.Header.Set("Origin", origin)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set(snajpagentConversationScopeHeader, token)
+				res := httptest.NewRecorder()
+				s.Handler().ServeHTTP(res, req)
+				return res.Code
+			}
+			before := checks
+			if status := post("https://untrusted.invalid", grant.scope); status != http.StatusForbidden {
+				t.Errorf("cross-origin Fork returned %d", status)
+			}
+			if status := post(s.config.BaseURL, strings.Repeat("0", 64)); status != http.StatusNotFound {
+				t.Errorf("stale-scope Fork returned %d", status)
+			}
+			if checks != before {
+				t.Fatal("unbound Fork reached transfer admission")
+			}
+			if got := post(s.config.BaseURL, grant.scope); got != http.StatusConflict || (checks == before+1) != offered {
+				t.Fatalf("unavailable Fork returned %d, admission checks %d -> %d", got, before, checks)
+			}
+			f.mountedLanding(t)
+			if f.host.started != starts || f.opens.Load() != 0 {
+				t.Fatal("unavailable Fork reached history or started a host")
+			}
+			if _, err := os.Stat(s.creationPath("2026-12-11-fork")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unavailable Fork wrote a destination receipt: %v", err)
+			}
+		})
+	}
+}
+
 // The protected fixture models host inspection. The installed check proves
 // the complete child launch and its inherited seed against the native owner.
 func TestSnajpagentForkContinuationKeepsRequestBudget(t *testing.T) {

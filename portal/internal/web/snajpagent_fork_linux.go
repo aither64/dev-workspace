@@ -152,6 +152,22 @@ func (s *Server) checkSnajpagentForkGrant(ctx context.Context, grant *snajpagent
 	return runtime.services.protected.admitForkTransfer(ctx, source.scope, source.custody, source.selection)
 }
 
+// Only an original fixed gateway owner can supply the native snapshot. The
+// read itself still proves the complete plain exchange at the current cut.
+func (lead *snajpagentHistoryLead) forkSourceExecutable() string {
+	worker, request := lead.custody.Spec.Worker, lead.receipt.Request
+	app := lead.custody.Spec.Descriptor.AppStorePath
+	if app == "" || request.Fork != nil || !worker.ManagedResume.IsZero() ||
+		worker.NativeDirect || worker.NativeTeamFallback || snajpagentCanSelectPrimary(worker) ||
+		request.InitialInput.PrivateInputSHA256 != "" ||
+		(lead.automaticGoal && !worker.GoalPolicyV1) ||
+		lead.selection.Selectable || lead.selection.Provider != string(providerconfig.Gateway) ||
+		lead.selection.ConfigDigest != worker.ConfigDigest {
+		return ""
+	}
+	return filepath.Join(app, "bin", "snajpagent")
+}
+
 // captureSnajpagentFork reads the source under its retained runtime, Team and
 // conversation locks. supplied is used by the acceptance phase after it has
 // acquired the source runtime in global slug order with the destination.
@@ -167,11 +183,8 @@ func (s *Server) captureSnajpagentFork(ctx context.Context, grant *snajpagentHis
 		}
 		defer lead.release()
 	}
-	if lead.audience != grant.audience || lead.receipt.Request.Fork != nil ||
-		(lead.automaticGoal && !lead.custody.Spec.Worker.GoalPolicyV1) ||
-		lead.custody.Spec.Worker.AllowPrimarySelection ||
-		lead.selection.Selectable || lead.selection.Provider != string(providerconfig.Gateway) ||
-		lead.selection.ConfigDigest != lead.custody.Spec.Worker.ConfigDigest {
+	executable := lead.forkSourceExecutable()
+	if lead.audience != grant.audience || executable == "" {
 		return result, nil, sessionlaunch.ErrHeld
 	}
 	if err := s.checkSnajpagentForkGrant(ctx, grant, snajpagentForkSource{
@@ -191,7 +204,6 @@ func (s *Server) captureSnajpagentFork(ctx context.Context, grant *snajpagentHis
 		return result, nil, err
 	}
 	dotdir := filepath.Join(lead.custody.Spec.InstanceDirectory, "members", "lead", "dotdir")
-	executable := filepath.Join(s.config.PackageRoot, "bin", "snajpagent")
 	pin, err := ownerlaunch.PinJournal(ctx, dotdir, executable, lead.custody.Owner, group)
 	if err != nil {
 		return result, nil, err

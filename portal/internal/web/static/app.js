@@ -2069,6 +2069,50 @@
       implementPlan: plan => submit(false, "", null, plan)};
   };
 
+  const mountSessionActions = (page, browser) => {
+    const sidebarMenu = page.getElementById("sidebar-menu");
+    const sidebarMenuToggle = page.querySelector(".sidebar-menu-toggle");
+    const sessionActions = page.getElementById("session-actions");
+    const sessionActionsToggle = page.getElementById("session-actions-toggle");
+    const sessionPrimaryActions = ["archive-session-open", "revive-session-open", "revive-session-retry"]
+      .map(id => page.getElementById(id)).filter(Boolean);
+    let sessionDialogOpener = sessionActionsToggle;
+    const positionPopover = (popover, toggle) => {
+      if (!popover?.matches(":popover-open") || !toggle) return;
+      const button = toggle.getBoundingClientRect();
+      popover.style.left = `${Math.max(8, Math.min(button.left, browser.innerWidth - popover.offsetWidth - 8))}px`;
+      popover.style.top = `${Math.max(8, Math.min(button.bottom + 6, browser.innerHeight - popover.offsetHeight - 8))}px`;
+    };
+    const positionSidebarMenu = () => {positionPopover(sidebarMenu, sidebarMenuToggle); positionPopover(sessionActions, sessionActionsToggle);};
+    sidebarMenu?.addEventListener("toggle", positionSidebarMenu);
+    sessionActions?.addEventListener("toggle", event => {
+      positionSidebarMenu();
+      if (event.newState === "open") browser.queueMicrotask(() => sessionActions.querySelector("button:not([hidden]):not(:disabled)")?.focus());
+    });
+    sessionActions?.addEventListener("keydown", event => {
+      if (event.key !== "Escape") return;
+      event.preventDefault(); sessionActions.hidePopover(); sessionActionsToggle?.focus();
+    });
+    sessionActions?.addEventListener("click", event => {
+      if (event.target.closest("button")) {
+        sessionDialogOpener = sessionActionsToggle;
+        sessionActions.hidePopover();
+      }
+    }, {capture:true});
+    for (const control of sessionPrimaryActions) control.addEventListener("click", () => {sessionDialogOpener = control;}, {capture:true});
+    const focusSessionActionOpener = () => browser.queueMicrotask(() => {
+      const control = [sessionDialogOpener, ...sessionPrimaryActions, sessionActionsToggle]
+        .find(candidate => candidate && !candidate.hidden && !candidate.disabled);
+      control?.focus();
+    });
+    for (const id of ["fork-dialog", "archive-session-dialog", "revive-session-dialog", "delete-session-dialog"]) {
+      page.getElementById(id)?.addEventListener("close", focusSessionActionOpener);
+    }
+    browser.addEventListener("resize", positionSidebarMenu);
+    page.querySelector(".sidebar-content")?.addEventListener("scroll", positionSidebarMenu, {passive: true});
+    return positionSidebarMenu;
+  };
+
   const mountSessionRail = (page, browser) => {
     const sessionTabBar = page.querySelector?.('[aria-label="Session sections"]');
     if (!sessionTabBar) return {sessionTabs: [], sessionPanels: [], defaultSessionTab: "", activateSessionTab: () => {}};
@@ -3394,11 +3438,15 @@
     });
     const forkDialog = page.getElementById("fork-dialog");
     const forkForm = page.getElementById("fork-form");
-    page.getElementById("fork-open")?.addEventListener("click", () => { if (currentLeadScope()) forkDialog?.showModal(); });
+    const forkOpen = page.getElementById("fork-open");
+    const forkOnlyMenu = forkOpen && !page.getElementById("delete-session-open") ? page.getElementById("session-actions-toggle") : null;
+    const canFork = () => forkOpen && !forkOpen.disabled && currentLeadScope();
+    forkOpen?.addEventListener("click", () => { if (canFork()) forkDialog?.showModal(); });
     forkDialog?.querySelector("[data-dialog-close]")?.addEventListener("click", () => forkDialog.close());
     forkForm?.addEventListener("submit", async event => {
       event.preventDefault();
-      if (!currentLeadScope()) return;
+      if (!canFork() || forkForm.dataset.requestLocked === "true") return;
+      forkForm.dataset.requestLocked = "true";
       const controls = Array.from(forkForm.querySelectorAll("button, input, select"));
       controls.forEach(control => { control.disabled = true; });
       const progress = timedProgress(page.getElementById("fork-progress"), "Creating fork");
@@ -3408,6 +3456,7 @@
         progress.stop();
         browser.location.assign(result.url);
       } catch (error) {
+        forkForm.dataset.requestLocked = "false";
         progress.fail(error.message);
         controls.forEach(control => { control.disabled = false; });
       }
@@ -3485,6 +3534,8 @@
     function retire() {
       if (retired) return;
       retired = true;
+      if (forkOpen) forkOpen.disabled = true;
+      if (forkDialog?.open) forkDialog.close();
       clear();
       composer?.pause();
       stop?.clear();
@@ -3720,6 +3771,10 @@
       if (kind === "newest") {
         if (!member && result.status !== newestStatus) {
           newestStatus = result.status;
+          if (forkOpen) {
+            forkOpen.disabled = result.status === "active";
+            if (forkOpen.disabled && forkDialog?.open && forkForm.dataset.requestLocked !== "true") forkDialog.close();
+          }
           void stop?.read();
         }
         const value = result[protectedSendFrontier];
@@ -3963,6 +4018,8 @@
       member = address === "lead" ? null : {address, scope: memberScopes.get(address)};
       if (memberSelect) memberSelect.value = address;
       for (const control of conversationPanel?.querySelectorAll?.("[data-protected-lead-only]") || []) control.hidden = Boolean(member);
+      if (forkOpen) forkOpen.hidden = Boolean(member);
+      if (forkOnlyMenu) forkOnlyMenu.hidden = Boolean(member);
       if (forkDialog?.open) forkDialog.close();
       if (member) protectedSettings?.suspend();
       else protectedSettings?.resume();
@@ -4715,7 +4772,15 @@
   sharedTranscriptVisible = conversationAssets.transcriptEntryVisible;
   refreshPolicy = conversationAssets.refreshPolicy;
   const body = document.body;
+  const positionSidebarMenu = mountSessionActions(document, window);
+  const narrowSidebar = globalThis.matchMedia("(max-width: 760px)");
   if (body.hasAttribute("data-protected-lead")) {
+    const updateSidebar = () => {
+      body.classList.toggle("compact-sidebar", narrowSidebar.matches);
+      positionSidebarMenu();
+    };
+    narrowSidebar.addEventListener("change", updateSidebar);
+    updateSidebar();
     const request = createRequest(globalThis.fetch.bind(globalThis));
     if (body.hasAttribute("data-protected-lifecycle")) {
       mountSessionLifecycle({body, client: createSessionClient(body.dataset.session, request), protectedSession: true});
@@ -4765,47 +4830,6 @@
     goalView?.invalidate(options);
     goalPolicyView?.suspend(options.reloadRequired ? "Reload this page to view automatic goal settings." : "");
   };
-  const sidebarMenu = document.getElementById("sidebar-menu");
-  const sidebarMenuToggle = document.querySelector(".sidebar-menu-toggle");
-  const sessionActions = document.getElementById("session-actions");
-  const sessionActionsToggle = document.getElementById("session-actions-toggle");
-  const sessionPrimaryActions = ["archive-session-open", "revive-session-open", "revive-session-retry"]
-    .map(id => document.getElementById(id)).filter(Boolean);
-  let sessionDialogOpener = sessionActionsToggle;
-  const positionPopover = (popover, toggle) => {
-    if (!popover?.matches(":popover-open") || !toggle) return;
-    const button = toggle.getBoundingClientRect();
-    popover.style.left = `${Math.max(8, Math.min(button.left, innerWidth - popover.offsetWidth - 8))}px`;
-    popover.style.top = `${Math.max(8, Math.min(button.bottom + 6, innerHeight - popover.offsetHeight - 8))}px`;
-  };
-  const positionSidebarMenu = () => {positionPopover(sidebarMenu, sidebarMenuToggle); positionPopover(sessionActions, sessionActionsToggle);};
-  sidebarMenu?.addEventListener("toggle", positionSidebarMenu);
-  sessionActions?.addEventListener("toggle", event => {
-    positionSidebarMenu();
-    if (event.newState === "open") queueMicrotask(() => sessionActions.querySelector("button:not([hidden]):not(:disabled)")?.focus());
-  });
-  sessionActions?.addEventListener("keydown", event => {
-    if (event.key !== "Escape") return;
-    event.preventDefault(); sessionActions.hidePopover(); sessionActionsToggle?.focus();
-  });
-  sessionActions?.addEventListener("click", event => {
-    if (event.target.closest("button")) {
-      sessionDialogOpener = sessionActionsToggle;
-      sessionActions.hidePopover();
-    }
-  }, {capture:true});
-  for (const control of sessionPrimaryActions) control.addEventListener("click", () => {sessionDialogOpener = control;}, {capture:true});
-  const focusSessionActionOpener = () => queueMicrotask(() => {
-    const control = [sessionDialogOpener, ...sessionPrimaryActions, sessionActionsToggle]
-      .find(candidate => candidate && !candidate.hidden && !candidate.disabled);
-    control?.focus();
-  });
-  for (const id of ["fork-dialog", "archive-session-dialog", "revive-session-dialog", "delete-session-dialog"]) {
-    document.getElementById(id)?.addEventListener("close", focusSessionActionOpener);
-  }
-  window.addEventListener("resize", positionSidebarMenu);
-  document.querySelector(".sidebar-content")?.addEventListener("scroll", positionSidebarMenu, {passive: true});
-  const narrowSidebar = globalThis.matchMedia("(max-width: 760px)");
   let comparisonOpen = false;
   let updateLimitsOverviewMode = () => {};
   const updateSidebar = () => {
