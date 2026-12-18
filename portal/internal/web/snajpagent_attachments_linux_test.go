@@ -31,15 +31,19 @@ import (
 )
 
 func TestProtectedAttachmentHTTPLostReply(t *testing.T) {
-	checkProtectedAttachmentHTTPLostReply(t, false, false)
+	checkProtectedAttachmentHTTPLostReply(t, false, false, false)
 }
 
 func TestPairedProtectedAttachmentHTTPLostReply(t *testing.T) {
-	checkProtectedAttachmentHTTPLostReply(t, true, false)
+	checkProtectedAttachmentHTTPLostReply(t, true, false, false)
+}
+
+func TestRetainedPairedProtectedAttachmentHTTPLostReply(t *testing.T) {
+	checkProtectedAttachmentHTTPLostReply(t, true, false, true)
 }
 
 func TestPairedOriginalProtectedAttachmentHTTPLostReply(t *testing.T) {
-	checkProtectedAttachmentHTTPLostReply(t, false, true)
+	checkProtectedAttachmentHTTPLostReply(t, false, true, false)
 }
 
 func TestSnajpagentStagedFileLookup(t *testing.T) {
@@ -428,7 +432,7 @@ func TestPairedProtectedAttachmentHoldsOriginalWriter(t *testing.T) {
 	}
 }
 
-func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal bool) {
+func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal, retainedPair bool) {
 	t.Helper()
 	peer := newSnajpagentCompositionPeer()
 	// Use a real same-UID mount view for path visibility. The protocol is
@@ -436,8 +440,22 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal bo
 	peer.owner.PID = int32(os.Getpid())
 	f := newProtectedDirectHTTPFixtureWithPeer(t, true, peer)
 	var continuity *atomic.Bool
+	var pair *SnajpagentPairedWriter
 	if paired {
 		continuity = pairedAttachmentFixture(t, f)
+		installed := f.server.config.SnajpagentNew
+		pair = installed.PairedWriter
+		if retainedPair {
+			installed.RetainedPairedWriter = pair
+			unexpected := func(context.Context) error {
+				t.Error("used the fresh writer for the retained conversation")
+				return sessionlaunch.ErrHeld
+			}
+			installed.PairedWriter = &SnajpagentPairedWriter{
+				PackageRoot: t.TempDir(), Check: unexpected, CheckFileContinuity: unexpected,
+				CheckDirectUpload: unexpected, CheckFileRecovery: unexpected, CheckFileDownload: unexpected,
+			}
+		}
 	}
 	grant := f.server.snajpagentHistory.services.protected
 	allowUpload, allowDownload, allowRecovery := true, true, true
@@ -452,7 +470,6 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal bo
 	grant.turns = true
 	downloadCheck := &grant.checkFileDownload
 	if paired {
-		pair := f.server.config.SnajpagentNew.PairedWriter
 		pair.CheckDirectUpload = check(&allowUpload)
 		pair.CheckFileRecovery = check(&allowRecovery)
 		downloadCheck = &pair.CheckFileDownload
@@ -573,7 +590,6 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal bo
 			t.Fatalf("writer proof withdrawal broke authorized download: %d", w.Code)
 		}
 		continuity.Store(true)
-		pair := f.server.config.SnajpagentNew.PairedWriter
 		checks := 0
 		pair.CheckDirectUpload = func(ctx context.Context) error {
 			checks++

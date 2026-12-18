@@ -48,16 +48,15 @@ func snajpagentUploadThread(ref agentbackend.ConversationRef) string {
 // or issue new files. Callers hold and recheck the protected lead custody.
 func (s *Server) checkPairedSnajpagentDirectFiles(ctx context.Context, lead *snajpagentHistoryLead) error {
 	installed := s.config.SnajpagentNew
-	if installed == nil || installed.PairedWriter == nil {
+	if installed == nil || (installed.PairedWriter == nil && installed.RetainedPairedWriter == nil) {
 		return ctx.Err()
 	}
-	pair := installed.PairedWriter
-	if lead == nil || lead.audience.archived || !lead.audience.lookupSend || pair.CheckFileContinuity == nil {
+	pair := s.pairedSnajpagentFileWriter(lead)
+	if pair == nil || lead.audience.archived || !lead.audience.lookupSend || pair.CheckFileContinuity == nil {
 		return sessionlaunch.ErrHeld
 	}
 	spec := lead.custody.Spec
-	if s.pairedSnajpagentFileWriter(lead) == nil ||
-		spec.Worker.Member != "lead" || spec.Worker.ManagedNewV1 == "" || spec.Worker.AllowPrimarySelection {
+	if spec.Worker.Member != "lead" || spec.Worker.ManagedNewV1 == "" || spec.Worker.AllowPrimarySelection {
 		return sessionlaunch.ErrHeld
 	}
 	if lead.receipt.Request.Team != nil {
@@ -75,15 +74,10 @@ type snajpagentDirectFileChecks struct {
 }
 
 func (s *Server) pairedSnajpagentFileWriter(lead *snajpagentHistoryLead) *SnajpagentPairedWriter {
-	installed := s.config.SnajpagentNew
-	if installed != nil && installed.PairedWriter != nil && lead != nil {
-		pair := installed.PairedWriter
-		app := lead.custody.Spec.Descriptor.AppStorePath
-		if app != "" && app != s.config.PackageRoot && app == pair.PackageRoot {
-			return pair
-		}
+	if lead == nil {
+		return nil
 	}
-	return nil
+	return s.snajpagentPairedWriter(lead.custody.Spec.Descriptor.AppStorePath)
 }
 
 func (s *Server) snajpagentDirectFileChecks(lead *snajpagentHistoryLead, services *snajpagentProtectedHistoryServices) snajpagentDirectFileChecks {
@@ -92,6 +86,10 @@ func (s *Server) snajpagentDirectFileChecks(lead *snajpagentHistoryLead, service
 			return snajpagentDirectFileChecks{}
 		}
 		return snajpagentDirectFileChecks{pair.CheckDirectUpload, pair.CheckFileRecovery, pair.CheckFileDownload}
+	}
+	if installed := s.config.SnajpagentNew; installed != nil && installed.RetainedPairedWriter != nil &&
+		(lead == nil || lead.custody.Spec.Descriptor.AppStorePath != s.config.PackageRoot) {
+		return snajpagentDirectFileChecks{}
 	}
 	return snajpagentDirectFileChecks{services.checkUpload, services.checkFileRecovery, services.checkFileDownload}
 }

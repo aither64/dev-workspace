@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/aither64/codex-web/conversation"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -415,6 +416,62 @@ func TestPairedNewServingLockCoversReservation(t *testing.T) {
 			}
 			if err := exclusive(); err != nil {
 				t.Fatalf("completed reservation blocked a close retry: %v", err)
+			}
+			if err := unix.Flock(int(closer.Fd()), unix.LOCK_UN); err != nil {
+				t.Fatal(err)
+			}
+
+			// Persist the incumbent launch before switching fresh intake.
+			receipt := record.managedReceipt()
+			savedRuntime := runtime
+			savedRuntime.AppStorePath, savedRuntime.HostStateRoot = record.Managed.Package, record.Managed.HostStateRoot
+			savedRuntime.gatewayTurns = GatewayTurnsWrite
+			spec := newSnajpagentLaunchSpec(receipt, savedRuntime)
+			controller := sessionlaunch.Controller{
+				Bindings: session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace},
+				Host:     f.peer, Worker: f.peer,
+				Admit: func(ctx context.Context, _ agentbackend.SessionRef, _ string) error { return ctx.Err() },
+			}
+			progress, err := controller.Continue(ctx, spec)
+			if err != nil || progress.Phase != sessionlaunch.LeadProved {
+				t.Fatalf("save incumbent launch: phase=%s, %v", progress.Phase, err)
+			}
+
+			pair.Fresh = func(context.Context) (func(), error) {
+				t.Fatal("used the incumbent for fresh intake")
+				return nil, sessionlaunch.ErrHeld
+			}
+			freshOpen := true
+			fresh := &SnajpagentPairedWriter{
+				PackageRoot: t.TempDir(),
+				Check:       func(ctx context.Context) error { return ctx.Err() },
+				Fresh: func(context.Context) (func(), error) {
+					if !freshOpen {
+						return nil, sessionlaunch.ErrHeld
+					}
+					return func() {}, nil
+				},
+			}
+			s.config.SnajpagentNew.PairedWriter, s.config.SnajpagentNew.RetainedPairedWriter = fresh, pair
+			app, release, err := s.lockFreshSnajpagentWriter(ctx, input, runtime, s.config.PackageRoot)
+			if err != nil || app != fresh.PackageRoot || release == nil {
+				t.Fatalf("fresh intake selected %q: %v", app, err)
+			}
+			release()
+			freshOpen = false
+			if _, _, err := s.lockFreshSnajpagentWriter(ctx, input, runtime, s.config.PackageRoot); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("closed fresh intake: %v", err)
+			}
+			if command, err := s.snajpagentArchiveCommand(ctx); err != nil || command != filepath.Join(fresh.PackageRoot, "bin", "dev-session") {
+				t.Fatalf("archive command selected %q: %v", command, err)
+			}
+			reopened, grant, err := handoff()
+			if err != nil || grant != nil || reopened.Managed.Package != pair.PackageRoot || f.peer.started != 1 || f.peer.workersStarted != 1 {
+				t.Fatalf("saved incumbent handoff: grant=%t, host=%d, worker=%d, %v", grant != nil, f.peer.started, f.peer.workersStarted, err)
+			}
+			pair.Check = func(context.Context) error { return sessionlaunch.ErrHeld }
+			if _, grant, err := handoff(); !errors.Is(err, sessionlaunch.ErrHeld) || grant != nil || f.peer.started != 1 {
+				t.Fatalf("withdrawn incumbent handoff: grant=%t, host=%d, %v", grant != nil, f.peer.started, err)
 			}
 		})
 	}

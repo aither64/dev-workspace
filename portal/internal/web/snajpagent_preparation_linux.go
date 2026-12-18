@@ -380,7 +380,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		}
 		return record, nil, nil
 	}
-	runtime.AppStorePath, runtime.HostStateRoot = app, state
+	runtime.AppStorePath, runtime.HostStateRoot = record.Managed.Package, state
 	runtime.gatewayTurns = s.snajpagentGatewayTurns()
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
 	if installed := s.config.SnajpagentNew; installed != nil {

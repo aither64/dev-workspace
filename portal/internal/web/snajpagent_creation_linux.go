@@ -342,21 +342,33 @@ func (s *Server) requireSnajpagentCreationAdmission(ctx context.Context, transit
 	return nil
 }
 
+func (s *Server) snajpagentPairedWriter(app string) *SnajpagentPairedWriter {
+	installed := s.config.SnajpagentNew
+	if installed == nil || app == "" || app == s.config.PackageRoot {
+		return nil
+	}
+	for _, pair := range []*SnajpagentPairedWriter{installed.PairedWriter, installed.RetainedPairedWriter} {
+		if pair != nil && pair.PackageRoot == app {
+			return pair
+		}
+	}
+	return nil
+}
+
 // The caller obtains app from the locked reservation or verified custody.
 // The paired serving grant cannot stand in for that source.
 func (s *Server) requireSnajpagentWriter(ctx context.Context, app string) error {
 	if app == s.config.PackageRoot {
 		return ctx.Err()
 	}
-	installed := s.config.SnajpagentNew
-	if installed == nil || installed.PairedWriter == nil || app != installed.PairedWriter.PackageRoot ||
-		installed.PairedWriter.Check == nil {
+	pair := s.snajpagentPairedWriter(app)
+	if pair == nil || pair.Check == nil {
 		return sessionlaunch.ErrHeld
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	checkErr := installed.PairedWriter.Check(ctx)
+	checkErr := pair.Check(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

@@ -60,6 +60,9 @@ type SnajpagentNewServices struct {
 	// PairedWriter admits the independently qualified serving app for managed
 	// New. A persisted reservation selects its writer on every continuation.
 	PairedWriter *SnajpagentPairedWriter
+	// RetainedPairedWriter qualifies the incumbent app for saved operations.
+	// Only PairedWriter can accept a new paired reservation.
+	RetainedPairedWriter *SnajpagentPairedWriter
 	// CheckStop admits a fresh protected Stop. CheckStopRecovery admits only
 	// reconciliation of an exact retained Stop slot. Both are installed Web
 	// checks and grant nothing to CLI or legacy callers.
