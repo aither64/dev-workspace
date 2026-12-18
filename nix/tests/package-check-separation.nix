@@ -85,11 +85,13 @@ let
       && lib.hasInfix ''install -Dm444 "$goals_tmp/marker.json" "$out/share/dev-workspace/${nativeTeamGoalsMarker}"'' (lib.last stages);
   nativeTeamFallbackMarker = "snajpagent-native-team-fallback.json";
   nativeTeamFallbackProbe = "tests/test_managed_team_fallback.py";
-  fileContinuityRevision = "013582ae032b62ecdecdeb9f47a594e400010930";
-  fileContinuitySHA256 = "206153dfdad41c803852b7dcf0fe5461da56433d971ee32c308a40ac49a3c1da";
-  nativeDirectProofs = {
+  fileContinuityProofs = {
+    "013582ae032b62ecdecdeb9f47a594e400010930" = "206153dfdad41c803852b7dcf0fe5461da56433d971ee32c308a40ac49a3c1da";
+    "818e80c62557afc49fe7a10dd914990f54c2e908" = "40f4f8207e5384ea2327300bc33e623002e89494d3b0f430f4c2d83c43229ef7";
+  };
+  fileContinuitySHA256 = fileContinuityProofs.${native.sourceRevision} or null;
+  nativeDirectProofs = fileContinuityProofs // {
     "3fd5bbef2f160f4ef6cde9072206de9b4bc63056" = "56fbe69519c300297319b99ddcb495318be8bd43087df15e8508ad93b7e520cf";
-    ${fileContinuityRevision} = fileContinuitySHA256;
   };
   nativeDirectSHA256 = nativeDirectProofs.${native.sourceRevision} or null;
   nativeTeamFallbackSHA256 = (nativeDirectProofs // {
@@ -339,7 +341,7 @@ assert if nativeDirectSHA256 != null then
     && lib.hasInfix nativeTeamFallbackMarker withNativeTeamGoalsAndDirect.postFixup
 else rejects withNativeDirect;
 assert !lib.hasInfix nativeFileContinuityMarker package.postFixup;
-assert if native.sourceRevision == fileContinuityRevision then
+assert if fileContinuitySHA256 != null then
   hasNativeFileContinuityProof withManagedSession
 else !lib.hasInfix nativeFileContinuityMarker withManagedSession.postFixup;
 assert !(lib.hasInfix nativeTeamFallbackMarker withManagedSession.postFixup ||

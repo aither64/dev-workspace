@@ -113,6 +113,13 @@ let
       fixedPrimarySelection = true;
       fileContinuity = true;
     };
+    "818e80c62557afc49fe7a10dd914990f54c2e908" = {
+      sha256 = "40f4f8207e5384ea2327300bc33e623002e89494d3b0f430f4c2d83c43229ef7";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+    };
   };
   nativeProof =
     if managedSessionPackage == null then { }
