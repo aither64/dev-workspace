@@ -572,7 +572,9 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   }));
   const history = {threadId, entries, status: "idle", hasOlder: false, olderCursor: null};
   const errors = [], irc = [];
-  let reads = 0, sessionReads = 0, allowRoom = true, deny = false, sessionMode = "rows", pending;
+  let reads = 0, sessionReads = 0, roomSequence = 40, roomMode = "", deny = false, sessionMode = "rows", pending;
+  page.setDefaultTimeout(5000);
+  await page.clock.install();
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/thread/page", async route => {
     assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
@@ -585,25 +587,15 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
   await page.route("**/queue", route => route.fulfill({json: []}));
   await page.route("**/team", route => {
-    const input = route.request().postDataJSON();
-    assert.equal(route.request().headers()["x-workspace-team-scope"], teamScope);
+    const request = route.request();
+    const input = request.postDataJSON();
+    assert.equal(request.headers()["x-workspace-team-scope"], teamScope);
     assert.equal(input.address, "lead");
     assert.equal(input.irc.generation, generation);
+    assert.notEqual(input.irc.route, "private");
     irc.push(input);
-    if (input.action === "irc-status") return route.fulfill({json: {boundary: "bound",
-      routes: [
-        {peer: "saved-private", token: "private", connected: true},
-        ...(allowRoom ? [{room: "#team", token: "shared", connected: true}] : []),
-      ],
-    }});
-    assert.equal(input.action, "irc-read");
-    assert.equal(input.irc.route, "shared");
-    assert.equal(input.irc.boundary, "bound");
-    const previous = input.irc.before === 2;
-    return route.fulfill({json: {boundary: "bound", before: previous ? 0 : 2, more: !previous,
-      rows: [{kind: "message", stream: turn, sequence: previous ? 1 : 2, seq: previous ? 1 : 2,
-        nick: "fixture-operator", text: previous ? "Earlier shared content" : "Latest shared content"}],
-    }});
+    return route.continue({headers: {...request.headers(), "X-Fixture-IRC-Sequence": String(roomSequence),
+      "X-Fixture-IRC-Mode": roomMode}});
   });
   await page.route("**/communication", route => {
     assert.equal(route.request().headers()["x-workspace-conversation-scope"], "fixture-contact-scope");
@@ -666,12 +658,84 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   await expect(send).toBeEnabled();
   assert.equal(await page.evaluate(() => window.retainedRow.isConnected), true);
 
-  await filter("Team").click();
-  await expect(rows).toHaveText(["Team · fixture-operatorLatest shared content"]);
-  await page.locator("#load-older").click();
-  await expect(rows).toHaveCount(2);
-  await expect(rows.first()).toContainText("Earlier shared content");
-  assert(irc.every(input => input.action === "irc-status" || input.irc.route === "shared"));
+  const older = page.locator("#load-older");
+  const roomMessages = rows.and(page.locator('[data-transcript-entry-key^="team-irc:"]'));
+  const roomRead = async (before, trigger) => {
+    const response = page.waitForResponse(response => response.url().endsWith("/team") &&
+      response.request().postDataJSON().action === "irc-read" && response.request().postDataJSON().irc.before === before);
+    await trigger();
+    const received = await response;
+    assert.equal(received.status(), 200);
+    const input = received.request().postDataJSON().irc;
+    assert.match(input.route, /^[0-9a-f]{64}$/);
+    assert.match(input.boundary, /^[0-9a-f]{64}$/);
+    assert.equal((await received.json()).boundary, input.boundary);
+    return input;
+  };
+  const refreshRoom = async () => {
+    await page.clock.fastForward(300);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  };
+  const captureAnchor = async index => roomMessages.nth(index).evaluate(async node => {
+    const transcript = document.getElementById("transcript");
+    transcript.scrollTop += node.getBoundingClientRect().top - transcript.getBoundingClientRect().top - 12;
+    await new Promise(requestAnimationFrame);
+    window.roomAnchor = node;
+    return node.getBoundingClientRect().top - transcript.getBoundingClientRect().top;
+  });
+  const assertAnchor = async offset => {
+    assert.equal(await page.evaluate(() => window.roomAnchor.isConnected), true);
+    const current = await page.evaluate(() => window.roomAnchor.getBoundingClientRect().top -
+      document.getElementById("transcript").getBoundingClientRect().top);
+    // Chromium rounds the applied scroll offset to CSS pixels.
+    assert(Math.abs(current - offset) <= 1, `Room anchor moved from ${offset} to ${current}`);
+  };
+  const atStart = await roomRead(0, () => filter("Team").click());
+  await expect(rows).toHaveCount(10);
+  await roomRead(31, () => older.click());
+  await expect(rows).toHaveCount(20);
+  await expect(rows.first()).toContainText("Shared content 21");
+  const teamOffset = await captureAnchor(3);
+
+  // A non-IRC journal append changes the signed boundary for the same route.
+  roomSequence = 41;
+  const rotated = await roomRead(0, refreshRoom);
+  assert.equal(rotated.route, atStart.route);
+  assert.notEqual(rotated.boundary, atStart.boundary);
+  await expect(older).toBeEnabled();
+  await expect(rows).toHaveCount(20);
+  await assertAnchor(teamOffset);
+  roomSequence = 42;
+  const olderBound = await roomRead(21, () => older.click());
+  assert.equal(olderBound.route, rotated.route);
+  assert.notEqual(olderBound.boundary, rotated.boundary);
+  await expect(rows).toHaveCount(30);
+  await expect(rows.first()).toContainText("Shared content 11");
+  await assertAnchor(teamOffset);
+
+  await roomRead(0, () => filter("All").click());
+  await expect(roomMessages).toHaveCount(30);
+  const allOffset = await captureAnchor(2);
+  roomSequence = 45;
+  const appended = await roomRead(0, refreshRoom);
+  assert.equal(appended.route, atStart.route);
+  assert.notEqual(appended.boundary, olderBound.boundary);
+  await expect(roomMessages).toHaveCount(35);
+  await expect(roomMessages.last()).toContainText("Shared content 45");
+  await assertAnchor(allOffset);
+  roomSequence = 58;
+  await roomRead(0, refreshRoom);
+  await expect(roomMessages).toHaveCount(45);
+  await expect(sourceNotice).toHaveText("Message or tool history is incomplete.");
+  await assertAnchor(allOffset);
+  // All shares the retained room rows. Team uses the fresh cutoff to fill
+  // the missing 46–48 from the actual Older response without duplicates.
+  await roomRead(0, () => filter("Team").click());
+  await roomRead(49, () => older.click());
+  await expect(rows).toHaveCount(48);
+  await expect(rows.filter({hasText: "Shared content 46"})).toHaveCount(1);
+  await expect(sourceNotice).toBeHidden();
+  assert(irc.every(input => input.action === "irc-status" || input.irc.route === atStart.route));
   await filter("Sessions").click();
   await expect(rows).toHaveText(/Retained session message/);
   await expect(sourceNotice).toHaveText("Live session messages are unavailable.");
@@ -687,14 +751,40 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   await expect.poll(() => sessionReads).toBe(beforeRefusal + 1);
   await expect(sourceNotice).toHaveText("Live session messages are unavailable.");
   await filter("Messages").click();
-  allowRoom = false;
+  roomMode = "closed";
   await filter("Team").click();
   await expect(sourceNotice).toHaveText("The team room is unavailable.");
   await expect(rows).toHaveCount(0);
-  allowRoom = true;
+  roomMode = "";
   await filter("Messages").click();
   await filter("Team").click();
-  await expect(rows).toHaveCount(1);
+  await expect(rows).toHaveCount(10);
+  await roomRead(49, () => older.click());
+  await expect(rows).toHaveCount(20);
+  roomMode = "stream-change";
+  roomSequence = 59;
+  await roomRead(0, refreshRoom);
+  await expect(rows).toHaveCount(10);
+  await expect(sourceNotice).toHaveText("Message or tool history is incomplete.");
+  await roomRead(50, () => older.click());
+  await expect(rows).toHaveCount(20);
+  roomMode = "reset";
+  roomSequence = 60;
+  await roomRead(0, refreshRoom);
+  await expect(rows).toHaveCount(10);
+  await expect(sourceNotice).toHaveText("Message or tool history is incomplete.");
+  roomMode = "replacement";
+  const replacement = await roomRead(0, () => older.click());
+  assert.notEqual(replacement.route, atStart.route);
+  await expect(rows).toHaveCount(10);
+  await expect(sourceNotice).toBeHidden();
+  roomMode = "denied";
+  await refreshRoom();
+  await expect(rows).toHaveCount(0);
+  await expect(sourceNotice).toHaveText("The team room is unavailable.");
+  roomMode = "";
+  await roomRead(0, refreshRoom);
+  await expect(rows).toHaveCount(10);
   await page.locator("#team").evaluate(node => { node.dataset.protectedTeam = "a".repeat(64); });
   await expect(rows).toHaveCount(0);
   await expect(sourceNotice).toHaveText("The team room is unavailable.");

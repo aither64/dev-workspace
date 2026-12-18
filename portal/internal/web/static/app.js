@@ -3706,24 +3706,35 @@
         action, address: "lead", irc: {generation: roomGeneration, ...extra},
       }, read.signal);
       try {
-        let selection = roomPage;
-        if (!olderPage) {
-          const status = await ask("irc-status");
-          if (!current()) return;
-          const routes = sharedTeamRoomRoutes(status.routes);
-          if (routes.length !== 1 || !routes[0].token || !status.boundary) throw new Error();
-          selection = {route: routes[0].token, boundary: status.boundary, before: 0};
-        }
-        const {route, boundary, before} = selection;
+        const status = await ask("irc-status");
+        if (!current()) return;
+        const routes = sharedTeamRoomRoutes(status.routes);
+        if (routes.length !== 1 || !routes[0].token || !status.boundary) throw new Error();
+        const route = routes[0].token, boundary = status.boundary;
+        const sameRoom = roomPage?.route === route;
+        // The boundary signs a specific journal watermark. Use the current
+        // status for each read, including Older on the same operator route.
+        const before = olderPage && sameRoom ? roomPage.before : 0;
         const result = await ask("irc-read", {route, boundary, before});
         if (!current()) return;
         read.signal.throwIfAborted();
         if (result.boundary !== boundary || !Array.isArray(result.rows) ||
             result.more && (!Number.isSafeInteger(result.before) || result.before <= 0 ||
               before && result.before >= before)) throw new Error();
+        const streams = new Set(result.rows.map(row => row.stream).filter(Boolean));
+        const stream = streams.size === 1 ? streams.values().next().value : "";
+        const incompletePage = result.streamReset || streams.size > 1 || result.rows.some(row => row.gap);
+        const changedStream = sameRoom && roomPage.stream && stream && roomPage.stream !== stream;
+        const interrupted = incompletePage || changedStream;
+        const continuing = sameRoom && !interrupted && (roomPage.stream !== "" || !roomRows.length);
+        const incomplete = "Message or tool history is incomplete.";
+        if (before && !continuing) {
+          roomPage.before = 0;
+          roomStatus = incomplete;
+          return;
+        }
         const previous = new Map(roomRows.map(row => [row.key, row.entry]));
-        const samePage = roomPage?.route === route && roomPage?.boundary === boundary;
-        const rows = new Map((samePage ? roomRows : []).map(row => [row.key, row]));
+        const rows = new Map((continuing ? roomRows : []).map(row => [row.key, row]));
         for (const row of result.rows) {
           if (!["message", "notice"].includes(row.kind)) continue;
           if (!/^[0-9a-f]{32}$/.test(row.stream) || !Number.isSafeInteger(row.sequence) || row.sequence <= 0 ||
@@ -3739,17 +3750,23 @@
         const anchor = transcript &&
           firstVisibleTranscriptRow(transcript, [...entries.children].filter(row => row.dataset.transcriptEntryKey));
         const offset = anchor?.getBoundingClientRect().top;
-        if (olderPage || !samePage) {
-          roomPage = {route, boundary, before: result.more ? result.before : 0};
-        }
+        const nextBefore = result.more ? result.before : 0;
+        const lastSeen = roomRows.at(-1)?.sequence || 0;
+        // If Newest has moved past the retained window, page back from its
+        // cutoff to fill the gap. Overlapping refreshes keep Older progress.
+        const disjoint = continuing && !before && lastSeen > 0 && nextBefore > lastSeen;
+        const gapFloor = (continuing ? roomPage.gapFloor : 0) || (disjoint ? lastSeen : 0);
+        const cursor = continuing && !before && !disjoint ? Math.min(roomPage.before, nextBefore) : nextBefore;
+        roomPage = {route, before: cursor, stream: incompletePage ? "" : stream || (continuing ? roomPage.stream : ""),
+          gapFloor: cursor > gapFloor ? gapFloor : 0};
         roomRows = next;
-        roomStatus = result.streamReset || result.rows.some(row => row.gap) ? "Message or tool history is incomplete." : "";
+        roomStatus = interrupted || roomPage.gapFloor ? incomplete : "";
         for (const name of ["all", "team"]) {
           const view = views.get(name);
-          if (!first && !olderPage && changed.size && view && !view.follows) view.unread = true;
+          if (!first && !before && changed.size && view && !view.follows) view.unread = true;
         }
         renderRows(changed, false);
-        if (!olderPage && (views.get(filter) || allView).follows) follow();
+        if (!before && (views.get(filter) || allView).follows) follow();
         else if (anchor?.isConnected) transcript.scrollTop += anchor.getBoundingClientRect().top - offset;
       } catch (_) {
         if (!current()) return;

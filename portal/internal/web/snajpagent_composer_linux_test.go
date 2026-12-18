@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -167,6 +168,10 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			})
 			return
 		}
+		if scenario == "tabs" && r.URL.Path == "/api/sessions/"+f.audience.receipt.Slug+"/team" {
+			serveTeamRoomBrowserPage(f, w, r)
+			return
+		}
 		if scenario == "public-v1" && r.URL.Path == "/codex/conversations/"+f.audience.receipt.Slug+"/thread/page" {
 			servePublicHistoryBrowserPage(t, f, w, r)
 			return
@@ -209,6 +214,72 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 		t.Fatalf("mounted protected composer: %v\n%s", err, output)
 	}
 	t.Log(strings.TrimSpace(string(output)))
+}
+
+// Sign the route and watermark separately as in the live IRC reader. The
+// browser test advances the fixture journal through unrelated and room events.
+func serveTeamRoomBrowserPage(f *protectedDirectHTTPFixture, w http.ResponseWriter, r *http.Request) {
+	var input teamRequestBody
+	generation := strings.Repeat("c", 32)
+	sequence, err := strconv.ParseUint(r.Header.Get("X-Fixture-IRC-Sequence"), 10, 64)
+	if err != nil || sequence < 40 || sequence > 70 || r.Method != http.MethodPost ||
+		r.Header.Get("X-Workspace-Team-Scope") != strings.Repeat("b", 64) ||
+		json.NewDecoder(r.Body).Decode(&input) != nil || input.Address != "lead" || input.IRC == nil ||
+		input.IRC.Generation != generation || input.IRC.Retained {
+		http.NotFound(w, r)
+		return
+	}
+	irc := input.IRC
+	room := sessionview.IRCRoute{Endpoint: "team/browser-fixture", Room: "#team", Identity: "operator"}
+	owner := f.host.owner
+	session := f.audience.handle.Conversation.Session
+	mode := r.Header.Get("X-Fixture-IRC-Mode")
+	if mode == "replacement" {
+		room.Endpoint += "-replacement"
+	}
+	watermark := sessionview.DirectWatermark{Sequence: sequence, End: sequence * 16, SHA256: snajpagentHistoryTestDigest}
+	route := f.server.signedSnajpagentIRC([]any{session, session.Incarnation, owner, generation, room})
+	boundary := f.server.signedSnajpagentIRC([]any{owner, generation, watermark})
+	w.Header().Set("Content-Type", "application/json")
+	if input.Action == "irc-status" {
+		routes := []snajpagentIRCRouteView{{Peer: "saved-private", Token: "private", Connected: true}}
+		if mode != "closed" {
+			routes = append(routes, snajpagentIRCRouteView{Room: room.Room, Token: route, Connected: true})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"routes": routes, "boundary": boundary})
+		return
+	}
+	if input.Action != "irc-read" || mode == "closed" || mode == "denied" || irc.Route != route || irc.Boundary != boundary || irc.Before > sequence {
+		http.NotFound(w, r)
+		return
+	}
+	last, stream := uint64(40), strings.Repeat("1", 32)
+	if sequence >= 45 {
+		last = sequence
+	}
+	if mode == "stream-change" || mode == "reset" {
+		stream = strings.Repeat("2", 32)
+	}
+	if irc.Before != 0 {
+		last = min(last, irc.Before-1)
+	}
+	first := uint64(1)
+	if last > 10 {
+		first = last - 9
+	}
+	page := sessionview.IRCPage{More: first > 1, StreamReset: mode == "reset"}
+	if page.More {
+		page.NextBefore = first
+	}
+	for seq := first; seq <= last; seq++ {
+		rowStream := stream
+		if page.StreamReset && seq != first {
+			rowStream = strings.Repeat("3", 32)
+		}
+		page.Rows = append(page.Rows, sessionview.IRCRow{Seq: seq, Sequence: seq, Stream: rowStream,
+			Kind: "message", Nick: "fixture-operator", Text: fmt.Sprintf("Shared content %02d", seq)})
+	}
+	_ = json.NewEncoder(w).Encode(snajpagentLiveIRCPage(page, boundary, true))
 }
 
 // Use the runtime History reader to project native rows and issue frozen cursors
