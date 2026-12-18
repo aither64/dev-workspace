@@ -431,6 +431,22 @@ func TestProtectedComposerHTTPRetainedFullQueue(t *testing.T) {
 	testProtectedComposerHTTP(t, "followUp", "future_turn_queued", "queue work", "retained-full", "")
 }
 
+func TestDisplayPairHoldsQueueForIncumbent(t *testing.T) {
+	services := SnajpagentNewServices{
+		PairedWriter:    &SnajpagentPairedWriter{PackageRoot: "/incumbent"},
+		HoldPairedQueue: true,
+	}
+	var lead sessionlaunch.LeadCustody
+	lead.Spec.Descriptor.AppStorePath = "/incumbent"
+	if services.composerEnqueueAllowed(lead) {
+		t.Fatal("the incumbent offered Queue without fixed-primary or fallback flags")
+	}
+	lead.Spec.Descriptor.AppStorePath = "/runtime"
+	if !services.composerEnqueueAllowed(lead) {
+		t.Fatal("the display pair held a separate runtime writer")
+	}
+}
+
 func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
 	t.Helper()
 	peer := newSnajpagentCompositionPeer()

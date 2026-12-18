@@ -26,6 +26,10 @@ func (s *portalServingSelection) includesPairedPackage(app string) bool {
 	return app != "" && (app == s.packageRoot || app == s.primaryPackage())
 }
 
+func (s *portalServingSelection) displayPair() bool {
+	return !s.useOwnWriter && s.packageRoot != filepath.Dir(filepath.Dir(s.executable))
+}
+
 func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

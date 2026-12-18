@@ -1245,6 +1245,10 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		BaseURL:      s.config.BaseURL,
 		CreationDate: time.Now().Format(time.DateOnly),
 	}
+	if installed != nil {
+		data.ProtectedAttachCLI = installed.AttachCLI
+		data.ProtectedAttachWorkspace = s.config.WorkspaceName
+	}
 	s.setSnajpagentTeamPage(ctx, req, &data, lead)
 	if data.ProtectedTeam {
 		data.CommunicationScope = PiConversationScope(lead.audience.handle.Conversation)

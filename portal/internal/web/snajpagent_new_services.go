@@ -63,6 +63,9 @@ type SnajpagentNewServices struct {
 	// RetainedPairedWriter qualifies the incumbent app for saved operations.
 	// Only PairedWriter can accept a new paired reservation.
 	RetainedPairedWriter *SnajpagentPairedWriter
+	// A display successor can supply an attach client for its admitted B pair.
+	AttachCLI       string
+	HoldPairedQueue bool
 	// CheckStop admits a fresh protected Stop. CheckStopRecovery admits only
 	// reconciliation of an exact retained Stop slot. Both are installed Web
 	// checks and grant nothing to CLI or legacy callers.

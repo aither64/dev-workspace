@@ -2177,7 +2177,9 @@ module DevWorkspaceHost
     def dispatch_serving_packages(entry, command)
       return [package_root, package_root] unless serving_declaration_present?
 
-      declaration, _, unit_file, unit_link = portal_serving_declaration(allow_own_writer: true)
+      declaration, _, unit_file, unit_link = portal_serving_declaration(
+        allow_paired_package: command == 'attach', allow_own_writer: true
+      )
       original = File.realpath(@profile)
       unless declaration['freshManagedNew'] && entry.fetch('name') == declaration.fetch('workspaceName') &&
              %w[attach worktree team archive delete revive list].include?(command)

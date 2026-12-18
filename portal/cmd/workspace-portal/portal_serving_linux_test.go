@@ -94,7 +94,7 @@ func TestPortalServingPackagePinsIncumbent(t *testing.T) {
 	incumbent := portalServingDeclaration{Schema: 1, WorkspaceName: options.workspaceName, WorkspaceRoot: options.workspace,
 		RuntimeRoot: runtime, Reader: reader, FreshManagedNew: true}
 	for _, name := range []string{
-		"exact", "ordinary", "display-child", "command", "wrong-cli", "missing-pair", "foreign-workspace", "foreign-runtime",
+		"exact", "ordinary", "display-child", "command", "attach", "wrong-cli", "missing-pair", "foreign-workspace", "foreign-runtime",
 		"missing-original-reader", "missing-display-reader", "invalid-display-reader", "without-intake",
 		"chained-pair", "self-pair", "runtime-pair",
 	} {
@@ -115,6 +115,10 @@ func TestPortalServingPackagePinsIncumbent(t *testing.T) {
 				selected.RuntimeRoot = web
 			case "display-child":
 				declaration.Reader = child
+			case "attach":
+				declaration.Reader = child
+				opts.devSession = ""
+				opts.pairedAttach = true
 			case "missing-original-reader":
 				selected.Reader = ""
 			case "missing-display-reader":
@@ -142,16 +146,16 @@ func TestPortalServingPackagePinsIncumbent(t *testing.T) {
 				}
 				return nil, os.ErrNotExist
 			}
-			allowServeOnly := name != "command" && name != "ordinary"
+			allowServeOnly := name != "command" && name != "attach" && name != "ordinary"
 			executable := filepath.Join(root, "bin", "workspace-portal")
 			got, err := readPortalServingPackage(opts, executable, allowServeOnly, read)
-			if name == "exact" || name == "ordinary" || name == "display-child" {
+			if name == "exact" || name == "ordinary" || name == "display-child" || name == "attach" {
 				if err != nil || got.packageRoot != paired || got.executable != executable ||
 					!got.freshManagedNew || got.reader != incumbent.Reader {
 					t.Fatalf("selected package was not the incumbent: %v", err)
 				}
 				want := ""
-				if name == "display-child" {
+				if name == "display-child" || name == "attach" {
 					want = child
 				}
 				if got.pairedReader != want {

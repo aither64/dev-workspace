@@ -350,6 +350,8 @@ type pageData struct {
 	Archived                     []session.Summary
 	ProtectedWorkLinks           []string
 	ProtectedNavigation          bool
+	ProtectedAttachCLI           string
+	ProtectedAttachWorkspace     string
 	WorkCount                    int
 	Session                      *session.Summary
 	Repositories                 []repository.Status

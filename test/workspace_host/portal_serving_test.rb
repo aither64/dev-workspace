@@ -120,12 +120,13 @@ class WorkspaceHostTest < Minitest::Test
       %w[install restore close-new].each do |command|
         assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, [command]) }
       end
-      assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, {'name' => 'fixture'}, 'team') }
+      entry = {'name' => 'fixture', 'root' => paths.fetch(:workspace), 'hostname' => 'fixture.workspace.example.test'}
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'attach'))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'team') }
 
       own_cli = File.join(web, 'bin/dev-session')
       own_reader = File.join(runtime, 'bin/snajpagent')
       own_writer = web_declaration.merge('reader' => own_reader, 'useOwnWriter' => true)
-      entry = {'name' => 'fixture', 'root' => paths.fetch(:workspace), 'hostname' => 'fixture.workspace.example.test'}
       File.write(web_marker, JSON.generate(own_writer))
       host.send(:run_selected_portal, ['fixture'])
       assert_equal(File.join(web, 'bin/workspace-portal'), execution.first)

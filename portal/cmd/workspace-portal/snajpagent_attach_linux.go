@@ -139,6 +139,7 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	install := o.install
+	install.pairedAttach = true
 	invocation := communicationAdmission{
 		options: communicationAdmissionOptions{packageRoot: install.packageRoot, profile: install.hostProfile, lockPath: install.transitionLock},
 		fd:      int(transition.Fd()), profile: o.profile, executable: executable,
