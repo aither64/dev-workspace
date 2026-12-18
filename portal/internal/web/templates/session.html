@@ -56,20 +56,8 @@
           {{if or .ProtectedPaging .ProtectedTeam}}<div id="history-controls" class="history-controls" hidden><button id="load-older" type="button" class="quiet" hidden>Load older</button><button id="repair-history" type="button" class="quiet" hidden>Retry history</button></div>{{end}}
           <div id="transcript" class="transcript"><div id="transcript-entries" role="log" aria-label="Conversation"><p class="empty">Loading conversation…</p></div></div>
         </div>
-        <div class="composer-context">
-          {{if .ProtectedComposer}}<div data-protected-lead-only>{{template "session-queue-panel" .}}{{template "session-queue-status" .}}</div>{{end}}
-          {{if .ProtectedActivity}}{{template "session-work-indicator" .}}{{end}}
-          {{if or .ProtectedPaging .ProtectedTeam}}{{template "session-new-output" .}}{{end}}
-          {{if .ProtectedPlan}}<div data-protected-lead-only>{{template "session-plan-actions" .}}</div>{{end}}
-        </div>
-        {{if or .ProtectedStop .ProtectedDirectKey}}<div data-protected-lead-only>
-          {{if .ProtectedStop}}<p id="message-stop-status" class="notice warning" role="status" hidden></p>{{end}}
-          {{if .ProtectedDirectKey}}
-            <p id="message-submission-status" class="notice warning" role="status" hidden></p>
-            {{if .ProtectedSend}}{{template "session-message-form" .}}{{else}}{{template "session-check-delivery" .}}{{end}}
-          {{end}}
-          {{if and .ProtectedStop (not .ProtectedSend)}}<div class="chat-actions">{{template "session-stop-control" .}}</div>{{end}}
-        </div>{{end}}
+        {{template "session-composer-context" .}}
+        {{if or .ProtectedStop .ProtectedDirectKey}}{{template "session-composer" .}}{{end}}
       </section>
       {{if .ProtectedTeam}}
       <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team" data-protected-team="{{.TeamOperatorScope}}">
@@ -262,23 +250,9 @@
         </div>
         {{if and (eq .SessionBackend "codex") .ConversationReady (not .PendingLifecycle)}}<p id="pending-status" class="lane-status" role="status" hidden><span>Loading requests…</span> <button id="pending-retry" type="button" class="quiet" hidden>Retry</button></p><div id="pending" class="pending"></div>{{end}}
         <section id="optional-questions" class="codex-question-panel" aria-label="Optional questions" hidden></section>
-        <div class="composer-context">
+        {{template "session-composer-context" .}}
         {{if and .ConversationReady (not .PendingLifecycle)}}
-        <div id="message-receipts" class="message-receipts" hidden></div>
-        {{template "session-queue-panel" .}}
-        {{if .ConversationInteractive}}{{template "session-queue-status" .}}{{end}}
-        {{end}}
-        {{template "session-work-indicator" .}}
-        {{template "session-new-output" .}}
-        {{if .ConversationInteractive}}
-        {{template "session-plan-actions" .}}
-        {{end}}
-        </div>
-        {{if and .ConversationReady (not .PendingLifecycle)}}
-        <p id="message-input-status" class="notice warning" role="status" hidden></p>
-        <p id="message-submission-status" class="notice warning" role="status" hidden></p>
-        <p id="message-stop-status" class="notice warning" role="status" hidden></p>
-          {{template "session-message-form" .}}
+          {{template "session-composer" .}}
           {{template "session-settings-popup" .}}
         {{end}}
       </section>
@@ -336,6 +310,8 @@
   </div>
   {{template "session-fork-dialog" .}}
   {{if .Session.Interactive}}{{template "session-plan-dialog" .}}{{end}}
+  {{end}}
+  {{if or (not .ProtectedLead) (not .LifecycleOnly)}}
   <dialog id="chat-image-dialog" aria-label="Expand image">
     <div class="message-image-actions">
       <a class="button-link icon-button" title="Download image" aria-label="Download image" download><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg></a>
@@ -470,22 +446,59 @@
 {{end}}
 
 
-{{define "session-check-delivery"}}<button id="message-check-delivery" type="button" class="quiet" data-max-message-bytes="{{.MaxMessageBytes}}" hidden>Check delivery</button>{{end}}
+{{define "session-check-delivery"}}<button id="message-check-delivery" type="button" class="quiet" data-max-message-bytes="{{.MaxMessageBytes}}" data-protected-lead-only hidden>Check delivery</button>{{end}}
 
 {{define "session-stop-control"}}<button id="interrupt" type="button" class="danger"{{if or .ProtectedStop (not .ConversationInteractive) .ConversationHeld}} disabled{{end}}>Stop</button>{{end}}
 
-{{define "session-message-form"}}
-          <form id="message-form" class="chat-form">
-          {{template "session-goal-strip" .}}
-          {{if .ProtectedDirectKey}}
-          <textarea name="message" required rows="3" maxlength="{{.MaxMessageBytes}}" aria-label="Message"{{if .ProtectedComposer}} placeholder="Send a message or steer the current turn…"{{end}}></textarea>
-          {{if .ProtectedAttachments}}<div id="message-uploads"></div>{{end}}
-          <div class="chat-actions"><div class="composer-actions">{{if .ProtectedAttachments}}<span id="message-upload-controls"></span>{{end}}<button id="message-send" type="submit" disabled>Send</button>{{if .ProtectedComposer}}<button id="message-queue" type="button" class="quiet" hidden disabled>Queue next</button>{{end}}{{template "session-goal-set" .}}{{template "session-check-delivery" .}}</div><div class="composer-controls">{{if or .ProtectedProviderSettings .ProtectedSettingsModel}}{{template "session-live-settings-trigger" .}}{{end}}{{if .ProtectedStop}}{{template "session-stop-control" .}}{{end}}</div></div>
-          {{else}}
-          <textarea name="message" required rows="3" maxlength="{{.MaxMessageBytes}}" placeholder="Send a message or steer the current turn…"></textarea>
-          <div id="message-uploads"></div>
-          <div class="chat-actions"><div class="composer-actions"><span id="message-upload-controls"></span><button id="message-send" type="submit" disabled>Send</button><button id="message-queue" type="button" class="quiet" hidden>Queue next</button>{{template "session-goal-set" .}}<div id="codex-mode" class="mode-toggle" aria-label="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} mode" hidden></div><span id="codex-mode-status" class="lane-status" role="status" hidden></span></div><div class="composer-controls">{{template "session-live-settings-trigger" .}}{{template "session-stop-control" .}}</div></div>
+{{define "session-composer-context"}}
+        <div class="composer-context">
+          {{if and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle)}}<div id="message-receipts" class="message-receipts" hidden></div>{{end}}
+          {{if or .ProtectedComposer (and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle))}}
+            {{template "session-queue-panel" .}}
+            {{if or .ProtectedComposer .ConversationInteractive}}{{template "session-queue-status" .}}{{end}}
           {{end}}
+          {{if or (not .ProtectedLead) .ProtectedActivity}}{{template "session-work-indicator" .}}{{end}}
+          {{if or (not .ProtectedLead) .ProtectedPaging .ProtectedTeam}}{{template "session-new-output" .}}{{end}}
+          {{if or .ProtectedPlan (and (not .ProtectedLead) .ConversationInteractive)}}{{template "session-plan-actions" .}}{{end}}
+        </div>
+{{end}}
+
+{{define "session-composer"}}
+        {{if not .ProtectedLead}}<p id="message-input-status" class="notice warning" role="status" hidden></p>{{end}}
+        {{if or (not .ProtectedLead) .ProtectedDirectKey}}<p id="message-submission-status" class="notice warning" role="status" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}></p>{{end}}
+        {{if or (not .ProtectedLead) .ProtectedStop}}<p id="message-stop-status" class="notice warning" role="status" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}></p>{{end}}
+        {{if or (not .ProtectedLead) .ProtectedSend}}
+          {{template "session-message-form" .}}
+        {{else}}
+          {{if .ProtectedDirectKey}}{{template "session-check-delivery" .}}{{end}}
+          {{if .ProtectedStop}}<div class="chat-actions" data-protected-lead-only>{{template "session-stop-control" .}}</div>{{end}}
+        {{end}}
+{{end}}
+
+{{define "session-message-form"}}
+        {{$attachments := or (not .ProtectedLead) .ProtectedAttachments}}
+        <form id="message-form" class="chat-form"{{if .ProtectedLead}} data-protected-lead-only{{end}}>
+          {{template "session-goal-strip" .}}
+          <textarea name="message" required rows="3" maxlength="{{.MaxMessageBytes}}" aria-label="Message"{{if or (not .ProtectedLead) .ProtectedComposer}} placeholder="Send a message or steer the current turn…"{{end}}></textarea>
+          {{if $attachments}}<div id="message-uploads"></div>{{end}}
+          <div class="chat-actions">
+            <div class="composer-actions">
+              {{if $attachments}}<span id="message-upload-controls"></span>{{end}}
+              <button id="message-send" type="submit" disabled>Send</button>
+              {{if or (not .ProtectedLead) .ProtectedComposer}}<button id="message-queue" type="button" class="quiet" hidden>Queue next</button>{{end}}
+              {{template "session-goal-set" .}}
+              {{if .ProtectedLead}}
+                {{template "session-check-delivery" .}}
+              {{else}}
+                <div id="codex-mode" class="mode-toggle" aria-label="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} mode" hidden></div>
+                <span id="codex-mode-status" class="lane-status" role="status" hidden></span>
+              {{end}}
+            </div>
+            <div class="composer-controls">
+              {{if or (not .ProtectedLead) .ProtectedProviderSettings .ProtectedSettingsModel}}{{template "session-live-settings-trigger" .}}{{end}}
+              {{if or (not .ProtectedLead) .ProtectedStop}}{{template "session-stop-control" .}}{{end}}
+            </div>
+          </div>
         </form>
 {{end}}
 
@@ -656,7 +669,7 @@
 {{end}}
 
 {{define "session-plan-actions"}}
-<section id="plan-actions" class="plan-actions" hidden>
+<section id="plan-actions" class="plan-actions" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}>
           <div class="plan-action-copy"{{if .ProtectedLead}} id="plan-review" hidden{{end}}><strong>Ready to implement this plan?</strong><p id="plan-help">Continue here or start a clean session with the exact plan.</p><p id="plan-status" role="status" hidden></p></div>
           {{if .ProtectedLead}}<button id="plan-select" class="quiet" type="button">Use latest answer as plan</button>{{end}}
           <div class="approval-actions"{{if .ProtectedLead}} id="plan-approved-actions" hidden{{end}}><button id="plan-implement-same" type="button">Implement here</button><button id="plan-implement-new" type="button" class="quiet"{{if .ProtectedLead}} hidden{{end}}>New session…</button><button id="plan-keep-planning" type="button" class="quiet">Keep planning</button></div>
@@ -726,7 +739,7 @@
 {{end}}
 
 {{define "session-queue-panel"}}
-        <section id="queue-panel" class="queue-panel" hidden>
+        <section id="queue-panel" class="queue-panel" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}>
           <div class="queue-heading"><h3>Queued messages</h3>{{if not .ProtectedLead}}<button id="queue-start" type="button" class="quiet">Start next</button>{{end}}</div>
           <p id="queue-wait" class="lane-status"></p>
           <ol id="queue-list"></ol>
@@ -734,7 +747,7 @@
 {{end}}
 
 {{define "session-queue-status"}}
-        <p id="queue-status" class="lane-status" role="status" hidden><span></span> <button id="queue-retry" type="button" class="quiet" hidden>Retry</button></p>
+        <p id="queue-status" class="lane-status" role="status" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}><span></span> <button id="queue-retry" type="button" class="quiet" hidden>Retry</button></p>
 {{end}}
 
 {{define "session-tab-settings"}}

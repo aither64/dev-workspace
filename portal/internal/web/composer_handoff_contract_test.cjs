@@ -69,7 +69,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
   vm.runInContext("(() => {"+section("  const renderThread = ", "    monitorView?.selectionChanged();")+"};\nglobalThis.observeThread=renderThread;})();",context);
   vm.runInContext("let draftGeneration = 0;\n" +
     section("  const markMessageOutcomeUnknown =", "  const recoverPlanAttempts =") +
-    section("    const dispatchThreadID =", "    textarea.addEventListener(\"keydown\"") +
+    section("    const dispatchThreadID =", "    bindComposerActions(form, listen") +
     "\nglobalThis.submit = submitMessage; globalThis.retry = retryMessageReceipt; globalThis.resend = resendMessageReceipt;", context);
   return {context, textarea, uploads, calls, records, queues, pendingMessages, failures, saved, queueSaved, readWakes,
     accept: async () => {const reply = held.shift(); reply.resolve({steered: true, clientUserMessageId: reply.id, turnId: "accepted"}); await settle();},

@@ -150,6 +150,14 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
 	portal := f.server.Handler()
 	web.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if scenario == "composer" && r.URL.Path == "/fixture/ordinary-composer" {
+			f.server.render(w, "session", pageData{
+				Session:        &session.Summary{Manifest: session.Manifest{Slug: "ordinary-fixture"}},
+				SessionBackend: "codex", HasConversation: true, ConversationReady: true,
+				ConversationInteractive: true, MaxMessageBytes: session.MaxMessageBytes,
+			})
+			return
+		}
 		if (scenario == "member" || scenario == "tabs") && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
 			f.server.render(w, "session", pageData{
 				Session:        &session.Summary{Manifest: session.Manifest{Slug: f.audience.receipt.Slug}},

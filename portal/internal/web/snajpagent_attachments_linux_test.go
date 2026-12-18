@@ -1052,11 +1052,11 @@ func TestProtectedAttachmentMountedBrowser(t *testing.T) {
 	f.reopenDirect(t)
 	pairedAttachmentFixture(t, f)
 	permissions := f.server.snajpagentHistory.services.protected
-	permissions.checkUpload = func(ctx context.Context) error { return ctx.Err() }
-	permissions.checkFileRecovery = func(ctx context.Context) error { return ctx.Err() }
-
+	pair := f.server.config.SnajpagentNew.PairedWriter
+	pair.CheckDirectUpload = func(ctx context.Context) error { return ctx.Err() }
+	pair.CheckFileRecovery = func(ctx context.Context) error { return ctx.Err() }
+	pair.CheckFileDownload = func(ctx context.Context) error { return ctx.Err() }
 	permissions.turns = true
-	permissions.checkFileDownload = func(ctx context.Context) error { return ctx.Err() }
 	var protectedRow atomic.Pointer[history.Row]
 	open := permissions.open
 	permissions.open = func(ctx context.Context, pool *history.HelperPool, req snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {

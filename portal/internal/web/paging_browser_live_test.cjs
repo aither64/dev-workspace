@@ -206,7 +206,8 @@ async function checkProtectedComposer(page, baseURL, slug) {
   let queued = [{id: "e".repeat(64), text: "literal <em>queued</em>", editable:true}];
   const turn = "d".repeat(32), threadId = "a".repeat(32);
   const firstPage = Promise.withResolvers();
-  let idle = false, measured = false, bound = false;
+  let idle = false, measured = false, bound = false, stopped = false;
+  const stops = [], finishStop = Promise.withResolvers();
   await page.setViewportSize({width: 390, height: 844});
   await page.clock.install();
   await page.route("**/thread/page", async route => {
@@ -228,7 +229,15 @@ async function checkProtectedComposer(page, baseURL, slug) {
     return route.fulfill({json: {threadId, currentState: idle ? "idle" : "working", observedAtMs,
       currentTurnId: idle ? "" : turn, ...timing}, headers: idle ? {} : {
       "X-Workspace-Queue-Frontier": "b".repeat(64), "X-Workspace-Steer-Frontier": "c".repeat(64),
+      ...(stopped ? {} : {"X-Workspace-Stop-Frontier": "d".repeat(32)}),
     }});
+  });
+  await page.route("**/interrupt", async route => {
+    const request = route.request();
+    stops.push({body: request.postDataJSON(), frontier: request.headers()["x-workspace-stop-frontier"]});
+    await finishStop.promise;
+    stopped = true;
+    return route.fulfill({json: {goalPaused: true, interrupted: true}});
   });
   await page.route("**/queue", async route => {
     switch (++queueReads) {
@@ -258,6 +267,33 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await page.goto(`${baseURL}/${slug}/`);
   const message = page.locator("#message-form textarea");
   const check = page.getByRole("button", {name: "Check delivery", exact:true});
+  const ordinary = await page.request.get(`${baseURL}/fixture/ordinary-composer`);
+  assert.equal(ordinary.status(), 200);
+  const controls = await page.evaluate(html => {
+    const formShape = doc => {
+      const form = doc.querySelector("#message-form");
+      const textarea = form.elements.message;
+      return {
+        label: textarea.getAttribute("aria-label"), placeholder: textarea.placeholder, rows: textarea.rows,
+        actions: [...form.querySelectorAll(".chat-actions button")].filter(button =>
+          ["message-send", "message-queue", "interrupt"].includes(button.id)).map(button => ({
+          id: button.id, type: button.type, style: button.className, parent: button.parentElement.className,
+        })),
+        statusSlots: ["message-submission-status", "message-stop-status"].map(id =>
+          doc.getElementById(id)?.getAttribute("role")),
+      };
+    };
+    return [formShape(document), formShape(new DOMParser().parseFromString(html, "text/html"))];
+  }, await ordinary.text());
+  assert.deepEqual(controls[0], controls[1]);
+  await expect(message).toHaveAccessibleName("Message");
+  await message.fill("Keep editing");
+  await message.press("Shift+Enter");
+  await expect(message).toHaveValue("Keep editing\n");
+  assert.equal(await message.evaluate(node => node.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "Enter", bubbles: true, cancelable: true, isComposing: true,
+  }))), true);
+  assert.equal(calls.length, 0, "Shift+Enter and IME confirmation did not submit");
   await expect(page.locator("body")).toHaveAttribute("data-protected-composer", "true");
   await expect(page.locator("#codex-status")).toHaveText("Working");
   await expect(page.locator("#codex-work-label")).toHaveText("Working");
@@ -337,8 +373,10 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await expect(panel).toBeHidden();
   assert.equal(calls[4].body.action, "withdraw");
   assert.equal(Object.hasOwn(calls[4].body, "message"), false);
-  await page.getByRole("button", {name:"Steer now", exact:true}).click();
+  await expect(page.getByRole("button", {name:"Steer now", exact:true})).toBeEnabled();
+  await message.press("Enter");
   await expect(message).toHaveValue("");
+  assert.equal(calls.length, 6, "Enter issued exactly one Steer");
   assert.equal(calls[5].frontier, "c".repeat(64));
   assert.equal(calls[5].body.delivery, "steer");
 
@@ -346,7 +384,17 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await page.clock.fastForward(5_100);
   await expect(page.locator("#codex-work-counts")).toHaveText("1 message · 2 tool calls");
   await expect(page.locator("#codex-work-elapsed")).toContainText("this turn");
+
+  const stop = page.locator("#interrupt");
+  await expect(stop).toBeEnabled();
+  await stop.click();
+  await expect(stop).toHaveText("Stopping…");
+  await expect(stop).toBeDisabled();
   idle = true;
+  finishStop.resolve();
+  await expect(stop).toHaveText("Stop");
+  await expect(page.locator("#message-stop-status")).toHaveText("Stop confirmed.");
+  assert.deepEqual(stops, [{body: {}, frontier: "d".repeat(32)}]);
   await page.clock.fastForward(5_100);
   await expect(page.locator("#codex-status")).toHaveText("Idle");
   await expect(page.locator("#codex-work-elapsed")).toContainText("idle");
@@ -357,6 +405,31 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await expect(page.locator("#transcript .message")).toHaveText("Tool started");
   await page.getByRole("tab", {name:"All", exact:true}).click();
   await expect(page.locator("#transcript .message")).toHaveCount(3);
+
+  const imageURL = "/fixture/composer-preview.png";
+  await page.route(`**${imageURL}`, route => route.fulfill({contentType: "image/png", body: Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRuoAAAAASUVORK5CYII=", "base64")}));
+  await page.evaluate(source => {
+    const row = document.querySelector("#transcript .message.agent");
+    row.classList.add("markdown");
+    const trigger = document.createElement("button");
+    trigger.className = "message-image-trigger";
+    trigger.type = "button";
+    trigger.setAttribute("aria-label", "Expand fixture image");
+    const image = document.createElement("img");
+    image.src = source;
+    image.alt = "Fixture image";
+    trigger.append(image);
+    row.append(trigger);
+  }, imageURL);
+  const trigger = page.getByRole("button", {name: "Expand fixture image"});
+  await trigger.click();
+  const viewer = page.getByRole("dialog", {name: "Expand image"});
+  await expect(viewer).toBeVisible();
+  await expect(viewer.getByAltText("Fixture image")).toHaveAttribute("src", imageURL);
+  await page.keyboard.press("Escape");
+  await expect(viewer).toBeHidden();
+  await expect(trigger).toBeFocused();
   assert.deepEqual(pageErrors, []);
 }
 
@@ -1249,12 +1322,13 @@ async function checkProtectedPlan(page, baseURL, slug) {
   } catch (error) {
     throw new Error(`Protected page responses: ${newest.join(", ")}. Browser errors: ${errors.join(", ")}.`, {cause: error});
   }
+  const message = page.locator("#message-form textarea");
+  await message.fill("Keep this independent draft");
   await expect(same).toBeHidden();
   await select.click();
   await expect(same).toBeFocused();
+  await expect(message).toBeHidden();
   assert.equal(calls.length, 0, "selection dispatched implementation");
-  const message = page.locator("#message-form textarea");
-  await message.fill("Keep this independent draft");
   await same.click();
   await expect(check).toBeEnabled();
   await check.click();
@@ -1306,6 +1380,8 @@ async function checkFileDelivery(page, baseURL, slug) {
     name: "fixture.txt", mimeType: "text/plain", buffer: Buffer.from("The original bytes"),
   });
   await expect(send).toBeEnabled();
+  await expect(page.locator("#message-uploads .codex-attachment")).toContainText("fixture.txt");
+  await expect(page.locator("#message-uploads .codex-attachment")).toContainText("Ready");
   await expect(page.getByRole("textbox", {name: "Message"})).toHaveValue("");
   const first = replyToMessage();
   await send.click();

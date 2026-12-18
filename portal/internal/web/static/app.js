@@ -213,31 +213,30 @@
     };
   };
   // Plan rendering and pending-request refreshes share one owner for the composer.
-  const createComposerView = (panel, form, pending) => {
-    const document = form.ownerDocument;
-    const chat = form.closest(".chat-panel");
-    const interrupt = form.querySelector("#interrupt");
-    const interruptHome = interrupt.parentElement;
-    let planVisible = false;
+  const createComposerView = (panel, form, pending, interrupt = form?.querySelector("#interrupt")) => {
+    const page = (form || interrupt || panel).ownerDocument;
+    const chat = form?.closest(".chat-panel");
+    const interruptHome = interrupt?.parentElement;
+    let planVisible = false, composerVisible = false;
     let interruptBusy = false;
 
-    const update = ({focusComposer = false, previousQuestion = null, previousFocus = document.activeElement} = {}) => {
+    const update = ({focusComposer = false, previousQuestion = null, previousFocus = page.activeElement} = {}) => {
       const question = pending?.querySelector(".question-approval");
       const showPlan = planVisible && !question;
-      const hideComposer = Boolean(question || showPlan);
+      const hideComposer = Boolean(question || showPlan && !composerVisible);
       const moveFocus = focusComposer || previousQuestion ||
-        (hideComposer && form.contains(previousFocus)) ||
-        (!showPlan && panel.contains(previousFocus));
-      if (hideComposer && !form.hidden) {
+        (hideComposer && form?.contains(previousFocus)) ||
+        (!showPlan && panel?.contains(previousFocus));
+      if (hideComposer && form && !form.hidden) {
         form.querySelectorAll(":popover-open").forEach((menu) => menu.hidePopover());
       }
       const interruptParent = question ? question.querySelector(".question-heading") : interruptHome;
-      if (interrupt.parentElement !== interruptParent) interruptParent.append(interrupt);
-      panel.hidden = !showPlan;
-      form.hidden = hideComposer;
-      chat.classList.toggle("plan-decision", showPlan);
-      if (previousFocus === interrupt && !interrupt.disabled && (question || !hideComposer)) {
-        if (document.activeElement !== interrupt) interrupt.focus();
+      if (interrupt && interrupt.parentElement !== interruptParent) interruptParent.append(interrupt);
+      if (panel) panel.hidden = !showPlan;
+      if (form) form.hidden = hideComposer;
+      chat?.classList.toggle("plan-decision", showPlan && hideComposer);
+      if (interrupt && previousFocus === interrupt && !interrupt.disabled && (question || !hideComposer)) {
+        if (page.activeElement !== interrupt) interrupt.focus();
       } else if (moveFocus) {
         const matchingQuestion = previousQuestion && [...pending.querySelectorAll(".question-approval")]
           .find((entry) => previousQuestion.dataset.promptKey ? entry.dataset.promptKey === previousQuestion.dataset.promptKey :
@@ -248,7 +247,7 @@
         const target = matchingControl || (question ?
           question.querySelector(".input-wizard input:checked:not(:disabled)") ||
             question.querySelector(".input-wizard input:not(:disabled), .input-wizard textarea:not(:disabled), .input-wizard button:not(:disabled)") :
-          showPlan ? panel.querySelector("#plan-keep-planning") || panel.querySelector(".approval-actions button:last-child") : form.querySelector("textarea"));
+          showPlan ? panel?.querySelector("#plan-keep-planning") || panel?.querySelector(".approval-actions button:last-child") : form?.querySelector("textarea"));
         target?.focus({preventScroll: true});
         if (matchingControl && previousFocus.selectionStart !== null && previousFocus.selectionStart !== undefined) {
           matchingControl.setSelectionRange(previousFocus.selectionStart, previousFocus.selectionEnd);
@@ -258,24 +257,27 @@
 
     return {
       restoreFocus(previousFocus, previousQuestion) {
-        if (document.activeElement === document.body) update({previousFocus, previousQuestion});
+        if (page.activeElement === page.body) update({previousFocus, previousQuestion});
       },
       setInterruptEnabled(enabled) {
-        const wasFocused = document.activeElement === interrupt;
+        if (!interrupt) return;
+        const wasFocused = page.activeElement === interrupt;
         interrupt.disabled = !enabled || interruptBusy;
         if (wasFocused && !enabled) update({focusComposer: true});
       },
       setInterruptPending(pending) {
+        if (!interrupt) return;
         interruptBusy = pending;
         interrupt.textContent = pending ? "Stopping…" : "Stop";
         if (pending) interrupt.disabled = true;
       },
-      setPlanVisible(visible, focusComposer = false) {
+      setPlanVisible(visible, focusComposer = false, keepComposer = false) {
         planVisible = visible;
+        composerVisible = keepComposer;
         update({focusComposer});
       },
       replacePending(entries) {
-        const previousFocus = document.activeElement;
+        const previousFocus = page.activeElement;
         const previousQuestion = pending.contains(previousFocus) ? previousFocus.closest(".question-approval") : null;
         pending.replaceChildren(...entries);
         update({previousFocus, previousQuestion});
@@ -295,6 +297,60 @@
   const shouldSubmitMessage = (event) => (
     event.key === "Enter" && !event.shiftKey && !event.isComposing
   );
+  const bindComposerActions = (form, listen, {canSubmitFromKeyboard, submit, queue}) => {
+    listen(form.elements.message, "keydown", event => {
+      if (!shouldSubmitMessage(event)) return;
+      event.preventDefault();
+      if (canSubmitFromKeyboard()) form.requestSubmit();
+    });
+    listen(form, "submit", event => { event.preventDefault(); void submit(); });
+    listen(form.querySelector("#message-queue"), "click", queue);
+  };
+  const mountComposerUploads = (form, assets, options) => {
+    const root = form.querySelector("#message-uploads");
+    return root ? assets.mountUploads(root, {
+      dropTarget: form, pasteTarget: form.elements.message,
+      controlsRoot: form.querySelector("#message-upload-controls"), ...options,
+    }) : null;
+  };
+  const renderComposerActions = (send, queue, {steering, sendEnabled, queueVisible, queueEnabled, queueTitle = ""}) => {
+    if (send) {
+      const label = messageActionLabel(steering);
+      if (send.textContent !== label) send.textContent = label;
+      send.disabled = !sendEnabled;
+    }
+    if (queue) {
+      queue.hidden = !queueVisible;
+      queue.disabled = !queueEnabled;
+      queue.title = queueTitle;
+    }
+  };
+  const renderComposerStatus = (element, message, warning = false) => {
+    if (!element) return;
+    element.textContent = message;
+    element.classList.toggle("warning", warning);
+    element.hidden = !message;
+  };
+  const queuedMessageRow = (page, message) => {
+    const row = page.createElement("li"), text = page.createElement("span");
+    text.textContent = message;
+    row.append(text);
+    return {row, text};
+  };
+  const queuedMessageControl = (page, label, action) => {
+    const button = page.createElement("button");
+    button.type = "button";
+    button.className = "quiet queue-remove";
+    button.textContent = label;
+    button.addEventListener("click", action);
+    return button;
+  };
+  const renderQueueReadStatus = (notice, retry, state) => {
+    notice.hidden = retry.hidden = !state.warning;
+    notice.querySelector("span").textContent = state.warning ? state.hasValue ?
+      "Queued messages could not be refreshed. The last result may be out of date." :
+      "Queued messages could not be loaded." : "";
+  };
   const shouldFollowTranscript = (element, threshold = 48) => (
     element.scrollHeight - element.clientHeight - element.scrollTop <= threshold
   );
@@ -1944,11 +2000,7 @@
     const store = assets.createDurableAttemptStore?.({storage, key: `workspace-portal.protected-direct.${key}`, decode});
     let attempts = store?.load(), attempt = attempts?.[0] || null;
     let blocked = !attempts, active = null, draftGeneration = 0, uploads = null;
-    const show = (message, warning = Boolean(message)) => {
-      notice.textContent = message;
-      notice.hidden = !message;
-      notice.classList.toggle("warning", warning);
-    };
+    const show = (message, warning = Boolean(message)) => renderComposerStatus(notice, message, warning);
     if (blocked && form) show(storageError);
     else if (attempt) {
       if (textarea && !textarea.value && !attempt.action && !attempt.plan) textarea.value = attempt.message;
@@ -1962,13 +2014,13 @@
         const available = !blocked && !attempt && !active && currentScope() && text !== null;
         const direct = frontier(), offers = composerOffers?.() || {};
         textarea.required = count === 0;
-        send.textContent = offers.steer ? "Steer now" : "Send";
-        send.disabled = !available || (offers.steer ? count !== 0 : !direct) ||
-          (!text && !count) || uploads?.ready() === false;
-        if (queue) {
-          queue.hidden = !offers.followUp;
-          queue.disabled = !available || count !== 0 || !text || !offers.followUp;
-        }
+        renderComposerActions(send, queue, {
+          steering: Boolean(offers.steer),
+          sendEnabled: available && (offers.steer ? count === 0 : Boolean(direct)) &&
+            Boolean(text || count) && uploads?.ready() !== false,
+          queueVisible: Boolean(offers.followUp),
+          queueEnabled: available && count === 0 && Boolean(text && offers.followUp),
+        });
       }
       for (const control of page.querySelectorAll?.("[data-protected-queue-mutation], [data-protected-plan-mutation]") || []) {
         control.disabled = blocked || Boolean(attempt || active) || !currentScope();
@@ -2062,20 +2114,15 @@
       }
     };
     textarea?.addEventListener("input", () => { draftGeneration++; update(); });
-    textarea?.addEventListener("keydown", event => {
-      if (!shouldSubmitMessage(event)) return;
-      event.preventDefault();
-      if (!send.disabled) form.requestSubmit();
+    if (form) bindComposerActions(form, (target, type, listener) => target?.addEventListener(type, listener), {
+      canSubmitFromKeyboard: () => !send.disabled,
+      submit: () => submit(false), queue: () => submit(false, "followUp"),
     });
-    form?.addEventListener("submit", event => { event.preventDefault(); void submit(false); });
-    queue?.addEventListener("click", () => { void submit(false, "followUp"); });
     check.addEventListener("click", () => { void submit(true); });
-    const uploadRoot = page.getElementById("message-uploads");
-    if (form && uploadRoot && uploadClient) uploads = assets.mountUploads(uploadRoot, {
-      client: uploadClient, dropTarget: form, pasteTarget: textarea,
-      controlsRoot: page.getElementById("message-upload-controls"),
+    if (form && uploadClient) uploads = mountComposerUploads(form, assets, {
+      client: uploadClient,
       storageKey: `workspace-portal.protected-uploads.${key}`,
-      onChange: () => { update(); },
+      onChange: update,
     });
     update();
     return {update, pause, mutateQueue: mutation => submit(false, "", mutation),
@@ -2359,11 +2406,9 @@
       notice.hidden = !text;
       retry.hidden = !retryable;
     };
-    const queueNotice = () => refreshNotice ||= assets.createRefreshNotice({document: page, window: browser, render: state => {
-      show(state.warning ? state.hasValue ?
-        "Queued messages could not be refreshed. The last result may be out of date." :
-        "Queued messages could not be loaded." : "", state.warning);
-    }});
+    const queueNotice = () => refreshNotice ||= assets.createRefreshNotice({document: page, window: browser,
+      render: state => renderQueueReadStatus(notice, retry, state),
+    });
     const resetNotice = () => {
       refreshNotice?.destroy();
       refreshNotice = null;
@@ -2374,18 +2419,12 @@
       const staleEdit = editing && !entries.some(entry => entry.id === editing.id);
       const rows = staleEdit ? [...entries, {id: editing.id, text: "", editable: false, stale: true}] : entries;
       for (const entry of rows) {
-        const row = page.createElement("li"), text = page.createElement("span");
+        const {row, text} = queuedMessageRow(page, entry.text || "Queued input");
         const actions = page.createElement("div");
         actions.className = "approval-actions";
-        text.textContent = entry.text || "Queued input";
-        row.append(text);
         const control = (label, run) => {
-          const button = page.createElement("button");
-          button.type = "button";
-          button.className = "quiet queue-remove";
+          const button = queuedMessageControl(page, label, run);
           if (label !== "Cancel") button.dataset.protectedQueueMutation = "";
-          button.textContent = label;
-          button.addEventListener("click", run);
           actions.append(button);
           return button;
         };
@@ -2411,7 +2450,8 @@
         if (canWrite && !entry.stale) {
           control("Remove", () => composer()?.mutateQueue({action: "withdraw", selection: entry.id, message: ""}));
         }
-        if (actions.childElementCount) row.append(actions);
+        if (actions.childElementCount === 1) row.append(actions.firstElementChild);
+        else if (actions.childElementCount) row.append(actions);
         list.append(row);
       }
       panel.hidden = rows.length === 0;
@@ -3154,18 +3194,15 @@
     };
   };
 
-  const mountProtectedStop = ({page, browser, client, currentScope, canStop = currentScope, consume, refresh, setComposerOffers, onActivity}) => {
+  const mountProtectedStop = ({page, browser, client, view, currentScope, canStop = currentScope, consume, refresh, setComposerOffers, onActivity}) => {
     const button = page.getElementById("interrupt");
     const notice = page.getElementById("message-stop-status");
     const display = mountProtectedLeadActivity({page, browser, currentScope});
     if (!client.activity || !button && !display && !setComposerOffers) return null;
     let frontier = "", reading = null, stopping = null, timer = null, lastRead = -Infinity;
-    const update = () => { if (button) button.disabled = !canStop() || !frontier || Boolean(stopping); };
+    const update = () => view?.setInterruptEnabled(canStop() && Boolean(frontier) && !stopping);
     const show = (message, failed = false) => {
-      if (!notice || !currentScope()) return;
-      notice.textContent = message;
-      notice.className = failed ? "notice warning" : "notice";
-      notice.hidden = !message;
+      if (currentScope()) renderComposerStatus(notice, message, failed);
     };
     const cancelTimer = () => { if (timer !== null) browser.clearTimeout(timer); timer = null; };
     const schedule = delay => {
@@ -3215,7 +3252,7 @@
       stopping = request;
       consume();
       update();
-      button.textContent = "Stopping…";
+      view?.setInterruptPending(true);
       show("Stopping…");
       try {
         const result = await client.interrupt(selection, AbortSignal.any([request.signal, AbortSignal.timeout(35000)]));
@@ -3227,7 +3264,7 @@
       } finally {
         if (stopping !== request) return;
         stopping = null;
-        button.textContent = "Stop";
+        view?.setInterruptPending(false);
         update();
         if (currentScope()) refresh();
       }
@@ -3245,13 +3282,13 @@
       stopping?.abort();
       stopping = null;
       frontier = "";
-      if (button) button.textContent = "Stop";
+      view?.setInterruptPending(false);
       display?.clear();
       update();
     }};
   };
 
-  const mountProtectedPlan = ({page, browser, assets, request, client, key, currentScope, composer}) => {
+  const mountProtectedPlan = ({page, browser, assets, request, client, key, view, currentScope, composer}) => {
     const panel = page.getElementById("plan-actions");
     const select = page.getElementById("plan-select");
     if (!panel || !select) return null;
@@ -3276,7 +3313,9 @@
     let pending = store?.load()?.[0] || null;
     same.dataset.protectedPlanMutation = "";
     const render = () => {
-      panel.hidden = !currentScope() || (!pending && (!offer || offer.key === dismissed));
+      const visible = currentScope() && Boolean(pending || offer && offer.key !== dismissed);
+      if (view) view.setPlanVisible(visible, false, !selected);
+      else panel.hidden = !visible;
       select.hidden = Boolean(selected || pending || !offer || offer.key === dismissed);
       review.hidden = approvals.hidden = !selected && !pending;
       same.hidden = !selected?.same || Boolean(pending);
@@ -3520,7 +3559,11 @@
     const activeConversation = () => !retired && currentScope() && (conversationPanel?.classList.contains("active") ?? true);
     const leadConversation = () => !member && activeConversation();
     const currentHistoryScope = activeConversation;
-    const planView = mountProtectedPlan({page, browser, assets, request, client, key: directKey || scope, currentScope: leadConversation, composer: () => composer});
+    const composerForm = page.getElementById("message-form"), interrupt = page.getElementById("interrupt");
+    const composerView = (composerForm || interrupt) ?
+      createComposerView(page.getElementById("plan-actions"), composerForm, null, interrupt) : null;
+    const planView = mountProtectedPlan({page, browser, assets, request, client, view: composerView,
+      key: directKey || scope, currentScope: leadConversation, composer: () => composer});
     const invalidateHistoryOffer = () => {
       displayedFrontier = "";
       planView?.clear();
@@ -4118,7 +4161,7 @@
       if (row?.address !== selected.address || row.snapshot?.threadId !== selected.scope) throw new Error("Conversation backend is unavailable");
       return {...row.snapshot, [protectedControllerAttached]: result[protectedControllerAttached]};
     }};
-    stop = mountProtectedStop({page, browser, client: activityClient || client, currentScope: activeConversation,
+    stop = mountProtectedStop({page, browser, client: activityClient || client, view: composerView, currentScope: activeConversation,
       canStop: leadConversation, consume, refresh: () => sync?.retry(),
       setComposerOffers: composerEnabled ? setComposerOffers : null, onActivity: snapshot => {
         if (member) return;
@@ -4310,7 +4353,7 @@
       member = address === "lead" ? null : {address, scope: memberScopes.get(address)};
       page.dispatchEvent(new browser.CustomEvent("session-transcript-filter-change", {detail: member ? "" : filter}));
       if (memberSelect) memberSelect.value = address;
-      for (const control of conversationPanel?.querySelectorAll?.("[data-protected-lead-only]") || []) control.hidden = Boolean(member);
+      conversationPanel?.toggleAttribute("data-protected-member", Boolean(member));
       if (forkOpen) forkOpen.hidden = Boolean(member);
       if (forkOnlyMenu) forkOnlyMenu.hidden = Boolean(member);
       if (forkDialog?.open) forkDialog.close();
@@ -5030,7 +5073,7 @@
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       workspaceArchivePresentation, automaticReasoningLabel, createRequest, createSessionClient, createCodexLimitsReader, createScopedProviderReader, autoArchivePresentation, archiveFailurePresentation,
-      currentCompletedPlan, planIdentity, planActionContext, pendingPlanImplementation, planRecoveryRequest, recoveryInputState, stopOutcomeMessage, createThreadStatusBadge, createComposerView,
+      currentCompletedPlan, planIdentity, planActionContext, pendingPlanImplementation, planRecoveryRequest, recoveryInputState, stopOutcomeMessage, createThreadStatusBadge, createComposerView, renderComposerStatus,
       createPromptSnooze, promptIdentity, promptDraftKey, respondWithRecovery, autoResolutionLabel, beforeRequestInputAction, clearThreadStorage,
       configureDurableAttemptStore,
       deleteQueueAttempt, deleteRequestInputDraft, deleteSendAttempt,
@@ -5068,23 +5111,6 @@
   const body = document.body;
   const positionSidebarMenu = mountSessionActions(document, window);
   const narrowSidebar = globalThis.matchMedia("(max-width: 760px)");
-  if (body.hasAttribute("data-protected-lead")) {
-    const updateSidebar = () => {
-      body.classList.toggle("compact-sidebar", narrowSidebar.matches);
-      positionSidebarMenu();
-    };
-    narrowSidebar.addEventListener("change", updateSidebar);
-    updateSidebar();
-    const request = createRequest(globalThis.fetch.bind(globalThis));
-    if (body.hasAttribute("data-protected-lifecycle")) {
-      mountSessionLifecycle({body, client: createSessionClient(body.dataset.session, request), protectedSession: true});
-    }
-    if (!body.hasAttribute("data-lifecycle-only")) {
-      mountProtectedLeadConversation({body, page: document, browser: window, assets: conversationAssets,
-        request, fetchRequest: globalThis.fetch.bind(globalThis)});
-    }
-    return;
-  }
   const imageDialog = document.getElementById("chat-image-dialog");
   const resetImageViewer = () => {
     if (!imageDialog) return;
@@ -5114,6 +5140,23 @@
       }
     });
     addEventListener("pagehide", resetImageViewer);
+  }
+  if (body.hasAttribute("data-protected-lead")) {
+    const updateSidebar = () => {
+      body.classList.toggle("compact-sidebar", narrowSidebar.matches);
+      positionSidebarMenu();
+    };
+    narrowSidebar.addEventListener("change", updateSidebar);
+    updateSidebar();
+    const request = createRequest(globalThis.fetch.bind(globalThis));
+    if (body.hasAttribute("data-protected-lifecycle")) {
+      mountSessionLifecycle({body, client: createSessionClient(body.dataset.session, request), protectedSession: true});
+    }
+    if (!body.hasAttribute("data-lifecycle-only")) {
+      mountProtectedLeadConversation({body, page: document, browser: window, assets: conversationAssets,
+        request, fetchRequest: globalThis.fetch.bind(globalThis)});
+    }
+    return;
   }
   const codexBackend = body.dataset.sessionBackend === "codex";
   const piBackend = body.dataset.sessionBackend === "pi";
@@ -8767,12 +8810,7 @@
   ) : null;
   const stopFeedback = document.getElementById("message-stop-status");
   let stopNotice = null;
-  const showStopFeedback = (message, failed = false) => {
-    if (!stopFeedback) return;
-    stopFeedback.textContent = message;
-    stopFeedback.className = failed ? "notice warning" : "notice";
-    stopFeedback.hidden = !message;
-  };
+  const showStopFeedback = (message, failed = false) => renderComposerStatus(stopFeedback, message, failed);
   let sync = null;
   let transcriptInitialized = false;
   const pagingHelpersAvailable = hasTranscriptPagingHelpers(conversationAssets);
@@ -9408,10 +9446,15 @@
     const sendButton = document.getElementById("message-send");
     const queueButton = document.getElementById("message-queue");
     const inputReady = portalDeliverySupported ? portalDeliveryReady() : canSubmitExplicitInput();
-    if (sendButton) { sendButton.textContent = messageActionLabel(threadActive && (!piBackend || piInputDeliverySupported || portalDeliverySupported)); sendButton.disabled = !inputReady || !composerReady || !composerUploadReady || liveSettingsSaving; }
     const daybreakOn = codexBackend && currentThreadId === daybreakThread && currentDaybreak === "on";
-    if (queueButton) queueButton.disabled = daybreakOn || !inputReady || !composerReady || !composerUploadReady || liveSettingsSaving;
-    if (queueButton) { queueButton.textContent = "Queue next"; queueButton.title = daybreakOn ? "Daybreak requires a direct send." : ""; queueButton.hidden = !threadActive || (portalDeliverySupported ? !portalDeliveryMetadata?.deliveryModes?.includes("followUp") : piBackend && !piInputDeliverySupported); }
+    const ready = inputReady && composerReady && composerUploadReady && !liveSettingsSaving;
+    renderComposerActions(sendButton, queueButton, {
+      steering: threadActive && (!piBackend || piInputDeliverySupported || portalDeliverySupported),
+      sendEnabled: ready,
+      queueEnabled: !daybreakOn && ready,
+      queueVisible: threadActive && (portalDeliverySupported ? portalDeliveryMetadata?.deliveryModes?.includes("followUp") : !piBackend || piInputDeliverySupported),
+      queueTitle: daybreakOn ? "Daybreak requires a direct send." : "",
+    });
     if (queueStart) queueStart.disabled = daybreakOn || !interactive || threadActive || queueStartInFlight || liveSettingsSaving;
     composerView?.setInterruptEnabled(interactive && !executionHeld && (threadActive || goalView?.hasActiveGoal()) && (codexBackend || composerReady) && (client.isCurrentConversation?.() ?? true));
     const inputStatus = document.getElementById("message-input-status");
@@ -10515,14 +10558,8 @@
       held: executionHeld, active: threadActive, interactive, blocking: actionablePrompts().some(entry => entry.isBlocking),
     }) : "";
     for (const entry of entries) {
-      const item = document.createElement("li");
-      const text = document.createElement("span");
-      text.textContent = entry.displayText ?? entry.text ?? "Queued input";
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "quiet queue-remove";
-      remove.textContent = "Remove";
-      remove.addEventListener("click", async () => {
+      const {row} = queuedMessageRow(document, entry.displayText ?? entry.text ?? "Queued input");
+      const remove = queuedMessageControl(document, "Remove", async () => {
         remove.disabled = true;
         try {
           await client.deleteQueued(entry.id);
@@ -10533,9 +10570,9 @@
           remove.disabled = false;
         }
       });
-      item.append(text, remove);
-      if (entry.attachments?.length) item.append(conversationAssets.renderAttachments(entry.attachments));
-      queueList.append(item);
+      row.append(remove);
+      if (entry.attachments?.length) row.append(conversationAssets.renderAttachments(entry.attachments));
+      queueList.append(row);
     }
     queuePanel.hidden = entries.length === 0;
     if (queueStart) {
@@ -10549,11 +10586,7 @@
   const queueRetry = document.getElementById("queue-retry");
   const queueNotice = conversationAssets.createRefreshNotice({render: state => {
     if (!queueStatus || !queueRetry) return;
-    queueStatus.hidden = !state.warning;
-    queueStatus.querySelector("span").textContent = state.warning ? state.hasValue ?
-      "Queued messages could not be refreshed. The last result may be out of date." :
-      "Queued messages could not be loaded." : "";
-    queueRetry.hidden = !state.warning;
+    renderQueueReadStatus(queueStatus, queueRetry, state);
   }});
   let queueRead = null, queueRerun = false, queueRetryTimer = null, queueRetryDelay = refreshPolicy.retryInitialMs;
   const refreshQueue = (force = false, manual = false) => {
@@ -10781,17 +10814,16 @@
       if (operation !== latestSubmission) return;
     } else if (!identity.id || ["conversationID", "threadID", "id", "action"].some(key => submissionFailure[key] !== identity[key])) return;
     submissionFailure = null;
-    submissionStatus.hidden = true;
-    submissionStatus.textContent = "";
+    renderComposerStatus(submissionStatus, "");
   };
   const showSubmissionFailure = (error, identity, operation = null) => {
     if (client.isCurrentConversation && !client.isCurrentConversation()) return;
     if (!submissionStatus || identity.conversationID !== conversationID || identity.threadID !== currentThreadId) return;
     if (operation && operation !== latestSubmission) return;
     submissionFailure = {...identity};
-    submissionStatus.textContent = error.piTerminal ? "Pi did not accept this message. Edit the message or choose Send as new message." : error.deliveryConfirmed ? "Sent; delivery status could not be saved. Use Retry saving to continue." :
+    const message = error.piTerminal ? "Pi did not accept this message. Edit the message or choose Send as new message." : error.deliveryConfirmed ? "Sent; delivery status could not be saved. Use Retry saving to continue." :
       conversationAssets.submissionFailurePresentation?.(error).message || error.message || "Delivery could not be confirmed. Retry the original message to check its status.";
-    submissionStatus.hidden = false;
+    renderComposerStatus(submissionStatus, message, true);
   };
   const form = document.getElementById("message-form");
   if (piBackend && form) {
@@ -10825,14 +10857,12 @@
     const textarea = form.elements.message;
     let draftGeneration = 0;
     listen(textarea, "input", () => { ++draftGeneration; });
-    if (codexBackend || piBackend) composerUploads = conversationAssets.mountUploads(document.getElementById("message-uploads"), {
+    if (codexBackend || piBackend) composerUploads = mountComposerUploads(form, conversationAssets, {
       ...(piBackend ? {client:conversationAssets.createUploadClient(`/uploads/s-${encodeURIComponent(conversationID)}`, {fetch:piPageScope.fetch, XMLHttpRequest:piPageScope.uploadXMLHttpRequest()})} : {}),
-      basePath: `/uploads/s-${encodeURIComponent(conversationID)}`, dropTarget: form, pasteTarget: textarea,
-      controlsRoot: document.getElementById("message-upload-controls"),
+      basePath: `/uploads/s-${encodeURIComponent(conversationID)}`,
       storageKey: `workspace-portal.upload-draft.${slug}.${currentThreadId}`,
       onChange: ({ready, count}) => { composerUploadReady = ready; textarea.required = !count; updateMessageActions(); },
     });
-    const queueButton = document.getElementById("message-queue");
     const interruptButton = document.getElementById("interrupt");
     let queueAttemptStorage = null;
     try { queueAttemptStorage = piBackend ? scopedConversationStorage(globalThis.localStorage, piPageScope.scope) : globalThis.localStorage; } catch (_error) {}
@@ -11352,19 +11382,10 @@
       scheduleRefresh(0);
       void messageDispatcher.drain(true);
     };
-    const keydown = event => {
-      if (!shouldSubmitMessage(event)) return;
-      event.preventDefault();
-      if (!textarea.value.trim() && !(composerUploads?.count() || 0)) return;
-      form.requestSubmit();
-    };
-    textarea.addEventListener("keydown", keydown);
-    if (piBackend) removals.push(() => textarea.removeEventListener("keydown", keydown));
-    listen(form, "submit", async (event) => {
-      event.preventDefault();
-      await submitMessage(false);
+    bindComposerActions(form, listen, {
+      canSubmitFromKeyboard: () => Boolean(textarea.value.trim() || composerUploads?.count()),
+      submit: () => submitMessage(false), queue: () => submitMessage(true),
     });
-    listen(queueButton, "click", () => submitMessage(true));
     listen(interruptButton, "click", async () => {
       if (!dispatchCurrent() || interruptButton.disabled || piBackend && (!interactive || executionHeld)) return;
       const notice = stopNotice = {threadId: currentThreadId, turnId: latestThreadPayload?.latestTurnId, continued: false, confirmed: false};

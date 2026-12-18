@@ -450,6 +450,7 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .sidebar-actions > .badge { align-self: start; margin: .3rem .5rem; }
 .workspace-shell > .page { width: 100%; max-width: none; margin: 0; min-width: 0; min-height: 0; }
 .session-page > .notice { flex: none; margin: .6rem .8rem 0; }
+[data-protected-member] [data-protected-lead-only] { display: none; }
 .composer-context { flex: none; max-height: min(34dvh, 22rem); overflow-y: auto; overscroll-behavior: contain; }
 .composer-context > :last-child { margin-bottom: .6rem; }
 .codex-work { margin: .5rem 0; }

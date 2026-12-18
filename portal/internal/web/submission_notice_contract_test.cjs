@@ -11,10 +11,10 @@ const section = (start, end) => {
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function fixture(options = {}) {
   let observation; const ackResults=[];
-  const status = {hidden:true, textContent:""}, records = new Map(), pendingMessages = new Map();
+  const status = {hidden:true, textContent:"", classList:{toggle(){}}}, records = new Map(), pendingMessages = new Map();
   const form = {elements:{message:{value:"New draft"}}};
   const uploads = {values:["new-upload"], ids() {return this.values;}, ready:()=>true, clear() {this.values=[];}};
-  const context = vm.createContext({deliveryRetries: null, codexBackend:true, piBackend:false,
+  const context = vm.createContext({renderComposerStatus:helpers.renderComposerStatus, deliveryRetries: null, codexBackend:true, piBackend:false,
     conversationID:"conversation", currentThreadId:"thread", slug:"session", interactive:true,
     confirm:()=>true, crypto:{randomUUID:()=>"00000000-0000-4000-8000-000000000100"},
     executionHeld:false, liveSettingsSaving:false, messageDispatchInFlight:false, planImplementationInFlight:false, messageDispatcher:null, enqueueMessageCopy:null, updateMessageActions(){}, form, composerUploads:uploads, pendingMessages,
