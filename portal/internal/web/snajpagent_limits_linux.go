@@ -59,12 +59,13 @@ func (s *Server) snajpagentLimitsCredential(ctx context.Context, lead *snajpagen
 	if err != nil || provider.Kind != "codex-lb" || provider.BaseURL != config.GatewayBaseURL || provider.TokenFile != config.GatewayKeyFile {
 		return provider, "", credential, sessionlaunch.ErrHeld
 	}
-	// Native keeps its startup credentials. An installed key file replaced or
-	// rewritten since acceptance cannot report usage for this conversation.
+	// Native keeps its startup credentials. Linux inode times may use a
+	// coarse clock, and the filesystem can round them down. Require the key
+	// to predate both the receipt's second and the full preceding second.
 	accepted, err := time.Parse(time.RFC3339Nano, lead.receipt.AcceptedAt)
 	var before, after unix.Stat_t
 	if err != nil || unix.Lstat(provider.TokenFile, &before) != nil ||
-		!time.Unix(before.Ctim.Sec, before.Ctim.Nsec).Before(accepted) {
+		before.Ctim.Sec >= accepted.Unix()-1 {
 		return provider, "", credential, sessionlaunch.ErrHeld
 	}
 	credential, err = codexproviders.CaptureCredential(provider)

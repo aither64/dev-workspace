@@ -18,6 +18,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"golang.org/x/sys/unix"
 )
 
 func TestSnajpagentSidebarLimitsUseAcceptedGateway(t *testing.T) {
@@ -64,7 +65,9 @@ func TestSnajpagentSidebarLimitsUseAcceptedGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lead := &snajpagentHistoryLead{receipt: snajpagentCreationReceipt{Request: request, AcceptedAt: time.Now().UTC().Format(time.RFC3339Nano)}}
+	// First isolate the in-flight comparison. Both key versions qualify
+	// by age against this synthetic receipt.
+	lead := &snajpagentHistoryLead{receipt: snajpagentCreationReceipt{Request: request, AcceptedAt: time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)}}
 	ini, err := prepareSnajpagentLeadConfig(config, lead.receipt.Snajpagent, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +107,19 @@ func TestSnajpagentSidebarLimitsUseAcceptedGateway(t *testing.T) {
 	catalog.Digest = "fixture-2"
 	rotate.Store(true)
 	read(http.StatusServiceUnavailable)
-	read(http.StatusServiceUnavailable)
+
+	// Model an inode timestamp trailing the receipt clock even though
+	// rotation has already happened. Use the actual rotated key so the
+	// admission check must reject it before sending another GET.
+	var rotated unix.Stat_t
+	if err := unix.Lstat(key, &rotated); err != nil {
+		t.Fatal(err)
+	}
+	changed := time.Unix(rotated.Ctim.Sec, rotated.Ctim.Nsec)
+	for _, accepted := range []time.Time{changed.Add(time.Millisecond), time.Unix(rotated.Ctim.Sec+1, 0)} {
+		lead.receipt.AcceptedAt = accepted.UTC().Format(time.RFC3339Nano)
+		read(http.StatusServiceUnavailable)
+	}
 	if calls.Load() != 2 {
 		t.Fatalf("unexpected upstream calls after credential rotation: %d", calls.Load())
 	}
