@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
@@ -417,10 +419,74 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 	f.server.writeJSON(w, http.StatusOK, page)
 }
 
+func TestProtectedComposerHTTPRetainedFullQueue(t *testing.T) {
+	testProtectedComposerHTTP(t, "followUp", "future_turn_queued", "queue work", "retained-full")
+}
+
+func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
+	t.Helper()
+	peer := newSnajpagentCompositionPeer()
+	peer.launchAppStorePath = t.TempDir()
+	team, err := freezeSnajpagentNewTeam(managedFullTeamFixture(1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := codexproviders.Provider{ID: "fixture-gateway", Kind: "codex-lb", BaseURL: "https://gateway.invalid/v1", TokenFile: "/keys/gateway"}
+	catalog := codexproviders.Catalog{Providers: []codexproviders.Provider{{ID: "openai", Kind: "subscription"}, gateway}}
+	var menu providerconfig.LaunchMenu
+	peer.configureRetained = func(receipt *snajpagentCreationReceipt, spec *sessionlaunch.Spec) {
+		receipt.Schema = snajpagentTeamNewReceiptSchema
+		receipt.Request.Team = team
+		receipt.Snajpagent.IRCControlVersion = 2
+		receipt.Snajpagent.NativeTeamFallback = true
+		receipt.Snajpagent.FixedPrimarySelection = true
+
+		config, err := projectSnajpagentProvider(catalog, gateway.ID, receipt.Request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.GatewayExactTokenCountOff = true
+		menu = fullFallbackTestMenu(config, gateway.ID)
+		ini, err := prepareSnajpagentLeadConfig(config, receipt.Snajpagent, &menu)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt.Snajpagent.ConfigDigest = planDigest(string(ini))
+		spec.Worker = newSnajpagentLaunchSpec(*receipt, snajpagentNewRuntime{installedWeb: true}).Worker
+	}
+	f := newProtectedDirectHTTPFixtureWithPeer(t, true, peer)
+	f.reopenPaired(t, GatewayTurnsWrite)
+	f.server.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
+	installed := f.server.config.SnajpagentNew
+	allow := func(ctx context.Context) error { return ctx.Err() }
+	installed.CheckTeam, installed.CheckProviderMenu, installed.CheckNativeTeamFallback = allow, allow, allow
+	installed.CheckFixedPrimarySelection = func(ctx context.Context, app string) (bool, error) {
+		return app == peer.launchAppStorePath, ctx.Err()
+	}
+	installed.CheckSubscriptionEnrollment = func(ctx context.Context) (EnrollmentState, error) {
+		return EnrollmentValid, ctx.Err()
+	}
+	installed.AuthDirectory = t.TempDir()
+	if err := os.Chmod(installed.AuthDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	installed.SelectionMenu = &menu
+	installed.readProviderCatalog = func() (codexproviders.Catalog, error) { return catalog, nil }
+	installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: peer.launchAppStorePath, Check: allow}
+	installed.RetainedPairedWriter = &SnajpagentPairedWriter{PackageRoot: t.TempDir(), Check: allow}
+	return f
+}
+
 func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter string) {
 	t.Helper()
-	f := newProtectedDirectHTTPFixture(t, true)
-	f.reopenPaired(t, GatewayTurnsWrite)
+	var f *protectedDirectHTTPFixture
+	retainedFull := overlapWriter == "retained-full"
+	if retainedFull {
+		f = retainedFullComposerFixture(t)
+	} else {
+		f = newProtectedDirectHTTPFixture(t, true)
+		f.reopenPaired(t, GatewayTurnsWrite)
+	}
 	if overlapWriter == "paired" {
 		pairSendQueueFixture(t, f)
 	}
@@ -438,7 +504,7 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter 
 	base := "/codex/conversations/" + f.audience.receipt.Slug + "/"
 	turn := strings.Repeat("a", 32)
 	overlap := func(request func() *protectedHistoryResponse) *protectedHistoryResponse {
-		if overlapWriter == "" {
+		if overlapWriter != "original" && overlapWriter != "paired" {
 			return request()
 		}
 		return duringMountedActivity(t, f, scope, turn, request)
@@ -466,17 +532,29 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter 
 	services.direct.connect = func(ctx context.Context, _, _ string, owner ownerlaunch.Owner, _ string) (*sessionview.Client, func(context.Context) error, error) {
 		f.connects.Add(1)
 		socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+			features := []string{"observe", "control", "receipts", "queue", "steer", "queue_read", "queue_mutate"}
+			if retainedFull {
+				features = append(features, sessionview.SelectPrimaryCapability)
+			}
 			if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
-				"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
-				"features": []string{"observe", "control", "receipts", "queue", "steer", "queue_read", "queue_mutate"},
+				"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID, "features": features,
 			}); err != nil {
 				return err
 			}
-			if err := w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
+			state := initialInputFrame{
 				"seq": seq, "end": 2000 + seq, "sha256": planDigest(fmt.Sprint(seq)), "schema": 4,
 				"active": true, "active_turn_id": turn, "managed_new_off_v1": 1,
 				"provider": "codex-lb", "model": "gpt-6", "effort": "high", "service_tier": "",
-			}}); err != nil {
+			}
+			if retainedFull {
+				var auth unix.Stat_t
+				if err := unix.Lstat(installed.AuthDirectory, &auth); err != nil {
+					return err
+				}
+				state["settings_revision"] = planDigest("fixed composer selection")
+				state["managed_auth_directory_v1"] = initialInputFrame{"dev": fmt.Sprint(auth.Dev), "ino": fmt.Sprint(auth.Ino)}
+			}
+			if err := w.reply(initialInputFrame{"type": "state", "state": state}); err != nil {
 				return err
 			}
 			return run(w)
@@ -485,7 +563,7 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter 
 		client, err := sessionview.Dial(ctx, socket, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
 		return client, func(ctx context.Context) error { return ctx.Err() }, err
 	}
-	var selector string
+	var selector, initialSteer string
 	if isMode {
 		run = (*initialInputWirePeer).closed
 		reply := f.mountedRequest(t, base+"activity", scope, nil)
@@ -495,6 +573,7 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter 
 			header = snajpagentSteerFrontierHeader
 		}
 		selector = reply.Header().Get(header)
+		initialSteer = reply.Header().Get(snajpagentSteerFrontierHeader)
 		if reply.Code != http.StatusOK || !messageDigestPattern.MatchString(selector) ||
 			reply.Header().Get(snajpagentStopFrontierHeader) != "" {
 			t.Fatalf("activity did not offer %s independently of Stop: %d %s", action, reply.Code, reply.Body)
@@ -656,10 +735,10 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter 
 		return w.reply(terminal(sessionview.Pending))
 	}
 	lost := overlap(func() *protectedHistoryResponse { return post(false) })
+	await("fresh POST", lost)
 	if lost.Code != http.StatusConflict || !strings.Contains(lost.Body.String(), "message_delivery_unknown") {
 		t.Fatalf("lost initial response = %d %s", lost.Code, lost.Body)
 	}
-	await("fresh POST", lost)
 	ref := f.audience.handle.Conversation
 	key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedComposer, Session: ref.Session,
 		Member: ref.Member, Conversation: ref.Incarnation, ExternalID: attempt}
@@ -671,6 +750,36 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter 
 		}
 		return nil
 	})
+	if retainedFull {
+		// The same original owner is now selected through the retained slot.
+		// Keep its issued queue receipt and the still-valid old offer.
+		installed.PairedWriter, installed.RetainedPairedWriter = installed.RetainedPairedWriter, installed.PairedWriter
+		run = (*initialInputWirePeer).closed
+		heldActivity := f.mountedRequest(t, base+"activity", scope, nil)
+		await("retained activity", heldActivity)
+		if heldActivity.Code != http.StatusOK || heldActivity.Header().Get(snajpagentQueueFrontierHeader) != "" ||
+			!messageDigestPattern.MatchString(initialSteer) || heldActivity.Header().Get(snajpagentSteerFrontierHeader) != initialSteer {
+			t.Fatalf("retained activity queue/Steer offers = %d %v", heldActivity.Code, heldActivity.Header())
+		}
+		originalAttempt := attempt
+		attempt = "e3a5e166-6ead-48f0-bc21-ff1996977b20"
+		refused := post(false)
+		await("retained stale Queue next offer", refused)
+		if refused.Code != http.StatusServiceUnavailable || !strings.Contains(refused.Body.String(), "message_not_sent") ||
+			refused.Header().Get("X-Workspace-Controller-Busy") != "" {
+			t.Fatalf("previously valid Queue next offer was not refused: %d %s", refused.Code, refused.Body)
+		}
+		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+			refusedKey := key
+			refusedKey.ExternalID = attempt
+			if _, err := store.Load(t.Context(), refusedKey); !errors.Is(err, inputdelivery.ErrNotFound) {
+				t.Fatalf("refused retained Queue next wrote a delivery claim: %v", err)
+			}
+			return nil
+		})
+		attempt = originalAttempt
+		staleContacts += 2
+	}
 	f.send.Store(false)
 	sendChecks := f.sendChecks.Load()
 	run = func(w *initialInputWirePeer) error {

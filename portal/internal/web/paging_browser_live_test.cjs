@@ -206,7 +206,7 @@ async function checkProtectedComposer(page, baseURL, slug) {
   let queued = [{id: "e".repeat(64), text: "literal <em>queued</em>", editable:true}];
   const turn = "d".repeat(32), threadId = "a".repeat(32);
   const firstPage = Promise.withResolvers();
-  let idle = false, measured = false, bound = false, stopped = false;
+  let idle = false, measured = false, bound = false, stopped = false, retained = false;
   const stops = [], finishStop = Promise.withResolvers();
   await page.setViewportSize({width: 390, height: 844});
   await page.clock.install();
@@ -228,7 +228,8 @@ async function checkProtectedComposer(page, baseURL, slug) {
       idleMs: 6000, countsComplete: true, messages: 1, toolCalls: 2} : {};
     return route.fulfill({json: {threadId, currentState: idle ? "idle" : "working", observedAtMs,
       currentTurnId: idle ? "" : turn, ...timing}, headers: idle ? {} : {
-      "X-Workspace-Queue-Frontier": "b".repeat(64), "X-Workspace-Steer-Frontier": "c".repeat(64),
+      ...(retained ? {} : {"X-Workspace-Queue-Frontier": "b".repeat(64)}),
+      "X-Workspace-Steer-Frontier": "c".repeat(64),
       ...(stopped ? {} : {"X-Workspace-Stop-Frontier": "d".repeat(32)}),
     }});
   });
@@ -253,6 +254,9 @@ async function checkProtectedComposer(page, baseURL, slug) {
   const reply = (route, operation) => {
     const req = route.request(), body = req.postDataJSON();
     calls.push({operation, body, frontier:req.headers()["x-workspace-send-frontier"]});
+    if (retained && body.delivery === "followUp" && !body.retry) {
+      return route.fulfill({status: 503, json: {code: "message_not_sent", notSent: true, retryable: false}});
+    }
     if (body.retry || body.action === "withdraw" || body.delivery === "steer") {
       if (body.action === "withdraw") queued = [];
       return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId,
@@ -384,6 +388,20 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await page.clock.fastForward(5_100);
   await expect(page.locator("#codex-work-counts")).toHaveText("1 message · 2 tool calls");
   await expect(page.locator("#codex-work-elapsed")).toContainText("this turn");
+
+  const queueNext = page.getByRole("button", {name: "Queue next", exact: true});
+  await message.fill("Keep the refused queue draft");
+  await expect(queueNext).toBeEnabled();
+  retained = true;
+  await queueNext.click();
+  await expect(page.locator("#message-submission-status")).toBeVisible();
+  await expect(message).toHaveValue("Keep the refused queue draft");
+  await expect(check).toBeHidden();
+  assert.equal(calls.at(-1).body.delivery, "followUp");
+  assert.equal(calls.at(-1).frontier, "b".repeat(64));
+  await page.clock.fastForward(5_100);
+  await expect(queueNext).toBeHidden();
+  await expect(page.getByRole("button", {name: "Steer now", exact: true})).toBeEnabled();
 
   const stop = page.locator("#interrupt");
   await expect(stop).toBeEnabled();

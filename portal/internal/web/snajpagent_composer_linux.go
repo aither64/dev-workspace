@@ -41,6 +41,14 @@ func (p snajpagentQueueProjection) offer(action inputdelivery.ComposerAction, tu
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// The retained fixed gateway Full writer can still offer steering after
+// losing strict History coverage for a queued turn.
+func (installed *SnajpagentNewServices) composerEnqueueAllowed(lead sessionlaunch.LeadCustody) bool {
+	pair, worker := installed.RetainedPairedWriter, lead.Spec.Worker
+	return pair == nil || pair.PackageRoot == "" || pair.PackageRoot != lead.Spec.Descriptor.AppStorePath ||
+		!worker.FixedPrimarySelection || !worker.NativeTeamFallback
+}
+
 type snajpagentComposerInput struct {
 	action             inputdelivery.ComposerAction
 	id, text, selector string
@@ -243,6 +251,9 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 	}
 	if err := action(ctx); err != nil {
 		return held, err
+	}
+	if input.action == inputdelivery.ComposerEnqueue && !srv.config.SnajpagentNew.composerEnqueueAllowed(lead) {
+		return backend.SendResult{Outcome: backend.NotSubmitted}, nil
 	}
 	target := stop.Target{Execution: handle, OriginalRoot: lead.Owner.SessionID, BindingRevision: op.lead.originalBinding.Revision, Owner: lead.Owner}
 	bound := snajpagentStopBound(state)
@@ -456,7 +467,7 @@ func (op *snajpagentObservation) composerOffers(ctx context.Context, client *ses
 	}
 	projection := snajpagentQueueProjection{key: op.runtime.key, grant: op.grant, target: op.target,
 		selection: selection, settled: settled.OperationID, revision: op.lead.binding.Revision}
-	if client.Supports("queue") && client.Supports(sessionview.QueueReadCapability) {
+	if installed.composerEnqueueAllowed(op.lead.custody) && client.Supports("queue") && client.Supports(sessionview.QueueReadCapability) {
 		queue = projection.offer(inputdelivery.ComposerEnqueue, "")
 	}
 	if client.Supports(string(sessionview.TurnSteer)) && snajpagentNativeID.MatchString(state.ActiveTurnID) {

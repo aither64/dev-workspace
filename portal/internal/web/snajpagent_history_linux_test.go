@@ -493,10 +493,24 @@ func newProtectedHistoryFixtureWithPeer(t *testing.T, sensitive, attachments, co
 	}
 	slug := receipt.Request.Slug
 	ctx := t.Context()
-	if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {
-		t.Fatal(err)
+	var creating sessionlaunch.Progress
+	var err error
+	if receipt.Request.Team != nil {
+		// Seed retained Full custody through the real continuation records.
+		// This fixture has no New or provider-launch authority.
+		if err := s.publishSnajpagentCreationReceipt(receipt); err != nil {
+			t.Fatal(err)
+		}
+		creating, err = s.withSnajpagentCreationController(ctx, receipt, spec, peer, peer,
+			func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
+				return controller.Continue(ctx, spec)
+			})
+	} else {
+		if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {
+			t.Fatal(err)
+		}
+		creating, err = s.continueSnajpagentCreation(ctx, receipt, spec, peer, peer)
 	}
-	creating, err := s.continueSnajpagentCreation(ctx, receipt, spec, peer, peer)
 	if err != nil {
 		t.Fatal(err)
 	}
