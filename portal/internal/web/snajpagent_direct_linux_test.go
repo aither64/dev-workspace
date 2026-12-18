@@ -2104,17 +2104,21 @@ func TestSnajpagentProtectedDirectHTTPReceipts(t *testing.T) {
 }
 
 func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
-	for _, mode := range []string{"slow custody", "contended destination", "canceled custody"} {
+	for _, mode := range []string{"slow custody", "contended destination", "caller deadline", "canceled custody"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newProtectedDirectHTTPFixture(t, true)
 			f.reopenPaired(t, GatewayTurnsWrite)
 			scope := f.directLanding(t)
 			frontier := f.newestFrontier(t, scope)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			budget := snajpagentSnapshotTimeout + time.Second
+			if mode == "caller deadline" {
+				budget = 350 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), budget)
 			defer cancel()
 			wire := f.directFixture(directHTTPText)
 			ref := wire.claim.Recipient
-			if mode == "contended destination" {
+			if mode == "contended destination" || mode == "caller deadline" {
 				targets, err := teamruntime.NewStore(f.config.UserStateRoot, ref.Session.Workspace)
 				if err != nil {
 					t.Fatal(err)
@@ -2183,6 +2187,7 @@ func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
 				return
 			}
 			if mode == "contended destination" && (reply.Code != http.StatusNotFound || ctx.Err() != nil) ||
+				mode == "caller deadline" && (!errors.Is(ctx.Err(), context.DeadlineExceeded) || reply.flushes != 0 || reply.Body.Len() != 0) ||
 				mode == "canceled custody" && (reply.flushes != 0 || reply.Body.Len() != 0) ||
 				f.pins.Load() != 0 || f.connects.Load() != 0 {
 				t.Fatalf("refused Send = %d, flushes %d, pins %d, connections %d, context %v",

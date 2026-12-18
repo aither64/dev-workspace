@@ -1056,10 +1056,13 @@ func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Reque
 	}
 	ctx := context.WithValue(req.Context(), snajpagentWebDirectKey{}, selection)
 	ctx = context.WithValue(ctx, snajpagentWebQueueMutationKey{}, queueMutation)
-	retry, fileLookup := snajpagentStagedDirectBody(body)
+	retry, fields := snajpagentStagedDirectFields(body, queueMutation)
 	ctx = context.WithValue(ctx, snajpagentWebDirectRetryKey{}, retry)
-	if !queueMutation && fileLookup {
+	if !queueMutation && retry && snajpagentStagedFileLookup(fields) {
 		ctx = context.WithValue(ctx, snajpagentWebDirectFileLookupKey{}, true)
+	}
+	if snajpagentStagedTextDelivery(fields, queueMutation) {
+		ctx = context.WithValue(ctx, snajpagentWebTextDeliveryKey{}, true)
 	}
 	*req = *req.WithContext(ctx)
 	return true
@@ -1067,6 +1070,7 @@ func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Reque
 
 type snajpagentWebStopKey struct{}
 type snajpagentWebDirectRetryKey struct{}
+type snajpagentWebTextDeliveryKey struct{}
 type snajpagentWebDirectFileLookupKey struct{}
 type snajpagentWebQueueMutationKey struct{}
 
@@ -1516,48 +1520,101 @@ func stageSnajpagentHTTPBody(ctx context.Context, req *http.Request, transport *
 	return data, 0
 }
 
-// The retry flag conservatively restricts fresh Send. A positive file lookup
-// hint only selects a wait budget. The shared decoder still owns dispatch.
-func snajpagentStagedDirectBody(data []byte) (retry, fileLookup bool) {
+// The retry flag conservatively restricts fresh Send. A positive staged body
+// can select a wait budget. The shared decoder still owns dispatch.
+func snajpagentStagedDirectFields(data []byte, queueMutation bool) (bool, map[string]json.RawMessage) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	token, err := decoder.Token()
 	if err != nil || token != json.Delim('{') {
-		return true, false
+		return true, nil
 	}
 	fields := make(map[string]json.RawMessage, 5)
-	uniqueMessage := true
+	exact := true
+	retry := false
 	for decoder.More() {
 		name, err := decoder.Token()
 		if err != nil {
-			return true, false
+			return true, nil
 		}
 		key, ok := name.(string)
 		if !ok {
-			return true, false
+			return true, nil
 		}
 		var value json.RawMessage
 		if decoder.Decode(&value) != nil {
-			return true, false
+			return true, nil
 		}
 		_, duplicate := fields[key]
 		if key == "retry" && (duplicate || json.Unmarshal(value, &retry) != nil) {
-			return true, false
+			return true, nil
 		}
 		switch key {
-		case "retry", "attachmentIds", "delivery", "clientUserMessageId", "message":
-			uniqueMessage = uniqueMessage && !duplicate
-			fields[key] = value
+		case "attachmentIds", "delivery":
+			exact = exact && !queueMutation
+		case "action", "queuedSubmissionId":
+			exact = exact && queueMutation
+		case "message", "clientUserMessageId":
+		case "retry":
+			exact = exact && (bytes.Equal(value, []byte("true")) || bytes.Equal(value, []byte("false")))
 		default:
-			uniqueMessage = false
+			exact = false
+			continue
 		}
+		exact = exact && !duplicate
+		fields[key] = value
 	}
 	if token, err = decoder.Token(); err != nil || token != json.Delim('}') {
-		return true, false
+		return true, nil
 	}
 	if decoder.Decode(&struct{}{}) != io.EOF {
-		return true, false
+		return true, nil
 	}
-	return retry, retry && uniqueMessage && snajpagentStagedFileLookup(fields)
+	if !exact {
+		return retry, nil
+	}
+	return retry, fields
+}
+
+func snajpagentStagedTextDelivery(fields map[string]json.RawMessage, queueMutation bool) bool {
+	var attempt string
+	if json.Unmarshal(fields["clientUserMessageId"], &attempt) != nil || !queueClientMessageIDPattern.MatchString(attempt) {
+		return false
+	}
+	message := fields["message"]
+	if queueMutation {
+		var selector, action string
+		if json.Unmarshal(fields["queuedSubmissionId"], &selector) != nil || !messageDigestPattern.MatchString(selector) ||
+			json.Unmarshal(fields["action"], &action) != nil {
+			return false
+		}
+		switch backend.QueueMutationAction(action) {
+		case backend.QueueWithdraw:
+			return message == nil
+		case backend.QueueEdit:
+		default:
+			return false
+		}
+	} else {
+		if raw := fields["attachmentIds"]; raw != nil {
+			var ids []json.RawMessage
+			if json.Unmarshal(raw, &ids) != nil || ids == nil || len(ids) != 0 {
+				return false
+			}
+		}
+		if raw := fields["delivery"]; raw != nil {
+			var delivery *string
+			if json.Unmarshal(raw, &delivery) != nil || delivery == nil ||
+				(*delivery != "" && *delivery != "followUp" && *delivery != "steer") {
+				return false
+			}
+		}
+	}
+	var caption string
+	if json.Unmarshal(message, &caption) != nil {
+		return false
+	}
+	caption = strings.TrimSpace(caption)
+	return caption != "" && snajpagentPlainDirectCaption(caption)
 }
 
 func snajpagentStagedFileLookup(fields map[string]json.RawMessage) bool {

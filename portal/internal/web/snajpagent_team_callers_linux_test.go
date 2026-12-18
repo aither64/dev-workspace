@@ -21,6 +21,15 @@ import (
 )
 
 func TestSnajpagentTeamDirectRetainsOriginalAttemptAcrossAddAndReady(t *testing.T) {
+	testSnajpagentTeamDirectAcrossRoomState(t, false)
+}
+
+func TestSnajpagentClosingRoomKeepsDirectReceipt(t *testing.T) {
+	testSnajpagentTeamDirectAcrossRoomState(t, true)
+}
+
+func testSnajpagentTeamDirectAcrossRoomState(t *testing.T, closingRoom bool) {
+	t.Helper()
 	ctx := t.Context()
 	f := newProtectedDirectHTTPFixture(t, true)
 	f.reopenPaired(t, GatewayTurnsWrite)
@@ -171,8 +180,31 @@ func TestSnajpagentTeamDirectRetainsOriginalAttemptAcrossAddAndReady(t *testing.
 		return teams.CompleteSnajpagentRoster(ctx, bindings, original, &added, ready, admit, prove)
 	})
 	checkLead(5, true)
-	if f.newestFrontier(t, grant) == afterAdd {
+	afterReady := f.newestFrontier(t, grant)
+	if afterReady == afterAdd {
 		t.Fatal("Ready did not change the fresh selection")
+	}
+	if closingRoom {
+		room := teamruntime.SnajpagentIRCRoom{
+			Generation: planDigest("room")[:32], State: "enabled", Endpoint: snajpagentTeamIRCEndpoint(ready),
+			RosterRevision: ready.Revision, SupervisorSHA256: planDigest("room supervisor"),
+			Owners: []teamruntime.SnajpagentIRCRoomOwner{
+				{Address: "lead", WorkerSHA256: planDigest("lead worker"), Session: f.host.owner.SessionID, Instance: f.host.owner.InstanceID},
+				{Address: member.Selection.Address, WorkerSHA256: planDigest("peer worker"), Session: member.Ready.SessionID, Instance: member.Ready.InstanceID},
+			},
+		}
+		withLocks(func() error {
+			ready, err = teams.WriteSnajpagentIRCRoom(ctx, ready, room, func(ctx context.Context) error { return ctx.Err() })
+			if err != nil {
+				return err
+			}
+			room.State = "closing"
+			ready, err = teams.WriteSnajpagentIRCRoom(ctx, ready, room, func(ctx context.Context) error { return ctx.Err() })
+			return err
+		})
+		if got := f.newestFrontier(t, grant); got != afterReady {
+			t.Fatal("closing the IRC room changed the ordinary Direct frontier")
+		}
 	}
 	if current, err := stopStore.ReadCurrent(saved.Target); err != nil || current != saved {
 		t.Fatalf("Add or Ready changed the settled Stop: %+v %v", current, err)
@@ -194,6 +226,9 @@ func TestSnajpagentTeamDirectRetainsOriginalAttemptAcrossAddAndReady(t *testing.
 	awaitInitialInputPeer(t, f.done)
 	if recovered.Code != http.StatusAccepted || f.pins.Load() != 2 || f.connects.Load() != 2 {
 		t.Fatalf("retained Direct: %d %s, pins=%d connects=%d", recovered.Code, recovered.Body, f.pins.Load(), f.connects.Load())
+	}
+	if closingRoom {
+		return
 	}
 
 	partial := ready

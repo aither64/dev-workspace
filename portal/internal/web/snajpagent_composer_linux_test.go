@@ -100,7 +100,23 @@ func TestProtectedComposerHTTPKeepsOriginalAdmission(t *testing.T) {
 		{"withdraw", "future_turn_cancelled", ""},
 	} {
 		t.Run(test.action, func(t *testing.T) {
-			testProtectedComposerHTTP(t, test.action, test.event, test.text)
+			testProtectedComposerHTTP(t, test.action, test.event, test.text, "")
+		})
+	}
+}
+
+func TestProtectedComposerHTTPDuringActivity(t *testing.T) {
+	for _, writer := range []string{"original", "paired"} {
+		t.Run(writer, func(t *testing.T) {
+			t.Run("queue next", func(t *testing.T) {
+				testProtectedComposerHTTP(t, "followUp", "future_turn_queued", "queue work", writer)
+			})
+			t.Run("edit", func(t *testing.T) {
+				testProtectedComposerHTTP(t, "edit", "future_turn_edited", "replacement", writer)
+			})
+			t.Run("list and remove", func(t *testing.T) {
+				testProtectedComposerHTTP(t, "withdraw", "future_turn_cancelled", "", writer)
+			})
 		})
 	}
 }
@@ -271,10 +287,13 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 	f.server.writeJSON(w, http.StatusOK, page)
 }
 
-func testProtectedComposerHTTP(t *testing.T, action, event, text string) {
+func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter string) {
 	t.Helper()
 	f := newProtectedDirectHTTPFixture(t, true)
 	f.reopenPaired(t, GatewayTurnsWrite)
+	if overlapWriter == "paired" {
+		pairSendQueueFixture(t, f)
+	}
 	services := f.server.snajpagentHistory.services.protected
 	services.turns = true
 	installed := f.server.config.SnajpagentNew
@@ -288,6 +307,12 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text string) {
 	scope := f.grant.scope
 	base := "/codex/conversations/" + f.audience.receipt.Slug + "/"
 	turn := strings.Repeat("a", 32)
+	overlap := func(request func() *protectedHistoryResponse) *protectedHistoryResponse {
+		if overlapWriter == "" {
+			return request()
+		}
+		return duringMountedActivity(t, f, scope, turn, request)
+	}
 	queueID := strings.Repeat("b", 32)
 	textSequence := 19
 	isMode := action == "followUp" || action == "steer"
@@ -351,7 +376,16 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text string) {
 			}
 			return w.closed()
 		}
-		reply := f.mountedRequest(t, base+"queue", scope, nil)
+		read := func() *protectedHistoryResponse { return f.mountedRequest(t, base+"queue", scope, nil) }
+		var reply *protectedHistoryResponse
+		if action == "withdraw" {
+			reply = overlap(read)
+		} else {
+			reply = read()
+		}
+		if reply.Code != http.StatusOK {
+			t.Fatalf("mounted queue list = %d (%d bytes)", reply.Code, reply.Body.Len())
+		}
 		await("queue list", reply)
 		var queue []backend.QueueEntry
 		if err := json.Unmarshal(reply.Body.Bytes(), &queue); err != nil || len(queue) != 1 || queue[0].Editable == nil || !*queue[0].Editable {
@@ -491,11 +525,11 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text string) {
 		// Native records Pending, then the original connection disappears.
 		return w.reply(terminal(sessionview.Pending))
 	}
-	lost := post(false)
-	await("fresh POST", lost)
+	lost := overlap(func() *protectedHistoryResponse { return post(false) })
 	if lost.Code != http.StatusConflict || !strings.Contains(lost.Body.String(), "message_delivery_unknown") {
 		t.Fatalf("lost initial response = %d %s", lost.Code, lost.Body)
 	}
+	await("fresh POST", lost)
 	ref := f.audience.handle.Conversation
 	key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedComposer, Session: ref.Session,
 		Member: ref.Member, Conversation: ref.Incarnation, ExternalID: attempt}
@@ -515,7 +549,10 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text string) {
 		}
 		return w.closed()
 	}
-	recovered := post(true)
+	recovered := overlap(func() *protectedHistoryResponse { return post(true) })
+	if recovered.Code != http.StatusAccepted {
+		t.Fatalf("mounted queue receipt = %d (%d bytes)", recovered.Code, recovered.Body.Len())
+	}
 	await("Check delivery", recovered)
 	var receipt backend.SendReceipt
 	if err := json.Unmarshal(recovered.Body.Bytes(), &receipt); err != nil || recovered.Code != http.StatusAccepted ||

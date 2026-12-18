@@ -61,7 +61,8 @@ func TestSnajpagentStagedFileLookup(t *testing.T) {
 		{"trailing body", body + `{}`, true, false},
 	} {
 		t.Run(sample.name, func(t *testing.T) {
-			retry, lookup := snajpagentStagedDirectBody([]byte(sample.body))
+			retry, fields := snajpagentStagedDirectFields([]byte(sample.body), false)
+			lookup := retry && snajpagentStagedFileLookup(fields)
 			if retry != sample.retry || lookup != sample.lookup {
 				t.Fatalf("staged retry = %t, file lookup = %t", retry, lookup)
 			}
@@ -889,8 +890,9 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal bo
 		expired    bool
 	}{
 		{"malformed hint", strings.Replace(fileLookup, file.ID, "bad-id", 1), time.Second, false},
-		{"text retry", directHTTPBody(true), time.Second, false},
-		{"fresh Send", directHTTPBody(false), time.Second, false},
+		{"text retry caller deadline", directHTTPBody(true), 350 * time.Millisecond, true},
+		{"fresh text caller deadline", directHTTPBody(false), 350 * time.Millisecond, true},
+		{"fresh file keeps short wait", strings.Replace(fileLookup, "true", "false", 1), time.Second, false},
 		{"caller deadline", fileLookup, 350 * time.Millisecond, true},
 		{"sustained destination contention", fileLookup, snajpagentSnapshotTimeout + time.Second, false},
 	} {

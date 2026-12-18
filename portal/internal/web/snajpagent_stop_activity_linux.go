@@ -198,7 +198,7 @@ func (s *Server) openSnajpagentObservationScope(ctx context.Context, slug string
 	}
 	op.lead = lead
 	if !deferDestination {
-		if err := op.lockDestination(needDestination); err != nil {
+		if err := op.lockDestination(needDestination, 200*time.Millisecond); err != nil {
 			return result, err
 		}
 	}
@@ -210,13 +210,13 @@ func (s *Server) openSnajpagentObservationScope(ctx context.Context, slug string
 	return op, nil
 }
 
-func (op *snajpagentObservation) lockDestination(required bool) error {
+func (op *snajpagentObservation) lockDestination(required bool, budget time.Duration) error {
 	s, ctx := op.server, op.ctx
 	if !required && !s.snajpagentSelectedStop() &&
 		(!s.snajpagentProtectedComposer() || s.config.SnajpagentNew.CheckOperator(ctx) != nil) {
 		return nil
 	}
-	lockCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	lockCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	unlock, err := op.lead.lockDeliveryDestination(lockCtx, s, op.lead.audience.handle.Conversation)
 	if err != nil && required {
@@ -249,7 +249,13 @@ func (op *snajpagentObservation) proveSnapshot(operator func(context.Context) er
 	if err := check(); err != nil {
 		return "", err
 	}
-	if err := op.lockDestination(operator != nil); err != nil {
+	destinationBudget := 200 * time.Millisecond
+	if operator != nil {
+		// Queue needs the destination. Its existing snapshot context still
+		// bounds the wait together with host and native observation.
+		destinationBudget = snajpagentSnapshotTimeout
+	}
+	if err := op.lockDestination(operator != nil, destinationBudget); err != nil {
 		return "", err
 	}
 	if err := check(); err != nil {
