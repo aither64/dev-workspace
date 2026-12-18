@@ -24,8 +24,8 @@ type ManagedStartupWitness struct {
 }
 
 type managedStartupFileID struct {
-	Device uint64 `json:"dev"`
-	Inode  uint64 `json:"ino"`
+	Device uint64 `json:"dev,string"`
+	Inode  uint64 `json:"ino,string"`
 }
 
 type managedStartupRecord struct {
