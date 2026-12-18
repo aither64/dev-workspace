@@ -117,8 +117,7 @@ func (r ManagedResumeRecord) validateMembers() error {
 			members[w.Member] || adds[w.AddID] || requests[w.ID] || sessions[w.SessionID] || instances[prior.Owner.InstanceID] {
 			return ErrConflict
 		}
-		cut := strings.Split(prior.Cut, ":")
-		if !m.matchesOrigin(cut) {
+		if !m.matchesOrigin(lead.Cut) {
 			return ErrConflict
 		}
 		members[w.Member], adds[w.AddID], requests[w.ID], sessions[w.SessionID], instances[prior.Owner.InstanceID] = true, true, true, true, true
@@ -144,19 +143,27 @@ func (r ManagedResumeRecord) validateMembers() error {
 	return nil
 }
 
-func (m ManagedResumeMemberSpec) matchesOrigin(cut []string) bool {
+func (m ManagedResumeMemberSpec) matchesOrigin(leadCut string) bool {
+	resumeCut := m.Request.ManagedResume.Cut
 	if m.Startup != nil {
-		return m.Startup.Valid() && m.FirstInput == (sessionview.Receipt{}) &&
+		return m.FirstInput == (sessionview.Receipt{}) &&
 			m.Request.IRCStartupPeer && m.Request.HostContextSHA256 == m.Startup.ContextSHA256 &&
-			matchesStartupCut(cut, *m.Startup)
+			matchesStartupCut(resumeCut, leadCut, *m.Startup)
 	}
+	cut := strings.Split(resumeCut, ":")
 	return !m.Request.IRCStartupPeer && len(cut) == 11 && inputMatches(m.FirstInput, cut[10]) &&
 		strconv.FormatUint(m.FirstInput.Sequence, 10) == cut[9]
 }
 
-func matchesStartupCut(cut []string, startup sessionview.StartupAnchor) bool {
-	return startup.Valid() && len(cut) == 13 && cut[9] == "peer" &&
-		strconv.FormatUint(startup.End, 10) == cut[10] && startup.SHA256 == cut[11] && startup.ContextSHA256 == cut[12]
+func matchesStartupCut(cut, leadCut string, startup sessionview.StartupAnchor) bool {
+	enrolled := ownerlaunch.ResumeCutHasAuthRevision(leadCut)
+	if !startup.Valid() || !ownerlaunch.MatchesNativeTeamResumeCut(cut, startup.ContextSHA256, true, enrolled) {
+		return false
+	}
+	fields := strings.Split(cut, ":")
+	// Each transfer's lead cut binds the shared authorization revision.
+	return strconv.FormatUint(startup.End, 10) == fields[10] && startup.SHA256 == fields[11] &&
+		(!enrolled || fields[13] == leadCut[strings.LastIndexByte(leadCut, ':')+1:])
 }
 
 func (m ManagedResumeMemberSpec) matchesReady(host supervisor.Observation, result supervisor.WorkerReceipt) bool {

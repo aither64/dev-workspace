@@ -346,7 +346,7 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	paths, pathErr := readSnajpagentTeamPaths(authority.HostHelper)
 	if pathErr == nil && paths.Registry == options.registry && paths.UserStateRoot == options.stateRoot &&
 		paths.HostProfile == options.hostProfile && paths.AuthorityDir == options.authorityDir {
-		if options.kind == "archive" {
+		if options.kind == "archive" || options.kind == "revive" {
 			services.CheckTeam = newSnajpagentArchiveTeamCheck(check, func(ctx context.Context) error {
 				return paths.checkCurrent(ctx, options.packageRoot, authority, "")
 			}, func() error {
@@ -401,7 +401,7 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 		gateway: authority.GatewayProvider, check: check, readArchivedNative: readArchivedNative, shutdownPair: pair, shutdownErr: pairErr}, nil
 }
 
-// Archive holds a single selected store root for the life of the command.
+// Archive and Revive hold a single selected store root for the life of the command.
 // Each use still checks current authority before using its catalog qualification.
 func newSnajpagentArchiveTeamCheck(check, checkCurrent func(context.Context) error, qualify func() error) func(context.Context) error {
 	qualifyOnce := sync.OnceValue(qualify)

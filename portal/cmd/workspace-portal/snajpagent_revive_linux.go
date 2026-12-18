@@ -3,9 +3,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
+	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 )
 
@@ -24,6 +27,10 @@ func handleSnajpagentManagedResume(args []string, preflight bool) error {
 		return err
 	}
 	defer scope.close()
+	bindings := session.BackendBindingStore{Root: options.stateRoot, Workspace: options.workspace}
+	if binding, err := bindings.LoadRetained(options.slug); err == nil {
+		scope.extendReviveDeadline(binding, preflight)
+	}
 	if preflight {
 		proof := scope.preflightOptions(nil)
 		proof.Operation, proof.OperationID, proof.ArchivedFrom = "revive", operation, options.operation
@@ -47,4 +54,19 @@ func handleSnajpagentManagedResume(args []string, preflight bool) error {
 		OperationID string `json:"operation_id"`
 		Status      string `json:"status"`
 	}{Schema: 1, OperationID: operation, Status: "resumed"})
+}
+
+func (s *snajpagentArchiveCommandScope) extendReviveDeadline(binding session.BackendBinding, preflight bool) {
+	if s.ctx.Err() != nil || !portalweb.SnajpagentSixWriterBinding(binding) {
+		return
+	}
+	// Opening admission must finish in its original budget. Six stopped
+	// journals need a larger passive proof window, and continuation also
+	// has to start the original cohort and prove the replacement room.
+	budget := 180 * time.Second
+	if preflight {
+		budget = 60 * time.Second
+	}
+	s.cancel()
+	s.ctx, s.cancel = context.WithDeadline(context.Background(), s.started.Add(budget))
 }

@@ -1117,7 +1117,7 @@ func testManagedResume(t *testing.T, cohort, fork bool) {
 		link := ManagedResumeLink{ArchiveOperation: strings.Repeat("a", 64), ArchiveSHA256: strings.Repeat("b", 64)}
 		request.Archive, firstLink = &link, []ManagedResumeLink{link}
 		projection := next.Worker.ManagedResume
-		seal, err := managedCut(projection, spec, sequence, spec.InitialOperationID, nil)
+		seal, err := managedCut(projection, spec, sequence, spec.InitialOperationID, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1317,7 +1317,7 @@ func testManagedResume(t *testing.T, cohort, fork bool) {
 		Cut: fmt.Sprintf("1:2:1:3:1:4:51:9220:%s:%d:%s", strings.Repeat("b", 64), sequence, spec.InitialOperationID),
 	}
 	replacement.Worker.ManagedResume = projection
-	nextCut, err := managedCut(projection, spec, sequence, spec.InitialOperationID, nil)
+	nextCut, err := managedCut(projection, spec, sequence, spec.InitialOperationID, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1337,7 +1337,7 @@ func testManagedResume(t *testing.T, cohort, fork bool) {
 			Cut: "1:5:1:6:1:7:41:8192:" + strings.Repeat("a", 64) + ":2:" + m.Spec.FirstInput.RequestID,
 		}
 		worker.ManagedResume = prior
-		memberCut, err := managedCut(prior, spec, m.Spec.FirstInput.Sequence, m.Spec.FirstInput.RequestID, nil)
+		memberCut, err := managedCut(prior, spec, m.Spec.FirstInput.Sequence, m.Spec.FirstInput.RequestID, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1367,7 +1367,7 @@ func testManagedResume(t *testing.T, cohort, fork bool) {
 			Owner: newOwner, ReadySHA256: strings.Repeat("e", 64),
 			Cut: "1:8:1:9:1:10:17:2048:" + strings.Repeat("d", 64) + ":2:" + first.RequestID,
 		}
-		newCut, err := managedCut(newResume.ManagedResume, spec, first.Sequence, first.RequestID, nil)
+		newCut, err := managedCut(newResume.ManagedResume, spec, first.Sequence, first.RequestID, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
