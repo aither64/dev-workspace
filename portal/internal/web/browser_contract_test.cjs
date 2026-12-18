@@ -269,6 +269,7 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     }
     get firstChild() { return this.childNodes[0] ?? null; }
     get children() { return this.childNodes.filter(node => node instanceof Element); }
+    get isConnected() { return this.parentNode !== null && this.parentNode !== undefined; }
     get textContent() { return this.childNodes.map(node => node.textContent).join(""); }
     set textContent(value) { this.replaceChildren(...(value ? [{nodeType: 3, textContent: value}] : [])); }
     append(...nodes) {
@@ -423,14 +424,14 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     const privatePage = (rows, cursor = null) => ({threadId: pageResult.threadId, status: "idle", entries: rows, hasOlder: cursor !== null, olderCursor: cursor});
     const protectedResponse = (value, frontier, status = 200) =>
       new Response(JSON.stringify(value), {status, headers: frontier ? {"X-Workspace-Send-Frontier": frontier} : {}});
-    const mountedPaging = (fetchRequest, turns = false) => {
+    const mountedPaging = (fetchRequest, turns = false, viewport = null) => {
       const tab = Object.assign(new EventTarget(), {hidden: false});
       const window = Object.assign(new EventTarget(), {
         MutationObserver, location: {hash: "", search: "", replace: path => navigations.push(path)},
       });
       const elements = Object.fromEntries(["transcript-entries", "conversation-connection", "load-older", "repair-history", "history-controls"].map(id => [id, new Element()]));
       tab.createElement = () => new Element();
-      tab.getElementById = id => elements[id];
+      tab.getElementById = id => id === "transcript" ? viewport : elements[id];
       tab.querySelectorAll = () => [];
       const target = {dataset: {...body.dataset, protectedPaging: "true", protectedTurns: String(turns)}};
       const view = mountProtectedLeadConversation({body: target, page: tab, browser: window, assets: sharedAssets,
@@ -502,10 +503,11 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       const newest = withTime(latest, "2026-12-18T10:12:34.125Z", "d".repeat(32));
       const older = withTime(original, "2026-12-16T10:12:34.125Z", "e".repeat(32));
       let invalid = false;
+      const viewport = Object.assign(new Element(), {scrollHeight: 0, getBoundingClientRect: () => ({top: 0})});
       const fixture = mountedPaging(cursor => new Response(JSON.stringify(cursor ? privatePage(older) :
         privatePage(invalid ? [{...newest[0], timestamp: null}, newest[1]] : newest, "old")), {
         headers: projected ? {"X-Workspace-History-Projection": "public-v1"} : {},
-      }), true);
+      }), true, viewport);
       const mounted = fixture.elements["transcript-entries"];
       assert.equal(await fixture.sync.refresh(), true);
       const [separator, message, answer] = mounted.children;
@@ -513,8 +515,19 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       assert.equal(separator.textContent, conversationAssets.formatTranscriptTimestamp(newest[0]).dateLabel);
       assert.equal(message.children.at(-1).children.at(-1).dateTime, newest[0].timestamp);
       assert.equal(answer.children.at(-1).children.length, 1, "missing time must stay absent");
+      // The viewport starts partway through the separator above the message.
+      viewport.scrollTop = 5;
+      for (const row of mounted.children) {
+        row.getBoundingClientRect = () => {
+          const top = mounted.children.indexOf(row) * 20 - viewport.scrollTop;
+          return {top, bottom: top + 20};
+        };
+      }
+      const messageTop = message.getBoundingClientRect().top;
       fixture.elements["load-older"].dispatchEvent(new Event("click"));
       await settle();
+      assert.equal(separator.isConnected, false, "the cross-day prepend must replace the old separator");
+      assert.equal(message.getBoundingClientRect().top, messageTop, "cross-day Older moved the visible message");
       assert.equal(mounted.children[0].textContent, conversationAssets.formatTranscriptTimestamp(older[0]).dateLabel);
       assert.equal(mounted.children[1].children.at(-1).children.at(-1).dateTime, older[0].timestamp);
       assert.equal(await fixture.sync.refresh(), true);

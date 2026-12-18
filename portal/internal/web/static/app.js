@@ -3736,7 +3736,8 @@
         const changed = new Set(next.filter(({key, entry}) => previous.get(key)?.text !== entry.text ||
           previous.get(key)?.communication.from !== entry.communication.from).map(row => row.key));
         const first = roomPage === null;
-        const anchor = transcript && firstVisibleTranscriptRow(transcript, entries.children);
+        const anchor = transcript &&
+          firstVisibleTranscriptRow(transcript, [...entries.children].filter(row => row.dataset.transcriptEntryKey));
         const offset = anchor?.getBoundingClientRect().top;
         if (olderPage || !samePage) {
           roomPage = {route, boundary, before: result.more ? result.before : 0};
@@ -3926,7 +3927,7 @@
       if (projected !== publicHistory && !adopting) throw changedHistory;
       const view = views.get(filter) || allView;
       let anchor = transcript && (kind !== "newest" || !view.follows) ?
-        firstVisibleTranscriptRow(transcript, entries.children) : null;
+        firstVisibleTranscriptRow(transcript, [...entries.children].filter(row => row.dataset.transcriptEntryKey)) : null;
       const offset = anchor ? anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top : 0;
       const anchorID = adopting && anchor ?
         history.rows.find(row => row.key === anchor.dataset.transcriptEntryKey)?.entry.itemId : "";
