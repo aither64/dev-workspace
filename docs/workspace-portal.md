@@ -2556,6 +2556,12 @@ or posting without a mention doesn’t start a task.
 
 Open the Team tab to read `#team` in the Team IRC panel. Use the same
 panel to send a room message or open an authorized saved private conversation.
+Use `dev-session team list <slug> --as-is` to see the roster. To assign
+work in a Full team, send a message in Team IRC with the member's exact
+`@nick`. Agents use `irc_state` to find the joined `#team` channel and
+`irc_send` to send assignments, questions and reports to an exact `@nick`
+there. The classic `dev-session team assign` command cannot send
+assignments to a Full team.
 A private request to an agent can start a reply-only exchange. The agent's
 reply goes to the sender, and the room view contains only public messages.
 If one peer disconnects, the supervisor can reconnect that peer under the

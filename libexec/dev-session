@@ -2795,7 +2795,17 @@ module DevSession
           command.concat(['--role', role.to_s, '--message-id', message_id.to_s])
           command.concat(['--model', model, '--effort', effort]) if model && effort
         end
-        output, = @command_runner.capture(command, input: action == 'assign' ? message.to_s : nil)
+        begin
+          output, = @command_runner.capture(command, input: action == 'assign' ? message.to_s : nil)
+        rescue CommandError => e
+          # The original operator transport reports only the HTTP status.
+          if kind == 'snajpagent' && action == 'assign' && e.status.exitstatus == 1 && e.stdout.empty? &&
+             e.stderr == "workspace-portal: Team request returned HTTP 422. Keep the same message ID.\n"
+            raise Error, 'This Full team uses native IRC. To assign work, mention the member’s @nick in #team.'
+          end
+
+          raise
+        end
         return output
       end
       root_thread = manifest.dig('codex', 'thread_id')

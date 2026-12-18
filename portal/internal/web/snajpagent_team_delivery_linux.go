@@ -80,13 +80,34 @@ func (op *SnajpagentTeamScope) leadCaller() teamruntime.SnajpagentTeamCaller {
 }
 
 func (s *Server) assignSnajpagentTeamMember(ctx context.Context, op *SnajpagentTeamScope, request teamRequestBody) error {
-	if op.Custody.Spec.Worker.HostContextSHA256 != "" || request.Address != "" || request.Role != "" || request.Preset != "" || request.modelProvided || request.effortProvided ||
+	if request.Address != "" || request.Role != "" || request.Preset != "" || request.modelProvided || request.effortProvided ||
 		(request.From != "" && request.From != "lead") {
 		return teamruntime.ErrSnajpagentTeamPolicy
 	}
 	member, exists := op.member(request.To)
 	if !exists || member.PackageRoot != op.config.PackageRoot || member.CatalogDigest != op.config.Catalog.CatalogDigest {
 		return teamruntime.ErrSnajpagentTeamPolicy
+	}
+	lead := op.leadCaller()
+	address := member.Selection.Address
+	directory := filepath.Join(op.Custody.Spec.InstanceDirectory, "members", address)
+	executable := filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
+	route := teamruntime.SnajpagentTeamMemberRoute{Session: lead.Session, Member: address,
+		Incarnation: member.Incarnation, ScopeKey: inputdelivery.Digest([]string{"snajpagent-team-member", member.GrantDigest}),
+		Directory: filepath.Join(directory, "dotdir"), Executable: executable}
+	assignment := teamruntime.SnajpagentTeamAssignment{MessageID: request.MessageID, To: request.To, Text: request.Message}
+	commitment, err := teamruntime.SnajpagentAssignmentStartup(route, member.AddID, assignment)
+	if err != nil {
+		return err
+	}
+	if op.Custody.Spec.Worker.HostContextSHA256 != "" {
+		if member.Ready == nil {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		if err := op.Check(ctx); err != nil {
+			return err
+		}
+		return errSnajpagentTeamNativeIRCRequired
 	}
 	store, err := op.Delivery(ctx)
 	if err != nil {
@@ -96,27 +117,16 @@ func (s *Server) assignSnajpagentTeamMember(ctx context.Context, op *SnajpagentT
 	if err != nil {
 		return err
 	}
-	lead := op.leadCaller()
 	fresh, observed, _, err := observeSnajpagentHistoryOwner(ctx, host, op.Custody)
 	if err != nil {
 		return err
 	}
-	executable := filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
 	leadView, peer, err := ownerlaunch.ConnectView(ctx, lead.Identity.Directory, executable, op.Custody.Owner, fresh.ControlGroup)
 	if err != nil {
 		return err
 	}
 	defer leadView.Close()
-	address := member.Selection.Address
-	directory := filepath.Join(op.Custody.Spec.InstanceDirectory, "members", address)
-	route := teamruntime.SnajpagentTeamMemberRoute{Session: lead.Session, Member: address,
-		Incarnation: member.Incarnation, ScopeKey: inputdelivery.Digest([]string{"snajpagent-team-member", member.GrantDigest}),
-		Directory: filepath.Join(directory, "dotdir"), Executable: executable, Cgroup: fresh.ControlGroup}
-	assignment := teamruntime.SnajpagentTeamAssignment{MessageID: request.MessageID, To: request.To, Text: request.Message}
-	commitment, err := teamruntime.SnajpagentAssignmentStartup(route, member.AddID, assignment)
-	if err != nil {
-		return err
-	}
+	route.Cgroup = fresh.ControlGroup
 	stage := supervisor.WorkerRequest{ID: member.AddID, Member: address, Action: supervisor.WorkerStart,
 		WorkingDirectory: op.Custody.Spec.Worker.WorkingDirectory, ConfigDigest: member.ConfigDigest,
 		Name: op.config.Scope.Slug + "/" + address, AddID: member.AddID, MemberIncarnation: member.Incarnation,

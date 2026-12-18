@@ -24,6 +24,13 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
+const (
+	snajpagentTeamNativeIRCRequired = "team_native_irc_required"
+	snajpagentTeamNativeIRCGuidance = "This Full team uses native IRC. To assign work, mention the member’s @nick in #team."
+)
+
+var errSnajpagentTeamNativeIRCRequired = errors.New(snajpagentTeamNativeIRCGuidance)
+
 func snajpagentTeamIRCConfig(original []byte, incarnation string) []byte {
 	return fmt.Appendf(slices.Clone(original), "\n[irc]\nroom_name = #team\nmodel_nick = agent_%s\noperator_nick = operator_%s\n",
 		incarnation[:16], incarnation[:16])
@@ -182,6 +189,14 @@ func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summa
 			err = teamruntime.ErrSnajpagentTeamPolicy
 		}
 		if err != nil {
+			if errors.Is(err, errSnajpagentTeamNativeIRCRequired) {
+				// The paired CLI's original operator transport only reports
+				// the HTTP status on failure. Reserve 422 for this refusal.
+				s.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+					"code": snajpagentTeamNativeIRCRequired, "error": snajpagentTeamNativeIRCGuidance,
+				})
+				return true
+			}
 			s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
 			return true
 		}

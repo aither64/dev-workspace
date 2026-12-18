@@ -9,7 +9,6 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
-	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/google/uuid"
 )
@@ -31,27 +30,17 @@ func freezeSnajpagentNewTeam(preset teamruntime.Preset, candidate *snajpagentNew
 		}
 		team.AddIDs[i] = id.String()
 	}
-	digest, err := snajpagentNewTeamContextDigest(preset)
+	_, digest, err := team.renderLeadContext(true)
 	if err != nil {
 		return nil, err
 	}
-	team.LeadContextSHA256 = digest
-	return team, nil
-}
-
-func snajpagentNewTeamContextDigest(preset teamruntime.Preset) (string, error) {
-	team := snajpagentNewTeam{Preset: preset}
-	addresses := team.addresses()
-	_, digest, err := team.leadContext()
-	if err != nil {
-		return "", err
-	}
 	for _, member := range preset.Members {
-		if _, _, err := supervisor.TeamHostContext(member.Instructions, addresses); err != nil {
-			return "", err
+		if _, _, err := team.renderContext(member.Instructions, true); err != nil {
+			return nil, err
 		}
 	}
-	return digest, nil
+	team.LeadContextSHA256 = digest
+	return team, nil
 }
 
 func prepareSnajpagentFullIRCConfig(config providerconfig.Config, address string) ([]byte, error) {

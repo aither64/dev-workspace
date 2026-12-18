@@ -314,7 +314,7 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 					return proof, teamruntime.ErrSnajpagentTeamHeld
 				}
 				selected, addID, found := receipt.Request.Team.member(member.Selection.Address)
-				packet, hash, contextErr := supervisor.TeamHostContext(member.Selection.Instructions, receipt.Request.Team.addresses())
+				packet, hash, contextErr := receipt.Request.Team.memberContext(member.Selection.Instructions)
 				if !found || selected != member.Selection || addID != member.AddID || contextErr != nil ||
 					packet != stage.HostContext || hash != stage.HostContextSHA256 {
 					return proof, teamruntime.ErrSnajpagentTeamHeld

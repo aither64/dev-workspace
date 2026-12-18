@@ -42,18 +42,50 @@ func (team *snajpagentNewTeam) addresses() []string {
 
 const snajpagentContactLeadInstructions = "Send to an approved cross-session contact only when irc_state lists one current peer_session that exactly matches the requested session, using that route's explicit native irc_send target and peer nickname."
 
-func (team *snajpagentNewTeam) leadContext() (string, string, error) {
-	instructions := team.Preset.LeadInstructions + "\n\n" + snajpagentContactLeadInstructions
+const snajpagentFullRoomInstructions = "Use irc_state to find the joined #team channel. " +
+	"Use irc_send with the exact channel:<id> target and the recipient's @nick in a regular message for assignments, questions, follow-ups and reports. " +
+	"Follow this native IRC workflow for your team's work, including any assignments described in your saved role. " +
+	"If the room is unavailable, preserve pending work and report the blocker in your local response."
+
+func (team *snajpagentNewTeam) renderContext(instructions string, nativeIRC bool) (string, string, error) {
+	if nativeIRC {
+		instructions += "\n\n" + snajpagentFullRoomInstructions
+	}
 	return supervisor.TeamHostContext(instructions, team.addresses())
+}
+
+func (team *snajpagentNewTeam) renderLeadContext(nativeIRC bool) (string, string, error) {
+	instructions := team.Preset.LeadInstructions + "\n\n" + snajpagentContactLeadInstructions
+	return team.renderContext(instructions, nativeIRC)
+}
+
+// The accepted lead digest selects the same instructions for every seat,
+// including members first started or restored by a newer package.
+func (team *snajpagentNewTeam) leadContext() (packet string, nativeIRC bool, err error) {
+	for _, current := range []bool{true, false} {
+		packet, digest, err := team.renderLeadContext(current)
+		if err == nil && digest == team.LeadContextSHA256 {
+			return packet, current, nil
+		}
+	}
+	return "", false, supervisor.ErrIdentity
+}
+
+func (team *snajpagentNewTeam) memberContext(instructions string) (string, string, error) {
+	_, nativeIRC, err := team.leadContext()
+	if err != nil {
+		return "", "", err
+	}
+	return team.renderContext(instructions, nativeIRC)
 }
 
 func matchesSnajpagentNewTeamWorker(worker supervisor.WorkerRequest, team *snajpagentNewTeam) bool {
 	if team == nil {
 		return worker.HostContext == "" && worker.HostContextSHA256 == "" && !worker.IRCStartupPeer
 	}
-	packet, digest, err := team.leadContext()
+	packet, _, err := team.leadContext()
 	return err == nil && worker.IRCControl && !worker.IRCStartupPeer && !worker.AllowPrimarySelection && worker.HostToolSHA256 == "" &&
-		digest == team.LeadContextSHA256 && worker.HostContextSHA256 == digest && worker.HostContext == packet
+		worker.HostContextSHA256 == team.LeadContextSHA256 && worker.HostContext == packet
 }
 
 func (team *snajpagentNewTeam) member(address string) (teamruntime.MemberSpec, string, bool) {
@@ -90,6 +122,6 @@ func (team *snajpagentNewTeam) valid(request snajpagentNewRequest) bool {
 		}
 		seen[id] = true
 	}
-	_, digest, err := team.leadContext()
-	return err == nil && digest == team.LeadContextSHA256
+	_, _, err := team.leadContext()
+	return err == nil
 }

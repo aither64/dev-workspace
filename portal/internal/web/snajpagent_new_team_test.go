@@ -162,16 +162,52 @@ func TestManagedFullTeamNewLeadUsesExactRoomAndContext(t *testing.T) {
 	receipt.Snajpagent.IRCControlVersion = 2
 	spec := newSnajpagentLaunchSpec(receipt, snajpagentNewRuntime{installedWeb: true})
 	worker := spec.Worker
+	contextInstructions := func(packet string) string {
+		t.Helper()
+		var context struct {
+			Instructions string `json:"instructions"`
+		}
+		if err := json.Unmarshal([]byte(packet), &context); err != nil {
+			t.Fatal(err)
+		}
+		return context.Instructions
+	}
 	if !matchesSnajpagentNewTeamWorker(worker, team) || worker.ManagedNewV1 == "" ||
 		worker.HostToolSHA256 != "" || !strings.Contains(worker.HostContext, "architect0") ||
 		!strings.Contains(worker.HostContext, "implementer1") ||
-		!strings.Contains(worker.HostContext, snajpagentContactLeadInstructions) {
+		!strings.Contains(worker.HostContext, snajpagentContactLeadInstructions) ||
+		!strings.Contains(contextInstructions(worker.HostContext), snajpagentFullRoomInstructions) {
 		t.Fatal("held lead lacks its exact input proof and ordered role context")
 	}
-	memberPacket, _, err := supervisor.TeamHostContext(team.Preset.Members[0].Instructions, team.addresses())
-	if err != nil || strings.Contains(memberPacket, "peer_session") {
-		t.Fatal("peer context acquired lead-only contact instructions")
+	memberInstructions := team.Preset.Members[0].Instructions
+	memberPacket, memberDigest, err := team.memberContext(memberInstructions)
+	if err != nil || strings.Contains(memberPacket, "peer_session") ||
+		!strings.Contains(contextInstructions(memberPacket), snajpagentFullRoomInstructions) {
+		t.Fatal("unexpected communication guidance in peer context")
 	}
+	old := *team
+	oldLead, oldDigest, err := supervisor.TeamHostContext(team.Preset.LeadInstructions+"\n\n"+snajpagentContactLeadInstructions, team.addresses())
+	if err != nil || oldDigest == team.LeadContextSHA256 {
+		t.Fatal("fresh lead reused the older instructions")
+	}
+	old.LeadContextSHA256 = oldDigest
+	receipt.Request.Team = &old
+	oldWorker := newSnajpagentLaunchSpec(receipt, snajpagentNewRuntime{installedWeb: true}).Worker
+	rawOldMember, oldMemberDigest, err := supervisor.TeamHostContext(memberInstructions, old.addresses())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldMember, digest, err := old.memberContext(memberInstructions)
+	if err != nil || oldWorker.HostContext != oldLead || oldMember != rawOldMember ||
+		digest != oldMemberDigest || memberDigest == oldMemberDigest ||
+		!matchesSnajpagentNewTeamWorker(oldWorker, &old) || matchesSnajpagentNewTeamWorker(oldWorker, team) {
+		t.Fatal("retained receipt did not select its exact old context for both seats")
+	}
+	old.LeadContextSHA256 = strings.Repeat("0", 64)
+	if _, _, err := old.memberContext(memberInstructions); err == nil {
+		t.Fatal("unknown lead digest admitted a member context")
+	}
+	receipt.Request.Team = team
 	crossed := worker
 	crossed.HostContext = strings.ReplaceAll(crossed.HostContext, "implementer1", "substituted")
 	if matchesSnajpagentNewTeamWorker(crossed, team) || matchesSnajpagentNewTeamWorker(worker, nil) {

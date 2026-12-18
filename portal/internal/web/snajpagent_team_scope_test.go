@@ -7,11 +7,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -19,6 +22,57 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
+
+func TestSnajpagentFullClassicAssignmentStopsBeforeDelivery(t *testing.T) {
+	workspace, stateRoot, authorityDir := t.TempDir(), t.TempDir(), t.TempDir()
+	slug := "2026-12-18-team"
+	transition, err := os.OpenFile(filepath.Join(stateRoot, "transition.lock"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transition.Close()
+	runtime, err := os.OpenFile(filepath.Join(authorityDir, slug+".lock"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	config := SnajpagentTeamConfig{
+		Scope:        SnajpagentReceiptScope{Workspace: workspace, Slug: slug, UserStateRoot: stateRoot},
+		PackageRoot:  workspace,
+		AuthorityDir: authorityDir,
+		Catalog:      &agentteams.Catalog{CatalogDigest: strings.Repeat("a", 64)},
+		Check:        func(ctx context.Context, _ *os.File, _ bool) error { return ctx.Err() },
+	}
+	operation := &SnajpagentTeamScope{config: config, transition: transition, runtime: runtime,
+		Custody: sessionlaunch.LeadCustody{
+			Binding: session.BackendBinding{Workspace: workspace, Slug: slug, SessionIncarnation: strings.Repeat("b", 64)},
+			Spec:    sessionlaunch.Spec{Worker: supervisor.WorkerRequest{HostContextSHA256: strings.Repeat("c", 64)}},
+		},
+		Roster: &teamruntime.SnajpagentRoster{Members: []teamruntime.SnajpagentRosterMember{
+			{Selection: teamruntime.MemberSpec{Address: "implementer0"}, PackageRoot: config.PackageRoot, CatalogDigest: config.Catalog.CatalogDigest,
+				AddID: "12345678-1234-4234-8234-123456789abc", Incarnation: strings.Repeat("d", 64), Ready: &teamruntime.SnajpagentRosterReady{}},
+		}},
+	}
+	server := &Server{}
+	request := teamRequestBody{To: "implementer0", Message: "Private task", MessageID: "12345678-1234-4234-8234-123456789abd"}
+	if err := server.assignSnajpagentTeamMember(t.Context(), operation, request); !errors.Is(err, errSnajpagentTeamNativeIRCRequired) ||
+		operation.store != nil {
+		t.Fatalf("Full assignment crossed the pre-delivery refusal: %v", err)
+	}
+	for _, invalid := range []teamRequestBody{
+		{To: "implementer1", Message: request.Message, MessageID: request.MessageID},
+		{To: request.To, Message: "", MessageID: request.MessageID},
+		{To: request.To, Message: request.Message, MessageID: request.MessageID, From: "implementer0"},
+	} {
+		if err := server.assignSnajpagentTeamMember(t.Context(), operation, invalid); !errors.Is(err, teamruntime.ErrSnajpagentTeamPolicy) {
+			t.Fatalf("invalid assignment got a capability response: %v", err)
+		}
+	}
+	operation.config.Check = func(context.Context, *os.File, bool) error { return teamruntime.ErrSnajpagentTeamHeld }
+	if err := server.assignSnajpagentTeamMember(t.Context(), operation, request); !errors.Is(err, teamruntime.ErrSnajpagentTeamHeld) {
+		t.Fatalf("withdrawn authority got a capability response: %v", err)
+	}
+}
 
 func TestSnajpagentTeamThreadDeadline(t *testing.T) {
 	for _, tc := range []struct {

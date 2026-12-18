@@ -101,7 +101,7 @@ func (s *Server) startSnajpagentIRCMember(ctx context.Context, config Snajpagent
 	if !found || saved != member || savedAdd != addID {
 		return teamruntime.ErrSnajpagentTeamPolicy
 	}
-	packet, contextDigest, err := supervisor.TeamHostContext(member.Instructions, team.addresses())
+	packet, contextDigest, err := team.memberContext(member.Instructions)
 	if err != nil {
 		return err
 	}

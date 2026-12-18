@@ -146,7 +146,7 @@ func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope Sn
 		return sessionlaunch.ErrHeld
 	}
 	if team != nil {
-		packet, digest, err := supervisor.TeamHostContext(selected.Instructions, team.addresses())
+		packet, digest, err := team.memberContext(selected.Instructions)
 		if err != nil || worker.HostContext != packet || worker.HostContextSHA256 != digest {
 			return sessionlaunch.ErrHeld
 		}

@@ -270,8 +270,8 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 	spec.Worker.IRCControl = ids.IRCControlVersion != 0
 	if request.Team != nil {
 		spec.Worker.HostContextSHA256 = request.Team.LeadContextSHA256
-		packet, digest, err := request.Team.leadContext()
-		if err == nil && digest == spec.Worker.HostContextSHA256 {
+		packet, _, err := request.Team.leadContext()
+		if err == nil {
 			spec.Worker.HostContext = packet
 		}
 	}
