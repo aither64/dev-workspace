@@ -396,6 +396,13 @@ func (s *Server) snajpagentArchiveCommand(ctx context.Context) (string, error) {
 // private instance directories used by every attempt.
 func matchesSnajpagentSpec(receipt snajpagentCreationReceipt, spec sessionlaunch.Spec) bool {
 	identity, descriptor, worker := receipt.Snajpagent, spec.Descriptor, spec.Worker
+	if f := receipt.Request.WholeFork; f != nil {
+		if len(f.Roles) == 0 || descriptor.AppStorePath != f.DestinationApp || worker.ForkRole != f.Roles[0].Ref || !worker.ValidForkRole() {
+			return false
+		}
+	} else if !worker.ForkRole.IsZero() {
+		return false
+	}
 	return spec.ReceiptID == receipt.ReceiptID && spec.LeadIncarnation == identity.LeadIncarnation &&
 		spec.InitialOperationID == receipt.operationID() &&
 		descriptor.Workspace == receipt.Workspace && descriptor.Slug == receipt.Request.Slug &&

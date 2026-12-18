@@ -51,22 +51,23 @@ type snajpagentCreationReceipt struct {
 }
 
 type snajpagentNewRequest struct {
-	Kind                        string                   `json:"kind"`
-	Backend                     string                   `json:"backend"`
-	Slug                        string                   `json:"slug"`
-	PreparationID               string                   `json:"preparationId,omitempty"`
-	PreparationDigest           string                   `json:"preparationDigest,omitempty"`
-	Sensitive                   bool                     `json:"sensitive"`
-	BrowserNotificationsEnabled *bool                    `json:"browserNotificationsEnabled,omitempty"`
-	AutomaticGoal               bool                     `json:"automaticGoal"`
-	HostProvider                string                   `json:"hostProvider,omitempty"`
-	Profile                     providerconfig.ProfileID `json:"profile"`
-	Model                       string                   `json:"model"`
-	Effort                      string                   `json:"effort"`
-	InitialInput                snajpagentInitialInput   `json:"initialInput,omitzero"`
-	Fork                        *snajpagentForkRequest   `json:"fork,omitempty"`
-	Plan                        *snajpagentPlanRequest   `json:"plan,omitempty"`
-	Team                        *snajpagentNewTeam       `json:"team,omitempty"`
+	Kind                        string                      `json:"kind"`
+	Backend                     string                      `json:"backend"`
+	Slug                        string                      `json:"slug"`
+	PreparationID               string                      `json:"preparationId,omitempty"`
+	PreparationDigest           string                      `json:"preparationDigest,omitempty"`
+	Sensitive                   bool                        `json:"sensitive"`
+	BrowserNotificationsEnabled *bool                       `json:"browserNotificationsEnabled,omitempty"`
+	AutomaticGoal               bool                        `json:"automaticGoal"`
+	HostProvider                string                      `json:"hostProvider,omitempty"`
+	Profile                     providerconfig.ProfileID    `json:"profile"`
+	Model                       string                      `json:"model"`
+	Effort                      string                      `json:"effort"`
+	InitialInput                snajpagentInitialInput      `json:"initialInput,omitzero"`
+	Fork                        *snajpagentForkRequest      `json:"fork,omitempty"`
+	WholeFork                   *snajpagentWholeForkRequest `json:"wholeFork,omitempty"`
+	Plan                        *snajpagentPlanRequest      `json:"plan,omitempty"`
+	Team                        *snajpagentNewTeam          `json:"team,omitempty"`
 }
 
 // snajpagentForkRequest freezes the exact admitted source and inherited seed.
@@ -212,7 +213,9 @@ func validSnajpagentCreationSetting(value string, limit int) bool {
 
 func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug string) error {
 	request, identity := r.Request, r.Snajpagent
-	if (r.Schema != snajpagentNewReceiptSchema && r.Schema != snajpagentForkReceiptSchema && r.Schema != snajpagentPlanReceiptSchema && r.Schema != snajpagentTeamNewReceiptSchema) ||
+	wholeFork := r.Schema == snajpagentWholeForkReceiptSchema
+	if wholeFork != (request.WholeFork != nil) ||
+		(!wholeFork && r.Schema != snajpagentNewReceiptSchema && r.Schema != snajpagentForkReceiptSchema && r.Schema != snajpagentPlanReceiptSchema && r.Schema != snajpagentTeamNewReceiptSchema) ||
 		request.Backend != snajpagentNewBackend || identity.BackendContract != 1 {
 		return agentbackend.ErrUnsupportedBinding
 	}
@@ -242,16 +245,16 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 	}
 	if identity.DaybreakPreset != "" && (identity.DaybreakPreset != "gpt-6-sol" || !identity.PrimaryDaybreak) ||
 		identity.OriginalEffortFallback && (identity.NativeDirect || request.Profile != providerconfig.Gateway ||
-			request.Kind != "new" || request.Plan != nil || request.Fork != nil || request.Team != nil && !identity.NativeTeamFallback) ||
+			request.Kind != "new" && !wholeFork || request.Plan != nil || request.Fork != nil || request.Team != nil && !identity.NativeTeamFallback) ||
 		identity.PrimaryDaybreak && !identity.NativeDirect ||
 		identity.NativeDirect && (identity.NativeTeamFallback || request.Profile != providerconfig.Subscription ||
-			request.HostProvider != "openai" || request.Kind != "new" || request.Plan != nil || request.Fork != nil || identity.IRCControlVersion == 0) {
+			request.HostProvider != "openai" || request.Kind != "new" && !wholeFork || request.Plan != nil || request.Fork != nil || identity.IRCControlVersion == 0) {
 		return errors.New("invalid direct subscription launch identity")
 	}
 	if request.AutomaticGoal && !identity.GoalPolicyV1 {
 		return errors.New("automatic goal policy requires a qualified managed owner")
 	}
-	if (request.Team != nil) != (r.Schema == snajpagentTeamNewReceiptSchema) ||
+	if !wholeFork && (request.Team != nil) != (r.Schema == snajpagentTeamNewReceiptSchema) ||
 		(identity.IRCControlVersion == 2) != (request.Team != nil) ||
 		identity.NativeTeamFallback && request.Team == nil ||
 		identity.FixedPrimarySelection && (request.Team == nil || !identity.authBound()) ||
@@ -280,6 +283,11 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 			request.Fork.Seed.Goals != "" && !identity.GoalPolicyV1 {
 			return errors.New("invalid snajpagent Fork source")
 		}
+	case wholeFork && request.Kind == "fork" && request.Fork == nil && request.Plan == nil:
+		if request.PreparationID != "" || request.PreparationDigest != "" || !request.InitialInput.IsZero() ||
+			!request.WholeFork.valid(request, identity) {
+			return errors.New("invalid snajpagent whole-session Fork source")
+		}
 	default:
 		return errors.New("invalid snajpagent request kind")
 	}
@@ -302,7 +310,11 @@ func (r snajpagentCreationReceipt) encode() ([]byte, error) {
 	if err := r.validate(r.WorkspaceName, r.Workspace, r.Request.Slug); err != nil {
 		return nil, err
 	}
-	return json.Marshal(r)
+	data, err := json.Marshal(r)
+	if err == nil && r.Schema == snajpagentWholeForkReceiptSchema && len(data) > maxCreationReceiptBytes {
+		return nil, errors.New("snajpagent whole-session Fork exceeds the creation receipt limit")
+	}
+	return data, err
 }
 
 // The accepted record is compared with the caller's independent workspace and
@@ -322,7 +334,7 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	}
 	request, err := snajpagentReceiptFields(raw["request"], []string{
 		"kind", "backend", "slug", "sensitive", "automaticGoal", "profile", "model", "effort",
-	}, "browserNotificationsEnabled", "hostProvider", "preparationId", "preparationDigest", "initialInput", "fork", "plan", "team")
+	}, "browserNotificationsEnabled", "hostProvider", "preparationId", "preparationDigest", "initialInput", "fork", "wholeFork", "plan", "team")
 	if err != nil {
 		return receipt, err
 	}
@@ -390,13 +402,23 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 			}
 		}
 	case "fork":
-		if _, present := request["fork"]; !present {
-			return receipt, errors.New("snajpagent Fork receipt lacks source")
-		}
 		for _, key := range []string{"preparationId", "preparationDigest", "initialInput"} {
 			if _, present := request[key]; present {
 				return receipt, fmt.Errorf("snajpagent Fork receipt contains %q", key)
 			}
+		}
+		if whole, present := request["wholeFork"]; present {
+			if _, err := snajpagentReceiptFields(whole, []string{
+				"sourceSlug", "sourceReceiptId", "sourceReceiptSha256", "sourceDeletionHistorySha256", "sourceSessionIncarnation",
+				"sourceBindingRevision", "sourceBindingSha256", "sourceApp", "sourceSensitive", "destinationApp", "roles",
+			}, "sourceRosterSha256"); err != nil {
+				return receipt, err
+			}
+			var fork snajpagentWholeForkRequest
+			if err := decodeCreationJSON(whole, &fork); err != nil {
+				return receipt, err
+			}
+			break
 		}
 		fork, err := snajpagentReceiptFields(request["fork"], []string{
 			"sourceSlug", "sourceReceiptId", "sourceDeletionHistorySha256", "sourceSessionIncarnation",
@@ -531,12 +553,18 @@ func (r snajpagentCreationReceipt) operationID() string {
 	if r.Request.Fork != nil {
 		return r.Request.Fork.Seed.Operation
 	}
+	if f := r.Request.WholeFork; f != nil && len(f.Roles) != 0 {
+		return f.Roles[0].Ref.Operation
+	}
 	return r.Request.InitialInput.OperationID
 }
 
 func (r snajpagentCreationReceipt) managedCommitment() (string, error) {
 	if r.Request.Fork != nil {
 		return r.Request.Fork.Seed.SHA256()
+	}
+	if f := r.Request.WholeFork; f != nil && len(f.Roles) != 0 && f.Roles[0].Ref.Valid() {
+		return f.Roles[0].Ref.SHA256, nil
 	}
 	if !r.Request.InitialInput.valid() {
 		return "", sessionlaunch.ErrConflict

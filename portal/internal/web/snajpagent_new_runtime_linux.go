@@ -258,11 +258,14 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 	if request.Fork != nil {
 		spec.Worker.Fork = request.Fork.Seed
 	}
-	if runtime.installedWeb || runtime.gatewayTurns != "" || request.Fork != nil || ids.GoalPolicyV1 {
+	if f := request.WholeFork; f != nil && len(f.Roles) != 0 {
+		spec.Worker.ForkRole = f.Roles[0].Ref
+	}
+	if runtime.installedWeb || runtime.gatewayTurns != "" || request.Fork != nil || request.WholeFork != nil || ids.GoalPolicyV1 {
 		spec.Worker.ManagedNewV1, _ = receipt.managedCommitment()
 	}
 	spec.Worker.GoalPolicyV1 = ids.GoalPolicyV1
-	spec.Worker.AllowPrimarySelection = !ids.NativeDirect && request.Team == nil && request.Fork == nil && runtime.SelectionMenu != nil
+	spec.Worker.AllowPrimarySelection = !ids.NativeDirect && request.Team == nil && request.Fork == nil && request.WholeFork == nil && runtime.SelectionMenu != nil
 	spec.Worker.NativeTeamFallback = ids.NativeTeamFallback
 	spec.Worker.NativeDirect = ids.NativeDirect
 	spec.Worker.FixedPrimarySelection = ids.FixedPrimarySelection
@@ -287,6 +290,9 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	}
 	if receipt.Request.Fork != nil {
 		return s.runSnajpagentForkLocked(ctx, controller, receipt, spec, runtime, dotdir, locks, receiptSHA, transition)
+	}
+	if receipt.Request.WholeFork != nil {
+		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
 	}
 	freshSelectable := spec.Worker.AllowPrimarySelection
 	spec, err := inspectSnajpagentNewLaunchSpec(ctx, controller, spec)

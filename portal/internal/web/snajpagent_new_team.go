@@ -102,7 +102,7 @@ func (team *snajpagentNewTeam) member(address string) (teamruntime.MemberSpec, s
 
 func (team *snajpagentNewTeam) valid(request snajpagentNewRequest) bool {
 	preset := team.Preset
-	if request.Kind != "new" || request.HostProvider == "" ||
+	if request.Kind != "new" && (request.Kind != "fork" || request.WholeFork == nil) || request.HostProvider == "" ||
 		(request.Profile != providerconfig.Gateway || request.HostProvider == "openai") &&
 			(request.Profile != providerconfig.Subscription || request.HostProvider != "openai") || request.Fork != nil || request.Plan != nil ||
 		!managedFullTeamID.MatchString(preset.ID) || validDirectTeamPreset(preset) != nil ||
