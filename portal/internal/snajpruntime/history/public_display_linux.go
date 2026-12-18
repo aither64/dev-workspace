@@ -240,7 +240,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 	var lastEvent uint64
 	for i := range rows {
 		row := &rows[i]
-		seq, ok := publicDisplayRowSequence(*row)
+		seq, ok := publicDisplayRowSequence(*row, initial)
 		if !ok || seq != 0 && (seq < initial || seq >= cut || seq <= lastEvent) {
 			return NativePage{}, ErrSourceLost
 		}
@@ -261,7 +261,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 	return page, nil
 }
 
-func publicDisplayRowSequence(row Row) (uint64, bool) {
+func publicDisplayRowSequence(row Row, initial uint64) (uint64, bool) {
 	if row.Role == "assistant" {
 		response, suffix, ok := strings.Cut(row.ID, "/")
 		ordinal, err := strconv.ParseUint(suffix, 10, 63)
@@ -274,7 +274,7 @@ func publicDisplayRowSequence(row Row) (uint64, bool) {
 		return 0, false
 	}
 	if row.Role == "user" {
-		return seq, kind == "input_received" && row.Text != ""
+		return seq, row.Text != "" && (kind == "input_received" || kind == "steering_added" && seq > initial)
 	}
 	return seq, row.Role == "tool" &&
 		(kind == "tool_started" && row.Text == "Tool started" || kind == "tool_finished" && row.Text == "Tool finished")

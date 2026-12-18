@@ -26,7 +26,8 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 		"user final", "tool final", "off-page final", "duplicate final row",
 		"changed bound", "changed request", "wrong input digest", "proof field",
 		"legacy empty user", "tool payload", "cursor at cut", "row timestamp", "empty row timestamp", "timed newest", "missing timing",
-		"wrong timing echo", "unsolicited timing",
+		"wrong timing echo", "unsolicited timing", "steering", "initial steering",
+		"empty steering", "duplicate steering sequence", "queued user",
 	} {
 		t.Run(name, func(t *testing.T) {
 			rows := []Row{
@@ -49,6 +50,18 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 			var wantTiming TurnTiming
 			localRequest := req
 			switch name {
+			case "steering", "empty steering", "duplicate steering sequence", "queued user":
+				wireRows[1] = map[string]string{"id": "event/12/steering_added", "role": "user", "text": "Steer [masked]"}
+				switch name {
+				case "empty steering":
+					wireRows[1]["text"] = ""
+				case "duplicate steering sequence":
+					wireRows[1]["id"] = "event/10/steering_added"
+				case "queued user":
+					wireRows[1]["id"] = "event/12/future_turn_queued"
+				}
+			case "initial steering":
+				wireRows[0]["id"] = "event/2/steering_added"
 			case "row timestamp":
 				rows[2].Timestamp = "2026-12-18T10:12:34.125Z"
 				wireRows[2]["timestamp"] = rows[2].Timestamp
@@ -112,7 +125,7 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 				t.Fatal(err)
 			}
 			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, localRequest, 2)
-			if name == "exact" || name == "null final" || name == "timed newest" || name == "row timestamp" {
+			if name == "exact" || name == "null final" || name == "timed newest" || name == "row timestamp" || name == "steering" {
 				if err != nil || len(page.Rows) != 4 || page.Rows[0].Input.Sequence != 10 || page.Rows[0].Text != rows[0].Text || page.Rows[2] != rows[2] ||
 					!page.More || page.NextBefore != 12 || page.Watermark != frozen ||
 					page.DisplayFinalID != wantFinal || page.Timing != wantTiming || page.final != nil {
@@ -121,6 +134,10 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 				entries, err := projectRows(page.Rows)
 				if err != nil || entries[2].Timestamp != rows[2].Timestamp || entries[0].Timestamp != "" {
 					t.Fatalf("public timestamp projection = %+v, %v", entries, err)
+				}
+				if name == "steering" && (page.Rows[1].Input != (ProtectedTurnInput{Sequence: 12}) ||
+					entries[1].ItemID != wireRows[1]["id"] || entries[1].Kind != "userMessage" || entries[1].Text != wireRows[1]["text"]) {
+					t.Fatal("proved steering row did not project as an ordinary user message")
 				}
 				encoded, err := json.Marshal(page)
 				if err != nil || strings.Contains(string(encoded), "DisplayFinalID") ||
