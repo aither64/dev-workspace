@@ -101,6 +101,7 @@ type publicDisplayRequest struct {
 	Before    uint64          `json:"before"`
 	InputSHA  string          `json:"input_sha256"`
 	Timing    uint8           `json:"timing,omitempty"`
+	Activity  uint8           `json:"activity,omitempty"`
 }
 
 func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page PageRequest) (NativePage, error) {
@@ -123,11 +124,17 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 		}
 		req.Timing = 1
 	}
+	if page.Activity {
+		if older || !helper.liveOlder {
+			return NativePage{}, ErrSourceLost
+		}
+		req.Activity = 1
+	}
 	if older {
 		req.Before = page.Before
 	}
 	return runHelper(ctx, helper, older, func(slot *helperSlot) (NativePage, error) {
-		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+int(req.Timing)*timingRequestBytes)
+		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+int(req.Timing)*timingRequestBytes+int(req.Activity)*activityRequestBytes)
 		if err != nil {
 			return NativePage{}, err
 		}
@@ -208,7 +215,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 		return NativePage{}, protectedRefusal(fields, kind)
 	}
 	page := NativePage{Target: ref, Watermark: frozen}
-	echo := readProtectedObject(fields["request"], 7)
+	echo := readProtectedObject(fields["request"], 8)
 	bound, boundOK := readHelperWatermark(echo["watermark"])
 	ancestor, ancestorOK := readHelperWatermark(fields["page_watermark"])
 	var through, before uint64
@@ -219,13 +226,17 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 	}
 	var finalID *string
 	timing, timingOK := readTurnTiming(fields["timing"], req.Timing)
-	var timingEcho uint8
-	if kind != "protected_public_page" || len(fields) != 8+int(req.Timing) ||
+	activity, tools, activityOK := readTurnActivity(fields["activity"], req.Activity, req.Through)
+	var timingEcho, activityEcho uint8
+	if kind != "protected_public_page" || len(fields) != 8+int(req.Timing)+int(req.Activity) ||
+		!activityOK || len(tools) != 0 || !activity.matchesTiming(timing) ||
+		(req.Activity == 0 && echo["activity"] != nil) ||
+		(req.Activity == 1 && (!echo.read("activity", &activityEcho) || activityEcho != 1)) ||
 		json.Unmarshal(fields["final_id"], &finalID) != nil || !timingOK ||
 		(req.Timing == 0 && echo["timing"] != nil) ||
 		(req.Timing == 1 && (!echo.read("timing", &timingEcho) || timingEcho != 1)) ||
 		!fields.read("session", &session) || session != ref.NativeID ||
-		len(echo) != 6+int(req.Timing) || !boundOK || helperWatermark(bound) != req.Watermark || !ancestorOK || ancestor != frozen ||
+		len(echo) != 6+int(req.Timing)+int(req.Activity) || !boundOK || helperWatermark(bound) != req.Watermark || !ancestorOK || ancestor != frozen ||
 		!echoesProtectedFile(echo["directory"], req.Directory) || !echoesProtectedFile(echo["journal"], req.Journal) ||
 		!echo.read("through", &through) || through != req.Through || !echo.read("before", &before) || before != req.Before ||
 		!echo.read("input_sha256", &inputSHA) || inputSHA != req.InputSHA ||
@@ -257,7 +268,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 	if finalID != nil && page.DisplayFinalID == "" {
 		return NativePage{}, ErrSourceLost
 	}
-	page.Rows, page.Timing = rows, timing
+	page.Rows, page.Timing, page.Activity = rows, timing, activity
 	return page, nil
 }
 

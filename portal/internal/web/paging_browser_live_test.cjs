@@ -209,6 +209,10 @@ async function checkProtectedComposer(page, baseURL, slug) {
   const turn = "d".repeat(32), threadId = "a".repeat(32);
   const firstPage = Promise.withResolvers();
   let idle = false, measured = false, bound = false, stopped = false, retained = false;
+  const toolRows = [
+    {itemId: "event/15/tool_started", kind: "tool", text: "Tool started", turnId: turn, summary: "Tool", activity: {}},
+    {itemId: "event/16/tool_finished", kind: "tool", text: "Tool finished", turnId: turn, summary: "Tool", activity: {}},
+  ];
   const stops = [], finishStop = Promise.withResolvers();
   await page.setViewportSize({width: 390, height: 844});
   await page.clock.install();
@@ -217,9 +221,9 @@ async function checkProtectedComposer(page, baseURL, slug) {
     return route.fulfill({json: {threadId, status: idle ? "idle" : "active", hasOlder: false, olderCursor: null,
       entries: idle ? [
         {itemId: "event/12/input_received", kind: "userMessage", text: "Protected first message", turnId: turn, turnStatus: "completed"},
-        {itemId: "event/15/tool_started", kind: "tool", text: "Tool started", turnId: turn, turnStatus: "completed"},
+        ...toolRows.map(tool => ({...tool, turnStatus: "completed"})),
         {itemId: `${turn}/0`, kind: "agentMessage", text: "Completed response", turnId: turn, turnStatus: "completed"},
-      ] : [{itemId: "event/12/input_received", kind: "userMessage", text: "First message"}]}});
+      ] : [{itemId: "event/12/input_received", kind: "userMessage", text: "First message"}, ...toolRows]}});
   });
   await page.route("**/activity", async route => {
     activityReads++;
@@ -227,10 +231,11 @@ async function checkProtectedComposer(page, baseURL, slug) {
     const observedAtMs = await page.evaluate(() => Date.now());
     const timing = measured ? {startedAtMs: observedAtMs - 12_000, stateSinceMs: observedAtMs - 6_000,
       coverageStartMs: observedAtMs - 20_000, coverageComplete: true, workingMs: 12_000,
-      idleMs: 6000, countsComplete: true, messages: 1, toolCalls: 2} : {};
+      idleMs: 6000, messages: 1, toolCalls: 2} : {};
     return route.fulfill({json: {threadId, currentState: idle ? "idle" : "working", observedAtMs,
       currentTurnId: idle ? "" : turn, ...timing}, headers: idle ? {} : {
       ...(retained ? {} : {"X-Workspace-Queue-Frontier": "b".repeat(64)}),
+      ...(measured ? {"X-Workspace-Turn-Counts": "1"} : {}),
       "X-Workspace-Steer-Frontier": "c".repeat(64),
       ...(stopped ? {} : {"X-Workspace-Stop-Frontier": "d".repeat(32)}),
     }});
@@ -324,6 +329,12 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await expect(panel.getByRole("button", {name: "Start next"})).toHaveCount(0);
   firstPage.resolve();
   await expect(page.locator("#transcript .message.user")).toHaveText("First message");
+  await expect(page.locator("#transcript .message.event")).toHaveCount(0);
+  await page.getByRole("tab", {name: "Activity", exact: true}).click();
+  await expect(page.locator("#transcript .message")).toHaveText(["Tool started", "Tool finished"]);
+  await page.getByRole("tab", {name: "All", exact: true}).click();
+  await expect(page.locator("#transcript .message")).toHaveCount(3);
+  await page.getByRole("tab", {name: "Messages", exact: true}).click();
 
   queueFailure = 404;
   const staleQueue = page.waitForResponse(response => response.url().endsWith("/queue") && response.status() === 404);
@@ -418,13 +429,14 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await page.clock.fastForward(5_100);
   await expect(page.locator("#codex-status")).toHaveText("Idle");
   await expect(page.locator("#codex-work-elapsed")).toContainText("idle");
+  await expect(page.locator("#codex-work-counts")).toBeEmpty();
   await expect(page.getByRole("button", {name:"Send", exact:true})).toBeDisabled();
   await expect(page.locator("#transcript .message.user")).toHaveText("Protected first message");
   await expect(page.locator("#transcript .message.agent")).toHaveText("Completed response");
   await page.getByRole("tab", {name:"Activity", exact:true}).click();
-  await expect(page.locator("#transcript .message")).toHaveText("Tool started");
+  await expect(page.locator("#transcript .message")).toHaveText(["Tool started", "Tool finished"]);
   await page.getByRole("tab", {name:"All", exact:true}).click();
-  await expect(page.locator("#transcript .message")).toHaveCount(3);
+  await expect(page.locator("#transcript .message")).toHaveCount(4);
 
   const imageURL = "/fixture/composer-preview.png";
   await page.route(`**${imageURL}`, route => route.fulfill({contentType: "image/png", body: Buffer.from(
@@ -1058,14 +1070,16 @@ async function checkProtectedMember(page, baseURL, slug) {
   });
   await page.route("**/team-stats?**", route => {
     const {address, scope} = selection(route.request());
-    return route.fulfill({json: {members: [{address, snapshot: activity(scope, "working")}]}});
+    const snapshot = {...activity(scope, "working"), messages: 0, toolCalls: 1};
+    return route.fulfill({json: {members: [{address, snapshot}]}, headers: address === "implementer1" ?
+      {"X-Workspace-Turn-Counts": "1"} : {}});
   });
   const url = `${baseURL}/${slug}/`;
   await page.goto(url);
   const members = page.locator("#codex-member"), transcript = page.locator("#transcript");
   const editor = page.locator("#message-form textarea");
   const send = page.getByRole("button", {name: "Send", exact: true}), stop = page.locator("#interrupt");
-  const status = page.locator("#codex-status");
+  const status = page.locator("#codex-status"), counts = page.locator("#codex-work-counts");
   await expect(members).toBeVisible();
   await expect(members.locator("option")).toHaveText(["lead", "implementer0", "implementer1"]);
   await expect(transcript).toContainText("Lead answer");
@@ -1081,6 +1095,7 @@ async function checkProtectedMember(page, baseURL, slug) {
   await members.selectOption("implementer1");
   await expect(transcript).toContainText("implementer1 reply");
   await expect(status).toHaveText("Working");
+  await expect(counts).toHaveText("0 messages · 1 tool call");
   release.resolve();
   await page.getByRole("button", {name: "Load older", exact: true}).click();
   await expect(transcript).toContainText("Older peer reply");
@@ -1088,9 +1103,12 @@ async function checkProtectedMember(page, baseURL, slug) {
   await page.goBack();
   await expect(members).toHaveValue("implementer0");
   await expect(transcript).toContainText("implementer0 reply");
+  await expect(status).toHaveText("Working");
+  await expect(counts).toBeEmpty();
   await members.selectOption("lead");
   await expect(transcript).toContainText("Lead answer");
   await expect(status).toHaveText("Idle");
+  await expect(counts).toBeEmpty();
   await expect(editor).toHaveValue("Lead draft");
   await expect(send).toBeEnabled();
   await expect(page.locator("#codex-settings-open")).toBeEnabled();

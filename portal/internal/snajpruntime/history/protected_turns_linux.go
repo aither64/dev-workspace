@@ -24,7 +24,7 @@ type protectedTurnDecoder struct {
 	firstPeerInput bool
 }
 
-func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protectedPagingRequest) ([]Row, uint64, *ProtectedFinalAnswer, error) {
+func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protectedPagingRequest, activityTurn string, tools []Row) ([]Row, uint64, *ProtectedFinalAnswer, error) {
 	rows, err := readHelperRows(fields["rows"], true)
 	if err != nil {
 		return nil, 0, nil, err
@@ -57,6 +57,14 @@ func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protect
 		if err != nil || final != nil && final.TurnID != d.finalTurn {
 			return nil, 0, nil, ErrSourceLost
 		}
+	}
+	if len(tools) != 0 {
+		firstTool, _, _ := protectedTurnEventID(tools[0].ID)
+		if len(rows)+len(tools) > MaxEntries || firstTool <= d.end || firstTool <= req.floor() ||
+			firstTool <= req.Startup.Sequence || d.turns[activityTurn] {
+			return nil, 0, nil, ErrSourceLost
+		}
+		rows = append(rows, tools...)
 	}
 	return rows, d.start, final, nil
 }

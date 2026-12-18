@@ -28,6 +28,7 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 		"legacy empty user", "tool payload", "cursor at cut", "row timestamp", "empty row timestamp", "timed newest", "missing timing",
 		"wrong timing echo", "unsolicited timing", "steering", "initial steering",
 		"empty steering", "duplicate steering sequence", "queued user",
+		"activity newest", "activity adjunct", "missing activity", "unsolicited activity",
 	} {
 		t.Run(name, func(t *testing.T) {
 			rows := []Row{
@@ -48,6 +49,7 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 			}
 			wantFinal := rows[2].ID
 			var wantTiming TurnTiming
+			var wantActivity TurnActivity
 			localRequest := req
 			switch name {
 			case "steering", "empty steering", "duplicate steering sequence", "queued user":
@@ -83,6 +85,20 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 				}
 			case "unsolicited timing":
 				reply["timing"] = nil
+			case "activity newest", "activity adjunct", "missing activity":
+				localRequest.Before, localRequest.Activity, localRequest.Watermark = 0, 1, helperWatermark(frozen)
+				reply["request"] = localRequest
+				wantActivity = TurnActivity{TurnID: strings.Repeat("d", 32), Messages: 3, ToolCalls: 1}
+				if name != "missing activity" {
+					toolRows := []any{}
+					if name == "activity adjunct" {
+						toolRows = append(toolRows, wireRows[1])
+					}
+					reply["activity"] = map[string]any{"turn_id": wantActivity.TurnID, "assistant_messages": 3,
+						"tool_calls": 1, "tool_rows": toolRows}
+				}
+			case "unsolicited activity":
+				reply["activity"] = nil
 
 			case "null final":
 				reply["final_id"] = nil
@@ -125,10 +141,10 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 				t.Fatal(err)
 			}
 			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, localRequest, 2)
-			if name == "exact" || name == "null final" || name == "timed newest" || name == "row timestamp" || name == "steering" {
+			if name == "exact" || name == "null final" || name == "timed newest" || name == "row timestamp" || name == "steering" || name == "activity newest" {
 				if err != nil || len(page.Rows) != 4 || page.Rows[0].Input.Sequence != 10 || page.Rows[0].Text != rows[0].Text || page.Rows[2] != rows[2] ||
 					!page.More || page.NextBefore != 12 || page.Watermark != frozen ||
-					page.DisplayFinalID != wantFinal || page.Timing != wantTiming || page.final != nil {
+					page.DisplayFinalID != wantFinal || page.Timing != wantTiming || page.Activity != wantActivity || page.final != nil {
 					t.Fatalf("public page = %+v, %v", page, err)
 				}
 				entries, err := projectRows(page.Rows)

@@ -5,13 +5,13 @@
   const protectedStopFrontier = Symbol("protectedStopFrontier");
   const protectedComposerFrontiers = Symbol("protectedComposerFrontiers");
   const protectedControllerAttached = Symbol("protectedControllerAttached");
-  const protectedResponseReceived = Symbol("protectedResponseReceived");
+  const protectedTurnCounts = Symbol("protectedTurnCounts");
   const protectedPlanOffer = Symbol("protectedPlanOffer");
   const protectedHistoryProjection = Symbol("protectedHistoryProjection");
   const protectedHistoryMarkdown = Symbol("protectedHistoryMarkdown");
   const protectedHistoryRetry = Symbol("protectedHistoryRetry");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
-  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, readComposerFrontiers, readControllerAttached, readResponseReceived, readControllerBusy, readHistoryProjection, expectedStatus, ...options} = {}) => {
+  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, readComposerFrontiers, readControllerAttached, readTurnCounts, readControllerBusy, readHistoryProjection, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     const response = await fetchRequest(path, {
@@ -54,8 +54,8 @@
     if (readControllerAttached && data && typeof data === "object") {
       data[protectedControllerAttached] = response.headers.get("X-Workspace-Controller-Attached");
     }
-    if (readResponseReceived && data && typeof data === "object") {
-      data[protectedResponseReceived] = response.headers.get("X-Workspace-Response-Received") === "1";
+    if (readTurnCounts && data && typeof data === "object") {
+      data[protectedTurnCounts] = response.headers.get("X-Workspace-Turn-Counts") === "1";
     }
     if (readComposerFrontiers && data && typeof data === "object") {
       data[protectedComposerFrontiers] = {
@@ -2076,7 +2076,7 @@
       }} : {}),
       ...(activity || composer ? {activity(signal) {
         return readOrSend("activity", signal, {readStopFrontier: stop, readComposerFrontiers: composer,
-          readControllerAttached: true, readResponseReceived: true});
+          readControllerAttached: true, readTurnCounts: true});
       }} : {}),
       ...(stop ? {
         interrupt(frontier, signal) {
@@ -3427,8 +3427,9 @@
       badge.classList.toggle("active", active);
       badge.title = available && attached === "1" ? "Another client had input control at the last check." :
         available && attached === "0" ? "No other client had input control at the last check." : status.detail;
-      const count = active ? [snapshot.countsComplete ? view.counts : "",
-        snapshot[protectedResponseReceived] ? "Response received" : ""].filter(Boolean).join(" · ") : "";
+      const countsAvailable = active && snapshot[protectedTurnCounts] === true &&
+        [snapshot.messages, snapshot.toolCalls].every(value => Number.isSafeInteger(value) && value >= 0);
+      const count = countsAvailable ? view.counts : "";
       renderWork({status, count, time, total, totalTitle: available ? snapshot.coverageReason : ""});
       if (available) timer = browser.setTimeout(render, time ? 1000 : Math.max(1, budget - age + 1));
     };
@@ -3753,6 +3754,7 @@
         signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
         headers: {"X-Workspace-Conversation-Scope": target.scope}, readControllerAttached: operation === "team-stats",
         readSendFrontier: operation === "team-stats",
+        readTurnCounts: operation === "team-stats",
       });
     };
     const memberClient = target => ({
@@ -3818,6 +3820,7 @@
     let activeOffers = {}, queueView = null, activitySnapshot = null;
     const changedHistory = new Error("Conversation history changed");
     const publicRows = new WeakMap();
+    let workingToolRows = [];
     let newestGeneration = 0, publicHistory = false;
     let inPage = true, historyVisible = false;
     const boundScope = () => body.dataset.session === slug && body.dataset.sessionBackend === backend &&
@@ -3871,6 +3874,7 @@
       if (historyVisible) { reads.resume(); roomReads.resume(); }
       retryKind = "";
       history.clear();
+      workingToolRows = [];
       discardRoom();
       sessionRows = [];
       sessionRead = false;
@@ -3920,6 +3924,8 @@
     const validToolEntry = entry =>
       /^event\/[1-9][0-9]*\/tool_started$/.test(entry.itemId) && entry.text === "Tool started" ||
       /^event\/[1-9][0-9]*\/tool_finished$/.test(entry.itemId) && entry.text === "Tool finished";
+    const openToolEntry = entry => entry?.kind === "tool" && validToolEntry(entry) &&
+      /^[0-9a-f]{32}$/.test(entry.turnId) && entry.turnStatus === undefined;
     const validPublicEntry = entry => {
       const tool = entry?.kind === "tool";
       if (!entry || typeof entry.itemId !== "string" ||
@@ -3983,8 +3989,8 @@
       const projected = projection === "public-v1";
       const strict = projection === "strict-v1" && !cursor;
       const active = result.status === "active" && turns;
-      const firstActiveInput = active && !cursor && !result.hasOlder && result.entries.length === 1 &&
-        provisionalInput(result.entries[0]);
+      const firstActiveInput = active && !cursor && !result.hasOlder && provisionalInput(result.entries[0]) &&
+        result.entries.slice(1).every(openToolEntry);
       if (result.legacy || (!active && result.status !== "idle") ||
           active && (result[protectedSendFrontier] || Object.values(result[protectedPlanOffer] || {}).some(Boolean)) ||
           result.hasOlder !== (result.olderCursor != null) ||
@@ -4168,7 +4174,7 @@
       const current = new Map([...entries.children].filter(node => node.dataset.transcriptEntryKey)
         .map(node => [node.dataset.transcriptEntryKey, node]));
       const historyRows = filter === "team" || filter === "sessions" ? [] :
-        history.rows.filter(({entry}) => visible(entry));
+        [...history.rows, ...workingToolRows].filter(({entry}) => visible(entry));
       const visibleSessions = showSessions() ? sessionRows : [];
       const visibleRows = [...historyRows, ...(showRoom() ? roomRows : []), ...visibleSessions];
       const separators = new Map([...entries.children].filter(node => node.dataset.transcriptDateKey)
@@ -4295,6 +4301,10 @@
       const projected = projection === "public-v1";
       const switching = projected !== publicHistory;
       if (switching && (kind !== "newest" || !projected && projection !== "strict-v1")) throw changedHistory;
+      // Open tool rows have no sealed turn group and cannot anchor paging.
+      const tools = projected ? [] : result.entries.filter(openToolEntry);
+      if (tools.length && (kind !== "newest" || result.status !== "active" && !member)) throw changedHistory;
+      if (tools.length) result = {...result, entries: result.entries.filter(entry => !openToolEntry(entry))};
       const view = views.get(filter) || allView;
       let anchor = transcript && (kind !== "newest" || !view.follows) ?
         firstVisibleTranscriptRow(transcript, [...entries.children].filter(row => row.dataset.transcriptEntryKey)) : null;
@@ -4343,9 +4353,15 @@
       const {changed, reset} = kind === "older" ? history.applyOlder(result) :
         kind === "repair" ? history.applyRepair(result) : history.applyNewest(result);
       if (switching) publicHistory = projected;
+      if (kind === "newest") {
+        const previous = new Set(workingToolRows.map(row => row.key));
+        workingToolRows = tools.map(entry => ({entry, key: assets.transcriptEntryKey(entry)}));
+        for (const {key} of workingToolRows) if (!previous.has(key)) changed.add(key);
+      }
       if (kind === "newest" && renderedPage && !reset) {
+        const changedRows = [...history.rows, ...workingToolRows].filter(({key}) => changed.has(key));
         for (const [name, view] of views.size ? views : [["all", allView]]) {
-          if (!view.follows && history.rows.some(({key, entry}) => changed.has(key) && visible(entry, name))) view.unread = true;
+          if (!view.follows && changedRows.some(({entry}) => visible(entry, name))) view.unread = true;
         }
       }
       if (!isCurrent() || !currentHistoryScope()) return;
@@ -4441,7 +4457,8 @@
         const offer = result[protectedSendFrontier];
         memberFrontier = row.snapshot.currentState === "idle" && /^[0-9a-f]{64}$/.test(offer || "") ? offer : "";
         composer?.update();
-        return {...row.snapshot, [protectedControllerAttached]: result[protectedControllerAttached]};
+        return {...row.snapshot, [protectedControllerAttached]: result[protectedControllerAttached],
+          [protectedTurnCounts]: result[protectedTurnCounts]};
       } catch (error) {
         if (member === selected && !signal?.aborted) { memberFrontier = ""; composer?.update(); }
         throw error;

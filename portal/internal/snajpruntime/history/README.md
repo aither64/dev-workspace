@@ -89,6 +89,17 @@ for the grant. The `strict-v1` projection header tells a mounted browser to
 replace its pages and cursor together. An Older request stays within its
 original cursor namespace. Evidence and authority errors hold the read.
 
+The matched paired reader supports `activity:1` on Newest. The portal
+publishes its current-turn message and local tool-call counts through the
+existing Activity read when the selected owner, turn and committed cut still
+match. An absent sample leaves counts unavailable. The legacy reader keeps
+its original request shape. Earlier pages do not request Activity.
+
+All and Activity show fixed local tool labels with stable event IDs. Open
+strict tool rows stay outside the sealed transcript's paging and proof state.
+Counts cover the sampled turn independently of the visible row limit. The
+reader excludes tool details, hosted search and private IRC from this display.
+
 ## Private live preview fixture
 
 `ForwardFixture` opens a separate forward lane for an authorized live fixture.

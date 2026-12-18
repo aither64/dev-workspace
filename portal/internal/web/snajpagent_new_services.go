@@ -57,6 +57,8 @@ type SnajpagentNewServices struct {
 	// OpenHistoryReader qualifies a passive display helper for the proved writer.
 	// A nil callback keeps the original reader and grants no live display mode.
 	OpenHistoryReader func(context.Context, string) (string, error)
+	// SupportsHistoryActivity applies only to the already qualified reader path.
+	SupportsHistoryActivity func(string) bool
 	// PairedWriter admits the independently qualified serving app for managed
 	// New. A persisted reservation selects its writer on every continuation.
 	PairedWriter *SnajpagentPairedWriter

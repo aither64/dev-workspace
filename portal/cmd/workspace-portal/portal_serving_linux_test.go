@@ -227,14 +227,14 @@ func TestPortalServingReaderKeepsOriginalWriter(t *testing.T) {
 		}
 		return nil
 	}}
-	if got, err := selection.openHistoryReader(t.Context(), writer); got != reader || err != nil {
-		t.Fatalf("original writer did not select the paired reader: %v", err)
+	if got, err := selection.openHistoryReader(t.Context(), writer); got != reader || err != nil || selection.supportsHistoryActivity(got) {
+		t.Fatalf("original writer did not select the legacy reader without Activity: %v", err)
 	}
-	if got, err := selection.openHistoryReader(t.Context(), pairedWriter); got != child || err != nil {
-		t.Fatalf("paired writer did not select the child display reader: %v", err)
+	if got, err := selection.openHistoryReader(t.Context(), pairedWriter); got != child || err != nil || !selection.supportsHistoryActivity(got) {
+		t.Fatalf("paired writer did not select the child display reader with Activity: %v", err)
 	}
-	if got, err := selection.openHistoryReader(t.Context(), ownWriter); got != child || err != nil {
-		t.Fatalf("own writer did not select the child reader: %v", err)
+	if got, err := selection.openHistoryReader(t.Context(), ownWriter); got != child || err != nil || !selection.supportsHistoryActivity(got) {
+		t.Fatalf("own writer did not select the child reader with Activity: %v", err)
 	}
 	for _, foreign := range []string{reader, child} {
 		if err := os.WriteFile(foreign, nil, 0600); err != nil {

@@ -44,3 +44,9 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 	}
 	return s.reader, nil
 }
+
+// History Activity is qualified with the paired reader in the serving release.
+// A continues to use its separately retained reader and protocol.
+func (s *portalServingSelection) supportsHistoryActivity(reader string) bool {
+	return reader != "" && reader == s.pairedReader && reader != s.reader
+}

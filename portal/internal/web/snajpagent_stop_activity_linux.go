@@ -21,7 +21,7 @@ import (
 
 const snajpagentStopFrontierHeader = "X-Workspace-Stop-Frontier"
 const snajpagentControllerAttachedHeader = "X-Workspace-Controller-Attached"
-const snajpagentResponseReceivedHeader = "X-Workspace-Response-Received"
+const snajpagentTurnCountsHeader = "X-Workspace-Turn-Counts"
 const snajpagentSnapshotTimeout = 5 * time.Second
 
 type snajpagentStopSelectorKey struct{}
@@ -381,9 +381,8 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 		if err := op.publish(readCtx, peer); err != nil {
 			return withheld, err
 		}
-		op.grant.timing.Load().apply(&snapshot, custody.Owner, state)
-		if op.lead.receipt.Request.Team != nil && snajpagentWorkingResponseReceived(custody, state) {
-			op.transport.Header().Set(snajpagentResponseReceivedHeader, "1")
+		if op.grant.timing.Load().apply(&snapshot, custody.Owner, state) {
+			op.transport.Header().Set(snajpagentTurnCountsHeader, "1")
 		}
 		if selector != "" {
 			op.transport.Header().Set(snajpagentStopFrontierHeader, selector)
@@ -404,13 +403,6 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 	}}
 	return conversation.BackendTarget{Identity: op.identity, Operations: backend.Operations{Verify: activity, Activity: activity},
 		Capabilities: conversation.Capabilities{Read: true}, Release: op.release}, nil
-}
-
-func snajpagentWorkingResponseReceived(custody sessionlaunch.LeadCustody, state sessionview.State) bool {
-	inputSequence, _, err := custody.Origin()
-	response := state.LastCompleted
-	return err == nil && state.Active && state.ActiveTurnID != "" && response.Turn == state.ActiveTurnID &&
-		response.Sequence > inputSequence && response.Sequence <= state.Sequence
 }
 
 func (op *snajpagentObservation) stopSelector(ctx context.Context, state sessionview.State,

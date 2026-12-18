@@ -19,11 +19,12 @@ import (
 
 func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 	for _, step := range []struct {
-		name        string
-		pair, flush bool
+		name                  string
+		pair, activity, flush bool
 	}{
-		{name: "paired", pair: true, flush: true},
-		{name: "write failure", pair: true},
+		{name: "paired", pair: true, activity: true, flush: true},
+		{name: "legacy paired reader", pair: true, flush: true},
+		{name: "write failure", pair: true, activity: true},
 		{name: "original reader", flush: true},
 	} {
 		t.Run(step.name, func(t *testing.T) {
@@ -35,7 +36,12 @@ func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 					return writer + "-paired-reader", ctx.Err()
 				}
 			}
+			services.activityReader = func(path string) bool { return step.activity && strings.HasSuffix(path, "-paired-reader") }
 			timing := history.TurnTiming{TurnID: strings.Repeat("c", 32), StartedAtMS: 100, CompletedAtMS: 150}
+			var activity history.TurnActivity
+			if step.activity {
+				activity = history.TurnActivity{TurnID: timing.TurnID, Messages: 1, ToolCalls: 2}
+			}
 			open := services.open
 			services.open = func(ctx context.Context, pool *history.HelperPool, req snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
 				pinned, err := open(ctx, pool, req)
@@ -44,12 +50,15 @@ func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 				}
 				source := pinned.source
 				pinned.source = protectedHistorySourceFunc(func(ctx context.Context, pageReq history.PageRequest) (history.NativePage, error) {
-					if pageReq.Timing != step.pair {
-						t.Error("timing request differed from the selected reader")
+					if pageReq.Timing != step.pair || pageReq.Activity != step.activity {
+						t.Error("timing or Activity request differed from the selected reader")
 					}
 					page, err := source.ReadHistoryPage(ctx, pageReq)
 					if pageReq.Timing {
 						page.Timing = timing
+					}
+					if pageReq.Activity {
+						page.Activity = activity
 					}
 					return page, err
 				})
@@ -63,7 +72,7 @@ func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 			}
 			if step.flush {
 				status, body := readProtectedHistoryHTTP(t, client)
-				if status != http.StatusOK || strings.Contains(string(body), "started_at_ms") {
+				if status != http.StatusOK || strings.Contains(string(body), "started_at_ms") || strings.Contains(string(body), "assistant_messages") {
 					t.Fatalf("unexpected timing response status %d or private field", status)
 				}
 			} else if err := client.Close(); err != nil {
@@ -72,8 +81,8 @@ func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 			awaitProtectedHistorySignal(t, pipe.closed)
 			sample := f.grant.timing.Load()
 			if step.pair && step.flush {
-				if sample == nil || sample.owner != f.host.owner || sample.turn != timing {
-					t.Fatal("flushed paired page did not publish its timing")
+				if sample == nil || sample.owner != f.host.owner || sample.turn != timing || sample.activity != activity {
+					t.Fatal("flushed paired page did not publish its timing and Activity")
 				}
 			} else if sample != nil {
 				t.Fatal("timing was published without a flushed paired page")
@@ -168,7 +177,7 @@ func TestSnajpagentHistoryTimingRequiresMatchingActivity(t *testing.T) {
 	}
 }
 
-func TestSnajpagentWorkingInitialPromptAndResponse(t *testing.T) {
+func TestSnajpagentWorkingInitialPrompt(t *testing.T) {
 	operation := strings.Repeat("a", 32)
 	turn := strings.Repeat("b", 32)
 	bound := history.Watermark{Sequence: 6, End: 256, SHA256: strings.Repeat("c", 64)}
@@ -244,21 +253,44 @@ func TestSnajpagentWorkingInitialPromptAndResponse(t *testing.T) {
 	if result := snajpagentWorkingInitialPrompt(&lead, &active, nil, bound); result.ItemID != "" {
 		t.Fatal("missing active timing selected the initial prompt")
 	}
+}
 
-	state := sessionview.State{Sequence: bound.Sequence, Active: true, ActiveTurnID: turn}
-	if snajpagentWorkingResponseReceived(lead.custody, state) {
-		t.Fatal("missing response was shown as received")
-	}
-	state.LastCompleted = sessionview.CompletedResponseRoute{Turn: turn, Sequence: 5}
-	if !snajpagentWorkingResponseReceived(lead.custody, state) {
-		t.Fatal("same-turn response inside the verified bound was missed")
-	}
-	for _, response := range []sessionview.CompletedResponseRoute{
-		{Turn: operation, Sequence: 5}, {Turn: turn, Sequence: 3}, {Turn: turn, Sequence: 7},
-	} {
-		state.LastCompleted = response
-		if snajpagentWorkingResponseReceived(lead.custody, state) {
-			t.Fatal("an unrelated response was shown as received")
-		}
+func TestSnajpagentTurnCountsRequireExactObservation(t *testing.T) {
+	owner := ownerlaunch.Owner{PID: 1}
+	turn := strings.Repeat("a", 32)
+	bound := history.Watermark{Sequence: 8, End: 128, SHA256: strings.Repeat("b", 64)}
+	for _, name := range []string{"exact", "zero", "unmeasured", "newer", "other member", "other turn", "idle"} {
+		t.Run(name, func(t *testing.T) {
+			sample := snajpagentHistoryTiming{owner: owner, bound: bound,
+				activity: history.TurnActivity{TurnID: turn, Messages: 1, ToolCalls: 2}}
+			state := sessionview.State{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256,
+				Active: true, ActiveTurnID: turn}
+			snapshot := backend.ActivitySnapshot{CurrentState: "working", CurrentTurnID: turn}
+			observed := owner
+			switch name {
+			case "zero":
+				sample.activity = history.TurnActivity{TurnID: turn}
+			case "unmeasured":
+				sample.activity = history.TurnActivity{}
+			case "newer":
+				state.Sequence++
+				state.End++
+			case "other member":
+				observed.PID++
+			case "other turn":
+				state.ActiveTurnID = strings.Repeat("d", 32)
+			case "idle":
+				snapshot.CurrentState = "idle"
+				state.Active = false
+			}
+			available := sample.apply(&snapshot, observed, state)
+			if available != (name == "exact" || name == "zero") || snapshot.CountsComplete || snapshot.TotalToolCalls != 0 {
+				t.Fatalf("unexpected Activity coverage: %+v, available %v", snapshot, available)
+			}
+			if name == "exact" && (snapshot.Messages != 1 || snapshot.ToolCalls != 2) ||
+				name != "exact" && (snapshot.Messages != 0 || snapshot.ToolCalls != 0) {
+				t.Fatalf("unexpected current-turn counts: %+v", snapshot)
+			}
+		})
 	}
 }

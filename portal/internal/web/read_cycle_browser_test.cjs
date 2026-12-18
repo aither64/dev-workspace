@@ -1097,7 +1097,7 @@ test("mounted protected Work shows authenticated elapsed time without claiming c
     setAttribute(name, value) { this[name] = value; }, removeAttribute(name) { delete this[name]; },
   }]));
   const showText = id => elements.get(id).textContent;
-  const protectedResponseReceived = Symbol("protectedResponseReceived");
+  const protectedTurnCounts = Symbol("protectedTurnCounts");
   const summary = elements.get("codex-duration");
   let now = 30_000, timer = null;
   const browser = {
@@ -1110,7 +1110,7 @@ test("mounted protected Work shows authenticated elapsed time without claiming c
     page: {getElementById: id => elements.get(id)}, browser, Date: {now: () => now},
     refreshPolicy: {activityIdleFreshMs: 15_000, activityActiveFreshMs: 15_000},
     createTimingClock: () => createTimingClock(() => now), activityPresentation, activityStatusPresentation,
-    protectedResponseReceived,
+    protectedTurnCounts,
   });
 
   display.clear();
@@ -1124,8 +1124,11 @@ test("mounted protected Work shows authenticated elapsed time without claiming c
   assert.equal(summary.textContent, "");
   assert.equal(summary.hidden, true);
   display.show({...uncovered, currentState: "working", observedAtMs: now, startedAtMs: now - 12_000,
-    [protectedResponseReceived]: true}, "0");
-  assert.equal(showText("codex-work-counts"), "Response received");
+    messages: 0, toolCalls: 0, [protectedTurnCounts]: true}, "0");
+  assert.equal(showText("codex-work-counts"), "0 messages · 0 tool calls");
+  display.show({...uncovered, currentState: "working", observedAtMs: now, startedAtMs: now - 12_000,
+    messages: 1, toolCalls: 1, [protectedTurnCounts]: true}, "0");
+  assert.equal(showText("codex-work-counts"), "1 message · 1 tool call");
   now += 1_000;
   timer();
   assert.equal(showText("codex-work-elapsed"), "13s this turn");
@@ -1144,7 +1147,7 @@ test("mounted protected Work shows authenticated elapsed time without claiming c
 
   const covered = {...uncovered, currentState: "working", observedAtMs: now, startedAtMs: now - 4_000,
     coverageStartMs: now - 9_000, workingMs: 4_000, waitingMs: 2_000, idleMs: 3_000,
-    countsComplete: true, messages: 1, toolCalls: 2};
+    countsComplete: false, messages: 1, toolCalls: 2, [protectedTurnCounts]: true};
   display.show(covered, "0");
   assert.equal(summary.textContent, "Working 4s · Waiting 2s · Idle 3s · Partial timing");
   assert.equal(summary.hidden, false);
@@ -1158,6 +1161,7 @@ test("mounted protected Work shows authenticated elapsed time without claiming c
   assert.equal(showText("codex-work-elapsed"), "");
   assert.equal(summary.textContent, "Timing unavailable");
   assert.equal(timer, null);
+  assert.equal(showText("codex-work-counts"), "");
 
   display.show({...covered, observedAtMs: now, stale: true}, "0");
   assert.equal(showText("codex-work-label"), "Activity unavailable");

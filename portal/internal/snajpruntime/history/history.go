@@ -54,6 +54,7 @@ type PageRequest struct {
 	Watermark Watermark
 	Before    uint64
 	Timing    bool // qualified live Newest only
+	Activity  bool // matched Activity reader on live Newest only
 }
 
 // NativePage holds chronological rows. A continuation lowers Before and leaves
@@ -64,8 +65,9 @@ type NativePage struct {
 	NextBefore     uint64
 	More           bool
 	Rows           []Row
-	DisplayFinalID string     `json:"-"` // masked display selection only
-	Timing         TurnTiming `json:"-"`
+	DisplayFinalID string       `json:"-"` // masked display selection only
+	Timing         TurnTiming   `json:"-"`
+	Activity       TurnActivity `json:"-"`
 	final          *ProtectedFinalAnswer
 }
 
@@ -75,6 +77,13 @@ type TurnTiming struct {
 	TurnID        string
 	StartedAtMS   int64
 	CompletedAtMS int64
+}
+
+// TurnActivity reports counts proved for one turn at the page watermark.
+// An empty TurnID means no counts were observed.
+type TurnActivity struct {
+	TurnID              string
+	Messages, ToolCalls int
 }
 
 // ProtectedFinalAnswer is the separately negotiated native proof of the

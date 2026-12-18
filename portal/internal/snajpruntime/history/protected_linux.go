@@ -903,6 +903,7 @@ type protectedPagingRequest struct {
 	Live      uint8
 	Final     uint8
 	Timing    uint8
+	Activity  uint8
 
 	// This proof is held by Go admission and never serialized to the helper.
 	continuity   *ProtectedContinuity
@@ -912,6 +913,8 @@ type protectedPagingRequest struct {
 func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
 	if req.Live != 0 && (req.Live != 1 || req.Turns != 1 || req.Final != 0) ||
 		req.Timing != 0 && (req.Timing != 1 || req.Turns != 1 || req.Before != 0 ||
+			req.Through != req.Watermark.Sequence) ||
+		req.Activity != 0 && (req.Activity != 1 || req.Turns != 1 || req.Before != 0 ||
 			req.Through != req.Watermark.Sequence) {
 		return nil, ErrSourceLost
 	}
@@ -953,12 +956,13 @@ func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
 		Live      uint8                      `json:"live,omitempty"`
 		Final     uint8                      `json:"final,omitempty"`
 		Timing    uint8                      `json:"timing,omitempty"`
+		Activity  uint8                      `json:"activity,omitempty"`
 	}{req.Watermark, sealed, req.Instance, initial, fork, startup, req.Directory, req.Journal,
-		req.Through, req.Before, req.Turns, req.Live, req.Final, req.Timing})
+		req.Through, req.Before, req.Turns, req.Live, req.Final, req.Timing, req.Activity})
 }
 
 func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
-	fields := readProtectedObject(body, 11)
+	fields := readProtectedObject(body, 12)
 	*req = protectedPagingRequest{}
 	fieldCount := 7
 	if fields["turns"] != nil {
@@ -985,6 +989,12 @@ func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
 			return ErrSourceLost
 		}
 	}
+	if fields["activity"] != nil {
+		fieldCount++
+		if req.Turns != 1 || !fields.read("activity", &req.Activity) || req.Activity != 1 {
+			return ErrSourceLost
+		}
+	}
 	if fields["sealed"] != nil {
 		fieldCount++
 	}
@@ -997,7 +1007,7 @@ func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
 		!readProtectedFile(fields["journal"], &req.Journal) {
 		return ErrSourceLost
 	}
-	if (req.Final == 1 || req.Timing == 1) && (req.Before != 0 || req.Through != bound.Sequence) {
+	if (req.Final == 1 || req.Timing == 1 || req.Activity == 1) && (req.Before != 0 || req.Through != bound.Sequence) {
 		return ErrSourceLost
 	}
 	req.Watermark = helperWatermark(bound)
@@ -1094,6 +1104,12 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 		}
 		req.Timing = 1
 	}
+	if page.Activity {
+		if !scope.turns || older || stopped || !source.liveOlder {
+			return NativePage{}, ErrSourceLost
+		}
+		req.Activity = 1
+	}
 	if older {
 		req.Before = page.Before
 	}
@@ -1128,7 +1144,7 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 }
 
 func (req protectedPagingRequest) requestLimit() int {
-	extra := int(req.Timing) * timingRequestBytes
+	extra := int(req.Timing)*timingRequestBytes + int(req.Activity)*activityRequestBytes
 	if req.Fork != (protectedFork{}) || req.Startup.Valid() {
 		if req.Sealed != (helperWatermark{}) {
 			return sealedForkRequestBytes + extra
@@ -1180,8 +1196,10 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 		wantKind = "protected_turns_page"
 	}
 	timing, timingOK := readTurnTiming(fields["timing"], req.Timing)
-	if kind != wantKind || len(fields) != 8+int(req.Final)+int(req.Timing) ||
-		req.Final == 0 && fields["final"] != nil || !timingOK {
+	activity, tools, activityOK := readTurnActivity(fields["activity"], req.Activity, req.Through)
+	if kind != wantKind || len(fields) != 8+int(req.Final)+int(req.Timing)+int(req.Activity) ||
+		req.Final == 0 && fields["final"] != nil || !timingOK || !activityOK ||
+		!activity.matchesTiming(timing) || len(tools) != 0 && (req.Live != 1 || timing.CompletedAtMS != 0) {
 		return result, ErrSourceLost
 	}
 	ancestor, ok := readHelperWatermark(fields["page_watermark"])
@@ -1193,7 +1211,7 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 	var final *ProtectedFinalAnswer
 	var err error
 	if req.Turns == 1 {
-		rows, first, final, err = decodeProtectedTurnGroups(fields, ancestor, req)
+		rows, first, final, err = decodeProtectedTurnGroups(fields, ancestor, req, activity.TurnID, tools)
 	} else {
 		rows, first, err = decodeProtectedPairs(fields, ancestor, req)
 	}
@@ -1213,7 +1231,7 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 	}
 	state.current, state.staged, state.checked = current, current.Sequence, current.Sequence
 	return protectedPagingResult{page: NativePage{
-		Target: ref, Watermark: ancestor, Rows: rows, NextBefore: next, More: more, Timing: timing, final: final,
+		Target: ref, Watermark: ancestor, Rows: rows, NextBefore: next, More: more, Timing: timing, Activity: activity, final: final,
 	}}, nil
 }
 

@@ -83,8 +83,8 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 	protected := &snajpagentProtectedHistoryServices{
 		hostHelper: installed.HostHelper, authDirectory: installed.AuthDirectory,
 		checkPair: installed.CheckHistoryPair, requireCommittedLead: true,
-		openReader: installed.OpenHistoryReader,
-		resources:  &snajpagentResourceReader{},
+		openReader: installed.OpenHistoryReader, activityReader: installed.SupportsHistoryActivity,
+		resources: &snajpagentResourceReader{},
 	}
 	if installed.SelectionMenu != nil {
 		if installed.GatewayTurns == "" {
@@ -616,6 +616,7 @@ type snajpagentProtectedHistoryServices struct {
 	// directly without enabling a browser issuer.
 	checkPair            func(context.Context) error
 	openReader           func(context.Context, string) (string, error)
+	activityReader       func(string) bool
 	requireCommittedLead bool
 	resources            *snajpagentResourceReader
 	open                 func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
@@ -2345,7 +2346,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		if !mounted || readerExecutable == "" {
 			return source
 		}
-		return snajpagentHistoryTimingSource{Source: source, owner: custody.Owner, sample: &timing}
+		return snajpagentHistoryTimingSource{Source: source, owner: custody.Owner, sample: &timing,
+			activity: services.historyActivity(readerExecutable)}
 	}
 	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound},
 		withTiming(source), history.ProtectedPageCursorKey(runtime.key, lead.fork, continuity))
@@ -2511,7 +2513,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				return sessionlaunch.ErrHeld
 			}
 			if state.Active && state.ActiveTurnID == timing.turn.TurnID && checkOperator(ctx) == nil {
-				page.Entries = []backend.TranscriptEntry{initialPrompt}
+				page.Entries = append([]backend.TranscriptEntry{initialPrompt}, page.Entries...)
 				transport.checkPublication = checkOperator
 			}
 		} else if pinned.recheck(ctx) != nil {
@@ -2841,19 +2843,24 @@ func observeSnajpagentRunningOwner(ctx context.Context, host snajpagentHistoryHo
 }
 
 // Only the first live strict page can carry the already accepted New caption.
-// A successful empty live prefix proves the original input sequence. The
-// timing sample ties that prefix to the turn checked again at publication.
+// A live prefix with no sealed rows proves the original input sequence.
+// Timing ties that prefix to the turn checked again at publication.
 func snajpagentWorkingInitialPrompt(lead *snajpagentHistoryLead, page *backend.TranscriptPage,
 	timing *snajpagentHistoryTiming, bound history.Watermark,
 ) backend.TranscriptEntry {
 	var empty backend.TranscriptEntry
 	request, custody := lead.receipt.Request, lead.custody
-	if page.Status != "active" || len(page.Entries) != 0 || page.HasOlder || page.OlderCursor != nil ||
+	if page.Status != "active" || len(page.Entries) >= history.MaxEntries || page.HasOlder || page.OlderCursor != nil ||
 		timing == nil || timing.owner != custody.Owner || timing.bound != bound ||
 		!snajpagentNativeID.MatchString(timing.turn.TurnID) || timing.turn.StartedAtMS <= 0 || timing.turn.CompletedAtMS != 0 ||
 		request.Kind != "new" || request.Team == nil || request.Fork != nil || request.Plan != nil ||
 		custody.Spec.Worker.Action != supervisor.WorkerStart || custody.Spec.Worker.ManagedNewV1 == "" {
 		return empty
+	}
+	for _, entry := range page.Entries {
+		if entry.Kind != "tool" || entry.TurnID != timing.turn.TurnID || entry.TurnStatus != "" {
+			return empty
+		}
 	}
 	input := request.InitialInput
 	seq, id, err := custody.Origin()
