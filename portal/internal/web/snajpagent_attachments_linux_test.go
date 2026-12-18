@@ -12,8 +12,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
@@ -22,6 +24,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"github.com/google/uuid"
 )
 
 func TestProtectedAttachmentHTTPLostReply(t *testing.T) {
@@ -34,6 +37,296 @@ func TestPairedProtectedAttachmentHTTPLostReply(t *testing.T) {
 
 func TestPairedOriginalProtectedAttachmentHTTPLostReply(t *testing.T) {
 	checkProtectedAttachmentHTTPLostReply(t, false, true)
+}
+
+func TestPairedProtectedAttachmentDestinationWait(t *testing.T) {
+	for _, writer := range []string{"paired", "original"} {
+		t.Run(writer, func(t *testing.T) {
+			testProtectedAttachmentDestinationWait(t, writer == "paired")
+		})
+	}
+}
+
+func testProtectedAttachmentDestinationWait(t *testing.T, paired bool) {
+	t.Helper()
+	f := newProtectedDirectHTTPFixture(t, true)
+	services := f.server.snajpagentHistory.services.protected
+	var uploadAllowed, downloadAllowed atomic.Bool
+	uploadAllowed.Store(true)
+	downloadAllowed.Store(true)
+	checkUpload := func(ctx context.Context) error {
+		if !uploadAllowed.Load() {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	checkDownload := func(ctx context.Context) error {
+		if !downloadAllowed.Load() {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	var continuity *atomic.Bool
+	if paired {
+		continuity = pairedAttachmentFixture(t, f)
+		pair := f.server.config.SnajpagentNew.PairedWriter
+		pair.CheckDirectUpload = checkUpload
+		pair.CheckFileDownload = checkDownload
+	} else {
+		services.checkUpload = checkUpload
+		services.checkFileDownload = checkDownload
+	}
+	services.turns = true
+	scope := f.directLanding(t)
+	base := f.config.BaseURL + "/uploads/s-" + f.audience.receipt.Slug
+	payload := "original attachment"
+	call := func(ctx context.Context, method, suffix, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(ctx, method, base+suffix, strings.NewReader(body))
+		req.Header.Set("Origin", f.config.BaseURL)
+		if !strings.HasSuffix(req.URL.Path, "/content") {
+			req.Header.Set(snajpagentConversationScopeHeader, scope)
+		}
+		if method == http.MethodPatch {
+			req.Header.Set("Upload-Offset", "0")
+			req.Header.Set("Upload-Checksum", planDigest(body))
+		}
+		w := httptest.NewRecorder()
+		f.server.Handler().ServeHTTP(w, req)
+		return w
+	}
+	upload := func(t *testing.T, w *httptest.ResponseRecorder, status int) conversation.Upload {
+		t.Helper()
+		var file conversation.Upload
+		if w.Code != status || json.Unmarshal(w.Body.Bytes(), &file) != nil || file.ID == "" {
+			t.Fatalf("upload status = %d, want %d", w.Code, status)
+		}
+		return file
+	}
+	stage := func(t *testing.T) string {
+		t.Helper()
+		body := fmt.Sprintf(`{"clientId":%q,"name":"readme.txt","size":%d}`, uuid.NewString(), len(payload))
+		file := upload(t, call(t.Context(), http.MethodPost, "", body), http.StatusCreated)
+		path := "/" + file.ID
+		upload(t, call(t.Context(), http.MethodPatch, path, payload), http.StatusOK)
+		return path
+	}
+	checkState := func(t *testing.T, path, state string, file conversation.Upload) {
+		t.Helper()
+		if "/"+file.ID != path || file.State != state || file.Offset != int64(len(payload)) ||
+			state == "uploading" && (len(file.Checksums) != 1 || file.Checksums[0] != planDigest(payload)) {
+			t.Fatalf("want same %s file at its full offset", state)
+		}
+	}
+	lockDestination := func(t *testing.T) func() {
+		t.Helper()
+		lead, err := f.server.openProtectedHistoryLead(t.Context(), f.audience.receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unlock, err := lead.lockDeliveryDestination(t.Context(), f.server, lead.audience.handle.Conversation)
+		if err != nil {
+			lead.release()
+			t.Fatal(err)
+		}
+		return sync.OnceFunc(func() { unlock(); lead.release() })
+	}
+	t.Run("other requests keep short wait", func(t *testing.T) {
+		path := stage(t)
+		type uploadRequest struct{ method, suffix string }
+		requests := []uploadRequest{
+			{http.MethodPost, ""}, {http.MethodGet, path},
+			{http.MethodPatch, path}, {http.MethodPost, "/not-an-upload-id"},
+		}
+		if !paired {
+			ready := stage(t)
+			checkState(t, ready, "ready", upload(t, call(t.Context(), http.MethodPost, ready, ""), http.StatusOK))
+			requests = []uploadRequest{
+				{http.MethodPost, path}, {http.MethodGet, ready + "/content?conversationScope=" + scope},
+			}
+		}
+		release := lockDestination(t)
+		defer release()
+		for _, request := range requests {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			got := call(ctx, request.method, request.suffix, payload).Code
+			expired := ctx.Err() != nil
+			cancel()
+			if got != http.StatusNotFound || expired {
+				t.Fatalf("%s outside Complete exceeded short wait or admitted: %d", request.method, got)
+			}
+		}
+	})
+	if !paired {
+		return
+	}
+
+	withActivity := func(t *testing.T, request func() *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+		t.Helper()
+		services.admitStop = func(ctx context.Context, _ SnajpagentReceiptScope, _ sessionlaunch.LeadCustody, _ snajpagentFrontierSelection) error {
+			return ctx.Err()
+		}
+		defer func() { services.admitStop = nil }()
+		entered, resume := make(chan struct{}), make(chan struct{})
+		f.peer = func(peer *initialInputWirePeer) error {
+			close(entered)
+			<-resume
+			if err := peer.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
+				"seq": 70, "end": 7000, "schema": 4, "sha256": planDigest("70"), "active": false,
+				"provider": "codex-lb", "model": "gpt-6", "effort": "high", "service_tier": "",
+				"managed_new_off_v1": 1,
+			}}); err != nil {
+				return err
+			}
+			return peer.closed()
+		}
+		activity := make(chan *protectedHistoryResponse, 1)
+		before := f.connects.Load()
+		go func() {
+			activity <- f.mountedRequest(t, "/codex/conversations/"+f.audience.receipt.Slug+"/activity", scope, nil)
+		}()
+		select {
+		case <-entered:
+		case <-time.After(snajpagentSnapshotTimeout):
+			close(resume)
+			<-activity
+			t.Fatal("Activity did not reach its native observation")
+		}
+		// Release a normal Activity sample after the former Complete budget.
+		time.AfterFunc(350*time.Millisecond, func() { close(resume) })
+		w := request()
+		read := <-activity
+		awaitInitialInputPeer(t, f.done)
+		if read.Code != http.StatusOK || f.connects.Load() != before+1 {
+			t.Fatalf("Activity status = %d, native contacts = %d", read.Code, f.connects.Load()-before)
+		}
+		return w
+	}
+	t.Run("first Complete during mounted Activity", func(t *testing.T) {
+		path := stage(t)
+		w := withActivity(t, func() *httptest.ResponseRecorder {
+			return call(t.Context(), http.MethodPost, path, "")
+		})
+		checkState(t, path, "ready", upload(t, w, http.StatusOK))
+		checkState(t, path, "ready", upload(t, call(t.Context(), http.MethodGet, path, ""), http.StatusOK))
+	})
+	t.Run("first download during mounted Activity with upload off", func(t *testing.T) {
+		path := stage(t)
+		checkState(t, path, "ready", upload(t, call(t.Context(), http.MethodPost, path, ""), http.StatusOK))
+		uploadAllowed.Store(false)
+		defer uploadAllowed.Store(true)
+		continuity.Store(false)
+		defer continuity.Store(true)
+		download := path + "/content?conversationScope=" + scope
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			w := withActivity(t, func() *httptest.ResponseRecorder { return call(t.Context(), method, download, "") })
+			if w.Code != http.StatusOK || w.Header().Get("Content-Length") != fmt.Sprint(len(payload)) ||
+				!strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment") ||
+				w.Header().Get("X-Content-Type-Options") != "nosniff" || w.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("first %s content under Activity: status %d, want exact download metadata", method, w.Code)
+			}
+			if method == http.MethodGet && w.Body.String() != payload || method == http.MethodHead && w.Body.Len() != 0 {
+				t.Fatalf("%s content returned wrong bytes", method)
+			}
+		}
+	})
+
+	t.Run("free destination and wrong ID", func(t *testing.T) {
+		path := stage(t)
+		if got := call(t.Context(), http.MethodPost, "/"+uuid.NewString(), "").Code; got != http.StatusNotFound {
+			t.Fatalf("Complete admitted a missing ID: %d", got)
+		}
+		checkState(t, path, "uploading", upload(t, call(t.Context(), http.MethodGet, path, ""), http.StatusOK))
+		checkState(t, path, "ready", upload(t, call(t.Context(), http.MethodPost, path, ""), http.StatusOK))
+	})
+
+	for _, earlier := range []bool{true, false} {
+		name, timeout := "sustained contention", snajpagentSnapshotTimeout+time.Second
+		if earlier {
+			name, timeout = "earlier caller deadline", 350*time.Millisecond
+		}
+		t.Run(name, func(t *testing.T) {
+			path := stage(t)
+			release := lockDestination(t)
+			defer release()
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			defer cancel()
+			if got := call(ctx, http.MethodPost, path, "").Code; got != http.StatusNotFound || (ctx.Err() != nil) != earlier {
+				t.Fatalf("Complete did not honor the first deadline: %d, %v", got, ctx.Err())
+			}
+			release()
+			checkState(t, path, "uploading", upload(t, call(t.Context(), http.MethodGet, path, ""), http.StatusOK))
+		})
+	}
+
+	for _, name := range []string{"upload withdrawal", "download withdrawal", "changed runtime custody"} {
+		t.Run(name, func(t *testing.T) {
+			path := stage(t)
+			method, destination := http.MethodPost, path
+			state := "uploading"
+			if name == "download withdrawal" {
+				checkState(t, path, "ready", upload(t, call(t.Context(), http.MethodPost, path, ""), http.StatusOK))
+				method, destination = http.MethodGet, path+"/content?conversationScope="+scope
+				state = "ready"
+			}
+			release := lockDestination(t)
+			defer release()
+			pair := f.server.config.SnajpagentNew.PairedWriter
+			check := pair.Check
+			defer func() { pair.Check = check }()
+			opened := make(chan struct{})
+			markOpened := sync.OnceFunc(func() { close(opened) })
+			pair.Check = func(ctx context.Context) error {
+				err := check(ctx)
+				markOpened()
+				return err
+			}
+			result := make(chan *httptest.ResponseRecorder, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), snajpagentSnapshotTimeout)
+			defer cancel()
+			go func() { result <- call(ctx, method, destination, "") }()
+			select {
+			case <-opened:
+			case <-ctx.Done():
+				<-result
+				t.Fatal("Complete did not open the retained writer")
+			}
+			var restore func()
+			switch name {
+			case "upload withdrawal":
+				uploadAllowed.Store(false)
+				restore = func() { uploadAllowed.Store(true) }
+			case "download withdrawal":
+				downloadAllowed.Store(false)
+				restore = func() { downloadAllowed.Store(true) }
+			default:
+				// Give the retained runtime lock a different named inode
+				// while Complete is still waiting on the destination.
+				lock := filepath.Join(f.server.config.AuthorityDir, f.audience.receipt.Slug+".lock")
+				saved := lock + ".saved"
+				if err := os.Rename(lock, saved); err != nil {
+					t.Error(err)
+				} else {
+					if err := os.WriteFile(lock, nil, 0600); err != nil {
+						t.Error(err)
+					}
+					restore = func() {
+						if err := os.Rename(saved, lock); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+			release()
+			w := <-result
+			if restore != nil {
+				restore()
+			}
+			if w.Code != http.StatusNotFound || ctx.Err() != nil || bytes.Contains(w.Body.Bytes(), []byte(payload)) {
+				t.Fatalf("file operation used admission obtained before %s: %d, %v", name, w.Code, ctx.Err())
+			}
+			checkState(t, path, state, upload(t, call(t.Context(), http.MethodGet, path, ""), http.StatusOK))
+		})
+	}
 }
 
 func pairedAttachmentFixture(t *testing.T, f *protectedDirectHTTPFixture) *atomic.Bool {

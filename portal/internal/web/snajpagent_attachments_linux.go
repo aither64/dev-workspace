@@ -24,6 +24,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"github.com/google/uuid"
 )
 
 type snajpagentDirectFiles struct {
@@ -55,8 +56,7 @@ func (s *Server) checkPairedSnajpagentDirectFiles(ctx context.Context, lead *sna
 		return sessionlaunch.ErrHeld
 	}
 	spec := lead.custody.Spec
-	app := spec.Descriptor.AppStorePath
-	if app == "" || app == s.config.PackageRoot || app != pair.PackageRoot ||
+	if s.pairedSnajpagentFileWriter(lead) == nil ||
 		spec.Worker.Member != "lead" || spec.Worker.ManagedNewV1 == "" || spec.Worker.AllowPrimarySelection {
 		return sessionlaunch.ErrHeld
 	}
@@ -74,17 +74,24 @@ type snajpagentDirectFileChecks struct {
 	upload, recovery, download func(context.Context) error
 }
 
-func (s *Server) snajpagentDirectFileChecks(lead *snajpagentHistoryLead, services *snajpagentProtectedHistoryServices) snajpagentDirectFileChecks {
+func (s *Server) pairedSnajpagentFileWriter(lead *snajpagentHistoryLead) *SnajpagentPairedWriter {
 	installed := s.config.SnajpagentNew
 	if installed != nil && installed.PairedWriter != nil && lead != nil {
 		pair := installed.PairedWriter
 		app := lead.custody.Spec.Descriptor.AppStorePath
 		if app != "" && app != s.config.PackageRoot && app == pair.PackageRoot {
-			if lead.audience.archived || !lead.audience.lookupSend {
-				return snajpagentDirectFileChecks{}
-			}
-			return snajpagentDirectFileChecks{pair.CheckDirectUpload, pair.CheckFileRecovery, pair.CheckFileDownload}
+			return pair
 		}
+	}
+	return nil
+}
+
+func (s *Server) snajpagentDirectFileChecks(lead *snajpagentHistoryLead, services *snajpagentProtectedHistoryServices) snajpagentDirectFileChecks {
+	if pair := s.pairedSnajpagentFileWriter(lead); pair != nil {
+		if lead.audience.archived || !lead.audience.lookupSend {
+			return snajpagentDirectFileChecks{}
+		}
+		return snajpagentDirectFileChecks{pair.CheckDirectUpload, pair.CheckFileRecovery, pair.CheckFileDownload}
 	}
 	return snajpagentDirectFileChecks{services.checkUpload, services.checkFileRecovery, services.checkFileDownload}
 }
@@ -310,7 +317,8 @@ func (f *snajpagentArchiveFiles) verifyMount(ctx context.Context, owner ownerlau
 type snajpagentUploadRequestKey struct{}
 
 type snajpagentUploadRequest struct {
-	scope, operation string
+	scope                 string
+	content, snapshotWait bool
 }
 
 // Scope travels in the same header as conversation requests. The existing
@@ -341,12 +349,17 @@ func (s *Server) scopeSnajpagentUpload(r *http.Request, id string) (*http.Reques
 	if len(values) != 1 || values[0] == "" {
 		return nil, false
 	}
-	operation := r.Method
+	itemPath := path
 	if content {
-		operation = "content"
+		itemPath = strings.TrimSuffix(itemPath, "/content")
+	}
+	var snapshotWait bool
+	if fileID, ok := strings.CutPrefix(itemPath, "/"); ok && (r.Method == http.MethodPost || content) {
+		parsed, err := uuid.Parse(fileID)
+		snapshotWait = err == nil && parsed.String() == fileID
 	}
 	return r.WithContext(context.WithValue(r.Context(), snajpagentUploadRequestKey{},
-		snajpagentUploadRequest{scope: values[0], operation: operation})), true
+		snajpagentUploadRequest{scope: values[0], content: content, snapshotWait: snapshotWait})), true
 }
 
 func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, mutation bool) (_ conversation.UploadTarget, resultErr error) {
@@ -361,7 +374,12 @@ func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, muta
 		return conversation.UploadTarget{}, snajpagentFileUnavailable()
 	}
 	ref := lead.audience.handle.Conversation
-	wait, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
+	destinationWait := 200 * time.Millisecond
+	if req.snapshotWait && !lead.audience.archived && lead.audience.lookupSend && s.pairedSnajpagentFileWriter(lead) != nil {
+		// A normal Activity snapshot can still hold the destination.
+		destinationWait = snajpagentSnapshotTimeout
+	}
+	wait, stopWaiting := context.WithTimeout(ctx, destinationWait)
 	defer stopWaiting()
 	unlock, err := lead.lockDeliveryDestination(wait, s, ref)
 	if err != nil {
@@ -376,7 +394,7 @@ func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, muta
 	}()
 	permissions := s.snajpagentDirectFileChecks(lead, runtime.services.protected)
 	permission := permissions.upload
-	if req.operation == "content" {
+	if req.content {
 		permission = permissions.download
 	}
 	if permission == nil {
@@ -394,7 +412,7 @@ func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, muta
 		if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, lead.custody) {
 			return snajpagentFileUnavailable()
 		}
-		if permission(ctx) != nil || req.operation != "content" && s.checkPairedSnajpagentDirectFiles(ctx, lead) != nil {
+		if permission(ctx) != nil || !req.content && s.checkPairedSnajpagentDirectFiles(ctx, lead) != nil {
 			return snajpagentFileUnavailable()
 		}
 		return ctx.Err()
