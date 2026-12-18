@@ -140,7 +140,7 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, localRequest, 2)
+			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, localRequest, 2, false)
 			if name == "exact" || name == "null final" || name == "timed newest" || name == "row timestamp" || name == "steering" || name == "activity newest" {
 				if err != nil || len(page.Rows) != 4 || page.Rows[0].Input.Sequence != 10 || page.Rows[0].Text != rows[0].Text || page.Rows[2] != rows[2] ||
 					!page.More || page.NextBefore != 12 || page.Watermark != frozen ||
@@ -264,4 +264,69 @@ func fakePublicRoomDisplay(dotdir, session string) int {
 		}
 	}
 	return 0
+}
+
+func TestPublicDisplayStartupPeerWire(t *testing.T) {
+	frozen := pagingTestBound(21)
+	request := publicDisplayRequest{Watermark: helperWatermark(pagingTestBound(27)),
+		Directory: protectedFileID{"1", "2"}, Journal: protectedFileID{"1", "3"},
+		Through: frozen.Sequence, Before: 19, InputSHA: emptyPublicDisplayInputSHA256}
+	ref := testView().Conversation
+	assistant := map[string]string{"id": strings.Repeat("a", 32) + "/0", "role": "assistant", "text": "Public answer [masked]"}
+	tool := map[string]string{"id": "event/12/tool_finished", "role": "tool", "text": "Tool finished"}
+	reply := map[string]any{"type": "protected_public_page", "session": ref.NativeID, "request": request,
+		"page_watermark": helperWatermark(frozen), "rows": []map[string]string{tool, assistant},
+		"next_before": 12, "more": true, "final_id": nil}
+	decode := func() (NativePage, error) {
+		wire, err := json.Marshal(reply)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, request, 1, true)
+	}
+	page, err := decode()
+	if err != nil || len(page.Rows) != 2 || page.Watermark != frozen || page.NextBefore != 12 || page.DisplayFinalID != "" {
+		t.Fatal("startup peer did not return masked assistant and tool rows at the frozen cut")
+	}
+	reply["rows"] = []map[string]string{{"id": "event/14/steering_added", "role": "user", "text": "private fixture"}, assistant}
+	if _, err := decode(); !errors.Is(err, ErrSourceLost) {
+		t.Fatal("startup peer accepted a user row")
+	}
+
+	startup := sessionview.StartupAnchor{Sequence: 1, End: 144,
+		SHA256: strings.Repeat("a", 64), ContextSHA256: strings.Repeat("b", 64)}
+	helper := &helperSource{}
+	witness := sessionview.DirectWatermark(pagingTestBound(4))
+	_, err = preparePublicDisplayScope(helper, PublicDisplayAdmission{
+		ProtectedAdmission: ProtectedAdmission{Startup: startup}, StartupWitness: witness,
+	}, nil)
+	var setup map[string]json.RawMessage
+	if err != nil || json.Unmarshal(helper.startup, &setup) != nil || setup["initial_seq"] != nil || setup["room"] != nil {
+		t.Fatal("startup setup fabricated a lead origin or Room request")
+	}
+	var echo sessionview.StartupAnchor
+	if json.Unmarshal(setup["startup"], &echo) != nil || echo != startup {
+		t.Fatal("startup setup did not send the exact anchor")
+	}
+	var echoWitness sessionview.DirectWatermark
+	if json.Unmarshal(setup["witness"], &echoWitness) != nil || echoWitness != witness {
+		t.Fatal("startup setup did not send the separate auth witness")
+	}
+}
+
+func TestProtectedUnsupportedRefusesOnlyEmptyCoverage(t *testing.T) {
+	for _, test := range []struct {
+		wire string
+		want bool
+	}{
+		{`{"type":"coverage_hold","reason":"unsupported","rows":[]}`, true},
+		{`{"type":"coverage_hold","reason":"unsupported","rows":[{}]}`, false},
+		{`{"type":"coverage_hold","reason":"contradiction","rows":[]}`, false},
+		{`{"type":"coverage_hold","reason":"limit","rows":[]}`, false},
+	} {
+		err := protectedRefusal(readProtectedObject([]byte(test.wire), 3), "coverage_hold")
+		if errors.Is(err, ErrProtectedUnsupported) != test.want || test.want && !errors.Is(err, ErrProtectedCoverage) {
+			t.Fatalf("unsupported discriminator for %s: %v", test.wire, err)
+		}
+	}
 }

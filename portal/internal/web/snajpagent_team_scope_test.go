@@ -381,7 +381,7 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 			if proof.Startup != nil {
 				request.startup = *proof.Startup
 			}
-			s.serveSnajpagentReadyMemberThread(ctx, w, r, op, grant, id, request, cursor)
+			s.serveSnajpagentReadyMemberThread(ctx, w, r, op, grant, id, request, cursor, proof)
 			return w
 		}
 		if previousScope == "" {
@@ -624,4 +624,36 @@ func TestSnajpagentRetainedIRCPolicyLossSuppressesPublication(t *testing.T) {
 	}()
 	s.publishSnajpagentTeamJSON(t.Context(), rec, map[string]string{"text": "synthetic private row"},
 		func(context.Context) error { return teamruntime.ErrSnajpagentTeamPolicy })
+}
+
+func TestSnajpagentMemberPublicProjectionPublication(t *testing.T) {
+	scope := SnajpagentReceiptScope{Slug: "2026-12-18-team"}
+	grant := &snajpagentHistoryGrant{audience: snajpagentHistoryAudience{receipt: scope}}
+	s := &Server{snajpagentHistory: &snajpagentHistoryRuntime{grants: map[SnajpagentReceiptScope]*snajpagentHistoryGrant{scope: grant}}}
+	chosen := snajpagentMemberProjection{revision: 4, reader: snajpagentPublicHistoryReader{executable: "/original-reader"}}
+	page := backend.TranscriptPage{Transcript: backend.Transcript{ThreadID: "member-scope", Status: "unknown"}}
+	check := func(ctx context.Context) error { return ctx.Err() }
+	publish := func(check func(context.Context) error, projection *snajpagentMemberProjection) *protectedHistoryResponse {
+		w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+		s.publishSnajpagentMemberPage(t.Context(), w, grant, "implementer0", page, check, nil, projection)
+		return w
+	}
+	denied := publish(func(context.Context) error { return history.ErrSourceLost }, &chosen)
+	if denied.Code != http.StatusNotFound || denied.Header().Get(snajpagentPublicHistoryHeader) != "" ||
+		grant.memberTiming.load(4, page.ThreadID).display != nil {
+		t.Fatal("publication selected display without current proof")
+	}
+	accepted := publish(check, &chosen)
+	if accepted.Code != http.StatusOK || accepted.flushes != 1 || accepted.Header().Get(snajpagentPublicHistoryHeader) != snajpagentPublicHistoryVersion {
+		t.Fatal("member display projection was not confirmed through publication")
+	}
+	got := grant.memberTiming.load(4, page.ThreadID).display
+	if got == nil || *got != chosen.reader || grant.memberTiming.load(4, "other-scope").display != nil || grant.publicReader.Load() != nil {
+		t.Fatal("member display selection crossed its scope or affected lead")
+	}
+	wrong := chosen.reader
+	wrong.executable += "-replacement"
+	if grant.memberTiming.selectDisplay(4, page.ThreadID, wrong) || grant.memberTiming.selectDisplay(3, page.ThreadID, chosen.reader) {
+		t.Fatal("member display selection accepted a changed reader or stale roster")
+	}
 }

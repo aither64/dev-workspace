@@ -28,16 +28,19 @@ type PublicDisplayAdmission struct {
 	// trusted launch evidence. A current login sample cannot supply this value.
 	AuthRevisionSHA256 string
 	InputSHA256        string
+	StartupWitness     sessionview.DirectWatermark
 }
 
 type publicDisplaySetup struct {
-	Config             string                  `json:"config"`
-	ConfigSHA256       string                  `json:"config_sha256"`
-	AuthDir            string                  `json:"auth_dir"`
-	AuthDirectory      protectedFileID         `json:"auth_directory"`
-	AuthRevisionSHA256 string                  `json:"auth_revision_sha256"`
-	InitialSeq         uint64                  `json:"initial_seq"`
-	Room               *publicDisplayRoomSetup `json:"room,omitempty"`
+	Config             string                       `json:"config"`
+	ConfigSHA256       string                       `json:"config_sha256"`
+	AuthDir            string                       `json:"auth_dir"`
+	AuthDirectory      protectedFileID              `json:"auth_directory"`
+	AuthRevisionSHA256 string                       `json:"auth_revision_sha256"`
+	InitialSeq         uint64                       `json:"initial_seq,omitempty"`
+	Startup            *sessionview.StartupAnchor   `json:"startup,omitempty"`
+	Witness            *sessionview.DirectWatermark `json:"witness,omitempty"`
+	Room               *publicDisplayRoomSetup      `json:"room,omitempty"`
 }
 
 type publicDisplayRoomSetup struct {
@@ -46,6 +49,7 @@ type publicDisplayRoomSetup struct {
 }
 
 const publicDisplayMode = "display"
+const emptyPublicDisplayInputSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 // PublicDisplaySource starts no worker and returns only the native reader's
 // separately proved projection. It retains neither mutation nor final proof.
@@ -60,7 +64,15 @@ func (p *HelperPool) PublicDisplaySource(admission PublicDisplayAdmission) (Sour
 func (p *HelperPool) openPublicDisplaySource(admission PublicDisplayAdmission, room *publicDisplayRoomSetup) (publicDisplaySource, error) {
 	if !canonicalPath(admission.Config) || !canonicalPath(admission.AuthDir) ||
 		!lowerHex(admission.ConfigSHA256, 64) || !lowerHex(admission.InputSHA256, 64) || admission.AuthDirectory.Inode == 0 ||
-		!lowerHex(admission.AuthRevisionSHA256, 64) || admission.Startup.Valid() {
+		!lowerHex(admission.AuthRevisionSHA256, 64) {
+		return publicDisplaySource{}, ErrSourceLost
+	}
+	peer := admission.Startup.Valid()
+	witness := Watermark(admission.StartupWitness)
+	if peer && (room != nil || admission.Continuity != nil || admission.MemberDirect != nil ||
+		admission.InputSHA256 != emptyPublicDisplayInputSHA256 || !witness.valid() ||
+		!admission.Startup.Matches(admission.StartupWitness)) ||
+		!peer && witness != (Watermark{}) {
 		return publicDisplaySource{}, ErrSourceLost
 	}
 	source, err := p.openLiveProtectedSource(admission.ProtectedAdmission,
@@ -68,14 +80,22 @@ func (p *HelperPool) openPublicDisplaySource(admission PublicDisplayAdmission, r
 	if err != nil {
 		return publicDisplaySource{}, err
 	}
+	if peer && !sameOrLaterBound(source.source.pagingBound, witness) {
+		return publicDisplaySource{}, ErrSourceLost
+	}
 	return preparePublicDisplayScope(source.source, admission, room)
 }
 
 func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmission, room *publicDisplayRoomSetup) (publicDisplaySource, error) {
+	var startup *sessionview.StartupAnchor
+	var witness *sessionview.DirectWatermark
+	if admission.Startup.Valid() {
+		startup, witness = &admission.Startup, &admission.StartupWitness
+	}
 	setup, err := json.Marshal(publicDisplaySetup{
 		Config: admission.Config, ConfigSHA256: admission.ConfigSHA256,
 		AuthDir: admission.AuthDir, AuthDirectory: protectedIdentity(admission.AuthDirectory),
-		AuthRevisionSHA256: admission.AuthRevisionSHA256, InitialSeq: admission.InitialSequence, Room: room,
+		AuthRevisionSHA256: admission.AuthRevisionSHA256, InitialSeq: admission.InitialSequence, Startup: startup, Witness: witness, Room: room,
 	})
 	if err != nil || len(setup)+1 > helperSetupBytes {
 		return publicDisplaySource{}, ErrSourceLost
@@ -85,12 +105,13 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 	helper.key.redactionHash = sha256.Sum256(setup)
 	helper.member.display = true
 	helper.member.room = room != nil
-	return publicDisplaySource{helper: helper, inputSHA256: admission.InputSHA256}, nil
+	return publicDisplaySource{helper: helper, inputSHA256: admission.InputSHA256, startupWitness: Watermark(admission.StartupWitness)}, nil
 }
 
 type publicDisplaySource struct {
-	helper      *helperSource
-	inputSHA256 string
+	helper         *helperSource
+	inputSHA256    string
+	startupWitness Watermark
 }
 
 type publicDisplayRequest struct {
@@ -108,9 +129,13 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 	helper := source.helper
 	scope, bound := helper.key.protected, helper.pagingBound
 	older := page.Before <= page.Watermark.Sequence
+	floor := scope.initial.Sequence
+	if scope.startup.Valid() {
+		floor = scope.startup.Sequence
+	}
 	if page.Target != helper.key.ref || !page.Watermark.valid() || !sameOrLaterBound(bound, page.Watermark) ||
-		page.Watermark.Sequence < scope.initial.Sequence ||
-		(older && page.Before <= scope.initial.Sequence) ||
+		page.Watermark.Sequence < floor || (scope.startup.Valid() && !sameOrLaterBound(page.Watermark, source.startupWitness)) ||
+		(older && page.Before <= floor) ||
 		(!older && (page.Watermark != bound || page.Before != bound.Sequence+1)) {
 		return NativePage{}, ErrSourceLost
 	}
@@ -138,7 +163,7 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 		if err != nil {
 			return NativePage{}, err
 		}
-		return decodePublicDisplayPage(fields, page.Target, page.Watermark, req, scope.initial.Sequence)
+		return decodePublicDisplayPage(fields, page.Target, page.Watermark, req, floor, scope.startup.Valid())
 	})
 }
 
@@ -206,7 +231,7 @@ func (child *historyChild) readyPublicDisplay(setup []byte, session string) erro
 	return nil
 }
 
-func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationRef, frozen Watermark, req publicDisplayRequest, initial uint64) (NativePage, error) {
+func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationRef, frozen Watermark, req publicDisplayRequest, initial uint64, startupPeer bool) (NativePage, error) {
 	var kind, session string
 	if !fields.read("type", &kind) {
 		return NativePage{}, ErrSourceLost
@@ -259,6 +284,9 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 			lastEvent = seq
 		}
 		if row.Role == "user" {
+			if startupPeer {
+				return NativePage{}, ErrSourceLost
+			}
 			row.Input.Sequence = seq
 		}
 		if finalID != nil && row.Role == "assistant" && row.ID == *finalID {

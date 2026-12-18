@@ -1061,6 +1061,7 @@ async function checkProtectedMember(page, baseURL, slug) {
     return {address, scope, cursor: params.get("cursor")};
   };
   let wrongScope = false, olderNeedsNewest = false, newestFailure, olderFailure;
+  let publicMember = false, injectedUser = false;
   await page.route("**/team-thread?**", async route => {
     const {address, scope, cursor} = selection(route.request());
     reads.push(address);
@@ -1073,6 +1074,13 @@ async function checkProtectedMember(page, baseURL, slug) {
     if (address === "implementer1") {
       if (!cursor) olderNeedsNewest = false;
       if (olderNeedsNewest) return route.fulfill({status: 404, json: {}});
+    }
+    if (publicMember && address === "implementer1") {
+      assert.equal(cursor, cursor ? "public-older" : null);
+      const row = injectedUser ? {itemId: "event/3/input_received", kind: "userMessage", text: "Private channel input"} :
+        {itemId: `${turn}/${cursor ? 5 : 6}`, kind: "agentMessage", text: cursor ? "Projected older reply" : "Projected peer reply"};
+      return route.fulfill({json: {member: address, transcript: history(scope, [row], "unknown", cursor ? null : "public-older")},
+        headers: {"X-Workspace-History-Projection": "public-v1"}});
     }
     const row = entry(cursor ? 3 : 1, cursor ? "Older peer reply" : `${address} reply`);
     row.html = address === "implementer1" ? `<strong>${row.text}</strong>` : "<strong>Unmarked HTML</strong>";
@@ -1140,6 +1148,17 @@ async function checkProtectedMember(page, baseURL, slug) {
   await expect(transcript).toContainText("implementer1 reply");
   await refreshMember({status: 404, json: {}});
   await expect(transcript.locator(".message")).toHaveCount(0);
+  await refreshMember();
+  await expect(transcript).toContainText("implementer1 reply");
+  publicMember = true;
+  await refreshMember();
+  await expect(transcript.locator(".message")).toHaveText("Projected peer reply");
+  await page.getByRole("button", {name: "Load older", exact: true}).click();
+  await expect(transcript).toContainText("Projected older reply");
+  injectedUser = true;
+  await refreshMember();
+  await expect(transcript.locator(".message")).toHaveCount(0);
+  publicMember = injectedUser = false;
   newestFailure = undefined;
   await page.goBack();
   await expect(members).toHaveValue("implementer0");
