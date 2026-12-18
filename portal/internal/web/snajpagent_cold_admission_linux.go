@@ -15,7 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
-// snajpagentColdAdmission reopens only the exact active original New receipt.
+// snajpagentColdAdmission reopens the exact active creation receipt.
 // A partial successor cannot replace the original custody used to locate it.
 type snajpagentColdAdmission struct {
 	scope          SnajpagentReceiptScope
@@ -31,6 +31,18 @@ type snajpagentColdAdmission struct {
 	initialBinding session.BackendBinding
 }
 
+func snajpagentColdReceiptSupported(receipt snajpagentCreationReceipt) bool {
+	if fork := receipt.Request.WholeFork; fork != nil {
+		return snajpagentArchiveOriginSupported(receipt, true) &&
+			qualifiedSnajpagentWholeForkMode(fork.DestinationApp, receipt.Snajpagent)
+	}
+	return receipt.hasInitialInput()
+}
+
+func (a *snajpagentColdAdmission) openLead(ctx context.Context, binding session.BackendBinding, original bool) (sessionlaunch.LeadCustody, error) {
+	return openSnajpagentLeadCustody(ctx, a.scope, binding, a.admit, original, a.verifyTeam, snajpagentColdReceiptSupported)
+}
+
 func openSnajpagentColdAdmission(ctx context.Context, scope SnajpagentReceiptScope,
 	check func(context.Context) error,
 ) (*snajpagentColdAdmission, error) {
@@ -38,7 +50,7 @@ func openSnajpagentColdAdmission(ctx context.Context, scope SnajpagentReceiptSco
 		return nil, sessionlaunch.ErrHeld
 	}
 	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
-	if err != nil || receipt.Request.Fork != nil || !receipt.hasInitialInput() {
+	if err != nil || !snajpagentColdReceiptSupported(receipt) {
 		return nil, sessionlaunch.ErrHeld
 	}
 	a := &snajpagentColdAdmission{scope: scope, receipt: receipt, controller: snajpagentContinuityController(scope),
@@ -51,6 +63,9 @@ func openSnajpagentColdAdmission(ctx context.Context, scope SnajpagentReceiptSco
 	binding, err := a.controller.Bindings.LoadRetained(scope.Slug)
 	if err != nil {
 		return nil, err
+	}
+	if !matchesWholeForkBinding(receipt.Request.WholeFork, binding, true) {
+		return nil, sessionlaunch.ErrHeld
 	}
 	a.teams, err = teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
 	if err != nil {
@@ -132,7 +147,7 @@ func openSnajpagentColdAdmission(ctx context.Context, scope SnajpagentReceiptSco
 		}
 		return a.check(ctx)
 	}
-	a.original, err = openSnajpagentLeadCustody(ctx, scope, binding, a.admit, true, a.verifyTeam, snajpagentCreationReceipt.hasInitialInput)
+	a.original, err = a.openLead(ctx, binding, true)
 	if err != nil || !matchesSnajpagentLeadCommitment(a.original, receipt) {
 		return nil, sessionlaunch.ErrHeld
 	}

@@ -11,13 +11,14 @@ import (
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
 func TestWholeForkReconcilesOriginalChildAndReopensExactCohort(t *testing.T) {
-	for _, kind := range []string{"solo", "full"} {
+	for _, kind := range []string{"solo", "full", "full-cold"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := t.Context()
 			c, spec, p := fixture(t)
@@ -29,7 +30,7 @@ func TestWholeForkReconcilesOriginalChildAndReopensExactCohort(t *testing.T) {
 				t.Fatal(err)
 			}
 			spec.Worker.ManagedNewV1, spec.Worker.ForkRole = ref.SHA256, ref
-			if kind == "full" {
+			if kind != "solo" {
 				spec.Worker.HostContext, spec.Worker.HostContextSHA256, err = supervisor.TeamHostContext("Lead role", []string{"lead", "implementer0"})
 				if err != nil {
 					t.Fatal(err)
@@ -97,12 +98,14 @@ func TestWholeForkReconcilesOriginalChildAndReopensExactCohort(t *testing.T) {
 				}
 				return
 			}
-			testWholeForkTeamReopen(t, c, spec, p, ready.Binding, seed)
+			testWholeForkTeamReopen(t, c, spec, p, ready.Binding, seed, kind == "full-cold")
 		})
 	}
 }
 
-func testWholeForkTeamReopen(t *testing.T, c *Controller, spec Spec, p *peers, prefix session.BackendBinding, leadSeed ownerlaunch.ForkRoleSeed) {
+func testWholeForkTeamReopen(t *testing.T, c *Controller, spec Spec, p *peers,
+	prefix session.BackendBinding, leadSeed ownerlaunch.ForkRoleSeed, coldBoot bool,
+) {
 	t.Helper()
 	ctx := t.Context()
 	owner := p.owner
@@ -199,11 +202,11 @@ func testWholeForkTeamReopen(t *testing.T, c *Controller, spec Spec, p *peers, p
 	if !memberContinuity.Through(ownerlaunch.JournalSnapshot{Owner: owner, Sequence: 2, End: 400, SHA256: role.SHA256}) {
 		t.Fatal("peer lost exact imported writer at seq 2")
 	}
-	testWholeForkTeamArchive(t, c, spec, p, lead, peer, peerRef, worker, startup, verifyTeam)
+	testWholeForkTeamResume(t, c, spec, p, lead, peer, peerRef, worker, startup, verifyTeam, coldBoot)
 }
 
-func testWholeForkTeamArchive(t *testing.T, c *Controller, spec Spec, p *peers, lead LeadCustody, peer supervisor.WorkerRequest,
-	peerRef supervisor.WorkerRequestRef, worker supervisor.WorkerReceipt, startup sessionview.StartupAnchor, verifyTeam TeamBindingRead,
+func testWholeForkTeamResume(t *testing.T, c *Controller, spec Spec, p *peers, lead LeadCustody, peer supervisor.WorkerRequest,
+	peerRef supervisor.WorkerRequestRef, worker supervisor.WorkerReceipt, startup sessionview.StartupAnchor, verifyTeam TeamBindingRead, coldBoot bool,
 ) {
 	t.Helper()
 	ctx := t.Context()
@@ -242,16 +245,43 @@ func testWholeForkTeamArchive(t *testing.T, c *Controller, spec Spec, p *peers, 
 	seal := func(projection supervisor.ManagedResumeProjection, cut ownerlaunch.StoppedJournalSnapshot) SealedResumeWriter {
 		return SealedResumeWriter{Worker: projection.Predecessor, Journal: cut, ReadySHA256: projection.ReadySHA256}
 	}
+	cut := ManagedResumeCutProof{BindingRevision: lead.Binding.Revision, BindingSHA256: digestValue(lead.Binding),
+		OriginSequence: 2, OriginOperation: spec.InitialOperationID, Lead: seal(next.Worker.ManagedResume, leadCut),
+		Members: []SealedResumeWriter{seal(member.ManagedResume, peerCut)}}
 	c.ResumeArchive = func(_ context.Context, got ManagedResumeLink) (ManagedResumeArchive, error) {
 		if got != link {
 			return ManagedResumeArchive{}, ErrConflict
 		}
-		return ManagedResumeArchive{BindingRevision: lead.Binding.Revision, BindingSHA256: digestValue(lead.Binding),
-			OriginSequence: 2, OriginOperation: spec.InitialOperationID, Lead: seal(next.Worker.ManagedResume, leadCut),
-			Members: []SealedResumeWriter{seal(member.ManagedResume, peerCut)}}, nil
+		return ManagedResumeArchive(cut), nil
 	}
 	restored := worker.Owner
 	restored.PID, restored.InstanceID = worker.Owner.PID+10, strings.Repeat("8", 32)
+	resume := (*Controller).ResumeManaged
+	hostStart, observe := "host-start", "observe"
+	if coldBoot {
+		boot := "11111111-2222-4333-8444-555555555555"
+		if boot == lead.Owner.BootID {
+			t.Fatal("fixture requires changed boot")
+		}
+		restored.BootID, p.host.BootID, p.supervisor.BootID, p.owner.BootID = boot, boot, boot, boot
+		link := ManagedColdResumeLink{OperationID: request.OperationID, SourceSHA256: strings.Repeat("d", 64)}
+		request.Archive, request.Cold = nil, &link
+		resume = (*Controller).ResumeManagedCold
+		observed := hostcontroller.ColdObservation{Predecessor: lead.Running.InvocationRef, CurrentBootID: boot}
+		c.ResumeCold = func(_ context.Context, got ManagedColdResumeLink) (ManagedColdResumeSource, error) {
+			if got != link {
+				return ManagedColdResumeSource{}, ErrConflict
+			}
+			return ManagedColdResumeSource{Host: observed, Cut: cut}, nil
+		}
+		c.Host = coldResumePeer{peers: p, expected: observed, checkIssued: func() {
+			got, phase, found, err := c.CurrentColdLink(ctx, lead)
+			if err != nil || !found || phase != HostIssued || got != link {
+				t.Fatalf("missing cold host checkpoint: %s %t %v", phase, found, err)
+			}
+		}}
+		hostStart, observe = "host-start-cold", "observe-initial"
+	}
 	team := &resumeTeamPeer{peers: p, member: memberSpec, ready: supervisor.WorkerReceipt{RequestID: member.ID, State: supervisor.WorkerReady,
 		Owner: restored, PreviousOwner: worker.Owner}}
 	c.Worker = team
@@ -287,14 +317,14 @@ func testWholeForkTeamArchive(t *testing.T, c *Controller, spec Spec, p *peers, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.ResumeManaged(ctx, lead, request, func() error { return nil }); !errors.Is(err, errLost) {
+	if _, err := resume(c, ctx, lead, request, func() error { return nil }); !errors.Is(err, errLost) {
 		t.Fatalf("did not record the lost peer Resume: %v", err)
 	}
-	checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage", "worker-resume")
+	checkCalls(t, p, "host-prepare", hostStart, observe, "worker-stage", "worker-resume")
 	if _, err := cold(c).OpenTeamLead(ctx, spec.creationRef(), lead.Binding, permitCustodyRead, verifyTeam); !errors.Is(err, ErrHeld) {
 		t.Fatalf("lead reopened before all Fork peers were proved: %v", err)
 	}
-	settled, err := cold(c).ResumeManaged(ctx, lead, request, func() error {
+	settled, err := resume(cold(c), ctx, lead, request, func() error {
 		t.Fatal("recovered Resume asked to reissue stopped lead release")
 		return nil
 	})

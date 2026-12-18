@@ -146,7 +146,8 @@ func (c *Controller) loadColdOriginal(ctx context.Context, original LeadCustody)
 	if err != nil {
 		return nil, session.BackendBinding{}, err
 	}
-	if record.Phase != InputProved || !reflect.DeepEqual(record.custodyWithBinding(original.Binding), original) {
+	if record.Phase != InputProved && (record.Phase != ForkProved || !record.Spec.Worker.ValidForkRole()) ||
+		!reflect.DeepEqual(record.custodyWithBinding(original.Binding), original) {
 		return nil, session.BackendBinding{}, ErrConflict
 	}
 	if err := c.admission(ctx, record.Spec); err != nil {

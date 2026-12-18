@@ -35,7 +35,7 @@ type snajpagentColdWriter struct {
 
 func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerLaunchProjection,
 	ref agentbackend.ConversationRef, writers sessionlaunch.WriterContinuity, readySHA string,
-	sequence uint64, operation string, startup sessionview.StartupAnchor, check func(context.Context) error,
+	sequence uint64, operation string, startup sessionview.StartupAnchor, fork *history.ForkPageOrigin, check func(context.Context) error,
 	memberInputs ...func(context.Context, uint64) (*history.MemberDirectInputs, error),
 ) (snajpagentColdWriter, string, error) {
 	var zero snajpagentColdWriter
@@ -58,7 +58,7 @@ func discoverSnajpagentColdWriter(ctx context.Context, launch supervisor.WorkerL
 		inputs, err = memberInputs[0](ctx, journal.Sequence)
 	}
 	if err != nil || sealErr != nil || authRequired != (revision != "") ||
-		proveSnajpagentStoppedProtectedPage(ctx, ref, journal, sealed, sequence, operation, nil, check, inputs) != nil || pin.Recheck(ctx) != nil {
+		proveSnajpagentStoppedProtectedPage(ctx, ref, journal, sealed, sequence, operation, fork, check, inputs) != nil || pin.Recheck(ctx) != nil {
 		pin.Close()
 		return zero, "", sessionlaunch.ErrHeld
 	}
@@ -109,8 +109,12 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 		}
 	}()
 	seq, op, err := prior.Origin()
-	if err != nil || prior.Phase != sessionlaunch.InputProved || check(ctx) != nil {
+	if err != nil || !matchesSnajpagentLeadCommitment(prior, a.receipt) || check(ctx) != nil {
 		return nil, sessionlaunch.ErrHeld
+	}
+	fork, err := retainedForkPageOrigin(a.receipt, "lead")
+	if err != nil {
+		return nil, err
 	}
 	app := prior.Spec.Descriptor.AppStorePath
 	executable := filepath.Join(app, "bin", "snajpagent")
@@ -137,7 +141,7 @@ func (s *Server) proveSnajpagentColdPlan(ctx context.Context, a *snajpagentColdA
 	}
 	var leadRevision string
 	p.lead, leadRevision, err = discoverSnajpagentColdWriter(ctx, launch, ref, writers, inputdelivery.Digest(prior), seq, op,
-		sessionview.StartupAnchor{}, check)
+		sessionview.StartupAnchor{}, fork, check)
 	if err != nil {
 		return nil, err
 	}
@@ -204,13 +208,17 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 			s.checkSnajpagentResumeMemberLaunch(ctx, a.scope, catalog, prior.Spec.Descriptor.AppStorePath, member, launch, a.receipt) != nil {
 			return sessionlaunch.ErrHeld
 		}
-		writers, err := resolveSnajpagentMemberContinuity(ctx, &a.controller, prior, member, first, ready, nil)
+		writers, err := resolveSnajpagentRetainedMemberContinuity(ctx, &a.controller, store, prior, member, first, ready, nil, a.receipt.Request.WholeFork)
+		if err != nil {
+			return err
+		}
+		fork, err := retainedForkPageOrigin(a.receipt, member.Selection.Address)
 		if err != nil {
 			return err
 		}
 		ref := agentbackend.ConversationRef{Session: roster.Scope(), Backend: snajpagentNewBackend, Member: member.Selection.Address,
 			Incarnation: member.Incarnation, NativeID: ready.Worker.Owner.SessionID}
-		writer, revision, err := discoverSnajpagentColdWriter(ctx, launch, ref, writers, inputdelivery.Digest(ready), 0, "", *ready.Startup, check,
+		writer, revision, err := discoverSnajpagentColdWriter(ctx, launch, ref, writers, inputdelivery.Digest(ready), 0, "", *ready.Startup, fork, check,
 			func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {
 				return readSnajpagentMemberDirectInputs(ctx, store, ref, writers, through, a.proof)
 			})
@@ -234,7 +242,7 @@ func (s *Server) proveSnajpagentColdMembers(ctx context.Context, a *snajpagentCo
 		return sessionlaunch.ErrHeld
 	}
 	lead := (&SnajpagentTeamScope{Custody: prior}).leadCaller()
-	attempts, err := readArchiveTeamAttempts(ctx, store, roster, lead, p.lead.seal.Journal, prior.Input.RequestID,
+	attempts, err := readArchiveTeamAttempts(ctx, store, roster, lead, p.lead.seal.Journal, p.source.Source.Cut.OriginOperation,
 		prior.Supervisor.ControlGroup, roles, a.proof.ExpectedReceiptSHA256, nil, leadWriters)
 	if err != nil || len(attempts.retire) != 0 || len(attempts.settle) != 0 {
 		return sessionlaunch.ErrHeld
@@ -251,6 +259,7 @@ func coldWorkerRequest(previous supervisor.WorkerRequest, writer snajpagentColdW
 	next := previous
 	next.ID, next.Action, next.Name = id, supervisor.WorkerResume, ""
 	next.SessionID, next.PreviousRequestID = writer.seal.Journal.Owner.SessionID, previous.ID
+	next.Fork, next.ForkRole = ownerlaunch.ForkSeed{}, ownerlaunch.ForkRoleRef{}
 	next.ManagedResume = supervisor.ManagedResumeProjection{Predecessor: writer.seal.Worker,
 		Owner: writer.seal.Journal.Owner, ReadySHA256: writer.seal.ReadySHA256, Cut: writer.cut}
 	return next

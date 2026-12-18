@@ -173,7 +173,7 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 	var plan *snajpagentColdPlan
 	request := progress.Request
 	if !found {
-		prior, err = openSnajpagentLeadCustody(ctx, a.scope, a.original.Binding, a.admit, false, a.verifyTeam, snajpagentCreationReceipt.hasInitialInput)
+		prior, err = a.openLead(ctx, a.original.Binding, false)
 		if err != nil {
 			return err
 		}

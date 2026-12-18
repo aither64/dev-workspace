@@ -189,7 +189,7 @@ func trySnajpagentColdRoom(ctx context.Context, config SnajpagentTeamConfig, hos
 		if err != nil {
 			return err
 		}
-		successor, err := openSnajpagentLeadCustody(ctx, scope, a.original.Binding, a.admit, false, a.verifyTeam, snajpagentCreationReceipt.hasInitialInput)
+		successor, err := a.openLead(ctx, a.original.Binding, false)
 		if err != nil || successor.Supervisor != host {
 			return sessionlaunch.ErrHeld
 		}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
@@ -38,12 +39,27 @@ func (p coldResumePeer) StartCold(_ context.Context, descriptor supervisor.Descr
 }
 
 func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
+	t.Run("New", func(t *testing.T) { testManagedColdResumeChain(t, false) })
+	t.Run("Fork", func(t *testing.T) { testManagedColdResumeChain(t, true) })
+}
+
+func testManagedColdResumeChain(t *testing.T, fork bool) {
 	ctx := t.Context()
 	c, originalSpec, peer := fixture(t)
-	originalSpec.Worker.ManagedNewV1 = strings.Repeat("7", 64)
-	originalSpec.Worker.AllowPrimarySelection = true
-	peer.spec = originalSpec
 	var err error
+	originalSpec.Worker.ManagedNewV1 = strings.Repeat("7", 64)
+	originalSpec.Worker.AllowPrimarySelection = !fork
+	if fork {
+		seed := ownerlaunch.ForkRoleSeed{Address: "lead", Child: peer.owner.SessionID, Source: strings.Repeat("d", 32),
+			Watermark: ownerlaunch.ForkWatermark{Sequence: 4, End: 800, SHA256: strings.Repeat("6", 64)},
+			Operation: originalSpec.InitialOperationID, Rows: []ownerlaunch.ForkRoleRow{{Role: "user", Text: "inherited fixture"}}}
+		originalSpec.Worker.ForkRole, err = seed.Ref()
+		if err != nil {
+			t.Fatal(err)
+		}
+		originalSpec.Worker.ManagedNewV1 = originalSpec.Worker.ForkRole.SHA256
+	}
+	peer.spec = originalSpec
 	peer.worker, err = supervisor.LeadStageRef(peer.supervisor, originalSpec.Worker)
 	if err != nil {
 		t.Fatal(err)
@@ -51,14 +67,28 @@ func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
 	if _, err := c.Continue(ctx, originalSpec); err != nil {
 		t.Fatal(err)
 	}
-	created, err := c.PublishReady(ctx, originalSpec, func(context.Context, InitialInputRef) (sessionview.Receipt, error) {
-		return sessionview.Receipt{RequestID: originalSpec.InitialOperationID, Sequence: 1,
-			Status: sessionview.Committed, Event: "input_received"}, nil
-	})
+	var created Progress
+	if fork {
+		created, err = c.PublishForkReady(ctx, originalSpec, func(_ context.Context, ref ForkRef) error {
+			if ref.ForkRole != originalSpec.Worker.ForkRole {
+				t.Fatal("wrong original Fork role")
+			}
+			return nil
+		})
+	} else {
+		created, err = c.PublishReady(ctx, originalSpec, func(context.Context, InitialInputRef) (sessionview.Receipt, error) {
+			return sessionview.Receipt{RequestID: originalSpec.InitialOperationID, Sequence: 1,
+				Status: sessionview.Committed, Event: "input_received"}, nil
+		})
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	original, err := c.OpenOriginalLead(ctx, originalSpec.creationRef(), created.Binding, permitCustodyRead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originSequence, originOperation, err := original.Origin()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +118,7 @@ func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
 			t.Fatal(err)
 		}
 		cut := fmt.Sprintf("1:2:1:3:1:4:%d:%d:%s:%d:%s", 40+transfer, 8192+transfer,
-			strings.Repeat("a", 64), prior.Input.Sequence, prior.Input.RequestID)
+			strings.Repeat("a", 64), originSequence, originOperation)
 		boot := prior.Running.BootID
 		if transfer != 2 {
 			boot = fmt.Sprintf("11111111-2222-4333-8444-%012d", transfer)
@@ -101,17 +131,18 @@ func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
 		w := &request.Spec.Worker
 		w.ID = fmt.Sprintf("33333333-3333-4333-8333-%012d", transfer)
 		w.PreviousRequestID, w.SessionID, w.Action, w.Name = prior.Worker.RequestID, prior.Owner.SessionID, supervisor.WorkerResume, ""
+		w.ForkRole = ownerlaunch.ForkRoleRef{}
 		w.ManagedResume = supervisor.ManagedResumeProjection{
 			Predecessor: supervisor.ManagedResumePredecessor{Host: prior.Supervisor, Worker: prior.Worker,
 				EnvironmentDigest: strings.Repeat("6", 64)},
 			Owner: prior.Owner, ReadySHA256: digestValue(prior), Cut: cut,
 		}
-		sealed, err := managedCut(w.ManagedResume, originalSpec, prior.Input.Sequence, prior.Input.RequestID, nil, "")
+		sealed, err := managedCut(w.ManagedResume, originalSpec, originSequence, originOperation, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		proof := ManagedResumeCutProof{BindingRevision: prior.Binding.Revision, BindingSHA256: digestValue(prior.Binding),
-			OriginSequence: prior.Input.Sequence, OriginOperation: prior.Input.RequestID,
+			OriginSequence: originSequence, OriginOperation: originOperation,
 			Lead:      SealedResumeWriter{Worker: w.ManagedResume.Predecessor, Journal: sealed, ReadySHA256: w.ManagedResume.ReadySHA256},
 			Completed: arm}
 		start := c.ResumeManaged
@@ -137,6 +168,7 @@ func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
 				continuity, err := c.ReadColdWriterContinuity(ctx, original, link)
 				interval, ok := continuity.Issuer(prior.Owner)
 				if err != nil || !ok || continuity.Owner != prior.Owner || continuity.FirstInput != original.Input ||
+					continuity.ForkOrigin.Role != originalSpec.Worker.ForkRole ||
 					!reflect.DeepEqual(interval.Outgoing, &sealed) ||
 					!interval.Contains(sealed.Sequence, sealed.Sequence+1) || interval.Contains(sealed.Sequence+1, sealed.Sequence+1) {
 					t.Fatalf("pending successor lost its sealed predecessor claim proof: %v", err)
@@ -277,7 +309,8 @@ func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
 	writer, err := c.ReadWriterContinuity(ctx, prior, nil)
 	if err != nil || len(writer.Intervals) != 4 || writer.Intervals[0].Owner != original.Owner ||
 		writer.Intervals[0].Outgoing.Sequence != 41 || writer.Intervals[1].Incoming.Sequence != 41 ||
-		writer.Intervals[2].Outgoing.Sequence != 43 || writer.Owner != prior.Owner || writer.FirstInput != original.Input {
+		writer.Intervals[2].Outgoing.Sequence != 43 || writer.Owner != prior.Owner || writer.FirstInput != original.Input ||
+		writer.ForkOrigin.Role != originalSpec.Worker.ForkRole {
 		t.Fatalf("mixed writer continuity lost its intervals or input: %+v %v", writer, err)
 	}
 	checkCalls(t, peer)

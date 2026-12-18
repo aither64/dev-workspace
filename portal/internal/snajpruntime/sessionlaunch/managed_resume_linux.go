@@ -98,11 +98,17 @@ func (r ManagedResumeSpec) validateShape(original Spec) error {
 		w.Member != "lead" || !uuid.MatchString(w.ID) || w.ID == w.PreviousRequestID ||
 		w.Action != supervisor.WorkerResume || w.Name != "" || w.SessionID != projection.Owner.SessionID ||
 		w.PreviousRequestID != projection.Predecessor.Worker.RequestID || w.ManagedNewV1 == "" || !w.Fork.IsZero() ||
-		!w.ForkRole.IsZero() || original.isFork() &&
-		(r.Archive == nil || (r.Cohort != nil) != original.isWholeTeamFork()) ||
+		!w.ForkRole.IsZero() ||
 		!projection.Predecessor.Valid() || !ownerlaunch.ValidResumeCut(projection.Cut) ||
 		!hex64.MatchString(projection.ReadySHA256) {
 		return ErrConflict
+	}
+	if original.isFork() {
+		full := original.isWholeTeamFork()
+		if (r.Cohort != nil) != full ||
+			r.Archive == nil && (r.Cold == nil || !old.Worker.ValidForkRole() || full && !old.Worker.FixedPrimarySelection) {
+			return ErrConflict
+		}
 	}
 	if original.isWholeTeamFork() {
 		for _, member := range r.Cohort.Members {
