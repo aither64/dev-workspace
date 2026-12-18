@@ -455,6 +455,54 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedSteer(t *testing.T) {
 			}
 		})
 	}
+	for _, ownerChanged := range []bool{false, true} {
+		name := "timed out exact lookup"
+		if ownerChanged {
+			name = "timed out lookup after owner loss"
+		}
+		t.Run(name, func(t *testing.T) {
+			socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+				if err := w.exchange(initialInputFrame{"type": "hello", "version": 1},
+					initialInputFrame{"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
+						"features": []string{"observe", "receipts", "steer"}}); err != nil {
+					return err
+				}
+				if err := w.expect(initialInputFrame{"type": "receipt", "id": requestID}); err != nil {
+					return err
+				}
+				return w.closed()
+			})
+			checks := 0
+			recovery := snajpagentPublicInputRecovery{connect: func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
+				client, err := sessionview.Dial(ctx, socket, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+				return client, func(ctx context.Context) error {
+					checks++
+					if ownerChanged && checks > 1 {
+						return sessionview.ErrIdentity
+					}
+					return ctx.Err()
+				}, err
+			}}
+			inputs, digest, err := readSnajpagentPublicInputs(ctx, lead, bound, store, &recovery)
+			if checks == 0 {
+				t.Fatalf("no exact peer admitted: %v", err)
+			}
+			awaitInitialInputPeer(t, done)
+			if len(inputs) != 0 || digest != "" || checks != 2 || ctx.Err() != nil {
+				t.Fatal("lookup timeout supplied input evidence or escaped its own deadline")
+			}
+			proof := recovery.proofs[*pending.Claim]
+			if ownerChanged {
+				if !errors.Is(err, sessionview.ErrIdentity) || errors.Is(err, errSnajpagentPublicHistoryLookupTimeout) {
+					t.Fatalf("owner loss was marked retryable: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, errSnajpagentPublicHistoryLookupTimeout) || !proof.matches(pending) || proof.matches(accepted) {
+				t.Fatalf("timeout did not retain only the original proof: %v", err)
+			}
+		})
+	}
 	if len(recovered.proofs) == 0 {
 		// The committed Pending subtest may be excluded by -run.
 		return

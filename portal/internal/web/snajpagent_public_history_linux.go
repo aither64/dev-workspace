@@ -39,6 +39,7 @@ const snajpagentStrictHistoryVersion = "strict-v1"
 
 var errSnajpagentPublicHistoryOutsideScope = errors.New("outside protected public history scope")
 var errSnajpagentPublicHistoryDelivery = errors.New("delivery outside protected public history coverage")
+var errSnajpagentPublicHistoryLookupTimeout = errors.New("protected public history receipt lookup timed out")
 
 const snajpagentPublicHistoryWitnessName = "snajpagent-display.witness"
 
@@ -271,6 +272,10 @@ func (s *Server) openSnajpagentPublicDisplay(ctx context.Context, grant *snajpag
 	if !ok {
 		return snajpagentPublicDisplayProof{}, sessionlaunch.ErrHeld
 	}
+	files, err := sampleSnajpagentPublicHistoryFiles(launch.Native.ConfigPath, gatewayPath, authDirectory, pinned.authDirectory)
+	if err != nil {
+		return snajpagentPublicDisplayProof{}, err
+	}
 	store, err := inputdelivery.OpenProvisionedManaged(ctx, s.config.UserStateRoot, inputdelivery.ManagedProvisionScope{
 		WorkspaceName: s.config.WorkspaceName, Workspace: grant.audience.receipt.Workspace,
 		StoreVersion: s.snajpagentHistory.services.protected.storeVersion,
@@ -291,11 +296,6 @@ func (s *Server) openSnajpagentPublicDisplay(ctx context.Context, grant *snajpag
 		AuthDirectory:      ownerlaunch.JournalFileID{Device: pinned.authDirectory.Device, Inode: pinned.authDirectory.Inode},
 		AuthRevisionSHA256: selected.witness.AuthRevisionSHA256,
 	}
-	files, err := sampleSnajpagentPublicHistoryFiles(launch.Native.ConfigPath, gatewayPath, authDirectory, pinned.authDirectory)
-	if err != nil {
-		closeStore()
-		return snajpagentPublicDisplayProof{}, err
-	}
 	return snajpagentPublicDisplayProof{admission: admission, files: files, store: store, close: closeStore}, nil
 }
 
@@ -308,6 +308,13 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		return snajpagentOpenedPublicHistory{}, err
 	}
 	store, closeStore := proof.store, proof.close
+	display := snajpagentOpenedPublicHistory{files: proof.files, close: closeStore}
+	keepStore := false
+	defer func() {
+		if !keepStore {
+			closeStore()
+		}
+	}()
 	recovery := snajpagentPublicInputRecovery{
 		connect: func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
 			installed := s.config.SnajpagentNew
@@ -319,29 +326,6 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		},
 	}
 	inputs, inputSHA, err := readSnajpagentPublicInputs(ctx, lead, pinned.bound, store, &recovery)
-	if err != nil {
-		closeStore()
-		return snajpagentOpenedPublicHistory{}, err
-	}
-	proof.admission.InputSHA256 = inputSHA
-	source, err := grant.helpers.PublicDisplaySource(proof.admission)
-	if err != nil {
-		closeStore()
-		return snajpagentOpenedPublicHistory{}, err
-	}
-	// A cursor for ungrouped public rows cannot select a strict turn page,
-	// even though both sources serve the same protected conversation scope.
-	origin := lead.custody.Input
-	ref := grant.audience.handle.Conversation
-	publicKey := snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, selected)
-	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound},
-		wrap(snajpagentPublicHistorySource{Source: source, store: store, inputs: inputs,
-			initialSequence: origin.Sequence, lead: lead, recovered: recovery.proofs}), publicKey)
-	if err != nil {
-		closeStore()
-		return snajpagentOpenedPublicHistory{}, err
-	}
-	display := snajpagentOpenedPublicHistory{reader: reader, files: proof.files, close: closeStore}
 	if len(recovery.proofs) != 0 {
 		display.checkInputs = func(ctx context.Context) error {
 			installed := s.config.SnajpagentNew
@@ -357,6 +341,31 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 			return ctx.Err()
 		}
 	}
+	if err != nil {
+		if errors.Is(err, errSnajpagentPublicHistoryLookupTimeout) && display.checkInputs != nil {
+			keepStore = true
+			return display, err
+		}
+		return snajpagentOpenedPublicHistory{}, err
+	}
+	origin := lead.custody.Input
+	ref := grant.audience.handle.Conversation
+	proof.admission.InputSHA256 = inputSHA
+	source, err := grant.helpers.PublicDisplaySource(proof.admission)
+	if err != nil {
+		return snajpagentOpenedPublicHistory{}, err
+	}
+	// A cursor for ungrouped public rows cannot select a strict turn page,
+	// even though both sources serve the same protected conversation scope.
+	publicKey := snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, selected)
+	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound},
+		wrap(snajpagentPublicHistorySource{Source: source, store: store, inputs: inputs,
+			initialSequence: origin.Sequence, lead: lead, recovered: recovery.proofs}), publicKey)
+	if err != nil {
+		return snajpagentOpenedPublicHistory{}, err
+	}
+	display.reader = reader
+	keepStore = true
 	return display, nil
 }
 
@@ -455,13 +464,22 @@ func (recovery *snajpagentPublicInputRecovery) read(ctx context.Context, pending
 		if err := peer(wait); err != nil {
 			return err
 		}
-		proof, err := attempt.lookup(wait, client)
-		if err := errors.Join(err, peer(wait)); err != nil {
-			return err
-		}
 		row := attempt.row
 		if _, duplicate := recovery.proofs[*row.Claim]; duplicate {
 			return sessionlaunch.ErrHeld
+		}
+		proof, err := attempt.lookup(wait, client)
+		if ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)) {
+			// Prove the same peer with the live request context. No receipt
+			// was observed, so only the unchanged original claim can recheck.
+			if err := peer(ctx); err != nil {
+				return err
+			}
+			recovery.proofs[*row.Claim] = snajpagentPublicRecoveredInput{original: row}
+			return errSnajpagentPublicHistoryLookupTimeout
+		}
+		if err := errors.Join(err, peer(wait)); err != nil {
+			return err
 		}
 		recovery.proofs[*row.Claim] = snajpagentPublicRecoveredInput{row, proof}
 		if proof.State != inputdelivery.ManagedProofAccepted {
