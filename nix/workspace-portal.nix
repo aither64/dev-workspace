@@ -61,28 +61,36 @@ let
   # and launcher bind the reviewed frontend to one existing runtime closure.
   servingDeclaration =
     if portalServing == null then null else
-    let reader = portalServing.historyReader or null;
+    let
+      reader = portalServing.historyReader or null;
+      paired = portalServing.pairedPackage or null;
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "freshManagedNew" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "freshManagedNew" "pairedPackage" ]) (builtins.attrNames portalServing)
       && builtins.isBool (portalServing.freshManagedNew or false)
       && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
       && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
       && lib.isDerivation portalServing.runtimePackage
+      && (paired == null || (
+        (portalServing.freshManagedNew or false)
+        && lib.isDerivation paired
+        && toString paired != toString portalServing.runtimePackage
+      ))
       && (reader == null || (
         builtins.attrNames reader == [ "package" "revision" ]
         && lib.isDerivation reader.package
         && builtins.match "[0-9a-f]{40}" reader.revision != null
         && (reader.package.sourceRevision or null) == reader.revision
       ))
-    ) "portal serving requires one exact workspace, runtime and optional reviewed reader";
+    ) "portal serving requires one exact workspace, runtime and optional reviewed reader or selected pair";
     writeText "workspace-portal-serving.json" (builtins.toJSON ({
       schema = 1;
       inherit (portalServing) workspaceName workspaceRoot;
       runtimeRoot = toString portalServing.runtimePackage;
       reader = if reader == null then "" else "${reader.package}/bin/snajpagent";
-    } // lib.optionalAttrs (portalServing.freshManagedNew or false) { freshManagedNew = true; }));
+    } // lib.optionalAttrs (portalServing.freshManagedNew or false) { freshManagedNew = true; }
+      // lib.optionalAttrs (paired != null) { pairedPackage = toString paired; }));
   snajpagentRuntimeManifest = writeText "dev-workspace-snajpagent-runtime.json" (builtins.toJSON {
     schema = 1;
     host_launcher_contract = 1;

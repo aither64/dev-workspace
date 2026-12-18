@@ -81,6 +81,61 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_serve_only_portal_uses_selected_package_and_ordinary_runtime
+    with_portal_serving_fixture(fresh: true) do |fixture, paths, commands|
+      paired = paths.fetch(:serving)
+      runtime = File.realpath(paths.fetch(:profile))
+      web = make_package(File.dirname(paired), 'web')
+      unit = File.join(web, 'share/dev-workspace/portal-serving', paths.fetch(:unit))
+      FileUtils.mkdir_p(File.dirname(unit))
+      FileUtils.cp(paths.fetch(:candidate), unit)
+      paired_marker, web_marker = [paired, web].map { |root| File.join(root, 'share/dev-workspace/portal-serving.json') }
+      declaration = {
+        'schema' => 1, 'workspaceName' => 'fixture', 'workspaceRoot' => paths.fetch(:workspace),
+        'runtimeRoot' => runtime, 'reader' => '/fixture/bin/snajpagent', 'freshManagedNew' => true
+      }
+      File.write(paired_marker, JSON.generate(declaration))
+      File.write(web_marker, JSON.generate(declaration.merge('pairedPackage' => paired)))
+      File.symlink(paths.fetch(:candidate), paths.fetch(:link))
+      File.unlink(paths.fetch(:cli))
+      cli = File.join(paired, 'bin/dev-session')
+      File.symlink(cli, paths.fetch(:cli))
+
+      host = DevWorkspaceHost::Host.new(env: fixture.instance_variable_get(:@env))
+      host.define_singleton_method(:package_root) { web }
+      host.define_singleton_method(:portal_serving_store_path?) { |path| [runtime, paired, web].include?(path) }
+      host.define_singleton_method(:codex_version) { |_command| '1.2.3' }
+      host.define_singleton_method(:find_command) { |_command| '/fixture/bin/tmux' }
+      execution = []
+      host.define_singleton_method(:exec) { |_environment, *argv| execution.replace(argv) }
+
+      host.send(:run_selected_portal, ['fixture'])
+      assert_equal(File.join(web, 'bin/workspace-portal'), execution.first)
+      assert_equal(runtime, execution.fetch(execution.index('--package-root') + 1))
+      assert_equal(cli, execution.fetch(execution.index('--dev-session') + 1))
+      assert_includes(execution, '--compatible-serving')
+      execution.clear
+
+      %w[install restore close-new].each do |command|
+        assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, [command]) }
+      end
+      assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, {'name' => 'fixture'}, 'team') }
+
+      {paths.fetch(:cli) => File.join(web, 'bin/dev-session'), paths.fetch(:link) => unit, paths.fetch(:profile) => web}.each do |link, target|
+        original = File.readlink(link)
+        File.unlink(link)
+        File.symlink(target, link)
+        assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+        File.unlink(link)
+        File.symlink(original, link)
+      end
+      File.write(paired_marker, JSON.generate(declaration.merge('reader' => '/fixture/other/snajpagent')))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      assert_empty(execution)
+      assert_empty(commands)
+    end
+  end
+
   def test_portal_serving_restore_keeps_the_original_explicit_stock_link
     with_portal_serving_fixture do |host, paths, commands|
       original = 'workspace-portal@.service'
@@ -359,7 +414,7 @@ class WorkspaceHostTest < Minitest::Test
       service = {state: 'active', ready_checks: 0}
       host = DevWorkspaceHost::Host.new(env: environment)
       host.define_singleton_method(:package_root) { serving }
-      host.define_singleton_method(:portal_serving_declaration) { [declaration, unit, candidate, link] }
+      host.define_singleton_method(:portal_serving_declaration) { |**| [declaration, unit, candidate, link] }
       host.define_singleton_method(:serving_declaration_present?) { true }
       host.define_singleton_method(:portal_service_state) do |requested|
         raise 'foreign service' unless requested == unit

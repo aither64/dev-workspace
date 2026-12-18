@@ -9,10 +9,10 @@ import (
 var errPortalServingSelection = errors.New("workspace portal serving selection is unavailable")
 
 type portalServingSelection struct {
-	executable, reader, writer string
-	freshManagedNew            bool
-	newWriter                  string
-	check                      func() error
+	executable, packageRoot, reader, writer string
+	freshManagedNew                         bool
+	newWriter                               string
+	check                                   func() error
 }
 
 func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer string) (string, error) {

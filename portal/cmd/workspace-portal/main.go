@@ -1060,7 +1060,7 @@ func serve(args []string) error {
 			return fmt.Errorf("%s must be absolute and canonical", flagName)
 		}
 	}
-	selection, err := openPortalServingSelection(*options)
+	selection, err := openPortalServingSelection(*options, true)
 	if err != nil {
 		return err
 	}

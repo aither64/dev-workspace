@@ -350,6 +350,29 @@ attempting restore, even if you expect it to refuse. Startup compensation
 restores both the instance unit and command links. Keep both package roots
 available through completion and recovery.
 
+### Reconnecting only the portal
+
+When a selected pair must keep serving its existing workers, a successor
+portal can set `portalServing.pairedPackage` to that exact selected package.
+Use the same workspace, original runtime, History reader and
+`freshManagedNew = true`. The launcher and portal verify the immutable
+declarations, the original runtime profile and the selected unit and CLI
+links. The portal also verifies its own executable and service cgroup and
+continues to authenticate the original runtime's operator peers. The selected
+pair still owns the CLI, fresh writer, intake and readiness, and file rights.
+Each retained worker keeps its existing package authority.
+
+For a reviewed compatible rollout, keep the original runtime, selected pair
+and successor rooted. Put an `ExecStart` override on only the existing portal
+instance. Clear the inherited command and use the successor's
+`bin/workspace-portal-serving run-selected-portal %i`. Verify the original
+fragment, drop-ins and links and the effective command before reconnecting
+that portal. Verify the service executable and socket peer after reconnect.
+Use the same checks to return to the selected portal by removing only the
+override and reconnecting again. This path requires that the selected
+package can still read state written after reconnect. The ordinary serving
+installer and restore commands continue to use their existing declarations.
+
 ### Direct file permissions for the paired portal
 
 The paired portal reads the optional root-owned regular file

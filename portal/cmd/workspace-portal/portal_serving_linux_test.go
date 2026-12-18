@@ -72,13 +72,76 @@ func TestPortalServingDeclaration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := decodePortalServingDeclaration(data, options)
+			got, err := decodePortalServingDeclaration(data, options, false)
 			if name == "exact" || name == "fresh-writer" || name == "original-reader" {
 				if err != nil || got != decl {
 					t.Fatalf("declared pair was refused: %v", err)
 				}
 			} else if err == nil {
 				t.Fatal("foreign pair was accepted")
+			}
+		})
+	}
+}
+
+func TestPortalServingPackagePinsIncumbent(t *testing.T) {
+	runtime := "/nix/store/" + strings.Repeat("a", 32) + "-runtime"
+	reader := "/nix/store/" + strings.Repeat("b", 32) + "-reader/bin/snajpagent"
+	paired := "/nix/store/" + strings.Repeat("c", 32) + "-paired"
+	web := "/nix/store/" + strings.Repeat("d", 32) + "-web"
+	options := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: runtime,
+		devSession: filepath.Join(paired, "bin", "dev-session")}
+	incumbent := portalServingDeclaration{Schema: 1, WorkspaceName: options.workspaceName, WorkspaceRoot: options.workspace,
+		RuntimeRoot: runtime, Reader: reader, FreshManagedNew: true}
+	for _, name := range []string{
+		"exact", "ordinary", "command", "wrong-cli", "missing-pair", "foreign-workspace", "foreign-runtime",
+		"other-reader", "without-intake", "chained-pair", "self-pair", "runtime-pair",
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts := options
+			declaration, selected := incumbent, incumbent
+			declaration.PairedPackage = paired
+			root := web
+			switch name {
+			case "ordinary":
+				root = paired
+			case "wrong-cli":
+				opts.devSession = filepath.Join(web, "bin", "dev-session")
+			case "foreign-workspace":
+				selected.WorkspaceRoot = "/workspace/other"
+			case "foreign-runtime":
+				selected.RuntimeRoot = web
+			case "other-reader":
+				selected.Reader = ""
+			case "without-intake":
+				selected.FreshManagedNew = false
+			case "chained-pair":
+				selected.PairedPackage = web
+			case "self-pair":
+				declaration.PairedPackage = web
+				opts.devSession = filepath.Join(web, "bin", "dev-session")
+			case "runtime-pair":
+				declaration.PairedPackage = runtime
+			}
+			read := func(root string) ([]byte, error) {
+				switch root {
+				case web:
+					return json.Marshal(declaration)
+				case paired:
+					if name != "missing-pair" {
+						return json.Marshal(selected)
+					}
+				}
+				return nil, os.ErrNotExist
+			}
+			allowServeOnly := name != "command" && name != "ordinary"
+			got, pkg, err := readPortalServingPackage(opts, root, allowServeOnly, read)
+			if name == "exact" || name == "ordinary" {
+				if err != nil || pkg != paired || got != incumbent {
+					t.Fatalf("selected package was not the incumbent: %v", err)
+				}
+			} else if !errors.Is(err, errPortalServingSelection) {
+				t.Fatalf("invalid serving pair was not refused: %v", err)
 			}
 		})
 	}

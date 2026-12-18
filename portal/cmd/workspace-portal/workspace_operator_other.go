@@ -22,7 +22,7 @@ func loadServePairedSnajpagentWriter(context.Context, serveOptions, *portalServi
 	return nil, errPortalServingSelection
 }
 
-func openPortalServingSelection(options serveOptions) (*portalServingSelection, error) {
+func openPortalServingSelection(options serveOptions, _ bool) (*portalServingSelection, error) {
 	if options.compatibleServing {
 		return nil, errPortalServingSelection
 	}

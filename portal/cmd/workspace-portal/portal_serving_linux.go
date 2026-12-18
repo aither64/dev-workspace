@@ -26,13 +26,14 @@ type portalServingDeclaration struct {
 	RuntimeRoot     string `json:"runtimeRoot"`
 	Reader          string `json:"reader"`
 	FreshManagedNew bool   `json:"freshManagedNew,omitempty"`
+	PairedPackage   string `json:"pairedPackage,omitempty"`
 }
 
-func openPortalServingSelection(options serveOptions) (*portalServingSelection, error) {
+func openPortalServingSelection(options serveOptions, allowServeOnly bool) (*portalServingSelection, error) {
 	if !options.compatibleServing {
 		return nil, nil
 	}
-	selection, err := readPortalServingPair(options)
+	selection, err := readPortalServingPair(options, allowServeOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +47,7 @@ func openPortalServingSelection(options serveOptions) (*portalServingSelection, 
 	}
 	name := "workspace-portal@" + options.workspaceName + ".service"
 	unitLink := filepath.Join(home, ".config/systemd/user", name)
-	root := filepath.Dir(filepath.Dir(selection.executable))
+	root := selection.packageRoot
 	unit := filepath.Join(root, "share/dev-workspace/portal-serving", name)
 	selection.check = func() error {
 		if err := checkPortalServingSelection(options.hostProfile, profile, options.packageRoot, unitLink, unit); err != nil {
@@ -72,23 +73,21 @@ func checkPortalServingPair(args []string) error {
 	if len(args) != 3 {
 		return errPortalServingSelection
 	}
-	_, err := readPortalServingPair(serveOptions{workspaceName: args[0], workspace: args[1], packageRoot: args[2]})
+	_, err := readPortalServingPair(serveOptions{workspaceName: args[0], workspace: args[1], packageRoot: args[2]}, false)
 	return err
 }
 
-func readPortalServingPair(options serveOptions) (*portalServingSelection, error) {
+func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalServingSelection, error) {
 	executable, err := os.Executable()
 	if err != nil || !snajpagentStoreProgram(executable, "workspace-portal") {
 		return nil, errPortalServingSelection
 	}
-	root := filepath.Dir(filepath.Dir(executable))
-	raw, err := readSnajpagentAuthorityFile(filepath.Join(root, "share/dev-workspace/portal-serving.json"), 0)
+	decl, root, err := readPortalServingPackage(options, filepath.Dir(filepath.Dir(executable)), allowServeOnly,
+		func(root string) ([]byte, error) {
+			return readSnajpagentAuthorityFile(filepath.Join(root, "share/dev-workspace/portal-serving.json"), 0)
+		})
 	if err != nil {
-		return nil, errPortalServingSelection
-	}
-	decl, err := decodePortalServingDeclaration(raw, options)
-	if err != nil || root == decl.RuntimeRoot {
-		return nil, errPortalServingSelection
+		return nil, err
 	}
 	writer, err := snajpagentReadNative(decl.RuntimeRoot)
 	if err != nil {
@@ -97,8 +96,40 @@ func readPortalServingPair(options serveOptions) (*portalServingSelection, error
 	if err := checkPortalServingReader(decl.Reader, writer); err != nil {
 		return nil, err
 	}
-	return &portalServingSelection{executable: executable, reader: decl.Reader, writer: writer,
+	return &portalServingSelection{executable: executable, packageRoot: root, reader: decl.Reader, writer: writer,
 		freshManagedNew: decl.FreshManagedNew}, nil
+}
+
+// The HTTP executable may pin an existing paired package without becoming
+// the selected package. The incumbent must independently describe the same
+// pair and cannot itself delegate to a different package.
+func readPortalServingPackage(options serveOptions, root string, allowServeOnly bool,
+	readDeclaration func(string) ([]byte, error)) (portalServingDeclaration, string, error) {
+	raw, err := readDeclaration(root)
+	if err != nil {
+		return portalServingDeclaration{}, "", errPortalServingSelection
+	}
+	decl, err := decodePortalServingDeclaration(raw, options, allowServeOnly)
+	if err != nil || root == decl.RuntimeRoot {
+		return portalServingDeclaration{}, "", errPortalServingSelection
+	}
+	paired := decl.PairedPackage
+	if paired == "" {
+		return decl, root, nil
+	}
+	if paired == root || options.devSession != filepath.Join(paired, "bin", "dev-session") {
+		return portalServingDeclaration{}, "", errPortalServingSelection
+	}
+	raw, err = readDeclaration(paired)
+	if err != nil {
+		return portalServingDeclaration{}, "", errPortalServingSelection
+	}
+	incumbent, err := decodePortalServingDeclaration(raw, options, false)
+	decl.PairedPackage = ""
+	if err != nil || incumbent != decl {
+		return portalServingDeclaration{}, "", errPortalServingSelection
+	}
+	return incumbent, paired, nil
 }
 
 func checkPortalServingReader(reader, writer string) error {
@@ -121,7 +152,7 @@ func checkPortalServingReader(reader, writer string) error {
 	return nil
 }
 
-func decodePortalServingDeclaration(raw []byte, options serveOptions) (portalServingDeclaration, error) {
+func decodePortalServingDeclaration(raw []byte, options serveOptions, allowServeOnly bool) (portalServingDeclaration, error) {
 	var decl portalServingDeclaration
 	if decodeSnajpagentInstalledValue(raw, &decl) != nil ||
 		decl.Schema != 1 || !workspaceNamePattern.MatchString(decl.WorkspaceName) ||
@@ -135,6 +166,10 @@ func decodePortalServingDeclaration(raw []byte, options serveOptions) (portalSer
 	if decl.FreshManagedNew {
 		fields = append(fields, "freshManagedNew")
 	}
+	if allowServeOnly && decl.PairedPackage != "" && decl.FreshManagedNew && decl.PairedPackage != decl.RuntimeRoot &&
+		snajpagentNewStorePath.MatchString(decl.PairedPackage) {
+		fields = append(fields, "pairedPackage")
+	}
 	if requireSnajpagentInstalledFields(raw, fields) != nil {
 		return portalServingDeclaration{}, errPortalServingSelection
 	}
@@ -143,7 +178,7 @@ func decodePortalServingDeclaration(raw []byte, options serveOptions) (portalSer
 
 func openFreshPortalServingSelection(options serveOptions) (*portalServingSelection, error) {
 	options.compatibleServing = true
-	selection, err := openPortalServingSelection(options)
+	selection, err := openPortalServingSelection(options, false)
 	if err != nil || !selection.freshManagedNew {
 		return nil, errPortalServingSelection
 	}
@@ -183,7 +218,7 @@ func checkInstalledSnajpagentWriter(ctx context.Context, options serveOptions, a
 
 func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, authority snajpagentNewAuthority,
 	selection *portalServingSelection) (*portalweb.SnajpagentPairedWriter, error) {
-	app := filepath.Dir(filepath.Dir(selection.executable))
+	app := selection.packageRoot
 	original := options.packageRoot
 	replacement := options
 	replacement.packageRoot = app

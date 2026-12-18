@@ -136,7 +136,7 @@ func readPairedWriterRelease(ctx context.Context, options retainedInventoryOptio
 	}
 	scope := options.scope
 	decl, err := decodePortalServingDeclaration(raw, serveOptions{packageRoot: runtime,
-		workspace: scope.Workspace, workspaceName: scope.WorkspaceName})
+		workspace: scope.Workspace, workspaceName: scope.WorkspaceName}, false)
 	if err != nil || !decl.FreshManagedNew {
 		return zero, errSnajpagentInventory
 	}
