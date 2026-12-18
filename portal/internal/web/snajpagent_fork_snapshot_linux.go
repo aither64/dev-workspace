@@ -134,7 +134,7 @@ func (s *Server) bindSnajpagentForkRetainedSource(ctx context.Context, grant *sn
 	}
 	pinned := snajpagentPinnedHistory{snapshot: snapshot, idlePin: seat.pin, state: seat.state,
 		authDirectory: seat.state.AuthDirectory, recheck: seat.pin.Recheck}
-	witness, err := s.readSnajpagentPublicHistoryWitness(ctx, lead, pinned, nil, false)
+	witness, err := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +160,7 @@ func (s *Server) bindSnajpagentForkRetainedSource(ctx context.Context, grant *sn
 	admission.AuthRevisionSHA256 = witness.AuthRevisionSHA256
 	admission.AuthDirectory = ownerlaunch.JournalFileID{Device: pinned.authDirectory.Device, Inode: pinned.authDirectory.Inode}
 	return func(ctx context.Context) error {
-		current, err := s.readSnajpagentPublicHistoryWitness(ctx, lead, pinned, nil, false)
+		current, err := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, nil)
 		if err != nil || current != witness || !files.unchanged() {
 			return sessionlaunch.ErrHeld
 		}
