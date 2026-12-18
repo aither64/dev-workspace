@@ -131,7 +131,7 @@ func testSnajpagentPublicMaskedInputsHTTP(t *testing.T, ref agentbackend.Convers
 			{ID: "event/126/input_received", Role: "user", Text: maskedDirect, Input: history.ProtectedTurnInput{Sequence: 126}},
 		}}, nil
 	}), store: store, inputs: map[uint64]snajpagentPublicInput{126: input}, initialSequence: 3}
-	for _, change := range []string{"unchanged", "config replacement", "login replacement", "preferred login appeared", "gateway replacement", "gateway target replacement"} {
+	for _, change := range []string{"unchanged", "config replacement", "login replacement", "preferred login appeared", "gateway replacement", "gateway target replacement", "witness replacement"} {
 		t.Run(change, func(t *testing.T) {
 			root := t.TempDir()
 			server := &Server{config: Config{AuthorityDir: root}}
@@ -188,7 +188,8 @@ func testSnajpagentPublicMaskedInputsHTTP(t *testing.T, ref agentbackend.Convers
 				}, publish: func(_ bool, _ *backend.TranscriptPage) error {
 					path := map[string]string{"config replacement": config, "login replacement": login,
 						"preferred login appeared": filepath.Join(auth, "codex.chatgpt.json"),
-						"gateway replacement":      gatewayFile, "gateway target replacement": gatewayFile}[change]
+						"gateway replacement":      gatewayFile, "gateway target replacement": gatewayFile,
+						"witness replacement": filepath.Join(root, snajpagentPublicHistoryWitnessName)}[change]
 					if path != "" {
 						data := "synthetic replacement"
 						if path == gatewayFile {
@@ -205,7 +206,10 @@ func testSnajpagentPublicMaskedInputsHTTP(t *testing.T, ref agentbackend.Convers
 					if err := transport.boundJSON(ctx); err != nil {
 						return err
 					}
-					server.bindSnajpagentPublicHistoryPublication(transport, grant, reader, files)
+					server.bindSnajpagentPublicHistoryPublication(transport, grant, reader, files,
+						func(context.Context) (snajpagentPublicHistoryWitness, error) {
+							return readSnajpagentPublicHistoryWitness(server.config.AuthorityDir, reader.witness.OwnerSHA256)
+						})
 					transport.Header().Set(snajpagentSendFrontierHeader, "synthetic idle offer")
 					return nil
 				}}

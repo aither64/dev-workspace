@@ -647,6 +647,7 @@ type snajpagentPinnedHistory struct {
 	source        history.Source
 	bound         history.Watermark
 	snapshot      ownerlaunch.JournalSnapshot
+	state         sessionview.State
 	recheck       func(context.Context) error
 	observe       func(context.Context) (sessionview.State, error)
 	close         func()
@@ -685,7 +686,7 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 	}
 	pinned := snajpagentPinnedHistory{
 		bound:    history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256},
-		snapshot: snapshot, recheck: selected.Recheck, close: selected.Close, active: active != nil,
+		snapshot: snapshot, state: state, recheck: selected.Recheck, close: selected.Close, active: active != nil,
 		idlePin: pin, activePin: active, authDirectory: state.AuthDirectory,
 	}
 	if active == nil {
@@ -2327,7 +2328,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		page.preferPublic = selectedReader != nil
 		page.tryWorkingPublic = pinned.active
 		page.readPublic = func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
-			witness, err := s.snajpagentPublicHistoryWitness(lead, pinned)
+			witness, err := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, selectedReader)
 			candidate := snajpagentPublicHistoryReader{executable: readerExecutable, witness: witness}
 			if selectedReader != nil && (err != nil || candidate != *selectedReader) {
 				return backend.TranscriptPage{}, sessionlaunch.ErrHeld
@@ -2517,7 +2518,10 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			return sessionlaunch.ErrHeld
 		}
 		if publicProjection {
-			s.bindSnajpagentPublicHistoryPublication(transport, grant, publicReader, publicFiles)
+			s.bindSnajpagentPublicHistoryPublication(transport, grant, publicReader, publicFiles,
+				func(ctx context.Context) (snajpagentPublicHistoryWitness, error) {
+					return s.snajpagentPublicHistoryWitness(ctx, lead, pinned, &publicReader)
+				})
 		}
 		if frontier != "" {
 			transport.Header().Set(snajpagentSendFrontierHeader, frontier)

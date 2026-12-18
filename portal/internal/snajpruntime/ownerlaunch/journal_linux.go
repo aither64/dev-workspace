@@ -240,6 +240,10 @@ func (pin *StoppedJournalPin) EvidenceFiles() (*os.File, *os.File, error) {
 	if pin.dir == nil || pin.journal == nil || pin.lock == nil {
 		return nil, nil, errJournalCustody
 	}
+	return duplicateJournalEvidence(pin.dir, pin.journal)
+}
+
+func duplicateJournalEvidence(dir, source *os.File) (*os.File, *os.File, error) {
 	duplicate := func(file *os.File) (*os.File, error) {
 		fd, err := unix.FcntlInt(file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 		if err != nil {
@@ -247,11 +251,11 @@ func (pin *StoppedJournalPin) EvidenceFiles() (*os.File, *os.File, error) {
 		}
 		return os.NewFile(uintptr(fd), file.Name()), nil
 	}
-	directory, err := duplicate(pin.dir)
+	directory, err := duplicate(dir)
 	if err != nil {
 		return nil, nil, err
 	}
-	journal, err := duplicate(pin.journal)
+	journal, err := duplicate(source)
 	if err != nil {
 		directory.Close()
 		return nil, nil, err
@@ -516,6 +520,20 @@ func (pin *JournalPin) Snapshot() (JournalSnapshot, error) {
 	return pin.snapshot, nil
 }
 
+// EvidenceFiles duplicates the files of the still-admitted live pin. The
+// caller retains this pin and its authority through the native chain proof.
+func (pin *JournalPin) EvidenceFiles() (*os.File, *os.File, error) {
+	if pin == nil {
+		return nil, nil, errJournalCustody
+	}
+	pin.mu.Lock()
+	defer pin.mu.Unlock()
+	if pin.journalSource == nil || !pin.currentNames() {
+		return nil, nil, errJournalCustody
+	}
+	return duplicateJournalEvidence(pin.directory, pin.journal)
+}
+
 // Recheck repeats the passive writer and name join at the exact same idle bound.
 // Keep the pin and the caller's authority through publication.
 func (pin *JournalPin) Recheck(ctx context.Context) error {
@@ -560,6 +578,14 @@ func (pin *ActiveJournalPin) Snapshot() (JournalSnapshot, error) {
 		return JournalSnapshot{}, errJournalCustody
 	}
 	return pin.pin.Snapshot()
+}
+
+// EvidenceFiles duplicates the same frozen files as the active snapshot.
+func (pin *ActiveJournalPin) EvidenceFiles() (*os.File, *os.File, error) {
+	if pin == nil {
+		return nil, nil, errJournalCustody
+	}
+	return pin.pin.EvidenceFiles()
 }
 
 // Recheck repeats the original writer, named file and SV/1 custody checks.

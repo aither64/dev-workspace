@@ -73,6 +73,16 @@ readers and rows without a verified time omit the field. Reader executable
 identity remains part of the cursor key. Reopen History after changing the
 selected reader.
 
+For a fixed gateway Full New lead, the portal can bind the display reader to
+the original managed startup record. The original owner must still hold the
+named journal and writer lock. Before selecting the display reader, the
+portal verifies the startup cut using the original writer's passive chain
+helper. The selected display reader receives the saved revision digest in
+its existing setup. Each page rechecks the startup witness and current named
+sources on the same operator grant through publication. The older explicit
+owner-specific display witness remains a separate source. Display rows carry
+no lifecycle, delivery, or protected close evidence.
+
 ## Private live preview fixture
 
 `ForwardFixture` opens a separate forward lane for an authorized live fixture.
