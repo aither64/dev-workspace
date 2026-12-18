@@ -89,6 +89,7 @@ let
     "013582ae032b62ecdecdeb9f47a594e400010930" = "206153dfdad41c803852b7dcf0fe5461da56433d971ee32c308a40ac49a3c1da";
     "818e80c62557afc49fe7a10dd914990f54c2e908" = "40f4f8207e5384ea2327300bc33e623002e89494d3b0f430f4c2d83c43229ef7";
     "f8710c27fc7670f363ef8105ebdccbb4d3d69639" = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562";
+    "46b7c8b5d6d39e5191d648dd3e0067c010bfdfef" = "06c58e26a80d2067527d1ceda54b95c8a7482a256ca9efee22bc587dff16f629";
   };
   fileContinuitySHA256 = fileContinuityProofs.${native.sourceRevision} or null;
   nativeDirectProofs = fileContinuityProofs // {
