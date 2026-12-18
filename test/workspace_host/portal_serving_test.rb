@@ -122,11 +122,55 @@ class WorkspaceHostTest < Minitest::Test
       end
       assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, {'name' => 'fixture'}, 'team') }
 
+      own_cli = File.join(web, 'bin/dev-session')
+      own_reader = File.join(runtime, 'bin/snajpagent')
+      own_writer = web_declaration.merge('reader' => own_reader, 'useOwnWriter' => true)
+      entry = {'name' => 'fixture', 'root' => paths.fetch(:workspace), 'hostname' => 'fixture.workspace.example.test'}
+      File.write(web_marker, JSON.generate(own_writer))
+      host.send(:run_selected_portal, ['fixture'])
+      assert_equal(File.join(web, 'bin/workspace-portal'), execution.first)
+      assert_equal(runtime, execution.fetch(execution.index('--package-root') + 1))
+      assert_equal(own_cli, execution.fetch(execution.index('--dev-session') + 1))
+      assert_equal(cli, File.readlink(paths.fetch(:cli)))
+      assert_equal(paths.fetch(:candidate), File.readlink(paths.fetch(:link)))
+      execution.clear
+
+      %w[attach worktree team archive delete revive list].each do |command|
+        assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, command))
+      end
+      assert_equal([runtime, runtime], host.send(:dispatch_serving_packages, entry, 'current'))
+      assert_equal([runtime, runtime], host.send(:dispatch_serving_packages, {'name' => 'other'}, 'team'))
+      _, private_command, arguments = host.send(:dev_session_invocation, entry, ['revive', 'example'],
+                                                transition_lock: true, package: runtime, command_package: web)
+      assert_equal(File.join(web, 'libexec/workspace-portal/dev-session'), private_command)
+      assert_equal(runtime, arguments.fetch(arguments.index('--expected-host-generation') + 1))
+      assert_equal(File.join(runtime, 'bin/workspace-portal'), arguments.fetch(arguments.index('--portal-command') + 1))
+
+      %w[install restore close-new].each do |command|
+        assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, [command]) }
+      end
+      [
+        own_writer.merge('useOwnWriter' => false), own_writer.merge('reader' => ''),
+        own_writer.merge('reader' => '/fixture/bin/snajpagent'),
+        own_writer.reject { |key, _| key == 'pairedPackage' },
+        own_writer.reject { |key, _| key == 'freshManagedNew' }
+      ].each do |invalid|
+        File.write(web_marker, JSON.generate(invalid))
+        assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+        assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'team') }
+      end
+      File.write(web_marker, JSON.generate(own_writer))
+      File.write(paired_marker, JSON.generate(declaration.merge('pairedPackage' => web)))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'team') }
+      File.write(paired_marker, JSON.generate(declaration))
+
       {paths.fetch(:cli) => File.join(web, 'bin/dev-session'), paths.fetch(:link) => unit, paths.fetch(:profile) => web}.each do |link, target|
         original = File.readlink(link)
         File.unlink(link)
         File.symlink(target, link)
         assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+        assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'team') }
         File.unlink(link)
         File.symlink(original, link)
       end

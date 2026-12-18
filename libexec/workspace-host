@@ -2115,16 +2115,18 @@ module DevWorkspaceHost
       exec(environment, File.join(package_root, 'bin/workspace-portal'), *arguments)
     end
 
-    def portal_serving_declaration(root = File.realpath(package_root), allow_paired_package: false)
+    def portal_serving_declaration(root = File.realpath(package_root), allow_paired_package: false, allow_own_writer: false)
       path = File.join(root, 'share/dev-workspace/portal-serving.json')
       data = parse_strict_json_object(File.binread(path, 16 * 1024 + 1), 'portal serving declaration', 16 * 1024)
       fields = %w[reader runtimeRoot schema workspaceName workspaceRoot]
       fields << 'freshManagedNew' if data['freshManagedNew'] == true
       paired = data['pairedPackage']
-      if allow_paired_package && data['freshManagedNew'] == true &&
+      own_writer = data['useOwnWriter'] == true
+      if (allow_paired_package || (allow_own_writer && own_writer)) && data['freshManagedNew'] == true &&
          portal_serving_store_path?(paired) &&
          paired != root && paired != data['runtimeRoot']
         fields << 'pairedPackage'
+        fields << 'useOwnWriter' if own_writer && portal_serving_reader_path?(data['reader'])
       end
       valid = data.keys.sort == fields.sort &&
               data['schema'] == 1 && data['workspaceName'].is_a?(String) && NAME.match?(data['workspaceName']) &&
@@ -2149,6 +2151,25 @@ module DevWorkspaceHost
       path.is_a?(String) && path.match?(%r{\A/nix/store/[a-z0-9]{32}-[^/]+\z})
     end
 
+    def portal_serving_reader_path?(reader)
+      reader.is_a?(String) && reader.end_with?('/bin/snajpagent') &&
+        portal_serving_store_path?(reader.delete_suffix('/bin/snajpagent'))
+    end
+
+    def selected_portal_serving_pair(declaration, unit_file, unit_link)
+      selected = declaration.fetch('pairedPackage', package_root)
+      if declaration.key?('pairedPackage')
+        incumbent, _, unit_file, unit_link = portal_serving_declaration(selected)
+        expected = declaration.reject { |key, _| %w[pairedPackage useOwnWriter].include?(key) }
+        expected['reader'] = incumbent.fetch('reader')
+        readers = [declaration.fetch('reader'), incumbent.fetch('reader')]
+        unless incumbent == expected && (readers.first == readers.last || readers.none?(&:empty?))
+          raise Error, 'portal serving declaration does not match the selected pair'
+        end
+      end
+      [selected, unit_file, unit_link]
+    end
+
     def serving_declaration_present?
       File.file?(File.join(package_root, 'share/dev-workspace/portal-serving.json'))
     end
@@ -2156,15 +2177,16 @@ module DevWorkspaceHost
     def dispatch_serving_packages(entry, command)
       return [package_root, package_root] unless serving_declaration_present?
 
-      declaration, _, unit_file, unit_link = portal_serving_declaration
+      declaration, _, unit_file, unit_link = portal_serving_declaration(allow_own_writer: true)
       original = File.realpath(@profile)
       unless declaration['freshManagedNew'] && entry.fetch('name') == declaration.fetch('workspaceName') &&
              %w[attach worktree team archive delete revive list].include?(command)
         return [original, original]
       end
       require_portal_serving_runtime!(declaration)
+      selected, unit_file, unit_link = selected_portal_serving_pair(declaration, unit_file, unit_link)
       unless File.symlink?(unit_link) && File.readlink(unit_link) == unit_file &&
-             File.symlink?(serving_cli_link) && File.readlink(serving_cli_link) == serving_cli_target
+             File.symlink?(serving_cli_link) && File.readlink(serving_cli_link) == serving_cli_target(selected)
         raise Error, 'paired managed session commands are not selected'
       end
       [original, package_root]
@@ -2174,8 +2196,8 @@ module DevWorkspaceHost
       File.join(@home, 'bin/dev-session')
     end
 
-    def serving_cli_target
-      File.join(package_root, 'bin/dev-session')
+    def serving_cli_target(root = package_root)
+      File.join(root, 'bin/dev-session')
     end
 
     def require_portal_serving_runtime!(declaration)
@@ -2191,25 +2213,18 @@ module DevWorkspaceHost
 
     def run_selected_portal(argv)
       declaration, _, unit_file, unit_link = portal_serving_declaration(allow_paired_package: true)
-      selected = declaration.fetch('pairedPackage', package_root)
-      if declaration.key?('pairedPackage')
-        incumbent, _, unit_file, unit_link = portal_serving_declaration(selected)
-        expected = declaration.reject { |key, _| key == 'pairedPackage' }.merge('reader' => incumbent.fetch('reader'))
-        readers = [declaration.fetch('reader'), incumbent.fetch('reader')]
-        unless incumbent == expected && (readers.first == readers.last || readers.none?(&:empty?))
-          raise Error, 'portal serving declaration does not match the selected pair'
-        end
-      end
+      selected, unit_file, unit_link = selected_portal_serving_pair(declaration, unit_file, unit_link)
       unless argv == [declaration.fetch('workspaceName')] && File.symlink?(unit_link) &&
              File.readlink(unit_link) == unit_file
         raise Error, 'portal serving selection is not installed for this workspace'
       end
       runtime = require_portal_serving_runtime!(declaration)
       if declaration['freshManagedNew']
-        unless File.symlink?(serving_cli_link) && File.readlink(serving_cli_link) == File.join(selected, 'bin/dev-session')
+        unless File.symlink?(serving_cli_link) && File.readlink(serving_cli_link) == serving_cli_target(selected)
           raise Error, 'paired managed session commands are not selected'
         end
-        run_portal(argv, runtime_package: runtime, compatible_serving: true, cli_package: selected)
+        cli_package = declaration['useOwnWriter'] ? package_root : selected
+        run_portal(argv, runtime_package: runtime, compatible_serving: true, cli_package:)
       else
         run_portal(argv, runtime_package: runtime, compatible_serving: true)
       end
