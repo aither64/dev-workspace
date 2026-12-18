@@ -62,26 +62,22 @@ func (s *Server) captureSnajpagentForkSnapshots(ctx context.Context, grant *snaj
 			}
 			admission.MemberDirect = &memberInputs
 		}
-		retainedLead := i == 0 && retained != nil && retained.PackageRoot == app && lead.custody.Spec.Worker.NativeTeamFallback
-		if retainedLead {
-			admission.InputSHA256 = snajpagentPublicInputDigest(proof.initialSequence, proof.initialSHA256, proof.inputs)
-			recheck, err := s.bindSnajpagentForkRetainedSource(ctx, grant, lead, seat, &admission)
-			if err != nil {
-				return zero, nil, err
+		var bindRetained func(context.Context, *history.ForkTransferAdmission) (func(context.Context) error, error)
+		if i == 0 && retained != nil && retained.PackageRoot == app && lead.custody.Spec.Worker.NativeTeamFallback {
+			bindRetained = func(ctx context.Context, admission *history.ForkTransferAdmission) (func(context.Context) error, error) {
+				if check(ctx) != nil || op.Check(ctx) != nil {
+					return nil, sessionlaunch.ErrHeld
+				}
+				return s.bindSnajpagentForkRetainedSource(ctx, grant, lead, seat, admission)
 			}
-			checks = append(checks, recheck)
-		}
-		snapshot, err := grant.helpers.ReadForkTransferSnapshot(ctx, admission)
-		if err != nil {
-			return zero, nil, err
 		}
 		bound := history.Watermark{Sequence: seat.state.Sequence, End: seat.state.End, SHA256: seat.state.SHA256}
-		if snapshot.Conversation != seat.ref || snapshot.Watermark != bound || snapshot.Rows == nil {
-			return zero, nil, sessionlaunch.ErrHeld
-		}
-		rows, err := joinSnajpagentForkSourceRows(snapshot.Rows, proof, retainedLead)
+		rows, recheck, err := readSnajpagentForkSourceRows(ctx, admission, bound, proof, grant.helpers.ReadForkTransferSnapshot, bindRetained)
 		if err != nil {
 			return zero, nil, err
+		}
+		if recheck != nil {
+			checks = append(checks, recheck)
 		}
 		capture.rows[seat.ref.Member] = rows
 	}
@@ -105,6 +101,36 @@ func (s *Server) captureSnajpagentForkSnapshots(ctx context.Context, grant *snaj
 	}
 	capture.check = current
 	return capture, cohort.close, nil
+}
+
+func readSnajpagentForkSourceRows(ctx context.Context, admission history.ForkTransferAdmission, bound history.Watermark,
+	proof snajpagentForkInputs, read func(context.Context, history.ForkTransferAdmission) (history.ForkTransferSnapshot, error),
+	bindRetained func(context.Context, *history.ForkTransferAdmission) (func(context.Context) error, error),
+) ([]ownerlaunch.ForkRoleRow, func(context.Context) error, error) {
+	ref := admission.Conversation
+	snapshot, err := read(ctx, admission)
+	var recheck func(context.Context) error
+	// An independently qualified compacted source can supply a private transfer
+	// after a typed strict coverage refusal at the same pin.
+	if bindRetained != nil && errors.Is(err, history.ErrProtectedUnsupported) {
+		admission.InputSHA256 = snajpagentPublicInputDigest(proof.initialSequence, proof.initialSHA256, proof.inputs)
+		recheck, err = bindRetained(ctx, &admission)
+		if err != nil {
+			return nil, nil, err
+		}
+		snapshot, err = read(ctx, admission)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if snapshot.Conversation != ref || snapshot.Watermark != bound || snapshot.Rows == nil {
+		return nil, nil, sessionlaunch.ErrHeld
+	}
+	rows, err := joinSnajpagentForkSourceRows(snapshot.Rows, proof, admission.InputSHA256 != "")
+	if err != nil {
+		return nil, nil, err
+	}
+	return rows, recheck, nil
 }
 
 func joinSnajpagentForkSourceRows(rows []history.ForkTransferRow, proof snajpagentForkInputs, retainedB bool) ([]ownerlaunch.ForkRoleRow, error) {
