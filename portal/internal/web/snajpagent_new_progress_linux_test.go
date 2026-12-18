@@ -203,6 +203,143 @@ func TestManagedNewProgressUsesRetainedSelectionMode(t *testing.T) {
 	}
 }
 
+func TestManagedCreationDocumentDuringContention(t *testing.T) {
+	s, input, runtime := managedNewFixture(t)
+	preset := managedFullTeamFixture(2)
+	team, err := freezeSnajpagentNewTeam(preset, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Team, input.Catalog = preparationValue{true, preset.ID}, preparationValue{true, preset.CatalogDigest}
+	input.Model, input.Effort = preparationValue{true, preset.LeadModel}, preparationValue{true, preset.LeadEffort}
+	services, provider, _ := installedWorkerFixture(t, s, snajpagentNewRequest{
+		HostProvider: input.Provider, Profile: providerconfig.Gateway, Model: input.Model.Value, Effort: input.Effort.Value,
+	})
+	services.GatewayTurns, services.ManagedSessionV1 = GatewayTurnsRead, true
+	services.CheckTeam = func(ctx context.Context) error { return ctx.Err() }
+	s.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
+	s.config.SnajpagentNew = services
+	runtime.HostStateRoot = services.HostStateRoot
+	s.config.snajpagentWebNew = &snajpagentWebNew{runtime: runtime, gateway: input.Provider}
+	s.snajpagentHistory = &snajpagentHistoryRuntime{services: SnajpagentHistoryServices{protected: &snajpagentProtectedHistoryServices{
+		checkPair: func(ctx context.Context) error { return ctx.Err() },
+	}}}
+	record := seedManagedNewProgressReceipt(t, s, input, runtime, provider, team)
+
+	page := "/creations/" + record.RequestID + "/"
+	api := "/api/session-creations/" + record.RequestID
+	handler := s.Handler()
+	get := func(ctx context.Context, path, receipt string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, s.config.BaseURL+path, nil).WithContext(ctx)
+		if receipt != "" {
+			req.Header.Set("X-Workspace-Preparation-Receipt", receipt)
+		}
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		return res
+	}
+	checkBusy := func(t *testing.T) {
+		t.Helper()
+		res := get(t.Context(), page, "")
+		if res.Code != http.StatusOK || res.Header().Get("Content-Type") != "text/html; charset=utf-8" ||
+			res.Header().Get("Location") != "" ||
+			!bytes.Contains(res.Body.Bytes(), []byte(`data-receipt-id="`+record.ReceiptID+`"`)) ||
+			!bytes.Contains(res.Body.Bytes(), []byte(`id="creation-retry" type="button" hidden`)) ||
+			bytes.Contains(res.Body.Bytes(), []byte(record.Slug)) ||
+			bytes.Contains(res.Body.Bytes(), []byte("testing a private initial request")) {
+			t.Fatalf("creation document = %d %q: %s", res.Code, res.Header().Get("Content-Type"), res.Body)
+		}
+
+		res = get(t.Context(), api, record.ReceiptID)
+		var failure map[string]string
+		if err := json.Unmarshal(res.Body.Bytes(), &failure); err != nil ||
+			res.Code != http.StatusServiceUnavailable || failure["requestId"] != record.RequestID ||
+			failure["code"] != "preparation_persistence_unconfirmed" {
+			t.Fatalf("bound API = %d %s, %v", res.Code, res.Body, err)
+		}
+		res = get(t.Context(), api, planDigest("wrong receipt"))
+		if res.Code != http.StatusNotFound || bytes.Contains(res.Body.Bytes(), []byte(record.ReceiptID)) {
+			t.Fatalf("wrong receipt = %d %s", res.Code, res.Body)
+		}
+	}
+
+	checkRefusal := func(t *testing.T) {
+		t.Helper()
+		res := get(t.Context(), page, "")
+		if res.Code != http.StatusServiceUnavailable ||
+			res.Header().Get("Content-Type") != "text/plain; charset=utf-8" ||
+			res.Body.String() != "The portal couldn’t load the session status. Reload this page to check again.\n" {
+			t.Fatalf("creation refusal = %d %q: %s", res.Code, res.Header().Get("Content-Type"), res.Body)
+		}
+	}
+	t.Run("missing runtime lock", checkRefusal)
+	t.Run("destination busy", func(t *testing.T) {
+		lock, err := session.LockRuntimeExclusive(s.config.AuthorityDir, record.Slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		checkBusy(t)
+	})
+	t.Run("local worker with operation mutex busy", func(t *testing.T) {
+		s.operationMu.Lock()
+		defer s.operationMu.Unlock()
+		s.preparationWork[record.RequestID] = preparationWork{attempt: record.Attempt, dispatched: true}
+		defer delete(s.preparationWork, record.RequestID)
+		checkBusy(t)
+
+		t.Run("missing saved receipt", func(t *testing.T) {
+			path := s.creationPath(record.Slug)
+			if err := os.Rename(path, path+".held"); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := os.Rename(path+".held", path); err != nil {
+					t.Error(err)
+				}
+			}()
+			checkRefusal(t)
+		})
+		for _, test := range []struct {
+			name   string
+			cancel bool
+		}{
+			{name: "late authority loss"},
+			{name: "caller canceled before final proof", cancel: true},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				check := s.config.CheckWorkspaceRegistration
+				defer func() { s.config.CheckWorkspaceRegistration = check }()
+				calls := 0
+				s.config.CheckWorkspaceRegistration = func(ctx context.Context, name, workspace string) error {
+					calls++
+					if calls == 1 {
+						return check(ctx, name, workspace)
+					}
+					if test.cancel {
+						cancel()
+						return ctx.Err()
+					}
+					return sessionlaunch.ErrHeld
+				}
+				res := get(ctx, page, "")
+				if calls != 2 || res.Code != http.StatusNotFound ||
+					bytes.Contains(res.Body.Bytes(), []byte(record.ReceiptID)) {
+					t.Fatalf("final proof = %d checks, %d %s", calls, res.Code, res.Body)
+				}
+			})
+		}
+	})
+	res := get(t.Context(), api, record.ReceiptID)
+	var status preparationStatus
+	if err := json.Unmarshal(res.Body.Bytes(), &status); err != nil || res.Code != http.StatusOK ||
+		status.ReceiptID != record.ReceiptID || status.State != "paused" {
+		t.Fatalf("status after release = %d %s, %v", res.Code, res.Body, err)
+	}
+}
+
 func TestManagedNewStatusUsesTeamBudgetOnlyAfterTrackedFullHandoff(t *testing.T) {
 	for _, test := range []struct {
 		name, state                             string

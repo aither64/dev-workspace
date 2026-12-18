@@ -82,6 +82,9 @@ func (s *Server) writePreparationError(w http.ResponseWriter, r *http.Request, i
 func (s *Server) confirmPreparationStatus(ctx context.Context, id, progressReceipt string, progressPage bool, request ...*http.Request) (preparationStatusSnapshot, error) {
 	if len(request) == 1 {
 		if snapshot, handled, err := s.confirmManagedPreparationStatus(request[0], id, progressPage); handled {
+			if progressPage && errors.Is(err, errPreparationPersistenceUnconfirmed) {
+				err = errors.New("The portal couldn’t load the session status. Reload this page to check again.")
+			}
 			return snapshot, err
 		}
 	}
