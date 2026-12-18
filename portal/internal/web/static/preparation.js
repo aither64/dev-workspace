@@ -189,7 +189,7 @@
         const stalePiSettings = piDraft(draft) && status.code === "preparation_pi_settings_stale" &&
           status.piProviderDigest === draft.piProviderDigest;
         const daybreakRejected = status.code === "preparation_daybreak_rejected" && draft.daybreak === "true";
-        const providerRejected = status.code === "preparation_provider_rejected" && draft.provider === "openai";
+        const providerRejected = status.code === "preparation_provider_rejected" && (draft.provider === "openai" || snajpagentDraft(draft));
         if (staleCatalog || stalePiSettings || daybreakRejected || providerRejected) {
           const message = staleCatalog ? "The starting team catalog changed. Reload the form to review your selection." :
             stalePiSettings ? "Pi provider settings have changed. Review your selection." :

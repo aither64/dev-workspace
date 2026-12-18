@@ -653,7 +653,7 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	if pin != nil {
 		defer pin.Close()
 		var err error
-		if receipt.Snajpagent.NativeDirect && runtime.installedWeb {
+		if runtime.installedWeb && (receipt.Snajpagent.NativeDirect || receipt.Request.Kind == "new") {
 			err = s.sampleFreshManagedNewEnrollment(ctx, receipt, runtime.managedPolicy, admit, pin)
 		} else {
 			err = pin.sampleValid(ctx)

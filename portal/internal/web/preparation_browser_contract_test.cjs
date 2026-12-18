@@ -150,20 +150,27 @@ module.exports = async () => {
       }
     }
   });
-  await test("Snajpagent direct enrollment refusal is editable only on a matching 409", async () => {
-    for (const [requestId, code] of [[id, 409], [otherID, 409], [id, 503]]) {
-      const draft = helpers.createRequestDraft({storage: storage(), fields: {...fields, name: "fixture"},
-        randomUUID: () => id, fetch: async () => response({requestId, code: "preparation_provider_rejected",
-          error: "Sign in to Codex for Snajpagent, or choose the gateway."}, code)});
-      draft.selectBackend("snajpagent", {provider: "openai", model: "fixture", effort: "high"});
-      draft.bindScope(scope);
-      const exact = requestId === id && code === 409;
-      await assert.rejects(draft.submit([attachment], false, true), error => Boolean(error.providerRejected) === exact);
-      assert.equal(draft.draft.body === null, exact);
-      assert.equal(draft.draft.requestId, id);
-      assert.deepEqual(draft.draft.scope, scope);
-    }
-  });
+  for (const provider of ["openai", "fixture-gateway"]) {
+    await test(`Snajpagent enrollment refusal for ${provider} is editable only on a matching 409`, async () => {
+      const message = provider === "openai" ? "Sign in to Codex for Snajpagent, or choose the gateway." :
+        "Sign in to Codex for Snajpagent to start this session.";
+      for (const [requestId, code] of [[id, 409], [otherID, 409], [id, 503]]) {
+        const draft = helpers.createRequestDraft({storage: storage(), fields: {...fields, name: "fixture"},
+          randomUUID: () => id, fetch: async () => response({requestId, code: "preparation_provider_rejected",
+            error: message}, code)});
+        draft.selectBackend("snajpagent", {provider, model: "fixture", effort: "high"});
+        draft.bindScope(scope);
+        const exact = requestId === id && code === 409;
+        await assert.rejects(draft.submit([attachment], false, true), error =>
+          error.message === message && Boolean(error.providerRejected) === exact);
+        assert.equal(draft.draft.body === null, exact);
+        assert.equal(draft.draft.requestId, id);
+        assert.equal(draft.draft.provider, provider);
+        assert.equal(draft.draft.goal, fields.goal);
+        assert.deepEqual(draft.draft.scope, scope);
+      }
+    });
+  }
   await test("blank and custom names freeze before nonblocking POST", async () => {
     for (const name of ["", "Custom_name"]) {
       const saved = storage(); let posted;

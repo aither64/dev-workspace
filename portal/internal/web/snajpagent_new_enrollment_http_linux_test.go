@@ -21,7 +21,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
 )
 
-func newDirectEnrollmentHTTPFixture(t *testing.T) (*pairedNewSplitFixture, *atomic.Int32) {
+func newEnrollmentHTTPFixture(t *testing.T, gateway bool) (*pairedNewSplitFixture, *atomic.Int32) {
 	t.Helper()
 	f := newPairedNewSplitFixture(t, GatewayTurnsWrite, 2)
 	s := f.server
@@ -37,9 +37,20 @@ func newDirectEnrollmentHTTPFixture(t *testing.T) (*pairedNewSplitFixture, *atom
 		t.Fatal(err)
 	}
 	menu := fullFallbackTestMenu(config, installed.GatewayProvider)
-	menu.Initial = providerconfig.Selection{Profile: providerconfig.Subscription, Model: menu.Fallback.Model}
-	menu.Fallback = nil
-	installed.DirectSelectionMenu = &menu
+	if gateway {
+		menu.FallbackOriginalEffort = true
+		menu.Fallback.Model.Effort = ""
+		menu.Profiles[0].Models[0].Efforts = []string{config.Primary.Model.Effort}
+		installed.OriginalEffortFallbackMenu = &menu
+		installed.CheckOriginalEffortFallbackMenu = allow
+	} else {
+		menu.Initial = providerconfig.Selection{Profile: providerconfig.Subscription, Model: menu.Fallback.Model}
+		menu.Fallback = nil
+		installed.DirectSelectionMenu = &menu
+		f.form.Set("provider", "openai")
+		f.form.Set("model", menu.Initial.Model.ID)
+		f.form.Set("effort", menu.Initial.Model.Effort)
+	}
 
 	var attempts atomic.Int32
 	runtime := &s.config.snajpagentWebNew.runtime
@@ -50,19 +61,17 @@ func newDirectEnrollmentHTTPFixture(t *testing.T) (*pairedNewSplitFixture, *atom
 		attempts.Add(1)
 		return sessionlaunch.ErrHeld
 	}
-	f.form.Set("provider", "openai")
-	f.form.Set("model", menu.Initial.Model.ID)
-	f.form.Set("effort", menu.Initial.Model.Effort)
 	return f, &attempts
 }
 
-func TestManagedNewDirectEnrollmentRefusalHTTP(t *testing.T) {
+func TestManagedNewEnrollmentRefusalHTTP(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		state     EnrollmentState
 		fail      string
 		unlock    bool
 		discovery bool
+		gateway   bool
 	}{
 		{name: "absent", state: EnrollmentAbsent, unlock: true},
 		{name: "expired", state: EnrollmentExpired, unlock: true},
@@ -74,9 +83,14 @@ func TestManagedNewDirectEnrollmentRefusalHTTP(t *testing.T) {
 		{name: "directory replaced", state: EnrollmentAbsent, fail: "pin"},
 		{name: "authority withdrawn", state: EnrollmentExpired, fail: "authority"},
 		{name: "write uncertain", state: EnrollmentExpired, fail: "metadata"},
+		{name: "gateway absent", state: EnrollmentAbsent, unlock: true, gateway: true},
+		{name: "gateway expired", state: EnrollmentExpired, unlock: true, gateway: true},
+		{name: "gateway refresh due", state: EnrollmentRefreshDue, unlock: true, gateway: true},
+		{name: "gateway sample error", state: EnrollmentExpired, fail: "sample", gateway: true},
+		{name: "gateway write uncertain", state: EnrollmentExpired, fail: "metadata", gateway: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, attempts := newDirectEnrollmentHTTPFixture(t)
+			f, attempts := newEnrollmentHTTPFixture(t, tc.gateway)
 			s, ctx := f.server, t.Context()
 			installed := s.config.SnajpagentNew
 			var catalog []byte
@@ -108,12 +122,14 @@ func TestManagedNewDirectEnrollmentRefusalHTTP(t *testing.T) {
 				}
 			}
 			samples, current := 0, true
-			installed.CheckDirectProviderMenu = func(ctx context.Context) error {
+			checkMenu := func(ctx context.Context) error {
 				if !current {
 					return sessionlaunch.ErrHeld
 				}
 				return ctx.Err()
 			}
+			installed.CheckDirectProviderMenu = checkMenu
+			installed.CheckOriginalEffortFallbackMenu = checkMenu
 			installed.OpenSubscriptionEnrollment = func(context.Context) (*SnajpagentEnrollmentPin, error) {
 				if tc.fail == "open" {
 					return nil, errors.New("private observation failure")
@@ -162,6 +178,12 @@ func TestManagedNewDirectEnrollmentRefusalHTTP(t *testing.T) {
 				if tc.state == EnrollmentAbsent {
 					advice = "Sign in to Codex for Snajpagent, or choose the gateway."
 				}
+				if tc.gateway {
+					advice = "Sign in to Codex again for Snajpagent to start this session."
+					if tc.state == EnrollmentAbsent {
+						advice = "Sign in to Codex for Snajpagent to start this session."
+					}
+				}
 				if body["error"] != advice {
 					t.Errorf("enrollment advice = %q", body["error"])
 				}
@@ -206,8 +228,14 @@ func TestManagedNewDirectEnrollmentRefusalHTTP(t *testing.T) {
 	}
 }
 
-func TestManagedNewDirectEnrollmentRefusalKeepsAcceptedReceipt(t *testing.T) {
-	f, _ := newDirectEnrollmentHTTPFixture(t)
+func TestManagedNewEnrollmentRefusalKeepsAcceptedReceipt(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { testManagedNewEnrollmentReplay(t, false) })
+	t.Run("gateway", func(t *testing.T) { testManagedNewEnrollmentReplay(t, true) })
+}
+
+func testManagedNewEnrollmentReplay(t *testing.T, gateway bool) {
+	t.Helper()
+	f, _ := newEnrollmentHTTPFixture(t, gateway)
 	s, ctx := f.server, t.Context()
 	samples := 0
 	state := EnrollmentValid
@@ -232,7 +260,7 @@ func TestManagedNewDirectEnrollmentRefusalKeepsAcceptedReceipt(t *testing.T) {
 	if response := f.request(ctx); response.Code != http.StatusAccepted {
 		t.Fatalf("accepted replay = %d %s", response.Code, response.Body)
 	}
-	f.form.Set("daybreak", "true")
+	f.form.Set("goal", "Changed fixture request")
 	if response := f.request(ctx); response.Code != http.StatusConflict ||
 		strings.Contains(response.Body.String(), "preparation_provider_rejected") {
 		t.Fatalf("changed accepted body = %d %s", response.Code, response.Body)

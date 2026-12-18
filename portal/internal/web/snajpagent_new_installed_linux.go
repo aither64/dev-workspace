@@ -429,8 +429,10 @@ type managedNewEnrollmentRefusal string
 func (refusal managedNewEnrollmentRefusal) Error() string { return string(refusal) }
 
 const (
-	managedNewEnrollmentSignIn managedNewEnrollmentRefusal = "Sign in to Codex for Snajpagent, or choose the gateway."
-	managedNewEnrollmentRenew  managedNewEnrollmentRefusal = "Renew the Snajpagent Codex login, or choose the gateway."
+	managedNewEnrollmentSignIn   managedNewEnrollmentRefusal = "Sign in to Codex for Snajpagent, or choose the gateway."
+	managedNewEnrollmentRenew    managedNewEnrollmentRefusal = "Renew the Snajpagent Codex login, or choose the gateway."
+	managedNewGatewaySignIn      managedNewEnrollmentRefusal = "Sign in to Codex for Snajpagent to start this session."
+	managedNewGatewaySignInAgain managedNewEnrollmentRefusal = "Sign in to Codex again for Snajpagent to start this session."
 )
 
 // Only the fresh New path calls this before any reservation or attachment
@@ -449,8 +451,14 @@ func (s *Server) sampleFreshManagedNewEnrollment(ctx context.Context, receipt sn
 		return pin.check(ctx)
 	case EnrollmentAbsent:
 		refusal = managedNewEnrollmentSignIn
+		if !receipt.Snajpagent.NativeDirect {
+			refusal = managedNewGatewaySignIn
+		}
 	case EnrollmentExpired, EnrollmentRefreshDue:
 		refusal = managedNewEnrollmentRenew
+		if !receipt.Snajpagent.NativeDirect {
+			refusal = managedNewGatewaySignInAgain
+		}
 	default:
 		return sessionlaunch.ErrHeld
 	}
