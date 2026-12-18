@@ -172,6 +172,10 @@ module WorkspaceSnajpagentHost
       { 'schema' => 1, 'current' => nil, 'requests' => {} }
     end
 
+    def launch_snapshot
+      WorkspaceSnajpagentHost.read(File.join(@path, 'launch.json'), REQUEST_LIMIT, uid: @uid)
+    end
+
     def publish(ledger, launch: nil)
       bytes = JSON.generate(ledger)
       limit = launch ? LEDGER_LIMIT - OBSERVATION_RESERVE : LEDGER_LIMIT
@@ -282,28 +286,34 @@ module WorkspaceSnajpagentHost
       @manager, @receipt_uid, @store_root = manager, receipt_uid, store_root
     end
 
-    def call(verb, instance, request, digest, boot: nil, invocation: nil)
+    def call(verb, instance, request, digest, boot: nil, invocation: nil, cold: nil)
       response = { 'schema' => 1, 'instance_id' => instance, 'request_id' => request, 'digest' => digest }
       store = HostState.new(root: @host_state, instance: instance, uid: @receipt_uid)
       unit = "workspace-snajpagent-session@#{instance}.service"
       admitted = false
-      store.lock(create: verb == 'start', shared: %w[inspect inspect-current].include?(verb)) do
+      store.lock(create: verb == 'start', shared: %w[inspect inspect-current inspect-cold].include?(verb)) do
         ledger = store.read
         entry = ledger['requests'][request]
         if entry
           raise Invalid, 'request_digest_mismatch' unless entry['digest'] == digest
 
           admitted = true
-          if verb == 'inspect-current'
+          raise Invalid, 'request_already_issued' if verb == 'start-cold'
+
+          if %w[inspect-current inspect-cold].include?(verb)
             raise Invalid, 'noncurrent_request' unless request == ledger['current']
 
+            if verb == 'inspect-cold'
+              native = observe_cold(store, instance, unit, request, entry, boot, invocation)
+              return response.merge(observed_result(entry, 'cold'), 'current_boot_id' => native.fetch('boot_id'))
+            end
             return response.merge(inspect_current(unit, entry, boot, invocation))
           end
           return response.merge(handle_existing(verb, ledger, store, unit, request, entry, boot, invocation))
         end
-        raise Invalid, 'unknown_request' unless verb == 'start'
+        raise Invalid, 'unknown_request' unless %w[start start-cold].include?(verb)
 
-        entry, bytes = prepare(instance, request, digest, unit, ledger)
+        entry, bytes = prepare(instance, request, digest, unit, ledger, store, cold)
         admitted = true
         store.publish(ledger, launch: bytes)
         begin
@@ -323,7 +333,7 @@ module WorkspaceSnajpagentHost
 
     private
 
-    def prepare(instance, request, digest, unit, ledger)
+    def prepare(instance, request, digest, unit, ledger, store, cold)
       base = File.join(@state_root, 'instances', instance)
       request_dir = File.join(base, 'requests', request)
       [base, File.join(base, 'tmp'), File.join(base, 'var-tmp'), request_dir].each do |path|
@@ -337,7 +347,14 @@ module WorkspaceSnajpagentHost
       launch.executable(package_root: File.join(request_dir, 'package-root'))
 
       previous = ledger['requests'][ledger['current']]
-      if previous
+      if cold
+        unless previous && cold.fetch(:request) == ledger['current'] && cold.fetch(:digest) == previous['digest'] &&
+               launch.body['replaces_request_id'] == ledger['current'] && launch.binding == previous['binding']
+          raise Invalid, 'cold_predecessor_mismatch'
+        end
+        native = observe_cold(store, instance, unit, ledger['current'], previous, cold.fetch(:boot),
+                              cold.fetch(:invocation), current_boot: cold.fetch(:current_boot))
+      elsif previous
         unless previous['drained'] && launch.body['replaces_request_id'] == ledger['current'] &&
                launch.binding == previous['binding']
           raise Invalid, 'predecessor_not_drained_or_mismatched'
@@ -346,10 +363,12 @@ module WorkspaceSnajpagentHost
         raise Invalid, 'unknown_predecessor'
       end
 
-      native = @manager.observe(unit)
-      unless terminal?(native) && @manager.empty?(unit) &&
-             (native['invocation_id'].nil? || native['invocation_id'] == previous&.fetch('invocation_id', nil))
-        raise Invalid, 'instance_not_idle'
+      unless cold
+        native = @manager.observe(unit)
+        unless terminal?(native) && @manager.empty?(unit) &&
+               (native['invocation_id'].nil? || native['invocation_id'] == previous&.fetch('invocation_id', nil))
+          raise Invalid, 'instance_not_idle'
+        end
       end
 
       entry = { 'digest' => digest, 'binding' => launch.binding, 'boot_id' => native.fetch('boot_id') }
@@ -357,6 +376,33 @@ module WorkspaceSnajpagentHost
       ledger['current'] = request
       ledger['requests'][request] = entry
       [entry, bytes]
+    end
+
+    def observe_cold(store, instance, unit, request, entry, boot, invocation, current_boot: nil)
+      raise Invalid, 'cold_predecessor_drained' if entry['drained']
+
+      group = "/system.slice/#{unit}"
+      # Start can persist intent before systemd has an invocation to record.
+      # Saved Ready custody for this case belongs to the managed caller.
+      missing_invocation = !entry.key?('invocation_id') && !entry.key?('control_group')
+      unless entry['boot_id'] == boot && entry['predecessor_invocation_id'] != invocation &&
+             (missing_invocation || (entry['invocation_id'] == invocation && entry['control_group'] == group))
+        raise Invalid, 'stale_cold_reference'
+      end
+
+      launch = Request.new(store.launch_snapshot, instance, store_root: @store_root)
+      unless launch.body['request_id'] == request && launch.digest == entry['digest'] && launch.binding == entry['binding']
+        raise Invalid, 'cold_launch_mismatch'
+      end
+
+      native = @manager.observe(unit)
+      new_boot = native.fetch('boot_id')
+      unless new_boot != boot && (!current_boot || current_boot == new_boot) &&
+             native['invocation_id'].nil? && ['', group].include?(native['control_group']) &&
+             terminal?(native) && @manager.empty?(unit)
+        raise Unavailable, 'cold_instance_unproved'
+      end
+      native
     end
 
     def handle_existing(verb, ledger, store, unit, request, entry, boot, invocation)
@@ -492,9 +538,10 @@ module WorkspaceSnajpagentHost
   def self.arguments(argv)
     verb = argv.shift
     required = %w[--instance --request --digest]
-    exact = %w[stop inspect-current].include?(verb)
+    exact = %w[stop inspect-current inspect-cold start-cold].include?(verb)
     required += %w[--boot-id --invocation-id] if exact
-    unless %w[start inspect inspect-current stop].include?(verb) && argv.length == required.length * 2
+    required += %w[--predecessor-request --predecessor-digest --current-boot-id] if verb == 'start-cold'
+    unless %w[start inspect inspect-current inspect-cold start-cold stop].include?(verb) && argv.length == required.length * 2
       raise Invalid, 'invalid_arguments'
     end
 
@@ -509,7 +556,17 @@ module WorkspaceSnajpagentHost
       raise Invalid, 'invalid_arguments'
     end
 
-    [verb, instance, request, digest, { boot: boot, invocation: invocation }]
+    ref = { boot: boot, invocation: invocation }
+    if verb == 'start-cold'
+      previous, previous_digest, current_boot =
+        flags.values_at('--predecessor-request', '--predecessor-digest', '--current-boot-id')
+      unless match?(previous, UUID) && previous != request && match?(previous_digest, DIGEST) &&
+             match?(current_boot, UUID) && current_boot != boot
+        raise Invalid, 'invalid_arguments'
+      end
+      ref = { cold: { request: previous, digest: previous_digest, boot: boot, invocation: invocation, current_boot: current_boot } }
+    end
+    [verb, instance, request, digest, ref]
   end
 
   def self.cli(argv)
