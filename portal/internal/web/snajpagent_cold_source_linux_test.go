@@ -1,0 +1,88 @@
+//go:build linux
+
+package web
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+)
+
+func TestSnajpagentColdSourceReopensOnlyExactPrivateBytes(t *testing.T) {
+	f := newArchiveFixture(t)
+	scope := f.audience.receipt
+	record := snajpagentColdSource{Schema: 1, Session: f.request.Creation.Session,
+		ReceiptID: f.admitted.ExpectedReceiptID, ReceiptSHA256: f.admitted.ExpectedReceiptSHA256,
+		DeliveriesSHA256: planDigest("settled fixture deliveries"),
+		Source: sessionlaunch.ManagedColdResumeSource{
+			Host: hostcontroller.ColdObservation{Predecessor: f.lead.Running.InvocationRef,
+				CurrentBootID: "dfc8da99-6c8c-47b6-9ed8-7a8a10b1a670"},
+			Cut: sessionlaunch.ManagedResumeCutProof{BindingRevision: f.lead.Binding.Revision,
+				BindingSHA256: inputdelivery.Digest(f.lead.Binding), OriginSequence: f.lead.Input.Sequence,
+				OriginOperation: f.lead.Input.RequestID,
+				Lead:            sessionlaunch.SealedResumeWriter{Worker: f.worker, Journal: f.stopped, ReadySHA256: inputdelivery.Digest(f.lead)}},
+		}}
+	ctx := t.Context()
+	link, err := publishSnajpagentColdSource(ctx, scope, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repeat, err := publishSnajpagentColdSource(ctx, scope, record); err != nil || repeat != link {
+		t.Fatalf("exact cold source was not idempotent: %v", err)
+	}
+	loaded, err := readSnajpagentColdSource(ctx, scope, link)
+	if err != nil || !reflect.DeepEqual(loaded, record) {
+		t.Fatalf("exact cold source could not be reopened: %v", err)
+	}
+	modified := record
+	modified.DeliveriesSHA256 = planDigest("substituted delivery evidence")
+	if _, err := publishSnajpagentColdSource(ctx, scope, modified); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("different proof under the same operation: %v", err)
+	}
+	other := scope
+	other.Slug = "2026-12-18-other"
+	if _, err := readSnajpagentColdSource(ctx, other, link); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("crossed original scope: %v", err)
+	}
+	path := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace), "recovery", link.OperationID+".json")
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 || raw[len(raw)-1] != '\n' || planDigest(string(raw)) != link.SourceSHA256 {
+		t.Fatal("cold link did not cover the exact source including final newline")
+	}
+	raw = append(raw, '\n')
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	link.SourceSHA256 = planDigest(string(raw))
+	if _, err := readSnajpagentColdSource(ctx, scope, link); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("noncanonical cold source was admitted: %v", err)
+	}
+}
+
+func TestSnajpagentColdRecoverySkipsOriginalSameBoot(t *testing.T) {
+	f := newArchiveFixture(t)
+	s := f.server
+	s.config.SnajpagentNew = &SnajpagentNewServices{HostStateRoot: filepath.Dir(filepath.Dir(f.lead.Spec.InstanceDirectory)),
+		HostHelper: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-absent-fixture/bin/workspace-snajpagent-host"}
+	ctx := t.Context()
+	scope := f.audience.receipt
+	a, err := openSnajpagentColdAdmission(ctx, scope, func(ctx context.Context) error { return ctx.Err() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.continueSnajpagentCold(ctx, nil, a, f.lead.Running.BootID, func() {}); err != nil {
+		t.Fatalf("same boot called the absent cold helper or attempted a transition: %v", err)
+	}
+	path := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace), "recovery")
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("same boot created a cold recovery source: %v", err)
+	}
+}

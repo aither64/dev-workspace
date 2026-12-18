@@ -123,6 +123,12 @@ func proveSnajpagentUnissuedArchiveResume(ctx context.Context, scope SnajpagentR
 func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope SnajpagentReceiptScope, sample SnajpagentArchiveSample,
 	launch supervisor.WorkerLaunchProjection,
 ) error {
+	return s.checkSnajpagentRetainedLaunch(ctx, scope, sample, launch, false)
+}
+
+func (s *Server) checkSnajpagentRetainedLaunch(ctx context.Context, scope SnajpagentReceiptScope, sample SnajpagentArchiveSample,
+	launch supervisor.WorkerLaunchProjection, initialFilesProved bool,
+) error {
 	installed := s.config.SnajpagentNew
 	if installed == nil || installed.CheckHistoryPair == nil || installed.CheckHistoryPair(ctx) != nil ||
 		launch.Request.Member != "lead" || launch.Request.HostToolSHA256 != "" || launch.Request.ManagedNewV1 == "" {
@@ -149,7 +155,8 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 	}
 	if err != nil || receipt.ReceiptID != sample.ReceiptID || planDigest(string(raw)) != sample.ReceiptSHA256 ||
 		receipt.operationID() != sample.InitialRequestID ||
-		!snajpagentArchiveOriginSupported(receipt, installed.ManagedSessionV1) || len(receipt.Request.InitialInput.AttachmentIDs) != 0 ||
+		!snajpagentArchiveOriginSupported(receipt, installed.ManagedSessionV1) ||
+		len(receipt.Request.InitialInput.AttachmentIDs) != 0 && !initialFilesProved ||
 		worker.ConfigDigest != receipt.Snajpagent.ConfigDigest || worker.IRCControl != (receipt.Snajpagent.IRCControlVersion != 0) ||
 		!matchesSnajpagentNewTeamWorker(worker, receipt.Request.Team) ||
 		worker.GoalPolicyV1 != receipt.Snajpagent.GoalPolicyV1 ||
@@ -628,20 +635,26 @@ func snajpagentResumeJournalCut(journal ownerlaunch.StoppedJournalSnapshot, proo
 	if !proof.DirectCovered || proof.Watermark != archiveShutdownWatermark(journal) {
 		return "", sessionlaunch.ErrHeld
 	}
+	return encodeSnajpagentResumeCut(journal, proof.InitialSequence, proof.InitialRequestID, proof.Startup, proof.AuthRevision)
+}
+
+func encodeSnajpagentResumeCut(journal ownerlaunch.StoppedJournalSnapshot, sequence uint64, operation string,
+	startup sessionview.StartupAnchor, authRevision string,
+) (string, error) {
 	parts := []string{
 		strconv.FormatUint(journal.Directory.Device, 10), strconv.FormatUint(journal.Directory.Inode, 10),
 		strconv.FormatUint(journal.Lock.Device, 10), strconv.FormatUint(journal.Lock.Inode, 10),
 		strconv.FormatUint(journal.Journal.Device, 10), strconv.FormatUint(journal.Journal.Inode, 10),
-		strconv.FormatUint(proof.Watermark.Sequence, 10), strconv.FormatUint(proof.Watermark.End, 10),
-		proof.Watermark.SHA256,
+		strconv.FormatUint(journal.Sequence, 10), strconv.FormatUint(journal.End, 10),
+		journal.SHA256,
 	}
-	if proof.Startup.Valid() {
-		parts = append(parts, "peer", strconv.FormatUint(proof.Startup.End, 10), proof.Startup.SHA256, proof.Startup.ContextSHA256)
+	if startup.Valid() {
+		parts = append(parts, "peer", strconv.FormatUint(startup.End, 10), startup.SHA256, startup.ContextSHA256)
 	} else {
-		parts = append(parts, strconv.FormatUint(proof.InitialSequence, 10), proof.InitialRequestID)
+		parts = append(parts, strconv.FormatUint(sequence, 10), operation)
 	}
-	if proof.AuthRevision != "" {
-		parts = append(parts, proof.AuthRevision)
+	if authRevision != "" {
+		parts = append(parts, authRevision)
 	}
 	cut := strings.Join(parts, ":")
 	if !ownerlaunch.ValidResumeCut(cut) {

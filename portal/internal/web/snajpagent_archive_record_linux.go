@@ -151,7 +151,9 @@ func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 	}
 	if prior := r.CompletedResume; prior != nil {
 		if !prior.Complete() || prior.Request.Archive != nil && (!prior.Request.Archive.Valid() ||
-			prior.Request.Archive.ArchiveOperation == operation) ||
+			prior.Request.Archive.ArchiveOperation == operation || prior.Request.Cold != nil) ||
+			prior.Request.Cold != nil && (!prior.Request.Cold.Valid() ||
+				prior.Request.Cold.OperationID != prior.Request.OperationID || prior.Request.Cold.OperationID == operation) ||
 			prior.Host == nil || prior.Running == nil || prior.Owner == nil || prior.Worker == nil || prior.Supervisor == nil ||
 			*prior.Owner != r.Sample.Owner || *prior.Worker != r.Sample.Worker.Worker ||
 			*prior.Supervisor != r.Sample.Worker.Host || prior.Running.InvocationRef != r.Sample.Target.Invocation {

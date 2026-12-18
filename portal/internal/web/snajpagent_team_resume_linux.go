@@ -32,6 +32,10 @@ func checkSnajpagentLeadResumeIRC(ctx context.Context, config SnajpagentTeamConf
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	journal, err := session.PendingLifecycleProgress(scope.Workspace, scope.Slug)
+	if err == nil && journal == nil && request.ManagedResume.Owner.BootID != host.BootID {
+		_, err := admitSnajpagentColdWorker(ctx, config, transition, host, request, nil)
+		return err
+	}
 	if err != nil || journal == nil || journal.Operation != "revive" || journal.Phase != "runtime_starting" || journal.ManagedRevive == nil {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}

@@ -1307,6 +1307,21 @@ and session identity. Clearing the error does not release held work or change
 original message receipts. Identity, lifecycle and malformed-state refusals
 require explicit Retry after repair.
 
+### Managed Snajpagent after a host reboot
+
+The portal checks active managed Snajpagent sessions during its startup recovery
+sweep. Opening a session page is a read. Recovery requires the same selected
+application package, a matched host helper and a settled journal for each
+retained writer. A missing proof or unresolved effect keeps the session held
+with its original records.
+
+A successful recovery keeps the session URL, conversations and file claims.
+For a fixed Full team, the portal restores the existing room after checking
+all replacement workers. Saved work stays in the original journals, and new
+input uses the normal Send action.
+
+[Host admission and package requirements](snajpagent-runtime-host.md#same-package-admission-after-a-host-reboot)
+
 ## User-profile state
 
 The default paths are:

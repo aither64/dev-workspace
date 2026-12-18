@@ -501,7 +501,7 @@ func evidenceObject(raw []byte) map[string]json.RawMessage {
 		token, err := dec.Token()
 		key, ok := token.(string)
 		var value json.RawMessage
-		if err != nil || !ok || fields[key] != nil || len(fields) == 7 || dec.Decode(&value) != nil {
+		if err != nil || !ok || fields[key] != nil || len(fields) == 8 || dec.Decode(&value) != nil {
 			return nil
 		}
 		fields[key] = value

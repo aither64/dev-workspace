@@ -238,7 +238,7 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 			if stage.Action == supervisor.WorkerResume {
 				if progress, err := session.PendingLifecycleProgress(config.Scope.Workspace, host.Descriptor.Slug); err != nil {
 					return proof, err
-				} else if progress != nil {
+				} else if cold := progress == nil && !stage.ManagedResume.IsZero() && stage.ManagedResume.Owner.BootID != host.BootID; progress != nil || cold {
 					path := filepath.Join(config.Scope.UserStateRoot, "transition.lock")
 					lock, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 					if err != nil {
@@ -248,7 +248,11 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 						lock.Close()
 						return proof, err
 					}
-					proof, err = admitSnajpagentCohortResume(ctx, config, lock, host, stage, &wire)
+					if cold {
+						proof, err = admitSnajpagentColdWorker(ctx, config, lock, host, stage, &wire)
+					} else {
+						proof, err = admitSnajpagentCohortResume(ctx, config, lock, host, stage, &wire)
+					}
 					if err != nil {
 						lock.Close()
 						return proof, err

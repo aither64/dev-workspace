@@ -15,6 +15,10 @@ import (
 func snajpagentContinuityController(scope SnajpagentReceiptScope) sessionlaunch.Controller {
 	return sessionlaunch.Controller{
 		Bindings: session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace},
+		ResumeCold: func(ctx context.Context, link sessionlaunch.ManagedColdResumeLink) (sessionlaunch.ManagedColdResumeSource, error) {
+			record, err := readSnajpagentColdSource(ctx, scope, link)
+			return record.Source, err
+		},
 		ResumeArchive: func(ctx context.Context, link sessionlaunch.ManagedResumeLink) (sessionlaunch.ManagedResumeArchive, error) {
 			var zero sessionlaunch.ManagedResumeArchive
 			if ctx.Err() != nil || !link.Valid() {
@@ -30,9 +34,21 @@ func snajpagentContinuityController(scope SnajpagentReceiptScope) sessionlaunch.
 	}
 }
 
-// Cache only validated immutable archive records within one held inventory read.
+// Cache only validated immutable transfer sources within one held inventory read.
 func snajpagentContinuityReadController(scope SnajpagentReceiptScope) sessionlaunch.Controller {
 	controller := snajpagentContinuityController(scope)
+	coldSource := controller.ResumeCold
+	coldReads := make(map[sessionlaunch.ManagedColdResumeLink]sessionlaunch.ManagedColdResumeSource)
+	controller.ResumeCold = func(ctx context.Context, link sessionlaunch.ManagedColdResumeLink) (sessionlaunch.ManagedColdResumeSource, error) {
+		if record, ok := coldReads[link]; ok {
+			return record, ctx.Err()
+		}
+		record, err := coldSource(ctx, link)
+		if err == nil {
+			coldReads[link] = record
+		}
+		return record, err
+	}
 	source := controller.ResumeArchive
 	reads := make(map[sessionlaunch.ManagedResumeLink]sessionlaunch.ManagedResumeArchive)
 	controller.ResumeArchive = func(ctx context.Context, link sessionlaunch.ManagedResumeLink) (sessionlaunch.ManagedResumeArchive, error) {

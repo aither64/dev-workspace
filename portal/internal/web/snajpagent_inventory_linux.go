@@ -1168,6 +1168,14 @@ func (inv *retainedInventory) matchesBlankTracking(slug string) bool {
 
 func (inv *retainedInventory) continuityController(scope SnajpagentReceiptScope) sessionlaunch.Controller {
 	controller := snajpagentContinuityReadController(scope)
+	coldReader := controller.ResumeCold
+	controller.ResumeCold = func(ctx context.Context, link sessionlaunch.ManagedColdResumeLink) (sessionlaunch.ManagedColdResumeSource, error) {
+		if !link.Valid() || inv.required(filepath.Join(inv.namespace("snajpagent"), "recovery", link.OperationID+".json"),
+			true, session.MaxManagedCohortLifecycleBytes) != nil {
+			return sessionlaunch.ManagedColdResumeSource{}, retainedInventoryUnsafe
+		}
+		return coldReader(ctx, link)
+	}
 	reader := controller.ResumeArchive
 	controller.ResumeArchive = func(ctx context.Context, link sessionlaunch.ManagedResumeLink) (sessionlaunch.ManagedResumeArchive, error) {
 		if !link.Valid() || inv.required(filepath.Join(inv.namespace("archived-worktrees"), scope.Slug, link.ArchiveOperation, "lifecycle.json"),
