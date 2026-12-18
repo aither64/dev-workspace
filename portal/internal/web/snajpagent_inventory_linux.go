@@ -554,7 +554,7 @@ func (inv *retainedInventory) inspectBindingsAndContinuations() error {
 	}
 	for _, name := range names {
 		slug, ok := strings.CutSuffix(name, ".json")
-		if !ok || !session.ValidSlug(slug) || inv.required(filepath.Join(path, name), true, 64<<10) != nil {
+		if !ok || !session.ValidSlug(slug) || inv.required(filepath.Join(path, name), true, sessionlaunch.ContinuationReadLimit) != nil {
 			return retainedInventoryUnsafe
 		}
 		fact := inv.fact(slug)
@@ -849,7 +849,7 @@ func (inv *retainedInventory) readRetiredArchiveIssuers(dir string, scope Snajpa
 		!record.matchesReceiptProvider(receipt.Snajpagent) {
 		return retainedInventoryUnsafe
 	}
-	if _, err := read("continuation", 64<<10); err != nil {
+	if _, err := read("continuation", sessionlaunch.ContinuationReadLimit); err != nil {
 		return err
 	}
 	var verify sessionlaunch.TeamBindingRead

@@ -393,6 +393,9 @@ func reserveResumeCapacity(record *continuation, request ManagedResumeSpec) erro
 	// descriptor. The allowance covers phase and numeric growth plus each
 	// completed member reference and receipt.
 	shape := *record
+	if request.Archive != nil {
+		shape.Schema = 4
+	}
 	supervisor := *record.Supervisor
 	supervisor.Descriptor = request.Spec.Descriptor
 	shape.Resume = &ManagedResumeRecord{
@@ -400,7 +403,7 @@ func reserveResumeCapacity(record *continuation, request ManagedResumeSpec) erro
 		Supervisor: &supervisor, Worker: record.Worker, Owner: record.Owner,
 	}
 	encoded, err := encode(shape)
-	if err != nil || len(encoded)+4096+2048*request.memberCount() > continuationLimit {
+	if err != nil || len(encoded)+4096+2048*request.memberCount() > shape.sizeLimit() {
 		return ErrHeld
 	}
 	return nil

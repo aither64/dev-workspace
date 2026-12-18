@@ -22,6 +22,10 @@ import (
 
 const continuationLimit = 64 << 10
 
+// ContinuationReadLimit bounds inventory reads. Canonical decoding applies
+// the smaller limit to every record outside the fixed-primary Full case.
+const ContinuationReadLimit = 128 << 10
+
 type continuation struct {
 	Schema     int                             `json:"schema"`
 	Spec       Spec                            `json:"spec"`
@@ -33,6 +37,19 @@ type continuation struct {
 	Owner      *ownerlaunch.Owner              `json:"owner,omitempty"`
 	Input      *sessionview.Receipt            `json:"input,omitempty"`
 	Resume     *ManagedResumeRecord            `json:"resume,omitempty"`
+}
+
+func (r continuation) sizeLimit() int {
+	if r.Schema == 4 && r.Phase == InputProved && r.Resume != nil {
+		request := r.Resume.Request
+		peers := request.memberCount()
+		if request.Archive != nil && request.Archive.Valid() && peers >= 5 && peers <= 9 &&
+			r.Spec.Worker.FixedPrimarySelection && request.Spec.Worker.FixedPrimarySelection &&
+			r.Spec.Descriptor.AppStorePath == request.Spec.Descriptor.AppStorePath {
+			return ContinuationReadLimit
+		}
+	}
+	return continuationLimit
 }
 
 func (r continuation) validate(spec Spec) error {
@@ -232,12 +249,12 @@ func readContinuation(path string) (*continuation, error) {
 	if stat.Uid != uint32(os.Geteuid()) || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o777 != 0o600 {
 		return nil, ErrConflict
 	}
-	data, err := io.ReadAll(io.LimitReader(file, continuationLimit+1))
+	data, err := io.ReadAll(io.LimitReader(file, ContinuationReadLimit+1))
 	if err != nil {
 		return nil, err
 	}
 	var record continuation
-	if len(data) > continuationLimit || json.Unmarshal(data, &record) != nil {
+	if len(data) > ContinuationReadLimit || json.Unmarshal(data, &record) != nil {
 		return nil, ErrConflict
 	}
 	// The internal writer emits one exact encoding. Re-encoding rejects
@@ -295,7 +312,7 @@ func encode(record continuation) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(data) >= continuationLimit {
+	if len(data) >= record.sizeLimit() {
 		return nil, fmt.Errorf("%w: creation continuation exceeds its record limit", ErrConflict)
 	}
 	return append(data, '\n'), nil

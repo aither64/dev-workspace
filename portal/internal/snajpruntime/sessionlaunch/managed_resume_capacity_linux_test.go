@@ -3,8 +3,11 @@
 package sessionlaunch
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -78,5 +81,73 @@ func TestManagedResumeCapacityReservesOnlyReplacementEvidence(t *testing.T) {
 		}
 		record.Resume = shape.Resume
 		record.Schema = 4
+	}
+}
+
+func TestFixedPrimaryFullContinuationSize(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "continuation.json")
+	_, spec, _ := fixture(t)
+	spec.Worker.FixedPrimarySelection = true
+	spec.Worker.HostContext = "x"
+	record := continuation{Schema: 4, Spec: spec, Phase: InputProved, Resume: &ManagedResumeRecord{
+		Phase: Accepted, Request: ManagedResumeSpec{Spec: spec,
+			Archive: &ManagedResumeLink{ArchiveOperation: strings.Repeat("a", 64), ArchiveSHA256: strings.Repeat("b", 64)},
+			Cohort:  &ManagedResumeCohort{Members: make([]ManagedResumeMemberSpec, 9)},
+		},
+	}}
+	raw, err := encode(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Spec.Worker.HostContext += strings.Repeat("x", ContinuationReadLimit-len(raw))
+	if err := publish(path, record, true); err != nil {
+		t.Fatal("exact 128 KiB write refused:", err)
+	}
+	if got, err := readContinuation(path); err != nil || !reflect.DeepEqual(got, &record) {
+		t.Fatal("exact 128 KiB read refused:", err)
+	}
+	for _, test := range []struct {
+		name   string
+		change func(*continuation)
+	}{
+		{"one byte over", func(r *continuation) { r.Spec.Worker.HostContext += "x" }},
+		{"original creation", func(r *continuation) { r.Schema, r.Resume = 1, nil }},
+		{"legacy schema", func(r *continuation) { r.Schema = 3 }},
+		{"original compatible with A", func(r *continuation) { r.Spec.Worker.FixedPrimarySelection = false }},
+		{"replacement compatible with A", func(r *continuation) { r.Resume.Request.Spec.Worker.FixedPrimarySelection = false }},
+		{"unlinked", func(r *continuation) { r.Resume.Request.Archive = nil }},
+		{"invalid archive link", func(r *continuation) { r.Resume.Request.Archive = &ManagedResumeLink{} }},
+		{"solo", func(r *continuation) { r.Resume.Request.Cohort = nil }},
+		{"smaller cohort", func(r *continuation) {
+			r.Resume.Request.Cohort = &ManagedResumeCohort{Members: make([]ManagedResumeMemberSpec, 4)}
+		}},
+		{"larger cohort", func(r *continuation) {
+			r.Resume.Request.Cohort = &ManagedResumeCohort{Members: make([]ManagedResumeMemberSpec, 10)}
+		}},
+		{"foreign replacement", func(r *continuation) { r.Resume.Request.Spec.Descriptor.AppStorePath += "-other" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			next := record
+			resume := *record.Resume
+			next.Resume = &resume
+			test.change(&next)
+			if err := publish(path, next, false); !errors.Is(err, ErrConflict) {
+				t.Fatal("oversized publication was not held:", err)
+			}
+			data, err := json.Marshal(next)
+			if err != nil || len(data) < continuationLimit {
+				t.Fatal("fixture does not exceed the old cap")
+			}
+			if err := os.WriteFile(path, append(data, '\n'), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readContinuation(path); !errors.Is(err, ErrConflict) {
+				t.Fatal("oversized canonical read was not held:", err)
+			}
+		})
 	}
 }
