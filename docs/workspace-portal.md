@@ -2663,7 +2663,9 @@ For managed snajpagent, the roster shows each saved role, access level and
 membership state. The visible lead or selected member shows a separate work
 sample with its time. An idle writer can still have active goals. Missing
 observations are unavailable, and old samples are marked out of date. The
-portal reads only the visible writer.
+portal reads only the visible writer. Member Send requires a writer that
+preserves the first turn through compaction. On older teams, you can still read
+member conversations.
 
 The portal can also sample whether another client held input control. The
 sample has its own check time. If the check is missing or stale, the status

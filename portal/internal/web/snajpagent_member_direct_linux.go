@@ -103,6 +103,7 @@ func (s *Server) snajpagentMemberDirectOffer(ctx context.Context, op *Snajpagent
 	member, exists := op.member(proof.Caller.Member)
 	bound := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
 	if !s.snajpagentProtectedDirect() || !exists || op.Roster == nil ||
+		s.config.SnajpagentNew.isRetainedPairedWriter(op.Custody.Spec.Descriptor.AppStorePath) ||
 		!client.Supports(sessionview.DirectSubmitCapability) || !client.Supports("receipts") ||
 		!snajpagentMemberDirectIdle(proof, member.Selection, state, bound, client.Identity()) ||
 		op.config.Check(ctx, op.transition, true) != nil || s.checkSnajpagentMemberDirectRun(ctx, op, proof) != nil {
@@ -238,7 +239,9 @@ func (op *snajpagentMemberDirect) deliver(ctx context.Context, request backend.S
 	if !errors.Is(err, inputdelivery.ErrNotFound) {
 		return unknown, err
 	}
-	if request.Retry {
+	// The retained writer can lose strict History on first-turn compaction.
+	// Keep the original receipt lookup above available for already saved attempts.
+	if request.Retry || op.server.config.SnajpagentNew.isRetainedPairedWriter(team.Custody.Spec.Descriptor.AppStorePath) {
 		return notSent, checkRead(ctx)
 	}
 	checkAction := func(ctx context.Context) error {

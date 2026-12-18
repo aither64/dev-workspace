@@ -47,14 +47,19 @@ func (p snajpagentQueueProjection) offer(action inputdelivery.ComposerAction, tu
 // losing strict History coverage for a queued turn.
 func (installed *SnajpagentNewServices) composerEnqueueAllowed(lead sessionlaunch.LeadCustody) bool {
 	worker := lead.Spec.Worker
-	if !worker.FixedPrimarySelection || !worker.NativeTeamFallback {
-		return true
+	return !worker.FixedPrimarySelection || !worker.NativeTeamFallback ||
+		!installed.isRetainedPairedWriter(lead.Spec.Descriptor.AppStorePath)
+}
+
+func (installed *SnajpagentNewServices) isRetainedPairedWriter(app string) bool {
+	if installed == nil || app == "" {
+		return false
 	}
 	pair := installed.RetainedPairedWriter
 	if installed.HoldPairedQueue {
 		pair = installed.PairedWriter
 	}
-	return pair == nil || pair.PackageRoot == "" || pair.PackageRoot != lead.Spec.Descriptor.AppStorePath
+	return pair != nil && pair.PackageRoot == app
 }
 
 type snajpagentComposerInput struct {
