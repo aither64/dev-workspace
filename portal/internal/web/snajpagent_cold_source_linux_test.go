@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -84,5 +86,32 @@ func TestSnajpagentColdRecoverySkipsOriginalSameBoot(t *testing.T) {
 	path := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace), "recovery")
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("same boot created a cold recovery source: %v", err)
+	}
+}
+
+func TestSnajpagentColdSweepHoldsExistingProviderReservation(t *testing.T) {
+	f := managedProviderAdmissionFixture(t)
+	s, scope := f.server, f.audience.receipt
+	path, err := codexproviders.StatePath(scope.UserStateRoot, scope.WorkspaceName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, _, err := s.providerState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := codexproviders.State{Schema: 4, Workspace: scope.WorkspaceName, Root: scope.Workspace,
+		Socket: s.config.CodexSocket, Active: "pool", BindingRevision: 1,
+		Bindings: map[string]codexproviders.SessionBinding{}, Workers: map[string]codexproviders.WorkerSelection{},
+		Operation: &codexproviders.Operation{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Target: "openai",
+			CatalogDigest: catalog.Digest, Phase: "applying", Stage: "preparing", Blockers: []string{}}}
+	writeWorkerReaderJSON(t, path, state)
+	if _, _, err := s.providerState(); err != nil {
+		t.Fatal(err)
+	}
+	const boot = "dfc8da99-6c8c-47b6-9ed8-7a8a10b1a670"
+	if s.recoverSnajpagentRuntimeSession(t.Context(), scope.Slug, boot, time.Time{}, make(chan struct{}, 2)) {
+		s.operationWG.Wait()
+		t.Fatal("reserved workspace entered automatic managed recovery")
 	}
 }

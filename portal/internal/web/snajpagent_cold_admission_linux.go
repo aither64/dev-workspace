@@ -86,7 +86,8 @@ func openSnajpagentColdAdmission(ctx context.Context, scope SnajpagentReceiptSco
 			return sessionlaunch.ErrHeld
 		}
 		tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
-		if err != nil || tracking.Archived || !matchesSnajpagentTracking(tracking, receipt, "ready") ||
+		if err != nil || tracking.Archived || tracking.Terminal || tracking.Lifecycle != "active" ||
+			!matchesSnajpagentTracking(tracking, receipt, "ready") ||
 			tracking.ArchiveOperationID != "" || !matchesRetainedSnajpagentPrivacy(scope, receipt.Request.Sensitive) {
 			return sessionlaunch.ErrHeld
 		}

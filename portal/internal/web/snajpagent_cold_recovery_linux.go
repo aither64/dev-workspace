@@ -45,8 +45,7 @@ func (s *Server) recoverSnajpagentRuntimeSession(ctx context.Context, slug, boot
 	if seen && (previous.State != "failed" || !previous.Retry) {
 		return false
 	}
-	tracking, err := session.FindSnajpagentTracking(s.config.Workspace, slug)
-	if err != nil || tracking.Archived || tracking.Terminal {
+	if err := s.requireSnajpagentProviderAdmission(slug); err != nil {
 		return false
 	}
 	select {
@@ -104,7 +103,8 @@ func (s *Server) recoverSnajpagentCold(ctx context.Context, slug, boot string) e
 				return ctx.Err()
 			}
 			if !s.archiveLocksCurrent(slug, snajpagentArchiveLocks{transition: transition, creation: creationFD, runtime: runtimeFD}) ||
-				s.requireSnajpagentCreationAdmission(ctx, transition, receipt) != nil || installed.CheckHistoryPair(ctx) != nil ||
+				s.requireSnajpagentCreationAdmission(ctx, transition, receipt) != nil ||
+				s.requireSnajpagentProviderAdmission(slug) != nil || installed.CheckHistoryPair(ctx) != nil ||
 				(receipt.Request.Team != nil || receipt.Snajpagent.IRCControlVersion != 0) &&
 					(installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) ||
 				receipt.Snajpagent.NativeDirect && installed.checkDirectProvider(ctx) != nil {
@@ -202,8 +202,12 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 		request = plan.request(prior, link)
 		phase = sessionlaunch.Accepted
 	}
+	// A Ready cohort can still be waiting for its first room publication.
+	// Verify the lead cut on that path as well, including after a lost reply.
+	roomPending := source.Room != nil && a.roster.RoomIRC.SupervisorSHA256 == source.Room.SupervisorSHA256
+	verifyLead := phase != sessionlaunch.Ready && phase != sessionlaunch.LeadProved || roomPending
 	var enrollment *SnajpagentEnrollmentPin
-	if phase != sessionlaunch.Ready && (phase != sessionlaunch.LeadProved || source.Room != nil) && s.installedSnajpagentNeedsEnrollment(a.receipt) {
+	if verifyLead && s.installedSnajpagentNeedsEnrollment(a.receipt) {
 		enrollment, err = s.openInstalledSnajpagentNewEnrollment(ctx, a.receipt)
 		if err != nil || enrollment == nil {
 			return sessionlaunch.ErrHeld
@@ -283,7 +287,7 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 	if err != nil || result.Running.BootID != boot || checkSource(ctx) != nil {
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
-	if phase != sessionlaunch.Ready && (phase != sessionlaunch.LeadProved || source.Room != nil) {
+	if verifyLead {
 		if err := verifySnajpagentColdWriter(ctx, source.Source.Cut.Lead.Journal, result.Owner, result.Supervisor.ControlGroup, nil, result.Spec.Worker, enrollment, checkSource); err != nil {
 			return err
 		}
