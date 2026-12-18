@@ -394,10 +394,14 @@ test("thread replacement retires goals until explicit page reload restores the n
   f.get("strip").click(); f.get("edit").click(); f.get("draft").value = "Old thread draft";
   f.get("edit-form").listeners.submit({preventDefault() {}});
   const oldEpoch = context.goalView.capture();
-  const invalidateStart = app.indexOf("  const invalidateGoalPage = "), invalidateEnd = app.indexOf("  const sidebarMenu = ", invalidateStart);
+  const invalidateStart = app.indexOf("  const invalidateGoalPage = ");
+  const functionEnd = "\n  };";
+  const invalidateEnd = app.indexOf(functionEnd, invalidateStart);
   const renderStart = app.indexOf("  const renderThread = "), renderEnd = app.indexOf("    if (bindingChanged) {", renderStart);
-  assert(invalidateStart > 0 && invalidateEnd > invalidateStart && renderEnd > renderStart);
-  const replace = vm.runInNewContext(app.slice(invalidateStart, invalidateEnd) + app.slice(renderStart, renderEnd) + "\n}; renderThread;", context);
+  assert(invalidateStart >= 0 && invalidateEnd > invalidateStart);
+  assert(renderStart >= 0 && renderEnd > renderStart);
+  const invalidate = app.slice(invalidateStart, invalidateEnd + functionEnd.length);
+  const replace = vm.runInNewContext(invalidate + "\n" + app.slice(renderStart, renderEnd) + "\n}; renderThread;", context);
   replace({threadId: "thread-2"});
   assert.equal(imageResets, 1);
   assert.equal(context.currentThreadId, "thread-2"); assert(goalSignal.aborted);
