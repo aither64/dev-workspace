@@ -121,6 +121,13 @@ func (timing *snajpagentMemberHistoryTiming) remember(revision uint64, scope str
 		current.display != nil && sample.proof.matchesSelection(current.display) {
 		// The first public Newest can replace a strict page at the same cut.
 		current.proof = sample.proof
+		completed := sample.timing.turn
+		if prior.turn.CompletedAtMS == 0 && completed.CompletedAtMS > 0 &&
+			(prior.turn.TurnID == "" || prior.turn.TurnID == completed.TurnID && prior.turn.StartedAtMS == completed.StartedAtMS) {
+			enriched := *prior
+			enriched.turn = completed
+			current.timing = &enriched
+		}
 		timing.samples[scope] = current
 	}
 }

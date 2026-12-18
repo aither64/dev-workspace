@@ -294,3 +294,82 @@ func TestSnajpagentTurnCountsRequireExactObservation(t *testing.T) {
 		})
 	}
 }
+
+func TestSnajpagentMemberPublicTimingPromotesExactCut(t *testing.T) {
+	const revision, scope = 4, "member-scope"
+	var samples snajpagentMemberHistoryTiming
+	owner := ownerlaunch.Owner{PID: 1}
+	bound := history.Watermark{Sequence: 4, End: 640, SHA256: planDigest("member journal")}
+	empty := snajpagentHistoryTiming{owner: owner, bound: bound, activity: history.TurnActivity{Messages: 2}}
+	samples.remember(revision, scope, snajpagentMemberHistorySample{timing: &empty})
+
+	display := snajpagentPublicHistoryReader{executable: "/paired-reader"}
+	if !samples.selectDisplay(revision, scope, display) {
+		t.Fatal("fixture could not select the member's display reader")
+	}
+	proof := snajpagentMemberHistoryProof{display: display, files: snajpagentPublicHistoryFiles{loginName: "fixture"}}
+	completed := empty
+	completed.turn = history.TurnTiming{TurnID: strings.Repeat("a", 32), StartedAtMS: 100, CompletedAtMS: 150}
+	completed.activity = history.TurnActivity{Messages: 9}
+	samples.remember(revision, scope, snajpagentMemberHistorySample{timing: &completed, proof: proof})
+	current := samples.load(revision, scope)
+	state := sessionview.State{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256}
+	snapshot := backend.ActivitySnapshot{CurrentState: "idle", ObservedAtMS: 200}
+	counted := current.timing.apply(&snapshot, owner, state)
+	if current.proof != proof || snapshot.StateSinceMS != 150 || counted ||
+		current.timing.activity != empty.activity || empty.turn.CompletedAtMS != 0 {
+		t.Fatal("published public completion at the same cut did not reach Idle Activity")
+	}
+
+	// Late or incomplete observations cannot replace the verified completion.
+	samples.remember(revision, scope, snajpagentMemberHistorySample{timing: &empty, proof: proof})
+	other := completed
+	other.bound.SHA256 = planDigest("different journal")
+	samples.remember(revision, scope, snajpagentMemberHistorySample{timing: &other, proof: proof})
+	wrongOwner := completed
+	wrongOwner.owner.PID++
+	samples.remember(revision, scope, snajpagentMemberHistorySample{timing: &wrongOwner, proof: proof})
+	samples.remember(revision, scope, snajpagentMemberHistorySample{timing: &other})
+	if samples.load(revision, scope).timing != current.timing {
+		t.Fatal("missing or mismatched timing displaced the published terminal")
+	}
+	state.Sequence++
+	state.End++
+	snapshot.StateSinceMS = 0
+	samples.load(revision, scope).timing.apply(&snapshot, owner, state)
+	if snapshot.StateSinceMS != 0 {
+		t.Fatal("idle elapsed accepted an advancing cut")
+	}
+	for _, test := range []struct {
+		name  string
+		prior *history.TurnTiming
+		since int64
+	}{
+		{"no previous sample", nil, 150},
+		{"matching start", &history.TurnTiming{TurnID: completed.turn.TurnID, StartedAtMS: 100}, 150},
+		{"different start", &history.TurnTiming{TurnID: completed.turn.TurnID, StartedAtMS: 101}, 0},
+		{"different turn", &history.TurnTiming{TurnID: strings.Repeat("b", 32), StartedAtMS: 100}, 0},
+		{"prior terminal", &history.TurnTiming{TurnID: completed.turn.TurnID, StartedAtMS: 100, CompletedAtMS: 140}, 140},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var samples snajpagentMemberHistoryTiming
+			if test.prior != nil {
+				prior := empty
+				prior.turn = *test.prior
+				samples.remember(revision, scope, snajpagentMemberHistorySample{timing: &prior})
+			}
+			if !samples.selectDisplay(revision, scope, display) {
+				t.Fatal("fixture could not select the member's display reader")
+			}
+			samples.remember(revision, scope, snajpagentMemberHistorySample{timing: &completed, proof: proof})
+			state := sessionview.State{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256}
+			snapshot := backend.ActivitySnapshot{CurrentState: "idle", ObservedAtMS: 200}
+			current := samples.load(revision, scope)
+			current.timing.apply(&snapshot, owner, state)
+			if current.proof != proof || snapshot.StateSinceMS != test.since {
+				t.Fatalf("idle anchor = %d, want %d", snapshot.StateSinceMS, test.since)
+			}
+		})
+	}
+
+}
