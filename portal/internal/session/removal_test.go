@@ -9,6 +9,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -695,17 +696,29 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 	for _, tc := range []struct {
 		name, kind, change string
 		schema             int
-		archived           bool
+		archived, cold     bool
 	}{
-		{"New legacy archive", "new", "", 1, true},
-		{"Plan live removal", "plan", "", 3, false},
-		{"Fork seed-only archive", "fork", "", 3, true},
-		{"Fork after repeated Resume", "fork", "", 5, false},
-		{"New missing issuance", "new", "missing-input", 1, false},
-		{"Fork stray issuance", "fork", "stray-input", 5, false},
-		{"Fork crossed origin", "fork", "crossed-origin", 3, true},
-		{"New changed creation digest", "new", "changed-creation", 1, false},
-		{"Fork crossed successor", "fork", "crossed-successor", 5, true},
+		{"New legacy archive", "new", "", 1, true, false},
+		{"Plan live removal", "plan", "", 3, false, false},
+		{"Fork seed-only archive", "fork", "", 3, true, false},
+		{"Fork after repeated Resume", "fork", "", 5, false, false},
+		{"New missing issuance", "new", "missing-input", 1, false, false},
+		{"Fork stray issuance", "fork", "stray-input", 5, false, false},
+		{"Fork crossed origin", "fork", "crossed-origin", 3, true, false},
+		{"New changed creation digest", "new", "changed-creation", 1, false, false},
+		{"Fork crossed successor", "fork", "crossed-successor", 5, true, false},
+		{"New after Cold", "new", "", 5, false, true},
+		{"Archived Fork after Cold", "fork", "", 5, true, true},
+		{"Cold in older schema", "new", "old-schema", 5, false, true},
+		{"Cold without matching completion", "new", "missing-completion", 5, false, true},
+		{"Cold with changed source", "new", "changed-source", 5, false, true},
+		{"Cold with crossed operation", "new", "crossed-operation", 5, false, true},
+		{"Cold with wrong digest", "new", "wrong-digest", 5, false, true},
+		{"Cold with extra key", "new", "extra-key", 5, false, true},
+		{"Cold with Archive link", "new", "both-links", 5, false, true},
+		{"Cold with null Archive link", "new", "null-archive-link", 5, false, true},
+		{"Archive in Cold schema", "new", "cold-schema", 5, false, false},
+		{"Older selector with unmatched Cold", "new", "older-stray-cold", 5, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id := func(value string) string { return strings.Repeat(value, 64) }
@@ -762,8 +775,7 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 			creation := map[string]any{"schema": receiptSchema, "workspace": marker.Workspace, "receiptId": id("e"),
 				"snajpagent": map[string]any{"sessionIncarnation": id("d"), "leadIncarnation": id("f")}, "request": request}
 			selector := func(name string, value any) string { return write(filepath.Join(selectorDir, name+".json"), value) }
-			selectors := map[string]string{"creation": selector("creation", creation),
-				"continuation": selector("continuation", continuation), "binding": selector("binding", map[string]any{})}
+			selectors := map[string]string{"creation": selector("creation", creation), "binding": selector("binding", map[string]any{})}
 			if tc.kind != "fork" && tc.change != "missing-input" {
 				selectors["input"] = selector("input", map[string]any{})
 			}
@@ -791,14 +803,54 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 				"target": map[string]any{"session": map[string]any{"workspace": marker.Workspace, "slug": marker.Slug, "incarnation": id("d")}}}
 			record := map[string]any{"schema": tc.schema, "phase": "drained", "operation_id": operation, "sample": sample}
 			if tc.schema == 5 {
+				resumeRequest := map[string]any{"operation_id": id("1"), "spec": map[string]any{},
+					"archive": map[string]any{"archive_operation": id("2"), "archive_sha256": id("3")}}
 				completed := map[string]any{"phase": "lead-proved", "owner": owner, "host": host, "running": host,
-					"supervisor": host, "worker": workerRef, "request": map[string]any{"operation_id": id("1"), "spec": map[string]any{},
-						"archive": map[string]any{"archive_operation": id("2"), "archive_sha256": id("3")}}}
+					"supervisor": host, "worker": workerRef, "request": resumeRequest}
+				continuation["schema"], continuation["resume"] = 4, completed
+				if tc.cold {
+					delete(resumeRequest, "archive")
+					cold := map[string]any{"operation_id": id("1"), "source_sha256": id("5")}
+					resumeRequest["cold"] = cold
+					continuation["schema"] = 5
+					switch tc.change {
+					case "old-schema":
+						continuation["schema"] = 4
+					case "missing-completion":
+						delete(continuation, "resume")
+					case "changed-source":
+						selectorResume := maps.Clone(completed)
+						selectorRequest := maps.Clone(resumeRequest)
+						selectorRequest["cold"] = map[string]any{"operation_id": id("1"), "source_sha256": id("6")}
+						selectorResume["request"], continuation["resume"] = selectorRequest, selectorResume
+					case "crossed-operation":
+						cold["operation_id"] = id("6")
+					case "wrong-digest":
+						cold["source_sha256"] = id("A")
+					case "extra-key":
+						cold["extra"] = id("6")
+					case "both-links":
+						resumeRequest["archive"] = map[string]any{"archive_operation": id("2"), "archive_sha256": id("3")}
+					case "null-archive-link":
+						resumeRequest["archive"] = nil
+					}
+				}
 				if tc.change == "crossed-successor" {
 					completed["owner"] = map[string]any{"SessionID": strings.Repeat("1", 32)}
 				}
+				if tc.change == "cold-schema" {
+					continuation["schema"] = 5
+				}
+				if tc.change == "older-stray-cold" {
+					selectorResume := maps.Clone(completed)
+					selectorRequest := maps.Clone(resumeRequest)
+					delete(selectorRequest, "archive")
+					selectorRequest["cold"] = map[string]any{"operation_id": id("1"), "source_sha256": id("5")}
+					selectorResume["request"], continuation["resume"] = selectorRequest, selectorResume
+				}
 				record["completed_resume"] = completed
 			}
+			selectors["continuation"] = selector("continuation", continuation)
 			data, err := json.Marshal(map[string]any{"snajpagent": record, "snajpagent_selectors": selectors,
 				"snajpagent_archive_operation": archive, "snajpagent_tracking": map[string]any{
 					"device": stat.Dev, "inode": stat.Ino, "manifest_sha256": manifest}})

@@ -775,6 +775,7 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 		!validLifecycleJournalID(record.Sample.ReceiptSHA) || record.Sample.ReceiptSHA != native.Selectors["creation"] {
 		return held
 	}
+	var coldCompleted json.RawMessage
 	if record.Schema == 5 {
 		var completed struct {
 			Phase      string            `json:"phase"`
@@ -787,6 +788,7 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 			Request    struct {
 				Operation string          `json:"operation_id"`
 				Spec      json.RawMessage `json:"spec"`
+				Cold      json.RawMessage `json:"cold"`
 				Archive   *struct {
 					Operation string `json:"archive_operation"`
 					SHA256    string `json:"archive_sha256"`
@@ -809,6 +811,14 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 		if link := completed.Request.Archive; link != nil && (!validLifecycleJournalID(link.Operation) ||
 			!validLifecycleJournalID(link.SHA256) || link.Operation == operation || link.Operation == completed.Request.Operation) {
 			return held
+		}
+		if link := completed.Request.Cold; len(link) != 0 {
+			var cold map[string]string
+			if completed.Request.Archive != nil || json.Unmarshal(link, &cold) != nil || len(cold) != 2 ||
+				cold["operation_id"] != completed.Request.Operation || !validLifecycleJournalID(cold["source_sha256"]) {
+				return held
+			}
+			coldCompleted = record.CompletedResume
 		}
 	}
 	original := fmt.Sprintf("2\x00%s\x00%s\x00%s\x00%d\x00%d\x00snajpagent\x00%s\x00%s",
@@ -840,7 +850,7 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 	}
 	inputRequired, err := removedSnajpagentInputRequired(marker, native.Selectors["creation"], identity.Incarnation,
 		record.Sample.ReceiptID, record.Sample.LeadIncarnation, record.Sample.OriginSequence, record.Sample.OriginID,
-		native.Selectors["continuation"])
+		native.Selectors["continuation"], coldCompleted)
 	if err != nil || inputRequired != (native.Selectors["input"] != "") {
 		return held
 	}
@@ -930,7 +940,7 @@ func readRemovedSnajpagentObject(marker removalRecoveryMarker, name, digest stri
 // Select the retired arm using the original receipt and continuation. A
 // continuation can carry a completed first transfer without changing its origin.
 func removedSnajpagentInputRequired(marker removalRecoveryMarker, digest, incarnation, receiptID, lead string,
-	sequence uint64, operation, continuationDigest string,
+	sequence uint64, operation, continuationDigest string, coldCompleted json.RawMessage,
 ) (bool, error) {
 	held := errors.New("invalid managed snajpagent removal origin")
 	creation, err := readRemovedSnajpagentObject(marker, "creation", digest)
@@ -969,18 +979,33 @@ func removedSnajpagentInputRequired(marker removalRecoveryMarker, digest, incarn
 				Fork json.RawMessage `json:"fork"`
 			} `json:"worker"`
 		} `json:"spec"`
-		Input json.RawMessage `json:"input"`
-		Owner struct {
+		Input  json.RawMessage `json:"input"`
+		Resume json.RawMessage `json:"resume"`
+		Owner  struct {
 			SessionID string
 		} `json:"owner"`
 	}
 	if json.Unmarshal(creation, &receipt) != nil || receipt.Workspace != marker.Workspace || receipt.Request.Slug != marker.Slug ||
 		receipt.Request.Backend != "snajpagent" || receipt.Native.Incarnation != incarnation ||
 		receipt.ReceiptID != receiptID || !validLifecycleJournalID(receiptID) || receipt.Native.Lead != lead || !validLifecycleJournalID(lead) ||
-		json.Unmarshal(continuation, &original) != nil || original.Schema < 1 || original.Schema > 4 ||
+		json.Unmarshal(continuation, &original) != nil || original.Schema < 1 || original.Schema > 5 ||
 		original.Spec.ReceiptID != receiptID || original.Spec.Lead != lead || original.Spec.Operation != operation ||
 		len(operation) != 32 || !validLifecycleJournalID(operation+operation) || sequence == 0 {
 		return false, held
+	}
+	if original.Schema == 5 || len(coldCompleted) != 0 {
+		if original.Schema != 5 || !sameRemovedSnajpagentObject(coldCompleted, original.Resume) {
+			return false, held
+		}
+	} else if len(original.Resume) != 0 {
+		var resume struct {
+			Request struct {
+				Cold json.RawMessage `json:"cold"`
+			} `json:"request"`
+		}
+		if json.Unmarshal(original.Resume, &resume) != nil || len(resume.Request.Cold) != 0 {
+			return false, held
+		}
 	}
 	request := receipt.Request
 	if receipt.Schema == 7 && request.Kind == "fork" {

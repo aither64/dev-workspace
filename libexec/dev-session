@@ -10326,6 +10326,8 @@ module DevSession
       return false unless completed.eql?(continuation['resume'])
 
       request = completed.fetch('request')
+      return continuation['schema'].eql?(5) && snajpagent_cold_resume_link?(request) if request.key?('cold')
+
       schema = 2
       schema = 3 if request.key?('cohort')
       schema = 4 if request.key?('archive')
@@ -10746,6 +10748,11 @@ module DevSession
       keys << 'members' if team
       request_keys = %w[operation_id spec]
       request_keys << 'cohort' if team
+      if request.key?('cold')
+        return false unless snajpagent_cold_resume_link?(request)
+
+        request_keys << 'cold'
+      end
       if request.key?('archive')
         request_keys << 'archive'
         link = request.fetch('archive')
@@ -10764,6 +10771,13 @@ module DevSession
         request['spec'].is_a?(Hash) && resume['owner'] == sample['owner'] &&
         resume['worker'] == sample.dig('worker', 'worker') && resume['supervisor'] == sample.dig('worker', 'host') &&
         resume['host'].is_a?(Hash) && resume['running'].is_a?(Hash)
+    end
+
+    def snajpagent_cold_resume_link?(request)
+      link = request['cold']
+      !request.key?('archive') && link.is_a?(Hash) && link.keys.sort == %w[operation_id source_sha256] &&
+        WorkspaceSessionBackends.hex?(link['operation_id']) && link['operation_id'] == request['operation_id'] &&
+        WorkspaceSessionBackends.hex?(link['source_sha256'])
     end
 
     def archive_phase_before?(journal, phase)
