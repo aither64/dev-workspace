@@ -349,6 +349,31 @@ func (s *Server) findLifecycleTracking(slug, kind string) (*session.Summary, err
 	return session.Find(s.config.Workspace, slug)
 }
 
+func (s *Server) requireLifecycleHostProfile(slug, kind, mode string) error {
+	if kind != "archive" || mode != "archived" {
+		return s.requireCurrentHostProfileFor(slug)
+	}
+	if err := s.requireCurrentHostProfileIdentity(); err != nil {
+		return err
+	}
+	summary, err := s.findLifecycleTracking(slug, kind)
+	if errors.Is(err, os.ErrNotExist) {
+		// An ordinary journal can outlive its tracking.
+		return s.requireProviderAdmission(slug)
+	}
+	if err != nil {
+		return err
+	}
+	if summary.Schema != 8 || summary.Backend == nil || summary.Backend.Kind != snajpagentNewBackend {
+		return s.requireProviderAdmission(slug)
+	}
+	// The confirmed lifecycle target and native executor own custody.
+	// Provider admission only needs the exact target for collision checks.
+	observation := providerAdmissionObservation{summaries: map[string]*session.Summary{slug: summary}}
+	_, err = s.observeUnmarkedProviderAdmission(observation, slug)
+	return err
+}
+
 func (s *Server) managedLifecycleOperator(ctx context.Context) bool {
 	installed := s.config.SnajpagentNew
 	return installed != nil && installed.CheckOperator != nil && ctx.Err() == nil && installed.CheckOperator(ctx) == nil

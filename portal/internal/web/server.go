@@ -3910,7 +3910,7 @@ func (s *Server) startLifecycleOperation(
 		return
 	}
 	defer unlock()
-	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+	if err := s.requireLifecycleHostProfile(slug, kind, options.Mode); err != nil {
 		s.writeLifecycleError(w, err)
 		return
 	}
@@ -4251,7 +4251,7 @@ func (s *Server) executeLifecycleOperation(
 		return fmt.Errorf("lock workspace runtime for %s: %w", kind, err)
 	}
 	defer unlockTransition()
-	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+	if err := s.requireLifecycleHostProfile(slug, kind, options.Mode); err != nil {
 		return err
 	}
 	// The executor takes the exclusive runtime lock. Conversation mutations

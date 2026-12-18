@@ -18,6 +18,7 @@ import (
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
@@ -83,6 +84,191 @@ func TestSnajpagentArchiveSelectsNativePreflightAndRequiresOperator(t *testing.T
 	}
 	if _, exists := server.operations[scope.Slug]; exists {
 		t.Fatal("unproved operator published a lifecycle operation")
+	}
+}
+
+func TestSnajpagentBrowserArchiveWorkerAdmission(t *testing.T) {
+	fixture := newArchiveFixture(t, "/nix/store/"+strings.Repeat("b", 32)+"-paired-fixture")
+	server, scope := fixture.server, fixture.audience.receipt
+	allow := func(ctx context.Context) error { return ctx.Err() }
+	server.config.SnajpagentNew = &SnajpagentNewServices{
+		CheckOperator: allow, CheckHistoryPair: allow, CheckTeam: allow,
+		PairedWriter: &SnajpagentPairedWriter{PackageRoot: fixture.lead.Spec.Descriptor.AppStorePath, Check: allow},
+	}
+	summary, err := server.findLifecycleTracking(scope.Slug, "archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Find(scope.Workspace, scope.Slug); err == nil {
+		t.Fatal("ordinary tracking unexpectedly accepted the managed manifest")
+	}
+	var page pageData
+	if !server.setSnajpagentLifecyclePage(t.Context(), &page, summary) {
+		t.Fatal("eligible managed target did not offer Archive")
+	}
+	dir := t.TempDir()
+	launch, done := filepath.Join(dir, "launch"), filepath.Join(dir, "done")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("ARCHIVE_TEST_LAUNCH", launch)
+	t.Setenv("ARCHIVE_TEST_DONE", done)
+	for name, script := range map[string]string{
+		"systemd-run": "#!/bin/sh\nset -eu\ntest ! -e \"$ARCHIVE_TEST_LAUNCH\"\nprintf '%s\\n' \"$@\" > \"$ARCHIVE_TEST_LAUNCH.tmp\"\nmv \"$ARCHIVE_TEST_LAUNCH.tmp\" \"$ARCHIVE_TEST_LAUNCH\"\n",
+		"systemctl": "#!/bin/sh\nif test -f \"$ARCHIVE_TEST_DONE\"; then\n" +
+			"  printf '%s\\n' LoadState=loaded ActiveState=active SubState=exited ExecMainCode=1 ExecMainStatus=0\n" +
+			"elif test -f \"$ARCHIVE_TEST_LAUNCH\"; then\n  printf '%s\\n' LoadState=loaded ActiveState=active SubState=running\n" +
+			"else\n  printf '%s\\n' LoadState=not-found\nfi\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	post := func(mode, target string) *httptest.ResponseRecorder {
+		return postCreation(t, server, "/api/sessions/"+scope.Slug+"/archive",
+			fmt.Sprintf(`{"mode":%q,"targetId":%q}`, mode, target), "application/json")
+	}
+	held := func(t *testing.T, response *httptest.ResponseRecorder, status int, reason string) {
+		t.Helper()
+		if response.Code != status || !strings.Contains(response.Body.String(), reason) {
+			t.Fatalf("Archive hold = %d %s", response.Code, response.Body)
+		}
+		if _, exists, _ := server.captureLifecycleOperation(scope.Slug); exists {
+			t.Fatal("refusal published an operation")
+		}
+		if _, err := os.Lstat(launch); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("refusal launched the Archive worker")
+		}
+	}
+	t.Run("operator and target", func(t *testing.T) {
+		services := server.config.SnajpagentNew
+		services.CheckOperator = nil
+		held(t, post("archived", page.LifecycleTargetID), http.StatusForbidden, "Request refused")
+		services.CheckOperator = allow
+		held(t, post("complete", page.LifecycleTargetID), http.StatusConflict, "schema 8")
+		held(t, post("archived", strings.Repeat("f", 64)), http.StatusConflict, "changed")
+	})
+	t.Run("conflicting journal", func(t *testing.T) {
+		dir := filepath.Join(scope.Workspace, "worktrees", ".locks")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		journal := filepath.Join(dir, scope.Slug+".revive.json")
+		if err := os.WriteFile(journal, []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Remove(journal); err != nil {
+				t.Error(err)
+			}
+		})
+		held(t, post("archived", page.LifecycleTargetID), http.StatusConflict, "revive is already in progress")
+	})
+	t.Run("reservations and bindings", func(t *testing.T) {
+		providerTestCatalog(t, new(Server), "http://127.0.0.1:1")
+		catalog, _, err := server.providerState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		path, err := codexproviders.StatePath(scope.UserStateRoot, scope.WorkspaceName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Error(err)
+			}
+		})
+		state := codexproviders.State{Schema: 4, Workspace: scope.WorkspaceName, Root: scope.Workspace,
+			Socket: server.config.CodexSocket, Active: "pool", BindingRevision: 1,
+			Bindings: map[string]codexproviders.SessionBinding{}, Workers: map[string]codexproviders.WorkerSelection{}}
+		for _, strategy := range []string{"", "scoped-v1"} {
+			state.Operation = &codexproviders.Operation{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+				Target: "openai", CatalogDigest: catalog.Digest, Phase: "applying", Stage: "preparing",
+				Strategy: strategy, Blockers: []string{}}
+			if strategy != "" {
+				state.Operation.Session = scope.Slug
+				state.Operation.Sessions = []string{scope.Slug}
+				state.Operation.Roots = map[string]string{scope.Slug: "fixture-codex-root"}
+			}
+			writeWorkerReaderJSON(t, path, state)
+			held(t, post("archived", page.LifecycleTargetID), http.StatusConflict, "provider transition is reserved")
+		}
+		state.Operation = nil
+		state.Bindings[scope.Slug] = codexproviders.SessionBinding{RootThreadID: "original-root",
+			Incarnation: strings.Repeat("b", 64), Revision: 1, Conversations: map[string]codexproviders.ConversationBinding{
+				"original-root": {Member: "lead", ThreadID: "child", Provider: "openai",
+					OperationID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", EvidenceDigest: strings.Repeat("c", 64)},
+			}}
+		writeWorkerReaderJSON(t, path, state)
+		held(t, post("archived", page.LifecycleTargetID), http.StatusConflict, "retained binding has no marked manifest")
+	})
+	t.Run("worker rechecks profile and target", func(t *testing.T) {
+		options := lifecycleOperationOptions{Mode: "archived", TargetID: page.LifecycleTargetID}
+		identity := server.hostProfile
+		server.hostProfile = hostProfileIdentity{}
+		err := server.executeLifecycleOperation(t.Context(), time.Second, scope.Slug, "archive", nil, options)
+		server.hostProfile = identity
+		if err == nil || !strings.Contains(err.Error(), "superseded workspace package") {
+			t.Fatalf("worker profile drift: %v", err)
+		}
+		options.TargetID = strings.Repeat("f", 64)
+		var changed *lifecycleTargetChangedError
+		if err := server.executeLifecycleOperation(t.Context(), time.Second, scope.Slug, "archive", nil, options); !errors.As(err, &changed) {
+			t.Fatalf("worker target drift: %v", err)
+		}
+		if _, err := os.Lstat(launch); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("worker dispatched after admission drift")
+		}
+	})
+
+	response := post("archived", page.LifecycleTargetID)
+	var accepted lifecycleOperation
+	if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &accepted) != nil ||
+		accepted.ReceiptID == "" || accepted.Options.JournalID == "" || !accepted.Managed || accepted.State != "running" {
+		t.Fatalf("mounted managed Archive = %d %s", response.Code, response.Body)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	var command []byte
+	for {
+		command, err = os.ReadFile(launch)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+			current, _, _ := server.captureLifecycleOperation(scope.Slug)
+			t.Fatalf("accepted Archive did not dispatch: %v, %s", err, current.Error)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	want := []string{"--", filepath.Join(fixture.lead.Spec.Descriptor.AppStorePath, "bin", "dev-session"),
+		"archive", scope.Slug, "--as-is", "--portal-authorized", "--portal-operation-id", accepted.Options.JournalID}
+	if !strings.HasSuffix(string(command), strings.Join(want, "\n")+"\n") ||
+		!strings.Contains(string(command), "--unit="+archiveUnit(accepted)+"\n") {
+		t.Fatalf("incorrect supervised Archive dispatch: %s", command)
+	}
+	fixture.request.OperationID = accepted.Options.JournalID
+	writeTerminalSnajpagentArchiveFixture(t, fixture, true)
+	if err := os.WriteFile(done, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	server.operationWG.Wait()
+	finished, ok, _ := server.captureLifecycleOperation(scope.Slug)
+	if !ok || finished.ReceiptID != accepted.ReceiptID || finished.State != "complete" {
+		t.Fatalf("managed Archive terminal receipt = %+v", finished)
+	}
+	stored, err := server.operationStore.loadReadOnly()
+	if err != nil || stored[scope.Slug].ReceiptID != accepted.ReceiptID || stored[scope.Slug].State != "complete" {
+		t.Fatalf("managed Archive terminal receipt was not persisted: %v", err)
+	}
+	archived, err := server.findLifecycleTracking(scope.Slug, "archive")
+	if err != nil || !archived.Archived || archived.ArchiveOperationID != accepted.Options.JournalID {
+		t.Fatalf("managed Archive terminal tracking = %+v, %v", archived, err)
+	}
+	if _, exists := server.archivePreparationFor(scope.Slug); exists {
+		t.Fatal("managed Archive used ordinary Codex preparation")
+	}
+	heldAgain := post("archived", accepted.Options.TargetID)
+	if heldAgain.Code != http.StatusConflict {
+		t.Fatalf("archived target accepted another Archive = %d", heldAgain.Code)
 	}
 }
 
