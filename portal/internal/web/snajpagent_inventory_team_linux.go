@@ -94,7 +94,9 @@ func (inv *retainedInventory) inspectCommunication() error {
 			continue
 		}
 		fact := inv.facts[ref.Session.Slug]
-		if fact == nil || fact.lead == nil || fact.lead.Phase != sessionlaunch.InputProved ||
+		if fact == nil || fact.lead == nil ||
+			(fact.lead.Phase != sessionlaunch.InputProved &&
+				(fact.record == nil || fact.record.Request.WholeFork == nil || !matchesWholeForkLead(*fact.record, *fact.lead))) ||
 			fact.lead.Binding.SessionIncarnation != ref.Session.Incarnation || fact.lead.Spec.LeadIncarnation != ref.Incarnation ||
 			fact.lead.Owner.SessionID != ref.NativeID || inv.drains != nil && cut.Active {
 			return retainedInventoryUnsafe

@@ -188,13 +188,9 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	if err != nil {
 		return sample, err
 	}
-	var forkOrigin *history.ForkPageOrigin
-	if fork := retained.receipt.Request.Fork; fork != nil {
-		origin, err := snajpagentForkPageOrigin(*fork)
-		if err != nil {
-			return sample, err
-		}
-		forkOrigin = &origin
+	forkOrigin, err := retainedForkPageOrigin(retained.receipt, "lead")
+	if err != nil {
+		return sample, err
 	}
 	proof := retained.admission
 	installed := s.config.SnajpagentNew
@@ -421,6 +417,7 @@ func (s *Server) openSnajpagentArchiveLead(ctx context.Context, scope Snajpagent
 		lead, err = OpenSnajpagentTeamLead(ctx, scope, binding, frozen, access.team.verify)
 	}
 	if err != nil || lead.Spec.Worker.ManagedNewV1 == "" ||
+		!matchesWholeForkBinding(input.WholeFork, lead.Binding, true) ||
 		s.requireSnajpagentWriter(ctx, lead.Spec.Descriptor.AppStorePath) != nil || lead.Spec.WorkspaceUID == 0 ||
 		lead.Spec.WorkspaceUID != uint32(os.Geteuid()) ||
 		lead.Spec.InstanceDirectory != filepath.Join(services.hostRoot, "instances", lead.Spec.Descriptor.InstanceID) ||
@@ -452,6 +449,10 @@ func (s *Server) openSnajpagentArchiveLead(ctx context.Context, scope Snajpagent
 
 func snajpagentArchiveOriginSupported(receipt snajpagentCreationReceipt, qualified bool) bool {
 	request := receipt.Request
+	if request.WholeFork != nil {
+		whole, err := supervisor.ReadNativeWholeForkMarker(request.WholeFork.DestinationApp)
+		return qualified && receipt.Schema == snajpagentWholeForkReceiptSchema && err == nil && whole
+	}
 	if request.Fork != nil {
 		return qualified && receipt.Schema == snajpagentForkReceiptSchema
 	}
@@ -731,6 +732,7 @@ type snajpagentArchiveWriterIdle struct {
 	initial            sessionview.Receipt
 	startup            sessionview.StartupAnchor
 	fork               *history.ForkPageOrigin
+	memberDirect       func(context.Context, uint64) (*history.MemberDirectInputs, error)
 	settled            stop.Settled
 	last               uint64
 	worker             supervisor.WorkerRequest
@@ -782,7 +784,7 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 	pin, err := services.open(ctx, pool, snajpagentProtectedSourceRequest{
 		dotdir: dotdir, executable: executable, cgroup: group, owner: writer.owner, ref: writer.ref,
 		policyRevision: "protected-pairs-v1", initialID: writer.initial.RequestID, initialSequence: writer.initial.Sequence, paging: true, turns: services.turns,
-		fork: writer.fork, startup: writer.startup, continuity: continuity,
+		fork: writer.fork, startup: writer.startup, continuity: continuity, memberDirect: writer.memberDirect,
 	})
 	if pin.close != nil {
 		defer pin.close()
@@ -820,9 +822,15 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 	if !ok || check(ctx) != nil || writer.emptyQueue && writer.queueCut == nil && services.queueEmpty(ctx, pin.snapshot, group, check) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
-	page, err := pin.source.ReadHistoryPage(ctx, history.PageRequest{Target: writer.ref, Watermark: bound, Before: bound.Sequence + 1})
-	if err != nil || page.Target != writer.ref || page.Watermark != bound || !services.turns && (len(page.Rows) == 0 || len(page.Rows)%2 != 0) {
-		return zero, sessionlaunch.ErrHeld
+	if !writer.continuity.ForkOrigin.Role.IsZero() {
+		if writer.fork == nil || proveWholeForkArchiveIdle(ctx, writer, pin) != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
+	} else {
+		page, err := pin.source.ReadHistoryPage(ctx, history.PageRequest{Target: writer.ref, Watermark: bound, Before: bound.Sequence + 1})
+		if err != nil || page.Target != writer.ref || page.Watermark != bound || !services.turns && (len(page.Rows) == 0 || len(page.Rows)%2 != 0) {
+			return zero, sessionlaunch.ErrHeld
+		}
 	}
 	pool.Close()
 	if reopen(ctx) != nil {

@@ -5,6 +5,7 @@ import (
 	"reflect"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 
@@ -103,17 +104,9 @@ func openSnajpagentArchivedPredecessor(ctx context.Context, scope SnajpagentRece
 	return controller.ArchivedLead(ctx, original, archive.resumeArchive())
 }
 
-func loadSnajpagentMemberWriterContinuity(ctx context.Context, scope SnajpagentReceiptScope,
-	lead sessionlaunch.LeadCustody, member teamruntime.SnajpagentRosterMember, first, current teamruntime.SnajpagentReadyMember,
-	archive *SnajpagentArchiveRecord,
-) (sessionlaunch.WriterContinuity, error) {
-	controller := snajpagentContinuityController(scope)
-	return resolveSnajpagentMemberContinuity(ctx, &controller, lead, member, first, current, archive)
-}
-
 func resolveSnajpagentMemberContinuity(ctx context.Context, controller *sessionlaunch.Controller,
 	lead sessionlaunch.LeadCustody, member teamruntime.SnajpagentRosterMember, first, current teamruntime.SnajpagentReadyMember,
-	archive *SnajpagentArchiveRecord,
+	archive *SnajpagentArchiveRecord, roles ...ownerlaunch.ForkRoleRef,
 ) (sessionlaunch.WriterContinuity, error) {
 	if member.Ready == nil || first.FirstInput != current.FirstInput || !reflect.DeepEqual(first.Startup, current.Startup) {
 		return sessionlaunch.WriterContinuity{}, sessionlaunch.ErrHeld
@@ -130,11 +123,20 @@ func resolveSnajpagentMemberContinuity(ctx context.Context, controller *sessionl
 		return inputdelivery.Digest(proof)
 	}
 	return controller.ReadMemberWriterContinuity(ctx, lead, from, first.WorkerRef, first.Worker, current.Worker, current.WorkerRef,
-		first.FirstInput, member.Ready.BindingRevision, digest, first.Startup)
+		first.FirstInput, member.Ready.BindingRevision, digest, first.Startup, roles...)
 }
 
 func readSnajpagentMemberContinuity(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody,
 	roster teamruntime.SnajpagentRoster, store *inputdelivery.ManagedStore, address string, archive *SnajpagentArchiveRecord,
+	accepted ...*snajpagentWholeForkRequest,
+) (sessionlaunch.WriterContinuity, error) {
+	controller := snajpagentContinuityController(scope)
+	return readSnajpagentMemberContinuityWith(ctx, &controller, scope, lead, roster, store, address, archive, accepted...)
+}
+
+func readSnajpagentMemberContinuityWith(ctx context.Context, controller *sessionlaunch.Controller, scope SnajpagentReceiptScope,
+	lead sessionlaunch.LeadCustody, roster teamruntime.SnajpagentRoster, store *inputdelivery.ManagedStore, address string,
+	archive *SnajpagentArchiveRecord, accepted ...*snajpagentWholeForkRequest,
 ) (sessionlaunch.WriterContinuity, error) {
 	for _, member := range roster.Members {
 		if member.Selection.Address != address {
@@ -145,9 +147,37 @@ func readSnajpagentMemberContinuity(ctx context.Context, scope SnajpagentReceipt
 		if firstErr != nil || currentErr != nil {
 			return sessionlaunch.WriterContinuity{}, sessionlaunch.ErrHeld
 		}
-		return loadSnajpagentMemberWriterContinuity(ctx, scope, lead, member, first, current, archive)
+		var fork *snajpagentWholeForkRequest
+		if len(accepted) == 1 {
+			fork = accepted[0]
+		} else {
+			var digest string
+			if archive != nil {
+				digest = archive.Sample.ReceiptSHA256
+			}
+			var err error
+			fork, err = readWholeForkForCustody(scope, lead, digest)
+			if err != nil {
+				return sessionlaunch.WriterContinuity{}, err
+			}
+		}
+		return resolveSnajpagentRetainedMemberContinuity(ctx, controller, store, lead, member, first, current, archive, fork)
 	}
 	return sessionlaunch.WriterContinuity{}, sessionlaunch.ErrHeld
+}
+
+func resolveSnajpagentRetainedMemberContinuity(ctx context.Context, controller *sessionlaunch.Controller, store *inputdelivery.ManagedStore,
+	lead sessionlaunch.LeadCustody, member teamruntime.SnajpagentRosterMember, first, current teamruntime.SnajpagentReadyMember,
+	archive *SnajpagentArchiveRecord, fork *snajpagentWholeForkRequest,
+) (sessionlaunch.WriterContinuity, error) {
+	role, err := wholeForkMemberRole(ctx, store, lead, member, first, fork)
+	if err != nil {
+		return sessionlaunch.WriterContinuity{}, err
+	}
+	if role != nil {
+		return resolveSnajpagentMemberContinuity(ctx, controller, lead, member, first, current, archive, role.Ref)
+	}
+	return resolveSnajpagentMemberContinuity(ctx, controller, lead, member, first, current, archive)
 }
 
 // VerifyReadyMember acquires the ordinary live scope before using this proof.
@@ -166,5 +196,10 @@ func (op *SnajpagentTeamScope) memberWriterContinuity(ctx context.Context, addre
 	if err != nil {
 		return sessionlaunch.WriterContinuity{}, err
 	}
-	return loadSnajpagentMemberWriterContinuity(ctx, op.config.Scope, op.Custody, member, first, current, nil)
+	fork, err := readWholeForkForCustody(op.config.Scope, op.Custody, "")
+	if err != nil {
+		return sessionlaunch.WriterContinuity{}, err
+	}
+	controller := snajpagentContinuityController(op.config.Scope)
+	return resolveSnajpagentRetainedMemberContinuity(ctx, &controller, store, op.Custody, member, first, current, nil, fork)
 }

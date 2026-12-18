@@ -411,18 +411,18 @@ func (op *SnajpagentTeamScope) deliverMemberReport(ctx context.Context, helper s
 	if proof.Worker.PreviousOwner != (ownerlaunch.Owner{}) {
 		controller := snajpagentContinuityReadController(op.config.Scope)
 		leadContinuity, err := controller.ReadWriterContinuity(ctx, op.Custody, nil)
-		original, originalErr := teamruntime.ReadSnajpagentReadyMember(ctx, store, lead.Session, member)
-		if err != nil || originalErr != nil {
+		if err != nil {
 			return supervisor.MemberReportUnknown
 		}
-		memberContinuity, err := resolveSnajpagentMemberContinuity(ctx, &controller, op.Custody, member, original, proof, nil)
+		memberContinuity, err := readSnajpagentMemberContinuityWith(ctx, &controller, op.config.Scope, op.Custody,
+			*op.Roster, store, worker.Member, nil)
 		if err != nil || len(memberContinuity.Intervals) == 0 {
 			return supervisor.MemberReportUnknown
 		}
 		originalHost := memberContinuity.Intervals[0].Supervisor
 		for _, issuer := range leadContinuity.Intervals {
 			if issuer.Supervisor == originalHost && issuer.Outgoing != nil {
-				admission.report.Predecessors = &teamruntime.SnajpagentReportPredecessors{Lead: issuer.Owner, Member: original.Worker.Owner}
+				admission.report.Predecessors = &teamruntime.SnajpagentReportPredecessors{Lead: issuer.Owner, Member: memberContinuity.Intervals[0].Owner}
 				break
 			}
 		}

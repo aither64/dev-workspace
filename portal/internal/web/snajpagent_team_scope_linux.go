@@ -360,5 +360,16 @@ func (s *Server) snajpagentTeamLifecycleControls(ctx context.Context, bindings s
 		func(_ context.Context, original, current session.BackendBinding) error {
 			return roster.VerifyBinding(original, current)
 		})
-	return err == nil && lead.Phase == sessionlaunch.InputProved && reflect.DeepEqual(lead.Binding, binding)
+	if err != nil || !reflect.DeepEqual(lead.Binding, binding) {
+		return false
+	}
+	if lead.Phase == sessionlaunch.InputProved {
+		return true
+	}
+	scope := SnajpagentReceiptScope{WorkspaceName: s.config.WorkspaceName, Workspace: bindings.Workspace,
+		UserStateRoot: bindings.Root, Slug: binding.Slug}
+	receipt, _, err := readSnajpagentLifecycleReceipt(scope)
+	return err == nil && lead.Phase == sessionlaunch.ForkProved && receipt.ReceiptID == binding.CreationReceiptID &&
+		receipt.Request.WholeFork != nil && matchesSnajpagentLeadCommitment(lead, receipt) &&
+		matchesWholeForkBinding(receipt.Request.WholeFork, binding, true) && matchesSnajpagentFullLifecycleRoster(receipt, roster)
 }

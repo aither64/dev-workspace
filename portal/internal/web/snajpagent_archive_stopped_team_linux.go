@@ -130,9 +130,16 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 	if err == nil {
 		lead, err = openSnajpagentArchivedPredecessor(ctx, scope, lead, record)
 	}
-	if err != nil || lead.Phase != sessionlaunch.InputProved || lead.Owner != sample.Owner || lead.Worker != sample.Worker.Worker ||
+	sequence, operation, originErr := lead.Origin()
+	phase := sessionlaunch.InputProved
+	if receipt.Request.WholeFork != nil {
+		phase = sessionlaunch.ForkProved
+	}
+	if err != nil || originErr != nil || lead.Phase != phase || lead.Owner != sample.Owner || lead.Worker != sample.Worker.Worker ||
 		lead.Supervisor != sample.Worker.Host || inputdelivery.Digest(lead) != sample.ReadySHA256 ||
-		lead.Input.RequestID != sample.InitialRequestID || lead.Input.Sequence != sample.InitialSequence ||
+		operation != sample.InitialRequestID || sequence != sample.InitialSequence ||
+		!matchesWholeForkBinding(receipt.Request.WholeFork, lead.Binding, true) ||
+		coldRead && receipt.Request.WholeFork != nil ||
 		lead.Spec.Descriptor.AppStorePath != config.PackageRoot || !record.matchesProvider(lead.Spec.Worker) {
 		return sessionlaunch.ErrHeld
 	}
@@ -187,8 +194,12 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		return err
 	}
 	if !coldRead && installed.ManagedSessionV1 {
+		origin, err := retainedForkPageOrigin(receipt, "lead")
+		if err != nil {
+			return err
+		}
 		if err := proveSnajpagentStoppedProtectedPage(ctx, archiveCommunicationRef(sample), sample.Journal, continuity,
-			sample.InitialSequence, sample.InitialRequestID, nil, pageCheck); err != nil {
+			sample.InitialSequence, sample.InitialRequestID, origin, pageCheck); err != nil {
 			return err
 		}
 		store, err := openSnajpagentArchiveDelivery(ctx, scope, 2, pageCheck)
@@ -198,19 +209,23 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		readErr := func() error {
 			for i, m := range record.Cohort.Members {
 				address := m.Worker.Worker.Member
-				writers, err := readSnajpagentMemberContinuity(ctx, scope, lead, roster, store, address, &record)
+				writers, err := readSnajpagentMemberContinuity(ctx, scope, lead, roster, store, address, &record, receipt.Request.WholeFork)
 				if err != nil {
 					return err
 				}
 				ref := archiveCommunicationRef(sample)
 				cut := record.Cohort.memberCut(i)
 				ref.Member, ref.Incarnation, ref.NativeID = address, m.Worker.Worker.MemberIncarnation, cut.Owner.SessionID
-				receipt := SnajpagentReceiptAdmission{ExpectedReceiptID: sample.ReceiptID, ExpectedReceiptSHA256: sample.ReceiptSHA256}
-				inputs, err := readSnajpagentMemberDirectInputs(ctx, store, ref, writers, cut.Sequence, receipt)
+				admission := SnajpagentReceiptAdmission{ExpectedReceiptID: sample.ReceiptID, ExpectedReceiptSHA256: sample.ReceiptSHA256}
+				inputs, err := readSnajpagentMemberDirectInputs(ctx, store, ref, writers, cut.Sequence, admission)
 				if err != nil {
 					return err
 				}
-				if err := proveSnajpagentStoppedProtectedPage(ctx, ref, cut, writers, m.FirstInput.Sequence, m.FirstInput.RequestID, nil, pageCheck, inputs); err != nil {
+				origin, err := retainedForkPageOrigin(receipt, address)
+				if err != nil {
+					return err
+				}
+				if err := proveSnajpagentStoppedProtectedPage(ctx, ref, cut, writers, m.FirstInput.Sequence, m.FirstInput.RequestID, origin, pageCheck, inputs); err != nil {
 					return err
 				}
 			}
@@ -415,13 +430,19 @@ func checkSnajpagentArchiveCohortAttempts(ctx context.Context, scope SnajpagentR
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
 	caller := (&SnajpagentTeamScope{Custody: lead}).leadCaller()
-	return checkArchiveTeamAttemptCut(ctx, store, team.roster, caller, record, &archiveTeamContinuity{controller: &controller, lead: lead, proof: continuity})
+	fork, err := readWholeForkForCustody(scope, lead, sample.ReceiptSHA256)
+	if err != nil {
+		return err
+	}
+	return checkArchiveTeamAttemptCut(ctx, store, team.roster, caller, record, &archiveTeamContinuity{
+		controller: &controller, lead: lead, proof: continuity, fork: fork})
 }
 
 type archiveTeamContinuity struct {
 	controller *sessionlaunch.Controller
 	lead       sessionlaunch.LeadCustody
 	proof      sessionlaunch.WriterContinuity
+	fork       *snajpagentWholeForkRequest
 }
 
 func checkArchiveTeamAttemptCut(ctx context.Context, store *inputdelivery.ManagedStore, roster teamruntime.SnajpagentRoster,
@@ -454,7 +475,8 @@ func checkArchiveTeamAttemptCut(ctx context.Context, store *inputdelivery.Manage
 			if err != nil {
 				return err
 			}
-			proof, err = resolveSnajpagentMemberContinuity(ctx, source.controller, source.lead, m, original, ready, &record)
+			proof, err = resolveSnajpagentRetainedMemberContinuity(ctx, source.controller, store, source.lead,
+				m, original, ready, &record, source.fork)
 			if err != nil {
 				return err
 			}

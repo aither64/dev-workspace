@@ -172,8 +172,8 @@ func matchesSnajpagentTracking(summary *session.Summary, receipt snajpagentCreat
 	}
 	request := receipt.Request
 	forkedFrom, goalSHA, initialSent := "", planDigest(request.InitialInput.Text), phase == "ready"
-	if request.Fork != nil {
-		forkedFrom, goalSHA, initialSent = request.Fork.SourceSlug, "", false
+	if source := receipt.retainedForkSource(); source != "" {
+		forkedFrom, goalSHA, initialSent = source, "", false
 	}
 	return !summary.Archived && summary.Root == "work" && summary.Workspace == receipt.Workspace && summary.Lifecycle == "active" &&
 		summary.ForkedFrom == forkedFrom && summary.Sensitive == request.Sensitive && summary.Backend != nil &&

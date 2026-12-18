@@ -640,14 +640,13 @@ func proveSnajpagentTerminalLeadPage(ctx context.Context, scope SnajpagentReceip
 	var fork *history.ForkPageOrigin
 	if lead.Phase == sessionlaunch.ForkProved {
 		receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
-		if err != nil || planDigest(string(raw)) != sample.ReceiptSHA256 || receipt.Request.Fork == nil || !matchesSnajpagentLeadCommitment(lead, receipt) {
+		if err != nil || planDigest(string(raw)) != sample.ReceiptSHA256 || receipt.retainedForkSource() == "" || !matchesSnajpagentLeadCommitment(lead, receipt) {
 			return sessionlaunch.ErrHeld
 		}
-		origin, err := snajpagentForkPageOrigin(*receipt.Request.Fork)
+		fork, err = retainedForkPageOrigin(receipt, "lead")
 		if err != nil {
 			return err
 		}
-		fork = &origin
 	}
 	writers, err := loadSnajpagentLeadWriterContinuity(ctx, scope, lead, &record)
 	if err != nil {
@@ -664,8 +663,12 @@ func proveSnajpagentStoppedProtectedPage(ctx context.Context, ref agentbackend.C
 	var err error
 	policy := "protected-pairs-v1"
 	var startup sessionview.StartupAnchor
+	role := writers.ForkOrigin.Role
+	if !role.IsZero() && (fork == nil || fork.RoleRef() != role) {
+		return sessionlaunch.ErrHeld
+	}
 	if writers.Startup != nil {
-		if fork != nil || sequence != 0 || operation != "" {
+		if (fork != nil) != !role.IsZero() || sequence != 0 || operation != "" {
 			return sessionlaunch.ErrHeld
 		}
 		startup = *writers.Startup
@@ -705,7 +708,11 @@ func proveSnajpagentStoppedProtectedPage(ctx context.Context, ref agentbackend.C
 		return err
 	}
 	defer reader.Close()
-	if _, err := reader.ReadPage(ctx, id, ""); err != nil {
+	if !role.IsZero() {
+		if err := proveWholeForkPages(ctx, reader.Reader, id); err != nil {
+			return err
+		}
+	} else if _, err := reader.ReadPage(ctx, id, ""); err != nil {
 		return err
 	}
 	return reader.Recheck(ctx)

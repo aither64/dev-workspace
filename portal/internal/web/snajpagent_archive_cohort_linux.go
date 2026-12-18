@@ -16,6 +16,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -464,6 +465,10 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 	if err != nil {
 		return resultCohort, zeroPlan, err
 	}
+	fork, err := readWholeForkForCustody(scope, lead, leadSample.ReceiptSHA256)
+	if err != nil || !matchesWholeForkBinding(fork, lead.Binding, true) {
+		return resultCohort, zeroPlan, sessionlaunch.ErrHeld
+	}
 	roleProofs := make(map[string]teamruntime.SnajpagentLifecycleMember, len(roster.Members))
 	cuts := map[string]ownerlaunch.StoppedJournalSnapshot{"lead": leadSample.Journal}
 	for i, m := range roster.Members {
@@ -514,7 +519,20 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		}
 		ref := agentbackend.ConversationRef{Session: roster.Scope(), Backend: snajpagentNewBackend,
 			Member: m.Selection.Address, Incarnation: m.Incarnation, NativeID: ready.Worker.Owner.SessionID}
-		continuity, err := resolveSnajpagentMemberContinuity(ctx, &controller, lead, m, original, ready, nil)
+		role, err := wholeForkMemberRole(ctx, store, lead, m, original, fork)
+		if err != nil {
+			return resultCohort, zeroPlan, err
+		}
+		var roles []ownerlaunch.ForkRoleRef
+		var forkPage *history.ForkPageOrigin
+		if role != nil {
+			page, err := history.NewForkRolePageOrigin(role.Ref, role.Seed)
+			if err != nil {
+				return resultCohort, zeroPlan, err
+			}
+			roles, forkPage = append(roles, role.Ref), &page
+		}
+		continuity, err := resolveSnajpagentMemberContinuity(ctx, &controller, lead, m, original, ready, nil, roles...)
 		if err != nil {
 			return resultCohort, zeroPlan, err
 		}
@@ -526,6 +544,9 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		if ready.Startup != nil {
 			startup, last = *ready.Startup, ready.Startup.Sequence
 		}
+		if forkPage != nil {
+			last = 2
+		}
 		if previous != nil {
 			if !previous.Members[i].matchesOrigin(ready.FirstInput, ready.Startup) {
 				return resultCohort, zeroPlan, sessionlaunch.ErrHeld
@@ -536,9 +557,15 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 			}
 		}
 		writer := snajpagentArchiveWriterIdle{dotdir: worker.Native.Dotdir, executable: executable, owner: ready.Worker.Owner,
-			ref: ref, initial: ready.FirstInput, startup: startup, last: last, worker: worker.Request,
+			ref: ref, initial: ready.FirstInput, startup: startup, last: last, worker: worker.Request, fork: forkPage,
 			directModel: providerconfig.Model{ID: m.Selection.Model, Effort: m.Selection.Effort},
 			emptyQueue:  true, queueCut: queueCut, continuity: continuity}
+		if forkPage != nil {
+			admission := SnajpagentReceiptAdmission{ExpectedReceiptID: leadSample.ReceiptID, ExpectedReceiptSHA256: leadSample.ReceiptSHA256}
+			writer.memberDirect = func(ctx context.Context, through uint64) (*history.MemberDirectInputs, error) {
+				return readSnajpagentMemberDirectInputs(ctx, store, ref, continuity, through, admission)
+			}
+		}
 		cut, err := verifySnajpagentArchiveWriterIdle(ctx, services, writer, verifyHost, check, reopen, verifyLocal)
 		if err != nil {
 			return SnajpagentArchiveCohort{}, zeroPlan, err

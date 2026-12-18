@@ -160,7 +160,7 @@ func (s *Server) checkSnajpagentRetainedLaunch(ctx context.Context, scope Snajpa
 		worker.ConfigDigest != receipt.Snajpagent.ConfigDigest || worker.IRCControl != (receipt.Snajpagent.IRCControlVersion != 0) ||
 		!matchesSnajpagentNewTeamWorker(worker, receipt.Request.Team) ||
 		worker.GoalPolicyV1 != receipt.Snajpagent.GoalPolicyV1 ||
-		worker.AllowPrimarySelection && (receipt.Request.Team != nil || receipt.Request.Fork != nil) ||
+		worker.AllowPrimarySelection && (receipt.Request.Team != nil || receipt.retainedForkSource() != "") ||
 		!receipt.Snajpagent.matchesProvider(worker) || receipt.Snajpagent.FixedPrimarySelection != worker.FixedPrimarySelection ||
 		worker.NativeTeamFallback && (installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil) ||
 		worker.NativeDirect && installed.checkDirectProvider(ctx) != nil ||
@@ -168,13 +168,22 @@ func (s *Server) checkSnajpagentRetainedLaunch(ctx context.Context, scope Snajpa
 		worker.IRCControl && (installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) {
 		return sessionlaunch.ErrHeld
 	}
-	if fork := receipt.Request.Fork; fork != nil {
+	if fork := receipt.Request.WholeFork; fork != nil {
+		role := fork.role("lead")
+		if sample.InitialSequence != 2 || role == nil || role.Ref.Child != launch.Owner.SessionID ||
+			fork.DestinationApp != launch.Predecessor.Host.Descriptor.AppStorePath ||
+			!worker.Fork.IsZero() ||
+			!(worker.Action == supervisor.WorkerStart && worker.ForkRole == role.Ref ||
+				worker.Action == supervisor.WorkerResume && worker.ForkRole.IsZero()) {
+			return sessionlaunch.ErrHeld
+		}
+	} else if fork := receipt.Request.Fork; fork != nil {
 		if sample.InitialSequence != 2 || worker.AllowPrimarySelection || worker.IRCControl ||
 			!(worker.Action == supervisor.WorkerStart && worker.Fork == fork.Seed ||
 				worker.Action == supervisor.WorkerResume && worker.Fork.IsZero()) {
 			return sessionlaunch.ErrHeld
 		}
-	} else if !worker.Fork.IsZero() {
+	} else if !worker.Fork.IsZero() || !worker.ForkRole.IsZero() {
 		return sessionlaunch.ErrHeld
 	}
 	commitment, err := receipt.managedCommitment()
@@ -342,7 +351,10 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 			func(ctx context.Context, original, current session.BackendBinding) error {
 				teamRead.original = original
 				return teamRead.verify(ctx, original, current)
-			}, snajpagentCreationReceipt.hasInitialInput)
+			}, func(receipt snajpagentCreationReceipt) bool {
+				return receipt.hasInitialInput() ||
+					receipt.Request.WholeFork != nil && snajpagentArchiveOriginSupported(receipt, installed.ManagedSessionV1)
+			})
 	}
 	if err != nil {
 		return zero, sessionlaunch.ErrHeld
@@ -605,6 +617,7 @@ func newSnajpagentManagedResume(operation string, predecessor sessionlaunch.Lead
 	next.Worker.ID, next.Worker.Action, next.Worker.Name = workerID.String(), supervisor.WorkerResume, ""
 	next.Worker.SessionID, next.Worker.PreviousRequestID = predecessor.Owner.SessionID, predecessor.Spec.Worker.ID
 	next.Worker.Fork = ownerlaunch.ForkSeed{}
+	next.Worker.ForkRole = ownerlaunch.ForkRoleRef{}
 	next.Worker.ManagedResume = supervisor.ManagedResumeProjection{Predecessor: sample.Worker,
 		Owner: sample.Owner, ReadySHA256: sample.ReadySHA256, Cut: cut}
 	return sessionlaunch.ManagedResumeSpec{OperationID: operation, Spec: next}, nil

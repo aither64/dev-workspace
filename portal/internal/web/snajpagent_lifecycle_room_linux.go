@@ -156,6 +156,19 @@ func snajpagentLifecycleRoomOwners(ctx context.Context, scope SnajpagentReceiptS
 		return zero, err
 	}
 	defer func() { result = errors.Join(result, store.Close(context.WithoutCancel(ctx))) }()
+	var receiptSHA string
+	if record != nil {
+		receiptSHA = record.Sample.ReceiptSHA256
+	}
+	fork, err := readWholeForkForCustody(scope, lead, receiptSHA)
+	if err != nil {
+		return zero, err
+	}
+	if fork != nil {
+		if err := verifyWholeForkCohort(ctx, store, lead, roster, fork); err != nil {
+			return zero, err
+		}
+	}
 	grant := supervisor.IRCRoomGrant{Endpoint: snajpagentTeamIRCEndpoint(roster), Owners: []supervisor.IRCRoomOwner{{Ref: lead.Worker, Owner: lead.Owner}}}
 	for i, m := range roster.Members {
 		ready, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, roster.Scope(), m, lead)
@@ -186,8 +199,14 @@ func matchesSnajpagentFullLifecycleRoster(receipt snajpagentCreationReceipt, ros
 			m.CatalogDigest != team.Preset.CatalogDigest {
 			return false
 		}
+		if fork := receipt.Request.WholeFork; fork != nil {
+			role := fork.role(m.Selection.Address)
+			if role == nil || role.Ref.Child != m.Ready.SessionID || m.Ready.InputID != "" || m.PackageRoot != fork.DestinationApp {
+				return false
+			}
+		}
 	}
-	return true
+	return receipt.Request.WholeFork == nil || len(receipt.Request.WholeFork.Roles) == len(roster.Members)+1
 }
 
 // A retry with an installed successor grant still proves the same archived

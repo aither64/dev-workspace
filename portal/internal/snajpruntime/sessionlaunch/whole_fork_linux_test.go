@@ -133,6 +133,16 @@ func testWholeForkTeamReopen(t *testing.T, c *Controller, spec Spec, p *peers, p
 	if err != nil || lead.Phase != ForkProved || lead.forkOrigin.Role != spec.Worker.ForkRole {
 		t.Fatalf("Full lost its admitted lead role: %v", err)
 	}
+	retained, err := InspectRetained(ctx, c.Bindings, spec.Descriptor.Slug, verifyTeam)
+	forkRole, roleErr := retained.ForkRole()
+	if err != nil || roleErr != nil || forkRole != spec.Worker.ForkRole || !reflect.DeepEqual(retained.Binding, binding) {
+		t.Fatalf("inventory did not preserve the exact Full cohort and lead role: %v, %v", err, roleErr)
+	}
+	if _, err := InspectRetained(ctx, c.Bindings, spec.Descriptor.Slug, func(context.Context, session.BackendBinding, session.BackendBinding) error {
+		return ErrConflict
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("inventory ignored the rejected cohort: %v", err)
+	}
 	if _, err := cold(c).OpenLead(ctx, spec.creationRef(), binding, permitCustodyRead); !errors.Is(err, ErrConflict) {
 		t.Fatalf("Solo reader admitted Full suffix: %v", err)
 	}

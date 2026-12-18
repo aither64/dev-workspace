@@ -61,7 +61,7 @@ func runSnajpagentTeamAttach(ctx context.Context, args snajpagentAttachOptions, 
 		}
 	}()
 	lead := op.Custody
-	if op.Roster == nil || !reflect.DeepEqual(lead.Binding, binding) {
+	if op.Roster == nil || !reflect.DeepEqual(lead.Binding, binding) || op.VerifyWholeForkAttach(ctx) != nil {
 		return leadattach.ErrHeld
 	}
 	owner, dotdir := lead.Owner, filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir")

@@ -29,11 +29,10 @@ func InspectRetained(ctx context.Context, bindings session.BackendBindingStore, 
 	}
 	binding, err := controller.retainedBinding(spec, record)
 	if err != nil {
-		if !errors.Is(err, ErrConflict) || record.Phase != InputProved || record.Owner == nil ||
-			binding.Revision <= 3 || verifyTeam == nil {
+		if !errors.Is(err, ErrConflict) || binding.Revision <= 3 || verifyTeam == nil {
 			return LeadCustody{}, err
 		}
-		if err := verifyTeam(ctx, readyBinding(spec, *record.Owner), binding); err != nil {
+		if err := record.verifyTeamBinding(ctx, binding, verifyTeam); err != nil {
 			return LeadCustody{}, err
 		}
 	}

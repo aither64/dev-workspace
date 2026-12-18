@@ -134,6 +134,12 @@ func openSnajpagentLeadCustody(ctx context.Context, scope SnajpagentReceiptScope
 	if qualifies != nil && !qualifies(retained.receipt) {
 		return zero, sessionlaunch.ErrHeld
 	}
+	if fork := retained.receipt.Request.WholeFork; fork != nil {
+		if !matchesWholeForkBinding(fork, expectedBinding, false) ||
+			verifyTeam == nil && retained.receipt.Request.Team != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
+	}
 	if expectedBinding.Revision < 3 || (verifyTeam == nil && expectedBinding.Revision != 3) || expectedBinding.State != "ready" {
 		return zero, sessionlaunch.ErrHeld
 	}
@@ -197,7 +203,7 @@ func verifySnajpagentLeadOrigin(directory *os.File, inputName string, receipt sn
 		return sessionlaunch.ErrHeld
 	}
 	file, err := openRetainedSnajpagentFile(directory, inputName)
-	if receipt.Request.Fork != nil {
+	if receipt.retainedForkSource() != "" {
 		if file != nil {
 			_ = file.Close()
 		}
@@ -250,6 +256,12 @@ func matchesSnajpagentLeadCommitment(custody sessionlaunch.LeadCustody, receipt 
 	}
 	commitment := custody.Spec.Worker.ManagedNewV1
 	expected, err := receipt.managedCommitment()
+	if receipt.Request.WholeFork != nil {
+		return err == nil && commitment == expected && matchesWholeForkLead(receipt, custody)
+	}
+	if !custody.Spec.Worker.ForkRole.IsZero() {
+		return false
+	}
 	if fork := receipt.Request.Fork; fork != nil {
 		worker := custody.Spec.Worker
 		return err == nil && commitment == expected &&

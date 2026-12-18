@@ -301,8 +301,8 @@ func decodeSnajpagentArchivedRecord(data []byte, workspace, slug, operation stri
 
 func matchesSnajpagentArchivedTracking(summary *session.Summary, receipt snajpagentCreationReceipt, operation string) bool {
 	forkedFrom, goalSHA, initialSent := "", planDigest(receipt.Request.InitialInput.Text), true
-	if fork := receipt.Request.Fork; fork != nil {
-		forkedFrom, goalSHA, initialSent = fork.SourceSlug, "", false
+	if source := receipt.retainedForkSource(); source != "" {
+		forkedFrom, goalSHA, initialSent = source, "", false
 	}
 	return summary != nil && summary.Archived && summary.Terminal && summary.Root == "archive" &&
 		summary.Workspace == receipt.Workspace && summary.Lifecycle == "archived" && summary.Schema == 8 &&
@@ -519,6 +519,9 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 	if err != nil {
 		return nil, err
 	}
+	if !matchesWholeForkBinding(retained.receipt.Request.WholeFork, full, true) {
+		return nil, sessionlaunch.ErrHeld
+	}
 	if verifySnajpagentLeadOrigin(retained.directory, snajpagentInitialInputName(retained.receipt), retained.receipt, original, binding, original.Owner) != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
@@ -583,12 +586,9 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 			return proof, errors.Join(readErr, store.Close(context.WithoutCancel(ctx)))
 		}
 	}
-	if fork := retained.receipt.Request.Fork; fork != nil {
-		origin, err := snajpagentForkPageOrigin(*fork)
-		if err != nil {
-			return nil, err
-		}
-		archived.leadFork = &origin
+	archived.leadFork, err = retainedForkPageOrigin(retained.receipt, "lead")
+	if err != nil {
+		return nil, err
 	}
 	if checkFrozen(ctx) != nil {
 		return nil, sessionlaunch.ErrHeld

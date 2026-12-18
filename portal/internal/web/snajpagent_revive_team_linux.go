@@ -108,8 +108,15 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 }
 
 func matchesSnajpagentRetainedFullPreset(menu *providerconfig.LaunchMenu, current teamruntime.Preset, receipt snajpagentCreationReceipt) bool {
+	saved := receipt.Request.Team.Preset
+	if receipt.Request.WholeFork != nil {
+		// The receipt and frozen roster own the inherited seat settings. The
+		// installed preset proves the same catalogue policy on reopen.
+		return saved.ID == current.ID && saved.CatalogDigest == current.CatalogDigest && saved.TeamDigest == current.TeamDigest &&
+			(!receipt.Snajpagent.NativeDirect || snajpagentDirectPresetSelection(menu, saved, receipt.Snajpagent.DaybreakPreset != "") == nil)
+	}
 	current, err := snajpagentResolveStartingRoles(current, receipt.Snajpagent, receipt.Request.Model, receipt.Request.Effort)
-	if err != nil || !reflect.DeepEqual(current, receipt.Request.Team.Preset) {
+	if err != nil || !reflect.DeepEqual(current, saved) {
 		return false
 	}
 	return !receipt.Snajpagent.NativeDirect || snajpagentDirectPresetSelection(menu, current, receipt.Snajpagent.DaybreakPreset != "") == nil
@@ -136,6 +143,17 @@ func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope Sn
 	installed := s.config.SnajpagentNew
 	selected, worker := member.Selection, launch.Request
 	team := origin.Request.Team
+	if fork := origin.Request.WholeFork; fork != nil {
+		role := fork.role(selected.Address)
+		if role == nil || role.Ref.Child != launch.Owner.SessionID || fork.DestinationApp != writerApp || !worker.Fork.IsZero() ||
+			member.Ready == nil || member.Ready.Startup == nil || !member.Ready.Startup.Valid() ||
+			!(worker.Action == supervisor.WorkerStart && worker.ForkRole == role.Ref ||
+				worker.Action == supervisor.WorkerResume && worker.ForkRole.IsZero()) {
+			return sessionlaunch.ErrHeld
+		}
+	} else if !worker.ForkRole.IsZero() {
+		return sessionlaunch.ErrHeld
+	}
 	if member.ExecutionAccess != "full_access" || member.CatalogDigest != catalog.CatalogDigest ||
 		member.PackageRoot != writerApp || worker.AllowPrimarySelection || (team != nil) != worker.IRCStartupPeer ||
 		worker.Member != selected.Address || worker.AddID != member.AddID || worker.MemberIncarnation != member.Incarnation ||
@@ -196,6 +214,8 @@ func (p snajpagentResumeTeamPlan) build(record SnajpagentArchiveRecord) (*sessio
 		request := launch.Request
 		request.ID, request.Action, request.Name = id.String(), supervisor.WorkerResume, ""
 		request.SessionID, request.PreviousRequestID = launch.Owner.SessionID, launch.Request.ID
+		request.Fork = ownerlaunch.ForkSeed{}
+		request.ForkRole = ownerlaunch.ForkRoleRef{}
 		request.ManagedResume = supervisor.ManagedResumeProjection{Predecessor: launch.Predecessor, Owner: launch.Owner,
 			ReadySHA256: seal.ReadySHA256, Cut: p.cuts[i]}
 		member := sessionlaunch.ManagedResumeMemberSpec{Request: request, FirstInput: seal.FirstInput}
@@ -257,7 +277,7 @@ func (p *snajpagentResumeTeamPins) checkSpec(ctx context.Context, spec sessionla
 			prior.ReadySHA256 != seal.ReadySHA256 || prior.Cut != p.plan.cuts[i] || w.Member != roster.Selection.Address ||
 			w.AddID != roster.AddID || w.MemberIncarnation != roster.Incarnation || w.SessionID != seal.Sampled.Owner.SessionID ||
 			w.PreviousRequestID != seal.Worker.Worker.RequestID || w.Action != supervisor.WorkerResume || w.Name != "" ||
-			w.ConfigDigest != roster.ConfigDigest || !archivePeerLaunchMatches(roster, w) || !w.IRCControl || w.AllowPrimarySelection ||
+			!w.Fork.IsZero() || !w.ForkRole.IsZero() || w.ConfigDigest != roster.ConfigDigest || !archivePeerLaunchMatches(roster, w) || !w.IRCControl || w.AllowPrimarySelection ||
 			w.WorkingDirectory != spec.Spec.Worker.WorkingDirectory || !p.record.matchesProvider(w) {
 			return sessionlaunch.ErrHeld
 		}
@@ -265,6 +285,8 @@ func (p *snajpagentResumeTeamPins) checkSpec(ctx context.Context, spec sessionla
 			// These are the only intentional differences from the verified original launch.
 			expected.ID, expected.Action, expected.Name = w.ID, w.Action, ""
 			expected.SessionID, expected.PreviousRequestID, expected.ManagedResume = w.SessionID, w.PreviousRequestID, prior
+			expected.Fork = ownerlaunch.ForkSeed{}
+			expected.ForkRole = ownerlaunch.ForkRoleRef{}
 			if expected != w {
 				return sessionlaunch.ErrHeld
 			}

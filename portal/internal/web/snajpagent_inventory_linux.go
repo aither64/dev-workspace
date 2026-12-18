@@ -140,6 +140,8 @@ func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope
 	if scope.ReleaseApp != "" {
 		for _, fact := range inv.facts {
 			if (fact.prepared != nil && fact.prepared.Managed.Package == scope.ReleaseApp) ||
+				(fact.record != nil && fact.record.Request.WholeFork != nil &&
+					fact.record.Request.WholeFork.DestinationApp == scope.ReleaseApp) ||
 				(fact.lead != nil && fact.lead.Spec.Descriptor.AppStorePath == scope.ReleaseApp) ||
 				(fact.current != nil && fact.current.Spec.Descriptor.AppStorePath == scope.ReleaseApp) {
 				return SnajpagentInventoryResult{Version: 1, Disposition: "retained", Phases: []string{"receipt-accepted"}, Reason: "retained"}
@@ -903,13 +905,6 @@ func (inv *retainedInventory) readRetiredArchiveIssuers(dir string, scope Snajpa
 }
 
 func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
-	if _, hasRoster := inv.rosters[slug]; hasRoster {
-		if fact.binding == nil || fact.lead == nil || fact.lead.Phase != sessionlaunch.InputProved ||
-			fact.binding.Revision <= 3 {
-			return retainedInventoryUnsafe
-		}
-		inv.phases["team-retained"] = true
-	}
 	receipt := fact.record
 	if receipt == nil && fact.prepared != nil {
 		projected := fact.prepared.managedReceipt()
@@ -924,7 +919,8 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 		}
 	}
 	if receipt == nil {
-		if fact.binding != nil || fact.lead != nil || fact.tracking != nil || fact.issuance != "" || fact.archive {
+		_, hasRoster := inv.rosters[slug]
+		if hasRoster || fact.binding != nil || fact.lead != nil || fact.tracking != nil || fact.issuance != "" || fact.archive {
 			return retainedInventoryUnsafe
 		}
 		if !fact.ordinary && (fact.marker || fact.archiveCleanup || fact.manifestlessWork && worktree) {
@@ -938,9 +934,26 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 		return retainedInventoryUnsafe
 	}
 	readyPhase := sessionlaunch.InputProved
-	if receipt.Request.Fork != nil {
+	if receipt.retainedForkSource() != "" {
 		readyPhase = sessionlaunch.ForkProved
 		if fact.issuance != "" || fact.prepared != nil {
+			return retainedInventoryUnsafe
+		}
+	}
+	roster, hasRoster := inv.rosters[slug]
+	if hasRoster {
+		if fact.binding == nil || fact.lead == nil || fact.lead.Phase != readyPhase ||
+			fact.binding.Revision <= 3 ||
+			receipt.Request.WholeFork != nil && !matchesSnajpagentFullLifecycleRoster(*receipt, roster) {
+			return retainedInventoryUnsafe
+		}
+		inv.phases["team-retained"] = true
+	}
+	if receipt.Request.WholeFork != nil && fact.lead != nil && fact.lead.Phase == sessionlaunch.ForkProved {
+		if !snajpagentArchiveOriginSupported(*receipt, inv.ManagedSessionV1) || !matchesWholeForkLead(*receipt, *fact.lead) ||
+			fact.tracking != nil && fact.tracking.Creation.State == "ready" &&
+				((receipt.Request.Team != nil) != hasRoster || fact.binding == nil ||
+					!matchesWholeForkBinding(receipt.Request.WholeFork, *fact.binding, true)) {
 			return retainedInventoryUnsafe
 		}
 	}
@@ -998,7 +1011,8 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 			} else {
 				current, err = controller.OpenLead(inv.ctx, ref, fact.lead.Binding, admit)
 			}
-			if err != nil || inv.inspectLaunch(current) != nil {
+			if err != nil || inv.inspectLaunch(current) != nil ||
+				receipt.Request.WholeFork != nil && !matchesWholeForkLead(*receipt, current) {
 				return retainedInventoryUnsafe
 			}
 			fact.current = &current
@@ -1076,7 +1090,7 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 			}
 			drained = record.Phase == "drained"
 		} else {
-			if receipt.Request.Fork != nil {
+			if receipt.retainedForkSource() != "" {
 				return retainedInventoryUnsafe
 			}
 			ack, err := sessionlifecycle.InspectRetainedArchiveDrain(inv.Workspace, slug, custody)
@@ -1212,11 +1226,19 @@ func (inv *retainedInventory) retainArchivedIssuers(scope SnajpagentReceiptScope
 	if inv.issuers == nil {
 		inv.issuers = make(map[string]archiveTeamContinuity)
 	}
-	inv.issuers[lead.Spec.Descriptor.InstanceID] = archiveTeamContinuity{controller: &controller, lead: lead, proof: writer}
+	fork, err := readWholeForkForCustody(scope, lead, record.Sample.ReceiptSHA256)
+	if err != nil || !matchesWholeForkBinding(fork, lead.Binding, true) {
+		return sessionlaunch.LeadCustody{}, retainedInventoryUnsafe
+	}
+	inv.issuers[lead.Spec.Descriptor.InstanceID] = archiveTeamContinuity{
+		controller: &controller, lead: lead, proof: writer, fork: fork}
 	return lead, nil
 }
 
 func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptScope, fact *retainedSession, receipt snajpagentCreationReceipt) error {
+	if inv.drains != nil && receipt.Request.WholeFork != nil {
+		return retainedInventoryUnsafe
+	}
 	tracking, lead := fact.tracking, fact.lead
 	if lead == nil || fact.binding == nil || !snajpagentArchiveOriginSupported(receipt, inv.ManagedSessionV1) ||
 		fact.archive || fact.archiveCleanup || !matchesSnajpagentArchivedTracking(tracking, receipt, tracking.ArchiveOperationID) ||
