@@ -51,7 +51,7 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 		if err != nil {
 			return nil
 		}
-		pair, err := preparePairedSnajpagentWriter(ctx, options, authority, selection)
+		pair, err := preparePairedSnajpagentWriter(ctx, options, authority, selection, app)
 		if err != nil || pair.PackageRoot != app {
 			return nil
 		}

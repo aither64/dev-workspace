@@ -34,9 +34,6 @@ func resolveSnajpagentLifecyclePackage(ctx context.Context, selection *portalSer
 		UserStateRoot: options.userStateRoot, Slug: slug}
 	return portalweb.ResolveSnajpagentLifecyclePackage(ctx, scope, authority.StateRoot, authority.HostHelper, authority.NixStore,
 		check, func(ctx context.Context, app string) error {
-			if app != options.packageRoot && filepath.Join(app, "bin", "workspace-portal") != selection.executable {
-				return errSnajpagentArchive
-			}
-			return checkInstalledSnajpagentWriter(ctx, options, authority, app)
+			return checkInstalledSnajpagentWriter(ctx, options, authority, selection, app)
 		})
 }

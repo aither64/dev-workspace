@@ -10,9 +10,20 @@ var errPortalServingSelection = errors.New("workspace portal serving selection i
 
 type portalServingSelection struct {
 	executable, packageRoot, reader, writer string
-	freshManagedNew                         bool
-	newWriter, pairedReader                 string
+	freshManagedNew, useOwnWriter           bool
+	pairedWriter, ownWriter, pairedReader   string
 	check                                   func() error
+}
+
+func (s *portalServingSelection) primaryPackage() string {
+	if s.useOwnWriter {
+		return filepath.Dir(filepath.Dir(s.executable))
+	}
+	return s.packageRoot
+}
+
+func (s *portalServingSelection) includesPairedPackage(app string) bool {
+	return app != "" && (app == s.packageRoot || app == s.primaryPackage())
 }
 
 func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer string) (string, error) {
@@ -20,10 +31,11 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 		return "", err
 	}
 	actual, err := filepath.EvalSymlinks(writer)
-	if err != nil || actual != s.writer && actual != s.newWriter || s.reader == "" || s.check() != nil {
+	if err != nil || actual != s.writer && actual != s.pairedWriter && actual != s.ownWriter ||
+		s.reader == "" || s.check() != nil {
 		return "", errPortalServingSelection
 	}
-	if actual == s.newWriter && s.pairedReader != "" {
+	if actual != s.writer && s.pairedReader != "" {
 		return s.pairedReader, nil
 	}
 	return s.reader, nil

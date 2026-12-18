@@ -27,6 +27,7 @@ type portalServingDeclaration struct {
 	Reader          string `json:"reader"`
 	FreshManagedNew bool   `json:"freshManagedNew,omitempty"`
 	PairedPackage   string `json:"pairedPackage,omitempty"`
+	UseOwnWriter    bool   `json:"useOwnWriter,omitempty"`
 }
 
 func openPortalServingSelection(options serveOptions, allowServeOnly bool) (*portalServingSelection, error) {
@@ -98,11 +99,24 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 		}
 	}
 	selection.writer = writer
+	if selection.useOwnWriter {
+		selection.pairedWriter, err = snajpagentReadNative(selection.packageRoot)
+		if err != nil {
+			return nil, errPortalServingSelection
+		}
+		selection.ownWriter, err = snajpagentReadNative(selection.primaryPackage())
+		if err != nil || selection.ownWriter == writer || selection.pairedWriter == writer ||
+			selection.ownWriter == selection.pairedWriter ||
+			selection.pairedReader == selection.ownWriter || selection.pairedReader == selection.pairedWriter ||
+			selection.reader == selection.ownWriter || selection.reader == selection.pairedWriter {
+			return nil, errPortalServingSelection
+		}
+	}
 	return selection, nil
 }
 
-// The HTTP executable may pin an existing paired package without becoming
-// the selected package. The incumbent retains its own declaration and reader.
+// A serving executable can declare the incumbent that owns the installed
+// links. With useOwnWriter it also supplies its own supervisor and CLI.
 func readPortalServingPackage(options serveOptions, executable string, allowServeOnly bool,
 	readDeclaration func(string) ([]byte, error)) (*portalServingSelection, error) {
 	root := filepath.Dir(filepath.Dir(executable))
@@ -115,12 +129,17 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 		return nil, errPortalServingSelection
 	}
 	selection := &portalServingSelection{executable: executable, packageRoot: root, reader: decl.Reader,
-		freshManagedNew: decl.FreshManagedNew}
+		freshManagedNew: decl.FreshManagedNew, useOwnWriter: decl.UseOwnWriter}
 	paired := decl.PairedPackage
 	if paired == "" {
 		return selection, nil
 	}
-	if paired == root || options.devSession != filepath.Join(paired, "bin", "dev-session") {
+	commandPackage := paired
+	if decl.UseOwnWriter {
+		commandPackage = root
+	}
+	if paired == root || ((allowServeOnly || options.devSession != "") &&
+		options.devSession != filepath.Join(commandPackage, "bin", "dev-session")) {
 		return nil, errPortalServingSelection
 	}
 	raw, err = readDeclaration(paired)
@@ -128,10 +147,10 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 		return nil, errPortalServingSelection
 	}
 	incumbent, err := decodePortalServingDeclaration(raw, options, false)
-	if err != nil {
+	if err != nil || incumbent.UseOwnWriter || incumbent.PairedPackage != "" {
 		return nil, errPortalServingSelection
 	}
-	if incumbent.Reader != decl.Reader {
+	if incumbent.Reader != decl.Reader || decl.UseOwnWriter {
 		if incumbent.Reader == "" || decl.Reader == "" {
 			return nil, errPortalServingSelection
 		}
@@ -139,6 +158,7 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 	}
 	decl.PairedPackage = ""
 	decl.Reader = incumbent.Reader
+	decl.UseOwnWriter = false
 	if incumbent != decl {
 		return nil, errPortalServingSelection
 	}
@@ -181,9 +201,13 @@ func decodePortalServingDeclaration(raw []byte, options serveOptions, allowServe
 	if decl.FreshManagedNew {
 		fields = append(fields, "freshManagedNew")
 	}
-	if allowServeOnly && decl.PairedPackage != "" && decl.FreshManagedNew && decl.PairedPackage != decl.RuntimeRoot &&
+	if (allowServeOnly || decl.UseOwnWriter) && decl.PairedPackage != "" &&
+		decl.FreshManagedNew && decl.PairedPackage != decl.RuntimeRoot &&
 		snajpagentNewStorePath.MatchString(decl.PairedPackage) {
 		fields = append(fields, "pairedPackage")
+	}
+	if decl.UseOwnWriter && decl.FreshManagedNew && decl.PairedPackage != "" && decl.Reader != "" {
+		fields = append(fields, "useOwnWriter")
 	}
 	if requireSnajpagentInstalledFields(raw, fields) != nil {
 		return portalServingDeclaration{}, errPortalServingSelection
@@ -200,22 +224,31 @@ func openFreshPortalServingSelection(options serveOptions) (*portalServingSelect
 	return selection, nil
 }
 
-func loadServePairedSnajpagentWriter(ctx context.Context, options serveOptions, selection *portalServingSelection) (*portalweb.SnajpagentPairedWriter, error) {
+func loadServePairedSnajpagentWriters(ctx context.Context, options serveOptions, selection *portalServingSelection) (*portalweb.SnajpagentPairedWriter, *portalweb.SnajpagentPairedWriter, error) {
 	authority, err := loadInstalledSnajpagentNewAuthority()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	pair, err := preparePairedSnajpagentWriter(ctx, options, authority, selection)
+	primary, err := preparePairedSnajpagentWriter(ctx, options, authority, selection, selection.primaryPackage())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	bindSnajpagentPairedFiles(pair, authority, func() ([]byte, error) {
+	readFiles := func() ([]byte, error) {
 		return readSnajpagentAuthorityFile(snajpagentPairedFilesPath, 0)
-	})
-	return pair, nil
+	}
+	bindSnajpagentPairedFiles(primary, authority, readFiles)
+	if !selection.useOwnWriter {
+		return primary, nil, nil
+	}
+	retained, err := preparePairedSnajpagentWriter(ctx, options, authority, selection, selection.packageRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	bindSnajpagentPairedFiles(retained, authority, readFiles)
+	return primary, retained, nil
 }
 
-func checkInstalledSnajpagentWriter(ctx context.Context, options serveOptions, authority snajpagentNewAuthority, app string) error {
+func checkInstalledSnajpagentWriter(ctx context.Context, options serveOptions, authority snajpagentNewAuthority, selection *portalServingSelection, app string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -223,17 +256,15 @@ func checkInstalledSnajpagentWriter(ctx context.Context, options serveOptions, a
 		_, err := verifySnajpagentGatewayTurnsPackage(options, authority)
 		return err
 	}
-	selection, err := openFreshPortalServingSelection(options)
-	if err != nil || selection.executable != filepath.Join(app, "bin", "workspace-portal") {
-		return errPortalServingSelection
-	}
-	_, err = preparePairedSnajpagentWriter(ctx, options, authority, selection)
+	_, err := preparePairedSnajpagentWriter(ctx, options, authority, selection, app)
 	return err
 }
 
 func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, authority snajpagentNewAuthority,
-	selection *portalServingSelection) (*portalweb.SnajpagentPairedWriter, error) {
-	app := selection.packageRoot
+	selection *portalServingSelection, app string) (*portalweb.SnajpagentPairedWriter, error) {
+	if !selection.includesPairedPackage(app) {
+		return nil, errPortalServingSelection
+	}
 	original := options.packageRoot
 	replacement := options
 	replacement.packageRoot = app
@@ -242,6 +273,19 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 		authority.WorkspaceRoot != options.workspace || authority.WorkspaceName != options.workspaceName {
 		return nil, errPortalServingSelection
 	}
+	native, err := snajpagentReadNative(app)
+	if err != nil {
+		return nil, err
+	}
+	if selection.useOwnWriter {
+		expected := selection.pairedWriter
+		if app == selection.primaryPackage() {
+			expected = selection.ownWriter
+		}
+		if native != expected {
+			return nil, errPortalServingSelection
+		}
+	}
 	check := func(ctx context.Context) error {
 		if err := selection.check(); err != nil {
 			return err
@@ -249,9 +293,12 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 		if err := paths.checkCurrent(ctx, original, authority, selection.writer); err != nil {
 			return err
 		}
-		_, err := verifySnajpagentGatewayTurnsPackageWith(replacement, authority, 0,
+		current, err := verifySnajpagentGatewayTurnsPackageWith(replacement, authority, 0,
 			verifySnajpagentNewPackageFiles, snajpagentReadNative)
-		return err
+		if err != nil || current != native {
+			return errPortalServingSelection
+		}
+		return ctx.Err()
 	}
 	if err := check(ctx); err != nil {
 		return nil, err
@@ -263,31 +310,29 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 		authoritative.Catalog.CatalogDigest != proposed.Catalog.CatalogDigest {
 		return nil, errPortalServingSelection
 	}
-	for _, marker := range []func(string) (bool, error){
+	markers := []func(string) (bool, error){
 		supervisor.ReadManagedSessionMarker, supervisor.ReadNativeTeamMarker,
 		supervisor.ReadNativeTeamFallbackMarker, supervisor.ReadNativeTeamGoalsMarker, supervisor.ReadNativeDirectMarker,
-	} {
-		before, beforeErr := marker(original)
+	}
+	predecessor := original
+	if selection.useOwnWriter && app == selection.primaryPackage() {
+		predecessor = selection.packageRoot
+		markers = append(markers, supervisor.ReadFixedPrimarySelectionMarker, supervisor.ReadNativeFileContinuityMarker)
+	}
+	for _, marker := range markers {
+		before, beforeErr := marker(predecessor)
 		after, afterErr := marker(app)
 		if beforeErr != nil || afterErr != nil || before && !after {
 			return nil, errPortalServingSelection
 		}
 	}
-	native, err := snajpagentReadNative(app)
-	if err != nil {
-		return nil, err
+	if !selection.useOwnWriter {
+		if selection.pairedReader != "" && (native == selection.pairedReader || native == selection.writer) {
+			return nil, errPortalServingSelection
+		}
+		selection.pairedWriter = native
 	}
-	if selection.pairedReader != "" && (native == selection.pairedReader || native == selection.writer) {
-		return nil, errPortalServingSelection
-	}
-	selection.newWriter = native
-	servingDir := filepath.Join(paths.UserStateRoot, "portal-serving")
-	intake := filepath.Join(servingDir, fmt.Sprintf("%s-%x", authority.WorkspaceName, sha256.Sum256([]byte(app))))
-	servingLock := filepath.Join(servingDir, authority.WorkspaceName+".lock")
-	ready := strings.Join([]string{authority.WorkspaceName, authority.WorkspaceRoot, original, app, ""}, "\n")
-	return &portalweb.SnajpagentPairedWriter{PackageRoot: app, Check: check, Fresh: func(ctx context.Context) (func(), error) {
-		return lockPairedWriterIntake(servingLock, intake, ready, func() error { return check(ctx) })
-	}, CheckFileContinuity: func(ctx context.Context) error {
+	pair := &portalweb.SnajpagentPairedWriter{PackageRoot: app, Check: check, CheckFileContinuity: func(ctx context.Context) error {
 		if err := check(ctx); err != nil {
 			return err
 		}
@@ -295,10 +340,32 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 			return errPortalServingSelection
 		}
 		return ctx.Err()
-	}}, nil
+	}}
+	if app == selection.primaryPackage() {
+		servingDir := filepath.Join(paths.UserStateRoot, "portal-serving")
+		servingLock := filepath.Join(servingDir, authority.WorkspaceName+".lock")
+		intakes := []pairedWriterIntake{newPairedWriterIntake(servingDir, authority, original, app)}
+		if selection.useOwnWriter {
+			intakes = append(intakes, newPairedWriterIntake(servingDir, authority, original, selection.packageRoot))
+		}
+		pair.Fresh = func(ctx context.Context) (func(), error) {
+			return lockPairedWriterIntake(servingLock, func() error { return check(ctx) }, intakes...)
+		}
+	}
+	return pair, nil
 }
 
-func lockPairedWriterIntake(lockPath, intake, expected string, checkPair func() error) (release func(), err error) {
+type pairedWriterIntake struct {
+	path, expected string
+}
+
+func newPairedWriterIntake(dir string, authority snajpagentNewAuthority, original, app string) pairedWriterIntake {
+	path := filepath.Join(dir, fmt.Sprintf("%s-%x", authority.WorkspaceName, sha256.Sum256([]byte(app))))
+	expected := strings.Join([]string{authority.WorkspaceName, authority.WorkspaceRoot, original, app, ""}, "\n")
+	return pairedWriterIntake{path: path, expected: expected}
+}
+
+func lockPairedWriterIntake(lockPath string, checkPair func() error, intakes ...pairedWriterIntake) (release func(), err error) {
 	lock, err := openPairedWriterIntakeFile(lockPath)
 	if err != nil {
 		return nil, errPortalServingSelection
@@ -313,22 +380,31 @@ func lockPairedWriterIntake(lockPath, intake, expected string, checkPair func() 
 	}
 	// An interrupted installer can leave a listening portal and release the
 	// lock before verifying its readiness. Retained work uses Check directly.
-	if _, err := os.Lstat(intake + ".closed"); !errors.Is(err, os.ErrNotExist) {
-		return nil, errPortalServingSelection
-	}
-	ready, err := openPairedWriterIntakeFile(intake + ".ready")
-	if err != nil {
-		return nil, errPortalServingSelection
-	}
-	defer ready.Close()
-	data, err := io.ReadAll(io.LimitReader(ready, int64(len(expected)+1)))
-	if err != nil || string(data) != expected {
-		return nil, errPortalServingSelection
+	for _, intake := range intakes {
+		if err := intake.check(); err != nil {
+			return nil, err
+		}
 	}
 	if err := checkPair(); err != nil {
 		return nil, err
 	}
 	return func() { lock.Close() }, nil
+}
+
+func (intake pairedWriterIntake) check() error {
+	if _, err := os.Lstat(intake.path + ".closed"); !errors.Is(err, os.ErrNotExist) {
+		return errPortalServingSelection
+	}
+	ready, err := openPairedWriterIntakeFile(intake.path + ".ready")
+	if err != nil {
+		return errPortalServingSelection
+	}
+	defer ready.Close()
+	data, err := io.ReadAll(io.LimitReader(ready, int64(len(intake.expected)+1)))
+	if err != nil || string(data) != intake.expected {
+		return errPortalServingSelection
+	}
+	return nil
 }
 
 func openPairedWriterIntakeFile(path string) (*os.File, error) {

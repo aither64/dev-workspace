@@ -1097,11 +1097,12 @@ func serve(args []string) error {
 			snajpagentNew.OpenHistoryReader = selection.openHistoryReader
 		}
 		if selection.freshManagedNew {
-			paired, err := loadServePairedSnajpagentWriter(stopContext, *options, selection)
+			paired, retained, err := loadServePairedSnajpagentWriters(stopContext, *options, selection)
 			if err != nil {
 				return err
 			}
 			snajpagentNew.PairedWriter = paired
+			snajpagentNew.RetainedPairedWriter = retained
 		}
 	}
 	if snajpagentNew != nil && operatorConnection != nil {

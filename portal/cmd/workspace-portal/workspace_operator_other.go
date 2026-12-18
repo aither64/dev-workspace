@@ -18,8 +18,8 @@ func installedPortalOperatorConnection(serveOptions) func(context.Context, net.C
 	return nil
 }
 
-func loadServePairedSnajpagentWriter(context.Context, serveOptions, *portalServingSelection) (*portalweb.SnajpagentPairedWriter, error) {
-	return nil, errPortalServingSelection
+func loadServePairedSnajpagentWriters(context.Context, serveOptions, *portalServingSelection) (*portalweb.SnajpagentPairedWriter, *portalweb.SnajpagentPairedWriter, error) {
+	return nil, nil, errPortalServingSelection
 }
 
 func openPortalServingSelection(options serveOptions, _ bool) (*portalServingSelection, error) {

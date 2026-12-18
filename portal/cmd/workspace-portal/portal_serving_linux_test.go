@@ -206,14 +206,18 @@ func TestPortalServingReaderKeepsOriginalWriter(t *testing.T) {
 	if err := os.WriteFile(writer, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	newWriter := filepath.Join(filepath.Dir(writer), "paired-writer")
-	if err := os.WriteFile(newWriter, nil, 0600); err != nil {
+	pairedWriter := filepath.Join(filepath.Dir(writer), "paired-writer")
+	if err := os.WriteFile(pairedWriter, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ownWriter := filepath.Join(filepath.Dir(writer), "own-writer")
+	if err := os.WriteFile(ownWriter, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
 	reader := filepath.Join(t.TempDir(), "reader")
 	child := filepath.Join(filepath.Dir(reader), "child")
 	var withheld bool
-	selection := portalServingSelection{writer: writer, newWriter: newWriter, reader: reader, pairedReader: child, check: func() error {
+	selection := portalServingSelection{writer: writer, pairedWriter: pairedWriter, ownWriter: ownWriter, reader: reader, pairedReader: child, check: func() error {
 		if withheld {
 			return errPortalServingSelection
 		}
@@ -222,8 +226,11 @@ func TestPortalServingReaderKeepsOriginalWriter(t *testing.T) {
 	if got, err := selection.openHistoryReader(t.Context(), writer); got != reader || err != nil {
 		t.Fatalf("original writer did not select the paired reader: %v", err)
 	}
-	if got, err := selection.openHistoryReader(t.Context(), newWriter); got != child || err != nil {
+	if got, err := selection.openHistoryReader(t.Context(), pairedWriter); got != child || err != nil {
 		t.Fatalf("paired writer did not select the child display reader: %v", err)
+	}
+	if got, err := selection.openHistoryReader(t.Context(), ownWriter); got != child || err != nil {
+		t.Fatalf("own writer did not select the child reader: %v", err)
 	}
 	for _, foreign := range []string{reader, child} {
 		if err := os.WriteFile(foreign, nil, 0600); err != nil {
@@ -234,7 +241,7 @@ func TestPortalServingReaderKeepsOriginalWriter(t *testing.T) {
 		}
 	}
 	withheld = true
-	for _, native := range []string{writer, newWriter} {
+	for _, native := range []string{writer, pairedWriter, ownWriter} {
 		if _, err := selection.openHistoryReader(t.Context(), native); err == nil {
 			t.Fatal("withdrawn serving selection kept reader authority")
 		}
@@ -258,7 +265,9 @@ func TestPortalServingPairedIntakeRequiresReadyPair(t *testing.T) {
 	ready := intake + ".ready"
 	expected := "fixture\n/workspace/fixture\n/nix/store/original\n/nix/store/paired\n"
 	checkPair := func() error { return nil }
-	lock := func() (func(), error) { return lockPairedWriterIntake(path, intake, expected, checkPair) }
+	lock := func() (func(), error) {
+		return lockPairedWriterIntake(path, checkPair, pairedWriterIntake{path: intake, expected: expected})
+	}
 	check := func() error {
 		release, err := lock()
 		if release != nil {
@@ -343,5 +352,154 @@ func TestPortalServingPairedIntakeRequiresReadyPair(t *testing.T) {
 	}
 	if err := check(); err == nil {
 		t.Fatal("positive readiness proof reopened closed intake")
+	}
+}
+
+func TestPortalServingOwnWriterUnderIncumbent(t *testing.T) {
+	runtime := "/nix/store/" + strings.Repeat("a", 32) + "-runtime"
+	incumbent := "/nix/store/" + strings.Repeat("b", 32) + "-incumbent"
+	own := "/nix/store/" + strings.Repeat("c", 32) + "-own"
+	incumbentReader := incumbent + "/bin/snajpagent"
+	ownReader := own + "/bin/snajpagent"
+	for _, name := range []string{
+		"serve", "command", "wrong-serve-cli", "empty-serve-cli", "wrong-command-cli",
+		"missing-incumbent", "no-reader", "no-incumbent-reader", "no-fresh", "no-pair", "false", "null", "unknown",
+		"self-pair", "runtime-pair", "chained-pair",
+	} {
+		t.Run(name, func(t *testing.T) {
+			options := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: runtime,
+				devSession: filepath.Join(own, "bin", "dev-session")}
+			base := map[string]any{"schema": 1, "workspaceName": options.workspaceName, "workspaceRoot": options.workspace,
+				"runtimeRoot": runtime, "reader": incumbentReader, "freshManagedNew": true}
+			declaration := map[string]any{"schema": 1, "workspaceName": options.workspaceName, "workspaceRoot": options.workspace,
+				"runtimeRoot": runtime, "reader": ownReader, "freshManagedNew": true, "pairedPackage": incumbent, "useOwnWriter": true}
+			http := true
+			switch name {
+			case "command":
+				http = false
+				options.devSession = ""
+			case "wrong-serve-cli", "wrong-command-cli":
+				http = name == "wrong-serve-cli"
+				options.devSession = filepath.Join(incumbent, "bin", "dev-session")
+			case "empty-serve-cli":
+				options.devSession = ""
+			case "no-reader":
+				declaration["reader"] = ""
+			case "no-incumbent-reader":
+				base["reader"] = ""
+			case "no-fresh":
+				delete(declaration, "freshManagedNew")
+			case "no-pair":
+				delete(declaration, "pairedPackage")
+			case "false":
+				declaration["useOwnWriter"] = false
+			case "null":
+				declaration["useOwnWriter"] = nil
+			case "unknown":
+				declaration["writer"] = ownReader
+			case "self-pair":
+				declaration["pairedPackage"] = own
+			case "runtime-pair":
+				declaration["pairedPackage"] = runtime
+			case "chained-pair":
+				base["useOwnWriter"] = true
+				base["pairedPackage"] = own
+			}
+			executable := filepath.Join(own, "bin", "workspace-portal")
+			got, err := readPortalServingPackage(options, executable, http, func(root string) ([]byte, error) {
+				switch root {
+				case own:
+					return json.Marshal(declaration)
+				case incumbent:
+					if name != "missing-incumbent" {
+						return json.Marshal(base)
+					}
+				}
+				return nil, os.ErrNotExist
+			})
+			if name != "serve" && name != "command" {
+				if !errors.Is(err, errPortalServingSelection) {
+					t.Fatalf("invalid own-writer declaration got %v", err)
+				}
+				return
+			}
+			if err != nil || got.executable != executable || got.packageRoot != incumbent ||
+				got.reader != incumbentReader || got.pairedReader != ownReader || !got.freshManagedNew {
+				t.Fatalf("corrected selection under incumbent links: %+v, %v", got, err)
+			}
+			if got.primaryPackage() != own || !got.includesPairedPackage(own) || !got.includesPairedPackage(incumbent) ||
+				got.includesPairedPackage(runtime) || got.includesPairedPackage("/foreign") {
+				t.Fatal("selected the wrong application for fresh or retained work")
+			}
+		})
+	}
+}
+
+func TestPortalServingFreshOwnWriterRequiresBothIntakes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fixture.lock")
+	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	authority := snajpagentNewAuthority{WorkspaceName: "fixture", WorkspaceRoot: "/workspace/fixture"}
+	incumbent := newPairedWriterIntake(dir, authority, "/nix/store/runtime", "/nix/store/incumbent")
+	own := newPairedWriterIntake(dir, authority, "/nix/store/runtime", "/nix/store/own")
+	if incumbent.path == own.path || own.expected != "fixture\n/workspace/fixture\n/nix/store/runtime\n/nix/store/own\n" {
+		t.Fatal("readiness records do not distinguish their package roots")
+	}
+	for _, tc := range []struct {
+		name          string
+		incumbentData string
+		ownData       string
+		closed        string
+	}{
+		{"both ready", incumbent.expected, own.expected, ""},
+		{"no own ready", incumbent.expected, "", ""},
+		{"no incumbent ready", "", own.expected, ""},
+		{"crossed ready", own.expected, incumbent.expected, ""},
+		{"incumbent closed", incumbent.expected, own.expected, incumbent.path},
+		{"own closed", incumbent.expected, own.expected, own.path},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for path, data := range map[string]string{incumbent.path + ".ready": tc.incumbentData, own.path + ".ready": tc.ownData} {
+				if data != "" {
+					if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = os.Remove(path) })
+				}
+			}
+			if tc.closed != "" {
+				if err := os.WriteFile(tc.closed+".closed", nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Remove(tc.closed + ".closed") })
+			}
+			checked := false
+			release, err := lockPairedWriterIntake(path, func() error {
+				checked = true
+				return nil
+			}, own, incumbent)
+			if tc.name == "both ready" {
+				if err != nil || release == nil || !checked {
+					t.Fatalf("fresh intake held after both became ready: %v", err)
+				}
+				busy := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+				release()
+				if !errors.Is(busy, unix.EWOULDBLOCK) {
+					t.Fatalf("fresh reservation did not hold the serving lock: %v", busy)
+				}
+			} else if !errors.Is(err, errPortalServingSelection) || release != nil || checked {
+				t.Fatalf("fresh intake did not hold for %s: %v", tc.name, err)
+			}
+			if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+				t.Fatalf("serving lock was not released: %v", err)
+			}
+			if err := unix.Flock(int(lock.Fd()), unix.LOCK_UN); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
