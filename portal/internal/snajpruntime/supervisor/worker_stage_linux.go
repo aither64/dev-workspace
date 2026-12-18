@@ -196,6 +196,28 @@ func readForkRoleSeed(requests string, request WorkerRequest) ([]byte, error) {
 	return body, nil
 }
 
+// ReadForkMemberRole returns the commitment from the member's original
+// immutable stage, even after the current worker record has been replaced.
+// The caller supplies the host and worker references from original Ready
+// evidence and separately verifies the accepted receipt and Startup anchor.
+func ReadForkMemberRole(instanceDirectory, workspace string, host WorkerHostRef, worker WorkerRequestRef) (ownerlaunch.ForkRoleRef, error) {
+	wire := WorkerWireRequest{Version: MemberWorkerWireVersion, Operation: WorkerWireInspect, Host: host, Worker: worker}
+	if !wire.valid() || !validPath(workspace) {
+		return ownerlaunch.ForkRoleRef{}, ErrIdentity
+	}
+	scope := WorkerScope{InstanceDirectory: instanceDirectory, Host: Observation{
+		Descriptor: Descriptor{Workspace: workspace, InstanceID: host.InstanceID},
+	}}
+	request, err := readStagedWorker(scope, wire)
+	if err != nil {
+		return ownerlaunch.ForkRoleRef{}, err
+	}
+	if !request.ValidForkRole() {
+		return ownerlaunch.ForkRoleRef{}, ErrIdentity
+	}
+	return request.ForkRole, nil
+}
+
 func readStagedWorker(scope WorkerScope, wire WorkerWireRequest) (WorkerRequest, error) {
 	path, err := stagedWorkerPath(scope, wire.Worker, wire.Version)
 	if err != nil {

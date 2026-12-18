@@ -85,8 +85,15 @@ func TestWholeForkReconcilesOriginalChildAndReopensExactCohort(t *testing.T) {
 			checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
 			if kind == "solo" {
 				lead, err := cold(c).OpenLead(ctx, spec.creationRef(), ready.Binding, permitCustodyRead)
-				if err != nil || lead.forkOrigin.Role != ref {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if role, err := lead.ForkRole(); err != nil || role != ref {
 					t.Fatalf("Solo lost the exact Fork origin: %v", err)
+				}
+				lead.Spec.Worker.ForkRole.Source = strings.Repeat("b", 32)
+				if _, err := lead.ForkRole(); !errors.Is(err, ErrConflict) {
+					t.Fatalf("changed launch role passed as admitted custody: %v", err)
 				}
 				return
 			}
@@ -290,6 +297,9 @@ func testWholeForkTeamArchive(t *testing.T, c *Controller, spec Spec, p *peers, 
 	if got, err := cold(c).OpenTeamLead(ctx, spec.creationRef(), lead.Binding, permitCustodyRead, verifyTeam); err != nil ||
 		!reflect.DeepEqual(got, settled) {
 		t.Fatalf("archived whole Fork did not reopen exact binding: %v", err)
+	}
+	if role, err := settled.ForkRole(); err != nil || role != spec.Worker.ForkRole || !settled.Spec.Worker.ForkRole.IsZero() {
+		t.Fatalf("resumed custody lost the original Fork role or passed a new seed: %v", err)
 	}
 	leadPin := leadCut.JournalSnapshot
 	leadPin.Owner = settled.Owner

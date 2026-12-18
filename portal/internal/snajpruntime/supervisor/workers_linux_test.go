@@ -158,6 +158,62 @@ func TestForkRoleLaunchPinsOnePrivateStageAndInspectsLostReply(t *testing.T) {
 	}
 }
 
+func TestReadForkMemberRoleChecksOriginalStageOnly(t *testing.T) {
+	scope, request, leadDirectory := workerFixture(t)
+	request.Member, request.AddID, request.MemberIncarnation = "implementer0", laterID, strings.Repeat("a", 64)
+	request.IRCControl, request.IRCStartupPeer, request.NativeTeamFallback = true, true, true
+	var err error
+	request.HostContext, request.HostContextSHA256, err = TeamHostContext("Member role", []string{"lead", request.Member})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := ownerlaunch.ForkRoleSeed{Address: request.Member, Child: strings.Repeat("1", 32), Source: strings.Repeat("2", 32),
+		Watermark: ownerlaunch.ForkWatermark{Sequence: 1, End: 300, SHA256: strings.Repeat("a", 64)},
+		Operation: strings.Repeat("3", 32), Rows: []ownerlaunch.ForkRoleRow{}}
+	request.ForkRole, err = seed.Ref()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := filepath.Join(filepath.Dir(leadDirectory), request.Member)
+	requests := filepath.Join(directory, "requests")
+	if err := os.MkdirAll(requests, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	config, err := os.ReadFile(filepath.Join(leadDirectory, "config.ini"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, "config.ini"), config, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := StageForkRoleSeed(scope.InstanceDirectory, request, seed); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := StageMember(scope.InstanceDirectory, scope.Host, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(forkRoleSeedPath(requests, request)); err != nil {
+		t.Fatal(err)
+	}
+	host := scope.Host.WorkerHost()
+	read := func(host WorkerHostRef, ref WorkerRequestRef) (ownerlaunch.ForkRoleRef, error) {
+		return ReadForkMemberRole(scope.InstanceDirectory, scope.Host.Descriptor.Workspace, host, ref)
+	}
+	if got, err := read(host, ref); err != nil || got != request.ForkRole {
+		t.Fatalf("lost original role without current record or seed: %v", err)
+	}
+	replacement := host
+	replacement.PID++
+	if _, err := read(replacement, ref); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("mismatched host accepted: %v", err)
+	}
+	ref.Digest = strings.Repeat("e", 64)
+	if _, err := read(host, ref); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("mismatched stage digest accepted: %v", err)
+	}
+}
+
 func TestWorkerLaunchPersistsBeforeNativeEffectsAndFencesResume(t *testing.T) {
 	scope, request, directory := workerFixture(t)
 	if _, err := InspectWorker(scope, "lead"); !errors.Is(err, os.ErrNotExist) {

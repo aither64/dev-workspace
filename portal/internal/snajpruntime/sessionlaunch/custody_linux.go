@@ -105,6 +105,22 @@ func (lead LeadCustody) Origin() (sequence uint64, operation string, err error) 
 	return 2, origin.Operation, nil
 }
 
+// ForkRole returns the original comparable role from opened v3 custody,
+// including linked Resume. The caller still verifies the accepted receipt.
+func (lead LeadCustody) ForkRole() (ownerlaunch.ForkRoleRef, error) {
+	role := lead.forkOrigin.Role
+	if role.IsZero() {
+		return ownerlaunch.ForkRoleRef{}, ErrHeld
+	}
+	if current := lead.Spec.Worker.ForkRole; !current.IsZero() && current != role {
+		return ownerlaunch.ForkRoleRef{}, ErrConflict
+	}
+	if _, _, err := lead.Origin(); err != nil {
+		return ownerlaunch.ForkRoleRef{}, err
+	}
+	return role, nil
+}
+
 // OpenLead reopens the proved current lead for an admitted reader. The caller
 // keeps the transition and destination locks through use. The original New
 // receipt selects the continuation and any exact linked archive records.
