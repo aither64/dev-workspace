@@ -66,8 +66,11 @@ type SnajpagentNewServices struct {
 	// Only PairedWriter can accept a new paired reservation.
 	RetainedPairedWriter *SnajpagentPairedWriter
 	// A display successor can supply an attach client for its admitted B pair.
-	AttachCLI       string
-	HoldPairedQueue bool
+	AttachCLI string
+	// PairedLifecycleCLI runs managed lifecycle commands with the selected
+	// serving helper while A's profile and B's writer remain selected.
+	PairedLifecycleCLI string
+	HoldPairedQueue    bool
 	// CheckStop admits a fresh protected Stop. CheckStopRecovery admits only
 	// reconciliation of an exact retained Stop slot. Both are installed Web
 	// checks and grant nothing to CLI or legacy callers.

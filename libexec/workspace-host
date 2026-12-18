@@ -1898,7 +1898,11 @@ module DevWorkspaceHost
 
       name = extract_workspace_option!(argv)
       entry = registry.select(name:, cwd: Dir.pwd, environment_name: @env['DEV_WORKSPACE_NAME'])
-      runtime_package, command_package = dispatch_serving_packages(entry, argv.first)
+      managed_lifecycle = @env['DEV_WORKSPACE_PAIRED_MANAGED_LIFECYCLE'] == '1'
+      if managed_lifecycle && (!%w[archive delete revive].include?(argv.first) || !argv.include?('--portal-authorized'))
+        raise Error, 'paired managed lifecycle requires an authorized portal command'
+      end
+      runtime_package, command_package = dispatch_serving_packages(entry, argv.first, managed_lifecycle:)
       if argv.first == 'coordination'
         if runtime_package != package_root
           exec(File.join(runtime_package, 'bin/dev-session'), '--workspace', entry.fetch('name'), *argv)
@@ -2174,12 +2178,20 @@ module DevWorkspaceHost
       File.file?(File.join(package_root, 'share/dev-workspace/portal-serving.json'))
     end
 
-    def dispatch_serving_packages(entry, command)
-      return [package_root, package_root] unless serving_declaration_present?
+    def dispatch_serving_packages(entry, command, managed_lifecycle: false)
+      unless serving_declaration_present?
+        raise Error, 'paired managed lifecycle is not selected' if managed_lifecycle
+
+        return [package_root, package_root]
+      end
 
       declaration, _, unit_file, unit_link = portal_serving_declaration(
-        allow_paired_package: command == 'attach', allow_own_writer: true
+        allow_paired_package: command == 'attach' || managed_lifecycle, allow_own_writer: true
       )
+      if managed_lifecycle && (!declaration.key?('pairedPackage') || declaration['useOwnWriter'] ||
+                               entry.fetch('name') != declaration.fetch('workspaceName'))
+        raise Error, 'paired managed lifecycle is not selected for this workspace'
+      end
       original = File.realpath(@profile)
       unless declaration['freshManagedNew'] && entry.fetch('name') == declaration.fetch('workspaceName') &&
              %w[attach worktree team archive delete revive list].include?(command)

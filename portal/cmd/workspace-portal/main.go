@@ -949,7 +949,7 @@ type serveOptions struct {
 	snajpagentReadAudience                                   workspaceRegistrationReader
 	clusterProviders                                         clusterProviderValues
 	compatibleServing                                        bool
-	pairedAttach                                             bool
+	pairedCommand                                            bool
 	serving                                                  *portalServingSelection
 }
 
@@ -1107,6 +1107,9 @@ func serve(args []string) error {
 			snajpagentNew.RetainedPairedWriter = retained
 			snajpagentNew.AttachCLI = filepath.Join(filepath.Dir(filepath.Dir(selection.executable)), "bin", "dev-session")
 			snajpagentNew.HoldPairedQueue = selection.displayPair()
+			if selection.displayPair() {
+				snajpagentNew.PairedLifecycleCLI = snajpagentNew.AttachCLI
+			}
 		}
 	}
 	if snajpagentNew != nil && operatorConnection != nil {

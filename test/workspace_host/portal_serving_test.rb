@@ -123,6 +123,15 @@ class WorkspaceHostTest < Minitest::Test
       entry = {'name' => 'fixture', 'root' => paths.fetch(:workspace), 'hostname' => 'fixture.workspace.example.test'}
       assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'attach'))
       assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'team') }
+      %w[archive delete revive].each do |command|
+        assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, command) }
+        assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, command, managed_lifecycle: true))
+        assert_raises(DevWorkspaceHost::Error) do
+          host.send(:dispatch_serving_packages, entry.merge('name' => 'other'), command, managed_lifecycle: true)
+        end
+      end
+      assert_equal(cli, File.readlink(paths.fetch(:cli)))
+      assert_equal(paths.fetch(:candidate), File.readlink(paths.fetch(:link)))
 
       own_cli = File.join(web, 'bin/dev-session')
       own_reader = File.join(runtime, 'bin/snajpagent')

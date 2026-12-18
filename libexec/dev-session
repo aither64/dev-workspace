@@ -12044,6 +12044,9 @@ module DevSession
 
     def require_lock_session_backend!(slug)
       return if snajpagent_removal_selected?(slug) || snajpagent_revive_selected?(slug) || snajpagent_archive_selected?(slug)
+      if @env['DEV_WORKSPACE_PAIRED_MANAGED_LIFECYCLE'] == '1'
+        raise Error, 'paired lifecycle requires the original managed session'
+      end
 
       return require_codex_session_backend!(slug) unless pi_lifecycle_lock_owner?(slug)
       operation = @lifecycle_access.fetch(:operation)

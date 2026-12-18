@@ -201,7 +201,7 @@ func decodePortalServingDeclaration(raw []byte, options serveOptions, allowServe
 	if decl.FreshManagedNew {
 		fields = append(fields, "freshManagedNew")
 	}
-	if (allowServeOnly || options.pairedAttach || decl.UseOwnWriter) && decl.PairedPackage != "" &&
+	if (allowServeOnly || options.pairedCommand || decl.UseOwnWriter) && decl.PairedPackage != "" &&
 		decl.FreshManagedNew && decl.PairedPackage != decl.RuntimeRoot &&
 		snajpagentNewStorePath.MatchString(decl.PairedPackage) {
 		fields = append(fields, "pairedPackage")

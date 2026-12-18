@@ -249,7 +249,8 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	}
 	serve := serveOptions{workspace: options.workspace, workspaceName: options.workspaceName,
 		userStateRoot: options.stateRoot, packageRoot: options.packageRoot, registrationMarker: options.registry,
-		hostProfile: options.hostProfile, transitionLock: options.transitionLock, authorityDir: options.authorityDir}
+		hostProfile: options.hostProfile, transitionLock: options.transitionLock, authorityDir: options.authorityDir,
+		pairedCommand: !options.worktree}
 	selection, err := selectSnajpagentLifecycleCommand(serve, executable)
 	if err != nil || selection != nil && !options.hasProfileIdentity {
 		return fail()

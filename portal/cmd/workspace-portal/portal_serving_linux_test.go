@@ -118,7 +118,7 @@ func TestPortalServingPackagePinsIncumbent(t *testing.T) {
 			case "attach":
 				declaration.Reader = child
 				opts.devSession = ""
-				opts.pairedAttach = true
+				opts.pairedCommand = true
 			case "missing-original-reader":
 				selected.Reader = ""
 			case "missing-display-reader":

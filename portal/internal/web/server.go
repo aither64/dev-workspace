@@ -2433,12 +2433,26 @@ func (s *Server) runDevSession(parent context.Context, timeout time.Duration, ar
 func (s *Server) runDevSessionWithTransition(
 	parent context.Context, timeout time.Duration, transition *os.File, args ...string,
 ) (string, string, error) {
+	return s.runLifecycleCLI(parent, timeout, transition, "", args...)
+}
+
+func (s *Server) runLifecycleCLI(parent context.Context, timeout time.Duration, transition *os.File,
+	pairedCLI string, args ...string,
+) (string, string, error) {
 	commandCtx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	command := exec.Command(s.config.DevSession, args...)
+	executable := s.config.DevSession
+	if pairedCLI != "" {
+		executable = pairedCLI
+	}
+	command := exec.Command(executable, args...)
+	command.Env = os.Environ()
+	if pairedCLI != "" {
+		command.Env = append(command.Env, pairedManagedLifecycleEnv)
+	}
 	if transition != nil {
 		command.ExtraFiles = []*os.File{transition}
-		command.Env = append(os.Environ(), "DEV_WORKSPACE_TRANSITION_LOCK_FD=3")
+		command.Env = append(command.Env, "DEV_WORKSPACE_TRANSITION_LOCK_FD=3")
 	}
 	return runDevSessionCommand(commandCtx, command)
 }
@@ -4290,10 +4304,14 @@ func (s *Server) executeLifecycleOperation(
 			return targetErr
 		}
 	}
-	if kind == "archive" && s.supervisedArchives() {
-		return s.runSupervisedArchive(ctx, slug, args)
+	pairedCLI, err := s.pairedManagedLifecycleCommand(ctx, slug, progress)
+	if err != nil {
+		return err
 	}
-	stdout, stderr, err := s.runDevSessionWithTransition(ctx, timeout, transition, args...)
+	if kind == "archive" && s.supervisedArchives() {
+		return s.runSupervisedArchive(ctx, slug, args, pairedCLI)
+	}
+	stdout, stderr, err := s.runLifecycleCLI(ctx, timeout, transition, pairedCLI, args...)
 	if err != nil {
 		return commandFailure(kind+" session", stdout, stderr, err)
 	}

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
 func TestArchiveWorkerQueuedStartIsNotTerminal(t *testing.T) {
@@ -74,7 +76,9 @@ func TestArchiveWorkerContinuesAcrossPortalCancellation(t *testing.T) {
 	server := &Server{config: Config{Workspace: directory, WorkspaceName: "example", HostProfile: directory, PackageRoot: directory}, operations: map[string]lifecycleOperation{"example": operation}}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- server.runSupervisedArchive(ctx, "example", []string{"archive", "example", "--as-is"}) }()
+	go func() {
+		done <- server.runSupervisedArchive(ctx, "example", []string{"archive", "example", "--as-is"}, "")
+	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, err := os.Stat(launchPath); err == nil {
@@ -207,8 +211,29 @@ func TestArchiveWorkerCommandKeepsOrdinaryProfile(t *testing.T) {
 			t.Fatalf("%s archive entry = %q, %v", tc.slug, got, err)
 		}
 	}
+	server.config.SnajpagentNew.PairedLifecycleCLI = "/fixture/image9/bin/dev-session"
+	for _, tc := range []struct {
+		slug     string
+		progress *session.LifecycleProgress
+		want     string
+	}{
+		{"ordinary", nil, ""},
+		{"ordinary", &session.LifecycleProgress{Operation: "delete"}, ""},
+		{"managed", nil, "/fixture/image9/bin/dev-session"},
+		{"moved", &session.LifecycleProgress{Operation: "archive", ManagedDrain: true}, "/fixture/image9/bin/dev-session"},
+		{"moved", &session.LifecycleProgress{Operation: "delete", ManagedDrain: true}, "/fixture/image9/bin/dev-session"},
+		{"restored", &session.LifecycleProgress{Operation: "revive", ManagedRevive: &session.ManagedReviveOrigin{}}, "/fixture/image9/bin/dev-session"},
+	} {
+		got, err := server.pairedManagedLifecycleCommand(t.Context(), tc.slug, tc.progress)
+		if err != nil || got != tc.want {
+			t.Fatalf("%s paired lifecycle entry = %q, %v", tc.slug, got, err)
+		}
+	}
 	stale = true
 	if _, err := server.supervisedArchiveCommand(t.Context(), "managed"); err == nil {
 		t.Fatal("managed archive fell back after the paired selection changed")
+	}
+	if _, err := server.pairedManagedLifecycleCommand(t.Context(), "managed", nil); err == nil {
+		t.Fatal("paired lifecycle fell back after the paired selection changed")
 	}
 }

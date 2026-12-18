@@ -13,6 +13,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/processgroup"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 )
 
 // The user manager owns the archive process independently of portal lifetime.
@@ -87,7 +88,32 @@ func (s *Server) supervisedArchiveCommand(ctx context.Context, slug string) (str
 	return filepath.Join(s.config.PackageRoot, "bin", "dev-session"), nil
 }
 
-func (s *Server) runSupervisedArchive(ctx context.Context, slug string, args []string) error {
+const pairedManagedLifecycleEnv = "DEV_WORKSPACE_PAIRED_MANAGED_LIFECYCLE=1"
+
+func (s *Server) pairedManagedLifecycleCommand(ctx context.Context, slug string, progress *session.LifecycleProgress) (string, error) {
+	installed := s.config.SnajpagentNew
+	if installed == nil || installed.PairedLifecycleCLI == "" {
+		return "", nil
+	}
+	if progress == nil || (!progress.ManagedDrain && progress.ManagedRevive == nil) {
+		summary, err := session.FindDeletionTracking(s.config.Workspace, slug)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if summary == nil || summary.Schema != 8 || summary.Backend == nil || summary.Backend.Kind != snajpagentNewBackend {
+			return "", nil
+		}
+	}
+	if installed.PairedWriter == nil {
+		return "", sessionlaunch.ErrHeld
+	}
+	if err := s.requireSnajpagentWriter(ctx, installed.PairedWriter.PackageRoot); err != nil {
+		return "", err
+	}
+	return installed.PairedLifecycleCLI, nil
+}
+
+func (s *Server) runSupervisedArchive(ctx context.Context, slug string, args []string, pairedCLI string) error {
 	s.operationMu.Lock()
 	operation, ok := s.operations[slug]
 	s.operationMu.Unlock()
@@ -102,9 +128,15 @@ func (s *Server) runSupervisedArchive(ctx context.Context, slug string, args []s
 	if s.config.UserStateRoot != "" {
 		commandArgs = append(commandArgs, "--setenv=DEV_WORKSPACES_STATE="+s.config.UserStateRoot)
 	}
-	command, err := s.supervisedArchiveCommand(ctx, slug)
-	if err != nil {
-		return err
+	command := pairedCLI
+	if command != "" {
+		commandArgs = append(commandArgs, "--setenv="+pairedManagedLifecycleEnv)
+	} else {
+		var err error
+		command, err = s.supervisedArchiveCommand(ctx, slug)
+		if err != nil {
+			return err
+		}
 	}
 	commandArgs = append(commandArgs, "--", command)
 	commandArgs = append(commandArgs, args...)
