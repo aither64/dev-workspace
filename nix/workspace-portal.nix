@@ -145,6 +145,15 @@ let
       fixedPrimarySelection = true;
       fileContinuity = true;
     };
+    "4b807ecf82496e2460489300ac34350e788a5008" = {
+      sha256 = "cd26f2132c86ad9e2fe5d3990483a91d0b6b350b01f983413a9a05c5e527e537";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+    };
   };
   nativeProof =
     if managedSessionPackage == null then { }
@@ -153,6 +162,10 @@ let
     && (nativeProof.teamFallback or false);
   nativeFileContinuityQualified = managedSessionPackage != null
     && (nativeProof.fileContinuity or false);
+  nativeWholeForkQualified = managedSessionPackage != null
+    && (nativeProof.wholeFork or false);
+  nativeWholeForkDirectV1Qualified = nativeWholeForkQualified && nativeDirectPackage != null
+    && (nativeProof.wholeForkDirectV1 or false);
   # Qualify the exact packaged writer with the fixed-primary fixture on the
   # host before recording its digest and proof, as for the other xattr cases.
   nativeTeamPrimarySelectionQualified = nativeTeamPackage != null
@@ -1074,6 +1087,22 @@ buildGoModule ({
         selection_marker="$out/share/dev-workspace/snajpagent-native-team-primary-selection.json"
         printf '%s\n' '{"schema":1,"native_team_primary_selection_contract":1}' >"$selection_marker"
         chmod 0444 "$selection_marker"
+      )
+    ''}${lib.optionalString nativeWholeForkQualified ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-managed-session.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${managedSessionPackage}/bin/snajpagent
+        printf '%s  %s\n' '${nativeProof.sha256}' "$out/bin/snajpagent" | \
+          ${coreutils}/bin/sha256sum --check
+        marker="$out/share/dev-workspace/snajpagent-native-whole-fork.json"
+        printf '%s\n' '{"schema":1,"native_whole_fork_contract":3}' >"$marker"
+        chmod 0444 "$marker"
+        ${lib.optionalString nativeWholeForkDirectV1Qualified ''
+          direct_v1_marker="$out/share/dev-workspace/snajpagent-native-whole-fork-direct-v1.json"
+          printf '%s\n' '{"schema":1,"native_whole_fork_direct_v1_contract":1}' >"$direct_v1_marker"
+          chmod 0444 "$direct_v1_marker"
+        ''}
       )
     ''}
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"

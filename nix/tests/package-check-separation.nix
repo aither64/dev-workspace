@@ -90,6 +90,7 @@ let
     "818e80c62557afc49fe7a10dd914990f54c2e908" = "40f4f8207e5384ea2327300bc33e623002e89494d3b0f430f4c2d83c43229ef7";
     "f8710c27fc7670f363ef8105ebdccbb4d3d69639" = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562";
     "46b7c8b5d6d39e5191d648dd3e0067c010bfdfef" = "06c58e26a80d2067527d1ceda54b95c8a7482a256ca9efee22bc587dff16f629";
+    "4b807ecf82496e2460489300ac34350e788a5008" = "cd26f2132c86ad9e2fe5d3990483a91d0b6b350b01f983413a9a05c5e527e537";
   };
   fileContinuitySHA256 = fileContinuityProofs.${native.sourceRevision} or null;
   nativeDirectProofs = fileContinuityProofs // {
@@ -145,6 +146,21 @@ let
       && lib.hasInfix '' '${fileContinuitySHA256}' "$out/bin/snajpagent" |'' (builtins.head stages)
       && lib.hasInfix "sha256sum --check" (builtins.head stages)
       && lib.hasInfix '' '{"schema":1,"native_file_continuity_contract":1}' >"$marker"'' (lib.last stages)
+      && lib.hasInfix ''chmod 0444 "$marker"'' (lib.last stages);
+  wholeForkSHA256 = if native.sourceRevision == "4b807ecf82496e2460489300ac34350e788a5008"
+    then fileContinuitySHA256 else null;
+  wholeForkMarker = "snajpagent-native-whole-fork.json";
+  wholeForkDirectV1Marker = "snajpagent-native-whole-fork-direct-v1.json";
+  hasWholeForkProof = package:
+    let
+      installedBinary = builtins.unsafeDiscardStringContext "${native}/bin/snajpagent";
+      stages = lib.splitString wholeForkMarker package.postFixup;
+    in builtins.length stages == 2
+      && lib.hasInfix ''test -f "$out/share/dev-workspace/snajpagent-managed-session.json"'' (builtins.head stages)
+      && lib.hasInfix ''test "$(readlink "$out/bin/snajpagent")" = ${installedBinary}'' (builtins.head stages)
+      && lib.hasInfix '' '${wholeForkSHA256}' "$out/bin/snajpagent" |'' (builtins.head stages)
+      && lib.hasInfix "sha256sum --check" (builtins.head stages)
+      && lib.hasInfix '' '{"schema":1,"native_whole_fork_contract":3}' >"$marker"'' (lib.last stages)
       && lib.hasInfix ''chmod 0444 "$marker"'' (lib.last stages);
   downstreamManagedSession = package.override {
     snajpagentPackage = native;
@@ -346,6 +362,15 @@ assert !lib.hasInfix nativeFileContinuityMarker package.postFixup;
 assert if fileContinuitySHA256 != null then
   hasNativeFileContinuityProof withManagedSession
 else !lib.hasInfix nativeFileContinuityMarker withManagedSession.postFixup;
+assert !(lib.hasInfix wholeForkMarker package.postFixup ||
+  lib.hasInfix wholeForkDirectV1Marker withManagedSession.postFixup);
+assert if wholeForkSHA256 != null then
+  hasWholeForkProof withManagedSession && hasWholeForkProof withNativeDirect
+    && lib.hasInfix wholeForkDirectV1Marker withNativeDirect.postFixup
+    && lib.hasInfix '' '{"schema":1,"native_whole_fork_direct_v1_contract":1}' >"$direct_v1_marker"'' withNativeDirect.postFixup
+    && lib.hasInfix ''chmod 0444 "$direct_v1_marker"'' withNativeDirect.postFixup
+else !(lib.hasInfix wholeForkMarker withManagedSession.postFixup ||
+  (nativeDirectSHA256 != null && lib.hasInfix wholeForkDirectV1Marker withNativeDirect.postFixup));
 assert !(lib.hasInfix nativeTeamFallbackMarker withManagedSession.postFixup ||
   lib.hasInfix nativeTeamFallbackMarker withNativeTeam.postInstall);
 assert if nativeTeamFallbackSHA256 != null then
