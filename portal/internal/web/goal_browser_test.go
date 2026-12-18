@@ -157,6 +157,7 @@ func TestProtectedSettingsAndGoalPlacement(t *testing.T) {
 			SessionBackend: "snajpagent", ProtectedSend: true, ProtectedDirectKey: strings.Repeat("d", 64),
 			ConversationScope: strings.Repeat("a", 64), MaxMessageBytes: session.MaxMessageBytes,
 			GoalReadSupported: true, GoalWriteSupported: mode != "readonly", GoalPolicySupported: mode != "readonly",
+			ProtectedGoalField: mode == "editable", ProtectedGoalAccounting: mode == "editable",
 		}
 		switch mode {
 		case "editable":
@@ -185,6 +186,7 @@ func TestProtectedSettingsAndGoalPlacement(t *testing.T) {
 	defer browser.Close()
 	cmd := exec.CommandContext(t.Context(), "node", "--test-name-pattern=protected Settings and goal placement",
 		"goal_browser_test.cjs", browser.URL)
+	cmd.Env = append(os.Environ(), "PORTAL_PROTECTED_GOAL_FIXTURE=1")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("protected settings and goal browser check: %v\n%s", err, output)
 	} else {

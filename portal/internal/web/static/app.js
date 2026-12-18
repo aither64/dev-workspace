@@ -4265,7 +4265,7 @@
       const goalField = scopedGoal(goals.goalField);
       goalView = assets.mountGoalView({document: page, isCurrent: currentLeadScope,
         confirm: text => browser.confirm(text), directory: {
-          goalPage: scopedGoal(goals.goalPage), accounting: goalStrip.dataset.goalAccounting === "true",
+          goalPage: scopedGoal(goals.goalPage), accounting: goalStrip.dataset.goalAccounting === "true", selectedDetails: true,
           goalField, canReadField, canWrite,
           readEditObjective: selection => goalField({...selection, field: "objective"}),
           canEditObjective: () => canWrite() && canReadField() && Boolean(page.getElementById("goal-policy")),
