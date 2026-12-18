@@ -111,7 +111,7 @@ func (c *historyChild) page(target agentbackend.ConversationRef, request *PageRe
 		cut = bound.Sequence + 1
 	}
 	result.Watermark = bound
-	result.Rows, err = readHelperRows(reply.fields["rows"])
+	result.Rows, err = readHelperRows(reply.fields["rows"], false)
 	if err != nil || result.NextBefore >= cut || (cut == 1 && len(result.Rows) != 0) {
 		return NativePage{}, ErrSourceLost
 	}
@@ -167,7 +167,7 @@ func readHelperWatermark(raw json.RawMessage) (Watermark, bool) {
 	return bound, ok
 }
 
-func readHelperRows(raw json.RawMessage) ([]Row, error) {
+func readHelperRows(raw json.RawMessage, timestamps bool) ([]Row, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if start, err := decoder.Token(); err != nil || start != json.Delim('[') {
 		return nil, ErrSourceLost
@@ -181,7 +181,14 @@ func readHelperRows(raw json.RawMessage) ([]Row, error) {
 		}
 		fields := readHelperObject(rawRow)
 		var row Row
-		if len(fields) != 3 || !fields.read("id", &row.ID) || !fields.read("role", &row.Role) ||
+		count := 3
+		if timestamps && fields["timestamp"] != nil {
+			count++
+			if !fields.read("timestamp", &row.Timestamp) || row.Timestamp == "" {
+				return nil, ErrSourceLost
+			}
+		}
+		if len(fields) != count || !fields.read("id", &row.ID) || !fields.read("role", &row.Role) ||
 			!fields.read("text", &row.Text) || !validRowID(row.ID) || ids[row.ID] ||
 			len(row.Text) > helperTextBytes || !plainText(row.Text) {
 			return nil, ErrSourceLost

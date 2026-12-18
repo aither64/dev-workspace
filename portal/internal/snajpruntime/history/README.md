@@ -67,6 +67,12 @@ once. Each group uses a binary search over those seals. The exchange performs
 no archive lookups per group, and retains the same page, process and deadline
 limits.
 
+Protected paged pairs, coding turns and public display carry an optional
+validated RFC3339 timestamp from the row's verified native event. Older
+readers and rows without a verified time omit the field. Reader executable
+identity remains part of the cursor key. Reopen History after changing the
+selected reader.
+
 ## Private live preview fixture
 
 `ForwardFixture` opens a separate forward lane for an authorized live fixture.

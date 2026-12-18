@@ -3597,7 +3597,7 @@
     const validPublicEntry = entry => {
       const tool = entry?.kind === "tool";
       if (!entry || typeof entry.itemId !== "string" ||
-          Object.keys(entry).some(key => key !== "itemId" && key !== "kind" && key !== "text" &&
+          Object.keys(entry).some(key => key !== "itemId" && key !== "kind" && key !== "text" && key !== "timestamp" &&
             !(tool && (key === "summary" || key === "activity"))) ||
           (entry.text !== undefined && typeof entry.text !== "string")) return false;
       if (firstInput(entry)) return true;
@@ -3641,6 +3641,10 @@
         // Preserve the scoped error instead of trying an unprotected reader.
         onPageFallback: error => { throw error; },
       });
+      if (result.entries.some(({timestamp}) => timestamp !== undefined &&
+          (typeof timestamp !== "string" || timestamp.length > 35 ||
+           !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp) ||
+           !Number.isFinite(Date.parse(timestamp))))) throw new Error("Conversation backend is unavailable");
       if (selected) return result;
       const projection = result[protectedHistoryProjection];
       const projected = projection === "public-v1";
@@ -3791,11 +3795,27 @@
     const renderRows = (changed, reset) => {
       const current = new Map([...entries.children].filter(node => node.dataset.transcriptEntryKey)
         .map(node => [node.dataset.transcriptEntryKey, node]));
-      const rows = filter === "team" || filter === "sessions" ? [] : history.rows.filter(({entry}) => visible(entry));
+      const historyRows = filter === "team" || filter === "sessions" ? [] :
+        history.rows.filter(({entry}) => visible(entry));
       const visibleSessions = showSessions() ? sessionRows : [];
-      const nodes = [...rows, ...(showRoom() ? roomRows : []), ...visibleSessions].map(({entry, key}) => {
+      const visibleRows = [...historyRows, ...(showRoom() ? roomRows : []), ...visibleSessions];
+      const separators = new Map([...entries.children].filter(node => node.dataset.transcriptDateKey)
+        .map(node => [node.dataset.transcriptDateKey, node]));
+      let lastDate = "", dateOccurrence = 0;
+      const nodes = [];
+      for (const [index, {entry, key}] of visibleRows.entries()) {
+        const timestamp = index < historyRows.length ? assets.formatTranscriptTimestamp?.(entry) : undefined;
+        if (timestamp?.dateKey && timestamp.dateKey !== lastDate) {
+          lastDate = timestamp.dateKey;
+          const dateKey = `${timestamp.dateKey}:${dateOccurrence++}`;
+          const separator = separators.get(dateKey) || page.createElement("div");
+          separator.dataset.transcriptDateKey = dateKey;
+          separator.className = "transcript-date";
+          if (separator.textContent !== timestamp.dateLabel) separator.textContent = timestamp.dateLabel;
+          nodes.push(separator);
+        }
         const existing = current.get(key);
-        if (!reset && existing && !changed.has(key)) return existing;
+        if (!reset && existing && !changed.has(key)) { nodes.push(existing); continue; }
         const message = page.createElement("div");
         const presentation = transcriptEntryPresentation(entry);
         message.className = `message ${presentation.kind}`;
@@ -3817,15 +3837,15 @@
         const footer = page.createElement("div");
         footer.className = "message-footer";
         footer.append(assets.createTranscriptCopyButton(entry));
-        if (entry.timestamp && assets.formatTranscriptTimestamp) {
+        if (timestamp?.dateTime) {
           const time = page.createElement("time");
           time.className = "message-time";
-          updateTranscriptTimestamp(time, assets.formatTranscriptTimestamp(entry));
+          updateTranscriptTimestamp(time, timestamp);
           footer.append(time);
         }
         message.append(footer);
-        return message;
-      });
+        nodes.push(message);
+      }
       if (nodes.length !== entries.children.length || nodes.some((node, i) => entries.children[i] !== node)) {
         entries.replaceChildren(...nodes);
       }

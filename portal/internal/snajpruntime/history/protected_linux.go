@@ -703,7 +703,7 @@ func decodeProtectedPage(fields helperFields, session string, req protectedReque
 	if len(proofFields) != 6 || !ok {
 		return nil, ErrSourceLost
 	}
-	rows, err := readHelperRows(fields["rows"])
+	rows, err := readHelperRows(fields["rows"], false)
 	if err != nil || len(rows) != 2 || !proof.bindRows(rows, req.Initial.Sequence) {
 		return nil, ErrSourceLost
 	}
@@ -766,7 +766,7 @@ func (proof protectedProof) bindRows(rows []Row, input uint64) bool {
 }
 
 func decodeProtectedDirectRows(fields helperFields, bound Watermark, req protectedRequest) ([]Row, error) {
-	rows, err := readHelperRows(fields["rows"])
+	rows, err := readHelperRows(fields["rows"], false)
 	if err != nil || (len(rows) != 2 && len(rows) != 4) {
 		return nil, ErrSourceLost
 	}
@@ -1221,7 +1221,7 @@ func (req protectedPagingRequest) floor() uint64 {
 }
 
 func decodeProtectedPairs(fields helperFields, bound Watermark, req protectedPagingRequest) ([]Row, uint64, error) {
-	rows, err := readHelperRows(fields["rows"])
+	rows, err := readHelperRows(fields["rows"], true)
 	if err != nil || len(rows) < 2 || len(rows)%2 != 0 {
 		return nil, 0, ErrSourceLost
 	}

@@ -19,7 +19,7 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 		"exact", "null final", "missing final", "empty final", "wrong final type",
 		"user final", "tool final", "off-page final", "duplicate final row",
 		"changed bound", "changed request", "wrong input digest", "proof field",
-		"legacy empty user", "tool payload", "cursor at cut", "timed newest", "missing timing",
+		"legacy empty user", "tool payload", "cursor at cut", "row timestamp", "empty row timestamp", "timed newest", "missing timing",
 		"wrong timing echo", "unsolicited timing",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -29,7 +29,7 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 				{ID: strings.Repeat("a", 32) + "/0", Role: "assistant", Text: "Answer [masked]"},
 				{ID: strings.Repeat("b", 32) + "/0", Role: "assistant", Text: "Later public row"},
 			}
-			// The native wire emits only these three lower-case row fields.
+			// Older helpers omit the optional lower-case timestamp field.
 			wireRows := make([]map[string]string, len(rows))
 			for i, row := range rows {
 				wireRows[i] = map[string]string{"id": row.ID, "role": row.Role, "text": row.Text}
@@ -43,6 +43,11 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 			var wantTiming TurnTiming
 			localRequest := req
 			switch name {
+			case "row timestamp":
+				rows[2].Timestamp = "2026-12-18T10:12:34.125Z"
+				wireRows[2]["timestamp"] = rows[2].Timestamp
+			case "empty row timestamp":
+				wireRows[2]["timestamp"] = ""
 			case "timed newest", "missing timing", "wrong timing echo":
 				localRequest.Before, localRequest.Timing = 0, 1
 				reply["request"] = localRequest
@@ -101,11 +106,15 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 				t.Fatal(err)
 			}
 			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, localRequest, 2)
-			if name == "exact" || name == "null final" || name == "timed newest" {
+			if name == "exact" || name == "null final" || name == "timed newest" || name == "row timestamp" {
 				if err != nil || len(page.Rows) != 4 || page.Rows[0].Input.Sequence != 10 || page.Rows[0].Text != rows[0].Text || page.Rows[2] != rows[2] ||
 					!page.More || page.NextBefore != 12 || page.Watermark != frozen ||
 					page.DisplayFinalID != wantFinal || page.Timing != wantTiming || page.final != nil {
 					t.Fatalf("public page = %+v, %v", page, err)
+				}
+				entries, err := projectRows(page.Rows)
+				if err != nil || entries[2].Timestamp != rows[2].Timestamp || entries[0].Timestamp != "" {
+					t.Fatalf("public timestamp projection = %+v, %v", entries, err)
 				}
 				encoded, err := json.Marshal(page)
 				if err != nil || strings.Contains(string(encoded), "DisplayFinalID") ||

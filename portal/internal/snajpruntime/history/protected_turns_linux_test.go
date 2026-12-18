@@ -84,6 +84,9 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 				reply["request"], first["instance"] = req, firstProtectedFixtureInstance
 			}
 			switch name {
+			case "mixed":
+				rows[0]["timestamp"] = "2026-12-18T10:12:34.125Z"
+				rows[5]["timestamp"] = "2026-12-18T10:12:43.722Z"
 			case "repeated empty":
 				last["outcome"], last["kind"], last["items"] = "turn_interrupted", "goal", []map[string]any{}
 				reply["rows"] = rows[:2]
@@ -196,6 +199,9 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 				entries, err := projectRows(result.page.Rows)
 				if err != nil || entries[5].TurnStatus != "completed" || entries[0].ClientUserMessageID != "" {
 					t.Fatalf("private receipt leaked into projection: %+v, %v", entries, err)
+				}
+				if entries[0].Timestamp != rows[0]["timestamp"] || entries[5].Timestamp != rows[5]["timestamp"] || entries[1].Timestamp != "" {
+					t.Fatalf("strict timestamp projection = %+v", entries)
 				}
 			case "initial v4", "annotated initial":
 				want := ProtectedTurnInput{Sequence: 7, Request: requestID}

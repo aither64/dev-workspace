@@ -25,7 +25,7 @@ type protectedTurnDecoder struct {
 }
 
 func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protectedPagingRequest) ([]Row, uint64, *ProtectedFinalAnswer, error) {
-	rows, err := readHelperRows(fields["rows"])
+	rows, err := readHelperRows(fields["rows"], true)
 	if err != nil {
 		return nil, 0, nil, err
 	}

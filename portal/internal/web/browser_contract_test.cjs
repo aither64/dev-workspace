@@ -416,14 +416,14 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     const privatePage = (rows, cursor = null) => ({threadId: pageResult.threadId, status: "idle", entries: rows, hasOlder: cursor !== null, olderCursor: cursor});
     const protectedResponse = (value, frontier, status = 200) =>
       new Response(JSON.stringify(value), {status, headers: frontier ? {"X-Workspace-Send-Frontier": frontier} : {}});
-    const mountedPaging = fetchRequest => {
+    const mountedPaging = (fetchRequest, turns = false) => {
       const tab = Object.assign(new EventTarget(), {hidden: false});
       const window = Object.assign(new EventTarget(), {location: {hash: "", search: "", replace: path => navigations.push(path)}});
       const elements = Object.fromEntries(["transcript-entries", "conversation-connection", "load-older", "repair-history", "history-controls"].map(id => [id, new Element()]));
       tab.createElement = () => new Element();
       tab.getElementById = id => elements[id];
       tab.querySelectorAll = () => [];
-      const target = {dataset: {...body.dataset, protectedPaging: "true"}};
+      const target = {dataset: {...body.dataset, protectedPaging: "true", protectedTurns: String(turns)}};
       const view = mountProtectedLeadConversation({body: target, page: tab, browser: window, assets: sharedAssets,
         request: createRequest((path, options) => {
           assert.equal(options.headers.get("X-Workspace-Conversation-Scope"), target.dataset.conversationScope);
@@ -487,6 +487,34 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     secondTab.sync.destroy();
 
     const settle = () => new Promise(resolve => setImmediate(resolve));
+    for (const projected of [false, true]) {
+      const withTime = (pair, time, turnId) => pair.map((entry, index) => ({...entry,
+        ...(index ? {} : {timestamp: time}), ...(projected ? {} : {turnId})}));
+      const newest = withTime(latest, "2026-12-18T10:12:34.125Z", "d".repeat(32));
+      const older = withTime(original, "2026-12-16T10:12:34.125Z", "e".repeat(32));
+      let invalid = false;
+      const fixture = mountedPaging(cursor => new Response(JSON.stringify(cursor ? privatePage(older) :
+        privatePage(invalid ? [{...newest[0], timestamp: null}, newest[1]] : newest, "old")), {
+        headers: projected ? {"X-Workspace-History-Projection": "public-v1"} : {},
+      }), true);
+      const mounted = fixture.elements["transcript-entries"];
+      assert.equal(await fixture.sync.refresh(), true);
+      const [separator, message, answer] = mounted.children;
+      assert.equal(separator.className, "transcript-date");
+      assert.equal(separator.textContent, conversationAssets.formatTranscriptTimestamp(newest[0]).dateLabel);
+      assert.equal(message.children.at(-1).children.at(-1).dateTime, newest[0].timestamp);
+      assert.equal(answer.children.at(-1).children.length, 1, "missing time must stay absent");
+      fixture.elements["load-older"].dispatchEvent(new Event("click"));
+      await settle();
+      assert.equal(mounted.children[0].textContent, conversationAssets.formatTranscriptTimestamp(older[0]).dateLabel);
+      assert.equal(mounted.children[1].children.at(-1).children.at(-1).dateTime, older[0].timestamp);
+      assert.equal(await fixture.sync.refresh(), true);
+      assert.equal(mounted.children[4], message, "timestamp refresh must preserve the rendered row");
+      invalid = true;
+      assert.equal(await fixture.sync.refresh(), false);
+      assert.equal(mounted.children.length, 0, "invalid timestamp must not publish");
+      fixture.sync.destroy();
+    }
     const later = pair(22, "d", "Later");
     const regressions = [];
     for (const kind of ["older", "repair"]) {
