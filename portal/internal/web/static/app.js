@@ -3706,16 +3706,34 @@
         action, address: "lead", irc: {generation: roomGeneration, ...extra},
       }, read.signal);
       try {
-        const status = await ask("irc-status");
-        if (!current()) return;
-        const routes = sharedTeamRoomRoutes(status.routes);
-        if (routes.length !== 1 || !routes[0].token || !status.boundary) throw new Error();
-        const route = routes[0].token, boundary = status.boundary;
+        let route, boundary, before, result;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const status = await ask("irc-status");
+          if (!current()) return;
+          read.signal.throwIfAborted();
+          const routes = sharedTeamRoomRoutes(status.routes);
+          if (routes.length !== 1 || !routes[0].token || !status.boundary) throw new Error();
+          if (attempt === 0) {
+            route = routes[0].token;
+            before = olderPage && roomPage?.route === route ? roomPage.before : 0;
+          } else if (routes[0].token !== route) throw new Error();
+          boundary = status.boundary;
+          try {
+            result = await ask("irc-read", {route, boundary, before});
+            break;
+          } catch (error) {
+            if (!current()) return;
+            read.signal.throwIfAborted();
+            if (error.status !== 409 || error.code !== "irc_boundary_stale") throw error;
+            // A second race may keep only the current route's already proved
+            // rows. Never carry the signed boundary into the next read.
+            if (attempt === 1) {
+              if (roomPage?.route === route) return;
+              throw error;
+            }
+          }
+        }
         const sameRoom = roomPage?.route === route;
-        // The boundary signs a specific journal watermark. Use the current
-        // status for each read, including Older on the same operator route.
-        const before = olderPage && sameRoom ? roomPage.before : 0;
-        const result = await ask("irc-read", {route, boundary, before});
         if (!current()) return;
         read.signal.throwIfAborted();
         if (result.boundary !== boundary || !Array.isArray(result.rows) ||

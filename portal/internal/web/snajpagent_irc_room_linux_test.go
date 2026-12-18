@@ -3,8 +3,12 @@
 package web
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -108,5 +112,45 @@ func TestIRCRoomBrowserPageSeparatesChatFromDelivery(t *testing.T) {
 			want[i].Kind, want[i].Nick, want[i].Text = "delivery", "", ""
 		}
 		check(t, sessionview.IRCPage{Rows: rows}, true, want)
+	})
+}
+
+func TestIRCRoomStaleBoundaryRechecksPublication(t *testing.T) {
+	s := &Server{}
+	boundary := strings.Repeat("a", 64)
+	for _, supplied := range []string{"", strings.ToUpper(boundary), strings.Repeat("g", 64)} {
+		rec := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+		err := s.publishSnajpagentRoomBoundaryStale(t.Context(), rec, supplied, func(context.Context) error {
+			t.Fatal("malformed boundary reached the final check")
+			return nil
+		})
+		if err == nil || rec.Body.Len() != 0 {
+			t.Fatalf("malformed boundary produced a response: %q, %v", rec.Body, err)
+		}
+	}
+	t.Run("current authority", func(t *testing.T) {
+		rec := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+		if err := s.publishSnajpagentRoomBoundaryStale(t.Context(), rec, boundary, func(ctx context.Context) error {
+			return ctx.Err()
+		}); err != nil || rec.Code != http.StatusConflict || rec.flushes != 1 ||
+			rec.Body.String() != "{\"code\":\"irc_boundary_stale\",\"error\":\"Team roster is unavailable.\"}\n" {
+			t.Fatalf("stale response = %d %q, %v", rec.Code, rec.Body, err)
+		}
+	})
+	t.Run("lost before publication", func(t *testing.T) {
+		rec := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+		checks := 0
+		defer func() {
+			if recovered := recover(); recovered != http.ErrAbortHandler || rec.Body.Len() != 0 || rec.flushes != 0 {
+				t.Fatalf("stale response crossed authority loss: %v, %q", recovered, rec.Body)
+			}
+		}()
+		_ = s.publishSnajpagentRoomBoundaryStale(t.Context(), rec, boundary, func(context.Context) error {
+			checks++
+			if checks == 1 {
+				return nil
+			}
+			return context.Canceled
+		})
 	})
 }

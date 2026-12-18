@@ -249,8 +249,16 @@ func serveTeamRoomBrowserPage(f *protectedDirectHTTPFixture, w http.ResponseWrit
 		_ = json.NewEncoder(w).Encode(map[string]any{"routes": routes, "boundary": boundary})
 		return
 	}
-	if input.Action != "irc-read" || mode == "closed" || mode == "denied" || irc.Route != route || irc.Boundary != boundary || irc.Before > sequence {
-		http.NotFound(w, r)
+	if input.Action != "irc-read" || mode == "closed" || mode == "denied" || irc.Route != route || irc.Before > sequence {
+		f.server.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
+		return
+	}
+	if irc.Boundary != boundary {
+		if err := f.server.publishSnajpagentRoomBoundaryStale(r.Context(), w, irc.Boundary, func(ctx context.Context) error {
+			return ctx.Err()
+		}); err != nil {
+			f.server.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
+		}
 		return
 	}
 	last, stream := uint64(40), strings.Repeat("1", 32)

@@ -191,8 +191,14 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"routes": public, "boundary": boundary}, check)
 		return nil
 	}
-	if selected.Route == (sessionview.IRCRoute{}) || request.IRC.Boundary != boundary {
+	if selected.Route == (sessionview.IRCRoute{}) {
 		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	if request.IRC.Boundary != boundary {
+		if !automatic || !read || request.MessageID != "" || request.IRC.Before > watermark.Sequence {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		return s.publishSnajpagentRoomBoundaryStale(ctx, w, request.IRC.Boundary, check)
 	}
 	if read {
 		pin, err := ownerlaunch.PinJournal(ctx, caller.Identity.Directory, executable, owner, group)
@@ -217,6 +223,22 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		return err
 	}
 	s.publishSnajpagentTeamJSON(ctx, w, map[string]string{"state": outcome})
+	return nil
+}
+
+// The selected live route and authority must already be admitted. The opaque
+// boundary's shape does not establish that it was previously issued.
+func (s *Server) publishSnajpagentRoomBoundaryStale(ctx context.Context, w http.ResponseWriter, supplied string, check func(context.Context) error) error {
+	if len(supplied) != sha256.Size*2 {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	decoded, err := hex.DecodeString(supplied)
+	if err != nil || hex.EncodeToString(decoded) != supplied || check(ctx) != nil {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	s.publishSnajpagentTeamJSONStatus(ctx, w, http.StatusConflict, map[string]string{
+		"error": "Team roster is unavailable.", "code": "irc_boundary_stale",
+	}, check)
 	return nil
 }
 

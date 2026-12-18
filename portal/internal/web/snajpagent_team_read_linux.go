@@ -28,6 +28,10 @@ import (
 const snajpagentTeamReadTimeout = 8 * time.Second
 
 func (s *Server) publishSnajpagentTeamJSON(ctx context.Context, w http.ResponseWriter, value any, rechecks ...func(context.Context) error) {
+	s.publishSnajpagentTeamJSONStatus(ctx, w, http.StatusOK, value, rechecks...)
+}
+
+func (s *Server) publishSnajpagentTeamJSONStatus(ctx context.Context, w http.ResponseWriter, status int, value any, rechecks ...func(context.Context) error) {
 	transport := newSnajpagentHistoryTransport(w)
 	if transport == nil || transport.boundJSON(ctx) != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -37,7 +41,7 @@ func (s *Server) publishSnajpagentTeamJSON(ctx context.Context, w http.ResponseW
 		transport.checkPublication = rechecks[0]
 	}
 	defer transport.abortUnfinished()
-	s.writeJSON(transport, http.StatusOK, value)
+	s.writeJSON(transport, status, value)
 	transport.finish()
 }
 
