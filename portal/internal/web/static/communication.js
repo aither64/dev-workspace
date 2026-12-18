@@ -16,7 +16,7 @@
   const counters = panel?.querySelector("[data-communication-counts]");
   const transcriptWarning = document.getElementById("session-communication-warning");
   let filter = document.querySelector("[data-transcript-filter][aria-selected=true]")?.dataset.transcriptFilter;
-  const transcriptVisible = () => !nativeContact && (!document.body.dataset.selectedMember || document.body.dataset.selectedMember === "lead") && ["all", "sessions"].includes(filter) && document.getElementById("codex")?.classList.contains("active");
+  const transcriptVisible = () => (!document.body.dataset.selectedMember || document.body.dataset.selectedMember === "lead") && ["all", "sessions"].includes(filter) && document.getElementById("codex")?.classList.contains("active");
   const settingsVisible = () => panel && !panel.hidden && document.getElementById("settings")?.classList.contains("active");
   let active = true;
   const current = () => active && body.dataset.session === slug && body.dataset.sessionBackend === backend &&
@@ -55,7 +55,7 @@
       if (read.signal.aborted || !visible()) return;
       if (!response.ok) throw new Error(value.error || "Communication could not be read.");
       generation = /^[0-9a-f]{64}$/.test(value.generation || "") ? value.generation : "";
-      if (panel) {
+      if (panel && (!nativeContact || settingsVisible())) {
         const selected = selector.value;
         selector.replaceChildren(node("option", "Choose a session"));
         selector.firstChild.value = "";
@@ -86,10 +86,21 @@
         const received = value.messages.filter(message => endpointSlug(message.to) === slug && message.status === "delivered").length;
         if (counters) counters.textContent = `${sent} sent · ${received} received`;
       }
-      if (!nativeContact) document.dispatchEvent(new CustomEvent("session-communication-updated", {detail: {messages: value.messages}}));
+      if (!nativeContact || transcriptVisible()) {
+        const messages = nativeContact ? value.messages.filter(message =>
+          [message.from, message.to].some(endpoint => endpoint?.backend === "snajpagent" && endpointSlug(endpoint) === slug)) : value.messages;
+        document.dispatchEvent(new CustomEvent("session-communication-updated", {
+          detail: nativeContact ? {scope, messages} : {messages},
+        }));
+      }
       showWarning("");
     } catch (error) {
-      if (!read.signal.aborted && visible()) showWarning(error.message);
+      if (!read.signal.aborted && visible()) {
+        if (nativeContact && transcriptVisible()) {
+          document.dispatchEvent(new CustomEvent("session-communication-updated", {detail: {scope}}));
+        }
+        showWarning(error.message);
+      }
     } finally { if (pending === read) pending = null; }
   }
 
@@ -121,7 +132,9 @@
   observeSettings();
   const refresh = () => {
     if (!visible()) {
-      pending?.abort();
+      const read = pending;
+      pending = null;
+      read?.abort();
       showContactStatus("");
     }
     if (transcriptWarning) transcriptWarning.hidden = !transcriptWarning.textContent || !transcriptVisible();

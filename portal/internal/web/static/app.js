@@ -789,6 +789,12 @@
     }
     return rows.flatMap((row, index) => [row, ...(insertions.get(index) || [])]);
   };
+  const sessionCommunicationEntry = message => ({
+    kind: "sessionMessage", itemId: `session-message:${message.id}`, timestamp: message.createdAt,
+    communication: {kind: "session", from: message.from.slug || message.from.session?.slug, to: message.to.slug || message.to.session?.slug},
+    text: message.text, html: message.html || "",
+    sessionDelivery: `Delivery: ${message.status}${message.detail ? ` · ${message.detail}` : ""}`,
+  });
   // Communication records are a display projection, never native history or
   // browser-send acknowledgement. CLI and MCP sends share these stable IDs.
   const mergeSessionCommunicationRows = (rows, messages, threadID, rootThreadID, keyFor = entry => entry.itemId) => {
@@ -802,10 +808,7 @@
       return !envelope || !ids.has(envelope[1]);
     });
     for (const message of relevant) {
-      const entry = {kind: "sessionMessage", itemId: `session-message:${message.id}`, timestamp: message.createdAt,
-        communication: {kind: "session", from: message.from.slug || message.from.session?.slug, to: message.to.slug || message.to.session?.slug},
-        text: message.text, html: message.html || "",
-        sessionDelivery: `Delivery: ${message.status}${message.detail ? ` · ${message.detail}` : ""}`};
+      const entry = sessionCommunicationEntry(message);
       const row = {key: keyFor(entry), entry};
       const index = result.findIndex(candidate => candidate.entry.timestamp && Date.parse(candidate.entry.timestamp) > Date.parse(entry.timestamp));
       if (index < 0) result.push(row); else result.splice(index, 0, row);
@@ -2799,6 +2802,13 @@
     }
   });
 
+  const sendProtectedTeamAction = (request, slug, scope, body, signal) => request(apiPath(slug, "team"), {
+    signal, method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+    headers: {"X-Workspace-Team-Scope": scope}, body: JSON.stringify(body),
+  });
+
+  const sharedTeamRoomRoutes = routes => routes.filter(route => route.room === "#team" && !route.peer && route.connected === true);
+
   const mountTeamIRC = ({panel, send, page, browser, assets, active}) => {
     const irc = panel.querySelector("[data-team-irc]");
     if (!irc) return {reset() {}, open() {}};
@@ -2889,7 +2899,7 @@
       if (!read.isCurrent() || !active()) return;
       const sharedRoom = automatic && !scope.retained;
       const available = !automatic ? result.routes : sharedRoom ?
-        result.routes.filter(route => route.room === "#team" && !route.peer && route.connected === true) :
+        sharedTeamRoomRoutes(result.routes) :
         result.routes.filter(route => route.peer && !route.room);
       if (sharedRoom && available.length !== 1) {
         reset();
@@ -3029,12 +3039,7 @@
     if (!panel?.hasAttribute("data-protected-team")) return null;
     const slug = body.dataset.session;
     const active = () => currentScope() && panel.classList.contains("active");
-    const send = (body, signal) => request(apiPath(slug, "team"), {
-      signal,
-      method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
-      headers: {"X-Workspace-Team-Scope": panel.dataset.protectedTeam},
-      body: JSON.stringify(body),
-    });
+    const send = (body, signal) => sendProtectedTeamAction(request, slug, panel.dataset.protectedTeam, body, signal);
     bindTeamForms({root: panel, browser, send, permitted: active, managed: true, protectedTeam: true,
       reload: () => browser.location.reload(),
     });
@@ -3442,11 +3447,12 @@
     };
     const memberClient = target => ({
       async threadPage({cursor, signal}) {
+        if (!target.scope) throw changedHistory;
         const result = await readMember("team-thread", target, signal, cursor);
         if (result.member !== target.address || result.transcript?.threadId !== target.scope ||
             result.transcript.status !== "unknown" || result.transcript.assistantPreview !== undefined ||
             result.transcript.hasOlder !== (result.transcript.olderCursor != null)) {
-          throw new Error("Conversation backend is unavailable");
+          throw changedHistory;
         }
         return result.transcript;
       },
@@ -3493,18 +3499,19 @@
     const changedHistory = new Error("Conversation history changed");
     const publicRows = new WeakMap();
     let newestGeneration = 0, publicHistory = false;
+    let inPage = true, historyVisible = false;
     const boundScope = () => body.dataset.session === slug && body.dataset.sessionBackend === backend &&
       body.dataset.conversationScope === scope &&
       (body.dataset.protectedPaging === "true") === paging &&
       (body.dataset.protectedTurns === "true") === turns && (body.dataset.protectedDirectKey || "") === directKey &&
       (body.dataset.protectedComposer === "true") === composerEnabled;
-    const currentScope = () => !page.hidden && boundScope();
+    const currentScope = () => inPage && !page.hidden && boundScope();
     const currentGoalScope = () => !retired && currentScope();
     const currentLeadScope = () => !member && currentGoalScope();
     const activeConversation = () => !retired && currentScope() && (conversationPanel?.classList.contains("active") ?? true);
     const leadConversation = () => !member && activeConversation();
-    const currentHistoryScope = () => currentScope() && (!member || activeConversation());
-    const planView = mountProtectedPlan({page, browser, assets, request, client, key: directKey || scope, currentScope: currentLeadScope, composer: () => composer});
+    const currentHistoryScope = activeConversation;
+    const planView = mountProtectedPlan({page, browser, assets, request, client, key: directKey || scope, currentScope: leadConversation, composer: () => composer});
     const invalidateHistoryOffer = () => {
       displayedFrontier = "";
       planView?.clear();
@@ -3518,21 +3525,36 @@
     };
     const renderHistoryControls = () => {
       if (!controls) return;
-      older.hidden = !history.hasOlder || history.gap || Boolean(retryKind);
-      repair.hidden = !history.repairCursor && !retryKind;
-      older.disabled = repair.disabled = Boolean(historyRead);
+      const conversation = filter !== "team" && filter !== "sessions";
+      older.hidden = filter === "team" ? !roomPage?.before : !conversation || !history.hasOlder || history.gap || Boolean(retryKind);
+      repair.hidden = !conversation || !history.repairCursor && !retryKind;
+      older.disabled = filter === "team" ? Boolean(roomRead) : Boolean(historyRead);
+      repair.disabled = Boolean(historyRead);
       controls.hidden = older.hidden && repair.hidden;
     };
+    const pauseHistoryReads = () => {
+      reads.pause();
+      roomReads.pause();
+      historyRead = roomRead = null;
+      invalidateHistoryOffer();
+      renderHistoryControls();
+    };
     const clear = (keepActivity = false) => {
-      displayedFrontier = "";
-      planView?.clear();
+      pauseHistoryReads();
       if (!keepActivity) { activitySnapshot = null; stop?.invalidate(); }
       queueView?.clear();
-      reads.pause(); reads.resume();
-      historyRead = null; retryKind = "";
-      history.clear(); entries.replaceChildren(); renderHistoryControls(); composer?.update();
+      if (historyVisible) { reads.resume(); roomReads.resume(); }
+      retryKind = "";
+      history.clear();
+      discardRoom();
+      sessionRows = [];
+      sessionRead = false;
+      entries.replaceChildren();
+      renderHistoryControls();
+      composer?.update();
+      sourceWarning();
       renderedPage = false;
-      for (const view of [...views.values(), allView]) view.unread = false;
+      for (const view of [...views.values(), allView]) Object.assign(view, {top: 0, follows: true, unread: false});
       updateOutput();
     };
     const showConnectionLoss = (error, retry) => assets.renderConnectionStatus(notice, {
@@ -3542,7 +3564,6 @@
       clear(true);
       // Keep the shared sync lane. A Newest that started before the loss
       // cannot restore its rows, status or selection even if abort arrives late.
-      invalidateHistoryOffer();
       historyLost = true;
       showConnectionLoss(error, () => sync?.retry());
     };
@@ -3609,8 +3630,14 @@
     const readPage = async (signal, cursor) => {
       if (retired || !currentHistoryScope()) throw new Error("Conversation backend is unavailable");
       const selected = member;
-      const result = await assets.readTranscriptPage(selected ? memberClient(selected) : client, {
-        signal, cursor, expectedThreadId: selected?.scope || threadID || undefined,
+      const expected = selected?.scope || threadID;
+      const source = selected ? memberClient(selected) : client;
+      const result = await assets.readTranscriptPage({async threadPage(options) {
+        const response = await source.threadPage(options);
+        if (!response?.threadId || expected && response.threadId !== expected) throw changedHistory;
+        return response;
+      }}, {
+        signal, cursor,
         // Preserve the scoped error instead of trying an unprotected reader.
         onPageFallback: error => { throw error; },
       });
@@ -3633,7 +3660,7 @@
             result.entries.some((entry, index) => typeof entry?.text !== "string" ||
               (index % 2 === 0 ? entry.kind !== "userMessage" || !/^(?:event\/[1-9][0-9]*\/input_received|fork\/[0-9a-f]{32}\/user)$/.test(entry.itemId) :
                 entry.kind !== "agentMessage" || !/^(?:[0-9a-f]{32}\/0|fork\/[0-9a-f]{32}\/assistant)$/.test(entry.itemId))))) {
-        throw new Error("Conversation backend is unavailable");
+        throw changedHistory;
       }
       return result;
     };
@@ -3641,7 +3668,117 @@
     const newOutput = page.getElementById("new-output");
     const views = new Map(filters.map(button => [button.dataset.transcriptFilter, {top: 0, follows: true, unread: false}]));
     const allView = {top: 0, follows: true, unread: false};
+    const teamPanel = page.getElementById("team");
+    const room = teamPanel?.querySelector("[data-team-irc-automatic]");
+    const teamScope = teamPanel?.dataset.protectedTeam, roomGeneration = room?.dataset.teamIrc;
+    const sourceNotice = page.getElementById("protected-transcript-source");
+    const roomReads = createReadScope();
+    const communicationPanel = page.getElementById("communication");
+    const communicationScope = communicationPanel?.dataset.communicationScope;
+    let roomRead = null, roomPage = null, roomRows = [], roomStatus = "", sessionRows = [], sessionRead = false;
+    const showSessions = () => !member && ["all", "sessions"].includes(filter);
+    const showRoom = () => !member && ["all", "team"].includes(filter);
+    const roomBound = () => teamScope && roomGeneration &&
+      teamScope === teamPanel.dataset.protectedTeam && roomGeneration === room.dataset.teamIrc;
+    const roomCurrent = () => currentHistoryScope() && showRoom() && roomBound();
+    const communicationBound = () => communicationScope && communicationScope === communicationPanel.dataset.communicationScope;
+    const discardRoom = () => { roomPage = null; roomRows = []; roomStatus = ""; };
+    const sourceWarning = () => {
+      if (!sourceNotice) return;
+      const text = filter === "sessions" ? (!member && sessionRead && !sessionRows.length ?
+        "No saved session messages. Live session messages are unavailable." : "Live session messages are unavailable.") :
+        showRoom() && (roomGeneration || filter === "team") ?
+          roomStatus || (!roomCurrent() ? "The team room is unavailable." : "") : "";
+      if (sourceNotice.textContent !== text) sourceNotice.textContent = text;
+      sourceNotice.hidden = !text;
+    };
+    const updateRoom = async (olderPage = false) => {
+      if (!roomCurrent() || roomRead || olderPage && !roomPage?.before) return;
+      const read = roomReads.begin(8_000);
+      roomRead = read;
+      renderHistoryControls();
+      const current = () => read.isCurrent() && roomRead === read && roomCurrent();
+      const ask = (action, extra) => sendProtectedTeamAction(request, slug, teamScope, {
+        action, address: "lead", irc: {generation: roomGeneration, ...extra},
+      }, read.signal);
+      try {
+        let selection = roomPage;
+        if (!olderPage) {
+          const status = await ask("irc-status");
+          if (!current()) return;
+          const routes = sharedTeamRoomRoutes(status.routes);
+          if (routes.length !== 1 || !routes[0].token || !status.boundary) throw new Error();
+          selection = {route: routes[0].token, boundary: status.boundary, before: 0};
+        }
+        const {route, boundary, before} = selection;
+        const result = await ask("irc-read", {route, boundary, before});
+        if (!current()) return;
+        read.signal.throwIfAborted();
+        if (result.boundary !== boundary || !Array.isArray(result.rows) ||
+            result.more && (!Number.isSafeInteger(result.before) || result.before <= 0 ||
+              before && result.before >= before)) throw new Error();
+        const previous = new Map(roomRows.map(row => [row.key, row.entry]));
+        const samePage = roomPage?.route === route && roomPage?.boundary === boundary;
+        const rows = new Map((samePage ? roomRows : []).map(row => [row.key, row]));
+        for (const row of result.rows) {
+          if (!["message", "notice"].includes(row.kind)) continue;
+          if (!/^[0-9a-f]{32}$/.test(row.stream) || !Number.isSafeInteger(row.sequence) || row.sequence <= 0 ||
+              !Number.isSafeInteger(row.seq) || typeof row.nick !== "string" || typeof row.text !== "string") throw new Error();
+          const key = `team-irc:${row.stream}:${row.sequence}`;
+          rows.set(key, {key, sequence: row.seq, entry: {kind: "teamMessage", itemId: key, text: row.text,
+            communication: {kind: "team", from: row.nick}}});
+        }
+        const next = [...rows.values()].sort((a, b) => a.sequence - b.sequence);
+        const changed = new Set(next.filter(({key, entry}) => previous.get(key)?.text !== entry.text ||
+          previous.get(key)?.communication.from !== entry.communication.from).map(row => row.key));
+        const first = roomPage === null;
+        const anchor = transcript && firstVisibleTranscriptRow(transcript, entries.children);
+        const offset = anchor?.getBoundingClientRect().top;
+        if (olderPage || !samePage) {
+          roomPage = {route, boundary, before: result.more ? result.before : 0};
+        }
+        roomRows = next;
+        roomStatus = result.streamReset || result.rows.some(row => row.gap) ? "Message or tool history is incomplete." : "";
+        for (const name of ["all", "team"]) {
+          const view = views.get(name);
+          if (!first && !olderPage && changed.size && view && !view.follows) view.unread = true;
+        }
+        renderRows(changed, false);
+        if (!olderPage && (views.get(filter) || allView).follows) follow();
+        else if (anchor?.isConnected) transcript.scrollTop += anchor.getBoundingClientRect().top - offset;
+      } catch (_) {
+        if (!current()) return;
+        discardRoom();
+        roomStatus = "The team room is unavailable.";
+        renderRows(new Set(), false);
+      } finally {
+        read.finish();
+        if (roomRead === read) {
+          roomRead = null;
+          renderHistoryControls();
+          sourceWarning();
+          updateOutput();
+        }
+      }
+    };
     let filter = filters.length ? "messages" : "all", renderedPage = false;
+    const scopedSources = new browser.MutationObserver(() => {
+      if (!roomBound()) {
+        roomReads.pause();
+        if (historyVisible) roomReads.resume();
+        roomRead = null;
+        discardRoom();
+      }
+      if (!communicationBound()) { sessionRows = []; sessionRead = false; }
+      if (!retired) renderRows(new Set(), false);
+      renderHistoryControls();
+      sourceWarning();
+    });
+    if (room && teamPanel) {
+      scopedSources.observe(teamPanel, {attributes: true, attributeFilter: ["data-protected-team"]});
+      scopedSources.observe(room, {attributes: true, attributeFilter: ["data-team-irc"]});
+    }
+    if (communicationScope) scopedSources.observe(communicationPanel, {attributes: true, attributeFilter: ["data-communication-scope"]});
     const visible = (entry, name = filter) => transcriptEntryVisible(entry, name);
     const updateOutput = () => { if (newOutput) newOutput.hidden = !(views.get(filter) || allView).unread; };
     const follow = () => {
@@ -3654,13 +3791,27 @@
     const renderRows = (changed, reset) => {
       const current = new Map([...entries.children].filter(node => node.dataset.transcriptEntryKey)
         .map(node => [node.dataset.transcriptEntryKey, node]));
-      const nodes = history.rows.filter(({entry}) => visible(entry)).map(({entry, key}) => {
+      const rows = filter === "team" || filter === "sessions" ? [] : history.rows.filter(({entry}) => visible(entry));
+      const visibleSessions = showSessions() ? sessionRows : [];
+      const nodes = [...rows, ...(showRoom() ? roomRows : []), ...visibleSessions].map(({entry, key}) => {
         const existing = current.get(key);
         if (!reset && existing && !changed.has(key)) return existing;
         const message = page.createElement("div");
-        message.className = `message ${assets.transcriptEntryPresentation(entry).kind}`;
+        const presentation = transcriptEntryPresentation(entry);
+        message.className = `message ${presentation.kind}`;
         message.dataset.transcriptEntryKey = key;
-        renderMessageMarkdown(message, {text: entry.text});
+        if (presentation.team || presentation.session) {
+          const label = page.createElement("div");
+          label.className = presentation.session ? "message-session-label" : "message-team-label";
+          label.textContent = presentation.label;
+          message.append(label, page.createTextNode(entry.text));
+          if (presentation.session) {
+            const status = page.createElement("p");
+            status.className = "muted message-session-delivery";
+            status.textContent = entry.sessionDelivery;
+            message.append(status);
+          }
+        } else renderMessageMarkdown(message, {text: entry.text});
         wrapPlainMessageText(message, entry);
         if (turns && entry.attachments?.length) message.append(assets.renderAttachments(entry.attachments));
         const footer = page.createElement("div");
@@ -3682,6 +3833,7 @@
     if (transcript) {
       transcript.tabIndex = 0;
       transcript.addEventListener("scroll", () => {
+        if (!historyVisible || !currentHistoryScope()) return;
         const view = views.get(filter) || allView;
         view.top = transcript.scrollTop;
         view.follows = shouldFollowTranscript(transcript);
@@ -3690,6 +3842,12 @@
       }, {passive: true});
     }
     newOutput?.addEventListener("click", follow);
+    const restoreView = () => {
+      const view = views.get(filter) || allView;
+      if (view.follows) follow();
+      else if (transcript) transcript.scrollTop = view.top;
+      updateOutput();
+    };
     const selectFilter = button => {
       if (button.dataset.transcriptFilter === filter) return;
       filter = button.dataset.transcriptFilter;
@@ -3699,12 +3857,33 @@
         control.setAttribute("aria-selected", String(selected));
         control.tabIndex = selected ? 0 : -1;
       }
-      const view = views.get(filter);
+      if (!showRoom()) { roomReads.pause(); roomReads.resume(); roomRead = null; }
+      page.dispatchEvent(new browser.CustomEvent("session-transcript-filter-change", {detail: member ? "" : filter}));
       renderRows(new Set(), false);
-      if (view.follows) follow();
-      else if (transcript) transcript.scrollTop = view.top;
-      updateOutput();
+      renderHistoryControls();
+      sourceWarning();
+      restoreView();
+      if (showRoom()) void updateRoom();
     };
+    page.addEventListener("session-communication-updated", event => {
+      if (!communicationBound() || event.detail?.scope !== communicationScope || !currentHistoryScope() || !showSessions()) return;
+      const previous = new Map(sessionRows.map(row => [row.key, row.entry]));
+      sessionRead = Array.isArray(event.detail.messages);
+      sessionRows = sessionRead ? event.detail.messages.map(message => {
+        const entry = sessionCommunicationEntry(message);
+        return {key: entry.itemId, entry};
+      }) : [];
+      const changed = new Set(sessionRows
+        .filter(row => JSON.stringify(previous.get(row.key)) !== JSON.stringify(row.entry)).map(row => row.key));
+      for (const name of ["all", "sessions"]) {
+        const view = views.get(name);
+        if (changed.size && view && !view.follows) view.unread = true;
+      }
+      renderRows(changed, false);
+      if ((views.get(filter) || allView).follows) follow();
+      sourceWarning();
+      updateOutput();
+    });
     filters.forEach((button, index) => {
       button.tabIndex = button.dataset.transcriptFilter === filter ? 0 : -1;
       button.addEventListener("click", () => selectFilter(button));
@@ -3719,12 +3898,12 @@
     });
     const applyPage = (result, isCurrent, kind, requestedGeneration) => {
       if (!isCurrent()) return;
-      if (retired || !currentScope()) { clear(); return; }
+      if (retired || !currentHistoryScope()) return;
       const projected = result[protectedHistoryProjection] === "public-v1";
       const adopting = projected && !publicHistory && kind === "newest";
       if (projected !== publicHistory && !adopting) throw changedHistory;
       const view = views.get(filter) || allView;
-      let anchor = transcript && (kind !== "newest" || adopting && !view.follows) ?
+      let anchor = transcript && (kind !== "newest" || !view.follows) ?
         firstVisibleTranscriptRow(transcript, entries.children) : null;
       const offset = anchor ? anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top : 0;
       const anchorID = adopting && anchor ?
@@ -3776,7 +3955,7 @@
           if (!view.follows && history.rows.some(({key, entry}) => changed.has(key) && visible(entry, name))) view.unread = true;
         }
       }
-      if (!isCurrent() || !currentScope()) { clear(); return; }
+      if (!isCurrent() || !currentHistoryScope()) return;
       renderRows(changed, reset);
       if (kind === "newest") {
         renderedPage = true;
@@ -3830,7 +4009,10 @@
         if (!samePage()) return;
         displayedFrontier = "";
         composer?.update();
-        if (error.code === "transcript_cursor_expired" || error.code === "transcript_reset_required") {
+        if (error.code === "transcript_reset_required") {
+          loseHistory(changedHistory.message);
+          sync.scheduleRefresh(0);
+        } else if (error.code === "transcript_cursor_expired") {
           history.invalidateCursor();
           sync.scheduleRefresh(0);
         } else if (error instanceof TypeError || read.error(error)?.name === "TimeoutError") {
@@ -3846,7 +4028,7 @@
         }
       }
     };
-    older?.addEventListener("click", () => { void readEarlier("older"); });
+    older?.addEventListener("click", () => { void (filter === "team" ? updateRoom(true) : readEarlier("older")); });
     repair?.addEventListener("click", () => { void readEarlier(history.repairCursor ? "repair" : retryKind); });
     const setComposerOffers = offers => {
       const offered = value => /^[0-9a-f]{64}$/.test(value || "") ? value : "";
@@ -3884,35 +4066,62 @@
       sync?.retry();
     };
     const observeLead = () => {
-      if (activeConversation()) {
-        void stop?.read();
-        if (member) sync?.scheduleRefresh(0);
-        else void queueView?.read();
-      } else { activitySnapshot = null; stop?.invalidate(); queueView?.clear(); }
+      if (!boundScope()) { retire(); return; }
+      const visible = currentHistoryScope();
+      if (visible !== historyVisible) {
+        historyVisible = visible;
+        if (visible) {
+          reads.resume();
+          roomReads.resume();
+          restoreView();
+          sourceWarning();
+          sync?.scheduleRefresh(0);
+          composer?.update();
+        } else {
+          pauseHistoryReads();
+          composer?.pause();
+          activitySnapshot = null;
+          stop?.invalidate(false);
+          queueView?.clear();
+        }
+      }
+      if (!visible) return;
+      void stop?.read();
+      if (!member) void queueView?.read();
     };
     browser.addEventListener("focus", observeLead);
-    browser.addEventListener("pageshow", observeLead);
-    page.addEventListener("visibilitychange", observeLead);
     page.addEventListener("session-section-change", observeLead);
     sync = assets.createConversationSync({
       eventStream: false,
       window: browser,
       document: page,
       read: async signal => {
-        if (member && !activeConversation()) return null;
+        if (!currentHistoryScope()) return null;
         const fence = newestFence.signal;
         try {
-          const result = await readPage(paging || memberSelect ? AbortSignal.any([signal, fence]) : signal);
+          const result = await readPage(AbortSignal.any([signal, fence]));
           return {result, fence};
         } catch (error) {
-          if (!fence.aborted) throw error;
-          return null;
+          if (fence.aborted || signal.aborted || !currentHistoryScope()) return null;
+          const denied = [401, 403, 404].includes(error.status);
+          const changed = error === changedHistory || error.code === "transcript_reset_required";
+          if (member && (changed || denied)) {
+            loseHistory("Conversation backend is unavailable");
+          } else if (changed || denied || publicHistory && error.status === 503) {
+            clear(error.status !== 401 && error.status !== 403);
+          } else {
+            displayedFrontier = "";
+            planView?.clear();
+            composer?.update();
+          }
+          throw error;
         }
       },
       apply: (reply, {isCurrent}) => {
         if (!reply || reply.fence.aborted || !currentHistoryScope()) return;
         try {
           applyPage(reply.result, isCurrent, "newest");
+          void updateRoom();
         } catch (error) {
           if (error === changedHistory) loseHistory(error.message);
           throw error;
@@ -3925,22 +4134,16 @@
       },
       onStateChange: state => {
         if (retired || historyLost) return;
-        if (member && (state.error || state.httpStatus)) {
-          clear(true);
-          showConnectionLoss("Conversation backend is unavailable", () => sync.retry());
-          return;
-        }
-        if (state.error || state.httpStatus || state.status === "offline" || !currentScope()) {
-          const heldNewest = (state.httpStatus === 404 || state.httpStatus === 503) &&
-            state.status !== "offline" && activeConversation();
-          if (heldNewest && state.httpStatus === 503) invalidateHistoryOffer();
-          else clear(heldNewest);
+        if (state.status === "offline") {
+          displayedFrontier = "";
+          planView?.clear();
+          composer?.update();
         }
         assets.renderConnectionStatus(notice, state, refresh);
       },
     });
     if (direct) {
-      const current = currentLeadScope;
+      const current = leadConversation;
       const uploadClient = page.getElementById("message-uploads") && assets.createUploadClient &&
         assets.createUploadClient(`/uploads/s-${encodeURIComponent(slug)}`, {
           fetch: (path, options) => {
@@ -3965,10 +4168,10 @@
         queueView = mountProtectedQueue({page, browser, assets, client, currentScope: leadConversation, composer: () => composer,
           canWrite: Boolean(page.getElementById("message-form")), activity: () => activitySnapshot});
       }
-      new browser.MutationObserver(() => {
-        if (!currentScope()) { clear(); composer?.pause(); stop?.clear(); queueView?.clear(true); }
-      }).observe(body, {attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope", "data-protected-paging", "data-protected-turns", "data-protected-direct-key", "data-protected-composer"]});
     }
+    new browser.MutationObserver(() => {
+      if (!boundScope()) retire();
+    }).observe(body, {attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope", "data-protected-paging", "data-protected-turns", "data-protected-direct-key", "data-protected-composer"]});
     const goalStrip = page.getElementById("goal-strip");
     if (goalStrip && typeof fetchRequest === "function" &&
         typeof assets.createConversationClient === "function" && typeof assets.mountGoalView === "function") {
@@ -4031,6 +4234,7 @@
       const address = requested.length === 0 ? "lead" : requested.length === 1 ? requested[0] : "";
       if (address === (member?.address ?? "lead")) return;
       member = address === "lead" ? null : {address, scope: memberScopes.get(address)};
+      page.dispatchEvent(new browser.CustomEvent("session-transcript-filter-change", {detail: member ? "" : filter}));
       if (memberSelect) memberSelect.value = address;
       for (const control of conversationPanel?.querySelectorAll?.("[data-protected-lead-only]") || []) control.hidden = Boolean(member);
       if (forkOpen) forkOpen.hidden = Boolean(member);
@@ -4060,19 +4264,19 @@
     browser.addEventListener("popstate", selectSection);
     selectSection();
     if (!tabs.length) observeLead();
-    const suspend = () => { clear(); composer?.pause(); stop?.clear(); protectedSettings?.suspend(!boundScope()); clearResources?.(); clearMonitors?.(); };
-    const resumeSettings = () => {
-      if (!boundScope()) protectedSettings?.suspend(true);
-      else protectedSettings?.resume();
+    const observeVisibility = () => {
+      observeLead();
+      if (!currentScope()) {
+        protectedSettings?.suspend(!boundScope());
+        clearResources?.();
+        clearMonitors?.();
+      } else if (!member) protectedSettings?.resume();
     };
-    browser.addEventListener("pagehide", suspend);
-    browser.addEventListener("pageshow", resumeSettings);
-    page.addEventListener("visibilitychange", () => {
-      if (page.hidden) suspend();
-      else resumeSettings();
-    });
+    browser.addEventListener("pagehide", () => { inPage = false; observeVisibility(); });
+    browser.addEventListener("pageshow", () => { inPage = true; observeVisibility(); });
+    page.addEventListener("visibilitychange", observeVisibility);
     return {sendFrontier: () => {
-      if (retired || !currentScope()) displayedFrontier = "";
+      if (!leadConversation()) displayedFrontier = "";
       return displayedFrontier;
     }};
   };

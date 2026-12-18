@@ -51,6 +51,7 @@
         {{if or .ProtectedProviderSettings .ProtectedSettingsModel}}{{template "session-settings-popup" .}}{{end}}
         {{template "session-connection-notice"}}
         {{if .ProtectedActivity}}{{template "session-conversation-duration" .}}{{end}}
+        <p id="protected-transcript-source" class="notice warning" role="status" hidden></p>
         <div class="transcript-history">
           {{if or .ProtectedPaging .ProtectedTeam}}<div id="history-controls" class="history-controls" hidden><button id="load-older" type="button" class="quiet" hidden>Load older</button><button id="repair-history" type="button" class="quiet" hidden>Retry history</button></div>{{end}}
           <div id="transcript" class="transcript"><div id="transcript-entries" role="log" aria-label="Conversation"><p class="empty">Loading conversation…</p></div></div>
@@ -706,8 +707,8 @@
         <div id="transcript-filters" class="transcript-filters" role="tablist" aria-label="Conversation view">
           <button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="all">All</button>
           <button type="button" class="quiet active" role="tab" aria-selected="true" data-transcript-filter="messages">Messages</button>
-          {{if not .ProtectedLead}}<button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="team">Team</button>
-          <button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="sessions">Sessions</button>{{end}}
+          <button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="team">Team</button>
+          <button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="sessions">Sessions</button>
           <button type="button" class="quiet" role="tab" aria-selected="false" data-transcript-filter="activity">Activity</button>
         </div>
 {{end}}

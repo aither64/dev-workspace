@@ -563,6 +563,155 @@ async function checkPublicHistory(page, baseURL, slug) {
   console.log("Mounted public History verified per-response validation and projected HTTP pages across close and Send");
 }
 
+async function checkProtectedTabRetention(page, baseURL, slug) {
+  const turn = "1".repeat(32), threadId = "2".repeat(32), frontier = "f".repeat(64);
+  const scope = "e".repeat(64), teamScope = "b".repeat(64), generation = "c".repeat(32);
+  const entries = Array.from({length: 55}, (_, index) => ({
+    itemId: `${turn}/${index}`, kind: "agentMessage", text: `Synthetic message ${index}`,
+    turnId: turn, turnStatus: "completed",
+  }));
+  const history = {threadId, entries, status: "idle", hasOlder: false, olderCursor: null};
+  const errors = [], irc = [];
+  let reads = 0, sessionReads = 0, allowRoom = true, deny = false, sessionMode = "rows", pending;
+  page.on("pageerror", error => errors.push(error.message));
+  await page.route("**/thread/page", async route => {
+    assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
+    ++reads;
+    const held = pending;
+    if (held) await held.promise;
+    await route.fulfill(deny ? {status: 403, json: {error: "Denied"}} :
+      {json: history, headers: {"X-Workspace-Send-Frontier": frontier}}).catch(() => {});
+  });
+  await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/team", route => {
+    const input = route.request().postDataJSON();
+    assert.equal(route.request().headers()["x-workspace-team-scope"], teamScope);
+    assert.equal(input.address, "lead");
+    assert.equal(input.irc.generation, generation);
+    irc.push(input);
+    if (input.action === "irc-status") return route.fulfill({json: {boundary: "bound",
+      routes: [
+        {peer: "saved-private", token: "private", connected: true},
+        ...(allowRoom ? [{room: "#team", token: "shared", connected: true}] : []),
+      ],
+    }});
+    assert.equal(input.action, "irc-read");
+    assert.equal(input.irc.route, "shared");
+    assert.equal(input.irc.boundary, "bound");
+    const previous = input.irc.before === 2;
+    return route.fulfill({json: {boundary: "bound", before: previous ? 0 : 2, more: !previous,
+      rows: [{kind: "message", stream: turn, sequence: previous ? 1 : 2, seq: previous ? 1 : 2,
+        nick: "fixture-operator", text: previous ? "Earlier shared content" : "Latest shared content"}],
+    }});
+  });
+  await page.route("**/communication", route => {
+    assert.equal(route.request().headers()["x-workspace-conversation-scope"], "fixture-contact-scope");
+    ++sessionReads;
+    if (sessionMode === "refused") return route.fulfill({status: 403, json: {error: "Denied"}});
+    return route.fulfill({json: {candidates: [], grants: [], messages: sessionMode === "rows" ? [{
+      id: "fixture-session-message", from: {backend: "snajpagent", session: {slug}}, to: {slug: "synthetic-peer"},
+      status: "delivered", text: "Retained session message",
+    }] : []}});
+  });
+  await page.goto(`${baseURL}/${slug}/#codex`);
+  const filters = page.locator("#transcript-filters [role=tab]");
+  await expect(filters).toHaveText(["All", "Messages", "Team", "Sessions", "Activity"]);
+  const filter = name => filters.filter({hasText: new RegExp(`^${name}$`)});
+  const rows = page.locator("#transcript-entries .message");
+  const sourceNotice = page.locator("#protected-transcript-source");
+  const draft = page.locator("#message-form textarea");
+  const send = page.locator("#message-send");
+  await expect(rows).toHaveCount(entries.length);
+  await draft.fill("Keep the typed draft");
+  await expect(send).toBeEnabled();
+
+  const top = await page.evaluate(async () => {
+    const transcript = document.getElementById("transcript");
+    window.retainedRow = transcript.querySelector(".message");
+    transcript.scrollTop = 90;
+    await new Promise(requestAnimationFrame);
+    return transcript.scrollTop;
+  });
+  assert(top > 0);
+  const before = reads;
+  pending = Promise.withResolvers();
+  await page.locator("#session-tab-settings").click();
+  await expect(send).toBeDisabled();
+  await expect(rows).toHaveCount(entries.length);
+  assert.equal(reads, before);
+  await page.locator("#session-tab-codex").click();
+  await expect.poll(() => reads).toBe(before + 1);
+  assert.equal(await page.evaluate(() => window.retainedRow.isConnected), true);
+  assert.equal(await page.locator("#transcript").evaluate(node => node.scrollTop), top);
+  await expect(draft).toHaveValue("Keep the typed draft");
+  await expect(send).toBeDisabled();
+
+  const hide = hidden => page.evaluate(hidden => {
+    Object.defineProperty(document, "hidden", {configurable: true, value: hidden});
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await hide(true);
+  await expect(rows).toHaveCount(entries.length);
+  const old = pending;
+  pending = Promise.withResolvers();
+  await hide(false);
+  await expect.poll(() => reads).toBe(before + 2);
+  old.resolve();
+  await expect(send).toBeDisabled();
+  await expect(rows).toHaveCount(entries.length);
+  const newest = pending;
+  pending = null;
+  newest.resolve();
+  await expect(send).toBeEnabled();
+  assert.equal(await page.evaluate(() => window.retainedRow.isConnected), true);
+
+  await filter("Team").click();
+  await expect(rows).toHaveText(["Team · fixture-operatorLatest shared content"]);
+  await page.locator("#load-older").click();
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toContainText("Earlier shared content");
+  assert(irc.every(input => input.action === "irc-status" || input.irc.route === "shared"));
+  await filter("Sessions").click();
+  await expect(rows).toHaveText(/Retained session message/);
+  await expect(sourceNotice).toHaveText("Live session messages are unavailable.");
+  await filter("Messages").click();
+  sessionMode = "empty";
+  await filter("Sessions").click();
+  await expect(rows).toHaveCount(0);
+  await expect(sourceNotice).toHaveText("No saved session messages. Live session messages are unavailable.");
+  await filter("Messages").click();
+  sessionMode = "refused";
+  const beforeRefusal = sessionReads;
+  await filter("Sessions").click();
+  await expect.poll(() => sessionReads).toBe(beforeRefusal + 1);
+  await expect(sourceNotice).toHaveText("Live session messages are unavailable.");
+  await filter("Messages").click();
+  allowRoom = false;
+  await filter("Team").click();
+  await expect(sourceNotice).toHaveText("The team room is unavailable.");
+  await expect(rows).toHaveCount(0);
+  allowRoom = true;
+  await filter("Messages").click();
+  await filter("Team").click();
+  await expect(rows).toHaveCount(1);
+  await page.locator("#team").evaluate(node => { node.dataset.protectedTeam = "a".repeat(64); });
+  await expect(rows).toHaveCount(0);
+  await expect(sourceNotice).toHaveText("The team room is unavailable.");
+
+  await filter("Messages").click();
+  await expect(rows).toHaveCount(entries.length);
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", {persisted: true})));
+  await expect(rows).toHaveCount(entries.length);
+  await expect(send).toBeDisabled();
+  deny = true;
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", {persisted: true})));
+  await expect(rows).toHaveCount(0);
+  await expect(send).toBeDisabled();
+  assert.deepEqual(errors, []);
+  console.log("Mounted section/BFCache/visibility retention and scoped transcript filters passed");
+}
+
 async function checkProtectedMember(page, baseURL, slug) {
   const scopes = {implementer0: "a".repeat(64), implementer1: "b".repeat(64)};
   const turn = "1".repeat(32), leadThread = "2".repeat(32);
@@ -644,7 +793,7 @@ async function checkProtectedMember(page, baseURL, slug) {
   await expect(send).toBeEnabled();
   await expect(page.locator("#codex-settings-open")).toBeEnabled();
 
-  await page.getByRole("tab", {name: "Team", exact: true}).click();
+  await page.locator("#session-tab-team").click();
   await page.locator('[data-team-member-history="implementer1"]').click();
   await expect(members).toHaveValue("implementer1");
   await expect(transcript).toContainText("implementer1 reply");
@@ -801,7 +950,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
       {status: order === "history-first" ? 503 : 404});
   }
 
-  if (order === "history-first") {
+  if (order === "history-first" || order === "pause") {
     await expect(rows).toHaveText("Last settled answer");
     await expect(draft).toHaveValue("");
   } else if (order !== "click") {
@@ -1078,6 +1227,11 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     if (protectedSlug && process.argv[4] === "public-v1") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkPublicHistory(page, baseURL, protectedSlug);
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "tabs") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedTabRetention(page, baseURL, protectedSlug);
       return;
     }
     if (protectedSlug && process.argv[4] === "composer") {

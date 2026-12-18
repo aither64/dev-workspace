@@ -1102,7 +1102,7 @@ function teamIRCLane({generation = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", scope
     store(attempt) { if (blocked === "write") return false; records.set(key, {...attempt}); return true; },
     remove(id) { return records.get(key)?.id === id && records.delete(key); },
   })};
-  const ircSource = appSection("  const mountTeamIRC =", "  const mountProtectedTeam =");
+  const ircSource = appSection("  const sharedTeamRoomRoutes =", "  const mountProtectedTeam =");
   const mount = vm.runInNewContext(ircSource + "\nmountTeamIRC", {createReadScope});
   const irc = mount({panel, page: {createElement: node}, assets,
     browser: {sessionStorage: {}, crypto: {randomUUID: () => uuid}},
