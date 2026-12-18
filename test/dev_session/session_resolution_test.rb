@@ -724,6 +724,23 @@ class DevSessionTest < Minitest::Test
       assert_equal(0, status.exitstatus, output)
       File.unlink(fixture.fetch(:evidence))
 
+      direct = request.merge('hostProvider' => 'openai', 'profile' => 'codex')
+      identity = receipt.fetch('snajpagent').merge('ircControlVersion' => 1, 'nativeDirect' => true)
+      File.write(receipt_path, JSON.generate(receipt.merge('request' => direct, 'snajpagent' => identity)))
+      status, output = run_managed_attach_fixture(fixture, args)
+      assert_equal(0, status.exitstatus, output)
+      File.unlink(fixture.fetch(:evidence))
+      [
+        [request, identity],
+        [direct, identity.reject { |key, _| key == 'nativeDirect' }],
+        [direct, identity.merge('ircControlVersion' => 2)]
+      ].each do |wrong_request, wrong_identity|
+        File.write(receipt_path, JSON.generate(receipt.merge('request' => wrong_request, 'snajpagent' => wrong_identity)))
+        status, output = run_managed_attach_fixture(fixture, args)
+        assert_equal(1, status.exitstatus, output)
+        refute_path_exists(fixture.fetch(:evidence))
+      end
+
       whole.merge!('roles' => [lead, peer], 'sourceRosterSha256' => 'f' * 64)
       request['team'] = {
         'preset' => {'id' => 'delegated', 'catalogDigest' => 'a' * 64, 'teamDigest' => 'b' * 64,

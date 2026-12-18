@@ -1949,15 +1949,18 @@ module DevSession
       source = fork['sourceSlug']
       return false unless valid_part?(source) && source != request['slug'] && work['forked_from'] == source
 
+      identity = receipt.fetch('snajpagent')
       addresses = ['lead']
       if request.key?('team')
         preset = managed_new_team_preset(request['team'])
-        return false unless preset && receipt.dig('snajpagent', 'ircControlVersion') == 2 &&
+        return false unless preset && identity['ircControlVersion'].eql?(2) &&
                             WorkspaceSessionBackends.hex?(fork['sourceRosterSha256'])
 
         addresses += preset.fetch('members').map { |seat| seat.fetch('address') }
-      elsif receipt.fetch('snajpagent').key?('ircControlVersion') || fork.key?('sourceRosterSha256') || binding['revision'] != 3
-        return false
+      else
+        direct = identity['nativeDirect'].equal?(true) && request.values_at('hostProvider', 'profile') == %w[openai codex]
+        irc_matches = identity.key?('ircControlVersion') ? identity['ircControlVersion'].eql?(1) && direct : !identity.key?('nativeDirect')
+        return false unless irc_matches && !fork.key?('sourceRosterSha256') && binding['revision'] == 3
       end
       seats, roles = binding['conversations'], fork['roles']
       return false unless roles.is_a?(Array) && roles.length == addresses.length && seats.length == roles.length &&
