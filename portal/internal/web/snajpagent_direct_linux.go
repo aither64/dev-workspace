@@ -71,8 +71,9 @@ type snajpagentDirectAccess struct {
 	store      *inputdelivery.ManagedStore
 
 	// Mounted Send supplies the already held destination and read fence.
-	destination *snajpagentHistoryLead
-	openPassive func(context.Context, sessionlaunch.LeadCustody) (*sessionview.Client, func(context.Context) error, error)
+	destination   *snajpagentHistoryLead
+	openPassive   func(context.Context, sessionlaunch.LeadCustody) (*sessionview.Client, func(context.Context) error, error)
+	recoverIssued func(context.Context, snajpagentDirectDelivery, inputdelivery.ManagedAttempt, error) (backend.SendResult, error)
 }
 
 type snajpagentDirectIssue struct {
@@ -657,6 +658,11 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 			}
 		}
 	}
+	var recoverIssued func(context.Context, snajpagentDirectDelivery, inputdelivery.ManagedAttempt, error) (backend.SendResult, error)
+	installed := op.server.config.SnajpagentNew
+	if !request.Retry && !isPlan && files == nil && installed != nil && installed.CheckOperator != nil {
+		recoverIssued = op.recoverIssuedDirect
+	}
 	result, err := op.server.deliverSnajpagentDirect(ctx, snajpagentDirectIntent{
 		Recipient: op.grant.audience.handle.Conversation,
 		BrowserID: request.ClientUserMessageID, Text: request.Message, Selection: op.selection, PlanContext: request.ActionContext, Files: files, Caption: caption, PrivateInput: private,
@@ -667,7 +673,8 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 			Workspace:     op.server.config.Workspace,
 			StoreVersion:  op.runtime.services.protected.storeVersion,
 		},
-		destination: op.lead,
+		destination:   op.lead,
+		recoverIssued: recoverIssued,
 		openPassive: func(ctx context.Context, custody sessionlaunch.LeadCustody) (*sessionview.Client, func(context.Context) error, error) {
 			group, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
 			if err != nil {
@@ -879,6 +886,23 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 			return nil
 		}
 	}
+	// The adapter returns before dispatch when its pre-frame check fails.
+	mayHaveIssued := false
+	if d.access.recoverIssued != nil {
+		check := checkFrame
+		checkFrame = func(ctx context.Context) error {
+			err := check(ctx)
+			mayHaveIssued = mayHaveIssued || err == nil
+			return err
+		}
+	}
+	recover := func(cause error) (backend.SendResult, error) {
+		if !mayHaveIssued || d.access.recoverIssued == nil {
+			return held, cause
+		}
+		_ = live.client.Close()
+		return d.access.recoverIssued(ctx, d, issued, cause)
+	}
 	observation, err := adapter.DispatchClient(ctx, identity, d.access.Client, live.controller, checkFrame)
 	if err != nil {
 		var actionDenied snajpagentDirectActionDenied
@@ -896,22 +920,47 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 			_, saveErr := d.retain(ctx, &issued, request, sessionview.DirectReceipt{}, observation)
 			return held, errors.Join(err, saveErr)
 		}
-		return held, err
+		return recover(err)
 	}
 	settled, err := d.retain(ctx, &issued, request, sessionview.DirectReceipt{}, observation)
+	if d.access.recoverIssued != nil && (err != nil || settled.Outcome == backend.Unknown) {
+		return recover(err)
+	}
 	if err != nil || settled.Outcome != backend.Pending {
 		return settled, err
 	}
 	// The Pending CAS completed before reading settlement on the same client.
 	observation, err = adapter.AwaitClient(ctx, identity, d.access.Client, observation.Native, d.recheck)
 	if err != nil {
-		return held, err
+		return recover(err)
 	}
 	pending, err := snajpagentSavedDirectReceipt(issued.InputProof, request)
 	if err != nil {
 		return held, err
 	}
-	return d.retain(ctx, &issued, request, pending, observation)
+	settled, err = d.retain(ctx, &issued, request, pending, observation)
+	if d.access.recoverIssued != nil && (err != nil || settled.Outcome == backend.Unknown || settled.Outcome == backend.Pending) {
+		return recover(err)
+	}
+	return settled, err
+}
+
+func (op *snajpagentWebDirect) recoverIssuedDirect(ctx context.Context, d snajpagentDirectDelivery, issued inputdelivery.ManagedAttempt, cause error) (backend.SendResult, error) {
+	scope := op.grant.audience.receipt
+	read := func(ctx context.Context, requested SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		if requested != scope || op.server.requireRegisteredWorkspace(ctx, op.transition) != nil || op.checkIssuedSendReceipt(ctx) != nil ||
+			recheckSnajpagentReceiptAdmission(ctx, scope, op.lead.admit, d.admission) != nil {
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}
+		return d.admission, nil
+	}
+	d.checkRead = func(ctx context.Context) error {
+		_, err := read(ctx, scope)
+		return err
+	}
+	return op.recoverIssuedSend(ctx, d.store, issued, cause, func(ctx context.Context, saved inputdelivery.ManagedAttempt) (backend.SendResult, error) {
+		return op.server.recoverSnajpagentDirect(ctx, scope, read, d, saved, nil)
+	})
 }
 
 func (s *Server) recoverSnajpagentDirect(ctx context.Context, scope SnajpagentReceiptScope, read SnajpagentReceiptAdmit,

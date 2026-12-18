@@ -2103,6 +2103,96 @@ func TestSnajpagentProtectedDirectHTTPReceipts(t *testing.T) {
 	}
 }
 
+func TestSnajpagentProtectedDirectHTTPRecoversOriginalSend(t *testing.T) {
+	for _, mode := range []string{"lost-dispatch", "lost-pending", "canceled-http", "missing", "wrong-frontier", "still-pending"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			f.reopenPaired(t, GatewayTurnsWrite)
+			scope := f.directLanding(t)
+			frontier := f.newestFrontier(t, scope)
+			f.server.config.SnajpagentNew.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
+			wire := f.directFixture(directHTTPText)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			issued, settled := make(chan struct{}), make(chan struct{})
+			f.peer = func(w *initialInputWirePeer) error {
+				select {
+				case <-issued:
+					defer close(settled)
+					reply := wire.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")
+					switch mode {
+					case "missing":
+						reply = initialInputFrame{"type": "result", "id": wire.claim.RequestID, "status": "unknown"}
+					case "still-pending":
+						reply = wire.reply(sessionview.Pending, 0, "")
+					case "wrong-frontier":
+						changed := wire
+						changed.intent.Frontier.Sequence++
+						reply = changed.reply(sessionview.Committed, changed.intent.Frontier.Sequence+1, "input_received")
+					}
+					if err := w.exchange(initialInputFrame{"type": "receipt", "id": wire.claim.RequestID}, reply); err != nil {
+						return err
+					}
+					return w.closed()
+				default:
+				}
+				proved, err := wire.acceptWebSubmit(w)
+				if err != nil {
+					return err
+				}
+				wire = proved
+				close(issued)
+				switch mode {
+				case "canceled-http":
+					cancel()
+				case "lost-pending", "still-pending":
+					return w.reply(wire.reply(sessionview.Pending, 0, ""))
+				}
+				return nil
+			}
+			w := f.post(t, scope, frontier, directHTTPBody(false), func(req *http.Request) {
+				*req = *req.WithContext(ctx)
+			}, nil)
+			awaitInitialInputPeer(t, f.done)
+			if f.connects.Load() != 2 || f.pins.Load() != 1 {
+				t.Fatalf("expected one dispatch and one passive contact, got %d contacts, %d pins", f.connects.Load(), f.pins.Load())
+			}
+			<-settled
+			wantProof := inputdelivery.ManagedProofAccepted
+			switch mode {
+			case "canceled-http":
+				if w.Body.Len() != 0 {
+					t.Fatalf("canceled request received a response: %s", w.Body)
+				}
+			case "missing", "wrong-frontier", "still-pending":
+				wantProof = ""
+				if mode == "still-pending" {
+					wantProof = inputdelivery.ManagedProofPending
+				}
+				if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "message_delivery_unknown") {
+					t.Fatalf("unproved Direct was reported as settled: %d %s", w.Code, w.Body)
+				}
+			default:
+				var receipt backend.SendReceipt
+				if w.Code != http.StatusAccepted || json.Unmarshal(w.Body.Bytes(), &receipt) != nil || receipt.ClientUserMessageID != directHTTPBrowserID {
+					t.Fatalf("original Direct was not confirmed: %d %s", w.Code, w.Body)
+				}
+			}
+			ref := f.audience.handle.Conversation
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				row, err := store.Load(t.Context(), inputdelivery.ManagedKey{Kind: inputdelivery.ManagedDirect,
+					Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ExternalID: directHTTPBrowserID})
+				if err != nil || row.Claim == nil || *row.Claim != (inputdelivery.ManagedClaim{SessionID: wire.claim.Owner.SessionID,
+					InstanceID: wire.claim.Owner.InstanceID, RequestID: wire.claim.RequestID}) || !row.InputIssued || row.InputProof.State != wantProof ||
+					wantProof == inputdelivery.ManagedProofAccepted && (row.InputProof.Sequence != wire.intent.Frontier.Sequence+1 || row.InputProof.Event != "input_received") {
+					t.Fatalf("unexpected saved Direct proof: %+v, %v", row.InputProof, err)
+				}
+				return nil
+			})
+		})
+	}
+}
+
 func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
 	for _, mode := range []string{"slow custody", "contended destination", "caller deadline", "canceled custody"} {
 		t.Run(mode, func(t *testing.T) {
