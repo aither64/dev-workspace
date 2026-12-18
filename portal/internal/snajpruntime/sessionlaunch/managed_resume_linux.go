@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -455,6 +456,12 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 ) (hostcontroller.HostObservation, supervisor.Observation, error) {
 	r := record.Resume
 	spec := r.Request.Spec
+	coldPending := cold != nil && (r.Phase == Accepted || r.Phase == HostIssued || r.Phase == HostRunning)
+	if coldPending {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, hostcontroller.HelperTimeout)
+		defer cancel()
+	}
 	var running hostcontroller.HostObservation
 	var err error
 	if r.Phase == Accepted {
@@ -474,35 +481,51 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 		if err := c.admission(ctx, record.Spec); err != nil {
 			return running, supervisor.Observation{}, err
 		}
-		startCtx, cancel := context.WithTimeout(ctx, hostcontroller.HelperTimeout)
-		defer cancel()
 		if cold != nil {
 			host, ok := c.Host.(coldResumeHost)
 			if !ok {
 				return running, supervisor.Observation{}, ErrHeld
 			}
-			running, err = host.StartCold(startCtx, spec.Descriptor, ref, *cold)
+			running, err = host.StartCold(ctx, spec.Descriptor, ref, *cold)
 		} else {
+			startCtx, cancel := context.WithTimeout(ctx, hostcontroller.HelperTimeout)
+			defer cancel()
 			running, err = c.Host.Start(startCtx, spec.Descriptor, ref, &predecessor.Running.InvocationRef)
-		}
-		if err == nil && startingMatches(running, ref) {
-			if err := c.admission(startCtx, record.Spec); err != nil {
-				return running, supervisor.Observation{}, err
+			if err == nil && startingMatches(running, ref) {
+				if err := c.admission(startCtx, record.Spec); err != nil {
+					return running, supervisor.Observation{}, err
+				}
+				observed, inspectErr := c.Host.Inspect(startCtx, ref)
+				if inspectErr != nil || !runningFollowsStarting(running, observed) {
+					return observed, supervisor.Observation{}, fmt.Errorf("%w: successor host inspection", ErrHeld)
+				}
+				running = observed
 			}
-			observed, inspectErr := c.Host.Inspect(startCtx, ref)
-			if inspectErr != nil || !runningFollowsStarting(running, observed) {
-				return observed, supervisor.Observation{}, fmt.Errorf("%w: successor host inspection", ErrHeld)
-			}
-			running = observed
 		}
 	} else {
 		if r.Host == nil || c.Host.ValidateRequest(spec.Descriptor, *r.Host) != nil {
 			return running, supervisor.Observation{}, ErrConflict
 		}
+		if cold != nil && r.Phase == HostIssued {
+			if err := c.admission(ctx, record.Spec); err != nil {
+				return running, supervisor.Observation{}, fmt.Errorf("%w: successor host admission: %w", ErrHeld, err)
+			}
+		}
 		running, err = c.Host.Inspect(ctx, *r.Host)
 	}
+	if coldPending {
+		if err == nil && r.Phase == HostIssued && startingMatches(running, *r.Host) {
+			running, err = c.waitColdStartingHost(ctx, record, *cold, running)
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			return running, supervisor.Observation{}, fmt.Errorf("%w: successor host unavailable: %w", ErrHeld, err)
+		}
+	}
 	if err != nil || r.Host == nil || running.RequestRef != *r.Host || !runningMatches(running, *r.Host) ||
-		cold != nil && running.BootID != cold.CurrentBootID {
+		cold != nil && running.BootID != cold.CurrentBootID || coldPending && running.InvocationID == cold.Predecessor.InvocationID {
 		return running, supervisor.Observation{}, fmt.Errorf("%w: successor host unavailable", ErrHeld)
 	}
 	if r.Phase == HostIssued {
@@ -518,8 +541,24 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 	} else if r.Running == nil || *r.Running != running {
 		return running, supervisor.Observation{}, ErrConflict
 	}
-	ready, err := c.Host.ObserveReady(ctx, spec.Descriptor, running,
+	observe := c.Host.ObserveReady
+	if cold != nil && r.Phase == HostRunning {
+		initial, ok := c.Host.(initialSupervisorObserver)
+		if !ok {
+			return running, supervisor.Observation{}, ErrHeld
+		}
+		observe = initial.ObserveInitialReady
+	}
+	ready, err := observe(ctx, spec.Descriptor, running,
 		filepath.Join(spec.InstanceDirectory, "control.sock"), spec.WorkspaceUID)
+	if coldPending {
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			return running, ready, fmt.Errorf("%w: successor supervisor unavailable: %w", ErrHeld, err)
+		}
+	}
 	if err != nil || !supervisorMatches(ready, *r.Host, spec.Descriptor) || ready.BootID != running.BootID ||
 		ready.InvocationID != running.InvocationID || ready.ControlGroup != running.ControlGroup || ready.PID != running.MainPID {
 		return running, ready, fmt.Errorf("%w: successor supervisor unavailable", ErrHeld)
@@ -537,6 +576,50 @@ func (c *Controller) continueManagedResumeHost(ctx context.Context, record *cont
 		return running, ready, ErrConflict
 	}
 	return running, ready, nil
+}
+
+// waitColdStartingHost observes only the staged successor under the existing
+// start budget. Once systemd reports an invocation, later samples must keep it.
+func (c *Controller) waitColdStartingHost(ctx context.Context, record *continuation,
+	cold hostcontroller.ColdObservation, observed hostcontroller.HostObservation,
+) (hostcontroller.HostObservation, error) {
+	ref := *record.Resume.Host
+	if err := c.Host.ValidateRequest(record.Resume.Request.Spec.Descriptor, ref); err != nil {
+		return observed, err
+	}
+	known := observed
+	const interval = 100 * time.Millisecond
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		if observed.BootID != cold.CurrentBootID || observed.InvocationID == cold.Predecessor.InvocationID ||
+			!runningFollowsStarting(known, observed) {
+			return observed, ErrConflict
+		}
+		if runningMatches(observed, ref) {
+			return observed, ctx.Err()
+		}
+		if !startingMatches(observed, ref) {
+			return observed, ErrHeld
+		}
+		if known.InvocationID == "" {
+			known = observed
+		}
+		select {
+		case <-ctx.Done():
+			return observed, ctx.Err()
+		case <-timer.C:
+		}
+		if err := c.admission(ctx, record.Spec); err != nil {
+			return observed, err
+		}
+		var err error
+		observed, err = c.Host.Inspect(ctx, ref)
+		if err != nil {
+			return observed, err
+		}
+		timer.Reset(interval)
+	}
 }
 
 func (c *Controller) continueManagedResumeWorker(ctx context.Context, record *continuation,

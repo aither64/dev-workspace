@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -29,6 +31,9 @@ func (p coldResumePeer) StartCold(_ context.Context, descriptor supervisor.Descr
 		p.t.Fatal("cold start escaped the exact predecessor or successor")
 	}
 	p.checkIssued()
+	if p.hostStart != nil {
+		return *p.hostStart, p.hostStartErr
+	}
 	return p.host, p.hostStartErr
 }
 
@@ -194,11 +199,21 @@ func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
 			}
 			checkCalls(t, peer, "host-inspect")
 			peer.hostInspect = nil
+			peer.observeErr = context.DeadlineExceeded
+			if _, err := start(ctx, prior, request, release); !errors.Is(err, ErrHeld) ||
+				!errors.Is(err, context.DeadlineExceeded) || releases != 0 {
+				t.Fatalf("socket publication timeout lost its cause or issued worker: %d %v", releases, err)
+			}
+			checkCalls(t, peer, "host-inspect", "observe-initial")
+			if _, phase, found, err := c.CurrentColdLink(ctx, original); err != nil || !found || phase != HostRunning {
+				t.Fatalf("socket publication timeout lost the proved host: %s %t %v", phase, found, err)
+			}
+			peer.observeErr = nil
 			peer.workerResumeErr = errLost
 			if _, err := start(ctx, prior, request, release); !errors.Is(err, errLost) || releases != 1 {
 				t.Fatalf("lost worker reply was not retained: %d %v", releases, err)
 			}
-			checkCalls(t, peer, "host-inspect", "observe", "worker-stage", "worker-resume")
+			checkCalls(t, peer, "host-inspect", "observe-initial", "worker-stage", "worker-resume")
 			progress, found, err := c.InspectManagedColdResume(ctx, prior, *request.Cold)
 			if err != nil || !found || progress.Phase != WorkerIssued || progress.Worker != peer.worker {
 				t.Fatalf("cold stage unavailable: %t %v %v", found, progress.Phase, err)
@@ -208,6 +223,19 @@ func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
 			}
 			checkCalls(t, peer)
 			peer.workerResumeErr = nil
+		}
+		if transfer == 3 {
+			starting := startingReply(peer, false)
+			peer.hostStart = &starting
+			published := startingReply(peer, true)
+			peer.hostInspect = &published
+			reads := 0
+			peer.afterHostInspect = func() {
+				reads++
+				if reads == 2 {
+					peer.hostInspect = nil
+				}
+			}
 		}
 		current, err := start(ctx, prior, request, release)
 		if err != nil || current.Owner != peer.owner || current.Input != original.Input || releases != 1 {
@@ -219,7 +247,7 @@ func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
 		case 2:
 			checkCalls(t, peer, "host-prepare", "host-start", "observe", "worker-stage", "worker-resume")
 		case 3:
-			checkCalls(t, peer, "host-prepare", "host-start-cold", "observe", "worker-stage", "worker-resume")
+			checkCalls(t, peer, "host-prepare", "host-start-cold", "host-inspect", "host-inspect", "observe-initial", "worker-stage", "worker-resume")
 		}
 		if request.Cold != nil {
 			again, err := start(ctx, prior, request, release)
@@ -257,4 +285,56 @@ func TestManagedColdResumeReconcilesAndLinksAcrossBoots(t *testing.T) {
 		t.Fatalf("missing prior arm accepted: %v", err)
 	}
 	checkCalls(t, peer)
+}
+
+func TestColdStartingHostWaitRemainsBoundToItsInvocation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		change   func(*hostcontroller.HostObservation)
+		cancel   bool
+		want     error
+		inspects int
+	}{
+		{name: "deadline", want: context.DeadlineExceeded, inspects: 2},
+		{name: "canceled", cancel: true, want: context.Canceled},
+		{name: "invocation disappeared", change: func(o *hostcontroller.HostObservation) {
+			o.InvocationID, o.ControlGroup = "", ""
+		}, want: ErrConflict, inspects: 1},
+		{name: "invocation changed", change: func(o *hostcontroller.HostObservation) {
+			o.InvocationID = strings.Repeat("3", 32)
+		}, want: ErrConflict, inspects: 1},
+		{name: "contradictory outcome", change: func(o *hostcontroller.HostObservation) {
+			o.Outcome = hostcontroller.Unknown
+		}, want: ErrHeld, inspects: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, spec, peer := fixture(t)
+				record := &continuation{Spec: spec, Resume: &ManagedResumeRecord{
+					Request: ManagedResumeSpec{Spec: spec}, Host: &peer.host.RequestRef,
+				}}
+				cold := hostcontroller.ColdObservation{CurrentBootID: peer.host.BootID,
+					Predecessor: hostcontroller.InvocationRef{InvocationID: strings.Repeat("8", 32)}}
+				starting := startingReply(peer, true)
+				later := starting
+				if tc.change != nil {
+					tc.change(&later)
+				}
+				peer.hostInspect = &later
+				ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+				defer cancel()
+				if tc.cancel {
+					cancel()
+				}
+				_, err := c.waitColdStartingHost(ctx, record, cold, starting)
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("cold startup returned %v, want %v", err, tc.want)
+				}
+				if got := peer.calls; len(got) != tc.inspects ||
+					strings.Contains(strings.Join(got, ","), "start") {
+					t.Fatalf("unexpected cold startup calls: %v", got)
+				}
+			})
+		})
+	}
 }
