@@ -27,6 +27,16 @@ and serialization. It can refuse an operation if the observations have
 changed. The controller leaves scratch, socket cleanup and lifecycle
 fences with their existing owners.
 
+After a boot change, the managed caller keeps its launch exclusion and records
+`HostIssued` before calling `StartCold`. If an abandoned `control.sock` is
+present in the private instance directory, the controller rechecks the exact
+earlier request with `InspectCold`. A single local connection attempt sends
+no payload. Only a refused connection and the same verified socket allow
+replacement. The controller checks admission again, removes the name relative
+to the pinned directory, and syncs the directory before issue. The privileged
+helper repeats the host checks before the single Start. Reconcile uncertainty
+through passive `Inspect` of the same staged successor.
+
 Host `running` is distinct from application readiness. After a successful
 passive supervisor exchange, compare the exact descriptor, digest, boot,
 invocation, cgroup and PID using `VerifyReady`. Pass a fresh host observation

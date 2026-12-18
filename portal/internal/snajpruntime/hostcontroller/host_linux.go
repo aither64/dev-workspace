@@ -222,7 +222,11 @@ func (c *Controller) StartCold(ctx context.Context, d supervisor.Descriptor, ref
 	}
 	args := append(hostArgs("start-cold", ref, &old),
 		"--predecessor-request", old.RequestID, "--predecessor-digest", old.Digest, "--current-boot-id", cold.CurrentBootID)
-	output, exitCode, err := c.exchange(ctx, args)
+	attempt := *c
+	attempt.admitStart = func(ctx context.Context) error {
+		return c.prepareColdStart(ctx, cold)
+	}
+	output, exitCode, err := attempt.exchange(ctx, args)
 	if err != nil {
 		return HostObservation{}, err
 	}
