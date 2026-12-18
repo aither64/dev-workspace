@@ -18,6 +18,7 @@ import (
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -356,7 +357,16 @@ func TestSnajpagentGoalDirectoryFieldsStayIndependentlyAdmitted(t *testing.T) {
 }
 
 func TestSnajpagentGoalDirectoryMountedMutations(t *testing.T) {
+	t.Run("original", func(t *testing.T) { testSnajpagentMountedGoals(t, "") })
+	t.Run("paired", func(t *testing.T) {
+		testSnajpagentMountedGoals(t, "/nix/store/"+strings.Repeat("a", 32)+"-paired-fixture")
+	})
+}
+
+func testSnajpagentMountedGoals(t *testing.T, pairedApp string) {
+	t.Helper()
 	peer := newSnajpagentCompositionPeer()
+	peer.launchAppStorePath = pairedApp
 	peer.configureRetained = func(receipt *snajpagentCreationReceipt, spec *sessionlaunch.Spec) {
 		receipt.Snajpagent.GoalPolicyV1 = true
 		spec.Worker.GoalPolicyV1 = true
@@ -381,6 +391,13 @@ func TestSnajpagentGoalDirectoryMountedMutations(t *testing.T) {
 			return ctx.Err()
 		},
 	}
+	writerApp := f.config.PackageRoot
+	if pairedApp != "" {
+		writerApp = pairedApp
+		f.server.config.SnajpagentNew.PairedWriter = &SnajpagentPairedWriter{
+			PackageRoot: pairedApp, Check: allow,
+		}
+	}
 	browserScope := f.mountedLanding(t)
 	path := "/codex/conversations/" + f.audience.receipt.Slug + "/goal?view=directory"
 	owner := sessionview.Identity{SessionID: peer.owner.SessionID, InstanceID: peer.owner.InstanceID}
@@ -393,7 +410,7 @@ func TestSnajpagentGoalDirectoryMountedMutations(t *testing.T) {
 	services := f.server.snajpagentHistory.services.protected
 	services.direct = &snajpagentDirectNative{connect: func(ctx context.Context, dotdir, executable string, got ownerlaunch.Owner, group string) (*sessionview.Client, func(context.Context) error, error) {
 		connects++
-		if got != peer.owner || filepath.Base(dotdir) != "dotdir" || executable != filepath.Join(f.config.PackageRoot, "bin", "snajpagent") ||
+		if got != peer.owner || filepath.Base(dotdir) != "dotdir" || executable != filepath.Join(writerApp, "bin", "snajpagent") ||
 			!strings.HasPrefix(group, "/system.slice/workspace-snajpagent-session@") {
 			return nil, nil, errors.New("goal directory used a different owner connection")
 		}
@@ -418,7 +435,7 @@ func TestSnajpagentGoalDirectoryMountedMutations(t *testing.T) {
 		client, err := sessionview.Dial(ctx, socket, owner)
 		return client, allow, err
 	}}
-	readPage := func() backend.GoalDirectoryScope {
+	readPage := func(t *testing.T) backend.GoalDirectoryScope {
 		t.Helper()
 		exchange = func(w *initialInputWirePeer) error {
 			request := snajpagentGoalWire(owner, "goal_read", revision)
@@ -430,12 +447,15 @@ func TestSnajpagentGoalDirectoryMountedMutations(t *testing.T) {
 			return w.exchange(request, reply)
 		}
 		response := f.mountedRequest(t, path, browserScope, nil)
+		if response.Code != http.StatusOK {
+			t.Fatalf("mounted Goal GET: status %d", response.Code)
+		}
 		awaitInitialInputPeer(t, done)
 		var page struct {
 			Scope backend.GoalDirectoryScope
 			Goals []struct{ ID, Status string }
 		}
-		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &page) != nil ||
+		if json.Unmarshal(response.Body.Bytes(), &page) != nil ||
 			len(page.Goals) != 1 || page.Goals[0].ID != goalID || page.Goals[0].Status != status || page.Scope == "" {
 			t.Fatalf("goal directory = %d %s", response.Code, response.Body.String())
 		}
@@ -463,7 +483,63 @@ func TestSnajpagentGoalDirectoryMountedMutations(t *testing.T) {
 		return response
 	}
 
-	goalScope := readPage()
+	var goalScope backend.GoalDirectoryScope
+	if pairedApp == "" {
+		goalScope = readPage(t)
+	} else {
+		t.Run("runtime contention", func(t *testing.T) {
+			lock, err := session.LockRuntimeExclusive(f.server.config.AuthorityDir, f.audience.receipt.Slug)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			before := connects
+			response := f.mountedRequest(t, path, browserScope, nil)
+			if response.Code != http.StatusNotFound || connects != before {
+				t.Fatalf("contended Goal GET: status %d, native connections %d", response.Code, connects-before)
+			}
+		})
+		t.Run("canceled during authority", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			services.checkPair = func(ctx context.Context) error {
+				cancel()
+				return ctx.Err()
+			}
+			defer func() { services.checkPair = allow }()
+			before := connects
+			defer func() {
+				if caught := recover(); caught != http.ErrAbortHandler {
+					t.Fatalf("canceled Goal GET did not abort: %v", caught)
+				}
+				if connects != before {
+					t.Fatal("canceled Goal GET reached the native owner")
+				}
+			}()
+			f.mountedRequest(t, path, browserScope, func(req *http.Request) {
+				*req = *req.WithContext(ctx)
+			})
+		})
+		if !t.Run("uncontended after slow authority", func(t *testing.T) {
+			checks := 0
+			services.checkPair = func(ctx context.Context) error {
+				checks++
+				if checks == 1 {
+					timer := time.NewTimer(250 * time.Millisecond)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+					case <-ctx.Done():
+					}
+				}
+				return ctx.Err()
+			}
+			defer func() { services.checkPair = allow }()
+			goalScope = readPage(t)
+		}) {
+			return
+		}
+	}
 	before := connects
 	operator = false
 	if response := post(goalScope, "clear", goalID, "", nil); response.Code != http.StatusNotFound || connects != before {
@@ -551,7 +627,7 @@ func TestSnajpagentGoalDirectoryMountedMutations(t *testing.T) {
 		}
 		unlock()
 		revision, goalID, status = revision+3, resultID, action.nextStatus
-		goalScope = readPage()
+		goalScope = readPage(t)
 		if goalScope != result.Scope {
 			t.Fatalf("goal %s returned a scope different from its fresh directory", action.verb)
 		}

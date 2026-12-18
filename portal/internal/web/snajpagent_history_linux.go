@@ -1844,9 +1844,9 @@ func (s *Server) openProtectedHistoryLead(ctx context.Context, scope SnajpagentR
 	if !scope.valid() || s.config.TransitionLock == "" {
 		return nil, sessionlaunch.ErrHeld
 	}
-	admissionCtx, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
-	defer stopWaiting()
-	transition, unlock, err := s.acquireTransitionContext(admissionCtx, unix.LOCK_SH)
+	transitionWait, stopTransitionWait := context.WithTimeout(ctx, 200*time.Millisecond)
+	transition, unlock, err := s.acquireTransitionContext(transitionWait, unix.LOCK_SH)
+	stopTransitionWait()
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, errSnajpagentHistoryBusy
@@ -1869,14 +1869,17 @@ func (s *Server) openProtectedHistoryLead(ctx context.Context, scope SnajpagentR
 	if s.snajpagentHistoryIssuer() != nil {
 		lockRead = session.LockExistingRuntimeSharedContext
 	}
-	lock, err := lockRead(admissionCtx, s.config.AuthorityDir, scope.Slug)
+	// Authority checks use the request budget. Start the runtime lock wait
+	// only when those checks have passed.
+	runtimeWait, stopRuntimeWait := context.WithTimeout(ctx, 200*time.Millisecond)
+	lock, err := lockRead(runtimeWait, s.config.AuthorityDir, scope.Slug)
+	stopRuntimeWait()
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, errSnajpagentHistoryBusy
 		}
 		return nil, sessionlaunch.ErrHeld
 	}
-	stopWaiting()
 	lead, err := s.openProtectedHistoryLeadLocked(ctx, scope, lock, check)
 	if err != nil {
 		return nil, err
