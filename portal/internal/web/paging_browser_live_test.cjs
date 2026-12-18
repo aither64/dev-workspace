@@ -1139,9 +1139,11 @@ async function checkProtectedMember(page, baseURL, slug) {
   };
   let wrongScope = false, olderNeedsNewest = false, newestFailure, olderFailure;
   let publicMember = false, injectedUser = false;
+  const peerCursors = [];
   await page.route("**/team-thread?**", async route => {
     const {address, scope, cursor} = selection(route.request());
     reads.push(address);
+    if (address === "implementer1") peerCursors.push(cursor);
     if (address === "implementer0") { held.resolve(); await release.promise; }
     const failure = cursor ? olderFailure : newestFailure;
     if (failure) {
@@ -1153,7 +1155,7 @@ async function checkProtectedMember(page, baseURL, slug) {
       if (olderNeedsNewest) return route.fulfill({status: 404, json: {}});
     }
     if (publicMember && address === "implementer1") {
-      assert.equal(cursor, cursor ? "public-older" : null);
+      if (cursor && cursor !== "public-older") return route.fulfill({status: 404, json: {}});
       const row = injectedUser ? {itemId: "event/3/input_received", kind: "userMessage", text: "Private channel input"} :
         {itemId: `${turn}/${cursor ? 5 : 6}`, kind: "agentMessage", text: cursor ? "Projected older reply" : "Projected peer reply"};
       return route.fulfill({json: {member: address, transcript: history(scope, [row], "unknown", cursor ? null : "public-older")},
@@ -1227,11 +1229,19 @@ async function checkProtectedMember(page, baseURL, slug) {
   await expect(transcript.locator(".message")).toHaveCount(0);
   await refreshMember();
   await expect(transcript).toContainText("implementer1 reply");
+  olderFailure = retryResponse;
+  await page.getByRole("button", {name: "Load older", exact: true}).click();
+  await expect(retryHistory).toBeVisible();
+  await expect(transcript).toContainText("implementer1 reply");
+  olderFailure = undefined;
   publicMember = true;
-  await refreshMember();
+  const beforeRetry = peerCursors.length;
+  await retryHistory.click();
   await expect(transcript.locator(".message")).toHaveText("Projected peer reply");
+  assert.deepEqual(peerCursors.slice(beforeRetry), [null], "Retry must retire the strict cursor on a public Newest");
   await page.getByRole("button", {name: "Load older", exact: true}).click();
   await expect(transcript).toContainText("Projected older reply");
+  assert.deepEqual(peerCursors.slice(beforeRetry), [null, "public-older"]);
   injectedUser = true;
   await refreshMember();
   await expect(transcript.locator(".message")).toHaveCount(0);
