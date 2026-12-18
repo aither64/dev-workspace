@@ -359,10 +359,11 @@ The successor can declare a different qualified reader for protected
 History display of the exact paired writer. Conversations owned by the
 original runtime continue using the reader declared by the selected pair.
 The launcher and portal verify the immutable declarations, the original
-runtime profile and the selected unit and CLI links. The portal also verifies its own executable and service cgroup and
-continues to authenticate the original runtime's operator peers. The selected
-pair still owns the CLI, fresh writer, intake and readiness, and file rights.
-Each retained worker keeps its existing package authority.
+runtime profile and the selected unit and CLI links. The portal also verifies
+its own executable and service cgroup and continues to authenticate the
+original runtime's operator peers. By default, the selected pair still owns the
+CLI, fresh writer, intake and readiness, and file rights. Each retained worker
+keeps its existing package authority.
 
 For a reviewed compatible rollout, keep the original runtime, selected pair
 and successor rooted. Put an `ExecStart` override on only the existing portal
@@ -370,10 +371,23 @@ instance. Clear the inherited command and use the successor's
 `bin/workspace-portal-serving run-selected-portal %i`. Verify the original
 fragment, drop-ins and links and the effective command before reconnecting
 that portal. Verify the service executable and socket peer after reconnect.
-Use the same checks to return to the selected portal by removing only the
-override and reconnecting again. This path requires that the selected
-package can still read state written after reconnect. The ordinary serving
-installer and restore commands continue to use their existing declarations.
+For the default reconnect, use the same checks to return to the selected
+portal by removing only the override and reconnecting again. This path
+requires that the selected package can still read state written after
+reconnect. The ordinary serving installer and restore commands continue to
+use their existing declarations.
+
+With `portalServing.useOwnWriter = true`, the successor supplies its own
+writer for new sessions. Keep the selected pair's unit, CLI link and readiness
+record. Check the original workers, portal and room before publishing the
+successor's separate readiness record under the shared transition lock and
+exclusive serving lock. New requires both records and open intake for both
+packages. Use the successor's absolute `bin/dev-session` path for its sessions.
+
+Restore the previous override only if you can prove that the successor has
+no preparations, reservations or owners. Withdraw its exact readiness record
+under the same locks before reversing. If the successor has taken ownership or
+the result is uncertain, keep both packages rooted and recover forward.
 
 ### Direct file permissions for the paired portal
 
