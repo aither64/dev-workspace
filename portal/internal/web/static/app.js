@@ -3403,6 +3403,9 @@
     };
   };
 
+  const hasProtectedTurnCounts = snapshot => snapshot?.[protectedTurnCounts] === true &&
+    [snapshot.messages, snapshot.toolCalls].every(value => Number.isSafeInteger(value) && value >= 0);
+
   const mountProtectedLeadActivity = ({page, browser, currentScope}) => {
     const renderWork = mountConversationWork(page);
     const badge = page.getElementById("codex-status");
@@ -3434,9 +3437,7 @@
       badge.classList.toggle("active", active);
       badge.title = available && attached === "1" ? "Another client had input control at the last check." :
         available && attached === "0" ? "No other client had input control at the last check." : status.detail;
-      const countsAvailable = active && snapshot[protectedTurnCounts] === true &&
-        [snapshot.messages, snapshot.toolCalls].every(value => Number.isSafeInteger(value) && value >= 0);
-      const count = countsAvailable ? view.counts : "";
+      const count = active && hasProtectedTurnCounts(snapshot) ? view.counts : "";
       renderWork({status, count, time, total, totalTitle: available ? snapshot.coverageReason : ""});
       if (available) timer = browser.setTimeout(render, time ? 1000 : Math.max(1, budget - age + 1));
     };
@@ -3467,6 +3468,7 @@
     const display = mountProtectedLeadActivity({page, browser, currentScope});
     if (!client.activity || !button && !display && !setComposerOffers) return null;
     let frontier = "", reading = null, stopping = null, timer = null, lastRead = -Infinity;
+    let readAfterHistoryPending = false;
     const update = () => view?.setInterruptEnabled(canStop() && Boolean(frontier) && !stopping);
     const show = (message, failed = false) => {
       if (currentScope()) renderComposerStatus(notice, message, failed);
@@ -3505,10 +3507,21 @@
       } finally {
         if (reading === request) {
           reading = null;
+          if (readAfterHistoryPending) interval = Math.max(0, refreshPolicy.activityActiveMs - (Date.now() - lastRead));
+          readAfterHistoryPending = false;
           schedule(interval);
         }
         update();
       }
+    };
+    const readAfterHistory = () => {
+      if (!currentScope() || stopping) return;
+      if (reading) {
+        readAfterHistoryPending = true;
+        return;
+      }
+      cancelTimer();
+      void read();
     };
     button?.addEventListener("click", async () => {
       if (!canStop() || !frontier || stopping) return;
@@ -3539,12 +3552,13 @@
     const invalidate = (clearDisplay = true) => {
       reading?.abort(); reading = null;
       cancelTimer();
+      readAfterHistoryPending = false;
       lastRead = -Infinity;
       frontier = "";
       if (clearDisplay) display?.clear();
       setComposerOffers?.(); update();
     };
-    return {read, invalidate, clear() {
+    return {read, readAfterHistory, invalidate, clear() {
       invalidate();
       stopping?.abort();
       stopping = null;
@@ -3879,7 +3893,11 @@
     const clear = (keepActivity = false) => {
       pauseHistoryReads();
       memberFrontier = "";
-      if (!keepActivity) { activitySnapshot = null; stop?.invalidate(); }
+      if (!keepActivity) {
+        activitySnapshot = null;
+        if (member) member.activity = null;
+        stop?.invalidate();
+      }
       queueView?.clear();
       if (historyVisible) { reads.resume(); roomReads.resume(); }
       retryKind = "";
@@ -4488,12 +4506,19 @@
     stop = mountProtectedStop({page, browser, client: activityClient || client, view: composerView, currentScope: activeConversation,
       canStop: leadConversation, consume, refresh: () => sync?.retry(),
       setComposerOffers: composerEnabled ? setComposerOffers : null, onActivity: snapshot => {
-        if (member) return;
-        const previous = activitySnapshot;
-        activitySnapshot = snapshot;
-        if (previous?.currentState === "working" && snapshot?.currentState === "idle") {
+        const previous = member ? member.activity : activitySnapshot;
+        if (member) member.activity = snapshot;
+        else activitySnapshot = snapshot;
+        const completed = previous?.currentState === "working" && snapshot.currentState === "idle";
+        // A newly observed turn or a lost exact-cut count needs a fresh History
+        // sample. Consecutive unknown counts alone do not request more pages.
+        const needsCounts = turns && renderedPage && snapshot.currentState === "working" &&
+          /^[0-9a-f]{32}$/.test(snapshot.currentTurnId || "") && !hasProtectedTurnCounts(snapshot) &&
+          (previous?.currentTurnId !== snapshot.currentTurnId || hasProtectedTurnCounts(previous));
+        if (completed || needsCounts) {
           sync?.scheduleRefresh(0);
         }
+        if (member) return;
         if (snapshot?.currentState === "working" || snapshot?.currentState === "goals_active") {
           displayedFrontier = "";
           planView?.clear();
@@ -4522,6 +4547,7 @@
           pauseHistoryReads();
           composer?.pause();
           activitySnapshot = null;
+          if (member) { member.activity = null; member.newestApplied = false; }
           stop?.invalidate(false);
           queueView?.clear();
         }
@@ -4566,6 +4592,11 @@
         } catch (error) {
           if (error === changedHistory) loseHistory(error.message);
           throw error;
+        }
+        if (member && !member.newestApplied && isCurrent() && currentHistoryScope()) {
+          member.newestApplied = true;
+          const activity = member.activity;
+          if (!activity || activity.currentState === "idle" && !(activity.stateSinceMs > 0)) stop?.readAfterHistory();
         }
         if (historyLost && isCurrent() && currentScope() && !retired) {
           historyLost = false;

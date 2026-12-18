@@ -1026,6 +1026,83 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   console.log("Mounted section/BFCache/visibility retention and scoped transcript filters passed");
 }
 
+async function checkProtectedActivityHistory(page, baseURL, slug) {
+  const turn = "1".repeat(32), leadThread = "2".repeat(32), peerScope = "a".repeat(64);
+  const firstPeerActivity = Promise.withResolvers(), releasePeerActivity = Promise.withResolvers();
+  let leadPages = 0, peerObservations = 0, activeTurn = turn, toolCalls = 0;
+  const history = (threadId, text, status) => ({
+    threadId, status, hasOlder: false, olderCursor: null,
+    entries: [{itemId: `${turn}/0`, kind: "agentMessage", text, turnId: turn, turnStatus: "completed"}],
+  });
+  const pageNow = () => page.evaluate(() => Date.now());
+  await page.clock.install();
+  await page.route("**/thread/page", route => {
+    assert.equal(route.request().headers()["x-workspace-conversation-scope"], "e".repeat(64));
+    leadPages++;
+    return route.fulfill({json: history(leadThread, "Lead transcript", "active")});
+  });
+  await page.route("**/activity", async route => {
+    const observedAtMs = await pageNow();
+    return route.fulfill({json: {threadId: leadThread, currentState: "working", currentTurnId: activeTurn,
+      observedAtMs, startedAtMs: observedAtMs - 2000, messages: 1, toolCalls},
+    headers: toolCalls === null ? {} : {"X-Workspace-Turn-Counts": "1"}});
+  });
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  const scopedPeer = route => {
+    assert.equal(route.request().headers()["x-workspace-conversation-scope"], peerScope);
+    assert.equal(new URL(route.request().url()).searchParams.get("member"), "implementer0");
+  };
+  await page.route("**/team-thread?**", async route => {
+    scopedPeer(route);
+    await firstPeerActivity.promise;
+    await route.fulfill({json: {member: "implementer0", transcript: history(peerScope, "Peer transcript", "unknown")}});
+  });
+  await page.route("**/team-stats?**", async route => {
+    scopedPeer(route);
+    const first = ++peerObservations === 1;
+    if (first) { firstPeerActivity.resolve(); await releasePeerActivity.promise; }
+    const observedAtMs = await pageNow();
+    const snapshot = {threadId: peerScope, currentState: "idle", currentTurnId: "", observedAtMs,
+      ...(first ? {} : {stateSinceMs: observedAtMs - 7000})};
+    await route.fulfill({json: {members: [{address: "implementer0", snapshot}]}});
+  });
+  const tickActivity = async suffix => {
+    const response = page.waitForResponse(r => new URL(r.url()).pathname.endsWith(suffix), {timeout: 5000});
+    void response.catch(() => {});
+    await page.clock.fastForward(5000);
+    await response;
+  };
+  await page.goto(`${baseURL}/${slug}/`);
+  const counts = page.locator("#codex-work-counts"), elapsed = page.locator("#codex-work-elapsed");
+  await expect(counts).toHaveText("1 message · 0 tool calls");
+  await expect.poll(() => leadPages).toBe(1);
+  toolCalls = null;
+  await tickActivity("/activity");
+  await expect(counts).toBeEmpty();
+  await expect.poll(() => leadPages).toBe(2);
+  await tickActivity("/activity");
+  await page.clock.fastForward(250);
+  assert.equal(leadPages, 2, "consecutive unproved samples must not loop over Newest");
+  activeTurn = "3".repeat(32);
+  await tickActivity("/activity");
+  await expect.poll(() => leadPages).toBe(3);
+  toolCalls = 2;
+  await tickActivity("/activity");
+  await expect(counts).toHaveText("1 message · 2 tool calls");
+
+  await page.locator("#codex-member").selectOption("implementer0");
+  await expect(page.locator("#transcript")).toContainText("Peer transcript");
+  assert.equal(peerObservations, 1, "the initial Activity request is still in flight");
+  releasePeerActivity.resolve();
+  await expect(page.locator("#codex-status")).toHaveText("Idle");
+  await expect(elapsed).toBeEmpty();
+  await expect(counts).toBeEmpty();
+  await tickActivity("/team-stats");
+  await expect(elapsed).toContainText("idle");
+  await expect(counts).toBeEmpty();
+  assert.equal(peerObservations, 2);
+}
+
 async function checkProtectedMember(page, baseURL, slug) {
   const scopes = {implementer0: "a".repeat(64), implementer1: "b".repeat(64)};
   const turn = "1".repeat(32), leadThread = "2".repeat(32);
@@ -1714,6 +1791,10 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
         finally { await page.close(); }
       }
       console.log("Mounted Member selector verified scoped History and Activity, stale replies, non-ready refusal and retained lead draft at both widths");
+      const activityPage = await browser.newPage({ignoreHTTPSErrors: true});
+      try { await checkProtectedActivityHistory(activityPage, baseURL, protectedSlug); }
+      finally { await activityPage.close(); }
+      console.log("Mounted Activity recovered Working counts and first peer Idle timing through scoped Newest");
       return;
     }
     if (protectedSlug && process.argv[4] === "member-direct") {
