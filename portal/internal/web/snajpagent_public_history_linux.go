@@ -265,33 +265,14 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		return snajpagentOpenedPublicHistory{}, err
 	}
 	closeStore := func() { _ = store.Close(context.WithoutCancel(ctx)) }
-	var client *sessionview.Client
-	var peer func(context.Context) error
-	defer func() {
-		if client != nil {
-			_ = client.Close()
-		}
-	}()
-	recovery := snajpagentPublicSteerRecovery{
-		lookup: func(ctx context.Context, row inputdelivery.ManagedAttempt, detail snajpagentComposerDetail) (snajpagentComposerReceipt, error) {
-			var zero snajpagentComposerReceipt
-			if client == nil {
-				installed := s.config.SnajpagentNew
-				if installed == nil || installed.CheckOperator == nil || installed.CheckOperator(ctx) != nil {
-					return zero, sessionlaunch.ErrHeld
-				}
-				var err error
-				client, peer, _, err = s.connectSnajpagentProtectedOwner(ctx, lead.custody)
-				if err != nil {
-					return zero, err
-				}
+	recovery := snajpagentPublicInputRecovery{
+		connect: func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
+			installed := s.config.SnajpagentNew
+			if installed == nil || installed.CheckOperator == nil || installed.CheckOperator(ctx) != nil {
+				return nil, nil, sessionlaunch.ErrHeld
 			}
-			exchange, err := bindSnajpagentComposerNative(client, row, detail)
-			if err != nil || peer(ctx) != nil {
-				return zero, sessionlaunch.ErrHeld
-			}
-			got, err := exchange.lookup(ctx)
-			return got, errors.Join(err, peer(ctx))
+			client, peer, _, err := s.connectSnajpagentProtectedOwner(ctx, lead.custody)
+			return client, peer, err
 		},
 	}
 	inputs, inputSHA, err := readSnajpagentPublicInputs(ctx, lead, pinned.bound, store, &recovery)
@@ -401,25 +382,106 @@ type snajpagentPublicInput struct {
 	steerTurn   string
 }
 
-type snajpagentPublicRecoveredSteer struct {
+type snajpagentPublicRecoveredInput struct {
 	original inputdelivery.ManagedAttempt
 	observed inputdelivery.ManagedInputProof
 }
 
-func (proof snajpagentPublicRecoveredSteer) matches(row inputdelivery.ManagedAttempt) bool {
+func (proof snajpagentPublicRecoveredInput) matches(row inputdelivery.ManagedAttempt) bool {
 	if reflect.DeepEqual(row, proof.original) {
 		return true
 	}
-	if proof.observed.State != inputdelivery.ManagedProofAccepted || !reflect.DeepEqual(row.InputProof, proof.observed) {
+	if proof.observed.State == "" || !reflect.DeepEqual(row.InputProof, proof.observed) {
 		return false
 	}
 	row.InputProof = proof.original.InputProof
 	return reflect.DeepEqual(row, proof.original)
 }
 
-type snajpagentPublicSteerRecovery struct {
-	lookup func(context.Context, inputdelivery.ManagedAttempt, snajpagentComposerDetail) (snajpagentComposerReceipt, error)
-	proofs map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredSteer
+type snajpagentPublicPendingInput struct {
+	row    inputdelivery.ManagedAttempt
+	direct sessionview.DirectRequest
+	steer  snajpagentComposerDetail
+}
+
+type snajpagentPublicInputRecovery struct {
+	connect func(context.Context) (*sessionview.Client, func(context.Context) error, error)
+	proofs  map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredInput
+}
+
+func (recovery *snajpagentPublicInputRecovery) read(ctx context.Context, pending []snajpagentPublicPendingInput,
+	lead *snajpagentHistoryLead, initial, bound uint64, inputs map[uint64]snajpagentPublicInput,
+) error {
+	// Use one bounded passive connection after both indexed scans have closed.
+	wait, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	client, peer, err := recovery.connect(wait)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	recovery.proofs = make(map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredInput, len(pending))
+	for _, attempt := range pending {
+		if err := peer(wait); err != nil {
+			return err
+		}
+		proof, err := attempt.lookup(wait, client)
+		if err := errors.Join(err, peer(wait)); err != nil {
+			return err
+		}
+		row := attempt.row
+		if _, duplicate := recovery.proofs[*row.Claim]; duplicate {
+			return sessionlaunch.ErrHeld
+		}
+		recovery.proofs[*row.Claim] = snajpagentPublicRecoveredInput{row, proof}
+		if proof.State != inputdelivery.ManagedProofAccepted {
+			// The reader must still prove the entire cut with no row from this attempt.
+			continue
+		}
+		row.InputProof = proof
+		var input snajpagentPublicInput
+		if row.Key.Kind == inputdelivery.ManagedDirect {
+			input = snajpagentPublicPlainDirectInput(row)
+		} else {
+			input, err = snajpagentPublicSteerInput(lead, row)
+		}
+		seq := proof.Sequence
+		if _, duplicate := inputs[seq]; err != nil || duplicate || seq <= initial {
+			return sessionlaunch.ErrHeld
+		}
+		if seq <= bound {
+			inputs[seq] = input
+		}
+	}
+	return wait.Err()
+}
+
+func (attempt snajpagentPublicPendingInput) lookup(ctx context.Context, client *sessionview.Client) (inputdelivery.ManagedInputProof, error) {
+	row := attempt.row
+	var zero inputdelivery.ManagedInputProof
+	if row.Key.Kind == inputdelivery.ManagedDirect {
+		got, err := client.LookupDirectReceipt(ctx, attempt.direct)
+		if err != nil || !got.Scoped {
+			// A bare miss supplies no evidence. Digest validation still requires
+			// that no unmatched input appears at this cut.
+			return zero, err
+		}
+		return snajpagentDirectProof(got, attempt.direct)
+	}
+	exchange, err := bindSnajpagentComposerNative(client, row, attempt.steer)
+	if err != nil {
+		return zero, err
+	}
+	got, err := exchange.lookup(ctx)
+	if err != nil {
+		return zero, err
+	}
+	observed, err := snajpagentComposerProof(row, got)
+	_, publish, compareErr := snajpagentComposerCompare(row.InputProof, observed)
+	if err != nil || compareErr != nil || !publish || observed.State == inputdelivery.ManagedProofRefused {
+		return zero, sessionlaunch.ErrHeld
+	}
+	return observed, nil
 }
 
 type snajpagentPublicHistorySource struct {
@@ -428,7 +490,7 @@ type snajpagentPublicHistorySource struct {
 	inputs          map[uint64]snajpagentPublicInput
 	initialSequence uint64
 	lead            *snajpagentHistoryLead
-	recovered       map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredSteer
+	recovered       map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredInput
 }
 
 func (s snajpagentPublicHistorySource) ReadHistoryPage(ctx context.Context, req history.PageRequest) (history.NativePage, error) {
@@ -477,7 +539,7 @@ func (s snajpagentPublicHistorySource) ReadHistoryPage(ctx context.Context, req 
 }
 
 func readSnajpagentPublicInputs(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
-	store *inputdelivery.ManagedStore, recovery *snajpagentPublicSteerRecovery,
+	store *inputdelivery.ManagedStore, recovery *snajpagentPublicInputRecovery,
 ) (map[uint64]snajpagentPublicInput, string, error) {
 	sequence, _, err := lead.custody.Origin()
 	initial := lead.receipt.Request.InitialInput
@@ -489,15 +551,38 @@ func readSnajpagentPublicInputs(ctx context.Context, lead *snajpagentHistoryLead
 	ref := lead.audience.handle.Conversation
 	inputs := make(map[uint64]snajpagentPublicInput)
 	outsideCoverage := false
+	var pending []snajpagentPublicPendingInput
+	addPending := func(attempt snajpagentPublicPendingInput) bool {
+		if len(pending) == 8 {
+			return false
+		}
+		pending = append(pending, attempt)
+		return true
+	}
 	inScope := func(row inputdelivery.ManagedAttempt) bool {
-		return row.Key.Member == ref.Member && row.Key.Conversation == ref.Incarnation && row.InputIssued &&
-			row.Intent.Frontier.Sequence < bound.Sequence
+		return row.Key.Member == ref.Member && row.Key.Conversation == ref.Incarnation && row.InputIssued
 	}
 	err = store.ReadDirect(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
-		if !inScope(row) {
+		frontier := row.Intent.Frontier
+		atCut := frontier.Sequence == bound.Sequence
+		if !inScope(row) || frontier.Sequence > bound.Sequence || (atCut && recovery == nil) {
 			return true
 		}
-		input, seq, err := snajpagentPublicDirectInput(lead, row)
+		request, receipt, err := snajpagentPublicDirectReceipt(lead, row)
+		if atCut {
+			// An issued plain request at this exact frontier cannot yet
+			// supply a row in the cut. It still fences a fresh action offer.
+			if errors.Is(err, errSnajpagentPublicHistoryDelivery) {
+				return true
+			}
+			if err != nil || frontier.End != bound.End || frontier.SHA256 != bound.SHA256 {
+				return false
+			}
+			if receipt.Status == sessionview.Committed || receipt.Status == sessionview.Rejected {
+				return true
+			}
+		}
+		seq := receipt.Sequence
 		if errors.Is(err, errSnajpagentPublicHistoryDelivery) {
 			outsideCoverage = true
 			return seq == 0 || seq > sequence && seq <= bound.Sequence
@@ -505,39 +590,33 @@ func readSnajpagentPublicInputs(ctx context.Context, lead *snajpagentHistoryLead
 		if err != nil {
 			return false
 		}
-		if seq == 0 {
-			return true
+		switch receipt.Status {
+		case sessionview.Committed:
+			if _, duplicate := inputs[seq]; duplicate || seq <= sequence || seq > bound.Sequence {
+				return false
+			}
+			inputs[seq] = snajpagentPublicPlainDirectInput(row)
+		case "", sessionview.Unknown, sessionview.Pending:
+			if recovery != nil {
+				return !row.Retired && addPending(snajpagentPublicPendingInput{row: row, direct: request})
+			}
 		}
-		if _, duplicate := inputs[seq]; duplicate || seq <= sequence || seq > bound.Sequence {
-			return false
-		}
-		inputs[seq] = input
 		return true
 	})
 	if err != nil {
 		return nil, "", err
 	}
-	type pendingSteer struct {
-		row    inputdelivery.ManagedAttempt
-		detail snajpagentComposerDetail
-	}
-	var pending []pendingSteer
 	if err := store.ReadComposer(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
-		if !inScope(row) || row.InputProof.State == inputdelivery.ManagedProofRefused {
+		if !inScope(row) || row.Intent.Frontier.Sequence >= bound.Sequence || row.InputProof.State == inputdelivery.ManagedProofRefused {
 			return true
 		}
 		if row.Intent.ComposerAction == inputdelivery.ComposerSteer {
 			if recovery != nil && row.InputProof.State == inputdelivery.ManagedProofPending {
-				// Bound the extra reads independently of journal and delivery-store size.
-				if len(pending) == 8 {
-					return false
-				}
 				_, detail, err := snajpagentPublicSteerIntent(lead, row)
 				if err != nil || !snajpagentPublicSteerProof(row.InputProof) {
 					return false
 				}
-				pending = append(pending, pendingSteer{row, detail})
-				return true
+				return addPending(snajpagentPublicPendingInput{row: row, steer: detail})
 			}
 			input, err := snajpagentPublicSteerInput(lead, row)
 			seq := row.InputProof.Sequence
@@ -566,48 +645,23 @@ func readSnajpagentPublicInputs(ctx context.Context, lead *snajpagentHistoryLead
 		return nil, "", errSnajpagentPublicHistoryDelivery
 	}
 	if len(pending) != 0 {
-		// The indexed scan is closed before any native receipt lookup.
-		wait, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		recovery.proofs = make(map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredSteer, len(pending))
-		for _, attempt := range pending {
-			row := attempt.row
-			got, err := recovery.lookup(wait, row, attempt.detail)
-			if err != nil {
-				return nil, "", err
-			}
-			observed, err := snajpagentComposerProof(row, got)
-			_, publish, compareErr := snajpagentComposerCompare(row.InputProof, observed)
-			if err != nil || compareErr != nil || !publish {
-				return nil, "", sessionlaunch.ErrHeld
-			}
-			recovery.proofs[*row.Claim] = snajpagentPublicRecoveredSteer{row, observed}
-			if observed.State == inputdelivery.ManagedProofPending {
-				continue
-			}
-			row.InputProof = observed
-			input, err := snajpagentPublicSteerInput(lead, row)
-			seq := observed.Sequence
-			if _, duplicate := inputs[seq]; err != nil || duplicate || seq <= sequence {
-				return nil, "", sessionlaunch.ErrHeld
-			}
-			if seq <= bound.Sequence {
-				inputs[seq] = input
-			}
+		if err := recovery.read(ctx, pending, lead, sequence, bound.Sequence, inputs); err != nil {
+			return nil, "", err
 		}
 	}
 	return inputs, snajpagentPublicInputDigest(sequence, initial.WireSHA256, inputs), nil
 }
 
-func snajpagentPublicDirectInput(lead *snajpagentHistoryLead, row inputdelivery.ManagedAttempt) (snajpagentPublicInput, uint64, error) {
-	var zero snajpagentPublicInput
+func snajpagentPublicDirectReceipt(lead *snajpagentHistoryLead, row inputdelivery.ManagedAttempt) (sessionview.DirectRequest, sessionview.DirectReceipt, error) {
+	var emptyRequest sessionview.DirectRequest
+	var emptyReceipt sessionview.DirectReceipt
 	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
 	var detail snajpagentDirectIntentDetail
 	if row.Claim == nil || !row.InputIssued || row.Key.Kind != inputdelivery.ManagedDirect ||
 		row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
 		json.Unmarshal(row.Intent.Detail, &detail) != nil || detail.PlanContext != "" ||
 		detail.Files == nil && detail.ProtectedDirectRevision != "" {
-		return zero, 0, sessionlaunch.ErrHeld
+		return emptyRequest, emptyReceipt, sessionlaunch.ErrHeld
 	}
 	delivery := snajpagentDirectDelivery{
 		key: row.Key,
@@ -622,7 +676,7 @@ func snajpagentPublicDirectInput(lead *snajpagentHistoryLead, row inputdelivery.
 	}
 	exact := delivery.reservation(row.Claim.RequestID, row.Intent.ControllerGeneration)
 	if !reflect.DeepEqual(row.Intent, exact.Intent) || *row.Claim != *exact.Claim {
-		return zero, 0, sessionlaunch.ErrHeld
+		return emptyRequest, emptyReceipt, sessionlaunch.ErrHeld
 	}
 	var guard []string
 	if detail.ProtectedDirectRevision != "" {
@@ -630,22 +684,21 @@ func snajpagentPublicDirectInput(lead *snajpagentHistoryLead, row inputdelivery.
 	}
 	request, err := delivery.directRequest(row, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}, guard...)
 	if err != nil {
-		return zero, 0, err
+		return emptyRequest, emptyReceipt, err
 	}
 	receipt, err := snajpagentSavedDirectReceipt(row.InputProof, request)
 	if err != nil || receipt.Status == sessionview.Committed && !receipt.ScopedFor(request) {
-		return zero, 0, sessionlaunch.ErrHeld
+		return emptyRequest, emptyReceipt, sessionlaunch.ErrHeld
 	}
 	if receipt.Status != sessionview.Rejected && detail.Files != nil {
-		return zero, receipt.Sequence, errSnajpagentPublicHistoryDelivery
+		return emptyRequest, receipt, errSnajpagentPublicHistoryDelivery
 	}
-	if receipt.Status != sessionview.Committed {
-		// The witness includes accepted inputs only. An unproved commit cannot
-		// match the native digest and cannot disclose a caption or response.
-		return zero, 0, nil
-	}
+	return request, receipt, nil
+}
+
+func snajpagentPublicPlainDirectInput(row inputdelivery.ManagedAttempt) snajpagentPublicInput {
 	return snajpagentPublicInput{claim: *row.Claim, predecessor: row.Intent.Frontier,
-		textSHA256: inputdelivery.ManagedTextSHA256(row.Intent.Wire)}, receipt.Sequence, nil
+		textSHA256: inputdelivery.ManagedTextSHA256(row.Intent.Wire)}
 }
 
 // Operator Steer is scoped to an open turn, so its accepted event can be

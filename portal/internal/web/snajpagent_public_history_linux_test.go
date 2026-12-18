@@ -70,7 +70,8 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedOrdinarySend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input, seq, err := snajpagentPublicDirectInput(lead, row)
+	_, receipt, err := snajpagentPublicDirectReceipt(lead, row)
+	input, seq := snajpagentPublicPlainDirectInput(row), receipt.Sequence
 	if err != nil || seq != 126 || input.claim != *row.Claim || input.predecessor != row.Intent.Frontier {
 		t.Fatalf("committed later input evidence: seq=%d, error=%v", seq, err)
 	}
@@ -85,14 +86,14 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedOrdinarySend(t *testing.T) {
 	t.Run("mounted masked inputs and source publication", func(t *testing.T) {
 		testSnajpagentPublicMaskedInputsHTTP(t, ref, row, input)
 	})
+	lead.custody = sessionlaunch.LeadCustody{Owner: owner, Phase: sessionlaunch.InputProved,
+		Input: sessionview.Receipt{RequestID: row.Claim.RequestID, Status: sessionview.Committed, Event: "input_received", Sequence: 3},
+		Spec:  sessionlaunch.Spec{InitialOperationID: row.Claim.RequestID}}
+	lead.originalBinding.Revision = 3
+	lead.receipt.Request = snajpagentNewRequest{Kind: "new", InitialInput: snajpagentInitialInput{
+		Text: "Synthetic initial input", WireSHA256: planDigest("Synthetic initial input"),
+	}}
 	t.Run("delivery outside public coverage", func(t *testing.T) {
-		lead.custody = sessionlaunch.LeadCustody{Owner: owner, Phase: sessionlaunch.InputProved,
-			Input: sessionview.Receipt{RequestID: row.Claim.RequestID, Status: sessionview.Committed, Event: "input_received", Sequence: 3},
-			Spec:  sessionlaunch.Spec{InitialOperationID: row.Claim.RequestID}}
-		lead.originalBinding.Revision = 3
-		lead.receipt.Request = snajpagentNewRequest{Kind: "new", InitialInput: snajpagentInitialInput{
-			Text: "Synthetic initial input", WireSHA256: planDigest("Synthetic initial input"),
-		}}
 		for _, kind := range []string{"files", "composer", "wrong owner"} {
 			t.Run(kind, func(t *testing.T) {
 				ctx := t.Context()
@@ -161,9 +162,128 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedOrdinarySend(t *testing.T) {
 			})
 		}
 	})
+	t.Run("pending plain Direct after a lost reply", func(t *testing.T) {
+		testSnajpagentPublicPendingDirect(t, lead, row, request)
+	})
 	row.InputProof.Sequence++
-	if _, _, err := snajpagentPublicDirectInput(lead, row); err == nil {
+	if _, _, err := snajpagentPublicDirectReceipt(lead, row); err == nil {
 		t.Fatal("commit at a different frontier was accepted")
+	}
+}
+
+func testSnajpagentPublicPendingDirect(t *testing.T, lead *snajpagentHistoryLead, accepted inputdelivery.ManagedAttempt, request sessionview.DirectRequest) {
+	t.Helper()
+	ctx := t.Context()
+	ref := lead.audience.handle.Conversation
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedProvisionPath(root, ref.Session.Workspace)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := inputdelivery.ProvisionManaged(ctx, root, inputdelivery.ManagedProvisionScope{
+		WorkspaceName: "fixture", Workspace: ref.Session.Workspace, StoreVersion: 2,
+	}, func(_ context.Context, run func() error) error { return run() },
+		func(ctx context.Context, _ inputdelivery.ManagedProvisionScope) error { return ctx.Err() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(context.WithoutCancel(ctx))
+	save := func(prior *inputdelivery.ManagedAttempt, next inputdelivery.ManagedAttempt) {
+		t.Helper()
+		if won, err := store.CAS(ctx, prior, next, func(context.Context, inputdelivery.ManagedAttempt) error { return nil }); err != nil || !won {
+			t.Fatalf("save fixture: won=%t error=%v", won, err)
+		}
+	}
+	issued := accepted
+	issued.InputProof = inputdelivery.ManagedInputProof{}
+	reserved := issued
+	reserved.InputIssued = false
+	save(nil, reserved)
+	save(&reserved, issued)
+	pending := issued
+	pending.InputProof, err = snajpagentDirectProof(sessionview.DirectReceipt{
+		Request: request, Status: sessionview.Pending, Scoped: true,
+	}, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	save(&issued, pending)
+	bound := history.Watermark{Sequence: 131, End: 7800, SHA256: strings.Repeat("d", 64)}
+	initialDigest := planDigest(fmt.Sprintf("3:%s\n", lead.receipt.Request.InitialInput.WireSHA256))
+	commitDigest := planDigest(fmt.Sprintf("3:%s\n126:6400:%s:%s\n", lead.receipt.Request.InitialInput.WireSHA256,
+		request.Watermark.SHA256, request.TextSHA256))
+	var recovered snajpagentPublicInputRecovery
+	for _, tc := range []struct {
+		name, digest  string
+		status        sessionview.ReceiptStatus
+		wrongCut      bool
+		atPredecessor bool
+	}{
+		{"committed exact input", commitDigest, sessionview.Committed, false, false},
+		{"native still pending", initialDigest, sessionview.Pending, false, false},
+		{"missing native receipt", initialDigest, sessionview.Unknown, false, false},
+		{"changed predecessor", "", sessionview.Committed, true, false},
+		{"commit outside the cut", initialDigest, sessionview.Committed, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+				if err := w.exchange(initialInputFrame{"type": "hello", "version": 1},
+					initialInputFrame{"type": "capabilities", "version": 1, "session": request.Owner.SessionID, "instance": request.Owner.InstanceID,
+						"features": []string{"observe", "receipts", sessionview.DirectSubmitCapability}}); err != nil {
+					return err
+				}
+				reply := initialInputFrame{"type": "result", "id": request.RequestID, "status": tc.status}
+				if tc.status != sessionview.Unknown {
+					watermark := request.Watermark
+					if tc.wrongCut {
+						watermark.End++
+					}
+					reply["operation"] = sessionview.DirectSubmitCapability
+					reply["expected"] = initialInputFrame{"session": request.Owner.SessionID, "instance": request.Owner.InstanceID,
+						"generation": request.Generation, "watermark": watermark, "text_sha256": request.TextSHA256}
+				}
+				if tc.status == sessionview.Committed {
+					reply["seq"], reply["event"], reply["draft_cleared"] = 126, "input_received", 0
+				}
+				if err := w.exchange(initialInputFrame{"type": "receipt", "id": request.RequestID}, reply); err != nil {
+					return err
+				}
+				return w.closed()
+			})
+			recovery := snajpagentPublicInputRecovery{connect: func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
+				client, err := sessionview.Dial(ctx, socket, request.Owner)
+				return client, context.Context.Err, err
+			}}
+			cut := bound
+			if tc.atPredecessor {
+				cut = history.Watermark(request.Watermark)
+			}
+			inputs, digest, err := readSnajpagentPublicInputs(ctx, lead, cut, store, &recovery)
+			awaitInitialInputPeer(t, done)
+			if tc.wrongCut {
+				if err == nil {
+					t.Fatal("mismatched original frontier proved a public input")
+				}
+				return
+			}
+			if err != nil || digest != tc.digest || (len(inputs) == 1) != (tc.digest == commitDigest) {
+				t.Fatalf("passive Direct digest: rows=%d error=%v", len(inputs), err)
+			}
+			if current, err := store.Claimed(ctx, *pending.Claim); err != nil || !reflect.DeepEqual(current, pending) {
+				t.Fatalf("History changed the original Direct attempt: %v", err)
+			}
+			if tc.digest == commitDigest {
+				recovered = recovery
+			}
+		})
+	}
+	proof := recovered.proofs[*pending.Claim]
+	if !proof.matches(pending) || !proof.matches(accepted) {
+		t.Fatal("the pending claim or identical promotion did not bind to publication")
+	}
+	changed := accepted
+	changed.Intent.ControllerGeneration++
+	if proof.matches(changed) {
+		t.Fatal("a changed Direct attempt bound to the recovered proof")
 	}
 }
 
@@ -249,7 +369,7 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedSteer(t *testing.T) {
 	save(&issued, pending)
 	want := planDigest(fmt.Sprintf("3:%s\nsteer:15:%s:%s:%s\n", lead.receipt.Request.InitialInput.WireSHA256, turn, requestID, planDigest(wire[1:])))
 	initialDigest := planDigest(fmt.Sprintf("3:%s\n", lead.receipt.Request.InitialInput.WireSHA256))
-	var recovered snajpagentPublicSteerRecovery
+	var recovered snajpagentPublicInputRecovery
 	for _, tc := range []struct {
 		name, ownerInstance, replyTurn string
 		status                         sessionview.ReceiptStatus
@@ -285,22 +405,14 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedSteer(t *testing.T) {
 				}
 				return w.closed()
 			})
-			recovery := snajpagentPublicSteerRecovery{
-				lookup: func(ctx context.Context, row inputdelivery.ManagedAttempt, detail snajpagentComposerDetail) (snajpagentComposerReceipt, error) {
-					current, err := store.Claimed(ctx, *row.Claim)
+			recovery := snajpagentPublicInputRecovery{
+				connect: func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
+					current, err := store.Claimed(ctx, *pending.Claim)
 					if err != nil || !reflect.DeepEqual(current, pending) {
-						return snajpagentComposerReceipt{}, fmt.Errorf("lookup did not use the closed scan's original claim: %v", err)
+						return nil, nil, fmt.Errorf("lookup did not use the closed scan's original claim: %v", err)
 					}
 					client, err := sessionview.Dial(ctx, socket, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
-					if err != nil {
-						return snajpagentComposerReceipt{}, err
-					}
-					defer client.Close()
-					exchange, err := bindSnajpagentComposerNative(client, row, detail)
-					if err != nil {
-						return snajpagentComposerReceipt{}, err
-					}
-					return exchange.lookup(ctx)
+					return client, context.Context.Err, err
 				},
 			}
 			inputs, digest, err := readSnajpagentPublicInputs(ctx, lead, bound, store, &recovery)
