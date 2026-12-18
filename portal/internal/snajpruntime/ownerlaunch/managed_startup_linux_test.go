@@ -3,7 +3,7 @@ package ownerlaunch
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,13 +22,16 @@ func TestManagedStartupWitness(t *testing.T) {
 		Directory: managedStartupFileID(snapshot.Directory), Journal: managedStartupFileID(snapshot.Journal), Lock: managedStartupFileID(lock),
 		Startup:      sessionview.DirectWatermark{Sequence: 1, End: 64, SHA256: observeDigest},
 		AuthRevision: strings.Repeat("d", 32) + ".1.2.3.4"}
+	// Keep this independent of the Go decoder's JSON tags. The native writer
+	// stores file IDs as decimal strings and startup coordinates as numbers.
 	encode := func(value managedStartupRecord) []byte {
-		t.Helper()
-		data, err := json.Marshal(value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return append(data, '\n')
+		return []byte(fmt.Sprintf(`{"schema":%d,"session":%q,"instance":%q,`+
+			`"directory":{"dev":"%d","ino":"%d"},"lock":{"dev":"%d","ino":"%d"},`+
+			`"journal":{"dev":"%d","ino":"%d"},"startup":{"seq":%d,"end":%d,"sha256":%q},`+
+			`"auth_revision":%q}`+"\n", value.Schema, value.Session, value.Instance,
+			value.Directory.Device, value.Directory.Inode, value.Lock.Device, value.Lock.Inode,
+			value.Journal.Device, value.Journal.Inode, value.Startup.Sequence, value.Startup.End,
+			value.Startup.SHA256, value.AuthRevision))
 	}
 	resolved, err := decodeManagedStartupWitness(encode(record), snapshot, lock, 2)
 	digest := sha256.Sum256([]byte(record.AuthRevision))
