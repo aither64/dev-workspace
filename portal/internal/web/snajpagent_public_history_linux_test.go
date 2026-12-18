@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -153,7 +154,7 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedOrdinarySend(t *testing.T) {
 				if won, err := store.CAS(ctx, &issued, accepted, admit); err != nil || !won {
 					t.Fatalf("accept fixture delivery: %v", err)
 				}
-				_, _, err = readSnajpagentPublicInputs(ctx, lead, history.Watermark{Sequence: 131}, store)
+				_, _, err = readSnajpagentPublicInputs(ctx, lead, history.Watermark{Sequence: 131}, store, nil)
 				if outside := errors.Is(err, errSnajpagentPublicHistoryDelivery); outside != (kind != "wrong owner") || err == nil {
 					t.Fatalf("wrong refusal classification: %v", err)
 				}
@@ -228,7 +229,7 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedSteer(t *testing.T) {
 	issued.InputIssued = true
 	save(&reserved, issued)
 	bound := history.Watermark{Sequence: 20, End: 8000, SHA256: strings.Repeat("d", 64)}
-	if _, _, err := readSnajpagentPublicInputs(ctx, lead, bound, store); err == nil {
+	if _, _, err := readSnajpagentPublicInputs(ctx, lead, bound, store, nil); err == nil {
 		t.Fatal("unproved Steer supplied public history")
 	}
 	accepted := issued
@@ -238,26 +239,124 @@ func TestSnajpagentPublicInputWitnessBindsAcceptedSteer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	save(&issued, accepted)
-	inputs, digest, err := readSnajpagentPublicInputs(ctx, lead, bound, store)
-	want := planDigest(fmt.Sprintf("3:%s\nsteer:15:%s:%s:%s\n", lead.receipt.Request.InitialInput.WireSHA256, turn, requestID, planDigest(wire[1:])))
-	if err != nil || len(inputs) != 1 || digest != want {
-		t.Fatalf("wrong Steer digest: rows=%d error=%v", len(inputs), err)
+	pending := issued
+	pending.InputProof, err = snajpagentComposerProof(issued, snajpagentComposerReceipt{Receipt: sessionview.Receipt{
+		RequestID: requestID, Status: sessionview.Pending,
+	}})
+	if err != nil {
+		t.Fatal(err)
 	}
+	save(&issued, pending)
+	want := planDigest(fmt.Sprintf("3:%s\nsteer:15:%s:%s:%s\n", lead.receipt.Request.InitialInput.WireSHA256, turn, requestID, planDigest(wire[1:])))
+	initialDigest := planDigest(fmt.Sprintf("3:%s\n", lead.receipt.Request.InitialInput.WireSHA256))
+	var recovered snajpagentPublicSteerRecovery
+	for _, tc := range []struct {
+		name, ownerInstance, replyTurn string
+		status                         sessionview.ReceiptStatus
+		seq                            uint64
+		digest                         string
+	}{
+		{"committed", owner.InstanceID, turn, sessionview.Committed, 15, want},
+		{"definitely pending", owner.InstanceID, turn, sessionview.Pending, 0, initialDigest},
+		{"after pinned cut", owner.InstanceID, turn, sessionview.Committed, 21, initialDigest},
+		{"wrong turn", owner.InstanceID, origin, sessionview.Committed, 15, ""},
+		{"wrong owner", origin, turn, sessionview.Committed, 15, ""},
+		{"missing proof", owner.InstanceID, "", sessionview.Unknown, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+				if err := w.exchange(initialInputFrame{"type": "hello", "version": 1},
+					initialInputFrame{"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": tc.ownerInstance,
+						"features": []string{"observe", "receipts", "steer"}}); err != nil {
+					return err
+				}
+				if tc.ownerInstance != owner.InstanceID {
+					return w.closed()
+				}
+				reply := initialInputFrame{"type": "result", "id": requestID, "status": tc.status}
+				if tc.replyTurn != "" {
+					reply["turn_id"] = tc.replyTurn
+				}
+				if tc.status == sessionview.Committed {
+					reply["seq"], reply["event"], reply["draft_cleared"] = tc.seq, "steering_added", 0
+				}
+				if err := w.exchange(initialInputFrame{"type": "receipt", "id": requestID}, reply); err != nil {
+					return err
+				}
+				return w.closed()
+			})
+			recovery := snajpagentPublicSteerRecovery{
+				lookup: func(ctx context.Context, row inputdelivery.ManagedAttempt, detail snajpagentComposerDetail) (snajpagentComposerReceipt, error) {
+					current, err := store.Claimed(ctx, *row.Claim)
+					if err != nil || !reflect.DeepEqual(current, pending) {
+						return snajpagentComposerReceipt{}, fmt.Errorf("lookup did not use the closed scan's original claim: %v", err)
+					}
+					client, err := sessionview.Dial(ctx, socket, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+					if err != nil {
+						return snajpagentComposerReceipt{}, err
+					}
+					defer client.Close()
+					exchange, err := bindSnajpagentComposerNative(client, row, detail)
+					if err != nil {
+						return snajpagentComposerReceipt{}, err
+					}
+					return exchange.lookup(ctx)
+				},
+			}
+			inputs, digest, err := readSnajpagentPublicInputs(ctx, lead, bound, store, &recovery)
+			awaitInitialInputPeer(t, done)
+			if tc.digest == "" {
+				if err == nil {
+					t.Fatal("an inexact passive proof was accepted")
+				}
+				return
+			}
+			if err != nil || digest != tc.digest || (len(inputs) == 1) != (tc.digest == want) {
+				t.Fatalf("passive Steer digest: rows=%d error=%v", len(inputs), err)
+			}
+			if current, err := store.Claimed(ctx, *pending.Claim); err != nil || !reflect.DeepEqual(current, pending) {
+				t.Fatalf("History changed the original pending claim: %v", err)
+			}
+			if tc.digest == want {
+				recovered = recovery
+			}
+		})
+	}
+	inputs := map[uint64]snajpagentPublicInput{}
+	input, err := snajpagentPublicSteerInput(lead, accepted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs[15] = input
 
 	native := history.Row{ID: "event/15/steering_added", Role: "user", Text: "Masked native Steer",
 		Input: history.ProtectedTurnInput{Sequence: 15}}
 	source := snajpagentPublicHistorySource{Source: protectedHistorySourceFunc(func(_ context.Context, req history.PageRequest) (history.NativePage, error) {
-		return history.NativePage{Target: req.Target, Watermark: req.Watermark, Rows: []history.Row{native}}, nil
-	}), store: store, lead: lead, inputs: inputs, initialSequence: 3}
-	page, err := source.ReadHistoryPage(ctx, history.PageRequest{Target: ref, Watermark: bound})
-	if err != nil || len(page.Rows) != 1 || page.Rows[0] != native {
-		t.Fatalf("exact masked Steer unavailable: %v", err)
+		return history.NativePage{Target: req.Target, Watermark: req.Watermark, Rows: []history.Row{
+			{ID: "event/3/input_received", Role: "user", Text: "Masked original input", Input: history.ProtectedTurnInput{Sequence: 3}},
+			native,
+		}}, nil
+	}), store: store, lead: lead, inputs: inputs, initialSequence: 3, recovered: recovered.proofs}
+	read := func(wantOK bool) {
+		t.Helper()
+		page, err := source.ReadHistoryPage(ctx, history.PageRequest{Target: ref, Watermark: bound})
+		if wantOK && (err != nil || len(page.Rows) != 2 || page.Rows[1] != native || page.Rows[0].Text != "Masked original input") {
+			t.Fatalf("exact masked Steer unavailable: %v", err)
+		}
+		if !wantOK && err == nil {
+			t.Fatal("changed claim supplied public History")
+		}
 	}
+	read(true)
 	native.ID = "event/15/input_received"
-	if _, err := source.ReadHistoryPage(ctx, history.PageRequest{Target: ref, Watermark: bound}); err == nil {
-		t.Fatal("wrong event kind accepted at an exact sequence")
-	}
+	read(false)
+	native.ID = "event/15/steering_added"
+	save(&pending, accepted)
+	read(true) // Check delivery promoted precisely the same proof during the read.
+	retired := accepted
+	retired.Retired = true
+	save(&accepted, retired)
+	read(false)
 	for name, mutate := range map[string]func(*inputdelivery.ManagedAttempt){
 		"wrong turn":    func(r *inputdelivery.ManagedAttempt) { r.InputProof.TurnID = strings.Repeat("4", 32) },
 		"wrong binding": func(r *inputdelivery.ManagedAttempt) { r.Intent.BindingRevision++ },

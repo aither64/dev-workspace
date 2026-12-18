@@ -110,7 +110,7 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 		return err
 	}
 	defer store.Close(context.WithoutCancel(ctx))
-	_, inputSHA, err := readSnajpagentPublicInputs(ctx, lead, pinned.bound, store)
+	_, inputSHA, err := readSnajpagentPublicInputs(ctx, lead, pinned.bound, store, nil)
 	if err != nil {
 		return err
 	}

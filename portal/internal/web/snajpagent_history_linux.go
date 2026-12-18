@@ -2194,10 +2194,11 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	stopServer := context.AfterFunc(s.operationContext, cancel)
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
 	var lead *snajpagentHistoryLead
-	var unpin, unlockPublication, unlockDestination func()
+	var unpin, unlockPublication, unlockDestination, closePublicStore func()
 	var publicProjection bool
 	var publicReader snajpagentPublicHistoryReader
 	var publicFiles snajpagentPublicHistoryFiles
+	var checkPublicInputs func(context.Context) error
 	var timing *snajpagentHistoryTiming
 	readerExecutable := ""
 	var retire bool
@@ -2210,6 +2211,9 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		defer func() {
 			if unlockPublication != nil {
 				unlockPublication()
+			}
+			if closePublicStore != nil {
+				closePublicStore()
 			}
 			if unlockDestination != nil {
 				unlockDestination()
@@ -2347,7 +2351,12 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			if err != nil {
 				return backend.TranscriptPage{}, err
 			}
-			defer display.close()
+			if display.checkInputs == nil {
+				defer display.close()
+			} else {
+				closePublicStore = display.close
+				checkPublicInputs = display.checkInputs
+			}
 			result, err := display.reader.ReadPage(ctx, id, cursor)
 			if err == nil {
 				publicProjection, publicReader, publicFiles = true, candidate, display.files
@@ -2370,7 +2379,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 					currentReader, err := services.openReader(ctx, executable)
 					currentWitness, witnessErr := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, selected)
 					if err != nil || currentReader != candidate.executable || witnessErr != nil ||
-						currentWitness != candidate.witness || !display.files.unchanged() {
+						currentWitness != candidate.witness || !display.files.unchanged() ||
+						(checkPublicInputs != nil && checkPublicInputs(ctx) != nil) {
 						return sessionlaunch.ErrHeld
 					}
 					return ctx.Err()
@@ -2396,7 +2406,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		stopTarget := stop.Target{
 			Execution: audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: lead.originalBinding.Revision, Owner: custody.Owner,
 		}
-		sendEligible := !pinned.active && paging && newest && custody.Spec.Worker.ManagedNewV1 != "" && pinned.observe != nil && services.admitSend != nil
+		sendEligible := checkPublicInputs == nil && !pinned.active && paging && newest && custody.Spec.Worker.ManagedNewV1 != "" && pinned.observe != nil && services.admitSend != nil
 		if sendEligible && services.direct != nil {
 			store := stop.Store{Root: scope.UserStateRoot}
 			directory, err := store.RetainedDirectory(ref)
@@ -2575,8 +2585,14 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			}
 		}
 		if publicProjection {
+			if checkPublicInputs != nil && checkPublicInputs(ctx) != nil {
+				return sessionlaunch.ErrHeld
+			}
 			s.bindSnajpagentPublicHistoryPublication(transport, grant, publicReader, publicFiles,
 				func(ctx context.Context) (snajpagentPublicHistoryWitness, error) {
+					if checkPublicInputs != nil && checkPublicInputs(ctx) != nil {
+						return snajpagentPublicHistoryWitness{}, sessionlaunch.ErrHeld
+					}
 					return s.snajpagentPublicHistoryWitness(ctx, lead, pinned, &publicReader)
 				})
 		}
