@@ -2257,7 +2257,7 @@
     };
     const reconcileVisible = rows => {
       if (!rows.length) return;
-      const state = canPreview() && previewScopes.get(key);
+      const state = canPreview() ? previewScopes.get(key) : undefined;
       if (!state?.rows.some(row => row.match && !row.observed)) return;
       const visible = new Set(rows.filter(({entry}) => entry.kind === "userMessage").map(({entry}) => entry.itemId));
       if (!state.rows.some(row => row.match && !row.observed && visible.has(row.match.itemId))) return;
