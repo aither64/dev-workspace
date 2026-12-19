@@ -195,8 +195,11 @@ Reading settings never enables goals or starts work.
 
 A qualified Fork can copy the verified exchange and its goals. Unfinished
 goals start paused and usage and turn counts start at zero. The child has its
-own policy. A resumed writer and a qualified Fork start with policy held and
-require explicit policy confirmation before admitting new work.
+own automation setting. When you fork a whole session, the portal applies
+your choice after it verifies the copied history and goals. If you omit
+the choice, automatic goals stay off. After a host restart, check
+**Settings → Automation**. If the setting is pending, select **Retry change**
+to confirm it before sending new work.
 
 In a Full team, only the lead can manage the shared goals. Usage and time cover
 only the lead's work. Leave **Manage goals automatically** unchecked to use the
