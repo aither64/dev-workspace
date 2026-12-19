@@ -44,6 +44,7 @@ test("protected composer checks the original delivery once and fences its result
     const assets = {createDurableAttemptStore: () => store};
     const composer = mountProtectedDirectComposer({page: {getElementById: name => nodes[name]}, browser, client, assets, key: scope,
       currentScope: () => visible && activeScope, ownsScope: () => activeScope, frontier: () => selection,
+      ordinaryFrontier: () => "",
       composerOffers: () => steer ? {steer: selection, turn} : {}, consume() {}, refresh: (...args) => refreshes.push(args)});
     t.after(() => {activeScope = false; composer.pause();});
     return {textarea, form, check, requests, refreshes, composer, store, saved: () => saved, uuidCalls: () => uuidCalls,
