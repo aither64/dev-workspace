@@ -5,6 +5,7 @@ package web
 import (
 	"context"
 	"errors"
+	"log"
 	"os"
 	"reflect"
 	"strings"
@@ -149,7 +150,41 @@ func snajpagentFullColdContext(parent context.Context, started time.Time, peers 
 	return context.WithDeadline(parent, started.Add(budget))
 }
 
-func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File, a *snajpagentColdAdmission, boot string, releaseTeam func()) error {
+// snajpagentColdSourceTrace records only fixed stages of the original
+// changed-boot source proof. Errors are used for classification, never logged.
+type snajpagentColdSourceTrace struct {
+	stage string
+	cause error
+}
+
+func (t *snajpagentColdSourceTrace) set(stage string, cause error) {
+	if t != nil {
+		t.stage, t.cause = stage, cause
+	}
+}
+
+func (t snajpagentColdSourceTrace) logFailure(logger *log.Logger, elapsed time.Duration, err error) {
+	if logger == nil || t.stage == "" || err == nil {
+		return
+	}
+	if t.cause != nil {
+		err = t.cause
+	}
+	class := "held"
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		class = "deadline"
+	case errors.Is(err, context.Canceled):
+		class = "canceled"
+	case errors.Is(err, hostcontroller.ErrUnavailable):
+		class = "unavailable"
+	case errors.Is(err, sessionlaunch.ErrConflict), errors.Is(err, hostcontroller.ErrIdentity):
+		class = "identity"
+	}
+	logger.Printf("snajpagent_cold_source stage=%s class=%s elapsed_ms=%d", t.stage, class, elapsed.Milliseconds())
+}
+
+func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File, a *snajpagentColdAdmission, boot string, releaseTeam func()) (resultErr error) {
 	installed := s.config.SnajpagentNew
 	host, err := hostcontroller.New(installed.HostStateRoot, installed.HostHelper)
 	if err != nil {
@@ -198,20 +233,32 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 			prior.Supervisor.BootID != prior.Running.BootID || prior.Supervisor.ControlGroup != prior.Running.ControlGroup {
 			return sessionlaunch.ErrHeld
 		}
+		started := time.Now()
+		trace := snajpagentColdSourceTrace{stage: "inspect_cold"}
+		defer func() {
+			trace.logFailure(s.config.Logger, time.Since(started), resultErr)
+		}()
 		observed, err := host.InspectCold(ctx, prior.Running.InvocationRef)
-		if err != nil || observed.CurrentBootID != boot || observed.Predecessor != prior.Running.InvocationRef {
+		if err != nil {
+			trace.cause = err
 			return sessionlaunch.ErrHeld
 		}
-		plan, err = s.proveSnajpagentColdPlan(ctx, a, prior, observed, a.check)
+		if observed.CurrentBootID != boot || observed.Predecessor != prior.Running.InvocationRef {
+			trace.set("cold_predecessor", hostcontroller.ErrIdentity)
+			return sessionlaunch.ErrHeld
+		}
+		plan, err = s.proveSnajpagentColdPlan(ctx, a, prior, observed, a.check, &trace)
 		if err != nil {
 			return err
 		}
 		defer plan.close()
 		source = plan.source
+		trace.set("publish_source", nil)
 		link, err = publishSnajpagentColdSource(ctx, a.scope, source)
 		if err != nil {
 			return err
 		}
+		trace.set("", nil)
 		request = plan.request(prior, link)
 		phase = sessionlaunch.Accepted
 	}

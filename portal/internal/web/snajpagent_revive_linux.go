@@ -123,11 +123,11 @@ func proveSnajpagentUnissuedArchiveResume(ctx context.Context, scope SnajpagentR
 func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope SnajpagentReceiptScope, sample SnajpagentArchiveSample,
 	launch supervisor.WorkerLaunchProjection,
 ) error {
-	return s.checkSnajpagentRetainedLaunch(ctx, scope, sample, launch, false, false)
+	return s.checkSnajpagentRetainedLaunch(ctx, scope, sample, launch, false, false, nil)
 }
 
 func (s *Server) checkSnajpagentRetainedLaunch(ctx context.Context, scope SnajpagentReceiptScope, sample SnajpagentArchiveSample,
-	launch supervisor.WorkerLaunchProjection, initialFilesProved, cold bool,
+	launch supervisor.WorkerLaunchProjection, initialFilesProved, cold bool, trace *snajpagentColdSourceTrace,
 ) error {
 	installed := s.config.SnajpagentNew
 	if installed == nil || installed.CheckHistoryPair == nil || installed.CheckHistoryPair(ctx) != nil ||
@@ -202,17 +202,32 @@ func (s *Server) checkSnajpagentRetainedLaunch(ctx context.Context, scope Snajpa
 		return ctx.Err() // The caller holds the direct enrollment pin for this attempt.
 	}
 	if worker.NativeTeamFallback {
-		if installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil || installed.CheckSubscriptionEnrollment == nil {
+		err := installed.checkSelectionMenu(ctx, receipt.Snajpagent)
+		if err != nil {
+			trace.set("lead_provider_menu", err)
+			return sessionlaunch.ErrHeld
+		}
+		if installed.CheckSubscriptionEnrollment == nil {
+			trace.set("lead_enrollment_observation", nil)
 			return sessionlaunch.ErrHeld
 		}
 		state, err := installed.CheckSubscriptionEnrollment(ctx)
-		if err != nil || !snajpagentEnrollmentAdmitsGateway(state, cold && snajpagentFixedGatewayFallback(worker, receipt)) {
+		if err != nil {
+			trace.set("lead_enrollment_observation", err)
+			return sessionlaunch.ErrHeld
+		}
+		if !snajpagentEnrollmentAdmitsGateway(state, cold && snajpagentFixedGatewayFallback(worker, receipt)) {
+			trace.set("lead_enrollment_verdict", nil)
 			return sessionlaunch.ErrHeld
 		}
 	} else if menu != nil {
 		return s.admitInstalledSnajpagentConfig(ctx, config, receipt)
 	}
-	return checkInstalledSnajpagentEnrollment(ctx, config, installed)
+	err = checkInstalledSnajpagentEnrollment(ctx, config, installed)
+	if err != nil {
+		trace.set("lead_gateway", err)
+	}
+	return err
 }
 
 func (s *Server) openSnajpagentDirectResumeEnrollment(ctx context.Context, scope SnajpagentReceiptScope, record SnajpagentArchiveRecord) (*SnajpagentEnrollmentPin, providerconfig.Model, error) {

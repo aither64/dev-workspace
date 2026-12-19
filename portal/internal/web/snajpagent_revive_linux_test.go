@@ -7,10 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -394,13 +396,35 @@ func TestSnajpagentColdFixedGatewayEnrollment(t *testing.T) {
 			installed.CheckSubscriptionEnrollment = func(ctx context.Context) (EnrollmentState, error) {
 				return tc.state, ctx.Err()
 			}
-			if err := s.checkSnajpagentRetainedLaunch(t.Context(), scope, sample, launch, false, true); (err == nil) != tc.cold {
+			var logs bytes.Buffer
+			trace := snajpagentColdSourceTrace{stage: "lead_launch_admission"}
+			err := s.checkSnajpagentRetainedLaunch(t.Context(), scope, sample, launch, false, true, &trace)
+			if (err == nil) != tc.cold {
 				t.Fatalf("changed-boot admission = %v", err)
+			}
+			trace.logFailure(log.New(&logs, "", 0), time.Second, err)
+			want := ""
+			if !tc.cold {
+				want = "snajpagent_cold_source stage=lead_enrollment_verdict class=held elapsed_ms=1000\n"
+			}
+			if logs.String() != want {
+				t.Fatal("native time verdict did not record the expected diagnostic")
 			}
 			if err := s.checkSnajpagentResumeLaunch(t.Context(), scope, sample, launch); (err == nil) != tc.revive {
 				t.Fatalf("ordinary Revive admission = %v", err)
 			}
 		})
+	}
+	installed.CheckSubscriptionEnrollment = func(context.Context) (EnrollmentState, error) {
+		return EnrollmentUnknown, errors.New("private-canary")
+	}
+	trace := snajpagentColdSourceTrace{stage: "lead_launch_admission"}
+	var logs bytes.Buffer
+	err = s.checkSnajpagentRetainedLaunch(t.Context(), scope, sample, launch, false, true, &trace)
+	trace.logFailure(log.New(&logs, "", 0), time.Second, err)
+	if !errors.Is(err, sessionlaunch.ErrHeld) ||
+		logs.String() != "snajpagent_cold_source stage=lead_enrollment_observation class=held elapsed_ms=1000\n" {
+		t.Fatal("opaque native observation failure changed admission or its diagnostic")
 	}
 	installed.CheckSubscriptionEnrollment = func(ctx context.Context) (EnrollmentState, error) {
 		return EnrollmentExpired, ctx.Err()
@@ -408,8 +432,12 @@ func TestSnajpagentColdFixedGatewayEnrollment(t *testing.T) {
 	if err := os.Truncate(config.GatewayKeyFile, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.checkSnajpagentRetainedLaunch(t.Context(), scope, sample, launch, false, true); err == nil {
+	trace = snajpagentColdSourceTrace{stage: "lead_launch_admission"}
+	if err := s.checkSnajpagentRetainedLaunch(t.Context(), scope, sample, launch, false, true, &trace); err == nil {
 		t.Fatal("an unreadable gateway key qualified the expired team for discovery")
+	}
+	if trace.stage != "lead_gateway" {
+		t.Fatal("gateway refusal was conflated with native enrollment")
 	}
 	if err := installed.checkFixedFallbackProvider(t.Context(), launch.Request, receipt); err == nil {
 		t.Fatal("an unusable gateway key qualified the expired team for issue")

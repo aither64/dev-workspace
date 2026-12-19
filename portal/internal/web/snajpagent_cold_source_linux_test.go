@@ -3,8 +3,11 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -70,9 +73,37 @@ func TestSnajpagentColdSourceReopensOnlyExactPrivateBytes(t *testing.T) {
 	}
 }
 
+func TestSnajpagentColdSourceTrace(t *testing.T) {
+	const prefix = "snajpagent_cold_source stage=inspect_cold class="
+	for _, tc := range []struct {
+		name, stage   string
+		cause, result error
+		want          string
+	}{
+		{"unavailable", "inspect_cold", hostcontroller.ErrUnavailable, sessionlaunch.ErrHeld, prefix + "unavailable elapsed_ms=17\n"},
+		{"typed deadline before masking", "inspect_cold", fmt.Errorf("private-canary: %w", context.DeadlineExceeded), sessionlaunch.ErrHeld, prefix + "deadline elapsed_ms=17\n"},
+		{"opaque failure", "inspect_cold", errors.New("private-canary"), sessionlaunch.ErrHeld, prefix + "held elapsed_ms=17\n"},
+		{"canceled", "inspect_cold", nil, context.Canceled, prefix + "canceled elapsed_ms=17\n"},
+		{"success", "inspect_cold", nil, nil, ""},
+		{"outside source proof", "", nil, sessionlaunch.ErrHeld, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			trace := snajpagentColdSourceTrace{stage: tc.stage, cause: tc.cause}
+			trace.logFailure(log.New(&out, "", 0), 17*time.Millisecond, tc.result)
+			if out.String() != tc.want {
+				t.Fatal("unexpected fixed cold source diagnostic")
+			}
+			trace.logFailure(nil, 17*time.Millisecond, tc.result)
+		})
+	}
+}
+
 func TestSnajpagentColdRecoverySkipsOriginalSameBoot(t *testing.T) {
 	f := newArchiveFixture(t)
 	s := f.server
+	var diagnostics bytes.Buffer
+	s.config.Logger = log.New(&diagnostics, "", 0)
 	s.config.SnajpagentNew = &SnajpagentNewServices{HostStateRoot: filepath.Dir(filepath.Dir(f.lead.Spec.InstanceDirectory)),
 		HostHelper: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-absent-fixture/bin/workspace-snajpagent-host"}
 	ctx := t.Context()
@@ -83,6 +114,9 @@ func TestSnajpagentColdRecoverySkipsOriginalSameBoot(t *testing.T) {
 	}
 	if err := s.continueSnajpagentCold(ctx, nil, a, f.lead.Running.BootID, func() {}); err != nil {
 		t.Fatalf("same boot called the absent cold helper or attempted a transition: %v", err)
+	}
+	if diagnostics.Len() != 0 {
+		t.Fatal("same boot emitted a cold source diagnostic")
 	}
 	path := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace), "recovery")
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
