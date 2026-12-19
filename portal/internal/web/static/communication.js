@@ -49,8 +49,9 @@
     if (pending || !visible()) return;
     const read = new AbortController();
     pending = read;
+    let response;
     try {
-      const response = await fetch(url, {cache: "no-store", headers: sourceHeaders(), signal: read.signal});
+      response = await fetch(url, {cache: "no-store", headers: sourceHeaders(), signal: read.signal});
       const value = await response.json();
       if (read.signal.aborted || !visible()) return;
       if (!response.ok) throw new Error(value.error || "Communication could not be read.");
@@ -97,7 +98,8 @@
     } catch (error) {
       if (!read.signal.aborted && visible()) {
         if (nativeContact && transcriptVisible()) {
-          document.dispatchEvent(new CustomEvent("session-communication-updated", {detail: {scope}}));
+          const transient = !response || [408, 429, 502, 503, 504].includes(response.status);
+          document.dispatchEvent(new CustomEvent("session-communication-updated", {detail: {scope, transient}}));
         }
         showWarning(error.message);
       }

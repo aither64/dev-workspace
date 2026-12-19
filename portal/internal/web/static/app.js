@@ -3925,7 +3925,7 @@
       workingCaption = null;
       discardRoom();
       sessionRows = [];
-      sessionRead = false;
+      sessionRead = "";
       entries.replaceChildren();
       renderHistoryControls();
       composer?.update();
@@ -4092,7 +4092,7 @@
     const roomReads = createReadScope();
     const communicationPanel = page.getElementById("communication");
     const communicationScope = communicationPanel?.dataset.communicationScope;
-    let roomRead = null, roomPage = null, roomRows = [], roomStatus = "", sessionRows = [], sessionRead = false;
+    let roomRead = null, roomPage = null, roomRows = [], roomStatus = "", sessionRows = [], sessionRead = "";
     const showSessions = () => !member && ["all", "sessions"].includes(filter);
     const showRoom = () => !member && ["all", "team"].includes(filter);
     const roomBound = () => teamScope && roomGeneration &&
@@ -4102,8 +4102,9 @@
     const discardRoom = () => { roomPage = null; roomRows = []; roomStatus = ""; };
     const sourceWarning = () => {
       if (!sourceNotice) return;
-      const text = filter === "sessions" ? (!member && sessionRead && !sessionRows.length ?
-        "No saved session messages. Live session messages are unavailable." : "Live session messages are unavailable.") :
+      const sessionNotice = sessionRead === "failed" ? "Couldn’t load session messages." :
+        sessionRead === "loaded" && !sessionRows.length ? "No session messages." : "";
+      const text = filter === "sessions" && showSessions() ? sessionNotice :
         showRoom() && (roomGeneration || filter === "team") ?
           roomStatus || (!roomCurrent() ? "The team room is unavailable." : "") : "";
       if (sourceNotice.textContent !== text) sourceNotice.textContent = text;
@@ -4223,7 +4224,7 @@
           roomRead = null;
           discardRoom();
         }
-        if (!communicationBound()) { sessionRows = []; sessionRead = false; }
+        if (!communicationBound()) { sessionRows = []; sessionRead = ""; }
         if (!retired) renderRows(new Set(), false);
         renderHistoryControls();
         sourceWarning();
@@ -4343,9 +4344,11 @@
     };
     page.addEventListener("session-communication-updated", event => {
       if (!communicationBound() || event.detail?.scope !== communicationScope || !currentHistoryScope() || !showSessions()) return;
+      const loaded = Array.isArray(event.detail.messages);
+      if (!loaded && event.detail.transient && sessionRead === "loaded" && sessionRows.length) return;
       const previous = new Map(sessionRows.map(row => [row.key, row.entry]));
-      sessionRead = Array.isArray(event.detail.messages);
-      sessionRows = sessionRead ? event.detail.messages.map(message => {
+      sessionRead = loaded ? "loaded" : "failed";
+      sessionRows = loaded ? event.detail.messages.map(message => {
         const entry = sessionCommunicationEntry(message);
         return {key: entry.itemId, entry};
       }) : [];

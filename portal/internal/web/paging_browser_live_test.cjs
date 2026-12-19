@@ -776,15 +776,21 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
     return route.continue({headers});
   });
   await page.route("**/communication", route => {
+    assert.equal(route.request().method(), "GET");
     assert.equal(route.request().headers()["x-workspace-conversation-scope"], "fixture-contact-scope");
     ++sessionReads;
     if (sessionMode === "refused") return route.fulfill({status: 403, json: {error: "Denied"}});
+    if (sessionMode === "transient") return route.fulfill({status: 503, json: {error: "Unavailable"}});
     return route.fulfill({json: {candidates: [], grants: [], messages: sessionMode === "rows" ? [{
       id: "fixture-session-message", from: {backend: "snajpagent", session: {slug}}, to: {slug: "synthetic-peer"},
       status: "delivered", text: "Retained session message",
     }] : []}});
   });
   await page.goto(`${baseURL}/${slug}/#codex`);
+  await page.evaluate(() => {
+    window.sessionUpdates = 0;
+    document.addEventListener("session-communication-updated", () => { window.sessionUpdates++; });
+  });
   const filters = page.locator("#transcript-filters [role=tab]");
   await expect(filters).toHaveText(["All", "Messages", "Team", "Sessions", "Activity"]);
   const filter = name => filters.filter({hasText: new RegExp(`^${name}$`)});
@@ -937,18 +943,29 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   assert(irc.every(input => input.action === "irc-status" || input.irc.route === atStart.route));
   await filter("Sessions").click();
   await expect(rows).toHaveText(/Retained session message/);
-  await expect(sourceNotice).toHaveText("Live session messages are unavailable.");
-  await filter("Messages").click();
-  sessionMode = "empty";
-  await filter("Sessions").click();
+  await expect(sourceNotice).toBeHidden();
+  const refreshSessions = async mode => {
+    await filter("Messages").click();
+    sessionMode = mode;
+    const before = sessionReads;
+    const updates = await page.evaluate(() => window.sessionUpdates);
+    await filter("Sessions").click();
+    await expect.poll(() => sessionReads).toBe(before + 1);
+    await expect.poll(() => page.evaluate(() => window.sessionUpdates)).toBe(updates + 1);
+  };
+  await refreshSessions("transient");
+  await expect(rows).toHaveText(/Retained session message/);
+  await expect(sourceNotice).toBeHidden();
+  await refreshSessions("refused");
   await expect(rows).toHaveCount(0);
-  await expect(sourceNotice).toHaveText("No saved session messages. Live session messages are unavailable.");
-  await filter("Messages").click();
-  sessionMode = "refused";
-  const beforeRefusal = sessionReads;
-  await filter("Sessions").click();
-  await expect.poll(() => sessionReads).toBe(beforeRefusal + 1);
-  await expect(sourceNotice).toHaveText("Live session messages are unavailable.");
+  await expect(sourceNotice).toHaveText("Couldn’t load session messages.");
+  await refreshSessions("transient");
+  await expect(sourceNotice).toHaveText("Couldn’t load session messages.");
+  await refreshSessions("empty");
+  await expect(rows).toHaveCount(0);
+  await expect(sourceNotice).toHaveText("No session messages.");
+  await refreshSessions("transient");
+  await expect(sourceNotice).toHaveText("Couldn’t load session messages.");
   await filter("Messages").click();
   roomMode = "closed";
   await filter("Team").click();
