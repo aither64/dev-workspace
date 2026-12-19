@@ -734,7 +734,6 @@ async function checkPublicHistory(page, baseURL, slug) {
   page.on("request", request => {
     if (new URL(request.url()).pathname === "/markdown-unrequested.png") imageRequests.push(request.url());
   });
-  const workingPage = page.waitForResponse(response => response.url().endsWith("/thread/page"));
   await page.reload();
   await expect(page.locator("#transcript .message.user strong")).toHaveText("Original prompt");
   await expect(assistantRow.locator("strong")).toHaveText("Working preview");
@@ -742,7 +741,13 @@ async function checkPublicHistory(page, baseURL, slug) {
   await expect(assistantRow.getByRole("link", {name: "docs"})).toHaveAttribute("href", "https://example.com/docs");
   await expect(assistantRow).toContainText("image label");
   await expect(assistantRow.locator("img, #markdown-raw")).toHaveCount(0);
-  const workingText = (await (await workingPage).json()).entries.find(entry => entry.kind === "agentMessage").text;
+  const scope = await page.locator("body").getAttribute("data-conversation-scope");
+  const workingPage = await page.request.get(`${baseURL}/codex/conversations/${slug}/thread/page`, {
+    headers: {"X-Workspace-Conversation-Scope": scope, [stageHeader]: httpStage},
+  });
+  assert.equal(workingPage.status(), 200);
+  assert.equal(workingPage.headers()[projection.toLowerCase()], "public-v1");
+  const workingText = (await workingPage.json()).entries.find(entry => entry.kind === "agentMessage").text;
   assert.match(workingText, /^\*\*Working preview\*\*/);
   await page.evaluate(() => {
     Object.defineProperty(navigator.clipboard, "writeText", {
@@ -751,7 +756,6 @@ async function checkPublicHistory(page, baseURL, slug) {
   });
   await assistantRow.getByRole("button", {name: "Copy message", exact: true}).click();
   assert.equal(await page.evaluate(() => window.fixtureCopiedMessage), workingText);
-  const scope = await page.locator("body").getAttribute("data-conversation-scope");
   const assertOlder = async (response, status) => {
     assert.equal(response.status(), 200);
     assert.equal(response.headers()[projection.toLowerCase()], "public-v1");
