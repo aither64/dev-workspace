@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
 )
@@ -39,7 +40,20 @@ func TestSnajpagentProtectedNavigationRoutes(t *testing.T) {
 	assert("/"+slug+"/?tab=files&extra=x", "", 404, "")
 	assert(api+"/directory?path=", token, 200, "note.md")
 	assert(api+"/details?section=repositories", token, 200, `"repositoryCount":0`)
+	assert(api+"/details?section=repository-count", token, 200, `"repositoryCountSnapshot":{"value":0,"known":true`)
+	assert(api+"/details?section=repository-count", strings.Repeat("b", 64), 404, "conversation_scope_retired")
 	assert("/"+slug+"/", "", 200, "Repositories (0)")
+	cache := f.server.reviews()
+	cache.discoveryMu.Lock()
+	cache.discovery = map[string][]session.Repository{slug: {{Name: "fixture-project", Project: "fixture-project", Branch: "fixture"}}}
+	cache.discoveryAt = time.Now()
+	cache.discoveryMu.Unlock()
+	assert("/"+slug+"/", "", 200, "Repositories (1)")
+	assert(api+"/details?section=repository-count", token, 200, `"repositoryCountSnapshot":{"value":1,"known":true`)
+	cache.discoveryMu.Lock()
+	cache.discoveryErr = errors.New("fixture discovery unavailable")
+	cache.discoveryMu.Unlock()
+	assert("/"+slug+"/", "", 200, "Repositories (?)")
 	assert(api+"/provider-limits", "", 404, "conversation_scope_retired")
 	assert(api+"/provider-limits", token, 503, "Limits unavailable.")
 	assert(api+"/provider-limits?provider=openai", token, 404, "")

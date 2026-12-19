@@ -2674,8 +2674,14 @@
       }
     };
     const files = mountSessionFiles({slug, client: createSessionClient(slug, scopedRequest), current});
-    const reads = createReadScope();
-    let review = null, loading = null, inPage = true;
+    const reads = createReadScope(), countReads = createReadScope();
+    let review = null, loading = null, countRead = null, countStarted = -Infinity, inPage = true;
+    const tab = page.querySelector('[data-session-tab="repositories"]');
+    let repositoryCount = resourceCountPresentation({known: tab?.dataset.repositoryCountKnown === "true",
+      value: Number(tab?.dataset.repositoryCountValue)});
+    const updateCount = snapshot => {
+      repositoryCount = updateRailCount(page, "repositories", "Repositories", snapshot, repositoryCount);
+    };
     const active = () => inPage && current() && element.classList.contains("active");
     const clear = () => {
       reads.pause(); loading = null;
@@ -2697,7 +2703,7 @@
         const module = await import("/static/repository-review.js?v=13");
         if (!active() || !read.isCurrent()) return;
         element.innerHTML = payload.repositoriesHTML;
-        updateRailCount(page, "repositories", "Repositories", {known: true, value: payload.repositoryCount});
+        updateCount({known: true, value: payload.repositoryCount});
         review = module.mount({slug, element, requestReview: scopedRequest, createCopyButton: assets.createCopyButton,
           nonce: page.querySelector('meta[name="style-nonce"]')?.content || ""});
       } catch (error) {
@@ -2711,21 +2717,50 @@
         read.finish();
       }
     };
-    const update = () => {
-      if (!inPage || !current()) files.clear(); else files.resume();
+    const refreshCount = async () => {
+      const now = Date.now();
+      if (!inPage || !current() || active() || countRead?.isCurrent() ||
+          now - countStarted < assets.refreshPolicy.detailsMs) return;
+      countStarted = now;
+      countReads.resume();
+      const read = countReads.begin(assets.refreshPolicy.detailsDeadlineMs);
+      countRead = read;
+      try {
+        const payload = await scopedRequest(`${apiPath(slug, "details")}?section=repository-count`, {signal: read.signal});
+        if (inPage && current() && !active() && read.isCurrent() && !read.signal.aborted) {
+          updateCount(payload?.conversationScope === scope ? payload.repositoryCountSnapshot : null);
+        }
+      } catch (_) {
+        if (inPage && current() && !active() && read.isCurrent()) updateCount(null);
+      } finally {
+        if (countRead === read) countRead = null;
+        read.finish();
+      }
+    };
+    const refreshNavigation = () => {
+      if (!inPage || !current() || active()) countReads.pause();
+      else void refreshCount();
       void sync();
     };
-    page.addEventListener("session-section-change", sync);
+    const update = () => {
+      if (!inPage || !current()) files.clear(); else files.resume();
+      refreshNavigation();
+    };
+    page.addEventListener("session-section-change", refreshNavigation);
     page.addEventListener("visibilitychange", update);
     browser.addEventListener("pagehide", () => { inPage = false; update(); });
     browser.addEventListener("pageshow", () => { inPage = true; update(); });
     new browser.MutationObserver(() => { if (!current()) update(); }).observe(page.body, {
       attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope"],
     });
-    return () => {
-      clear(); files.clear();
-      updateRailCount(page, "repositories", "Repositories", null);
-      page.getElementById("handoff")?.replaceChildren();
+    return {
+      refreshCount,
+      clear() {
+        countReads.pause();
+        clear(); files.clear();
+        updateRailCount(page, "repositories", "Repositories", null);
+        page.getElementById("handoff")?.replaceChildren();
+      },
     };
   };
 
@@ -4023,6 +4058,7 @@
     let historyRead = null, displayedOffer = null, retryKind = "";
     let newestRead = null, lastCountRefresh = -Infinity, countRefreshPending = false;
     let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, clearLimits = null, stop = null;
+    let refreshRepositoryCount;
     let activeOffers = {}, queueView = null, activitySnapshot = null;
     const changedHistory = new Error("Conversation history changed");
     const publicRows = new WeakMap();
@@ -4944,6 +4980,8 @@
       window: browser,
       document: page,
       read: async signal => {
+        // Reuse the current page refresh cycle without awaiting repository discovery.
+        void refreshRepositoryCount?.();
         if (!currentHistoryScope()) return null;
         const fence = newestFence.signal;
         const read = {countRefresh: countRefreshPending};
@@ -5121,7 +5159,9 @@
     clearTeam = mountProtectedTeam({body, page, browser, assets, request, currentScope: () => !retired && currentScope(), openMember});
     clearMonitors = mountProtectedMonitors({page, browser, assets, request, slug, scope, current: currentGoalScope});
     if (body.dataset.protectedNavigation === "true") {
-      clearNavigation = mountProtectedNavigation({page, browser, assets, request, slug, scope, current: currentGoalScope, retire});
+      const navigation = mountProtectedNavigation({page, browser, assets, request, slug, scope, current: currentGoalScope, retire});
+      clearNavigation = navigation.clear;
+      refreshRepositoryCount = navigation.refreshCount;
     }
     const rail = mountSessionRail(page, browser);
     const tabs = rail.sessionTabs.map(tab => tab.dataset.sessionTab);

@@ -138,10 +138,19 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 			s.render(w, "session", pageData{
 				Session: &session.Summary{Manifest: session.Manifest{Slug: "sidebar-fixture", Sensitive: true}},
 				BaseURL: "https://workspace.example", SessionBackend: "snajpagent", ProtectedLead: true,
-				ProtectedPaging: true, ProtectedNavigation: true, ProtectedTeam: true, TeamOperatorScope: teamScope,
+				ProtectedPaging: true, ProtectedTurns: true, ProtectedNavigation: true, ProtectedTeam: true, TeamOperatorScope: teamScope,
 				ConversationScope: scope, TeamCount: countSnapshot{Known: true, Value: 2},
-				TeamView: &teamManagementView{Rows: []teamMemberView{{Address: "lead"}}},
+				RepositoryCount: countSnapshot{Known: true, Value: 1},
+				TeamView:        &teamManagementView{Rows: []teamMemberView{{Address: "lead"}}},
 			})
+		case "/sidebar-codex-fixture/":
+			s.render(w, "session", pageData{
+				Session: &session.Summary{Manifest: session.Manifest{Slug: "sidebar-codex-fixture", Codex: session.Codex{ThreadID: "sidebar-thread"}}},
+				BaseURL: "https://workspace.example", SessionBackend: "codex", SelectedThreadID: "sidebar-thread",
+				HasConversation: true, ConversationReady: true,
+			})
+		case "/api/sessions/sidebar-codex-fixture/details":
+			s.writeJSON(w, http.StatusOK, map[string]any{"repositoriesHTML": "", "repositoryCount": 2})
 		case "/api/sessions/sidebar-fixture/provider-limits", "/api/sessions/sidebar-fixture/details":
 			if r.Method != http.MethodGet || r.Header.Get(snajpagentConversationScopeHeader) != scope {
 				http.NotFound(w, r)
@@ -154,6 +163,21 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 				}
 				s.writeJSON(w, http.StatusOK, map[string]any{"provider": map[string]any{"label": "Fixture Gateway"},
 					"windows": []map[string]int{{"windowDurationMins": 10080, "usedPercent": 24}}})
+				return
+			}
+			if r.URL.RawQuery == "section=repository-count" {
+				count, responseScope := countSnapshot{Known: true, Value: 3}, scope
+				switch r.Header.Get("X-Fixture-Repository-Count") {
+				case "added":
+					count.Value = 4
+				case "removed":
+					count.Value = 2
+				case "unavailable":
+					count = countSnapshot{}
+				case "wrong-scope":
+					count.Value, responseScope = 99, teamScope
+				}
+				s.writeJSON(w, http.StatusOK, map[string]any{"conversationScope": responseScope, "repositoryCountSnapshot": count})
 				return
 			}
 			if r.URL.RawQuery != "section=repositories" {
