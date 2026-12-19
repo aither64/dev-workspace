@@ -202,12 +202,28 @@ module DevSession
     --update=none-fail
   ].freeze
 
+  SNAJPAGENT_START_USAGE = <<~USAGE.chomp
+    dev-session start <name-or-slug> --backend snajpagent
+      [--as-is | --new] [--attach | --no-attach] [--json]
+      [--goal-file FILE] [--request-id UUID] [--team TEAM] [--sensitive]
+      [--model MODEL] [--effort EFFORT] [--provider PROVIDER] [--daybreak]
+  USAGE
+  SNAJPAGENT_START_ID = /\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/
+  START_OPTIONS_WITH_VALUES = %w[
+    --backend --goal-file --request-id --team --provider --model --effort
+    --require-inherited-provider --team-binding --team-preset --automatic-goals
+    --creation-receipt-id --creation-evidence --expected-source --expected-source-thread
+    --expected-source-identity --creation-phase --creation-attempt --session-incarnation
+    --binding-revision --execution-generation
+  ].freeze
+
   USAGE = <<~USAGE
     Usage:
       dev-session start <name-or-slug>
         [--as-is] [--new] [--attach] [--no-attach] [--no-codex]
         [--goal-file FILE] [--json] [--exclusive] [--team TEAM] [--sensitive] [--daybreak]
         [--model MODEL] [--effort EFFORT] [--provider PROVIDER]
+    #{SNAJPAGENT_START_USAGE.gsub("\n", "\n  ").prepend('  ')}
       dev-session fork <source-name-or-slug> <new-name-or-slug> [--as-is] [--json]
         [--model MODEL] [--effort EFFORT] [--provider PROVIDER] [--sensitive]
       dev-session attach <name-or-slug> [--as-is]
@@ -4435,6 +4451,10 @@ module DevSession
         manifest.dig('creation', 'state') == 'creating'
     end
 
+    def snajpagent_start_goal(file:, text:)
+      file ? read_goal(file) : normalize_goal_text(text)
+    end
+
     def lookup_slug(input, as_is:)
       validate_part!(input, as_is ? 'slug' : 'name')
       return input if as_is
@@ -7712,7 +7732,7 @@ module DevSession
 
     def read_goal(goal_file)
       path = File.expand_path(goal_file)
-      data = File.open(path, File::RDONLY | File::NOFOLLOW) do |file|
+      data = File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
         stat = file.stat
         current = File.lstat(path)
         unless stat.file? && !current.symlink? && stat.dev == current.dev &&
@@ -13768,6 +13788,9 @@ module DevSession
         run_artifact
         return 0
       end
+      if command == 'start' && snajpagent_start_selected?
+        return run_snajpagent_start
+      end
 
       @provider_read_only = (command == 'start' && @argv.each_cons(2).any? { |a, b| a == '--backend' && b == 'pi' }) ||
                             %w[current list url validate quiesce archive-check].include?(command) ||
@@ -14255,6 +14278,192 @@ module DevSession
       end
 
       runner.start(input, **opts)
+    end
+
+    def snajpagent_start_selected?
+      arguments = @argv.take_while { |arg| arg != '--' }
+      until arguments.empty?
+        argument = arguments.shift
+        next unless argument.start_with?('--')
+
+        option, value = argument.split('=', 2)
+        if option == '--backend'
+          return true if (value || arguments.shift) == 'snajpagent'
+        elsif !value && START_OPTIONS_WITH_VALUES.any? { |known| known.start_with?(option) }
+          arguments.shift
+        end
+      end
+      false
+    end
+
+    def snajpagent_start_options
+      options = {}
+      collect = lambda do |key, value|
+        raise Error, 'Specify each Snajpagent start option once.' if options.key?(key)
+
+        options[key] = value
+      end
+      OptionParser.new do |flags|
+        flags.require_exact = true
+        flags.on('--backend KIND') { |value| collect.call(:backend, value) }
+        flags.on('--as-is') { collect.call(:as_is, true) }
+        flags.on('--new') { collect.call(:new, true) }
+        flags.on('--[no-]attach') { |value| collect.call(:attach, value) }
+        flags.on('--json') { collect.call(:json, true) }
+        flags.on('--goal-file FILE') { |value| collect.call(:goal_file, value) }
+        flags.on('--request-id UUID') { |value| collect.call(:request_id, value) }
+        flags.on('--team TEAM') { |value| collect.call(:team, value) }
+        flags.on('--provider PROVIDER') { |value| collect.call(:provider, value) }
+        flags.on('--model MODEL') { |value| collect.call(:model, value) }
+        flags.on('--effort EFFORT') { |value| collect.call(:effort, value) }
+        flags.on('--daybreak') { collect.call(:daybreak, true) }
+        flags.on('--sensitive') { collect.call(:sensitive, true) }
+        flags.on('-h', '--help') { collect.call(:help, true) }
+      end.parse!(@argv)
+      unless options[:backend] == 'snajpagent'
+        raise Error, 'Use --backend snajpagent to start a Snajpagent session.'
+      end
+      options
+    rescue OptionParser::ParseError
+      raise Error, 'Invalid Snajpagent start option. Run dev-session start --backend snajpagent --help for usage.'
+    end
+
+    def run_snajpagent_start
+      options = snajpagent_start_options
+      if options[:help]
+        @out.puts SNAJPAGENT_START_USAGE
+        return 0
+      end
+      require_arity!(1, @argv, 'start')
+      request_id = options.fetch(:request_id) { SecureRandom.uuid }
+      raise Error, '--request-id requires a version 4 UUID.' unless request_id.match?(SNAJPAGENT_START_ID)
+      raise Error, '--json cannot be combined with --attach' if options[:json] && options[:attach]
+
+      terminal = @input.tty? && @out.tty?
+      raise Error, 'A terminal is required for --attach.' if options[:attach] && !terminal
+      unless @transition_lock
+        raise Error, 'This workspace cannot start Snajpagent sessions with the selected command.'
+      end
+
+      command, slug = with_transition_lock(File::LOCK_SH, read_only: true) do |file|
+        [snajpagent_start_command(file), runner.resolve_start_slug(@argv.first, as_is: options[:as_is], new: options[:new])]
+      end
+      date = slug[/\A(\d{4}-\d{2}-\d{2})-[A-Za-z0-9][A-Za-z0-9_-]{0,47}\z/, 1]
+      unless date && Date.iso8601(date).iso8601 == date && (options[:as_is] || !@argv.first.match?(/\A\d{4}-\d{2}-\d{2}-/))
+        raise Error, 'Use a short name of up to 48 characters or a dated slug with --as-is.'
+      end
+      if options[:team] && !options[:team].match?(/\A(?:solo|delegated(?:_[0-9]+)?)\z/)
+        raise Error, 'Choose solo or an installed Full team preset with --team.'
+      end
+      goal_file = options[:goal_file]
+      unless goal_file
+        raise Error, 'Use --goal-file for a noninteractive Snajpagent start.' if options[:json] || !@input.tty?
+
+        @err.print 'Initial request: '
+        @err.flush
+      end
+      text = @input.gets(MAX_MESSAGE_BYTES + 2).to_s.chomp unless goal_file
+      goal = runner.snajpagent_start_goal(file: goal_file, text:)
+      request = { requestId: request_id, slug:, goal:, daybreak: !!options[:daybreak], sensitive: !!options[:sensitive] }
+      request.merge!(options.slice(:team, :provider, :model, :effort))
+
+      result, interrupted = invoke_snajpagent_start(command, request)
+      finish_snajpagent_start(result, options.fetch(:attach, terminal && !options[:json]), json: options[:json], interrupted:, helper: command.first)
+    rescue Date::Error
+      raise Error, 'Use a valid date in the slug with --as-is.'
+    end
+
+    def snajpagent_start_command(transition)
+      workspace_name = @env['DEV_WORKSPACE_NAME']
+      registry = @env['DEV_WORKSPACES_CONFIG']
+      state = @env['DEV_WORKSPACES_STATE']
+      paths = [registry, state, @authority_dir, @codex_socket, @host_profile, @expected_host_generation]
+      unless @require_runtime && @expected_host_profile_token && @portal_url &&
+             workspace_name&.match?(/\A[a-z0-9][a-z0-9-]{0,62}\z/) &&
+             paths.all? { |path| path&.start_with?('/') && File.expand_path(path) == path }
+        raise Error, 'This workspace cannot start Snajpagent sessions with the selected command.'
+      end
+
+      validate_selected_generation!
+      package = File.realpath(@expected_host_generation)
+      scope = CommunicationInvocation.new(file: transition, path: @transition_lock, package:, profile: @host_profile)
+      helper = DevSession.snajpagent_lifecycle_helper(package)
+      unless File.file?(helper) && File.executable?(helper)
+        raise Error, 'The selected command has no Snajpagent start helper.'
+      end
+
+      [helper, 'snajpagent-start', '--workspace', runner.workspace, '--workspace-name', workspace_name,
+       '--workspace-registry', registry, '--user-state-root', state, '--authority-dir', @authority_dir,
+       '--package-root', package, '--host-profile', @host_profile, '--transition-lock', @transition_lock,
+       '--expected-profile-identity', scope.identity_json,
+       '--portal-socket', File.join(File.dirname(@codex_socket), 'portal.sock'), '--portal-origin', @portal_url]
+    rescue SystemCallError
+      raise Error, 'Could not verify the selected workspace command.'
+    end
+
+    def invoke_snajpagent_start(command, request)
+      id, slug = request.values_at(:requestId, :slug)
+      progress = "/creations/#{id}/"
+      fallback = { 'state' => 'unconfirmed', 'requestId' => id, 'slug' => slug, 'url' => progress }
+      @err.puts "Request #{id} for #{slug}"
+      @err.flush
+      stdout, _, status = Open3.capture3(*command, stdin_data: JSON.generate(request), binmode: true)
+      return fallback, false if stdout.bytesize > 4096
+
+      result = JSON.parse(stdout, max_nesting: 4)
+      return fallback, false unless result.is_a?(Hash) && result['requestId'] == id && result['url'] == progress
+
+      receipt, attempt, state = result.values_at('receiptId', 'attempt', 'state')
+      proved_receipt = receipt.is_a?(String) && receipt.match?(/\A[0-9a-f]{64}\z/) && attempt.is_a?(Integer) && attempt.positive?
+      if state == 'ready'
+        unless status.success? && proved_receipt && result['slug'] == slug && result['canonicalUrl'] == "/#{slug}/"
+          return fallback, false
+        end
+        return fallback.merge('state' => state, 'receiptId' => receipt, 'attempt' => attempt, 'canonicalUrl' => "/#{slug}/"), false
+      end
+      return fallback, false unless %w[paused unconfirmed refused].include?(state)
+      return fallback, false if state == 'paused' && !proved_receipt
+
+      result = fallback.merge('state' => state)
+      result.merge!('receiptId' => receipt, 'attempt' => attempt) if proved_receipt
+      [result, false]
+    rescue Interrupt
+      [fallback, true]
+    rescue JSON::ParserError, IOError, SystemCallError
+      [fallback, false]
+    end
+
+    def finish_snajpagent_start(result, attach, json:, interrupted:, helper:)
+      @out.puts JSON.generate(result) if json
+      if result['state'] == 'ready'
+        unless json
+          @out.puts "session: #{result.fetch('slug')}"
+          @out.puts "portal: #{@portal_url}#{result.fetch('canonicalUrl')}"
+        end
+        return 0 unless attach
+
+        @out.flush
+        command = File.join(File.dirname(helper), 'dev-session')
+        return 0 if system(command, '--workspace', @env['DEV_WORKSPACE_NAME'], 'attach', result.fetch('slug'), '--as-is')
+
+        @err.puts 'The session is ready, but the terminal could not attach.'
+        return 1
+      end
+
+      case result['state']
+      when 'refused'
+        @err.puts 'The portal rejected the start request.'
+      when 'paused'
+        @err.puts 'Session creation paused. Open the progress link to see whether you can retry.'
+      else
+        @err.puts 'Could not confirm session creation. Check the progress link before trying again. Keep the same request ID and dated slug.'
+      end
+      if result['state'] != 'refused' || result['receiptId']
+        @err.puts "progress: #{@portal_url}#{result.fetch('url')}"
+      end
+      return 130 if interrupted
+
+      result['state'] == 'refused' ? 1 : 75
     end
 
     def run_fork

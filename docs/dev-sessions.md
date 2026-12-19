@@ -92,6 +92,36 @@ survives creation retries. Omit it to inherit the workspace default. Existing
 sessions switch providers through the limits dialog; see
 [provider switching](codex-providers.md) for automatic pause/resume and recovery.
 
+### Starting a Snajpagent session
+
+Use `dev-session start NAME --backend snajpagent` to create a session. Enter
+the first request at the prompt or pass `--goal-file FILE`. When running
+without an interactive terminal, use `--goal-file`. The workspace uses its
+default team unless you select a preset with `--team`. Use `--team solo` to
+work alone. The installed provider menu determines which `--provider`,
+`--model`, `--effort`, and `--daybreak` choices are available.
+
+Once the session is ready, the command prints its portal link. Use
+`--no-attach` to stay in your shell. `--json` outputs one result and also
+skips attachment. If the shell finds an older `dev-session`, set
+`portal_package` to the installation directory of the package serving this
+workspace. Select it for this command only.
+
+```sh
+env PATH="$portal_package/bin:$PATH" dev-session --workspace example-workspace \
+  start api-token-rotation --backend snajpagent --team solo \
+  --goal-file request.txt --no-attach
+```
+
+If the command loses the connection, open the progress link first. The portal
+may still be starting the session. To check the same request, use the original
+dated name with `--as-is`, the same `--request-id` and identical options and
+input. You can also supply a version 4 UUID with `--request-id` on the first
+invocation. If creation pauses, use Retry on the progress page when offered.
+For a ready session, use `dev-session attach SLUG --as-is` with the same package.
+
+### Codex session layout
+
 The first window is named `dev` and contains three panes:
 
 - left: login shell with cwd set to the workspace repository root; the helper
