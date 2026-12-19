@@ -381,8 +381,8 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 		if err := op.publish(readCtx, peer); err != nil {
 			return withheld, err
 		}
-		if op.grant.timing.Load().apply(&snapshot, custody.Owner, state) {
-			op.transport.Header().Set(snajpagentTurnCountsHeader, "1")
+		if counts := op.grant.timing.Load().apply(&snapshot, custody.Owner, state, true); counts != "" {
+			op.transport.Header().Set(snajpagentTurnCountsHeader, counts)
 		}
 		if selector != "" {
 			op.transport.Header().Set(snajpagentStopFrontierHeader, selector)

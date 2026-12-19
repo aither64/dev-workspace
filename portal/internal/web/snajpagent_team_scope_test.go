@@ -415,8 +415,8 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 			snapshot.CurrentState, snapshot.CurrentTurnID = "working", turn
 			state.Active = true
 		}
-		counts := sample.apply(&snapshot, owner, state)
-		if counts != current.working || current.working && (snapshot.StartedAtMS != 100 || snapshot.ToolCalls != 2) ||
+		counts := sample.apply(&snapshot, owner, state, true)
+		if (counts == snajpagentTurnCountsExact) != current.working || current.working && (snapshot.StartedAtMS != 100 || snapshot.ToolCalls != 2) ||
 			!current.working && snapshot.StateSinceMS != 200 {
 			t.Fatal("sample did not match the selected owner's STATE")
 		}
@@ -428,7 +428,7 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 				t.Fatal("another peer's cursor was accepted")
 			}
 			other := backend.ActivitySnapshot{CurrentState: "working", ObservedAtMS: 350}
-			grant.memberTiming.load(roster.Revision, previousScope).timing.apply(&other, owner, state)
+			grant.memberTiming.load(roster.Revision, previousScope).timing.apply(&other, owner, state, true)
 			if other.StartedAtMS != 0 {
 				t.Fatal("previous member's sample reached the current activity")
 			}

@@ -117,8 +117,18 @@ func (timing *snajpagentMemberHistoryTiming) remember(revision uint64, scope str
 		sample.display = current.display
 		timing.samples[scope] = sample
 	} else if prior.owner == sample.timing.owner && prior.bound == sample.timing.bound &&
+		current.display == nil && sample.proof.matchesSelection(nil) {
+		current.timing = prior.refreshActiveCounts(sample.timing)
+		timing.samples[scope] = current
+	} else if prior.owner == sample.timing.owner && prior.bound == sample.timing.bound &&
 		current.display != nil && sample.proof.matchesSelection(current.display) {
 		// The first public Newest can replace a strict page at the same cut.
+		current.timing = prior.refreshActiveCounts(sample.timing)
+		if current.timing == prior && !current.proof.matchesSelection(current.display) && prior.activeTurn != "" {
+			strict := *prior
+			strict.activeTurn = ""
+			current.timing = &strict
+		}
 		current.proof = sample.proof
 		timing.samples[scope] = current
 	}
@@ -335,7 +345,8 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 	source := pinned.source
 	var timing *snajpagentHistoryTiming
 	if request.reader != "" && cursor == "" {
-		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing, activity: services.historyActivity(request.reader)}
+		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing, activity: services.historyActivity(request.reader),
+			activeTurn: pinned.state.ActiveTurnID, observedAt: pinned.observedAt}
 	}
 	cursorKey := request.continuity.CursorKey(runtime.key)
 	reader, err := history.NewReader(history.View{Identity: identity, Conversation: request.ref, Status: "unknown", Watermark: pinned.bound},
@@ -579,8 +590,9 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		runtime.publication.RLock()
 		defer runtime.publication.RUnlock()
 		if grant != nil && runtime.grants[op.config.Scope] == grant {
-			if grant.memberTiming.load(op.Roster.Revision, scopes[0]).timing.apply(&snapshot, owner, state) {
-				w.Header().Set(snajpagentTurnCountsHeader, "1")
+			current := grant.memberTiming.load(op.Roster.Revision, scopes[0])
+			if counts := current.timing.apply(&snapshot, owner, state, current.proof.matchesSelection(current.display)); counts != "" {
+				w.Header().Set(snajpagentTurnCountsHeader, counts)
 			}
 		}
 		row.Snapshot = &snapshot
