@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -82,10 +83,18 @@ type Controller struct {
 	// Installed managed New sets this from trusted composition. Continue
 	// then requires one installed host controller for both ports.
 	RequireInstalledStartAdmission bool
-	// A locked Whole Team Fork independently rechecks its source at the
-	// host issue checkpoint and again at the actual installed Start.
-	AdmitWholeTeamForkHost func(ctx context.Context, starting bool) error
+	WholeTeamForkHost              *WholeTeamForkHostAdmission
 }
+
+// WholeTeamForkHostAdmission preserves the locked source through original
+// host dispatch. The live proof runs before the issue checkpoint. The final
+// installed admission releases the source dependency for subsequent effects.
+type WholeTeamForkHostAdmission struct {
+	CheckSource   func(context.Context) error
+	StartAdmitted func()
+}
+
+const wholeTeamForkSourceIssueTimeout = 60 * time.Second
 
 type Phase string
 
@@ -240,6 +249,31 @@ func (c *Controller) Inspect(spec Spec) (Progress, error) {
 	return record.progress(binding), nil
 }
 
+// InspectWholeTeamForkHost observes a possibly issued host under the caller's
+// destination locks. It cannot checkpoint the observation or start a lead.
+func (c *Controller) InspectWholeTeamForkHost(ctx context.Context, spec Spec) error {
+	if c.Host == nil || !spec.isWholeTeamFork() {
+		return ErrHeld
+	}
+	if err := c.admission(ctx, spec); err != nil {
+		return err
+	}
+	record, err := c.load(spec)
+	if err != nil {
+		return err
+	}
+	if record.Phase != HostIssued && record.Phase != HostRunning && record.Phase != HostReady {
+		return ErrHeld
+	}
+	if _, err := c.retainedBinding(spec, record); err != nil {
+		return err
+	}
+	if _, err := c.inspectOriginalHost(ctx, record); err != nil {
+		return err
+	}
+	return c.admission(ctx, spec)
+}
+
 // PreflightOriginalWorker reads an admitted, unissued-input continuation
 // while the caller retains transition and destination locks. A zero result
 // with nil error means both continuation and binding are absent. An earlier
@@ -325,7 +359,8 @@ func (c *Controller) Continue(ctx context.Context, spec Spec) (result Progress, 
 	if c.Host == nil || c.Worker == nil {
 		return Progress{}, ErrHeld
 	}
-	if c.AdmitWholeTeamForkHost != nil && !c.RequireInstalledStartAdmission {
+	if gate := c.WholeTeamForkHost; gate != nil && (!c.RequireInstalledStartAdmission ||
+		!spec.isWholeTeamFork() || gate.CheckSource == nil || gate.StartAdmitted == nil) {
 		return Progress{}, ErrHeld
 	}
 	if err := c.admission(ctx, spec); err != nil {
@@ -384,18 +419,16 @@ func (c *Controller) bindInstalledStartAdmission(spec Spec) (*Controller, error)
 	}
 	attempt := *c
 	attempt.Host, attempt.Worker = bound, bound
-	if c.AdmitWholeTeamForkHost != nil {
-		if !spec.isWholeTeamFork() {
-			return nil, ErrHeld
-		}
+	if gate := c.WholeTeamForkHost; gate != nil {
 		attempt.Host, err = host.WithStartAdmission(func(ctx context.Context) error {
 			if err := admit(ctx); err != nil {
 				return err
 			}
-			if err := c.AdmitWholeTeamForkHost(ctx, true); err != nil {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			return admit(ctx)
+			gate.StartAdmitted()
+			return nil
 		})
 		if err != nil {
 			return nil, err
@@ -522,16 +555,19 @@ func (c *Controller) continueHost(ctx context.Context, record *continuation) (ho
 		if !hostRefMatches(ref, s.Descriptor) {
 			return fresh, supervisor.Observation{}, ErrConflict
 		}
+		if gate := c.WholeTeamForkHost; gate != nil {
+			if err := c.Host.ValidateRequest(s.Descriptor, ref); err != nil {
+				return fresh, supervisor.Observation{}, err
+			}
+			checkCtx, cancel := context.WithTimeout(ctx, wholeTeamForkSourceIssueTimeout)
+			err := errors.Join(gate.CheckSource(checkCtx), checkCtx.Err())
+			cancel()
+			if err != nil {
+				return fresh, supervisor.Observation{}, err
+			}
+		}
 		if err := c.admission(ctx, s); err != nil {
 			return fresh, supervisor.Observation{}, err
-		}
-		if c.AdmitWholeTeamForkHost != nil {
-			if err := c.AdmitWholeTeamForkHost(ctx, false); err != nil {
-				return fresh, supervisor.Observation{}, err
-			}
-			if err := c.admission(ctx, s); err != nil {
-				return fresh, supervisor.Observation{}, err
-			}
 		}
 		if err := c.checkpoint(record, func(next *continuation) {
 			next.Phase, next.Host = HostIssued, &ref

@@ -286,19 +286,18 @@ func (s *Server) continueSnajpagentWholeFork(ctx context.Context, r *http.Reques
 	run.AppStorePath, run.Provider, run.provision = fork.DestinationApp, config, provision
 	var sourceCheck, sourceHostCheck func(context.Context) error
 	if receipt.Request.Team != nil {
-		run.wholeTeamForkHostCheck = func(ctx context.Context, starting bool) error {
-			if sourceHostCheck == nil {
-				return sessionlaunch.ErrHeld
-			}
-			if err := sourceHostCheck(ctx); err != nil {
-				return err
-			}
-			if starting {
+		run.wholeTeamForkHostCheck = &sessionlaunch.WholeTeamForkHostAdmission{
+			CheckSource: func(ctx context.Context) error {
+				if sourceHostCheck == nil {
+					return sessionlaunch.ErrHeld
+				}
+				return sourceHostCheck(ctx)
+			},
+			StartAdmitted: func() {
 				// The host runner is next. Readiness and every later effect
 				// use the exact destination, including after a lost reply.
 				sourceCheck, sourceHostCheck = nil, nil
-			}
-			return nil
+			},
 		}
 	}
 	run.managedPolicy = func(ctx context.Context, got snajpagentCreationReceipt) error {

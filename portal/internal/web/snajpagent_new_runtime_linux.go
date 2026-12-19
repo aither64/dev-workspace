@@ -59,7 +59,7 @@ type snajpagentNewRuntime struct {
 	// Private operation policy proof. Other internal fixture callers retain
 	// their existing contract.
 	managedPolicy          func(context.Context, snajpagentCreationReceipt) error
-	wholeTeamForkHostCheck func(context.Context, bool) error
+	wholeTeamForkHostCheck *sessionlaunch.WholeTeamForkHostAdmission
 	retainedPolicy         func(context.Context, *os.File) error
 	installedWeb           bool
 	gatewayTurns           GatewayTurnsMode

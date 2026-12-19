@@ -14,12 +14,35 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
 func TestSnajpagentWholeForkRetriesOnlyBeforeIssue(t *testing.T) {
-	f := newPairedNewFixture(t, 2)
+	for _, phase := range []sessionlaunch.Phase{"", sessionlaunch.HostIssued, sessionlaunch.HostRunning, sessionlaunch.HostReady} {
+		name := string(phase)
+		if name == "" {
+			name = "solo"
+		}
+		t.Run(name, func(t *testing.T) { testSnajpagentWholeForkRetry(t, phase) })
+	}
+}
+
+func testSnajpagentWholeForkRetry(t *testing.T, hostPhase sessionlaunch.Phase) {
+	t.Helper()
+	full := hostPhase != ""
+	f := newPairedNewFixtureWithProviderMode(t, 2, false, full)
 	s := f.server
+	if full {
+		s.config.SnajpagentNew.OpenSubscriptionEnrollment = func(context.Context) (*SnajpagentEnrollmentPin, error) {
+			return &SnajpagentEnrollmentPin{
+				Directory: sessionview.ManagedAuthDirectory{Device: 1, Inode: 1},
+				Sample:    func(context.Context) (EnrollmentState, error) { return EnrollmentValid, nil },
+				Recheck:   context.Context.Err,
+				Close:     func() error { return nil },
+			}, nil
+		}
+	}
 	allowed := true
 	permissionChecks := 0
 	s.config.SnajpagentNew.CheckForkTransfer = func(ctx context.Context) error {
@@ -29,11 +52,12 @@ func TestSnajpagentWholeForkRetriesOnlyBeforeIssue(t *testing.T) {
 		}
 		return ctx.Err()
 	}
-	receipt := wholeForkReceiptFixture(t, false)
+	receipt := wholeForkReceiptFixture(t, full)
 	receipt.WorkspaceName, receipt.Workspace = f.receipt.WorkspaceName, f.receipt.Workspace
 	receipt.Request.HostProvider = f.receipt.Request.HostProvider
 	receipt.Request.Model, receipt.Request.Effort = f.receipt.Request.Model, f.receipt.Request.Effort
 	receipt.Snajpagent.ConfigDigest = f.receipt.Snajpagent.ConfigDigest
+	receipt.Snajpagent.NativeTeamFallback = f.receipt.Snajpagent.NativeTeamFallback
 	receipt.Request.WholeFork.DestinationApp = s.config.PackageRoot
 	epoch, err := session.CompletedRemovalHistory(receipt.Workspace, receipt.Request.Slug, s.config.UserStateRoot)
 	if err != nil {
@@ -115,6 +139,50 @@ func TestSnajpagentWholeForkRetriesOnlyBeforeIssue(t *testing.T) {
 		t.Fatalf("withdrawn permission reached the host: %d, %v", peer.started, err)
 	}
 	allowed = true
+	if full {
+		// The installed controller test puts the timeout at final source
+		// proof. This fixture leaves the same Accepted state and staged ref
+		// while exercising the actual Web retry and lock path.
+		peer.prepareError = context.DeadlineExceeded
+		progress, err := run(t.Context(), func() error { return nil })
+		if !errors.Is(err, context.DeadlineExceeded) || progress.Phase != sessionlaunch.Accepted ||
+			progress.Binding.CreationReceiptID != receipt.ReceiptID || peer.started != 0 || peer.staged == (hostcontroller.RequestRef{}) {
+			t.Fatalf("pre-dispatch timeout: phase %s, starts %d, err %v", progress.Phase, peer.started, err)
+		}
+		if _, err := run(t.Context(), func() error { return sessionlaunch.ErrConflict }); !errors.Is(err, sessionlaunch.ErrConflict) ||
+			peer.prepared != 1 || peer.started != 0 {
+			t.Fatalf("drift reached the saved stage: prepared %d, starts %d, err %v", peer.prepared, peer.started, err)
+		}
+		peer.prepareError = nil
+		peer.interruptPhase = hostPhase
+		progress, err = run(t.Context(), func() error { return nil })
+		if !errors.Is(err, lostReply) || progress.Phase != hostPhase || peer.prepared != 2 || peer.started != 1 ||
+			len(peer.operations) != 0 {
+			t.Fatalf("original Full issuance: phase %s, prepared %d, starts %d, err %v", progress.Phase, peer.prepared, peer.started, err)
+		}
+		allowed = false
+		peer.interruptPhase = ""
+		observed, staged := peer.observedHosts, peer.stagedWorkers
+		for _, outcome := range []string{"absent", "crossed", "running"} {
+			peer.inspectOutcome = outcome
+			before := len(peer.inspections)
+			progress, err = run(t.Context(), func() error {
+				t.Fatal("possibly issued host reopened its source")
+				return nil
+			})
+			if !errors.Is(err, sessionlaunch.ErrHeld) || (outcome == "crossed" && !errors.Is(err, sessionlaunch.ErrConflict)) ||
+				progress.Phase != hostPhase || peer.prepared != 2 || peer.started != 1 || len(peer.operations) != 0 ||
+				peer.observedHosts != observed || peer.stagedWorkers != staged ||
+				len(peer.inspections) != before+1 || peer.inspections[before] != peer.staged {
+				t.Fatalf("%s host retry escaped passive inspection: phase %s, inspections %d, err %v", outcome, progress.Phase, len(peer.inspections), err)
+			}
+		}
+		if _, current, err := s.readSnajpagentCreationReceipt(receipt.Request.Slug); err != nil ||
+			!bytes.Equal(original, current) || sourceChecks != 5 || permissionChecks != 6 {
+			t.Fatalf("Full retry changed receipt or checks: source %d, permission %d, %v", sourceChecks, permissionChecks, err)
+		}
+		return
+	}
 	if _, err := run(t.Context(), func() error { return nil }); !errors.Is(err, lostReply) || peer.started != 1 ||
 		!reflect.DeepEqual(peer.operations, []supervisor.WorkerOperation{supervisor.WorkerWireStart}) {
 		t.Fatalf("exact retry did not issue once: host starts %d, worker operations %v, %v", peer.started, peer.operations, err)
@@ -207,8 +275,63 @@ func TestSnajpagentWholeForkReleasesUnusedSourceLock(t *testing.T) {
 
 type wholeForkRetryPeer struct {
 	*snajpagentCompositionPeer
-	operations []supervisor.WorkerOperation
-	replyError error
+	operations     []supervisor.WorkerOperation
+	replyError     error
+	prepareError   error
+	interruptPhase sessionlaunch.Phase
+	inspectOutcome string
+	staged         hostcontroller.RequestRef
+	inspections    []hostcontroller.RequestRef
+	observedHosts  int
+	stagedWorkers  int
+}
+
+func (p *wholeForkRetryPeer) Prepare(d supervisor.Descriptor, root string) (hostcontroller.RequestRef, error) {
+	ref, err := p.snajpagentCompositionPeer.Prepare(d, root)
+	if err != nil {
+		return ref, err
+	}
+	if p.staged != (hostcontroller.RequestRef{}) && p.staged != ref {
+		return ref, sessionlaunch.ErrConflict
+	}
+	p.staged = ref
+	return ref, p.prepareError
+}
+
+func (p *wholeForkRetryPeer) Start(ctx context.Context, d supervisor.Descriptor, ref hostcontroller.RequestRef, previous *hostcontroller.InvocationRef) (hostcontroller.HostObservation, error) {
+	reply, err := p.snajpagentCompositionPeer.Start(ctx, d, ref, previous)
+	if p.interruptPhase == sessionlaunch.HostIssued {
+		return hostcontroller.HostObservation{}, p.replyError
+	}
+	return reply, err
+}
+
+func (p *wholeForkRetryPeer) Inspect(ctx context.Context, ref hostcontroller.RequestRef) (hostcontroller.HostObservation, error) {
+	p.inspections = append(p.inspections, ref)
+	reply, err := p.snajpagentCompositionPeer.Inspect(ctx, ref)
+	switch p.inspectOutcome {
+	case "absent":
+		reply.Outcome = hostcontroller.Unknown
+	case "crossed":
+		reply.RequestRef.Digest = "crossed"
+	}
+	return reply, err
+}
+
+func (p *wholeForkRetryPeer) ObserveReady(ctx context.Context, d supervisor.Descriptor, host hostcontroller.HostObservation, path string, uid uint32) (supervisor.Observation, error) {
+	p.observedHosts++
+	if p.interruptPhase == sessionlaunch.HostRunning {
+		return supervisor.Observation{}, p.replyError
+	}
+	return p.snajpagentCompositionPeer.ObserveReady(ctx, d, host, path, uid)
+}
+
+func (p *wholeForkRetryPeer) StageWorker(host supervisor.Observation, req supervisor.WorkerRequest) (supervisor.WorkerRequestRef, error) {
+	p.stagedWorkers++
+	if p.interruptPhase == sessionlaunch.HostReady {
+		return supervisor.WorkerRequestRef{}, p.replyError
+	}
+	return p.snajpagentCompositionPeer.StageWorker(host, req)
 }
 
 func (p *wholeForkRetryPeer) ExchangeWorker(_ context.Context, _ hostcontroller.HostObservation,

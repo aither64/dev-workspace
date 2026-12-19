@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -37,13 +38,13 @@ func TestWholeTeamForkInstalledHostRechecksOnlyAtIssueBoundaries(t *testing.T) {
 		t.Fatal("test Go package unexpectedly has a workspace host helper")
 	}
 	for _, mode := range []struct {
-		name  string
-		start bool
-		phase Phase
-		calls []bool
+		name   string
+		parent time.Duration
+		phase  Phase
 	}{
-		{name: "before checkpoint", phase: Accepted, calls: []bool{false}},
-		{name: "before installed Start", start: true, phase: HostIssued, calls: []bool{false, true}},
+		{name: "source timeout", parent: 2 * time.Minute, phase: Accepted},
+		{name: "tighter parent", parent: 10 * time.Second, phase: Accepted},
+		{name: "local admission before installed Start", parent: 2 * time.Minute, phase: HostIssued},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			c, spec, peers := fixture(t)
@@ -76,36 +77,59 @@ func TestWholeTeamForkInstalledHostRechecksOnlyAtIssueBoundaries(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.Host, c.Worker, c.RequireInstalledStartAdmission = host, host, true
-			denied := errors.New("source withdrew")
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			denied := errors.New("local source admission withdrew")
+			ctx, cancel := context.WithTimeout(t.Context(), mode.parent)
 			defer cancel()
 			deadline, _ := ctx.Deadline()
-			var calls []bool
-			c.AdmitWholeTeamForkHost = func(ctx context.Context, start bool) error {
-				progress, err := c.Inspect(spec)
-				expected := Accepted
-				if start {
-					expected = HostIssued
-				}
-				if got, _ := ctx.Deadline(); got != deadline || err != nil || progress.Phase != expected {
-					t.Fatalf("source check at %s with deadline %v: %v", progress.Phase, got, err)
-				}
-				calls = append(calls, start)
-				if start == mode.start {
+			checks, runnerChecks := 0, 0
+			admit := c.Admit
+			c.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+				if got, ok := ctx.Deadline(); ok && got.Before(deadline) {
+					progress, err := c.Inspect(spec)
+					if mode.phase != HostIssued || err != nil || progress.Phase != HostIssued ||
+						time.Until(got) > hostcontroller.HelperTimeout || checks != 1 {
+						t.Fatalf("unexpected runner admission at %s: %v", progress.Phase, err)
+					}
+					runnerChecks++
 					return denied
 				}
-				return nil
+				return admit(ctx, ref, id)
+			}
+			c.WholeTeamForkHost = &WholeTeamForkHostAdmission{
+				CheckSource: func(ctx context.Context) error {
+					checks++
+					progress, err := c.Inspect(spec)
+					got, ok := ctx.Deadline()
+					if !ok || err != nil || progress.Phase != Accepted {
+						t.Fatalf("source proof ran outside Accepted: %s %v", progress.Phase, err)
+					}
+					if mode.parent < wholeTeamForkSourceIssueTimeout {
+						if got != deadline {
+							t.Fatalf("tighter parent changed to %v", got)
+						}
+					} else if left := time.Until(got); left <= hostcontroller.HelperTimeout || left > wholeTeamForkSourceIssueTimeout {
+						t.Fatalf("source proof inherited the helper budget: %v", left)
+					}
+					if mode.phase == Accepted {
+						return context.DeadlineExceeded
+					}
+					return nil
+				},
+				StartAdmitted: func() { t.Fatal("failed admission cleared the source proof") },
 			}
 			bound, err := c.bindInstalledStartAdmission(spec)
-			if err != nil || bound.Host.(*hostcontroller.Controller) == bound.Worker.(*hostcontroller.Controller) || len(calls) != 0 {
+			if err != nil || bound.Host.(*hostcontroller.Controller) == bound.Worker.(*hostcontroller.Controller) || checks != 0 {
 				t.Fatal("Whole source proof was attached to worker startup", err)
 			}
 			progress, err := c.Continue(ctx, spec)
-			if !errors.Is(err, denied) || progress.Phase != mode.phase || !reflect.DeepEqual(calls, mode.calls) {
-				t.Fatalf("source withdrawal at %s: phase=%s calls=%v err=%v", mode.name, progress.Phase, calls, err)
-			}
-			if !mode.start {
+			if mode.phase == Accepted {
+				if !errors.Is(err, context.DeadlineExceeded) || progress.Phase != Accepted || checks != 1 || runnerChecks != 0 {
+					t.Fatalf("pre-dispatch refusal: phase=%s checks=%d/%d err=%v", progress.Phase, checks, runnerChecks, err)
+				}
 				return
+			}
+			if !errors.Is(err, denied) || progress.Phase != HostIssued || checks != 1 || runnerChecks != 1 {
+				t.Fatalf("runner refusal: phase=%s checks=%d/%d err=%v", progress.Phase, checks, runnerChecks, err)
 			}
 			record, err := c.load(spec)
 			if err != nil || record.Host == nil {
@@ -116,10 +140,9 @@ func TestWholeTeamForkInstalledHostRechecksOnlyAtIssueBoundaries(t *testing.T) {
 			peers.host.Outcome = hostcontroller.Unknown
 			reopened := cold(c)
 			reopened.Host, reopened.Worker = peers, peers
-			reopened.RequireInstalledStartAdmission, reopened.AdmitWholeTeamForkHost = false, nil
-			retained, err := reopened.Continue(ctx, spec)
-			if !errors.Is(err, ErrHeld) || retained.Phase != HostIssued || !reflect.DeepEqual(calls, mode.calls) {
-				t.Fatalf("possible host issue escaped inspection: phase=%s calls=%v err=%v", retained.Phase, calls, err)
+			reopened.RequireInstalledStartAdmission, reopened.WholeTeamForkHost = false, nil
+			if err := reopened.InspectWholeTeamForkHost(ctx, spec); !errors.Is(err, ErrHeld) || checks != 1 {
+				t.Fatalf("possible host issue escaped inspection: checks=%d err=%v", checks, err)
 			}
 			checkCalls(t, peers, "host-inspect")
 		})

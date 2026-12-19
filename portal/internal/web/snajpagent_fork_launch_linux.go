@@ -40,6 +40,10 @@ func (s *Server) runSnajpagentWholeForkLocked(ctx context.Context, controller *s
 		// HostIssued is already a possible Start. Do not recover it through
 		// the pre-issue path, which could create a lead on a later invocation.
 		if !missing && progress.Phase != sessionlaunch.Accepted {
+			if receipt.Request.Team != nil {
+				err := controller.InspectWholeTeamForkHost(ctx, spec)
+				return progress, errors.Join(sessionlaunch.ErrHeld, err)
+			}
 			return progress, sessionlaunch.ErrHeld
 		}
 		if grant := runtime.provision; grant == nil || grant.server != s || grant.receiptSHA != receiptSHA {
@@ -55,7 +59,7 @@ func (s *Server) runSnajpagentWholeForkLocked(ctx context.Context, controller *s
 	}
 	action := s.snajpagentActionController(controller, receipt, runtime.managedPolicy, enrollment)
 	if !possibleWorker {
-		action.AdmitWholeTeamForkHost = runtime.wholeTeamForkHostCheck
+		action.WholeTeamForkHost = runtime.wholeTeamForkHostCheck
 	}
 	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
 	admit := func() error { return action.Admit(ctx, ref, receipt.ReceiptID) }
