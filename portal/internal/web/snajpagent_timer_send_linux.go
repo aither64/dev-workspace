@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -11,7 +12,10 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 )
 
-var errSnajpagentDirectTimerWaiting = fmt.Errorf("%w: a future timer holds direct input", errSnajpagentDirectBeforeEffect)
+var (
+	errSnajpagentDirectTimerWaiting     = fmt.Errorf("%w: a future timer holds direct input", errSnajpagentDirectBeforeEffect)
+	errSnajpagentDirectTimerUnavailable = fmt.Errorf("%w: timer observation timed out", errSnajpagentDirectBeforeEffect)
+)
 
 func (s *Server) snajpagentTimerDisplayScope(lead *snajpagentHistoryLead, reader string) bool {
 	return s.snajpagentTimerLeadScope(lead) && s.config.SnajpagentNew.SupportsHistoryTimerWakes(reader)
@@ -30,7 +34,7 @@ func (s *Server) snajpagentTimerLeadScope(lead *snajpagentHistoryLead) bool {
 }
 
 func (s *Server) proveSnajpagentFutureTimer(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
-	pinned snajpagentPinnedHistory, store *inputdelivery.ManagedStore,
+	pinned snajpagentPinnedHistory, store *inputdelivery.ManagedStore, freshSend bool,
 ) (time.Time, error) {
 	var due time.Time
 	err := s.proveSnajpagentPublicIdleCut(ctx, grant, lead, pinned, store, nil, func(admission history.PublicDisplayAdmission) error {
@@ -38,11 +42,37 @@ func (s *Server) proveSnajpagentFutureTimer(ctx context.Context, grant *snajpage
 			return sessionlaunch.ErrHeld
 		}
 		admission.TimerWakes = true
+		verify := func(query context.Context) (time.Time, error) {
+			return grant.helpers.VerifyPublicFutureTimer(query, admission)
+		}
 		var err error
-		due, err = grant.helpers.VerifyPublicFutureTimer(ctx, admission)
+		if freshSend {
+			due, err = verifySnajpagentFutureTimerForSend(ctx, verify)
+		} else {
+			due, err = verify(ctx)
+		}
 		return err
 	})
 	return due, err
+}
+
+func verifySnajpagentFutureTimerForSend(ctx context.Context, verify func(context.Context) (time.Time, error)) (time.Time, error) {
+	// Reserve part of the existing proof budget for one re-observation of
+	// the same admitted cut. Unsupported coverage and contradictions do not
+	// become retryable just because the helper could not prove the timer.
+	first, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	due, err := verify(first)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return due, err
+	}
+	if ctx.Err() == nil {
+		due, err = verify(ctx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return due, err
+		}
+	}
+	return time.Time{}, errSnajpagentDirectTimerUnavailable
 }
 
 func (op *snajpagentWebDirect) waitForProvedTimer(ctx context.Context, pin snajpagentDirectPin, store *inputdelivery.ManagedStore) error {
@@ -57,7 +87,7 @@ func (op *snajpagentWebDirect) waitForProvedTimer(ctx context.Context, pin snajp
 			snapshot: pin.snapshot, bound: bound, state: pin.initial, idlePin: pin.journal,
 			authDirectory: pin.initial.AuthDirectory, recheck: pin.journal.Recheck, observe: pin.observe,
 		}
-		return op.server.proveSnajpagentFutureTimer(wait, op.grant, op.lead, pinned, store)
+		return op.server.proveSnajpagentFutureTimer(wait, op.grant, op.lead, pinned, store, true)
 	})
 }
 
@@ -68,6 +98,11 @@ func (op *snajpagentWebDirect) waitDirectForTimer(bound history.Watermark, obser
 	}
 	due, err := observe()
 	if err != nil {
+		if errors.Is(err, errSnajpagentDirectTimerUnavailable) {
+			// No positive timer was proved. Leave the existing offer usable
+			// for a later explicit Send at the same idle cut.
+			return err
+		}
 		if held != nil {
 			return sessionlaunch.ErrHeld
 		}
@@ -94,7 +129,7 @@ func (s *Server) holdSnajpagentTimerOffer(ctx context.Context, grant *snajpagent
 			return time.Time{}, err
 		}
 		defer store.Close(context.WithoutCancel(ctx))
-		return s.proveSnajpagentFutureTimer(wait, grant, lead, pinned, store)
+		return s.proveSnajpagentFutureTimer(wait, grant, lead, pinned, store, false)
 	})
 }
 

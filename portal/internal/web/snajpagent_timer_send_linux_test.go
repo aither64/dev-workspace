@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,6 +13,47 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
+
+func TestSnajpagentDirectRetriesOnlyTimerQueryTimeout(t *testing.T) {
+	bound := history.Watermark{Sequence: 10, End: 100}
+	due := time.UnixMilli(1900000000000)
+	for _, test := range []struct {
+		name  string
+		first error
+		due   time.Time
+		last  error
+		want  error
+		calls int
+	}{
+		{"pending on retry", context.DeadlineExceeded, due, nil, errSnajpagentDirectTimerWaiting, 2},
+		{"absent on retry", context.DeadlineExceeded, time.Time{}, nil, nil, 2},
+		{"timeout on retry", context.DeadlineExceeded, time.Time{}, context.DeadlineExceeded, errSnajpagentDirectTimerUnavailable, 2},
+		{"unsupported", history.ErrProtectedUnsupported, time.Time{}, nil, nil, 1},
+		{"contradiction", history.ErrProtectedCoverage, time.Time{}, nil, nil, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			op := &snajpagentWebDirect{grant: &snajpagentHistoryGrant{}}
+			calls := 0
+			err := op.waitDirectForTimer(bound, func() (time.Time, error) {
+				return verifySnajpagentFutureTimerForSend(t.Context(), func(context.Context) (time.Time, error) {
+					calls++
+					if calls == 1 {
+						return time.Time{}, test.first
+					}
+					return test.due, test.last
+				})
+			})
+			if !errors.Is(err, test.want) || calls != test.calls ||
+				(op.timerWait != nil) != (test.want == errSnajpagentDirectTimerWaiting) {
+				t.Fatalf("timer proof: %v, %d calls, marker %v", err, calls, op.timerWait)
+			}
+			if test.want == errSnajpagentDirectTimerUnavailable &&
+				op.grant.holdDirectForTimer(bound, func() (time.Time, error) { return due, nil }) {
+				t.Fatal("an unavailable proof suppressed the next offer at the same idle cut")
+			}
+		})
+	}
+}
 
 func TestSnajpagentProtectedDirectHTTPWaitsForProvedTimer(t *testing.T) {
 	f := newProtectedDirectHTTPFixture(t, true)
