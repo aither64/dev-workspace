@@ -55,7 +55,8 @@
       data[protectedControllerAttached] = response.headers.get("X-Workspace-Controller-Attached");
     }
     if (readTurnCounts && data && typeof data === "object") {
-      data[protectedTurnCounts] = response.headers.get("X-Workspace-Turn-Counts");
+      const proof = response.headers.get("X-Workspace-Turn-Counts");
+      data[protectedTurnCounts] = proof === "sampled" ? "sampled" : proof === "1";
     }
     if (readComposerFrontiers && data && typeof data === "object") {
       data[protectedComposerFrontiers] = {
@@ -3516,7 +3517,7 @@
     };
   };
 
-  const hasProtectedTurnCounts = snapshot => ["1", "sampled"].includes(snapshot?.[protectedTurnCounts]) &&
+  const hasProtectedTurnCounts = snapshot => [true, "sampled"].includes(snapshot?.[protectedTurnCounts]) &&
     [snapshot.messages, snapshot.toolCalls].every(value => Number.isSafeInteger(value) && value >= 0);
 
   const mountProtectedLeadActivity = ({page, browser, currentScope}) => {
@@ -4647,7 +4648,7 @@
         if (previous?.currentTurnId !== snapshot.currentTurnId) lastCountRefresh = -Infinity;
         const needsCounts = turns && !snapshot.stale && snapshot.currentState === "working" &&
           /^[0-9a-f]{32}$/.test(snapshot.currentTurnId || "") &&
-          !(snapshot[protectedTurnCounts] === "1" && hasProtectedTurnCounts(snapshot));
+          !(snapshot[protectedTurnCounts] === true && hasProtectedTurnCounts(snapshot));
         if (completed) {
           countRefreshPending = false;
           sync?.scheduleRefresh(0);
