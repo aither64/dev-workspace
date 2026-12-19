@@ -4068,6 +4068,8 @@
     const publicRows = new WeakMap();
     let workingToolRows = [], workingCaption = null;
     const workingRows = () => workingCaption ? [workingCaption, ...workingToolRows] : workingToolRows;
+    const toolDetails = new WeakMap();
+    let expandedTools = new Set(), toolExpansionKey = "";
     let newestGeneration = 0, newestReadSequence = 0, publicHistory = false;
     const newestReadID = Symbol("newestReadID");
     let inPage = true, historyVisible = false, newestApplied = false;
@@ -4181,9 +4183,147 @@
       // Only a transient failure uses the notice's automatic retry wording.
       notice.firstChild.textContent = "Conversation backend is unavailable.";
     }
-    const validToolEntry = entry =>
-      /^event\/[1-9][0-9]*\/tool_started$/.test(entry.itemId) && entry.text === "Tool started" ||
-      /^event\/[1-9][0-9]*\/tool_finished$/.test(entry.itemId) && entry.text === "Tool finished";
+    const toolEvent = /^event\/([1-9][0-9]*)\/tool_(started|finished)$/;
+    const validToolEntry = entry => {
+      const match = toolEvent.exec(entry.itemId);
+      return match && entry.text === (match[2] === "started" ? "Tool started" : "Tool finished");
+    };
+    const toolNames = new Map([
+      ["exec_command", "Run command"], ["write_stdin", "Control command"], ["apply_patch", "Apply patch"],
+      ["read_file", "Read file"], ["edit_file", "Edit file"], ["list_files", "List files"], ["grep", "Search files"],
+    ]);
+    const toolStatuses = new Map([
+      ["succeeded", "Succeeded"], ["failed", "Failed"], ["signaled", "Signaled"], ["timed_out", "Timed out"],
+      ["patch_rejected", "Patch rejected"], ["io_failed", "I/O failed"], ["not_run", "Not run"], ["denied", "Denied"],
+      ["cancelled", "Cancelled"], ["running", "Running"], ["outcome_unknown", "Outcome unknown"],
+    ]);
+    const stdinActions = new Map([
+      ["poll", "Poll"], ["input", "Send input"], ["close", "Close input"],
+      ["inputAndClose", "Send input and close"], ["terminate", "Terminate"],
+    ]);
+    const fileTypes = new Map([
+      ["go", "Go"], ["markdown", "Markdown"], ["nix", "Nix"], ["python", "Python"], ["javascript", "JavaScript"],
+      ["typescript", "TypeScript"], ["c", "C"], ["header", "Header"], ["json", "JSON"], ["shell", "Shell"],
+      ["yaml", "YAML"], ["toml", "TOML"], ["text", "Text"],
+    ]);
+    const operationKeys = new Map([
+      ["exec_command", ["commandPrefix", "timeoutMs", "yieldMs"]],
+      ["write_stdin", ["stdinAction", "yieldMs"]],
+      ["apply_patch", ["addedFiles", "updatedFiles", "deletedFiles"]],
+      ["read_file", ["fileName", "fileType", "startLine", "endLine"]],
+      ["edit_file", ["fileName", "fileType"]],
+      ["list_files", ["fileName", "fileType", "recursive", "limit"]],
+      ["grep", ["fileName", "fileType", "recursive", "limit"]],
+    ]);
+    const toolInteger = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
+    const toolOperationFields = {
+      commandPrefix: ["Requested command prefix", value => ["git status", "git diff", "go test", "rg", "sed"].includes(value)],
+      timeoutMs: ["Requested timeout", value => toolInteger(value, 1, 4294967295), value => `${value} ms`],
+      yieldMs: ["Requested yield", value => toolInteger(value, 0, 4294967295), value => `${value} ms`],
+      stdinAction: ["Requested action", value => stdinActions.has(value), value => stdinActions.get(value)],
+      startLine: ["Requested start line", value => toolInteger(value, 1, 2147483647)],
+      endLine: ["Requested end line", value => toolInteger(value, 1, 2147483647)],
+      fileName: ["Requested file", value => ["README.md", "go.mod", "flake.nix"].includes(value)],
+      fileType: ["Requested file type", value => fileTypes.has(value), value => fileTypes.get(value)],
+      recursive: ["Requested recursive search", value => typeof value === "boolean", value => value ? "Yes" : "No"],
+      limit: ["Requested limit", value => toolInteger(value, 1, 1000)],
+      addedFiles: ["Requested file additions", value => toolInteger(value, 0, 256)],
+      updatedFiles: ["Requested file updates", value => toolInteger(value, 0, 256)],
+      deletedFiles: ["Requested file deletions", value => toolInteger(value, 0, 256)],
+    };
+    const toolKeys = new Set(["itemId", "kind", "text", "timestamp", "turnId", "turnStatus", "summary", "activity", "details"]);
+    const toolObject = value => Boolean(value && typeof value === "object" && !Array.isArray(value));
+    const normalizeOperation = (name, operation) => {
+      if (!toolObject(operation)) return null;
+      const allowed = operationKeys.get(name), keys = Object.keys(operation);
+      if (!keys.length || keys.some(key => !allowed.includes(key) || !toolOperationFields[key][1](operation[key]))) return null;
+      const {fileName, fileType, startLine, endLine, addedFiles, updatedFiles, deletedFiles} = operation;
+      if (fileName !== undefined && fileType !== undefined || startLine > endLine ||
+          name === "apply_patch" && (keys.length !== allowed.length || !toolInteger(addedFiles + updatedFiles + deletedFiles, 1, 256))) return null;
+      return Object.fromEntries(allowed.filter(key => Object.hasOwn(operation, key)).map(key => [key, operation[key]]));
+    };
+    const normalizeTool = entry => {
+      if (!validToolEntry(entry) || Object.keys(entry).some(key => !toolKeys.has(key))) return false;
+      const {activity, summary, details} = entry;
+      if (details === undefined) {
+        return (summary === undefined || summary === "Tool") &&
+          (activity === undefined || toolObject(activity) && Object.keys(activity).length === 0);
+      }
+      if (!toolNames.has(summary) || !toolObject(activity) || Object.keys(activity).length !== 1 ||
+          typeof details !== "string" || details.length > 256) return false;
+      let proof;
+      try { proof = JSON.parse(details); } catch { return false; }
+      if (!toolObject(proof) || details !== JSON.stringify(proof)) return false;
+      const [_, sequenceText, phase] = toolEvent.exec(entry.itemId);
+      const sequence = Number(sequenceText);
+      const {startSeq, status, durationMs, exitCode, signal, operation} = proof;
+      if (!Number.isSafeInteger(sequence) || !Number.isSafeInteger(startSeq) || startSeq <= 0) return false;
+      const normalized = {startSeq};
+      const operationSize = operation === undefined ? 0 : 1;
+      if (operationSize) {
+        const checked = normalizeOperation(summary, operation);
+        if (!checked) return false;
+        normalized.operation = checked;
+      }
+      if (phase === "started") {
+        if (startSeq !== sequence || activity.status !== "started" || Object.keys(proof).length !== 1 + operationSize) return false;
+      } else {
+        if (startSeq >= sequence || !toolStatuses.has(status) || activity.status !== status ||
+            !toolInteger(durationMs, 0, Number.MAX_SAFE_INTEGER)) return false;
+        const exited = status === "succeeded" || status === "failed", signaled = status === "signaled";
+        if (Object.keys(proof).length !== (exited || signaled ? 4 : 3) + operationSize ||
+            (exited ? !toolInteger(exitCode, 0, 2147483647) : exitCode !== undefined) ||
+            (signaled ? !toolInteger(signal, 1, 2147483647) : signal !== undefined)) return false;
+        Object.assign(normalized, {status, durationMs, ...(exited ? {exitCode} : {}), ...(signaled ? {signal} : {})});
+      }
+      toolDetails.set(entry, normalized);
+      entry.details = JSON.stringify(normalized);
+      return true;
+    };
+    const toolPresentation = entry => {
+      const proof = toolDetails.get(entry);
+      if (!proof) return null;
+      const {status, durationMs, exitCode, signal, operation} = proof;
+      const lines = Object.entries(operation || {}).map(([key, value]) => {
+        const [label, , display] = toolOperationFields[key];
+        return `${label} · ${display ? display(value) : value}`;
+      });
+      if (durationMs !== undefined) lines.push(`Duration · ${durationMs} ms`);
+      if (exitCode !== undefined) lines.push(`Exit code · ${exitCode}`);
+      if (signal !== undefined) lines.push(`Signal · ${signal}`);
+      return {activity: {status: status ? toolStatuses.get(status) : "Started"},
+        summary: toolNames.get(entry.summary), details: lines.join("\n")};
+    };
+    const consistentToolDetails = (existing, incoming) => {
+      const previous = toolDetails.get(existing), next = toolDetails.get(incoming);
+      if (!previous || !next) return true;
+      const {operation: previousOperation, ...previousBase} = previous;
+      const {operation, ...base} = next;
+      return existing.summary === incoming.summary && JSON.stringify(previousBase) === JSON.stringify(base) &&
+        Object.entries(operation || {}).every(([key, value]) => !Object.hasOwn(previousOperation || {}, key) || previousOperation[key] === value);
+    };
+    const expansionKey = () => `workspace-portal.tool-details.${slug}.${scope}.${member?.scope || "lead"}`;
+    const bindToolExpansion = (disclosure, id) => {
+      const key = expansionKey();
+      if (toolExpansionKey !== key) {
+        toolExpansionKey = key;
+        expandedTools = new Set();
+        try {
+          const saved = browser.sessionStorage.getItem(key);
+          const ids = saved && saved.length <= 4096 ? JSON.parse(saved) : null;
+          if (Array.isArray(ids) && ids.length <= 100) expandedTools = new Set(ids.filter(value =>
+            typeof value === "string" && value.length <= 41 && toolEvent.test(value)));
+        } catch (_) {}
+      }
+      disclosure.open = expandedTools.has(id);
+      disclosure.addEventListener("toggle", () => {
+        if (!disclosure.isConnected || !currentHistoryScope() || expansionKey() !== key || toolExpansionKey !== key) return;
+        if (disclosure.open) expandedTools.add(id);
+        else expandedTools.delete(id);
+        if (expandedTools.size > 100) expandedTools.delete(expandedTools.values().next().value);
+        try { browser.sessionStorage.setItem(key, JSON.stringify([...expandedTools])); } catch (_) {}
+      });
+    };
     const openToolEntry = entry => entry?.kind === "tool" && validToolEntry(entry) &&
       /^[0-9a-f]{32}$/.test(entry.turnId) && entry.turnStatus === undefined;
     const validHistoryAttachments = entry => entry.attachments === undefined ||
@@ -4197,7 +4337,7 @@
       const tool = entry?.kind === "tool";
       if (!entry || typeof entry.itemId !== "string" ||
           Object.keys(entry).some(key => key !== "itemId" && key !== "kind" && key !== "text" && key !== "timestamp" && key !== "html" &&
-            !(tool && (key === "summary" || key === "activity")) &&
+            !(tool && (key === "summary" || key === "activity" || key === "details")) &&
             !(leadFiles && key === "attachments" && firstInput(entry))) ||
           (entry.text !== undefined && typeof entry.text !== "string")) return false;
       if (firstInput(entry)) {
@@ -4210,9 +4350,8 @@
       if (entry.kind === "userMessage") return typeof entry.text === "string" && entry.text.length > 0 &&
         /^event\/[1-9][0-9]*\/steering_added$/.test(entry.itemId);
       if (entry.kind === "agentMessage") return /^[0-9a-f]{32}\/(0|[1-9][0-9]*)$/.test(entry.itemId);
-      // The Go History projector gives fixed tool rows this presentation metadata.
-      return tool && validToolEntry(entry) && entry.summary === "Tool" && entry.activity !== null &&
-        typeof entry.activity === "object" && !Array.isArray(entry.activity) && !Object.keys(entry.activity).length;
+      return tool && validToolEntry(entry) &&
+        (entry.details !== undefined || entry.summary === "Tool" && toolObject(entry.activity));
     };
     const validTurnEntry = entry => {
       if (!entry || (entry.text !== undefined && typeof entry.text !== "string") ||
@@ -4273,6 +4412,7 @@
           (typeof timestamp !== "string" || timestamp.length > 35 ||
            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp) ||
            !Number.isFinite(Date.parse(timestamp))))) throw new Error("Conversation backend is unavailable");
+      if (result.entries.some(entry => entry?.kind === "tool" && !normalizeTool(entry))) throw changedHistory;
       if (readID !== undefined) result[newestReadID] = readID;
       const projection = result[protectedHistoryProjection];
       const projected = projection === "public-v1";
@@ -4493,6 +4633,7 @@
         if (!reset && existing && !changed.has(key)) { nodes.push(existing); continue; }
         const message = page.createElement("div");
         const presentation = transcriptEntryPresentation(entry);
+        const tool = entry.kind === "tool" ? toolPresentation(entry) : null;
         message.className = `message ${presentation.kind}`;
         message.dataset.transcriptEntryKey = key;
         if (presentation.team || presentation.session) {
@@ -4506,12 +4647,20 @@
             status.textContent = entry.sessionDelivery;
             message.append(status);
           }
-        } else renderMessageMarkdown(message, {html: entry.html, text: entry.text});
+        } else {
+          const activity = tool && assets.createTranscriptActivity?.(tool);
+          if (activity) {
+            const disclosure = activity.querySelector(".codex-activity-details");
+            if (disclosure) bindToolExpansion(disclosure, entry.itemId);
+            message.append(activity);
+          } else renderMessageMarkdown(message, {html: entry.html, text: entry.text});
+        }
         wrapPlainMessageText(message, entry);
         if (turns && entry.attachments?.length) message.append(assets.renderAttachments(entry.attachments));
         const footer = page.createElement("div");
         footer.className = "message-footer";
-        footer.append(assets.createTranscriptCopyButton(entry));
+        footer.append(assets.createTranscriptCopyButton(tool ?
+          {...tool, kind: entry.kind, text: tool.activity.status} : entry));
         if (timestamp?.dateTime) {
           const time = page.createElement("time");
           time.className = "message-time";
@@ -4638,6 +4787,10 @@
           if (turns) delete content.attachments;
           return JSON.stringify(content);
         };
+        const toolMarkerContent = entry => {
+          const {activity: _activity, summary: _summary, details: _details, ...marker} = entry;
+          return rowContent(marker);
+        };
         const previous = new Map(history.entries.map(entry => [entry.itemId, entry]));
         const generation = kind === "newest" ? ++newestGeneration : 0;
         const reconciled = result.entries.map(entry => {
@@ -4649,7 +4802,10 @@
             Boolean(entry.turnId) && ["completed", "interrupted"].includes(entry.turnStatus);
           const equal = !existing || rowContent(existing) === rowContent(entry);
           if (!equal && !promoted) {
-            if (!samePublicAssistant) throw changedHistory;
+            const sameToolMarker = entry.kind === "tool" && existing.kind === "tool" &&
+              toolMarkerContent(existing) === toolMarkerContent(entry) && consistentToolDetails(existing, entry);
+            if (sameToolMarker && kind !== "newest") return existing;
+            if (!sameToolMarker && !samePublicAssistant) throw changedHistory;
             if (kind !== "newest") {
               // Older cursors can finish after a newer view of the same assistant row.
               if (priorGeneration > requestedGeneration) return existing;
@@ -4666,9 +4822,11 @@
         kind === "repair" ? history.applyRepair(result) : history.applyNewest(result);
       if (switching) publicHistory = projected;
       if (kind === "newest") {
-        const previous = new Set(workingToolRows.map(row => row.key));
+        const previous = new Map(workingToolRows.map(row => [row.key, row.entry]));
         workingToolRows = tools.map(entry => ({entry, key: assets.transcriptEntryKey(entry)}));
-        for (const {key} of workingToolRows) if (!previous.has(key)) changed.add(key);
+        for (const {key, entry} of workingToolRows) {
+          if (JSON.stringify(previous.get(key)) !== JSON.stringify(entry)) changed.add(key);
+        }
         if (caption && (caption.itemId !== workingCaption?.key || caption.text !== workingCaption.entry.text ||
             caption.html !== workingCaption.entry.html)) changed.add(caption.itemId);
         workingCaption = caption ? {entry: caption, key: caption.itemId} : null;
