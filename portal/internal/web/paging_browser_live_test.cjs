@@ -2453,6 +2453,8 @@ async function checkWorkingFileHistory(page, baseURL, slug, historyFirst) {
   await messagesTab.click();
   const send = page.getByRole("button", {name: "Send", exact: true});
   await page.getByRole("textbox", {name: "Message"}).fill(caption);
+  // Selecting the hidden input directly bypasses the picker readiness gate.
+  await expect(page.getByRole("button", {name: "Add attachments", exact: true})).toBeEnabled();
   await page.locator('#message-form input[type="file"]').setInputFiles(fileNames.map(name => ({
     name, mimeType: "text/plain", buffer: Buffer.from("Fixture data"),
   })));
