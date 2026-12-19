@@ -543,7 +543,10 @@
             fresh.delete(original.id);
             publish();
           });
-          await send(issued);
+          await send(issued, () => {
+            if (entries.length >= limit || entries.some(entry => entry.id === original.id)) throw new Error("Message order changed");
+            persist([original, ...entries]);
+          });
         } catch (error) {
           storageError = error;
           failed?.(error, original);
@@ -2304,7 +2307,8 @@
     const selectionFor = entry => {
       const offer = liveActions()[entry.action];
       if (!token(offer?.selection) || entry.ordinary !== offer.ordinary || entry.delivery !== offer.delivery || entry.turn !== offer.turn ||
-          entry.delivery !== "followUp" && !inputReady()) return "";
+          entry.delivery !== "followUp" && !inputReady() ||
+          target.renewal?.id === entry.id && target.renewal.selection === offer.selection) return "";
       return offer.selection;
     };
     const load = state => {
@@ -2364,7 +2368,7 @@
           state.fresh.delete(id);
           return original;
         },
-        send: original => execute(state, original),
+        send: (original, restoreWaiting) => execute(state, original, false, restoreWaiting),
         changed: () => { if (target === state) update(); },
         failed: () => { if (target === state) { failStorage(); state.attempts = load(state)?.attempts; } },
       });
@@ -2595,7 +2599,7 @@
         target.previews.find(row => row.id === id && !row.anchor)?.original;
       if (original) void execute(target, original, true);
     };
-    const execute = async (state, original, retry = false) => {
+    const execute = async (state, original, retry = false, restoreWaiting) => {
       const saved = load(state);
       const accepted = saved?.accepted.find(row => row.id === original.id);
       if (!saved || !same(accepted?.original ?? saved.attempts.find(entry => entry.id === original.id), original) || accepted && !retry) {
@@ -2668,8 +2672,21 @@
       } catch (error) {
         if (!current()) return;
         if ([401, 403, 404].includes(error.status)) clearPreviews();
-        if (!read.signal.aborted && error.status === 503 && error.code === "message_not_sent" && error.notSent) settle(error);
-        else if (!read.signal.aborted && error.status === 409 && error.code === "message_pending" && error.pending && !error.notSent &&
+        if (!read.signal.aborted && error.status === 503 && error.code === "message_not_sent" && error.notSent === true && !error.pending) {
+          if (restoreWaiting && state.key === leadKey && error.retryable === true &&
+              !original.ordinary && !original.delivery && !original.message.startsWith("/")) {
+            consume();
+            const saved = load(state);
+            if (!saved || !same(saved.attempts.find(entry => entry.id === original.id), original)) { failStorage(); return; }
+            // Keep the unresolved record through the verified FIFO save. A
+            // reload during overlap keeps the exact lookup and drops the head.
+            restoreWaiting();
+            if (!removeIssue(state, saved.legacy, original.id)) { failStorage(); return; }
+            state.attempts = saved.attempts.filter(entry => entry.id !== original.id);
+            if (state.renewal?.id !== original.id) state.fresh.add(original.id);
+            state.renewal = {id: original.id, selection: original.selection};
+          } else settle(error);
+        } else if (!read.signal.aborted && error.status === 409 && error.code === "message_pending" && error.pending && !error.notSent &&
             error.clientUserMessageId === original.id && error.delivery === (original.delivery || "")) {
           state.status.set(original.id, "Message delivery is pending.");
         } else state.status.set(original.id, unknown);

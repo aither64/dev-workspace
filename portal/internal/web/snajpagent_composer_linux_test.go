@@ -201,7 +201,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 		t.Skip("set PORTAL_BROWSER_TEST=1 to run mounted protected composer")
 	}
 	for _, scenario := range []string{
-		"composer", "public-v1", "tool-details", "ordinary-recovery", "member",
+		"composer", "public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "member",
 		"member-irc", "member-direct", "member-caption", "tabs", "whole-fork", "peer-status",
 	} {
 		t.Run(scenario, func(t *testing.T) { testProtectedComposerBrowser(t, scenario) })

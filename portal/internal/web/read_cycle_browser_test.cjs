@@ -32,7 +32,7 @@ test("protected composer explicitly checks the original delivery and fences its 
   const message = "saved draft", turn = "c".repeat(32);
   const receipt = attempt => ({clientUserMessageId: id, turnId: attempt.turn || "", steered: Boolean(attempt.turn)});
   function mount({saved = null, visible = true, steer = false, values = new Map(), issued = new Map(), accepted = new Map(),
-    failPromotion = false, failAccepted = false, draft = saved ? "" : message} = {}) {
+    failPromotion = false, failAccepted = false, failIssueRemoval = false, draft = saved ? "" : message} = {}) {
     const textarea = Object.assign(new EventTarget(), {maxLength: 100, value: draft});
     const form = Object.assign(new EventTarget(), {elements: {message: textarea}, querySelector: () => null});
     const check = new EventTarget(), send = new EventTarget();
@@ -40,7 +40,7 @@ test("protected composer explicitly checks the original delivery and fences its 
     const nodes = {"message-form": form, "message-send": send, "message-check-delivery": check, "message-submission-status": notice};
     const mutations = ["Save", "Remove", "Implement plan"].map(label => ({label, disabled: false}));
     const requests = [], refreshes = [];
-    let activeScope = true, uuidCalls = 0;
+    let activeScope = true, uuidCalls = 0, frontier = selection;
     const client = createProtectedLeadClient({slug: "fixture", scope, direct: true, request: (path, options) => {
       const request = deferred();
       requests.push({...request, path, body: JSON.parse(options.body), signal: options.signal, headers: options.headers});
@@ -58,20 +58,21 @@ test("protected composer explicitly checks the original delivery and fences its 
         if (cannotStore) return false;
         entries.set(attempt.id, structuredClone(attempt)); return true;
       },
-      remove: value => entries.delete(value),
+      remove: value => !(failIssueRemoval && entries === issued) && entries.delete(value),
     });
     const store = storeFor(issued), delivered = storeFor(accepted, failAccepted);
     const assets = {createDurableAttemptStore: ({prefix}) => prefix?.endsWith(".accepted.") ? delivered : prefix ? store : legacy};
     const page = {getElementById: name => nodes[name], querySelectorAll: selector =>
       selector === "[data-protected-queue-mutation], [data-protected-plan-mutation]" ? mutations : []};
     const composer = mountProtectedDirectComposer({page, browser, client, assets, key: scope,
-      currentScope: () => visible && activeScope, ownsScope: () => activeScope, frontier: () => selection,
+      currentScope: () => visible && activeScope, ownsScope: () => activeScope, frontier: () => frontier,
       ordinaryFrontier: () => "",
       composerOffers: () => steer ? {steer: selection, turn} : {}, consume() {}, refresh: (...args) => refreshes.push(args)});
     t.after(() => {activeScope = false; composer.pause();});
     return {textarea, form, check, notice, mutations, requests, refreshes, composer, store,
       saved: () => saved || issued.get(id) || null, uuidCalls: () => uuidCalls,
-      visible(value) { visible = value; composer.update(); }, leave() { activeScope = false; composer.pause(); }};
+      offer(value) { frontier = value; composer.update(); }, visible(value) { visible = value; composer.update(); },
+      leave() { activeScope = false; composer.pause(); }};
   }
   function sameLookup(original, lookup) {
     assert.equal(lookup.path, original.path);
@@ -134,6 +135,64 @@ test("protected composer explicitly checks the original delivery and fences its 
   recovered.requests[0].resolve(receipt(issued.get(id)));
   await tick();
   assert.equal(issued.size, 1, "accepted original survives until the exact visible handoff");
+
+  const renewingOrder = new Map(), renewingIssues = new Map();
+  const renewing = mount({values: renewingOrder, issued: renewingIssues, failIssueRemoval: true});
+  renewing.form.dispatchEvent(new Event("submit", {cancelable: true}));
+  const firstRenewal = renewing.requests[0];
+  firstRenewal.reject(Object.assign(new Error("New offer needed"), {
+    status: 503, code: "message_not_sent", notSent: true, retryable: true,
+  }));
+  await tick();
+  assert.deepEqual(renewingIssues.get(id), saved);
+  assert.deepEqual(JSON.parse([...renewingOrder.values()][0]).entries,
+    [{id, message, action: "send", attachmentIds: [], state: "waiting"}]);
+  renewing.leave();
+  const reopened = mount({values: renewingOrder, issued: renewingIssues, draft: ""});
+  await tick();
+  assert.equal(reopened.requests.length, 0, "overlap does not resume a fresh Send");
+  assert.deepEqual(JSON.parse([...renewingOrder.values()][0]).entries, []);
+  reopened.check.dispatchEvent(new Event("click"));
+  sameLookup(firstRenewal, reopened.requests[0]);
+
+  const cappedOrder = new Map(), cappedRenewal = mount({values: cappedOrder});
+  const renewable = () => Object.assign(new Error("New offer needed"), {
+    status: 503, code: "message_not_sent", notSent: true, retryable: true,
+  });
+  cappedRenewal.form.dispatchEvent(new Event("submit", {cancelable: true}));
+  cappedRenewal.requests[0].reject(renewable());
+  await tick();
+  assert.equal(cappedRenewal.requests.length, 1);
+  cappedRenewal.offer("d".repeat(64));
+  assert.deepEqual(cappedRenewal.requests[1].body, cappedRenewal.requests[0].body);
+  cappedRenewal.requests[1].reject(renewable());
+  await tick();
+  cappedRenewal.offer("e".repeat(64));
+  await tick();
+  assert.equal(cappedRenewal.requests.length, 2, "one automatic renewal per live capture");
+  assert.equal(cappedRenewal.saved(), null);
+  assert.deepEqual(JSON.parse([...cappedOrder.values()][0]).entries,
+    [{id, message, action: "send", attachmentIds: [], state: "waiting"}]);
+
+  const leftDuringSend = mount();
+  leftDuringSend.form.dispatchEvent(new Event("submit", {cancelable: true}));
+  leftDuringSend.leave();
+  leftDuringSend.requests[0].reject(Object.assign(new Error("New offer needed"), {
+    status: 503, code: "message_not_sent", notSent: true, retryable: true,
+  }));
+  await tick();
+  assert.deepEqual(leftDuringSend.saved(), saved, "a departed scope keeps the original lookup");
+  assert.equal(leftDuringSend.requests.length, 1);
+
+  const refused = mount();
+  refused.form.dispatchEvent(new Event("submit", {cancelable: true}));
+  refused.requests[0].reject(Object.assign(new Error("Refused"), {
+    status: 503, code: "message_not_sent", notSent: true, retryable: false,
+  }));
+  await tick();
+  assert.equal(refused.requests.length, 1);
+  assert.equal(refused.saved(), null);
+  assert.equal(refused.textarea.value, message, "terminal refusal restores the original draft");
 
   const accepted = new Map(), oldIssue = new Map([[id, saved]]);
   const quota = mount({accepted, issued: oldIssue, failAccepted: true, draft: ""});

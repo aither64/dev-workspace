@@ -1015,6 +1015,78 @@ async function checkProtectedFIFO(page, baseURL, slug) {
   assert.equal(calls.length, 4);
 }
 
+async function checkProtectedRenewableSend(page, baseURL, slug) {
+  const threadId = "a".repeat(32), firstSelector = "c".repeat(64), nextSelector = "d".repeat(64);
+  const oldRead = Promise.withResolvers(), releaseOld = Promise.withResolvers();
+  const submitted = Promise.withResolvers(), refuse = Promise.withResolvers();
+  const calls = [], projection = {"X-Workspace-History-Projection": "public-v1"};
+  let frontier = firstSelector, holdRead = false, working = false;
+  const rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier input"}];
+  page.setDefaultTimeout(5000);
+  await page.clock.install();
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
+  await page.route("**/thread/page**", async route => {
+    if (holdRead) {
+      holdRead = false;
+      oldRead.resolve();
+      await releaseOld.promise;
+      // A different but pre-refusal selector would be mistaken for a fresh
+      // offer if the in-flight Newest result were allowed to apply.
+      return route.fulfill({headers: {...projection, "X-Workspace-Send-Frontier": "f".repeat(64)},
+        json: {threadId, status: "idle", entries: rows, hasOlder: false}}).catch(() => {});
+    }
+    return route.fulfill({headers: {...projection, ...(working ? {} : {"X-Workspace-Send-Frontier": frontier})},
+      json: {threadId, status: working ? "active" : "idle", entries: rows, hasOlder: false}});
+  });
+  await page.route("**/message", async route => {
+    const request = route.request(), body = request.postDataJSON();
+    calls.push({body, selection: request.headers()["x-workspace-send-frontier"]});
+    if (calls.length === 1) {
+      submitted.resolve();
+      await refuse.promise;
+      return route.fulfill({status: 503, json: {code: "message_not_sent", notSent: true, retryable: true}});
+    }
+    working = true;
+    return route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": "event/15/input_received"},
+      json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}});
+  });
+  const draft = page.locator("#message-form textarea"), send = page.locator("#message-send");
+  const receipts = page.locator(pendingRow);
+  const capture = async text => { await draft.fill(text); await send.click(); await expect(draft).toHaveValue(""); };
+  const newest = () => page.evaluate(() => dispatchEvent(new Event("online")));
+  await page.goto(`${baseURL}/${slug}/`);
+  await capture("Renew this input");
+  await submitted.promise;
+  await capture("Renew this input");
+  await capture("Later waiting input");
+  await receipts.filter({hasText: "Renew this input"}).nth(1).getByRole("button", {name: "Drop message", exact: true}).click();
+  await draft.fill("Independent editing draft");
+  holdRead = true;
+  await page.clock.fastForward(500);
+  await newest();
+  await oldRead.promise;
+  refuse.resolve();
+  await expect(receipts.filter({hasText: "Renew this input"})).toHaveAttribute("data-receipt-state", "waiting");
+  await expect(receipts.first().getByRole("button", {name: "Drop message", exact: true})).toBeEnabled();
+  await expect(page.locator("#message-submission-status")).toBeHidden();
+  releaseOld.resolve();
+  await page.clock.fastForward(500);
+  await newest();
+  await expect(receipts).toHaveCount(2);
+  assert.equal(calls.length, 1, "old and unchanged offers cannot renew the head");
+
+  frontier = nextSelector;
+  await page.clock.fastForward(500);
+  await newest();
+  await expect(receipts.first()).toHaveAttribute("data-receipt-state", "accepted");
+  assert.deepEqual(calls, [{body: calls[0].body, selection: firstSelector}, {body: calls[0].body, selection: nextSelector}]);
+  assert.equal(calls[0].body.retry, false);
+  await expect(receipts.filter({hasText: "Later waiting input"})).toHaveAttribute("data-receipt-state", "waiting");
+  await expect(draft).toHaveValue("Independent editing draft");
+  console.log("Mounted renewable nonadmission restores the exact FIFO head and waits for a new Direct offer");
+}
+
 async function checkProtectedToolDisclosures(page, baseURL, slug, withMember = false) {
   const threadId = "a".repeat(32), turnId = "d".repeat(32);
   const timestamp = "2026-01-02T03:04:05Z";
@@ -3257,6 +3329,11 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       try { await checkProtectedToolDisclosures(page, baseURL, protectedSlug, true); }
       finally { await page.close(); }
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "renewable-fifo") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedRenewableSend(page, baseURL, protectedSlug);
       return;
     }
     if (protectedSlug && process.argv[4] === "ordinary-recovery") {
