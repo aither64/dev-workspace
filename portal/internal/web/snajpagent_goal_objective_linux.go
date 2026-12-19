@@ -27,31 +27,23 @@ func (s *Server) readSnajpagentCompactedGoalObjective(ctx context.Context, grant
 	if err != nil || reader == "" {
 		return "", nil, nil, sessionlaunch.ErrHeld
 	}
-	state := read.state
-	cut := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
-	pin, err := ownerlaunch.PinExactHistoryJournal(ctx, dotdir, executable, custody.Owner, group, cut)
+	idle, active, frozen, err := ownerlaunch.PinHistoryJournal(ctx, dotdir, executable, custody.Owner, group)
 	if err != nil {
 		return "", nil, nil, err
 	}
-	closeProof := pin.Close
+	snapshot, observe, closePin := idle.Snapshot, idle.RecheckState, idle.Close
+	if active != nil {
+		snapshot, observe, closePin = active.Snapshot, active.RecheckState, active.Close
+	}
+	closeProof := closePin
 	keep := false
 	defer func() {
 		if !keep {
 			closeProof()
 		}
 	}()
-	matches := func(fresh sessionview.State) bool {
-		return fresh.Sequence == cut.Sequence && fresh.End == cut.End && fresh.SHA256 == cut.SHA256 &&
-			fresh.ActiveGoals.Owner == read.native.Owner && fresh.ActiveGoals.GoalSetRevision == read.native.GoalSetRevision &&
-			fresh.GoalPolicy == read.native.Policy && fresh.AuthDirectory == state.AuthDirectory &&
-			fresh.Provider == state.Provider && fresh.Model == state.Model && fresh.Effort == state.Effort
-	}
-	if !matches(pin.State) {
+	if !sameSnajpagentGoalObjectiveScope(read.state, frozen, read.native) {
 		return "", nil, nil, sessionlaunch.ErrHeld
-	}
-	snapshot, observe := pin.Idle.Snapshot, pin.Idle.RecheckState
-	if pin.Active != nil {
-		snapshot, observe = pin.Active.Snapshot, pin.Active.RecheckState
 	}
 	journal, err := snapshot()
 	if err != nil || journal.Owner != custody.Owner || journal.Executable != executable {
@@ -59,13 +51,14 @@ func (s *Server) readSnajpagentCompactedGoalObjective(ctx context.Context, grant
 	}
 	checkState := func(ctx context.Context) error {
 		fresh, err := observe(ctx)
-		if err != nil || !matches(fresh) {
+		if err != nil || !sameSnajpagentGoalObjectiveScope(frozen, fresh, read.native) {
 			return sessionlaunch.ErrHeld
 		}
 		return ctx.Err()
 	}
-	pinned := snajpagentPinnedHistory{bound: history.Watermark(cut), snapshot: journal, state: pin.State,
-		authDirectory: pin.State.AuthDirectory, idlePin: pin.Idle, activePin: pin.Active, active: pin.Active != nil,
+	cut := history.Watermark{Sequence: frozen.Sequence, End: frozen.End, SHA256: frozen.SHA256}
+	pinned := snajpagentPinnedHistory{bound: cut, snapshot: journal, state: frozen,
+		authDirectory: frozen.AuthDirectory, idlePin: idle, activePin: active, active: active != nil,
 		recheck: checkState}
 	readWitness := func(ctx context.Context) (snajpagentPublicHistoryWitness, error) {
 		return s.readSnajpagentPublicHistoryWitness(ctx, lead, pinned, nil, snajpagentPublicObjectiveStartup)
@@ -81,7 +74,7 @@ func (s *Server) readSnajpagentCompactedGoalObjective(ctx context.Context, grant
 	}
 	closeProof = func() {
 		opened.close()
-		pin.Close()
+		closePin()
 	}
 	inputs, inputSHA, err := readSnajpagentPublicInputs(ctx, lead, pinned.bound, opened.store, nil)
 	if err != nil {
@@ -102,7 +95,7 @@ func (s *Server) readSnajpagentCompactedGoalObjective(ctx context.Context, grant
 		}
 		return checkState(ctx)
 	}
-	value, err := grant.helpers.ReadPublicGoalObjective(ctx, opened.admission, pin, read.native, row)
+	value, err := grant.helpers.ReadPublicGoalObjective(ctx, opened.admission, frozen, read.native, row, checkState)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -111,4 +104,22 @@ func (s *Server) readSnajpagentCompactedGoalObjective(ctx context.Context, grant
 	}
 	keep = true
 	return value, check, closeProof, nil
+}
+
+// sameSnajpagentGoalObjectiveScope allows an unrelated append only while the
+// original turn and selected-goal scope remain open. The passive reader still
+// verifies the originally pinned bytes.
+func sameSnajpagentGoalObjectiveScope(previous, fresh sessionview.State, scope sessionview.GoalReadScope) bool {
+	if fresh.Active != previous.Active || fresh.ActiveTurnID != previous.ActiveTurnID ||
+		fresh.ActiveGoals.Owner != scope.Owner || fresh.ActiveGoals.GoalSetRevision != scope.GoalSetRevision ||
+		fresh.GoalPolicy != scope.Policy || fresh.AuthDirectory != previous.AuthDirectory ||
+		fresh.Provider != previous.Provider || fresh.Model != previous.Model ||
+		fresh.Effort != previous.Effort || fresh.ServiceTier != previous.ServiceTier ||
+		fresh.Schema < previous.Schema || (fresh.Active && fresh.ActiveTurnID == "") {
+		return false
+	}
+	if fresh.Sequence == previous.Sequence && fresh.End == previous.End {
+		return fresh.SHA256 == previous.SHA256
+	}
+	return fresh.Active && fresh.Sequence > previous.Sequence && fresh.End > previous.End
 }
