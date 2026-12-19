@@ -546,6 +546,49 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       assert.equal(message.children.at(-1).children.at(-1).dateTime, newest[0].timestamp);
       fixture.sync.destroy();
     }
+    {
+      const child = "9".repeat(32);
+      const seed = Array.from({length: 104}, (_, index) => ({
+        itemId: `fork/${child}/${index + 1}`,
+        kind: index === 0 || index === 52 ? "userMessage" : "agentMessage",
+        text: `Frozen message ${index + 1}`,
+      }));
+      const childPage = (entries, cursor) => ({...privatePage(entries, cursor), threadId: child});
+      const turnId = "a".repeat(32);
+      const local = pair(110, "b", "Local").map(entry => ({...entry, turnId, turnStatus: "completed"}));
+      let newest = childPage(seed.slice(4), "seed-older");
+      const childView = mountedPaging(cursor => protectedResponse(cursor ? childPage(seed.slice(0, 4)) : newest, tokenA), true);
+      const mounted = childView.elements["transcript-entries"];
+      const visibleMessages = () => mounted.children.map(row => row.firstChild.textContent);
+      assert.equal(await childView.sync.refresh(), true, "the newest ordinal seed page must mount");
+      assert.deepEqual(visibleMessages(), seed.slice(4).map(row => row.text));
+      childView.elements["load-older"].dispatchEvent(new Event("click"));
+      await settle();
+      assert.deepEqual(visibleMessages(), seed.map(row => row.text));
+      assert.equal(await childView.sync.refresh(), true);
+      assert.deepEqual(visibleMessages(), seed.map(row => row.text));
+      newest = childPage([...seed.slice(6), ...local], "after-local");
+      assert.equal(await childView.sync.refresh(), true);
+      assert.deepEqual(visibleMessages(), [...seed, ...local].map(row => row.text));
+      childView.sync.destroy();
+
+      const badPages = [
+        [{...seed[0], itemId: `fork/${"8".repeat(32)}/1`}],
+        [{...seed[0], itemId: `fork/${child}/01`}],
+        [seed[0], seed[2]], [seed[1], seed[0]], [seed[0], seed[0]],
+        [...local, seed[0]], [{...seed[0], text: ""}],
+        ...[{turnId}, {turnStatus: "completed"}, {attachments: []}, {activity: {}},
+          {timestamp: "2026-12-19T00:00:00Z"}].map(fields => [{...seed[0], ...fields}]),
+      ];
+      for (const [invalid, projection] of [...badPages.map(rows => [rows]), [[seed[0]], "public-v1"]]) {
+        const fixture = mountedPaging(() => new Response(JSON.stringify(childPage(invalid)), {
+          headers: projection ? {"X-Workspace-History-Projection": projection} : {},
+        }), true);
+        assert.equal(await fixture.sync.refresh(), false, "invalid or public ordinal rows must not mount");
+        assert.equal(fixture.elements["transcript-entries"].children.length, 0);
+        fixture.sync.destroy();
+      }
+    }
     const later = pair(22, "d", "Later");
     const regressions = [];
     for (const kind of ["older", "repair"]) {
