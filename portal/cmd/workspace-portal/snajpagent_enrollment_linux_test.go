@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -34,7 +35,7 @@ func TestSnajpagentEnrollmentRequiresClosedPairMarker(t *testing.T) {
 }
 
 func TestSnajpagentEnrollmentPinsSelectedAuthority(t *testing.T) {
-	for _, mode := range []string{"exact", "unproved", "withdrawn registry", "stale authority", "changed binary", "changed profile"} {
+	for _, mode := range []string{"exact", "unproved", "withdrawn registry", "stale authority", "changed binary", "changed profile", "child deadline"} {
 		t.Run(mode, func(t *testing.T) {
 			root, dir := t.TempDir(), enrollmentFixtureDirectory(t)
 			marker := filepath.Join(root, "invoked")
@@ -53,6 +54,9 @@ func TestSnajpagentEnrollmentPinsSelectedAuthority(t *testing.T) {
 					authChecks++
 					if mode == "stale authority" {
 						return errors.New("private-fixture-canary")
+					}
+					if mode == "child deadline" && authChecks == 3 {
+						return fmt.Errorf("private-fixture-canary: %w", context.DeadlineExceeded)
 					}
 					if mode == "changed profile" && authChecks == 3 {
 						replacement := options.hostProfile + ".new"
@@ -107,6 +111,10 @@ func TestSnajpagentEnrollmentPinsSelectedAuthority(t *testing.T) {
 				}
 			} else if got != portalweb.EnrollmentUnknown || !errors.Is(err, errSnajpagentEnrollment) {
 				t.Fatalf("stale sample = %q, %v", got, err)
+			}
+			if errors.Is(err, context.DeadlineExceeded) != (mode == "child deadline") ||
+				err != nil && strings.Contains(err.Error(), "private-fixture-canary") {
+				t.Fatal("authority refusal did not retain only the observed deadline")
 			}
 			_, err = os.Stat(marker)
 			if mode == "stale authority" || mode == "changed binary" {
@@ -218,12 +226,31 @@ func TestSnajpagentEnrollmentRejectsRevokedOrReplacedScope(t *testing.T) {
 			if got != portalweb.EnrollmentUnknown || !errors.Is(err, errSnajpagentEnrollment) {
 				t.Fatalf("observation = %q, %v", got, err)
 			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("withdrawal, identity loss or cancellation reported a deadline")
+			}
 			_, err = os.Stat(marker)
 			wantInvocation := mode == "after" || mode == "directory swap" || mode == "context"
 			if wantInvocation && err != nil || !wantInvocation && !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("helper spawn want %t, stat returned %v", wantInvocation, err)
 			}
 		})
+	}
+}
+
+func TestSnajpagentEnrollmentPinRejectsExpiredOpenPhase(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	pin, err := pinSnajpagentEnrollment(ctx, "", enrollmentFixtureDirectory(t), uint32(os.Geteuid()), func(phase context.Context) error {
+		<-phase.Done()
+		return nil
+	})
+	if pin != nil {
+		pin.Close()
+		t.Fatal("returned an enrollment pin after the open phase expired")
+	}
+	if ctx.Err() != nil || !errors.Is(err, errSnajpagentEnrollment) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired local open phase = %v, caller = %v", err, ctx.Err())
 	}
 }
 
@@ -253,13 +280,55 @@ func TestSnajpagentEnrollmentPinRejectsReplacedDirectoryAfterSample(t *testing.T
 	}
 }
 
+func TestSnajpagentEnrollmentAllowsBoundedSlowObservation(t *testing.T) {
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []string{"one-shot", "pinned"} {
+		t.Run(entry, func(t *testing.T) {
+			t.Parallel()
+			dir := enrollmentFixtureDirectory(t)
+			invocations := filepath.Join(t.TempDir(), "invocations")
+			helper := writeEnrollmentHelper(t, fmt.Sprintf("printf 'observed\\n' >> %q\n%q 2.2\nprintf 'enrollment-v1 expired\\n'", invocations, sleep))
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			checks := 0
+			admit := func(ctx context.Context) error {
+				checks++
+				return ctx.Err()
+			}
+			var state portalweb.EnrollmentState
+			var err error
+			if entry == "one-shot" {
+				state, err = observeSnajpagentEnrollment(ctx, helper, dir, uint32(os.Geteuid()), admit)
+			} else {
+				pin, openErr := pinSnajpagentEnrollment(ctx, helper, dir, uint32(os.Geteuid()), admit)
+				if openErr != nil {
+					t.Fatal(openErr)
+				}
+				defer pin.Close()
+				state, err = pin.Sample(ctx)
+			}
+			if state != portalweb.EnrollmentExpired || err != nil || checks != 3 {
+				t.Errorf("delayed observation = %q, %v with %d authority checks", state, err, checks)
+			}
+			calls, err := os.ReadFile(invocations)
+			if err != nil || string(calls) != "observed\n" {
+				t.Fatal("expected exactly one native helper invocation")
+			}
+		})
+	}
+}
+
 func TestSnajpagentEnrollmentHonorsShortParentDeadline(t *testing.T) {
 	dir := enrollmentFixtureDirectory(t)
 	// No command or account operation outside this synthetic process.
 	helper := writeEnrollmentHelper(t, "while :; do :; done")
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	if state, err := observeSnajpagentEnrollment(ctx, helper, dir, uint32(os.Geteuid()), func(context.Context) error { return nil }); state != portalweb.EnrollmentUnknown || !errors.Is(err, errSnajpagentEnrollment) {
+	state, err := observeSnajpagentEnrollment(ctx, helper, dir, uint32(os.Geteuid()), func(context.Context) error { return nil })
+	if state != portalweb.EnrollmentUnknown || !errors.Is(err, errSnajpagentEnrollment) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("deadline = %q, %v", state, err)
 	}
 	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
