@@ -64,14 +64,15 @@ func (d snajpagentGoalDirectory) MutateGoalDirectory(ctx context.Context, id bac
 	if read.state.Active && change.Action != backend.GoalPause {
 		return zero, backend.ErrGoalEditBusy
 	}
+	var objective snajpagentGoalFieldProof
 	if change.Action == backend.GoalEdit {
-		before, err := read.client.ReadGoalField(ctx, read.native, change.ID, sessionview.GoalObjective)
+		wait, cancel := context.WithTimeout(ctx, snajpagentSnapshotTimeout)
+		objective, err = d.readGoalField(wait, read, change.ID, backend.GoalDirectoryObjective, permit)
+		cancel()
 		if err != nil {
-			return zero, snajpagentGoalReadError(err)
+			return zero, err
 		}
-		if !backend.GoalDirectoryObjective.Valid(before) || permit(ctx) != nil {
-			return zero, backend.ErrGoalUnavailable
-		}
+		defer objective.release()
 	}
 	requestID, err := snajpagentGoalRequestID()
 	if err != nil {
@@ -91,13 +92,27 @@ func (d snajpagentGoalDirectory) MutateGoalDirectory(ctx context.Context, id bac
 			request.Budget.Tokens = uint64(*change.TokenBudget.Value)
 		}
 	}
+	if objective.check != nil && objective.check(ctx) != nil {
+		return zero, backend.ErrGoalUnavailable
+	}
+	if d.checkOriginalIdle && change.Action != backend.GoalPause {
+		if err := read.checkMutationReady(ctx); err != nil {
+			return zero, err
+		}
+	}
+	if err := permit(ctx); err != nil {
+		return zero, err
+	}
 	controller, err := read.client.AcquireController(ctx)
 	if errors.Is(err, sessionview.ErrControllerBusy) {
 		return zero, backend.ErrGoalEditBusy
 	}
-	if err != nil || permit(ctx) != nil {
+	if err != nil || permit(ctx) != nil || objective.check != nil && objective.check(ctx) != nil {
 		return zero, backend.ErrGoalUnavailable
 	}
+	// The edit may advance the goal revision. Its receipt uses the existing
+	// publication admission, independent of the now consumed read proof.
+	objective.release()
 	receipt, err := issueSnajpagentGoal(ctx, read.client, controller, request, d.connect, read.check)
 	if err != nil {
 		if errors.Is(err, sessionview.ErrInvalidInput) || errors.Is(err, sessionview.ErrUnsupported) {
@@ -126,4 +141,35 @@ func (d snajpagentGoalDirectory) MutateGoalDirectory(ctx context.Context, id bac
 	}
 	return backend.GoalDirectoryMutationResult{ID: receipt.GoalID,
 		Scope: d.observationAt(receipt.GoalSetRevision, read.state.GoalPolicy)}, nil
+}
+
+// A failed idle retained B lead still looks idle in STATE. This passive check
+// observes the native failure latch without taking a Send generation. Choose
+// one request shape using the exact first accounting page at this revision.
+func (read snajpagentGoalRead) checkMutationReady(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, snajpagentSnapshotTimeout)
+	defer cancel()
+	page, err := read.client.ReadGoalAccountingPage(ctx, read.native, nil)
+	if err != nil {
+		return snajpagentGoalReadError(err)
+	}
+	watermark := sessionview.DirectWatermark{Sequence: read.state.Sequence, End: read.state.End, SHA256: read.state.SHA256}
+	if len(page.Goals) == 0 {
+		if page.Next != nil || read.state.ActiveGoals.ActiveGoalCount != 0 {
+			return backend.ErrGoalUnavailable
+		}
+		err = read.client.SnapshotReady(ctx, watermark)
+	} else {
+		err = read.client.GoalSnapshotReady(ctx, watermark, read.native.GoalSetRevision)
+	}
+	switch {
+	case err == nil:
+		return ctx.Err()
+	case errors.Is(err, sessionview.ErrSnapshotBusy):
+		return backend.ErrGoalEditBusy
+	case errors.Is(err, sessionview.ErrSnapshotConflict):
+		return backend.ErrGoalStale
+	default:
+		return backend.ErrGoalUnavailable
+	}
 }
