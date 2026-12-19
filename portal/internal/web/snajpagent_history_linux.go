@@ -1329,7 +1329,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		data.CommunicationScope = PiConversationScope(lead.audience.handle.Conversation)
 	}
 	if trackingErr == nil {
-		data.RepositoryCount = s.snajpagentRepositoryCount(ctx, summary)
+		s.loadSnajpagentRepositoryPage(ctx, &data)
 		s.setSnajpagentLifecyclePage(ctx, &data, summary)
 	}
 	s.render(transport, "session", data)
@@ -1384,7 +1384,7 @@ func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *ht
 		MaxMessageBytes: session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
 		Session: &summary, BaseURL: s.config.BaseURL,
 	}
-	data.RepositoryCount = s.snajpagentRepositoryCount(ctx, &summary)
+	s.loadSnajpagentRepositoryPage(ctx, &data)
 	s.setSnajpagentLifecyclePage(ctx, &data, &summary)
 	s.setSnajpagentArchivedTeamPage(ctx, req, &data, archived)
 	s.render(transport, "session", data)

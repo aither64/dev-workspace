@@ -15,71 +15,75 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
-func TestSnajpagentRepositoryCountInterruptionKeepsHistoryGrant(t *testing.T) {
-	for _, mode := range []string{"browser cancellation", "navigation deadline", "tracking refresh", "authority loss"} {
-		t.Run(mode, func(t *testing.T) {
-			f := newProtectedHistoryFixture(t, true, false)
-			var checkCount func(context.Context) error
-			f.openMounted(t, func(ctx context.Context) error {
-				if checkCount != nil {
-					return checkCount(ctx)
-				}
-				return ctx.Err()
-			}, func(context.Context) error { return nil })
-			token := f.mountedLanding(t)
-			slug := f.audience.receipt.Slug
-			path := f.config.BaseURL + "/api/sessions/" + slug + "/details?section=repository-count"
-			count := func(ctx context.Context) (int, string, bool) {
-				req := httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil)
-				req.Header.Set(snajpagentConversationScopeHeader, token)
-				w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
-				aborted := recordProtectedHistoryAbort(f.server.Handler(), w, req)
-				return w.Code, w.Body.String(), aborted
-			}
-			checkReply := func(ctx context.Context, status int, code string) {
-				t.Helper()
-				got, body, aborted := count(ctx)
-				if aborted || got != status || !strings.Contains(body, code) || strings.Contains(body, "repositoryCountSnapshot") {
-					t.Errorf("interrupted count: %d %q, aborted=%t", got, body, aborted)
-				}
-			}
-			switch mode {
-			case "browser cancellation":
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				checkCount = func(ctx context.Context) error {
-					cancel()
-					return ctx.Err()
-				}
-				if _, body, _ := count(ctx); body != "" {
-					t.Errorf("cancelled count wrote a response: %q", body)
-				}
-			case "navigation deadline":
-				synctest.Test(t, func(t *testing.T) {
-					checkCount = func(ctx context.Context) error {
-						<-ctx.Done()
+func TestSnajpagentRepositoryDetailsInterruptionKeepsHistoryGrant(t *testing.T) {
+	for _, query := range []string{snajpagentRepositoryCountQuery, snajpagentRepositoriesQuery} {
+		t.Run(query, func(t *testing.T) {
+			for _, mode := range []string{"browser cancellation", "navigation deadline", "tracking refresh", "authority loss"} {
+				t.Run(mode, func(t *testing.T) {
+					f := newProtectedHistoryFixture(t, true, false)
+					var checkRepositoryRead func(context.Context) error
+					f.openMounted(t, func(ctx context.Context) error {
+						if checkRepositoryRead != nil {
+							return checkRepositoryRead(ctx)
+						}
 						return ctx.Err()
+					}, func(context.Context) error { return nil })
+					token := f.mountedLanding(t)
+					slug := f.audience.receipt.Slug
+					path := f.config.BaseURL + "/api/sessions/" + slug + "/details?" + query
+					read := func(ctx context.Context) (int, string, bool) {
+						req := httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+						req.Header.Set(snajpagentConversationScopeHeader, token)
+						w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+						aborted := recordProtectedHistoryAbort(f.server.Handler(), w, req)
+						return w.Code, w.Body.String(), aborted
 					}
-					checkReply(t.Context(), http.StatusServiceUnavailable, "navigation_unavailable")
+					checkReply := func(ctx context.Context, status int, code string) {
+						t.Helper()
+						got, body, aborted := read(ctx)
+						if aborted || got != status || !strings.Contains(body, code) || strings.Contains(body, "repositoryCountSnapshot") || strings.Contains(body, "repositoriesHTML") {
+							t.Errorf("interrupted repository read: %d %q, aborted=%t", got, body, aborted)
+						}
+					}
+					switch mode {
+					case "browser cancellation":
+						ctx, cancel := context.WithCancel(t.Context())
+						defer cancel()
+						checkRepositoryRead = func(ctx context.Context) error {
+							cancel()
+							return ctx.Err()
+						}
+						if _, body, _ := read(ctx); body != "" {
+							t.Errorf("cancelled repository read wrote a response: %q", body)
+						}
+					case "navigation deadline":
+						synctest.Test(t, func(t *testing.T) {
+							checkRepositoryRead = func(ctx context.Context) error {
+								<-ctx.Done()
+								return ctx.Err()
+							}
+							checkReply(t.Context(), http.StatusServiceUnavailable, "navigation_unavailable")
+						})
+					case "tracking refresh":
+						manifest := filepath.Join(f.config.Workspace, "work", slug, session.ManifestName)
+						modified := time.Now()
+						checkRepositoryRead = func(context.Context) error {
+							modified = modified.Add(time.Second)
+							return os.Chtimes(manifest, modified, modified)
+						}
+						checkReply(t.Context(), http.StatusServiceUnavailable, "navigation_unavailable")
+					case "authority loss":
+						checkRepositoryRead = func(context.Context) error { return errors.New("fixture admission withdrawn") }
+						checkReply(t.Context(), http.StatusNotFound, "conversation_scope_retired")
+					}
+					checkRepositoryRead = nil
+					history := f.mountedRequest(t, f.path, token, nil)
+					if mode == "authority loss" {
+						assertProtectedHistoryHeld(t, history.ResponseRecorder)
+					} else {
+						assertProtectedHistoryPage(t, history, f)
+					}
 				})
-			case "tracking refresh":
-				manifest := filepath.Join(f.config.Workspace, "work", slug, session.ManifestName)
-				modified := time.Now()
-				checkCount = func(context.Context) error {
-					modified = modified.Add(time.Second)
-					return os.Chtimes(manifest, modified, modified)
-				}
-				checkReply(t.Context(), http.StatusServiceUnavailable, "navigation_unavailable")
-			case "authority loss":
-				checkCount = func(context.Context) error { return errors.New("fixture admission withdrawn") }
-				checkReply(t.Context(), http.StatusNotFound, "conversation_scope_retired")
-			}
-			checkCount = nil
-			history := f.mountedRequest(t, f.path, token, nil)
-			if mode == "authority loss" {
-				assertProtectedHistoryHeld(t, history.ResponseRecorder)
-			} else {
-				assertProtectedHistoryPage(t, history, f)
 			}
 		})
 	}
@@ -121,6 +125,8 @@ func TestSnajpagentProtectedNavigationRoutes(t *testing.T) {
 	cache.discoveryAt = time.Now()
 	cache.discoveryMu.Unlock()
 	assert("/"+slug+"/", "", 200, "Repositories (1)")
+	assert("/"+slug+"/", "", 200, "<h3>fixture-project</h3>")
+	assert(api+"/details?section=repositories", strings.Repeat("b", 64), 404, "conversation_scope_retired")
 	assert(api+"/details?section=repository-count", token, 200, `"repositoryCountSnapshot":{"value":1,"known":true`)
 	cache.discoveryMu.Lock()
 	cache.discoveryErr = errors.New("fixture discovery unavailable")

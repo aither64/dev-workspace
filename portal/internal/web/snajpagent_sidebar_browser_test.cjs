@@ -20,13 +20,61 @@ const {chromium, expect} = require("@playwright/test");
     await page.route("**/sidebar-fixture/thread/page", route => route.fulfill({
       json: {threadId: "sidebar-thread", status: "idle", entries: [], hasOlder: false, olderCursor: null},
     }));
+    const listPath = "/api/sessions/sidebar-fixture/details?section=repositories";
+    const readCount = path => routes.filter(seen => seen === path).length;
+    const instantCards = async (slug, detailsPath, compareOrdinary) => {
+      let releaseReview, releaseDetails;
+      const reviewGate = new Promise(resolve => { releaseReview = resolve; });
+      const detailsGate = new Promise(resolve => { releaseDetails = resolve; });
+      const reviewModule = "**/static/repository-review.js?*";
+      const ordinaryDetails = `**${detailsPath}`;
+      const holdReview = async route => {
+        await reviewGate;
+        await route.continue();
+      };
+      const holdDetails = async route => {
+        await detailsGate;
+        await route.continue();
+      };
+      await page.route(reviewModule, holdReview);
+      if (compareOrdinary) await page.route(ordinaryDetails, holdDetails);
+      const repositories = page.locator("#session-tab-repositories");
+      const card = page.locator("#repositories [data-repository-name=fixture-app]");
+      await expect(card).toBeHidden();
+      const reads = readCount(detailsPath);
+      try {
+        try {
+          await Promise.all([page.waitForRequest(reviewModule), repositories.click()]);
+          // The card is visible while the module and any ordinary details refresh are held.
+          assert(await card.isVisible(), `${slug} waited before painting its first list`);
+        } finally {
+          releaseReview();
+          await page.unroute(reviewModule, holdReview);
+        }
+        await expect(page.locator("#repositories .repository-overview")).toBeVisible();
+        const firstCard = await card.elementHandle();
+        await page.getByRole("tab", {name: "Handoff", exact: true}).click();
+        await expect(card).toBeHidden();
+        await repositories.click();
+        assert(await card.isVisible(), `${slug} waited before painting its warm list`);
+        assert(await firstCard.evaluate(node => node === document.querySelector("#repositories [data-repository-name=fixture-app]")));
+        if (!compareOrdinary) assert.equal(readCount(detailsPath), reads, `${slug} repeated the scoped list read`);
+      } finally {
+        releaseDetails();
+        if (compareOrdinary) await page.unroute(ordinaryDetails, holdDetails);
+      }
+    };
+    const initialCount = page.waitForResponse(reply => new URL(reply.url()).pathname + new URL(reply.url()).search === countPath);
     await page.goto(`${process.argv[2]}/sidebar-fixture/`);
+    await initialCount;
     const team = page.getByRole("tab", {name: "Team (2)", exact: true});
     await expect(team).toBeVisible();
     const repositories = page.locator("#session-tab-repositories");
     const count = repositories.locator(".rail-label");
     await expect(count).toHaveText("Repositories (3)");
-    assert.equal(routes.filter(path => path === countPath).length, 1);
+    assert.equal(readCount(countPath), 1);
+    await instantCards("Snajpagent", listPath);
+    await page.getByRole("tab", {name: "Handoff", exact: true}).click();
     const latestCount = async (state, expected, reads) => {
       await page.setExtraHTTPHeaders({"X-Fixture-Repository-Count": state});
       const response = page.waitForResponse(reply => new URL(reply.url()).pathname + new URL(reply.url()).search === countPath &&
@@ -35,9 +83,9 @@ const {chromium, expect} = require("@playwright/test");
       await response;
       await expect(count).toHaveText(`Repositories (${expected})`);
       await expect(page.locator("#repositories")).toBeHidden();
-      await expect(page.locator("#repositories")).toBeEmpty();
-      assert.equal(routes.filter(path => path === countPath).length, reads);
-      assert.equal(routes.filter(path => path.endsWith("/details?section=repositories")).length, 0);
+      await expect(page.locator("#repositories [data-repository-name=fixture-app]")).toBeHidden();
+      assert.equal(readCount(countPath), reads);
+      assert.equal(readCount(listPath), 0);
     };
     await latestCount("added", "4", 2);
     await latestCount("removed", "2", 3);
@@ -56,9 +104,12 @@ const {chromium, expect} = require("@playwright/test");
     await expect.poll(() => page.evaluate(() => window.fixtureCopied)).toBe("https://workspace.example/sidebar-fixture/");
     await team.click();
     await expect(page.getByRole("tab", {name: "Team (3)", exact: true})).toBeVisible();
+    await page.setExtraHTTPHeaders({"X-Fixture-Repository-List": "changed"});
     await repositories.click();
+    await expect(page.locator("#repositories [data-repository-name=fixture-successor]")).toBeVisible();
+    await expect(page.locator("#repositories [data-repository-name=fixture-app]")).toHaveCount(0);
     await expect(page.getByRole("tab", {name: "Repositories (3)", exact: true})).toBeVisible();
-    assert.equal(routes.filter(path => path.endsWith("/details?section=repositories")).length, 1);
+    assert.equal(readCount(listPath), 1);
     assert.equal(routes.filter(path => path.endsWith("/team")).length, 1);
     await page.setExtraHTTPHeaders({"X-Fixture-Limits": "unavailable"});
     await page.reload();
@@ -69,7 +120,9 @@ const {chromium, expect} = require("@playwright/test");
     await page.goto(`${process.argv[2]}/sidebar-codex-fixture/`);
     await expect(page.getByRole("tab", {name: "Repositories (2)", exact: true})).toBeVisible();
     await expect(page.locator("#repositories")).toBeHidden();
-    assert.equal(routes.filter(path => path.includes("/sidebar-codex-fixture/details?section=repository-count")).length, 0);
+    assert.equal(readCount("/api/sessions/sidebar-codex-fixture/details?section=repository-count"), 0);
+    await instantCards("Codex", "/api/sessions/sidebar-codex-fixture/details", true);
+    console.log("Both backends painted real cards without waiting for details or the review module. Fresh Snajpagent entries used zero list GETs.");
   } finally {
     await browser.close();
   }

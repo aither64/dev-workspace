@@ -132,6 +132,11 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 	s := newTestServer(t)
 	scope, teamScope := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	portal := s.Handler()
+	repositories := []session.Repository{
+		{Name: "fixture-app", Project: "fixture-app", Branch: "fixture"},
+		{Name: "fixture-tools", Project: "fixture-tools", Branch: "fixture"},
+		{Name: "fixture-web", Project: "fixture-web", Branch: "fixture"},
+	}
 	browser := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/sidebar-fixture/":
@@ -140,7 +145,8 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 				BaseURL: "https://workspace.example", SessionBackend: "snajpagent", ProtectedLead: true,
 				ProtectedPaging: true, ProtectedTurns: true, ProtectedNavigation: true, ProtectedTeam: true, TeamOperatorScope: teamScope,
 				ConversationScope: scope, TeamCount: countSnapshot{Known: true, Value: 2},
-				RepositoryCount: countSnapshot{Known: true, Value: 1},
+				RepositoryCount: countSnapshot{Known: true, Value: len(repositories)},
+				Repositories:    s.repository.Skeleton("sidebar-fixture", repositories, false),
 				TeamView:        &teamManagementView{Rows: []teamMemberView{{Address: "lead"}}},
 			})
 		case "/sidebar-codex-fixture/":
@@ -148,9 +154,21 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 				Session: &session.Summary{Manifest: session.Manifest{Slug: "sidebar-codex-fixture", Codex: session.Codex{ThreadID: "sidebar-thread"}}},
 				BaseURL: "https://workspace.example", SessionBackend: "codex", SelectedThreadID: "sidebar-thread",
 				HasConversation: true, ConversationReady: true,
+				Repositories: s.repository.Skeleton("sidebar-codex-fixture", repositories[:2], false),
 			})
 		case "/api/sessions/sidebar-codex-fixture/details":
-			s.writeJSON(w, http.StatusOK, map[string]any{"repositoriesHTML": "", "repositoryCount": 2})
+			fixture := &session.Summary{Manifest: session.Manifest{Slug: "sidebar-codex-fixture"}}
+			var list strings.Builder
+			if err := s.templates.ExecuteTemplate(&list, "repositories", pageData{
+				Session: fixture, Repositories: s.repository.Skeleton(fixture.Slug, repositories[:2], false),
+			}); err != nil {
+				http.Error(w, "fixture render failed", http.StatusInternalServerError)
+				return
+			}
+			s.writeJSON(w, http.StatusOK, map[string]any{"repositoriesHTML": list.String(), "repositoryCount": 2})
+		case "/api/sessions/sidebar-fixture/repository-states", "/api/sessions/sidebar-fixture/repository-histories",
+			"/api/sessions/sidebar-codex-fixture/repository-states", "/api/sessions/sidebar-codex-fixture/repository-histories":
+			s.writeJSON(w, http.StatusOK, map[string]any{"repositories": []any{}})
 		case "/api/sessions/sidebar-fixture/provider-limits", "/api/sessions/sidebar-fixture/details":
 			if r.Method != http.MethodGet || r.Header.Get(snajpagentConversationScopeHeader) != scope {
 				http.NotFound(w, r)
@@ -184,7 +202,23 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 				http.NotFound(w, r)
 				return
 			}
-			s.writeJSON(w, http.StatusOK, map[string]any{"conversationScope": scope, "repositoriesHTML": "", "repositoryCount": 3})
+			current := repositories
+			if r.Header.Get("X-Fixture-Repository-List") == "changed" {
+				current = []session.Repository{
+					{Name: "fixture-successor", Project: "fixture-successor", Branch: "fixture"},
+					repositories[1], repositories[2],
+				}
+			}
+			summary := &session.Summary{Manifest: session.Manifest{Slug: "sidebar-fixture"}}
+			var list strings.Builder
+			if err := s.templates.ExecuteTemplate(&list, "repositories", pageData{
+				Session: summary, Repositories: s.repository.Skeleton(summary.Slug, current, false),
+			}); err != nil {
+				http.Error(w, "fixture render failed", http.StatusInternalServerError)
+				return
+			}
+			s.writeJSON(w, http.StatusOK, map[string]any{"conversationScope": scope,
+				"repositoriesHTML": list.String(), "repositoryCount": len(current)})
 		case "/api/sessions/sidebar-fixture/team":
 			if r.Method != http.MethodGet || r.Header.Get(SnajpagentTeamScopeHeader) != teamScope {
 				http.NotFound(w, r)

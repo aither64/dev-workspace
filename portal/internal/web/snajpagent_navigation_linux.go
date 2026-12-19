@@ -13,7 +13,10 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 )
 
-const snajpagentRepositoryCountQuery = "section=repository-count"
+const (
+	snajpagentRepositoriesQuery    = "section=repositories"
+	snajpagentRepositoryCountQuery = "section=repository-count"
+)
 
 var errSnajpagentNavigationScopeChanged = errors.New("protected navigation scope changed")
 
@@ -24,7 +27,7 @@ func (s *Server) dispatchSnajpagentNavigation(w http.ResponseWriter, r *http.Req
 	bookmark := route == "file/download"
 	switch route {
 	case "details":
-		if r.URL.RawQuery != "section=repositories" && r.URL.RawQuery != snajpagentRepositoryCountQuery {
+		if r.URL.RawQuery != snajpagentRepositoriesQuery && r.URL.RawQuery != snajpagentRepositoryCountQuery {
 			return false
 		}
 	case "provider-limits":
@@ -95,11 +98,11 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 
 	ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
 	defer cancel()
-	countOnly := req.Method == http.MethodGet && req.URL.EscapedPath() == "/api/sessions/"+slug+"/details" &&
-		req.URL.RawQuery == snajpagentRepositoryCountQuery
-	countUnavailable := func(err error) bool {
+	repositoryDetails := req.Method == http.MethodGet && req.URL.EscapedPath() == "/api/sessions/"+slug+"/details" &&
+		(req.URL.RawQuery == snajpagentRepositoryCountQuery || req.URL.RawQuery == snajpagentRepositoriesQuery)
+	repositoryDetailsUnavailable := func(err error) bool {
 		// Interruptions and missing tracking evidence cannot establish scope loss.
-		if !countOnly || errors.Is(err, errSnajpagentHistoryAuthority) || errors.Is(err, errSnajpagentNavigationScopeChanged) {
+		if !repositoryDetails || errors.Is(err, errSnajpagentHistoryAuthority) || errors.Is(err, errSnajpagentNavigationScopeChanged) {
 			return false
 		}
 		if req.Context().Err() == nil {
@@ -163,7 +166,7 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 		switch {
 		case errors.Is(err, errSnajpagentHistoryAuthority):
 			runtime.clearHistoryGrants(order, false)
-		case !scopeChanged && countUnavailable(err):
+		case !scopeChanged && repositoryDetailsUnavailable(err):
 			return true
 		case errors.Is(err, errSnajpagentHistoryBusy):
 			refuse(http.StatusServiceUnavailable, "navigation_unavailable")
@@ -195,7 +198,7 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 		return recheck(ctx)
 	}
 	if err := verify(ctx); err != nil {
-		if !countUnavailable(err) {
+		if !repositoryDetailsUnavailable(err) {
 			retired()
 		}
 		return true
@@ -222,27 +225,36 @@ func readySnajpagentNavigationTracking(lead *snajpagentHistoryLead) (*session.Su
 	return tracking, nil
 }
 
-func (s *Server) snajpagentRepositoryCount(ctx context.Context, summary *session.Summary) countSnapshot {
+func (s *Server) snajpagentRepositoryInventory(ctx context.Context, summary *session.Summary) ([]session.Repository, error) {
 	if summary.Archived {
-		return countSnapshot{Known: true, Value: len(summary.Repositories)}
+		return summary.Repositories, nil
 	}
-	repositories, err := s.activeRepositories(ctx, summary)
+	return s.activeRepositories(ctx, summary)
+}
+
+func (s *Server) snajpagentRepositoryCount(ctx context.Context, summary *session.Summary) countSnapshot {
+	repositories, err := s.snajpagentRepositoryInventory(ctx, summary)
 	return countSnapshot{Known: err == nil, Value: len(repositories)}
 }
 
-func (s *Server) snajpagentRepositories(w http.ResponseWriter, r *http.Request, summary *session.Summary, scope string) {
-	view := *summary
-	var err error
-	if !view.Archived {
-		view.Repositories, err = s.activeRepositories(r.Context(), summary)
+func (s *Server) loadSnajpagentRepositoryPage(ctx context.Context, data *pageData) {
+	repositories, err := s.snajpagentRepositoryInventory(ctx, data.Session)
+	if err != nil {
+		return
 	}
+	data.RepositoryCount = countSnapshot{Known: true, Value: len(repositories)}
+	data.Repositories = s.repository.Skeleton(data.Session.Slug, repositories, data.Session.Archived)
+}
+
+func (s *Server) snajpagentRepositories(w http.ResponseWriter, r *http.Request, summary *session.Summary, scope string) {
+	repositories, err := s.snajpagentRepositoryInventory(r.Context(), summary)
 	if err != nil {
 		s.writeReviewError(w, summary, err)
 		return
 	}
-	statuses := s.repository.Skeleton(view.Slug, view.Repositories, view.Archived)
+	statuses := s.repository.Skeleton(summary.Slug, repositories, summary.Archived)
 	var fragment strings.Builder
-	if err := s.templates.ExecuteTemplate(&fragment, "repositories", pageData{Session: &view, Repositories: statuses}); err != nil {
+	if err := s.templates.ExecuteTemplate(&fragment, "repositories", pageData{Session: summary, Repositories: statuses}); err != nil {
 		s.writeReviewError(w, summary, err)
 		return
 	}

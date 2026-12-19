@@ -102,7 +102,9 @@
       {{end}}
       {{if .ProtectedNavigation}}
       {{template "session-handoff" .}}
-      <section id="repositories" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-repositories"></section>
+      <section id="repositories" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-repositories">
+        {{if .RepositoryCount.Known}}{{template "repositories" .}}{{end}}
+      </section>
       {{template "session-files-panel" .}}
       {{end}}
       {{template "protected-session-settings" .}}

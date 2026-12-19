@@ -2675,51 +2675,87 @@
     };
     const files = mountSessionFiles({slug, client: createSessionClient(slug, scopedRequest), current});
     const reads = createReadScope(), countReads = createReadScope();
-    let review = null, loading = null, countRead = null, countStarted = -Infinity, inPage = true;
+    let review = null, reviewLoading = null, reviewSuspended = false;
+    let listRead = null, countRead = null, countStarted = -Infinity, inPage = true;
     const tab = page.querySelector('[data-session-tab="repositories"]');
-    let repositoryCount = resourceCountPresentation({known: tab?.dataset.repositoryCountKnown === "true",
-      value: Number(tab?.dataset.repositoryCountValue)});
+    const initialCount = {known: tab?.dataset.repositoryCountKnown === "true",
+      value: Number(tab?.dataset.repositoryCountValue)};
+    const initialList = initialCount.known && element.querySelector(".repo-grid");
+    let listCount = initialList ? initialCount.value : null;
+    let listAt = initialList ? Date.now() : -Infinity;
+    let repositoryCount = resourceCountPresentation(initialCount);
     const updateCount = snapshot => {
+      if (snapshot?.known === true && snapshot.value !== listCount) listAt = -Infinity;
       repositoryCount = updateRailCount(page, "repositories", "Repositories", snapshot, repositoryCount);
     };
-    const active = () => inPage && current() && element.classList.contains("active");
-    const clear = () => {
-      reads.pause(); loading = null;
-      review?.destroy(); review = null;
+    const selected = () => element.classList.contains("active");
+    const active = () => inPage && !page.hidden && current() && selected();
+    const discardList = () => {
+      listAt = -Infinity; listCount = null;
+      review?.destroy(); review = null; reviewSuspended = false;
       element.replaceChildren();
     };
-    const sync = async () => {
-      if (!active()) { clear(); return; }
-      if (review || loading) return;
-      reads.resume();
-      const read = reads.begin(assets.refreshPolicy.detailsDeadlineMs);
-      loading = read;
-      try {
-        const payload = await scopedRequest(`${apiPath(slug, "details")}?section=repositories`, {signal: read.signal});
-        if (!active() || !read.isCurrent()) return;
-        if (payload?.conversationScope !== scope || typeof payload.repositoriesHTML !== "string") {
-          throw new Error("Session navigation is unavailable.");
-        }
-        const module = await import("/static/repository-review.js?v=13");
-        if (!active() || !read.isCurrent()) return;
-        element.innerHTML = payload.repositoriesHTML;
-        updateCount({known: true, value: payload.repositoryCount});
+    const suspend = () => {
+      reads.pause(); listRead = null;
+      if (review && !reviewSuspended) {
+        review.suspend(); reviewSuspended = true;
+      }
+    };
+    const showError = error => {
+      element.querySelector(":scope > [data-repository-load-error]")?.remove();
+      const notice = page.createElement("p");
+      notice.className = "notice warning"; notice.textContent = error.message;
+      notice.setAttribute("data-repository-load-error", "");
+      element.prepend(notice);
+    };
+    const loadReview = () => {
+      if (review || reviewLoading) return;
+      reviewLoading = import("/static/repository-review.js?v=13").then(module => {
+        if (!active() || listCount === null) return;
         review = module.mount({slug, element, requestReview: scopedRequest, createCopyButton: assets.createCopyButton,
           nonce: page.querySelector('meta[name="style-nonce"]')?.content || ""});
-      } catch (error) {
-        if (active() && read.isCurrent()) {
-          const notice = page.createElement("p");
-          notice.className = "notice warning"; notice.textContent = error.message;
-          element.replaceChildren(notice);
+      }).catch(error => {
+        if (active()) showError(error);
+      }).finally(() => { reviewLoading = null; });
+    };
+    const sync = async () => {
+      if (!current()) { suspend(); discardList(); return; }
+      if (!active()) { suspend(); return; }
+      if (reviewSuspended) { reviewSuspended = false; review.resume(); }
+      if (listCount !== null) loadReview();
+      if (listRead || Date.now() - listAt < assets.refreshPolicy.detailsMs) return;
+
+      reads.resume();
+      const read = reads.begin(assets.refreshPolicy.detailsDeadlineMs);
+      listRead = read;
+      try {
+        const payload = await scopedRequest(`${apiPath(slug, "details")}?section=repositories`, {signal: read.signal});
+        if (!active() || !read.isCurrent() || read.signal.aborted) return;
+        if (payload?.conversationScope !== scope || typeof payload.repositoriesHTML !== "string" ||
+            !Number.isSafeInteger(payload.repositoryCount) || payload.repositoryCount < 0) {
+          discardList();
+          throw new Error("Session navigation is unavailable.");
         }
+        element.querySelector(":scope > [data-repository-load-error]")?.remove();
+        if (review) review.updateHTML(payload.repositoriesHTML);
+        else {
+          const previousTop = element.scrollTop;
+          element.innerHTML = payload.repositoriesHTML;
+          element.scrollTop = previousTop;
+        }
+        listAt = Date.now(); listCount = payload.repositoryCount;
+        updateCount({known: true, value: listCount});
+        loadReview();
+      } catch (error) {
+        if (active() && read.isCurrent()) showError(error);
       } finally {
-        if (loading === read) loading = null;
+        if (listRead === read) listRead = null;
         read.finish();
       }
     };
     const refreshCount = async () => {
       const now = Date.now();
-      if (!inPage || !current() || active() || countRead?.isCurrent() ||
+      if (!inPage || !current() || selected() || countRead?.isCurrent() ||
           now - countStarted < assets.refreshPolicy.detailsMs) return;
       countStarted = now;
       countReads.resume();
@@ -2727,18 +2763,18 @@
       countRead = read;
       try {
         const payload = await scopedRequest(`${apiPath(slug, "details")}?section=repository-count`, {signal: read.signal});
-        if (inPage && current() && !active() && read.isCurrent() && !read.signal.aborted) {
+        if (inPage && current() && !selected() && read.isCurrent() && !read.signal.aborted) {
           updateCount(payload?.conversationScope === scope ? payload.repositoryCountSnapshot : null);
         }
       } catch (_) {
-        if (inPage && current() && !active() && read.isCurrent()) updateCount(null);
+        if (inPage && current() && !selected() && read.isCurrent()) updateCount(null);
       } finally {
         if (countRead === read) countRead = null;
         read.finish();
       }
     };
     const refreshNavigation = () => {
-      if (!inPage || !current() || active()) countReads.pause();
+      if (!inPage || !current() || selected()) countReads.pause();
       else void refreshCount();
       void sync();
     };
@@ -2757,7 +2793,7 @@
       refreshCount,
       clear() {
         countReads.pause();
-        clear(); files.clear();
+        suspend(); discardList(); files.clear();
         updateRailCount(page, "repositories", "Repositories", null);
         page.getElementById("handoff")?.replaceChildren();
       },
