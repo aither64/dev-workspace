@@ -769,10 +769,16 @@ has seen it in the queue. Codex supplies no enqueue timestamp. Reloading
 starts the displayed time over. The display follows the existing queue
 refresh and has no effect on delivery.
 
-Snajpagent shows activity above the message box and queued messages inline. You
-can edit or remove a queued message there. To start the next message from the
-terminal, use `/next`. Use **Check delivery** to check a queued Snajpagent
-message before trying again. For a serving-only portal update, see the
+Snajpagent keeps waiting messages and unconfirmed deliveries in the same browser
+tab. After reloading, choose **Resume sending** for the first waiting message.
+**Drop message** removes a message that is still waiting in the tab. Use
+**Check delivery** to look up an unconfirmed submission with its original text
+and attachments. You can send a separate message whenever the composer offers
+that action.
+
+Messages accepted into the native queue appear under **Queued messages**. You
+can edit or remove them there. To start the next message from the terminal, use
+`/next`. For a serving-only portal update, see the
 [host guide](snajpagent-runtime-host.md#compatible-portal-serving).
 
 In Codex, reloading the same tab retains submission order. A saved message that has not

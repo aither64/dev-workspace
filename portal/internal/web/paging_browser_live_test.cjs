@@ -48,7 +48,7 @@ async function checkDirectComposer(browser, baseURL, slug) {
   const send = page => page.getByRole("button", {name: "Send", exact: true});
   const check = page => page.getByRole("button", {name: "Check delivery", exact: true});
   const notice = page => page.locator("#message-submission-status");
-  const preview = page => page.locator("#message-receipts .message-receipt span");
+  const preview = page => page.locator('#message-receipts .message-receipt:not([data-receipt-state="accepted"]) span');
   const sends = page => page.evaluate(() => window.fixtureSends.map(({body, scope, selection}) => ({body, scope, selection})));
   const count = (page, n) => expect.poll(async () => (await sends(page)).length).toBe(n);
   const answer = (page, position, status, result, headers = {}) => page.evaluate(({position, status, result, headers}) => {
@@ -88,15 +88,17 @@ async function checkDirectComposer(browser, baseURL, slug) {
   await expect(notice(b)).toBeHidden();
   await expect(message(b)).toHaveValue("");
   await a.evaluate(() => window.fixtureSends[0].reject(new TypeError("Fixture lost the original response")));
+  await expect(check(a)).toBeEnabled();
+  await count(a, 1);
+  await check(a).click();
   await count(a, 2);
   await expect(preview(a)).toHaveText("Original draft");
   const retry = (await sends(a))[1];
   assert.deepEqual(retry, {...original, body: {...original.body, retry: true}});
   await expect(check(a)).toBeDisabled();
   await answer(a, 1, 409, {code: "message_pending", pending: true, delivery: ""});
-  await expect(notice(a)).toHaveText("Message delivery is pending.");
+  await expect(a.locator("#message-receipts")).toContainText("Message delivery is pending.");
   await expect(message(a)).toHaveValue("Later draft");
-  await expect(send(a)).toBeDisabled();
   await count(a, 2);
   await check(a).click();
   await count(a, 3);
@@ -111,9 +113,11 @@ async function checkDirectComposer(browser, baseURL, slug) {
   await a.evaluate(() => { document.body.dataset.conversationScope = "e".repeat(64); });
   await answer(a, 3, 202, committed);
   await expect(preview(a)).toHaveCount(0);
-  await expect(message(a)).toHaveValue("Later draft");
+  await expect(message(a)).toHaveValue("");
   await expect(check(a)).toBeDisabled();
   await a.reload();
+  await count(a, 0);
+  await check(a).click();
   await count(a, 1);
   await expect(preview(a)).toHaveText("Later draft");
   assert.deepEqual((await sends(a))[0], {...changedScopeAttempt, body: {...changedScopeAttempt.body, retry: true}});
@@ -170,13 +174,15 @@ async function checkDirectComposer(browser, baseURL, slug) {
   assert.equal(stalled.body.message, "//retry");
   await message(d).fill("Edited while sending");
   await d.clock.fastForward(36_000);
-  await expect(notice(d)).toHaveText("Checking delivery…");
+  await expect(check(d)).toBeEnabled();
+  await count(d, 1);
+  await check(d).click();
+  await expect(d.locator("#message-receipts")).toContainText("Checking delivery…");
   await expect(check(d)).toBeDisabled();
-  await expect(send(d)).toBeDisabled();
   await count(d, 2);
   assert.deepEqual((await sends(d))[1], {...stalled, body: {...stalled.body, retry: true}});
   await answer(d, 0, 404, {code: "conversation_scope_retired"});
-  await expect(notice(d)).toHaveText("Checking delivery…");
+  await expect(d.locator("#message-receipts")).toContainText("Checking delivery…");
   await answer(d, 1, 202, committed);
   await expect(notice(d)).toBeHidden();
   await expect(message(d)).toHaveValue("Edited while sending");
@@ -230,7 +236,9 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
     assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
     calls.push(body);
     await releasePost.promise;
-    await route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId,
+    const sequence = [8, 12, 16][calls.length - 1];
+    const kind = body.delivery === "steer" ? "steering_added" : "input_received";
+    await route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": `event/${sequence}/${kind}`}, json: {clientUserMessageId: body.clientUserMessageId,
       turnId: body.delivery === "steer" ? turnId : "", steered: body.delivery === "steer"}});
   });
   const refreshNewest = async () => {
@@ -243,7 +251,7 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
   await page.goto(`${baseURL}/${slug}/`);
   const draft = page.locator("#message-form textarea"), rows = page.locator("#transcript .message.user");
   const receipt = page.locator("#message-receipts .message-receipt"), preview = receipt.locator("span");
-  const check = page.locator("#message-check-delivery");
+  const check = page.getByRole("button", {name: "Check delivery", exact: true});
   const send = async (value, label = "Send") => {
     releasePost = Promise.withResolvers();
     await draft.fill(value);
@@ -261,7 +269,7 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
   await expect(preview).toHaveText(text);
   releaseHistory = Promise.withResolvers();
   releasePost.resolve();
-  await expect(receipt.locator("strong")).toHaveText("Sent");
+  await expect(receipt).toHaveAttribute("data-receipt-state", "accepted");
   await expect(draft).toHaveValue("");
   await expect(rows).toHaveText([text]);
   entries.push(incoming(8, text));
@@ -277,7 +285,7 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
   entries.push(incoming(12, text));
   await refreshNewest();
   await expect(rows).toHaveText([text, text, text]);
-  await expect(preview).toHaveCount(0);
+  await expect(preview).toHaveText(text);
   await expect(check).toBeDisabled();
   await draft.fill("A later draft");
   releasePost.resolve();
@@ -290,7 +298,7 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
   const raw = "Keep fixture-secret private";
   await send(raw, "Steer now");
   releasePost.resolve();
-  await expect(receipt.locator("strong")).toHaveText("Sent");
+  await expect(receipt).toHaveAttribute("data-receipt-state", "accepted");
   entries.push(incoming(16, "Keep <redacted:secret> private", "steering_added"));
   await refreshNewest();
   await expect(rows.last()).toContainText("redacted:secret");
@@ -595,7 +603,8 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
   page.on("pageerror", error => errors.push(error.message));
   page.setDefaultTimeout(5000);
   await page.clock.install();
-  await page.route("**/queue", route => route.fulfill({json: []}));
+  let queueReply = {json: []};
+  await page.route("**/queue", route => route.fulfill(queueReply));
   await page.route("**/activity", route => route.fulfill({json: {
     threadId, currentState: "idle", observedAtMs: Date.now(),
   }}));
@@ -633,9 +642,10 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
     }
     // A settled race leaves Newest on the verified prefix without a new offer.
     historyHeld = false;
+    const event = joined && !body.retry ? "input_received" : outcome;
     return route.fulfill({
       status: 202,
-      headers: {"X-Workspace-Ordinary-Event": joined && !body.retry ? "input_received" : outcome},
+      headers: {"X-Workspace-Ordinary-Event": event, "X-Workspace-Input-Event": `event/${nextInput ? 14 : 13}/${event}`},
       json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: joined},
     });
   });
@@ -685,7 +695,7 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
   else await send.click();
   await first.promise;
   await expect(receipts).toContainText(message);
-  await expect(draft).toHaveValue(message);
+  await expect(draft).toHaveValue("");
   assert.equal(requests.length, 1);
   assert.equal(requests[0].mode, "1");
   assert.equal(requests[0].selection, frontier);
@@ -719,7 +729,7 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
       assert.equal((await held).status(), 503);
       await expect(retained).toHaveCount(0);
       await expect(checkDelivery).toBeEnabled();
-      await expect(draft).toHaveValue(message);
+      await expect(draft).toHaveValue("");
       assert.equal(requests.length, 1, "Reload cannot submit or look up the saved ordinary ID");
     }
     await checkDelivery.click();
@@ -737,8 +747,11 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
     await expect(page.locator("#transcript .message.agent")).toHaveText("Synthetic recovery reply");
   } else {
     await refresh();
-    await expectReceiptLabel();
-    await expect(receipts).toContainText(message);
+    if (reloadLookup) await expect(receipts).toBeHidden();
+    else {
+      await expectReceiptLabel();
+      await expect(receipts).toContainText(message);
+    }
     await expect(page.locator("#transcript .message.user").filter({hasText: message})).toHaveCount(1);
     await expect(page.locator('[data-transcript-entry-key="event/13/input_received"]')).toHaveText(message);
     await expectRetainedFiles();
@@ -753,8 +766,119 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
     await draft.fill("Keep this draft while the suffix is held");
     await expect(send).toBeDisabled();
   }
+  if (outcome === "future_turn_queued") {
+    const matchingQueue = [{id: "f".repeat(64), text: "Edited queued input", editable: true}];
+    const nextQueue = async sequence => {
+      queueReply = {json: matchingQueue, headers: {"X-Workspace-Queue-Sequences": sequence}};
+      const response = page.waitForResponse(reply => reply.url().endsWith("/queue"));
+      await page.clock.fastForward(5_500);
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      assert.equal((await response).status(), 200);
+    };
+    await nextQueue("12");
+    await expect(page.locator("#queue-list li")).toHaveText(/Edited queued input/);
+    await expect(receipts).toContainText(message);
+    await nextQueue("13");
+    await expect(receipts).toBeHidden();
+  }
   assert.equal(requests.length, joined || reloadLookup ? 2 : 1);
   assert.deepEqual(errors, []);
+}
+
+async function checkProtectedFIFO(page, baseURL, slug) {
+  const threadId = "a".repeat(32);
+  const rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier input"}];
+  const calls = [], original = Promise.withResolvers(), release = Promise.withResolvers();
+  let frontier = "c".repeat(64);
+  const oldText = "Original uncertain input", newText = "Independent pending input";
+  const legacy = {id: "e0b335be-55b4-4d12-8d27-44c95847f80a", selection: "a".repeat(64),
+    message: "Legacy input with files", attachmentIds: ["903abb39-5c30-46a1-9c38-1436b03adaf1", "95777506-233f-46a2-a3d2-40649e5026c8"]};
+  page.setDefaultTimeout(5000);
+  await page.clock.install();
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
+  await page.route("**/thread/page**", route => route.fulfill({
+    headers: {"X-Workspace-History-Projection": "public-v1", "X-Workspace-Send-Frontier": frontier, "X-Workspace-Ordinary-Send": "1"},
+    json: {threadId, status: "idle", entries: rows, hasOlder: false},
+  }));
+  await page.route("**/message", async route => {
+    const request = route.request(), body = request.postDataJSON();
+    calls.push({body, selection: request.headers()["x-workspace-send-frontier"]});
+    if (calls.length === 1) {
+      original.resolve();
+      await release.promise;
+      return route.abort().catch(() => {});
+    }
+    if (body.retry) return route.fulfill({status: 409, json: {code: "message_pending", pending: true,
+      clientUserMessageId: body.clientUserMessageId, delivery: ""}});
+    return route.fulfill({status: 202, headers: {"X-Workspace-Ordinary-Event": "input_received",
+      "X-Workspace-Input-Event": "event/15/input_received"},
+      json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}});
+  });
+  const base = `${baseURL}/${slug}/`;
+  const draft = page.locator("#message-form textarea");
+  const send = page.getByRole("button", {name: "Send", exact: true});
+  const receipts = page.locator("#message-receipts .message-receipt");
+  const card = text => receipts.filter({hasText: text});
+  const capture = async text => { await draft.fill(text); await send.click(); await expect(draft).toHaveValue(""); };
+  await page.goto(base);
+  await expect(page.locator("#transcript .message.user")).toHaveCount(1);
+  const legacyKeys = await page.evaluate(attempt => {
+    const target = document.body.dataset.protectedDirectKey;
+    const key = `workspace-portal.protected-direct.${target}`;
+    const uploads = `workspace-portal.protected-uploads.${target}`;
+    sessionStorage.setItem(key, JSON.stringify(attempt));
+    localStorage.setItem(uploads, JSON.stringify(attempt.attachmentIds.map(id => ({id, name: "synthetic.txt", state: "ready", size: 3}))));
+    return {key, uploads};
+  }, legacy);
+  await page.reload();
+  await expect(card(legacy.message)).toContainText("2 files");
+  await expect(draft).toHaveValue("");
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), legacyKeys.uploads), "[]");
+  assert.equal(calls.length, 0);
+  await capture(oldText);
+  await original.promise;
+  await capture("Drop this waiting input");
+  await card("Drop this waiting input").getByRole("button", {name: "Drop message", exact: true}).click();
+  await expect(card("Drop this waiting input")).toHaveCount(0);
+  await capture(newText);
+  await expect(card(newText)).toContainText("Waiting to send");
+  assert.equal(calls.length, 1);
+
+  const first = calls[0];
+  frontier = "d".repeat(64);
+  rows.push({itemId: "event/14/input_received", kind: "userMessage", text: newText});
+  await page.reload();
+  release.resolve();
+  await expect(card(oldText)).toContainText("Message delivery could not be confirmed.");
+  await expect(draft).toHaveValue("");
+  await expect(page.locator("#transcript .message.user")).toHaveCount(2);
+  assert.equal(calls.length, 1);
+  await card(newText).getByRole("button", {name: "Resume sending", exact: true}).click();
+  await expect.poll(() => calls.length).toBe(2);
+  await expect(card(newText)).toHaveAttribute("data-receipt-state", "accepted");
+  assert.notEqual(calls[1].body.clientUserMessageId, first.body.clientUserMessageId);
+  assert.deepEqual(calls[1], {body: {message: newText, clientUserMessageId: calls[1].body.clientUserMessageId, retry: false}, selection: frontier});
+
+  await card(oldText).getByRole("button", {name: "Check delivery", exact: true}).click();
+  await expect(card(oldText)).toContainText("Message delivery is pending.");
+  assert.deepEqual(calls[2], {...first, body: {...first.body, retry: true}});
+  await draft.fill("Preserve an independent draft");
+  await card(legacy.message).getByRole("button", {name: "Check delivery", exact: true}).click();
+  await expect(card(legacy.message)).toContainText("Message delivery is pending.");
+  assert.deepEqual(calls[3], {selection: legacy.selection, body: {message: legacy.message,
+    attachmentIds: legacy.attachmentIds, clientUserMessageId: legacy.id, retry: true}});
+  assert.equal(await page.evaluate(key => sessionStorage.getItem(key), legacyKeys.key), JSON.stringify(legacy));
+  await expect(draft).toHaveValue("Preserve an independent draft");
+  rows.push({itemId: "event/15/input_received", kind: "userMessage", text: newText});
+  const newest = page.waitForResponse(response => response.url().endsWith("/thread/page"));
+  await page.clock.fastForward(350);
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  assert.equal((await newest).status(), 200);
+  await expect(page.locator('[data-transcript-entry-key="event/15/input_received"]')).toBeVisible();
+  await expect(card(newText)).toHaveCount(0);
+  await expect(card(oldText)).toBeVisible();
+  assert.equal(calls.length, 4);
 }
 
 async function checkProtectedToolDisclosures(page, baseURL, slug) {
@@ -962,7 +1086,8 @@ async function checkPublicHistory(page, baseURL, slug) {
     newest = historyReply([olderInput, input, tool, {...assistant, text: "Completed answer"},
       {itemId: "event/25/input_received", kind: "userMessage", text: "Follow up"},
       {itemId: `${"e".repeat(32)}/0`, kind: "agentMessage", text: "Next reply"}]);
-    return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}});
+    return route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": "event/25/input_received"},
+      json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}});
   });
   const refresh = async reply => {
     if (reply) newest = reply;
@@ -2031,12 +2156,12 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
       }
     }
     if (address === "implementer1") await secondReceipt.promise;
-    await route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}})
+    await route.fulfill({status: 202, ...(address === "implementer1" ? {headers: {"X-Workspace-Input-Event": "event/9/input_received"}} : {}), json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}})
       .catch(error => { if (body.retry || address !== "implementer0") throw error; });
   });
   await page.goto(`${baseURL}/${slug}/`);
   const picker = page.locator("#codex-member"), editor = page.locator("#message-form textarea");
-  const send = page.getByRole("button", {name: "Send", exact: true}), check = page.locator("#message-check-delivery");
+  const send = page.getByRole("button", {name: "Send", exact: true}), check = page.getByRole("button", {name: "Check delivery", exact: true});
   const preview = page.locator("#message-receipts .message-receipt span");
   const secondInput = page.locator('[data-transcript-entry-key="event/9/input_received"]');
   const selectFilter = name => page.locator(`#transcript-filters [data-transcript-filter="${name}"]`).evaluate(button => button.click());
@@ -2086,7 +2211,7 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   earlierReply.resolve();
   await expect(page.getByText("Reply to earlier equal input", {exact: true})).toBeVisible();
   await expect(preview).toHaveText("Only second member");
-  await expect(editor).toHaveValue("Only second member");
+  await expect(editor).toHaveValue("");
   await selectFilter("team");
   secondHistory = "caption";
   secondReceipt.resolve();
@@ -2124,9 +2249,10 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   await expect(editor).toHaveValue("Lead draft");
   await expect(check).toBeHidden();
   await picker.selectOption("implementer0");
+  await check.click();
   await expect.poll(() => calls.filter(({body}) => body.retry).length).toBe(1);
   await expect(preview).toHaveText("Only first member");
-  await expect(editor).toHaveValue("Only first member");
+  await expect(editor).toHaveValue("");
   await expect(check).toBeVisible();
   await expect(check).toBeDisabled();
   await expect(send).toBeDisabled();
@@ -2162,6 +2288,7 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   await expect(editor).toHaveValue("Lead draft");
   firstMemberDelivery.delayed.resolve();
   await picker.selectOption("implementer0");
+  await check.click();
   await expect.poll(() => calls.filter(({body}) => body.retry).length).toBe(2);
   firstMemberDelivery.receipt.resolve();
   await expect(check).toBeHidden();
@@ -2483,7 +2610,8 @@ async function checkWorkingFileHistory(page, baseURL, slug, historyFirst) {
     assert.equal(new Set(requestBody.attachmentIds).size, 2);
     submitted.resolve();
     await releaseReceipt.promise;
-    await route.fulfill({status: 202, json: {clientUserMessageId: requestBody.clientUserMessageId, turnId: "", steered: false}});
+    await route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": workingInput},
+      json: {clientUserMessageId: requestBody.clientUserMessageId, turnId: "", steered: false}});
   });
   await page.route("**/thread/page**", route => {
     const request = route.request(), scope = request.headers()["x-workspace-conversation-scope"];
@@ -2553,13 +2681,13 @@ async function checkWorkingFileHistory(page, baseURL, slug, historyFirst) {
   await expect(preview).toHaveCount(1);
   await messagesTab.click();
   await expectFiles();
-  await expect(preview).toHaveCount(0);
   if (historyFirst) {
+    await expect(preview).toHaveAttribute("data-receipt-state", "sending");
     releaseReceipt.resolve();
     assert.equal((await acceptance).status(), 202);
     await expect(page.locator("#message-uploads .codex-attachment")).toHaveCount(0);
-    await expect(preview).toHaveCount(0);
   }
+  await expect(preview).toHaveCount(0);
   await page.getByRole("button", {name: "Load older"}).click();
   await expect(page.locator(`[data-transcript-entry-key="${oldInput.itemId}"]`)).toHaveCount(1);
   await expectFiles();
@@ -2648,12 +2776,14 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
   await expect(other.locator("#transcript .message")).toHaveCount(2);
   await expect(other.getByRole("button", {name: "Check delivery", exact: true})).toBeHidden();
 
-  const reply = page.waitForResponse(response => response.url().endsWith("/message"));
   await page.reload();
   await expect(page.locator("#transcript .message")).toHaveCount(2);
   await expect(page.locator("#message-form, #message-send")).toHaveCount(0);
   await expect(page.locator("#message-receipts .message-receipt")).toHaveCount(0);
   await expect(page.locator("body")).not.toContainText(attempt.message);
+  assert.equal(messages.length, 0);
+  const reply = page.waitForResponse(response => response.url().endsWith("/message"));
+  await check.click();
   assert.equal((await reply).status(), 202);
   await expect(page.locator("#message-submission-status")).toBeHidden();
   await expect(check).toBeHidden();
@@ -2740,7 +2870,10 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
         try { await checkOrdinaryRecoverySend(page, baseURL, protectedSlug, outcome, label, nextInput); }
         finally { await page.close(); }
       }
-      console.log("One ordinary Send gesture, scoped receipt and transcript handoff passed");
+      const fifo = await browser.newPage({ignoreHTTPSErrors: true});
+      try { await checkProtectedFIFO(fifo, baseURL, protectedSlug); }
+      finally { await fifo.close(); }
+      console.log("Ordinary Send, original-ID recovery and independent FIFO handoff passed");
       return;
     }
     if (protectedSlug && process.argv[4] === "tabs") {

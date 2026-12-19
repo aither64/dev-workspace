@@ -4,6 +4,9 @@
   const protectedSendFrontier = Symbol("protectedSendFrontier");
   const protectedOrdinarySend = Symbol("protectedOrdinarySend");
   const protectedOrdinaryEvent = Symbol("protectedOrdinaryEvent");
+  const protectedInputEvent = Symbol("protectedInputEvent");
+  const protectedQueueSequences = Symbol("protectedQueueSequences");
+  const validEventSequence = value => /^[1-9][0-9]{0,18}$/.test(value || "") && BigInt(value) <= 9223372036854775807n;
   const protectedStopFrontier = Symbol("protectedStopFrontier");
   const protectedComposerFrontiers = Symbol("protectedComposerFrontiers");
   const protectedControllerAttached = Symbol("protectedControllerAttached");
@@ -13,7 +16,7 @@
   const protectedHistoryMarkdown = Symbol("protectedHistoryMarkdown");
   const protectedHistoryRetry = Symbol("protectedHistoryRetry");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
-  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readOrdinaryEvent, readStopFrontier, readComposerFrontiers, readControllerAttached, readTurnCounts, readControllerBusy, readHistoryProjection, expectedStatus, ...options} = {}) => {
+  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readOrdinaryEvent, readInputEvent, readQueueSequences, readStopFrontier, readComposerFrontiers, readControllerAttached, readTurnCounts, readControllerBusy, readHistoryProjection, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     const response = await fetchRequest(path, {
@@ -53,6 +56,15 @@
     }
     if (readOrdinaryEvent && data && typeof data === "object") {
       data[protectedOrdinaryEvent] = response.headers.get("X-Workspace-Ordinary-Event");
+    }
+    if (readInputEvent && response.status === 202 && data && typeof data === "object") {
+      data[protectedInputEvent] = response.headers.get("X-Workspace-Input-Event");
+    }
+    if (readQueueSequences && response.status === 200 && Array.isArray(data) && data.length <= 100) {
+      const header = response.headers.get("X-Workspace-Queue-Sequences");
+      const sequences = header?.length <= 1999 ? header.split(",") : [];
+      if (sequences.length === data.length && sequences.every((seq, i) => validEventSequence(seq) &&
+          (i === 0 || BigInt(seq) > BigInt(sequences[i - 1])))) data[protectedQueueSequences] = sequences;
     }
     if (readStopFrontier && data && typeof data === "object") {
       data[protectedStopFrontier] = response.headers.get("X-Workspace-Stop-Frontier");
@@ -449,7 +461,7 @@
     (entry.delivery === "steer" ? "Waiting for Pi to accept the steer." : "Waiting for Pi to accept the follow-up.") : "";
   // This tab owns dispatch order; the existing send/queue records still own
   // retry identity. Persist uncertainty before HTTP so reload never replays it.
-  const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, reconcile = entry => entry, backend = "codex", limit = 20}) => {
+  const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, reconcile = entry => entry, backend = "codex", limit = 20, promote, validateWaiting}) => {
     let entries = [], active = false, activeID = null, paused = false, storageError = null;
     const confirmed = new Map();
     const fresh = new Set();
@@ -464,23 +476,27 @@
       [413, new Set(["Attachments exceed the prompt size limit", "Message and attachment references exceed the prompt limit"])],
       [409, new Set(["An uploaded file is unavailable"])],
     ]);
+    let savedOrder;
     try {
-      const saved = storage.getItem(key);
-      if (saved) {
+      const saved = savedOrder = storage.getItem(key);
+      if (promote ? saved !== null : saved) {
         const record = JSON.parse(saved);
         if (record.schema !== 1 || !Array.isArray(record.entries) || record.entries.length > limit ||
             record.entries.some(entry => !entry || typeof entry.id !== "string" || typeof entry.message !== "string" ||
               !["send", "queue"].includes(entry.action) || !["waiting", "unknown", "unsent", "failed"].includes(entry.state) ||
               !Array.isArray(entry.attachmentIds) || entry.attachmentIds.some(id => typeof id !== "string")) ||
             new Set(record.entries.map(entry => entry.id)).size !== record.entries.length) throw new Error("Invalid saved message order");
+        if (validateWaiting && record.entries.some(entry => !validateWaiting(entry))) throw new Error("Invalid saved message order");
         entries = record.entries.map(entry => backend === "pi" && isTerminalPiSend(entry) ? {...entry, state: "failed"} : entry);
       }
     } catch (error) { storageError = error; }
     const persist = next => {
       const value = JSON.stringify({schema: 1, entries: next});
       try {
+        if (promote && storage.getItem(key) !== savedOrder) throw new Error("Saved message order changed");
         storage.setItem(key, value);
         if (storage.getItem(key) !== value) throw new Error("Message order could not be verified");
+        savedOrder = value;
       } catch (error) { throw new Error("Browser storage is unavailable; message order could not be saved.", {cause: error}); }
       entries = next;
     };
@@ -514,6 +530,24 @@
       if (active || storageError || !reconcileEntries(explicit, retrying) || paused || !entries.length || !canDispatch(entries[0], explicit)) return;
       const original = entries[0];
       if (original.state !== "waiting" || !explicit && original.retry && !retrying) return;
+      if (promote) {
+        active = true; activeID = original.id;
+        try {
+          if (storage.getItem(key) !== savedOrder) throw new Error("Saved message order changed");
+          const issued = promote(original, () => {
+            persist(entries.slice(1));
+            fresh.delete(original.id);
+            publish();
+          });
+          await send(issued);
+        } catch (error) {
+          storageError = error;
+          failed?.(error, original);
+        } finally {
+          active = false; activeID = null; publish();
+        }
+        return;
+      }
       const firstDispatch = fresh.delete(original.id);
       let attempted = false;
       active = true; activeID = original.id;
@@ -566,6 +600,7 @@
     return {
       get entries() { return entries.map(entry => ({...entry})); },
       get active() { return active; },
+      get available() { return !storageError; },
       isConfirmed(id) { return confirmed.has(id); },
       checkCapacity,
       reconcile: reconcileEntries,
@@ -603,6 +638,13 @@
       discard(id) {
         if (active || entries[0]?.id !== id || entries[0].state !== "failed") return false;
         persist(entries.slice(1)); paused = false; publish(); void drain(); return true;
+      },
+      dropWaiting(id) {
+        const entry = entries.find(candidate => candidate.id === id);
+        if (!promote || storageError || activeID === id || entry?.state !== "waiting") return false;
+        persist(entries.filter(candidate => candidate.id !== id));
+        fresh.delete(id);
+        publish(); return true;
       },
       drop(id) {
         if (active || confirmed.has(id)) return false;
@@ -2087,7 +2129,7 @@
       },
       ...(direct ? {message(attempt, retry, signal) {
         return readOrSend("message", signal, {
-          method: "POST", expectedStatus: 202, readControllerBusy: !retry, readOrdinaryEvent: true,
+          method: "POST", expectedStatus: 202, readControllerBusy: !retry, readOrdinaryEvent: true, readInputEvent: true,
           headers: {"X-Workspace-Send-Frontier": attempt.selection,
             ...(attempt.ordinary ? {"X-Workspace-Ordinary-Send": "1"} : {})},
           body: JSON.stringify({message: attempt.message, clientUserMessageId: attempt.id, retry,
@@ -2107,7 +2149,7 @@
         },
       } : {}),
       ...(composer ? {
-        queue(signal) { return readOrSend("queue", signal, {}); },
+        queue(signal) { return readOrSend("queue", signal, {readQueueSequences: true}); },
         mutateQueue(attempt, retry, signal) {
           return readOrSend("queue/mutate", signal, {
             method: "POST", expectedStatus: 202, readControllerBusy: !retry,
@@ -2137,26 +2179,12 @@
     };
   };
 
-  const matchesMaskedReceiptText = (message, visible) => {
-    const parts = visible.split("<redacted:secret>");
-    const first = parts[0], last = parts.at(-1);
-    if (parts.length === 1 || !message.startsWith(first) || !message.endsWith(last)) return false;
-    let offset = first.length;
-    const end = message.length - last.length;
-    for (const part of parts.slice(1, -1)) {
-      const start = message.indexOf(part, offset + 1);
-      if (start < 0 || start + part.length >= end) return false;
-      offset = start + part.length;
-    }
-    return offset < end;
-  };
-
   const ordinarySendLabels = new Map([
     ["input_received", ""],
     ["steering_added", "Added to the current turn"],
     ["future_turn_queued", "Queued"],
   ]);
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, hasNewest = () => true, newestReadBeforeInput, frontier, ordinaryFrontier, composerOffers, consume, refresh, uploadClient, memberDirect = false}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, hasNewest = () => true, frontier, ordinaryFrontier, composerOffers, consume, refresh, uploadClient, memberDirect = false}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -2206,243 +2234,290 @@
       }
       return value.message || value.attachmentIds?.length ? value : null;
     };
-    const attemptStore = target => target ? assets.createDurableAttemptStore?.({storage, key: `workspace-portal.protected-direct.${target}`,
-      decode: (_id, value) => decode(target, value)}) : null;
-    let store = attemptStore(key);
-    let attempts = store?.load(), attempt = attempts?.[0] || null;
-    let blocked = !attempts, active = null, draftGeneration = 0, uploads = null;
-    const previewScopes = new Map();
-    const canPreview = () => receipts && form && key && currentScope() && ownsScope() &&
-      (key !== leadKey || !form.hasAttribute("data-protected-member-form"));
-    const inputReady = () => hasNewest() && (!canPreview() || previewScopes.get(key)?.cut != null);
-    const previewState = () => {
-      if (!previewScopes.has(key)) previewScopes.set(key, {cut: null, matched: 0n, rows: []});
-      return previewScopes.get(key);
+    const drafts = new Map();
+    const targetStates = new Map();
+    let target, active = null, uploads = null, blocked = false;
+    const canPreview = () => receipts && form && target.key && currentScope() && ownsScope() &&
+      (target.key !== leadKey || !form.hasAttribute("data-protected-member-form"));
+    const inputReady = () => hasNewest() && (!canPreview() || target.cut !== null);
+    const show = (message, warning = Boolean(message)) => renderComposerStatus(notice, message, warning);
+    const failStorage = () => { blocked = target.blocked = true; show(storageError); };
+    const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+    const matchesWaiting = (entry, original) => entry.message === original.message &&
+      entry.delivery === original.delivery && entry.turn === original.turn &&
+      (entry.ordinary === true) === (original.ordinary === true) &&
+      !original.plan && !original.action && !original.attachmentIds?.length;
+    const validWaiting = (entry, key) => entry.state === "waiting" &&
+      Object.keys(entry).every(field => ["id", "action", "message", "state", "attachmentIds", "ordinary", "delivery", "turn"].includes(field)) &&
+      (entry.ordinary === undefined || entry.ordinary === true) &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(entry.id) &&
+      Boolean(entry.message) && freshText(entry.message) === entry.message && !entry.attachmentIds.length &&
+      (entry.action === "queue") === (entry.delivery === "followUp") &&
+      (entry.delivery === "steer" ? turnID(entry.turn) : !entry.turn && (!entry.delivery || entry.delivery === "followUp")) &&
+      (!entry.ordinary || key === leadKey && !entry.delivery && !entry.message.startsWith("/"));
+    const liveActions = () => {
+      const offers = composerOffers?.() || {};
+      const ordinary = ordinaryFrontier(), selection = frontier();
+      if (ordinary && (offers.steer || offers.followUp)) return {send: null, queue: null};
+      const send = offers.steer ? {delivery: "steer", turn: offers.turn, selection: offers.steer} :
+        ordinary ? {ordinary: true, selection: ordinary} : selection ? {selection} : null;
+      return {send, queue: !ordinary && offers.followUp ? {delivery: "followUp", selection: offers.followUp} : null};
     };
-    let renderedRows, renderedAttempt, renderedNotice, renderedChecking;
-    const renderPreviews = () => {
-      if (!receipts) return;
-      const rows = canPreview() ? previewScopes.get(key)?.rows : undefined;
-      const id = attempt?.id, status = notice.textContent, checking = Boolean(active);
-      if (rows === renderedRows && id === renderedAttempt && status === renderedNotice && checking === renderedChecking) return;
-      renderedRows = rows; renderedAttempt = id; renderedNotice = status; renderedChecking = checking;
-      const visible = (rows || []).filter(row => !row.observed && !row.captionVisible && (!row.restored || checking && row.original.id === id));
-      receipts.replaceChildren(...visible.map(({original, match, ordinaryEvent}) => {
-        const files = original.attachmentIds?.length || 0;
-        const text = [match?.text ?? original.message, files ? `${files} ${files === 1 ? "file" : "files"}` : ""].filter(Boolean).join("\n");
-        const pending = original.id === id;
-        const state = pending ? "sending" : "accepted";
-        const label = pending && status ? status : ordinarySendLabels.get(ordinaryEvent) ?? messageReceiptLabel({state}, "snajpagent");
-        return messageReceiptRow(page, state, label, text);
-      }));
-      receipts.hidden = visible.length === 0;
-      notice.hidden = !status || visible.some(row => row.original.id === id);
+    const selectionFor = entry => {
+      const offer = liveActions()[entry.action];
+      if (!token(offer?.selection) || entry.ordinary !== offer.ordinary || entry.delivery !== offer.delivery || entry.turn !== offer.turn ||
+          entry.delivery !== "followUp" && !inputReady()) return "";
+      return offer.selection;
     };
-    const showPreview = (original, restored) => {
-      if (!canPreview() || original.action || original.plan || original.delivery === "followUp") return;
-      const state = previewState();
-      if (state.rows.some(row => row.original.id === original.id)) return;
-      state.rows = [...state.rows.slice(-19), {original,
-        after: original.ordinary ? BigInt(original.ordinaryAfter) : restored ? null : state.cut,
-        priorNewestRead: newestReadBeforeInput?.(), restored: restored && !original.ordinary}];
+    const load = state => {
+      const legacy = state.legacy?.load(), issued = state.issued?.load();
+      if (!legacy || !issued || issued.length > 20 || issued.some(entry => entry.id === legacy[0]?.id)) return null;
+      return [...legacy, ...issued];
     };
-    const settlePreview = (original, sent, ordinaryEvent) => {
-      const state = previewScopes.get(key);
-      if (!state) return;
-      state.rows = state.rows.filter(row => row.original.id !== original.id || sent && !row.observed && !row.restored);
-      if (ordinaryEvent) state.rows = state.rows.map(row => row.original.id === original.id ? {...row, ordinaryEvent} : row);
+    const prepare = (state, original) => {
+      const saved = load(state);
+      if (!saved || !same(saved, state.attempts) || saved.length >= 20 || saved.some(entry => entry.id === original.id)) {
+        throw new Error(storageError);
+      }
+      // Save the exact recovery request before removing its waiting entry.
+      // The v163 singleton belongs to lookup until its original ID is settled.
+      if (!state.issued.store(original)) throw new Error(storageError);
+      state.attempts = load(state);
+      if (!state.attempts?.some(entry => same(entry, original))) throw new Error(storageError);
     };
-    const observeNewest = (entries, readID) => {
-      if (!canPreview()) return;
-      const state = previewState(), events = [];
-      let cut = state.cut ?? 0n;
+    const storeFor = (key, address) => assets.createDurableAttemptStore?.({storage, ...address,
+      decode: (_id, value) => decode(key, value)});
+    const openTarget = (key, client) => {
+      const state = {key, client, cut: null, visible: new Map(), known: new Map(), caption: "", queue: new Set(), previews: [], status: new Map(), fresh: new Set()};
+      target = state;
+      if (!key) { state.attempts = []; return state; }
+      const prefix = `workspace-portal.protected-direct.${key}`;
+      state.legacy = storeFor(key, {key: prefix});
+      state.issued = storeFor(key, {prefix: `${prefix}.unresolved.`});
+      state.attempts = load(state);
+      state.dispatch = createMessageDispatch({storage, key: `${prefix}.order`, validateWaiting: entry => validWaiting(entry, key),
+        canDispatch: entry => target === state && !blocked && !active && currentScope() && ownsScope() &&
+          state.fresh.has(entry.id) && Boolean(selectionFor(entry)),
+        promote(entry, removeWaiting) {
+          const {id, message, ordinary, delivery, turn} = entry;
+          const selection = selectionFor(entry);
+          if (!selection || !currentScope() || !ownsScope()) throw new Error(storageError);
+          const original = {id, message, selection, ...(delivery ? {delivery, ...(turn ? {turn} : {})} : {}),
+            ...(ordinary ? {ordinary, ordinaryAfter: String(state.cut)} : {})};
+          prepare(state, original);
+          removeWaiting();
+          state.fresh.delete(id);
+          return original;
+        },
+        send: original => execute(state, original),
+        changed: () => { if (target === state) update(); },
+        failed: () => { if (target === state) { failStorage(); state.attempts = load(state); } },
+      });
+      const waiting = state.dispatch.entries;
+      if (!state.attempts || !state.dispatch.available || state.attempts.length + waiting.length > 21) return null;
+      for (const [index, entry] of waiting.entries()) {
+        const original = state.attempts.find(candidate => candidate.id === entry.id);
+        if (!original) continue;
+        if (index !== 0 || !matchesWaiting(entry, original)) return null;
+        try { if (!state.dispatch.dropWaiting(entry.id)) return null; }
+        catch (_) { return null; }
+      }
+      if (state.attempts.length + state.dispatch.entries.length > 20) return null;
+      return state;
+    };
+    const matchesPreview = (preview, entry) => entry &&
+      sameAttemptAttachments(preview.original.attachmentIds, entry.attachments?.map(file => file.id)) &&
+      (!preview.original.turn || !entry.turnId || preview.original.turn === entry.turnId);
+    const exactPreview = (state, preview) => preview.anchor &&
+      (matchesPreview(preview, state.visible.get(preview.anchor.id)) ||
+        preview.anchor.kind === "future_turn_queued" && state.queue.has(preview.anchor.sequence));
+    const reconcile = () => {
+      const next = target.previews.flatMap(row => {
+        if (exactPreview(target, row) && row.anchor.id !== target.caption) return [];
+        const entry = target.known.get(row.anchor?.id);
+        const text = matchesPreview(row, entry) ? entry.text || "" : row.displayText;
+        return [text === row.displayText ? row : {...row, displayText: text}];
+      });
+      if (next.length !== target.previews.length || next.some((row, i) => row !== target.previews[i])) target.previews = next;
+    };
+    const observeNewest = entries => {
+      let cut = target.cut ?? 0n;
       for (const entry of entries) {
-        const event = /^event\/([1-9][0-9]{0,18})\/([a-z_]+)$/.exec(entry.itemId);
-        if (!event) continue;
-        const sequence = BigInt(event[1]);
-        if (sequence > cut) cut = sequence;
-        if (entry.kind === "userMessage") events.push({entry, sequence, kind: event[2]});
+        const seq = /^event\/([1-9][0-9]{0,18})\/[a-z_]+$/.exec(entry.itemId)?.[1];
+        if (validEventSequence(seq) && BigInt(seq) > cut) cut = BigInt(seq);
       }
-      state.cut = cut;
-      if (!state.rows.length) return;
-      // This only removes duplicate display text. A protected row has no
-      // browser receipt ID and cannot settle or retry the original request.
-      // A member read begun before this Send can contain a newer but earlier input.
-      const afterSend = row => row.priorNewestRead === undefined || readID > row.priorNewestRead;
-      const advancesCut = row => !row.match && row.after !== null && !afterSend(row) && cut > row.after;
-      if (state.rows.some(advancesCut)) {
-        state.rows = state.rows.map(row => advancesCut(row) ? {...row, after: cut} : row);
+      target.cut = cut;
+    };
+    const reconcileVisible = (rows, caption, known = rows) => {
+      if (!target.attempts?.length && !target.previews.length) {
+        target.visible.clear(); target.known.clear();
+        return;
       }
-      events.sort((left, right) => Number(left.sequence - right.sequence));
-      for (const {entry, sequence, kind} of events) {
-        if (sequence <= state.matched) continue;
-        if (entry.attachments != null && !Array.isArray(entry.attachments)) continue;
-        const files = entry.attachments?.map(file => file?.id);
-        const index = state.rows.findIndex(row => {
-          const {original, after, match, ordinaryEvent} = row;
-          return !match && afterSend(row) && after !== null && sequence > after &&
-            (original.ordinary ? kind === ordinaryEvent :
-              original.delivery === "steer" ? kind === "steering_added" && (!entry.turnId || entry.turnId === original.turn) : kind === "input_received") &&
-            sameAttemptAttachments(original.attachmentIds, files) &&
-            (original.message === (entry.text || "") || typeof entry.text === "string" && matchesMaskedReceiptText(original.message, entry.text));
-        });
-        if (index < 0) continue;
-        state.matched = sequence;
-        state.rows = state.rows.map((row, position) => position === index ?
-          {...row, match: {itemId: entry.itemId, text: entry.text || ""}} : row);
-      }
+      const index = source => new Map(source.filter(({entry}) => entry.kind === "userMessage").map(({entry}) => [entry.itemId, entry]));
+      target.caption = caption?.itemId || "";
+      target.visible = index(rows);
+      target.known = index(known);
+      reconcile();
       renderPreviews();
     };
-    const reconcileVisible = (rows, caption) => {
-      const state = canPreview() ? previewScopes.get(key) : undefined;
-      if (!state?.rows.some(row => row.match && !row.observed)) return;
-      const visible = new Set(rows.filter(({entry}) => entry.kind === "userMessage").map(({entry}) => entry.itemId));
-      let changed = false;
-      const next = state.rows.flatMap(row => {
-        if (!row.match || row.observed) return [row];
-        const shown = visible.has(row.match.itemId);
-        const provisional = row.match.itemId === caption?.itemId;
-        const captionVisible = shown && provisional;
-        if (shown && !captionVisible) {
-          changed = true;
-          return row.original.id === attempt?.id ? [{...row, observed: true}] : [];
-        }
-        // A temporary caption can disappear on a retry. Keep its masked text
-        // available until the same event renders in sealed History.
-        const text = provisional ? caption.text : row.match.text;
-        if (Boolean(row.captionVisible) === captionVisible && row.match.text === text) return [row];
-        changed = true;
-        return [{...row, captionVisible, match: {...row.match, text}}];
-      });
-      if (changed) {
-        state.rows = next;
-        renderPreviews();
-      }
+    const observeQueue = sequences => {
+      if (target.key !== leadKey) return;
+      target.queue = new Set(sequences);
+      reconcile();
+      renderPreviews();
     };
     const clearPreviews = () => {
-      previewScopes.delete(key);
+      target.cut = null;
+      target.visible.clear();
+      target.known.clear();
+      target.queue.clear();
+      target.previews = [];
       renderPreviews();
     };
-    const show = (message, warning = Boolean(message)) => renderComposerStatus(notice, message, warning);
-    if (blocked && form && key) show(storageError);
-    else if (attempt) {
-      if (textarea && !textarea.value && !attempt.action && !attempt.plan) textarea.value = attempt.message;
-      show(unknown);
-    }
-    let deliveryCheck = null;
-    let attemptDraft = attempt ? {attempt, generation: draftGeneration} : null;
-    const checkOriginalDelivery = () => {
-      const original = attempt;
-      if (blocked || active || !original || deliveryCheck === original || !currentScope() || !ownsScope() ||
-          original.ordinary || original.plan || original.action || original.attachmentIds?.length || original.delivery === "followUp") return;
-      const originalStore = store;
-      deliveryCheck = original;
-      queueMicrotask(() => {
-        if (attempt !== original || store !== originalStore || active) return;
-        if (ownsScope() && currentScope()) void submit(true);
-        else if (deliveryCheck === original) deliveryCheck = null;
-      });
+    const action = (label, run) => queuedMessageControl(page, label, run);
+    let rendered;
+    const renderPreviews = () => {
+      const state = target;
+      const preview = canPreview();
+      const attempts = target.attempts || [], waiting = target.dispatch?.entries || [];
+      const current = currentScope() && ownsScope();
+      check.hidden = !attempts.length || Boolean(preview);
+      check.disabled = blocked || Boolean(active || target.dispatch?.active) || !current;
+      if (!receipts) return;
+      const signature = preview ? [target, attempts, target.previews, target.caption, active, blocked, current, check.disabled,
+        waiting.map(entry => `${entry.id}:${target.fresh.has(entry.id)}`).join(","), [...target.status.values()].join("\n"),
+        target.previews.map(row => Boolean(exactPreview(target, row))).join(",")] : [];
+      if (rendered?.length === signature.length && signature.every((value, i) => value === rendered[i])) return;
+      rendered = signature;
+      const rows = [];
+      const item = (entry, state, label, controls = []) => {
+        const files = entry.attachmentIds?.length || 0;
+        const text = [entry.message, files ? `${files} ${files === 1 ? "file" : "files"}` : ""].filter(Boolean).join("\n");
+        const row = messageReceiptRow(page, state, label, text);
+        if (controls.length) {
+          const actions = page.createElement("div");
+          actions.className = "message-receipt-actions";
+          actions.append(...controls);
+          row.append(actions);
+        }
+        rows.push(row);
+      };
+      if (preview) {
+        for (const row of target.previews) {
+          if (exactPreview(target, row)) continue;
+          item({...row.original, message: row.displayText ?? row.original.message}, row.failed ? "failed" : "accepted", row.label);
+        }
+        for (const original of attempts) {
+          const sending = active?.state === target && active.original.id === original.id;
+          const command = action("Check delivery", () => { if (target === state) checkDelivery(original.id); });
+          command.disabled = check.disabled;
+          item(original, sending ? "sending" : "unknown", sending ? active.retry ? "Checking delivery…" : "Sending…" :
+            target.status.get(original.id) || unknown, [command]);
+        }
+        for (const [index, entry] of waiting.entries()) {
+          if (attempts.some(original => original.id === entry.id)) continue;
+          const drop = action("Drop message", () => {
+            try {
+              if (target === state && currentScope() && ownsScope() && !blocked && state.dispatch.dropWaiting(entry.id)) state.fresh.delete(entry.id);
+            } catch (_) { failStorage(); update(); }
+          });
+          drop.disabled = blocked || !current;
+          const controls = [drop];
+          if (index === 0 && !target.fresh.has(entry.id)) {
+            const resume = action("Resume sending", () => {
+              if (target !== state || !currentScope() || !ownsScope() || blocked || state.dispatch.entries[0]?.id !== entry.id) return;
+              state.fresh.add(entry.id);
+              update();
+            });
+            resume.disabled = blocked || !current;
+            controls.unshift(resume);
+          }
+          item(entry, "waiting", messageReceiptLabel(entry), controls);
+        }
+      }
+      receipts.replaceChildren(...rows);
+      receipts.hidden = rows.length === 0;
     };
-    const canSendOrdinary = (selection, text, offers) => key === leadKey && canPreview() &&
-      token(selection) && Boolean(text && !text.startsWith("/")) && !uploads?.count() &&
-      !offers.steer && !offers.followUp;
+    let lastActions = {}, draftGeneration = 0, capturing = false;
     const update = () => {
-      check.hidden = !attempt;
-      check.disabled = blocked || Boolean(active) || !currentScope();
+      const sending = Boolean(active || target.dispatch?.active), current = currentScope() && ownsScope();
+      const offers = liveActions();
+      if (offers.send || offers.queue) lastActions = offers;
+      const visibleOffers = sending || target.dispatch?.entries.length ? lastActions : offers;
+      const space = !blocked && target.dispatch?.available &&
+        (target.attempts?.length || 0) + target.dispatch.entries.length < 20;
       if (send) {
         const text = freshText(textarea.value), count = uploads?.count() ?? 0;
-        const available = !blocked && !attempt && !active && currentScope() && text !== null;
-        const direct = frontier(), offers = composerOffers?.() || {};
-        const ordinary = ordinaryFrontier();
+        const candidate = visibleOffers.send;
+        const canQueue = current && space && text !== null;
         textarea.required = count === 0;
         renderComposerActions(send, queue, {
-          steering: Boolean(offers.steer),
-          sendEnabled: ordinary ? available && inputReady() && canSendOrdinary(ordinary, text, offers) :
-            available && inputReady() && (offers.steer ? count === 0 : Boolean(direct)) &&
-              Boolean(text || count) && uploads?.ready() !== false,
-          queueVisible: !ordinary && Boolean(offers.followUp),
-          queueEnabled: !ordinary && available && count === 0 && Boolean(text && offers.followUp),
+          steering: candidate?.delivery === "steer",
+          sendEnabled: canQueue && Boolean(candidate) && (sending || inputReady()) &&
+            (count ? !sending && !target.dispatch.entries.length && !candidate.delivery && !candidate.ordinary && uploads.ready() :
+              Boolean(text && (!candidate.ordinary || !text.startsWith("/")))),
+          queueVisible: Boolean(visibleOffers.queue),
+          queueEnabled: canQueue && Boolean(text && visibleOffers.queue) && count === 0,
         });
       }
       for (const control of page.querySelectorAll?.("[data-protected-queue-mutation], [data-protected-plan-mutation]") || []) {
-        control.disabled = blocked || Boolean(attempt || active) || !currentScope();
+        control.disabled = blocked || sending || !current || Boolean(target.dispatch?.entries.length || target.attempts?.length);
       }
       renderPreviews();
-      checkOriginalDelivery();
+      if (!capturing && !sending && !blocked && current && target.dispatch?.entries.length) void target.dispatch.drain();
     };
     const pause = () => {
-      if (active && attempt && ownsScope()) show(unknown);
-      submissions.pause(); submissions.resume(); active = null;
-      if (!ownsScope()) { uploads?.destroy(); uploads = null; previewScopes.clear(); }
+      submissions.pause(); submissions.resume();
+      target.fresh.clear();
+      lastActions = {};
+      if (!ownsScope()) { uploads?.destroy(); uploads = null; clearPreviews(); }
       update();
     };
-    const submit = async (retry, requested = "", mutation = null, plan = null) => {
-      if (blocked || active || !currentScope() || !ownsScope() || Boolean(attempt) !== retry) return;
-      const offers = composerOffers?.() || {}, direct = frontier();
-      const ordinaryOffer = !retry && ordinaryFrontier();
-      const ordinary = ordinaryOffer && !requested && !mutation && !plan;
-      const delivery = mutation || plan || ordinary ? "" : requested || (offers.steer ? "steer" : "");
-      const selection = ordinary ? ordinaryOffer : plan?.selection ?? mutation?.selection ?? (delivery ? offers[delivery] : direct);
-      const draft = textarea?.value ?? "", generation = draftGeneration;
-      const text = plan ? "Implement the plan." : mutation ? freshText(mutation.message) : freshText(draft);
-      const ids = mutation || plan ? [] : uploads?.ready() ? uploads.ids() : [];
-      if (!retry && (!form || !token(selection) || text === null ||
-          ordinaryOffer && (!ordinary || !canSendOrdinary(ordinaryOffer, text, offers)) ||
-          !mutation && !plan && delivery !== "followUp" && !inputReady() ||
-          delivery && (uploads?.count() || !text) ||
-          !mutation && !plan && ((!text && !ids.length) || uploads?.ready() === false) ||
-          mutation?.action === "edit" && !text)) return;
-      const originalStore = store;
-      attempts = originalStore.load();
-      if (!attempts || (retry ? JSON.stringify(attempts[0]) !== JSON.stringify(attempt) : attempts.length !== 0)) {
-        blocked = true; show(form ? storageError : unknown); update(); return;
-      }
-      if (!retry) {
-        const next = {id: browser.crypto.randomUUID(), message: text, selection,
-          ...(ordinary ? {ordinary: true, ordinaryAfter: String(previewState().cut)} : {}),
-          ...(ids.length ? {attachmentIds: ids} : {}),
-          ...(delivery ? {delivery, ...(delivery === "steer" ? {turn: offers.turn} : {})} : {}),
-          ...(mutation ? {action: mutation.action} : {}),
-          ...(plan ? {plan: {turn: plan.turn, digest: plan.digest}} : {})};
-        if (!originalStore.store(next)) { blocked = true; show(storageError); update(); return; }
-        attempt = next;
-        attemptDraft = {attempt, generation};
-      }
-      const original = attempt;
-      showPreview(original, retry);
-      if (retry) deliveryCheck = original;
-      // Allow the server's 30-second operation after its bounded body read.
+    const checkDelivery = id => {
+      if (blocked || active || target.dispatch?.active || !currentScope() || !ownsScope()) return;
+      const original = target.attempts?.find(entry => entry.id === id);
+      if (original) void execute(target, original, true);
+    };
+    const execute = async (state, original, retry = false) => {
+      const saved = load(state);
+      if (!saved || !same(saved.find(entry => entry.id === original.id), original)) { failStorage(); update(); return; }
       const read = submissions.begin(35_000);
-      active = read;
+      const operation = {state, original, retry, generation: draftGeneration};
+      active = operation;
+      let settled = false;
       consume();
-      show(retry ? "Checking delivery…" : "Sending…", false);
       update();
-      const current = () => currentScope() && ownsScope() && attempt === original && store === originalStore &&
-        active === read && read.isCurrent();
-      const settle = (failure = null, ordinaryEvent = null) => {
-        const sent = !failure;
-        consume();
-        const saved = originalStore.load();
-        if (!saved || JSON.stringify(saved[0]) !== JSON.stringify(original) || !originalStore.remove(original.id)) {
-          blocked = true; show(form ? storageError : unknown); return;
+      const current = () => target === state && currentScope() && ownsScope() && active === operation && read.isCurrent();
+      const settle = (failure, receipt, ordinaryEvent) => {
+        const saved = load(state), stored = saved?.find(entry => entry.id === original.id);
+        const legacy = state.legacy.load();
+        const store = legacy?.[0]?.id === original.id ? state.legacy : state.issued;
+        if (!same(stored, original) || !legacy || !store.remove(original.id)) { failStorage(); return; }
+        state.attempts = saved.filter(entry => entry.id !== original.id);
+        state.status.delete(original.id);
+        settled = true;
+        if (!failure && !original.action && !original.plan) {
+          const kind = ordinaryEvent || (original.delivery === "steer" ? "steering_added" :
+            original.delivery === "followUp" ? "future_turn_queued" : "input_received");
+          const id = receipt[protectedInputEvent];
+          const parts = /^event\/([1-9][0-9]{0,18})\/(input_received|steering_added|future_turn_queued)$/.exec(id);
+          const anchor = parts && parts[2] === kind && validEventSequence(parts[1]) ? {id, sequence: parts[1], kind} : null;
+          const label = kind === "future_turn_queued" ? "Queued" : ordinarySendLabels.get(ordinaryEvent) || "";
+          const row = {original, anchor, label};
+          state.previews = [...state.previews.slice(-19), row];
+          reconcile();
         }
-        attempt = null;
-        deliveryCheck = null;
-        settlePreview(original, sent, ordinaryEvent);
-        const originalGeneration = attemptDraft?.attempt === original ? attemptDraft.generation : 0;
-        attemptDraft = null;
-        if (sent && !original.action && !original.plan && textarea && draftGeneration === generation &&
-          draftGeneration === originalGeneration && textarea.value === draft &&
-          (text === original.message || retry && draft === original.message)) {
-          textarea.value = "";
-          draftGeneration++;
-          if (uploads?.ready() && sameAttemptAttachments(uploads.ids(), original.attachmentIds)) uploads.clear();
-        }
-        if (sent) show("");
-        else show(failure.controllerBusy && (textarea?.value || original.action === "edit") ?
-          "Another client has input control. Your draft is still here." :
-          assets.submissionFailurePresentation({code: failure.code, notSent: true}).message);
-        refresh(Boolean(original.action || original.delivery || ordinaryEvent === "future_turn_queued"), sent, original);
+        if (failure) {
+          if (!original.action && !original.plan) {
+            if (textarea && !textarea.value && !original.attachmentIds?.length && !state.dispatch.entries.length &&
+                operation.generation === draftGeneration && (!state.capturedDraft || state.capturedDraft === original.id)) {
+              textarea.value = original.message;
+            } else if (textarea) state.previews = [...state.previews.slice(-19), {original, label: "Not sent", failed: true}];
+          }
+          show(failure.controllerBusy && Boolean(textarea?.value) ? "Another client has input control. Your draft is still here." :
+            assets.submissionFailurePresentation({code: failure.code, notSent: true}).message);
+        } else show("");
+        refresh(Boolean(original.action || original.delivery || ordinaryEvent === "future_turn_queued"), !failure, original);
       };
       let abortRead;
       const aborted = new Promise((_, reject) => {
@@ -2450,6 +2525,7 @@
         read.signal.addEventListener("abort", abortRead, {once: true});
       });
       try {
+        const client = state.client;
         const submitted = original.plan ? client.implementPlan(original, retry, read.signal) :
           original.action ? client.mutateQueue(original, retry, read.signal) : client.message(original, retry, read.signal);
         const receipt = await Promise.race([submitted, aborted]);
@@ -2460,71 +2536,136 @@
             receipt.steered !== steered || receipt.queuedSubmissionId ||
             (original.ordinary ? !ordinarySendLabels.has(ordinaryEvent) ||
               (receipt.queuedSubmissionId !== undefined && receipt.queuedSubmissionId !== "") : ordinaryEvent != null)) {
-          show(unknown);
-        } else settle(null, ordinaryEvent);
+          state.status.set(original.id, unknown);
+        } else settle(null, receipt, ordinaryEvent);
       } catch (error) {
         if (!current()) return;
-        if ([401, 403, 404].includes(error.status)) { deliveryCheck = original; clearPreviews(); }
-        if (read.signal.aborted) show(unknown);
-        else if (error.status === 503 && error.code === "message_not_sent" && error.notSent) settle(error);
-        else if (error.status === 409 && error.code === "message_pending" && error.pending &&
-          error.clientUserMessageId === original.id && error.delivery === (original.delivery || "")) show("Message delivery is pending.", false);
-        else show(unknown);
+        if ([401, 403, 404].includes(error.status)) clearPreviews();
+        if (!read.signal.aborted && error.status === 503 && error.code === "message_not_sent" && error.notSent) settle(error);
+        else if (!read.signal.aborted && error.status === 409 && error.code === "message_pending" && error.pending && !error.notSent &&
+            error.clientUserMessageId === original.id && error.delivery === (original.delivery || "")) {
+          state.status.set(original.id, "Message delivery is pending.");
+        } else state.status.set(original.id, unknown);
       } finally {
         read.signal.removeEventListener("abort", abortRead);
+        const refreshOffer = !settled && target === state && currentScope() && ownsScope();
         read.finish();
-        if (active === read) active = null;
+        if (active === operation) active = null;
+        if (refreshOffer) refresh(false, false, original);
         update();
       }
     };
+    const capture = (actionName, mutation, plan) => {
+      if (blocked || !form || !currentScope() || !ownsScope() || !target.dispatch?.available ||
+          target.dispatch.entries.length + target.attempts.length >= 20) return;
+      const sending = Boolean(active || target.dispatch.active);
+      const offers = liveActions();
+      const offer = offers[actionName] || (sending || target.dispatch.entries.length ? lastActions[actionName] : null);
+      const text = plan ? "Implement the plan." : mutation ? freshText(mutation.message) : freshText(textarea.value);
+      if (text === null || mutation?.action === "edit" && !text) return;
+      const ids = mutation || plan ? [] : uploads?.ready() ? uploads.ids() : [];
+      const special = mutation || plan || ids.length;
+      if (!special && (!offer || !text || offer.ordinary && text.startsWith("/") || uploads?.count() ||
+          offer.delivery !== "followUp" && !sending && !target.dispatch.entries.length && !inputReady())) return;
+      if (special && (sending || target.dispatch.entries.length || !ids.length && target.attempts.length ||
+          ids.some(id => target.attempts.some(entry => entry.attachmentIds?.includes(id))) ||
+          !token(mutation?.selection ?? plan?.selection ?? offers.send?.selection) ||
+          ids.length && (!inputReady() || offers.send?.ordinary || offers.send?.delivery))) return;
+      const id = browser.crypto.randomUUID();
+      const state = target;
+      capturing = true;
+      try {
+        if (special) {
+          const original = {id, message: text, selection: mutation?.selection ?? plan?.selection ?? offers.send.selection,
+            ...(ids.length ? {attachmentIds: ids} : {}), ...(mutation ? {action: mutation.action} : {}),
+            ...(plan ? {plan: {turn: plan.turn, digest: plan.digest}} : {})};
+          prepare(state, original);
+          if (ids.length) {
+            if (!uploads.ready() || !sameAttemptAttachments(uploads.ids(), ids)) throw new Error(storageError);
+            uploads.clear();
+            draftGeneration++;
+            textarea.value = "";
+          }
+          void execute(state, original);
+        } else {
+          const {delivery, turn, ordinary} = offer;
+          state.fresh.add(id);
+          if (!state.dispatch.capture({id, action: actionName, message: text,
+            ...(delivery ? {delivery, ...(turn ? {turn} : {})} : {}), ...(ordinary ? {ordinary} : {})})) return;
+          state.capturedDraft = id;
+          draftGeneration++;
+          textarea.value = "";
+        }
+        if (!blocked) show("");
+      } catch (_) { failStorage(); }
+      finally { capturing = false; }
+      update();
+    };
     textarea?.addEventListener("input", () => { draftGeneration++; update(); });
-    if (form) bindComposerActions(form, (target, type, listener) => target?.addEventListener(type, listener), {
+    if (form) bindComposerActions(form, (node, type, listener) => node?.addEventListener(type, listener), {
       canSubmitFromKeyboard: () => !send.disabled,
-      submit: () => submit(false),
-      queue: () => submit(false, "followUp"),
+      submit: () => capture("send"),
+      queue: () => capture("queue"),
     });
-    check.addEventListener("click", () => { void submit(true); });
+    check.addEventListener("click", () => checkDelivery(target.attempts?.[0]?.id));
     const leadPlaceholder = textarea?.placeholder ?? "";
     const leadUploads = () => {
       const selected = new URLSearchParams(browser.location?.search).getAll("member");
-      if (form && uploadClient && key === leadKey && (selected.length === 0 || selected.length === 1 && selected[0] === "lead")) uploads = mountComposerUploads(form, assets, {
-        client: uploadClient,
-        storageKey: `workspace-portal.protected-uploads.${key}`,
-        onChange: update,
-      });
-    };
-    const drafts = new Map();
-    const selectTarget = (nextKey, nextClient) => {
-      if (nextKey === key) { client = nextClient; return; }
-      if (key && textarea) {
-        const submittedID = attempt && attemptDraft?.attempt === attempt &&
-          attemptDraft.generation === draftGeneration ? attempt.id : "";
-        drafts.set(key, {text: textarea.value, submittedID});
+      if (!form || !ownsScope() || target.key !== leadKey ||
+          (selected.length && (selected.length !== 1 || selected[0] !== "lead"))) return;
+      const storageKey = `workspace-portal.protected-uploads.${target.key}`;
+      const retained = new Set((target.attempts || []).flatMap(entry => entry.attachmentIds || []));
+      if (retained.size) {
+        try {
+          // Older tabs saved the selected upload draft separately. Detach only
+          // references now owned by a receipt, without removing server files.
+          const uploadStorage = browser.localStorage;
+          const raw = uploadStorage.getItem(storageKey);
+          if (raw !== null) {
+            const entries = JSON.parse(raw);
+            if (!Array.isArray(entries)) throw new Error(storageError);
+            const keep = entries.filter(entry => !retained.has(entry?.id));
+            if (keep.length !== entries.length) {
+              const value = JSON.stringify(keep);
+              uploadStorage.setItem(storageKey, value);
+              if (uploadStorage.getItem(storageKey) !== value) throw new Error(storageError);
+            }
+          }
+        } catch (_) { failStorage(); }
       }
-      pause();
-      uploads?.destroy();
-      uploads = null;
-      key = nextKey;
-      client = nextClient;
-      store = attemptStore(key);
-      attempts = store?.load();
-      attempt = attempts?.[0] || null;
-      blocked = !attempts;
-      const draft = drafts.get(key);
-      if (textarea) {
-        textarea.value = draft?.text ?? attempt?.message ?? "";
-        textarea.placeholder = key === leadKey ? leadPlaceholder : "Send a message…";
+      if (uploadClient) uploads = mountComposerUploads(form, assets, {client: uploadClient, storageKey, onChange: update});
+    };
+    const selectTarget = (nextKey, nextClient) => {
+      if (nextKey === target?.key) { target.client = nextClient; return; }
+      const initialDraft = target ? "" : textarea?.value || "";
+      if (target) {
+        if (target.key && textarea) drafts.set(target.key, textarea.value);
+        submissions.pause(); submissions.resume(); target.fresh.clear();
+      }
+      uploads?.destroy(); uploads = null;
+      lastActions = {};
+      if (targetStates.has(nextKey)) {
+        target = targetStates.get(nextKey);
+        target.client = nextClient;
+        target.cut = null;
+        target.visible.clear(); target.known.clear(); target.queue.clear();
+        blocked = Boolean(target.blocked) || !target.attempts || !target.dispatch.available;
+      } else {
+        blocked = !openTarget(nextKey, nextClient);
+        if (!blocked && nextKey) targetStates.set(nextKey, target);
       }
       draftGeneration++;
-      attemptDraft = attempt && (!draft || draft.submittedID === attempt.id) ? {attempt, generation: draftGeneration} : null;
-      show(attempt ? unknown : key && blocked ? storageError : "");
+      if (textarea) {
+        textarea.value = drafts.get(nextKey) ?? initialDraft;
+        textarea.placeholder = nextKey === leadKey ? leadPlaceholder : "Send a message…";
+      }
+      show(blocked ? storageError : "");
       leadUploads();
       update();
     };
-    leadUploads();
-    update();
-    return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, mutateQueue: mutation => submit(false, "", mutation),
-      implementPlan: plan => submit(false, "", null, plan)};
+    selectTarget(key, client);
+    return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, observeQueue,
+      mutateQueue: mutation => capture("send", mutation), implementPlan: plan => capture("send", null, plan)};
   };
 
   const mountSessionActions = (page, browser) => {
@@ -2973,6 +3114,7 @@
           entries = rows;
           render();
         } else renderWait();
+        composer()?.observeQueue(rows[protectedQueueSequences] || []);
         queueNotice().success();
       } catch (error) {
         if (!current()) return;
@@ -2980,6 +3122,7 @@
           editing = null;
           entries = [];
           firstSeen.clear();
+          composer()?.observeQueue([]);
           render();
           resetNotice();
         }
@@ -2997,6 +3140,7 @@
     const clear = (retired = false) => {
       reads.pause(); reads.resume(); active = null; pendingRefresh = false; lastRead = -Infinity;
       entries = []; firstSeen.clear(); resetNotice();
+      composer()?.observeQueue([]);
       if (retired) editing = null;
       list.replaceChildren(); panel.hidden = true; renderWait();
     };
@@ -4047,7 +4191,7 @@
         const id = encodeURIComponent(`${slug}~${target.address}`);
         return request(`/codex/conversations/${id}/message`, {
           method: "POST", expectedStatus: 202, signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
-          readControllerBusy: !retry,
+          readControllerBusy: !retry, readInputEvent: true,
           headers: {"X-Workspace-Conversation-Scope": target.scope, "X-Workspace-Send-Frontier": attempt.selection},
           body: JSON.stringify({message: attempt.message, clientUserMessageId: attempt.id, retry}),
         });
@@ -4120,8 +4264,7 @@
     const workingRows = () => workingCaption ? [workingCaption, ...workingToolRows] : workingToolRows;
     const toolDetails = new WeakMap();
     let expandedTools = new Set(), toolExpansionKey = "";
-    let newestGeneration = 0, newestReadSequence = 0, publicHistory = false;
-    const newestReadID = Symbol("newestReadID");
+    let newestGeneration = 0, publicHistory = false;
     let inPage = true, historyVisible = false, newestApplied = false;
     const boundScope = () => body.dataset.session === slug && body.dataset.sessionBackend === backend &&
       body.dataset.conversationScope === scope &&
@@ -4440,7 +4583,6 @@
     };
     const readPage = async (signal, cursor) => {
       if (retired || !currentHistoryScope()) throw new Error("Conversation backend is unavailable");
-      const readID = cursor ? undefined : ++newestReadSequence;
       const selected = member;
       const expected = selected?.scope || threadID;
       const source = selected ? memberClient(selected) : client;
@@ -4463,7 +4605,6 @@
            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp) ||
            !Number.isFinite(Date.parse(timestamp))))) throw new Error("Conversation backend is unavailable");
       if (result.entries.some(entry => entry?.kind === "tool" && !normalizeTool(entry))) throw changedHistory;
-      if (readID !== undefined) result[newestReadID] = readID;
       const projection = result[protectedHistoryProjection];
       const projected = projection === "public-v1";
       if (selected) {
@@ -4660,8 +4801,8 @@
     const renderRows = (changed, reset) => {
       const current = new Map([...entries.children].filter(node => node.dataset.transcriptEntryKey)
         .map(node => [node.dataset.transcriptEntryKey, node]));
-      const historyRows = filter === "team" || filter === "sessions" ? [] :
-        [...history.rows, ...workingRows()].filter(({entry}) => visible(entry));
+      const knownHistory = [...history.rows, ...workingRows()];
+      const historyRows = filter === "team" || filter === "sessions" ? [] : knownHistory.filter(({entry}) => visible(entry));
       const visibleSessions = showSessions() ? sessionRows : [];
       const visibleRows = [...historyRows, ...(showRoom() ? roomRows : []), ...visibleSessions];
       const separators = new Map([...entries.children].filter(node => node.dataset.transcriptDateKey)
@@ -4723,7 +4864,7 @@
       if (nodes.length !== entries.children.length || nodes.some((node, i) => entries.children[i] !== node)) {
         entries.replaceChildren(...nodes);
       }
-      composer?.reconcileVisible(historyRows, workingCaption?.entry);
+      composer?.reconcileVisible(historyRows, workingCaption?.entry, knownHistory);
     };
     const clearWorkingCaption = () => {
       if (!workingCaption) return;
@@ -4888,7 +5029,7 @@
         }
       }
       if (!isCurrent() || !currentHistoryScope()) return;
-      if (kind === "newest") composer?.observeNewest([...result.entries, ...tools, ...captions], result[newestReadID]);
+      if (kind === "newest") composer?.observeNewest([...result.entries, ...tools, ...captions]);
       renderRows(changed, reset);
       if (kind === "newest") {
         renderedPage = true;
@@ -5158,7 +5299,6 @@
       composer = mountProtectedDirectComposer({
         page, browser, client, assets, key: directKey, currentScope: current, ownsScope: () => !retired && boundScope(), uploadClient, memberDirect: memberDirectKeys.size > 0,
         hasNewest: () => renderedPage,
-        newestReadBeforeInput: () => member ? newestReadSequence : undefined,
         frontier: () => member ? memberFrontier : displayedOffer?.ordinary ? "" : displayedOffer?.selection || "",
         ordinaryFrontier: () => !member && displayedOffer?.ordinary ? displayedOffer.selection : "",
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,

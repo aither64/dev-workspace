@@ -20,13 +20,14 @@ const conversationWorkSource = () => appSection("  const mountConversationWork =
 const tick = () => new Promise(setImmediate);
 const deferred = () => {let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};};
 
-test("protected composer checks the original delivery once and fences its result", async t => {
+test("protected composer explicitly checks the original delivery and fences its result", async t => {
   const {mountProtectedDirectComposer, createProtectedLeadClient} = require("./static/app.js");
   const id = "00112233-4455-4677-8899-aabbccddeeff", selection = "a".repeat(64), scope = "b".repeat(64);
   const message = "saved draft", turn = "c".repeat(32);
   const receipt = attempt => ({clientUserMessageId: id, turnId: attempt.turn || "", steered: Boolean(attempt.turn)});
-  function mount({saved = null, visible = true, steer = false} = {}) {
-    const textarea = Object.assign(new EventTarget(), {maxLength: 100, value: saved ? "" : message});
+  function mount({saved = null, visible = true, steer = false, values = new Map(), issued = new Map(),
+    failPromotion = false, draft = saved ? "" : message} = {}) {
+    const textarea = Object.assign(new EventTarget(), {maxLength: 100, value: draft});
     const form = Object.assign(new EventTarget(), {elements: {message: textarea}, querySelector: () => null});
     const check = new EventTarget(), send = new EventTarget();
     const notice = {classList: {toggle() {}}};
@@ -38,16 +39,21 @@ test("protected composer checks the original delivery once and fences its result
       requests.push({...request, path, body: JSON.parse(options.body), signal: options.signal, headers: options.headers});
       return request.promise;
     }});
-    const browser = {sessionStorage: {}, crypto: {randomUUID() { uuidCalls++; return id; }}};
-    const store = {load: () => saved ? [structuredClone(saved)] : [], store(attempt) { saved = attempt; return true; },
-      remove(value) { assert.equal(value, saved.id); saved = null; return true; }};
-    const assets = {createDurableAttemptStore: () => store};
+    const sessionStorage = {getItem: key => values.get(key) ?? null, setItem(key, value) {
+      if (failPromotion && key.endsWith(".order") && JSON.parse(value).entries.length === 0) throw new Error("interrupted promotion");
+      values.set(key, value);
+    }};
+    const browser = {sessionStorage, crypto: {randomUUID() { uuidCalls++; return id; }}};
+    const legacy = {load: () => saved ? [structuredClone(saved)] : [], remove(value) { assert.equal(value, saved.id); saved = null; return true; }};
+    const store = {load: () => [...issued.values()].map(value => structuredClone(value)), store(attempt) { issued.set(attempt.id, attempt); return true; },
+      remove: value => issued.delete(value)};
+    const assets = {createDurableAttemptStore: ({prefix}) => prefix ? store : legacy};
     const composer = mountProtectedDirectComposer({page: {getElementById: name => nodes[name]}, browser, client, assets, key: scope,
       currentScope: () => visible && activeScope, ownsScope: () => activeScope, frontier: () => selection,
       ordinaryFrontier: () => "",
       composerOffers: () => steer ? {steer: selection, turn} : {}, consume() {}, refresh: (...args) => refreshes.push(args)});
     t.after(() => {activeScope = false; composer.pause();});
-    return {textarea, form, check, requests, refreshes, composer, store, saved: () => saved, uuidCalls: () => uuidCalls,
+    return {textarea, form, check, requests, refreshes, composer, store, saved: () => saved || issued.get(id) || null, uuidCalls: () => uuidCalls,
       visible(value) { visible = value; composer.update(); }, leave() { activeScope = false; composer.pause(); }};
   }
   function sameLookup(original, lookup) {
@@ -66,9 +72,9 @@ test("protected composer checks the original delivery once and fences its result
     f.textarea.dispatchEvent(new Event("input"));
     original.reject(new TypeError("dispatch response lost"));
     await tick();
-    assert.equal(f.requests.length, 2);
-    sameLookup(original, f.requests[1]);
+    assert.equal(f.requests.length, 1);
     f.check.dispatchEvent(new Event("click"));
+    sameLookup(original, f.requests[1]);
     for (let i = 0; i < 10; i++) f.composer.update();
     assert.equal(f.requests.length, 2);
     f.requests[1].resolve(receipt(f.saved()));
@@ -76,7 +82,7 @@ test("protected composer checks the original delivery once and fences its result
     assert.equal(f.saved(), null);
     assert.equal(f.textarea.value, message, "an equal-text edit is still a newer draft");
     assert.equal(f.uuidCalls(), 1);
-    assert.equal(f.refreshes.length, 1);
+    assert.equal(f.refreshes.length, 2);
   }
   const saved = {id, selection, message};
   const restored = mount({saved, visible: false});
@@ -84,6 +90,9 @@ test("protected composer checks the original delivery once and fences its result
   assert.equal(restored.requests.length, 0);
   restored.visible(true);
   await tick();
+  assert.equal(restored.requests.length, 0);
+  assert.equal(restored.textarea.value, "");
+  restored.check.dispatchEvent(new Event("click"));
   assert.deepEqual(restored.requests[0].body, {message, clientUserMessageId: id, retry: true});
   restored.leave();
   assert(restored.requests[0].signal.aborted);
@@ -93,8 +102,26 @@ test("protected composer checks the original delivery once and fences its result
   assert.equal(restored.refreshes.length, 0);
   assert.equal(restored.uuidCalls(), 0);
 
+  const values = new Map(), issued = new Map();
+  const interrupted = mount({values, issued, failPromotion: true});
+  interrupted.form.dispatchEvent(new Event("submit", {cancelable: true}));
+  await tick();
+  assert.equal(interrupted.requests.length, 0);
+  assert.equal(issued.get(id).message, message);
+  interrupted.leave();
+  const recovered = mount({values, issued, draft: ""});
+  await tick();
+  assert.equal(recovered.requests.length, 0);
+  recovered.check.dispatchEvent(new Event("click"));
+  assert.deepEqual(recovered.requests[0].body, {message, clientUserMessageId: id, retry: true});
+  recovered.requests[0].resolve(receipt(issued.get(id)));
+  await tick();
+  assert.equal(issued.size, 0);
+
   const unknown = mount({saved});
   await tick();
+  assert.equal(unknown.requests.length, 0);
+  unknown.check.dispatchEvent(new Event("click"));
   unknown.requests[0].resolve({...receipt(saved), clientUserMessageId: "another request"});
   await tick();
   for (let i = 0; i < 10; i++) unknown.composer.update();
