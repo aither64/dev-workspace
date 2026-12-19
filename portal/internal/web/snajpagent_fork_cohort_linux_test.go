@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -23,7 +24,9 @@ import (
 
 func TestSnajpagentWholeForkFullProviderPolicyObservesOncePerPass(t *testing.T) {
 	s, _, receipt, spec := snajpagentCompositionFixture(t)
+	receipt.Schema = snajpagentWholeForkReceiptSchema
 	receipt.Request.Kind = "fork"
+	receipt.Request.WholeFork = wholeForkReceiptFixture(t, true).Request.WholeFork
 	receipt.Request.HostProvider = "fixture-gateway"
 	preset := managedFullTeamFixture(5) // lead and seven peers
 	for i := range preset.Members {
@@ -39,7 +42,17 @@ func TestSnajpagentWholeForkFullProviderPolicyObservesOncePerPass(t *testing.T) 
 	receipt.Snajpagent.ConfigDigest = planDigest(string(ini))
 
 	op, host := newForkFullProofFixture(t, s, receipt, spec, preset)
+	var policyDeadline time.Time
 	pass := func(ctx context.Context) error {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("provider check ran without its request deadline")
+		}
+		if policyDeadline.IsZero() {
+			policyDeadline = deadline
+		} else if deadline != policyDeadline {
+			t.Fatal("a fresh cohort pass reset the provider deadline")
+		}
 		observation, err := observeSnajpagentForkFull(ctx, host, op.Custody)
 		if err != nil {
 			return err
@@ -54,8 +67,12 @@ func TestSnajpagentWholeForkFullProviderPolicyObservesOncePerPass(t *testing.T) 
 		}
 		return nil
 	}
+	started := time.Now()
 	if _, err := s.authorizeInstalledSnajpagentProvider(t.Context(), receipt, pass); err != nil {
 		t.Fatal(err)
+	}
+	if policyDeadline.Sub(started) < 60*time.Second || time.Until(policyDeadline) > 60*time.Second {
+		t.Fatal("Whole Full provider work did not get its 60-second phase")
 	}
 	if host.inspects != 3 || host.rooms != 3 || host.members != 3*len(preset.Members) {
 		t.Fatalf("three policy passes used %d host Inspect, %d Room Status and %d member Inspect calls", host.inspects, host.rooms, host.members)
@@ -63,7 +80,10 @@ func TestSnajpagentWholeForkFullProviderPolicyObservesOncePerPass(t *testing.T) 
 	// The next pass must obtain a fresh observation. A valid lead and Room
 	// cannot substitute for a crossed member receipt in that pass.
 	host.changed = preset.Members[len(preset.Members)-1].Address
-	if _, err := s.authorizeInstalledSnajpagentProvider(t.Context(), receipt, pass); !errors.Is(err, teamruntime.ErrSnajpagentTeamHeld) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	policyDeadline, _ = ctx.Deadline()
+	if _, err := s.authorizeInstalledSnajpagentProvider(ctx, receipt, pass); !errors.Is(err, teamruntime.ErrSnajpagentTeamHeld) {
 		t.Fatalf("crossed peer passed destination policy: %v", err)
 	}
 	if host.inspects != 4 || host.rooms != 4 || host.members != 4*len(preset.Members) {

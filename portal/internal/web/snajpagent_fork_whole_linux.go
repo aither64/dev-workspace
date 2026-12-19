@@ -118,7 +118,7 @@ func (s *Server) wholeForkSourceEligible(ctx context.Context, lead *snajpagentHi
 }
 
 func (s *Server) serveSnajpagentWholeFork(ctx context.Context, w http.ResponseWriter, r *http.Request,
-	grant *snajpagentHistoryGrant, form snajpagentForkForm,
+	grant *snajpagentHistoryGrant, form snajpagentForkForm, acceptanceDeadline time.Time,
 ) {
 	slug, err := creationDestination(form.Name, form.CreationDate)
 	if err != nil || slug == grant.audience.receipt.Slug || r.URL.RawQuery != "" || r.URL.ForceQuery || r.URL.RawPath != "" {
@@ -129,7 +129,12 @@ func (s *Server) serveSnajpagentWholeFork(ctx context.Context, w http.ResponseWr
 	receipt, _, err := s.readSnajpagentCreationReceipt(slug)
 	var config providerconfig.Config
 	if errors.Is(err, os.ErrNotExist) {
-		receipt, config, err = s.acceptSnajpagentWholeFork(ctx, r, grant, form, slug)
+		acceptance, cancel := context.WithDeadline(ctx, acceptanceDeadline)
+		receipt, config, err = s.acceptSnajpagentWholeFork(acceptance, r, grant, form, slug)
+		if err != nil {
+			err = errors.Join(err, acceptance.Err())
+		}
+		cancel()
 	} else if err == nil {
 		if !sameSnajpagentWholeForkSubmission(receipt, grant, form) {
 			err = sessionlaunch.ErrConflict
@@ -260,6 +265,18 @@ func (s *Server) withSnajpagentWholeForkSource(ctx context.Context, r *http.Requ
 	return operation(lead, op, check)
 }
 
+func (capture snajpagentForkCapture) recheckLocal(ctx context.Context) error {
+	if err := capture.check(ctx); err != nil {
+		return err
+	}
+	for _, seat := range capture.cohort.seats {
+		if err := seat.pin.RecheckFiles(ctx); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
 func (s *Server) continueSnajpagentWholeFork(ctx context.Context, r *http.Request, grant *snajpagentHistoryGrant,
 	receipt snajpagentCreationReceipt, config providerconfig.Config,
 ) error {
@@ -267,7 +284,23 @@ func (s *Server) continueSnajpagentWholeFork(ctx context.Context, r *http.Reques
 	run := s.snajpagentWebRuntime()
 	provision := &snajpagentProvisionGrant{}
 	run.AppStorePath, run.Provider, run.provision = fork.DestinationApp, config, provision
-	var sourceCheck func(context.Context) error
+	var sourceCheck, sourceHostCheck func(context.Context) error
+	if receipt.Request.Team != nil {
+		run.wholeTeamForkHostCheck = func(ctx context.Context, starting bool) error {
+			if sourceHostCheck == nil {
+				return sessionlaunch.ErrHeld
+			}
+			if err := sourceHostCheck(ctx); err != nil {
+				return err
+			}
+			if starting {
+				// The host runner is next. Readiness and every later effect
+				// use the exact destination, including after a lost reply.
+				sourceCheck, sourceHostCheck = nil, nil
+			}
+			return nil
+		}
+	}
 	run.managedPolicy = func(ctx context.Context, got snajpagentCreationReceipt) error {
 		if !got.sameRequest(receipt) || s.checkSnajpagentTeamOperator(ctx, r) != nil ||
 			!s.qualifiedSnajpagentWholeForkWriter(ctx, fork.DestinationApp) ||
@@ -299,11 +332,15 @@ func (s *Server) continueSnajpagentWholeFork(ctx context.Context, r *http.Reques
 				sourceCheck = func(ctx context.Context) error {
 					return capture.cohort.recheck(ctx, lead, op, s.config.SnajpagentNew.HostHelper, capture.check)
 				}
+				if receipt.Request.Team != nil {
+					sourceHostCheck, sourceCheck = sourceCheck, capture.recheckLocal
+				}
 				// Bind the request-local grant only while both the destination
 				// locks and the exact source proof are held.
 				provision.server, provision.receiptSHA = s, planDigest(string(raw))
 				defer func() {
-					provision.server, provision.receiptSHA, sourceCheck = nil, "", nil
+					provision.server, provision.receiptSHA = nil, ""
+					sourceCheck, sourceHostCheck = nil, nil
 				}()
 				return operation(creation, destination)
 			})

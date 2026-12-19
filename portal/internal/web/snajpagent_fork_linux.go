@@ -25,6 +25,7 @@ import (
 const (
 	snajpagentForkRequestTimeout    = 90 * time.Second
 	snajpagentForkAcceptanceTimeout = 15 * time.Second
+	snajpagentWholeTeamForkTimeout  = 360 * time.Second
 )
 
 type snajpagentForkForm struct {
@@ -87,14 +88,16 @@ func (s *Server) snajpagentForkRequest(w http.ResponseWriter, r *http.Request, s
 		s.writeError(w, r, http.StatusBadRequest, "Invalid session request.")
 		return true
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), snajpagentForkRequestTimeout)
+	started := time.Now()
+	timeout := s.snajpagentForkTimeout(binding, grant, form.WholeSession)
+	ctx, cancel := context.WithDeadline(r.Context(), started.Add(timeout))
 	defer cancel()
 	stopServer := context.AfterFunc(s.operationContext, cancel)
 	defer stopServer()
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
 	defer stopGrant()
 	if form.WholeSession {
-		s.serveSnajpagentWholeFork(ctx, w, r, grant, form)
+		s.serveSnajpagentWholeFork(ctx, w, r, grant, form, started.Add(snajpagentForkRequestTimeout))
 		return true
 	}
 
@@ -153,6 +156,28 @@ func (s *Server) snajpagentForkRequest(w http.ResponseWriter, r *http.Request, s
 		"state": "ready", "url": "/" + accepted.Request.Slug + "/",
 	})
 	return true
+}
+
+func (s *Server) snajpagentForkTimeout(binding session.BackendBinding, grant *snajpagentHistoryGrant, whole bool) time.Duration {
+	if !whole || binding.Backend != snajpagentNewBackend || binding.State != "ready" {
+		return snajpagentForkRequestTimeout
+	}
+	source, raw, err := s.readSnajpagentCreationReceipt(binding.Slug)
+	if err != nil || source.Request.Kind != "new" || source.Request.Team == nil ||
+		source.ReceiptID != binding.CreationReceiptID || source.Snajpagent.SessionIncarnation != binding.SessionIncarnation ||
+		grant.audience.receiptSHA256 != planDigest(string(raw)) {
+		return snajpagentForkRequestTimeout
+	}
+	addresses := source.Request.Team.addresses()
+	if len(binding.Conversations) != len(addresses) {
+		return snajpagentForkRequestTimeout
+	}
+	for i, conversation := range binding.Conversations {
+		if conversation.Address != addresses[i] || conversation.State != "ready" {
+			return snajpagentForkRequestTimeout
+		}
+	}
+	return snajpagentWholeTeamForkTimeout
 }
 
 func (s *Server) checkSnajpagentForkGrant(ctx context.Context, grant *snajpagentHistoryGrant, source snajpagentForkSource) error {

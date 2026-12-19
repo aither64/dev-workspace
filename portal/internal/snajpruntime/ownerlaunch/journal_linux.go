@@ -584,6 +584,24 @@ func (pin *JournalPin) Recheck(ctx context.Context) error {
 	return err
 }
 
+// RecheckFiles keeps the local file identities and the pinned prefix available.
+// Callers still need RecheckState at boundaries requiring fresh writer proof.
+func (pin *JournalPin) RecheckFiles(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pin.mu.Lock()
+	defer pin.mu.Unlock()
+	if pin.journalSource == nil || !pin.currentNames() {
+		return errJournalCustody
+	}
+	stat, err := pin.journal.Stat()
+	if err != nil || stat.Size() < int64(pin.snapshot.End) {
+		return errJournalCustody
+	}
+	return ctx.Err()
+}
+
 // RecheckState returns the observation from the same exact-bound check.
 // Each recheck uses a fresh passive connection to the original owner.
 func (pin *JournalPin) RecheckState(ctx context.Context) (sessionview.State, error) {

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,61 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
+
+func TestSnajpagentWholeForkFullBudgetRequiresExactReadyTeam(t *testing.T) {
+	team, err := freezeSnajpagentNewTeam(managedFullTeamFixture(5), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := snajpagentNewFixture()
+	source.Schema, source.Request.Team, source.Snajpagent.IRCControlVersion = snajpagentTeamNewReceiptSchema, team, 2
+	source.Request.HostProvider = "fixture-gateway"
+	source.Request.InitialInput.AttachmentIDs = []string{}
+	source.Request.InitialInput.PayloadDigest = source.Request.InitialInput.digest()
+	data, err := source.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{
+		config:         Config{Workspace: source.Workspace, WorkspaceName: source.WorkspaceName},
+		operationStore: &lifecycleOperationStore{directory: t.TempDir()},
+	}
+	if err := os.Mkdir(s.creationDirectory(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.creationPath(source.Request.Slug), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	binding := session.BackendBinding{
+		Backend: snajpagentNewBackend, Slug: source.Request.Slug, State: "ready",
+		CreationReceiptID: source.ReceiptID, SessionIncarnation: source.Snajpagent.SessionIncarnation,
+	}
+	for _, address := range team.addresses() {
+		binding.Conversations = append(binding.Conversations, session.BackendConversation{Address: address, State: "ready"})
+	}
+	grant := &snajpagentHistoryGrant{audience: snajpagentHistoryAudience{receiptSHA256: planDigest(string(data))}}
+	if got := s.snajpagentForkTimeout(binding, grant, true); got != 360*time.Second {
+		t.Fatalf("exact ready Full binding gets %v", got)
+	}
+	if got := s.snajpagentForkTimeout(binding, grant, false); got != 90*time.Second {
+		t.Fatalf("legacy Fork got Full budget %v", got)
+	}
+	partial := binding
+	partial.Conversations = slices.Clone(binding.Conversations)
+	partial.Conversations[1].State = "creating"
+	if got := s.snajpagentForkTimeout(partial, grant, true); got != 90*time.Second {
+		t.Fatalf("unready cohort got Full budget %v", got)
+	}
+	grant.audience.receiptSHA256 = strings.Repeat("0", 64)
+	if got := s.snajpagentForkTimeout(binding, grant, true); got != 90*time.Second {
+		t.Fatalf("crossed source receipt got Full budget %v", got)
+	}
+	if snajpagentReceiptProviderTimeout(wholeForkReceiptFixture(t, true)) != 60*time.Second ||
+		snajpagentReceiptProviderTimeout(wholeForkReceiptFixture(t, false)) != 20*time.Second ||
+		snajpagentReceiptProviderTimeout(source) != 20*time.Second {
+		t.Fatal("provider budget changed outside Whole Full Fork")
+	}
+}
 
 func TestSnajpagentWholeForkHoldLogsClosedStage(t *testing.T) {
 	var output bytes.Buffer

@@ -5,10 +5,13 @@ package sessionlaunch
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
@@ -16,6 +19,112 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
+
+func TestWholeTeamForkInstalledHostRechecksOnlyAtIssueBoundaries(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("installed test requires the Go package root")
+	}
+	goBin, err = filepath.EvalSymlinks(goBin)
+	const store = "/nix/store/"
+	storePath, found := strings.CutPrefix(goBin, store)
+	packageName, _, nested := strings.Cut(storePath, "/")
+	if err != nil || !found || !nested {
+		t.Skip("installed test requires a canonical Nix package root")
+	}
+	app := filepath.Join(store, packageName)
+	if _, err := os.Lstat(filepath.Join(app, "bin", "workspace-snajpagent-host")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("test Go package unexpectedly has a workspace host helper")
+	}
+	for _, mode := range []struct {
+		name  string
+		start bool
+		phase Phase
+		calls []bool
+	}{
+		{name: "before checkpoint", phase: Accepted, calls: []bool{false}},
+		{name: "before installed Start", start: true, phase: HostIssued, calls: []bool{false, true}},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			c, spec, peers := fixture(t)
+			spec.Descriptor.AppStorePath = app
+			seed := ownerlaunch.ForkRoleSeed{Address: "lead", Child: peers.owner.SessionID, Source: strings.Repeat("d", 32),
+				Watermark: ownerlaunch.ForkWatermark{Sequence: 4, End: 800, SHA256: strings.Repeat("6", 64)},
+				Operation: spec.InitialOperationID, Rows: []ownerlaunch.ForkRoleRow{{Role: "user", Text: "inherited"}}}
+			role, err := seed.Ref()
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec.Worker.ManagedNewV1, spec.Worker.ForkRole = role.SHA256, role
+			spec.Worker.HostContext, spec.Worker.HostContextSHA256, err = supervisor.TeamHostContext("Lead role", []string{"lead", "implementer0"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec.Worker.IRCControl, spec.Worker.NativeTeamFallback, spec.Worker.FixedPrimarySelection = true, true, true
+			for _, dir := range []string{
+				filepath.Dir(spec.PackageRoot), filepath.Join(spec.InstanceDirectory, "tmp"), filepath.Join(spec.InstanceDirectory, "var-tmp"),
+			} {
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(app, spec.PackageRoot); err != nil {
+				t.Fatal(err)
+			}
+			host, err := hostcontroller.New(filepath.Dir(filepath.Dir(spec.InstanceDirectory)), filepath.Join(app, "bin", "workspace-snajpagent-host"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Host, c.Worker, c.RequireInstalledStartAdmission = host, host, true
+			denied := errors.New("source withdrew")
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			deadline, _ := ctx.Deadline()
+			var calls []bool
+			c.AdmitWholeTeamForkHost = func(ctx context.Context, start bool) error {
+				progress, err := c.Inspect(spec)
+				expected := Accepted
+				if start {
+					expected = HostIssued
+				}
+				if got, _ := ctx.Deadline(); got != deadline || err != nil || progress.Phase != expected {
+					t.Fatalf("source check at %s with deadline %v: %v", progress.Phase, got, err)
+				}
+				calls = append(calls, start)
+				if start == mode.start {
+					return denied
+				}
+				return nil
+			}
+			bound, err := c.bindInstalledStartAdmission(spec)
+			if err != nil || bound.Host.(*hostcontroller.Controller) == bound.Worker.(*hostcontroller.Controller) || len(calls) != 0 {
+				t.Fatal("Whole source proof was attached to worker startup", err)
+			}
+			progress, err := c.Continue(ctx, spec)
+			if !errors.Is(err, denied) || progress.Phase != mode.phase || !reflect.DeepEqual(calls, mode.calls) {
+				t.Fatalf("source withdrawal at %s: phase=%s calls=%v err=%v", mode.name, progress.Phase, calls, err)
+			}
+			if !mode.start {
+				return
+			}
+			record, err := c.load(spec)
+			if err != nil || record.Host == nil {
+				t.Fatal("possible host issue lost its exact request", err)
+			}
+			peers.spec = spec
+			peers.host.RequestRef = *record.Host
+			peers.host.Outcome = hostcontroller.Unknown
+			reopened := cold(c)
+			reopened.Host, reopened.Worker = peers, peers
+			reopened.RequireInstalledStartAdmission, reopened.AdmitWholeTeamForkHost = false, nil
+			retained, err := reopened.Continue(ctx, spec)
+			if !errors.Is(err, ErrHeld) || retained.Phase != HostIssued || !reflect.DeepEqual(calls, mode.calls) {
+				t.Fatalf("possible host issue escaped inspection: phase=%s calls=%v err=%v", retained.Phase, calls, err)
+			}
+			checkCalls(t, peers, "host-inspect")
+		})
+	}
+}
 
 func TestWholeForkReconcilesOriginalChildAndReopensExactCohort(t *testing.T) {
 	for _, kind := range []string{"solo", "full", "full-cold"} {

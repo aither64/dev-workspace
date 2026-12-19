@@ -58,10 +58,11 @@ type snajpagentNewRuntime struct {
 	provision *snajpagentProvisionGrant
 	// Private operation policy proof. Other internal fixture callers retain
 	// their existing contract.
-	managedPolicy  func(context.Context, snajpagentCreationReceipt) error
-	retainedPolicy func(context.Context, *os.File) error
-	installedWeb   bool
-	gatewayTurns   GatewayTurnsMode
+	managedPolicy          func(context.Context, snajpagentCreationReceipt) error
+	wholeTeamForkHostCheck func(context.Context, bool) error
+	retainedPolicy         func(context.Context, *os.File) error
+	installedWeb           bool
+	gatewayTurns           GatewayTurnsMode
 	// Expose Full Team only once native room startup is qualified by the
 	// selected runtime composition.
 	nativeTeamNew bool

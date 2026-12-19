@@ -54,6 +54,9 @@ func (s *Server) runSnajpagentWholeForkLocked(ctx context.Context, controller *s
 		defer enrollment.Close()
 	}
 	action := s.snajpagentActionController(controller, receipt, runtime.managedPolicy, enrollment)
+	if !possibleWorker {
+		action.AdmitWholeTeamForkHost = runtime.wholeTeamForkHostCheck
+	}
 	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
 	admit := func() error { return action.Admit(ctx, ref, receipt.ReceiptID) }
 	if err := admit(); err != nil {

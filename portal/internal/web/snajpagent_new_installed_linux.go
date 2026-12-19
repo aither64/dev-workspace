@@ -348,7 +348,7 @@ func (s *Server) authorizeInstalledSnajpagentProviderWithPin(ctx context.Context
 	if err != nil {
 		return config, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, snajpagentReceiptProviderTimeout(receipt))
 	defer cancel()
 	if pin == nil && s.installedSnajpagentNeedsEnrollment(receipt) && s.config.SnajpagentNew.OpenSubscriptionEnrollment != nil {
 		if _, err := snajpagentAcceptedProvider(config, receipt, s.config.SnajpagentNew.providerMenu(receipt.Snajpagent)); err != nil {
@@ -406,6 +406,13 @@ func (s *Server) authorizeInstalledSnajpagentProviderWithPin(ctx context.Context
 		}
 	}
 	return current, nil
+}
+
+func snajpagentReceiptProviderTimeout(receipt snajpagentCreationReceipt) time.Duration {
+	if receipt.Schema == snajpagentWholeForkReceiptSchema && receipt.Request.WholeFork != nil && receipt.Request.Team != nil {
+		return 60 * time.Second
+	}
+	return 20 * time.Second
 }
 
 // Opening a pin does not authorize an effect. The caller retains the existing
