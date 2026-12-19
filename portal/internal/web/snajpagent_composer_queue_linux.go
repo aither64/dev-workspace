@@ -7,6 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aither64/codex-web/conversation"
@@ -16,6 +19,8 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 )
+
+const snajpagentQueueSequencesHeader = "X-Workspace-Queue-Sequences"
 
 func (s *Server) snajpagentProtectedComposer() bool {
 	installed, runtime := s.config.SnajpagentNew, s.snajpagentHistoryIssuer()
@@ -36,6 +41,27 @@ type snajpagentQueueProjection struct {
 type snajpagentQueuedInput struct {
 	row    backend.QueueEntry
 	target sessionview.QueueTarget
+}
+
+// Project the rows and their creation sequences together. An edit changes
+// the row's opaque mutation selector, while its creation sequence stays fixed.
+func snajpagentQueueRows(entries []snajpagentQueuedInput) ([]backend.QueueEntry, string, error) {
+	if len(entries) > history.MaxEntries {
+		return nil, "", sessionlaunch.ErrHeld
+	}
+	rows := make([]backend.QueueEntry, len(entries))
+	sequences := make([]string, len(entries))
+	var previous uint64
+	for i, entry := range entries {
+		sequence := entry.target.QueueSeq
+		if sequence <= previous || sequence > math.MaxInt64 {
+			return nil, "", sessionlaunch.ErrHeld
+		}
+		rows[i] = entry.row
+		sequences[i] = strconv.FormatUint(sequence, 10)
+		previous = sequence
+	}
+	return rows, strings.Join(sequences, ","), nil
 }
 
 func (p snajpagentQueueProjection) entryID(target sessionview.QueueTarget) string {
@@ -172,13 +198,16 @@ func (s *Server) resolveSnajpagentQueueView(ctx context.Context, slug string) (c
 		if err != nil || operator(readCtx) != nil {
 			return nil, sessionlaunch.ErrHeld
 		}
+		rows, sequences, err := snajpagentQueueRows(entries)
+		if err != nil {
+			return nil, err
+		}
 		if err := op.publish(readCtx, peer); err != nil {
 			return nil, err
 		}
 		op.transport.checkPublication = operator
-		rows := make([]backend.QueueEntry, 0, len(entries))
-		for _, entry := range entries {
-			rows = append(rows, entry.row)
+		if sequences != "" {
+			op.transport.Header().Set(snajpagentQueueSequencesHeader, sequences)
 		}
 		return rows, nil
 	}}

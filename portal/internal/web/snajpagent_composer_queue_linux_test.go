@@ -3,14 +3,18 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -40,7 +44,7 @@ func TestProtectedComposerQueueHTTP(t *testing.T) {
 	scope := grant.scope
 	path := "/codex/conversations/" + f.audience.receipt.Slug + "/queue"
 	var contacts, pages int
-	var total, changed, oversize, revoke bool
+	var empty, total, changed, oversize, revoke bool
 	services.direct.connect = func(ctx context.Context, _, _ string, owner ownerlaunch.Owner, _ string) (*sessionview.Client, func(context.Context) error, error) {
 		contacts++
 		socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
@@ -76,7 +80,7 @@ func TestProtectedComposerQueueHTTP(t *testing.T) {
 					}
 					id, sequence := after+i+1, after+i+1
 					entries[i] = initialInputFrame{"queue_id": fmt.Sprintf("%032x", id), "queue_seq": sequence,
-						"text_seq": sequence, "text": text, "editable": text != nil}
+						"text_seq": sequence + 1, "text": text, "editable": text != nil}
 				}
 				cut := initialInputFrame{"seq": seq, "end": 2000, "sha256": hash}
 				if changed && after != 0 {
@@ -89,7 +93,11 @@ func TestProtectedComposerQueueHTTP(t *testing.T) {
 					"session": owner.SessionID, "instance": owner.InstanceID, "watermark": cut,
 					"armed": false, "entries": entries, "more": more})
 			}
-			if oversize {
+			if empty {
+				if err := nativePage(0, 0, false); err != nil {
+					return err
+				}
+			} else if oversize {
 				if err := nativePage(0, 1, false); err != nil {
 					return err
 				}
@@ -127,18 +135,41 @@ func TestProtectedComposerQueueHTTP(t *testing.T) {
 		rows[0].Editable == nil || *rows[0].Editable || !messageDigestPattern.MatchString(rows[0].ID) {
 		t.Fatalf("read-only queue = status %d, rows %d, error %v", success.Code, len(rows), err)
 	}
+	values := success.Header().Values(snajpagentQueueSequencesHeader)
+	if len(values) != 1 {
+		t.Fatalf("read-only queue sequence headers = %v", values)
+	}
+	sequences := strings.Split(values[0], ",")
+	if len(sequences) != len(rows) {
+		t.Fatalf("read-only queue sequences = %d for %d rows", len(sequences), len(rows))
+	}
+	for i, sequence := range sequences {
+		if want := strconv.Itoa(i + 1); sequence != want {
+			t.Fatalf("queue row %d sequence = %q, want creation sequence %q", i, sequence, want)
+		}
+	}
+	empty = true
+	emptyResponse := f.mountedRequest(t, path, scope, nil)
+	awaitInitialInputPeer(t, f.done)
+	empty = false
+	if emptyResponse.Code != http.StatusOK || strings.TrimSpace(emptyResponse.Body.String()) != "[]" ||
+		len(emptyResponse.Header().Values(snajpagentQueueSequencesHeader)) != 0 {
+		t.Fatalf("empty queue = status %d, body %s, sequence headers %v", emptyResponse.Code, emptyResponse.Body,
+			emptyResponse.Header().Values(snajpagentQueueSequencesHeader))
+	}
 	for i, condition := range []*bool{&changed, &total, &oversize, &revoke} {
 		*condition = true
 		failed := f.mountedRequest(t, path, scope, nil)
 		awaitInitialInputPeer(t, f.done)
 		*condition = false
-		if failed.Code == http.StatusOK || strings.Contains(failed.Body.String(), "literal") {
+		if failed.Code == http.StatusOK || strings.Contains(failed.Body.String(), "literal") ||
+			len(failed.Header().Values(snajpagentQueueSequencesHeader)) != 0 {
 			t.Fatalf("held queue case %d published rows: status %d", i, failed.Code)
 		}
 	}
 	denied := f.mountedRequest(t, path, scope, nil)
-	if denied.Code == http.StatusOK || contacts != 5 || pages != 9 || f.sendChecks.Load() != sendChecks ||
-		f.host.hostInspects.Load() != startInspects+5 {
+	if denied.Code == http.StatusOK || len(denied.Header().Values(snajpagentQueueSequencesHeader)) != 0 ||
+		contacts != 6 || pages != 10 || f.sendChecks.Load() != sendChecks || f.host.hostInspects.Load() != startInspects+6 {
 		t.Fatalf("queue read crossed authority or RPC budget: status %d, contacts %d, pages %d, host inspections %d",
 			denied.Code, contacts, pages, f.host.hostInspects.Load()-startInspects)
 	}
@@ -194,11 +225,61 @@ func TestProtectedComposerQueueHTTP(t *testing.T) {
 					*req = *req.WithContext(ctx)
 				}).Code
 			}()
-			if status == http.StatusOK || contacts != 5 || f.host.hostInspects.Load() != inspects+1 ||
+			if status == http.StatusOK || contacts != 6 || f.host.hostInspects.Load() != inspects+1 ||
 				f.host.inspections.Load() != wantWorkers {
 				t.Fatalf("Queue escaped hold: status %d, native contacts %d, host inspections %d, worker exchanges %d",
 					status, contacts, f.host.hostInspects.Load()-inspects, f.host.inspections.Load()-workers)
 			}
 		})
+	}
+}
+
+func TestSnajpagentQueueSequenceBounds(t *testing.T) {
+	rows, value, err := snajpagentQueueRows(nil)
+	if err != nil || rows == nil || len(rows) != 0 || value != "" {
+		t.Fatalf("empty queue = %v, %q, %v", rows, value, err)
+	}
+
+	full := make([]snajpagentQueuedInput, history.MaxEntries)
+	for i := range full {
+		full[i].target.QueueSeq = uint64(math.MaxInt64) - uint64(len(full)-1-i)
+	}
+	rows, value, err = snajpagentQueueRows(full)
+	if err != nil || len(rows) != len(full) || len(value) != len(full)*20-1 {
+		t.Fatalf("maximum queue = %d rows, %d header bytes, %v", len(rows), len(value), err)
+	}
+	sequences := strings.Split(value, ",")
+	if len(sequences) != len(full) {
+		t.Fatalf("got %d sequences for %d rows", len(sequences), len(full))
+	}
+	for i, sequence := range sequences {
+		if want := strconv.FormatUint(full[i].target.QueueSeq, 10); sequence != want {
+			t.Fatalf("sequence %d = %q, want %q", i, sequence, want)
+		}
+	}
+
+	for _, test := range []struct {
+		name      string
+		sequences []uint64
+	}{
+		{"zero", []uint64{0}},
+		{"duplicate", []uint64{2, 2}},
+		{"decreasing", []uint64{2, 1}},
+		{"overflow", []uint64{math.MaxInt64 + 1}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			entries := make([]snajpagentQueuedInput, len(test.sequences))
+			for i, sequence := range test.sequences {
+				entries[i].target.QueueSeq = sequence
+			}
+			rows, value, err := snajpagentQueueRows(entries)
+			if !errors.Is(err, sessionlaunch.ErrHeld) || rows != nil || value != "" {
+				t.Fatalf("invalid queue = %v, %q, %v", rows, value, err)
+			}
+		})
+	}
+	rows, value, err = snajpagentQueueRows(append(full, snajpagentQueuedInput{}))
+	if !errors.Is(err, sessionlaunch.ErrHeld) || rows != nil || value != "" {
+		t.Fatalf("oversized queue = %d rows, %q, %v", len(rows), value, err)
 	}
 }
