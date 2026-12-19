@@ -78,8 +78,13 @@ func readSnajpagentOrdinaryAdmission(ctx context.Context, lead *snajpagentHistor
 		return admission, sessionlaunch.ErrHeld
 	}
 	ref := lead.audience.handle.Conversation
-	// ReadDirect has no generation ordering. Collect only generation facts,
-	// keeping the most recent committed Direct as the possible failure input.
+	// ReadDirect has no generation ordering. Identify the possible failure
+	// input and check the position of settled ordinary receipts after the scan.
+	type settledOrdinary struct {
+		generation, sequence uint64
+		frontier             history.Watermark
+	}
+	var ordinaryReceipts []settledOrdinary
 	refused := make(map[uint64]bool)
 	var committed uint64
 	err := store.ReadDirect(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
@@ -90,6 +95,20 @@ func readSnajpagentOrdinaryAdmission(ctx context.Context, lead *snajpagentHistor
 		if row.Retired || !row.InputIssued || frontier.Sequence > bound.Sequence ||
 			frontier.Sequence == bound.Sequence && frontier != bound {
 			return false
+		}
+		if receipt, ordinary, err := snajpagentPublicOrdinaryReceipt(lead, row); ordinary || err != nil {
+			if err != nil || row.Intent.Incarnation != ref.Incarnation {
+				return false
+			}
+			switch receipt.Status {
+			case sessionview.Committed, sessionview.Rejected, sessionview.Discarded:
+				ordinaryReceipts = append(ordinaryReceipts, settledOrdinary{
+					generation: row.Intent.ControllerGeneration, sequence: receipt.Sequence, frontier: frontier,
+				})
+				return true
+			default:
+				return false
+			}
 		}
 		request, receipt, err := snajpagentPublicDirectReceipt(lead, row)
 		attached := errors.Is(err, errSnajpagentPublicHistoryDelivery)
@@ -125,6 +144,13 @@ func readSnajpagentOrdinaryAdmission(ctx context.Context, lead *snajpagentHistor
 	_, crossed := refused[committed]
 	if err != nil || committed == 0 || crossed || admission.ProofInput.Sequence == 0 {
 		return snajpagentOrdinaryAdmission{}, errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	predecessor := admission.ProofInput.Predecessor
+	for _, prior := range ordinaryReceipts {
+		if prior.generation >= committed || prior.sequence > predecessor.Sequence ||
+			prior.frontier != predecessor && (prior.frontier.Sequence >= predecessor.Sequence || prior.frontier.End >= predecessor.End) {
+			return snajpagentOrdinaryAdmission{}, sessionlaunch.ErrHeld
+		}
 	}
 	admission.LastGeneration = committed
 	for generation := range refused {
