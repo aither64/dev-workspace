@@ -433,12 +433,16 @@
       (backend === "pi" && isTerminalPiSend(entry)) ? "Pi did not accept this message" : entry.state === "failed" ? "Not sent" : entry.state === "sending" ? "Sending…" :
       entry.state === "unsent" ? "Not sent." : entry.replacementId ? "Original outcome unknown. Another copy requested." : "Outcome unknown.";
   const messageReceiptRow = (page, state, label, text) => {
-    const item = page.createElement("div"), status = page.createElement("strong"), message = page.createElement("span");
+    const item = page.createElement("div"), message = page.createElement("span");
     item.className = "message-receipt";
     item.dataset.receiptState = state;
-    status.textContent = label;
+    if (label) {
+      const status = page.createElement("strong");
+      status.textContent = label;
+      item.append(status);
+    }
     message.textContent = text;
-    item.append(status, message);
+    item.append(message);
     return item;
   };
   const messageReceiptDescription = entry => entry.state === "pending" && isPiDelivery(entry) ?
@@ -2148,7 +2152,7 @@
   };
 
   const ordinarySendLabels = new Map([
-    ["input_received", "Sent"],
+    ["input_received", ""],
     ["steering_added", "Added to the current turn"],
     ["future_turn_queued", "Queued"],
   ]);
@@ -2160,7 +2164,6 @@
     const check = page.getElementById("message-check-delivery");
     const notice = page.getElementById("message-submission-status");
     const receipts = page.getElementById("message-receipts");
-    const ordinaryDialog = page.getElementById("ordinary-send-dialog");
     if ((!client.message && !memberDirect) || !check || !notice || (form && (!textarea || !send))) return null;
     const maxBytes = Number(textarea?.maxLength ?? check.dataset.maxMessageBytes);
     const storageError = "Browser storage is unavailable; messages cannot be submitted safely.";
@@ -2207,7 +2210,7 @@
       decode: (_id, value) => decode(target, value)}) : null;
     let store = attemptStore(key);
     let attempts = store?.load(), attempt = attempts?.[0] || null;
-    let blocked = !attempts, active = null, draftGeneration = 0, uploads = null, confirmation = null;
+    let blocked = !attempts, active = null, draftGeneration = 0, uploads = null;
     const previewScopes = new Map();
     const canPreview = () => receipts && form && key && currentScope() && ownsScope() &&
       (key !== leadKey || !form.hasAttribute("data-protected-member-form"));
@@ -2216,7 +2219,7 @@
       if (!previewScopes.has(key)) previewScopes.set(key, {cut: null, matched: 0n, rows: []});
       return previewScopes.get(key);
     };
-    let renderedRows, renderedAttempt, renderedNotice, renderedChecking, ordinaryReceiptID = null;
+    let renderedRows, renderedAttempt, renderedNotice, renderedChecking;
     const renderPreviews = () => {
       if (!receipts) return;
       const rows = canPreview() ? previewScopes.get(key)?.rows : undefined;
@@ -2229,11 +2232,11 @@
         const text = [match?.text ?? original.message, files ? `${files} ${files === 1 ? "file" : "files"}` : ""].filter(Boolean).join("\n");
         const pending = original.id === id;
         const state = pending ? "sending" : "accepted";
-        const label = pending && status ? status : ordinarySendLabels.get(ordinaryEvent) || messageReceiptLabel({state}, "snajpagent");
+        const label = pending && status ? status : ordinarySendLabels.get(ordinaryEvent) ?? messageReceiptLabel({state}, "snajpagent");
         return messageReceiptRow(page, state, label, text);
       }));
       receipts.hidden = visible.length === 0;
-      notice.hidden = !status || visible.some(row => row.original.id === id || row.original.id === ordinaryReceiptID);
+      notice.hidden = !status || visible.some(row => row.original.id === id);
     };
     const showPreview = (original, restored) => {
       if (!canPreview() || original.action || original.plan || original.delivery === "followUp") return;
@@ -2320,10 +2323,7 @@
       previewScopes.delete(key);
       renderPreviews();
     };
-    const show = (message, warning = Boolean(message), receiptID = null) => {
-      ordinaryReceiptID = receiptID;
-      renderComposerStatus(notice, message, warning);
-    };
+    const show = (message, warning = Boolean(message)) => renderComposerStatus(notice, message, warning);
     if (blocked && form && key) show(storageError);
     else if (attempt) {
       if (textarea && !textarea.value && !attempt.action && !attempt.plan) textarea.value = attempt.message;
@@ -2343,20 +2343,10 @@
         else if (deliveryCheck === original) deliveryCheck = null;
       });
     };
-    const canConfirmOrdinary = candidate => {
-      const offers = composerOffers?.();
-      return Boolean(ordinaryDialog && candidate && candidate.key === leadKey &&
-        candidate.key === key && canPreview() && !blocked && !attempt && !active && inputReady() &&
-        token(candidate.selection) && candidate.selection === ordinaryFrontier() &&
-        candidate.generation === draftGeneration && candidate.draft === textarea.value && !uploads?.count() &&
-        !offers?.steer && !offers?.followUp);
-    };
-    const closeOrdinary = () => {
-      confirmation = null;
-      if (ordinaryDialog?.open) ordinaryDialog.close();
-    };
+    const canSendOrdinary = (selection, text, offers) => key === leadKey && canPreview() &&
+      token(selection) && Boolean(text && !text.startsWith("/")) && !uploads?.count() &&
+      !offers.steer && !offers.followUp;
     const update = () => {
-      if (confirmation && !canConfirmOrdinary(confirmation)) closeOrdinary();
       check.hidden = !attempt;
       check.disabled = blocked || Boolean(active) || !currentScope();
       if (send) {
@@ -2367,8 +2357,7 @@
         textarea.required = count === 0;
         renderComposerActions(send, queue, {
           steering: Boolean(offers.steer),
-          sendEnabled: ordinary ? Boolean(text && !text.startsWith("/") && canConfirmOrdinary({key,
-            selection: ordinary, generation: draftGeneration, draft: textarea.value})) :
+          sendEnabled: ordinary ? available && inputReady() && canSendOrdinary(ordinary, text, offers) :
             available && inputReady() && (offers.steer ? count === 0 : Boolean(direct)) &&
               Boolean(text || count) && uploads?.ready() !== false,
           queueVisible: !ordinary && Boolean(offers.followUp),
@@ -2382,22 +2371,23 @@
       checkOriginalDelivery();
     };
     const pause = () => {
-      closeOrdinary();
       if (active && attempt && ownsScope()) show(unknown);
       submissions.pause(); submissions.resume(); active = null;
       if (!ownsScope()) { uploads?.destroy(); uploads = null; previewScopes.clear(); }
       update();
     };
-    const submit = async (retry, requested = "", mutation = null, plan = null, ordinary = null) => {
+    const submit = async (retry, requested = "", mutation = null, plan = null) => {
       if (blocked || active || !currentScope() || !ownsScope() || Boolean(attempt) !== retry) return;
       const offers = composerOffers?.() || {}, direct = frontier();
+      const ordinaryOffer = !retry && ordinaryFrontier();
+      const ordinary = ordinaryOffer && !requested && !mutation && !plan;
       const delivery = mutation || plan || ordinary ? "" : requested || (offers.steer ? "steer" : "");
-      const selection = ordinary?.selection ?? plan?.selection ?? mutation?.selection ?? (delivery ? offers[delivery] : direct);
+      const selection = ordinary ? ordinaryOffer : plan?.selection ?? mutation?.selection ?? (delivery ? offers[delivery] : direct);
       const draft = textarea?.value ?? "", generation = draftGeneration;
       const text = plan ? "Implement the plan." : mutation ? freshText(mutation.message) : freshText(draft);
       const ids = mutation || plan ? [] : uploads?.ready() ? uploads.ids() : [];
       if (!retry && (!form || !token(selection) || text === null ||
-          (ordinaryFrontier() || ordinary) && (!canConfirmOrdinary(ordinary) || !text || text.startsWith("/")) ||
+          ordinaryOffer && (!ordinary || !canSendOrdinary(ordinaryOffer, text, offers)) ||
           !mutation && !plan && delivery !== "followUp" && !inputReady() ||
           delivery && (uploads?.count() || !text) ||
           !mutation && !plan && ((!text && !ids.length) || uploads?.ready() === false) ||
@@ -2448,7 +2438,7 @@
           draftGeneration++;
           if (uploads?.ready() && sameAttemptAttachments(uploads.ids(), original.attachmentIds)) uploads.clear();
         }
-        if (sent) show(ordinarySendLabels.get(ordinaryEvent) || "", false, ordinaryEvent ? original.id : null);
+        if (sent) show("");
         else show(failure.controllerBusy && (textarea?.value || original.action === "edit") ?
           "Another client has input control. Your draft is still here." :
           assets.submissionFailurePresentation({code: failure.code, notSent: true}).message);
@@ -2489,23 +2479,9 @@
     };
     textarea?.addEventListener("input", () => { draftGeneration++; update(); });
     if (form) bindComposerActions(form, (target, type, listener) => target?.addEventListener(type, listener), {
-      canSubmitFromKeyboard: () => !send.disabled && !ordinaryFrontier(),
-      submit: () => {
-        const selection = ordinaryFrontier();
-        if (!selection) return submit(false);
-        const candidate = {key, selection, generation: draftGeneration, draft: textarea.value};
-        if (!send.disabled && !ordinaryDialog?.open && canConfirmOrdinary(candidate)) {
-          confirmation = candidate;
-          ordinaryDialog.showModal();
-        }
-      },
+      canSubmitFromKeyboard: () => !send.disabled,
+      submit: () => submit(false),
       queue: () => submit(false, "followUp"),
-    });
-    ordinaryDialog?.addEventListener("close", () => { if (!ordinaryDialog.open) confirmation = null; });
-    ordinaryDialog?.querySelector("[data-ordinary-send-confirm]")?.addEventListener("click", () => {
-      const candidate = confirmation;
-      closeOrdinary();
-      if (candidate) void submit(false, "", null, null, candidate);
     });
     check.addEventListener("click", () => { void submit(true); });
     const leadPlaceholder = textarea?.placeholder ?? "";

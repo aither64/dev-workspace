@@ -573,7 +573,9 @@ async function checkProtectedComposer(page, baseURL, slug) {
 async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedLabel, nextInput = false) {
   const threadId = "a".repeat(32), base = `${baseURL}/${slug}/`;
   const send = page.locator("#message-send"), draft = page.locator("#message-form textarea");
-  const dialog = page.locator("#ordinary-send-dialog"), receipts = page.locator("#message-receipts");
+  const receipts = page.locator("#message-receipts"), status = page.locator("#message-submission-status");
+  const expectReceiptLabel = () => expectedLabel ? expect(receipts.locator("strong")).toHaveText(expectedLabel) :
+    expect(receipts.locator("strong")).toHaveCount(0);
   const checkDelivery = page.getByRole("button", {name: "Check delivery", exact: true});
   const older = page.getByRole("button", {name: "Load older", exact: true});
   const retryHistory = page.getByRole("button", {name: "Retry history", exact: true});
@@ -673,20 +675,14 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
     await draft.fill("//unavailable");
     await expect(send).toBeDisabled();
     await draft.fill(message);
-    await draft.press("Enter");
-    await expect(dialog).toBeHidden();
-    await send.click();
-    await expect(dialog).toContainText("If other work starts first, the agent may take it during that turn or queue it.");
-    await dialog.getByRole("button", {name: "Cancel", exact: true}).click();
-    await expect(draft).toHaveValue(message);
-    await send.click();
     frontier = "d".repeat(64);
     await refresh();
-    await expect(dialog).toBeHidden();
-    assert.equal(requests.length, 0, "Cancel and stale confirmation cannot send");
+    await expect(send).toBeEnabled();
+    assert.equal(requests.length, 0, "A refreshed offer cannot send the draft");
   }
-  await send.click();
-  await dialog.getByRole("button", {name: "Send", exact: true}).click();
+  await expect(page.locator("#ordinary-send-dialog")).toHaveCount(0);
+  if (nextInput) await draft.press("Enter");
+  else await send.click();
   await first.promise;
   await expect(receipts).toContainText(message);
   await expect(draft).toHaveValue(message);
@@ -708,7 +704,8 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
   }
   if (nextInput) {
     historyHeld = false;
-    rows.push({itemId: "event/14/input_received", kind: "userMessage", text: message});
+    rows.push({itemId: "event/14/input_received", kind: "userMessage", text: message},
+      {itemId: `${"e".repeat(32)}/0`, kind: "agentMessage", text: "Synthetic recovery reply"});
     await refresh();
     await expect(receipts).toContainText(message);
   }
@@ -726,18 +723,21 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
       assert.equal(requests.length, 1, "Reload cannot submit or look up the saved ordinary ID");
     }
     await checkDelivery.click();
-    await expect(receipts.locator("strong")).toHaveText(expectedLabel);
+    await expectReceiptLabel();
     assert.deepEqual(requests[1], {...requests[0], body: {...requests[0].body, retry: true}});
   }
   await expect(checkDelivery).toBeHidden();
   await expect(draft).toHaveValue("");
+  await expect(status).toBeHidden();
+  await expect(status).toHaveText("");
   if (nextInput) {
     await expect(receipts).toBeHidden();
-    await expect(page.locator("#message-submission-status")).toHaveText(expectedLabel);
+    await expect(receipts.locator(".message-receipt")).toHaveCount(0);
     await expect(page.locator("#transcript .message.user").filter({hasText: message})).toHaveCount(1);
+    await expect(page.locator("#transcript .message.agent")).toHaveText("Synthetic recovery reply");
   } else {
     await refresh();
-    await expect(receipts.locator("strong")).toHaveText(expectedLabel);
+    await expectReceiptLabel();
     await expect(receipts).toContainText(message);
     await expect(page.locator("#transcript .message.user").filter({hasText: message})).toHaveCount(1);
     await expect(page.locator('[data-transcript-entry-key="event/13/input_received"]')).toHaveText(message);
@@ -2734,13 +2734,13 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       return;
     }
     if (protectedSlug && process.argv[4] === "ordinary-recovery") {
-      for (const [outcome, label, nextInput] of [["input_received", "Sent", true], ["steering_added", "Added to the current turn"],
-        ["future_turn_queued", "Queued"], ["input_received", "Sent", false]]) {
+      for (const [outcome, label, nextInput] of [["input_received", "", true], ["steering_added", "Added to the current turn"],
+        ["future_turn_queued", "Queued"], ["input_received", "", false]]) {
         const page = await browser.newPage({ignoreHTTPSErrors: true});
         try { await checkOrdinaryRecoverySend(page, baseURL, protectedSlug, outcome, label, nextInput); }
         finally { await page.close(); }
       }
-      console.log("Explicit ordinary recovery Send and exact delivery outcomes passed");
+      console.log("One ordinary Send gesture, scoped receipt and transcript handoff passed");
       return;
     }
     if (protectedSlug && process.argv[4] === "tabs") {
