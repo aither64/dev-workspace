@@ -1096,7 +1096,11 @@ func checkManagedSoloReadyStatus(t *testing.T, s *Server, record sessionPreparat
 	if err := locked.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if busy.Code != http.StatusServiceUnavailable || len(deadlines) != 1 {
+	var busyStatus map[string]string
+	if busy.Code != http.StatusServiceUnavailable || len(deadlines) != 2 || !deadlines[0].Equal(deadlines[1]) ||
+		json.Unmarshal(busy.Body.Bytes(), &busyStatus) != nil || len(busyStatus) != 3 ||
+		busyStatus["requestId"] != record.RequestID || busyStatus["code"] != "preparation_status_busy" ||
+		busyStatus["error"] != http.StatusText(http.StatusServiceUnavailable) {
 		t.Fatalf("busy runtime = %d, authority checks %d", busy.Code, len(deadlines))
 	}
 	checkReady(get(ctx, progressURL, record.ReceiptID, nil))

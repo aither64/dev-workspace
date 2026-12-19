@@ -223,7 +223,7 @@ async function managedNewHTTP(sensitive) {
   assert.equal(afterPoll.lookups, duringWork.lookups);
   assert.ok(afterPoll.authority - duringWork.authority <= 3, "one running poll did unbounded authority work");
   const foreign = JSON.parse(await expectResponse(await get(endpoint,{...proof,"X-Fixture-Portal":"foreign"}),503));
-  assert.equal(foreign.code,"preparation_persistence_unconfirmed");
+  assert.deepEqual(foreign,{requestId:accepted.requestId,code:"preparation_status_busy",error:"Service Unavailable"});
   const whileBusy = await sendManaged("/sessions", {method:"POST", headers, body:frozenBody});
   const busy = JSON.parse(await expectResponse(whileBusy,503));
   assert.equal(busy.code, "preparation_persistence_unconfirmed");
@@ -284,24 +284,31 @@ async function managedNewHTTP(sensitive) {
   assert.ok(script, "mounted progress document omitted creation.js");
   const progressScript = await expectResponse(await get(script),200);
   const reads = [], destinations = [], scheduled = [];
+  const readDeadlines = new Set();
   const nextPoll = Promise.withResolvers();
   const elements = new Map();
   await runInNewContext(progressScript, {
+    AbortController,
     sessionPreparation,
     document: {
       body: {dataset: {preparation: requestId, preparationBackend: "snajpagent",
         receiptId: accepted.receiptId, acceptedAt: accepted.startedAt}},
       getElementById(name) {
         if (name === "creation-name-form") return null;
-        if (!elements.has(name)) elements.set(name,{addEventListener() {}});
+        if (!elements.has(name)) elements.set(name,{addEventListener() {}, removeAttribute(name) { delete this[name]; }});
         return elements.get(name);
       },
     },
     window: {
       setTimeout(poll, delay) {
+        if (delay === 10000) {
+          readDeadlines.add(poll);
+          return poll;
+        }
         scheduled.push(delay);
         nextPoll.resolve(poll);
       },
+      clearTimeout(deadline) { assert.ok(readDeadlines.delete(deadline)); },
       location: {replace: destination => destinations.push(destination)},
     },
     async fetch(path, options) {
@@ -324,6 +331,7 @@ async function managedNewHTTP(sensitive) {
     [endpoint,"GET",accepted.receiptId,503], [endpoint,"GET",accepted.receiptId,200],
   ]);
   assert.deepEqual(JSON.parse(reads[1].body),ready);
+  assert.equal(readDeadlines.size,0);
   assert.deepEqual(scheduled,[1000]);
   assert.deepEqual(destinations,[ready.canonicalUrl]);
 
