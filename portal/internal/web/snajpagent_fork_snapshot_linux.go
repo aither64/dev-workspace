@@ -230,10 +230,23 @@ func (s *Server) captureSnajpagentWholeForkLeadGoals(ctx context.Context, lead *
 		}
 		return errors.Join(current(ctx), peer(ctx), seat.pin.Recheck(ctx))
 	}
+	return capture.checkLeadGoalSnapshot(ctx, client, bound, seat.state.ActiveGoals.GoalSetRevision, gate)
+}
+
+func (capture *snajpagentForkCapture) checkLeadGoalSnapshot(ctx context.Context, client *sessionview.Client,
+	bound sessionview.DirectWatermark, pinnedRevision uint64, gate func(context.Context) error,
+) error {
 	goals, revision, err := captureSnajpagentForkGoals(ctx, client, bound, gate)
 	if err != nil {
 		return err
 	}
 	capture.goals, capture.goalRev = goals, revision
-	return errors.Join(client.GoalSnapshotReady(ctx, bound, seat.state.ActiveGoals.GoalSetRevision), gate(ctx))
+	// Native snapshot_ready uses the presence of the revision field to
+	// distinguish a nonempty goal directory from a proved empty one.
+	if goals == "" {
+		err = client.SnapshotReady(ctx, bound)
+	} else {
+		err = client.GoalSnapshotReady(ctx, bound, pinnedRevision)
+	}
+	return errors.Join(err, gate(ctx))
 }

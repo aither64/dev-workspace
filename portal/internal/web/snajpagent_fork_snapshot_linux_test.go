@@ -18,7 +18,108 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
+
+func TestSnajpagentWholeForkGoalSnapshotWire(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		revision    uint64
+		nonempty    bool
+		gateRefused bool
+	}{
+		{name: "empty source"},
+		{name: "nonempty source", revision: 15, nonempty: true},
+		{name: "publication gate refused", gateRefused: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			owner := snajpagentGoalFixture().owner
+			bound := sessionview.DirectWatermark{Sequence: test.revision + 2, End: (test.revision + 2) * 100,
+				SHA256: strings.Repeat("f", 64)}
+			socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+				if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
+					"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
+					"features": []string{"observe", "goal_read", "goal_policy", "goal_mutate", "goal_field", "snapshot_ready"},
+				}); err != nil {
+					return err
+				}
+				state := snajpagentGoalState(test.revision, false)
+				state["state"].(initialInputFrame)["managed_goal_policy_v1"] = initialInputFrame{
+					"phase": "active", "policy_generation": 0, "enabled": false, "selectable": false,
+				}
+				if err := w.reply(state); err != nil {
+					return err
+				}
+				rows := []initialInputFrame{}
+				id := strings.Repeat("1", 32)
+				if test.nonempty {
+					rows = append(rows, initialInputFrame{"id": id, "status": "paused", "revision": 1, "locked": false,
+						"turns": 0, "parent": nil, "replaced_by": nil, "token_budget": nil, "tokens_used": nil, "active_ms": nil})
+				}
+				read := snajpagentGoalWire(owner, "goal_read", test.revision)
+				read["after"], read["accounting"] = nil, true
+				page := snajpagentGoalWire(owner, "goal_page", test.revision)
+				page["status"], page["goals"], page["next"] = "ok", rows, nil
+				if err := w.exchange(read, page); err != nil {
+					return err
+				}
+				if test.nonempty {
+					field := snajpagentGoalWire(owner, "goal_field", test.revision)
+					field["goal_id"], field["field"] = id, "objective"
+					if err := w.expect(field); err != nil {
+						return err
+					}
+					field["status"], field["value"] = "ok", "Synthetic paused objective"
+					if err := w.reply(field); err != nil {
+						return err
+					}
+				}
+				ready := initialInputFrame{"type": "snapshot_ready", "session": owner.SessionID, "instance": owner.InstanceID,
+					"watermark": initialInputFrame{"seq": bound.Sequence, "end": bound.End, "sha256": bound.SHA256}}
+				if test.nonempty {
+					ready["goal_set_revision"] = test.revision
+				}
+				if err := w.expect(ready); err != nil {
+					return err
+				}
+				ready["status"] = "ok"
+				if err := w.reply(ready); err != nil {
+					return err
+				}
+				return w.closed()
+			})
+			client, err := sessionview.Dial(t.Context(), socket, owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var capture snajpagentForkCapture
+			gates := 0
+			err = capture.checkLeadGoalSnapshot(t.Context(), client, bound, test.revision, func(context.Context) error {
+				gates++
+				if test.gateRefused {
+					return sessionlaunch.ErrHeld
+				}
+				return nil
+			})
+			client.Close()
+			awaitInitialInputPeer(t, done)
+			if test.gateRefused {
+				if !errors.Is(err, sessionlaunch.ErrHeld) || gates != 1 {
+					t.Fatalf("withdrew the publication gate: calls=%d, error=%v", gates, err)
+				}
+				return
+			}
+			wantGates := 1
+			if test.nonempty {
+				wantGates = 3
+			}
+			if err != nil || (capture.goals != "") != test.nonempty || capture.goalRev != test.revision || gates != wantGates {
+				t.Fatalf("goal snapshot: payload present=%t, revision=%d, checks=%d, error=%v",
+					capture.goals != "", capture.goalRev, gates, err)
+			}
+		})
+	}
+}
 
 func TestSnajpagentWholeForkQualifiesExactWriterForBothReaderChecks(t *testing.T) {
 	for _, writer := range []string{"retained", "fresh"} {
