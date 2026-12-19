@@ -776,6 +776,11 @@ in the tab. **Drop message** removes a waiting message. **Check delivery** looks
 up the original submission without sending it again. You can send a separate
 message whenever the composer offers that action.
 
+Some retained Snajpagent sessions can only accept a new turn after a scheduled
+timer has run and the lead is idle again. A plain message can wait under
+**Queued messages** in the same tab. Use **Drop message** if you want to remove
+it before it sends.
+
 Messages accepted into the native queue appear under **Queued messages**. You
 can edit or remove them there. To start the next message from the terminal, use
 `/next`. For a serving-only portal update, see the
