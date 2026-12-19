@@ -59,6 +59,7 @@ func TestSnajpagentOrdinaryHistoryInventory(t *testing.T) {
 		status            sessionview.ReceiptStatus
 		seq               uint64
 		crossed, wantHold bool
+		badIntent         bool
 	}{
 		{name: "next input then Direct", status: sessionview.Committed, event: "input_received", seq: 126},
 		{name: "crossed process", status: sessionview.Committed, event: "input_received", seq: 126, crossed: true, wantHold: true},
@@ -66,6 +67,8 @@ func TestSnajpagentOrdinaryHistoryInventory(t *testing.T) {
 		{name: "raced steering", status: sessionview.Committed, event: "steering_added", seq: 127, wantHold: true},
 		{name: "raced queue", status: sessionview.Committed, event: "future_turn_queued", seq: 127, wantHold: true},
 		{name: "unsettled", status: sessionview.Pending, wantHold: true},
+		{name: "lost initial reply", wantHold: true},
+		{name: "crossed intent incarnation", status: sessionview.Pending, wantHold: true, badIntent: true},
 		{name: "discarded", status: sessionview.Discarded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -88,6 +91,9 @@ func TestSnajpagentOrdinaryHistoryInventory(t *testing.T) {
 					prior *inputdelivery.ManagedAttempt
 					next  inputdelivery.ManagedAttempt
 				}{{nil, row}, {&row, issued}, {&issued, settled}} {
+					if step.prior == &issued && proof.State == "" {
+						break
+					}
 					if won, err := store.CAS(ctx, step.prior, step.next, admit); err != nil || !won {
 						t.Fatalf("save typed fixture: won=%t error=%v", won, err)
 					}
@@ -98,22 +104,117 @@ func TestSnajpagentOrdinaryHistoryInventory(t *testing.T) {
 				delivery.access.Owner.StartTicks++
 			}
 			row := delivery.reservation(strings.Repeat("1", 32), 7)
-			proof, err := snajpagentOrdinaryInputProof(row, sessionview.Receipt{
-				RequestID: row.Claim.RequestID, Status: tc.status, Event: tc.event, Sequence: tc.seq,
-			})
-			if err != nil {
-				t.Fatal(err)
+			if tc.badIntent {
+				row.Intent.Incarnation = strings.Repeat("f", 64)
 			}
-			save(row, proof)
-			cut := history.Watermark{Sequence: 131, End: 6800, SHA256: strings.Repeat("d", 64)}
-			if tc.status == sessionview.Pending {
-				recovery := &snajpagentPublicInputRecovery{}
-				atCut := history.Watermark(row.Intent.Frontier)
-				inputs, _, err := readSnajpagentPublicInputs(ctx, lead, atCut, store, recovery)
-				if err != nil || len(inputs) != 0 || len(recovery.proofs) != 1 {
-					t.Fatal("same-cut pending ordinary claim failed to fence the offer")
+			var proof inputdelivery.ManagedInputProof
+			if tc.status != "" {
+				proof, err = snajpagentOrdinaryInputProof(row, sessionview.Receipt{
+					RequestID: row.Claim.RequestID, Status: tc.status, Event: tc.event, Sequence: tc.seq,
+				})
+				if err != nil {
+					t.Fatal(err)
 				}
 			}
+			save(row, proof)
+			var earlierFiles *snajpagentDirectFiles
+			if tc.name == "raced queue" {
+				earlier := newDelivery(true, "33333333-2222-4222-8222-123456789012", 120)
+				issued := earlier.reservation(strings.Repeat("3", 32), 6)
+				queued, err := snajpagentOrdinaryInputProof(issued, sessionview.Receipt{
+					RequestID: issued.Claim.RequestID, Status: sessionview.Committed, Event: "future_turn_queued", Sequence: 121,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				save(issued, queued)
+				attached := newDelivery(false, "44444444-2222-4222-8222-123456789012", 100)
+				earlierFiles = &snajpagentDirectFiles{PrivateInputSHA256: strings.Repeat("a", 64),
+					CaptionSHA256: strings.Repeat("b", 64), IDs: []string{"fixture-file-one", "fixture-file-two"}}
+				attached.intent.Files = earlierFiles
+				fileRow := attached.reservation(strings.Repeat("4", 32), 5)
+				request, err := attached.directRequest(fileRow, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				fileProof, err := snajpagentDirectProof(sessionview.DirectReceipt{Request: request, Status: sessionview.Committed,
+					Scoped: true, Sequence: 101, Event: "input_received"}, request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				save(fileRow, fileProof)
+			}
+			cut := history.Watermark{Sequence: 131, End: 6800, SHA256: strings.Repeat("d", 64)}
+			recovery := &snajpagentPublicInputRecovery{}
+			limit, err := readSnajpagentOrdinaryHistoryLimit(ctx, lead, cut, store, recovery)
+			if tc.crossed || tc.badIntent {
+				if err == nil || len(recovery.proofs) != 0 {
+					t.Fatal("crossed ordinary claim was admitted for History")
+				}
+			} else if err != nil {
+				t.Fatalf("ordinary History limit: %v", err)
+			}
+			if tc.wantHold && !tc.crossed && !tc.badIntent {
+				pending := tc.status == "" || tc.status == sessionview.Pending
+				atCut := history.Watermark(row.Intent.Frontier)
+				check, tracked := recovery.proofs[*row.Claim]
+				wantBound, wantFiles := atCut, 0
+				if earlierFiles != nil {
+					wantBound = history.Watermark(newDelivery(true, "33333333-2222-4222-8222-123456789012", 120).intent.Frontier)
+					wantFiles = 1
+				}
+				if limit.bound != wantBound || limit.pending != pending || !tracked {
+					t.Fatal("advancing ordinary effect did not retain the earliest exact pre-issue prefix and claim")
+				}
+				files := make(map[uint64]inputdelivery.ManagedAttempt)
+				inputs, digest, err := readSnajpagentPublicInputsWithFiles(ctx, lead, limit.bound, store, nil, files)
+				if err != nil || len(inputs) != wantFiles || len(files) != wantFiles || digest == "" ||
+					earlierFiles != nil && inputs[101].privateSHA256 != earlierFiles.PrivateInputSHA256 {
+					t.Fatalf("ordinary evidence entered the earlier prefix or displaced its file inventory: %v", err)
+				}
+				current, err := store.Claimed(ctx, *row.Claim)
+				if err != nil || !check.matches(current) {
+					t.Fatalf("original claim did not recheck: %v", err)
+				}
+				if pending {
+					sameCut := &snajpagentPublicInputRecovery{}
+					inputs, _, err := readSnajpagentPublicInputs(ctx, lead, atCut, store, sameCut)
+					if err != nil || len(inputs) != 0 || len(sameCut.proofs) != 1 {
+						t.Fatal("same-cut pending ordinary claim failed to fence the offer")
+					}
+					accepted := current
+					accepted.InputProof, err = snajpagentOrdinaryInputProof(current, sessionview.Receipt{
+						RequestID: current.Claim.RequestID, Status: sessionview.Committed, Event: "input_received", Sequence: 126,
+					})
+					if err != nil || !check.matches(accepted) {
+						t.Fatal("same-row receipt settlement invalidated the retry proof")
+					}
+					changed := accepted
+					changed.Intent.ControllerGeneration++
+					if check.matches(changed) {
+						t.Fatal("retry accepted a changed claim")
+					}
+					changed = accepted
+					changed.InputProof.RequestID = strings.Repeat("b", 32)
+					if check.matches(changed) {
+						t.Fatal("retry accepted a crossed receipt")
+					}
+					if won, err := store.CAS(ctx, &current, accepted, func(ctx context.Context, _ inputdelivery.ManagedAttempt) error { return ctx.Err() }); err != nil || !won {
+						t.Fatalf("settle exact fixture by original claim: %v", err)
+					}
+					fresh := &snajpagentPublicInputRecovery{}
+					limit, err := readSnajpagentOrdinaryHistoryLimit(ctx, lead, cut, store, fresh)
+					if err != nil || limit.bound != cut || limit.pending || len(fresh.proofs) != 0 {
+						t.Fatal("the real next input did not release the Hold on a fresh read")
+					}
+					settled, _, err := readSnajpagentPublicInputs(ctx, lead, cut, store, nil)
+					if err != nil || len(settled) != 1 || !settled[126].ordinary {
+						t.Fatalf("settled ordinary input lost its exact History inventory: %v", err)
+					}
+					return
+				}
+			}
+
 			if tc.wantHold {
 				if got, _, err := readSnajpagentPublicInputs(ctx, lead, cut, store, nil); err == nil || len(got) != 0 {
 					t.Fatal("unproved ordinary input entered the inventory")

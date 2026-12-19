@@ -833,6 +833,23 @@ func TestSnajpagentPublicHistoryReaderSelection(t *testing.T) {
 	if _, err := page.ReadPage(ctx, id, ""); err != nil || strictReads != 5 {
 		t.Fatalf("working prefix without public proof lost its strict projection: %v", err)
 	}
+	page.tryWorkingPublic = false
+	page.readOrdinaryHold = func() (backend.TranscriptPage, error) {
+		return backend.TranscriptPage{}, errSnajpagentPublicHistoryOrdinaryPending
+	}
+	if _, err := page.ReadPage(ctx, id, ""); !errors.Is(err, errSnajpagentPublicHistoryOrdinaryPending) || strictReads != 5 {
+		t.Fatalf("idle reload fell back during ordinary receipt settlement: %v", err)
+	}
+	page.readOrdinaryHold = func() (backend.TranscriptPage, error) { return readPublic("") }
+	if next, err := page.ReadPage(ctx, id, ""); err != nil || next.OlderCursor == nil || strictReads != 5 {
+		t.Fatalf("settled ordinary reload did not select its public prefix: %v", err)
+	}
+	page.readOrdinaryHold = func() (backend.TranscriptPage, error) {
+		return backend.TranscriptPage{}, errSnajpagentPublicHistoryOutsideScope
+	}
+	if _, err := page.ReadPage(ctx, id, ""); err != nil || strictReads != 6 {
+		t.Fatalf("idle Newest without an ordinary hold stopped using strict History: %v", err)
+	}
 }
 
 func TestSnajpagentPublicHistoryHeaderOnlyOnSuccess(t *testing.T) {

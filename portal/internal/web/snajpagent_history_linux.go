@@ -2292,7 +2292,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
 	var lead *snajpagentHistoryLead
 	var unpin, unlockPublication, unlockDestination, closePublicStore func()
-	var publicProjection bool
+	var publicProjection, publicClipped bool
 	var publicReader snajpagentPublicHistoryReader
 	var publicFiles snajpagentPublicHistoryFiles
 	var checkPublicInputs, checkPublicAttachments func(context.Context) error
@@ -2438,18 +2438,19 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	if roleSHA256 == "" && selectedReader != snajpagentStrictHistorySelection && (readerExecutable != "" || selectedReader != nil) {
 		historyPage.preferPublic = selectedReader != nil
 		historyPage.tryWorkingPublic = pinned.active
-		historyPage.readPublic = func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
-			witness, err := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, selectedReader)
-			candidate := snajpagentPublicHistoryReader{executable: readerExecutable, witness: witness}
-			if selectedReader != nil && (err != nil || candidate != *selectedReader) {
-				return backend.TranscriptPage{}, sessionlaunch.ErrHeld
+		readPublic := func(cursor backend.HistoryCursor, receiptOnly bool) (backend.TranscriptPage, error) {
+			var candidate snajpagentPublicHistoryReader
+			selectReader := func() (snajpagentPublicHistoryReader, error) {
+				witness, err := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, selectedReader)
+				candidate = snajpagentPublicHistoryReader{executable: readerExecutable, witness: witness}
+				if selectedReader != nil && (err != nil || candidate != *selectedReader) {
+					return snajpagentPublicHistoryReader{}, sessionlaunch.ErrHeld
+				}
+				return candidate, err
 			}
-			if err != nil {
-				return backend.TranscriptPage{}, err
-			}
-			display, err := s.openSnajpagentPublicHistory(ctx, grant, lead, pinned, id, status, executable, candidate, withTiming)
-			filePending := errors.Is(err, errSnajpagentPublicHistoryFilePending)
-			if err != nil && !filePending && (!errors.Is(err, errSnajpagentPublicHistoryLookupTimeout) || display.checkInputs == nil) {
+			display, err := s.openSnajpagentPublicHistory(ctx, grant, lead, pinned, id, status, executable, receiptOnly, selectReader, withTiming)
+			receiptHold := errors.Is(err, errSnajpagentPublicHistoryFilePending) || errors.Is(err, errSnajpagentPublicHistoryOrdinaryPending)
+			if err != nil && !receiptHold && (!errors.Is(err, errSnajpagentPublicHistoryLookupTimeout) || display.checkInputs == nil) {
 				return backend.TranscriptPage{}, err
 			}
 			if display.checkInputs == nil && display.attached.check == nil {
@@ -2462,15 +2463,20 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			if err == nil {
 				result, err = display.reader.ReadPage(ctx, id, cursor)
 			}
-			if display.attached.check != nil && (errors.Is(err, history.ErrProtectedCoverage) ||
+			if !display.clipped && display.attached.check != nil && (errors.Is(err, history.ErrProtectedCoverage) ||
 				errors.Is(err, history.ErrHelperLimit) || errors.Is(err, history.ErrSourceLost)) {
 				err = errSnajpagentPublicHistoryDelivery
 			}
 			if err == nil {
 				err = display.attached.attach(&result)
 			}
+			if display.clipped && (errors.Is(err, history.ErrProtectedCoverage) ||
+				errors.Is(err, errSnajpagentPublicHistoryDelivery) ||
+				selectedReader == nil && errors.Is(err, history.ErrHelperUnavailable)) {
+				return backend.TranscriptPage{}, sessionlaunch.ErrHeld
+			}
 			if err == nil {
-				publicProjection, publicReader, publicFiles = true, candidate, display.files
+				publicProjection, publicClipped, publicReader, publicFiles = true, display.clipped, candidate, display.files
 				if display.attached.check != nil {
 					checkPublicAttachments = func(ctx context.Context) error {
 						current, err := lead.reopen(ctx, scope)
@@ -2481,7 +2487,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 						return display.attached.check(ctx)
 					}
 				}
-			} else if filePending || selectedReader != nil && (errors.Is(err, history.ErrHelperUnavailable) || errors.Is(err, context.DeadlineExceeded) ||
+			} else if receiptHold || selectedReader != nil && (errors.Is(err, history.ErrHelperUnavailable) || errors.Is(err, context.DeadlineExceeded) ||
 				errors.Is(err, errSnajpagentPublicHistoryLookupTimeout)) {
 				// Bind a retry response to the same authority as a public page.
 				// A generic refusal carries no indication about retained rows.
@@ -2521,6 +2527,16 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			}
 			return result, err
 		}
+		historyPage.readPublic = func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
+			return readPublic(cursor, false)
+		}
+		if selectedReader == nil && !pinned.active && s.snajpagentOrdinarySendScope(lead) {
+			// Check for a retained receipt before an idle reload can adopt a
+			// strict page. A normal cut does not start the public helper here.
+			historyPage.readOrdinaryHold = func() (backend.TranscriptPage, error) {
+				return readPublic("", true)
+			}
+		}
 	}
 	historyPage.publish = func(newest bool, page *backend.TranscriptPage) error {
 		if annotated != nil && !publicProjection {
@@ -2532,7 +2548,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		stopTarget := stop.Target{
 			Execution: audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: lead.originalBinding.Revision, Owner: custody.Owner,
 		}
-		sendEligible := checkPublicInputs == nil && !pinned.active && paging && newest && custody.Spec.Worker.ManagedNewV1 != "" && pinned.observe != nil && services.admitSend != nil
+		sendEligible := !publicClipped && checkPublicInputs == nil && !pinned.active && paging && newest && custody.Spec.Worker.ManagedNewV1 != "" && pinned.observe != nil && services.admitSend != nil
 		if sendEligible && services.direct != nil {
 			store := stop.Store{Root: scope.UserStateRoot}
 			directory, err := store.RetainedDirectory(ref)
@@ -2719,7 +2735,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		if publicProjection {
 			checkPublicReceipts := func(ctx context.Context) error {
 				if checkPublicInputs != nil && checkPublicInputs(ctx) != nil ||
-					checkPublicAttachments != nil && checkPublicAttachments(ctx) != nil {
+					checkPublicAttachments != nil && checkPublicAttachments(ctx) != nil ||
+					publicClipped && pinned.recheck(ctx) != nil {
 					return sessionlaunch.ErrHeld
 				}
 				return nil
@@ -3004,6 +3021,7 @@ type snajpagentProtectedHistoryPage struct {
 	present func(*backend.TranscriptPage)
 
 	readPublic       func(backend.HistoryCursor) (backend.TranscriptPage, error)
+	readOrdinaryHold func() (backend.TranscriptPage, error)
 	preferPublic     bool
 	tryWorkingPublic bool
 	strictFallback   bool
@@ -3027,6 +3045,12 @@ func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backen
 			page, err = p.Reader.ReadPage(p.ctx, id, cursor)
 		}
 	default:
+		if cursor == "" && p.readOrdinaryHold != nil {
+			page, err = p.readOrdinaryHold()
+			if !errors.Is(err, errSnajpagentPublicHistoryOutsideScope) {
+				break
+			}
+		}
 		page, err = p.Reader.ReadPage(p.ctx, id, cursor)
 		if p.readPublic != nil && cursor == "" && errors.Is(err, history.ErrProtectedCoverage) {
 			public, publicErr := p.readPublic(cursor)
