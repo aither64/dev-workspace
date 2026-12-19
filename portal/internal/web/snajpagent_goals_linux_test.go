@@ -13,11 +13,13 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -414,7 +416,7 @@ func TestSnajpagentGoalDirectoryCompactedObjective(t *testing.T) {
 				return ctx.Err()
 			}
 			objective := "  retained objective\n"
-			d.objective = func(_ context.Context, read snajpagentGoalRead, row sessionview.GoalRow) (*string, error) {
+			d.objective = func(_ context.Context, read snajpagentGoalRead, row sessionview.GoalRow) (snajpagentGoalFieldProof, error) {
 				calls++
 				if read.scope != scope || read.native.GoalSetRevision != revision || read.native.Policy != policy ||
 					read.native.Owner != d.owner || row.ID != selection || row.Revision != 2 || row.Status != sessionview.GoalPaused ||
@@ -424,7 +426,7 @@ func TestSnajpagentGoalDirectoryCompactedObjective(t *testing.T) {
 				if tc.name == "interrupted read" {
 					cancel()
 				}
-				return &objective, nil
+				return snajpagentGoalFieldProof{value: &objective}, nil
 			}
 			feature := sessionview.GoalReadCapability
 			var script func(*initialInputWirePeer) error
@@ -545,24 +547,44 @@ func TestSnajpagentGoalObjectiveFrozenScope(t *testing.T) {
 }
 
 func TestSnajpagentGoalDirectoryMountedMutations(t *testing.T) {
-	t.Run("original", func(t *testing.T) { testSnajpagentMountedGoals(t, "") })
+	t.Run("original", func(t *testing.T) { testSnajpagentMountedGoals(t, "", false) })
 	t.Run("paired", func(t *testing.T) {
-		testSnajpagentMountedGoals(t, "/nix/store/"+strings.Repeat("a", 32)+"-paired-fixture")
+		testSnajpagentMountedGoals(t, "/nix/store/"+strings.Repeat("a", 32)+"-paired-fixture", false)
+	})
+	t.Run("retained fixed Full", func(t *testing.T) {
+		testSnajpagentMountedGoals(t, "/nix/store/"+strings.Repeat("b", 32)+"-retained-fixture", true)
 	})
 }
 
-func testSnajpagentMountedGoals(t *testing.T, pairedApp string) {
+func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull bool) {
 	t.Helper()
 	peer := newSnajpagentCompositionPeer()
 	peer.launchAppStorePath = pairedApp
 	peer.configureRetained = func(receipt *snajpagentCreationReceipt, spec *sessionlaunch.Spec) {
 		receipt.Snajpagent.GoalPolicyV1 = true
 		spec.Worker.GoalPolicyV1 = true
+		if retainedFull {
+			team, err := freezeSnajpagentNewTeam(managedFullTeamFixture(1), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt.Schema, receipt.Request.Team = snajpagentTeamNewReceiptSchema, team
+			receipt.Snajpagent.IRCControlVersion = 2
+			receipt.Snajpagent.NativeTeamFallback = true
+			receipt.Snajpagent.FixedPrimarySelection = true
+			spec.Worker = newSnajpagentLaunchSpec(*receipt, snajpagentNewRuntime{installedWeb: true}).Worker
+		}
 	}
-	f := newProtectedHistoryFixtureWithPeer(t, false, false, true, peer)
+	var gateway []string
+	if retainedFull {
+		gateway = []string{"fixture-gateway"}
+	}
+	f := newProtectedHistoryFixtureWithPeer(t, false, false, true, peer, gateway...)
 	allow := func(ctx context.Context) error { return ctx.Err() }
 	f.openMounted(t, allow, allow)
-	operator, write := true, true
+	operator := true
+	var write atomic.Bool
+	write.Store(true)
 	f.server.config.SnajpagentNew = &SnajpagentNewServices{
 		GatewayTurns: GatewayTurnsWrite, ManagedSessionV1: true,
 		CheckGoalPolicy: allow, CheckGoalField: allow,
@@ -573,7 +595,7 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string) {
 			return ctx.Err()
 		},
 		CheckGoalWrite: func(ctx context.Context) error {
-			if !write {
+			if !write.Load() {
 				return sessionlaunch.ErrHeld
 			}
 			return ctx.Err()
@@ -582,15 +604,32 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string) {
 	writerApp := f.config.PackageRoot
 	if pairedApp != "" {
 		writerApp = pairedApp
-		f.server.config.SnajpagentNew.PairedWriter = &SnajpagentPairedWriter{
-			PackageRoot: pairedApp, Check: allow,
+		installed := f.server.config.SnajpagentNew
+		pair := &SnajpagentPairedWriter{PackageRoot: pairedApp, Check: allow}
+		if retainedFull {
+			installed.RetainedPairedWriter = pair
+			installed.CheckTeam, installed.CheckNativeTeam, installed.CheckNativeTeamGoals = allow, allow, allow
+			f.server.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
+		} else {
+			installed.PairedWriter = pair
 		}
 	}
-	browserScope := f.mountedLanding(t)
+	var browserScope string
+	if retainedFull {
+		landing := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+		grant, _ := f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
+		if landing.Code != http.StatusOK || grant == nil || !strings.Contains(landing.Body.String(), "data-protected-lead") {
+			t.Fatalf("protected Full landing = %d", landing.Code)
+		}
+		browserScope = grant.scope
+	} else {
+		browserScope = f.mountedLanding(t)
+	}
 	path := "/codex/conversations/" + f.audience.receipt.Slug + "/goal?view=directory"
 	owner := sessionview.Identity{SessionID: peer.owner.SessionID, InstanceID: peer.owner.InstanceID}
 	policy := initialInputFrame{"selectable": false, "policy_generation": 0, "enabled": false, "phase": "active"}
-	revision := uint64(7)
+	revision := uint64(0)
+	sequenceOffset := uint64(0)
 	goalID, status := strings.Repeat("1", 32), "blocked"
 	var done <-chan error
 	var exchange func(*initialInputWirePeer) error
@@ -603,11 +642,13 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string) {
 			return nil, nil, errors.New("goal directory used a different owner connection")
 		}
 		state := snajpagentGoalState(revision, false)
-		state["state"].(initialInputFrame)[sessionview.GoalPolicyMarker] = policy
+		stateFields := state["state"].(initialInputFrame)
+		stateFields[sessionview.GoalPolicyMarker] = policy
+		stateFields["seq"], stateFields["end"] = revision+2+sequenceOffset, (revision+2+sequenceOffset)*100
 		socket, terminal := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
 			if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
 				"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
-				"features": []string{"observe", "control", "receipts", sessionview.GoalReadCapability, sessionview.GoalMutateCapability, sessionview.GoalPolicyCapability},
+				"features": []string{"observe", "control", "receipts", sessionview.GoalReadCapability, sessionview.GoalMutateCapability, sessionview.GoalPolicyCapability, sessionview.SnapshotReadyCapability},
 			}); err != nil {
 				return err
 			}
@@ -623,17 +664,21 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string) {
 		client, err := sessionview.Dial(ctx, socket, owner)
 		return client, allow, err
 	}}
+	accounting := func(w *initialInputWirePeer) error {
+		request := snajpagentGoalWire(owner, "goal_read", revision)
+		request["after"], request["accounting"] = nil, true
+		reply := snajpagentGoalWire(owner, "goal_page", revision)
+		rows := []initialInputFrame{}
+		if revision != 0 {
+			rows = append(rows, initialInputFrame{"id": goalID, "status": status, "revision": revision,
+				"locked": false, "turns": 0, "parent": nil, "replaced_by": nil})
+		}
+		reply["status"], reply["next"], reply["goals"] = "ok", nil, rows
+		return w.exchange(request, reply)
+	}
 	readPage := func(t *testing.T) backend.GoalDirectoryScope {
 		t.Helper()
-		exchange = func(w *initialInputWirePeer) error {
-			request := snajpagentGoalWire(owner, "goal_read", revision)
-			request["after"], request["accounting"] = nil, true
-			reply := snajpagentGoalWire(owner, "goal_page", revision)
-			reply["status"], reply["next"] = "ok", nil
-			reply["goals"] = []initialInputFrame{{"id": goalID, "status": status, "revision": revision,
-				"locked": false, "turns": 0, "parent": nil, "replaced_by": nil}}
-			return w.exchange(request, reply)
-		}
+		exchange = accounting
 		response := f.mountedRequest(t, path, browserScope, nil)
 		if response.Code != http.StatusOK {
 			t.Fatalf("mounted Goal GET: status %d", response.Code)
@@ -643,11 +688,37 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string) {
 			Scope backend.GoalDirectoryScope
 			Goals []struct{ ID, Status string }
 		}
-		if json.Unmarshal(response.Body.Bytes(), &page) != nil ||
-			len(page.Goals) != 1 || page.Goals[0].ID != goalID || page.Goals[0].Status != status || page.Scope == "" {
+		if json.Unmarshal(response.Body.Bytes(), &page) != nil || page.Scope == "" {
 			t.Fatalf("goal directory = %d %s", response.Code, response.Body.String())
 		}
+		if revision == 0 && len(page.Goals) != 0 || revision != 0 &&
+			(len(page.Goals) != 1 || page.Goals[0].ID != goalID || page.Goals[0].Status != status) {
+			t.Fatal("goal accounting did not match the admitted revision")
+		}
 		return page.Scope
+	}
+	ready := func(w *initialInputWirePeer, status string, beforeReply func()) error {
+		if err := accounting(w); err != nil {
+			return err
+		}
+		seq := revision + 2 + sequenceOffset
+		request := initialInputFrame{"type": "snapshot_ready", "session": owner.SessionID, "instance": owner.InstanceID,
+			"watermark": initialInputFrame{"seq": seq, "end": seq * 100, "sha256": strings.Repeat("f", 64)}}
+		if revision != 0 {
+			request["goal_set_revision"] = revision
+		}
+		reply := initialInputFrame{"type": "snapshot_ready", "status": status}
+		if status == "ok" {
+			reply = maps.Clone(request)
+			reply["status"] = status
+		}
+		if err := w.expect(request); err != nil {
+			return err
+		}
+		if beforeReply != nil {
+			beforeReply()
+		}
+		return w.reply(reply)
 	}
 	post := func(goalScope backend.GoalDirectoryScope, action, id, objective string, before func()) *protectedHistoryResponse {
 		t.Helper()
@@ -735,12 +806,35 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string) {
 	}
 	operator = true
 
+	if retainedFull {
+		t.Run("failed idle holds before reserve", func(t *testing.T) {
+			exchange = func(w *initialInputWirePeer) error { return ready(w, "busy", nil) }
+			response := post(goalScope, "create", "", "No goal on the failed cut", nil)
+			awaitInitialInputPeer(t, done)
+			if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"code":"goal_busy"`) {
+				t.Fatalf("failed idle goal = %d %s", response.Code, response.Body.String())
+			}
+		})
+		t.Run("write grant withdrawn after exact readiness", func(t *testing.T) {
+			exchange = func(w *initialInputWirePeer) error { return ready(w, "ok", func() { write.Store(false) }) }
+			defer write.Store(true)
+			response := post(goalScope, "create", "", "No goal on a withdrawn grant", nil)
+			awaitInitialInputPeer(t, done)
+			if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), `"code":"goal_unavailable"`) {
+				t.Fatalf("withdrawn Goal create = %d %s", response.Code, response.Body.String())
+			}
+		})
+
+		// The next synthetic STATE represents a separately settled user turn.
+		// The successful Create still has to observe the new exact cut.
+		sequenceOffset = 10
+	}
 	for _, action := range []struct{ verb, event, nextStatus, objective string }{
-		{"clear", "goal_cancelled", "cancelled", ""},
 		{"create", "goal_started", "active", "Do the fixture work"},
 		{"edit", "goal_reworded", "active", "Do the scoped fixture work"},
 		{"pause", "goal_paused", "paused", ""},
 		{"resume", "goal_resumed", "active", ""},
+		{"clear", "goal_cancelled", "cancelled", ""},
 	} {
 		id, resultID := goalID, goalID
 		if action.verb == "create" {
@@ -753,6 +847,11 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string) {
 				reply := maps.Clone(request)
 				reply["status"], reply["value"] = "ok", "Do the fixture work"
 				if err := w.exchange(request, reply); err != nil {
+					return err
+				}
+			}
+			if retainedFull && action.verb != "pause" {
+				if err := ready(w, "ok", nil); err != nil {
 					return err
 				}
 			}
@@ -787,7 +886,7 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string) {
 				delete(expected, "objective")
 				expected["objective_sha256"] = planDigest(action.objective)
 			}
-			next := revision + 3
+			next := revision + sequenceOffset + 3
 			return w.reply(initialInputFrame{"type": "result", "id": requestID, "operation": "goal_mutate", "status": "committed",
 				"expected": expected, "draft_cleared": 0, "event": action.event, "goal_id": resultID, "goal_set_revision": next, "seq": next,
 				"watermark": initialInputFrame{"seq": next, "end": next * 100, "sha256": strings.Repeat("f", 64)}})
@@ -814,13 +913,14 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string) {
 			t.Fatalf("goal %s retained a conversation lease: %v", action.verb, err)
 		}
 		unlock()
-		revision, goalID, status = revision+3, resultID, action.nextStatus
+		revision, goalID, status = revision+sequenceOffset+3, resultID, action.nextStatus
+		sequenceOffset = 0
 		goalScope = readPage(t)
 		if goalScope != result.Scope {
 			t.Fatalf("goal %s returned a scope different from its fresh directory", action.verb)
 		}
 	}
-	write = false
+	write.Store(false)
 	exchange = func(*initialInputWirePeer) error { return nil } // denial must precede reserve
 	if response := post(goalScope, "clear", goalID, "", nil); response.Code != http.StatusServiceUnavailable ||
 		!strings.Contains(response.Body.String(), `"code":"goal_unavailable"`) {

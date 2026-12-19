@@ -490,21 +490,24 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 			}
 			return installed.CheckGoalField(ctx)
 		}
-		if !write {
-			directory.objective = func(ctx context.Context, read snajpagentGoalRead, row sessionview.GoalRow) (*string, error) {
-				fieldRight := func(ctx context.Context) error {
-					return directory.field(ctx, id, read.scope, row.ID, backend.GoalDirectoryObjective)
-				}
-				value, check, close, err := s.readSnajpagentCompactedGoalObjective(ctx, grant, lead, group, read, row, fieldRight)
-				if err != nil {
-					return nil, backend.ErrGoalUnavailable
-				}
-				checkObjective, closeObjective = check, close
-				return &value, nil
+		directory.objective = func(ctx context.Context, read snajpagentGoalRead, row sessionview.GoalRow) (snajpagentGoalFieldProof, error) {
+			fieldRight := func(ctx context.Context) error {
+				return directory.field(ctx, id, read.scope, row.ID, backend.GoalDirectoryObjective)
 			}
+			value, check, close, err := s.readSnajpagentCompactedGoalObjective(ctx, grant, lead, group, read, row, fieldRight)
+			if err != nil {
+				return snajpagentGoalFieldProof{}, backend.ErrGoalUnavailable
+			}
+			proof := snajpagentGoalFieldProof{value: &value, check: check, close: close}
+			if !write {
+				checkObjective, closeObjective = check, close
+				proof.close = nil // The resolver keeps the read proof through publication.
+			}
+			return proof, nil
 		}
 	}
 	if write {
+		directory.checkOriginalIdle = s.snajpagentOrdinarySendScope(lead)
 		directory.write = func(ctx context.Context, got backend.Identity, state sessionview.State, action backend.GoalAction) error {
 			if got != id || s.config.SnajpagentNew != installed ||
 				!qualified(ctx) || s.verifySnajpagentGoalOperator(ctx) != nil || installed.CheckGoalWrite(ctx) != nil {
