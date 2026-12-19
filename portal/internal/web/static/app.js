@@ -2140,7 +2140,7 @@
     return offset < end;
   };
 
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, hasNewest = () => true, frontier, composerOffers, consume, refresh, uploadClient, memberDirect = false}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, hasNewest = () => true, newestReadBeforeInput, frontier, composerOffers, consume, refresh, uploadClient, memberDirect = false}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -2203,7 +2203,7 @@
       const id = attempt?.id, status = notice.textContent, checking = Boolean(active);
       if (rows === renderedRows && id === renderedAttempt && status === renderedNotice && checking === renderedChecking) return;
       renderedRows = rows; renderedAttempt = id; renderedNotice = status; renderedChecking = checking;
-      const visible = (rows || []).filter(row => !row.observed && (!row.restored || checking && row.original.id === id));
+      const visible = (rows || []).filter(row => !row.observed && !row.captionVisible && (!row.restored || checking && row.original.id === id));
       receipts.replaceChildren(...visible.map(({original, match}) => {
         const files = original.attachmentIds?.length || 0;
         const text = [match?.text ?? original.message, files ? `${files} ${files === 1 ? "file" : "files"}` : ""].filter(Boolean).join("\n");
@@ -2219,14 +2219,15 @@
       if (!canPreview() || original.action || original.plan || original.delivery === "followUp") return;
       const state = previewState();
       if (state.rows.some(row => row.original.id === original.id)) return;
-      state.rows = [...state.rows.slice(-19), {original, after: restored ? null : state.cut, restored}];
+      state.rows = [...state.rows.slice(-19), {original, after: restored ? null : state.cut,
+        priorNewestRead: newestReadBeforeInput?.(), restored}];
     };
     const settlePreview = (original, sent) => {
       const state = previewScopes.get(key);
       if (!state) return;
       state.rows = state.rows.filter(row => row.original.id !== original.id || sent && !row.observed && !row.restored);
     };
-    const observeNewest = entries => {
+    const observeNewest = (entries, readID) => {
       if (!canPreview()) return;
       const state = previewState(), events = [];
       let cut = state.cut ?? 0n;
@@ -2241,15 +2242,24 @@
       if (!state.rows.length) return;
       // This only removes duplicate display text. A protected row has no
       // browser receipt ID and cannot settle or retry the original request.
+      // A member read begun before this Send can contain a newer but earlier input.
+      const afterSend = row => row.priorNewestRead === undefined || readID > row.priorNewestRead;
+      const advancesCut = row => !row.match && row.after !== null && !afterSend(row) && cut > row.after;
+      if (state.rows.some(advancesCut)) {
+        state.rows = state.rows.map(row => advancesCut(row) ? {...row, after: cut} : row);
+      }
       events.sort((left, right) => Number(left.sequence - right.sequence));
       for (const {entry, sequence, kind} of events) {
         if (sequence <= state.matched) continue;
         if (entry.attachments != null && !Array.isArray(entry.attachments)) continue;
         const files = entry.attachments?.map(file => file?.id);
-        const index = state.rows.findIndex(({original, after, match}) => !match && after !== null && sequence > after &&
-          (original.delivery === "steer" ? kind === "steering_added" && (!entry.turnId || entry.turnId === original.turn) : kind === "input_received") &&
-          sameAttemptAttachments(original.attachmentIds, files) &&
-          (original.message === (entry.text || "") || typeof entry.text === "string" && matchesMaskedReceiptText(original.message, entry.text)));
+        const index = state.rows.findIndex(row => {
+          const {original, after, match} = row;
+          return !match && afterSend(row) && after !== null && sequence > after &&
+            (original.delivery === "steer" ? kind === "steering_added" && (!entry.turnId || entry.turnId === original.turn) : kind === "input_received") &&
+            sameAttemptAttachments(original.attachmentIds, files) &&
+            (original.message === (entry.text || "") || typeof entry.text === "string" && matchesMaskedReceiptText(original.message, entry.text));
+        });
         if (index < 0) continue;
         state.matched = sequence;
         state.rows = state.rows.map((row, position) => position === index ?
@@ -2257,17 +2267,31 @@
       }
       renderPreviews();
     };
-    const reconcileVisible = rows => {
-      if (!rows.length) return;
+    const reconcileVisible = (rows, caption) => {
       const state = canPreview() ? previewScopes.get(key) : undefined;
       if (!state?.rows.some(row => row.match && !row.observed)) return;
       const visible = new Set(rows.filter(({entry}) => entry.kind === "userMessage").map(({entry}) => entry.itemId));
-      if (!state.rows.some(row => row.match && !row.observed && visible.has(row.match.itemId))) return;
-      state.rows = state.rows.flatMap(row => {
-        if (!row.match || row.observed || !visible.has(row.match.itemId)) return [row];
-        return row.original.id === attempt?.id ? [{...row, observed: true}] : [];
+      let changed = false;
+      const next = state.rows.flatMap(row => {
+        if (!row.match || row.observed) return [row];
+        const shown = visible.has(row.match.itemId);
+        const provisional = row.match.itemId === caption?.itemId;
+        const captionVisible = shown && provisional;
+        if (shown && !captionVisible) {
+          changed = true;
+          return row.original.id === attempt?.id ? [{...row, observed: true}] : [];
+        }
+        // A temporary caption can disappear on a retry. Keep its masked text
+        // available until the same event renders in sealed History.
+        const text = provisional ? caption.text : row.match.text;
+        if (Boolean(row.captionVisible) === captionVisible && row.match.text === text) return [row];
+        changed = true;
+        return [{...row, captionVisible, match: {...row.match, text}}];
       });
-      renderPreviews();
+      if (changed) {
+        state.rows = next;
+        renderPreviews();
+      }
     };
     const clearPreviews = () => {
       previewScopes.delete(key);
@@ -3980,7 +4004,8 @@
     const publicRows = new WeakMap();
     let workingToolRows = [], workingCaption = null;
     const workingRows = () => workingCaption ? [workingCaption, ...workingToolRows] : workingToolRows;
-    let newestGeneration = 0, publicHistory = false;
+    let newestGeneration = 0, newestReadSequence = 0, publicHistory = false;
+    const newestReadID = Symbol("newestReadID");
     let inPage = true, historyVisible = false, newestApplied = false;
     const boundScope = () => body.dataset.session === slug && body.dataset.sessionBackend === backend &&
       body.dataset.conversationScope === scope &&
@@ -4048,6 +4073,7 @@
       sessionRows = [];
       sessionRead = "";
       entries.replaceChildren();
+      composer?.reconcileVisible([]);
       renderHistoryControls();
       composer?.update();
       sourceWarning();
@@ -4153,6 +4179,7 @@
     };
     const readPage = async (signal, cursor) => {
       if (retired || !currentHistoryScope()) throw new Error("Conversation backend is unavailable");
+      const readID = cursor ? undefined : ++newestReadSequence;
       const selected = member;
       const expected = selected?.scope || threadID;
       const source = selected ? memberClient(selected) : client;
@@ -4174,6 +4201,7 @@
           (typeof timestamp !== "string" || timestamp.length > 35 ||
            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp) ||
            !Number.isFinite(Date.parse(timestamp))))) throw new Error("Conversation backend is unavailable");
+      if (readID !== undefined) result[newestReadID] = readID;
       const projection = result[protectedHistoryProjection];
       const projected = projection === "public-v1";
       if (selected) {
@@ -4423,7 +4451,7 @@
       if (nodes.length !== entries.children.length || nodes.some((node, i) => entries.children[i] !== node)) {
         entries.replaceChildren(...nodes);
       }
-      composer?.reconcileVisible(historyRows);
+      composer?.reconcileVisible(historyRows, workingCaption?.entry);
     };
     const clearWorkingCaption = () => {
       if (!workingCaption) return;
@@ -4579,7 +4607,7 @@
         }
       }
       if (!isCurrent() || !currentHistoryScope()) return;
-      if (kind === "newest") composer?.observeNewest([...result.entries, ...tools, ...captions]);
+      if (kind === "newest") composer?.observeNewest([...result.entries, ...tools, ...captions], result[newestReadID]);
       renderRows(changed, reset);
       if (kind === "newest") {
         renderedPage = true;
@@ -4844,6 +4872,7 @@
       composer = mountProtectedDirectComposer({
         page, browser, client, assets, key: directKey, currentScope: current, ownsScope: () => !retired && boundScope(), uploadClient, memberDirect: memberDirectKeys.size > 0,
         hasNewest: () => renderedPage,
+        newestReadBeforeInput: () => member ? newestReadSequence : undefined,
         frontier: () => member ? memberFrontier : displayedFrontier,
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
         consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh,
