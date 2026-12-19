@@ -213,6 +213,26 @@ func TestSnajpagentOrdinaryHistoryInventory(t *testing.T) {
 					}
 					return
 				}
+
+				display := snajpagentOpenedPublicHistory{clipped: true,
+					checkInputs: func(context.Context) error {
+						t.Error("display proof was used for live Send eligibility")
+						return sessionlaunch.ErrHeld
+					},
+					checkLiveInputs: func(ctx context.Context) error {
+						return checkSnajpagentClippedHistorySend(ctx, lead, cut, store)
+					},
+				}
+				if err := display.checkSend(ctx); err != nil {
+					t.Fatalf("settled race withheld independent Direct at the live cut: %v", err)
+				}
+				inflight := newDelivery(false, "55555555-2222-4222-8222-123456789012", cut.Sequence)
+				inflight.intent.Frontier = sessionview.DirectWatermark(cut)
+				issued := inflight.reservation(strings.Repeat("5", 32), 8)
+				save(issued, inputdelivery.ManagedInputProof{})
+				if err := display.checkSend(ctx); err == nil {
+					t.Fatal("unresolved Direct at the live cut did not fence the offer")
+				}
 			}
 
 			if tc.wantHold {

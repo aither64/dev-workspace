@@ -244,12 +244,23 @@ func (s *Server) bindSnajpagentPublicHistoryPublication(transport *snajpagentHis
 }
 
 type snajpagentOpenedPublicHistory struct {
-	reader      *history.Reader
-	files       snajpagentPublicHistoryFiles
-	close       func()
-	checkInputs func(context.Context) error
-	attached    snajpagentPublicAttachments
-	clipped     bool
+	reader          *history.Reader
+	files           snajpagentPublicHistoryFiles
+	close           func()
+	checkInputs     func(context.Context) error
+	checkLiveInputs func(context.Context) error
+	attached        snajpagentPublicAttachments
+	clipped         bool
+}
+
+func (display snajpagentOpenedPublicHistory) checkSend(ctx context.Context) error {
+	if display.clipped && display.checkLiveInputs != nil {
+		return display.checkLiveInputs(ctx)
+	}
+	if display.clipped || display.checkInputs != nil {
+		return sessionlaunch.ErrHeld
+	}
+	return ctx.Err()
 }
 
 type snajpagentPublicDisplayProof struct {
@@ -448,6 +459,11 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		return snajpagentOpenedPublicHistory{}, err
 	}
 	display.reader = reader
+	if clipped {
+		display.checkLiveInputs = func(ctx context.Context) error {
+			return checkSnajpagentClippedHistorySend(ctx, lead, pinned.bound, store)
+		}
+	}
 	keepStore = true
 	return display, nil
 }

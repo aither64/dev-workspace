@@ -185,6 +185,36 @@ type snajpagentOrdinaryHistoryLimit struct {
 	pending bool
 }
 
+// A clipped display does not inspect the live suffix. Fence unresolved input
+// at the live cut without using its receipts as transcript rows or looking up
+// an outcome. Direct admission still independently checks the live owner.
+func checkSnajpagentClippedHistorySend(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
+	store *inputdelivery.ManagedStore,
+) error {
+	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
+	settled := func(row inputdelivery.ManagedAttempt) bool {
+		if !row.InputIssued || row.Key.Member != ref.Member || row.Key.Conversation != ref.Incarnation {
+			return true
+		}
+		frontier := history.Watermark(row.Intent.Frontier)
+		if row.Claim == nil || row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
+			row.Intent.Incarnation != ref.Incarnation || row.Intent.BindingRevision != lead.originalBinding.Revision ||
+			frontier != bound && (frontier.Sequence >= bound.Sequence || frontier.End >= bound.End) {
+			return false
+		}
+		switch row.InputProof.State {
+		case inputdelivery.ManagedProofAccepted, inputdelivery.ManagedProofUnexpected, inputdelivery.ManagedProofRefused:
+			return row.InputProof.Sequence <= bound.Sequence
+		default:
+			return false
+		}
+	}
+	if err := store.ReadDirect(ctx, ref.Session, settled); err != nil {
+		return err
+	}
+	return store.ReadComposer(ctx, ref.Session, settled)
+}
+
 func readSnajpagentOrdinaryHistoryLimit(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
 	store *inputdelivery.ManagedStore, recovery *snajpagentPublicInputRecovery,
 ) (snajpagentOrdinaryHistoryLimit, error) {
