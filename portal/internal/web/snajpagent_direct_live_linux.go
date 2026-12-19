@@ -15,6 +15,8 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 )
 
+var errSnajpagentDirectActivePin = errors.New("direct pin found an active turn")
+
 type snajpagentDirectPin struct {
 	snapshot ownerlaunch.JournalSnapshot
 	journal  *ownerlaunch.JournalPin
@@ -29,9 +31,13 @@ type snajpagentDirectNative struct {
 }
 
 func openSnajpagentDirectPin(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
-	pin, state, err := ownerlaunch.PinJournalWithState(ctx, dotdir, executable, owner, group)
+	pin, active, state, err := ownerlaunch.PinHistoryJournal(ctx, dotdir, executable, owner, group)
 	if err != nil {
 		return snajpagentDirectPin{}, err
+	}
+	if active != nil {
+		active.Close()
+		return snajpagentDirectPin{}, errSnajpagentDirectActivePin
 	}
 	snapshot, err := pin.Snapshot()
 	if err != nil {
@@ -104,6 +110,12 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		native.connect = ownerlaunch.ConnectView
 	}
 	pin, err := native.pin(ctx, dotdir, executable, lead.Owner, group)
+	if issue.renewableOffer && errors.Is(err, errSnajpagentDirectActivePin) {
+		if err := check(ctx); err != nil {
+			return zero, err
+		}
+		pin, err = native.pin(ctx, dotdir, executable, lead.Owner, group)
+	}
 	if err != nil {
 		// The passive pin can fail without a snapshot, including when a
 		// CLI turn has started. It has not acquired a controller or issued.
@@ -150,8 +162,9 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if err := check(ctx); err != nil {
 		return zero, err
 	}
-	if err := issue.selection(ctx, *intent, pin.snapshot, pin.initial); err != nil {
-		return zero, err
+	selectionErr := issue.selection(ctx, *intent, pin.snapshot, pin.initial)
+	if selectionErr != nil && !errors.Is(selectionErr, errSnajpagentDirectExpiredOffer) {
+		return zero, selectionErr
 	}
 	if err := check(ctx); err != nil {
 		return zero, err
@@ -224,6 +237,11 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	}
 	if err := checkAction(ctx); err != nil {
 		return zero, err
+	}
+	// A replacement offer is safe to request only after the current passive
+	// owner, capability, policy, enrollment and action checks succeed.
+	if selectionErr != nil {
+		return zero, selectionErr
 	}
 	controller, err := client.AcquireController(ctx)
 	if err != nil {

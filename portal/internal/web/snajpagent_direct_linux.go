@@ -37,6 +37,7 @@ const snajpagentInputEventHeader = "X-Workspace-Input-Event"
 var (
 	errSnajpagentDirectReserved     = fmt.Errorf("%w: original direct reservation is unissued", sessionlaunch.ErrHeld)
 	errSnajpagentDirectSelection    = fmt.Errorf("%w: displayed direct selection changed", sessionlaunch.ErrHeld)
+	errSnajpagentDirectExpiredOffer = fmt.Errorf("%w: displayed direct offer expired", errSnajpagentDirectSelection)
 	errSnajpagentDirectBeforeEffect = fmt.Errorf("%w: direct admission refused before control", sessionlaunch.ErrHeld)
 )
 
@@ -96,6 +97,7 @@ type snajpagentDirectIssue struct {
 	readStop        func(context.Context, stop.Target, ownerlaunch.JournalSnapshot, string, sessionview.State) error
 	bindingRevision uint64
 	files           func(context.Context) (*uploads.UploadClaimProof, error)
+	renewableOffer  bool
 }
 
 // deliverSnajpagentDirect operates on the existing managed store. Opening the
@@ -258,6 +260,15 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 				errors.Is(err, errSnajpagentDirectSelection) || errors.Is(err, sessionview.ErrControllerBusy)) {
 				delivery.settleFiles(ctx, "")
 				result = backend.SendResult{Outcome: backend.NotSubmitted}
+				if issue.renewableOffer && provision.StoreVersion == 2 && errors.Is(err, errSnajpagentDirectExpiredOffer) {
+					if err := lateKey(); err != nil {
+						return err
+					}
+					if err := requireSnajpagentComposerKeyMiss(ctx, store, key); err != nil {
+						return err
+					}
+					result.Retryable = true
+				}
 				if errors.Is(err, sessionview.ErrControllerBusy) {
 					return sessionview.ErrControllerBusy
 				}
@@ -613,11 +624,16 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		return held, sessionlaunch.ErrHeld
 	}
 	sentFresh := false
+	installed := op.server.config.SnajpagentNew
 	var issue *snajpagentDirectIssue
 	if !request.Retry {
 		allowGatewayExpiry := false
 		issue = &snajpagentDirectIssue{
 			host: services.host, native: *services.direct,
+			renewableOffer: !op.ordinary && !isPlan && files == nil && services.storeVersion == 2 &&
+				installed != nil && installed.PairedWriter != nil &&
+				installed.PairedWriter.PackageRoot == lead.Spec.Descriptor.AppStorePath &&
+				!installed.isRetainedPairedWriter(lead.Spec.Descriptor.AppStorePath),
 			action: func(ctx context.Context, _ snajpagentDirectIntent) error {
 				sentFresh = true
 				if files != nil {
@@ -650,10 +666,16 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				if op.ordinary && current != "" {
 					current = snajpagentOrdinarySendFrontier(op.runtime.key, current)
 				}
-				if current == "" || !hmac.Equal([]byte(current), []byte(op.selection)) {
+				if current == "" {
 					return errSnajpagentDirectSelection
 				}
 				allowGatewayExpiry = snajpagentGatewayDeliveryAllowsExpiry(lead.Spec.Worker, op.lead.receipt, selection)
+				if !hmac.Equal([]byte(current), []byte(op.selection)) {
+					if issue.renewableOffer {
+						return errSnajpagentDirectExpiredOffer
+					}
+					return errSnajpagentDirectSelection
+				}
 				return ctx.Err()
 			},
 		}
@@ -689,7 +711,6 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		}
 	}
 	var recoverIssued func(context.Context, snajpagentDirectDelivery, inputdelivery.ManagedAttempt, error) (backend.SendResult, error)
-	installed := op.server.config.SnajpagentNew
 	if !op.ordinary && !request.Retry && !isPlan && files == nil && installed != nil && installed.CheckOperator != nil {
 		recoverIssued = op.recoverIssuedDirect
 	}

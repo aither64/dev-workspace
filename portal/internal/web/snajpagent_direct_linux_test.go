@@ -1960,6 +1960,7 @@ func TestSnajpagentProtectedDirectHTTPReceipts(t *testing.T) {
 	for _, mode := range []string{"committed", "refused", "lost reply", "pending", "send withdrawn", "read withdrawn", "browser canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newProtectedDirectHTTPFixture(t, true)
+			f.server.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot}}
 			scope := f.directLanding(t)
 			frontier := f.newestFrontier(t, scope)
 			wire := f.directFixture(directHTTPText)
@@ -1968,7 +1969,7 @@ func TestSnajpagentProtectedDirectHTTPReceipts(t *testing.T) {
 			controlCtx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			if mode == "refused" {
-				want, terminal, sequence, event = http.StatusServiceUnavailable, sessionview.Rejected, 0, "stale direct input frontier"
+				want, terminal, sequence, event = http.StatusServiceUnavailable, sessionview.Rejected, 0, "owner is busy"
 			} else if mode != "committed" {
 				want = http.StatusConflict
 				if mode == "pending" {
@@ -2038,6 +2039,9 @@ func TestSnajpagentProtectedDirectHTTPReceipts(t *testing.T) {
 			if want == http.StatusConflict && (!strings.Contains(w.Body.String(), "message_delivery_unknown") ||
 				strings.Contains(w.Body.String(), directHTTPText) || strings.Contains(w.Body.String(), "turnId")) {
 				t.Fatalf("withheld result leaked a receipt: %s", w.Body)
+			}
+			if mode == "refused" && !strings.Contains(w.Body.String(), `"retryable":false`) {
+				t.Fatalf("durable native refusal became renewable: %s", w.Body)
 			}
 			wantInputEvent := ""
 			if want == http.StatusAccepted {
@@ -2377,6 +2381,74 @@ func TestSnajpagentProtectedDirectHTTPRefusesBeforeEffect(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func TestSnajpagentProtectedDirectHTTPRenewableOffer(t *testing.T) {
+	for _, recoveredPin := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recovered-pin=%t", recoveredPin), func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			f.server.config.SnajpagentNew = &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot}}
+			scope := f.directLanding(t)
+			frontier := f.newestFrontier(t, scope)
+			f.checkpoint.Store(true)
+			pinCount := int32(1)
+			if recoveredPin {
+				pinCount++
+				pin := f.native.pin
+				f.native.pin = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
+					if f.pins.Load() == 0 {
+						f.pins.Add(1)
+						return snajpagentDirectPin{}, errSnajpagentDirectActivePin
+					}
+					return pin(ctx, dotdir, executable, owner, group)
+				}
+			}
+			f.peer = func(w *initialInputWirePeer) error { return w.closed() }
+			reply := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+			awaitInitialInputPeer(t, f.done)
+			if reply.Code != http.StatusServiceUnavailable || !strings.Contains(reply.Body.String(), `"code":"message_not_sent"`) ||
+				!strings.Contains(reply.Body.String(), `"notSent":true`) || !strings.Contains(reply.Body.String(), `"retryable":true`) ||
+				f.pins.Load() != pinCount || f.connects.Load() != 1 {
+				t.Fatalf("expired offer = %d, %s; pins=%d connects=%d",
+					reply.Code, reply.Body, f.pins.Load(), f.connects.Load())
+			}
+			key := f.directFixture(directHTTPText).key()
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				if _, err := store.Load(t.Context(), key); !errors.Is(err, inputdelivery.ErrNotFound) {
+					return fmt.Errorf("expired offer left Direct claim: %v", err)
+				}
+				return requireSnajpagentComposerKeyMiss(t.Context(), store, key)
+			})
+			current := f.newestFrontier(t, scope)
+			if current == frontier {
+				t.Fatal("renewal returned the expired frontier")
+			}
+			wire := f.directFixture(directHTTPText)
+			f.peer = func(w *initialInputWirePeer) error {
+				proved, err := wire.acceptWebSubmit(w)
+				if err != nil {
+					return err
+				}
+				if err := w.reply(proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			reply = f.post(t, scope, current, directHTTPBody(false), nil, nil)
+			awaitInitialInputPeer(t, f.done)
+			if reply.Code != http.StatusAccepted || f.pins.Load() != pinCount+1 || f.connects.Load() != 2 {
+				t.Fatalf("fresh same-ID offer = %d, %s; pins=%d connects=%d",
+					reply.Code, reply.Body, f.pins.Load(), f.connects.Load())
+			}
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				row, err := store.Load(t.Context(), key)
+				if err != nil || row.InputProof.State != inputdelivery.ManagedProofAccepted {
+					return fmt.Errorf("renewed offer did not retain acceptance: %v", err)
+				}
+				return nil
+			})
+		})
+	}
 }
 
 func TestSnajpagentPairedDirectColdRead(t *testing.T) {
