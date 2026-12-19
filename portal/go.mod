@@ -4,7 +4,7 @@ go 1.24.0
 
 require (
 	github.com/SherClockHolmes/webpush-go v1.4.0
-	github.com/aither64/codex-web v0.0.0-20261218190557-28884bc1ca04
+	github.com/aither64/codex-web v0.0.0-20261219211434-a224533a6b6e
 	github.com/coder/websocket v1.8.14
 	github.com/google/uuid v1.6.0
 	github.com/microcosm-cc/bluemonday v1.0.27
