@@ -124,6 +124,13 @@ func openSnajpagentLeadCustody(ctx context.Context, scope SnajpagentReceiptScope
 	admit SnajpagentReceiptAdmit, original bool, verifyTeam sessionlaunch.TeamBindingRead,
 	qualifies func(snajpagentCreationReceipt) bool,
 ) (sessionlaunch.LeadCustody, error) {
+	return openSnajpagentLeadCustodyForStartup(ctx, scope, expectedBinding, admit, original, verifyTeam, qualifies, snajpagentForkPeerStartup{})
+}
+
+func openSnajpagentLeadCustodyForStartup(ctx context.Context, scope SnajpagentReceiptScope, expectedBinding session.BackendBinding,
+	admit SnajpagentReceiptAdmit, original bool, verifyTeam sessionlaunch.TeamBindingRead,
+	qualifies func(snajpagentCreationReceipt) bool, startup snajpagentForkPeerStartup,
+) (sessionlaunch.LeadCustody, error) {
 	var zero sessionlaunch.LeadCustody
 	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, admit)
 	if err != nil {
@@ -134,9 +141,15 @@ func openSnajpagentLeadCustody(ctx context.Context, scope SnajpagentReceiptScope
 	if qualifies != nil && !qualifies(retained.receipt) {
 		return zero, sessionlaunch.ErrHeld
 	}
+	forkStartup := false
 	if fork := retained.receipt.Request.WholeFork; fork != nil {
-		if !matchesWholeForkBinding(fork, expectedBinding, false) ||
-			verifyTeam == nil && retained.receipt.Request.Team != nil {
+		if !matchesWholeForkBinding(fork, expectedBinding, false) {
+			forkStartup = !original && verifyTeam != nil && startup.matches(retained.receipt, expectedBinding)
+			if !forkStartup {
+				return zero, sessionlaunch.ErrHeld
+			}
+		}
+		if verifyTeam == nil && retained.receipt.Request.Team != nil {
 			return zero, sessionlaunch.ErrHeld
 		}
 	}
@@ -184,7 +197,16 @@ func openSnajpagentLeadCustody(ctx context.Context, scope SnajpagentReceiptScope
 			return zero, sessionlaunch.ErrHeld
 		}
 	}
-	if verifySnajpagentLeadOrigin(retained.directory, snajpagentInitialInputName(retained.receipt), retained.receipt, custody, inputBinding, inputOwner) != nil {
+	origin := custody
+	if forkStartup {
+		if custody.Phase != sessionlaunch.ForkProved || worker.Action != supervisor.WorkerStart || !worker.ValidForkRole() {
+			return zero, sessionlaunch.ErrHeld
+		}
+		// The controller has proved the original lead and run verifyTeam
+		// against the full binding. The lead origin itself uses that r3 cut.
+		origin.Binding = inputBinding
+	}
+	if verifySnajpagentLeadOrigin(retained.directory, snajpagentInitialInputName(retained.receipt), retained.receipt, origin, inputBinding, inputOwner) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
 	if err := recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission); err != nil {

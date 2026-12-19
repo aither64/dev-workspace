@@ -44,6 +44,36 @@ func matchesWholeForkBinding(fork *snajpagentWholeForkRequest, binding session.B
 	return true
 }
 
+// Only the internal startup operation can reopen the exact pending peer. The
+// caller still verifies the actual binding against the roster projection.
+type snajpagentForkPeerStartup struct {
+	roster         *teamruntime.SnajpagentRoster
+	address, addID string
+}
+
+func (startup snajpagentForkPeerStartup) matches(receipt snajpagentCreationReceipt, binding session.BackendBinding) bool {
+	fork, team, roster := receipt.Request.WholeFork, receipt.Request.Team, startup.roster
+	seats := binding.Conversations
+	if fork == nil || team == nil || roster == nil || roster.RoomIRC != nil || roster.IRC != nil ||
+		startup.address == "" || startup.addID == "" || len(seats) < 2 || len(seats) > len(fork.Roles) ||
+		len(seats) != len(roster.Members)+1 {
+		return false
+	}
+	last := len(seats) - 1
+	seat, member := seats[last], roster.Members[last-1]
+	role := fork.Roles[last].Ref
+	selected, addID, found := team.member(startup.address)
+	if !found || member.Selection != selected || member.AddID != startup.addID || addID != startup.addID ||
+		seat.Address != startup.address || seat.Address != role.Address || seat.Incarnation != member.Incarnation ||
+		seat.State != "creating" || seat.NativeID != "" ||
+		member.Ready != nil && (member.Ready.Startup == nil || member.Ready.SessionID != role.Child) {
+		return false
+	}
+	prefix := binding
+	prefix.Conversations = seats[:last]
+	return matchesWholeForkBinding(fork, prefix, false)
+}
+
 func matchesWholeForkLead(receipt snajpagentCreationReceipt, lead sessionlaunch.LeadCustody) bool {
 	fork := receipt.Request.WholeFork
 	if fork == nil || fork.DestinationApp != lead.Spec.Descriptor.AppStorePath ||

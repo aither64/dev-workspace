@@ -210,7 +210,7 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	operation.Custody, err = OpenSnajpagentTeamLead(ctx, scope, binding, operation.admit, func(_ context.Context, original, current session.BackendBinding) error {
+	verifyTeam := func(_ context.Context, original, current session.BackendBinding) error {
 		operation.Original = original
 		if operation.Roster == nil {
 			if current.Revision != original.Revision {
@@ -243,7 +243,9 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 			}
 		}
 		return teamruntime.ErrSnajpagentTeamHeld
-	})
+	}
+	startup := snajpagentForkPeerStartup{roster: operation.Roster, address: startupAddress, addID: addID}
+	operation.Custody, err = openSnajpagentLeadCustodyForStartup(ctx, scope, binding, operation.admit, false, verifyTeam, nil, startup)
 	if err != nil {
 		return nil, err
 	}

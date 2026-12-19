@@ -16,6 +16,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
 func TestWholeForkRetainedBindingRequiresOrderedReadyRoles(t *testing.T) {
@@ -46,6 +47,73 @@ func TestWholeForkRetainedBindingRequiresOrderedReadyRoles(t *testing.T) {
 			replace(changed.Conversations)
 			if matchesWholeForkBinding(fork, changed, true) {
 				t.Fatal("mismatched cohort was admitted")
+			}
+		})
+	}
+}
+
+func TestWholeForkStartupOnlyAdmitsExactCreatingTail(t *testing.T) {
+	receipt := wholeForkReceiptFixture(t, true)
+	fork, team := receipt.Request.WholeFork, receipt.Request.Team
+	for _, pending := range []int{1, 2} {
+		var roster teamruntime.SnajpagentRoster
+		binding := session.BackendBinding{}
+		for i, role := range fork.Roles[:pending+1] {
+			seat := session.BackendConversation{
+				Address: role.Ref.Address, Incarnation: role.SourceIncarnation, NativeID: role.Ref.Child, State: "ready",
+			}
+			if i != 0 {
+				roster.Members = append(roster.Members, teamruntime.SnajpagentRosterMember{
+					Selection: team.Preset.Members[i-1], AddID: team.AddIDs[i-1], Incarnation: seat.Incarnation,
+					Ready: &teamruntime.SnajpagentRosterReady{SessionID: role.Ref.Child, Startup: role.SourceStartup},
+				})
+			}
+			if i == pending {
+				seat.State, seat.NativeID = "creating", ""
+			}
+			binding.Conversations = append(binding.Conversations, seat)
+		}
+		last := &roster.Members[pending-1]
+		ready := last.Ready
+		last.Ready = nil
+		startup := snajpagentForkPeerStartup{roster: &roster, address: last.Selection.Address, addID: last.AddID}
+		t.Run(startup.address, func(t *testing.T) {
+			if !startup.matches(receipt, binding) || matchesWholeForkBinding(fork, binding, false) || matchesWholeForkBinding(fork, binding, true) {
+				t.Fatal("only exact startup may reopen the creating peer")
+			}
+			wrong := startup
+			wrong.addID = team.AddIDs[len(team.AddIDs)-1]
+			if wrong.matches(receipt, binding) {
+				t.Fatal("a different Add could reopen the pending role")
+			}
+			for _, change := range []func([]session.BackendConversation){
+				func(seats []session.BackendConversation) { seats[pending].NativeID = fork.Roles[pending].Ref.Child },
+				func(seats []session.BackendConversation) { seats[pending].Incarnation = seats[0].Incarnation },
+				func(seats []session.BackendConversation) { seats[pending].Address = fork.Roles[pending+1].Ref.Address },
+				func(seats []session.BackendConversation) {
+					seats[pending-1].State, seats[pending-1].NativeID = "creating", ""
+				},
+				func(seats []session.BackendConversation) { seats[pending-1].NativeID = fork.Roles[pending].Ref.Child },
+			} {
+				changed := binding
+				changed.Conversations = slices.Clone(binding.Conversations)
+				change(changed.Conversations)
+				if startup.matches(receipt, changed) {
+					t.Fatal("a crossed, prematurely bound or out-of-order role could reopen")
+				}
+			}
+			last.Ready = ready
+			if !startup.matches(receipt, binding) {
+				t.Fatal("roster-first Ready with the exact native child was refused")
+			}
+			last.Ready.SessionID = fork.Roles[0].Ref.Child
+			if startup.matches(receipt, binding) {
+				t.Fatal("roster-first Ready accepted a crossed child")
+			}
+			last.Ready.SessionID = fork.Roles[pending].Ref.Child
+			roster.RoomIRC = &teamruntime.SnajpagentIRCRoom{}
+			if startup.matches(receipt, binding) {
+				t.Fatal("an existing Room gained startup custody")
 			}
 		})
 	}
