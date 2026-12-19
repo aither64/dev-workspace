@@ -174,7 +174,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		if issue.ordinary == nil || pin.initial.ProtectedDirectRevision != "" {
 			return zero, errSnajpagentDirectBeforeEffect
 		}
-		ordinary, err = issue.ordinary(ctx, pin, issue.ordinaryStore)
+		ordinary, err = issue.ordinary(ctx, pin, issue.store)
 		if err != nil {
 			return zero, errors.Join(errSnajpagentDirectBeforeEffect, err)
 		}
@@ -237,6 +237,11 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	}
 	if err := checkAction(ctx); err != nil {
 		return zero, err
+	}
+	if issue.waitForTimer != nil {
+		if err := issue.waitForTimer(ctx, pin, issue.store); err != nil {
+			return zero, err
+		}
 	}
 	// A replacement offer is safe to request only after the current passive
 	// owner, capability, policy, enrollment and action checks succeed.

@@ -461,6 +461,7 @@ type historyChild struct {
 	output      *bufio.Reader
 	done        chan struct{}
 	pipesClosed chan struct{}
+	timerWakes  bool
 }
 
 func (source *helperSource) startChild(ctx context.Context, slot *helperSlot) (*historyChild, error) {

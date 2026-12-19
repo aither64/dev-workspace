@@ -811,17 +811,18 @@ type snajpagentHistoryAudience struct {
 }
 
 type snajpagentHistoryGrant struct {
-	audience       snajpagentHistoryAudience
-	scope          string
-	policyRevision string
-	order          uint64
-	ctx            context.Context
-	cancel         context.CancelFunc
-	helpers        *history.HelperPool
-	resources      *snajpagentResourceGrant
-	publicReader   atomic.Pointer[snajpagentPublicHistoryReader]
-	timing         atomic.Pointer[snajpagentHistoryTiming]
-	memberTiming   snajpagentMemberHistoryTiming
+	audience        snajpagentHistoryAudience
+	scope           string
+	policyRevision  string
+	order           uint64
+	ctx             context.Context
+	cancel          context.CancelFunc
+	helpers         *history.HelperPool
+	resources       *snajpagentResourceGrant
+	publicReader    atomic.Pointer[snajpagentPublicHistoryReader]
+	directTimerWait atomic.Pointer[history.Watermark]
+	timing          atomic.Pointer[snajpagentHistoryTiming]
+	memberTiming    snajpagentMemberHistoryTiming
 }
 
 type snajpagentHistoryGrantKey struct{}
@@ -2698,6 +2699,9 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			s.checkSnajpagentFixedProvider(ctx, lead) == nil &&
 			s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state) == nil {
 			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state, stopCut.OperationID, lead.binding.Revision)
+		}
+		if frontier != "" && s.holdSnajpagentTimerOffer(ctx, grant, lead, pinned) {
+			frontier = ""
 		}
 		var ordinaryFrontier string
 		// Ordinary recovery still requires a complete inventory at the live cut.

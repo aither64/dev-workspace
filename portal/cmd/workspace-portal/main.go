@@ -1099,6 +1099,9 @@ func serve(args []string) error {
 		if selection.reader != "" {
 			snajpagentNew.OpenHistoryReader = selection.openHistoryReader
 			snajpagentNew.SupportsHistoryActivity = selection.supportsHistoryActivity
+			if selection.declaredPrimary != "" {
+				snajpagentNew.SupportsHistoryTimerWakes = selection.supportsHistoryActivity
+			}
 		}
 		if selection.freshManagedNew {
 			paired, retained, err := loadServePairedSnajpagentWriters(stopContext, *options, selection)

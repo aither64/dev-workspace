@@ -1,0 +1,118 @@
+package web
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+)
+
+var errSnajpagentDirectTimerWaiting = fmt.Errorf("%w: a future timer holds direct input", errSnajpagentDirectBeforeEffect)
+
+func (s *Server) snajpagentTimerDisplayScope(lead *snajpagentHistoryLead, reader string) bool {
+	return s.snajpagentTimerLeadScope(lead) && s.config.SnajpagentNew.SupportsHistoryTimerWakes(reader)
+}
+
+func (s *Server) snajpagentTimerLeadScope(lead *snajpagentHistoryLead) bool {
+	installed := s.config.SnajpagentNew
+	worker := lead.custody.Spec.Worker
+	return installed != nil && installed.SupportsHistoryTimerWakes != nil && installed.PairedWriter != nil &&
+		installed.PairedWriter.PackageRoot == lead.custody.Spec.Descriptor.AppStorePath &&
+		!installed.isRetainedPairedWriter(lead.custody.Spec.Descriptor.AppStorePath) &&
+		lead.custody.Phase == sessionlaunch.InputProved && lead.binding.State == "ready" &&
+		lead.receipt.Request.Kind == "new" && lead.receipt.Request.Team != nil &&
+		lead.receipt.Request.Profile == providerconfig.Gateway && worker.FixedPrimarySelection &&
+		worker.NativeTeamFallback && !worker.NativeDirect && !worker.AllowPrimarySelection
+}
+
+func (s *Server) proveSnajpagentFutureTimer(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
+	pinned snajpagentPinnedHistory, store *inputdelivery.ManagedStore,
+) (time.Time, error) {
+	var due time.Time
+	err := s.proveSnajpagentPublicIdleCut(ctx, grant, lead, pinned, store, nil, func(admission history.PublicDisplayAdmission) error {
+		if !s.snajpagentTimerDisplayScope(lead, admission.Reader) {
+			return sessionlaunch.ErrHeld
+		}
+		admission.TimerWakes = true
+		var err error
+		due, err = grant.helpers.VerifyPublicFutureTimer(ctx, admission)
+		return err
+	})
+	return due, err
+}
+
+func (op *snajpagentWebDirect) waitForProvedTimer(ctx context.Context, pin snajpagentDirectPin, store *inputdelivery.ManagedStore) error {
+	bound := history.Watermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
+	return op.waitDirectForTimer(bound, func() (time.Time, error) {
+		if pin.journal == nil || pin.observe == nil || !op.server.snajpagentTimerLeadScope(op.lead) {
+			return time.Time{}, nil
+		}
+		wait, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		pinned := snajpagentPinnedHistory{
+			snapshot: pin.snapshot, bound: bound, state: pin.initial, idlePin: pin.journal,
+			authDirectory: pin.initial.AuthDirectory, recheck: pin.journal.Recheck, observe: pin.observe,
+		}
+		return op.server.proveSnajpagentFutureTimer(wait, op.grant, op.lead, pinned, store)
+	})
+}
+
+func (op *snajpagentWebDirect) waitDirectForTimer(bound history.Watermark, observe func() (time.Time, error)) error {
+	held := op.grant.directTimerWait.Load()
+	if held != nil && *held == bound {
+		return errSnajpagentDirectTimerWaiting
+	}
+	due, err := observe()
+	if err != nil {
+		if held != nil {
+			return sessionlaunch.ErrHeld
+		}
+		return nil
+	}
+	if due.IsZero() {
+		return nil
+	}
+	op.timerWait = &bound
+	return errSnajpagentDirectTimerWaiting
+}
+
+// Once a waiting send has seen an authenticated timer, a newer frontier alone
+// cannot unblock it. Reuse the same result at an unchanged cut. Only a proved
+// absence at a changed, idle cut releases the existing FIFO.
+func (s *Server) holdSnajpagentTimerOffer(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
+	pinned snajpagentPinnedHistory,
+) bool {
+	return grant.holdDirectForTimer(pinned.bound, func() (time.Time, error) {
+		wait, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		store, err := s.openSnajpagentDisplayStore(wait, grant)
+		if err != nil {
+			return time.Time{}, err
+		}
+		defer store.Close(context.WithoutCancel(ctx))
+		return s.proveSnajpagentFutureTimer(wait, grant, lead, pinned, store)
+	})
+}
+
+func (grant *snajpagentHistoryGrant) holdDirectForTimer(bound history.Watermark, observe func() (time.Time, error)) bool {
+	held := grant.directTimerWait.Load()
+	if held == nil {
+		return false
+	}
+	if bound.Sequence <= held.Sequence || bound.End <= held.End {
+		return true
+	}
+	due, err := observe()
+	if err != nil {
+		return true
+	}
+	if !due.IsZero() {
+		grant.directTimerWait.CompareAndSwap(held, &bound)
+		return true
+	}
+	return !grant.directTimerWait.CompareAndSwap(held, nil)
+}

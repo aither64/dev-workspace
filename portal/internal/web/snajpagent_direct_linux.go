@@ -91,12 +91,13 @@ type snajpagentDirectIssue struct {
 	selection       func(context.Context, snajpagentDirectIntent, ownerlaunch.JournalSnapshot, sessionview.State) error
 	enrollment      func(context.Context, sessionview.State) (string, error)
 	ordinary        func(context.Context, snajpagentDirectPin, *inputdelivery.ManagedStore) (snajpagentOrdinaryAdmission, error)
-	ordinaryStore   *inputdelivery.ManagedStore
 	native          snajpagentDirectNative
 	stop            stop.Settled
 	readStop        func(context.Context, stop.Target, ownerlaunch.JournalSnapshot, string, sessionview.State) error
 	bindingRevision uint64
 	files           func(context.Context) (*uploads.UploadClaimProof, error)
+	waitForTimer    func(context.Context, snajpagentDirectPin, *inputdelivery.ManagedStore) error
+	store           *inputdelivery.ManagedStore
 	renewableOffer  bool
 }
 
@@ -260,7 +261,8 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 				errors.Is(err, errSnajpagentDirectSelection) || errors.Is(err, sessionview.ErrControllerBusy)) {
 				delivery.settleFiles(ctx, "")
 				result = backend.SendResult{Outcome: backend.NotSubmitted}
-				if issue.renewableOffer && provision.StoreVersion == 2 && errors.Is(err, errSnajpagentDirectExpiredOffer) {
+				if issue.renewableOffer && provision.StoreVersion == 2 &&
+					(errors.Is(err, errSnajpagentDirectExpiredOffer) || errors.Is(err, errSnajpagentDirectTimerWaiting)) {
 					if err := lateKey(); err != nil {
 						return err
 					}
@@ -289,9 +291,7 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 	if access.destination != nil {
 		destination := access.destination
 		issue.bindingRevision = destination.originalBinding.Revision
-		if issue.ordinary != nil {
-			issue.ordinaryStore = store
-		}
+		issue.store = store
 		issue.readStop = func(ctx context.Context, target stop.Target, pin ownerlaunch.JournalSnapshot, group string, state sessionview.State) error {
 			settled, err := s.readSnajpagentDirectStop(ctx, destination, target, pin, group, state, checkRead)
 			if err != nil {
@@ -335,6 +335,7 @@ type snajpagentWebDirect struct {
 	ordinary      bool
 	ordinaryEvent string
 	inputEvent    string
+	timerWait     *history.Watermark
 	ctx           context.Context
 	release       func()
 	held          bool
@@ -682,6 +683,9 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		if op.ordinary {
 			issue.ordinary = op.proveOrdinary
 		}
+		if issue.renewableOffer && installed.SupportsHistoryTimerWakes != nil {
+			issue.waitForTimer = op.waitForProvedTimer
+		}
 		if lead.Spec.Worker.NativeTeamFallback || lead.Spec.Worker.NativeDirect {
 			issue.enrollment = func(ctx context.Context, state sessionview.State) (string, error) {
 				installed := op.server.config.SnajpagentNew
@@ -791,6 +795,9 @@ func (op *snajpagentWebDirect) publishSend(ctx context.Context, result backend.S
 		op.transport.abortUnfinished()
 		op.runtime.publication.RUnlock()
 		panic(http.ErrAbortHandler)
+	}
+	if result.Outcome == backend.NotSubmitted && result.Retryable && op.timerWait != nil {
+		op.grant.directTimerWait.Store(op.timerWait)
 	}
 	if busy {
 		op.transport.Header().Set("X-Workspace-Controller-Busy", "1")

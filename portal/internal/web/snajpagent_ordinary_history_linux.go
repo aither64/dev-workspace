@@ -35,6 +35,15 @@ func snajpagentOrdinarySendFrontier(key [32]byte, directFrontier string) string 
 func (s *Server) proveSnajpagentOrdinaryTerminal(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
 	pinned snajpagentPinnedHistory, store *inputdelivery.ManagedStore, input snajpagentOrdinaryFailedDirect,
 ) error {
+	return s.proveSnajpagentPublicIdleCut(ctx, grant, lead, pinned, store, &input, func(admission history.PublicDisplayAdmission) error {
+		return grant.helpers.VerifyPublicFailedDirect(ctx, admission, input)
+	})
+}
+
+func (s *Server) proveSnajpagentPublicIdleCut(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
+	pinned snajpagentPinnedHistory, store *inputdelivery.ManagedStore, input *snajpagentOrdinaryFailedDirect,
+	verify func(history.PublicDisplayAdmission) error,
+) error {
 	installed := s.config.SnajpagentNew
 	if grant == nil || grant.audience != lead.audience || installed == nil || installed.CheckOperator == nil ||
 		installed.CheckOperator(ctx) != nil || pinned.idlePin == nil || pinned.active ||
@@ -62,17 +71,22 @@ func (s *Server) proveSnajpagentOrdinaryTerminal(ctx context.Context, grant *sna
 	}
 	attached := make(map[uint64]inputdelivery.ManagedAttempt)
 	inputs, digest, err := readSnajpagentPublicInputsWithFiles(ctx, lead, pinned.bound, store, nil, attached)
-	prior, ok := inputs[input.Sequence]
-	if err != nil || !ok || history.Watermark(prior.predecessor) != input.Predecessor ||
-		prior.textSHA256 != input.WireSHA256 || prior.steerTurn != "" || prior.privateSHA256 != "" || prior.ordinary {
+	if err != nil {
 		return sessionlaunch.ErrHeld
+	}
+	if input != nil {
+		prior, ok := inputs[input.Sequence]
+		if !ok || history.Watermark(prior.predecessor) != input.Predecessor ||
+			prior.textSHA256 != input.WireSHA256 || prior.steerTurn != "" || prior.privateSHA256 != "" || prior.ordinary {
+			return sessionlaunch.ErrHeld
+		}
 	}
 	files, err := s.openSnajpagentPublicAttachments(ctx, grant, lead, store, inputs, attached)
 	if err != nil {
 		return err
 	}
 	proof.admission.InputSHA256, proof.admission.PrivateInputs = digest, files.setup
-	if err := grant.helpers.VerifyPublicFailedDirect(ctx, proof.admission, input); err != nil {
+	if err := verify(proof.admission); err != nil {
 		return err
 	}
 	afterWitness, err := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, &candidate)

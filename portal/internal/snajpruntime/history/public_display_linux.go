@@ -32,6 +32,7 @@ type PublicDisplayAdmission struct {
 	StartupWitness     sessionview.DirectWatermark
 	// MemberRoom is the retained Team endpoint for the selected Startup peer.
 	MemberRoom    string
+	TimerWakes    bool
 	PrivateInputs []PublicDisplayPrivateInput
 	// DisplayCeiling limits a lead Messages projection to an exact proved
 	// prefix. The actual live pin and helper publication checks stay current.
@@ -75,6 +76,12 @@ func (p *HelperPool) PublicDisplaySource(admission PublicDisplayAdmission) (Sour
 	source, err := p.openPublicDisplaySource(admission, nil)
 	if err != nil {
 		return nil, err
+	}
+	if admission.TimerWakes {
+		if admission.Conversation.Member != "lead" || admission.Startup.Valid() || admission.MemberRoom != "" {
+			return nil, ErrSourceLost
+		}
+		source.timerWakes = 1
 	}
 	ceiling := admission.DisplayCeiling
 	if ceiling != (Watermark{}) {
@@ -167,17 +174,19 @@ type publicDisplaySource struct {
 	captionBytes   map[uint64]int
 	displayCeiling Watermark
 	memberRoom     string
+	timerWakes     uint8
 }
 
 type publicDisplayRequest struct {
-	Watermark helperWatermark `json:"watermark"`
-	Directory protectedFileID `json:"directory"`
-	Journal   protectedFileID `json:"journal"`
-	Through   uint64          `json:"through"`
-	Before    uint64          `json:"before"`
-	InputSHA  string          `json:"input_sha256"`
-	Timing    uint8           `json:"timing,omitempty"`
-	Activity  uint8           `json:"activity,omitempty"`
+	Watermark  helperWatermark `json:"watermark"`
+	Directory  protectedFileID `json:"directory"`
+	Journal    protectedFileID `json:"journal"`
+	Through    uint64          `json:"through"`
+	Before     uint64          `json:"before"`
+	InputSHA   string          `json:"input_sha256"`
+	Timing     uint8           `json:"timing,omitempty"`
+	Activity   uint8           `json:"activity,omitempty"`
+	TimerWakes uint8           `json:"timer_wakes,omitempty"`
 }
 
 func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page PageRequest) (NativePage, error) {
@@ -220,7 +229,10 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 		req.Before = page.Before
 	}
 	return runHelper(ctx, helper, older, func(slot *helperSlot) (NativePage, error) {
-		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+int(req.Timing)*timingRequestBytes+int(req.Activity)*activityRequestBytes)
+		if slot.child.timerWakes {
+			req.TimerWakes = source.timerWakes
+		}
+		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+int(req.Timing)*timingRequestBytes+int(req.Activity)*activityRequestBytes+int(req.TimerWakes)*len(`,"timer_wakes":1`))
 		if err != nil {
 			return NativePage{}, err
 		}
@@ -290,9 +302,13 @@ func (child *historyChild) readyPublicDisplay(setup []byte, session string) erro
 		return err
 	}
 	var echoed string
-	if reply.kind != "display_ready" || len(reply.fields) != 2 || !reply.fields.read("session", &echoed) || echoed != session {
+	var timerWakes uint8
+	advertised := reply.fields.read("timer_wakes", &timerWakes) && timerWakes == 1
+	if reply.kind != "display_ready" || !reply.fields.read("session", &echoed) || echoed != session ||
+		(len(reply.fields) != 2 || reply.fields["timer_wakes"] != nil) && (len(reply.fields) != 3 || !advertised) {
 		return ErrSourceLost
 	}
+	child.timerWakes = advertised
 	return nil
 }
 
@@ -305,7 +321,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 		return NativePage{}, protectedRefusal(fields, kind)
 	}
 	page := NativePage{Target: ref, Watermark: frozen}
-	echo := readProtectedObject(fields["request"], 8)
+	echo := readProtectedObject(fields["request"], 9)
 	bound, boundOK := readHelperWatermark(echo["watermark"])
 	ancestor, ancestorOK := readHelperWatermark(fields["page_watermark"])
 	var through, before uint64
@@ -317,16 +333,18 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 	var finalID *string
 	timing, timingOK := readTurnTiming(fields["timing"], req.Timing)
 	activity, tools, activityOK := readTurnActivity(fields["activity"], req.Activity, req.Through)
-	var timingEcho, activityEcho uint8
+	var timingEcho, activityEcho, timerWakesEcho uint8
 	if kind != "protected_public_page" || len(fields) != 8+int(req.Timing)+int(req.Activity) ||
 		!activityOK || len(tools) != 0 || !activity.matchesTiming(timing) ||
+		(req.TimerWakes == 0 && echo["timer_wakes"] != nil) ||
+		(req.TimerWakes == 1 && (!echo.read("timer_wakes", &timerWakesEcho) || timerWakesEcho != 1)) ||
 		(req.Activity == 0 && echo["activity"] != nil) ||
 		(req.Activity == 1 && (!echo.read("activity", &activityEcho) || activityEcho != 1)) ||
 		json.Unmarshal(fields["final_id"], &finalID) != nil || !timingOK ||
 		(req.Timing == 0 && echo["timing"] != nil) ||
 		(req.Timing == 1 && (!echo.read("timing", &timingEcho) || timingEcho != 1)) ||
 		!fields.read("session", &session) || session != ref.NativeID ||
-		len(echo) != 6+int(req.Timing)+int(req.Activity) || !boundOK || helperWatermark(bound) != req.Watermark || !ancestorOK || ancestor != frozen ||
+		len(echo) != 6+int(req.Timing)+int(req.Activity)+int(req.TimerWakes) || !boundOK || helperWatermark(bound) != req.Watermark || !ancestorOK || ancestor != frozen ||
 		!echoesProtectedFile(echo["directory"], req.Directory) || !echoesProtectedFile(echo["journal"], req.Journal) ||
 		!echo.read("through", &through) || through != req.Through || !echo.read("before", &before) || before != req.Before ||
 		!echo.read("input_sha256", &inputSHA) || inputSHA != req.InputSHA ||

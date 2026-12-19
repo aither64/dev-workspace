@@ -59,6 +59,8 @@ type SnajpagentNewServices struct {
 	OpenHistoryReader func(context.Context, string) (string, error)
 	// SupportsHistoryActivity applies only to the already qualified reader path.
 	SupportsHistoryActivity func(string) bool
+	// Allows timer display for the selected original primary, if the reader advertises it.
+	SupportsHistoryTimerWakes func(string) bool
 	// PairedWriter admits the independently qualified serving app for managed
 	// New. A persisted reservation selects its writer on every continuation.
 	PairedWriter *SnajpagentPairedWriter
