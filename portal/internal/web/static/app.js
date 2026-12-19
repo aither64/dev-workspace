@@ -2714,7 +2714,7 @@
 
   const mountSessionRail = (page, browser) => {
     const sessionTabBar = page.querySelector?.('[aria-label="Session sections"]');
-    if (!sessionTabBar) return {sessionTabs: [], sessionPanels: [], defaultSessionTab: "", activateSessionTab: () => {}};
+    if (!sessionTabBar) return {sessionTabs: [], sessionPanels: [], defaultSessionTab: "", activateSessionTab: () => {}, activateResourceHash: () => false};
     const sessionTabs = Array.from(sessionTabBar?.children || []).filter((element) => (
       element.matches("a[data-session-tab]")
     ));
@@ -2732,8 +2732,41 @@
       sessionPanels.forEach((panel) => panel.classList.toggle("active", panel.id === target));
       page.dispatchEvent(new browser.CustomEvent("session-section-change", {detail: target}));
     };
+    const resourceTabs = [...page.querySelectorAll("[data-resource-tab]")];
+    const activateResourceTab = child => {
+      const name = child === "resources" ? "clusters" : child;
+      if (!resourceTabs.some(tab => tab.dataset.resourceTab === name)) return false;
+      for (const tab of resourceTabs) {
+        const selected = tab.dataset.resourceTab === name;
+        tab.classList.toggle("active", selected);
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        page.getElementById(tab.getAttribute("aria-controls")).hidden = !selected;
+      }
+      activateSessionTab("resources");
+      return true;
+    };
+    resourceTabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => {
+        const oldURL = browser.location.href, hash = `#${tab.dataset.resourceTab}`;
+        if (browser.location.hash !== hash) browser.history.pushState(null, "", hash);
+        browser.dispatchEvent(new browser.HashChangeEvent("hashchange", {oldURL, newURL: browser.location.href}));
+      });
+      tab.addEventListener("keydown", event => {
+        const next = event.key === "ArrowRight" ? (index + 1) % resourceTabs.length :
+          event.key === "ArrowLeft" ? (index + resourceTabs.length - 1) % resourceTabs.length :
+            event.key === "Home" ? 0 : event.key === "End" ? resourceTabs.length - 1 : -1;
+        if (next < 0) return;
+        event.preventDefault(); resourceTabs[next].click(); resourceTabs[next].focus();
+      });
+    });
+    const activateResourceHash = () => activateResourceTab(browser.location.hash.slice(1) ||
+      new URLSearchParams(browser.location.search).get("tab"));
     sessionTabs.forEach((tab, index) => {
-      tab.addEventListener("click", () => activateSessionTab(tab.dataset.sessionTab));
+      tab.addEventListener("click", () => {
+        if (tab.dataset.sessionTab === "resources" && activateResourceTab("resources")) return;
+        activateSessionTab(tab.dataset.sessionTab);
+      });
       tab.addEventListener("keydown", (event) => {
         const next = event.key === "ArrowDown" ? (index + 1) % sessionTabs.length :
           event.key === "ArrowUp" ? (index + sessionTabs.length - 1) % sessionTabs.length :
@@ -2747,7 +2780,7 @@
         sessionTabs[next].focus();
       });
     });
-    return {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab};
+    return {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab, activateResourceHash};
   };
 
   const mountSettingsTabs = (page, browser) => {
@@ -2941,74 +2974,129 @@
     };
   };
 
-  const mountProtectedResources = ({body, page, browser, assets, request, currentScope, isRetired, onRetired}) => {
-    const panel = page.getElementById("resources");
-    const result = page.getElementById("session-resource-sample");
-    const notice = page.getElementById("session-resources-status");
-    if (!panel || !result || !notice) return null;
-    const {session: slug, sessionBackend: backend, conversationScope: scope} = body.dataset;
-    const reads = createReadScope();
-    let timer = null, pending = null, inPage = true;
-    const show = (message, warning = false) => {
-      notice.textContent = message;
-      notice.hidden = !message;
-      notice.classList.toggle("warning", warning);
-    };
-    const clear = () => {
-      browser.clearTimeout(timer);
-      timer = pending = null;
-      reads.pause();
-      result.replaceChildren();
-      const retired = isRetired();
-      show(retired ? "Resources are unavailable." : "", retired);
-    };
-    const active = () => inPage && !page.hidden && currentScope() && panel.classList.contains("active");
-    const refresh = async () => {
-      timer = null;
-      if (!active() || pending) return;
-      reads.resume();
-      const read = reads.begin(assets.refreshPolicy.detailsDeadlineMs);
-      pending = read;
-      const current = () => active() && read.isCurrent();
-      if (!result.hasChildNodes()) show("Loading resources…");
-      try {
-        const payload = await request(`${apiPath(slug, "details")}?section=resources`, {
-          signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
-          headers: {"X-Workspace-Conversation-Scope": scope},
-        });
-        if (!current()) return;
-        read.signal.throwIfAborted();
-        if (payload?.sessionBackend !== backend || payload.conversationScope !== scope || typeof payload.resourcesHTML !== "string") {
-          throw new Error("Resources are unavailable.");
-        }
-        result.innerHTML = payload.resourcesHTML;
-        show("");
-      } catch (error) {
-        if (!current()) return;
-        if (error.status === 404 && error.code === "conversation_scope_retired") onRetired();
-        else {
-          result.replaceChildren();
-          show("Resources are unavailable.", true);
-        }
-      } finally {
-        read.finish();
-        if (pending === read) {
-          pending = null;
-          if (current()) timer = browser.setTimeout(refresh, assets.refreshPolicy.detailsMs);
-        }
+  const mountResourceCounts = page => {
+    const countSnapshots = new Map();
+    const applyCount = (kind, snapshot, retain = true) => {
+      const elements = page.querySelectorAll(`[data-resource-count="${kind}"]`);
+      if (!elements.length) return;
+      const state = resourceCountPresentation(snapshot, retain ? countSnapshots.get(kind) : null);
+      countSnapshots.set(kind, state);
+      const label = {clusters: "Clusters", services: "Services", reservations: "Held machines"}[kind];
+      const description = !state.known ? `${label}: count unavailable` : state.stale
+        ? `${label}: ${state.value}, last known count${state.observedAt ? ` (${state.observedAt})` : ""}` : `${label}: ${state.value}`;
+      for (const element of elements) {
+        element.hidden = state.hidden && !element.closest("[data-resource-tab]");
+        element.querySelector("[data-count-text]").textContent = state.text;
+        element.classList.toggle("stale", state.stale);
+        element.title = description; element.setAttribute("aria-label", description);
+      }
+      const parent = page.querySelector('[data-session-tab="resources"]');
+      if (parent) {
+        const descriptions = [...parent.querySelectorAll("[data-resource-count]")].filter(item => !item.hidden).map(item => item.getAttribute("aria-label"));
+        parent.title = ["Resources", ...descriptions].join(". ");
+        parent.setAttribute("aria-label", parent.title);
       }
     };
-    const syncVisibility = () => {
-      if (!active()) clear();
-      else if (pending === null && timer === null) void refresh();
-    };
+    for (const element of page.querySelectorAll("[data-resource-count]")) {
+      applyCount(element.dataset.resourceCount, {known: element.dataset.countKnown === "true",
+        value: Number(element.dataset.countValue), stale: element.dataset.countStale === "true", observedAt: element.dataset.countObservedAt});
+    }
+    page.addEventListener("resource-count", event => applyCount(event.detail.kind, event.detail.snapshot));
+    return applyCount;
+  };
+
+  const mountProtectedResources = ({body, page, browser, assets, request, bound, isRetired, onRetired}) => {
+    const panel = page.getElementById("resources");
+    if (!panel) return null;
+    const {session: slug, sessionBackend: backend, conversationScope: scope} = body.dataset;
+    const applyCount = mountResourceCounts(page);
+    const {detailsMs, detailsDeadlineMs, readDeadlineMs} = assets.refreshPolicy;
+    let inPage = true;
+    const views = [
+      {section: "resources", result: page.getElementById("session-resource-sample"),
+        notice: page.getElementById("session-resources-status"), interval: detailsMs, deadline: detailsDeadlineMs,
+        loading: "Loading resources…", unavailable: "Resources are unavailable."},
+      {section: "clusters", interval: detailsMs, deadline: detailsDeadlineMs,
+        loading: "Loading resources…", unavailable: "Resources are unavailable."},
+      {section: "reservations", interval: 5_000, deadline: readDeadlineMs,
+        loading: "Loading reservations…", unavailable: "Reservation status is unavailable."},
+    ].map(({section, result, notice, interval, deadline, loading, unavailable}) => {
+      const inventory = section !== "resources";
+      const child = inventory ? page.getElementById(section) : null;
+      result ??= child?.querySelector("[data-resource-inventory]");
+      notice ??= child?.querySelector("[data-resource-status]");
+      if (!result || !notice) return null;
+      const reads = createReadScope();
+      let timer = null, pending = null;
+      const active = () => inPage && !page.hidden && bound() && panel.classList.contains("active") &&
+        (!inventory || child && !child.hidden);
+      const show = (message, warning = false) => {
+        notice.textContent = message;
+        notice.hidden = !message;
+        notice.classList.toggle("warning", warning);
+      };
+      const clear = () => {
+        browser.clearTimeout(timer);
+        timer = pending = null;
+        reads.pause();
+        result.replaceChildren();
+        const retired = isRetired();
+        if (inventory && !bound()) applyCount(section, null, false);
+        show(retired ? unavailable : "", retired);
+      };
+      const refresh = async () => {
+        timer = null;
+        if (!active() || pending) return;
+        reads.resume();
+        const read = reads.begin(deadline);
+        pending = read;
+        const current = () => active() && read.isCurrent();
+        if (!result.hasChildNodes()) show(loading);
+        try {
+          const payload = await request(`${apiPath(slug, "details")}?section=${section}`, {
+            signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+            headers: {"X-Workspace-Conversation-Scope": scope},
+          });
+          if (!current()) return;
+          read.signal.throwIfAborted();
+          if (payload?.sessionBackend !== backend || payload.conversationScope !== scope || typeof payload.resourcesHTML !== "string" ||
+              inventory && (payload.section !== section || !payload.count || typeof payload.count.known !== "boolean" ||
+                payload.count.known && (!Number.isSafeInteger(payload.count.value) || payload.count.value < 0))) {
+            throw new Error(unavailable);
+          }
+          if (inventory) applyCount(section, payload.count);
+          result.innerHTML = payload.resourcesHTML;
+          show("");
+        } catch (error) {
+          if (!current()) return;
+          if (error.status === 404 && error.code === "conversation_scope_retired") onRetired();
+          else {
+            if (inventory) applyCount(section, null);
+            result.replaceChildren();
+            show(unavailable, true);
+          }
+        } finally {
+          read.finish();
+          if (pending === read) {
+            pending = null;
+            if (current()) timer = browser.setTimeout(refresh, interval);
+          }
+        }
+      };
+      return {clear, sync() {
+        if (!active()) clear();
+        else if (pending === null && timer === null) void refresh();
+      }};
+    }).filter(Boolean);
+    const clear = () => { for (const view of views) view.clear(); };
+    const syncVisibility = () => { for (const view of views) view.sync(); };
     page.addEventListener("session-section-change", syncVisibility);
     page.addEventListener("visibilitychange", syncVisibility);
     browser.addEventListener("pagehide", () => { inPage = false; clear(); });
     browser.addEventListener("pageshow", event => {
       if (event.persisted) { inPage = true; syncVisibility(); }
     });
-    new browser.MutationObserver(() => { if (!currentScope()) clear(); }).observe(body, {
+    new browser.MutationObserver(() => { if (!bound()) clear(); }).observe(body, {
       attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope"],
     });
     return clear;
@@ -3156,18 +3244,24 @@
   };
 
   const mountProtectedMonitors = ({page, browser, assets, request, slug, scope, current}) => {
-    const root = page.getElementById("monitors");
-    if (!root) return null;
+    const parent = page.getElementById("resources"), root = page.getElementById("monitors");
+    if (!parent || !root) return null;
     const reads = createReadScope();
-    let monitor = null, loading = false, inPage = true;
-    const visible = () => inPage && !page.hidden && current() && root.classList.contains("active");
+    let monitor = null, loading = false, inPage = true, entryRead = null;
+    const visible = () => inPage && !page.hidden && current() && parent.classList.contains("active") && !root.hidden;
     const reportUnavailable = () => {
       const status = root.querySelector("[data-monitor-status]");
       status.textContent = "Monitor status unavailable.";
       status.hidden = false;
     };
+    const clear = () => {
+      entryRead = null;
+      reads.pause();
+      monitor?.suspend();
+      if (!current()) monitor?.selectionChanged();
+    };
     const sync = async () => {
-      if (!visible()) { reads.pause(); monitor?.suspend(); return; }
+      if (!visible()) { clear(); return; }
       reads.resume();
       if (monitor) { monitor.resume(); return; }
       if (loading) return;
@@ -3175,7 +3269,10 @@
       try {
         const {mountMonitors} = await import("/static/monitors.mjs?v=3");
         if (!visible()) return;
-        monitor = mountMonitors({slug, request, reads, visible, demandOnly: true, document: page, window: browser,
+        // The shared monitor also observes section events. Share the one
+        // demand read for this entry even if both listeners refresh.
+        monitor = mountMonitors({slug, request: (...args) => entryRead ??= request(...args),
+          reads, visible, demandOnly: true, document: page, window: browser,
           createNotice: assets.createRefreshNotice,
           selection: () => ({observation: scope, current: current()}),
         });
@@ -3187,7 +3284,10 @@
     page.addEventListener("visibilitychange", sync);
     browser.addEventListener("pagehide", () => { inPage = false; void sync(); });
     browser.addEventListener("pageshow", () => { inPage = true; void sync(); });
-    return () => { reads.pause(); monitor?.suspend(); };
+    new browser.MutationObserver(() => { if (!current()) clear(); }).observe(page.body, {
+      attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope"],
+    });
+    return clear;
   };
 
   const loadGoalPolicy = () => import("/static/goal-ui.js?v=5");
@@ -5392,11 +5492,13 @@
       page, browser, assets, current: currentLeadScope, bound: () => !retired && boundScope(), slug, scope, request, fetchRequest,
     }});
     clearResources = mountProtectedResources({
-      body, page, browser, assets, request, currentScope: () => !retired && currentScope(),
+      body, page, browser, assets, request, bound: () => !retired && boundScope(),
       isRetired: () => retired, onRetired: retire,
     });
     clearTeam = mountProtectedTeam({body, page, browser, assets, request, currentScope: () => !retired && currentScope(), openMember});
-    clearMonitors = mountProtectedMonitors({page, browser, assets, request, slug, scope, current: currentGoalScope});
+    clearMonitors = mountProtectedMonitors({
+      page, browser, assets, request, slug, scope, current: () => !retired && boundScope(),
+    });
     if (body.dataset.protectedNavigation === "true") {
       const navigation = mountProtectedNavigation({page, browser, assets, request, slug, scope, current: currentGoalScope, retire});
       clearNavigation = navigation.clear;
@@ -5447,6 +5549,7 @@
     memberSelect?.addEventListener("change", () => openMember(memberSelect.value, memberScopes.get(memberSelect.value)));
     const selectSection = () => {
       selectMember();
+      if (rail.activateResourceHash()) return;
       rail.activateSessionTab(activateSettingsHash() ? "settings" :
         sessionTabFromLocation(browser.location, tabs, rail.defaultSessionTab));
     };
@@ -6179,11 +6282,14 @@
     return;
   }
 
+  const body = document.body;
+  // Coordination can publish the first reservation count while assets load.
+  const applyCount = body.dataset.session && !body.hasAttribute("data-protected-lead")
+    ? mountResourceCounts(document) : null;
   const conversationAssets = await import("/codex/assets/conversation.js?v=40");
   sharedTranscriptPresentation = conversationAssets.transcriptEntryPresentation;
   sharedTranscriptVisible = conversationAssets.transcriptEntryVisible;
   refreshPolicy = conversationAssets.refreshPolicy;
-  const body = document.body;
   const positionSidebarMenu = mountSessionActions(document, window);
   const narrowSidebar = globalThis.matchMedia("(max-width: 760px)");
   document.addEventListener("click", async (event) => {
@@ -8871,37 +8977,10 @@
   restoreManagedCreationDrafts();
   if (document.querySelector("[data-model-select]")) loadModels();
 
-  const {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab} = mountSessionRail(document, window);
+  const {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab, activateResourceHash} = mountSessionRail(document, window);
   const activateSettingsHash = mountSettingsTabs(document, window);
-  const resourceTabs = [...document.querySelectorAll("[data-resource-tab]")];
-  const activateResourceTab = name => {
-    resourceTabs.forEach(tab => {
-      const selected = tab.dataset.resourceTab === name;
-      tab.classList.toggle("active", selected);
-      tab.setAttribute("aria-selected", String(selected));
-      tab.tabIndex = selected ? 0 : -1;
-      document.getElementById(tab.getAttribute("aria-controls")).hidden = !selected;
-    });
-  };
-  resourceTabs.forEach((tab, index) => {
-    tab.addEventListener("click", () => {
-      const oldURL = location.href, hash = `#${tab.dataset.resourceTab}`;
-      if (location.hash !== hash) history.pushState(null, "", hash);
-      dispatchEvent(new HashChangeEvent("hashchange", {oldURL, newURL: location.href}));
-    });
-    tab.addEventListener("keydown", event => {
-      const next = event.key === "ArrowRight" ? (index + 1) % resourceTabs.length :
-        event.key === "ArrowLeft" ? (index + resourceTabs.length - 1) % resourceTabs.length :
-          event.key === "Home" ? 0 : event.key === "End" ? resourceTabs.length - 1 : -1;
-      if (next < 0) return;
-      event.preventDefault(); resourceTabs[next].click(); resourceTabs[next].focus();
-    });
-  });
   const activateSessionHash = () => {
-    const child = location.hash.slice(1) || new URLSearchParams(location.search).get("tab");
-    if (child === "resources" || resourceTabs.some(tab => tab.dataset.resourceTab === child)) {
-      activateResourceTab(child === "resources" ? "clusters" : child); activateSessionTab("resources"); return;
-    }
+    if (activateResourceHash()) return;
     if (activateSettingsHash()) activateSessionTab("settings");
     else activateSessionTab(sessionTabFromLocation(
       location, sessionTabs.map(tab => tab.dataset.sessionTab), defaultSessionTab,
@@ -9474,33 +9553,6 @@
   });
   if (document.getElementById("repositories")?.classList.contains("active")) void loadRepositoryReview();
 
-  const countSnapshots = new Map();
-  const applyCount = (kind, snapshot) => {
-    const elements = document.querySelectorAll(`[data-resource-count="${kind}"]`);
-    if (!elements.length) return;
-    const state = resourceCountPresentation(snapshot, countSnapshots.get(kind));
-    countSnapshots.set(kind, state);
-    const label = {clusters: "Clusters", services: "Services", reservations: "Held machines"}[kind];
-    const description = !state.known ? `${label}: count unavailable` : state.stale
-      ? `${label}: ${state.value}, last known count${state.observedAt ? ` (${state.observedAt})` : ""}` : `${label}: ${state.value}`;
-    for (const element of elements) {
-      element.hidden = state.hidden && !element.closest("[data-resource-tab]");
-      element.querySelector("[data-count-text]").textContent = state.text;
-      element.classList.toggle("stale", state.stale);
-      element.title = description; element.setAttribute("aria-label", description);
-    }
-    const parent = document.querySelector('[data-session-tab="resources"]');
-    if (parent) {
-      const descriptions = [...parent.querySelectorAll("[data-resource-count]")].filter(item => !item.hidden).map(item => item.getAttribute("aria-label"));
-      parent.title = ["Resources", ...descriptions].join(". ");
-      parent.setAttribute("aria-label", parent.title);
-    }
-  };
-  for (const element of document.querySelectorAll("[data-resource-count]")) {
-    applyCount(element.dataset.resourceCount, {known: element.dataset.countKnown === "true",
-      value: Number(element.dataset.countValue), stale: element.dataset.countStale === "true", observedAt: element.dataset.countObservedAt});
-  }
-  document.addEventListener("resource-count", event => applyCount(event.detail.kind, event.detail.snapshot));
   const initialTeamTab = document.querySelector('[data-session-tab="team"]');
   let lastTeamCount = resourceCountPresentation({known: initialTeamTab?.dataset.teamCountKnown === "true",
     value: Number(initialTeamTab?.dataset.teamCountValue), observedAt: initialTeamTab?.dataset.teamCountObservedAt});

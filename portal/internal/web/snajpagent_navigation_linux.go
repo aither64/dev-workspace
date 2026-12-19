@@ -266,9 +266,11 @@ func validSnajpagentNavigationQuery(raw string) bool {
 	if err != nil {
 		return false
 	}
-	if tab := values.Get("tab"); tab == "files" || tab == "artifacts" {
+	switch values.Get("tab") {
+	case "files", "artifacts", "resources", "clusters", "reservations", "monitors":
 		return len(values) == 1 && len(values["tab"]) == 1
-	} else if tab != "repositories" {
+	case "repositories":
+	default:
 		return false
 	}
 	for key, entry := range values {

@@ -66,7 +66,11 @@ func TestSnajpagentResourcesHTTPAdmissionAndCosts(t *testing.T) {
 	}
 	shell := f.mountedRequest(t, "/"+slug+"/", "", nil)
 	if shell.Code != 200 || !strings.Contains(shell.Body.String(), "id=\"session-tab-resources\"") ||
-		!strings.Contains(shell.Body.String(), `aria-labelledby="session-tab-monitors"`) ||
+		!strings.Contains(shell.Body.String(), `aria-labelledby="resource-tab-clusters"`) ||
+		!strings.Contains(shell.Body.String(), `aria-labelledby="resource-tab-reservations"`) ||
+		!strings.Contains(shell.Body.String(), `aria-labelledby="resource-tab-monitors"`) ||
+		strings.Contains(shell.Body.String(), `id="session-tab-monitors"`) ||
+		strings.Contains(shell.Body.String(), `id="resource-tab-services"`) ||
 		strings.Contains(shell.Body.String(), "session-resources-refresh") ||
 		strings.Contains(shell.Body.String(), "9007199254740993") || f.host.hostReads != 0 {
 		t.Fatal("landing failed to advertise Resources without sampling")
@@ -165,7 +169,7 @@ func TestSnajpagentResourcesHTTPReadyTeam(t *testing.T) {
 	for _, wantHostReads := range []int{2, 3} {
 		w := f.mountedRequest(t, f.path, scope, nil)
 		fragment := checkResourcePayload(t, w.Code, w.Body.Bytes(), scope)
-		if !strings.Contains(fragment, "<dd>246</dd>") || !strings.Contains(fragment, "Logical scratch (bytes)</dt><dd>3</dd>") ||
+		if !strings.Contains(fragment, "<dt>CPU time</dt><dd>246µs</dd>") || !strings.Contains(fragment, `Logical scratch</dt><dd title="3 bytes">3 B</dd>`) ||
 			w.flushes != 1 || f.host.hostReads != wantHostReads {
 			t.Fatalf("wrong Team measurements or read costs: reads=%d fragment=%s", f.host.hostReads, fragment)
 		}

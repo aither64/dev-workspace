@@ -16,6 +16,12 @@ const updateRailCount = vm.runInNewContext(
   appSection("  const updateRailCount =", "  const mountProtectedNavigation =") + "\nupdateRailCount",
   {resourceCountPresentation},
 );
+const mountResourceCounts = vm.runInNewContext(
+  appSection("  const mountResourceCounts =", "  const mountProtectedResources =") + "\nmountResourceCounts",
+  {resourceCountPresentation},
+);
+const detailsStart = "  const initialTeamTab =";
+const detailsEnd = "  const suspendPageReads";
 const conversationWorkSource = () => appSection("  const mountConversationWork =", "  const mountProtectedLeadActivity =");
 const tick = () => new Promise(setImmediate);
 const deferred = () => {let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};};
@@ -142,7 +148,7 @@ test("only entering Conversation schedules an immediate snapshot, independently 
   });
   const sessionTabs = sessionPanels.map(({id}) => ({dataset:{sessionTab:id}, classList:{toggle(){}}, setAttribute(){}}));
   const scheduled = [];
-  const page = new EventTarget();
+  const page = Object.assign(new EventTarget(), {querySelectorAll: () => []});
   const activate = vm.runInNewContext(
     slice("  const activateSessionTab =", "  sessionTabs.forEach((tab, index)") +
     slice("  if (retryRoot) transcriptResize.observe(retryRoot);", "  document.addEventListener(\"visibilitychange\", resizeTranscript);") +
@@ -224,7 +230,12 @@ function lane(name, typed = false) {
     currentActivityDisplay:()=>({available:false}),
     timingClock:{received:()=>applied.push("received"),failed:()=>applied.push("failed")},scheduleActivity(){},updateCodexWork(){}};
   let start,end,expression;
-  if(name==="details") {start=source.indexOf("  const countSnapshots =");end=source.indexOf("  const suspendPageReads",start);expression="refreshSessionDetails";}
+  if (name === "details") {
+    context.applyCount = mountResourceCounts(context.document);
+    start = source.indexOf(detailsStart);
+    end = source.indexOf(detailsEnd, start);
+    expression = "refreshSessionDetails";
+  }
   else if(name==="team") {start=source.indexOf("  let teamStatsRead =");end=source.indexOf("  document.querySelector('[data-session-tab=\"team\"]')",start);expression="refreshTeamStats";}
   else if(name==="activity") {start=source.indexOf("  const refreshActivity =");end=source.indexOf("  pauseTiming =",start);expression="refreshActivity";}
   else if(name==="pending") {start=source.indexOf("  const pendingRetry =");end=source.indexOf("  pendingRetry?.addEventListener",start);expression="refreshPending";}
@@ -283,6 +294,7 @@ function lifecycleDetails(pendingLifecycle = "", protectedSession = false) {
     client:{...h.context.client,operation:()=>operationReads++ === 0 ? initialRead.promise : Promise.resolve(operation),
       revive:async(...args)=>{revivals.push(args);return accepted;}},
     window:new EventTarget(),setInterval:fn=>{context.clock=fn;return 1;},clearInterval(){context.clock=null;}};
+  context.applyCount = mountResourceCounts(context.document);
   const section=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
   const mount=section("  const mountSessionLifecycle =", "  if (typeof module !==").replace(
     "return {target: lifecycleTargets.current,",
@@ -290,7 +302,7 @@ function lifecycleDetails(pendingLifecycle = "", protectedSession = false) {
   );
   const script=mount+
     "\nconst lifecycle = mountSessionLifecycle({body, client, pageReads: protectedSession ? undefined : pageReads, protectedSession});\n"+
-    section("  const countSnapshots =","  const suspendPageReads");
+    appSection(detailsStart, detailsEnd);
   const api=vm.runInNewContext(script+"\n({...lifecycle,refresh:refreshSessionDetails,pending:()=>body.dataset.pendingLifecycle})",context);
   return {...h,api,context,dialog,form,submit,target,operation,accepted,initialRead,navigations,revivals,
     cancel:elements.get("archive-preparation-cancel"),detail:elements.get("lifecycle-operation-detail"),
