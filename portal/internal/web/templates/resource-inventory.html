@@ -1,0 +1,35 @@
+{{define "resource-inventory-clusters"}}
+<div class="repo-grid">
+  {{range .Clusters}}
+  <article class="panel repo-card cluster-card" data-cluster="{{.Kind}}">
+    <h3>{{.Label}}</h3>
+    <div class="cluster-status">
+      <span class="badge {{if eq .State "running"}}active{{else if ne .State "stopped"}}warning{{end}}">{{.State}}</span>
+      {{if .Known}}<span class="muted">Ready <strong>{{if .Ready}}yes{{else}}no{{end}}</strong></span>{{end}}
+    </div>
+    {{if .Notice}}<p class="muted" role="status">{{.Notice}}</p>{{end}}
+    {{if not .ObservedAt.IsZero}}<p class="muted">Observed <time datetime="{{.ObservedAt.Format "2006-01-02T15:04:05Z07:00"}}">{{.ObservedAt.Format "2006-01-02 15:04:05 UTC"}}</time></p>{{end}}
+  </article>
+  {{else}}
+    {{if .Count.Known}}<p class="empty">No development cluster state for this session.</p>{{else}}<p class="empty">Cluster status is unavailable.</p>{{end}}
+  {{end}}
+</div>
+{{end}}
+
+{{define "resource-inventory-reservations"}}
+{{if .Held}}
+<div class="coordination-machines">{{range .Held}}{{template "resource-inventory-machine" .}}{{end}}</div>
+{{else}}<p class="empty">This session does not hold any machines.</p>{{end}}
+{{if .Requests}}
+<div class="section-heading"><h3>Requested reservations</h3></div>
+<div class="coordination-machines">{{range .Requests}}{{template "resource-inventory-machine" .}}{{end}}</div>
+{{end}}
+{{end}}
+
+{{define "resource-inventory-machine"}}
+<article class="coordination-machine">
+  <div class="coordination-machine-heading"><h3>{{.Name}}</h3><span class="badge {{.Badge}}">{{.State}}</span></div>
+  {{if not .HeldAt.IsZero}}<p class="muted">Reserved since <time datetime="{{.HeldAt.Format "2006-01-02T15:04:05Z07:00"}}">{{.HeldAt.Format "2006-01-02 15:04:05 UTC"}}</time></p>
+  {{else if not .CreatedAt.IsZero}}<p class="muted">Requested <time datetime="{{.CreatedAt.Format "2006-01-02T15:04:05Z07:00"}}">{{.CreatedAt.Format "2006-01-02 15:04:05 UTC"}}</time></p>{{end}}
+</article>
+{{end}}

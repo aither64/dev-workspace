@@ -160,19 +160,20 @@ func (s *Server) dispatchSnajpagentResources(w http.ResponseWriter, req *http.Re
 	slug := parts[0]
 	values := req.Header.Values(snajpagentConversationScopeHeader)
 	transport := snajpagentHistoryRequestTransport(w, req)
+	section, _ := strings.CutPrefix(req.URL.RawQuery, "section=")
 	if len(parts) != 2 || req.URL.EscapedPath() != "/api/sessions/"+slug+"/details" ||
-		req.URL.RawQuery != "section=resources" || !s.snajpagentHistoryIngress(req) ||
+		(section != "resources" && section != "clusters" && section != "reservations") || !s.snajpagentHistoryIngress(req) ||
 		len(values) != 1 || !messageDigestPattern.MatchString(values[0]) || transport == nil ||
 		runtime == nil || runtime.services.protected.resources == nil {
 		http.NotFound(w, req)
 		return true
 	}
-	s.snajpagentResources(req, transport, runtime, slug, values[0])
+	s.snajpagentResources(req, transport, runtime, slug, values[0], section)
 	return true
 }
 
 func (s *Server) snajpagentResources(req *http.Request, transport *snajpagentHistoryTransport,
-	runtime *snajpagentHistoryRuntime, slug, header string,
+	runtime *snajpagentHistoryRuntime, slug, header, section string,
 ) {
 	scope := s.snajpagentHistoryScope(slug)
 	grant, order := runtime.observedHistoryGrant(scope)
@@ -235,12 +236,11 @@ func (s *Server) snajpagentResources(req *http.Request, transport *snajpagentHis
 		return
 	}
 	custody := lead.custody
+	var tracking *snajpagentResourceTracking
+	if section != "resources" {
+		tracking, err = openSnajpagentResourceTracking(lead)
+	}
 	lead.release()
-
-	observed, err := grant.resources.read(ctx, grant.ctx, custody,
-		func(ctx context.Context, sample *snajpagentResourceSample, warm bool) (snajpagentResourceObservation, error) {
-			return s.observeSnajpagentResources(ctx, runtime, grant, custody, sample, warm)
-		})
 	if err != nil {
 		refuse(err)
 		return
@@ -249,10 +249,32 @@ func (s *Server) snajpagentResources(req *http.Request, transport *snajpagentHis
 	// Render display values before taking the publication lock. Every waiter
 	// independently reacquires retained custody and holds it through the flush.
 	var fragment bytes.Buffer
-	if s.templates.ExecuteTemplate(&fragment, "session-resource-sample", snajpagentResourceDisplay(observed)) != nil {
+	response := map[string]any{"sessionBackend": string(snajpagentNewBackend), "conversationScope": grant.scope}
+	if tracking == nil {
+		observed, err := grant.resources.read(ctx, grant.ctx, custody,
+			func(ctx context.Context, sample *snajpagentResourceSample, warm bool) (snajpagentResourceObservation, error) {
+				return s.observeSnajpagentResources(ctx, runtime, grant, custody, sample, warm)
+			})
+		if err != nil {
+			refuse(err)
+			return
+		}
+		err = s.templates.ExecuteTemplate(&fragment, "session-resource-sample", snajpagentResourceDisplay(observed))
+	} else {
+		defer tracking.directory.Close()
+		inventory, readErr := s.readSnajpagentResourceInventory(ctx, runtime, grant, custody, tracking.identity, section)
+		if readErr != nil {
+			refuse(readErr)
+			return
+		}
+		response["section"], response["count"] = section, inventory.Count
+		err = s.templates.ExecuteTemplate(&fragment, "resource-inventory-"+section, inventory)
+	}
+	if err != nil {
 		unavailable()
 		return
 	}
+	response["resourcesHTML"] = fragment.String()
 	lead, err = s.openSnajpagentResourceLead(ctx, runtime, grant)
 	if err != nil {
 		refuse(err)
@@ -265,16 +287,24 @@ func (s *Server) snajpagentResources(req *http.Request, transport *snajpagentHis
 		refuse(sessionlaunch.ErrHeld)
 		return
 	}
-	current, err := lead.reopen(ctx, scope)
-	switch {
-	case lead.authorityLost:
-		order = runtime.nextGrant
-		err = errSnajpagentHistoryAuthority
-	case err != nil || !reflect.DeepEqual(current, custody):
-		err = errSnajpagentResourceAudience
-	case ctx.Err() != nil:
-		err = ctx.Err()
-	default:
+	verify := func(ctx context.Context) error {
+		current, err := lead.reopen(ctx, scope)
+		switch {
+		case lead.authorityLost:
+			order = runtime.nextGrant
+			return errSnajpagentHistoryAuthority
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case err != nil || !reflect.DeepEqual(current, custody):
+			return errSnajpagentResourceAudience
+		case tracking != nil:
+			return tracking.recheck(lead)
+		default:
+			return nil
+		}
+	}
+	err = verify(ctx)
+	if err == nil {
 		err = transport.boundJSON(ctx)
 	}
 	if err != nil || ctx.Err() != nil {
@@ -283,9 +313,11 @@ func (s *Server) snajpagentResources(req *http.Request, transport *snajpagentHis
 		return
 	}
 	defer runtime.publication.RUnlock()
-	s.writeJSON(transport, http.StatusOK, map[string]string{
-		"sessionBackend": string(snajpagentNewBackend), "conversationScope": grant.scope, "resourcesHTML": fragment.String(),
-	})
+	if tracking != nil {
+		transport.checkPublication = verify
+		defer transport.abortUnfinished()
+	}
+	s.writeJSON(transport, http.StatusOK, response)
 	transport.finish()
 }
 
