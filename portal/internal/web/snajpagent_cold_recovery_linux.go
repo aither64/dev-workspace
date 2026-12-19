@@ -131,9 +131,7 @@ func (s *Server) recoverSnajpagentCold(parent context.Context, slug, boot string
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			// The verified Full roster has serial worker and Room work. Like
-			// Full Revive, allow three minutes total, counted from admission.
-			full, cancelFull := context.WithDeadline(parent, started.Add(3*time.Minute))
+			full, cancelFull := snajpagentFullColdContext(parent, started, len(a.roster.Members))
 			defer cancelFull()
 			return s.continueSnajpagentCold(full, transition, a, boot, func() {
 				releaseTeam()
@@ -142,6 +140,13 @@ func (s *Server) recoverSnajpagentCold(parent context.Context, slug, boot string
 		}
 		return s.continueSnajpagentCold(ctx, transition, a, boot, func() {})
 	})
+}
+
+func snajpagentFullColdContext(parent context.Context, started time.Time, peers int) (context.Context, context.CancelFunc) {
+	// Use the original start for the Full Revive budget plus one serial
+	// Room exchange per peer and one for RUN.
+	budget := 3*time.Minute + time.Duration(peers+1)*supervisor.WorkerWireLaunchWait
+	return context.WithDeadline(parent, started.Add(budget))
 }
 
 func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File, a *snajpagentColdAdmission, boot string, releaseTeam func()) error {

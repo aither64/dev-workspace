@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -17,6 +18,39 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
+
+func TestFullColdDeadlineIncludesSerialRoomExchanges(t *testing.T) {
+	// Time spent opening the existing scope is already part of the attempt.
+	started := time.Now().Add(-30 * time.Second)
+	for _, tc := range []struct {
+		peers int
+		limit time.Duration
+	}{
+		{peers: 5, limit: 288 * time.Second},
+		{peers: 7, limit: 324 * time.Second},
+		{peers: 9, limit: 360 * time.Second},
+	} {
+		ctx, cancel := snajpagentFullColdContext(t.Context(), started, tc.peers)
+		deadline, _ := ctx.Deadline()
+		cancel()
+		if want := started.Add(tc.limit); !deadline.Equal(want) {
+			t.Errorf("%d peers: deadline %v, want %v", tc.peers, deadline, want)
+		}
+	}
+
+	limit := started.Add(time.Minute)
+	parent, stop := context.WithDeadline(t.Context(), limit)
+	defer stop()
+	ctx, cancel := snajpagentFullColdContext(parent, started, 7)
+	defer cancel()
+	if deadline, _ := ctx.Deadline(); !deadline.Equal(limit) {
+		t.Fatalf("Full recovery lost the earlier parent deadline: %v", deadline)
+	}
+	stop()
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("Full recovery lost parent cancellation: %v", ctx.Err())
+	}
+}
 
 func TestColdRoomCASResumesOnlyFrozenPredecessor(t *testing.T) {
 	state, workspace := t.TempDir(), t.TempDir()
@@ -143,6 +177,8 @@ func TestColdRoomOnlyIssuesOnceBeforeStatusReconciliation(t *testing.T) {
 		{name: "uncertain RUN stays held", results: []error{held, lost, held}, calls: []bool{true, false, true}, want: lost},
 		{name: "authority withdrawn before RUN", results: []error{held}, calls: []bool{true}, want: held, revokeAt: 1},
 		{name: "authority withdrawn before status", results: []error{held, lost}, calls: []bool{true, false}, want: held, revokeAt: 2},
+		{name: "authority withdrawn after RUN", results: []error{held, nil}, calls: []bool{true, false}, want: held, revokeAt: 2},
+		{name: "authority withdrawn after recovered status", results: []error{held, lost, nil}, calls: []bool{true, false, true}, want: held, revokeAt: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls []bool

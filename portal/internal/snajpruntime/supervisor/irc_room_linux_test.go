@@ -11,12 +11,68 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
 )
+
+func TestIRCRoomOnlyReplacementRunGetsLongerExchange(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		version     int
+		operation   string
+		replacement bool
+		handler     time.Duration
+		caller      time.Duration
+	}{
+		{"replacement RUN", 2, IRCRoomRun, true, 30 * time.Second, 33 * time.Second},
+		{"fresh RUN", 2, IRCRoomRun, false, 15 * time.Second, 18 * time.Second},
+		{"Attach", 2, IRCRoomAttach, true, 15 * time.Second, 18 * time.Second},
+		{"Status", 2, IRCRoomStatus, true, 15 * time.Second, 18 * time.Second},
+		{"Operator", 2, IRCRoomOperator, true, 15 * time.Second, 18 * time.Second},
+		{"Release", 2, IRCRoomRelease, true, 15 * time.Second, 18 * time.Second},
+		{"v1", 1, "irc-activate", true, 15 * time.Second, 18 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var host Observation
+				if tc.replacement {
+					host.Descriptor.ReplacesRequestID = "0c64bce8-189a-4a63-a884-3ac964bf2320"
+				}
+				request := IRCWireRequest{Version: tc.version, Operation: tc.operation, Host: host.WorkerHost()}
+				if handler, caller := request.RoomTimeouts(host.Descriptor); handler != tc.handler || caller != tc.caller {
+					t.Errorf("handler/caller timeouts = %v/%v, want %v/%v", handler, caller, tc.handler, tc.caller)
+				}
+				if tc.version != 2 {
+					return
+				}
+				var admitted time.Duration
+				worker := workerServer{scope: WorkerScope{Host: host}, team: &TeamAuthority{RoomIRC: IRCRoomAuthority{
+					Admit: func(ctx context.Context, _ Observation, _ IRCWireRequest, _ func(IRCRoomGrant) error) error {
+						deadline, _ := ctx.Deadline()
+						admitted = time.Until(deadline)
+						return ErrIdentity
+					},
+					Watch: func(context.Context, Observation, IRCWireRequest, func() bool, func(func() error)) error {
+						return ErrIdentity
+					},
+					Fence: func(context.Context, Observation, IRCWireRequest) error { return ErrIdentity },
+				}}}
+				if reply := worker.handleIRCRoom(t.Context(), request); reply.Outcome != "held" || admitted != tc.handler {
+					t.Errorf("refused exchange = %q at %v, want held at %v", reply.Outcome, admitted, tc.handler)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				if reply := worker.handleIRCRoom(ctx, request); reply.Outcome != "held" || admitted != time.Second {
+					t.Errorf("exchange with shorter parent = %q at %v", reply.Outcome, admitted)
+				}
+			})
+		})
+	}
+}
 
 func TestIRCRoomRequiresBothJoinedRoles(t *testing.T) {
 	agent := sessionview.IRCObservation{Route: sessionview.IRCRoute{Room: "#team", Identity: "agent"}, Connected: true, Joined: true}

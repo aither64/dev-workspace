@@ -24,6 +24,15 @@ const (
 	IRCRoomRelease  = "irc-room-release"
 )
 
+// RoomTimeouts returns the handler and caller limits for a Room exchange.
+// A replacement RUN serially admits every owner before confirming the room.
+func (r IRCWireRequest) RoomTimeouts(host Descriptor) (handler, caller time.Duration) {
+	if r.Version == 2 && r.Operation == IRCRoomRun && host.ReplacesRequestID != "" {
+		return 30 * time.Second, 33 * time.Second
+	}
+	return 15 * time.Second, WorkerWireLaunchWait
+}
+
 type IRCRoomOwner struct {
 	Ref   WorkerRequestRef
 	Owner ownerlaunch.Owner
@@ -148,7 +157,8 @@ func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWire
 	}
 	defer s.mutation.Add(1)
 
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	wait, _ := request.RoomTimeouts(s.scope.Host.Descriptor)
+	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	var grant IRCRoomGrant
 	if err := authority.Admit(ctx, s.scope.Host, request, func(current IRCRoomGrant) error {

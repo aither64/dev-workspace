@@ -106,7 +106,8 @@ func (c *Controller) ExchangeIRC(ctx context.Context, fresh HostObservation, rea
 		return supervisor.IRCWireReply{}, ErrIdentity
 	}
 	effect := request.Operation != supervisor.IRCRoomStatus && request.Operation != supervisor.IRCRoomOperator
-	body, err := c.exchangeVerifiedSupervisor(ctx, fresh, ready, uid, data, supervisor.WorkerWireLaunchWait, false, effect)
+	_, wait := request.RoomTimeouts(ready.Descriptor)
+	body, err := c.exchangeVerifiedSupervisor(ctx, fresh, ready, uid, data, wait, false, effect)
 	if err != nil {
 		return supervisor.IRCWireReply{}, err
 	}
