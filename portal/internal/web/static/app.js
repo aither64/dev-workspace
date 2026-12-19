@@ -4716,16 +4716,20 @@
       ["yaml", "YAML"], ["toml", "TOML"], ["text", "Text"],
     ]);
     const operationKeys = new Map([
-      ["exec_command", ["commandPrefix", "timeoutMs", "yieldMs"]],
+      ["exec_command", ["command", "commandPrefix", "timeoutMs", "yieldMs"]],
       ["write_stdin", ["stdinAction", "yieldMs"]],
-      ["apply_patch", ["addedFiles", "updatedFiles", "deletedFiles"]],
-      ["read_file", ["fileName", "fileType", "startLine", "endLine"]],
-      ["edit_file", ["fileName", "fileType"]],
-      ["list_files", ["fileName", "fileType", "recursive", "limit"]],
-      ["grep", ["fileName", "fileType", "recursive", "limit"]],
+      ["apply_patch", ["paths", "addedFiles", "updatedFiles", "deletedFiles"]],
+      ["read_file", ["paths", "fileName", "fileType", "startLine", "endLine"]],
+      ["edit_file", ["paths", "fileName", "fileType"]],
+      ["list_files", ["paths", "fileName", "fileType", "recursive", "limit"]],
+      ["grep", ["paths", "fileName", "fileType", "recursive", "limit"]],
     ]);
     const toolInteger = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
+    const toolDetailsEncoder = new TextEncoder();
+    const toolText = value => typeof value === "string" && value.length > 0 &&
+      !/[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cs}]/u.test(value);
     const toolOperationFields = {
+      command: ["Command", toolText],
       commandPrefix: ["Requested command prefix", value => ["git status", "git diff", "go test", "rg", "sed"].includes(value)],
       timeoutMs: ["Requested timeout", value => toolInteger(value, 1, 4294967295), value => `${value} ms`],
       yieldMs: ["Requested yield", value => toolInteger(value, 0, 4294967295), value => `${value} ms`],
@@ -4739,19 +4743,24 @@
       addedFiles: ["Requested file additions", value => toolInteger(value, 0, 256)],
       updatedFiles: ["Requested file updates", value => toolInteger(value, 0, 256)],
       deletedFiles: ["Requested file deletions", value => toolInteger(value, 0, 256)],
+      paths: ["Path", value => Array.isArray(value) && value.length > 0 &&
+        value.every(path => toolText(path) && !/[\n\t]/.test(path))],
     };
     const toolKeys = new Set(["itemId", "kind", "text", "timestamp", "turnId", "turnStatus", "summary", "activity", "details"]);
     const toolObject = value => Boolean(value && typeof value === "object" && !Array.isArray(value));
-    const normalizeOperation = (name, operation) => {
+    const normalizeOperation = (name, operation, projected) => {
       if (!toolObject(operation)) return null;
       const allowed = operationKeys.get(name), keys = Object.keys(operation);
       if (!keys.length || keys.some(key => !allowed.includes(key) || !toolOperationFields[key][1](operation[key]))) return null;
-      const {fileName, fileType, startLine, endLine, addedFiles, updatedFiles, deletedFiles} = operation;
-      if (fileName !== undefined && fileType !== undefined || startLine > endLine ||
-          name === "apply_patch" && (keys.length !== allowed.length || !toolInteger(addedFiles + updatedFiles + deletedFiles, 1, 256))) return null;
+      const {command, paths, fileName, fileType, startLine, endLine, addedFiles, updatedFiles, deletedFiles} = operation;
+      const patchTotal = addedFiles + updatedFiles + deletedFiles;
+      if ((!projected && (command !== undefined || paths !== undefined)) ||
+          fileName !== undefined && fileType !== undefined || startLine > endLine ||
+          name === "apply_patch" && !toolInteger(patchTotal, 1, 256) ||
+          paths && paths.length !== (name === "apply_patch" ? patchTotal : 1)) return null;
       return Object.fromEntries(allowed.filter(key => Object.hasOwn(operation, key)).map(key => [key, operation[key]]));
     };
-    const normalizeTool = entry => {
+    const normalizeTool = (entry, projected) => {
       if (!validToolEntry(entry) || Object.keys(entry).some(key => !toolKeys.has(key))) return false;
       const {activity, summary, details} = entry;
       if (details === undefined) {
@@ -4759,10 +4768,11 @@
           (activity === undefined || toolObject(activity) && Object.keys(activity).length === 0);
       }
       if (!toolNames.has(summary) || !toolObject(activity) || Object.keys(activity).length !== 1 ||
-          typeof details !== "string" || details.length > 256) return false;
+          typeof details !== "string" || details.length > 256 || toolDetailsEncoder.encode(details).length > 256) return false;
       let proof;
       try { proof = JSON.parse(details); } catch { return false; }
-      if (!toolObject(proof) || details !== JSON.stringify(proof)) return false;
+      if (!toolObject(proof) ||
+          details !== JSON.stringify(proof).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029")) return false;
       const [_, sequenceText, phase] = toolEvent.exec(entry.itemId);
       const sequence = Number(sequenceText);
       const {startSeq, status, durationMs, exitCode, signal, operation} = proof;
@@ -4770,7 +4780,7 @@
       const normalized = {startSeq};
       const operationSize = operation === undefined ? 0 : 1;
       if (operationSize) {
-        const checked = normalizeOperation(summary, operation);
+        const checked = normalizeOperation(summary, operation, projected);
         if (!checked) return false;
         normalized.operation = checked;
       }
@@ -4793,8 +4803,11 @@
       const proof = toolDetails.get(entry);
       if (!proof) return null;
       const {status, durationMs, exitCode, signal, operation} = proof;
-      const lines = Object.entries(operation || {}).map(([key, value]) => {
+      const lines = Object.entries(operation || {}).flatMap(([key, value]) => {
+        if (key === "commandPrefix" && operation.command !== undefined ||
+            key === "fileName" && operation.paths !== undefined) return [];
         const [label, , display] = toolOperationFields[key];
+        if (key === "paths") return value.map(path => `${label} · ${path}`);
         return `${label} · ${display ? display(value) : value}`;
       });
       if (durationMs !== undefined) lines.push(`Duration · ${durationMs} ms`);
@@ -4809,7 +4822,8 @@
       const {operation: previousOperation, ...previousBase} = previous;
       const {operation, ...base} = next;
       return existing.summary === incoming.summary && JSON.stringify(previousBase) === JSON.stringify(base) &&
-        Object.entries(operation || {}).every(([key, value]) => !Object.hasOwn(previousOperation || {}, key) || previousOperation[key] === value);
+        Object.entries(operation || {}).every(([key, value]) => !Object.hasOwn(previousOperation || {}, key) ||
+          (key === "paths" ? JSON.stringify(previousOperation.paths) === JSON.stringify(value) : previousOperation[key] === value));
     };
     const expansionKey = () => `workspace-portal.tool-details.${slug}.${scope}.${member?.scope || "lead"}`;
     const bindToolExpansion = (disclosure, id) => {
@@ -4920,9 +4934,9 @@
           (typeof timestamp !== "string" || timestamp.length > 35 ||
            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp) ||
            !Number.isFinite(Date.parse(timestamp))))) throw new Error("Conversation backend is unavailable");
-      if (result.entries.some(entry => entry?.kind === "tool" && !normalizeTool(entry))) throw changedHistory;
       const projection = result[protectedHistoryProjection];
       const projected = projection === "public-v1";
+      if (result.entries.some(entry => entry?.kind === "tool" && !normalizeTool(entry, projected))) throw changedHistory;
       if (selected) {
         if (projection != null && (!projected || result.entries.length > 100 ||
             result.entries.some(entry => entry.kind === "userMessage" || !validPublicEntry(entry)) ||

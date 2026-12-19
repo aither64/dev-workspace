@@ -3,22 +3,26 @@ package history
 import (
 	"encoding/json"
 	"math"
+	"strings"
+	"unicode/utf8"
 )
 
 type toolOperationDisplay struct {
-	CommandPrefix *string `json:"commandPrefix,omitempty"`
-	TimeoutMS     *uint64 `json:"timeoutMs,omitempty"`
-	YieldMS       *uint64 `json:"yieldMs,omitempty"`
-	StdinAction   *string `json:"stdinAction,omitempty"`
-	StartLine     *uint64 `json:"startLine,omitempty"`
-	EndLine       *uint64 `json:"endLine,omitempty"`
-	FileName      *string `json:"fileName,omitempty"`
-	FileType      *string `json:"fileType,omitempty"`
-	Recursive     *bool   `json:"recursive,omitempty"`
-	Limit         *uint64 `json:"limit,omitempty"`
-	AddedFiles    *uint64 `json:"addedFiles,omitempty"`
-	UpdatedFiles  *uint64 `json:"updatedFiles,omitempty"`
-	DeletedFiles  *uint64 `json:"deletedFiles,omitempty"`
+	Command       *string   `json:"command,omitempty"`
+	CommandPrefix *string   `json:"commandPrefix,omitempty"`
+	TimeoutMS     *uint64   `json:"timeoutMs,omitempty"`
+	YieldMS       *uint64   `json:"yieldMs,omitempty"`
+	StdinAction   *string   `json:"stdinAction,omitempty"`
+	StartLine     *uint64   `json:"startLine,omitempty"`
+	EndLine       *uint64   `json:"endLine,omitempty"`
+	FileName      *string   `json:"fileName,omitempty"`
+	FileType      *string   `json:"fileType,omitempty"`
+	Recursive     *bool     `json:"recursive,omitempty"`
+	Limit         *uint64   `json:"limit,omitempty"`
+	AddedFiles    *uint64   `json:"addedFiles,omitempty"`
+	UpdatedFiles  *uint64   `json:"updatedFiles,omitempty"`
+	DeletedFiles  *uint64   `json:"deletedFiles,omitempty"`
+	Paths         *[]string `json:"paths,omitempty"`
 }
 
 func decodeToolOperation(raw json.RawMessage, name string) *toolOperationDisplay {
@@ -30,6 +34,12 @@ func decodeToolOperation(raw json.RawMessage, name string) *toolOperationDisplay
 	valid := true
 	switch name {
 	case "exec_command":
+		if raw := fields["command"]; raw != nil {
+			var command string
+			valid = utf8.Valid(raw) && fields.read("command", &command) && toolOperationText(command, false)
+			delete(fields, "command")
+			operation.Command = &command
+		}
 		operation.CommandPrefix = toolOperationEnum(fields, "command_prefix", &valid,
 			"git status", "git diff", "go test", "rg", "sed")
 		operation.TimeoutMS = toolOperationNumber(fields, "timeout_ms", &valid, 1, math.MaxUint32)
@@ -49,7 +59,9 @@ func decodeToolOperation(raw json.RawMessage, name string) *toolOperationDisplay
 		}
 		total := *operation.AddedFiles + *operation.UpdatedFiles + *operation.DeletedFiles
 		valid = valid && total > 0 && total <= maxPatchOperations
+		operation.Paths = toolOperationPaths(fields, int(total), &valid)
 	case "read_file", "edit_file", "list_files", "grep":
+		operation.Paths = toolOperationPaths(fields, 1, &valid)
 		operation.FileName = toolOperationEnum(fields, "file_name", &valid, "README.md", "go.mod", "flake.nix")
 		operation.FileType = toolOperationEnum(fields, "file_type", &valid,
 			"go", "markdown", "nix", "python", "javascript", "typescript", "c", "header", "json", "shell", "yaml", "toml", "text")
@@ -77,6 +89,29 @@ func decodeToolOperation(raw json.RawMessage, name string) *toolOperationDisplay
 		return nil
 	}
 	return &operation
+}
+
+func toolOperationText(value string, path bool) bool {
+	return value != "" && len(value) <= maxToolDetailsBytes && plainText(value) &&
+		!strings.ContainsRune(value, '\r') && (!path || !strings.ContainsAny(value, "\n\t"))
+}
+
+func toolOperationPaths(fields helperFields, count int, valid *bool) *[]string {
+	raw := fields["paths"]
+	if raw == nil {
+		return nil
+	}
+	var paths []string
+	ok := utf8.Valid(raw) && fields.read("paths", &paths)
+	delete(fields, "paths")
+	if !ok || len(paths) != count || count == 0 || count > maxToolDetailsBytes {
+		*valid = false
+		return nil
+	}
+	for _, path := range paths {
+		*valid = *valid && toolOperationText(path, true)
+	}
+	return &paths
 }
 
 func toolOperationNumber(fields helperFields, key string, valid *bool, min, max uint64) *uint64 {

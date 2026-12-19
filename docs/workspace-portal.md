@@ -2676,6 +2676,11 @@ the same access.
 
 ## Team activity statistics
 
+For managed Snajpagent conversations, expand **Details** on a tool event in
+**Activity** or **All**. When the paired history reader verifies the command or
+file paths and they fit the display limit, the disclosure shows them as text.
+Other pages can still show the available outcome and duration.
+
 The Team tab shows activity separately from roster state for the lead and every
 retained member. Both backends use the same metric definitions. Sent messages
 count assistant replies and plans; received messages count conversation prompts,

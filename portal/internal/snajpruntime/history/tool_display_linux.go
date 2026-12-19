@@ -1,11 +1,16 @@
 package history
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 )
 
 const maxToolDisplayInteger = 1<<53 - 1
+const maxToolDetailsBytes = 256
+
+// The native reader reserves 512 bytes for the projected tool fields.
+const maxToolDisplayWireBytes = 512
 
 func toolDisplayName(name string) bool {
 	switch name {
@@ -84,10 +89,35 @@ func decodeToolDisplay(raw json.RawMessage, row Row) *toolDisplay {
 	default:
 		return nil
 	}
-	encoded, err := json.Marshal(details)
-	if err != nil {
-		return nil
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	// Details is a JSON string inside the HTTP JSON response. Keep literals
+	// intact in the inner JSON so the browser can verify its canonical form.
+	encoder.SetEscapeHTML(false)
+	const toolFieldBytes = len(`,"summary":"","activity":{"status":""},"details":`)
+	wireBudget := maxToolDisplayWireBytes - toolFieldBytes - len(tool.name) - len(tool.status)
+	for {
+		buffer.Reset()
+		if encoder.Encode(details) != nil {
+			return nil
+		}
+		encoded := buffer.Bytes()[:buffer.Len()-1]
+		wire, err := json.Marshal(string(encoded))
+		if err != nil {
+			return nil
+		}
+		if len(encoded) <= maxToolDetailsBytes && len(wire) <= wireBudget {
+			tool.details = string(encoded)
+			return &tool
+		}
+		operation := details.Operation
+		if operation == nil || operation.Command == nil && operation.Paths == nil {
+			return nil
+		}
+		operation.Command = nil
+		operation.Paths = nil
+		if *operation == (toolOperationDisplay{}) {
+			details.Operation = nil
+		}
 	}
-	tool.details = string(encoded)
-	return &tool
 }

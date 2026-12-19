@@ -3,6 +3,7 @@ package history
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -81,11 +82,21 @@ func TestProtectedToolOperation(t *testing.T) {
 		valid         bool
 	}{
 		{"read_file", `{"start_line":2,"end_line":4,"file_name":"README.md"}`, true},
+		{"read_file", `{"paths":["./fixture-dir/file name.txt"],"start_line":2,"end_line":4}`, true},
 		{"list_files", `{"recursive":false,"limit":1000}`, true},
 		{"write_stdin", `{"stdin_action":"inputAndClose"}`, true},
 		{"apply_patch", `{"added_files":0,"updated_files":1,"deleted_files":0}`, true},
+		{"apply_patch", `{"added_files":1,"updated_files":0,"deleted_files":1,"paths":["nest/old","./nest/new"]}`, true},
+		{"apply_patch", `{"added_files":1,"updated_files":0,"deleted_files":1,"paths":["nest/only"]}`, false},
 		{"read_file", `{"start_line":4,"end_line":2}`, false},
 		{"read_file", `{"file_name":"private.txt"}`, false},
+		{"read_file", `{"paths":[""]}`, false},
+		{"read_file", `{"paths":["a","b"]}`, false},
+		{"read_file", `{"paths":["a\nb"]}`, false},
+		{"exec_command", `{"command":["printf","fixture"]}`, false},
+		{"exec_command", `{"command":"printf\u001b"}`, false},
+		{"exec_command", `{"command":"a","command":"b"}`, false},
+		{"write_stdin", `{"command":"not a recorded command"}`, false},
 		{"grep", `{"pattern":"private"}`, false},
 		{"read_file", `{"file_name":"README.md","file_type":"markdown"}`, false},
 		{"exec_command", `{"command_prefix":"git status; secret"}`, false},
@@ -98,5 +109,47 @@ func TestProtectedToolOperation(t *testing.T) {
 		if got := decodeToolOperation(json.RawMessage(test.details), test.name); (got != nil) != test.valid {
 			t.Errorf("%s %s: accepted=%t want=%t", test.name, test.details, got != nil, test.valid)
 		}
+	}
+}
+
+func TestProtectedToolDisplayLiteralBudget(t *testing.T) {
+	const command = "sed -n p /dev/null && printf '%s' '<fixture>'; exit 7"
+	for _, test := range []struct {
+		name, command string
+		show          bool
+	}{
+		{"compound", command, true},
+		{"unicode", "printf '%s' 'café\u2028🌿'", true},
+		{"inner JSON exceeds budget", "printf '%s' '" + strings.Repeat("é", 104) + "'", false},
+		{"outer JSON exceeds budget", "printf '%s' '" + strings.Repeat("&", 85) + "'", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// Represent native compact JSON, which does not escape HTML scalars.
+			wireCommand, err := json.Marshal(test.command)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire := fmt.Sprintf(`[{"id":"event/23/tool_finished","role":"tool","text":"Tool finished",
+				"tool":{"name":"exec_command","start_seq":20,"status":"failed","duration_ms":42,
+				"exit_code":7,"operation":{"command":%s,"timeout_ms":1500}}}]`, wireCommand)
+			rows, err := readHelperRowsWithTools(json.RawMessage(wire), true, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries, err := projectRows(rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := entries[0]
+			want := `{"startSeq":20,"status":"failed","durationMs":42,"exitCode":7,"operation":{`
+			if test.show {
+				text := strings.NewReplacer(`\u003c`, "<", `\u003e`, ">", `\u0026`, "&").Replace(string(wireCommand))
+				want += `"command":` + text + ","
+			}
+			want += `"timeoutMs":1500}}`
+			if got.ItemID != "event/23/tool_finished" || got.Details != want {
+				t.Fatalf("unexpected details projection: %+v", got)
+			}
+		})
 	}
 }

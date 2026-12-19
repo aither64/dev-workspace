@@ -1015,9 +1015,11 @@ async function checkProtectedFIFO(page, baseURL, slug) {
   assert.equal(calls.length, 4);
 }
 
-async function checkProtectedToolDisclosures(page, baseURL, slug) {
+async function checkProtectedToolDisclosures(page, baseURL, slug, withMember = false) {
   const threadId = "a".repeat(32), turnId = "d".repeat(32);
   const timestamp = "2026-01-02T03:04:05Z";
+  const command = "sed -n p /dev/null && printf '%s' '<fixture>'; exit 7";
+  const nested = "./fixture-dir/file name.txt", patchTarget = "fixture-dir/patch target.txt";
   const tool = (seq, phase, summary, startSeq, status, extra = {}, operation = undefined) => ({
     itemId: `event/${seq}/tool_${phase}`, kind: "tool",
     text: phase === "started" ? "Tool started" : "Tool finished", timestamp,
@@ -1032,6 +1034,9 @@ async function checkProtectedToolDisclosures(page, baseURL, slug) {
   const failed = tool(20, "finished", "exec_command", 17, "failed", {exitCode: 7});
   const reading = tool(21, "started", "read_file", 21, "started", {}, {startLine: 3, endLine: 9});
   const read = tool(22, "finished", "read_file", 21, "io_failed", {}, {startLine: 3, endLine: 9});
+  const patch = tool(11, "finished", "apply_patch", 10, "succeeded", {exitCode: 0},
+    {paths: [patchTarget], addedFiles: 1, updatedFiles: 0, deletedFiles: 0});
+  const pagedRead = tool(22, "finished", "read_file", 21, "io_failed", {}, {paths: [nested]});
   const tools = [launched, waiting, other, success, running, failed, reading, read];
   const publicTool = (entry, fields) => {
     const details = JSON.parse(entry.details);
@@ -1059,13 +1064,14 @@ async function checkProtectedToolDisclosures(page, baseURL, slug) {
       olderStarted.resolve();
       await releaseOlder.promise;
       return route.fulfill({headers, json: {threadId, status, hasOlder: false, olderCursor: null,
-        entries: [publicTool(success, {commandPrefix: "git status"})]}}).catch(() => {});
+        entries: [patch, publicTool(success, {command}), pagedRead]}}).catch(() => {});
     }
     const rows = tools.map(entry => {
       if (entry === success && !showSuccess) return {itemId: entry.itemId, kind: entry.kind, text: entry.text, timestamp,
         summary: "Tool", activity: {}};
-      if (projected && (entry === launched || entry === success)) return publicTool(entry, {commandPrefix: "git status"});
-      if (projected && (entry === reading || entry === read)) return publicTool(entry, {fileName: "README.md"});
+      if (projected && (entry === launched || entry === success)) return publicTool(entry, {command, commandPrefix: "sed"});
+      if (projected && (entry === reading || entry === read)) return publicTool(entry, {paths: [nested]});
+      if (projected && entry === other) return publicTool(entry, {commandPrefix: "git status"});
       return entry;
     });
     const entries = projected ? [prior, ...rows] : [
@@ -1075,6 +1081,18 @@ async function checkProtectedToolDisclosures(page, baseURL, slug) {
     return route.fulfill({headers, json: {threadId, status, entries,
       hasOlder: projected, olderCursor: projected ? "tool-older" : null}});
   });
+  if (withMember) {
+    const memberScope = "a".repeat(64);
+    await page.route("**/team-thread?**", route => {
+      assert.equal(route.request().headers()["x-workspace-conversation-scope"], memberScope);
+      assert.equal(new URL(route.request().url()).searchParams.get("member"), "implementer0");
+      return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1"}, json: {
+        member: "implementer0", transcript: {threadId: memberScope, status: "unknown",
+          hasOlder: false, olderCursor: null, entries: [patch, publicTool(launched, {command}), publicTool(read, {paths: [nested]})]},
+      }});
+    });
+    await page.route("**/team-stats?**", route => route.fulfill({json: {members: []}}));
+  }
   const refresh = async () => {
     const pending = page.waitForResponse(response => response.url().endsWith("/thread/page"));
     await page.clock.fastForward(300);
@@ -1084,6 +1102,8 @@ async function checkProtectedToolDisclosures(page, baseURL, slug) {
   const tab = name => page.getByRole("tab", {name, exact: true});
   const events = page.locator("#transcript .message.event");
   const disclosure = index => events.nth(index).locator("details.codex-activity-details");
+  const eventDisclosure = entry => events.and(page.locator(`[data-transcript-entry-key*="${entry.itemId}"]`))
+    .locator("details.codex-activity-details");
   await page.goto(`${baseURL}/${slug}/`);
   await tab("Messages").click();
   await expect(page.locator("#transcript .message.user")).toHaveText(prior.text);
@@ -1121,12 +1141,19 @@ async function checkProtectedToolDisclosures(page, baseURL, slug) {
   await refresh();
   await expect(disclosure(5)).toHaveJSProperty("open", true);
   await expect(disclosure(6)).toHaveJSProperty("open", true);
-  await expect(disclosure(6).locator("pre")).toContainText("Requested file · README.md");
+  await expect(disclosure(6).locator("pre")).toContainText(`Path · ${nested}`);
   await disclosure(0).locator("summary").click();
-  await expect(disclosure(0).locator("pre")).toHaveText("Requested command prefix · git status\nRequested timeout · 1500 ms");
+  await expect(disclosure(0).locator("pre")).toHaveText(`Command · ${command}\nRequested timeout · 1500 ms`);
+  await expect(disclosure(0).locator("pre fixture")).toHaveCount(0);
   await events.nth(0).getByRole("button", {name: "Copy activity"}).click();
   assert.equal(await page.evaluate(() => window.fixtureToolCopy),
-    "Run command\n\nStarted\n\nRequested command prefix · git status\nRequested timeout · 1500 ms");
+    `Run command\n\nStarted\n\nCommand · ${command}\nRequested timeout · 1500 ms`);
+  await disclosure(2).locator("summary").click();
+  await expect(disclosure(2).locator("pre")).toHaveText("Requested command prefix · git status");
+  await tab("All").click();
+  await expect(disclosure(0).locator("pre")).toContainText(command);
+  await expect(disclosure(6).locator("pre")).toContainText(nested);
+  await tab("Activity").click();
   projected = false;
   await refresh();
   await expect(disclosure(0)).toHaveJSProperty("open", true);
@@ -1142,10 +1169,13 @@ async function checkProtectedToolDisclosures(page, baseURL, slug) {
   await expect(disclosure(3)).toHaveCount(0);
   releaseOlder.resolve();
   await expect(page.getByRole("button", {name: "Load older", exact: true})).toBeHidden();
-  await expect(events).toHaveCount(8);
-  await expect(disclosure(3)).toHaveCount(0);
-  await expect(disclosure(5)).toHaveJSProperty("open", true);
+  await expect(events).toHaveCount(9);
+  await expect(eventDisclosure(success)).toHaveCount(0);
+  await expect(eventDisclosure(failed)).toHaveJSProperty("open", true);
   await expect(connection).toBeHidden();
+  await eventDisclosure(patch).locator("summary").click();
+  await expect(eventDisclosure(patch).locator("pre")).toContainText(`Path · ${patchTarget}`);
+  await expect(eventDisclosure(patch).locator("pre")).toContainText("Exit code · 0");
   const reloadActivity = async () => {
     await page.reload();
     await expect(page.locator("#transcript .message.user")).toHaveText(prior.text);
@@ -1160,6 +1190,19 @@ async function checkProtectedToolDisclosures(page, baseURL, slug) {
   await expect(disclosure(6)).toHaveJSProperty("open", false);
   await reloadActivity();
   await expect(disclosure(6)).toHaveJSProperty("open", false);
+  if (withMember) {
+    await page.locator("#codex-member").selectOption("implementer0");
+    await tab("Activity").click();
+    await expect(events).toHaveCount(3);
+    for (const [index, literal] of [patchTarget, command, nested].entries()) {
+      await disclosure(index).locator("summary").click();
+      await expect(disclosure(index).locator("pre")).toContainText(literal);
+    }
+    await tab("All").click();
+    for (const [index, literal] of [patchTarget, command, nested].entries()) {
+      await expect(disclosure(index).locator("pre")).toContainText(literal);
+    }
+  }
 }
 
 async function checkPublicHistory(page, baseURL, slug) {
@@ -3123,6 +3166,12 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       const tools = await browser.newPage({ignoreHTTPSErrors: true});
       try { await checkProtectedToolDisclosures(tools, baseURL, protectedSlug); }
       finally { await tools.close(); }
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "tool-details") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      try { await checkProtectedToolDisclosures(page, baseURL, protectedSlug, true); }
+      finally { await page.close(); }
       return;
     }
     if (protectedSlug && process.argv[4] === "ordinary-recovery") {
