@@ -44,7 +44,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 			t.Fatalf("goal helper import did not select v5: %s", helper[0])
 		}
 	}
-	versionAfter(app, "/codex/assets/conversation.js", 36)
+	conversationVersion := versionAfter(app, "/codex/assets/conversation.js", 40)
 	providerHelpers := regexp.MustCompile(`/static/codex-providers[.]js[?]v=([0-9]+)`).FindAllStringSubmatch(app, -1)
 	if len(providerHelpers) != 4 {
 		t.Fatalf("expected four provider helper imports, got %d", len(providerHelpers))
@@ -79,7 +79,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// bytes, including navigation from index/archival to the conversation.
 	var appVersion int
 	for _, name := range []string{"session.html", "index.html", "automatic-archival.html"} {
-		version := versionAfter(read("templates/"+name), "/static/app.js", 128)
+		version := versionAfter(read("templates/"+name), "/static/app.js", 164)
 		if appVersion != 0 && version != appVersion {
 			t.Fatalf("%s selects app v%d, expected v%d", name, version, appVersion)
 		}
@@ -96,9 +96,11 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 		}
 	}
 	response := httptest.NewRecorder()
-	server.Handler().ServeHTTP(response, httptest.NewRequest("GET", "/codex/assets/conversation.js?v=25", nil))
+	conversationURL := "/codex/assets/conversation.js?v=" + strconv.Itoa(conversationVersion)
+	server.Handler().ServeHTTP(response, httptest.NewRequest("GET", conversationURL, nil))
 	if response.Code != http.StatusOK {
 		t.Fatal(response.Code, response.Body.String())
 	}
 	versionAfter(response.Body.String(), "./retry_activity.js", 1)
+	versionAfter(response.Body.String(), "./goal-ui.js", 2)
 }

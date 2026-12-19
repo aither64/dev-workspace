@@ -2595,8 +2595,8 @@ func TestSnajpagentProtectedDirectBrowser(t *testing.T) {
 		switch {
 		case r.URL.Path == "/fixture/warm-shared-composer":
 			w.Header().Set("Content-Type", "text/html")
-			_, _ = io.WriteString(w, `<!doctype html><script type="module" src="/codex/assets/conversation.js?v=39"></script>`)
-		case r.URL.Path == "/codex/assets/conversation.js" && r.URL.RawQuery == "v=39":
+			_, _ = io.WriteString(w, `<!doctype html><script type="module" src="/codex/assets/conversation.js?v=40"></script>`)
+		case r.URL.Path == "/codex/assets/conversation.js" && r.URL.RawQuery == "v=40":
 			warmed.Add(1)
 			w.Header().Set("Content-Type", "application/javascript")
 			w.Header().Set("Cache-Control", "public, max-age=300")
