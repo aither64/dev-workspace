@@ -334,6 +334,17 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	pinned snajpagentPinnedHistory, id backend.Identity, status, executable string, receiptOnly bool,
 	selectReader func() (snajpagentPublicHistoryReader, error), wrap func(history.Source) history.Source,
 ) (snajpagentOpenedPublicHistory, error) {
+	ordinaryScope := s.snajpagentOrdinarySendScope(lead)
+	var selected snajpagentPublicHistoryReader
+	var err error
+	if !ordinaryScope {
+		// Outside retained ordinary scope, select the witness before opening the
+		// ledger so absent public authority can still take the strict path.
+		selected, err = selectReader()
+		if err != nil {
+			return snajpagentOpenedPublicHistory{}, err
+		}
+	}
 	store, err := s.openSnajpagentDisplayStore(ctx, grant)
 	if err != nil {
 		if receiptOnly {
@@ -359,7 +370,7 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		},
 	}
 	limit := snajpagentOrdinaryHistoryLimit{bound: pinned.bound}
-	if s.snajpagentOrdinarySendScope(lead) {
+	if ordinaryScope {
 		limit, err = readSnajpagentOrdinaryHistoryLimit(ctx, lead, pinned.bound, store, &recovery)
 		if err != nil {
 			return snajpagentOpenedPublicHistory{}, err
@@ -369,12 +380,14 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	if receiptOnly && !clipped {
 		return snajpagentOpenedPublicHistory{}, errSnajpagentPublicHistoryOutsideScope
 	}
-	selected, err := selectReader()
-	if err != nil {
-		if clipped {
-			return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
+	if ordinaryScope {
+		selected, err = selectReader()
+		if err != nil {
+			if clipped {
+				return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
+			}
+			return snajpagentOpenedPublicHistory{}, err
 		}
-		return snajpagentOpenedPublicHistory{}, err
 	}
 	proof, err := s.prepareSnajpagentPublicDisplay(ctx, grant, lead, pinned, executable, selected)
 	if err != nil {
