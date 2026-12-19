@@ -1016,7 +1016,8 @@ async function checkProtectedFIFO(page, baseURL, slug) {
 }
 
 async function checkProtectedRenewableSend(page, baseURL, slug) {
-  const threadId = "a".repeat(32), firstSelector = "c".repeat(64), nextSelector = "d".repeat(64);
+  const threadId = "a".repeat(32), timerTurn = "b".repeat(32);
+  const firstSelector = "c".repeat(64), nextSelector = "d".repeat(64);
   const oldRead = Promise.withResolvers(), releaseOld = Promise.withResolvers();
   const submitted = Promise.withResolvers(), refuse = Promise.withResolvers();
   const calls = [], projection = {"X-Workspace-History-Projection": "public-v1"};
@@ -1025,7 +1026,13 @@ async function checkProtectedRenewableSend(page, baseURL, slug) {
   page.setDefaultTimeout(5000);
   await page.clock.install();
   await page.route("**/queue", route => route.fulfill({json: []}));
-  await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
+  await page.route("**/activity", async route => {
+    const observedAtMs = await page.evaluate(() => Date.now());
+    return route.fulfill({json: {threadId, observedAtMs, currentState: working ? "working" : "idle",
+      currentTurnId: working ? timerTurn : "", ...(working ? {startedAtMs: observedAtMs - 1000} : {})}, headers: working ? {
+        "X-Workspace-Steer-Frontier": "a".repeat(64), "X-Workspace-Queue-Frontier": "e".repeat(64),
+      } : {}});
+  });
   await page.route("**/thread/page**", async route => {
     if (holdRead) {
       holdRead = false;
@@ -1036,7 +1043,7 @@ async function checkProtectedRenewableSend(page, baseURL, slug) {
       return route.fulfill({headers: {...projection, "X-Workspace-Send-Frontier": "f".repeat(64)},
         json: {threadId, status: "idle", entries: rows, hasOlder: false}}).catch(() => {});
     }
-    return route.fulfill({headers: {...projection, ...(working ? {} : {"X-Workspace-Send-Frontier": frontier})},
+    return route.fulfill({headers: {...projection, ...(!working && frontier ? {"X-Workspace-Send-Frontier": frontier} : {})},
       json: {threadId, status: working ? "active" : "idle", entries: rows, hasOlder: false}});
   });
   await page.route("**/message", async route => {
@@ -1060,31 +1067,59 @@ async function checkProtectedRenewableSend(page, baseURL, slug) {
   await submitted.promise;
   await capture("Renew this input");
   await capture("Later waiting input");
-  await receipts.filter({hasText: "Renew this input"}).nth(1).getByRole("button", {name: "Drop message", exact: true}).click();
   await draft.fill("Independent editing draft");
   holdRead = true;
   await page.clock.fastForward(500);
   await newest();
   await oldRead.promise;
   refuse.resolve();
-  await expect(receipts.filter({hasText: "Renew this input"})).toHaveAttribute("data-receipt-state", "waiting");
+  await expect(receipts.filter({hasText: "Renew this input"}).first()).toHaveAttribute("data-receipt-state", "waiting");
   await expect(receipts.first().getByRole("button", {name: "Drop message", exact: true})).toBeEnabled();
   await expect(page.locator("#message-submission-status")).toBeHidden();
   releaseOld.resolve();
   await page.clock.fastForward(500);
   await newest();
-  await expect(receipts).toHaveCount(2);
+  await expect(receipts).toHaveCount(3);
   assert.equal(calls.length, 1, "old and unchanged offers cannot renew the head");
 
-  frontier = nextSelector;
+  frontier = "";
+  const heldIdle = page.waitForResponse(response => response.url().endsWith("/thread/page") &&
+    !response.headers()["x-workspace-send-frontier"]);
   await page.clock.fastForward(500);
+  await newest();
+  await heldIdle;
+  await capture("Drop while Direct is held");
+  await expect(receipts).toHaveCount(4);
+  await receipts.filter({hasText: "Drop while Direct is held"}).getByRole("button", {name: "Drop message", exact: true}).click();
+  await draft.fill("Independent editing draft");
+  await expect(receipts).toHaveCount(3);
+  assert.equal(calls.length, 1);
+
+  working = true;
+  const timerStarted = page.waitForResponse(response => response.url().endsWith("/activity") &&
+    response.headers()["x-workspace-steer-frontier"] === "a".repeat(64));
+  await page.clock.fastForward(30_100);
+  await page.evaluate(() => dispatchEvent(new Event("focus")));
+  await timerStarted;
+  await newest();
+  await expect(page.locator("#codex-status")).toHaveText("Working");
+  await expect(page.locator("#message-send")).toHaveText("Steer now");
+  await expect(receipts.first()).toHaveAttribute("data-receipt-state", "waiting");
+  await receipts.filter({hasText: "Renew this input"}).nth(1).getByRole("button", {name: "Drop message", exact: true}).click();
+  await expect(receipts).toHaveCount(2);
+  assert.equal(calls.length, 1, "the timer turn cannot steer or queue a waiting Direct capture");
+
+  working = false;
+  frontier = nextSelector;
+  await page.clock.fastForward(1500);
+  await page.evaluate(() => dispatchEvent(new Event("focus")));
   await newest();
   await expect(receipts.first()).toHaveAttribute("data-receipt-state", "accepted");
   assert.deepEqual(calls, [{body: calls[0].body, selection: firstSelector}, {body: calls[0].body, selection: nextSelector}]);
   assert.equal(calls[0].body.retry, false);
   await expect(receipts.filter({hasText: "Later waiting input"})).toHaveAttribute("data-receipt-state", "waiting");
   await expect(draft).toHaveValue("Independent editing draft");
-  console.log("Mounted renewable nonadmission restores the exact FIFO head and waits for a new Direct offer");
+  console.log("Mounted renewable FIFO keeps Direct waiting and droppable through timer work, then sends on a fresh idle offer");
 }
 
 async function checkProtectedToolDisclosures(page, baseURL, slug, withMember = false) {
