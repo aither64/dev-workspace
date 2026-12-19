@@ -137,7 +137,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
 		t.Skip("set PORTAL_BROWSER_TEST=1 to run mounted protected composer")
 	}
-	for _, scenario := range []string{"composer", "public-v1", "member", "member-direct", "tabs"} {
+	for _, scenario := range []string{"composer", "public-v1", "ordinary-recovery", "member", "member-direct", "tabs"} {
 		t.Run(scenario, func(t *testing.T) { testProtectedComposerBrowser(t, scenario) })
 	}
 }

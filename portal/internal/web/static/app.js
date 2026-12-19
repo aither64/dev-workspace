@@ -2,6 +2,8 @@
   let refreshPolicy = null;
   let sharedTranscriptPresentation = null, sharedTranscriptVisible = null;
   const protectedSendFrontier = Symbol("protectedSendFrontier");
+  const protectedOrdinarySend = Symbol("protectedOrdinarySend");
+  const protectedOrdinaryEvent = Symbol("protectedOrdinaryEvent");
   const protectedStopFrontier = Symbol("protectedStopFrontier");
   const protectedComposerFrontiers = Symbol("protectedComposerFrontiers");
   const protectedControllerAttached = Symbol("protectedControllerAttached");
@@ -11,7 +13,7 @@
   const protectedHistoryMarkdown = Symbol("protectedHistoryMarkdown");
   const protectedHistoryRetry = Symbol("protectedHistoryRetry");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
-  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, readComposerFrontiers, readControllerAttached, readTurnCounts, readControllerBusy, readHistoryProjection, expectedStatus, ...options} = {}) => {
+  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readOrdinaryEvent, readStopFrontier, readComposerFrontiers, readControllerAttached, readTurnCounts, readControllerBusy, readHistoryProjection, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     const response = await fetchRequest(path, {
@@ -42,11 +44,15 @@
     }
     if (readSendFrontier && data && typeof data === "object") {
       data[protectedSendFrontier] = response.headers.get("X-Workspace-Send-Frontier");
+      data[protectedOrdinarySend] = response.headers.get("X-Workspace-Ordinary-Send");
       data[protectedPlanOffer] = {
         row: response.headers.get("X-Workspace-Plan-Row"),
         same: response.headers.get("X-Workspace-Plan-Same"),
         transfer: response.headers.get("X-Workspace-Plan-Transfer"),
       };
+    }
+    if (readOrdinaryEvent && data && typeof data === "object") {
+      data[protectedOrdinaryEvent] = response.headers.get("X-Workspace-Ordinary-Event");
     }
     if (readStopFrontier && data && typeof data === "object") {
       data[protectedStopFrontier] = response.headers.get("X-Workspace-Stop-Frontier");
@@ -2077,8 +2083,9 @@
       },
       ...(direct ? {message(attempt, retry, signal) {
         return readOrSend("message", signal, {
-          method: "POST", expectedStatus: 202, readControllerBusy: !retry,
-          headers: {"X-Workspace-Send-Frontier": attempt.selection},
+          method: "POST", expectedStatus: 202, readControllerBusy: !retry, readOrdinaryEvent: true,
+          headers: {"X-Workspace-Send-Frontier": attempt.selection,
+            ...(attempt.ordinary ? {"X-Workspace-Ordinary-Send": "1"} : {})},
           body: JSON.stringify({message: attempt.message, clientUserMessageId: attempt.id, retry,
             ...(attempt.delivery ? {delivery: attempt.delivery} : {}),
             ...(attempt.attachmentIds?.length ? {attachmentIds: attempt.attachmentIds} : {})}),
@@ -2139,7 +2146,12 @@
     return offset < end;
   };
 
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, hasNewest = () => true, frontier, composerOffers, consume, refresh, uploadClient, memberDirect = false}) => {
+  const ordinarySendLabels = new Map([
+    ["input_received", "Sent"],
+    ["steering_added", "Added to the current turn"],
+    ["future_turn_queued", "Queued"],
+  ]);
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, hasNewest = () => true, frontier, ordinaryFrontier, composerOffers, consume, refresh, uploadClient, memberDirect = false}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -2147,6 +2159,7 @@
     const check = page.getElementById("message-check-delivery");
     const notice = page.getElementById("message-submission-status");
     const receipts = page.getElementById("message-receipts");
+    const ordinaryDialog = page.getElementById("ordinary-send-dialog");
     if ((!client.message && !memberDirect) || !check || !notice || (form && (!textarea || !send))) return null;
     const maxBytes = Number(textarea?.maxLength ?? check.dataset.maxMessageBytes);
     const storageError = "Browser storage is unavailable; messages cannot be submitted safely.";
@@ -2164,10 +2177,17 @@
     const submissions = createReadScope();
     let storage;
     try { storage = browser.sessionStorage; } catch (_) {}
+    const leadKey = key;
     const token = value => /^[0-9a-f]{64}$/.test(value || "");
     const turnID = value => /^[0-9a-f]{32}$/.test(value || "");
-    const decode = (_id, value) => {
+    const decode = (target, value) => {
       if (!token(value?.selection) || !validText(value?.message) || !validFiles(value.attachmentIds)) return null;
+      if (value.ordinary !== undefined || value.ordinaryAfter !== undefined) {
+        return target === leadKey && value.ordinary === true &&
+          typeof value.ordinaryAfter === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value.ordinaryAfter) &&
+          !value.plan && !value.action && !value.delivery && !value.turn && !value.attachmentIds?.length &&
+          freshText(value.message) === value.message && value.message && !value.message.startsWith("/") ? value : null;
+      }
       if (value.plan) {
         return !value.action && !value.delivery && !value.attachmentIds?.length &&
           value.message === "Implement the plan." && turnID(value.plan.turn) && token(value.plan.digest) ? value : null;
@@ -2182,11 +2202,11 @@
       }
       return value.message || value.attachmentIds?.length ? value : null;
     };
-    const attemptStore = target => target ? assets.createDurableAttemptStore?.({storage, key: `workspace-portal.protected-direct.${target}`, decode}) : null;
+    const attemptStore = target => target ? assets.createDurableAttemptStore?.({storage, key: `workspace-portal.protected-direct.${target}`,
+      decode: (_id, value) => decode(target, value)}) : null;
     let store = attemptStore(key);
     let attempts = store?.load(), attempt = attempts?.[0] || null;
-    let blocked = !attempts, active = null, draftGeneration = 0, uploads = null;
-    const leadKey = key;
+    let blocked = !attempts, active = null, draftGeneration = 0, uploads = null, confirmation = null;
     const previewScopes = new Map();
     const canPreview = () => receipts && form && key && currentScope() && ownsScope() &&
       (key !== leadKey || !form.hasAttribute("data-protected-member-form"));
@@ -2195,7 +2215,7 @@
       if (!previewScopes.has(key)) previewScopes.set(key, {cut: null, matched: 0n, rows: []});
       return previewScopes.get(key);
     };
-    let renderedRows, renderedAttempt, renderedNotice, renderedChecking;
+    let renderedRows, renderedAttempt, renderedNotice, renderedChecking, ordinaryReceiptID = null;
     const renderPreviews = () => {
       if (!receipts) return;
       const rows = canPreview() ? previewScopes.get(key)?.rows : undefined;
@@ -2203,27 +2223,30 @@
       if (rows === renderedRows && id === renderedAttempt && status === renderedNotice && checking === renderedChecking) return;
       renderedRows = rows; renderedAttempt = id; renderedNotice = status; renderedChecking = checking;
       const visible = (rows || []).filter(row => !row.observed && (!row.restored || checking && row.original.id === id));
-      receipts.replaceChildren(...visible.map(({original, match}) => {
+      receipts.replaceChildren(...visible.map(({original, match, ordinaryEvent}) => {
         const files = original.attachmentIds?.length || 0;
         const text = [match?.text ?? original.message, files ? `${files} ${files === 1 ? "file" : "files"}` : ""].filter(Boolean).join("\n");
         const pending = original.id === id;
         const state = pending ? "sending" : "accepted";
-        const label = pending && status ? status : messageReceiptLabel({state}, "snajpagent");
+        const label = pending && status ? status : ordinarySendLabels.get(ordinaryEvent) || messageReceiptLabel({state}, "snajpagent");
         return messageReceiptRow(page, state, label, text);
       }));
       receipts.hidden = visible.length === 0;
-      notice.hidden = !status || visible.some(row => row.original.id === id);
+      notice.hidden = !status || visible.some(row => row.original.id === id || row.original.id === ordinaryReceiptID);
     };
     const showPreview = (original, restored) => {
       if (!canPreview() || original.action || original.plan || original.delivery === "followUp") return;
       const state = previewState();
       if (state.rows.some(row => row.original.id === original.id)) return;
-      state.rows = [...state.rows.slice(-19), {original, after: restored ? null : state.cut, restored}];
+      state.rows = [...state.rows.slice(-19), {original,
+        after: original.ordinary ? BigInt(original.ordinaryAfter) : restored ? null : state.cut,
+        restored: restored && !original.ordinary}];
     };
-    const settlePreview = (original, sent) => {
+    const settlePreview = (original, sent, ordinaryEvent) => {
       const state = previewScopes.get(key);
       if (!state) return;
       state.rows = state.rows.filter(row => row.original.id !== original.id || sent && !row.observed && !row.restored);
+      if (ordinaryEvent) state.rows = state.rows.map(row => row.original.id === original.id ? {...row, ordinaryEvent} : row);
     };
     const observeNewest = entries => {
       if (!canPreview()) return;
@@ -2245,8 +2268,9 @@
         if (sequence <= state.matched) continue;
         if (entry.attachments != null && !Array.isArray(entry.attachments)) continue;
         const files = entry.attachments?.map(file => file?.id);
-        const index = state.rows.findIndex(({original, after, match}) => !match && after !== null && sequence > after &&
-          (original.delivery === "steer" ? kind === "steering_added" && (!entry.turnId || entry.turnId === original.turn) : kind === "input_received") &&
+        const index = state.rows.findIndex(({original, after, match, ordinaryEvent}) => !match && after !== null && sequence > after &&
+          (original.ordinary ? kind === ordinaryEvent :
+            original.delivery === "steer" ? kind === "steering_added" && (!entry.turnId || entry.turnId === original.turn) : kind === "input_received") &&
           sameAttemptAttachments(original.attachmentIds, files) &&
           (original.message === (entry.text || "") || typeof entry.text === "string" && matchesMaskedReceiptText(original.message, entry.text)));
         if (index < 0) continue;
@@ -2272,7 +2296,10 @@
       previewScopes.delete(key);
       renderPreviews();
     };
-    const show = (message, warning = Boolean(message)) => renderComposerStatus(notice, message, warning);
+    const show = (message, warning = Boolean(message), receiptID = null) => {
+      ordinaryReceiptID = receiptID;
+      renderComposerStatus(notice, message, warning);
+    };
     if (blocked && form && key) show(storageError);
     else if (attempt) {
       if (textarea && !textarea.value && !attempt.action && !attempt.plan) textarea.value = attempt.message;
@@ -2283,7 +2310,7 @@
     const checkOriginalDelivery = () => {
       const original = attempt;
       if (blocked || active || !original || deliveryCheck === original || !currentScope() || !ownsScope() ||
-          original.plan || original.action || original.attachmentIds?.length || original.delivery === "followUp") return;
+          original.ordinary || original.plan || original.action || original.attachmentIds?.length || original.delivery === "followUp") return;
       const originalStore = store;
       deliveryCheck = original;
       queueMicrotask(() => {
@@ -2292,20 +2319,36 @@
         else if (deliveryCheck === original) deliveryCheck = null;
       });
     };
+    const canConfirmOrdinary = candidate => {
+      const offers = composerOffers?.();
+      return Boolean(ordinaryDialog && candidate && candidate.key === leadKey &&
+        candidate.key === key && canPreview() && !blocked && !attempt && !active && inputReady() &&
+        token(candidate.selection) && candidate.selection === ordinaryFrontier() &&
+        candidate.generation === draftGeneration && candidate.draft === textarea.value && !uploads?.count() &&
+        !offers?.steer && !offers?.followUp);
+    };
+    const closeOrdinary = () => {
+      confirmation = null;
+      if (ordinaryDialog?.open) ordinaryDialog.close();
+    };
     const update = () => {
+      if (confirmation && !canConfirmOrdinary(confirmation)) closeOrdinary();
       check.hidden = !attempt;
       check.disabled = blocked || Boolean(active) || !currentScope();
       if (send) {
         const text = freshText(textarea.value), count = uploads?.count() ?? 0;
         const available = !blocked && !attempt && !active && currentScope() && text !== null;
         const direct = frontier(), offers = composerOffers?.() || {};
+        const ordinary = ordinaryFrontier();
         textarea.required = count === 0;
         renderComposerActions(send, queue, {
           steering: Boolean(offers.steer),
-          sendEnabled: available && inputReady() && (offers.steer ? count === 0 : Boolean(direct)) &&
-            Boolean(text || count) && uploads?.ready() !== false,
-          queueVisible: Boolean(offers.followUp),
-          queueEnabled: available && count === 0 && Boolean(text && offers.followUp),
+          sendEnabled: ordinary ? Boolean(text && !text.startsWith("/") && canConfirmOrdinary({key,
+            selection: ordinary, generation: draftGeneration, draft: textarea.value})) :
+            available && inputReady() && (offers.steer ? count === 0 : Boolean(direct)) &&
+              Boolean(text || count) && uploads?.ready() !== false,
+          queueVisible: !ordinary && Boolean(offers.followUp),
+          queueEnabled: !ordinary && available && count === 0 && Boolean(text && offers.followUp),
         });
       }
       for (const control of page.querySelectorAll?.("[data-protected-queue-mutation], [data-protected-plan-mutation]") || []) {
@@ -2315,20 +2358,22 @@
       checkOriginalDelivery();
     };
     const pause = () => {
+      closeOrdinary();
       if (active && attempt && ownsScope()) show(unknown);
       submissions.pause(); submissions.resume(); active = null;
       if (!ownsScope()) { uploads?.destroy(); uploads = null; previewScopes.clear(); }
       update();
     };
-    const submit = async (retry, requested = "", mutation = null, plan = null) => {
+    const submit = async (retry, requested = "", mutation = null, plan = null, ordinary = null) => {
       if (blocked || active || !currentScope() || !ownsScope() || Boolean(attempt) !== retry) return;
       const offers = composerOffers?.() || {}, direct = frontier();
-      const delivery = mutation || plan ? "" : requested || (offers.steer ? "steer" : "");
-      const selection = plan?.selection ?? mutation?.selection ?? (delivery ? offers[delivery] : direct);
+      const delivery = mutation || plan || ordinary ? "" : requested || (offers.steer ? "steer" : "");
+      const selection = ordinary?.selection ?? plan?.selection ?? mutation?.selection ?? (delivery ? offers[delivery] : direct);
       const draft = textarea?.value ?? "", generation = draftGeneration;
       const text = plan ? "Implement the plan." : mutation ? freshText(mutation.message) : freshText(draft);
       const ids = mutation || plan ? [] : uploads?.ready() ? uploads.ids() : [];
       if (!retry && (!form || !token(selection) || text === null ||
+          (ordinaryFrontier() || ordinary) && (!canConfirmOrdinary(ordinary) || !text || text.startsWith("/")) ||
           !mutation && !plan && delivery !== "followUp" && !inputReady() ||
           delivery && (uploads?.count() || !text) ||
           !mutation && !plan && ((!text && !ids.length) || uploads?.ready() === false) ||
@@ -2340,6 +2385,7 @@
       }
       if (!retry) {
         const next = {id: browser.crypto.randomUUID(), message: text, selection,
+          ...(ordinary ? {ordinary: true, ordinaryAfter: String(previewState().cut)} : {}),
           ...(ids.length ? {attachmentIds: ids} : {}),
           ...(delivery ? {delivery, ...(delivery === "steer" ? {turn: offers.turn} : {})} : {}),
           ...(mutation ? {action: mutation.action} : {}),
@@ -2359,7 +2405,7 @@
       update();
       const current = () => currentScope() && ownsScope() && attempt === original && store === originalStore &&
         active === read && read.isCurrent();
-      const settle = (failure = null) => {
+      const settle = (failure = null, ordinaryEvent = null) => {
         const sent = !failure;
         consume();
         const saved = originalStore.load();
@@ -2368,7 +2414,7 @@
         }
         attempt = null;
         deliveryCheck = null;
-        settlePreview(original, sent);
+        settlePreview(original, sent, ordinaryEvent);
         const originalGeneration = attemptDraft?.attempt === original ? attemptDraft.generation : 0;
         attemptDraft = null;
         if (sent && !original.action && !original.plan && textarea && draftGeneration === generation &&
@@ -2378,10 +2424,11 @@
           draftGeneration++;
           if (uploads?.ready() && sameAttemptAttachments(uploads.ids(), original.attachmentIds)) uploads.clear();
         }
-        show(sent ? "" : failure.controllerBusy && (textarea?.value || original.action === "edit") ?
+        if (sent) show(ordinarySendLabels.get(ordinaryEvent) || "", false, ordinaryEvent ? original.id : null);
+        else show(failure.controllerBusy && (textarea?.value || original.action === "edit") ?
           "Another client has input control. Your draft is still here." :
           assets.submissionFailurePresentation({code: failure.code, notSent: true}).message);
-        refresh(Boolean(original.action || original.delivery), sent, original);
+        refresh(Boolean(original.action || original.delivery || ordinaryEvent === "future_turn_queued"), sent, original);
       };
       let abortRead;
       const aborted = new Promise((_, reject) => {
@@ -2393,11 +2440,14 @@
           original.action ? client.mutateQueue(original, retry, read.signal) : client.message(original, retry, read.signal);
         const receipt = await Promise.race([submitted, aborted]);
         if (!current() || read.signal.aborted) return;
-        const steered = original.delivery === "steer";
-        if (receipt?.clientUserMessageId !== original.id || receipt.turnId !== (steered ? original.turn : "") ||
-            receipt.steered !== steered || receipt.queuedSubmissionId) {
+        const ordinaryEvent = receipt?.[protectedOrdinaryEvent];
+        const steered = original.ordinary ? ordinaryEvent === "steering_added" : original.delivery === "steer";
+        if (receipt?.clientUserMessageId !== original.id || receipt.turnId !== (steered && !original.ordinary ? original.turn : "") ||
+            receipt.steered !== steered || receipt.queuedSubmissionId ||
+            (original.ordinary ? !ordinarySendLabels.has(ordinaryEvent) ||
+              (receipt.queuedSubmissionId !== undefined && receipt.queuedSubmissionId !== "") : ordinaryEvent != null)) {
           show(unknown);
-        } else settle();
+        } else settle(null, ordinaryEvent);
       } catch (error) {
         if (!current()) return;
         if ([401, 403, 404].includes(error.status)) { deliveryCheck = original; clearPreviews(); }
@@ -2415,8 +2465,23 @@
     };
     textarea?.addEventListener("input", () => { draftGeneration++; update(); });
     if (form) bindComposerActions(form, (target, type, listener) => target?.addEventListener(type, listener), {
-      canSubmitFromKeyboard: () => !send.disabled,
-      submit: () => submit(false), queue: () => submit(false, "followUp"),
+      canSubmitFromKeyboard: () => !send.disabled && !ordinaryFrontier(),
+      submit: () => {
+        const selection = ordinaryFrontier();
+        if (!selection) return submit(false);
+        const candidate = {key, selection, generation: draftGeneration, draft: textarea.value};
+        if (!send.disabled && !ordinaryDialog?.open && canConfirmOrdinary(candidate)) {
+          confirmation = candidate;
+          ordinaryDialog.showModal();
+        }
+      },
+      queue: () => submit(false, "followUp"),
+    });
+    ordinaryDialog?.addEventListener("close", () => { if (!ordinaryDialog.open) confirmation = null; });
+    ordinaryDialog?.querySelector("[data-ordinary-send-confirm]")?.addEventListener("click", () => {
+      const candidate = confirmation;
+      closeOrdinary();
+      if (candidate) void submit(false, "", null, null, candidate);
     });
     check.addEventListener("click", () => { void submit(true); });
     const leadPlaceholder = textarea?.placeholder ?? "";
@@ -3955,7 +4020,7 @@
     const older = page.getElementById("load-older");
     const repair = page.getElementById("repair-history");
     let threadID = "", newestStatus = "", sync = null;
-    let historyRead = null, displayedFrontier = "", retryKind = "";
+    let historyRead = null, displayedOffer = null, retryKind = "";
     let newestRead = null, lastCountRefresh = -Infinity, countRefreshPending = false;
     let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, clearLimits = null, stop = null;
     let activeOffers = {}, queueView = null, activitySnapshot = null;
@@ -3981,7 +4046,7 @@
     const planView = mountProtectedPlan({page, browser, assets, request, client, view: composerView,
       key: directKey || scope, currentScope: leadConversation, composer: () => composer});
     const invalidateHistoryOffer = () => {
-      displayedFrontier = "";
+      displayedOffer = null;
       planView?.clear();
       newestFence.abort();
       newestFence = new AbortController();
@@ -4155,7 +4220,8 @@
       const firstActiveInput = active && !cursor && !result.hasOlder && provisionalInput(result.entries[0]) &&
         result.entries.slice(1).every(openToolEntry);
       if (result.legacy || (!active && result.status !== "idle") ||
-          active && (result[protectedSendFrontier] || Object.values(result[protectedPlanOffer] || {}).some(Boolean)) ||
+          active && (result[protectedSendFrontier] || result[protectedOrdinarySend] != null ||
+            Object.values(result[protectedPlanOffer] || {}).some(Boolean)) ||
           result.hasOlder !== (result.olderCursor != null) ||
           (!paging && (result.hasOlder || result.entries.length !== 2)) ||
           (turns && result.entries.length > 100) ||
@@ -4483,7 +4549,7 @@
         // only after the current tagged Newest has passed validation.
         reads.pause(); reads.resume();
         historyRead = null; retryKind = "";
-        displayedFrontier = "";
+        displayedOffer = null;
         planView?.clear();
         history.clear(result.threadId);
       }
@@ -4549,9 +4615,12 @@
           void stop?.read();
         }
         const value = result[protectedSendFrontier];
-        displayedFrontier = result.status === "idle" && paging && !history.gap && typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : "";
+        const ordinary = result[protectedOrdinarySend];
+        displayedOffer = result.status === "idle" && paging && !history.gap &&
+          /^[0-9a-f]{64}$/.test(value || "") && (ordinary == null || ordinary === "1") ?
+          {selection: value, ordinary: ordinary === "1"} : null;
         retryKind = "";
-        planView?.setOffer(result.status === "idle" && !projected ? result[protectedPlanOffer] : null, result.entries);
+        planView?.setOffer(result.status === "idle" && !projected && ordinary == null ? result[protectedPlanOffer] : null, result.entries);
         composer?.update();
         if (!member && (reset || changed.size)) protectedSettings?.refresh();
       }
@@ -4598,7 +4667,7 @@
         retryKind = "";
       } catch (error) {
         if (!samePage()) return;
-        displayedFrontier = "";
+        displayedOffer = null;
         composer?.update();
         if (error.code === "transcript_reset_required") {
           loseHistory(changedHistory.message);
@@ -4668,7 +4737,7 @@
         if (member) return;
         updateGoalActivity?.();
         if (snapshot?.currentState === "working" || snapshot?.currentState === "goals_active") {
-          displayedFrontier = "";
+          displayedOffer = null;
           planView?.clear();
           composer?.update();
         }
@@ -4735,7 +4804,7 @@
             if (changed || denied) composer?.clearPreviews();
             clear(error.status !== 401 && error.status !== 403);
           } else {
-            displayedFrontier = "";
+            displayedOffer = null;
             planView?.clear();
             composer?.update();
           }
@@ -4767,7 +4836,7 @@
       onStateChange: state => {
         if (retired || historyLost) return;
         if (state.status === "offline") {
-          displayedFrontier = "";
+          displayedOffer = null;
           planView?.clear();
           composer?.update();
         }
@@ -4795,7 +4864,8 @@
       composer = mountProtectedDirectComposer({
         page, browser, client, assets, key: directKey, currentScope: current, ownsScope: () => !retired && boundScope(), uploadClient, memberDirect: memberDirectKeys.size > 0,
         hasNewest: () => renderedPage,
-        frontier: () => member ? memberFrontier : displayedFrontier,
+        frontier: () => member ? memberFrontier : displayedOffer?.ordinary ? "" : displayedOffer?.selection || "",
+        ordinaryFrontier: () => !member && displayedOffer?.ordinary ? displayedOffer.selection : "",
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
         consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh,
       });
@@ -4960,8 +5030,8 @@
     clearLimits = mountProtectedLimits({page, browser, assets, request, slug, scope,
       current: currentLeadScope, bound: () => !member && !retired && boundScope(), retire});
     return {sendFrontier: () => {
-      if (!leadConversation()) displayedFrontier = "";
-      return displayedFrontier;
+      if (!leadConversation()) displayedOffer = null;
+      return displayedOffer?.ordinary ? "" : displayedOffer?.selection || "";
     }};
   };
 

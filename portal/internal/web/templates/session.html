@@ -315,6 +315,18 @@
   </dialog>
   {{end}}
   {{template "session-goal-dialog" .}}
+  {{if .ProtectedSend}}
+  <dialog id="ordinary-send-dialog" aria-labelledby="ordinary-send-question" aria-describedby="ordinary-send-race">
+    <form method="dialog">
+      <p id="ordinary-send-question">The last turn failed. Send this as a new message?</p>
+      <p id="ordinary-send-race">If other work starts first, the agent may take it during that turn or queue it.</p>
+      <div class="dialog-actions">
+        <button type="submit" class="quiet" autofocus>Cancel</button>
+        <button type="button" data-ordinary-send-confirm>Send</button>
+      </div>
+    </form>
+  </dialog>
+  {{end}}
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
   <script src="/static/app.js?v=159" defer></script>
