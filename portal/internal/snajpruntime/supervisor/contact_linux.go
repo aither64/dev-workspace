@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"net"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -41,6 +40,7 @@ type contactConnection struct {
 	issued        bool
 	activated     bool
 	releaseIssued bool
+	pendingReply  ircFrame
 	released      bool
 	stopWatch     context.CancelFunc
 	check         func() error
@@ -81,10 +81,9 @@ func (c *contactConnection) healthy() error {
 	})
 }
 
-// An unresolved offer, activation or probe poisons the shared FD 5 exchange.
-// Release owns its receipt separately so an unread timeout can be retried.
 func (c *contactConnection) exchange(ctx context.Context, admit admitIRCEffect, operation, success byte) (byte, error) {
-	if c.writer.channel == nil || c.writer.hasPendingIRC() {
+	writer := c.writer
+	if writer.channel == nil || writer.hasPendingIRC() {
 		return 0, ErrIdentity
 	}
 	frame := c.frame
@@ -93,11 +92,16 @@ func (c *contactConnection) exchange(ctx context.Context, admit admitIRCEffect, 
 	expected[1] = success
 	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
 	defer cancel()
-	issued := false
+	var written, invalidWrite bool
+	write := func(fds ...int) error {
+		err := writeWriterPacket(ctx, writer.channel, frame[:], fds...)
+		written = err == nil
+		invalidWrite = err != nil && !ircControlDelayed(err)
+		return err
+	}
 	issue := func() error {
 		if operation != contactOfferOp {
-			issued = true
-			return writeWriterPacket(ctx, c.writer.channel, frame[:])
+			return write()
 		}
 		return c.withStreams(func(streams []int) error {
 			for role, fd := range streams {
@@ -109,34 +113,53 @@ func (c *contactConnection) exchange(ctx context.Context, admit admitIRCEffect, 
 				binary.LittleEndian.PutUint64(expected[at:at+8], stat.Dev)
 				binary.LittleEndian.PutUint64(expected[at+8:at+16], stat.Ino)
 			}
-			issued, c.issued = true, true
-			return writeWriterPacket(ctx, c.writer.channel, frame[:], streams...)
+			return write(streams...)
 		})
 	}
-	poison := func(err error) (byte, error) {
+	err := issueIRCEffect(ctx, admit, issue)
+	if !written {
+		if invalidWrite {
+			c.fence()
+			closeWriterChannels(writer.channel)
+		}
+		return 0, err
+	}
+	if operation == contactOfferOp {
+		c.issued = true
+	}
+
+	// Reserve the original lane before a read. If the operation is held,
+	// cleanup owns the exact receipt and any resulting transfer.
+	c.pendingReply = expected
+	writer.pendingContactRelease = c
+	var op byte
+	if err == nil {
+		op, err = c.readReply(ctx)
+	}
+	if err != nil {
 		c.fence()
-		closeWriterChannels(c.writer.channel)
-		return 0, err
-	}
-	if err := issueIRCEffect(ctx, admit, issue); err != nil {
-		if issued {
-			return poison(err)
-		}
-		return 0, err
-	}
-	var actual ircFrame
-	n, err := readWriterPacket(ctx, c.writer.channel, actual[:], c.writer.owner)
-	if err == nil && n == len(actual) {
-		if actual == expected {
-			return actual[1], nil
-		}
-		expected = frame
-		expected[1] = contactPendingOp
-		if actual == expected {
-			return actual[1], nil
+		if errors.Is(err, ErrIdentity) || !ircControlDelayed(err) {
+			closeWriterChannels(writer.channel)
 		}
 	}
-	return poison(errors.Join(err, ErrIdentity))
+	if err == nil || !c.issued {
+		writer.pendingContactRelease = nil
+	}
+	return op, err
+}
+
+func (c *contactConnection) readReply(ctx context.Context) (byte, error) {
+	pending := c.frame
+	pending[1] = contactPendingOp
+	expected := c.pendingReply[1]
+	op, err := readIRCControlReply(ctx, c.writer, c.pendingReply, &pending)
+	if op != 0 {
+		c.pendingReply = ircFrame{}
+		if expected == contactAcceptedOp && op == contactPendingOp {
+			c.issued = false // A refused OFFER installed no native transfer.
+		}
+	}
+	return op, err
 }
 
 func (c *contactConnection) release(ctx context.Context) error {
@@ -152,44 +175,50 @@ func (c *contactConnection) release(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
 	defer cancel()
-	frame := c.frame
+	if c.pendingReply[1] != 0 && !c.releaseIssued {
+		_, err := c.readReply(ctx)
+		if errors.Is(err, ErrIdentity) {
+			closeWriterChannels(writer.channel)
+		}
+		if !c.issued {
+			writer.pendingContactRelease = nil
+			c.stopWatch()
+			return err
+		}
+		if err != nil {
+			return err
+		}
+	}
 	if !c.releaseIssued {
-		if err := ctx.Err(); err != nil {
+		frame := c.frame
+		frame[1] = contactReleaseOp
+		if err := writeWriterPacket(ctx, writer.channel, frame[:]); err != nil {
+			if !ircControlDelayed(err) {
+				closeWriterChannels(writer.channel)
+			}
 			return err
 		}
 		c.releaseIssued = true
 		writer.pendingContactRelease = c
-		frame[1] = contactReleaseOp
-		if err := writeWriterPacket(ctx, writer.channel, frame[:]); err != nil {
-			closeWriterChannels(writer.channel)
-			return err
-		}
+		frame[1] = contactReleasedOp
+		c.pendingReply = frame
 	} else if writer.pendingContactRelease != c {
 		return ErrIdentity
 	}
-	var actual ircFrame
-	n, err := readWriterPacket(ctx, writer.channel, actual[:], writer.owner)
-	frame[1] = contactReleasedOp
-	// Only authenticated reads can return a positive count, even if the
-	// context expired after the packet was consumed.
-	if n != len(actual) || actual != frame {
-		var timeout net.Error
-		if n == 0 && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
-			errors.As(err, &timeout) && timeout.Timeout()) {
-			return err // The exact released frame may still be unread.
-		}
-		frame[1] = contactPendingOp
-		if n == len(actual) && actual == frame {
-			writer.pendingContactRelease = nil
-			return ErrIdentity // The native side did not prove closure.
-		}
+	op, err := c.readReply(ctx)
+	switch {
+	case op == contactReleasedOp:
+		writer.pendingContactRelease = nil
+		c.released = true
+		c.stopWatch()
+		return err
+	case op == contactPendingOp:
+		writer.pendingContactRelease = nil
+		return ErrIdentity // The native side did not prove closure.
+	case errors.Is(err, ErrIdentity):
 		closeWriterChannels(writer.channel)
-		return errors.Join(err, ErrIdentity)
 	}
-	writer.pendingContactRelease = nil
-	c.released = true
-	c.stopWatch()
-	return nil
+	return err
 }
 
 func (s *workerServer) handleContact(ctx context.Context, request ContactRequest, fds []int) ContactReply {

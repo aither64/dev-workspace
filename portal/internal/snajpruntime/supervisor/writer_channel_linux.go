@@ -86,7 +86,7 @@ func writeWriterPacket(ctx context.Context, conn *net.UnixConn, body []byte, fds
 		rights = unix.UnixRights(fds...)
 	}
 	n, size, err := conn.WriteMsgUnix(body, rights, nil)
-	if err == nil && (n != len(body) || size != len(rights)) {
+	if (err == nil || n != 0 || size != 0) && (n != len(body) || size != len(rights)) {
 		return io.ErrShortWrite
 	}
 	return err

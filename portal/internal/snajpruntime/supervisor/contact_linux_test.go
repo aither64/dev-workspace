@@ -19,6 +19,8 @@ import (
 )
 
 func TestContactSupervisorExactSocketCustody(t *testing.T) {
+	t.Run("delayed control", testDelayedContactControl)
+
 	scope, _, _ := workerFixture(t)
 	scope.Host.Descriptor.Slug = "2026-12-16-alpha"
 	scope.Host.Descriptor.Incarnation = strings.Repeat("a", 64)
@@ -303,6 +305,143 @@ func TestContactSupervisorExactSocketCustody(t *testing.T) {
 	if err := <-nativeDone; err != nil {
 		t.Fatal(err)
 	}
+}
+
+func testDelayedContactControl(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		command  byte
+		want     byte
+		ack      byte
+		before   bool
+		consumed bool
+		callback bool
+	}{
+		{name: "before issue", command: contactOfferOp, want: contactAcceptedOp, before: true},
+		{name: "accepted offer", command: contactOfferOp, want: contactAcceptedOp, ack: contactAcceptedOp, callback: true},
+		{name: "pending offer", command: contactOfferOp, want: contactAcceptedOp, ack: contactPendingOp},
+		{name: "activated", command: contactActivateOp, want: contactActivatedOp, ack: contactActivatedOp},
+		{name: "consumed ready", command: contactProbeOp, want: contactReadyOp, ack: contactReadyOp, consumed: true},
+		{name: "wrong operation", command: contactProbeOp, want: contactReadyOp, ack: contactActivatedOp},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
+			defer stop()
+			writer, peer := rejoinTestWriter(t, int32(os.Getpid()), "a")
+			writer.paired = true
+			c := &contactConnection{writer: writer, issued: tt.command != contactOfferOp, stopWatch: func() {}}
+			c.frame = writer.frame(1, contactOfferOp, 4, "contact.alpha.zulu/3f46cfabf6f74080a17c829e4f6e0015")
+			defer c.fence()
+			var otherEnds []int
+			defer func() { closeContactFDs(otherEnds) }()
+			for range 2 {
+				pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.streams = append(c.streams, pair[0])
+				otherEnds = append(otherEnds, pair[1])
+			}
+			attempt, cancel := context.WithCancel(ctx)
+			defer cancel()
+			op, err := c.exchange(attempt, func(step context.Context, issue func() error) error {
+				if tt.before {
+					cancel()
+				}
+				err := issue()
+				cancel()
+				if tt.callback {
+					return step.Err()
+				}
+				return err
+			}, tt.command, tt.want)
+			if op != 0 || !errors.Is(err, context.Canceled) || !writerChannelOpen(writer.channel) {
+				t.Fatalf("delayed exchange reported success or poisoned the shared writer: op=%d err=%v", op, err)
+			}
+			if tt.before {
+				if writer.hasPendingIRC() || c.issued {
+					t.Fatal("unissued cancellation reserved a writer")
+				}
+				rejoinTestNoPacket(t, peer)
+				return
+			}
+			request, rights, eof := rejoinTestReceiveFrame(t, ctx, peer)
+			want := c.frame
+			want[1] = tt.command
+			if eof || request != want || c.healthy() == nil || writer.pendingContactRelease != c {
+				t.Fatal("wrong request, live Contact streams or missing original receipt reservation")
+			}
+			if tt.command == contactOfferOp {
+				request = rejoinTestAcceptOffer(t, request, rights)
+			}
+			var run ircRoomCommand
+			if err := run.exchange(ctx, writer, 0, ircRun, ircRunning, "team/fixture", nil); !errors.Is(err, ErrIdentity) || run.issued {
+				t.Fatalf("second caller crossed the outstanding receipt: %v", err)
+			}
+			if err := c.release(attempt); !errors.Is(err, context.Canceled) || writer.pendingContactRelease != c {
+				t.Fatalf("empty wait forgot the original receipt: %v", err)
+			}
+			rejoinTestNoPacket(t, peer)
+			reply := request
+			reply[1] = tt.ack
+			if tt.ack == contactPendingOp {
+				reply = c.frame
+				reply[1] = tt.ack
+			}
+			if err := writeWriterPacket(ctx, peer, reply[:]); err != nil {
+				t.Fatal(err)
+			}
+			if tt.consumed {
+				late := &expireAfterWriterRead{Context: ctx}
+				if got, err := c.readReply(late); got != tt.ack || !errors.Is(err, context.DeadlineExceeded) ||
+					c.pendingReply != (ircFrame{}) || writer.pendingContactRelease != c {
+					t.Fatalf("authenticated late reply was lost or authorized another step: %d %v", got, err)
+				}
+			}
+			if tt.ack == contactPendingOp || tt.ack != tt.want {
+				err := c.release(ctx)
+				if tt.ack == contactPendingOp {
+					if err != nil || c.issued || writer.hasPendingIRC() {
+						t.Fatalf("exact pending offer did not prove no transfer: %v", err)
+					}
+					rejoinTestNoPacket(t, peer)
+				} else if !errors.Is(err, ErrIdentity) || writerChannelOpen(writer.channel) {
+					t.Fatalf("wrong late operation escaped the identity fence: %v", err)
+				}
+				return
+			}
+			done := make(chan error, 1)
+			go func() { done <- c.release(ctx) }()
+			release := c.frame
+			release[1] = contactReleaseOp
+			if err := readIRCFrame(ctx, &ircWriter{owner: writer.owner, channel: peer}, release); err != nil {
+				t.Fatal("exact release did not follow the original receipt", err)
+			}
+			release[1] = contactReleasedOp
+			if err := writeWriterPacket(ctx, peer, release[:]); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil || !c.released || writer.hasPendingIRC() || !writer.paired || !writerChannelOpen(writer.channel) {
+				t.Fatalf("exact cleanup lost the established writer: %v", err)
+			}
+			rejoinTestNoPacket(t, peer)
+		})
+	}
+}
+
+// The read checks cancellation before receiving and again after validating
+// the kernel's credentials. Expire exactly at the second check.
+type expireAfterWriterRead struct {
+	context.Context
+	checked bool
+}
+
+func (c *expireAfterWriterRead) Err() error {
+	if c.checked {
+		return context.DeadlineExceeded
+	}
+	c.checked = true
+	return nil
 }
 
 func TestContactSupervisorReleaseRejectsUnprovedClosure(t *testing.T) {

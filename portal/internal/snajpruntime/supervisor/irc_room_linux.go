@@ -67,6 +67,7 @@ type ircRoom struct {
 	streamMu     sync.Mutex
 	cut          bool
 	recovering   atomic.Bool
+	heldPeer     string // written under mutation and streamMu, observed by the watch
 }
 
 func (r *ircRoom) cutStreams() {
@@ -97,6 +98,12 @@ func (r *ircRoom) forget(address string) {
 	r.streamMu.Lock()
 	defer r.streamMu.Unlock()
 	delete(r.pairs, address)
+}
+
+func (r *ircRoom) holdPeer(address string) {
+	r.streamMu.Lock()
+	defer r.streamMu.Unlock()
+	r.heldPeer = address
 }
 
 // Never send a second command over a channel where the first exact reply may
@@ -348,7 +355,7 @@ func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, a
 ) error {
 	index := slices.IndexFunc(room.grant.Owners[1:], func(owner IRCRoomOwner) bool { return owner.Ref.Member == address })
 	previous := room.pairs[address]
-	if index < 0 || room.running && previous == nil {
+	if index < 0 || room.running && (previous == nil || room.heldPeer != "" && room.heldPeer != address) {
 		return ErrIdentity
 	}
 	var checkClient func(context.Context) error
@@ -359,13 +366,25 @@ func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, a
 		if err := issueIRCEffect(ctx, admit, ctx.Err); err != nil {
 			return err
 		}
-		if err := previous.release(ctx); err != nil {
-			if room.running && previous.releaseInvalid {
-				s.fenceIncompleteIRCRoom(room, address)
+		if room.running {
+			if lead := s.ircWriters["lead"]; lead.pendingContactRelease != nil {
+				if err := lead.pendingContactRelease.release(ctx); err != nil {
+					return err
+				}
+			}
+		}
+		if err := previous.releasePair(ctx, room.running); err != nil {
+			if room.running {
+				if previous.releaseInvalid {
+					s.fenceIncompleteIRCRoom(room, address)
+				} else {
+					room.holdPeer(address)
+				}
 			}
 			return err
 		}
 		if room.running {
+			room.holdPeer("")
 			// Keep the released pair as the retry witness until its
 			// replacement has reached a provable transfer boundary.
 			checkClient = func(ctx context.Context) error {
@@ -398,6 +417,7 @@ func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, a
 		if attempted.rejoinHeld && room.live() && room.drain() == nil {
 			// A later pass must admit the same room and consume the
 			// exact accepted sides before offering another pair.
+			room.holdPeer(address)
 			return err
 		}
 		// An interrupted descriptor transfer can retire the host control.
@@ -432,6 +452,9 @@ func (s *workerServer) reconnectIRCRoomPeer(room *ircRoom, request IRCWireReques
 	}
 	for _, owner := range room.grant.Owners[1:] {
 		address := owner.Ref.Member
+		if room.heldPeer != "" && room.heldPeer != address {
+			continue
+		}
 		if pair := room.pairs[address]; pair != nil && !pair.streamsLive() && writerChannelOpen(controls[address]) {
 			if !room.recovering.CompareAndSwap(false, true) {
 				return
@@ -639,6 +662,13 @@ func (s *workerServer) releaseIRCRoom(ctx context.Context, room *ircRoom) error 
 		if err := command.exchange(ctx, s.ircWriters[address], side, ircRun, ircRunning, room.grant.Endpoint, nil); err != nil {
 			return err
 		}
+	}
+	if address := room.heldPeer; address != "" {
+		if err := room.pairs[address].releasePair(ctx, true); err != nil {
+			return err
+		}
+		room.forget(address)
+		room.holdPeer("")
 	}
 	for _, member := range room.grant.Owners[1:] {
 		if pair := room.pairs[member.Ref.Member]; pair != nil {

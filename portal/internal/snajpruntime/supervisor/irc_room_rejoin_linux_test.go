@@ -22,17 +22,24 @@ import (
 func TestRunningIRCRoomHoldsDroppedPeerWithoutLosingRoom(t *testing.T) {
 	for _, mode := range []string{"before allocation", "before first offer", "after exact host acceptance",
 		"after both accepts", "after host activation", "after both activations",
-		"uncertain reply", "watch invalidated", "watch invalidated during idle observation"} {
+		"unread host offer", "unread client offer", "unread host activation", "unread client activation",
+		"ordered lifecycle release", "shared contact receipt", "wrong late reply", "uncertain reply", "watch invalidated", "watch invalidated during idle observation"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 			defer stop()
 			lead, leadPeer := rejoinTestWriter(t, int32(os.Getpid()), "a")
 			member, memberPeer := rejoinTestWriter(t, int32(os.Getpid())+1, "b")
+			siblingWriter, _ := rejoinTestWriter(t, int32(os.Getpid())+2, "c")
 			denied := map[string]int{"before allocation": 2, "before first offer": 3,
 				"after exact host acceptance": 4, "after both accepts": 5,
-				"after host activation": 6, "after both activations": 7, "watch invalidated": 4}[mode]
+				"after host activation": 6, "after both activations": 7, "watch invalidated": 4, "shared contact receipt": 4}[mode]
+			lateAt := map[string]int{"unread host offer": 3, "unread client offer": 4,
+				"unread host activation": 5, "unread client activation": 6, "wrong late reply": 3,
+				"ordered lifecycle release": 3}[mode]
+			attempt, cancelAttempt := context.WithCancel(ctx)
+			defer cancelAttempt()
 			var joinClient func()
-			if denied >= 5 {
+			if denied >= 5 || lateAt != 0 && mode != "wrong late reply" && mode != "ordered lifecycle release" {
 				joinClient = rejoinTestStartClient(t, ctx, member, memberPeer)
 			}
 			old := &ircPair{writers: [2]*ircWriter{lead, member}, cut: true,
@@ -49,18 +56,20 @@ func TestRunningIRCRoomHoldsDroppedPeerWithoutLosingRoom(t *testing.T) {
 			}
 			const endpoint = "team/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 			var watchErr error
-			room := &ircRoom{watch: ctx, stop: stop, running: true, hostAttached: true,
+			life, stopRoom := context.WithCancel(ctx)
+			defer stopRoom()
+			room := &ircRoom{watch: life, stop: stopRoom, running: true, hostAttached: true,
 				generation: strings.Repeat("a", 32), drain: func() error { return watchErr },
 				pairs: map[string]*ircPair{"implementer0": old, "implementer1": sibling},
 				grant: IRCRoomGrant{Endpoint: endpoint, Owners: []IRCRoomOwner{
 					{Ref: WorkerRequestRef{Member: "lead"}, Owner: lead.owner},
 					{Ref: WorkerRequestRef{Member: "implementer0"}, Owner: member.owner},
-					{Ref: WorkerRequestRef{Member: "implementer1"}},
+					{Ref: WorkerRequestRef{Member: "implementer1"}, Owner: siblingWriter.owner},
 				}},
 			}
 			fences := 0
 			s := &workerServer{teamContext: ctx, ircRoom: room, ircWriters: map[string]*ircWriter{
-				"lead": lead, "implementer0": member,
+				"lead": lead, "implementer0": member, "implementer1": siblingWriter,
 			}, team: &TeamAuthority{RoomIRC: IRCRoomAuthority{
 				Fence: func(context.Context, Observation, IRCWireRequest) error {
 					fences++
@@ -83,6 +92,20 @@ func TestRunningIRCRoomHoldsDroppedPeerWithoutLosingRoom(t *testing.T) {
 				}
 				return ctx.Err()
 			}
+			var contact *contactConnection
+			if mode == "shared contact receipt" {
+				contact = &contactConnection{writer: lead, issued: true, stopWatch: func() {}}
+				contact.frame = lead.frame(0, contactReadyOp, 7, "contact.alpha.zulu/3f46cfabf6f74080a17c829e4f6e0015")
+				contact.pendingReply = contact.frame
+				lead.pendingContactRelease = contact
+				released := contact.frame
+				released[1] = contactReleasedOp
+				for _, response := range []ircFrame{contact.frame, released} {
+					if err := writeWriterPacket(ctx, leadPeer, response[:]); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			var offer, accepted ircFrame
 			admission := func() admitIRCEffect {
 				calls := 0
@@ -97,20 +120,33 @@ func TestRunningIRCRoomHoldsDroppedPeerWithoutLosingRoom(t *testing.T) {
 					if err := issue(); err != nil {
 						return err
 					}
+					if calls == 2 && contact != nil {
+						want := contact.frame
+						want[1] = contactReleaseOp
+						if !contact.released || lead.hasPendingIRC() ||
+							readIRCFrame(ctx, &ircWriter{owner: lead.owner, channel: leadPeer}, want) != nil {
+							t.Fatal("repair did not settle the earlier Contact before offering")
+						}
+					}
+					if calls == lateAt {
+						cancelAttempt()
+					}
 					if calls == 3 {
 						offer, accepted = rejoinTestReceiveOffer(t, ctx, leadPeer)
-						if mode == "uncertain reply" {
+						if mode == "uncertain reply" || mode == "wrong late reply" {
 							accepted[1] = ircActivated
 						}
-						return writeWriterPacket(ctx, leadPeer, accepted[:])
+						if calls != lateAt {
+							return writeWriterPacket(ctx, leadPeer, accepted[:])
+						}
 					}
-					if calls == 5 && denied >= 6 {
+					if calls == 5 && (denied >= 6 || lateAt >= 5) {
 						return rejoinTestAcknowledgeActivate(ctx, lead, leadPeer, offer)
 					}
 					return nil
 				}
 			}
-			if err := s.attachIRCRoomMember(ctx, room, "implementer0", admission(), checkIdle); err == nil {
+			if err := s.attachIRCRoomMember(attempt, room, "implementer0", admission(), checkIdle); err == nil {
 				t.Fatal("incomplete replacement reported attached")
 			}
 			if mode == "uncertain reply" || strings.HasPrefix(mode, "watch invalidated") {
@@ -124,7 +160,71 @@ func TestRunningIRCRoomHoldsDroppedPeerWithoutLosingRoom(t *testing.T) {
 				!writerChannelOpen(lead.channel) || !writerChannelOpen(member.channel) {
 				t.Fatalf("admission hold lost a live room or the dropped peer witness (held=%t fences=%d)", held != nil, fences)
 			}
-			if denied < 4 {
+			if lateAt != 0 {
+				side := (lateAt - 3) % 2
+				if held.writers[side].pendingRelease != held || room.heldPeer != "implementer0" || !writerChannelOpen(siblingWriter.channel) {
+					t.Fatal("late reply lost its exact dropped-peer reservation")
+				}
+				for _, stream := range sibling.streams {
+					if n, err := unix.Write(stream[0], []byte{'s'}); n != 1 || err != nil {
+						t.Fatalf("sibling stopped sending during the hold: %v", err)
+					}
+					var got [1]byte
+					if n, err := unix.Read(stream[1], got[:]); n != 1 || err != nil || got[0] != 's' {
+						t.Fatalf("sibling lost traffic during the hold: %v", err)
+					}
+				}
+				if err := s.attachIRCRoomMember(ctx, room, "implementer1", func(context.Context, func() error) error {
+					t.Fatal("a second dropped peer overtook the outstanding receipt")
+					return nil
+				}, checkIdle); !errors.Is(err, ErrIdentity) {
+					t.Fatal("second peer was not held", err)
+				}
+				if lateAt == 3 {
+					if err := held.releasePair(attempt, true); !errors.Is(err, context.Canceled) || lead.pendingRelease != held {
+						t.Fatal("empty wait lost the host reservation", err)
+					}
+					rejoinTestNoPacket(t, leadPeer)
+					if err := writeWriterPacket(ctx, leadPeer, accepted[:]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "ordered lifecycle release" {
+					// Put another pair first after the reservation has been
+					// established. Its shared lead cannot overtake the held reply.
+					sibling.writers = [2]*ircWriter{lead, siblingWriter}
+					sibling.releaseIssued = [2]bool{true, true}
+					sibling.releaseProved = [2]bool{true, true}
+					room.grant.Owners[1], room.grant.Owners[2] = room.grant.Owners[2], room.grant.Owners[1]
+					peerRelease := offer
+					peerRelease[1] = ircReleased
+					hostRelease := lead.frame(0, ircReleased, 0, endpoint)
+					for _, response := range []ircFrame{peerRelease, hostRelease} {
+						if err := writeWriterPacket(ctx, leadPeer, response[:]); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := s.releaseIRCRoom(ctx, room); err != nil || !room.released || sibling.streamsLive() || lead.hasPendingIRC() {
+						t.Fatalf("lifecycle did not settle the held peer first: %v", err)
+					}
+					for _, request := range []ircFrame{peerRelease, hostRelease} {
+						request[1] = ircRelease
+						if err := readIRCFrame(ctx, &ircWriter{owner: lead.owner, channel: leadPeer}, request); err != nil {
+							t.Fatal("lifecycle release order was wrong", err)
+						}
+					}
+					rejoinTestNoPacket(t, leadPeer)
+					rejoinTestNoPacket(t, memberPeer)
+					return
+				}
+				if mode == "wrong late reply" {
+					if err := s.attachIRCRoomMember(ctx, room, "implementer0", admission(), checkIdle); !errors.Is(err, ErrIdentity) ||
+						room.live() || sibling.streamsLive() || fences != 1 {
+						t.Fatal("wrong late reply failed to fence the cohort", err)
+					}
+					return
+				}
+			} else if denied < 4 {
 				return
 			}
 
@@ -161,9 +261,13 @@ func TestRunningIRCRoomHoldsDroppedPeerWithoutLosingRoom(t *testing.T) {
 				return nil
 			}, checkIdle)
 			if joinClient != nil {
+				wantMemberTransfer := uint64(2)
+				if lateAt == 3 {
+					wantMemberTransfer = 1
+				}
 				if pair := room.pairs["implementer0"]; err != nil || pair == held || !pair.streamsLive() ||
 					!room.live() || room.pairs["implementer1"] != sibling || !sibling.streamsLive() ||
-					fences != 0 || !room.running || lead.transfer != 2 || member.transfer != 2 {
+					fences != 0 || !room.running || lead.transfer != 2 || member.transfer != wantMemberTransfer {
 					t.Fatalf("exact cleanup did not reattach the same seat without affecting the room: %v", err)
 				}
 				rejoinTestNoPacket(t, leadPeer)
