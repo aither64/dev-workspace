@@ -613,7 +613,8 @@ func snajpagentArchiveDirectSequence(ref agentbackend.ConversationRef, lead sess
 	}
 	intent := snajpagentDirectIntent{Recipient: ref, BrowserID: row.Key.ExternalID, Text: row.Intent.Wire,
 		Selection: row.Intent.Selection, Frontier: sessionview.DirectWatermark(row.Intent.Frontier),
-		ProtectedDirectRevision: detail.ProtectedDirectRevision, Files: detail.Files, PlanContext: detail.PlanContext}
+		ProtectedDirectRevision: detail.ProtectedDirectRevision, Files: detail.Files, PlanContext: detail.PlanContext,
+		Ordinary: detail.Protocol == inputdelivery.ManagedOrdinarySubmitProtocol}
 	delivery := snajpagentDirectDelivery{intent: intent, key: row.Key, admission: proof,
 		access: snajpagentDirectAccess{Owner: lead.Owner}}
 	want := delivery.reservation(id, row.Intent.ControllerGeneration)
@@ -627,6 +628,11 @@ func snajpagentArchiveDirectSequence(ref agentbackend.ConversationRef, lead sess
 	}
 	if !reflect.DeepEqual(want.Intent, row.Intent) || *want.Claim != *row.Claim {
 		return 0, nil, false
+	}
+	if intent.Ordinary {
+		receipt, matched, err := snajpagentSavedOrdinaryReceipt(row)
+		return receipt.Sequence, nil, matched && err == nil &&
+			(receipt.Status == sessionview.Committed || receipt.Status == sessionview.Rejected || receipt.Status == sessionview.Discarded)
 	}
 	owner := sessionview.Identity{SessionID: lead.Owner.SessionID, InstanceID: lead.Owner.InstanceID}
 	var guard []string

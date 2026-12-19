@@ -17,6 +17,7 @@ import (
 
 type snajpagentDirectPin struct {
 	snapshot ownerlaunch.JournalSnapshot
+	journal  *ownerlaunch.JournalPin
 	initial  sessionview.State
 	observe  func(context.Context) (sessionview.State, error)
 	close    func()
@@ -37,7 +38,7 @@ func openSnajpagentDirectPin(ctx context.Context, dotdir, executable string, own
 		pin.Close()
 		return snajpagentDirectPin{}, err
 	}
-	return snajpagentDirectPin{snapshot: snapshot, initial: state, observe: pin.RecheckState, close: pin.Close}, nil
+	return snajpagentDirectPin{snapshot: snapshot, journal: pin, initial: state, observe: pin.RecheckState, close: pin.Close}, nil
 }
 
 // snajpagentDirectLive holds one attempt's pin and exclusive local ownership
@@ -155,6 +156,16 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if err := check(ctx); err != nil {
 		return zero, err
 	}
+	var ordinary snajpagentOrdinaryAdmission
+	if intent.Ordinary {
+		if issue.ordinary == nil || pin.initial.ProtectedDirectRevision != "" {
+			return zero, errSnajpagentDirectBeforeEffect
+		}
+		ordinary, err = issue.ordinary(ctx, pin, issue.ordinaryStore)
+		if err != nil {
+			return zero, errors.Join(errSnajpagentDirectBeforeEffect, err)
+		}
+	}
 	client, peer, err := native.connect(ctx, dotdir, executable, lead.Owner, group)
 	if err != nil {
 		return zero, err
@@ -164,7 +175,11 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 			_ = client.Close()
 		}
 	}()
-	if client.Identity() != id || !client.Supports(sessionview.DirectSubmitCapability) || !client.Supports("receipts") {
+	capability := sessionview.DirectSubmitCapability
+	if intent.Ordinary {
+		capability = "submit"
+	}
+	if client.Identity() != id || !client.Supports(capability) || !client.Supports("receipts") {
 		return zero, sessionview.ErrUnsupported
 	}
 	authBound := lead.Spec.Worker.NativeTeamFallback || lead.Spec.Worker.NativeDirect
@@ -217,6 +232,9 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		}
 		return zero, err
 	}
+	if intent.Ordinary && !ordinary.matchesController(controller) {
+		return zero, errSnajpagentDirectBeforeEffect
+	}
 	ready := func(ctx context.Context) error {
 		current, err := openLead(ctx)
 		if err != nil || !reflect.DeepEqual(current, lead) {
@@ -239,6 +257,17 @@ func (l snajpagentDirectLive) close() {
 }
 
 func (l snajpagentDirectLive) admit(ctx context.Context, request sessionview.DirectRequest) error {
+	if err := l.admitInput(ctx, request.Watermark, request.Owner, request.ProtectedDirectRevision); err != nil {
+		return err
+	}
+	receipt, err := l.client.LookupDirectReceipt(ctx, request)
+	if err != nil || receipt != (sessionview.DirectReceipt{Request: request, Status: sessionview.Unknown}) {
+		return errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	return l.checkAction(ctx)
+}
+
+func (l snajpagentDirectLive) admitInput(ctx context.Context, frontier sessionview.DirectWatermark, owner sessionview.Identity, revision string) error {
 	if err := l.checkAction(ctx); err != nil {
 		return err
 	}
@@ -251,20 +280,10 @@ func (l snajpagentDirectLive) admit(ctx context.Context, request sessionview.Dir
 	if idle == nil {
 		idle = snajpagentDirectIdle
 	}
-	if err != nil || !idle(state, request.Watermark, request.Owner) ||
+	if err != nil || !idle(state, frontier, owner) ||
 		state.GoalPolicy != initial.GoalPolicy ||
-		state.ActiveGoals.GoalSetRevision != initial.ActiveGoals.GoalSetRevision || state.ProtectedDirectRevision != request.ProtectedDirectRevision ||
+		state.ActiveGoals.GoalSetRevision != initial.ActiveGoals.GoalSetRevision || state.ProtectedDirectRevision != revision ||
 		state.Provider != initial.Provider || state.Model != initial.Model || state.Effort != initial.Effort {
-		return errors.Join(sessionlaunch.ErrHeld, err)
-	}
-	if err := l.checkAction(ctx); err != nil {
-		return err
-	}
-	// This is an absence check and a responsive-socket check. The exclusive
-	// local pair stays bound until detach or teardown. Typed SubmitDirect
-	// checks that same client and generation again at the actual effect.
-	receipt, err := l.client.LookupDirectReceipt(ctx, request)
-	if err != nil || receipt != (sessionview.DirectReceipt{Request: request, Status: sessionview.Unknown}) {
 		return errors.Join(sessionlaunch.ErrHeld, err)
 	}
 	return l.checkAction(ctx)
