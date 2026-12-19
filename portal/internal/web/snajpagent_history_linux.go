@@ -1852,6 +1852,7 @@ func (w *snajpagentHistoryTransport) WriteHeader(status int) {
 	}
 	if status != http.StatusOK {
 		w.Header().Del(snajpagentPublicHistoryHeader)
+		w.Header().Del(snajpagentHistoryQueueOriginsHeader)
 	}
 	if !w.single {
 		w.startPublication()
@@ -2541,8 +2542,12 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}
 	}
 	historyPage.publish = func(newest bool, page *backend.TranscriptPage) error {
+		var queueOrigins string
 		if annotated != nil && !publicProjection {
 			s.snajpagentHistoryAttachments(ctx, grant, lead, continuity, annotated.rows, page)
+			if mounted {
+				queueOrigins = s.snajpagentHistoryQueueOrigins(ctx, grant, lead, writerContinuity, pinned, page)
+			}
 		}
 
 		var stopCut stop.Settled
@@ -2800,6 +2805,9 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				_, err := lead.admit(ctx, scope)
 				return err
 			}
+		}
+		if queueOrigins != "" {
+			bindSnajpagentHistoryQueueOrigins(transport, queueOrigins, s.config.SnajpagentNew.CheckOperator)
 		}
 		unlockPublication = runtime.publication.RUnlock
 		publish = true
