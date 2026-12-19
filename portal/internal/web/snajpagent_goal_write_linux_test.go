@@ -17,23 +17,28 @@ func TestSnajpagentGoalEditUsesCompleteObjectiveProof(t *testing.T) {
 	goal := strings.Repeat("1", 32)
 	policy := sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyActive, Generation: 1, Enabled: true}
 	for _, tc := range []struct {
-		name       string
-		incomplete bool
-		withdraw   int
+		name                 string
+		incomplete           bool
+		withdraw             int
+		revokeWriteOnRelease bool
 	}{
 		{name: "complete proof released before issue"},
 		{name: "incomplete proof holds before reserve", incomplete: true},
 		{name: "proof withdrawn before reserve", withdraw: 1},
 		{name: "proof withdrawn after bind", withdraw: 2},
+		{name: "write revoked when releasing proof", revokeWriteOnRelease: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := snajpagentGoalFixture()
 			d.managed = true
+			var releases atomic.Int32
 			d.write = func(ctx context.Context, _ backend.Identity, _ sessionview.State, _ backend.GoalAction) error {
+				if tc.revokeWriteOnRelease && releases.Load() != 0 {
+					return backend.ErrGoalUnavailable
+				}
 				return ctx.Err()
 			}
 			var reads, checks, publications int
-			var releases atomic.Int32
 			d.publish = func(ctx context.Context, _ backend.Identity) error {
 				publications++
 				return ctx.Err()
@@ -97,7 +102,7 @@ func TestSnajpagentGoalEditUsesCompleteObjectiveProof(t *testing.T) {
 				}
 				if err := w.exchange(initialInputFrame{"type": "commit", "generation": 3}, initialInputFrame{
 					"type": "bound", "generation": 3, "unrouted_drafts": false,
-				}); err != nil || tc.withdraw == 2 {
+				}); err != nil || tc.withdraw == 2 || tc.revokeWriteOnRelease {
 					if err != nil {
 						return err
 					}
@@ -135,7 +140,7 @@ func TestSnajpagentGoalEditUsesCompleteObjectiveProof(t *testing.T) {
 			if reads != 1 || tc.incomplete && releases.Load() != 0 || !tc.incomplete && releases.Load() != 1 {
 				t.Fatalf("objective proof lifetime: reads=%d releases=%d", reads, releases.Load())
 			}
-			if tc.incomplete || tc.withdraw != 0 {
+			if tc.incomplete || tc.withdraw != 0 || tc.revokeWriteOnRelease {
 				if err != backend.ErrGoalUnavailable || result.ID != "" || publications != 0 {
 					t.Fatalf("unproved edit: result=%+v error=%v publications=%d", result, err, publications)
 				}

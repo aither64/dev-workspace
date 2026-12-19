@@ -110,9 +110,14 @@ func (d snajpagentGoalDirectory) MutateGoalDirectory(ctx context.Context, id bac
 	if err != nil || permit(ctx) != nil || objective.check != nil && objective.check(ctx) != nil {
 		return zero, backend.ErrGoalUnavailable
 	}
-	// The edit may advance the goal revision. Its receipt uses the existing
-	// publication admission, independent of the now consumed read proof.
-	objective.release()
+	if change.Action == backend.GoalEdit {
+		// Release the objective proof before the edit advances the goal revision,
+		// then recheck the write and field permissions before dispatch.
+		objective.release()
+		if err := permit(ctx); err != nil {
+			return zero, err
+		}
+	}
 	receipt, err := issueSnajpagentGoal(ctx, read.client, controller, request, d.connect, read.check)
 	if err != nil {
 		if errors.Is(err, sessionview.ErrInvalidInput) || errors.Is(err, sessionview.ErrUnsupported) {
