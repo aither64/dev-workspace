@@ -20,7 +20,7 @@ func (s *Server) dispatchSnajpagentNavigation(w http.ResponseWriter, r *http.Req
 	bookmark := route == "file/download"
 	switch route {
 	case "details":
-		if r.URL.RawQuery != "section=repositories" {
+		if r.URL.RawQuery != "section=repositories" && r.URL.RawQuery != "section=repository-count" {
 			return false
 		}
 	case "provider-limits":
@@ -39,6 +39,11 @@ func (s *Server) dispatchSnajpagentNavigation(w http.ResponseWriter, r *http.Req
 			(r.Method == http.MethodGet || post && route == "repository-comparison"),
 		func(writer http.ResponseWriter, request *http.Request, summary *session.Summary, scope string, lead *snajpagentHistoryLead) {
 			if route == "details" {
+				if request.URL.RawQuery == "section=repository-count" {
+					count := s.snajpagentRepositoryCount(request.Context(), summary)
+					s.writeJSON(writer, http.StatusOK, map[string]any{"conversationScope": scope, "repositoryCountSnapshot": count})
+					return
+				}
 				s.snajpagentRepositories(writer, request, summary, scope)
 				return
 			}

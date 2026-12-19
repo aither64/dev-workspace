@@ -692,7 +692,7 @@
 {{end}}
 
 {{define "session-tab-repositories"}}
-        <a id="session-tab-repositories" class="tab" href="#repositories" role="tab" aria-selected="false" aria-controls="repositories" data-session-tab="repositories" title="Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}" aria-label="Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}"><span class="rail-icon" aria-hidden="true">⌘</span><span class="rail-label">Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}</span></a>
+        <a id="session-tab-repositories" class="tab" href="#repositories" role="tab" aria-selected="false" aria-controls="repositories" data-session-tab="repositories"{{if .ProtectedLead}} data-repository-count-known="{{.RepositoryCount.Known}}" data-repository-count-value="{{.RepositoryCount.Value}}"{{end}} title="Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}" aria-label="Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}"><span class="rail-icon" aria-hidden="true">⌘</span><span class="rail-label">Repositories{{if .ProtectedLead}} ({{.RepositoryCount.Display}}){{end}}</span></a>
 {{end}}
 
 {{define "session-tab-files"}}
