@@ -2,14 +2,151 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
 
 	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
+
+func TestSnajpagentOrdinaryAdmissionAfterEarlierOrdinary(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     sessionview.ReceiptStatus
+		generation uint64
+		sequence   uint64
+		edit       func(*inputdelivery.ManagedAttempt)
+		gap        bool
+		wantHeld   bool
+	}{
+		{name: "accepted", status: sessionview.Committed, generation: 7, sequence: 11},
+		{name: "refused", status: sessionview.Rejected, generation: 7},
+		{name: "discarded", status: sessionview.Discarded, generation: 7},
+		{name: "pending", status: sessionview.Pending, generation: 7, wantHeld: true},
+		{name: "issued-without-reply", generation: 7, wantHeld: true},
+		{name: "after-candidate-generation", status: sessionview.Rejected, generation: 9, wantHeld: true},
+		{name: "effect-crosses-candidate", status: sessionview.Committed, generation: 7, sequence: 22, wantHeld: true},
+		{name: "wrong-candidate-cut", status: sessionview.Rejected, generation: 7, wantHeld: true,
+			edit: func(row *inputdelivery.ManagedAttempt) {
+				row.Intent.Frontier.Sequence = 20
+				row.Intent.Frontier.End = 200
+			}},
+		{name: "crossed-issuer", status: sessionview.Rejected, generation: 7, wantHeld: true,
+			edit: func(row *inputdelivery.ManagedAttempt) { row.Claim.InstanceID = fmt.Sprintf("%032x", 123) }},
+		{name: "crossed-intent-incarnation", status: sessionview.Rejected, generation: 7, wantHeld: true,
+			edit: func(row *inputdelivery.ManagedAttempt) { row.Intent.Incarnation = planDigest("another conversation") }},
+		{name: "later-generation-gap", status: sessionview.Committed, generation: 7, sequence: 11, gap: true, wantHeld: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSnajpagentDirectFixture(t)
+			ctx := t.Context()
+			ref, owner := f.claim.Recipient, f.claim.Owner
+			lead := &snajpagentHistoryLead{
+				audience: snajpagentHistoryAudience{handle: agentbackend.ExecutionHandle{Conversation: ref},
+					receiptSHA256: planDigest("fixture receipt")},
+				custody: sessionlaunch.LeadCustody{Owner: owner},
+				receipt: snajpagentCreationReceipt{ReceiptID: planDigest("fixture receipt id")},
+			}
+			lead.originalBinding.Revision = 3
+			cut := func(seq uint64) history.Watermark {
+				return history.Watermark{Sequence: seq, End: seq * 10, SHA256: planDigest(fmt.Sprintf("fixture cut %d", seq))}
+			}
+			bound := cut(30)
+			err := f.withManagedStore(ctx, true, func(_ *os.File, store *inputdelivery.ManagedStore) error {
+				save := func(index, generation uint64, frontier history.Watermark, status sessionview.ReceiptStatus,
+					event string, sequence uint64, ordinary bool, edit func(*inputdelivery.ManagedAttempt)) {
+					t.Helper()
+					key, intent := f.key(), f.intent
+					key.ExternalID = fmt.Sprintf("00000000-0000-4000-8000-%012x", index)
+					intent.BrowserID, intent.Ordinary = key.ExternalID, ordinary
+					intent.Frontier = sessionview.DirectWatermark(frontier)
+					delivery := snajpagentDirectDelivery{key: key, intent: intent,
+						access: snajpagentDirectAccess{Owner: owner},
+						admission: SnajpagentReceiptAdmission{ExpectedReceiptID: lead.receipt.ReceiptID,
+							ExpectedReceiptSHA256: lead.audience.receiptSHA256}}
+					id := fmt.Sprintf("%032x", index)
+					row := delivery.reservation(id, generation)
+					if edit != nil {
+						edit(&row)
+					}
+					issued := row
+					issued.InputIssued = true
+					var proof inputdelivery.ManagedInputProof
+					var err error
+					switch {
+					case status == "":
+					case ordinary:
+						proof, err = snajpagentOrdinaryInputProof(row, sessionview.Receipt{
+							RequestID: id, Status: status, Event: event, Sequence: sequence,
+						})
+					default:
+						request, requestErr := delivery.directRequest(row, sessionview.Identity{
+							SessionID: owner.SessionID, InstanceID: owner.InstanceID,
+						})
+						if requestErr != nil {
+							t.Fatal(requestErr)
+						}
+						proof, err = snajpagentDirectProof(sessionview.DirectReceipt{
+							Request: request, Scoped: true, Status: status, Event: event, Sequence: sequence,
+						}, request)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					persist := func(prior *inputdelivery.ManagedAttempt, next inputdelivery.ManagedAttempt) {
+						t.Helper()
+						if saved, err := store.CAS(ctx, prior, next,
+							func(ctx context.Context, _ inputdelivery.ManagedAttempt) error { return ctx.Err() }); err != nil || !saved {
+							t.Fatalf("seed admission fixture: saved=%t err=%v", saved, err)
+						}
+					}
+					persist(nil, row)
+					persist(&row, issued)
+					if proof.State != "" {
+						settled := issued
+						settled.InputProof = proof
+						persist(&issued, settled)
+					}
+				}
+				event := ""
+				if tc.sequence != 0 {
+					event = "input_received"
+				}
+				// Key order deliberately differs from controller order.
+				save(3, tc.generation, cut(10), tc.status, event, tc.sequence, true, tc.edit)
+				save(1, 8, cut(20), sessionview.Committed, "input_received", 21, false, nil)
+				last := uint64(9)
+				if tc.gap {
+					last++
+				}
+				save(2, last, bound, sessionview.Rejected, "", 0, false, nil)
+				admission, err := readSnajpagentOrdinaryAdmission(ctx, lead, store, bound)
+				if tc.wantHeld {
+					if !errors.Is(err, sessionlaunch.ErrHeld) || admission != (snajpagentOrdinaryAdmission{}) {
+						t.Fatalf("unproved admission was accepted: %+v, %v", admission, err)
+					}
+					return nil
+				}
+				want := snajpagentOrdinaryAdmission{LastGeneration: last, ProofInput: snajpagentOrdinaryFailedDirect{
+					Sequence: 21, Predecessor: cut(20), WireSHA256: inputdelivery.ManagedTextSHA256(f.intent.Text),
+				}}
+				if err != nil || admission != want {
+					t.Fatalf("later Direct admission = %+v, %v; want %+v", admission, err, want)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 func TestSnajpagentOrdinarySendKeepsActualAdmission(t *testing.T) {
 	for _, tc := range []struct {
