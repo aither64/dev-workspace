@@ -53,7 +53,9 @@ async function checkDirectComposer(browser, baseURL, slug) {
   const count = (page, n) => expect.poll(async () => (await sends(page)).length).toBe(n);
   const answer = (page, position, status, result, headers = {}) => page.evaluate(({position, status, result, headers}) => {
     const original = window.fixtureSends[position];
-    original.resolve(Response.json({...result, clientUserMessageId: original.body.clientUserMessageId}, {status, headers}));
+    const inputEvent = status === 202 ? {"X-Workspace-Input-Event": `event/${160 + position}/input_received`} : {};
+    original.resolve(Response.json({...result, clientUserMessageId: original.body.clientUserMessageId},
+      {status, headers: {...inputEvent, ...headers}}));
   }, {position, status, result, headers});
   const committed = {turnId: "", steered: false};
   await expect(a.locator("#transcript .message")).toHaveCount(2);
@@ -2161,7 +2163,9 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   });
   await page.goto(`${baseURL}/${slug}/`);
   const picker = page.locator("#codex-member"), editor = page.locator("#message-form textarea");
-  const send = page.getByRole("button", {name: "Send", exact: true}), check = page.getByRole("button", {name: "Check delivery", exact: true});
+  const send = page.getByRole("button", {name: "Send", exact: true});
+  const check = page.locator('#message-receipts .message-receipt:not([data-receipt-state="accepted"])')
+    .getByRole("button", {name: "Check delivery", exact: true});
   const preview = page.locator("#message-receipts .message-receipt span");
   const secondInput = page.locator('[data-transcript-entry-key="event/9/input_received"]');
   const selectFilter = name => page.locator(`#transcript-filters [data-transcript-filter="${name}"]`).evaluate(button => button.click());
@@ -2672,6 +2676,23 @@ async function checkWorkingFileHistory(page, baseURL, slug, historyFirst) {
     await expect(preview).toHaveAttribute("data-receipt-state", "accepted");
     await expect(page.locator("#transcript-entries .message.agent")).toHaveText(oldAnswers.map(entry => entry.text));
     await expect(row).toHaveCount(0);
+    await page.reload();
+    await expect(preview).toHaveAttribute("data-receipt-state", "accepted");
+    await expect(preview.locator("span")).toHaveText(`${caption}\n2 files`);
+    await expect(page.getByRole("textbox", {name: "Message"})).toHaveValue("");
+    await expect(page.locator("#message-uploads .codex-attachment")).toHaveCount(0);
+    const saved = await page.evaluate(id => {
+      const target = document.body.dataset.protectedDirectKey;
+      return JSON.parse(sessionStorage.getItem(`workspace-portal.protected-direct.${target}.accepted.${id}`));
+    }, requestBody.clientUserMessageId);
+    assert.deepEqual(saved.original.attachmentIds, requestBody.attachmentIds);
+    const original = await page.evaluate(id => {
+      const target = document.body.dataset.protectedDirectKey;
+      return JSON.parse(sessionStorage.getItem(`workspace-portal.protected-direct.${target}.unresolved.${id}`));
+    }, requestBody.clientUserMessageId);
+    assert.deepEqual(original, saved.original);
+    assert.equal(saved.anchor.id, workingInput);
+    assert.equal(requests, 1, "reload neither issues nor looks up a saved accepted message");
   }
   await page.getByRole("tab", {name: "Activity", exact: true}).click();
   stage = "public";
@@ -2697,6 +2718,14 @@ async function checkWorkingFileHistory(page, baseURL, slug, historyFirst) {
   await refresh();
   await expectFiles();
   await expect(preview).toHaveCount(0);
+  await expect.poll(() => page.evaluate(id => {
+    const target = document.body.dataset.protectedDirectKey;
+    return sessionStorage.getItem(`workspace-portal.protected-direct.${target}.accepted.${id}`);
+  }, requestBody.clientUserMessageId)).toBeNull();
+  assert.equal(await page.evaluate(id => {
+    const target = document.body.dataset.protectedDirectKey;
+    return sessionStorage.getItem(`workspace-portal.protected-direct.${target}.unresolved.${id}`);
+  }, requestBody.clientUserMessageId), null);
   assert.equal(requests, 1);
 }
 

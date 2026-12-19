@@ -31,8 +31,8 @@ test("protected composer explicitly checks the original delivery and fences its 
   const id = "00112233-4455-4677-8899-aabbccddeeff", selection = "a".repeat(64), scope = "b".repeat(64);
   const message = "saved draft", turn = "c".repeat(32);
   const receipt = attempt => ({clientUserMessageId: id, turnId: attempt.turn || "", steered: Boolean(attempt.turn)});
-  function mount({saved = null, visible = true, steer = false, values = new Map(), issued = new Map(),
-    failPromotion = false, draft = saved ? "" : message} = {}) {
+  function mount({saved = null, visible = true, steer = false, values = new Map(), issued = new Map(), accepted = new Map(),
+    failPromotion = false, failAccepted = false, draft = saved ? "" : message} = {}) {
     const textarea = Object.assign(new EventTarget(), {maxLength: 100, value: draft});
     const form = Object.assign(new EventTarget(), {elements: {message: textarea}, querySelector: () => null});
     const check = new EventTarget(), send = new EventTarget();
@@ -51,9 +51,16 @@ test("protected composer explicitly checks the original delivery and fences its 
     }};
     const browser = {sessionStorage, crypto: {randomUUID() { uuidCalls++; return id; }}};
     const legacy = {load: () => saved ? [structuredClone(saved)] : [], remove(value) { assert.equal(value, saved.id); saved = null; return true; }};
-    const store = {load: () => [...issued.values()].map(value => structuredClone(value)), store(attempt) { issued.set(attempt.id, attempt); return true; },
-      remove: value => issued.delete(value)};
-    const assets = {createDurableAttemptStore: ({prefix}) => prefix ? store : legacy};
+    const storeFor = (entries, cannotStore = false) => ({
+      load: () => [...entries.values()].map(value => structuredClone(value)),
+      store(attempt) {
+        if (cannotStore) return false;
+        entries.set(attempt.id, structuredClone(attempt)); return true;
+      },
+      remove: value => entries.delete(value),
+    });
+    const store = storeFor(issued), delivered = storeFor(accepted, failAccepted);
+    const assets = {createDurableAttemptStore: ({prefix}) => prefix?.endsWith(".accepted.") ? delivered : prefix ? store : legacy};
     const composer = mountProtectedDirectComposer({page: {getElementById: name => nodes[name]}, browser, client, assets, key: scope,
       currentScope: () => visible && activeScope, ownsScope: () => activeScope, frontier: () => selection,
       ordinaryFrontier: () => "",
@@ -85,7 +92,7 @@ test("protected composer explicitly checks the original delivery and fences its 
     assert.equal(f.requests.length, 2);
     f.requests[1].resolve(receipt(f.saved()));
     await tick();
-    assert.equal(f.saved(), null);
+    assert.equal(f.saved().id, id, "accepted input stays lookup-only until visible");
     assert.equal(f.textarea.value, message, "an equal-text edit is still a newer draft");
     assert.equal(f.uuidCalls(), 1);
     assert.equal(f.refreshes.length, 2);
@@ -122,7 +129,39 @@ test("protected composer explicitly checks the original delivery and fences its 
   assert.deepEqual(recovered.requests[0].body, {message, clientUserMessageId: id, retry: true});
   recovered.requests[0].resolve(receipt(issued.get(id)));
   await tick();
-  assert.equal(issued.size, 0);
+  assert.equal(issued.size, 1, "accepted original survives until the exact visible handoff");
+
+  const accepted = new Map(), oldIssue = new Map([[id, saved]]);
+  const quota = mount({accepted, issued: oldIssue, failAccepted: true, draft: ""});
+  quota.check.dispatchEvent(new Event("click"));
+  quota.requests[0].resolve(receipt(saved));
+  await tick();
+  assert.equal(accepted.size, 0);
+  assert.deepEqual(oldIssue.get(id), saved, "failed accepted-preview save keeps the exact lookup record");
+  assert.equal(quota.requests.length, 1);
+
+  const acceptInterrupted = mount({accepted, issued: oldIssue, draft: ""});
+  acceptInterrupted.check.dispatchEvent(new Event("click"));
+  acceptInterrupted.requests[0].resolve(receipt(saved));
+  await tick();
+  assert.equal(accepted.get(id).anchor, null, "missing display metadata does not invalidate acceptance");
+  assert.deepEqual(oldIssue.get(id), saved, "acceptance keeps the original unchanged");
+  const acceptRestored = mount({accepted, issued: oldIssue, draft: ""});
+  await tick();
+  assert.equal(acceptRestored.requests.length, 0);
+  assert.equal(oldIssue.size, 1, "acceptance does not consume the saved original at mount");
+  assert.deepEqual(accepted.get(id).original, saved);
+
+  const full = new Map(Array.from({length: 20}, (_, index) => {
+    const entryId = `${String(index).padStart(8, "0")}${id.slice(8)}`;
+    return [entryId, {id: entryId, original: {...saved, id: entryId}, kind: "input_received", anchor: null}];
+  }));
+  const capped = mount({accepted: full, draft: "Leave this in the composer"});
+  capped.form.dispatchEvent(new Event("submit", {cancelable: true}));
+  await tick();
+  assert.equal(capped.requests.length, 0);
+  assert.equal(capped.textarea.value, "Leave this in the composer");
+  assert.equal(full.size, 20, "the bound never evicts accepted previews");
 
   const unknown = mount({saved});
   await tick();

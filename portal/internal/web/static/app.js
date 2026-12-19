@@ -2196,6 +2196,8 @@
     const maxBytes = Number(textarea?.maxLength ?? check.dataset.maxMessageBytes);
     const storageError = "Browser storage is unavailable; messages cannot be submitted safely.";
     const unknown = "Message delivery could not be confirmed.";
+    const limit = 20;
+    const capacity = `Up to ${limit} messages can wait in this tab. Resolve the first message before sending more.`;
     const validText = text => typeof text === "string" && new TextEncoder().encode(text).length <= maxBytes;
     const validFiles = ids => ids === undefined || Array.isArray(ids) && ids.length <= 50 &&
       ids.every(id => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) && new Set(ids).size === ids.length;
@@ -2234,6 +2236,21 @@
       }
       return value.message || value.attachmentIds?.length ? value : null;
     };
+    const inputKind = (original, ordinaryEvent) => ordinaryEvent ||
+      (original.delivery === "steer" ? "steering_added" : original.delivery === "followUp" ? "future_turn_queued" : "input_received");
+    const inputAnchor = (id, kind) => {
+      const parts = typeof id === "string" && /^event\/([1-9][0-9]{0,18})\/(input_received|steering_added|future_turn_queued)$/.exec(id);
+      return parts && parts[2] === kind && validEventSequence(parts[1]) ? {id, sequence: parts[1], kind} : null;
+    };
+    const decodeAccepted = (key, id, value) => {
+      const original = decode(key, value?.original);
+      if (!original || original.id !== id || original.action || original.plan ||
+          !(original.ordinary ? ordinarySendLabels.has(value.kind) : value.kind === inputKind(original)) ||
+          (value.displayText !== undefined && (typeof value.displayText !== "string" || value.displayText.length > maxBytes))) return null;
+      const anchor = inputAnchor(value.anchor?.id, value.kind);
+      if (value.anchor !== null && !anchor) return null;
+      return {...value, original, anchor};
+    };
     const drafts = new Map();
     const targetStates = new Map();
     let target, active = null, uploads = null, blocked = false;
@@ -2270,31 +2287,47 @@
       return offer.selection;
     };
     const load = state => {
-      const legacy = state.legacy?.load(), issued = state.issued?.load();
-      if (!legacy || !issued || issued.length > 20 || issued.some(entry => entry.id === legacy[0]?.id)) return null;
-      return [...legacy, ...issued];
+      const legacy = state.legacy?.load(), issued = state.issued?.load(), accepted = state.delivered?.load();
+      if (!legacy || !issued || !accepted || accepted.length > limit || issued.length > limit ||
+          issued.some(entry => entry.id === legacy[0]?.id)) return null;
+      const all = [...legacy, ...issued];
+      const acceptedIDs = new Map(accepted.map(row => [row.id, row.original]));
+      const overlap = all.filter(entry => acceptedIDs.has(entry.id));
+      // A reload between saving acceptance and removing the old attempt keeps
+      // the verified acceptance. Conflicting payloads are held for recovery.
+      if (overlap.some(entry => !same(entry, acceptedIDs.get(entry.id)))) return null;
+      return {legacy, overlap, accepted, attempts: all.filter(entry => !acceptedIDs.has(entry.id))};
     };
+    const removeIssue = (state, legacy, id) => (legacy[0]?.id === id ? state.legacy : state.issued).remove(id);
+    const outstanding = state => (state.attempts?.length || 0) + (state.dispatch?.entries.length || 0) +
+      state.previews.filter(row => !row.failed).length;
     const prepare = (state, original) => {
       const saved = load(state);
-      if (!saved || !same(saved, state.attempts) || saved.length >= 20 || saved.some(entry => entry.id === original.id)) {
+      if (!saved || !same(saved.attempts, state.attempts) || saved.attempts.length + saved.accepted.length >= limit ||
+          saved.attempts.some(entry => entry.id === original.id) || saved.accepted.some(row => row.id === original.id)) {
         throw new Error(storageError);
       }
       // Save the exact recovery request before removing its waiting entry.
       // The v163 singleton belongs to lookup until its original ID is settled.
       if (!state.issued.store(original)) throw new Error(storageError);
-      state.attempts = load(state);
+      state.attempts = load(state)?.attempts;
       if (!state.attempts?.some(entry => same(entry, original))) throw new Error(storageError);
     };
     const storeFor = (key, address) => assets.createDurableAttemptStore?.({storage, ...address,
       decode: (_id, value) => decode(key, value)});
     const openTarget = (key, client) => {
-      const state = {key, client, cut: null, visible: new Map(), known: new Map(), caption: "", queue: new Set(), previews: [], status: new Map(), fresh: new Set()};
+      const state = {key, client, cut: null, visible: new Map(), known: new Map(), caption: "", queue: new Set(), previews: [], previewReadable: true, status: new Map(), fresh: new Set()};
       target = state;
       if (!key) { state.attempts = []; return state; }
       const prefix = `workspace-portal.protected-direct.${key}`;
       state.legacy = storeFor(key, {key: prefix});
       state.issued = storeFor(key, {prefix: `${prefix}.unresolved.`});
-      state.attempts = load(state);
+      state.delivered = assets.createDurableAttemptStore?.({storage, prefix: `${prefix}.accepted.`,
+        decode: (id, value) => decodeAccepted(key, id, value)});
+      const saved = load(state);
+      state.attempts = saved?.attempts;
+      state.previews = saved?.accepted || [];
+      if (!saved) return null;
       state.dispatch = createMessageDispatch({storage, key: `${prefix}.order`, validateWaiting: entry => validWaiting(entry, key),
         canDispatch: entry => target === state && !blocked && !active && currentScope() && ownsScope() &&
           state.fresh.has(entry.id) && Boolean(selectionFor(entry)),
@@ -2311,18 +2344,19 @@
         },
         send: original => execute(state, original),
         changed: () => { if (target === state) update(); },
-        failed: () => { if (target === state) { failStorage(); state.attempts = load(state); } },
+        failed: () => { if (target === state) { failStorage(); state.attempts = load(state)?.attempts; } },
       });
       const waiting = state.dispatch.entries;
-      if (!state.attempts || !state.dispatch.available || state.attempts.length + waiting.length > 21) return null;
+      if (!state.dispatch.available || outstanding(state) > limit + 1) return null;
       for (const [index, entry] of waiting.entries()) {
-        const original = state.attempts.find(candidate => candidate.id === entry.id);
+        const original = state.attempts.find(candidate => candidate.id === entry.id) ||
+          saved.accepted.find(row => row.id === entry.id)?.original;
         if (!original) continue;
         if (index !== 0 || !matchesWaiting(entry, original)) return null;
         try { if (!state.dispatch.dropWaiting(entry.id)) return null; }
         catch (_) { return null; }
       }
-      if (state.attempts.length + state.dispatch.entries.length > 20) return null;
+      if (outstanding(state) > limit) return null;
       return state;
     };
     const matchesPreview = (preview, entry) => entry &&
@@ -2332,13 +2366,32 @@
       (matchesPreview(preview, state.visible.get(preview.anchor.id)) ||
         preview.anchor.kind === "future_turn_queued" && state.queue.has(preview.anchor.sequence));
     const reconcile = () => {
-      const next = target.previews.flatMap(row => {
-        if (exactPreview(target, row) && row.anchor.id !== target.caption) return [];
+      if (!canPreview() || !target.previewReadable || blocked) return false;
+      let saved;
+      const previous = target.previews;
+      const next = previous.flatMap(row => {
+        if (row.failed) return [row];
+        const visible = exactPreview(target, row) && row.anchor.id !== target.caption;
         const entry = target.known.get(row.anchor?.id);
-        const text = matchesPreview(row, entry) ? entry.text || "" : row.displayText;
-        return [text === row.displayText ? row : {...row, displayText: text}];
+        const text = matchesPreview(row, entry) ? (entry.text || "").slice(0, maxBytes) : row.displayText;
+        const masked = text !== undefined && text !== (row.displayText ?? row.original.message);
+        if (!visible && !masked) return [row];
+        saved ??= load(target);
+        const original = saved?.overlap.find(entry => entry.id === row.id);
+        const current = saved?.accepted.find(record => record.id === row.id);
+        const updated = masked ? {...row, displayText: text} : row;
+        // Clear the original only when the exact handoff is visible. The accepted
+        // copy remains recoverable if removal of either record is interrupted.
+        if (blocked || !same(current, row) ||
+            (visible && original && !removeIssue(target, saved.legacy, original.id)) ||
+            !(visible ? target.delivered.remove(row.id) : target.delivered.store(updated))) {
+          failStorage();
+          return [row];
+        }
+        return visible ? [] : [updated];
       });
-      if (next.length !== target.previews.length || next.some((row, i) => row !== target.previews[i])) target.previews = next;
+      if (next.length !== previous.length || next.some((row, i) => row !== previous[i])) target.previews = next;
+      return blocked || next.length !== previous.length;
     };
     const observeNewest = entries => {
       let cut = target.cut ?? 0n;
@@ -2347,6 +2400,7 @@
         if (validEventSequence(seq) && BigInt(seq) > cut) cut = BigInt(seq);
       }
       target.cut = cut;
+      target.previewReadable = true;
     };
     const reconcileVisible = (rows, caption, known = rows) => {
       if (!target.attempts?.length && !target.previews.length) {
@@ -2357,28 +2411,29 @@
       target.caption = caption?.itemId || "";
       target.visible = index(rows);
       target.known = index(known);
-      reconcile();
-      renderPreviews();
+      if (reconcile()) update(false);
+      else renderPreviews();
     };
     const observeQueue = sequences => {
       if (target.key !== leadKey) return;
       target.queue = new Set(sequences);
-      reconcile();
-      renderPreviews();
+      if (reconcile()) update(false);
+      else renderPreviews();
     };
     const clearPreviews = () => {
       target.cut = null;
+      target.previewReadable = false;
       target.visible.clear();
       target.known.clear();
       target.queue.clear();
-      target.previews = [];
+      target.previews = target.previews.filter(row => !row.failed);
       renderPreviews();
     };
     const action = (label, run) => queuedMessageControl(page, label, run);
     let rendered;
     const renderPreviews = () => {
       const state = target;
-      const preview = canPreview();
+      const preview = canPreview() && target.previewReadable;
       const attempts = target.attempts || [], waiting = target.dispatch?.entries || [];
       const current = currentScope() && ownsScope();
       check.hidden = !attempts.length || Boolean(preview);
@@ -2405,7 +2460,15 @@
       if (preview) {
         for (const row of target.previews) {
           if (exactPreview(target, row)) continue;
-          item({...row.original, message: row.displayText ?? row.original.message}, row.failed ? "failed" : "accepted", row.label);
+          const controls = [];
+          if (!row.failed && !row.anchor) {
+            const command = action("Check delivery", () => { if (target === state) checkDelivery(row.id); });
+            command.disabled = check.disabled;
+            controls.push(command);
+          }
+          const label = row.failed ? row.label : row.kind === "future_turn_queued" ? "Queued" :
+            row.original.ordinary ? ordinarySendLabels.get(row.kind) : "";
+          item({...row.original, message: row.displayText ?? row.original.message}, row.failed ? "failed" : "accepted", label, controls);
         }
         for (const original of attempts) {
           const sending = active?.state === target && active.original.id === original.id;
@@ -2439,13 +2502,17 @@
       receipts.hidden = rows.length === 0;
     };
     let lastActions = {}, draftGeneration = 0, capturing = false;
-    const update = () => {
+    const update = (drain = true) => {
       const sending = Boolean(active || target.dispatch?.active), current = currentScope() && ownsScope();
       const offers = liveActions();
       if (offers.send || offers.queue) lastActions = offers;
       const visibleOffers = sending || target.dispatch?.entries.length ? lastActions : offers;
-      const space = !blocked && target.dispatch?.available &&
-        (target.attempts?.length || 0) + target.dispatch.entries.length < 20;
+      const full = outstanding(target) >= limit;
+      const space = !blocked && target.dispatch?.available && !full;
+      if (!blocked && form && current) {
+        if (full && !notice.textContent) show(capacity);
+        else if (!full && notice.textContent === capacity) show("");
+      }
       if (send) {
         const text = freshText(textarea.value), count = uploads?.count() ?? 0;
         const candidate = visibleOffers.send;
@@ -2464,7 +2531,7 @@
         control.disabled = blocked || sending || !current || Boolean(target.dispatch?.entries.length || target.attempts?.length);
       }
       renderPreviews();
-      if (!capturing && !sending && !blocked && current && target.dispatch?.entries.length) void target.dispatch.drain();
+      if (drain && !capturing && !sending && !blocked && current && target.dispatch?.entries.length) void target.dispatch.drain();
     };
     const pause = () => {
       submissions.pause(); submissions.resume();
@@ -2475,12 +2542,16 @@
     };
     const checkDelivery = id => {
       if (blocked || active || target.dispatch?.active || !currentScope() || !ownsScope()) return;
-      const original = target.attempts?.find(entry => entry.id === id);
+      const original = target.attempts?.find(entry => entry.id === id) ||
+        target.previews.find(row => row.id === id && !row.anchor)?.original;
       if (original) void execute(target, original, true);
     };
     const execute = async (state, original, retry = false) => {
       const saved = load(state);
-      if (!saved || !same(saved.find(entry => entry.id === original.id), original)) { failStorage(); update(); return; }
+      const accepted = saved?.accepted.find(row => row.id === original.id);
+      if (!saved || !same(accepted?.original ?? saved.attempts.find(entry => entry.id === original.id), original) || accepted && !retry) {
+        failStorage(); update(); return;
+      }
       const read = submissions.begin(35_000);
       const operation = {state, original, retry, generation: draftGeneration};
       active = operation;
@@ -2489,30 +2560,37 @@
       update();
       const current = () => target === state && currentScope() && ownsScope() && active === operation && read.isCurrent();
       const settle = (failure, receipt, ordinaryEvent) => {
-        const saved = load(state), stored = saved?.find(entry => entry.id === original.id);
-        const legacy = state.legacy.load();
-        const store = legacy?.[0]?.id === original.id ? state.legacy : state.issued;
-        if (!same(stored, original) || !legacy || !store.remove(original.id)) { failStorage(); return; }
-        state.attempts = saved.filter(entry => entry.id !== original.id);
+        const saved = load(state);
+        const stored = saved?.accepted.find(row => row.id === original.id);
+        if (!saved || !same(stored, accepted) || !accepted && !same(saved.attempts.find(entry => entry.id === original.id), original)) {
+          failStorage(); return;
+        }
+        if (accepted && failure) return;
+        if (!failure && !original.action && !original.plan) {
+          const kind = inputKind(original, ordinaryEvent);
+          if (accepted && accepted.kind !== kind) return;
+          const anchor = inputAnchor(receipt[protectedInputEvent], kind) || accepted?.anchor || null;
+          const row = {...accepted, id: original.id, original, kind, anchor};
+          // Keep the original unchanged through the visible handoff. A separate
+          // accepted record remembers the proof, with no path to fresh dispatch.
+          if (!same(row, accepted) && !state.delivered.store(row)) { failStorage(); return; }
+          state.previews = [...state.previews.filter(prior => prior.id !== row.id), row];
+          state.attempts = saved.attempts.filter(entry => entry.id !== original.id);
+        }
+        if ((failure || original.action || original.plan) && !accepted && !removeIssue(state, saved.legacy, original.id)) {
+          failStorage(); return;
+        }
+        state.attempts = saved.attempts.filter(entry => entry.id !== original.id);
         state.status.delete(original.id);
         settled = true;
-        if (!failure && !original.action && !original.plan) {
-          const kind = ordinaryEvent || (original.delivery === "steer" ? "steering_added" :
-            original.delivery === "followUp" ? "future_turn_queued" : "input_received");
-          const id = receipt[protectedInputEvent];
-          const parts = /^event\/([1-9][0-9]{0,18})\/(input_received|steering_added|future_turn_queued)$/.exec(id);
-          const anchor = parts && parts[2] === kind && validEventSequence(parts[1]) ? {id, sequence: parts[1], kind} : null;
-          const label = kind === "future_turn_queued" ? "Queued" : ordinarySendLabels.get(ordinaryEvent) || "";
-          const row = {original, anchor, label};
-          state.previews = [...state.previews.slice(-19), row];
-          reconcile();
-        }
+        reconcile();
         if (failure) {
           if (!original.action && !original.plan) {
             if (textarea && !textarea.value && !original.attachmentIds?.length && !state.dispatch.entries.length &&
                 operation.generation === draftGeneration && (!state.capturedDraft || state.capturedDraft === original.id)) {
               textarea.value = original.message;
-            } else if (textarea) state.previews = [...state.previews.slice(-19), {original, label: "Not sent", failed: true}];
+            } else if (textarea) state.previews = [...state.previews.filter(row => !row.failed),
+              ...state.previews.filter(row => row.failed).slice(1 - limit), {original, label: "Not sent", failed: true}];
           }
           show(failure.controllerBusy && Boolean(textarea?.value) ? "Another client has input control. Your draft is still here." :
             assets.submissionFailurePresentation({code: failure.code, notSent: true}).message);
@@ -2557,7 +2635,7 @@
     };
     const capture = (actionName, mutation, plan) => {
       if (blocked || !form || !currentScope() || !ownsScope() || !target.dispatch?.available ||
-          target.dispatch.entries.length + target.attempts.length >= 20) return;
+          outstanding(target) >= limit) return;
       const sending = Boolean(active || target.dispatch.active);
       const offers = liveActions();
       const offer = offers[actionName] || (sending || target.dispatch.entries.length ? lastActions[actionName] : null);
@@ -2568,7 +2646,8 @@
       if (!special && (!offer || !text || offer.ordinary && text.startsWith("/") || uploads?.count() ||
           offer.delivery !== "followUp" && !sending && !target.dispatch.entries.length && !inputReady())) return;
       if (special && (sending || target.dispatch.entries.length || !ids.length && target.attempts.length ||
-          ids.some(id => target.attempts.some(entry => entry.attachmentIds?.includes(id))) ||
+          ids.some(id => target.attempts.some(entry => entry.attachmentIds?.includes(id)) ||
+            target.previews.some(row => !row.failed && row.original.attachmentIds?.includes(id))) ||
           !token(mutation?.selection ?? plan?.selection ?? offers.send?.selection) ||
           ids.length && (!inputReady() || offers.send?.ordinary || offers.send?.delivery))) return;
       const id = browser.crypto.randomUUID();
@@ -2614,7 +2693,8 @@
       if (!form || !ownsScope() || target.key !== leadKey ||
           (selected.length && (selected.length !== 1 || selected[0] !== "lead"))) return;
       const storageKey = `workspace-portal.protected-uploads.${target.key}`;
-      const retained = new Set((target.attempts || []).flatMap(entry => entry.attachmentIds || []));
+      const retained = new Set([...(target.attempts || []), ...target.previews.filter(row => !row.failed).map(row => row.original)]
+        .flatMap(entry => entry.attachmentIds || []));
       if (retained.size) {
         try {
           // Older tabs saved the selected upload draft separately. Detach only
@@ -2649,7 +2729,7 @@
         target.client = nextClient;
         target.cut = null;
         target.visible.clear(); target.known.clear(); target.queue.clear();
-        blocked = Boolean(target.blocked) || !target.attempts || !target.dispatch.available;
+        blocked = Boolean(target.blocked) || !target.attempts || !target.dispatch?.available;
       } else {
         blocked = !openTarget(nextKey, nextClient);
         if (!blocked && nextKey) targetStates.set(nextKey, target);
