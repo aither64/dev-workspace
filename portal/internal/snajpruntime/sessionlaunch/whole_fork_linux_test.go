@@ -456,6 +456,18 @@ func testWholeForkTeamResume(t *testing.T, c *Controller, spec Spec, p *peers, l
 	if _, err := cold(c).OpenTeamLead(ctx, spec.creationRef(), lead.Binding, permitCustodyRead, verifyTeam); !errors.Is(err, ErrHeld) {
 		t.Fatalf("lead reopened before all Fork peers were proved: %v", err)
 	}
+	if coldBoot {
+		// The cold link already proved the source cut. Saved-link delivery
+		// evidence can reopen the predecessor even while its replacement is partial.
+		sealed := ManagedResumeArchive(cut)
+		predecessor, err := cold(c).ReadMemberWriterContinuity(ctx, lead, &sealed, peerRef, worker, worker, peerRef,
+			sessionview.Receipt{}, lead.Binding.Revision, func(_ supervisor.WorkerRequestRef, record supervisor.WorkerReceipt) string {
+				return digestValue(record)
+			}, &startup, peer.ForkRole)
+		if err != nil || len(predecessor.Intervals) != 1 || !predecessor.Through(peerCut.JournalSnapshot) {
+			t.Fatalf("interrupted cold link lost the sealed peer writer: %v", err)
+		}
+	}
 	settled, err := resume(cold(c), ctx, lead, request, func() error {
 		t.Fatal("recovered Resume asked to reissue stopped lead release")
 		return nil

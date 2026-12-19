@@ -258,7 +258,7 @@ func (s *Server) continueSnajpagentCold(ctx context.Context, transition *os.File
 		if !verifyLead {
 			available = progress.Owner
 		}
-		if err := s.reopenSnajpagentColdFiles(ctx, a, prior, source.Source.Cut.Lead.Journal, writers, available, files, checkSource); err != nil {
+		if err := s.reopenSnajpagentColdFiles(ctx, a, prior, source.Source.Cut, writers, available, files, checkSource); err != nil {
 			return err
 		}
 	}

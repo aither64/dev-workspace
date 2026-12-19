@@ -787,7 +787,7 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal, r
 				}
 				return nil
 			}
-			err := readSnajpagentColdDirectFiles(t.Context(), read, f.audience.receipt, ref, admission, issuer, cut, writers, available, &reopened)
+			err := readSnajpagentColdDirectFiles(t.Context(), read, f.audience.receipt, ref, admission, issuer, cut, writers, available, &reopened, nil)
 			return reopened, err
 		}
 		reopened, err := readFiles(later, successor)

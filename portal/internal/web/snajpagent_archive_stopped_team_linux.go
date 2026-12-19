@@ -455,9 +455,11 @@ func checkArchiveTeamAttemptCut(ctx context.Context, store *inputdelivery.Manage
 	sample := record.LeadCut()
 	var source *archiveTeamContinuity
 	var chain []sessionlaunch.WriterContinuity
+	var from sessionlaunch.ManagedResumeArchive
 	if len(sources) == 1 && sources[0] != nil {
 		source = sources[0]
 		chain = append(chain, source.proof)
+		from = record.resumeArchive()
 	}
 	if source == nil && record.CompletedResume != nil {
 		return sessionlaunch.ErrHeld
@@ -476,7 +478,7 @@ func checkArchiveTeamAttemptCut(ctx context.Context, store *inputdelivery.Manage
 				return err
 			}
 			proof, err = resolveSnajpagentRetainedMemberContinuity(ctx, source.controller, store, source.lead,
-				m, original, ready, &record, source.fork)
+				m, original, ready, &from, source.fork)
 			if err != nil {
 				return err
 			}

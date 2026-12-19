@@ -106,15 +106,10 @@ func openSnajpagentArchivedPredecessor(ctx context.Context, scope SnajpagentRece
 
 func resolveSnajpagentMemberContinuity(ctx context.Context, controller *sessionlaunch.Controller,
 	lead sessionlaunch.LeadCustody, member teamruntime.SnajpagentRosterMember, first, current teamruntime.SnajpagentReadyMember,
-	archive *SnajpagentArchiveRecord, roles ...ownerlaunch.ForkRoleRef,
+	from *sessionlaunch.ManagedResumeArchive, roles ...ownerlaunch.ForkRoleRef,
 ) (sessionlaunch.WriterContinuity, error) {
 	if member.Ready == nil || first.FirstInput != current.FirstInput || !reflect.DeepEqual(first.Startup, current.Startup) {
 		return sessionlaunch.WriterContinuity{}, sessionlaunch.ErrHeld
-	}
-	var from *sessionlaunch.ManagedResumeArchive
-	if archive != nil {
-		value := archive.resumeArchive()
-		from = &value
 	}
 	digest := func(ref supervisor.WorkerRequestRef, ready supervisor.WorkerReceipt) string {
 		proof := first
@@ -161,23 +156,28 @@ func readSnajpagentMemberContinuityWith(ctx context.Context, controller *session
 				return sessionlaunch.WriterContinuity{}, err
 			}
 		}
-		return resolveSnajpagentRetainedMemberContinuity(ctx, controller, store, lead, member, first, current, archive, fork)
+		var from *sessionlaunch.ManagedResumeArchive
+		if archive != nil {
+			value := archive.resumeArchive()
+			from = &value
+		}
+		return resolveSnajpagentRetainedMemberContinuity(ctx, controller, store, lead, member, first, current, from, fork)
 	}
 	return sessionlaunch.WriterContinuity{}, sessionlaunch.ErrHeld
 }
 
 func resolveSnajpagentRetainedMemberContinuity(ctx context.Context, controller *sessionlaunch.Controller, store *inputdelivery.ManagedStore,
 	lead sessionlaunch.LeadCustody, member teamruntime.SnajpagentRosterMember, first, current teamruntime.SnajpagentReadyMember,
-	archive *SnajpagentArchiveRecord, fork *snajpagentWholeForkRequest,
+	from *sessionlaunch.ManagedResumeArchive, fork *snajpagentWholeForkRequest,
 ) (sessionlaunch.WriterContinuity, error) {
 	role, err := wholeForkMemberRole(ctx, store, lead, member, first, fork)
 	if err != nil {
 		return sessionlaunch.WriterContinuity{}, err
 	}
 	if role != nil {
-		return resolveSnajpagentMemberContinuity(ctx, controller, lead, member, first, current, archive, role.Ref)
+		return resolveSnajpagentMemberContinuity(ctx, controller, lead, member, first, current, from, role.Ref)
 	}
-	return resolveSnajpagentMemberContinuity(ctx, controller, lead, member, first, current, archive)
+	return resolveSnajpagentMemberContinuity(ctx, controller, lead, member, first, current, from)
 }
 
 // VerifyReadyMember acquires the ordinary live scope before using this proof.
