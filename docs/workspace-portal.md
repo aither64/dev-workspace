@@ -769,12 +769,12 @@ has seen it in the queue. Codex supplies no enqueue timestamp. Reloading
 starts the displayed time over. The display follows the existing queue
 refresh and has no effect on delivery.
 
-Snajpagent keeps waiting messages and unconfirmed deliveries in the same browser
-tab. After reloading, choose **Resume sending** for the first waiting message.
-**Drop message** removes a message that is still waiting in the tab. Use
-**Check delivery** to look up an unconfirmed submission with its original text
-and attachments. You can send a separate message whenever the composer offers
-that action.
+Snajpagent keeps a preview of your message and attachments in the same tab
+until the message appears in the conversation or under **Queued messages**.
+After a reload, choose **Resume sending** for the first message still waiting
+in the tab. **Drop message** removes a waiting message. **Check delivery** looks
+up the original submission without sending it again. You can send a separate
+message whenever the composer offers that action.
 
 Messages accepted into the native queue appear under **Queued messages**. You
 can edit or remove them there. To start the next message from the terminal, use
