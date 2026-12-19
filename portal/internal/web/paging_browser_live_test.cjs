@@ -1427,6 +1427,7 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   const offers = {implementer0: "1".repeat(64), implementer1: "2".repeat(64)};
   const lead = "3".repeat(32);
   const calls = [];
+  await page.clock.install();
   let secondDelivered = false;
   const memberDelivery = () => ({
     sent: Promise.withResolvers(), delayed: Promise.withResolvers(), receipt: Promise.withResolvers(),
@@ -1500,6 +1501,8 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   await editor.fill("Only second member");
   firstMemberDelivery.delayed.resolve();
   await expect(editor).toHaveValue("Only second member");
+  // The immediate synthetic receipt must arrive after the selection refresh debounce.
+  await page.clock.fastForward(250);
   await send.click();
   await expect(editor).toHaveValue("");
   await expect(page.getByText("Reply from second member", {exact: true})).toBeVisible();
