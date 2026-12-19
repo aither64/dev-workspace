@@ -735,7 +735,7 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   const history = {threadId, entries, status: "idle", hasOlder: false, olderCursor: null};
   const errors = [], irc = [];
   let reads = 0, sessionReads = 0, roomSequence = 40, roomMode = "", deny = false, sessionMode = "rows", pending;
-  let roomRaces = 0, afterRoomRace, holdStale;
+  let roomRaces = 0, afterRoomRace, holdRoomRead;
   page.setDefaultTimeout(5000);
   await page.clock.install();
   page.on("pageerror", error => errors.push(error.message));
@@ -764,9 +764,9 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
       if (afterRoomRace) { roomMode = afterRoomRace; afterRoomRace = null; }
     }
     const headers = {...request.headers(), "X-Fixture-IRC-Sequence": String(roomSequence), "X-Fixture-IRC-Mode": mode};
-    if (input.action === "irc-read" && holdStale) {
-      const held = holdStale;
-      holdStale = null;
+    if (input.action === "irc-read" && holdRoomRead) {
+      const held = holdRoomRead;
+      holdRoomRead = null;
       const response = await route.fetch({headers});
       held.ready.resolve(await response.json());
       await held.release.promise;
@@ -877,7 +877,15 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
     // Chromium rounds the applied scroll offset to CSS pixels.
     assert(Math.abs(current - offset) <= 1, `Room anchor moved from ${offset} to ${current}`);
   };
-  const atStart = await roomRead(0, () => filter("Team").click());
+  const firstRoom = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
+  holdRoomRead = firstRoom;
+  const firstRoomRead = roomRead(0, () => filter("Team").click());
+  try {
+    assert.equal((await firstRoom.ready.promise).rows.length, 10);
+    await expect(sourceNotice).toBeHidden();
+    await expect(rows).toHaveCount(0);
+  } finally { firstRoom.release.resolve(); }
+  const atStart = await firstRoomRead;
   await expect(rows).toHaveCount(10);
   await roomRead(31, () => older.click());
   await expect(rows).toHaveCount(20);
@@ -1017,7 +1025,7 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
 
   roomRaces = 1;
   const held = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
-  holdStale = held;
+  holdRoomRead = held;
   const retiredRead = irc.length;
   await older.click();
   try {

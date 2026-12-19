@@ -2,6 +2,7 @@ package ownerlaunch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -319,6 +320,75 @@ func TestPinExactRoomHistoryAfterPassiveStatus(t *testing.T) {
 			cancel()
 			if err := pin.RecheckRoom(canceled, routes[0]); !errors.Is(err, context.Canceled) {
 				t.Fatalf("canceled room publication: %v", err)
+			}
+		})
+	}
+}
+
+func TestConnectRoomHistoryFreezesNativeReadAcrossActiveAppend(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := workerCgroup(int32(os.Getpid()))
+	if err != nil || group == "/" {
+		t.Skipf("requires an existing non-root cgroup v2: %q, %v", group, err)
+	}
+	boot, err := currentBootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"append", "rollback", "changed digest", "changed turn", "idle", "left", "lost writer"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			dotdir := t.TempDir()
+			dir := filepath.Join(dotdir, "sessions", observeSession)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "journal.bin"), make([]byte, 256), 0600); err != nil {
+				t.Fatal(err)
+			}
+			owner, stopWriter := startJournalFixture(t, executable, dir, "history room read "+mode, boot, -1)
+			pin, client, check, err := ConnectRoomHistory(ctx, dotdir, executable, owner, group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pin.Close()
+			defer client.Close()
+			if pin.State.Sequence != 4 || pin.State.End != 128 || pin.State.Active != (mode != "idle") {
+				t.Fatal("room read was not pinned using the initial native view")
+			}
+			routes, err := client.IRCRoutes(ctx, observeRoomEndpoint)
+			if err != nil || len(routes) != 1 || !routes[0].Joined {
+				t.Fatalf("initial joined room: %d routes, %v", len(routes), err)
+			}
+			cut := sessionview.DirectWatermark{Sequence: pin.State.Sequence, End: pin.State.End, SHA256: pin.State.SHA256}
+			page, err := client.ReadIRC(ctx, routes[0], cut, 0)
+			if err != nil || len(page.Rows) != 1 || page.Rows[0].Seq != 3 || check(ctx) != nil {
+				t.Fatalf("native Room page did not prove the original cut: %v", err)
+			}
+			client.Close()
+			if mode == "lost writer" {
+				stopWriter()
+			}
+			switch mode {
+			case "append", "rollback":
+				if err := pin.RecheckRoomPrefix(ctx, routes[0]); err != nil {
+					t.Fatalf("same open turn did not retain its proved Room prefix: %v", err)
+				}
+				if mode == "append" {
+					if err := pin.RecheckRoomPrefix(ctx, routes[0]); err != nil {
+						t.Fatalf("second Room publication proof failed: %v", err)
+					}
+					if err := pin.Recheck(ctx); !errors.Is(err, errJournalCustody) {
+						t.Fatalf("ordinary exact pin admitted the advanced cut: %v", err)
+					}
+					return
+				}
+			}
+			if err := pin.RecheckRoomPrefix(ctx, routes[0]); !errors.Is(err, errJournalCustody) {
+				t.Fatalf("unproved Room publication was admitted: %v", err)
 			}
 		})
 	}
@@ -848,6 +918,7 @@ const observeRoomEndpoint = "team/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observation int, stop, history bool) {
 	t.Helper()
+	roomMode, roomRead := strings.CutPrefix(mode, "room read ")
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
 	hello := fixtureStateFrame(`{"type":"hello","version":1}`)
@@ -861,6 +932,9 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 	}
 	if strings.HasPrefix(mode, "direct tail") {
 		features += `,"direct_tail"`
+	}
+	if roomRead {
+		features += `,"irc_read","irc_private_v1"`
 	}
 	capabilities := fmt.Sprintf(`{"type":"capabilities","version":1,"session":%q,"instance":%q,"features":[%s]}`,
 		observeSession, observeInstance, features)
@@ -926,6 +1000,23 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 		case mode == "rollback" && observation == 1:
 			sequence, end = 5, 192
 		}
+		if roomRead {
+			active = roomMode != "idle"
+			if observation > 0 {
+				switch roomMode {
+				case "append", "idle":
+					sequence, end = 5, 192
+				case "rollback":
+					if observation == 1 {
+						sequence, end = 5, 192
+					}
+				case "changed digest":
+					digest = strings.Repeat("c", 64)
+				case "changed turn":
+					sequence, end, turn = 5, 192, strings.Repeat("e", 32)
+				}
+			}
+		}
 		if active && mode != "missing turn" {
 			fields = fmt.Sprintf(`,"active_turn_id":%q`, turn)
 		}
@@ -933,12 +1024,40 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 			"joined":%[2]t,"route":{"connection":"11111111111111111111111111111111",
 			"conversation":"22222222222222222222222222222222","generation":1,
 			"identity":"operator","room":"#team","membership":"33333333333333333333333333333333",
-			"endpoint":%[1]q,"casemapping":0}}]`, observeRoomEndpoint, mode != "left after pin" || observation <= 1)
+			"endpoint":%[1]q,"casemapping":0}}]`, observeRoomEndpoint, (mode != "left after pin" || observation <= 1) &&
+			(roomMode != "left" || !roomRead || observation == 0))
 	}
 	state := fmt.Sprintf(`{"type":"state","state":{"seq":%d,"end":%d,"schema":4,"sha256":%q,"active":%t,"provider":"fixture","model":"none","effort":"low","service_tier":""%s}}`,
 		sequence, end, digest, active, fields)
 	if _, err := conn.Write(fixtureStateFrame(state)); err != nil && !errors.Is(err, unix.EPIPE) {
 		t.Fatal(err)
+	}
+	if roomRead && observation == 0 {
+		route := sessionview.IRCRoute{Endpoint: observeRoomEndpoint, Identity: "operator", Room: "#team", Generation: 1,
+			Connection: strings.Repeat("1", 32), Conversation: strings.Repeat("2", 32), Membership: strings.Repeat("3", 32)}
+		cut := sessionview.DirectWatermark{Sequence: 4, End: 128, SHA256: observeDigest}
+		fields := map[string]any{"type": "irc_read", "session": observeSession, "instance": observeInstance,
+			"watermark": cut, "route": route.WireFields(), "before": 0}
+		wire, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fixtureStateFrame(string(wire))
+		request := make([]byte, len(want))
+		if _, err := io.ReadFull(conn, request); err != nil || string(request) != string(want) {
+			t.Fatalf("unexpected passive Room read: %s, %v", request, err)
+		}
+		delete(fields, "before")
+		fields["status"], fields["next_before"], fields["more"] = "ok", 0, false
+		fields["rows"] = []sessionview.IRCRow{{Seq: 3, Kind: "message", Stream: strings.Repeat("f", 32),
+			Sequence: 1, Nick: "peer", Text: "Masked Room row", State: "none", Direction: "incoming"}}
+		wire, err = json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(fixtureStateFrame(string(wire))); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if mode == "direct tail" && observation == 1 {
 		cut := fmt.Sprintf(`{"seq":4,"end":128,"sha256":%q}`, observeDigest)

@@ -168,18 +168,22 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 }
 
 // ReadPublicRoom uses the separate display lane for an already admitted lead
-// room. The caller must keep exact room and journal custody through publication.
+// room. The caller keeps the original prefix and current Room custody through
+// publication.
 func (p *HelperPool) ReadPublicRoom(ctx context.Context, admission PublicDisplayAdmission, owner sessionview.Identity,
-	route sessionview.IRCRoute, before uint64, pin *ownerlaunch.ExactHistoryJournalPin,
+	room sessionview.IRCObservation, before uint64, pin *ownerlaunch.ExactHistoryJournalPin,
 ) (sessionview.IRCPage, error) {
-	if pin == nil || pin.Idle != admission.Pin || pin.Active != admission.ActivePin || route.Room != "#team" || route.Identity != "operator" || route.Peer != "" {
+	route := room.Route
+	if pin == nil || pin.Idle != admission.Pin || pin.Active != admission.ActivePin ||
+		!room.Connected || !room.Joined || room.Endpoint != route.Endpoint ||
+		route.Room != "#team" || route.Identity != "operator" || route.Peer != "" {
 		return sessionview.IRCPage{}, ErrSourceLost
 	}
 	source, err := p.openPublicDisplaySource(admission, &publicDisplayRoomSetup{Instance: owner.InstanceID, Route: route.WireFields()})
 	if err != nil {
 		return sessionview.IRCPage{}, err
 	}
-	source.helper.checkPagingPin = pin.Recheck
+	source.helper.checkPagingPin = func(ctx context.Context) error { return pin.RecheckRoomPrefix(ctx, room) }
 	return source.readRoom(ctx, owner, route, before)
 }
 
