@@ -2613,7 +2613,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}
 		var ordinaryFrontier string
 		if mounted && services.direct != nil && readerExecutable != "" {
-			ordinaryFrontier = s.snajpagentOrdinaryHistoryOffer(ctx, grant, lead, pinned, frontier)
+			ordinaryFrontier = s.snajpagentOrdinaryHistoryOffer(ctx, grant, lead, pinned, frontier, state, timing, page)
 		}
 		var planRow, planSame, planTransfer string
 		if planReady {
