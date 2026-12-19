@@ -3859,6 +3859,7 @@
     if (memberSelect) memberSelect.closest("label").hidden = !memberScopes.size;
     let member = null, memberFrontier = "";
     let retired = false, navigating = false, goalView = null, protectedSettings = null;
+    let updateGoalActivity = null;
     const stopAvailable = Boolean(page.getElementById("interrupt"));
     const client = createProtectedLeadClient({slug, scope, paging, direct, composer: composerEnabled, stop: stopAvailable,
       activity: stopAvailable || Boolean(page.getElementById("codex-work")), request, onRetired: retire});
@@ -3996,6 +3997,7 @@
       if (!keepActivity) {
         activitySnapshot = null;
         if (member) member.activity = null;
+        updateGoalActivity?.();
         stop?.invalidate();
       }
       queueView?.clear();
@@ -4632,6 +4634,7 @@
           sync?.scheduleRefresh(0);
         }
         if (member) return;
+        updateGoalActivity?.();
         if (snapshot?.currentState === "working" || snapshot?.currentState === "goals_active") {
           displayedFrontier = "";
           planView?.clear();
@@ -4665,7 +4668,10 @@
           queueView?.clear();
         }
       }
-      if (!visible) return;
+      if (!visible) {
+        updateGoalActivity?.();
+        return;
+      }
       void stop?.read();
       if (!member) void queueView?.read();
     };
@@ -4784,14 +4790,57 @@
       const canWrite = () => currentLeadScope() && goalStrip.dataset.goalWrite === "true";
       const canReadField = () => currentLeadScope() && goalStrip.dataset.goalField === "true";
       const goalField = scopedGoal(goals.goalField);
+      const activityExpires = () => activitySnapshot?.observedAtMs + refreshPolicy.activityActiveFreshMs;
+      const working = () => currentLeadScope() && !activitySnapshot?.stale && activitySnapshot?.currentState === "working" &&
+        Number.isSafeInteger(activitySnapshot.observedAtMs) && activitySnapshot.observedAtMs > 0 && Date.now() <= activityExpires();
+      const goalBusy = () => Object.assign(new Error("The current turn is still running."), {code: "goal_busy"});
+      // The shared dialog owns per-row permissions and disabled states. Apply
+      // the active-turn restriction without invalidating its read or draft.
+      const blockedControls = ["set", "edit", "save", "resume", "clear"]
+        .map(action => page.getElementById(`goal-${action}`)).filter(Boolean);
+      const resume = page.getElementById("goal-resume");
+      const idleHint = page.getElementById("goal-idle-hint");
+      let expiry = null;
+      updateGoalActivity = () => {
+        if (expiry !== null) browser.clearTimeout(expiry);
+        const blocked = working() && canWrite();
+        // Expire the hint even if the existing Activity refresh fails.
+        expiry = blocked ? browser.setTimeout(updateGoalActivity, Math.max(1, activityExpires() - Date.now() + 1)) : null;
+        for (const control of blockedControls) {
+          if (blocked) control.setAttribute("aria-disabled", "true");
+          else control.removeAttribute("aria-disabled");
+        }
+        if (idleHint) {
+          const message = resume && !resume.hidden && !resume.disabled
+            ? "The conversation is still running. You can resume this goal when it finishes."
+            : "Wait for the current turn to finish before changing the goal.";
+          if (idleHint.textContent !== message) idleHint.textContent = message;
+          idleHint.hidden = !blocked;
+        }
+      };
+      const stopBusyAction = event => {
+        if (!working()) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      };
+      for (const control of blockedControls) control.addEventListener("click", stopBusyAction, true);
+      page.getElementById("goal-edit-form")?.addEventListener("submit", stopBusyAction, true);
+
       goalView = assets.mountGoalView({document: page, isCurrent: currentLeadScope,
         confirm: text => browser.confirm(text), directory: {
           goalPage: scopedGoal(goals.goalPage), accounting: goalStrip.dataset.goalAccounting === "true", selectedDetails: true,
           goalField, canReadField, canWrite,
-          readEditObjective: selection => goalField({...selection, field: "objective"}),
+          readEditObjective: selection => working() ? Promise.reject(goalBusy()) : goalField({...selection, field: "objective"}),
           canEditObjective: () => canWrite() && canReadField() && Boolean(page.getElementById("goal-policy")),
-          mutateGoalDirectory: scopedGoal(goals.mutateGoalDirectory),
+          mutateGoalDirectory: scopedGoal(async (change, options) => {
+            if (working() && change.action !== "pause") throw goalBusy();
+            return goals.mutateGoalDirectory(change, options);
+          }),
         }});
+      if (resume && idleHint) {
+        new browser.MutationObserver(updateGoalActivity).observe(resume, {attributes: true, attributeFilter: ["hidden", "disabled"]});
+      }
+      updateGoalActivity();
     }
     protectedSettings = createSettingsPopup({protectedOptions: {
       page, browser, assets, current: currentLeadScope, bound: () => !retired && boundScope(), slug, scope, request, fetchRequest,
