@@ -164,7 +164,7 @@ func snajpagentPublicOrdinaryReceipt(lead *snajpagentHistoryLead, row inputdeliv
 	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
 	var detail snajpagentDirectIntentDetail
 	if row.Retired || row.Claim == nil || row.Key.Session != ref.Session || row.Key.Member != ref.Member ||
-		row.Key.Conversation != ref.Incarnation || row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
+		row.Key.Conversation != ref.Incarnation || row.Intent.Incarnation != ref.Incarnation || row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
 		row.Intent.BindingRevision != lead.originalBinding.Revision || json.Unmarshal(row.Intent.Detail, &detail) != nil ||
 		detail.ReceiptID != lead.receipt.ReceiptID || detail.ReceiptSHA256 != lead.audience.receiptSHA256 ||
 		detail.Boot != owner.BootID || detail.PID != owner.PID || detail.Start != owner.StartTicks {
@@ -176,4 +176,58 @@ func snajpagentPublicOrdinaryReceipt(lead *snajpagentHistoryLead, row inputdeliv
 func snajpagentPublicOrdinaryInput(row inputdelivery.ManagedAttempt) snajpagentPublicInput {
 	return snajpagentPublicInput{claim: *row.Claim, predecessor: row.Intent.Frontier,
 		textSHA256: row.Intent.TextSHA256, ordinary: true}
+}
+
+// Compute the earliest affected frontier before collecting the complete input
+// and file inventory. The receipt proves delivery independently of History.
+type snajpagentOrdinaryHistoryLimit struct {
+	bound   history.Watermark
+	pending bool
+}
+
+func readSnajpagentOrdinaryHistoryLimit(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
+	store *inputdelivery.ManagedStore, recovery *snajpagentPublicInputRecovery,
+) (snajpagentOrdinaryHistoryLimit, error) {
+	limit := snajpagentOrdinaryHistoryLimit{bound: bound}
+	ref := lead.audience.handle.Conversation
+	origin, _, err := lead.custody.Origin()
+	if err != nil {
+		return limit, err
+	}
+	err = store.ReadDirect(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
+		frontier := history.Watermark(row.Intent.Frontier)
+		if row.Key.Member != ref.Member || row.Key.Conversation != ref.Incarnation || !row.InputIssued || frontier.Sequence > bound.Sequence {
+			return true
+		}
+		receipt, ordinary, err := snajpagentPublicOrdinaryReceipt(lead, row)
+		if err != nil || !ordinary {
+			return err == nil
+		}
+		if frontier.Sequence < origin {
+			return false
+		}
+		if frontier.Sequence == bound.Sequence {
+			return frontier == bound // The inventory retains the existing Send fence here.
+		}
+		if frontier.End >= bound.End {
+			return false
+		}
+		pending := receipt.Status == "" || receipt.Status == sessionview.Pending
+		raced := receipt.Status == sessionview.Committed &&
+			(receipt.Event != "input_received" || receipt.Sequence != frontier.Sequence+1)
+		if !pending && !raced {
+			return true
+		}
+		if frontier.Sequence == limit.bound.Sequence && frontier != limit.bound ||
+			frontier.Sequence < limit.bound.Sequence && frontier.End >= limit.bound.End ||
+			frontier.Sequence > limit.bound.Sequence && frontier.End <= limit.bound.End {
+			return false
+		}
+		if frontier.Sequence < limit.bound.Sequence {
+			limit.bound = frontier
+		}
+		limit.pending = limit.pending || pending
+		return recovery.rememberOrdinary(row, 0, pending)
+	})
+	return limit, err
 }

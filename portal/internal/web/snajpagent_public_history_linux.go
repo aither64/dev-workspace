@@ -39,6 +39,7 @@ const snajpagentStrictHistoryVersion = "strict-v1"
 
 var errSnajpagentPublicHistoryOutsideScope = errors.New("outside protected public history scope")
 var errSnajpagentPublicHistoryDelivery = errors.New("delivery outside protected public history coverage")
+var errSnajpagentPublicHistoryOrdinaryPending = errors.New("protected public history is waiting for the ordinary receipt")
 var errSnajpagentPublicHistoryFilePending = errors.New("protected public history is waiting for the file receipt")
 var errSnajpagentPublicHistoryLookupTimeout = errors.New("protected public history receipt lookup timed out")
 
@@ -248,6 +249,7 @@ type snajpagentOpenedPublicHistory struct {
 	close       func()
 	checkInputs func(context.Context) error
 	attached    snajpagentPublicAttachments
+	clipped     bool
 }
 
 type snajpagentPublicDisplayProof struct {
@@ -318,15 +320,17 @@ func (s *Server) prepareSnajpagentPublicDisplay(ctx context.Context, grant *snaj
 }
 
 func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
-	pinned snajpagentPinnedHistory, id backend.Identity, status, executable string, selected snajpagentPublicHistoryReader,
-	wrap func(history.Source) history.Source,
+	pinned snajpagentPinnedHistory, id backend.Identity, status, executable string, receiptOnly bool,
+	selectReader func() (snajpagentPublicHistoryReader, error), wrap func(history.Source) history.Source,
 ) (snajpagentOpenedPublicHistory, error) {
-	proof, err := s.openSnajpagentPublicDisplay(ctx, grant, lead, pinned, executable, selected)
+	store, err := s.openSnajpagentDisplayStore(ctx, grant)
 	if err != nil {
+		if receiptOnly {
+			return snajpagentOpenedPublicHistory{}, errSnajpagentPublicHistoryOutsideScope
+		}
 		return snajpagentOpenedPublicHistory{}, err
 	}
-	store, closeStore := proof.store, proof.close
-	display := snajpagentOpenedPublicHistory{files: proof.files, close: closeStore}
+	closeStore := func() { _ = store.Close(context.WithoutCancel(ctx)) }
 	keepStore := false
 	defer func() {
 		if !keepStore {
@@ -343,8 +347,40 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 			return client, peer, err
 		},
 	}
+	limit := snajpagentOrdinaryHistoryLimit{bound: pinned.bound}
+	if s.snajpagentOrdinarySendScope(lead) {
+		limit, err = readSnajpagentOrdinaryHistoryLimit(ctx, lead, pinned.bound, store, &recovery)
+		if err != nil {
+			return snajpagentOpenedPublicHistory{}, err
+		}
+	}
+	clipped := limit.bound != pinned.bound
+	if receiptOnly && !clipped {
+		return snajpagentOpenedPublicHistory{}, errSnajpagentPublicHistoryOutsideScope
+	}
+	selected, err := selectReader()
+	if err != nil {
+		if clipped {
+			return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
+		}
+		return snajpagentOpenedPublicHistory{}, err
+	}
+	proof, err := s.prepareSnajpagentPublicDisplay(ctx, grant, lead, pinned, executable, selected)
+	if err != nil {
+		if clipped {
+			return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
+		}
+		return snajpagentOpenedPublicHistory{}, err
+	}
+	display := snajpagentOpenedPublicHistory{files: proof.files, close: closeStore, clipped: clipped}
 	attached := make(map[uint64]inputdelivery.ManagedAttempt)
-	inputs, inputSHA, err := readSnajpagentPublicInputsWithFiles(ctx, lead, pinned.bound, store, &recovery, attached)
+	readRecovery := &recovery
+	if clipped {
+		// Use only durable inputs for the verified prefix. No suffix receipt
+		// or native lookup can be used to complete its independent proof.
+		readRecovery = nil
+	}
+	inputs, inputSHA, err := readSnajpagentPublicInputsWithFiles(ctx, lead, limit.bound, store, readRecovery, attached)
 	if len(recovery.proofs) != 0 {
 		display.checkInputs = func(ctx context.Context) error {
 			installed := s.config.SnajpagentNew
@@ -361,6 +397,9 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		}
 	}
 	if err != nil {
+		if clipped {
+			return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
+		}
 		if errors.Is(err, errSnajpagentPublicHistoryFilePending) ||
 			errors.Is(err, errSnajpagentPublicHistoryLookupTimeout) && display.checkInputs != nil {
 			keepStore = true
@@ -368,27 +407,43 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		}
 		return snajpagentOpenedPublicHistory{}, err
 	}
-	origin := lead.custody.Input
-	ref := grant.audience.handle.Conversation
 	display.attached, err = s.openSnajpagentPublicAttachments(ctx, grant, lead, store, inputs, attached)
 	if err != nil {
+		if clipped {
+			return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
+		}
 		return snajpagentOpenedPublicHistory{}, err
+	}
+	if limit.pending {
+		keepStore = true
+		return display, errSnajpagentPublicHistoryOrdinaryPending
 	}
 	proof.admission.InputSHA256 = inputSHA
 	proof.admission.PrivateInputs = display.attached.setup
+	if clipped {
+		proof.admission.DisplayCeiling = limit.bound
+	}
 	source, err := grant.helpers.PublicDisplaySource(proof.admission)
 	if err != nil {
+		if clipped {
+			return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
+		}
 		if len(attached) != 0 && errors.Is(err, history.ErrSourceLost) {
 			return snajpagentOpenedPublicHistory{}, errSnajpagentPublicHistoryDelivery
 		}
 		return snajpagentOpenedPublicHistory{}, err
 	}
-	// A cursor for ungrouped public rows cannot select a strict turn page,
-	// even though both sources serve the same protected conversation scope.
+	origin := lead.custody.Input
+	ref := grant.audience.handle.Conversation
+	var pageSource history.Source = snajpagentPublicHistorySource{Source: source, store: store, inputs: inputs,
+		initialSequence: origin.Sequence, lead: lead, recovered: recovery.proofs}
+	if !clipped {
+		pageSource = wrap(pageSource)
+	}
+	// Keep the existing public cursor key. Clipping assumes neither strict
+	// coverage for the suffix nor a new cursor for an unchanged prefix.
 	publicKey := snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, selected)
-	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound},
-		wrap(snajpagentPublicHistorySource{Source: source, store: store, inputs: inputs,
-			initialSequence: origin.Sequence, lead: lead, recovered: recovery.proofs}), publicKey)
+	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: limit.bound}, pageSource, publicKey)
 	if err != nil {
 		return snajpagentOpenedPublicHistory{}, err
 	}
@@ -452,15 +507,23 @@ type snajpagentPublicInput struct {
 }
 
 type snajpagentPublicRecoveredInput struct {
-	original inputdelivery.ManagedAttempt
-	observed inputdelivery.ManagedInputProof
+	original        inputdelivery.ManagedAttempt
+	observed        inputdelivery.ManagedInputProof
+	ordinaryPending bool
 }
 
 func (proof snajpagentPublicRecoveredInput) matches(row inputdelivery.ManagedAttempt) bool {
 	if reflect.DeepEqual(row, proof.original) {
 		return true
 	}
-	if proof.observed.State == "" || !reflect.DeepEqual(row.InputProof, proof.observed) {
+	if proof.ordinaryPending {
+		// Check delivery may settle the same row while the retry is in flight.
+		// A typed refinement can keep the hold, but does not publish an input.
+		_, ordinary, err := snajpagentSavedOrdinaryReceipt(row)
+		if err != nil || !ordinary || row.InputProof.State == "" {
+			return false
+		}
+	} else if proof.observed.State == "" || !reflect.DeepEqual(row.InputProof, proof.observed) {
 		return false
 	}
 	row.InputProof = proof.original.InputProof
@@ -476,6 +539,17 @@ type snajpagentPublicPendingInput struct {
 type snajpagentPublicInputRecovery struct {
 	connect func(context.Context) (*sessionview.Client, func(context.Context) error, error)
 	proofs  map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredInput
+}
+
+func (recovery *snajpagentPublicInputRecovery) rememberOrdinary(row inputdelivery.ManagedAttempt, pending int, allowSettlement bool) bool {
+	if len(recovery.proofs)+pending >= 8 {
+		return false
+	}
+	if recovery.proofs == nil {
+		recovery.proofs = make(map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredInput)
+	}
+	recovery.proofs[*row.Claim] = snajpagentPublicRecoveredInput{original: row, ordinaryPending: allowSettlement}
+	return true
 }
 
 func (recovery *snajpagentPublicInputRecovery) read(ctx context.Context, pending []snajpagentPublicPendingInput,
@@ -513,7 +587,7 @@ func (recovery *snajpagentPublicInputRecovery) read(ctx context.Context, pending
 		if err := errors.Join(err, peer(wait)); err != nil {
 			return err
 		}
-		recovery.proofs[*row.Claim] = snajpagentPublicRecoveredInput{row, proof}
+		recovery.proofs[*row.Claim] = snajpagentPublicRecoveredInput{original: row, observed: proof}
 		if proof.State != inputdelivery.ManagedProofAccepted {
 			// The reader must still prove the entire cut with no row from this attempt.
 			continue
@@ -676,14 +750,7 @@ func readSnajpagentPublicInputsWithFiles(ctx context.Context, lead *snajpagentHi
 				if !atCut || recovery == nil {
 					return false
 				}
-				if recovery.proofs == nil {
-					recovery.proofs = make(map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredInput)
-				}
-				if len(pending)+len(recovery.proofs) >= 8 {
-					return false
-				}
-				recovery.proofs[*row.Claim] = snajpagentPublicRecoveredInput{original: row}
-				return true
+				return recovery.rememberOrdinary(row, len(pending), false)
 			}
 			if atCut || row.InputProof.State == inputdelivery.ManagedProofRefused {
 				return true

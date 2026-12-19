@@ -30,6 +30,9 @@ type PublicDisplayAdmission struct {
 	InputSHA256        string
 	StartupWitness     sessionview.DirectWatermark
 	PrivateInputs      []PublicDisplayPrivateInput
+	// DisplayCeiling limits a lead Messages projection to an exact proved
+	// prefix. The actual live pin and helper publication checks stay current.
+	DisplayCeiling Watermark
 }
 
 // PublicDisplayPrivateInput is supplied only by the original attached input's
@@ -69,6 +72,19 @@ func (p *HelperPool) PublicDisplaySource(admission PublicDisplayAdmission) (Sour
 	source, err := p.openPublicDisplaySource(admission, nil)
 	if err != nil {
 		return nil, err
+	}
+	ceiling := admission.DisplayCeiling
+	if ceiling != (Watermark{}) {
+		if admission.Conversation.Member != "lead" || admission.Startup.Valid() || !ceiling.valid() ||
+			ceiling.Sequence < admission.InitialSequence || !sameOrLaterBound(source.helper.pagingBound, ceiling) {
+			return nil, ErrSourceLost
+		}
+		for _, file := range admission.PrivateInputs {
+			if file.Sequence > ceiling.Sequence {
+				return nil, ErrSourceLost
+			}
+		}
+		source.displayCeiling = ceiling
 	}
 	return source, nil
 }
@@ -144,6 +160,7 @@ type publicDisplaySource struct {
 	inputSHA256    string
 	startupWitness Watermark
 	captionBytes   map[uint64]int
+	displayCeiling Watermark
 }
 
 type publicDisplayRequest struct {
@@ -160,6 +177,12 @@ type publicDisplayRequest struct {
 func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page PageRequest) (NativePage, error) {
 	helper := source.helper
 	scope, bound := helper.key.protected, helper.pagingBound
+	if source.displayCeiling != (Watermark{}) {
+		if page.Timing || page.Activity {
+			return NativePage{}, ErrSourceLost
+		}
+		bound = source.displayCeiling
+	}
 	older := page.Before <= page.Watermark.Sequence
 	floor := scope.initial.Sequence
 	if scope.startup.Valid() {

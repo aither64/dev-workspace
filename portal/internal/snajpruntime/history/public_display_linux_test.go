@@ -4,6 +4,7 @@ package history
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -267,6 +268,56 @@ func TestPublicRoomDisplayUsesSeparateHelperAndCurrentCutForOlder(t *testing.T) 
 	}
 }
 
+func TestPublicDisplayPageCeilingUsesExactWatermarkWithCurrentPin(t *testing.T) {
+	pool := NewHelperPool()
+	t.Cleanup(pool.Close)
+	fixture := fakeAdmission(t, "public-room") // Uses the same private display wire fixture.
+	current, ceiling, earlier := pagingTestBound(44), pagingTestBound(31), pagingTestBound(25)
+	helper := pagingTestSource(t, pool, fixture, current)
+	var checks int
+	helper.checkPagingPin = func(ctx context.Context) error {
+		checks++
+		if helper.pagingBound != current {
+			return ErrSourceLost
+		}
+		return ctx.Err()
+	}
+	source, err := preparePublicDisplayScope(helper, PublicDisplayAdmission{
+		InputSHA256: strings.Repeat("a", 64), ProtectedAdmission: ProtectedAdmission{InitialSequence: 2},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.displayCeiling = ceiling
+	for _, req := range []PageRequest{
+		{Target: fixture.Conversation, Watermark: ceiling, Before: ceiling.Sequence + 1},
+		{Target: fixture.Conversation, Watermark: ceiling, Before: 22},
+		{Target: fixture.Conversation, Watermark: earlier, Before: 20},
+	} {
+		page, err := source.ReadHistoryPage(t.Context(), req)
+		if err != nil || page.Watermark != req.Watermark {
+			t.Fatalf("clipped request did not prove its page cut: %v", err)
+		}
+	}
+	if _, err := source.ReadHistoryPage(t.Context(), PageRequest{Target: fixture.Conversation, Watermark: current, Before: 22}); !errors.Is(err, ErrSourceLost) {
+		t.Fatal("an Older request past the held prefix was accepted")
+	}
+	if _, err := source.ReadHistoryPage(t.Context(), PageRequest{Target: fixture.Conversation, Watermark: ceiling,
+		Before: ceiling.Sequence + 1, Timing: true}); !errors.Is(err, ErrSourceLost) {
+		t.Fatal("a clipped page supplied live timing")
+	}
+	log := traffic(t, fixture)
+	if checks != 6 || strings.Count(log, "public-watermark 31\n") != 3 || !strings.Contains(log, "public-read 25 20\n") {
+		t.Fatalf("request watermark or live pin verification drift: %q, checks=%d", log, checks)
+	}
+	// The reader independently refuses a bad prefix digest on the same live name.
+	source.displayCeiling.SHA256 = strings.Repeat("b", 64)
+	if _, err := source.ReadHistoryPage(t.Context(), PageRequest{Target: fixture.Conversation, Watermark: source.displayCeiling,
+		Before: source.displayCeiling.Sequence + 1}); !errors.Is(err, ErrProtectedUnsupported) {
+		t.Fatalf("the bad prefix digest was not refused: %v", err)
+	}
+}
+
 func fakePublicRoomDisplay(dotdir, session string) int {
 	input, output := bufio.NewScanner(os.Stdin), json.NewEncoder(os.Stdout)
 	var setup publicDisplaySetup
@@ -288,13 +339,21 @@ func fakePublicRoomDisplay(dotdir, session string) int {
 	}
 	for input.Scan() {
 		var req publicDisplayRequest
-		if json.Unmarshal(input.Bytes(), &req) != nil || req.Through != req.Watermark.Sequence || req.Timing != 0 {
+		if json.Unmarshal(input.Bytes(), &req) != nil || req.Through > req.Watermark.Sequence ||
+			setup.Room != nil && req.Through != req.Watermark.Sequence || req.Timing != 0 {
 			return 2
 		}
 		fmt.Fprintf(log, "public-read %d %d\n", req.Through, req.Before)
 		if setup.Room == nil {
+			fmt.Fprintf(log, "public-watermark %d\n", req.Watermark.Sequence)
+			if req.Watermark != helperWatermark(pagingTestBound(req.Watermark.Sequence)) {
+				if output.Encode(map[string]any{"type": "coverage_hold", "reason": "unsupported", "rows": []Row{}}) != nil {
+					return 2
+				}
+				continue
+			}
 			if output.Encode(map[string]any{"type": "protected_public_page", "session": session, "request": req,
-				"page_watermark": req.Watermark, "rows": []Row{}, "next_before": 0, "more": false, "final_id": nil}) != nil {
+				"page_watermark": helperWatermark(pagingTestBound(req.Through)), "rows": []Row{}, "next_before": 0, "more": false, "final_id": nil}) != nil {
 				return 2
 			}
 			continue
