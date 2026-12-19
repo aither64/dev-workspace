@@ -288,18 +288,33 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 						lock.Close()
 						return proof, err
 					}
-					if cold {
-						proof, err = admitSnajpagentColdWorker(ctx, config, lock, host, stage, &wire)
-					} else {
-						proof, err = admitSnajpagentCohortResume(ctx, config, lock, host, stage, &wire)
+					if cold && wire.Operation == supervisor.WorkerWireInspect {
+						// The stage retains its predecessor boot after publication.
+						// Keep runtime SH until the ordinary Team scope takes over.
+						runtime, err := session.TryLockExistingRuntimeShared(config.AuthorityDir, host.Descriptor.Slug)
+						if err == nil {
+							defer lock.Close()
+							defer runtime.Close()
+							cold = false
+						} else if !errors.Is(err, unix.EWOULDBLOCK) {
+							lock.Close()
+							return proof, err
+						}
 					}
-					if err != nil {
-						lock.Close()
-						return proof, err
+					if progress != nil || cold {
+						if cold {
+							proof, err = admitSnajpagentColdWorker(ctx, config, lock, host, stage, &wire)
+						} else {
+							proof, err = admitSnajpagentCohortResume(ctx, config, lock, host, stage, &wire)
+						}
+						if err != nil {
+							lock.Close()
+							return proof, err
+						}
+						release := proof.Release
+						proof.Release = func() { release(); _ = lock.Close() }
+						return proof, nil
 					}
-					release := proof.Release
-					proof.Release = func() { release(); _ = lock.Close() }
-					return proof, nil
 				}
 			}
 			var op *SnajpagentTeamScope
