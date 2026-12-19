@@ -4655,6 +4655,9 @@
       if (queueChanged === true) queueView?.changed(sent, attempt);
       void stop?.read(true);
       sync?.retry();
+      if (sent && attempt && !attempt.action && !attempt.plan && attempt.delivery !== "followUp") {
+        sync?.scheduleRefresh(0);
+      }
     };
     const observeLead = () => {
       if (!boundScope()) { retire(); return; }

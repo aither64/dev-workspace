@@ -1466,7 +1466,7 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   const lead = "3".repeat(32);
   const calls = [];
   await page.clock.install();
-  let secondDelivered = false;
+  let secondDelivered = false, deliveredPages = 0;
   const memberDelivery = () => ({
     sent: Promise.withResolvers(), delayed: Promise.withResolvers(), receipt: Promise.withResolvers(),
   });
@@ -1486,10 +1486,13 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
       transcript.entries = [
         {itemId: turnId + "/0", kind: "agentMessage", text: "Prior second member reply", turnId, turnStatus},
       ];
-      if (secondDelivered) transcript.entries.push(
-        {itemId: "event/5/input_received", kind: "userMessage", text: "Only second member", turnId, turnStatus},
-        {itemId: turnId + "/1", kind: "agentMessage", text: "Reply from second member", turnId, turnStatus},
-      );
+      if (secondDelivered) {
+        deliveredPages++;
+        transcript.entries.push(
+          {itemId: "event/5/input_received", kind: "userMessage", text: "Only second member", turnId, turnStatus},
+          {itemId: turnId + "/1", kind: "agentMessage", text: "Reply from second member", turnId, turnStatus},
+        );
+      }
     }
     return route.fulfill({json: {member: address, transcript}});
   });
@@ -1531,7 +1534,13 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   await send.click();
   await firstMemberDelivery.sent.promise;
   await expect(preview).toHaveText("Only first member");
-  await picker.selectOption("implementer1");
+  // Keep the immediate receipt inside the shared selection recovery debounce.
+  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 50)));
+  await picker.evaluate(select => {
+    select.value = "implementer1";
+    select.dispatchEvent(new Event("change", {bubbles: true}));
+  });
+  await page.clock.runFor(1);
   await expect(editor).toHaveValue("");
   await expect(page.getByText("Prior second member reply", {exact: true})).toBeVisible();
   await expect(preview).toHaveCount(0);
@@ -1539,12 +1548,15 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   await editor.fill("Only second member");
   firstMemberDelivery.delayed.resolve();
   await expect(editor).toHaveValue("Only second member");
-  // The immediate synthetic receipt must arrive after the selection refresh debounce.
-  await page.clock.fastForward(250);
-  await send.click();
+  await expect(send).toBeEnabled();
+  await send.evaluate(button => button.click());
   await expect(editor).toHaveValue("");
+  await expect(preview).toHaveText("Only second member");
+  await page.clock.runFor(1);
   await expect(page.getByText("Reply from second member", {exact: true})).toBeVisible();
   await expect(preview).toHaveCount(0);
+  assert.equal(deliveredPages, 1, "the receipt coalesces one Newest");
+  await page.clock.resume();
   await picker.selectOption("lead");
   await expect(editor).toHaveValue("Lead draft");
   await expect(check).toBeHidden();
