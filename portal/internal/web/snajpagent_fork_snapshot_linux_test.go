@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -17,6 +19,55 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 )
+
+func TestSnajpagentWholeForkQualifiesExactWriterForBothReaderChecks(t *testing.T) {
+	for _, writer := range []string{"retained", "fresh"} {
+		t.Run(writer, func(t *testing.T) {
+			root := t.TempDir()
+			app := filepath.Join(root, writer)
+			executable := filepath.Join(root, "native")
+			if err := os.MkdirAll(filepath.Join(app, "bin"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(executable, nil, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(executable, filepath.Join(app, "bin", "snajpagent")); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			reader := filepath.Join(root, "reader")
+			open := func(ctx context.Context, writer string) (string, error) {
+				calls++
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				exact, err := filepath.EvalSymlinks(writer)
+				if err != nil || exact != executable {
+					return "", sessionlaunch.ErrHeld
+				}
+				return reader, nil
+			}
+			if _, err := open(t.Context(), app); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatal("package directory qualified as a native executable", err)
+			}
+			got, recheck, err := qualifySnajpagentForkSourceReader(t.Context(), app, open)
+			if err != nil || got != reader || recheck == nil {
+				t.Fatal("exact source writer did not select its reader", err)
+			}
+			if err := recheck(t.Context()); err != nil || calls != 3 {
+				t.Fatalf("reader recheck returned %v after %d lookups", err, calls)
+			}
+			reader = filepath.Join(root, "another-reader")
+			if err := recheck(t.Context()); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatal("changed reader survived publication check", err)
+			}
+			if _, _, err := qualifySnajpagentForkSourceReader(t.Context(), root, open); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatal("foreign writer qualified", err)
+			}
+		})
+	}
+}
 
 func TestSnajpagentWholeForkRetainedSourcePrefersStrict(t *testing.T) {
 	ref := agentbackend.ConversationRef{Member: "lead", NativeID: strings.Repeat("a", 32)}

@@ -5,6 +5,7 @@ package web
 import (
 	"context"
 	"errors"
+	"path/filepath"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -40,9 +41,9 @@ func (s *Server) captureSnajpagentForkSnapshots(ctx context.Context, grant *snaj
 		return zero, nil, wholeForkHold("delivery-inventory", err)
 	}
 	app := lead.custody.Spec.Descriptor.AppStorePath
-	reader, err := installed.OpenHistoryReader(ctx, app)
-	if err != nil || reader == "" {
-		return zero, nil, wholeForkHold("source-reader", errors.Join(err, sessionlaunch.ErrHeld))
+	reader, recheckReader, err := qualifySnajpagentForkSourceReader(ctx, app, installed.OpenHistoryReader)
+	if err != nil {
+		return zero, nil, wholeForkHold("source-reader", err)
 	}
 	retained := installed.RetainedPairedWriter
 	capture := snajpagentForkCapture{cohort: cohort, rows: make(map[string][]ownerlaunch.ForkRoleRow, len(cohort.seats))}
@@ -87,11 +88,7 @@ func (s *Server) captureSnajpagentForkSnapshots(ctx context.Context, grant *snaj
 				return err
 			}
 		}
-		qualified, err := installed.OpenHistoryReader(ctx, app)
-		if err != nil || qualified != reader {
-			return sessionlaunch.ErrHeld
-		}
-		return nil
+		return recheckReader(ctx)
 	}
 	if err := s.captureSnajpagentWholeForkLeadGoals(ctx, lead, &capture, current); err != nil {
 		return zero, nil, wholeForkHold("source-goals", err)
@@ -101,6 +98,21 @@ func (s *Server) captureSnajpagentForkSnapshots(ctx context.Context, grant *snaj
 	}
 	capture.check = current
 	return capture, cohort.close, nil
+}
+
+func qualifySnajpagentForkSourceReader(ctx context.Context, app string, open func(context.Context, string) (string, error)) (string, func(context.Context) error, error) {
+	writer := filepath.Join(app, "bin", "snajpagent")
+	reader, err := open(ctx, writer)
+	if err != nil || reader == "" {
+		return "", nil, errors.Join(err, sessionlaunch.ErrHeld)
+	}
+	return reader, func(ctx context.Context) error {
+		current, err := open(ctx, writer)
+		if err != nil || current != reader {
+			return errors.Join(err, sessionlaunch.ErrHeld)
+		}
+		return nil
+	}, nil
 }
 
 func readSnajpagentForkSourceRows(ctx context.Context, admission history.ForkTransferAdmission, bound history.Watermark,
