@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
@@ -193,6 +194,11 @@ func (c *Controller) continueResumeMembers(ctx context.Context, record *continua
 			if check(ctx) != nil {
 				return ErrHeld
 			}
+			if request.Cold != nil {
+				if err := checkColdMemberIssueTime(ctx); err != nil {
+					return err
+				}
+			}
 			expected, err := supervisor.MemberStageRef(*resume.Supervisor, member.Request)
 			if err != nil {
 				return err
@@ -200,6 +206,13 @@ func (c *Controller) continueResumeMembers(ctx context.Context, record *continua
 			worker, err := peer.StageMember(*resume.Supervisor, member.Request)
 			if err != nil || worker != expected {
 				return ErrHeld
+			}
+			if request.Cold != nil {
+				// A slow stage can consume the allowance. Its immutable bytes
+				// can be reopened by the same attempt if no issue was saved.
+				if err := checkColdMemberIssueTime(ctx); err != nil {
+					return err
+				}
 			}
 			if err := c.checkpointMember(record, i, ManagedResumeMemberProgress{Worker: worker}); err != nil {
 				return err
@@ -246,6 +259,17 @@ func (c *Controller) continueResumeMembers(ctx context.Context, record *continua
 		resume.Phase = Ready
 		next.Resume = &resume
 	})
+}
+
+func checkColdMemberIssueTime(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	const localMargin = 5 * time.Second // checkpoint, admission rechecks and stopped-pin release
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < supervisor.WorkerWireLaunchWait+localMargin {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 func (c *Controller) checkpointMember(record *continuation, index int, progress ManagedResumeMemberProgress) error {

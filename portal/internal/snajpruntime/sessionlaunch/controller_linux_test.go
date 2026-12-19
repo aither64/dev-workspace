@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
@@ -961,23 +962,105 @@ func TestManagedNewControllerBindsExactStagedCommitment(t *testing.T) {
 }
 
 func TestManagedResumePersistsSuccessorWithoutChangingOriginalInput(t *testing.T) {
-	testManagedResume(t, false, false)
+	testManagedResume(t, false, false, false)
 }
 
 func TestManagedTeamResumePublishesOnlyAfterPassiveMemberRecovery(t *testing.T) {
-	testManagedResume(t, true, false)
+	testManagedResume(t, true, false, false)
 }
 
 func TestManagedForkResealsAndResumesWithoutInitialInput(t *testing.T) {
-	testManagedResume(t, false, true)
+	testManagedResume(t, false, true, false)
+}
+
+func TestManagedColdTeamDeadlineBeforeCheckpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { testManagedResume(t, true, false, true) })
+}
+
+func checkColdTeamIssueDeadline(t *testing.T, c *Controller, team *resumeTeamPeer, prior LeadCustody,
+	request ManagedResumeSpec, memberReleases *int,
+) {
+	t.Helper()
+	sequence, operation, err := prior.Origin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead := request.Spec.Worker.ManagedResume
+	member := team.member.Request.ManagedResume
+	sealLead, err := managedCut(lead, prior.Spec, sequence, operation, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := team.member.FirstInput
+	sealMember, err := managedCut(member, prior.Spec, first.Sequence, first.RequestID, nil, lead.Cut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := hostcontroller.ColdObservation{Predecessor: prior.Running.InvocationRef, CurrentBootID: team.host.BootID}
+	proof := ManagedResumeCutProof{BindingRevision: prior.Binding.Revision, BindingSHA256: digestValue(prior.Binding),
+		OriginSequence: sequence, OriginOperation: operation,
+		Lead:    SealedResumeWriter{Worker: lead.Predecessor, Journal: sealLead, ReadySHA256: lead.ReadySHA256},
+		Members: []SealedResumeWriter{{Worker: member.Predecessor, Journal: sealMember, ReadySHA256: member.ReadySHA256}}}
+	c.ResumeCold = func(_ context.Context, selected ManagedColdResumeLink) (ManagedColdResumeSource, error) {
+		if selected != *request.Cold {
+			t.Fatal("requested a different cold source")
+		}
+		return ManagedColdResumeSource{Host: observed, Cut: proof}, nil
+	}
+	hostStarts, leadReleases := 0, 0
+	c.Host = coldResumePeer{peers: team.peers, expected: observed, checkIssued: func() { hostStarts++ }}
+	resume := func(allowance time.Duration) (LeadCustody, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), allowance)
+		defer cancel()
+		return c.ResumeManagedCold(ctx, prior, request, func() error { leadReleases++; return nil })
+	}
+	for _, attempt := range []struct {
+		allowance time.Duration
+		stageTime time.Duration
+		stages    int
+	}{
+		{18 * time.Second, 0, 0},
+		{24 * time.Second, 2 * time.Second, 1},
+	} {
+		team.stageTime = attempt.stageTime
+		if _, err := resume(attempt.allowance); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("short cold allowance reached member issue: %v", err)
+		}
+		saved, found, err := c.InspectManagedColdResume(t.Context(), prior, *request.Cold)
+		if err != nil || !found || saved.Phase != LeadProved || len(saved.Members) != 0 ||
+			team.stages != attempt.stages || *memberReleases != 0 || len(team.exchange) != 0 {
+			t.Fatalf("short cold allowance changed issue custody: found=%t phase=%s stages=%d releases=%d exchanges=%v error=%v",
+				found, saved.Phase, team.stages, *memberReleases, team.exchange, err)
+		}
+	}
+	team.stageTime = 0
+	if _, err := resume(time.Minute); !errors.Is(err, errLost) {
+		t.Fatalf("first member issue did not retain the lost response: %v", err)
+	}
+	team.inspectMissing = true
+	if _, err := resume(18 * time.Second); !errors.Is(err, ErrHeld) {
+		t.Fatalf("missing saved member was not held: %v", err)
+	}
+	team.inspectMissing = false
+	current, err := resume(18 * time.Second)
+	if err != nil || len(current.Members) != 1 || current.Members[0].Ready != team.ready ||
+		hostStarts != 1 || leadReleases != 1 || *memberReleases != 1 || team.stages != 2 ||
+		!reflect.DeepEqual(team.exchange, []supervisor.WorkerOperation{supervisor.WorkerWireResume,
+			supervisor.WorkerWireInspect, supervisor.WorkerWireInspect}) {
+		t.Fatalf("saved cold worker was not recovered by exact Inspect: starts=%d releases=%d/%d exchanges=%v error=%v",
+			hostStarts, leadReleases, *memberReleases, team.exchange, err)
+	}
 }
 
 type resumeTeamPeer struct {
 	*peers
-	member   ManagedResumeMemberSpec
-	ready    supervisor.WorkerReceipt
-	exchange []supervisor.WorkerOperation
-	extra    *resumeTeamPeer
+	member         ManagedResumeMemberSpec
+	ready          supervisor.WorkerReceipt
+	exchange       []supervisor.WorkerOperation
+	extra          *resumeTeamPeer
+	stages         int
+	stageTime      time.Duration
+	inspectMissing bool
 }
 
 func (p *resumeTeamPeer) StageMember(host supervisor.Observation, request supervisor.WorkerRequest) (supervisor.WorkerRequestRef, error) {
@@ -985,8 +1068,10 @@ func (p *resumeTeamPeer) StageMember(host supervisor.Observation, request superv
 		return p.extra.StageMember(host, request)
 	}
 	if host != p.supervisor || request != p.member.Request {
-		p.t.Fatal("staged a different archived member")
+		p.t.Fatal("staged a different retained member")
 	}
+	p.stages++
+	time.Sleep(p.stageTime)
 	return supervisor.MemberStageRef(host, request)
 }
 
@@ -1005,11 +1090,15 @@ func (p *resumeTeamPeer) ExchangeMember(ctx context.Context, fresh hostcontrolle
 	if op == supervisor.WorkerWireResume {
 		return supervisor.WorkerWireReply{}, errLost
 	}
-	return supervisor.WorkerWireReply{Request: supervisor.WorkerWireRequest{Version: supervisor.MemberWorkerWireVersion,
-		Operation: op, Host: host.WorkerHost(), Worker: worker}, Outcome: supervisor.WorkerFound, Receipt: &p.ready}, nil
+	reply := supervisor.WorkerWireReply{Request: supervisor.WorkerWireRequest{Version: supervisor.MemberWorkerWireVersion,
+		Operation: op, Host: host.WorkerHost(), Worker: worker}, Outcome: supervisor.WorkerFound, Receipt: &p.ready}
+	if p.inspectMissing {
+		reply.Outcome, reply.Receipt = supervisor.WorkerMissing, nil
+	}
+	return reply, nil
 }
 
-func testManagedResume(t *testing.T, cohort, fork bool) {
+func testManagedResume(t *testing.T, cohort, fork, coldDeadline bool) {
 	t.Helper()
 	c, spec, p := fixture(t)
 	spec.Worker.ManagedNewV1 = strings.Repeat("7", 64)
@@ -1194,6 +1283,11 @@ func testManagedResume(t *testing.T, cohort, fork bool) {
 	p.host.RequestID = next.Descriptor.RequestID
 	p.host.Digest = strings.Repeat("4", 64)
 	p.host.InvocationID = strings.Repeat("2", 32)
+	if coldDeadline {
+		p.host.BootID = "11111111-2222-4333-8444-999999999999"
+		p.owner.BootID, team.ready.Owner.BootID = p.host.BootID, p.host.BootID
+		request.Cold = &ManagedColdResumeLink{OperationID: request.OperationID, SourceSHA256: strings.Repeat("b", 64)}
+	}
 	p.supervisor = supervisor.Observation{Version: 1, Descriptor: next.Descriptor, Digest: p.host.Digest,
 		BootID: p.host.BootID, InvocationID: p.host.InvocationID, ControlGroup: p.host.ControlGroup,
 		PID: p.host.MainPID, PIDStart: "23456"}
@@ -1201,6 +1295,10 @@ func testManagedResume(t *testing.T, cohort, fork bool) {
 	p.worker, err = supervisor.LeadStageRef(p.supervisor, next.Worker)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if coldDeadline {
+		checkColdTeamIssueDeadline(t, c, team, predecessor, request, &memberReleases)
+		return
 	}
 	releases := 0
 	p.workerResumeErr = errLost

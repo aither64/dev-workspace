@@ -55,9 +55,7 @@ func (s *Server) recoverSnajpagentRuntimeSession(ctx context.Context, slug, boot
 	}
 	if s.launchRecovery(slug, func() {
 		defer func() { <-slots }()
-		attempt, cancel := context.WithTimeout(ctx, 90*time.Second)
-		defer cancel()
-		err := s.recoverSnajpagentCold(attempt, slug, boot)
+		err := s.recoverSnajpagentCold(ctx, slug, boot)
 		status := recoveryStatus{State: "active"}
 		if err != nil {
 			status = recoveryStatus{State: "failed", ExecutionHeld: true,
@@ -71,7 +69,10 @@ func (s *Server) recoverSnajpagentRuntimeSession(ctx context.Context, slug, boot
 	return false
 }
 
-func (s *Server) recoverSnajpagentCold(ctx context.Context, slug, boot string) error {
+func (s *Server) recoverSnajpagentCold(parent context.Context, slug, boot string) error {
+	started := time.Now()
+	ctx, cancel := context.WithDeadline(parent, started.Add(90*time.Second))
+	defer cancel()
 	scope := s.snajpagentHistoryScope(slug)
 	tracking, err := session.FindSnajpagentTracking(scope.Workspace, slug)
 	if err != nil || tracking.Archived || tracking.Terminal {
@@ -127,7 +128,14 @@ func (s *Server) recoverSnajpagentCold(ctx context.Context, slug, boot string) e
 			}
 			releaseTeam := release
 			defer func() { releaseTeam() }()
-			return s.continueSnajpagentCold(ctx, transition, a, boot, func() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// The verified Full roster has serial worker and Room work. Like
+			// Full Revive, allow three minutes total, counted from admission.
+			full, cancelFull := context.WithDeadline(parent, started.Add(3*time.Minute))
+			defer cancelFull()
+			return s.continueSnajpagentCold(full, transition, a, boot, func() {
 				releaseTeam()
 				releaseTeam = func() {}
 			})
