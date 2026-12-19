@@ -100,6 +100,7 @@ type Row struct {
 	TurnID     string             // optional, verified and stable for this row
 	TurnStatus string             // optional, protected close outcome
 	Input      ProtectedTurnInput `json:"-"` // private to the application
+	tool       *toolDisplay
 }
 
 // ProtectedTurnInput is the native receipt join retained only on a proved
@@ -262,6 +263,11 @@ func projectRows(rows []Row) ([]backend.TranscriptEntry, error) {
 			entry.Kind = "tool"
 			entry.Summary = "Tool"
 			entry.Activity = &backend.TranscriptActivity{}
+			if row.tool != nil {
+				entry.Summary = row.tool.name
+				entry.Activity.Status = row.tool.status
+				entry.Details = row.tool.details
+			}
 		default:
 			return nil, ErrInvalidPage
 		}

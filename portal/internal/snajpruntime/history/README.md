@@ -95,10 +95,13 @@ existing Activity read when the selected owner, turn and committed cut still
 match. An absent sample leaves counts unavailable. The legacy reader keeps
 its original request shape. Earlier pages do not request Activity.
 
-All and Activity show fixed local tool labels with stable event IDs. Open
-strict tool rows stay outside the sealed transcript's paging and proof state.
-Counts cover the sampled turn independently of the visible row limit. The
-reader excludes tool details, hosted search and private IRC from this display.
+All and Activity use the same local tool rows with stable event IDs. A
+matched reader can add a verified built-in operation and its actual recorded
+disposition to open, sealed, and Older rows. The approved detail fields include requested operation facts and outcome.
+Argument and result text stay private. Older readers and events without optional display evidence retain
+the fixed markers. Open strict tool rows stay outside the sealed transcript’s
+paging and proof state. Counts cover the sampled turn independently of the
+visible row limit. Hosted search and private IRC stay outside this display.
 
 ## Private live preview fixture
 

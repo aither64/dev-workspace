@@ -168,6 +168,10 @@ func readHelperWatermark(raw json.RawMessage) (Watermark, bool) {
 }
 
 func readHelperRows(raw json.RawMessage, timestamps bool) ([]Row, error) {
+	return readHelperRowsWithTools(raw, timestamps, false)
+}
+
+func readHelperRowsWithTools(raw json.RawMessage, timestamps, tools bool) ([]Row, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if start, err := decoder.Token(); err != nil || start != json.Delim('[') {
 		return nil, ErrSourceLost
@@ -188,6 +192,9 @@ func readHelperRows(raw json.RawMessage, timestamps bool) ([]Row, error) {
 				return nil, ErrSourceLost
 			}
 		}
+		if tools && fields["tool"] != nil {
+			count++
+		}
 		if len(fields) != count || !fields.read("id", &row.ID) || !fields.read("role", &row.Role) ||
 			!fields.read("text", &row.Text) || !validRowID(row.ID) || ids[row.ID] ||
 			len(row.Text) > helperTextBytes || !plainText(row.Text) {
@@ -197,6 +204,12 @@ func readHelperRows(raw json.RawMessage, timestamps bool) ([]Row, error) {
 		case "user", "assistant", "tool":
 		default:
 			return nil, ErrSourceLost
+		}
+		if fields["tool"] != nil {
+			row.tool = decodeToolDisplay(fields["tool"], row)
+			if row.tool == nil {
+				return nil, ErrSourceLost
+			}
 		}
 		ids[row.ID] = true
 		rows = append(rows, row)
