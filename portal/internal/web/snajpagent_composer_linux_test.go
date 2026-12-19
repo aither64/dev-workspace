@@ -200,7 +200,10 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
 		t.Skip("set PORTAL_BROWSER_TEST=1 to run mounted protected composer")
 	}
-	for _, scenario := range []string{"composer", "public-v1", "tool-details", "ordinary-recovery", "member", "member-direct", "member-caption", "tabs", "whole-fork", "peer-status"} {
+	for _, scenario := range []string{
+		"composer", "public-v1", "tool-details", "ordinary-recovery", "member",
+		"member-irc", "member-direct", "member-caption", "tabs", "whole-fork", "peer-status",
+	} {
 		t.Run(scenario, func(t *testing.T) { testProtectedComposerBrowser(t, scenario) })
 	}
 }
@@ -231,7 +234,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			})
 			return
 		}
-		if (scenario == "member" || scenario == "member-direct" || scenario == "member-caption" || scenario == "tabs" ||
+		if (scenario == "member" || scenario == "member-irc" || scenario == "member-direct" || scenario == "member-caption" || scenario == "tabs" ||
 			scenario == "whole-fork" || scenario == "peer-status" || scenario == "tool-details") && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
 			team := &teamManagementView{Rows: []teamMemberView{
 				{Address: "lead", State: "ready", StateLabel: "ready"},
@@ -261,7 +264,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			})
 			return
 		}
-		if scenario == "tabs" && r.URL.Path == "/api/sessions/"+f.audience.receipt.Slug+"/team" {
+		if (scenario == "tabs" || scenario == "member-irc") && r.URL.Path == "/api/sessions/"+f.audience.receipt.Slug+"/team" {
 			serveTeamRoomBrowserPage(f, w, r)
 			return
 		}

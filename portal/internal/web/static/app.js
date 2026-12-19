@@ -4856,6 +4856,16 @@
           Number.isSafeInteger(file.size) && file.size >= 0 && file.state === "ready" &&
           file.downloadUrl === `/uploads/s-${slug}/${file.id}/content?conversationScope=${scope}` &&
           file.deleteUrl === undefined && file.references === undefined));
+    const participantEntry = entry => {
+      if (entry?.kind !== "teamMessage" || typeof entry.itemId !== "string") return false;
+      const identity = /^team-irc:[0-9a-f]{32}:([1-9][0-9]{0,18})$/.exec(entry.itemId);
+      const source = entry.communication;
+      return Boolean(identity && validEventSequence(identity[1]) && typeof entry.text === "string" &&
+        Object.keys(entry).every(key => ["itemId", "kind", "text", "timestamp", "communication"].includes(key)) &&
+        toolObject(source) && source.kind === "team" &&
+        Object.keys(source).every(key => key === "kind" || key === "from") &&
+        (source.from === undefined || typeof source.from === "string"));
+    };
     const validPublicEntry = (entry, leadFiles = false) => {
       const tool = entry?.kind === "tool";
       if (!entry || typeof entry.itemId !== "string" ||
@@ -4938,9 +4948,10 @@
       const projected = projection === "public-v1";
       if (result.entries.some(entry => entry?.kind === "tool" && !normalizeTool(entry, projected))) throw changedHistory;
       if (selected) {
-        if (projection != null && (!projected || result.entries.length > 100 ||
-            result.entries.some(entry => entry.kind === "userMessage" || !validPublicEntry(entry)) ||
-            new Set(result.entries.map(entry => entry.itemId)).size !== result.entries.length)) throw changedHistory;
+        if (result.entries.some(entry => entry?.kind === "teamMessage" ? !projected || !participantEntry(entry) :
+            projected && (entry?.kind === "userMessage" || !validPublicEntry(entry))) ||
+            projection != null && (!projected || result.entries.length > 100 ||
+              new Set(result.entries.map(entry => entry.itemId)).size !== result.entries.length)) throw changedHistory;
         return result;
       }
       const strict = projection === "strict-v1" && !cursor;
@@ -4982,7 +4993,7 @@
     const communicationScope = communicationPanel?.dataset.communicationScope;
     let roomRead = null, roomPage = null, roomRows = [], roomStatus = "", sessionRows = [], sessionRead = "";
     const showSessions = () => !member && ["all", "sessions"].includes(filter);
-    const showRoom = () => !member && ["all", "team"].includes(filter);
+    const showRoom = () => ["all", "team"].includes(filter);
     const roomBound = () => teamScope && roomGeneration &&
       teamScope === teamPanel.dataset.protectedTeam && roomGeneration === room.dataset.teamIrc;
     const roomCurrent = () => currentHistoryScope() && showRoom() && roomBound();
@@ -5123,7 +5134,8 @@
       }
       if (communicationScope) scopedSources.observe(communicationPanel, {attributes: true, attributeFilter: ["data-communication-scope"]});
     }
-    const visible = (entry, name = filter) => transcriptEntryVisible(entry, name);
+    const visible = (entry, name = filter) => member && entry.kind === "teamMessage" ?
+      name === "all" || name === "messages" : transcriptEntryVisible(entry, name);
     const updateOutput = () => { if (newOutput) newOutput.hidden = !(views.get(filter) || allView).unread; };
     const follow = () => {
       if (!transcript) return;
@@ -5138,7 +5150,9 @@
       const knownHistory = [...history.rows, ...workingRows()];
       const historyRows = filter === "team" || filter === "sessions" ? [] : knownHistory.filter(({entry}) => visible(entry));
       const visibleSessions = showSessions() ? sessionRows : [];
-      const visibleRows = [...historyRows, ...(showRoom() ? roomRows : []), ...visibleSessions];
+      const participants = new Set(historyRows.filter(({entry}) => entry.kind === "teamMessage").map(({entry}) => entry.itemId));
+      const sharedRoom = showRoom() ? roomRows.filter(({key}) => !participants.has(key)) : [];
+      const visibleRows = [...historyRows, ...sharedRoom, ...visibleSessions];
       const separators = new Map([...entries.children].filter(node => node.dataset.transcriptDateKey)
         .map(node => [node.dataset.transcriptDateKey, node]));
       let lastDate = "", dateOccurrence = 0;

@@ -115,6 +115,7 @@ func (s *Server) bindSnajpagentMemberStartupSource(ctx context.Context, op *Snaj
 		ActivePin: pinned.activePin, Reader: request.reader, Config: launch.Native.ConfigPath, ConfigSHA256: worker.ConfigDigest,
 		AuthDir: authDirectory, AuthDirectory: ownerlaunch.JournalFileID{Device: pinned.authDirectory.Device, Inode: pinned.authDirectory.Inode},
 		AuthRevisionSHA256: startup.AuthRevisionSHA256, InputSHA256: planDigest(""), StartupWitness: startup.Startup,
+		MemberRoom: snajpagentTeamIRCEndpoint(*op.Roster),
 	}, startup: startup, files: files, checkFiles: checkFiles}, nil
 }
 

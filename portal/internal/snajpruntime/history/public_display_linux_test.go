@@ -151,7 +151,7 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, localRequest, 2, false, captionBytes)
+			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, localRequest, 2, false, captionBytes, "")
 			if name == "exact" || name == "null final" || name == "timed newest" || name == "row timestamp" || name == "steering" || name == "activity newest" || name == "proved file-only" {
 				if err != nil || len(page.Rows) != 4 || page.Rows[0].Input.Sequence != 10 || page.Rows[0].Text != rows[0].Text || page.Rows[2] != rows[2] ||
 					!page.More || page.NextBefore != 12 || page.Watermark != frozen ||
@@ -389,7 +389,7 @@ func TestPublicDisplayStartupPeerWire(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, request, 1, true, nil)
+		return decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, request, 1, true, nil, "")
 	}
 	page, err := decode()
 	if err != nil || len(page.Rows) != 2 || page.Watermark != frozen || page.NextBefore != 12 || page.DisplayFinalID != "" {
@@ -435,5 +435,75 @@ func TestProtectedUnsupportedRefusesOnlyEmptyCoverage(t *testing.T) {
 		if errors.Is(err, ErrProtectedUnsupported) != test.want || test.want && !errors.Is(err, ErrProtectedCoverage) {
 			t.Fatalf("unsupported discriminator for %s: %v", test.wire, err)
 		}
+	}
+}
+
+func TestPublicDisplayParticipantIRC(t *testing.T) {
+	frozen := pagingTestBound(21)
+	request := publicDisplayRequest{Watermark: helperWatermark(frozen),
+		Directory: protectedFileID{"1", "2"}, Journal: protectedFileID{"1", "3"},
+		Through: frozen.Sequence, Before: 19, InputSHA: emptyPublicDisplayInputSHA256}
+	ref := testView().Conversation
+	ref.Member = "implementer0"
+	stream := strings.Repeat("a", 32)
+	room := "team/" + strings.Repeat("b", 32)
+	row := func(id string, sequence uint64) map[string]any {
+		return map[string]any{"id": id, "role": "team", "text": "Same fixture text",
+			"irc": map[string]any{"endpoint": room, "stream": stream, "sequence": sequence, "nick": "Fixture operator"}}
+	}
+	first := row("event/12/irc_admitted/9", 3)
+	second := row("event/12/irc_admitted/11", 4)
+	authored := row("event/16/irc_authored", 6)
+	decode := func(rows []map[string]any, endpoint string, peer bool) (NativePage, error) {
+		t.Helper()
+		wire, err := json.Marshal(map[string]any{"type": "protected_public_page", "session": ref.NativeID, "request": request,
+			"page_watermark": helperWatermark(frozen), "rows": rows, "next_before": 12, "more": true, "final_id": nil})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, request, 1, peer, nil, endpoint)
+	}
+	page, err := decode([]map[string]any{first, second, authored}, room, true)
+	if err != nil || len(page.Rows) != 3 || page.NextBefore != 12 {
+		t.Fatalf("participant group: %d rows, next %d, error %v", len(page.Rows), page.NextBefore, err)
+	}
+	entries, err := projectRows(page.Rows)
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("participant projection: %d entries, error %v", len(entries), err)
+	}
+	for i, suffix := range []string{"3", "4", "6"} {
+		entry := entries[i]
+		if entry.Kind != "teamMessage" || entry.ItemID != "team-irc:"+stream+":"+suffix || entry.Text != "Same fixture text" ||
+			entry.Communication == nil || entry.Communication.Kind != "team" || entry.Communication.From != "Fixture operator" {
+			t.Fatalf("invalid participant entry %d: %+v", i, entry)
+		}
+	}
+	for _, tc := range []struct {
+		name, endpoint string
+		peer           bool
+		rows           []map[string]any
+	}{
+		{"lead", room, false, []map[string]any{first}},
+		{"no bound endpoint", "", true, []map[string]any{first}},
+		{"different endpoint", "team/" + strings.Repeat("c", 32), true, []map[string]any{first}},
+		{"duplicate presentation ID", room, true, []map[string]any{first, row("event/13/irc_admitted/10", 3)}},
+		{"reversed admission group", room, true, []map[string]any{second, first}},
+		{"source after admission", room, true, []map[string]any{row("event/12/irc_admitted/13", 3)}},
+		{"old source outside page group", room, true, []map[string]any{row("event/11/irc_admitted/9", 3)}},
+		{"authored after cutoff", room, true, []map[string]any{row("event/19/irc_authored", 3)}},
+		{"zero stream sequence", room, true, []map[string]any{row("event/12/irc_admitted/9", 0)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := decode(tc.rows, tc.endpoint, tc.peer); !errors.Is(err, ErrSourceLost) {
+				t.Fatalf("unexpected result %v", err)
+			}
+		})
+	}
+	wire, err := json.Marshal([]map[string]any{first})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readHelperRowsWithTools(wire, true, true); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("unscoped row decoder accepted participant presentation: %v", err)
 	}
 }

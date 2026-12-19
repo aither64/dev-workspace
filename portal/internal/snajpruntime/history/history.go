@@ -98,13 +98,19 @@ type ProtectedFinalAnswer struct {
 
 type Row struct {
 	ID         string
-	Role       string // user, assistant or tool
+	Role       string // user, assistant, tool or team
 	Text       string
 	Timestamp  string             // optional, verified RFC3339
 	TurnID     string             // optional, verified and stable for this row
 	TurnStatus string             // optional, protected close outcome
 	Input      ProtectedTurnInput `json:"-"` // private to the application
 	tool       *toolDisplay
+	irc        *memberIRCDisplay
+}
+
+// memberIRCDisplay carries presentation identity from the admitted masked reader.
+type memberIRCDisplay struct {
+	itemID, nick string
 }
 
 // ProtectedTurnInput is the native receipt join retained only on a proved
@@ -269,6 +275,13 @@ func projectRows(rows []Row) ([]backend.TranscriptEntry, error) {
 			entry.Kind = "userMessage"
 		case "assistant":
 			entry.Kind = "agentMessage"
+		case "team":
+			if row.irc == nil {
+				return nil, ErrInvalidPage
+			}
+			entry.Kind = "teamMessage"
+			entry.ItemID = row.irc.itemID
+			entry.Communication = &backend.TranscriptCommunication{Kind: "team", From: row.irc.nick}
 		case "tool":
 			entry.Kind = "tool"
 			entry.Summary = "Tool"

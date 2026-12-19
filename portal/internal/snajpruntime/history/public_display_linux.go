@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"math"
 	"strconv"
 	"strings"
 
@@ -29,7 +30,9 @@ type PublicDisplayAdmission struct {
 	AuthRevisionSHA256 string
 	InputSHA256        string
 	StartupWitness     sessionview.DirectWatermark
-	PrivateInputs      []PublicDisplayPrivateInput
+	// MemberRoom is the retained Team endpoint for the selected Startup peer.
+	MemberRoom    string
+	PrivateInputs []PublicDisplayPrivateInput
 	// DisplayCeiling limits a lead Messages projection to an exact proved
 	// prefix. The actual live pin and helper publication checks stay current.
 	DisplayCeiling Watermark
@@ -100,7 +103,9 @@ func (p *HelperPool) openPublicDisplaySource(admission PublicDisplayAdmission, r
 	if peer && (room != nil || admission.Continuity != nil || admission.MemberDirect != nil ||
 		admission.InputSHA256 != emptyPublicDisplayInputSHA256 || !witness.valid() ||
 		!admission.Startup.Matches(admission.StartupWitness)) ||
-		!peer && witness != (Watermark{}) {
+		!peer && witness != (Watermark{}) ||
+		admission.MemberRoom != "" && (!peer || admission.Conversation.Member == "lead" ||
+			!strings.HasPrefix(admission.MemberRoom, "team/") || !lowerHex(strings.TrimPrefix(admission.MemberRoom, "team/"), 32)) {
 		return publicDisplaySource{}, ErrSourceLost
 	}
 	source, err := p.openLiveProtectedSource(admission.ProtectedAdmission,
@@ -152,7 +157,7 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 	helper.member.display = true
 	helper.member.room = room != nil
 	return publicDisplaySource{helper: helper, inputSHA256: admission.InputSHA256,
-		startupWitness: Watermark(admission.StartupWitness), captionBytes: captionBytes}, nil
+		startupWitness: Watermark(admission.StartupWitness), captionBytes: captionBytes, memberRoom: admission.MemberRoom}, nil
 }
 
 type publicDisplaySource struct {
@@ -161,6 +166,7 @@ type publicDisplaySource struct {
 	startupWitness Watermark
 	captionBytes   map[uint64]int
 	displayCeiling Watermark
+	memberRoom     string
 }
 
 type publicDisplayRequest struct {
@@ -218,7 +224,7 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 		if err != nil {
 			return NativePage{}, err
 		}
-		return decodePublicDisplayPage(fields, page.Target, page.Watermark, req, floor, scope.startup.Valid(), source.captionBytes)
+		return decodePublicDisplayPage(fields, page.Target, page.Watermark, req, floor, scope.startup.Valid(), source.captionBytes, source.memberRoom)
 	})
 }
 
@@ -290,7 +296,7 @@ func (child *historyChild) readyPublicDisplay(setup []byte, session string) erro
 	return nil
 }
 
-func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationRef, frozen Watermark, req publicDisplayRequest, initial uint64, startupPeer bool, captionBytes map[uint64]int) (NativePage, error) {
+func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationRef, frozen Watermark, req publicDisplayRequest, initial uint64, startupPeer bool, captionBytes map[uint64]int, memberRoom string) (NativePage, error) {
 	var kind, session string
 	if !fields.read("type", &kind) {
 		return NativePage{}, ErrSourceLost
@@ -328,19 +334,32 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 		(page.More && (page.NextBefore <= initial || page.NextBefore >= cut)) || (!page.More && page.NextBefore != 0) {
 		return NativePage{}, ErrSourceLost
 	}
-	rows, err := readHelperRowsWithTools(fields["rows"], true, true)
+	if !startupPeer || ref.Member == "lead" || ref.Member == "" {
+		memberRoom = ""
+	}
+	rows, err := decodeHelperRows(fields["rows"], true, true, memberRoom)
 	if err != nil || page.More && len(rows) == 0 {
 		return NativePage{}, ErrSourceLost
 	}
-	var lastEvent uint64
+	var lastEvent, lastIRCSource uint64
+	seenIRC := make(map[string]bool)
 	for i := range rows {
 		row := &rows[i]
 		seq, ok := publicDisplayRowSequence(*row, initial, captionBytes)
-		if !ok || seq != 0 && (seq < initial || seq >= cut || seq <= lastEvent) {
+		var source uint64
+		if row.irc != nil {
+			seq, source, ok = publicDisplayIRCRowSequence(row.ID, initial)
+			if seenIRC[row.irc.itemID] || page.More && seq < page.NextBefore {
+				return NativePage{}, ErrSourceLost
+			}
+			seenIRC[row.irc.itemID] = true
+		}
+		if !ok || seq != 0 && (seq < initial || seq >= cut || seq < lastEvent ||
+			seq == lastEvent && (lastIRCSource == 0 || source <= lastIRCSource)) {
 			return NativePage{}, ErrSourceLost
 		}
 		if seq != 0 {
-			lastEvent = seq
+			lastEvent, lastIRCSource = seq, source
 		}
 		if row.Role == "user" {
 			if startupPeer {
@@ -367,8 +386,8 @@ func publicDisplayRowSequence(row Row, initial uint64, captionBytes map[uint64]i
 	}
 	event, ok := strings.CutPrefix(row.ID, "event/")
 	seqText, kind, hasSequence := strings.Cut(event, "/")
-	seq, err := strconv.ParseUint(seqText, 10, 63)
-	if !ok || !hasSequence || err != nil || seq == 0 || strconv.FormatUint(seq, 10) != seqText {
+	seq := canonicalPublicDisplaySequence(seqText)
+	if !ok || !hasSequence || seq == 0 {
 		return 0, false
 	}
 	if row.Role == "user" {
@@ -379,4 +398,46 @@ func publicDisplayRowSequence(row Row, initial uint64, captionBytes map[uint64]i
 	}
 	return seq, row.Role == "tool" &&
 		(kind == "tool_started" && row.Text == "Tool started" || kind == "tool_finished" && row.Text == "Tool finished")
+}
+
+// IRC rows share an admission cut. The source suffix orders each group without
+// presenting a local journal number as a room event identifier.
+func publicDisplayIRCRowSequence(id string, initial uint64) (uint64, uint64, bool) {
+	parts := strings.Split(id, "/")
+	if len(parts) < 3 || parts[0] != "event" {
+		return 0, 0, false
+	}
+	seq := canonicalPublicDisplaySequence(parts[1])
+	if seq <= initial {
+		return 0, 0, false
+	}
+	if len(parts) == 3 && parts[2] == "irc_authored" {
+		return seq, 0, true
+	}
+	if len(parts) != 4 || parts[2] != "irc_admitted" {
+		return 0, 0, false
+	}
+	source := canonicalPublicDisplaySequence(parts[3])
+	return seq, source, source > initial && source < seq
+}
+
+func canonicalPublicDisplaySequence(value string) uint64 {
+	seq, err := strconv.ParseUint(value, 10, 63)
+	if err != nil || strconv.FormatUint(seq, 10) != value {
+		return 0
+	}
+	return seq
+}
+
+func decodeMemberIRCDisplay(raw json.RawMessage, memberRoom string) *memberIRCDisplay {
+	fields := readHelperObject(raw)
+	var endpoint, stream, nick string
+	var sequence uint64
+	if len(fields) != 4 || !fields.read("endpoint", &endpoint) || endpoint != memberRoom ||
+		!fields.read("stream", &stream) || !lowerHex(stream, 32) ||
+		!fields.read("sequence", &sequence) || sequence == 0 || sequence > math.MaxInt64 ||
+		!fields.read("nick", &nick) || !plainText(nick) || len(nick) > helperTextBytes {
+		return nil
+	}
+	return &memberIRCDisplay{itemID: "team-irc:" + stream + ":" + strconv.FormatUint(sequence, 10), nick: nick}
 }

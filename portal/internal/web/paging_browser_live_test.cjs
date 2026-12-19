@@ -2236,6 +2236,86 @@ async function checkProtectedMember(page, baseURL, slug) {
   assert.deepEqual(errors, []);
 }
 
+async function checkProtectedMemberIRC(page, baseURL, slug) {
+  const scopes = {implementer0: "a".repeat(64), implementer1: "b".repeat(64)};
+  const stream = "1".repeat(32), routeLog = [];
+  const participant = sequence => ({kind: "teamMessage", itemId: `team-irc:${stream}:${sequence}`,
+    text: `Shared content ${sequence}`, communication: {kind: "team", from: "fixture-operator"}});
+  const selected = request => {
+    const url = new URL(request.url()), member = url.searchParams.get("member");
+    assert.ok(scopes[member]);
+    assert.equal(request.headers()["x-workspace-conversation-scope"], scopes[member]);
+    return {member, cursor: url.searchParams.get("cursor")};
+  };
+  let olderReads = 0, projection = "public-v1";
+  await page.route("**/team-thread?**", route => {
+    const {member, cursor} = selected(route.request());
+    const involved = member === "implementer0";
+    if (cursor) {
+      assert.equal(cursor, "older-participant");
+      assert.equal(involved, true);
+      olderReads++;
+    }
+    const entries = involved ? cursor ? [participant(29)] : [participant(38), participant(40)] : [];
+    const hasOlder = involved && !cursor;
+    return route.fulfill({headers: projection ? {"X-Workspace-History-Projection": projection} : {},
+      json: {member, transcript: {threadId: scopes[member], status: "unknown", entries, hasOlder,
+        olderCursor: hasOlder ? "older-participant" : null}}});
+  });
+  await page.route("**/team-stats?**", route => {
+    const {member} = selected(route.request());
+    return route.fulfill({json: {members: [{address: member, snapshot: {threadId: scopes[member],
+      currentState: "idle", currentTurnId: "", observedAtMs: Date.now()}}]}});
+  });
+  let forbiddenSessionReads = 0;
+  await page.route("**/communication", route => {
+    forbiddenSessionReads++;
+    return route.fulfill({status: 403, json: {}});
+  });
+  await page.route("**/team", route => {
+    const request = route.request(), input = request.postDataJSON();
+    assert.equal(request.headers()["x-workspace-team-scope"], "b".repeat(64));
+    assert.equal(input.address, "lead");
+    assert.equal(input.irc.generation, "c".repeat(32));
+    assert.notEqual(input.irc.route, "private");
+    routeLog.push(input);
+    return route.continue({headers: {...request.headers(), "X-Fixture-IRC-Sequence": "40"}});
+  });
+  await page.goto(`${baseURL}/${slug}/?member=implementer0#codex`);
+  const picker = page.locator("#codex-member"), rows = page.locator("#transcript .message");
+  const filter = name => page.getByRole("tab", {name, exact: true});
+  const older = page.getByRole("button", {name: "Load older"});
+  await expect(picker).toHaveValue("implementer0");
+  await expect(rows).toHaveText(["Team · fixture-operatorShared content 38", "Team · fixture-operatorShared content 40"]);
+  await older.click();
+  await expect(rows).toHaveCount(3);
+  await expect(rows.first()).toContainText("Shared content 29");
+  assert.equal(olderReads, 1);
+  await filter("Team").click();
+  await expect(rows).toHaveCount(10);
+  await expect(rows.filter({hasText: "Shared content 39"})).toHaveCount(1);
+  await filter("All").click();
+  await expect(rows).toHaveCount(11);
+  await expect(rows.filter({hasText: "Shared content 38"})).toHaveCount(1);
+  await expect(rows.filter({hasText: "Shared content 40"})).toHaveCount(1);
+  await expect(rows.filter({hasText: "Shared content 39"})).toHaveCount(1);
+  assert.ok(routeLog.some(input => input.action === "irc-read" && input.irc.route));
+
+  await picker.selectOption("implementer1");
+  await filter("Messages").click();
+  await expect(rows).toHaveCount(0);
+  await expect(older).toBeHidden();
+  await filter("Team").click();
+  await expect(rows).toHaveCount(10);
+  await expect(rows.filter({hasText: "Shared content 29"})).toHaveCount(0);
+  assert.equal(forbiddenSessionReads, 0);
+  projection = "";
+  await page.goto(`${baseURL}/${slug}/?member=implementer0#codex`);
+  await expect(page.locator("#conversation-connection")).toContainText("Conversation backend is unavailable");
+  await expect(rows).toHaveCount(0);
+  console.log("Mounted member Messages and signed Team history retained their scopes and shared event identity");
+}
+
 async function checkProtectedMemberCaption(page, baseURL, slug) {
   const member = "implementer0";
   const scopes = {implementer0: "a".repeat(64), implementer1: "b".repeat(64)};
@@ -3139,6 +3219,11 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       try { await checkProtectedActivityHistory(activityPage, baseURL, protectedSlug); }
       finally { await activityPage.close(); }
       console.log("Mounted Activity recovered Working counts and first peer Idle timing through scoped Newest");
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "member-irc") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedMemberIRC(page, baseURL, protectedSlug);
       return;
     }
     if (protectedSlug && process.argv[4] === "member-direct") {

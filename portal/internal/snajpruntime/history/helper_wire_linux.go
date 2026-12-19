@@ -172,6 +172,10 @@ func readHelperRows(raw json.RawMessage, timestamps bool) ([]Row, error) {
 }
 
 func readHelperRowsWithTools(raw json.RawMessage, timestamps, tools bool) ([]Row, error) {
+	return decodeHelperRows(raw, timestamps, tools, "")
+}
+
+func decodeHelperRows(raw json.RawMessage, timestamps, tools bool, memberRoom string) ([]Row, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if start, err := decoder.Token(); err != nil || start != json.Delim('[') {
 		return nil, ErrSourceLost
@@ -195,6 +199,9 @@ func readHelperRowsWithTools(raw json.RawMessage, timestamps, tools bool) ([]Row
 		if tools && fields["tool"] != nil {
 			count++
 		}
+		if memberRoom != "" && fields["irc"] != nil {
+			count++
+		}
 		if len(fields) != count || !fields.read("id", &row.ID) || !fields.read("role", &row.Role) ||
 			!fields.read("text", &row.Text) || !validRowID(row.ID) || ids[row.ID] ||
 			len(row.Text) > helperTextBytes || !plainText(row.Text) {
@@ -202,6 +209,17 @@ func readHelperRowsWithTools(raw json.RawMessage, timestamps, tools bool) ([]Row
 		}
 		switch row.Role {
 		case "user", "assistant", "tool":
+			if fields["irc"] != nil {
+				return nil, ErrSourceLost
+			}
+		case "team":
+			if memberRoom == "" || fields["tool"] != nil {
+				return nil, ErrSourceLost
+			}
+			row.irc = decodeMemberIRCDisplay(fields["irc"], memberRoom)
+			if row.irc == nil {
+				return nil, ErrSourceLost
+			}
 		default:
 			return nil, ErrSourceLost
 		}
