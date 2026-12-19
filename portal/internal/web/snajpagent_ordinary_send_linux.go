@@ -380,8 +380,9 @@ func (d snajpagentDirectDelivery) ordinaryResult(receipt sessionview.Receipt) ba
 		if d.access.ordinaryEvent != nil {
 			d.access.ordinaryEvent(receipt.Event)
 		}
-		return backend.SendResult{Outcome: backend.Accepted,
+		result := backend.SendResult{Outcome: backend.Accepted,
 			Receipt: backend.SendReceipt{ClientUserMessageID: d.intent.BrowserID, Steered: receipt.Event == "steering_added"}}
+		return d.withInputEvent(result, receipt.Sequence, receipt.Event)
 	case sessionview.Pending:
 		return backend.SendResult{Outcome: backend.Pending}
 	case sessionview.Rejected, sessionview.Discarded:

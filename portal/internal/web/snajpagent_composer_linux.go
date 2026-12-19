@@ -137,7 +137,8 @@ func (op *snajpagentWebDirect) composer(ctx context.Context, id backend.Identity
 	if err := read(ctx); err != nil {
 		return held, err
 	}
-	delivery := snajpagentDirectDelivery{key: key, store: op.store, checkRead: read}
+	delivery := snajpagentDirectDelivery{key: key, store: op.store, checkRead: read,
+		access: snajpagentDirectAccess{inputEvent: &op.inputEvent}}
 	var result backend.SendResult
 	if input.retry {
 		if errors.Is(err, inputdelivery.ErrNotFound) {
@@ -200,7 +201,11 @@ func (op *snajpagentWebDirect) recoverComposer(ctx context.Context, input snajpa
 		if err != nil || !bytes.Equal(encoded, row.InputProof.Detail) {
 			return held, sessionlaunch.ErrConflict
 		}
-		return recoverSnajpagentHistoricalDelivery(ctx, op.lead, op.store, row, issuer, delivery.checkRead)
+		result, err := recoverSnajpagentHistoricalDelivery(ctx, op.lead, op.store, row, issuer, delivery.checkRead)
+		if err != nil {
+			return result, err
+		}
+		return delivery.withInputEvent(result, row.InputProof.Sequence, row.InputProof.Event), nil
 	}
 	client, peer, _, err := op.server.connectSnajpagentProtectedOwner(ctx, lead)
 	if err != nil {
@@ -516,7 +521,8 @@ func retainSnajpagentComposer(ctx context.Context, delivery snajpagentDirectDeli
 	if err := read(ctx); err != nil {
 		return held, err
 	}
-	return snajpagentComposerResult(*row, proof), nil
+	result := snajpagentComposerResult(*row, proof)
+	return delivery.withInputEvent(result, proof.Sequence, proof.Event), nil
 }
 
 func (op *snajpagentObservation) composerOffers(ctx context.Context, client *sessionview.Client, state sessionview.State, settled stop.Settled,

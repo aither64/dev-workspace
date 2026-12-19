@@ -214,12 +214,13 @@ func TestSnajpagentOrdinarySendKeepsActualAdmission(t *testing.T) {
 				issue.ordinary = func(ctx context.Context, _ snajpagentDirectPin, _ *inputdelivery.ManagedStore) (snajpagentOrdinaryAdmission, error) {
 					return snajpagentOrdinaryAdmission{LastGeneration: tc.lastLease}, ctx.Err()
 				}
-				var marked string
+				var marked, inputEvent string
+				access.inputEvent = &inputEvent
 				access.ordinaryEvent = func(event string) { marked = event }
 				got, sendErr := f.server.deliverSnajpagentDirect(ctx, f.intent, access, issue)
 				awaitInitialInputPeer(t, live.done)
 				if tc.event == "" {
-					if sendErr == nil || got.Outcome != backend.Unknown || marked != "" {
+					if sendErr == nil || got.Outcome != backend.Unknown || marked != "" || inputEvent != "" {
 						t.Fatalf("unsafe ordinary Send was not held: %+v, %v", got, sendErr)
 					}
 					if _, err := store.Load(ctx, f.key()); err != inputdelivery.ErrNotFound {
@@ -230,6 +231,9 @@ func TestSnajpagentOrdinarySendKeepsActualAdmission(t *testing.T) {
 				if sendErr != nil || got.Outcome != backend.Accepted || marked != tc.event ||
 					got.Receipt != (backend.SendReceipt{ClientUserMessageID: f.intent.BrowserID, Steered: tc.event == "steering_added"}) {
 					t.Fatalf("ordinary outcome = %+v, event %s, error %v", got, marked, sendErr)
+				}
+				if want := fmt.Sprintf("event/%d/%s", tc.sequence, tc.event); inputEvent != want {
+					t.Fatalf("ordinary event anchor = %q, want %q", inputEvent, want)
 				}
 				row, err := store.Load(ctx, f.key())
 				if err != nil || row.InputProof.State != tc.proof || live.connections != 1 {
@@ -307,7 +311,8 @@ func TestSnajpagentOrdinarySendLostReceiptLooksUpOriginal(t *testing.T) {
 			}
 			return w.closed()
 		})
-		var event string
+		var event, inputEvent string
+		lookup.inputEvent = &inputEvent
 		lookup.ordinaryEvent = func(got string) { event = got }
 		delivery := snajpagentDirectDelivery{access: lookup, store: store, intent: f.intent,
 			checkRead: lookup.Recheck, recheck: lookup.Recheck}
@@ -317,6 +322,9 @@ func TestSnajpagentOrdinarySendLostReceiptLooksUpOriginal(t *testing.T) {
 		if err != nil || recovered.Outcome != backend.Accepted || event != "input_received" ||
 			recovered.Receipt.ClientUserMessageID != f.intent.BrowserID {
 			t.Fatalf("original ordinary lookup = %+v, %s, %v", recovered, event, err)
+		}
+		if want := fmt.Sprintf("event/%d/input_received", f.intent.Frontier.Sequence+1); inputEvent != want {
+			t.Fatalf("ordinary lookup event anchor = %q, want %q", inputEvent, want)
 		}
 		saved, err := store.Load(ctx, f.key())
 		if err != nil || saved.InputProof.State != inputdelivery.ManagedProofAccepted {

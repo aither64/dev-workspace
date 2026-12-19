@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -30,6 +31,8 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
 	"golang.org/x/sys/unix"
 )
+
+const snajpagentInputEventHeader = "X-Workspace-Input-Event"
 
 var (
 	errSnajpagentDirectReserved     = fmt.Errorf("%w: original direct reservation is unissued", sessionlaunch.ErrHeld)
@@ -75,6 +78,7 @@ type snajpagentDirectAccess struct {
 	destination   *snajpagentHistoryLead
 	openPassive   func(context.Context, sessionlaunch.LeadCustody) (*sessionview.Client, func(context.Context) error, error)
 	ordinaryEvent func(string)
+	inputEvent    *string
 	recoverIssued func(context.Context, snajpagentDirectDelivery, inputdelivery.ManagedAttempt, error) (backend.SendResult, error)
 }
 
@@ -319,6 +323,7 @@ type snajpagentWebDirect struct {
 	selection     string
 	ordinary      bool
 	ordinaryEvent string
+	inputEvent    string
 	ctx           context.Context
 	release       func()
 	held          bool
@@ -701,6 +706,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		destination:   op.lead,
 		recoverIssued: recoverIssued,
 		ordinaryEvent: func(event string) { op.ordinaryEvent = event },
+		inputEvent:    &op.inputEvent,
 		openPassive: func(ctx context.Context, custody sessionlaunch.LeadCustody) (*sessionview.Client, func(context.Context) error, error) {
 			group, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
 			if err != nil {
@@ -771,6 +777,9 @@ func (op *snajpagentWebDirect) publishSend(ctx context.Context, result backend.S
 	if op.ordinary && result.Outcome == backend.Accepted && op.ordinaryEvent != "" {
 		op.transport.Header().Set(snajpagentOrdinaryEventHeader, op.ordinaryEvent)
 	}
+	if result.Outcome == backend.Accepted && op.inputEvent != "" {
+		op.transport.Header().Set(snajpagentInputEventHeader, op.inputEvent)
+	}
 	op.publishing = true
 	return result, nil
 }
@@ -785,6 +794,19 @@ type snajpagentDirectDelivery struct {
 	checkRead       func(context.Context) error
 	recheck         func(context.Context) error
 	bindingRevision uint64
+}
+
+// Only a validated, durably retained receipt supplies this response metadata.
+func (d snajpagentDirectDelivery) withInputEvent(result backend.SendResult, sequence uint64, event string) backend.SendResult {
+	if result.Outcome != backend.Accepted || d.access.inputEvent == nil || d.intent.PlanContext != "" ||
+		sequence == 0 || sequence > math.MaxInt64 {
+		return result
+	}
+	switch event {
+	case "input_received", "steering_added", "future_turn_queued":
+		*d.access.inputEvent = fmt.Sprintf("event/%d/%s", sequence, event)
+	}
+	return result
 }
 
 type snajpagentDirectIntentDetail struct {
@@ -1044,7 +1066,11 @@ func (s *Server) recoverSnajpagentDirect(ctx context.Context, scope SnajpagentRe
 		if _, err := snajpagentSavedDirectReceipt(row.InputProof, request); err != nil {
 			return held, err
 		}
-		return recoverSnajpagentHistoricalDelivery(ctx, d.access.destination, d.store, row, issuer, d.checkRead)
+		result, err := recoverSnajpagentHistoricalDelivery(ctx, d.access.destination, d.store, row, issuer, d.checkRead)
+		if err != nil {
+			return result, err
+		}
+		return d.withInputEvent(result, row.InputProof.Sequence, row.InputProof.Event), nil
 	}
 	// The older direct fixture borrows only transition SH. Mounted Send
 	// already owns runtime, Team and destination exclusion through response.
@@ -1211,7 +1237,7 @@ func (d snajpagentDirectDelivery) retain(ctx context.Context, row *inputdelivery
 	if result.Outcome == backend.Accepted {
 		result.Receipt.ClientUserMessageID = d.intent.BrowserID
 	}
-	return result, nil
+	return d.withInputEvent(result, row.InputProof.Sequence, row.InputProof.Event), nil
 }
 
 // The claim and intent already carry the full original request. Detail encodes

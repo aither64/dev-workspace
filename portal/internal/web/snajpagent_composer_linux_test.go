@@ -909,6 +909,13 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 	} else if lost.Code != http.StatusConflict || !strings.Contains(lost.Body.String(), "message_delivery_unknown") {
 		t.Fatalf("lost initial response = %d %s", lost.Code, lost.Body)
 	}
+	wantInputEvent := ""
+	if settled && recovery != "canceled-http" {
+		wantInputEvent = fmt.Sprintf("event/%d/%s", seq+10, event)
+	}
+	if got := lost.Header().Get("X-Workspace-Input-Event"); got != wantInputEvent {
+		t.Fatalf("composer Send event anchor = %q, want %q", got, wantInputEvent)
+	}
 	if action == "steer" {
 		if len(fresh) != 2 {
 			t.Fatalf("expected one dispatch and one passive connection, got %d", len(fresh))
@@ -980,6 +987,13 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		t.Fatalf("mounted queue receipt = %d (%d bytes)", recovered.Code, recovered.Body.Len())
 	}
 	await("Check delivery", recovered)
+	wantInputEvent = ""
+	if action == "steer" || action == "followUp" {
+		wantInputEvent = fmt.Sprintf("event/%d/%s", seq+10, event)
+	}
+	if got := recovered.Header().Get("X-Workspace-Input-Event"); got != wantInputEvent {
+		t.Fatalf("composer Check delivery event anchor = %q, want %q", got, wantInputEvent)
+	}
 	var receipt backend.SendReceipt
 	if err := json.Unmarshal(recovered.Body.Bytes(), &receipt); err != nil || recovered.Code != http.StatusAccepted ||
 		receipt.ClientUserMessageID != attempt || receipt.Steered != (action == "steer") ||

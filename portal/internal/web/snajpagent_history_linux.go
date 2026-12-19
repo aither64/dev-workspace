@@ -1848,6 +1848,7 @@ func (w *snajpagentHistoryTransport) WriteHeader(status int) {
 	w.checkWrite()
 	if status != http.StatusAccepted {
 		w.Header().Del(snajpagentOrdinaryEventHeader)
+		w.Header().Del(snajpagentInputEventHeader)
 	}
 	if status != http.StatusOK {
 		w.Header().Del(snajpagentPublicHistoryHeader)

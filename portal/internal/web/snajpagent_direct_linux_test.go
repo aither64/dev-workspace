@@ -1701,6 +1701,10 @@ func TestSnajpagentProtectedDirectHTTPRecoversAcrossResume(t *testing.T) {
 	f.send.Store(false)
 	pins, connections := f.pins.Load(), f.connects.Load()
 	recovered := f.post(t, currentScope, frontier, directHTTPBody(true), nil, nil)
+	wantInputEvent := fmt.Sprintf("event/%d/input_received", wire.intent.Frontier.Sequence+1)
+	if got := recovered.Header().Get("X-Workspace-Input-Event"); got != wantInputEvent {
+		t.Fatalf("sealed lookup event anchor = %q, want %q", got, wantInputEvent)
+	}
 	if recovered.Code != http.StatusAccepted || !strings.Contains(recovered.Body.String(), directHTTPBrowserID) ||
 		f.pins.Load() != pins || f.connects.Load() != connections {
 		t.Fatalf("passive recovery = %d %s, pins %d→%d, connections %d→%d",
@@ -2035,6 +2039,13 @@ func TestSnajpagentProtectedDirectHTTPReceipts(t *testing.T) {
 				strings.Contains(w.Body.String(), directHTTPText) || strings.Contains(w.Body.String(), "turnId")) {
 				t.Fatalf("withheld result leaked a receipt: %s", w.Body)
 			}
+			wantInputEvent := ""
+			if want == http.StatusAccepted {
+				wantInputEvent = fmt.Sprintf("event/%d/input_received", sequence)
+			}
+			if got := w.Header().Get("X-Workspace-Input-Event"); got != wantInputEvent {
+				t.Fatalf("Send event anchor = %q, want %q", got, wantInputEvent)
+			}
 			if want == http.StatusAccepted && !strings.Contains(w.Body.String(), `"clientUserMessageId":"`+directHTTPBrowserID+`"`) {
 				t.Fatalf("accepted result omitted the browser receipt: %s", w.Body)
 			}
@@ -2095,6 +2106,13 @@ func TestSnajpagentProtectedDirectHTTPReceipts(t *testing.T) {
 				if !strings.Contains(w.Body.String(), "message_pending") || !strings.Contains(w.Body.String(), `"delivery":""`) {
 					t.Fatalf("passive Pending result lost its typed contract: %s", w.Body)
 				}
+			}
+			wantInputEvent = ""
+			if want == http.StatusAccepted {
+				wantInputEvent = fmt.Sprintf("event/%d/input_received", sequence)
+			}
+			if got := w.Header().Get("X-Workspace-Input-Event"); got != wantInputEvent {
+				t.Fatalf("Check delivery event anchor = %q, want %q", got, wantInputEvent)
 			}
 			if w.Code != want || w.flushes != 1 || f.pins.Load() != 1 || f.connects.Load() != freshConnections+1 {
 				t.Fatalf("cold lookup = %d (%s), pins %d, connections %d", w.Code, w.Body, f.pins.Load(), f.connects.Load())

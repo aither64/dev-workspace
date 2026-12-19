@@ -248,6 +248,7 @@ type snajpagentMemberDirect struct {
 	member     teamruntime.SnajpagentRosterMember
 	request    snajpagentMemberDirectRequest
 	transport  *snajpagentHistoryTransport
+	inputEvent string
 	identity   backend.Identity
 	release    func()
 	publishing bool
@@ -340,6 +341,9 @@ func (op *snajpagentMemberDirect) Send(ctx context.Context, id backend.Identity,
 		op.transport.Header().Set("X-Workspace-Controller-Busy", "1")
 		err = nil
 	}
+	if err == nil && result.Outcome == backend.Accepted && op.inputEvent != "" {
+		op.transport.Header().Set(snajpagentInputEventHeader, op.inputEvent)
+	}
 	op.publishing = true
 	return result, err
 }
@@ -372,7 +376,7 @@ func (op *snajpagentMemberDirect) deliver(ctx context.Context, request backend.S
 	}
 	delivery := snajpagentDirectDelivery{
 		intent: snajpagentDirectIntent{Recipient: ref, BrowserID: request.ClientUserMessageID, Text: request.Message, Selection: op.request.selection},
-		key:    key, access: snajpagentDirectAccess{Owner: owner}, admission: admission, store: store,
+		key:    key, access: snajpagentDirectAccess{Owner: owner, inputEvent: &op.inputEvent}, admission: admission, store: store,
 		checkRead: checkRead, bindingRevision: team.Custody.Binding.Revision,
 	}
 	row, err := store.Load(ctx, key)
@@ -523,7 +527,8 @@ func (op *snajpagentMemberDirect) lookup(ctx context.Context, delivery snajpagen
 		if !ok || interval.Owner != issuer || receiptErr != nil || !row.InputIssued || delivery.checkRead(ctx) != nil {
 			return unknown, sessionlaunch.ErrHeld
 		}
-		return snajpagentComposerResult(row, row.InputProof), nil
+		result := snajpagentComposerResult(row, row.InputProof)
+		return delivery.withInputEvent(result, row.InputProof.Sequence, row.InputProof.Event), nil
 	}
 	if !row.InputIssued {
 		return backend.SendResult{Outcome: backend.NotSubmitted}, delivery.checkRead(ctx)
