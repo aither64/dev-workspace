@@ -351,6 +351,16 @@ which must already point to the original profile's command. Managed commands
 carry the original profile generation and use retained custody to select the
 helper.
 
+The private CLI New helper runs from the selected own-writer serving package
+and verifies the original profile generation and registered workspace before
+connecting. The helper confirms the serving process on the private Unix socket
+before writing the form. The serving portal checks the CLI peer during managed
+New and on each receipt status read. The CLI peer has no ordinary operator
+authority. The portal uses its existing discovery, handoff and worker path.
+A lost acknowledgment leaves the request unconfirmed at its original progress
+URL. The CLI sends one POST and follows receipt status only after an exact 202.
+A paused request uses the existing Portal Retry action.
+
 `portal-serving close-new` closes intake for that serving package while
 retaining its existing sessions and command routing. If a fresh reservation
 holds the workspace serving lock, retry after the reservation finishes.

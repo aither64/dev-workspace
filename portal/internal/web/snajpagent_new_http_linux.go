@@ -343,9 +343,16 @@ func (s *Server) createManagedPreparation(w http.ResponseWriter, r *http.Request
 		http.NotFound(w, r)
 		return
 	}
-	id, input, err := preparationFormWithFiles(r, true, false)
+	peer, cli := managedNewCLI(r.Context())
+	id, input, err := preparationFormWithFiles(r, !cli, false)
 	if err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "invalid session request")
+		return
+	}
+	if cli && (peer.check(r.Context(), s.snajpagentNewPairedPackage()) != nil ||
+		input.Plan != nil || input.AutomaticGoals == nil || *input.AutomaticGoals ||
+		r.Header.Get("Accept") != "application/json") {
+		http.NotFound(w, r)
 		return
 	}
 	if err := s.snajpagentWebRead(r.Context(), transition, false); err != nil {
@@ -427,6 +434,9 @@ func (s *Server) discoverManagedNewModels(ctx context.Context, discovery *manage
 		if err := s.snajpagentWebRead(ctx, transition, false); err != nil {
 			return err
 		}
+		if peer, cli := managedNewCLI(ctx); cli && peer.check(ctx, discovery.packageRoot) != nil {
+			return sessionlaunch.ErrHeld
+		}
 		return s.snajpagentFirstReceiptCheck(transition, receipt, runtime.managedPolicy)(ctx)
 	}
 	if err := check(ctx); err != nil {
@@ -472,11 +482,18 @@ func (s *Server) launchManagedNewLocked(record sessionPreparation, runtime snajp
 
 func (s *Server) confirmManagedPreparationStatus(r *http.Request, id string, page bool) (preparationStatusSnapshot, bool, error) {
 	var zero preparationStatusSnapshot
+	peer, cli := managedNewCLI(r.Context())
+	if cli && (page || peer.check(r.Context(), s.snajpagentNewPairedPackage()) != nil) {
+		return zero, true, nil
+	}
 	if !s.snajpagentWebCanRead() || !s.snajpagentWebIngress(r) {
 		return zero, false, nil
 	}
 	transition, unlock, err := s.acquireTransitionContext(r.Context(), unix.LOCK_SH|unix.LOCK_NB)
 	if err != nil {
+		if cli && errors.Is(err, unix.EWOULDBLOCK) {
+			return zero, true, errPreparationPersistenceUnconfirmed
+		}
 		// The ordinary path owns its existing transition-wait behavior.
 		return zero, false, nil
 	}
@@ -507,6 +524,10 @@ func (s *Server) confirmManagedPreparationStatus(r *http.Request, id string, pag
 		if len(receipt) != 1 || receipt[0] != record.ReceiptID {
 			return zero, true, nil
 		}
+	}
+	if cli && (record.Snapshot.Input.Plan != nil || len(record.Snapshot.Input.Attachments) != 0 ||
+		peer.check(ctx, record.Managed.Package) != nil) {
+		return zero, true, nil
 	}
 	if record.State != "handed_off" {
 		return zero, true, errPreparationPersistenceUnconfirmed
@@ -572,6 +593,9 @@ func (s *Server) confirmManagedPreparationStatus(r *http.Request, id string, pag
 			ctx.Err() == context.DeadlineExceeded && r.Context().Err() == nil {
 			return zero, true, errors.New(http.StatusText(http.StatusServiceUnavailable))
 		}
+		return zero, true, nil
+	}
+	if cli && peer.check(ctx, record.Managed.Package) != nil {
 		return zero, true, nil
 	}
 	keep = true

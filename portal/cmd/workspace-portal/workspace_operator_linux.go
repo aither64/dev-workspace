@@ -73,27 +73,35 @@ func readOperatorPeer(conn *net.UnixConn, accept func(operatorPeer) bool) (opera
 }
 
 func workspaceOperatorConnection(allow func(operatorPeer) bool) func(context.Context, net.Conn) context.Context {
+
 	return func(ctx context.Context, conn net.Conn) context.Context {
-		unixConn, ok := conn.(*net.UnixConn)
-		if !ok {
+		verify := operatorConnectionProof(conn, allow)
+		if verify == nil {
 			return ctx
 		}
-		// HTTP may carry multiple requests on this connection. The kernel
-		// peer remains anchored, and each guarded effect rechecks that peer.
-		peer, err := readOperatorPeer(unixConn, allow)
-		if err != nil {
-			return ctx
+		return portalweb.WithWorkspaceOperator(ctx, verify)
+	}
+}
+
+func operatorConnectionProof(conn net.Conn, allow func(operatorPeer) bool) func(context.Context) error {
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return nil
+	}
+	// The kernel peer is anchored across requests. Guarded effects recheck it.
+	peer, err := readOperatorPeer(unixConn, allow)
+	if err != nil {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		return portalweb.WithWorkspaceOperator(ctx, func(ctx context.Context) error {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			current, err := readOperatorPeer(unixConn, allow)
-			if err != nil || current != peer {
-				return errOperatorPeer
-			}
-			return nil
-		})
+		current, err := readOperatorPeer(unixConn, allow)
+		if err != nil || current != peer {
+			return errOperatorPeer
+		}
+		return nil
 	}
 }
 
@@ -115,9 +123,7 @@ func authenticatedWorkspaceRouter(next http.Handler) http.Handler {
 
 func installedPortalOperatorConnection(options serveOptions) func(context.Context, net.Conn) context.Context {
 	group, err := processCgroup(os.Getpid())
-	slice := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service/", os.Geteuid(), os.Geteuid())
-	if err != nil || !canonicalAbsolutePath(group) || !strings.HasPrefix(group, slice) ||
-		!workspaceNamePattern.MatchString(options.workspaceName) || filepath.Base(group) != "workspace-portal@"+options.workspaceName+".service" {
+	if err != nil || !installedPortalGroup(group, options.workspaceName) {
 		return nil
 	}
 	executable := filepath.Join(options.packageRoot, "bin", "workspace-portal")
@@ -131,11 +137,37 @@ func installedPortalOperatorConnection(options serveOptions) func(context.Contex
 		return nil
 	}
 	if selection := options.serving; selection != nil {
-		return workspaceOperatorConnection(func(peer operatorPeer) bool {
+		ordinary := func(peer operatorPeer) bool {
 			return selection.check() == nil && allow(peer)
-		})
+		}
+		if !selection.useOwnWriter || !selection.freshManagedNew {
+			return workspaceOperatorConnection(ordinary)
+		}
+		own := portalOperatorPolicy(serving, serving, "", uint32(os.Geteuid()))
+		if own == nil {
+			return nil
+		}
+		managedNew := func(peer operatorPeer) bool {
+			return selection.check() == nil && own(peer)
+		}
+		return func(ctx context.Context, conn net.Conn) context.Context {
+			if verify := operatorConnectionProof(conn, ordinary); verify != nil {
+				return portalweb.WithWorkspaceOperator(ctx, verify)
+			}
+			if verify := operatorConnectionProof(conn, managedNew); verify != nil {
+				return portalweb.WithManagedNewCLI(ctx, selection.primaryPackage(), verify)
+			}
+			return ctx
+		}
 	}
 	return workspaceOperatorConnection(allow)
+}
+
+func installedPortalGroup(group, workspace string) bool {
+	uid := os.Geteuid()
+	slice := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service/", uid, uid)
+	return canonicalAbsolutePath(group) && strings.HasPrefix(group, slice) &&
+		workspaceNamePattern.MatchString(workspace) && filepath.Base(group) == "workspace-portal@"+workspace+".service"
 }
 
 func portalOperatorPolicy(serving, original, router string, uid uint32) func(operatorPeer) bool {

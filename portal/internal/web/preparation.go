@@ -81,7 +81,8 @@ func (s *Server) writePreparationError(w http.ResponseWriter, r *http.Request, i
 
 func (s *Server) confirmPreparationStatus(ctx context.Context, id, progressReceipt string, progressPage bool, request ...*http.Request) (preparationStatusSnapshot, error) {
 	if len(request) == 1 {
-		if snapshot, handled, err := s.confirmManagedPreparationStatus(request[0], id, progressPage); handled {
+		_, cli := managedNewCLI(ctx)
+		if snapshot, handled, err := s.confirmManagedPreparationStatus(request[0], id, progressPage); handled || cli {
 			if progressPage && errors.Is(err, errPreparationPersistenceUnconfirmed) {
 				err = errors.New("The portal couldn’t load the session status. Reload this page to check again.")
 			}
@@ -169,6 +170,10 @@ func validPreparationPath(value *url.URL) bool { _, _, valid := preparationPathI
 func (s *Server) preparationRoute(w http.ResponseWriter, r *http.Request) {
 	id, action, valid := preparationPathID(r.URL)
 	if !valid {
+		http.NotFound(w, r)
+		return
+	}
+	if _, cli := managedNewCLI(r.Context()); cli && (action != "" || !strings.HasPrefix(r.URL.Path, "/api/")) {
 		http.NotFound(w, r)
 		return
 	}

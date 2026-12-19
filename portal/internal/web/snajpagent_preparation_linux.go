@@ -148,9 +148,10 @@ var errManagedNewNeedsDiscovery = errors.New("managed New requires model discove
 // Discovery is local to one exact submitted body, across the two locked
 // handoff decisions. The first receipt is a projection, never a reservation.
 type managedNewDiscovery struct {
-	receipt snajpagentCreationReceipt
-	config  providerconfig.Config
-	err     error
+	receipt     snajpagentCreationReceipt
+	config      providerconfig.Config
+	packageRoot string
+	err         error
 }
 
 func (s *Server) handoffManagedNew(ctx context.Context, id string, input preparationInput, runtime snajpagentNewRuntime) (sessionPreparation, *snajpagentProvisionGrant, error) {
@@ -278,6 +279,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	if app != s.config.PackageRoot {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
+	peer, cli := managedNewCLI(ctx)
 	schema := managedNewInputVersion(input)
 	digest := versionedPreparationDigest(input, schema)
 	record, err = s.readManagedPreparation(id)
@@ -298,6 +300,9 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 			// the lock before running any model discovery.
 			defer release()
 		}
+		if cli && peer.check(ctx, app) != nil {
+			return zero, nil, sessionlaunch.ErrHeld
+		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		return s.publishManagedNewLocked(ctx, transition, sessionPreparation{
 			Schema: schema, InputVersion: schema, Workspace: s.config.Workspace,
@@ -308,6 +313,10 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	}
 	if err != nil {
 		return zero, nil, err
+	}
+	if cli && (record.Snapshot.Input.Plan != nil || len(record.Snapshot.Input.Attachments) != 0 ||
+		peer.check(ctx, record.Managed.Package) != nil) {
+		return zero, nil, sessionlaunch.ErrHeld
 	}
 	if record.Slug != slug || record.InputDigest != digest || record.Managed.HostStateRoot != state {
 		return zero, nil, sessionlaunch.ErrConflict
@@ -629,7 +638,11 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 		return zero, nil, err
 	}
 	receipt := record.managedReceipt()
+	peer, cli := managedNewCLI(ctx)
 	admit := func(ctx context.Context) error {
+		if cli && peer.check(ctx, record.Managed.Package) != nil {
+			return sessionlaunch.ErrHeld
+		}
 		if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
 			return err
 		}
@@ -654,7 +667,7 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 		defer pin.Close()
 		var err error
 		if runtime.installedWeb && (receipt.Snajpagent.NativeDirect || receipt.Request.Kind == "new") {
-			err = s.sampleFreshManagedNewEnrollment(ctx, receipt, runtime.managedPolicy, admit, pin)
+			err = s.sampleFreshManagedNewEnrollment(ctx, receipt, record.Managed.Package, runtime.managedPolicy, admit, pin)
 		} else {
 			err = pin.sampleValid(ctx)
 		}
@@ -680,13 +693,13 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 			return zero, nil, err
 		}
 		if discovery.receipt.ReceiptID == "" {
-			discovery.receipt, discovery.config = receipt, config
+			discovery.receipt, discovery.config, discovery.packageRoot = receipt, config, record.Managed.Package
 			return zero, nil, errManagedNewNeedsDiscovery
 		}
 		if discovery.err != nil {
 			return zero, nil, discovery.err
 		}
-		if discovery.config != config || discovery.receipt.DeletionHistorySHA256 != receipt.DeletionHistorySHA256 ||
+		if cli && discovery.packageRoot != record.Managed.Package || discovery.config != config || discovery.receipt.DeletionHistorySHA256 != receipt.DeletionHistorySHA256 ||
 			discovery.receipt.Request.PreparationDigest != receipt.Request.PreparationDigest ||
 			discovery.receipt.Snajpagent.NativeDirect != receipt.Snajpagent.NativeDirect ||
 			discovery.receipt.Snajpagent.PrimaryDaybreak != receipt.Snajpagent.PrimaryDaybreak ||
@@ -716,10 +729,13 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	if err := s.requireSnajpagentNewActionWithPin(ctx, receipt, runtime.managedPolicy, admit, pin); err != nil {
 		return zero, nil, err
 	}
-	if receipt.Request.Team != nil && !s.snajpagentNewTeamAvailableFor(ctx, receipt.Snajpagent) {
+	if receipt.Request.Team != nil && !s.snajpagentFreshNewTeamAvailable(ctx, receipt.Snajpagent, record.Managed.Package) {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
 	if err := s.publishManagedPreparationWithFiles(ctx, record, false, func() error {
+		if cli && peer.check(ctx, record.Managed.Package) != nil {
+			return sessionlaunch.ErrHeld
+		}
 		if len(receipt.Request.InitialInput.AttachmentIDs) != 0 {
 			if err := s.bindManagedNewFiles(ctx, record, func(ctx context.Context) error {
 				if err := admit(ctx); err != nil {

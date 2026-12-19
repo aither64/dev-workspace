@@ -132,6 +132,20 @@ func (s *Server) snajpagentNewTeamAvailableFor(ctx context.Context, identity sna
 		s.snajpagentNewTeamRouteAvailable(ctx, identity)
 }
 
+func (s *Server) snajpagentNewPairedPackage() string {
+	if installed := s.config.SnajpagentNew; installed != nil && installed.PairedWriter != nil {
+		return installed.PairedWriter.PackageRoot
+	}
+	return ""
+}
+
+func (s *Server) snajpagentFreshNewTeamAvailable(ctx context.Context, identity snajpagentCreationIdentity, app string) bool {
+	if peer, cli := managedNewCLI(ctx); cli {
+		return peer.check(ctx, app) == nil && s.snajpagentNewTeamRouteAvailable(ctx, identity)
+	}
+	return s.snajpagentNewTeamAvailableFor(ctx, identity)
+}
+
 // The accepted asynchronous worker has its original receipt and current
 // package authority. Operator transport provenance belongs to the Web action.
 func (s *Server) snajpagentNewTeamActionAvailable(ctx context.Context, identity snajpagentCreationIdentity) bool {

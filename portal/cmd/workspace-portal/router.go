@@ -234,24 +234,11 @@ func workspaceRegistrationCheckMatching(path string, match func(workspaceBinding
 // workspaceHistoryRegistrationCheck binds the trusted run_portal options to
 // its effective private Unix instance and the current registry audience.
 func workspaceHistoryRegistrationCheck(path string, options serveOptions) workspaceRegistrationReader {
-	namespace := os.Getenv("DEV_WORKSPACES_NAMESPACE")
-	if namespace == "" {
-		namespace = "dev-workspaces"
-	}
-	runtime := os.Getenv("DEV_WORKSPACES_RUNTIME_DIR")
-	if runtime == "" {
-		base := os.Getenv("XDG_RUNTIME_DIR")
-		if base == "" {
-			base = fmt.Sprintf("/run/user/%d", os.Geteuid())
-		}
-		runtime = filepath.Join(base, namespace)
-	}
-	if !workspaceNamePattern.MatchString(namespace) || !canonicalAbsolutePath(runtime) || runtime == "/" ||
-		!workspaceNamePattern.MatchString(options.workspaceName) || !canonicalAbsolutePath(options.userStateRoot) ||
+	instance := workspaceRuntimeInstance(options.workspaceName)
+	if instance == "" || !canonicalAbsolutePath(options.userStateRoot) ||
 		options.transitionLock != filepath.Join(options.userStateRoot, "transition.lock") {
 		return nil
 	}
-	instance := filepath.Join(runtime, options.workspaceName)
 	if options.unixSocket != filepath.Join(instance, "portal.sock") ||
 		options.authorityDir != filepath.Join(instance, "authority") ||
 		options.codexSocket != filepath.Join(instance, "app-server.sock") {
@@ -277,6 +264,26 @@ func workspaceHistoryRegistrationCheck(path string, options serveOptions) worksp
 		}
 		return privateWorkspaceRuntimeDirectory(instance) && privateWorkspaceRuntimeDirectory(options.authorityDir)
 	})
+}
+
+func workspaceRuntimeInstance(name string) string {
+	namespace := os.Getenv("DEV_WORKSPACES_NAMESPACE")
+	if namespace == "" {
+		namespace = "dev-workspaces"
+	}
+	runtime := os.Getenv("DEV_WORKSPACES_RUNTIME_DIR")
+	if runtime == "" {
+		base := os.Getenv("XDG_RUNTIME_DIR")
+		if base == "" {
+			base = fmt.Sprintf("/run/user/%d", os.Geteuid())
+		}
+		runtime = filepath.Join(base, namespace)
+	}
+	if !workspaceNamePattern.MatchString(namespace) || !canonicalAbsolutePath(runtime) || runtime == "/" ||
+		!workspaceNamePattern.MatchString(name) {
+		return ""
+	}
+	return filepath.Join(runtime, name)
 }
 
 func privateWorkspaceRuntimeDirectory(path string) bool {

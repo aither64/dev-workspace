@@ -2228,6 +2228,10 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request, held ...*
 		}
 		return s.createManagedPreparation(w, r, transition)
 	}
+	if _, cli := managedNewCLI(r.Context()); cli {
+		http.NotFound(w, r)
+		return
+	}
 	if len(held) == 1 {
 		if err := s.requireCurrentHostProfile(); err != nil {
 			s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})

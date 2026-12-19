@@ -445,7 +445,7 @@ const (
 // Only the fresh New path calls this before any reservation or attachment
 // claim. Re-open editing only for a closed observation of the original
 // enrollment directory and an exact UUID with no accepted or uncertain write.
-func (s *Server) sampleFreshManagedNewEnrollment(ctx context.Context, receipt snajpagentCreationReceipt,
+func (s *Server) sampleFreshManagedNewEnrollment(ctx context.Context, receipt snajpagentCreationReceipt, app string,
 	policy func(context.Context, snajpagentCreationReceipt) error, admit func(context.Context) error, pin *SnajpagentEnrollmentPin,
 ) error {
 	state, err := pin.Sample(ctx)
@@ -471,7 +471,7 @@ func (s *Server) sampleFreshManagedNewEnrollment(ctx context.Context, receipt sn
 	}
 
 	if s.checkSnajpagentNewActionPolicy(ctx, receipt, policy, admit) != nil ||
-		receipt.Request.Team != nil && !s.snajpagentNewTeamAvailableFor(ctx, receipt.Snajpagent) ||
+		receipt.Request.Team != nil && !s.snajpagentFreshNewTeamAvailable(ctx, receipt.Snajpagent, app) ||
 		pin.check(ctx) != nil {
 		return sessionlaunch.ErrHeld
 	}
