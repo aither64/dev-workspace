@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -82,11 +83,12 @@ func TestIRCAuthorityWatchExistingTeamLockIsReadOnly(t *testing.T) {
 
 func TestFullIRCRoomWatchTransitionContention(t *testing.T) {
 	const noisyRelease = "release with sibling traffic"
-	for _, name := range []string{"release", noisyRelease, "sustained", "lifecycle", "canceled", "startup", "authority"} {
+	for _, name := range []string{noisyRelease, "prolonged", "delayed recheck", "lifecycle", "control", "maintenance", "restored", "canceled", "startup", "authority"} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			mode := name
 			if name == noisyRelease {
-				mode = "release"
+				mode = "prolonged"
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -143,31 +145,53 @@ func TestFullIRCRoomWatchTransitionContention(t *testing.T) {
 			if mode == "startup" {
 				takeTransition()
 			}
-			armed, ticks, recovered := make(chan struct{}), make(chan struct{}, 4), make(chan struct{}, 1)
+			authorityPath := filepath.Join(state, "authority.json")
+			if err := os.WriteFile(authorityPath, []byte("current authority"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			armed, locked, busy := make(chan struct{}), make(chan struct{}, 1), make(chan struct{}, 1)
+			recheckStarted, recheckContinue := make(chan struct{}), make(chan struct{})
+			var controlLost, maintenanceHeld atomic.Bool
 			checks := 0
 			config := SnajpagentTeamConfig{PackageRoot: app, HostStateRoot: state, AuthorityDir: filepath.Join(state, "authority"),
 				Catalog:       &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"},
 				Scope:         SnajpagentReceiptScope{WorkspaceName: "fixture", UserStateRoot: state, Workspace: workspace},
-				IRCWatchPaths: []string{path},
+				IRCWatchPaths: []string{path, authorityPath},
 				Check: func(checkCtx context.Context, _ *os.File, _ bool) error {
 					checks++
 					if mode == "authority" && checks > 1 {
-						return unix.EWOULDBLOCK // Only the transition syscall may wait.
+						return unix.EWOULDBLOCK // Only the transition syscall may defer.
 					}
-					if _, retry := checkCtx.Deadline(); retry {
-						recovered <- struct{}{}
+					if mode == "delayed recheck" && checks == 2 {
+						close(recheckStarted)
+						select {
+						case <-recheckContinue:
+						case <-checkCtx.Done():
+							return checkCtx.Err()
+						}
+					}
+					select {
+					case locked <- struct{}{}:
+					default:
 					}
 					return checkCtx.Err()
-				}}
+				},
+				CheckIRCRoomWatch: func(checkCtx context.Context, _ *os.File) error {
+					if maintenanceHeld.Load() {
+						return teamruntime.ErrSnajpagentTeamHeld
+					}
+					select {
+					case busy <- struct{}{}:
+					default:
+					}
+					return checkCtx.Err()
+				},
+			}
 			authority := snajpagentRoomAuthority(config, "")
 			done := make(chan error, 1)
 			go func() {
 				done <- authority.Watch(ctx, host, request, func() bool {
-					select {
-					case ticks <- struct{}{}:
-					default:
-					}
-					return true
+					return !controlLost.Load()
 				}, func(func() error) { close(armed) })
 			}()
 			if mode == "startup" {
@@ -177,11 +201,11 @@ func TestFullIRCRoomWatchTransitionContention(t *testing.T) {
 				return
 			}
 			awaitPairedNewSplit(t, armed)
-			awaitPairedNewSplit(t, ticks) // Initial check.
+			awaitPairedNewSplit(t, locked) // Initial check.
 			if mode != "authority" {
 				takeTransition()
 			}
-			if name == noisyRelease || mode == "sustained" || mode == "lifecycle" {
+			if name == noisyRelease || mode == "lifecycle" {
 				// Wake the watch before the first recheck is due and keep
 				// waking it through contention or real invalidation.
 				sibling := filepath.Join(lifecycle, "sibling.json")
@@ -205,53 +229,106 @@ func TestFullIRCRoomWatchTransitionContention(t *testing.T) {
 					}
 				}()
 			}
-			awaitPairedNewSplit(t, ticks) // First armed check while the lock is held.
-			if mode == "release" {
-				err := authority.Admit(ctx, host, request, func(supervisor.IRCRoomGrant) error {
-					t.Error("transition contention admitted an IRC effect")
-					return nil
-				})
-				if !errors.Is(err, unix.EWOULDBLOCK) {
-					t.Fatalf("effect admission under transition EX returned %v", err)
-				}
+			want := error(teamruntime.ErrSnajpagentTeamHeld)
+			if mode != "authority" {
+				awaitPairedNewSplit(t, busy)
 			}
-			want := error(unix.EWOULDBLOCK)
 			switch mode {
-			case "release", "lifecycle", "canceled":
-				timer := time.NewTimer(75 * time.Millisecond)
-				select {
-				case err := <-done:
-					timer.Stop()
-					t.Fatalf("transient contention stopped the room watch: %v", err)
-				case <-timer.C:
+			case "prolonged", "delayed recheck":
+				streams, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+				if err != nil {
+					t.Fatal(err)
 				}
-				switch mode {
-				case "release":
-					if err := unix.Flock(int(lock.Fd()), unix.LOCK_UN); err != nil {
-						t.Fatal(err)
+				defer unix.Close(streams[0])
+				defer unix.Close(streams[1])
+				// In the running Room, traffic uses these direct streams
+				// independently of the transition check.
+				exchange := func() {
+					t.Helper()
+					for side, fd := range streams {
+						want := [1]byte{byte(side + 1)}
+						if n, err := unix.Write(fd, want[:]); err != nil || n != 1 {
+							t.Fatalf("write on original stream: %d %v", n, err)
+						}
+						var got [1]byte
+						if n, err := unix.Read(streams[1-side], got[:]); err != nil || n != 1 || got != want {
+							t.Fatalf("read on original stream: %d %v %v", n, got, err)
+						}
 					}
-					awaitPairedNewSplit(t, recovered)
-					current, err := store.LoadSnajpagent(slug)
-					if err != nil || !reflect.DeepEqual(current.RoomIRC, roster.RoomIRC) {
-						t.Fatalf("recheck changed the original room: %v", err)
-					}
-					cancel()
-					want = context.Canceled
-				case "lifecycle":
-					if err := os.WriteFile(filepath.Join(lifecycle, slug+".archive.json"), []byte("{}"), 0600); err != nil {
-						t.Fatal(err)
-					}
-					want = teamruntime.ErrSnajpagentTeamHeld
-				case "canceled":
-					cancel()
-					want = context.Canceled
 				}
+				if mode == "prolonged" {
+					for range 3 {
+						select {
+						case err := <-done:
+							t.Fatalf("ordinary contention stopped the Room: %v", err)
+						case <-busy:
+							exchange()
+						case <-time.After(5 * time.Second):
+							t.Fatal("no renewed observation during transition contention")
+						}
+					}
+				}
+				for _, operation := range []string{supervisor.IRCRoomAttach, supervisor.IRCRoomRun,
+					supervisor.IRCRoomStatus, supervisor.IRCRoomOperator} {
+					blocked := request
+					blocked.Operation = operation
+					err := authority.Admit(ctx, host, blocked, func(supervisor.IRCRoomGrant) error {
+						t.Error("transition contention admitted an IRC effect")
+						return nil
+					})
+					if !errors.Is(err, unix.EWOULDBLOCK) {
+						t.Fatalf("%s under transition EX returned %v", operation, err)
+					}
+				}
+				if err := unix.Flock(int(lock.Fd()), unix.LOCK_UN); err != nil {
+					t.Fatal(err)
+				}
+				exchange()
+				if mode == "delayed recheck" {
+					awaitPairedNewSplit(t, recheckStarted)
+					select {
+					case err := <-done:
+						t.Fatalf("locked recheck was cut: %v", err)
+					case <-time.After(ircAuthorityInterval + 25*time.Millisecond):
+					}
+					exchange()
+					close(recheckContinue)
+				}
+				awaitPairedNewSplit(t, locked)
+				exchange()
+				current, err := store.LoadSnajpagent(slug)
+				if err != nil || !reflect.DeepEqual(current.RoomIRC, roster.RoomIRC) {
+					t.Fatalf("recheck changed the original Room: %v", err)
+				}
+				cancel()
+				want = context.Canceled
+			case "lifecycle":
+				if err := os.WriteFile(filepath.Join(lifecycle, slug+".archive.json"), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "control":
+				controlLost.Store(true)
+			case "maintenance":
+				maintenanceHeld.Store(true)
+			case "restored":
+				replacement := authorityPath + ".tmp"
+				if err := os.WriteFile(replacement, []byte("current authority"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(replacement, authorityPath); err != nil {
+					t.Fatal(err)
+				}
+			case "canceled":
+				cancel()
+				want = context.Canceled
+			case "authority":
+				want = unix.EWOULDBLOCK
 			}
 			held := awaitPairedNewSplit(t, done)
 			if !errors.Is(held, want) {
 				t.Fatalf("watch returned %v, want %v", held, want)
 			}
-			if mode == "sustained" || mode == "lifecycle" || mode == "authority" {
+			if want != context.Canceled {
 				if err := authority.Fence(ctx, host, request); err != nil {
 					t.Fatal(err)
 				}

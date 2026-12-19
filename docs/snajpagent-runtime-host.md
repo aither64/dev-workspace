@@ -369,6 +369,14 @@ intake after recording verified readiness for that exact pair. If the install
 is interrupted before that record is saved, New stays held. On retry, the
 installer can verify an already healthy portal in place.
 
+An armed Full Room can keep its existing streams while another operation
+holds the transition lock. The supervisor still checks the current Room,
+writer controls, and installed authority. A lost watch or withdrawn
+authority closes the Room. Starting a Room and admitting new operations
+still require the transition lock. This behavior applies to supervisors
+launched with the updated package. Restarting only the portal leaves the
+running supervisor's watch in place.
+
 Paired `portal-serving restore` takes the exclusive transition lock.
 Restore requires proof that no retained session or reservation depends on the
 paired writer. Stop all IRC rooms through their normal lifecycle before

@@ -61,6 +61,9 @@ type SnajpagentTeamConfig struct {
 	CheckGoalPolicy         func(context.Context) error
 	CheckDirectProviderMenu func(context.Context) error
 	IRCWatchPaths           []string
+	// CheckIRCRoomWatch can only withdraw an armed Full Room. It does not
+	// establish the transition lock ownership required by Check.
+	CheckIRCRoomWatch func(context.Context, *os.File) error
 }
 
 func (c SnajpagentTeamConfig) checkWriterPackage(ctx context.Context, app string) error {

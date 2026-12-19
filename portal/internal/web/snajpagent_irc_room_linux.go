@@ -389,7 +389,7 @@ func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, ho
 		return err
 	}
 	defer watch.close()
-	check := func(ctx context.Context, retryTransition retryIRCTransition) error {
+	check := func(ctx context.Context, armed bool) error {
 		if lifecycle, err := checkRoom(ctx); err != nil || lifecycle {
 			return err
 		}
@@ -399,24 +399,25 @@ func watchSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, ho
 			return err
 		}
 		defer lock.Close()
-		acquire := func() error { return unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB) }
-		err = acquire()
+		err = unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB)
 		if err == nil {
 			return config.Check(ctx, lock, true)
 		}
-		if retryTransition == nil || !errors.Is(err, unix.EWOULDBLOCK) {
+		if !armed || !errors.Is(err, unix.EWOULDBLOCK) || config.CheckIRCRoomWatch == nil {
 			return err
 		}
-		return retryTransition(acquire, func(ctx context.Context) error {
-			if lifecycle, err := checkRoom(ctx); err != nil || lifecycle {
-				return err
-			}
-			return config.Check(ctx, lock, true)
-		})
+		// An unrelated exclusive holder cannot admit a Room or a new effect.
+		// Recheck the existing Room without waiting for the transition lock.
+		return config.CheckIRCRoomWatch(ctx, lock)
 	}
-	if err := errors.Join(check(ctx, nil), watch.drain()); err != nil {
+	if err := errors.Join(check(ctx, false), watch.drain()); err != nil {
 		return err
 	}
 	arm(watch.drain)
-	return watch.wait(ctx, check)
+	return watch.wait(ctx, func(ctx context.Context) error {
+		if err := check(ctx, true); err != nil {
+			return err
+		}
+		return errors.Join(watch.drain(), ctx.Err())
+	})
 }

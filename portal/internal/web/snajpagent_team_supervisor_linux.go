@@ -170,7 +170,7 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 				return err
 			}
 			arm(watch.drain)
-			return watch.wait(ctx, func(ctx context.Context, _ retryIRCTransition) error { return check(ctx) })
+			return watch.wait(ctx, check)
 		},
 		FenceLostIRC: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest) error {
 			if config.Scope.Workspace != host.Descriptor.Workspace || config.PackageRoot != host.Descriptor.AppStorePath {

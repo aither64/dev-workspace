@@ -73,20 +73,31 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 		return nil
 	}
 	checkDirectMenu := bindSnajpagentDirectMenu(authority, newSnajpagentNativeDirectCheck(app, checkCurrent))
+	checkAuthority := func(ctx context.Context, write bool) error {
+		if write && authority.GatewayTurns != "write" {
+			return errSnajpagentNewAuthority
+		}
+		if err := maintenance.RequireAdmission(paths.UserStateRoot, paths.HostProfile, authority.WorkspaceRoot); err != nil {
+			return err
+		}
+		// The canonical startup app supplies this invocation's immutable
+		// catalog. Recheck current authority and selection on every use.
+		return checkCurrent(ctx)
+	}
 	config := portalweb.SnajpagentTeamConfig{PackageRoot: app, HostStateRoot: authority.StateRoot, AuthorityDir: paths.AuthorityDir,
 		Catalog: catalog, CheckDirectProviderMenu: checkDirectMenu,
 		IRCWatchPaths: []string{snajpagentNewAuthorityPath, paths.Registry, paths.HostProfile, options.transitionLock}, Scope: portalweb.SnajpagentReceiptScope{
 			WorkspaceName: authority.WorkspaceName, Workspace: authority.WorkspaceRoot, UserStateRoot: paths.UserStateRoot,
 		}, Check: func(ctx context.Context, transition *os.File, write bool) error {
-			if !validSnajpagentColdTransition(options, transition) || (write && authority.GatewayTurns != "write") {
+			if !validSnajpagentColdTransition(options, transition) {
 				return errSnajpagentNewAuthority
 			}
-			if err := maintenance.RequireAdmission(paths.UserStateRoot, paths.HostProfile, authority.WorkspaceRoot); err != nil {
-				return err
+			return checkAuthority(ctx, write)
+		}, CheckIRCRoomWatch: func(ctx context.Context, transition *os.File) error {
+			if !validSnajpagentColdTransitionFile(options, transition) {
+				return errSnajpagentNewAuthority
 			}
-			// The canonical startup app supplies this invocation's immutable
-			// catalog. Recheck current authority and selection on every use.
-			return checkCurrent(ctx)
+			return checkAuthority(ctx, true)
 		}, CheckGoalPolicy: func(ctx context.Context) error {
 			if !authority.GoalPolicy {
 				return errSnajpagentNewAuthority

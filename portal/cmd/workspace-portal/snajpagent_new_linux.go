@@ -554,6 +554,10 @@ func snajpagentColdError(ctx context.Context, err error) error {
 }
 
 func validSnajpagentColdTransition(options serveOptions, transition *os.File) bool {
+	return validSnajpagentColdTransitionFile(options, transition) && hasSnajpagentAttachSharedLock(int(transition.Fd()))
+}
+
+func validSnajpagentColdTransitionFile(options serveOptions, transition *os.File) bool {
 	if transition == nil || options.transitionLock == "" {
 		return false
 	}
@@ -561,7 +565,7 @@ func validSnajpagentColdTransition(options serveOptions, transition *os.File) bo
 	return unix.Lstat(options.transitionLock, &path) == nil && unix.Fstat(int(transition.Fd()), &held) == nil &&
 		path.Mode&unix.S_IFMT == unix.S_IFREG && held.Mode&unix.S_IFMT == unix.S_IFREG &&
 		path.Dev == held.Dev && path.Ino == held.Ino && held.Uid == uint32(os.Geteuid()) &&
-		held.Mode&0777 == 0600 && hasSnajpagentAttachSharedLock(int(transition.Fd()))
+		held.Mode&0777 == 0600
 }
 
 func composeServeSnajpagentNew(ctx context.Context, options serveOptions, checkRegistration workspaceRegistrationReader,

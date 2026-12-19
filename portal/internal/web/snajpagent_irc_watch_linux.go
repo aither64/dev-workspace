@@ -146,9 +146,7 @@ func (w *ircAuthorityWatch) changed(events []byte) bool {
 	return len(events) != 0
 }
 
-type retryIRCTransition func(acquire func() error, recheck func(context.Context) error) error
-
-func (w *ircAuthorityWatch) wait(ctx context.Context, recheck func(context.Context, retryIRCTransition) error) error {
+func (w *ircAuthorityWatch) wait(ctx context.Context, recheck func(context.Context) error) error {
 	next := time.Now().Add(ircAuthorityInterval)
 	wake, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if err != nil {
@@ -168,9 +166,6 @@ func (w *ircAuthorityWatch) wait(ctx context.Context, recheck func(context.Conte
 		}
 	}()
 	fds := []unix.PollFd{{Fd: int32(w.fd), Events: unix.POLLIN}, {Fd: int32(wake), Events: unix.POLLIN}}
-	retryTransition := func(acquire func() error, recheck func(context.Context) error) error {
-		return w.retryTransition(ctx, fds, acquire, recheck)
-	}
 	for ctx.Err() == nil {
 		wait := max(0, time.Until(next))
 		_, err := unix.Poll(fds, int((wait+time.Millisecond-1)/time.Millisecond))
@@ -188,54 +183,10 @@ func (w *ircAuthorityWatch) wait(ctx context.Context, recheck func(context.Conte
 		if time.Now().Before(next) {
 			continue
 		}
-		if err := recheck(ctx, retryTransition); err != nil {
+		if err := recheck(ctx); err != nil {
 			return err
 		}
 		next = time.Now().Add(ircAuthorityInterval)
-	}
-	return ctx.Err()
-}
-
-// Keep listening for invalidation and cancellation while retrying the same
-// nonblocking lock. Events and repeated contention share one deadline.
-func (w *ircAuthorityWatch) retryTransition(ctx context.Context, fds []unix.PollFd,
-	acquire func() error, recheck func(context.Context) error,
-) error {
-	const spacing = 25 * time.Millisecond
-	now := time.Now()
-	end, next := now.Add(ircAuthorityInterval), now.Add(spacing)
-	for ctx.Err() == nil {
-		wait := max(0, min(time.Until(next), time.Until(end)))
-		_, err := unix.Poll(fds, int((wait+time.Millisecond-1)/time.Millisecond))
-		if !errors.Is(err, unix.EINTR) {
-			if err != nil || fds[0].Revents & ^int16(unix.POLLIN) != 0 {
-				return teamruntime.ErrSnajpagentTeamHeld
-			}
-			if err := w.drain(); err != nil {
-				return err
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		now = time.Now()
-		if !now.Before(end) {
-			return unix.EWOULDBLOCK
-		}
-		if now.Before(next) {
-			continue
-		}
-		err = acquire()
-		if err == nil {
-			recheckCtx, cancel := context.WithDeadline(ctx, end)
-			defer cancel()
-			err := recheck(recheckCtx)
-			return errors.Join(err, w.drain(), recheckCtx.Err())
-		}
-		if !errors.Is(err, unix.EWOULDBLOCK) {
-			return err
-		}
-		next = now.Add(spacing)
 	}
 	return ctx.Err()
 }

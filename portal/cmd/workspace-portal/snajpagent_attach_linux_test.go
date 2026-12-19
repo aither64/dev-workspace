@@ -65,6 +65,36 @@ func TestSnajpagentAttachInvocationAndMarker(t *testing.T) {
 	}
 }
 
+func TestSnajpagentRoomWatchTransitionFileIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transition.lock")
+	exclusive, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exclusive.Close()
+	if err := unix.Flock(int(exclusive.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	observed, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observed.Close()
+	options := serveOptions{transitionLock: path}
+	if !validSnajpagentColdTransitionFile(options, observed) || validSnajpagentColdTransition(options, observed) {
+		t.Fatal("an exact but contended lock must prove only file identity")
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if validSnajpagentColdTransitionFile(options, observed) {
+		t.Fatal("the watch accepted the old descriptor after lock replacement")
+	}
+}
+
 func TestSnajpagentAttachRequiresInheritedSharedDescription(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "transition.lock")
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)

@@ -435,9 +435,15 @@ func testIRCRoomRunAfterJoin(t *testing.T, change string, direct bool) {
 	if outcome := worker.handleIRCRoomRequest(ctx, request, joinProof).Outcome; outcome != "running" {
 		t.Fatalf("exact RUN retry: %s", outcome)
 	}
+	status := request
+	status.Operation = IRCRoomStatus
+	if reply := worker.handleIRCRoomRequest(ctx, status, joinProof); reply.Outcome != "running" ||
+		worker.ircRoom != room || !room.live() || room.generation != status.Generation {
+		t.Fatalf("confirmed Status lost the original running Room: %s", reply.Outcome)
+	}
 	for address, peer := range peers {
 		if err := assertNoIRCRoomFrame(peer.channel); err != nil {
-			t.Fatalf("retry sent another RUN for %s: %v", address, err)
+			t.Fatalf("retry or Status sent another RUN for %s: %v", address, err)
 		}
 	}
 	closing = true
