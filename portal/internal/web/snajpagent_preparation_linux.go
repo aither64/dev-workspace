@@ -198,10 +198,14 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	}
 	work := s.preparationWork[id]
 	active := options.checkRead != nil && work.dispatched && !work.stopped
+	peer, cli := managedNewCLI(ctx)
+	// An exact CLI repeat can recover the receipt from a lost handoff reply.
+	confirmCLI := cli && active && options.confirm && options.retryID == ""
 	redeciding := options.checkRead != nil && options.confirm && options.discovery != nil && options.discovery.receipt.ReceiptID != ""
+	confirming := confirmCLI || redeciding
 	var winner *snajpagentProvisionGrant
 	if active {
-		if !redeciding || work.managedProvision == nil {
+		if !confirming || work.managedProvision == nil {
 			return zero, nil, sessionlaunch.ErrHeld
 		}
 		grant := work.managedProvision
@@ -209,12 +213,14 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		if grant.handoffActive {
 			winner = grant
 			defer grant.handoffMu.Unlock()
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, 200*time.Millisecond)
-			defer cancel()
 		} else {
 			grant.handoffMu.Unlock()
 		}
+	}
+	if winner != nil || confirmCLI {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
 	}
 	var verifyPlan func(context.Context) error
 	if winner == nil && options.plan != nil {
@@ -279,7 +285,6 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	if app != s.config.PackageRoot {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
-	peer, cli := managedNewCLI(ctx)
 	schema := managedNewInputVersion(input)
 	digest := versionedPreparationDigest(input, schema)
 	record, err = s.readManagedPreparation(id)
@@ -330,15 +335,35 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	if options.retryID != "" && (record.State != "handed_off" || record.ReceiptID != options.retryID) {
 		return record, nil, sessionlaunch.ErrConflict
 	}
-	if (redeciding && record.State != "handed_off") || (active && record.Attempt != work.attempt) {
+	if (confirming && record.State != "handed_off") || (active && record.Attempt != work.attempt) {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
-	if !redeciding {
+	if !confirming {
 		s.preparations[id] = record
 	}
 	receipt := record.managedReceipt()
 	if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
 		return record, nil, err
+	}
+	confirmPublication := func() error {
+		if err := s.confirmManagedNewPublication(ctx, record, work.managedProvision); err != nil {
+			return err
+		}
+		if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+			return err
+		}
+		return options.checkRead(ctx, transition)
+	}
+	if confirmCLI {
+		// The worker owns initialization. Confirm its publication without
+		// inspecting mutable launch progress or returning a provisioning grant.
+		if err := confirmPublication(); err != nil {
+			return zero, nil, err
+		}
+		if err := peer.check(ctx, record.Managed.Package); err != nil {
+			return zero, nil, err
+		}
+		return record, nil, nil
 	}
 	var expected *sessionPreparation
 	if record.State != "handed_off" {
@@ -369,13 +394,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		// can acknowledge it and an explicit retry can re-open startup.
 		if options.confirm {
 			if redeciding {
-				if err := s.confirmManagedNewPublication(ctx, record, work.managedProvision); err != nil {
-					return zero, nil, err
-				}
-				if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
-					return zero, nil, err
-				}
-				if err := options.checkRead(ctx, transition); err != nil {
+				if err := confirmPublication(); err != nil {
 					return zero, nil, err
 				}
 			}
@@ -423,13 +442,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	}
 	if options.confirm && record.State == "handed_off" {
 		if redeciding {
-			if err := s.confirmManagedNewPublication(ctx, record, work.managedProvision); err != nil {
-				return zero, nil, err
-			}
-			if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
-				return zero, nil, err
-			}
-			if err := options.checkRead(ctx, transition); err != nil {
+			if err := confirmPublication(); err != nil {
 				return zero, nil, err
 			}
 		}

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 )
 
@@ -133,5 +134,149 @@ func TestManagedNewCLISplitAdmission(t *testing.T) {
 				t.Fatalf("withdrawn peer status = %d", got.Code)
 			}
 		})
+	}
+}
+
+func TestManagedNewCLIConfirmsLostHandoff(t *testing.T) {
+	f := newPairedNewSplitFixture(t, GatewayTurnsWrite, 2)
+	s := f.server
+	app := t.TempDir()
+	s.config.SnajpagentNew.PairedWriter = &SnajpagentPairedWriter{
+		PackageRoot: app,
+		Check:       func(ctx context.Context) error { return ctx.Err() },
+		Fresh:       func(context.Context) (func(), error) { return func() {}, nil },
+	}
+	s.config.SnajpagentNew.CheckOperator = RequireWorkspaceOperator
+	f.form.Set("automaticGoals", "false")
+	var permit, withdrawOnSync atomic.Bool
+	permit.Store(true)
+	s.preparationSync = func(path string) error {
+		err := syncPreparationDirectory(path)
+		if withdrawOnSync.Load() && path == s.creationDirectory() {
+			permit.Store(false)
+		}
+		return err
+	}
+	verify := func(ctx context.Context) error {
+		if !permit.Load() {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	ctx := WithManagedNewCLI(t.Context(), app, verify)
+	locked, resume := make(chan struct{}), make(chan struct{})
+	runtime := &s.config.snajpagentWebNew.runtime
+	open := runtime.openProvisionedDelivery
+	var opens atomic.Int32
+	runtime.openProvisionedDelivery = func(ctx context.Context, gate inputdelivery.Gate) (snajpagentDeliveryStore, error) {
+		if opens.Add(1) == 2 {
+			close(locked)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+				return snajpagentDeliveryStore{}, ctx.Err()
+			}
+		}
+		return open(ctx, gate)
+	}
+	f.file(t, "hold-2")
+	defer f.release(t, 2)
+	// Drop the first response and hold the original worker before effects.
+	if got := f.request(ctx); got.Code != http.StatusAccepted {
+		t.Fatalf("initial handoff = %d", got.Code)
+	}
+	record, err := s.readManagedPreparation(managedTestRequestID)
+	if err != nil || record.State != "handed_off" {
+		t.Fatalf("original handoff: %v", err)
+	}
+	const api = "/api/session-creations/" + managedTestRequestID
+	poll := func(receipt string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, s.config.BaseURL+api, nil).WithContext(ctx)
+		req.Header.Set("Origin", s.config.BaseURL)
+		if receipt != "" {
+			req.Header.Set("X-Workspace-Preparation-Receipt", receipt)
+		}
+		response := httptest.NewRecorder()
+		s.Handler().ServeHTTP(response, req)
+		return response
+	}
+	if got := poll(""); got.Code != http.StatusNotFound {
+		t.Fatalf("receiptless status = %d", got.Code)
+	}
+	confirm := func(t *testing.T) {
+		assertPreparationUnconfirmed(t, f.request(t.Context()), record.RequestID)
+		response := f.request(ctx)
+		var accepted preparationStatus
+		if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &accepted) != nil ||
+			accepted.RequestID != record.RequestID || accepted.ReceiptID != record.ReceiptID || accepted.Attempt != record.Attempt ||
+			accepted.Backend != snajpagentNewBackend || accepted.State != "running" || accepted.URL != "/creations/"+record.RequestID+"/" ||
+			accepted.Slug != "" || accepted.CanonicalURL != "" || strings.Contains(response.Body.String(), record.Snapshot.Input.RawPrompt) {
+			t.Errorf("identical CLI confirmation = %d, want original handoff", response.Code)
+		} else if got := poll(accepted.ReceiptID); got.Code != http.StatusOK {
+			t.Errorf("receipt-bound status = %d", got.Code)
+		}
+	}
+	t.Run("worker holds destination", func(t *testing.T) {
+		defer close(resume)
+		awaitPairedNewSplit(t, locked)
+		confirm(t)
+	})
+	f.entered(t, 2)
+	t.Run("worker discovers models", confirm)
+	reject := func(name string, got *httptest.ResponseRecorder) {
+		t.Helper()
+		if got.Code == http.StatusAccepted || strings.Contains(got.Body.String(), record.ReceiptID) ||
+			strings.Contains(got.Body.String(), record.Snapshot.Input.RawPrompt) {
+			t.Errorf("%s disclosed the original request: status=%d", name, got.Code)
+		}
+	}
+	for _, change := range []struct{ field, value string }{
+		{"goal", "different fixture input"}, {"name", "other-destination"}, {"sensitive", "true"},
+	} {
+		old := f.form[change.field]
+		f.form.Set(change.field, change.value)
+		reject(change.field, f.request(ctx))
+		if old == nil {
+			f.form.Del(change.field)
+		} else {
+			f.form[change.field] = old
+		}
+	}
+	const crossedID = "00000000-0000-4000-8000-000000000057"
+	f.form.Set("clientRequestId", crossedID)
+	reject("crossed UUID", f.request(ctx))
+	f.form.Set("clientRequestId", record.RequestID)
+	if _, err := s.readManagedPreparation(crossedID); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("crossed UUID left a reservation: %v", err)
+	}
+	path := s.creationPath(record.Slug)
+	if err := os.Rename(path, path+".hold"); err != nil {
+		t.Fatal(err)
+	}
+	reject("missing original receipt", f.request(ctx))
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("confirmation recreated the receipt: %v", err)
+	}
+	if err := os.Rename(path+".hold", path); err != nil {
+		t.Fatal(err)
+	}
+	reject("wrong package", f.request(WithManagedNewCLI(t.Context(), s.config.PackageRoot, verify)))
+	permit.Store(false)
+	reject("withdrawn peer", f.request(ctx))
+	permit.Store(true)
+	withdrawOnSync.Store(true)
+	reject("peer withdrawn during confirmation", f.request(ctx))
+	if permit.Load() {
+		t.Error("confirmation did not reach the durable receipt check")
+	}
+	withdrawOnSync.Store(false)
+	permit.Store(true)
+	f.read.Store(false)
+	reject("withdrawn read authority", f.request(ctx))
+	if current, err := s.readManagedPreparation(record.RequestID); err != nil || preparationDigest(current) != preparationDigest(record) {
+		t.Errorf("confirmation changed the saved handoff: %v", err)
+	}
+	if f.calls(t) != 2 || f.opens.Load() != 2 || f.roots.Load() != 0 || f.owners.Load() != 0 {
+		t.Errorf("confirmation repeated work: discovery=%d stores=%d roots=%d owners=%d", f.calls(t), f.opens.Load(), f.roots.Load(), f.owners.Load())
 	}
 }
