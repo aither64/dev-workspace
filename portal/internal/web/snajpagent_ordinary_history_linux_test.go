@@ -10,12 +10,17 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
 func TestSnajpagentOrdinaryHistoryInventory(t *testing.T) {
@@ -153,6 +158,120 @@ func TestSnajpagentOrdinaryHistoryInventory(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSnajpagentOrdinaryHistoryOfferSkipsCompletedIdleCuts(t *testing.T) {
+	fixture := newSnajpagentDirectFixture(t)
+	server := fixture.server
+	ctx := t.Context()
+	owner, ref := fixture.claim.Owner, fixture.claim.Recipient
+	installed := &SnajpagentNewServices{RetainedPairedWriter: &SnajpagentPairedWriter{PackageRoot: t.TempDir()}}
+	server.config.SnajpagentNew = installed
+	server.snajpagentHistory = &snajpagentHistoryRuntime{services: SnajpagentHistoryServices{
+		protected: &snajpagentProtectedHistoryServices{storeVersion: 1},
+	}}
+	binding := session.BackendBinding{
+		Revision: 3, State: "ready", Backend: ref.Backend, Workspace: ref.Session.Workspace,
+		Slug: ref.Session.Slug, SessionIncarnation: ref.Session.Incarnation,
+		Conversations: []session.BackendConversation{{Address: "lead", Incarnation: ref.Incarnation, NativeID: ref.NativeID, State: "ready"}},
+	}
+	lead := &snajpagentHistoryLead{
+		binding: binding, originalBinding: binding,
+		audience: snajpagentHistoryAudience{handle: agentbackend.ExecutionHandle{Conversation: ref},
+			lookupSend: true, receiptSHA256: strings.Repeat("c", 64),
+			receipt: SnajpagentReceiptScope{Workspace: ref.Session.Workspace}},
+		custody: sessionlaunch.LeadCustody{Owner: owner, Phase: sessionlaunch.InputProved,
+			Spec: sessionlaunch.Spec{
+				Worker:     supervisor.WorkerRequest{Action: supervisor.WorkerStart, NativeTeamFallback: true},
+				Descriptor: supervisor.Descriptor{AppStorePath: installed.RetainedPairedWriter.PackageRoot},
+			}},
+		receipt: snajpagentCreationReceipt{Schema: snajpagentTeamNewReceiptSchema, ReceiptID: strings.Repeat("d", 64),
+			Request: snajpagentNewRequest{Kind: "new", Profile: providerconfig.Gateway,
+				Team: &snajpagentNewTeam{Preset: teamruntime.Preset{ID: "delegated"}}}},
+	}
+	grant := &snajpagentHistoryGrant{audience: lead.audience}
+	if !server.snajpagentOrdinarySendScope(lead) {
+		t.Fatal("fixture is outside retained ordinary Send scope")
+	}
+	delivery := snajpagentDirectDelivery{key: fixture.key(), intent: fixture.intent, access: snajpagentDirectAccess{Owner: owner},
+		admission: SnajpagentReceiptAdmission{ExpectedReceiptID: lead.receipt.ReceiptID, ExpectedReceiptSHA256: lead.audience.receiptSHA256}}
+	row := delivery.reservation(fixture.claim.RequestID, 7)
+	request, err := delivery.directRequest(row, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := snajpagentDirectProof(sessionview.DirectReceipt{
+		Request: request, Status: sessionview.Committed, Scoped: true,
+		Event: "input_received", Sequence: request.Watermark.Sequence + 1,
+	}, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = fixture.withManagedStore(ctx, true, func(_ *os.File, store *inputdelivery.ManagedStore) error {
+		issued, settled := row, row
+		issued.InputIssued, settled.InputIssued, settled.InputProof = true, true, proof
+		for _, step := range []struct {
+			prior *inputdelivery.ManagedAttempt
+			next  inputdelivery.ManagedAttempt
+		}{{nil, row}, {&row, issued}, {&issued, settled}} {
+			if won, err := store.CAS(ctx, step.prior, step.next, func(context.Context, inputdelivery.ManagedAttempt) error { return nil }); !won || err != nil {
+				t.Fatalf("seed retained Direct: won=%t err=%v", won, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var proofChecks int
+	installed.CheckOperator = func(context.Context) error {
+		// Count entry to the native proof after all five admission scans.
+		// This fixture has no native owner and must stop before any exchange.
+		proofChecks++
+		return sessionlaunch.ErrHeld
+	}
+	cut := history.Watermark{Sequence: 124, End: 4096, SHA256: strings.Repeat("e", 64)}
+	pinned := snajpagentPinnedHistory{bound: cut, snapshot: ownerlaunch.JournalSnapshot{Owner: owner}}
+	turn, response := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	state := sessionview.State{Sequence: cut.Sequence, End: cut.End, SHA256: cut.SHA256,
+		LastCompleted: sessionview.CompletedResponseRoute{Turn: turn, Response: response, Sequence: 121}}
+	timing := snajpagentHistoryTiming{owner: owner, bound: cut,
+		turn: history.TurnTiming{TurnID: turn, StartedAtMS: 100, CompletedAtMS: 200}}
+	page := backend.TranscriptPage{Transcript: backend.Transcript{
+		Entries: []backend.TranscriptEntry{{ItemID: response + "/0", TurnID: turn, TurnStatus: "completed"}},
+	}}
+	offer := func(state sessionview.State, timing *snajpagentHistoryTiming, page *backend.TranscriptPage) {
+		t.Helper()
+		if got := server.snajpagentOrdinaryHistoryOffer(ctx, grant, lead, pinned, strings.Repeat("d", 64), state, timing, page); got != "" {
+			t.Fatal("negative test fixture returned ordinary authority")
+		}
+	}
+	for range 4 {
+		offer(state, &timing, &page)
+		public := timing
+		public.displayFinalID = response + "/0"
+		offer(state, &public, &backend.TranscriptPage{})
+	}
+	if proofChecks != 0 {
+		t.Fatalf("eight completed Newest reads reached terminal proof %d times", proofChecks)
+	}
+
+	wrongDigest := timing
+	wrongDigest.bound.SHA256 = strings.Repeat("0", 64)
+	offer(state, &wrongDigest, &page) // Equal sequence and length do not establish the same cut.
+	pinned.bound = history.Watermark{Sequence: 130, End: 4600, SHA256: strings.Repeat("f", 64)}
+	state.Sequence, state.End, state.SHA256 = pinned.bound.Sequence, pinned.bound.End, pinned.bound.SHA256
+	offer(state, &timing, &page) // An older or clipped page cannot exclude failure at the live cut.
+	timing.bound = pinned.bound
+	timing.turn.TurnID = strings.Repeat("c", 32)
+	timing.displayFinalID = response + "/0"
+	offer(state, &timing, &page) // A prior successful response can precede this closed failed turn.
+	state.LastCompleted.Turn, state.LastCompleted.Response = timing.turn.TurnID, strings.Repeat("e", 32)
+	offer(state, &timing, &page) // A completed cycle in the failed turn still cannot exclude failure.
+	if proofChecks != 4 {
+		t.Fatalf("four ambiguous Newest reads reached terminal proof %d times", proofChecks)
 	}
 }
 

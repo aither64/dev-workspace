@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"time"
 
+	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -82,12 +84,38 @@ func (s *Server) proveSnajpagentOrdinaryTerminal(ctx context.Context, grant *sna
 	return ctx.Err()
 }
 
+// A successful close for the latest turn rules out ordinary failure recovery
+// at this cut. A public final or a completed response alone can predate a
+// failure. Join both to the current native timing before excluding the offer.
+func snajpagentOrdinaryHistoryCompleted(pinned snajpagentPinnedHistory, state sessionview.State,
+	timing *snajpagentHistoryTiming, page *backend.TranscriptPage,
+) bool {
+	bound := history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
+	if state.Active || pinned.active || timing == nil || timing.owner != pinned.snapshot.Owner ||
+		timing.bound != pinned.bound || timing.bound != bound ||
+		timing.turn.TurnID == "" || timing.turn.CompletedAtMS <= 0 {
+		return false
+	}
+	if response, _, ok := strings.Cut(timing.displayFinalID, "/"); ok && response != "" &&
+		response == state.LastCompleted.Response && timing.turn.TurnID == state.LastCompleted.Turn {
+		return true
+	}
+	for _, row := range page.Entries {
+		if row.TurnID == timing.turn.TurnID && row.TurnStatus == "completed" {
+			return true
+		}
+	}
+	return false
+}
+
 // Only the retained lead Newest path calls this after its normal Send admission.
 // A failed optional observation leaves the existing Direct projection usable.
 func (s *Server) snajpagentOrdinaryHistoryOffer(ctx context.Context, grant *snajpagentHistoryGrant,
-	lead *snajpagentHistoryLead, pinned snajpagentPinnedHistory, frontier string,
+	lead *snajpagentHistoryLead, pinned snajpagentPinnedHistory, frontier string, state sessionview.State,
+	timing *snajpagentHistoryTiming, page *backend.TranscriptPage,
 ) string {
-	if frontier == "" || !grant.audience.lookupSend || !s.snajpagentOrdinarySendScope(lead) {
+	if frontier == "" || !grant.audience.lookupSend || !s.snajpagentOrdinarySendScope(lead) ||
+		snajpagentOrdinaryHistoryCompleted(pinned, state, timing, page) {
 		return ""
 	}
 	wait, cancel := context.WithTimeout(ctx, 2*time.Second)

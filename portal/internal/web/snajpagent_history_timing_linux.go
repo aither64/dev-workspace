@@ -28,7 +28,7 @@ func (s snajpagentHistoryTimingSource) ReadHistoryPage(ctx context.Context, req 
 	page, err := s.Source.ReadHistoryPage(ctx, req)
 	if err == nil && req.Timing && page.Watermark == req.Watermark {
 		sample := &snajpagentHistoryTiming{owner: s.owner, bound: page.Watermark, turn: page.Timing,
-			activeTurn: s.activeTurn, observedAt: s.observedAt}
+			activeTurn: s.activeTurn, observedAt: s.observedAt, displayFinalID: page.DisplayFinalID}
 		if req.Activity {
 			sample.activity = page.Activity
 		}
@@ -42,12 +42,13 @@ func (s *snajpagentProtectedHistoryServices) historyActivity(reader string) bool
 }
 
 type snajpagentHistoryTiming struct {
-	owner      ownerlaunch.Owner
-	bound      history.Watermark
-	turn       history.TurnTiming
-	activity   history.TurnActivity
-	activeTurn string
-	observedAt time.Time
+	owner          ownerlaunch.Owner
+	bound          history.Watermark
+	turn           history.TurnTiming
+	displayFinalID string
+	activity       history.TurnActivity
+	activeTurn     string
+	observedAt     time.Time
 }
 
 const (
