@@ -4167,7 +4167,7 @@
         sessionRead === "loaded" && !sessionRows.length ? "No session messages." : "";
       const text = filter === "sessions" && showSessions() ? sessionNotice :
         showRoom() && (roomGeneration || filter === "team") ?
-          roomStatus || (!roomCurrent() ? "The team room is unavailable." : "") : "";
+          roomStatus || (!roomBound() ? "The team room is unavailable." : "") : "";
       if (sourceNotice.textContent !== text) sourceNotice.textContent = text;
       sourceNotice.hidden = !text;
     };

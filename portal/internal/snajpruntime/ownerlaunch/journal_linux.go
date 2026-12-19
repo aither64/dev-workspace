@@ -349,6 +349,37 @@ type ExactHistoryJournalPin struct {
 	State  sessionview.State
 }
 
+// ConnectRoomHistory pins the authenticated passive view's first cut. The
+// caller keeps this same client for the exact native Room read and closes
+// both the pin and client. No controller is acquired.
+func ConnectRoomHistory(ctx context.Context, dotdir, executable string, owner Owner, cgroup string) (
+	*ExactHistoryJournalPin, *sessionview.Client, func(context.Context) error, error,
+) {
+	source, err := openJournalFiles(ctx, dotdir, executable, owner, cgroup)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	client, checkPeer, err := ConnectView(ctx, dotdir, executable, owner, cgroup)
+	if err != nil {
+		source.close()
+		return nil, nil, nil, err
+	}
+	state, err := source.observeView(ctx, client, journalHistory, nil)
+	if err != nil {
+		client.Close()
+		source.close()
+		return nil, nil, nil, err
+	}
+	source.freeze(state)
+	pin := &ExactHistoryJournalPin{State: state}
+	if state.Active {
+		pin.Active = &ActiveJournalPin{pin: JournalPin{journalSource: source}, last: state}
+	} else {
+		pin.Idle = &JournalPin{journalSource: source}
+	}
+	return pin, client, checkPeer, nil
+}
+
 // PinExactHistoryJournal keeps a passive room read at one cut even if its
 // owner is working. Both the initial and later observations must match it.
 func PinExactHistoryJournal(ctx context.Context, dotdir, executable string, owner Owner, cgroup string,
@@ -384,6 +415,16 @@ func (pin *ExactHistoryJournalPin) Recheck(ctx context.Context) error {
 // RecheckRoom reobserves the joined route and cut on one fresh connection to
 // the existing writer, including for a settled owner with no new STATE frame.
 func (pin *ExactHistoryJournalPin) RecheckRoom(ctx context.Context, room sessionview.IRCObservation) error {
+	return pin.recheckRoom(ctx, room, false)
+}
+
+// RecheckRoomPrefix keeps a Room read at its original cut. Only a reader that
+// proves that cut can use this recheck while the same open turn appends.
+func (pin *ExactHistoryJournalPin) RecheckRoomPrefix(ctx context.Context, room sessionview.IRCObservation) error {
+	return pin.recheckRoom(ctx, room, true)
+}
+
+func (pin *ExactHistoryJournalPin) recheckRoom(ctx context.Context, room sessionview.IRCObservation, allowAppend bool) error {
 	selected, observation := pin.Idle, journalIdle
 	if pin.Active != nil {
 		selected, observation = &pin.Active.pin, journalHistory
@@ -397,8 +438,18 @@ func (pin *ExactHistoryJournalPin) RecheckRoom(ctx context.Context, room session
 	if err != nil {
 		return err
 	}
-	if state.Sequence != pin.State.Sequence || state.End != pin.State.End || state.SHA256 != pin.State.SHA256 ||
-		state.Active != pin.State.Active || state.ActiveTurnID != pin.State.ActiveTurnID || state.AuthDirectory != pin.State.AuthDirectory {
+	if state.Active != pin.State.Active || state.ActiveTurnID != pin.State.ActiveTurnID || state.AuthDirectory != pin.State.AuthDirectory {
+		return errJournalCustody
+	}
+	if allowAppend && pin.Active != nil {
+		last := pin.Active.last
+		same := state.Sequence == last.Sequence && state.End == last.End && state.SHA256 == last.SHA256
+		advanced := state.Sequence > last.Sequence && state.End > last.End
+		if state.Schema < last.Schema || !same && !advanced {
+			return errJournalCustody
+		}
+		pin.Active.last = state
+	} else if !selected.journalSource.sameBound(state) {
 		return errJournalCustody
 	}
 	return nil
@@ -502,23 +553,37 @@ func PrepareShutdown(ctx context.Context, expected JournalSnapshot, controlGroup
 }
 
 func openJournalSource(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string, observation journalObservation) (*journalSource, sessionview.State, error) {
-	if err := ctx.Err(); err != nil {
+	source, err := openJournalFiles(ctx, dotdir, executable, expected, controlGroup)
+	if err != nil {
 		return nil, sessionview.State{}, err
+	}
+	state, err := source.observe(ctx, observation)
+	if err != nil {
+		source.close()
+		return nil, sessionview.State{}, err
+	}
+	source.freeze(state)
+	return source, state, nil
+}
+
+func openJournalFiles(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string) (*journalSource, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if verifyOwnerBoot(expected) != nil || !filepath.IsAbs(dotdir) || filepath.Clean(dotdir) != dotdir ||
 		!filepath.IsAbs(executable) || filepath.Clean(executable) != executable ||
 		controlGroup == "/" || !filepath.IsAbs(controlGroup) || filepath.Clean(controlGroup) != controlGroup {
-		return nil, sessionview.State{}, errJournalCustody
+		return nil, errJournalCustody
 	}
 	sessionDir := filepath.Join(dotdir, "sessions", expected.SessionID)
 	dir, err := openPrivateDir(sessionDir)
 	if err != nil {
-		return nil, sessionview.State{}, errJournalCustody
+		return nil, errJournalCustody
 	}
 	fd, err := unix.Openat(int(dir.Fd()), "journal.bin", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		dir.Close()
-		return nil, sessionview.State{}, errJournalCustody
+		return nil, errJournalCustody
 	}
 	source := &journalSource{
 		sessionDir: sessionDir, controlGroup: controlGroup, directory: dir,
@@ -532,15 +597,13 @@ func openJournalSource(ctx context.Context, dotdir, executable string, expected 
 	}
 	if err != nil {
 		source.close()
-		return nil, sessionview.State{}, errJournalCustody
+		return nil, errJournalCustody
 	}
-	state, err := source.observe(ctx, observation)
-	if err != nil {
-		source.close()
-		return nil, sessionview.State{}, err
-	}
-	snapshot.Sequence, snapshot.End, snapshot.SHA256 = state.Sequence, state.End, state.SHA256
-	return source, state, nil
+	return source, nil
+}
+
+func (source *journalSource) freeze(state sessionview.State) {
+	source.snapshot.Sequence, source.snapshot.End, source.snapshot.SHA256 = state.Sequence, state.End, state.SHA256
 }
 
 // Snapshot returns the coordinates frozen by PinJournal. Recheck establishes
@@ -699,11 +762,17 @@ func (source *journalSource) observeWithRoom(ctx context.Context, observation jo
 	if peer.PID != want.Owner.PID || !source.currentWriter(ctx) {
 		return sessionview.State{}, journalRefusal(ctx)
 	}
+	return source.observeView(ctx, client, observation, room)
+}
+
+func (source *journalSource) observeView(ctx context.Context, client *sessionview.Client, observation journalObservation,
+	room *sessionview.IRCObservation,
+) (sessionview.State, error) {
 	state, err := client.NextState(ctx)
 	if err != nil || state.Sequence == 0 || state.End == 0 ||
 		observation == journalIdle && state.Active ||
 		observation != journalIdle && state.Active != (state.ActiveTurnID != "") ||
-		observation == journalStop && (state.ActiveGoals.Owner != identity ||
+		observation == journalStop && (state.ActiveGoals.Owner != client.Identity() ||
 			state.ActiveGoals.TurnID != state.ActiveTurnID) ||
 		!source.currentWriter(ctx) || !source.currentNames() {
 		return sessionview.State{}, journalRefusal(ctx)

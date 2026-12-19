@@ -41,9 +41,10 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 	defer cancel()
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
 	defer stopGrant()
+	recheckRoom := func(ctx context.Context) error { return pin.RecheckRoomPrefix(ctx, route) }
 	check := func(ctx context.Context) error {
 		if grant.ctx.Err() != nil || checkTeam(ctx) != nil ||
-			s.checkSnajpagentHistoryAuthority(ctx, op.transition, true) != nil || pin.RecheckRoom(ctx, route) != nil {
+			s.checkSnajpagentHistoryAuthority(ctx, op.transition, true) != nil || recheckRoom(ctx) != nil {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
 		return ctx.Err()
@@ -72,7 +73,7 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	pinned := snajpagentPinnedHistory{bound: history.Watermark{Sequence: journal.Sequence, End: journal.End, SHA256: journal.SHA256},
-		snapshot: journal, state: pin.State, authDirectory: pin.State.AuthDirectory, recheck: pin.Recheck,
+		snapshot: journal, state: pin.State, authDirectory: pin.State.AuthDirectory, recheck: recheckRoom,
 		idlePin: pin.Idle, activePin: pin.Active, active: pin.Active != nil}
 	services := runtime.services.protected
 	reader, err := services.openReader(ctx, executable)
@@ -120,7 +121,7 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 		ActivePin: pin.Active, Reader: reader, Config: launch.Native.ConfigPath, ConfigSHA256: launch.Native.ConfigDigest,
 		AuthDir: services.authDirectory, AuthDirectory: ownerlaunch.JournalFileID(pinned.authDirectory),
 		AuthRevisionSHA256: witness.AuthRevisionSHA256, InputSHA256: inputSHA,
-	}, caller.Owner, route.Route, before, pin)
+	}, caller.Owner, route, before, pin)
 	if err != nil {
 		return err
 	}
