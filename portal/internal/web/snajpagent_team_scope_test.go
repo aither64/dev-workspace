@@ -494,7 +494,7 @@ func TestSnajpagentMemberActivityPublishesWithoutLateOffer(t *testing.T) {
 			CurrentState: "idle", StateSinceMS: 100, ObservedAtMS: 101,
 		}}
 		response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
-		server.publishSnajpagentMemberActivity(ctx, response, row, "0", offer, false, context.Context.Err)
+		server.publishSnajpagentMemberActivity(ctx, response, row, "0", offer, false, context.Context.Err, nil)
 		var body struct{ Members []teamActivity }
 		if response.Code != http.StatusOK || response.flushes != 1 ||
 			response.Result().Header.Get(snajpagentSendFrontierHeader) != "" ||
@@ -511,7 +511,7 @@ func TestSnajpagentMemberActivityPublishesWithoutLateOffer(t *testing.T) {
 				}
 			}()
 			server.publishSnajpagentMemberActivity(ctx, response, row, "0", "withdrawn-offer", true,
-				func(context.Context) error { return sessionlaunch.ErrHeld })
+				func(context.Context) error { return sessionlaunch.ErrHeld }, nil)
 		}()
 		if response.Header().Get(snajpagentSendFrontierHeader) != "" || response.flushes != 0 || response.Body.Len() != 0 {
 			t.Fatal("withdrawn authority published headers or body")
@@ -519,7 +519,7 @@ func TestSnajpagentMemberActivityPublishesWithoutLateOffer(t *testing.T) {
 
 		cancel()
 		response = &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
-		server.publishSnajpagentMemberActivity(ctx, response, row, "0", "canceled-offer", true, context.Context.Err)
+		server.publishSnajpagentMemberActivity(ctx, response, row, "0", "canceled-offer", true, context.Context.Err, nil)
 		if response.Code != http.StatusServiceUnavailable || response.Result().Header.Get(snajpagentSendFrontierHeader) != "" {
 			t.Fatal("canceled publication did not withhold the offer")
 		}

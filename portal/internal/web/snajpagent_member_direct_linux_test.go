@@ -72,9 +72,16 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		Selection: selected, AddID: lead.receipt.Request.Team.AddIDs[0],
 		PackageRoot: installed.PairedWriter.PackageRoot, ConfigDigest: planDigest(string(ini)),
 	}
-	auth := sessionview.ManagedAuthDirectory{Device: 1, Inode: 2}
+	var authStat unix.Stat_t
+	if err := unix.Stat(installed.AuthDirectory, &authStat); err != nil {
+		t.Fatal(err)
+	}
+	auth := sessionview.ManagedAuthDirectory{Device: uint64(authStat.Dev), Inode: authStat.Ino}
+	enrollmentOpens := 0
 	enrollmentSamples := 0
+	enrollmentState := EnrollmentValid
 	installed.OpenSubscriptionEnrollment = func(ctx context.Context) (*SnajpagentEnrollmentPin, error) {
+		enrollmentOpens++
 		return &SnajpagentEnrollmentPin{Directory: auth, Recheck: context.Context.Err, Close: func() error { return nil },
 			Sample: func(ctx context.Context) (EnrollmentState, error) {
 				enrollmentSamples++
@@ -87,7 +94,7 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 						return EnrollmentUnknown, ctx.Err()
 					}
 				}
-				return EnrollmentValid, ctx.Err()
+				return enrollmentState, ctx.Err()
 			}}, ctx.Err()
 	}
 	owner := lead.custody.Owner
@@ -148,6 +155,7 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		},
 	}
 	roomCalls := 0
+	roomRunning := true
 	host := memberOfferRoomFixture{f.host, func(ctx context.Context, got hostcontroller.HostObservation, ready supervisor.Observation,
 		uid uint32, request supervisor.IRCWireRequest,
 	) (supervisor.IRCWireReply, error) {
@@ -168,6 +176,9 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		}
 		if info, err := file.Stat(); err != nil || info.Mode().Perm() != 0600 {
 			t.Fatal("optional Status did not use the private conversation lock", err)
+		}
+		if !roomRunning {
+			return supervisor.IRCWireReply{Outcome: "held"}, ctx.Err()
 		}
 		return supervisor.IRCWireReply{Outcome: "running"}, ctx.Err()
 	}}
@@ -194,8 +205,16 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 	sample, cancel := context.WithTimeout(ctx, snajpagentTeamReadTimeout)
 	defer cancel()
 	sampleOffer := func() string {
-		return snajpagentSampleMemberOffer(sample, func(ctx context.Context) string {
-			return f.server.snajpagentMemberDirectOffer(ctx, host, team, proof, fresh, client, state, "selected")
+		// After host and STATE, the mounted request can have less than a
+		// second available for this proof. The sample on POST takes a second.
+		offerCtx, cancel := context.WithTimeout(sample, 1500*time.Millisecond)
+		defer cancel()
+		return snajpagentSampleMemberOffer(offerCtx, func(ctx context.Context) string {
+			offer, checkDirectory := f.server.snajpagentMemberDirectOffer(ctx, host, team, proof, fresh, client, state, "selected")
+			if offer != "" && !checkDirectory {
+				t.Fatal("fixed offer must recheck the selected auth directory")
+			}
+			return offer
 		})
 	}
 	// Let the first optional Status create the cold lock. Exclusivity at
@@ -208,9 +227,17 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 	if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("selected lock unexpectedly present before the first offer", err)
 	}
+	menuChecks, fallbackChecks := 0, 0
+	checkMenu, checkFallback := installed.CheckProviderMenu, installed.CheckNativeTeamFallback
+	installed.CheckProviderMenu = func(ctx context.Context) error { menuChecks++; return checkMenu(ctx) }
+	installed.CheckNativeTeamFallback = func(ctx context.Context) error { fallbackChecks++; return checkFallback(ctx) }
 	got := sampleOffer()
+	if enrollmentOpens != 0 || enrollmentSamples != 0 {
+		t.Fatalf("idle fixed gateway offer contacted native enrollment: opens=%d samples=%d", enrollmentOpens, enrollmentSamples)
+	}
 	want := f.server.snajpagentMemberDirectSelection(team, proof, "selected", state)
-	if got != want || roomCalls != 1 || writeChecks != 1 || f.host.hostInspects.Load() != inspectBefore+1 || f.host.inspections.Load() != workerBefore+2 {
+	if got != want || roomCalls != 1 || writeChecks != 1 || menuChecks != 1 || fallbackChecks != 1 ||
+		f.host.hostInspects.Load() != inspectBefore+1 || f.host.inspections.Load() != workerBefore+2 {
 		t.Fatalf("offer = %t, room calls = %d, host inspections = %d, lead inspections = %d",
 			got == want, roomCalls, f.host.hostInspects.Load()-inspectBefore, f.host.inspections.Load()-workerBefore)
 	}
@@ -220,9 +247,15 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		t.Fatal("idle fixture does not admit Activity")
 	}
 	f.server.publishSnajpagentMemberActivity(sample, response, teamActivity{Address: selected.Address, Snapshot: &snapshot},
-		"0", got, false, context.Context.Err)
+		"0", got, false, context.Context.Err, nil)
 	if response.Code != http.StatusOK || response.Result().Header.Get(snajpagentSendFrontierHeader) != want {
 		t.Fatalf("Idle snapshot and exact offer did not publish: %d", response.Code)
+	}
+	response = &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+	f.server.publishSnajpagentMemberActivity(sample, response, teamActivity{Address: selected.Address, Snapshot: &snapshot},
+		"0", got, false, context.Context.Err, func(context.Context) bool { return false })
+	if response.Code != http.StatusOK || response.Result().Header.Get(snajpagentSendFrontierHeader) != "" {
+		t.Fatal("late offer withdrawal changed Activity or published a frontier")
 	}
 
 	// Whole keeps all its exact conversation locks while inspecting any
@@ -240,7 +273,7 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 	blocked := sampleOffer()
 	response = &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
 	f.server.publishSnajpagentMemberActivity(sample, response, teamActivity{Address: selected.Address, Snapshot: &snapshot},
-		"0", blocked, true, context.Context.Err)
+		"0", blocked, true, context.Context.Err, nil)
 	unlockPeer()
 	unlockSelected()
 	if blocked != "" || roomCalls != 1 || response.Code != http.StatusOK ||
@@ -261,7 +294,7 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 
 	working := state
 	working.Active, working.ActiveTurnID = true, strings.Repeat("f", 32)
-	if offer := f.server.snajpagentMemberDirectOffer(sample, host, team, proof, fresh, client, working, "selected"); offer != "" {
+	if offer, _ := f.server.snajpagentMemberDirectOffer(sample, host, team, proof, fresh, client, working, "selected"); offer != "" {
 		t.Fatal("working peer received a Send offer")
 	}
 	changed := fresh
@@ -274,6 +307,18 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		t.Fatal("Room withdrawal reached the native status exchange")
 	}
 
+	room.State = "enabled"
+	crossed := state
+	crossed.AuthDirectory.Inode++
+	if offer, _ := f.server.snajpagentMemberDirectOffer(sample, host, team, proof, fresh, client, crossed, "selected"); offer != "" {
+		t.Fatal("crossed auth directory received a Send offer")
+	}
+	roomRunning = false
+	if offer := sampleOffer(); offer != "" || enrollmentOpens != 0 {
+		t.Fatal("denied Room reached enrollment or advertised Send")
+	}
+	roomRunning = true
+
 	t.Run("fresh member delivery and exact lookup", func(t *testing.T) {
 		room.State = "enabled"
 		unlock, err := teams.LockConversation(ctx, destination.Session.Slug, key)
@@ -281,7 +326,7 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer unlock()
-		running, _, _, err := observeSnajpagentHistoryOwner(ctx, f.host, team.Custody)
+		running, ready, _, err := observeSnajpagentHistoryOwner(ctx, f.host, team.Custody)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -302,7 +347,7 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		}
 		defer store.Close(context.WithoutCancel(ctx))
 
-		op := &snajpagentMemberDirect{server: f.server, team: team, proof: proof, running: running, member: member,
+		op := &snajpagentMemberDirect{server: f.server, team: team, proof: proof, running: running, ready: ready, member: member,
 			request: snajpagentMemberDirectRequest{scope: "selected", selection: want}}
 		pins, connections := 0, 0
 		frontier := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
@@ -350,20 +395,42 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 			return client, context.Context.Err, err
 		}
 		request := backend.SendRequest{ClientUserMessageID: directHTTPBrowserID, Message: directHTTPText}
+		op.request.selection = strings.Repeat("3", 64)
 		reply, err := op.deliver(ctx, request)
+		if err != nil || reply.Outcome != backend.NotSubmitted || enrollmentOpens != 0 || connections != 0 {
+			t.Fatalf("stale offer reached native enrollment or delivery: outcome=%v err=%v", reply.Outcome, err)
+		}
+		attemptKey := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedDirect, Session: destination.Session,
+			Member: destination.Member, Conversation: destination.Incarnation, ExternalID: request.ClientUserMessageID}
+		if _, err := store.Load(ctx, attemptKey); !errors.Is(err, inputdelivery.ErrNotFound) {
+			t.Fatalf("stale offer reserved a delivery: %v", err)
+		}
+		leadBeforePOST, roomBeforePOST := f.host.inspections.Load(), roomCalls
+		hostBeforePOST := f.host.hostInspects.Load()
+		pinsBeforePOST := pins
+		op.running, op.ready, _, err = observeSnajpagentHistoryOwner(ctx, f.host, team.Custody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op.request.selection = want
+		reply, err = op.deliver(ctx, request)
 		if nativeDone != nil {
 			awaitInitialInputPeer(t, nativeDone)
 		}
 		if err != nil || reply.Outcome != backend.Accepted || reply.Receipt.ClientUserMessageID != request.ClientUserMessageID ||
-			pins != 1 || connections != 1 || roomCalls != 3 || enrollmentSamples != 3 || f.host.hostInspects.Load() != inspectBefore+2 {
+			pins != pinsBeforePOST+1 || connections != 1 || roomCalls != roomBeforePOST+1 || enrollmentOpens != 1 || enrollmentSamples != 1 ||
+			f.host.hostInspects.Load() != hostBeforePOST+1 || f.host.inspections.Load() != leadBeforePOST+1 {
 			t.Fatalf("fresh member delivery: outcome=%v err=%v pins=%d connects=%d room=%d enrollment=%d", reply.Outcome, err, pins, connections, roomCalls, enrollmentSamples)
 		}
 		checks := writeChecks
+		// Treat the successful response as lost at the browser. The saved
+		// attempt can be confirmed even after new delivery is barred.
+		enrollmentState = EnrollmentAbsent
 		denyWrite, room.State, request.Retry = true, "revoked", true
 		reply, err = op.deliver(ctx, request)
 		awaitInitialInputPeer(t, nativeDone)
 		if err != nil || reply.Outcome != backend.Accepted || reply.Receipt.ClientUserMessageID != request.ClientUserMessageID ||
-			pins != 1 || connections != 2 || roomCalls != 3 || writeChecks != checks || enrollmentSamples != 3 {
+			pins != pinsBeforePOST+1 || connections != 2 || roomCalls != roomBeforePOST+1 || writeChecks != checks || enrollmentOpens != 1 || enrollmentSamples != 1 {
 			t.Fatalf("exact passive lookup: outcome=%v err=%v pins=%d connects=%d room=%d", reply.Outcome, err, pins, connections, roomCalls)
 		}
 	})
@@ -373,6 +440,10 @@ func TestSnajpagentMemberDirectGatewayEnrollment(t *testing.T) {
 	f := retainedFullComposerFixture(t)
 	server := f.server
 	installed := server.config.SnajpagentNew
+	installed.CheckNativeTeam = context.Context.Err
+	server.config.EnableInternalSnajpagentCreation = true
+	server.config.snajpagentWebNew = nil
+	server.composeInstalledSnajpagentWebNew()
 	receipt, _, err := readSnajpagentLifecycleReceipt(f.audience.receipt)
 	if err != nil {
 		t.Fatal(err)
@@ -473,7 +544,14 @@ func TestSnajpagentMemberDirectGatewayEnrollment(t *testing.T) {
 					Close: func() error { closes++; return nil },
 				}, ctx.Err()
 			}
-			pin, err := server.admitSnajpagentMemberDirectEnrollment(t.Context(), lead, receipt, member, state)
+			var pin *SnajpagentEnrollmentPin
+			allowExpiry, err := server.proveSnajpagentMemberDirectGateway(lead, receipt, member, state)
+			if !server.snajpagentNewTeamRouteAvailable(t.Context(), receipt.Snajpagent) {
+				err = sessionlaunch.ErrHeld
+			}
+			if err == nil {
+				pin, err = server.admitSnajpagentMemberDirectEnrollment(t.Context(), receipt, state, allowExpiry)
+			}
 			if (err == nil) != tc.allowed || (pin != nil) != tc.allowed {
 				t.Fatalf("member enrollment = %v, pin = %t", err, pin != nil)
 			}
@@ -609,7 +687,7 @@ func TestSnajpagentMemberDirectHoldsRetainedWriter(t *testing.T) {
 	}}
 	proof.Worker.Owner = f.host.owner
 	op := &snajpagentMemberDirect{server: f.server, team: team, proof: proof}
-	if offer := f.server.snajpagentMemberDirectOffer(ctx, nil, team, proof, hostcontroller.HostObservation{}, nil, sessionview.State{}, "scope"); offer != "" {
+	if offer, _ := f.server.snajpagentMemberDirectOffer(ctx, nil, team, proof, hostcontroller.HostObservation{}, nil, sessionview.State{}, "scope"); offer != "" {
 		t.Fatal("retained member published a Send offer")
 	}
 	id := "c18020bb-e140-4cc7-a236-2f8bd3d54e02"

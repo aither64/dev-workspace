@@ -173,13 +173,21 @@ func (s *Server) checkSnajpagentFixedProvider(ctx context.Context, lead *snajpag
 }
 
 func (installed *SnajpagentNewServices) checkFixedFallbackProvider(ctx context.Context, worker supervisor.WorkerRequest, receipt snajpagentCreationReceipt) error {
-	if installed == nil || !receipt.Snajpagent.NativeTeamFallback || receipt.Snajpagent.ConfigDigest != worker.ConfigDigest {
-		return sessionlaunch.ErrHeld
-	}
-	menu := installed.providerMenu(receipt.Snajpagent)
-	if !validSnajpagentFullFallbackMenu(menu) || menu.Profiles[0].HostProvider != receipt.Request.HostProvider ||
+	if installed == nil || !receipt.Snajpagent.NativeTeamFallback || receipt.Snajpagent.ConfigDigest != worker.ConfigDigest ||
 		installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil ||
 		installed.checkSelectionMenu(ctx, receipt.Snajpagent) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	if err := proveSnajpagentFixedFallbackProvider(worker, receipt, installed.providerMenu(receipt.Snajpagent)); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+// The caller separately admits the installed Team and menu for this decision.
+func proveSnajpagentFixedFallbackProvider(worker supervisor.WorkerRequest, receipt snajpagentCreationReceipt, menu *providerconfig.LaunchMenu) error {
+	if !receipt.Snajpagent.NativeTeamFallback || receipt.Snajpagent.ConfigDigest != worker.ConfigDigest ||
+		!validSnajpagentFullFallbackMenu(menu) || menu.Profiles[0].HostProvider != receipt.Request.HostProvider {
 		return sessionlaunch.ErrHeld
 	}
 	config := selectableProviderConfig(*menu)
@@ -190,7 +198,7 @@ func (installed *SnajpagentNewServices) checkFixedFallbackProvider(ctx context.C
 	if snajpagentFixedGatewayFallback(worker, receipt) && !snajpagentGatewayKeyReadable(config.GatewayKeyFile) {
 		return sessionlaunch.ErrHeld
 	}
-	return ctx.Err()
+	return nil
 }
 
 func (s *Server) eligibleSnajpagentNewPreset(preset teamruntime.Preset) bool {

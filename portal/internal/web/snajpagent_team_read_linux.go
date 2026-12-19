@@ -632,13 +632,16 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 			return err
 		}
 		var offer string
+		var checkDirectory bool
 		if attached == "0" && snapshot.CurrentState == "idle" {
 			offerCtx, cancel := context.WithDeadline(ctx, offerDeadline)
 			defer cancel()
 			host, _ := s.snajpagentHistory.services.protected.host.(snajpagentRoomObserver)
 			if host != nil {
 				offer = snajpagentSampleMemberOffer(offerCtx, func(ctx context.Context) string {
-					return s.snajpagentMemberDirectOffer(ctx, host, op, proof, fresh, client, state, scopes[0])
+					var selection string
+					selection, checkDirectory = s.snajpagentMemberDirectOffer(ctx, host, op, proof, fresh, client, state, scopes[0])
+					return selection
 				})
 			}
 			if offer != "" {
@@ -680,7 +683,14 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 			grant.memberTiming.load(op.Roster.Revision, scopes[0]).timing.apply(&snapshot, owner, state)
 		row.Snapshot = &snapshot
 		s.publishSnajpagentMemberActivity(ctx, w, row, attached, offer, hasCounts,
-			func(ctx context.Context) error { return errors.Join(op.Check(ctx), peer(ctx)) })
+			func(ctx context.Context) error { return errors.Join(op.Check(ctx), peer(ctx)) },
+			func(ctx context.Context) bool {
+				if checkDirectory && !ownerlaunch.MatchesManagedAuthDirectory(s.config.SnajpagentNew.AuthDirectory, state.AuthDirectory) {
+					readMemberOfferFailure(ctx, "fresh_state")
+					return false
+				}
+				return true
+			})
 		return nil
 	}); err != nil {
 		unavailable()
@@ -709,7 +719,7 @@ func snajpagentSampleMemberOffer(ctx context.Context, read func(context.Context)
 }
 
 func (s *Server) publishSnajpagentMemberActivity(ctx context.Context, w http.ResponseWriter, row teamActivity,
-	attached, offer string, hasCounts bool, recheck func(context.Context) error,
+	attached, offer string, hasCounts bool, recheck func(context.Context) error, checkOffer func(context.Context) bool,
 ) {
 	s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"members": []teamActivity{row}}, func(ctx context.Context) error {
 		if err := recheck(ctx); err != nil {
@@ -718,7 +728,7 @@ func (s *Server) publishSnajpagentMemberActivity(ctx context.Context, w http.Res
 		if attached != "" {
 			w.Header().Set(snajpagentControllerAttachedHeader, attached)
 		}
-		if offer != "" {
+		if offer != "" && (checkOffer == nil || checkOffer(ctx)) {
 			w.Header().Set(snajpagentSendFrontierHeader, offer)
 		}
 		if hasCounts {
