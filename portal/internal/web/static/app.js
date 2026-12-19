@@ -4401,7 +4401,7 @@
     page.addEventListener("session-communication-updated", event => {
       if (!communicationBound() || event.detail?.scope !== communicationScope || !currentHistoryScope() || !showSessions()) return;
       const loaded = Array.isArray(event.detail.messages);
-      if (!loaded && event.detail.transient && sessionRead === "loaded") return;
+      if (!loaded && event.detail.transient && sessionRead === "loaded" && sessionRows.length) return;
       const previous = new Map(sessionRows.map(row => [row.key, row.entry]));
       sessionRead = loaded ? "loaded" : "failed";
       sessionRows = loaded ? event.detail.messages.map(message => {

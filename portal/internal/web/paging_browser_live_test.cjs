@@ -1069,6 +1069,8 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   await refreshSessions("empty");
   await expect(rows).toHaveCount(0);
   await expect(sourceNotice).toHaveText("No session messages.");
+  await refreshSessions("transient");
+  await expect(sourceNotice).toHaveText("Couldn’t load session messages.");
   await filter("Messages").click();
   roomMode = "closed";
   await filter("Team").click();
