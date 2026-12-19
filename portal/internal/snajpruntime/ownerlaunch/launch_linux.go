@@ -621,6 +621,15 @@ func ValidResumeCut(value string) bool {
 		(len(parts) == 11 || validAuthRevision(parts[11]))
 }
 
+// ResumeCutSequence returns the sealed journal sequence, or zero for an
+// invalid cut. The caller must bind the cut to the admitted writer.
+func ResumeCutSequence(cut string) uint64 {
+	if !ValidResumeCut(cut) {
+		return 0
+	}
+	return parseResumeUint(strings.Split(cut, ":")[6])
+}
+
 // IsPeerResumeCut identifies the typed origin arm before full validation.
 func IsPeerResumeCut(value string) bool {
 	parts := strings.Split(value, ":")

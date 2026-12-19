@@ -85,9 +85,27 @@ type IRCObservation struct {
 	Joined    bool
 }
 
+type ircStateRoute struct {
+	IRCObservation
+	sequence uint64
+}
+
 // IRCRoutes returns the currently observed routes for one managed Team
 // endpoint. The caller separately admits the room and peer identities.
 func (c *Client) IRCRoutes(ctx context.Context, endpoint string) ([]IRCObservation, error) {
+	return c.ircRoutes(ctx, endpoint, 0)
+}
+
+// ResumedRoomRoutes limits the authenticated STATE to #team channel rows
+// published after this writer's admitted managed resume cut.
+func (c *Client) ResumedRoomRoutes(ctx context.Context, endpoint string, cut uint64) ([]IRCObservation, error) {
+	if cut == 0 {
+		return nil, ErrInvalidInput
+	}
+	return c.ircRoutes(ctx, endpoint, cut)
+}
+
+func (c *Client) ircRoutes(ctx context.Context, endpoint string, cut uint64) ([]IRCObservation, error) {
 	if !strings.HasPrefix(endpoint, "team/") || !lowerHex(strings.TrimPrefix(endpoint, "team/"), 32) {
 		return nil, ErrInvalidInput
 	}
@@ -96,11 +114,26 @@ func (c *Client) IRCRoutes(ctx context.Context, endpoint string) ([]IRCObservati
 		return nil, err
 	}
 	defer done()
+	if cut > c.state.Sequence {
+		return nil, ErrProtocol
+	}
 	var selected []IRCObservation
 	for _, current := range c.state.irc {
-		if current.Endpoint == endpoint {
-			selected = append(selected, current)
+		if current.Endpoint != endpoint {
+			continue
 		}
+		if cut != 0 {
+			if current.Route.Room != "#team" {
+				continue
+			}
+			if current.sequence == 0 || current.sequence > c.state.Sequence {
+				return nil, ErrProtocol
+			}
+			if current.sequence <= cut {
+				continue
+			}
+		}
+		selected = append(selected, current.IRCObservation)
 	}
 	return selected, nil
 }
@@ -137,8 +170,8 @@ func retainedIRCQuery(route IRCObservation) bool {
 	return route.Route.Identity == "operator" && route.Route.Peer != "" && route.Route.Room == ""
 }
 
-func decodeIRCObservations(state message) ([]IRCObservation, error) {
-	var out []IRCObservation
+func decodeIRCObservations(state message) ([]ircStateRoute, error) {
+	var out []ircStateRoute
 	for _, catalog := range []string{"channels", "queries", "connections"} {
 		if state[catalog] == nil {
 			continue
@@ -152,7 +185,7 @@ func decodeIRCObservations(state message) ([]IRCObservation, error) {
 			if err != nil {
 				return nil, err
 			}
-			var observed IRCObservation
+			var observed ircStateRoute
 			if !row.read("endpoint", &observed.Endpoint) {
 				return nil, ErrProtocol
 			}
@@ -182,6 +215,10 @@ func decodeIRCObservations(state message) ([]IRCObservation, error) {
 			}
 			if catalog == "channels" && !bytes.Equal(row["joined"], []byte("null")) && !row.read("joined", &observed.Joined) {
 				return nil, ErrProtocol
+			}
+			if catalog == "channels" && !row.read("seq", &observed.sequence) {
+				// Original/retained consumers do not require a channel sequence.
+				observed.sequence = 0
 			}
 			out = append(out, observed)
 		}

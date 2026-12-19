@@ -47,6 +47,7 @@ type ircWriter struct {
 	transfer           uint64
 	paired             bool
 	version            byte
+	resumeRoomCut      uint64
 	nativeTeamFallback bool
 	nativeDirect       bool
 	primaryDaybreak    bool

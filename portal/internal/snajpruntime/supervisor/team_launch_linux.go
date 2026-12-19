@@ -220,12 +220,20 @@ func (s *workerServer) retainWriterChannels(ctx context.Context, witness workerO
 		if request.HostContextSHA256 != "" {
 			version = 2
 		}
+		var resumeRoomCut uint64
+		if version == 2 && request.Action == WorkerResume {
+			resumeRoomCut = ownerlaunch.ResumeCutSequence(request.ManagedResume.Cut)
+			if resumeRoomCut == 0 {
+				return witness, ErrWorkerHeld
+			}
+		}
 		writer, err := registerIRCWriterVersion(ctx, channels.irc, receipt.Owner, recheck, version)
 		if err != nil {
 			if require {
 				return witness, ErrWorkerHeld
 			}
 		} else {
+			writer.resumeRoomCut = resumeRoomCut
 			writer.nativeTeamFallback = request.NativeTeamFallback
 			writer.nativeDirect = request.NativeDirect
 			writer.primaryDaybreak = request.PrimaryDaybreak

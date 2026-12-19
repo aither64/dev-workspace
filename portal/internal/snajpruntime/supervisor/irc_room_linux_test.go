@@ -195,26 +195,37 @@ func TestIRCRoomInitialReplacementAttachAdmissions(t *testing.T) {
 }
 
 func TestIRCRoomRequiresBothJoinedRoles(t *testing.T) {
-	agent := sessionview.IRCObservation{Route: sessionview.IRCRoute{Room: "#team", Identity: "agent"}, Connected: true, Joined: true}
+	agent := sessionview.IRCObservation{Route: sessionview.IRCRoute{Room: "#team", Identity: "agent",
+		Connection: strings.Repeat("a", 32), Generation: 1}, Connected: true, Joined: true}
 	operator := agent
 	operator.Route.Identity = "operator"
-	wrongRoom, connecting := operator, operator
+	wrongRoom, connecting, disconnected, wrongPair, wrongGeneration := operator, operator, operator, operator, operator
 	wrongRoom.Route.Room = "#contact"
 	connecting.Joined = false
+	disconnected.Connected = false
+	wrongPair.Route.Connection = strings.Repeat("b", 32)
+	wrongGeneration.Route.Generation++
 	for _, c := range []struct {
-		name   string
-		routes []sessionview.IRCObservation
-		want   bool
+		name        string
+		routes      []sessionview.IRCObservation
+		want        bool
+		wantResumed bool
 	}{
-		{"both", []sessionview.IRCObservation{agent, operator}, true},
-		{"only agent", []sessionview.IRCObservation{agent}, false},
-		{"wrong room", []sessionview.IRCObservation{agent, wrongRoom}, false},
-		{"partial join", []sessionview.IRCObservation{agent, connecting}, false},
-		{"ambiguous operator", []sessionview.IRCObservation{agent, operator, operator}, false},
+		{"both", []sessionview.IRCObservation{agent, operator}, true, true},
+		{"only agent", []sessionview.IRCObservation{agent}, false, false},
+		{"wrong room", []sessionview.IRCObservation{agent, wrongRoom}, false, false},
+		{"partial join", []sessionview.IRCObservation{agent, connecting}, false, false},
+		{"disconnected", []sessionview.IRCObservation{agent, disconnected}, false, false},
+		{"ambiguous operator", []sessionview.IRCObservation{agent, operator, operator}, false, false},
+		{"mixed connections", []sessionview.IRCObservation{agent, wrongPair}, true, false},
+		{"mixed generations", []sessionview.IRCObservation{agent, wrongGeneration}, true, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if got := joinedIRCRoom(c.routes); got != c.want {
+			if got := joinedIRCRoom(c.routes, false); got != c.want {
 				t.Fatalf("joined = %v, want %v", got, c.want)
+			}
+			if got := joinedIRCRoom(c.routes, true); got != c.wantResumed {
+				t.Fatalf("resumed joined = %v, want %v", got, c.wantResumed)
 			}
 		})
 	}

@@ -51,7 +51,7 @@ type State struct {
 type stateObservation struct {
 	State
 	authDirectory managedAuthDirectory
-	irc           []IRCObservation
+	irc           []ircStateRoute
 }
 
 type ManagedAuthDirectory struct {

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
 func TestIRCRoomBrowserRouteUsesOnlyCurrentOperatorChannel(t *testing.T) {
@@ -42,6 +43,94 @@ func TestIRCRoomBrowserRouteUsesOnlyCurrentOperatorChannel(t *testing.T) {
 				t.Fatal("foreign or stale route accepted")
 			}
 		})
+	}
+}
+
+func TestIRCRoomBrowserSelectsResumedOperatorByCut(t *testing.T) {
+	const endpoint = "team/3f46cfabf6f74080a17c829e4f6e0015"
+	oldConnection, current := strings.Repeat("1", 32), strings.Repeat("2", 32)
+	owner := sessionview.Identity{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32)}
+	route := func(connection, identity, conversation string, seq uint64) initialInputFrame {
+		return initialInputFrame{
+			"seq": seq, "endpoint": endpoint, "joined": true,
+			"connected": initialInputFrame{"operator": true, "agent": true},
+			"route": sessionview.IRCRoute{Connection: connection, Conversation: strings.Repeat(conversation, 32),
+				Identity: identity, Generation: 1, Endpoint: endpoint,
+				Room: "#team", Membership: strings.Repeat("c", 31) + conversation}.WireFields(),
+		}
+	}
+	socket, done := startSnajpagentInitialInputPeer(t, func(peer *initialInputWirePeer) error {
+		if err := peer.hello(owner.SessionID, owner.InstanceID); err != nil {
+			return err
+		}
+		for _, sequence := range []uint64{18, 19, 20} {
+			channels := []initialInputFrame{
+				route(oldConnection, "operator", "3", 15),
+				route(current, "agent", "4", 17),
+				route(current, "operator", "5", sequence),
+			}
+			if sequence == 20 {
+				channels = append(channels, route(current, "operator", "6", sequence))
+			}
+			if err := peer.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
+				"seq": sequence, "end": 4096 + sequence, "sha256": strings.Repeat("e", 64),
+				"schema": 4, "active": false, "provider": "fixture", "model": "model",
+				"effort": "high", "service_tier": "", "channels": channels,
+			}}); err != nil {
+				return err
+			}
+		}
+		return peer.closed()
+	})
+	client, err := sessionview.Dial(t.Context(), socket, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = client.Close()
+		awaitInitialInputPeer(t, done)
+	}()
+	resume := supervisor.WorkerRequest{Action: supervisor.WorkerResume, HostContextSHA256: strings.Repeat("d", 64),
+		ManagedResume: supervisor.ManagedResumeProjection{
+			Cut: "1:2:1:3:1:4:16:4096:" + strings.Repeat("e", 64) + ":2:" + strings.Repeat("f", 32),
+		}}
+	operators := func(worker supervisor.WorkerRequest) []sessionview.IRCObservation {
+		t.Helper()
+		routes, err := snajpagentLiveIRCRoutes(t.Context(), client, endpoint, worker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.DeleteFunc(routes, func(r sessionview.IRCObservation) bool {
+			return !isSnajpagentRoomOperatorRoute(r, endpoint)
+		})
+	}
+	if _, err := client.NextState(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	original := resume
+	original.Action, original.ManagedResume = supervisor.WorkerStart, supervisor.ManagedResumeProjection{}
+	if got := operators(original); len(got) != 2 {
+		t.Fatalf("original action did not retain its route catalog: %d operators", len(got))
+	}
+	first := operators(resume)
+	if len(first) != 1 || first[0].Route.Connection != current {
+		t.Fatalf("resumed automatic channel: %d operators", len(first))
+	}
+	if _, err := client.NextState(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := operators(resume); !slices.Equal(first, got) {
+		t.Fatal("channel append changed route identity")
+	}
+	if _, err := client.NextState(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := operators(resume); len(got) != 2 {
+		t.Fatalf("duplicate current operators hidden from the publication check: %d", len(got))
+	}
+	resume.ManagedResume = supervisor.ManagedResumeProjection{}
+	if _, err := snajpagentLiveIRCRoutes(t.Context(), client, endpoint, resume); err == nil {
+		t.Fatal("missing resumed cut allowed")
 	}
 }
 

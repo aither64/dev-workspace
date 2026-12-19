@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -52,6 +54,83 @@ func TestManagedIRCStateIgnoresOrdinaryTCPEndpoint(t *testing.T) {
 	routes, err := decodeIRCObservations(state)
 	if len(routes) != 0 || err != nil {
 		t.Fatalf("ordinary endpoint escaped managed IRC scope: %v, %d routes", err, len(routes))
+	}
+}
+
+func TestResumedRoomRoutesBoundByWriterCut(t *testing.T) {
+	const endpoint = "team/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	oldConnection, current := strings.Repeat("1", 32), strings.Repeat("2", 32)
+	channel := func(connection, identity string, seq any) wireObject {
+		id, membership := "3", "7"
+		if connection == current {
+			id, membership = "5", "8"
+		}
+		role := "a"
+		if identity == "operator" {
+			role = "b"
+		}
+		return wireObject{
+			"seq": seq, "endpoint": endpoint, "joined": true,
+			"connected": wireObject{"operator": true, "agent": true},
+			"route": IRCRoute{Connection: connection, Conversation: strings.Repeat(id, 31) + role,
+				Identity: identity, Generation: 1, Endpoint: endpoint,
+				Room: "#team", Membership: strings.Repeat(membership, 31) + role}.WireFields(),
+		}
+	}
+	old := []wireObject{channel(oldConnection, "agent", 9), channel(oldConnection, "operator", 10)}
+	newPair := []wireObject{channel(current, "agent", 11), channel(current, "operator", 14)}
+	both := slices.Concat(old, newPair)
+	reversed := slices.Clone(both)
+	slices.Reverse(reversed)
+	unrelated := channel(current, "agent", "ignored")
+	unrelated["route"].(map[string]any)["room"] = "#elsewhere"
+	missing := channel(current, "agent", nil)
+	delete(missing, "seq")
+	for _, test := range []struct {
+		name  string
+		rows  []wireObject
+		cut   uint64
+		count int
+		err   error
+	}{
+		{"old and replacement", both, 10, 2, nil},
+		{"reversed", reversed, 10, 2, nil},
+		{"old only", old, 10, 0, nil},
+		{"duplicate current is visible to the caller", slices.Concat(both, newPair[:1]), 10, 3, nil},
+		{"missing sequence", slices.Concat(both, []wireObject{missing}), 10, 0, ErrProtocol},
+		{"invalid sequence", []wireObject{channel(current, "agent", "11")}, 10, 0, ErrProtocol},
+		{"future sequence", []wireObject{channel(current, "agent", 15)}, 10, 0, ErrProtocol},
+		{"invalid old row", slices.Concat([]wireObject{channel(oldConnection, "agent", 0)}, newPair), 10, 0, ErrProtocol},
+		{"unrelated channel", slices.Concat(both, []wireObject{unrelated}), 10, 2, nil},
+		{"missing cut", both, 0, 0, ErrInvalidInput},
+		{"cut beyond state", both, 15, 0, ErrProtocol},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			socket := startOwner(t, func(owner ownerFixture) {
+				owner.hello(IRCPrivateCapability, IRCReadCapability)
+				frame := nativeState(14, 4096, strings.Repeat("a", 64), false)
+				frame["state"].(wireObject)["channels"] = test.rows
+				owner.reply(frame)
+				owner.wantClose()
+			})
+			client := dialTestOwner(t, socket)
+			if _, err := client.NextState(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			got, err := client.ResumedRoomRoutes(t.Context(), endpoint, test.cut)
+			if !errors.Is(err, test.err) || len(got) != test.count {
+				t.Fatalf("got %d routes, %v; want %d, %v", len(got), err, test.count, test.err)
+			}
+			for _, row := range got {
+				if row.Route.Connection != current {
+					t.Fatal("returned predecessor route")
+				}
+			}
+			unfiltered, err := client.IRCRoutes(t.Context(), endpoint)
+			if err != nil || len(unfiltered) != len(test.rows) {
+				t.Fatalf("original route API returned %d rows, %v", len(unfiltered), err)
+			}
+		})
 	}
 }
 

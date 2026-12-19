@@ -493,6 +493,11 @@ func (s *workerServer) proveIRCRoomJoins(ctx context.Context, room *ircRoom) (se
 }
 
 func (s *workerServer) proveIRCWriterJoins(ctx context.Context, endpoint string, owner IRCRoomOwner, wait bool) (sessionview.ManagedAuthDirectory, error) {
+	writer := s.ircWriters[owner.Ref.Member]
+	if writer == nil {
+		return sessionview.ManagedAuthDirectory{}, ErrIdentity
+	}
+	cut := writer.resumeRoomCut
 	dotdir := filepath.Join(s.scope.InstanceDirectory, "members", owner.Ref.Member, "dotdir")
 	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
 	defer cancel()
@@ -509,11 +514,16 @@ func (s *workerServer) proveIRCWriterJoins(ctx context.Context, endpoint string,
 		if err != nil {
 			return sessionview.ManagedAuthDirectory{}, err
 		}
-		routes, err := view.IRCRoutes(ctx, endpoint)
+		var routes []sessionview.IRCObservation
+		if cut != 0 {
+			routes, err = view.ResumedRoomRoutes(ctx, endpoint, cut)
+		} else {
+			routes, err = view.IRCRoutes(ctx, endpoint)
+		}
 		if err != nil {
 			return sessionview.ManagedAuthDirectory{}, err
 		}
-		if joinedIRCRoom(routes) {
+		if joinedIRCRoom(routes, cut != 0) {
 			return state.AuthDirectory, peer(ctx)
 		}
 		if !wait {
@@ -536,26 +546,27 @@ func (s *workerServer) proveIRCRoomRejoinIdle(ctx context.Context, owner IRCRoom
 	return ctx.Err()
 }
 
-func joinedIRCRoom(routes []sessionview.IRCObservation) bool {
-	var agent, operator bool
+func joinedIRCRoom(routes []sessionview.IRCObservation, samePair bool) bool {
+	var agent, operator sessionview.IRCRoute
 	for _, route := range routes {
 		if route.Route.Room != "#team" || !route.Connected || !route.Joined {
 			continue
 		}
 		switch route.Route.Identity {
 		case "agent":
-			if agent {
+			if agent.Room != "" {
 				return false
 			}
-			agent = true
+			agent = route.Route
 		case "operator":
-			if operator {
+			if operator.Room != "" {
 				return false
 			}
-			operator = true
+			operator = route.Route
 		}
 	}
-	return agent && operator
+	return agent.Room != "" && operator.Room != "" &&
+		(!samePair || agent.Connection == operator.Connection && agent.Generation == operator.Generation)
 }
 
 func (s *workerServer) runIRCRoom(ctx context.Context, room *ircRoom, admit admitIRCEffect, directory sessionview.ManagedAuthDirectory) error {

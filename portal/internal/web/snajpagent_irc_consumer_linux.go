@@ -163,7 +163,7 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
 	}
-	routes, err := client.IRCRoutes(ctx, grant.Endpoint)
+	routes, err := snajpagentLiveIRCRoutes(ctx, client, grant.Endpoint, op.Custody.Spec.Worker)
 	if err != nil {
 		return err
 	}
@@ -294,6 +294,17 @@ func snajpagentLiveIRCPage(page sessionview.IRCPage, boundary string, automatic 
 func isSnajpagentRoomOperatorRoute(route sessionview.IRCObservation, endpoint string) bool {
 	return route.Endpoint == endpoint && route.Route.Endpoint == endpoint && route.Route.Room == "#team" &&
 		route.Route.Peer == "" && route.Route.Identity == "operator" && route.Connected && route.Joined
+}
+
+func snajpagentLiveIRCRoutes(ctx context.Context, client *sessionview.Client, endpoint string, worker supervisor.WorkerRequest) ([]sessionview.IRCObservation, error) {
+	if worker.HostContextSHA256 == "" || worker.Action != supervisor.WorkerResume {
+		return client.IRCRoutes(ctx, endpoint)
+	}
+	cut := ownerlaunch.ResumeCutSequence(worker.ManagedResume.Cut)
+	if cut == 0 {
+		return nil, teamruntime.ErrSnajpagentTeamHeld
+	}
+	return client.ResumedRoomRoutes(ctx, endpoint, cut)
 }
 
 func (s *Server) admitSnajpagentIRCRoomOperator(ctx context.Context, op *SnajpagentTeamScope, room teamruntime.SnajpagentIRCRoom) error {
