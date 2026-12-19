@@ -122,7 +122,14 @@ func (s *Server) pinSnajpagentForkCohort(ctx context.Context, lead *snajpagentHi
 		}
 		seat.pin, seat.state = pin, state
 	}
-	if err := cohort.recheck(ctx, lead, op, installed.HostHelper, check); err != nil {
+	// With the enabled Full Room, each member was just authenticated under
+	// these same locks. Authenticate Room Status at the common cut and
+	// compare the durable proofs and idle states without a second live pass.
+	var initial *snajpagentForkFullObservation
+	if op.Roster != nil && op.Roster.RoomIRC != nil && op.Roster.RoomIRC.State == "enabled" {
+		initial = &full
+	}
+	if err := cohort.recheckCut(ctx, lead, op, installed.HostHelper, check, initial); err != nil {
 		return nil, err
 	}
 	return cohort, nil
@@ -131,6 +138,12 @@ func (s *Server) pinSnajpagentForkCohort(ctx context.Context, lead *snajpagentHi
 func (c *snajpagentForkCohort) recheck(ctx context.Context, lead *snajpagentHistoryLead,
 	op *SnajpagentTeamScope, helper string, check func(context.Context) error,
 ) error {
+	return c.recheckCut(ctx, lead, op, helper, check, nil)
+}
+
+func (c *snajpagentForkCohort) recheckCut(ctx context.Context, lead *snajpagentHistoryLead,
+	op *SnajpagentTeamScope, helper string, check func(context.Context) error, initial *snajpagentForkFullObservation,
+) error {
 	if check(ctx) != nil || op.Check(ctx) != nil {
 		return wholeForkHold("source-authority", errors.Join(ctx.Err(), sessionlaunch.ErrHeld))
 	}
@@ -138,11 +151,18 @@ func (c *snajpagentForkCohort) recheck(ctx context.Context, lead *snajpagentHist
 	if err != nil || !reflect.DeepEqual(current, lead.custody) {
 		return wholeForkHold("source-lead", errors.Join(err, sessionlaunch.ErrHeld))
 	}
-	var full snajpagentForkFullObservation
+	verifyMember := op.currentReadyMember
 	if op.Roster != nil {
-		full, err = openSnajpagentForkFullObservation(ctx, op.config.HostStateRoot, helper, current)
-		if err != nil {
-			return wholeForkHold("source-host", err)
+		full := initial
+		if full == nil {
+			fresh, err := openSnajpagentForkFullObservation(ctx, op.config.HostStateRoot, helper, current)
+			if err != nil {
+				return wholeForkHold("source-host", err)
+			}
+			full = &fresh
+			verifyMember = func(ctx context.Context, address string) (teamruntime.SnajpagentReadyMember, error) {
+				return fresh.verifyMember(ctx, op, address)
+			}
 		}
 		if err := full.verifyRoom(ctx, current, op.Roster); err != nil {
 			return wholeForkHold("source-room", err)
@@ -151,7 +171,7 @@ func (c *snajpagentForkCohort) recheck(ctx context.Context, lead *snajpagentHist
 	for i := range c.seats {
 		seat := &c.seats[i]
 		if seat.ref.Member != "lead" {
-			member, err := full.verifyMember(ctx, op, seat.ref.Member)
+			member, err := verifyMember(ctx, seat.ref.Member)
 			if err != nil || !reflect.DeepEqual(member, seat.member) {
 				return wholeForkHold("source-member", errors.Join(err, sessionlaunch.ErrHeld))
 			}

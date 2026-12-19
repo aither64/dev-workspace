@@ -358,7 +358,8 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 					Lead: supervisor.WorkerReceipt{RequestID: op.Custody.Worker.RequestID, State: supervisor.WorkerReady,
 						Owner: op.Custody.Owner, PreviousOwner: op.Custody.Spec.Worker.ManagedResume.Owner},
 					Instructions: member.Selection.Instructions, ContextSHA256: member.HostContextSHA256, Check: op.Check, Release: func() { _ = op.Close(ctx) }}
-				return proof, op.Check(ctx)
+				// The Inspect handler checks this scope after matching the lead and stage.
+				return proof, nil
 			}
 			if stage.Name != op.config.Scope.Slug+"/"+member.Selection.Address || wire.Worker.RequestID != member.AddID {
 				return proof, teamruntime.ErrSnajpagentTeamHeld
@@ -401,6 +402,9 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 				}
 			}
 			proof.Check, proof.Release = check, func() { _ = op.Close(ctx) }
+			if err == nil && wire.Operation == supervisor.WorkerWireInspect {
+				return proof, nil
+			}
 			return proof, errors.Join(err, check(ctx))
 		},
 		Report: func(ctx context.Context, host supervisor.Observation, worker supervisor.WorkerRequestRef, owner ownerlaunch.Owner, turn, id, message string) supervisor.MemberReportResult {
