@@ -2403,7 +2403,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				return backend.TranscriptPage{}, err
 			}
 			display, err := s.openSnajpagentPublicHistory(ctx, grant, lead, pinned, id, status, executable, candidate, withTiming)
-			if err != nil && (!errors.Is(err, errSnajpagentPublicHistoryLookupTimeout) || display.checkInputs == nil) {
+			filePending := errors.Is(err, errSnajpagentPublicHistoryFilePending)
+			if err != nil && !filePending && (!errors.Is(err, errSnajpagentPublicHistoryLookupTimeout) || display.checkInputs == nil) {
 				return backend.TranscriptPage{}, err
 			}
 			if display.checkInputs == nil && display.attached.check == nil {
@@ -2435,7 +2436,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 						return display.attached.check(ctx)
 					}
 				}
-			} else if selectedReader != nil && (errors.Is(err, history.ErrHelperUnavailable) || errors.Is(err, context.DeadlineExceeded) ||
+			} else if filePending || selectedReader != nil && (errors.Is(err, history.ErrHelperUnavailable) || errors.Is(err, context.DeadlineExceeded) ||
 				errors.Is(err, errSnajpagentPublicHistoryLookupTimeout)) {
 				// Bind a retry response to the same authority as a public page.
 				// A generic refusal carries no indication about retained rows.
@@ -2443,8 +2444,11 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				check := func(ctx context.Context) error {
 					selected := grant.publicReader.Load()
 					installed := s.config.SnajpagentNew
+					if (selected == nil && selectedReader != nil) || (selected != nil && *selected != candidate) {
+						return sessionlaunch.ErrHeld
+					}
 					if ctx.Err() != nil || runtime.grants[scope] != grant || grant.audience != audience ||
-						selected == nil || *selected != candidate || installed == nil || installed.CheckOperator == nil ||
+						installed == nil || installed.CheckOperator == nil ||
 						installed.CheckOperator(ctx) != nil {
 						return sessionlaunch.ErrHeld
 					}

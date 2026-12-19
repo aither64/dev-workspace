@@ -39,6 +39,7 @@ const snajpagentStrictHistoryVersion = "strict-v1"
 
 var errSnajpagentPublicHistoryOutsideScope = errors.New("outside protected public history scope")
 var errSnajpagentPublicHistoryDelivery = errors.New("delivery outside protected public history coverage")
+var errSnajpagentPublicHistoryFilePending = errors.New("protected public history is waiting for the file receipt")
 var errSnajpagentPublicHistoryLookupTimeout = errors.New("protected public history receipt lookup timed out")
 
 const snajpagentPublicHistoryWitnessName = "snajpagent-display.witness"
@@ -344,7 +345,8 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		}
 	}
 	if err != nil {
-		if errors.Is(err, errSnajpagentPublicHistoryLookupTimeout) && display.checkInputs != nil {
+		if errors.Is(err, errSnajpagentPublicHistoryFilePending) ||
+			errors.Is(err, errSnajpagentPublicHistoryLookupTimeout) && display.checkInputs != nil {
 			keepStore = true
 			return display, err
 		}
@@ -621,6 +623,7 @@ func readSnajpagentPublicInputsWithFiles(ctx context.Context, lead *snajpagentHi
 	ref := lead.audience.handle.Conversation
 	inputs := make(map[uint64]snajpagentPublicInput)
 	outsideCoverage := false
+	filePending := false
 	var pending []snajpagentPublicPendingInput
 	addPending := func(attempt snajpagentPublicPendingInput) bool {
 		if len(pending) == 8 {
@@ -670,6 +673,13 @@ func readSnajpagentPublicInputsWithFiles(ctx context.Context, lead *snajpagentHi
 			return true
 		}
 		if errors.Is(err, errSnajpagentPublicHistoryDelivery) {
+			if attached != nil && !row.Retired && frontier.Sequence >= sequence &&
+				(receipt.Status == "" || receipt.Status == sessionview.Unknown || receipt.Status == sessionview.Pending) {
+				// The cut may already contain the input while Go is still settling its receipt.
+				// Wait for that receipt without selecting strict History or doing native work.
+				filePending = true
+				return true
+			}
 			outsideCoverage = true
 			return seq == 0 || seq > sequence && seq <= bound.Sequence
 		}
@@ -730,6 +740,9 @@ func readSnajpagentPublicInputsWithFiles(ctx context.Context, lead *snajpagentHi
 	}
 	if outsideCoverage {
 		return nil, "", errSnajpagentPublicHistoryDelivery
+	}
+	if filePending {
+		return nil, "", errSnajpagentPublicHistoryFilePending
 	}
 	if len(pending) != 0 {
 		if err := recovery.read(ctx, pending, lead, sequence, bound.Sequence, inputs); err != nil {

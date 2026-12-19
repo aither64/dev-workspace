@@ -847,13 +847,22 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal, r
 		}
 		return w.closed()
 	}
-	f.peer = receiptPeer
-	sent = post("", file.ID, true)
-	awaitInitialInputPeer(t, f.done)
-	if sent.Code != http.StatusAccepted || !strings.Contains(sent.Body.String(), attempt) || f.pins.Load() != 1 || f.connects.Load() != 2 {
-		t.Fatalf("passive attachment lookup: %d %s", sent.Code, sent.Body)
+	settle := func(t *testing.T) {
+		t.Helper()
+		f.peer = receiptPeer
+		sent := post("", file.ID, true)
+		awaitInitialInputPeer(t, f.done)
+		if sent.Code != http.StatusAccepted || !strings.Contains(sent.Body.String(), attempt) || f.pins.Load() != 1 || f.connects.Load() != 2 {
+			t.Fatalf("passive attachment lookup: %d %s", sent.Code, sent.Body)
+		}
 	}
 	if !paired {
+		settle(t)
+		return
+	}
+	if !t.Run("public History survives receipt settlement", func(t *testing.T) {
+		checkProtectedAttachmentHistorySettlement(t, f, scope, seq, file.ID, settle)
+	}) {
 		return
 	}
 
@@ -1069,6 +1078,103 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal, r
 		}
 		checkRetainedReceipt(t)
 	})
+}
+
+func checkProtectedAttachmentHistorySettlement(t *testing.T, f *protectedDirectHTTPFixture, scope string, seq uint64, fileID string, settle func(*testing.T)) {
+	t.Helper()
+	grant := f.grant
+	selected := &snajpagentPublicHistoryReader{executable: "/fixture/public-reader"}
+	defer grant.publicReader.Store(nil)
+	installed := f.server.config.SnajpagentNew
+	prior := installed.CheckOperator
+	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
+	defer func() { installed.CheckOperator = prior }()
+	id := fmt.Sprintf("event/%d/input_received", seq)
+	read := func(wantFile bool) {
+		t.Helper()
+		ctx := t.Context()
+		lead, err := f.server.openProtectedHistoryLead(ctx, f.audience.receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lead.release()
+		ref := grant.audience.handle.Conversation
+		view := history.View{Identity: backend.Identity{BackendID: string(ref.Backend), ScopeKey: scope,
+			ConversationID: ref.NativeID, Directory: f.audience.receipt.Workspace}, Conversation: ref, Status: "active",
+			Watermark: history.Watermark{Sequence: seq + 5, End: 5000, SHA256: planDigest("active file cut")}}
+		strictReads := 0
+		strict, err := history.NewReader(view, protectedHistorySourceFunc(func(_ context.Context, req history.PageRequest) (history.NativePage, error) {
+			strictReads++
+			// The attached input is still open, so the strict reader has only a sealed answer.
+			return history.NativePage{Target: ref, Watermark: req.Watermark, Rows: []history.Row{
+				{ID: strings.Repeat("d", 32) + "/0", Role: "assistant", Text: "Earlier answer"},
+			}}, nil
+		}), [32]byte{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+			currentReader := grant.publicReader.Load()
+			page := &snajpagentProtectedHistoryPage{Reader: strict, ctx: ctx, paging: true, turns: true,
+				preferPublic: currentReader == selected, tryWorkingPublic: true,
+				publish: func(bool, *backend.TranscriptPage) error { return nil }}
+			page.readPublic = func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
+				attached := make(map[uint64]inputdelivery.ManagedAttempt)
+				inputs, _, err := readSnajpagentPublicInputsWithFiles(ctx, lead, view.Watermark, store, nil, attached)
+				if err != nil {
+					return backend.TranscriptPage{}, err
+				}
+				proof, err := f.server.openSnajpagentPublicAttachments(ctx, grant, lead, store, inputs, attached)
+				if err != nil {
+					return backend.TranscriptPage{}, err
+				}
+				source := snajpagentPublicHistorySource{store: store, inputs: inputs, initialSequence: lead.custody.Input.Sequence,
+					Source: protectedHistorySourceFunc(func(_ context.Context, req history.PageRequest) (history.NativePage, error) {
+						return history.NativePage{Target: ref, Watermark: req.Watermark, Rows: []history.Row{
+							{ID: id, Role: "user", Input: history.ProtectedTurnInput{Sequence: seq}},
+						}}, nil
+					})}
+				public, err := history.NewReader(view, source, snajpagentPublicHistoryCursorKey([32]byte{1}, *selected))
+				if err != nil {
+					return backend.TranscriptPage{}, err
+				}
+				result, err := public.ReadPage(ctx, view.Identity, cursor)
+				if err == nil {
+					err = proof.attach(&result)
+				}
+				return result, err
+			}
+			before := f.connects.Load()
+			result, err := page.ReadPage(ctx, view.Identity, "")
+			if page.strictFallback || strictReads != 0 || grant.publicReader.Load() != currentReader || f.connects.Load() != before {
+				t.Fatalf("file receipt read changed the selected reader or contacted the owner: strict reads=%d, err=%v", strictReads, err)
+			}
+			if !wantFile {
+				if !errors.Is(err, errSnajpagentPublicHistoryFilePending) || len(result.Entries) != 0 {
+					t.Fatalf("unsettled file receipt did not hold the public page: %v", err)
+				}
+				if _, _, err := readSnajpagentPublicInputs(ctx, lead, view.Watermark, store, nil); !errors.Is(err, errSnajpagentPublicHistoryDelivery) {
+					t.Fatalf("unsettled file receipt changed non-Message admission: %v", err)
+				}
+				return nil
+			}
+			if err != nil || len(result.Entries) != 1 || result.Entries[0].ItemID != id ||
+				len(result.Entries[0].Attachments) != 1 || result.Entries[0].Attachments[0].ID != fileID {
+				t.Fatalf("settled attached input did not appear on the existing grant: %v", err)
+			}
+			return nil
+		})
+	}
+	grant.publicReader.Store(nil)
+	read(false)
+	grant.publicReader.Store(selected)
+	read(false)
+	settle(t)
+	read(true)
+	if f.directLanding(t) != scope || f.grant != grant {
+		t.Fatal("reload replaced the protected History grant")
+	}
+	read(true)
 }
 
 func (f *protectedDirectHTTPFixture) readAttachmentWire(attempt string) (string, error) {
