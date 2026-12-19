@@ -22,7 +22,10 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"golang.org/x/sys/unix"
 )
+
+var _ snajpagentRoomObserver = (*hostcontroller.Controller)(nil)
 
 type snajpagentMemberDirectRequest struct {
 	http      *http.Request
@@ -85,12 +88,18 @@ func (s *Server) snajpagentMemberDirectSelection(op *SnajpagentTeamScope, proof 
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func (s *Server) checkSnajpagentMemberDirectRun(ctx context.Context, op *SnajpagentTeamScope, proof teamruntime.SnajpagentReadyMember) error {
+func checkSnajpagentMemberDirectRun(ctx context.Context, host snajpagentRoomObserver, op *SnajpagentTeamScope,
+	proof teamruntime.SnajpagentReadyMember, fresh hostcontroller.HostObservation,
+) error {
 	room := snajpagentMemberDirectRoom(op, proof)
 	if room == nil {
 		return sessionlaunch.ErrHeld
 	}
-	return exchangeSnajpagentIRCRoom(ctx, op.config, s.config.SnajpagentNew.HostHelper, op.Custody, *room, true)
+	ready, _, err := observeSnajpagentRunningOwner(ctx, host, op.Custody, fresh)
+	if err != nil {
+		return err
+	}
+	return exchangeObservedSnajpagentIRCRoom(ctx, host, op.Custody, fresh, ready, *room, true)
 }
 
 func snajpagentMemberDirectRoom(op *SnajpagentTeamScope, proof teamruntime.SnajpagentReadyMember) *teamruntime.SnajpagentIRCRoom {
@@ -111,8 +120,7 @@ func snajpagentMemberDirectRoom(op *SnajpagentTeamScope, proof teamruntime.Snajp
 func verifySnajpagentMemberOfferRoom(ctx context.Context, host snajpagentRoomObserver, op *SnajpagentTeamScope,
 	proof teamruntime.SnajpagentReadyMember, fresh hostcontroller.HostObservation,
 ) error {
-	room := snajpagentMemberDirectRoom(op, proof)
-	if room == nil || op.teams == nil {
+	if snajpagentMemberDirectRoom(op, proof) == nil || op.teams == nil {
 		return sessionlaunch.ErrHeld
 	}
 	// Room Status uses the supervisor mutation generation. Let an
@@ -123,37 +131,43 @@ func verifySnajpagentMemberOfferRoom(ctx context.Context, host snajpagentRoomObs
 		return err
 	}
 	defer unlock()
-	ready, _, err := observeSnajpagentRunningOwner(ctx, host, op.Custody, fresh)
-	if err != nil {
-		return err
-	}
-	return exchangeObservedSnajpagentIRCRoom(ctx, host, op.Custody, fresh, ready, *room, true)
+	return checkSnajpagentMemberDirectRun(ctx, host, op, proof, fresh)
 }
 
 func (s *Server) snajpagentMemberDirectOffer(ctx context.Context, host snajpagentRoomObserver, op *SnajpagentTeamScope, proof teamruntime.SnajpagentReadyMember,
 	fresh hostcontroller.HostObservation, client *sessionview.Client, state sessionview.State, scope string) string {
 	member, exists := op.member(proof.Caller.Member)
 	bound := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
-	if !s.snajpagentProtectedDirect() || !exists || op.Roster == nil ||
+	if !s.snajpagentProtectedDirect() || s.snajpagentGatewayTurns() != GatewayTurnsWrite || !exists || op.Roster == nil ||
 		s.config.SnajpagentNew.isRetainedPairedWriter(op.Custody.Spec.Descriptor.AppStorePath) ||
 		!client.Supports(sessionview.DirectSubmitCapability) || !client.Supports("receipts") ||
 		!snajpagentMemberDirectIdle(proof, member.Selection, state, bound, client.Identity()) ||
-		op.config.Check(ctx, op.transition, true) != nil {
+		snajpagentMemberDirectRoom(op, proof) == nil {
 		return ""
 	}
-	if verifySnajpagentMemberOfferRoom(ctx, host, op, proof, fresh) != nil {
+	if op.config.Check(ctx, op.transition, true) != nil {
+		readMemberOfferFailure(ctx, "authority")
+		return ""
+	}
+	if err := verifySnajpagentMemberOfferRoom(ctx, host, op, proof, fresh); err != nil {
+		if !errors.Is(err, unix.EWOULDBLOCK) {
+			readMemberOfferFailure(ctx, "room")
+		}
 		return ""
 	}
 	retained, err := openAdmittedSnajpagentReceipt(ctx, op.config.Scope, op.admit)
 	if err != nil {
+		readMemberOfferFailure(ctx, "receipt")
 		return ""
 	}
 	defer retained.directory.Close()
 	if !s.snajpagentNewTeamRouteAvailable(ctx, retained.receipt.Snajpagent) {
+		readMemberOfferFailure(ctx, "provider")
 		return ""
 	}
 	enrollment, err := s.admitSnajpagentMemberDirectEnrollment(ctx, op.Custody.Spec.Worker, retained.receipt, member, state)
 	if err != nil || enrollment != nil && enrollment.Close() != nil || ctx.Err() != nil {
+		readMemberOfferFailure(ctx, "enrollment")
 		return ""
 	}
 	return s.snajpagentMemberDirectSelection(op, proof, scope, state)
@@ -203,6 +217,7 @@ type snajpagentMemberDirect struct {
 	server     *Server
 	team       *SnajpagentTeamScope
 	proof      teamruntime.SnajpagentReadyMember
+	running    hostcontroller.HostObservation
 	member     teamruntime.SnajpagentRosterMember
 	request    snajpagentMemberDirectRequest
 	transport  *snajpagentHistoryTransport
@@ -238,7 +253,7 @@ func (s *Server) resolveSnajpagentMemberDirect(ctx context.Context, slug, addres
 	if !exists || request.scope != s.snajpagentTeamMemberScope(team.Roster, member, team.Custody.Owner.InstanceID) {
 		return zero, sessionlaunch.ErrHeld
 	}
-	proof, err := team.VerifyReadyMember(ctx, address, s.config.SnajpagentNew.HostHelper)
+	proof, running, err := team.verifyReadyMember(ctx, address, s.config.SnajpagentNew.HostHelper)
 	if err != nil || proof.Startup == nil {
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
 	}
@@ -248,7 +263,7 @@ func (s *Server) resolveSnajpagentMemberDirect(ctx context.Context, slug, addres
 	}
 	identity := proof.Caller.Identity
 	identity.ScopeKey = request.scope
-	op := &snajpagentMemberDirect{server: s, team: team, proof: proof, member: member, request: request,
+	op := &snajpagentMemberDirect{server: s, team: team, proof: proof, running: running, member: member, request: request,
 		transport: transport, identity: identity, release: release}
 	return conversation.BackendTarget{
 		Identity: identity, Operations: backend.Operations{Verify: op, Send: op},
@@ -344,11 +359,20 @@ func (op *snajpagentMemberDirect) deliver(ctx context.Context, request backend.S
 	if err := checkAction(ctx); err != nil {
 		return notSent, err
 	}
-	if err := op.server.checkSnajpagentMemberDirectRun(ctx, team, proof); err != nil {
+	services := op.server.snajpagentHistory.services.protected
+	host, ok := services.host.(snajpagentRoomObserver)
+	if !ok {
+		return notSent, sessionlaunch.ErrHeld
+	}
+	if err := checkSnajpagentMemberDirectRun(ctx, host, team, proof, op.running); err != nil {
 		return notSent, err
 	}
 	dotdir, binary, group := op.path()
-	pin, err := openSnajpagentDirectPin(ctx, dotdir, binary, owner, group)
+	openPin := services.direct.pin
+	if openPin == nil {
+		openPin = openSnajpagentDirectPin
+	}
+	pin, err := openPin(ctx, dotdir, binary, owner, group)
 	if err != nil {
 		return notSent, nil
 	}
@@ -382,7 +406,7 @@ func (op *snajpagentMemberDirect) deliver(ctx context.Context, request backend.S
 	if err := op.server.requireSnajpagentManagedClaimMisses(ctx, guard, ref, owner, requestID); err != nil {
 		return notSent, err
 	}
-	client, peer, err := ownerlaunch.ConnectView(ctx, dotdir, binary, owner, group)
+	client, peer, err := op.connect(ctx)
 	if err != nil {
 		return notSent, err
 	}
@@ -406,6 +430,15 @@ func (op *snajpagentMemberDirect) deliver(ctx context.Context, request backend.S
 func (op *snajpagentMemberDirect) path() (string, string, string) {
 	return op.proof.Caller.Identity.Directory, filepath.Join(op.team.config.PackageRoot, "bin", "snajpagent"),
 		op.team.Custody.Supervisor.ControlGroup
+}
+
+func (op *snajpagentMemberDirect) connect(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
+	connect := op.server.snajpagentHistory.services.protected.direct.connect
+	if connect == nil {
+		connect = ownerlaunch.ConnectView
+	}
+	dotdir, binary, group := op.path()
+	return connect(ctx, dotdir, binary, op.proof.Worker.Owner, group)
 }
 
 func (op *snajpagentMemberDirect) lookup(ctx context.Context, delivery snajpagentDirectDelivery, row inputdelivery.ManagedAttempt) (backend.SendResult, error) {
@@ -438,8 +471,7 @@ func (op *snajpagentMemberDirect) lookup(ctx context.Context, delivery snajpagen
 	if !row.InputIssued {
 		return backend.SendResult{Outcome: backend.NotSubmitted}, delivery.checkRead(ctx)
 	}
-	dotdir, binary, group := op.path()
-	client, peer, err := ownerlaunch.ConnectView(ctx, dotdir, binary, owner, group)
+	client, peer, err := op.connect(ctx)
 	if err != nil {
 		return unknown, err
 	}

@@ -30,6 +30,8 @@ import (
 
 const snajpagentTeamReadTimeout = 8 * time.Second
 const snajpagentTeamPublishReserve = 150 * time.Millisecond
+const snajpagentMemberStateTimeout = time.Second
+const snajpagentMemberOfferRefreshReserve = 400 * time.Millisecond
 
 func (s *Server) publishSnajpagentTeamJSON(ctx context.Context, w http.ResponseWriter, value any, rechecks ...func(context.Context) error) bool {
 	return s.publishSnajpagentTeamJSONStatus(ctx, w, http.StatusOK, value, rechecks...)
@@ -536,6 +538,7 @@ func snajpagentTeamThreadContext(parent context.Context, archived bool, binding 
 // Roster polling publishes retained membership only. Exact selected-member
 // history or activity needs its separate owner and conversation admission.
 func (s *Server) snajpagentTeamStatsAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) bool {
+	started := time.Now()
 	if !s.retainedSnajpagentTeam(summary.Slug) {
 		return false
 	}
@@ -556,7 +559,9 @@ func (s *Server) snajpagentTeamStatsAPI(w http.ResponseWriter, r *http.Request, 
 	defer op.Close(ctx)
 	w.Header().Set("Cache-Control", "no-store")
 	if len(address) == 1 {
-		s.snajpagentMemberActivity(ctx, w, r, op, address[0])
+		// The mounted Activity request waits six seconds. Keep optional
+		// work inside that existing window even when the server can read longer.
+		s.snajpagentMemberActivity(ctx, w, r, op, address[0], started.Add(6*time.Second))
 		return true
 	}
 	result := []teamActivity{{Address: "lead", Role: "lead", State: "ready"}}
@@ -583,7 +588,7 @@ func snajpagentTeamActivityRow(member teamruntime.SnajpagentRosterMember) teamAc
 }
 
 func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWriter, r *http.Request,
-	op *SnajpagentTeamScope, address string,
+	op *SnajpagentTeamScope, address string, offerDeadline time.Time,
 ) {
 	member, exists := op.member(address)
 	scopes := r.Header.Values(snajpagentConversationScopeHeader)
@@ -623,19 +628,49 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		if err != nil {
 			return err
 		}
-		recheck := func(ctx context.Context) error { return errors.Join(op.Check(ctx), peer(ctx)) }
-		if err := recheck(sample); err != nil {
+		if err := errors.Join(op.Check(sample), peer(sample)); err != nil {
 			return err
 		}
 		var offer string
-		if attached == "0" {
-			offer = snajpagentSampleMemberOffer(sample, func(ctx context.Context) string {
-				host, err := hostcontroller.New(op.config.HostStateRoot, s.config.SnajpagentNew.HostHelper)
-				if err != nil {
-					return ""
+		if attached == "0" && snapshot.CurrentState == "idle" {
+			offerCtx, cancel := context.WithDeadline(ctx, offerDeadline)
+			defer cancel()
+			host, _ := s.snajpagentHistory.services.protected.host.(snajpagentRoomObserver)
+			if host != nil {
+				offer = snajpagentSampleMemberOffer(offerCtx, func(ctx context.Context) string {
+					return s.snajpagentMemberDirectOffer(ctx, host, op, proof, fresh, client, state, scopes[0])
+				})
+			}
+			if offer != "" {
+				// Room and enrollment can outlive the first STATE window. Join
+				// the result only to a new sample of the same selected owner.
+				deadline, _ := offerCtx.Deadline()
+				deadline = deadline.Add(-snajpagentTeamPublishReserve)
+				if limit := time.Now().Add(snajpagentMemberStateTimeout); limit.Before(deadline) {
+					deadline = limit
 				}
-				return s.snajpagentMemberDirectOffer(ctx, host, op, proof, fresh, client, state, scopes[0])
-			})
+				current, cancel := context.WithDeadline(offerCtx, deadline)
+				defer cancel()
+				view, checkPeer, err := ownerlaunch.ConnectView(current, dotdir, executable, owner, group)
+				if err != nil {
+					offer = ""
+				} else {
+					defer view.Close()
+					latest, latestState, latestAttached, readErr := readSnajpagentMemberActivity(current, view, checkPeer, dotdir, executable, owner, group, scopes[0])
+					if readErr != nil || checkPeer(current) != nil {
+						offer = ""
+					} else {
+						if latestState != state || latestAttached != "0" || !view.Supports(sessionview.DirectSubmitCapability) ||
+							!view.Supports("receipts") || op.config.Check(current, op.transition, true) != nil {
+							offer = ""
+						}
+						snapshot, state, attached, peer = latest, latestState, latestAttached, checkPeer
+					}
+				}
+				if offer == "" {
+					readMemberOfferFailure(current, "fresh_state")
+				}
+			}
 		}
 		runtime := s.snajpagentHistory
 		grant := runtime.memberHistoryGrant(op.config.Scope, proof.Caller.Session, op.Custody.Owner.InstanceID, false)
@@ -644,7 +679,8 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		hasCounts := grant != nil && runtime.grants[op.config.Scope] == grant &&
 			grant.memberTiming.load(op.Roster.Revision, scopes[0]).timing.apply(&snapshot, owner, state)
 		row.Snapshot = &snapshot
-		s.publishSnajpagentMemberActivity(sample, w, row, attached, offer, hasCounts, recheck)
+		s.publishSnajpagentMemberActivity(ctx, w, row, attached, offer, hasCounts,
+			func(ctx context.Context) error { return errors.Join(op.Check(ctx), peer(ctx)) })
 		return nil
 	}); err != nil {
 		unavailable()
@@ -656,15 +692,17 @@ func snajpagentSampleMemberOffer(ctx context.Context, read func(context.Context)
 	if !ok {
 		return ""
 	}
-	// Allow for the native enrollment subprocess's 100ms pipe cleanup in
-	// addition to the Team publication reserve.
-	optional, cancel := context.WithDeadline(ctx, deadline.Add(-snajpagentTeamPublishReserve-100*time.Millisecond))
+	// Leave time for enrollment pipe cleanup, a fresh STATE if successful,
+	// and publication even when the optional proof exhausts its own budget.
+	deadline = deadline.Add(-snajpagentTeamPublishReserve - snajpagentMemberOfferRefreshReserve - 100*time.Millisecond)
+	optional, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	if optional.Err() != nil {
 		return ""
 	}
 	offer := read(optional)
 	if optional.Err() != nil {
+		readMemberOfferFailure(optional, "budget")
 		return ""
 	}
 	return offer
@@ -702,7 +740,7 @@ func withSnajpagentMemberActivitySample(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	readCtx, cancel := context.WithTimeout(ctx, time.Second)
+	readCtx, cancel := context.WithTimeout(ctx, snajpagentMemberStateTimeout)
 	defer cancel()
 	return sample(readCtx, proof)
 }

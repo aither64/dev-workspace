@@ -1427,6 +1427,7 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   const offers = {implementer0: "1".repeat(64), implementer1: "2".repeat(64)};
   const lead = "3".repeat(32);
   const calls = [];
+  let secondDelivered = false;
   const memberDelivery = () => ({
     sent: Promise.withResolvers(), delayed: Promise.withResolvers(), receipt: Promise.withResolvers(),
   });
@@ -1440,7 +1441,15 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   const member = request => new URL(request.url()).searchParams.get("member");
   await page.route("**/team-thread?**", route => {
     const address = member(route.request());
-    return route.fulfill({json: {member: address, transcript: history(scopes[address], "unknown")}});
+    const transcript = history(scopes[address], "unknown");
+    if (address === "implementer1" && secondDelivered) {
+      const turnId = "4".repeat(32), turnStatus = "completed";
+      transcript.entries = [
+        {itemId: "event/5/input_received", kind: "userMessage", text: "Only second member", turnId, turnStatus},
+        {itemId: turnId + "/0", kind: "agentMessage", text: "Reply from second member", turnId, turnStatus},
+      ];
+    }
+    return route.fulfill({json: {member: address, transcript}});
   });
   await page.route("**/team-stats?**", route => {
     const address = member(route.request());
@@ -1461,6 +1470,7 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
         await firstMemberDelivery.delayed.promise;
       }
     }
+    if (address === "implementer1" && !body.retry) secondDelivered = true;
     await route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}})
       .catch(error => { if (body.retry || address !== "implementer0") throw error; });
   });
@@ -1485,6 +1495,7 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   await expect(editor).toHaveValue("Only second member");
   await send.click();
   await expect(editor).toHaveValue("");
+  await expect(page.getByText("Reply from second member", {exact: true})).toBeVisible();
   await picker.selectOption("lead");
   await expect(editor).toHaveValue("Lead draft");
   await expect(check).toBeHidden();

@@ -73,9 +73,22 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		PackageRoot: installed.PairedWriter.PackageRoot, ConfigDigest: planDigest(string(ini)),
 	}
 	auth := sessionview.ManagedAuthDirectory{Device: 1, Inode: 2}
+	enrollmentSamples := 0
 	installed.OpenSubscriptionEnrollment = func(ctx context.Context) (*SnajpagentEnrollmentPin, error) {
 		return &SnajpagentEnrollmentPin{Directory: auth, Recheck: context.Context.Err, Close: func() error { return nil },
-			Sample: func(ctx context.Context) (EnrollmentState, error) { return EnrollmentValid, ctx.Err() }}, ctx.Err()
+			Sample: func(ctx context.Context) (EnrollmentState, error) {
+				enrollmentSamples++
+				if enrollmentSamples == 1 {
+					timer := time.NewTimer(time.Second)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+					case <-ctx.Done():
+						return EnrollmentUnknown, ctx.Err()
+					}
+				}
+				return EnrollmentValid, ctx.Err()
+			}}, ctx.Err()
 	}
 	owner := lead.custody.Owner
 	owner.SessionID, owner.InstanceID = strings.Repeat("a", 32), strings.Repeat("b", 32)
@@ -84,7 +97,8 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 	}
 	proof := teamruntime.SnajpagentReadyMember{
 		Caller: teamruntime.SnajpagentTeamCaller{Member: selected.Address,
-			Session: lead.audience.handle.Conversation.Session, Incarnation: strings.Repeat("9", 64)},
+			Session: lead.audience.handle.Conversation.Session, Incarnation: strings.Repeat("9", 64),
+			Owner: sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}},
 		Worker: supervisor.WorkerReceipt{Owner: owner}, Startup: &startup,
 		WorkerRef: lead.custody.Worker,
 	}
@@ -109,14 +123,20 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 	otherKey := destination.Session.Incarnation + "/" + strings.Repeat("8", 64)
 	lockPath := filepath.Join(userstate.WorkspaceDirectory(teamState, "codex-teams", destination.Session.Workspace),
 		fmt.Sprintf("%s.conversation-%x.lock", destination.Session.Slug, sha256.Sum256([]byte(key))))
+	writeChecks := 0
+	denyWrite := false
 	team := &SnajpagentTeamScope{
-		teams: teams,
-		config: SnajpagentTeamConfig{Scope: f.audience.receipt, Check: func(ctx context.Context, _ *os.File, write bool) error {
-			if !write {
-				t.Fatal("optional offer skipped its write policy")
-			}
-			return ctx.Err()
-		}},
+		teams: teams, transition: lead.transition, runtime: lead.runtimeLock,
+		config: SnajpagentTeamConfig{Scope: f.audience.receipt, AuthorityDir: f.config.AuthorityDir,
+			PackageRoot: lead.custody.Spec.Descriptor.AppStorePath, Check: func(ctx context.Context, _ *os.File, write bool) error {
+				if write {
+					writeChecks++
+					if denyWrite {
+						return sessionlaunch.ErrHeld
+					}
+				}
+				return ctx.Err()
+			}},
 		Custody: lead.custody,
 		Roster:  &teamruntime.SnajpagentRoster{Revision: 7, RoomIRC: room, Members: []teamruntime.SnajpagentRosterMember{member}},
 		admit: func(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
@@ -171,7 +191,7 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		_ = client.Close()
 		awaitInitialInputPeer(t, done)
 	}()
-	sample, cancel := context.WithTimeout(ctx, time.Second)
+	sample, cancel := context.WithTimeout(ctx, snajpagentTeamReadTimeout)
 	defer cancel()
 	sampleOffer := func() string {
 		return snajpagentSampleMemberOffer(sample, func(ctx context.Context) string {
@@ -190,7 +210,7 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 	}
 	got := sampleOffer()
 	want := f.server.snajpagentMemberDirectSelection(team, proof, "selected", state)
-	if got != want || roomCalls != 1 || f.host.hostInspects.Load() != inspectBefore+1 || f.host.inspections.Load() != workerBefore+2 {
+	if got != want || roomCalls != 1 || writeChecks != 1 || f.host.hostInspects.Load() != inspectBefore+1 || f.host.inspections.Load() != workerBefore+2 {
 		t.Fatalf("offer = %t, room calls = %d, host inspections = %d, lead inspections = %d",
 			got == want, roomCalls, f.host.hostInspects.Load()-inspectBefore, f.host.inspections.Load()-workerBefore)
 	}
@@ -253,6 +273,100 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 	if err := verifySnajpagentMemberOfferRoom(sample, host, team, proof, fresh); err == nil || roomCalls != 2 {
 		t.Fatal("Room withdrawal reached the native status exchange")
 	}
+
+	t.Run("fresh member delivery and exact lookup", func(t *testing.T) {
+		room.State = "enabled"
+		unlock, err := teams.LockConversation(ctx, destination.Session.Slug, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		running, _, _, err := observeSnajpagentHistoryOwner(ctx, f.host, team.Custody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		services := f.server.snajpagentHistory.services.protected
+		services.host = host
+		transition, err := os.OpenFile(filepath.Join(teamState, "transition.lock"), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer transition.Close()
+		if err := unix.Flock(int(transition.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+			t.Fatal(err)
+		}
+		team.transition = transition
+		store, err := team.Delivery(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close(context.WithoutCancel(ctx))
+
+		op := &snajpagentMemberDirect{server: f.server, team: team, proof: proof, running: running, member: member,
+			request: snajpagentMemberDirectRequest{scope: "selected", selection: want}}
+		pins, connections := 0, 0
+		frontier := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
+		wire := snajpagentDirectFixture{deliveryClaimFixture: deliveryClaimFixture{claim: snajpagentDeliveryClaim{Owner: owner}},
+			intent: snajpagentDirectIntent{Text: directHTTPText, Frontier: frontier}}
+		var nativeDone <-chan error
+		services.direct = &snajpagentDirectNative{}
+		services.direct.pin = func(ctx context.Context, _, _ string, got ownerlaunch.Owner, _ string) (snajpagentDirectPin, error) {
+			pins++
+			if got != owner {
+				return snajpagentDirectPin{}, sessionview.ErrIdentity
+			}
+			return snajpagentDirectPin{snapshot: ownerlaunch.JournalSnapshot{Owner: owner, Sequence: state.Sequence, End: state.End, SHA256: state.SHA256},
+				initial: state, observe: func(ctx context.Context) (sessionview.State, error) { return state, ctx.Err() }, close: func() {}}, nil
+		}
+		services.direct.connect = func(ctx context.Context, _, _ string, got ownerlaunch.Owner, _ string) (*sessionview.Client, func(context.Context) error, error) {
+			if got != owner {
+				return nil, nil, sessionview.ErrIdentity
+			}
+			connections++
+			fresh := connections == 1
+			socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+				if err := w.exchange(initialInputFrame{"type": "hello", "version": 1},
+					initialInputFrame{"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
+						"features": []string{"observe", "control", sessionview.DirectSubmitCapability, "receipts"}}); err != nil {
+					return err
+				}
+				if fresh {
+					var err error
+					wire, err = wire.acceptWebSubmit(w)
+					if err != nil {
+						return err
+					}
+					if err := w.reply(wire.reply(sessionview.Committed, state.Sequence+1, "input_received")); err != nil {
+						return err
+					}
+				} else if err := w.exchange(initialInputFrame{"type": "receipt", "id": wire.claim.RequestID},
+					wire.reply(sessionview.Committed, state.Sequence+1, "input_received")); err != nil {
+					return err
+				}
+				return w.closed()
+			})
+			nativeDone = done
+			client, err := sessionview.Dial(ctx, socket, proof.Caller.Owner)
+			return client, context.Context.Err, err
+		}
+		request := backend.SendRequest{ClientUserMessageID: directHTTPBrowserID, Message: directHTTPText}
+		reply, err := op.deliver(ctx, request)
+		if nativeDone != nil {
+			awaitInitialInputPeer(t, nativeDone)
+		}
+		if err != nil || reply.Outcome != backend.Accepted || reply.Receipt.ClientUserMessageID != request.ClientUserMessageID ||
+			pins != 1 || connections != 1 || roomCalls != 3 || enrollmentSamples != 3 || f.host.hostInspects.Load() != inspectBefore+2 {
+			t.Fatalf("fresh member delivery: outcome=%v err=%v pins=%d connects=%d room=%d enrollment=%d", reply.Outcome, err, pins, connections, roomCalls, enrollmentSamples)
+		}
+		checks := writeChecks
+		denyWrite, room.State, request.Retry = true, "revoked", true
+		reply, err = op.deliver(ctx, request)
+		awaitInitialInputPeer(t, nativeDone)
+		if err != nil || reply.Outcome != backend.Accepted || reply.Receipt.ClientUserMessageID != request.ClientUserMessageID ||
+			pins != 1 || connections != 2 || roomCalls != 3 || writeChecks != checks || enrollmentSamples != 3 {
+			t.Fatalf("exact passive lookup: outcome=%v err=%v pins=%d connects=%d room=%d", reply.Outcome, err, pins, connections, roomCalls)
+		}
+	})
 }
 
 func TestSnajpagentMemberDirectGatewayEnrollment(t *testing.T) {

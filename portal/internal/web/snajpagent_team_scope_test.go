@@ -477,7 +477,7 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 
 func TestSnajpagentMemberActivityPublishesWithoutLateOffer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 		defer cancel()
 		offer := snajpagentSampleMemberOffer(ctx, func(offerCtx context.Context) string {
 			<-offerCtx.Done()
@@ -486,7 +486,7 @@ func TestSnajpagentMemberActivityPublishesWithoutLateOffer(t *testing.T) {
 			return "expired-offer"
 		})
 		deadline, _ := ctx.Deadline()
-		if offer != "" || time.Until(deadline) != snajpagentTeamPublishReserve {
+		if offer != "" || time.Until(deadline) != snajpagentMemberOfferRefreshReserve+snajpagentTeamPublishReserve {
 			t.Fatalf("late offer = %q, publication budget = %s", offer, time.Until(deadline))
 		}
 		var server Server
@@ -522,6 +522,35 @@ func TestSnajpagentMemberActivityPublishesWithoutLateOffer(t *testing.T) {
 		server.publishSnajpagentMemberActivity(ctx, response, row, "0", "canceled-offer", true, context.Context.Err)
 		if response.Code != http.StatusServiceUnavailable || response.Result().Header.Get(snajpagentSendFrontierHeader) != "" {
 			t.Fatal("canceled publication did not withhold the offer")
+		}
+	})
+}
+
+func TestWarmMemberOfferFitsSelectedActivityRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+		defer cancel()
+		var offer string
+		err := withSnajpagentMemberActivitySample(ctx, func(ctx context.Context) (teamruntime.SnajpagentReadyMember, error) {
+			time.Sleep(2 * time.Second)
+			return teamruntime.SnajpagentReadyMember{}, ctx.Err()
+		}, func(native context.Context, _ teamruntime.SnajpagentReadyMember) error {
+			time.Sleep(150 * time.Millisecond)
+			if err := native.Err(); err != nil {
+				return err
+			}
+			offer = snajpagentSampleMemberOffer(ctx, func(ctx context.Context) string {
+				select {
+				case <-time.After(time.Second):
+					return "verified-offer"
+				case <-ctx.Done():
+					return ""
+				}
+			})
+			return nil
+		})
+		if err != nil || offer != "verified-offer" || ctx.Err() != nil {
+			t.Fatalf("offer=%q sample=%v request=%v", offer, err, ctx.Err())
 		}
 	})
 }
