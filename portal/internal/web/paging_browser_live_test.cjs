@@ -685,6 +685,153 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
   assert.deepEqual(errors, []);
 }
 
+async function checkProtectedToolDisclosures(page, baseURL, slug) {
+  const threadId = "a".repeat(32), turnId = "d".repeat(32);
+  const timestamp = "2026-01-02T03:04:05Z";
+  const tool = (seq, phase, summary, startSeq, status, extra = {}, operation = undefined) => ({
+    itemId: `event/${seq}/tool_${phase}`, kind: "tool",
+    text: phase === "started" ? "Tool started" : "Tool finished", timestamp,
+    summary, activity: {status}, details: JSON.stringify({startSeq, ...(
+      phase === "finished" ? {status, durationMs: 42, ...extra} : {}), operation}),
+  });
+  const launched = tool(15, "started", "exec_command", 15, "started", {}, {timeoutMs: 1500});
+  const waiting = tool(16, "started", "write_stdin", 16, "started", {}, {stdinAction: "poll"});
+  const other = tool(17, "started", "exec_command", 17, "started");
+  const success = tool(18, "finished", "exec_command", 15, "succeeded", {exitCode: 0}, {timeoutMs: 1500});
+  const running = tool(19, "finished", "write_stdin", 16, "running", {}, {stdinAction: "poll"});
+  const failed = tool(20, "finished", "exec_command", 17, "failed", {exitCode: 7});
+  const reading = tool(21, "started", "read_file", 21, "started", {}, {startLine: 3, endLine: 9});
+  const read = tool(22, "finished", "read_file", 21, "io_failed", {}, {startLine: 3, endLine: 9});
+  const tools = [launched, waiting, other, success, running, failed, reading, read];
+  const publicTool = (entry, fields) => {
+    const details = JSON.parse(entry.details);
+    return {...entry, details: JSON.stringify({...details, operation: {...details.operation, ...fields}})};
+  };
+  const olderStarted = Promise.withResolvers(), releaseOlder = Promise.withResolvers();
+  let projected = false, closed = false, showSuccess = true;
+  const prior = {itemId: "event/12/input_received", kind: "userMessage", text: "Protected prompt"};
+  const connection = page.locator("#conversation-connection");
+  await page.clock.install();
+  page.setDefaultTimeout(5000);
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/activity", async route => {
+    const now = await page.evaluate(() => Date.now());
+    return route.fulfill({headers: {"X-Workspace-Turn-Counts": "1"}, json: {threadId,
+      currentState: closed ? "idle" : "working", currentTurnId: closed ? "" : turnId,
+      observedAtMs: now, stateSinceMs: now - 1_000, startedAtMs: now - 1_000,
+      coverageComplete: true, messages: 1, toolCalls: 4}});
+  });
+  await page.route("**/thread/page**", async route => {
+    const older = new URL(route.request().url()).searchParams.has("cursor");
+    const headers = {"X-Workspace-History-Projection": projected ? "public-v1" : "strict-v1"};
+    const status = closed ? "idle" : "active";
+    if (older) {
+      olderStarted.resolve();
+      await releaseOlder.promise;
+      return route.fulfill({headers, json: {threadId, status, hasOlder: false, olderCursor: null,
+        entries: [publicTool(success, {commandPrefix: "git status"})]}}).catch(() => {});
+    }
+    const rows = tools.map(entry => {
+      if (entry === success && !showSuccess) return {itemId: entry.itemId, kind: entry.kind, text: entry.text, timestamp,
+        summary: "Tool", activity: {}};
+      if (projected && (entry === launched || entry === success)) return publicTool(entry, {commandPrefix: "git status"});
+      if (projected && (entry === reading || entry === read)) return publicTool(entry, {fileName: "README.md"});
+      return entry;
+    });
+    const entries = projected ? [prior, ...rows] : [
+      closed ? {...prior, turnId, turnStatus: "completed"} : prior,
+      ...rows.map(entry => ({...entry, turnId, ...(closed ? {turnStatus: "completed"} : {})})),
+    ];
+    return route.fulfill({headers, json: {threadId, status, entries,
+      hasOlder: projected, olderCursor: projected ? "tool-older" : null}});
+  });
+  const refresh = async () => {
+    const pending = page.waitForResponse(response => response.url().endsWith("/thread/page"));
+    await page.clock.fastForward(300);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    assert.equal((await pending).status(), 200);
+  };
+  const tab = name => page.getByRole("tab", {name, exact: true});
+  const events = page.locator("#transcript .message.event");
+  const disclosure = index => events.nth(index).locator("details.codex-activity-details");
+  await page.goto(`${baseURL}/${slug}/`);
+  await tab("Messages").click();
+  await expect(page.locator("#transcript .message.user")).toHaveText(prior.text);
+  await expect(events).toHaveCount(0);
+  await expect(page.locator("#codex-work-counts")).toHaveText("1 message · 4 tool calls");
+  await tab("Activity").click();
+  await expect(events).toHaveCount(8);
+  await expect(events.nth(0).locator(".codex-activity-summary")).toHaveText("Run command");
+  await expect(events.nth(3).locator(".codex-activity-status")).toHaveText("Succeeded");
+  await expect(events.nth(4).locator(".codex-activity-status")).toHaveText("Running");
+  await expect(events.nth(5).locator(".codex-activity-status")).toHaveText("Failed");
+  await expect(events.nth(7).locator(".codex-activity-status")).toHaveText("I/O failed");
+  await expect(events.nth(5).locator("time")).toHaveAttribute("datetime", /2026-01-02T03:04:05/);
+  await disclosure(5).locator("summary").click();
+  await expect(disclosure(5)).toHaveJSProperty("open", true);
+  await expect(disclosure(5).locator("pre")).toHaveText("Duration · 42 ms\nExit code · 7");
+  await disclosure(6).locator("summary").click();
+  await expect(disclosure(6).locator("pre")).toHaveText("Requested start line · 3\nRequested end line · 9");
+  await page.evaluate(() => {
+    Object.defineProperty(navigator.clipboard, "writeText", {
+      value: async text => { window.fixtureToolCopy = text; },
+    });
+  });
+  await events.nth(5).getByRole("button", {name: "Copy activity"}).click();
+  assert.equal(await page.evaluate(() => window.fixtureToolCopy), "Run command\n\nFailed\n\nDuration · 42 ms\nExit code · 7");
+  await tab("All").click();
+  await expect(disclosure(5)).toHaveJSProperty("open", true);
+  await tab("Activity").click();
+
+  closed = true;
+  await refresh();
+  await expect(events).toHaveCount(8);
+  await expect(disclosure(5)).toHaveJSProperty("open", true);
+  projected = true;
+  await refresh();
+  await expect(disclosure(5)).toHaveJSProperty("open", true);
+  await expect(disclosure(6)).toHaveJSProperty("open", true);
+  await expect(disclosure(6).locator("pre")).toContainText("Requested file · README.md");
+  await disclosure(0).locator("summary").click();
+  await expect(disclosure(0).locator("pre")).toHaveText("Requested command prefix · git status\nRequested timeout · 1500 ms");
+  await events.nth(0).getByRole("button", {name: "Copy activity"}).click();
+  assert.equal(await page.evaluate(() => window.fixtureToolCopy),
+    "Run command\n\nStarted\n\nRequested command prefix · git status\nRequested timeout · 1500 ms");
+  projected = false;
+  await refresh();
+  await expect(disclosure(0)).toHaveJSProperty("open", true);
+  await expect(disclosure(0).locator("pre")).toHaveText("Requested timeout · 1500 ms");
+  await expect(disclosure(6).locator("pre")).toHaveText("Requested start line · 3\nRequested end line · 9");
+  projected = true;
+  await refresh();
+  await page.getByRole("button", {name: "Load older", exact: true}).click();
+  await olderStarted.promise;
+  showSuccess = false;
+  await refresh();
+  await expect(events.nth(3)).toContainText("Tool finished");
+  await expect(disclosure(3)).toHaveCount(0);
+  releaseOlder.resolve();
+  await expect(page.getByRole("button", {name: "Load older", exact: true})).toBeHidden();
+  await expect(events).toHaveCount(8);
+  await expect(disclosure(3)).toHaveCount(0);
+  await expect(disclosure(5)).toHaveJSProperty("open", true);
+  await expect(connection).toBeHidden();
+  const reloadActivity = async () => {
+    await page.reload();
+    await expect(page.locator("#transcript .message.user")).toHaveText(prior.text);
+    await tab("Activity").click();
+    await expect(events).toHaveCount(8);
+  };
+  await reloadActivity();
+  await expect(disclosure(0)).toHaveJSProperty("open", true);
+  await expect(disclosure(5)).toHaveJSProperty("open", true);
+  await expect(disclosure(6)).toHaveJSProperty("open", true);
+  await disclosure(6).locator("summary").click();
+  await expect(disclosure(6)).toHaveJSProperty("open", false);
+  await reloadActivity();
+  await expect(disclosure(6)).toHaveJSProperty("open", false);
+}
+
 async function checkPublicHistory(page, baseURL, slug) {
   const threadId = "a".repeat(32), turn = "b".repeat(32), sendFrontier = "c".repeat(64);
   const projection = "X-Workspace-History-Projection";
@@ -824,6 +971,10 @@ async function checkPublicHistory(page, baseURL, slug) {
   const scopeForLinks = await page.locator("body").getAttribute("data-conversation-scope");
   const file = {id: fileID, name: "fixture.txt", size: 12, state: "ready",
     downloadUrl: `/uploads/s-${slug}/${fileID}/content?conversationScope=${scopeForLinks}`};
+  const toolFinish = (proof, activity = {status: "failed"}, summary = "exec_command") => ({
+    ...tool, summary, activity,
+    details: JSON.stringify({startSeq: 13, status: "failed", durationMs: 42, exitCode: 7, ...proof}),
+  });
   for (const [label, rows, marker, httpStatus] of [
     ["missing header", finalRows, null, 200],
     ["untagged strict fallback", finalRows.map(closed), null, 200],
@@ -841,6 +992,16 @@ async function checkPublicHistory(page, baseURL, slug) {
     ["forged tool", [{...tool, text: "Forged tool"}], "public-v1", 200],
     ["forged summary", [{...tool, summary: "Unexpected details"}], "public-v1", 200],
     ["structured tool activity", [{...tool, activity: {action: "Unexpected action"}}], "public-v1", 200],
+    ["crossed tool start", [toolFinish({startSeq: 15})], "public-v1", 200],
+    ["crossed tool status", [toolFinish({status: "succeeded"})], "public-v1", 200],
+    ["unexpected tool exit code", [toolFinish({status: "running"}, {status: "running"})], "public-v1", 200],
+    ["unbounded tool duration", [toolFinish({durationMs: Number.MAX_SAFE_INTEGER + 1})], "public-v1", 200],
+    ["unexpected tool details", [toolFinish({path: "/fixture/private"})], "public-v1", 200],
+    ["unexpected tool activity", [toolFinish({}, {status: "failed", links: [{url: "https://example.com/"}]})], "public-v1", 200],
+    ["unapproved command prefix", [toolFinish({operation: {commandPrefix: "git status --short"}})], "public-v1", 200],
+    ["private filename", [toolFinish({operation: {fileName: "private/README.md"}}, undefined, "read_file")], "public-v1", 200],
+    ["crossed file range", [toolFinish({operation: {startLine: 9, endLine: 3}}, undefined, "read_file")], "public-v1", 200],
+    ["excess patch count", [toolFinish({operation: {addedFiles: 256, updatedFiles: 1, deletedFiles: 0}}, undefined, "apply_patch")], "public-v1", 200],
     ["tool metadata on message", [{...input, summary: tool.summary, activity: tool.activity}], "public-v1", 200],
     ["unproved unavailable response", finalRows, null, 503],
     ["denied response", finalRows, "public-v1", 403],
@@ -2291,7 +2452,11 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     }
     if (protectedSlug && process.argv[4] === "public-v1") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
-      await checkPublicHistory(page, baseURL, protectedSlug);
+      try { await checkPublicHistory(page, baseURL, protectedSlug); }
+      finally { await page.close(); }
+      const tools = await browser.newPage({ignoreHTTPSErrors: true});
+      try { await checkProtectedToolDisclosures(tools, baseURL, protectedSlug); }
+      finally { await tools.close(); }
       return;
     }
     if (protectedSlug && process.argv[4] === "ordinary-recovery") {
