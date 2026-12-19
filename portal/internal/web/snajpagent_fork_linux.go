@@ -58,7 +58,7 @@ func (s *Server) snajpagentForkRequest(w http.ResponseWriter, r *http.Request, s
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	runtime := s.snajpagentHistoryIssuer()
-	if runtime == nil || runtime.services.protected.admitForkTransfer == nil {
+	if runtime == nil {
 		http.NotFound(w, r)
 		return true
 	}
@@ -77,6 +77,10 @@ func (s *Server) snajpagentForkRequest(w http.ResponseWriter, r *http.Request, s
 	}
 	var form snajpagentForkForm
 	if !s.decodeJSON(w, r, &form) {
+		return true
+	}
+	if !form.WholeSession && runtime.services.protected.admitForkTransfer == nil {
+		http.NotFound(w, r)
 		return true
 	}
 	if !form.WholeSession && (form.Provider != "" || form.Model != "" || form.Effort != "" || form.AutomaticGoals != nil) {

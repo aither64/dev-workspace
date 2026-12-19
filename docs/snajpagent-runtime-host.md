@@ -113,6 +113,22 @@ downloads for previously accepted files still use the original permissions.
 Each operation still checks the original conversation, current authority and
 native proof. Automatic continuation requires a separate explicit choice.
 
+An own-writer serving pair in write mode can grant whole-session Fork
+independently of the New declaration. Use
+`/etc/dev-workspaces/snajpagent-paired-fork.json` as a root-owned regular file
+with mode 0444. The JSON object requires exactly `schema` (integer `1`),
+`workspace_name`, `workspace_root`, `destination_app` (the exact selected
+own-writer store root), and `fork_transfer` (boolean `true`). The permission
+applies to verified original sessions on the two paired writers. A configured
+global Fork permission takes precedence. The companion leaves exchange Fork
+and ordinary New unchanged.
+
+Publish or withdraw only this file using the site's serialized companion
+procedure. Existing supervisors watch the New declaration. Rewriting that
+file, including during system activation, can interrupt their IRC authority.
+Withdrawal holds new transfers and unissued retries. Issued Forks keep
+their existing recovery and lifecycle checks.
+
 If a session allows provider switching, the portal checks local subscription
 enrollment even when the session starts on the gateway. Before sending the
 first input, it verifies that the original worker has the same authentication

@@ -158,6 +158,64 @@ func TestSnajpagentForkMountedSourceAndPermission(t *testing.T) {
 	}
 }
 
+func TestSnajpagentPairedWholeForkDispatchAndPermission(t *testing.T) {
+	f := newPrivateProtectedPagingFixture(t, "")
+	token := f.mountedLanding(t)
+	scope := f.audience.receipt
+	s := f.server
+	destination := "/nix/store/fresh"
+	reads := 0
+	s.config.SnajpagentNew = &SnajpagentNewServices{
+		PairedWriter: &SnajpagentPairedWriter{
+			PackageRoot: destination,
+			Fresh:       func(context.Context) (func(), error) { return func() {}, nil },
+			CheckWholeFork: func(ctx context.Context) error {
+				reads++
+				return ctx.Err()
+			},
+		},
+	}
+	if err := s.checkSnajpagentWholeForkPermission(t.Context(), destination); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.checkSnajpagentWholeForkPermission(t.Context(), "/nix/store/retained"); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("crossed destination returned %v", err)
+	}
+	s.config.SnajpagentNew.CheckForkTransfer = func(context.Context) error { return sessionlaunch.ErrHeld }
+	if err := s.checkSnajpagentWholeForkPermission(t.Context(), destination); !errors.Is(err, sessionlaunch.ErrHeld) || reads != 1 {
+		t.Fatalf("configured global refusal fell through to the companion: %v, reads=%d", err, reads)
+	}
+	s.config.SnajpagentNew.CheckForkTransfer = nil
+	starts, opens := f.host.started, f.opens.Load()
+	for _, test := range []struct {
+		form string
+		want int
+	}{
+		{`{"name":"fork","creationDate":"2026-12-11"}`, http.StatusNotFound},
+		{`{"name":"fork","creationDate":"2026-12-11","wholeSession":true}`, http.StatusConflict},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, s.config.BaseURL+"/api/sessions/"+scope.Slug+"/fork",
+			strings.NewReader(test.form))
+		req.Header.Set("Origin", s.config.BaseURL)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(snajpagentConversationScopeHeader, token)
+		res := httptest.NewRecorder()
+		s.Handler().ServeHTTP(res, req)
+		if res.Code != test.want {
+			t.Errorf("Fork %s returned %d, want %d", test.form, res.Code, test.want)
+		}
+	}
+	// This fixture has no qualified writer. Whole reaches its own admission;
+	// neither form may read its source or create a destination.
+	if reads != 1 || f.opens.Load() != opens || f.host.started != starts {
+		t.Fatalf("unqualified Fork reached a side effect: %d permission reads, history %d -> %d, starts %d -> %d",
+			reads, opens, f.opens.Load(), starts, f.host.started)
+	}
+	if _, err := os.Stat(s.creationPath("2026-12-11-fork")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unqualified Fork wrote a destination receipt: %v", err)
+	}
+}
+
 // The protected fixture models host inspection. The installed check proves
 // the complete child launch and its inherited seed against the native owner.
 func TestSnajpagentForkContinuationKeepsRequestBudget(t *testing.T) {

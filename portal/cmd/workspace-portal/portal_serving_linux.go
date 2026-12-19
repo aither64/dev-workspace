@@ -240,6 +240,9 @@ func loadServePairedSnajpagentWriters(ctx context.Context, options serveOptions,
 	if !selection.useOwnWriter {
 		return primary, nil, nil
 	}
+	bindSnajpagentPairedFork(primary, authority, func() ([]byte, error) {
+		return readSnajpagentAuthorityFile(snajpagentPairedForkPath, 0)
+	})
 	retained, err := preparePairedSnajpagentWriter(ctx, options, authority, selection, selection.packageRoot)
 	if err != nil {
 		return nil, nil, err

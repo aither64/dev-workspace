@@ -19,7 +19,7 @@ import (
 func (s *Server) qualifiedSnajpagentWholeForkWriter(ctx context.Context, app string) bool {
 	installed := s.config.SnajpagentNew
 	if installed == nil || s.config.snajpagentWebNew == nil || !installed.ManagedSessionV1 || installed.GatewayTurns != GatewayTurnsWrite ||
-		installed.OpenHistoryReader == nil || installed.CheckOperator == nil || installed.CheckForkTransfer == nil ||
+		installed.OpenHistoryReader == nil || installed.CheckOperator == nil ||
 		s.requireSnajpagentWriter(ctx, app) != nil {
 		return false
 	}
@@ -37,6 +37,22 @@ func (s *Server) freshSnajpagentWholeForkApp() string {
 	return s.config.PackageRoot
 }
 
+// A configured global permission takes precedence. The companion is an
+// independent permission for the fresh own writer when no global grant exists.
+func (s *Server) checkSnajpagentWholeForkPermission(ctx context.Context, app string) error {
+	installed := s.config.SnajpagentNew
+	if installed == nil || app == "" || app != s.freshSnajpagentWholeForkApp() {
+		return sessionlaunch.ErrHeld
+	}
+	if installed.CheckForkTransfer != nil {
+		return installed.CheckForkTransfer(ctx)
+	}
+	if pair := installed.PairedWriter; pair != nil && pair.CheckWholeFork != nil {
+		return pair.CheckWholeFork(ctx)
+	}
+	return sessionlaunch.ErrHeld
+}
+
 func qualifiedSnajpagentWholeForkMode(app string, identity snajpagentCreationIdentity) bool {
 	if identity.IRCControlVersion != 1 {
 		return true
@@ -51,11 +67,15 @@ func qualifiedSnajpagentWholeForkMode(app string, identity snajpagentCreationIde
 func (s *Server) wholeForkSourceEligible(ctx context.Context, lead *snajpagentHistoryLead) bool {
 	request := lead.receipt.Request
 	app := s.freshSnajpagentWholeForkApp()
+	installed := s.config.SnajpagentNew
+	if installed == nil || (installed.CheckForkTransfer == nil && s.snajpagentPairedWriter(lead.custody.Spec.Descriptor.AppStorePath) == nil) {
+		return false
+	}
 	return request.Kind == "new" && request.Plan == nil && request.Fork == nil && request.WholeFork == nil &&
 		lead.custody.Phase == sessionlaunch.InputProved && lead.custody.Spec.Worker.ManagedResume.IsZero() &&
 		len(request.InitialInput.AttachmentIDs) == 0 && request.InitialInput.PrivateInputSHA256 == "" &&
 		s.qualifiedSnajpagentWholeForkWriter(ctx, app) && qualifiedSnajpagentWholeForkMode(app, lead.receipt.Snajpagent) &&
-		s.config.SnajpagentNew.CheckForkTransfer(ctx) == nil
+		s.checkSnajpagentWholeForkPermission(ctx, app) == nil
 }
 
 func (s *Server) serveSnajpagentWholeFork(ctx context.Context, w http.ResponseWriter, r *http.Request,
@@ -109,7 +129,8 @@ func sameSnajpagentWholeForkSubmission(receipt snajpagentCreationReceipt, grant 
 func (s *Server) acceptSnajpagentWholeFork(ctx context.Context, r *http.Request, grant *snajpagentHistoryGrant,
 	form snajpagentForkForm, slug string,
 ) (receipt snajpagentCreationReceipt, config providerconfig.Config, err error) {
-	if !s.qualifiedSnajpagentWholeForkWriter(ctx, s.freshSnajpagentWholeForkApp()) {
+	destination := s.freshSnajpagentWholeForkApp()
+	if !s.qualifiedSnajpagentWholeForkWriter(ctx, destination) || s.checkSnajpagentWholeForkPermission(ctx, destination) != nil {
 		return receipt, config, sessionlaunch.ErrHeld
 	}
 	transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
@@ -282,6 +303,10 @@ func (s *Server) withSnajpagentWholeForkLaunchLocks(ctx context.Context, transit
 		// A concurrent retry may have advanced the destination between
 		// the two lock scopes. Reconcile it before opening the source.
 		if err := operation(creation, destination); !errors.Is(err, errSnajpagentWholeForkSourceRequired) {
+			_ = source.Close()
+			return err
+		}
+		if err := s.checkSnajpagentWholeForkPermission(ctx, app); err != nil {
 			_ = source.Close()
 			return err
 		}

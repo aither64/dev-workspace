@@ -147,6 +147,8 @@ type SnajpagentPairedWriter struct {
 	CheckDirectUpload func(context.Context) error
 	CheckFileRecovery func(context.Context) error
 	CheckFileDownload func(context.Context) error
+	// CheckWholeFork admits a fresh schema-10 Fork into the exact own writer.
+	CheckWholeFork func(context.Context) error
 }
 
 func (s *Server) snajpagentGatewayTurns() GatewayTurnsMode {

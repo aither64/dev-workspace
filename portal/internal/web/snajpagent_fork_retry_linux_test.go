@@ -20,6 +20,15 @@ import (
 func TestSnajpagentWholeForkRetriesOnlyBeforeIssue(t *testing.T) {
 	f := newPairedNewFixture(t, 2)
 	s := f.server
+	allowed := true
+	permissionChecks := 0
+	s.config.SnajpagentNew.CheckForkTransfer = func(ctx context.Context) error {
+		permissionChecks++
+		if !allowed {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
 	receipt := wholeForkReceiptFixture(t, false)
 	receipt.WorkspaceName, receipt.Workspace = f.receipt.WorkspaceName, f.receipt.Workspace
 	receipt.Request.HostProvider = f.receipt.Request.HostProvider
@@ -98,10 +107,19 @@ func TestSnajpagentWholeForkRetriesOnlyBeforeIssue(t *testing.T) {
 		len(peer.operations) != 0 {
 		t.Fatalf("changed source reached the worker: %v, %v", peer.operations, err)
 	}
+	allowed = false
+	if _, err := run(t.Context(), func() error {
+		t.Fatal("withdrawn permission reopened the source")
+		return nil
+	}); !errors.Is(err, sessionlaunch.ErrHeld) || peer.started != 0 {
+		t.Fatalf("withdrawn permission reached the host: %d, %v", peer.started, err)
+	}
+	allowed = true
 	if _, err := run(t.Context(), func() error { return nil }); !errors.Is(err, lostReply) || peer.started != 1 ||
 		!reflect.DeepEqual(peer.operations, []supervisor.WorkerOperation{supervisor.WorkerWireStart}) {
 		t.Fatalf("exact retry did not issue once: host starts %d, worker operations %v, %v", peer.started, peer.operations, err)
 	}
+	allowed = false
 	if progress, err := run(t.Context(), func() error {
 		t.Fatal("possibly issued retry tried to reopen the source")
 		return nil
@@ -110,8 +128,8 @@ func TestSnajpagentWholeForkRetriesOnlyBeforeIssue(t *testing.T) {
 		t.Fatalf("possibly issued retry did not inspect the original: %+v, %v, %v", progress, peer.operations, err)
 	}
 	if _, current, err := s.readSnajpagentCreationReceipt(receipt.Request.Slug); err != nil ||
-		!bytes.Equal(original, current) || sourceChecks != 3 {
-		t.Fatalf("retry changed the saved receipt or source work count: %d, %v", sourceChecks, err)
+		!bytes.Equal(original, current) || sourceChecks != 3 || permissionChecks != 4 {
+		t.Fatalf("retry changed the saved receipt or check counts: source %d, permission %d, %v", sourceChecks, permissionChecks, err)
 	}
 }
 
@@ -130,6 +148,7 @@ func TestSnajpagentWholeForkReleasesUnusedSourceLock(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			f := newPairedNewFixture(t, 2)
 			s := f.server
+			s.config.SnajpagentNew.CheckForkTransfer = func(ctx context.Context) error { return ctx.Err() }
 			receipt := f.receipt
 			const sourceSlug = "2026-12-19-original-source"
 			receipt.Request.WholeFork = &snajpagentWholeForkRequest{SourceSlug: sourceSlug, DestinationApp: s.config.PackageRoot}
