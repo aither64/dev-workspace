@@ -380,7 +380,8 @@ func TestSnajpagentGoalDirectoryCompactedObjective(t *testing.T) {
 		{name: "exact refusal", directory: true, fallback: true},
 		{name: "different revision", want: backend.ErrGoalStale},
 		{name: "missing goal", want: backend.ErrGoalMissing},
-		{name: "missing directory row", directory: true, want: backend.ErrGoalUnavailable},
+		{name: "missing directory row", directory: true, want: backend.ErrGoalMissing},
+		{name: "directory revision changed", directory: true, want: backend.ErrGoalStale},
 		{name: "wrong owner", want: backend.ErrGoalUnavailable},
 		{name: "extra refusal field", want: backend.ErrGoalUnavailable},
 		{name: "other field", want: backend.ErrGoalUnavailable},
@@ -457,12 +458,16 @@ func TestSnajpagentGoalDirectoryCompactedObjective(t *testing.T) {
 					}
 					pageRequest := snajpagentGoalWire(d.owner, "goal_read", revision)
 					pageRequest["after"], pageRequest["accounting"] = nil, true
+					pageReply := snajpagentGoalWire(d.owner, "goal_page", revision)
+					if tc.name == "directory revision changed" {
+						pageReply["status"], pageReply["goal_set_revision"] = "conflict", revision+1
+						return w.exchange(pageRequest, pageReply)
+					}
 					rows := []initialInputFrame{}
 					if tc.fallback {
 						rows = append(rows, initialInputFrame{"id": selection, "status": "paused",
 							"revision": 2, "locked": false, "turns": 1, "parent": parent, "replaced_by": nil})
 					}
-					pageReply := snajpagentGoalWire(d.owner, "goal_page", revision)
 					pageReply["status"], pageReply["goals"], pageReply["next"] = "ok", rows, nil
 					return w.exchange(pageRequest, pageReply)
 				}

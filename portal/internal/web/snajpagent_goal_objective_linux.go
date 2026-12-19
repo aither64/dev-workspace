@@ -11,7 +11,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
-func (s *Server) readSnajpagentCompactedGoalObjective(ctx context.Context, grant *snajpagentHistoryGrant,
+func (s *Server) readSnajpagentProtectedGoalObjective(ctx context.Context, grant *snajpagentHistoryGrant,
 	lead *snajpagentHistoryLead, group string, read snajpagentGoalRead, row sessionview.GoalRow,
 	fieldRight func(context.Context) error,
 ) (string, func(context.Context) error, func(), error) {

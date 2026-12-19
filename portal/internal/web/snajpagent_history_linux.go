@@ -494,7 +494,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 			fieldRight := func(ctx context.Context) error {
 				return directory.field(ctx, id, read.scope, row.ID, backend.GoalDirectoryObjective)
 			}
-			value, check, close, err := s.readSnajpagentCompactedGoalObjective(ctx, grant, lead, group, read, row, fieldRight)
+			value, check, close, err := s.readSnajpagentProtectedGoalObjective(ctx, grant, lead, group, read, row, fieldRight)
 			if err != nil {
 				return snajpagentGoalFieldProof{}, backend.ErrGoalUnavailable
 			}

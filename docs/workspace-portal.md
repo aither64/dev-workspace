@@ -1064,10 +1064,14 @@ the request, use **Check delivery** to look up that same attempt.
 
 ## Session goals
 
-Supported lead conversations show one goal row above the composer. Long objectives
+Supported Codex lead conversations show one goal row above the composer. Long objectives
 are shortened to fit; select the row to read the full text, status, token usage and
 budget. An absent goal reserves no row. A failed refresh keeps the last confirmed
 goal with an unavailable warning. Pi conversations do not expose goal controls.
+
+In a protected Snajpagent lead conversation, select **Goals** to see saved goals.
+The selected objective loads separately from its status and usage. If that read
+fails, **Reload goals** tries again without changing the saved goal.
 
 When the conversation is idle and has no goal, select **Set goal** beside **Queue
 next** to enter an objective and optional token budget. **Save** creates the goal

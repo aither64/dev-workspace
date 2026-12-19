@@ -1073,6 +1073,8 @@ test("protected Settings and goal placement matches the session workflow", {skip
         await page.clock.fastForward(35_000);
       };
       let finishFirstObjective;
+      let objectiveFailures = 0, denyObjective = false, staleObjective = false;
+      let directoryFailure = false, goalScope = "goal-revision";
       let idle = false, auto = false, working = true, selection = {revision: "settings-revision", providerId: "pool", inherited: false,
         defaultProviderId: "", model: "primary-model", reasoningEffort: "high", choices: [{id: "pool", label: "Gateway"}]};
       let rows = [goalID, secondID].map(id => ({id, status: "active", revision: "1", locked: false, turns: "0", parent: null, replacedBy: null}));
@@ -1116,12 +1118,13 @@ test("protected Settings and goal placement matches the session workflow", {skip
               goals.push(request.postDataJSON());
               const {id} = goals.at(-1);
               rows = rows.map(row => row.id === id ? {...row, status: "paused"} : row);
-              return route.fulfill({json: {id, scope: "goal-revision"}});
+              goalScope = "goal-after-pause";
+              return route.fulfill({json: {id, scope: goalScope}});
             }
             reads.push(url.searchParams);
             if (url.searchParams.has("field")) {
               const {scope, id, field} = Object.fromEntries(url.searchParams);
-              assert.equal(scope, "goal-revision");
+              assert.equal(scope, goalScope);
               assert.equal(field, "objective");
               if (id === goalID && !finishFirstObjective) {
                 await new Promise(resolve => { finishFirstObjective = resolve; });
@@ -1129,10 +1132,24 @@ test("protected Settings and goal placement matches the session workflow", {skip
                 return;
               }
               assert.ok(id === goalID || id === secondID);
-              if (rows.find(row => row.id === id).status === "paused") return route.fulfill({status: 503, json: {error: "Hidden diagnostic"}});
+              if (denyObjective) return route.fulfill({status: 403, json: {error: "Hidden diagnostic"}});
+              if (staleObjective) {
+                staleObjective = false;
+                goalScope = "changed-goal-directory";
+                rows.reverse();
+                return route.fulfill({status: 409, json: {code: "goal_stale"}});
+              }
+              if (objectiveFailures > 0) {
+                objectiveFailures--;
+                return route.fulfill({status: 503, json: {code: "goal_unavailable", error: "Hidden diagnostic"}});
+              }
               return route.fulfill({json: {scope, id, field, value: "Verify the fixture <img src=x>"}});
             }
-            return route.fulfill({json: {scope: "goal-revision", goals: rows, next: null}});
+            if (directoryFailure) {
+              directoryFailure = false;
+              return route.fulfill({status: 503, json: {code: "goal_unavailable"}});
+            }
+            return route.fulfill({json: {scope: goalScope, goals: rows, next: null}});
           default:
             return route.fulfill({status: 409, json: {error: "Fixture observation unavailable"}});
         }
@@ -1189,6 +1206,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
         "Active", "Token usage unknown", "Token budget unknown", "Active time unknown",
       ]);
       await expect.poll(() => reads.length).toBe(2);
+      await expect(objective).toHaveText("Loading objective…");
       assert.deepEqual(Object.fromEntries(reads[0]), {view: "directory", accounting: "true"});
       assert.equal(reads[1].get("id"), goalID);
       await goalChoice.selectOption(secondID);
@@ -1204,6 +1222,26 @@ test("protected Settings and goal placement matches the session workflow", {skip
       ]);
       await expect(goalDialog).not.toContainText(goalID);
       await expect(goalDialog).not.toContainText(secondID);
+      const field = goalDialog.getByRole("button", {name: "Show field", exact: true});
+      const reloadGoals = goalDialog.getByRole("button", {name: "Reload goals", exact: true});
+      const goalStatus = goalDialog.locator("#goal-status");
+      objectiveFailures = 1;
+      const beforeRetry = reads.length;
+      await field.click();
+      await expect.poll(() => reads.length).toBe(beforeRetry + 2);
+      await expect(field).toHaveAttribute("aria-disabled", "false");
+      await expect(objective).toHaveText("Verify the fixture <img src=x>");
+      await expect(goalStatus).toBeHidden();
+      objectiveFailures = 2;
+      await field.click();
+      await expect(goalStatus).toHaveText("Couldn’t load the objective.");
+      await expect(objective).toHaveText("Verify the fixture <img src=x>");
+      await expect(field).toBeFocused();
+      assert.equal(reads.length, beforeRetry + 4);
+      await reloadGoals.click();
+      await expect(goalStatus).toBeHidden();
+      await expect(objective).toHaveText("Verify the fixture <img src=x>");
+      await expect(reloadGoals).toBeHidden();
       const [set, edit, resume, clear, save, pause] = ["set", "edit", "resume", "clear", "save", "pause"]
         .map(action => goalDialog.locator(`#goal-${action}`));
       const hint = goalDialog.locator("#goal-idle-hint");
@@ -1223,6 +1261,11 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await advanceActivity();
       for (const control of [set, edit, resume, clear]) await expect(control).toBeEnabled();
       await expect(hint).toBeHidden();
+      objectiveFailures = 1;
+      await edit.click();
+      await expect(goalStatus).toHaveText("Couldn’t load the objective for editing.");
+      await expect(goalDialog.locator("#goal-edit-form")).toBeHidden();
+      await expect(objective).toHaveText("Verify the fixture <img src=x>");
       await edit.click();
       const draft = goalDialog.locator("#goal-draft");
       await draft.fill("Unsaved fixture draft");
@@ -1239,14 +1282,41 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await goalChoice.selectOption(goalID);
       await expect(objective).toHaveText("Verify the fixture <img src=x>");
       await expect(pause).toBeEnabled();
+      objectiveFailures = 2;
       await pause.click();
       await expect(resume).toBeDisabled();
-      await expect(objective).toHaveText("Objective unavailable.");
+      await expect(goalStatus).toHaveText("Couldn’t load the objective.");
+      await expect(objective).toBeHidden();
       await expect(goalDialog.locator("#goal-details").locator("dd").first()).toHaveText("Paused");
       await expect(goalDialog).not.toContainText("Hidden diagnostic");
       assert.deepEqual(goals, [{action: "pause", id: goalID, scope: "goal-revision"}]);
+      await reloadGoals.click();
+      await expect(objective).toHaveText("Verify the fixture <img src=x>");
+      staleObjective = true;
+      await field.click();
+      await expect(goalStatus).toHaveText("The goal list changed.");
+      await expect(objective).toBeHidden();
+      await reloadGoals.click();
+      await expect(objective).toHaveText("Verify the fixture <img src=x>");
+      await expect(goalChoice).toHaveValue(goalID);
+      assert.equal(reads.at(-1).get("scope"), goalScope);
+      assert.equal(reads.at(-1).get("id"), goalID);
+      denyObjective = true;
+      await field.click();
+      await expect(field).toBeHidden();
+      await expect(goalStatus).toHaveText("Couldn’t load the objective.");
+      await expect(objective).toBeHidden();
       await page.locator("#goal-close").click();
       await expect(objective).toHaveText("");
+      rows = [];
+      directoryFailure = true;
+      await page.locator("#message-form #goal-strip").click();
+      await expect(goalStatus).toHaveText("Couldn’t load the goal.");
+      await expect(objective).toBeHidden();
+      await reloadGoals.click();
+      await expect(goalStatus).toHaveText("No goal set");
+      await expect(objective).toBeHidden();
+      await page.locator("#goal-close").click();
       // Exercise the permitted field before visibility loss retires its grant.
       const beforeHide = providerReads;
       await hide();

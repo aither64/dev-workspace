@@ -235,7 +235,7 @@ func (d snajpagentGoalDirectory) readGoalField(ctx context.Context, read snajpag
 		}
 		row, rowErr := read.objectiveRow(ctx, goal)
 		if rowErr != nil {
-			return snajpagentGoalFieldProof{}, backend.ErrGoalUnavailable
+			return snajpagentGoalFieldProof{}, snajpagentGoalReadError(rowErr)
 		}
 		proof, err = d.objective(ctx, read, row)
 	}
