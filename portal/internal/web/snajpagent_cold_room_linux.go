@@ -49,7 +49,7 @@ func (s *Server) finishSnajpagentColdRoom(ctx context.Context, transition *os.Fi
 		if err != nil || !reflect.DeepEqual(saved, source) || authority(ctx) != nil {
 			return zero, sessionlaunch.ErrHeld
 		}
-		next, _, err := proveSnajpagentColdRoom(ctx, a, source, link, successor, authority)
+		next, _, err := proveSnajpagentColdRoom(ctx, a, source, link, successor, nil, authority)
 		if err != nil {
 			return zero, err
 		}
@@ -129,7 +129,7 @@ func reconcileSnajpagentColdRoom(ctx context.Context, check func(context.Context
 }
 
 func proveSnajpagentColdRoom(ctx context.Context, a *snajpagentColdAdmission, source snajpagentColdSource,
-	link sessionlaunch.ManagedColdResumeLink, successor sessionlaunch.LeadCustody, check func(context.Context) error,
+	link sessionlaunch.ManagedColdResumeLink, successor sessionlaunch.LeadCustody, resume *sessionlaunch.ManagedResumeRecord, check func(context.Context) error,
 ) (teamruntime.SnajpagentIRCRoom, supervisor.IRCRoomGrant, error) {
 	var zero teamruntime.SnajpagentIRCRoom
 	var empty supervisor.IRCRoomGrant
@@ -140,8 +140,14 @@ func proveSnajpagentColdRoom(ctx context.Context, a *snajpagentColdAdmission, so
 		source.Source.Host.Predecessor.BootID == source.Source.Host.CurrentBootID || check(ctx) != nil {
 		return zero, empty, sessionlaunch.ErrHeld
 	}
-	resume, err := a.controller.CompletedResume(ctx, successor)
-	if err != nil || resume == nil || resume.Phase != sessionlaunch.Ready || resume.Request.Cold == nil ||
+	if resume == nil {
+		var err error
+		resume, err = a.controller.CompletedResume(ctx, successor)
+		if err != nil {
+			return zero, empty, sessionlaunch.ErrHeld
+		}
+	}
+	if resume == nil || resume.Phase != sessionlaunch.Ready || resume.Request.Cold == nil ||
 		*resume.Request.Cold != link || resume.Request.Cohort == nil ||
 		resume.Request.Cohort.RosterSHA256 != source.RosterSHA256 ||
 		resume.Request.Cohort.BindingSHA256 != source.Source.Cut.BindingSHA256 {
@@ -189,11 +195,14 @@ func trySnajpagentColdRoom(ctx context.Context, config SnajpagentTeamConfig, hos
 		if err != nil {
 			return err
 		}
-		successor, err := a.openLead(ctx, a.original.Binding, false)
-		if err != nil || successor.Supervisor != host {
+		successor, completed, err := openSnajpagentLeadCustodyWithResume(ctx, scope, a.original.Binding, a.admit, false,
+			a.verifyTeam, snajpagentColdReceiptSupported, snajpagentForkPeerStartup{})
+		if err != nil || completed == nil || successor.Supervisor != host {
 			return sessionlaunch.ErrHeld
 		}
-		room, grant, err := proveSnajpagentColdRoom(ctx, a, source, link, successor, a.check)
+		// The arm is from this custody open under the same fences. Subsequent
+		// packet admissions reopen it independently.
+		room, grant, err := proveSnajpagentColdRoom(ctx, a, source, link, successor, completed, a.check)
 		if err != nil || !reflect.DeepEqual(a.roster.RoomIRC, &room) || !matchesSnajpagentColdRoomWire(room, wire) {
 			return sessionlaunch.ErrHeld
 		}

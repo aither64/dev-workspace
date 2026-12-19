@@ -125,7 +125,8 @@ func (lead LeadCustody) ForkRole() (ownerlaunch.ForkRoleRef, error) {
 // keeps the transition and destination locks through use. The original New
 // receipt selects the continuation and any exact linked archive records.
 func (c *Controller) OpenLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding, admit ReadAdmission) (LeadCustody, error) {
-	return c.openLead(ctx, accepted, expected, admit, false, nil)
+	lead, _, err := c.openLead(ctx, accepted, expected, admit, false, nil)
+	return lead, err
 }
 
 // OpenTeamLead retains the immutable lead proof and requires the Team reader
@@ -133,8 +134,18 @@ func (c *Controller) OpenLead(ctx context.Context, accepted CreationRef, expecte
 func (c *Controller) OpenTeamLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
 	admit ReadAdmission, verify TeamBindingRead,
 ) (LeadCustody, error) {
+	lead, _, err := c.OpenTeamLeadWithResume(ctx, accepted, expected, admit, verify)
+	return lead, err
+}
+
+// OpenTeamLeadWithResume returns the completed arm used in the same custody
+// proof. The caller retains the original read exclusion through use, and
+// original custody has no completed arm.
+func (c *Controller) OpenTeamLeadWithResume(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
+	admit ReadAdmission, verify TeamBindingRead,
+) (LeadCustody, *ManagedResumeRecord, error) {
 	if verify == nil {
-		return LeadCustody{}, ErrHeld
+		return LeadCustody{}, nil, ErrHeld
 	}
 	return c.openLead(ctx, accepted, expected, admit, false, verify)
 }
@@ -146,7 +157,8 @@ func (c *Controller) OpenTeamLead(ctx context.Context, accepted CreationRef, exp
 func (c *Controller) OpenOriginalLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
 	admit ReadAdmission,
 ) (LeadCustody, error) {
-	return c.openLead(ctx, accepted, expected, admit, true, nil)
+	lead, _, err := c.openLead(ctx, accepted, expected, admit, true, nil)
+	return lead, err
 }
 
 func (c *Controller) OpenOriginalTeamLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
@@ -155,103 +167,108 @@ func (c *Controller) OpenOriginalTeamLead(ctx context.Context, accepted Creation
 	if verify == nil {
 		return LeadCustody{}, ErrHeld
 	}
-	return c.openLead(ctx, accepted, expected, admit, true, verify)
+	lead, _, err := c.openLead(ctx, accepted, expected, admit, true, verify)
+	return lead, err
 }
 
 func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
 	admit ReadAdmission, original bool, verifyTeam TeamBindingRead,
-) (LeadCustody, error) {
+) (LeadCustody, *ManagedResumeRecord, error) {
 	if err := ctx.Err(); err != nil {
-		return LeadCustody{}, err
+		return LeadCustody{}, nil, err
 	}
 	if admit == nil {
-		return LeadCustody{}, ErrHeld
+		return LeadCustody{}, nil, ErrHeld
 	}
 	if accepted.Session.Workspace != c.Bindings.Workspace || !hex64.MatchString(accepted.Session.Incarnation) ||
 		!hex64.MatchString(accepted.LeadIncarnation) || !hex64.MatchString(accepted.ReceiptID) {
-		return LeadCustody{}, ErrConflict
+		return LeadCustody{}, nil, ErrConflict
 	}
 	path, err := c.continuationPathForSlug(accepted.Session.Slug)
 	if err != nil {
-		return LeadCustody{}, err
+		return LeadCustody{}, nil, err
 	}
 	if err := admit(ctx, accepted); err != nil {
-		return LeadCustody{}, fmt.Errorf("%w: read admission: %w", ErrHeld, err)
+		return LeadCustody{}, nil, fmt.Errorf("%w: read admission: %w", ErrHeld, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return LeadCustody{}, err
+		return LeadCustody{}, nil, err
 	}
 
 	record, err := readContinuation(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return LeadCustody{}, fmt.Errorf("%w: original creation evidence absent: %w", ErrHeld, err)
+		return LeadCustody{}, nil, fmt.Errorf("%w: original creation evidence absent: %w", ErrHeld, err)
 	}
 	if err != nil {
-		return LeadCustody{}, err
+		return LeadCustody{}, nil, err
 	}
 	spec := record.Spec
 	if spec.creationRef() != accepted {
-		return LeadCustody{}, ErrConflict
+		return LeadCustody{}, nil, ErrConflict
 	}
 	if err := spec.validate(c.Bindings.Workspace); err != nil {
-		return LeadCustody{}, err
+		return LeadCustody{}, nil, err
 	}
 	if err := record.validate(spec); err != nil {
-		return LeadCustody{}, err
+		return LeadCustody{}, nil, err
 	}
 	if record.Phase != LeadProved && record.Phase != InputProved && record.Phase != ForkProved {
-		return LeadCustody{}, ErrHeld
+		return LeadCustody{}, nil, ErrHeld
 	}
 	if verifyTeam != nil {
 		if !record.provedTeamLead() {
-			return LeadCustody{}, ErrHeld
+			return LeadCustody{}, nil, ErrHeld
 		}
 		binding, err := c.Bindings.LoadRetained(spec.Descriptor.Slug)
 		if err != nil {
-			return LeadCustody{}, err
+			return LeadCustody{}, nil, err
 		}
 		if !reflect.DeepEqual(binding, expected) {
-			return LeadCustody{}, ErrConflict
+			return LeadCustody{}, nil, ErrConflict
 		}
 		if err := record.verifyTeamBinding(ctx, binding, verifyTeam); err != nil {
-			return LeadCustody{}, err
+			return LeadCustody{}, nil, err
 		}
 		if err := admit(ctx, accepted); err != nil {
-			return LeadCustody{}, fmt.Errorf("%w: read admission: %w", ErrHeld, err)
+			return LeadCustody{}, nil, fmt.Errorf("%w: read admission: %w", ErrHeld, err)
 		}
 		if err := ctx.Err(); err != nil {
-			return LeadCustody{}, err
+			return LeadCustody{}, nil, err
 		}
 		if original {
-			return record.custodyWithBinding(binding), nil
+			return record.custodyWithBinding(binding), nil, nil
 		}
-		return c.currentCustody(ctx, record, binding)
+		lead, err := c.currentCustody(ctx, record, binding)
+		if err != nil {
+			return LeadCustody{}, nil, err
+		}
+		return lead, record.Resume, nil
 	}
 	binding, err := c.retainedBinding(spec, record)
 	if errors.Is(err, agentbackend.ErrNotBound) {
-		return LeadCustody{}, fmt.Errorf("%w: retained lead binding absent: %w", ErrHeld, err)
+		return LeadCustody{}, nil, fmt.Errorf("%w: retained lead binding absent: %w", ErrHeld, err)
 	}
 	if err != nil {
-		return LeadCustody{}, err
+		return LeadCustody{}, nil, err
 	}
 	if !reflect.DeepEqual(binding, expected) {
-		return LeadCustody{}, ErrConflict
+		return LeadCustody{}, nil, ErrConflict
 	}
 	// The owner checkpoint precedes the CAS that pins its exact native ID.
 	if binding.Revision < 2 {
-		return LeadCustody{}, ErrHeld
+		return LeadCustody{}, nil, ErrHeld
 	}
 	if err := ctx.Err(); err != nil {
-		return LeadCustody{}, err
+		return LeadCustody{}, nil, err
 	}
 	proof := record.custodyWithBinding(binding)
 	if !original {
 		proof, err = c.currentCustody(ctx, record, binding)
 	}
 	if err != nil {
-		return LeadCustody{}, err
+		return LeadCustody{}, nil, err
 	}
-	return proof, nil
+	return proof, nil, nil
 }
 
 func (r continuation) provedTeamLead() bool {

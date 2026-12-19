@@ -67,6 +67,7 @@ func TestRunningIRCRoomHoldsDroppedPeerWithoutLosingRoom(t *testing.T) {
 					return nil
 				},
 			}}}
+			s.scope.Host.Descriptor.ReplacesRequestID = "0c64bce8-189a-4a63-a884-3ac964bf2320"
 			t.Cleanup(func() {
 				if pair := room.pairs["implementer0"]; pair != nil {
 					pair.shutdownStreams()
@@ -214,8 +215,9 @@ func rejoinTestStartClient(t *testing.T, ctx context.Context, writer *ircWriter,
 			_ = child.Wait()
 		}
 	})
+	control := writer.channel
 	return func() {
-		_ = writer.channel.Close()
+		_ = control.Close()
 		err := child.Wait()
 		joined = true
 		if err != nil {

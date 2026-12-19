@@ -131,50 +131,61 @@ func openSnajpagentLeadCustodyForStartup(ctx context.Context, scope SnajpagentRe
 	admit SnajpagentReceiptAdmit, original bool, verifyTeam sessionlaunch.TeamBindingRead,
 	qualifies func(snajpagentCreationReceipt) bool, startup snajpagentForkPeerStartup,
 ) (sessionlaunch.LeadCustody, error) {
+	custody, _, err := openSnajpagentLeadCustodyWithResume(ctx, scope, expectedBinding, admit, original, verifyTeam, qualifies, startup)
+	return custody, err
+}
+
+func openSnajpagentLeadCustodyWithResume(ctx context.Context, scope SnajpagentReceiptScope, expectedBinding session.BackendBinding,
+	admit SnajpagentReceiptAdmit, original bool, verifyTeam sessionlaunch.TeamBindingRead,
+	qualifies func(snajpagentCreationReceipt) bool, startup snajpagentForkPeerStartup,
+) (sessionlaunch.LeadCustody, *sessionlaunch.ManagedResumeRecord, error) {
 	var zero sessionlaunch.LeadCustody
 	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, admit)
 	if err != nil {
-		return zero, sessionlaunch.ErrHeld
+		return zero, nil, sessionlaunch.ErrHeld
 	}
 	defer retained.directory.Close()
 
 	if qualifies != nil && !qualifies(retained.receipt) {
-		return zero, sessionlaunch.ErrHeld
+		return zero, nil, sessionlaunch.ErrHeld
 	}
 	forkStartup := false
 	if fork := retained.receipt.Request.WholeFork; fork != nil {
 		if !matchesWholeForkBinding(fork, expectedBinding, false) {
 			forkStartup = !original && verifyTeam != nil && startup.matches(retained.receipt, expectedBinding)
 			if !forkStartup {
-				return zero, sessionlaunch.ErrHeld
+				return zero, nil, sessionlaunch.ErrHeld
 			}
 		}
 		if verifyTeam == nil && retained.receipt.Request.Team != nil {
-			return zero, sessionlaunch.ErrHeld
+			return zero, nil, sessionlaunch.ErrHeld
 		}
 	}
 	if expectedBinding.Revision < 3 || (verifyTeam == nil && expectedBinding.Revision != 3) || expectedBinding.State != "ready" {
-		return zero, sessionlaunch.ErrHeld
+		return zero, nil, sessionlaunch.ErrHeld
 	}
 	tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
 	if err != nil || !matchesSnajpagentTracking(tracking, retained.receipt, "ready") ||
 		tracking.ArchiveOperationID != "" || !matchesRetainedSnajpagentPrivacy(scope, retained.facts.Sensitive) {
-		return zero, sessionlaunch.ErrHeld
+		return zero, nil, sessionlaunch.ErrHeld
 	}
 
 	controller := snajpagentContinuityController(scope)
 	open := controller.OpenLead
 	inputBinding := expectedBinding
+	var completed *sessionlaunch.ManagedResumeRecord
 	if verifyTeam != nil {
-		openTeam := controller.OpenTeamLead
-		if original {
-			openTeam = controller.OpenOriginalTeamLead
-		}
 		open = func(ctx context.Context, accepted sessionlaunch.CreationRef, current session.BackendBinding, admit sessionlaunch.ReadAdmission) (sessionlaunch.LeadCustody, error) {
-			return openTeam(ctx, accepted, current, admit, func(ctx context.Context, original, full session.BackendBinding) error {
+			verify := func(ctx context.Context, original, full session.BackendBinding) error {
 				inputBinding = original
 				return verifyTeam(ctx, original, full)
-			})
+			}
+			if original {
+				return controller.OpenOriginalTeamLead(ctx, accepted, current, admit, verify)
+			}
+			custody, arm, err := controller.OpenTeamLeadWithResume(ctx, accepted, current, admit, verify)
+			completed = arm
+			return custody, err
 		}
 	} else if original {
 		open = controller.OpenOriginalLead
@@ -186,7 +197,7 @@ func openSnajpagentLeadCustodyForStartup(ctx context.Context, scope SnajpagentRe
 	validWorker := worker.Action == supervisor.WorkerStart && worker.Name == scope.Slug ||
 		worker.Action == supervisor.WorkerResume && !worker.ManagedResume.IsZero() && custody.Spec.Descriptor.Slug == scope.Slug
 	if err != nil || !validWorker || verifyTeam != nil && worker.ManagedNewV1 == "" {
-		return zero, sessionlaunch.ErrHeld
+		return zero, nil, sessionlaunch.ErrHeld
 	}
 	inputOwner := custody.Owner
 	if worker.Action == supervisor.WorkerResume && retained.receipt.hasInitialInput() {
@@ -194,25 +205,25 @@ func openSnajpagentLeadCustodyForStartup(ctx context.Context, scope SnajpagentRe
 		var ownerErr error
 		inputOwner, ownerErr = controller.OriginalInputOwner(custody)
 		if ownerErr != nil {
-			return zero, sessionlaunch.ErrHeld
+			return zero, nil, sessionlaunch.ErrHeld
 		}
 	}
 	origin := custody
 	if forkStartup {
 		if custody.Phase != sessionlaunch.ForkProved || worker.Action != supervisor.WorkerStart || !worker.ValidForkRole() {
-			return zero, sessionlaunch.ErrHeld
+			return zero, nil, sessionlaunch.ErrHeld
 		}
 		// The controller has proved the original lead and run verifyTeam
 		// against the full binding. The lead origin itself uses that r3 cut.
 		origin.Binding = inputBinding
 	}
 	if verifySnajpagentLeadOrigin(retained.directory, snajpagentInitialInputName(retained.receipt), retained.receipt, origin, inputBinding, inputOwner) != nil {
-		return zero, sessionlaunch.ErrHeld
+		return zero, nil, sessionlaunch.ErrHeld
 	}
 	if err := recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission); err != nil {
-		return zero, sessionlaunch.ErrHeld
+		return zero, nil, sessionlaunch.ErrHeld
 	}
-	return custody, nil
+	return custody, completed, nil
 }
 
 // Match the admitted origin to its immutable receipt and the exact issuance

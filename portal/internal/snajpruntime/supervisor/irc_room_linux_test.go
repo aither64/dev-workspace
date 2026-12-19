@@ -74,6 +74,126 @@ func TestIRCRoomOnlyReplacementRunGetsLongerExchange(t *testing.T) {
 	}
 }
 
+func TestIRCRoomInitialReplacementAttachAdmissions(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		replacement bool
+		refuseAt    int
+		loseAck     bool
+		want        int
+	}{
+		{name: "replacement", replacement: true, want: 6},
+		{name: "original", want: 7},
+		{name: "first offer refused", replacement: true, refuseAt: 2, want: 2},
+		{name: "second offer refused", replacement: true, refuseAt: 3, want: 3},
+		{name: "first activation refused", replacement: true, refuseAt: 4, want: 4},
+		{name: "second activation refused", replacement: true, refuseAt: 5, want: 5},
+		{name: "confirmation refused", replacement: true, refuseAt: 6, want: 6},
+		{name: "second offer acknowledgement lost", replacement: true, loseAck: true, want: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			team, cancelTeam := context.WithCancel(t.Context())
+			defer cancelTeam()
+			ctx, cancel := context.WithTimeout(team, 8*time.Second)
+			defer cancel()
+			lead, leadPeer := rejoinTestWriter(t, int32(os.Getpid()), "a")
+			member, memberPeer := rejoinTestWriter(t, int32(os.Getpid())+1, "b")
+			defer rejoinTestStartClient(t, team, lead, leadPeer)()
+			if !tc.loseAck {
+				defer rejoinTestStartClient(t, team, member, memberPeer)()
+			}
+			leadRef, memberRef := WorkerRequestRef{Member: "lead"}, WorkerRequestRef{Member: "implementer0"}
+			grant := IRCRoomGrant{Endpoint: "team/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Owners: []IRCRoomOwner{
+				{Ref: leadRef, Owner: lead.owner}, {Ref: memberRef, Owner: member.owner},
+			}}
+			var host Observation
+			if tc.replacement {
+				host.Descriptor.ReplacesRequestID = "0c64bce8-189a-4a63-a884-3ac964bf2320"
+			}
+			request := IRCWireRequest{Version: 2, Host: host.WorkerHost(), Operation: IRCRoomAttach,
+				Member: memberRef.Member, Generation: strings.Repeat("a", 32)}
+			admissions := 0
+			fences := 0
+			var packetBudgets []time.Duration
+			firstPacket := 3
+			if tc.replacement {
+				firstPacket = 2
+			}
+			worker := workerServer{
+				scope: WorkerScope{Host: host}, teamContext: team,
+				ircWriters: map[string]*ircWriter{"lead": lead, memberRef.Member: member},
+				team: &TeamAuthority{RoomIRC: IRCRoomAuthority{
+					Admit: func(ctx context.Context, _ Observation, got IRCWireRequest, issue func(IRCRoomGrant) error) error {
+						if got != request {
+							return ErrIdentity
+						}
+						admissions++
+						if admissions >= firstPacket && admissions < firstPacket+4 {
+							deadline, _ := ctx.Deadline()
+							packetBudgets = append(packetBudgets, time.Until(deadline))
+						}
+						if admissions == tc.refuseAt {
+							return ErrIdentity
+						}
+						err := issue(grant)
+						if tc.loseAck && admissions == 3 {
+							// The second writer has no responder. End the wait after its offer.
+							cancel()
+						}
+						return err
+					},
+					Watch: func(ctx context.Context, _ Observation, _ IRCWireRequest, _ func() bool, arm func(func() error)) error {
+						arm(func() error { return nil })
+						<-ctx.Done()
+						return ctx.Err()
+					},
+					Fence: func(_ context.Context, _ Observation, got IRCWireRequest) error {
+						if got != request {
+							t.Error("fenced a different replacement Room")
+						}
+						fences++
+						return nil
+					},
+				}},
+			}
+			worker.managedReady.Store(&workerOutcomeWitness{ref: leadRef, receipt: WorkerReceipt{State: WorkerReady, Owner: lead.owner}})
+			worker.memberOutcomes.Store(memberRef.Member, workerOutcomeWitness{ref: memberRef, receipt: WorkerReceipt{State: WorkerReady, Owner: member.owner}})
+			reply := worker.handleIRCRoom(ctx, request)
+			if worker.ircRoom != nil {
+				defer worker.ircRoom.cutStreams()
+				defer worker.ircRoom.stop()
+			}
+			if admissions != tc.want {
+				t.Fatalf("Attach used %d admissions, want %d", admissions, tc.want)
+			}
+			for _, limit := range packetBudgets {
+				if limit <= 0 || limit > ircControlWait {
+					t.Fatalf("writer step outside the original control window: %v", limit)
+				}
+			}
+			held := tc.refuseAt != 0 || tc.loseAck
+			fenced := tc.refuseAt >= 3 || tc.loseAck
+			if held {
+				if reply.Outcome != "held" || (fences != 0) != fenced || (fenced && fences != 1) {
+					t.Fatalf("refused replacement Attach = %s with %d fences", reply.Outcome, fences)
+				}
+				if !fenced && !writerChannelOpen(lead.channel) {
+					t.Fatal("refusal before first offer closed the lead control")
+				}
+				if fenced && (worker.ircRoom.live() || writerChannelOpen(lead.channel) || writerChannelOpen(member.channel)) {
+					t.Fatal("partial transfer did not cut the Room and both writer controls")
+				}
+				return
+			}
+			if reply.Outcome != "attached" || fences != 0 || len(packetBudgets) != 4 ||
+				worker.ircRoom == nil || !worker.ircRoom.live() ||
+				!worker.ircRoom.pairs[memberRef.Member].streamsLive() {
+				t.Fatalf("valid initial Attach = %s with %d fences", reply.Outcome, fences)
+			}
+		})
+	}
+}
+
 func TestIRCRoomRequiresBothJoinedRoles(t *testing.T) {
 	agent := sessionview.IRCObservation{Route: sessionview.IRCRoute{Room: "#team", Identity: "agent"}, Connected: true, Joined: true}
 	operator := agent

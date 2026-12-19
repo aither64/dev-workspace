@@ -382,10 +382,11 @@ func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, a
 		}
 	}
 	var attempted *ircPair
+	admittedInitialAttach := previous == nil && s.scope.Host.Descriptor.ReplacesRequestID != ""
 	_, err := activateIRCPair(ctx, s.ircWriters["lead"], s.ircWriters[address], room.grant.Endpoint, admit, func(pair *ircPair) {
 		attempted = pair
 		room.retain(address, pair)
-	}, checkClient)
+	}, checkClient, admittedInitialAttach)
 	if err == nil {
 		room.hostAttached = true
 		return nil

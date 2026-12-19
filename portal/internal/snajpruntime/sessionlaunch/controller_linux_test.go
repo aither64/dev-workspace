@@ -1001,11 +1001,18 @@ func checkColdTeamIssueDeadline(t *testing.T, c *Controller, team *resumeTeamPee
 		OriginSequence: sequence, OriginOperation: operation,
 		Lead:    SealedResumeWriter{Worker: lead.Predecessor, Journal: sealLead, ReadySHA256: lead.ReadySHA256},
 		Members: []SealedResumeWriter{{Worker: member.Predecessor, Journal: sealMember, ReadySHA256: member.ReadySHA256}}}
+	sourceReads, drift := 0, false
 	c.ResumeCold = func(_ context.Context, selected ManagedColdResumeLink) (ManagedColdResumeSource, error) {
 		if selected != *request.Cold {
 			t.Fatal("requested a different cold source")
 		}
-		return ManagedColdResumeSource{Host: observed, Cut: proof}, nil
+		sourceReads++
+		cut := proof
+		if drift {
+			cut.Members = append([]SealedResumeWriter(nil), proof.Members...)
+			cut.Members[0].ReadySHA256 = strings.Repeat("e", 64)
+		}
+		return ManagedColdResumeSource{Host: observed, Cut: cut}, nil
 	}
 	hostStarts, leadReleases := 0, 0
 	c.Host = coldResumePeer{peers: team.peers, expected: observed, checkIssued: func() { hostStarts++ }}
@@ -1050,6 +1057,20 @@ func checkColdTeamIssueDeadline(t *testing.T, c *Controller, team *resumeTeamPee
 		t.Fatalf("saved cold worker was not recovered by exact Inspect: starts=%d releases=%d/%d exchanges=%v error=%v",
 			hostStarts, leadReleases, *memberReleases, team.exchange, err)
 	}
+	// Prove current custody and its exact completed arm with one source
+	// read. A later request must read again and reject member-cut drift.
+	sourceReads = 0
+	leadProof, completed, err := c.OpenTeamLeadWithResume(t.Context(), prior.Spec.creationRef(), current.Binding, permitCustodyRead, c.ResumeTeam.Binding)
+	if err != nil || completed == nil || completed.Phase != Ready || !reflect.DeepEqual(completed.Request, request) ||
+		!reflect.DeepEqual(leadProof, current) || sourceReads != 1 {
+		t.Fatalf("current Team open lost its exact completed arm: reads=%d err=%v", sourceReads, err)
+	}
+	drift = true
+	_, completed, err = c.OpenTeamLeadWithResume(t.Context(), prior.Spec.creationRef(), current.Binding, permitCustodyRead, c.ResumeTeam.Binding)
+	if err == nil || completed != nil || sourceReads != 2 {
+		t.Fatalf("later Team open reused the arm after a changed member cut: reads=%d err=%v", sourceReads, err)
+	}
+
 }
 
 type resumeTeamPeer struct {

@@ -217,7 +217,7 @@ func (s *workerServer) handleIRC(ctx context.Context, request IRCWireRequest) IR
 			return effect()
 		})
 	}
-	pair, err := activateIRCPair(handshake, host, client, endpoint, check, func(pair *ircPair) { streams <- pair }, nil)
+	pair, err := activateIRCPair(handshake, host, client, endpoint, check, func(pair *ircPair) { streams <- pair }, nil, false)
 	if err != nil {
 		forceFence.Store(true)
 		stopWatch()

@@ -130,7 +130,7 @@ type ircPair struct {
 type admitIRCEffect func(context.Context, func() error) error
 
 func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint string, admit admitIRCEffect, retain func(*ircPair),
-	checkRejoiningClient func(context.Context) error,
+	checkRejoiningClient func(context.Context) error, admittedInitialAttach bool,
 ) (_ *ircPair, err error) {
 	id := strings.TrimPrefix(endpoint, "team/")
 	if host == nil || client == nil || host.channel == nil || client.channel == nil ||
@@ -148,7 +148,13 @@ func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint stri
 		ctx, cancel = context.WithTimeout(ctx, ircControlWait)
 		defer cancel()
 	}
-	if err := issueIRCEffect(ctx, admit, ctx.Err); err != nil {
+	if admittedInitialAttach && host.version == 2 {
+		// The initial replacement Room grant already admits local socket
+		// preparation. Each writer packet still checks the live grant.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	} else if err := issueIRCEffect(ctx, admit, ctx.Err); err != nil {
 		return nil, err
 	}
 	pair := &ircPair{writers: [2]*ircWriter{host, client}, streams: [2][2]int{{-1, -1}, {-1, -1}}}
