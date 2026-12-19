@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
@@ -29,11 +28,12 @@ type goalObjectiveRequest struct {
 // ReadPublicGoalObjective reads one independently observed goal at the full
 // cut. The caller retains the original owner, field right and pin through publication.
 func (p *HelperPool) ReadPublicGoalObjective(ctx context.Context, admission PublicDisplayAdmission,
-	pin *ownerlaunch.ExactHistoryJournalPin, scope sessionview.GoalReadScope, row sessionview.GoalRow,
+	frozen sessionview.State, scope sessionview.GoalReadScope, row sessionview.GoalRow,
+	recheck func(context.Context) error,
 ) (string, error) {
-	if pin == nil || pin.Idle != admission.Pin || pin.Active != admission.ActivePin ||
-		pin.State.ActiveGoals.Owner != scope.Owner || pin.State.ActiveGoals.GoalSetRevision != scope.GoalSetRevision ||
-		pin.State.GoalPolicy != scope.Policy || !scope.Policy.Present() {
+	if recheck == nil || frozen.Active != (admission.ActivePin != nil) ||
+		frozen.ActiveGoals.Owner != scope.Owner || frozen.ActiveGoals.GoalSetRevision != scope.GoalSetRevision ||
+		frozen.GoalPolicy != scope.Policy || !scope.Policy.Present() {
 		return "", ErrSourceLost
 	}
 	source, err := p.openPublicDisplaySource(admission, nil)
@@ -42,9 +42,10 @@ func (p *HelperPool) ReadPublicGoalObjective(ctx context.Context, admission Publ
 	}
 	helper := source.helper
 	helper.member.objective = true
-	helper.checkPagingPin = pin.Recheck
+	helper.checkPagingPin = recheck
 	snapshot, bound := helper.key.protected.source, helper.pagingBound
-	if snapshot.Owner.SessionID != scope.Owner.SessionID || snapshot.Owner.InstanceID != scope.Owner.InstanceID {
+	if snapshot.Owner.SessionID != scope.Owner.SessionID || snapshot.Owner.InstanceID != scope.Owner.InstanceID ||
+		bound != (Watermark{Sequence: frozen.Sequence, End: frozen.End, SHA256: frozen.SHA256}) {
 		return "", ErrSourceLost
 	}
 	req := goalObjectiveRequest{

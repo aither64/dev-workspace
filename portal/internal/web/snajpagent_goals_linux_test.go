@@ -482,6 +482,68 @@ func TestSnajpagentGoalDirectoryCompactedObjective(t *testing.T) {
 	}
 }
 
+func TestSnajpagentGoalObjectiveFrozenScope(t *testing.T) {
+	scope := sessionview.GoalReadScope{
+		Owner:           sessionview.Identity{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32)},
+		GoalSetRevision: 8,
+		Policy:          sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyActive, Generation: 2, Enabled: true},
+	}
+	before := sessionview.State{
+		Sequence: 10, End: 1000, SHA256: strings.Repeat("a", 64), Schema: 7,
+		Active: true, ActiveTurnID: strings.Repeat("c", 32),
+		ActiveGoals: sessionview.ActiveGoals{Owner: scope.Owner, GoalSetRevision: scope.GoalSetRevision},
+		GoalPolicy:  scope.Policy, AuthDirectory: sessionview.ManagedAuthDirectory{Device: 1, Inode: 2},
+		Provider: "gateway", Model: "primary", Effort: "high",
+	}
+	frozen := before
+	frozen.Sequence++
+	frozen.End += 20
+	frozen.SHA256 = strings.Repeat("b", 64)
+	if !sameSnajpagentGoalObjectiveScope(before, frozen, scope) {
+		t.Fatal("an unrelated append before the pin held the selected read")
+	}
+	later := frozen
+	later.Sequence++
+	later.End += 20
+	later.SHA256 = strings.Repeat("c", 64)
+	if !sameSnajpagentGoalObjectiveScope(frozen, frozen, scope) ||
+		!sameSnajpagentGoalObjectiveScope(frozen, later, scope) {
+		t.Fatal("the frozen cut or a later append held publication")
+	}
+	for name, change := range map[string]func(*sessionview.State){
+		"owner":          func(s *sessionview.State) { s.ActiveGoals.Owner.InstanceID = "" },
+		"revision":       func(s *sessionview.State) { s.ActiveGoals.GoalSetRevision++ },
+		"policy":         func(s *sessionview.State) { s.GoalPolicy.Generation++ },
+		"auth directory": func(s *sessionview.State) { s.AuthDirectory.Inode++ },
+		"provider":       func(s *sessionview.State) { s.Provider = "other" },
+		"turn":           func(s *sessionview.State) { s.ActiveTurnID = strings.Repeat("d", 32) },
+		"no turn":        func(s *sessionview.State) { s.ActiveTurnID = "" },
+		"finished":       func(s *sessionview.State) { s.Active, s.ActiveTurnID = false, "" },
+		"sequence only":  func(s *sessionview.State) { s.End = frozen.End },
+		"end only":       func(s *sessionview.State) { s.Sequence = frozen.Sequence },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fresh := later
+			change(&fresh)
+			if sameSnajpagentGoalObjectiveScope(frozen, fresh, scope) {
+				t.Fatal("changed scope or inconsistent cut admitted")
+			}
+		})
+	}
+	changedHash := frozen
+	changedHash.SHA256 = later.SHA256
+	if sameSnajpagentGoalObjectiveScope(frozen, changedHash, scope) ||
+		sameSnajpagentGoalObjectiveScope(frozen, before, scope) {
+		t.Fatal("replaced or reversed cut admitted")
+	}
+	frozen.Active, frozen.ActiveTurnID = false, ""
+	later.Active, later.ActiveTurnID = false, ""
+	if !sameSnajpagentGoalObjectiveScope(frozen, frozen, scope) ||
+		sameSnajpagentGoalObjectiveScope(frozen, later, scope) {
+		t.Fatal("idle selection did not require the exact cut")
+	}
+}
+
 func TestSnajpagentGoalDirectoryMountedMutations(t *testing.T) {
 	t.Run("original", func(t *testing.T) { testSnajpagentMountedGoals(t, "") })
 	t.Run("paired", func(t *testing.T) {
