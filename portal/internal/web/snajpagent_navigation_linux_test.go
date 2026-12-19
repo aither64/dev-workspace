@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -86,6 +87,62 @@ func TestSnajpagentRepositoryDetailsInterruptionKeepsHistoryGrant(t *testing.T) 
 				})
 			}
 		})
+	}
+}
+
+func protectedMemberLandingFixture(t *testing.T) *protectedHistoryFixture {
+	t.Helper()
+	f := managedProviderAdmissionFixture(t)
+	scope := f.audience.receipt
+	bindings := session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}
+	original, err := bindings.LoadRetained(scope.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retainReadySnajpagentTestTeam(t, scope, original, f.server.config.PackageRoot)
+	return f
+}
+
+func TestSnajpagentProtectedMemberLanding(t *testing.T) {
+	f := protectedMemberLandingFixture(t)
+	scope := f.audience.receipt
+	landing := "/" + scope.Slug + "/"
+	plain := f.mountedRequest(t, landing, "", nil)
+	const option = `<option value="implementer0" data-member-scope="`
+	if plain.Code != http.StatusOK || !strings.Contains(plain.Body.String(), option) {
+		t.Fatalf("canonical landing must publish the scoped Ready option: %d", plain.Code)
+	}
+	before, order := f.server.snajpagentHistory.observedHistoryGrant(scope)
+	for _, query := range []string{"member=unknown0", "member=lead", "member=", "member=implementer0&member=implementer0", "member=implementer0&tab=files", "member=%zz"} {
+		w := f.mountedRequest(t, landing+"?"+query, "", nil)
+		after, current := f.server.snajpagentHistory.observedHistoryGrant(scope)
+		if w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), option) || after != before || current != order {
+			t.Fatalf("invalid member landing %s: %d", query, w.Code)
+		}
+	}
+	w := f.mountedRequest(t, landing+"?member=implementer0", "", nil)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), option) || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("scoped member landing: %d", w.Code)
+	}
+	after, current := f.server.snajpagentHistory.observedHistoryGrant(scope)
+	if after != before || current != order {
+		t.Fatal("member landing installed an additional grant")
+	}
+}
+
+func TestSnajpagentProtectedMemberLandingBrowser(t *testing.T) {
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		t.Skip("set PORTAL_BROWSER_TEST=1 to run the mounted member landing regression")
+	}
+	web := httptest.NewUnstartedServer(nil)
+	f := protectedMemberLandingFixture(t)
+	f.server.config.BaseURL = "https://" + web.Listener.Addr().String()
+	web.Config.Handler = f.server.Handler()
+	web.StartTLS()
+	defer web.Close()
+	cmd := exec.CommandContext(t.Context(), "node", "paging_browser_live_test.cjs", web.URL, f.audience.receipt.Slug, "member-landing")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("protected member landing: %v\n%s", err, output)
 	}
 }
 

@@ -261,6 +261,29 @@ func (s *Server) snajpagentRepositories(w http.ResponseWriter, r *http.Request, 
 	s.writeJSON(w, http.StatusOK, map[string]any{"repositoriesHTML": fragment.String(), "conversationScope": scope, "repositoryCount": len(statuses)})
 }
 
+// The protected picker writes exactly one canonical member query.
+func snajpagentNavigationMember(raw string) string {
+	address, found := strings.CutPrefix(raw, "member=")
+	if !found || address == "lead" || !memberConversationAddress.MatchString(address) {
+		return ""
+	}
+	return address
+}
+
+func admitsSnajpagentNavigationMember(address string, view *teamManagementView) bool {
+	if address == "" {
+		return true
+	}
+	if view != nil {
+		for _, row := range view.Rows {
+			if row.Address == address && row.ProtectedHistory && row.Scope != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func validSnajpagentNavigationQuery(raw string) bool {
 	values, err := url.ParseQuery(raw)
 	if err != nil {

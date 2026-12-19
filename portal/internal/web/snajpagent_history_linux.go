@@ -1192,13 +1192,19 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	transport := snajpagentHistoryRequestTransport(w, req)
+	member := snajpagentNavigationMember(req.URL.RawQuery)
 	if !s.snajpagentHistoryIngress(req) || req.URL.EscapedPath() != "/"+slug+"/" ||
-		req.URL.RawQuery != "" && !validSnajpagentNavigationQuery(req.URL.RawQuery) || req.URL.ForceQuery || transport == nil {
+		req.URL.RawQuery != "" && member == "" && !validSnajpagentNavigationQuery(req.URL.RawQuery) ||
+		req.URL.ForceQuery || transport == nil {
 		http.NotFound(w, req)
 		return true
 	}
 	if progress, err := session.PendingLifecycleProgress(s.config.Workspace, slug); err == nil && progress != nil &&
 		(progress.ManagedDrain || progress.ManagedRevive != nil) {
+		if member != "" {
+			http.NotFound(w, req)
+			return true
+		}
 		data := pageData{ProtectedLead: true, LifecycleOnly: true, PendingLifecycle: progress.Operation,
 			SessionBackend: string(snajpagentNewBackend)}
 		if s.setSnajpagentLifecyclePage(req.Context(), &data, tracking) {
@@ -1212,7 +1218,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		}
 	}
 	if tracking != nil && tracking.Archived {
-		return s.snajpagentArchivedHistoryLanding(w, req, transport, slug)
+		return s.snajpagentArchivedHistoryLanding(w, req, transport, slug, member)
 	}
 	scope := s.snajpagentHistoryScope(slug)
 	old, observed := runtime.observedHistoryGrant(scope)
@@ -1229,35 +1235,11 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		return true
 	}
 	defer lead.release()
-	grant := runtime.replaceHistoryGrant(&lead.audience)
-	if grant == nil {
-		hold()
-		return true
-	}
 	allowComposer := s.snajpagentProtectedComposer() && s.config.SnajpagentNew.CheckOperator(ctx) == nil
-	runtime.publication.RLock()
-	current, err := lead.reopen(ctx, scope)
-	if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, lead.custody) {
-		through := runtime.nextGrant
-		runtime.publication.RUnlock()
-		if lead.authorityLost {
-			runtime.clearHistoryGrants(through, false)
-		} else if ctx.Err() == nil {
-			runtime.retireHistoryGrant(grant)
-		}
-		hold()
-		return true
-	}
-	defer runtime.publication.RUnlock()
-	if transport.boundWrite(ctx) != nil {
-		hold()
-		return true
-	}
-	defer transport.abortUnfinished()
 	directKey := ""
-	if grant.audience.lookupSend {
-		ref := grant.audience.handle.Conversation
-		directKey = planDigest("snajpagent-direct-v1\x00" + ref.Session.Incarnation + ref.Incarnation + grant.audience.receiptSHA256)
+	if lead.audience.lookupSend {
+		ref := lead.audience.handle.Conversation
+		directKey = planDigest("snajpagent-direct-v1\x00" + ref.Session.Incarnation + ref.Incarnation + lead.audience.receiptSHA256)
 	}
 	planGateway := ""
 	planRecovery := !lead.custody.Spec.Worker.NativeDirect && runtime.services.protected.turns && s.checkSnajpagentPlan(ctx, "recover") == nil
@@ -1289,7 +1271,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	allowAttachments := upload != nil && upload(ctx) == nil && s.checkPairedSnajpagentDirectFiles(ctx, lead) == nil
 	fork := runtime.services.protected.admitForkTransfer
 	forkAvailable := fork != nil && lead.forkSourceExecutable() != "" &&
-		fork(ctx, scope, current, lead.selection) == nil
+		fork(ctx, scope, lead.custody, lead.selection) == nil
 	wholeFork := s.wholeForkSourceEligible(ctx, lead)
 	forkNotifications := lead.receipt.Request.BrowserNotificationsEnabled
 	data := pageData{
@@ -1302,7 +1284,6 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		ProtectedActivity:         s.snajpagentLiveActivity(),
 		ProtectedSend:             directKey != "" && runtime.services.protected.admitSend != nil,
 		ProtectedAttachments:      directKey != "" && allowAttachments,
-		ProtectedResources:        grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != "",
 		GoalReadSupported:         true,
 		GoalWriteSupported:        operator && installed.CheckGoalWrite != nil && installed.CheckGoalWrite(ctx) == nil,
 		GoalPolicySupported:       operator && installed.CheckGoalPolicy != nil && installed.CheckGoalPolicy(ctx) == nil,
@@ -1316,7 +1297,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		ForkInheritsSettings:      forkAvailable || wholeFork,
 		ForkWholeSession:          wholeFork,
 		ForkNotificationsDisabled: wholeFork && forkNotifications != nil && !*forkNotifications,
-		MaxMessageBytes:           session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
+		MaxMessageBytes:           session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend),
 		Session:      summary,
 		BaseURL:      s.config.BaseURL,
 		CreationDate: time.Now().Format(time.DateOnly),
@@ -1326,6 +1307,36 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		data.ProtectedAttachWorkspace = s.config.WorkspaceName
 	}
 	s.setSnajpagentTeamPage(ctx, req, &data, lead)
+	if !admitsSnajpagentNavigationMember(member, data.TeamView) {
+		http.NotFound(w, req)
+		return true
+	}
+	grant := runtime.replaceHistoryGrant(&lead.audience)
+	if grant == nil {
+		hold()
+		return true
+	}
+	runtime.publication.RLock()
+	current, err := lead.reopen(ctx, scope)
+	if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, lead.custody) {
+		through := runtime.nextGrant
+		runtime.publication.RUnlock()
+		if lead.authorityLost {
+			runtime.clearHistoryGrants(through, false)
+		} else if ctx.Err() == nil {
+			runtime.retireHistoryGrant(grant)
+		}
+		hold()
+		return true
+	}
+	defer runtime.publication.RUnlock()
+	if transport.boundWrite(ctx) != nil {
+		hold()
+		return true
+	}
+	defer transport.abortUnfinished()
+	data.ConversationScope = grant.scope
+	data.ProtectedResources = grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != ""
 	if data.ProtectedTeam {
 		data.CommunicationScope = PiConversationScope(lead.audience.handle.Conversation)
 	}
@@ -1338,7 +1349,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	return true
 }
 
-func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *http.Request, transport *snajpagentHistoryTransport, slug string) bool {
+func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *http.Request, transport *snajpagentHistoryTransport, slug, member string) bool {
 	runtime := s.snajpagentHistory
 	scope := s.snajpagentHistoryScope(slug)
 	old, observed := runtime.observedHistoryGrant(scope)
@@ -1355,6 +1366,18 @@ func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *ht
 		return true
 	}
 	defer archived.release()
+	summary := archived.tracking
+	data := pageData{
+		ProtectedLead: true, ProtectedNavigation: true, ProtectedPaging: true,
+		ProtectedTurns:  runtime.services.protected.turns,
+		MaxMessageBytes: session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend),
+		Session: &summary, BaseURL: s.config.BaseURL,
+	}
+	s.setSnajpagentArchivedTeamPage(ctx, req, &data, archived)
+	if !admitsSnajpagentNavigationMember(member, data.TeamView) {
+		http.NotFound(w, req)
+		return true
+	}
 	grant := runtime.replaceHistoryGrant(&archived.audience)
 	if grant == nil {
 		hold()
@@ -1378,16 +1401,9 @@ func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *ht
 		return true
 	}
 	defer transport.abortUnfinished()
-	summary := archived.tracking
-	data := pageData{
-		ProtectedLead: true, ProtectedNavigation: true, ProtectedPaging: true,
-		ProtectedTurns:  runtime.services.protected.turns,
-		MaxMessageBytes: session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
-		Session: &summary, BaseURL: s.config.BaseURL,
-	}
+	data.ConversationScope = grant.scope
 	s.loadSnajpagentRepositoryPage(ctx, &data)
 	s.setSnajpagentLifecyclePage(ctx, &data, &summary)
-	s.setSnajpagentArchivedTeamPage(ctx, req, &data, archived)
 	s.render(transport, "session", data)
 	transport.finish()
 	return true

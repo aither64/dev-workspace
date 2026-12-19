@@ -3336,6 +3336,37 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       console.log("Mounted peer status preserves selected Activity and keeps Stop independent");
       return;
     }
+    if (protectedSlug && process.argv[4] === "member-landing") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      const path = `${baseURL}/api/sessions/${protectedSlug}/team-thread?member=implementer0`;
+      const scoped = [];
+      await page.route(path, route => {
+        const scope = route.request().headers()["x-workspace-conversation-scope"];
+        scoped.push(scope);
+        return route.fulfill({json: {member: "implementer0", transcript: {threadId: scope,
+          status: "unknown", entries: [], hasOlder: false, olderCursor: null}}});
+      });
+      const target = `${baseURL}/${protectedSlug}/?member=implementer0#codex`;
+      const picker = page.locator("#codex-member");
+      const checkLanding = async navigate => {
+        const pending = page.waitForRequest(path);
+        const response = await navigate();
+        assert.equal(response.status(), 200);
+        await expect(picker).toHaveValue("implementer0");
+        const optionScope = await picker.locator('option[value="implementer0"]').getAttribute("data-member-scope");
+        assert.match(optionScope, /^[a-f0-9]{64}$/);
+        const request = await pending;
+        assert.equal(request.method(), "GET");
+        assert.equal(request.headers()["x-workspace-conversation-scope"], optionScope);
+        assert.notEqual(optionScope, await page.locator("body").getAttribute("data-conversation-scope"));
+      };
+      await checkLanding(() => page.goto(target));
+      await checkLanding(() => page.reload());
+      await picker.selectOption("lead");
+      await expect(page).toHaveURL(`${baseURL}/${protectedSlug}/#codex`);
+      assert.ok(scoped.length >= 2);
+      return;
+    }
     if (protectedSlug && process.argv[4] === "member") {
       for (const viewport of [{width: 1280, height: 720}, {width: 390, height: 844}]) {
         const page = await browser.newPage({ignoreHTTPSErrors: true, viewport});
