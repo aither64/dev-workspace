@@ -132,7 +132,8 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 	var timing *snajpagentHistoryTiming
 	if cursor == "" {
 		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing,
-			activity: s.snajpagentHistory.services.protected.historyActivity(request.reader)}
+			activity:   s.snajpagentHistory.services.protected.historyActivity(request.reader),
+			activeTurn: pinned.state.ActiveTurnID, observedAt: pinned.observedAt}
 	}
 	cursorKey := snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, display)
 	reader, err := history.NewReader(history.View{Identity: identity, Conversation: request.ref, Status: "unknown", Watermark: pinned.bound},

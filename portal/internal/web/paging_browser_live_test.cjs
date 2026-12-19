@@ -1056,18 +1056,20 @@ async function checkProtectedActivityHistory(page, baseURL, slug) {
   const releaseLeadHistory = Promise.withResolvers();
   const firstPeerActivity = Promise.withResolvers(), releasePeerActivity = Promise.withResolvers();
   let leadPages = 0, peerObservations = 0, activeTurn = turn, toolCalls = 0;
-  let leadIdle = true, leadObservations = 0;
-  const history = (threadId, text, status) => ({
+  let leadIdle = true, leadObservations = 0, leadProof = "1", leadMessages = 1;
+  let peerWorking = false, peerPages = 0;
+  const history = (threadId, text, status, ordinal) => ({
     threadId, status, hasOlder: false, olderCursor: null,
-    entries: [{itemId: `${turn}/0`, kind: "agentMessage", text, turnId: turn, turnStatus: "completed"}],
+    entries: [{itemId: `${turn}/${ordinal}`, kind: "agentMessage", text}],
   });
+  const projection = {"X-Workspace-History-Projection": "public-v1"};
   const pageNow = () => page.evaluate(() => Date.now());
   await page.clock.install();
   await page.route("**/thread/page", async route => {
     assert.equal(route.request().headers()["x-workspace-conversation-scope"], "e".repeat(64));
     await releaseLeadHistory.promise;
     leadPages++;
-    return route.fulfill({json: history(leadThread, "Lead transcript", leadIdle ? "idle" : "active")});
+    return route.fulfill({json: history(leadThread, "Lead transcript", leadIdle ? "idle" : "active", 0), headers: projection});
   });
   await page.route("**/activity", async route => {
     const first = ++leadObservations === 1;
@@ -1075,8 +1077,8 @@ async function checkProtectedActivityHistory(page, baseURL, slug) {
     if (leadIdle) return route.fulfill({json: {threadId: leadThread, currentState: "idle", observedAtMs,
       ...(first ? {} : {stateSinceMs: observedAtMs - 7000})}});
     return route.fulfill({json: {threadId: leadThread, currentState: "working", currentTurnId: activeTurn,
-      observedAtMs, startedAtMs: observedAtMs - 2000, messages: 1, toolCalls},
-    headers: toolCalls === null ? {} : {"X-Workspace-Turn-Counts": "1"}});
+      observedAtMs, startedAtMs: observedAtMs - 2000, messages: leadMessages, toolCalls},
+    headers: toolCalls === null ? {} : {"X-Workspace-Turn-Counts": leadProof}});
   });
   await page.route("**/queue", route => route.fulfill({json: []}));
   const scopedPeer = route => {
@@ -1086,13 +1088,21 @@ async function checkProtectedActivityHistory(page, baseURL, slug) {
   await page.route("**/team-thread?**", async route => {
     scopedPeer(route);
     await firstPeerActivity.promise;
-    await route.fulfill({json: {member: "implementer0", transcript: history(peerScope, "Peer transcript", "unknown")}});
+    peerPages++;
+    await route.fulfill({json: {member: "implementer0", transcript: history(peerScope, "Peer transcript", "unknown", 0)}, headers: projection});
   });
   await page.route("**/team-stats?**", async route => {
     scopedPeer(route);
     const first = ++peerObservations === 1;
     if (first) { firstPeerActivity.resolve(); await releasePeerActivity.promise; }
     const observedAtMs = await pageNow();
+    if (peerWorking) {
+      const count = peerPages - 1;
+      return route.fulfill({json: {members: [{address: "implementer0", snapshot: {
+        threadId: peerScope, currentState: "working", currentTurnId: turn, observedAtMs,
+        startedAtMs: observedAtMs - 2000, messages: count, toolCalls: 2 * count,
+      }}]}, headers: {"X-Workspace-Turn-Counts": "sampled"}});
+    }
     const snapshot = {threadId: peerScope, currentState: "idle", currentTurnId: "", observedAtMs,
       ...(first ? {} : {stateSinceMs: observedAtMs - 7000})};
     await route.fulfill({json: {members: [{address: "implementer0", snapshot}]}});
@@ -1132,9 +1142,24 @@ async function checkProtectedActivityHistory(page, baseURL, slug) {
   toolCalls = 2;
   await tickActivity("/activity");
   await expect(counts).toHaveText("1 message · 2 tool calls");
+  leadProof = "sampled";
+  leadMessages = 2;
+  toolCalls = 4;
+  await tickActivity("/activity");
+  await expect(counts).toHaveText("2 messages · 4 tool calls");
+  await expect(counts).toHaveAttribute("title", "Counts from the latest conversation update.");
+  await expect.poll(() => leadPages).toBe(4);
+  leadMessages = 3;
+  toolCalls = 5;
+  await tickActivity("/activity");
+  await expect(counts).toHaveText("3 messages · 5 tool calls");
+  assert.equal(leadPages, 4, "sampled counts must use the paced Newest interval");
+  await tickActivity("/activity");
+  await expect.poll(() => leadPages).toBe(5);
 
   await page.locator("#codex-member").selectOption("implementer0");
   await expect(page.locator("#transcript")).toContainText("Peer transcript");
+  await expect(counts).toBeEmpty();
   assert.equal(peerObservations, 1, "the initial Activity request is still in flight");
   releasePeerActivity.resolve();
   await expect(page.locator("#codex-status")).toHaveText("Idle");
@@ -1145,6 +1170,18 @@ async function checkProtectedActivityHistory(page, baseURL, slug) {
   await expect(counts).toBeEmpty();
   await page.clock.fastForward(5000);
   assert.equal(peerObservations, 2);
+  peerWorking = true;
+  await tickActivity("/team-stats", 30_000);
+  await expect(counts).toHaveText("0 messages · 0 tool calls");
+  await expect.poll(() => peerPages).toBe(2);
+  await tickActivity("/team-stats");
+  await expect(counts).toHaveText("1 message · 2 tool calls");
+  assert.equal(peerPages, 2);
+  await tickActivity("/team-stats");
+  await expect.poll(() => peerPages).toBe(3);
+  await tickActivity("/team-stats");
+  await expect(counts).toHaveText("2 messages · 4 tool calls");
+  assert.equal(peerPages, 3);
 }
 
 async function checkProtectedMember(page, baseURL, slug) {

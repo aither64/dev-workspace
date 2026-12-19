@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
@@ -13,9 +14,11 @@ import (
 
 type snajpagentHistoryTimingSource struct {
 	history.Source
-	owner    ownerlaunch.Owner
-	sample   **snajpagentHistoryTiming
-	activity bool
+	owner      ownerlaunch.Owner
+	sample     **snajpagentHistoryTiming
+	activity   bool
+	activeTurn string
+	observedAt time.Time
 }
 
 func (s snajpagentHistoryTimingSource) ReadHistoryPage(ctx context.Context, req history.PageRequest) (history.NativePage, error) {
@@ -24,7 +27,8 @@ func (s snajpagentHistoryTimingSource) ReadHistoryPage(ctx context.Context, req 
 	req.Activity = req.Timing && s.activity
 	page, err := s.Source.ReadHistoryPage(ctx, req)
 	if err == nil && req.Timing && page.Watermark == req.Watermark {
-		sample := &snajpagentHistoryTiming{owner: s.owner, bound: page.Watermark, turn: page.Timing}
+		sample := &snajpagentHistoryTiming{owner: s.owner, bound: page.Watermark, turn: page.Timing,
+			activeTurn: s.activeTurn, observedAt: s.observedAt}
 		if req.Activity {
 			sample.activity = page.Activity
 		}
@@ -38,22 +42,46 @@ func (s *snajpagentProtectedHistoryServices) historyActivity(reader string) bool
 }
 
 type snajpagentHistoryTiming struct {
-	owner    ownerlaunch.Owner
-	bound    history.Watermark
-	turn     history.TurnTiming
-	activity history.TurnActivity
+	owner      ownerlaunch.Owner
+	bound      history.Watermark
+	turn       history.TurnTiming
+	activity   history.TurnActivity
+	activeTurn string
+	observedAt time.Time
 }
+
+const (
+	snajpagentTurnCountsExact   = "1"
+	snajpagentTurnCountsSampled = "sampled"
+	snajpagentTurnCountsMaxAge  = 15 * time.Second // Match the protected Working display budget.
+)
 
 func (g *snajpagentHistoryGrant) rememberHistoryTiming(sample *snajpagentHistoryTiming) {
 	for {
 		prior := g.timing.Load()
+		next := sample
 		if prior != nil && (sample.owner != prior.owner || !timingBoundAdvances(sample.bound, prior.bound)) {
-			return
+			next = prior.refreshActiveCounts(sample)
+			if next == prior {
+				return
+			}
 		}
-		if g.timing.CompareAndSwap(prior, sample) {
+		if g.timing.CompareAndSwap(prior, next) {
 			return
 		}
 	}
+}
+
+// Only compatible observations of the same cut can renew its count sample.
+func (sample *snajpagentHistoryTiming) refreshActiveCounts(current *snajpagentHistoryTiming) *snajpagentHistoryTiming {
+	if sample.owner != current.owner || sample.bound != current.bound || current.activeTurn == "" ||
+		current.activity.TurnID != current.activeTurn || !current.observedAt.After(sample.observedAt) ||
+		sample.activity.TurnID != "" && sample.activity != current.activity {
+		return sample
+	}
+	updated := *sample
+	updated.activity, updated.activeTurn, updated.observedAt = current.activity, current.activeTurn, current.observedAt
+	return &updated
 }
 
 func timingBoundAdvances(current, prior history.Watermark) bool {
@@ -61,10 +89,11 @@ func timingBoundAdvances(current, prior history.Watermark) bool {
 }
 
 // apply joins the last published Newest sample to the selected owner's STATE.
-// A start time survives an advancing open cut. Counts describe only the exact sampled cut.
-func (sample *snajpagentHistoryTiming) apply(snapshot *backend.ActivitySnapshot, owner ownerlaunch.Owner, state sessionview.State) bool {
+// Advancing cuts can show the same open turn's recent counts as of Newest.
+// Only equality certifies counts at the current STATE boundary.
+func (sample *snajpagentHistoryTiming) apply(snapshot *backend.ActivitySnapshot, owner ownerlaunch.Owner, state sessionview.State, allowSampled bool) string {
 	if sample == nil || sample.owner != owner {
-		return false
+		return ""
 	}
 	bound := history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
 	if sample.turn.TurnID != "" && sample.turn.StartedAtMS <= snapshot.ObservedAtMS {
@@ -81,11 +110,20 @@ func (sample *snajpagentHistoryTiming) apply(snapshot *backend.ActivitySnapshot,
 			}
 		}
 	}
-	if snapshot.CurrentState != "working" || !state.Active || bound != sample.bound || sample.activity.TurnID == "" ||
+	if snapshot.CurrentState != "working" || !state.Active || sample.activity.TurnID == "" ||
 		sample.activity.TurnID != state.ActiveTurnID || sample.activity.TurnID != snapshot.CurrentTurnID {
-		return false
+		return ""
+	}
+	mode := snajpagentTurnCountsExact
+	if bound != sample.bound {
+		age := time.UnixMilli(snapshot.ObservedAtMS).Sub(sample.observedAt)
+		if !allowSampled || !timingBoundAdvances(bound, sample.bound) || sample.activeTurn != state.ActiveTurnID ||
+			sample.observedAt.IsZero() || age < 0 || age > snajpagentTurnCountsMaxAge {
+			return ""
+		}
+		mode = snajpagentTurnCountsSampled
 	}
 	snapshot.Messages = sample.activity.Messages
 	snapshot.ToolCalls = sample.activity.ToolCalls
-	return true
+	return mode
 }

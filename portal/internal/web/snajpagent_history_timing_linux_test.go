@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
@@ -38,6 +39,7 @@ func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 			}
 			services.activityReader = func(path string) bool { return step.activity && strings.HasSuffix(path, "-paired-reader") }
 			timing := history.TurnTiming{TurnID: strings.Repeat("c", 32), StartedAtMS: 100, CompletedAtMS: 150}
+			measuredAt := time.UnixMilli(300)
 			var activity history.TurnActivity
 			if step.activity {
 				activity = history.TurnActivity{TurnID: timing.TurnID, Messages: 1, ToolCalls: 2}
@@ -48,6 +50,7 @@ func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 				if err != nil {
 					return pinned, err
 				}
+				pinned.observedAt = measuredAt
 				source := pinned.source
 				pinned.source = protectedHistorySourceFunc(func(ctx context.Context, pageReq history.PageRequest) (history.NativePage, error) {
 					if pageReq.Timing != step.pair || pageReq.Activity != step.activity {
@@ -81,7 +84,7 @@ func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 			awaitProtectedHistorySignal(t, pipe.closed)
 			sample := f.grant.timing.Load()
 			if step.pair && step.flush {
-				if sample == nil || sample.owner != f.host.owner || sample.turn != timing || sample.activity != activity {
+				if sample == nil || sample.owner != f.host.owner || sample.turn != timing || sample.activity != activity || sample.observedAt != measuredAt {
 					t.Fatal("flushed paired page did not publish its timing and Activity")
 				}
 			} else if sample != nil {
@@ -161,7 +164,7 @@ func TestSnajpagentHistoryTimingRequiresMatchingActivity(t *testing.T) {
 			state := sessionview.State{Sequence: tc.bound.Sequence, End: tc.bound.End,
 				SHA256: tc.bound.SHA256, ActiveTurnID: tc.turnID}
 			snapshot := backend.ActivitySnapshot{CurrentState: tc.status, ObservedAtMS: tc.now}
-			tc.sample.apply(&snapshot, tc.owner, state)
+			tc.sample.apply(&snapshot, tc.owner, state, true)
 			if snapshot.StartedAtMS != tc.start || snapshot.StateSinceMS != tc.since ||
 				snapshot.CurrentState != tc.status || snapshot.CountsComplete || snapshot.CoverageComplete {
 				t.Fatalf("timing changed the wrong activity fields: %+v", snapshot)
@@ -255,26 +258,54 @@ func TestSnajpagentWorkingInitialPrompt(t *testing.T) {
 	}
 }
 
-func TestSnajpagentTurnCountsRequireExactObservation(t *testing.T) {
+func TestSnajpagentTurnCountsRequireCurrentTurn(t *testing.T) {
 	owner := ownerlaunch.Owner{PID: 1}
 	turn := strings.Repeat("a", 32)
 	bound := history.Watermark{Sequence: 8, End: 128, SHA256: strings.Repeat("b", 64)}
-	for _, name := range []string{"exact", "zero", "unmeasured", "newer", "other member", "other turn", "idle"} {
+	for _, name := range []string{"exact", "zero", "unmeasured", "sampled", "sampled zero", "expired", "future",
+		"missing clock", "unselected reader", "ahead of STATE", "unrelated pin", "same-size conflict", "same-bound conflict", "other member", "other turn", "idle"} {
 		t.Run(name, func(t *testing.T) {
 			sample := snajpagentHistoryTiming{owner: owner, bound: bound,
-				activity: history.TurnActivity{TurnID: turn, Messages: 1, ToolCalls: 2}}
+				activity:   history.TurnActivity{TurnID: turn, Messages: 1, ToolCalls: 2},
+				activeTurn: turn, observedAt: time.UnixMilli(1000)}
 			state := sessionview.State{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256,
 				Active: true, ActiveTurnID: turn}
-			snapshot := backend.ActivitySnapshot{CurrentState: "working", CurrentTurnID: turn}
+			snapshot := backend.ActivitySnapshot{CurrentState: "working", CurrentTurnID: turn, ObservedAtMS: 2000}
 			observed := owner
+			allowSampled := name != "unselected reader"
+			want := ""
 			switch name {
+			case "exact":
+				want = snajpagentTurnCountsExact
 			case "zero":
+				want = snajpagentTurnCountsExact
 				sample.activity = history.TurnActivity{TurnID: turn}
 			case "unmeasured":
 				sample.activity = history.TurnActivity{}
-			case "newer":
+				state.Sequence, state.End = bound.Sequence+1, bound.End+1
+			case "sampled", "sampled zero", "expired", "future", "missing clock", "unrelated pin", "unselected reader":
+				state.Sequence, state.End, state.SHA256 = bound.Sequence+1, bound.End+1, strings.Repeat("c", 64)
+				switch name {
+				case "sampled":
+					want = snajpagentTurnCountsSampled
+				case "sampled zero":
+					want = snajpagentTurnCountsSampled
+					sample.activity = history.TurnActivity{TurnID: turn}
+				case "expired":
+					snapshot.ObservedAtMS = 16001
+				case "future":
+					snapshot.ObservedAtMS = 999
+				case "missing clock":
+					sample.observedAt = time.Time{}
+				case "unrelated pin":
+					sample.activeTurn = strings.Repeat("d", 32)
+				}
+			case "ahead of STATE":
+				state.Sequence, state.End = bound.Sequence-1, bound.End-1
+			case "same-size conflict":
 				state.Sequence++
-				state.End++
+			case "same-bound conflict":
+				state.SHA256 = strings.Repeat("c", 64)
 			case "other member":
 				observed.PID++
 			case "other turn":
@@ -283,12 +314,12 @@ func TestSnajpagentTurnCountsRequireExactObservation(t *testing.T) {
 				snapshot.CurrentState = "idle"
 				state.Active = false
 			}
-			available := sample.apply(&snapshot, observed, state)
-			if available != (name == "exact" || name == "zero") || snapshot.CountsComplete || snapshot.TotalToolCalls != 0 {
+			available := sample.apply(&snapshot, observed, state, allowSampled)
+			if available != want || snapshot.CountsComplete || snapshot.TotalToolCalls != 0 {
 				t.Fatalf("unexpected Activity coverage: %+v, available %v", snapshot, available)
 			}
-			if name == "exact" && (snapshot.Messages != 1 || snapshot.ToolCalls != 2) ||
-				name != "exact" && (snapshot.Messages != 0 || snapshot.ToolCalls != 0) {
+			if want != "" && (snapshot.Messages != sample.activity.Messages || snapshot.ToolCalls != sample.activity.ToolCalls) ||
+				want == "" && (snapshot.Messages != 0 || snapshot.ToolCalls != 0) {
 				t.Fatalf("unexpected current-turn counts: %+v", snapshot)
 			}
 		})
@@ -315,8 +346,8 @@ func TestSnajpagentMemberPublicTimingPromotesExactCut(t *testing.T) {
 	current := samples.load(revision, scope)
 	state := sessionview.State{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256}
 	snapshot := backend.ActivitySnapshot{CurrentState: "idle", ObservedAtMS: 200}
-	counted := current.timing.apply(&snapshot, owner, state)
-	if current.proof != proof || snapshot.StateSinceMS != 150 || counted ||
+	counted := current.timing.apply(&snapshot, owner, state, true)
+	if current.proof != proof || snapshot.StateSinceMS != 150 || counted != "" ||
 		current.timing.activity != empty.activity || empty.turn.CompletedAtMS != 0 {
 		t.Fatal("published public completion at the same cut did not reach Idle Activity")
 	}
@@ -336,7 +367,7 @@ func TestSnajpagentMemberPublicTimingPromotesExactCut(t *testing.T) {
 	state.Sequence++
 	state.End++
 	snapshot.StateSinceMS = 0
-	samples.load(revision, scope).timing.apply(&snapshot, owner, state)
+	samples.load(revision, scope).timing.apply(&snapshot, owner, state, true)
 	if snapshot.StateSinceMS != 0 {
 		t.Fatal("idle elapsed accepted an advancing cut")
 	}
@@ -365,11 +396,32 @@ func TestSnajpagentMemberPublicTimingPromotesExactCut(t *testing.T) {
 			state := sessionview.State{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256}
 			snapshot := backend.ActivitySnapshot{CurrentState: "idle", ObservedAtMS: 200}
 			current := samples.load(revision, scope)
-			current.timing.apply(&snapshot, owner, state)
+			current.timing.apply(&snapshot, owner, state, true)
 			if current.proof != proof || snapshot.StateSinceMS != test.since {
 				t.Fatalf("idle anchor = %d, want %d", snapshot.StateSinceMS, test.since)
 			}
 		})
 	}
 
+}
+
+func TestSnajpagentCountsRefreshSameCut(t *testing.T) {
+	turn := strings.Repeat("a", 32)
+	bound := history.Watermark{Sequence: 4, End: 640, SHA256: planDigest("member journal")}
+	prior := snajpagentHistoryTiming{owner: ownerlaunch.Owner{PID: 1}, bound: bound,
+		activeTurn: turn, observedAt: time.UnixMilli(1000), activity: history.TurnActivity{TurnID: turn, Messages: 1}}
+	newest := prior
+	newest.observedAt = time.UnixMilli(8000)
+	var grant snajpagentHistoryGrant
+	grant.rememberHistoryTiming(&prior)
+	grant.rememberHistoryTiming(&newest)
+	invalid := newest
+	invalid.observedAt = time.UnixMilli(9000)
+	invalid.activity.Messages++
+	grant.rememberHistoryTiming(&invalid)
+	grant.rememberHistoryTiming(&prior)
+	current := grant.timing.Load()
+	if current.observedAt != newest.observedAt || current.activity != newest.activity || prior.observedAt.UnixMilli() != 1000 {
+		t.Fatal("same-cut renewal lost the last compatible published sample")
+	}
 }

@@ -247,13 +247,13 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		t.Fatal("idle fixture does not admit Activity")
 	}
 	f.server.publishSnajpagentMemberActivity(sample, response, teamActivity{Address: selected.Address, Snapshot: &snapshot},
-		"0", got, false, context.Context.Err, nil)
+		"0", got, "", context.Context.Err, nil)
 	if response.Code != http.StatusOK || response.Result().Header.Get(snajpagentSendFrontierHeader) != want {
 		t.Fatalf("Idle snapshot and exact offer did not publish: %d", response.Code)
 	}
 	response = &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
 	f.server.publishSnajpagentMemberActivity(sample, response, teamActivity{Address: selected.Address, Snapshot: &snapshot},
-		"0", got, false, context.Context.Err, func(context.Context) bool { return false })
+		"0", got, "", context.Context.Err, func(context.Context) bool { return false })
 	if response.Code != http.StatusOK || response.Result().Header.Get(snajpagentSendFrontierHeader) != "" {
 		t.Fatal("late offer withdrawal changed Activity or published a frontier")
 	}
@@ -273,7 +273,7 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 	blocked := sampleOffer()
 	response = &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
 	f.server.publishSnajpagentMemberActivity(sample, response, teamActivity{Address: selected.Address, Snapshot: &snapshot},
-		"0", blocked, true, context.Context.Err, nil)
+		"0", blocked, snajpagentTurnCountsExact, context.Context.Err, nil)
 	unlockPeer()
 	unlockSelected()
 	if blocked != "" || roomCalls != 1 || response.Code != http.StatusOK ||

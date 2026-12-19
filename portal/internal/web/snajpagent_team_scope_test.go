@@ -415,8 +415,8 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 			snapshot.CurrentState, snapshot.CurrentTurnID = "working", turn
 			state.Active = true
 		}
-		counts := sample.apply(&snapshot, owner, state)
-		if counts != current.working || current.working && (snapshot.StartedAtMS != 100 || snapshot.ToolCalls != 2) ||
+		counts := sample.apply(&snapshot, owner, state, true)
+		if (counts == snajpagentTurnCountsExact) != current.working || current.working && (snapshot.StartedAtMS != 100 || snapshot.ToolCalls != 2) ||
 			!current.working && snapshot.StateSinceMS != 200 {
 			t.Fatal("sample did not match the selected owner's STATE")
 		}
@@ -428,7 +428,7 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 				t.Fatal("another peer's cursor was accepted")
 			}
 			other := backend.ActivitySnapshot{CurrentState: "working", ObservedAtMS: 350}
-			grant.memberTiming.load(roster.Revision, previousScope).timing.apply(&other, owner, state)
+			grant.memberTiming.load(roster.Revision, previousScope).timing.apply(&other, owner, state, true)
 			if other.StartedAtMS != 0 {
 				t.Fatal("previous member's sample reached the current activity")
 			}
@@ -494,7 +494,7 @@ func TestSnajpagentMemberActivityPublishesWithoutLateOffer(t *testing.T) {
 			CurrentState: "idle", StateSinceMS: 100, ObservedAtMS: 101,
 		}}
 		response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
-		server.publishSnajpagentMemberActivity(ctx, response, row, "0", offer, false, context.Context.Err, nil)
+		server.publishSnajpagentMemberActivity(ctx, response, row, "0", offer, "", context.Context.Err, nil)
 		var body struct{ Members []teamActivity }
 		if response.Code != http.StatusOK || response.flushes != 1 ||
 			response.Result().Header.Get(snajpagentSendFrontierHeader) != "" ||
@@ -510,7 +510,7 @@ func TestSnajpagentMemberActivityPublishesWithoutLateOffer(t *testing.T) {
 					t.Fatalf("withdrawn authority did not abort publication: %v", got)
 				}
 			}()
-			server.publishSnajpagentMemberActivity(ctx, response, row, "0", "withdrawn-offer", true,
+			server.publishSnajpagentMemberActivity(ctx, response, row, "0", "withdrawn-offer", snajpagentTurnCountsSampled,
 				func(context.Context) error { return sessionlaunch.ErrHeld }, nil)
 		}()
 		if response.Header().Get(snajpagentSendFrontierHeader) != "" || response.flushes != 0 || response.Body.Len() != 0 {
@@ -519,7 +519,7 @@ func TestSnajpagentMemberActivityPublishesWithoutLateOffer(t *testing.T) {
 
 		cancel()
 		response = &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
-		server.publishSnajpagentMemberActivity(ctx, response, row, "0", "canceled-offer", true, context.Context.Err, nil)
+		server.publishSnajpagentMemberActivity(ctx, response, row, "0", "canceled-offer", snajpagentTurnCountsExact, context.Context.Err, nil)
 		if response.Code != http.StatusServiceUnavailable || response.Result().Header.Get(snajpagentSendFrontierHeader) != "" {
 			t.Fatal("canceled publication did not withhold the offer")
 		}

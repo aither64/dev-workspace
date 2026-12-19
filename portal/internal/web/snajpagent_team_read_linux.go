@@ -121,13 +121,23 @@ func (timing *snajpagentMemberHistoryTiming) remember(revision uint64, scope str
 		sample.display = current.display
 		timing.samples[scope] = sample
 	} else if prior.owner == sample.timing.owner && prior.bound == sample.timing.bound &&
+		current.display == nil && sample.proof.matchesSelection(nil) {
+		current.timing = prior.refreshActiveCounts(sample.timing)
+		timing.samples[scope] = current
+	} else if prior.owner == sample.timing.owner && prior.bound == sample.timing.bound &&
 		current.display != nil && sample.proof.matchesSelection(current.display) {
 		// The first public Newest can replace a strict page at the same cut.
+		current.timing = prior.refreshActiveCounts(sample.timing)
+		if current.timing == prior && !current.proof.matchesSelection(current.display) && prior.activeTurn != "" {
+			strict := *prior
+			strict.activeTurn = ""
+			current.timing = &strict
+		}
 		current.proof = sample.proof
 		completed := sample.timing.turn
 		if prior.turn.CompletedAtMS == 0 && completed.CompletedAtMS > 0 &&
 			(prior.turn.TurnID == "" || prior.turn.TurnID == completed.TurnID && prior.turn.StartedAtMS == completed.StartedAtMS) {
-			enriched := *prior
+			enriched := *current.timing
 			enriched.turn = completed
 			current.timing = &enriched
 		}
@@ -366,7 +376,8 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 	var timing *snajpagentHistoryTiming
 	roleSHA256 := snajpagentHistoryForkRoleSHA256(request.fork)
 	if request.reader != "" && cursor == "" && roleSHA256 == "" {
-		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing, activity: services.historyActivity(request.reader)}
+		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing,
+			activity: services.historyActivity(request.reader), activeTurn: pinned.state.ActiveTurnID, observedAt: pinned.observedAt}
 	}
 	cursorKey := history.ProtectedPageCursorKey(runtime.key, request.fork, request.continuity)
 	reader, err := history.NewReader(history.View{Identity: identity, Conversation: request.ref, Status: "unknown", Watermark: pinned.bound,
@@ -679,10 +690,13 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		grant := runtime.memberHistoryGrant(op.config.Scope, proof.Caller.Session, op.Custody.Owner.InstanceID, false)
 		runtime.publication.RLock()
 		defer runtime.publication.RUnlock()
-		hasCounts := grant != nil && runtime.grants[op.config.Scope] == grant &&
-			grant.memberTiming.load(op.Roster.Revision, scopes[0]).timing.apply(&snapshot, owner, state)
+		var counts string
+		if grant != nil && runtime.grants[op.config.Scope] == grant {
+			current := grant.memberTiming.load(op.Roster.Revision, scopes[0])
+			counts = current.timing.apply(&snapshot, owner, state, current.proof.matchesSelection(current.display))
+		}
 		row.Snapshot = &snapshot
-		s.publishSnajpagentMemberActivity(ctx, w, row, attached, offer, hasCounts,
+		s.publishSnajpagentMemberActivity(ctx, w, row, attached, offer, counts,
 			func(ctx context.Context) error { return errors.Join(op.Check(ctx), peer(ctx)) },
 			func(ctx context.Context) bool {
 				if checkDirectory && !ownerlaunch.MatchesManagedAuthDirectory(s.config.SnajpagentNew.AuthDirectory, state.AuthDirectory) {
@@ -719,7 +733,7 @@ func snajpagentSampleMemberOffer(ctx context.Context, read func(context.Context)
 }
 
 func (s *Server) publishSnajpagentMemberActivity(ctx context.Context, w http.ResponseWriter, row teamActivity,
-	attached, offer string, hasCounts bool, recheck func(context.Context) error, checkOffer func(context.Context) bool,
+	attached, offer, counts string, recheck func(context.Context) error, checkOffer func(context.Context) bool,
 ) {
 	s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"members": []teamActivity{row}}, func(ctx context.Context) error {
 		if err := recheck(ctx); err != nil {
@@ -731,8 +745,8 @@ func (s *Server) publishSnajpagentMemberActivity(ctx context.Context, w http.Res
 		if offer != "" && (checkOffer == nil || checkOffer(ctx)) {
 			w.Header().Set(snajpagentSendFrontierHeader, offer)
 		}
-		if hasCounts {
-			w.Header().Set(snajpagentTurnCountsHeader, "1")
+		if counts != "" {
+			w.Header().Set(snajpagentTurnCountsHeader, counts)
 		}
 		return nil
 	})

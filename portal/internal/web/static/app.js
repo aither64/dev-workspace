@@ -55,7 +55,8 @@
       data[protectedControllerAttached] = response.headers.get("X-Workspace-Controller-Attached");
     }
     if (readTurnCounts && data && typeof data === "object") {
-      data[protectedTurnCounts] = response.headers.get("X-Workspace-Turn-Counts") === "1";
+      const proof = response.headers.get("X-Workspace-Turn-Counts");
+      data[protectedTurnCounts] = proof === "sampled" ? "sampled" : proof === "1";
     }
     if (readComposerFrontiers && data && typeof data === "object") {
       data[protectedComposerFrontiers] = {
@@ -3390,13 +3391,13 @@
       node.title = title;
       if (node !== counts) node.setAttribute("aria-label", title);
     };
-    return ({status, count, time, total, totalTitle, hidden, refreshing, teamWork, waiting}) => {
+    return ({status, count, countTitle, time, total, totalTitle, hidden, refreshing, teamWork, waiting}) => {
       work.classList.toggle("team-work", Boolean(teamWork));
       work.classList.toggle("waiting", Boolean(waiting));
       work.setAttribute("aria-busy", String(Boolean(refreshing)));
       work.hidden = Boolean(hidden);
       detail(label, status.label, status.detail);
-      detail(counts, count);
+      detail(counts, count, countTitle);
       detail(elapsed, time);
       duration.textContent = total;
       duration.title = totalTitle || "";
@@ -3404,7 +3405,7 @@
     };
   };
 
-  const hasProtectedTurnCounts = snapshot => snapshot?.[protectedTurnCounts] === true &&
+  const hasProtectedTurnCounts = snapshot => [true, "sampled"].includes(snapshot?.[protectedTurnCounts]) &&
     [snapshot.messages, snapshot.toolCalls].every(value => Number.isSafeInteger(value) && value >= 0);
 
   const needsIdleActivityTiming = snapshot => !snapshot || snapshot.currentState === "idle" &&
@@ -3442,7 +3443,8 @@
       badge.title = available && attached === "1" ? "Another client had input control at the last check." :
         available && attached === "0" ? "No other client had input control at the last check." : status.detail;
       const count = active && hasProtectedTurnCounts(snapshot) ? view.counts : "";
-      renderWork({status, count, time, total, totalTitle: available ? snapshot.coverageReason : ""});
+      const countTitle = count && snapshot[protectedTurnCounts] === "sampled" ? "Counts from the latest conversation update." : undefined;
+      renderWork({status, count, countTitle, time, total, totalTitle: available ? snapshot.coverageReason : ""});
       if (available) timer = browser.setTimeout(render, time ? 1000 : Math.max(1, budget - age + 1));
       return Boolean(available);
     };
@@ -3858,6 +3860,7 @@
     const repair = page.getElementById("repair-history");
     let threadID = "", newestStatus = "", sync = null;
     let historyRead = null, displayedFrontier = "", retryKind = "";
+    let newestRead = null, lastCountRefresh = -Infinity, countRefreshPending = false;
     let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, clearLimits = null, stop = null;
     let activeOffers = {}, queueView = null, activitySnapshot = null;
     const changedHistory = new Error("Conversation history changed");
@@ -3904,6 +3907,9 @@
     };
     const pauseHistoryReads = () => {
       newestApplied = false;
+      newestRead = null;
+      lastCountRefresh = -Infinity;
+      countRefreshPending = false;
       reads.pause();
       roomReads.pause();
       historyRead = roomRead = null;
@@ -4584,12 +4590,16 @@
         if (member) member.activity = snapshot;
         else activitySnapshot = snapshot;
         const completed = previous?.currentState === "working" && snapshot.currentState === "idle";
-        // A newly observed turn or a lost exact-cut count needs a fresh History
-        // sample. Consecutive unknown counts alone do not request more pages.
-        const needsCounts = turns && renderedPage && snapshot.currentState === "working" &&
-          /^[0-9a-f]{32}$/.test(snapshot.currentTurnId || "") && !hasProtectedTurnCounts(snapshot) &&
-          (previous?.currentTurnId !== snapshot.currentTurnId || hasProtectedTurnCounts(previous));
-        if (completed || needsCounts) {
+        if (previous?.currentTurnId !== snapshot.currentTurnId) lastCountRefresh = -Infinity;
+        const needsCounts = turns && !snapshot.stale && snapshot.currentState === "working" &&
+          /^[0-9a-f]{32}$/.test(snapshot.currentTurnId || "") &&
+          !(snapshot[protectedTurnCounts] === true && hasProtectedTurnCounts(snapshot));
+        if (completed) {
+          countRefreshPending = false;
+          sync?.scheduleRefresh(0);
+        } else if (needsCounts && !newestRead && Date.now() - lastCountRefresh >= 2 * refreshPolicy.activityActiveMs) {
+          lastCountRefresh = Date.now();
+          countRefreshPending = renderedPage;
           sync?.scheduleRefresh(0);
         }
         if (member) return;
@@ -4643,9 +4653,12 @@
       read: async signal => {
         if (!currentHistoryScope()) return null;
         const fence = newestFence.signal;
+        const read = {countRefresh: countRefreshPending};
+        countRefreshPending = false;
+        newestRead = read;
         try {
           const result = await readPage(AbortSignal.any([signal, fence]));
-          return {result, fence};
+          return {result, fence, countRefresh: read.countRefresh};
         } catch (error) {
           if (fence.aborted || signal.aborted || !currentHistoryScope()) return null;
           const denied = [401, 403, 404].includes(error.status);
@@ -4661,13 +4674,15 @@
             composer?.update();
           }
           throw error;
+        } finally {
+          if (newestRead === read) newestRead = null;
         }
       },
       apply: (reply, {isCurrent}) => {
         if (!reply || reply.fence.aborted || !currentHistoryScope()) return;
         try {
           applyPage(reply.result, isCurrent, "newest");
-          void updateRoom();
+          if (!reply.countRefresh) void updateRoom();
         } catch (error) {
           if (error === changedHistory) loseHistory(error.message);
           throw error;

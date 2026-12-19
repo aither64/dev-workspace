@@ -692,6 +692,7 @@ type snajpagentPinnedHistory struct {
 	idlePin       *ownerlaunch.JournalPin
 	activePin     *ownerlaunch.ActiveJournalPin
 	authDirectory sessionview.ManagedAuthDirectory
+	observedAt    time.Time
 }
 
 func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool, request snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
@@ -701,6 +702,7 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 	var err error
 	roleFork := snajpagentHistoryForkRoleSHA256(request.fork) != ""
 	liveTurns := request.reader != "" && request.paging && request.turns && !roleFork
+	observedAt := time.Now().Truncate(time.Millisecond)
 	if liveTurns {
 		pin, active, state, err = ownerlaunch.PinHistoryJournal(ctx, request.dotdir, request.executable, request.owner, request.cgroup)
 	} else {
@@ -725,7 +727,7 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 	pinned := snajpagentPinnedHistory{
 		bound:    history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256},
 		snapshot: snapshot, state: state, recheck: selected.Recheck, close: selected.Close, active: active != nil,
-		idlePin: pin, activePin: active, authDirectory: state.AuthDirectory,
+		idlePin: pin, activePin: active, authDirectory: state.AuthDirectory, observedAt: observedAt,
 	}
 	if active == nil {
 		pinned.observe = pin.RecheckState
@@ -2399,7 +2401,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			return source
 		}
 		return snajpagentHistoryTimingSource{Source: source, owner: custody.Owner, sample: &timing,
-			activity: services.historyActivity(readerExecutable)}
+			activity: services.historyActivity(readerExecutable), activeTurn: pinned.state.ActiveTurnID, observedAt: pinned.observedAt}
 	}
 	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound,
 		ForkRoleSHA256: roleSHA256},
