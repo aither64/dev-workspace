@@ -444,6 +444,11 @@ A confirmed zero hides that kind's indicator. `?` means the count is unknown;
 zero remains visible. Counts refresh while any session section is open. Reads
 pause when the page is hidden. Reading resource status does not reset inactivity or perform cleanup.
 
+On protected Snajpagent sessions with local resource sampling, **Resources**
+shows estimates for local processes and visible scratch files. The panel
+refreshes while visible. Byte totals use readable units and show the exact
+byte count on hover.
+
 **Team (N)** counts the lead plus all retained roster members except removed
 members. Idle, creating, failed and archived members remain part of the team.
 Utility watchers outside the roster do not contribute. A solo session shows
@@ -475,6 +480,11 @@ and an unknown count. The CLI and portal read status separately; a successful CL
 command does not clear a portal refresh failure.
 
 ## Repository comparisons
+
+On protected Snajpagent sessions, **Repositories** opens with the cards from
+the same inventory as its sidebar count. Review details load once the panel
+is visible. Reopening the panel keeps its cards in place while the page
+checks for changes if the list has expired or the count has changed.
 
 Visible repository cards load their histories independently, with at most two
 history requests in progress. Off-screen cards load when they approach the viewport.
@@ -1312,9 +1322,9 @@ require explicit Retry after repair.
 The paired reader can qualify an explicit ordinary Submit on an original
 fixed gateway Full team after a settled provider failure. The portal checks
 the prior Direct input at the exact idle journal boundary and accounts for
-the intervening controller generations. The operator chooses this delivery
-mode for a new plain message. Concurrent native work can cause the message
-to join a current turn or enter the native queue.
+the intervening controller generations. When this offer is available, click
+**Send** in the composer to submit a new plain message. Concurrent native
+work can cause the message to join a current turn or enter the native queue.
 
 The portal retains the ordinary receipt and reports the recorded outcome.
 After a lost response, Check delivery uses the original request on the same
@@ -2306,10 +2316,10 @@ and accepted turn. The read has a five-second total budget and at most four
 concurrent native probes. It does not load workers, poll GitHub, reconcile
 receipts or change monitor records.
 
-On an active protected snajpagent page, Resources requests the monitor status
-when opened or brought back into view. The current managed package has no
-compatible monitor producer, so a proved page shows the existing unsupported
-status. If that proof expires, monitor status is unavailable.
+In a protected Snajpagent session, open **Resources** and select **Clusters**,
+**Reservations** or **Monitors**. The first two tabs show this session’s
+cluster status and machine reservations. Only the selected tab requests
+updates. The current managed package has no monitor support.
 
 Pi records use the same projection for retained source, result and notification
 facts. Its utility lookup proves submission but cannot establish current
