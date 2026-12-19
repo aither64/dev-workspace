@@ -81,6 +81,7 @@ func (s *Server) readSnajpagentProtectedGoalObjective(ctx context.Context, grant
 		return "", nil, nil, err
 	}
 	opened.admission.InputSHA256 = inputSHA
+	opened.admission.TimerWakes = s.snajpagentTimerDisplayScope(lead, reader)
 	check := func(ctx context.Context) error {
 		current, err := services.openReader(ctx, executable)
 		currentWitness, witnessErr := readWitness(ctx)

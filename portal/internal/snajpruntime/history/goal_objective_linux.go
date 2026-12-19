@@ -56,7 +56,10 @@ func (p *HelperPool) ReadPublicGoalObjective(ctx context.Context, admission Publ
 			Status: row.Status, Parent: row.Parent, ReplacedBy: row.ReplacedBy},
 	}
 	return runHelper(ctx, helper, false, func(slot *helperSlot) (string, error) {
-		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+goalObjectiveRequestBytes)
+		if admission.TimerWakes && slot.child.timerWakes {
+			req.TimerWakes = 1
+		}
+		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+goalObjectiveRequestBytes+int(req.TimerWakes)*len(`,"timer_wakes":1`))
 		if err != nil {
 			return "", err
 		}
