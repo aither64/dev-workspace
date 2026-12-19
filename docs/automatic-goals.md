@@ -195,9 +195,9 @@ Reading settings never enables goals or starts work.
 
 A qualified Fork can copy the verified exchange and its goals. Unfinished
 goals start paused and usage and turn counts start at zero. The child has its
-own automation setting. When you fork a whole session, the portal applies
-your choice after it verifies the copied history and goals. If you omit
-the choice, automatic goals stay off. After a host restart, check
+own automation setting. When you fork a whole session in the portal,
+automatic goals start off in the child. To enable them, open the child’s
+**Settings → Automation** and select **Manage goals automatically**. After a host restart, check
 **Settings → Automation**. If the setting is pending, select **Retry change**
 to confirm it before sending new work.
 
