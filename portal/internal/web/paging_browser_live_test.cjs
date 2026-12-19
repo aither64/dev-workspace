@@ -705,6 +705,10 @@ async function checkPublicHistory(page, baseURL, slug) {
   await expect(draft).toHaveValue("Keep draft during History retry");
   await expect(send).toBeDisabled();
 
+  const fileID = "7".repeat(36);
+  const scopeForLinks = await page.locator("body").getAttribute("data-conversation-scope");
+  const file = {id: fileID, name: "fixture.txt", size: 12, state: "ready",
+    downloadUrl: `/uploads/s-${slug}/${fileID}/content?conversationScope=${scopeForLinks}`};
   for (const [label, rows, marker, httpStatus] of [
     ["missing header", finalRows, null, 200],
     ["untagged strict fallback", finalRows.map(closed), null, 200],
@@ -712,7 +716,12 @@ async function checkPublicHistory(page, baseURL, slug) {
     ["empty header", finalRows, "", 200],
     ["duplicate header", finalRows, "public-v1, public-v1", 200],
     ["turn claim", [{...assistant, turnId: turn, text: "Forged turn"}], "public-v1", 200],
-    ["attachments", [{...input, attachments: []}], "public-v1", 200],
+    ["empty attachments", [{...input, attachments: []}], "public-v1", 200],
+    ["empty input without files", [{...input, text: ""}], "public-v1", 200],
+    ["crossed file scope", [{...input, attachments: [{...file, downloadUrl: "/uploads/wrong/content"}]}], "public-v1", 200],
+    ["duplicate files", [{...input, attachments: [file, file]}], "public-v1", 200],
+    ["unexpected file fields", [{...input, attachments: [{...file, path: "/fixture/private"}]}], "public-v1", 200],
+    ["assistant files", [{...assistant, attachments: [file]}], "public-v1", 200],
     ["noncanonical ID", [{...assistant, itemId: `${turn}/01`}], "public-v1", 200],
     ["forged tool", [{...tool, text: "Forged tool"}], "public-v1", 200],
     ["forged summary", [{...tool, summary: "Unexpected details"}], "public-v1", 200],
@@ -2096,6 +2105,123 @@ async function checkProtectedPlan(page, baseURL, slug) {
   assert.equal(models, 1);
 }
 
+async function checkWorkingFileHistory(page, baseURL, slug, historyFirst) {
+  const workingInput = "event/15/input_received";
+  const threadId = "a".repeat(32), turnId = "b".repeat(32), frontier = "c".repeat(64);
+  const caption = historyFirst ? "" : "Compare the two fixture files";
+  const fileNames = ["first-fixture.txt", "second-fixture.txt"];
+  const projection = "X-Workspace-History-Projection";
+  const oldInput = {itemId: "event/4/input_received", kind: "userMessage", text: caption || "Older prompt"};
+  const oldAnswers = [0, 1].map(n => ({itemId: `${turnId}/${n}`, kind: "agentMessage", text: `Older answer ${n}`}));
+  const workingTool = {itemId: "event/17/tool_started", kind: "tool", text: "Tool started", summary: "Tool", activity: {}};
+  const submitted = Promise.withResolvers(), releaseReceipt = Promise.withResolvers();
+  let requests = 0, stage = "idle", requestBody;
+  const scopedFiles = scope => requestBody.attachmentIds.map((id, index) => ({
+    id, name: fileNames[index], size: 12, state: "ready",
+    downloadUrl: `/uploads/s-${slug}/${id}/content?conversationScope=${scope}`,
+  }));
+
+  page.setDefaultTimeout(5000);
+  await page.clock.install();
+  await page.route("**/activity", route => route.fulfill({json: {threadId,
+    currentState: stage === "idle" || stage === "sealed" ? "idle" : "working",
+    currentTurnId: stage === "idle" || stage === "sealed" ? "" : turnId, observedAtMs: Date.now()}}));
+  await page.route("**/message", async route => {
+    requests++;
+    requestBody = route.request().postDataJSON();
+    assert.equal(route.request().headers()["x-workspace-send-frontier"], frontier);
+    assert.equal(requestBody.message, caption);
+    assert.equal(requestBody.retry, false);
+    assert.equal(new Set(requestBody.attachmentIds).size, 2);
+    submitted.resolve();
+    await releaseReceipt.promise;
+    await route.fulfill({status: 202, json: {clientUserMessageId: requestBody.clientUserMessageId, turnId: "", steered: false}});
+  });
+  await page.route("**/thread/page**", route => {
+    const request = route.request(), scope = request.headers()["x-workspace-conversation-scope"];
+    const earlier = new URL(request.url()).searchParams.has("cursor");
+    const strict = stage === "held";
+    const closed = row => ({...row, turnId, turnStatus: "completed"});
+    let entries = earlier ? [oldInput] : oldAnswers;
+    if (strict) entries = entries.map(closed);
+    if (!earlier && (stage === "public" || stage === "sealed")) {
+      entries = [...entries, {itemId: workingInput, kind: "userMessage",
+        ...(caption ? {text: caption} : {}), attachments: scopedFiles(scope)}, workingTool];
+    }
+    const status = stage === "idle" || stage === "sealed" ? "idle" : "active";
+    return route.fulfill({headers: {[projection]: strict ? "strict-v1" : "public-v1",
+      ...(status === "idle" && !earlier ? {"X-Workspace-Send-Frontier": frontier} : {})},
+    json: {threadId, status, entries, hasOlder: !earlier, olderCursor: earlier ? null : "older-files"}});
+  });
+
+  const row = page.locator(`#transcript-entries .message.user[data-transcript-entry-key="${workingInput}"]`);
+  const preview = page.locator("#message-receipts .message-receipt");
+  const messagesTab = page.getByRole("tab", {name: "Messages", exact: true});
+  const refresh = async () => {
+    const pending = page.waitForResponse(response => response.url().endsWith("/thread/page"));
+    await page.clock.fastForward(300);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    assert.equal((await pending).status(), 200);
+  };
+  const expectFiles = async () => {
+    const scope = await page.locator("body").getAttribute("data-conversation-scope");
+    await expect(row).toHaveCount(1);
+    await expect(row.getByRole("link")).toHaveText(fileNames);
+    for (const [index, file] of scopedFiles(scope).entries()) {
+      await expect(row.getByRole("link").nth(index)).toHaveAttribute("href", file.downloadUrl);
+    }
+    if (caption) await expect(row).toContainText(caption);
+  };
+
+  await page.goto(`${baseURL}/${slug}/`);
+  await messagesTab.click();
+  const send = page.getByRole("button", {name: "Send", exact: true});
+  await page.getByRole("textbox", {name: "Message"}).fill(caption);
+  await page.locator('#message-form input[type="file"]').setInputFiles(fileNames.map(name => ({
+    name, mimeType: "text/plain", buffer: Buffer.from("Fixture data"),
+  })));
+  await expect(send).toBeEnabled();
+  await send.click();
+  await submitted.promise;
+  await expect(preview.locator("span")).toHaveText(caption ? `${caption}\n2 files` : "2 files");
+  await expect(row).toHaveCount(0);
+  const acceptance = page.waitForResponse(response => response.url().endsWith("/message"));
+  if (!historyFirst) {
+    stage = "held";
+    releaseReceipt.resolve();
+    assert.equal((await acceptance).status(), 202);
+    await refresh();
+    await expect(preview).toHaveAttribute("data-receipt-state", "accepted");
+    await expect(page.locator("#transcript-entries .message.agent")).toHaveText(oldAnswers.map(entry => entry.text));
+    await expect(row).toHaveCount(0);
+  }
+  await page.getByRole("tab", {name: "Activity", exact: true}).click();
+  stage = "public";
+  await refresh();
+  await expect(page.locator("#transcript-entries .message")).toHaveText("Tool started");
+  await expect(row).toHaveCount(0);
+  await expect(preview).toHaveCount(1);
+  await messagesTab.click();
+  await expectFiles();
+  await expect(preview).toHaveCount(0);
+  if (historyFirst) {
+    releaseReceipt.resolve();
+    assert.equal((await acceptance).status(), 202);
+    await expect(page.locator("#message-uploads .codex-attachment")).toHaveCount(0);
+    await expect(preview).toHaveCount(0);
+  }
+  await page.getByRole("button", {name: "Load older"}).click();
+  await expect(page.locator(`[data-transcript-entry-key="${oldInput.itemId}"]`)).toHaveCount(1);
+  await expectFiles();
+  await page.reload();
+  await expectFiles();
+  stage = "sealed";
+  await refresh();
+  await expectFiles();
+  await expect(preview).toHaveCount(0);
+  assert.equal(requests, 1);
+}
+
 async function checkFileDelivery(page, baseURL, slug) {
   const requests = [];
   page.on("request", request => {
@@ -2278,6 +2404,11 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     }
     if (protectedSlug && process.argv[4] === "direct-files") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
+      for (const historyFirst of [false, true]) {
+        const workingPage = await browser.newPage({ignoreHTTPSErrors: true});
+        try { await checkWorkingFileHistory(workingPage, baseURL, protectedSlug, historyFirst); }
+        finally { await workingPage.close(); }
+      }
       await checkFileDelivery(page, baseURL, protectedSlug);
       return;
     }

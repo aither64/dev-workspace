@@ -4122,13 +4122,27 @@
       /^event\/[1-9][0-9]*\/tool_finished$/.test(entry.itemId) && entry.text === "Tool finished";
     const openToolEntry = entry => entry?.kind === "tool" && validToolEntry(entry) &&
       /^[0-9a-f]{32}$/.test(entry.turnId) && entry.turnStatus === undefined;
-    const validPublicEntry = entry => {
+    const validHistoryAttachments = entry => entry.attachments === undefined ||
+      (firstInput(entry) && Array.isArray(entry.attachments) && entry.attachments.length <= 50 &&
+        entry.attachments.every(file => file && typeof file.id === "string" &&
+          /^[0-9a-f-]{36}$/.test(file.id) && typeof file.name === "string" &&
+          Number.isSafeInteger(file.size) && file.size >= 0 && file.state === "ready" &&
+          file.downloadUrl === `/uploads/s-${slug}/${file.id}/content?conversationScope=${scope}` &&
+          file.deleteUrl === undefined && file.references === undefined));
+    const validPublicEntry = (entry, leadFiles = false) => {
       const tool = entry?.kind === "tool";
       if (!entry || typeof entry.itemId !== "string" ||
           Object.keys(entry).some(key => key !== "itemId" && key !== "kind" && key !== "text" && key !== "timestamp" && key !== "html" &&
-            !(tool && (key === "summary" || key === "activity"))) ||
+            !(tool && (key === "summary" || key === "activity")) &&
+            !(leadFiles && key === "attachments" && firstInput(entry))) ||
           (entry.text !== undefined && typeof entry.text !== "string")) return false;
-      if (firstInput(entry)) return true;
+      if (firstInput(entry)) {
+        const files = entry.attachments;
+        if (files === undefined) return Boolean(entry.text);
+        return validHistoryAttachments(entry) && files.length > 0 &&
+          new Set(files.map(file => file.id)).size === files.length &&
+          files.every(file => Object.keys(file).every(key => ["id", "name", "size", "state", "downloadUrl"].includes(key)));
+      }
       if (entry.kind === "userMessage") return typeof entry.text === "string" && entry.text.length > 0 &&
         /^event\/[1-9][0-9]*\/steering_added$/.test(entry.itemId);
       if (entry.kind === "agentMessage") return /^[0-9a-f]{32}\/(0|[1-9][0-9]*)$/.test(entry.itemId);
@@ -4140,13 +4154,7 @@
       if (!entry || (entry.text !== undefined && typeof entry.text !== "string") ||
         !/^[0-9a-f]{32}$/.test(entry.turnId) ||
         (entry.turnStatus !== undefined && !["completed", "interrupted"].includes(entry.turnStatus))) return false;
-      if (entry.attachments !== undefined && (entry.kind !== "userMessage" ||
-        !/^event\/[1-9][0-9]*\/input_received$/.test(entry.itemId) || !Array.isArray(entry.attachments) ||
-        entry.attachments.length > 50 || entry.attachments.some(file => !file ||
-          !/^[0-9a-f-]{36}$/.test(file.id) || typeof file.name !== "string" ||
-          !Number.isSafeInteger(file.size) || file.size < 0 || file.state !== "ready" ||
-          file.downloadUrl !== `/uploads/s-${slug}/${file.id}/content?conversationScope=${scope}` ||
-          file.deleteUrl !== undefined || file.references !== undefined))) return false;
+      if (!validHistoryAttachments(entry)) return false;
       switch (entry.kind) {
         case "userMessage":
           return /^(event\/[1-9][0-9]*\/(input_received|future_turn_queued|future_turn_edited|steering_added)|fork\/[0-9a-f]{32}\/user)$/.test(entry.itemId);
@@ -4220,7 +4228,7 @@
           (!paging && (result.hasOlder || result.entries.length !== 2)) ||
           (turns && result.entries.length > 100) ||
           (projection != null && ((!projected && !strict) || !paging || !turns || result.assistantPreview !== undefined)) ||
-          (projected ? result.entries.some(entry => !validPublicEntry(entry)) ||
+          (projected ? result.entries.some(entry => !validPublicEntry(entry, true)) ||
             new Set(result.entries.map(entry => entry.itemId)).size !== result.entries.length :
           turns ? !firstActiveInput && !validTurnEntries(result.entries, result.threadId) :
             !result.entries.length || result.entries.length % 2 !== 0 ||
