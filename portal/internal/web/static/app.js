@@ -2138,7 +2138,7 @@
     return offset < end;
   };
 
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, frontier, composerOffers, consume, refresh, uploadClient, memberDirect = false}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, hasNewest = () => true, frontier, composerOffers, consume, refresh, uploadClient, memberDirect = false}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -2189,6 +2189,7 @@
     const previewScopes = new Map();
     const canPreview = () => receipts && form && key && currentScope() && ownsScope() &&
       (key !== leadKey || !form.hasAttribute("data-protected-member-form"));
+    const inputReady = () => hasNewest() && (!canPreview() || previewScopes.get(key)?.cut != null);
     const previewState = () => {
       if (!previewScopes.has(key)) previewScopes.set(key, {cut: null, matched: 0n, rows: []});
       return previewScopes.get(key);
@@ -2201,9 +2202,9 @@
       if (rows === renderedRows && id === renderedAttempt && status === renderedNotice && checking === renderedChecking) return;
       renderedRows = rows; renderedAttempt = id; renderedNotice = status; renderedChecking = checking;
       const visible = (rows || []).filter(row => !row.observed && (!row.restored || checking && row.original.id === id));
-      receipts.replaceChildren(...visible.map(({original}) => {
+      receipts.replaceChildren(...visible.map(({original, match}) => {
         const files = original.attachmentIds?.length || 0;
-        const text = [original.message, files ? `${files} ${files === 1 ? "file" : "files"}` : ""].filter(Boolean).join("\n");
+        const text = [match?.text ?? original.message, files ? `${files} ${files === 1 ? "file" : "files"}` : ""].filter(Boolean).join("\n");
         const pending = original.id === id;
         const state = pending ? "sending" : "accepted";
         const label = pending && status ? status : messageReceiptLabel({state}, "snajpagent");
@@ -2221,7 +2222,7 @@
     const settlePreview = (original, sent) => {
       const state = previewScopes.get(key);
       if (!state) return;
-      state.rows = state.rows.filter(row => row.original.id !== original.id || sent && !row.observed && row.after !== null);
+      state.rows = state.rows.filter(row => row.original.id !== original.id || sent && !row.observed && !row.restored);
     };
     const observeNewest = entries => {
       if (!canPreview()) return;
@@ -2243,16 +2244,27 @@
         if (sequence <= state.matched) continue;
         if (entry.attachments != null && !Array.isArray(entry.attachments)) continue;
         const files = entry.attachments?.map(file => file?.id);
-        const index = state.rows.findIndex(({original, after, observed}) => !observed && after !== null && sequence > after &&
+        const index = state.rows.findIndex(({original, after, match}) => !match && after !== null && sequence > after &&
           (original.delivery === "steer" ? kind === "steering_added" && (!entry.turnId || entry.turnId === original.turn) : kind === "input_received") &&
           sameAttemptAttachments(original.attachmentIds, files) &&
           (original.message === (entry.text || "") || typeof entry.text === "string" && matchesMaskedReceiptText(original.message, entry.text)));
         if (index < 0) continue;
         state.matched = sequence;
-        const row = state.rows[index];
-        state.rows = state.rows.filter((_, position) => position !== index);
-        if (row.original.id === attempt?.id) state.rows.push({...row, observed: true});
+        state.rows = state.rows.map((row, position) => position === index ?
+          {...row, match: {itemId: entry.itemId, text: entry.text || ""}} : row);
       }
+      renderPreviews();
+    };
+    const reconcileVisible = rows => {
+      if (!rows.length) return;
+      const state = canPreview() && previewScopes.get(key);
+      if (!state?.rows.some(row => row.match && !row.observed)) return;
+      const visible = new Set(rows.filter(({entry}) => entry.kind === "userMessage").map(({entry}) => entry.itemId));
+      if (!state.rows.some(row => row.match && !row.observed && visible.has(row.match.itemId))) return;
+      state.rows = state.rows.flatMap(row => {
+        if (!row.match || row.observed || !visible.has(row.match.itemId)) return [row];
+        return row.original.id === attempt?.id ? [{...row, observed: true}] : [];
+      });
       renderPreviews();
     };
     const clearPreviews = () => {
@@ -2289,7 +2301,7 @@
         textarea.required = count === 0;
         renderComposerActions(send, queue, {
           steering: Boolean(offers.steer),
-          sendEnabled: available && (offers.steer ? count === 0 : Boolean(direct)) &&
+          sendEnabled: available && inputReady() && (offers.steer ? count === 0 : Boolean(direct)) &&
             Boolean(text || count) && uploads?.ready() !== false,
           queueVisible: Boolean(offers.followUp),
           queueEnabled: available && count === 0 && Boolean(text && offers.followUp),
@@ -2316,6 +2328,7 @@
       const text = plan ? "Implement the plan." : mutation ? freshText(mutation.message) : freshText(draft);
       const ids = mutation || plan ? [] : uploads?.ready() ? uploads.ids() : [];
       if (!retry && (!form || !token(selection) || text === null ||
+          !mutation && !plan && delivery !== "followUp" && !inputReady() ||
           delivery && (uploads?.count() || !text) ||
           !mutation && !plan && ((!text && !ids.length) || uploads?.ready() === false) ||
           mutation?.action === "edit" && !text)) return;
@@ -2444,7 +2457,7 @@
     };
     leadUploads();
     update();
-    return {update, pause, selectTarget, observeNewest, clearPreviews, mutateQueue: mutation => submit(false, "", mutation),
+    return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, mutateQueue: mutation => submit(false, "", mutation),
       implementPlan: plan => submit(false, "", null, plan)};
   };
 
@@ -4369,6 +4382,7 @@
       if (nodes.length !== entries.children.length || nodes.some((node, i) => entries.children[i] !== node)) {
         entries.replaceChildren(...nodes);
       }
+      composer?.reconcileVisible(historyRows);
     };
     if (transcript) {
       transcript.tabIndex = 0;
@@ -4509,10 +4523,10 @@
         }
       }
       if (!isCurrent() || !currentHistoryScope()) return;
+      if (kind === "newest") composer?.observeNewest([...result.entries, ...tools]);
       renderRows(changed, reset);
       if (kind === "newest") {
         renderedPage = true;
-        composer?.observeNewest([...result.entries, ...tools]);
         if ((views.get(filter) || allView).follows) follow();
         else updateOutput();
       }
@@ -4771,6 +4785,7 @@
         });
       composer = mountProtectedDirectComposer({
         page, browser, client, assets, key: directKey, currentScope: current, ownsScope: () => !retired && boundScope(), uploadClient, memberDirect: memberDirectKeys.size > 0,
+        hasNewest: () => renderedPage,
         frontier: () => member ? memberFrontier : displayedFrontier,
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
         consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh,

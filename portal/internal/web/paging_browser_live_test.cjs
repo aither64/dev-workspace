@@ -1467,6 +1467,8 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   const calls = [];
   await page.clock.install();
   let secondDelivered = false, deliveredPages = 0;
+  const firstSecondHistory = Promise.withResolvers(), deliveredSecondHistory = Promise.withResolvers();
+  const maskedSecondMessage = "Only <redacted:secret> member";
   const memberDelivery = () => ({
     sent: Promise.withResolvers(), delayed: Promise.withResolvers(), receipt: Promise.withResolvers(),
   });
@@ -1478,20 +1480,24 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   await page.route("**/activity", route => route.fulfill({json: activity(lead)}));
   await page.route("**/queue", route => route.fulfill({json: []}));
   const member = request => new URL(request.url()).searchParams.get("member");
-  await page.route("**/team-thread?**", route => {
+  await page.route("**/team-thread?**", async route => {
     const address = member(route.request());
     const transcript = history(scopes[address], "unknown");
     if (address === "implementer1") {
-      const turnId = "4".repeat(32), turnStatus = "completed";
+      const priorTurn = "3".repeat(32), turnId = "4".repeat(32), turnStatus = "completed";
       transcript.entries = [
-        {itemId: turnId + "/0", kind: "agentMessage", text: "Prior second member reply", turnId, turnStatus},
+        {itemId: "event/3/input_received", kind: "userMessage", text: "Only second member", turnId: priorTurn, turnStatus},
+        {itemId: priorTurn + "/0", kind: "agentMessage", text: "Prior second member reply", turnId: priorTurn, turnStatus},
       ];
       if (secondDelivered) {
         deliveredPages++;
         transcript.entries.push(
-          {itemId: "event/5/input_received", kind: "userMessage", text: "Only second member", turnId, turnStatus},
+          {itemId: "event/5/input_received", kind: "userMessage", text: maskedSecondMessage, turnId, turnStatus},
           {itemId: turnId + "/1", kind: "agentMessage", text: "Reply from second member", turnId, turnStatus},
         );
+        await deliveredSecondHistory.promise;
+      } else {
+        await firstSecondHistory.promise;
       }
     }
     return route.fulfill({json: {member: address, transcript}});
@@ -1523,6 +1529,7 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   const picker = page.locator("#codex-member"), editor = page.locator("#message-form textarea");
   const send = page.getByRole("button", {name: "Send", exact: true}), check = page.locator("#message-check-delivery");
   const preview = page.locator("#message-receipts .message-receipt span");
+  const selectFilter = name => page.locator(`#transcript-filters [data-transcript-filter="${name}"]`).evaluate(button => button.click());
   await editor.fill("Lead draft");
   await picker.selectOption("implementer0");
   await expect(editor).toHaveValue("");
@@ -1542,20 +1549,40 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   });
   await page.clock.runFor(1);
   await expect(editor).toHaveValue("");
-  await expect(page.getByText("Prior second member reply", {exact: true})).toBeVisible();
+  await expect(page.locator("#codex-status")).toHaveText("Idle");
   await expect(preview).toHaveCount(0);
   await expect(check).toBeHidden();
   await editor.fill("Only second member");
-  firstMemberDelivery.delayed.resolve();
+  await expect(send).toBeDisabled();
+  await editor.evaluate(input => input.form.requestSubmit());
   await expect(editor).toHaveValue("Only second member");
+  await expect(check).toBeHidden();
+  assert.equal(calls.length, 1, "Activity alone cannot submit before the first scoped Newest");
+  firstSecondHistory.resolve();
+  await expect(page.getByText("Prior second member reply", {exact: true})).toBeVisible();
+  firstMemberDelivery.delayed.resolve();
+  await selectFilter("team");
   await expect(send).toBeEnabled();
   await send.evaluate(button => button.click());
   await expect(editor).toHaveValue("");
   await expect(preview).toHaveText("Only second member");
   await page.clock.runFor(1);
+  await expect.poll(() => deliveredPages).toBe(1);
+  await expect(preview).toHaveText("Only second member");
+  deliveredSecondHistory.resolve();
+  await expect(preview).toHaveText(maskedSecondMessage);
+  await expect(page.getByText("Reply from second member", {exact: true})).toHaveCount(0);
+  await selectFilter("sessions");
+  await expect(preview).toHaveText(maskedSecondMessage);
+  await expect(page.getByText("Reply from second member", {exact: true})).toHaveCount(0);
+  await selectFilter("messages");
   await expect(page.getByText("Reply from second member", {exact: true})).toBeVisible();
+  await expect(page.locator("#transcript .message.user")).toHaveText(["Only second member", maskedSecondMessage]);
   await expect(preview).toHaveCount(0);
   assert.equal(deliveredPages, 1, "the receipt coalesces one Newest");
+  await selectFilter("team");
+  await expect(preview).toHaveCount(0);
+  await selectFilter("messages");
   await page.clock.resume();
   await picker.selectOption("lead");
   await expect(editor).toHaveValue("Lead draft");
