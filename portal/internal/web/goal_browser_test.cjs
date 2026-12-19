@@ -1067,17 +1067,27 @@ test("protected Settings and goal placement matches the session workflow", {skip
       page.setDefaultTimeout(5000);
       const scope = "a".repeat(64), goalID = "0".repeat(31) + "1", secondID = "0".repeat(31) + "2";
       const operations = [], policyChanges = [], goals = [], reads = [];
-      let providerReads = 0, modelReads = 0, policyReads = 0, retireGoals = false;
+      let providerReads = 0, modelReads = 0, policyReads = 0, retireGoals = false, activityOffset = 0;
+      const advanceActivity = async () => {
+        activityOffset += 35_000;
+        await page.clock.fastForward(35_000);
+      };
       let finishFirstObjective;
-      let idle = false, auto = false, selection = {revision: "settings-revision", providerId: "pool", inherited: false,
+      let idle = false, auto = false, working = true, selection = {revision: "settings-revision", providerId: "pool", inherited: false,
         defaultProviderId: "", model: "primary-model", reasoningEffort: "high", choices: [{id: "pool", label: "Gateway"}]};
       let rows = [goalID, secondID].map(id => ({id, status: "active", revision: "1", locked: false, turns: "0", parent: null, replacedBy: null}));
-      rows[1] = {...rows[1], parent: goalID, accounting: {tokenBudget: "500", tokensUsed: "120", activeMs: "30000"}};
+      rows[1] = {...rows[1], status: "blocked", parent: goalID, accounting: {tokenBudget: null, tokensUsed: "0", activeMs: "0"}};
+      await page.clock.install();
       await page.route("**/codex/conversations/parity-fixture/**", async route => {
         const request = route.request(), url = new URL(request.url()), method = request.method();
         assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
         const operation = url.pathname.split("/parity-fixture/")[1];
         switch (operation) {
+          case "activity": {
+            const observedAtMs = Date.now() + activityOffset;
+            return route.fulfill({json: {currentState: working ? "working" : "idle", observedAtMs,
+              stateSinceMs: observedAtMs, coverageComplete: true, currentTurnId: working ? "d".repeat(32) : ""}});
+          }
           case "worker-provider":
             if (method === "GET") {
               providerReads++;
@@ -1104,21 +1114,22 @@ test("protected Settings and goal placement matches the session workflow", {skip
             if (retireGoals) return route.fulfill({status: 404, json: {code: "conversation_scope_retired"}});
             if (method === "POST") {
               goals.push(request.postDataJSON());
-              rows = rows.map(row => row.id === secondID ? {...row, status: "paused"} : row);
-              return route.fulfill({json: {id: secondID, scope: "goal-revision"}});
+              const {id} = goals.at(-1);
+              rows = rows.map(row => row.id === id ? {...row, status: "paused"} : row);
+              return route.fulfill({json: {id, scope: "goal-revision"}});
             }
             reads.push(url.searchParams);
             if (url.searchParams.has("field")) {
               const {scope, id, field} = Object.fromEntries(url.searchParams);
               assert.equal(scope, "goal-revision");
               assert.equal(field, "objective");
-              if (id === goalID) {
+              if (id === goalID && !finishFirstObjective) {
                 await new Promise(resolve => { finishFirstObjective = resolve; });
                 await route.fulfill({json: {scope, id, field, value: "Obsolete fixture objective"}}).catch(() => {});
                 return;
               }
-              assert.equal(id, secondID);
-              if (rows[1].status === "paused") return route.fulfill({status: 503, json: {error: "Hidden diagnostic"}});
+              assert.ok(id === goalID || id === secondID);
+              if (rows.find(row => row.id === id).status === "paused") return route.fulfill({status: 503, json: {error: "Hidden diagnostic"}});
               return route.fulfill({json: {scope, id, field, value: "Verify the fixture <img src=x>"}});
             }
             return route.fulfill({json: {scope: "goal-revision", goals: rows, next: null}});
@@ -1173,7 +1184,10 @@ test("protected Settings and goal placement matches the session workflow", {skip
       const goalDialog = page.getByRole("dialog", {name: "Goals"});
       const objective = page.locator("#goal-objective");
       const goalChoice = goalDialog.getByRole("combobox", {name: "Goal", exact: true});
-      await expect(goalChoice.locator("option")).toHaveText(["Goal 1 · Active", "Goal 2 · Active"]);
+      await expect(goalChoice.locator("option")).toHaveText(["Goal 1 · Active", "Goal 2 · Blocked"]);
+      await expect(goalDialog.locator("#goal-details").locator("dd")).toHaveText([
+        "Active", "Token usage unknown", "Token budget unknown", "Active time unknown",
+      ]);
       await expect.poll(() => reads.length).toBe(2);
       assert.deepEqual(Object.fromEntries(reads[0]), {view: "directory", accounting: "true"});
       assert.equal(reads[1].get("id"), goalID);
@@ -1186,19 +1200,51 @@ test("protected Settings and goal placement matches the session workflow", {skip
         "Status", "Token usage", "Token budget", "Time spent", "Parent goal",
       ]);
       await expect(goalDialog.locator("#goal-details").locator("dd")).toHaveText([
-        "Active", "120 tokens used", "500 tokens", "Active for 30 seconds", "Goal 1",
+        "Blocked", "0 tokens used", "No goal token budget", "Active for 0 seconds", "Goal 1",
       ]);
       await expect(goalDialog).not.toContainText(goalID);
       await expect(goalDialog).not.toContainText(secondID);
-      await expect(goalDialog.getByRole("button", {name: "Set goal"})).toBeEnabled();
-      await expect(goalDialog.getByRole("button", {name: "Edit", exact: true})).toBeEnabled();
-      await expect(goalDialog.getByRole("button", {name: "Clear", exact: true})).toBeEnabled();
-      await goalDialog.getByRole("button", {name: "Pause", exact: true}).click();
-      await expect(goalDialog.getByRole("button", {name: "Resume", exact: true})).toBeEnabled();
+      const [set, edit, resume, clear, save, pause] = ["set", "edit", "resume", "clear", "save", "pause"]
+        .map(action => goalDialog.locator(`#goal-${action}`));
+      const hint = goalDialog.locator("#goal-idle-hint");
+      await expect(page.locator("#codex-work")).toBeVisible();
+      await expect(page.locator("#codex-work-label")).toHaveText("Working");
+      await expect(hint).toHaveText("The conversation is still running. You can resume this goal when it finishes.");
+      await expect(hint).toBeVisible();
+      for (const control of [set, edit, resume, clear]) {
+        await expect(control).toBeDisabled();
+        await control.dispatchEvent("click");
+      }
+      await expect(goalDialog.locator("#goal-edit-form")).toBeHidden();
+      assert.deepEqual(goals, []);
+      await expect(goalDialog.locator("#goal-close")).toBeEnabled();
+
+      working = false;
+      await advanceActivity();
+      for (const control of [set, edit, resume, clear]) await expect(control).toBeEnabled();
+      await expect(hint).toBeHidden();
+      await edit.click();
+      const draft = goalDialog.locator("#goal-draft");
+      await draft.fill("Unsaved fixture draft");
+      await expect(save).toBeEnabled();
+      working = true;
+      await advanceActivity();
+      await expect(save).toBeDisabled();
+      await save.press("Enter");
+      await goalDialog.locator("#goal-edit-form").evaluate(form => form.requestSubmit());
+      await expect(draft).toHaveValue("Unsaved fixture draft");
+      assert.deepEqual(goals, []);
+      await goalDialog.locator("#goal-edit-cancel").click();
+
+      await goalChoice.selectOption(goalID);
+      await expect(objective).toHaveText("Verify the fixture <img src=x>");
+      await expect(pause).toBeEnabled();
+      await pause.click();
+      await expect(resume).toBeDisabled();
       await expect(objective).toHaveText("Objective unavailable.");
       await expect(goalDialog.locator("#goal-details").locator("dd").first()).toHaveText("Paused");
       await expect(goalDialog).not.toContainText("Hidden diagnostic");
-      assert.deepEqual(goals, [{action: "pause", id: secondID, scope: "goal-revision"}]);
+      assert.deepEqual(goals, [{action: "pause", id: goalID, scope: "goal-revision"}]);
       await page.locator("#goal-close").click();
       await expect(objective).toHaveText("");
       // Exercise the permitted field before visibility loss retires its grant.

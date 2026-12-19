@@ -153,7 +153,7 @@ func TestProtectedSettingsAndGoalPlacement(t *testing.T) {
 		mode := r.URL.Query().Get("mode")
 		data := pageData{
 			Session:       &session.Summary{Manifest: session.Manifest{Slug: "parity-fixture"}, Lifecycle: "active"},
-			ProtectedLead: true, ProtectedPaging: true, ProtectedNavigation: true,
+			ProtectedLead: true, ProtectedPaging: true, ProtectedNavigation: true, ProtectedActivity: true,
 			SessionBackend: "snajpagent", ProtectedSend: true, ProtectedDirectKey: strings.Repeat("d", 64),
 			ConversationScope: strings.Repeat("a", 64), MaxMessageBytes: session.MaxMessageBytes,
 			GoalReadSupported: true, GoalWriteSupported: mode != "readonly", GoalPolicySupported: mode != "readonly",
