@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
 )
@@ -143,11 +145,19 @@ func (s *Server) snajpagentInitialHistoryClaim(lead *snajpagentHistoryLead, inpu
 func snajpagentDirectHistoryClaim(ctx context.Context, store *inputdelivery.ManagedStore, lead *snajpagentHistoryLead,
 	owner ownerlaunch.Owner, proved history.Row,
 ) uploads.HistoryClaim {
-	ref := lead.audience.handle.Conversation
-	input := proved.Input
-	claim := inputdelivery.ManagedClaim{SessionID: owner.SessionID, InstanceID: owner.InstanceID, RequestID: input.Request}
+	claim := inputdelivery.ManagedClaim{SessionID: owner.SessionID, InstanceID: owner.InstanceID, RequestID: proved.Input.Request}
 	row, err := store.Claimed(ctx, claim)
-	if err != nil || row.Retired || !row.InputIssued ||
+	if err != nil {
+		return uploads.HistoryClaim{}
+	}
+	return snajpagentDirectHistoryClaimOf(lead, owner, proved, claim, row)
+}
+
+func snajpagentDirectHistoryClaimOf(lead *snajpagentHistoryLead, owner ownerlaunch.Owner, proved history.Row,
+	claim inputdelivery.ManagedClaim, row inputdelivery.ManagedAttempt,
+) uploads.HistoryClaim {
+	ref, input := lead.audience.handle.Conversation, proved.Input
+	if row.Claim == nil || *row.Claim != claim || row.Retired || !row.InputIssued ||
 		row.Key.Kind != inputdelivery.ManagedDirect || row.Key.Session != ref.Session ||
 		row.Key.Member != ref.Member || row.Key.Conversation != ref.Incarnation ||
 		input.Sequence == 0 || row.Intent.Frontier.Sequence != input.Sequence-1 {
@@ -185,6 +195,100 @@ func snajpagentDirectHistoryClaim(ctx context.Context, store *inputdelivery.Mana
 		ScopeID: detail.Files.Scope, Kind: "send", Attempt: row.Key.ExternalID, ItemID: proved.ID,
 		TextSHA256: detail.Files.CaptionSHA256, Wire: row.Intent.Wire, FileIDs: detail.Files.IDs,
 	}
+}
+
+type snajpagentPublicAttachments struct {
+	setup []history.PublicDisplayPrivateInput
+	rows  map[string][]backend.Attachment
+	check func(context.Context) error
+}
+
+func (s *Server) openSnajpagentPublicAttachments(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
+	store *inputdelivery.ManagedStore, inputs map[uint64]snajpagentPublicInput, attached map[uint64]inputdelivery.ManagedAttempt,
+) (snajpagentPublicAttachments, error) {
+	if len(attached) == 0 {
+		return snajpagentPublicAttachments{}, nil
+	}
+	download := s.snajpagentDirectFileChecks(lead, s.snajpagentHistory.services.protected).download
+	installed := s.config.SnajpagentNew
+	if download == nil || s.uploadStore == nil || lead.transition == nil || installed == nil || installed.CheckOperator == nil {
+		return snajpagentPublicAttachments{}, errSnajpagentPublicHistoryDelivery
+	}
+	ref := grant.audience.handle.Conversation
+	ordered := make([]uint64, 0, len(attached))
+	for seq := range attached {
+		ordered = append(ordered, seq)
+	}
+	slices.Sort(ordered)
+	claims := make([]uploads.HistoryClaim, len(ordered))
+	for i, seq := range ordered {
+		input := inputs[seq]
+		row := history.Row{ID: fmt.Sprintf("event/%d/input_received", seq), Input: history.ProtectedTurnInput{
+			Sequence: seq, Request: input.claim.RequestID, PrivateInputSHA256: input.privateSHA256,
+		}}
+		claims[i] = snajpagentDirectHistoryClaimOf(lead, lead.custody.Owner, row, input.claim, attached[seq])
+		if claims[i].ScopeID == "" {
+			return snajpagentPublicAttachments{}, errSnajpagentPublicHistoryDelivery
+		}
+	}
+	catalog := uploads.Backend{Store: s.uploadStore, BaseURL: "/uploads/s-" + ref.Session.Slug, ConversationScope: grant.scope}
+	read := func(ctx context.Context) ([]uploads.HistoryAttachments, error) {
+		if installed.CheckOperator(ctx) != nil || download(ctx) != nil {
+			return nil, sessionlaunch.ErrHeld
+		}
+		return catalog.ReadHistoryClaims(ctx, ref.Session.Slug, snajpagentUploadThread(ref), grant.audience.deletionEpoch, claims)
+	}
+	sampled, err := read(ctx)
+	if err != nil {
+		return snajpagentPublicAttachments{}, errSnajpagentPublicHistoryDelivery
+	}
+	proof := snajpagentPublicAttachments{
+		setup: make([]history.PublicDisplayPrivateInput, len(ordered)),
+		rows:  make(map[string][]backend.Attachment, len(ordered)),
+	}
+	for i, seq := range ordered {
+		private, digest, err := snajpagentAttachmentProjection(claims[i].Wire, sampled[i].Projection)
+		if len(sampled[i].Files) == 0 || err != nil || digest != inputs[seq].privateSHA256 {
+			return snajpagentPublicAttachments{}, errSnajpagentPublicHistoryDelivery
+		}
+		proof.setup[i] = history.PublicDisplayPrivateInput{Sequence: seq, PrivateInput: *private}
+		proof.rows[claims[i].ItemID] = sampled[i].Files
+	}
+	proof.check = func(ctx context.Context) error {
+		for _, seq := range ordered {
+			input := inputs[seq]
+			row, err := store.Claimed(ctx, input.claim)
+			if err != nil || !reflect.DeepEqual(row, attached[seq]) {
+				return sessionlaunch.ErrHeld
+			}
+		}
+		current, err := read(ctx)
+		if err != nil || !reflect.DeepEqual(current, sampled) {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	return proof, nil
+}
+
+func (a snajpagentPublicAttachments) attach(page *backend.TranscriptPage) error {
+	added := false
+	for i := range page.Entries {
+		entry := &page.Entries[i]
+		if files := a.rows[entry.ItemID]; len(files) != 0 {
+			if entry.Kind != "userMessage" || len(entry.Attachments) != 0 {
+				return errSnajpagentPublicHistoryDelivery
+			}
+			entry.Attachments, added = files, true
+		}
+	}
+	if added {
+		data, err := json.Marshal(page)
+		if err != nil || len(data)+1 > history.MaxPageBytes {
+			return errSnajpagentPublicHistoryDelivery
+		}
+	}
+	return nil
 }
 
 func clearSnajpagentHistoryAttachments(page *backend.TranscriptPage) {

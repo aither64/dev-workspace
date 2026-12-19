@@ -29,7 +29,18 @@ type PublicDisplayAdmission struct {
 	AuthRevisionSHA256 string
 	InputSHA256        string
 	StartupWitness     sessionview.DirectWatermark
+	PrivateInputs      []PublicDisplayPrivateInput
 }
+
+// PublicDisplayPrivateInput is supplied only by the original attached input's
+// retained claim. It is sent in private helper setup, never in the reply.
+type PublicDisplayPrivateInput struct {
+	Sequence     uint64                   `json:"seq"`
+	PrivateInput sessionview.PrivateInput `json:"private_input"`
+}
+
+// Even the smallest valid item needs these bytes in the private setup.
+const MaxPublicDisplayPrivateInputs = helperSetupBytes / len(`{"seq":1,"private_input":{"visible_bytes":0,"literals":["x"]}}`)
 
 type publicDisplaySetup struct {
 	Config             string                       `json:"config"`
@@ -41,6 +52,7 @@ type publicDisplaySetup struct {
 	Startup            *sessionview.StartupAnchor   `json:"startup,omitempty"`
 	Witness            *sessionview.DirectWatermark `json:"witness,omitempty"`
 	Room               *publicDisplayRoomSetup      `json:"room,omitempty"`
+	PrivateInputs      []PublicDisplayPrivateInput  `json:"private_inputs,omitempty"`
 }
 
 type publicDisplayRoomSetup struct {
@@ -92,10 +104,28 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 	if admission.Startup.Valid() {
 		startup, witness = &admission.Startup, &admission.StartupWitness
 	}
+	var captionBytes map[uint64]int
+	if len(admission.PrivateInputs) != 0 {
+		if room != nil || startup != nil || admission.Conversation.Member != "lead" ||
+			len(admission.PrivateInputs) > MaxPublicDisplayPrivateInputs {
+			return publicDisplaySource{}, ErrSourceLost
+		}
+		captionBytes = make(map[uint64]int, len(admission.PrivateInputs))
+		last := admission.InitialSequence
+		for _, file := range admission.PrivateInputs {
+			if file.Sequence <= last || file.Sequence > helper.pagingBound.Sequence ||
+				file.PrivateInput.VisibleBytes < 0 || len(file.PrivateInput.Literals) == 0 {
+				return publicDisplaySource{}, ErrSourceLost
+			}
+			last = file.Sequence
+			captionBytes[file.Sequence] = file.PrivateInput.VisibleBytes
+		}
+	}
 	setup, err := json.Marshal(publicDisplaySetup{
 		Config: admission.Config, ConfigSHA256: admission.ConfigSHA256,
 		AuthDir: admission.AuthDir, AuthDirectory: protectedIdentity(admission.AuthDirectory),
 		AuthRevisionSHA256: admission.AuthRevisionSHA256, InitialSeq: admission.InitialSequence, Startup: startup, Witness: witness, Room: room,
+		PrivateInputs: admission.PrivateInputs,
 	})
 	if err != nil || len(setup)+1 > helperSetupBytes {
 		return publicDisplaySource{}, ErrSourceLost
@@ -105,13 +135,15 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 	helper.key.redactionHash = sha256.Sum256(setup)
 	helper.member.display = true
 	helper.member.room = room != nil
-	return publicDisplaySource{helper: helper, inputSHA256: admission.InputSHA256, startupWitness: Watermark(admission.StartupWitness)}, nil
+	return publicDisplaySource{helper: helper, inputSHA256: admission.InputSHA256,
+		startupWitness: Watermark(admission.StartupWitness), captionBytes: captionBytes}, nil
 }
 
 type publicDisplaySource struct {
 	helper         *helperSource
 	inputSHA256    string
 	startupWitness Watermark
+	captionBytes   map[uint64]int
 }
 
 type publicDisplayRequest struct {
@@ -163,7 +195,7 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 		if err != nil {
 			return NativePage{}, err
 		}
-		return decodePublicDisplayPage(fields, page.Target, page.Watermark, req, floor, scope.startup.Valid())
+		return decodePublicDisplayPage(fields, page.Target, page.Watermark, req, floor, scope.startup.Valid(), source.captionBytes)
 	})
 }
 
@@ -235,7 +267,7 @@ func (child *historyChild) readyPublicDisplay(setup []byte, session string) erro
 	return nil
 }
 
-func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationRef, frozen Watermark, req publicDisplayRequest, initial uint64, startupPeer bool) (NativePage, error) {
+func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationRef, frozen Watermark, req publicDisplayRequest, initial uint64, startupPeer bool, captionBytes map[uint64]int) (NativePage, error) {
 	var kind, session string
 	if !fields.read("type", &kind) {
 		return NativePage{}, ErrSourceLost
@@ -280,7 +312,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 	var lastEvent uint64
 	for i := range rows {
 		row := &rows[i]
-		seq, ok := publicDisplayRowSequence(*row, initial)
+		seq, ok := publicDisplayRowSequence(*row, initial, captionBytes)
 		if !ok || seq != 0 && (seq < initial || seq >= cut || seq <= lastEvent) {
 			return NativePage{}, ErrSourceLost
 		}
@@ -304,7 +336,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 	return page, nil
 }
 
-func publicDisplayRowSequence(row Row, initial uint64) (uint64, bool) {
+func publicDisplayRowSequence(row Row, initial uint64, captionBytes map[uint64]int) (uint64, bool) {
 	if row.Role == "assistant" {
 		response, suffix, ok := strings.Cut(row.ID, "/")
 		ordinal, err := strconv.ParseUint(suffix, 10, 63)
@@ -317,6 +349,9 @@ func publicDisplayRowSequence(row Row, initial uint64) (uint64, bool) {
 		return 0, false
 	}
 	if row.Role == "user" {
+		if bytes, attached := captionBytes[seq]; attached {
+			return seq, kind == "input_received" && (row.Text == "") == (bytes == 0)
+		}
 		return seq, row.Text != "" && (kind == "input_received" || kind == "steering_added" && seq > initial)
 	}
 	return seq, row.Role == "tool" &&

@@ -25,7 +25,8 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 		"exact", "null final", "missing final", "empty final", "wrong final type",
 		"user final", "tool final", "off-page final", "duplicate final row",
 		"changed bound", "changed request", "wrong input digest", "proof field",
-		"legacy empty user", "tool payload", "cursor at cut", "row timestamp", "empty row timestamp", "timed newest", "missing timing",
+		"legacy empty user", "proved file-only", "wrong file caption", "files on steer",
+		"tool payload", "cursor at cut", "row timestamp", "empty row timestamp", "timed newest", "missing timing",
 		"wrong timing echo", "unsolicited timing", "steering", "initial steering",
 		"empty steering", "duplicate steering sequence", "queued user",
 		"activity newest", "activity adjunct", "missing activity", "unsolicited activity",
@@ -50,6 +51,7 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 			wantFinal := rows[2].ID
 			var wantTiming TurnTiming
 			var wantActivity TurnActivity
+			var captionBytes map[uint64]int
 			localRequest := req
 			switch name {
 			case "steering", "empty steering", "duplicate steering sequence", "queued user":
@@ -131,6 +133,14 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 				reply["final"] = nil
 			case "legacy empty user":
 				wireRows[0]["text"] = ""
+			case "proved file-only", "wrong file caption", "files on steer":
+				captionBytes = map[uint64]int{10: 0}
+				if name != "wrong file caption" {
+					rows[0].Text, wireRows[0]["text"] = "", ""
+				}
+				if name == "files on steer" {
+					wireRows[0]["id"] = "event/10/steering_added"
+				}
 			case "tool payload":
 				wireRows[1]["text"] = "Unapproved payload"
 			case "cursor at cut":
@@ -140,8 +150,8 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, localRequest, 2, false)
-			if name == "exact" || name == "null final" || name == "timed newest" || name == "row timestamp" || name == "steering" || name == "activity newest" {
+			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, localRequest, 2, false, captionBytes)
+			if name == "exact" || name == "null final" || name == "timed newest" || name == "row timestamp" || name == "steering" || name == "activity newest" || name == "proved file-only" {
 				if err != nil || len(page.Rows) != 4 || page.Rows[0].Input.Sequence != 10 || page.Rows[0].Text != rows[0].Text || page.Rows[2] != rows[2] ||
 					!page.More || page.NextBefore != 12 || page.Watermark != frozen ||
 					page.DisplayFinalID != wantFinal || page.Timing != wantTiming || page.Activity != wantActivity || page.final != nil {
@@ -164,6 +174,44 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 				t.Fatalf("unexpected result for a rejected display page: %v", err)
 			}
 		})
+	}
+}
+
+func TestPublicDisplayPrivateInputSetupBindsHelperReuse(t *testing.T) {
+	pool := NewHelperPool()
+	t.Cleanup(pool.Close)
+	fixture := fakeAdmission(t, "public-files")
+	bound := pagingTestBound(44)
+	admission := PublicDisplayAdmission{
+		ProtectedAdmission: ProtectedAdmission{Conversation: fixture.Conversation, InitialSequence: 2},
+		InputSHA256:        strings.Repeat("a", 64),
+		PrivateInputs: []PublicDisplayPrivateInput{
+			{Sequence: 10, PrivateInput: sessionview.PrivateInput{VisibleBytes: 0, Literals: []string{"/test/path-one"}}},
+			{Sequence: 17, PrivateInput: sessionview.PrivateInput{VisibleBytes: 7, Literals: []string{"/test/path-two"}}},
+		},
+	}
+	admission.Conversation.Member = "lead"
+	first, err := preparePublicDisplayScope(pagingTestSource(t, pool, fixture, bound), admission, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var setup publicDisplaySetup
+	if err := json.Unmarshal(first.helper.startup, &setup); err != nil || len(setup.PrivateInputs) != 2 ||
+		setup.PrivateInputs[0].Sequence != 10 || first.captionBytes[10] != 0 || first.captionBytes[17] != 7 {
+		t.Fatalf("private setup sequence or caption bounds differ: %v", err)
+	}
+	admission.PrivateInputs[1].PrivateInput.Literals[0] = "/test/changed-path"
+	changed, err := preparePublicDisplayScope(pagingTestSource(t, pool, fixture, bound), admission, nil)
+	if err != nil || changed.helper.key == first.helper.key {
+		t.Fatalf("changed file mask reused the earlier helper: %v", err)
+	}
+	if _, err := preparePublicDisplayScope(pagingTestSource(t, pool, fixture, bound), admission,
+		&publicDisplayRoomSetup{}); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("Room accepted private Messages setup: %v", err)
+	}
+	admission.PrivateInputs[1].Sequence = admission.PrivateInputs[0].Sequence
+	if _, err := preparePublicDisplayScope(pagingTestSource(t, pool, fixture, bound), admission, nil); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("duplicate private input sequence was accepted: %v", err)
 	}
 }
 
@@ -282,7 +330,7 @@ func TestPublicDisplayStartupPeerWire(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, request, 1, true)
+		return decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, request, 1, true, nil)
 	}
 	page, err := decode()
 	if err != nil || len(page.Rows) != 2 || page.Watermark != frozen || page.NextBefore != 12 || page.DisplayFinalID != "" {

@@ -245,6 +245,7 @@ type snajpagentOpenedPublicHistory struct {
 	files       snajpagentPublicHistoryFiles
 	close       func()
 	checkInputs func(context.Context) error
+	attached    snajpagentPublicAttachments
 }
 
 type snajpagentPublicDisplayProof struct {
@@ -325,7 +326,8 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 			return client, peer, err
 		},
 	}
-	inputs, inputSHA, err := readSnajpagentPublicInputs(ctx, lead, pinned.bound, store, &recovery)
+	attached := make(map[uint64]inputdelivery.ManagedAttempt)
+	inputs, inputSHA, err := readSnajpagentPublicInputsWithFiles(ctx, lead, pinned.bound, store, &recovery, attached)
 	if len(recovery.proofs) != 0 {
 		display.checkInputs = func(ctx context.Context) error {
 			installed := s.config.SnajpagentNew
@@ -350,9 +352,17 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	}
 	origin := lead.custody.Input
 	ref := grant.audience.handle.Conversation
+	display.attached, err = s.openSnajpagentPublicAttachments(ctx, grant, lead, store, inputs, attached)
+	if err != nil {
+		return snajpagentOpenedPublicHistory{}, err
+	}
 	proof.admission.InputSHA256 = inputSHA
+	proof.admission.PrivateInputs = display.attached.setup
 	source, err := grant.helpers.PublicDisplaySource(proof.admission)
 	if err != nil {
+		if len(attached) != 0 && errors.Is(err, history.ErrSourceLost) {
+			return snajpagentOpenedPublicHistory{}, errSnajpagentPublicHistoryDelivery
+		}
 		return snajpagentOpenedPublicHistory{}, err
 	}
 	// A cursor for ungrouped public rows cannot select a strict turn page,
@@ -415,10 +425,11 @@ func snajpagentPublicHistoryCursorKey(key [32]byte, reader snajpagentPublicHisto
 }
 
 type snajpagentPublicInput struct {
-	claim       inputdelivery.ManagedClaim
-	predecessor inputdelivery.ManagedFrontier
-	textSHA256  string
-	steerTurn   string
+	claim         inputdelivery.ManagedClaim
+	predecessor   inputdelivery.ManagedFrontier
+	textSHA256    string
+	steerTurn     string
+	privateSHA256 string
 }
 
 type snajpagentPublicRecoveredInput struct {
@@ -594,6 +605,12 @@ func (s snajpagentPublicHistorySource) ReadHistoryPage(ctx context.Context, req 
 func readSnajpagentPublicInputs(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
 	store *inputdelivery.ManagedStore, recovery *snajpagentPublicInputRecovery,
 ) (map[uint64]snajpagentPublicInput, string, error) {
+	return readSnajpagentPublicInputsWithFiles(ctx, lead, bound, store, recovery, nil)
+}
+
+func readSnajpagentPublicInputsWithFiles(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
+	store *inputdelivery.ManagedStore, recovery *snajpagentPublicInputRecovery, attached map[uint64]inputdelivery.ManagedAttempt,
+) (map[uint64]snajpagentPublicInput, string, error) {
 	sequence, _, err := lead.custody.Origin()
 	initial := lead.receipt.Request.InitialInput
 	if err != nil || sequence > bound.Sequence || lead.receipt.Request.Kind != "new" ||
@@ -636,6 +653,22 @@ func readSnajpagentPublicInputs(ctx context.Context, lead *snajpagentHistoryLead
 			}
 		}
 		seq := receipt.Sequence
+		if errors.Is(err, errSnajpagentPublicHistoryDelivery) && attached != nil && receipt.Status == sessionview.Committed {
+			var detail snajpagentDirectIntentDetail
+			// The receipt check above proved the exact reservation and owner.
+			// Reopen the catalog only after releasing the indexed store scan.
+			if _, duplicate := inputs[seq]; duplicate || seq <= sequence || seq > bound.Sequence ||
+				row.Retired || seq != frontier.Sequence+1 || len(attached) >= history.MaxPublicDisplayPrivateInputs ||
+				json.Unmarshal(row.Intent.Detail, &detail) != nil ||
+				detail.Files == nil || !messageDigestPattern.MatchString(detail.Files.PrivateInputSHA256) {
+				outsideCoverage = true
+				return true
+			}
+			input := snajpagentPublicPlainDirectInput(row)
+			input.privateSHA256 = detail.Files.PrivateInputSHA256
+			inputs[seq], attached[seq] = input, row
+			return true
+		}
 		if errors.Is(err, errSnajpagentPublicHistoryDelivery) {
 			outsideCoverage = true
 			return seq == 0 || seq > sequence && seq <= bound.Sequence
@@ -827,6 +860,8 @@ func snajpagentPublicInputDigest(initialSeq uint64, initialSHA256 string, inputs
 		input := inputs[seq]
 		if input.steerTurn != "" {
 			fmt.Fprintf(digest, "steer:%d:%s:%s:%s\n", seq, input.steerTurn, input.claim.RequestID, input.textSHA256)
+		} else if input.privateSHA256 != "" {
+			fmt.Fprintf(digest, "file:%d:%d:%s:%s:%s\n", seq, input.predecessor.End, input.predecessor.SHA256, input.textSHA256, input.privateSHA256)
 		} else {
 			fmt.Fprintf(digest, "%d:%d:%s:%s\n", seq, input.predecessor.End, input.predecessor.SHA256, input.textSHA256)
 		}
