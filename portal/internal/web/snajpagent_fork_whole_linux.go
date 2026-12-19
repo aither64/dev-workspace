@@ -154,13 +154,27 @@ func (s *Server) serveSnajpagentWholeFork(ctx context.Context, w http.ResponseWr
 	if err != nil {
 		s.reportWholeForkHold(ctx, "continuation", started, err)
 	}
-	if ctx.Err() != nil {
+	s.writeSnajpagentWholeForkResult(ctx, w, r, receipt, err)
+}
+
+func (s *Server) writeSnajpagentWholeForkResult(ctx context.Context, w http.ResponseWriter, r *http.Request,
+	receipt snajpagentCreationReceipt, continuationErr error,
+) {
+	if err := ctx.Err(); err != nil {
+		// The operation can expire while the HTTP connection remains open.
+		// An unwritten response would report success without a proved result.
+		status := http.StatusServiceUnavailable
+		if errors.Is(err, context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		}
+		s.writeError(w, r, status, "Session fork is unavailable.")
 		return
 	}
 	state := "ready"
-	if err != nil {
+	if continuationErr != nil {
 		state = "held"
 	}
+	slug := receipt.Request.Slug
 	s.writeJSON(w, http.StatusAccepted, map[string]string{
 		"slug": slug, "receiptId": receipt.ReceiptID, "state": state, "url": "/" + slug + "/",
 	})

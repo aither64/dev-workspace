@@ -25,6 +25,7 @@ import (
 const (
 	snajpagentForkRequestTimeout    = 90 * time.Second
 	snajpagentForkAcceptanceTimeout = 15 * time.Second
+	snajpagentWholeSoloForkTimeout  = 180 * time.Second
 	snajpagentWholeTeamForkTimeout  = 360 * time.Second
 )
 
@@ -163,9 +164,16 @@ func (s *Server) snajpagentForkTimeout(binding session.BackendBinding, grant *sn
 		return snajpagentForkRequestTimeout
 	}
 	source, raw, err := s.readSnajpagentCreationReceipt(binding.Slug)
-	if err != nil || source.Request.Kind != "new" || source.Request.Team == nil ||
+	if err != nil || source.Request.Kind != "new" ||
 		source.ReceiptID != binding.CreationReceiptID || source.Snajpagent.SessionIncarnation != binding.SessionIncarnation ||
 		grant.audience.receiptSHA256 != planDigest(string(raw)) {
+		return snajpagentForkRequestTimeout
+	}
+	if source.Request.Team == nil {
+		if binding.Revision == 3 && len(binding.Conversations) == 1 &&
+			binding.Conversations[0].Address == "lead" && binding.Conversations[0].State == "ready" {
+			return snajpagentWholeSoloForkTimeout
+		}
 		return snajpagentForkRequestTimeout
 	}
 	addresses := source.Request.Team.addresses()

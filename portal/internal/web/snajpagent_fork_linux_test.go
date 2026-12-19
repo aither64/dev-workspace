@@ -5,8 +5,10 @@ package web
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
@@ -75,6 +78,91 @@ func TestSnajpagentWholeForkFullBudgetRequiresExactReadyTeam(t *testing.T) {
 		snajpagentReceiptProviderTimeout(wholeForkReceiptFixture(t, false)) != 20*time.Second ||
 		snajpagentReceiptProviderTimeout(source) != 20*time.Second {
 		t.Fatal("provider budget changed outside Whole Full Fork")
+	}
+}
+
+func TestSnajpagentWholeForkSoloBudgetRequiresExactReadyLead(t *testing.T) {
+	source := snajpagentNewFixture()
+	source.Request.Profile, source.Request.HostProvider = providerconfig.Subscription, "openai"
+	source.Request.InitialInput.AttachmentIDs = []string{}
+	source.Request.InitialInput.WireSHA256 = planDigest(source.Request.InitialInput.Text)
+	source.Request.InitialInput.PayloadDigest = source.Request.InitialInput.digest()
+	source.Snajpagent.NativeDirect, source.Snajpagent.IRCControlVersion = true, 1
+	data, err := source.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{
+		config:         Config{Workspace: source.Workspace, WorkspaceName: source.WorkspaceName},
+		operationStore: &lifecycleOperationStore{directory: t.TempDir()},
+	}
+	if err := os.Mkdir(s.creationDirectory(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.creationPath(source.Request.Slug), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	binding := session.BackendBinding{
+		Backend: snajpagentNewBackend, Slug: source.Request.Slug, State: "ready", Revision: 3,
+		CreationReceiptID: source.ReceiptID, SessionIncarnation: source.Snajpagent.SessionIncarnation,
+		Conversations: []session.BackendConversation{{Address: "lead", State: "ready"}},
+	}
+	grant := &snajpagentHistoryGrant{audience: snajpagentHistoryAudience{receiptSHA256: planDigest(string(data))}}
+	if got := s.snajpagentForkTimeout(binding, grant, true); got != 180*time.Second {
+		t.Errorf("exact ready Solo binding gets %v", got)
+	}
+	if got := s.snajpagentForkTimeout(binding, grant, false); got != 90*time.Second {
+		t.Errorf("legacy Solo Fork gets %v", got)
+	}
+	unready := binding
+	unready.Conversations = []session.BackendConversation{{Address: "lead", State: "creating"}}
+	if got := s.snajpagentForkTimeout(unready, grant, true); got != 90*time.Second {
+		t.Errorf("unready Solo lead gets %v", got)
+	}
+	grant.audience.receiptSHA256 = strings.Repeat("0", 64)
+	if got := s.snajpagentForkTimeout(binding, grant, true); got != 90*time.Second {
+		t.Errorf("crossed Solo receipt gets %v", got)
+	}
+}
+
+func TestSnajpagentWholeForkResultAfterContinuation(t *testing.T) {
+	receipt := wholeForkReceiptFixture(t, false)
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions/source/fork", nil)
+	s := &Server{}
+	expired, cancelExpired := context.WithDeadline(req.Context(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	canceled, cancel := context.WithCancel(req.Context())
+	cancel()
+	for _, test := range []struct {
+		name            string
+		ctx             context.Context
+		continuationErr error
+		status          int
+		state           string
+	}{
+		{name: "ready", ctx: req.Context(), status: http.StatusAccepted, state: "ready"},
+		{name: "held", ctx: req.Context(), continuationErr: sessionlaunch.ErrHeld, status: http.StatusAccepted, state: "held"},
+		{name: "deadline", ctx: expired, continuationErr: context.DeadlineExceeded, status: http.StatusGatewayTimeout},
+		{name: "canceled", ctx: canceled, continuationErr: context.Canceled, status: http.StatusServiceUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			res := httptest.NewRecorder()
+			s.writeSnajpagentWholeForkResult(test.ctx, res, req, receipt, test.continuationErr)
+			if res.Code != test.status {
+				t.Fatalf("Fork status = %d, want %d", res.Code, test.status)
+			}
+			want := map[string]string{"error": "Session fork is unavailable."}
+			if test.state != "" {
+				slug := receipt.Request.Slug
+				want = map[string]string{
+					"slug": slug, "receiptId": receipt.ReceiptID, "state": test.state, "url": "/" + slug + "/",
+				}
+			}
+			var body map[string]string
+			if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil || !maps.Equal(body, want) {
+				t.Fatalf("Fork response = %q, want %v", res.Body.String(), want)
+			}
+		})
 	}
 }
 
