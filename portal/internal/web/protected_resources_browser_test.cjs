@@ -38,7 +38,8 @@ async function main() {
     await page.goto(url);
     const conversation = page.getByRole("tab", {name: "Conversation"});
     const resources = page.getByRole("tab", {name: "Resources"});
-    const refresh = page.getByRole("button", {name: "Refresh", exact: true});
+    const monitors = page.getByRole("tab", {name: "Monitors"});
+    const refresh = page.locator("#resources").getByRole("button", {name: "Refresh", exact: true});
     const sample = page.locator("#session-resource-sample");
     const notice = page.locator("#session-resources-status");
     await expect(page.locator("#transcript .message")).toHaveCount(2);
@@ -47,7 +48,7 @@ async function main() {
       assert.equal(fileReads + repositoryReads, 0, "conversation did not load hidden panels");
       await page.getByRole("tab", {name: "Files", exact: true}).click();
       await expect.poll(() => fileReads).toBe(1);
-      await page.getByRole("tab", {name: "Repositories", exact: true}).click();
+      await page.getByRole("tab", {name: /^Repositories(?: |$)/}).click({timeout: 3000});
       await expect(page.getByRole("heading", {name: "Repositories", exact: true})).toBeVisible();
       assert.equal(repositoryReads, 1);
       await page.goBack();
@@ -55,23 +56,28 @@ async function main() {
       await page.goBack();
       await expect(conversation).toHaveAttribute("aria-selected", "true");
     }
-    await conversation.focus();
-    await conversation.press("ArrowDown");
+    const beforeResources = page.locator('[aria-label="Session sections"] > a[data-session-tab]:has(+ a[data-session-tab="resources"])');
+    await beforeResources.focus();
+    await beforeResources.press("ArrowDown");
     await expect(resources).toBeFocused();
     await expect(page).toHaveURL(url + "#resources");
-    await expect(sample).toContainText("9007199254740993");
-    await expect(sample).toContainText("8 (Partial)");
+    await expect(sample).toContainText("8 PiB");
+    await expect(sample.locator('[title="9007199254740993 bytes"]')).toHaveText("8 PiB");
+    await expect(sample).toContainText("8 B (Partial)");
+    await expect(refresh).toHaveCount(0);
     assert.equal(reads, 1, "one entry sample");
+    assert.equal(monitorReads, 0, "Resources must not read Monitors");
+    await resources.press("ArrowDown");
+    await expect(monitors).toBeFocused();
+    await expect(page).toHaveURL(url + "#monitors");
     await expect(page.locator("[data-monitor-status]")).toHaveText("Monitor visibility is not supported by this server.");
     assert.equal(monitorReads, 1, "one demand-only monitor read");
-    await refresh.click();
-    await expect(sample).toContainText("9007199254740993");
-    assert.equal(reads, 2, "one explicit refresh");
-    await page.goBack();
-    await expect(conversation).toHaveAttribute("aria-selected", "true");
+    assert.equal(reads, 1, "Monitors must not read Resources");
     await expect(sample).toBeEmpty();
+    await conversation.click();
 
     // Deliver held replies in reverse order across rail and visibility changes.
+    await page.clock.install();
     await page.evaluate(() => { window.fixtureResources = []; });
     const waiting = () => page.evaluate(() => window.fixtureResources.length);
     const answer = (position, html, status = 200, code) => page.evaluate(({position, html, status, code}) => {
@@ -82,6 +88,11 @@ async function main() {
     }, {position, html, status, code});
     await resources.click();
     await expect.poll(waiting).toBe(1);
+    await page.evaluate(() => {
+      document.dispatchEvent(new CustomEvent("session-section-change", {detail: "resources"}));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    assert.equal(await waiting(), 1, "duplicate activation did not start a parallel read");
     await conversation.click();
     await resources.click();
     await expect.poll(waiting).toBe(2);
@@ -95,6 +106,7 @@ async function main() {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await expect(sample).toBeEmpty();
+    await page.clock.fastForward(30_000);
     assert.equal(await waiting(), 2, "hidden panel must not read");
     await page.evaluate(() => {
       delete document.hidden;
@@ -110,13 +122,14 @@ async function main() {
     await expect(sample).toHaveText("Recovered sample");
     await expect(notice).toBeHidden();
 
-    await refresh.click();
+    await page.clock.fastForward(30_000);
     await expect.poll(waiting).toBe(5);
     await answer(4, "", 404, "conversation_scope_retired");
     await expect(sample).toBeEmpty();
     await expect(notice).toHaveText("Resources are unavailable.");
-    await expect(page.locator("[data-monitor-status]")).toHaveText("Monitor status unavailable.");
-    await expect(refresh).toBeDisabled();
+    await page.clock.fastForward(30_000);
+    assert.equal(await waiting(), 5, "retired scope must not read");
+    await expect(refresh).toHaveCount(0);
     await expect(page.locator("#transcript .message")).toHaveCount(0);
     assert.deepEqual(errors, []);
     console.log("Mounted Resources panel verified");

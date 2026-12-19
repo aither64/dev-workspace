@@ -2804,34 +2804,32 @@
     const panel = page.getElementById("resources");
     const result = page.getElementById("session-resource-sample");
     const notice = page.getElementById("session-resources-status");
-    const button = page.getElementById("session-resources-refresh");
-    if (!panel || !result || !notice || !button) return null;
+    if (!panel || !result || !notice) return null;
     const {session: slug, sessionBackend: backend, conversationScope: scope} = body.dataset;
     const reads = createReadScope();
-    let visible = false, inPage = true;
+    let timer = null, pending = null, inPage = true;
     const show = (message, warning = false) => {
       notice.textContent = message;
       notice.hidden = !message;
       notice.classList.toggle("warning", warning);
     };
     const clear = () => {
-      visible = false;
+      browser.clearTimeout(timer);
+      timer = pending = null;
       reads.pause();
       result.replaceChildren();
       const retired = isRetired();
       show(retired ? "Resources are unavailable." : "", retired);
-      button.disabled = retired;
     };
     const active = () => inPage && !page.hidden && currentScope() && panel.classList.contains("active");
     const refresh = async () => {
-      if (!active()) { clear(); return; }
-      reads.pause();
+      timer = null;
+      if (!active() || pending) return;
       reads.resume();
       const read = reads.begin(assets.refreshPolicy.detailsDeadlineMs);
+      pending = read;
       const current = () => active() && read.isCurrent();
-      result.replaceChildren();
-      show("Loading resources…");
-      button.disabled = true;
+      if (!result.hasChildNodes()) show("Loading resources…");
       try {
         const payload = await request(`${apiPath(slug, "details")}?section=resources`, {
           signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
@@ -2847,19 +2845,24 @@
       } catch (error) {
         if (!current()) return;
         if (error.status === 404 && error.code === "conversation_scope_retired") onRetired();
-        else show("Resources are unavailable.", true);
+        else {
+          result.replaceChildren();
+          show("Resources are unavailable.", true);
+        }
       } finally {
-        if (current()) button.disabled = false;
         read.finish();
+        if (pending === read) {
+          pending = null;
+          if (current()) timer = browser.setTimeout(refresh, assets.refreshPolicy.detailsMs);
+        }
       }
     };
     const syncVisibility = () => {
       if (!active()) clear();
-      else if (!visible) { visible = true; void refresh(); }
+      else if (pending === null && timer === null) void refresh();
     };
     page.addEventListener("session-section-change", syncVisibility);
     page.addEventListener("visibilitychange", syncVisibility);
-    button.addEventListener("click", refresh);
     browser.addEventListener("pagehide", () => { inPage = false; clear(); });
     browser.addEventListener("pageshow", event => {
       if (event.persisted) { inPage = true; syncVisibility(); }
@@ -3009,12 +3012,11 @@
   };
 
   const mountProtectedMonitors = ({page, browser, assets, request, slug, scope, current}) => {
-    const panel = page.getElementById("resources");
     const root = page.getElementById("monitors");
-    if (!panel || !root) return null;
+    if (!root) return null;
     const reads = createReadScope();
     let monitor = null, loading = false, inPage = true;
-    const visible = () => inPage && current() && panel.classList.contains("active");
+    const visible = () => inPage && !page.hidden && current() && root.classList.contains("active");
     const reportUnavailable = () => {
       const status = root.querySelector("[data-monitor-status]");
       status.textContent = "Monitor status unavailable.";

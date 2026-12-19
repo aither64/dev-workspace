@@ -66,6 +66,8 @@ func TestSnajpagentResourcesHTTPAdmissionAndCosts(t *testing.T) {
 	}
 	shell := f.mountedRequest(t, "/"+slug+"/", "", nil)
 	if shell.Code != 200 || !strings.Contains(shell.Body.String(), "id=\"session-tab-resources\"") ||
+		!strings.Contains(shell.Body.String(), `aria-labelledby="session-tab-monitors"`) ||
+		strings.Contains(shell.Body.String(), "session-resources-refresh") ||
 		strings.Contains(shell.Body.String(), "9007199254740993") || f.host.hostReads != 0 {
 		t.Fatal("landing failed to advertise Resources without sampling")
 	}
@@ -98,7 +100,7 @@ func TestSnajpagentResourcesHTTPAdmissionAndCosts(t *testing.T) {
 
 	w := f.mountedRequest(t, f.path, scope, nil)
 	fragment := checkResourcePayload(t, w.Code, w.Body.Bytes(), scope)
-	for _, want := range []string{"Observed at", "UTC", "246", "9007199254740993", "13", "Processes", "8 (Partial)", "Unavailable", "<dd>0</dd>"} {
+	for _, want := range []string{"Observed at", "UTC", "246µs", `title="9007199254740993 bytes">8 PiB`, "13", "Processes", "8 B (Partial)", "Unavailable", "<dd>0</dd>"} {
 		if !strings.Contains(fragment, want) {
 			t.Errorf("missing %q in %s", want, fragment)
 		}
@@ -131,7 +133,7 @@ func TestSnajpagentResourcesHTTPAdmissionAndCosts(t *testing.T) {
 	cache.expires = time.Now().Add(-time.Second)
 	w = f.mountedRequest(t, f.path, scope, nil)
 	fragment = checkResourcePayload(t, w.Code, w.Body.Bytes(), scope)
-	if !strings.Contains(fragment, "<dd>999</dd>") || f.host.hostReads != 5 || f.connects != 3 {
+	if !strings.Contains(fragment, "<dd>999µs</dd>") || f.host.hostReads != 5 || f.connects != 3 {
 		t.Fatal("expired warm sample did not refresh")
 	}
 	cache.expires = time.Now().Add(-time.Second)
@@ -142,7 +144,7 @@ func TestSnajpagentResourcesHTTPAdmissionAndCosts(t *testing.T) {
 	requireNoRetainedReadyOpens(t, []string{f.cgroup, f.tmp, f.varTmp}, func() {
 		w = f.mountedRequest(t, f.path, scope, nil)
 		historical := checkResourcePayload(t, w.Code, w.Body.Bytes(), scope)
-		if !strings.Contains(historical, "Last observation before the session stopped") || !strings.Contains(historical, "<dd>999</dd>") {
+		if !strings.Contains(historical, "Last observation before the session stopped") || !strings.Contains(historical, "<dd>999µs</dd>") {
 			t.Fatalf("stopped historical display: %s", historical)
 		}
 	})

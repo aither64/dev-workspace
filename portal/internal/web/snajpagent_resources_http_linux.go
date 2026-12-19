@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -340,10 +342,8 @@ func (s *Server) observeSnajpagentResources(ctx context.Context, runtime *snajpa
 }
 
 type snajpagentResourceRow struct {
-	Name    string
-	Measure snajpruntime.Measurement
-	Known   bool
-	Partial bool
+	Name, Value, ExactBytes string
+	Known, Partial          bool
 }
 
 type snajpagentResourceView struct {
@@ -356,17 +356,46 @@ func snajpagentResourceDisplay(observed snajpagentResourceObservation) snajpagen
 	v := observed.sample.values
 	timeUTC := v.ObservedAt.UTC()
 	row := func(name string, m snajpruntime.Measurement) snajpagentResourceRow {
-		return snajpagentResourceRow{name, m, m.State != snajpruntime.MeasurementUnavailable, m.State == snajpruntime.MeasurementPartial}
+		return snajpagentResourceRow{
+			Name: name, Value: strconv.FormatUint(m.Value, 10),
+			Known: m.State != snajpruntime.MeasurementUnavailable, Partial: m.State == snajpruntime.MeasurementPartial,
+		}
+	}
+	bytes := func(name string, m snajpruntime.Measurement) snajpagentResourceRow {
+		result := row(name, m)
+		if result.Known {
+			result.ExactBytes, result.Value = result.Value, snajpagentResourceBytes(m.Value)
+		}
+		return result
+	}
+	cpu := row("CPU time", v.CPUUsageUsec)
+	if v.CPUUsageUsec.Value <= uint64(math.MaxInt64/int64(time.Microsecond)) {
+		cpu.Value = (time.Duration(v.CPUUsageUsec.Value) * time.Microsecond).String()
+	} else {
+		cpu.Value += " µs"
 	}
 	return snajpagentResourceView{
 		ObservedAt: timeUTC.Format(time.RFC3339Nano), Timestamp: timeUTC.Format("2006-01-02 15:04:05 UTC"),
 		Historical: observed.historical,
 		Rows: []snajpagentResourceRow{
-			row("CPU time (µs)", v.CPUUsageUsec), row("Memory (bytes)", v.MemoryBytes),
+			cpu, bytes("Memory", v.MemoryBytes),
 			row("Processes", v.Processes), row("Tasks (including threads)", v.PIDs),
-			row("Read bytes", v.IO.ReadBytes), row("Write bytes", v.IO.WriteBytes),
+			bytes("Read bytes", v.IO.ReadBytes), bytes("Write bytes", v.IO.WriteBytes),
 			row("Read operations", v.IO.ReadOperations), row("Write operations", v.IO.WriteOperations),
-			row("Allocated scratch (bytes)", v.Scratch.AllocatedBytes), row("Logical scratch (bytes)", v.Scratch.LogicalBytes),
+			bytes("Allocated scratch", v.Scratch.AllocatedBytes), bytes("Logical scratch", v.Scratch.LogicalBytes),
 		},
 	}
+}
+
+func snajpagentResourceBytes(value uint64) string {
+	if value < 1024 {
+		return strconv.FormatUint(value, 10) + " B"
+	}
+	units := [...]string{"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"}
+	size, unit := float64(value), 0
+	for size >= 1024 && unit < len(units)-1 {
+		size /= 1024
+		unit++
+	}
+	return strings.TrimSuffix(strconv.FormatFloat(size, 'f', 1, 64), ".0") + " " + units[unit]
 }
