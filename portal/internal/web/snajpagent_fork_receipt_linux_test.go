@@ -3,12 +3,14 @@
 package web
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
@@ -97,6 +99,63 @@ func TestSnajpagentWholeForkReceiptBindsEveryRole(t *testing.T) {
 			roles[1].Seed.Rows = append([]ownerlaunch.ForkRoleRow(nil), roles[0].Seed.Rows...)
 			if _, err := receipt.encode(); err == nil {
 				t.Fatal("whole-session receipt admitted text crossing into another role's signed seed")
+			}
+		})
+	}
+}
+
+func TestLoadCreationsRecognizesWholeFork(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		t.Run(fmt.Sprintf("full=%t", full), func(t *testing.T) {
+			s := newTestServer(t)
+			receipt := wholeForkReceiptFixture(t, full)
+			s.config.WorkspaceName = receipt.WorkspaceName
+			s.config.EnableInternalSnajpagentCreation = true
+			receipt.Workspace = s.config.Workspace
+			slug := receipt.Request.Slug
+			epoch, err := session.CompletedRemovalHistory(receipt.Workspace, slug, s.config.UserStateRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt.DeletionHistorySHA256 = epoch
+			data, err := receipt.encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := s.creationPath(slug)
+			writeOccupancyFixture(t, path, data)
+			if err := s.loadCreations(); err != nil {
+				t.Fatal(err)
+			}
+			if len(s.creations) != 0 {
+				t.Fatal("Whole Fork entered the ordinary creation map")
+			}
+			slot, err := s.readCreationSlot(slug)
+			if err != nil || slot.ordinary != nil || !reflect.DeepEqual(slot.managed, &receipt) || !bytes.Equal(slot.raw, data) {
+				t.Fatalf("Whole Fork slot did not preserve the accepted receipt: %v", err)
+			}
+			got := assertOccupancy(t, s, slug, nil, creationOccupied)
+			if got.Reserved || got.OrdinaryReceipt != nil || !reflect.DeepEqual(got.ManagedReceipt, &receipt) {
+				t.Fatal("Whole Fork did not retain the occupied managed destination")
+			}
+			assertManagedNewFile(t, path, data)
+
+			s.config.EnableInternalSnajpagentCreation = false
+			if err := s.loadCreations(); err == nil || !strings.Contains(err.Error(), "compatible portal") {
+				t.Fatalf("disabled portal did not refuse Whole Fork: %v", err)
+			}
+			s.config.EnableInternalSnajpagentCreation = true
+			for _, invalid := range [][]byte{
+				bytes.Replace(data, []byte(`"role":"assistant"`), []byte(`"role":"system"`), 1),
+				bytes.Replace(data, []byte(`"slug":"`+slug+`"`), []byte(`"slug":"2026-12-11-crossed"`), 1),
+			} {
+				if bytes.Equal(invalid, data) {
+					t.Fatal("receipt mutation did not change the persisted bytes")
+				}
+				writeOccupancyFixture(t, path, invalid)
+				if err := s.loadCreations(); err == nil {
+					t.Fatal("portal loaded a malformed or crossed Whole Fork receipt")
+				}
 			}
 		})
 	}
