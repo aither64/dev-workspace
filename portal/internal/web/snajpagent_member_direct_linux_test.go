@@ -2,7 +2,9 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +24,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 )
 
@@ -80,7 +83,8 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		Sequence: 1, End: 560, SHA256: strings.Repeat("c", 64), ContextSHA256: strings.Repeat("d", 64),
 	}
 	proof := teamruntime.SnajpagentReadyMember{
-		Caller: teamruntime.SnajpagentTeamCaller{Member: selected.Address},
+		Caller: teamruntime.SnajpagentTeamCaller{Member: selected.Address,
+			Session: lead.audience.handle.Conversation.Session, Incarnation: strings.Repeat("9", 64)},
 		Worker: supervisor.WorkerReceipt{Owner: owner}, Startup: &startup,
 		WorkerRef: lead.custody.Worker,
 	}
@@ -90,7 +94,23 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		Owners: []teamruntime.SnajpagentIRCRoomOwner{{Address: selected.Address, WorkerSHA256: inputdelivery.Digest(proof.WorkerRef),
 			Session: owner.SessionID, Instance: owner.InstanceID}},
 	}
+	destination := snajpagentMemberDirectRef(proof)
+	teamState := f.audience.receipt.UserStateRoot
+	teams, err := teamruntime.NewStore(teamState, destination.Session.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlockTeam, err := teams.LockOperationShared(ctx, destination.Session.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlockTeam()
+	key := destination.Session.Incarnation + "/" + destination.Incarnation
+	otherKey := destination.Session.Incarnation + "/" + strings.Repeat("8", 64)
+	lockPath := filepath.Join(userstate.WorkspaceDirectory(teamState, "codex-teams", destination.Session.Workspace),
+		fmt.Sprintf("%s.conversation-%x.lock", destination.Session.Slug, sha256.Sum256([]byte(key))))
 	team := &SnajpagentTeamScope{
+		teams: teams,
 		config: SnajpagentTeamConfig{Scope: f.audience.receipt, Check: func(ctx context.Context, _ *os.File, write bool) error {
 			if !write {
 				t.Fatal("optional offer skipped its write policy")
@@ -116,6 +136,19 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 			request.Operation != supervisor.IRCRoomStatus || request.Host != ready.WorkerHost() || request.Generation != room.Generation {
 			t.Fatalf("Room status lost exact request custody: %+v", request)
 		}
+		// A Whole Fork which starts taking its exclusive locks after the
+		// optional Room Status cannot pass this selected member's lock.
+		file, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal("optional Status did not create its ordinary lock:", err)
+		}
+		defer file.Close()
+		if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+			t.Fatalf("Whole could take the selected conversation during optional Status: %v", err)
+		}
+		if info, err := file.Stat(); err != nil || info.Mode().Perm() != 0600 {
+			t.Fatal("optional Status did not use the private conversation lock", err)
+		}
 		return supervisor.IRCWireReply{Outcome: "running"}, ctx.Err()
 	}}
 	state := sessionview.State{
@@ -140,9 +173,22 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 	}()
 	sample, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	got := snajpagentSampleMemberOffer(sample, func(ctx context.Context) string {
-		return f.server.snajpagentMemberDirectOffer(ctx, host, team, proof, fresh, client, state, "selected")
-	})
+	sampleOffer := func() string {
+		return snajpagentSampleMemberOffer(sample, func(ctx context.Context) string {
+			return f.server.snajpagentMemberDirectOffer(ctx, host, team, proof, fresh, client, state, "selected")
+		})
+	}
+	// Let the first optional Status create the cold lock. Exclusivity at
+	// the other session's identical incarnation key must not hide Send.
+	unlockOtherSession, err := teams.LockConversation(ctx, "2026-12-19-independent", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlockOtherSession()
+	if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("selected lock unexpectedly present before the first offer", err)
+	}
+	got := sampleOffer()
 	want := f.server.snajpagentMemberDirectSelection(team, proof, "selected", state)
 	if got != want || roomCalls != 1 || f.host.hostInspects.Load() != inspectBefore+1 || f.host.inspections.Load() != workerBefore+2 {
 		t.Fatalf("offer = %t, room calls = %d, host inspections = %d, lead inspections = %d",
@@ -159,6 +205,40 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		t.Fatalf("Idle snapshot and exact offer did not publish: %d", response.Code)
 	}
 
+	// Whole keeps all its exact conversation locks while inspecting any
+	// other member. The selected member still publishes matched Idle, but
+	// cannot issue the optional status exchange that contends with it.
+	unlockSelected, err := teams.LockConversation(ctx, destination.Session.Slug, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlockPeer, err := teams.LockConversation(ctx, destination.Session.Slug, otherKey)
+	if err != nil {
+		unlockSelected()
+		t.Fatal(err)
+	}
+	blocked := sampleOffer()
+	response = &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+	f.server.publishSnajpagentMemberActivity(sample, response, teamActivity{Address: selected.Address, Snapshot: &snapshot},
+		"0", blocked, true, context.Context.Err)
+	unlockPeer()
+	unlockSelected()
+	if blocked != "" || roomCalls != 1 || response.Code != http.StatusOK ||
+		response.Result().Header.Get(snajpagentSendFrontierHeader) != "" ||
+		response.Result().Header.Get(snajpagentControllerAttachedHeader) != "0" ||
+		response.Result().Header.Get(snajpagentTurnCountsHeader) != "1" || !strings.Contains(response.Body.String(), `"currentState":"idle"`) {
+		t.Fatalf("contended Idle changed publication or reached the Room: status=%d, offer=%t, calls=%d, body=%s",
+			response.Code, blocked != "", roomCalls, response.Body.String())
+	}
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	if err := verifySnajpagentMemberOfferRoom(canceled, host, team, proof, fresh); !errors.Is(err, context.Canceled) || roomCalls != 1 {
+		t.Fatalf("canceled offer reached Room Status: calls=%d, err=%v", roomCalls, err)
+	}
+	if got := sampleOffer(); got != want || roomCalls != 2 || f.host.hostInspects.Load() != inspectBefore+1 {
+		t.Fatalf("released cohort withheld ordinary Send: offer=%t, calls=%d", got == want, roomCalls)
+	}
+
 	working := state
 	working.Active, working.ActiveTurnID = true, strings.Repeat("f", 32)
 	if offer := f.server.snajpagentMemberDirectOffer(sample, host, team, proof, fresh, client, working, "selected"); offer != "" {
@@ -170,7 +250,7 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		t.Fatal("Room status accepted a different supervisor")
 	}
 	room.State = "revoked"
-	if err := verifySnajpagentMemberOfferRoom(sample, host, team, proof, fresh); err == nil || roomCalls != 1 {
+	if err := verifySnajpagentMemberOfferRoom(sample, host, team, proof, fresh); err == nil || roomCalls != 2 {
 		t.Fatal("Room withdrawal reached the native status exchange")
 	}
 }

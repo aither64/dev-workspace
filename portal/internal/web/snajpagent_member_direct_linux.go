@@ -112,9 +112,17 @@ func verifySnajpagentMemberOfferRoom(ctx context.Context, host snajpagentRoomObs
 	proof teamruntime.SnajpagentReadyMember, fresh hostcontroller.HostObservation,
 ) error {
 	room := snajpagentMemberDirectRoom(op, proof)
-	if room == nil {
+	if room == nil || op.teams == nil {
 		return sessionlaunch.ErrHeld
 	}
+	// Room Status uses the supervisor mutation generation. Let an
+	// exclusive delivery or Whole Fork prove its worker without overlap.
+	ref := snajpagentMemberDirectRef(proof)
+	unlock, err := op.teams.TryLockConversationShared(ctx, ref.Session.Slug, ref.Session.Incarnation+"/"+ref.Incarnation)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	ready, _, err := observeSnajpagentRunningOwner(ctx, host, op.Custody, fresh)
 	if err != nil {
 		return err

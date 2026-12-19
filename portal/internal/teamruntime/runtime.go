@@ -922,30 +922,47 @@ func (store *Store) ensureDirectoryMode() error {
 // LockConversation serializes CLI and portal mutations for one native target,
 // including same-ID receipt recovery. Acquire after runtime -> team ownership.
 func (store *Store) LockConversation(ctx context.Context, slug, thread string) (func(), error) {
-	return store.lockConversation(ctx, slug, thread, unix.LOCK_EX)
+	return store.lockConversation(ctx, slug, thread, unix.LOCK_EX, true)
 }
 
 // LockConversationShared excludes mutations while independent stopped readers
 // reprove the same destination under their runtime and Team read locks.
 func (store *Store) LockConversationShared(ctx context.Context, slug, thread string) (func(), error) {
-	return store.lockConversation(ctx, slug, thread, unix.LOCK_SH)
+	return store.lockConversation(ctx, slug, thread, unix.LOCK_SH, true)
 }
 
-func (store *Store) lockConversation(ctx context.Context, slug, thread string, mode int) (func(), error) {
+// TryLockConversationShared lets an optional read yield to an exclusive
+// conversation operation without waiting or using a second lock inode.
+func (store *Store) TryLockConversationShared(ctx context.Context, slug, thread string) (func(), error) {
+	return store.lockConversation(ctx, slug, thread, unix.LOCK_SH, false)
+}
+
+func (store *Store) lockConversation(ctx context.Context, slug, thread string, mode int, wait bool) (func(), error) {
 	if ctx == nil || !session.ValidSlug(slug) || strings.TrimSpace(thread) == "" {
 		return nil, errors.New("invalid team conversation")
 	}
 	digest := sha256.Sum256([]byte(thread))
-	return lockTeamFile(ctx, filepath.Join(store.directory, slug+".conversation-"+hex.EncodeToString(digest[:])+".lock"), mode)
+	return acquireTeamFile(ctx, filepath.Join(store.directory, slug+".conversation-"+hex.EncodeToString(digest[:])+".lock"), mode, wait)
 }
 
 func lockTeamFile(ctx context.Context, path string, mode int) (func(), error) {
+	return acquireTeamFile(ctx, path, mode, true)
+}
+
+func acquireTeamFile(ctx context.Context, path string, mode int, wait bool) (func(), error) {
+	if err := ctx.Err(); !wait && err != nil {
+		return nil, err
+	}
 	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
+	var tick <-chan time.Time
+	if wait {
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		tick = ticker.C
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			lock.Close()
@@ -958,7 +975,7 @@ func lockTeamFile(ctx context.Context, path string, mode int) (func(), error) {
 				_ = lock.Close()
 			}, nil
 		}
-		if err != unix.EWOULDBLOCK && err != unix.EAGAIN {
+		if !wait || err != unix.EWOULDBLOCK && err != unix.EAGAIN {
 			lock.Close()
 			return nil, err
 		}
@@ -966,7 +983,7 @@ func lockTeamFile(ctx context.Context, path string, mode int) (func(), error) {
 		case <-ctx.Done():
 			lock.Close()
 			return nil, ctx.Err()
-		case <-ticker.C:
+		case <-tick:
 		}
 	}
 }
