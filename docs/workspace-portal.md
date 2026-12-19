@@ -1307,6 +1307,21 @@ and session identity. Clearing the error does not release held work or change
 original message receipts. Identity, lifecycle and malformed-state refusals
 require explicit Retry after repair.
 
+### Retained managed Snajpagent Send after provider failure
+
+The paired reader can qualify an explicit ordinary Submit on an original
+fixed gateway Full team after a settled provider failure. The portal checks
+the prior Direct input at the exact idle journal boundary and accounts for
+the intervening controller generations. The operator chooses this delivery
+mode for a new plain message. Concurrent native work can cause the message
+to join a current turn or enter the native queue.
+
+The portal retains the ordinary receipt and reports the recorded outcome.
+After a lost response, Check delivery uses the original request on the same
+owner. A matching predecessor and input proof also qualify the new input for
+protected History. A deployment that disables fresh ordinary issuance must
+keep readers compatible with existing ordinary receipts.
+
 ### Managed Snajpagent after a host reboot
 
 The portal checks active managed Snajpagent sessions during its startup recovery

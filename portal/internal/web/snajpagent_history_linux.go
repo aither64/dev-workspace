@@ -1090,8 +1090,13 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Request, queueMutation bool) bool {
 	origins := req.Header.Values("Origin")
 	frontiers := req.Header.Values(snajpagentSendFrontierHeader)
+	ordinary := req.Header.Values(snajpagentOrdinarySendHeader)
 	transport := newSnajpagentHistoryTransport(w)
 	selection := ""
+	if len(ordinary) != 0 && (queueMutation || len(ordinary) != 1 || ordinary[0] != "1") {
+		refuseSnajpagentHTTP(w, req, http.NotFound)
+		return false
+	}
 	if queueMutation && len(frontiers) != 0 || !queueMutation && (len(frontiers) != 1 || !messageDigestPattern.MatchString(frontiers[0])) {
 		refuseSnajpagentHTTP(w, req, http.NotFound)
 		return false
@@ -1116,6 +1121,13 @@ func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Reque
 	ctx := context.WithValue(req.Context(), snajpagentWebDirectKey{}, selection)
 	ctx = context.WithValue(ctx, snajpagentWebQueueMutationKey{}, queueMutation)
 	retry, fields := snajpagentStagedDirectFields(body, queueMutation)
+	if len(ordinary) == 1 {
+		if !snajpagentStagedOrdinaryFields(fields) {
+			refuseSnajpagentHTTP(w, req, http.NotFound)
+			return false
+		}
+		ctx = context.WithValue(ctx, snajpagentWebOrdinarySendKey{}, true)
+	}
 	ctx = context.WithValue(ctx, snajpagentWebDirectRetryKey{}, retry)
 	if !queueMutation && retry && snajpagentStagedFileLookup(fields) {
 		ctx = context.WithValue(ctx, snajpagentWebDirectFileLookupKey{}, true)
@@ -1831,6 +1843,9 @@ func (w *snajpagentHistoryTransport) checkWrite() {
 
 func (w *snajpagentHistoryTransport) WriteHeader(status int) {
 	w.checkWrite()
+	if status != http.StatusAccepted {
+		w.Header().Del(snajpagentOrdinaryEventHeader)
+	}
 	if status != http.StatusOK {
 		w.Header().Del(snajpagentPublicHistoryHeader)
 	}
@@ -1860,6 +1875,7 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 		}
 		if w.status != http.StatusOK {
 			header.Del(snajpagentSendFrontierHeader)
+			header.Del(snajpagentOrdinarySendHeader)
 			header.Del(snajpagentPublicHistoryHeader)
 		}
 		w.checkAdditionalPublication()
@@ -2618,12 +2634,16 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state) == nil {
 			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state, stopCut.OperationID, lead.binding.Revision)
 		}
+		var ordinaryFrontier string
+		if mounted && services.direct != nil && readerExecutable != "" {
+			ordinaryFrontier = s.snajpagentOrdinaryHistoryOffer(ctx, grant, lead, pinned, frontier)
+		}
 		var planRow, planSame, planTransfer string
 		if planReady {
 			proposal, planErr := s.snajpagentPlanProposalAt(ctx, lead, planPage.answer, pinned.bound, state)
 			if planErr == nil {
 				planRow = proposal.answer.RowID
-				if frontier != "" && messageDigestPattern.MatchString(proposal.revision) && s.checkSnajpagentPlan(ctx, "same") == nil {
+				if frontier != "" && ordinaryFrontier == "" && messageDigestPattern.MatchString(proposal.revision) && s.checkSnajpagentPlan(ctx, "same") == nil {
 					same := proposal
 					same.stopOperation = stopCut.OperationID
 					planSame = same.seal(runtime.key, grant, lead, "same")
@@ -2712,7 +2732,15 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 					return s.snajpagentPublicHistoryWitness(ctx, lead, pinned, &publicReader)
 				})
 		}
-		if frontier != "" {
+		if ordinaryFrontier != "" {
+			checkOperator := s.config.SnajpagentNew.CheckOperator
+			bindSnajpagentOrdinaryHistoryOffer(transport, ordinaryFrontier, func(ctx context.Context) error {
+				if checkOperator(ctx) != nil || services.admitSend(ctx, scope, custody, selection) != nil {
+					return sessionlaunch.ErrHeld
+				}
+				return pinned.recheck(ctx)
+			})
+		} else if frontier != "" {
 			transport.Header().Set(snajpagentSendFrontierHeader, frontier)
 		}
 		if planSame != "" || planTransfer != "" {

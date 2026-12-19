@@ -1,0 +1,151 @@
+package web
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+)
+
+const snajpagentOrdinarySendHeader = "X-Workspace-Ordinary-Send"
+
+type snajpagentOrdinaryFailedDirect = history.PublicFailedDirectInput
+
+// Keep the ordinary choice outside the Direct signing domain while retaining
+// all of the existing selected idle frontier's commitments.
+func snajpagentOrdinarySendFrontier(key [32]byte, directFrontier string) string {
+	if !messageDigestPattern.MatchString(directFrontier) {
+		return ""
+	}
+	mac := hmac.New(sha256.New, key[:])
+	_, _ = mac.Write([]byte("dev-workspace/snajpagent/ordinary-send-v1\x00"))
+	_, _ = mac.Write([]byte(directFrontier))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) proveSnajpagentOrdinaryTerminal(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
+	pinned snajpagentPinnedHistory, store *inputdelivery.ManagedStore, input snajpagentOrdinaryFailedDirect,
+) error {
+	installed := s.config.SnajpagentNew
+	if grant == nil || grant.audience != lead.audience || installed == nil || installed.CheckOperator == nil ||
+		installed.CheckOperator(ctx) != nil || pinned.idlePin == nil || pinned.active ||
+		pinned.state.Active || pinned.recheck == nil || s.snajpagentHistory.services.protected.openReader == nil {
+		return sessionlaunch.ErrHeld
+	}
+	openReader := s.snajpagentHistory.services.protected.openReader
+	executable := pinned.snapshot.Executable
+	reader, err := openReader(ctx, executable)
+	if err != nil || reader == "" {
+		return sessionlaunch.ErrHeld
+	}
+	selected := grant.publicReader.Load()
+	if selected == snajpagentStrictHistorySelection {
+		selected = nil
+	}
+	witness, err := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, selected)
+	candidate := snajpagentPublicHistoryReader{executable: reader, witness: witness}
+	if err != nil || selected != nil && *selected != candidate {
+		return sessionlaunch.ErrHeld
+	}
+	proof, err := s.prepareSnajpagentPublicDisplay(ctx, grant, lead, pinned, executable, candidate)
+	if err != nil {
+		return err
+	}
+	attached := make(map[uint64]inputdelivery.ManagedAttempt)
+	inputs, digest, err := readSnajpagentPublicInputsWithFiles(ctx, lead, pinned.bound, store, nil, attached)
+	prior, ok := inputs[input.Sequence]
+	if err != nil || !ok || history.Watermark(prior.predecessor) != input.Predecessor ||
+		prior.textSHA256 != input.WireSHA256 || prior.steerTurn != "" || prior.privateSHA256 != "" || prior.ordinary {
+		return sessionlaunch.ErrHeld
+	}
+	files, err := s.openSnajpagentPublicAttachments(ctx, grant, lead, store, inputs, attached)
+	if err != nil {
+		return err
+	}
+	proof.admission.InputSHA256, proof.admission.PrivateInputs = digest, files.setup
+	if err := grant.helpers.VerifyPublicFailedDirect(ctx, proof.admission, input); err != nil {
+		return err
+	}
+	afterWitness, err := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, &candidate)
+	afterReader, readerErr := openReader(ctx, executable)
+	if err != nil || afterWitness != witness || readerErr != nil || afterReader != reader || !proof.files.unchanged() ||
+		(files.check != nil && files.check(ctx) != nil) || pinned.recheck(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	return ctx.Err()
+}
+
+// Only the retained lead Newest path calls this after its normal Send admission.
+// A failed optional observation leaves the existing Direct projection usable.
+func (s *Server) snajpagentOrdinaryHistoryOffer(ctx context.Context, grant *snajpagentHistoryGrant,
+	lead *snajpagentHistoryLead, pinned snajpagentPinnedHistory, frontier string,
+) string {
+	if frontier == "" || !grant.audience.lookupSend || !s.snajpagentOrdinarySendScope(lead) {
+		return ""
+	}
+	wait, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	store, err := s.openSnajpagentDisplayStore(wait, grant)
+	if err != nil {
+		return ""
+	}
+	defer store.Close(context.WithoutCancel(ctx))
+	admission, err := readSnajpagentOrdinaryAdmission(wait, lead, store, pinned.bound)
+	if err != nil || s.proveSnajpagentOrdinaryTerminal(wait, grant, lead, pinned, store, admission.ProofInput) != nil {
+		return ""
+	}
+	return snajpagentOrdinarySendFrontier(s.snajpagentHistory.key, frontier)
+}
+
+func bindSnajpagentOrdinaryHistoryOffer(transport *snajpagentHistoryTransport, frontier string, check func(context.Context) error) {
+	transport.Header().Set(snajpagentSendFrontierHeader, frontier)
+	transport.Header().Set(snajpagentOrdinarySendHeader, "1")
+	previousCheck := transport.checkPublication
+	transport.checkPublication = func(ctx context.Context) error {
+		scopeLost := previousCheck != nil && previousCheck(ctx) != nil
+		if frontier != "" && (scopeLost || check(ctx) != nil) {
+			if transport.wrote {
+				return sessionlaunch.ErrHeld
+			}
+			frontier = ""
+			transport.Header().Del(snajpagentSendFrontierHeader)
+			transport.Header().Del(snajpagentOrdinarySendHeader)
+		}
+		if scopeLost {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+}
+
+// Read only the saved native Submit outcome. Unlike a Direct receipt it has
+// no echoed predecessor or wire. The private page independently verifies them
+// from the pinned journal against the plain input inventory before projection.
+func snajpagentPublicOrdinaryReceipt(lead *snajpagentHistoryLead, row inputdelivery.ManagedAttempt) (sessionview.Receipt, bool, error) {
+	receipt, ordinary, err := snajpagentSavedOrdinaryReceipt(row)
+	if err != nil || !ordinary {
+		return receipt, ordinary, err
+	}
+	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
+	var detail snajpagentDirectIntentDetail
+	if row.Retired || row.Claim == nil || row.Key.Session != ref.Session || row.Key.Member != ref.Member ||
+		row.Key.Conversation != ref.Incarnation || row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
+		row.Intent.BindingRevision != lead.originalBinding.Revision || json.Unmarshal(row.Intent.Detail, &detail) != nil ||
+		detail.ReceiptID != lead.receipt.ReceiptID || detail.ReceiptSHA256 != lead.audience.receiptSHA256 ||
+		detail.Boot != owner.BootID || detail.PID != owner.PID || detail.Start != owner.StartTicks {
+		return sessionview.Receipt{}, true, sessionlaunch.ErrHeld
+	}
+	return receipt, true, nil
+}
+
+func snajpagentPublicOrdinaryInput(row inputdelivery.ManagedAttempt) snajpagentPublicInput {
+	return snajpagentPublicInput{claim: *row.Claim, predecessor: row.Intent.Frontier,
+		textSHA256: row.Intent.TextSHA256, ordinary: true}
+}

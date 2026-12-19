@@ -134,6 +134,10 @@ const (
 	ManagedComposer      ManagedKind = "composer"
 )
 
+// ManagedOrdinarySubmitProtocol is reserved for lead Direct-key rows dispatched
+// with the explicitly selected ordinary native Submit protocol.
+const ManagedOrdinarySubmitProtocol = "ordinary-v1"
+
 type ManagedProofState string
 
 const (
@@ -1062,9 +1066,20 @@ func (p ManagedInputProof) validate(key ManagedKey, intent ManagedIntent, claim 
 	case ManagedProofUnknown, ManagedProofPending, ManagedProofRefused:
 		return p.Event == "" && p.Sequence == 0
 	case ManagedProofUnexpected:
-		return key.Kind == ManagedAssignment &&
-			(p.Event == "future_turn_queued" || p.Event == "steering_added") &&
-			p.Sequence > 0 && p.Sequence <= math.MaxInt64
+		if p.Sequence == 0 || p.Sequence > math.MaxInt64 {
+			return false
+		}
+		raced := p.Event == "future_turn_queued" || p.Event == "steering_added"
+		if key.Kind == ManagedAssignment {
+			return raced
+		}
+		var detail struct {
+			Protocol string `json:"protocol"`
+		}
+		return key.Kind == ManagedDirect && key.Member == "lead" &&
+			json.Unmarshal(intent.Detail, &detail) == nil && detail.Protocol == ManagedOrdinarySubmitProtocol &&
+			p.Sequence > intent.Frontier.Sequence &&
+			(raced || p.Event == "input_received" && p.Sequence > intent.Frontier.Sequence+1)
 	case ManagedProofAccepted:
 		event := "input_received"
 		switch key.Kind {

@@ -174,7 +174,7 @@ func (f snajpagentDirectFixture) connect(t *testing.T, transition *os.File,
 	socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
 		if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
 			"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
-			"features": []string{"observe", "control", "receipts", sessionview.DirectSubmitCapability},
+			"features": []string{"observe", "control", "receipts", "submit", sessionview.DirectSubmitCapability},
 		}); err != nil {
 			return err
 		}

@@ -48,7 +48,7 @@ func (s *Server) dispatchSnajpagentMemberDirect(w http.ResponseWriter, r *http.R
 		!s.snajpagentWebIngress(r) || !snajpagentPrivateHTTP1(r) || len(r.TransferEncoding) != 0 ||
 		r.Body == nil || r.ContentLength <= 0 || transport == nil ||
 		len(scopes) != 1 || !messageDigestPattern.MatchString(scopes[0]) ||
-		len(frontiers) != 1 || !messageDigestPattern.MatchString(frontiers[0]) {
+		len(frontiers) != 1 || !messageDigestPattern.MatchString(frontiers[0]) || len(r.Header.Values(snajpagentOrdinarySendHeader)) != 0 {
 		refuseSnajpagentHTTP(w, r, http.NotFound)
 		return
 	}
