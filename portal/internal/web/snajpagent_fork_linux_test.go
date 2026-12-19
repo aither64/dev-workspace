@@ -184,6 +184,9 @@ func TestSnajpagentForkMountedSourceAndPermission(t *testing.T) {
 					t.Errorf("rendered %d instances of %s, offered=%t", count, control, offered)
 				}
 			}
+			if strings.Contains(body, `id="fork-disabled-reason"`) {
+				t.Error("rendered a disabled Fork hint on an eligible or read-only page")
+			}
 			grant, _ := runtime.observedHistoryGrant(scope)
 			if grant == nil || (checks == 1) != offered || f.opens.Load() != 0 {
 				t.Fatal("landing ran the wrong capability checks")

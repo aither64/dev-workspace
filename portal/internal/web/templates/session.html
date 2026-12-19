@@ -335,7 +335,7 @@
       <button id="session-actions-toggle" class="quiet session-action-more" type="button" popovertarget="session-actions" title="More session actions" aria-label="More session actions"><span aria-hidden="true">⌄</span></button>
       </div>
       <nav id="session-actions" class="sidebar-menu session-actions-popover" popover="auto" aria-label="Session actions">
-      {{if or .ForkAvailable (and (not .ProtectedLead) .Session.Interactive)}}{{template "session-fork-open" .}}{{end}}
+      {{template "session-fork-action" .}}
       {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-delete-action" .}}{{end}}
       </nav>
 {{end}}
@@ -621,7 +621,13 @@
   {{end}}
 {{end}}
 
-{{define "session-fork-open"}}<button id="fork-open" type="button" class="quiet" title="Fork session" aria-label="Fork session"><span class="rail-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="7" cy="5" r="2.5"/><circle cx="17" cy="5" r="2.5"/><circle cx="7" cy="19" r="2.5"/><path d="M7 7.5v9M17 7.5v1A4.5 4.5 0 0 1 12.5 13H7"/></svg></span><span class="rail-label">Fork session</span></button>{{end}}
+{{define "session-fork-action"}}
+  {{$enabled := or .ForkAvailable (and (not .ProtectedLead) .Session.Interactive)}}
+  {{if or $enabled (and .ProtectedLead .ProtectedLifecycle .ProtectedNavigation .ProtectedSend (not .LifecycleOnly) (not .Session.Archived))}}
+  <button{{if $enabled}} id="fork-open"{{end}} type="button" class="quiet"{{if $enabled}} title="Fork session" aria-label="Fork session"{{else}} disabled aria-describedby="fork-disabled-reason"{{end}}><span class="rail-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="7" cy="5" r="2.5"/><circle cx="17" cy="5" r="2.5"/><circle cx="7" cy="19" r="2.5"/><path d="M7 7.5v9M17 7.5v1A4.5 4.5 0 0 1 12.5 13H7"/></svg></span><span class="rail-label">Fork session</span></button>
+  {{if not $enabled}}<small id="fork-disabled-reason" class="muted">This conversation can’t be forked in its current state.</small>{{end}}
+  {{end}}
+{{end}}
 
 {{define "session-files-panel"}}
       <section id="files" class="tab-panel files-panel" role="tabpanel" aria-labelledby="session-tab-files">

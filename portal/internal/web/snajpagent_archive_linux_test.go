@@ -283,17 +283,38 @@ func TestSnajpagentProtectedLifecyclePageRequiresOperatorAndSoleLead(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	page := pageData{ProtectedLead: true, Session: &session.Summary{Manifest: session.Manifest{Slug: scope.Slug}}}
+	page := pageData{ProtectedLead: true, ProtectedNavigation: true, ProtectedSend: true,
+		Session: &session.Summary{Manifest: session.Manifest{Slug: scope.Slug}}}
 	if server.setSnajpagentLifecyclePage(t.Context(), &page, tracking) {
 		t.Fatal("offered protected lifecycle controls without operator proof")
+	}
+	response := httptest.NewRecorder()
+	server.render(response, "session", page)
+	if body := response.Body.String(); strings.Contains(body, `id="session-actions"`) ||
+		strings.Contains(body, `id="fork-disabled-reason"`) {
+		t.Fatal("offered a protected session action without operator proof")
 	}
 	services.CheckOperator = allow
 	if !server.setSnajpagentLifecyclePage(t.Context(), &page, tracking) || page.LifecycleTargetID == "" {
 		t.Fatal("did not offer lifecycle controls for the proved native lead")
 	}
-	for _, pending := range []bool{false, true} {
-		page.LifecycleOnly = pending
-		if pending {
+	for _, view := range []struct {
+		name                                          string
+		lifecycleOnly, archived, noNavigation, noSend bool
+		wantForkHint                                  bool
+	}{
+		{name: "live", wantForkHint: true},
+		{name: "lifecycle-only", lifecycleOnly: true},
+		{name: "archived", archived: true},
+		{name: "no navigation", noNavigation: true},
+		{name: "read-only", noSend: true},
+	} {
+		page.LifecycleOnly = view.lifecycleOnly
+		page.Session.Archived = view.archived
+		page.ProtectedNavigation = !view.noNavigation
+		page.ProtectedSend = !view.noSend
+		page.PendingLifecycle = ""
+		if view.lifecycleOnly {
 			page.PendingLifecycle = "archive"
 		}
 		response := httptest.NewRecorder()
@@ -301,8 +322,8 @@ func TestSnajpagentProtectedLifecyclePageRequiresOperatorAndSoleLead(t *testing.
 		body := response.Body.String()
 		_, archiveButton, found := strings.Cut(body, `<button id="archive-session-open"`)
 		attributes, _, _ := strings.Cut(archiveButton, ">")
-		if !found || !strings.Contains(attributes, " disabled") || strings.Contains(attributes, " hidden") {
-			t.Errorf("protected Archive must be visible and disabled before mounting (pending=%t)", pending)
+		if !found || !strings.Contains(attributes, " disabled") || strings.Contains(attributes, " hidden") != view.archived {
+			t.Errorf("protected Archive has incorrect initial visibility or state on %s view", view.name)
 		}
 		for _, control := range []string{`data-protected-lifecycle`, `id="archive-session-form"`, `id="revive-session-form"`,
 			`id="delete-session-form"`, `id="lifecycle-operation-status"`, `Force deletion of dirty worktrees`} {
@@ -310,9 +331,26 @@ func TestSnajpagentProtectedLifecyclePageRequiresOperatorAndSoleLead(t *testing.
 				t.Errorf("protected page is missing %q", control)
 			}
 		}
+		_, actions, _ := strings.Cut(body, `<nav id="session-actions"`)
+		menu, _, _ := strings.Cut(actions, "</nav>")
+		const forkLabel = `<span class="rail-label">Fork session</span>`
+		if view.wantForkHint {
+			if strings.Count(menu, forkLabel) != 1 ||
+				!strings.Contains(menu, `<button type="button" class="quiet" disabled aria-describedby="fork-disabled-reason">`) ||
+				!strings.Contains(menu, `<small id="fork-disabled-reason" class="muted">This conversation can’t be forked in its current state.</small>`) {
+				t.Error("live protected menu must explain why Fork is disabled")
+			}
+		} else if strings.Contains(body, forkLabel) || strings.Contains(body, `id="fork-disabled-reason"`) {
+			t.Errorf("protected %s view rendered a disabled Fork row", view.name)
+		}
+		for _, action := range []string{`id="fork-open"`, `id="fork-dialog"`, `id="fork-form"`} {
+			if strings.Contains(body, action) {
+				t.Errorf("protected %s view rendered an active Fork control %s", view.name, action)
+			}
+		}
 		if strings.Contains(body, fixture.lead.Owner.SessionID) || strings.Contains(body, "or an active Codex turn") ||
-			strings.Contains(body, `id="transcript"`) == pending {
-			t.Fatal("protected page rendered private, incompatible or unfenced content")
+			strings.Contains(body, `id="transcript"`) == view.lifecycleOnly {
+			t.Fatalf("protected %s view rendered private, incompatible or unfenced content", view.name)
 		}
 	}
 	roster := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "codex-teams", scope.Workspace), scope.Slug+".json")
