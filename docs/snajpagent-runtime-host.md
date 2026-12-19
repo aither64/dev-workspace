@@ -314,6 +314,14 @@ native writer. The original executable and writer proof still govern runtime
 actions, lifecycle and archive recovery. Use the same qualified display
 reader across active and idle pages when that reader is installed.
 
+A serving declaration with `primaryPackage` reconnects to an existing
+own-writer package and its exact `pairedPackage`. The primary still owns New,
+receipts, recovery and Whole Fork. The serving package supplies the portal,
+the matched Snajpagent Start client and its paired History reader. Use the
+site's guarded reconnect and rollback procedure for this declaration. The
+`portal-serving install`, `restore` and `close-new` commands apply to the
+declarations described below.
+
 Some retained Team leads lack a protected history record for a long turn. To
 display those turns, the paired reader needs independent evidence of the original
 login revision and running owner. Keep the owner and revision digests in the
