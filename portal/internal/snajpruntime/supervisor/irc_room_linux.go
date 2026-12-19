@@ -414,11 +414,13 @@ func (s *workerServer) attachIRCRoomMember(ctx context.Context, room *ircRoom, a
 		return err
 	}
 	if attempted.offered {
-		if attempted.rejoinHeld && room.live() && room.drain() == nil {
-			// A later pass must admit the same room and consume the
-			// exact accepted sides before offering another pair.
+		if attempted.rejoinHeld {
+			// Keep the receipt owner for retirement even if authority
+			// was lost while the replacement was in flight.
 			room.holdPeer(address)
-			return err
+			if room.live() && room.drain() == nil {
+				return err
+			}
 		}
 		// An interrupted descriptor transfer can retire the host control.
 		// Shut down every link on this endpoint before reporting the hold.
