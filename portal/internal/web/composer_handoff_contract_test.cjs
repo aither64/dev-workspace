@@ -83,7 +83,8 @@ function receiptButtons(f) {
     f.context.document={activeElement:null,getElementById:()=>f.receiptContainer,createElement:element};
     f.context.messageReceiptLabel=helpers.messageReceiptLabel;
     f.context.messageReceiptDescription=helpers.messageReceiptDescription;
-    vm.runInContext(section("  const renderMessageReceipts =", "  loadMessageReceipts();")+
+    vm.runInContext(section("  const messageReceiptRow =", "  const messageReceiptDescription =")+
+      section("  const renderMessageReceipts =", "  loadMessageReceipts();")+
       "globalThis.testRenderReceipts=renderMessageReceipts;",f.context);
   }
   f.context.testRenderReceipts();

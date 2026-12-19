@@ -423,9 +423,18 @@
   const isPendingPiSend = (error, entry) => isPiDelivery(entry) && error?.status === 409 && error.code === "message_pending" &&
     error.pending === true && error.clientUserMessageId === entry.id && error.delivery === entry.delivery && error.notSent !== true;
   const messageReceiptLabel = (entry, backend = "codex") => entry.dropped || entry.dismissed || entry.state === "observed" ? "" :
-    entry.state === "accepted" ? (backend === "pi" ? "Sent" : "Sent to Codex") : entry.checkingDelivery ? "Checking delivery…" : entry.state === "pending" ? (isPiDelivery(entry) ? (entry.delivery === "steer" ? "Steer pending" : "Follow-up queued") : "Queued for Pi") : entry.state === "waiting" ? "Waiting to send" :
+    entry.state === "accepted" ? (backend === "codex" ? "Sent to Codex" : "Sent") : entry.checkingDelivery ? "Checking delivery…" : entry.state === "pending" ? (isPiDelivery(entry) ? (entry.delivery === "steer" ? "Steer pending" : "Follow-up queued") : "Queued for Pi") : entry.state === "waiting" ? "Waiting to send" :
       (backend === "pi" && isTerminalPiSend(entry)) ? "Pi did not accept this message" : entry.state === "failed" ? "Not sent" : entry.state === "sending" ? "Sending…" :
       entry.state === "unsent" ? "Not sent." : entry.replacementId ? "Original outcome unknown. Another copy requested." : "Outcome unknown.";
+  const messageReceiptRow = (page, state, label, text) => {
+    const item = page.createElement("div"), status = page.createElement("strong"), message = page.createElement("span");
+    item.className = "message-receipt";
+    item.dataset.receiptState = state;
+    status.textContent = label;
+    message.textContent = text;
+    item.append(status, message);
+    return item;
+  };
   const messageReceiptDescription = entry => entry.state === "pending" && isPiDelivery(entry) ?
     (entry.delivery === "steer" ? "Waiting for Pi to accept the steer." : "Waiting for Pi to accept the follow-up.") : "";
   // This tab owns dispatch order; the existing send/queue records still own
@@ -2117,13 +2126,28 @@
     };
   };
 
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, frontier, composerOffers, consume, refresh, uploadClient, memberDirect = false}) => {
+  const matchesMaskedReceiptText = (message, visible) => {
+    const parts = visible.split("<redacted:secret>");
+    const first = parts[0], last = parts.at(-1);
+    if (parts.length === 1 || !message.startsWith(first) || !message.endsWith(last)) return false;
+    let offset = first.length;
+    const end = message.length - last.length;
+    for (const part of parts.slice(1, -1)) {
+      const start = message.indexOf(part, offset + 1);
+      if (start < 0 || start + part.length >= end) return false;
+      offset = start + part.length;
+    }
+    return offset < end;
+  };
+
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, hasNewest = () => true, frontier, composerOffers, consume, refresh, uploadClient, memberDirect = false}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
     const queue = page.getElementById("message-queue");
     const check = page.getElementById("message-check-delivery");
     const notice = page.getElementById("message-submission-status");
+    const receipts = page.getElementById("message-receipts");
     if ((!client.message && !memberDirect) || !check || !notice || (form && (!textarea || !send))) return null;
     const maxBytes = Number(textarea?.maxLength ?? check.dataset.maxMessageBytes);
     const storageError = "Browser storage is unavailable; messages cannot be submitted safely.";
@@ -2163,6 +2187,92 @@
     let store = attemptStore(key);
     let attempts = store?.load(), attempt = attempts?.[0] || null;
     let blocked = !attempts, active = null, draftGeneration = 0, uploads = null;
+    const leadKey = key;
+    const previewScopes = new Map();
+    const canPreview = () => receipts && form && key && currentScope() && ownsScope() &&
+      (key !== leadKey || !form.hasAttribute("data-protected-member-form"));
+    const inputReady = () => hasNewest() && (!canPreview() || previewScopes.get(key)?.cut != null);
+    const previewState = () => {
+      if (!previewScopes.has(key)) previewScopes.set(key, {cut: null, matched: 0n, rows: []});
+      return previewScopes.get(key);
+    };
+    let renderedRows, renderedAttempt, renderedNotice, renderedChecking;
+    const renderPreviews = () => {
+      if (!receipts) return;
+      const rows = canPreview() ? previewScopes.get(key)?.rows : undefined;
+      const id = attempt?.id, status = notice.textContent, checking = Boolean(active);
+      if (rows === renderedRows && id === renderedAttempt && status === renderedNotice && checking === renderedChecking) return;
+      renderedRows = rows; renderedAttempt = id; renderedNotice = status; renderedChecking = checking;
+      const visible = (rows || []).filter(row => !row.observed && (!row.restored || checking && row.original.id === id));
+      receipts.replaceChildren(...visible.map(({original, match}) => {
+        const files = original.attachmentIds?.length || 0;
+        const text = [match?.text ?? original.message, files ? `${files} ${files === 1 ? "file" : "files"}` : ""].filter(Boolean).join("\n");
+        const pending = original.id === id;
+        const state = pending ? "sending" : "accepted";
+        const label = pending && status ? status : messageReceiptLabel({state}, "snajpagent");
+        return messageReceiptRow(page, state, label, text);
+      }));
+      receipts.hidden = visible.length === 0;
+      notice.hidden = !status || visible.some(row => row.original.id === id);
+    };
+    const showPreview = (original, restored) => {
+      if (!canPreview() || original.action || original.plan || original.delivery === "followUp") return;
+      const state = previewState();
+      if (state.rows.some(row => row.original.id === original.id)) return;
+      state.rows = [...state.rows.slice(-19), {original, after: restored ? null : state.cut, restored}];
+    };
+    const settlePreview = (original, sent) => {
+      const state = previewScopes.get(key);
+      if (!state) return;
+      state.rows = state.rows.filter(row => row.original.id !== original.id || sent && !row.observed && !row.restored);
+    };
+    const observeNewest = entries => {
+      if (!canPreview()) return;
+      const state = previewState(), events = [];
+      let cut = state.cut ?? 0n;
+      for (const entry of entries) {
+        const event = /^event\/([1-9][0-9]{0,18})\/([a-z_]+)$/.exec(entry.itemId);
+        if (!event) continue;
+        const sequence = BigInt(event[1]);
+        if (sequence > cut) cut = sequence;
+        if (entry.kind === "userMessage") events.push({entry, sequence, kind: event[2]});
+      }
+      state.cut = cut;
+      if (!state.rows.length) return;
+      // This only removes duplicate display text. A protected row has no
+      // browser receipt ID and cannot settle or retry the original request.
+      events.sort((left, right) => Number(left.sequence - right.sequence));
+      for (const {entry, sequence, kind} of events) {
+        if (sequence <= state.matched) continue;
+        if (entry.attachments != null && !Array.isArray(entry.attachments)) continue;
+        const files = entry.attachments?.map(file => file?.id);
+        const index = state.rows.findIndex(({original, after, match}) => !match && after !== null && sequence > after &&
+          (original.delivery === "steer" ? kind === "steering_added" && (!entry.turnId || entry.turnId === original.turn) : kind === "input_received") &&
+          sameAttemptAttachments(original.attachmentIds, files) &&
+          (original.message === (entry.text || "") || typeof entry.text === "string" && matchesMaskedReceiptText(original.message, entry.text)));
+        if (index < 0) continue;
+        state.matched = sequence;
+        state.rows = state.rows.map((row, position) => position === index ?
+          {...row, match: {itemId: entry.itemId, text: entry.text || ""}} : row);
+      }
+      renderPreviews();
+    };
+    const reconcileVisible = rows => {
+      if (!rows.length) return;
+      const state = canPreview() ? previewScopes.get(key) : undefined;
+      if (!state?.rows.some(row => row.match && !row.observed)) return;
+      const visible = new Set(rows.filter(({entry}) => entry.kind === "userMessage").map(({entry}) => entry.itemId));
+      if (!state.rows.some(row => row.match && !row.observed && visible.has(row.match.itemId))) return;
+      state.rows = state.rows.flatMap(row => {
+        if (!row.match || row.observed || !visible.has(row.match.itemId)) return [row];
+        return row.original.id === attempt?.id ? [{...row, observed: true}] : [];
+      });
+      renderPreviews();
+    };
+    const clearPreviews = () => {
+      previewScopes.delete(key);
+      renderPreviews();
+    };
     const show = (message, warning = Boolean(message)) => renderComposerStatus(notice, message, warning);
     if (blocked && form && key) show(storageError);
     else if (attempt) {
@@ -2193,7 +2303,7 @@
         textarea.required = count === 0;
         renderComposerActions(send, queue, {
           steering: Boolean(offers.steer),
-          sendEnabled: available && (offers.steer ? count === 0 : Boolean(direct)) &&
+          sendEnabled: available && inputReady() && (offers.steer ? count === 0 : Boolean(direct)) &&
             Boolean(text || count) && uploads?.ready() !== false,
           queueVisible: Boolean(offers.followUp),
           queueEnabled: available && count === 0 && Boolean(text && offers.followUp),
@@ -2202,12 +2312,13 @@
       for (const control of page.querySelectorAll?.("[data-protected-queue-mutation], [data-protected-plan-mutation]") || []) {
         control.disabled = blocked || Boolean(attempt || active) || !currentScope();
       }
+      renderPreviews();
       checkOriginalDelivery();
     };
     const pause = () => {
       if (active && attempt && ownsScope()) show(unknown);
       submissions.pause(); submissions.resume(); active = null;
-      if (!ownsScope()) { uploads?.destroy(); uploads = null; }
+      if (!ownsScope()) { uploads?.destroy(); uploads = null; previewScopes.clear(); }
       update();
     };
     const submit = async (retry, requested = "", mutation = null, plan = null) => {
@@ -2219,6 +2330,7 @@
       const text = plan ? "Implement the plan." : mutation ? freshText(mutation.message) : freshText(draft);
       const ids = mutation || plan ? [] : uploads?.ready() ? uploads.ids() : [];
       if (!retry && (!form || !token(selection) || text === null ||
+          !mutation && !plan && delivery !== "followUp" && !inputReady() ||
           delivery && (uploads?.count() || !text) ||
           !mutation && !plan && ((!text && !ids.length) || uploads?.ready() === false) ||
           mutation?.action === "edit" && !text)) return;
@@ -2238,6 +2350,7 @@
         attemptDraft = {attempt, generation};
       }
       const original = attempt;
+      showPreview(original, retry);
       if (retry) deliveryCheck = original;
       // Allow the server's 30-second operation after its bounded body read.
       const read = submissions.begin(35_000);
@@ -2256,6 +2369,7 @@
         }
         attempt = null;
         deliveryCheck = null;
+        settlePreview(original, sent);
         const originalGeneration = attemptDraft?.attempt === original ? attemptDraft.generation : 0;
         attemptDraft = null;
         if (sent && !original.action && !original.plan && textarea && draftGeneration === generation &&
@@ -2287,7 +2401,7 @@
         } else settle();
       } catch (error) {
         if (!current()) return;
-        if ([401, 403, 404].includes(error.status)) deliveryCheck = original;
+        if ([401, 403, 404].includes(error.status)) { deliveryCheck = original; clearPreviews(); }
         if (read.signal.aborted) show(unknown);
         else if (error.status === 503 && error.code === "message_not_sent" && error.notSent) settle(error);
         else if (error.status === 409 && error.code === "message_pending" && error.pending &&
@@ -2306,7 +2420,6 @@
       submit: () => submit(false), queue: () => submit(false, "followUp"),
     });
     check.addEventListener("click", () => { void submit(true); });
-    const leadKey = key;
     const leadPlaceholder = textarea?.placeholder ?? "";
     const leadUploads = () => {
       const selected = new URLSearchParams(browser.location?.search).getAll("member");
@@ -2346,7 +2459,7 @@
     };
     leadUploads();
     update();
-    return {update, pause, selectTarget, mutateQueue: mutation => submit(false, "", mutation),
+    return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, mutateQueue: mutation => submit(false, "", mutation),
       implementPlan: plan => submit(false, "", null, plan)};
   };
 
@@ -3946,6 +4059,7 @@
       status: "reconnecting", error, showWarning: true, lastSuccessAt: null,
     }, retry);
     const loseHistory = error => {
+      composer?.clearPreviews();
       clear(true);
       // Keep the shared sync lane. A Newest that started before the loss
       // cannot restore its rows, status or selection even if abort arrives late.
@@ -4309,6 +4423,7 @@
       if (nodes.length !== entries.children.length || nodes.some((node, i) => entries.children[i] !== node)) {
         entries.replaceChildren(...nodes);
       }
+      composer?.reconcileVisible(historyRows);
     };
     const clearWorkingCaption = () => {
       if (!workingCaption) return;
@@ -4464,6 +4579,7 @@
         }
       }
       if (!isCurrent() || !currentHistoryScope()) return;
+      if (kind === "newest") composer?.observeNewest([...result.entries, ...tools, ...captions]);
       renderRows(changed, reset);
       if (kind === "newest") {
         renderedPage = true;
@@ -4615,6 +4731,9 @@
       if (queueChanged === true) queueView?.changed(sent, attempt);
       void stop?.read(true);
       sync?.retry();
+      if (sent && attempt && !attempt.action && !attempt.plan && attempt.delivery !== "followUp") {
+        sync?.scheduleRefresh(0);
+      }
     };
     const observeLead = () => {
       if (!boundScope()) { retire(); return; }
@@ -4666,6 +4785,7 @@
           if (member && (changed || denied || !error[protectedHistoryRetry])) {
             loseHistory("Conversation backend is unavailable");
           } else if (changed || denied || publicHistory && error.status === 503 && !error[protectedHistoryRetry]) {
+            if (changed || denied) composer?.clearPreviews();
             clear(error.status !== 401 && error.status !== 403);
           } else {
             if (member) clearWorkingCaption();
@@ -4723,6 +4843,7 @@
         });
       composer = mountProtectedDirectComposer({
         page, browser, client, assets, key: directKey, currentScope: current, ownsScope: () => !retired && boundScope(), uploadClient, memberDirect: memberDirectKeys.size > 0,
+        hasNewest: () => renderedPage,
         frontier: () => member ? memberFrontier : displayedFrontier,
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
         consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh,
@@ -9471,14 +9592,7 @@
       const heldUnknown = entry.state === "unknown" && messageDispatcher?.entries.some(candidate => candidate.id === entry.id);
       const label = cleanup ? "Sent; delivery status could not be saved." : messageReceiptLabel({...entry, ...(heldUnknown ? {dismissed: false} : {}), checkingDelivery: receiptEnquiries.has(entry.id)}, sendAttemptStorage?.conversationScope ? "pi" : "codex");
       if (!label) continue;
-      const item = document.createElement("div");
-      item.className = "message-receipt";
-      item.dataset.receiptState = entry.state;
-      const statusText = document.createElement("strong");
-      statusText.textContent = label;
-      const messageText = document.createElement("span");
-      messageText.textContent = entry.message;
-      item.append(statusText, messageText);
+      const item = messageReceiptRow(document, entry.state, label, entry.message);
       const description = cleanup ? "" : messageReceiptDescription(entry);
       if (description) {
         const detail = document.createElement("p");

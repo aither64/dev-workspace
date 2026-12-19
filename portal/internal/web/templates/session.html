@@ -445,7 +445,7 @@
 
 {{define "session-composer-context"}}
         <div class="composer-context">
-          {{if and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle)}}<div id="message-receipts" class="message-receipts" hidden></div>{{end}}
+          {{if or .ProtectedSend .ProtectedMemberSend (and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle))}}<div id="message-receipts" class="message-receipts" hidden></div>{{end}}
           {{if or .ProtectedComposer (and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle))}}
             {{template "session-queue-panel" .}}
             {{if or .ProtectedComposer .ConversationInteractive}}{{template "session-queue-status" .}}{{end}}
