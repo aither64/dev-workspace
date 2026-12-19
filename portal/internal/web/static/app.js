@@ -4061,7 +4061,62 @@
   const needsIdleActivityTiming = snapshot => !snapshot || snapshot.currentState === "idle" &&
     !(Number.isFinite(snapshot.stateSinceMs) && snapshot.stateSinceMs > 0 && snapshot.stateSinceMs <= snapshot.observedAtMs);
 
-  const mountProtectedLeadActivity = ({page, browser, currentScope}) => {
+  const mountProtectedPeerActivity = ({page, browser, request, slug, memberScopes, selected, currentScope, onChange}) => {
+    const panel = page.getElementById("team"), scope = panel?.dataset.protectedTeam, roster = panel?.dataset.protectedRoster;
+    if (!scope || !/^[1-9]\d*$/.test(roster || "") || !memberScopes.size) return null;
+    const reads = createReadScope();
+    const lead = {address: "lead"};
+    let rows = [], pending = null, timer = null;
+    const focus = () => selected() || lead;
+    const active = () => currentScope() && panel.dataset.protectedTeam === scope && panel.dataset.protectedRoster === roster &&
+      (focus() === lead || Boolean(focus().scope));
+    const refresh = async () => {
+      if (!active() || pending || timer !== null) return;
+      reads.resume();
+      const selected = focus(), read = reads.begin(refreshPolicy.detailsDeadlineMs);
+      const current = () => pending === read && read.isCurrent() && active() && focus() === selected;
+      pending = read;
+      try {
+        const headers = {"X-Workspace-Team-Scope": scope};
+        if (selected.scope) headers["X-Workspace-Conversation-Scope"] = selected.scope;
+        const payload = await request(`${apiPath(slug, "team-stats")}?${new URLSearchParams({peers: selected.address, roster})}`, {
+          signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store", headers,
+        });
+        if (!current()) return;
+        rows = !read.signal.aborted && payload?.teamScope === scope && payload.roster === roster && payload.focused === selected.address &&
+          Array.isArray(payload.members) ? payload.members : [];
+      } catch {
+        if (current()) rows = [];
+      } finally {
+        if (current()) {
+          timer = browser.setTimeout(() => { timer = null; void refresh(); }, 5000);
+          onChange();
+        }
+        read.finish();
+        if (pending === read) pending = null;
+      }
+    };
+    return {
+      refresh,
+      pause() {
+        reads.pause();
+        pending = null;
+        if (timer !== null) browser.clearTimeout(timer);
+        timer = null;
+        rows = [];
+      },
+      view() {
+        const now = Date.now();
+        const present = active() ? rows.filter(row => row?.snapshot && (row.address === "lead" || memberScopes.has(row.address)) &&
+          !row.snapshot.stale && Number.isSafeInteger(row.snapshot.observedAtMs) &&
+          row.snapshot.observedAtMs > 0 && now - row.snapshot.observedAtMs <= 15_000) : [];
+        const team = teamWorkPresentation(present, focus().address, now);
+        return {...team, present: team.members.length > 0};
+      },
+    };
+  };
+
+  const mountProtectedLeadActivity = ({page, browser, currentScope, peerWork}) => {
     const renderWork = mountConversationWork(page);
     const badge = page.getElementById("codex-status");
     if (!renderWork || !badge) return null;
@@ -4094,11 +4149,15 @@
         available && attached === "0" ? "No other client had input control at the last check." : status.detail;
       const count = active && hasProtectedTurnCounts(snapshot) ? view.counts : "";
       const countTitle = count && snapshot[protectedTurnCounts] === "sampled" ? "Counts from the latest conversation update." : undefined;
-      renderWork({status, count, countTitle, time, total, totalTitle: available ? snapshot.coverageReason : ""});
+      const team = state === "idle" ? peerWork?.() : null;
+      const workStatus = team?.present ? activityStatusPresentation(snapshot, false, team, "Snajpagent") : status;
+      renderWork({status: workStatus, count, countTitle, time, total, totalTitle: available ? snapshot.coverageReason : "",
+        teamWork: team?.present});
       if (available) timer = browser.setTimeout(render, time ? 1000 : Math.max(1, budget - age + 1));
       return Boolean(available);
     };
     return {
+      render,
       show(value, controller) {
         received = true;
         snapshot = value && ["idle", "working", "goals_active"].includes(value.currentState) &&
@@ -4119,10 +4178,10 @@
     };
   };
 
-  const mountProtectedStop = ({page, browser, client, view, currentScope, canStop = currentScope, consume, refresh, setComposerOffers, onActivity}) => {
+  const mountProtectedStop = ({page, browser, client, view, currentScope, canStop = currentScope, consume, refresh, setComposerOffers, onActivity,
+    display = mountProtectedLeadActivity({page, browser, currentScope})}) => {
     const button = page.getElementById("interrupt");
     const notice = page.getElementById("message-stop-status");
-    const display = mountProtectedLeadActivity({page, browser, currentScope});
     if (!client.activity || !button && !display && !setComposerOffers) return null;
     let frontier = "", reading = null, stopping = null, timer = null, lastRead = -Infinity;
     let readAfterHistoryPending = false;
@@ -4512,7 +4571,7 @@
     let historyRead = null, displayedOffer = null, retryKind = "";
     let newestRead = null, lastCountRefresh = -Infinity, countRefreshPending = false;
     let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, clearLimits = null, stop = null;
-    let refreshRepositoryCount;
+    let refreshRepositoryCount, peerActivity;
     let activeOffers = {}, queueView = null, activitySnapshot = null;
     const changedHistory = new Error("Conversation history changed");
     const publicRows = new WeakMap();
@@ -4615,6 +4674,7 @@
       clear();
       composer?.pause();
       stop?.clear();
+      peerActivity?.pause();
       queueView?.clear(true);
       goalView?.invalidate?.();
       protectedSettings?.suspend(true);
@@ -5412,7 +5472,11 @@
         throw error;
       }
     }};
-    stop = mountProtectedStop({page, browser, client: activityClient || client, view: composerView, currentScope: activeConversation,
+    const activityDisplay = mountProtectedLeadActivity({page, browser, currentScope: activeConversation, peerWork: () => peerActivity?.view()});
+    if (activityDisplay) peerActivity = mountProtectedPeerActivity({page, browser, request, slug, memberScopes,
+      selected: () => member, currentScope: activeConversation, onChange: activityDisplay.render});
+    stop = mountProtectedStop({page, browser, client: activityClient || client, view: composerView, display: activityDisplay,
+      currentScope: activeConversation,
       canStop: leadConversation, consume, refresh: () => sync?.retry(),
       setComposerOffers: composerEnabled ? setComposerOffers : null, onActivity: snapshot => {
         const previous = member ? member.activity : activitySnapshot;
@@ -5458,6 +5522,7 @@
           roomReads.resume();
           restoreView();
           sourceWarning();
+          if (peerActivity) activityDisplay.render();
           sync?.scheduleRefresh(0);
           composer?.update();
         } else {
@@ -5466,6 +5531,7 @@
           activitySnapshot = null;
           if (member) member.activity = null;
           stop?.invalidate(false);
+          peerActivity?.pause();
           queueView?.clear();
         }
       }
@@ -5473,6 +5539,7 @@
         updateGoalActivity?.();
         return;
       }
+      void peerActivity?.refresh();
       void stop?.read();
       if (!member) void queueView?.read();
     };
@@ -5697,6 +5764,7 @@
       if (planDialog?.open) planDialog.close();
       composer?.pause();
       stop?.clear();
+      peerActivity?.pause();
       clear();
       invalidateHistoryOffer();
       threadID = newestStatus = "";

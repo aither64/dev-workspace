@@ -2044,6 +2044,12 @@ older than 15 seconds or invalidated by a failed read show `Team status
 unavailable` instead of asserting ongoing work. Returning to the page requests
 a fresh observation. This read does not activate held or stopped threads.
 
+For Snajpagent, the visible Codex tab reads peer status separately from the
+selected conversation’s activity. While the selected lead or member is idle,
+the status row can name other ready team members with fresh working states.
+The selected conversation still supplies its badge, timer and Stop control.
+The portal omits a peer when its state is unavailable or stale.
+
 The new-session form labels presets by size and role counts, such as
 `Full team (5): 1 lead, 1 architect, 2 implementers, 1 reviewer`. It also shows
 a copyable `dev-session start` command that tracks the selected name, team,

@@ -12,6 +12,7 @@ type teamManagementView struct {
 	Rows, Removed             []teamMemberView
 	CanAdd, CanCreate         bool
 	Description, SettingsHelp string
+	RosterRevision            uint64
 }
 
 func (d pageData) TeamManagement() teamManagementView {

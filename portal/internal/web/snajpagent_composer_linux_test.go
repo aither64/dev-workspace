@@ -200,7 +200,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
 		t.Skip("set PORTAL_BROWSER_TEST=1 to run mounted protected composer")
 	}
-	for _, scenario := range []string{"composer", "public-v1", "ordinary-recovery", "member", "member-direct", "member-caption", "tabs", "whole-fork"} {
+	for _, scenario := range []string{"composer", "public-v1", "ordinary-recovery", "member", "member-direct", "member-caption", "tabs", "whole-fork", "peer-status"} {
 		t.Run(scenario, func(t *testing.T) { testProtectedComposerBrowser(t, scenario) })
 	}
 }
@@ -231,7 +231,8 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			})
 			return
 		}
-		if (scenario == "member" || scenario == "member-direct" || scenario == "member-caption" || scenario == "tabs" || scenario == "whole-fork") && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
+		if (scenario == "member" || scenario == "member-direct" || scenario == "member-caption" || scenario == "tabs" ||
+			scenario == "whole-fork" || scenario == "peer-status") && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
 			team := &teamManagementView{Rows: []teamMemberView{
 				{Address: "lead", State: "ready", StateLabel: "ready"},
 				{Address: "implementer0", State: "ready", StateLabel: "ready", ProtectedHistory: true, Scope: strings.Repeat("a", 64)},
@@ -240,6 +241,9 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			}}
 			if scenario == "member-direct" {
 				team.Rows[1].DirectKey, team.Rows[2].DirectKey = strings.Repeat("1", 64), strings.Repeat("2", 64)
+			}
+			if scenario == "peer-status" {
+				team.RosterRevision = 6
 			}
 			wholeFork := scenario == "whole-fork"
 			f.server.render(w, "session", pageData{

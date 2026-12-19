@@ -546,21 +546,27 @@ func snajpagentTeamThreadContext(parent context.Context, archived bool, binding 
 	return context.WithTimeout(parent, snajpagentTeamReadTimeout)
 }
 
-// Roster polling publishes retained membership only. Exact selected-member
-// history or activity needs its separate owner and conversation admission.
+// Ordinary roster polling publishes retained membership only. Selected
+// activity and peer status have separate scoped reads.
 func (s *Server) snajpagentTeamStatsAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) bool {
 	started := time.Now()
 	if !s.retainedSnajpagentTeam(summary.Slug) {
 		return false
 	}
 	params, queryErr := url.ParseQuery(r.URL.RawQuery)
-	address := params["member"]
+	address, peers, roster := params["member"], params["peers"], params["roster"]
+	memberRead := len(params) == 1 && len(address) == 1 && address[0] != ""
+	peerRead := len(params) == 2 && len(peers) == 1 && peers[0] != "" && len(roster) == 1 && roster[0] != ""
 	if queryErr != nil || !s.snajpagentHistoryIngress(r) || r.URL.RawPath != "" || r.URL.ForceQuery ||
-		(r.URL.RawQuery != "" && (len(params) != 1 || len(address) != 1 || address[0] == "")) {
+		(r.URL.RawQuery != "" && !memberRead && !peerRead) {
 		http.NotFound(w, r)
 		return true
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), snajpagentTeamReadTimeout)
+	budget := snajpagentTeamReadTimeout
+	if peerRead {
+		budget = snajpagentPeerReadTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
 	op, err := OpenSnajpagentTeamScope(ctx, s.snajpagentTeamRequestConfig(r, summary.Slug), false, false, "", nil)
 	if err != nil {
@@ -569,7 +575,11 @@ func (s *Server) snajpagentTeamStatsAPI(w http.ResponseWriter, r *http.Request, 
 	}
 	defer op.Close(ctx)
 	w.Header().Set("Cache-Control", "no-store")
-	if len(address) == 1 {
+	if peerRead {
+		s.snajpagentPeerActivity(ctx, w, r, op, peers[0], roster[0])
+		return true
+	}
+	if memberRead {
 		// The mounted Activity request waits six seconds. Keep optional
 		// work inside that existing window even when the server can read longer.
 		s.snajpagentMemberActivity(ctx, w, r, op, address[0], started.Add(6*time.Second))
@@ -797,7 +807,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 		return
 	}
 	writable := s.snajpagentGatewayTurns() == GatewayTurnsWrite && s.requireSnajpagentProviderAdmission(scope.Slug) == nil
-	view := &teamManagementView{CanAdd: writable && !lead.custody.Spec.Worker.NativeDirect, Rows: []teamMemberView{{Address: "lead", Role: "lead", State: "ready", StateLabel: "ready",
+	view := &teamManagementView{RosterRevision: roster.Revision, CanAdd: writable && !lead.custody.Spec.Worker.NativeDirect, Rows: []teamMemberView{{Address: "lead", Role: "lead", State: "ready", StateLabel: "ready",
 		Model: lead.selection.Model, Effort: lead.selection.Effort}}}
 	for _, member := range roster.Members {
 		selection := member.Selection

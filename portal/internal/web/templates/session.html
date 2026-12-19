@@ -62,7 +62,7 @@
         {{if or .ProtectedStop .ProtectedDirectKey}}{{template "session-composer" .}}{{end}}
       </section>
       {{if .ProtectedTeam}}
-      <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team" data-protected-team="{{.TeamOperatorScope}}">
+      <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team" data-protected-team="{{.TeamOperatorScope}}" data-protected-roster="{{.TeamManagement.RosterRevision}}">
         <div id="team-member-status">{{template "member-status" .}}</div>
         {{if or .TeamIRCGeneration .TeamIRCSaved}}
         <section class="panel" data-team-irc="{{.TeamIRCGeneration}}"{{if .TeamIRCAutomatic}} data-team-irc-automatic{{end}}>

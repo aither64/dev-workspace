@@ -1776,6 +1776,101 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   console.log("Mounted section/BFCache/visibility retention and scoped transcript filters passed");
 }
 
+async function checkProtectedPeerStatus(page, baseURL, slug) {
+  const teamScope = "b".repeat(64), memberScope = "a".repeat(64), turn = "1".repeat(32);
+  const leadThread = "2".repeat(32);
+  const errors = [];
+  let leadWorking = false, noPeers = false, heldLead = null, peerReads = 0;
+  page.on("pageerror", error => errors.push(error.message));
+  await page.clock.install();
+  const state = async (threadId, working) => {
+    const now = await page.evaluate(() => Date.now());
+    return {threadId, currentState: working ? "working" : "idle", currentTurnId: working ? turn : "",
+      observedAtMs: now, stateSinceMs: now - 1000, startedAtMs: working ? now - 1000 : 0};
+  };
+  await page.route("**/thread/page**", route => route.fulfill({json: {
+    threadId: leadThread, status: leadWorking ? "active" : "idle", entries: [], hasOlder: false,
+  }}));
+  await page.route("**/team-thread?**", route => route.fulfill({json: {
+    member: "implementer0", transcript: {threadId: memberScope, status: "idle", entries: [], hasOlder: false},
+  }}));
+  await page.route("**/activity", async route => route.fulfill({
+    json: await state(leadThread, leadWorking), headers: leadWorking ? {"X-Workspace-Stop-Frontier": turn} : {},
+  }));
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/team-stats?**", async route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("member")) {
+      assert.equal(params.get("member"), "implementer0");
+      assert.equal(route.request().headers()["x-workspace-conversation-scope"], memberScope);
+      return route.fulfill({json: {members: [{address: "implementer0", snapshot: await state(memberScope, false)}]}});
+    }
+    const focused = params.get("peers");
+    assert.ok(["lead", "implementer0"].includes(focused));
+    assert.equal(params.get("roster"), "6");
+    assert.equal(route.request().method(), "GET");
+    assert.equal(route.request().headers()["x-workspace-team-scope"], teamScope);
+    assert.equal(route.request().headers()["x-workspace-conversation-scope"], focused === "lead" ? undefined : memberScope);
+    const observed = await page.evaluate(() => Date.now());
+    const row = (address, state = "working", observedAtMs = observed) =>
+      ({address, state: "ready", snapshot: {currentState: state, observedAtMs}});
+    const members = focused === "lead" ? noPeers ?
+      [row("implementer0", "idle"), row("implementer1", "working", observed - 45_000)] :
+      [row("implementer0"), row("implementer1")] :
+      [row("lead"), row("implementer1"), row("implementer0"), row("unlisted")];
+    peerReads++;
+    const held = focused === "lead" ? heldLead : null;
+    if (held) {
+      heldLead = null;
+      held.started.resolve();
+      await held.release.promise;
+    }
+    try {
+      await route.fulfill({json: {teamScope, roster: "6", focused, members}});
+    } catch (error) {
+      if (!held) throw error;
+    } finally {
+      held?.finished.resolve();
+    }
+  });
+  const label = page.locator("#codex-work-label"), badge = page.locator("#codex-status");
+  const selector = page.locator("#codex-member"), stop = page.locator("#interrupt");
+  const holdNextLead = () => {
+    heldLead = {started: Promise.withResolvers(), release: Promise.withResolvers(), finished: Promise.withResolvers()};
+    return heldLead;
+  };
+  await page.goto(`${baseURL}/${slug}/`);
+  await expect(label).toHaveText("implementer0 working; implementer1 working");
+  await expect(badge).toHaveText("Idle");
+  assert.equal(peerReads, 1, "one aggregate on first mount");
+
+  const old = holdNextLead();
+  await page.clock.fastForward(5200);
+  await old.started.promise;
+  await selector.selectOption("implementer0");
+  await expect(label).toHaveText("lead working; implementer1 working");
+  await expect(badge).toHaveText("Idle");
+  old.release.resolve();
+  await old.finished.promise;
+  await expect(label).toHaveText("lead working; implementer1 working");
+
+  noPeers = true;
+  await selector.selectOption("lead");
+  await expect(label).toHaveText("Idle");
+  const slow = holdNextLead();
+  await page.clock.fastForward(5200);
+  await slow.started.promise;
+  leadWorking = true;
+  await page.evaluate(() => dispatchEvent(new Event("focus")));
+  await page.clock.fastForward(1200);
+  await expect(badge).toHaveText("Working");
+  await expect(label).toHaveText("Working");
+  await expect(stop).toBeEnabled();
+  slow.release.resolve();
+  await slow.finished.promise;
+  assert.deepEqual(errors, []);
+}
+
 async function checkProtectedActivityHistory(page, baseURL, slug) {
   const turn = "1".repeat(32), leadThread = "2".repeat(32), peerScope = "a".repeat(64);
   const releaseLeadHistory = Promise.withResolvers();
@@ -2982,6 +3077,12 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     if (protectedSlug && process.argv[4] === "plan") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkProtectedPlan(page, baseURL, protectedSlug);
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "peer-status") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedPeerStatus(page, baseURL, protectedSlug);
+      console.log("Mounted peer status preserves selected Activity and keeps Stop independent");
       return;
     }
     if (protectedSlug && process.argv[4] === "member") {
