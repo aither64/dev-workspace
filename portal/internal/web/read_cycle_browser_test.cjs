@@ -38,6 +38,7 @@ test("protected composer explicitly checks the original delivery and fences its 
     const check = new EventTarget(), send = new EventTarget();
     const notice = {classList: {toggle() {}}};
     const nodes = {"message-form": form, "message-send": send, "message-check-delivery": check, "message-submission-status": notice};
+    const mutations = ["Save", "Remove", "Implement plan"].map(label => ({label, disabled: false}));
     const requests = [], refreshes = [];
     let activeScope = true, uuidCalls = 0;
     const client = createProtectedLeadClient({slug: "fixture", scope, direct: true, request: (path, options) => {
@@ -61,12 +62,15 @@ test("protected composer explicitly checks the original delivery and fences its 
     });
     const store = storeFor(issued), delivered = storeFor(accepted, failAccepted);
     const assets = {createDurableAttemptStore: ({prefix}) => prefix?.endsWith(".accepted.") ? delivered : prefix ? store : legacy};
-    const composer = mountProtectedDirectComposer({page: {getElementById: name => nodes[name]}, browser, client, assets, key: scope,
+    const page = {getElementById: name => nodes[name], querySelectorAll: selector =>
+      selector === "[data-protected-queue-mutation], [data-protected-plan-mutation]" ? mutations : []};
+    const composer = mountProtectedDirectComposer({page, browser, client, assets, key: scope,
       currentScope: () => visible && activeScope, ownsScope: () => activeScope, frontier: () => selection,
       ordinaryFrontier: () => "",
       composerOffers: () => steer ? {steer: selection, turn} : {}, consume() {}, refresh: (...args) => refreshes.push(args)});
     t.after(() => {activeScope = false; composer.pause();});
-    return {textarea, form, check, requests, refreshes, composer, store, saved: () => saved || issued.get(id) || null, uuidCalls: () => uuidCalls,
+    return {textarea, form, check, notice, mutations, requests, refreshes, composer, store,
+      saved: () => saved || issued.get(id) || null, uuidCalls: () => uuidCalls,
       visible(value) { visible = value; composer.update(); }, leave() { activeScope = false; composer.pause(); }};
   }
   function sameLookup(original, lookup) {
@@ -157,11 +161,28 @@ test("protected composer explicitly checks the original delivery and fences its 
     return [entryId, {id: entryId, original: {...saved, id: entryId}, kind: "input_received", anchor: null}];
   }));
   const capped = mount({accepted: full, draft: "Leave this in the composer"});
+  for (const control of capped.mutations) assert.equal(control.disabled, true, control.label);
+  assert.equal(capped.notice.hidden, false);
+  assert.match(capped.notice.textContent, /Up to 20 messages can wait in this tab/);
+  capped.composer.mutateQueue({action: "edit", selection, message: "Queued edit"});
+  capped.composer.mutateQueue({action: "withdraw", selection, message: ""});
+  capped.composer.implementPlan({selection, turn, digest: selection});
   capped.form.dispatchEvent(new Event("submit", {cancelable: true}));
   await tick();
   assert.equal(capped.requests.length, 0);
+  assert.equal(capped.uuidCalls(), 0);
   assert.equal(capped.textarea.value, "Leave this in the composer");
   assert.equal(full.size, 20, "the bound never evicts accepted previews");
+
+  const belowCapacity = new Map([...full].slice(1));
+  const open = mount({accepted: belowCapacity});
+  for (const control of open.mutations) assert.equal(control.disabled, false, control.label);
+  assert.equal(open.notice.hidden, true);
+
+  const cappedLookup = mount({saved, accepted: belowCapacity});
+  assert.equal(cappedLookup.check.disabled, false);
+  cappedLookup.check.dispatchEvent(new Event("click"));
+  assert.deepEqual(cappedLookup.requests[0].body, {message, clientUserMessageId: id, retry: true});
 
   const unknown = mount({saved});
   await tick();

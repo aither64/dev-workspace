@@ -2543,13 +2543,15 @@
       receipts.hidden = rows.length === 0;
     };
     let lastActions = {}, draftGeneration = 0, capturing = false;
+    const canCapture = (current = currentScope() && ownsScope(), full = outstanding(target) >= limit) =>
+      form && current && !blocked && target.dispatch?.available && !full;
     const update = (drain = true) => {
       const sending = Boolean(active || target.dispatch?.active), current = currentScope() && ownsScope();
       const offers = liveActions();
       if (offers.send || offers.queue) lastActions = offers;
       const visibleOffers = sending || target.dispatch?.entries.length ? lastActions : offers;
       const full = outstanding(target) >= limit;
-      const space = !blocked && target.dispatch?.available && !full;
+      const space = canCapture(current, full);
       if (!blocked && form && current) {
         if (full && !notice.textContent) show(capacity);
         else if (!full && notice.textContent === capacity) show("");
@@ -2557,7 +2559,7 @@
       if (send) {
         const text = freshText(textarea.value), count = uploads?.count() ?? 0;
         const candidate = visibleOffers.send;
-        const canQueue = current && space && text !== null;
+        const canQueue = space && text !== null;
         textarea.required = count === 0;
         renderComposerActions(send, queue, {
           steering: candidate?.delivery === "steer",
@@ -2569,7 +2571,7 @@
         });
       }
       for (const control of page.querySelectorAll?.("[data-protected-queue-mutation], [data-protected-plan-mutation]") || []) {
-        control.disabled = blocked || sending || !current || Boolean(target.dispatch?.entries.length || target.attempts?.length);
+        control.disabled = !space || sending || Boolean(target.dispatch?.entries.length || target.attempts?.length);
       }
       renderPreviews();
       if (drain && !capturing && !sending && !blocked && current && target.dispatch?.entries.length) void target.dispatch.drain();
@@ -2675,8 +2677,7 @@
       }
     };
     const capture = (actionName, mutation, plan) => {
-      if (blocked || !form || !currentScope() || !ownsScope() || !target.dispatch?.available ||
-          outstanding(target) >= limit) return;
+      if (!canCapture()) return;
       const sending = Boolean(active || target.dispatch.active);
       const offers = liveActions();
       const offer = offers[actionName] || (sending || target.dispatch.entries.length ? lastActions[actionName] : null);
