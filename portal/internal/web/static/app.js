@@ -3407,6 +3407,9 @@
   const hasProtectedTurnCounts = snapshot => snapshot?.[protectedTurnCounts] === true &&
     [snapshot.messages, snapshot.toolCalls].every(value => Number.isSafeInteger(value) && value >= 0);
 
+  const needsIdleActivityTiming = snapshot => !snapshot || snapshot.currentState === "idle" &&
+    !(Number.isFinite(snapshot.stateSinceMs) && snapshot.stateSinceMs > 0 && snapshot.stateSinceMs <= snapshot.observedAtMs);
+
   const mountProtectedLeadActivity = ({page, browser, currentScope}) => {
     const renderWork = mountConversationWork(page);
     const badge = page.getElementById("codex-status");
@@ -3492,6 +3495,7 @@
       const request = new AbortController();
       reading = request;
       let interval = refreshPolicy.activityActiveMs;
+      let idleWithoutTiming = false;
       try {
         // Allow one second for delivery beyond the five-second server snapshot.
         const activity = await client.activity(AbortSignal.any([request.signal, AbortSignal.timeout(6000)]));
@@ -3503,13 +3507,16 @@
         onActivity?.(activity);
         if (available && activity.currentState === "idle") {
           interval = refreshPolicy.activityIdleMs;
+          idleWithoutTiming = needsIdleActivityTiming(activity);
         }
       } catch {
         if (reading === request && currentScope()) { frontier = ""; display?.show(); setComposerOffers?.(); }
       } finally {
         if (reading === request) {
           reading = null;
-          if (readAfterHistoryPending) interval = Math.max(0, refreshPolicy.activityActiveMs - (Date.now() - lastRead));
+          if (readAfterHistoryPending && idleWithoutTiming) {
+            interval = Math.max(0, refreshPolicy.activityActiveMs - (Date.now() - lastRead));
+          }
           readAfterHistoryPending = false;
           schedule(interval);
         }
@@ -3857,7 +3864,7 @@
     let workingToolRows = [], workingCaption = null;
     const workingRows = () => workingCaption ? [workingCaption, ...workingToolRows] : workingToolRows;
     let newestGeneration = 0, publicHistory = false;
-    let inPage = true, historyVisible = false;
+    let inPage = true, historyVisible = false, newestApplied = false;
     const boundScope = () => body.dataset.session === slug && body.dataset.sessionBackend === backend &&
       body.dataset.conversationScope === scope &&
       (body.dataset.protectedPaging === "true") === paging &&
@@ -3895,6 +3902,7 @@
       controls.hidden = older.hidden && repair.hidden;
     };
     const pauseHistoryReads = () => {
+      newestApplied = false;
       reads.pause();
       roomReads.pause();
       historyRead = roomRead = null;
@@ -4432,14 +4440,19 @@
         else updateOutput();
       }
       if (kind === "newest") {
-        if (!member && result.status !== newestStatus) {
+        const leadStatusChanged = !member && result.status !== newestStatus;
+        if (leadStatusChanged) {
           newestStatus = result.status;
           if (forkOpen && !wholeFork) {
             forkOpen.disabled = result.status === "active";
             if (forkOpen.disabled && forkDialog?.open && forkForm.dataset.requestLocked !== "true") forkDialog.close();
           }
-          void stop?.read();
         }
+        const activity = member ? member.activity : activitySnapshot;
+        const refreshIdleTiming = !newestApplied && (member || result.status === "idle") && needsIdleActivityTiming(activity);
+        newestApplied = true;
+        if (refreshIdleTiming) stop?.readAfterHistory();
+        else if (leadStatusChanged) void stop?.read();
         const value = result[protectedSendFrontier];
         displayedFrontier = result.status === "idle" && paging && !history.gap && typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : "";
         retryKind = "";
@@ -4583,7 +4596,7 @@
           pauseHistoryReads();
           composer?.pause();
           activitySnapshot = null;
-          if (member) { member.activity = null; member.newestApplied = false; }
+          if (member) member.activity = null;
           stop?.invalidate(false);
           queueView?.clear();
         }
@@ -4629,11 +4642,6 @@
         } catch (error) {
           if (error === changedHistory) loseHistory(error.message);
           throw error;
-        }
-        if (member && !member.newestApplied && isCurrent() && currentHistoryScope()) {
-          member.newestApplied = true;
-          const activity = member.activity;
-          if (!activity || activity.currentState === "idle" && !(activity.stateSinceMs > 0)) stop?.readAfterHistory();
         }
         if (historyLost && isCurrent() && currentScope() && !retired) {
           historyLost = false;

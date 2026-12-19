@@ -1028,21 +1028,27 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
 
 async function checkProtectedActivityHistory(page, baseURL, slug) {
   const turn = "1".repeat(32), leadThread = "2".repeat(32), peerScope = "a".repeat(64);
+  const releaseLeadHistory = Promise.withResolvers();
   const firstPeerActivity = Promise.withResolvers(), releasePeerActivity = Promise.withResolvers();
   let leadPages = 0, peerObservations = 0, activeTurn = turn, toolCalls = 0;
+  let leadIdle = true, leadObservations = 0;
   const history = (threadId, text, status) => ({
     threadId, status, hasOlder: false, olderCursor: null,
     entries: [{itemId: `${turn}/0`, kind: "agentMessage", text, turnId: turn, turnStatus: "completed"}],
   });
   const pageNow = () => page.evaluate(() => Date.now());
   await page.clock.install();
-  await page.route("**/thread/page", route => {
+  await page.route("**/thread/page", async route => {
     assert.equal(route.request().headers()["x-workspace-conversation-scope"], "e".repeat(64));
+    await releaseLeadHistory.promise;
     leadPages++;
-    return route.fulfill({json: history(leadThread, "Lead transcript", "active")});
+    return route.fulfill({json: history(leadThread, "Lead transcript", leadIdle ? "idle" : "active")});
   });
   await page.route("**/activity", async route => {
+    const first = ++leadObservations === 1;
     const observedAtMs = await pageNow();
+    if (leadIdle) return route.fulfill({json: {threadId: leadThread, currentState: "idle", observedAtMs,
+      ...(first ? {} : {stateSinceMs: observedAtMs - 7000})}});
     return route.fulfill({json: {threadId: leadThread, currentState: "working", currentTurnId: activeTurn,
       observedAtMs, startedAtMs: observedAtMs - 2000, messages: 1, toolCalls},
     headers: toolCalls === null ? {} : {"X-Workspace-Turn-Counts": "1"}});
@@ -1066,14 +1072,26 @@ async function checkProtectedActivityHistory(page, baseURL, slug) {
       ...(first ? {} : {stateSinceMs: observedAtMs - 7000})};
     await route.fulfill({json: {members: [{address: "implementer0", snapshot}]}});
   });
-  const tickActivity = async suffix => {
+  const tickActivity = async (suffix, delay = 5000) => {
     const response = page.waitForResponse(r => new URL(r.url()).pathname.endsWith(suffix), {timeout: 5000});
     void response.catch(() => {});
-    await page.clock.fastForward(5000);
+    await page.clock.fastForward(delay);
     await response;
   };
   await page.goto(`${baseURL}/${slug}/`);
   const counts = page.locator("#codex-work-counts"), elapsed = page.locator("#codex-work-elapsed");
+  await expect(page.locator("#codex-status")).toHaveText("Idle");
+  await expect(elapsed).toBeEmpty();
+  await expect(counts).toBeEmpty();
+  releaseLeadHistory.resolve();
+  await expect(page.locator("#transcript")).toContainText("Lead transcript");
+  await tickActivity("/activity");
+  await expect(elapsed).toContainText("idle");
+  await expect(counts).toBeEmpty();
+  await page.clock.fastForward(5000);
+  assert.equal(leadObservations, 2, "unchanged lead Idle must keep its ordinary cadence");
+  leadIdle = false;
+  await tickActivity("/activity", 30_000);
   await expect(counts).toHaveText("1 message · 0 tool calls");
   await expect.poll(() => leadPages).toBe(1);
   toolCalls = null;
@@ -1100,6 +1118,7 @@ async function checkProtectedActivityHistory(page, baseURL, slug) {
   await tickActivity("/team-stats");
   await expect(elapsed).toContainText("idle");
   await expect(counts).toBeEmpty();
+  await page.clock.fastForward(5000);
   assert.equal(peerObservations, 2);
 }
 
