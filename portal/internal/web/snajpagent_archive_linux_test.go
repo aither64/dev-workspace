@@ -287,6 +287,12 @@ func TestSnajpagentProtectedLifecyclePageRequiresOperatorAndSoleLead(t *testing.
 	if server.setSnajpagentLifecyclePage(t.Context(), &page, tracking) {
 		t.Fatal("offered protected lifecycle controls without operator proof")
 	}
+	response := httptest.NewRecorder()
+	server.render(response, "session", page)
+	if body := response.Body.String(); strings.Contains(body, `id="session-actions"`) ||
+		strings.Contains(body, `id="fork-disabled-reason"`) {
+		t.Fatal("offered a protected session action without operator proof")
+	}
 	services.CheckOperator = allow
 	if !server.setSnajpagentLifecyclePage(t.Context(), &page, tracking) || page.LifecycleTargetID == "" {
 		t.Fatal("did not offer lifecycle controls for the proved native lead")
@@ -308,6 +314,18 @@ func TestSnajpagentProtectedLifecyclePageRequiresOperatorAndSoleLead(t *testing.
 			`id="delete-session-form"`, `id="lifecycle-operation-status"`, `Force deletion of dirty worktrees`} {
 			if !strings.Contains(body, control) {
 				t.Errorf("protected page is missing %q", control)
+			}
+		}
+		_, actions, _ := strings.Cut(body, `<nav id="session-actions"`)
+		menu, _, _ := strings.Cut(actions, "</nav>")
+		if strings.Count(menu, `<span class="rail-label">Fork session</span>`) != 1 ||
+			!strings.Contains(menu, `<button type="button" class="quiet" disabled aria-describedby="fork-disabled-reason">`) ||
+			!strings.Contains(menu, `<small id="fork-disabled-reason" class="muted">This conversation can’t be forked in its current state.</small>`) {
+			t.Errorf("protected menu must explain why Fork is disabled (pending=%t)", pending)
+		}
+		for _, action := range []string{`id="fork-open"`, `id="fork-dialog"`, `id="fork-form"`} {
+			if strings.Contains(body, action) {
+				t.Errorf("protected page rendered an active Fork control %s (pending=%t)", action, pending)
 			}
 		}
 		if strings.Contains(body, fixture.lead.Owner.SessionID) || strings.Contains(body, "or an active Codex turn") ||
