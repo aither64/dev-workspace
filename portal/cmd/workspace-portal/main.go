@@ -1107,7 +1107,11 @@ func serve(args []string) error {
 			}
 			snajpagentNew.PairedWriter = paired
 			snajpagentNew.RetainedPairedWriter = retained
-			snajpagentNew.AttachCLI = filepath.Join(filepath.Dir(filepath.Dir(selection.executable)), "bin", "dev-session")
+			attachPackage := filepath.Dir(filepath.Dir(selection.executable))
+			if selection.declaredPrimary != "" {
+				attachPackage = selection.primaryPackage()
+			}
+			snajpagentNew.AttachCLI = filepath.Join(attachPackage, "bin", "dev-session")
 			snajpagentNew.HoldPairedQueue = selection.displayPair()
 			if selection.displayPair() {
 				snajpagentNew.PairedLifecycleCLI = snajpagentNew.AttachCLI

@@ -64,11 +64,12 @@ let
     let
       reader = portalServing.historyReader or null;
       paired = portalServing.pairedPackage or null;
+      primary = portalServing.primaryPackage or null;
       ownWriter = portalServing ? useOwnWriter;
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "freshManagedNew" "pairedPackage" "useOwnWriter" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" ]) (builtins.attrNames portalServing)
       && builtins.isBool (portalServing.freshManagedNew or false)
       && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
       && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
@@ -79,6 +80,14 @@ let
         && toString paired != toString portalServing.runtimePackage
       ))
       && (!ownWriter || (portalServing.useOwnWriter == true && paired != null && reader != null))
+      && (primary == null || (
+        !ownWriter
+        && paired != null
+        && reader != null
+        && lib.isDerivation primary
+        && toString primary != toString paired
+        && toString primary != toString portalServing.runtimePackage
+      ))
       && (reader == null || (
         builtins.attrNames reader == [ "package" "revision" ]
         && lib.isDerivation reader.package
@@ -93,7 +102,8 @@ let
       reader = if reader == null then "" else "${reader.package}/bin/snajpagent";
     } // lib.optionalAttrs (portalServing.freshManagedNew or false) { freshManagedNew = true; }
       // lib.optionalAttrs (paired != null) { pairedPackage = toString paired; }
-      // lib.optionalAttrs ownWriter { useOwnWriter = true; }));
+      // lib.optionalAttrs ownWriter { useOwnWriter = true; }
+      // lib.optionalAttrs (primary != null) { primaryPackage = toString primary; }));
   snajpagentRuntimeManifest = writeText "dev-workspace-snajpagent-runtime.json" (builtins.toJSON {
     schema = 1;
     host_launcher_contract = 1;

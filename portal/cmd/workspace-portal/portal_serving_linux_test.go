@@ -221,7 +221,7 @@ func TestPortalServingReaderKeepsOriginalWriter(t *testing.T) {
 	reader := filepath.Join(t.TempDir(), "reader")
 	child := filepath.Join(filepath.Dir(reader), "child")
 	var withheld bool
-	selection := portalServingSelection{writer: writer, pairedWriter: pairedWriter, ownWriter: ownWriter, reader: reader, pairedReader: child, check: func() error {
+	selection := portalServingSelection{writer: writer, pairedWriter: pairedWriter, primaryWriter: ownWriter, reader: reader, pairedReader: child, check: func() error {
 		if withheld {
 			return errPortalServingSelection
 		}
@@ -434,6 +434,82 @@ func TestPortalServingOwnWriterUnderIncumbent(t *testing.T) {
 			if got.primaryPackage() != own || !got.includesPairedPackage(own) || !got.includesPairedPackage(incumbent) ||
 				got.includesPairedPackage(runtime) || got.includesPairedPackage("/foreign") {
 				t.Fatal("selected the wrong application for fresh or retained work")
+			}
+		})
+	}
+}
+
+func TestPortalServingViewerKeepsExactPrimary(t *testing.T) {
+	runtime := "/nix/store/" + strings.Repeat("a", 32) + "-runtime"
+	retained := "/nix/store/" + strings.Repeat("b", 32) + "-retained"
+	primary := "/nix/store/" + strings.Repeat("c", 32) + "-primary"
+	viewer := "/nix/store/" + strings.Repeat("d", 32) + "-viewer"
+	passiveReader := "/nix/store/" + strings.Repeat("e", 32) + "-passive/bin/snajpagent"
+	executable := filepath.Join(viewer, "bin", "workspace-portal")
+
+	for _, name := range []string{
+		"serve", "command", "wrong-cli", "missing-primary", "crossed-primary",
+		"self-primary", "runtime-primary", "retained-primary", "viewer-writer", "primary-chain", "missing-reader",
+	} {
+		t.Run(name, func(t *testing.T) {
+			options := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: runtime,
+				devSession: filepath.Join(primary, "bin", "dev-session")}
+			base := portalServingDeclaration{Schema: 1, WorkspaceName: options.workspaceName,
+				WorkspaceRoot: options.workspace, RuntimeRoot: runtime, FreshManagedNew: true}
+			fromRetained, fromPrimary, fromViewer := base, base, base
+			fromRetained.Reader = retained + "/bin/snajpagent"
+			fromPrimary.Reader, fromPrimary.PairedPackage, fromPrimary.UseOwnWriter =
+				primary+"/bin/snajpagent", retained, true
+			fromViewer.Reader, fromViewer.PairedPackage, fromViewer.PrimaryPackage = passiveReader, retained, primary
+
+			allowServeOnly := name != "command"
+			switch name {
+			case "command":
+				options.devSession, options.pairedCommand = "", true
+			case "wrong-cli":
+				options.devSession = filepath.Join(viewer, "bin", "dev-session")
+			case "crossed-primary":
+				fromPrimary.PairedPackage = viewer
+			case "self-primary":
+				fromViewer.PrimaryPackage = viewer
+			case "runtime-primary":
+				fromViewer.PrimaryPackage = runtime
+			case "retained-primary":
+				fromViewer.PrimaryPackage = retained
+			case "viewer-writer":
+				fromViewer.UseOwnWriter = true
+			case "primary-chain":
+				fromPrimary.UseOwnWriter, fromPrimary.PrimaryPackage = false, viewer
+			case "missing-reader":
+				fromPrimary.Reader = ""
+			}
+			declarations := map[string]portalServingDeclaration{
+				viewer: fromViewer, primary: fromPrimary, retained: fromRetained,
+			}
+			if name == "missing-primary" {
+				delete(declarations, primary)
+			}
+			selection, err := readPortalServingPackage(options, executable, allowServeOnly, func(root string) ([]byte, error) {
+				if declaration, ok := declarations[root]; ok {
+					return json.Marshal(declaration)
+				}
+				return nil, os.ErrNotExist
+			})
+			if name != "serve" && name != "command" {
+				if !errors.Is(err, errPortalServingSelection) {
+					t.Fatalf("invalid primary reference: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if selection.executable != executable || selection.packageRoot != retained ||
+				selection.primaryPackage() != primary || selection.useOwnWriter || selection.displayPair() ||
+				selection.reader != fromRetained.Reader || selection.pairedReader != passiveReader ||
+				!selection.includesPairedPackage(primary) || !selection.includesPairedPackage(retained) ||
+				selection.includesPairedPackage(viewer) || selection.includesPairedPackage(runtime) {
+				t.Fatalf("viewer changed the retained writer pair: %+v", selection)
 			}
 		})
 	}

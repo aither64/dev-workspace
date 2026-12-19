@@ -9,13 +9,21 @@ import (
 var errPortalServingSelection = errors.New("workspace portal serving selection is unavailable")
 
 type portalServingSelection struct {
-	executable, packageRoot, reader, writer string
-	freshManagedNew, useOwnWriter           bool
-	pairedWriter, ownWriter, pairedReader   string
-	check                                   func() error
+	executable, packageRoot, reader, writer   string
+	freshManagedNew, useOwnWriter             bool
+	pairedWriter, primaryWriter, pairedReader string
+	declaredPrimary                           string
+	check                                     func() error
+}
+
+func (s *portalServingSelection) hasSeparatePrimary() bool {
+	return s.useOwnWriter || s.declaredPrimary != ""
 }
 
 func (s *portalServingSelection) primaryPackage() string {
+	if s.declaredPrimary != "" {
+		return s.declaredPrimary
+	}
 	if s.useOwnWriter {
 		return filepath.Dir(filepath.Dir(s.executable))
 	}
@@ -27,7 +35,7 @@ func (s *portalServingSelection) includesPairedPackage(app string) bool {
 }
 
 func (s *portalServingSelection) displayPair() bool {
-	return !s.useOwnWriter && s.packageRoot != filepath.Dir(filepath.Dir(s.executable))
+	return !s.hasSeparatePrimary() && s.packageRoot != filepath.Dir(filepath.Dir(s.executable))
 }
 
 func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer string) (string, error) {
@@ -35,7 +43,7 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 		return "", err
 	}
 	actual, err := filepath.EvalSymlinks(writer)
-	if err != nil || actual != s.writer && actual != s.pairedWriter && actual != s.ownWriter ||
+	if err != nil || actual != s.writer && actual != s.pairedWriter && actual != s.primaryWriter ||
 		s.reader == "" || s.check() != nil {
 		return "", errPortalServingSelection
 	}

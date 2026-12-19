@@ -202,7 +202,7 @@ func openSnajpagentStart(ctx context.Context, o snajpagentStartOptions, input sn
 	err = withAdmission(ctx, func() error {
 		var err error
 		selection, err = openFreshPortalServingSelection(install)
-		if err != nil || !selection.useOwnWriter {
+		if err != nil || !selection.hasSeparatePrimary() {
 			return errSnajpagentStartPeer
 		}
 		authority, err := loadInstalledSnajpagentNewAuthority()

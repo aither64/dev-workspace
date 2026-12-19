@@ -140,7 +140,7 @@ func installedPortalOperatorConnection(options serveOptions) func(context.Contex
 		ordinary := func(peer operatorPeer) bool {
 			return selection.check() == nil && allow(peer)
 		}
-		if !selection.useOwnWriter || !selection.freshManagedNew {
+		if !selection.hasSeparatePrimary() || !selection.freshManagedNew {
 			return workspaceOperatorConnection(ordinary)
 		}
 		own := portalOperatorPolicy(serving, serving, "", uint32(os.Geteuid()))
