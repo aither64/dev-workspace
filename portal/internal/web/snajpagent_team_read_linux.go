@@ -21,6 +21,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -600,11 +601,13 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		row.Error = "Activity unavailable"
 		s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"members": []teamActivity{row}}, op.Check)
 	}
+	var fresh hostcontroller.HostObservation
 	verify := func(ctx context.Context) (teamruntime.SnajpagentReadyMember, error) {
-		proof, err := op.VerifyReadyMember(ctx, address, s.config.SnajpagentNew.HostHelper)
+		proof, running, err := op.verifyReadyMember(ctx, address, s.config.SnajpagentNew.HostHelper)
 		if err != nil {
 			return proof, err
 		}
+		fresh = running
 		return proof, op.Check(ctx)
 	}
 	if err := withSnajpagentMemberActivitySample(ctx, verify, func(sample context.Context, proof teamruntime.SnajpagentReadyMember) error {
@@ -624,34 +627,67 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		if err := recheck(sample); err != nil {
 			return err
 		}
-		if attached != "" {
-			w.Header().Set(snajpagentControllerAttachedHeader, attached)
-		}
+		var offer string
 		if attached == "0" {
-			// A send offer is optional and its status proof must leave time
-			// for publishing the independently admitted Activity sample.
-			offerCtx, cancel := snajpagentOptionalMemberRead(sample)
-			offer := s.snajpagentMemberDirectOffer(offerCtx, op, proof, client, state, scopes[0])
-			cancel()
-			if offer != "" {
-				w.Header().Set(snajpagentSendFrontierHeader, offer)
-			}
+			offer = snajpagentSampleMemberOffer(sample, func(ctx context.Context) string {
+				host, err := hostcontroller.New(op.config.HostStateRoot, s.config.SnajpagentNew.HostHelper)
+				if err != nil {
+					return ""
+				}
+				return s.snajpagentMemberDirectOffer(ctx, host, op, proof, fresh, client, state, scopes[0])
+			})
 		}
 		runtime := s.snajpagentHistory
 		grant := runtime.memberHistoryGrant(op.config.Scope, proof.Caller.Session, op.Custody.Owner.InstanceID, false)
 		runtime.publication.RLock()
 		defer runtime.publication.RUnlock()
-		if grant != nil && runtime.grants[op.config.Scope] == grant {
-			if grant.memberTiming.load(op.Roster.Revision, scopes[0]).timing.apply(&snapshot, owner, state) {
-				w.Header().Set(snajpagentTurnCountsHeader, "1")
-			}
-		}
+		hasCounts := grant != nil && runtime.grants[op.config.Scope] == grant &&
+			grant.memberTiming.load(op.Roster.Revision, scopes[0]).timing.apply(&snapshot, owner, state)
 		row.Snapshot = &snapshot
-		s.publishSnajpagentTeamJSON(sample, w, map[string]any{"members": []teamActivity{row}}, recheck)
+		s.publishSnajpagentMemberActivity(sample, w, row, attached, offer, hasCounts, recheck)
 		return nil
 	}); err != nil {
 		unavailable()
 	}
+}
+
+func snajpagentSampleMemberOffer(ctx context.Context, read func(context.Context) string) string {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return ""
+	}
+	// Allow for the native enrollment subprocess's 100ms pipe cleanup in
+	// addition to the Team publication reserve.
+	optional, cancel := context.WithDeadline(ctx, deadline.Add(-snajpagentTeamPublishReserve-100*time.Millisecond))
+	defer cancel()
+	if optional.Err() != nil {
+		return ""
+	}
+	offer := read(optional)
+	if optional.Err() != nil {
+		return ""
+	}
+	return offer
+}
+
+func (s *Server) publishSnajpagentMemberActivity(ctx context.Context, w http.ResponseWriter, row teamActivity,
+	attached, offer string, hasCounts bool, recheck func(context.Context) error,
+) {
+	s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"members": []teamActivity{row}}, func(ctx context.Context) error {
+		if err := recheck(ctx); err != nil {
+			return err
+		}
+		if attached != "" {
+			w.Header().Set(snajpagentControllerAttachedHeader, attached)
+		}
+		if offer != "" {
+			w.Header().Set(snajpagentSendFrontierHeader, offer)
+		}
+		if hasCounts {
+			w.Header().Set(snajpagentTurnCountsHeader, "1")
+		}
+		return nil
+	})
 }
 
 // Keep the verified Team witness and the native sample in the same request.

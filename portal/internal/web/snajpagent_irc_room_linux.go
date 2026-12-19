@@ -130,6 +130,11 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 	return err
 }
 
+type snajpagentRoomObserver interface {
+	snajpagentHistoryHost
+	ExchangeIRC(context.Context, hostcontroller.HostObservation, supervisor.Observation, uint32, supervisor.IRCWireRequest) (supervisor.IRCWireReply, error)
+}
+
 func exchangeSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, helper string, lead sessionlaunch.LeadCustody,
 	room teamruntime.SnajpagentIRCRoom, statusOnly bool,
 ) error {
@@ -138,7 +143,16 @@ func exchangeSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig,
 		return err
 	}
 	fresh, ready, _, err := observeSnajpagentHistoryOwner(ctx, host, lead)
-	if err != nil || room.SupervisorSHA256 != inputdelivery.Digest(ready.WorkerHost()) || room.State != "enabled" {
+	if err != nil {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	return exchangeObservedSnajpagentIRCRoom(ctx, host, lead, fresh, ready, room, statusOnly)
+}
+
+func exchangeObservedSnajpagentIRCRoom(ctx context.Context, host snajpagentRoomObserver, lead sessionlaunch.LeadCustody,
+	fresh hostcontroller.HostObservation, ready supervisor.Observation, room teamruntime.SnajpagentIRCRoom, statusOnly bool,
+) error {
+	if room.SupervisorSHA256 != inputdelivery.Digest(ready.WorkerHost()) || room.State != "enabled" {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	exchange := func(operation, member, expected string) error {

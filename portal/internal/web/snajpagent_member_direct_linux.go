@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -85,29 +86,54 @@ func (s *Server) snajpagentMemberDirectSelection(op *SnajpagentTeamScope, proof 
 }
 
 func (s *Server) checkSnajpagentMemberDirectRun(ctx context.Context, op *SnajpagentTeamScope, proof teamruntime.SnajpagentReadyMember) error {
+	room := snajpagentMemberDirectRoom(op, proof)
+	if room == nil {
+		return sessionlaunch.ErrHeld
+	}
+	return exchangeSnajpagentIRCRoom(ctx, op.config, s.config.SnajpagentNew.HostHelper, op.Custody, *room, true)
+}
+
+func snajpagentMemberDirectRoom(op *SnajpagentTeamScope, proof teamruntime.SnajpagentReadyMember) *teamruntime.SnajpagentIRCRoom {
 	room := op.Roster.RoomIRC
 	if room == nil || room.State != "enabled" || room.RosterRevision != op.Roster.Revision {
-		return sessionlaunch.ErrHeld
+		return nil
 	}
 	owner := teamruntime.SnajpagentIRCRoomOwner{Address: proof.Caller.Member, WorkerSHA256: inputdelivery.Digest(proof.WorkerRef),
 		Session: proof.Worker.Owner.SessionID, Instance: proof.Worker.Owner.InstanceID}
 	for _, current := range room.Owners {
 		if current == owner {
-			return exchangeSnajpagentIRCRoom(ctx, op.config, s.config.SnajpagentNew.HostHelper, op.Custody, *room, true)
+			return room
 		}
 	}
-	return sessionlaunch.ErrHeld
+	return nil
 }
 
-func (s *Server) snajpagentMemberDirectOffer(ctx context.Context, op *SnajpagentTeamScope, proof teamruntime.SnajpagentReadyMember,
-	client *sessionview.Client, state sessionview.State, scope string) string {
+func verifySnajpagentMemberOfferRoom(ctx context.Context, host snajpagentRoomObserver, op *SnajpagentTeamScope,
+	proof teamruntime.SnajpagentReadyMember, fresh hostcontroller.HostObservation,
+) error {
+	room := snajpagentMemberDirectRoom(op, proof)
+	if room == nil {
+		return sessionlaunch.ErrHeld
+	}
+	ready, _, err := observeSnajpagentRunningOwner(ctx, host, op.Custody, fresh)
+	if err != nil {
+		return err
+	}
+	return exchangeObservedSnajpagentIRCRoom(ctx, host, op.Custody, fresh, ready, *room, true)
+}
+
+func (s *Server) snajpagentMemberDirectOffer(ctx context.Context, host snajpagentRoomObserver, op *SnajpagentTeamScope, proof teamruntime.SnajpagentReadyMember,
+	fresh hostcontroller.HostObservation, client *sessionview.Client, state sessionview.State, scope string) string {
 	member, exists := op.member(proof.Caller.Member)
 	bound := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
 	if !s.snajpagentProtectedDirect() || !exists || op.Roster == nil ||
 		s.config.SnajpagentNew.isRetainedPairedWriter(op.Custody.Spec.Descriptor.AppStorePath) ||
 		!client.Supports(sessionview.DirectSubmitCapability) || !client.Supports("receipts") ||
 		!snajpagentMemberDirectIdle(proof, member.Selection, state, bound, client.Identity()) ||
-		op.config.Check(ctx, op.transition, true) != nil || s.checkSnajpagentMemberDirectRun(ctx, op, proof) != nil {
+		op.config.Check(ctx, op.transition, true) != nil {
+		return ""
+	}
+	if verifySnajpagentMemberOfferRoom(ctx, host, op, proof, fresh) != nil {
 		return ""
 	}
 	retained, err := openAdmittedSnajpagentReceipt(ctx, op.config.Scope, op.admit)

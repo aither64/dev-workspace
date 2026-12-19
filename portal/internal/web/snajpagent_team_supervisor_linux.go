@@ -25,26 +25,32 @@ import (
 // VerifyReadyMember obtains the exact current supervisor/member witness.
 // The caller retains its separately admitted Team scope through use.
 func (op *SnajpagentTeamScope) VerifyReadyMember(ctx context.Context, address, helper string) (teamruntime.SnajpagentReadyMember, error) {
+	proof, _, err := op.verifyReadyMember(ctx, address, helper)
+	return proof, err
+}
+
+func (op *SnajpagentTeamScope) verifyReadyMember(ctx context.Context, address, helper string) (teamruntime.SnajpagentReadyMember, hostcontroller.HostObservation, error) {
 	var zero teamruntime.SnajpagentReadyMember
+	var noHost hostcontroller.HostObservation
 	member, exists := op.member(address)
 	if !exists || member.PackageRoot != op.config.PackageRoot {
-		return zero, teamruntime.ErrSnajpagentTeamHeld
+		return zero, noHost, teamruntime.ErrSnajpagentTeamHeld
 	}
 	store, err := op.Delivery(ctx)
 	if err != nil {
-		return zero, err
+		return zero, noHost, err
 	}
 	proof, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member, op.Custody)
 	if err != nil {
-		return zero, err
+		return zero, noHost, err
 	}
 	host, err := hostcontroller.New(op.config.HostStateRoot, helper)
 	if err != nil {
-		return zero, err
+		return zero, noHost, err
 	}
 	fresh, observed, _, err := observeSnajpagentHistoryOwner(ctx, host, op.Custody)
 	if err != nil {
-		return zero, err
+		return zero, noHost, err
 	}
 	var previous []ownerlaunch.Owner
 	if proof.Worker.PreviousOwner != (ownerlaunch.Owner{}) {
@@ -52,9 +58,12 @@ func (op *SnajpagentTeamScope) VerifyReadyMember(ctx context.Context, address, h
 	}
 	reply, err := host.ExchangeMember(ctx, fresh, observed, op.Custody.Spec.WorkspaceUID, supervisor.WorkerWireInspect, proof.WorkerRef, previous...)
 	if err != nil || reply.Outcome != supervisor.WorkerFound || reply.Receipt == nil || *reply.Receipt != proof.Worker {
-		return zero, teamruntime.ErrSnajpagentTeamHeld
+		return zero, noHost, teamruntime.ErrSnajpagentTeamHeld
 	}
-	return proof, op.Check(ctx)
+	if err := op.Check(ctx); err != nil {
+		return proof, noHost, err
+	}
+	return proof, fresh, nil
 }
 
 // SnajpagentSupervisorTeam uses the same admitted receipt and Team store as

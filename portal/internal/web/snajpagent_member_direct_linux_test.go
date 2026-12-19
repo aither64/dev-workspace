@@ -3,22 +3,177 @@ package web
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
 )
+
+type memberOfferRoomFixture struct {
+	*protectedHistoryHostFixture
+	roomStatus func(context.Context, hostcontroller.HostObservation, supervisor.Observation, uint32, supervisor.IRCWireRequest) (supervisor.IRCWireReply, error)
+}
+
+func (f memberOfferRoomFixture) ExchangeIRC(ctx context.Context, fresh hostcontroller.HostObservation, ready supervisor.Observation,
+	uid uint32, request supervisor.IRCWireRequest,
+) (supervisor.IRCWireReply, error) {
+	return f.roomStatus(ctx, fresh, ready, uid, request)
+}
+
+func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
+	f := retainedFullComposerFixture(t)
+	ctx := t.Context()
+	installed := f.server.config.SnajpagentNew
+	installed.CheckNativeTeam = context.Context.Err
+	f.server.config.EnableInternalSnajpagentCreation = true
+	f.server.config.snajpagentWebNew = nil
+	f.server.composeInstalledSnajpagentWebNew()
+	lead, err := f.server.openProtectedHistoryLead(ctx, f.audience.receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lead.release()
+	f.host.inspect = func(ctx context.Context, _ int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+		return fresh, delayProtectedHostInspect(ctx)
+	}
+	inspectBefore, workerBefore := f.host.hostInspects.Load(), f.host.inspections.Load()
+	fresh, _, _, err := observeSnajpagentHistoryOwner(ctx, f.host, lead.custody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := lead.receipt.Request.Team.Preset.Members[0]
+	menu := installed.SelectionMenu
+	config := selectableProviderConfig(*menu)
+	config.Primary.Model = providerconfig.Model{ID: selected.Model, Effort: selected.Effort}
+	ini, err := prepareSnajpagentFullRoleConfig(config, selected.Address, lead.receipt.Snajpagent, menu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	member := teamruntime.SnajpagentRosterMember{
+		Selection: selected, AddID: lead.receipt.Request.Team.AddIDs[0],
+		PackageRoot: installed.PairedWriter.PackageRoot, ConfigDigest: planDigest(string(ini)),
+	}
+	auth := sessionview.ManagedAuthDirectory{Device: 1, Inode: 2}
+	installed.OpenSubscriptionEnrollment = func(ctx context.Context) (*SnajpagentEnrollmentPin, error) {
+		return &SnajpagentEnrollmentPin{Directory: auth, Recheck: context.Context.Err, Close: func() error { return nil },
+			Sample: func(ctx context.Context) (EnrollmentState, error) { return EnrollmentValid, ctx.Err() }}, ctx.Err()
+	}
+	owner := lead.custody.Owner
+	owner.SessionID, owner.InstanceID = strings.Repeat("a", 32), strings.Repeat("b", 32)
+	startup := sessionview.StartupAnchor{
+		Sequence: 1, End: 560, SHA256: strings.Repeat("c", 64), ContextSHA256: strings.Repeat("d", 64),
+	}
+	proof := teamruntime.SnajpagentReadyMember{
+		Caller: teamruntime.SnajpagentTeamCaller{Member: selected.Address},
+		Worker: supervisor.WorkerReceipt{Owner: owner}, Startup: &startup,
+		WorkerRef: lead.custody.Worker,
+	}
+	room := &teamruntime.SnajpagentIRCRoom{
+		State: "enabled", RosterRevision: 7, Generation: strings.Repeat("e", 32),
+		SupervisorSHA256: inputdelivery.Digest(lead.custody.Supervisor.WorkerHost()),
+		Owners: []teamruntime.SnajpagentIRCRoomOwner{{Address: selected.Address, WorkerSHA256: inputdelivery.Digest(proof.WorkerRef),
+			Session: owner.SessionID, Instance: owner.InstanceID}},
+	}
+	team := &SnajpagentTeamScope{
+		config: SnajpagentTeamConfig{Scope: f.audience.receipt, Check: func(ctx context.Context, _ *os.File, write bool) error {
+			if !write {
+				t.Fatal("optional offer skipped its write policy")
+			}
+			return ctx.Err()
+		}},
+		Custody: lead.custody,
+		Roster:  &teamruntime.SnajpagentRoster{Revision: 7, RoomIRC: room, Members: []teamruntime.SnajpagentRosterMember{member}},
+		admit: func(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+			if scope != f.audience.receipt {
+				t.Fatal("optional offer opened another receipt")
+			}
+			return SnajpagentReceiptAdmission{ExpectedReceiptID: lead.receipt.ReceiptID,
+				DeletionHistorySHA256: lead.audience.deletionEpoch}, ctx.Err()
+		},
+	}
+	roomCalls := 0
+	host := memberOfferRoomFixture{f.host, func(ctx context.Context, got hostcontroller.HostObservation, ready supervisor.Observation,
+		uid uint32, request supervisor.IRCWireRequest,
+	) (supervisor.IRCWireReply, error) {
+		roomCalls++
+		if got != fresh || ready != lead.custody.Supervisor || uid != lead.custody.Spec.WorkspaceUID ||
+			request.Operation != supervisor.IRCRoomStatus || request.Host != ready.WorkerHost() || request.Generation != room.Generation {
+			t.Fatalf("Room status lost exact request custody: %+v", request)
+		}
+		return supervisor.IRCWireReply{Outcome: "running"}, ctx.Err()
+	}}
+	state := sessionview.State{
+		Sequence: startup.Sequence, End: startup.End, SHA256: startup.SHA256, Startup: startup,
+		Provider: string(providerconfig.Gateway), Model: selected.Model, Effort: selected.Effort, AuthDirectory: auth,
+	}
+	socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+		if err := w.exchange(initialInputFrame{"type": "hello", "version": 1},
+			initialInputFrame{"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
+				"features": []string{"observe", sessionview.DirectSubmitCapability, "receipts"}}); err != nil {
+			return err
+		}
+		return w.closed()
+	})
+	client, err := sessionview.Dial(ctx, socket, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = client.Close()
+		awaitInitialInputPeer(t, done)
+	}()
+	sample, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	got := snajpagentSampleMemberOffer(sample, func(ctx context.Context) string {
+		return f.server.snajpagentMemberDirectOffer(ctx, host, team, proof, fresh, client, state, "selected")
+	})
+	want := f.server.snajpagentMemberDirectSelection(team, proof, "selected", state)
+	if got != want || roomCalls != 1 || f.host.hostInspects.Load() != inspectBefore+1 || f.host.inspections.Load() != workerBefore+2 {
+		t.Fatalf("offer = %t, room calls = %d, host inspections = %d, lead inspections = %d",
+			got == want, roomCalls, f.host.hostInspects.Load()-inspectBefore, f.host.inspections.Load()-workerBefore)
+	}
+	response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+	snapshot, ok := snajpagentActivitySnapshot(state, client.Identity(), "selected")
+	if !ok {
+		t.Fatal("idle fixture does not admit Activity")
+	}
+	f.server.publishSnajpagentMemberActivity(sample, response, teamActivity{Address: selected.Address, Snapshot: &snapshot},
+		"0", got, false, context.Context.Err)
+	if response.Code != http.StatusOK || response.Result().Header.Get(snajpagentSendFrontierHeader) != want {
+		t.Fatalf("Idle snapshot and exact offer did not publish: %d", response.Code)
+	}
+
+	working := state
+	working.Active, working.ActiveTurnID = true, strings.Repeat("f", 32)
+	if offer := f.server.snajpagentMemberDirectOffer(sample, host, team, proof, fresh, client, working, "selected"); offer != "" {
+		t.Fatal("working peer received a Send offer")
+	}
+	changed := fresh
+	changed.MainPID++
+	if err := verifySnajpagentMemberOfferRoom(sample, host, team, proof, changed); err == nil {
+		t.Fatal("Room status accepted a different supervisor")
+	}
+	room.State = "revoked"
+	if err := verifySnajpagentMemberOfferRoom(sample, host, team, proof, fresh); err == nil || roomCalls != 1 {
+		t.Fatal("Room withdrawal reached the native status exchange")
+	}
+}
 
 func TestSnajpagentMemberDirectGatewayEnrollment(t *testing.T) {
 	f := retainedFullComposerFixture(t)
@@ -260,7 +415,7 @@ func TestSnajpagentMemberDirectHoldsRetainedWriter(t *testing.T) {
 	}}
 	proof.Worker.Owner = f.host.owner
 	op := &snajpagentMemberDirect{server: f.server, team: team, proof: proof}
-	if offer := f.server.snajpagentMemberDirectOffer(ctx, team, proof, nil, sessionview.State{}, "scope"); offer != "" {
+	if offer := f.server.snajpagentMemberDirectOffer(ctx, nil, team, proof, hostcontroller.HostObservation{}, nil, sessionview.State{}, "scope"); offer != "" {
 		t.Fatal("retained member published a Send offer")
 	}
 	id := "c18020bb-e140-4cc7-a236-2f8bd3d54e02"

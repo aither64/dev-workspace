@@ -475,6 +475,57 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 	}
 }
 
+func TestSnajpagentMemberActivityPublishesWithoutLateOffer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		offer := snajpagentSampleMemberOffer(ctx, func(offerCtx context.Context) string {
+			<-offerCtx.Done()
+			// A timed-out enrollment subprocess can still be draining.
+			time.Sleep(100 * time.Millisecond)
+			return "expired-offer"
+		})
+		deadline, _ := ctx.Deadline()
+		if offer != "" || time.Until(deadline) != snajpagentTeamPublishReserve {
+			t.Fatalf("late offer = %q, publication budget = %s", offer, time.Until(deadline))
+		}
+		var server Server
+		row := teamActivity{Address: "implementer0", Snapshot: &backend.ActivitySnapshot{
+			CurrentState: "idle", StateSinceMS: 100, ObservedAtMS: 101,
+		}}
+		response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+		server.publishSnajpagentMemberActivity(ctx, response, row, "0", offer, false, context.Context.Err)
+		var body struct{ Members []teamActivity }
+		if response.Code != http.StatusOK || response.flushes != 1 ||
+			response.Result().Header.Get(snajpagentSendFrontierHeader) != "" ||
+			json.Unmarshal(response.Body.Bytes(), &body) != nil || len(body.Members) != 1 ||
+			body.Members[0].Snapshot == nil || body.Members[0].Snapshot.StateSinceMS != 100 {
+			t.Fatalf("late optional proof lost Idle timing: %d %s", response.Code, response.Body)
+		}
+
+		response = &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+		func() {
+			defer func() {
+				if got := recover(); got != http.ErrAbortHandler {
+					t.Fatalf("withdrawn authority did not abort publication: %v", got)
+				}
+			}()
+			server.publishSnajpagentMemberActivity(ctx, response, row, "0", "withdrawn-offer", true,
+				func(context.Context) error { return sessionlaunch.ErrHeld })
+		}()
+		if response.Header().Get(snajpagentSendFrontierHeader) != "" || response.flushes != 0 || response.Body.Len() != 0 {
+			t.Fatal("withdrawn authority published headers or body")
+		}
+
+		cancel()
+		response = &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+		server.publishSnajpagentMemberActivity(ctx, response, row, "0", "canceled-offer", true, context.Context.Err)
+		if response.Code != http.StatusServiceUnavailable || response.Result().Header.Get(snajpagentSendFrontierHeader) != "" {
+			t.Fatal("canceled publication did not withhold the offer")
+		}
+	})
+}
+
 func TestSnajpagentMemberActivitySamplesAfterSelectedProof(t *testing.T) {
 	for _, mode := range []string{"delayed proof", "caller cancelled", "proof withdrawn"} {
 		t.Run(mode, func(t *testing.T) {
