@@ -32,7 +32,8 @@ func (s *Server) runSnajpagentWholeForkLocked(ctx context.Context, controller *s
 	if err != nil {
 		return progress, err
 	}
-	if progress.Phase == sessionlaunch.Ready {
+	if progress.Phase == sessionlaunch.Ready &&
+		(!receipt.Snajpagent.GoalPolicyV1 || snajpagentNewTeamLeadTracked(receipt)) {
 		return s.finishSnajpagentForkTracking(ctx, controller, receipt, spec, progress, nil, locks)
 	}
 	possibleWorker := snajpagentMayHaveWorker(progress.Phase)
@@ -98,9 +99,11 @@ func (s *Server) runSnajpagentWholeForkLocked(ctx context.Context, controller *s
 	} else if err := verifySnajpagentNewRoot(ctx, runtime, spec, false); err != nil {
 		return progress, err
 	}
-	progress, err = action.Continue(ctx, spec)
-	if err != nil {
-		return progress, err
+	if progress.Phase != sessionlaunch.Ready {
+		progress, err = action.Continue(ctx, spec)
+		if err != nil {
+			return progress, err
+		}
 	}
 	verify := func(ctx context.Context, ref sessionlaunch.ForkRef) error {
 		if ref.OperationID != role.Ref.Operation || ref.ForkRole != role.Ref || ref.Owner != progress.Lead {
@@ -110,7 +113,76 @@ func (s *Server) runSnajpagentWholeForkLocked(ctx context.Context, controller *s
 			ref.Conversation, ref.Owner, sessionview.StartupAnchor{}, *role, spec.Worker.GoalPolicyV1, enrollment)
 	}
 	progress, err = action.PublishForkReady(ctx, spec, verify)
-	return s.finishSnajpagentForkTracking(ctx, controller, receipt, spec, progress, err, locks)
+	if err != nil {
+		return progress, err
+	}
+	if receipt.Snajpagent.GoalPolicyV1 {
+		if progress.Phase != sessionlaunch.Ready || progress.Binding.Revision != 3 ||
+			progress.Lead.SessionID != role.Ref.Child || progress.Input != (sessionview.Receipt{}) ||
+			progress.Observed.ControlGroup == "" {
+			return progress, sessionlaunch.ErrHeld
+		}
+		executable := filepath.Join(spec.Descriptor.AppStorePath, "bin", "snajpagent")
+		passive := func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
+			return ownerlaunch.ConnectView(ctx, dotdir, executable, progress.Lead, progress.Observed.ControlGroup)
+		}
+		connect := func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
+			if err := ownerlaunch.VerifyDetached(ctx, dotdir, executable, progress.Lead); err != nil {
+				return nil, nil, err
+			}
+			return passive(ctx)
+		}
+		gate := func(ctx context.Context) error {
+			if err := action.Admit(ctx, ref, receipt.ReceiptID); err != nil {
+				return err
+			}
+			return s.checkSnajpagentWholeForkGoalPolicy(ctx, receipt)
+		}
+		owner := sessionview.Identity{SessionID: progress.Lead.SessionID, InstanceID: progress.Lead.InstanceID}
+		if err := s.applySnajpagentWholeForkGoalPolicy(ctx, receipt, owner, enrollment, connect, passive, gate); err != nil {
+			return progress, wholeForkHold("destination-goal-policy", err)
+		}
+	}
+	return s.finishSnajpagentForkTracking(ctx, controller, receipt, spec, progress, nil, locks)
+}
+
+func (s *Server) checkSnajpagentWholeForkGoalPolicy(ctx context.Context, receipt snajpagentCreationReceipt) error {
+	if !receipt.Snajpagent.GoalPolicyV1 {
+		return ctx.Err()
+	}
+	installed := s.config.SnajpagentNew
+	if s.verifySnajpagentGoalOperator(ctx) != nil || installed.CheckGoalPolicy == nil ||
+		installed.CheckGoalPolicy(ctx) != nil || receipt.Request.Team != nil && installed.checkNativeTeamGoals(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	return ctx.Err()
+}
+
+// The durable ForkProved record already seals the held, inert import. This
+// step can finish that child's policy after an interrupted return without
+// restaging the worker or writing an initial input.
+func (s *Server) applySnajpagentWholeForkGoalPolicy(ctx context.Context, receipt snajpagentCreationReceipt, owner sessionview.Identity,
+	enrollment *SnajpagentEnrollmentPin, connect, passive snajpagentGoalConnection, gate func(context.Context) error,
+) error {
+	store := s.snajpagentGoalStore()
+	saved, err := store.Load(snajpagentGoalPreference(receipt, owner.SessionID))
+	enabled := receipt.Request.AutomaticGoal
+	if err != nil || saved.Schema != 0 && saved.Enabled != enabled || gate(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	state, err := observeSnajpagentGoal(ctx, passive, gate)
+	if err != nil || !snajpagentGoalIdle(state, owner) || state.ActiveGoals.ActiveGoalCount != 0 ||
+		state.GoalPolicy.Selectable || enrollment != nil && !enrollment.matches(state) {
+		return sessionlaunch.ErrHeld
+	}
+	if saved.Schema != 0 && snajpagentGoalEffective(saved, enabled, state.GoalPolicy) {
+		return nil
+	}
+	if state.GoalPolicy.Phase == sessionview.GoalPolicyActive ||
+		(state.GoalPolicy.Phase != sessionview.GoalPolicyHeld || state.GoalPolicy.Generation != 0) && state.GoalPolicy.Enabled != enabled {
+		return sessionlaunch.ErrHeld
+	}
+	return reconcileSnajpagentGoalPolicy(ctx, store, saved, enabled, connect, passive, true, true, gate)
 }
 
 func verifySnajpagentWholeForkImport(ctx context.Context, app, dotdir, group string, ref agentbackend.ConversationRef,

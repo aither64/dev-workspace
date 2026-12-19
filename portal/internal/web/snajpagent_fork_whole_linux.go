@@ -168,11 +168,12 @@ func (s *Server) serveSnajpagentWholeFork(ctx context.Context, w http.ResponseWr
 
 func sameSnajpagentWholeForkSubmission(receipt snajpagentCreationReceipt, grant *snajpagentHistoryGrant, form snajpagentForkForm) bool {
 	request, source := receipt.Request, receipt.Request.WholeFork
+	automaticGoals := form.AutomaticGoals != nil && *form.AutomaticGoals
 	return receipt.Schema == snajpagentWholeForkReceiptSchema && source != nil &&
 		source.SourceSlug == grant.audience.receipt.Slug && source.SourceReceiptSHA256 == grant.audience.receiptSHA256 &&
 		source.SourceSessionIncarnation == grant.audience.handle.Conversation.Session.Incarnation && request.Sensitive == form.Sensitive &&
 		(form.Provider == "" || form.Provider == request.HostProvider) && (form.Model == "" || form.Model == request.Model) &&
-		(form.Effort == "" || form.Effort == request.Effort) && (form.AutomaticGoals == nil || *form.AutomaticGoals == request.AutomaticGoal) &&
+		(form.Effort == "" || form.Effort == request.Effort) && automaticGoals == request.AutomaticGoal &&
 		(form.BrowserNotificationsEnabled == nil || reflect.DeepEqual(form.BrowserNotificationsEnabled, request.BrowserNotificationsEnabled))
 }
 
@@ -218,6 +219,9 @@ func (s *Server) acceptSnajpagentWholeFork(ctx context.Context, r *http.Request,
 			policy := func(ctx context.Context, got snajpagentCreationReceipt) error {
 				if !candidate.sameRequest(got) || !s.qualifiedSnajpagentWholeForkWriter(ctx, app) {
 					return sessionlaunch.ErrHeld
+				}
+				if err := s.checkSnajpagentWholeForkGoalPolicy(ctx, got); err != nil {
+					return err
 				}
 				return capture.cohort.recheck(ctx, lead, op, s.config.SnajpagentNew.HostHelper, capture.check)
 			}
@@ -307,6 +311,9 @@ func (s *Server) continueSnajpagentWholeFork(ctx context.Context, r *http.Reques
 			return sessionlaunch.ErrHeld
 		}
 		if sourceCheck != nil {
+			if err := s.checkSnajpagentWholeForkGoalPolicy(ctx, got); err != nil {
+				return err
+			}
 			return sourceCheck(ctx)
 		}
 		return nil

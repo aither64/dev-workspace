@@ -60,20 +60,46 @@ func TestSnajpagentFullLeadGoalPolicyFencesPendingWork(t *testing.T) {
 }
 
 func TestManagedGoalPolicyCheckpointsFollowNativeHoldAndInstall(t *testing.T) {
+	testSnajpagentGoalPolicyActivation(t, false, true, false)
+}
+
+func TestSnajpagentWholeForkGoalPolicyBeforeRoom(t *testing.T) {
+	t.Run("default off", func(t *testing.T) { testSnajpagentGoalPolicyActivation(t, true, false, false) })
+	t.Run("explicitly enabled", func(t *testing.T) { testSnajpagentGoalPolicyActivation(t, true, true, false) })
+	t.Run("active import held", func(t *testing.T) { testSnajpagentGoalPolicyActivation(t, true, false, true) })
+}
+
+func testSnajpagentGoalPolicyActivation(t *testing.T, fork, enabled, activeImport bool) {
+	t.Helper()
 	root := t.TempDir()
 	store := userstate.GoalPolicyStore{Root: root, Workspace: root}
-	scope := userstate.GoalPolicyScope{Workspace: root, Slug: "goals", Root: "original", Thread: "writer"}
+	owner := sessionview.Identity{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32)}
+	receipt := snajpagentCreationReceipt{Workspace: root, Request: snajpagentNewRequest{
+		Slug: "destination", AutomaticGoal: enabled, Team: &snajpagentNewTeam{},
+	}, Snajpagent: snajpagentCreationIdentity{SessionIncarnation: strings.Repeat("c", 64), GoalPolicyV1: true}}
+	scope := snajpagentGoalPreference(receipt, owner.SessionID)
 	original, err := store.Load(scope)
 	if err != nil {
 		t.Fatal(err)
 	}
-	owner := sessionview.Identity{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32)}
 	features := []string{"observe", "control", "receipts", "goal_read", "goal_mutate", "goal_policy"}
 	wirePolicy := func(g uint64, enabled bool, phase string) initialInputFrame {
 		return initialInputFrame{"selectable": false, "policy_generation": g, "enabled": enabled, "phase": phase}
 	}
-	observations := []initialInputFrame{wirePolicy(0, false, "active"), wirePolicy(1, true, "held"),
-		wirePolicy(1, true, "installed"), wirePolicy(1, true, "active")}
+	initial := wirePolicy(0, false, "active")
+	if fork {
+		initial = wirePolicy(0, false, "held")
+	}
+	observations := []initialInputFrame{initial, wirePolicy(1, enabled, "held"),
+		wirePolicy(1, enabled, "installed"), wirePolicy(1, enabled, "active")}
+	controlIndex := 0
+	if fork {
+		// First read the inert import. A repeat after the same child has
+		// activated only observes the existing policy.
+		observations = append([]initialInputFrame{initial}, observations...)
+		observations = append(observations, observations[len(observations)-1])
+		controlIndex = 1
+	}
 	clients := 0
 	var completion []<-chan error
 	connect := func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
@@ -90,10 +116,13 @@ func TestManagedGoalPolicyCheckpointsFollowNativeHoldAndInstall(t *testing.T) {
 			}
 			state := snajpagentGoalState(10, false)
 			state["state"].(initialInputFrame)["managed_goal_policy_v1"] = observations[index]
+			if activeImport {
+				state["state"].(initialInputFrame)["active_goal_count"] = 1
+			}
 			if err := w.reply(state); err != nil {
 				return err
 			}
-			if index != 0 {
+			if index != controlIndex {
 				return w.closed()
 			}
 			if err := w.exchange(initialInputFrame{"type": "reserve"},
@@ -111,7 +140,7 @@ func TestManagedGoalPolicyCheckpointsFollowNativeHoldAndInstall(t *testing.T) {
 				}
 				pref, err := store.Load(scope)
 				if err != nil || (phase == 0 && pref != original) ||
-					(phase > 0 && (pref.Schema != 1 || !pref.Enabled || pref.Pending != (phase == 1))) {
+					(phase > 0 && (pref.Schema != 1 || pref.Enabled != enabled || pref.Pending != (phase == 1))) {
 					return fmt.Errorf("unexpected preference at %s: %+v, %v", action, pref, err)
 				}
 				id, ok := got["id"].(string)
@@ -122,7 +151,7 @@ func TestManagedGoalPolicyCheckpointsFollowNativeHoldAndInstall(t *testing.T) {
 				if len(got) != 9 || !ok || !snajpagentNativeID.MatchString(id) || got["action"] != action ||
 					got["policy_generation"] != generation || got["goal_set_revision"] != float64(10) ||
 					got["session"] != owner.SessionID || got["instance"] != owner.InstanceID ||
-					got["type"] != "goal_policy" || got["generation"] != float64(7) || got["enabled"] != true {
+					got["type"] != "goal_policy" || got["generation"] != float64(7) || got["enabled"] != enabled {
 					return fmt.Errorf("unexpected native phase %s", action)
 				}
 				delete(got, "generation")
@@ -131,7 +160,7 @@ func TestManagedGoalPolicyCheckpointsFollowNativeHoldAndInstall(t *testing.T) {
 				if err := w.reply(initialInputFrame{"type": "result", "id": id, "status": "committed",
 					"operation": "goal_policy", "expected": got, "draft_cleared": 0, "seq": 0, "event": "",
 					"goal_set_revision": 10, "watermark": initialInputFrame{"seq": 12, "end": 1200, "sha256": strings.Repeat("f", 64)},
-					"managed_goal_policy_v1": observations[phase+1]}); err != nil {
+					"managed_goal_policy_v1": observations[controlIndex+phase+1]}); err != nil {
 					return err
 				}
 			}
@@ -141,18 +170,43 @@ func TestManagedGoalPolicyCheckpointsFollowNativeHoldAndInstall(t *testing.T) {
 		client, err := sessionview.Dial(ctx, socket, owner)
 		return client, func(ctx context.Context) error { return ctx.Err() }, err
 	}
-	if err := reconcileSnajpagentGoalPolicy(t.Context(), store, original, true, connect, connect, false,
-		func(ctx context.Context) error { return ctx.Err() }); err != nil {
+	gate := func(ctx context.Context) error { return ctx.Err() }
+	s := &Server{config: Config{Workspace: root, UserStateRoot: root, SnajpagentNew: &SnajpagentNewServices{
+		ManagedSessionV1: true, GatewayTurns: GatewayTurnsWrite, CheckGoalPolicy: gate, CheckNativeTeamGoals: gate,
+	}}}
+	if fork {
+		err = s.applySnajpagentWholeForkGoalPolicy(t.Context(), receipt, owner, nil, connect, connect, gate)
+		if activeImport {
+			awaitInitialInputPeer(t, completion[0])
+			if after, readErr := store.Load(scope); !errors.Is(err, sessionlaunch.ErrHeld) || readErr != nil || after != original || clients != 1 {
+				t.Fatalf("active import advanced policy: connections=%d, error=%v, read=%v", clients, err, readErr)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.applySnajpagentWholeForkGoalPolicy(t.Context(), receipt, owner, nil, connect, connect, gate); err != nil {
+			t.Fatal("proved child retry", err)
+		}
+		var lead sessionlaunch.LeadCustody
+		lead.Owner.SessionID = owner.SessionID
+		lead.Spec.Worker.GoalPolicyV1 = true
+		state := sessionview.State{GoalPolicy: sessionview.ManagedGoalPolicy{Generation: 1, Enabled: enabled, Phase: sessionview.GoalPolicyActive}}
+		if err := s.checkSnajpagentLeadGoalPolicy(t.Context(), receipt, lead, receipt.Request.AutomaticGoal, state); err != nil {
+			t.Fatal("Room rejected effective child policy", err)
+		}
+	} else if err := reconcileSnajpagentGoalPolicy(t.Context(), store, original, enabled, connect, connect, false, false, gate); err != nil {
 		t.Fatal(err)
 	}
 	for _, done := range completion {
 		awaitInitialInputPeer(t, done)
 	}
 	after, err := store.Load(scope)
-	if err != nil || clients != 4 || after.Pending || !after.Enabled {
+	if err != nil || clients != len(observations) || after.Pending || after.Enabled != enabled {
 		t.Fatalf("completed preference = %+v after %d connections: %v", after, clients, err)
 	}
-	if snajpagentGoalEffective(after, false, sessionview.ManagedGoalPolicy{Generation: 1, Enabled: true, Phase: sessionview.GoalPolicyInstalled}) {
+	if snajpagentGoalEffective(after, false, sessionview.ManagedGoalPolicy{Generation: 1, Enabled: enabled, Phase: sessionview.GoalPolicyInstalled}) {
 		t.Fatal("cleared pending preference admitted an unactivated owner")
 	}
 }

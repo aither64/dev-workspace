@@ -73,11 +73,8 @@ func (s *Server) newSnajpagentWholeForkReceipt(ctx context.Context, lead *snajpa
 		if err := s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, leadState); err != nil {
 			return zero, providerconfig.Config{}, err
 		}
-		request.AutomaticGoal = leadState.GoalPolicy.Enabled
 	}
-	if form.AutomaticGoals != nil {
-		request.AutomaticGoal = *form.AutomaticGoals
-	}
+	request.AutomaticGoal = form.AutomaticGoals != nil && *form.AutomaticGoals
 	if err := s.freezeSnajpagentForkTeam(&request, op, capture.cohort, selection.Provider); err != nil {
 		return zero, providerconfig.Config{}, err
 	}

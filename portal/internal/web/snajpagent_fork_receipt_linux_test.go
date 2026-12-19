@@ -102,6 +102,28 @@ func TestSnajpagentWholeForkReceiptBindsEveryRole(t *testing.T) {
 	}
 }
 
+func TestSnajpagentWholeForkRetryRequiresAcceptedGoalChoice(t *testing.T) {
+	receipt := wholeForkReceiptFixture(t, true)
+	source := receipt.Request.WholeFork
+	grant := &snajpagentHistoryGrant{}
+	grant.audience.receipt.Slug = source.SourceSlug
+	grant.audience.receiptSHA256 = source.SourceReceiptSHA256
+	grant.audience.handle.Conversation.Session.Incarnation = source.SourceSessionIncarnation
+	form := snajpagentForkForm{Sensitive: receipt.Request.Sensitive}
+	if !sameSnajpagentWholeForkSubmission(receipt, grant, form) {
+		t.Fatal("omission refused the default-off receipt")
+	}
+	receipt.Request.AutomaticGoal = true
+	if sameSnajpagentWholeForkSubmission(receipt, grant, form) {
+		t.Fatal("omission admitted an enabled child")
+	}
+	enabled := true
+	form.AutomaticGoals = &enabled
+	if !sameSnajpagentWholeForkSubmission(receipt, grant, form) {
+		t.Fatal("the same explicit child choice was refused")
+	}
+}
+
 func TestSnajpagentWholeForkReceiptChecksEscapedAggregateSize(t *testing.T) {
 	receipt := wholeForkReceiptFixture(t, true)
 	role := &receipt.Request.WholeFork.Roles[0]

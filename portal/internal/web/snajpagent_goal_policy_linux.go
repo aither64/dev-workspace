@@ -85,7 +85,7 @@ func (s *Server) checkSnajpagentLeadGoalPolicy(ctx context.Context, receipt snaj
 // The runtime EX owner supplies a gate that reopens authority and the exact
 // lead. Keep one controller throughout hold, pause, install and activate.
 func reconcileSnajpagentGoalPolicy(ctx context.Context, store userstate.GoalPolicyStore, original userstate.GoalPolicy,
-	enabled bool, connect, passive snajpagentGoalConnection, detach bool, gate func(context.Context) error,
+	enabled bool, connect, passive snajpagentGoalConnection, detach, requireInert bool, gate func(context.Context) error,
 ) error {
 	if gate(ctx) != nil || original.Pending && original.Enabled != enabled {
 		return userstate.ErrGoalPolicyUnavailable
@@ -102,7 +102,8 @@ func reconcileSnajpagentGoalPolicy(ctx context.Context, store userstate.GoalPoli
 		return nil
 	}
 	state, err := client.NextState(ctx)
-	if err != nil || !snajpagentGoalIdle(state, client.Identity()) || check(ctx) != nil {
+	if err != nil || !snajpagentGoalIdle(state, client.Identity()) ||
+		requireInert && state.ActiveGoals.ActiveGoalCount != 0 || check(ctx) != nil {
 		return userstate.ErrGoalPolicyUnavailable
 	}
 	controller, err := client.AcquireController(ctx)
@@ -112,7 +113,8 @@ func reconcileSnajpagentGoalPolicy(ctx context.Context, store userstate.GoalPoli
 	fresh := func(expected sessionview.ManagedGoalPolicy, revision uint64) (sessionview.State, error) {
 		observed, err := observeSnajpagentGoal(ctx, passive, check)
 		if err != nil || !snajpagentGoalIdle(observed, client.Identity()) ||
-			observed.GoalPolicy != expected || observed.ActiveGoals.GoalSetRevision != revision {
+			observed.GoalPolicy != expected || observed.ActiveGoals.GoalSetRevision != revision ||
+			requireInert && observed.ActiveGoals.ActiveGoalCount != 0 {
 			return sessionview.State{}, userstate.ErrGoalPolicyPending
 		}
 		return observed, nil
@@ -274,7 +276,7 @@ func (s *Server) activateInitialSnajpagentGoalPolicy(ctx context.Context, receip
 	passive := func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
 		return boundEndpoint(ctx, ref, progress.Observed.ControlGroup)
 	}
-	return reconcileSnajpagentGoalPolicy(ctx, store, saved, true, connect, passive, true, gate)
+	return reconcileSnajpagentGoalPolicy(ctx, store, saved, true, connect, passive, true, false, gate)
 }
 
 func (s *Server) serveSnajpagentGoalPolicy(w http.ResponseWriter, req *http.Request, slug string) {
@@ -405,7 +407,7 @@ func (s *Server) serveSnajpagentGoalPolicy(w http.ResponseWriter, req *http.Requ
 			code = "goal_policy_conflict"
 		case !change.Refresh && !pending && enabled == *change.Enabled:
 		default:
-			if reconcileSnajpagentGoalPolicy(ctx, store, saved, *change.Enabled, connect, connect, false, gate) != nil {
+			if reconcileSnajpagentGoalPolicy(ctx, store, saved, *change.Enabled, connect, connect, false, false, gate) != nil {
 				code = "goal_policy_pending"
 			}
 			_, enabled, pending, idle, err = read()
