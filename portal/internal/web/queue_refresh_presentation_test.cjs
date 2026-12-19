@@ -86,6 +86,7 @@ function mount(assets) {
     section("  let piDispatchRevision =", "  let bindMessageComposer =") +
     section("  const createReadScope =", "  const createTimingClock =") +
     "\nconst pageReads = createReadScope();\n" +
+    section("  const messageReceiptRow =", "  const messageReceiptDescription =") +
     section("  const renderMessageReceipts =", "  loadMessageReceipts();") +
     section("  const queuePanel =", "  function scheduleRefresh(") +
     section("  const submissionStatus =", "  const form = document.getElementById(\"message-form\")") +
