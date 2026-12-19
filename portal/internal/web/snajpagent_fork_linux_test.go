@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +21,18 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
+
+func TestSnajpagentWholeForkHoldLogsClosedStage(t *testing.T) {
+	var output bytes.Buffer
+	s := &Server{config: Config{Logger: log.New(&output, "", 0)}}
+	err := errors.Join(context.DeadlineExceeded, errors.New("synthetic private cause"))
+	err = wholeForkHold("receipt-admission", wholeForkHold("source-member", err))
+	s.reportWholeForkHold(t.Context(), "acceptance", time.Now(), err)
+	if line := output.String(); !strings.HasPrefix(line, "whole_fork_hold phase=acceptance stage=source-member outcome=deadline elapsed_ms=") ||
+		strings.Contains(line, "synthetic private cause") || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unexpected Fork hold diagnostic: %q", line)
+	}
+}
 
 func TestSnajpagentWholeForkSeatRetainsOriginalAnchorAndIdleCut(t *testing.T) {
 	anchor := sessionview.StartupAnchor{Sequence: 1, End: 64, SHA256: strings.Repeat("a", 64), ContextSHA256: strings.Repeat("b", 64)}

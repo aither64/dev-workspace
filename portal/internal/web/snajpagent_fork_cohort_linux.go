@@ -4,15 +4,18 @@ package web
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
@@ -90,25 +93,32 @@ func (s *Server) pinSnajpagentForkCohort(ctx context.Context, lead *snajpagentHi
 	if installed == nil {
 		return nil, sessionlaunch.ErrHeld
 	}
-	group, err := verifySnajpagentHistoryOwner(ctx, s.snajpagentHistory.services.protected.host, custody)
+	var full snajpagentForkFullObservation
+	var group string
+	if op.Roster == nil {
+		group, err = verifySnajpagentHistoryOwner(ctx, s.snajpagentHistory.services.protected.host, custody)
+	} else {
+		full, err = openSnajpagentForkFullObservation(ctx, op.config.HostStateRoot, installed.HostHelper, custody)
+		group = full.fresh.ControlGroup
+	}
 	if err != nil {
-		return nil, err
+		return nil, wholeForkHold("source-host", err)
 	}
 	executable := filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
 	for i := range cohort.seats {
 		seat := &cohort.seats[i]
 		dotdir := op.leadCaller().Identity.Directory
 		if seat.ref.Member != "lead" {
-			proof, err := op.VerifyReadyMember(ctx, seat.ref.Member, installed.HostHelper)
+			proof, err := full.verifyMember(ctx, op, seat.ref.Member)
 			if err != nil || proof.Startup == nil || proof.Worker.PreviousOwner != (ownerlaunch.Owner{}) || snajpagentMemberDirectRef(proof) != seat.ref {
-				return nil, sessionlaunch.ErrHeld
+				return nil, wholeForkHold("source-member", errors.Join(err, sessionlaunch.ErrHeld))
 			}
 			seat.member, seat.owner, seat.initial, seat.startup = proof, proof.Worker.Owner, proof.FirstInput, proof.Startup
 			dotdir = proof.Caller.Identity.Directory
 		}
 		pin, state, err := ownerlaunch.PinJournalWithState(ctx, dotdir, executable, seat.owner, group)
 		if err != nil {
-			return nil, err
+			return nil, wholeForkHold("source-journal-pin", err)
 		}
 		seat.pin, seat.state = pin, state
 	}
@@ -122,33 +132,89 @@ func (c *snajpagentForkCohort) recheck(ctx context.Context, lead *snajpagentHist
 	op *SnajpagentTeamScope, helper string, check func(context.Context) error,
 ) error {
 	if check(ctx) != nil || op.Check(ctx) != nil {
-		return sessionlaunch.ErrHeld
+		return wholeForkHold("source-authority", errors.Join(ctx.Err(), sessionlaunch.ErrHeld))
 	}
 	current, err := lead.reopen(ctx, lead.audience.receipt)
 	if err != nil || !reflect.DeepEqual(current, lead.custody) {
-		return sessionlaunch.ErrHeld
+		return wholeForkHold("source-lead", errors.Join(err, sessionlaunch.ErrHeld))
 	}
-	if op.Roster != nil && op.Roster.RoomIRC != nil {
-		room := op.Roster.RoomIRC
-		if room.State != "enabled" || room.RosterRevision != op.Roster.Revision ||
-			exchangeSnajpagentIRCRoom(ctx, op.config, helper, current, *room, true) != nil {
-			return sessionlaunch.ErrHeld
+	var full snajpagentForkFullObservation
+	if op.Roster != nil {
+		full, err = openSnajpagentForkFullObservation(ctx, op.config.HostStateRoot, helper, current)
+		if err != nil {
+			return wholeForkHold("source-host", err)
+		}
+		if err := full.verifyRoom(ctx, current, op.Roster); err != nil {
+			return wholeForkHold("source-room", err)
 		}
 	}
 	for i := range c.seats {
 		seat := &c.seats[i]
 		if seat.ref.Member != "lead" {
-			member, err := op.VerifyReadyMember(ctx, seat.ref.Member, helper)
+			member, err := full.verifyMember(ctx, op, seat.ref.Member)
 			if err != nil || !reflect.DeepEqual(member, seat.member) {
-				return sessionlaunch.ErrHeld
+				return wholeForkHold("source-member", errors.Join(err, sessionlaunch.ErrHeld))
 			}
 		}
 		state, err := seat.pin.RecheckState(ctx)
 		if err != nil || !seat.matchesState(state) {
-			return sessionlaunch.ErrHeld
+			return wholeForkHold("source-journal-cut", errors.Join(err, sessionlaunch.ErrHeld))
 		}
 	}
-	return check(ctx)
+	return wholeForkHold("source-authority", check(ctx))
+}
+
+// A single Full proof pass shares its fresh lead host observation. The Room
+// and each member use a separately authenticated passive socket exchange.
+// A new pass opens a new observation, including within receipt policy checks.
+type snajpagentForkFullHost interface {
+	snajpagentRoomObserver
+	snajpagentReadyMemberObserver
+}
+
+type snajpagentForkFullObservation struct {
+	host  snajpagentForkFullHost
+	fresh hostcontroller.HostObservation
+	ready supervisor.Observation
+}
+
+func openSnajpagentForkFullObservation(ctx context.Context, root, helper string,
+	lead sessionlaunch.LeadCustody,
+) (snajpagentForkFullObservation, error) {
+	host, err := hostcontroller.New(root, helper)
+	if err != nil {
+		return snajpagentForkFullObservation{}, err
+	}
+	return observeSnajpagentForkFull(ctx, host, lead)
+}
+
+func observeSnajpagentForkFull(ctx context.Context, host snajpagentForkFullHost,
+	lead sessionlaunch.LeadCustody,
+) (snajpagentForkFullObservation, error) {
+	fresh, ready, _, err := observeSnajpagentHistoryOwner(ctx, host, lead)
+	if err != nil {
+		return snajpagentForkFullObservation{}, errors.Join(ctx.Err(), err)
+	}
+	return snajpagentForkFullObservation{host: host, fresh: fresh, ready: ready}, nil
+}
+
+func (o snajpagentForkFullObservation) verifyRoom(ctx context.Context, lead sessionlaunch.LeadCustody,
+	roster *teamruntime.SnajpagentRoster,
+) error {
+	if roster.RoomIRC == nil {
+		return nil
+	}
+	room := *roster.RoomIRC
+	if room.State != "enabled" || room.RosterRevision != roster.Revision {
+		return sessionlaunch.ErrHeld
+	}
+	return exchangeObservedSnajpagentIRCRoom(ctx, o.host, lead, o.fresh, o.ready, room, true)
+}
+
+func (o snajpagentForkFullObservation) verifyMember(ctx context.Context, op *SnajpagentTeamScope,
+	address string,
+) (teamruntime.SnajpagentReadyMember, error) {
+	return op.verifyReadyMemberObserved(ctx, address, o.host, o.fresh, o.ready)
 }
 
 func (seat *snajpagentForkSeat) matchesState(state sessionview.State) bool {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -15,6 +16,44 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
+
+// A Fork hold reports only a code-owned stage. The wrapped error remains
+// available for classification without logging receipt, journal or provider data.
+type snajpagentWholeForkHold struct {
+	stage string
+	cause error
+}
+
+func (e snajpagentWholeForkHold) Error() string { return e.stage }
+func (e snajpagentWholeForkHold) Unwrap() error { return e.cause }
+
+func wholeForkHold(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var hold snajpagentWholeForkHold
+	if errors.As(err, &hold) {
+		return err
+	}
+	return snajpagentWholeForkHold{stage, err}
+}
+
+func (s *Server) reportWholeForkHold(ctx context.Context, phase string, start time.Time, err error) {
+	if s.config.Logger == nil {
+		return
+	}
+	stage, outcome := "admission", "held"
+	var hold snajpagentWholeForkHold
+	if errors.As(err, &hold) {
+		stage = hold.stage
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		outcome = "deadline"
+	} else if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		outcome = "canceled"
+	}
+	s.config.Logger.Printf("whole_fork_hold phase=%s stage=%s outcome=%s elapsed_ms=%d", phase, stage, outcome, time.Since(start).Milliseconds())
+}
 
 func (s *Server) qualifiedSnajpagentWholeForkWriter(ctx context.Context, app string) bool {
 	installed := s.config.SnajpagentNew
@@ -86,6 +125,7 @@ func (s *Server) serveSnajpagentWholeFork(ctx context.Context, w http.ResponseWr
 		s.writeError(w, r, http.StatusBadRequest, "Invalid session request.")
 		return
 	}
+	started := time.Now()
 	receipt, _, err := s.readSnajpagentCreationReceipt(slug)
 	var config providerconfig.Config
 	if errors.Is(err, os.ErrNotExist) {
@@ -100,10 +140,15 @@ func (s *Server) serveSnajpagentWholeFork(ctx context.Context, w http.ResponseWr
 	if err != nil || receipt.Request.WholeFork == nil ||
 		!s.qualifiedSnajpagentWholeForkWriter(ctx, receipt.Request.WholeFork.DestinationApp) ||
 		!qualifiedSnajpagentWholeForkMode(receipt.Request.WholeFork.DestinationApp, receipt.Snajpagent) {
+		s.reportWholeForkHold(ctx, "acceptance", started, err)
 		s.writeError(w, r, http.StatusConflict, "Session fork is unavailable.")
 		return
 	}
+	started = time.Now()
 	err = s.continueSnajpagentWholeFork(ctx, r, grant, receipt, config)
+	if err != nil {
+		s.reportWholeForkHold(ctx, "continuation", started, err)
+	}
 	if ctx.Err() != nil {
 		return
 	}
@@ -131,15 +176,15 @@ func (s *Server) acceptSnajpagentWholeFork(ctx context.Context, r *http.Request,
 ) (receipt snajpagentCreationReceipt, config providerconfig.Config, err error) {
 	destination := s.freshSnajpagentWholeForkApp()
 	if !s.qualifiedSnajpagentWholeForkWriter(ctx, destination) || s.checkSnajpagentWholeForkPermission(ctx, destination) != nil {
-		return receipt, config, sessionlaunch.ErrHeld
+		return receipt, config, wholeForkHold("transfer-authority", sessionlaunch.ErrHeld)
 	}
 	transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
 	if err != nil {
-		return receipt, config, err
+		return receipt, config, wholeForkHold("transition-lock", err)
 	}
 	defer unlock()
 	if err := s.uploadCreationMu.Lock(ctx); err != nil {
-		return receipt, config, err
+		return receipt, config, wholeForkHold("creation-lock", err)
 	}
 	defer s.uploadCreationMu.Unlock()
 	s.operationMu.Lock()
@@ -163,7 +208,7 @@ func (s *Server) acceptSnajpagentWholeFork(ctx context.Context, r *http.Request,
 			defer close()
 			candidate, selected, err := s.newSnajpagentWholeForkReceipt(ctx, lead, op, capture, form, app)
 			if err != nil {
-				return err
+				return wholeForkHold("destination-receipt", err)
 			}
 			policy := func(ctx context.Context, got snajpagentCreationReceipt) error {
 				if !candidate.sameRequest(got) || !s.qualifiedSnajpagentWholeForkWriter(ctx, app) {
@@ -173,10 +218,10 @@ func (s *Server) acceptSnajpagentWholeFork(ctx context.Context, r *http.Request,
 			}
 			receipt, _, err = s.acceptSnajpagentReceiptLockedPolicy(ctx, transition, candidate, nil, policy)
 			config = selected
-			return err
+			return wholeForkHold("receipt-admission", err)
 		})
 	})
-	return receipt, config, err
+	return receipt, config, wholeForkHold("source-scope", err)
 }
 
 func (s *Server) withSnajpagentWholeForkSource(ctx context.Context, r *http.Request, grant *snajpagentHistoryGrant,
@@ -245,7 +290,7 @@ func (s *Server) continueSnajpagentWholeFork(ctx context.Context, r *http.Reques
 				}
 				defer close()
 				if !sameSnajpagentWholeForkCapture(fork, lead, op, capture) {
-					return sessionlaunch.ErrHeld
+					return wholeForkHold("source-changed", sessionlaunch.ErrHeld)
 				}
 				current, raw, err := s.readSnajpagentCreationReceipt(got.Request.Slug)
 				if err != nil || !current.sameRequest(got) {
@@ -267,14 +312,14 @@ func (s *Server) continueSnajpagentWholeFork(ctx context.Context, r *http.Reques
 	if receipt.Request.Team == nil || !snajpagentNewTeamLeadTracked(receipt) {
 		progress, err := s.runTrackedSnajpagentNew(ctx, receipt, run)
 		if err != nil || progress.Phase != sessionlaunch.Ready || !snajpagentNewTeamLeadTracked(receipt) {
-			return errors.Join(err, sessionlaunch.ErrHeld)
+			return wholeForkHold("lead-continuation", errors.Join(err, sessionlaunch.ErrHeld))
 		}
 	}
 	if receipt.Request.Team != nil {
 		if err := run.managedPolicy(ctx, receipt); err != nil {
 			return err
 		}
-		return s.continueSnajpagentNewTeam(ctx, receipt)
+		return wholeForkHold("team-continuation", s.continueSnajpagentNewTeam(ctx, receipt))
 	}
 	return nil
 }

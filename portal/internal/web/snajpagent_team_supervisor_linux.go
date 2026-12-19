@@ -29,18 +29,14 @@ func (op *SnajpagentTeamScope) VerifyReadyMember(ctx context.Context, address, h
 	return proof, err
 }
 
+type snajpagentReadyMemberObserver interface {
+	ExchangeMember(context.Context, hostcontroller.HostObservation, supervisor.Observation, uint32, supervisor.WorkerOperation, supervisor.WorkerRequestRef, ...ownerlaunch.Owner) (supervisor.WorkerWireReply, error)
+}
+
 func (op *SnajpagentTeamScope) verifyReadyMember(ctx context.Context, address, helper string) (teamruntime.SnajpagentReadyMember, hostcontroller.HostObservation, error) {
 	var zero teamruntime.SnajpagentReadyMember
 	var noHost hostcontroller.HostObservation
-	member, exists := op.member(address)
-	if !exists || member.PackageRoot != op.config.PackageRoot {
-		return zero, noHost, teamruntime.ErrSnajpagentTeamHeld
-	}
-	store, err := op.Delivery(ctx)
-	if err != nil {
-		return zero, noHost, err
-	}
-	proof, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member, op.Custody)
+	proof, err := op.currentReadyMember(ctx, address)
 	if err != nil {
 		return zero, noHost, err
 	}
@@ -52,18 +48,53 @@ func (op *SnajpagentTeamScope) verifyReadyMember(ctx context.Context, address, h
 	if err != nil {
 		return zero, noHost, err
 	}
+	proof, err = op.inspectReadyMember(ctx, host, fresh, observed, proof)
+	if err != nil {
+		return proof, noHost, err
+	}
+	return proof, fresh, nil
+}
+
+func (op *SnajpagentTeamScope) currentReadyMember(ctx context.Context, address string) (teamruntime.SnajpagentReadyMember, error) {
+	member, exists := op.member(address)
+	if !exists || member.PackageRoot != op.config.PackageRoot {
+		return teamruntime.SnajpagentReadyMember{}, teamruntime.ErrSnajpagentTeamHeld
+	}
+	store, err := op.Delivery(ctx)
+	if err != nil {
+		return teamruntime.SnajpagentReadyMember{}, err
+	}
+	return teamruntime.CurrentSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member, op.Custody)
+}
+
+// The caller obtains the exact Running observation within the current cohort
+// pass. Inspect still authenticates the supervisor and verifies this worker.
+func (op *SnajpagentTeamScope) verifyReadyMemberObserved(ctx context.Context, address string, host snajpagentReadyMemberObserver,
+	fresh hostcontroller.HostObservation, observed supervisor.Observation,
+) (teamruntime.SnajpagentReadyMember, error) {
+	if observed != op.Custody.Supervisor || fresh.Outcome != hostcontroller.Running || fresh.RequestRef != op.Custody.Host ||
+		fresh.InvocationRef != op.Custody.Running.InvocationRef || fresh.MainPID <= 0 || fresh.MainPID != op.Custody.Running.MainPID {
+		return teamruntime.SnajpagentReadyMember{}, teamruntime.ErrSnajpagentTeamHeld
+	}
+	proof, err := op.currentReadyMember(ctx, address)
+	if err != nil {
+		return teamruntime.SnajpagentReadyMember{}, err
+	}
+	return op.inspectReadyMember(ctx, host, fresh, observed, proof)
+}
+
+func (op *SnajpagentTeamScope) inspectReadyMember(ctx context.Context, host snajpagentReadyMemberObserver,
+	fresh hostcontroller.HostObservation, observed supervisor.Observation, proof teamruntime.SnajpagentReadyMember,
+) (teamruntime.SnajpagentReadyMember, error) {
 	var previous []ownerlaunch.Owner
 	if proof.Worker.PreviousOwner != (ownerlaunch.Owner{}) {
 		previous = append(previous, proof.Worker.PreviousOwner)
 	}
 	reply, err := host.ExchangeMember(ctx, fresh, observed, op.Custody.Spec.WorkspaceUID, supervisor.WorkerWireInspect, proof.WorkerRef, previous...)
 	if err != nil || reply.Outcome != supervisor.WorkerFound || reply.Receipt == nil || *reply.Receipt != proof.Worker {
-		return zero, noHost, teamruntime.ErrSnajpagentTeamHeld
+		return teamruntime.SnajpagentReadyMember{}, teamruntime.ErrSnajpagentTeamHeld
 	}
-	if err := op.Check(ctx); err != nil {
-		return proof, noHost, err
-	}
-	return proof, fresh, nil
+	return proof, op.Check(ctx)
 }
 
 // SnajpagentSupervisorTeam uses the same admitted receipt and Team store as

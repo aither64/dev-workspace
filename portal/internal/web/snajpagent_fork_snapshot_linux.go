@@ -24,7 +24,7 @@ func (s *Server) captureSnajpagentForkSnapshots(ctx context.Context, grant *snaj
 	}
 	cohort, err := s.pinSnajpagentForkCohort(ctx, lead, op, check)
 	if err != nil {
-		return zero, nil, err
+		return zero, nil, wholeForkHold("source-pin", err)
 	}
 	defer func() {
 		if err != nil {
@@ -33,16 +33,16 @@ func (s *Server) captureSnajpagentForkSnapshots(ctx context.Context, grant *snaj
 	}()
 	store, err := op.Delivery(ctx)
 	if err != nil {
-		return zero, nil, err
+		return zero, nil, wholeForkHold("delivery-store", err)
 	}
 	inputs, err := s.readSnajpagentForkInputs(ctx, lead, op, cohort, store)
 	if err != nil {
-		return zero, nil, err
+		return zero, nil, wholeForkHold("delivery-inventory", err)
 	}
 	app := lead.custody.Spec.Descriptor.AppStorePath
 	reader, err := installed.OpenHistoryReader(ctx, app)
 	if err != nil || reader == "" {
-		return zero, nil, sessionlaunch.ErrHeld
+		return zero, nil, wholeForkHold("source-reader", errors.Join(err, sessionlaunch.ErrHeld))
 	}
 	retained := installed.RetainedPairedWriter
 	capture := snajpagentForkCapture{cohort: cohort, rows: make(map[string][]ownerlaunch.ForkRoleRow, len(cohort.seats))}
@@ -74,7 +74,7 @@ func (s *Server) captureSnajpagentForkSnapshots(ctx context.Context, grant *snaj
 		bound := history.Watermark{Sequence: seat.state.Sequence, End: seat.state.End, SHA256: seat.state.SHA256}
 		rows, recheck, err := readSnajpagentForkSourceRows(ctx, admission, bound, proof, grant.helpers.ReadForkTransferSnapshot, bindRetained)
 		if err != nil {
-			return zero, nil, err
+			return zero, nil, wholeForkHold("source-snapshot", err)
 		}
 		if recheck != nil {
 			checks = append(checks, recheck)
@@ -94,10 +94,10 @@ func (s *Server) captureSnajpagentForkSnapshots(ctx context.Context, grant *snaj
 		return nil
 	}
 	if err := s.captureSnajpagentWholeForkLeadGoals(ctx, lead, &capture, current); err != nil {
-		return zero, nil, err
+		return zero, nil, wholeForkHold("source-goals", err)
 	}
 	if err := cohort.recheck(ctx, lead, op, installed.HostHelper, current); err != nil {
-		return zero, nil, err
+		return zero, nil, wholeForkHold("source-recheck", err)
 	}
 	capture.check = current
 	return capture, cohort.close, nil
