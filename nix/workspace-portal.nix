@@ -155,6 +155,16 @@ let
       wholeFork = true;
       wholeForkDirectV1 = true;
     };
+    "80ab8c2930d75b7ae40be18dd1e0aeaf15aa491e" = {
+      sha256 = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3";
+      testStoreSHA256 = "495c76a62f8ee980f056dc65d97757000a5605818cb7b380fad17ef6660c9358";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+    };
   };
   nativeProof =
     if managedSessionPackage == null then { }
@@ -170,6 +180,17 @@ let
       dontFixup = true;
       doInstallCheck = false;
     };
+  stageNativeTeamTestStore = directory: lib.optionalString (nativeTeamTestStore != null) ''
+    # store_history resolves its own file path before looking for test_store.
+    test -x ${nativeTeamTestStore}
+    printf '%s  %s\n' '${nativeProof.testStoreSHA256}' '${nativeTeamTestStore}' | \
+      ${coreutils}/bin/sha256sum --check
+    mkdir "${directory}/tests"
+    cp -R "$team_fixture_root/tests/." "${directory}/tests/"
+    chmod -R u+w "${directory}/tests"
+    ln -s ${nativeTeamTestStore} "${directory}/tests/test_store"
+    team_fixture_root="${directory}"
+  '';
   nativeTeamFallbackQualified = nativeTeamPackage != null
     && (nativeProof.teamFallback or false);
   nativeFileContinuityQualified = managedSessionPackage != null
@@ -1027,17 +1048,7 @@ buildGoModule ({
         team_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-team.XXXXXXXX)
         trap '${coreutils}/bin/rm -rf -- "$team_tmp"' EXIT
         team_fixture_root=${lib.escapeShellArg (toString nativeTeamPackage.src)}
-        ${lib.optionalString (nativeTeamTestStore != null) ''
-          # store_history resolves its own file path before looking for test_store.
-          test -x ${nativeTeamTestStore}
-          printf '%s  %s\n' '${nativeProof.testStoreSHA256}' '${nativeTeamTestStore}' | \
-            ${coreutils}/bin/sha256sum --check
-          mkdir "$team_tmp/tests"
-          cp -R "$team_fixture_root/tests/." "$team_tmp/tests/"
-          chmod -R u+w "$team_tmp/tests"
-          ln -s ${nativeTeamTestStore} "$team_tmp/tests/test_store"
-          team_fixture_root="$team_tmp"
-        ''}
+        ${stageNativeTeamTestStore "$team_tmp"}
         ${coreutils}/bin/timeout --kill-after=5s 90s \
           ${coreutils}/bin/env -i HOME="$team_tmp" TMPDIR="$team_tmp" LC_ALL=C.UTF-8 \
           LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
@@ -1067,10 +1078,12 @@ buildGoModule ({
         test "$(readlink "$out/bin/snajpagent")" = ${nativeTeamGoalsPackage}/bin/snajpagent
         goals_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-goals.XXXXXXXX)
         trap '${coreutils}/bin/rm -rf -- "$goals_tmp"' EXIT
+        team_fixture_root=${lib.escapeShellArg (toString nativeTeamGoalsPackage.src)}
+        ${stageNativeTeamTestStore "$goals_tmp"}
         if ! ${coreutils}/bin/timeout --kill-after=5s 90s \
           ${coreutils}/bin/env -i HOME="$goals_tmp" TMPDIR="$goals_tmp" LC_ALL=C.UTF-8 \
           LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
-          ${python3}/bin/python3 "${nativeTeamGoalsPackage.src}/tests/test_managed_team_irc.py" "$out/bin/snajpagent" goals \
+          ${python3}/bin/python3 "$team_fixture_root/tests/test_managed_team_irc.py" "$out/bin/snajpagent" goals \
           >"$goals_tmp/proof.log" 2>&1 ||
           ! grep -Fxq 'managed Team goal policy package proof passed' "$goals_tmp/proof.log"; then
           cat "$goals_tmp/proof.log" >&2

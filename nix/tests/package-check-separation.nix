@@ -64,6 +64,19 @@ let
   };
   nativeTeamMarker = "snajpagent-native-team.json";
   nativeTeamProbe = "tests/test_managed_team_irc.py";
+  nativeTeamTestStoreSHA256 = ({
+    "4b807ecf82496e2460489300ac34350e788a5008" = "b29494c7be66bdc10f0b9fea32ed75f1b3272cc9e895da56479678524abc44d4";
+    "80ab8c2930d75b7ae40be18dd1e0aeaf15aa491e" = "495c76a62f8ee980f056dc65d97757000a5605818cb7b380fad17ef6660c9358";
+  }).${native.sourceRevision} or null;
+  stagesNativeTeamTestStore = directory: script:
+    if nativeTeamTestStoreSHA256 == null then
+      !(lib.hasInfix ''"${directory}/tests/test_store"'' script)
+    else
+      lib.hasInfix "'${nativeTeamTestStoreSHA256}'" script
+      && lib.hasInfix "sha256sum --check" script
+      && lib.hasInfix ''cp -R "$team_fixture_root/tests/." "${directory}/tests/"'' script
+      && lib.hasInfix ''"${directory}/tests/test_store"'' script
+      && lib.hasInfix ''team_fixture_root="${directory}"'' script;
   hasNativeTeamProof = package:
     let segments = lib.splitString nativeTeamProbe package.postFixup;
     in builtins.length segments == 2
@@ -75,11 +88,15 @@ let
   hasNativeTeamGoalsProof = package:
     let
       installedBinary = builtins.unsafeDiscardStringContext "${native}/bin/snajpagent";
-      fixture = builtins.unsafeDiscardStringContext "${native.src}/${nativeTeamProbe}";
-      stages = lib.splitString ''"${fixture}" "$out/bin/snajpagent" goals'' package.postFixup;
+      fixtureRoot = builtins.unsafeDiscardStringContext (toString native.src);
+      stages = lib.splitString ''"$team_fixture_root/${nativeTeamProbe}" "$out/bin/snajpagent" goals'' package.postFixup;
+      goalsPreparation = lib.splitString "goals_tmp=" (builtins.head stages);
     in builtins.length stages == 2
       && lib.hasInfix ''test -f "$out/share/dev-workspace/${nativeTeamMarker}"'' (builtins.head stages)
       && lib.hasInfix ''test "$(readlink "$out/bin/snajpagent")" = ${installedBinary}'' (builtins.head stages)
+      && builtins.length goalsPreparation == 2
+      && lib.hasInfix "team_fixture_root=${lib.escapeShellArg fixtureRoot}" (lib.last goalsPreparation)
+      && stagesNativeTeamTestStore "$goals_tmp" (lib.last goalsPreparation)
       && lib.hasInfix ''grep -Fxq 'managed Team goal policy package proof passed' "$goals_tmp/proof.log"'' (lib.last stages)
       && lib.hasInfix '' '{"schema":1,"native_team_goals_contract":1}' >"$goals_tmp/marker.json"'' (lib.last stages)
       && lib.hasInfix ''install -Dm444 "$goals_tmp/marker.json" "$out/share/dev-workspace/${nativeTeamGoalsMarker}"'' (lib.last stages);
@@ -91,6 +108,7 @@ let
     "f8710c27fc7670f363ef8105ebdccbb4d3d69639" = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562";
     "46b7c8b5d6d39e5191d648dd3e0067c010bfdfef" = "06c58e26a80d2067527d1ceda54b95c8a7482a256ca9efee22bc587dff16f629";
     "4b807ecf82496e2460489300ac34350e788a5008" = "cd26f2132c86ad9e2fe5d3990483a91d0b6b350b01f983413a9a05c5e527e537";
+    "80ab8c2930d75b7ae40be18dd1e0aeaf15aa491e" = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3";
   };
   fileContinuitySHA256 = fileContinuityProofs.${native.sourceRevision} or null;
   nativeDirectProofs = fileContinuityProofs // {
@@ -147,7 +165,10 @@ let
       && lib.hasInfix "sha256sum --check" (builtins.head stages)
       && lib.hasInfix '' '{"schema":1,"native_file_continuity_contract":1}' >"$marker"'' (lib.last stages)
       && lib.hasInfix ''chmod 0444 "$marker"'' (lib.last stages);
-  wholeForkSHA256 = if native.sourceRevision == "4b807ecf82496e2460489300ac34350e788a5008"
+  wholeForkSHA256 = if builtins.elem native.sourceRevision [
+    "4b807ecf82496e2460489300ac34350e788a5008"
+    "80ab8c2930d75b7ae40be18dd1e0aeaf15aa491e"
+  ]
     then fileContinuitySHA256 else null;
   wholeForkMarker = "snajpagent-native-whole-fork.json";
   wholeForkDirectV1Marker = "snajpagent-native-whole-fork-direct-v1.json";
@@ -337,13 +358,8 @@ assert !(lib.hasInfix nativeTeamMarker withManagedSession.postFixup ||
   lib.hasInfix nativeTeamMarker withNativeTeam.postInstall);
 assert hasNativeTeamProof withNativeTeam && hasManagedSessionProof withNativeTeam &&
   usesFixedNativeLink withNativeTeam && !withNativeTeam.doCheck && noTestInputs withNativeTeam;
-assert if native.sourceRevision == "4b807ecf82496e2460489300ac34350e788a5008" then
-  lib.hasInfix "b29494c7be66bdc10f0b9fea32ed75f1b3272cc9e895da56479678524abc44d4" withNativeTeam.postFixup
-  && lib.hasInfix ''cp -R "$team_fixture_root/tests/." "$team_tmp/tests/"'' withNativeTeam.postFixup
-  && lib.hasInfix ''"$team_tmp/tests/test_store"'' withNativeTeam.postFixup
-  && lib.hasInfix ''team_fixture_root="$team_tmp"'' withNativeTeam.postFixup
-  && !(lib.hasInfix ''"$team_tmp/tests/test_store"'' withManagedSession.postFixup)
-else !(lib.hasInfix ''"$team_tmp/tests/test_store"'' withNativeTeam.postFixup);
+assert stagesNativeTeamTestStore "$team_tmp" withNativeTeam.postFixup
+  && !(lib.hasInfix ''"$team_tmp/tests/test_store"'' withManagedSession.postFixup);
 assert rejects (withManagedSession.override { snajpagentNativeTeamGoalsRevision = native.sourceRevision; });
 assert rejects (withNativeTeamGoals.override { snajpagentNativeTeamGoalsRevision = wrongRevision; });
 assert rejects (withNativeTeamGoals.override { snajpagentPackage = mismatchedNative; });
