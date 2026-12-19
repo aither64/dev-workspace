@@ -4009,6 +4009,26 @@
         default: return false;
       }
     };
+    const validTurnEntries = (entries, threadId) => {
+      let previousSeed = 0, localTurn = false;
+      for (const entry of entries) {
+        const seed = typeof entry?.itemId === "string" && entry.itemId.match(/^fork\/([0-9a-f]{32})\/([1-9][0-9]*)$/);
+        if (!seed) {
+          if (!validTurnEntry(entry) || (previousSeed && entry.itemId.startsWith("fork/"))) return false;
+          localTurn = true;
+          continue;
+        }
+        const ordinal = Number(seed[2]);
+        if (localTurn || seed[1] !== threadId || !Number.isSafeInteger(ordinal) ||
+            (previousSeed && ordinal !== previousSeed + 1) ||
+            !["userMessage", "agentMessage"].includes(entry.kind) || typeof entry.text !== "string" || !entry.text ||
+            Object.keys(entry).some(key => !["itemId", "kind", "text", "html"].includes(key))) return false;
+        // A v3 seed has an ordinal but no execution turn. Older pages can
+        // supply the preceding ordinals from the same authorized child.
+        previousSeed = ordinal;
+      }
+      return true;
+    };
     const readPage = async (signal, cursor) => {
       if (retired || !currentHistoryScope()) throw new Error("Conversation backend is unavailable");
       const selected = member;
@@ -4052,7 +4072,7 @@
           (projection != null && ((!projected && !strict) || !paging || !turns || result.assistantPreview !== undefined)) ||
           (projected ? result.entries.some(entry => !validPublicEntry(entry)) ||
             new Set(result.entries.map(entry => entry.itemId)).size !== result.entries.length :
-          turns ? !firstActiveInput && result.entries.some(entry => !validTurnEntry(entry)) :
+          turns ? !firstActiveInput && !validTurnEntries(result.entries, result.threadId) :
             !result.entries.length || result.entries.length % 2 !== 0 ||
             result.entries.some((entry, index) => typeof entry?.text !== "string" ||
               (index % 2 === 0 ? entry.kind !== "userMessage" || !/^(?:event\/[1-9][0-9]*\/input_received|fork\/[0-9a-f]{32}\/user)$/.test(entry.itemId) :
