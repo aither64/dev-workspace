@@ -175,6 +175,30 @@ test("protected composer explicitly checks the original delivery and fences its 
   assert.equal(unknown.check.disabled, false);
 });
 
+test("protected queue origins require one complete verified set of sealed edited rows", () => {
+  const protectedQueueOrigin = Symbol("protectedQueueOrigin");
+  const bind = vm.runInNewContext(
+    appSection("  const validEventSequence =", "  const protectedStopFrontier =") +
+    appSection("  const bindProtectedQueueOrigins =", "  const ordinarySendLabels =") + "\nbindProtectedQueueOrigins",
+    {protectedQueueOrigin},
+  );
+  const edited = (seq, turnStatus = "completed") => ({kind: "userMessage", turnStatus, itemId: `event/${seq}/future_turn_edited`});
+  const read = header => {
+    const rows = [edited(18), edited(24, "interrupted"), edited(30, null), edited(33, "completed")];
+    rows[3].kind = "tool";
+    bind(header, rows);
+    return rows.map(row => row[protectedQueueOrigin]);
+  };
+  assert.deepEqual(read("18:13,24:14"), ["13", "14", undefined, undefined]);
+  for (const header of [undefined, "18:13, 24:14", "18:13,24:13", "18:13,18:14", "24:14,18:13",
+    "18:13,24:24", "18:13,24:014", "18:13,24:9223372036854775808", "18:13,30:14", "18:13,31:14", "18:13,33:14"]) {
+    assert.deepEqual(read(header), [undefined, undefined, undefined, undefined], header);
+  }
+  const max = edited("9223372036854775807");
+  bind("9223372036854775807:9223372036854775806", [max]);
+  assert.equal(max[protectedQueueOrigin], "9223372036854775806");
+});
+
 test("only entering Conversation schedules an immediate snapshot, independently of layout", () => {
   const slice = (start, end) => {
     const first = source.indexOf(start), last = source.indexOf(end, first + start.length);

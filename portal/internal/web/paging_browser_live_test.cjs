@@ -580,7 +580,7 @@ async function checkProtectedComposer(page, baseURL, slug) {
   assert.deepEqual(pageErrors, []);
 }
 
-async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedLabel, nextInput = false) {
+async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedLabel, nextInput = false, edited = false) {
   const threadId = "a".repeat(32), base = `${baseURL}/${slug}/`;
   const send = page.locator("#message-send"), draft = page.locator("#message-form textarea");
   const receipts = page.locator("#message-receipts"), status = page.locator("#message-submission-status");
@@ -591,7 +591,11 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
   const retryHistory = page.getByRole("button", {name: "Retry history", exact: true});
   const message = "Synthetic recovery message";
   const rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier prompt"}];
-  if (!nextInput) rows.push({itemId: "event/13/input_received", kind: "userMessage", text: message});
+  if (!nextInput && !edited) rows.push({itemId: "event/13/input_received", kind: "userMessage", text: message});
+  const editTurn = "b".repeat(32);
+  const sealed = (entry, turnId = editTurn) => ({...entry, turnId, turnStatus: "completed"});
+  let afterEdit = false;
+  const editedRow = sealed({itemId: "event/18/future_turn_edited", kind: "userMessage", text: "Edited by another client"});
   const retained = page.locator("#transcript .message.user").filter({hasText: "Earlier prompt"});
   const fileNames = ["earlier-first.txt", "earlier-second.txt"];
   const files = scope => fileNames.map((name, index) => {
@@ -618,12 +622,27 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
       return route.fulfill({status: 503, headers: {"X-Workspace-History-Retry": "1"}, json: {}});
     }
     if (cursor) {
+      if (edited) {
+        assert.equal(cursor, "ordinary-prefix");
+        return route.fulfill({headers: {"X-Workspace-History-Queue-Origins": "18:13"},
+          json: {threadId, status: "idle", entries: [editedRow], hasOlder: false, olderCursor: null}});
+      }
       assert(["ordinary-prefix", "ordinary-older-prefix"].includes(cursor));
       const firstOlder = cursor === "ordinary-prefix";
       return route.fulfill({headers: projection, json: {threadId, status: "idle",
         entries: [firstOlder ? {itemId: "event/8/input_received", kind: "userMessage", text: "Previously loaded prompt"} :
           {itemId: "event/4/input_received", kind: "userMessage", text: "Frozen older prompt"}],
         hasOlder: firstOlder, olderCursor: firstOlder ? "ordinary-older-prefix" : null}});
+    }
+    if (edited) {
+      const currentTurn = "d".repeat(32);
+      const input = afterEdit ? {itemId: "event/25/input_received", kind: "userMessage", text: "Later unrelated prompt"} :
+        {...rows[0], attachments: files(scope)};
+      return route.fulfill({headers: {"X-Workspace-History-Projection": "strict-v1",
+        "X-Workspace-History-Queue-Origins": "18:13", ...(offer ? {"X-Workspace-Send-Frontier": frontier, "X-Workspace-Ordinary-Send": ordinary} : {})},
+        json: {threadId, status: "idle", entries: [sealed(input, currentTurn),
+          sealed({itemId: `${currentTurn}/0`, kind: "agentMessage", text: "Another reply"}, currentTurn)],
+        hasOlder: true, olderCursor: "ordinary-prefix"}});
     }
     return route.fulfill({
       headers: {...projection, ...(offer ? {"X-Workspace-Send-Frontier": frontier, "X-Workspace-Ordinary-Send": ordinary} : {})},
@@ -668,7 +687,7 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
   await page.goto(base);
   await expectRetainedFiles();
   const cachedOlder = page.getByText("Previously loaded prompt", {exact: true});
-  if (!nextInput && !reloadLookup) {
+  if (!nextInput && !reloadLookup && !edited) {
     await older.click();
     await expect(cachedOlder).toBeVisible();
   }
@@ -703,6 +722,25 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedL
   assert.equal(requests[0].selection, frontier);
   assert.match(requests[0].scope, /^[0-9a-f]{64}$/);
   assert.deepEqual(requests[0].body, {message, clientUserMessageId: requests[0].body.clientUserMessageId, retry: false});
+  if (edited) {
+    afterEdit = true;
+    await refresh();
+    const earlier = page.waitForResponse(response => response.url().includes("?cursor=ordinary-prefix"));
+    await older.click();
+    assert.equal((await earlier).status(), 200);
+    const renderedEdit = page.locator("#transcript .message.user").filter({hasText: editedRow.text});
+    await expect(renderedEdit).toHaveCount(1);
+    await expect(renderedEdit).toHaveAttribute("data-transcript-entry-key", JSON.stringify([editedRow.turnId, editedRow.itemId]));
+    await expect(receipts.locator(".message-receipt")).toHaveAttribute("data-receipt-state", "sending");
+    const accepted = page.waitForResponse(response => response.url().endsWith("/message"));
+    release.resolve();
+    assert.equal((await accepted).status(), 202);
+    await expect(receipts).toBeHidden();
+    await expect(status).toBeHidden();
+    await expectRetainedFiles();
+    assert.equal(requests.length, 1, "History handoff neither looks up nor sends again");
+    return;
+  }
   historyHeld = true;
   await refresh(503);
   await expectRetainedFiles();
@@ -2893,10 +2931,10 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       return;
     }
     if (protectedSlug && process.argv[4] === "ordinary-recovery") {
-      for (const [outcome, label, nextInput] of [["input_received", "", true], ["steering_added", "Added to the current turn"],
-        ["future_turn_queued", "Queued"], ["input_received", "", false]]) {
+      for (const [outcome, label, nextInput, edited] of [["input_received", "", true], ["steering_added", "Added to the current turn"],
+        ["future_turn_queued", "Queued"], ["input_received", "", false], ["future_turn_queued", "Queued", false, true]]) {
         const page = await browser.newPage({ignoreHTTPSErrors: true});
-        try { await checkOrdinaryRecoverySend(page, baseURL, protectedSlug, outcome, label, nextInput); }
+        try { await checkOrdinaryRecoverySend(page, baseURL, protectedSlug, outcome, label, nextInput, edited); }
         finally { await page.close(); }
       }
       const fifo = await browser.newPage({ignoreHTTPSErrors: true});

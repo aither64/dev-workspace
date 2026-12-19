@@ -13,6 +13,9 @@
   const protectedTurnCounts = Symbol("protectedTurnCounts");
   const protectedPlanOffer = Symbol("protectedPlanOffer");
   const protectedHistoryProjection = Symbol("protectedHistoryProjection");
+  const protectedHistoryQueueOrigins = Symbol("protectedHistoryQueueOrigins");
+  const protectedQueueOrigin = Symbol("protectedQueueOrigin");
+  const protectedProvisionalInput = Symbol("protectedProvisionalInput");
   const protectedHistoryMarkdown = Symbol("protectedHistoryMarkdown");
   const protectedHistoryRetry = Symbol("protectedHistoryRetry");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
@@ -44,6 +47,7 @@
     if (readHistoryProjection && data && typeof data === "object") {
       data[protectedHistoryProjection] = response.headers.get("X-Workspace-History-Projection");
       data[protectedHistoryMarkdown] = response.headers.get("X-Workspace-History-Markdown") === "1";
+      if (response.status === 200) data[protectedHistoryQueueOrigins] = response.headers.get("X-Workspace-History-Queue-Origins");
     }
     if (readSendFrontier && data && typeof data === "object") {
       data[protectedSendFrontier] = response.headers.get("X-Workspace-Send-Frontier");
@@ -2179,6 +2183,28 @@
     };
   };
 
+  const bindProtectedQueueOrigins = (header, entries) => {
+    if (!header || header.length > 3999) return;
+    const pairs = header.split(",");
+    if (pairs.length > 100) return;
+    const editable = new Map(entries.filter(entry => entry.kind === "userMessage" &&
+      (entry.turnStatus === "completed" || entry.turnStatus === "interrupted")).map(entry => [entry.itemId, entry]));
+    let last = 0n;
+    const origins = new Set(), verified = [];
+    for (const pair of pairs) {
+      const fields = /^([1-9][0-9]{0,18}):([1-9][0-9]{0,18})$/.exec(pair);
+      if (!fields) return;
+      const [, edit, creation] = fields;
+      const entry = editable.get(`event/${edit}/future_turn_edited`);
+      if (!entry || !validEventSequence(edit) || !validEventSequence(creation) ||
+          BigInt(creation) >= BigInt(edit) || BigInt(edit) <= last || origins.has(creation)) return;
+      last = BigInt(edit);
+      origins.add(creation);
+      verified.push({entry, creation});
+    }
+    for (const {entry, creation} of verified) entry[protectedQueueOrigin] = creation;
+  };
+
   const ordinarySendLabels = new Map([
     ["input_received", ""],
     ["steering_added", "Added to the current turn"],
@@ -2316,7 +2342,8 @@
     const storeFor = (key, address) => assets.createDurableAttemptStore?.({storage, ...address,
       decode: (_id, value) => decode(key, value)});
     const openTarget = (key, client) => {
-      const state = {key, client, cut: null, visible: new Map(), known: new Map(), caption: "", queue: new Set(), previews: [], previewReadable: true, status: new Map(), fresh: new Set()};
+      const state = {key, client, cut: null, visible: new Map(), known: new Map(), visibleOrigins: new Map(), knownOrigins: new Map(),
+        caption: "", queue: new Set(), previews: [], previewReadable: true, status: new Map(), fresh: new Set()};
       target = state;
       if (!key) { state.attempts = []; return state; }
       const prefix = `workspace-portal.protected-direct.${key}`;
@@ -2362,8 +2389,10 @@
     const matchesPreview = (preview, entry) => entry &&
       sameAttemptAttachments(preview.original.attachmentIds, entry.attachments?.map(file => file.id)) &&
       (!preview.original.turn || !entry.turnId || preview.original.turn === entry.turnId);
+    const previewEntry = (rows, origins, anchor) => rows.get(anchor?.id) ||
+      (anchor?.kind === "future_turn_queued" ? origins.get(anchor.sequence) : undefined);
     const exactPreview = (state, preview) => preview.anchor &&
-      (matchesPreview(preview, state.visible.get(preview.anchor.id)) ||
+      (matchesPreview(preview, previewEntry(state.visible, state.visibleOrigins, preview.anchor)) ||
         preview.anchor.kind === "future_turn_queued" && state.queue.has(preview.anchor.sequence));
     const reconcile = () => {
       if (!canPreview() || !target.previewReadable || blocked) return false;
@@ -2371,8 +2400,9 @@
       const previous = target.previews;
       const next = previous.flatMap(row => {
         if (row.failed) return [row];
-        const visible = exactPreview(target, row) && row.anchor.id !== target.caption;
-        const entry = target.known.get(row.anchor?.id);
+        const visible = exactPreview(target, row) && row.anchor.id !== target.caption &&
+          !target.visible.get(row.anchor.id)?.[protectedProvisionalInput];
+        const entry = previewEntry(target.known, target.knownOrigins, row.anchor);
         const text = matchesPreview(row, entry) ? (entry.text || "").slice(0, maxBytes) : row.displayText;
         const masked = text !== undefined && text !== (row.displayText ?? row.original.message);
         if (!visible && !masked) return [row];
@@ -2404,13 +2434,23 @@
     };
     const reconcileVisible = (rows, caption, known = rows) => {
       if (!target.attempts?.length && !target.previews.length) {
-        target.visible.clear(); target.known.clear();
+        target.visible.clear(); target.known.clear(); target.visibleOrigins.clear(); target.knownOrigins.clear();
         return;
       }
-      const index = source => new Map(source.filter(({entry}) => entry.kind === "userMessage").map(({entry}) => [entry.itemId, entry]));
+      const index = (source, origins) => {
+        origins.clear();
+        const entries = new Map();
+        for (const {entry} of source) {
+          if (entry.kind !== "userMessage") continue;
+          entries.set(entry.itemId, entry);
+          const origin = entry[protectedQueueOrigin];
+          if (origin) origins.set(origin, origins.has(origin) ? null : entry);
+        }
+        return entries;
+      };
       target.caption = caption?.itemId || "";
-      target.visible = index(rows);
-      target.known = index(known);
+      target.visible = index(rows, target.visibleOrigins);
+      target.known = index(known, target.knownOrigins);
       if (reconcile()) update(false);
       else renderPreviews();
     };
@@ -2425,6 +2465,7 @@
       target.previewReadable = false;
       target.visible.clear();
       target.known.clear();
+      target.visibleOrigins.clear(); target.knownOrigins.clear();
       target.queue.clear();
       target.previews = target.previews.filter(row => !row.failed);
       renderPreviews();
@@ -2728,7 +2769,7 @@
         target = targetStates.get(nextKey);
         target.client = nextClient;
         target.cut = null;
-        target.visible.clear(); target.known.clear(); target.queue.clear();
+        target.visible.clear(); target.known.clear(); target.visibleOrigins.clear(); target.knownOrigins.clear(); target.queue.clear();
         blocked = Boolean(target.blocked) || !target.attempts || !target.dispatch?.available;
       } else {
         blocked = !openTarget(nextKey, nextClient);
@@ -4812,6 +4853,10 @@
               (index % 2 === 0 ? entry.kind !== "userMessage" || !/^(?:event\/[1-9][0-9]*\/input_received|fork\/[0-9a-f]{32}\/user)$/.test(entry.itemId) :
                 entry.kind !== "agentMessage" || !/^(?:[0-9a-f]{32}\/0|fork\/[0-9a-f]{32}\/assistant)$/.test(entry.itemId))))) {
         throw changedHistory;
+      }
+      if (turns && !projected) {
+        if (firstActiveInput) result.entries[0][protectedProvisionalInput] = true;
+        else bindProtectedQueueOrigins(result[protectedHistoryQueueOrigins], result.entries);
       }
       return result;
     };
