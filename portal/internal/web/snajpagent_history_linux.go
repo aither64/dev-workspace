@@ -2276,7 +2276,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	var publicProjection bool
 	var publicReader snajpagentPublicHistoryReader
 	var publicFiles snajpagentPublicHistoryFiles
-	var checkPublicInputs func(context.Context) error
+	var checkPublicInputs, checkPublicAttachments func(context.Context) error
 	var timing *snajpagentHistoryTiming
 	readerExecutable := ""
 	var retire bool
@@ -2432,18 +2432,35 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			if err != nil && (!errors.Is(err, errSnajpagentPublicHistoryLookupTimeout) || display.checkInputs == nil) {
 				return backend.TranscriptPage{}, err
 			}
-			if display.checkInputs == nil {
+			if display.checkInputs == nil && display.attached.check == nil {
 				defer display.close()
 			} else {
 				closePublicStore = display.close
-				checkPublicInputs = display.checkInputs
 			}
+			checkPublicInputs = display.checkInputs
 			var result backend.TranscriptPage
 			if err == nil {
 				result, err = display.reader.ReadPage(ctx, id, cursor)
 			}
+			if display.attached.check != nil && (errors.Is(err, history.ErrProtectedCoverage) ||
+				errors.Is(err, history.ErrHelperLimit) || errors.Is(err, history.ErrSourceLost)) {
+				err = errSnajpagentPublicHistoryDelivery
+			}
+			if err == nil {
+				err = display.attached.attach(&result)
+			}
 			if err == nil {
 				publicProjection, publicReader, publicFiles = true, candidate, display.files
+				if display.attached.check != nil {
+					checkPublicAttachments = func(ctx context.Context) error {
+						current, err := lead.reopen(ctx, scope)
+						resolved, readerErr := services.openReader(ctx, executable)
+						if err != nil || !reflect.DeepEqual(current, custody) || readerErr != nil || resolved != candidate.executable {
+							return sessionlaunch.ErrHeld
+						}
+						return display.attached.check(ctx)
+					}
+				}
 			} else if selectedReader != nil && (errors.Is(err, history.ErrHelperUnavailable) || errors.Is(err, context.DeadlineExceeded) ||
 				errors.Is(err, errSnajpagentPublicHistoryLookupTimeout)) {
 				// Bind a retry response to the same authority as a public page.
@@ -2465,7 +2482,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 					currentWitness, witnessErr := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, selected)
 					if err != nil || currentReader != candidate.executable || witnessErr != nil ||
 						currentWitness != candidate.witness || !display.files.unchanged() ||
-						(checkPublicInputs != nil && checkPublicInputs(ctx) != nil) {
+						(checkPublicInputs != nil && checkPublicInputs(ctx) != nil) ||
+						(display.attached.check != nil && display.attached.check(ctx) != nil) {
 						return sessionlaunch.ErrHeld
 					}
 					return ctx.Err()
@@ -2615,17 +2633,19 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		// Send admission may block independently. Re-read the exact protected
 		// lead and installed pair after it, then bind the response while the
 		// original publication slot is still held.
-		download := s.snajpagentDirectFileChecks(lead, services).download
-		for i := range page.Entries {
-			if len(page.Entries[i].Attachments) == 0 {
-				continue
+		if !publicProjection {
+			download := s.snajpagentDirectFileChecks(lead, services).download
+			for i := range page.Entries {
+				if len(page.Entries[i].Attachments) == 0 {
+					continue
+				}
+				if download == nil || download(ctx) != nil {
+					clearSnajpagentHistoryAttachments(page)
+				} else {
+					transport.checkPublication = download
+				}
+				break
 			}
-			if download == nil || download(ctx) != nil {
-				clearSnajpagentHistoryAttachments(page)
-			} else {
-				transport.checkPublication = download
-			}
-			break
 		}
 		current, err = lead.reopen(ctx, scope)
 		if runtime.grants[scope] != grant || grant.audience != audience || err != nil ||
@@ -2670,12 +2690,19 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			}
 		}
 		if publicProjection {
+			checkPublicReceipts := func(ctx context.Context) error {
+				if checkPublicInputs != nil && checkPublicInputs(ctx) != nil ||
+					checkPublicAttachments != nil && checkPublicAttachments(ctx) != nil {
+					return sessionlaunch.ErrHeld
+				}
+				return nil
+			}
 			if checkPublicInputs != nil && checkPublicInputs(ctx) != nil {
 				return sessionlaunch.ErrHeld
 			}
 			s.bindSnajpagentPublicHistoryPublication(transport, grant, publicReader, publicFiles,
 				func(ctx context.Context) (snajpagentPublicHistoryWitness, error) {
-					if checkPublicInputs != nil && checkPublicInputs(ctx) != nil {
+					if checkPublicReceipts(ctx) != nil {
 						return snajpagentPublicHistoryWitness{}, sessionlaunch.ErrHeld
 					}
 					return s.snajpagentPublicHistoryWitness(ctx, lead, pinned, &publicReader)

@@ -872,6 +872,62 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal, r
 		return rows[0]
 	}
 	saved := loadReceipt(t)
+	t.Run("public display binds the settled file-only input", func(t *testing.T) {
+		ctx := t.Context()
+		installed := f.server.config.SnajpagentNew
+		prior := installed.CheckOperator
+		installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
+		defer func() { installed.CheckOperator = prior }()
+		lead, err := f.server.openProtectedHistoryLead(ctx, f.audience.receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lead.release()
+		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+			bound := history.Watermark{Sequence: seq + 5, End: 5000, SHA256: planDigest("public file cut")}
+			attached := make(map[uint64]inputdelivery.ManagedAttempt)
+			inputs, digest, err := readSnajpagentPublicInputsWithFiles(ctx, lead, bound, store, nil, attached)
+			want := planDigest(fmt.Sprintf("%d:%s\nfile:%d:%d:%s:%s:%s\n",
+				lead.custody.Input.Sequence, lead.receipt.Request.InitialInput.WireSHA256, seq,
+				saved.Intent.Frontier.End, saved.Intent.Frontier.SHA256, saved.Intent.TextSHA256, selection.PrivateInputSHA256))
+			if err != nil || digest != want || len(attached) != 1 || !reflect.DeepEqual(attached[seq], saved) {
+				t.Fatalf("attached public input joined incorrectly: %v", err)
+			}
+			// Room and the other public input consumers retain the narrower contract.
+			if _, _, err := readSnajpagentPublicInputs(ctx, lead, bound, store, nil); !errors.Is(err, errSnajpagentPublicHistoryDelivery) {
+				t.Fatal("attached input changed non-Message admission", err)
+			}
+			proof, err := f.server.openSnajpagentPublicAttachments(ctx, f.grant, lead, store, inputs, attached)
+			if err != nil || len(proof.setup) != 1 || proof.setup[0].Sequence != seq || proof.setup[0].PrivateInput.VisibleBytes != 0 {
+				t.Fatalf("public file proof did not reproduce the original empty caption: %v", err)
+			}
+			id := fmt.Sprintf("event/%d/input_received", seq)
+			var page backend.TranscriptPage
+			page.Entries = []backend.TranscriptEntry{
+				{ItemID: id, Kind: "userMessage"}, {ItemID: "different", Kind: "userMessage"},
+			}
+			if err := proof.attach(&page); err != nil || len(page.Entries[0].Attachments) != 1 ||
+				page.Entries[0].Attachments[0].ID != file.ID ||
+				page.Entries[0].Attachments[0].DownloadURL != base+contentURL || len(page.Entries[1].Attachments) != 0 {
+				t.Fatalf("matched file event did not receive only its authorized link: %v", err)
+			}
+			if err := proof.check(ctx); err != nil {
+				t.Fatal(err)
+			}
+			allowDownload = false
+			if err := proof.check(ctx); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatal("file download withdrawal did not hold public publication", err)
+			}
+			allowDownload = true
+			changed := inputs[seq]
+			changed.privateSHA256 = planDigest("wrong private commitment")
+			inputs[seq] = changed
+			if _, err := f.server.openSnajpagentPublicAttachments(ctx, f.grant, lead, store, inputs, attached); !errors.Is(err, errSnajpagentPublicHistoryDelivery) {
+				t.Fatal("wrong file commitment reached public setup", err)
+			}
+			return nil
+		})
+	})
 	catalogPath := filepath.Join(f.server.uploadStore.Directory, "catalog.json")
 	catalog, err := os.ReadFile(catalogPath)
 	if err != nil {
