@@ -570,6 +570,121 @@ async function checkProtectedComposer(page, baseURL, slug) {
   assert.deepEqual(pageErrors, []);
 }
 
+async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, expectedLabel) {
+  const threadId = "a".repeat(32), base = `${baseURL}/${slug}/`;
+  const send = page.locator("#message-send"), draft = page.locator("#message-form textarea");
+  const dialog = page.locator("#ordinary-send-dialog"), receipts = page.locator("#message-receipts");
+  const checkDelivery = page.getByRole("button", {name: "Check delivery", exact: true});
+  const message = "Synthetic recovery message";
+  const rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier prompt"}];
+  const first = Promise.withResolvers(), release = Promise.withResolvers(), requests = [], errors = [];
+  let frontier = "c".repeat(64), ordinary = "1", offer = false;
+  const recover = outcome === "steering_added";
+  page.on("pageerror", error => errors.push(error.message));
+  page.setDefaultTimeout(5000);
+  await page.clock.install();
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/activity", route => route.fulfill({json: {
+    threadId, currentState: "idle", observedAtMs: Date.now(),
+  }}));
+  await page.route("**/thread/page**", route => route.fulfill({
+    headers: {"X-Workspace-History-Projection": "public-v1", ...(offer ? {
+      "X-Workspace-Send-Frontier": frontier, "X-Workspace-Ordinary-Send": ordinary,
+    } : {})},
+    json: {threadId, status: "idle", entries: rows, hasOlder: false, olderCursor: null},
+  }));
+  await page.route("**/message", async route => {
+    const request = route.request(), body = request.postDataJSON();
+    requests.push({body, mode: request.headers()["x-workspace-ordinary-send"],
+      selection: request.headers()["x-workspace-send-frontier"], scope: request.headers()["x-workspace-conversation-scope"]});
+    offer = false;
+    if (!body.retry) {
+      first.resolve();
+      await release.promise;
+    }
+    return route.fulfill({
+      status: 202,
+      headers: {"X-Workspace-Ordinary-Event": recover && !body.retry ? "input_received" : outcome},
+      json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: recover},
+    });
+  });
+  const refresh = async () => {
+    const read = page.waitForResponse(response => response.url().endsWith("/thread/page"));
+    await page.clock.fastForward(300);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    assert.equal((await read).status(), 200);
+  };
+  await page.goto(base);
+  await draft.fill(message);
+  await expect(send).toBeDisabled();
+  offer = true;
+  if (outcome === "input_received") {
+    ordinary = "1, 1";
+    await refresh();
+    await expect(send).toBeDisabled();
+    ordinary = "1";
+  }
+  await refresh();
+  await expect(send).toBeEnabled();
+  if (outcome === "input_received") {
+    await draft.fill("//unavailable");
+    await expect(send).toBeDisabled();
+    await draft.fill(message);
+    await draft.press("Enter");
+    await expect(dialog).toBeHidden();
+    await send.click();
+    await expect(dialog).toContainText("If other work starts first, the agent may take it during that turn or queue it.");
+    await dialog.getByRole("button", {name: "Cancel", exact: true}).click();
+    await expect(draft).toHaveValue(message);
+    await send.click();
+    frontier = "d".repeat(64);
+    await refresh();
+    await expect(dialog).toBeHidden();
+    assert.equal(requests.length, 0, "Cancel and stale confirmation cannot send");
+  }
+  await send.click();
+  await dialog.getByRole("button", {name: "Send", exact: true}).click();
+  await first.promise;
+  await expect(receipts).toContainText(message);
+  await expect(draft).toHaveValue(message);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].mode, "1");
+  assert.equal(requests[0].selection, frontier);
+  assert.match(requests[0].scope, /^[0-9a-f]{64}$/);
+  assert.deepEqual(requests[0].body, {message, clientUserMessageId: requests[0].body.clientUserMessageId, retry: false});
+  if (outcome === "input_received") {
+    rows.push({itemId: "event/14/input_received", kind: "userMessage", text: message});
+    await refresh();
+    await expect(receipts).toContainText(message);
+  }
+  release.resolve();
+  if (recover) {
+    await expect(checkDelivery).toBeEnabled();
+    await expect(receipts).toContainText("Message delivery could not be confirmed.");
+    await page.reload();
+    await expect(checkDelivery).toBeEnabled();
+    await expect(draft).toHaveValue(message);
+    assert.equal(requests.length, 1, "Reload cannot submit or look up the saved ordinary ID");
+    await checkDelivery.click();
+    await expect(receipts.locator("strong")).toHaveText(expectedLabel);
+    assert.deepEqual(requests[1], {...requests[0], body: {...requests[0].body, retry: true}});
+    rows.push({itemId: "event/14/steering_added", kind: "userMessage", text: message});
+    await refresh();
+  }
+  await expect(checkDelivery).toBeHidden();
+  await expect(draft).toHaveValue("");
+  if (outcome === "future_turn_queued") {
+    await expect(receipts.locator("strong")).toHaveText(expectedLabel);
+    await expect(receipts).toContainText(message);
+  } else {
+    await expect(receipts).toBeHidden();
+    await expect(page.locator("#message-submission-status")).toHaveText(expectedLabel);
+    await expect(page.locator("#transcript .message.user").filter({hasText: message})).toHaveCount(1);
+  }
+  assert.equal(requests.length, recover ? 2 : 1);
+  assert.deepEqual(errors, []);
+}
+
 async function checkPublicHistory(page, baseURL, slug) {
   const threadId = "a".repeat(32), turn = "b".repeat(32), sendFrontier = "c".repeat(64);
   const projection = "X-Workspace-History-Projection";
@@ -2377,6 +2492,16 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     if (protectedSlug && process.argv[4] === "public-v1") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkPublicHistory(page, baseURL, protectedSlug);
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "ordinary-recovery") {
+      for (const [outcome, label] of [["input_received", "Sent"], ["steering_added", "Added to the current turn"],
+        ["future_turn_queued", "Queued"]]) {
+        const page = await browser.newPage({ignoreHTTPSErrors: true});
+        try { await checkOrdinaryRecoverySend(page, baseURL, protectedSlug, outcome, label); }
+        finally { await page.close(); }
+      }
+      console.log("Explicit ordinary recovery Send and exact delivery outcomes passed");
       return;
     }
     if (protectedSlug && process.argv[4] === "tabs") {
