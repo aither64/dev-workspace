@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -114,17 +115,44 @@ func TestWorkspaceOperatorRouterIngress(t *testing.T) {
 }
 
 func TestPortalOperatorSeparatesServingAndOriginalPeerInodes(t *testing.T) {
-	original, err := exec.LookPath("sleep")
+	const peerFixture = "WORKSPACE_PORTAL_OPERATOR_TEST_PEER"
+	if os.Getenv(peerFixture) == "1" {
+		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	// Copy the actual executable so the peer has a distinct inode. A PATH
+	// wrapper could run another executable and invalidate the positive control.
+	source, err := os.Open("/proc/self/exe")
 	if err != nil {
 		t.Fatal(err)
 	}
-	child := exec.Command(original, "5")
+	defer source.Close()
+	original := filepath.Join(t.TempDir(), "original-router")
+	image, err := os.OpenFile(original, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, copyErr := io.Copy(image, source)
+	if closeErr := image.Close(); copyErr != nil || closeErr != nil {
+		t.Fatal(copyErr, closeErr)
+	}
+	child := exec.CommandContext(t.Context(), original, "-test.run=^TestPortalOperatorSeparatesServingAndOriginalPeerInodes$")
+	child.Env = append(os.Environ(), peerFixture+"=1")
+	stdin, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
-		_ = child.Process.Kill()
-		_ = child.Wait()
+		_ = stdin.Close()
+		if err := child.Wait(); err != nil {
+			t.Error(err)
+		}
 	}()
 	const router = "/user.slice/workspace-router.service"
 	uid := uint32(os.Geteuid())
