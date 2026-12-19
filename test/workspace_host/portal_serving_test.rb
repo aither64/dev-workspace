@@ -122,6 +122,9 @@ class WorkspaceHostTest < Minitest::Test
       end
       entry = {'name' => 'fixture', 'root' => paths.fetch(:workspace), 'hostname' => 'fixture.workspace.example.test'}
       assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'attach'))
+      assert_raises(DevWorkspaceHost::Error) do
+        host.send(:dispatch, %w[--workspace fixture start sample --backend snajpagent], 'dev-session')
+      end
       assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'team') }
       %w[archive delete revive].each do |command|
         assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, command) }
@@ -155,6 +158,7 @@ class WorkspaceHostTest < Minitest::Test
       assert_equal(File.join(web, 'libexec/workspace-portal/dev-session'), private_command)
       assert_equal(runtime, arguments.fetch(arguments.index('--expected-host-generation') + 1))
       assert_equal(File.join(runtime, 'bin/workspace-portal'), arguments.fetch(arguments.index('--portal-command') + 1))
+      assert_snajpagent_start_dispatch(host, paths, runtime, web)
 
       %w[install restore close-new].each do |command|
         assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, [command]) }
@@ -181,6 +185,7 @@ class WorkspaceHostTest < Minitest::Test
         File.symlink(target, link)
         assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
         assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'team') }
+        assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'start', managed_start: true) }
         File.unlink(link)
         File.symlink(original, link)
       end
@@ -191,9 +196,65 @@ class WorkspaceHostTest < Minitest::Test
       File.write(paired_marker, JSON.generate(declaration))
       File.write(web_marker, JSON.generate(web_declaration.merge('reader' => '')))
       assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      host.define_singleton_method(:serving_declaration_present?) { false }
+      assert_raises(DevWorkspaceHost::Error) do
+        host.send(:dispatch, %w[--workspace fixture start sample --backend snajpagent], 'dev-session')
+      end
       assert_empty(execution)
       assert_empty(commands)
     end
+  end
+
+  private def assert_snajpagent_start_dispatch(host, paths, runtime, web)
+    before = paths.values_at(:profile, :link, :cli).map { |path| File.readlink(path) }
+    env = host.instance_variable_get(:@env)
+    registry = env.delete('DEV_WORKSPACES_CONFIG')
+    dispatch = []
+    host.define_singleton_method(:exec_with_workspace) do |_entry, command, *args, environment:|
+      dispatch.replace([command, args, environment])
+    end
+
+    [
+      %w[start sample --team solo --backend snajpagent --goal-file request.txt --no-attach],
+      %w[start sample --backend=snajpagent --request-id 0fcd8fa6-5a9a-4893-9eb3-136b5b28a454],
+      %w[start --backend snajpagent --help],
+      %w[start sample --backend snajpagent --backend codex],
+      %w[start sample --backend codex --backend snajpagent],
+      %w[start sample --exclusive --backend=snajpagent --backend=codex],
+      %w[start sample --provider openai --backend=codex --backend=snajpagent]
+    ].each do |argv|
+      assert_equal(0, host.run('dev-session', ['--workspace', 'fixture', *argv]))
+      command, args, environment = dispatch
+      assert_equal(File.join(web, 'libexec/workspace-portal/dev-session'), command)
+      assert_equal(argv, args.drop(args.index('--') + 1))
+      assert_equal(runtime, args.fetch(args.index('--expected-host-generation') + 1))
+      assert_equal(paths.fetch(:profile), args.fetch(args.index('--host-profile') + 1))
+      assert_equal(File.join(runtime, 'bin/workspace-portal'), args.fetch(args.index('--portal-command') + 1))
+      assert_equal(File.join(paths.fetch(:state), 'transition.lock'), args.fetch(args.index('--transition-lock') + 1))
+      assert_equal(registry, environment.fetch('DEV_WORKSPACES_CONFIG'))
+    end
+
+    [
+      %w[start sample], %w[start sample --no-codex], %w[start sample --backend codex],
+      %w[start sample --backend pi --creation-phase prepare],
+      %w[start --help], %w[start sample --back snajpagent], %w[start sample -- --backend=snajpagent],
+      %w[start snajpagent --goal-file --backend], %w[start --goal-file --backend snajpagent],
+      %w[start --goal-f --backend snajpagent],
+      %w[_snajpagent-new-tracking sample --backend snajpagent]
+    ].each do |argv|
+      assert_equal(0, host.run('dev-session', ['--workspace=fixture', *argv]))
+      command, args, environment = dispatch
+      assert_equal(File.join(runtime, 'libexec/workspace-portal/dev-session'), command)
+      assert_equal(argv, args.drop(args.index('--') + 1))
+      refute(environment.key?('DEV_WORKSPACES_CONFIG'))
+    end
+
+    assert_raises(DevWorkspaceHost::Error) do
+      host.send(:dispatch_serving_packages, {'name' => 'other'}, 'start', managed_start: true)
+    end
+    assert_equal(before, paths.values_at(:profile, :link, :cli).map { |path| File.readlink(path) })
+  ensure
+    env['DEV_WORKSPACES_CONFIG'] = registry
   end
 
   def test_portal_serving_restore_keeps_the_original_explicit_stock_link

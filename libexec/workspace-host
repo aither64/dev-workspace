@@ -25,6 +25,14 @@ module DevWorkspaceHost
   HOSTNAME_LABEL = /\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/
   HOME_COMMANDS = %w[workspace-host dev-session].freeze
   RESERVED_COMMANDS = (HOME_COMMANDS + %w[workspace-portal]).freeze
+  START_OPTIONS_WITH_VALUES = %w[
+    --backend --goal-file --request-id --team --provider --model --effort
+    --require-inherited-provider --team-binding --team-preset --automatic-goals
+    --creation-receipt-id --creation-evidence --expected-source --expected-source-thread
+    --expected-source-identity --creation-phase --creation-attempt --session-incarnation
+    --binding-revision --execution-generation
+  ].freeze
+  SNAJPAGENT_START_SELECTION_ERROR = 'To start a Snajpagent session, run dev-session from the selected portal package.'
 
   def self.load_runtime_contract
     candidates = [
@@ -1902,7 +1910,8 @@ module DevWorkspaceHost
       if managed_lifecycle && (!%w[archive delete revive].include?(argv.first) || !argv.include?('--portal-authorized'))
         raise Error, 'paired managed lifecycle requires an authorized portal command'
       end
-      runtime_package, command_package = dispatch_serving_packages(entry, argv.first, managed_lifecycle:)
+      managed_start = snajpagent_start_intent?(argv)
+      runtime_package, command_package = dispatch_serving_packages(entry, argv.first, managed_lifecycle:, managed_start:)
       if argv.first == 'coordination'
         if runtime_package != package_root
           exec(File.join(runtime_package, 'bin/dev-session'), '--workspace', entry.fetch('name'), *argv)
@@ -2178,8 +2187,29 @@ module DevWorkspaceHost
       File.file?(File.join(package_root, 'share/dev-workspace/portal-serving.json'))
     end
 
-    def dispatch_serving_packages(entry, command, managed_lifecycle: false)
+    def snajpagent_start_intent?(argv)
+      return false unless argv.first == 'start'
+
+      # Any exact Snajpagent selector must reach the CLI that rejects duplicate backends.
+      # Account for operands of legacy Start options, including their abbreviations.
+      arguments = argv.drop(1).take_while { |argument| argument != '--' }
+      until arguments.empty?
+        argument = arguments.shift
+        next unless argument.start_with?('--')
+
+        option, value = argument.split('=', 2)
+        if option == '--backend'
+          return true if (value || arguments.shift) == 'snajpagent'
+        elsif !value && START_OPTIONS_WITH_VALUES.any? { |known| known.start_with?(option) }
+          arguments.shift
+        end
+      end
+      false
+    end
+
+    def dispatch_serving_packages(entry, command, managed_lifecycle: false, managed_start: false)
       unless serving_declaration_present?
+        raise Error, SNAJPAGENT_START_SELECTION_ERROR if managed_start
         raise Error, 'paired managed lifecycle is not selected' if managed_lifecycle
 
         return [package_root, package_root]
@@ -2192,9 +2222,12 @@ module DevWorkspaceHost
                                entry.fetch('name') != declaration.fetch('workspaceName'))
         raise Error, 'paired managed lifecycle is not selected for this workspace'
       end
+      if managed_start && !(declaration['useOwnWriter'] && entry.fetch('name') == declaration.fetch('workspaceName'))
+        raise Error, SNAJPAGENT_START_SELECTION_ERROR
+      end
       original = File.realpath(@profile)
       unless declaration['freshManagedNew'] && entry.fetch('name') == declaration.fetch('workspaceName') &&
-             %w[attach worktree team archive delete revive list].include?(command)
+             (managed_start || %w[attach worktree team archive delete revive list].include?(command))
         return [original, original]
       end
       require_portal_serving_runtime!(declaration)
