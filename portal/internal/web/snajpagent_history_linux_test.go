@@ -26,6 +26,7 @@ import (
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
@@ -34,7 +35,9 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 )
 
@@ -491,75 +494,8 @@ func newProtectedHistoryFixtureWithPeer(t *testing.T, sensitive, attachments, co
 	if peer.configureRetained != nil {
 		peer.configureRetained(&receipt, &spec)
 	}
+	progress := seedProtectedHistoryLead(t, s, prepared, receipt, spec, peer)
 	slug := receipt.Request.Slug
-	ctx := t.Context()
-	var creating sessionlaunch.Progress
-	var err error
-	if receipt.Request.Team != nil {
-		// Seed retained Full custody through the real continuation records.
-		// This fixture has no New or provider-launch authority.
-		if err := s.publishSnajpagentCreationReceipt(receipt); err != nil {
-			t.Fatal(err)
-		}
-		creating, err = s.withSnajpagentCreationController(ctx, receipt, spec, peer, peer,
-			func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
-				return controller.Continue(ctx, spec)
-			})
-	} else {
-		if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {
-			t.Fatal(err)
-		}
-		creating, err = s.continueSnajpagentCreation(ctx, receipt, spec, peer, peer)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	ref := snajpagentRetainedInitialInputRef(creating, receipt)
-	initial, err := json.Marshal(snajpagentInitialInputIssuance{
-		Schema: 1, ReceiptID: receipt.ReceiptID, Owner: ref.Owner, Wire: prepared.Wire,
-		Observation: compositionInputObservation(ref, receipt.Request.InitialInput).Observation,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := publishSnajpagentPrivateFile(s.snajpagentInitialInputPath(receipt), initial); err != nil {
-		t.Fatal(err)
-	}
-	progress, err := s.publishSnajpagentCreationReady(ctx, receipt, spec, peer, peer,
-		func(_ context.Context, ref sessionlaunch.InitialInputRef) (snajpagentObservedInput, error) {
-			return compositionInputObservation(ref, receipt.Request.InitialInput), nil
-		})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	privacy := ""
-	if sensitive {
-		privacy = "sensitive: true\n"
-	}
-	manifest := fmt.Sprintf(`schema: 8
-slug: %s
-%sbackend:
-  kind: snajpagent
-  contract: 1
-  session_incarnation: %s
-creation:
-  state: ready
-  goal_sha256: %s
-  initial_goal_sent: true
-repositories: []
-`, slug, privacy, spec.Descriptor.Incarnation, planDigest(receipt.Request.InitialInput.Text))
-	dir := spec.Worker.WorkingDirectory
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for name, data := range map[string]string{
-		session.ManifestName: manifest, "plan.md": "# Fixture\n", "state.md": "---\nlifecycle: active\n---\n# Fixture\n",
-	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 
 	config := s.config
 	s.Close()
@@ -640,6 +576,83 @@ repositories: []
 	fixture.config = config
 	fixture.reopen(t)
 	return fixture
+}
+
+func seedProtectedHistoryLead(t *testing.T, s *Server, prepared snajpagentPreparedNew, receipt snajpagentCreationReceipt,
+	spec sessionlaunch.Spec, peer *snajpagentCompositionPeer,
+) sessionlaunch.Progress {
+	t.Helper()
+	slug := receipt.Request.Slug
+	ctx := t.Context()
+	var creating sessionlaunch.Progress
+	var err error
+	if receipt.Request.Team != nil {
+		// Seed retained Full custody through the real continuation records.
+		// This fixture has no New or provider-launch authority.
+		if err := s.publishSnajpagentCreationReceipt(receipt); err != nil {
+			t.Fatal(err)
+		}
+		creating, err = s.withSnajpagentCreationController(ctx, receipt, spec, peer, peer,
+			func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
+				return controller.Continue(ctx, spec)
+			})
+	} else {
+		if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {
+			t.Fatal(err)
+		}
+		creating, err = s.continueSnajpagentCreation(ctx, receipt, spec, peer, peer)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := snajpagentRetainedInitialInputRef(creating, receipt)
+	initial, err := json.Marshal(snajpagentInitialInputIssuance{
+		Schema: 1, ReceiptID: receipt.ReceiptID, Owner: ref.Owner, Wire: prepared.Wire,
+		Observation: compositionInputObservation(ref, receipt.Request.InitialInput).Observation,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := publishSnajpagentPrivateFile(s.snajpagentInitialInputPath(receipt), initial); err != nil {
+		t.Fatal(err)
+	}
+	progress, err := s.publishSnajpagentCreationReady(ctx, receipt, spec, peer, peer,
+		func(_ context.Context, ref sessionlaunch.InitialInputRef) (snajpagentObservedInput, error) {
+			return compositionInputObservation(ref, receipt.Request.InitialInput), nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	privacy := ""
+	if receipt.Request.Sensitive {
+		privacy = "sensitive: true\n"
+	}
+	manifest := fmt.Sprintf(`schema: 8
+slug: %s
+%sbackend:
+  kind: snajpagent
+  contract: 1
+  session_incarnation: %s
+creation:
+  state: ready
+  goal_sha256: %s
+  initial_goal_sent: true
+repositories: []
+`, slug, privacy, spec.Descriptor.Incarnation, planDigest(receipt.Request.InitialInput.Text))
+	dir := spec.Worker.WorkingDirectory
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		session.ManifestName: manifest, "plan.md": "# Fixture\n", "state.md": "---\nlifecycle: active\n---\n# Fixture\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return progress
 }
 
 func (f *protectedHistoryFixture) reopen(t *testing.T) {
@@ -1049,6 +1062,7 @@ func TestSnajpagentProtectedHistoryMountedIncompleteArchive(t *testing.T) {
 }
 
 func TestSnajpagentProtectedHistoryMountedIndependentWorkLinks(t *testing.T) {
+	t.Run("five Full leads", testSnajpagentIndependentFullWorkLinks)
 	for _, order := range []struct {
 		name       string
 		busyOffset time.Duration
@@ -1123,6 +1137,258 @@ func TestSnajpagentProtectedHistoryMountedIndependentWorkLinks(t *testing.T) {
 				t.Fatal("dashboard acquired a grant or opened native history")
 			}
 		})
+	}
+}
+
+func testSnajpagentIndependentFullWorkLinks(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("the managed owner requires a non-root workspace UID")
+	}
+	s, _, base, spec := snajpagentCompositionFixture(t)
+	hostRoot := filepath.Dir(filepath.Dir(spec.InstanceDirectory))
+	firstApp, otherApp := t.TempDir(), t.TempDir()
+	var slugs []string
+	stamp := time.Now()
+	for i := range 5 {
+		receipt := base
+		team, err := freezeSnajpagentNewTeam(managedFullTeamFixture(2), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt.Schema, receipt.Request.Team = snajpagentTeamNewReceiptSchema, team
+		receipt.Request.Slug = fmt.Sprintf("2026-12-11-full-%d", i)
+		receipt.Request.HostProvider, receipt.Request.Sensitive = "fixture-gateway", false
+		receipt.Request.PreparationID = uuid.NewString()
+		input := &receipt.Request.InitialInput
+		input.AttachmentIDs = []string{}
+		input.WireSHA256 = planDigest(input.Text)
+		input.PayloadDigest = input.digest()
+		receipt.ReceiptID = planDigest(receipt.Request.Slug + "/receipt")
+		receipt.Snajpagent.SessionIncarnation = planDigest(receipt.Request.Slug + "/session")
+		receipt.Snajpagent.LeadIncarnation = planDigest(receipt.Request.Slug + "/lead")
+		receipt.Snajpagent.HostInstanceID = uuid.NewString()
+		receipt.Snajpagent.HostRequestID = uuid.NewString()
+		receipt.Snajpagent.WorkerRequestID = uuid.NewString()
+		receipt.Snajpagent.IRCControlVersion = 2
+		receipt.Snajpagent.NativeTeamFallback = true
+		receipt.Snajpagent.FixedPrimarySelection = true
+		receipt.DeletionHistorySHA256, err = session.CompletedRemovalHistory(receipt.Workspace, receipt.Request.Slug, s.config.UserStateRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app := otherApp
+		if i == 0 {
+			app = firstApp
+		}
+		launch := newSnajpagentLaunchSpec(receipt, snajpagentNewRuntime{HostStateRoot: hostRoot, AppStorePath: app, installedWeb: true})
+		peer := newSnajpagentCompositionPeer()
+		peer.owner.SessionID = planDigest(receipt.Request.Slug + "/native")[:32]
+		seedProtectedHistoryLead(t, s, snajpagentPreparedNew{Wire: input.Text}, receipt, launch, peer)
+		for _, name := range []string{session.ManifestName, "plan.md", "state.md"} {
+			when := stamp.Add(-time.Duration(i) * time.Hour)
+			if err := os.Chtimes(filepath.Join(launch.Worker.WorkingDirectory, name), when, when); err != nil {
+				t.Fatal(err)
+			}
+		}
+		slugs = append(slugs, receipt.Request.Slug)
+	}
+	writeArtifactSession(t, s.config.Workspace, "note.md")
+	if discovered := session.DiscoverSnajpagentNavigation(s.config.Workspace, false); !slices.Equal(discovered, slugs) {
+		t.Fatalf("unexpected fixture discovery order %v", discovered)
+	}
+	var nativeCalls, pairChecks, failAt atomic.Int32
+	host := &protectedHistoryHostFixture{snajpagentCompositionPeer: newSnajpagentCompositionPeer()}
+	s.config.SnajpagentHistory = &SnajpagentHistoryServices{HostStateRoot: hostRoot,
+		protected: &snajpagentProtectedHistoryServices{host: host, requireCommittedLead: true,
+			open: func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
+				nativeCalls.Add(1)
+				return snajpagentPinnedHistory{}, sessionlaunch.ErrHeld
+			},
+		}}
+	f := &protectedHistoryFixture{server: s, config: s.config,
+		audience: snajpagentHistoryAudience{receipt: s.snajpagentHistoryScope(slugs[0])}}
+	allow := func(ctx context.Context) error { return ctx.Err() }
+	f.openMounted(t, func(ctx context.Context) error {
+		if pairChecks.Add(1) == failAt.Load() {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}, allow)
+	f.server.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
+	first := &SnajpagentPairedWriter{PackageRoot: firstApp}
+	other := &SnajpagentPairedWriter{PackageRoot: otherApp}
+	f.server.config.SnajpagentNew = &SnajpagentNewServices{ManagedSessionV1: true,
+		CheckTeam: allow, PairedWriter: first, RetainedPairedWriter: other}
+	teams, err := teamruntime.NewStore(f.config.UserStateRoot, f.config.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writerChecks atomic.Int32
+	countWriter := func(ctx context.Context) error {
+		writerChecks.Add(1)
+		return ctx.Err()
+	}
+	first.Check, other.Check = countWriter, countWriter
+	assertLinks := func(w *protectedHistoryResponse, path string, want []string) {
+		t.Helper()
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s status %d", path, w.Code)
+		}
+		var got []string
+		if path == "/" {
+			var last = -1
+			html := w.Body.String()
+			if !strings.Contains(html, `href="/example/"`) {
+				t.Fatal("ordinary Work disappeared")
+			}
+			for _, slug := range slugs {
+				i := strings.Index(html, `href="/`+slug+`/"`)
+				if i >= 0 {
+					if i < last {
+						t.Fatal("HTML Work changed discovery order")
+					}
+					last, got = i, append(got, slug)
+				}
+			}
+		} else {
+			var status struct {
+				Links []string `json:"protectedWorkLinks"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
+				t.Fatal(err)
+			}
+			got = status.Links
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s Work links = %v, want %v", path, got, want)
+		}
+	}
+	read := func(path string, want []string, checks int32) {
+		t.Helper()
+		writerChecks.Store(0)
+		before := pairChecks.Load()
+		assertLinks(f.mountedRequest(t, path, "", nil), path, want)
+		if pairChecks.Load()-before != 2 || writerChecks.Load() != checks {
+			t.Fatalf("Work proof counts common=%d writer=%d, want 2/%d", pairChecks.Load()-before, writerChecks.Load(), checks)
+		}
+	}
+	for _, path := range []string{"/", "/api/index-status"} {
+		read(path, slugs, 10)
+		for _, i := range []int{0, len(slugs) - 1} {
+			unlock, err := teams.LockOperation(t.Context(), slugs[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := slices.Delete(slices.Clone(slugs), i, i+1)
+			read(path, want, 8)
+			unlock()
+			read(path, slugs, 10)
+		}
+		var active, peak atomic.Int32
+		openGate, recheckGate := make(chan struct{}), make(chan struct{})
+		barrier := func(ctx context.Context) error {
+			concurrent := active.Add(1)
+			defer active.Add(-1)
+			for prior := peak.Load(); concurrent > prior && !peak.CompareAndSwap(prior, concurrent); prior = peak.Load() {
+			}
+			step := writerChecks.Add(1)
+			var gate <-chan struct{}
+			switch {
+			case step < 4:
+				gate = openGate
+			case step == 4:
+				close(openGate)
+			case step > 5 && step < 9:
+				gate = recheckGate
+			case step == 9:
+				close(recheckGate)
+			}
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+				}
+			}
+			return ctx.Err()
+		}
+		first.Check, other.Check = barrier, barrier
+		read(path, slugs, 10)
+		if peak.Load() != 4 || active.Load() != 0 {
+			t.Fatalf("Work phase workers peaked at %d with %d left", peak.Load(), active.Load())
+		}
+		first.Check, other.Check = countWriter, countWriter
+
+		binding := filepath.Join(f.config.UserStateRoot, "session-backends", planDigest(f.config.Workspace), slugs[0]+".json")
+		original, err := os.ReadFile(binding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var changed atomic.Bool
+		first.Check = func(ctx context.Context) error {
+			if changed.CompareAndSwap(false, true) {
+				var copy session.BackendBinding
+				if err := json.Unmarshal(original, &copy); err != nil {
+					return err
+				}
+				copy.Revision++
+				data, err := json.Marshal(copy)
+				if err != nil {
+					return err
+				}
+				if err := os.WriteFile(binding, data, 0600); err != nil {
+					return err
+				}
+			}
+			return countWriter(ctx)
+		}
+		read(path, slugs[1:], 9)
+		if !changed.Load() {
+			t.Fatal("fixture did not replace the first binding")
+		}
+		if err := os.WriteFile(binding, original, 0600); err != nil {
+			t.Fatal(err)
+		}
+		first.Check = countWriter
+		failAt.Store(pairChecks.Load() + 2)
+		read(path, nil, 10)
+		failAt.Store(0)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered := make(chan struct{})
+	first.Check = func(ctx context.Context) error {
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	done := make(chan *protectedHistoryResponse, 1)
+	go func() {
+		done <- f.mountedRequest(t, "/api/index-status", "", func(r *http.Request) {
+			*r = *r.WithContext(ctx)
+		})
+	}()
+	select {
+	case <-entered:
+		cancel()
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not reach a held Work candidate")
+	}
+	assertLinks(<-done, "/api/index-status", nil)
+	for _, slug := range slugs {
+		lock, err := session.LockRuntimeExclusive(f.config.AuthorityDir, slug)
+		if err != nil {
+			t.Fatalf("Work retained runtime lock: %v", err)
+		}
+		lock.Close()
+		unlock, err := teams.TryLockOperation(slug)
+		if err != nil {
+			t.Fatalf("Work retained Team lock: %v", err)
+		}
+		unlock()
+	}
+	if nativeCalls.Load() != 0 || host.inspections.Load() != 0 || len(f.server.snajpagentHistory.grants) != 0 {
+		t.Fatal("Work invoked native activity or issued a grant")
 	}
 }
 

@@ -1422,10 +1422,12 @@ func (s *Server) withSnajpagentWorkLinks(w http.ResponseWriter, req *http.Reques
 		recheck func(context.Context) error
 		release func()
 	}
-	var admitted []candidate
+	admitted := make([]candidate, len(slugs))
 	release := func() {
 		for _, item := range admitted {
-			item.release()
+			if item.release != nil {
+				item.release()
+			}
 		}
 		admitted = nil
 		if unlock != nil {
@@ -1451,42 +1453,77 @@ func (s *Server) withSnajpagentWorkLinks(w http.ResponseWriter, req *http.Reques
 		withhold()
 		return
 	}
-	for _, slug := range slugs {
-		if candidates.Err() != nil {
-			break
+	runPhase := func(ctx context.Context, count int, run func(int)) {
+		if archived {
+			for i := range count {
+				if ctx.Err() != nil {
+					return
+				}
+				run(i)
+			}
+			return
 		}
+		// Workers claim the next candidate so one slow read never blocks
+		// the candidates behind it. Each slot has exactly one worker per phase.
+		const workers = 4
+		var next atomic.Int64
+		var group sync.WaitGroup
+		for range min(workers, count) {
+			group.Go(func() {
+				for ctx.Err() == nil {
+					i := int(next.Add(1)) - 1
+					if i >= count {
+						return
+					}
+					run(i)
+				}
+			})
+		}
+		group.Wait()
+	}
+	runPhase(candidates, len(slugs), func(i int) {
+		slug := slugs[i]
 		scope := s.snajpagentHistoryScope(slug)
 		lock, err := session.TryLockExistingRuntimeShared(s.config.AuthorityDir, slug)
 		if err != nil {
-			continue
+			return
 		}
 		if archived {
 			cold, err := s.openSnajpagentArchivedHistoryLocked(candidates, scope, transition, lock, checkAuthority)
 			if err == nil {
-				admitted = append(admitted, candidate{slug, cold.recheck, cold.release})
+				admitted[i] = candidate{slug, cold.recheck, cold.release}
 			}
-			continue
+			return
 		}
 		lead, err := s.openProtectedHistoryLeadLocked(candidates, scope, lock, nil)
 		if err == nil {
-			admitted = append(admitted, candidate{slug, func(ctx context.Context) error {
+			admitted[i] = candidate{slug, func(ctx context.Context) error {
 				current, err := lead.reopen(ctx, scope)
 				if err != nil || !reflect.DeepEqual(current, lead.custody) {
 					return sessionlaunch.ErrHeld
 				}
 				return nil
-			}, lead.release})
+			}, lead.release}
+		}
+	})
+	stopCandidates()
+	ready := admitted[:0]
+	for _, item := range admitted {
+		if item.recheck != nil {
+			ready = append(ready, item)
 		}
 	}
-	stopCandidates()
+	admitted = ready
 	rechecks, stopRechecks := context.WithDeadline(ctx, deadline.Add(-40*time.Millisecond))
 	defer stopRechecks()
+	eligible := make([]bool, len(admitted))
+	runPhase(rechecks, len(admitted), func(i int) {
+		item := admitted[i]
+		eligible[i] = item.recheck(rechecks) == nil
+	})
 	var links []string
-	for _, item := range admitted {
-		if rechecks.Err() != nil {
-			break
-		}
-		if item.recheck(rechecks) == nil {
+	for i, item := range admitted {
+		if eligible[i] {
 			links = append(links, item.slug)
 		}
 	}
@@ -2130,7 +2167,7 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 	lead := &snajpagentHistoryLead{binding: binding, release: closeRuntime, runtimeLock: lockFile, checkWriter: s.requireSnajpagentWriter}
 	var verifyTeam sessionlaunch.TeamBindingRead
 	if s.snajpagentTeamPackageAvailable() || check != nil && s.snajpagentHistoryIssuer() != nil {
-		unlockTeam, verifyTeam, err = s.admitSnajpagentLeadTeam(ctx, scope, binding)
+		unlockTeam, verifyTeam, err = s.admitSnajpagentLeadTeam(ctx, scope, binding, check != nil)
 		if err != nil {
 			return nil, err
 		}

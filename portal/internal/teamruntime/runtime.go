@@ -883,17 +883,22 @@ func (store *Store) withOperationLock(ctx context.Context, slug string, run func
 
 // LockOperation owns roster-changing commands and excludes every delivery/read.
 func (store *Store) LockOperation(ctx context.Context, slug string) (func(), error) {
-	return store.lockOperation(ctx, slug, unix.LOCK_EX)
+	return store.lockOperation(ctx, slug, unix.LOCK_EX, true)
 }
 
 // LockOperationShared preserves roster/binding authority without excluding
 // unrelated conversations. Runtime ownership still fences lifecycle/provider
 // writers; callers serialize native mutations separately by exact recipient.
 func (store *Store) LockOperationShared(ctx context.Context, slug string) (func(), error) {
-	return store.lockOperation(ctx, slug, unix.LOCK_SH)
+	return store.lockOperation(ctx, slug, unix.LOCK_SH, true)
 }
 
-func (store *Store) lockOperation(ctx context.Context, slug string, mode int) (func(), error) {
+// TryLockOperationShared lets an optional read yield to a Team operation.
+func (store *Store) TryLockOperationShared(ctx context.Context, slug string) (func(), error) {
+	return store.lockOperation(ctx, slug, unix.LOCK_SH, false)
+}
+
+func (store *Store) lockOperation(ctx context.Context, slug string, mode int, wait bool) (func(), error) {
 	if ctx == nil || !session.ValidSlug(slug) {
 		return nil, errors.New("invalid team operation")
 	}
@@ -903,7 +908,7 @@ func (store *Store) lockOperation(ctx context.Context, slug string, mode int) (f
 	if err := store.ensureDirectoryMode(); err != nil {
 		return nil, err
 	}
-	return lockTeamFile(ctx, store.operationLockPath(slug), mode)
+	return acquireTeamFile(ctx, store.operationLockPath(slug), mode, wait)
 }
 
 func (store *Store) ensureDirectoryMode() error {

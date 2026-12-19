@@ -19,15 +19,21 @@ import (
 )
 
 func (s *Server) admitSnajpagentLeadTeam(ctx context.Context, scope SnajpagentReceiptScope,
-	binding session.BackendBinding,
+	binding session.BackendBinding, waitForTeam bool,
 ) (func(), sessionlaunch.TeamBindingRead, error) {
 	teams, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
 	if err != nil {
 		return nil, nil, err
 	}
-	wait, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	defer cancel()
-	unlock, err := teams.LockOperationShared(wait, scope.Slug)
+	lock := teams.TryLockOperationShared
+	lockContext := ctx
+	if waitForTeam {
+		var cancel context.CancelFunc
+		lockContext, cancel = context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+		lock = teams.LockOperationShared
+	}
+	unlock, err := lock(lockContext, scope.Slug)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, nil, errSnajpagentHistoryBusy
