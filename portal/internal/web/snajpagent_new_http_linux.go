@@ -538,14 +538,17 @@ func (s *Server) confirmManagedPreparationStatus(r *http.Request, id string, pag
 	// A busy status read can still mount the accepted request's inert page.
 	// Its existing receipt-bound poll proves status and any available actions.
 	busy := func() (preparationStatusSnapshot, bool, error) {
-		if !page || s.checkManagedNewReceipt(record) != nil {
+		if cli || s.checkManagedNewReceipt(record) != nil {
 			return zero, true, errPreparationPersistenceUnconfirmed
 		}
 		if s.snajpagentWebRead(ctx, transition, true) != nil {
 			return zero, true, nil
 		}
-		status := managedHTTPStatus(record, "running")
 		keep = true
+		if !page {
+			return preparationStatusSnapshot{release: release}, true, errPreparationStatusBusy
+		}
+		status := managedHTTPStatus(record, "running")
 		return preparationStatusSnapshot{managed: &status, release: release}, true, nil
 	}
 	if !s.operationMu.TryLock() {

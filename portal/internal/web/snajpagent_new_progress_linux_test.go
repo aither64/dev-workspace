@@ -254,7 +254,7 @@ func TestManagedCreationDocumentDuringContention(t *testing.T) {
 		var failure map[string]string
 		if err := json.Unmarshal(res.Body.Bytes(), &failure); err != nil ||
 			res.Code != http.StatusServiceUnavailable || failure["requestId"] != record.RequestID ||
-			failure["code"] != "preparation_persistence_unconfirmed" {
+			failure["code"] != "preparation_status_busy" || len(failure) != 3 {
 			t.Fatalf("bound API = %d %s, %v", res.Code, res.Body, err)
 		}
 		res = get(t.Context(), api, planDigest("wrong receipt"))
@@ -299,13 +299,21 @@ func TestManagedCreationDocumentDuringContention(t *testing.T) {
 				}
 			}()
 			checkRefusal(t)
+			res := get(t.Context(), api, record.ReceiptID)
+			var failure map[string]string
+			if err := json.Unmarshal(res.Body.Bytes(), &failure); err != nil ||
+				res.Code != http.StatusServiceUnavailable || failure["code"] != "preparation_persistence_unconfirmed" {
+				t.Fatalf("unproved API = %d %s, %v", res.Code, res.Body, err)
+			}
 		})
 		for _, test := range []struct {
-			name   string
-			cancel bool
+			name        string
+			cancel, api bool
 		}{
 			{name: "late authority loss"},
 			{name: "caller canceled before final proof", cancel: true},
+			{name: "API late authority loss", api: true},
+			{name: "API caller canceled before final proof", cancel: true, api: true},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
@@ -324,7 +332,11 @@ func TestManagedCreationDocumentDuringContention(t *testing.T) {
 					}
 					return sessionlaunch.ErrHeld
 				}
-				res := get(ctx, page, "")
+				path, receipt := page, ""
+				if test.api {
+					path, receipt = api, record.ReceiptID
+				}
+				res := get(ctx, path, receipt)
 				if calls != 2 || res.Code != http.StatusNotFound ||
 					bytes.Contains(res.Body.Bytes(), []byte(record.ReceiptID)) {
 					t.Fatalf("final proof = %d checks, %d %s", calls, res.Code, res.Body)

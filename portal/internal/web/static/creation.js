@@ -117,7 +117,11 @@
     errorCopy.append(createCopyButton({getText: () => error.textContent, label: "Copy error"}));
   }).catch(() => {});
   let receipt, statusCurrent = false, retrying = false, stopped = false, pollGeneration = 0;
-  const unavailableStatusRead = new Error("Unable to read initialization status.");
+  const managedProgress = requestId && identity.backend === "snajpagent";
+  const pollInterval = 1000, transientGrace = 3000, statusDeadline = 10000;
+  const unavailableStatusRead = "Unable to read initialization status.";
+  const transientStatusRead = new Error(unavailableStatusRead);
+  let statusRead, missedStatus = 0, firstMissStarted, hardStatusFailure = false;
   function showError(message) {
     // Replacing an unchanged text node clears the user's selection each poll.
     if (error.textContent !== message) error.textContent = message;
@@ -126,32 +130,86 @@
   }
   async function request(url, options) {
     const response = await fetch(url, {credentials: "same-origin", cache: "no-store", ...options});
-    const result = await response.json().catch(() => { throw new Error("Unable to read initialization status."); });
-    if (!response.ok) {
-      if (requestId && identity.backend === "snajpagent" && url === endpoint && !response.redirected && response.status === 503 &&
-          (result?.code === "preparation_persistence_unconfirmed" && result.requestId === requestId ||
-            result?.error === "Service Unavailable" && result.code === undefined && result.requestId === undefined)) {
-        throw unavailableStatusRead;
-      }
-      throw new Error(result?.error || "Unable to read initialization status.");
-    }
+    const result = await response.json().catch(() => { throw new Error(unavailableStatusRead); });
+    if (!response.ok) throw new Error(result?.error || unavailableStatusRead);
     return result;
   }
-  function suspendStatus(unavailable = false) {
-    const keepPausedStatus = unavailable && statusCurrent && receipt?.state === "paused";
+  async function readManagedStatus(headers) {
+    const controller = new AbortController();
+    statusRead = controller;
+    const deadline = window.setTimeout(() => controller.abort(), statusDeadline);
+    try {
+      let response;
+      try {
+        response = await fetch(endpoint, {credentials: "same-origin", cache: "no-store",
+          redirect: "manual", headers, signal: controller.signal});
+      } catch (_) { throw transientStatusRead; }
+      if (response.redirected || response.type === "opaqueredirect") throw new Error(unavailableStatusRead);
+      let result;
+      try { result = await response.json(); }
+      catch (failure) {
+        if (controller.signal.aborted || failure instanceof TypeError) throw transientStatusRead;
+        throw new Error(unavailableStatusRead);
+      }
+      if (!response.ok) {
+        if (response.status === 503 &&
+            (result?.requestId === requestId && ["preparation_status_busy", "preparation_persistence_unconfirmed"].includes(result.code) ||
+             result?.error === "Service Unavailable" && result.code === undefined && result.requestId === undefined)) {
+          throw transientStatusRead;
+        }
+        const accessError = [401, 403, 404].includes(response.status) && typeof result?.error === "string" && result.error;
+        throw new Error(accessError || unavailableStatusRead);
+      }
+      if (!["running", "paused", "ready", "gone", "accepting", "handed_off", "failed", "conflict", "cancelled"].includes(result?.state) ||
+          typeof result.phase !== "string" || !result.phase ||
+          !Number.isSafeInteger(result.preparationAttempt) || result.preparationAttempt < 1 ||
+          ["detail", "error", "initialRequest"].some(key => result[key] !== undefined && typeof result[key] !== "string") ||
+          ["canRetry", "canSetName"].some(key => result[key] !== undefined && typeof result[key] !== "boolean")) {
+        throw new Error(unavailableStatusRead);
+      }
+      return result;
+    } finally {
+      window.clearTimeout(deadline);
+      statusRead = undefined;
+    }
+  }
+  function withdrawActions() {
     statusCurrent = false;
     retry.hidden = retry.disabled = true;
     if (nameForm) nameForm.hidden = true;
-    if (!keepPausedStatus) {
-      if ([waitingForLeadNotice, roomUnavailableNotice, roomUnavailableWithoutRetry].includes(phase.textContent)) phase.textContent = "";
-      showError("Unable to read initialization status.");
+  }
+  function suspendStatus(message = unavailableStatusRead) {
+    withdrawActions();
+    if (managedProgress) {
+      hardStatusFailure = true;
+      missedStatus = 0;
+      firstMissStarted = undefined;
+      phase.textContent = "";
+      phase.removeAttribute("title");
+      leaveNote.hidden = true;
     }
+    showError(message);
+  }
+  function missManagedStatus(started) {
+    withdrawActions();
+    firstMissStarted ??= started;
+    missedStatus = Math.min(missedStatus + 1, 3);
+    if (hardStatusFailure) return;
+    const sustained = Date.now() - firstMissStarted >= transientGrace;
+    if (receipt) phase.title = "Last confirmed progress";
+    if (sustained) showError("Can’t refresh session progress. Retrying…");
   }
   function render(next, actionsCurrent = true) {
     const presentation = requestId ? preparationProgress(next, identity, sessionPreparation) : null;
     if (requestId ? ignorePreparationStatus(next, receipt) : receipt && next.attempt < receipt.attempt) {
       suspendStatus();
       return;
+    }
+    if (managedProgress) {
+      missedStatus = 0;
+      firstMissStarted = undefined;
+      hardStatusFailure = false;
+      phase.removeAttribute("title");
     }
     receipt = next;
     statusCurrent = actionsCurrent;
@@ -193,18 +251,24 @@
   }
   async function poll() {
     const generation = pollGeneration;
+    const started = Date.now();
     try {
       if (retrying) return;
-      const next = await request(endpoint, requestId ? {headers: {"X-Workspace-Preparation-Receipt": identity.receiptId}} : undefined);
+      const headers = requestId ? {"X-Workspace-Preparation-Receipt": identity.receiptId} : undefined;
+      const next = managedProgress ? await readManagedStatus(headers) : await request(endpoint, {headers});
       if (generation === pollGeneration) render(next);
     } catch (failure) {
-      if (generation === pollGeneration) suspendStatus(failure === unavailableStatusRead);
+      if (generation !== pollGeneration) return;
+      if (managedProgress && failure === transientStatusRead) missManagedStatus(started);
+      else suspendStatus(managedProgress ? failure.message : unavailableStatusRead);
+    } finally {
+      if (!stopped) window.setTimeout(poll, pollInterval * 2 ** Math.max(0, missedStatus - 1));
     }
-    finally { if (!stopped) window.setTimeout(poll, 1000); }
   }
   retry.addEventListener("click", async () => {
     if (!statusCurrent || retry.hidden || retrying || stopped || nameSelection?.pending) return;
     ++pollGeneration;
+    statusRead?.abort();
     retrying = true; render(receipt, false);
     try {
       render(await request(`${endpoint}/retry`, {

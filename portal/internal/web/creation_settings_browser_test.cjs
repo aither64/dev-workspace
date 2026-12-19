@@ -83,22 +83,37 @@ async function managedNewControls(page, mode) {
   });
 
   try {
-    if (mode === "progress" || mode === "progress-retry" || mode === "progress-room") {
+    if (["progress", "progress-retry", "progress-room", "progress-transients"].includes(mode)) {
       const room = mode === "progress-room";
-      let response = room ? "room-unavailable" : "paused";
-      let heldPoll, retries = 0;
+      const transients = mode === "progress-transients";
+      let response = room ? "room-unavailable" : transients ? "running" : "paused";
+      let heldPoll, retries = 0, destinations = 0;
+      const destinationPath = "/2026-10-18-new-session/";
+      await page.route("**" + destinationPath, route => {
+        destinations++;
+        return route.fulfill({body: "Fixture destination"});
+      });
       const progressURL = "/api/session-creations/" + requestId;
       const status = (kind, state = "paused") => ({backend: "snajpagent", requestId, url: "/creations/"+requestId+"/",
         receiptId: (kind === "wrong-receipt" ? "0" : "f").repeat(64), attempt: 1,
         preparationAttempt: kind === "stale" ? 1 : 2,
         startedAt: "2026-10-18T10:00:00Z", state, phase: "initializing", canRetry: kind !== "room-unavailable",
         ...(state === "paused" && {detail: room ? "room-startup" : "worker-issued",
-          error: "The original managed session initialization is held."})});
+          error: "The original managed session initialization is held."}),
+        ...(state === "ready" && {slug: "2026-10-18-new-session", canonicalUrl: destinationPath})});
       await page.route("**" + progressURL, async route => {
         assert.equal(route.request().headers()["x-workspace-preparation-receipt"], "f".repeat(64));
         const kind = response, held = heldPoll;
         heldPoll = null;
         if (held) await held.wait();
+        if (kind === "offline") return route.abort("failed");
+        if (kind === "busy" || kind === "wrong-busy") return route.fulfill({status: 503, json: {
+          requestId: kind === "busy" ? requestId : scopeID,
+          code: "preparation_status_busy", error: "Service Unavailable",
+        }});
+        if (kind === "redirect") return route.fulfill({status: 302, headers: {location: destinationPath}});
+        if (kind === "bad-shape") return route.fulfill({json: {...status(kind), detail: {phase: "unexpected"}}});
+        if (kind === "running" || kind === "ready") return route.fulfill({json: status(kind, kind)});
         if (kind === "html") return route.fulfill({status: 503, contentType: "text/html", body: "<h1>Restricted fixture</h1>"});
         if (kind === "denied") return route.fulfill({status: 403, json: {error: "Restricted fixture"}});
         if (kind === "unavailable") return route.fulfill({status: 503, json: {error: "Service Unavailable"}});
@@ -113,11 +128,51 @@ async function managedNewControls(page, mode) {
         retries++;
         return route.fulfill({status: 202, json: status("paused", "running")});
       });
+      if (transients) await page.clock.install();
       await page.goto(baseURL + "/fixture/progress");
       const retry = page.locator("#creation-retry");
       const notice = "At the last check, the portal had saved your prompt but hadn’t sent it. The lead hadn’t confirmed it was ready.";
       const phase = page.locator("#creation-phase");
       const statusError = page.locator("#creation-error");
+      if (transients) {
+        const running = "Initializing the session…";
+        const retrying = "Can’t refresh session progress. Retrying…";
+        await expect(phase).toHaveText(running);
+        response = "busy";
+        const missed = heldPoll = holdReply();
+        await missed.ready;
+        const recovery = heldPoll = holdReply();
+        response = "running";
+        missed.release();
+        try {
+          await recovery.ready;
+          await expect(phase).toHaveText(running);
+          await expect(phase).toHaveAttribute("title", "Last confirmed progress");
+          await expect(statusError).toBeHidden();
+          await expect(retry).toBeDisabled();
+        } finally { recovery.release(); }
+        await expect(phase).not.toHaveAttribute("title");
+        response = "offline";
+        await expect(statusError).toHaveText(retrying, {timeout: 8000});
+        await expect(phase).toHaveText(running);
+        await expect(retry).toBeDisabled();
+
+        // The captured GET never answers. Move the browser clock past its
+        // deadline and prove one continuing read can recover to the saved URL.
+        const hung = heldPoll = holdReply();
+        response = "running";
+        await page.clock.runFor(4500);
+        await hung.ready;
+        try {
+          response = "ready";
+          await page.clock.fastForward(11000);
+          await page.clock.runFor(4500);
+          await expect(page).toHaveURL(baseURL + destinationPath);
+          assert.equal(destinations, 1);
+          assert.equal(starts + retries, 0);
+        } finally { hung.release(); }
+        return;
+      }
       if (room) {
         const roomNotice = "The team’s IRC room is unavailable.";
         await expect(phase).toHaveText(roomNotice + " If the conversation is in your session list, you can still open it there.");
@@ -196,11 +251,6 @@ async function managedNewControls(page, mode) {
           await expect(phase).toHaveText(notice);
           await expect(statusError).toBeHidden();
         } finally { next.release(); }
-        if (transient === "unconfirmed") {
-          await expect(statusError).toHaveText("Unable to read initialization status.");
-          await expect(phase).toBeEmpty();
-          await expect(retry).toBeDisabled();
-        }
         response = "paused";
         await expect(retry).toBeVisible();
         await expect(retry).toBeEnabled();
@@ -208,18 +258,20 @@ async function managedNewControls(page, mode) {
         await expect(statusError).toBeHidden();
       }
 
-      for (const invalid of ["stale", "wrong-receipt", "html", "denied", "wrong-request"]) {
+      for (const invalid of ["stale", "wrong-receipt", "html", "denied", "wrong-request", "wrong-busy", "redirect", "bad-shape"]) {
         await expect(retry).toBeVisible();
         response = invalid;
         await expect(retry).toBeHidden({timeout: 3000});
         await expect(retry).toBeDisabled();
-        await expect(statusError).toHaveText("Unable to read initialization status.");
+        const message = invalid === "denied" ? "Restricted fixture" : invalid === "wrong-receipt" ?
+          "The saved session request identity changed. Keep this page for recovery." : "Unable to read initialization status.";
+        await expect(statusError).toHaveText(message);
         await expect(phase).toBeEmpty();
         response = "paused";
       }
       await expect(retry).toBeVisible();
       await expect(phase).toHaveText(notice);
-      assert.equal(retries, 0);
+      assert.equal(starts + retries + destinations, 0);
       return;
     }
 

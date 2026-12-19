@@ -68,7 +68,15 @@ var errPreparationPiStale = errors.New("Pi provider settings have changed. Revie
 
 var errPreparationCatalogStale = errors.New("The starting team catalog changed. Reload the form to review your selection.")
 
+var errPreparationStatusBusy = errors.New("preparation status is busy")
+
 func (s *Server) writePreparationError(w http.ResponseWriter, r *http.Request, id string, status int, err error) {
+	if errors.Is(err, errPreparationStatusBusy) {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"requestId": id, "code": "preparation_status_busy", "error": http.StatusText(http.StatusServiceUnavailable),
+		})
+		return
+	}
 	if errors.Is(err, errPreparationPersistenceUnconfirmed) || errors.Is(err, uploads.ErrPersistenceUnconfirmed) {
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"requestId": id, "code": "preparation_persistence_unconfirmed",
@@ -204,12 +212,12 @@ func (s *Server) preparationRoute(w http.ResponseWriter, r *http.Request) {
 		progressReceipt = values[0]
 	}
 	snapshot, err := s.confirmPreparationStatus(r.Context(), id, progressReceipt, progressPage, r)
+	if snapshot.release != nil {
+		defer snapshot.release()
+	}
 	if err != nil {
 		s.writePreparationError(w, r, id, http.StatusServiceUnavailable, err)
 		return
-	}
-	if snapshot.release != nil {
-		defer snapshot.release()
 	}
 	status, ok := s.preparationStatusFromSnapshot(id, snapshot)
 	if !ok {
