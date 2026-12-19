@@ -305,7 +305,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 		(page.More && (page.NextBefore <= initial || page.NextBefore >= cut)) || (!page.More && page.NextBefore != 0) {
 		return NativePage{}, ErrSourceLost
 	}
-	rows, err := readHelperRows(fields["rows"], true)
+	rows, err := readHelperRowsWithTools(fields["rows"], true, true)
 	if err != nil || page.More && len(rows) == 0 {
 		return NativePage{}, ErrSourceLost
 	}

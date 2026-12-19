@@ -32,7 +32,7 @@ func readTurnActivity(raw json.RawMessage, requested uint8, through uint64) (Tur
 		!fields.read("tool_calls", &activity.ToolCalls) || activity.ToolCalls < 0 || int64(activity.ToolCalls) >= 1<<53 || uint64(activity.ToolCalls) > through {
 		return TurnActivity{}, nil, false
 	}
-	rows, err := readHelperRows(fields["tool_rows"], true)
+	rows, err := readHelperRowsWithTools(fields["tool_rows"], true, true)
 	if err != nil || len(rows) > maxOpenToolRows {
 		return TurnActivity{}, nil, false
 	}

@@ -26,7 +26,7 @@ type protectedTurnDecoder struct {
 }
 
 func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protectedPagingRequest, activityTurn string, tools []Row) ([]Row, uint64, uint64, *ProtectedFinalAnswer, error) {
-	rows, err := readHelperRows(fields["rows"], true)
+	rows, err := readHelperRowsWithTools(fields["rows"], true, req.Final == 0)
 	if err != nil {
 		return nil, 0, 0, nil, err
 	}
@@ -278,6 +278,7 @@ func (d *protectedTurnDecoder) bindItems(raw json.RawMessage, turn, status, lead
 	used := 0
 	var lastResponse string
 	var lastResponseSeq, nextOrdinal uint64
+	var toolStarts map[uint64]*Row
 	for items.More() {
 		if used == len(d.rows) {
 			return false
@@ -330,6 +331,17 @@ func (d *protectedTurnDecoder) bindItems(raw json.RawMessage, turn, status, lead
 				if !ok || source != seq || seq == start ||
 					!(event == "tool_started" && row.Text == "Tool started" || event == "tool_finished" && row.Text == "Tool finished") {
 					return false
+				}
+				if event == "tool_started" {
+					if toolStarts == nil {
+						toolStarts = make(map[uint64]*Row)
+					}
+					toolStarts[source] = row
+				} else if row.tool != nil {
+					startRow := toolStarts[row.tool.startSequence]
+					if startRow == nil || startRow.tool != nil && startRow.tool.name != row.tool.name {
+						return false
+					}
 				}
 			default:
 				return false
