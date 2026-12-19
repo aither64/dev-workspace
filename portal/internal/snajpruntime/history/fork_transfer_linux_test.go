@@ -40,6 +40,7 @@ func TestForkTransferSnapshotBindsExactCutAndUserProvenance(t *testing.T) {
 	}
 	for _, name := range []string{
 		"exact strict", "exact retained without Direct ID", "peer assistant only", "empty peer", "empty lead", "null rows",
+		"retained peer assistant only", "retained peer rejects user", "retained peer wrong echo",
 		"wrong role origin", "wrong owner", "wrong instance", "wrong bound", "wrong startup", "wrong file", "wrong digest",
 		"missing strict ID", "missing retained Steer ID", "first ID mismatch", "missing original row", "duplicate input sequence",
 		"duplicate request ID", "late input", "IRC input", "assistant input proof", "tool row", "overlong text", "NUL text",
@@ -55,10 +56,13 @@ func TestForkTransferSnapshotBindsExactCutAndUserProvenance(t *testing.T) {
 				want.InputSHA256 = strings.Repeat("5", 64)
 				rows[2] = user(15, "input_received", "")
 			}
-			if name == "peer assistant only" || name == "empty peer" || name == "wrong startup" {
+			if name == "peer assistant only" || name == "empty peer" || name == "wrong startup" || strings.HasPrefix(name, "retained peer ") {
 				selected.Member, want.Initial = "implementer0", nil
 				want.Startup = &sessionview.StartupAnchor{Sequence: 1, End: 144, SHA256: strings.Repeat("6", 64), ContextSHA256: strings.Repeat("7", 64)}
 				rows = rows[3:]
+			}
+			if strings.HasPrefix(name, "retained peer ") {
+				want.InputSHA256 = emptyPublicDisplayInputSHA256
 			}
 			echo := want
 			reply := map[string]any{"type": "protected_role_snapshot", "session": selected.NativeID}
@@ -81,6 +85,10 @@ func TestForkTransferSnapshotBindsExactCutAndUserProvenance(t *testing.T) {
 				echo.Startup = &anchor
 			case "wrong file":
 				echo.Journal.Inode = "4"
+			case "retained peer rejects user":
+				rows = append(rows, user(15, "input_received", firstID))
+			case "retained peer wrong echo":
+				echo.Startup = nil
 			case "wrong digest":
 				echo.InputSHA256 = strings.Repeat("8", 64)
 			case "missing strict ID":
@@ -117,7 +125,7 @@ func TestForkTransferSnapshotBindsExactCutAndUserProvenance(t *testing.T) {
 			}
 			got, err := decodeForkTransferSnapshot(decode(t, reply), selected, want)
 			switch name {
-			case "exact strict", "exact retained without Direct ID", "peer assistant only", "empty peer":
+			case "exact strict", "exact retained without Direct ID", "peer assistant only", "empty peer", "retained peer assistant only":
 				if err != nil || got.Conversation != selected || got.Watermark != Watermark(want.Watermark) ||
 					got.Rows == nil || len(got.Rows) != len(rows) {
 					t.Fatalf("exact role snapshot refused: %v", err)

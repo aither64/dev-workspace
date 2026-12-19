@@ -24,8 +24,8 @@ var forkTransferAddress = regexp.MustCompile(`^[a-z][a-z0-9]{0,63}$`)
 
 // ForkTransferAdmission holds a single original owner in the caller's frozen
 // cohort. The caller retains the journal pin and independent transfer rights
-// through acceptance of the destination receipt. Only the qualified retained
-// lead transfer supplies the config, auth and input digest fields.
+// through acceptance of the destination receipt. Only qualified retained
+// transfers supply the config, auth and input digest fields.
 type ForkTransferAdmission struct {
 	ProtectedAdmission
 	Reader             string
@@ -35,6 +35,7 @@ type ForkTransferAdmission struct {
 	AuthDirectory      ownerlaunch.JournalFileID
 	AuthRevisionSHA256 string
 	InputSHA256        string
+	StartupWitness     sessionview.DirectWatermark
 }
 
 // ForkTransferSnapshot is one role's complete settled source at its pinned
@@ -75,7 +76,7 @@ type forkTransferRequest struct {
 
 // ReadForkTransferSnapshot makes one bounded, private helper exchange on the
 // exact idle pin. It has no cursor, public projection or mutation authority.
-// A strict refusal cannot select the retained-lead reader by itself.
+// A strict refusal cannot authorize a retained transfer by itself.
 func (p *HelperPool) ReadForkTransferSnapshot(ctx context.Context, admission ForkTransferAdmission) (ForkTransferSnapshot, error) {
 	var zero ForkTransferSnapshot
 	if err := ctx.Err(); err != nil {
@@ -94,13 +95,25 @@ func (p *HelperPool) ReadForkTransferSnapshot(ctx context.Context, admission For
 		return zero, ErrSourceLost
 	}
 	if retained {
-		if ref.Member != "lead" || !canonicalPath(admission.Config) || !canonicalPath(admission.AuthDir) ||
+		if !canonicalPath(admission.Config) || !canonicalPath(admission.AuthDir) ||
 			!lowerHex(admission.ConfigSHA256, 64) || !lowerHex(admission.AuthRevisionSHA256, 64) ||
 			!lowerHex(admission.InputSHA256, 64) || admission.AuthDirectory.Inode == 0 {
 			return zero, ErrSourceLost
 		}
+		if ref.Member == "lead" {
+			if admission.StartupWitness != (sessionview.DirectWatermark{}) {
+				return zero, ErrSourceLost
+			}
+		} else if admission.InitialSequence != 0 || admission.InitialID != "" ||
+			admission.Startup.Sequence != 1 || admission.StartupWitness.Sequence != 4 ||
+			!Watermark(admission.StartupWitness).valid() || !admission.Startup.Matches(admission.StartupWitness) ||
+			admission.InputSHA256 != emptyPublicDisplayInputSHA256 ||
+			admission.MemberDirect != nil && len(*admission.MemberDirect) != 0 {
+			return zero, ErrSourceLost
+		}
 	} else if admission.Config != "" || admission.ConfigSHA256 != "" || admission.AuthDir != "" ||
-		admission.AuthDirectory != (ownerlaunch.JournalFileID{}) || admission.AuthRevisionSHA256 != "" {
+		admission.AuthDirectory != (ownerlaunch.JournalFileID{}) || admission.AuthRevisionSHA256 != "" ||
+		admission.StartupWitness != (sessionview.DirectWatermark{}) {
 		return zero, ErrSourceLost
 	}
 	protected, err := p.openLiveProtectedSource(admission.ProtectedAdmission, protectedScope{paging: true, turns: true}, nil, admission.Reader)
@@ -116,6 +129,9 @@ func (p *HelperPool) ReadForkTransferSnapshot(ctx context.Context, admission For
 	source.key.protected.source.End = bound.End
 	source.key.protected.source.SHA256 = bound.SHA256
 	if retained {
+		if scope.startup.Valid() && !sameOrLaterBound(bound, Watermark(admission.StartupWitness)) {
+			return zero, ErrSourceLost
+		}
 		// Use the reader's existing mask setup in a separate transfer lane.
 		// Only the snapshot exchange below can produce transfer rows.
 		_, err := preparePublicDisplayScope(source, PublicDisplayAdmission{
@@ -123,6 +139,7 @@ func (p *HelperPool) ReadForkTransferSnapshot(ctx context.Context, admission For
 			Config:             admission.Config, ConfigSHA256: admission.ConfigSHA256,
 			AuthDir: admission.AuthDir, AuthDirectory: admission.AuthDirectory,
 			AuthRevisionSHA256: admission.AuthRevisionSHA256,
+			StartupWitness:     admission.StartupWitness,
 		}, nil)
 		if err != nil {
 			return zero, err
@@ -222,6 +239,9 @@ func decodeForkTransferRows(raw json.RawMessage, req forkTransferRequest) ([]For
 				return nil, ErrSourceLost
 			}
 		case "user":
+			if req.Startup != nil && req.InputSHA256 != "" {
+				return nil, ErrSourceLost
+			}
 			input, ok := readForkTransferInput(fields["input"], req)
 			if len(fields) != 3 || !ok || seenSeq[input.Sequence] || (input.RequestID != "" && seenID[input.RequestID]) {
 				return nil, ErrSourceLost

@@ -258,6 +258,73 @@ func TestSnajpagentWholeForkRetainedSourcePrefersStrict(t *testing.T) {
 	}
 }
 
+func TestSnajpagentWholeForkRetainedStartupPeerRequiresNoIssuedDirect(t *testing.T) {
+	ref := agentbackend.ConversationRef{Member: "implementer0", NativeID: strings.Repeat("a", 32)}
+	bound := history.Watermark{Sequence: 16, End: 4096, SHA256: strings.Repeat("b", 64)}
+	admission := history.ForkTransferAdmission{Reader: "/paired/bin/snajpagent", ProtectedAdmission: history.ProtectedAdmission{
+		Conversation: ref, Startup: sessionview.StartupAnchor{
+			Sequence: 1, End: 128, SHA256: strings.Repeat("c", 64), ContextSHA256: strings.Repeat("d", 64),
+		},
+	}}
+	for _, tc := range []struct {
+		name                       string
+		strictErr, wantErr         error
+		issued, accepted, wrongCut bool
+		wantReads, wantBinds       int
+	}{
+		{name: "strict empty stays strict", wantReads: 1},
+		{name: "compacted original peer", strictErr: history.ErrProtectedUnsupported, wantReads: 2, wantBinds: 1},
+		{name: "accepted Direct", issued: true, accepted: true, strictErr: history.ErrProtectedUnsupported, wantErr: sessionlaunch.ErrHeld, wantReads: 1},
+		{name: "refused issued Direct", issued: true, strictErr: history.ErrProtectedUnsupported, wantErr: sessionlaunch.ErrHeld, wantReads: 1},
+		{name: "invalid strict evidence", strictErr: history.ErrProtectedCoverage, wantErr: history.ErrProtectedCoverage, wantReads: 1},
+		{name: "wrong retained cut", strictErr: history.ErrProtectedUnsupported, wrongCut: true, wantErr: sessionlaunch.ErrHeld, wantReads: 2, wantBinds: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads, binds := 0, 0
+			proof := snajpagentForkInputs{issuedDirect: tc.issued}
+			if tc.accepted {
+				proof.inputs = map[uint64]snajpagentPublicInput{8: {}}
+			}
+			read := func(_ context.Context, selected history.ForkTransferAdmission) (history.ForkTransferSnapshot, error) {
+				reads++
+				if selected.Conversation != ref || selected.Startup != admission.Startup || selected.Reader != admission.Reader {
+					t.Fatal("fallback changed the selected seat")
+				}
+				result := history.ForkTransferSnapshot{Conversation: ref, Watermark: bound, Rows: []history.ForkTransferRow{}}
+				if reads == 1 {
+					if selected.InputSHA256 != "" {
+						t.Fatal("strict read used retained proof")
+					}
+					return result, tc.strictErr
+				}
+				result.Rows = []history.ForkTransferRow{{Role: "assistant", Text: "Complete answer"}}
+				if tc.wrongCut {
+					result.Watermark.End++
+				}
+				return result, nil
+			}
+			bind := func(_ context.Context, selected *history.ForkTransferAdmission) (func(context.Context) error, error) {
+				binds++
+				if selected.InputSHA256 != planDigest("") {
+					t.Fatal("retained Startup did not use the empty input digest")
+				}
+				return context.Context.Err, nil
+			}
+			rows, check, err := readSnajpagentForkSourceRows(t.Context(), admission, bound, proof, read, bind)
+			if !errors.Is(err, tc.wantErr) || reads != tc.wantReads || binds != tc.wantBinds {
+				t.Fatalf("source proof returned %v after %d reads and %d binds", err, reads, binds)
+			}
+			if tc.wantErr != nil {
+				if rows != nil || check != nil {
+					t.Fatal("refusal exposed rows or recheck")
+				}
+			} else if rows == nil || len(rows) != binds || (check != nil) != (binds == 1) {
+				t.Fatal("eligible peer lost the exact seed or recheck")
+			}
+		})
+	}
+}
+
 func TestSnajpagentWholeForkJoinsOriginalUserEventsBeforeSeeding(t *testing.T) {
 	hash := inputdelivery.ManagedTextSHA256
 	initialID, directID, steerID, turn := strings.Repeat("1", 32), strings.Repeat("2", 32), strings.Repeat("3", 32), strings.Repeat("4", 32)

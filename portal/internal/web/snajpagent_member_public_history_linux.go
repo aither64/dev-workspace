@@ -13,16 +13,22 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
-func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.ResponseWriter, r *http.Request,
-	op *SnajpagentTeamScope, grant *snajpagentHistoryGrant, ready teamruntime.SnajpagentReadyMember, identity backend.Identity,
-	request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory, cursor backend.HistoryCursor,
-	selected *snajpagentPublicHistoryReader, checkScope func(context.Context) error,
-) {
+type snajpagentMemberStartupSource struct {
+	admission  history.PublicDisplayAdmission
+	startup    ownerlaunch.ManagedStartupWitness
+	files      snajpagentPublicHistoryFiles
+	checkFiles func() error
+}
+
+func (s *Server) qualifiedSnajpagentMemberStartup(op *SnajpagentTeamScope, ready teamruntime.SnajpagentReadyMember,
+	request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory,
+) (teamruntime.SnajpagentRosterMember, bool) {
 	installed := s.config.SnajpagentNew
 	lead := op.Custody.Spec.Worker
 	member, found := op.member(request.ref.Member)
@@ -34,11 +40,91 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 		request.continuity != nil || request.reader == "" || pinned.observe == nil ||
 		pinned.state.Startup != request.startup || lead.Action != supervisor.WorkerStart || !lead.Fork.IsZero() ||
 		!lead.NativeTeamFallback || !lead.FixedPrimarySelection || lead.NativeDirect || lead.AllowPrimarySelection || lead.PrimaryDaybreak {
-		http.NotFound(w, r)
-		return
+		return teamruntime.SnajpagentRosterMember{}, false
 	}
+	return member, true
+}
+
+// Resolve the original managed Startup source using the caller's existing pin.
+// A caller still needs its own delivery and publication proofs.
+func (s *Server) bindSnajpagentMemberStartupSource(ctx context.Context, op *SnajpagentTeamScope,
+	ready teamruntime.SnajpagentReadyMember, request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory,
+	receipt snajpagentCreationReceipt, member teamruntime.SnajpagentRosterMember,
+) (snajpagentMemberStartupSource, error) {
+	var zero snajpagentMemberStartupSource
+	installed := s.config.SnajpagentNew
 	authDirectory := s.snajpagentHistory.services.protected.authDirectory
 	if !ownerlaunch.MatchesManagedAuthDirectory(authDirectory, pinned.authDirectory) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	if receipt.ReceiptID != op.Roster.RootCreationID || receipt.Request.Kind != "new" || receipt.Request.Team == nil || receipt.Request.Fork != nil ||
+		receipt.Request.Profile != providerconfig.Gateway || len(receipt.Request.InitialInput.AttachmentIDs) != 0 ||
+		receipt.Request.InitialInput.PrivateInputSHA256 != "" || !matchesSnajpagentLeadCommitment(op.Custody, receipt) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	role, addID, found := receipt.Request.Team.member(request.ref.Member)
+	if !found || role != member.Selection || addID != member.AddID || request.startup.ContextSHA256 != member.HostContextSHA256 {
+		return zero, sessionlaunch.ErrHeld
+	}
+	config, err := s.installedSnajpagentSelection(snajpagentNewRequest{HostProvider: receipt.Request.HostProvider,
+		Profile: receipt.Request.Profile, Model: role.Model, Effort: role.Effort})
+	if err != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	expected, err := prepareSnajpagentFullRoleConfig(config, role.Address, receipt.Snajpagent, installed.providerMenu(receipt.Snajpagent))
+	if err != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	launch, err := supervisor.ReadWorkerLaunch(op.Custody.Spec.InstanceDirectory, op.Custody.Supervisor,
+		ready.WorkerRef, request.owner, request.executable, authDirectory)
+	worker := launch.Request
+	if err != nil || worker.Action != supervisor.WorkerStart || !worker.IRCStartupPeer ||
+		!worker.NativeTeamFallback || worker.NativeDirect || worker.AllowPrimarySelection || worker.PrimaryDaybreak ||
+		worker.HostContextSHA256 != request.startup.ContextSHA256 || worker.ConfigDigest != member.ConfigDigest ||
+		launch.Native.Dotdir != request.dotdir || !bytes.Equal(launch.Config, expected) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	gateway, ok := providerconfig.ManagedGatewayKeyPath(launch.Config)
+	if !ok {
+		return zero, sessionlaunch.ErrHeld
+	}
+	files, err := sampleSnajpagentPublicHistoryFiles(launch.Native.ConfigPath, gateway, authDirectory, pinned.authDirectory)
+	if err != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+
+	readStartup := pinned.idlePin.ReadManagedPeerStartupWitness
+	if pinned.active {
+		readStartup = pinned.activePin.ReadManagedPeerStartupWitness
+	}
+	startup, err := readStartup(request.startup)
+	if err != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+
+	checkFiles := func() error {
+		current, err := readStartup(request.startup)
+		if err != nil || current != startup || !files.unchanged() {
+			return history.ErrSourceLost
+		}
+		return nil
+	}
+	return snajpagentMemberStartupSource{admission: history.PublicDisplayAdmission{
+		ProtectedAdmission: history.ProtectedAdmission{Conversation: request.ref, Pin: pinned.idlePin,
+			PolicyRevision: request.policyRevision, Startup: request.startup},
+		ActivePin: pinned.activePin, Reader: request.reader, Config: launch.Native.ConfigPath, ConfigSHA256: worker.ConfigDigest,
+		AuthDir: authDirectory, AuthDirectory: ownerlaunch.JournalFileID{Device: pinned.authDirectory.Device, Inode: pinned.authDirectory.Inode},
+		AuthRevisionSHA256: startup.AuthRevisionSHA256, InputSHA256: planDigest(""), StartupWitness: startup.Startup,
+	}, startup: startup, files: files, checkFiles: checkFiles}, nil
+}
+
+func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.ResponseWriter, r *http.Request,
+	op *SnajpagentTeamScope, grant *snajpagentHistoryGrant, ready teamruntime.SnajpagentReadyMember, identity backend.Identity,
+	request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory, cursor backend.HistoryCursor,
+	selected *snajpagentPublicHistoryReader, checkScope func(context.Context) error,
+) {
+	member, qualified := s.qualifiedSnajpagentMemberStartup(op, ready, request, pinned)
+	if !qualified {
 		http.NotFound(w, r)
 		return
 	}
@@ -48,62 +134,18 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 		return
 	}
 	defer retained.directory.Close()
-	receipt := retained.receipt
-	if receipt.ReceiptID != op.Roster.RootCreationID || retained.facts.ReceiptSHA256 != grant.audience.receiptSHA256 ||
-		receipt.Request.Kind != "new" || receipt.Request.Team == nil || receipt.Request.Fork != nil ||
-		receipt.Request.Profile != providerconfig.Gateway || len(receipt.Request.InitialInput.AttachmentIDs) != 0 ||
-		receipt.Request.InitialInput.PrivateInputSHA256 != "" || !matchesSnajpagentLeadCommitment(op.Custody, receipt) {
+	if retained.facts.ReceiptSHA256 != grant.audience.receiptSHA256 {
 		http.NotFound(w, r)
 		return
 	}
-	role, addID, found := receipt.Request.Team.member(request.ref.Member)
-	if !found || role != member.Selection || addID != member.AddID || request.startup.ContextSHA256 != member.HostContextSHA256 {
-		http.NotFound(w, r)
-		return
-	}
-	config, err := s.installedSnajpagentSelection(snajpagentNewRequest{HostProvider: receipt.Request.HostProvider,
-		Profile: receipt.Request.Profile, Model: role.Model, Effort: role.Effort})
+	bound, err := s.bindSnajpagentMemberStartupSource(ctx, op, ready, request, pinned, retained.receipt, member)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	expected, err := prepareSnajpagentFullRoleConfig(config, role.Address, receipt.Snajpagent, installed.providerMenu(receipt.Snajpagent))
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	launch, err := supervisor.ReadWorkerLaunch(op.Custody.Spec.InstanceDirectory, op.Custody.Supervisor,
-		ready.WorkerRef, request.owner, request.executable, authDirectory)
-	worker := launch.Request
-	if err != nil || worker.Action != supervisor.WorkerStart || !worker.IRCStartupPeer ||
-		!worker.NativeTeamFallback || worker.NativeDirect || worker.AllowPrimarySelection || worker.PrimaryDaybreak ||
-		worker.HostContextSHA256 != request.startup.ContextSHA256 || worker.ConfigDigest != member.ConfigDigest ||
-		launch.Native.Dotdir != request.dotdir || !bytes.Equal(launch.Config, expected) {
-		http.NotFound(w, r)
-		return
-	}
-	gateway, ok := providerconfig.ManagedGatewayKeyPath(launch.Config)
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	files, err := sampleSnajpagentPublicHistoryFiles(launch.Native.ConfigPath, gateway, authDirectory, pinned.authDirectory)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-
-	readStartup := pinned.idlePin.ReadManagedPeerStartupWitness
-	if pinned.active {
-		readStartup = pinned.activePin.ReadManagedPeerStartupWitness
-	}
-	startup, err := readStartup(request.startup)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
+	startup, files := bound.startup, bound.files
 	ownerKey := snajpagentPublicHistoryOwnerKey(request.ref, grant.audience.receiptSHA256, request.owner,
-		worker.ConfigDigest, authDirectory, pinned.authDirectory)
+		bound.admission.ConfigSHA256, bound.admission.AuthDir, pinned.authDirectory)
 	// Ready and the later named startup witness both participate in cursor selection.
 	witness := snajpagentPublicHistoryWitness{Schema: 1, startup: startup, AuthRevisionSHA256: startup.AuthRevisionSHA256,
 		OwnerSHA256: planDigest(ownerKey + "\x00" + inputdelivery.Digest(request.startup))}
@@ -118,13 +160,7 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 		http.NotFound(w, r)
 		return
 	}
-	source, err := grant.helpers.PublicDisplaySource(history.PublicDisplayAdmission{
-		ProtectedAdmission: history.ProtectedAdmission{Conversation: request.ref, Pin: pinned.idlePin,
-			PolicyRevision: request.policyRevision, Startup: request.startup},
-		ActivePin: pinned.activePin, Reader: request.reader, Config: launch.Native.ConfigPath, ConfigSHA256: worker.ConfigDigest,
-		AuthDir: authDirectory, AuthDirectory: ownerlaunch.JournalFileID{Device: pinned.authDirectory.Device, Inode: pinned.authDirectory.Inode},
-		AuthRevisionSHA256: startup.AuthRevisionSHA256, InputSHA256: planDigest(""), StartupWitness: startup.Startup,
-	})
+	source, err := grant.helpers.PublicDisplaySource(bound.admission)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -159,9 +195,8 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 		if err != nil || state.Startup != request.startup || state.AuthDirectory != pinned.authDirectory {
 			return sessionview.State{}, history.ErrSourceLost
 		}
-		currentStartup, err := readStartup(request.startup)
-		if err != nil || currentStartup != startup || !files.unchanged() {
-			return sessionview.State{}, history.ErrSourceLost
+		if err := bound.checkFiles(); err != nil {
+			return sessionview.State{}, err
 		}
 		return state, requireSnajpagentMemberPublicInputs(ctx, store, request)
 	}

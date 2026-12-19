@@ -64,12 +64,18 @@ func (s *Server) captureSnajpagentForkSnapshots(ctx context.Context, grant *snaj
 			admission.MemberDirect = &memberInputs
 		}
 		var bindRetained func(context.Context, *history.ForkTransferAdmission) (func(context.Context) error, error)
-		if i == 0 && retained != nil && retained.PackageRoot == app && lead.custody.Spec.Worker.NativeTeamFallback {
+		if retained != nil && retained.PackageRoot == app && lead.custody.Spec.Worker.NativeTeamFallback {
 			bindRetained = func(ctx context.Context, admission *history.ForkTransferAdmission) (func(context.Context) error, error) {
 				if check(ctx) != nil || op.Check(ctx) != nil {
 					return nil, sessionlaunch.ErrHeld
 				}
-				return s.bindSnajpagentForkRetainedSource(ctx, grant, lead, seat, admission)
+				if seat.startup != nil {
+					return s.bindSnajpagentForkRetainedPeer(ctx, lead, op, seat, admission)
+				}
+				if i == 0 {
+					return s.bindSnajpagentForkRetainedSource(ctx, grant, lead, seat, admission)
+				}
+				return nil, sessionlaunch.ErrHeld
 			}
 		}
 		bound := history.Watermark{Sequence: seat.state.Sequence, End: seat.state.End, SHA256: seat.state.SHA256}
@@ -125,7 +131,14 @@ func readSnajpagentForkSourceRows(ctx context.Context, admission history.ForkTra
 	// An independently qualified compacted source can supply a private transfer
 	// after a typed strict coverage refusal at the same pin.
 	if bindRetained != nil && errors.Is(err, history.ErrProtectedUnsupported) {
-		admission.InputSHA256 = snajpagentPublicInputDigest(proof.initialSequence, proof.initialSHA256, proof.inputs)
+		if admission.Startup.Valid() {
+			if proof.issuedDirect || !proof.complete() {
+				return nil, nil, sessionlaunch.ErrHeld
+			}
+			admission.InputSHA256 = planDigest("")
+		} else {
+			admission.InputSHA256 = snajpagentPublicInputDigest(proof.initialSequence, proof.initialSHA256, proof.inputs)
+		}
 		recheck, err = bindRetained(ctx, &admission)
 		if err != nil {
 			return nil, nil, err
@@ -203,6 +216,40 @@ func (s *Server) bindSnajpagentForkRetainedSource(ctx context.Context, grant *sn
 			return sessionlaunch.ErrHeld
 		}
 		return ctx.Err()
+	}, nil
+}
+
+func (s *Server) bindSnajpagentForkRetainedPeer(ctx context.Context, lead *snajpagentHistoryLead, op *SnajpagentTeamScope,
+	seat *snajpagentForkSeat, admission *history.ForkTransferAdmission,
+) (func(context.Context) error, error) {
+	snapshot, err := seat.pin.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	request := snajpagentProtectedSourceRequest{
+		ref: seat.ref, reader: admission.Reader, owner: seat.owner, startup: *seat.startup,
+		dotdir: snapshot.Dotdir, executable: snapshot.Executable, policyRevision: admission.PolicyRevision,
+	}
+	pinned := snajpagentPinnedHistory{
+		idlePin: seat.pin, state: seat.state, authDirectory: seat.state.AuthDirectory, observe: seat.pin.RecheckState,
+	}
+	member, qualified := s.qualifiedSnajpagentMemberStartup(op, seat.member, request, pinned)
+	if !qualified || member.PackageRoot != lead.custody.Spec.Descriptor.AppStorePath ||
+		seat.state.Provider != string(providerconfig.Gateway) || seat.state.Model != member.Selection.Model ||
+		seat.state.Effort != member.Selection.Effort {
+		return nil, sessionlaunch.ErrHeld
+	}
+	peer, err := s.bindSnajpagentMemberStartupSource(ctx, op, seat.member, request, pinned, lead.receipt, member)
+	if err != nil {
+		return nil, err
+	}
+	proof := peer.admission
+	admission.Config, admission.ConfigSHA256, admission.AuthDir = proof.Config, proof.ConfigSHA256, proof.AuthDir
+	admission.AuthRevisionSHA256, admission.AuthDirectory = proof.AuthRevisionSHA256, proof.AuthDirectory
+	admission.StartupWitness = proof.StartupWitness
+	// The cohort already reauthenticates the same owner and idle state.
+	return func(ctx context.Context) error {
+		return errors.Join(ctx.Err(), peer.checkFiles())
 	}, nil
 }
 

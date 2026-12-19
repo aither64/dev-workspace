@@ -16,6 +16,7 @@ import (
 )
 
 type snajpagentForkInputs struct {
+	issuedDirect    bool
 	initialSequence uint64
 	initialID       string
 	initialSHA256   string
@@ -89,6 +90,9 @@ func (s *Server) readSnajpagentForkInputs(ctx context.Context, lead *snajpagentH
 		if !row.InputIssued || row.Claim == nil || row.Intent.Frontier.Sequence > seat.state.Sequence || row.InputProof.Sequence > seat.state.Sequence {
 			return false
 		}
+		proof := inputs[seat.ref.Member]
+		proof.issuedDirect = true
+		inputs[seat.ref.Member] = proof
 		if seat.ref.Member == "lead" {
 			_, files, valid := snajpagentArchiveDirectSequence(seat.ref, lead.writerCustody(), receipt, stop.Settled{}, row)
 			if !valid || files != nil && row.InputProof.State == inputdelivery.ManagedProofAccepted {
