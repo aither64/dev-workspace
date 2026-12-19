@@ -13,6 +13,10 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 )
 
+const snajpagentRepositoryCountQuery = "section=repository-count"
+
+var errSnajpagentNavigationScopeChanged = errors.New("protected navigation scope changed")
+
 // Only the existing navigation surfaces opt into strict managed tracking.
 func (s *Server) dispatchSnajpagentNavigation(w http.ResponseWriter, r *http.Request, parts []string) bool {
 	route := strings.Join(parts[1:], "/")
@@ -20,7 +24,7 @@ func (s *Server) dispatchSnajpagentNavigation(w http.ResponseWriter, r *http.Req
 	bookmark := route == "file/download"
 	switch route {
 	case "details":
-		if r.URL.RawQuery != "section=repositories" && r.URL.RawQuery != "section=repository-count" {
+		if r.URL.RawQuery != "section=repositories" && r.URL.RawQuery != snajpagentRepositoryCountQuery {
 			return false
 		}
 	case "provider-limits":
@@ -39,7 +43,7 @@ func (s *Server) dispatchSnajpagentNavigation(w http.ResponseWriter, r *http.Req
 			(r.Method == http.MethodGet || post && route == "repository-comparison"),
 		func(writer http.ResponseWriter, request *http.Request, summary *session.Summary, scope string, lead *snajpagentHistoryLead) {
 			if route == "details" {
-				if request.URL.RawQuery == "section=repository-count" {
+				if request.URL.RawQuery == snajpagentRepositoryCountQuery {
 					count := s.snajpagentRepositoryCount(request.Context(), summary)
 					s.writeJSON(writer, http.StatusOK, map[string]any{"conversationScope": scope, "repositoryCountSnapshot": count})
 					return
@@ -91,6 +95,18 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 
 	ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
 	defer cancel()
+	countOnly := req.Method == http.MethodGet && req.URL.EscapedPath() == "/api/sessions/"+slug+"/details" &&
+		req.URL.RawQuery == snajpagentRepositoryCountQuery
+	countUnavailable := func(err error) bool {
+		// Interruptions and missing tracking evidence cannot establish scope loss.
+		if !countOnly || errors.Is(err, errSnajpagentHistoryAuthority) || errors.Is(err, errSnajpagentNavigationScopeChanged) {
+			return false
+		}
+		if req.Context().Err() == nil {
+			refuse(http.StatusServiceUnavailable, "navigation_unavailable")
+		}
+		return true
+	}
 	scope := s.snajpagentHistoryScope(slug)
 	grant, order := runtime.observedHistoryGrant(scope)
 	scoped := len(scopeValues) != 0
@@ -126,20 +142,29 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 			recheck = func(ctx context.Context) error {
 				current, err := lead.reopen(ctx, scope)
 				if err != nil {
+					if lead.authorityLost {
+						return errSnajpagentHistoryAuthority
+					}
 					return err
 				}
+				if !reflect.DeepEqual(current, lead.custody) {
+					return errSnajpagentNavigationScopeChanged
+				}
 				currentTracking, err := readySnajpagentNavigationTracking(lead)
-				if err != nil || !reflect.DeepEqual(currentTracking, tracking) || !reflect.DeepEqual(current, lead.custody) {
+				if err != nil || !reflect.DeepEqual(currentTracking, tracking) {
 					return sessionlaunch.ErrHeld
 				}
 				return nil
 			}
 		}
 	}
-	if err != nil || scoped && grant.audience != audience {
+	scopeChanged := scoped && recheck != nil && grant.audience != audience
+	if err != nil || scopeChanged {
 		switch {
 		case errors.Is(err, errSnajpagentHistoryAuthority):
 			runtime.clearHistoryGrants(order, false)
+		case !scopeChanged && countUnavailable(err):
+			return true
 		case errors.Is(err, errSnajpagentHistoryBusy):
 			refuse(http.StatusServiceUnavailable, "navigation_unavailable")
 			return true
@@ -165,12 +190,14 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 	defer runtime.publication.RUnlock()
 	verify := func(ctx context.Context) error {
 		if scoped && runtime.grants[scope] != grant {
-			return sessionlaunch.ErrHeld
+			return errSnajpagentNavigationScopeChanged
 		}
 		return recheck(ctx)
 	}
-	if verify(ctx) != nil {
-		retired()
+	if err := verify(ctx); err != nil {
+		if !countUnavailable(err) {
+			retired()
+		}
 		return true
 	}
 
