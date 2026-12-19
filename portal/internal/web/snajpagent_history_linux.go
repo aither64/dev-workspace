@@ -2271,7 +2271,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	var publicProjection, publicClipped bool
 	var publicReader snajpagentPublicHistoryReader
 	var publicFiles snajpagentPublicHistoryFiles
-	var checkPublicInputs, checkPublicAttachments func(context.Context) error
+	var checkPublicInputs, checkPublicAttachments, checkPublicSend func(context.Context) error
 	var timing *snajpagentHistoryTiming
 	readerExecutable := ""
 	var retire bool
@@ -2433,6 +2433,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				closePublicStore = display.close
 			}
 			checkPublicInputs = display.checkInputs
+			checkPublicSend = display.checkSend
 			var result backend.TranscriptPage
 			if err == nil {
 				result, err = display.reader.ReadPage(ctx, id, cursor)
@@ -2522,7 +2523,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		stopTarget := stop.Target{
 			Execution: audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: lead.originalBinding.Revision, Owner: custody.Owner,
 		}
-		sendEligible := !publicClipped && checkPublicInputs == nil && !pinned.active && paging && newest && custody.Spec.Worker.ManagedNewV1 != "" && pinned.observe != nil && services.admitSend != nil
+		sendEligible := !pinned.active && paging && newest && custody.Spec.Worker.ManagedNewV1 != "" &&
+			pinned.observe != nil && services.admitSend != nil && (checkPublicSend == nil || checkPublicSend(ctx) == nil)
 		if sendEligible && services.direct != nil {
 			store := stop.Store{Root: scope.UserStateRoot}
 			directory, err := store.RetainedDirectory(ref)
@@ -2628,7 +2630,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state, stopCut.OperationID, lead.binding.Revision)
 		}
 		var ordinaryFrontier string
-		if mounted && services.direct != nil && readerExecutable != "" {
+		// Ordinary recovery still requires a complete inventory at the live cut.
+		if !publicClipped && mounted && services.direct != nil && readerExecutable != "" {
 			ordinaryFrontier = s.snajpagentOrdinaryHistoryOffer(ctx, grant, lead, pinned, frontier, state, timing, page)
 		}
 		var planRow, planSame, planTransfer string
