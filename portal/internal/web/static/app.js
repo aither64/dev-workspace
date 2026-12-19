@@ -2205,19 +2205,14 @@
     for (const {entry, creation} of verified) entry[protectedQueueOrigin] = creation;
   };
 
-  const ordinarySendLabels = new Map([
-    ["input_received", ""],
-    ["steering_added", "Added to the current turn"],
-    ["future_turn_queued", "Queued"],
-  ]);
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, hasNewest = () => true, frontier, ordinaryFrontier, composerOffers, consume, refresh, uploadClient, memberDirect = false}) => {
+  const ordinarySendEvents = new Set(["input_received", "steering_added", "future_turn_queued"]);
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, hasNewest = () => true, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, uploadClient, memberDirect = false}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
     const queue = page.getElementById("message-queue");
     const check = page.getElementById("message-check-delivery");
     const notice = page.getElementById("message-submission-status");
-    const receipts = page.getElementById("message-receipts");
     if ((!client.message && !memberDirect) || !check || !notice || (form && (!textarea || !send))) return null;
     const maxBytes = Number(textarea?.maxLength ?? check.dataset.maxMessageBytes);
     const storageError = "Browser storage is unavailable; messages cannot be submitted safely.";
@@ -2271,7 +2266,7 @@
     const decodeAccepted = (key, id, value) => {
       const original = decode(key, value?.original);
       if (!original || original.id !== id || original.action || original.plan ||
-          !(original.ordinary ? ordinarySendLabels.has(value.kind) : value.kind === inputKind(original)) ||
+          !(original.ordinary ? ordinarySendEvents.has(value.kind) : value.kind === inputKind(original)) ||
           (value.displayText !== undefined && (typeof value.displayText !== "string" || value.displayText.length > maxBytes))) return null;
       const anchor = inputAnchor(value.anchor?.id, value.kind);
       if (value.anchor !== null && !anchor) return null;
@@ -2280,7 +2275,7 @@
     const drafts = new Map();
     const targetStates = new Map();
     let target, active = null, uploads = null, blocked = false;
-    const canPreview = () => receipts && form && target.key && currentScope() && ownsScope() &&
+    const canPreview = () => presentPending && form && target.key && currentScope() && ownsScope() &&
       (target.key !== leadKey || !form.hasAttribute("data-protected-member-form"));
     const inputReady = () => hasNewest() && (!canPreview() || target.cut !== null);
     const show = (message, warning = Boolean(message)) => renderComposerStatus(notice, message, warning);
@@ -2470,77 +2465,88 @@
       target.previews = target.previews.filter(row => !row.failed);
       renderPreviews();
     };
-    const action = (label, run) => queuedMessageControl(page, label, run);
-    let rendered;
+    let renderedTarget, renderedRows = new Map();
     const renderPreviews = () => {
       const state = target;
-      const preview = canPreview() && target.previewReadable;
-      const attempts = target.attempts || [], waiting = target.dispatch?.entries || [];
+      const preview = canPreview() && state.previewReadable;
+      const attempts = state.attempts || [], waiting = state.dispatch?.entries || [];
       const current = currentScope() && ownsScope();
       check.hidden = !attempts.length || Boolean(preview);
-      check.disabled = blocked || Boolean(active || target.dispatch?.active) || !current;
-      if (!receipts) return;
-      const signature = preview ? [target, attempts, target.previews, target.caption, active, blocked, current, check.disabled,
-        waiting.map(entry => `${entry.id}:${target.fresh.has(entry.id)}`).join(","), [...target.status.values()].join("\n"),
-        target.previews.map(row => Boolean(exactPreview(target, row))).join(",")] : [];
-      if (rendered?.length === signature.length && signature.every((value, i) => value === rendered[i])) return;
-      rendered = signature;
-      const rows = [];
-      const item = (entry, state, label, controls = []) => {
+      check.disabled = blocked || Boolean(active || state.dispatch?.active) || !current;
+      if (!presentPending) return;
+      if (renderedTarget !== state || !preview) renderedRows.clear();
+      renderedTarget = state;
+      const next = new Map();
+      const item = (entry, phase, label = "", controls = []) => {
         const files = entry.attachmentIds?.length || 0;
         const text = [entry.message, files ? `${files} ${files === 1 ? "file" : "files"}` : ""].filter(Boolean).join("\n");
-        const row = messageReceiptRow(page, state, label, text);
-        if (controls.length) {
-          const actions = page.createElement("div");
-          actions.className = "message-receipt-actions";
-          actions.append(...controls);
-          row.append(actions);
+        const previous = renderedRows.get(entry.id);
+        const signature = JSON.stringify([label, text, controls.map(({name, disabled}) => [name, disabled])]);
+        const {row, text: body} = previous || queuedMessageRow(page, text);
+        row.dataset.receiptState = phase;
+        if (previous?.signature === signature) {
+          next.set(entry.id, previous);
+          return;
         }
-        rows.push(row);
+        body.textContent = text;
+        let content = body;
+        if (label) {
+          content = page.createElement("div");
+          const status = page.createElement("div");
+          status.className = "muted";
+          status.textContent = label;
+          content.append(body, status);
+        }
+        const actions = page.createElement("div");
+        actions.className = "approval-actions";
+        for (const {name, run, disabled} of controls) {
+          const control = queuedMessageControl(page, name, run);
+          control.disabled = disabled;
+          actions.append(control);
+        }
+        row.replaceChildren(content, ...(controls.length ? [actions] : []));
+        next.set(entry.id, {row, text: body, signature});
       };
+      const lookup = id => ({name: "Check delivery", disabled: check.disabled,
+        run: () => { if (target === state) checkDelivery(id); }});
       if (preview) {
-        for (const row of target.previews) {
-          if (exactPreview(target, row)) continue;
-          const controls = [];
-          if (!row.failed && !row.anchor) {
-            const command = action("Check delivery", () => { if (target === state) checkDelivery(row.id); });
-            command.disabled = check.disabled;
-            controls.push(command);
-          }
-          const label = row.failed ? row.label : row.kind === "future_turn_queued" ? "Queued" :
-            row.original.ordinary ? ordinarySendLabels.get(row.kind) : "";
-          item({...row.original, message: row.displayText ?? row.original.message}, row.failed ? "failed" : "accepted", label, controls);
+        for (const row of state.previews) {
+          if (exactPreview(state, row)) continue;
+          const controls = !row.failed && !row.anchor ? [lookup(row.id)] : [];
+          item({...row.original, message: row.displayText ?? row.original.message},
+            row.failed ? "failed" : "accepted", row.failed ? row.label : "", controls);
         }
         for (const original of attempts) {
-          const sending = active?.state === target && active.original.id === original.id;
-          const command = action("Check delivery", () => { if (target === state) checkDelivery(original.id); });
-          command.disabled = check.disabled;
-          item(original, sending ? "sending" : "unknown", sending ? active.retry ? "Checking delivery…" : "Sending…" :
-            target.status.get(original.id) || unknown, [command]);
+          const sending = active?.state === state && active.original.id === original.id;
+          if (sending && !active.retry) {
+            if (!original.action && !original.plan) item(original, "sending");
+          } else item(original, sending ? "sending" : "unknown",
+            sending ? "Checking delivery…" : state.status.get(original.id) || unknown, [lookup(original.id)]);
         }
+        const attempted = new Set(attempts.map(({id}) => id));
         for (const [index, entry] of waiting.entries()) {
-          if (attempts.some(original => original.id === entry.id)) continue;
-          const drop = action("Drop message", () => {
+          if (attempted.has(entry.id)) continue;
+          const drop = {name: "Drop message", disabled: blocked || !current, run: () => {
             try {
               if (target === state && currentScope() && ownsScope() && !blocked && state.dispatch.dropWaiting(entry.id)) state.fresh.delete(entry.id);
             } catch (_) { failStorage(); update(); }
-          });
-          drop.disabled = blocked || !current;
+          }};
           const controls = [drop];
-          if (index === 0 && !target.fresh.has(entry.id)) {
-            const resume = action("Resume sending", () => {
+          if (index === 0 && !state.fresh.has(entry.id)) {
+            controls.unshift({name: "Resume sending", disabled: blocked || !current, run: () => {
               if (target !== state || !currentScope() || !ownsScope() || blocked || state.dispatch.entries[0]?.id !== entry.id) return;
               state.fresh.add(entry.id);
               update();
-            });
-            resume.disabled = blocked || !current;
-            controls.unshift(resume);
+            }});
           }
-          item(entry, "waiting", messageReceiptLabel(entry), controls);
+          item(entry, "waiting", "", controls);
         }
       }
-      receipts.replaceChildren(...rows);
-      receipts.hidden = rows.length === 0;
+      // Preserve capture order even when accepted receipts and unresolved
+      // attempts complete in a different order than their presentation.
+      const order = new Set([...renderedRows.keys(), ...next.keys()]);
+      renderedRows = new Map([...order].filter(id => next.has(id)).map(id => [id, next.get(id)]));
+      presentPending([...renderedRows.values()].map(({row}) => row));
     };
     let lastActions = {}, draftGeneration = 0, capturing = false;
     const canCapture = (current = currentScope() && ownsScope(), full = outstanding(target) >= limit) =>
@@ -2655,7 +2661,7 @@
         const steered = original.ordinary ? ordinaryEvent === "steering_added" : original.delivery === "steer";
         if (receipt?.clientUserMessageId !== original.id || receipt.turnId !== (steered && !original.ordinary ? original.turn : "") ||
             receipt.steered !== steered || receipt.queuedSubmissionId ||
-            (original.ordinary ? !ordinarySendLabels.has(ordinaryEvent) ||
+            (original.ordinary ? !ordinarySendEvents.has(ordinaryEvent) ||
               (receipt.queuedSubmissionId !== undefined && receipt.queuedSubmissionId !== "") : ordinaryEvent != null)) {
           state.status.set(original.id, unknown);
         } else settle(null, receipt, ordinaryEvent);
@@ -3230,10 +3236,26 @@
     const notice = page.getElementById("queue-status");
     const status = notice?.querySelector("span");
     const retry = page.getElementById("queue-retry"), wait = page.getElementById("queue-wait");
-    if (!panel || !list || !status || !retry || !client.queue) return null;
+    if (!panel || !list) return null;
+    const nativeQueue = status && retry && client.queue;
     const reads = createReadScope();
     let active = null, entries = [], editing = null, firstSeen = new Map(), pendingRefresh = false, lastRead = -Infinity;
-    let refreshNotice = null;
+    let refreshNotice = null, nativeRows = new Map(), pendingRows = [];
+    const renderList = (focused = page.activeElement) => {
+      const native = currentScope() ? [...nativeRows.values()].map(({row}) => row) : [];
+      const rows = [...native, ...pendingRows];
+      // Move only rows whose position changes. A pending update must leave
+      // the native queue's editor and its focus in place.
+      const wanted = new Set(rows);
+      for (const row of [...list.children]) if (!wanted.has(row)) row.remove();
+      for (const [index, row] of rows.entries()) {
+        if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+      }
+      panel.hidden = rows.length === 0;
+      if (focused === editing?.input && focused?.isConnected && page.activeElement !== focused) {
+        focused.focus({preventScroll: true});
+      }
+    };
     const renderWait = () => {
       if (!wait) return;
       const state = activity()?.currentState;
@@ -3242,6 +3264,7 @@
       }) : "";
     };
     const show = (text, retryable = false) => {
+      if (!nativeQueue) return;
       status.textContent = text;
       notice.hidden = !text;
       retry.hidden = !retryable;
@@ -3255,10 +3278,18 @@
       show("");
     };
     const render = () => {
-      list.replaceChildren();
+      const focused = page.activeElement;
+      const next = new Map();
       const staleEdit = editing && !entries.some(entry => entry.id === editing.id);
       const rows = staleEdit ? [...entries, {id: editing.id, text: "", editable: false, stale: true}] : entries;
       for (const entry of rows) {
+        const isEditing = canWrite && editing?.id === entry.id;
+        const signature = JSON.stringify([entry, isEditing]);
+        const previous = nativeRows.get(entry.id);
+        if (previous?.signature === signature) {
+          next.set(entry.id, previous);
+          continue;
+        }
         const {row, text} = queuedMessageRow(page, entry.text || "Queued input");
         const actions = page.createElement("div");
         actions.className = "approval-actions";
@@ -3268,12 +3299,8 @@
           actions.append(button);
           return button;
         };
-        if (canWrite && editing?.id === entry.id) {
-          const edit = page.createElement("textarea");
-          edit.setAttribute("aria-label", "Message");
-          edit.maxLength = Number(page.getElementById("message-check-delivery").dataset.maxMessageBytes);
-          edit.value = editing.text;
-          edit.addEventListener("input", () => { editing.text = edit.value; });
+        if (isEditing) {
+          const edit = editing.input;
           const content = page.createElement("div");
           content.className = "stack";
           content.append(text, edit);
@@ -3282,9 +3309,13 @@
           control("Cancel", () => { editing = null; render(); });
         } else if (canWrite && entry.editable) {
           control("Edit", () => {
-            editing = {id: entry.id, text: entry.text};
+            const input = page.createElement("textarea");
+            input.setAttribute("aria-label", "Message");
+            input.maxLength = Number(page.getElementById("message-check-delivery").dataset.maxMessageBytes);
+            input.value = entry.text;
+            editing = {id: entry.id, input};
             render();
-            list.querySelector("textarea")?.focus();
+            input.focus();
           });
         }
         if (canWrite && !entry.stale) {
@@ -3292,14 +3323,15 @@
         }
         if (actions.childElementCount === 1) row.append(actions.firstElementChild);
         else if (actions.childElementCount) row.append(actions);
-        list.append(row);
+        next.set(entry.id, {row, signature});
       }
-      panel.hidden = rows.length === 0;
+      nativeRows = next;
+      renderList(focused);
       renderWait();
       composer()?.update();
     };
     const readQueue = async (force = false, manual = false) => {
-      if (!currentScope() || active || !force && Date.now() - lastRead < refreshPolicy.activityActiveMs) return;
+      if (!nativeQueue || !currentScope() || active || !force && Date.now() - lastRead < refreshPolicy.activityActiveMs) return;
       lastRead = Date.now();
       const read = reads.begin(6_000);
       active = read;
@@ -3319,12 +3351,13 @@
           throw new Error("Queued messages could not be loaded.");
         }
         firstSeen = new Map(rows.map(({id}) => [id, firstSeen.get(id) ?? performance.now()]));
-        // A refresh of the same queue must not replace the operator's editor.
-        if (JSON.stringify(entries) !== JSON.stringify(rows)) {
-          entries = rows;
-          render();
-        } else renderWait();
+        const changed = JSON.stringify(entries) !== JSON.stringify(rows);
+        entries = rows;
+        // Give the composer the proved origins before painting the native
+        // rows so the accepted local row yields in this same update.
         composer()?.observeQueue(rows[protectedQueueSequences] || []);
+        if (changed) render();
+        else renderWait();
         queueNotice().success();
       } catch (error) {
         if (!current()) return;
@@ -3350,12 +3383,13 @@
     const clear = (retired = false) => {
       reads.pause(); reads.resume(); active = null; pendingRefresh = false; lastRead = -Infinity;
       entries = []; firstSeen.clear(); resetNotice();
-      composer()?.observeQueue([]);
+      nativeRows.clear();
       if (retired) editing = null;
-      list.replaceChildren(); panel.hidden = true; renderWait();
+      composer()?.observeQueue([]);
+      renderList(); renderWait();
     };
-    retry.addEventListener("click", () => { void readQueue(true, true); });
-    return {clear, read: readQueue, changed(sent, attempt) {
+    retry?.addEventListener("click", () => { void readQueue(true, true); });
+    return {clear, read: readQueue, presentPending(rows) { pendingRows = rows; renderList(); }, changed(sent, attempt) {
       if (sent && attempt?.action && editing?.id === attempt.selection) {
         editing = null;
         render();
@@ -5522,18 +5556,16 @@
             }
           } : undefined,
         });
+      queueView = mountProtectedQueue({page, browser, assets, client, currentScope: leadConversation, composer: () => composer,
+        canWrite: Boolean(page.getElementById("message-form")), activity: () => activitySnapshot});
       composer = mountProtectedDirectComposer({
         page, browser, client, assets, key: directKey, currentScope: current, ownsScope: () => !retired && boundScope(), uploadClient, memberDirect: memberDirectKeys.size > 0,
         hasNewest: () => renderedPage,
         frontier: () => member ? memberFrontier : displayedOffer?.ordinary ? "" : displayedOffer?.selection || "",
         ordinaryFrontier: () => !member && displayedOffer?.ordinary ? displayedOffer.selection : "",
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
-        consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh,
+        consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh, presentPending: queueView?.presentPending,
       });
-      if (composerEnabled) {
-        queueView = mountProtectedQueue({page, browser, assets, client, currentScope: leadConversation, composer: () => composer,
-          canWrite: Boolean(page.getElementById("message-form")), activity: () => activitySnapshot});
-      }
     }
     new browser.MutationObserver(() => {
       if (!boundScope()) retire();

@@ -200,7 +200,7 @@ test("protected queue origins require one complete verified set of sealed edited
   const protectedQueueOrigin = Symbol("protectedQueueOrigin");
   const bind = vm.runInNewContext(
     appSection("  const validEventSequence =", "  const protectedStopFrontier =") +
-    appSection("  const bindProtectedQueueOrigins =", "  const ordinarySendLabels =") + "\nbindProtectedQueueOrigins",
+    appSection("  const bindProtectedQueueOrigins =", "  const ordinarySendEvents =") + "\nbindProtectedQueueOrigins",
     {protectedQueueOrigin},
   );
   const edited = (seq, turnStatus = "completed") => ({kind: "userMessage", turnStatus, itemId: `event/${seq}/future_turn_edited`});

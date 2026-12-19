@@ -447,8 +447,8 @@
 
 {{define "session-composer-context"}}
         <div class="composer-context">
-          {{if or .ProtectedSend .ProtectedMemberSend (and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle))}}<div id="message-receipts" class="message-receipts" hidden></div>{{end}}
-          {{if or .ProtectedComposer (and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle))}}
+          {{if and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle)}}<div id="message-receipts" class="message-receipts" hidden></div>{{end}}
+          {{if or .ProtectedSend .ProtectedMemberSend .ProtectedComposer (and (not .ProtectedLead) .ConversationReady (not .PendingLifecycle))}}
             {{template "session-queue-panel" .}}
             {{if or .ProtectedComposer .ConversationInteractive}}{{template "session-queue-status" .}}{{end}}
           {{end}}
@@ -789,7 +789,7 @@
 {{end}}
 
 {{define "session-queue-panel"}}
-        <section id="queue-panel" class="queue-panel" hidden{{if .ProtectedLead}} data-protected-lead-only{{end}}>
+        <section id="queue-panel" class="queue-panel" hidden>
           <div class="queue-heading"><h3>Queued messages</h3>{{if not .ProtectedLead}}<button id="queue-start" type="button" class="quiet">Start next</button>{{end}}</div>
           <p id="queue-wait" class="lane-status"></p>
           <ol id="queue-list"></ol>
