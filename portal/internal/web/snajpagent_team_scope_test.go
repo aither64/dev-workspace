@@ -18,6 +18,7 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -707,6 +708,73 @@ func TestSnajpagentRetainedIRCPolicyLossSuppressesPublication(t *testing.T) {
 		func(context.Context) error { return teamruntime.ErrSnajpagentTeamPolicy })
 }
 
+func TestSnajpagentPrimaryMemberDisplayScope(t *testing.T) {
+	const primary, retained = "/primary", "/retained"
+	installed := &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{PackageRoot: primary},
+		RetainedPairedWriter: &SnajpagentPairedWriter{PackageRoot: retained}}
+	s := &Server{}
+	s.config.SnajpagentNew = installed
+	const address = "implementer0"
+	startup := sessionview.StartupAnchor{Sequence: 1, End: 240, SHA256: planDigest("startup"), ContextSHA256: planDigest("context")}
+	owner := ownerlaunch.Owner{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32)}
+	ready := teamruntime.SnajpagentReadyMember{Caller: teamruntime.SnajpagentTeamCaller{Member: address},
+		Startup: &startup, Worker: supervisor.WorkerReceipt{Owner: owner}}
+	member := teamruntime.SnajpagentRosterMember{Selection: teamruntime.MemberSpec{Address: address}, PackageRoot: primary,
+		Ready: &teamruntime.SnajpagentRosterReady{SessionID: owner.SessionID, InstanceID: owner.InstanceID, Startup: &startup}}
+	roster := &teamruntime.SnajpagentRoster{Revision: 4, Members: []teamruntime.SnajpagentRosterMember{member},
+		RoomIRC: &teamruntime.SnajpagentIRCRoom{State: "enabled", RosterRevision: 4, Owners: []teamruntime.SnajpagentIRCRoomOwner{{
+			Address: address, WorkerSHA256: inputdelivery.Digest(ready.WorkerRef), Session: owner.SessionID, Instance: owner.InstanceID,
+		}}}}
+	op := &SnajpagentTeamScope{config: SnajpagentTeamConfig{PackageRoot: primary}, Roster: roster}
+	op.Custody.Spec.Descriptor.AppStorePath = primary
+	op.Custody.Spec.Worker = supervisor.WorkerRequest{Action: supervisor.WorkerStart, FixedPrimarySelection: true, NativeTeamFallback: true}
+	request := snajpagentProtectedSourceRequest{startup: startup, owner: owner, reader: "/reader", ref: agentbackend.ConversationRef{Member: address}}
+	pin := snajpagentPinnedHistory{state: sessionview.State{Startup: startup}, observe: func(context.Context) (sessionview.State, error) {
+		return sessionview.State{}, nil
+	}}
+	if _, ok := s.qualifiedSnajpagentMemberStartup(op, ready, request, pin, true); !ok {
+		t.Fatal("original primary Startup member was excluded from display")
+	}
+	if _, ok := s.qualifiedSnajpagentMemberStartup(op, ready, request, pin, false); ok || installed.isRetainedPairedWriter(primary) {
+		t.Fatal("display qualification expanded the retained action scope")
+	}
+	// The production Newest route takes the display pin first. A failed
+	// receipt proof must stop there even though the strict source is readable.
+	strictReads, opens := 0, 0
+	pin.close, pin.recheck = func() {}, context.Context.Err
+	pin.source = protectedHistorySourceFunc(func(_ context.Context, req history.PageRequest) (history.NativePage, error) {
+		strictReads++
+		return history.NativePage{Target: req.Target, Watermark: req.Watermark}, nil
+	})
+	s.snajpagentHistory = &snajpagentHistoryRuntime{services: SnajpagentHistoryServices{protected: &snajpagentProtectedHistoryServices{
+		open: func(_ context.Context, _ *history.HelperPool, req snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
+			opens++
+			if req.memberDirect != nil {
+				t.Fatal("primary Newest sent the strict evidence callback to the display pin")
+			}
+			return pin, nil
+		},
+	}}}
+	request.memberDirect = func(context.Context, uint64) (*history.MemberDirectInputs, error) { return nil, nil }
+	w := httptest.NewRecorder()
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/sessions/fixture/team-thread?member="+address, nil)
+	s.serveSnajpagentReadyMemberThread(t.Context(), w, r, op, &snajpagentHistoryGrant{}, backend.Identity{ScopeKey: "fixture"}, request, "", ready)
+	if opens != 1 || strictReads != 0 || w.Code != http.StatusNotFound || w.Header().Get(snajpagentPublicHistoryHeader) != "" {
+		t.Fatalf("primary selector published through an unproved receipt: opens=%d, strict=%d, status=%d", opens, strictReads, w.Code)
+	}
+	roster.RoomIRC = nil
+	if _, ok := s.qualifiedSnajpagentMemberStartup(op, ready, request, pin, true); ok {
+		t.Fatal("primary display accepted an unproved Room")
+	}
+	op.Custody.Spec.Descriptor.AppStorePath, op.config.PackageRoot = retained, retained
+	roster.Members[0].PackageRoot = retained
+	for _, forDisplay := range []bool{false, true} {
+		if _, ok := s.qualifiedSnajpagentMemberStartup(op, ready, request, pin, forDisplay); !ok {
+			t.Fatal("retained reader qualification changed")
+		}
+	}
+}
+
 func TestSnajpagentMemberPublicProjectionPublication(t *testing.T) {
 	scope := SnajpagentReceiptScope{Slug: "2026-12-18-team"}
 	grant := &snajpagentHistoryGrant{audience: snajpagentHistoryAudience{receipt: scope}}
@@ -736,6 +804,25 @@ func TestSnajpagentMemberPublicProjectionPublication(t *testing.T) {
 	wrong.executable += "-replacement"
 	if grant.memberTiming.selectDisplay(4, page.ThreadID, wrong) || grant.memberTiming.selectDisplay(3, page.ThreadID, chosen.reader) {
 		t.Fatal("member display selection accepted a changed reader or stale roster")
+	}
+	if grant.memberTiming.selectStrict(4, page.ThreadID, &wrong) {
+		t.Fatal("strict return retired another witness")
+	}
+	strict := snajpagentMemberProjection{revision: 4, strict: true, prior: got}
+	denied = publish(func(context.Context) error { return history.ErrSourceLost }, &strict)
+	if denied.Code != http.StatusNotFound || grant.memberTiming.load(4, page.ThreadID).display != got {
+		t.Fatal("denied strict Newest retired the display")
+	}
+	returned := publish(check, &strict)
+	if latest := grant.memberTiming.load(4, page.ThreadID); returned.Code != http.StatusOK || returned.flushes != 1 ||
+		returned.Header().Get(snajpagentPublicHistoryHeader) != snajpagentStrictHistoryVersion || latest.display != nil || !latest.strict {
+		t.Fatal("proved strict Newest did not retire the display through publication")
+	}
+	grant.memberTiming.remember(4, page.ThreadID, snajpagentMemberHistorySample{
+		timing: &snajpagentHistoryTiming{}, proof: snajpagentMemberHistoryProof{display: chosen.reader},
+	})
+	if grant.memberTiming.selectDisplay(4, page.ThreadID, chosen.reader) || grant.memberTiming.load(4, page.ThreadID).timing != nil {
+		t.Fatal("late public response reinstated the retired reader or timing")
 	}
 }
 

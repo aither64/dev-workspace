@@ -233,7 +233,7 @@ func (s *Server) bindSnajpagentForkRetainedPeer(ctx context.Context, lead *snajp
 	pinned := snajpagentPinnedHistory{
 		idlePin: seat.pin, state: seat.state, authDirectory: seat.state.AuthDirectory, observe: seat.pin.RecheckState,
 	}
-	member, qualified := s.qualifiedSnajpagentMemberStartup(op, seat.member, request, pinned)
+	member, qualified := s.qualifiedSnajpagentMemberStartup(op, seat.member, request, pinned, false)
 	if !qualified || member.PackageRoot != lead.custody.Spec.Descriptor.AppStorePath ||
 		seat.state.Provider != string(providerconfig.Gateway) || seat.state.Model != member.Selection.Model ||
 		seat.state.Effort != member.Selection.Effort {

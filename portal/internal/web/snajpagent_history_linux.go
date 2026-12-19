@@ -2476,7 +2476,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	selectedReader := grant.publicReader.Load()
 	if roleSHA256 == "" && selectedReader != snajpagentStrictHistorySelection && (readerExecutable != "" || selectedReader != nil) {
 		historyPage.preferPublic = selectedReader != nil
-		historyPage.tryWorkingPublic = pinned.active
+		historyPage.tryPublicNewest = pinned.active || mounted && continuity == nil &&
+			s.prefersSnajpagentPrimaryLeadDisplay(lead, planPage)
 		readPublic := func(cursor backend.HistoryCursor, receiptOnly bool) (backend.TranscriptPage, error) {
 			var candidate snajpagentPublicHistoryReader
 			selectReader := func() (snajpagentPublicHistoryReader, error) {
@@ -3072,7 +3073,7 @@ type snajpagentProtectedHistoryPage struct {
 	readPublic       func(backend.HistoryCursor) (backend.TranscriptPage, error)
 	readOrdinaryHold func() (backend.TranscriptPage, error)
 	preferPublic     bool
-	tryWorkingPublic bool
+	tryPublicNewest  bool
 	strictFallback   bool
 }
 
@@ -3086,7 +3087,7 @@ func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backen
 	var page backend.TranscriptPage
 	var err error
 	switch {
-	case p.preferPublic || p.tryWorkingPublic && cursor == "":
+	case p.preferPublic || p.tryPublicNewest && cursor == "":
 		page, err = p.readPublic(cursor)
 		p.strictFallback = cursor == "" && errors.Is(err, errSnajpagentPublicHistoryDelivery)
 		if p.strictFallback || !p.preferPublic && (errors.Is(err, errSnajpagentPublicHistoryOutsideScope) ||

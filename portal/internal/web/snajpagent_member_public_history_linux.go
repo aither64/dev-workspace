@@ -26,14 +26,32 @@ type snajpagentMemberStartupSource struct {
 	checkFiles func() error
 }
 
+var errSnajpagentMemberDirectIssued = errors.New("selected member has issued Direct input")
+
+// The display-only primary is the separately declared successor to the retained writer.
+func (installed *SnajpagentNewServices) isPrimaryHistoryWriter(app string) bool {
+	return installed != nil && installed.PairedWriter != nil && installed.RetainedPairedWriter != nil &&
+		app != "" && app == installed.PairedWriter.PackageRoot && app != installed.RetainedPairedWriter.PackageRoot
+}
+
+func (s *Server) prefersSnajpagentPrimaryMemberDisplay(op *SnajpagentTeamScope, ready teamruntime.SnajpagentReadyMember,
+	request snajpagentProtectedSourceRequest,
+) bool {
+	app := op.Custody.Spec.Descriptor.AppStorePath
+	return s.config.SnajpagentNew.isPrimaryHistoryWriter(app) && op.config.PackageRoot == app &&
+		request.startup.Valid() && request.reader != "" && request.fork == nil && request.continuity == nil &&
+		snajpagentMemberDirectRoom(op, ready) != nil
+}
+
 func (s *Server) qualifiedSnajpagentMemberStartup(op *SnajpagentTeamScope, ready teamruntime.SnajpagentReadyMember,
-	request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory,
+	request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory, primaryDisplay bool,
 ) (teamruntime.SnajpagentRosterMember, bool) {
 	installed := s.config.SnajpagentNew
 	lead := op.Custody.Spec.Worker
 	member, found := op.member(request.ref.Member)
-	if installed == nil || !installed.isRetainedPairedWriter(op.Custody.Spec.Descriptor.AppStorePath) ||
-		!found || member.Ready == nil || member.Ready.Startup == nil || ready.Startup == nil ||
+	retained := installed.isRetainedPairedWriter(op.Custody.Spec.Descriptor.AppStorePath)
+	primary := primaryDisplay && s.prefersSnajpagentPrimaryMemberDisplay(op, ready, request) && member.PackageRoot == op.config.PackageRoot
+	if (!retained && !primary) || !found || member.Ready == nil || member.Ready.Startup == nil || ready.Startup == nil ||
 		*member.Ready.Startup != request.startup || *ready.Startup != request.startup ||
 		ready.Worker.Owner != request.owner || ready.Worker.PreviousOwner != (ownerlaunch.Owner{}) ||
 		member.Ready.InstanceID != request.owner.InstanceID || member.Ready.SessionID != request.owner.SessionID ||
@@ -123,26 +141,25 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 	op *SnajpagentTeamScope, grant *snajpagentHistoryGrant, ready teamruntime.SnajpagentReadyMember, identity backend.Identity,
 	request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory, cursor backend.HistoryCursor,
 	selected *snajpagentPublicHistoryReader, checkScope func(context.Context) error,
-) {
-	member, qualified := s.qualifiedSnajpagentMemberStartup(op, ready, request, pinned)
+) error {
+	member, qualified := s.qualifiedSnajpagentMemberStartup(op, ready, request, pinned, true)
 	if !qualified {
-		http.NotFound(w, r)
-		return
+		if s.prefersSnajpagentPrimaryMemberDisplay(op, ready, request) && pinned.state.Startup != request.startup {
+			return history.ErrSourceLost
+		}
+		return errSnajpagentPublicHistoryOutsideScope
 	}
 	retained, err := openAdmittedSnajpagentReceipt(ctx, op.config.Scope, op.admit)
 	if err != nil {
-		http.NotFound(w, r)
-		return
+		return history.ErrSourceLost
 	}
 	defer retained.directory.Close()
 	if retained.facts.ReceiptSHA256 != grant.audience.receiptSHA256 {
-		http.NotFound(w, r)
-		return
+		return history.ErrSourceLost
 	}
 	bound, err := s.bindSnajpagentMemberStartupSource(ctx, op, ready, request, pinned, retained.receipt, member)
 	if err != nil {
-		http.NotFound(w, r)
-		return
+		return history.ErrSourceLost
 	}
 	startup, files := bound.startup, bound.files
 	ownerKey := snajpagentPublicHistoryOwnerKey(request.ref, grant.audience.receiptSHA256, request.owner,
@@ -152,19 +169,19 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 		OwnerSHA256: planDigest(ownerKey + "\x00" + inputdelivery.Digest(request.startup))}
 	display := snajpagentPublicHistoryReader{executable: request.reader, witness: witness}
 	if selected != nil && *selected != display {
-		http.NotFound(w, r)
-		return
+		return history.ErrSourceLost
 	}
 
 	store, err := op.Delivery(ctx)
-	if err != nil || requireSnajpagentMemberPublicInputs(ctx, store, request) != nil {
-		http.NotFound(w, r)
-		return
+	if err != nil {
+		return err
+	}
+	if err := requireSnajpagentMemberPublicInputs(ctx, store, request); err != nil {
+		return err
 	}
 	source, err := grant.helpers.PublicDisplaySource(bound.admission)
 	if err != nil {
-		http.NotFound(w, r)
-		return
+		return history.ErrSourceLost
 	}
 	var timing *snajpagentHistoryTiming
 	if cursor == "" {
@@ -176,8 +193,7 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 	reader, err := history.NewReader(history.View{Identity: identity, Conversation: request.ref, Status: "unknown", Watermark: pinned.bound},
 		source, cursorKey)
 	if err != nil {
-		http.NotFound(w, r)
-		return
+		return history.ErrSourceLost
 	}
 	observe := func(ctx context.Context) (sessionview.State, error) {
 		if err := checkScope(ctx); err != nil {
@@ -210,10 +226,9 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 	if err != nil {
 		if selected != nil && errors.Is(err, context.DeadlineExceeded) &&
 			s.retrySnajpagentMemberPage(r.Context(), w, grant, revision, proof, pinned.bound, observe) {
-			return
+			return nil
 		}
-		http.NotFound(w, r)
-		return
+		return err
 	}
 	page.ThreadID = identity.ScopeKey
 	recheck := func(ctx context.Context) error {
@@ -225,10 +240,31 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 			grant.memberTiming.remember(revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: proof})
 		}
 	}, &snajpagentMemberProjection{revision: revision, reader: display})
+	return nil
 }
 
 func requireSnajpagentMemberPublicInputs(ctx context.Context, store *inputdelivery.ManagedStore, request snajpagentProtectedSourceRequest) error {
-	return store.ReadDirect(ctx, request.ref.Session, func(row inputdelivery.ManagedAttempt) bool {
-		return row.Key.Member != request.ref.Member || row.Key.Conversation == request.ref.Incarnation && !row.InputIssued
+	issued := false
+	err := store.ReadDirect(ctx, request.ref.Session, func(row inputdelivery.ManagedAttempt) bool {
+		if row.Key.Member != request.ref.Member {
+			return true
+		}
+		if row.Key.Conversation != request.ref.Incarnation {
+			return false
+		}
+		if row.InputIssued {
+			if snajpagentMemberDirectIssuer(row) != request.owner {
+				return false
+			}
+			issued = true
+		}
+		return true
 	})
+	if err != nil {
+		return err
+	}
+	if issued {
+		return errSnajpagentMemberDirectIssued
+	}
+	return nil
 }

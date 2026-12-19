@@ -729,6 +729,33 @@ func testSnajpagentPublicMaskedInputsHTTP(t *testing.T, ref agentbackend.Convers
 	}
 }
 
+func TestSnajpagentPrimaryLeadDisplayScope(t *testing.T) {
+	installed := &SnajpagentNewServices{PairedWriter: &SnajpagentPairedWriter{PackageRoot: "/primary"},
+		RetainedPairedWriter: &SnajpagentPairedWriter{PackageRoot: "/retained"}}
+	s := &Server{}
+	s.config.SnajpagentNew = installed
+	lead := &snajpagentHistoryLead{}
+	lead.custody.Spec.Descriptor.AppStorePath = installed.PairedWriter.PackageRoot
+	lead.custody.Spec.Worker = supervisor.WorkerRequest{Member: "lead", Action: supervisor.WorkerStart,
+		FixedPrimarySelection: true, NativeTeamFallback: true, ConfigDigest: planDigest("fixture config")}
+	lead.receipt.Request = snajpagentNewRequest{Kind: "new", Profile: providerconfig.Gateway, Team: &snajpagentNewTeam{}}
+	lead.receipt.Snajpagent = snajpagentCreationIdentity{FixedPrimarySelection: true, NativeTeamFallback: true,
+		ConfigDigest: lead.custody.Spec.Worker.ConfigDigest}
+	plan := &snajpagentPlanPageSource{}
+	if !s.prefersSnajpagentPrimaryLeadDisplay(lead, plan) {
+		t.Fatal("original idle primary without Plan did not prefer masked display")
+	}
+	installed.CheckPlanTransfer = func(ctx context.Context) error { return ctx.Err() }
+	if s.prefersSnajpagentPrimaryLeadDisplay(lead, plan) {
+		t.Fatal("primary display preference displaced strict Plan coverage")
+	}
+	installed.CheckPlanTransfer = nil
+	lead.custody.Spec.Descriptor.AppStorePath = installed.RetainedPairedWriter.PackageRoot
+	if s.prefersSnajpagentPrimaryLeadDisplay(lead, plan) {
+		t.Fatal("idle retained writer received the primary preference")
+	}
+}
+
 func TestSnajpagentPublicHistoryReaderSelection(t *testing.T) {
 	ctx := t.Context()
 	ref := agentbackend.ConversationRef{
@@ -820,7 +847,7 @@ func TestSnajpagentPublicHistoryReaderSelection(t *testing.T) {
 		t.Fatalf("malformed strict result retried as public: %v", err)
 	}
 	strictErr = nil
-	page.tryWorkingPublic = true
+	page.tryPublicNewest = true
 	page.readPublic = func(backend.HistoryCursor) (backend.TranscriptPage, error) {
 		return backend.TranscriptPage{}, history.ErrSourceLost
 	}
@@ -833,7 +860,7 @@ func TestSnajpagentPublicHistoryReaderSelection(t *testing.T) {
 	if _, err := page.ReadPage(ctx, id, ""); err != nil || strictReads != 5 {
 		t.Fatalf("working prefix without public proof lost its strict projection: %v", err)
 	}
-	page.tryWorkingPublic = false
+	page.tryPublicNewest = false
 	page.readOrdinaryHold = func() (backend.TranscriptPage, error) {
 		return backend.TranscriptPage{}, errSnajpagentPublicHistoryOrdinaryPending
 	}

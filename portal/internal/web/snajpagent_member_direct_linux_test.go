@@ -592,6 +592,49 @@ func TestSnajpagentMemberDirectEvidence(t *testing.T) {
 	if err != nil || row.Validate(root.Workspace) != nil {
 		t.Fatalf("member attempt failed validation: %v", err)
 	}
+	t.Run("issued input distinct from a crossed or failed inventory", func(t *testing.T) {
+		ctx, state := t.Context(), t.TempDir()
+		if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedProvisionPath(state, root.Workspace)), 0700); err != nil {
+			t.Fatal(err)
+		}
+		store, err := inputdelivery.ProvisionManaged(ctx, state, inputdelivery.ManagedProvisionScope{
+			WorkspaceName: "fixture", Workspace: root.Workspace, StoreVersion: 2,
+		}, func(_ context.Context, run func() error) error { return run() },
+			func(ctx context.Context, _ inputdelivery.ManagedProvisionScope) error { return ctx.Err() })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close(context.WithoutCancel(ctx))
+		reserved := delivery.reservation(row.Claim.RequestID, 1)
+		save := func(before *inputdelivery.ManagedAttempt, value inputdelivery.ManagedAttempt) {
+			t.Helper()
+			if won, err := store.CAS(ctx, before, value, func(ctx context.Context, _ inputdelivery.ManagedAttempt) error { return ctx.Err() }); err != nil || !won {
+				t.Fatalf("synthetic member attempt update: %v", err)
+			}
+		}
+		save(nil, reserved)
+		request := snajpagentProtectedSourceRequest{ref: target, owner: issuer}
+		if err := requireSnajpagentMemberPublicInputs(ctx, store, request); err != nil {
+			t.Fatalf("unissued reservation retired public display: %v", err)
+		}
+		issued := reserved
+		issued.InputIssued = true
+		save(&reserved, issued)
+		if err := requireSnajpagentMemberPublicInputs(ctx, store, request); !errors.Is(err, errSnajpagentMemberDirectIssued) {
+			t.Fatalf("exact member issue was not distinguished: %v", err)
+		}
+		request.owner.StartTicks++
+		if err := requireSnajpagentMemberPublicInputs(ctx, store, request); !errors.Is(err, inputdelivery.ErrInvalid) ||
+			errors.Is(err, errSnajpagentMemberDirectIssued) {
+			t.Fatalf("crossed owner retired the display: %v", err)
+		}
+		request.owner = issuer
+		request.ref.Incarnation = planDigest("different incarnation")
+		if err := requireSnajpagentMemberPublicInputs(ctx, store, request); !errors.Is(err, inputdelivery.ErrInvalid) ||
+			errors.Is(err, errSnajpagentMemberDirectIssued) {
+			t.Fatalf("crossed conversation retired the display: %v", err)
+		}
+	})
 	seal := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
 		Owner: issuer, Sequence: 7, End: 880, SHA256: strings.Repeat("4", 64)}}
 	writers := sessionlaunch.WriterContinuity{Owner: issuer, FirstOwner: issuer,

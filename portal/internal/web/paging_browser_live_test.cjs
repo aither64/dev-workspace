@@ -2359,15 +2359,24 @@ async function checkProtectedMemberIRC(page, baseURL, slug) {
     const {member, cursor} = selected(route.request());
     const involved = member === "implementer0";
     if (cursor) {
-      assert.equal(cursor, "older-participant");
       assert.equal(involved, true);
       olderReads++;
+      if (cursor === "older-participant-2") {
+        return route.fulfill({status: 503, headers: {"X-Workspace-History-Retry": "1"}, json: {}});
+      }
+      assert.equal(cursor, "older-participant");
     }
-    const entries = involved ? cursor ? [participant(29)] : [participant(38), participant(40)] : [];
-    const hasOlder = involved && !cursor;
-    return route.fulfill({headers: projection ? {"X-Workspace-History-Projection": projection} : {},
+    const reading = involved ? projection : "public-v1";
+    const strict = reading === "strict-v1";
+    const turnId = "2".repeat(32);
+    const entries = strict ? [
+      {kind: "userMessage", itemId: "event/101/input_received", text: "Fixture Direct input", turnId, turnStatus: "completed"},
+      {kind: "agentMessage", itemId: `${"3".repeat(32)}/0`, text: "Fixture Direct reply", turnId, turnStatus: "completed"},
+    ] : involved ? cursor ? [participant(29)] : [participant(38), participant(40)] : [];
+    const hasOlder = involved && !strict;
+    return route.fulfill({headers: reading ? {"X-Workspace-History-Projection": reading} : {},
       json: {member, transcript: {threadId: scopes[member], status: "unknown", entries, hasOlder,
-        olderCursor: hasOlder ? "older-participant" : null}}});
+        olderCursor: hasOlder ? cursor ? "older-participant-2" : "older-participant" : null}}});
   });
   await page.route("**/team-stats?**", route => {
     const {member} = selected(route.request());
@@ -2407,6 +2416,18 @@ async function checkProtectedMemberIRC(page, baseURL, slug) {
   await expect(rows.filter({hasText: "Shared content 40"})).toHaveCount(1);
   await expect(rows.filter({hasText: "Shared content 39"})).toHaveCount(1);
   assert.ok(routeLog.some(input => input.action === "irc-read" && input.irc.route));
+
+  await filter("Messages").click();
+  await older.click();
+  const retryHistory = page.locator("#repair-history");
+  await expect(retryHistory).toBeVisible();
+  projection = "strict-v1";
+  await retryHistory.click();
+  await expect(rows).toHaveText(["Fixture Direct input", "Fixture Direct reply"]);
+  await expect(older).toBeHidden();
+  assert.equal(olderReads, 2);
+  await filter("Team").click();
+  await expect(rows).toHaveCount(10);
 
   await picker.selectOption("implementer1");
   await filter("Messages").click();

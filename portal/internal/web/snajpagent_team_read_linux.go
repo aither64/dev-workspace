@@ -101,6 +101,7 @@ type snajpagentMemberHistorySample struct {
 	timing  *snajpagentHistoryTiming
 	proof   snajpagentMemberHistoryProof
 	display *snajpagentPublicHistoryReader
+	strict  bool
 }
 
 type snajpagentMemberHistoryTiming struct {
@@ -116,9 +117,13 @@ func (timing *snajpagentMemberHistoryTiming) remember(revision uint64, scope str
 		return
 	}
 	current := timing.samples[scope]
+	if !sample.proof.matchesSelection(current.display) {
+		return
+	}
 	prior := current.timing
 	if prior == nil || (sample.timing.owner == prior.owner && timingBoundAdvances(sample.timing.bound, prior.bound)) {
 		sample.display = current.display
+		sample.strict = current.strict
 		timing.samples[scope] = sample
 	} else if prior.owner == sample.timing.owner && prior.bound == sample.timing.bound &&
 		current.display == nil && sample.proof.matchesSelection(nil) {
@@ -152,11 +157,31 @@ func (timing *snajpagentMemberHistoryTiming) selectDisplay(revision uint64, scop
 		return false
 	}
 	current := timing.samples[scope]
+	if current.strict {
+		return false
+	}
 	if current.display != nil {
 		return *current.display == display
 	}
 	current.display = &display
 	timing.samples[scope] = current
+	return true
+}
+
+func (timing *snajpagentMemberHistoryTiming) selectStrict(revision uint64, scope string, prior *snajpagentPublicHistoryReader) bool {
+	timing.mu.Lock()
+	defer timing.mu.Unlock()
+	if !timing.acceptRevision(revision) {
+		return false
+	}
+	current := timing.samples[scope]
+	if current.strict {
+		return true
+	}
+	if (current.display == nil) != (prior == nil) || prior != nil && *current.display != *prior {
+		return false
+	}
+	timing.samples[scope] = snajpagentMemberHistorySample{strict: true}
 	return true
 }
 
@@ -184,6 +209,8 @@ func (timing *snajpagentMemberHistoryTiming) load(revision uint64, scope string)
 type snajpagentMemberProjection struct {
 	revision uint64
 	reader   snajpagentPublicHistoryReader
+	strict   bool
+	prior    *snajpagentPublicHistoryReader
 }
 
 func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.ResponseWriter, grant *snajpagentHistoryGrant,
@@ -210,10 +237,17 @@ func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.Respons
 			if err := check(ctx); err != nil {
 				return err
 			}
-			if !grant.memberTiming.selectDisplay(display.revision, page.ThreadID, display.reader) {
-				return history.ErrSourceLost
+			if display.strict {
+				if !grant.memberTiming.selectStrict(display.revision, page.ThreadID, display.prior) {
+					return history.ErrSourceLost
+				}
+				w.Header().Set(snajpagentPublicHistoryHeader, snajpagentStrictHistoryVersion)
+			} else {
+				if !grant.memberTiming.selectDisplay(display.revision, page.ThreadID, display.reader) {
+					return history.ErrSourceLost
+				}
+				w.Header().Set(snajpagentPublicHistoryHeader, snajpagentPublicHistoryVersion)
 			}
-			w.Header().Set(snajpagentPublicHistoryHeader, snajpagentPublicHistoryVersion)
 			return nil
 		}
 	}
@@ -359,12 +393,47 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 		}
 		request.reader = reader
 	}
+	checkScope := func(ctx context.Context) error {
+		if err := op.Check(ctx); err != nil {
+			return err
+		}
+		if request.reader != "" {
+			current, err := services.openReader(ctx, request.executable)
+			if err != nil || current != request.reader {
+				return history.ErrSourceLost
+			}
+		}
+		return nil
+	}
 	revision := op.Roster.Revision
-	selected := grant.memberTiming.load(revision, identity.ScopeKey).display
-	if selected != nil {
-		// The display path independently checks for issued input. The strict
-		// source is only used to open the existing owner pin in this case.
-		request.memberDirect = nil
+	selection := grant.memberTiming.load(revision, identity.ScopeKey)
+	primary := s.prefersSnajpagentPrimaryMemberDisplay(op, ready, request)
+	prefer := primary && cursor == "" && !selection.strict
+	issued := false
+	if selection.display != nil || prefer {
+		publicRequest := request
+		// The qualified display path proves its own input inventory. Keep the
+		// original callback for an independently pinned strict fallback.
+		publicRequest.memberDirect = nil
+		err := func() error {
+			pinned, err := services.open(ctx, grant.helpers, publicRequest)
+			if err != nil || pinned.source == nil || pinned.recheck == nil || pinned.close == nil {
+				return history.ErrSourceLost
+			}
+			defer pinned.close()
+			return s.serveSnajpagentMemberPublicHistory(ctx, w, r, op, grant, ready, identity,
+				publicRequest, pinned, cursor, selection.display, checkScope)
+		}()
+		if err == nil {
+			return
+		}
+		issued = prefer && errors.Is(err, errSnajpagentMemberDirectIssued)
+		outside := prefer && selection.display == nil && (errors.Is(err, errSnajpagentPublicHistoryOutsideScope) ||
+			errors.Is(err, history.ErrProtectedUnsupported))
+		if !issued && !outside {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	pinned, err := services.open(ctx, grant.helpers, request)
 	if err != nil || pinned.source == nil || pinned.recheck == nil || pinned.close == nil {
@@ -386,26 +455,12 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 		http.NotFound(w, r)
 		return
 	}
-	checkScope := func(ctx context.Context) error {
-		if err := op.Check(ctx); err != nil {
-			return err
-		}
-		if request.reader != "" {
-			current, err := services.openReader(ctx, request.executable)
-			if err != nil || current != request.reader {
-				return history.ErrSourceLost
-			}
-		}
-		return nil
-	}
 	proof := snajpagentMemberHistoryProof{identity: identity, reader: request.reader, cursorKey: cursorKey, snapshot: pinned.snapshot}
-	if selected != nil {
-		s.serveSnajpagentMemberPublicHistory(ctx, w, r, op, grant, ready, identity, request, pinned, cursor, selected, checkScope)
-		return
-	}
 	page, err := reader.ReadPage(ctx, identity, cursor)
-	if cursor == "" && errors.Is(err, history.ErrProtectedUnsupported) {
-		s.serveSnajpagentMemberPublicHistory(ctx, w, r, op, grant, ready, identity, request, pinned, cursor, nil, checkScope)
+	if cursor == "" && !prefer && !selection.strict && errors.Is(err, history.ErrProtectedUnsupported) {
+		if err := s.serveSnajpagentMemberPublicHistory(ctx, w, r, op, grant, ready, identity, request, pinned, cursor, nil, checkScope); err != nil {
+			http.NotFound(w, r)
+		}
 		return
 	}
 	if err != nil {
@@ -433,7 +488,8 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 	var observed sessionview.State
 	captionAdded := false
 	recheck := func(ctx context.Context) error {
-		if grant.memberTiming.load(revision, identity.ScopeKey).display != nil {
+		if current := grant.memberTiming.load(revision, identity.ScopeKey).display; current != nil &&
+			(!issued || selection.display == nil || *current != *selection.display) {
 			return history.ErrSourceLost
 		}
 		if err := checkScope(ctx); err != nil {
@@ -462,11 +518,15 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 			}
 		}
 	}
+	var projection *snajpagentMemberProjection
+	if cursor == "" && (issued || selection.strict) {
+		projection = &snajpagentMemberProjection{revision: revision, strict: true, prior: selection.display}
+	}
 	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, addCaption, func() {
 		if timing != nil {
-			grant.memberTiming.remember(op.Roster.Revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: proof})
+			grant.memberTiming.remember(revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: proof})
 		}
-	}, nil)
+	}, projection)
 }
 
 func snajpagentOptionalMemberRead(ctx context.Context) (context.Context, context.CancelFunc) {

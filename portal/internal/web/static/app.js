@@ -4963,15 +4963,19 @@
            !Number.isFinite(Date.parse(timestamp))))) throw new Error("Conversation backend is unavailable");
       const projection = result[protectedHistoryProjection];
       const projected = projection === "public-v1";
+      const strict = projection === "strict-v1" && !cursor;
       if (result.entries.some(entry => entry?.kind === "tool" && !normalizeTool(entry, projected))) throw changedHistory;
       if (selected) {
         if (result.entries.some(entry => entry?.kind === "teamMessage" ? !projected || !participantEntry(entry) :
             projected && (entry?.kind === "userMessage" || !validPublicEntry(entry))) ||
-            projection != null && (!projected || result.entries.length > 100 ||
-              new Set(result.entries.map(entry => entry.itemId)).size !== result.entries.length)) throw changedHistory;
+            projection != null && ((!projected && !strict) || result.entries.length > 100 ||
+              new Set(result.entries.map(entry => entry.itemId)).size !== result.entries.length) ||
+            strict && (!turns || result.assistantPreview !== undefined || result.hasOlder !== (result.olderCursor != null) ||
+              !validTurnEntries(result.entries.filter(entry => !provisionalInput(entry) && !openToolEntry(entry)), result.threadId))) {
+          throw changedHistory;
+        }
         return result;
       }
-      const strict = projection === "strict-v1" && !cursor;
       const active = result.status === "active" && turns;
       const firstActiveInput = active && !cursor && !result.hasOlder && provisionalInput(result.entries[0]) &&
         result.entries.slice(1).every(openToolEntry);
@@ -5453,9 +5457,10 @@
           const newest = await readPage(read.signal);
           if (!isCurrent()) return;
           read.signal.throwIfAborted();
-          if (newest[protectedHistoryProjection] === "public-v1") {
+          const projection = newest[protectedHistoryProjection];
+          if (projection === "public-v1" || publicHistory && projection === "strict-v1") {
             if (publicHistory && newestGeneration !== requestedGeneration) return;
-            if (!publicHistory) invalidateHistoryOffer();
+            if (publicHistory !== (projection === "public-v1")) invalidateHistoryOffer();
             // Publishing the new reader retires this Older read, but keeps the selected member.
             applyPage(newest, () => member === retryMember, "newest");
           }

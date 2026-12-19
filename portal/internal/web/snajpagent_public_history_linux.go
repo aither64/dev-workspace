@@ -100,6 +100,16 @@ const (
 	snajpagentPublicObjectiveStartup
 )
 
+func (s *Server) prefersSnajpagentPrimaryLeadDisplay(lead *snajpagentHistoryLead, plan *snajpagentPlanPageSource) bool {
+	installed := s.config.SnajpagentNew
+	worker, request := lead.custody.Spec.Worker, lead.receipt.Request
+	return installed.isPrimaryHistoryWriter(lead.custody.Spec.Descriptor.AppStorePath) &&
+		(plan == nil || installed.CheckPlanSame == nil && installed.CheckPlanTransfer == nil) &&
+		request.Kind == "new" && request.WholeFork == nil && len(request.InitialInput.AttachmentIDs) == 0 &&
+		request.InitialInput.PrivateInputSHA256 == "" && worker.Action == supervisor.WorkerStart &&
+		worker.ManagedResume.IsZero() && !worker.PrimaryDaybreak && snajpagentFixedGatewayFallback(worker, lead.receipt)
+}
+
 func (s *Server) snajpagentPublicHistoryWitness(ctx context.Context, lead *snajpagentHistoryLead,
 	pinned snajpagentPinnedHistory, selected *snajpagentPublicHistoryReader,
 ) (snajpagentPublicHistoryWitness, error) {

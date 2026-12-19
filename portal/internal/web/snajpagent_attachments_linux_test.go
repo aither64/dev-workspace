@@ -1116,7 +1116,7 @@ func checkProtectedAttachmentHistorySettlement(t *testing.T, f *protectedDirectH
 		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
 			currentReader := grant.publicReader.Load()
 			page := &snajpagentProtectedHistoryPage{Reader: strict, ctx: ctx, paging: true, turns: true,
-				preferPublic: currentReader == selected, tryWorkingPublic: true,
+				preferPublic: currentReader == selected, tryPublicNewest: true,
 				publish: func(bool, *backend.TranscriptPage) error { return nil }}
 			page.readPublic = func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
 				attached := make(map[uint64]inputdelivery.ManagedAttempt)
