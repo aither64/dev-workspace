@@ -282,7 +282,8 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	installed := f.server.config.SnajpagentNew
 	installed.ManagedSessionV1 = true
 	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
-	if scenario == "renewable-fifo" || scenario == "composer" {
+	switch scenario {
+	case "renewable-fifo", "composer", "layout-queue-receipt-first", "layout-queue-history-first":
 		enableSnajpagentSendLookupRenewal(f, true)
 	}
 	portal := f.server.Handler()
