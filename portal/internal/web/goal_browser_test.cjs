@@ -1077,7 +1077,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
       };
       let finishFirstObjective;
       let objectiveFailures = 0, denyObjective = false, staleObjective = false;
-      let optionalFieldReply;
+      let optionalFieldReply, replyToGoalMutation, replyToGoalPage;
       let unauthorizedObjective = "", respondToUnauthorizedObjective;
       let directoryFailure = false, goalScope = "goal-revision", nextGoalPage = null;
       let idle = false, auto = false, working = true, selection = {revision: "settings-revision", providerId: "pool", inherited: false,
@@ -1126,9 +1126,10 @@ test("protected Settings and goal placement matches the session workflow", {skip
             if (retireGoals) return route.fulfill({status: 404, json: {code: "conversation_scope_retired"}});
             if (method === "POST") {
               goals.push(request.postDataJSON());
-              const {id} = goals.at(-1);
-              rows = rows.map(row => row.id === id ? {...row, status: "paused"} : row);
-              goalScope = "goal-after-pause";
+              const {id, action} = goals.at(-1);
+              if (replyToGoalMutation) return replyToGoalMutation(route, {id, action});
+              rows = rows.map(row => row.id === id ? {...row, status: action === "resume" ? "active" : "paused"} : row);
+              goalScope = `goal-after-${action}`;
               return route.fulfill({json: {id, scope: goalScope}});
             }
             reads.push(url.searchParams);
@@ -1170,6 +1171,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
               directoryFailure = false;
               return route.fulfill({status: 503, json: {code: "goal_unavailable"}});
             }
+            if (replyToGoalPage) return replyToGoalPage(route);
             return route.fulfill({json: {scope: goalScope, goals: rows, next: nextGoalPage}});
           default:
             return route.fulfill({status: 409, json: {error: "Fixture observation unavailable"}});
@@ -1222,6 +1224,9 @@ test("protected Settings and goal placement matches the session workflow", {skip
       const goalDialog = page.getByRole("dialog", {name: "Goals"});
       const objective = page.locator("#goal-objective");
       const saved = goalDialog.locator(".codex-saved-goals");
+      const savedToggle = saved.locator("summary");
+      const blockedToggle = goalDialog.locator(".codex-goal-field summary");
+      const readIDs = start => reads.slice(start).map(query => query.get("id"));
       const goalStatus = goalDialog.locator("#goal-status");
       await expect(goalDialog.getByRole("combobox", {name: "Goal", exact: true})).toHaveCount(0);
       await expect(goalDialog.getByRole("button", {name: "Show field", includeHidden: true})).toHaveCount(0);
@@ -1245,21 +1250,19 @@ test("protected Settings and goal placement matches the session workflow", {skip
       const beforeBlockedSibling = reads.length;
       await page.locator("#message-form #goal-strip").click();
       await expect(objective).toHaveText(otherObjective);
-      await expect(saved.getByRole("button", {name: archivedObjective, exact: true})).toBeVisible();
-      await expect(saved.getByText("Complete", {exact: true})).toBeVisible();
-      assert.equal(await saved.evaluate(section => {
-        const before = element => Boolean(element.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING);
-        return before(document.getElementById("goal-details")) &&
-          before(document.querySelector(".codex-goal-field-actions")) &&
-          before(document.getElementById("goal-resume")) &&
-          before(document.getElementById("goal-clear")) &&
-          !before(document.getElementById("goal-close"));
-      }), true);
-      assert.deepEqual(reads.slice(beforeBlockedSibling).map(query => query.get("id")),
-        [null, secondID, archivedID]);
+      await expect(savedToggle).toBeVisible();
+      await expect(blockedToggle).toBeVisible();
+      await expect(saved.getByRole("button", {name: archivedObjective, exact: true})).toBeHidden();
+      await expect(goalDialog.getByRole("button", {name: "Blocker", exact: true})).toBeHidden();
+      assert.deepEqual(readIDs(beforeBlockedSibling), [null, secondID]);
+      assert.equal(await goalDialog.locator(".dialog-actions:visible").count(), 1);
       if (process.env.PORTAL_GOAL_SCREENSHOTS) await goalDialog.screenshot({
         path: path.join(process.env.PORTAL_GOAL_SCREENSHOTS, `blocked-sibling-${width}.png`), animations: "disabled",
       });
+      await savedToggle.click();
+      await expect(saved.getByRole("button", {name: archivedObjective, exact: true})).toBeVisible();
+      await expect(saved.getByText("Complete", {exact: true})).toBeVisible();
+      assert.deepEqual(readIDs(beforeBlockedSibling), [null, secondID, archivedID]);
       await page.locator("#goal-close").click();
       rows = [{...second, parent: null}];
       objectiveFailures = 1;
@@ -1273,6 +1276,16 @@ test("protected Settings and goal placement matches the session workflow", {skip
       if (process.env.PORTAL_GOAL_SCREENSHOTS) await goalDialog.screenshot({
         path: path.join(process.env.PORTAL_GOAL_SCREENSHOTS, `sole-blocked-${width}.png`), animations: "disabled",
       });
+      await page.locator("#goal-close").click();
+
+      rows = [{...second, id: archivedID, status: "completed", parent: null}];
+      const beforeHistorical = reads.length;
+      await page.locator("#message-form #goal-strip").click();
+      await expect(objective).toHaveText(archivedObjective);
+      await expect(goalDialog.locator("#goal-state")).toHaveText("Complete");
+      await expect(saved).toBeHidden();
+      await expect(goalDialog.locator("#goal-resume")).toBeHidden();
+      assert.deepEqual(readIDs(beforeHistorical), [null, archivedID]);
       await page.locator("#goal-close").click();
 
       rows = [{...second, id: archivedID, status: "completed", parent: null},
@@ -1313,6 +1326,8 @@ test("protected Settings and goal placement matches the session workflow", {skip
       const beforeCurrent = reads.length;
       await page.locator("#message-form #goal-strip").click();
       await expect(objective).toHaveText(currentObjective);
+      assert.deepEqual(readIDs(beforeCurrent), [null, goalID]);
+      await savedToggle.click();
       await expect(saved.getByRole("button", {name: otherObjective, exact: true})).toBeVisible();
       await saved.getByRole("button", {name: otherObjective, exact: true}).click();
       await expect(objective).toHaveText(otherObjective);
@@ -1325,12 +1340,15 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await expect(goalDialog).not.toContainText(secondID);
       const blocker = goalDialog.getByRole("button", {name: "Blocker", exact: true});
       const waiting = goalDialog.getByRole("button", {name: "Waiting for", exact: true});
-      const reloadGoals = goalDialog.getByRole("button", {name: "Reload goals", exact: true});
+      const reloadGoals = goalDialog.getByRole("button", {name: "Reload goals", exact: true, includeHidden: true});
+      await expect(reloadGoals).toHaveCount(0);
+      await blockedToggle.click();
       const closeGoals = goalDialog.locator("#goal-close");
-      const fieldValue = page.locator("#goal-dialog .codex-goal-field > p.goal-text");
+      const fieldValue = page.locator("#goal-dialog .codex-goal-field details > p.goal-text");
       const heldField = async (control, field, response = ({scope, id, field}) => ({
         json: {scope, id, field, value: "Late fixture value"},
-      })) => {
+      }), refresh = false) => {
+        if (!await control.isVisible()) await blockedToggle.click();
         const before = reads.length, release = Promise.withResolvers(), finished = Promise.withResolvers();
         optionalFieldReply = async (route, selection) => {
           await release.promise;
@@ -1352,7 +1370,8 @@ test("protected Settings and goal placement matches the session workflow", {skip
           if (!interrupted && error) throw error;
           optionalFieldReply = undefined;
           await page.clock.runFor(250);
-          assert.deepEqual(reads.slice(before).map(query => Object.fromEntries(query)), [requested]);
+          const observed = reads.slice(before).map(query => Object.fromEntries(query));
+          assert.deepEqual(refresh ? observed.slice(0, 1) : observed, [requested]);
         };
       };
       for (const [control, field, makeReply, feedback, text] of [
@@ -1360,7 +1379,6 @@ test("protected Settings and goal placement matches the session workflow", {skip
         [waiting, "wait_for", proof => ({json: {...proof, value: null}}), "No value."],
         [waiting, "wait_for", proof => ({json: {...proof, value: "operator"}}), "", "operator"],
         [blocker, "blocker", () => ({status: 503, json: {code: "goal_unavailable"}}), "Couldn’t load the goal field."],
-        [waiting, "wait_for", () => ({status: 404, json: {code: "goal_missing"}}), "This goal is no longer available."],
         [blocker, "blocker", proof => ({json: proof}), "Couldn’t load the goal field."],
         [waiting, "wait_for", proof => ({json: {...proof, scope: "foreign-page", value: "Crossed fixture value"}}), "Couldn’t load the goal field."],
       ]) {
@@ -1424,27 +1442,139 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await saved.getByRole("button", {name: currentObjective, exact: true}).click();
       await expect(objective).toHaveText(currentObjective);
       await expect(pause).toBeEnabled();
-      objectiveFailures = 2;
+      await savedToggle.click();
+      working = false;
+      await advanceActivity();
+      const beforePause = reads.length;
       await pause.click();
-      await expect(resume).toBeDisabled();
-      await expect(goalStatus).toHaveText("Couldn’t load the objective.");
-      await expect(objective).toBeHidden();
-      await expect(goalDialog.locator("#goal-details").locator("dd").first()).toHaveText("Paused");
-      await expect(goalDialog).not.toContainText("Hidden diagnostic");
-      assert.deepEqual(goals, [{action: "pause", id: goalID, scope: "goal-revision"}]);
-      await reloadGoals.click();
+      await expect(goalDialog.locator("#goal-state")).toHaveText("Paused");
       await expect(objective).toHaveText(currentObjective);
-      await page.locator("#goal-close").click();
-      rows = [rows.find(row => row.id === goalID)];
+      await expect(resume).toBeEnabled();
+      assert.deepEqual(readIDs(beforePause), [null, goalID]);
+      assert.deepEqual(goals, [{action: "pause", id: goalID, scope: "goal-revision"}]);
+
+      // Hold both the write and the later readback. The confirmed objective
+      // and status stay mounted while duplicate actions are fenced.
+      const write = Promise.withResolvers(), readback = Promise.withResolvers();
+      replyToGoalMutation = async (route, {id}) => {
+        await write.promise;
+        goalScope = "goal-after-resume";
+        rows = rows.map(row => row.id === id ? {...row, status: "active"} : row);
+        return route.fulfill({json: {id, scope: goalScope}});
+      };
+      replyToGoalPage = async route => {
+        await readback.promise;
+        return route.fulfill({json: {scope: goalScope, goals: rows, next: null}});
+      };
+      const beforeResume = reads.length;
+      await resume.focus();
+      await page.keyboard.press("Enter");
+      await expect.poll(() => goals.length).toBe(2);
+      await expect(resume).toBeDisabled();
+      await resume.dispatchEvent("click");
+      await expect(objective).toHaveText(currentObjective);
+      await expect(goalDialog.locator("#goal-state")).toHaveText("Paused");
+      await expect(goalStatus).not.toContainText("Goal resumed.");
+      write.resolve();
+      await expect.poll(() => reads.length).toBe(beforeResume + 1);
+      await expect(objective).toHaveText(currentObjective);
+      await expect(goalDialog.locator("#goal-state")).toHaveText("Paused");
+      readback.resolve();
+      await expect(goalStatus).toHaveText("Goal resumed.");
+      await expect(goalDialog.locator("#goal-state")).toHaveText("Active");
+      await expect(objective).toHaveText(currentObjective);
+      await expect(pause).toBeEnabled();
+      await expect(goalDialog.locator("#goal-title")).toBeFocused();
+      assert.deepEqual(readIDs(beforeResume), [null, goalID]);
+      assert.deepEqual(goals.at(-1), {action: "resume", id: goalID, scope: "goal-after-pause"});
+      assert.equal(goals.length, 2);
+      replyToGoalMutation = replyToGoalPage = undefined;
+      await expect(reloadGoals).toHaveCount(0);
+
+      await closeGoals.click();
+      rows = [{...first, status: "paused"}];
+      await page.locator("#message-form #goal-strip").click();
+      await expect(objective).toHaveText(currentObjective);
+      await expect(resume).toBeEnabled();
+      const beforeLimited = reads.length;
+      replyToGoalMutation = (route, {id}) => {
+        goalScope = "goal-stays-limited";
+        rows = [{...first, status: "budget_limited"}];
+        return route.fulfill({json: {id, scope: goalScope}});
+      };
+      await resume.click();
+      await expect(goalStatus).toHaveText("The goal could not be activated. Check its current status and budget.");
+      await expect(goalDialog.locator("#goal-state")).toHaveText("Goal budget reached");
+      await expect(objective).toHaveText(currentObjective);
+      await expect(resume).toBeEnabled();
+      assert.deepEqual(readIDs(beforeLimited), [null, goalID]);
+
+      await closeGoals.click();
+      rows = [{...first, status: "paused"}];
+      await page.locator("#message-form #goal-strip").click();
+      await expect(objective).toHaveText(currentObjective);
+      await expect(resume).toBeEnabled();
+      // Lose the response after an external replacement. Read back once and
+      // require an explicit choice before acting on the new goal.
+      const beforeLost = reads.length;
+      replyToGoalMutation = async route => {
+        goalScope = "new-goal-after-lost-reply";
+        rows = [{...second, parent: null}];
+        return route.abort("connectionreset");
+      };
+      await resume.click();
+      await expect(goalStatus).toHaveText("Could not confirm the change. Review the current goal before trying again.");
+      await expect(objective).toBeHidden();
+      await expect(resume).toBeHidden();
+      await expect(saved.getByRole("button", {name: otherObjective, exact: true})).toBeVisible();
+      assert.deepEqual(readIDs(beforeLost), [null, secondID]);
+      assert.deepEqual(goals.at(-1), {action: "resume", id: goalID, scope: "goal-stays-limited"});
+      assert.equal(goals.length, 4);
+      await saved.getByRole("button", {name: otherObjective, exact: true}).click();
+      await expect(objective).toHaveText(otherObjective);
+      await expect(resume).toBeEnabled();
+      replyToGoalMutation = undefined;
+
+      await edit.click();
+      await draft.fill("Keep this fixture draft");
+      await goalDialog.locator("#goal-budget-mode").selectOption("custom");
+      const draftBudget = goalDialog.locator("#goal-budget-draft");
+      await draftBudget.fill("140000");
+      const editScope = goalScope, beforeEdit = reads.length;
+      replyToGoalMutation = route => {
+        goalScope = "new-edit-base";
+        return route.fulfill({status: 409, json: {code: "goal_stale"}});
+      };
+      await save.click();
+      await expect(goalStatus).toContainText("changed");
+      await expect(edit).toBeEnabled();
+      await expect(draft).toHaveValue("Keep this fixture draft");
+      await expect(draftBudget).toHaveValue("140000");
+      await expect(save).toBeDisabled();
+      await goalDialog.locator("#goal-edit-form").evaluate(form => form.requestSubmit());
+      assert.equal(goals.length, 5);
+      assert.deepEqual(readIDs(beforeEdit), [null, secondID]);
+      assert.deepEqual(goals.at(-1), {
+        action: "edit", id: secondID, scope: editScope, objective: "Keep this fixture draft", tokenBudget: 140000,
+      });
+      await edit.click();
+      await expect(save).toBeEnabled();
+      await expect(draft).toHaveValue("Keep this fixture draft");
+      await expect(draftBudget).toHaveValue("140000");
+      assert.deepEqual(Object.fromEntries(reads.at(-1)), {view: "directory", scope: goalScope, id: secondID, field: "objective"});
+      await goalDialog.locator("#goal-edit-cancel").click();
+      replyToGoalMutation = undefined;
+
+      await closeGoals.click();
+      rows = [{...first, status: "paused"}];
+      const beforeStale = reads.length;
       staleObjective = true;
       await page.locator("#message-form #goal-strip").click();
-      await expect(goalStatus).toHaveText("The goal list changed.");
-      await expect(objective).toBeHidden();
-      await reloadGoals.click();
       await expect(objective).toHaveText(currentObjective);
+      assert.deepEqual(readIDs(beforeStale), [null, goalID, null, goalID]);
       assert.equal(reads.at(-1).get("scope"), goalScope);
-      assert.equal(reads.at(-1).get("id"), goalID);
-      await page.locator("#goal-close").click();
+      await expect(reloadGoals).toHaveCount(0);
+      await closeGoals.click();
       denyObjective = true;
       await page.locator("#message-form #goal-strip").click();
       await expect(blocker).toBeHidden();
@@ -1457,7 +1587,9 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await page.locator("#message-form #goal-strip").click();
       await expect(goalStatus).toHaveText("Couldn’t load the goal.");
       await expect(objective).toBeHidden();
-      await reloadGoals.click();
+      await expect(reloadGoals).toHaveCount(0);
+      await closeGoals.click();
+      await page.locator("#message-form #goal-strip").click();
       await expect(goalStatus).toHaveText("No goal set");
       await expect(objective).toBeHidden();
       await page.locator("#goal-close").click();
@@ -1487,6 +1619,8 @@ test("protected Settings and goal placement matches the session workflow", {skip
       const beforeUnauthorized = reads.length;
       await page.locator("#message-form #goal-strip").click();
       await expect(objective).toHaveText(currentObjective);
+      assert.deepEqual(readIDs(beforeUnauthorized), [null, goalID]);
+      await savedToggle.click();
       await expect.poll(() => typeof respondToUnauthorizedObjective).toBe("function");
       respondToUnauthorizedObjective();
       await expect(saved.getByRole("status")).toHaveText("Couldn’t load the objectives.");
@@ -1512,15 +1646,15 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await expect(fieldValue).toHaveText("");
       await openBlocked();
 
+      const beforeStaleField = reads.length;
       const finishStaleField = await heldField(blocker, "blocker", () => {
         goalScope = "new-optional-field-scope";
         return {status: 409, json: {code: "goal_stale"}};
-      });
+      }, true);
       await finishStaleField();
-      await expect(goalStatus).toHaveText("The goal list changed.");
-      await expect(objective).toBeHidden();
-      await reloadGoals.click();
+      await expect.poll(() => readIDs(beforeStaleField)).toEqual([secondID, null, secondID]);
       await expect(objective).toHaveText(otherObjective);
+      await expect(reloadGoals).toHaveCount(0);
       assert.deepEqual(Object.fromEntries(reads.at(-1)), {view: "directory", scope: goalScope, id: secondID, field: "objective"});
 
       const finishDeniedField = await heldField(waiting, "wait_for", () => ({
@@ -1533,7 +1667,13 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await expect(waiting).toBeHidden();
       await expect(fieldValue).toHaveText("");
       await expect(goalDialog).not.toContainText("Hidden diagnostic");
-      assert.deepEqual(goals, [{action: "pause", id: goalID, scope: "goal-revision"}]);
+      assert.deepEqual(goals, [
+        {action: "pause", id: goalID, scope: "goal-revision"},
+        {action: "resume", id: goalID, scope: "goal-after-pause"},
+        {action: "resume", id: goalID, scope: "goal-after-resume"},
+        {action: "resume", id: goalID, scope: "goal-stays-limited"},
+        {action: "edit", id: secondID, scope: "new-goal-after-lost-reply", objective: "Keep this fixture draft", tokenBudget: 140000},
+      ]);
 
       await page.goto(`${baseURL}/parity-fixture/?mode=readonly`);
       await expect(summary).toHaveText("fixed-model · high");
