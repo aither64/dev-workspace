@@ -1077,9 +1077,9 @@ test("protected Settings and goal placement matches the session workflow", {skip
       };
       let finishFirstObjective;
       let objectiveFailures = 0, denyObjective = false, staleObjective = false;
-      let optionalFieldReply, replyToGoalMutation, replyToGoalPage;
+      let optionalFieldReply, replyToGoalMutation, replyToGoalPage, replyToObjective;
       let unauthorizedObjective = "", respondToUnauthorizedObjective;
-      let directoryFailure = false, goalScope = "goal-revision", nextGoalPage = null;
+      let directoryFailures = 0, goalScope = "goal-revision", nextGoalPage = null;
       let idle = false, auto = false, working = true, selection = {revision: "settings-revision", providerId: "pool", inherited: false,
         defaultProviderId: "", model: "primary-model", reasoningEffort: "high", choices: [{id: "pool", label: "Gateway"}]};
       const currentObjective = "Verify the fixture <img src=x>", otherObjective = "Check retained work";
@@ -1165,10 +1165,11 @@ test("protected Settings and goal placement matches the session workflow", {skip
                 return route.fulfill({status: 503, json: {code: "goal_unavailable", error: "Hidden diagnostic"}});
               }
               const value = id === goalID ? currentObjective : id === secondID ? otherObjective : archivedObjective;
+              if (replyToObjective) return replyToObjective(route, {scope, id, field, value});
               return route.fulfill({json: {scope, id, field, value}});
             }
-            if (directoryFailure) {
-              directoryFailure = false;
+            if (directoryFailures > 0) {
+              directoryFailures--;
               return route.fulfill({status: 503, json: {code: "goal_unavailable"}});
             }
             if (replyToGoalPage) return replyToGoalPage(route);
@@ -1543,6 +1544,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
       const editScope = goalScope, beforeEdit = reads.length;
       replyToGoalMutation = route => {
         goalScope = "new-edit-base";
+        directoryFailures = 2;
         return route.fulfill({status: 409, json: {code: "goal_stale"}});
       };
       await save.click();
@@ -1553,17 +1555,84 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await expect(save).toBeDisabled();
       await goalDialog.locator("#goal-edit-form").evaluate(form => form.requestSubmit());
       assert.equal(goals.length, 5);
-      assert.deepEqual(readIDs(beforeEdit), [null, secondID]);
+      assert.deepEqual(readIDs(beforeEdit), [null, null]);
       assert.deepEqual(goals.at(-1), {
         action: "edit", id: secondID, scope: editScope, objective: "Keep this fixture draft", tokenBudget: 140000,
       });
+      // Use Edit to check the same goal again. One typed failure can be
+      // retried, but Save needs the new page and the separately proved base.
+      const beforeEditRecovery = reads.length;
+      directoryFailures = 1;
       await edit.click();
       await expect(save).toBeEnabled();
       await expect(draft).toHaveValue("Keep this fixture draft");
       await expect(draftBudget).toHaveValue("140000");
+      assert.deepEqual(readIDs(beforeEditRecovery), [null, null, secondID]);
       assert.deepEqual(Object.fromEntries(reads.at(-1)), {view: "directory", scope: goalScope, id: secondID, field: "objective"});
+      assert.equal(goals.length, 5);
+      await closeGoals.click();
+      await page.locator("#message-form #goal-strip").click();
+      await expect(draft).toHaveValue("Keep this fixture draft");
+      await expect(draftBudget).toHaveValue("140000");
+      await expect(edit).toBeEnabled();
+      await expect(save).toBeDisabled();
       await goalDialog.locator("#goal-edit-cancel").click();
+      await expect(draft).toHaveValue("");
       replyToGoalMutation = undefined;
+
+      await closeGoals.click();
+      rows = [first, second];
+      const oldEditScope = goalScope;
+      await page.locator("#message-form #goal-strip").click();
+      await expect(objective).toHaveText(currentObjective);
+      await expect(edit).toBeEnabled();
+
+      // A stale sibling reply invalidates the directory while Edit's separate
+      // objective request is still in flight. Its delayed old proof cannot
+      // install an edit base, even after the refresh of the same selected ID.
+      const siblingHeld = Promise.withResolvers(), editHeld = Promise.withResolvers();
+      const releaseSibling = Promise.withResolvers(), releaseEdit = Promise.withResolvers();
+      const lateEditFinished = Promise.withResolvers();
+      replyToObjective = async (route, proof) => {
+        if (proof.scope !== oldEditScope) return route.fulfill({json: proof});
+        if (proof.id === secondID) {
+          siblingHeld.resolve();
+          await releaseSibling.promise;
+          goalScope = "new-sibling-revision";
+          return route.fulfill({status: 409, json: {code: "goal_stale"}});
+        }
+        editHeld.resolve();
+        await releaseEdit.promise;
+        try {
+          await route.fulfill({json: {...proof, value: "Late old edit objective"}});
+        } catch {
+          // The browser is allowed to cancel the obsolete field request.
+        } finally {
+          lateEditFinished.resolve();
+        }
+      };
+      const beforeSiblingRace = reads.length;
+      await savedToggle.click();
+      await siblingHeld.promise;
+      await edit.click();
+      await editHeld.promise;
+      releaseSibling.resolve();
+      try {
+        await expect.poll(() => readIDs(beforeSiblingRace)).toEqual([secondID, goalID, null, goalID, secondID]);
+        await expect(edit).toBeEnabled();
+        await expect(goalDialog.locator("#goal-edit-form")).toBeHidden();
+      } finally {
+        releaseEdit.resolve();
+      }
+      await lateEditFinished.promise;
+      await expect(draft).toHaveValue("");
+      await expect(goalDialog).not.toContainText("Late old edit objective");
+      await edit.click();
+      await expect(draft).toHaveValue(currentObjective);
+      assert.deepEqual(Object.fromEntries(reads.at(-1)), {view: "directory", scope: goalScope, id: goalID, field: "objective"});
+      assert.equal(goals.length, 5);
+      await goalDialog.locator("#goal-edit-cancel").click();
+      replyToObjective = undefined;
 
       await closeGoals.click();
       rows = [{...first, status: "paused"}];
@@ -1583,7 +1652,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await page.locator("#goal-close").click();
       await expect(objective).toHaveText("");
       rows = [];
-      directoryFailure = true;
+      directoryFailures = 1;
       await page.locator("#message-form #goal-strip").click();
       await expect(goalStatus).toHaveText("Couldn’t load the goal.");
       await expect(objective).toBeHidden();
