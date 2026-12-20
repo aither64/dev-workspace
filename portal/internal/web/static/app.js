@@ -1080,30 +1080,49 @@
   const mountProtectedTranscriptViewport = ({page, browser, transcript, entries, queuePanel, newOutput, getView, current, onIntent}) => {
     let inputUntil = 0, touchY = null, scrollbar = null;
     const active = () => current() && transcript.clientHeight > 0;
-    const rows = () => [...entries.children].filter(row => row.dataset.transcriptEntryKey);
     const resetInput = () => { inputUntil = 0; touchY = null; scrollbar = null; };
     const remember = () => {
       if (!active()) return;
       const view = getView();
-      const row = !view.follows && firstVisibleTranscriptRow(transcript, rows());
       view.top = transcript.scrollTop;
-      view.anchor = row ? {key: row.dataset.transcriptEntryKey,
-        offset: row.getBoundingClientRect().top - transcript.getBoundingClientRect().top} : null;
+      view.anchors = [];
+      if (view.follows) return;
+      const bounds = transcript.getBoundingClientRect();
+      for (const row of entries.children) {
+        const key = row.dataset.transcriptEntryKey;
+        if (!key) continue;
+        const rect = row.getBoundingClientRect();
+        if (rect.top >= bounds.bottom) break;
+        if (rect.bottom > bounds.top) view.anchors.push({key, offset: rect.top - bounds.top});
+      }
     };
     const position = top => {
       if (!active()) return;
-      transcript.scrollTop = top;
+      const destination = Math.max(0, Math.min(top, transcript.scrollHeight - transcript.clientHeight));
+      if (transcript.scrollTop !== destination) transcript.scrollTop = destination;
       getView().top = transcript.scrollTop;
+      return destination === top;
     };
     const follow = () => position(transcript.scrollHeight);
     const restore = () => {
       if (!active()) return;
       const view = getView();
       if (view.follows) { follow(); return; }
-      const row = view.anchor && rows().find(row => row.dataset.transcriptEntryKey === view.anchor.key);
-      if (row) position(transcript.scrollTop + row.getBoundingClientRect().top -
-        transcript.getBoundingClientRect().top - view.anchor.offset);
-      else { position(view.top); remember(); }
+      if (view.anchors?.length) {
+        const rows = new Map([...entries.children].map(row => [row.dataset.transcriptEntryKey, row]));
+        for (const {key, offset} of view.anchors) {
+          const row = rows.get(key);
+          if (!row) continue;
+          const restored = position(transcript.scrollTop + row.getBoundingClientRect().top -
+            transcript.getBoundingClientRect().top - offset);
+          // Keep the intended offset if resizing clamped it. Otherwise retain
+          // the rows visible now for the next withdrawal or resize.
+          if (restored) remember();
+          return;
+        }
+      }
+      position(view.top);
+      remember();
     };
     const pauseFollowing = () => {
       if (!active()) return;
@@ -1146,7 +1165,7 @@
     });
     browser.addEventListener("pointercancel", event => { if (event.pointerId === scrollbar) resetInput(); });
     browser.addEventListener("blur", resetInput);
-    transcript.addEventListener("scroll", () => {
+    const captureScroll = () => {
       if (!active()) return;
       const view = getView(), top = transcript.scrollTop;
       const bottom = Math.max(0, transcript.scrollHeight - transcript.clientHeight);
@@ -1157,11 +1176,12 @@
       if (view.follows) view.unread = false;
       remember();
       onIntent();
-    }, {passive: true});
+    };
+    transcript.addEventListener("scroll", captureScroll, {passive: true});
     newOutput?.addEventListener("click", () => {
       if (!active()) return;
       resetInput();
-      Object.assign(getView(), {follows: true, unread: false, anchor: null});
+      Object.assign(getView(), {follows: true, unread: false, anchors: []});
       follow();
       onIntent();
     });
@@ -1171,7 +1191,7 @@
       resize.observe(entries);
       if (queuePanel) resize.observe(queuePanel);
     }
-    return {follow, position, remember, restore, resetInput, pauseFollowing};
+    return {captureScroll, restore, resetInput, pauseFollowing};
   };
   const refreshLegacyTranscriptView = (container, view, follow, render, messageList = container) => {
     const disclosures = captureTranscriptDisclosureState(messageList);
@@ -5408,7 +5428,7 @@
       composer?.update();
       sourceWarning();
       renderedPage = false;
-      for (const view of [...views.values(), allView]) Object.assign(view, {top: 0, follows: true, unread: false, anchor: null});
+      for (const view of [...views.values(), allView]) Object.assign(view, {top: 0, follows: true, unread: false, anchors: []});
       updateOutput();
     };
     const showConnectionLoss = (message, retry) => {
@@ -5888,7 +5908,7 @@
     const withdrawRoomPage = () => {
       if (!roomPage) return;
       discardRoom();
-      renderRows(new Set(), false);
+      paintRows();
       renderHistoryControls();
       sourceWarning();
     };
@@ -5954,7 +5974,7 @@
               recheckNewest = true;
               before = 0;
               roomRechecking = Boolean(roomPage);
-              if (roomRechecking) renderRows(new Set(), false);
+              if (roomRechecking) paintRows();
             }
           }
         }
@@ -5991,11 +6011,6 @@
         const changed = new Set(next.filter(({key, entry}) => previous.get(key)?.text !== entry.text ||
           previous.get(key)?.communication.from !== entry.communication.from).map(row => row.key));
         const first = roomPage === null;
-        const anchor = transcript && firstVisibleTranscriptRow(transcript, [...entries.children].filter(row => {
-          const key = row.dataset.transcriptEntryKey;
-          return key && (!replacingPage || !previous.has(key) || rows.has(key));
-        }));
-        const offset = anchor?.getBoundingClientRect().top;
         const nextBefore = result.more ? result.before : 0;
         const lastSeen = roomRows.at(-1)?.sequence || 0;
         // If Newest has moved past the retained window, page back from its
@@ -6012,18 +6027,12 @@
           const view = views.get(name);
           if (!first && !before && changed.size && view && !view.follows) view.unread = true;
         }
-        renderRows(changed, false);
-        if (!before && !(olderPage && replacingPage) && (views.get(filter) || allView).follows) follow();
-        else if (anchor) {
-          const retained = anchor.isConnected ? anchor : [...entries.children].find(node =>
-            node.dataset.transcriptEntryKey === anchor.dataset.transcriptEntryKey);
-          if (retained) viewport?.position(transcript.scrollTop + retained.getBoundingClientRect().top - offset);
-        }
+        paintRows(changed);
       } catch (_) {
         if (!current()) return;
         discardRoom();
         roomStatus = roomUnavailable;
-        renderRows(new Set(), false);
+        paintRows();
       } finally {
         read.finish();
         if (roomRead === read) {
@@ -6047,7 +6056,7 @@
           if (historyStale) removeSourceRows(sessionRows);
           sessionRows = []; sessionRead = "";
         }
-        if (!retired) renderRows(new Set(), false);
+        if (!retired) paintRows();
         renderHistoryControls();
         sourceWarning();
       });
@@ -6066,88 +6075,124 @@
       getView: activeView, current: () => historyVisible && currentHistoryScope() && !historyLost,
       onIntent: updateOutput,
     });
-    const follow = () => viewport?.follow();
+    const mountedRows = new WeakMap();
+    const contentWithoutTimestamp = ({timestamp, timestampApproximate, ...content}) => JSON.stringify(content);
     const renderRows = (changed, reset) => {
       if (historyStale) return;
-      const current = new Map([...entries.children].filter(node => node.dataset.transcriptEntryKey)
-        .map(node => [node.dataset.transcriptEntryKey, node]));
+      const current = new Map(), separators = new Map();
+      if (!reset) {
+        for (const node of entries.children) {
+          if (node.dataset.transcriptEntryKey) current.set(node.dataset.transcriptEntryKey, node);
+          if (node.dataset.transcriptDateKey) separators.set(node.dataset.transcriptDateKey, node);
+        }
+      }
       const knownHistory = [...history.rows, ...workingRows()];
       const historyRows = filter === "team" || filter === "sessions" ? [] : knownHistory.filter(({entry}) => visible(entry));
       const visibleSessions = showSessions() ? sessionRows : [];
       const participants = new Set(historyRows.filter(({entry}) => entry.kind === "teamMessage").map(({entry}) => entry.itemId));
       const sharedRoom = showRoom() ? roomRows.filter(({key}) => !participants.has(key)) : [];
       const visibleRows = [...historyRows, ...sharedRoom, ...visibleSessions];
-      const separators = new Map([...entries.children].filter(node => node.dataset.transcriptDateKey)
-        .map(node => [node.dataset.transcriptDateKey, node]));
-      let lastDate = "", dateOccurrence = 0;
+      const dateOccurrences = new Map();
+      let lastDate = "";
       const nodes = [];
       for (const [index, {entry, key}] of visibleRows.entries()) {
-        const timestamp = index < historyRows.length ? assets.formatTranscriptTimestamp?.(entry) : undefined;
+        const source = index < historyRows.length ? "history" :
+          index < historyRows.length + sharedRoom.length ? "room" : "session";
+        const existing = current.get(key);
+        const prior = mountedRows.get(existing);
+        const sameSource = prior?.source === source;
+        const sameTime = sameSource && prior.entry.timestamp === entry.timestamp &&
+          (prior.entry.timestampApproximate === true) === (entry.timestampApproximate === true);
+        const timestamp = source === "history" ?
+          (sameTime ? prior.timestamp : assets.formatTranscriptTimestamp?.(entry)) : undefined;
         if (timestamp?.dateKey && timestamp.dateKey !== lastDate) {
           lastDate = timestamp.dateKey;
-          const dateKey = `${timestamp.dateKey}:${dateOccurrence++}`;
-          const separator = separators.get(dateKey) || page.createElement("div");
-          separator.dataset.transcriptDateKey = dateKey;
-          separator.className = "transcript-date";
+          const occurrence = dateOccurrences.get(lastDate) || 0;
+          dateOccurrences.set(lastDate, occurrence + 1);
+          const dateKey = `${lastDate}:${occurrence}`;
+          let separator = separators.get(dateKey);
+          if (!separator) {
+            separator = page.createElement("div");
+            separator.dataset.transcriptDateKey = dateKey;
+            separator.className = "transcript-date";
+          }
           if (separator.textContent !== timestamp.dateLabel) separator.textContent = timestamp.dateLabel;
           nodes.push(separator);
         }
-        const existing = current.get(key);
-        const inert = roomRechecking && index >= historyRows.length && index < historyRows.length + sharedRoom.length;
-        if (!reset && existing && !changed.has(key)) {
-          if (existing.inert !== inert) existing.inert = inert;
-          nodes.push(existing);
-          continue;
-        }
-        const message = page.createElement("div");
-        if (inert) message.inert = true;
-        const presentation = transcriptEntryPresentation(entry);
-        const tool = entry.kind === "tool" ? toolPresentation(entry) : null;
-        message.className = `message ${presentation.kind}`;
-        message.dataset.transcriptEntryKey = key;
-        if (presentation.team || presentation.session) {
-          const label = page.createElement("div");
-          label.className = presentation.session ? "message-session-label" : "message-team-label";
-          label.textContent = presentation.label;
-          message.append(label, page.createTextNode(entry.text));
-          if (presentation.session) {
-            const status = page.createElement("p");
-            status.className = "muted message-session-delivery";
-            status.textContent = entry.sessionDelivery;
-            message.append(status);
+        const reusable = sameSource && (!changed.has(key) || source === "history" && !sameTime &&
+          contentWithoutTimestamp(prior.entry) === contentWithoutTimestamp(entry));
+        let message = existing, mounted = prior;
+        if (!reusable) {
+          message = page.createElement("div");
+          const presentation = transcriptEntryPresentation(entry);
+          const tool = entry.kind === "tool" ? toolPresentation(entry) : null;
+          message.className = `message ${presentation.kind}`;
+          message.dataset.transcriptEntryKey = key;
+          if (presentation.team || presentation.session) {
+            const label = page.createElement("div");
+            label.className = presentation.session ? "message-session-label" : "message-team-label";
+            label.textContent = presentation.label;
+            message.append(label, page.createTextNode(entry.text));
+            if (presentation.session) {
+              const status = page.createElement("p");
+              status.className = "muted message-session-delivery";
+              status.textContent = entry.sessionDelivery;
+              message.append(status);
+            }
+          } else {
+            const activity = tool && assets.createTranscriptActivity?.(tool);
+            if (activity) {
+              const disclosure = activity.querySelector(".codex-activity-details");
+              if (disclosure) bindToolExpansion(disclosure, entry.itemId);
+              message.append(activity);
+            } else renderMessageMarkdown(message, {html: entry.html, text: entry.text});
           }
-        } else {
-          const activity = tool && assets.createTranscriptActivity?.(tool);
-          if (activity) {
-            const disclosure = activity.querySelector(".codex-activity-details");
-            if (disclosure) bindToolExpansion(disclosure, entry.itemId);
-            message.append(activity);
-          } else renderMessageMarkdown(message, {html: entry.html, text: entry.text});
+          wrapPlainMessageText(message, entry);
+          if (turns && entry.attachments?.length) message.append(assets.renderAttachments(entry.attachments));
+          const footer = page.createElement("div");
+          footer.className = "message-footer";
+          footer.append(assets.createTranscriptCopyButton(tool ?
+            {...tool, kind: entry.kind, text: tool.activity.status} : entry));
+          message.append(footer);
+          mounted = {source, footer, time: null};
+          mountedRows.set(message, mounted);
         }
-        wrapPlainMessageText(message, entry);
-        if (turns && entry.attachments?.length) message.append(assets.renderAttachments(entry.attachments));
-        const footer = page.createElement("div");
-        footer.className = "message-footer";
-        footer.append(assets.createTranscriptCopyButton(tool ?
-          {...tool, kind: entry.kind, text: tool.activity.status} : entry));
-        if (timestamp?.dateTime) {
-          const time = page.createElement("time");
-          time.className = "message-time";
-          updateTranscriptTimestamp(time, timestamp);
-          footer.append(time);
+        const inert = roomRechecking && source === "room";
+        if (message.inert !== inert) message.inert = inert;
+        if (!reusable || !sameTime) {
+          if (timestamp?.dateTime) {
+            if (!mounted.time) {
+              mounted.time = page.createElement("time");
+              mounted.time.className = "message-time";
+              mounted.footer.append(mounted.time);
+            }
+            updateTranscriptTimestamp(mounted.time, timestamp);
+          } else if (mounted.time) {
+            mounted.time.remove();
+            mounted.time = null;
+          }
         }
-        message.append(footer);
+        mounted.entry = entry;
+        mounted.timestamp = timestamp;
         nodes.push(message);
       }
-      if (nodes.length !== entries.children.length || nodes.some((node, i) => entries.children[i] !== node)) {
-        entries.replaceChildren(...nodes);
-      }
+      const keep = new Set(nodes);
+      for (const node of [...entries.children]) if (!keep.has(node)) node.remove();
+      nodes.forEach((node, index) => {
+        if (entries.children[index] !== node) entries.insertBefore(node, entries.children[index] || null);
+      });
       composer?.reconcileVisible(historyRows, workingCaption?.entry, knownHistory);
+    };
+    const paintRows = (changed = new Set()) => {
+      // The response can arrive before the browser dispatches a queued scroll event.
+      viewport?.captureScroll();
+      renderRows(changed, false);
+      viewport?.restore();
     };
     const clearWorkingCaption = () => {
       if (!workingCaption) return;
       workingCaption = null;
-      renderRows(new Set(), false);
+      paintRows();
     };
     const restoreView = () => {
       viewport?.resetInput();
@@ -6156,6 +6201,7 @@
     };
     const selectFilter = button => {
       if (historyStale || button.dataset.transcriptFilter === filter) return;
+      viewport?.captureScroll();
       viewport?.resetInput();
       filter = button.dataset.transcriptFilter;
       for (const control of filters) {
@@ -6190,9 +6236,7 @@
         const view = views.get(name);
         if (changed.size && view && !view.follows) view.unread = true;
       }
-      renderRows(changed, false);
-      if (!historyStale && (views.get(filter) || allView).follows) follow();
-      else viewport?.restore();
+      paintRows(changed);
       sourceWarning();
       updateOutput();
     });
@@ -6226,16 +6270,11 @@
         const open = new Set([...captions, ...tools]);
         result = {...result, entries: result.entries.filter(entry => !open.has(entry))};
       }
-      const view = activeView(), previousRows = transcript && (kind !== "newest" || !view.follows) ?
-        [...entries.children].filter(row => row.dataset.transcriptEntryKey) : [];
-      const savedAnchor = !view.follows && view.anchor &&
-        previousRows.find(row => row.dataset.transcriptEntryKey === view.anchor.key);
-      let anchor = savedAnchor || (previousRows.length ? firstVisibleTranscriptRow(transcript, previousRows) : null);
-      const offset = savedAnchor ? view.anchor.offset :
-        anchor ? anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top : 0;
+      viewport?.captureScroll();
       const replacing = switching || rejoiningHistory;
-      const anchorID = replacing && anchor ?
-        history.rows.find(row => row.key === anchor.dataset.transcriptEntryKey)?.entry.itemId : "";
+      const savedViews = replacing ? [...views.values(), allView].filter(view => view.anchors?.length) : [];
+      const previousKeys = savedViews.length ?
+        new Map(history.rows.map(({entry, key}) => [key, entry.itemId])) : null;
       if (replacing) {
         // Cursors belong to their original reader and scope. Replace the
         // displayed snapshot once a current Newest has passed validation.
@@ -6284,6 +6323,13 @@
       threadID = result.threadId;
       const {changed, reset} = kind === "older" ? history.applyOlder(result) :
         kind === "repair" ? history.applyRepair(result) : history.applyNewest(result);
+      if (previousKeys) {
+        const nextKeys = new Map(history.rows.map(({entry, key}) => [entry.itemId, key]));
+        for (const view of savedViews) {
+          view.anchors = view.anchors.map(({key, offset}) =>
+            ({key: previousKeys.has(key) ? nextKeys.get(previousKeys.get(key)) : key, offset})).filter(({key}) => key);
+        }
+      }
       if (switching) publicHistory = projected;
       if (kind === "newest") {
         const previous = new Map(workingToolRows.map(row => [row.key, row.entry]));
@@ -6309,16 +6355,14 @@
         queueView?.resumePreviews();
         composer?.observeNewest([...result.entries, ...tools, ...captions]);
       }
-      renderRows(changed, reset);
+      renderRows(changed, reset || replacing);
       if (kind === "newest") {
         renderedPage = true;
         if (restoreScroll) {
           if (forkOpen && wholeFork) forkOpen.disabled = false;
-          restoreView();
+          viewport?.resetInput();
           restoreScroll = false;
         }
-        else if ((views.get(filter) || allView).follows) follow();
-        else updateOutput();
       }
       if (kind === "newest") {
         const leadStatusChanged = !member && result.status !== newestStatus;
@@ -6345,15 +6389,8 @@
         if (!member && (reset || changed.size)) protectedSettings?.refresh();
       }
       renderHistoryControls();
-      if (anchorID) {
-        const row = history.rows.find(({entry}) => entry.itemId === anchorID);
-        anchor = row && [...entries.children].find(node => node.dataset.transcriptEntryKey === row.key);
-      }
-      if (anchor?.isConnected) {
-        viewport?.position(transcript.scrollTop +
-          anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top - offset);
-        if (!view.follows) viewport?.remember();
-      } else if (!view.follows) viewport?.restore();
+      viewport?.restore();
+      updateOutput();
     };
     const pageCursor = kind => kind === "older" ? history.olderCursor : history.repairCursor;
     const readEarlier = async kind => {

@@ -271,6 +271,7 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     get firstChild() { return this.childNodes[0] ?? null; }
     get children() { return this.childNodes.filter(node => node instanceof Element); }
     get isConnected() { return this.parentNode !== null && this.parentNode !== undefined; }
+    getBoundingClientRect() { return this.parentNode?.childRect?.(this) ?? {top: 0, bottom: 0}; }
     get textContent() { return this.childNodes.map(node => node.textContent).join(""); }
     set textContent(value) { this.replaceChildren(...(value ? [{nodeType: 3, textContent: value}] : [])); }
     append(...nodes) {
@@ -279,6 +280,14 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
         node.parentNode = this;
         this.childNodes.push(node);
       }
+    }
+    insertBefore(node, reference) {
+      if (node === reference) return;
+      node.remove();
+      const index = reference === null ? this.childNodes.length : this.childNodes.indexOf(reference);
+      assert(index >= 0);
+      node.parentNode = this;
+      this.childNodes.splice(index, 0, node);
     }
     replaceChildren(...nodes) {
       for (const child of this.childNodes) child.parentNode = null;
@@ -512,7 +521,8 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       let invalid = false;
       const unverifiedText = "Unverified invalid timestamp payload";
       const rowHeight = 20;
-      const viewport = Object.assign(new Element(), {clientHeight: 2 * rowHeight, getBoundingClientRect: () => ({top: 0})});
+      const viewport = Object.assign(new Element(), {clientHeight: 2 * rowHeight,
+        getBoundingClientRect: () => ({top: 0, bottom: 2 * rowHeight})});
       const fixture = mountedPaging(cursor => new Response(JSON.stringify(cursor ? privatePage(older) :
         privatePage(invalid ? [{...newest[0], timestamp: null, text: unverifiedText}, newest[1]] : newest, "old")), {
         headers: {
@@ -530,16 +540,14 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       assert.equal(answer.children.at(-1).children.length, 1, "missing time must stay absent");
       // The viewport starts partway through the separator above the message.
       viewport.scrollTop = 5;
-      for (const row of mounted.children) {
-        row.getBoundingClientRect = () => {
-          const top = mounted.children.indexOf(row) * rowHeight - viewport.scrollTop;
-          return {top, bottom: top + rowHeight};
-        };
-      }
+      mounted.childRect = row => {
+        const top = mounted.children.indexOf(row) * rowHeight - viewport.scrollTop;
+        return {top, bottom: top + rowHeight};
+      };
       const messageTop = message.getBoundingClientRect().top;
       fixture.elements["load-older"].dispatchEvent(new Event("click"));
       await settle();
-      assert.equal(separator.isConnected, false, "the cross-day prepend must replace the old separator");
+      assert.equal(mounted.children[3], separator, "the cross-day prepend must keep the original separator mounted");
       assert.equal(message.getBoundingClientRect().top, messageTop, "cross-day Older moved the visible message");
       assert.equal(mounted.children[0].textContent, conversationAssets.formatTranscriptTimestamp(older[0]).dateLabel);
       assert.equal(mounted.children[1].children.at(-1).children.at(-1).dateTime, older[0].timestamp);
