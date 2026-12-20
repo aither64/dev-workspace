@@ -179,10 +179,18 @@ test("protected composer checks the original delivery once and fences its result
     const issued = new Map(issuedFirst ? [[id, saved]] : []);
     const existing = mount({values: order, issued, draft: "", binding: "f".repeat(64), reload, originalD, opener});
     await tick();
-    assert.equal(existing.requests.length, count);
+    const fresh = existing.requests.filter(request => request.body.retry === false);
+    assert.equal(fresh.length, count);
+    if (issuedFirst) {
+      // Reload may already have started the passive lookup of the issued row.
+      for (const {body, headers} of existing.requests) {
+        assert.deepEqual(body, {message, clientUserMessageId: id, retry: true});
+        assert.equal(headers["X-Workspace-Send-Renewal"], "1");
+      }
+    } else assert.equal(existing.requests.length, count);
     if (count) {
-      assert.deepEqual(existing.requests[0].body, {message, clientUserMessageId: id, retry: false});
-      existing.requests[0].resolve(receipt(saved));
+      assert.deepEqual(fresh[0].body, {message, clientUserMessageId: id, retry: false});
+      fresh[0].resolve(receipt(saved));
       await tick();
     }
   }

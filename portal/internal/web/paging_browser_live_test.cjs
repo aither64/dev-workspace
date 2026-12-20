@@ -271,7 +271,7 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
     await draft.fill(value);
     await page.getByRole("button", {name: label, exact: true}).click();
     await expect(preview).toHaveText(value);
-    await expect(receipt).toHaveText(value);
+    await expect(receipt.locator(".muted")).toHaveText("Sending…");
     await expect(check).toBeHidden();
   };
   await expect(rows).toHaveText([text]);
@@ -344,10 +344,14 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
   };
   entries.push(incoming(16, "Keep <redacted:secret> private", "steering_added"));
   await release(raw, 4);
+  // The next dispatch can cancel the receipt's Newest request. Refresh
+  // after that dispatch is held so the transcript assertions see the reply.
+  await refreshNewest();
   await expect(rows.last()).toContainText("redacted:secret");
   await expect(receipt.filter({hasText: raw})).toHaveCount(0);
   entries.push(incoming(20, nextSteer, "steering_added"));
   await release(nextSteer, 5);
+  await refreshNewest();
   await expect(rows.last()).toHaveText(nextSteer);
   await expect(receipt.filter({hasText: nextSteer})).toHaveCount(0);
 
@@ -1152,6 +1156,259 @@ async function checkProtectedRenewableSend(page, baseURL, slug) {
   await expect(receipts.filter({hasText: "Later waiting input"})).toHaveAttribute("data-receipt-state", "waiting");
   await expect(draft).toHaveValue("Independent editing draft");
   console.log("Mounted renewable FIFO keeps Direct waiting and droppable through timer work, then sends on a fresh idle offer");
+}
+
+async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
+  const url = `${baseURL}/${slug}/`, threadId = "a".repeat(32), owner = "b".repeat(64);
+  const firstText = "Original synthetic automatic input", secondText = "Later synthetic waiting input";
+  const rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier input"}];
+  const calls = [];
+  const initialOffer = "c".repeat(64), renewedOffer = "d".repeat(64);
+  let offer = initialOffer, currentOwner = owner;
+  const realNavigation = ["legacy", "owner"].includes(scenario);
+  page.setDefaultTimeout(7500);
+  // Use real navigation timing for the original-D compatibility witness.
+  if (!realNavigation) await page.clock.install();
+  if (scenario === "drop") await page.addInitScript(() => {
+    const fetchOriginal = window.fetch;
+    window.fetch = (input, options) => {
+      if (String(input).endsWith("/message") && JSON.parse(options.body).retry) {
+        window.fixtureLookupAbort = options.signal;
+        return fetchOriginal(input, {...options, signal: undefined});
+      }
+      return fetchOriginal(input, options);
+    };
+  });
+  await page.route(url, async route => {
+    const response = await route.fetch({ignoreHTTPSErrors: true});
+    const html = (await response.text()).replace(/<meta name="protected-conversation-binding"[^>]*>/, "")
+      .replace("</head>", `<meta name="protected-conversation-binding" content="${currentOwner}"${scenario === "legacy" ? " data-original-previous-primary" : ""}></head>`);
+    await route.fulfill({response, body: html});
+  });
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/activity", route => route.fulfill({json: {threadId, observedAtMs: Date.now(), currentState: "idle"}}));
+  await page.route("**/thread/page**", route => route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
+    ...(offer ? {"X-Workspace-Send-Frontier": offer} : {})}, json: {threadId, status: "idle", entries: rows, hasOlder: false}}));
+  await page.route("**/message", async route => {
+    const request = route.request(), body = request.postDataJSON(), headers = request.headers();
+    const reply = Promise.withResolvers();
+    calls.push({body, selection: headers["x-workspace-send-frontier"], scope: headers["x-workspace-conversation-scope"],
+      renewal: headers["x-workspace-send-renewal"], reply: reply.resolve});
+    const response = await reply.promise;
+    if (response) await route.fulfill(response).catch(() => {});
+    else await route.abort().catch(() => {});
+  });
+  const draft = page.locator("#message-form textarea"), send = page.locator("#message-send");
+  const pending = page.locator(pendingRow), card = text => pending.filter({hasText: text});
+  const capture = async text => { await draft.fill(text); await send.click(); await expect(draft).toHaveValue(""); };
+  const next = async position => {
+    if (!realNavigation) {
+      for (let elapsed = 0; calls.length <= position && elapsed < 9; elapsed++) await page.clock.fastForward(1000);
+    }
+    await expect.poll(() => calls.length).toBe(position + 1);
+    return calls[position];
+  };
+  const noManualCheck = () => expect(page.getByRole("button", {name: "Check delivery", exact: true})).toHaveCount(0);
+  const lookup = (call, original) => {
+    assert.deepEqual(call.body, {...original.body, retry: true});
+    assert.equal(call.selection, original.selection);
+    assert.equal(call.scope, original.scope);
+    assert.equal(call.renewal, "1");
+  };
+  const pendingReply = call => call.reply({status: 409, json: {code: "message_pending", pending: true,
+    delivery: call.body.delivery || "", clientUserMessageId: call.body.clientUserMessageId}});
+  const acceptReply = (call, sequence) => call.reply({status: 202, headers: {"X-Workspace-Input-Event": `event/${sequence}/input_received`},
+    json: {clientUserMessageId: call.body.clientUserMessageId, turnId: "", steered: false}});
+  const publishRow = (text, sequence) => rows.push({itemId: `event/${sequence}/input_received`, kind: "userMessage", text});
+  const refresh = async () => {
+    await page.evaluate(() => dispatchEvent(new Event("online")));
+    if (!realNavigation) await page.clock.fastForward(500);
+  };
+
+  await page.goto(url);
+  await expect(page.locator("#transcript .message.user")).toHaveCount(1);
+  await capture(firstText);
+  const original = await next(0);
+  assert.equal(original.body.retry, false);
+  if (scenario === "legacy") {
+    await capture(secondText);
+    await expect(card(secondText)).toHaveAttribute("data-receipt-state", "waiting");
+    const waitingId = await page.evaluate(({id, owner, firstText, secondText, initialOffer}) => {
+      const prefix = `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}`;
+      const key = `${prefix}.unresolved.${id}`;
+      if (sessionStorage.getItem(key) === null) throw new Error("Missing durable first attempt");
+      const order = JSON.parse(sessionStorage.getItem(`${prefix}.order`));
+      const waiting = order.entries.find(row => row.message === secondText);
+      // Reload the v171 form of the exact attempt while its original POST is lost.
+      sessionStorage.setItem(key, JSON.stringify({id, message: firstText, selection: initialOffer}));
+      sessionStorage.setItem(`${prefix}.order`, JSON.stringify({schema: 1,
+        entries: [{id: waiting.id, message: secondText, action: "send", attachmentIds: [], state: "waiting"}],
+        waitingOwners: {[waiting.id]: owner}}));
+      return waiting.id;
+    }, {id: original.body.clientUserMessageId, owner, firstText, secondText, initialOffer});
+    offer = "";
+    await page.reload();
+    original.reply(null);
+    assert.equal(await page.evaluate(() => performance.getEntriesByType("navigation")[0].type), "reload");
+    const firstCheck = await next(1);
+    lookup(firstCheck, original);
+    await expect(card(firstText)).toContainText("Sending…");
+    await noManualCheck();
+    firstCheck.reply({status: 409, json: {error: "Message delivery could not be confirmed.",
+      code: "message_delivery_unknown", notSent: false}});
+    const failedCheck = await next(2);
+    lookup(failedCheck, original);
+    failedCheck.reply(null);
+    const absence = await next(3);
+    lookup(absence, original);
+    assert.equal(calls.filter(call => !call.body.retry).length, 1);
+    await expect(card(secondText)).toHaveAttribute("data-receipt-state", "waiting");
+    absence.reply({status: 503, headers: {"X-Workspace-Send-Renewal": "1"},
+      json: {code: "message_not_sent", notSent: true, retryable: true}});
+    await expect(card(firstText)).toBeVisible();
+    assert.equal(calls.length, 4, "absence proof without a current offer must not issue");
+    offer = renewedOffer;
+    await refresh();
+    const renewed = await next(4);
+    assert.deepEqual(renewed.body, original.body);
+    assert.equal(renewed.selection, renewedOffer);
+    assert.equal(renewed.renewal, undefined);
+    offer = "e".repeat(64);
+    publishRow(firstText, 15);
+    acceptReply(renewed, 15);
+    const successor = await next(5);
+    assert.deepEqual(successor.body, {message: secondText, clientUserMessageId: waitingId, retry: false});
+    publishRow(secondText, 16);
+    acceptReply(successor, 16);
+    await refresh();
+    await expect(page.locator("#transcript .message.user")).toHaveText(["Earlier input", firstText, secondText]);
+    await expect(pending).toHaveCount(0);
+    assert.equal(calls.length, 6);
+    await noManualCheck();
+    return;
+  }
+
+  if (["drop", "storage"].includes(scenario)) await capture(secondText);
+  if (["drop", "late-winner"].includes(scenario)) {
+    original.reply(null);
+  } else {
+    pendingReply(original);
+  }
+  const firstCheck = await next(1);
+  lookup(firstCheck, original);
+  await expect(card(firstText)).toContainText("Sending…");
+  await noManualCheck();
+  if (scenario === "refused") {
+    await draft.fill("Independent later draft");
+    firstCheck.reply({status: 503, json: {error: "The message was not sent.",
+      code: "message_not_sent", notSent: true, retryable: false}});
+    await expect(page.locator("#message-submission-status")).toHaveText("The message was not sent. Try again.");
+    await expect(card(firstText)).toContainText("Not sent");
+    await expect(draft).toHaveValue("Independent later draft");
+    await page.clock.fastForward(10_000);
+    assert.equal(calls.length, 2, "an exact terminal refusal settles automatic delivery");
+    await noManualCheck();
+    return;
+  }
+  if (scenario === "late-winner") {
+    offer = "";
+    const absence = page.waitForResponse(response => response.url().endsWith("/message") && response.status() === 503);
+    firstCheck.reply({status: 503, headers: {"X-Workspace-Send-Renewal": "1"},
+      json: {code: "message_not_sent", notSent: true, retryable: true}});
+    const response = await absence;
+    assert.equal(await response.finished(), null);
+    await page.clock.runFor(350);
+    offer = renewedOffer;
+    const newest = page.waitForResponse(response => response.url().endsWith("/thread/page") &&
+      response.headers()["x-workspace-send-frontier"] === renewedOffer);
+    await refresh();
+    assert.equal(await (await newest).finished(), null);
+    const renewed = await next(2);
+    assert.deepEqual(renewed.body, original.body);
+    assert.equal(renewed.selection, renewedOffer);
+    renewed.reply({status: 409, json: {error: "Receipt has original selection"}});
+    let winner = await next(3);
+    if (winner.selection === renewedOffer) {
+      lookup(winner, renewed);
+      winner.reply({status: 409, json: {error: "Receipt has original selection"}});
+      winner = await next(4);
+    }
+    lookup(winner, original);
+    publishRow(firstText, 15);
+    acceptReply(winner, 15);
+    await refresh();
+    await expect(page.locator("#transcript .message.user")).toHaveText(["Earlier input", firstText]);
+    await expect(pending).toHaveCount(0);
+    assert.deepEqual(calls.filter(call => !call.body.retry).map(call => call.body.clientUserMessageId),
+      [original.body.clientUserMessageId, original.body.clientUserMessageId]);
+    return;
+  }
+  if (scenario === "owner") {
+    currentOwner = "f".repeat(64);
+    await page.reload();
+    const binding = page.locator('meta[name="protected-conversation-binding"]');
+    await expect(binding).toHaveAttribute("content", currentOwner);
+    assert.equal(await page.evaluate(() => performance.getEntriesByType("navigation")[0].type), "reload");
+    acceptReply(firstCheck, 15);
+    await refresh();
+    await expect(page.locator("#transcript .message.user")).toHaveText("Earlier input");
+    assert.equal(calls.length, 2, "a different owner cannot adopt the issued attempt");
+    return;
+  }
+  if (scenario === "storage") {
+    await expect(card(secondText)).toHaveAttribute("data-receipt-state", "waiting");
+    const id = original.body.clientUserMessageId;
+    const replaceIssue = id => {
+      const key = `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}.unresolved.${id}`;
+      if (sessionStorage.getItem(key) === null) throw new Error("Missing durable first attempt");
+      const issue = JSON.parse(sessionStorage.getItem(key));
+      issue.message = "Different saved input";
+      sessionStorage.setItem(key, JSON.stringify(issue));
+      return key;
+    };
+    const key = await page.evaluate(replaceIssue, id);
+    acceptReply(firstCheck, 15);
+    await expect(page.locator("#message-submission-status")).toContainText("Browser storage is unavailable");
+    assert.equal(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)).message, key), "Different saved input");
+    await expect(card(secondText)).toHaveAttribute("data-receipt-state", "waiting");
+    assert.equal(calls.length, 2, "a changed saved attempt cannot settle or release its successor");
+    return;
+  }
+  if (scenario === "drop") {
+    await expect(card(secondText)).toHaveAttribute("data-receipt-state", "waiting");
+    const drop = card(firstText).getByRole("button", {name: "Drop message", exact: true});
+    await expect(drop).toHaveAttribute("title", /may still arrive if it was already submitted/);
+    await drop.click();
+    await expect(card(firstText)).toHaveCount(0);
+    assert.equal(await page.evaluate(() => window.fixtureLookupAbort.aborted), true);
+    offer = renewedOffer;
+    await refresh();
+    const successor = await next(2);
+    assert.equal(successor.body.message, secondText);
+    assert.equal(successor.body.retry, false);
+    assert.notEqual(successor.body.clientUserMessageId, original.body.clientUserMessageId);
+    // The local Drop must fence this late reply without hiding committed History.
+    acceptReply(firstCheck, 15);
+    await expect(card(firstText)).toHaveCount(0);
+    publishRow(firstText, 15);
+    publishRow(secondText, 16);
+    acceptReply(successor, 16);
+    await refresh();
+    await expect(page.locator("#transcript .message.user")).toHaveText(["Earlier input", firstText, secondText]);
+    await expect(pending).toHaveCount(0);
+    assert.equal(calls.length, 3);
+  } else {
+    firstCheck.reply(null);
+    const lateCheck = await next(2);
+    lookup(lateCheck, original);
+    publishRow(firstText, 15);
+    acceptReply(lateCheck, 15);
+    await refresh();
+    await expect(page.locator("#transcript .message.user")).toHaveText(["Earlier input", firstText]);
+    await expect(pending).toHaveCount(0);
+    assert.equal(calls.length, 3);
+  }
+  await noManualCheck();
 }
 
 async function checkProtectedSendRace(page, baseURL, slug, firstActive, nextActive, sameOffer = false) {
@@ -3912,6 +4169,18 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       const timer = await browser.newPage({ignoreHTTPSErrors: true});
       try { await checkProtectedTimerWaiting(timer, baseURL, protectedSlug); }
       finally { await timer.close(); }
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "automatic-send") {
+      for (const scenario of ["legacy", "pending", "drop", "late-winner", "owner", "storage", "refused"]) {
+        const page = await browser.newPage({ignoreHTTPSErrors: true});
+        try {
+          await checkProtectedAutomaticSend(page, baseURL, protectedSlug, scenario);
+          console.log(`Mounted automatic Send ${scenario} passed`);
+        }
+        finally { await page.close(); }
+      }
+      console.log("Mounted automatic Send recovery, FIFO, Drop, owner and storage checks passed");
       return;
     }
     if (protectedSlug && process.argv[4] === "ordinary-recovery") {
