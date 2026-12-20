@@ -237,11 +237,15 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 			recheckPin = pin.Recheck
 		}
 		page, err := client.ReadIRC(ctx, selected, watermark, request.IRC.Before)
-		if useSnajpagentPublicRoom(err, roomPin != nil, selected, grant.Endpoint) {
-			return s.publishSnajpagentPublicRoom(ctx, w, op, roomPin, executable, selected, boundary, request.IRC.Before, check)
-		}
-		if err != nil || check(ctx) != nil || recheckPin(ctx) != nil {
+		fallback := useSnajpagentPublicRoom(err, roomPin != nil, selected, grant.Endpoint)
+		if err != nil && !fallback || check(ctx) != nil {
 			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		if err := recheckPin(ctx); err != nil {
+			return s.snajpagentRoomReadResult(ctx, w, request.IRC.Boundary, check, err)
+		}
+		if fallback {
+			return s.publishSnajpagentPublicRoom(ctx, w, op, roomPin, executable, selected, boundary, request.IRC.Before, check)
 		}
 		s.publishSnajpagentTeamJSON(ctx, w, snajpagentLiveIRCPage(page, boundary, automatic),
 			func(ctx context.Context) error { return errors.Join(check(ctx), recheckPin(ctx)) })
@@ -253,6 +257,13 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 	}
 	s.publishSnajpagentTeamJSON(ctx, w, map[string]string{"state": outcome})
 	return nil
+}
+
+func (s *Server) snajpagentRoomReadResult(ctx context.Context, w http.ResponseWriter, supplied string, check func(context.Context) error, err error) error {
+	if errors.Is(err, ownerlaunch.ErrRoomBoundaryAdvanced) {
+		return s.publishSnajpagentRoomBoundaryStale(ctx, w, supplied, check)
+	}
+	return err
 }
 
 // The selected live route and authority must already be admitted. The opaque

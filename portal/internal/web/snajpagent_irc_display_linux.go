@@ -42,14 +42,22 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
 	defer stopGrant()
 	recheckRoom := func(ctx context.Context) error { return pin.RecheckRoomPrefix(ctx, route) }
-	check := func(ctx context.Context) error {
+	checkAuthority := func(ctx context.Context) error {
 		if grant.ctx.Err() != nil || checkTeam(ctx) != nil ||
-			s.checkSnajpagentHistoryAuthority(ctx, op.transition, true) != nil || recheckRoom(ctx) != nil {
+			s.checkSnajpagentHistoryAuthority(ctx, op.transition, true) != nil {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
 		return ctx.Err()
 	}
-	if err := check(ctx); err != nil {
+	check := func(ctx context.Context) error {
+		if err := checkAuthority(ctx); err != nil {
+			return err
+		}
+		return recheckRoom(ctx)
+	}
+	// The caller just rechecked the pinned prefix after the native refusal.
+	// The helper and publication still recheck it under the display grant.
+	if err := checkAuthority(ctx); err != nil {
 		return err
 	}
 	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, op.admit)

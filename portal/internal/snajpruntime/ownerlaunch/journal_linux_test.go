@@ -338,7 +338,7 @@ func TestConnectRoomHistoryFreezesNativeReadAcrossActiveAppend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"append", "rollback", "changed digest", "changed turn", "idle", "left", "lost writer"} {
+	for _, mode := range []string{"append", "rollback", "changed digest", "changed turn", "idle", "closed turn", "left", "slow state", "lost writer"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			dotdir := t.TempDir()
@@ -372,6 +372,14 @@ func TestConnectRoomHistoryFreezesNativeReadAcrossActiveAppend(t *testing.T) {
 			if mode == "lost writer" {
 				stopWriter()
 			}
+			if mode == "slow state" {
+				wait, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+				defer cancel()
+				if err := pin.RecheckRoomPrefix(wait, routes[0]); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("delayed Room state did not return the caller deadline: %v", err)
+				}
+				return
+			}
 			switch mode {
 			case "append", "rollback":
 				if err := pin.RecheckRoomPrefix(ctx, routes[0]); err != nil {
@@ -387,8 +395,13 @@ func TestConnectRoomHistoryFreezesNativeReadAcrossActiveAppend(t *testing.T) {
 					return
 				}
 			}
-			if err := pin.RecheckRoomPrefix(ctx, routes[0]); !errors.Is(err, errJournalCustody) {
+			err = pin.RecheckRoomPrefix(ctx, routes[0])
+			if !errors.Is(err, errJournalCustody) {
 				t.Fatalf("unproved Room publication was admitted: %v", err)
+			}
+			wantAdvance := mode == "idle" || mode == "changed turn" || mode == "closed turn"
+			if errors.Is(err, ErrRoomBoundaryAdvanced) != wantAdvance {
+				t.Fatalf("later authenticated Room cut = %v, want %t", err, wantAdvance)
 			}
 		})
 	}
@@ -1014,6 +1027,8 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 					digest = strings.Repeat("c", 64)
 				case "changed turn":
 					sequence, end, turn = 5, 192, strings.Repeat("e", 32)
+				case "closed turn":
+					sequence, end, active = 5, 192, false
 				}
 			}
 		}
@@ -1029,6 +1044,9 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 	}
 	state := fmt.Sprintf(`{"type":"state","state":{"seq":%d,"end":%d,"schema":4,"sha256":%q,"active":%t,"provider":"fixture","model":"none","effort":"low","service_tier":""%s}}`,
 		sequence, end, digest, active, fields)
+	if roomRead && roomMode == "slow state" && observation > 0 {
+		time.Sleep(100 * time.Millisecond)
+	}
 	if _, err := conn.Write(fixtureStateFrame(state)); err != nil && !errors.Is(err, unix.EPIPE) {
 		t.Fatal(err)
 	}

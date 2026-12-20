@@ -22,6 +22,10 @@ const maxWriterDescriptors = 256
 
 var errJournalCustody = errors.New("original native journal custody is unavailable")
 
+// ErrRoomBoundaryAdvanced means the same live writer and joined route attest
+// a later cut that cannot publish the older Room page.
+var ErrRoomBoundaryAdvanced = fmt.Errorf("%w: room boundary advanced", errJournalCustody)
+
 // JournalFileID identifies an open Linux file without giving permission to open it.
 type JournalFileID struct {
 	Device uint64
@@ -429,6 +433,9 @@ func (pin *ExactHistoryJournalPin) recheckRoom(ctx context.Context, room session
 	if pin.Active != nil {
 		selected, observation = &pin.Active.pin, journalHistory
 	}
+	if allowAppend {
+		observation = journalHistory
+	}
 	selected.mu.Lock()
 	defer selected.mu.Unlock()
 	if selected.journalSource == nil {
@@ -444,18 +451,30 @@ func (pin *ExactHistoryJournalPin) recheckRoom(ctx context.Context, room session
 	if err != nil {
 		return err
 	}
-	if state.Active != pin.State.Active || state.ActiveTurnID != pin.State.ActiveTurnID || state.AuthDirectory != pin.State.AuthDirectory {
+	last := pin.State
+	if pin.Active != nil {
+		last = pin.Active.last
+	}
+	if state.AuthDirectory != last.AuthDirectory || state.Schema < last.Schema {
+		return errJournalCustody
+	}
+	advanced := state.Sequence > last.Sequence && state.End > last.End
+	if state.Active != pin.State.Active || state.ActiveTurnID != pin.State.ActiveTurnID {
+		if allowAppend && advanced {
+			return ErrRoomBoundaryAdvanced
+		}
 		return errJournalCustody
 	}
 	if allowAppend && pin.Active != nil {
-		last := pin.Active.last
 		same := state.Sequence == last.Sequence && state.End == last.End && state.SHA256 == last.SHA256
-		advanced := state.Sequence > last.Sequence && state.End > last.End
-		if state.Schema < last.Schema || !same && !advanced {
+		if !same && !advanced {
 			return errJournalCustody
 		}
 		pin.Active.last = state
 	} else if !selected.journalSource.sameBound(state) {
+		if allowAppend && advanced {
+			return ErrRoomBoundaryAdvanced
+		}
 		return errJournalCustody
 	}
 	return nil

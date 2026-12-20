@@ -7,11 +7,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
@@ -220,9 +222,9 @@ func TestIRCRoomStaleBoundaryRechecksPublication(t *testing.T) {
 	}
 	t.Run("current authority", func(t *testing.T) {
 		rec := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
-		if err := s.publishSnajpagentRoomBoundaryStale(t.Context(), rec, boundary, func(ctx context.Context) error {
+		if err := s.snajpagentRoomReadResult(t.Context(), rec, boundary, func(ctx context.Context) error {
 			return ctx.Err()
-		}); err != nil || rec.Code != http.StatusConflict || rec.flushes != 1 ||
+		}, ownerlaunch.ErrRoomBoundaryAdvanced); err != nil || rec.Code != http.StatusConflict || rec.flushes != 1 ||
 			rec.Body.String() != "{\"code\":\"irc_boundary_stale\",\"error\":\"Team roster is unavailable.\"}\n" {
 			t.Fatalf("stale response = %d %q, %v", rec.Code, rec.Body, err)
 		}
@@ -235,14 +237,26 @@ func TestIRCRoomStaleBoundaryRechecksPublication(t *testing.T) {
 				t.Fatalf("stale response crossed authority loss: %v, %q", recovered, rec.Body)
 			}
 		}()
-		_ = s.publishSnajpagentRoomBoundaryStale(t.Context(), rec, boundary, func(context.Context) error {
+		_ = s.snajpagentRoomReadResult(t.Context(), rec, boundary, func(context.Context) error {
 			checks++
 			if checks == 1 {
 				return nil
 			}
 			return context.Canceled
-		})
+		}, ownerlaunch.ErrRoomBoundaryAdvanced)
 	})
+	for _, failure := range []error{os.ErrPermission, os.ErrNotExist, context.DeadlineExceeded, sessionview.ErrIRCHistoryUnavailable} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			rec := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+			got := s.snajpagentRoomReadResult(t.Context(), rec, boundary, func(context.Context) error {
+				t.Fatal("failure without an attested advance reached publication")
+				return nil
+			}, failure)
+			if got != failure || rec.Body.Len() != 0 || rec.flushes != 0 {
+				t.Fatalf("read failure became a stale response: %q, %v", rec.Body, got)
+			}
+		})
+	}
 }
 
 func TestIRCRoomFallbackRequiresExactNativeRefusal(t *testing.T) {
