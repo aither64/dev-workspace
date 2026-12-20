@@ -1114,19 +1114,19 @@ dev-session service list SESSION --as-is --json
 dev-session service stop SESSION --as-is --id RESOURCE_UUID --json
 ```
 
-Ready Codex and Pi sessions, including Pi forks, can start and stop registered
-services. For Pi, the launcher verifies the original completed creation or fork
-record against the current session identity and runtime authority. Missing or
-inconsistent evidence stops the operation before it changes the registry or asks
-systemd to start or stop a unit.
+Ready Codex, Pi and managed Snajpagent sessions can start and stop registered
+services. For Pi and managed Snajpagent, the launcher verifies the retained
+creation or fork against the current session identity and runtime authority.
+If that proof is missing or inconsistent, the launcher leaves the registry
+and service manager untouched.
 
-Registered services run in separate systemd user units. They do not inherit the
-Pi session's private `/tmp`, `/var/tmp` or mount namespace. Keep the working
-directory, executable, configuration, data, sockets and logs in paths visible to
-both the caller and the host user manager, such as a shared workspace directory.
-Use an immutable store executable or a wrapper in that shared directory. Set
-`TMPDIR` explicitly in the wrapper when the service and caller need shared
-temporary files. The launcher does not copy files or translate paths.
+Registered services run in separate systemd user units and resolve host paths.
+Use a private shared directory outside the session's bound `/tmp` and
+`/var/tmp` for the working directory, wrapper, data, logs and socket files.
+Choose a short path for Unix sockets. Use an immutable store executable or a
+wrapper in that directory. Set `TMPDIR` explicitly to the shared path when the
+service and caller need shared temporary files. Keep those files available
+until the service is verified retired.
 
 For service commands, the launcher supplies a missing `XDG_RUNTIME_DIR` as
 `/run/user/<effective-uid>` and a missing `DBUS_SESSION_BUS_ADDRESS` as
@@ -1149,8 +1149,8 @@ conversation while registration history remains; use a separate session for that
 conversation. Existing conversations keep their normal start, resume and revival
 behavior.
 
-To retry safely after a lost response, choose a UUID and pass `--id UUID` to `run`. Retry with the
-same ID, label, working directory and argument array after a lost response. The
+Choose a UUID, pass `--id UUID` to `run` and save the ID, label, working directory
+and argument array. Retry with those exact values after a lost response. The
 launcher reconciles that exact service instead of starting another copy. A
 different request with the same ID refuses; a retired ID cannot be reused. Use
 `list` to recover the ID of an interrupted launch when the caller did not save it.
@@ -1180,6 +1180,14 @@ resource for native calls and verification. Cleanup keeps the lifecycle operatio
 pending if it cannot verify shutdown. Retry its original command as described in
 [archive recovery](session-archive-recovery.md#registered-temporary-service-cleanup).
 Revival retains retirement history and does not restart services.
+
+Before registering a managed Snajpagent service, ensure the installed lifecycle
+helper supports its registry. In a split deployment where the updated helper
+is available through a checked viewer, use that viewer's absolute
+`bin/dev-session` for service commands and any later authorized archive,
+delete or revive. Keep the viewer package available through retirement and
+recovery. Older CLI and portal lifecycle routes can refuse managed
+registrations, including after retirement. Preserve the registry for recovery.
 
 Existing unregistered services are outside this inventory. The launcher does not
 discover, inspect or adopt them, and their presence adds no archival check. A

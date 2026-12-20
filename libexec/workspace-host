@@ -2251,6 +2251,9 @@ module DevWorkspaceHost
         allow_primary_package: true
       )
       primary = declaration['primaryPackage']
+      # The explicit viewer CLI must use the same service registry reader for
+      # registration and lifecycle cleanup. The portal still uses the primary.
+      viewer_command = primary && %w[service archive delete revive].include?(command)
       if managed_lifecycle && (!declaration.key?('pairedPackage') || declaration['useOwnWriter'] ||
                                primary ||
                                entry.fetch('name') != declaration.fetch('workspaceName'))
@@ -2261,7 +2264,7 @@ module DevWorkspaceHost
       end
       original = File.realpath(@profile)
       unless declaration['freshManagedNew'] && entry.fetch('name') == declaration.fetch('workspaceName') &&
-             (managed_start || %w[attach worktree team archive delete revive list].include?(command))
+             (managed_start || viewer_command || %w[attach worktree team archive delete revive list].include?(command))
         return [original, original]
       end
       require_portal_serving_runtime!(declaration)
@@ -2270,7 +2273,7 @@ module DevWorkspaceHost
              File.symlink?(serving_cli_link) && File.readlink(serving_cli_link) == serving_cli_target(selected)
         raise Error, 'paired managed session commands are not selected'
       end
-      [original, managed_start ? package_root : (primary || package_root)]
+      [original, (managed_start || viewer_command) ? package_root : (primary || package_root)]
     end
 
     def serving_cli_link

@@ -4263,23 +4263,7 @@ module DevSession
 
     def with_worktree_session_lock(slug, wait_for_readers: false)
       if snajpagent_worktree_selected?(slug)
-        unless @authority_dir && @communication_invocation
-          raise Error, 'managed session worktree admission is unavailable'
-        end
-        path = session_lock_file(slug)
-        raise Error, 'managed session worktree admission is unavailable' unless File.file?(path)
-
-        with_host_lock(path, "development session lock for #{slug}", wait_for_readers:,
-          busy_message: "another dev-session command is changing #{slug}") do |file|
-          previous = @held_slug_lock
-          @held_slug_lock = { slug:, path:, file:, mode: File::LOCK_EX }
-          managed = { contents: read_bounded_file(portal_file(slug), 'portal manifest', max_size: PORTAL_MANIFEST_MAX_SIZE),
-                      manifest: load_portal_manifest(portal_file(slug), required: true, passive_snajpagent: true) }
-          verify_snajpagent_worktree!(slug, managed)
-          yield false, managed
-        ensure
-          @held_slug_lock = previous
-        end
+        with_snajpagent_ready_lock(slug, wait_for_readers:) { |managed| yield false, managed }
         return
       end
       with_ready_session_lock(slug, wait_for_readers:) do |pi|
@@ -4288,6 +4272,26 @@ module DevSession
           reject_conflicting_lifecycle_journal!(slug)
         end
         yield pi, nil
+      end
+    end
+
+    def with_snajpagent_ready_lock(slug, wait_for_readers:)
+      unless @authority_dir && @communication_invocation
+        raise Error, 'managed session worktree admission is unavailable'
+      end
+      path = session_lock_file(slug)
+      raise Error, 'managed session worktree admission is unavailable' unless File.file?(path)
+
+      with_host_lock(path, "development session lock for #{slug}", wait_for_readers:,
+        on_wait: -> { lifecycle_access_waiting(slug) }, busy_message: "another dev-session command is changing #{slug}") do |file|
+        previous = @held_slug_lock
+        @held_slug_lock = { slug:, path:, file:, mode: File::LOCK_EX }
+        managed = { contents: read_bounded_file(portal_file(slug), 'portal manifest', max_size: PORTAL_MANIFEST_MAX_SIZE),
+                    manifest: load_portal_manifest(portal_file(slug), required: true, passive_snajpagent: true) }
+        verify_snajpagent_worktree!(slug, managed)
+        yield managed
+      ensure
+        @held_slug_lock = previous
       end
     end
 
@@ -13809,7 +13813,8 @@ module DevSession
           validate_command_generation!
           if command == 'attach'
             run_attach(file)
-          elsif %w[communication worktree].include?(command) || command == 'archive-check' && @argv.include?('--archive-preparation-input')
+          elsif %w[communication worktree].include?(command) || command == 'archive-check' && @argv.include?('--archive-preparation-input') ||
+                command == 'service' && %w[run stop].include?(@argv.first)
             with_communication_invocation(file) { run_command(command) }
           else
             run_command(command)

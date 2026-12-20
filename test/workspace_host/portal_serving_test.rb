@@ -216,9 +216,10 @@ class WorkspaceHostTest < Minitest::Test
       assert_equal(File.join(primary, 'bin/dev-session'), execution.fetch(execution.index('--dev-session') + 1))
       execution.clear
       assert_snajpagent_start_dispatch(host, paths, runtime, web)
-      %w[attach worktree team archive delete revive list].each do |command|
+      %w[attach worktree team list].each do |command|
         assert_equal([runtime, primary], host.send(:dispatch_serving_packages, entry, command))
       end
+      assert_viewer_service_and_lifecycle_dispatch(host, paths, runtime, web, entry)
       assert_raises(DevWorkspaceHost::Error) do
         host.send(:dispatch_serving_packages, entry, 'archive', managed_lifecycle: true)
       end
@@ -312,6 +313,39 @@ class WorkspaceHostTest < Minitest::Test
       assert_empty(execution)
       assert_empty(commands)
     end
+  end
+
+  private def assert_viewer_service_and_lifecycle_dispatch(host, paths, runtime, viewer, entry)
+    dispatch = []
+    host.define_singleton_method(:exec_with_workspace) do |_entry, command, *args, environment:|
+      dispatch.replace([command, args, environment])
+    end
+    before = paths.values_at(:profile, :link, :cli).map { |path| File.readlink(path) }
+    token = host.send(:profile_link_token)
+    [
+      %w[service list session --as-is --json],
+      %w[service run session --as-is --name preview -- /bin/false],
+      %w[service stop session --as-is --id 6d5bdc90-2385-4ba0-8d81-4c54b497847d],
+      %w[archive session --as-is], %w[delete session --as-is], %w[revive session --as-is]
+    ].each do |argv|
+      assert_equal(0, host.run('dev-session', ['--workspace', 'fixture', *argv]))
+      command, args, environment = dispatch
+      assert_equal(File.join(viewer, 'libexec/workspace-portal/dev-session'), command)
+      assert_equal(argv, args.drop(args.index('--') + 1))
+      assert_equal(runtime, args.fetch(args.index('--expected-host-generation') + 1))
+      assert_equal(paths.fetch(:profile), args.fetch(args.index('--host-profile') + 1))
+      assert_equal(token, args.fetch(args.index('--expected-host-profile-token') + 1))
+      assert_equal(File.join(runtime, 'bin/workspace-portal'), args.fetch(args.index('--portal-command') + 1))
+      assert_equal(File.join(paths.fetch(:state), 'transition.lock'), args.fetch(args.index('--transition-lock') + 1))
+      assert_equal(host.instance_variable_get(:@env).fetch('DEV_WORKSPACES_CONFIG'), environment.fetch('DEV_WORKSPACES_CONFIG'))
+    end
+    assert_equal([runtime, runtime], host.send(:dispatch_serving_packages, entry.merge('name' => 'other'), 'service'))
+    assert_equal([runtime, runtime], host.send(:dispatch_serving_packages, entry, 'auto-archive'))
+    File.unlink(paths.fetch(:cli))
+    assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'service') }
+    assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'archive') }
+    File.symlink(before.last, paths.fetch(:cli))
+    assert_equal(before, paths.values_at(:profile, :link, :cli).map { |path| File.readlink(path) })
   end
 
   private def assert_snajpagent_start_dispatch(host, paths, runtime, web)

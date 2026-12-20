@@ -132,6 +132,80 @@ class DevSessionTest < Minitest::Test
     runner.service_action(slug, as_is: true, action: 'run', id:, label:, cwd: File.join(workspace, 'work', slug), argv:)
   end
 
+  def with_snajpagent_services_fixture(installed_cli: false)
+    with_services_fixture do |runner, manager, workspace, slug|
+      authority = File.join(workspace, 'authority')
+      FileUtils.mkdir_p(authority, mode: 0o700)
+      runner.instance_variable_set(:@authority_dir, authority)
+      runner.instance_variable_get(:@env).merge!(
+        'DEV_WORKSPACE_NAME' => 'example', 'DEV_WORKSPACES_CONFIG' => File.join(workspace, 'registry.json')
+      )
+      runtime_lock = File.join(authority, "#{slug}.lock")
+      File.write(runtime_lock, '', perm: 0o600)
+      package = File.join(workspace, 'package')
+      profile = File.join(workspace, 'profile')
+      FileUtils.mkdir_p(package)
+      File.symlink(package, profile)
+
+      state_root = runner.instance_variable_get(:@workspace_state_root)
+      bindings = WorkspaceSessionBackends.binding_directory(state_root, workspace)
+      FileUtils.mkdir_p(bindings, mode: 0o700)
+      binding_path = File.join(bindings, "#{slug}.json")
+      incarnation = 'a' * 64
+      binding = {
+        'schema' => 1, 'backend' => 'snajpagent', 'backend_contract' => 1, 'workspace' => workspace, 'slug' => slug,
+        'session_incarnation' => incarnation, 'creation_receipt_id' => 'b' * 64, 'revision' => 3, 'state' => 'ready',
+        'conversations' => [{'address' => 'lead', 'incarnation' => 'c' * 64, 'state' => 'ready', 'native_id' => 'd' * 32}]
+      }
+      File.write(binding_path, JSON.generate(binding), perm: 0o600)
+      manifest_path = File.join(workspace, 'work', slug, 'portal.yml')
+      manifest = {
+        'schema' => 8, 'slug' => slug, 'backend' => {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => incarnation},
+        'creation' => {'state' => 'ready', 'initial_goal_sent' => true, 'goal_sha256' => 'e' * 64},
+        'repositories' => [], 'artifacts' => []
+      }
+      File.write(manifest_path, YAML.dump(manifest))
+
+      test = self
+      proof = {calls: [], response: "ready\n"}
+      runner.instance_variable_get(:@command_runner).define_singleton_method(:capture) do |argv, pass_fds:|
+        proof[:calls] << argv
+        test.assert_equal([File.join(package, 'bin/workspace-portal'), 'snajpagent-runtime', 'worktree', 'check'], argv.first(4))
+        test.assert_equal(slug, argv.fetch(argv.index('--slug') + 1))
+        test.assert_equal(%w[--transition-fd --runtime-fd].map { |flag| argv.fetch(argv.index(flag) + 1) },
+                          pass_fds.map { |fd| fd.fileno.to_s })
+        [File.join(authority, "#{slug}.creation.lock"), *pass_fds.map(&:path)].each do |path|
+          File.open(path, File::RDONLY) { |file| test.refute(file.flock(File::LOCK_EX | File::LOCK_NB), "unheld #{path}") }
+        end
+        [proof[:response], '', ServiceManagerFixture::Status.new(true)]
+      end
+
+      transition_path = File.join(workspace, 'transition.lock')
+      if installed_cli
+        args = ['--workspace', workspace, '--authority-dir', authority, '--transition-lock', transition_path,
+                '--host-profile', profile, '--expected-host-generation', package,
+                '--expected-host-profile-token', DevWorkspaceProfileIdentity.token(profile)]
+        invoke = lambda do |*options, status: 0|
+          output, errors = StringIO.new, StringIO.new
+          cli = DevSession::CLI.new([*args, 'service', *options], out: output, err: errors, env: {})
+          cli.define_singleton_method(:runner) { runner }
+          assert_equal(status, cli.run, errors.string)
+          status.zero? ? JSON.parse(output.string) : errors.string
+        end
+        yield runner, manager, workspace, slug, binding_path, manifest_path, proof, invoke
+        next
+      end
+
+      File.open(transition_path, File::RDWR | File::CREAT, 0o600) do |transition|
+        transition.flock(File::LOCK_SH)
+        invocation = DevSession::CommunicationInvocation.new(file: transition, path: transition_path, package:, profile:)
+        runner.with_communication_invocation(invocation) do
+          yield runner, manager, workspace, slug, binding_path, manifest_path, proof
+        end
+      end
+    end
+  end
+
   def services_files(runner, slug)
     runner.session_services(slug).files
   end
@@ -446,6 +520,111 @@ class DevSessionTest < Minitest::Test
         assert_equal 0, runner.service_action(slug, as_is: true, action: 'list')['count']
         original.each { |key, bytes| assert_equal bytes, File.binread(paths[key]) unless [:receipt, :binding].include?(key) }
       end
+    end
+  end
+
+  def test_snajpagent_session_services_run_retry_stop_and_cleanup_use_the_registered_owner
+    with_snajpagent_services_fixture(installed_cli: true) do |runner, manager, workspace, slug, binding_path, manifest_path, proof, invoke|
+      original = [binding_path, manifest_path].to_h { |path| [path, File.binread(path)] }
+      id = SecureRandom.uuid
+      run = lambda do |resource, status: 0|
+        invoke.call('run', slug, '--as-is', '--id', resource, '--name', 'preview', '--json', '--', '/bin/server', status:)
+      end
+      result = run.call(id)
+      assert_equal('running', result['services'].first['phase'])
+      assert_equal(1, run.call(id)['count'])
+      assert_equal(1, manager.calls.count { |argv| argv.first == 'systemd-run' })
+      assert_equal(1, invoke.call('list', slug, '--as-is', '--json')['count'])
+      assert_equal(2, proof[:calls].length, 'list must not seek Ready admission')
+      assert_equal(0, invoke.call('stop', slug, '--as-is', '--id', id, '--json')['count'])
+      assert_equal(3, proof[:calls].length)
+
+      cleanup_id = SecureRandom.uuid
+      run.call(cleanup_id)
+      files = services_files(runner, slug)
+      marker = JSON.parse(File.binread(files[:marker]))
+      assert_nil(marker['retained_thread_id'])
+      stat = File.stat(File.dirname(manifest_path))
+      assert_equal({'dev' => stat.dev, 'ino' => stat.ino}, marker['tracking_identity'])
+
+      journal = {'workspace' => workspace, 'slug' => slug, 'operation_id' => 'f' * 64, 'mode' => 'archived'}
+      runner.define_singleton_method(:service_bind_lifecycle) { |_slug, _operation, _id, &write| write.call }
+      manager.residual = true
+      assert_raises(WorkspaceSessionServices::Error) do
+        runner.send(:service_cleanup_guard!, slug, journal:, operation: 'archive')
+      end
+      assert_equal('services_pending', JSON.parse(File.binread(files[:prelude]))['phase'])
+      manager_calls = manager.calls.length
+      assert_includes(run.call(SecureRandom.uuid, status: 1), 'session archive is unfinished')
+      assert_equal(manager_calls, manager.calls.length)
+      proof_calls = proof[:calls].length
+      manager.residual = false
+      runner.send(:service_cleanup_guard!, slug, journal:, operation: 'archive')
+      assert_equal(proof_calls, proof[:calls].length, 'cleanup uses its original registry ownership')
+      refute_path_exists(files[:prelude])
+      assert_empty(manager.units)
+      assert_equal([id, cleanup_id].sort, invoke.call('list', slug, '--as-is', '--json')['history'].map { |row| row['id'] }.sort)
+      original.each { |path, bytes| assert_equal(bytes, File.binread(path)) }
+
+      # A delete retry after moving tracking still has to verify and transfer
+      # retired registrations before it clears their active paths.
+      recovery = File.join(runner.send(:removal_recovery_root), "fixture-#{slug}-removal")
+      FileUtils.mkdir_p(recovery, mode: 0o700)
+      removal = {'workspace' => workspace, 'slug' => slug, 'operation_id' => '0' * 64, 'force' => false,
+                 'recovery' => recovery, 'tracking' => 'work', 'snajpagent' => {'phase' => 'drained'},
+                 'snajpagent_tracking' => {'device' => stat.dev, 'inode' => stat.ino,
+                                         'manifest_sha256' => Digest::SHA256.file(manifest_path).hexdigest}}
+      moved = File.join(recovery, 'work')
+      File.rename(File.dirname(manifest_path), moved)
+      runner.instance_variable_set(:@service_removal, removal)
+      saved_manifest = File.join(moved, 'portal.yml')
+      File.write(saved_manifest, "# changed\n", mode: 'a')
+      assert_raises(DevSession::Error) do
+        runner.send(:service_cleanup_guard!, slug, journal: removal, operation: 'delete')
+      end
+      File.binwrite(saved_manifest, original.fetch(manifest_path))
+      manager_calls = manager.calls.length
+      runner.send(:service_cleanup_guard!, slug, journal: removal, operation: 'delete')
+      runner.send(:preserve_removed_services!, slug, removal)
+      assert_equal(manager_calls, manager.calls.length)
+      assert_path_exists(File.join(recovery, 'services-marker.json'))
+      assert_path_exists(File.join(recovery, 'services-registry.json'))
+      files.each_value { |path| refute_path_exists(path) }
+    end
+  end
+
+  def test_snajpagent_session_service_effects_refuse_missing_or_changed_ready_evidence
+    with_snajpagent_services_fixture do |runner, manager, workspace, slug, binding_path, _manifest, proof|
+      proof[:response] = "held\n"
+      assert_raises(DevSession::Error) { launch_service(runner, workspace, slug) }
+      services_files(runner, slug).each_value { |path| refute_path_exists(path) }
+      assert_empty(manager.calls)
+
+      proof[:response] = "ready\n"
+      id = SecureRandom.uuid
+      launch_service(runner, workspace, slug, id:)
+      files = services_files(runner, slug).values_at(:marker, :registry)
+      original = files.to_h { |path| [path, File.binread(path)] }
+      count = manager.calls.length
+      stop = -> { runner.service_action(slug, as_is: true, action: 'stop', id:) }
+      with_service_reader_wait(runner, slug, action: stop) do |holder, worker|
+        binding = JSON.parse(File.binread(binding_path))
+        binding['revision'] += 1
+        File.write(binding_path, JSON.generate(binding))
+        holder.flock(File::LOCK_UN)
+        error = Timeout.timeout(5) { worker.value }
+        assert_instance_of(DevSession::Error, error)
+        assert_includes(error.message, 'session backend changed or conflicts')
+      end
+      ordinary_authority = runner.send(:authority_file, slug)
+      File.write(ordinary_authority, '{}', perm: 0o600)
+      error = assert_raises(DevSession::Error, &stop)
+      assert_includes(error.message, 'session backend changed or conflicts')
+      File.unlink(ordinary_authority)
+      File.unlink(binding_path)
+      assert_raises(DevSession::Error, &stop)
+      assert_equal(count, manager.calls.length)
+      original.each { |path, bytes| assert_equal(bytes, File.binread(path)) }
     end
   end
 
