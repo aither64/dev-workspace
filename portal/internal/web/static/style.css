@@ -377,6 +377,8 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .queue-panel li { padding-left: .2rem; }
 .queue-panel li::marker { color: var(--muted); }
 .queue-panel li:not(.notice) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .7rem; align-items: start; }
+.queue-panel li:has(> .queue-actions) { grid-template-columns: minmax(0, 1fr) fit-content(50%); }
+.queue-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
 .queue-panel li span { white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-receipts { display: grid; gap: .4rem; margin-top: .7rem; }
 .message-receipt { position: relative; padding: .55rem 2.1rem .55rem .7rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--muted); font-size: .8rem; }

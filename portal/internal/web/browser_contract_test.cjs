@@ -1001,6 +1001,7 @@ assert.equal(queueWaitPresentation(121000, {interactive: true, active: true}), "
 assert.match(queueWaitPresentation(0, {interactive: true, active: true, blocking: true}), /reply or approval/);
 assert.match(queueWaitPresentation(1000, {interactive: true, held: true, active: true}), /on hold/);
 assert.match(queueWaitPresentation(1000, {interactive: true}), /next turn/);
+assert.equal(queueWaitPresentation(1000, {interactive: true, active: null}), "In this queue for at least 1s");
 const waitingView = activityPresentation(timing, 2000);
 assert.equal(waitingView.working, "1m 00s");
 assert.equal(waitingView.waiting, "17s");

@@ -391,6 +391,13 @@
     button.addEventListener("click", action);
     return button;
   };
+  const queuedMessageActions = (page, controls) => {
+    if (controls.length < 2) return controls;
+    const actions = page.createElement("div");
+    actions.className = "queue-actions";
+    actions.append(...controls);
+    return [actions];
+  };
   const renderQueueReadStatus = (notice, retry, state) => {
     notice.hidden = retry.hidden = !state.warning;
     notice.querySelector("span").textContent = state.warning ? state.hasValue ?
@@ -1091,10 +1098,12 @@
     return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
   };
   const queueWaitPresentation = (age, {held, blocking, active, interactive}) => {
+    const elapsed = "In this queue for at least " + formatElapsed(age);
+    if (active === null) return elapsed;
     const reason = held ? "Execution is on hold" : !interactive ? "Session unavailable" :
       blocking ? "Waiting for a reply or approval" : active ? "Waiting for this turn to finish" :
       "Waiting for the next turn";
-    return reason + " · In this queue for at least " + formatElapsed(age);
+    return reason + " · " + elapsed;
   };
   const activityPresentation = (snapshot, elapsedSinceRead = 0, maxAge = 15_000) => {
     const elapsed = Math.max(0, elapsedSinceRead);
@@ -2688,24 +2697,24 @@
           next.set(entry.id, previous);
           return;
         }
-        body.textContent = text;
+        if (body.textContent !== text) body.textContent = text;
         let content = body;
         if (label) {
           content = page.createElement("div");
-          const status = page.createElement("div");
+          const progress = phase === "sending";
+          const status = page.createElement(progress ? "small" : "div");
           status.className = "muted";
           status.textContent = label;
-          content.append(body, status);
+          if (progress) content.append(body, " ", status);
+          else content.append(body, status);
         }
-        const actions = page.createElement("div");
-        actions.className = "approval-actions";
-        for (const {name, run, disabled, title} of controls) {
+        const actions = controls.map(({name, run, disabled, title}) => {
           const control = queuedMessageControl(page, name, run);
           control.disabled = disabled;
           if (title) control.title = title;
-          actions.append(control);
-        }
-        row.replaceChildren(content, ...(controls.length ? [actions] : []));
+          return control;
+        });
+        row.replaceChildren(content, ...queuedMessageActions(page, actions));
         next.set(entry.id, {row, text: body, signature});
       };
       const lookup = id => ({name: "Check delivery", disabled: check.disabled,
@@ -3656,9 +3665,11 @@
     };
     const renderWait = () => {
       if (!wait) return;
-      const state = activity()?.currentState;
+      const snapshot = activity();
+      // Queue can resolve before Activity supplies a current turn state.
+      const state = snapshot?.stale ? null : snapshot?.currentState;
       wait.textContent = entries.length ? queueWaitPresentation(performance.now() - firstSeen.get(entries[0].id), {
-        interactive: canWrite && Boolean(state), active: state === "working",
+        interactive: canWrite, active: state ? state === "working" : null,
       }) : "";
     };
     const show = (text, retryable = false) => {
@@ -3688,21 +3699,21 @@
           next.set(entry.id, previous);
           continue;
         }
-        const {row, text} = queuedMessageRow(page, entry.text || "Queued input");
-        const actions = page.createElement("div");
-        actions.className = "approval-actions";
+        const message = entry.text || "Queued input";
+        const {row, text} = previous || queuedMessageRow(page, message);
+        if (text.textContent !== message) text.textContent = message;
+        let content = text;
+        const actions = [];
         const control = (label, run) => {
           const button = queuedMessageControl(page, label, run);
           if (label !== "Cancel") button.dataset.protectedQueueMutation = "";
-          actions.append(button);
-          return button;
+          actions.push(button);
         };
         if (isEditing) {
           const edit = editing.input;
-          const content = page.createElement("div");
+          content = page.createElement("div");
           content.className = "stack";
           content.append(text, edit);
-          row.append(content);
           if (entry.editable) control("Save", () => composer()?.mutateQueue({action: "edit", selection: entry.id, message: edit.value}));
           control("Cancel", () => { editing = null; render(); });
         } else if (canWrite && entry.editable) {
@@ -3719,9 +3730,8 @@
         if (canWrite && !entry.stale) {
           control("Remove", () => composer()?.mutateQueue({action: "withdraw", selection: entry.id, message: ""}));
         }
-        if (actions.childElementCount === 1) row.append(actions.firstElementChild);
-        else if (actions.childElementCount) row.append(actions);
-        next.set(entry.id, {row, signature});
+        row.replaceChildren(content, ...queuedMessageActions(page, actions));
+        next.set(entry.id, {row, text, signature});
       }
       nativeRows = next;
       renderList(focused);
