@@ -147,7 +147,7 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 				ConversationScope: scope, TeamCount: countSnapshot{Known: true, Value: 2},
 				RepositoryCount: countSnapshot{Known: true, Value: len(repositories)},
 				Repositories:    s.repository.Skeleton("sidebar-fixture", repositories, false),
-				TeamView:        &teamManagementView{Rows: []teamMemberView{{Address: "lead"}}},
+				TeamView:        &teamManagementView{RosterRevision: 1, Rows: []teamMemberView{{Address: "lead"}}},
 			})
 		case "/sidebar-codex-fixture/":
 			s.render(w, "session", pageData{
@@ -225,12 +225,14 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 			}
 			s.writeJSON(w, http.StatusOK, map[string]any{"conversationScope": scope,
 				"repositoriesHTML": list.String(), "repositoryCount": len(current)})
-		case "/api/sessions/sidebar-fixture/team":
-			if r.Method != http.MethodGet || r.Header.Get(SnajpagentTeamScopeHeader) != teamScope {
+		case "/api/sessions/sidebar-fixture/team-stats":
+			if r.Method != http.MethodGet || r.URL.RawQuery != "roster=1" || r.Header.Get(SnajpagentTeamScopeHeader) != teamScope {
 				http.NotFound(w, r)
 				return
 			}
-			s.writeJSON(w, http.StatusOK, map[string]any{"roster": map[string]any{"members": []map[string]string{{"address": "implementer0"}, {"address": "reviewer0"}}}})
+			s.writeJSON(w, http.StatusOK, map[string]any{"teamScope": teamScope, "roster": "1", "members": []teamActivity{
+				{Address: "lead", State: "ready"}, {Address: "implementer0", State: "ready"}, {Address: "reviewer0", State: "ready"},
+			}})
 		default:
 			portal.ServeHTTP(w, r)
 		}
