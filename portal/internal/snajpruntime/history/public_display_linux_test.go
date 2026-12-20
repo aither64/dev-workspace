@@ -273,6 +273,52 @@ func TestPublicDisplayManagedPlainSetup(t *testing.T) {
 	}
 }
 
+func TestPublicDisplayManagedPlainSetupOverflow(t *testing.T) {
+	pool := NewHelperPool()
+	t.Cleanup(pool.Close)
+	fixture := fakeAdmission(t, "public-plain-overflow")
+	managed := make([]uint64, helperSetupBytes/4)
+	for i := range managed {
+		managed[i] = uint64(i) + 1000
+	}
+	bound := pagingTestBound(managed[len(managed)-1])
+	admission := PublicDisplayAdmission{
+		ProtectedAdmission: ProtectedAdmission{Conversation: fixture.Conversation, InitialSequence: 2},
+		TimerWakes:         true, InputSHA256: strings.Repeat("a", 64),
+		PrivateInputs: []PublicDisplayPrivateInput{{
+			Sequence: 10, PrivateInput: sessionview.PrivateInput{VisibleBytes: 4, Literals: []string{"/test/private"}},
+		}},
+	}
+	admission.Conversation.Member = "lead"
+	prepare := func(admission PublicDisplayAdmission) (publicDisplaySource, error) {
+		return preparePublicDisplayScope(pagingTestSource(t, pool, fixture, bound), admission, nil)
+	}
+	legacy, err := prepare(admission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission.ManagedPlain = managed
+	fallback, err := prepare(admission)
+	if err != nil {
+		t.Fatalf("oversized optional inventory prevented legacy display: %v", err)
+	}
+	if fallback.managedPlain != nil || fallback.inputSHA256 != admission.InputSHA256 ||
+		fallback.helper.key != legacy.helper.key || string(fallback.helper.startup) != string(legacy.helper.startup) ||
+		fallback.captionBytes[10] != 4 {
+		t.Fatal("fallback did not retain the exact legacy setup, digest, decoder and file caption")
+	}
+	last := len(managed) - 1
+	managed[last] = managed[last-1]
+	if _, err := prepare(admission); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("overflow hid an invalid inventory entry: %v", err)
+	}
+	managed[last] = bound.Sequence
+	admission.PrivateInputs[0].PrivateInput.Literals[0] = strings.Repeat("x", helperSetupBytes)
+	if _, err := prepare(admission); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("oversized required setup was accepted: %v", err)
+	}
+}
+
 func TestPublicDisplayPrivateInputSetupBindsHelperReuse(t *testing.T) {
 	pool := NewHelperPool()
 	t.Cleanup(pool.Close)

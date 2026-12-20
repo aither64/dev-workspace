@@ -170,12 +170,20 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 		}
 		managedPlain = &admission.ManagedPlain
 	}
-	setup, err := json.Marshal(publicDisplaySetup{
+	fields := publicDisplaySetup{
 		Config: admission.Config, ConfigSHA256: admission.ConfigSHA256,
 		AuthDir: admission.AuthDir, AuthDirectory: protectedIdentity(admission.AuthDirectory),
 		AuthRevisionSHA256: admission.AuthRevisionSHA256, InitialSeq: admission.InitialSequence, Startup: startup, Witness: witness, Room: room,
 		PrivateInputs: admission.PrivateInputs, ManagedPlain: managedPlain,
-	})
+	}
+	setup, err := json.Marshal(fields)
+	if err == nil && len(setup)+1 > helperSetupBytes && fields.ManagedPlain != nil {
+		// With the complete digest and original setup, the legacy reader path
+		// can still verify chat that needs no independent plain input coverage.
+		fields.ManagedPlain = nil
+		admission.ManagedPlain = nil
+		setup, err = json.Marshal(fields)
+	}
 	if err != nil || len(setup)+1 > helperSetupBytes {
 		return publicDisplaySource{}, ErrSourceLost
 	}
