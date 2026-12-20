@@ -2803,6 +2803,7 @@ async function checkProtectedSendDeparture(page, baseURL, slug, scenario) {
   const visibility = scenario === "send-departure-hidden";
   const navigate = scenario === "send-departure-navigate";
   let offer = frontier, steerOffer = activeSteer ? steer : "", reads = 0;
+  let holdReturn;
   await page.addInitScript(() => {
     window.fixtureSendFetches = [];
     const fetch = window.fetch;
@@ -2814,19 +2815,22 @@ async function checkProtectedSendDeparture(page, baseURL, slug, scenario) {
     };
   });
   await page.route(away, route => route.fulfill({contentType: "text/html", body: "<p>Outside Conversation</p>"}));
-  await page.route("**/queue", route => { reads++; return route.fulfill({json: []}).catch(() => {}); });
-  await page.route("**/activity", route => {
+  const respond = async (route, response) => {
     reads++;
-    return route.fulfill({headers: steerOffer ? {"X-Workspace-Steer-Frontier": steerOffer} : {}, json: {
+    if (holdReturn) await holdReturn.promise;
+    return route.fulfill(response).catch(() => {});
+  };
+  await page.route("**/queue", route => respond(route, {json: []}));
+  await page.route("**/activity", route => respond(route, {
+    headers: steerOffer ? {"X-Workspace-Steer-Frontier": steerOffer} : {}, json: {
       threadId, currentState: activeSteer ? "working" : "idle", currentTurnId: activeSteer ? turn : "", observedAtMs: Date.now(),
-    }}).catch(() => {});
-  });
-  await page.route("**/thread/page**", route => {
-    reads++;
-    return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
+    },
+  }));
+  await page.route("**/thread/page**", route => respond(route, {
+    headers: {"X-Workspace-History-Projection": "public-v1",
       ...(offer && !activeSteer ? {"X-Workspace-Send-Frontier": offer} : {})},
-    json: {threadId, status: activeSteer ? "active" : "idle", entries: rows, hasOlder: false}}).catch(() => {});
-  });
+    json: {threadId, status: activeSteer ? "active" : "idle", entries: rows, hasOlder: false},
+  }));
   await page.route("**/message", async route => {
     const request = route.request(), headers = request.headers();
     const body = request.postDataJSON() ?? await page.evaluate(() => window.fixtureSendFetches.at(-1).body);
@@ -2889,10 +2893,22 @@ async function checkProtectedSendDeparture(page, baseURL, slug, scenario) {
     assert.equal(await page.evaluate(() => sessionStorage.getItem("fixture-departure-aborted")), "true");
     acceptReply(first, "event/15/input_received");
     offer = "e".repeat(64);
-    await page.goto(url);
+    const held = holdReturn = Promise.withResolvers();
+    try {
+      await page.goto(url);
+      await expect(card(secondText)).toBeVisible();
+      await expect(card(secondText)).toHaveCount(1);
+      assert.equal(await card(secondText).evaluate(row => row.inert), true);
+      await expect(send).toBeDisabled();
+      assert.equal(calls.length, 1, "visible local rows do not start a write or lookup while reads are held");
+    } finally {
+      holdReturn = null;
+      held.resolve();
+    }
     await expect(transcript).toHaveText("Earlier input");
     assert.equal(await page.evaluate(() => performance.getEntriesByType("navigation")[0].type), "navigate");
     await expect(card(secondText)).toHaveAttribute("data-receipt-state", "waiting");
+    assert.equal(await card(secondText).evaluate(row => row.inert), false);
     assert.equal(calls.length, 1, "fresh navigation cannot adopt the earlier Send or queue");
     assert.deepEqual(await order(), waiting);
     return;
