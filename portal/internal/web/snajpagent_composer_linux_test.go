@@ -180,6 +180,17 @@ func TestProtectedSteerRecoversOriginalSend(t *testing.T) {
 	}
 }
 
+func TestProtectedSteerHTTPFinishedTurn(t *testing.T) {
+	for _, writer := range []string{"original", "previous-primary"} {
+		t.Run(writer, func(t *testing.T) {
+			testProtectedComposerHTTP(t, "steer", "steering_added", "steer current work", writer, "finished-turn")
+		})
+	}
+	t.Run("malformed-idle", func(t *testing.T) {
+		testProtectedComposerHTTP(t, "steer", "steering_added", "steer current work", "", "malformed-idle")
+	})
+}
+
 func TestProtectedComposerHTTPDuringActivity(t *testing.T) {
 	for _, writer := range []string{"original", "paired"} {
 		t.Run(writer, func(t *testing.T) {
@@ -594,7 +605,7 @@ func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
 func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter, recovery string) {
 	t.Helper()
 	var f *protectedDirectHTTPFixture
-	retainedFull := overlapWriter == "retained-full" || overlapWriter == "display-full"
+	retainedFull := overlapWriter == "retained-full" || overlapWriter == "display-full" || overlapWriter == "previous-primary"
 	if retainedFull {
 		f = retainedFullComposerFixture(t)
 		f.server.config.SnajpagentNew.CheckSubscriptionEnrollment = func(ctx context.Context) (EnrollmentState, error) {
@@ -610,6 +621,10 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 	services := f.server.snajpagentHistory.services.protected
 	services.turns = true
 	installed := f.server.config.SnajpagentNew
+	if overlapWriter == "previous-primary" {
+		installed.PreviousPrimaryWriter = installed.PairedWriter
+		installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: t.TempDir(), Check: func(ctx context.Context) error { return ctx.Err() }}
+	}
 	installed.ManagedSessionV1 = true
 	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
 	landing := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
@@ -661,8 +676,13 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 			}
 			state := initialInputFrame{
 				"seq": seq, "end": 2000 + seq, "sha256": planDigest(fmt.Sprint(seq)), "schema": 4,
-				"active": true, "active_turn_id": turn, "managed_new_off_v1": 1,
+				"active": turn != "", "active_turn_id": nil, "managed_new_off_v1": 1,
 				"provider": "codex-lb", "model": "gpt-6", "effort": "high", "service_tier": "",
+			}
+			if turn != "" {
+				state["active_turn_id"] = turn
+			} else if recovery == "malformed-idle" {
+				state["active_turn_id"] = ""
 			}
 			if retainedFull {
 				var auth unix.Stat_t
@@ -762,6 +782,38 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 			reply["seq"], reply["event"], reply["draft_cleared"] = seq+10, event, 0
 		}
 		return reply
+	}
+	if recovery == "finished-turn" || recovery == "malformed-idle" {
+		turn = ""
+		// The original active offer is used after a proved idle STATE. No
+		// controller or native issue may follow, even under the same owner.
+		refused := post(false)
+		await("finished turn", refused)
+		status, code, notSent := http.StatusServiceUnavailable, "message_not_sent", true
+		if recovery == "malformed-idle" {
+			status, code, notSent = http.StatusConflict, "message_delivery_unknown", false
+		}
+		if refused.Code != status || !strings.Contains(refused.Body.String(), fmt.Sprintf(`"code":%q`, code)) ||
+			!strings.Contains(refused.Body.String(), fmt.Sprintf(`"notSent":%t`, notSent)) || strings.Contains(refused.Body.String(), `"retryable":true`) ||
+			refused.Header().Get("X-Workspace-Controller-Busy") != "" {
+			t.Fatalf("finished turn was not a definite refusal: %d %s", refused.Code, refused.Body)
+		}
+		ref := f.audience.handle.Conversation
+		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+			for _, kind := range []inputdelivery.ManagedKind{inputdelivery.ManagedDirect, inputdelivery.ManagedComposer} {
+				key := inputdelivery.ManagedKey{Kind: kind, Session: ref.Session, Member: ref.Member,
+					Conversation: ref.Incarnation, ExternalID: attempt}
+				if _, err := store.Load(t.Context(), key); !errors.Is(err, inputdelivery.ErrNotFound) {
+					return fmt.Errorf("finished turn left a delivery row: %v", err)
+				}
+			}
+			return nil
+		})
+		lookup := post(true)
+		if lookup.Code != http.StatusConflict || !strings.Contains(lookup.Body.String(), `"code":"message_delivery_unknown"`) || f.connects.Load() != 2 {
+			t.Fatalf("missing original receipt was not lookup-only: %d %s", lookup.Code, lookup.Body)
+		}
+		return
 	}
 	staleContacts := int32(0)
 	switch action {

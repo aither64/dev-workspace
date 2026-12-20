@@ -293,7 +293,7 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 		}
 	case inputdelivery.ComposerSteer:
 		feature, turn = string(sessionview.TurnSteer), state.ActiveTurnID
-		if !state.Active || !snajpagentNativeID.MatchString(turn) {
+		if state.Active && !snajpagentNativeID.MatchString(turn) || !state.Active && turn != "" {
 			return held, sessionlaunch.ErrHeld
 		}
 	case inputdelivery.ComposerEdit, inputdelivery.ComposerWithdraw:
@@ -304,6 +304,11 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 	}
 	if !client.Supports(feature) || !client.Supports("receipts") {
 		return held, sessionview.ErrUnsupported
+	}
+	if input.action == inputdelivery.ComposerSteer && !state.Active {
+		// The displayed offer has no target on this proved idle owner. The
+		// fresh key missed under exclusion and no controller was acquired.
+		return backend.SendResult{Outcome: backend.NotSubmitted}, nil
 	}
 	if turn != "" || input.action == inputdelivery.ComposerEnqueue {
 		if !hmac.Equal([]byte(projection.offer(input.action, turn)), []byte(input.selector)) {
