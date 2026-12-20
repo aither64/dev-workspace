@@ -772,14 +772,21 @@ has seen it in the queue. Codex supplies no enqueue timestamp. Reloading
 starts the displayed time over. The display follows the existing queue
 refresh and has no effect on delivery.
 
-Snajpagent keeps a preview in the same tab until the message appears in the
-conversation or under **Queued messages**. When delivery is uncertain, the
-tab checks the original receipt while the conversation is visible and access
-is current. This includes messages with attachments, queue edits and removals,
-and **Implement here**. **Check delivery**, where shown, checks the same receipt.
+When the portal supports automatic delivery, it saves plain messages to the
+Snajpagent lead as soon as you choose **Send**. Once the portal has accepted
+your message, you can close the tab. Delivery continues in order, even after
+the portal restarts. Use **Drop message** to withdraw a message before the
+portal starts forwarding it.
 
-A plain message waiting for the lead can stay in the same tab across a reload.
-On a conversation that supports automatic delivery, the tab can use a fresh
+For earlier clients and other Snajpagent actions, the tab keeps a preview
+until the message appears in the conversation or under **Queued messages**.
+When delivery is uncertain, the tab checks the original receipt while the
+conversation is visible and access is current. This includes messages with
+attachments, queue edits and removals, and **Implement here**.
+**Check delivery**, where shown, checks the same receipt.
+
+With tab-based delivery, a plain message waiting for the lead can stay in the
+same tab across a reload. The tab can use a fresh
 **Send** offer or an exact **Steer now** offer for the current turn, including
 a turn started by a timer. If neither offer is available, the message waits.
 If you chose **Steer now** for a specific turn, the message stays tied to that
@@ -788,8 +795,9 @@ Once an attempt has been submitted, it can be issued again only if the server
 proves that the original attempt did not take effect and verifies a fresh offer.
 Some saved actions require **Resume sending**.
 
-**Drop message** removes a waiting or unresolved message from this tab's sending
-queue. A request the tab already submitted can still arrive.
+With tab-based delivery, **Drop message** removes a waiting or unresolved
+message from the tab's sending queue. A request the tab already submitted
+can still arrive.
 
 Messages accepted into the native queue appear under **Queued messages**. You
 can edit or remove them there. To start the next message from the terminal, use
