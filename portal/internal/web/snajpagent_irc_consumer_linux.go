@@ -10,9 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -30,7 +33,7 @@ type snajpagentIRCRouteView struct {
 	CanSend   bool   `json:"canSend"`
 }
 
-func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter, config SnajpagentTeamConfig, request teamRequestBody) error {
+func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter, config SnajpagentTeamConfig, request teamRequestBody) (resultErr error) {
 	send := request.Action == "irc-send"
 	read := request.Action == "irc-read"
 	lookup := request.Action == "irc-lookup"
@@ -46,6 +49,12 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		}
 		return s.snajpagentRetainedIRC(ctx, w, config, request)
 	}
+	var stage string
+	if read && request.MessageID == "" && request.Address == "lead" && snajpagentNativeID.MatchString(request.IRC.Generation) {
+		stage = "team_scope"
+		start := time.Now()
+		defer func() { s.logSnajpagentRoomRead(ctx, stage, time.Since(start), resultErr) }()
+	}
 	op, err := OpenSnajpagentTeamScope(ctx, config, send, false, "", nil)
 	if err != nil {
 		return err
@@ -55,6 +64,15 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	automatic := op.Custody.Spec.Worker.HostContextSHA256 != ""
+	if !automatic {
+		stage = ""
+	}
+	step := func(next string) {
+		if stage != "" {
+			stage = next
+		}
+	}
+	step("room_authority")
 	var grant teamruntime.SnajpagentIRCGrant
 	if automatic {
 		room := op.Roster.RoomIRC
@@ -107,6 +125,7 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 			caller, owner, client = member.Caller, member.Worker.Owner, memberView
 		}
 	} else {
+		step("host_owner")
 		host, err := hostcontroller.New(config.HostStateRoot, s.config.SnajpagentNew.HostHelper)
 		if err != nil {
 			return err
@@ -115,6 +134,7 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		if err != nil {
 			return err
 		}
+		step("native_view")
 		if automatic && read && request.MessageID == "" {
 			roomPin, client, checkPeer, err = ownerlaunch.ConnectRoomHistory(ctx, caller.Identity.Directory, executable, owner, group)
 		} else {
@@ -163,6 +183,7 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
 	}
+	step("joined_route")
 	routes, err := snajpagentLiveIRCRoutes(ctx, client, grant.Endpoint, op.Custody.Spec.Worker)
 	if err != nil {
 		return err
@@ -214,6 +235,7 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		return s.publishSnajpagentRoomBoundaryStale(ctx, w, request.IRC.Boundary, check)
 	}
 	if read {
+		step("journal_pin")
 		var recheckPin func(context.Context) error
 		if roomPin != nil {
 			recheckPin = func(ctx context.Context) error { return roomPin.RecheckRoomPrefix(ctx, selected) }
@@ -236,16 +258,22 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 			}
 			recheckPin = pin.Recheck
 		}
+		step("native_read")
 		page, err := client.ReadIRC(ctx, selected, watermark, request.IRC.Before)
 		fallback := useSnajpagentPublicRoom(err, roomPin != nil, selected, grant.Endpoint)
-		if err != nil && !fallback || check(ctx) != nil {
+		if err != nil && !fallback {
+			return err
+		}
+		step("publication_authority")
+		if check(ctx) != nil {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
+		step("room_prefix")
 		if err := recheckPin(ctx); err != nil {
 			return s.snajpagentRoomReadResult(ctx, w, request.IRC.Boundary, check, err)
 		}
 		if fallback {
-			return s.publishSnajpagentPublicRoom(ctx, w, op, roomPin, executable, selected, boundary, request.IRC.Before, check)
+			return s.publishSnajpagentPublicRoom(ctx, w, op, roomPin, executable, selected, boundary, request.IRC.Before, check, step)
 		}
 		s.publishSnajpagentTeamJSON(ctx, w, snajpagentLiveIRCPage(page, boundary, automatic),
 			func(ctx context.Context) error { return errors.Join(check(ctx), recheckPin(ctx)) })
@@ -257,6 +285,38 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 	}
 	s.publishSnajpagentTeamJSON(ctx, w, map[string]string{"state": outcome})
 	return nil
+}
+
+// Record only closed categories for a Room read that returned a hold.
+func (s *Server) logSnajpagentRoomRead(ctx context.Context, stage string, elapsed time.Duration, err error) {
+	if stage == "" || err == nil || s.config.Logger == nil {
+		return
+	}
+	cause := errors.Join(ctx.Err(), err)
+	category := "held"
+	switch {
+	case errors.Is(cause, context.DeadlineExceeded), errors.Is(cause, os.ErrDeadlineExceeded):
+		category = "deadline"
+	case errors.Is(cause, context.Canceled):
+		return
+	case errors.Is(cause, os.ErrPermission):
+		category = "permission"
+	case errors.Is(cause, os.ErrNotExist):
+		category = "missing"
+	case errors.Is(cause, history.ErrProtectedUnsupported):
+		category = "unsupported_coverage"
+	case errors.Is(cause, history.ErrProtectedCoverage):
+		category = "contradicted_coverage"
+	case errors.Is(cause, history.ErrHelperLimit):
+		category = "reader_limit"
+	case errors.Is(cause, history.ErrInvalidPage), errors.Is(cause, sessionview.ErrProtocol):
+		category = "protocol"
+	case errors.Is(cause, sessionview.ErrIRCHistoryUnavailable):
+		category = "native_unavailable"
+	}
+	if takeDiagnosticLog(&s.readDiagnostics.lastRoomLog) {
+		s.config.Logger.Printf("snajpagent_room_read stage=%s category=%s elapsed_ms=%d", stage, category, elapsed.Milliseconds())
+	}
 }
 
 func (s *Server) snajpagentRoomReadResult(ctx context.Context, w http.ResponseWriter, supplied string, check func(context.Context) error, err error) error {

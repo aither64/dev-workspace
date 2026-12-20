@@ -24,8 +24,9 @@ func useSnajpagentPublicRoom(err error, automatic bool, route sessionview.IRCObs
 // mounted grant lends only the already admitted lead's passive helper pool.
 func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.ResponseWriter, op *SnajpagentTeamScope,
 	pin *ownerlaunch.ExactHistoryJournalPin, executable string, route sessionview.IRCObservation, boundary string, before uint64,
-	checkTeam func(context.Context) error,
+	checkTeam func(context.Context) error, step func(string),
 ) error {
+	step("paired_grant")
 	runtime := s.snajpagentHistoryIssuer()
 	scope, custody, caller := op.config.Scope, op.Custody, op.leadCaller()
 	if runtime == nil || runtime.services.protected.openReader == nil || scope != s.snajpagentHistoryScope(scope.Slug) {
@@ -60,6 +61,7 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 	if err := checkAuthority(ctx); err != nil {
 		return err
 	}
+	step("paired_receipt")
 	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, op.admit)
 	if err != nil {
 		return err
@@ -71,7 +73,7 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 		!matchesSnajpagentLeadCommitment(custody, retained.receipt) {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
-	lead := &snajpagentHistoryLead{audience: grant.audience, custody: custody, originalBinding: op.Original, receipt: retained.receipt}
+	lead := &snajpagentHistoryLead{audience: grant.audience, binding: custody.Binding, custody: custody, originalBinding: op.Original, receipt: retained.receipt}
 	snapshot := pin.Idle.Snapshot
 	if pin.Active != nil {
 		snapshot = pin.Active.Snapshot
@@ -84,26 +86,36 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 		snapshot: journal, state: pin.State, authDirectory: pin.State.AuthDirectory, recheck: recheckRoom,
 		idlePin: pin.Idle, activePin: pin.Active, active: pin.Active != nil}
 	services := runtime.services.protected
+	step("paired_reader")
 	reader, err := services.openReader(ctx, executable)
-	if err != nil || reader == "" {
+	if err != nil {
+		return err
+	}
+	if reader == "" {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
+	step("paired_witness")
 	readWitness := func(ctx context.Context) (snajpagentPublicHistoryWitness, error) {
 		return s.readSnajpagentPublicHistoryWitness(ctx, lead, pinned, nil, snajpagentPublicRoomStartup)
 	}
 	witness, err := readWitness(ctx)
-	if err != nil || witness.startup.AuthRevisionSHA256 == "" {
+	if err != nil {
+		return err
+	}
+	if witness.startup.AuthRevisionSHA256 == "" {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
+	step("paired_startup")
 	launch, err := supervisor.ReadWorkerLaunch(custody.Spec.InstanceDirectory, custody.Supervisor,
 		custody.Worker, custody.Owner, executable, services.authDirectory)
 	if err != nil || launch.Request != custody.Spec.Worker || launch.Native.ConfigDigest != retained.receipt.Snajpagent.ConfigDigest {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	selected := snajpagentPublicHistoryReader{executable: reader, witness: witness}
-	if s.verifySnajpagentPublicStartup(ctx, grant, lead, pinned, selected) != nil {
-		return teamruntime.ErrSnajpagentTeamHeld
+	if err := s.verifySnajpagentPublicStartup(ctx, grant, lead, pinned, selected); err != nil {
+		return err
 	}
+	step("paired_masks")
 	gatewayPath, ok := providerconfig.ManagedGatewayKeyPath(launch.Config)
 	if !ok {
 		return teamruntime.ErrSnajpagentTeamHeld
@@ -112,6 +124,7 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 	if err != nil {
 		return err
 	}
+	step("paired_input")
 	store, err := inputdelivery.OpenProvisionedManaged(ctx, scope.UserStateRoot, inputdelivery.ManagedProvisionScope{
 		WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, StoreVersion: services.storeVersion,
 	}, func(_ context.Context, run func() error) error { return run() })
@@ -123,16 +136,19 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 	if err != nil {
 		return err
 	}
+	step("paired_page")
 	page, err := grant.helpers.ReadPublicRoom(ctx, history.PublicDisplayAdmission{
 		ProtectedAdmission: history.ProtectedAdmission{Conversation: ref, Pin: pin.Idle, PolicyRevision: grant.policyRevision,
 			InitialSequence: custody.Input.Sequence, InitialID: custody.Input.RequestID},
 		ActivePin: pin.Active, Reader: reader, Config: launch.Native.ConfigPath, ConfigSHA256: launch.Native.ConfigDigest,
 		AuthDir: services.authDirectory, AuthDirectory: ownerlaunch.JournalFileID(pinned.authDirectory),
 		AuthRevisionSHA256: witness.AuthRevisionSHA256, InputSHA256: inputSHA,
+		TimerWakes: s.snajpagentTimerDisplayScope(lead, reader),
 	}, caller.Owner, route, before, pin)
 	if err != nil {
 		return err
 	}
+	step("paired_publication")
 	runtime.publication.RLock()
 	defer runtime.publication.RUnlock()
 	if runtime.grants[scope] != grant || ctx.Err() != nil {

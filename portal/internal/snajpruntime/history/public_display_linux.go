@@ -68,6 +68,7 @@ type publicDisplayRoomSetup struct {
 }
 
 const publicDisplayMode = "display"
+const timerWakesRequestBytes = len(`,"timer_wakes":1`)
 const emptyPublicDisplayInputSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 // PublicDisplaySource starts no worker and returns only the native reader's
@@ -232,7 +233,7 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 		if slot.child.timerWakes {
 			req.TimerWakes = source.timerWakes
 		}
-		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+int(req.Timing)*timingRequestBytes+int(req.Activity)*activityRequestBytes+int(req.TimerWakes)*len(`,"timer_wakes":1`))
+		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+int(req.Timing)*timingRequestBytes+int(req.Activity)*activityRequestBytes+int(req.TimerWakes)*timerWakesRequestBytes)
 		if err != nil {
 			return NativePage{}, err
 		}
@@ -257,10 +258,10 @@ func (p *HelperPool) ReadPublicRoom(ctx context.Context, admission PublicDisplay
 		return sessionview.IRCPage{}, err
 	}
 	source.helper.checkPagingPin = func(ctx context.Context) error { return pin.RecheckRoomPrefix(ctx, room) }
-	return source.readRoom(ctx, owner, route, before)
+	return source.readRoom(ctx, owner, route, before, admission.TimerWakes && admission.Conversation.Member == "lead")
 }
 
-func (source publicDisplaySource) readRoom(ctx context.Context, owner sessionview.Identity, route sessionview.IRCRoute, before uint64) (sessionview.IRCPage, error) {
+func (source publicDisplaySource) readRoom(ctx context.Context, owner sessionview.Identity, route sessionview.IRCRoute, before uint64, timerWakes bool) (sessionview.IRCPage, error) {
 	helper := source.helper
 	snapshot, bound := helper.key.protected.source, helper.pagingBound
 	if snapshot.Owner.SessionID != owner.SessionID || snapshot.Owner.InstanceID != owner.InstanceID || before > bound.Sequence {
@@ -271,7 +272,11 @@ func (source publicDisplaySource) readRoom(ctx context.Context, owner sessionvie
 	// IRC Before is an exclusive position in the exact current signed journal,
 	// so a request can open a fresh bounded scan after helper eviction.
 	return runHelper(ctx, helper, false, func(slot *helperSlot) (sessionview.IRCPage, error) {
-		fields, err := slot.child.exchangeProtected(req)
+		// This advertisement is scoped to the child started with Room setup.
+		if timerWakes && slot.child.timerWakes {
+			req.TimerWakes = 1
+		}
+		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+int(req.TimerWakes)*timerWakesRequestBytes)
 		if err != nil {
 			return sessionview.IRCPage{}, err
 		}

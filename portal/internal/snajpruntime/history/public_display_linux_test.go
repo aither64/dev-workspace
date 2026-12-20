@@ -217,54 +217,82 @@ func TestPublicDisplayPrivateInputSetupBindsHelperReuse(t *testing.T) {
 }
 
 func TestPublicRoomDisplayUsesSeparateHelperAndCurrentCutForOlder(t *testing.T) {
-	pool := NewHelperPool()
-	t.Cleanup(pool.Close)
-	fixture := fakeAdmission(t, "public-room")
-	bound := pagingTestBound(44)
-	bind := func(room *publicDisplayRoomSetup) publicDisplaySource {
-		t.Helper()
-		helper := pagingTestSource(t, pool, fixture, bound)
-		source, err := preparePublicDisplayScope(helper, PublicDisplayAdmission{
-			InputSHA256: strings.Repeat("a", 64), ProtectedAdmission: ProtectedAdmission{InitialSequence: 2},
-		}, room)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return source
-	}
-	room := sessionview.IRCRoute{Endpoint: "team/" + strings.Repeat("1", 32), Room: "#team", Identity: "operator",
-		Generation: 1, Connection: strings.Repeat("2", 32), Conversation: strings.Repeat("3", 32), Membership: strings.Repeat("4", 32)}
-	owner := sessionview.Identity{SessionID: fixture.Conversation.NativeID, InstanceID: protectedInstance}
-	messageRequest := PageRequest{Target: fixture.Conversation, Watermark: bound, Before: bound.Sequence + 1}
-	readMessages := func() {
-		t.Helper()
-		if _, err := bind(nil).ReadHistoryPage(t.Context(), messageRequest); err != nil {
-			t.Fatal(err)
-		}
-	}
-	readRoom := func(before uint64) sessionview.IRCPage {
-		t.Helper()
-		page, err := bind(&publicDisplayRoomSetup{Instance: owner.InstanceID, Route: room.WireFields()}).readRoom(t.Context(), owner, room, before)
-		if err != nil || len(page.Rows) != 1 || page.Rows[0].Text != "Team [masked]" {
-			t.Fatalf("room read returned %d rows: %v", len(page.Rows), err)
-		}
-		return page
-	}
-	readMessages()
-	newest := readRoom(0)
-	if !newest.More || newest.NextBefore != 20 {
-		t.Fatalf("room cursor: %d, %t", newest.NextBefore, newest.More)
-	}
-	readMessages()
-	if older := readRoom(newest.NextBefore); older.More || older.Rows[0].Seq >= newest.NextBefore {
-		t.Fatal("older room page used a different journal cut")
-	}
-	room.Generation++
-	readRoom(newest.NextBefore)
-	log := traffic(t, fixture)
-	if strings.Count(log, "display-messages\n") != 1 || strings.Count(log, "display-room\n") != 2 ||
-		strings.Count(log, "public-read 44 20\n") != 2 {
-		t.Fatalf("unexpected helper starts or misses: %q", log)
+	for _, tc := range []struct {
+		name      string
+		advertise bool
+		scope     bool
+	}{
+		{name: "legacy", scope: true},
+		{name: "timer unqualified", advertise: true},
+		{name: "timer qualified", advertise: true, scope: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := NewHelperPool()
+			t.Cleanup(pool.Close)
+			scenario := "public-room"
+			if tc.advertise {
+				scenario = "public-room-timer"
+			}
+			fixture := fakeAdmission(t, scenario)
+			bound := pagingTestBound(44)
+			bind := func(room *publicDisplayRoomSetup) publicDisplaySource {
+				t.Helper()
+				helper := pagingTestSource(t, pool, fixture, bound)
+				source, err := preparePublicDisplayScope(helper, PublicDisplayAdmission{
+					InputSHA256: strings.Repeat("a", 64), ProtectedAdmission: ProtectedAdmission{InitialSequence: 2},
+				}, room)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return source
+			}
+			room := sessionview.IRCRoute{Endpoint: "team/" + strings.Repeat("1", 32), Room: "#team", Identity: "operator",
+				Generation: 1, Connection: strings.Repeat("2", 32), Conversation: strings.Repeat("3", 32), Membership: strings.Repeat("4", 32)}
+			owner := sessionview.Identity{SessionID: fixture.Conversation.NativeID, InstanceID: protectedInstance}
+			messageRequest := PageRequest{Target: fixture.Conversation, Watermark: bound, Before: bound.Sequence + 1}
+			readMessages := func() {
+				t.Helper()
+				if _, err := bind(nil).ReadHistoryPage(t.Context(), messageRequest); err != nil {
+					t.Fatal(err)
+				}
+			}
+			readRoom := func(before uint64) sessionview.IRCPage {
+				t.Helper()
+				page, err := bind(&publicDisplayRoomSetup{Instance: owner.InstanceID, Route: room.WireFields()}).readRoom(t.Context(), owner, room, before, tc.scope)
+				if tc.advertise && !tc.scope {
+					if !errors.Is(err, ErrProtectedUnsupported) || len(page.Rows) != 0 {
+						t.Fatalf("unqualified timer projection returned %d rows: %v", len(page.Rows), err)
+					}
+					return page
+				}
+				if err != nil || len(page.Rows) != 1 || page.Rows[0].Text != "Team [masked]" {
+					t.Fatalf("room read returned %d rows: %v", len(page.Rows), err)
+				}
+				return page
+			}
+			readMessages()
+			newest := readRoom(0)
+			if tc.advertise && !tc.scope {
+				return
+			}
+			if !newest.More || newest.NextBefore != 20 {
+				t.Fatalf("room cursor: %d, %t", newest.NextBefore, newest.More)
+			}
+			readMessages()
+			if older := readRoom(newest.NextBefore); older.More || older.Rows[0].Seq >= newest.NextBefore {
+				t.Fatal("older room page used a different journal cut")
+			}
+			room.Generation++
+			readRoom(newest.NextBefore)
+			log := traffic(t, fixture)
+			if tc.advertise && strings.Count(log, "room-timer-request\n") != 3 {
+				t.Fatalf("timer opt-in missing on Newest or Older: %q", log)
+			}
+			if strings.Count(log, "display-messages\n") != 1 || strings.Count(log, "display-room\n") != 2 ||
+				strings.Count(log, "public-read 44 20\n") != 2 {
+				t.Fatalf("unexpected helper starts or misses: %q", log)
+			}
+		})
 	}
 }
 
@@ -334,7 +362,12 @@ func fakePublicRoomDisplay(dotdir, session string) int {
 	} else {
 		fmt.Fprintln(log, "display-room")
 	}
-	if output.Encode(map[string]any{"type": "display_ready", "session": session}) != nil {
+	timerRoom := setup.Room != nil && filepath.Base(dotdir) == "public-room-timer"
+	ready := map[string]any{"type": "display_ready", "session": session}
+	if timerRoom {
+		ready["timer_wakes"] = 1
+	}
+	if output.Encode(ready) != nil {
 		return 2
 	}
 	for input.Scan() {
@@ -354,6 +387,18 @@ func fakePublicRoomDisplay(dotdir, session string) int {
 			}
 			if output.Encode(map[string]any{"type": "protected_public_page", "session": session, "request": req,
 				"page_watermark": helperWatermark(pagingTestBound(req.Through)), "rows": []Row{}, "next_before": 0, "more": false, "final_id": nil}) != nil {
+				return 2
+			}
+			continue
+		}
+		if req.TimerWakes != 0 {
+			if !timerRoom || req.TimerWakes != 1 {
+				return 2
+			}
+			fmt.Fprintln(log, "room-timer-request")
+		} else if timerRoom {
+			// A timer wake in this synthetic prefix requires the Room opt-in.
+			if output.Encode(map[string]any{"type": "coverage_hold", "reason": "unsupported", "rows": []Row{}}) != nil {
 				return 2
 			}
 			continue

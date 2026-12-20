@@ -144,6 +144,7 @@ type readDiagnosticState struct {
 	sequence       atomic.Uint64
 	lastLog        atomic.Int64
 	lastServiceLog atomic.Int64
+	lastRoomLog    atomic.Int64
 }
 
 // Service producers can outlive their first HTTP waiter. Record their actual

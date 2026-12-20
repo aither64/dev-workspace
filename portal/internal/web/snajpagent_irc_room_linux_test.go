@@ -3,8 +3,10 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,11 +14,46 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
+
+func TestIRCRoomFailureLogUsesOnlyFixedCategories(t *testing.T) {
+	for _, tc := range []struct {
+		stage, category string
+		err             error
+	}{
+		{"host_owner", "permission", os.ErrPermission},
+		{"native_view", "missing", os.ErrNotExist},
+		{"native_read", "deadline", context.DeadlineExceeded},
+		{"native_read", "native_unavailable", sessionview.ErrIRCHistoryUnavailable},
+		{"paired_page", "unsupported_coverage", history.ErrProtectedUnsupported},
+		{"paired_page", "contradicted_coverage", history.ErrProtectedCoverage},
+		{"paired_page", "reader_limit", history.ErrHelperLimit},
+		{"paired_page", "", context.Canceled},
+	} {
+		t.Run(tc.stage+"/"+tc.category, func(t *testing.T) {
+			var output bytes.Buffer
+			s := &Server{}
+			s.config.Logger = log.New(&output, "", 0)
+			for i := 0; i < 2; i++ {
+				s.logSnajpagentRoomRead(t.Context(), tc.stage, 1370*time.Millisecond,
+					errors.Join(errors.New("synthetic private data"), tc.err))
+			}
+			want := "snajpagent_room_read stage=" + tc.stage + " category=" + tc.category + " elapsed_ms=1370\n"
+			if tc.category == "" {
+				want = ""
+			}
+			if output.String() != want {
+				t.Fatal("Room diagnostics did not preserve the fixed, rate-limited category")
+			}
+		})
+	}
+}
 
 func TestIRCRoomBrowserRouteUsesOnlyCurrentOperatorChannel(t *testing.T) {
 	const endpoint = "team/3f46cfabf6f74080a17c829e4f6e0015"
