@@ -2790,6 +2790,178 @@ func TestSnajpagentProtectedSendHTTPLookupRenewal(t *testing.T) {
 	}
 }
 
+func TestSnajpagentProtectedDirectHTTPResumesUnissued(t *testing.T) {
+	f := newProtectedDirectHTTPFixture(t, true)
+	f.reopenPaired(t, GatewayTurnsWrite)
+	enableSnajpagentSendLookupRenewal(f, true)
+	land := func() string {
+		t.Helper()
+		w := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+		f.grant, _ = f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
+		if w.Code != http.StatusOK || f.grant == nil {
+			t.Fatalf("protected landing unavailable: %d", w.Code)
+		}
+		return f.grant.scope
+	}
+	scope := land()
+	savedOffer := f.newestFrontier(t, scope)
+	wire := f.directFixture(directHTTPText)
+	pin := f.native.pin
+	f.native.pin = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
+		proof, err := pin(ctx, dotdir, executable, owner, group)
+		if err != nil {
+			return proof, err
+		}
+		observe := proof.observe
+		checks := 0
+		proof.observe = func(ctx context.Context) (sessionview.State, error) {
+			checks++
+			if checks == 2 {
+				return sessionview.State{}, sessionlaunch.ErrHeld
+			}
+			return observe(ctx)
+		}
+		return proof, nil
+	}
+	f.peer = func(w *initialInputWirePeer) error {
+		if err := wire.bindWire(w); err != nil {
+			return err
+		}
+		frame, err := w.read()
+		if err != nil {
+			return err
+		}
+		id, _ := frame["id"].(string)
+		if len(frame) != 2 || frame["type"] != "receipt" || !snajpagentNativeID.MatchString(id) {
+			return fmt.Errorf("unexpected pre-issue frame: %v", frame["type"])
+		}
+		if err := w.reply(initialInputFrame{"type": "result", "id": id, "status": "unknown"}); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	first := f.post(t, scope, savedOffer, directHTTPBody(false), nil, nil)
+	awaitInitialInputPeer(t, f.done)
+	if first.Code != http.StatusConflict || !strings.Contains(first.Body.String(), "message_delivery_unknown") {
+		t.Fatalf("interrupted original did not hold: %d", first.Code)
+	}
+	var saved inputdelivery.ManagedAttempt
+	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+		row, err := store.Load(t.Context(), wire.key())
+		if err != nil || row.Claim == nil || row.InputIssued || row.Retired || row.Intent.Selection != savedOffer ||
+			row.InputProof.State != "" {
+			return fmt.Errorf("original did not retain an unissued claim: %v", err)
+		}
+		saved = row
+		return nil
+	})
+	f.native.pin = pin
+	f.server.snajpagentHistory.retireHistoryGrant(f.grant)
+	newScope := land()
+	newOffer := f.newestFrontier(t, newScope)
+	if newScope == scope || newOffer == savedOffer {
+		t.Fatal("regain did not produce an independent scope and offer")
+	}
+
+	mark := func(req *http.Request) { req.Header.Set(snajpagentSendRenewalHeader, "1") }
+	connections, pins := f.connects.Load(), f.pins.Load()
+	for _, tc := range []struct {
+		name, offer, body string
+		marker            bool
+	}{
+		{name: "unmarked", offer: savedOffer, body: directHTTPBody(true)},
+		{name: "changed selector", offer: newOffer, body: directHTTPBody(true), marker: true},
+		{name: "changed text", offer: savedOffer, body: directHTTPMessage(directHTTPBrowserID, "Other fixture text.", true), marker: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var setMarker func(*http.Request)
+			if tc.marker {
+				setMarker = mark
+			}
+			got := f.post(t, newScope, tc.offer, tc.body, setMarker, nil)
+			if got.Code != http.StatusConflict || got.Header().Get(snajpagentSendRenewalHeader) != "" {
+				t.Fatalf("unproved retry escaped hold: %d", got.Code)
+			}
+		})
+	}
+	// A renewal hint is valid while active, but must keep this key pinned
+	// to Direct. No controller or journal pin can be acquired on lookup.
+	f.activeAtPin.Store(true)
+	lookup := f.post(t, newScope, savedOffer, directHTTPBody(true), mark, nil)
+	if lookup.Code != http.StatusServiceUnavailable || lookup.Header().Get(snajpagentSendRenewalHeader) != "direct" ||
+		!strings.Contains(lookup.Body.String(), "message_not_sent") || !strings.Contains(lookup.Body.String(), `"retryable":true`) ||
+		f.connects.Load() != connections || f.pins.Load() != pins {
+		t.Fatalf("lookup did not return a passive renewal: %d", lookup.Code)
+	}
+	f.activeAtPin.Store(false)
+	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+		row, err := store.Load(t.Context(), wire.key())
+		if err != nil || !reflect.DeepEqual(row, saved) {
+			return fmt.Errorf("lookup changed the durable claim: %v", err)
+		}
+		return nil
+	})
+
+	wire.claim.RequestID = saved.Claim.RequestID
+	const nextGeneration = directFixtureGeneration + 1
+	var inputs atomic.Int32
+	f.peer = func(w *initialInputWirePeer) error {
+		if err := w.exchange(initialInputFrame{"type": "reserve"},
+			initialInputFrame{"type": "reserved", "generation": nextGeneration}); err != nil {
+			return err
+		}
+		if err := w.exchange(initialInputFrame{"type": "commit", "generation": nextGeneration},
+			initialInputFrame{"type": "bound", "generation": nextGeneration, "unrouted_drafts": true}); err != nil {
+			return err
+		}
+		for range 2 {
+			if err := wire.lookupMiss(w); err != nil {
+				return err
+			}
+		}
+		frame := wire.submit()
+		frame["generation"] = nextGeneration
+		if err := w.expect(frame); err != nil {
+			return err
+		}
+		inputs.Add(1)
+		reply := wire.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")
+		reply["expected"].(initialInputFrame)["generation"] = nextGeneration
+		if err := w.reply(reply); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	resumed := f.post(t, newScope, newOffer, directHTTPBody(false), nil, nil)
+	awaitInitialInputPeer(t, f.done)
+	if resumed.Code != http.StatusAccepted || !strings.Contains(resumed.Body.String(), directHTTPBrowserID) || inputs.Load() != 1 {
+		t.Fatalf("original Direct did not issue once: %d, inputs=%d", resumed.Code, inputs.Load())
+	}
+	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+		row, err := store.Claimed(t.Context(), *saved.Claim)
+		if err != nil || !row.InputIssued || row.Key != saved.Key || row.Intent.Selection != newOffer ||
+			row.Intent.ControllerGeneration != nextGeneration || row.Intent.Wire != saved.Intent.Wire ||
+			row.InputProof.State != inputdelivery.ManagedProofAccepted {
+			return fmt.Errorf("resumed claim did not retain exact accepted input: %v", err)
+		}
+		return nil
+	})
+
+	f.peer = func(w *initialInputWirePeer) error {
+		reply := wire.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")
+		reply["expected"].(initialInputFrame)["generation"] = nextGeneration
+		if err := w.exchange(initialInputFrame{"type": "receipt", "id": wire.claim.RequestID}, reply); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	duplicate := f.post(t, newScope, newOffer, directHTTPBody(false), nil, nil)
+	awaitInitialInputPeer(t, f.done)
+	if duplicate.Code != http.StatusAccepted || inputs.Load() != 1 {
+		t.Fatalf("issued duplicate did not stay receipt-only: %d, inputs=%d", duplicate.Code, inputs.Load())
+	}
+}
+
 func TestSnajpagentProtectedDirectHTTPLookupRenewalRacesOriginal(t *testing.T) {
 	f := newProtectedDirectHTTPFixture(t, true)
 	f.reopenPaired(t, GatewayTurnsWrite)
