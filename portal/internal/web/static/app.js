@@ -10389,6 +10389,14 @@
   let planImplementationInFlight = false;
   const pendingMessages = new Map();
   const receiptEnquiries = new Set();
+  let codexReceiptCheck = null;
+  const checkingCodexReceipt = id => codexReceiptCheck?.threadID === currentThreadId && codexReceiptCheck?.id === id;
+  const clearCodexReceiptCheck = () => {
+    if (!codexReceiptCheck) return;
+    clearTimeout(codexReceiptCheck.refresh);
+    clearTimeout(codexReceiptCheck.expiry);
+    codexReceiptCheck = null;
+  };
   let deliveryRetries = null;
   const inFlightMessageIDs = new Set();
   const requestInputDrafts = new Map(), promptStatuses = new Map(), respondingPrompts = new Set(), answeredOffers = new Set();
@@ -10593,7 +10601,8 @@
     for (const entry of pendingMessages.values()) {
       const cleanup = messageDispatcher?.isConfirmed(entry.id) && messageDispatcher.entries.some(candidate => candidate.id === entry.id);
       const heldUnknown = entry.state === "unknown" && messageDispatcher?.entries.some(candidate => candidate.id === entry.id);
-      const label = cleanup ? "Sent; delivery status could not be saved." : messageReceiptLabel({...entry, ...(heldUnknown ? {dismissed: false} : {}), checkingDelivery: receiptEnquiries.has(entry.id)}, sendAttemptStorage?.conversationScope ? "pi" : "codex");
+      const checkingCodex = checkingCodexReceipt(entry.id);
+      const label = cleanup ? "Sent; delivery status could not be saved." : messageReceiptLabel({...entry, ...(heldUnknown ? {dismissed: false} : {}), checkingDelivery: checkingCodex || receiptEnquiries.has(entry.id)}, sendAttemptStorage?.conversationScope ? "pi" : "codex");
       if (!label) continue;
       const item = messageReceiptRow(document, entry.state, label, entry.message);
       const description = cleanup ? "" : messageReceiptDescription(entry);
@@ -10612,7 +10621,7 @@
         failedDraft.addEventListener("input", () => failedMessageDrafts.set(entry.id, failedDraft.value));
         item.append(failedDraft);
       }
-      if (!(entry.context || "") && entry.state !== "sending") {
+      if (!(entry.context || "") && entry.state !== "sending" && !checkingCodex) {
         const actions = document.createElement("div");
         actions.className = "message-receipt-actions";
         if (cleanup || ["unknown", "unsent", "waiting", "failed", "pending"].includes(entry.state) &&
@@ -11363,15 +11372,20 @@
     historyControls.hidden = !historyStatus.textContent && repairHistoryButton.hidden;
   };
   const observePageReceipts = (entries, threadID) => {
+    const storage = sendAttemptStorage, dispatcher = messageDispatcher;
     void markTranscriptMessagesObserved(new Map(pendingMessages), entries).then((observed) => {
-      if (currentThreadId !== threadID || pageReads.paused) return;
+      if (currentThreadId !== threadID || pageReads.paused || storage !== sendAttemptStorage ||
+          dispatcher !== messageDispatcher || client.isCurrentConversation?.() === false) return;
       for (const receipt of observed) {
         const current = pendingMessages.get(receipt.id);
-        if (!current || current.message !== receipt.message || current.state === "observed") continue;
+        if (!current || current.message !== receipt.message || current.state === "observed" ||
+            !sameAttemptAttachments(current.attachmentIds, receipt.attachmentIds)) continue;
         pendingMessages.set(receipt.id, receipt);
-        storeSendAttempt(sendAttemptStorage, slug, threadID, receipt);
+        storeSendAttempt(storage, slug, threadID, receipt);
+        if (checkingCodexReceipt(receipt.id)) clearCodexReceiptCheck();
         clearSubmissionFailure(submissionIdentity(threadID, receipt.id));
-        try { messageDispatcher?.confirm(receipt.id); } catch (error) { showSubmissionFailure(error, submissionIdentity(threadID, receipt.id)); }
+        try { if (dispatcher?.threadID === threadID) dispatcher.confirm(receipt.id); }
+        catch (error) { showSubmissionFailure(error, submissionIdentity(threadID, receipt.id)); }
       }
       if (observed.length) renderMessageReceipts();
       acknowledgeTranscriptMessages();
@@ -11386,6 +11400,7 @@
     if (piBackend && !composerReady && kind !== "newest") return;
     const threadChanged = Boolean(currentThreadId && currentThreadId !== payload.threadId);
     if (threadChanged) {
+      clearCodexReceiptCheck();
       if (stopNotice && stopNotice.threadId !== payload.threadId) {
         stopNotice = null;
         composerView?.setInterruptPending(false);
@@ -12173,7 +12188,7 @@
   };
 
   const retryMessageReceipt = async (id, {automatic = false} = {}) => {
-    if (!piAttemptReady(pendingMessages.get(id)) || !automatic && !canSubmitExplicitInput()) return;
+    if (checkingCodexReceipt(id) || !piAttemptReady(pendingMessages.get(id)) || !automatic && !canSubmitExplicitInput()) return;
     if (piBackend && pendingMessages.get(id)?.piNativePending) {
       if (!automatic) await reconcilePiPendingMessages(id);
       return;
@@ -12249,6 +12264,7 @@
   };
 
   const resendMessageReceipt = async id => {
+    if (checkingCodexReceipt(id)) return;
     if (!interactive || executionHeld || liveSettingsSaving || messageDispatchInFlight || planImplementationInFlight || inFlightMessageIDs.has(id)) return;
     const threadID = currentThreadId;
     const original = pendingMessages.get(id);
@@ -12405,6 +12421,29 @@
       pendingMessages.set(entry.id, entry);
       clearSubmissionFailure(submissionIdentity(dispatchThreadID, entry.id), dispatchOperations.get(entry.id));
     };
+    const checkCodexReceipt = (attempt, error, entry) => {
+      const ambiguousReply = !error.status || [502, 503, 504].includes(error.status) || error.code === "message_delivery_unknown";
+      if (!codexBackend || attempt.action !== "send" || attempt.context || attempt.retry ||
+          entry?.state !== "unknown" || error.deliveryConfirmed || !inFlightMessageIDs.has(attempt.id) || !ambiguousReply) return false;
+      const id = attempt.id, operation = dispatchOperations.get(id);
+      const check = {id, threadID: dispatchThreadID};
+      clearCodexReceiptCheck();
+      codexReceiptCheck = check;
+      const stillUnknown = () => codexReceiptCheck === check && dispatchCurrent() && pendingMessages.get(id)?.state === "unknown";
+      // History can prove acceptance without retrying an ambiguous mutation.
+      // Keep the durable Unknown head in place while the normal reads converge.
+      check.refresh = setTimeout(() => {
+        if (stillUnknown() && !pageReads.paused && !document.hidden) scheduleRefresh(0);
+      }, refreshPolicy.retryInitialMs);
+      check.expiry = setTimeout(() => {
+        const unresolved = stillUnknown();
+        if (codexReceiptCheck === check) clearCodexReceiptCheck();
+        if (!unresolved) return;
+        renderMessageReceipts();
+        showSubmissionFailure(error, submissionIdentity(dispatchThreadID, id), operation);
+      }, 2 * refreshPolicy.retryInitialMs);
+      return true;
+    };
     messageDispatcher = createMessageDispatch({
       storage: sendAttemptStorage,
       backend: piBackend ? "pi" : "codex",
@@ -12462,7 +12501,8 @@
         const entry = messageDispatcher.entries.find(entry => entry.id === attempt.id);
         if (dispatchCurrent() && (entry?.state === "unsent" || piBackend && isTerminalPiSend(entry)) && storeSendAttempt(sendAttemptStorage, slug, dispatchThreadID, entry)) deliveryRetries?.schedule(attempt.id, error);
         else deliveryRetries?.stop(attempt.id);
-        if (dispatchCurrent() && (error.deliveryConfirmed || !["accepted", "observed"].includes(pendingMessages.get(attempt.id)?.state))) {
+        if (dispatchCurrent() && (error.deliveryConfirmed || !["accepted", "observed"].includes(pendingMessages.get(attempt.id)?.state)) &&
+            !checkCodexReceipt(attempt, error, entry)) {
           showSubmissionFailure(error, submissionIdentity(dispatchThreadID, attempt.id, attempt.action), dispatchOperations.get(attempt.id));
         }
         if (dispatchCurrent()) { scheduleRefresh(0); void refreshSessionDetails(); }
@@ -12615,7 +12655,7 @@
     dispatchInitialized = true;
     dropPendingMessage = id => {
       const attempt = pendingMessages.get(id);
-      if (!attempt || attempt.piNativePending || attempt.dropped || attempt.context || attempt.action === "queue" ||
+      if (!attempt || checkingCodexReceipt(id) || attempt.piNativePending || attempt.dropped || attempt.context || attempt.action === "queue" ||
           !["waiting", "failed", "unsent", "unknown"].includes(attempt.state) ||
           !dispatchCurrent() || messageDispatcher.active ||
           messageDispatchInFlight || inFlightMessageIDs.has(id) || messageDispatcher.isConfirmed(id)) return;

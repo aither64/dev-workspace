@@ -33,6 +33,8 @@ function fixture(options = {}) {
   });
   vm.runInContext([
     section('  let piDispatchRevision =', '  let bindMessageComposer ='),
+    section('  let codexReceiptCheck =', '  let deliveryRetries ='),
+    section('  const sameAttemptAttachments =', '  const configureDurableAttemptStore ='),
     section('  const submissionStatus =', '  const form = document.getElementById("message-form");'),
     section('  const markMessageOutcomeUnknown =', '  const recoverPlanAttempts ='),
     section('  const acknowledgeTranscriptMessages =', '  const renderPlanActions ='),

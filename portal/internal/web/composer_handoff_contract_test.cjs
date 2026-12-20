@@ -26,6 +26,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
   const context = vm.createContext({portalDeliverySupported:false, deliveryRetries: null, crypto: {randomUUID}, currentThreadId: retained.threadId || "thread-1", conversationID: "conversation", slug: "example",
     client: {message: dispatch("send"), queueMessage: dispatch("queue")}, interactive: true, executionHeld: false,
     canSubmitExplicitInput: () => context.interactive && !context.inputBlockedReason,
+    codexBackend: false,
     piBackend: retained.pi === true, isTerminalPiSend: helpers.isTerminalPiSend, isPiDelivery: helpers.isPiDelivery, isPendingPiSend: helpers.isPendingPiSend, piReady: true,
     piInputDeliverySupported: retained.delivery === true, reconcilePiPendingMessages: null,
     piSendReady: () => !context.piBackend || context.piReady, consumePiIdle: () => { if (context.piBackend) context.piReady = false; },
@@ -53,6 +54,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     applyCurrentSettings() {}, acknowledgeTranscriptMessages() {},
   });
   const queueSaved = retained.queueSaved || storage();
+  vm.runInContext(section("  let codexReceiptCheck =", "  let deliveryRetries ="), context);
   if (retained.assets) {
     helpers.configureDurableAttemptStore(retained.assets.createDurableAttemptStore);
     context.queueAttemptStorage = Object.assign(queueSaved, retained.pi ? {conversationScope: "fixture-pi"} : {});
