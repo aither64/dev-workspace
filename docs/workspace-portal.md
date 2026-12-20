@@ -1077,6 +1077,12 @@ attachments in the same tab. Pending messages keep their existing delivery
 checks. If access or ownership changes, or an unfinished attachment makes
 recovery unsafe, the tab stays on hold.
 
+When you return to a background tab, the protected conversation keeps its
+visible messages, queue and draft while it refreshes. If you were following
+the latest messages, the view stays at the bottom. If you scroll up while
+the refresh is pending, the view keeps that position. Actions wait for fresh
+proof that they are available.
+
 The portal keeps the grant and journal pinned until it flushes the
 HTTP/1.x response. A successful flush confirms a write to the local
 connection. It cannot confirm delivery to the browser.
