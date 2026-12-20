@@ -1273,7 +1273,7 @@ test("mounted work line keeps idle and classified-wait duration coherent beside 
 });
 
 test("mounted protected Work shows authenticated timing and retries unavailable Activity promptly", async () => {
-  const {activityPresentation, activityStatusPresentation, createTimingClock} = require("./static/app.js");
+  const {activityPresentation, activityStatusPresentation} = require("./static/app.js");
   const elements = new Map(["codex-work", "codex-duration", "codex-work-elapsed", "codex-work-label",
     "codex-work-counts", "codex-status"].map(id => [id, {
     textContent: "", hidden: false, classList: {toggle() {}, remove() {}},
@@ -1295,7 +1295,7 @@ test("mounted protected Work shows authenticated timing and retries unavailable 
     });`, {
     page: {getElementById: id => elements.get(id)}, browser, Date: {now: () => now},
     refreshPolicy: {activityIdleMs: 30_000, activityActiveMs: 5_000, activityIdleFreshMs: 35_000, activityActiveFreshMs: 15_000},
-    createTimingClock: () => createTimingClock(() => now), activityPresentation, activityStatusPresentation,
+    activityPresentation, activityStatusPresentation,
     protectedTurnCounts, AbortController, AbortSignal,
     protectedControllerAttached: Symbol(), protectedStopFrontier: Symbol(), protectedComposerFrontiers: Symbol(),
   });
@@ -1344,18 +1344,20 @@ test("mounted protected Work shows authenticated timing and retries unavailable 
 
   now += 15_001;
   timer();
-  assert.equal(showText("codex-work-label"), "Activity unavailable");
-  assert.equal(showText("codex-work-elapsed"), "");
-  assert.equal(summary.textContent, "Timing unavailable");
-  assert.equal(timer, null);
+  assert.equal(showText("codex-work-label"), "Working");
+  assert.equal(showText("codex-work-elapsed"), "19s this turn");
+  assert.equal(summary.textContent, "Working 19s · Waiting 2s · Idle 3s");
+  assert.equal(delay, 1000);
   assert.equal(showText("codex-work-counts"), "");
 
-  display.show({...covered, observedAtMs: now, stale: true}, "0");
-  assert.equal(showText("codex-work-label"), "Activity unavailable");
-  assert.equal(summary.textContent, "Timing unavailable");
-  display.show(null, "");
-  assert.equal(showText("codex-work-label"), "Activity unavailable");
-  assert.equal(summary.textContent, "Timing unavailable");
+  assert.equal(display.show({...covered, observedAtMs: now, stale: true}, "0"), false);
+  assert.equal(showText("codex-status"), "Working");
+  display.fail();
+  assert.equal(showText("codex-status"), "Couldn’t load activity");
+  assert.equal(showText("codex-work-elapsed"), "19s this turn");
+  now += 1_000;
+  timer();
+  assert.equal(showText("codex-work-elapsed"), "20s this turn");
 
   const stop = mountStop({async activity() {
     if (!response) throw new Error("Missing selected member snapshot");
@@ -1363,7 +1365,7 @@ test("mounted protected Work shows authenticated timing and retries unavailable 
   }});
   let response = null;
   await stop.read();
-  assert.equal(showText("codex-work-label"), "Activity unavailable");
+  assert.equal(showText("codex-status"), "Couldn’t load activity");
   assert.equal(delay, 5_000, "a missing member snapshot must not choose the Idle interval");
   now += delay;
   response = {currentState: "idle", observedAtMs: now};
@@ -1377,7 +1379,7 @@ test("mounted protected Work shows authenticated timing and retries unavailable 
   assert.equal(delay, 30_000, "Idle activity can remain valid until its freshness budget ends");
   now += delay;
   await stop.read();
-  assert.equal(showText("codex-work-label"), "Activity unavailable");
+  assert.equal(showText("codex-status"), "Idle");
   assert.equal(delay, 5_000, "an expired Idle sample must not choose the Idle interval");
   stop.clear();
   assert.equal(timer, null, "scope invalidation cancels the pending retry");

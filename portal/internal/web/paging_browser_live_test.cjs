@@ -1930,28 +1930,37 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
   const teamScope = "b".repeat(64), memberScope = "a".repeat(64), turn = "1".repeat(32);
   const leadThread = "2".repeat(32);
   const errors = [];
+  const idleSinceByThread = new Map();
   let leadState = "idle", peerState = "working", heldLead = null, heldActivity = null, peerReads = 0;
+  let activityReads = 0, failActivity = false, releaseLeadHistory = null;
   page.on("pageerror", error => errors.push(error.message));
   await page.clock.install();
   const state = async (threadId, currentState) => {
     const now = await page.evaluate(() => Date.now());
+    if (!idleSinceByThread.has(threadId)) idleSinceByThread.set(threadId, now - 1000);
     return {threadId, currentState, currentTurnId: currentState === "idle" ? "" : turn,
       ...(currentState === "waiting" ? {waitReason: "subagents"} : {}),
-      observedAtMs: now, stateSinceMs: now - 1000, startedAtMs: currentState === "working" ? now - 1000 : 0};
+      observedAtMs: now, stateSinceMs: currentState === "idle" ? idleSinceByThread.get(threadId) : now - 1000,
+      startedAtMs: currentState === "working" ? now - 1000 : 0};
   };
-  await page.route("**/thread/page**", route => route.fulfill({json: {
-    threadId: leadThread, status: leadState === "idle" ? "idle" : "active", entries: [], hasOlder: false,
-  }}));
+  await page.route("**/thread/page**", async route => {
+    await releaseLeadHistory?.promise;
+    return route.fulfill({json: {
+      threadId: leadThread, status: leadState === "idle" ? "idle" : "active", entries: [], hasOlder: false,
+    }});
+  });
   await page.route("**/team-thread?**", route => route.fulfill({json: {
     member: "implementer0", transcript: {threadId: memberScope, status: "idle", entries: [], hasOlder: false},
   }}));
   await page.route("**/activity", async route => {
+    activityReads++;
     const held = heldActivity;
     if (held) {
       heldActivity = null;
       held.started.resolve();
       await held.release.promise;
     }
+    if (failActivity) return route.fulfill({status: 503});
     await route.fulfill({json: await state(leadThread, leadState),
       headers: leadState === "working" ? {"X-Workspace-Stop-Frontier": turn} : {}});
   });
@@ -1994,6 +2003,17 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
   });
   const label = page.locator("#codex-work-label"), badge = page.locator("#codex-status");
   const selector = page.locator("#codex-member"), stop = page.locator("#interrupt");
+  const elapsed = page.locator("#codex-work-elapsed");
+  const visibleSeconds = async () => {
+    const match = /^(?:(\d+)m )?(\d+)s idle$/.exec(await elapsed.textContent());
+    return match ? 60 * Number(match[1] || 0) + Number(match[2]) : -1;
+  };
+  const expectClockAdvanced = async seconds => {
+    const previous = await visibleSeconds();
+    assert.ok(previous >= 0);
+    await page.clock.runFor(seconds * 1000);
+    await expect.poll(visibleSeconds).toBeGreaterThanOrEqual(previous + seconds - 1);
+  };
   const holdNextLead = () => {
     heldLead = {started: Promise.withResolvers(), release: Promise.withResolvers(), finished: Promise.withResolvers()};
     return heldLead;
@@ -2011,6 +2031,7 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
   await expect(badge).toHaveText("Idle");
   warm.release.resolve();
   await warm.finished.promise;
+  await expectClockAdvanced(18);
 
   const old = holdNextLead();
   await page.clock.fastForward(5200);
@@ -2024,25 +2045,53 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
 
   peerState = "partial";
   await selector.selectOption("lead");
-  await expect(label).toHaveText("Team status unavailable");
+  await expect(label).toHaveText("Idle");
   await expect(badge).toHaveText("Idle");
   peerState = "idle";
   await page.clock.fastForward(5200);
   await expect(label).toHaveText("Idle");
 
-  await page.locator("#session-tab-team").click();
-  const hiddenReads = peerReads;
-  await page.clock.fastForward(40_000);
+  const nextActivity = () => page.waitForResponse(response => response.url().endsWith("/activity"));
+  for (let poll = 0; poll < 2; poll++) {
+    const beforePoll = await visibleSeconds(), response = nextActivity();
+    await page.clock.fastForward(30_300);
+    assert.equal((await response).status(), 200);
+    await expect.poll(visibleSeconds).toBeGreaterThanOrEqual(beforePoll + 29);
+    await expectClockAdvanced(2);
+  }
+
+  const setHidden = hidden => page.evaluate(hidden => {
+    Object.defineProperty(document, "hidden", {configurable: true, value: hidden});
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  const beforeHidden = await visibleSeconds();
+  await setHidden(true);
+  const hiddenReads = peerReads, hiddenActivityReads = activityReads;
+  await page.clock.fastForward(10 * 60_000);
   assert.equal(peerReads, hiddenReads, "hidden Conversation does not poll peers");
+  assert.equal(activityReads, hiddenActivityReads, "hidden Conversation does not poll Activity");
   const resumed = {started: Promise.withResolvers(), release: Promise.withResolvers()};
+  // Keep the independent Newest refresh from racing the selected read.
+  releaseLeadHistory = Promise.withResolvers();
   heldActivity = resumed;
+  await setHidden(false);
+  await resumed.started.promise;
+  await expect(badge).toHaveText("Idle");
+  await expect.poll(visibleSeconds).toBeGreaterThanOrEqual(beforeHidden + 599);
+  const resumedActivityReads = activityReads;
+  await expectClockAdvanced(4);
+  assert.equal(activityReads, resumedActivityReads, "clock ticks do not add Activity requests");
+  failActivity = true;
+  const genuineFailure = nextActivity();
+  resumed.release.resolve();
+  assert.equal((await genuineFailure).status(), 503);
+  releaseLeadHistory.resolve();
+  await expect(badge).toHaveText("Couldn’t load activity");
+  await expect(elapsed).not.toBeEmpty();
+  failActivity = false;
   peerState = "working";
   leadState = "waiting";
-  await page.locator("#session-tab-codex").click();
-  await resumed.started.promise;
-  await expect(badge).toHaveText("Connecting");
-  await expect(label).toHaveText("Loading activity…");
-  resumed.release.resolve();
+  await page.clock.fastForward(5200);
   await expect(label).toHaveText("Waiting for team (auto) · implementer0 working; implementer1 working");
   await expect(stop).toBeDisabled();
 
@@ -2050,13 +2099,13 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
   await page.clock.fastForward(5200);
   await expect(label).toHaveText("Waiting for team (auto) · implementer1 is working");
   await page.clock.fastForward(10_200);
-  await expect(label).toHaveText("Waiting for team (auto) · Team status unavailable");
+  await expect(label).toHaveText("Waiting for team (auto)");
   peerState = "working";
   await page.clock.fastForward(5200);
   await expect(label).toHaveText("Waiting for team (auto) · implementer0 working; implementer1 working");
   peerState = "denied";
   await page.clock.fastForward(5200);
-  await expect(label).toHaveText("Waiting for team (auto) · Team status unavailable");
+  await expect(label).toHaveText("Waiting for team (auto)");
 
   peerState = "idle";
   const slow = holdNextLead();

@@ -1063,9 +1063,9 @@
       "Waiting for the next turn";
     return reason + " · In this queue for at least " + formatElapsed(age);
   };
-  const activityPresentation = (snapshot, elapsedSinceRead = 0) => {
+  const activityPresentation = (snapshot, elapsedSinceRead = 0, maxAge = 15_000) => {
     const elapsed = Math.max(0, elapsedSinceRead);
-    const stale = Boolean(snapshot.stale) || elapsed > 15_000;
+    const stale = Boolean(snapshot.stale) || elapsed > maxAge;
     const extension = stale ? 0 : elapsed;
     const state = snapshot.currentState || "unclassified";
     const working = Number(snapshot.workingMs || 0) + (state === "working" ? extension : 0);
@@ -3906,7 +3906,7 @@
     if (!scope || !/^[1-9]\d*$/.test(roster || "") || !memberScopes.size) return null;
     const reads = createReadScope();
     const lead = {address: "lead"};
-    let rows = new Map(), pending = null, timer = null, sampled = null, settled = false;
+    let rows = new Map(), pending = null, timer = null, sampled = null;
     const focus = () => selected() || lead;
     const active = () => currentScope() && panel.dataset.protectedTeam === scope && panel.dataset.protectedRoster === roster &&
       (focus() === lead || Boolean(focus().scope));
@@ -3924,7 +3924,7 @@
       if (!active() || pending || timer !== null) return;
       reads.resume();
       const selected = focus(), read = reads.begin(refreshPolicy.detailsDeadlineMs);
-      if (sampled !== selected) { sampled = selected; rows.clear(); settled = false; }
+      if (sampled !== selected) { sampled = selected; rows.clear(); }
       const current = () => pending === read && read.isCurrent() && active() && focus() === selected;
       pending = read;
       let incoming = null, withdrawn = false;
@@ -3950,7 +3950,6 @@
               teamWorkPresentation([previous], selected.address, now).members.length) next.set(address, previous);
           }
           rows = next;
-          settled = true;
           timer = browser.setTimeout(() => { timer = null; void refresh(); }, 5000);
           onChange();
         }
@@ -3965,7 +3964,6 @@
         pending = null;
         if (timer !== null) browser.clearTimeout(timer);
         timer = null;
-        settled = false;
         if (clear) { rows.clear(); sampled = null; }
       },
       view() {
@@ -3973,9 +3971,8 @@
         if (!active() || sampled !== selected) return null;
         const now = Date.now(), present = [...rows.values()].filter(row => now < row.expiresAt);
         const team = teamWorkPresentation(present, selected.address, now);
-        const unknown = settled && !team.members.length && present.length < peers(selected.address).length;
-        return {...team, present: team.members.length > 0 || unknown, stale: unknown,
-          expiresIn: Math.min(...present.map(row => row.expiresAt - now))};
+        return {...team, present: team.members.length > 0,
+          expiresIn: Math.min(...team.members.map(row => row.expiresAt - now))};
       },
     };
   };
@@ -3984,34 +3981,36 @@
     const renderWork = mountConversationWork(page);
     const badge = page.getElementById("codex-status");
     if (!renderWork || !badge) return null;
-    const clock = createTimingClock();
-    let snapshot = null, attached = "", timer = null, received = false, resuming = false;
-    const cancel = () => { if (timer !== null) browser.clearTimeout(timer); timer = null; };
+    const failure = "Couldn’t load activity";
+    let snapshot = null, attached = "", timer = null, failed = false;
+    const pause = () => { if (timer !== null) browser.clearTimeout(timer); timer = null; };
     const render = () => {
-      cancel();
+      pause();
       if (!currentScope()) return;
-      const budget = snapshot?.currentState === "idle" ? refreshPolicy.activityIdleFreshMs : refreshPolicy.activityActiveFreshMs;
-      const tick = clock.view(budget);
-      const age = snapshot ? Math.max(0, Date.now() - snapshot.observedAtMs) : Infinity;
-      const available = snapshot && !snapshot.stale && !tick.stale && age <= budget;
-      const state = available ? snapshot.currentState : "";
+      const now = Date.now();
+      const state = snapshot?.currentState || "";
       const active = state === "working";
+      const budget = state === "idle" ? refreshPolicy.activityIdleFreshMs : refreshPolicy.activityActiveFreshMs;
+      const age = snapshot ? Math.max(0, now - snapshot.observedAtMs) : Infinity;
+      const fresh = !failed && age <= budget;
       const status = state === "goals_active" ? {label: "Goals active", detail: "Goals active"} :
-        available ? activityStatusPresentation(snapshot, active, {}, "Snajpagent") :
-          received && !resuming ? {label: "Activity unavailable", detail: "Activity update unavailable."} :
-            {label: "Loading activity…", detail: "Loading activity…"};
-      const view = available ? activityPresentation(snapshot, tick.elapsed) : null;
+        snapshot ? activityStatusPresentation(snapshot, active, {}, "Snajpagent") :
+          failed ? {label: failure, detail: failure} : {label: "Loading activity…", detail: "Loading activity…"};
+      // The poll refreshes authority. This clock only displays the selected
+      // scope's last verified timestamps, even when the next read is pending.
+      const view = snapshot ? activityPresentation(snapshot, age, Infinity) : null;
       const time = active && view?.turnElapsed ? `${view.turnElapsed} this turn` :
         state === "idle" && view?.openWait ? `${view.openWait} idle` : "";
-      const total = view && (snapshot.coverageComplete || snapshot.coverageStartMs > 0) ?
+      const hasTotals = view && (snapshot.coverageComplete || snapshot.coverageStartMs > 0);
+      const total = hasTotals ?
         `Working ${view.working} · Waiting ${view.waiting} · Idle ${view.idle}` +
           (snapshot.coverageComplete ? "" : " · Partial timing") :
-        time ? "" : received && !resuming ? "Timing unavailable" : "Loading timing…";
-      badge.textContent = available ? status.label : received && !resuming ? "Activity unavailable" : "Connecting";
-      badge.classList.toggle("active", active);
-      badge.title = available && attached === "1" ? "Another client had input control at the last check." :
-        available && attached === "0" ? "No other client had input control at the last check." : status.detail;
-      const count = active && hasProtectedTurnCounts(snapshot) ? view.counts : "";
+        time ? "" : snapshot || failed ? "Timing unavailable" : "Loading timing…";
+      badge.textContent = failed ? failure : snapshot ? status.label : "Connecting";
+      badge.classList.toggle("active", active && !failed);
+      badge.title = fresh && attached === "1" ? "Another client had input control at the last check." :
+        fresh && attached === "0" ? "No other client had input control at the last check." : failed ? failure : status.detail;
+      const count = active && fresh && hasProtectedTurnCounts(snapshot) ? view.counts : "";
       const countTitle = count && snapshot[protectedTurnCounts] === "sampled" ? "Counts from the latest conversation update." : undefined;
       const team = ["idle", "waiting", "goals_active"].includes(state) ? peerWork?.() : null;
       let workStatus = status;
@@ -4021,30 +4020,35 @@
         workStatus = state === "goals_active" ?
           {label: `${status.label} · ${projected.label}`, detail: `${status.detail} · ${projected.detail}`} : projected;
       }
-      renderWork({status: workStatus, count, countTitle, time, total, totalTitle: available ? snapshot.coverageReason : "",
-        teamWork: team?.present && !team.stale, waiting: state === "waiting"});
-      if (available) timer = browser.setTimeout(render, Math.min(time ? 1000 : Math.max(1, budget - age + 1),
-        team?.expiresIn ?? Infinity));
-      return Boolean(available);
+      renderWork({status: workStatus, count, countTitle, time, total, totalTitle: snapshot?.coverageReason || "",
+        teamWork: team?.present, waiting: state === "waiting"});
+      const tick = time || hasTotals ? 1000 : Infinity;
+      const expiry = fresh && (attached || count) ? budget - age + 1 : Infinity;
+      const delay = Math.min(tick, expiry, team?.expiresIn ?? Infinity);
+      if (Number.isFinite(delay)) timer = browser.setTimeout(render, delay);
+      return fresh;
     };
     return {
-      render,
-      resume() {
-        resuming = Boolean(snapshot);
+      render, pause,
+      show(value, controller) {
+        const proved = value && !value.stale && ["idle", "working", "waiting", "goals_active"].includes(value.currentState) &&
+          Number.isSafeInteger(value.observedAtMs) && value.observedAtMs > 0;
+        if (proved) {
+          snapshot = value;
+          attached = controller;
+          failed = false;
+        }
+        const fresh = render();
+        return Boolean(proved && fresh);
+      },
+      fail() {
+        failed = true;
+        attached = "";
         render();
       },
-      show(value, controller) {
-        received = true;
-        resuming = false;
-        snapshot = value && ["idle", "working", "waiting", "goals_active"].includes(value.currentState) &&
-          Number.isSafeInteger(value.observedAtMs) && value.observedAtMs > 0 ? value : null;
-        attached = controller;
-        if (snapshot) clock.received(); else clock.failed();
-        return render();
-      },
       clear() {
-        cancel();
-        snapshot = null; attached = ""; received = resuming = false; clock.failed();
+        pause();
+        snapshot = null; attached = ""; failed = false;
         badge.textContent = "Connecting";
         badge.classList.remove("active");
         badge.removeAttribute("title");
@@ -4097,7 +4101,7 @@
           idleWithoutTiming = needsIdleActivityTiming(activity);
         }
       } catch {
-        if (reading === request && currentScope()) { frontier = ""; display?.show(); setComposerOffers?.(); }
+        if (reading === request && currentScope()) { frontier = ""; display?.fail(); setComposerOffers?.(); }
       } finally {
         if (reading === request) {
           reading = null;
@@ -5432,7 +5436,7 @@
           roomReads.resume();
           restoreView();
           sourceWarning();
-          activityDisplay?.resume();
+          activityDisplay?.render();
           sync?.scheduleRefresh(0);
           composer?.update();
         } else {
@@ -5441,6 +5445,7 @@
           activitySnapshot = null;
           if (member) member.activity = null;
           stop?.invalidate(false);
+          activityDisplay?.pause();
           peerActivity?.pause();
           queueView?.clear();
         }
