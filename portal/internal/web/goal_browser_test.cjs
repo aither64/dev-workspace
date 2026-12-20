@@ -1077,6 +1077,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
       };
       let finishFirstObjective;
       let objectiveFailures = 0, denyObjective = false, staleObjective = false;
+      let optionalFieldReply;
       let unauthorizedObjective = "", respondToUnauthorizedObjective;
       let directoryFailure = false, goalScope = "goal-revision", nextGoalPage = null;
       let idle = false, auto = false, working = true, selection = {revision: "settings-revision", providerId: "pool", inherited: false,
@@ -1137,6 +1138,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
               if (field !== "objective") {
                 assert.equal(id, secondID);
                 assert.ok(["blocker", "wait_for"].includes(field));
+                if (optionalFieldReply) return optionalFieldReply(route, {scope, id, field});
                 const value = field === "blocker" ? "Waiting for fixture review" : "operator";
                 return route.fulfill({json: {scope, id, field, value}});
               }
@@ -1322,12 +1324,65 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await expect(goalDialog).not.toContainText(goalID);
       await expect(goalDialog).not.toContainText(secondID);
       const blocker = goalDialog.getByRole("button", {name: "Blocker", exact: true});
+      const waiting = goalDialog.getByRole("button", {name: "Waiting for", exact: true});
       const reloadGoals = goalDialog.getByRole("button", {name: "Reload goals", exact: true});
-      const beforeBlocker = reads.length;
-      await blocker.click();
-      await expect(goalDialog.getByText("Waiting for fixture review", {exact: true})).toBeVisible();
-      assert.deepEqual(reads.slice(beforeBlocker).map(query => query.get("field")), ["blocker"]);
+      const closeGoals = goalDialog.locator("#goal-close");
+      const fieldValue = page.locator("#goal-dialog .codex-goal-field > p.goal-text");
+      const heldField = async (control, field, response = ({scope, id, field}) => ({
+        json: {scope, id, field, value: "Late fixture value"},
+      })) => {
+        const before = reads.length, release = Promise.withResolvers(), finished = Promise.withResolvers();
+        optionalFieldReply = async (route, selection) => {
+          await release.promise;
+          try { await route.fulfill(response(selection)); }
+          catch (error) { finished.resolve(error); return; }
+          finished.resolve(null);
+        };
+        await control.click();
+        await expect(goalStatus).toHaveText("Loading field…");
+        const requested = {view: "directory", scope: goalScope, id: secondID, field};
+        await expect.poll(() => reads.slice(before).map(query => Object.fromEntries(query))).toEqual([requested]);
+        await expect(objective).toHaveText(otherObjective);
+        await expect(fieldValue).toBeHidden();
+        await page.clock.runFor(250);
+        await expect(goalStatus).toHaveText("Loading field…");
+        return async ({interrupted = false} = {}) => {
+          release.resolve();
+          const error = await finished.promise;
+          if (!interrupted && error) throw error;
+          optionalFieldReply = undefined;
+          await page.clock.runFor(250);
+          assert.deepEqual(reads.slice(before).map(query => Object.fromEntries(query)), [requested]);
+        };
+      };
+      for (const [control, field, makeReply, feedback, text] of [
+        [blocker, "blocker", proof => ({json: {...proof, value: "Waiting for fixture review"}}), "", "Waiting for fixture review"],
+        [waiting, "wait_for", proof => ({json: {...proof, value: null}}), "No value."],
+        [waiting, "wait_for", proof => ({json: {...proof, value: "operator"}}), "", "operator"],
+        [blocker, "blocker", () => ({status: 503, json: {code: "goal_unavailable"}}), "Couldn’t load the goal field."],
+        [waiting, "wait_for", () => ({status: 404, json: {code: "goal_missing"}}), "This goal is no longer available."],
+        [blocker, "blocker", proof => ({json: proof}), "Couldn’t load the goal field."],
+        [waiting, "wait_for", proof => ({json: {...proof, scope: "foreign-page", value: "Crossed fixture value"}}), "Couldn’t load the goal field."],
+      ]) {
+        const finish = await heldField(control, field, makeReply);
+        await finish();
+        await expect(goalStatus).toHaveText(feedback);
+        if (text) {
+          await expect(fieldValue).toHaveText(text);
+          await expect(fieldValue).toBeVisible();
+        } else await expect(fieldValue).toBeHidden();
+        await expect(objective).toHaveText(otherObjective);
+        await expect(goalDialog).not.toContainText("Crossed fixture value");
+      }
+      const finishSwitchedField = await heldField(blocker, "blocker");
+      await saved.getByRole("button", {name: currentObjective, exact: true}).click();
+      await expect(objective).toHaveText(currentObjective);
+      await finishSwitchedField({interrupted: true});
+      await expect(fieldValue).toBeHidden();
+      await expect(goalStatus).toBeHidden();
+      await saved.getByRole("button", {name: otherObjective, exact: true}).click();
       await expect(objective).toHaveText(otherObjective);
+
       const [set, edit, resume, clear, save, pause] = ["set", "edit", "resume", "clear", "save", "pause"]
         .map(action => goalDialog.locator(`#goal-${action}`));
       const hint = goalDialog.locator("#goal-idle-hint");
@@ -1441,6 +1496,44 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await expect(saved.getByRole("button", {name: "Saved goal", exact: true})).toHaveCount(2);
       await advanceActivity();
       assert.deepEqual(reads.slice(beforeUnauthorized).map(query => query.get("id")), [null, goalID, secondID]);
+
+      unauthorizedObjective = "";
+      rows = [second];
+      await page.goto(`${baseURL}/parity-fixture/?mode=editable`);
+      const openBlocked = async () => {
+        await page.locator("#message-form #goal-strip").click();
+        await expect(objective).toHaveText(otherObjective);
+      };
+      await openBlocked();
+      const finishClosedField = await heldField(waiting, "wait_for");
+      await closeGoals.click();
+      await expect(goalDialog).toBeHidden();
+      await finishClosedField({interrupted: true});
+      await expect(fieldValue).toHaveText("");
+      await openBlocked();
+
+      const finishStaleField = await heldField(blocker, "blocker", () => {
+        goalScope = "new-optional-field-scope";
+        return {status: 409, json: {code: "goal_stale"}};
+      });
+      await finishStaleField();
+      await expect(goalStatus).toHaveText("The goal list changed.");
+      await expect(objective).toBeHidden();
+      await reloadGoals.click();
+      await expect(objective).toHaveText(otherObjective);
+      assert.deepEqual(Object.fromEntries(reads.at(-1)), {view: "directory", scope: goalScope, id: secondID, field: "objective"});
+
+      const finishDeniedField = await heldField(waiting, "wait_for", () => ({
+        status: 403, json: {error: "Hidden diagnostic"},
+      }));
+      await finishDeniedField();
+      await expect(goalStatus).toHaveText("Couldn’t load the goal field.");
+      await expect(objective).toBeHidden();
+      await expect(blocker).toBeHidden();
+      await expect(waiting).toBeHidden();
+      await expect(fieldValue).toHaveText("");
+      await expect(goalDialog).not.toContainText("Hidden diagnostic");
+      assert.deepEqual(goals, [{action: "pause", id: goalID, scope: "goal-revision"}]);
 
       await page.goto(`${baseURL}/parity-fixture/?mode=readonly`);
       await expect(summary).toHaveText("fixed-model · high");
