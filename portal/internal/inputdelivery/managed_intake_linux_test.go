@@ -315,6 +315,70 @@ func TestManagedIntakeConcurrentDedupAndDropIssue(t *testing.T) {
 	}
 }
 
+func TestManagedIntakeSelectorRefusalResolvesConcurrentAdmission(t *testing.T) {
+	for _, winner := range []ManagedIntakeState{ManagedIntakeQueued, ManagedIntakeNotSent} {
+		t.Run(string(winner), func(t *testing.T) {
+			root, scope, first := newManagedIntakeFixture(t)
+			ctx := t.Context()
+			second, err := OpenProvisionedManaged(ctx, root, scope, testGate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer second.Close(context.Background())
+			key, original, request := intakeFixture(scope.Workspace, 1)
+			changed := original
+			changed.SettingsSHA256 = strings.Repeat("2", 64)
+			admit := func(store *ManagedStore, admit func(context.Context) error) (ManagedIntake, error) {
+				return store.AdmitIntake(ctx, key, original, request, admit)
+			}
+			refuse := func(store *ManagedStore, admit func(context.Context) error) (ManagedIntake, error) {
+				return store.ResolvePlainIntake(ctx, key, changed, request, true, admit)
+			}
+			winning, following := admit, refuse
+			if winner == ManagedIntakeNotSent {
+				winning, following = refuse, admit
+			}
+			type result struct {
+				row ManagedIntake
+				err error
+			}
+			entered, release := make(chan struct{}), make(chan struct{})
+			firstResult, secondResult := make(chan result, 1), make(chan result, 1)
+			go func() {
+				row, err := winning(first, func(ctx context.Context) error {
+					close(entered)
+					<-release
+					return ctx.Err()
+				})
+				firstResult <- result{row, err}
+			}()
+			select {
+			case <-entered:
+			case early := <-firstResult:
+				t.Fatalf("first writer failed before transaction: %v", early.err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			competing := make(chan struct{})
+			go func() {
+				close(competing)
+				row, err := following(second, intakeAllow)
+				secondResult <- result{row, err}
+			}()
+			<-competing
+			close(release)
+			a, b := <-firstResult, <-secondResult
+			if a.err != nil || b.err != nil || a.row.State != winner || !reflect.DeepEqual(a.row, b.row) {
+				t.Fatalf("competing POSTs did not preserve the first transaction: %+v %+v", a, b)
+			}
+			rows, err := second.ListIntake(ctx, key, 100)
+			if err != nil || len(rows) != 1 || !reflect.DeepEqual(rows[0], a.row) {
+				t.Fatalf("competing POSTs changed persisted custody: %v %v", rows, err)
+			}
+		})
+	}
+}
+
 func TestManagedIntakeUncertainCommitAndRecovery(t *testing.T) {
 	for _, published := range []bool{false, true} {
 		t.Run(fmt.Sprint(published), func(t *testing.T) {
