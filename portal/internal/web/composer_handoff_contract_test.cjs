@@ -36,7 +36,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,goalView:null,goalPolicyView:null,stopNotice:null,invalidateGoalPage(){},resetMode(){},resetImageViewer(){},
     selectedMemberProviderID:"",bindSelectedMemberProviderRoute(){context.selectedMemberProviderID="";return true;},
     requestInputDrafts:new Map(),promptStatuses:new Map(),answeredOffers:new Set(),transcriptHistory:null,piLiveEntries:[],historyError:"",historyFailure:null,
-    navigator: {onLine: true}, pageReads: {paused: false}, dispatchReadReady: true,
+    navigator: {onLine: true}, pageReads: {paused: false}, dispatchReadReady: true, codexMemberReady: true,
     retryFailedMessage: null, discardFailedMessage: null, dropPendingMessage: null, replaceFailedWithDraft: null, enqueueMessageCopy: null, confirm: () => true, failedMessageDrafts: new Map(),
     form, textarea, composerUploads: uploads, pendingMessages, receiptEnquiries: new Set(), inFlightMessageIDs: new Set(),
     queueAttemptStorage: {}, sendAttemptStorage: Object.assign(saved, retained.pi ? {conversationScope:"fixture-pi"} : {}), createMessageDispatch: helpers.createMessageDispatch,

@@ -7476,13 +7476,15 @@
   updateSidebar();
   document.querySelectorAll(".document").forEach(wrapMarkdownTables);
   const slug = body.dataset.session;
+  const selectedMember = body.dataset.selectedMember || "";
+  let codexMemberReady = true;
   let interactive = body.dataset.interactive === "true";
   let executionHeld = body.dataset.executionHeld === "true";
   let recoveryState = executionHeld ? "unavailable" : "active";
   let inputBlockedReason = executionHeld ? "Checking whether this conversation can accept input." : "";
   let recoveryWorkPending = false;
   const canSubmitExplicitInput = () => codexBackend ?
-    recoveryInputState({state: recoveryState, executionHeld, inputBlockedReason}, interactive).ready :
+    codexMemberReady && recoveryInputState({state: recoveryState, executionHeld, inputBlockedReason}, interactive).ready :
     piBackend && piPageScope.current() && composerReady && interactive && !executionHeld;
   let applyRecoveryStatus = () => {};
   const request = createRequest(fetch.bind(globalThis));
@@ -7565,7 +7567,6 @@
   configureDurableAttemptStore(conversationAssets.createDurableAttemptStore);
 
   const conversationID = body.dataset.conversationId || body.dataset.session || "";
-  const selectedMember = body.dataset.selectedMember || "";
   const piConversationFetch = async (path, options = {}) => {
     const response = await piPageScope.fetch(path, options);
     if (!response.ok && options.method === "POST" && path === `/codex/conversations/${encodeURIComponent(conversationID)}/message`) {
@@ -10680,6 +10681,18 @@
     warning.textContent = state.warning ? `Session details could not be refreshed: ${state.error.message}` : "";
     warning.hidden = !state.warning;
   }});
+  const setCodexMemberReady = ready => {
+    if (!codexBackend || !selectedMember || codexMemberReady === ready) return;
+    codexMemberReady = ready;
+    if (!ready) {
+      dispatchReadReady = false;
+      document.getElementById("message-send")?.toggleAttribute("disabled", true);
+    }
+    document.getElementById("codex-member")?.toggleAttribute("disabled", !ready);
+    for (const controls of document.querySelectorAll(
+      "#message-form .chat-actions, #message-uploads, #message-receipts, #queue-panel, #pending, #plan-actions, #codex-settings-dialog, #session-recovery button",
+    )) controls.inert = !ready;
+  };
   const refreshSessionDetails = async () => {
     liveSettingsController?.refreshProvider(); teamSettingsController?.refreshProvider();
     if (detailsRead?.isCurrent() || pageReads.paused || document.hidden || !document.getElementById("session-files")) return;
@@ -10720,7 +10733,19 @@
       }
       if (lifecycle.reconcileCompletedArchive(payload)) return;
       lifecycle.refreshTarget(payload.currentTarget);
-      if (codexBackend) applyRecoveryStatus(payload.recovery, payload.interactive, badgeRead);
+      if (codexBackend) {
+        const membersKnown = Array.isArray(payload.readyMembers);
+        if (selectedMember && membersKnown && !payload.readyMembers.includes(selectedMember)) {
+          setCodexMemberReady(false);
+          const target = new URL(location.href);
+          target.searchParams.delete("member");
+          target.hash = "codex";
+          location.replace(target.href);
+          return;
+        }
+        setCodexMemberReady(membersKnown);
+        if (!selectedMember || membersKnown) applyRecoveryStatus(payload.recovery, payload.interactive, badgeRead);
+      }
       if (typeof payload.clustersHTML === "string" && payload.clustersHTML !== lastClustersHTML) {
         const clusters = document.getElementById("clusters");
         const selected = Array.from(clusters.querySelectorAll("[data-cluster]")).map(card => [card.dataset.cluster, card.querySelector('[data-cluster-service-tab][aria-selected="true"]')?.dataset.clusterServiceTab]);
@@ -10762,7 +10787,7 @@
         }
         lastRepositoriesHTML = payload.repositoriesHTML;
       }
-      if (teamGeneration === teamSettingsGeneration && typeof payload.teamHTML === "string" && payload.teamHTML !== lastTeamHTML) {
+      if (codexMemberReady && teamGeneration === teamSettingsGeneration && typeof payload.teamHTML === "string" && payload.teamHTML !== lastTeamHTML) {
         const teamStatus = document.getElementById("team-member-status");
         const editingTeam = teamStatus?.querySelector('[data-direct-team-form]:not([data-action="add"]):focus-within, [data-direct-team-form]:not([data-action="add"])[data-team-dirty], [data-direct-team-form]:not([data-action="add"])[data-team-submitting]');
         if (teamStatus && !editingTeam) {
@@ -10780,18 +10805,11 @@
           void refreshTeamLeadSettings();
         }
       }
-      if (payload.teamHTML === lastTeamHTML && teamGeneration === teamSettingsGeneration) applyTeamCount(payload.teamCount);
+      if (codexMemberReady && payload.teamHTML === lastTeamHTML && teamGeneration === teamSettingsGeneration) applyTeamCount(payload.teamCount);
       if (Array.isArray(payload.readyMembers)) {
         const selector = document.getElementById("codex-member");
         if (selector) {
           const addresses = ["lead", ...payload.readyMembers];
-          if (codexBackend && selectedMember && !addresses.includes(selectedMember)) {
-            const target = new URL(location.href);
-            target.searchParams.delete("member");
-            target.hash = "codex";
-            location.replace(target.href);
-            return;
-          }
           if (JSON.stringify([...selector.options].map((option) => option.value)) !== JSON.stringify(addresses)) {
             selector.replaceChildren(...addresses.map((address) => new Option(address, address)));
             selector.value = selectedMember || "lead";
@@ -10805,7 +10823,10 @@
     } catch (error) {
       if (!read.isCurrent()) return;
       if (piBackend && !rejectedBinding && (bindingEpoch !== piPageScope.epoch || !piPageScope.current())) return;
-      if (codexBackend) threadStatusBadge.recovery(badgeRead, null);
+      if (codexBackend) {
+        setCodexMemberReady(false);
+        threadStatusBadge.recovery(badgeRead, null);
+      }
       applyCount("clusters", null);
       applyCount("services", null);
       applyTeamCount(null);
@@ -10819,6 +10840,7 @@
   };
   const suspendPageReads = (leaving = false) => {
     dispatchReadReady = false;
+    setCodexMemberReady(false);
     pageLeaving ||= leaving;
     pageReads.pause(); pauseFiles(); clearTimeout(detailsTimer); detailsTimer = null;
     pauseConversationReads();
@@ -10943,7 +10965,7 @@
   const optionalQuestions = codexBackend ? conversationAssets.createAsyncQuestions?.({
     storage: optionalQuestionStorage, namespace: `/codex/${conversationID}`,
     maxMessageBytes: Number(document.querySelector("#message-form textarea")?.getAttribute("maxlength")) || undefined,
-    canSend: () => interactive && !executionHeld && !liveSettingsSaving,
+    canSend: () => codexMemberReady && interactive && !executionHeld && !liveSettingsSaving,
     send: async ({threadId, message, id, retry}) => {
       if (threadId !== currentThreadId) throw new Error("The conversation changed. Refresh before answering.");
       const receipt = await client.message(message, id, retry);
@@ -13046,7 +13068,7 @@
       backend: piBackend ? "pi" : "codex",
       reconcile: reconcileDispatchAttempt,
       key: `workspace-portal.message-dispatch.${encodeURIComponent(slug)}.${dispatchStorageID}`,
-      canDispatch: (attempt, explicit) => dispatchInitialized && !document.hidden && navigator.onLine !== false && !pageReads.paused &&
+      canDispatch: (attempt, explicit) => dispatchInitialized && codexMemberReady && !document.hidden && navigator.onLine !== false && !pageReads.paused &&
         piAttemptReady(attempt) && (dispatchReadReady || explicit && !piBackend && executionHeld) &&
         (explicit ? canSubmitExplicitInput() : interactive && !executionHeld) && !liveSettingsSaving && !messageDispatchInFlight && !planImplementationInFlight && dispatchCurrent() &&
         ![...pendingMessages.values()].some(entry => entry.piNativePending && entry.state === "unknown") &&
