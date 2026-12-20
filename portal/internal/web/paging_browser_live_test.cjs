@@ -579,6 +579,19 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     assert.equal(drops.length, 2);
     assert.equal(legacy.length, 2);
 
+    // The terminal row can roll out of the server's recent collection. The
+    // original text is still visible and a separate draft stays editable.
+    const settledPosts = posts.length;
+    const oldLookups = lookups.filter(id => id === selectionProbe.id).length;
+    await popup.draft.fill("Edited later draft");
+    refusalVisible = false;
+    await popup.page.reload();
+    await expect(refused).toHaveCount(1);
+    await expect(popup.draft).toHaveValue("Edited later draft");
+    await returnToConversation(popup.page);
+    assert.equal(posts.length, settledPosts);
+    assert.equal(lookups.filter(id => id === selectionProbe.id).length, oldLookups);
+
     await popup.draft.fill(acceptedWinner);
     await popup.send.click();
     await expect.poll(() => Boolean(acceptedWinnerID)).toBe(true);

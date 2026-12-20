@@ -2445,11 +2445,39 @@
   };
 
   const ordinarySendEvents = new Set(["input_received", "steering_added", "future_turn_queued"]);
-  const createProtectedDeliveryInbox = ({api, access, online, storage, key, validText, changed, storageFailure, onRefused, onRetired}) => {
+  const createProtectedDeliveryInbox = ({api, access, online, storage, key, validText, validDraft, draftText, changed, storageFailure, onRefused, onRetired}) => {
     let statuses = new Map(), statusRead = null, statusScope = "", denied = false, revision = 0;
     let withdrawalAdmission = null;
     let submitting = null, draining = false;
     const echoes = new Map(), fresh = new Set(), withdrawals = new Set(), refusals = new Map();
+    const refusalKey = `${key}.refused`;
+    const validID = id => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
+    let savedRefusals;
+    const loadRefusals = () => {
+      try {
+        savedRefusals = storage.getItem(refusalKey);
+        if (savedRefusals === null) return {entries: []};
+        const saved = JSON.parse(savedRefusals);
+        if (!Array.isArray(saved?.entries) || saved.entries.length > 20 ||
+            saved.entries.some(row => !validID(row?.id) || !api.validSelection(row.owner) ||
+              !row.message || validText(row.message) !== row.message) ||
+            new Set(saved.entries.map(row => row.id)).size !== saved.entries.length ||
+            !saved.entries.some(row => row.owner === saved.draft?.owner) || !validDraft(saved.draft.text)) return null;
+        return saved;
+      } catch (_) { return null; }
+    };
+    let retained = loadRefusals();
+    const saveRefusals = next => {
+      try {
+        const value = JSON.stringify(next);
+        if (storage.getItem(refusalKey) !== savedRefusals) throw new Error("Saved refusals changed");
+        storage.setItem(refusalKey, value);
+        if (storage.getItem(refusalKey) !== value) throw new Error("Saved refusals could not be verified");
+        savedRefusals = value;
+        retained = next;
+      } catch (_) { storageFailure(); return false; }
+      return true;
+    };
     const sameScope = binding => {
       const current = access();
       return current?.scope === binding.scope && current.owner === binding.owner && current.admission === binding.admission;
@@ -2501,16 +2529,22 @@
         entry.message && !entry.message.startsWith("/") && validText(entry.message) === entry.message &&
         (entry.dropRequested === undefined || entry.dropRequested === true) &&
         Number.isSafeInteger(entry.generation) && entry.generation > 0 && api.validSelection(entry.selection) &&
-        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(entry.id),
+        validID(entry.id),
       canDispatch: entry => {
         const binding = selected();
-        return binding && online() && !denied && currentEntry(binding, entry) && !withdrawals.has(entry.id);
+        return retained && binding && online() && !denied && currentEntry(binding, entry) && !withdrawals.has(entry.id);
       },
       // Reuse the saved FIFO head, retiring it only once the portal proves custody.
       promote: (entry, removeWaiting) => ({entry, removeWaiting}),
       send: async ({entry, removeWaiting}) => {
         const binding = selected();
         if (!binding || !currentEntry(binding, entry) || withdrawals.has(entry.id)) return;
+        const saved = retained.entries.find(row => row.id === entry.id);
+        if (saved) {
+          if (saved.owner !== binding.owner || saved.message !== entry.message) throw new Error("Saved refusal changed");
+          removeWaiting();
+          return;
+        }
         const first = fresh.delete(entry.id), prior = statuses.get(entry.id);
         let receipt = prior?.mode === "send" || prior?.state === "withdrawn" ? prior : undefined;
         let refusal, freshEnqueue = false;
@@ -2558,6 +2592,14 @@
         }
         // A concurrent Drop or collection can already have stronger state.
         if (statuses.get(entry.id) === prior) apply(receipt);
+        if (receipt.state === "not_sent") {
+          // Retain the exact local text before releasing the FIFO. A reload
+          // between these writes must not reissue the retired request.
+          const owner = binding.owner, message = entry.message, text = draftText();
+          if (!saveRefusals({entries: [...retained.entries.slice(-19), {id: entry.id, owner, message}],
+            draft: {owner, text}})) return;
+          echoes.delete(entry.id);
+        }
         removeWaiting();
       },
       failed: storageFailure,
@@ -2586,7 +2628,17 @@
         return Boolean(binding && (dispatch.entries.some(entry => currentEntry(binding, entry)) ||
           [...statuses.values()].some(row => ["queued", "dispatching", "pending", "unknown"].includes(row.state))));
       },
-      canCapture(binding) { return Boolean(selected() && !denied && binding?.selection && dispatch.available); },
+      canCapture(binding) { return Boolean(retained && selected() && !denied && binding?.selection && dispatch.available); },
+      restoredDraft() {
+        const draft = retained?.draft;
+        return draft && draft.owner === selected()?.owner && !denied ? draft.text : undefined;
+      },
+      rememberDraft(text) {
+        const draft = retained?.draft;
+        if (draft && draft.owner === selected()?.owner && !denied && text !== draft.text && validDraft(text)) {
+          saveRefusals({...retained, draft: {...draft, text}});
+        }
+      },
       capture(binding, entry) {
         if (denied || !sameScope(binding) || !sameSelection(binding, entry) ||
             !dispatch.capture({...entry, action: "send", [protectedWaitingOwner]: binding.owner})) return false;
@@ -2637,27 +2689,31 @@
       rows(handedOff) {
         const binding = selected();
         if (!binding || denied) return [];
+        const retainedRows = new Map((retained?.entries || []).filter(row => row.owner === binding.owner).map(row => [row.id, row]));
         const rows = [...statuses.values()].sort((a, b) => a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0);
         const displayed = rows.filter(row => {
           if (!handedOff(row)) return true;
           echoes.delete(row.id);
           return false;
         }).map(row => {
-          const echo = echoes.get(row.id);
+          const echo = row.state === "not_sent" && retainedRows.has(row.id) ?
+            {owner: binding.owner, text: retainedRows.get(row.id).message} : echoes.get(row.id);
+          retainedRows.delete(row.id);
           return {...row, message: echo?.owner === binding.owner ? echo.text : "", dropping: withdrawals.has(row.id)};
         });
         for (const entry of dispatch.entries) {
-          if (!currentEntry(binding, entry) || statuses.has(entry.id)) continue;
+          if (!currentEntry(binding, entry) || statuses.has(entry.id) || retainedRows.has(entry.id)) continue;
           const state = entry.dropRequested ? "withdrawal_unconfirmed" :
             submitting === entry.id || fresh.has(entry.id) ? "submitting" : "unconfirmed";
           displayed.push({id: entry.id, state, droppable: true, dropping: withdrawals.has(entry.id),
             message: echoes.get(entry.id)?.owner === binding.owner ? entry.message : ""});
         }
+        for (const {id, message} of retainedRows.values()) displayed.push({id, state: "not_sent", message});
         return [...displayed, ...refusals.values()];
       },
       async drop(id) {
         const binding = selected();
-        if (!canWithdraw(binding) || withdrawals.has(id)) return;
+        if (!canWithdraw(binding) || withdrawals.has(id) || retained?.entries.some(row => row.id === id)) return;
         const row = statuses.get(id);
         if (row ? !row.droppable : !dispatch.entries.some(entry => entry.id === id && currentEntry(binding, entry))) return;
         withdrawals.add(id);
@@ -3236,6 +3292,7 @@
       presentPending([...renderedRows.values()].map(({row}) => row));
     };
     let lastActions = {}, draftGeneration = 0, capturing = false;
+    let restoredDeliveryDraft = false;
     // Same-seat display during an invalidation. Offer tokens and turns stay
     // in the existing capture and dispatch state.
     let steering = false, queueVisible = false;
@@ -3334,6 +3391,10 @@
     };
     const update = (drain = true) => {
       const sending = Boolean(active || target.dispatch?.active), current = currentScope() && ownsScope();
+      if (inbox && textarea && target.key === leadKey && !restoredDeliveryDraft && deliveryAccess?.()) {
+        restoredDeliveryDraft = true;
+        if (!textarea.value) textarea.value = inbox.restoredDraft() ?? "";
+      }
       if (drain && !capturing && !sending && !blocked && current && online()) restoreProvedHead();
       const unresolved = automaticHead(target);
       const buffering = sending || Boolean(unresolved);
@@ -3601,6 +3662,7 @@
           draftGeneration++;
           target.capturedDraft = id;
           textarea.value = "";
+          inbox.rememberDraft("");
           show("");
           update(false);
           void inbox.drain();
@@ -3742,7 +3804,8 @@
       } catch (_) { inboxStorage = null; }
       inbox = createProtectedDeliveryInbox({api: deliveryAPI, access: deliveryAccess, online, storage: inboxStorage,
         key: `workspace-portal.protected-direct.${key}${order}`, changed: () => update(false),
-        validText: freshText, storageFailure: failStorage, onRetired,
+        validText: freshText, validDraft: value => typeof value === "string" && value.length <= maxBytes,
+        draftText: () => textarea?.value || "", storageFailure: failStorage, onRetired,
         onRefused(entry) {
           if (target.capturedDraft !== entry.id || draftGeneration !== entry.generation || textarea.value) return false;
           textarea.value = entry.message;
@@ -3751,6 +3814,7 @@
           return true;
         },
       });
+      browser.addEventListener("pagehide", () => inbox.rememberDraft(textarea?.value || ""));
     }
     selectTarget(key, client);
     const deniedDelivery = () => {
