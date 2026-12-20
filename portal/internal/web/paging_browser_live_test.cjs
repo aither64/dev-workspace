@@ -1179,6 +1179,7 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
   const url = `${baseURL}/${slug}/`, threadId = "a".repeat(32), owner = "b".repeat(64);
   const retained = scenario === "retained-steer", turn = "7".repeat(32);
   const receiptDrop = scenario === "receipt-drop";
+  const reservation = scenario === "reservation" || scenario === "reservation-drop";
   const memberLead = scenario.startsWith("member-lead"), resumedCapability = scenario === "denied-capability";
   const denied = /^denied-(401|403|404|owner)$/.exec(scenario);
   const firstText = "Original synthetic automatic input", secondText = "Later synthetic waiting input";
@@ -1194,9 +1195,11 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
   let historyReads = 0;
   const initialOffer = "c".repeat(64), renewedOffer = "d".repeat(64);
   let offer = initialOffer, currentOwner = owner, landingDenied = false, landingGate = null, landingRenewal = true;
+  const reservationScope = "e".repeat(64), wakeOffer = "f".repeat(64);
+  let reservationReload = false, reservationWorking = false;
   const landingCalls = [];
   let rejoinHTML = "";
-  const realNavigation = ["legacy", "owner", "late-winner"].includes(scenario) || legacyAttempts.length > 0;
+  const realNavigation = reservation || ["legacy", "owner", "late-winner"].includes(scenario) || legacyAttempts.length > 0;
   page.setDefaultTimeout(7500);
   // Use real navigation timing for the original-D compatibility witness.
   if (!realNavigation) await page.clock.install();
@@ -1241,11 +1244,13 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
     }
     const response = await route.fetch({ignoreHTTPSErrors: true});
     const source = await response.text();
-    const scope = /<body\b[^>]*\bdata-conversation-scope="([0-9a-f]{64})"/.exec(source)?.[1];
-    assert(scope, "the fixture serves an admitted conversation scope");
+    const mountedScope = /<body\b[^>]*\bdata-conversation-scope="([0-9a-f]{64})"/.exec(source)?.[1];
+    assert(mountedScope, "the fixture serves an admitted conversation scope");
+    const scope = reservationReload ? reservationScope : mountedScope;
     const renewal = retained || receiptDrop || !landingRenewal ? "" : " data-send-lookup-renewal";
     const originalD = scenario === "legacy" ? " data-original-previous-primary" : "";
-    let html = source.replace(/<meta name="protected-conversation-binding"[^>]*>/, "")
+    let html = source.replace(`data-conversation-scope="${mountedScope}"`, `data-conversation-scope="${scope}"`)
+      .replace(/<meta name="protected-conversation-binding"[^>]*>/, "")
       .replace("</head>", `<meta name="protected-conversation-binding" content="${currentOwner}" data-scope="${scope}"${renewal}${originalD}></head>`);
     if (scenario === "late-winner" && !landingRenewal) {
       const delivery = /<button id="message-check-delivery"[^>]*>[^<]*<\/button>/.exec(html)?.[0];
@@ -1256,6 +1261,14 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
     await route.fulfill({response, body: html});
   });
   await page.route("**/queue", route => route.fulfill({json: []}));
+  if (reservation) {
+    // The restarted viewer's navigation reads carry the new fixture grant as well.
+    await page.route(`**/api/sessions/${slug}/details?section=repository-count`, route => route.fulfill({json: {
+      conversationScope: route.request().headers()["x-workspace-conversation-scope"],
+      repositoryCountSnapshot: {known: true, value: 0},
+    }}));
+    await page.route(`**/api/sessions/${slug}/provider-limits`, route => route.fulfill({status: 503, json: {}}));
+  }
   if (memberLead) {
     await page.route("**/team-thread?**", route => route.fulfill({
       headers: {"X-Workspace-History-Projection": "public-v1"},
@@ -1265,14 +1278,18 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
     await page.route("**/team-stats?member=implementer0", route => route.fulfill({json: {members: [{address: "implementer0",
       snapshot: {threadId: "a".repeat(64), currentState: "idle", observedAtMs: Date.now()}}]}}));
   }
-  await page.route("**/activity", async route => route.fulfill({json: {threadId, observedAtMs: await page.evaluate(() => Date.now()),
-    currentState: retained ? "working" : "idle", ...(retained ? {currentTurnId: turn} : {})},
-    headers: retained ? {"X-Workspace-Steer-Frontier": initialOffer} : {}}));
+  await page.route("**/activity", async route => {
+    const working = retained || reservationWorking;
+    const now = await page.evaluate(() => Date.now());
+    return route.fulfill({json: {threadId, observedAtMs: now,
+      currentState: working ? "working" : "idle", ...(working ? {currentTurnId: turn, startedAtMs: now - 100} : {})},
+      headers: working ? {"X-Workspace-Steer-Frontier": retained ? initialOffer : wakeOffer} : {}});
+  });
   await page.route("**/thread/page**", route => {
     historyReads++;
     return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
-      ...(offer && !retained ? {"X-Workspace-Send-Frontier": offer} : {})},
-      json: {threadId, status: retained ? "active" : "idle", entries: rows, hasOlder: false}});
+      ...(offer && !retained && !reservationWorking ? {"X-Workspace-Send-Frontier": offer} : {})},
+      json: {threadId, status: retained || reservationWorking ? "active" : "idle", entries: rows, hasOlder: false}});
   });
   await page.route("**/message", async route => {
     const request = route.request(), body = request.postDataJSON(), headers = request.headers();
@@ -1373,6 +1390,84 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
   await capture(firstText);
   const original = await next(0);
   assert.equal(original.body.retry, false);
+  if (reservation) {
+    reservationReload = reservationWorking = true;
+    offer = "";
+    await page.reload();
+    original.reply(null);
+    assert.equal(await page.evaluate(() => performance.getEntriesByType("navigation")[0]?.type), "reload");
+    await expect(page.locator("body")).toHaveAttribute("data-conversation-scope", reservationScope);
+    assert.notEqual(original.scope, reservationScope);
+    await expect(page.locator('meta[name="protected-conversation-binding"]')).toHaveAttribute("content", owner);
+    await expect(card(firstText)).toBeVisible();
+    await expect(page.locator("#codex-status")).toHaveText("Working");
+
+    const passive = (call, expected) => lookup(call, {...expected, scope: reservationScope});
+    const held = {status: 409, json: {code: "message_delivery_unknown", notSent: false}};
+    const activeLookup = await next(1);
+    passive(activeLookup, original);
+    activeLookup.reply(held);
+    await refresh();
+    assert.deepEqual(calls.filter(call => !call.body.retry), [original], "active work cannot renew a Direct reservation as Steer");
+
+    reservationWorking = false;
+    await refresh();
+    const unissued = await next(2);
+    passive(unissued, original);
+    await expect(page.locator("#codex-status")).toHaveText("Idle");
+    const proof = page.waitForResponse(reply => reply.url().endsWith("/message") && reply.status() === 503);
+    unissued.reply({status: 503, headers: {"X-Workspace-Send-Renewal": "1"},
+      json: {code: "message_not_sent", notSent: true, retryable: true}});
+    assert.equal(await (await proof).finished(), null);
+    await draft.fill("Keep the later draft");
+    const drop = card(firstText).getByRole("button", {name: "Drop message", exact: true});
+    await expect(drop).toBeEnabled();
+    assert.deepEqual(calls.filter(call => !call.body.retry), [original], "a proof needs a current Direct offer");
+    if (scenario === "reservation-drop") {
+      await drop.click();
+      await expect(card(firstText)).toHaveCount(0);
+      offer = renewedOffer;
+      await refresh();
+      await expect(draft).toHaveValue("Keep the later draft");
+      await page.reload();
+      await expect(page.locator("#transcript .message.user")).toHaveText("Earlier input");
+      await expect(pending).toHaveCount(0);
+      assert.equal(calls.length, 3, "Drop leaves no recovery input to submit or look up");
+      return;
+    }
+
+    offer = renewedOffer;
+    await refresh();
+    const issued = await next(3);
+    assert.deepEqual(issued.body, original.body);
+    assert.equal(issued.selection, renewedOffer);
+    assert.equal(issued.scope, reservationScope);
+    assert.equal(issued.renewal, undefined);
+    offer = "9".repeat(64);
+    issued.reply(null);
+    await refresh();
+    const uncertain = await next(4);
+    passive(uncertain, issued);
+    pendingReply(uncertain);
+    const older = await next(5);
+    passive(older, original);
+    older.reply(held);
+    await expect.poll(() => calls.length, {timeout: 8_000}).toBe(7);
+    const receipt = await next(6);
+    passive(receipt, issued);
+    publishRow(firstText, 15);
+    acceptReply(receipt, 15);
+    await refresh();
+    await expect(page.locator("#transcript .message.user")).toHaveText(["Earlier input", firstText]);
+    await expect(pending).toHaveCount(0);
+    await expect(draft).toHaveValue("Keep the later draft");
+    assert.deepEqual(calls.filter(call => !call.body.retry), [original, issued], "issued recovery may only look up a receipt");
+    await page.reload();
+    await expect(page.locator("#transcript .message.user")).toHaveText(["Earlier input", firstText]);
+    await expect(pending).toHaveCount(0);
+    assert.equal(calls.length, 7);
+    return;
+  }
   if (memberLead) {
     const retainedLead = scenario.endsWith("retained");
     if (!retainedLead) offer = "";
