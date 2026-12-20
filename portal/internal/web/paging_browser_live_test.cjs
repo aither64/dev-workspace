@@ -2404,12 +2404,14 @@ async function checkProtectedComposerOfferOrder(browser, baseURL, slug) {
   }
 }
 
-async function checkProtectedBrowserReturn(baseURL, slug, executablePath) {
+async function checkProtectedBrowserReturn(baseURL, slug, executablePath, workingWidth = 0) {
   const browser = await firefox.launch({channel: "moz-firefox", executablePath, headless: true,
     firefoxUserPrefs: {"focusmanager.testmode": false, "browser.link.open_newwindow": 3, "browser.link.open_newwindow.restriction": 0}});
   try {
-    const page = await browser.newPage({ignoreHTTPSErrors: true});
+    const page = await browser.newPage({ignoreHTTPSErrors: true,
+      ...(workingWidth ? {viewport: {width: workingWidth, height: 844}} : {})});
     const url = `${baseURL}/${slug}/`, threadId = "a".repeat(32), offer = "c".repeat(64);
+    const status = workingWidth ? "Working" : "Idle", turn = "d".repeat(32);
     const rows = Array.from({length: 24}, (_, index) => ({
       itemId: `event/${index + 12}/input_received`, kind: "userMessage", text: `Protected row ${index + 1}`.repeat(4),
     }));
@@ -2417,11 +2419,11 @@ async function checkProtectedBrowserReturn(baseURL, slug, executablePath) {
     const extraQueue = {id: "d".repeat(64), text: "Second native queue row", editable: true};
     const reads = {history: 0, activity: 0, queue: 0};
     const writes = [];
-    let pending = null, navigations = 0, landings = 0;
+    let pending = null, navigations = 0, landings = 0, queueOffered = true;
     page.setDefaultTimeout(7500);
     await page.clock.install();
-    page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
     page.on("request", request => {
+      if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
       if (!["GET", "HEAD", "OPTIONS"].includes(request.method())) writes.push(request.method());
       if (request.url() === url) landings++;
     });
@@ -2433,12 +2435,15 @@ async function checkProtectedBrowserReturn(baseURL, slug, executablePath) {
     await page.route("**/queue", route => read("queue", route, () => ({json: pending?.queueRows || [originalQueue]})));
     await page.route("**/activity", route => read("activity", route, async () => {
       const observedAtMs = await page.evaluate(() => Date.now());
-      return {headers: {"X-Workspace-Controller-Attached": "0"},
-        json: {threadId, currentState: "idle", observedAtMs, stateSinceMs: observedAtMs - 1000}};
+      return {headers: {"X-Workspace-Controller-Attached": "0", ...(workingWidth ? {
+        "X-Workspace-Steer-Frontier": offer,
+        ...(queueOffered ? {"X-Workspace-Queue-Frontier": "e".repeat(64)} : {}),
+      } : {})}, json: {threadId, currentState: workingWidth ? "working" : "idle", currentTurnId: workingWidth ? turn : "",
+        observedAtMs, stateSinceMs: observedAtMs - 1000}};
     }));
     await page.route("**/thread/page", route => read("history", route, () => ({
-      headers: {"X-Workspace-History-Projection": "public-v1", "X-Workspace-Send-Frontier": offer},
-      json: {threadId, status: "idle", hasOlder: false, entries: rows},
+      headers: {"X-Workspace-History-Projection": "public-v1", ...(!workingWidth ? {"X-Workspace-Send-Frontier": offer} : {})},
+      json: {threadId, status: workingWidth ? "active" : "idle", hasOlder: false, entries: rows},
     })));
     await page.route("**/message", route => route.fulfill({status: 409, json: {}}));
     await page.goto(url);
@@ -2476,39 +2481,60 @@ async function checkProtectedBrowserReturn(baseURL, slug, executablePath) {
     await filter.click();
     await draft.fill(unsent);
     await expect(send).toBeEnabled();
+    if (workingWidth) {
+      await expect(send).toHaveText("Steer now");
+      await expect(page.locator("#message-queue")).toBeEnabled();
+    }
     await atBottom();
     let keeper = await wheelEarlier();
+    const heldFrames = [];
 
-    await page.evaluate(() => {
+    await page.evaluate(({status, workingWidth}) => {
       const visibility = [], lost = new Set();
-      window.fixtureBrowserReturn = {visibility, lost};
+      const frames = {count: 0, modes: new Set(), top: new Set(), bottom: new Set(), rowY: new Set()};
+      window.fixtureBrowserReturn = {visibility, lost, frames, capture: false};
       document.addEventListener("visibilitychange", () => visibility.push(document.visibilityState));
       const link = document.createElement("a");
       link.href = "about:blank"; link.target = "_blank"; link.id = "fixture-other-tab";
       document.body.append(link);
       const sample = () => {
-        if (!document.hidden) {
+        if (!document.hidden && document.querySelector("#codex").classList.contains("active")) {
           if (!document.querySelector("#transcript .message.user")) lost.add("History");
           const queue = document.querySelector("#queue-panel");
           if (queue.hidden || !queue.querySelector("li")?.textContent.includes("Last verified native queue row")) lost.add("Queue");
           if (!document.querySelector("#conversation-connection").hidden) lost.add("History warning");
           if (!document.querySelector("#queue-status").hidden) lost.add("Queue warning");
-          if (document.querySelector("#codex-status").textContent !== "Idle") lost.add("Activity");
+          if (document.querySelector("#codex-status").textContent !== status) lost.add("Activity");
+          const probe = window.fixtureBrowserReturn;
+          if (workingWidth && probe.capture) {
+            const transcript = document.querySelector("#transcript"), box = transcript.getBoundingClientRect();
+            const row = [...transcript.querySelectorAll("[data-transcript-entry-key]")]
+              .find(node => node.dataset.transcriptEntryKey === probe.anchor);
+            const send = document.querySelector("#message-send"), queueAction = document.querySelector("#message-queue");
+            frames.count++;
+            frames.modes.add([send.textContent.trim(), queueAction.hidden].join("/"));
+            frames.top.add(box.top);
+            frames.bottom.add(box.bottom);
+            if (row) frames.rowY.add(row.getBoundingClientRect().top);
+          }
         }
         requestAnimationFrame(sample);
       };
       requestAnimationFrame(sample);
-    });
-    const opened = page.waitForEvent("popup");
-    await page.locator("#fixture-other-tab").evaluate(link => link.click());
-    const other = await opened;
+    }, {status, workingWidth});
+    const openOther = async () => {
+      const opened = page.waitForEvent("popup");
+      await page.locator("#fixture-other-tab").evaluate(link => link.click());
+      return opened;
+    };
+    let other = workingWidth ? null : await openOther();
     const assertFrame = async (count, expectedQueue) => {
       await expect(messages).toHaveCount(count);
       await expect(queueRows).toHaveText(expectedQueue.map(row => new RegExp(row.text)));
       await expect(queue).toBeVisible();
       await expect(notice).toBeHidden();
       await expect(queueNotice).toBeHidden();
-      await expect(activityBadge).toHaveText("Idle");
+      await expect(activityBadge).toHaveText(status);
       await expect(filter).toHaveAttribute("aria-selected", "true");
       await expect(draft).toHaveValue(unsent);
       if (keeper) await anchored(keeper);
@@ -2524,10 +2550,25 @@ async function checkProtectedBrowserReturn(baseURL, slug, executablePath) {
       await page.clock.runFor(50);
     };
     let shownQueue = [originalQueue];
-    for (const [index, followBottom] of [false, true].entries()) {
-      // The first popup may already be selected before the explicit switch.
-      await other.bringToFront();
-      await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("hidden");
+    for (const [index, followBottom] of (workingWidth ? [false, true, true] : [false, true]).entries()) {
+      const sectionReturn = index === 2;
+      if (sectionReturn) {
+        await page.locator('[data-session-tab="settings"]').click();
+        await expect(transcript).toBeHidden();
+      }
+      const measured = workingWidth && index === 0;
+      const frameBaseline = measured ? await page.evaluate(key => {
+        const transcript = document.querySelector("#transcript"), box = transcript.getBoundingClientRect();
+        const row = [...transcript.querySelectorAll("[data-transcript-entry-key]")]
+          .find(node => node.dataset.transcriptEntryKey === key);
+        return {top: box.top, bottom: box.bottom, rowY: row.getBoundingClientRect().top};
+      }, keeper.id) : null;
+      if (!sectionReturn) {
+        other ||= await openOther();
+        // The first popup may already be selected before the explicit switch.
+        await other.bringToFront();
+        await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("hidden");
+      }
       const hiddenAt = await page.evaluate(() => Date.now()), before = {...reads};
       await page.clock.fastForward(60_000);
       assert.ok(await page.evaluate(() => Date.now()) - hiddenAt >= 60_000);
@@ -2537,13 +2578,33 @@ async function checkProtectedBrowserReturn(baseURL, slug, executablePath) {
       pending = {history: Promise.withResolvers(), activity: Promise.withResolvers(), queue: Promise.withResolvers(),
         queueRows: queueRowsAfter};
 
-      await page.bringToFront();
+      await page.evaluate(({capture, key}) => {
+        const fixture = window.fixtureBrowserReturn;
+        Object.assign(fixture, {capture, anchor: key});
+        Object.values(fixture.frames).forEach(value => { if (value instanceof Set) value.clear(); });
+        fixture.frames.count = 0;
+      }, {capture: Boolean(measured || sectionReturn), key: keeper?.id});
+      if (sectionReturn) await page.locator('[data-session-tab="codex"]').click();
+      else await page.bringToFront();
       await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("visible");
       assert.deepEqual(await page.evaluate(() => window.fixtureBrowserReturn.visibility),
-        Array.from({length: index + 1}, () => ["hidden", "visible"]).flat());
+        Array.from({length: Math.min(2, index + 1)}, () => ["hidden", "visible"]).flat());
       await expect.poll(() => ({...reads})).toEqual(next);
       await assertFrame(rows.length, shownQueue);
       await expect(send).toBeDisabled();
+      if (workingWidth) await expect(page.locator("#message-queue")).toBeDisabled();
+      if (measured || sectionReturn) {
+        const samples = await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => {
+          const probe = window.fixtureBrowserReturn;
+          probe.capture = false;
+          const {count, modes, top, bottom, rowY} = probe.frames;
+          resolve({count, modes: [...modes], top: [...top], bottom: [...bottom], rowY: [...rowY]});
+        })));
+        assert.ok(samples.count > 0, "observed visible frames with the three reads still held");
+        console.log("Working tab return held frames", {width: workingWidth, frameBaseline, samples});
+        heldFrames.push({modes: samples.modes, stable: !measured || ["top", "bottom", "rowY"].every(field =>
+          samples[field].length > 0 && samples[field].every(value => Math.abs(value - frameBaseline[field]) <= 2))});
+      }
       await expect(queueRows.first()).toHaveAttribute("inert", "");
       await expect(activityBadge).not.toHaveAttribute("title", controller);
       if (!followBottom) {
@@ -2554,14 +2615,17 @@ async function checkProtectedBrowserReturn(baseURL, slug, executablePath) {
       const height = await transcript.evaluate(node => node.clientHeight);
       await release("queue", "/queue");
       await assertFrame(rows.length, queueRowsAfter);
-      assert.notEqual(await transcript.evaluate(node => node.clientHeight), height, "the native Queue update resized the transcript");
+      if (!sectionReturn) {
+        assert.notEqual(await transcript.evaluate(node => node.clientHeight), height, "the native Queue update resized the transcript");
+      }
       await expect(queueRows.first()).not.toHaveAttribute("inert", "");
       await expect(send).toBeDisabled();
 
+      if (sectionReturn) queueOffered = false;
       await release("activity", "/activity");
       await expect(activityBadge).toHaveAttribute("title", controller);
       await assertFrame(rows.length, queueRowsAfter);
-      await expect(send).toBeDisabled();
+      if (!workingWidth) await expect(send).toBeDisabled();
 
       const fresh = {itemId: `event/${40 + index}/input_received`, kind: "userMessage", text: `Fresh row after return ${index + 1}`};
       rows.push(fresh);
@@ -2569,6 +2633,10 @@ async function checkProtectedBrowserReturn(baseURL, slug, executablePath) {
       await expect(transcript.getByText(fresh.text, {exact: true})).toHaveCount(1);
       await assertFrame(rows.length, queueRowsAfter);
       await expect(send).toBeEnabled();
+      if (sectionReturn) {
+        await expect(send).toHaveText("Steer now");
+        await expect(page.locator("#message-queue")).toBeHidden();
+      }
       assert.deepEqual(reads, next, "one Queue, Activity and Newest read per return");
       assert.deepEqual(await page.evaluate(() => [...window.fixtureBrowserReturn.lost]), []);
 
@@ -2583,9 +2651,161 @@ async function checkProtectedBrowserReturn(baseURL, slug, executablePath) {
         await expect(newOutput).toBeHidden();
       }
     }
+    if (workingWidth) assert.deepEqual(heldFrames, Array.from({length: 2}, () => ({
+      modes: ["Steer now/false"], stable: true,
+    })),
+      "unproved working actions keep their labels and measured footprint with all reads held");
     await other.close();
     console.log("Mounted native Firefox returned twice after 60s hidden with independently held Queue, Activity and Newest, a retained draft and filter, reading anchors, bottom follow and no writes");
   } finally { await browser.close(); }
+}
+
+
+async function checkProtectedTranscriptStability(page, baseURL, slug, size) {
+  const threadId = "a".repeat(32), turnId = "d".repeat(32);
+  const timestamp = "2026-01-02T03:04:05Z";
+  const tool = {itemId: "event/40/tool_finished", kind: "tool", text: "Tool finished", timestamp,
+    summary: "exec_command", activity: {status: "succeeded"},
+    details: JSON.stringify({startSeq: 39, status: "succeeded", durationMs: 42, exitCode: 0})};
+  const rows = Array.from({length: size}, (_, i) => ({
+    itemId: "event/" + (50 + i) + "/input_received", kind: "userMessage",
+    text: ("Conversation row " + (i + 1) + " ").repeat(4).trim(), timestamp,
+  }));
+  rows.splice(size - 5, 0, tool);
+  const answer = {itemId: turnId + "/0", kind: "agentMessage", text: "New answer below the disclosure", timestamp};
+  let historyReads = 0;
+  const writes = [];
+  page.on("request", request => {
+    if (!["GET", "HEAD", "OPTIONS"].includes(request.method())) writes.push(request.method());
+  });
+  await page.clock.install();
+  await page.route("**/codex/assets/conversation.js?*", async route => {
+    const response = await route.fetch();
+    const source = await response.text();
+    const presenter = "export function formatTranscriptTimestamp(entry, options) {";
+    assert.equal(source.split(presenter).length, 2, "the selected shared timestamp presenter is mounted");
+    const count = "window.fixtureTimestampCalls = (window.fixtureTimestampCalls || 0) + 1;";
+    await route.fulfill({response, body: source.replace(presenter, presenter + "\n  " + count)});
+  });
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/activity", async route => {
+    const observedAtMs = await page.evaluate(() => Date.now());
+    return route.fulfill({headers: {"X-Workspace-Turn-Counts": "1"}, json: {
+      threadId, currentState: "working", currentTurnId: turnId, observedAtMs, stateSinceMs: observedAtMs - 1000,
+      startedAtMs: observedAtMs - 1000, coverageComplete: true, messages: 1, toolCalls: 1,
+    }});
+  });
+  await page.route("**/thread/page", route => {
+    historyReads++;
+    return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1"},
+      json: {threadId, status: "active", entries: rows, hasOlder: false}});
+  });
+  await page.goto(baseURL + "/" + slug + "/");
+  const log = page.locator("#transcript-entries");
+  await expect(log.locator(".message.user")).toHaveCount(size);
+  await page.getByRole("tab", {name: "All", exact: true}).click();
+  const disclosure = log.locator("details.codex-activity-details");
+  const summary = disclosure.locator("summary");
+  await expect(log.locator(".message")).toHaveCount(size + 1);
+  await expect(page.locator("#codex-work-counts")).toHaveText("1 message · 1 tool call");
+  const transcript = page.locator("#transcript");
+  await transcript.hover();
+  await page.mouse.wheel(0, -300);
+  await expect.poll(() => transcript.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop))
+    .toBeGreaterThan(150);
+  await page.clock.runFor(200);
+  await summary.click();
+  // Firefox and Chromium differ in whether a pointer click focuses summary.
+  await summary.focus();
+  await expect(summary).toBeFocused();
+  await expect(disclosure).toHaveJSProperty("open", true);
+  await page.evaluate(() => {
+    const log = document.querySelector("#transcript-entries"), summary = log.querySelector("details summary");
+    const survivors = new Set(log.children);
+    const status = ["#codex-status", "#codex-work-label", "#codex-work-counts"].map(id => document.querySelector(id));
+    const observe = (targets, options, report) => {
+      const observer = new MutationObserver(report);
+      for (const target of targets) observer.observe(target, options);
+      return observer;
+    };
+    const fixture = window.fixtureTranscript = {row: summary, disconnected: new Set(), statusWrites: 0, focusLost: 0};
+    const sampleFrame = () => {
+      if (document.activeElement !== summary) fixture.focusLost++;
+      requestAnimationFrame(sampleFrame);
+    };
+    requestAnimationFrame(sampleFrame);
+    observe([log], {childList: true}, records => {
+      for (const record of records) for (const node of record.removedNodes) {
+        if (survivors.has(node)) fixture.disconnected.add(node);
+      }
+    });
+    observe(status, {childList: true, characterData: true, subtree: true, attributes: true,
+      attributeFilter: ["title", "aria-label"]}, records => { fixture.statusWrites += records.length; });
+  });
+  const sample = () => page.evaluate(() => {
+    const {row, disconnected, statusWrites, focusLost} = window.fixtureTranscript;
+    const transcript = document.querySelector("#transcript");
+    return {formats: window.fixtureTimestampCalls, disconnections: disconnected.size, statusWrites, focusLost,
+      focused: document.activeElement === row, rowY: row.getBoundingClientRect().top,
+      top: transcript.getBoundingClientRect().top, bottom: transcript.getBoundingClientRect().bottom};
+  });
+  const refresh = async () => {
+    const before = historyReads;
+    const reply = page.waitForResponse(item => item.url().endsWith("/thread/page") && item.ok());
+    await page.clock.fastForward(350);
+    await page.evaluate(() => dispatchEvent(new Event("online")));
+    assert.equal(await (await reply).finished(), null);
+    await page.clock.runFor(50);
+    assert.equal(historyReads, before + 1, "one Newest per explicit refresh");
+  };
+  const initial = await sample();
+  assert.ok(initial.formats >= size, "the instrumented presenter formats the initial conversation");
+  assert.ok(initial.rowY >= initial.top && initial.rowY < initial.bottom, "the disclosure is in the reading viewport");
+  await page.clock.runFor(1200);
+  const ticked = await sample();
+  await refresh();
+  const unchanged = await sample();
+
+  rows.push(answer);
+  await refresh();
+  await expect(log.getByText(answer.text, {exact: true})).toHaveCount(1);
+  const appended = await sample();
+  await expect(page.locator("#new-output")).toBeVisible();
+  await expect(disclosure).toHaveJSProperty("open", true);
+  console.log("Mounted transcript stability", {size, initial, ticked, unchanged, appended});
+
+  const nextTimestamp = "2026-01-03T03:04:05Z";
+  rows[rows.indexOf(answer)] = {...answer, timestamp: nextTimestamp};
+  await refresh();
+  await expect(log.locator(".message.agent time")).toHaveAttribute("datetime", new Date(nextTimestamp).toISOString());
+  await expect(log.locator("[data-transcript-date-key]")).toHaveCount(2);
+  const revised = await sample();
+  rows.pop();
+  await refresh();
+  await expect(log.getByText(answer.text, {exact: true})).toHaveCount(0);
+  await expect(log.locator("[data-transcript-date-key]")).toHaveCount(1);
+  const final = await sample();
+  assert.deepEqual(writes, [], "read refresh never submits input");
+  assert.deepEqual({
+    statusWrites: ticked.statusWrites - initial.statusWrites,
+    unchangedFormats: unchanged.formats - ticked.formats,
+    unchangedDisconnections: unchanged.disconnections,
+    appendedFormats: appended.formats - unchanged.formats,
+    appendedDisconnections: appended.disconnections,
+    focused: appended.focused,
+    unchangedBounds: ["top", "bottom"].every(key => Math.abs(unchanged[key] - initial[key]) <= 2),
+    // The New output control may make the transcript shorter. The reading row
+    // must keep its screen position as the new control takes up space.
+    stableReadingPosition: Math.abs(appended.rowY - initial.rowY) <= 2,
+    revisedFormats: revised.formats - appended.formats,
+    withdrawnFormats: final.formats - revised.formats,
+    focusAfterControls: final.focused, unfocusedFrames: final.focusLost,
+  }, {
+    statusWrites: 0, unchangedFormats: 0, unchangedDisconnections: 0,
+    appendedFormats: 1, appendedDisconnections: 0, focused: true,
+    unchangedBounds: true, stableReadingPosition: true,
+    revisedFormats: 1, withdrawnFormats: 0, focusAfterControls: true, unfocusedFrames: 0,
+  }, "an unchanged poll and one appended row preserve the mounted conversation");
 }
 
 async function checkProtectedLocalQueueReturn(page, baseURL, slug) {
@@ -2850,6 +3070,29 @@ async function checkProtectedQueueLayout(page, baseURL, slug, historyFirst) {
   assert.deepEqual(calls, [original], "the dropped waiting row never issued");
 
   const committed = transcript.locator('[data-transcript-entry-key="event/40/input_received"]');
+  await draft.focus();
+  await draft.evaluate(node => node.setSelectionRange(5, 9));
+  await page.evaluate(({text, key}) => {
+    const draft = document.querySelector("#message-form textarea");
+    const anchor = [...document.querySelectorAll("#transcript [data-transcript-entry-key]")]
+      .find(node => node.dataset.transcriptEntryKey === key);
+    const y = anchor.getBoundingClientRect().top;
+    const probe = window.fixtureReceiptHandoff = {frames: 0, missing: 0, moved: 0, editing: 0, active: true};
+    const sample = () => {
+      if (!probe.active) return;
+      const row = document.querySelector('[data-transcript-entry-key="event/40/input_received"]');
+      const queue = document.querySelector("#queue-panel");
+      probe.frames++;
+      if (Math.abs(anchor.getBoundingClientRect().top - y) > 2) probe.moved++;
+      if (document.activeElement !== draft || draft.selectionStart !== 5 || draft.selectionEnd !== 9) probe.editing++;
+      if (!row?.textContent.trim().startsWith(text) &&
+          (queue.hidden || ![...queue.querySelectorAll("li[data-receipt-state]")].some(item => item.textContent.includes(text)))) {
+        probe.missing++;
+      }
+      requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+  }, {text: message, key: keeper.key});
   if (historyFirst) {
     publish();
     await newest();
@@ -2869,6 +3112,14 @@ async function checkProtectedQueueLayout(page, baseURL, slug, historyFirst) {
   }
   await expect(committed).toHaveCount(1);
   await expect(head).toHaveCount(0);
+  const frames = await page.evaluate(() => new Promise(resolve =>
+    requestAnimationFrame(() => {
+      window.fixtureReceiptHandoff.active = false;
+      resolve(window.fixtureReceiptHandoff);
+    })));
+  assert.ok(frames.frames > 0, "observed visible receipt handoff frames");
+  assert.deepEqual({missing: frames.missing, moved: frames.moved, editing: frames.editing},
+    {missing: 0, moved: 0, editing: 0}, "receipt and History preserve the reading row and active draft in every frame");
   await anchored(keeper);
   await expect(output).toBeVisible();
   const older = page.getByRole("button", {name: "Load older", exact: true});
@@ -6157,8 +6408,9 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
 
 (async () => {
   const protectedSlug = process.argv[3];
-  if (protectedSlug && process.argv[4] === "layout-browser-return") {
-    await checkProtectedBrowserReturn(baseURL, protectedSlug, process.env.FIREFOX_BINARY);
+  if (protectedSlug && /^layout-browser-return(?:-working-(narrow|wide))?$/.test(process.argv[4])) {
+    const width = {"layout-browser-return-working-narrow": 300, "layout-browser-return-working-wide": 1100}[process.argv[4]];
+    await checkProtectedBrowserReturn(baseURL, protectedSlug, process.env.FIREFOX_BINARY, width);
     return;
   }
   const nativeVisibility = ["timer-wake-send", "send-departure-hidden", "send-departure-pinned-hidden"].includes(process.argv[4]);
@@ -6348,6 +6600,13 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       const scenario = process.argv[4].slice("automatic-send-".length);
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       try { await checkProtectedAutomaticSend(page, baseURL, protectedSlug, scenario); }
+      finally { await page.close(); }
+      return;
+    }
+    if (protectedSlug && process.argv[4]?.startsWith("steady-transcript-")) {
+      const size = process.argv[4] === "steady-transcript-short" ? 16 : 80;
+      const page = await browser.newPage({ignoreHTTPSErrors: true, viewport: {width: 1050, height: 844}});
+      try { await checkProtectedTranscriptStability(page, baseURL, protectedSlug, size); }
       finally { await page.close(); }
       return;
     }

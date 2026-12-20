@@ -264,11 +264,13 @@ func TestProtectedComposerBrowser(t *testing.T) {
 		"timer-wake-send", "timer-wake-send-drop", "timer-wake-pinned",
 		"layout-loading", "layout-queue-wait", "layout-queue-receipt-first", "layout-queue-history-first", "layout-composer-offer-order",
 		"layout-browser-return", "layout-queue-return",
+		"layout-browser-return-working-narrow", "layout-browser-return-working-wide",
+		"steady-transcript-short", "steady-transcript-long",
 		"send-departure-hidden", "send-departure-section", "send-departure-navigate",
 		"send-departure-pinned", "send-departure-pinned-hidden",
 	} {
 		t.Run(scenario, func(t *testing.T) {
-			if scenario == "layout-browser-return" && os.Getenv("FIREFOX_BINARY") == "" {
+			if strings.HasPrefix(scenario, "layout-browser-return") && os.Getenv("FIREFOX_BINARY") == "" {
 				t.Skip("set FIREFOX_BINARY to check an actual Firefox tab return")
 			}
 			testProtectedComposerBrowser(t, scenario)
@@ -305,6 +307,8 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	memberLead := strings.HasPrefix(scenario, "automatic-send-member-lead")
 	queueReturn := scenario == "layout-queue-return"
 	offerOrder := scenario == "layout-composer-offer-order"
+	foregroundLayout := strings.HasPrefix(scenario, "layout-browser-return")
+	steadyTranscript := strings.HasPrefix(scenario, "steady-transcript-")
 	web.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if scenario == "composer" && r.URL.Path == "/fixture/ordinary-composer" {
 			f.server.render(w, "session", pageData{
@@ -316,7 +320,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 		}
 		if (scenario == "member" || scenario == "member-irc" || scenario == "member-direct" || scenario == "member-caption" || scenario == "tabs" ||
 			scenario == "whole-fork" || scenario == "peer-status" || scenario == "tool-details" || scenario == "irc-lookup" ||
-			scenario == "layout-loading" || scenario == "layout-browser-return" || memberLead || queueReturn || offerOrder) && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
+			scenario == "layout-loading" || foregroundLayout || steadyTranscript || memberLead || queueReturn || offerOrder) && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
 			team := &teamManagementView{Rows: []teamMemberView{
 				{Address: "lead", State: "ready", StateLabel: "ready"},
 				{Address: "implementer0", State: "ready", StateLabel: "ready", ProtectedHistory: true, Scope: strings.Repeat("a", 64)},
@@ -368,10 +372,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				}
 				data.TeamIRCAutomatic, data.TeamIRCGeneration, data.CommunicationScope = false, "", ""
 			}
-			if offerOrder {
-				data.TeamIRCAutomatic, data.TeamIRCGeneration, data.CommunicationScope = false, "", ""
-			}
-			if scenario == "layout-browser-return" {
+			if foregroundLayout || steadyTranscript || offerOrder {
 				// Use the nondefault All filter without mounting the separate Room
 				// and session-message readers. Their read-only POSTs have their own fixture.
 				data.TeamIRCAutomatic, data.TeamIRCGeneration, data.CommunicationScope = false, "", ""
