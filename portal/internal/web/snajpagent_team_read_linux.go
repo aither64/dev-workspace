@@ -132,6 +132,10 @@ func (timing *snajpagentMemberHistoryTiming) remember(revision uint64, scope str
 		return
 	}
 	prior := current.timing
+	if prior != nil && current.display != nil {
+		prior = prior.refreshWake(sample.timing)
+		current.timing = prior
+	}
 	if prior == nil || (sample.timing.owner == prior.owner && timingBoundAdvances(sample.timing.bound, prior.bound)) {
 		sample.display = current.display
 		sample.strict = current.strict
@@ -822,6 +826,7 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		if grant != nil && runtime.grants[op.config.Scope] == grant {
 			current := grant.memberTiming.load(op.Roster.Revision, scopes[0])
 			counts = current.timing.apply(&snapshot, owner, state, current.proof.matchesSelection(current.display))
+			snapshot.WaitUntilMS = grant.memberWake(op.Roster.Revision, scopes[0], row.Address, snapshot, owner, state, nil)
 		}
 		row.Snapshot = &snapshot
 		s.publishSnajpagentMemberActivity(ctx, w, row, attached, offer, counts,

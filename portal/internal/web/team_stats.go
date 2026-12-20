@@ -35,6 +35,7 @@ type teamObservedMetrics struct {
 	Idle         *int64 `json:"idleMs,omitempty"`
 	Turn         string `json:"turn,omitempty"`
 	StartedAtMS  int64  `json:"startedAtMs,omitempty"`
+	WaitUntilMS  int64  `json:"waitUntilMs,omitempty"`
 	Sampled      bool   `json:"sampled,omitempty"`
 }
 

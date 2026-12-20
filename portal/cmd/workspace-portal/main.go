@@ -1099,6 +1099,7 @@ func serve(args []string) error {
 		if selection.reader != "" {
 			snajpagentNew.OpenHistoryReader = selection.openHistoryReader
 			snajpagentNew.SupportsHistoryActivity = selection.supportsHistoryActivity
+			snajpagentNew.SupportsHistoryTimerDue = selection.supportsHistoryTimerDue
 			if selection.declaredPrimary != "" || selection.previousPrimary != "" {
 				snajpagentNew.SupportsHistoryTimerWakes = selection.supportsHistoryActivity
 				snajpagentNew.SupportsHistoryNativePlain = selection.supportsHistoryNativePlain

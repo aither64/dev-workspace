@@ -655,8 +655,11 @@ buildGoModule ({
   '';
 
   subPackages = [ "cmd/workspace-portal" ];
-  ldflags = lib.optional (servingReader != null && (servingReader.nativePlain or false))
-    "-X main.portalServingNativePlainReader=${servingReader.package}/bin/snajpagent";
+  ldflags = lib.optionals (servingReader != null && (servingReader.nativePlain or false)) (
+    [ "-X main.portalServingNativePlainReader=${servingReader.package}/bin/snajpagent" ]
+    ++ lib.optional (servingReader.revision == "77aeeb1c2f897df9fc4db22b975c969cb9f12ed8")
+      "-X main.portalServingTimerDueReader=${servingReader.package}/bin/snajpagent"
+  );
   nativeBuildInputs = [ makeWrapper ];
 
   postInstall = ''

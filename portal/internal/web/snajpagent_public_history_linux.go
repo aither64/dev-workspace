@@ -455,6 +455,8 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	proof.admission.InputSHA256 = inputSHA
 	proof.admission.PrivateInputs = display.attached.setup
 	proof.admission.TimerWakes = s.snajpagentTimerDisplayScope(lead, selected.executable)
+	timerDue := s.config.SnajpagentNew.SupportsHistoryTimerDue
+	proof.admission.TimerDue = !clipped && proof.admission.TimerWakes && timerDue != nil && timerDue(selected.executable)
 	proof.admission.ManagedPlain = s.snajpagentPublicManagedPlain(lead, selected.executable, inputs)
 	if clipped {
 		proof.admission.DisplayCeiling = limit.bound

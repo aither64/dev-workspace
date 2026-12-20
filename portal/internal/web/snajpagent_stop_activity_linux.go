@@ -384,6 +384,7 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 		if counts := op.grant.timing.Load().apply(&snapshot, custody.Owner, state, true); counts != "" {
 			op.transport.Header().Set(snajpagentTurnCountsHeader, counts)
 		}
+		snapshot.WaitUntilMS = op.grant.leadWake(snapshot, custody.Owner, state)
 		if selector != "" {
 			op.transport.Header().Set(snajpagentStopFrontierHeader, selector)
 		}

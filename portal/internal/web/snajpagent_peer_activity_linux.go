@@ -25,6 +25,7 @@ const (
 type snajpagentPeerState struct {
 	CurrentState string `json:"currentState"`
 	ObservedAtMS int64  `json:"observedAtMs"`
+	WaitUntilMS  int64  `json:"waitUntilMs,omitempty"`
 }
 
 type snajpagentPeerActivityRow struct {
@@ -61,19 +62,38 @@ func (s *Server) snajpagentPeerActivity(ctx context.Context, w http.ResponseWrit
 			rows = append(rows, snajpagentPeerActivityRow{Address: row.Address, State: row.State})
 		}
 	}
-	s.observeSnajpagentPeerActivity(ctx, op, rows)
-	s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"teamScope": scope, "roster": roster, "focused": focus, "members": rows}, op.Check)
+	seats := s.observeSnajpagentPeerActivity(ctx, op, rows)
+	var prepare func()
+	if runtime := s.snajpagentHistory; runtime != nil {
+		grant := runtime.memberHistoryGrant(op.config.Scope, op.leadCaller().Session, op.Custody.Owner.InstanceID, false)
+		runtime.publication.RLock()
+		defer runtime.publication.RUnlock()
+		if grant != nil && runtime.grants[op.config.Scope] == grant && grant.ctx.Err() == nil {
+			prepare = func() {
+				for index, seat := range seats {
+					if snapshot := rows[index].Snapshot; snapshot != nil {
+						snapshot.WaitUntilMS = s.snajpagentTeamSeatWake(op, grant, rows[index].Address, seat, nil)
+					}
+				}
+			}
+		}
+	}
+	s.publishSnajpagentPreparedTeamJSON(ctx, w, http.StatusOK,
+		map[string]any{"teamScope": scope, "roster": roster, "focused": focus, "members": rows}, op.Check, prepare)
 }
 
-func (s *Server) observeSnajpagentPeerActivity(ctx context.Context, op *SnajpagentTeamScope, rows []snajpagentPeerActivityRow) {
+func (s *Server) observeSnajpagentPeerActivity(ctx context.Context, op *SnajpagentTeamScope, rows []snajpagentPeerActivityRow) []snajpagentTeamSeatObservation {
+	seats := make([]snajpagentTeamSeatObservation, len(rows))
 	s.observeSnajpagentTeamActivity(ctx, op, len(rows), func(index int) string {
 		if rows[index].State == "ready" {
 			return rows[index].Address
 		}
 		return ""
-	}, func(index int, snapshot backend.ActivitySnapshot, _ ownerlaunch.Owner, _ sessionview.State, _ *teamruntime.SnajpagentReadyMember) {
+	}, func(index int, snapshot backend.ActivitySnapshot, owner ownerlaunch.Owner, state sessionview.State, _ *teamruntime.SnajpagentReadyMember) {
+		seats[index] = snajpagentTeamSeatObservation{snapshot: snapshot, owner: owner, state: state}
 		rows[index].Snapshot = &snajpagentPeerState{CurrentState: snapshot.CurrentState, ObservedAtMS: snapshot.ObservedAtMS}
 	})
+	return seats
 }
 
 // Both Team surfaces borrow one host observation and take one passive STATE per

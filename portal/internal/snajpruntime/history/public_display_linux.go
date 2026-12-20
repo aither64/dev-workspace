@@ -34,6 +34,7 @@ type PublicDisplayAdmission struct {
 	// MemberRoom is the retained Team endpoint for the selected Startup peer.
 	MemberRoom    string
 	TimerWakes    bool
+	TimerDue      bool // negotiated only with the qualified live display reader
 	PrivateInputs []PublicDisplayPrivateInput
 	// ManagedPlain enables the qualified reader’s independent plain input
 	// projection. A non-nil empty slice still opts in.
@@ -59,6 +60,7 @@ type publicDisplaySetup struct {
 	AuthDir            string                       `json:"auth_dir"`
 	AuthDirectory      protectedFileID              `json:"auth_directory"`
 	AuthRevisionSHA256 string                       `json:"auth_revision_sha256"`
+	TimerDue           uint8                        `json:"timer_due,omitempty"`
 	InitialSeq         uint64                       `json:"initial_seq,omitempty"`
 	Startup            *sessionview.StartupAnchor   `json:"startup,omitempty"`
 	Witness            *sessionview.DirectWatermark `json:"witness,omitempty"`
@@ -73,6 +75,7 @@ type publicDisplayRoomSetup struct {
 }
 
 const publicDisplayMode = "display"
+const maxTimerDueMS = 1<<53 - 1 // exact JSON integer in browsers
 const timerWakesRequestBytes = len(`,"timer_wakes":1`)
 const emptyPublicDisplayInputSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
@@ -170,13 +173,24 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 		}
 		managedPlain = &admission.ManagedPlain
 	}
+	if admission.TimerDue && (room != nil || admission.DisplayCeiling != (Watermark{}) || !helper.liveOlder) {
+		return publicDisplaySource{}, ErrSourceLost
+	}
 	fields := publicDisplaySetup{
 		Config: admission.Config, ConfigSHA256: admission.ConfigSHA256,
 		AuthDir: admission.AuthDir, AuthDirectory: protectedIdentity(admission.AuthDirectory),
 		AuthRevisionSHA256: admission.AuthRevisionSHA256, InitialSeq: admission.InitialSequence, Startup: startup, Witness: witness, Room: room,
 		PrivateInputs: admission.PrivateInputs, ManagedPlain: managedPlain,
 	}
+	if admission.TimerDue {
+		fields.TimerDue = 1
+	}
 	setup, err := json.Marshal(fields)
+	if err == nil && len(setup)+1 > helperSetupBytes && fields.TimerDue != 0 {
+		// Prefer the caller's existing row coverage over optional timing.
+		fields.TimerDue = 0
+		setup, err = json.Marshal(fields)
+	}
 	if err == nil && len(setup)+1 > helperSetupBytes && fields.ManagedPlain != nil {
 		// With the complete digest and original setup, the legacy reader path
 		// can still verify chat that needs no independent plain input coverage.
@@ -190,6 +204,7 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 	helper.startup = append(setup, '\n')
 	helper.key.mode = publicDisplayMode
 	helper.key.redactionHash = sha256.Sum256(setup)
+	helper.timerDue = fields.TimerDue != 0
 	helper.member.display = true
 	helper.member.room = room != nil
 	return publicDisplaySource{helper: helper, inputSHA256: admission.InputSHA256,
@@ -217,6 +232,7 @@ type publicDisplayRequest struct {
 	Timing     uint8           `json:"timing,omitempty"`
 	Activity   uint8           `json:"activity,omitempty"`
 	TimerWakes uint8           `json:"timer_wakes,omitempty"`
+	timerDue   bool
 }
 
 func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page PageRequest) (NativePage, error) {
@@ -259,6 +275,7 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 		req.Before = page.Before
 	}
 	return runHelper(ctx, helper, older, func(slot *helperSlot) (NativePage, error) {
+		req.timerDue = helper.timerDue
 		if slot.child.timerWakes {
 			req.TimerWakes = source.timerWakes
 		}
@@ -336,7 +353,7 @@ func (source publicDisplaySource) readRoom(ctx context.Context, owner sessionvie
 	})
 }
 
-func (child *historyChild) readyPublicDisplay(setup []byte, session string) error {
+func (child *historyChild) readyPublicDisplay(setup []byte, session string, timerDue bool) error {
 	reply, err := child.roundTrip(setup, helperReadyBytes)
 	if err != nil {
 		return err
@@ -344,8 +361,18 @@ func (child *historyChild) readyPublicDisplay(setup []byte, session string) erro
 	var echoed string
 	var timerWakes uint8
 	advertised := reply.fields.read("timer_wakes", &timerWakes) && timerWakes == 1
+	expected := 2
+	if advertised {
+		expected++
+	}
+	var due uint8
+	if timerDue {
+		expected++
+	}
 	if reply.kind != "display_ready" || !reply.fields.read("session", &echoed) || echoed != session ||
-		(len(reply.fields) != 2 || reply.fields["timer_wakes"] != nil) && (len(reply.fields) != 3 || !advertised) {
+		len(reply.fields) != expected || (reply.fields["timer_wakes"] != nil && !advertised) ||
+		(timerDue && (!reply.fields.read("timer_due", &due) || due != 1)) ||
+		(!timerDue && reply.fields["timer_due"] != nil) {
 		return ErrSourceLost
 	}
 	child.timerWakes = advertised
@@ -373,8 +400,19 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 	var finalID *string
 	timing, timingOK := readTurnTiming(fields["timing"], req.Timing)
 	activity, tools, activityOK := readTurnActivity(fields["activity"], req.Activity, req.Through)
+	member := startupPeer && ref.Member != "lead" && ref.Member != ""
+	expected := 8 + int(req.Timing) + int(req.Activity)
+	if fields["timer_due_ms"] != nil {
+		expected++
+		if !req.timerDue || (!member && req.TimerWakes != 1) || req.Timing != 1 ||
+			req.Before != 0 || req.Through != frozen.Sequence ||
+			req.Watermark != helperWatermark(frozen) || !fields.read("timer_due_ms", &page.TimerDueMS) ||
+			page.TimerDueMS <= 0 || page.TimerDueMS > maxTimerDueMS {
+			return NativePage{}, ErrSourceLost
+		}
+	}
 	var timingEcho, activityEcho, timerWakesEcho uint8
-	if kind != "protected_public_page" || len(fields) != 8+int(req.Timing)+int(req.Activity) ||
+	if kind != "protected_public_page" || len(fields) != expected ||
 		!activityOK || len(tools) != 0 || !activity.matchesTiming(timing) ||
 		(req.TimerWakes == 0 && echo["timer_wakes"] != nil) ||
 		(req.TimerWakes == 1 && (!echo.read("timer_wakes", &timerWakesEcho) || timerWakesEcho != 1)) ||
@@ -392,7 +430,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 		(page.More && (page.NextBefore <= initial || page.NextBefore >= cut)) || (!page.More && page.NextBefore != 0) {
 		return NativePage{}, ErrSourceLost
 	}
-	if !startupPeer || ref.Member == "lead" || ref.Member == "" {
+	if !member {
 		memberRoom = ""
 	}
 	rows, err := decodeHelperRows(fields["rows"], true, true, memberRoom, managedPlain != nil && req.TimerWakes == 1)

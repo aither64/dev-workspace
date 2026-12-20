@@ -134,6 +134,7 @@ func (s *Server) bindSnajpagentMemberStartupSource(ctx context.Context, op *Snaj
 		AuthDir: authDirectory, AuthDirectory: ownerlaunch.JournalFileID{Device: pinned.authDirectory.Device, Inode: pinned.authDirectory.Inode},
 		AuthRevisionSHA256: startup.AuthRevisionSHA256, InputSHA256: planDigest(""), StartupWitness: startup.Startup,
 		MemberRoom: snajpagentTeamIRCEndpoint(*op.Roster),
+		TimerDue:   installed.SupportsHistoryTimerDue != nil && installed.SupportsHistoryTimerDue(request.reader),
 	}, startup: startup, files: files, checkFiles: checkFiles}, nil
 }
 
@@ -267,6 +268,7 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 	}
 	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, nil, func() {
 		if timing != nil {
+			timing.wake.reader, timing.wake.observedAt = display, timing.observedAt
 			grant.memberTiming.remember(revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: proof})
 		}
 	}, &snajpagentMemberProjection{revision: revision, reader: display})

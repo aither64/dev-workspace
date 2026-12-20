@@ -2451,6 +2451,9 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		if unlockPublication != nil {
 			transport.finish()
 			if timing != nil && transport.status == http.StatusOK {
+				if publicProjection && !publicClipped {
+					timing.wake.reader, timing.wake.observedAt = publicReader, timing.observedAt
+				}
 				grant.rememberHistoryTiming(timing)
 			}
 		}

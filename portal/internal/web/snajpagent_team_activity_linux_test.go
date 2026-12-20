@@ -223,7 +223,7 @@ func TestSnajpagentSelectedMemberTimingReachesTeam(t *testing.T) {
 				rows := []teamActivity{{Address: address, State: "ready", Observed: observed}}
 				cached := []snajpagentTeamCachedTiming{{index: 0, seat: seat, timing: timing, checkSource: check}}
 				reply := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
-				server.publishSnajpagentTeamActivity(ctx, reply, "scope", roster.Revision, rows, context.Context.Err, nil, cached)
+				server.publishSnajpagentTeamActivity(ctx, reply, "scope", roster.Revision, rows, context.Context.Err, nil, cached, nil)
 				var result struct{ Members []teamActivity }
 				if reply.Code != http.StatusOK || json.Unmarshal(reply.Body.Bytes(), &result) != nil || len(result.Members) != 1 {
 					t.Fatal("Team did not publish")
@@ -332,7 +332,7 @@ func TestSnajpagentTeamTimingCacheRotatesAndReusesExactCut(t *testing.T) {
 		}
 		response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		new(Server).publishSnajpagentTeamActivity(ctx, response, "scope", revision, rows, func(context.Context) error { return nil }, pending, nil)
+		new(Server).publishSnajpagentTeamActivity(ctx, response, "scope", revision, rows, func(context.Context) error { return nil }, pending, nil, nil)
 		cancel()
 		cache.end()
 		if response.Code != http.StatusOK || response.flushes != 1 {
@@ -584,7 +584,7 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 			defer cancel()
 			aborted := func() (failure any) {
 				defer func() { failure = recover() }()
-				new(Server).publishSnajpagentTeamActivity(ctx, w, "scope", revision, rows, checkTeam, []snajpagentTeamTimingPublication{pending, sibling}, nil)
+				new(Server).publishSnajpagentTeamActivity(ctx, w, "scope", revision, rows, checkTeam, []snajpagentTeamTimingPublication{pending, sibling}, nil, nil)
 				return nil
 			}()
 			cached := cache.load(revision, rows[1].Address)
@@ -692,7 +692,7 @@ func TestSnajpagentTeamTimingPublicationKeepsPartialProof(t *testing.T) {
 			}}
 			cached := []snajpagentTeamCachedTiming{{index: 0, seat: seat, timing: &selected, checkSource: func() bool { return true }}}
 			w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
-			new(Server).publishSnajpagentTeamActivity(ctx, w, "scope", 4, rows, context.Context.Err, pending, cached)
+			new(Server).publishSnajpagentTeamActivity(ctx, w, "scope", 4, rows, context.Context.Err, pending, cached, nil)
 			var reply struct{ Members []teamActivity }
 			if w.Code != http.StatusOK || w.flushes != 1 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || len(reply.Members) != 1 {
 				t.Fatal("Team did not publish the optional sample")
@@ -802,7 +802,7 @@ func TestSnajpagentTeamTimingPublicationRechecksCachedProof(t *testing.T) {
 			defer cancel()
 			server.publishSnajpagentTeamActivity(ctx, w, "scope", roster.Revision, rows, func(ctx context.Context) error {
 				return ctx.Err()
-			}, pending, cached)
+			}, pending, cached, nil)
 			var reply struct{ Members []teamActivity }
 			if w.Code != http.StatusOK || w.flushes != 1 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || len(reply.Members) != 2 {
 				t.Fatal("a member source change blocked the Team reply")

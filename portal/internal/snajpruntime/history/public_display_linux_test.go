@@ -693,3 +693,110 @@ func TestPublicDisplayParticipantIRC(t *testing.T) {
 		t.Fatalf("unscoped row decoder accepted participant presentation: %v", err)
 	}
 }
+
+func TestPublicDisplayTimerDueOnlyOnExactTimedNewest(t *testing.T) {
+	ref := testView().Conversation
+	ref.Member = "lead"
+	const future = int64(1797777341000)
+	frozen := pagingTestBound(21)
+	for _, tc := range []struct {
+		name     string
+		optedIn  bool
+		timing   uint8
+		before   uint64
+		clipped  bool
+		member   bool
+		noWakes  bool
+		field    string
+		want     int64
+		accepted bool
+	}{
+		{name: "paired", optedIn: true, timing: 1, field: "1797777341000", want: future, accepted: true},
+		{name: "startup member", member: true, noWakes: true, optedIn: true, timing: 1, field: "1797777341000", want: future, accepted: true},
+		{name: "lead without wake coverage", noWakes: true, optedIn: true, timing: 1, field: "1797777341000"},
+		{name: "legacy", timing: 1, accepted: true},
+		{name: "no pending timer", optedIn: true, timing: 1, accepted: true},
+		{name: "unsolicited", timing: 1, field: "1797777341000"},
+		{name: "untimed", optedIn: true, field: "1797777341000"},
+		{name: "older", optedIn: true, timing: 1, before: 12, field: "1797777341000"},
+		{name: "clipped", optedIn: true, timing: 1, clipped: true, field: "1797777341000"},
+		{name: "null", optedIn: true, timing: 1, field: "null"},
+		{name: "zero", optedIn: true, timing: 1, field: "0"},
+		{name: "negative", optedIn: true, timing: 1, field: "-1"},
+		{name: "fraction", optedIn: true, timing: 1, field: "1.5"},
+		{name: "unsafe integer", optedIn: true, timing: 1, field: "9007199254740992"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := publicDisplayRequest{Watermark: helperWatermark(frozen), Through: frozen.Sequence, Before: tc.before,
+				Directory: protectedFileID{"1", "2"}, Journal: protectedFileID{"1", "3"},
+				InputSHA: strings.Repeat("b", 64), Timing: tc.timing, timerDue: tc.optedIn}
+			ref := ref
+			if tc.member {
+				ref.Member = "worker"
+			}
+			if !tc.noWakes {
+				req.TimerWakes = 1
+			}
+			if tc.clipped {
+				req.Watermark = helperWatermark(pagingTestBound(frozen.Sequence + 1))
+			}
+			reply := map[string]any{
+				"type": "protected_public_page", "session": ref.NativeID, "request": req,
+				"page_watermark": helperWatermark(frozen), "rows": []Row{}, "next_before": 0, "more": false, "final_id": nil,
+			}
+			if tc.timing == 1 {
+				reply["timing"] = nil
+			}
+			if tc.field != "" {
+				reply["timer_due_ms"] = json.RawMessage(tc.field)
+			}
+			wire, err := json.Marshal(reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, req, 2, tc.member, nil, "", nil)
+			if !tc.accepted {
+				if !errors.Is(err, ErrSourceLost) {
+					t.Fatalf("out-of-scope timer accepted: %v", err)
+				}
+				return
+			}
+			if err != nil || page.TimerDueMS != tc.want {
+				t.Fatalf("timer due %d, want %d: %v", page.TimerDueMS, tc.want, err)
+			}
+			wire, err = json.Marshal(page)
+			if err != nil || strings.Contains(string(wire), "1797777341000") {
+				t.Fatal("private timer metadata escaped the native page")
+			}
+		})
+	}
+}
+
+func TestPublicDisplayReadyBindsTimerDueOptIn(t *testing.T) {
+	const session = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	prefix := `{"type":"display_ready","session":"` + session + `"`
+	for _, tc := range []struct {
+		name, fields string
+		optedIn, ok  bool
+	}{
+		{name: "old reader", ok: true},
+		{name: "matched pair", fields: `,"timer_due":1,"timer_wakes":1`, optedIn: true, ok: true},
+		{name: "missing echo", optedIn: true},
+		{name: "unsolicited echo", fields: `,"timer_due":1`},
+		{name: "incorrect echo", fields: `,"timer_due":0`, optedIn: true},
+		{name: "unexpected field", fields: `,"timer_due":1,"other":1`, optedIn: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup, err := os.CreateTemp(t.TempDir(), "setup")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer setup.Close()
+			child := historyChild{input: setup, output: bufio.NewReader(strings.NewReader(prefix + tc.fields + "}\n"))}
+			err = child.readyPublicDisplay([]byte("{}\n"), session, tc.optedIn)
+			if (err == nil) != tc.ok {
+				t.Fatalf("display ready accepted=%t, want %t: %v", err == nil, tc.ok, err)
+			}
+		})
+	}
+}

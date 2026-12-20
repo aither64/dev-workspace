@@ -120,6 +120,7 @@ type helperSource struct {
 	checkPagingPin func(context.Context) error
 	liveNewest     bool
 	liveOlder      bool
+	timerDue       bool
 	admissionOrder uint64
 	slot           *helperSlot // protected by pool.mu, pinned once used
 	closed         bool        // protected by pool.mu
@@ -425,7 +426,7 @@ func (source *helperSource) readyChild(ctx context.Context, slot *helperSlot) er
 	}
 	slot.child = child
 	if source.member.display {
-		return child.readyPublicDisplay(source.startup, source.key.ref.NativeID)
+		return child.readyPublicDisplay(source.startup, source.key.ref.NativeID, source.timerDue)
 	}
 	if source.member.protected {
 		return child.readyProtected(source.key.ref.NativeID)

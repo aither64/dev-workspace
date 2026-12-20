@@ -59,6 +59,8 @@ type SnajpagentNewServices struct {
 	OpenHistoryReader func(context.Context, string) (string, error)
 	// SupportsHistoryActivity applies only to the already qualified reader path.
 	SupportsHistoryActivity func(string) bool
+	// SupportsHistoryTimerDue opts an exact passive reader in to wake metadata.
+	SupportsHistoryTimerDue func(string) bool
 	// Allows timer display for the selected original primary, if the reader advertises it.
 	SupportsHistoryTimerWakes func(string) bool
 	// SupportsHistoryNativePlain binds receipt-independent display to the reviewed reader.

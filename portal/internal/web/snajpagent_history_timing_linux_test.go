@@ -455,3 +455,110 @@ func TestSnajpagentExactPublicTimingKeepsCompatibleEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestSnajpagentLeadWakeRequiresExactIdleProof(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	grant := &snajpagentHistoryGrant{ctx: ctx}
+	now := time.Now()
+	owner := ownerlaunch.Owner{PID: 1}
+	state := sessionview.State{Sequence: 4, End: 128, SHA256: "cut"}
+	reader := &snajpagentPublicHistoryReader{executable: "paired reader"}
+	due := now.Add(time.Minute).UnixMilli()
+	snapshot := backend.ActivitySnapshot{CurrentState: "idle", ObservedAtMS: now.UnixMilli()}
+	sample := &snajpagentHistoryTiming{owner: owner, bound: snajpagentTeamStateCut(state), observedAt: now,
+		wake: snajpagentHistoryWake{dueMS: due, reader: *reader, observedAt: now}}
+	grant.rememberHistoryTiming(sample)
+	if grant.leadWake(snapshot, owner, state) != 0 {
+		t.Fatal("unpublished reader supplied a deadline")
+	}
+	grant.publicReader.Store(reader)
+	if got := grant.leadWake(snapshot, owner, state); got != due {
+		t.Fatalf("matched idle state has deadline %d, want %d", got, due)
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(*backend.ActivitySnapshot, *ownerlaunch.Owner, *sessionview.State)
+	}{
+		{"wrong owner", func(_ *backend.ActivitySnapshot, owner *ownerlaunch.Owner, _ *sessionview.State) { owner.PID++ }},
+		{"later cut", func(_ *backend.ActivitySnapshot, _ *ownerlaunch.Owner, state *sessionview.State) {
+			state.Sequence++
+			state.End++
+		}},
+		{"different hash", func(_ *backend.ActivitySnapshot, _ *ownerlaunch.Owner, state *sessionview.State) {
+			state.SHA256 = "other"
+		}},
+		{"work", func(s *backend.ActivitySnapshot, _ *ownerlaunch.Owner, state *sessionview.State) {
+			s.CurrentState = "working"
+			state.Active = true
+		}},
+		{"active goal", func(_ *backend.ActivitySnapshot, _ *ownerlaunch.Owner, state *sessionview.State) {
+			state.ActiveGoals.ActiveGoalCount = 1
+		}},
+		{"due", func(s *backend.ActivitySnapshot, _ *ownerlaunch.Owner, _ *sessionview.State) { s.ObservedAtMS = due }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot, owner, state := snapshot, owner, state
+			tc.setup(&snapshot, &owner, &state)
+			if got := grant.leadWake(snapshot, owner, state); got != 0 {
+				t.Fatalf("inadmissible deadline %d", got)
+			}
+		})
+	}
+	grant.publicReader.Store(snajpagentStrictHistorySelection)
+	if grant.leadWake(snapshot, owner, state) != 0 {
+		t.Fatal("changed reader kept the deadline")
+	}
+	grant.publicReader.Store(reader)
+	cleared := *sample
+	cleared.wake.dueMS, cleared.wake.observedAt = 0, now.Add(time.Second)
+	grant.rememberHistoryTiming(&cleared)
+	grant.rememberHistoryTiming(sample)
+	if grant.leadWake(snapshot, owner, state) != 0 || grant.timing.Load().observedAt != now {
+		t.Fatal("newer omission did not clear sleep independently of counters")
+	}
+
+	fresh := *sample
+	fresh.wake.observedAt = now.Add(2 * time.Second)
+	grant.rememberHistoryTiming(&fresh)
+	cancel()
+	if grant.leadWake(snapshot, owner, state) != 0 {
+		t.Fatal("retired grant kept the deadline")
+	}
+}
+
+func TestSnajpagentMemberWakeReusesOnlyPublishedExactSource(t *testing.T) {
+	grant := &snajpagentHistoryGrant{ctx: t.Context()}
+	now := time.Now()
+	owner := ownerlaunch.Owner{PID: 1}
+	state := sessionview.State{Sequence: 4, End: 128, SHA256: "cut"}
+	reader := snajpagentPublicHistoryReader{executable: "paired reader"}
+	due := now.Add(time.Minute).UnixMilli()
+	snapshot := backend.ActivitySnapshot{CurrentState: "idle", ObservedAtMS: now.UnixMilli()}
+	sample := snajpagentHistoryTiming{owner: owner, bound: snajpagentTeamStateCut(state), observedAt: now,
+		wake: snajpagentHistoryWake{dueMS: due, reader: reader, observedAt: now}}
+	const revision, scope, address = 3, "member scope", "worker"
+	wake := func(rev uint64) int64 { return grant.memberWake(rev, scope, address, snapshot, owner, state, nil) }
+	grant.teamTiming.remember(revision, address, sample)
+	if wake(revision) != due || wake(revision+1) != 0 {
+		t.Fatal("Team wake did not stay tied to the published roster")
+	}
+	grant.memberTiming.selectDisplay(revision, scope, reader)
+	proof := snajpagentMemberHistoryProof{display: reader, files: snajpagentPublicHistoryFiles{configPath: "fixture config"}}
+	cleared := sample
+	cleared.wake.dueMS, cleared.wake.observedAt = 0, now.Add(time.Second)
+	grant.memberTiming.remember(revision, scope, snajpagentMemberHistorySample{timing: &cleared, proof: proof})
+	if wake(revision) != 0 {
+		t.Fatal("older Team evidence covered a newer exact omission")
+	}
+	fresh := sample
+	fresh.wake.observedAt = now.Add(2 * time.Second)
+	grant.memberTiming.remember(revision, scope, snajpagentMemberHistorySample{timing: &fresh, proof: proof})
+	if wake(revision) != due {
+		t.Fatal("a newer same-cut proof could not fill absent wake evidence")
+	}
+	grant.memberTiming.selectStrict(revision, scope, &reader)
+	if wake(revision) != 0 {
+		t.Fatal("strict selection retained public wake evidence")
+	}
+}

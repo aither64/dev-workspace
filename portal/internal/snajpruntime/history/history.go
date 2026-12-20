@@ -72,6 +72,7 @@ type NativePage struct {
 	DisplayFinalID string       `json:"-"` // masked display selection only
 	Timing         TurnTiming   `json:"-"`
 	Activity       TurnActivity `json:"-"`
+	TimerDueMS     int64        `json:"-"` // earliest pending timer at this exact live cut
 	final          *ProtectedFinalAnswer
 }
 

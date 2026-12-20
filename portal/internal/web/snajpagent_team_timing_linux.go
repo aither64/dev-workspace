@@ -126,12 +126,13 @@ func (s *Server) readSnajpagentTeamTiming(ctx context.Context, op *SnajpagentTea
 		return nil
 	}
 	source, observe := pinned.source, pinned.observe
+	var display snajpagentPublicHistoryReader
 	if !selection.strict {
 		opened, err := s.openSnajpagentMemberPublicHistory(ctx, op, grant, pool, ready, request, pinned, selection.display, checkSource)
 		if err != nil {
 			return nil
 		}
-		source, observe = opened.source, opened.observe
+		source, observe, display = opened.source, opened.observe, opened.display
 		closeRead = func() { opened.close(); pinned.close() }
 	}
 	if source == nil {
@@ -169,6 +170,9 @@ func (s *Server) readSnajpagentTeamTiming(ctx context.Context, op *SnajpagentTea
 	if err != nil {
 		return nil
 	}
+	if display.executable != "" {
+		timing.wake.reader, timing.wake.observedAt = display, timing.observedAt
+	}
 	return &snajpagentTeamTimingRead{timing: timing, observe: observeSeat, close: closeRead}
 }
 
@@ -186,5 +190,6 @@ func readSnajpagentTeamTimingPage(ctx context.Context, source history.Source, re
 	}
 	return snajpagentHistoryTiming{owner: seat.owner, bound: cut, turn: page.Timing,
 		activity: page.Activity, activeTurn: seat.state.ActiveTurnID,
-		observedAt: time.UnixMilli(seat.snapshot.ObservedAtMS)}, nil
+		observedAt: time.UnixMilli(seat.snapshot.ObservedAtMS),
+		wake:       snajpagentHistoryWake{dueMS: page.TimerDueMS}}, nil
 }

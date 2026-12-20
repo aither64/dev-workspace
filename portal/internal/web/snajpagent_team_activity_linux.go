@@ -86,6 +86,7 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 				index := selected[slot]
 				if sample.drift {
 					dropSnajpagentTeamTiming(&rows[index])
+					seats[index] = snajpagentTeamSeatObservation{}
 					continue
 				}
 				defer sample.close()
@@ -106,7 +107,25 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 			}
 		}
 	}
-	s.publishSnajpagentTeamActivity(ctx, w, scope, rev, rows, op.Check, pending, cached)
+	var prepareWake func()
+	if grant != nil && runtime.grants[op.config.Scope] == grant && grant.ctx.Err() == nil {
+		prepareWake = func() {
+			for index, seat := range seats {
+				if observed := rows[index].Observed; observed != nil {
+					observed.WaitUntilMS = s.snajpagentTeamSeatWake(op, grant, rows[index].Address, seat, nil)
+				}
+			}
+			for _, sample := range pending {
+				row := &rows[sample.index]
+				if sample.drift {
+					row.Observed.WaitUntilMS = 0
+				} else if sample.valid {
+					row.Observed.WaitUntilMS = s.snajpagentTeamSeatWake(op, grant, row.Address, sample.seat, &sample.timing)
+				}
+			}
+		}
+	}
+	s.publishSnajpagentTeamActivity(ctx, w, scope, rev, rows, op.Check, pending, cached, prepareWake)
 }
 
 func sampleSnajpagentTeamTimings(batch context.Context, selected []int, read func(context.Context, int) *snajpagentTeamTimingRead) []*snajpagentTeamTimingRead {
@@ -146,11 +165,11 @@ type snajpagentTeamCachedTiming struct {
 }
 
 func (s *Server) publishSnajpagentTeamActivity(ctx context.Context, w http.ResponseWriter, scope string, revision uint64,
-	rows []teamActivity, check func(context.Context) error, pending []snajpagentTeamTimingPublication, cached []snajpagentTeamCachedTiming,
+	rows []teamActivity, check func(context.Context) error, pending []snajpagentTeamTimingPublication, cached []snajpagentTeamCachedTiming, prepareWake func(),
 ) {
 	reply := map[string]any{"teamScope": scope, "roster": strconv.FormatUint(revision, 10), "members": rows}
 	var prepare func()
-	if len(pending) != 0 || len(cached) != 0 {
+	if len(pending) != 0 || len(cached) != 0 || prepareWake != nil {
 		prepare = func() {
 			var workers sync.WaitGroup
 			workers.Add(len(pending))
@@ -197,6 +216,9 @@ func (s *Server) publishSnajpagentTeamActivity(ctx context.Context, w http.Respo
 					}
 					rows[sample.index].Observed = observed
 				}
+			}
+			if prepareWake != nil {
+				prepareWake()
 			}
 		}
 	}
