@@ -28,6 +28,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 )
 
 func TestProtectedAttachmentHTTPLostReply(t *testing.T) {
@@ -117,11 +118,11 @@ func testProtectedAttachmentDestinationWait(t *testing.T, paired bool) {
 	scope := f.directLanding(t)
 	base := f.config.BaseURL + "/uploads/s-" + f.audience.receipt.Slug
 	payload := "original attachment"
-	call := func(ctx context.Context, method, suffix, body string) *httptest.ResponseRecorder {
+	callScoped := func(ctx context.Context, method, suffix, body, requestScope string) *httptest.ResponseRecorder {
 		req := httptest.NewRequestWithContext(ctx, method, base+suffix, strings.NewReader(body))
 		req.Header.Set("Origin", f.config.BaseURL)
 		if !strings.HasSuffix(req.URL.Path, "/content") {
-			req.Header.Set(snajpagentConversationScopeHeader, scope)
+			req.Header.Set(snajpagentConversationScopeHeader, requestScope)
 		}
 		if method == http.MethodPatch {
 			req.Header.Set("Upload-Offset", "0")
@@ -130,6 +131,9 @@ func testProtectedAttachmentDestinationWait(t *testing.T, paired bool) {
 		w := httptest.NewRecorder()
 		f.server.Handler().ServeHTTP(w, req)
 		return w
+	}
+	call := func(ctx context.Context, method, suffix, body string) *httptest.ResponseRecorder {
+		return callScoped(ctx, method, suffix, body, scope)
 	}
 	upload := func(t *testing.T, w *httptest.ResponseRecorder, status int) conversation.Upload {
 		t.Helper()
@@ -167,6 +171,52 @@ func testProtectedAttachmentDestinationWait(t *testing.T, paired bool) {
 		}
 		return sync.OnceFunc(func() { unlock(); lead.release() })
 	}
+	t.Run("collection yields to a transition", func(t *testing.T) {
+		_, release, err := f.server.acquireTransition(unix.LOCK_EX | unix.LOCK_NB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if got := call(t.Context(), http.MethodGet, "", "").Code; got != http.StatusLocked {
+			t.Fatalf("collection during transition status = %d, want %d", got, http.StatusLocked)
+		}
+		if got := callScoped(t.Context(), http.MethodGet, "", "", strings.Repeat("0", 64)).Code; got != http.StatusNotFound {
+			t.Fatalf("wrong scope during transition status = %d", got)
+		}
+	})
+	t.Run("collection contention preserves staged file", func(t *testing.T) {
+		path := stage(t)
+		checkState(t, path, "ready", upload(t, call(t.Context(), http.MethodPost, path, ""), http.StatusOK))
+		release := lockDestination(t)
+		defer release()
+		if got := call(t.Context(), http.MethodGet, "", "").Code; got != http.StatusLocked {
+			t.Fatalf("busy collection status = %d, want %d", got, http.StatusLocked)
+		}
+		if got := callScoped(t.Context(), http.MethodGet, "", "", strings.Repeat("0", 64)).Code; got != http.StatusNotFound {
+			t.Fatalf("wrong scope during contention status = %d", got)
+		}
+		release()
+		var listing struct{ Files []conversation.Upload }
+		w := call(t.Context(), http.MethodGet, "", "")
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &listing) != nil {
+			t.Fatalf("recovered collection status = %d", w.Code)
+		}
+		found := 0
+		for _, file := range listing.Files {
+			if "/"+file.ID == path {
+				checkState(t, path, "ready", file)
+				found++
+			}
+		}
+		if found != 1 {
+			t.Fatalf("original staged file occurrence count = %d", found)
+		}
+		uploadAllowed.Store(false)
+		defer uploadAllowed.Store(true)
+		if got := call(t.Context(), http.MethodGet, "", "").Code; got != http.StatusNotFound {
+			t.Fatalf("denied collection status = %d", got)
+		}
+	})
 	t.Run("other requests keep short wait", func(t *testing.T) {
 		path := stage(t)
 		type uploadRequest struct{ method, suffix string }

@@ -3504,8 +3504,31 @@ async function checkFileDelivery(page, baseURL, slug) {
   // Keep the native fixture's two scripted contacts specific to Send and
   // passive delivery lookup while the mounted status uses its own lane.
   await page.route("**/activity", route => route.fulfill({json: {currentState: "idle", observedAtMs: Date.now()}}));
+  await page.clock.install();
+  let collectionReads = 0;
+  const collectionPath = `/uploads/s-${slug}`;
+  await page.route(url => url.pathname === collectionPath, route => {
+    if (route.request().method() === "GET" && ++collectionReads === 1) {
+      return route.fulfill({status: 423, json: {error: "File is unavailable"}});
+    }
+    return route.continue();
+  });
+  const locked = page.waitForResponse(response => new URL(response.url()).pathname === collectionPath && response.status() === 423);
   await page.goto(`${baseURL}/${slug}/`);
-  await expect(page.getByRole("button", {name: "Add attachments"})).toBeEnabled();
+  await locked;
+  const attachments = page.getByRole("button", {name: "Add attachments"});
+  const message = page.getByRole("textbox", {name: "Message"});
+  await expect(attachments).toHaveAttribute("aria-busy", "true");
+  await expect(attachments).toBeDisabled();
+  await expect(page.locator("#message-uploads")).toBeHidden();
+  await expect(page.locator("#message-uploads .codex-attachment")).toHaveCount(0);
+  await message.fill("Plain text stays available");
+  await expect(send).toBeEnabled();
+  assert.equal(requests.length, 0);
+  await message.fill("");
+  await page.clock.fastForward(2000);
+  await expect(attachments).toBeEnabled();
+  assert.equal(collectionReads, 2);
   await page.locator('#message-form input[type="file"]').setInputFiles({
     name: "fixture.txt", mimeType: "text/plain", buffer: Buffer.from("The original bytes"),
   });

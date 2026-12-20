@@ -315,8 +315,8 @@ func (f *snajpagentArchiveFiles) verifyMount(ctx context.Context, owner ownerlau
 type snajpagentUploadRequestKey struct{}
 
 type snajpagentUploadRequest struct {
-	scope                 string
-	content, snapshotWait bool
+	scope                             string
+	content, collection, snapshotWait bool
 }
 
 // Scope travels in the same header as conversation requests. The existing
@@ -357,7 +357,8 @@ func (s *Server) scopeSnajpagentUpload(r *http.Request, id string) (*http.Reques
 		snapshotWait = err == nil && parsed.String() == fileID
 	}
 	return r.WithContext(context.WithValue(r.Context(), snajpagentUploadRequestKey{},
-		snajpagentUploadRequest{scope: values[0], content: content, snapshotWait: snapshotWait})), true
+		snajpagentUploadRequest{scope: values[0], content: content,
+			collection: r.Method == http.MethodGet && path == "", snapshotWait: snapshotWait})), true
 }
 
 func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, mutation bool) (_ conversation.UploadTarget, resultErr error) {
@@ -367,8 +368,23 @@ func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, muta
 	if runtime == nil || req.scope == "" || s.uploadStore == nil {
 		return conversation.UploadTarget{}, snajpagentFileUnavailable()
 	}
+	busy := func(lead *snajpagentHistoryLead) error {
+		// A lock timeout proves no file state. Expose it only to the
+		// current collection grant, never to an item read or a write.
+		if req.collection && ctx.Err() == nil {
+			grant, _ := runtime.observedHistoryGrant(scope)
+			if grant != nil && grant.scope == req.scope && !grant.audience.archived && grant.ctx.Err() == nil &&
+				(lead == nil || grant.audience == lead.audience) {
+				return &conversation.UploadError{Status: http.StatusLocked, Message: "File is unavailable"}
+			}
+		}
+		return snajpagentFileUnavailable()
+	}
 	lead, err := s.openProtectedHistoryLead(ctx, scope)
 	if err != nil {
+		if errors.Is(err, errSnajpagentHistoryBusy) {
+			return conversation.UploadTarget{}, busy(nil)
+		}
 		return conversation.UploadTarget{}, snajpagentFileUnavailable()
 	}
 	ref := lead.audience.handle.Conversation
@@ -382,6 +398,9 @@ func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, muta
 	unlock, err := lead.lockDeliveryDestination(wait, s, ref)
 	if err != nil {
 		lead.release()
+		if errors.Is(err, context.DeadlineExceeded) {
+			return conversation.UploadTarget{}, busy(lead)
+		}
 		return conversation.UploadTarget{}, snajpagentFileUnavailable()
 	}
 	release := func() { unlock(); lead.release() }

@@ -2883,7 +2883,9 @@
           }
         } catch (_) { failStorage(); }
       }
-      if (uploadClient) uploads = mountComposerUploads(form, assets, {client: uploadClient, storageKey, onChange: update});
+      if (uploadClient) uploads = mountComposerUploads(form, assets, {
+        client: uploadClient, storageKey, metadataActive: currentScope(), onChange: update,
+      });
     };
     const selectTarget = (nextKey, nextClient) => {
       if (nextKey === target?.key) { target.client = nextClient; return; }
@@ -2916,6 +2918,7 @@
     selectTarget(key, client);
     return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, observeQueue,
       reconnectSafe, resumeUploads: () => uploads?.lock(false), refreshUploads: () => uploads?.refresh(),
+      setUploadMetadataActive: value => uploads?.setMetadataActive?.(value),
       mutateQueue: mutation => capture("send", mutation), implementPlan: plan => capture("send", null, plan)};
   };
 
@@ -5662,6 +5665,7 @@
       if (!boundScope()) { retire(false); return; }
       if (retired) return;
       const visible = currentHistoryScope();
+      composer?.setUploadMetadataActive(leadConversation());
       if (visible !== historyVisible) {
         historyVisible = visible;
         if (visible) {
