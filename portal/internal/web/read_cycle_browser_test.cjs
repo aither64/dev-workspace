@@ -609,7 +609,7 @@ function lane(name, typed = false) {
     codexBackend:true,codexMemberReady:true,dispatchReadReady:true,piBackend:false,piPageScope:{epoch:0},
     threadStatusBadge:createThreadStatusBadge(element,"thread-1"),
     conversationAssets:{createRefreshNotice:()=>notice},
-    lifecycle:{reconcileCompletedArchive:()=>false,refreshTarget(){}},applyRecoveryStatus(){},
+    lifecycle:{reconcileCompletedArchive:()=>false,refreshTarget(){}},applyRecoveryStatus(){},confirmCodexRecoveryOwner(){},
     repositoryReviewLoading:null,repositoryReview:null,selectedMember:"",updateTeamWork(){},refreshTeamLeadSettings(){},teamActivityPresentation:()=>({}),
     renderPendingEntries:entries=>applied.push(entries),sync:{pendingInvalidationSupported:typed},
     threadActive:false,liveSettingsSaving:false,liveSettingsController:null,teamSettingsController:null,
@@ -1253,7 +1253,7 @@ function activityPage({pi=false}={}) {
   conversationAssets:{createConversationSync:options=>{syncOptions=options;return context.sync;},renderConnectionStatus(){}},
   pagingHelpersAvailable:false,settingsWriteGeneration:0,piDispatchRevision:0,lastSyncStatus:"",dispatchReadReady:false,
   threadActive:true,messageDispatchInFlight:false,piWorkflows:null,goalView:null,goalPolicyView:null,messageDispatcher:null,
-  refreshPending(){},refreshQueue(){},scheduleHistoryRepair(){},updateMessageActions(){},reconcilePiPendingMessages(){}};
+  refreshPending(){},refreshQueue(){},scheduleHistoryRepair(){},scheduleCodexRecovery(){},updateMessageActions(){},reconcilePiPendingMessages(){}};
  const badgeStart=source.indexOf("  const threadStatusBadge ="),badgeEnd=source.indexOf(";",badgeStart)+1;
  const activitySource = appSection("  const renderConversationWork =", "  const loadMessageReceipts =");
  const api=vm.runInNewContext(source.slice(badgeStart,badgeEnd)+conversationWorkSource()+activitySource+`\n({refresh:refreshActivity,update:updateCodexWork,

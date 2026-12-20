@@ -11,9 +11,11 @@ const digest = text => createHash("sha256").update(text).digest("hex");
       const context = await browser.newContext({ignoreHTTPSErrors: true,
         viewport: member ? {width: 390, height: 844} : {width: 1440, height: 1000}});
       const page = await context.newPage(), sends = [], queuedBodies = [], errors = [], held = [], readHolds = [];
+      const nativeWrites = new Map();
       const threadId = member ? "member-thread" : "thread-1", label = member ? "mobile" : "desktop";
       let entries = [], holdReads = false, holdAck = true, ackCount = 0, interruptCount = 0, queueCount = 0;
       let lost = false, validationRefusal = null, phase = "startup", transientRefusals = 0;
+      let observation = "", recoveryReply = null;
       let threadReads = 0, threadResponses = 0, streamHints = 0, lastTranscript = null;
       const transcriptTimeline = [];
       const uploadTimeline = [];
@@ -39,6 +41,7 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         if (pathname.startsWith("/uploads/")) traceUpload("request-failed", {path: pathname, error: request.failure()?.errorText});
       });
       await page.addInitScript(() => {
+        Object.defineProperty(navigator, "onLine", {get: () => !window.composerOffline});
         window.EventSource = class {
           constructor() {window.composerFixtureEvents = this; queueMicrotask(() => this.onopen?.());}
           addEventListener() {} close() {}
@@ -82,21 +85,29 @@ const digest = text => createHash("sha256").update(text).digest("hex");
             route.request().postDataJSON().acknowledgements.map(row => row.clientUserMessageId)});
         }
         if (operation === "message") {
-          const body = route.request().postDataJSON(); sends.push({body, url: route.request().url()});
+          const body = route.request().postDataJSON(), condition = route.request().headers()["x-workspace-worker-condition"];
+          sends.push({body, condition, url: route.request().url()});
           if (validationRefusal) {const error = validationRefusal; validationRefusal = null; return json(error, 400);}
           await new Promise(resolve => held.push(resolve));
           if (body.message === "Transient ordered retry" && transientRefusals > 0) {
             transientRefusals--;
             return json({code: "message_not_sent", notSent: true, retryable: true, error: "Connection was unavailable"}, 503);
           }
-          if (body.message === "Accepted while the response was unavailable") return json({error: "Service unavailable"}, 503);
+          if (condition && recoveryReply) return json(recoveryReply.data, recoveryReply.status);
+          if (body.message === "Accepted while the response was unavailable" && !condition) {
+            nativeWrites.set(body.clientUserMessageId, 1);
+            return json({error: "Service unavailable"}, 503);
+          }
           if (lost) {lost = false; return route.abort("failed");}
+          if (!condition || !nativeWrites.has(body.clientUserMessageId)) {
+            nativeWrites.set(body.clientUserMessageId, (nativeWrites.get(body.clientUserMessageId) || 0) + 1);
+          }
           return json({turnId: "turn-1", clientUserMessageId: body.clientUserMessageId, steered: true}, 202);
         }
         if (operation === "interrupt") {interruptCount++; return json({ok: true});}
         if (operation === "reconcile") return json({ok: true});
         if (operation === "activity") return json({currentState: "working", coverageComplete: true});
-        if (operation === "details") return json({repositoriesHTML: "", artifactsHTML: ""});
+        if (operation === "details") return json({repositoriesHTML: "", artifactsHTML: "", readyMembers: ["implementer0"], observationIdentity: observation});
         return route.continue();
       };
       await page.route("**/api/sessions/example/**", serve);
@@ -123,6 +134,17 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         await expect.poll(() => page.evaluate(() => Boolean(window.composerFixtureEvents))).toBe(true);
         await expect(page.locator(".codex-upload-toggle")).toBeEnabled();
         await expect(send).toBeEnabled();
+        observation = await page.locator("body").getAttribute("data-session-observation");
+        assert.match(observation, /^[0-9a-f]{64}$/);
+      };
+      const connectivity = online => page.evaluate(online => {
+        window.composerOffline = !online;
+        window.dispatchEvent(new Event(online ? "online" : "offline"));
+      }, online);
+      const releaseReads = () => {holdReads = false; for (const resume of readHolds.splice(0)) resume();};
+      const guardedBody = original => {
+        assert.equal(sends.at(-1).condition, `${observation}/${threadId}`);
+        assert.deepEqual(sends.at(-1).body, {...original, retry: true});
       };
       const attach = async name => {
         traceUpload("attach-wait", {name, control: await page.evaluate(() => {
@@ -198,7 +220,12 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         await expect(rows.filter({hasText: "Waiting to send"})).toHaveCount(1);
         await prompt.fill("Draft survives automatic retry");
         const currentFiles = await attach("transient-new-draft.txt");
+        holdReads = true; await connectivity(false);
         release();
+        await expect(row(retryOriginal.message)).toContainText("Not sent.");
+        await expect.poll(() => readHolds.length).toBeGreaterThan(0);
+        assert.equal(sends.length, retryBefore + 1);
+        await connectivity(true); releaseReads();
         await expect.poll(() => sends.length).toBe(retryBefore + 2);
         await expect.poll(() => held.length).toBe(1);
         assert.equal(sends.at(-1).body.clientUserMessageId, retryOriginal.clientUserMessageId);
@@ -211,24 +238,48 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).map(file => file.id), draftKey), currentFiles);
 
         phase = "unknown-reload";
+        await page.locator("#message-uploads .codex-attachment button").first().click();
+        await attach("original-a.txt"); const originalFiles = await attach("original-b.txt");
         await prompt.fill("Lost original"); await send.click();
         await expect.poll(() => held.length).toBe(1);
         const original = sends.at(-1).body;
         const sendsBeforeUncertainty = sends.length;
-        await prompt.fill("Unrelated next draft"); lost = true; release();
+        assert.deepEqual(original.attachmentIds, originalFiles);
+        await prompt.fill("Unrelated next draft"); holdReads = true; await connectivity(false);
+        lost = true; release();
         await expect(row("Lost original")).toContainText("Checking delivery…");
-        await expect(row("Lost original")).toContainText("Outcome unknown.");
-        await expect(row("Lost original").getByRole("button", {name: "Retry original"})).toBeEnabled();
-        assert.equal(sends.length, sendsBeforeUncertainty, "expiry does not reissue the original");
+        await page.waitForTimeout(4250);
+        await expect(row("Lost original")).toContainText("Checking delivery…");
+        await expect(row("Lost original").getByRole("button", {name: "Drop message"})).toBeEnabled();
+        await expect(row("Lost original").getByRole("button", {name: "Retry original"})).toHaveCount(0);
+        assert.equal(sends.length, sendsBeforeUncertainty, "disconnection does not reissue the original");
         await expect(prompt).toHaveValue("Unrelated next draft");
-        await page.reload(); await expect(send).toBeEnabled();
-        await prompt.fill("Lost original");
-        await row("Lost original").getByRole("button", {name: "Retry original"}).click();
+        const reload = page.reload({waitUntil: "domcontentloaded"});
+        // Release canceled old-document fetch barriers. The new document must
+        // still paint its checking row before a fresh History response.
+        for (const resume of readHolds.splice(0)) resume();
+        await reload;
+        await expect(row("Lost original")).toContainText("Checking delivery…");
+        assert.equal(sends.length, sendsBeforeUncertainty);
+        releaseReads();
         await expect.poll(() => held.length).toBe(1);
-        assert.equal(sends.at(-1).body.clientUserMessageId, original.clientUserMessageId);
-        assert.equal(sends.at(-1).body.retry, true);
+        guardedBody(original);
+        assert.equal(nativeWrites.get(original.clientUserMessageId), undefined);
         await prompt.fill("Lost original"); // Equal content is a separately owned new draft.
-        release(); await expect(send).toBeEnabled(); await expect(prompt).toHaveValue("Lost original");
+        if (!member) {
+          recoveryReply = {status: 404, data: {error: "Conversation unavailable"}};
+          const refused = page.waitForResponse(response => response.url().endsWith("/message") && response.status() === 404);
+          release(); await refused;
+          recoveryReply = null;
+          await expect(row(original.message)).toContainText("Checking delivery…");
+          await expect.poll(() => sends.length, {timeout: 8500}).toBe(sendsBeforeUncertainty + 2);
+          await expect.poll(() => held.length).toBe(1);
+          guardedBody(original);
+          assert.equal(nativeWrites.get(original.clientUserMessageId), undefined);
+        }
+        release(); await expect(row(original.message)).toContainText("Sent to Codex");
+        assert.equal(nativeWrites.get(original.clientUserMessageId), 1);
+        await expect(prompt).toHaveValue("Lost original");
 
         phase = "observed-before-reply";
         await send.click(); await expect.poll(() => held.length).toBe(1);
@@ -267,19 +318,62 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         await expect(row(ambiguous.message).getByRole("button", {name: "Send another copy…"})).toHaveCount(0);
         await expect(page.locator("#message-submission-status")).toBeHidden();
         await expect(page.locator("#transcript-entries").getByText(ambiguous.message, {exact: true})).toHaveCount(2);
-        assert.equal(sends.length, sendsBeforeProof, "a different ID or digest cannot release the FIFO");
+        await expect.poll(() => held.length).toBe(1);
+        guardedBody(ambiguous);
+        // Hold the only guarded request through a backoff interval with no
+        // visible event. An unresolved Steer cannot admit a second request.
+        await page.waitForTimeout(2250);
+        assert.equal(sends.length, sendsBeforeProof + 1);
+        recoveryReply = {status: 409, data: {code: "message_delivery_unknown", notSent: false}};
+        release();
+        await expect(row(ambiguous.message).getByRole("button", {name: "Drop message"})).toBeEnabled();
+        assert.equal(sends.length, sendsBeforeProof + 1, "a different ID or digest cannot release the FIFO");
+        recoveryReply = null;
         entries = [{...historyRow, clientUserMessageDigest: digest(ambiguous.message)}];
-        await expect.poll(() => sends.length).toBe(sendsBeforeProof + 1);
+        await refresh({id: ambiguous.clientUserMessageId, digest: digest(ambiguous.message)});
+        await expect.poll(() => sends.length).toBe(sendsBeforeProof + 2);
         await expect(row(ambiguous.message)).toHaveCount(0);
         assert.equal(sends.at(-1).body.message, "Next message waits for confirmation");
         assert.equal(sends.at(-1).body.retry, false);
         assert.notEqual(sends.at(-1).body.clientUserMessageId, ambiguous.clientUserMessageId);
-        assert.equal(sends.filter(send => send.body.clientUserMessageId === ambiguous.clientUserMessageId).length, 1);
+        assert.equal(sends.filter(send => send.body.clientUserMessageId === ambiguous.clientUserMessageId).length, 2);
+        assert.equal(nativeWrites.get(ambiguous.clientUserMessageId), 1);
         await expect.poll(() => held.length).toBe(1);
         release();
         await expect(rows.filter({hasText: "Sending…"})).toHaveCount(0);
         await expect(prompt).toHaveValue("New draft survives receipt convergence");
         entries = [];
+
+        phase = "stale-owner-and-drop";
+        const staleMessage = "Original belongs to another page observation";
+        await prompt.fill(staleMessage); await send.click();
+        await expect.poll(() => held.length).toBe(1);
+        const staleID = sends.at(-1).body.clientUserMessageId, sendsBeforeStaleOwner = sends.length;
+        holdReads = true; lost = true; release();
+        await expect(row(staleMessage)).toContainText("Checking delivery…");
+        await page.evaluate(({threadId, id}) => {
+          const orderKey = `workspace-portal.message-dispatch.example.${threadId}`;
+          const receiptKey = `workspace-portal.send-attempt.example.${threadId}.${id}`;
+          const order = JSON.parse(sessionStorage.getItem(orderKey)), receipt = JSON.parse(sessionStorage.getItem(receiptKey));
+          order.entries[0].codexObservation = receipt.codexObservation = "f".repeat(64);
+          sessionStorage.setItem(orderKey, JSON.stringify(order));
+          sessionStorage.setItem(receiptKey, JSON.stringify(receipt));
+        }, {threadId, id: staleID});
+        for (const resume of readHolds.splice(0)) resume();
+        await page.reload({waitUntil: "domcontentloaded"});
+        releaseReads();
+        await expect(row(staleMessage)).toContainText("Checking delivery…");
+        await refresh();
+        await page.waitForTimeout(2250);
+        assert.equal(sends.length, sendsBeforeStaleOwner);
+        page.once("dialog", dialog => {assert.match(dialog.message(), /may already have received/); void dialog.accept();});
+        await row(staleMessage).getByRole("button", {name: "Drop message"}).click();
+        await expect(row(staleMessage)).toHaveCount(0);
+        assert((await stored()).find(value => value.id === staleID).dropped);
+        const idleReads = threadReads, idleSends = sends.length;
+        await page.waitForTimeout(2250);
+        assert.equal(threadReads, idleReads, "an empty FIFO adds no History polling");
+        assert.equal(sends.length, idleSends, "dropping cancels recovery");
 
         for (const fault of ["write", "readback", "detach"]) {
           phase = fault;

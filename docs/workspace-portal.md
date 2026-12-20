@@ -799,16 +799,17 @@ can edit or remove them there. To start the next message from the terminal, use
 In Codex, reloading the same tab retains submission order. A saved message that has not
 been dispatched resumes automatically when the current conversation is ready.
 The portal keeps its original action, ID, text, attachments and delivery mode.
-If the portal loses the reply to a new message, it shows **Checking delivery…**
-while it looks for that message in the conversation. Later messages wait. If the
-check ends without confirmation, the portal shows **Outcome unknown.** and
-**Retry original**.
+If the portal loses the reply, it shows **Checking delivery…**. After
+reconnecting, it checks the original message with the same ID, text and
+attachments. Later messages wait until the portal confirms delivery or you
+choose **Drop message**. Dropping a message cannot undo a delivery.
 
-**Retry original** uses the same ID, text and attachments and may submit the
-message if the original did not go through. Saved transient retries follow the
-policy below. An **Outcome unknown.** entry holds later messages, including
-revised wording, until you resolve it, drop it or explicitly choose another
-copy. Uncertain entries cannot be edited or replaced with the draft. An uncertain
+Automatic recovery applies to the first ordinary Send in this tab's saved
+order. A Send saved before the portal recorded its original conversation
+identity can still be confirmed from history. Older standalone receipts
+outside the saved order may offer **Retry original**. That action uses the same
+ID, text and attachments and may submit the message if it did not go through.
+Uncertain entries cannot be edited or replaced with the draft. An uncertain
 **Queue next** entry uses its original queue ID for retry and observation; it
 offers no copy action.
 
@@ -834,10 +835,14 @@ original ID, text and attachments automatically. Delays increase from 250 ms to
 five seconds. Retries wait while the page is hidden or offline, settings are
 being saved, or another submission or plan delivery is in progress. A buffered
 message can retry only at the head. An older transient receipt outside the
-buffer can retry only when the buffer is empty and idle. Unknown outcomes never
-retry automatically. Reload restores saved retryability. **Implement here**
+buffer can retry only when the buffer is empty and idle. Reload restores
+saved retryability. **Implement here**
 keeps its plan context and dedicated delivery endpoint, with the same retry
 policy and busy checks. These retries leave the current draft intact.
+
+For an ordinary Send, the portal checks the original attempt after reconnecting.
+It can submit that message again only after confirming that the earlier attempt
+did not reach the worker.
 
 When the session's Pi worker supports steering, **Send** starts an idle turn.
 During a turn, **Steer now** sends input to the active turn and **Queue next**

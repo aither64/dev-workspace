@@ -25,6 +25,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
   };
   const context = vm.createContext({portalDeliverySupported:false, deliveryRetries: null, crypto: {randomUUID}, currentThreadId: retained.threadId || "thread-1", conversationID: "conversation", slug: "example",
     client: {message: dispatch("send"), queueMessage: dispatch("queue")}, interactive: true, executionHeld: false,
+    confirmCodexRecoveryOwner() {},
     canSubmitExplicitInput: () => context.interactive && !context.inputBlockedReason,
     codexBackend: false,
     piBackend: retained.pi === true, isTerminalPiSend: helpers.isTerminalPiSend, isPiDelivery: helpers.isPiDelivery, isPendingPiSend: helpers.isPendingPiSend, piReady: true,
@@ -33,7 +34,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     piDeliveryReady: () => context.piBackend && context.piInputDeliverySupported && context.piReady,
     piAttemptReady: () => !context.piBackend || context.piReady,
     composerUploadReady: true, liveSettingsSaving: false, threadActive: true, messageDispatchInFlight: false, planImplementationInFlight: false, messageDispatcher: null,
-    document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,goalView:null,goalPolicyView:null,stopNotice:null,invalidateGoalPage(){},resetMode(){},resetImageViewer(){},
+    body: {dataset: {}}, document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,goalView:null,goalPolicyView:null,stopNotice:null,invalidateGoalPage(){},resetMode(){},resetImageViewer(){},
     selectedMemberProviderID:"",bindSelectedMemberProviderRoute(){context.selectedMemberProviderID="";return true;},
     requestInputDrafts:new Map(),promptStatuses:new Map(),answeredOffers:new Set(),transcriptHistory:null,piLiveEntries:[],historyError:"",historyFailure:null,
     navigator: {onLine: true}, pageReads: {paused: false}, dispatchReadReady: true, codexMemberReady: true,
@@ -898,7 +899,7 @@ if (require.main === module) (async () => {
     const c = vm.createContext({piBackend: true, piPageScope: {current: () => true}, messageDispatchInFlight: false, isPiDelivery: helpers.isPiDelivery,
       threadActive: false, transcriptReadFailed: false, transcriptActivityRead: null, AbortController, activityDisplayBinding: () => "fixture-binding",
       updateCodexWork() {}, refreshActivityForTranscript() {}, renderThread() {}, piWorkflows: null, goalView: null, goalPolicyView: null, refreshPending() {}, refreshQueue() {},
-      scheduleHistoryRepair() {}, updateMessageActions() {}, messageDispatcher: {drain() {}}});
+      scheduleHistoryRepair() {}, scheduleCodexRecovery() {}, updateMessageActions() {}, messageDispatcher: {drain() {}}});
     vm.runInContext(section("  let piDispatchRevision =", "  let bindMessageComposer =") +
       "globalThis.ready=piSendReady; globalThis.consume=consumePiIdle; globalThis.read=()=>piDispatchRevision;" +
       "globalThis.callbacks=({" + section("    apply: (thread, {isCurrent}) => {", "    onPendingInvalidation:") + "});" +

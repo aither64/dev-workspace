@@ -1,6 +1,7 @@
 "use strict";
 const assert = require("node:assert/strict");
 const {chromium, expect} = require("@playwright/test");
+const {createHash} = require("node:crypto");
 const baseURL = process.argv[2];
 const fs = require("node:fs/promises");
 (async () => {
@@ -13,11 +14,12 @@ const fs = require("node:fs/promises");
     page.on("dialog", dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
     let filesReads = 0, fileReads = 0, failFiles = false, omittedFile = "", holdFile = false, releaseFile, oldFileDelivered = false, releaseAdd, turns = 0;
     let loseResponse = true, showReceipt = false, observedEntry = null, releaseObserved = null;
+    const attachmentRecovery = [];
     const transcript = await (await context.request.get(baseURL + "/fixture/presentation")).json();
     const teamHTML = (await (await context.request.get(baseURL + "/fixture/team")).text()).replace('<div id="team-role-defaults" hidden>', '<div id="team-role-defaults" hidden><span data-role="implementer" data-model="model-1" data-effort="high"></span>');
     await page.route("**/api/models**", route => route.fulfill({json: [{model: "model-1", displayName: "Fixture model", isDefault: true, defaultReasoningEffort: "low", supportedReasoningEfforts: [{reasoningEffort: "low"}, {reasoningEffort: "high"}]}]}));
     await page.route("**/api/collaboration-modes", route => route.fulfill({json: [{mode:"default", name:"Default"}]}));
-    await page.route("**/api/sessions/example/**", async route => {
+    const serve = async route => {
       const url = new URL(route.request().url()), operation = url.pathname.split("/").at(-1);
       if (["thread", "page"].includes(operation)) return route.fulfill({json: {...transcript, ...(showReceipt ? {entries: [...transcript.entries, observedEntry]} : {})}});
       if (operation === "details") return route.fulfill({json: {repositoriesHTML:"", teamHTML}});
@@ -48,6 +50,14 @@ const fs = require("node:fs/promises");
       }
       if (operation === "message") {
         const body = route.request().postDataJSON(); sends.push(body);
+        if (body.message === "Recover original attachment") {
+          attachmentRecovery.push({body, condition: route.request().headers()["x-workspace-worker-condition"]});
+          if (!body.retry) return route.fulfill({status:502, body:"fixture lost original reply"});
+          if (attachmentRecovery.length === 2) {
+            return route.fulfill({status:500, json:{error:"file operation failed; retry shortly"}});
+          }
+          return route.fulfill({status:503, json:{code:"message_not_sent", notSent:true, retryable:false}});
+        }
         if (body.message === "Unconfirmed gateway error" && !body.retry) return route.fulfill({status:502, body:"fixture unconfirmed gateway error"});
         if (body.message === "Observed before failure") {
           const digest = await require("node:crypto").webcrypto.subtle.digest("SHA-256", new TextEncoder().encode(body.message));
@@ -63,7 +73,9 @@ const fs = require("node:fs/promises");
       if (["queue", "pending"].includes(operation)) return route.fulfill({json:[]});
       if (operation === "team-stats") return route.fulfill({json:{members:[]}});
       return route.continue();
-    });
+    };
+    await page.route("**/api/sessions/example/**", serve);
+    await page.route("**/codex/conversations/example/message", serve);
     await page.goto(baseURL + "/example/");
     await expect(page.locator("#transcript h1")).toHaveText("User heading");
     await expect(page.locator("#transcript")).toContainText("fixture.txt");
@@ -103,16 +115,14 @@ const fs = require("node:fs/promises");
       return saved;
     };
     await input.fill("Keep this exact input"); await page.locator("#message-send").click();
-    await expect(page.locator("#message-submission-status")).toBeVisible();
     await expect(input).toHaveValue("");
     await expect(page.locator("#message-receipts")).toContainText("Keep this exact input");
-    await expect(page.locator("#message-receipts")).toContainText("Outcome unknown");
+    await expect(page.locator("#message-receipts")).toContainText("Checking delivery…");
     const original = await savedAttempt(sends[0].clientUserMessageId);
     assert.equal(original.value.message, "Keep this exact input");
     await page.reload();
     assert.equal((await savedAttempt(sends[0].clientUserMessageId)).key, original.key);
     await input.fill("New draft while retrying");
-    await page.getByRole("button", {name:"Retry original", exact:true}).click();
     await expect.poll(() => sends.length).toBe(2);
     assert.equal(sends[0].clientUserMessageId, sends[1].clientUserMessageId); assert.equal(turns, 1);
     assert.equal(sends[1].message, "Keep this exact input");
@@ -125,12 +135,10 @@ const fs = require("node:fs/promises");
     assert.equal((await savedAttempt(sends[0].clientUserMessageId)).value.dismissed, true);
     await input.fill("Unconfirmed gateway error"); await page.locator("#message-send").click();
     // The untyped 502 remains uncertain after durable capture.
-    await expect(page.locator("#message-submission-status")).toBeVisible();
     await expect(input).toHaveValue("");
-    await expect(page.locator("#message-receipts")).toContainText("Unconfirmed gateway error");
+    await expect(page.locator("#message-receipts")).toContainText("Checking delivery…");
     assert.equal((await savedAttempt(sends[2].clientUserMessageId)).value.message, "Unconfirmed gateway error");
     await input.fill("New draft after gateway error");
-    await page.getByRole("button", {name:"Retry original", exact:true}).click();
     await expect.poll(() => sends.length).toBe(4);
     assert.equal(sends[2].clientUserMessageId,sends[3].clientUserMessageId);
     assert.equal(sends[3].message, "Unconfirmed gateway error");
@@ -142,8 +150,53 @@ const fs = require("node:fs/promises");
     await page.request.post(baseURL + "/fixture/refresh");
     await expect(page.locator("#transcript")).toContainText("Observed before failure");
     releaseObserved(); await expect(page.locator("#message-send")).toBeEnabled();
-    await expect(page.locator("#message-receipts")).not.toContainText("Outcome unknown");
+    await expect(page.locator("#message-receipts")).not.toContainText("Checking delivery…");
     await expect(page.locator("#message-submission-status")).toBeHidden();
+
+    await expect(page.locator("#message-upload-controls .codex-upload-toggle")).toBeEnabled();
+    await page.locator('#message-form input[type=file]').setInputFiles([
+      {name:"first.txt", mimeType:"text/plain", buffer:Buffer.from("first")},
+      {name:"second.txt", mimeType:"text/plain", buffer:Buffer.from("second")},
+    ]);
+    await expect(page.locator("#message-uploads .codex-attachment-detail").filter({hasText:"Ready"})).toHaveCount(2);
+    const preparationFailed = page.waitForResponse(response => response.url().endsWith("/message") && response.status() === 500);
+    await input.fill("Recover original attachment"); await page.locator("#message-send").click();
+    await expect(page.locator("#message-receipts")).toContainText("Checking delivery…");
+    const head = attachmentRecovery[0];
+    assert.equal(head.body.attachmentIds.length, 2);
+    assert.equal(head.condition, undefined);
+    await input.fill("Send behind attachment recovery"); await page.locator("#message-send").click();
+    await expect(page.locator("#message-receipts")).toContainText("Waiting to send");
+    await input.fill("Draft survives attachment recovery");
+    await preparationFailed;
+    const refused = await page.waitForResponse(response => response.url().endsWith("/message") && response.status() === 503,
+      {timeout:9000});
+    assert.equal((await refused.json()).retryable, false);
+    const owner = await page.locator("body").getAttribute("data-session-observation");
+    assert.match(owner, /^[0-9a-f]{64}$/);
+    for (const recovery of attachmentRecovery.slice(1)) {
+      assert.deepEqual(recovery.body, {...head.body, retry:true});
+      assert.equal(recovery.condition, `${owner}/${transcript.threadId}`);
+    }
+    // Cover the next backoff interval with the refused head still in place.
+    await assert.rejects(page.waitForRequest(request => request.url().endsWith("/message"), {timeout:9000}), {name:"TimeoutError"});
+    assert.equal(attachmentRecovery.length, 3);
+    // The receipt format omits state for an unresolved attempt.
+    assert.equal((await savedAttempt(head.body.clientUserMessageId)).value.state, undefined);
+    await expect(page.locator("#message-receipts")).toContainText("Checking delivery…");
+    await expect(page.locator("#message-receipts")).toContainText("Waiting to send");
+    const successor = page.waitForRequest(request => request.url().endsWith("/message"));
+    const text = head.body.message + "\n\nFixture attachment envelope";
+    observedEntry = {kind:"userMessage", itemId:"attachment-recovery-observed", text, displayText:head.body.message,
+      attachments:head.body.attachmentIds.map((id, index) => ({id, name:`file-${index}.txt`, state:"ready"})),
+      clientUserMessageId:head.body.clientUserMessageId, clientUserMessageDigest:createHash("sha256").update(text).digest("hex")};
+    await page.request.post(baseURL + "/fixture/refresh");
+    const next = (await successor).postDataJSON();
+    assert.equal(next.message, "Send behind attachment recovery");
+    assert.equal(next.retry, false);
+    assert.notEqual(next.clientUserMessageId, head.body.clientUserMessageId);
+    await expect(page.locator("#message-receipts")).not.toContainText("Checking delivery…");
+    await expect(input).toHaveValue("Draft survives attachment recovery");
 
     assert.equal(filesReads, 0, "Unopened Files tab must not enumerate files");
     await input.fill("Draft retained while browsing files");
