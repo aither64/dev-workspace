@@ -26,6 +26,26 @@ const conversationWorkSource = () => appSection("  const mountConversationWork =
 const tick = () => new Promise(setImmediate);
 const deferred = () => {let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};};
 
+test("unchanged rail count leaves text, title, and the accessible name alone", () => {
+  const writes = [], label = {};
+  const tab = {querySelector: () => label, getAttribute: () => tab.name,
+    setAttribute(_name, value) { writes.push("name"); tab.name = value; }};
+  for (const [node, property] of [[label, "textContent"], [tab, "title"]]) {
+    let current = "";
+    Object.defineProperty(node, property, {get: () => current, set(value) { writes.push(property); current = value; }});
+  }
+  const page = {querySelector: () => tab};
+  const count = {known: true, value: 3, observedAt: "12:00"};
+  const previous = updateRailCount(page, "team", "Team", count);
+  assert.equal(tab.name, "Team (3)");
+  writes.length = 0;
+  updateRailCount(page, "team", "Team", count, previous);
+  assert.deepEqual(writes, []);
+  updateRailCount(page, "team", "Team", null, previous);
+  assert.equal(tab.name, "Team (3~), last known count (12:00)");
+  assert.deepEqual(writes, ["textContent", "title", "name"]);
+});
+
 function protectedTranscriptFixture() {
   let detached = 0, focus = null, formats = 0, reconciled = 0;
   const element = (tag = "") => ({
@@ -236,12 +256,13 @@ test("protected composer schedules exact original receipts and fences their resu
   function mount({saved = null, visible = true, steer = false, values = new Map(), issued = new Map(), accepted = new Map(),
     failPromotion = false, failAfterMove = false, failAccepted = false, failIssueRemoval = false, draft = saved ? "" : message,
     binding = "f".repeat(64), originalD = false, renewal = false, reload = false, opener = null,
-    navigation = reload ? "reload" : "navigate", wire = false, fresh = true, nextID = id} = {}) {
+    navigation = reload ? "reload" : "navigate", wire = false, local = false, fresh = true, nextID = id} = {}) {
     const textarea = Object.assign(new EventTarget(), {maxLength: 100, value: draft});
     const form = Object.assign(new EventTarget(), {elements: {message: textarea}, querySelector: () => null});
-    const check = new EventTarget(), send = new EventTarget();
+    const check = new EventTarget(), send = new EventTarget(), queue = new EventTarget();
     const notice = {classList: {toggle() {}}};
-    const nodes = {"message-form": form, "message-send": send, "message-check-delivery": check, "message-submission-status": notice};
+    const nodes = {"message-form": form, "message-send": send, "message-queue": queue,
+      "message-check-delivery": check, "message-submission-status": notice};
     const mutations = ["Save", "Remove", "Implement plan"].map(label => ({label, disabled: false}));
     const requests = [], refreshes = [];
     let activeScope = true, selectedScope = scope, uuidCalls = 0, frontier = selection, pendingRows = [];
@@ -287,15 +308,21 @@ test("protected composer schedules exact original receipts and fences their resu
       ordinaryFrontier: () => "", canRenew: () => Boolean(binding && renewal),
       hasFreshNewest: () => fresh,
       composerOffers: () => offers,
+      paintLocal: () => local,
       ...(wire ? {presentPending: rows => { pendingRows = rows; }} : {}),
       consume() { if (wire) { frontier = ""; fresh = false; } },
       refresh: (...args) => refreshes.push(args)});
     t.after(() => {activeScope = false; composer.pause();});
-    return {textarea, form, check, notice, mutations, requests, refreshes, composer, store,
+    return {textarea, form, send, queue, check, notice, mutations, requests, refreshes, composer, store,
       saved: () => saved || issued.get(id) || null, uuidCalls: () => uuidCalls,
       offer(value) { frontier = value; composer.update(); },
       newest(value, actions = {}) {
         frontier = value; offers = actions; fresh = true; composer.observeNewest([]); composer.update();
+      },
+      activity(actions) {
+        offers = actions;
+        if (actions) composer.observeActionOffers();
+        composer.update();
       },
       controls: () => pendingRows.flatMap(row => row.children.flatMap(child =>
         child?.tag === "button" ? [child] : child?.children?.filter(node => node?.tag === "button") || [])),
@@ -311,6 +338,54 @@ test("protected composer schedules exact original receipts and fences their resu
     assert.deepEqual(lookup.headers, original.headers);
     assert.deepEqual(lookup.body, {...original.body, retry: true});
   }
+  const chrome = mount({steer: true});
+  chrome.newest("");
+  chrome.activity({steer: selection, followUp: scope, turn});
+  assert.equal(chrome.send.textContent, "Steer now");
+  assert.equal(chrome.queue.hidden, false);
+  chrome.visible(false);
+  chrome.composer.pause();
+  chrome.newest("");
+  chrome.visible(true);
+  assert.equal(chrome.send.textContent, "Steer now", "a held Activity refresh must keep the same composer label");
+  assert.equal(chrome.queue.hidden, false, "keep the disabled Queue control in its original place");
+  assert.equal(chrome.send.disabled, true);
+  assert.equal(chrome.queue.disabled, true);
+  chrome.form.dispatchEvent(new Event("submit", {cancelable: true}));
+  assert.equal(chrome.requests.length, 0, "display-only state cannot capture a message");
+  assert.equal(chrome.uuidCalls(), 0, "display-only state must leave the draft uncaptured");
+  assert.equal(chrome.textarea.value, message);
+  chrome.activity({followUp: scope, turn: "d".repeat(32)});
+  assert.equal(chrome.send.textContent, "Send", "a verified changed turn without Steer clears its label");
+  assert.equal(chrome.send.disabled, true);
+  assert.equal(chrome.queue.hidden, false);
+  chrome.activity({});
+  assert.equal(chrome.send.textContent, "Send", "a verified idle response applies immediately");
+  assert.equal(chrome.queue.hidden, true);
+  chrome.activity({steer: selection, followUp: scope, turn});
+  chrome.selectOtherTarget();
+  assert.equal(chrome.send.textContent, "Send");
+  assert.equal(chrome.queue.hidden, true);
+  chrome.leave();
+
+  const completing = mount({steer: true});
+  completing.activity({steer: selection, followUp: scope, turn});
+  completing.form.dispatchEvent(new Event("submit", {cancelable: true}));
+  const [submitted] = completing.requests;
+  assert.equal(submitted.body.delivery, "steer");
+  completing.offer("");
+  completing.activity(null);
+  submitted.resolve(receipt(completing.saved()));
+  await tick();
+  completing.textarea.value = "next draft";
+  completing.textarea.dispatchEvent(new Event("input"));
+  assert.equal(completing.send.textContent, "Steer now");
+  assert.equal(completing.queue.hidden, false);
+  assert.equal(completing.send.disabled, true);
+  assert.equal(completing.queue.disabled, true);
+  assert.equal(completing.requests.length, 1, "an accepted reply must not send the next draft");
+  completing.leave();
+
   for (const steer of [false, true]) {
     const f = mount({steer});
     f.form.dispatchEvent(new Event("submit", {cancelable: true}));
@@ -665,7 +740,7 @@ test("protected composer schedules exact original receipts and fences their resu
     uncertain.leave();
 
     const issued = returnedHead();
-    const f = mount({issued, renewal: true, wire: true});
+    const f = mount({issued, renewal: true, wire: true, local: true});
     f.newest(nextOffer);
     await runReturnLookup();
     const [lookup] = f.requests;
@@ -673,6 +748,12 @@ test("protected composer schedules exact original receipts and fences their resu
     assert.deepEqual(lookup.body, returnLookup);
     const drop = f.controls().find(button => button.textContent === "Drop message");
     assert(drop && !drop.disabled);
+    f.visible(false);
+    assert.equal(f.controls().find(button => button.textContent === "Drop message"), drop);
+    assert.equal(drop.disabled, true);
+    f.visible(true);
+    assert.equal(f.controls().find(button => button.textContent === "Drop message"), drop);
+    assert.equal(drop.disabled, false);
     drop.dispatchEvent(new Event("click"));
     assert(lookup.signal.aborted);
     lookup.resolve(proof("direct"));
@@ -1433,7 +1514,8 @@ test("foreign activity cannot replace the selected thread's historical totals", 
 function activityPage({pi=false}={}) {
  const helpers=require("./static/app.js"), reads=[], transcriptReads=[], timers=new Map(), elements=new Map();let time=100000,timerID=0,syncOptions;
  const element=()=>({textContent:"",title:"",hidden:false,attributes:{},classes:new Map(),
-  setAttribute(k,v){this.attributes[k]=v;},classList:{toggle(k,v){this.owner.classes.set(k,v);}}});
+  setAttribute(k,v){this.attributes[k]=v;},getAttribute(k){return this.attributes[k] ?? null;},
+  classList:{contains(k){return this.owner.classes.get(k) === true;},toggle(k,v){this.owner.classes.set(k,v);}}});
  for(const id of ["codex-work","codex-work-label","codex-work-counts","codex-work-elapsed","codex-duration","session-tab-codex","codex-waiting-indicator"]){
   const e=element();e.classList.owner=e;elements.set(id,e);
  }
@@ -1766,11 +1848,11 @@ test("mounted work line keeps idle and classified-wait duration coherent beside 
  const workSource = conversationWorkSource() + appSection("  const renderConversationWork =", "  const codexTab =") +
   appSection("  const updateCodexWork =", "  updateTeamWork =");
  for(const [state, peers, origin] of [["idle",true,true],["waiting",true,true],["idle",false,true],["idle",false,false]]) {
-  const attrs=()=>({textContent:"",title:"",setAttribute(k,v){this[k]=v;}});
+  const attrs=()=>({textContent:"",title:"",setAttribute(k,v){this[k]=v;},getAttribute(k){return this[k] ?? null;}});
   const classes=new Map(), label=attrs(), elapsed=attrs(),counts=attrs(),summary=attrs();
   const snapshot={threadId:"thread-1",currentState:state,latestTurnStatus:state==="idle"?"completed":"inProgress",observedAtMs:2000,stateSinceMs:origin?1000:0,openWaitingMs:1000,workingMs:3000,waitingMs:1000,idleMs:1000};
   const display={available:true,active:state!=="idle",snapshot,completion:null};let tabDisplay;
-  const work = {classList:{toggle:(k,v)=>classes.set(k,v)},setAttribute(){}};
+  const work = {...attrs(), classList:{contains:k=>classes.get(k) === true,toggle:(k,v)=>classes.set(k,v)}};
   const elements = {"codex-work": work, "codex-work-elapsed": elapsed, "codex-work-label": label,
    "codex-work-counts": counts, "codex-duration": summary};
   const context={document:{getElementById:id=>elements[id]},
@@ -1781,7 +1863,7 @@ test("mounted work line keeps idle and classified-wait duration coherent beside 
    activityReadFailed:false,transcriptReadFailed:false,activityPresentationState:require("./static/app.js").createActivityPresentation()};
   vm.runInNewContext(workSource+"\nupdateCodexWork();",context);
   if(origin) assert(elapsed.textContent.endsWith(" "+state));assert.equal(elapsed.title,elapsed.textContent);assert.equal(elapsed["aria-label"],elapsed.textContent);
-  assert.equal(classes.get("waiting"),state==="waiting");assert.equal(tabDisplay,display);assert.equal(work.hidden,!peers&&!origin);
+  assert.equal(work.classList.contains("waiting"),state==="waiting");assert.equal(tabDisplay,display);assert.equal(work.hidden,!peers&&!origin);
   // This visibility condition is the unchanged pre-D6 rule for idle evidence.
   const oldVisible=display.active || Boolean(origin) || peers;assert.equal(work.hidden,!oldVisible);
  }
@@ -1811,12 +1893,36 @@ test("protected Team uses neutral missing activity while preserving partial metr
 
 test("mounted protected Work shows authenticated timing and retries failed Activity promptly", async () => {
   const {activityPresentation, activityStatusPresentation} = require("./static/app.js");
+  const writes = [];
   const elements = new Map(["codex-work", "codex-duration", "codex-work-elapsed", "codex-work-label",
-    "codex-work-counts", "codex-status"].map(id => [id, {
-    textContent: "", hidden: false, classList: {toggle() {}, remove() {}},
-    setAttribute(name, value) { this[name] = value; }, removeAttribute(name) { delete this[name]; },
-  }]));
+    "codex-work-counts", "codex-status"].map(id => {
+    const classes = new Set();
+    return [id, {
+      textContent: "", hidden: false,
+      classList: {
+        contains: name => classes.has(name),
+        toggle(name, enabled) {
+          writes.push(`${id}.class`);
+          if (enabled) classes.add(name);
+          else classes.delete(name);
+        },
+      },
+      getAttribute(name) { return this[name] ?? null; },
+      hasAttribute(name) { return this.getAttribute(name) !== null; },
+      setAttribute(name, value) { writes.push(`${id}.${name}`); this[name] = value; },
+      removeAttribute(name) {
+        if (name === "title") this.title = "";
+        else { writes.push(`${id}.${name}`); delete this[name]; }
+      },
+    }];
+  }));
   const showText = id => elements.get(id).textContent;
+  for (const [id, element] of elements) {
+    for (const field of ["textContent", "title", "hidden"]) {
+      let current = element[field];
+      Object.defineProperty(element, field, {get: () => current, set(value) { writes.push(`${id}.${field}`); current = value; }});
+    }
+  }
   const protectedTurnCounts = Symbol("protectedTurnCounts");
   const summary = elements.get("codex-duration");
   let now = 30_000, timer = null, delay = null;
@@ -1854,6 +1960,9 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   display.show({...uncovered, currentState: "working", observedAtMs: now, startedAtMs: now - 12_000,
     messages: 1, toolCalls: 1, [protectedTurnCounts]: true}, "0");
   assert.equal(showText("codex-work-counts"), "1 message · 1 tool call");
+  writes.length = 0;
+  display.render();
+  assert.deepEqual(writes, [], "unchanged Activity must not rewrite the badge or Work");
   now += 1_000;
   timer();
   assert.equal(showText("codex-work-elapsed"), "13s this turn");
@@ -1901,6 +2010,8 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   assert.equal(summary.textContent, "Working 19s · Waiting 2s · Idle 3s");
   assert.equal(delay, 1000);
   assert.equal(showText("codex-work-counts"), "");
+  assert.equal(elements.get("codex-status").classList.contains("active"), false);
+  assert.match(elements.get("codex-status").title, /^Last observed:/);
 
   assert.equal(display.show({...covered, observedAtMs: now, stale: true}, "0"), false);
   assert.equal(showText("codex-status"), "Working");

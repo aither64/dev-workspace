@@ -262,7 +262,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 		"automatic-send-receipt-fairness", "automatic-send-receipt-drop",
 		"automatic-send-reservation", "automatic-send-reservation-drop", "automatic-send-reservation-race",
 		"timer-wake-send", "timer-wake-send-drop", "timer-wake-pinned",
-		"layout-loading", "layout-queue-wait", "layout-queue-receipt-first", "layout-queue-history-first",
+		"layout-loading", "layout-queue-wait", "layout-queue-receipt-first", "layout-queue-history-first", "layout-composer-offer-order",
 		"layout-browser-return", "layout-queue-return",
 		"send-departure-hidden", "send-departure-section", "send-departure-navigate",
 		"send-departure-pinned", "send-departure-pinned-hidden",
@@ -304,6 +304,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	portal := f.server.Handler()
 	memberLead := strings.HasPrefix(scenario, "automatic-send-member-lead")
 	queueReturn := scenario == "layout-queue-return"
+	offerOrder := scenario == "layout-composer-offer-order"
 	web.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if scenario == "composer" && r.URL.Path == "/fixture/ordinary-composer" {
 			f.server.render(w, "session", pageData{
@@ -315,7 +316,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 		}
 		if (scenario == "member" || scenario == "member-irc" || scenario == "member-direct" || scenario == "member-caption" || scenario == "tabs" ||
 			scenario == "whole-fork" || scenario == "peer-status" || scenario == "tool-details" || scenario == "irc-lookup" ||
-			scenario == "layout-loading" || scenario == "layout-browser-return" || memberLead || queueReturn) && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
+			scenario == "layout-loading" || scenario == "layout-browser-return" || memberLead || queueReturn || offerOrder) && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
 			team := &teamManagementView{Rows: []teamMemberView{
 				{Address: "lead", State: "ready", StateLabel: "ready"},
 				{Address: "implementer0", State: "ready", StateLabel: "ready", ProtectedHistory: true, Scope: strings.Repeat("a", 64)},
@@ -365,6 +366,9 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				if r.URL.Query().Has("changed") {
 					data.ProtectedContinuity = strings.Repeat("f", 64)
 				}
+				data.TeamIRCAutomatic, data.TeamIRCGeneration, data.CommunicationScope = false, "", ""
+			}
+			if offerOrder {
 				data.TeamIRCAutomatic, data.TeamIRCGeneration, data.CommunicationScope = false, "", ""
 			}
 			if scenario == "layout-browser-return" {

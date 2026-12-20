@@ -2279,7 +2279,7 @@ async function checkProtectedLoadingAndRegrant(page, baseURL, slug, sameRoster) 
 
 async function checkProtectedQueueWait(page, baseURL, slug) {
   const activity = Promise.withResolvers(), queue = Promise.withResolvers();
-  let activityReads = 0, queueReads = 0;
+  let activityReads = 0, queueReads = 0, failing = false;
   await page.clock.install();
   await page.route("**/thread/page", route => route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1"}, json: {
     threadId: "a".repeat(32), status: "idle", entries: [], hasOlder: false,
@@ -2287,12 +2287,14 @@ async function checkProtectedQueueWait(page, baseURL, slug) {
   await page.route("**/activity", async route => {
     activityReads++;
     await activity.promise;
+    if (failing) return route.fulfill({status: 503, json: {}});
     const observedAtMs = await page.evaluate(() => Date.now());
     return route.fulfill({json: {currentState: "idle", observedAtMs, stateSinceMs: observedAtMs - 1000}});
   });
   await page.route("**/queue", async route => {
     queueReads++;
     await queue.promise;
+    if (failing) return route.fulfill({status: 503, json: {}});
     return route.fulfill({json: [{id: "b".repeat(64), text: "Verified native queue row", editable: true}]});
   });
   await page.goto(`${baseURL}/${slug}/`);
@@ -2311,6 +2313,95 @@ async function checkProtectedQueueWait(page, baseURL, slug) {
   await expect(activityBadge).toHaveText("Idle");
   await expect(wait).toHaveText(/^Waiting for the next turn · In this queue for at least [5-6]s$/);
   assert.deepEqual([activityReads, queueReads], [1, 2]);
+
+  failing = true;
+  await page.clock.runFor(35_100);
+  await expect(wait).toHaveText(/^In this queue for at least /);
+  await expect(panel.locator("li")).toHaveCount(1);
+  failing = false;
+  await page.clock.runFor(6_000);
+  await expect(wait).toHaveText(/^Waiting for the next turn · /);
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", {configurable: true, value: true});
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  failing = true;
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", {configurable: true, value: false});
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(wait).toHaveText(/^In this queue for at least /);
+  await expect(panel.locator("li")).toHaveCount(1);
+}
+
+async function checkProtectedComposerOfferOrder(browser, baseURL, slug) {
+  const threadId = "a".repeat(32), turn = "b".repeat(32), token = "c".repeat(64);
+  const first = {itemId: "event/4/input_received", kind: "userMessage", text: "Initial input"};
+  const newest = {itemId: "event/8/input_received", kind: "userMessage", text: "Settled snapshot"};
+  for (const order of ["older-first", "older-last", "newer-first"]) {
+    const page = await browser.newPage({ignoreHTTPSErrors: true});
+    const activity = Promise.withResolvers(), history = Promise.withResolvers();
+    let activityReads = 0, historyReads = 0, writes = 0;
+    try {
+      await page.clock.install();
+      await page.route("**/activity", async route => {
+        const index = ++activityReads;
+        if (index > 1) await activity.promise;
+        const observedAtMs = await page.evaluate(() => Date.now());
+        return route.fulfill({headers: {"X-Workspace-Steer-Frontier": token,
+          "X-Workspace-Queue-Frontier": token, "X-Workspace-Turn-Counts": "1"}, json: {
+          threadId, currentState: "working", currentTurnId: index > 1 && order === "newer-first" ? "d".repeat(32) : turn,
+          observedAtMs, stateSinceMs: observedAtMs - 100, messages: 1, toolCalls: 0,
+        }});
+      });
+      await page.route("**/queue", route => route.fulfill({json: []}));
+      await page.route("**/thread/page", async route => {
+        const initial = ++historyReads === 1;
+        if (!initial) await history.promise;
+        return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
+          ...(!initial ? {"X-Workspace-Send-Frontier": token} : {})}, json: {
+          threadId, status: initial ? "active" : "idle", entries: initial ? [first] : [first, newest], hasOlder: false,
+        }});
+      });
+      await page.route("**/message", route => { writes++; return route.fulfill({status: 409, json: {}}); });
+      await page.goto(`${baseURL}/${slug}/`);
+      const send = page.locator("#message-send"), queue = page.locator("#message-queue");
+      const draft = page.locator("#message-form textarea");
+      await expect(page.getByText(first.text, {exact: true})).toBeVisible();
+      await draft.fill("Retained draft after a turn transition");
+      await expect(queue).toBeEnabled();
+      await expect(send).toHaveText("Steer now");
+      const startActivity = async () => {
+        await page.clock.runFor(5100);
+        await expect.poll(() => activityReads).toBe(2);
+      };
+      if (order !== "newer-first") await startActivity();
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await expect.poll(() => historyReads).toBe(2);
+      if (order === "newer-first") await startActivity();
+      const releaseActivity = async () => {
+        const reply = page.waitForResponse(response => response.url().endsWith("/activity"));
+        activity.resolve();
+        await (await reply).finished();
+        await page.clock.runFor(32);
+      };
+      if (order !== "older-last") await releaseActivity();
+      history.resolve();
+      await expect(page.getByText(newest.text, {exact: true})).toBeVisible();
+      if (order === "older-last") await releaseActivity();
+      await expect(send).toHaveText(order === "newer-first" ? "Steer now" : "Send");
+      if (order === "newer-first") {
+        await expect(queue).toBeEnabled();
+      } else {
+        await expect(queue).toBeHidden();
+        await queue.dispatchEvent("click");
+      }
+      await expect(send).toBeEnabled();
+      await expect(draft).toHaveValue("Retained draft after a turn transition");
+      assert.equal(writes, 0);
+    } finally { await page.close(); }
+  }
 }
 
 async function checkProtectedBrowserReturn(baseURL, slug, executablePath) {
@@ -6076,6 +6167,10 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     firefoxUserPrefs: {"focusmanager.testmode": false, "browser.link.open_newwindow": 3, "browser.link.open_newwindow.restriction": 0},
   }) : await chromium.launch({headless: true, channel: "chromium", ignoreDefaultArgs: ["--hide-scrollbars"]});
   try {
+    if (protectedSlug && process.argv[4] === "layout-composer-offer-order") {
+      await checkProtectedComposerOfferOrder(browser, baseURL, protectedSlug);
+      return;
+    }
     if (protectedSlug && process.argv[4]?.startsWith("send-departure-")) {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkProtectedSendDeparture(page, baseURL, protectedSlug, process.argv[4]);
