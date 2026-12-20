@@ -1905,6 +1905,92 @@ func TestSnajpagentProtectedDirectHTTPControllerBusy(t *testing.T) {
 	}
 }
 
+func TestSnajpagentRetainedDirectHTTPRechecksReserveRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		pins, peers int32
+	}{
+		{"released", http.StatusAccepted, 2, 2},
+		{"still_reserved", http.StatusServiceUnavailable, 2, 2},
+		{"commit_refusal", http.StatusServiceUnavailable, 1, 1},
+		{"reserve_reply_lost", http.StatusConflict, 1, 1},
+		{"selection_changed", http.StatusServiceUnavailable, 2, 1},
+		{"authority_lost", http.StatusConflict, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			f.server.config.SnajpagentNew = &SnajpagentNewServices{
+				RetainedPairedWriter: &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot},
+			}
+			scope := f.directLanding(t)
+			frontier := f.newestFrontier(t, scope)
+			wire := f.directFixture(directHTTPText)
+			refused := initialInputFrame{"type": "error", "message": "session already has a controller or reservation"}
+			var issuedID string
+			f.peer = func(w *initialInputWirePeer) error {
+				if tc.name == "released" && f.connects.Load() == 2 {
+					proved, err := wire.acceptWebSubmit(w)
+					if err != nil {
+						return err
+					}
+					issuedID = proved.claim.RequestID
+					if err := w.reply(proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+						return err
+					}
+					return w.closed()
+				}
+				if err := w.expect(initialInputFrame{"type": "reserve"}); err != nil {
+					return err
+				}
+				switch tc.name {
+				case "commit_refusal":
+					if err := w.reply(initialInputFrame{"type": "reserved", "generation": 3}); err != nil {
+						return err
+					}
+					if err := w.expect(initialInputFrame{"type": "commit", "generation": 3}); err != nil {
+						return err
+					}
+				case "reserve_reply_lost":
+					return nil
+				case "selection_changed":
+					f.checkpoint.Store(true)
+				case "authority_lost":
+					f.send.Store(false)
+				}
+				if err := w.reply(refused); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			reply := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+			if f.done != nil {
+				awaitInitialInputPeer(t, f.done)
+			}
+			if reply.Code != tc.status || f.pins.Load() != tc.pins || f.connects.Load() != tc.peers ||
+				reply.Header().Get(snajpagentSendRenewalHeader) != "" || strings.Contains(reply.Body.String(), `"retryable":true`) {
+				t.Fatalf("retained Send = %d, %s; pins=%d contacts=%d", reply.Code, reply.Body, f.pins.Load(), f.connects.Load())
+			}
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				rows := 0
+				err := store.ReadDirect(t.Context(), wire.claim.Recipient.Session, func(row inputdelivery.ManagedAttempt) bool {
+					rows++
+					return row.Key == wire.key() && row.Claim != nil && row.Claim.RequestID == issuedID &&
+						row.InputIssued && row.InputProof.State == inputdelivery.ManagedProofAccepted
+				})
+				wantRows := 0
+				if tc.status == http.StatusAccepted {
+					wantRows = 1
+				}
+				if err != nil || rows != wantRows {
+					return fmt.Errorf("retained Send rows = %d, want %d: %v", rows, wantRows, err)
+				}
+				return requireSnajpagentComposerKeyMiss(t.Context(), store, wire.key())
+			})
+		})
+	}
+}
+
 func TestSnajpagentProtectedDirectHTTPRechecksPassivePin(t *testing.T) {
 	for _, mode := range []string{"recovers", "persistent_timeout", "owner_mismatch", "permission_lost"} {
 		t.Run(mode, func(t *testing.T) {

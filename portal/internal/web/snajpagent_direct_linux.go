@@ -102,6 +102,7 @@ type snajpagentDirectIssue struct {
 	store           *inputdelivery.ManagedStore
 	renewableOffer  bool
 	allowRenewal    bool
+	recheckReserve  bool
 	renewalProved   bool
 }
 
@@ -275,7 +276,10 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		started := time.Now()
 		live, err := openSnajpagentDirectLive(ctx, &delivery.intent, *issue, checkRead, openLead)
 		rechecked := false
-		if issue.allowRenewal && shouldRecheckDirectAdmission(ctx, err) {
+		// Files and retained Direct can only recheck an explicit refusal of
+		// reserve. Keep the existing request, exclusion and pending file claim.
+		recheckReserve := issue.recheckReserve && err == sessionview.ErrControllerReservationBusy
+		if (issue.allowRenewal || recheckReserve) && shouldRecheckDirectAdmission(ctx, err) {
 			if errors.Is(err, sessionview.ErrControllerReservationBusy) {
 				if err := waitDirectControllerRelease(ctx); err != nil {
 					return err
@@ -286,6 +290,13 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 			}
 			if err := freshKeys(); err != nil {
 				return err
+			}
+			if recheckReserve && files != nil {
+				// Prove the same pending selection and pinned payload after
+				// the wait. The issue path still checks the worker's mount.
+				if err := files.Recheck(ctx); err != nil {
+					return err
+				}
 			}
 			rechecked = true
 			delivery.intent, issue.stop = original, originalStop
@@ -740,6 +751,8 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				installed.isPrimaryPairedWriter(lead.Spec.Descriptor.AppStorePath) &&
 				!installed.isRetainedPairedWriter(lead.Spec.Descriptor.AppStorePath),
 			allowRenewal: !isPlan && files == nil && op.allowsSendRenewal(request.ClientUserMessageID, request.Message),
+			recheckReserve: !op.ordinary && !isPlan && services.storeVersion == 2 &&
+				(private != nil || files == nil && installed.isRetainedPairedWriter(lead.Spec.Descriptor.AppStorePath)),
 			action: func(ctx context.Context, _ snajpagentDirectIntent) error {
 				sentFresh = true
 				if files != nil {
