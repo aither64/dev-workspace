@@ -1050,14 +1050,20 @@ Opening the original lead's page grants access for the current workspace
 audience. The grant covers a specific receipt, privacy setting, session
 incarnation and owner. Tabs can share a grant. The portal keeps up to
 eight grants for original leads and retires a grant when it replaces it.
-After a portal restart, reopen the session page to get a new grant.
+After a portal restart or grant eviction, an open tab can request a fresh
+landing in the background. It resumes when the landing confirms the same
+owner, team and permissions. The landing marker compares identities and
+permissions. Every protected operation still requires its current scope.
 
 The page requests only the newest page of the conversation, which shows
 the first input and the completed answer. Each read requires a current
-grant and the original worker in the ready state. If a read fails, select
-Retry in the connection notice. If the grant has expired, Retry reopens the
-session page to request a new grant. Leaving the page or losing access clears
-the transcript.
+grant and the original worker in the ready state. A transient read failure
+retries on the existing refresh schedule. Scope retirement clears the
+protected rows and discards offers from earlier reads. A successful
+reconnect keeps the selected member and section, draft text and staged
+attachments in the same tab. Pending messages keep their existing delivery
+checks. If access or ownership changes, or an unfinished attachment makes
+recovery unsafe, the tab stays on hold.
 
 The portal keeps the grant and journal pinned until it flushes the
 HTTP/1.x response. A successful flush confirms a write to the local

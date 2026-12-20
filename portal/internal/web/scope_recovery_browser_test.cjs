@@ -1,0 +1,128 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const {chromium, expect} = require("@playwright/test");
+const [origin, slug, mode] = process.argv.slice(2);
+const landing = `${origin}/${slug}/`;
+const memberPath = `${origin}/api/sessions/${slug}/team-thread?member=implementer0`;
+
+async function main() {
+  const browser = await chromium.launch({headless: true, channel: "chromium"});
+  try {
+    const page = await browser.newPage({ignoreHTTPSErrors: true});
+    const member = mode === "member";
+    let staleMemberScope;
+    const olderStarted = Promise.withResolvers(), releaseOlder = Promise.withResolvers();
+    const seenMemberScopes = [];
+    if (member) {
+      await page.route(url => url.href.startsWith(memberPath), async route => {
+        const scope = route.request().headers()["x-workspace-conversation-scope"];
+        if (new URL(route.request().url()).searchParams.has("cursor")) {
+          olderStarted.resolve();
+          await releaseOlder.promise;
+          await route.fulfill({json: {member: "implementer0", transcript: {threadId: scope,
+            status: "unknown", entries: [{itemId: "late", kind: "agentMessage", text: "Late retired history"}],
+            hasOlder: false, olderCursor: null}}}).catch(() => {});
+          return;
+        }
+        seenMemberScopes.push(scope);
+        if (scope === staleMemberScope) return route.fulfill({status: 404, json: {}});
+        const entries = Array.from({length: 35}, (_, index) => ({
+          itemId: `fixture-${index}`, kind: "agentMessage", text: `Selected member row ${index}`,
+        }));
+        return route.fulfill({json: {member: "implementer0", transcript: {threadId: scope,
+          status: "unknown", entries, hasOlder: true, olderCursor: "fixture-older"}}});
+      });
+    }
+
+    await page.clock.install();
+    const target = member ? `${landing}?member=implementer0#codex` : `${landing}#codex`;
+    assert.equal((await page.goto(target)).status(), 200);
+    await expect(page.locator("#transcript .message").first()).toBeVisible();
+    const initialScope = await page.locator("body").getAttribute("data-conversation-scope");
+    const bindings = page.locator('meta[name="protected-conversation-binding"]');
+    const owner = await bindings.getAttribute("content");
+    assert.match(owner, /^[a-f0-9]{64}$/);
+    await page.evaluate(() => { window.fixtureOriginalDocument = true; });
+
+    const draft = page.locator("#message-form textarea");
+    const picker = page.locator("#codex-member");
+    if (member) {
+      await expect(picker).toHaveValue("implementer0");
+      await page.getByRole("button", {name: "Load older"}).click();
+      await olderStarted.promise;
+      await page.locator("#transcript").evaluate(node => { node.scrollTop = 180; });
+      staleMemberScope = seenMemberScopes.at(-1);
+    } else {
+      await draft.fill("Unsent draft across portal restart");
+      const upload = page.getByRole("button", {name: "Add attachments"});
+      await expect(upload).toBeEnabled();
+      await page.locator("#message-form input[type=file]").setInputFiles({
+        name: "unsent.txt", mimeType: "text/plain", buffer: Buffer.from("disposable fixture"),
+      });
+      await expect(page.getByRole("button", {name: "Remove unsent.txt"})).toBeEnabled();
+      await expect(page.locator("#message-uploads")).toContainText("Ready");
+      await page.locator('[data-session-tab="files"]').click();
+      await expect(page.locator('[data-session-tab="files"]')).toHaveAttribute("aria-selected", "true");
+      await page.evaluate(() => {
+        const save = Storage.prototype.setItem;
+        Storage.prototype.setItem = function(key, value) {
+          if (this === sessionStorage) throw new Error("Fixture session storage unavailable");
+          return save.call(this, key, value);
+        };
+      });
+    }
+
+    const rebinds = [], writes = [];
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (url.pathname === `/${slug}/`) rebinds.push({method: request.method(), query: url.search});
+      if (request.method() !== "GET") writes.push(url.pathname);
+    });
+    const oldURL = page.url();
+    assert.equal((await page.request.post(origin + "/fixture/restart")).status(), 204);
+    // Let the normal refresh discover retirement. Keep the member's
+    // original Older request in flight inside its read deadline.
+    if (member) await page.evaluate(() => dispatchEvent(new Event("online")));
+    else await page.clock.fastForward(61_000);
+    await expect(page.locator("body")).not.toHaveAttribute("data-conversation-scope", initialScope);
+    await expect(page).toHaveURL(oldURL);
+    assert.equal(await page.evaluate(() => window.fixtureOriginalDocument), true);
+    assert.equal(await bindings.getAttribute("content"), owner);
+    assert.deepEqual(rebinds, [{method: "GET", query: member ? "?member=implementer0" : ""}]);
+    if (member) {
+      await expect(picker).toHaveValue("implementer0");
+      await expect(page.locator("#transcript")).toContainText("Selected member row 0");
+      const newMemberScope = await picker.locator('option[value="implementer0"]').getAttribute("data-member-scope");
+      assert.notEqual(newMemberScope, staleMemberScope);
+      assert.equal(seenMemberScopes.at(-1), newMemberScope);
+      assert.equal(await page.locator("#transcript").evaluate(node => node.scrollTop), 180);
+      releaseOlder.resolve();
+      await expect(page.locator("#transcript")).not.toContainText("Late retired history");
+      staleMemberScope = newMemberScope;
+    } else {
+      await expect(page.locator('[data-session-tab="files"]')).toHaveAttribute("aria-selected", "true");
+      await page.locator('[data-session-tab="codex"]').click();
+      await expect(draft).toHaveValue("Unsent draft across portal restart");
+      await expect(page.locator("#message-uploads")).toContainText("Ready");
+    }
+    assert.deepEqual(writes, [], "automatic recovery must not issue, look up or reupload");
+
+    const recoveredScope = await page.locator("body").getAttribute("data-conversation-scope");
+    assert.equal((await page.request.post(origin + "/fixture/deny")).status(), 204);
+    await page.clock.fastForward(61_000);
+    await expect(page.locator("#conversation-connection")).toContainText("Couldn’t reconnect this conversation.");
+    await expect(page.locator("body")).toHaveAttribute("data-conversation-scope", recoveredScope);
+    await expect(page.locator("#transcript .message")).toHaveCount(0);
+    if (!member) await expect(draft).toHaveValue("Unsent draft across portal restart");
+    assert.deepEqual(rebinds, Array(2).fill({method: "GET", query: member ? "?member=implementer0" : ""}));
+    assert.deepEqual(writes, []);
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

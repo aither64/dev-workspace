@@ -1926,7 +1926,7 @@
     };
   };
 
-  const mountProtectedLimits = ({page, browser, assets, request, slug, scope, current, bound, retire}) => {
+  const mountProtectedLimits = ({page, browser, assets, request, slug, getScope, current, bound, retire}) => {
     const limitsPanel = page.getElementById("codex-limits-panel");
     if (!limitsPanel) return null;
     const toggle = page.querySelector(".codex-limits-toggle");
@@ -1944,7 +1944,7 @@
     const limits = createCodexLimitsReader(async (path, options) => {
       try {
         return await request(path, {...options, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
-          headers: {"X-Workspace-Conversation-Scope": scope}});
+          headers: {"X-Workspace-Conversation-Scope": getScope()}});
       } catch (error) {
         if (error.status === 404 && error.code === "conversation_scope_retired") retire();
         throw error;
@@ -2151,12 +2151,12 @@
     element.append(content);
   };
 
-  const createProtectedLeadClient = ({slug, scope, paging = false, direct = false, stop = false, activity = stop, composer = false, request, onRetired}) => {
+  const createProtectedLeadClient = ({slug, scope, getScope = () => scope, paging = false, direct = false, stop = false, activity = stop, composer = false, request, onRetired}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(slug) || !/^[0-9a-f]{64}$/.test(scope)) return null;
     const unavailable = () => new Error("Conversation backend is unavailable");
     const readOrSend = (path, signal, options) => request(`/codex/conversations/${encodeURIComponent(slug)}/${path}`, {
       signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
-      ...options, headers: {"X-Workspace-Conversation-Scope": scope, ...options.headers},
+      ...options, headers: {"X-Workspace-Conversation-Scope": getScope(), ...options.headers},
     }).catch(error => {
       if (!signal?.aborted && error.status === 404 && error.code === "conversation_scope_retired") onRetired?.();
       throw error;
@@ -2201,7 +2201,7 @@
       implementPlan(attempt, retry, signal) {
         return request(`/api/sessions/${encodeURIComponent(slug)}/implement-plan`, {
           method: "POST", expectedStatus: 202, signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
-          headers: {"X-Workspace-Conversation-Scope": scope, "X-Workspace-Plan-Selection": attempt.selection},
+          headers: {"X-Workspace-Conversation-Scope": getScope(), "X-Workspace-Plan-Selection": attempt.selection},
           body: JSON.stringify(attempt.destination ? {...attempt.destination, action: retry ? "recover" : "new", planContextVersion: 2,
             planTurnId: attempt.plan.turn, planSha256: attempt.plan.digest, clientUserMessageId: attempt.id} :
             {action: retry ? "recover" : "same", planContextVersion: 2,
@@ -2212,7 +2212,7 @@
         return request(`/api/sessions/${encodeURIComponent(slug)}/fork`, {
           method: "POST", body: JSON.stringify({name, creationDate, browserNotificationsEnabled,
             ...(sensitive ? {sensitive: true} : {}), ...(wholeSession ? {wholeSession: true} : {})}),
-          headers: {"X-Workspace-Conversation-Scope": scope},
+          headers: {"X-Workspace-Conversation-Scope": getScope()},
         });
       },
       thread() { throw unavailable(); },
@@ -2658,11 +2658,16 @@
       renderPreviews();
       if (drain && !capturing && !sending && !blocked && current && target.dispatch?.entries.length) void target.dispatch.drain();
     };
-    const pause = () => {
+    const reconnectSafe = () => !uploads?.count() || uploads.ready();
+    const pause = (keepUploads = false) => {
       submissions.pause(); submissions.resume();
       target.fresh.clear(); target.gestures.clear();
       lastActions = {};
-      if (!ownsScope()) { uploads?.destroy(); uploads = null; clearPreviews(); }
+      if (!ownsScope()) {
+        if (keepUploads) uploads?.lock(true);
+        else { uploads?.destroy(); uploads = null; }
+        clearPreviews();
+      }
       update();
     };
     const checkDelivery = id => {
@@ -2910,6 +2915,7 @@
     };
     selectTarget(key, client);
     return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, observeQueue,
+      reconnectSafe, resumeUploads: () => uploads?.lock(false), refreshUploads: () => uploads?.refresh(),
       mutateQueue: mutation => capture("send", mutation), implementPlan: plan => capture("send", null, plan)};
   };
 
@@ -3080,13 +3086,13 @@
     return snapshot;
   };
 
-  const mountProtectedNavigation = ({page, browser, assets, request, slug, scope, current, retire}) => {
+  const mountProtectedNavigation = ({page, browser, assets, request, slug, getScope, current, retire}) => {
     const element = page.getElementById("repositories");
     const scopedRequest = async (path, options = {}) => {
       if (!current()) throw new Error("Session navigation is unavailable.");
       try {
         return await request(path, {...options, mode: "same-origin", credentials: "same-origin",
-          redirect: "error", cache: "no-store", headers: {...options.headers, "X-Workspace-Conversation-Scope": scope}});
+          redirect: "error", cache: "no-store", headers: {...options.headers, "X-Workspace-Conversation-Scope": getScope()}});
       } catch (error) {
         if (error.status === 404 && error.code === "conversation_scope_retired") retire();
         throw error;
@@ -3153,7 +3159,7 @@
       try {
         const payload = await scopedRequest(`${apiPath(slug, "details")}?section=repositories`, {signal: read.signal});
         if (!active() || !read.isCurrent() || read.signal.aborted) return;
-        if (payload?.conversationScope !== scope || typeof payload.repositoriesHTML !== "string" ||
+        if (payload?.conversationScope !== getScope() || typeof payload.repositoriesHTML !== "string" ||
             !Number.isSafeInteger(payload.repositoryCount) || payload.repositoryCount < 0) {
           discardList();
           throw new Error("Session navigation is unavailable.");
@@ -3195,7 +3201,7 @@
       try {
         const payload = await scopedRequest(`${apiPath(slug, "details")}?section=repository-count`, {signal: read.signal});
         if (inPage && current() && !selected() && read.isCurrent() && !read.signal.aborted) {
-          updateCount(payload?.conversationScope === scope ? payload.repositoryCountSnapshot : null);
+          updateCount(payload?.conversationScope === getScope() ? payload.repositoryCountSnapshot : null);
         }
       } catch (_) {
         if (inPage && current() && !selected() && read.isCurrent()) updateCount(null);
@@ -3268,7 +3274,7 @@
   const mountProtectedResources = ({body, page, browser, assets, request, bound, isRetired, onRetired}) => {
     const panel = page.getElementById("resources");
     if (!panel) return null;
-    const {session: slug, sessionBackend: backend, conversationScope: scope} = body.dataset;
+    const {session: slug, sessionBackend: backend} = body.dataset;
     const applyCount = mountResourceCounts(page);
     const {detailsMs, detailsDeadlineMs, readDeadlineMs} = assets.refreshPolicy;
     let inPage = true;
@@ -3312,6 +3318,7 @@
         pending = read;
         const current = () => active() && read.isCurrent();
         if (!result.hasChildNodes()) show(loading);
+        const scope = body.dataset.conversationScope;
         try {
           const payload = await request(`${apiPath(slug, "details")}?section=${section}`, {
             signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
@@ -3531,7 +3538,7 @@
     }};
   };
 
-  const mountProtectedMonitors = ({page, browser, assets, request, slug, scope, current}) => {
+  const mountProtectedMonitors = ({page, browser, assets, request, slug, getScope, current}) => {
     const parent = page.getElementById("resources"), root = page.getElementById("monitors");
     if (!parent || !root) return null;
     const reads = createReadScope();
@@ -3562,7 +3569,7 @@
         monitor = mountMonitors({slug, request: (...args) => entryRead ??= request(...args),
           reads, visible, demandOnly: true, document: page, window: browser,
           createNotice: assets.createRefreshNotice,
-          selection: () => ({observation: scope, current: current()}),
+          selection: () => ({observation: getScope(), current: current()}),
         });
       } catch {
         if (visible()) reportUnavailable();
@@ -3580,7 +3587,7 @@
 
   const loadGoalPolicy = () => import("/static/goal-ui.js?v=5");
 
-  function mountProtectedSettings({page, browser, assets, current, bound = current, slug, scope, request, fetchRequest}) {
+  function mountProtectedSettings({page, browser, assets, current, bound = current, slug, scope, getScope = () => scope, request, fetchRequest}) {
     const dialog = page.getElementById("codex-settings-dialog");
     const trigger = page.getElementById("codex-settings-open");
     const summary = page.getElementById("codex-settings-summary");
@@ -3593,7 +3600,7 @@
     const policyActive = () => available() && settings?.classList.contains("active") && automation && !automation.hidden;
     const options = init => {
       const headers = new Headers(init?.headers);
-      headers.set("X-Workspace-Conversation-Scope", scope);
+      headers.set("X-Workspace-Conversation-Scope", getScope());
       return {...init, headers, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store"};
     };
     let policy = null, worker = null, providerSetup = null, catalogRead = 0, openGeneration = 0;
@@ -4419,9 +4426,14 @@
     return {setOffer, clear: () => setOffer(null)};
   };
 
-  const mountProtectedLeadConversation = ({body, page, browser, assets, request, fetchRequest}) => {
+  const mountProtectedLeadConversation = ({body, page, browser, assets, request: requestJSON, fetchRequest: fetchResponse}) => {
     const slug = body.dataset.session;
-    const {conversationScope: scope, sessionBackend: backend} = body.dataset;
+    const backend = body.dataset.sessionBackend;
+    let scope = body.dataset.conversationScope;
+    const getScope = () => scope;
+    const bindingMeta = 'meta[name="protected-conversation-binding"]';
+    const identity = page.querySelector(bindingMeta)?.content;
+    const scopeToken = value => /^[0-9a-f]{64}$/.test(value || "");
     const paging = body.dataset.protectedPaging === "true";
     const turns = paging && body.dataset.protectedTurns === "true";
     const directKey = body.dataset.protectedDirectKey || "";
@@ -4438,27 +4450,67 @@
       /^[0-9a-f]{64}$/.test(option.dataset.memberDirectKey || "")).map(option => [option.value, option.dataset.memberDirectKey]));
     if (memberSelect) memberSelect.closest("label").hidden = !memberScopes.size;
     let member = null, memberFrontier = "";
-    let retired = false, navigating = false, goalView = null, protectedSettings = null;
+    let retired = false, recovering = false, goalView = null, protectedSettings = null;
+    let bindingFence = new AbortController();
+    const scopedTransport = send => async (path, options = {}) => {
+      const fence = bindingFence.signal;
+      fence.throwIfAborted();
+      const signal = options.signal ? AbortSignal.any([options.signal, fence]) : fence;
+      try {
+        return await send(path, {...options, signal});
+      } finally {
+        signal.throwIfAborted();
+      }
+    };
+    const request = scopedTransport(requestJSON);
+    const fetchRequest = typeof fetchResponse === "function" ? scopedTransport(fetchResponse) : null;
     let updateGoalActivity = null;
     const stopAvailable = Boolean(page.getElementById("interrupt"));
-    const client = createProtectedLeadClient({slug, scope, paging, direct, composer: composerEnabled, stop: stopAvailable,
+    const client = createProtectedLeadClient({slug, scope, getScope, paging, direct, composer: composerEnabled, stop: stopAvailable,
       activity: stopAvailable || Boolean(page.getElementById("codex-work")), request, onRetired: retire});
     if (!entries || !notice) return;
     if (!client || !hasTranscriptPagingHelpers(assets)) {
       entries.textContent = "Conversation backend is unavailable.";
       return;
     }
-    const readMember = (operation, target, signal, cursor) => {
+    const readMember = async (operation, target, signal, cursor) => {
       if (!target.scope) throw new Error("Conversation backend is unavailable");
       const params = new URLSearchParams({member: target.address});
       if (cursor) params.set("cursor", cursor);
-      return request(`${apiPath(slug, operation)}?${params}`, {
-        signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
-        headers: {"X-Workspace-Conversation-Scope": target.scope}, readControllerAttached: operation === "team-stats",
-        readSendFrontier: operation === "team-stats",
-        readTurnCounts: operation === "team-stats",
-        readHistoryProjection: operation === "team-thread",
-      });
+      try {
+        const reply = await request(`${apiPath(slug, operation)}?${params}`, {
+          signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+          headers: {"X-Workspace-Conversation-Scope": target.scope}, readControllerAttached: operation === "team-stats",
+          readSendFrontier: operation === "team-stats",
+          readTurnCounts: operation === "team-stats",
+          readHistoryProjection: operation === "team-thread",
+        });
+        if (operation === "team-thread") target.scopeChecked = null;
+        return reply;
+      } catch (error) {
+        if (error.status === 404 && member === target && !signal?.aborted && activeConversation()) {
+          if (error.code === "conversation_scope_retired") retire();
+          // Member requests can hide other refusals behind an unqualified 404.
+          // Check the lead grant at most once per ordinary transcript interval.
+          else if (operation === "team-thread" && scopeToken(identity) &&
+              Date.now() - (target.scopeChecked ?? -Infinity) >= refreshPolicy.transcriptMs) {
+            target.scopeChecked = Date.now();
+            try {
+              if (body.dataset.protectedNavigation === "true") {
+                await request(`${apiPath(slug, "details")}?section=repository-count`, {
+                  signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+                  headers: {"X-Workspace-Conversation-Scope": scope},
+                });
+              } else await client.threadPage({signal});
+            } catch (checkError) {
+              if (signal?.aborted) target.scopeChecked = null;
+              if (checkError.status === 404 && checkError.code === "conversation_scope_retired" &&
+                  member === target && !signal?.aborted && activeConversation()) retire();
+            }
+          }
+        }
+        throw error;
+      }
     };
     const memberClient = target => ({
       message(attempt, retry, signal) {
@@ -4528,7 +4580,8 @@
     const older = page.getElementById("load-older");
     const repair = page.getElementById("repair-history");
     let threadID = "", newestStatus = "", sync = null;
-    let historyRead = null, displayedOffer = null, retryKind = "";
+    let historyRead = null, displayedOffer = null, retryKind = "", recoveryViews = null;
+    let restoreScroll = false;
     let newestRead = null, lastCountRefresh = -Infinity, countRefreshPending = false;
     let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, clearLimits = null, stop = null;
     let refreshRepositories, peerActivity;
@@ -4626,32 +4679,126 @@
       historyLost = true;
       showConnectionLoss(error, () => sync?.retry());
     };
-    function retire() {
-      if (retired) return;
+    const showRetirement = (message, retry = () => {}) => {
+      showConnectionLoss(message, retry);
+      notice.firstChild.textContent = message;
+      if (!recovering) notice.querySelector("button")?.remove();
+    };
+    const holdRetirement = message => {
+      recovering = false;
+      if (memberSelect) memberSelect.disabled = true;
+      sync?.destroy();
+      goalView?.invalidate?.();
+      showRetirement(message);
+    };
+    const noticeSlot = notice.parentElement;
+    const afterNotice = notice.nextSibling;
+    function retire(reconnect = true) {
+      if (retired) {
+        if (!reconnect && recovering) holdRetirement("Conversation backend is unavailable.");
+        return;
+      }
       retired = true;
+      if (memberSelect) memberSelect.disabled = true;
+      recovering = reconnect && typeof fetchResponse === "function" && scopeToken(identity) && boundScope() &&
+        (!member || Boolean(member.scope)) && composer?.reconnectSafe() !== false;
+      if (recovering) {
+        recoveryViews = new Map([...views, [null, allView]].map(([name, view]) => [name, {...view}]));
+        if (transcript && historyVisible) {
+          const view = recoveryViews.get(filter) || recoveryViews.get(null);
+          view.top = transcript.scrollTop;
+          view.follows = shouldFollowTranscript(transcript);
+        }
+      }
+      bindingFence.abort();
       if (forkOpen) forkOpen.disabled = true;
       if (forkDialog?.open) forkDialog.close();
       clear();
-      composer?.pause();
+      activeOffers = {};
+      composer?.pause(reconnect && boundScope());
       stop?.clear();
       peerActivity?.pause(true);
       queueView?.clear(true);
-      goalView?.invalidate?.();
+      if (recovering) goalView?.refreshAccess?.();
       protectedSettings?.suspend(true);
       clearResources?.();
       clearTeam?.();
       clearNavigation?.();
       clearMonitors?.();
       clearLimits?.();
-      sync?.destroy();
-      showConnectionLoss("Conversation backend is unavailable", () => {
-        if (navigating || !currentScope()) return;
-        navigating = true;
-        browser.location.replace(`/${encodeURIComponent(slug)}/`);
-      });
-      // Only a transient failure uses the notice's automatic retry wording.
-      notice.firstChild.textContent = "Conversation backend is unavailable.";
+      if (noticeSlot?.parentElement?.classList.contains("session-tabs")) noticeSlot.parentElement.before(notice);
+      if (recovering) {
+        showRetirement("Reconnecting to the conversation…", () => sync?.retry());
+        sync?.scheduleRefresh(0);
+      } else {
+        holdRetirement(composer?.reconnectSafe() === false ?
+          "Keep this tab open to retain your unfinished attachments." : "Conversation backend is unavailable.");
+      }
     }
+    const readFreshBinding = async signal => {
+      const selected = member;
+      const path = `/${encodeURIComponent(slug)}/${selected ? `?member=${encodeURIComponent(selected.address)}` : ""}`;
+      const response = await fetchResponse(path, {signal, mode: "same-origin", credentials: "same-origin",
+        redirect: "manual", cache: "no-store"});
+      if (response.status === 409 || response.status === 429 || response.status >= 500) {
+        throw new Error("Conversation backend is temporarily unavailable.");
+      }
+      if (!response.ok || !response.headers.get("Content-Type")?.startsWith("text/html")) return null;
+      // Parse the authorized landing in an inert fragment. Keep the existing
+      // document, controls, listeners, drafts and local attachment objects.
+      const landing = page.createElement("template");
+      landing.innerHTML = await response.text();
+      const proof = landing.content.querySelector(bindingMeta);
+      if (proof?.content !== identity || !scopeToken(proof.dataset.scope) || proof.dataset.scope === scope) return null;
+      const seats = new Map();
+      for (const option of landing.content.querySelectorAll("#codex-member option[data-member-scope]")) {
+        const newScope = option.dataset.memberScope;
+        if (!memberScopes.has(option.value) || seats.has(option.value) || !scopeToken(newScope) ||
+            (option.dataset.memberDirectKey || "") !== (memberDirectKeys.get(option.value) || "")) return null;
+        seats.set(option.value, newScope);
+      }
+      if (seats.size !== memberScopes.size || selected && !seats.has(selected.address)) return null;
+      return {scope: proof.dataset.scope, seats, selected};
+    };
+    const applyFreshBinding = binding => {
+      if (!recovering || !currentScope()) return;
+      if (!binding || composer?.reconnectSafe() === false) {
+        holdRetirement("Couldn’t reconnect this conversation.");
+        return;
+      }
+      if (binding.selected !== member) { sync.scheduleRefresh(0); return; }
+      for (const [address, next] of binding.seats) memberScopes.set(address, next);
+      for (const option of memberSelect?.options || []) {
+        if (memberScopes.has(option.value)) option.dataset.memberScope = memberScopes.get(option.value);
+      }
+      for (const control of page.querySelectorAll("[data-team-member-history]")) {
+        if (memberScopes.has(control.dataset.teamMemberHistory)) {
+          control.dataset.teamMemberScope = memberScopes.get(control.dataset.teamMemberHistory);
+        }
+      }
+      if (member) { member.scope = memberScopes.get(member.address); member.scopeChecked = null; }
+      scope = binding.scope;
+      body.dataset.conversationScope = scope;
+      bindingFence = new AbortController();
+      threadID = newestStatus = "";
+      publicHistory = historyLost = historyVisible = false;
+      if (recoveryViews) {
+        for (const [name, view] of recoveryViews) Object.assign(views.get(name) || allView, view);
+        recoveryViews = null;
+        restoreScroll = true;
+      }
+      retired = recovering = false;
+      if (memberSelect) {
+        memberSelect.disabled = false;
+        memberSelect.value = member?.address || "lead";
+      }
+      noticeSlot?.insertBefore(notice, afterNotice);
+      composer?.resumeUploads();
+      goalView?.refreshAccess?.();
+      selectSection();
+      observeVisibility();
+      sync.scheduleRefresh(0);
+    };
     const toolEvent = /^event\/([1-9][0-9]*)\/tool_(started|finished)$/;
     const validToolEntry = entry => {
       const match = toolEvent.exec(entry.itemId);
@@ -5346,7 +5493,12 @@
       renderRows(changed, reset);
       if (kind === "newest") {
         renderedPage = true;
-        if ((views.get(filter) || allView).follows) follow();
+        if (restoreScroll) {
+          if (forkOpen && wholeFork) forkOpen.disabled = false;
+          restoreView();
+          restoreScroll = false;
+        }
+        else if ((views.get(filter) || allView).follows) follow();
         else updateOutput();
       }
       if (kind === "newest") {
@@ -5507,18 +5659,20 @@
       }
     };
     const observeLead = () => {
-      if (!boundScope()) { retire(); return; }
+      if (!boundScope()) { retire(false); return; }
+      if (retired) return;
       const visible = currentHistoryScope();
       if (visible !== historyVisible) {
         historyVisible = visible;
         if (visible) {
           reads.resume();
           roomReads.resume();
-          restoreView();
+          if (!restoreScroll) restoreView();
           sourceWarning();
           activityDisplay?.render();
           sync?.scheduleRefresh(0);
           composer?.update();
+          void composer?.refreshUploads();
         } else {
           pauseHistoryReads();
           composer?.pause();
@@ -5545,6 +5699,7 @@
       window: browser,
       document: page,
       read: async signal => {
+        if (recovering) return {binding: await readFreshBinding(signal)};
         // Reuse the current page refresh cycle without awaiting repository discovery.
         void refreshRepositories?.();
         if (!currentHistoryScope()) return null;
@@ -5576,6 +5731,7 @@
         }
       },
       apply: (reply, {isCurrent}) => {
+        if (reply && "binding" in reply) { if (isCurrent()) applyFreshBinding(reply.binding); return; }
         if (!reply || reply.fence.aborted || !currentHistoryScope()) return;
         try {
           applyPage(reply.result, isCurrent, "newest");
@@ -5630,7 +5786,7 @@
       });
     }
     new browser.MutationObserver(() => {
-      if (!boundScope()) retire();
+      if (!boundScope()) retire(false);
     }).observe(body, {attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope", "data-protected-paging", "data-protected-turns", "data-protected-direct-key", "data-protected-composer"]});
     const goalStrip = page.getElementById("goal-strip");
     if (goalStrip && typeof fetchRequest === "function" &&
@@ -5709,7 +5865,7 @@
       updateGoalActivity();
     }
     protectedSettings = createSettingsPopup({protectedOptions: {
-      page, browser, assets, current: currentLeadScope, bound: () => !retired && boundScope(), slug, scope, request, fetchRequest,
+      page, browser, assets, current: currentLeadScope, bound: () => !retired && boundScope(), slug, getScope, request, fetchRequest,
     }});
     clearResources = mountProtectedResources({
       body, page, browser, assets, request, bound: () => !retired && boundScope(),
@@ -5717,10 +5873,10 @@
     });
     clearTeam = mountProtectedTeam({body, page, browser, assets, request, currentScope: () => !retired && currentScope(), openMember});
     clearMonitors = mountProtectedMonitors({
-      page, browser, assets, request, slug, scope, current: () => !retired && boundScope(),
+      page, browser, assets, request, slug, getScope, current: () => !retired && boundScope(),
     });
     if (body.dataset.protectedNavigation === "true") {
-      const navigation = mountProtectedNavigation({page, browser, assets, request, slug, scope, current: currentGoalScope, retire});
+      const navigation = mountProtectedNavigation({page, browser, assets, request, slug, getScope, current: currentGoalScope, retire});
       clearNavigation = navigation.clear;
       refreshRepositories = navigation.refresh;
     }
@@ -5737,6 +5893,7 @@
       selectSection();
     }
     const selectMember = () => {
+      if (retired) return;
       const requested = new URLSearchParams(browser.location.search).getAll("member");
       const address = requested.length === 0 ? "lead" : requested.length === 1 ? requested[0] : "";
       if (address === (member?.address ?? "lead")) return;
@@ -5789,7 +5946,7 @@
     browser.addEventListener("pagehide", () => { inPage = false; observeVisibility(); });
     browser.addEventListener("pageshow", () => { inPage = true; observeVisibility(); });
     page.addEventListener("visibilitychange", observeVisibility);
-    clearLimits = mountProtectedLimits({page, browser, assets, request, slug, scope,
+    clearLimits = mountProtectedLimits({page, browser, assets, request, slug, getScope,
       current: currentLeadScope, bound: () => !member && !retired && boundScope(), retire});
     return {sendFrontier: () => {
       if (!leadConversation()) displayedOffer = null;

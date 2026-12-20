@@ -259,8 +259,9 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
 // history and synchronization modules. Timers are driven explicitly.
 {
   class Element extends EventTarget {
-    constructor() {
+    constructor(tag = "") {
       super();
+      this.tag = tag;
       this.ownerDocument = page;
       this.dataset = {};
       this.childNodes = [];
@@ -284,6 +285,11 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       this.childNodes = [];
       this.append(...nodes);
     }
+    querySelector(tag) { return this.children.find(node => node.tag === tag) ?? null; }
+    remove() {
+      if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter(node => node !== this);
+      this.parentNode = null;
+    }
     setAttribute(name, value) { this.attributes.set(name, value); }
   }
   class MutationObserver {
@@ -296,9 +302,10 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
   });
   const page = Object.assign(new EventTarget(), {hidden: false});
   const entries = new Element(), notice = new Element();
-  page.createElement = () => new Element();
+  page.createElement = tag => new Element(tag);
   page.getElementById = id => ({"transcript-entries": entries, "conversation-connection": notice})[id];
   page.querySelectorAll = () => [];
+  page.querySelector = () => null;
   const body = {dataset: {session: "original-lead", conversationScope: "a".repeat(64)}};
   let sync, runImmediate, reads = 0, retries = 0, mode = "ready", started, finish;
   const sharedAssets = {...conversationAssets,
@@ -404,12 +411,9 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     const retiredReads = reads;
     assert.equal(await sync.refresh(), false);
     assert.equal(reads, retiredReads, "retirement must stop reads using the dead token");
-    const retry = notice.childNodes.at(-1);
-    assert.equal(retry.textContent, "Retry now");
-    assert.notEqual(retry, busyRetry, "retirement must replace the visible busy Retry");
-    retry.dispatchEvent(new Event("click"));
-    retry.dispatchEvent(new Event("click"));
-    assert.deepEqual(navigations, ["/original-lead/"]);
+    assert.match(notice.textContent, /Conversation backend is unavailable/);
+    assert.ok(!notice.childNodes.includes(busyRetry), "retirement must remove the transient Retry");
+    assert.deepEqual(navigations, [], "a shell without continuity evidence must stay on hold");
     sync.destroy();
 
     const before = reads;
@@ -433,6 +437,7 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       tab.createElement = () => new Element();
       tab.getElementById = id => id === "transcript" ? viewport : elements[id];
       tab.querySelectorAll = () => [];
+      tab.querySelector = () => null;
       const target = {dataset: {...body.dataset, protectedPaging: "true", protectedTurns: String(turns)}};
       const view = mountProtectedLeadConversation({body: target, page: tab, browser: window, assets: sharedAssets,
         request: createRequest((path, options) => {
@@ -711,9 +716,8 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     assert.equal(retiredEarlier.elements["transcript-entries"].textContent, "");
     assert.equal(retiredEarlier.view.sendFrontier(), "");
     assert.equal(await retiredEarlier.sync.refresh(), false);
-    const preNavigation = navigations.length;
-    retiredEarlier.elements["conversation-connection"].childNodes.at(-1).dispatchEvent(new Event("click"));
-    assert.deepEqual(navigations.slice(preNavigation), ["/original-lead/"]);
+    assert.equal(retiredEarlier.elements["conversation-connection"].querySelector("button"), null);
+    assert.deepEqual(navigations, []);
     retiredEarlier.sync.destroy();
 
     let expired = false;
