@@ -106,6 +106,153 @@ func TestSnajpagentTeamObservedMetricsRequireExactProof(t *testing.T) {
 	}
 }
 
+func TestSnajpagentSelectedMemberTimingReachesTeam(t *testing.T) {
+	for _, step := range []struct {
+		name                               string
+		open, counts, warmMember, warmTeam bool
+		advancing, expired, failedFlush    bool
+		agedEmpty                          bool
+	}{
+		{name: "cold open", open: true, counts: true},
+		{name: "cold closed", counts: true},
+		{name: "exact open pair", open: true, counts: true, warmTeam: true},
+		{name: "exact closed pair", counts: true, warmTeam: true},
+		{name: "exact start only", open: true, warmTeam: true},
+		{name: "sampled open", open: true, counts: true, warmTeam: true, advancing: true},
+		{name: "expired open", open: true, counts: true, warmTeam: true, advancing: true, expired: true},
+		{name: "fill open start", open: true, counts: true, warmMember: true},
+		{name: "fresh start after aged empty", open: true, warmMember: true, agedEmpty: true, advancing: true},
+		{name: "expiry after fresh start", open: true, warmMember: true, agedEmpty: true, advancing: true, expired: true},
+		{name: "fill closed counts", counts: true, warmMember: true},
+		{name: "failed flush", open: true, counts: true, warmMember: true, failedFlush: true},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			const address = "implementer0"
+			member := teamruntime.SnajpagentRosterMember{
+				Selection: teamruntime.MemberSpec{Address: address},
+				Ready:     &teamruntime.SnajpagentRosterReady{SessionID: "member0"},
+			}
+			roster := &teamruntime.SnajpagentRoster{Revision: 4, Members: []teamruntime.SnajpagentRosterMember{member}}
+			op := &SnajpagentTeamScope{Roster: roster}
+			op.Custody.Owner.InstanceID = "lead-instance"
+			grant := &snajpagentHistoryGrant{ctx: ctx}
+			server := &Server{snajpagentHistory: &snajpagentHistoryRuntime{
+				grants: map[SnajpagentReceiptScope]*snajpagentHistoryGrant{op.config.Scope: grant},
+			}}
+			scope := server.snajpagentTeamMemberScope(roster, member, op.Custody.Owner.InstanceID)
+			owner := ownerlaunch.Owner{SessionID: member.Ready.SessionID}
+			state := sessionview.State{Sequence: 4, End: 10, SHA256: "cut"}
+			snapshot := backend.ActivitySnapshot{CurrentState: "idle", ObservedAtMS: 500}
+			turn := history.TurnTiming{TurnID: "turn", StartedAtMS: 100, CompletedAtMS: 200}
+			if step.open {
+				state.Active, state.ActiveTurnID = true, turn.TurnID
+				snapshot.CurrentState, snapshot.CurrentTurnID = "working", turn.TurnID
+				turn.CompletedAtMS = 0
+			}
+			empty := snajpagentHistoryTiming{owner: owner, bound: snajpagentTeamStateCut(state),
+				activeTurn: state.ActiveTurnID, observedAt: time.UnixMilli(300)}
+			public := snajpagentPublicHistoryReader{executable: "/public-reader"}
+			proof := snajpagentMemberHistoryProof{display: public, files: snajpagentPublicHistoryFiles{configPath: "fixture"}}
+			if step.warmMember {
+				grant.memberTiming.selectDisplay(roster.Revision, scope, public)
+				grant.memberTiming.remember(roster.Revision, scope, snajpagentMemberHistorySample{timing: &empty, proof: proof})
+			}
+			sample := empty
+			sample.turn, sample.observedAt = turn, time.UnixMilli(400)
+			if step.agedEmpty {
+				sample.observedAt = empty.observedAt.Add(snajpagentTurnCountsMaxAge + time.Second)
+				snapshot.ObservedAtMS = sample.observedAt.UnixMilli() + 100
+			}
+			if step.counts {
+				sample.activity = history.TurnActivity{TurnID: turn.TurnID, ToolCalls: 2}
+			}
+			w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+			page := backend.TranscriptPage{Transcript: backend.Transcript{ThreadID: scope, Status: "unknown"}}
+			projection := &snajpagentMemberProjection{revision: roster.Revision, reader: public}
+			publish := func(w http.ResponseWriter) {
+				server.publishSnajpagentMemberPage(ctx, w, grant, address, page, context.Context.Err, nil, func() {
+					grant.memberTiming.remember(roster.Revision, scope, snajpagentMemberHistorySample{timing: &sample, proof: proof})
+				}, projection)
+			}
+			if step.failedFlush {
+				func() {
+					defer func() {
+						if recover() != http.ErrAbortHandler {
+							t.Error("failed flush did not abort publication")
+						}
+					}()
+					publish(&snajpagentTimingFailedFlush{w})
+				}()
+				if got := grant.memberTiming.load(roster.Revision, scope); got.timing != &empty {
+					t.Fatal("failed flush added new timing")
+				}
+				return
+			}
+			publish(w)
+			if w.Code != http.StatusOK || w.flushes != 1 || w.Header().Get(snajpagentPublicHistoryHeader) != snajpagentPublicHistoryVersion {
+				t.Fatal("qualified selected Newest did not flush")
+			}
+
+			// The selected Activity path uses the published sample before Team's cache preference.
+			selected := grant.memberTiming.load(roster.Revision, scope)
+			selectedActivity := snapshot
+			counts := selected.timing.apply(&selectedActivity, owner, state, selected.proof.matchesSelection(selected.display))
+			if step.open && (selectedActivity.StartedAtMS != 100 || (counts == snajpagentTurnCountsExact) != step.counts) ||
+				!step.open && selectedActivity.StateSinceMS != 200 {
+				t.Error("published timing did not reach selected Activity")
+			}
+			if step.advancing {
+				state.Sequence, state.End, state.SHA256 = 5, 12, "later cut"
+			}
+			if step.expired {
+				snapshot.ObservedAtMS += snajpagentTurnCountsMaxAge.Milliseconds()
+			}
+			if step.warmTeam {
+				emptyTeam := empty
+				emptyTeam.bound = snajpagentTeamStateCut(state)
+				grant.teamTiming.remember(roster.Revision, address, emptyTeam)
+			}
+			seat := snajpagentTeamSeatObservation{snapshot: snapshot, owner: owner, state: state}
+			timing, allowSampled, check := server.snajpagentTeamSeatTiming(op, grant, address, seat)
+			observed := snajpagentTeamObservedMetrics(snapshot, owner, state, timing, allowSampled)
+			if check == nil {
+				t.Error("selected sample lost its final source recheck")
+			} else {
+				rows := []teamActivity{{Address: address, State: "ready", Observed: observed}}
+				cached := []snajpagentTeamCachedTiming{{index: 0, seat: seat, timing: timing, checkSource: check}}
+				reply := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+				server.publishSnajpagentTeamActivity(ctx, reply, "scope", roster.Revision, rows, context.Context.Err, nil, cached)
+				var result struct{ Members []teamActivity }
+				if reply.Code != http.StatusOK || json.Unmarshal(reply.Body.Bytes(), &result) != nil || len(result.Members) != 1 {
+					t.Fatal("Team did not publish")
+				}
+				observed = result.Members[0].Observed
+			}
+			if observed.CurrentState != snapshot.CurrentState || (observed.StartedAtMS == 100) != (step.open && !step.expired) {
+				t.Error("Team lost the current state or open start")
+			}
+			if step.counts && !step.expired {
+				wantTurn := "last"
+				if step.open {
+					wantTurn = "current"
+				}
+				if observed.Sent == nil || *observed.Sent != 0 || observed.Tools == nil || *observed.Tools != 2 ||
+					observed.Turn != wantTurn || observed.Sampled != step.advancing {
+					t.Fatal("Team lost the proved count pair or its exact/sampled classification")
+				}
+			} else if observed.Sent != nil || observed.Tools != nil || observed.Turn != "" || observed.Sampled {
+				t.Fatal("Team supplied counts without a current proof")
+			}
+		})
+	}
+}
+
+type snajpagentTimingFailedFlush struct{ *protectedHistoryResponse }
+
+func (*snajpagentTimingFailedFlush) FlushError() error { return errors.New("fixture flush failure") }
+
 func TestSnajpagentTeamTimingKeepsLeadExactAcrossSourceSwitch(t *testing.T) {
 	op := &SnajpagentTeamScope{}
 	grant := &snajpagentHistoryGrant{ctx: t.Context()}
@@ -480,6 +627,93 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 	}
 }
 
+func TestSnajpagentTeamTimingPublicationKeepsPartialProof(t *testing.T) {
+	for _, step := range []struct {
+		name               string
+		startOnly, expired bool
+	}{
+		{name: "optional start only", startOnly: true},
+		{name: "optional counts only"},
+		{name: "selected start expired", expired: true},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			owner := ownerlaunch.Owner{SessionID: "member"}
+			seat := snajpagentTeamSeatObservation{
+				owner: owner, state: sessionview.State{Sequence: 4, End: 10, SHA256: "cut", Active: true, ActiveTurnID: "turn"},
+				snapshot: backend.ActivitySnapshot{CurrentState: "working", CurrentTurnID: "turn", ObservedAtMS: 200},
+				ready:    &teamruntime.SnajpagentReadyMember{Startup: &sessionview.StartupAnchor{}},
+			}
+			selected := snajpagentHistoryTiming{
+				owner: owner, bound: history.Watermark{Sequence: 3, End: 8, SHA256: "selected cut"},
+				activeTurn: "turn", observedAt: time.UnixMilli(190),
+				turn:     history.TurnTiming{TurnID: "turn", StartedAtMS: 100},
+				activity: history.TurnActivity{TurnID: "turn", Messages: 2},
+			}
+			final := seat.state
+			final.Sequence, final.End, final.SHA256 = 5, 12, "later cut"
+			finalTime := time.UnixMilli(250)
+			if step.expired {
+				finalTime = selected.observedAt.Add(snajpagentTurnCountsMaxAge + time.Millisecond)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			pinned, err := seat.atTimingState(final, finalTime)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := agentbackend.ConversationRef{Member: "implementer0"}
+			page := history.NativePage{Target: ref, Watermark: snajpagentTeamStateCut(final)}
+			wantMessages := 3
+			if step.startOnly {
+				page.Timing, wantMessages = selected.turn, 2
+			} else {
+				page.Activity = history.TurnActivity{TurnID: "turn", Messages: wantMessages}
+			}
+			source := protectedHistorySourceFunc(func(ctx context.Context, req history.PageRequest) (history.NativePage, error) {
+				if req.Target != ref || req.Watermark != page.Watermark || !req.Timing || !req.Activity {
+					t.Fatal("optional page did not request both fields for the exact cut")
+				}
+				return page, ctx.Err()
+			})
+			optional, err := readSnajpagentTeamTimingPage(ctx, source, ref, pinned, context.Context.Err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows := []teamActivity{{Address: "implementer0", State: "ready",
+				Observed: snajpagentTeamObservedMetrics(seat.snapshot, owner, seat.state, &selected, true)}}
+			var cache snajpagentTeamTimingCache
+			if got := cache.begin(4, rows, []snajpagentTeamSeatObservation{seat}); !slices.Equal(got, []int{0}) {
+				t.Fatal("the selected sample suppressed the optional exact read")
+			}
+			defer cache.end()
+			pending := []snajpagentTeamTimingPublication{{
+				index: 0, timing: optional, cache: &cache,
+				observe: func() (snajpagentTeamSeatObservation, error) { return seat.atTimingState(final, finalTime) },
+			}}
+			cached := []snajpagentTeamCachedTiming{{index: 0, seat: seat, timing: &selected, checkSource: func() bool { return true }}}
+			w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+			new(Server).publishSnajpagentTeamActivity(ctx, w, "scope", 4, rows, context.Context.Err, pending, cached)
+			var reply struct{ Members []teamActivity }
+			if w.Code != http.StatusOK || w.flushes != 1 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || len(reply.Members) != 1 {
+				t.Fatal("Team did not publish the optional sample")
+			}
+			got := reply.Members[0].Observed
+			wantStart := int64(100)
+			if step.expired {
+				wantStart = 0
+			}
+			if got == nil || got.CurrentState != "working" || got.ObservedAtMS != finalTime.UnixMilli() ||
+				got.StartedAtMS != wantStart || got.Sent == nil || *got.Sent != wantMessages ||
+				got.Tools == nil || *got.Tools != 0 || got.Turn != "current" || got.Sampled != step.startOnly {
+				t.Fatal("Team did not preserve qualified partial evidence at the final state")
+			}
+			if got := cache.load(4, rows[0].Address); got == nil || *got != optional {
+				t.Fatal("Team cached carried evidence as part of the exact optional read")
+			}
+		})
+	}
+}
+
 func TestSnajpagentTeamTimingPublicationRechecksCachedProof(t *testing.T) {
 	for _, outcome := range []string{"timeout", "turn drift", "goal drift", "switched to strict", "switched after optional proof"} {
 		t.Run(outcome, func(t *testing.T) {
@@ -524,7 +758,7 @@ func TestSnajpagentTeamTimingPublicationRechecksCachedProof(t *testing.T) {
 					t.Fatal("fixture did not have a usable cached public sample")
 				}
 				rows = append(rows, teamActivity{Address: address, State: "ready", Observed: observed})
-				cached = append(cached, snajpagentTeamCachedTiming{index: index, seat: seat, checkSource: checkSource})
+				cached = append(cached, snajpagentTeamCachedTiming{index: index, seat: seat, timing: timing, checkSource: checkSource})
 			}
 			pending := []snajpagentTeamTimingPublication{{index: 0, observe: func() (snajpagentTeamSeatObservation, error) {
 				switch outcome {

@@ -61,7 +61,7 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 		}
 		rows[index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, timing, allowSampled)
 		if checkSource != nil {
-			cached = append(cached, snajpagentTeamCachedTiming{index: index, seat: seat, checkSource: checkSource})
+			cached = append(cached, snajpagentTeamCachedTiming{index: index, seat: seat, timing: timing, checkSource: checkSource})
 		}
 	}
 
@@ -128,18 +128,20 @@ func sampleSnajpagentTeamTimings(batch context.Context, selected []int, read fun
 }
 
 type snajpagentTeamTimingPublication struct {
-	timing  snajpagentHistoryTiming
-	observe func() (snajpagentTeamSeatObservation, error)
-	seat    snajpagentTeamSeatObservation
-	index   int
-	cache   *snajpagentTeamTimingCache
-	valid   bool
-	drift   bool
+	timing   snajpagentHistoryTiming
+	selected *snajpagentHistoryTiming
+	observe  func() (snajpagentTeamSeatObservation, error)
+	seat     snajpagentTeamSeatObservation
+	index    int
+	cache    *snajpagentTeamTimingCache
+	valid    bool
+	drift    bool
 }
 
 type snajpagentTeamCachedTiming struct {
 	index       int
 	seat        snajpagentTeamSeatObservation
+	timing      *snajpagentHistoryTiming
 	checkSource func() bool
 }
 
@@ -165,15 +167,22 @@ func (s *Server) publishSnajpagentTeamActivity(ctx context.Context, w http.Respo
 			workers.Wait()
 			// A member History request can select a new source during the optional batch.
 			for _, prior := range cached {
-				if !prior.checkSource() {
+				current := prior.checkSource()
+				if !current {
 					seat := prior.seat
 					rows[prior.index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, nil, false)
-					for index := range pending {
-						if pending[index].index == prior.index {
-							pending[index].valid = false
-							break
-						}
+				}
+				for index := range pending {
+					sample := &pending[index]
+					if sample.index != prior.index {
+						continue
 					}
+					if current {
+						sample.selected = prior.timing
+					} else {
+						sample.valid = false
+					}
+					break
 				}
 			}
 			for _, sample := range pending {
@@ -181,7 +190,12 @@ func (s *Server) publishSnajpagentTeamActivity(ctx context.Context, w http.Respo
 					dropSnajpagentTeamTiming(&rows[sample.index])
 				} else if sample.valid {
 					seat := sample.seat
-					rows[sample.index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, &sample.timing, true)
+					observed := snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, &sample.timing, true)
+					if sample.selected != nil {
+						selected := snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, sample.selected, true)
+						fillSnajpagentTeamObservedMetrics(observed, selected, &sample.timing, sample.selected)
+					}
+					rows[sample.index].Observed = observed
 				}
 			}
 		}
@@ -192,6 +206,27 @@ func (s *Server) publishSnajpagentTeamActivity(ctx context.Context, w http.Respo
 				sample.cache.remember(revision, rows[sample.index].Address, sample.timing)
 			}
 		}
+	}
+}
+
+// Both projections used the final authenticated STATE, so a current count
+// pair and start refer to the same open turn. Idle evidence also needs the
+// same completed turn before it can fill another projection's gaps.
+func fillSnajpagentTeamObservedMetrics(observed, selected *teamObservedMetrics, currentTiming, selectedTiming *snajpagentHistoryTiming) {
+	if observed.StartedAtMS != 0 && selected.StartedAtMS != 0 && observed.StartedAtMS != selected.StartedAtMS ||
+		observed.Idle != nil && selected.Idle != nil &&
+			(*observed.Idle != *selected.Idle || currentTiming.turn != selectedTiming.turn) {
+		return
+	}
+	if observed.StartedAtMS == 0 {
+		observed.StartedAtMS = selected.StartedAtMS
+	}
+	if observed.Idle == nil {
+		observed.Idle = selected.Idle
+	}
+	if observed.Sent == nil {
+		observed.Sent, observed.Tools = selected.Sent, selected.Tools
+		observed.Turn, observed.Sampled = selected.Turn, selected.Sampled
 	}
 }
 
@@ -304,8 +339,15 @@ func (s *Server) snajpagentTeamSeatTiming(op *SnajpagentTeamScope, grant *snajpa
 	current := grant.memberTiming.load(revision, scope)
 	selected := current.timing != nil && current.proof.matchesSelection(current.display)
 	if team := grant.teamTiming.load(revision, address); team != nil && team.owner == seat.owner && team.bound == snajpagentTeamStateCut(seat.state) {
-		if !selected || current.timing.owner != seat.owner || current.timing.bound != team.bound || current.timing.activity.TurnID == "" {
+		if !selected || current.timing.owner != seat.owner {
 			return team, false, nil
+		}
+		if current.timing.bound != team.bound || current.timing.activity.TurnID == "" {
+			// A successful exact scan can still carry no timing or counts.
+			observed := snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, team, false)
+			if observed.StartedAtMS != 0 || observed.Idle != nil || observed.Sent != nil {
+				return team, false, nil
+			}
 		}
 	}
 	if !selected {
