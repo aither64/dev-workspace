@@ -656,6 +656,11 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal, r
 		pair.CheckDirectUpload = check(&allowUpload)
 	}
 	var proved snajpagentDirectFixture
+	reservedWire := make(chan string, 1)
+	var sendContacts int32 = 1
+	if paired {
+		sendContacts = 2
+	}
 	f.peer = func(w *initialInputWirePeer) error {
 		// Compare the native prompt against the catalog's actual frozen
 		// wire, with no second claim or re-render in the test.
@@ -667,13 +672,35 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal, r
 		if !strings.Contains(wire, path) || !strings.Contains(wire, file.Name) {
 			return fmt.Errorf("generated wire did not contain the exact file reference")
 		}
+		if paired {
+			if data, err := os.ReadFile(path); err != nil || string(data) != payload {
+				return fmt.Errorf("pending attachment did not contain the original bytes: %v", err)
+			}
+			if f.connects.Load() == 1 {
+				reservedWire <- wire
+				if err := w.exchange(initialInputFrame{"type": "reserve"},
+					initialInputFrame{"type": "error", "message": "session already has a controller or reservation"}); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			select {
+			case original := <-reservedWire:
+				if wire != original {
+					return errors.New("reservation recheck changed the original file wire")
+				}
+			default:
+				return errors.New("reservation recheck did not observe the original file wire")
+			}
+		}
 		expected := directAttachmentFixture(f, wire, path)
 		proved, err = expected.acceptWebSubmit(w)
 		return err // Close after the frame, leaving native delivery uncertain.
 	}
 	sent := post("", file.ID, false)
 	awaitInitialInputPeer(t, f.done)
-	if sent.Code != http.StatusConflict || proved.claim.RequestID == "" || f.pins.Load() != 1 || f.connects.Load() != 1 {
+	if sent.Code != http.StatusConflict || proved.claim.RequestID == "" || f.pins.Load() != sendContacts ||
+		f.connects.Load() != sendContacts || sent.Header().Get(snajpagentSendRenewalHeader) != "" {
 		t.Fatalf("file-only Send: %d %s", sent.Code, sent.Body)
 	}
 	if pairOriginal {
@@ -881,11 +908,11 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal, r
 		continuity.Store(false)
 	}
 	allowRecovery = false
-	if w := post("", file.ID, true); w.Code == http.StatusAccepted || f.connects.Load() != 1 {
+	if w := post("", file.ID, true); w.Code == http.StatusAccepted || f.connects.Load() != sendContacts {
 		t.Fatalf("withdrawn recovery: %d %s", w.Code, w.Body)
 	}
 	allowRecovery = true
-	if w := post("different caption", file.ID, true); w.Code == http.StatusAccepted || f.connects.Load() != 1 {
+	if w := post("different caption", file.ID, true); w.Code == http.StatusAccepted || f.connects.Load() != sendContacts {
 		t.Fatalf("changed caption recovered: %d %s", w.Code, w.Body)
 	}
 	receiptPeer := func(w *initialInputWirePeer) error {
@@ -902,7 +929,8 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal, r
 		f.peer = receiptPeer
 		sent := post("", file.ID, true)
 		awaitInitialInputPeer(t, f.done)
-		if sent.Code != http.StatusAccepted || !strings.Contains(sent.Body.String(), attempt) || f.pins.Load() != 1 || f.connects.Load() != 2 {
+		if sent.Code != http.StatusAccepted || !strings.Contains(sent.Body.String(), attempt) ||
+			f.pins.Load() != sendContacts || f.connects.Load() != sendContacts+1 {
 			t.Fatalf("passive attachment lookup: %d %s", sent.Code, sent.Body)
 		}
 	}
@@ -995,7 +1023,7 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal, r
 	checkRetainedReceipt := func(t *testing.T) {
 		t.Helper()
 		current, err := os.ReadFile(catalogPath)
-		if err != nil || !bytes.Equal(current, catalog) || !reflect.DeepEqual(loadReceipt(t), saved) || f.pins.Load() != 1 {
+		if err != nil || !bytes.Equal(current, catalog) || !reflect.DeepEqual(loadReceipt(t), saved) || f.pins.Load() != sendContacts {
 			t.Fatalf("receipt lookup changed the settled Direct or file claim: %v, pins=%d", err, f.pins.Load())
 		}
 	}
