@@ -1368,6 +1368,9 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		s.setSnajpagentLifecyclePage(ctx, &data, summary)
 	}
 	data.ProtectedOriginalPrevious = directKey != "" && originalSnajpagentPreviousPrimary(installed, lead.custody)
+	data.ProtectedSendLookupRenewal = member == "" && data.ProtectedComposer && data.ProtectedSend &&
+		s.snajpagentSendRenewalWriter(lead) && installed.CheckOperator(ctx) == nil &&
+		s.checkSnajpagentLeadSend(ctx, scope, lead) == nil
 	data.ProtectedContinuity = snajpagentLandingContinuity(grant.audience, &data)
 	s.render(transport, "session", data)
 	transport.finish()

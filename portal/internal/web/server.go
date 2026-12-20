@@ -331,6 +331,7 @@ type pageData struct {
 	ConversationScope            string
 	ProtectedContinuity          string
 	ProtectedOriginalPrevious    bool
+	ProtectedSendLookupRenewal   bool
 	protectedTeamContinuity      string
 	CommunicationScope           string
 	HasConversation              bool

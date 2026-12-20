@@ -249,8 +249,11 @@ func TestProtectedComposerBrowser(t *testing.T) {
 		t.Skip("set PORTAL_BROWSER_TEST=1 to run mounted protected composer")
 	}
 	for _, scenario := range []string{
-		"composer", "public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "member",
+		"composer", "public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "automatic-send", "member",
 		"member-irc", "irc-lookup", "member-direct", "member-caption", "tabs", "whole-fork", "peer-status",
+		"automatic-send-manual-first", "automatic-send-retained-steer",
+		"automatic-send-denied-401", "automatic-send-denied-403", "automatic-send-denied-404", "automatic-send-denied-owner",
+		"automatic-send-member-lead", "automatic-send-member-lead-retained", "automatic-send-denied-capability",
 	} {
 		t.Run(scenario, func(t *testing.T) { testProtectedComposerBrowser(t, scenario) })
 	}
@@ -272,7 +275,11 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	installed := f.server.config.SnajpagentNew
 	installed.ManagedSessionV1 = true
 	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
+	if scenario == "renewable-fifo" {
+		enableSnajpagentSendLookupRenewal(f, true)
+	}
 	portal := f.server.Handler()
+	memberLead := strings.HasPrefix(scenario, "automatic-send-member-lead")
 	web.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if scenario == "composer" && r.URL.Path == "/fixture/ordinary-composer" {
 			f.server.render(w, "session", pageData{
@@ -283,7 +290,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			return
 		}
 		if (scenario == "member" || scenario == "member-irc" || scenario == "member-direct" || scenario == "member-caption" || scenario == "tabs" ||
-			scenario == "whole-fork" || scenario == "peer-status" || scenario == "tool-details" || scenario == "irc-lookup") && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
+			scenario == "whole-fork" || scenario == "peer-status" || scenario == "tool-details" || scenario == "irc-lookup" || memberLead) && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
 			team := &teamManagementView{Rows: []teamMemberView{
 				{Address: "lead", State: "ready", StateLabel: "ready"},
 				{Address: "implementer0", State: "ready", StateLabel: "ready", ProtectedHistory: true, Scope: strings.Repeat("a", 64)},
@@ -318,6 +325,11 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 					data.TeamIRCLookupGeneration = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 					data.TeamIRCLookupMember = "implementer0"
 				}
+			}
+			if memberLead {
+				data.SelectedMember = r.URL.Query().Get("member")
+				data.ProtectedContinuity = strings.Repeat("b", 64)
+				data.ProtectedSendLookupRenewal = data.SelectedMember == "" && scenario == "automatic-send-member-lead"
 			}
 			f.server.render(w, "session", data)
 			return
@@ -1194,6 +1206,12 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		if heldActivity.Code != http.StatusOK || heldActivity.Header().Get(snajpagentQueueFrontierHeader) != "" ||
 			!messageDigestPattern.MatchString(initialSteer) || heldActivity.Header().Get(snajpagentSteerFrontierHeader) != initialSteer {
 			t.Fatalf("retained activity queue/Steer offers = %d %v", heldActivity.Code, heldActivity.Header())
+		}
+		retainedLanding := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+		if retainedLanding.Code != http.StatusOK ||
+			!strings.Contains(retainedLanding.Body.String(), "data-protected-composer") ||
+			strings.Contains(retainedLanding.Body.String(), "data-send-lookup-renewal") {
+			t.Fatalf("retained writer should offer manual recovery only: HTTP %d", retainedLanding.Code)
 		}
 		originalAttempt := attempt
 		attempt = "e3a5e166-6ead-48f0-bc21-ff1996977b20"

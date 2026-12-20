@@ -33,7 +33,7 @@ test("protected composer checks the original delivery once and fences its result
   const receipt = attempt => ({clientUserMessageId: id, turnId: attempt.turn || "", steered: Boolean(attempt.turn)});
   function mount({saved = null, visible = true, steer = false, values = new Map(), issued = new Map(), accepted = new Map(),
     failPromotion = false, failAfterMove = false, failAccepted = false, failIssueRemoval = false, draft = saved ? "" : message,
-    binding, originalD = false, reload = false, opener = null} = {}) {
+    binding, originalD = false, renewal = false, reload = false, opener = null} = {}) {
     const textarea = Object.assign(new EventTarget(), {maxLength: 100, value: draft});
     const form = Object.assign(new EventTarget(), {elements: {message: textarea}, querySelector: () => null});
     const check = new EventTarget(), send = new EventTarget();
@@ -70,7 +70,7 @@ test("protected composer checks the original delivery once and fences its result
       selector === "[data-protected-queue-mutation], [data-protected-plan-mutation]" ? mutations : []};
     const composer = mountProtectedDirectComposer({page, browser, client, assets, key: scope,
       currentScope: () => visible && activeScope, ownsScope: () => activeScope, frontier: () => frontier,
-      ordinaryFrontier: () => "",
+      ordinaryFrontier: () => "", canRenew: () => Boolean(binding && renewal),
       composerOffers: () => steer ? {steer: selection, turn} : {}, consume() {}, refresh: (...args) => refreshes.push(args)});
     t.after(() => {activeScope = false; composer.pause();});
     return {textarea, form, check, notice, mutations, requests, refreshes, composer, store,
@@ -94,6 +94,9 @@ test("protected composer checks the original delivery once and fences its result
     f.textarea.dispatchEvent(new Event("input"));
     original.reject(new TypeError("dispatch response lost"));
     await tick();
+    assert.equal(f.requests.length, 1, "without a renewal capability the original is checked manually");
+    assert.equal(f.check.hidden, false);
+    f.check.dispatchEvent(new Event("click"));
     assert.equal(f.requests.length, 2);
     sameLookup(original, f.requests[1]);
     for (let i = 0; i < 10; i++) f.composer.update();
@@ -104,12 +107,14 @@ test("protected composer checks the original delivery once and fences its result
     assert.equal(f.saved().id, id, "accepted input stays lookup-only until visible");
     assert.equal(f.textarea.value, message, "an equal-text edit is still a newer draft");
     assert.equal(f.uuidCalls(), 1);
-    assert.equal(f.refreshes.length, 1);
+    assert.equal(f.refreshes.length, 2);
   }
   const ambiguous = mount();
   ambiguous.form.dispatchEvent(new Event("submit", {cancelable: true}));
   ambiguous.requests[0].reject(new TypeError("original response lost"));
   await tick();
+  assert.equal(ambiguous.requests.length, 1);
+  ambiguous.check.dispatchEvent(new Event("click"));
   sameLookup(ambiguous.requests[0], ambiguous.requests[1]);
   ambiguous.requests[1].reject(new TypeError("lookup response lost"));
   await tick();
@@ -170,19 +175,27 @@ test("protected composer checks the original delivery once and fences its result
   restoredSkip.check.dispatchEvent(new Event("click"));
   assert.deepEqual(restoredSkip.requests[0].body, {message, clientUserMessageId: id, retry: true});
 
-  for (const [reload, originalD, opener, issuedFirst, count] of [
-    [true, true, null, false, 1], [true, false, null, false, 0], [false, true, {}, false, 0],
-    [true, true, {}, false, 0], [true, true, null, true, 0],
+  for (const [reload, originalD, renewal, opener, issuedFirst, count] of [
+    [true, true, true, null, false, 1], [true, false, true, null, false, 0], [false, true, true, {}, false, 0],
+    [true, true, true, {}, false, 0], [true, true, true, null, true, 0], [true, true, false, null, false, 0],
   ]) {
     const entry = {...inert, id, message};
     const order = new Map([[orderKey, JSON.stringify({schema: 1, entries: [entry]})]]);
     const issued = new Map(issuedFirst ? [[id, saved]] : []);
-    const existing = mount({values: order, issued, draft: "", binding: "f".repeat(64), reload, originalD, opener});
+    const existing = mount({values: order, issued, draft: "", binding: "f".repeat(64), reload, originalD, renewal, opener});
     await tick();
-    assert.equal(existing.requests.length, count);
+    const fresh = existing.requests.filter(request => request.body.retry === false);
+    assert.equal(fresh.length, count);
+    if (issuedFirst) {
+      // Reload may already have started the passive lookup of the issued row.
+      for (const {body, headers} of existing.requests) {
+        assert.deepEqual(body, {message, clientUserMessageId: id, retry: true});
+        assert.equal(headers["X-Workspace-Send-Renewal"], "1");
+      }
+    } else assert.equal(existing.requests.length, count);
     if (count) {
-      assert.deepEqual(existing.requests[0].body, {message, clientUserMessageId: id, retry: false});
-      existing.requests[0].resolve(receipt(saved));
+      assert.deepEqual(fresh[0].body, {message, clientUserMessageId: id, retry: false});
+      fresh[0].resolve(receipt(saved));
       await tick();
     }
   }
