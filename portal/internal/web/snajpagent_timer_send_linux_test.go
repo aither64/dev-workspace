@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -354,6 +356,171 @@ func TestSnajpagentFreshPrimaryDirectHTTPUsesNativeTimerAdmission(t *testing.T) 
 			return fmt.Errorf("fresh primary Direct receipt was not retained: %v", err)
 		}
 		return nil
+	})
+}
+
+func TestSnajpagentHeldDirectTimerOfferUsesSnapshot(t *testing.T) {
+	f := retainedFullComposerFixture(t)
+	installed := f.server.config.SnajpagentNew
+	installed.PreviousPrimaryWriter = installed.PairedWriter
+	var operatorLost atomic.Bool
+	installed.CheckOperator = func(ctx context.Context) error {
+		if operatorLost.Load() {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: t.TempDir(), Check: func(ctx context.Context) error { return ctx.Err() }}
+	installed.SupportsHistoryTimerWakes = func(string) bool { return true }
+	runtime := f.server.snajpagentHistory
+	services := runtime.services.protected
+	services.turns = true
+	var moved atomic.Bool
+	f.observeState = func(state *sessionview.State) {
+		state.ActiveGoals.GoalSetRevision = 17 // One Blocked goal, zero active.
+		state.SettingsRevision = planDigest("fixed gateway settings")
+		if moved.Load() {
+			state.Sequence++
+		}
+	}
+	landing := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+	f.grant, _ = runtime.observedHistoryGrant(f.audience.receipt)
+	if landing.Code != http.StatusOK || f.grant == nil {
+		t.Fatalf("timer landing: HTTP %d", landing.Code)
+	}
+	scope := f.grant.scope
+	f.grant.publicReader.Store(snajpagentStrictHistorySelection)
+	firstOffer := f.newestFrontier(t, scope)
+	original := history.Watermark(f.directFixture(directHTTPText).intent.Frontier)
+	f.grant.directTimerWait.Store(&original)
+	unchanged := f.mountedRequest(t, f.path, scope, nil)
+	if unchanged.Code != http.StatusOK || unchanged.Header().Get(snajpagentSendFrontierHeader) != "" ||
+		f.grant.directTimerWait.Load() != &original {
+		t.Fatal("an unchanged cut released the timer hold")
+	}
+	f.checkpoint.Store(true) // The timer fired and its turn settled at a newer cut.
+	cut := f.directFixture(directHTTPText).intent.Frontier
+	rearmed := history.Watermark{Sequence: cut.Sequence + 1, End: cut.End + 64, SHA256: planDigest("rearmed cut")}
+	open := services.open
+	services.open = func(ctx context.Context, pool *history.HelperPool, req snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
+		pin, err := open(ctx, pool, req)
+		pin.idlePin = &ownerlaunch.JournalPin{}
+		pin.snapshot.Dotdir, pin.snapshot.Executable = req.dotdir, req.executable
+		return pin, err
+	}
+	scans := 0
+	mode := ""
+	services.openReader = func(ctx context.Context, _ string) (string, error) {
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 2*time.Second {
+			// Model long-history proof work exceeding the held-offer budget.
+			scans++
+			if mode == "rearmed" {
+				<-ctx.Done()
+				return "", ctx.Err()
+			}
+			return "", history.ErrProtectedUnsupported
+		}
+		return "/synthetic-reader", nil
+	}
+	var done <-chan error
+	var cancel context.CancelFunc
+	f.native.connect = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (*sessionview.Client, func(context.Context) error, error) {
+		if owner != f.host.owner || !strings.HasSuffix(executable, "/bin/snajpagent") ||
+			!strings.HasSuffix(dotdir, "/members/lead/dotdir") || group == "" {
+			return nil, nil, sessionview.ErrIdentity
+		}
+		id := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
+		var socket string
+		socket, done = startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+			features := []string{"observe", sessionview.GoalReadCapability, sessionview.GoalMutateCapability, sessionview.GoalPolicyCapability}
+			if mode != "unsupported" {
+				features = append(features, sessionview.SnapshotReadyCapability)
+			}
+			if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
+				"type": "capabilities", "version": 1, "session": id.SessionID, "instance": id.InstanceID,
+				"features": features,
+			}); err != nil {
+				return err
+			}
+			if mode == "unsupported" {
+				return w.closed()
+			}
+			bound := initialInputFrame{"seq": cut.Sequence, "end": cut.End, "sha256": cut.SHA256}
+			query := initialInputFrame{"type": "snapshot_ready", "session": id.SessionID, "instance": id.InstanceID,
+				"watermark": bound, "goal_set_revision": 17}
+			reply := initialInputFrame{"type": "snapshot_ready", "status": "ok", "session": id.SessionID,
+				"instance": id.InstanceID, "watermark": bound, "goal_set_revision": 17}
+			switch mode {
+			case "rearmed":
+				reply = initialInputFrame{"type": "snapshot_ready", "status": "busy"}
+			case "stale_cut":
+				reply["watermark"] = original
+			case "wrong_owner":
+				reply["instance"] = strings.Repeat("a", 32)
+			case "changed_cut":
+				moved.Store(true)
+			}
+			if err := w.exchange(query, reply); err != nil {
+				return err
+			}
+			return w.closed()
+		})
+		client, err := sessionview.Dial(ctx, socket, id)
+		return client, func(ctx context.Context) error {
+			switch mode {
+			case "canceled":
+				cancel()
+			case "operator_withdrawn":
+				operatorLost.Store(true)
+			case "hold_replaced":
+				f.grant.directTimerWait.Store(&rearmed)
+			}
+			return ctx.Err()
+		}, err
+	}
+	for _, tc := range []struct {
+		mode  string
+		scans int
+	}{
+		{"settled", 0}, {"rearmed", 1}, {"unsupported", 1}, {"stale_cut", 0}, {"wrong_owner", 0},
+		{"changed_cut", 0}, {"canceled", 0}, {"operator_withdrawn", 0}, {"hold_replaced", 0},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			mode, scans, done = tc.mode, 0, nil
+			moved.Store(false)
+			operatorLost.Store(false)
+			f.grant.directTimerWait.Store(&original)
+			var ctx context.Context
+			ctx, cancel = context.WithCancel(t.Context())
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, f.config.BaseURL+f.path, nil)
+			req.Header.Set(snajpagentConversationScopeHeader, scope)
+			response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+			aborted := recordProtectedHistoryAbort(f.server.Handler(), response, req)
+			cancel()
+			if done != nil {
+				awaitInitialInputPeer(t, done)
+			}
+			wantHold := &original
+			if mode == "settled" {
+				wantHold = nil
+			} else if mode == "hold_replaced" {
+				wantHold = &rearmed
+			}
+			offer := response.Header().Get(snajpagentSendFrontierHeader)
+			if aborted != (mode == "canceled") || (aborted && response.Body.Len() != 0) || (!aborted && response.Code != http.StatusOK) ||
+				(offer != "") != (wantHold == nil) || offer == firstOffer ||
+				f.grant.directTimerWait.Load() != wantHold || done == nil || scans != tc.scans {
+				t.Fatalf("timer offer: HTTP %d, offered=%t, held=%t, native proof attempted=%t, slow fallback=%d",
+					response.Code, offer != "", f.grant.directTimerWait.Load() != nil, done != nil, scans)
+			}
+		})
+	}
+	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+		key := f.directFixture(directHTTPText).key()
+		if _, err := store.Load(t.Context(), key); !errors.Is(err, inputdelivery.ErrNotFound) {
+			return fmt.Errorf("passive timer proof left a Direct claim: %v", err)
+		}
+		return requireSnajpagentComposerKeyMiss(t.Context(), store, key)
 	})
 }
 

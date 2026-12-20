@@ -2768,7 +2768,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state) == nil {
 			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state, stopCut.OperationID, lead.binding.Revision)
 		}
-		if frontier != "" && s.holdSnajpagentTimerOffer(ctx, grant, lead, pinned) {
+		if frontier != "" && s.holdSnajpagentTimerOffer(ctx, grant, lead, pinned, state, group) {
 			frontier = ""
 		}
 		var ordinaryFrontier string

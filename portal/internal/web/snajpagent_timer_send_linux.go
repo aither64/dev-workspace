@@ -8,6 +8,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -171,16 +172,23 @@ func (op *snajpagentWebDirect) waitDirectForTimer(bound history.Watermark, obser
 
 // Once a waiting send has seen an authenticated timer, a newer frontier alone
 // cannot unblock it. Reuse the same result at an unchanged cut. Only a proved
-// absence at a changed, idle cut releases the existing FIFO.
+// absence at a strictly newer, idle cut releases the existing FIFO.
 func (s *Server) holdSnajpagentTimerOffer(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
-	pinned snajpagentPinnedHistory,
+	pinned snajpagentPinnedHistory, state sessionview.State, group string,
 ) bool {
-	if !s.config.SnajpagentNew.waitsForDirectTimer(lead.custody.Spec.Descriptor.AppStorePath) {
+	installed := s.config.SnajpagentNew
+	if !installed.waitsForDirectTimer(lead.custody.Spec.Descriptor.AppStorePath) {
 		return false
 	}
 	return grant.holdDirectForTimer(pinned.bound, func() (time.Time, error) {
 		wait, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
+		if originalSnajpagentPreviousPrimary(installed, lead.custody) && s.snajpagentTimerLeadScope(lead) {
+			proved, err := s.proveSnajpagentTimerOfferSnapshot(wait, lead, pinned, state, group)
+			if proved || err != nil {
+				return time.Time{}, err
+			}
+		}
 		store, err := s.openSnajpagentDisplayStore(wait, grant)
 		if err != nil {
 			return time.Time{}, err
@@ -188,6 +196,39 @@ func (s *Server) holdSnajpagentTimerOffer(ctx context.Context, grant *snajpagent
 		defer store.Close(context.WithoutCancel(ctx))
 		return s.proveSnajpagentFutureTimer(wait, grant, lead, pinned, store, false)
 	})
+}
+
+func (s *Server) proveSnajpagentTimerOfferSnapshot(ctx context.Context, lead *snajpagentHistoryLead,
+	pinned snajpagentPinnedHistory, offered sessionview.State, group string,
+) (bool, error) {
+	snapshot := pinned.snapshot
+	owner := lead.custody.Owner
+	identity := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
+	bound := sessionview.DirectWatermark(pinned.bound)
+	checkOperator := s.config.SnajpagentNew.CheckOperator
+	if checkOperator == nil || checkOperator(ctx) != nil || pinned.active || pinned.idlePin == nil || pinned.observe == nil ||
+		snapshot.Owner != owner || snapshot.Sequence != bound.Sequence || snapshot.End != bound.End || snapshot.SHA256 != bound.SHA256 ||
+		!snajpagentDirectIdle(offered, bound, identity) {
+		return false, sessionlaunch.ErrHeld
+	}
+	connect := ownerlaunch.ConnectView
+	if direct := s.snajpagentHistory.services.protected.direct; direct != nil && direct.connect != nil {
+		connect = direct.connect
+	}
+	client, peer, err := connect(ctx, snapshot.Dotdir, snapshot.Executable, owner, group)
+	if err != nil {
+		return false, err
+	}
+	defer client.Close()
+	proved, err := snajpagentDirectSnapshotExcludesTimers(ctx, client, bound, offered.ActiveGoals.GoalSetRevision)
+	if !proved {
+		return false, err
+	}
+	current, err := pinned.observe(ctx)
+	if err != nil || current != offered || peer(ctx) != nil || checkOperator(ctx) != nil {
+		return false, sessionlaunch.ErrHeld
+	}
+	return true, ctx.Err()
 }
 
 func (grant *snajpagentHistoryGrant) holdDirectForTimer(bound history.Watermark, observe func() (time.Time, error)) bool {
