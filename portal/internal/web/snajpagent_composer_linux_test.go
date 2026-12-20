@@ -675,7 +675,7 @@ func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
 	return f
 }
 
-func retainedFullComposerFixtureWithConfig(t *testing.T) (*protectedDirectHTTPFixture, []byte) {
+func retainedFullComposerFixtureWithConfig(t *testing.T, extraModels ...string) (*protectedDirectHTTPFixture, []byte) {
 	t.Helper()
 	peer := newSnajpagentCompositionPeer()
 	peer.launchAppStorePath = t.TempDir()
@@ -704,6 +704,9 @@ func retainedFullComposerFixtureWithConfig(t *testing.T) (*protectedDirectHTTPFi
 		}
 		config.GatewayExactTokenCountOff = true
 		menu = fullFallbackTestMenu(config, gateway.ID)
+		for _, name := range extraModels {
+			menu.Profiles[0].Models = append(menu.Profiles[0].Models, providerconfig.LaunchModel{ID: name, Efforts: []string{"high", "xhigh"}})
+		}
 		ini, err := prepareSnajpagentLeadConfig(config, receipt.Snajpagent, &menu)
 		if err != nil {
 			t.Fatal(err)

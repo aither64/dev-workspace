@@ -3,10 +3,23 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"golang.org/x/sys/unix"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -139,4 +152,380 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 		f.host.hostInspects.Load() != hostInspects || f.host.inspections.Load() != workerInspects {
 		t.Fatal("intake or status performed a native readiness, History, or controller operation")
 	}
+}
+
+func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
+	for _, outcome := range []string{"same settings", "settings superseded", "Stop superseded"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx := t.Context()
+			const changedModel = "gpt-6-durable-fixture"
+			f, _ := retainedFullComposerFixtureWithConfig(t, changedModel)
+			s := f.server
+			installed := s.config.SnajpagentNew
+			installed.DurableSend = true
+			installed.PairedWriter.AllowsDirectReadmission = true
+			operator := true
+			var operatorCalls atomic.Int32
+			installed.CheckOperator = func(ctx context.Context) error {
+				operatorCalls.Add(1)
+				if !operator {
+					return sessionlaunch.ErrHeld
+				}
+				return ctx.Err()
+			}
+			// Hold dispatch during the ACK and exercise restart discovery without
+			// borrowing the old grant or issuing any subsequent browser request.
+			s.snajpagentDurableSendWake = make(chan struct{}, 1)
+			scope := f.audience.receipt
+			teams, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bindings := session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}
+			original, err := bindings.LoadRetained(scope.Slug)
+			if err != nil {
+				t.Fatal(err)
+			}
+			member := teamruntime.SnajpagentRosterMember{
+				Selection: teamruntime.MemberSpec{Role: "implementer", Address: "implementer0", Model: "gpt-6",
+					Effort: "high", Behavior: "implementer", Access: "workspace_write"},
+				AddID: "12345678-1234-4234-8234-123456789abc", Incarnation: planDigest("fixture seat"), AddedAt: time.Now().UTC(),
+				PriorBindingRevision: original.Revision, GrantDigest: planDigest("fixture grant"), CatalogDigest: planDigest("fixture catalog"),
+				PackageRoot: s.config.PackageRoot, ExecutionAccess: "full_access", ToolPolicyDigest: planDigest("fixture tool policy"),
+				ConfigDigest: planDigest("fixture member config"),
+			}
+			added := teamruntime.NewSnajpagentRoster(original)
+			added.Revision, added.Members = 1, []teamruntime.SnajpagentRosterMember{member}
+			func() {
+				runtime, err := session.LockRuntimeExclusiveContext(ctx, s.config.AuthorityDir, scope.Slug)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer runtime.Close()
+				unlock, err := teams.LockOperation(ctx, scope.Slug)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unlock()
+				check := func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+					if ref != added.Scope() || id != original.CreationReceiptID {
+						return sessionlaunch.ErrConflict
+					}
+					return ctx.Err()
+				}
+				if err := teams.CompleteSnajpagentRoster(ctx, bindings, original, nil, added, check,
+					func(ctx context.Context, _ teamruntime.SnajpagentRosterMember) error { return ctx.Err() }); err != nil {
+					t.Fatal(err)
+				}
+			}()
+
+			lead, err := s.openProtectedHistoryLead(ctx, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
+			if !lead.teamHeld || lead.binding.Revision != 4 || lead.originalBinding.Revision != 3 ||
+				!lead.custody.Spec.Worker.FixedPrimarySelection || lead.receipt.Request.Team == nil {
+				t.Fatal("fixture did not bind Full under different original and current Team revisions")
+			}
+			initial := sessionview.PrimarySettings{Provider: lead.selection.Provider, Model: lead.selection.Model, Effort: lead.selection.Effort}
+			current := initial
+			current.Model = changedModel
+			wire := f.directFixture(directHTTPText)
+			selectionScope := primaryselection.Scope{
+				Session: ref.Session, DeletionEpoch: lead.audience.deletionEpoch, ReceiptID: lead.receipt.ReceiptID,
+				ReceiptSHA256: lead.audience.receiptSHA256, LeadIncarnation: ref.Incarnation,
+				NativeSessionID: owner.SessionID, BindingRevision: lead.originalBinding.Revision,
+			}
+			origin := primaryselection.Origin{
+				Package: lead.custody.Spec.Descriptor.AppStorePath, Invocation: lead.custody.Running.InvocationRef,
+				MainPID: lead.custody.Running.MainPID, Supervisor: lead.custody.Supervisor.WorkerHost(), Worker: lead.custody.Worker, Owner: owner,
+			}
+			hostProvider := lead.selection.HostProvider
+			lead.release()
+
+			const firstSelection = "8dd243a3-083d-4c54-ba42-eb5334a289eb"
+			firstRevision := planDigest("first persisted selection")
+			currentRevision := planDigest("current live selection")
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				if err := store.InitializeIntake(ctx); err != nil {
+					return err
+				}
+				return seedJoinedFullSelection(ctx, store, selectionScope, origin, hostProvider,
+					firstSelection, initial, current, firstRevision, currentRevision, 8)
+			})
+
+			landing := f.mountedRequest(t, "/"+scope.Slug+"/", "", nil)
+			grant, _ := s.snajpagentHistory.observedHistoryGrant(scope)
+			if grant == nil || landing.Code != http.StatusOK || !strings.Contains(landing.Body.String(), "data-durable-delivery") {
+				t.Fatalf("durable Full landing status %d, advertised=%t", landing.Code, strings.Contains(landing.Body.String(), "data-durable-delivery"))
+			}
+			call := func(method, suffix, body string) *protectedHistoryResponse {
+				t.Helper()
+				request := httptest.NewRequestWithContext(ctx, method,
+					f.config.BaseURL+"/codex/conversations/"+scope.Slug+"/deliveries"+suffix, strings.NewReader(body))
+				request.Header.Set("Origin", f.config.BaseURL)
+				request.Header.Set(snajpagentConversationScopeHeader, grant.scope)
+				if method != http.MethodPost {
+					request.Body = http.NoBody
+				}
+				response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+				s.Handler().ServeHTTP(&protectedDirectHTTPResponse{response}, request)
+				return response
+			}
+			var collection backend.DeliveryCollectionV2
+			res := call(http.MethodGet, "", "")
+			if err := json.Unmarshal(res.Body.Bytes(), &collection); err != nil || res.Code != http.StatusOK || !collection.CanEnqueue {
+				t.Fatalf("Full intake collection = %d, %s", res.Code, res.Body)
+			}
+			request, err := json.Marshal(backend.DeliveryRequestV2{
+				Version: 2, ClientUserMessageID: directHTTPBrowserID, Mode: backend.DeliverySend,
+				Message: directHTTPText, Selection: collection.Selection,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ack backend.DeliveryStatusV2
+			res = call(http.MethodPost, "", string(request))
+			if err := json.Unmarshal(res.Body.Bytes(), &ack); err != nil || res.Code != http.StatusAccepted ||
+				ack.State != backend.DeliveryQueued || ack.Receipt != nil || f.pins.Load() != 0 || f.connects.Load() != 0 {
+				t.Fatalf("POST did not acknowledge waiting before native work = %d, %s", res.Code, res.Body)
+			}
+			key := inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ID: directHTTPBrowserID}
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				row, err := store.LoadIntake(ctx, key)
+				if err != nil || row.Destination.BindingRevision != original.Revision || row.Attempt != 0 {
+					return fmt.Errorf("HTTP saved the wrong binding or linked native work early: %v", err)
+				}
+				return nil
+			})
+			if outcome == "settings superseded" {
+				next := current
+				next.Effort = "xhigh"
+				f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+					return seedJoinedFullSelection(ctx, store, selectionScope, origin, hostProvider,
+						"1151df8d-9095-41a7-9657-4e51d39f0246", current, next, currentRevision, planDigest("later settings"), 10)
+				})
+				current = next
+			}
+			if outcome == "Stop superseded" {
+				store := stop.Store{Root: f.config.UserStateRoot}
+				dir, err := store.RetainedDirectory(ref)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				path := writeDeliveryClaimStop(t, deliveryClaimFixture{server: s, stopDir: dir, claim: wire.claim}, true)
+				saved, err := store.Load(ref)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bound := stop.Bound(wire.intent.Frontier)
+				saved.Initial, saved.FinalIdle, saved.Pause.Receipt.Watermark = bound, bound, bound
+				raw, err := json.Marshal(saved)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			s.snajpagentHistory.retireHistoryGrant(grant)
+			operator = false
+			previousOperatorCalls := operatorCalls.Load()
+			teamsConfig := s.installedTeams
+			f.reopenPaired(t, GatewayTurnsWrite)
+			s = f.server
+			s.installedTeams, s.config.SnajpagentNew = teamsConfig, installed
+			var auth unix.Stat_t
+			if err := unix.Lstat(installed.AuthDirectory, &auth); err != nil {
+				t.Fatal(err)
+			}
+			f.native.pin = func(ctx context.Context, dotdir, executable string, currentOwner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
+				f.pins.Add(1)
+				pin, err := f.config.SnajpagentHistory.protected.open(ctx, nil, snajpagentProtectedSourceRequest{
+					dotdir: dotdir, executable: executable, cgroup: group, owner: currentOwner, ref: ref,
+					initialID: f.initialID, initialSequence: f.initialSeq, paging: true,
+				})
+				if err != nil {
+					return snajpagentDirectPin{}, err
+				}
+				observe := func(ctx context.Context) (sessionview.State, error) {
+					state, err := pin.observe(ctx)
+					state.Provider, state.Model, state.Effort = current.Provider, current.Model, current.Effort
+					state.SettingsRevision = currentRevision
+					state.AuthDirectory = sessionview.ManagedAuthDirectory{Device: uint64(auth.Dev), Inode: auth.Ino}
+					return state, err
+				}
+				state, err := observe(ctx)
+				if err != nil {
+					pin.close()
+					return snajpagentDirectPin{}, err
+				}
+				return snajpagentDirectPin{snapshot: pin.snapshot, initial: state, observe: observe, close: pin.close}, nil
+			}
+			var submitted atomic.Int32
+			var peerError atomic.Pointer[error]
+			f.native.connect = func(ctx context.Context, _, _ string, got ownerlaunch.Owner, _ string) (*sessionview.Client, func(context.Context) error, error) {
+				f.connects.Add(1)
+				if outcome != "same settings" || got != owner {
+					return nil, nil, errors.New("retired or mismatched Full admission reached native")
+				}
+				identity := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
+				run := func(w *initialInputWirePeer) error {
+					features := []string{"observe", "control", "receipts", sessionview.DirectSubmitCapability}
+					if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
+						"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID, "features": features,
+					}); err != nil {
+						return err
+					}
+					bound := wire.intent.Frontier
+					if err := w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
+						"schema": 4, "seq": bound.Sequence, "end": bound.End, "sha256": bound.SHA256,
+						"active": false, "managed_new_off_v1": 1, "provider": current.Provider, "model": current.Model,
+						"effort": current.Effort, "service_tier": "", "settings_revision": currentRevision,
+						"managed_auth_directory_v1": initialInputFrame{"dev": fmt.Sprint(auth.Dev), "ino": fmt.Sprint(auth.Ino)},
+					}}); err != nil {
+						return err
+					}
+					proved, err := acceptDurableWorkerDirect(w, wire)
+					if err != nil {
+						return err
+					}
+					submitted.Add(1)
+					if err := w.reply(proved.reply(sessionview.Committed, bound.Sequence+1, "input_received")); err != nil {
+						return err
+					}
+					return w.closed()
+				}
+				socket, _ := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+					err := run(w)
+					if err != nil {
+						peerError.Store(&err)
+					}
+					return err
+				})
+				client, err := sessionview.Dial(ctx, socket, identity)
+				return client, context.Context.Err, err
+			}
+			if err := s.startSnajpagentDurableSend(ctx); err != nil {
+				t.Fatal(err)
+			}
+			want, effects := inputdelivery.ManagedIntakeNotSent, int32(0)
+			if outcome == "same settings" {
+				want, effects = inputdelivery.ManagedIntakeSent, 1
+			}
+			waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				for waitCtx.Err() == nil {
+					if peerErr := peerError.Load(); peerErr != nil {
+						return *peerErr
+					}
+					row, err := store.LoadIntake(waitCtx, key)
+					if err != nil {
+						return err
+					}
+					if row.State == want {
+						if row.Attempt != int64(effects) {
+							return errors.New("unexpected number of native claims")
+						}
+						if effects != 0 {
+							native, err := store.Load(waitCtx, row.AttemptKey())
+							if err != nil || native.InputProof.State != inputdelivery.ManagedProofAccepted ||
+								native.Intent.BindingRevision != original.Revision || native.Key.ExternalID == key.ID {
+								return fmt.Errorf("accepted receipt not linked to its exact original binding and private ID: %v", err)
+							}
+						}
+						return nil
+					}
+					select {
+					case <-time.After(15 * time.Millisecond):
+					case <-waitCtx.Done():
+					}
+				}
+				return fmt.Errorf("Full job did not reach %s: %w", want, waitCtx.Err())
+			})
+			s.Close()
+			if operatorCalls.Load() != previousOperatorCalls || submitted.Load() != effects ||
+				f.connects.Load() != effects {
+				t.Fatalf("after restart operator calls=%d, native connections=%d, frames=%d", operatorCalls.Load()-previousOperatorCalls, f.connects.Load(), submitted.Load())
+			}
+		})
+	}
+}
+
+// Encode saved original-owner selection evidence in the native v2 format.
+// The production visitor, typed decoder and projection validate this record.
+func seedJoinedFullSelection(ctx context.Context, store *inputdelivery.ManagedStore, scope primaryselection.Scope,
+	origin primaryselection.Origin, provider, id string, before, next sessionview.PrimarySettings,
+	priorRevision, nextRevision string, seq uint64,
+) error {
+	const authority, catalog = "fixture authority", "fixture catalog"
+	choices := []backend.ProviderChoice{{ID: provider, Label: provider}}
+	revision := func(value string, tuple sessionview.PrimarySettings) string {
+		data, _ := json.Marshal(struct {
+			Scope                                  primaryselection.Scope
+			Origin                                 primaryselection.Origin
+			Authority, Catalog, Revision, Provider string
+			Tuple                                  sessionview.PrimarySettings
+			Choices                                []backend.ProviderChoice
+		}{scope, origin, authority, catalog, value, provider, tuple, choices})
+		return planDigest(string(data))
+	}
+	request := sessionview.SelectPrimaryRequest{
+		Owner:     sessionview.Identity{SessionID: origin.Owner.SessionID, InstanceID: origin.Owner.InstanceID},
+		RequestID: planDigest(id)[:32], ExpectedSettingsRevision: priorRevision, Target: next,
+	}
+	source := primaryselection.Source{Provider: before.Provider, EndpointSHA256: planDigest("fixture gateway endpoint"), Protocol: "responses"}
+	body, err := json.Marshal(struct {
+		Schema            int                              `json:"schema"`
+		Scope             primaryselection.Scope           `json:"scope"`
+		Origin            primaryselection.Origin          `json:"origin"`
+		Requested         backend.WorkerProviderChange     `json:"requested"`
+		Observed          sessionview.PrimarySettings      `json:"observed"`
+		Original          primaryselection.Source          `json:"original_source"`
+		Selected          primaryselection.Source          `json:"selected_source"`
+		OriginalChoice    string                           `json:"original_choice"`
+		AuthorityRevision string                           `json:"authority_revision"`
+		CatalogRevision   string                           `json:"catalog_revision"`
+		Choices           []backend.ProviderChoice         `json:"choices"`
+		Request           sessionview.SelectPrimaryRequest `json:"native_request"`
+	}{1, scope, origin, backend.WorkerProviderChange{OperationID: id, ExpectedRevision: revision(priorRevision, before),
+		ProviderID: &provider, Model: &next.Model, ReasoningEffort: &next.Effort}, before, source, source, provider,
+		authority, catalog, choices, request})
+	if err != nil {
+		return err
+	}
+	record := inputdelivery.ManagedSelectionRecord{
+		Key: inputdelivery.ManagedKey{Kind: inputdelivery.ManagedSelection, Session: scope.Session,
+			Member: "lead", Conversation: scope.LeadIncarnation, ExternalID: id},
+		Claim:  inputdelivery.ManagedClaim{SessionID: request.Owner.SessionID, InstanceID: request.Owner.InstanceID, RequestID: request.RequestID},
+		Issued: body,
+	}
+	allow := func(inputdelivery.ManagedSelectionRecord) error { return nil }
+	if won, err := store.ReserveSelection(ctx, record, allow); err != nil || !won {
+		return fmt.Errorf("seed Settings issue: %v", err)
+	}
+	proof, err := json.Marshal(struct {
+		State   string                           `json:"state"`
+		Proof   sessionview.SelectPrimaryReceipt `json:"proof"`
+		Applied backend.WorkerProviderState      `json:"applied"`
+	}{"completed", sessionview.SelectPrimaryReceipt{
+		Request: request, Status: sessionview.Committed, Applied: next, SettingsRevision: nextRevision,
+		Boundary: sessionview.SelectionBoundary{Sequence: seq + 1, End: seq * 100, SHA256: planDigest("fixture selected cut")},
+		Changed:  true, Sequence: seq, Event: "model_selection_changed",
+	}, backend.WorkerProviderState{
+		Revision: revision(nextRevision, next), ProviderID: provider, Model: next.Model, ReasoningEffort: next.Effort, Choices: choices,
+	}})
+	if err != nil {
+		return err
+	}
+	if won, err := store.FinishSelection(ctx, record, proof, allow); err != nil || !won {
+		return fmt.Errorf("seed Settings proof: %v", err)
+	}
+	return nil
 }
