@@ -67,26 +67,26 @@ func (s *Server) qualifiedSnajpagentWholeForkWriter(ctx context.Context, app str
 }
 
 func (s *Server) freshSnajpagentWholeForkApp() string {
-	if installed := s.config.SnajpagentNew; installed != nil && installed.PairedWriter != nil {
-		if installed.PairedWriter.Fresh == nil {
+	if pair := s.config.SnajpagentNew.wholeForkWriter(); pair != nil {
+		if pair.Fresh == nil {
 			return ""
 		}
-		return installed.PairedWriter.PackageRoot
+		return pair.PackageRoot
 	}
 	return s.config.PackageRoot
 }
 
-// A configured global permission takes precedence. The companion is an
-// independent permission for the fresh own writer when no global grant exists.
+// The previous primary uses its own companion. The original serving shape
+// keeps its global permission and falls back to the paired companion.
 func (s *Server) checkSnajpagentWholeForkPermission(ctx context.Context, app string) error {
 	installed := s.config.SnajpagentNew
 	if installed == nil || app == "" || app != s.freshSnajpagentWholeForkApp() {
 		return sessionlaunch.ErrHeld
 	}
-	if installed.CheckForkTransfer != nil {
+	if installed.PreviousPrimaryWriter == nil && installed.CheckForkTransfer != nil {
 		return installed.CheckForkTransfer(ctx)
 	}
-	if pair := installed.PairedWriter; pair != nil && pair.CheckWholeFork != nil {
+	if pair := installed.wholeForkWriter(); pair != nil && pair.CheckWholeFork != nil {
 		return pair.CheckWholeFork(ctx)
 	}
 	return sessionlaunch.ErrHeld
@@ -212,11 +212,11 @@ func (s *Server) acceptSnajpagentWholeFork(ctx context.Context, r *http.Request,
 	if s.closing || ctx.Err() != nil {
 		return receipt, config, sessionlaunch.ErrHeld
 	}
-	app, release, err := s.lockFreshSnajpagentWriter(ctx, preparationInput{}, s.snajpagentWebRuntime(), s.config.PackageRoot)
+	app, release, err := s.lockFreshSnajpagentWholeForkWriter(ctx, s.snajpagentWebRuntime(), s.config.PackageRoot)
 	if release != nil {
 		defer release()
 	}
-	if err != nil || !s.qualifiedSnajpagentWholeForkWriter(ctx, app) {
+	if err != nil || app != destination || !s.qualifiedSnajpagentWholeForkWriter(ctx, app) {
 		return receipt, config, sessionlaunch.ErrHeld
 	}
 	err = s.withSnajpagentForkRuntimeLocks(ctx, grant.audience.receipt.Slug, slug, func(_, source, _ *session.RuntimeLock) error {
@@ -390,7 +390,7 @@ func (s *Server) withSnajpagentWholeForkLaunchLocks(ctx context.Context, transit
 		return err
 	}
 	fork := receipt.Request.WholeFork
-	app, release, err := s.lockFreshSnajpagentWriter(ctx, preparationInput{}, run, s.config.PackageRoot)
+	app, release, err := s.lockFreshSnajpagentWholeForkWriter(ctx, run, s.config.PackageRoot)
 	if release != nil {
 		defer release()
 	}

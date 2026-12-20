@@ -25,7 +25,7 @@ type snajpagentMemberCaption struct {
 func (s *Server) canReadSnajpagentMemberCaption(op *SnajpagentTeamScope) bool {
 	installed := s.config.SnajpagentNew
 	app := op.Custody.Spec.Descriptor.AppStorePath
-	return installed != nil && installed.PairedWriter != nil && app == installed.PairedWriter.PackageRoot &&
+	return installed.isPrimaryPairedWriter(app) &&
 		!installed.isRetainedPairedWriter(app)
 }
 

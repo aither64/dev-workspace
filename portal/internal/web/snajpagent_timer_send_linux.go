@@ -24,13 +24,20 @@ func (s *Server) snajpagentTimerDisplayScope(lead *snajpagentHistoryLead, reader
 func (s *Server) snajpagentTimerLeadScope(lead *snajpagentHistoryLead) bool {
 	installed := s.config.SnajpagentNew
 	worker := lead.custody.Spec.Worker
-	return installed != nil && installed.SupportsHistoryTimerWakes != nil && installed.PairedWriter != nil &&
-		installed.PairedWriter.PackageRoot == lead.custody.Spec.Descriptor.AppStorePath &&
+	return installed.isPrimaryPairedWriter(lead.custody.Spec.Descriptor.AppStorePath) &&
+		installed.SupportsHistoryTimerWakes != nil &&
 		!installed.isRetainedPairedWriter(lead.custody.Spec.Descriptor.AppStorePath) &&
 		lead.custody.Phase == sessionlaunch.InputProved && lead.binding.State == "ready" &&
 		lead.receipt.Request.Kind == "new" && lead.receipt.Request.Team != nil &&
 		lead.receipt.Request.Profile == providerconfig.Gateway && worker.FixedPrimarySelection &&
 		worker.NativeTeamFallback && !worker.NativeDirect && !worker.AllowPrimarySelection
+}
+
+// Only the previous primary needs the Web wait once the fresh writer can
+// arbitrate Direct and future timers natively.
+func (installed *SnajpagentNewServices) waitsForDirectTimer(app string) bool {
+	return installed != nil && installed.SupportsHistoryTimerWakes != nil &&
+		(installed.PreviousPrimaryWriter == nil || installed.PreviousPrimaryWriter.PackageRoot == app)
 }
 
 func (s *Server) proveSnajpagentFutureTimer(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
@@ -121,6 +128,9 @@ func (op *snajpagentWebDirect) waitDirectForTimer(bound history.Watermark, obser
 func (s *Server) holdSnajpagentTimerOffer(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
 	pinned snajpagentPinnedHistory,
 ) bool {
+	if !s.config.SnajpagentNew.waitsForDirectTimer(lead.custody.Spec.Descriptor.AppStorePath) {
+		return false
+	}
 	return grant.holdDirectForTimer(pinned.bound, func() (time.Time, error) {
 		wait, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()

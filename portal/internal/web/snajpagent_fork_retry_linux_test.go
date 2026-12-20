@@ -206,12 +206,14 @@ func TestSnajpagentWholeForkReleasesUnusedSourceLock(t *testing.T) {
 		name        string
 		refuse      bool
 		needsSource bool
+		previous    bool
 		wantProbes  int
 		wantErr     error
 	}{
 		{name: "destination admission refused", refuse: true, wantProbes: 1, wantErr: sessionlaunch.ErrHeld},
 		{name: "destination already advanced", wantProbes: 2},
 		{name: "transfer to source", needsSource: true, wantProbes: 2},
+		{name: "previous primary recapture", needsSource: true, previous: true, wantProbes: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newPairedNewFixture(t, 2)
@@ -220,6 +222,28 @@ func TestSnajpagentWholeForkReleasesUnusedSourceLock(t *testing.T) {
 			receipt := f.receipt
 			const sourceSlug = "2026-12-19-original-source"
 			receipt.Request.WholeFork = &snajpagentWholeForkRequest{SourceSlug: sourceSlug, DestinationApp: s.config.PackageRoot}
+			intakeHeld := false
+			if test.previous {
+				f.runtime.installedWeb = true
+				s.config.SnajpagentNew.PairedWriter = &SnajpagentPairedWriter{
+					PackageRoot: "/fresh",
+					Fresh: func(context.Context) (func(), error) {
+						t.Fatal("Fork tried to acquire fresh New intake")
+						return nil, sessionlaunch.ErrHeld
+					},
+				}
+				previous := &SnajpagentPairedWriter{
+					PackageRoot:    "/previous",
+					Check:          context.Context.Err,
+					CheckWholeFork: context.Context.Err,
+					Fresh: func(context.Context) (func(), error) {
+						intakeHeld = true
+						return func() { intakeHeld = false }, nil
+					},
+				}
+				s.config.SnajpagentNew.PreviousPrimaryWriter = previous
+				receipt.Request.WholeFork.DestinationApp = previous.PackageRoot
+			}
 			initial, err := session.LockRuntimeExclusive(s.config.AuthorityDir, sourceSlug)
 			if err != nil {
 				t.Fatal(err)
@@ -253,6 +277,9 @@ func TestSnajpagentWholeForkReleasesUnusedSourceLock(t *testing.T) {
 				func(_, source, _ *session.RuntimeLock) error {
 					defer source.Close()
 					transferred = true
+					if test.previous && !intakeHeld {
+						t.Fatal("recapture failed to retain the previous primary intake")
+					}
 					if lock, err := session.LockRuntimeExclusive(s.config.AuthorityDir, sourceSlug); err == nil {
 						lock.Close()
 						t.Fatal("source lock released before ownership transfer")
@@ -261,6 +288,9 @@ func TestSnajpagentWholeForkReleasesUnusedSourceLock(t *testing.T) {
 				})
 			if !errors.Is(err, test.wantErr) || probes != test.wantProbes || transferred != test.needsSource {
 				t.Fatalf("unexpected lock path: probes %d, transfer %t, %v", probes, transferred, err)
+			}
+			if intakeHeld {
+				t.Fatal("recapture kept the intake after returning")
 			}
 			exclusive, err := session.LockRuntimeExclusive(s.config.AuthorityDir, sourceSlug)
 			if err != nil {

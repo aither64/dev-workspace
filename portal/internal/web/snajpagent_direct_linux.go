@@ -632,8 +632,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		issue = &snajpagentDirectIssue{
 			host: services.host, native: *services.direct,
 			renewableOffer: !op.ordinary && !isPlan && files == nil && services.storeVersion == 2 &&
-				installed != nil && installed.PairedWriter != nil &&
-				installed.PairedWriter.PackageRoot == lead.Spec.Descriptor.AppStorePath &&
+				installed.isPrimaryPairedWriter(lead.Spec.Descriptor.AppStorePath) &&
 				!installed.isRetainedPairedWriter(lead.Spec.Descriptor.AppStorePath),
 			action: func(ctx context.Context, _ snajpagentDirectIntent) error {
 				sentFresh = true
@@ -683,7 +682,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		if op.ordinary {
 			issue.ordinary = op.proveOrdinary
 		}
-		if issue.renewableOffer && installed.SupportsHistoryTimerWakes != nil {
+		if issue.renewableOffer && installed.waitsForDirectTimer(lead.Spec.Descriptor.AppStorePath) {
 			issue.waitForTimer = op.waitForProvedTimer
 		}
 		if lead.Spec.Worker.NativeTeamFallback || lead.Spec.Worker.NativeDirect {
