@@ -661,10 +661,12 @@ buildGoModule ({
       "77aeeb1c2f897df9fc4db22b975c969cb9f12ed8"
       "9c1ff32e7a488f4999b8d1265e05644bd9fc48fd"
       "a44e89b4c489a7cb8c06f9414b3d376988ee9357"
+      "6969ef8c53016e900831a78876b18b34a4470688"
     ]) "-X main.portalServingTimerDueReader=${servingReader.package}/bin/snajpagent"
     ++ lib.optional (builtins.elem servingReader.revision [
       "9c1ff32e7a488f4999b8d1265e05644bd9fc48fd"
       "a44e89b4c489a7cb8c06f9414b3d376988ee9357"
+      "6969ef8c53016e900831a78876b18b34a4470688"
     ]) "-X main.portalServingGoalFieldReader=${servingReader.package}/bin/snajpagent"
   );
   nativeBuildInputs = [ makeWrapper ];
