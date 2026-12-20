@@ -162,6 +162,13 @@ func TestPortalServingPackagePinsIncumbent(t *testing.T) {
 				if got.pairedReader != want {
 					t.Fatalf("selected different display reader: %q, want %q", got.pairedReader, want)
 				}
+				wantCLI := filepath.Join(web, "bin", "dev-session")
+				if name == "ordinary" {
+					wantCLI = ""
+				}
+				if gotCLI := got.pairedLifecycleCLI(); gotCLI != wantCLI {
+					t.Fatalf("lifecycle CLI = %q, want %q", gotCLI, wantCLI)
+				}
 			} else if !errors.Is(err, errPortalServingSelection) {
 				t.Fatalf("invalid serving pair was not refused: %v", err)
 			}
@@ -555,6 +562,13 @@ func TestPortalServingViewerKeepsExactPrimary(t *testing.T) {
 			} else if selection.previousPrimary != "" || !slices.Equal(selection.intakePackages(primary), []string{primary, retained}) {
 				t.Fatalf("viewer changed flat primary intake: %+v", selection)
 			}
+			wantLifecycleCLI := ""
+			if withPrevious {
+				wantLifecycleCLI = filepath.Join(viewer, "bin", "dev-session")
+			}
+			if got := selection.pairedLifecycleCLI(); got != wantLifecycleCLI {
+				t.Fatalf("viewer lifecycle CLI = %q, want %q", got, wantLifecycleCLI)
+			}
 		})
 	}
 }
@@ -615,6 +629,9 @@ func TestPortalServingOwnWriterWithPreviousPrimary(t *testing.T) {
 			if selection.primaryPackage() != own || selection.previousPrimary != previous || selection.pairedReader != reader ||
 				!selection.includesPairedPackage(previous) || !selection.includesPairedPackage(retained) || selection.includesPairedPackage(runtime) {
 				t.Fatalf("wrong own or retained writer: %+v", selection)
+			}
+			if got := selection.pairedLifecycleCLI(); got != "" {
+				t.Fatalf("own writer unexpectedly selected a paired lifecycle CLI: %q", got)
 			}
 			if !slices.Equal(selection.intakePackages(own), []string{own, previous, retained}) ||
 				!slices.Equal(selection.intakePackages(previous), []string{previous, retained}) ||

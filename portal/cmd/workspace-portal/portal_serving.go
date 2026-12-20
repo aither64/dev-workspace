@@ -55,6 +55,13 @@ func (s *portalServingSelection) displayPair() bool {
 	return !s.hasSeparatePrimary() && s.packageRoot != filepath.Dir(filepath.Dir(s.executable))
 }
 
+func (s *portalServingSelection) pairedLifecycleCLI() string {
+	if s.displayPair() || s.declaredPrimary != "" && s.previousPrimary != "" {
+		return filepath.Join(filepath.Dir(s.executable), "dev-session")
+	}
+	return ""
+}
+
 func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
