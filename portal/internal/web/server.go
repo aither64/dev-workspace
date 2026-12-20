@@ -22,6 +22,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -2041,13 +2042,17 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request, summary 
 	stage()
 	data := pageData{Session: summary, Repositories: statuses, RepositoryWarning: warning, Artifacts: session.AvailableArtifacts(summary), AgentTeams: s.agentTeamsPage()}
 	data.TeamPresets = s.directTeamPresets()
-	readyMembers := make([]string, 0)
+	// A null list leaves the browser's selection in place while readiness
+	// is unverified. A verified empty list excludes all member selections.
+	var readyMembers []string
+	selectedMember := r.URL.Query().Get("member")
 	stage = readStage(r.Context(), "team")
 	if detailsBackend == agentbackend.Pi {
 		if err := s.configurePiSessionPage(r.Context(), &data, r.URL.Query()["member"]); err != nil {
 			s.writeJSON(w, http.StatusConflict, map[string]string{"error": "The selected Pi conversation changed. Reload the session."})
 			return
 		}
+		readyMembers = make([]string, 0, len(data.ReadyMembers))
 		for _, member := range data.ReadyMembers {
 			readyMembers = append(readyMembers, member.Address)
 		}
@@ -2062,11 +2067,19 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request, summary 
 			}
 			data.RemovedMembers = removedTeamMembers(roster)
 			if roster != nil && summary.RecoveryReady {
+				readyMembers = make([]string, 0)
 				for _, member := range roster.Members {
-					if member.State == "ready" && member.RetireIntent == "" && member.Thread != "" {
+					if member.State == "ready" && member.RemovedAt == nil && member.RetireIntent == "" && member.Thread != "" {
 						readyMembers = append(readyMembers, member.Address)
+					} else if member.Address == selectedMember && member.State != "removed" && member.RemovedAt == nil {
+						// A retained seat can be temporarily unready. Only a
+						// verified exclusion may move the selected browser.
+						readyMembers = nil
+						break
 					}
 				}
+			} else if summary.RecoveryReady && selectedMember == "" {
+				readyMembers = make([]string, 0)
 			}
 		}
 		s.setDeferredLeadSettings(&data)
@@ -2132,7 +2145,11 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request, summary 
 	}
 	var recovery recoveryStatus
 	if detailsBackend != agentbackend.Pi {
-		recovery, _ = s.selectedRecoveryStatus(summary, r.URL.Query().Get("member"))
+		var recoveryErr error
+		recovery, recoveryErr = s.selectedRecoveryStatus(summary, selectedMember)
+		if recoveryErr != nil && slices.Contains(readyMembers, selectedMember) {
+			readyMembers = nil
+		}
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"sessionBackend": string(detailsBackend), "conversationScope": data.ConversationScope,

@@ -425,7 +425,7 @@ function lane(name, typed = false) {
     refreshPolicy:{detailsDeadlineMs:10000,pendingDeadlineMs:10000,queueDeadlineMs:10000,detailsMs:5000,retryInitialMs:2000,retryMaxMs:30000,activityIdleMs:5000,activityActiveMs:1000},
     pendingStatus:element,pageReads:createReadScope(),client:{details:options=>request("details",options),pending:options=>request("pending",options),reconcileQueue:async()=>{},queue:options=>request("queue",options),activity:options=>request("activity",options)},request,
     currentThreadId:"thread-1",slug:"example",interactive:true,executionHeld:false,artifactList:{},teamSettingsGeneration:0,teamSettingsGenerationRead:0,
-    codexBackend:true,piBackend:false,piPageScope:{epoch:0},
+    codexBackend:true,codexMemberReady:true,dispatchReadReady:true,piBackend:false,piPageScope:{epoch:0},
     threadStatusBadge:createThreadStatusBadge(element,"thread-1"),
     conversationAssets:{createRefreshNotice:()=>notice},
     lifecycle:{reconcileCompletedArchive:()=>false,refreshTarget(){}},applyRecoveryStatus(){},
@@ -469,6 +469,75 @@ test("details refresh observes both mounted worker settings controllers", async 
   assert.equal(h.reads.length,1);
   h.reads[0].resolve({});await reading;
   assert.deepEqual(h.failures,[]);
+});
+
+function selectedCodexMemberDetails() {
+  const h = lane("details");
+  const options = [{value: "lead"}, {value: "implementer0"}];
+  const selector = {options, value: "implementer0", disabled: false,
+    toggleAttribute(name, value) { this[name] = value; }};
+  const send = {disabled: false, toggleAttribute: selector.toggleAttribute};
+  const actions = {inert: false};
+  const originalGet = h.context.document.getElementById;
+  const navigations = [], recoveries = [];
+  Object.assign(h.context, {
+    selectedMember: "implementer0",
+    body: {dataset: {sessionObservation: "original"}},
+    URL,
+    location: {href: "https://example.test/example/?member=implementer0#codex",
+      replace: url => navigations.push(String(url))},
+    applyRecoveryStatus(recovery) { recoveries.push(recovery); send.disabled = false; },
+  });
+  Object.assign(h.context.document, {
+    getElementById: id => ({"codex-member": selector, "message-send": send})[id] || originalGet(id),
+    querySelectorAll: selector => selector.startsWith("#message-form") ? [actions] : [],
+  });
+  return {...h, options, selector, send, actions, navigations, recoveries};
+}
+
+test("unknown Codex member readiness keeps the selection inactive through timeout and recovery", async t => {
+  const h = selectedCodexMemberDetails();
+  t.after(() => h.context.pageReads.pause());
+  const reading = h.api.refresh();
+  h.reads.at(-1).reject(Object.assign(new Error("Timed out"), {name: "TimeoutError"}));
+  await reading;
+  const assertHeld = () => {
+    assert.equal(h.selector.value, "implementer0");
+    assert.equal(h.selector.options, h.options);
+    assert.equal(h.selector.disabled, true);
+    assert.equal(h.send.disabled, true);
+    assert.equal(h.actions.inert, true);
+    assert.equal(h.context.dispatchReadReady, false);
+    assert.deepEqual(h.navigations, []);
+    assert.deepEqual(h.recoveries, []);
+  };
+  assertHeld();
+  const unknown = h.api.refresh();
+  h.reads.at(-1).resolve({observationIdentity: "original", readyMembers: null, recovery: {state: "unavailable"}});
+  await unknown;
+  assertHeld();
+  const fresh = h.api.refresh();
+  assertHeld();
+  h.reads.at(-1).resolve({observationIdentity: "original", readyMembers: ["implementer0"], recovery: {state: "active"}});
+  await fresh;
+  assert.equal(h.selector.options, h.options);
+  assert.equal(h.selector.value, "implementer0");
+  assert.equal(h.selector.disabled, false);
+  assert.equal(h.actions.inert, false);
+  assert.equal(h.send.disabled, false);
+  assert.deepEqual(h.navigations, []);
+  assert.deepEqual(h.recoveries, [{state: "active"}]);
+});
+
+test("verified Codex member removal uses the existing lead navigation", async t => {
+  const h = selectedCodexMemberDetails();
+  t.after(() => h.context.pageReads.pause());
+  const reading = h.api.refresh();
+  h.reads.at(-1).resolve({observationIdentity: "original", readyMembers: []});
+  await reading;
+  assert.equal(h.actions.inert, true);
+  assert.deepEqual(h.recoveries, []);
+  assert.deepEqual(h.navigations, ["https://example.test/example/#codex"]);
 });
 
 function lifecycleDetails(pendingLifecycle = "", protectedSession = false) {
@@ -821,6 +890,7 @@ function historyLane({gap = true, citationsPending = false} = {}) {
     filesReads: {pause() {}, resume() {}}, filesLoaded: true,
     pauseFiles() {}, resumeFiles() {},
     pageLeaving: false, detailsTimer: null, teamStatsReceivedAt: 0, repositoryReview: null,
+    setCodexMemberReady() {},
     pauseTiming() {}, resumeTiming() {}, refreshSessionDetails() {}, refreshTeamStats() {},
     pendingRetryTimer: null, pendingDueTimer: null, queueRetryTimer: null, pendingRerun: false, queueRerun: false,
     pendingNotice: {cancel() {}}, queueNotice: {cancel() {}}, detailsNotice: {cancel() {}},
