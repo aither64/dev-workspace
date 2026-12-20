@@ -429,7 +429,7 @@ func TestNativeGoalProductComposition(t *testing.T) {
 
 	const objective = "Implement the disposable colour fixture"
 	const followup = "Also preserve the exact sapphire colour requirement."
-	const amended = objective + " | Additional requirements: " + followup
+	const amended = objective + "\n" + followup
 	const budget int64 = 100000
 	requests := make(chan goalProductRequest, 8)
 	providerFailures := make(chan error, 1)
@@ -1044,8 +1044,31 @@ func goalProductAmendmentOutput(input any, amended string) error {
 	if err != nil {
 		return err
 	}
-	output, err := json.Marshal(result["output"])
-	if err != nil || !bytes.Contains(output, []byte(amended)) || !bytes.Contains(output, []byte("applied")) {
+	output, ok := result["output"].([]any)
+	if !ok {
+		return fmt.Errorf("correlated MCP output did not contain text items")
+	}
+	var receipt struct {
+		Outcome             string `json:"outcome"`
+		ReconciledObjective string `json:"reconciledObjective"`
+	}
+	found := false
+	for index, item := range output {
+		block, _ := item.(map[string]any)
+		text, ok := block["text"].(string)
+		if !ok || block["type"] != "input_text" {
+			return fmt.Errorf("correlated MCP output contained an unexpected content item")
+		}
+		// Codex can send its elapsed-time header as a separate first item.
+		if index == 0 && strings.HasPrefix(text, "Wall time: ") && strings.HasSuffix(text, "\nOutput:") {
+			continue
+		}
+		if found || json.Unmarshal([]byte(text), &receipt) != nil {
+			return fmt.Errorf("correlated MCP output did not contain one reconciliation receipt")
+		}
+		found = true
+	}
+	if !found || receipt.Outcome != "applied" || receipt.ReconciledObjective != amended {
 		return fmt.Errorf("correlated MCP output omitted applied reconciliation or amended objective")
 	}
 	return nil
@@ -1108,13 +1131,19 @@ func TestGoalProductToolDiscovery(t *testing.T) {
 			}
 		})
 	}
-	const amended = "Preserve sapphire"
-	const output = `{"type":"function_call_output","call_id":"goal-call-4","output":[{"type":"input_text","text":"{\"outcome\":\"applied\",\"reconciledObjective\":\"Preserve sapphire\"}"}]}`
-	if err := goalProductAmendmentOutput(decode(`{"input":[` + output + `]}`)["input"], amended); err != nil {
-		t.Fatal("correlated MCP output was not observed", err)
+	const amended = "Preserve sapphire\nWait for the operator."
+	const output = `{"type":"function_call_output","call_id":"goal-call-4","output":[{"type":"input_text","text":"{\"outcome\":\"applied\",\"reconciledObjective\":\"Preserve sapphire\\nWait for the operator.\"}"}]}`
+	withTiming := strings.Replace(output, `"output":[`, `"output":[{"type":"input_text","text":"Wall time: 0.1250 seconds\nOutput:"},`, 1)
+	for _, wire := range []string{output, withTiming} {
+		if err := goalProductAmendmentOutput(decode(`{"input":[` + wire + `]}`)["input"], amended); err != nil {
+			t.Fatal("correlated multiline MCP output was not observed", err)
+		}
 	}
 	for _, input := range []string{
 		`[` + strings.Replace(output, "goal-call-4", "other-call", 1) + `]`,
+		`[` + strings.Replace(output, "applied", "not_applied", 1) + `]`,
+		`[` + strings.Replace(output, "Wait for the operator.", "Wait for the operator. Extra scope.", 1) + `]`,
+		`[` + output + `,` + output + `]`,
 		`[{"type":"function_call","call_id":"goal-call-4","arguments":"Preserve sapphire"},{"type":"function_call_output","call_id":"goal-call-4","output":"unchanged"}]`,
 	} {
 		if err := goalProductAmendmentOutput(decode(`{"input":` + input + `}`)["input"], amended); err == nil {

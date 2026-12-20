@@ -45,6 +45,7 @@ func TestGoalPolicyFollowUpGuidanceUsesOnlyTheRetainedItem(t *testing.T) {
 	for _, rule := range []string{
 		"when the user changes scope", "recovery leaves the current goal uncertain", "resolve a write conflict",
 		"Team and peer reports, monitor events, queue notices, tool results and routine progress alone require no goal read or write",
+		GoalObjectiveOverflowGuidance,
 	} {
 		if !strings.Contains(enabled, rule) || strings.Contains(disabled, rule) || strings.Contains(bound.DeveloperInstructions, rule) {
 			t.Errorf("follow-up rule must apply only to the enabled retained item: %q", rule)

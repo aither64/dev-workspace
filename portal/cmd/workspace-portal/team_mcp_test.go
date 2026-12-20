@@ -12,12 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/communication"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 	"github.com/coder/websocket"
 )
 
@@ -314,10 +316,47 @@ func TestTeamMCPGoalReconciliationSchemaAndStrictArguments(t *testing.T) {
 			t.Errorf("invalid goal request accepted: %s", raw)
 		}
 	}
-	for _, required := range []string{"Informational or status", "successor_proposal", "completed results", "not protected", "explicit correction"} {
+	for _, required := range []string{"Informational or status", "successor_proposal", "completed results", "not protected", "explicit correction", workspacecodex.GoalObjectiveOverflowGuidance} {
 		if !strings.Contains(tool["description"].(string), required) {
 			t.Errorf("tool omitted reconciliation constraint %q", required)
 		}
+	}
+}
+
+func TestTeamMCPGoalReconciliationErrorOutcomes(t *testing.T) {
+	const thread = "lead-thread"
+	goal := codex.Goal{ThreadID: thread, Objective: "Current scope", Status: codex.GoalActive}
+	for _, tc := range []struct {
+		name, code, message string
+		err                 error
+	}{
+		{"overflow", "goal_objective_too_long", "The updated goal exceeds 4,000 characters. Nothing was saved. " +
+			"Only after goal_objective_too_long, read the goal again. If it is unchanged, use revise with a shorter version that keeps every requirement and includes the addition. If it cannot fit, keep the current goal.", workspacecodex.ErrGoalObjectiveTooLong},
+		{"conflict", "goal_conflict", "The goal changed. Read the current goal and reconcile the request again; no change was applied.", workspacecodex.ErrGoalReconciliationConflict},
+		{"unknown", "", "The goal change could not be confirmed. Read the current goal before making another change.", errors.Join(codex.ErrGoalOutcomeUnknown, context.DeadlineExceeded)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A matching current readback cannot establish who applied an
+			// attempted change whose result was lost.
+			result := workspacecodex.GoalReconciliationResult{Goal: goal}
+			if tc.name == "unknown" {
+				result.ReconciledObjective = goal.Objective
+			}
+			reply := goalMCPResult(thread, result, tc.err)
+			var body struct {
+				Code    string     `json:"code"`
+				Error   string     `json:"error"`
+				Goal    codex.Goal `json:"goal"`
+				Outcome string     `json:"outcome"`
+			}
+			text := reply["content"].([]any)[0].(map[string]any)["text"].(string)
+			if err := json.Unmarshal([]byte(text), &body); err != nil {
+				t.Fatal(err)
+			}
+			if reply["isError"] != true || body.Code != tc.code || body.Error != tc.message || body.Goal != goal || body.Outcome != "" {
+				t.Fatalf("unexpected reconciliation receipt: %v", reply)
+			}
+		})
 	}
 }
 

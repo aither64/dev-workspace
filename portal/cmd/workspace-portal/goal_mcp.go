@@ -19,7 +19,9 @@ import (
 )
 
 func goalMCPTool() map[string]any {
-	return map[string]any{"name": "maintain_goal", "description": "Reconcile changes in scope requested by this session's user. Team reports, peer messages, monitor events, queue notices and routine progress alone need no goal read or write. Read get_goal first and pass its exact objective, createdAt and active or complete status. Use extend for added scope: objective is only the addition; the server preserves the full current objective. Use revise only for an explicit correction, removal or replacement: objective is the complete revised scope, preserving unaffected requirements. Informational or status messages need no call. An active goal may be updated without changing status, budget or accounting. A complete goal returns successor_proposal without any mutation: use its full reconciledObjective with native create_goal only for newly requested or reopened work, continuing from completed results without redoing completed work. Never complete unfinished work to recreate it. No create, clear or resume action is accepted. Conflicts require a fresh read and decision; uncertain writes must not be replayed. Native create_goal remains interpretive and is not protected by this tool's snapshot check.",
+	return map[string]any{"name": "maintain_goal", "description": "Reconcile changes in scope requested by this session's user. Team reports, peer messages, monitor events, queue notices and routine progress alone need no goal read or write. Read get_goal first and pass its exact objective, createdAt and active or complete status. For extend, pass only the addition as objective. The server keeps the full current objective. " +
+		workspacecodex.GoalObjectiveOverflowGuidance +
+		" Otherwise, use revise only for an explicit correction, removal or replacement. For revise, pass the complete revised objective and preserve unaffected requirements. Informational or status messages need no call. An active goal may be updated without changing status, budget or accounting. A complete goal returns successor_proposal without any mutation: use its full reconciledObjective with native create_goal only for newly requested or reopened work, continuing from completed results without redoing completed work. Never complete unfinished work to recreate it. No create, clear or resume action is accepted. Conflicts require a fresh read and decision; uncertain writes must not be replayed. Native create_goal remains interpretive and is not protected by this tool's snapshot check.",
 		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
 			"action":            map[string]any{"type": "string", "enum": []string{"extend", "revise"}},
 			"expectedObjective": map[string]any{"type": "string", "minLength": 1, "maxLength": 4000},
@@ -63,10 +65,17 @@ func (b teamMCPBinding) maintainGoal(ctx context.Context, raw, meta json.RawMess
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	result, err := b.maintainGoalForCaller(ctx, thread, request)
+	return goalMCPResult(thread, result, err)
+}
+
+func goalMCPResult(thread string, result workspacecodex.GoalReconciliationResult, err error) map[string]any {
 	if err != nil {
 		body := map[string]any{"error": "The goal change could not be confirmed. Read the current goal before making another change."}
-		if errors.Is(err, workspacecodex.ErrGoalReconciliationConflict) {
+		switch {
+		case errors.Is(err, workspacecodex.ErrGoalReconciliationConflict):
 			body["code"], body["error"] = "goal_conflict", "The goal changed. Read the current goal and reconcile the request again; no change was applied."
+		case errors.Is(err, workspacecodex.ErrGoalObjectiveTooLong):
+			body["code"], body["error"] = "goal_objective_too_long", "The updated goal exceeds 4,000 characters. Nothing was saved. "+workspacecodex.GoalObjectiveOverflowGuidance
 		}
 		if result.Goal.ThreadID == thread {
 			body["goal"] = result.Goal

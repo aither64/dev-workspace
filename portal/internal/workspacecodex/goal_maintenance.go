@@ -13,9 +13,10 @@ type goalObjectiveClient interface {
 	SetGoal(context.Context, string, codex.GoalSetParams) (codex.Goal, error)
 }
 
-const goalExtensionDelimiter = " | Additional requirements: "
+const goalExtensionDelimiter = "\n"
 
 var ErrGoalReconciliationConflict = errors.New("the goal changed; read the current goal before reconciling")
+var ErrGoalObjectiveTooLong = errors.New("the combined goal objective exceeds 4000 Unicode scalar values")
 
 type GoalReconciliation struct {
 	Action            string
@@ -76,9 +77,11 @@ func MaintainGoalObjective(ctx context.Context, native goalObjectiveClient, thre
 	objective := strings.TrimSpace(request.Objective)
 	if request.Action == "extend" {
 		objective = result.Goal.Objective + goalExtensionDelimiter + objective
-	}
-	if err := codex.ValidateGoalObjective(objective); err != nil {
-		return result, err
+		// Both parts already passed validation. Concatenation can only exceed
+		// the length limit.
+		if err := codex.ValidateGoalObjective(objective); err != nil {
+			return result, ErrGoalObjectiveTooLong
+		}
 	}
 	if err := check(); err != nil {
 		return result, err
