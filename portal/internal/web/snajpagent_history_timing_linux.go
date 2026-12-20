@@ -89,6 +89,12 @@ func timingBoundAdvances(current, prior history.Watermark) bool {
 	return current.Sequence > prior.Sequence && current.End > prior.End
 }
 
+func (sample *snajpagentHistoryTiming) canSampleOpenTurn(bound history.Watermark, turn string, observedAtMS int64) bool {
+	age := time.UnixMilli(observedAtMS).Sub(sample.observedAt)
+	return timingBoundAdvances(bound, sample.bound) && sample.activeTurn == turn &&
+		!sample.observedAt.IsZero() && age >= 0 && age <= snajpagentTurnCountsMaxAge
+}
+
 // apply joins the last published Newest sample to the selected owner's STATE.
 // Advancing cuts can show the same open turn's recent counts as of Newest.
 // Only equality certifies counts at the current STATE boundary.
@@ -117,9 +123,7 @@ func (sample *snajpagentHistoryTiming) apply(snapshot *backend.ActivitySnapshot,
 	}
 	mode := snajpagentTurnCountsExact
 	if bound != sample.bound {
-		age := time.UnixMilli(snapshot.ObservedAtMS).Sub(sample.observedAt)
-		if !allowSampled || !timingBoundAdvances(bound, sample.bound) || sample.activeTurn != state.ActiveTurnID ||
-			sample.observedAt.IsZero() || age < 0 || age > snajpagentTurnCountsMaxAge {
+		if !allowSampled || !sample.canSampleOpenTurn(bound, state.ActiveTurnID, snapshot.ObservedAtMS) {
 			return ""
 		}
 		mode = snajpagentTurnCountsSampled

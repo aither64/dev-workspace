@@ -5,6 +5,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -80,6 +81,10 @@ func TestSnajpagentTeamObservedMetricsRequireExactProof(t *testing.T) {
 	if observed.StartedAtMS != 100 || observed.Sent != nil || observed.Sampled {
 		t.Fatalf("proved start disappeared with unproved counts: %+v", observed)
 	}
+	observed = snajpagentTeamObservedMetrics(working, owner, advanced, &startOnly, true)
+	if observed.StartedAtMS != 100 || observed.Sent != nil || observed.Sampled {
+		t.Fatal("proved open-turn start disappeared on a same-turn append")
+	}
 	state.Active, state.ActiveTurnID = false, ""
 	latest.turn.CompletedAtMS = 150
 	idle := backend.ActivitySnapshot{CurrentState: "idle", ObservedAtMS: 200}
@@ -98,6 +103,47 @@ func TestSnajpagentTeamObservedMetricsRequireExactProof(t *testing.T) {
 	observed = snajpagentTeamObservedMetrics(idle, owner, state, latest, true)
 	if observed.Idle == nil || observed.Turn != "" || observed.Sent != nil || observed.Tools != nil {
 		t.Fatalf("unmatched closed-turn counts were shown: %+v", observed)
+	}
+}
+
+func TestSnajpagentTeamTimingKeepsLeadExactAcrossSourceSwitch(t *testing.T) {
+	op := &SnajpagentTeamScope{}
+	grant := &snajpagentHistoryGrant{ctx: t.Context()}
+	server := &Server{snajpagentHistory: &snajpagentHistoryRuntime{
+		grants: map[SnajpagentReceiptScope]*snajpagentHistoryGrant{op.config.Scope: grant},
+	}}
+	seat := snajpagentTeamSeatObservation{
+		owner:    ownerlaunch.Owner{SessionID: "lead"},
+		state:    sessionview.State{Sequence: 3, End: 8, SHA256: "public cut", Active: true, ActiveTurnID: "turn"},
+		snapshot: backend.ActivitySnapshot{CurrentState: "working", CurrentTurnID: "turn", ObservedAtMS: 200},
+	}
+	grant.publicReader.Store(&snajpagentPublicHistoryReader{executable: "fixture public reader"})
+	public := &snajpagentHistoryTiming{
+		owner: seat.owner, bound: snajpagentTeamStateCut(seat.state),
+		turn:       history.TurnTiming{TurnID: "turn", StartedAtMS: 100},
+		activity:   history.TurnActivity{TurnID: "turn", Messages: 2},
+		activeTurn: "turn", observedAt: time.UnixMilli(150),
+	}
+	grant.rememberHistoryTiming(public)
+	metrics := func() *teamObservedMetrics {
+		timing, allowSampled, _ := server.snajpagentTeamSeatTiming(op, grant, "lead", seat)
+		return snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, timing, allowSampled)
+	}
+	if got := metrics(); got.Sampled || got.StartedAtMS != 100 || got.Sent == nil || *got.Sent != 2 {
+		t.Fatal("exact warm public lead timing was lost")
+	}
+
+	seat.state.Sequence, seat.state.End, seat.state.SHA256 = 4, 10, "strict cut"
+	grant.publicReader.Store(snajpagentStrictHistorySelection)
+	if got := metrics(); got.Sampled || got.StartedAtMS != 0 || got.Sent != nil || got.Tools != nil || got.CurrentState != "working" {
+		t.Fatal("the old public lead prefix supplied metrics before strict timing publication")
+	}
+	strict := *public
+	strict.bound = snajpagentTeamStateCut(seat.state)
+	strict.activity.Messages = 3
+	grant.rememberHistoryTiming(&strict)
+	if got := metrics(); got.Sampled || got.StartedAtMS != 100 || got.Sent == nil || *got.Sent != 3 {
+		t.Fatal("the exact replacement did not restore lead metrics")
 	}
 }
 
@@ -134,8 +180,8 @@ func TestSnajpagentTeamTimingCacheRotatesAndReusesExactCut(t *testing.T) {
 			if !seat.state.Active {
 				timing.turn.CompletedAtMS = 150
 			}
-			pending = append(pending, snajpagentTeamTimingPublication{seat: seat, index: index,
-				timing: timing, cache: &cache, check: func() error { return nil }})
+			pending = append(pending, snajpagentTeamTimingPublication{index: index,
+				timing: timing, cache: &cache, observe: func() (snajpagentTeamSeatObservation, error) { return seat, nil }})
 		}
 		response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -169,13 +215,22 @@ func TestSnajpagentTeamTimingCacheRotatesAndReusesExactCut(t *testing.T) {
 }
 
 func TestSnajpagentTeamTimingReadsOnlyExactNewestMetadata(t *testing.T) {
-	for _, result := range []string{"observed", "changed cut", "denied", "timeout"} {
+	for _, result := range []string{"observed", "advanced to pin", "changed cut", "denied", "timeout", "authenticated drift"} {
 		t.Run(result, func(t *testing.T) {
 			ref := agentbackend.ConversationRef{Member: "implementer0", NativeID: "cold-seat"}
 			seat := snajpagentTeamSeatObservation{
 				owner:    ownerlaunch.Owner{SessionID: ref.NativeID},
 				state:    sessionview.State{Sequence: 4, End: 10, SHA256: "cut", Active: true, ActiveTurnID: "turn"},
 				snapshot: backend.ActivitySnapshot{CurrentState: "working", CurrentTurnID: "turn", ObservedAtMS: 200},
+			}
+			if result == "advanced to pin" {
+				atPin := seat.state
+				atPin.Sequence, atPin.End, atPin.SHA256 = 5, 12, "later cut"
+				var err error
+				seat, err = seat.atTimingState(atPin, time.UnixMilli(225))
+				if err != nil {
+					t.Fatal("same open turn did not admit its advanced pin")
+				}
 			}
 			cut := snajpagentTeamStateCut(seat.state)
 			reads, checked := 0, 0
@@ -201,22 +256,70 @@ func TestSnajpagentTeamTimingReadsOnlyExactNewestMetadata(t *testing.T) {
 				if result == "denied" {
 					return history.ErrSourceLost
 				}
+				if result == "authenticated drift" {
+					next := seat.state
+					next.ActiveTurnID = "next"
+					_, err := seat.atTimingState(next, time.UnixMilli(250))
+					return err
+				}
 				return nil
 			})
 			metrics := snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, &timing, false)
 			if reads != 1 || metrics.CurrentState != "working" {
 				t.Fatalf("optional read displaced status or repeated: %+v, %d", metrics, reads)
 			}
-			if result == "observed" {
+			if result == "observed" || result == "advanced to pin" {
 				if err != nil || checked != 1 || metrics.Sent == nil || *metrics.Sent != 2 || metrics.Tools == nil || *metrics.Tools != 7 {
 					t.Fatalf("cold-seat metrics not proved: %+v, %v", metrics, err)
+				}
+				if timing.bound != cut || timing.observedAt.UnixMilli() != seat.snapshot.ObservedAtMS {
+					t.Fatal("the read did not preserve the exact pin cut and observation time")
 				}
 				wire, err := json.Marshal(metrics)
 				if err != nil || strings.Contains(string(wire), "fixture row") || strings.Contains(string(wire), ref.NativeID) {
 					t.Fatal("private History fields reached Team metrics")
 				}
-			} else if err == nil || metrics.Sent != nil || metrics.Tools != nil || metrics.Turn != "" {
-				t.Fatalf("unproved optional read produced metrics: %+v, %v", metrics, err)
+			} else {
+				if err == nil || metrics.Sent != nil || metrics.Tools != nil || metrics.Turn != "" {
+					t.Fatalf("unproved optional read produced metrics: %+v, %v", metrics, err)
+				}
+				if errors.Is(err, errSnajpagentTeamTimingDrift) != (result == "authenticated drift") {
+					t.Fatal("native STATE drift was confused with an unsuccessful read")
+				}
+			}
+		})
+	}
+}
+
+func TestSnajpagentTeamTimingRejectsIncompatibleStates(t *testing.T) {
+	active := sessionview.State{Sequence: 4, End: 10, SHA256: "cut", Active: true, ActiveTurnID: "turn"}
+	advanced := active
+	advanced.Sequence, advanced.End, advanced.SHA256 = 5, 12, "later cut"
+	idle := active
+	idle.Active, idle.ActiveTurnID = false, ""
+	for _, test := range []struct {
+		name        string
+		prior       sessionview.State
+		change      func(*sessionview.State)
+		shouldMatch bool
+	}{
+		{"same open turn", active, nil, true},
+		{"next turn", active, func(next *sessionview.State) { next.ActiveTurnID = "next" }, false},
+		{"changed goals", active, func(next *sessionview.State) { next.ActiveGoals.ActiveGoalCount++ }, false},
+		{"partial advance", active, func(next *sessionview.State) { next.End = active.End }, false},
+		{"changed digest at same cut", active, func(next *sessionview.State) { next.Sequence, next.End = active.Sequence, active.End }, false},
+		{"closed turn", active, func(next *sessionview.State) { next.Active, next.ActiveTurnID = false, "" }, false},
+		{"idle append", idle, func(next *sessionview.State) { next.Active, next.ActiveTurnID = false, "" }, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			next := advanced
+			if test.change != nil {
+				test.change(&next)
+			}
+			seat := snajpagentTeamSeatObservation{state: test.prior}
+			_, err := seat.atTimingState(next, time.UnixMilli(250))
+			if test.shouldMatch && err != nil || !test.shouldMatch && !errors.Is(err, errSnajpagentTeamTimingDrift) {
+				t.Fatalf("unexpected same-owner timing compatibility: %v", err)
 			}
 		})
 	}
@@ -239,13 +342,18 @@ func TestSnajpagentTeamTimingBatchReservesSiblingPublication(t *testing.T) {
 		default:
 			<-ready
 		}
-		return &snajpagentTeamTimingRead{check: func(ctx context.Context) error { return ctx.Err() }}
+		return &snajpagentTeamTimingRead{observe: func(ctx context.Context) (snajpagentTeamSeatObservation, error) {
+			return snajpagentTeamSeatObservation{}, ctx.Err()
+		}}
 	})
 	if len(attempted) != len(selected) || samples[0] != nil {
 		t.Fatal("optional batch retried a slow seat or lost its own slot")
 	}
 	for _, sample := range samples[1:] {
-		if sample == nil || sample.check(batch) != nil {
+		if sample == nil {
+			t.Fatal("a timed-out seat depleted the final check window for a fast sibling")
+		}
+		if _, err := sample.observe(batch); err != nil {
 			t.Fatal("a timed-out seat depleted the final check window for a fast sibling")
 		}
 	}
@@ -266,15 +374,16 @@ func (w *teamTimingPublicationResponse) SetWriteDeadline(deadline time.Time) err
 
 func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 	const revision = 4
-	for _, outcome := range []string{"unchanged", "journal advanced", "seat replaced", "team owner lost"} {
+	for _, outcome := range []string{"unchanged", "same turn appends", "journal advanced", "seat replaced", "team owner lost"} {
 		t.Run(outcome, func(t *testing.T) {
 			owner := ownerlaunch.Owner{SessionID: "member"}
 			state := sessionview.State{Sequence: 4, End: 10, SHA256: "cut", Active: true, ActiveTurnID: "turn"}
 			snapshot := backend.ActivitySnapshot{CurrentState: "working", CurrentTurnID: "turn", ObservedAtMS: 200}
 			timing := snajpagentHistoryTiming{
 				owner: owner, bound: snajpagentTeamStateCut(state),
-				turn:     history.TurnTiming{TurnID: "turn", StartedAtMS: 100},
-				activity: history.TurnActivity{TurnID: "turn", Messages: 2, ToolCalls: 0},
+				turn:       history.TurnTiming{TurnID: "turn", StartedAtMS: 100},
+				activity:   history.TurnActivity{TurnID: "turn", Messages: 2, ToolCalls: 0},
+				activeTurn: "turn", observedAt: time.UnixMilli(200),
 			}
 			leadSent := 7
 			rows := []teamActivity{
@@ -292,25 +401,29 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 				return ctx.Err()
 			}
 			var cache snajpagentTeamTimingCache
+			seat := snajpagentTeamSeatObservation{snapshot: snapshot, owner: owner, state: state}
 			pending := snajpagentTeamTimingPublication{
 				timing: timing, cache: &cache, index: 1,
-				seat: snajpagentTeamSeatObservation{snapshot: snapshot, owner: owner, state: state},
-				check: func() error {
+				observe: func() (snajpagentTeamSeatObservation, error) {
 					seatChecks++
-					if currentOwner != owner || currentCut != timing.bound {
-						return history.ErrSourceLost
+					if currentOwner != owner {
+						return snajpagentTeamSeatObservation{}, history.ErrSourceLost
 					}
-					return nil
+					next := state
+					next.Sequence, next.End, next.SHA256 = currentCut.Sequence, currentCut.End, currentCut.SHA256
+					return seat.atTimingState(next, time.UnixMilli(250))
 				},
 			}
 			sibling := pending
 			sibling.index = 2
-			sibling.check = func() error { return nil }
+			sibling.observe = func() (snajpagentTeamSeatObservation, error) { return seat, nil }
 			w := &teamTimingPublicationResponse{
 				protectedHistoryResponse: &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()},
 				onBind: func() {
 					// Move after sampling, as the publication is prepared.
 					switch outcome {
+					case "same turn appends":
+						currentCut.Sequence, currentCut.End, currentCut.SHA256 = 5, 12, "later cut"
 					case "journal advanced":
 						currentCut.Sequence++
 					case "seat replaced":
@@ -355,6 +468,11 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 				if cached == nil || member.Sent == nil || *member.Sent != 2 || member.Tools == nil || *member.Tools != 0 || member.Turn != "current" {
 					t.Fatal("valid timing was not published and cached")
 				}
+			} else if outcome == "same turn appends" {
+				if cached != nil || !member.Sampled || member.StartedAtMS != 100 || member.ObservedAtMS != 250 ||
+					member.Sent == nil || *member.Sent != 2 || member.Tools == nil || *member.Tools != 0 {
+					t.Fatal("an advancing open turn lost its sampled prefix or cached it as exact")
+				}
 			} else if cached != nil || member.Sent != nil || member.Tools != nil || member.Turn != "" {
 				t.Fatal("stale optional timing was published or cached")
 			}
@@ -362,8 +480,8 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 	}
 }
 
-func TestSnajpagentTeamTimingPublicationRechecksCachedSource(t *testing.T) {
-	for _, outcome := range []string{"unchanged", "switched to strict", "switched after optional proof"} {
+func TestSnajpagentTeamTimingPublicationRechecksCachedProof(t *testing.T) {
+	for _, outcome := range []string{"timeout", "turn drift", "goal drift", "switched to strict", "switched after optional proof"} {
 		t.Run(outcome, func(t *testing.T) {
 			roster := &teamruntime.SnajpagentRoster{Revision: 4, Members: []teamruntime.SnajpagentRosterMember{
 				{Selection: teamruntime.MemberSpec{Address: "implementer0"}, Ready: &teamruntime.SnajpagentRosterReady{SessionID: "member0"}},
@@ -400,36 +518,49 @@ func TestSnajpagentTeamTimingPublicationRechecksCachedSource(t *testing.T) {
 					},
 					proof: snajpagentMemberHistoryProof{display: public, files: snajpagentPublicHistoryFiles{configPath: "fixture"}},
 				})
-				timing, checkSource := server.snajpagentTeamSeatTiming(op, grant, address, seat)
-				observed := snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, timing, checkSource != nil)
+				timing, allowSampled, checkSource := server.snajpagentTeamSeatTiming(op, grant, address, seat)
+				observed := snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, timing, allowSampled)
 				if !observed.Sampled || observed.Sent == nil || observed.StartedAtMS != 100 {
 					t.Fatal("fixture did not have a usable cached public sample")
 				}
 				rows = append(rows, teamActivity{Address: address, State: "ready", Observed: observed})
 				cached = append(cached, snajpagentTeamCachedTiming{index: index, seat: seat, checkSource: checkSource})
 			}
-			pending := []snajpagentTeamTimingPublication{{index: 0, check: func() error {
-				if outcome == "switched to strict" {
+			pending := []snajpagentTeamTimingPublication{{index: 0, observe: func() (snajpagentTeamSeatObservation, error) {
+				switch outcome {
+				case "timeout":
+					return snajpagentTeamSeatObservation{}, context.DeadlineExceeded
+				case "turn drift", "goal drift":
+					seat := cached[0].seat
+					next := seat.state
+					next.Sequence, next.End, next.SHA256 = 5, 12, "later cut"
+					if outcome == "turn drift" {
+						next.ActiveTurnID = "next"
+					} else {
+						next.ActiveGoals.ActiveGoalCount++
+					}
+					return seat.atTimingState(next, time.UnixMilli(250))
+				case "switched to strict":
 					grant.memberTiming.selectStrict(roster.Revision, scopes[0], &public)
 				}
-				return history.ErrSourceLost
+				return snajpagentTeamSeatObservation{}, history.ErrSourceLost
 			}}}
 			if outcome == "switched after optional proof" {
 				proved := make(chan struct{})
 				seat := cached[0].seat
 				pending[0] = snajpagentTeamTimingPublication{
-					index: 0, seat: seat, cache: &grant.teamTiming,
+					index: 0, cache: &grant.teamTiming,
 					timing: snajpagentHistoryTiming{
 						owner: seat.owner, bound: snajpagentTeamStateCut(seat.state),
 						turn:     history.TurnTiming{TurnID: "turn", StartedAtMS: 100},
 						activity: history.TurnActivity{TurnID: "turn", Messages: 3},
 					},
-					check: func() error { close(proved); return nil },
+					observe: func() (snajpagentTeamSeatObservation, error) { close(proved); return seat, nil },
 				}
-				pending = append(pending, snajpagentTeamTimingPublication{index: 1, check: func() error {
+				pending = append(pending, snajpagentTeamTimingPublication{index: 1, observe: func() (snajpagentTeamSeatObservation, error) {
 					<-proved
 					grant.memberTiming.selectStrict(roster.Revision, scopes[0], &public)
-					return history.ErrSourceLost
+					return snajpagentTeamSeatObservation{}, history.ErrSourceLost
 				}})
 			}
 			w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
@@ -447,12 +578,12 @@ func TestSnajpagentTeamTimingPublicationRechecksCachedSource(t *testing.T) {
 				if observed == nil || observed.CurrentState != "working" || observed.ObservedAtMS != 200 {
 					t.Fatal("source change displaced fresh seat status")
 				}
-				if index == 0 && outcome != "unchanged" {
+				if index == 0 && outcome != "timeout" {
 					if observed.Sampled || observed.Turn != "" || observed.Sent != nil || observed.Tools != nil || observed.StartedAtMS != 0 {
-						t.Fatal("the replaced public source reached the wire")
+						t.Fatal("invalidated cached timing reached the wire")
 					}
 					if grant.teamTiming.load(roster.Revision, row.Address) != nil {
-						t.Fatal("the replaced public source populated the rotation cache")
+						t.Fatal("invalidated timing populated the rotation cache")
 					}
 				} else if !observed.Sampled || observed.Turn != "current" || observed.Sent == nil || *observed.Sent != 2 ||
 					observed.Tools == nil || *observed.Tools != 0 || observed.StartedAtMS != 100 {

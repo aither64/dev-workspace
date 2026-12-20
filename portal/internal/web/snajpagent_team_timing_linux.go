@@ -16,13 +16,29 @@ import (
 )
 
 type snajpagentTeamTimingRead struct {
-	timing snajpagentHistoryTiming
-	check  func(context.Context) error
-	close  func()
+	timing  snajpagentHistoryTiming
+	observe func(context.Context) (snajpagentTeamSeatObservation, error)
+	close   func()
+	drift   bool
 }
+
+var errSnajpagentTeamTimingDrift = errors.New("authenticated Team timing state changed")
 
 func snajpagentTeamStateCut(state sessionview.State) history.Watermark {
 	return history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
+}
+
+// Both states come from the same authenticated owner. An append can preserve
+// an open turn, but idle and terminal samples must keep their exact cut.
+func (seat snajpagentTeamSeatObservation) atTimingState(state sessionview.State, observedAt time.Time) (snajpagentTeamSeatObservation, error) {
+	prior, current := snajpagentTeamStateCut(seat.state), snajpagentTeamStateCut(state)
+	if state.Active != seat.state.Active || state.ActiveTurnID != seat.state.ActiveTurnID || state.ActiveGoals != seat.state.ActiveGoals ||
+		current != prior && (!state.Active || state.ActiveTurnID == "" || !timingBoundAdvances(current, prior)) {
+		return snajpagentTeamSeatObservation{}, errSnajpagentTeamTimingDrift
+	}
+	seat.state = state
+	seat.snapshot.ObservedAtMS = observedAt.UnixMilli()
+	return seat, nil
 }
 
 // Team uses a disposable reader lane. Canceling this exchange cannot evict
@@ -82,13 +98,16 @@ func (s *Server) readSnajpagentTeamTiming(ctx context.Context, op *SnajpagentTea
 	}
 	closeRead := pinned.close
 	defer func() {
-		if result == nil && closeRead != nil {
+		if (result == nil || result.drift) && closeRead != nil {
 			closeRead()
 		}
 	}()
-	cut := snajpagentTeamStateCut(seat.state)
-	if pinned.bound != cut || pinned.observe == nil || closeRead == nil {
+	if pinned.bound != snajpagentTeamStateCut(pinned.state) || pinned.observe == nil || closeRead == nil || ctx.Err() != nil {
 		return nil
+	}
+	atPin, err := seat.atTimingState(pinned.state, pinned.observedAt)
+	if errors.Is(err, errSnajpagentTeamTimingDrift) {
+		return &snajpagentTeamTimingRead{drift: true}
 	}
 	checkSource := func(ctx context.Context) error {
 		if op.Check(ctx) != nil || grant.ctx.Err() != nil {
@@ -118,24 +137,39 @@ func (s *Server) readSnajpagentTeamTiming(ctx context.Context, op *SnajpagentTea
 	if source == nil {
 		return nil
 	}
-	check := func(ctx context.Context) error {
+	latest := atPin
+	observeSeat := func(ctx context.Context) (snajpagentTeamSeatObservation, error) {
 		if selection.strict {
 			if err := checkSource(ctx); err != nil {
-				return err
+				return snajpagentTeamSeatObservation{}, err
 			}
 		}
+		observedAt := time.Now()
 		state, err := observe(ctx)
-		if err != nil || snajpagentTeamStateCut(state) != cut || state.Active != seat.state.Active ||
-			state.ActiveTurnID != seat.state.ActiveTurnID || state.ActiveGoals != seat.state.ActiveGoals {
-			return history.ErrSourceLost
+		if err != nil {
+			return snajpagentTeamSeatObservation{}, err
 		}
-		return nil
+		if err := ctx.Err(); err != nil {
+			return snajpagentTeamSeatObservation{}, err
+		}
+		current, err := latest.atTimingState(state, observedAt)
+		if err != nil {
+			return snajpagentTeamSeatObservation{}, err
+		}
+		latest = current
+		return current, nil
 	}
-	timing, err := readSnajpagentTeamTimingPage(ctx, source, ref, seat, check)
+	timing, err := readSnajpagentTeamTimingPage(ctx, source, ref, atPin, func(ctx context.Context) error {
+		_, err := observeSeat(ctx)
+		return err
+	})
+	if errors.Is(err, errSnajpagentTeamTimingDrift) {
+		return &snajpagentTeamTimingRead{drift: true}
+	}
 	if err != nil {
 		return nil
 	}
-	return &snajpagentTeamTimingRead{timing: timing, check: check, close: closeRead}
+	return &snajpagentTeamTimingRead{timing: timing, observe: observeSeat, close: closeRead}
 }
 
 func readSnajpagentTeamTimingPage(ctx context.Context, source history.Source, ref agentbackend.ConversationRef,
@@ -144,8 +178,11 @@ func readSnajpagentTeamTimingPage(ctx context.Context, source history.Source, re
 	cut := snajpagentTeamStateCut(seat.state)
 	page, err := source.ReadHistoryPage(ctx, history.PageRequest{Target: ref, Watermark: cut,
 		Before: cut.Sequence + 1, Timing: true, Activity: true})
-	if err != nil || page.Watermark != cut || page.Target != ref || check(ctx) != nil {
+	if err != nil || page.Watermark != cut || page.Target != ref {
 		return snajpagentHistoryTiming{}, history.ErrSourceLost
+	}
+	if err := check(ctx); err != nil {
+		return snajpagentHistoryTiming{}, err
 	}
 	return snajpagentHistoryTiming{owner: seat.owner, bound: cut, turn: page.Timing,
 		activity: page.Activity, activeTurn: seat.state.ActiveTurnID,
