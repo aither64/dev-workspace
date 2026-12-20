@@ -1074,9 +1074,11 @@ are shortened to fit; select the row to read the full text, status, token usage 
 budget. An absent goal reserves no row. A failed refresh keeps the last confirmed
 goal with an unavailable warning. Pi conversations do not expose goal controls.
 
-In a protected Snajpagent lead conversation, select **Goals** to see saved goals.
-The selected objective loads separately from its status and usage. If that read
-fails, **Reload goals** tries again without changing the saved goal.
+In a protected Snajpagent lead conversation, **Goals** opens the current goal
+when there is one clear choice. The objective loads separately from its status
+and usage. Use **Saved goals** to inspect other objectives or choose a goal
+when several are unfinished. If a read fails, **Reload goals** reads again
+without changing the saved goal.
 
 When the conversation is idle and has no goal, select **Set goal** beside **Queue
 next** to enter an objective and optional token budget. **Save** creates the goal
