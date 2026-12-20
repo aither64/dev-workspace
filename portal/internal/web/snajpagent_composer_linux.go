@@ -392,6 +392,9 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 		return held, err
 	}
 	if err := delivery.save(ctx, nil, row); err != nil {
+		if errors.Is(err, inputdelivery.ErrComposerIntakeHead) && action(ctx) == nil {
+			return backend.SendResult{Outcome: backend.NotSubmitted}, nil
+		}
 		return held, err
 	}
 	issued := row
@@ -400,7 +403,17 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 		return held, err
 	}
 	if err := delivery.save(ctx, &row, issued); err != nil {
-		return held, err
+		if !errors.Is(err, inputdelivery.ErrComposerIntakeHead) || action(ctx) != nil {
+			return held, err
+		}
+		// Intake won between reservation and issue. Preserve the exact
+		// claim as never issued before returning the draft to the caller.
+		retired := row
+		retired.Retired = true
+		if retireErr := delivery.save(ctx, &row, retired); retireErr != nil {
+			return held, errors.Join(err, retireErr)
+		}
+		return backend.SendResult{Outcome: backend.NotSubmitted}, nil
 	}
 	if err := action(ctx); err != nil {
 		return held, err

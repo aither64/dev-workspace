@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 )
@@ -274,6 +275,10 @@ func (s *ManagedStore) RetryIntake(ctx context.Context, prior ManagedIntake, nex
 	})
 }
 
+// ErrComposerIntakeHead certifies that a different pending delivery blocked
+// a fresh legacy Steer or Queue claim before the managed write.
+var ErrComposerIntakeHead = fmt.Errorf("durable delivery is ahead of Composer: %w", ErrConflict)
+
 // Legacy native proof updates and retirement remain available. Fresh claims
 // may neither reuse an admitted UUID (even a tombstone) nor overtake a head.
 func (s *ManagedStore) checkLegacyIntake(ctx context.Context, next ManagedAttempt) error {
@@ -288,16 +293,27 @@ func (s *ManagedStore) checkLegacyIntake(ctx context.Context, next ManagedAttemp
 	k := ManagedIntakeKey{Session: key.Session, Member: key.Member, Conversation: key.Conversation, ID: key.ExternalID}
 	// Native queue edits and removals operate on already enqueued content.
 	// They share the UUID fence, but do not compete for a new input slot.
-	query := "SELECT EXISTS(SELECT 1 FROM " + managedIntakeTable + " WHERE " + managedIntakeWhere + " AND id=?)"
-	args := append(k.args(), k.ID)
-	if next.Intent.ComposerAction != ComposerEdit && next.Intent.ComposerAction != ComposerWithdraw {
-		query += " OR EXISTS(SELECT 1 FROM " + managedIntakeTable + " WHERE " + managedIntakeWhere + " AND head=1)"
+	const (
+		sameID = iota + 1
+		pendingHead
+	)
+	query := "SELECT CASE WHEN EXISTS(SELECT 1 FROM " + managedIntakeTable + " WHERE " + managedIntakeWhere + " AND id=?) THEN ?"
+	args := append(k.args(), k.ID, sameID)
+	action := next.Intent.ComposerAction
+	if action != ComposerEdit && action != ComposerWithdraw {
+		query += " WHEN EXISTS(SELECT 1 FROM " + managedIntakeTable + " WHERE " + managedIntakeWhere + " AND head=1) THEN ?"
 		args = append(args, k.args()...)
+		args = append(args, pendingHead)
 	}
-	var exists bool
-	err = s.db.QueryRowContext(ctx, query, args...).Scan(&exists)
-	if err == nil && exists {
+	var conflict int
+	if err := s.db.QueryRowContext(ctx, query+" ELSE 0 END", args...).Scan(&conflict); err != nil {
+		return err
+	}
+	if conflict == pendingHead && (action == ComposerSteer || action == ComposerEnqueue) {
+		return ErrComposerIntakeHead
+	}
+	if conflict != 0 {
 		return ErrConflict
 	}
-	return err
+	return nil
 }
