@@ -217,7 +217,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	}
 	for _, scenario := range []string{
 		"composer", "public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "member",
-		"member-irc", "member-direct", "member-caption", "tabs", "whole-fork", "peer-status",
+		"member-irc", "irc-lookup", "member-direct", "member-caption", "tabs", "whole-fork", "peer-status",
 	} {
 		t.Run(scenario, func(t *testing.T) { testProtectedComposerBrowser(t, scenario) })
 	}
@@ -250,7 +250,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			return
 		}
 		if (scenario == "member" || scenario == "member-irc" || scenario == "member-direct" || scenario == "member-caption" || scenario == "tabs" ||
-			scenario == "whole-fork" || scenario == "peer-status" || scenario == "tool-details") && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
+			scenario == "whole-fork" || scenario == "peer-status" || scenario == "tool-details" || scenario == "irc-lookup") && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
 			team := &teamManagementView{Rows: []teamMemberView{
 				{Address: "lead", State: "ready", StateLabel: "ready"},
 				{Address: "implementer0", State: "ready", StateLabel: "ready", ProtectedHistory: true, Scope: strings.Repeat("a", 64)},
@@ -264,7 +264,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				team.RosterRevision = 6
 			}
 			wholeFork := scenario == "whole-fork"
-			f.server.render(w, "session", pageData{
+			data := pageData{
 				Session:        &session.Summary{Manifest: session.Manifest{Slug: f.audience.receipt.Slug, Sensitive: wholeFork}},
 				SessionBackend: "snajpagent", ProtectedLead: true, ProtectedPaging: true, ProtectedTurns: true,
 				ProtectedActivity: true, ProtectedStop: true, ProtectedSend: r.URL.Query().Get("member-send-only") == "", ProtectedComposer: true,
@@ -276,7 +276,17 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				TeamIRCAutomatic: true, TeamIRCGeneration: strings.Repeat("c", 32),
 				TeamView: team, ForkAvailable: wholeFork, ForkInheritsSettings: wholeFork, ForkWholeSession: wholeFork,
 				CreationDate: "2026-12-18",
-			})
+			}
+			if scenario == "irc-lookup" {
+				data.TeamIRCLookupGeneration = data.TeamIRCGeneration
+				if r.URL.Query().Get("legacy") == "1" {
+					// Revoked legacy grant still permits the original lookup.
+					data.TeamIRCGeneration, data.TeamIRCAutomatic = "", false
+					data.TeamIRCLookupGeneration = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+					data.TeamIRCLookupMember = "implementer0"
+				}
+			}
+			f.server.render(w, "session", data)
 			return
 		}
 		if (scenario == "tabs" || scenario == "member-irc") && r.URL.Path == "/api/sessions/"+f.audience.receipt.Slug+"/team" {

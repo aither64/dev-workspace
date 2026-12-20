@@ -2668,6 +2668,13 @@ queries. A Fork or replacement member has its own scope. Agent correspondence
 stays with the agent's private reply request. Local files and owner sockets
 remain accessible to processes running as the trusted workspace account.
 
+If a previous browser IRC send still has an unresolved receipt, open the
+original operator seat's **Conversation** in the same browser tab and select
+**Check IRC delivery**. The check uses the saved request and its original IRC
+grant. It remains available after withdrawal while that grant still matches.
+**Accepted locally** means the writer recorded the request. An unknown
+result keeps the receipt for a later check. The check never sends the message.
+
 ## Team activity statistics
 
 For managed Snajpagent conversations, expand **Details** on a tool event in

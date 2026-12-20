@@ -2688,6 +2688,96 @@ async function checkProtectedMember(page, baseURL, slug) {
   assert.deepEqual(errors, []);
 }
 
+async function checkProtectedIRCLookup(page, baseURL, slug) {
+  const teamScope = "b".repeat(64), threadId = "2".repeat(32);
+  const key = `workspace-portal.protected-irc.${teamScope}`;
+  const original = {id: "12345678-4321-4321-8321-123456789abc", address: "lead", generation: "c".repeat(32)};
+  const legacy = {id: "aaaaaaaa-4321-4321-8321-123456789abc", address: "implementer0",
+    generation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"};
+  const pending = [], lookup = page.getByRole("button", {name: "Check IRC delivery"});
+  const panel = page.locator("#protected-irc-lookup");
+  let seat = original, hold, answer = "unknown";
+  await page.addInitScript(({key, original, legacy}) => {
+    const seed = new URL(location.href).searchParams.get("seed");
+    if (seed === "lead") sessionStorage.setItem(key, JSON.stringify(original));
+    if (seed === "member") sessionStorage.setItem(key, JSON.stringify(legacy));
+    if (seed === "wrong") sessionStorage.setItem(key, JSON.stringify({...original, generation: "1".repeat(32)}));
+  }, {key, original, legacy});
+  const saved = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), key);
+  await page.route("**/thread/page", route => route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1"},
+    json: {threadId, entries: [], status: "idle", hasOlder: false, olderCursor: null}}));
+  await page.route("**/team-thread?**", route => {
+    const address = new URL(route.request().url()).searchParams.get("member");
+    return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1"},
+      json: {member: address, transcript: {threadId: "a".repeat(64), status: "unknown",
+        entries: [], hasOlder: false, olderCursor: null}}});
+  });
+  await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/team", async route => {
+    const request = route.request(), input = request.postDataJSON();
+    assert.equal(request.headers()["x-workspace-team-scope"], teamScope);
+    assert.deepEqual(input, {action: "irc-lookup", address: seat.address, irc: {generation: seat.generation},
+      messageId: seat.id.replaceAll("-", "")});
+    pending.push(input);
+    if (hold) {
+      const current = hold;
+      hold = null;
+      current.ready.resolve();
+      await current.release.promise;
+    }
+    if (answer === "denied") return route.fulfill({status: 403, json: {error: "Denied"}});
+    await route.fulfill({json: {state: answer}}).catch(() => {});
+  });
+  const root = `${baseURL}/${slug}/`;
+  await page.goto(root + "?seed=lead#team");
+  await expect(page.locator("#team #protected-irc-lookup")).toHaveCount(0);
+  await expect(lookup).toBeHidden();
+  assert.equal(pending.length, 0);
+  await page.locator("#session-tab-codex").click();
+  await expect(lookup).toBeVisible();
+  const first = page.waitForResponse(response => response.url().endsWith("/team"));
+  await lookup.click();
+  await first;
+  await expect(lookup).toBeEnabled();
+  assert.deepEqual(await saved(), original);
+
+  const delayed = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
+  hold = delayed;
+  answer = "accepted";
+  await lookup.click();
+  try {
+    await delayed.ready.promise;
+    await page.locator("#session-tab-team").click();
+    await expect(lookup).toBeHidden();
+  } finally { delayed.release.resolve(); }
+  await page.locator("#session-tab-codex").click();
+  await expect(lookup).toBeVisible();
+  assert.deepEqual(await saved(), original);
+  await lookup.click();
+  await expect(panel.getByRole("status")).toHaveText("Accepted locally.");
+  await expect(lookup).toBeHidden();
+  assert.equal(await saved(), null);
+  assert.equal(pending.length, 3);
+
+  await page.goto(root + "?seed=wrong#codex");
+  await expect(lookup).toBeHidden();
+  assert.equal((await saved()).generation, "1".repeat(32));
+  assert.equal(pending.length, 3);
+
+  seat = legacy;
+  answer = "denied";
+  await page.goto(root + "?legacy=1&seed=member#codex");
+  await expect(lookup).toBeHidden();
+  await page.locator("#codex-member").selectOption("implementer0");
+  await expect(lookup).toBeVisible();
+  await lookup.click();
+  await expect(lookup).toBeHidden();
+  assert.deepEqual(await saved(), legacy);
+  assert.equal(pending.length, 4);
+  console.log("Mounted original IRC delivery lookup stayed in Conversation and never sent or replayed a message");
+}
+
 async function checkProtectedMemberIRC(page, baseURL, slug) {
   const scopes = {implementer0: "a".repeat(64), implementer1: "b".repeat(64)};
   const stream = "1".repeat(32), routeLog = [];
@@ -3762,6 +3852,11 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     if (protectedSlug && process.argv[4] === "member-irc") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkProtectedMemberIRC(page, baseURL, protectedSlug);
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "irc-lookup") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedIRCLookup(page, baseURL, protectedSlug);
       return;
     }
     if (protectedSlug && process.argv[4] === "member-direct") {

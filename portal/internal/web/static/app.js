@@ -3880,6 +3880,67 @@
 
   const sharedTeamRoomRoutes = routes => routes.filter(route => route.room === "#team" && !route.peer && route.connected === true);
 
+  const mountProtectedIRCLookup = ({page, browser, assets, send, currentSeat, currentTeamScope}) => {
+    const panel = page.getElementById("protected-irc-lookup");
+    if (!panel) return null;
+    const {scope, generation, member} = panel.dataset;
+    if (!scope || !/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.test(generation)) return null;
+    let storage;
+    try { storage = browser.sessionStorage; } catch (_) {}
+    const store = assets.createDurableAttemptStore({storage, key: `workspace-portal.protected-irc.${scope}`,
+      decode: (id, value) => (value?.address === "lead" || member && value?.address === member) &&
+        value.generation === generation ? {id, address: value.address, generation} : null});
+    const original = store.load()?.[0];
+    if (!original) return null;
+    const button = panel.querySelector("button"), status = panel.querySelector("[role=status]");
+    const reads = createReadScope();
+    let pending = null, settled = false, denied = false;
+    const current = () => !denied && currentSeat() === original.address && currentTeamScope() === scope &&
+      panel.dataset.scope === scope && panel.dataset.generation === generation && panel.dataset.member === member;
+    const stillSaved = () => {
+      const saved = store.load()?.[0];
+      return saved?.id === original.id && saved.address === original.address && saved.generation === original.generation;
+    };
+    const pause = () => {
+      reads.pause();
+      pending = null;
+      panel.hidden = true;
+    };
+    const refresh = () => {
+      if (!current()) { pause(); return; }
+      reads.resume();
+      panel.hidden = !settled && !stillSaved();
+      button.hidden = settled;
+      button.disabled = Boolean(pending);
+    };
+    button.addEventListener("click", async () => {
+      if (!current() || !stillSaved() || pending || settled) return;
+      const read = reads.begin(8_000);
+      pending = read;
+      refresh();
+      const active = () => current() && read.isCurrent() && pending === read && stillSaved();
+      try {
+        const result = await send(scope, {action: "irc-lookup", address: original.address,
+          irc: {generation: original.generation}, messageId: original.id.replaceAll("-", "")}, read.signal);
+        if (!active()) return;
+        if (result.state === "accepted" || result.state === "refused") {
+          settled = store.remove(original.id);
+          status.textContent = settled ? (result.state === "accepted" ? "Accepted locally." : "Request refused.") :
+            "Browser storage is unavailable. The delivery check could not be saved.";
+        } else status.textContent = "IRC message delivery could not be confirmed.";
+      } catch (error) {
+        if (active()) {
+          denied = [401, 403, 404].includes(error.status);
+          status.textContent = "IRC message delivery could not be confirmed.";
+        }
+      } finally {
+        read.finish();
+        if (pending === read) { pending = null; refresh(); }
+      }
+    });
+    return {pause, refresh};
+  };
+
   const mountProtectedTeam = ({body, page, browser, assets, request, currentScope, openMember}) => {
     const panel = page.getElementById("team");
     if (!panel?.hasAttribute("data-protected-team")) return null;
@@ -4587,7 +4648,7 @@
     let restoreScroll = false;
     let newestRead = null, lastCountRefresh = -Infinity, countRefreshPending = false;
     let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, clearLimits = null, stop = null;
-    let refreshRepositories, peerActivity;
+    let refreshRepositories, peerActivity, ircLookup;
     let activeOffers = {}, queueView = null, activitySnapshot = null;
     const changedHistory = new Error("Conversation history changed");
     const publicRows = new WeakMap();
@@ -4646,6 +4707,7 @@
     };
     const clear = (keepActivity = false) => {
       pauseHistoryReads();
+      ircLookup?.pause();
       memberFrontier = "";
       if (!keepActivity) {
         activitySnapshot = null;
@@ -5681,6 +5743,7 @@
     const observeLead = () => {
       if (!boundScope()) { retire(false); return; }
       if (retired) return;
+      ircLookup?.refresh();
       const visible = currentHistoryScope();
       composer?.setUploadMetadataActive(leadConversation());
       if (visible !== historyVisible) {
@@ -5763,6 +5826,7 @@
         }
         if (historyLost && isCurrent() && currentScope() && !retired) {
           historyLost = false;
+          ircLookup?.refresh();
           // The sync lane may already have completed a fenced cycle internally.
           assets.renderConnectionStatus(notice, {status: "connected"}, () => sync?.retry());
         }
@@ -5891,6 +5955,12 @@
     clearResources = mountProtectedResources({
       body, page, browser, assets, request, bound: () => !retired && boundScope(),
       isRetired: () => retired, onRetired: retire,
+    });
+    ircLookup = mountProtectedIRCLookup({
+      page, browser, assets,
+      currentSeat: () => activeConversation() && !historyLost && (!member || member.scope) ? member?.address || "lead" : "",
+      currentTeamScope: () => teamPanel?.dataset.protectedTeam,
+      send: (teamScope, payload, signal) => sendProtectedTeamAction(request, slug, teamScope, payload, signal),
     });
     clearTeam = mountProtectedTeam({body, page, browser, assets, request, currentScope: () => !retired && currentScope(), openMember});
     clearMonitors = mountProtectedMonitors({

@@ -891,9 +891,26 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 	data.TeamIRCAutomatic = lead.receipt.Request.Team != nil
 	if data.TeamIRCAutomatic {
 		view.CanAdd = false
-		if room := roster.RoomIRC; room != nil && room.State == "enabled" &&
+		if room := roster.RoomIRC; room != nil &&
 			room.SupervisorSHA256 == inputdelivery.Digest(lead.custody.Supervisor.WorkerHost()) {
-			data.TeamIRCGeneration = room.Generation
+			if len(room.Owners) > 0 && room.Owners[0].Session == lead.custody.Owner.SessionID &&
+				room.Owners[0].Instance == lead.custody.Owner.InstanceID &&
+				room.Owners[0].WorkerSHA256 == inputdelivery.Digest(lead.custody.Worker) {
+				data.TeamIRCLookupGeneration = room.Generation
+			}
+			if room.State == "enabled" {
+				data.TeamIRCGeneration = room.Generation
+			}
+		}
+	} else if grant := roster.IRC; grant != nil && grant.LeadSession == lead.custody.Owner.SessionID &&
+		grant.LeadInstance == lead.custody.Owner.InstanceID {
+		data.TeamIRCLookupGeneration = grant.Generation
+		for _, member := range roster.Members {
+			if member.Selection.Address == grant.Member && member.Ready != nil &&
+				member.Ready.SessionID == grant.MemberSession && member.Ready.InstanceID == grant.MemberInstance {
+				data.TeamIRCLookupMember = grant.Member
+				break
+			}
 		}
 	}
 	data.TeamCount = countSnapshot{Known: true, Value: len(view.Rows), ObservedAt: time.Now().UTC().Format(time.RFC3339)}

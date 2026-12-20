@@ -55,6 +55,12 @@
         {{template "session-connection-notice"}}
         {{if .ProtectedActivity}}{{template "session-conversation-duration" .}}{{end}}
         <p id="protected-transcript-source" class="notice warning" role="status" hidden></p>
+        {{if and .TeamOperatorScope .TeamIRCLookupGeneration}}
+        <div id="protected-irc-lookup" data-scope="{{.TeamOperatorScope}}" data-generation="{{.TeamIRCLookupGeneration}}" data-member="{{.TeamIRCLookupMember}}" hidden>
+          <p role="status">IRC message delivery could not be confirmed.</p>
+          <button type="button" class="quiet">Check IRC delivery</button>
+        </div>
+        {{end}}
         <div class="transcript-history">
           {{if or .ProtectedPaging .ProtectedTeam}}<div id="history-controls" class="history-controls" hidden><button id="load-older" type="button" class="quiet" hidden>Load older</button><button id="repair-history" type="button" class="quiet" hidden>Retry history</button></div>{{end}}
           <div id="transcript" class="transcript"><div id="transcript-entries" role="log" aria-label="Conversation"><p class="empty">Loading conversation…</p></div></div>
