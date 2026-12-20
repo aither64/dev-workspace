@@ -245,17 +245,43 @@ func checkSnajpagentAttachmentVisibility(ctx context.Context, owner ownerlaunch.
 
 // A terminal receipt can be recovered after payload loss. Catalog cleanup
 // only touches the original pending claim and cannot downgrade that receipt.
-func (d snajpagentDirectDelivery) settleFiles(ctx context.Context, item string) {
+func (d snajpagentDirectDelivery) settleFiles(ctx context.Context, item string) error {
 	files := d.intent.Files
-	if files == nil || d.uploads == nil || d.checkRead(ctx) != nil {
-		return
+	if files == nil || d.uploads == nil {
+		return sessionlaunch.ErrHeld
+	}
+	if err := d.checkRead(ctx); err != nil {
+		return err
 	}
 	ref := d.intent.Recipient
-	_ = d.uploads.SettleSendClaim(ctx, uploads.SendClaim{
+	return d.uploads.SettleSendClaim(ctx, uploads.SendClaim{
 		ScopeID: files.Scope, Attempt: d.intent.BrowserID, Slug: ref.Session.Slug,
 		Thread: snajpagentUploadThread(ref), Epoch: d.admission.DeletionHistorySHA256,
 		Text: d.intent.Caption, Wire: d.intent.Text, FileIDs: files.IDs,
 	}, item)
+}
+
+const snajpagentSendAttachmentsHeader = "X-Workspace-Send-Attachments"
+
+var errSnajpagentLegacyFileHeadRefused = errors.New("unissued legacy Direct file claim released")
+
+// Only an exact, pre-issue other-head conflict reaches here. A reservation
+// written by this request must first be retired by its exact CAS.
+func (d snajpagentDirectDelivery) releaseFilesBlockedByIntake(ctx context.Context, issue *snajpagentDirectIssue, reserved *inputdelivery.ManagedAttempt) error {
+	if err := issue.action(ctx, d.intent); err != nil {
+		return err
+	}
+	if reserved != nil {
+		retired := *reserved
+		retired.Retired = true
+		if err := d.save(ctx, reserved, retired); err != nil {
+			return err
+		}
+	}
+	if err := d.settleFiles(ctx, ""); err != nil {
+		return err
+	}
+	return errSnajpagentLegacyFileHeadRefused
 }
 
 // Keep file proofs local to one lifecycle operation. Cold History continues

@@ -241,6 +241,15 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		access.Client != nil || access.Recheck != nil {
 		return result, sessionlaunch.ErrHeld
 	}
+	if missing && intent.Files != nil && access.destination != nil && provision.StoreVersion == 2 && issue.commitIssue == nil {
+		err := store.CheckLegacyDirectIntake(ctx, key)
+		if err == inputdelivery.ErrDirectIntakeHead {
+			return result, delivery.releaseFilesBlockedByIntake(ctx, issue, nil)
+		}
+		if err != nil {
+			return result, err
+		}
+	}
 	if issue.RequestID == "" && access.destination != nil {
 		var requestID [16]byte
 		if _, err := rand.Read(requestID[:]); err != nil {
@@ -1004,6 +1013,10 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), lead.Owner, group)
 		},
 	}, issue)
+	filesReleased := err == errSnajpagentLegacyFileHeadRefused
+	if filesReleased {
+		result, err = backend.SendResult{Outcome: backend.NotSubmitted}, nil
+	}
 	busy := !request.Retry && sentFresh && result.Outcome == backend.NotSubmitted &&
 		errors.Is(err, sessionview.ErrControllerBusy)
 	if err != nil && !busy {
@@ -1046,7 +1059,11 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		op.sendRenewal = true
 		op.transport.checkPublication = installed.CheckOperator
 	}
-	return op.publishSend(ctx, result, busy && !isPlan)
+	result, err = op.publishSend(ctx, result, busy && !isPlan)
+	if filesReleased && err == nil {
+		op.transport.Header().Set(snajpagentSendAttachmentsHeader, "released")
+	}
+	return result, err
 }
 
 // Direct execution binds current settings from its proved native state.
@@ -1308,6 +1325,16 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 	d.commitIssue = issue.commitIssue
 	issued, err := d.saveIssued(ctx, row, admit)
 	if err != nil {
+		if err == inputdelivery.ErrDirectIntakeHead && files != nil && d.reserved == nil && d.commitIssue == nil {
+			prior, readErr := d.store.Load(ctx, d.key)
+			if errors.Is(readErr, inputdelivery.ErrNotFound) {
+				return held, d.releaseFilesBlockedByIntake(ctx, &issue, nil)
+			}
+			if readErr != nil || !reflect.DeepEqual(prior, row) {
+				return held, errors.Join(err, readErr)
+			}
+			return held, d.releaseFilesBlockedByIntake(ctx, &issue, &prior)
+		}
 		return held, err
 	}
 	checkFrame := live.checkAction
@@ -1651,6 +1678,9 @@ func (d snajpagentDirectDelivery) save(ctx context.Context, prior *inputdelivery
 		_, readErr := d.store.Load(ctx, d.key)
 		if errors.Is(readErr, inputdelivery.ErrNotFound) {
 			readErr = nil
+		}
+		if err == inputdelivery.ErrDirectIntakeHead && readErr == nil {
+			return err
 		}
 		return errors.Join(err, readErr)
 	}

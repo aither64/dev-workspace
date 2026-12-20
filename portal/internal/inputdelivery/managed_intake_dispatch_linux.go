@@ -279,6 +279,19 @@ func (s *ManagedStore) RetryIntake(ctx context.Context, prior ManagedIntake, nex
 // a fresh legacy Steer or Queue claim before the managed write.
 var ErrComposerIntakeHead = fmt.Errorf("durable delivery is ahead of Composer: %w", ErrConflict)
 
+// ErrDirectIntakeHead certifies that a different pending delivery blocked
+// a legacy Direct reservation or its transition to issued.
+var ErrDirectIntakeHead = fmt.Errorf("durable delivery is ahead of Direct: %w", ErrConflict)
+
+// CheckLegacyDirectIntake checks the legacy FIFO and UUID fences before
+// opening a native controller. It does not replace the issue-time CAS.
+func (s *ManagedStore) CheckLegacyDirectIntake(ctx context.Context, key ManagedKey) error {
+	if s.version != 2 || key.Kind != ManagedDirect || key.validate(s.workspace) != nil {
+		return ErrInvalid
+	}
+	return s.access(ctx, func(ctx context.Context) error { return s.legacyIntakeConflict(ctx, key, "") })
+}
+
 // Legacy native proof updates and retirement remain available. Fresh claims
 // may neither reuse an admitted UUID (even a tombstone) nor overtake a head.
 func (s *ManagedStore) checkLegacyIntake(ctx context.Context, next ManagedAttempt) error {
@@ -286,6 +299,10 @@ func (s *ManagedStore) checkLegacyIntake(ctx context.Context, next ManagedAttemp
 	if key.Kind != ManagedDirect && key.Kind != ManagedComposer {
 		return nil
 	}
+	return s.legacyIntakeConflict(ctx, key, next.Intent.ComposerAction)
+}
+
+func (s *ManagedStore) legacyIntakeConflict(ctx context.Context, key ManagedKey, action ComposerAction) error {
 	available, err := s.intakeAvailable(ctx)
 	if err != nil || !available {
 		return err
@@ -299,7 +316,6 @@ func (s *ManagedStore) checkLegacyIntake(ctx context.Context, next ManagedAttemp
 	)
 	query := "SELECT CASE WHEN EXISTS(SELECT 1 FROM " + managedIntakeTable + " WHERE " + managedIntakeWhere + " AND id=?) THEN ?"
 	args := append(k.args(), k.ID, sameID)
-	action := next.Intent.ComposerAction
 	if action != ComposerEdit && action != ComposerWithdraw {
 		query += " WHEN EXISTS(SELECT 1 FROM " + managedIntakeTable + " WHERE " + managedIntakeWhere + " AND head=1) THEN ?"
 		args = append(args, k.args()...)
@@ -309,8 +325,13 @@ func (s *ManagedStore) checkLegacyIntake(ctx context.Context, next ManagedAttemp
 	if err := s.db.QueryRowContext(ctx, query+" ELSE 0 END", args...).Scan(&conflict); err != nil {
 		return err
 	}
-	if conflict == pendingHead && (action == ComposerSteer || action == ComposerEnqueue) {
-		return ErrComposerIntakeHead
+	if conflict == pendingHead {
+		if key.Kind == ManagedDirect {
+			return ErrDirectIntakeHead
+		}
+		if action == ComposerSteer || action == ComposerEnqueue {
+			return ErrComposerIntakeHead
+		}
 	}
 	if conflict != 0 {
 		return ErrConflict
