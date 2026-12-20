@@ -26,14 +26,16 @@ const conversationWorkSource = () => appSection("  const mountConversationWork =
 const tick = () => new Promise(setImmediate);
 const deferred = () => {let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};};
 
-test("protected composer checks the original delivery once and fences its result", async t => {
+test("protected composer schedules exact original receipts and fences their results", async t => {
   const {mountProtectedDirectComposer, createProtectedLeadClient} = require("./static/app.js");
   const id = "00112233-4455-4677-8899-aabbccddeeff", selection = "a".repeat(64), scope = "b".repeat(64);
   const message = "saved draft", turn = "c".repeat(32);
   const receipt = attempt => ({clientUserMessageId: id, turnId: attempt.turn || "", steered: Boolean(attempt.turn)});
+  t.mock.timers.enable({apis: ["setTimeout", "Date"]});
+  const runCheck = async () => { await tick(); t.mock.timers.tick(2); await tick(); };
   function mount({saved = null, visible = true, steer = false, values = new Map(), issued = new Map(), accepted = new Map(),
     failPromotion = false, failAfterMove = false, failAccepted = false, failIssueRemoval = false, draft = saved ? "" : message,
-    binding, originalD = false, renewal = false, reload = false, opener = null} = {}) {
+    binding = "f".repeat(64), originalD = false, renewal = false, reload = false, opener = null} = {}) {
     const textarea = Object.assign(new EventTarget(), {maxLength: 100, value: draft});
     const form = Object.assign(new EventTarget(), {elements: {message: textarea}, querySelector: () => null});
     const check = new EventTarget(), send = new EventTarget();
@@ -69,7 +71,7 @@ test("protected composer checks the original delivery once and fences its result
       {content: binding, hasAttribute: attribute => attribute === "data-original-previous-primary" && originalD}, querySelectorAll: selector =>
       selector === "[data-protected-queue-mutation], [data-protected-plan-mutation]" ? mutations : []};
     const composer = mountProtectedDirectComposer({page, browser, client, assets, key: scope,
-      currentScope: () => visible && activeScope, ownsScope: () => activeScope, frontier: () => frontier,
+      currentScope: () => visible && activeScope, ownsScope: () => activeScope, getScope: () => scope, frontier: () => frontier,
       ordinaryFrontier: () => "", canRenew: () => Boolean(binding && renewal),
       composerOffers: () => steer ? {steer: selection, turn} : {}, consume() {}, refresh: (...args) => refreshes.push(args)});
     t.after(() => {activeScope = false; composer.pause();});
@@ -93,14 +95,11 @@ test("protected composer checks the original delivery once and fences its result
     f.textarea.value = message;
     f.textarea.dispatchEvent(new Event("input"));
     original.reject(new TypeError("dispatch response lost"));
-    await tick();
-    assert.equal(f.requests.length, 1, "without a renewal capability the original is checked manually");
-    assert.equal(f.check.hidden, false);
-    f.check.dispatchEvent(new Event("click"));
+    await runCheck();
     assert.equal(f.requests.length, 2);
     sameLookup(original, f.requests[1]);
     for (let i = 0; i < 10; i++) f.composer.update();
-    f.check.dispatchEvent(new Event("click"));
+    await runCheck();
     assert.equal(f.requests.length, 2);
     f.requests[1].resolve(receipt(f.saved()));
     await tick();
@@ -108,29 +107,27 @@ test("protected composer checks the original delivery once and fences its result
     assert.equal(f.textarea.value, message, "an equal-text edit is still a newer draft");
     assert.equal(f.uuidCalls(), 1);
     assert.equal(f.refreshes.length, 2);
+    f.leave();
   }
   const ambiguous = mount();
   ambiguous.form.dispatchEvent(new Event("submit", {cancelable: true}));
   ambiguous.requests[0].reject(new TypeError("original response lost"));
-  await tick();
-  assert.equal(ambiguous.requests.length, 1);
-  ambiguous.check.dispatchEvent(new Event("click"));
+  await runCheck();
   sameLookup(ambiguous.requests[0], ambiguous.requests[1]);
   ambiguous.requests[1].reject(new TypeError("lookup response lost"));
   await tick();
   assert.equal(ambiguous.requests.length, 2);
   assert.equal(ambiguous.saved().id, id);
-  assert.equal(ambiguous.check.disabled, false);
+  ambiguous.leave();
 
   const saved = {id, selection, message};
-  const restored = mount({saved, visible: false});
-  await tick();
+  const restored = mount({saved, visible: false, reload: true});
+  await runCheck();
   assert.equal(restored.requests.length, 0);
   restored.visible(true);
-  await tick();
-  assert.equal(restored.requests.length, 0);
+  await runCheck();
+  assert.equal(restored.requests.length, 1);
   assert.equal(restored.textarea.value, "");
-  restored.check.dispatchEvent(new Event("click"));
   assert.deepEqual(restored.requests[0].body, {message, clientUserMessageId: id, retry: true});
   restored.leave();
   assert(restored.requests[0].signal.aborted);
@@ -147,14 +144,14 @@ test("protected composer checks the original delivery once and fences its result
   assert.equal(interrupted.requests.length, 0);
   assert.equal(issued.get(id).message, message);
   interrupted.leave();
-  const recovered = mount({values, issued, draft: ""});
-  await tick();
-  assert.equal(recovered.requests.length, 0);
-  recovered.check.dispatchEvent(new Event("click"));
+  const recovered = mount({values, issued, draft: "", reload: true});
+  await runCheck();
+  assert.equal(recovered.requests.length, 1);
   assert.deepEqual(recovered.requests[0].body, {message, clientUserMessageId: id, retry: true});
   recovered.requests[0].resolve(receipt(issued.get(id)));
   await tick();
   assert.equal(issued.size, 1, "accepted original survives until the exact visible handoff");
+  recovered.leave();
 
   const orderKey = `workspace-portal.protected-direct.${scope}.order`;
   const inert = {id: "11112233-4455-4677-8899-aabbccddeeff", message: "Restored unsent text",
@@ -168,12 +165,12 @@ test("protected composer checks the original delivery once and fences its result
   assert.deepEqual(JSON.parse(skippedOrder.get(orderKey)).entries.map(row => row.id), [id, inert.id]);
   assert.deepEqual(skippedIssues.get(id), saved);
   interruptedSkip.leave();
-  const restoredSkip = mount({values: skippedOrder, issued: skippedIssues, draft: ""});
-  await tick();
-  assert.equal(restoredSkip.requests.length, 0);
+  const restoredSkip = mount({values: skippedOrder, issued: skippedIssues, draft: "", reload: true});
+  await runCheck();
+  assert.equal(restoredSkip.requests.length, 1);
   assert.deepEqual(JSON.parse(skippedOrder.get(orderKey)).entries, [inert]);
-  restoredSkip.check.dispatchEvent(new Event("click"));
   assert.deepEqual(restoredSkip.requests[0].body, {message, clientUserMessageId: id, retry: true});
+  restoredSkip.leave();
 
   for (const [reload, originalD, renewal, opener, issuedFirst, count] of [
     [true, true, true, null, false, 1], [true, false, true, null, false, 0], [false, true, true, {}, false, 0],
@@ -198,6 +195,7 @@ test("protected composer checks the original delivery once and fences its result
       fresh[0].resolve(receipt(saved));
       await tick();
     }
+    existing.leave();
   }
 
   const renewingOrder = new Map(), renewingIssues = new Map();
@@ -212,12 +210,12 @@ test("protected composer checks the original delivery once and fences its result
   assert.deepEqual(JSON.parse([...renewingOrder.values()][0]).entries,
     [{id, message, action: "send", attachmentIds: [], state: "waiting"}]);
   renewing.leave();
-  const reopened = mount({values: renewingOrder, issued: renewingIssues, draft: ""});
-  await tick();
-  assert.equal(reopened.requests.length, 0, "overlap does not resume a fresh Send");
+  const reopened = mount({values: renewingOrder, issued: renewingIssues, draft: "", reload: true});
+  await runCheck();
+  assert.equal(reopened.requests.length, 1, "overlap permits only the original receipt lookup");
   assert.deepEqual(JSON.parse([...renewingOrder.values()][0]).entries, []);
-  reopened.check.dispatchEvent(new Event("click"));
   sameLookup(firstRenewal, reopened.requests[0]);
+  reopened.leave();
 
   const cappedOrder = new Map(), cappedRenewal = mount({values: cappedOrder});
   const renewable = () => Object.assign(new Error("New offer needed"), {
@@ -259,25 +257,28 @@ test("protected composer checks the original delivery once and fences its result
   assert.equal(refused.textarea.value, message, "terminal refusal restores the original draft");
 
   const accepted = new Map(), oldIssue = new Map([[id, saved]]);
-  const quota = mount({accepted, issued: oldIssue, failAccepted: true, draft: ""});
-  quota.check.dispatchEvent(new Event("click"));
+  const quota = mount({accepted, issued: oldIssue, failAccepted: true, draft: "", reload: true});
+  await runCheck();
   quota.requests[0].resolve(receipt(saved));
   await tick();
   assert.equal(accepted.size, 0);
   assert.deepEqual(oldIssue.get(id), saved, "failed accepted-preview save keeps the exact lookup record");
   assert.equal(quota.requests.length, 1);
+  quota.leave();
 
-  const acceptInterrupted = mount({accepted, issued: oldIssue, draft: ""});
-  acceptInterrupted.check.dispatchEvent(new Event("click"));
+  const acceptInterrupted = mount({accepted, issued: oldIssue, draft: "", reload: true});
+  await runCheck();
   acceptInterrupted.requests[0].resolve(receipt(saved));
   await tick();
   assert.equal(accepted.get(id).anchor, null, "missing display metadata does not invalidate acceptance");
   assert.deepEqual(oldIssue.get(id), saved, "acceptance keeps the original unchanged");
-  const acceptRestored = mount({accepted, issued: oldIssue, draft: ""});
-  await tick();
-  assert.equal(acceptRestored.requests.length, 0);
+  acceptInterrupted.leave();
+  const acceptRestored = mount({accepted, issued: oldIssue, draft: "", reload: true});
+  await runCheck();
+  assert.deepEqual(acceptRestored.requests.map(({body}) => body), [{message, clientUserMessageId: id, retry: true}]);
   assert.equal(oldIssue.size, 1, "acceptance does not consume the saved original at mount");
   assert.deepEqual(accepted.get(id).original, saved);
+  acceptRestored.leave();
 
   const full = new Map(Array.from({length: 20}, (_, index) => {
     const entryId = `${String(index).padStart(8, "0")}${id.slice(8)}`;
@@ -302,21 +303,20 @@ test("protected composer checks the original delivery once and fences its result
   for (const control of open.mutations) assert.equal(control.disabled, false, control.label);
   assert.equal(open.notice.hidden, true);
 
-  const cappedLookup = mount({saved, accepted: belowCapacity});
-  assert.equal(cappedLookup.check.disabled, false);
-  cappedLookup.check.dispatchEvent(new Event("click"));
-  assert.deepEqual(cappedLookup.requests[0].body, {message, clientUserMessageId: id, retry: true});
+  const cappedLookup = mount({saved, accepted: belowCapacity, reload: true});
+  await runCheck();
+  assert.equal(cappedLookup.requests[0].body.retry, true);
+  assert.equal(cappedLookup.uuidCalls(), 0);
+  cappedLookup.leave();
 
-  const unknown = mount({saved});
-  await tick();
-  assert.equal(unknown.requests.length, 0);
-  unknown.check.dispatchEvent(new Event("click"));
+  const unknown = mount({saved, reload: true});
+  await runCheck();
   unknown.requests[0].resolve({...receipt(saved), clientUserMessageId: "another request"});
   await tick();
   for (let i = 0; i < 10; i++) unknown.composer.update();
   assert.equal(unknown.requests.length, 1);
   assert.deepEqual(unknown.saved(), saved);
-  assert.equal(unknown.check.disabled, false);
+  assert.equal(unknown.uuidCalls(), 0);
 });
 
 test("protected queue origins require one complete verified set of sealed edited rows", () => {
