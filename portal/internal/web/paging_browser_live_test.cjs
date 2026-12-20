@@ -1672,9 +1672,13 @@ async function checkPublicHistory(page, baseURL, slug) {
     ["unproved unavailable response", finalRows, null, 503],
     ["denied response", finalRows, "public-v1", 403],
   ]) {
+    const landing = url => url.pathname === `/${slug}/`;
+    const denyLanding = route => route.request().isNavigationRequest() ? route.fallback() : route.fulfill({status: 403});
+    if (httpStatus === 503) await page.route(landing, denyLanding);
     await refresh(historyReply(rows, {marker, httpStatus, status: "idle", headers: {"X-Workspace-Send-Frontier": sendFrontier}}));
     await expect(page.locator("#transcript .message"), label).toHaveCount(0);
     await expect(send, label).toBeDisabled();
+    if (httpStatus === 503) await page.unroute(landing, denyLanding);
     await refresh(historyReply(finalRows, {status: "idle"}));
     await expect(assistantRow).toHaveText("Completed answer");
   }
@@ -2617,8 +2621,12 @@ async function checkProtectedMember(page, baseURL, slug) {
   };
   await refreshMember(retryResponse);
   await expect(transcript.locator(".message")).toHaveCount(2);
+  const landing = url => url.pathname === `/${slug}/`;
+  const denyLanding = route => route.request().isNavigationRequest() ? route.fallback() : route.fulfill({status: 403});
+  await page.route(landing, denyLanding);
   await refreshMember({status: 503, json: {}});
   await expect(transcript.locator(".message")).toHaveCount(0);
+  await page.unroute(landing, denyLanding);
   await refreshMember();
   await expect(transcript).toContainText("implementer1 reply");
   await refreshMember({status: 404, json: {}});
@@ -2677,11 +2685,11 @@ async function checkProtectedMember(page, baseURL, slug) {
 
   wrongScope = true;
   await page.goto(`${url}?member=implementer1#codex`);
-  await expect(page.locator("#conversation-connection")).toContainText("Conversation backend is unavailable");
+  await expect(page.locator("#conversation-connection")).toContainText("Couldn’t load the conversation.");
   await expect(transcript.locator(".message")).toHaveCount(0);
   await expect(status).toHaveText("Working");
   await page.goto(`${url}?member=reviewer0#codex`);
-  await expect(page.locator("#conversation-connection")).toContainText("Conversation backend is unavailable");
+  await expect(page.locator("#conversation-connection")).toContainText("Couldn’t load the conversation.");
   await expect(transcript.locator(".message")).toHaveCount(0);
   await expect(editor).toBeHidden();
   assert.ok(reads.includes("lead") && reads.includes("implementer0") && reads.includes("implementer1"));
@@ -2874,7 +2882,7 @@ async function checkProtectedMemberIRC(page, baseURL, slug) {
   assert.equal(forbiddenSessionReads, 0);
   projection = "";
   await page.goto(`${baseURL}/${slug}/?member=implementer0#codex`);
-  await expect(page.locator("#conversation-connection")).toContainText("Conversation backend is unavailable");
+  await expect(page.locator("#conversation-connection")).toContainText("Couldn’t load the conversation.");
   await expect(rows).toHaveCount(0);
   console.log("Mounted member Messages and signed Team history retained their scopes and shared event identity");
 }
@@ -3187,7 +3195,7 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   firstHistoryDenied = true;
   await page.clock.fastForward(300);
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await expect(page.locator("#conversation-connection")).toContainText("Conversation backend is unavailable");
+  await expect(page.locator("#conversation-connection")).toContainText("Couldn’t load the conversation.");
   await expect(preview).toHaveCount(0);
   firstHistoryDenied = false;
   await page.clock.fastForward(300);

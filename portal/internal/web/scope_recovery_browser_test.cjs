@@ -11,14 +11,13 @@ async function main() {
   try {
     const page = await browser.newPage({ignoreHTTPSErrors: true});
     const member = mode === "member";
-    let staleMemberScope;
-    const olderStarted = Promise.withResolvers(), releaseOlder = Promise.withResolvers();
+    let staleMemberScope, memberUnavailable = false, memberRows = 35;
+    const releaseOlder = Promise.withResolvers();
     const seenMemberScopes = [];
     if (member) {
       await page.route(url => url.href.startsWith(memberPath), async route => {
         const scope = route.request().headers()["x-workspace-conversation-scope"];
         if (new URL(route.request().url()).searchParams.has("cursor")) {
-          olderStarted.resolve();
           await releaseOlder.promise;
           await route.fulfill({json: {member: "implementer0", transcript: {threadId: scope,
             status: "unknown", entries: [{itemId: "late", kind: "agentMessage", text: "Late retired history"}],
@@ -26,8 +25,9 @@ async function main() {
           return;
         }
         seenMemberScopes.push(scope);
+        if (memberUnavailable) return route.fulfill({status: 503, json: {}});
         if (scope === staleMemberScope) return route.fulfill({status: 404, json: {}});
-        const entries = Array.from({length: 35}, (_, index) => ({
+        const entries = Array.from({length: memberRows}, (_, index) => ({
           itemId: `fixture-${index}`, kind: "agentMessage", text: `Selected member row ${index}`,
         }));
         return route.fulfill({json: {member: "implementer0", transcript: {threadId: scope,
@@ -45,12 +45,35 @@ async function main() {
     assert.match(owner, /^[a-f0-9]{64}$/);
     await page.evaluate(() => { window.fixtureOriginalDocument = true; });
 
+    const connectionMessage = page.locator("#conversation-connection span").first();
     const draft = page.locator("#message-form textarea");
     const picker = page.locator("#codex-member");
     if (member) {
       await expect(picker).toHaveValue("implementer0");
+      await page.locator("#transcript").evaluate(node => { node.scrollTop = 180; });
+      memberUnavailable = true;
+      const failedPage = page.waitForResponse(response => response.url().startsWith(memberPath) && response.status() === 503, {timeout: 7000});
+      await page.clock.runFor(300);
+      await page.evaluate(() => dispatchEvent(new Event("online")));
+      await page.clock.runFor(300);
+      await failedPage;
+      await expect(connectionMessage).toHaveText("Reconnecting…");
+      await expect(page.locator("#transcript-entries")).toHaveJSProperty("inert", true);
+      await page.locator('[data-session-tab="files"]').click();
+      await page.locator('[data-session-tab="codex"]').click();
+      await expect(page.locator("#transcript")).toContainText("Selected member row 0");
+      assert.equal(await page.locator("#transcript").evaluate(node => node.scrollTop), 180);
+      memberUnavailable = false;
+      memberRows++;
+      await page.clock.runFor(300);
+      await page.evaluate(() => dispatchEvent(new Event("online")));
+      await page.clock.runFor(300);
+      await expect(page.locator("#transcript")).toContainText("Selected member row 35");
+      await expect(page.locator("#transcript-entries")).toHaveJSProperty("inert", false);
+      const olderStarted = page.waitForRequest(request => request.url().startsWith(memberPath) &&
+        new URL(request.url()).searchParams.has("cursor"), {timeout: 7000});
       await page.getByRole("button", {name: "Load older"}).click();
-      await olderStarted.promise;
+      await olderStarted;
       await page.locator("#transcript").evaluate(node => { node.scrollTop = 180; });
       staleMemberScope = seenMemberScopes.at(-1);
     } else {
@@ -80,11 +103,26 @@ async function main() {
       if (request.method() !== "GET") writes.push(url.pathname);
     });
     const oldURL = page.url();
+    const landingStarted = page.waitForRequest(request => new URL(request.url()).pathname === `/${slug}/`, {timeout: 7000});
+    const releaseLanding = Promise.withResolvers();
+    await page.route(url => url.pathname === `/${slug}/`, async route => {
+      await releaseLanding.promise;
+      await route.continue().catch(() => {});
+    }, {times: 1});
     assert.equal((await page.request.post(origin + "/fixture/restart")).status(), 204);
     // Let the normal refresh discover retirement. Keep the member's
     // original Older request in flight inside its read deadline.
-    if (member) await page.evaluate(() => dispatchEvent(new Event("online")));
-    else await page.clock.fastForward(61_000);
+    if (member) {
+      await page.clock.runFor(300);
+      await page.evaluate(() => dispatchEvent(new Event("online")));
+      await page.clock.runFor(350);
+    } else await page.clock.fastForward(61_000);
+    await landingStarted;
+    await expect(connectionMessage).toHaveText("Reconnecting…");
+    await expect(page.locator("#transcript .message").first()).toBeAttached();
+    await expect(page.locator("#transcript-entries")).toHaveJSProperty("inert", true);
+    if (member) assert.equal(await page.locator("#transcript").evaluate(node => node.scrollTop), 180);
+    releaseLanding.resolve();
     await expect(page.locator("body")).not.toHaveAttribute("data-conversation-scope", initialScope);
     await expect(page).toHaveURL(oldURL);
     assert.equal(await page.evaluate(() => window.fixtureOriginalDocument), true);
@@ -95,7 +133,8 @@ async function main() {
       await expect(page.locator("#transcript")).toContainText("Selected member row 0");
       const newMemberScope = await picker.locator('option[value="implementer0"]').getAttribute("data-member-scope");
       assert.notEqual(newMemberScope, staleMemberScope);
-      assert.equal(seenMemberScopes.at(-1), newMemberScope);
+      await expect.poll(() => seenMemberScopes.at(-1)).toBe(newMemberScope);
+      await expect(page.locator("#transcript-entries")).toHaveJSProperty("inert", false);
       assert.equal(await page.locator("#transcript").evaluate(node => node.scrollTop), 180);
       releaseOlder.resolve();
       await expect(page.locator("#transcript")).not.toContainText("Late retired history");
@@ -109,9 +148,17 @@ async function main() {
     assert.deepEqual(writes, [], "automatic recovery must not issue, look up or reupload");
 
     const recoveredScope = await page.locator("body").getAttribute("data-conversation-scope");
-    assert.equal((await page.request.post(origin + "/fixture/deny")).status(), 204);
+    if (member) {
+      // A replacement owner with the same URL and member cannot reuse the view.
+      await page.route(url => url.pathname === `/${slug}/`, async route => {
+        const response = await route.fetch();
+        const html = (await response.text()).replace(owner, "f".repeat(64));
+        await route.fulfill({response, body: html});
+      }, {times: 1});
+    }
+    assert.equal((await page.request.post(origin + (member ? "/fixture/restart" : "/fixture/deny"))).status(), 204);
     await page.clock.fastForward(61_000);
-    await expect(page.locator("#conversation-connection")).toContainText("Couldn’t reconnect this conversation.");
+    await expect(connectionMessage).toHaveText("Couldn’t load the conversation.");
     await expect(page.locator("body")).toHaveAttribute("data-conversation-scope", recoveredScope);
     await expect(page.locator("#transcript .message")).toHaveCount(0);
     if (!member) await expect(draft).toHaveValue("Unsent draft across portal restart");

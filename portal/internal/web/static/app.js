@@ -18,16 +18,21 @@
   const protectedProvisionalInput = Symbol("protectedProvisionalInput");
   const protectedHistoryMarkdown = Symbol("protectedHistoryMarkdown");
   const protectedHistoryRetry = Symbol("protectedHistoryRetry");
+  const protectedHistoryTransportLoss = Symbol("protectedHistoryTransportLoss");
+  const conversationLoadFailure = "Couldn’t load the conversation.";
+  const conversationReconnecting = "Reconnecting…";
   const protectedSendRenewal = Symbol("protectedSendRenewal");
   const protectedWaitingOwner = Symbol("protectedWaitingOwner");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
   const createRequest = (fetchRequest) => async (path, {readSendFrontier, readOrdinaryEvent, readInputEvent, readQueueSequences, readStopFrontier, readComposerFrontiers, readControllerAttached, readTurnCounts, readControllerBusy, readSendRenewal, readHistoryProjection, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-    const response = await fetchRequest(path, {
-      ...options,
-      headers,
-    });
+    let response;
+    try { response = await fetchRequest(path, {...options, headers}); }
+    catch (error) {
+      if (readHistoryProjection && error instanceof TypeError) error[protectedHistoryTransportLoss] = true;
+      throw error;
+    }
     options.signal?.throwIfAborted();
     if (response.ok && expectedStatus && response.status !== expectedStatus) throw new Error("Message delivery could not be confirmed.");
     if (response.ok && (response.status === 204 || response.status === 205 || options.method === "HEAD")) return {};
@@ -35,11 +40,15 @@
     try { data = await response.json(); }
     catch (error) {
       options.signal?.throwIfAborted();
+      if (readHistoryProjection && error instanceof TypeError) {
+        if (response.ok) error[protectedHistoryTransportLoss] = true;
+        else error.status = response.status;
+      }
       if (response.ok || error.name !== "SyntaxError") throw error;
       data = {};
     }
     options.signal?.throwIfAborted();
-    if (!response.ok) { const error = new Error(data.error || `Request failed (${response.status})`); error.status = response.status; error.code = data.code; error.currentTarget = data.currentTarget; error.receiptId = data.receiptId; error.notSent = data.notSent === true; error.retryable = typeof data.retryable === "boolean" ? data.retryable : undefined; error.pending = data.pending === true; error.clientUserMessageId = data.clientUserMessageId; error.delivery = data.delivery; error.stop = data.stop;
+    if (!response.ok) { data ??= {}; const error = new Error(data.error || `Request failed (${response.status})`); error.status = response.status; error.code = data.code; error.currentTarget = data.currentTarget; error.receiptId = data.receiptId; error.notSent = data.notSent === true; error.retryable = typeof data.retryable === "boolean" ? data.retryable : undefined; error.pending = data.pending === true; error.clientUserMessageId = data.clientUserMessageId; error.delivery = data.delivery; error.stop = data.stop;
       if (readControllerBusy) error.controllerBusy = response.headers.get("X-Workspace-Controller-Busy") === "1";
       if (readSendRenewal) error[protectedSendRenewal] = response.headers.get("X-Workspace-Send-Renewal") === "1";
       if (readHistoryProjection && response.status === 503) {
@@ -2168,7 +2177,7 @@
 
   const createProtectedLeadClient = ({slug, scope, getScope = () => scope, paging = false, direct = false, stop = false, activity = stop, composer = false, request, onRetired}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(slug) || !/^[0-9a-f]{64}$/.test(scope)) return null;
-    const unavailable = () => new Error("Conversation backend is unavailable");
+    const unavailable = () => new Error(conversationLoadFailure);
     const readOrSend = (path, signal, options) => request(`/codex/conversations/${encodeURIComponent(slug)}/${path}`, {
       signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
       ...options, headers: {"X-Workspace-Conversation-Scope": getScope(), ...options.headers},
@@ -4585,11 +4594,11 @@
       activity: stopAvailable || Boolean(page.getElementById("codex-work")), request, onRetired: retire});
     if (!entries || !notice) return;
     if (!client || !hasTranscriptPagingHelpers(assets)) {
-      entries.textContent = "Conversation backend is unavailable.";
+      entries.textContent = conversationLoadFailure;
       return;
     }
     const readMember = async (operation, target, signal, cursor) => {
-      if (!target.scope) throw new Error("Conversation backend is unavailable");
+      if (!target.scope) throw new Error(conversationLoadFailure);
       const params = new URLSearchParams({member: target.address});
       if (cursor) params.set("cursor", cursor);
       try {
@@ -4696,7 +4705,7 @@
     const repair = page.getElementById("repair-history");
     let threadID = "", newestStatus = "", sync = null;
     let historyRead = null, displayedOffer = null, retryKind = "", recoveryViews = null;
-    let restoreScroll = false;
+    let restoreScroll = false, rejoiningHistory = false, historyStale = false;
     let newestRead = null, lastCountRefresh = -Infinity, countRefreshPending = false;
     let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, clearLimits = null, stop = null;
     let refreshRepositories, peerActivity, ircLookup;
@@ -4741,8 +4750,8 @@
       const conversation = filter !== "team" && filter !== "sessions";
       older.hidden = filter === "team" ? !roomPage?.before : !conversation || !history.hasOlder || history.gap || Boolean(retryKind);
       repair.hidden = !conversation || !history.repairCursor && !retryKind;
-      older.disabled = filter === "team" ? Boolean(roomRead) : Boolean(historyRead);
-      repair.disabled = Boolean(historyRead);
+      older.disabled = historyStale || (filter === "team" ? Boolean(roomRead) : Boolean(historyRead));
+      repair.disabled = historyStale || Boolean(historyRead);
       controls.hidden = older.hidden && repair.hidden;
     };
     const pauseHistoryReads = () => {
@@ -4756,7 +4765,30 @@
       invalidateHistoryOffer();
       renderHistoryControls();
     };
-    const clear = (keepActivity = false) => {
+    const setHistoryStale = stale => {
+      historyStale = stale;
+      entries.inert = stale;
+      renderHistoryControls();
+    };
+    const holdHistoryRead = () => {
+      setHistoryStale(renderedPage);
+      memberFrontier = "";
+      activeOffers = {};
+      pauseHistoryReads();
+      stop?.invalidate(false);
+      if (historyVisible) { reads.resume(); roomReads.resume(); }
+    };
+    const canCheckHistoryBinding = () => renderedPage && scopeToken(identity) && typeof fetchResponse === "function";
+    const historyTransportLost = error => error[protectedHistoryTransportLoss] || [502, 504].includes(error.status);
+    const removeSourceRows = rows => {
+      const keys = new Set(rows.map(row => row.key));
+      for (const row of [...entries.children]) {
+        if (keys.has(row.dataset.transcriptEntryKey)) row.remove();
+      }
+    };
+    const clear = (keepActivity = false, keepHistory = false) => {
+      rejoiningHistory = keepHistory;
+      setHistoryStale(keepHistory);
       pauseHistoryReads();
       ircLookup?.pause();
       memberFrontier = "";
@@ -4769,12 +4801,14 @@
       queueView?.clear();
       if (historyVisible) { reads.resume(); roomReads.resume(); }
       retryKind = "";
-      history.clear();
-      workingToolRows = [];
-      workingCaption = null;
+      if (keepHistory) removeSourceRows([...roomRows, ...sessionRows]);
       discardRoom();
       sessionRows = [];
       sessionRead = "";
+      if (keepHistory) { sourceWarning(); return; }
+      history.clear();
+      workingToolRows = [];
+      workingCaption = null;
       entries.replaceChildren();
       composer?.reconcileVisible([]);
       renderHistoryControls();
@@ -4784,24 +4818,27 @@
       for (const view of [...views.values(), allView]) Object.assign(view, {top: 0, follows: true, unread: false});
       updateOutput();
     };
-    const showConnectionLoss = (error, retry) => assets.renderConnectionStatus(notice, {
-      status: "reconnecting", error, showWarning: true, lastSuccessAt: null,
-    }, retry);
-    const loseHistory = error => {
-      composer?.clearPreviews();
-      clear(true);
-      // Keep the shared sync lane. A Newest that started before the loss
-      // cannot restore its rows, status or selection even if abort arrives late.
+    const showConnectionLoss = (message, retry) => {
+      assets.renderConnectionStatus(notice, {
+        status: "reconnecting", error: message, showWarning: true, lastSuccessAt: null,
+      }, retry);
+      notice.firstChild.textContent = message;
+    };
+    const loseHistory = (keepActivity = true) => {
+      // Fence the old result before updating the composer or clearing rows.
       historyLost = true;
-      showConnectionLoss(error, () => sync?.retry());
+      activeOffers = {};
+      composer?.clearPreviews();
+      clear(keepActivity);
+      showConnectionLoss(conversationLoadFailure, () => sync?.retry());
     };
     const showRetirement = (message, retry = () => {}) => {
       showConnectionLoss(message, retry);
-      notice.firstChild.textContent = message;
       if (!recovering) notice.querySelector("button")?.remove();
     };
     const holdRetirement = message => {
       recovering = false;
+      if (rejoiningHistory) clear();
       if (memberSelect) memberSelect.disabled = true;
       sync?.destroy();
       goalView?.invalidate?.();
@@ -4811,7 +4848,7 @@
     const afterNotice = notice.nextSibling;
     function retire(reconnect = true) {
       if (retired) {
-        if (!reconnect && recovering) holdRetirement("Conversation backend is unavailable.");
+        if (!reconnect && recovering) holdRetirement(conversationLoadFailure);
         return;
       }
       retired = true;
@@ -4829,7 +4866,7 @@
       bindingFence.abort();
       if (forkOpen) forkOpen.disabled = true;
       if (forkDialog?.open) forkDialog.close();
-      clear();
+      clear(false, recovering && renderedPage);
       activeOffers = {};
       composer?.pause(reconnect && boundScope());
       stop?.clear();
@@ -4844,20 +4881,20 @@
       clearLimits?.();
       if (noticeSlot?.parentElement?.classList.contains("session-tabs")) noticeSlot.parentElement.before(notice);
       if (recovering) {
-        showRetirement("Reconnecting to the conversation…", () => sync?.retry());
+        showRetirement(conversationReconnecting, () => sync?.retry());
         sync?.scheduleRefresh(0);
       } else {
         holdRetirement(composer?.reconnectSafe() === false ?
-          "Keep this tab open to retain your unfinished attachments." : "Conversation backend is unavailable.");
+          "Keep this tab open to retain your unfinished attachments." : conversationLoadFailure);
       }
     }
-    const readFreshBinding = async signal => {
+    const readFreshBinding = async (signal, allowCurrent = false) => {
       const selected = member;
       const path = `/${encodeURIComponent(slug)}/${selected ? `?member=${encodeURIComponent(selected.address)}` : ""}`;
       const response = await fetchResponse(path, {signal, mode: "same-origin", credentials: "same-origin",
         redirect: "manual", cache: "no-store"});
       if (response.status === 409 || response.status === 429 || response.status >= 500) {
-        throw new Error("Conversation backend is temporarily unavailable.");
+        throw new Error(conversationReconnecting);
       }
       if (!response.ok || !response.headers.get("Content-Type")?.startsWith("text/html")) return null;
       // Parse the authorized landing in an inert fragment. Keep the existing
@@ -4865,7 +4902,7 @@
       const landing = page.createElement("template");
       landing.innerHTML = await response.text();
       const proof = landing.content.querySelector(bindingMeta);
-      if (proof?.content !== identity || !scopeToken(proof.dataset.scope) || proof.dataset.scope === scope) return null;
+      if (proof?.content !== identity || !scopeToken(proof.dataset.scope) || (!allowCurrent && proof.dataset.scope === scope)) return null;
       const seats = new Map();
       for (const option of landing.content.querySelectorAll("#codex-member option[data-member-scope]")) {
         const newScope = option.dataset.memberScope;
@@ -4873,13 +4910,14 @@
             (option.dataset.memberDirectKey || "") !== (memberDirectKeys.get(option.value) || "")) return null;
         seats.set(option.value, newScope);
       }
-      if (seats.size !== memberScopes.size || selected && !seats.has(selected.address)) return null;
+      if (seats.size !== memberScopes.size || selected && !seats.has(selected.address) ||
+          proof.dataset.scope === scope && [...seats].some(([address, value]) => memberScopes.get(address) !== value)) return null;
       return {scope: proof.dataset.scope, seats, selected};
     };
     const applyFreshBinding = binding => {
       if (!recovering || !currentScope()) return;
       if (!binding || composer?.reconnectSafe() === false) {
-        holdRetirement("Couldn’t reconnect this conversation.");
+        holdRetirement(conversationLoadFailure);
         return;
       }
       if (binding.selected !== member) { sync.scheduleRefresh(0); return; }
@@ -5145,7 +5183,7 @@
       return true;
     };
     const readPage = async (signal, cursor) => {
-      if (retired || !currentHistoryScope()) throw new Error("Conversation backend is unavailable");
+      if (retired || !currentHistoryScope()) throw new Error(conversationLoadFailure);
       const selected = member;
       const expected = selected?.scope || threadID;
       const source = selected ? memberClient(selected) : client;
@@ -5157,6 +5195,10 @@
         signal, cursor,
         // Preserve the scoped error instead of trying an unprotected reader.
         onPageFallback: error => { throw error; },
+      }).catch(error => {
+        signal?.throwIfAborted();
+        if (error.status || historyTransportLost(error)) throw error;
+        throw changedHistory;
       });
       // Only a scoped page marked by the portal's renderer supplies HTML.
       if (!result[protectedHistoryMarkdown]) {
@@ -5166,7 +5208,7 @@
       if (result.entries.some(({timestamp}) => timestamp !== undefined &&
           (typeof timestamp !== "string" || timestamp.length > 35 ||
            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp) ||
-           !Number.isFinite(Date.parse(timestamp))))) throw new Error("Conversation backend is unavailable");
+           !Number.isFinite(Date.parse(timestamp))))) throw changedHistory;
       const projection = result[protectedHistoryProjection];
       const projected = projection === "public-v1";
       const strict = projection === "strict-v1" && !cursor;
@@ -5246,7 +5288,7 @@
       sourceNotice.hidden = !text;
     };
     const updateRoom = async (olderPage = false) => {
-      if (!roomCurrent() || roomRead || olderPage && !roomPage?.before) return;
+      if (historyStale || !roomCurrent() || roomRead || olderPage && !roomPage?.before) return;
       const read = roomReads.begin(8_000);
       roomRead = read;
       renderHistoryControls();
@@ -5366,9 +5408,13 @@
           roomReads.pause();
           if (historyVisible) roomReads.resume();
           roomRead = null;
+          if (historyStale) removeSourceRows(roomRows);
           discardRoom();
         }
-        if (!communicationBound()) { sessionRows = []; sessionRead = ""; }
+        if (!communicationBound()) {
+          if (historyStale) removeSourceRows(sessionRows);
+          sessionRows = []; sessionRead = "";
+        }
         if (!retired) renderRows(new Set(), false);
         renderHistoryControls();
         sourceWarning();
@@ -5390,6 +5436,7 @@
       updateOutput();
     };
     const renderRows = (changed, reset) => {
+      if (historyStale) return;
       const current = new Map([...entries.children].filter(node => node.dataset.transcriptEntryKey)
         .map(node => [node.dataset.transcriptEntryKey, node]));
       const knownHistory = [...history.rows, ...workingRows()];
@@ -5483,7 +5530,7 @@
       updateOutput();
     };
     const selectFilter = button => {
-      if (button.dataset.transcriptFilter === filter) return;
+      if (historyStale || button.dataset.transcriptFilter === filter) return;
       filter = button.dataset.transcriptFilter;
       for (const control of filters) {
         const selected = control === button;
@@ -5503,6 +5550,8 @@
       if (!communicationBound() || event.detail?.scope !== communicationScope || !currentHistoryScope() || !showSessions()) return;
       const loaded = Array.isArray(event.detail.messages);
       if (!loaded && event.detail.transient && sessionRead === "loaded" && sessionRows.length) return;
+      if (historyStale && !loaded) removeSourceRows(sessionRows);
+      if (historyStale && loaded) return;
       const previous = new Map(sessionRows.map(row => [row.key, row.entry]));
       sessionRead = loaded ? "loaded" : "failed";
       sessionRows = loaded ? event.detail.messages.map(message => {
@@ -5516,7 +5565,7 @@
         if (changed.size && view && !view.follows) view.unread = true;
       }
       renderRows(changed, false);
-      if ((views.get(filter) || allView).follows) follow();
+      if (!historyStale && (views.get(filter) || allView).follows) follow();
       sourceWarning();
       updateOutput();
     });
@@ -5554,11 +5603,12 @@
       let anchor = transcript && (kind !== "newest" || !view.follows) ?
         firstVisibleTranscriptRow(transcript, [...entries.children].filter(row => row.dataset.transcriptEntryKey)) : null;
       const offset = anchor ? anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top : 0;
-      const anchorID = switching && anchor ?
+      const replacing = switching || rejoiningHistory;
+      const anchorID = replacing && anchor ?
         history.rows.find(row => row.key === anchor.dataset.transcriptEntryKey)?.entry.itemId : "";
-      if (switching) {
-        // Each reader has its own cursor and row shape. Replace the cached pages
-        // only after the current tagged Newest has passed validation.
+      if (replacing) {
+        // Cursors belong to their original reader and scope. Replace the
+        // displayed snapshot once a current Newest has passed validation.
         reads.pause(); reads.resume();
         historyRead = null; retryKind = "";
         displayedOffer = null;
@@ -5622,7 +5672,12 @@
         }
       }
       if (!isCurrent() || !currentHistoryScope()) return;
-      if (kind === "newest") composer?.observeNewest([...result.entries, ...tools, ...captions]);
+      const restoredHistory = historyStale;
+      if (kind === "newest") {
+        rejoiningHistory = false;
+        setHistoryStale(false);
+        composer?.observeNewest([...result.entries, ...tools, ...captions]);
+      }
       renderRows(changed, reset);
       if (kind === "newest") {
         renderedPage = true;
@@ -5647,7 +5702,7 @@
         const refreshIdleTiming = !newestApplied && (member || result.status === "idle") && needsIdleActivityTiming(activity);
         newestApplied = true;
         if (refreshIdleTiming) stop?.readAfterHistory();
-        else if (leadStatusChanged) void stop?.read();
+        else if (leadStatusChanged || restoredHistory) void stop?.read();
         const value = result[protectedSendFrontier];
         const ordinary = result[protectedOrdinarySend];
         displayedOffer = result.status === "idle" && paging && !history.gap &&
@@ -5668,7 +5723,7 @@
     };
     const pageCursor = kind => kind === "older" ? history.olderCursor : history.repairCursor;
     const readEarlier = async kind => {
-      if (retired || !currentHistoryScope() || historyRead) return;
+      if (retired || historyStale || !currentHistoryScope() || historyRead) return;
       const cursor = pageCursor(kind);
       if (!cursor) return;
       const version = history.repairVersion;
@@ -5705,18 +5760,22 @@
         displayedOffer = null;
         composer?.update();
         if (error.code === "transcript_reset_required") {
-          loseHistory(changedHistory.message);
+          loseHistory();
           sync.scheduleRefresh(0);
         } else if (error.code === "transcript_cursor_expired") {
           history.invalidateCursor();
           sync.scheduleRefresh(0);
-        } else if ((member || publicHistory) && error[protectedHistoryRetry] ||
-            !member && (error instanceof TypeError || read.error(error)?.name === "TimeoutError")) {
+        } else if ((member || publicHistory) && error[protectedHistoryRetry] || !member &&
+            (read.error(error)?.name === "TimeoutError" || historyTransportLost(error) && !canCheckHistoryBinding())) {
           if (member) clearWorkingCaption();
           planView?.clear();
           retryKind = kind;
+        } else if (historyTransportLost(error) || error.status === 503 && canCheckHistoryBinding()) {
+          holdHistoryRead();
+          showConnectionLoss(conversationReconnecting, () => sync?.retry());
+          sync?.scheduleRefresh(0);
         } else {
-          loseHistory(error === changedHistory ? error.message : "Conversation backend is unavailable");
+          loseHistory();
         }
       } finally {
         read.finish();
@@ -5849,13 +5908,23 @@
           if (fence.aborted || signal.aborted || !currentHistoryScope()) return null;
           const denied = [401, 403, 404].includes(error.status);
           const changed = error === changedHistory || error.code === "transcript_reset_required";
-          if (member && (changed || denied || !error[protectedHistoryRetry])) {
-            loseHistory("Conversation backend is unavailable");
-          } else if (changed || denied || publicHistory && error.status === 503 && !error[protectedHistoryRetry]) {
-            if (changed || denied) composer?.clearPreviews();
-            clear(error.status !== 401 && error.status !== 403);
+          const transient = historyTransportLost(error) || error.status === 503 && !error[protectedHistoryRetry];
+          if (transient && canCheckHistoryBinding()) {
+            holdHistoryRead();
+            showConnectionLoss(conversationReconnecting, refresh);
+            const proofFence = newestFence.signal;
+            const binding = await readFreshBinding(AbortSignal.any([signal, proofFence]), true);
+            if (proofFence.aborted || signal.aborted || !currentHistoryScope()) return null;
+            if (binding?.scope === scope) throw error;
+            if (binding) { retire(); return {binding}; }
+            // A generic refusal does not establish continued authority.
+            loseHistory();
+          } else if (historyTransportLost(error)) {
+            holdHistoryRead();
+          } else if (changed || denied || transient || member && !error[protectedHistoryRetry]) {
+            loseHistory(!denied);
           } else {
-            if (member) clearWorkingCaption();
+            if (member && error[protectedHistoryRetry]) clearWorkingCaption();
             displayedOffer = null;
             planView?.clear();
             composer?.update();
@@ -5872,11 +5941,12 @@
           applyPage(reply.result, isCurrent, "newest");
           if (!reply.countRefresh) void updateRoom();
         } catch (error) {
-          if (error === changedHistory) loseHistory(error.message);
+          loseHistory();
           throw error;
         }
         if (historyLost && isCurrent() && currentScope() && !retired) {
           historyLost = false;
+          composer?.update();
           ircLookup?.refresh();
           // The sync lane may already have completed a fenced cycle internally.
           assets.renderConnectionStatus(notice, {status: "connected"}, () => sync?.retry());
@@ -5884,16 +5954,22 @@
       },
       onStateChange: state => {
         if (retired || historyLost) return;
-        if (state.status === "offline") {
-          displayedOffer = null;
-          planView?.clear();
-          composer?.update();
+        if (!historyStale && (state.status === "offline" || state.status === "reconnecting" && !state.httpStatus)) {
+          holdHistoryRead();
         }
-        assets.renderConnectionStatus(notice, state, refresh);
+        if (rejoiningHistory || state.status === "offline" || state.status === "reconnecting" &&
+            (historyStale || !state.httpStatus || [502, 503, 504].includes(state.httpStatus))) {
+          showConnectionLoss(conversationReconnecting, refresh);
+        } else if (state.status === "reconnecting") {
+          showConnectionLoss(conversationLoadFailure, refresh);
+        } else {
+          assets.renderConnectionStatus(notice, {status: state.status, showWarning: false}, refresh);
+        }
       },
     });
     if (direct || memberDirectKeys.size) {
-      const current = () => member ? activeConversation() && Boolean(member.scope && memberDirectKeys.get(member.address)) : direct && leadConversation();
+      const current = () => !historyStale && !historyLost && (member ?
+        activeConversation() && Boolean(member.scope && memberDirectKeys.get(member.address)) : direct && leadConversation());
       const uploadClient = page.getElementById("message-uploads") && assets.createUploadClient &&
         assets.createUploadClient(`/uploads/s-${encodeURIComponent(slug)}`, {
           fetch: (path, options) => {
@@ -5914,7 +5990,7 @@
         canWrite: Boolean(page.getElementById("message-form")), activity: () => activitySnapshot});
       composer = mountProtectedDirectComposer({
         page, browser, client, assets, key: directKey, currentScope: current, ownsScope: () => !retired && boundScope(), uploadClient, memberDirect: memberDirectKeys.size > 0,
-        hasNewest: () => renderedPage,
+        hasNewest: () => renderedPage && !historyStale,
         frontier: () => member ? memberFrontier : displayedOffer?.ordinary ? "" : displayedOffer?.selection || "",
         ordinaryFrontier: () => !member && displayedOffer?.ordinary ? displayedOffer.selection : "",
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
@@ -5928,10 +6004,10 @@
     if (goalStrip && typeof fetchRequest === "function" &&
         typeof assets.createConversationClient === "function" && typeof assets.mountGoalView === "function") {
       const scopedFetch = (path, options = {}) => {
-        if (!currentLeadScope()) return Promise.reject(new Error("Conversation backend is unavailable"));
+        if (!currentLeadScope()) return Promise.reject(new Error(conversationLoadFailure));
         const headers = new Headers(options.headers);
         if (headers.has("X-Workspace-Conversation-Scope") && headers.get("X-Workspace-Conversation-Scope") !== scope) {
-          return Promise.reject(new Error("Conversation backend is unavailable"));
+          return Promise.reject(new Error(conversationLoadFailure));
         }
         headers.set("X-Workspace-Conversation-Scope", scope);
         return fetchRequest(path, {...options, headers, mode: "same-origin", credentials: "same-origin",
@@ -6063,6 +6139,7 @@
       invalidateHistoryOffer();
       threadID = newestStatus = "";
       publicHistory = historyLost = false;
+      assets.renderConnectionStatus(notice, {status: "connected"}, refresh);
       sync.retry();
       sync.scheduleRefresh(0);
     };

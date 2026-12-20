@@ -368,8 +368,8 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     assert.equal(entries.childNodes[0], first);
 
     const client = createProtectedLeadClient({slug: body.dataset.session, scope: body.dataset.conversationScope, request});
-    assert.throws(() => client.threadPage({cursor: "older"}), /unavailable/);
-    assert.throws(() => client.thread(), /unavailable/);
+    assert.throws(() => client.threadPage({cursor: "older"}), /Couldn’t load the conversation\./);
+    assert.throws(() => client.thread(), /Couldn’t load the conversation\./);
     assert.equal(reads, 2);
 
     mode = "older";
@@ -383,6 +383,8 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     const inFlight = sync.refresh();
     const signal = await began;
     const retained = [...entries.childNodes];
+    assert.equal(notice.hidden, true, "a pending read must not show a connection warning");
+    assert.equal(entries.inert, false, "a pending read must keep the rendered rows usable");
     browser.dispatchEvent(new Event("pagehide"));
     assert.equal(signal.aborted, true);
     finish();
@@ -411,14 +413,14 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     const retiredReads = reads;
     assert.equal(await sync.refresh(), false);
     assert.equal(reads, retiredReads, "retirement must stop reads using the dead token");
-    assert.match(notice.textContent, /Conversation backend is unavailable/);
+    assert.match(notice.textContent, /Couldn’t load the conversation\./);
     assert.ok(!notice.childNodes.includes(busyRetry), "retirement must remove the transient Retry");
     assert.deepEqual(navigations, [], "a shell without continuity evidence must stay on hold");
     sync.destroy();
 
     const before = reads;
     mountProtectedLeadConversation({body, page, browser, assets: {...sharedAssets, readTranscriptPage: undefined}, request});
-    assert.match(entries.textContent, /Conversation backend is unavailable/);
+    assert.match(entries.textContent, /Couldn’t load the conversation\./);
     assert.equal(reads, before);
 
     const pair = (sequence, key, label) => [
@@ -541,14 +543,12 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       assert.equal(mounted.children[1].children.at(-1).children.at(-1).dateTime, older[0].timestamp);
       assert.equal(await fixture.sync.refresh(), true);
       assert.equal(mounted.children[4], message, "timestamp refresh must preserve the rendered row");
-      const lastGoodRows = [...mounted.children];
       assert.equal(fixture.view.sendFrontier(), tokenA);
       invalid = true;
       assert.equal(await fixture.sync.refresh(), false);
       assert.equal(fixture.view.sendFrontier(), "", "invalid data must clear the Send offer");
-      assert.deepEqual(mounted.children, lastGoodRows, "same-scope failure must keep the last verified rows");
+      assert.equal(mounted.children.length, 0, "an invalid snapshot must withdraw the rendered rows");
       assert(!mounted.textContent.includes(unverifiedText), "invalid timestamp must not publish new text");
-      assert.equal(message.children.at(-1).children.at(-1).dateTime, newest[0].timestamp);
       fixture.sync.destroy();
     }
     {
@@ -627,13 +627,13 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
         const previousReads = requestCount, previousNavigations = navigations.length;
         nodes[kind === "older" ? "load-older" : "repair-history"].dispatchEvent(new Event("click"));
         await settle();
-        const expected = failure === "overlap" ? "Conversation history changed" : "Conversation backend is unavailable";
+        const expected = /Couldn’t load the conversation\./;
         try {
           assert.equal(nodes["transcript-entries"].textContent, "", "current read failure kept protected rows");
           assert.equal(fixture.view.sendFrontier(), "");
           assert.equal(nodes["history-controls"].hidden, true);
           assert.equal(nodes["conversation-connection"].hidden, false, "current read failure omitted recovery feedback");
-          assert.match(nodes["conversation-connection"].textContent, new RegExp(expected));
+          assert.match(nodes["conversation-connection"].textContent, expected);
           assert.doesNotMatch(nodes["conversation-connection"].textContent, /private diagnostic/);
           assert.equal(requestCount, previousReads + 1, "Earlier failure started a second request");
           assert.equal(newestSignal.aborted, true, "Earlier loss did not fence the in-flight Newest");
@@ -641,7 +641,7 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
           await oldNewest;
           assert.equal(nodes["transcript-entries"].textContent, "", "obsolete Newest restored withdrawn rows");
           assert.equal(fixture.view.sendFrontier(), "");
-          assert.match(nodes["conversation-connection"].textContent, new RegExp(expected));
+          assert.match(nodes["conversation-connection"].textContent, expected);
           const retry = nodes["conversation-connection"].childNodes.at(-1);
           assert.equal(retry.textContent, "Retry now");
           holdNewest = false;
