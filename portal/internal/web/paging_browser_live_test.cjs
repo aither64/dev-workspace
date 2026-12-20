@@ -1983,6 +1983,192 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
   await noManualCheck();
 }
 
+async function checkProtectedNormalReturn(page, baseURL, slug, mode) {
+  const home = baseURL + "/", url = home + slug + "/", originalD = mode === "back";
+  const owner = "b".repeat(64), threadId = "a".repeat(32);
+  const oldOffer = "c".repeat(64), newOffer = "d".repeat(64), successorOffer = "e".repeat(64);
+  const firstText = "Resume the saved Direct after leaving", secondText = "Keep the later Send behind it";
+  const calls = [], rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier input"}];
+  let offer = oldOffer, historyGate;
+  page.setDefaultTimeout(7500);
+  if (mode === "copy") await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = (input, options) => {
+      if (!String(input).endsWith("/message") || !JSON.parse(options.body).retry) return fetch(input, options);
+      window.fixtureDropSignal = options.signal;
+      return fetch(input, {...options, signal: undefined});
+    };
+  });
+  await page.route(home, route => route.fulfill({contentType: "text/html",
+    body: `<!doctype html><title>Fixture sessions</title><a href="/${slug}/">Return to session</a>`}));
+  await page.route(url, async route => {
+    const response = await route.fetch({ignoreHTTPSErrors: true});
+    const source = await response.text();
+    const scope = /<body\b[^>]*\bdata-conversation-scope="([0-9a-f]{64})"/.exec(source)?.[1];
+    assert(scope, "the landing carries an authorized fixture scope");
+    const marker = originalD ? " data-original-previous-primary" : "";
+    const binding = `<meta name="protected-conversation-binding" content="${owner}" data-scope="${scope}" data-send-lookup-renewal${marker}>`;
+    await route.fulfill({response, body: source.replace(/<meta name="protected-conversation-binding"[^>]*>/, "")
+      .replace("</head>", binding + "</head>")});
+  });
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/activity", route => route.fulfill({json: {threadId, observedAtMs: Date.now(), currentState: "idle"}}));
+  await page.route("**/thread/page**", async route => {
+    if (historyGate) {
+      historyGate.requested.resolve();
+      await historyGate.promise;
+    }
+    await route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1", "X-Workspace-Send-Frontier": offer},
+      json: {threadId, status: "idle", entries: rows, hasOlder: false}}).catch(() => {});
+  });
+  await page.route("**/message", async route => {
+    const request = route.request(), headers = request.headers();
+    const reply = Promise.withResolvers();
+    calls.push({body: request.postDataJSON(), selection: headers["x-workspace-send-frontier"],
+      scope: headers["x-workspace-conversation-scope"], renewal: headers["x-workspace-send-renewal"], reply: reply.resolve});
+    const response = await reply.promise;
+    if (response) await route.fulfill(response).catch(() => {});
+    else await route.abort().catch(() => {});
+  });
+  const draft = page.locator("#message-form textarea"), send = page.locator("#message-send");
+  const pending = page.locator(pendingRow), transcript = page.locator("#transcript .message.user");
+  const next = count => expect.poll(() => calls.length, {timeout: 7500}).toBe(count);
+  const capture = async text => { await draft.fill(text); await send.click(); await expect(draft).toHaveValue(""); };
+  const lookup = (call, original) => {
+    assert.deepEqual(call.body, {...original.body, retry: true});
+    assert.equal(call.selection, original.selection);
+    assert.equal(call.scope, original.scope);
+    assert.equal(call.renewal, "1");
+  };
+  const notSent = value => ({status: 503, headers: {"X-Workspace-Send-Renewal": value},
+    json: {code: "message_not_sent", notSent: true, retryable: true}});
+  const accept = (call, sequence) => {
+    const itemId = `event/${sequence}/input_received`;
+    rows.push({itemId, kind: "userMessage", text: call.body.message});
+    call.reply({status: 202, headers: {"X-Workspace-Input-Event": itemId},
+      json: {clientUserMessageId: call.body.clientUserMessageId, turnId: "", steered: false}});
+  };
+  const stored = clientId => page.evaluate(clientId => {
+    const prefix = `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}`;
+    return {attempt: JSON.parse(sessionStorage.getItem(`${prefix}.unresolved.${clientId}`)),
+      waiting: JSON.parse(sessionStorage.getItem(`${prefix}.order`))?.entries ?? []};
+  }, clientId);
+
+  await page.goto(url);
+  await expect(transcript).toHaveText("Earlier input");
+  if (mode === "copy") {
+    const key = await page.locator("body").getAttribute("data-protected-direct-key");
+    const scope = await page.locator("body").getAttribute("data-conversation-scope");
+    const id = "b3f53722-1a7d-4626-83d9-5501a08398ca";
+    await page.locator("a.sidebar-home").click();
+    await expect(page).toHaveURL(home);
+    // Import a byte-identical saved attempt into this tab, without an opener
+    // or an original Send. Only a server-backed reservation could advance it.
+    await page.evaluate(({key, id, owner, firstText, oldOffer}) => {
+      sessionStorage.setItem(`workspace-portal.protected-direct.${key}.unresolved.${id}`,
+        JSON.stringify({id, owner, message: firstText, selection: oldOffer}));
+    }, {key, id, owner, firstText, oldOffer});
+    offer = newOffer;
+    await page.getByRole("link", {name: "Return to session", exact: true}).click();
+    assert.equal(await page.evaluate(() => Boolean(window.opener)), false);
+    await next(1);
+    const copied = {body: {clientUserMessageId: id, message: firstText, retry: false}, selection: oldOffer, scope};
+    lookup(calls[0], copied);
+    calls[0].reply(notSent("1"));
+    await next(2);
+    lookup(calls[1], copied);
+    await pending.getByRole("button", {name: "Drop message", exact: true}).click();
+    assert.equal(await page.evaluate(() => window.fixtureDropSignal.aborted), true);
+    const lateProof = page.waitForResponse(response => response.url().endsWith("/message") &&
+      response.headers()["x-workspace-send-renewal"] === "direct");
+    calls[1].reply(notSent("direct"));
+    assert.equal(await (await lateProof).finished(), null);
+    assert.deepEqual((await stored(id)).attempt, null);
+    await expect(transcript).toHaveText("Earlier input");
+    await expect(pending).toHaveCount(0);
+    assert.equal(calls.length, 2, "Drop fences the later proof and this copied attempt never issues");
+    console.log("Mounted copied return: generic miss stays passive, Drop fences the pending Direct proof");
+    return;
+  }
+  await capture(firstText);
+  await next(1);
+  const [original] = calls;
+  const id = original.body.clientUserMessageId;
+  assert.equal(original.selection, oldOffer);
+  assert.equal(original.body.retry, false);
+  assert.equal(original.renewal, undefined);
+  const {attempt} = await stored(id);
+  assert.deepEqual(attempt, {id, owner, message: firstText, selection: oldOffer});
+  await page.evaluate(({id, originalD}) => {
+    window.fixtureOriginalDocument = true;
+    if (!originalD) return;
+    // Simulate the original D attempt written before rows carried owners.
+    const key = `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}.unresolved.${id}`;
+    const {owner, ...legacy} = JSON.parse(sessionStorage.getItem(key));
+    sessionStorage.setItem(key, JSON.stringify(legacy));
+  }, {id, originalD});
+  await page.locator("a.sidebar-home").click();
+  await expect(page).toHaveURL(home);
+  original.reply(null);
+  offer = newOffer;
+  historyGate = {...Promise.withResolvers(), requested: Promise.withResolvers()};
+  if (originalD) await page.goBack();
+  else await page.getByRole("link", {name: "Return to session", exact: true}).click();
+  await expect(page).toHaveURL(url);
+  await expect.poll(() => page.evaluate(() => ({
+    originalDocument: window.fixtureOriginalDocument === true, type: performance.getEntriesByType("navigation")[0]?.type,
+    opener: Boolean(window.opener),
+  }))).toEqual({originalDocument: false, type: originalD ? "back_forward" : "navigate", opener: false});
+  await historyGate.requested.promise;
+  await page.waitForTimeout(1_250);
+  assert.equal(calls.length, 1, "the returning document must wait for current History");
+  historyGate.resolve();
+  historyGate = null;
+  await next(2);
+  lookup(calls[1], original);
+
+  await capture(secondText);
+  await expect(pending).toHaveCount(2);
+  await expect(pending.nth(0)).toContainText(firstText);
+  await expect(pending.nth(1)).toContainText(secondText);
+  await expect(pending.nth(1)).toHaveAttribute("data-receipt-state", "waiting");
+  const waiting = (await stored(id)).waiting;
+  assert.equal(waiting.length, 1);
+  assert.equal(waiting[0].message, secondText);
+  assert.notEqual(waiting[0].id, id);
+  await draft.fill("Keep the independent draft");
+
+  calls[1].reply(notSent("1"));
+  await next(3);
+  lookup(calls[2], original);
+  assert.deepEqual((await stored(id)).waiting, waiting, "a generic miss preserves the younger queue position");
+  assert.deepEqual(calls.filter(call => !call.body.retry), [original]);
+
+  calls[2].reply(notSent("direct"));
+  await next(4);
+  const renewed = calls[3];
+  assert.deepEqual(renewed.body, original.body);
+  assert.equal(renewed.selection, newOffer);
+  assert.equal(renewed.scope, original.scope);
+  assert.equal(renewed.renewal, undefined);
+  await expect(pending.nth(1)).toHaveAttribute("data-receipt-state", "waiting");
+
+  offer = successorOffer;
+  accept(renewed, 15);
+  await next(5);
+  const successor = calls[4];
+  assert.deepEqual(successor.body, {clientUserMessageId: waiting[0].id, message: secondText, retry: false});
+  assert.equal(successor.selection, successorOffer);
+  assert.equal(successor.scope, original.scope);
+  assert.equal(successor.renewal, undefined);
+  accept(successor, 16);
+  await expect(transcript).toHaveText(["Earlier input", firstText, secondText]);
+  await expect(pending).toHaveCount(0);
+  await expect(draft).toHaveValue("Keep the independent draft");
+  assert.deepEqual(calls.filter(call => !call.body.retry), [original, renewed, successor]);
+  console.log(`Mounted ${mode} return: one same-ID Direct on reserved proof, generic miss passive, exact FIFO handoff`);
+}
+
 async function checkProtectedLoadingAndRegrant(page, baseURL, slug, sameRoster) {
   const url = `${baseURL}/${slug}/`, oldScope = "e".repeat(64), newScope = "f".repeat(64);
   const historyReads = [], landings = [];
@@ -6034,6 +6220,12 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
         finally { await page.close(); }
       }
       console.log("Mounted automatic Send recovery, FIFO, Drop, owner and storage checks passed");
+      return;
+    }
+    if (protectedSlug && process.argv[4]?.startsWith("normal-return-")) {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      try { await checkProtectedNormalReturn(page, baseURL, protectedSlug, process.argv[4].slice("normal-return-".length)); }
+      finally { await page.close(); }
       return;
     }
     if (protectedSlug && process.argv[4]?.startsWith("automatic-send-")) {
