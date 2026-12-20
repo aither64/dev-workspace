@@ -63,18 +63,24 @@ with all five fields.
 
 | Field | Meaning |
 | --- | --- |
-| `action` | `extend` for added scope; `revise` for an explicit correction, removal or replacement. |
+| `action` | `extend` for added scope. Use `revise` for an explicit correction, removal or replacement, or to fit an authorized extension after overflow. |
 | `expectedObjective` | The exact current native objective. |
 | `expectedCreatedAt` | The current native `createdAt` value. |
 | `expectedStatus` | The current native status, either `active` or `complete`. |
 | `objective` | Added requirements for `extend`; the complete replacement objective for `revise`. |
 
 For `extend`, the server keeps the full current objective and appends the added
-requirements. It refuses a combined objective longer than 4000 Unicode scalars
-without truncating or summarizing it. A revision must preserve unaffected scope;
-the model interprets whether the user authorized a correction or replacement.
-The action field cannot establish that intent by itself. Canceling all work uses
-existing status controls, not an empty objective or false completion.
+requirements on a new line. The limit is 4,000 characters, counted as Unicode
+scalar values. An oversized extension returns `goal_objective_too_long` before
+any write.
+
+If an extension exceeds 4,000 characters, read the goal again. If it is unchanged,
+use `revise` with a shorter version that keeps every requirement and includes the
+addition. If it cannot fit, keep the current goal. If it changed, reconcile the
+request against the new goal. Preserve existing constraints and completed results.
+For any other revision, the model interprets whether the user authorized a
+correction or replacement. The action field cannot establish that intent by
+itself. Canceling all work uses the existing status controls.
 
 An active goal returns `applied` after one native objective update with
 `origin: automatic`, omitting status and budget. An identical revision returns

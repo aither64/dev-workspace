@@ -133,12 +133,17 @@ func GoalPolicyInstructions(scope userstate.GoalPolicyScope, enabled bool) strin
 		// item so a live package switch preserves proof for active turns.
 		text = automaticGoalInstructions + "\nFor goal maintenance, an actionable follow-up is a change in scope requested by this session's user. " +
 			"Handle it in the current response. Read get_goal when the user changes scope, when recovery leaves the current goal uncertain, or to resolve a write conflict. " +
-			"Team and peer reports, monitor events, queue notices, tool results and routine progress alone require no goal read or write."
+			"Team and peer reports, monitor events, queue notices, tool results and routine progress alone require no goal read or write. " +
+			GoalObjectiveOverflowGuidance
 	}
 	return fmt.Sprintf("Automatic goal policy for workspace %q, session %q, native lead %q. "+
 		"This item replaces earlier automatic goal policy for this lead. Its grant does not apply to copied history, a fork, a specialist or a replacement native thread.\n%s",
 		scope.Workspace, scope.Slug, scope.Thread, text)
 }
+
+// GoalObjectiveOverflowGuidance applies after the server confirms that an
+// authorized extension exceeded the native limit before any write.
+const GoalObjectiveOverflowGuidance = "If an extension exceeds 4,000 characters, read the goal again. If it is unchanged, use revise with a shorter version that keeps every requirement and includes the addition. If it cannot fit, keep the current goal."
 
 func goalThreadPolicy(policy codex.ThreadPolicy, enabled bool) codex.ThreadPolicy {
 	text := automaticGoalDisabledInstructions

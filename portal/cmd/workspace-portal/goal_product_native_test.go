@@ -429,7 +429,7 @@ func TestNativeGoalProductComposition(t *testing.T) {
 
 	const objective = "Implement the disposable colour fixture"
 	const followup = "Also preserve the exact sapphire colour requirement."
-	const amended = objective + " | Additional requirements: " + followup
+	const amended = objective + "\n" + followup
 	const budget int64 = 100000
 	requests := make(chan goalProductRequest, 8)
 	providerFailures := make(chan error, 1)
