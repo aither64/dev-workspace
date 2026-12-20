@@ -254,8 +254,15 @@ func TestProtectedComposerBrowser(t *testing.T) {
 		"automatic-send-manual-first", "automatic-send-retained-steer",
 		"automatic-send-denied-401", "automatic-send-denied-403", "automatic-send-denied-404", "automatic-send-denied-owner",
 		"automatic-send-member-lead", "automatic-send-member-lead-retained", "automatic-send-denied-capability",
+		"layout-loading", "layout-queue-wait", "layout-queue-receipt-first", "layout-queue-history-first",
+		"layout-browser-return",
 	} {
-		t.Run(scenario, func(t *testing.T) { testProtectedComposerBrowser(t, scenario) })
+		t.Run(scenario, func(t *testing.T) {
+			if scenario == "layout-browser-return" && os.Getenv("FIREFOX_BINARY") == "" {
+				t.Skip("set FIREFOX_BINARY to check an actual Firefox tab return")
+			}
+			testProtectedComposerBrowser(t, scenario)
+		})
 	}
 }
 
@@ -290,7 +297,8 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			return
 		}
 		if (scenario == "member" || scenario == "member-irc" || scenario == "member-direct" || scenario == "member-caption" || scenario == "tabs" ||
-			scenario == "whole-fork" || scenario == "peer-status" || scenario == "tool-details" || scenario == "irc-lookup" || memberLead) && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
+			scenario == "whole-fork" || scenario == "peer-status" || scenario == "tool-details" || scenario == "irc-lookup" ||
+			scenario == "layout-loading" || scenario == "layout-browser-return" || memberLead) && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
 			team := &teamManagementView{Rows: []teamMemberView{
 				{Address: "lead", State: "ready", StateLabel: "ready"},
 				{Address: "implementer0", State: "ready", StateLabel: "ready", ProtectedHistory: true, Scope: strings.Repeat("a", 64)},
@@ -330,6 +338,16 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				data.SelectedMember = r.URL.Query().Get("member")
 				data.ProtectedContinuity = strings.Repeat("b", 64)
 				data.ProtectedSendLookupRenewal = data.SelectedMember == "" && scenario == "automatic-send-member-lead"
+			}
+			if scenario == "layout-browser-return" {
+				// Use the nondefault All filter without mounting the separate Room
+				// and session-message readers. Their read-only POSTs have their own fixture.
+				data.TeamIRCAutomatic, data.TeamIRCGeneration, data.CommunicationScope = false, "", ""
+			}
+			if scenario == "layout-loading" {
+				team.RosterRevision = 6
+				data.ProtectedContinuity = strings.Repeat("1", 64)
+				data.TeamCount = countSnapshot{Known: true, Value: len(team.Rows), ObservedAt: time.Now().UTC().Format(time.RFC3339)}
 			}
 			f.server.render(w, "session", data)
 			return
