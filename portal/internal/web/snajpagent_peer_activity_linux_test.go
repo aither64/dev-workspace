@@ -17,7 +17,12 @@ func TestSnajpagentPeerRowsKeepIndependentSamples(t *testing.T) {
 	}
 	started := make(chan struct{})
 	var calls atomic.Int32
-	sampleSnajpagentPeerRows(t.Context(), rows, func(ctx context.Context, address string) *snajpagentPeerState {
+	sampleSnajpagentTeamSeats(t.Context(), len(rows), func(index int) string {
+		if rows[index].State == "ready" {
+			return rows[index].Address
+		}
+		return ""
+	}, func(ctx context.Context, index int, address string) {
 		calls.Add(1)
 		switch address {
 		case "lead":
@@ -27,11 +32,14 @@ func TestSnajpagentPeerRowsKeepIndependentSamples(t *testing.T) {
 		case "implementer0":
 			<-started
 		case "implementer1":
-			return &snajpagentPeerState{CurrentState: "idle", ObservedAtMS: 1}
+			rows[index].Snapshot = &snajpagentPeerState{CurrentState: "idle", ObservedAtMS: 1}
+			return
 		default:
 			t.Errorf("opened a non-ready peer: %s", address)
 		}
-		return &snajpagentPeerState{CurrentState: "working", ObservedAtMS: 1}
+		if ctx.Err() == nil {
+			rows[index].Snapshot = &snajpagentPeerState{CurrentState: "working", ObservedAtMS: 1}
+		}
 	})
 	if calls.Load() != 3 || rows[0].Snapshot != nil || rows[1].Snapshot == nil ||
 		rows[1].Snapshot.CurrentState != "working" || rows[2].Snapshot == nil ||

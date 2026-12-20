@@ -1172,7 +1172,7 @@
   };
 
   const teamActivityPresentation = (row) => {
-    const snapshot = row.snapshot;
+    const snapshot = row.snapshot || row.observed;
     const missing = {activity: row.state === "removed" ? "Removed" : row.state === "stopped" ? "Stopped" : "Activity unavailable",
       sent: "-", received: "-", tools: "-", working: "-", waiting: "-", idle: "-", partial: false,
       detail: row.error || "Statistics unavailable"};
@@ -1182,13 +1182,33 @@
       view.state === "working" ? "Active" : view.state === "idle" ? "Idle" : view.state === "waiting" ?
         snapshot.waitReason === "sleep" ? "Sleeping" : snapshot.waitReason === "subagents" ? "Waiting for team" :
           snapshot.waitReason === "approval" ? "Awaiting approval" : snapshot.waitReason === "userInput" ? "Awaiting answer" : "Waiting" :
-        snapshot.latestTurnStatus === "inProgress" ? "Turn in progress" : "Activity unavailable";
+        view.state === "goals_active" ? "Goals active" :
+          snapshot.latestTurnStatus === "inProgress" ? "Turn in progress" : "Activity unavailable";
     const partial = snapshot.stale || snapshot.refreshing || snapshot.countsComplete === false || snapshot.coverageComplete === false;
     const detail = [snapshot.stale ? "Activity update unavailable." : view.state === "waiting" ? activityWaitLabel(snapshot) : "", partial ? "Partial statistics" : "",
       snapshot.coverageReason || "", snapshot.countsComplete === false ? "Message or tool history is incomplete." : "",
       view.unclassified ? `${formatElapsed(view.unclassified)} unclassified` : ""].filter(Boolean).join(" · ");
+    if (row.observed) {
+      return {...missing, activity, partial: true,
+        detail: "Sent and tools cover the current turn. Idle shows time since the last turn.",
+        sent: row.observed.sent ?? "-", tools: row.observed.tools ?? "-",
+        idle: Number.isFinite(row.observed.idleMs) ? formatElapsed(row.observed.idleMs) : "-"};
+    }
     return {activity, sent: snapshot.sentMessages ?? "-", received: snapshot.receivedMessages ?? "-",
       tools: snapshot.totalToolCalls ?? "-", working: view.working, waiting: view.waiting, idle: view.idle, partial, detail};
+  };
+  const renderTeamActivityRow = (element, row) => {
+    const view = teamActivityPresentation(row);
+    element.querySelectorAll("[data-team-metric]").forEach(cell => {
+      cell.textContent = view[cell.dataset.teamMetric];
+      cell.title = view.detail;
+    });
+    const coverage = element.querySelector(".team-coverage");
+    if (coverage) {
+      coverage.hidden = !view.partial;
+      coverage.title = view.detail;
+      coverage.setAttribute("aria-label", view.detail);
+    }
   };
   const teamWorkPresentation = (rows, focusedAddress = "lead", now = Date.now()) => {
     const members = rows.filter(row => {
@@ -3723,12 +3743,6 @@
         restoreAdd?.(form);
       }
     }
-    if (action === "irc-enable" || action === "irc-disable") {
-      if (action === "irc-enable" && !form.elements.confirmIRC.checked) return;
-      if (!form.dataset.ircGrant) form.dataset.ircGrant = value("generation") || browser.crypto.randomUUID();
-      Object.assign(body, {address: value("address"), messageId: form.dataset.ircGrant});
-      if (action === "irc-enable") body.confirmIRC = true;
-    }
     form.dataset.teamSubmitting = "true";
     controls.forEach(control => { control.disabled = true; });
     if (status) { status.textContent = "Saving team…"; status.hidden = false; }
@@ -3748,7 +3762,7 @@
       form.dataset.teamDirty = "true";
       if (status) status.textContent = action === "add" && managed ?
         `Could not confirm the addition. Retry with the same selection. ${error.message}` : error.message;
-      const retained = action === "assign" || protectedTeam && (action === "add" || action === "irc-enable" || action === "irc-disable");
+      const retained = action === "assign" || protectedTeam && action === "add";
       controls.forEach(control => { control.disabled = retained && control.type !== "submit"; });
       if (action === "add") updateAdd?.();
     }
@@ -3761,281 +3775,75 @@
 
   const sharedTeamRoomRoutes = routes => routes.filter(route => route.room === "#team" && !route.peer && route.connected === true);
 
-  const mountTeamIRC = ({panel, send, page, browser, assets, active}) => {
-    const irc = panel.querySelector("[data-team-irc]");
-    if (!irc) return {reset() {}, open() {}};
-    const generation = irc.dataset.teamIrc;
-    const automatic = Object.hasOwn(irc.dataset, "teamIrcAutomatic");
-    const mode = irc.querySelector("[data-irc-mode]");
-    const seat = irc.querySelector("[data-irc-seat]");
-    const routes = irc.querySelector("[data-irc-route]");
-    const history = irc.querySelector("[data-irc-history]");
-    const older = irc.querySelector("[data-irc-older]");
-    const form = irc.querySelector("[data-irc-send]");
-    const lookup = irc.querySelector("[data-irc-lookup]");
-    const status = irc.querySelector("[data-irc-status]");
-    const reads = createReadScope();
-    const seen = new Set(), streams = new Set();
-    const scope = panel.dataset.protectedTeam;
-    const currentScope = () => active() && panel.dataset.protectedTeam === scope;
-    let storage;
-    try { storage = browser.sessionStorage; } catch (_) {}
-    const generationID = /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
-    const store = assets.createDurableAttemptStore({storage, key: `workspace-portal.protected-irc.${scope}`,
-      decode: (id, value) => typeof value?.address === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(value.address) &&
-        typeof value.generation === "string" && generationID.test(value.generation) ?
-        {id, address: value.address, generation: value.generation} : null});
-    const keepCurrent = attempt => attempt && (!automatic || attempt.address === "lead") && (!generation || attempt.generation === generation);
-    const sameAttempt = (a, b) => a?.id === b.id && a.address === b.address && a.generation === b.generation;
-    const stored = store.load();
-    const storageError = "Browser storage is unavailable; IRC messages cannot be submitted safely.";
-    let original = keepCurrent(stored?.[0]) ? stored[0] : null;
-    let blocked = !stored, sending = false, target, cursor;
-    let opened = false;
-    const show = message => { status.textContent = message; status.hidden = !message; };
-    const update = () => {
-      form.hidden = !target?.canSend || blocked || Boolean(original) || sending;
-      older.hidden = !cursor;
-      lookup.hidden = !original || sending;
-      lookup.disabled = blocked;
-    };
-    const clearHistory = () => { cursor = null; seen.clear(); streams.clear(); history.replaceChildren(); };
-    const reset = () => {
-      reads.pause(); target = null; routes.replaceChildren(); routes.disabled = true;
-      form.reset(); clearHistory(); show(original ? "Message delivery could not be confirmed." : ""); update();
-    };
-    const view = () => {
-      const retained = mode?.value === "saved";
-      return {address: automatic && !retained ? "lead" : seat.value, retained};
-    };
-    const request = (action, scope, selected = {}, extra = {}, signal) => send({action, address: scope.address,
-      irc: {...(scope.retained ? {retained: true} : {generation: scope.generation || generation}), ...selected}, ...extra}, signal);
-    const readHistory = async read => {
-      if (!target || !active()) return;
-      const selected = target;
-      const pageBefore = cursor;
-      const result = await request("irc-read", selected, {route: selected.token, boundary: selected.boundary, before: pageBefore || 0}, {}, read.signal);
-      if (!read.isCurrent() || !active() || selected !== target) return;
-      const nodes = [];
-      for (const row of result.rows) {
-        if (row.stream) streams.add(row.stream);
-        const chat = row.kind === "message" || row.kind === "notice";
-        if (chat) {
-          const outgoing = selected.retained && row.direction === "outgoing" && row.send_id;
-          const key = outgoing ? `send:${row.send_id}` : row.stream && `${row.stream}:${row.sequence}`;
-          if (key && seen.has(key)) continue;
-          if (key) seen.add(key);
-        }
-        if (!chat && (!row.state || row.state === "none")) continue;
-        const node = page.createElement("p");
-        node.textContent = chat ? `${row.nick}: ${row.text}` : row.state;
-        nodes.push(node);
-      }
-      history.prepend(...nodes);
-      if (result.streamReset || streams.size > 1 || result.rows.some(row => row.gap)) show("Message or tool history is incomplete.");
-      cursor = result.more ? result.before : null;
-      update();
-    };
-    const runRead = async run => {
-      if (!active()) return;
-      reads.pause(); reads.resume();
-      const read = reads.begin(8_000);
-      try { await run(read); }
-      catch (_) { if (read.isCurrent() && active()) { reset(); show("Conversation backend is unavailable."); } }
-      finally { read.finish(); }
-    };
-    const refresh = () => runRead(async read => {
-      const old = target?.key;
-      const scope = view();
-      const result = await request("irc-status", scope, {}, {}, read.signal);
-      if (!read.isCurrent() || !active()) return;
-      const sharedRoom = automatic && !scope.retained;
-      const available = !automatic ? result.routes : sharedRoom ?
-        sharedTeamRoomRoutes(result.routes) :
-        result.routes.filter(route => route.peer && !route.room);
-      if (sharedRoom && available.length !== 1) {
-        reset();
-        show("The team room is unavailable.");
-        return;
-      }
-      const labels = new Map();
-      for (const route of available) {
-        const label = route.room || route.peer;
-        labels.set(label, (labels.get(label) || 0) + 1);
-      }
-      const placeholder = page.createElement("option");
-      placeholder.value = "";
-      placeholder.textContent = "Select a conversation";
-      placeholder.selected = true;
-      routes.replaceChildren(placeholder, ...available.map(route => {
-        const option = page.createElement("option");
-        const label = route.room || route.peer;
-        const key = route.key || route.token;
-        option.value = route.token;
-        option.textContent = scope.retained ? label : `${label} · ${route.identity}`;
-        if (route.peer && labels.get(label) > 1) option.textContent += ` · ${key.slice(0, 8)}`;
-        option.dataset.key = key;
-        option.dataset.boundary = result.boundary;
-        option.dataset.canSend = String(!scope.retained && route.canSend);
-        option.selected = key === old;
-        return option;
-      }));
-      routes.disabled = available.length === 0;
-      const same = Array.from(routes.options).find(option => option.value && option.dataset.key === old);
-      routes.value = sharedRoom ? available[0].token : same?.value || "";
-      await (same || sharedRoom ? runRead(select) : select(read));
-      if (!available.length && read.isCurrent() && active()) show("No conversations available.");
-    });
-    const select = async read => {
-      const option = routes.selectedOptions[0];
-      const key = option?.dataset.key;
-      if (key !== target?.key) form.reset();
-      target = option?.value ? {...view(), key, token: option.value, boundary: option.dataset.boundary,
-        canSend: option.dataset.canSend === "true"} : null;
-      clearHistory();
-      show(original ? "Message delivery could not be confirmed." : blocked && target?.canSend ? storageError : "");
-      update();
-      await readHistory(read);
-    };
-    const updateRoutingControls = () => {
-      const retained = mode?.value === "saved";
-      if (automatic) {
-        irc.querySelector("[data-irc-seat-field]").hidden = !retained;
-        irc.querySelector("[data-irc-route-field]").hidden = !retained;
-      }
-      for (const option of seat.options) {
-        option.disabled = option.hidden = !retained && option.value !== "lead" && !option.hasAttribute("data-irc-live");
-      }
-      if (seat.selectedOptions[0]?.disabled) seat.value = "lead";
-    };
-    mode?.addEventListener("change", () => {
-      updateRoutingControls();
-      reset();
-      if (automatic) void refresh();
-    });
-    seat.addEventListener("change", reset);
-    irc.querySelector("[data-irc-refresh]").addEventListener("click", refresh);
-    routes.addEventListener("change", () => runRead(select));
-    older.addEventListener("click", () => runRead(readHistory));
-    const settle = (result, attempt, selected) => {
-      if (!currentScope() || !sameAttempt(original, attempt)) return;
-      if (result.state === "accepted" || result.state === "refused") {
-        const saved = store.load();
-        if (!sameAttempt(saved?.[0], attempt) || !store.remove(attempt.id)) {
-          blocked = true;
-          show(storageError);
-          return;
-        }
-        original = null;
-      }
-      if (!selected || target === selected) {
-        show(result.state === "accepted" ? "Accepted locally." : result.state === "refused" ? "Request refused." : "Unknown");
-        if (result.state === "accepted" && target === selected) form.reset();
-      }
-    };
-    form.addEventListener("submit", async event => {
-      event.preventDefault();
-      if (!currentScope() || !target?.canSend || blocked || original || sending) return;
-      const selected = target;
-      const saved = store.load();
-      const attempt = {id: browser.crypto.randomUUID(), address: selected.address, generation};
-      // A regrant can supersede an old browser locator. A fresh explicit
-      // Send replaces just that locator and leaves the server ledger alone.
-      if (!saved || keepCurrent(saved[0]) || !store.store(attempt)) {
-        blocked = true; show(storageError); update(); return;
-      }
-      original = attempt;
-      sending = true; update();
-      try {
-        const result = await request("irc-send", attempt, {route: selected.token, boundary: selected.boundary},
-          {messageId: attempt.id.replaceAll("-", ""), message: form.elements.message.value});
-        settle(result, attempt, selected);
-      } catch (_) { if (currentScope() && target === selected) show("Unknown"); }
-      finally { sending = false; update(); }
-    });
-    lookup.addEventListener("click", async () => {
-      if (!currentScope() || !original || blocked || sending) return;
-      const attempt = original;
-      if (!sameAttempt(store.load()?.[0], attempt)) {
-        blocked = true; show(storageError); update(); return;
-      }
-      sending = true; update();
-      try {
-        settle(await request("irc-lookup", attempt, {}, {messageId: attempt.id.replaceAll("-", "")}), attempt);
-      } catch (_) { if (currentScope()) show("Unknown"); }
-      finally { sending = false; update(); }
-    });
-    if (original) show("Message delivery could not be confirmed.");
-    update();
-    return {
-      reset(memberChanged = false) {
-        if (automatic && memberChanged) return;
-        opened = false;
-        if (automatic && generation && mode) {
-          mode.value = "live";
-          seat.value = "lead";
-          updateRoutingControls();
-        }
-        reset();
-      },
-      open() {
-        if (!automatic || opened || !active() || !generation || view().retained) return;
-        opened = true;
-        void refresh();
-      },
-    };
-  };
-
   const mountProtectedTeam = ({body, page, browser, assets, request, currentScope, openMember}) => {
     const panel = page.getElementById("team");
     if (!panel?.hasAttribute("data-protected-team")) return null;
     const slug = body.dataset.session;
-    const active = () => currentScope() && panel.classList.contains("active");
+    const active = () => currentScope() && !page.hidden && panel.classList.contains("active");
     const send = (body, signal) => sendProtectedTeamAction(request, slug, panel.dataset.protectedTeam, body, signal);
     bindTeamForms({root: panel, browser, send, permitted: active, managed: true, protectedTeam: true,
       reload: () => browser.location.reload(),
     });
 
-    const irc = mountTeamIRC({panel, send, page, browser, assets, active});
     panel.addEventListener("click", event => {
       const control = event.target.closest("[data-team-member-history]");
       if (control && active()) openMember(control.dataset.teamMemberHistory, control.dataset.teamMemberScope);
     });
-    const counts = createReadScope();
-    let readingCount = false;
-    const refreshCount = async () => {
-      if (!panel.dataset.protectedTeam || readingCount) return;
-      counts.resume();
-      const read = counts.begin(assets.refreshPolicy.detailsDeadlineMs);
-      readingCount = true;
+    const reads = createReadScope();
+    let statsRead = null, timer = null;
+    const render = members => {
+      const rows = new Map(members.map(row => [row.address, row]));
+      panel.querySelectorAll("[data-team-stats]").forEach(element => {
+        renderTeamActivityRow(element, rows.get(element.dataset.teamStats) || {state: "unavailable"});
+      });
+    };
+    const refreshStats = async () => {
+      const {protectedTeam: scope, protectedRoster: roster} = panel.dataset;
+      if (!active() || !scope || !roster || statsRead) return;
+      const read = reads.begin(assets.refreshPolicy.detailsDeadlineMs);
+      statsRead = read;
+      const current = () => read.isCurrent() && active() &&
+        panel.dataset.protectedTeam === scope && panel.dataset.protectedRoster === roster;
       try {
-        const result = await request(apiPath(slug, "team"), {signal: read.signal, mode: "same-origin", credentials: "same-origin",
-          redirect: "error", cache: "no-store", headers: {"X-Workspace-Team-Scope": panel.dataset.protectedTeam}});
-        if (active() && read.isCurrent() && !read.signal.aborted && Array.isArray(result?.roster?.members)) {
-          updateRailCount(page, "team", "Team", {known: true, value: 1 + result.roster.members.length});
-        }
+        const result = await request(`${apiPath(slug, "team-stats")}?${new URLSearchParams({roster})}`, {
+          signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+          headers: {"X-Workspace-Team-Scope": scope},
+        });
+        if (!current() || read.signal.aborted) return;
+        if (result?.teamScope !== scope || result.roster !== roster || !Array.isArray(result.members)) throw new Error();
+        render(result.members);
+        updateRailCount(page, "team", "Team", {known: true, value: result.members.length});
       } catch (error) {
-        if (active() && read.isCurrent() && (error.status === 401 || error.status === 403 || error.status === 404)) {
-          updateRailCount(page, "team", "Team", null);
-        }
+        if (!current()) return;
+        render([]);
+        if ([401, 403, 404].includes(error.status)) updateRailCount(page, "team", "Team", null);
       } finally {
-        if (read.isCurrent()) readingCount = false;
+        if (statsRead === read) statsRead = null;
+        if (current()) timer = browser.setTimeout(refreshStats, 5000);
         read.finish();
       }
     };
-    const pause = () => { irc.reset(); counts.pause(); readingCount = false; };
+    const pause = () => {
+      reads.pause();
+      statsRead = null;
+      browser.clearTimeout(timer);
+      timer = null;
+    };
     const resume = () => {
       if (!active()) { pause(); return; }
-      irc.open();
-      void refreshCount();
+      reads.resume();
+      browser.clearTimeout(timer);
+      timer = null;
+      void refreshStats();
     };
     page.addEventListener("session-section-change", resume);
     page.addEventListener("visibilitychange", resume);
     browser.addEventListener("pagehide", pause);
     browser.addEventListener("pageshow", resume);
-    irc.open();
+    resume();
     return () => {
       pause();
+      render([]);
       updateRailCount(page, "team", "Team", null);
     };
   };
@@ -5006,7 +4814,7 @@
     const views = new Map(filters.map(button => [button.dataset.transcriptFilter, {top: 0, follows: true, unread: false}]));
     const allView = {top: 0, follows: true, unread: false};
     const teamPanel = page.getElementById("team");
-    const room = teamPanel?.querySelector("[data-team-irc-automatic]");
+    const room = teamPanel?.hasAttribute("data-team-irc-automatic") ? teamPanel : null;
     const teamScope = teamPanel?.dataset.protectedTeam, roomGeneration = room?.dataset.teamIrc;
     const sourceNotice = page.getElementById("protected-transcript-source");
     const roomReads = createReadScope();
@@ -5016,7 +4824,8 @@
     const showSessions = () => !member && ["all", "sessions"].includes(filter);
     const showRoom = () => ["all", "team"].includes(filter);
     const roomBound = () => teamScope && roomGeneration &&
-      teamScope === teamPanel.dataset.protectedTeam && roomGeneration === room.dataset.teamIrc;
+      room.hasAttribute("data-team-irc-automatic") && teamScope === room.dataset.protectedTeam &&
+      roomGeneration === room.dataset.teamIrc;
     const roomCurrent = () => currentHistoryScope() && showRoom() && roomBound();
     const communicationBound = () => communicationScope && communicationScope === communicationPanel.dataset.communicationScope;
     const discardRoom = () => { roomPage = null; roomRows = []; roomStatus = ""; };
@@ -5150,8 +4959,8 @@
         sourceWarning();
       });
       if (room) {
-        scopedSources.observe(teamPanel, {attributes: true, attributeFilter: ["data-protected-team"]});
-        scopedSources.observe(room, {attributes: true, attributeFilter: ["data-team-irc"]});
+        scopedSources.observe(room, {attributes: true,
+          attributeFilter: ["data-protected-team", "data-team-irc", "data-team-irc-automatic"]});
       }
       if (communicationScope) scopedSources.observe(communicationPanel, {attributes: true, attributeFilter: ["data-communication-scope"]});
     }
@@ -10058,13 +9867,7 @@
         if (row.snapshot && expectedThread && row.snapshot.threadId !== expectedThread) {
           row = {state: "unavailable", error: "Conversation changed. Reload the session."};
         }
-        const view = teamActivityPresentation(row);
-        element.querySelectorAll("[data-team-metric]").forEach(cell => {
-          cell.textContent = view[cell.dataset.teamMetric];
-          cell.title = view.detail;
-        });
-        const coverage = element.querySelector(".team-coverage");
-        if (coverage) { coverage.hidden = !view.partial; coverage.title = view.detail; coverage.setAttribute("aria-label", view.detail); }
+        renderTeamActivityRow(element, row);
       });
       if (codexBackend) void refreshTeamLeadSettings();
     } catch (_) {

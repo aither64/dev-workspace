@@ -832,94 +832,64 @@ async function snajpagentFullTeam(page, policy) {
   console.log(`Rendered ${policy.default} and ${variant}; preserved Solo and exact Full team recovery.`);
 }
 
-async function automaticTeamRoom(page) {
-  const panel = page.locator("[data-team-irc]");
-  const history = panel.getByRole("log");
-  const mode = panel.getByLabel("View");
-  const seat = panel.locator("[data-irc-seat]");
-  const conversation = panel.locator("[data-irc-route]");
-  const send = panel.getByRole("button", {name: "Send", exact: true});
-  const events = [];
-  let unavailable = false;
-  await page.route("**/api/sessions/fixture/team", async route => {
-    const body = route.request().postDataJSON();
-    events.push(body);
-    const {action, irc} = body;
-    if (action === "irc-status") {
-      const room = {token: "room", key: "room", room: "#team", identity: "operator_lead", connected: true, canSend: true};
-      const peer = {token: "query", key: "query", peer: "assistant", identity: "operator_implementer0", canSend: false};
-      const routes = irc.retained ? [room, peer] : unavailable ? [peer] : [peer, room];
-      return route.fulfill({json: {boundary: "exact-cut", routes}});
-    }
-    if (action === "irc-read") {
-      const older = irc.route === "room" && !irc.before;
-      return route.fulfill({json: {rows: [{
-        kind: "message", nick: irc.route === "query" ? "assistant" : "lead",
-        text: irc.route === "query" ? "Private history" : irc.before ? "Earlier room line" : "Room history",
-        stream: irc.route, sequence: irc.before ? 1 : 2, gap: Boolean(irc.before),
-      }], more: older, before: older ? 2 : 0}});
-    }
-    assert.equal(action, "irc-send");
-    assert.equal(irc.route, "room");
-    return route.fulfill({json: {state: "accepted"}});
+async function protectedTeamStatistics(page) {
+  page.setDefaultTimeout(5000);
+  page.setDefaultNavigationTimeout(5000);
+  const panel = page.locator("#team");
+  const calls = [];
+  let roomReads = 0;
+  await page.route("**/api/sessions/fixture/team", route => {
+    roomReads++;
+    return route.fulfill({status: 404, json: {}});
+  });
+  await page.route("**/api/sessions/fixture/team-stats?roster=3", route => {
+    const scope = route.request().headers()["x-workspace-team-scope"];
+    assert.equal(scope, "b".repeat(64));
+    calls.push(route.request().method());
+    const observed = currentState => ({currentState, observedAtMs: Date.now()});
+    return route.fulfill({json: {teamScope: scope, roster: "3", members: [
+      {address: "lead", state: "ready", observed: {...observed("working"), sent: 0, tools: 3}},
+      {address: "implementer0", state: "ready", observed: {...observed("idle"), idleMs: 12000}},
+      ...["architect0", "implementer1", "implementer2", "implementer3", "observer0", "reviewer0"].map(address => ({
+        address, state: "ready", observed: observed("idle"),
+      })),
+    ]}});
   });
   await page.goto(baseURL + "/fixture/team-room");
-  assert.equal(events.length, 0);
-  await page.getByRole("tab", {name: "Team", exact: true}).click();
+  assert.deepEqual(calls, []);
+  await page.locator("#session-tab-team").click();
+  await expect(panel).toHaveAttribute("data-team-irc", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
   await expect(panel).toHaveAttribute("data-team-irc-automatic", "");
-  await expect(panel.getByRole("heading", {name: "Team IRC"})).toBeVisible();
-  await expect(history).toContainText("lead: Room history");
-  await expect(seat).toBeHidden();
-  await expect(conversation).toBeHidden();
-  const generation = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
-  assert.deepEqual(events.slice(0, 2), [
-    {action: "irc-status", address: "lead", irc: {generation}},
-    {action: "irc-read", address: "lead", irc: {generation, route: "room", boundary: "exact-cut", before: 0}},
-  ]);
-  await expect(page.locator('[data-action="assign"], [data-action^="irc-"]')).toHaveCount(0);
-  await panel.getByRole("button", {name: "Load older"}).click();
-  await expect(history).toContainText("lead: Earlier room line");
-  await expect(panel.getByRole("status")).toContainText("Message or tool history is incomplete.");
-  await panel.getByRole("textbox", {name: "Message"}).fill("An operator IRC message");
-  await send.click();
-  await expect(panel.getByRole("status")).toContainText("Accepted locally.");
-  const write = events.find(event => event.action === "irc-send");
-  assert.equal(write.address, "lead");
-  assert.equal(write.message, "An operator IRC message");
-  assert.deepEqual(write.irc, {generation, route: "room", boundary: "exact-cut"});
+  await expect(panel.getByRole("heading", {name: "Team IRC"})).toHaveCount(0);
+  await expect(panel.locator('[data-action^="irc-"]')).toHaveCount(0);
 
-  await mode.selectOption("saved");
-  await expect(seat).toBeVisible();
-  await seat.selectOption("implementer0");
-  await panel.getByRole("button", {name: "Refresh"}).click();
-  await expect(conversation.locator('option[value="query"]')).toHaveCount(1);
-  await expect(conversation.locator('option[value="room"]')).toHaveCount(0);
-  await conversation.selectOption("query");
-  await expect(history).toContainText("assistant: Private history");
-  await expect(send).toBeHidden();
-  assert.deepEqual(events.at(-1), {
-    action: "irc-read", address: "implementer0", irc: {retained: true, route: "query", boundary: "exact-cut", before: 0},
-  });
-  await page.getByRole("tab", {name: "Conversation", exact: true}).click();
-  await page.getByRole("tab", {name: "Team", exact: true}).click();
-  await expect(mode).toHaveValue("live");
-  await expect(history).toContainText("lead: Room history");
-  await expect(history).not.toContainText("Private history");
-
-  unavailable = true;
-  await panel.getByRole("button", {name: "Refresh"}).click();
-  await expect(panel.getByRole("status")).toContainText("The team room is unavailable.");
-  await expect(history).toBeEmpty();
-  await expect(send).toBeHidden();
-  assert.equal(events.at(-1).action, "irc-status");
+  const lead = panel.locator('[data-team-stats="lead"]');
+  const peer = panel.locator('[data-team-stats="implementer0"]');
+  const cell = (row, metric) => row.locator(`[data-team-metric="${metric}"]`);
+  await expect(cell(lead, "activity")).toHaveText("Active");
+  await expect(cell(lead, "sent")).toHaveText("0");
+  await expect(cell(lead, "received")).toHaveText("-");
+  await expect(cell(lead, "tools")).toHaveText("3");
+  await expect(cell(lead, "working")).toHaveText("-");
+  await expect(cell(peer, "activity")).toHaveText("Idle");
+  await expect(cell(peer, "idle")).not.toHaveText("-");
+  await expect(peer.locator(".team-coverage")).toBeVisible();
+  await expect(panel.locator("[data-team-stats]")).toHaveCount(8);
+  await expect(cell(panel.locator('[data-team-stats="reviewer0"]'), "activity")).toHaveText("Idle");
+  await page.setViewportSize({width: 390, height: 844});
+  const conversation = peer.getByRole("button", {name: "Conversation"});
+  assert.equal(await conversation.evaluate(button => getComputedStyle(button).whiteSpace), "nowrap");
+  await conversation.click();
+  await expect(page).toHaveURL(/[?]member=implementer0#codex$/);
+  assert.deepEqual(calls, ["GET"]);
+  assert.equal(roomReads, 0);
 
   await page.goto(baseURL + "/fixture/team-room?legacy=1");
-  const before = events.length;
-  await page.getByRole("tab", {name: "Team", exact: true}).click();
-  await expect(seat).toBeVisible();
-  await expect(page.locator('[data-action="assign"], [data-action="irc-disable"]')).toHaveCount(2);
-  assert.equal(events.length, before);
-  console.log("Automatic shared Team IRC, scoped private history and legacy controls passed.");
+  await page.locator("#session-tab-team").click();
+  await expect(panel.locator('[data-action^="irc-"]')).toHaveCount(0);
+  assert.equal(await panel.getAttribute("data-team-irc"), null);
+  assert.equal(roomReads, 0);
+  console.log("Protected Team metrics, Conversation action, and absence of Team Room requests passed.");
 }
 
 (async () => {
@@ -1121,7 +1091,10 @@ async function automaticTeamRoom(page) {
         await snajpagentNewNaming(namingPage, policy, variant);
         await namingPage.close();
       }
-      await automaticTeamRoom(await browser.newPage({ignoreHTTPSErrors: true}));
+      return;
+    }
+    if (process.argv[3] === "snajpagent-team-statistics") {
+      await protectedTeamStatistics(page);
       return;
     }
     if (process.argv[3] === "snajpagent-catalog") {

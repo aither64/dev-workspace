@@ -617,8 +617,9 @@ func (s *Server) snajpagentTeamStatsAPI(w http.ResponseWriter, r *http.Request, 
 	address, peers, roster := params["member"], params["peers"], params["roster"]
 	memberRead := len(params) == 1 && len(address) == 1 && address[0] != ""
 	peerRead := len(params) == 2 && len(peers) == 1 && peers[0] != "" && len(roster) == 1 && roster[0] != ""
+	teamRead := len(params) == 1 && len(roster) == 1 && roster[0] != ""
 	if queryErr != nil || !s.snajpagentHistoryIngress(r) || r.URL.RawPath != "" || r.URL.ForceQuery ||
-		(r.URL.RawQuery != "" && !memberRead && !peerRead) {
+		(r.URL.RawQuery != "" && !memberRead && !peerRead && !teamRead) {
 		http.NotFound(w, r)
 		return true
 	}
@@ -643,6 +644,10 @@ func (s *Server) snajpagentTeamStatsAPI(w http.ResponseWriter, r *http.Request, 
 		// The mounted Activity request waits six seconds. Keep optional
 		// work inside that existing window even when the server can read longer.
 		s.snajpagentMemberActivity(ctx, w, r, op, address[0], started.Add(6*time.Second))
+		return true
+	}
+	if teamRead {
+		s.snajpagentTeamActivity(ctx, w, r, op, roster[0])
 		return true
 	}
 	result := []teamActivity{{Address: "lead", Role: "lead", State: "ready"}}
@@ -867,7 +872,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 		return
 	}
 	writable := s.snajpagentGatewayTurns() == GatewayTurnsWrite && s.requireSnajpagentProviderAdmission(scope.Slug) == nil
-	view := &teamManagementView{RosterRevision: roster.Revision, CanAdd: writable && !lead.custody.Spec.Worker.NativeDirect, Rows: []teamMemberView{{Address: "lead", Role: "lead", State: "ready", StateLabel: "ready",
+	view := &teamManagementView{RosterRevision: roster.Revision, CanAdd: writable && !lead.custody.Spec.Worker.NativeDirect, Rows: []teamMemberView{{Address: "lead", Role: "lead", State: "ready", StateLabel: "ready", Stats: true,
 		Model: lead.selection.Model, Effort: lead.selection.Effort}}}
 	for _, member := range roster.Members {
 		selection := member.Selection
@@ -875,6 +880,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 			Model: selection.Model, Effort: selection.Effort, Access: selection.Access}
 		if member.Ready != nil {
 			row.State, row.StateLabel = "ready", "ready"
+			row.Stats = true
 			row.Scope = s.snajpagentTeamMemberScope(&roster, member, lead.custody.Owner.InstanceID)
 			row.ProtectedHistory = true
 			if member.Ready.Startup != nil && roster.RoomIRC != nil && s.snajpagentProtectedDirect() {
@@ -884,7 +890,6 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 		}
 		view.Rows = append(view.Rows, row)
 	}
-	data.TeamIRCSaved = roster.Revision != 0 && snajpagentFixedIRCWorker(lead.custody.Spec.Worker)
 	data.TeamIRCAutomatic = lead.receipt.Request.Team != nil
 	if data.TeamIRCAutomatic {
 		view.CanAdd = false
@@ -892,8 +897,6 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 			room.SupervisorSHA256 == inputdelivery.Digest(lead.custody.Supervisor.WorkerHost()) {
 			data.TeamIRCGeneration = room.Generation
 		}
-	} else if roster.IRC != nil && roster.IRC.State != "revoked" {
-		data.TeamIRCMember, data.TeamIRCGeneration = roster.IRC.Member, roster.IRC.Generation
 	}
 	data.TeamCount = countSnapshot{Known: true, Value: len(view.Rows), ObservedAt: time.Now().UTC().Format(time.RFC3339)}
 	data.TeamView, data.ProtectedTeam, data.TeamExecutionAccess = view, true, "full_access"

@@ -23,6 +23,16 @@ type teamActivity struct {
 	Access   string                    `json:"access,omitempty"`
 	Error    string                    `json:"error,omitempty"`
 	Snapshot *backend.ActivitySnapshot `json:"snapshot,omitempty"`
+	// Some backends can prove recent metrics without cumulative coverage.
+	Observed *teamObservedMetrics `json:"observed,omitempty"`
+}
+
+type teamObservedMetrics struct {
+	CurrentState string `json:"currentState"`
+	ObservedAtMS int64  `json:"observedAtMs"`
+	Sent         *int   `json:"sent,omitempty"`
+	Tools        *int   `json:"tools,omitempty"`
+	Idle         *int64 `json:"idleMs,omitempty"`
 }
 
 func (s *Server) teamStatsAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) {

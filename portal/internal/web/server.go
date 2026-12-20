@@ -398,8 +398,8 @@ type pageData struct {
 	ProtectedSettingsModel            string
 	ProtectedSettingsEffort           string
 	ProtectedProviderWrite            bool
-	TeamIRCMember, TeamIRCGeneration  string
-	TeamIRCSaved, TeamIRCAutomatic    bool
+	TeamIRCGeneration                 string
+	TeamIRCAutomatic                  bool
 	TeamOperatorScope                 string
 }
 

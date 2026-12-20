@@ -10,8 +10,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
 const (
@@ -64,8 +66,23 @@ func (s *Server) snajpagentPeerActivity(ctx context.Context, w http.ResponseWrit
 }
 
 func (s *Server) observeSnajpagentPeerActivity(ctx context.Context, op *SnajpagentTeamScope, rows []snajpagentPeerActivityRow) {
+	s.observeSnajpagentTeamActivity(ctx, op, len(rows), func(index int) string {
+		if rows[index].State == "ready" {
+			return rows[index].Address
+		}
+		return ""
+	}, func(index int, snapshot backend.ActivitySnapshot, _ ownerlaunch.Owner, _ sessionview.State) {
+		rows[index].Snapshot = &snajpagentPeerState{CurrentState: snapshot.CurrentState, ObservedAtMS: snapshot.ObservedAtMS}
+	})
+}
+
+// Both Team surfaces borrow one host observation and take one passive STATE per
+// Ready seat. No controller, send offer or Room request is needed.
+func (s *Server) observeSnajpagentTeamActivity(ctx context.Context, op *SnajpagentTeamScope, count int,
+	addressAt func(int) string, apply func(int, backend.ActivitySnapshot, ownerlaunch.Owner, sessionview.State),
+) {
 	deadline, ok := ctx.Deadline()
-	if !ok || len(rows) == 0 {
+	if !ok || count == 0 || !s.snajpagentLiveActivity() {
 		return
 	}
 	sampling, cancel := context.WithDeadline(ctx, deadline.Add(-snajpagentTeamPublishReserve))
@@ -82,38 +99,40 @@ func (s *Server) observeSnajpagentPeerActivity(ctx context.Context, op *Snajpage
 	// Open the lazy store once before parallel Ready checks.
 	_, deliveryErr := op.Delivery(sampling)
 	executable := filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
-	sampleSnajpagentPeerRows(sampling, rows, func(ctx context.Context, address string) *snajpagentPeerState {
+	sampleSnajpagentTeamSeats(sampling, count, addressAt, func(ctx context.Context, index int, address string) {
 		dotdir, owner := op.leadCaller().Identity.Directory, custody.Owner
 		if address != "lead" {
 			if deliveryErr != nil {
-				return nil
+				return
 			}
 			member, err := op.verifyReadyMemberObserved(ctx, address, host, fresh, observed)
 			if err != nil {
-				return nil
+				return
 			}
 			dotdir, owner = member.Caller.Identity.Directory, member.Worker.Owner
 		}
 		client, peer, err := ownerlaunch.ConnectView(ctx, dotdir, executable, owner, fresh.ControlGroup)
 		if err != nil {
-			return nil
+			return
 		}
 		defer client.Close()
 		state, err := client.NextState(ctx)
 		snapshot, proved := snajpagentActivitySnapshot(state, client.Identity(), "")
-		if err != nil || !proved || peer(ctx) != nil {
-			return nil
+		if err != nil || !proved || client.Identity() != (sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}) ||
+			peer(ctx) != nil || ctx.Err() != nil {
+			return
 		}
-		return &snajpagentPeerState{CurrentState: snapshot.CurrentState, ObservedAtMS: snapshot.ObservedAtMS}
+		apply(index, snapshot, owner, state)
 	})
 }
 
-func sampleSnajpagentPeerRows(ctx context.Context, rows []snajpagentPeerActivityRow, sample func(context.Context, string) *snajpagentPeerState) {
+func sampleSnajpagentTeamSeats(ctx context.Context, count int, addressAt func(int) string, sample func(context.Context, int, string)) {
 	var pending sync.WaitGroup
 	defer pending.Wait()
 	slots := make(chan struct{}, snajpagentPeerSampleWorkers)
-	for i := range rows {
-		if rows[i].State != "ready" {
+	for i := range count {
+		address := addressAt(i)
+		if address == "" {
 			continue
 		}
 		select {
@@ -127,10 +146,7 @@ func sampleSnajpagentPeerRows(ctx context.Context, rows []snajpagentPeerActivity
 			defer func() { <-slots }()
 			read, cancel := context.WithTimeout(ctx, snajpagentPeerSampleTimeout)
 			defer cancel()
-			result := sample(read, rows[i].Address)
-			if read.Err() == nil {
-				rows[i].Snapshot = result
-			}
+			sample(read, i, address)
 		}()
 	}
 }

@@ -612,12 +612,13 @@ button.icon-button:focus-visible { outline: 2px solid var(--accent); outline-off
 .team-table th:nth-child(2) { width: 12%; }
 .team-table th:nth-child(9) { width: 16%; }
 .team-table th:last-child { width: 8%; }
+#team[data-protected-team] .team-table th:last-child { width: max(8%, 7.5rem); }
 .team-table .team-number { text-align: right; font-variant-numeric: tabular-nums; }
 .team-member-detail, .team-coverage { display: block; margin-top: .25rem; }
 .team-thread, .team-settings { display: flex; align-items: center; gap: .2rem; min-width: 0; }
 .team-thread code { font-size: .7rem; }
 .team-settings span { min-width: 0; overflow-wrap: anywhere; }
-.team-action { padding: .25rem .35rem; font-size: .75rem; }
+.team-action { padding: .25rem .35rem; font-size: .75rem; white-space: nowrap; }
 #team-daybreak-actions { display: flex; flex-wrap: wrap; gap: .7rem; margin-block-start: 1rem; }
 #team-daybreak-result { margin-block-start: .75rem; }
 .team-add-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }

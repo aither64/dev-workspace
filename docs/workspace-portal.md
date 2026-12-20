@@ -2630,11 +2630,11 @@ to assign work, ask each other questions and report back. You can mention a
 roster address such as `implementer0` to ask that agent to work. Reading history
 or posting without a mention doesn’t start a task.
 
-Open the Team tab to read `#team` in the Team IRC panel. Use the same
-panel to send a room message or open an authorized saved private conversation.
-Use `dev-session team list <slug> --as-is` to see the roster. To assign
-work in a Full team, send a message in Team IRC with the member's exact
-`@nick`. Agents use `irc_state` to find the joined `#team` channel and
+Open **Conversation → Team** to read `#team`. The **All** filter also shows
+the shared room. To assign work in a Full team, open the room in the attached
+terminal and send a message with the member's exact `@nick`. Use
+`dev-session team list <slug> --as-is` to see the roster.
+Agents use `irc_state` to find the joined `#team` channel and
 `irc_send` to send assignments, questions and reports to an exact `@nick`
 there. The classic `dev-session team assign` command cannot send
 assignments to a Full team.
@@ -2652,32 +2652,10 @@ Use a room mention or a formal assignment for shared work. A private message
 to an agent can start a separate reply-only request. The agent can reply to
 the sender with an IRC notice. Messages between human operators stay in chat.
 
-To use a live query with this pair, open it in the terminal for the lead or
-member whose operator seat you want to use. In the portal's **Team IRC** panel,
-choose **Live IRC**, select
-that operator seat and click **Refresh**. Select the conversation you opened
-before sending. **Accepted locally** means the local writer committed the Send
-receipt. Peer delivery and agent processing have their own outcomes. If the
-Send outcome is unknown, use **Check delivery** for that attempt. You can still
-check delivery after you disable Team IRC, up until you enable it again.
-Keep the original tab open so the browser can find the receipt after a
-reload. If delivery remains uncertain, keep the receipt for recovery and
-avoid sending the message again.
-
-To reopen a local private conversation, choose **Saved private conversations**
-and the original operator seat. Click **Refresh**, select the exact
-conversation and use **Load older** for earlier messages. The picker
-distinguishes separate conversations with the same peer. Saved reads use the
-participant's own journal and can work after disconnection or withdrawal.
-After Archive, they require a separately authorized Revive with a verified
-successor for the same conversation. A Fork or replacement member has its own
-scope. Reading saved history never reconnects to IRC or resends messages.
-
-Only the authenticated operator can use the portal picker. It exposes that
-seat's operator queries. Agent correspondence stays with the agent's private
-reply request. Local files and owner sockets remain accessible to processes
-running as the trusted workspace account. People sharing that login share
-the same access.
+Use the attached terminal for the original operator seat to open its IRC
+queries. A Fork or replacement member has its own scope. Agent correspondence
+stays with the agent's private reply request. Local files and owner sockets
+remain accessible to processes running as the trusted workspace account.
 
 ## Team activity statistics
 
@@ -2687,7 +2665,7 @@ file paths and they fit the display limit, the disclosure shows them as text.
 Other pages can still show the available outcome and duration.
 
 The Team tab shows activity separately from roster state for the lead and every
-retained member. Both backends use the same metric definitions. Sent messages
+retained member. In Codex and Pi, sent messages
 count assistant replies and plans; received messages count conversation prompts,
 including team reports. Tool calls count distinct native tool items. Lifecycle
 notifications and tool results do not increase these counters. Counts cover each
@@ -2719,11 +2697,15 @@ has no measurement, rather than zero activity. Pi timing covers the current work
 attachment and remains partial; its [native activity mapping](pi-runtime.md#activity-timing)
 defines the counters and observation boundary.
 
-For managed snajpagent, the roster shows each saved role, access level and
-membership state. The visible lead or selected member shows a separate work
-sample with its time. An idle writer can still have active goals. Missing
-observations are unavailable, and old samples are marked out of date. The
-portal reads only the visible writer. Member Send requires a writer that
+For managed Snajpagent, the Team tab samples the current activity of each
+ready member while the tab is visible. When History has already verified the
+same journal position, **Sent** and **Tools** can show counts for the current
+turn and **Idle** can show time since the last turn. **Partial** marks this
+coverage. A dash means the metric is unavailable. Select **Conversation** on
+a member's row to open that conversation.
+
+The selected conversation shows a separate work sample with its time. An idle
+writer can still have active goals. Member Send requires a writer that
 preserves the first turn through compaction. On older teams, you can still read
 member conversations.
 

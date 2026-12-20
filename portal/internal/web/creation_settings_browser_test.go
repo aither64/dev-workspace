@@ -333,18 +333,22 @@ func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
 	handler := s.Handler()
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/fixture/team-room" {
+			team := &teamManagementView{CanAdd: true, RosterRevision: 3, Rows: []teamMemberView{
+				{Address: "lead", State: "ready", Stats: true},
+			}}
+			for _, address := range []string{"architect0", "implementer0", "implementer1", "implementer2", "implementer3", "observer0", "reviewer0"} {
+				team.Rows = append(team.Rows, teamMemberView{
+					Address: address, State: "ready", Stats: true, ProtectedHistory: true, Scope: strings.Repeat("c", 64),
+				})
+			}
 			s.render(w, "session", pageData{
 				Session:        &session.Summary{Manifest: session.Manifest{Slug: "fixture"}},
 				SessionBackend: "snajpagent", ConversationScope: strings.Repeat("a", 64),
 				ProtectedLead: true, ProtectedTeam: true, MaxMessageBytes: session.MaxMessageBytes,
-				TeamIRCAutomatic: r.URL.Query().Get("legacy") == "", TeamIRCSaved: true,
+				TeamIRCAutomatic:  r.URL.Query().Get("legacy") == "",
 				TeamIRCGeneration: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-				TeamIRCMember:     "implementer0", TeamOperatorScope: strings.Repeat("b", 64),
-				TeamView: &teamManagementView{CanAdd: true, Rows: []teamMemberView{
-					{Address: "lead", State: "ready"},
-					{Address: "implementer0", State: "ready"},
-					{Address: "implementer1", State: "creating"},
-				}},
+				TeamOperatorScope: strings.Repeat("b", 64),
+				TeamView:          team,
 			})
 			return
 		}
@@ -386,12 +390,22 @@ func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
 	})
 	server.StartTLS()
 	defer server.Close()
-	command := exec.CommandContext(t.Context(), "node", "creation_settings_browser_test.cjs", server.URL, "snajpagent-full-team", string(policy))
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("Full team browser: %v\n%s", err, output)
-	} else {
-		t.Log(string(output))
-	}
+	t.Run("new", func(t *testing.T) {
+		command := exec.CommandContext(t.Context(), "node", "creation_settings_browser_test.cjs", server.URL, "snajpagent-full-team", string(policy))
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("Full team browser: %v\n%s", err, output)
+		} else {
+			t.Log(string(output))
+		}
+	})
+	t.Run("statistics", func(t *testing.T) {
+		command := exec.CommandContext(t.Context(), "node", "creation_settings_browser_test.cjs", server.URL, "snajpagent-team-statistics")
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("Protected Team statistics browser: %v\n%s", err, output)
+		} else {
+			t.Log(string(output))
+		}
+	})
 }
 
 func TestStartingPresetBrowser(t *testing.T) {
