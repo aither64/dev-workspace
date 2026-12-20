@@ -4980,8 +4980,8 @@
       lastCountRefresh = -Infinity;
       countRefreshPending = false;
       reads.pause();
-      roomReads.pause();
-      historyRead = roomRead = null;
+      pauseRoomRead();
+      historyRead = null;
       invalidateHistoryOffer();
       renderHistoryControls();
     };
@@ -5132,7 +5132,14 @@
       }
       if (seats.size !== memberScopes.size || selected && !seats.has(selected.address) ||
           proof.dataset.scope === scope && [...seats].some(([address, value]) => memberScopes.get(address) !== value)) return null;
-      return {scope: proof.dataset.scope, seats, selected,
+      const team = landing.content.getElementById("team");
+      const teamTab = landing.content.querySelector('[data-session-tab="team"]');
+      const value = Number(teamTab?.dataset.teamCountValue);
+      const teamCount = team?.dataset.protectedTeam && team.dataset.protectedRoster &&
+        teamTab?.dataset.teamCountKnown === "true" && /^\d+$/.test(teamTab.dataset.teamCountValue) &&
+        Number.isSafeInteger(value) ?
+        {scope: team.dataset.protectedTeam, roster: team.dataset.protectedRoster, value} : null;
+      return {scope: proof.dataset.scope, seats, selected, teamCount,
         sendLookupRenewal: proof.hasAttribute("data-send-lookup-renewal")};
     };
     const applyFreshBinding = binding => {
@@ -5165,6 +5172,10 @@
         restoreScroll = true;
       }
       retired = recovering = false;
+      const count = binding.teamCount;
+      if (count && count.scope === teamPanel?.dataset.protectedTeam && count.roster === teamPanel.dataset.protectedRoster) {
+        updateRailCount(page, "team", "Team", {known: true, value: count.value});
+      }
       if (memberSelect) {
         memberSelect.disabled = false;
         memberSelect.value = member?.address || "lead";
@@ -5484,7 +5495,9 @@
     const roomReads = createReadScope();
     const communicationPanel = page.getElementById("communication");
     const communicationScope = communicationPanel?.dataset.communicationScope;
-    let roomRead = null, roomPage = null, roomRows = [], roomStatus = "", sessionRows = [], sessionRead = "";
+    let roomRead = null, roomPage = null, roomRows = [], roomStatus = "";
+    let roomRechecking = false, roomAwaitingBoundary = false;
+    let sessionRows = [], sessionRead = "";
     const showSessions = () => !member && ["all", "sessions"].includes(filter);
     const showRoom = () => ["all", "team"].includes(filter);
     const roomBound = () => teamScope && roomGeneration &&
@@ -5492,7 +5505,21 @@
       roomGeneration === room.dataset.teamIrc;
     const roomCurrent = () => currentHistoryScope() && showRoom() && roomBound();
     const communicationBound = () => communicationScope && communicationScope === communicationPanel.dataset.communicationScope;
-    const discardRoom = () => { roomPage = null; roomRows = []; roomStatus = ""; };
+    const discardRoom = () => {
+      roomPage = null;
+      roomRows = [];
+      roomStatus = "";
+      roomRechecking = roomAwaitingBoundary = false;
+    };
+    const pauseRoomRead = () => {
+      roomReads.pause();
+      roomRead = null;
+      roomAwaitingBoundary = false;
+      if (roomRechecking) {
+        removeSourceRows(roomRows);
+        discardRoom();
+      }
+    };
     const roomUnavailable = "The team room is unavailable.";
     const withdrawRoomPage = () => {
       if (!roomPage) return;
@@ -5505,10 +5532,12 @@
       if (!sourceNotice) return;
       const sessionNotice = sessionRead === "failed" ? "Couldn’t load session messages." :
         sessionRead === "loaded" && !sessionRows.length ? "No session messages." : "";
+      const loadingRoom = showRoom() && roomBound() && !roomPage && (roomRead || roomAwaitingBoundary) && !roomStatus;
       const text = filter === "sessions" && showSessions() ? sessionNotice :
         showRoom() && (roomGeneration || filter === "team") ?
-          roomStatus || (!roomBound() ? roomUnavailable : "") : "";
+          roomStatus || (!roomBound() ? roomUnavailable : loadingRoom ? "Loading room messages…" : "") : "";
       if (sourceNotice.textContent !== text) sourceNotice.textContent = text;
+      sourceNotice.classList.toggle("warning", !loadingRoom);
       sourceNotice.hidden = !text;
     };
     const updateRoom = async (olderPage = false) => {
@@ -5516,12 +5545,13 @@
       const read = roomReads.begin(8_000);
       roomRead = read;
       renderHistoryControls();
+      sourceWarning();
       const current = () => read.isCurrent() && roomRead === read && roomCurrent();
       const ask = (action, extra) => sendProtectedTeamAction(request, slug, teamScope, {
         action, address: "lead", irc: {generation: roomGeneration, ...extra},
       }, read.signal);
       try {
-        let route, boundary, before, result;
+        let route, boundary, before, result, recheckNewest = false;
         for (let attempt = 0; attempt < 2; attempt++) {
           const status = await ask("irc-status");
           if (!current()) return;
@@ -5544,16 +5574,23 @@
             const mayRecover = error.status === 409 && !error.code ||
               [502, 503, 504].includes(error.status) || error.name === "TypeError";
             if (!stale && !mayRecover) throw error;
-            // Only a proved boundary advance can retain a page and its
-            // Older position. An ambiguous refusal gets one fresh Newest
-            // read on the same route, under this request's existing deadline.
-            if (!stale) {
-              withdrawRoomPage();
-              before = 0;
-            }
             if (attempt === 1) {
-              if (stale && roomPage?.route === route) return;
+              if (stale && !recheckNewest) {
+                if (!roomPage) {
+                  roomAwaitingBoundary = true;
+                  roomStatus = "";
+                }
+                return;
+              }
               throw error;
+            }
+            // A proved boundary advance can retry the same cursor. An
+            // ambiguous refusal leaves painted rows inert until fresh Newest.
+            if (!stale) {
+              recheckNewest = true;
+              before = 0;
+              roomRechecking = Boolean(roomPage);
+              if (roomRechecking) renderRows(new Set(), false);
             }
           }
         }
@@ -5568,7 +5605,8 @@
         const incompletePage = result.streamReset || streams.size > 1 || result.rows.some(row => row.gap);
         const changedStream = sameRoom && roomPage.stream && stream && roomPage.stream !== stream;
         const interrupted = incompletePage || changedStream;
-        const continuing = sameRoom && !interrupted && (roomPage.stream !== "" || !roomRows.length);
+        const replacingPage = roomRechecking;
+        const continuing = sameRoom && !replacingPage && !interrupted && (roomPage.stream !== "" || !roomRows.length);
         const incomplete = "Message or tool history is incomplete.";
         if (before && !continuing) {
           withdrawRoomPage();
@@ -5589,8 +5627,10 @@
         const changed = new Set(next.filter(({key, entry}) => previous.get(key)?.text !== entry.text ||
           previous.get(key)?.communication.from !== entry.communication.from).map(row => row.key));
         const first = roomPage === null;
-        const anchor = transcript &&
-          firstVisibleTranscriptRow(transcript, [...entries.children].filter(row => row.dataset.transcriptEntryKey));
+        const anchor = transcript && firstVisibleTranscriptRow(transcript, [...entries.children].filter(row => {
+          const key = row.dataset.transcriptEntryKey;
+          return key && (!replacingPage || !previous.has(key) || rows.has(key));
+        }));
         const offset = anchor?.getBoundingClientRect().top;
         const nextBefore = result.more ? result.before : 0;
         const lastSeen = roomRows.at(-1)?.sequence || 0;
@@ -5602,14 +5642,19 @@
         roomPage = {route, before: cursor, stream: incompletePage ? "" : stream || (continuing ? roomPage.stream : ""),
           gapFloor: cursor > gapFloor ? gapFloor : 0};
         roomRows = next;
+        roomRechecking = roomAwaitingBoundary = false;
         roomStatus = interrupted || roomPage.gapFloor ? incomplete : "";
         for (const name of ["all", "team"]) {
           const view = views.get(name);
           if (!first && !before && changed.size && view && !view.follows) view.unread = true;
         }
         renderRows(changed, false);
-        if (!before && (views.get(filter) || allView).follows) follow();
-        else if (anchor?.isConnected) transcript.scrollTop += anchor.getBoundingClientRect().top - offset;
+        if (!before && !(olderPage && replacingPage) && (views.get(filter) || allView).follows) follow();
+        else if (anchor) {
+          const retained = anchor.isConnected ? anchor : [...entries.children].find(node =>
+            node.dataset.transcriptEntryKey === anchor.dataset.transcriptEntryKey);
+          if (retained) transcript.scrollTop += retained.getBoundingClientRect().top - offset;
+        }
       } catch (_) {
         if (!current()) return;
         discardRoom();
@@ -5629,9 +5674,8 @@
     if (room || communicationScope) {
       const scopedSources = new browser.MutationObserver(() => {
         if (!roomBound()) {
-          roomReads.pause();
+          pauseRoomRead();
           if (historyVisible) roomReads.resume();
-          roomRead = null;
           if (historyStale) removeSourceRows(roomRows);
           discardRoom();
         }
@@ -5685,8 +5729,14 @@
           nodes.push(separator);
         }
         const existing = current.get(key);
-        if (!reset && existing && !changed.has(key)) { nodes.push(existing); continue; }
+        const inert = roomRechecking && index >= historyRows.length && index < historyRows.length + sharedRoom.length;
+        if (!reset && existing && !changed.has(key)) {
+          if (existing.inert !== inert) existing.inert = inert;
+          nodes.push(existing);
+          continue;
+        }
         const message = page.createElement("div");
+        if (inert) message.inert = true;
         const presentation = transcriptEntryPresentation(entry);
         const tool = entry.kind === "tool" ? toolPresentation(entry) : null;
         message.className = `message ${presentation.kind}`;
@@ -5762,7 +5812,7 @@
         control.setAttribute("aria-selected", String(selected));
         control.tabIndex = selected ? 0 : -1;
       }
-      if (!showRoom()) { roomReads.pause(); roomReads.resume(); roomRead = null; }
+      if (!showRoom()) { pauseRoomRead(); roomReads.resume(); }
       page.dispatchEvent(new browser.CustomEvent("session-transcript-filter-change", {detail: member ? "" : filter}));
       renderRows(new Set(), false);
       renderHistoryControls();
