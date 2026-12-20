@@ -17,6 +17,9 @@ func TestReadSettledVerifiesAbsence(t *testing.T) {
 	if got, err := store.ReadSettled(f.target); err != nil || got != (Settled{}) {
 		t.Fatalf("absent Stop: %+v, %v", got, err)
 	}
+	if got, err := store.ObserveIntakeBarrier(f.target); err != nil || got != "" {
+		t.Fatalf("absent intake Stop: %s, %v", got, err)
+	}
 	directory := filepath.Join(store.Root, "snajpagent-stop")
 	if err := os.Symlink(t.TempDir(), directory); err != nil {
 		t.Fatal(err)
@@ -75,6 +78,9 @@ func TestReadSettledConfirmsOriginalStop(t *testing.T) {
 			}
 			want := Settled{OperationID: initial.OperationID, PauseID: initial.PauseID, CancelID: initial.CancelID, FinalIdle: initial.FinalIdle,
 				GoalSetRevision: initial.Pause.Receipt.GoalSetRevision}
+			if got, err := store.ObserveIntakeBarrier(f.target); err != nil || got != initial.OperationID || syncs != 0 {
+				t.Fatalf("intake Stop: %q, %v, syncs=%d", got, err, syncs)
+			}
 			if got, err := store.ReadSettled(f.target); err != nil || got != want || syncs != 1 {
 				t.Fatalf("settled Stop: %+v, %v, syncs=%d", got, err, syncs)
 			}
@@ -142,6 +148,11 @@ func TestReadSettledHoldsUncertainEvidence(t *testing.T) {
 			}
 			if got, err := store.ReadSettled(target); !errors.Is(err, ErrHeld) || got != (Settled{}) {
 				t.Fatalf("uncertain Stop exposed result: %+v, %v", got, err)
+			}
+			if test.name != "lost sync" {
+				if got, err := store.ObserveIntakeBarrier(target); !errors.Is(err, ErrHeld) || got != "" {
+					t.Fatalf("uncertain Stop exposed intake barrier: %q, %v", got, err)
+				}
 			}
 		})
 	}

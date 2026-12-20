@@ -179,3 +179,18 @@ func (i Intent) settled() bool {
 		return false
 	}
 }
+
+// ObserveIntakeBarrier returns the locally saved settled operation identity,
+// or an empty identity for an absent slot. The intake mutation caller owns
+// the reciprocal writer exclusion. The worker must separately prove native
+// continuity under destination exclusion before relying on this observation.
+func (s Store) ObserveIntakeBarrier(target Target) (string, error) {
+	intent, err := s.readCurrent(target, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil || !intent.settled() {
+		return "", ErrHeld
+	}
+	return intent.OperationID, nil
+}

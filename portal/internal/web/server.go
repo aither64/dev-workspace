@@ -333,6 +333,8 @@ type pageData struct {
 	ProtectedContinuity          string
 	ProtectedOriginalPrevious    bool
 	ProtectedSendLookupRenewal   bool
+	ProtectedDurableDelivery     bool
+	ProtectedDeliverySelection   string
 	protectedTeamContinuity      string
 	CommunicationScope           string
 	HasConversation              bool

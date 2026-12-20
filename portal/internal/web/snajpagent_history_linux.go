@@ -237,6 +237,9 @@ func (s *Server) resolveSnajpagentHistory(ctx context.Context, request conversat
 		}
 		return target, sessionlaunch.ErrHeld
 	}
+	if isSnajpagentDurableSendOperation(request.Operation) {
+		return s.resolveSnajpagentDurableSend(ctx, slug, request.Mutation)
+	}
 	if request.Method == http.MethodPost && request.Mutation &&
 		(request.Operation == "message" && s.snajpagentProtectedDirect() ||
 			request.Operation == "queue/mutate" && s.snajpagentProtectedComposer()) {
@@ -1018,6 +1021,7 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	}
 	message := req.Method == http.MethodPost && operation == "message"
 	send := message && s.snajpagentProtectedDirect()
+	durableSend := isSnajpagentDurableSendOperation(operation) && s.snajpagentDurableSendConfigured()
 	stop := req.Method == http.MethodPost && operation == "interrupt"
 	activity := req.Method == http.MethodGet && operation == "activity" && req.URL.RawQuery == "" && s.snajpagentLiveActivity()
 	queue := req.Method == http.MethodGet && operation == "queue" && req.URL.RawQuery == "" && s.snajpagentProtectedComposer()
@@ -1065,14 +1069,14 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	if handler == nil || s.snajpagentHistory.services.protected == nil ||
 		len(values) != 1 || req.URL.ForceQuery ||
 		req.URL.EscapedPath() != "/codex/conversations/"+slug+"/"+operation ||
-		(!send && !stop && !provider && !activity && !goalRead && !goalWrite && !goalPolicy && !queue && !queueMutation &&
+		(!send && !stop && !provider && !activity && !goalRead && !goalWrite && !goalPolicy && !queue && !queueMutation && !durableSend &&
 			(operation != "thread/page" || req.Method != http.MethodGet ||
 				req.URL.RawQuery != "" && !s.snajpagentProtectedPaging())) {
 		refuseSnajpagentHTTP(w, req, http.NotFound)
 		return true
 	}
 	if runtime := s.snajpagentHistoryIssuer(); runtime != nil {
-		if !send && !stop && !provider && !goalWrite && !goalPolicyWrite && !queueMutation && !s.snajpagentHistoryIngress(req) {
+		if !send && !stop && !provider && !goalWrite && !goalPolicyWrite && !queueMutation && !durableSend && !s.snajpagentHistoryIngress(req) {
 			refuseSnajpagentHTTP(w, req, http.NotFound)
 			return true
 		}
@@ -1093,6 +1097,9 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 			return true
 		}
 		req = req.WithContext(context.WithValue(req.Context(), snajpagentHistoryGrantKey{}, grant))
+	}
+	if durableSend && !s.stageSnajpagentDurableSend(w, req) {
+		return true
 	}
 	if provider {
 		s.serveSnajpagentProvider(w, req, slug, operation)
@@ -1390,6 +1397,9 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	data.ProtectedSendLookupRenewal = member == "" && data.ProtectedComposer && data.ProtectedSend &&
 		s.snajpagentSendRenewalWriter(lead) && installed.CheckOperator(ctx) == nil &&
 		s.checkSnajpagentLeadSend(ctx, scope, lead) == nil
+	if member == "" {
+		s.setSnajpagentDurableSendLanding(ctx, &data, grant, lead)
+	}
 	data.ProtectedContinuity = snajpagentLandingContinuity(grant.audience, &data)
 	s.render(transport, "session", data)
 	transport.finish()
@@ -1412,7 +1422,7 @@ func originalSnajpagentPreviousPrimary(installed *SnajpagentNewServices, custody
 // accepted as a grant. In particular, keep the native owner generation in
 // the comparison even if the stable browser send key has not changed.
 func snajpagentLandingContinuity(audience snajpagentHistoryAudience, data *pageData) string {
-	return inputdelivery.Digest([]any{
+	fields := []any{
 		"snajpagent-landing-continuity-v1",
 		audience.handle, audience.receiptSHA256, audience.deletionEpoch, audience.policyRevision, audience.sensitive, audience.archived,
 		data.protectedTeamContinuity, data.TeamOperatorScope, data.TeamIRCGeneration, data.CommunicationScope,
@@ -1423,7 +1433,11 @@ func snajpagentLandingContinuity(audience snajpagentHistoryAudience, data *pageD
 		data.ProtectedProviderSettings, data.ProtectedProviderWrite, data.ProtectedSettingsModel, data.ProtectedSettingsEffort,
 		data.GoalReadSupported, data.GoalWriteSupported, data.GoalPolicySupported, data.ProtectedGoalField, data.ProtectedGoalAccounting,
 		data.ForkAvailable, data.ForkWholeSession, data.ForkNotificationsDisabled,
-	})
+	}
+	if data.ProtectedDurableDelivery {
+		fields = append(fields, data.ProtectedDurableDelivery)
+	}
+	return inputdelivery.Digest(fields)
 }
 
 func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *http.Request, transport *snajpagentHistoryTransport, slug, member string) bool {
@@ -1651,7 +1665,8 @@ func (r *snajpagentHistoryRuntime) protectedHandler(handler http.Handler) http.H
 		_, send := req.Context().Value(snajpagentWebDirectKey{}).(string)
 		_, stop := req.Context().Value(snajpagentWebStopKey{}).(bool)
 		_, goal := req.Context().Value(snajpagentWebGoalWriteKey{}).(bool)
-		if (send || stop || goal || memberSend) && snajpagentPrivateHTTP1(req) {
+		_, durableSend := req.Context().Value(snajpagentDurableSendKey{}).(bool)
+		if (send || stop || goal || memberSend || durableSend) && snajpagentPrivateHTTP1(req) {
 			transport = newSnajpagentHistoryTransport(w)
 		} else {
 			transport = snajpagentHistoryRequestTransport(w, req)
