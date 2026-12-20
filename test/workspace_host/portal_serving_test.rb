@@ -275,9 +275,17 @@ class WorkspaceHostTest < Minitest::Test
       FileUtils.mkdir_p(File.dirname(successor_unit))
       FileUtils.cp(unit, successor_unit)
       successor_marker = File.join(successor_root, 'share/dev-workspace/portal-serving.json')
+      updated_reader_root, retained_reader_root, previous_reader_root =
+        %w[updated-reader retained-reader previous-reader].map { |name| File.join(File.dirname(web), name) }
       host.define_singleton_method(:portal_serving_store_path?) do |path|
-        [runtime, paired, web, primary, successor_root, replacement_reader].include?(path)
+        [runtime, paired, web, primary, successor_root, replacement_reader,
+         updated_reader_root, retained_reader_root, previous_reader_root].include?(path)
       end
+      retained_reader = File.join(retained_reader_root, 'bin/snajpagent')
+      previous_reader = File.join(previous_reader_root, 'bin/snajpagent')
+      previous_writer = own_writer.merge('reader' => previous_reader)
+      File.write(paired_marker, JSON.generate(declaration.merge('reader' => retained_reader)))
+      File.write(primary_marker, JSON.generate(previous_writer))
       successor_viewer = viewer.merge('primaryPackage' => successor_root)
       File.write(web_marker, JSON.generate(successor_viewer))
       File.write(successor_marker, JSON.generate(successor))
@@ -296,10 +304,25 @@ class WorkspaceHostTest < Minitest::Test
       assert_snajpagent_start_dispatch(host, paths, runtime, web)
       assert_marked_viewer_lifecycle_dispatch(host, paths, runtime, web, entry)
 
-      [successor_viewer.merge('reader' => own_writer.fetch('reader')),
-       successor_viewer.merge('previousPrimaryPackage' => primary)].each do |invalid|
+      updated_viewer = successor_viewer.merge('reader' => File.join(updated_reader_root, 'bin/snajpagent'))
+      File.write(web_marker, JSON.generate(updated_viewer))
+      host.send(:run_selected_portal, ['fixture'])
+      assert_equal(File.join(web, 'bin/workspace-portal'), execution.first)
+      assert_equal(File.join(successor_root, 'bin/dev-session'), execution.fetch(execution.index('--dev-session') + 1))
+      assert_equal([runtime, successor_root], host.send(:dispatch_serving_packages, entry, 'attach'))
+      assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'archive', managed_lifecycle: true))
+      execution.clear
+
+      aliases = [runtime, paired, web, primary, successor_root].map { |path| File.join(path, 'bin/snajpagent') }
+      invalid_readers = [retained_reader, previous_reader, '', '/outside/bin/snajpagent', *aliases]
+      invalid_viewers = invalid_readers.map { |reader| successor_viewer.merge('reader' => reader) }
+      invalid_viewers << successor_viewer.merge('previousPrimaryPackage' => primary)
+      invalid_viewers.each do |invalid|
         File.write(web_marker, JSON.generate(invalid))
         assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+        assert_raises(DevWorkspaceHost::Error) do
+          host.send(:dispatch_serving_packages, entry, 'archive', managed_lifecycle: true)
+        end
       end
       File.write(web_marker, JSON.generate(successor_viewer))
       [web, successor_root, paired, runtime].each do |alias_root|
@@ -310,7 +333,7 @@ class WorkspaceHostTest < Minitest::Test
         end
       end
       File.write(successor_marker, JSON.generate(successor))
-      [own_writer.merge('pairedPackage' => web), own_writer.merge('previousPrimaryPackage' => successor_root)].each do |invalid|
+      [previous_writer.merge('pairedPackage' => web), previous_writer.merge('previousPrimaryPackage' => successor_root)].each do |invalid|
         File.write(primary_marker, JSON.generate(invalid))
         assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
         assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'start', managed_start: true) }

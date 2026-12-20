@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -167,16 +168,31 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 		}
 		selection.pairedReader = decl.Reader
 	}
-	if primary := decl.PrimaryPackage; primary != "" {
-		previous, err := checkPortalServingPrimary(decl, primary, options, readDeclaration)
-		if err != nil || previous == root || previous == primary {
+	var primaryReader string
+	if decl.PrimaryPackage != "" {
+		primary, err := checkPortalServingPrimary(decl, decl.PrimaryPackage, options, readDeclaration)
+		previous := primary.PreviousPrimaryPackage
+		if err != nil || previous == root || previous == decl.PrimaryPackage {
 			return nil, errPortalServingSelection
 		}
 		selection.previousPrimary = previous
+		primaryReader = primary.Reader
 	}
 	if previous := selection.previousPrimary; previous != "" {
-		if _, err := checkPortalServingPrimary(decl, previous, options, readDeclaration); err != nil {
+		predecessor, err := checkPortalServingPrimary(decl, previous, options, readDeclaration)
+		if err != nil {
 			return nil, err
+		}
+		if primaryReader != "" && decl.Reader != primaryReader {
+			if decl.Reader == incumbent.Reader || decl.Reader == predecessor.Reader {
+				return nil, errPortalServingSelection
+			}
+			applications := []string{root, decl.PrimaryPackage, previous, paired, decl.RuntimeRoot}
+			for _, reader := range []string{decl.Reader, primaryReader} {
+				if slices.Contains(applications, strings.TrimSuffix(reader, "/bin/snajpagent")) {
+					return nil, errPortalServingSelection
+				}
+			}
 		}
 	}
 	decl.PairedPackage = ""
@@ -192,29 +208,29 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 	return selection, nil
 }
 
-// A viewer can inherit its primary's exact predecessor with the same reader.
+// A viewer can inherit its primary's exact predecessor.
 // The caller checks that predecessor as a flat own-writer declaration.
-func checkPortalServingPrimary(decl portalServingDeclaration, app string, options serveOptions, readDeclaration func(string) ([]byte, error)) (string, error) {
+func checkPortalServingPrimary(decl portalServingDeclaration, app string, options serveOptions, readDeclaration func(string) ([]byte, error)) (portalServingDeclaration, error) {
 	raw, err := readDeclaration(app)
 	if err != nil {
-		return "", errPortalServingSelection
+		return portalServingDeclaration{}, errPortalServingSelection
 	}
 	primary, err := decodePortalServingDeclaration(raw, options, false)
 	if err != nil {
-		return "", errPortalServingSelection
+		return portalServingDeclaration{}, errPortalServingSelection
 	}
 	previous := primary.PreviousPrimaryPackage
-	if previous != "" && (app != decl.PrimaryPackage || primary.Reader != decl.Reader) {
-		return "", errPortalServingSelection
+	if previous != "" && app != decl.PrimaryPackage {
+		return portalServingDeclaration{}, errPortalServingSelection
 	}
 	decl.PrimaryPackage = ""
 	decl.PreviousPrimaryPackage = previous
 	decl.UseOwnWriter = true
 	decl.Reader = primary.Reader
 	if primary != decl {
-		return "", errPortalServingSelection
+		return portalServingDeclaration{}, errPortalServingSelection
 	}
-	return previous, nil
+	return primary, nil
 }
 
 func checkPortalServingReader(reader, writer string) error {

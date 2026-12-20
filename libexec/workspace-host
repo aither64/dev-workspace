@@ -2196,12 +2196,21 @@ module DevWorkspaceHost
             raise Error, 'portal serving declaration does not match the selected primary'
           end
           if previous_root
-            if [package_root, primary_root].include?(previous_root) || primary.fetch('reader') != declaration.fetch('reader')
+            if [package_root, primary_root].include?(previous_root)
               raise Error, 'portal serving declaration does not match the selected primary'
             end
             previous, = portal_serving_declaration(previous_root, allow_own_writer: true)
             unless previous == own_writer.merge('reader' => previous.fetch('reader'))
               raise Error, 'portal serving declaration does not match the previous primary'
+            end
+            reader = declaration.fetch('reader')
+            primary_reader = primary.fetch('reader')
+            if reader != primary_reader
+              applications = [package_root, primary_root, previous_root, selected, declaration.fetch('runtimeRoot')]
+              if [incumbent.fetch('reader'), previous.fetch('reader')].include?(reader) ||
+                 [reader, primary_reader].any? { |path| applications.include?(path.delete_suffix('/bin/snajpagent')) }
+                raise Error, 'portal serving declaration has a conflicting viewer reader'
+              end
             end
           end
         end

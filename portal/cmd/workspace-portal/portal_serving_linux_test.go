@@ -461,14 +461,19 @@ func TestPortalServingViewerKeepsExactPrimary(t *testing.T) {
 	viewer := "/nix/store/" + strings.Repeat("d", 32) + "-viewer"
 	passiveReader := "/nix/store/" + strings.Repeat("e", 32) + "-passive/bin/snajpagent"
 	previous := "/nix/store/" + strings.Repeat("f", 32) + "-previous"
+	updatedReader := "/nix/store/" + strings.Repeat("g", 32) + "-updated/bin/snajpagent"
+	retainedReader := "/nix/store/" + strings.Repeat("h", 32) + "-retained-reader/bin/snajpagent"
+	previousReader := "/nix/store/" + strings.Repeat("i", 32) + "-previous-reader/bin/snajpagent"
 	executable := filepath.Join(viewer, "bin", "workspace-portal")
 
 	for _, name := range []string{
 		"serve", "command", "wrong-cli", "missing-primary", "crossed-primary",
 		"self-primary", "runtime-primary", "retained-primary", "viewer-writer", "primary-chain", "missing-reader",
 		"serve-with-previous", "command-with-previous", "missing-previous", "crossed-previous",
-		"nested-previous", "viewer-as-previous", "primary-as-previous", "different-reader-with-previous",
-		"viewer-declares-previous",
+		"nested-previous", "viewer-as-previous", "primary-as-previous", "primary-application-reader-with-previous",
+		"serve-updated-reader-with-previous", "command-updated-reader-with-previous",
+		"viewer-application-reader-with-previous", "retained-reader-with-previous", "older-reader-with-previous",
+		"malformed-reader-with-previous", "viewer-declares-previous",
 	} {
 		t.Run(name, func(t *testing.T) {
 			options := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: runtime,
@@ -484,13 +489,15 @@ func TestPortalServingViewerKeepsExactPrimary(t *testing.T) {
 			fromPrevious.Reader = previous + "/bin/snajpagent"
 			withPrevious := strings.Contains(name, "previous")
 			if withPrevious {
+				fromRetained.Reader = retainedReader
 				fromPrimary.Reader = passiveReader
 				fromPrimary.PreviousPrimaryPackage = previous
+				fromPrevious.Reader = previousReader
 			}
 
 			allowServeOnly := !strings.HasPrefix(name, "command")
 			switch name {
-			case "command", "command-with-previous":
+			case "command", "command-with-previous", "command-updated-reader-with-previous":
 				options.devSession, options.pairedCommand = "", true
 			case "wrong-cli":
 				options.devSession = filepath.Join(viewer, "bin", "dev-session")
@@ -516,10 +523,21 @@ func TestPortalServingViewerKeepsExactPrimary(t *testing.T) {
 				fromPrimary.PreviousPrimaryPackage = viewer
 			case "primary-as-previous":
 				fromPrimary.PreviousPrimaryPackage = primary
-			case "different-reader-with-previous":
+			case "primary-application-reader-with-previous":
 				fromPrimary.Reader = primary + "/bin/snajpagent"
+			case "viewer-application-reader-with-previous":
+				fromViewer.Reader = viewer + "/bin/snajpagent"
+			case "retained-reader-with-previous":
+				fromViewer.Reader = retainedReader
+			case "older-reader-with-previous":
+				fromViewer.Reader = previousReader
+			case "malformed-reader-with-previous":
+				fromViewer.Reader = "/outside/bin/snajpagent"
 			case "viewer-declares-previous":
 				fromViewer.PreviousPrimaryPackage = previous
+			}
+			if strings.Contains(name, "updated-reader") {
+				fromViewer.Reader = updatedReader
 			}
 			declarations := map[string]portalServingDeclaration{
 				viewer: fromViewer, primary: fromPrimary, retained: fromRetained,
@@ -536,7 +554,10 @@ func TestPortalServingViewerKeepsExactPrimary(t *testing.T) {
 				}
 				return nil, os.ErrNotExist
 			})
-			if name != "serve" && name != "command" && name != "serve-with-previous" && name != "command-with-previous" {
+			switch name {
+			case "serve", "command", "serve-with-previous", "command-with-previous",
+				"serve-updated-reader-with-previous", "command-updated-reader-with-previous":
+			default:
 				if !errors.Is(err, errPortalServingSelection) {
 					t.Fatalf("invalid primary reference: %v", err)
 				}
@@ -547,7 +568,7 @@ func TestPortalServingViewerKeepsExactPrimary(t *testing.T) {
 			}
 			if selection.executable != executable || selection.packageRoot != retained ||
 				selection.primaryPackage() != primary || selection.useOwnWriter || selection.displayPair() ||
-				selection.reader != fromRetained.Reader || selection.pairedReader != passiveReader ||
+				selection.reader != fromRetained.Reader || selection.pairedReader != fromViewer.Reader ||
 				!selection.includesPairedPackage(primary) || !selection.includesPairedPackage(retained) ||
 				selection.includesPairedPackage(viewer) || selection.includesPairedPackage(runtime) {
 				t.Fatalf("viewer changed the retained writer pair: %+v", selection)

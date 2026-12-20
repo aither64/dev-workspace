@@ -316,12 +316,13 @@ reader across active and idle pages when that reader is installed.
 
 A serving declaration with `primaryPackage` reconnects to an existing
 own-writer package and its exact `pairedPackage`. The primary still owns New,
-receipts and recovery. If that primary declares a previous own writer, use
-the primary's exact History reader. The portal inherits the declared previous
-writer for Whole Fork, including its existing companion. Both writers must
-match the workspace, runtime and retained pair. The previous writer must be
-a flat own-writer package. New still checks all three intakes and Whole Fork
-checks the previous writer and retained pair.
+receipts and recovery. If that primary declares a previous own writer, the
+viewer can use the primary's History reader or a separate qualified passive
+reader. The original runtime keeps the retained pair's reader. The portal
+inherits the previous writer and its Whole Fork companion. Both writers
+must match the workspace, runtime and retained pair. The previous writer
+must be a flat own-writer package. New checks all three intakes and Whole
+Fork checks the previous writer and retained pair.
 
 The serving package supplies the portal and the matched Snajpagent Start
 client. Use the serving package's absolute `bin/dev-session` for Snajpagent
