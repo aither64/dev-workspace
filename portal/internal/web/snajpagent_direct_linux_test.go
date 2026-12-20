@@ -2964,14 +2964,18 @@ func TestSnajpagentProtectedSendHTTPLookupRenewal(t *testing.T) {
 }
 
 func TestSnajpagentProtectedDirectHTTPResumesUnissued(t *testing.T) {
-	testSnajpagentProtectedDirectHTTPResumes(t, false)
+	testSnajpagentProtectedDirectHTTPResumes(t, false, false)
 }
 
 func TestSnajpagentProtectedDirectHTTPReadmitsIssuedEmptyH(t *testing.T) {
-	testSnajpagentProtectedDirectHTTPResumes(t, true)
+	testSnajpagentProtectedDirectHTTPResumes(t, true, false)
 }
 
-func testSnajpagentProtectedDirectHTTPResumes(t *testing.T, issued bool) {
+func TestSnajpagentProtectedDirectHTTPNewSendWithUnadmittedHClaim(t *testing.T) {
+	testSnajpagentProtectedDirectHTTPResumes(t, true, true)
+}
+
+func testSnajpagentProtectedDirectHTTPResumes(t *testing.T, issued, independent bool) {
 	t.Helper()
 	f := newProtectedDirectHTTPFixture(t, true)
 	f.reopenPaired(t, GatewayTurnsWrite)
@@ -3064,9 +3068,49 @@ func testSnajpagentProtectedDirectHTTPResumes(t *testing.T, issued bool) {
 		t.Fatal("regain did not produce an independent scope and offer")
 	}
 
+	wire.claim.RequestID = saved.Claim.RequestID
+	if issued {
+		f.checkPublicDirectOffer(t, wire, wire.intent.Frontier, &statusReads, true)
+		statusReads.Store(0)
+	}
+	if independent {
+		const freshID = "7e3ed09b-9e48-4936-b063-9bb4ed3af9fd"
+		eventSequence := wire.intent.Frontier.Sequence + 1
+		f.peer = func(w *initialInputWirePeer) error {
+			// A separate click uses the same wire text but a different logical
+			// request. Its native ID must differ from the unresolved one.
+			proved, err := wire.acceptWebSubmit(w)
+			if err != nil {
+				return err
+			}
+			if proved.claim.RequestID == wire.claim.RequestID {
+				return errors.New("independent Send reused the old native ID")
+			}
+			if err := w.reply(proved.reply(sessionview.Committed, eventSequence, "input_received")); err != nil {
+				return err
+			}
+			return w.closed()
+		}
+		got := f.post(t, newScope, newOffer, directHTTPMessage(freshID, directHTTPText, false), nil, nil)
+		awaitInitialInputPeer(t, f.done)
+		if got.Code != http.StatusAccepted || !strings.Contains(got.Body.String(), freshID) ||
+			got.Header().Get(snajpagentInputEventHeader) != fmt.Sprintf("event/%d/input_received", eventSequence) {
+			t.Fatalf("independent Direct did not issue: %d", got.Code)
+		}
+		f.checkpoint.Store(true)
+		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+			current, err := store.Claimed(t.Context(), *saved.Claim)
+			if err != nil || !reflect.DeepEqual(current, saved) {
+				return fmt.Errorf("History or later Send changed the original row: %v", err)
+			}
+			return nil
+		})
+		f.checkPublicDirectOffer(t, wire, f.directFixture(directHTTPText).intent.Frontier, &statusReads, false)
+		return
+	}
+
 	mark := func(req *http.Request) { req.Header.Set(snajpagentSendRenewalHeader, "1") }
 	connections, pins := f.connects.Load(), f.pins.Load()
-	wire.claim.RequestID = saved.Claim.RequestID
 	passive := func(w *initialInputWirePeer) error {
 		if err := wire.lookupMiss(w); err != nil {
 			return err
@@ -3262,6 +3306,143 @@ func testSnajpagentProtectedDirectHTTPResumes(t *testing.T, issued bool) {
 	awaitInitialInputPeer(t, f.done)
 	if duplicate.Code != http.StatusAccepted || inputs.Load() != 1 {
 		t.Fatalf("issued duplicate did not stay receipt-only: %d, inputs=%d", duplicate.Code, inputs.Load())
+	}
+}
+
+// Exercise the public inventory and the production offer checks against the
+// same HTTP fixture's durable row and attested synthetic native owner.
+func (f *protectedDirectHTTPFixture) checkPublicDirectOffer(t *testing.T, wire snajpagentDirectFixture,
+	bound sessionview.DirectWatermark, statusReads *atomic.Int32, controls bool,
+) {
+	t.Helper()
+	ctx := t.Context()
+	lead, err := f.server.openProtectedHistoryLead(ctx, f.grant.audience.receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lead.release()
+	store, err := f.server.openSnajpagentDisplayStore(ctx, f.grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(context.WithoutCancel(ctx))
+	recovery := snajpagentPublicInputRecovery{connect: func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
+		client, peer, _, err := f.server.connectSnajpagentProtectedOwner(ctx, lead.custody)
+		return client, peer, err
+	}}
+	f.peer = func(w *initialInputWirePeer) error {
+		if err := wire.lookupMiss(w); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	pinned := snajpagentPinnedHistory{bound: history.Watermark(bound)}
+	inputs, _, err := readSnajpagentPublicInputs(ctx, lead, pinned.bound, store, &recovery)
+	awaitInitialInputPeer(t, f.done)
+	if err != nil || len(recovery.proofs) != 1 || (len(inputs) == 0) != (bound == wire.intent.Frontier) {
+		t.Fatalf("unexpected public inventory: inputs=%d, recovered=%d, %v", len(inputs), len(recovery.proofs), err)
+	}
+	display := snajpagentOpenedPublicHistory{}
+	f.server.bindSnajpagentPublicInputChecks(&display, f.grant, lead, pinned, store, recovery.proofs)
+	if display.checkInputs == nil || display.checkInputs(ctx) != nil || display.checkSend(ctx) == nil {
+		t.Fatal("bare display observation did not retain the History check and Send veto")
+	}
+	if controls {
+		// If another operation holds the destination, the optional proof
+		// must be skipped while History remains publishable.
+		held, err := lead.lockDeliveryDestination(ctx, f.server, lead.audience.handle.Conversation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prior := f.connects.Load()
+		unlock, got := f.server.checkSnajpagentHistorySendOffer(ctx, lead, display.checkSend, display.proveDirectOffer)
+		if unlock != nil {
+			unlock()
+		}
+		held()
+		if got || f.connects.Load() != prior || display.checkInputs(ctx) != nil {
+			t.Fatal("contended offer blocked History or reached native admission")
+		}
+	}
+	for _, mode := range []string{"detached", "attached", "status timeout", "scoped unknown", "changed cut"} {
+		if !controls && mode != "detached" {
+			continue
+		}
+		t.Run(mode, func(t *testing.T) {
+			prior := statusReads.Load()
+			originalStatus := f.native.readAttached
+			defer func() { f.native.readAttached = originalStatus }()
+			f.native.readAttached = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (bool, error) {
+				attached, err := originalStatus(ctx, dotdir, executable, owner, group)
+				if mode == "status timeout" {
+					return false, context.DeadlineExceeded
+				}
+				return attached || mode == "attached", err
+			}
+			f.peer = func(w *initialInputWirePeer) error {
+				if err := w.expect(initialInputFrame{"type": "receipt", "id": wire.claim.RequestID}); err != nil {
+					return err
+				}
+				if statusReads.Load() != prior+1 {
+					return errors.New("offer requested receipt before STATUS")
+				}
+				reply := initialInputFrame{"type": "result", "id": wire.claim.RequestID, "status": "unknown"}
+				if mode == "scoped unknown" {
+					reply = wire.reply(sessionview.Unknown, 0, "")
+				}
+				if err := w.reply(reply); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			prove := display.proveDirectOffer
+			if mode == "changed cut" {
+				changed := pinned
+				changed.bound.SHA256 = strings.Repeat("f", 64)
+				var holds snajpagentOpenedPublicHistory
+				f.server.bindSnajpagentPublicInputChecks(&holds, f.grant, lead, changed, store, recovery.proofs)
+				prove = holds.proveDirectOffer
+			}
+			connections := f.connects.Load()
+			unlock, got := f.server.checkSnajpagentHistorySendOffer(ctx, lead, display.checkSend, prove)
+			if unlock != nil {
+				defer unlock()
+			}
+			if f.connects.Load() != connections {
+				awaitInitialInputPeer(t, f.done)
+			}
+			want := mode == "detached"
+			expectedConnections := connections + 1
+			if mode == "changed cut" {
+				expectedConnections = connections
+			}
+			if got != want || (unlock != nil) != want || display.checkInputs(ctx) != nil || f.connects.Load() != expectedConnections {
+				t.Fatalf("idle offer=%t, want=%t, native connections=%d, want=%d", got, want, f.connects.Load(), expectedConnections)
+			}
+		})
+	}
+	if !controls {
+		t.Run("claim changed before the offer lock", func(t *testing.T) {
+			for claim, proof := range recovery.proofs {
+				original := proof.original
+				next := original
+				next.Retired = true
+				won, err := store.CAS(ctx, &original, next, func(ctx context.Context, _ inputdelivery.ManagedAttempt) error {
+					return ctx.Err()
+				})
+				if err != nil || !won || *next.Claim != claim {
+					t.Fatalf("fixture did not retire the original claim: %v", err)
+				}
+			}
+			prior := f.connects.Load()
+			unlock, got := f.server.checkSnajpagentHistorySendOffer(ctx, lead, display.checkSend, display.proveDirectOffer)
+			if unlock != nil {
+				unlock()
+			}
+			if got || f.connects.Load() != prior || display.checkInputs(ctx) == nil {
+				t.Fatal("changed claim supplied an offer or passed History revalidation")
+			}
+		})
 	}
 }
 
