@@ -254,7 +254,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	}
 	for _, scenario := range []string{
 		"normal-return-link", "normal-return-back", "normal-return-copy",
-		"composer", "public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "automatic-send", "member",
+		"composer", "durable-composer", "public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "automatic-send", "member",
 		"member-irc", "irc-lookup", "member-direct", "member-caption", "tabs", "whole-fork", "peer-status",
 		"automatic-send-manual-first", "automatic-send-retained-steer",
 		"automatic-send-denied-401", "automatic-send-denied-403", "automatic-send-denied-404", "automatic-send-denied-owner",
@@ -304,9 +304,20 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 		enableSnajpagentSendLookupRenewal(f, true)
 	}
 	portal := f.server.Handler()
+	if scenario == "durable-composer" {
+		sdk := httptest.NewRecorder()
+		portal.ServeHTTP(sdk, httptest.NewRequest(http.MethodGet, "/codex/assets/conversation.js", nil))
+		if sdk.Code != http.StatusOK {
+			t.Fatalf("read embedded conversation SDK: HTTP %d", sdk.Code)
+		}
+		if !strings.Contains(sdk.Body.String(), "admitDeliveryV2:") {
+			t.Skip("mounted durable composer requires the v2 conversation SDK")
+		}
+	}
 	memberLead := strings.HasPrefix(scenario, "automatic-send-member-lead")
 	queueReturn := scenario == "layout-queue-return"
 	offerOrder := scenario == "layout-composer-offer-order"
+	durableComposer := scenario == "durable-composer"
 	foregroundLayout := strings.HasPrefix(scenario, "layout-browser-return")
 	steadyTranscript := strings.HasPrefix(scenario, "steady-transcript-")
 	web.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -320,7 +331,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 		}
 		if (scenario == "member" || scenario == "member-irc" || scenario == "member-direct" || scenario == "member-caption" || scenario == "tabs" ||
 			scenario == "whole-fork" || scenario == "peer-status" || scenario == "tool-details" || scenario == "irc-lookup" ||
-			scenario == "layout-loading" || foregroundLayout || steadyTranscript || memberLead || queueReturn || offerOrder) && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
+			scenario == "layout-loading" || foregroundLayout || steadyTranscript || memberLead || queueReturn || offerOrder || durableComposer) && r.URL.Path == "/"+f.audience.receipt.Slug+"/" {
 			team := &teamManagementView{Rows: []teamMemberView{
 				{Address: "lead", State: "ready", StateLabel: "ready"},
 				{Address: "implementer0", State: "ready", StateLabel: "ready", ProtectedHistory: true, Scope: strings.Repeat("a", 64)},
@@ -375,6 +386,10 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			if foregroundLayout || steadyTranscript || offerOrder {
 				// Use the nondefault All filter without mounting the separate Room
 				// and session-message readers. Their read-only POSTs have their own fixture.
+				data.TeamIRCAutomatic, data.TeamIRCGeneration, data.CommunicationScope = false, "", ""
+			}
+			if durableComposer {
+				data.ProtectedContinuity = strings.Repeat("b", 64)
 				data.TeamIRCAutomatic, data.TeamIRCGeneration, data.CommunicationScope = false, "", ""
 			}
 			if scenario == "layout-loading" {

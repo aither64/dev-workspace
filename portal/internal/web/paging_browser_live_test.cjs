@@ -213,6 +213,180 @@ async function checkDirectComposer(browser, baseURL, slug) {
   console.log("Mounted protected Send verified warmed assets, two tabs, command refusal, active CLI, timeout recovery, stale replies and storage refusal");
 }
 
+async function checkProtectedDurableComposer(browser, baseURL, slug) {
+  const url = `${baseURL}/${slug}/`;
+  const scope = "e".repeat(64), inboxScope = "2".repeat(64), selection = "1".repeat(64);
+  const threadId = "a".repeat(32), turnId = "b".repeat(32);
+  const steerFrontier = "c".repeat(64), queueFrontier = "d".repeat(64);
+  const message = "Equal input";
+  const entries = [{itemId: "event/3/input_received", kind: "userMessage", text: message}];
+  for (let index = 0; index < 23; index++) entries.push({
+    itemId: `${turnId}/${index}`, kind: "agentMessage", text: `History row ${index}`,
+  });
+  const committed = new Map(), posts = [], lookups = [], drops = [], legacy = [];
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  let history = Promise.withResolvers(), working = false, lost = false;
+  const mount = async () => {
+    const context = await browser.newContext({ignoreHTTPSErrors: true});
+    await context.route(url, async route => {
+      const response = await route.fetch();
+      const body = await response.text();
+      assert.match(body, /<meta name="protected-conversation-binding"[^>]+>/);
+      await route.fulfill({response, body: body.replace(/<meta name="protected-conversation-binding"/,
+        `<meta name="protected-conversation-binding" data-durable-delivery="2" data-delivery-selection="${selection}"`)});
+    });
+    await context.route("**/thread/page", async route => {
+      await history.promise;
+      return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1"}, json: {
+        threadId, entries, status: working ? "active" : "idle", hasOlder: false,
+      }});
+    });
+    await context.route("**/activity", async route => {
+      const observedAtMs = await route.request().frame().evaluate(() => Date.now());
+      return route.fulfill({headers: working ? {"X-Workspace-Steer-Frontier": steerFrontier,
+        "X-Workspace-Queue-Frontier": queueFrontier} : {}, json: {
+        threadId, observedAtMs, currentState: working ? "working" : "idle", currentTurnId: working ? turnId : "",
+      }});
+    });
+    await context.route("**/queue", route => route.fulfill({json: []}));
+    await context.route("**/deliveries", async route => {
+      const request = route.request();
+      assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+      if (request.method() === "GET") {
+        return route.fulfill({json: {version: 2, scope: inboxScope, canEnqueue: true, selection, modes: ["send"],
+          entries: [...committed.values()]}});
+      }
+      assert.equal(request.method(), "POST");
+      const body = request.postDataJSON();
+      const id = body.clientUserMessageId;
+      assert.match(id, /^[0-9a-f-]{36}$/);
+      assert.deepEqual(body, {version: 2, clientUserMessageId: id, message: body.message, selection, mode: "send"});
+      posts.push(body);
+      if (body.message === "Lost before commit" && !lost) { lost = true; return route.abort(); }
+      const row = {version: 2, scope: inboxScope, clientUserMessageId: id, sequence: committed.size + 1, mode: "send", state: "queued"};
+      committed.set(id, row);
+      if (posts.length === 1) await first.promise;
+      if (posts.length === 2) await second.promise;
+      if (body.message === "Browser closed") return route.abort();
+      return route.fulfill({status: 202, json: row});
+    });
+    await context.route("**/deliveries/*", async route => {
+      const request = route.request(), id = new URL(request.url()).pathname.split("/").at(-1);
+      assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+      const row = committed.get(id);
+      if (request.method() === "DELETE") {
+        drops.push(id);
+        const withdrawn = {...row, state: "withdrawn"};
+        committed.set(id, withdrawn);
+        // The withdrawal commits even when its response is lost.
+        return route.abort();
+      }
+      assert.equal(request.method(), "GET");
+      lookups.push(id);
+      return row ? route.fulfill({json: row}) : route.fulfill({status: 404, json: {code: "delivery_not_found"}});
+    });
+    await context.route("**/message", async route => {
+      const request = route.request(), body = request.postDataJSON();
+      assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+      if (!body.retry) legacy.push({body, frontier: request.headers()["x-workspace-send-frontier"]});
+      return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId,
+        turnId: body.delivery === "steer" ? turnId : "", steered: body.delivery === "steer"}});
+    });
+    const page = await context.newPage();
+    page.on("pageerror", error => console.error("durable composer page error", error));
+    await page.goto(url);
+    await expect(page.locator('meta[name="protected-conversation-binding"]')).toHaveAttribute("data-durable-delivery", "2");
+    return {context, page, draft: page.locator("#message-form textarea"), send: page.locator("#message-send"),
+      queue: page.locator("#message-queue"), receipts: page.locator("#queue-list [data-portal-delivery]")};
+  };
+  let initial, returned;
+  try {
+    initial = await mount();
+    await initial.draft.fill(message);
+    await expect(initial.send).toBeEnabled();
+    await initial.send.click();
+    await expect.poll(() => posts.length).toBe(1);
+    await expect(initial.receipts).toHaveCount(1);
+    await expect(initial.receipts.first().locator("span")).toHaveText(message);
+    await expect(initial.page.locator("#transcript .message")).toHaveCount(0);
+    await initial.draft.fill(message);
+    await initial.send.click();
+    await initial.draft.fill("Later draft");
+    await expect(initial.receipts).toHaveCount(2);
+    assert.equal(posts.length, 1, "the second admission waits for the first HTTP receipt");
+    first.resolve();
+    await expect.poll(() => posts.length).toBe(2);
+    assert.notEqual(posts[0].clientUserMessageId, posts[1].clientUserMessageId);
+    await initial.receipts.nth(1).getByRole("button", {name: "Drop message", exact: true}).click();
+    await expect.poll(() => drops).toEqual([posts[1].clientUserMessageId]);
+    second.resolve();
+    await initial.page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(initial.receipts.nth(1)).toHaveAttribute("data-receipt-state", "withdrawn");
+    await expect(initial.draft).toHaveValue("Later draft");
+    await initial.draft.fill("Browser closed");
+    await initial.send.click();
+    await expect.poll(() => posts.length).toBe(3);
+    await initial.context.close();
+    initial = null;
+    const sent = committed.get(posts[0].clientUserMessageId);
+    committed.set(sent.clientUserMessageId, {...sent, state: "sent", receipt: {eventKind: "input_received", eventSequence: 50,
+      turnId}});
+    entries.push({...entries[0], itemId: "event/50/input_received"});
+
+    returned = await mount();
+    await expect(returned.receipts).toHaveCount(3);
+    await expect(returned.receipts.first()).toHaveAttribute("data-receipt-state", "sent");
+    await expect(returned.receipts.getByText(message, {exact: true})).toHaveCount(0);
+    await expect(returned.receipts.getByText("Browser closed", {exact: true})).toHaveCount(0);
+    assert.equal(posts.length, 3, "a new browser observes committed statuses without reissuing");
+    history.resolve();
+    await expect(returned.page.locator("#transcript .message.user")).toHaveCount(2);
+    await expect(returned.receipts.filter({hasText: "Accepted"})).toHaveCount(0);
+    const atBottom = () => returned.page.locator("#transcript").evaluate(node =>
+      node.scrollHeight > node.clientHeight && node.scrollHeight - node.clientHeight - node.scrollTop <= 2);
+    await expect.poll(atBottom).toBe(true);
+
+    await returned.draft.fill("Lost before commit");
+    await returned.send.click();
+    await expect.poll(() => posts.length).toBe(4);
+    await returned.page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect.poll(() => posts.length, {timeout: 12_000}).toBe(5);
+    assert.deepEqual(posts[4], posts[3], "automatic recovery uses the identical private request and UUID");
+    assert.deepEqual(lookups, [posts[3].clientUserMessageId]);
+    assert.equal(legacy.length, 0);
+    await expect.poll(atBottom).toBe(true);
+
+    working = true;
+    await returned.page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await returned.draft.fill("Pinned steer");
+    await expect(returned.send).toHaveText("Steer now", {timeout: 12_000});
+    await expect(returned.send).toBeEnabled();
+    await expect(returned.queue).toBeEnabled();
+    await returned.send.click();
+    await expect.poll(() => legacy.length).toBe(1);
+    assert.equal(legacy[0].frontier, steerFrontier);
+    assert.equal(legacy[0].body.delivery, "steer");
+    await returned.draft.fill("Explicit next");
+    await expect(returned.queue).toBeEnabled();
+    await returned.queue.click();
+    await expect.poll(() => legacy.length).toBe(2);
+    assert.equal(legacy[1].frontier, queueFrontier);
+    assert.equal(legacy[1].body.delivery, "followUp");
+    assert.equal(posts.length, 5);
+    await expect(returned.page.getByRole("button", {name: "Resume sending", exact: true})).toHaveCount(0);
+    await returned.draft.fill("Draft after grant loss");
+    await returned.page.evaluate(() => { document.body.dataset.conversationScope = "f".repeat(64); });
+    await expect(returned.receipts).toHaveCount(0);
+    await expect(returned.send).toBeDisabled();
+    await expect(returned.draft).toHaveValue("Draft after grant loss");
+    assert.equal(posts.length, 5);
+  } finally {
+    first.resolve(); second.resolve(); history.resolve();
+    await initial?.context.close();
+    await returned?.context.close();
+  }
+}
+
 async function checkProtectedPendingLead(page, baseURL, slug) {
   const threadId = "a".repeat(32);
   let turnId = "b".repeat(32);
@@ -6649,6 +6823,10 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     if (protectedSlug && process.argv[4] === "tabs") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkProtectedTabRetention(page, baseURL, protectedSlug);
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "durable-composer") {
+      await checkProtectedDurableComposer(browser, baseURL, protectedSlug);
       return;
     }
     if (protectedSlug && process.argv[4] === "composer") {

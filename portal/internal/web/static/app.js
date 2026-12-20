@@ -700,6 +700,12 @@
         fresh.delete(id);
         publish(); return true;
       },
+      markWithdrawal(id) {
+        const entry = entries.find(candidate => candidate.id === id);
+        if (!entry || entry.dropRequested) return;
+        persist(entries.map(candidate => candidate === entry ? {...entry, dropRequested: true} : candidate));
+        publish();
+      },
       drop(id) {
         if (active || confirmed.has(id)) return false;
         const entry = entries.find(entry => entry.id === id);
@@ -2439,7 +2445,214 @@
   };
 
   const ordinarySendEvents = new Set(["input_received", "steering_added", "future_turn_queued"]);
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired}) => {
+  const createProtectedDeliveryInbox = ({api, access, online, storage, key, validText, changed, storageFailure, onRefused, onRetired}) => {
+    let statuses = new Map(), statusRead = null, statusScope = "", denied = false, revision = 0;
+    let submitting = null, draining = false;
+    const echoes = new Map(), fresh = new Set(), withdrawals = new Set(), refusals = new Map();
+    const sameScope = binding => {
+      const current = access();
+      return current?.scope === binding.scope && current.owner === binding.owner && current.admission === binding.admission;
+    };
+    const sameSelection = (binding, entry) => Boolean(binding?.selection && binding.selection === entry.selection);
+    const currentEntry = (binding, entry) => entry[protectedWaitingOwner] === binding.owner;
+    const selected = () => {
+      const binding = access();
+      if (binding && binding.scope !== statusScope) {
+        statuses = new Map();
+        refusals.clear();
+        statusScope = binding.scope;
+        denied = false;
+        revision++;
+      }
+      return binding;
+    };
+    const apply = receipt => {
+      statuses.set(receipt.id, receipt);
+      revision++;
+      changed();
+    };
+    const failAccess = (binding, error) => {
+      if (!sameScope(binding)) return;
+      if (error.status === 404 && error.code === "conversation_scope_retired") onRetired?.();
+      if ([401, 403, 404].includes(error.status) && !api.missing(error)) {
+        denied = true;
+        statuses.clear();
+        echoes.clear();
+        refusals.clear();
+        revision++;
+        changed();
+      }
+    };
+    const dispatch = createMessageDispatch({
+      storage, key,
+      validateWaiting: entry => entry.state === "waiting" && entry.action === "send" && !entry.attachmentIds.length &&
+        entry.message && !entry.message.startsWith("/") && validText(entry.message) === entry.message &&
+        (entry.dropRequested === undefined || entry.dropRequested === true) &&
+        Number.isSafeInteger(entry.generation) && entry.generation > 0 && api.validSelection(entry.selection) &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(entry.id),
+      canDispatch: entry => {
+        const binding = selected();
+        return binding && online() && !denied && currentEntry(binding, entry) && !withdrawals.has(entry.id);
+      },
+      // Reuse the saved FIFO head, retiring it only once the portal proves custody.
+      promote: (entry, removeWaiting) => ({entry, removeWaiting}),
+      send: async ({entry, removeWaiting}) => {
+        const binding = selected();
+        if (!binding || !currentEntry(binding, entry) || withdrawals.has(entry.id)) return;
+        const first = fresh.delete(entry.id), prior = statuses.get(entry.id);
+        let receipt = prior?.mode === "send" || prior?.state === "withdrawn" ? prior : undefined;
+        let refusal;
+        submitting = entry.id;
+        changed();
+        try {
+          if (entry.dropRequested) {
+            if (!receipt || receipt.state === "queued") {
+              if (!binding.selection) return;
+              receipt = await api.drop(binding, entry.id);
+            }
+          } else if (!receipt && !first) {
+            try { receipt = await api.lookup(binding, entry.id); }
+            catch (error) { if (!api.missing(error)) throw error; }
+          }
+          if (!sameScope(binding) || withdrawals.has(entry.id)) return;
+          if (!entry.dropRequested && !receipt) {
+            if (dispatch.entries[0]?.dropRequested || !sameSelection(access(), entry)) return;
+            receipt = await api.admit(binding, entry);
+          }
+        } catch (error) {
+          if (first && api.refused(error)) refusal = error;
+          else { failAccess(binding, error); return; }
+        } finally {
+          submitting = null;
+          changed();
+        }
+        if (!sameScope(binding) || withdrawals.has(entry.id)) return;
+        if (!entry.dropRequested && dispatch.entries[0]?.dropRequested) return;
+        if (refusal) {
+          removeWaiting();
+          echoes.delete(entry.id);
+          if (!onRefused(entry)) {
+            if (refusals.size === 20) refusals.delete(refusals.keys().next().value);
+            refusals.set(entry.id, {id: entry.id, state: "not_sent", message: entry.message});
+          }
+          changed();
+          return;
+        }
+        // A concurrent Drop or collection can already have stronger state.
+        if (statuses.get(entry.id) === prior) apply(receipt);
+        removeWaiting();
+      },
+      failed: storageFailure,
+      changed,
+    });
+    const drain = async () => {
+      if (draining) return;
+      draining = true;
+      try {
+        // A held head waits for the next visible refresh. A committed head
+        // releases the successor immediately, even while native work is queued.
+        let head = dispatch.entries[0];
+        while (head && access()) {
+          await dispatch.drain();
+          const next = dispatch.entries[0];
+          if (next?.id === head.id) break;
+          head = next;
+        }
+      } finally { draining = false; }
+    };
+    return {
+      get size() { return Math.max(dispatch.entries.length, [...echoes.keys()].filter(id =>
+        !["withdrawn", "not_sent"].includes(statuses.get(id)?.state)).length); },
+      canCapture(binding) { return Boolean(selected() && !denied && binding?.selection && dispatch.available); },
+      capture(binding, entry) {
+        if (denied || !sameScope(binding) || !sameSelection(binding, entry) ||
+            !dispatch.capture({...entry, action: "send", [protectedWaitingOwner]: binding.owner})) return false;
+        echoes.set(entry.id, {text: entry.message, owner: binding.owner});
+        fresh.add(entry.id);
+        return true;
+      },
+      drain,
+      pause() {
+        statusRead?.abort();
+        statusRead = null;
+      },
+      refresh(signal) {
+        const binding = selected();
+        if (!binding || statusRead) return;
+        const started = revision;
+        const read = new AbortController();
+        const currentSignal = AbortSignal.any([signal, read.signal]);
+        statusRead = read;
+        void api.list(binding, currentSignal).then(({rows, selection, scope}) => {
+          if (currentSignal.aborted || !sameScope(binding) || revision !== started) return;
+          // Keep this tab's acknowledged echo while the bounded recent list
+          // rolls forward. All other status-only rows come from the server.
+          const next = new Map(rows.map(row => [row.id, row]));
+          for (const [id, row] of statuses) {
+            if (next.has(id) || !echoes.has(id)) continue;
+            if (row.state === "withdrawn" || row.state === "not_sent") echoes.delete(id);
+            else next.set(id, row);
+          }
+          statuses = next;
+          denied = false;
+          if (access()?.admission === binding.admission) {
+            binding.admission.selection = selection;
+            binding.admission.scope = scope;
+          }
+          changed();
+        }).catch(error => {
+          if (!currentSignal.aborted) failAccess(binding, error);
+        }).finally(() => {
+          if (statusRead === read) statusRead = null;
+          if (!currentSignal.aborted && sameScope(binding)) void drain();
+        });
+      },
+      rows(handedOff) {
+        const binding = selected();
+        if (!binding || denied) return [];
+        const rows = [...statuses.values()].sort((a, b) => a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0);
+        const displayed = rows.filter(row => {
+          if (!handedOff(row)) return true;
+          echoes.delete(row.id);
+          return false;
+        }).map(row => {
+          const echo = echoes.get(row.id);
+          return {...row, message: echo?.owner === binding.owner ? echo.text : "", dropping: withdrawals.has(row.id)};
+        });
+        for (const entry of dispatch.entries) {
+          if (!currentEntry(binding, entry) || statuses.has(entry.id)) continue;
+          const state = entry.dropRequested ? "withdrawal_unconfirmed" :
+            submitting === entry.id || fresh.has(entry.id) ? "submitting" : "unconfirmed";
+          displayed.push({id: entry.id, state, droppable: true, dropping: withdrawals.has(entry.id),
+            message: echoes.get(entry.id)?.owner === binding.owner ? entry.message : ""});
+        }
+        return [...displayed, ...refusals.values()];
+      },
+      async drop(id) {
+        const binding = selected();
+        if (!binding?.selection || !online() || denied || withdrawals.has(id)) return;
+        withdrawals.add(id);
+        try {
+          dispatch.markWithdrawal(id);
+          changed();
+        } catch (_) {
+          withdrawals.delete(id);
+          storageFailure();
+          return;
+        }
+        try {
+          const receipt = await api.drop(binding, id);
+          if (sameScope(binding)) apply(receipt);
+        } catch (error) {
+          failAccess(binding, error);
+        } finally {
+          withdrawals.delete(id);
+          changed();
+        }
+      },
+    };
+  };
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired, deliveryAPI, deliveryAccess}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -2540,7 +2753,7 @@
     };
     const drafts = new Map();
     const targetStates = new Map();
-    let target, active = null, uploads = null, blocked = false;
+    let target, active = null, uploads = null, blocked = false, inbox;
     let deliveryCheckTimer = null, nextDeliveryCheckAt = 0;
     const online = () => browser.navigator?.onLine !== false;
     const cancelDeliveryCheck = () => { clearTimeout(deliveryCheckTimer); deliveryCheckTimer = null; };
@@ -2793,7 +3006,7 @@
       target.previewReadable = true;
     };
     const reconcileVisible = (rows, caption, known = rows) => {
-      if (!target.attempts?.length && !target.previews.length) {
+      if (!target.attempts?.length && !target.previews.length && !deliveryAccess?.()) {
         target.visible.clear(); target.known.clear(); target.visibleOrigins.clear(); target.knownOrigins.clear();
         return;
       }
@@ -2865,17 +3078,22 @@
       if (check.hidden !== hideCheck) check.hidden = hideCheck;
       if (check.disabled !== disableCheck) check.disabled = disableCheck;
       if (!presentPending) return;
-      if (!local && selected && renderedTarget === state && ownsScope() &&
+      const hadDeliveries = [...renderedRows.keys()].some(id => id.startsWith("delivery:"));
+      if (!deliveryAccess?.() && !hadDeliveries && !local && selected && renderedTarget === state && ownsScope() &&
           state.previewReadable && holdPreview?.()) return;
       if (renderedTarget !== state || !preview) renderedRows.clear();
       renderedTarget = state;
       const next = new Map();
-      const item = (entry, phase, label = "", controls = []) => {
+      const deliveryIDs = [];
+      const item = (entry, phase, label = "", controls = [], portalDelivery = false) => {
         const files = entry.attachmentIds?.length || 0;
         const text = [entry.message, files ? `${files} ${files === 1 ? "file" : "files"}` : ""].filter(Boolean).join("\n");
-        const previous = renderedRows.get(entry.id);
+        const id = portalDelivery ? `delivery:${entry.id}` : entry.id;
+        if (portalDelivery) deliveryIDs.push(id);
+        const previous = renderedRows.get(id);
         const signature = JSON.stringify([phase, label, text, controls.map(({name}) => name)]);
         const {row, text: body} = previous || queuedMessageRow(page, text);
+        if (portalDelivery) row.dataset.portalDelivery = "";
         if (row.dataset.receiptState !== phase) row.dataset.receiptState = phase;
         const configure = (action, {run, disabled, title = ""}) => {
           action.run = run;
@@ -2886,7 +3104,7 @@
         };
         if (previous?.signature === signature) {
           previous.actions.forEach((action, index) => configure(action, controls[index]));
-          next.set(entry.id, previous);
+          next.set(id, previous);
           return;
         }
         if (body.textContent !== text) body.textContent = text;
@@ -2906,7 +3124,7 @@
           return configure(action, control);
         });
         row.replaceChildren(content, ...queuedMessageActions(page, actions.map(({button}) => button)));
-        next.set(entry.id, {row, text: body, signature, actions});
+        next.set(id, {row, text: body, signature, actions});
       };
       const lookup = id => ({name: "Check delivery", disabled: check.disabled,
         run: () => { if (target === state) checkDelivery(id); }});
@@ -2962,9 +3180,27 @@
           item(entry, "waiting", superseded ? "Not sent. The original turn is no longer active." : "", controls);
         }
       }
+      if (inbox && state.key === leadKey) {
+        const handedOff = row => {
+          if (row.state !== "sent" || !state.previewReadable || !row.event) return false;
+          const anchor = inputAnchor(row.event.id, row.event.kind);
+          if (!anchor) return false;
+          const entry = previewEntry(state.known, state.knownOrigins, anchor);
+          return entry?.kind === "userMessage" && !entry[protectedProvisionalInput] &&
+              (!row.event.turn || !entry.turnId || row.event.turn === entry.turnId) ||
+            anchor.kind === "future_turn_queued" && state.queue.has(anchor.sequence);
+        };
+        for (const row of inbox.rows(handedOff)) {
+          const label = deliveryAPI.label(row);
+          const controls = row.droppable ? [{name: "Drop message", disabled: row.dropping || !deliveryAccess()?.selection,
+            run: () => { if (target === state) void inbox.drop(row.id); }}] : [];
+          item(row, row.state, label, controls, true);
+        }
+      }
       // Preserve capture order even when accepted receipts and unresolved
-      // attempts complete in a different order than their presentation.
-      const order = new Set([...renderedRows.keys(), ...next.keys()]);
+      // legacy attempts settle out of order. Portal receipts use server order.
+      const order = new Set([...renderedRows.keys(), ...next.keys()].filter(id => !id.startsWith("delivery:")));
+      for (const id of deliveryIDs) order.add(id);
       renderedRows = new Map([...order].filter(id => next.has(id)).map(id => [id, next.get(id)]));
       presentPending([...renderedRows.values()].map(({row}) => row));
     };
@@ -2985,6 +3221,8 @@
     };
     const canCapture = (current = currentScope() && ownsScope(), full = outstanding(target) >= limit) =>
       form && current && !blocked && target.dispatch?.available && !full;
+    const portalCapture = (text, offer, count) => target.key === leadKey && !steering && !offer?.delivery &&
+      Boolean(text) && !text.startsWith("/") && !count ? deliveryAccess?.() : null;
     const resumeReservedDirect = (state, original) => {
       const offer = liveActions().send;
       if (!token(offer?.selection) || offer.delivery || offer.ordinary || !hasFreshNewest() || !inputReady()) return;
@@ -3081,11 +3319,13 @@
         const text = freshText(textarea.value), count = uploads?.count() ?? 0;
         const candidate = captureOffers.send;
         const canQueue = space && text !== null;
+        const portal = portalCapture(text, candidate, count);
         const required = count === 0;
         if (textarea.required !== required) textarea.required = required;
         renderComposerActions(send, queue, {
           steering,
-          sendEnabled: canQueue && Boolean(candidate) && (buffering || inputReady()) &&
+          sendEnabled: portal ? Boolean(inbox && !blocked && inbox.size < limit && inbox.canCapture(portal)) :
+            canQueue && Boolean(candidate) && (buffering || inputReady()) &&
             (count ? !buffering && !target.dispatch.entries.length && !candidate.delivery && !candidate.ordinary && uploads.ready() :
               Boolean(text && (!candidate.ordinary || !text.startsWith("/")))),
           queueVisible,
@@ -3105,6 +3345,7 @@
     const reconnectSafe = () => !uploads?.count() || uploads.ready();
     const pause = (keepUploads = false, finishStartedSend = false) => {
       cancelDeliveryCheck();
+      inbox?.pause();
       if (finishStartedSend && ownsScope() && active?.finishWhenHidden) {
         // Hold the original transport and its deadline, but settle only by
         // exact receipt lookup once this conversation is authorized again.
@@ -3312,14 +3553,29 @@
       }
     };
     const capture = (actionName, mutation, plan) => {
-      if (!canCapture()) return;
-      const sending = Boolean(active || target.dispatch.active || automaticHead(target));
+      const sending = Boolean(active || target.dispatch?.active || automaticHead(target));
       const offers = liveActions();
-      const offer = offers[actionName] || (sending || target.dispatch.entries.length ? lastActions[actionName] : null);
+      const offer = offers[actionName] || (sending || target.dispatch?.entries.length ? lastActions[actionName] : null);
       const text = plan ? "Implement the plan." : mutation ? freshText(mutation.message) : freshText(textarea.value);
       if (text === null || mutation?.action === "edit" && !text) return;
       const ids = mutation || plan ? [] : uploads?.ready() ? uploads.ids() : [];
       const special = mutation || plan || ids.length;
+      const portal = !special && actionName === "send" && portalCapture(text, offer, uploads?.count());
+      if (portal) {
+        try {
+          const id = browser.crypto.randomUUID();
+          if (!inbox || blocked || inbox.size >= limit || !inbox.canCapture(portal) ||
+              !inbox.capture(portal, {id, message: text, selection: portal.selection, generation: draftGeneration + 1})) return;
+          draftGeneration++;
+          target.capturedDraft = id;
+          textarea.value = "";
+          show("");
+          update(false);
+          void inbox.drain();
+        } catch (_) { failStorage(); }
+        return;
+      }
+      if (!canCapture()) return;
       if (!special && (!offer || !text || offer.ordinary && text.startsWith("/") || uploads?.count() ||
           offer.delivery !== "followUp" && !sending && !target.dispatch.entries.length && !inputReady())) return;
       if (special && (sending || target.dispatch.entries.length || !ids.length && target.attempts.length ||
@@ -3432,6 +3688,21 @@
       leadUploads();
       update();
     };
+    if (deliveryAPI && key) {
+      // An opener can clone sessionStorage. Its copy must never feed this tab's FIFO.
+      const order = browser.opener ? `.delivery-v2.${browser.crypto.randomUUID()}` : ".delivery-v2";
+      inbox = createProtectedDeliveryInbox({api: deliveryAPI, access: deliveryAccess, online, storage,
+        key: `workspace-portal.protected-direct.${key}${order}`, changed: () => update(false),
+        validText: freshText, storageFailure: failStorage, onRetired,
+        onRefused(entry) {
+          if (target.capturedDraft !== entry.id || draftGeneration !== entry.generation || textarea.value) return false;
+          textarea.value = entry.message;
+          draftGeneration++;
+          show("The message was not queued.");
+          return true;
+        },
+      });
+    }
     selectTarget(key, client);
     const deniedDelivery = () => {
       const checks = scheduledReceipts(target).map(({id}) => target.deliveryChecks.get(id))
@@ -3455,6 +3726,7 @@
     });
     browser.addEventListener?.("online", () => update());
     return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, observeQueue, deniedDelivery, reauthorizeDelivery,
+      refreshDeliveries: signal => inbox?.refresh(signal),
       observeActionOffers, clearActionMode,
       reconnectSafe, resumeUploads: () => uploads?.lock(false), refreshUploads: () => uploads?.refresh(),
       setUploadMetadataActive: value => uploads?.setMetadataActive?.(value),
@@ -3988,7 +4260,10 @@
     let paused = false, awaitingQueue = false, awaitingHistory = true;
     const updateInert = () => {
       for (const {row} of nativeRows.values()) if (row.inert !== awaitingQueue) row.inert = awaitingQueue;
-      for (const row of pendingRows) if (row.inert !== awaitingHistory) row.inert = awaitingHistory;
+      for (const row of pendingRows) {
+        const inert = row.hasAttribute("data-portal-delivery") ? !currentScope() : awaitingHistory;
+        if (row.inert !== inert) row.inert = inert;
+      }
     };
     const renderList = (focused = page.activeElement) => {
       if (paused) return;
@@ -5212,6 +5487,9 @@
     const initialBinding = page.querySelector(bindingMeta);
     const identity = initialBinding?.content;
     const scopeToken = value => /^[0-9a-f]{64}$/.test(value || "");
+    const deliveryBinding = proof => proof?.dataset.durableDelivery === "2" ?
+      {selection: scopeToken(proof.dataset.deliverySelection) ? proof.dataset.deliverySelection : "", scope: ""} : null;
+    let deliveryAdmission = scopeToken(identity) && initialBinding.dataset.scope === scope ? deliveryBinding(initialBinding) : null;
     let sendLookupRenewal = scopeToken(identity) && initialBinding.dataset.scope === scope &&
       initialBinding.hasAttribute("data-send-lookup-renewal");
     let leadLandingPending = false, leadLandingRejected = false;
@@ -5577,6 +5855,7 @@
         Number.isSafeInteger(value) ?
         {scope: team.dataset.protectedTeam, roster: team.dataset.protectedRoster, value} : null;
       return {scope: proof.dataset.scope, seats, selected, teamCount,
+        deliveryAdmission: !selected ? deliveryBinding(proof) : null,
         sendLookupRenewal: proof.hasAttribute("data-send-lookup-renewal")};
     };
     const applyFreshBinding = binding => {
@@ -5597,6 +5876,7 @@
       }
       if (member) { member.scope = memberScopes.get(member.address); member.scopeChecked = null; }
       scope = binding.scope;
+      deliveryAdmission = binding.deliveryAdmission;
       sendLookupRenewal = binding.sendLookupRenewal;
       leadLandingPending = leadLandingRejected = false;
       body.dataset.conversationScope = scope;
@@ -6666,6 +6946,7 @@
           currentRead.throwIfAborted();
           const checkBinding = leadLanding || Boolean(denial);
           const pending = checkBinding ? readFreshBinding(currentRead, true).catch(() => undefined) : readPage(currentRead);
+          if (!leadLanding) composer?.refreshDeliveries(bindingFence.signal);
           // Dispatch the scoped page or its required binding before optional reads.
           if (!historyDispatched) {
             historyDispatched = true;
@@ -6676,9 +6957,11 @@
           currentRead.throwIfAborted();
           if (leadLanding && sendBinding !== undefined) {
             leadLandingRejected = sendBinding === null;
-            if (leadLandingRejected) composer?.update(false);
+            if (sendBinding?.scope === scope) deliveryAdmission = sendBinding.deliveryAdmission;
+            composer?.update(false);
           }
           if (sendBinding && sendBinding.scope !== scope) return {fence, denial, leadLanding, sendBinding};
+          if (leadLanding && sendBinding) composer?.refreshDeliveries(bindingFence.signal);
           const result = checkBinding ? await readPage(currentRead) : await pending;
           return {result, fence, countRefresh: read.countRefresh, denial, leadLanding, sendBinding};
         } catch (error) {
@@ -6772,6 +7055,76 @@
         page.querySelector(bindingMeta)?.content === identity &&
         (member ? Boolean(member.scope && memberDirectKeys.get(member.address) === key) : !leadLandingRejected && key === directKey);
       const verifiedLanding = scopeToken(identity) && scopeToken(scope) && initialBinding.dataset.scope === scope;
+      const deliveryAccess = () => deliveryAdmission && leadConversation() && requestedMember() === "lead" &&
+        !historyLost && !leadLandingRejected &&
+        page.querySelector(bindingMeta)?.content === identity ?
+        {owner: identity, scope, selection: deliveryAdmission.selection, admission: deliveryAdmission} : null;
+      const deliveryClient = binding => assets.createConversationClient({id: slug, basePath: "/codex",
+          fetch(path, options) {
+            const current = deliveryAccess();
+            if (current?.scope !== binding.scope || current.owner !== binding.owner) throw new Error("Delivery scope changed");
+            const headers = new Headers(options.headers);
+            headers.set("X-Workspace-Conversation-Scope", binding.scope);
+            return fetchResponse(path, {...options, headers, mode: "same-origin", credentials: "same-origin",
+              redirect: "error", cache: "no-store"});
+          },
+        });
+      const supportsDelivery = verifiedLanding && typeof fetchResponse === "function" &&
+        typeof assets.createConversationClient === "function" &&
+        typeof deliveryClient(null).admitDeliveryV2 === "function";
+      const deliveryRecord = value => ({
+        id: value.clientUserMessageId, state: value.state, sequence: value.sequence, mode: value.mode,
+        droppable: value.state === "queued",
+        event: value.receipt && {id: `event/${value.receipt.eventSequence}/${value.receipt.eventKind}`,
+          kind: value.receipt.eventKind, turn: value.receipt.turnId},
+      });
+      const deliveryOptions = (binding, signal) => ({
+        scope: binding.admission.scope || undefined,
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(refreshPolicy.transcriptDeadlineMs)]) :
+          AbortSignal.timeout(refreshPolicy.transcriptDeadlineMs),
+      });
+      const verifyInbox = (binding, value) => {
+        if (!scopeToken(value.scope) || binding.admission.scope && binding.admission.scope !== value.scope) {
+          throw new Error("Delivery inbox changed");
+        }
+        return value;
+      };
+      const deliveryAPI = supportsDelivery && {
+        validSelection: scopeToken,
+        missing: error => error.status === 404 && error.code === "delivery_not_found",
+        refused: error => error.status === 400 && error.code === "delivery_invalid" ||
+          error.status === 409 && ["delivery_conflict", "delivery_selection_changed"].includes(error.code),
+        async list(binding, signal) {
+          const value = verifyInbox(binding, await deliveryClient(binding).deliveriesV2(deliveryOptions(binding, signal)));
+          return {rows: value.entries.map(deliveryRecord), scope: value.scope,
+            selection: value.canEnqueue && value.modes.includes("send") ? value.selection : ""};
+        },
+        async lookup(binding, id) {
+          const value = verifyInbox(binding, await deliveryClient(binding).deliveryV2(id, deliveryOptions(binding)));
+          if (value.mode !== undefined && value.mode !== "send") throw new Error("Delivery mode changed");
+          return deliveryRecord(value);
+        },
+        async admit(binding, entry) {
+          const value = verifyInbox(binding, await deliveryClient(binding).admitDeliveryV2({
+            version: 2, clientUserMessageId: entry.id, message: entry.message, selection: entry.selection, mode: "send",
+          }, deliveryOptions(binding)));
+          if (deliveryAccess()?.admission === binding.admission) binding.admission.scope = value.scope;
+          return deliveryRecord(value);
+        },
+        async drop(binding, id) {
+          const value = verifyInbox(binding, await deliveryClient(binding).dropDeliveryV2(id, deliveryOptions(binding)));
+          if (deliveryAccess()?.admission === binding.admission) binding.admission.scope = value.scope;
+          return deliveryRecord(value);
+        },
+        label(row) {
+          if (row.dropping) return "Dropping message…";
+          return {submitting: "Submitting…", unconfirmed: "Portal acceptance could not be confirmed.",
+            queued: "Queued for delivery.", dispatching: "Sending…", pending: "Message delivery is pending.",
+            sent: "Accepted", not_sent: "Not sent", unknown: "Message delivery could not be confirmed.",
+            withdrawal_unconfirmed: "Message withdrawal could not be confirmed.",
+            withdrawn: "Message dropped."}[row.state];
+        },
+      };
       const uploadClient = page.getElementById("message-uploads") && assets.createUploadClient &&
         assets.createUploadClient(`/uploads/s-${encodeURIComponent(slug)}`, {
           fetch: (path, options) => {
@@ -6814,7 +7167,7 @@
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
         consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh, presentPending: queueView?.presentPending,
         holdPreview: () => !historyVisible || historyStale,
-        selectedTarget, paintLocal: () => verifiedLanding && !historyLost && activeConversation(),
+        selectedTarget, paintLocal: () => verifiedLanding && !historyLost && activeConversation(), deliveryAPI, deliveryAccess,
       });
     }
     new browser.MutationObserver(() => {
@@ -6937,6 +7290,7 @@
       const address = requestedMember();
       if (address === (member?.address ?? "lead")) return;
       member = address === "lead" ? null : {address, scope: memberScopes.get(address)};
+      deliveryAdmission = null;
       sendLookupRenewal = false;
       leadLandingPending = !member && direct && scopeToken(identity) && typeof fetchResponse === "function";
       memberFrontier = "";
