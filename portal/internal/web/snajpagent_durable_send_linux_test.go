@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ func TestSnajpagentDurableSendWorker(t *testing.T) {
 	for _, outcome := range []string{
 		"lost native reply", "qualified transient refusal", "policy drift", "stop drift",
 		"H issued empty", "H scoped unknown", "D timer hold", "active goal hold",
+		"saved commit after custody loss", "empty attempt after custody loss", "waiting after custody loss",
 	} {
 		t.Run(outcome, func(t *testing.T) {
 			f := newProtectedDirectHTTPFixture(t, true)
@@ -97,7 +99,9 @@ func TestSnajpagentDurableSendWorker(t *testing.T) {
 			owner := lead.custody.Owner
 			lead.release()
 			wire := f.directFixture(directHTTPText)
-			seedIssued := outcome == "H issued empty" || outcome == "H scoped unknown"
+			lostCustody := outcome == "saved commit after custody loss" || outcome == "empty attempt after custody loss" ||
+				outcome == "waiting after custody loss"
+			seedIssued := outcome == "H issued empty" || outcome == "H scoped unknown" || lostCustody && outcome != "waiting after custody loss"
 
 			// Explicit offline provisioning precedes admission. Startup below
 			// must reopen this exact table, and may not depend on a tab or GET.
@@ -136,6 +140,25 @@ func TestSnajpagentDurableSendWorker(t *testing.T) {
 				if err != nil || !won {
 					return fmt.Errorf("could not seed issued head: %v", err)
 				}
+				if outcome == "saved commit after custody loss" {
+					nativeRequest, err := delivery.directRequest(attempt,
+						sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+					if err != nil {
+						return err
+					}
+					proved := attempt
+					proved.InputProof, err = snajpagentDirectProof(sessionview.DirectReceipt{
+						Request: nativeRequest, Status: sessionview.Committed, Scoped: true,
+						Sequence: wire.intent.Frontier.Sequence + 1, Event: "input_received",
+					}, nativeRequest)
+					if err != nil {
+						return err
+					}
+					won, err := store.CAS(ctx, &attempt, proved, func(ctx context.Context, _ inputdelivery.ManagedAttempt) error { return ctx.Err() })
+					if err != nil || !won {
+						return fmt.Errorf("could not save terminal receipt: %v", err)
+					}
+				}
 				return nil
 			})
 			if outcome == "stop drift" {
@@ -168,6 +191,12 @@ func TestSnajpagentDurableSendWorker(t *testing.T) {
 
 			f.reopenPaired(t, GatewayTurnsWrite)
 			configure()
+			if lostCustody {
+				path := filepath.Join(f.server.config.AuthorityDir, f.audience.receipt.Slug+".lock")
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
 			var nativeEffects, submitFrames, detachedReads, snapshotReads atomic.Int32
 			var firstID atomic.Pointer[string]
 			var lastPeerError atomic.Pointer[error]
@@ -299,8 +328,18 @@ func TestSnajpagentDurableSendWorker(t *testing.T) {
 						}
 						return nil
 					}
+					if outcome == "waiting after custody loss" && row.Revision >= 2 &&
+						row.State == inputdelivery.ManagedIntakeQueued && row.Attempt == 0 {
+						return nil
+					}
+					if outcome == "empty attempt after custody loss" && row.Revision >= 3 &&
+						row.State == inputdelivery.ManagedIntakeDispatching && row.Attempt == 1 && row.Native != nil &&
+						row.Native.RequestID == wire.claim.RequestID {
+						return nil
+					}
 					if row.State == inputdelivery.ManagedIntakeSent {
-						if outcome == "policy drift" || outcome == "stop drift" || outcome == "H scoped unknown" {
+						if outcome == "policy drift" || outcome == "stop drift" || outcome == "H scoped unknown" ||
+							outcome == "empty attempt after custody loss" || outcome == "waiting after custody loss" {
 							return errors.New("changed authority reached native execution")
 						}
 						native, err := store.Load(waitCtx, row.AttemptKey())
@@ -308,8 +347,12 @@ func TestSnajpagentDurableSendWorker(t *testing.T) {
 							native.InputProof.Sequence != wire.intent.Frontier.Sequence+1 {
 							return fmt.Errorf("sent intake lacks its indexed native evidence: %w", err)
 						}
+						generation := uint64(directFixtureGeneration)
+						if lostCustody {
+							generation--
+						}
 						if seedIssued && (row.Attempt != 1 || native.Claim.RequestID != wire.claim.RequestID ||
-							native.Intent.ControllerGeneration != directFixtureGeneration) {
+							native.Intent.ControllerGeneration != generation) {
 							return errors.New("H readmission changed the linked ID or failed to fence the old controller")
 						}
 						return nil
@@ -338,8 +381,12 @@ func TestSnajpagentDurableSendWorker(t *testing.T) {
 			switch outcome {
 			case "qualified transient refusal":
 				wantFrames = 2
-			case "policy drift", "stop drift", "H scoped unknown":
+			case "policy drift", "stop drift", "H scoped unknown",
+				"saved commit after custody loss", "empty attempt after custody loss", "waiting after custody loss":
 				wantFrames, wantEffects = 0, 0
+			}
+			if lostCustody && f.connects.Load() != 0 {
+				t.Fatal("terminal receipt recovery contacted a native owner")
 			}
 			if submitFrames.Load() != wantFrames || nativeEffects.Load() != wantEffects {
 				t.Fatalf("native frames=%d effects=%d, want frames=%d effects=%d", submitFrames.Load(), nativeEffects.Load(), wantFrames, wantEffects)

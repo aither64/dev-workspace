@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"time"
@@ -192,4 +193,42 @@ func (s *Server) snajpagentDurableDirectWriter(lead *snajpagentHistoryLead) *Sna
 		}
 	}
 	return nil
+}
+
+// The intake link already names the exact private key and claim. Rebuild the
+// canonical Direct intent and verify the same indexed claim before using its
+// saved scoped receipt, including after the live owner is gone.
+func snajpagentDurableSavedDirect(ctx context.Context, store *inputdelivery.ManagedStore,
+	row inputdelivery.ManagedIntake, attempt inputdelivery.ManagedAttempt,
+) (sessionview.DirectReceipt, error) {
+	var detail snajpagentDirectIntentDetail
+	if attempt.Retired || attempt.Claim == nil || json.Unmarshal(attempt.Intent.Detail, &detail) != nil ||
+		detail.Protocol != "" || detail.PlanContext != "" || detail.Files != nil ||
+		detail.PID <= 0 || detail.Start == 0 || detail.Boot == "" {
+		return sessionview.DirectReceipt{}, inputdelivery.ErrInvalid
+	}
+	owner := ownerlaunch.Owner{SessionID: attempt.Claim.SessionID, InstanceID: attempt.Claim.InstanceID,
+		PID: detail.PID, StartTicks: detail.Start, BootID: detail.Boot}
+	d := snajpagentDirectDelivery{
+		intent: snajpagentDirectIntent{Recipient: row.Destination.Handle.Conversation, BrowserID: row.AttemptKey().ExternalID,
+			Text: row.Request.Message, Selection: row.Request.SelectionSHA256,
+			Frontier: sessionview.DirectWatermark(attempt.Intent.Frontier), ProtectedDirectRevision: detail.ProtectedDirectRevision},
+		key: row.AttemptKey(), access: snajpagentDirectAccess{Owner: owner}, bindingRevision: row.Destination.BindingRevision,
+		admission: SnajpagentReceiptAdmission{ExpectedReceiptID: row.Destination.ReceiptID, ExpectedReceiptSHA256: row.Destination.ReceiptSHA256},
+	}
+	expected := d.reservation(attempt.Claim.RequestID, attempt.Intent.ControllerGeneration)
+	indexed, err := store.Claimed(ctx, *attempt.Claim)
+	if err != nil || !reflect.DeepEqual(indexed, attempt) || !reflect.DeepEqual(expected.Intent, attempt.Intent) || expected.Key != attempt.Key ||
+		*expected.Claim != *attempt.Claim {
+		return sessionview.DirectReceipt{}, errors.Join(inputdelivery.ErrConflict, err)
+	}
+	var guard []string
+	if detail.ProtectedDirectRevision != "" {
+		guard = []string{detail.ProtectedDirectRevision}
+	}
+	request, err := d.directRequest(attempt, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}, guard...)
+	if err != nil {
+		return sessionview.DirectReceipt{}, err
+	}
+	return snajpagentSavedDirectReceipt(attempt.InputProof, request)
 }
