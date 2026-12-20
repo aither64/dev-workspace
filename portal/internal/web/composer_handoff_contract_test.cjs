@@ -77,6 +77,68 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     accept: async () => {const reply = held.shift(); reply.resolve({steered: true, clientUserMessageId: reply.id, turnId: "accepted"}); await settle();},
     lose: async error => {held.shift().reject(error || new Error("Lost response")); await settle();}};
 }
+async function codexRetryAfterFreshRead() {
+  const files = [randomUUID(), randomUUID()];
+  for (const drop of [false, true]) {
+    const f = fixture(files);
+    f.context.codexBackend = true;
+    const scheduled = new Set();
+    let policy;
+    f.context.conversationAssets.createDeliveryRetryScheduler = options => {
+      policy = options;
+      return {
+        schedule(id) { scheduled.add(id); },
+        stop(id) { scheduled.delete(id); },
+      };
+    };
+    vm.runInContext(section("  deliveryRetries = conversationAssets.createDeliveryRetryScheduler(", "  const planSessionDialog"), f.context);
+
+    await f.context.submit(false);
+    const original = f.calls[0].args;
+    f.context.dispatchReadReady = false;
+    await f.lose(Object.assign(new Error("Service unavailable"), {
+      status: 503, code: "message_not_sent", notSent: true, retryable: true,
+    }));
+    assert(scheduled.has(original[1]));
+    assert(policy.isCurrent(original[1]));
+    assert(!policy.canRetry(original[1]), "stale reads must defer the scheduled retry");
+    assert.equal(f.calls.length, 1);
+    if (!drop) {
+      f.textarea.value = "Send after the original";
+      await f.context.submit(false);
+      assert.equal(f.calls.length, 1, "the newer input cannot overtake the original");
+    }
+
+    const draft = "Keep the new draft";
+    const draftFiles = [randomUUID()];
+    f.textarea.value = draft;
+    f.uploads.values = draftFiles;
+    if (drop) {
+      f.context.dropPendingMessage(original[1]);
+      assert(!scheduled.has(original[1]), "Drop cancels the original retry");
+      assert(!policy.isCurrent(original[1]));
+    }
+    f.context.dispatchReadReady = true;
+
+    if (!drop) {
+      assert(policy.canRetry(original[1]));
+      const retry = policy.retry(original[1]);
+      await settle();
+      assert.deepEqual(f.calls[1].args, [original[0], original[1], true, files]);
+      await f.accept();
+      await retry;
+      assert.equal(f.calls.length, 3);
+      assert.equal(f.calls[2].args[0], "Send after the original");
+      assert.notEqual(f.calls[2].args[1], original[1]);
+      await f.accept();
+      assert.equal(f.calls.length, 3, "the newer input is released once");
+      assert(!scheduled.has(original[1]), "acceptance retires the retry");
+    } else assert.equal(f.calls.length, 1);
+
+    assert.equal(f.textarea.value, draft);
+    assert.deepEqual(f.uploads.ids(), draftFiles);
+  }
+}
 function receiptButtons(f) {
   if (!f.context.testRenderReceipts) {
     const element = tag => ({tag, children: [], get childElementCount() {return this.children.length;}, dataset: {}, textContent: "", append(...nodes) {this.children.push(...nodes);},
@@ -103,6 +165,7 @@ if (require.main === module) (async () => {
     completed = true;
     return;
   }
+  await codexRetryAfterFreshRead();
   assert.equal(helpers.messageReceiptLabel({state:"pending",delivery:"steer"},"pi"),"Steer pending");
   assert.equal(helpers.messageReceiptLabel({state:"pending",delivery:"followUp"},"pi"),"Follow-up queued");
   assert.equal(helpers.messageReceiptDescription({state:"pending",delivery:"steer"}),"Waiting for Pi to accept the steer.");

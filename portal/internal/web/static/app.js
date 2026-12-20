@@ -649,9 +649,14 @@
       }
       persist([entry, ...entries]);
     };
+    const canRetry = (id, explicit, retained) => {
+      const head = entries[0] ?? retained;
+      return !active && head?.id === id && head.state !== "failed" && canDispatch(head, explicit);
+    };
     return {
       get entries() { return entries.map(entry => ({...entry})); },
       get active() { return active; },
+      canRetry(id, retained) { return !storageError && canRetry(id, false, retained); },
       get available() { return !storageError; },
       isConfirmed(id) { return confirmed.has(id); },
       checkCapacity,
@@ -672,7 +677,7 @@
         publish();
       },
       retry(id, {explicit = true} = {}) {
-        if (active || entries[0]?.id !== id || entries[0].state === "failed" || !canDispatch(entries[0], explicit)) return;
+        if (!canRetry(id, explicit)) return;
         persist(entries.map((entry, index) => index ? entry : {...entry, state: "waiting", retryable: false,
           retry: ["unknown", "unsent"].includes(entry.state) || entry.retry === true}));
         paused = false; publish(); return drain(explicit, true);
@@ -13875,10 +13880,17 @@
 
   deliveryRetries = conversationAssets.createDeliveryRetryScheduler({
     isCurrent: id => pendingMessages.get(id)?.state === "unsent" && pendingMessages.get(id).retryable === true,
-    canRetry: id => (!pendingMessages.get(id)?.context || planActions) && interactive && !executionHeld && !document.hidden && navigator.onLine !== false &&
-      !liveSettingsSaving && !messageDispatchInFlight && !planImplementationInFlight &&
-      (pendingMessages.get(id)?.context || messageDispatcher?.threadID === currentThreadId && !messageDispatcher.active &&
-        (!messageDispatcher.entries.length || messageDispatcher.entries[0].id === id)),
+    canRetry: id => {
+      const attempt = pendingMessages.get(id);
+      if (codexBackend && !attempt?.context) {
+        return messageDispatcher?.threadID === currentThreadId && !inFlightMessageIDs.has(id) &&
+          messageDispatcher.canRetry(id, attempt);
+      }
+      return (!attempt?.context || planActions) && interactive && !executionHeld && !document.hidden && navigator.onLine !== false &&
+        !liveSettingsSaving && !messageDispatchInFlight && !planImplementationInFlight &&
+        (attempt?.context || messageDispatcher?.threadID === currentThreadId && !messageDispatcher.active &&
+          (!messageDispatcher.entries.length || messageDispatcher.entries[0].id === id));
+    },
     retry: id => pendingMessages.get(id)?.context ? retryPlanImplementation(id, {automatic: true}) : retryMessageReceipt(id, {automatic: true}),
   });
   for (const entry of pendingMessages.values()) {
