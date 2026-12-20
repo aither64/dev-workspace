@@ -175,6 +175,9 @@ func newSnajpagentHistoryRuntime(services *SnajpagentHistoryServices) *snajpagen
 		if protected.open == nil {
 			protected.open = openSnajpagentProtectedSource
 		}
+		if protected.openPublicDisplaySource == nil {
+			protected.openPublicDisplaySource = (*history.HelperPool).PublicDisplaySource
+		}
 		if protected.resources != nil && protected.resources.host == nil {
 			host, ok := protected.host.(snajpagentResourceHost)
 			if !ok {
@@ -679,6 +682,8 @@ type snajpagentProtectedHistoryServices struct {
 	// proved the immutable selectable launch binding. An observed native
 	// offer or capability alone is insufficient.
 	selectedDirectBound bool
+
+	openPublicDisplaySource func(*history.HelperPool, history.PublicDisplayAdmission) (history.Source, error)
 }
 
 type snajpagentProtectedSourceRequest struct {
@@ -2459,6 +2464,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	var publicReader snajpagentPublicHistoryReader
 	var publicFiles snajpagentPublicHistoryFiles
 	var checkPublicInputs, checkPublicAttachments, checkPublicSend func(context.Context) error
+	var provePublicDirectOffer func(context.Context) error
 	var timing *snajpagentHistoryTiming
 	readerExecutable := ""
 	var retire bool
@@ -2639,6 +2645,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			}
 			if err == nil {
 				publicProjection, publicClipped, publicReader, publicFiles = true, display.clipped, candidate, display.files
+				provePublicDirectOffer = display.proveDirectOffer
 				if display.attached.check != nil {
 					checkPublicAttachments = func(ctx context.Context) error {
 						current, err := lead.reopen(ctx, scope)
@@ -2715,25 +2722,10 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			Execution: audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: lead.originalBinding.Revision, Owner: custody.Owner,
 		}
 		sendEligible := !pinned.active && paging && newest && custody.Spec.Worker.ManagedNewV1 != "" &&
-			pinned.observe != nil && services.admitSend != nil && (checkPublicSend == nil || checkPublicSend(ctx) == nil)
-		if sendEligible && services.direct != nil {
-			store := stop.Store{Root: scope.UserStateRoot}
-			directory, err := store.RetainedDirectory(ref)
-			sendEligible = err == nil
-			// A conversation that has never been stopped needs no mutation
-			// lock files. Send itself checks the slot under destination EX
-			// and refuses this selection if a Stop was installed in between.
-			if sendEligible && !emptySnajpagentClaimDirectory(scope.UserStateRoot, directory) {
-				wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-				unlock, err := lead.lockDeliveryDestination(wait, s, ref)
-				cancel()
-				if err != nil {
-					sendEligible = false
-				} else {
-					unlockDestination = unlock
-					checkStop = true
-				}
-			}
+			pinned.observe != nil && services.admitSend != nil
+		if sendEligible {
+			unlockDestination, sendEligible = s.checkSnajpagentHistorySendOffer(ctx, lead, checkPublicSend, provePublicDirectOffer)
+			checkStop = unlockDestination != nil
 		}
 
 		runtime.publication.RLock()
@@ -2985,6 +2977,49 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	}
 	return conversation.BackendTarget{Identity: id, Operations: backend.Operations{Verify: reader, Page: historyPage},
 		Capabilities: conversation.Capabilities{Read: true}, Release: release}, nil
+}
+
+// Any returned destination lock stays held through History publication. Take
+// it before the publication read lock, in the same order as Send and Stop.
+func (s *Server) checkSnajpagentHistorySendOffer(ctx context.Context, lead *snajpagentHistoryLead,
+	checkDisplay, proveDirectOffer func(context.Context) error,
+) (func(), bool) {
+	needsProof := checkDisplay != nil && checkDisplay(ctx) != nil
+	direct := s.snajpagentHistory.services.protected.direct
+	if needsProof && (proveDirectOffer == nil || direct == nil) {
+		return nil, false
+	}
+	if direct == nil {
+		return nil, true
+	}
+	root, ref := lead.audience.receipt.UserStateRoot, lead.audience.handle.Conversation
+	directory, err := (stop.Store{Root: root}).RetainedDirectory(ref)
+	if err != nil {
+		return nil, false
+	}
+	// Without a Stop or an issued row to recheck, Send itself proves the slot
+	// under destination exclusion.
+	if !needsProof && emptySnajpagentClaimDirectory(root, directory) {
+		return nil, true
+	}
+	wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	unlock, err := lead.lockDeliveryDestination(wait, s, ref)
+	cancel()
+	if err != nil {
+		return nil, false
+	}
+	if needsProof {
+		// Stop has 200ms for its entire lock acquisition. An optional
+		// History lookup gets only half that budget while holding the slot.
+		proofCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		proved := proveDirectOffer(proofCtx) == nil && proofCtx.Err() == nil
+		cancel()
+		if !proved {
+			unlock()
+			return nil, false
+		}
+	}
+	return unlock, true
 }
 
 func (s *Server) resolveSnajpagentArchivedHistory(ctx context.Context, scope SnajpagentReceiptScope,

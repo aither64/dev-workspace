@@ -254,13 +254,14 @@ func (s *Server) bindSnajpagentPublicHistoryPublication(transport *snajpagentHis
 }
 
 type snajpagentOpenedPublicHistory struct {
-	reader          *history.Reader
-	files           snajpagentPublicHistoryFiles
-	close           func()
-	checkInputs     func(context.Context) error
-	checkLiveInputs func(context.Context) error
-	attached        snajpagentPublicAttachments
-	clipped         bool
+	reader           *history.Reader
+	files            snajpagentPublicHistoryFiles
+	close            func()
+	checkInputs      func(context.Context) error
+	checkLiveInputs  func(context.Context) error
+	proveDirectOffer func(context.Context) error
+	attached         snajpagentPublicAttachments
+	clipped          bool
 }
 
 func (display snajpagentOpenedPublicHistory) checkSend(ctx context.Context) error {
@@ -415,21 +416,7 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		readRecovery = nil
 	}
 	inputs, inputSHA, err := readSnajpagentPublicInputsWithFiles(ctx, lead, limit.bound, store, readRecovery, attached)
-	if len(recovery.proofs) != 0 {
-		display.checkInputs = func(ctx context.Context) error {
-			installed := s.config.SnajpagentNew
-			if installed == nil || installed.CheckOperator == nil || installed.CheckOperator(ctx) != nil {
-				return sessionlaunch.ErrHeld
-			}
-			for claim, proof := range recovery.proofs {
-				row, err := store.Claimed(ctx, claim)
-				if err != nil || !proof.matches(row) {
-					return sessionlaunch.ErrHeld
-				}
-			}
-			return ctx.Err()
-		}
-	}
+	s.bindSnajpagentPublicInputChecks(&display, grant, lead, pinned, store, recovery.proofs)
 	if err != nil {
 		if clipped {
 			return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
@@ -461,7 +448,7 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	if clipped {
 		proof.admission.DisplayCeiling = limit.bound
 	}
-	source, err := grant.helpers.PublicDisplaySource(proof.admission)
+	source, err := s.snajpagentHistory.services.protected.openPublicDisplaySource(grant.helpers, proof.admission)
 	if err != nil {
 		if clipped {
 			return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
@@ -493,6 +480,99 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	}
 	keepStore = true
 	return display, nil
+}
+
+func (s *Server) bindSnajpagentPublicInputChecks(display *snajpagentOpenedPublicHistory, grant *snajpagentHistoryGrant,
+	lead *snajpagentHistoryLead, pinned snajpagentPinnedHistory, store *inputdelivery.ManagedStore,
+	proofs map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredInput,
+) {
+	if len(proofs) == 0 {
+		return
+	}
+	display.checkInputs = func(ctx context.Context) error {
+		installed := s.config.SnajpagentNew
+		if installed == nil || installed.CheckOperator == nil || installed.CheckOperator(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		for claim, proof := range proofs {
+			row, err := store.Claimed(ctx, claim)
+			if err != nil || !proof.matches(row) {
+				return sessionlaunch.ErrHeld
+			}
+		}
+		return ctx.Err()
+	}
+	if !display.clipped && !pinned.active && grant.audience.lookupSend && s.snajpagentSendRenewalWriter(lead) &&
+		s.config.SnajpagentNew.allowsDirectReadmission(lead.custody.Spec.Descriptor.AppStorePath) {
+		display.proveDirectOffer = func(ctx context.Context) error {
+			return s.proveSnajpagentPublicDirectOffer(ctx, lead, pinned.bound, store, proofs)
+		}
+	}
+}
+
+// The caller holds destination exclusion through publication. A proved miss
+// removes only the display-side veto on the ordinary idle Direct offer. The
+// original attempt can be recovered only by its own scoped Send admission.
+func (s *Server) proveSnajpagentPublicDirectOffer(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
+	store *inputdelivery.ManagedStore, proofs map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredInput,
+) error {
+	checkOperator := s.config.SnajpagentNew.CheckOperator
+	if checkOperator == nil || checkOperator(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	var empty inputdelivery.ManagedInputProof
+	ref, custody := lead.audience.handle.Conversation, lead.custody
+	rows := make([]inputdelivery.ManagedAttempt, 0, len(proofs))
+	for claim, proof := range proofs {
+		original := proof.original
+		frontier := history.Watermark(original.Intent.Frontier)
+		if original.Claim == nil || *original.Claim != claim || original.Retired || !original.InputIssued ||
+			original.Key.Kind != inputdelivery.ManagedDirect || original.Key.Session != ref.Session ||
+			original.Key.Member != "lead" || original.Key.Conversation != ref.Incarnation ||
+			original.Intent.BindingRevision != lead.originalBinding.Revision ||
+			!queueClientMessageIDPattern.MatchString(original.Key.ExternalID) || !validSnajpagentOrdinaryText(original.Intent.Wire) ||
+			!reflect.DeepEqual(original.InputProof, empty) || !reflect.DeepEqual(proof.observed, empty) ||
+			frontier != bound && (frontier.Sequence >= bound.Sequence || frontier.End >= bound.End) {
+			return sessionlaunch.ErrHeld
+		}
+		// Reuse the public inventory's canonical plain Direct and exact owner
+		// validation, including the saved selector, native ID, wire and cut.
+		request, receipt, err := snajpagentPublicDirectReceipt(lead, original)
+		if err != nil || request.PrivateInputSHA256 != "" || receipt != (sessionview.DirectReceipt{}) {
+			return sessionlaunch.ErrHeld
+		}
+		current, err := store.Claimed(ctx, claim)
+		if err != nil || !reflect.DeepEqual(current, original) || requireSnajpagentComposerKeyMiss(ctx, store, original.Key) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		rows = append(rows, current)
+	}
+	// History already inspected this exact supervisor, and checks it again
+	// before publishing. The native peer and STATUS still attest the owner
+	// independently. Do not start a host helper under the short lock budget.
+	group := custody.Supervisor.ControlGroup
+	client, peer, err := s.connectSnajpagentProvedOwner(ctx, custody, group)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	delivery := snajpagentDirectDelivery{
+		intent: snajpagentDirectIntent{Recipient: ref}, access: snajpagentDirectAccess{Client: client},
+	}
+	native := s.snajpagentHistory.services.protected.direct
+	status := func(ctx context.Context) (bool, error) {
+		return native.controllerAttached(ctx, custody, group)
+	}
+	for _, row := range rows {
+		adapter, id, _, err := delivery.bind(row)
+		if err != nil {
+			return err
+		}
+		if _, absent, err := adapter.LookupClientBeforeAdmission(ctx, id, client, status, peer); err != nil || !absent {
+			return sessionlaunch.ErrHeld
+		}
+	}
+	return ctx.Err()
 }
 
 func (s *Server) verifySnajpagentPublicStartup(ctx context.Context, grant *snajpagentHistoryGrant,

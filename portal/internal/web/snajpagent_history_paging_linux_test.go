@@ -189,6 +189,15 @@ func newSelectableProtectedPagingFixture(t *testing.T, peer *snajpagentCompositi
 	}
 	custody := lead.custody
 	lead.release()
+	writeProtectedHistoryWorkerLaunch(t, custody, services.authDirectory, config)
+	if _, err := f.server.snajpagentSelectionLaunch(t.Context(), custody, lead.receipt, nil); err != nil {
+		t.Fatalf("fixture did not admit its exact selectable launch: %v", err)
+	}
+	return f, &menu
+}
+
+func writeProtectedHistoryWorkerLaunch(t *testing.T, custody sessionlaunch.LeadCustody, authDirectory string, config []byte) {
+	t.Helper()
 	// Supply the canonical retained supervisor record and exact INI. The
 	// mounted reader still reopens them through ReadWorkerLaunch.
 	binding := struct {
@@ -200,7 +209,7 @@ func newSelectableProtectedPagingFixture(t *testing.T, peer *snajpagentCompositi
 	}{
 		Observation: custody.Supervisor, InstanceDirectory: custody.Spec.InstanceDirectory,
 		Executable:    filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent"),
-		AuthDirectory: services.authDirectory, EnvironmentDigest: planDigest("fixture environment"),
+		AuthDirectory: authDirectory, EnvironmentDigest: planDigest("fixture environment"),
 	}
 	record, err := json.Marshal(struct {
 		Schema        int                      `json:"schema"`
@@ -224,10 +233,6 @@ func newSelectableProtectedPagingFixture(t *testing.T, peer *snajpagentCompositi
 			t.Fatal(err)
 		}
 	}
-	if _, err := f.server.snajpagentSelectionLaunch(t.Context(), custody, lead.receipt, nil); err != nil {
-		t.Fatalf("fixture did not admit its exact selectable launch: %v", err)
-	}
-	return f, &menu
 }
 
 func TestSnajpagentSelectableHistoryWithoutSendOffer(t *testing.T) {
