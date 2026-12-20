@@ -2103,6 +2103,7 @@ async function checkProtectedQueueLayout(page, baseURL, slug, historyFirst) {
   };
   const publish = () => rows.push(input(40, message));
   await page.goto(url);
+  await expect(page.locator('meta[name="protected-conversation-binding"]')).toHaveAttribute("data-send-lookup-renewal", "");
   await expect(transcript.locator(".message.user")).toHaveCount(24);
   await atBottom();
   const originalHeight = await transcript.evaluate(node => node.clientHeight);
