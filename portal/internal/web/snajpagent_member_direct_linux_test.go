@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,6 +41,15 @@ func (f memberOfferRoomFixture) ExchangeIRC(ctx context.Context, fresh hostcontr
 }
 
 func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
+	testSnajpagentMemberActivityOffer(t, sessionview.Committed)
+}
+
+func TestSnajpagentMemberDirectRetryMissBeforeOriginalRefusal(t *testing.T) {
+	testSnajpagentMemberActivityOffer(t, sessionview.Rejected)
+}
+
+func testSnajpagentMemberActivityOffer(t *testing.T, terminal sessionview.ReceiptStatus) {
+	t.Helper()
 	f := retainedFullComposerFixture(t)
 	ctx := t.Context()
 	installed := f.server.config.SnajpagentNew
@@ -325,6 +335,7 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		unlock = sync.OnceFunc(unlock)
 		defer unlock()
 		running, ready, _, err := observeSnajpagentHistoryOwner(ctx, f.host, team.Custody)
 		if err != nil {
@@ -350,6 +361,12 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		op := &snajpagentMemberDirect{server: f.server, team: team, proof: proof, running: running, ready: ready, member: member,
 			request: snajpagentMemberDirectRequest{scope: "selected", selection: want}}
 		pins, connections := 0, 0
+		sequence, event, proofEvent := state.Sequence+1, "input_received", "input_received"
+		outcome, proofState := backend.Accepted, inputdelivery.ManagedProofAccepted
+		if terminal == sessionview.Rejected {
+			sequence, event, proofEvent = 0, "stale direct input frontier", ""
+			outcome, proofState = backend.NotSubmitted, inputdelivery.ManagedProofRefused
+		}
 		frontier := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
 		wire := snajpagentDirectFixture{deliveryClaimFixture: deliveryClaimFixture{claim: snajpagentDeliveryClaim{Owner: owner}},
 			intent: snajpagentDirectIntent{Text: directHTTPText, Frontier: frontier}}
@@ -381,11 +398,11 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					if err := w.reply(wire.reply(sessionview.Committed, state.Sequence+1, "input_received")); err != nil {
+					if err := w.reply(wire.reply(terminal, sequence, event)); err != nil {
 						return err
 					}
 				} else if err := w.exchange(initialInputFrame{"type": "receipt", "id": wire.claim.RequestID},
-					wire.reply(sessionview.Committed, state.Sequence+1, "input_received")); err != nil {
+					wire.reply(terminal, sequence, event)); err != nil {
 					return err
 				}
 				return w.closed()
@@ -405,6 +422,44 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		if _, err := store.Load(ctx, attemptKey); !errors.Is(err, inputdelivery.ErrNotFound) {
 			t.Fatalf("stale offer reserved a delivery: %v", err)
 		}
+
+		// The receipt check won the destination lock. The original can still
+		// acquire it and issue with the same browser ID after the check returns.
+		originalCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		originalWaiting := make(chan struct{})
+		originalLock := make(chan func(), 1)
+		go func() {
+			defer close(originalLock)
+			close(originalWaiting)
+			release, _ := teams.LockConversation(originalCtx, destination.Session.Slug, key)
+			originalLock <- release
+		}()
+		defer func() {
+			cancel()
+			if release := <-originalLock; release != nil {
+				release()
+			}
+		}()
+		<-originalWaiting
+		op.request.selection = want
+		retry := request
+		retry.Retry = true
+		checksBeforeRetry, roomBeforeRetry, pinsBeforeRetry := writeChecks, roomCalls, pins
+		if got, err := op.deliver(ctx, retry); err != nil || got.Outcome != backend.Unknown {
+			t.Fatalf("receipt miss ahead of the original: outcome=%v err=%v", got.Outcome, err)
+		}
+		if _, err := store.Load(ctx, attemptKey); !errors.Is(err, inputdelivery.ErrNotFound) ||
+			writeChecks != checksBeforeRetry || roomCalls != roomBeforeRetry || pins != pinsBeforeRetry ||
+			connections != 0 || enrollmentOpens != 0 {
+			t.Fatalf("receipt miss reached issue admission or created an attempt: %v", err)
+		}
+		unlock()
+		if release := <-originalLock; release != nil {
+			defer release()
+		} else {
+			t.Fatal("original did not acquire the destination lock")
+		}
+
 		leadBeforePOST, roomBeforePOST := f.host.inspections.Load(), roomCalls
 		hostBeforePOST := f.host.hostInspects.Load()
 		pinsBeforePOST := pins
@@ -417,21 +472,28 @@ func TestSnajpagentMemberActivityOfferUsesOneHostInspect(t *testing.T) {
 		if nativeDone != nil {
 			awaitInitialInputPeer(t, nativeDone)
 		}
-		if err != nil || reply.Outcome != backend.Accepted || reply.Receipt.ClientUserMessageID != request.ClientUserMessageID ||
+		if err != nil || reply.Outcome != outcome ||
+			(outcome == backend.Accepted && reply.Receipt.ClientUserMessageID != request.ClientUserMessageID) ||
 			pins != pinsBeforePOST+1 || connections != 1 || roomCalls != roomBeforePOST+1 || enrollmentOpens != 1 || enrollmentSamples != 1 ||
 			f.host.hostInspects.Load() != hostBeforePOST+1 || f.host.inspections.Load() != leadBeforePOST+1 {
 			t.Fatalf("fresh member delivery: outcome=%v err=%v pins=%d connects=%d room=%d enrollment=%d", reply.Outcome, err, pins, connections, roomCalls, enrollmentSamples)
 		}
 		checks := writeChecks
-		// Treat the successful response as lost at the browser. The saved
+		// Treat the original response as lost at the browser. The saved
 		// attempt can be confirmed even after new delivery is barred.
 		enrollmentState = EnrollmentAbsent
 		denyWrite, room.State, request.Retry = true, "revoked", true
 		reply, err = op.deliver(ctx, request)
 		awaitInitialInputPeer(t, nativeDone)
-		if err != nil || reply.Outcome != backend.Accepted || reply.Receipt.ClientUserMessageID != request.ClientUserMessageID ||
+		if err != nil || reply.Outcome != outcome ||
+			(outcome == backend.Accepted && reply.Receipt.ClientUserMessageID != request.ClientUserMessageID) ||
 			pins != pinsBeforePOST+1 || connections != 2 || roomCalls != roomBeforePOST+1 || writeChecks != checks || enrollmentOpens != 1 || enrollmentSamples != 1 {
 			t.Fatalf("exact passive lookup: outcome=%v err=%v pins=%d connects=%d room=%d", reply.Outcome, err, pins, connections, roomCalls)
+		}
+		row, err := store.Load(ctx, attemptKey)
+		if err != nil || row.Claim == nil || row.Claim.RequestID != wire.claim.RequestID || !row.InputIssued ||
+			row.InputProof.State != proofState || row.InputProof.Sequence != sequence || row.InputProof.Event != proofEvent {
+			t.Fatalf("exact native terminal receipt did not remain on the attempt: %v", err)
 		}
 	})
 }
@@ -747,6 +809,11 @@ func TestSnajpagentMemberDirectHoldsRetainedWriter(t *testing.T) {
 		if _, err := store.Load(ctx, key); !errors.Is(err, inputdelivery.ErrNotFound) {
 			t.Fatalf("held member request reserved an attempt: %v", err)
 		}
+	}
+	retry := request
+	retry.Retry = true
+	if got, err := op.deliver(ctx, retry); err != nil || got.Outcome != backend.Unknown {
+		t.Fatalf("retained member receipt miss: outcome=%v err=%v", got.Outcome, err)
 	}
 	installed.HoldPairedQueue = false
 	installed.RetainedPairedWriter = &SnajpagentPairedWriter{PackageRoot: team.config.PackageRoot}

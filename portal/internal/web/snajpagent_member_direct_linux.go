@@ -386,9 +386,13 @@ func (op *snajpagentMemberDirect) deliver(ctx context.Context, request backend.S
 	if !errors.Is(err, inputdelivery.ErrNotFound) {
 		return unknown, err
 	}
+	// A receipt check can reach the destination before the original Send.
+	if request.Retry {
+		return unknown, checkRead(ctx)
+	}
 	// The retained writer can lose strict History on first-turn compaction.
 	// Keep the original receipt lookup above available for already saved attempts.
-	if request.Retry || op.server.config.SnajpagentNew.isRetainedPairedWriter(team.Custody.Spec.Descriptor.AppStorePath) {
+	if op.server.config.SnajpagentNew.isRetainedPairedWriter(team.Custody.Spec.Descriptor.AppStorePath) {
 		return notSent, checkRead(ctx)
 	}
 	checkWrite := func(ctx context.Context) error {
