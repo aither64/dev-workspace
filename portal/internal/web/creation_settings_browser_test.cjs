@@ -856,14 +856,15 @@ async function protectedTeamStatistics(page) {
     await firstResult.promise;
     const observed = currentState => ({currentState, observedAtMs: Date.now()});
     return route.fulfill({json: {teamScope: scope, roster: "3", members: [
-      {address: "lead", state: "ready", observed: {...observed("working"), sent: 0, tools: 3}},
-      {address: "implementer0", state: "ready", observed: {...observed("idle"), idleMs: 12000}},
+      {address: "lead", state: "ready", observed: {...observed("working"), sent: 0, tools: 3, turn: "current"}},
+      {address: "implementer0", state: "ready", observed: {...observed("idle"), sent: 2, tools: 0, turn: "last", idleMs: 12000}},
       {address: "implementer1", state: "ready"},
       {address: "implementer2", state: "ready", snapshot: {stale: true, currentState: "working", sentMessages: 2,
         workingMs: 4000, waitingMs: 0, idleMs: 0}},
-      ...["architect0", "implementer3", "observer0", "reviewer0"].map(address => ({
-        address, state: "ready", observed: observed("idle"),
-      })),
+      {address: "architect0", state: "ready", observed: {...observed("working"), sent: 1, tools: 0}},
+      {address: "implementer3", state: "ready", observed: {...observed("idle"), idleMs: 5000}},
+      {address: "observer0", state: "ready", observed: {...observed("working"), sent: 0, turn: "current"}},
+      {address: "reviewer0", state: "ready", observed: observed("idle")},
     ]}});
   });
   await page.goto(baseURL + "/fixture/team-room");
@@ -879,6 +880,7 @@ async function protectedTeamStatistics(page) {
   const missing = panel.locator('[data-team-stats="implementer1"]');
   const stale = panel.locator('[data-team-stats="implementer2"]');
   const cell = (row, metric) => row.locator(`[data-team-metric="${metric}"]`);
+  const coverage = address => panel.locator(`[data-team-stats="${address}"] .team-coverage`);
   await expect(cell(lead, "activity")).toHaveText("Loading…");
   await expect(cell(lead, "sent")).toHaveText("-");
   firstResult.resolve();
@@ -886,10 +888,22 @@ async function protectedTeamStatistics(page) {
   await expect(cell(lead, "sent")).toHaveText("0");
   await expect(cell(lead, "received")).toHaveText("-");
   await expect(cell(lead, "tools")).toHaveText("3");
+  await expect(coverage("lead")).toHaveText("Partial · Current turn");
+  await expect(coverage("lead")).toHaveAttribute("title", "Sent and tools cover the current turn.");
   await expect(cell(lead, "working")).toHaveText("-");
   await expect(cell(peer, "activity")).toHaveText("Idle");
   await expect(cell(peer, "idle")).not.toHaveText("-");
-  await expect(peer.locator(".team-coverage")).toBeVisible();
+  await expect(cell(peer, "sent")).toHaveText("2");
+  await expect(cell(peer, "tools")).toHaveText("0");
+  await expect(coverage("implementer0")).toHaveText("Partial · Last turn");
+  await expect(coverage("implementer0")).toHaveAttribute("title",
+    "Sent and tools cover the last turn. Idle shows time since the last turn.");
+  await expect(coverage("architect0")).toHaveText("Partial");
+  await expect(coverage("architect0")).toHaveAttribute("title",
+    "Sent and tools cover the current turn. Idle shows time since the last turn.");
+  await expect(coverage("implementer3")).toHaveAttribute("title", "Idle shows time since the last turn.");
+  await expect(coverage("observer0")).toHaveText("Partial");
+  await expect(coverage("observer0")).toHaveAttribute("title", "Partial statistics");
   await expect(cell(missing, "activity")).toHaveText("-");
   await expect(cell(missing, "activity")).toHaveAttribute("title", "");
   await expect(cell(stale, "activity")).toHaveText("-");
@@ -908,6 +922,8 @@ async function protectedTeamStatistics(page) {
   await page.clock.fastForward(5100);
   await expect(cell(lead, "sent")).toHaveText("-");
   await expect(cell(stale, "working")).toHaveText("-");
+  await expect(coverage("lead")).toHaveText("Partial");
+  await expect(coverage("lead")).toBeHidden();
   await page.setViewportSize({width: 390, height: 844});
   const conversation = peer.getByRole("button", {name: "Conversation"});
   assert.equal(await conversation.evaluate(button => getComputedStyle(button).whiteSpace), "nowrap");

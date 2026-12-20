@@ -1206,10 +1206,20 @@
       snapshot.coverageReason || "", snapshot.countsComplete === false ? "Message or tool history is incomplete." : "",
       view.unclassified ? `${formatElapsed(view.unclassified)} unclassified` : ""].filter(Boolean).join(" · ");
     if (row.observed) {
-      return {...missing, activity, partial: true,
-        detail: "Sent and tools cover the current turn. Idle shows time since the last turn.",
-        sent: row.observed.sent ?? "-", tools: row.observed.tools ?? "-",
-        idle: Number.isFinite(row.observed.idleMs) ? formatElapsed(row.observed.idleMs) : "-"};
+      const {sent, tools, idleMs, turn} = row.observed;
+      const hasCounts = [sent, tools].every(count => Number.isSafeInteger(count) && count >= 0);
+      const turnLabel = hasCounts && (turn === "current" || turn === "last") ?
+        turn === "current" ? "Current turn" : "Last turn" : "";
+      const hasIdle = Number.isFinite(idleMs);
+      const idleDetail = "Idle shows time since the last turn.";
+      const detail = [
+        turnLabel && `Sent and tools cover the ${turn} turn.`,
+        hasIdle && idleDetail,
+      ].filter(Boolean).join(" ");
+      return {...missing, activity, partial: true, turnLabel,
+        detail: turn === undefined && hasCounts ?
+          `Sent and tools cover the current turn. ${idleDetail}` : detail || "Partial statistics",
+        sent: sent ?? "-", tools: tools ?? "-", idle: hasIdle ? formatElapsed(idleMs) : "-"};
     }
     return {activity, sent: snapshot.sentMessages ?? "-", received: snapshot.receivedMessages ?? "-",
       tools: snapshot.totalToolCalls ?? "-", working: view.working, waiting: view.waiting, idle: view.idle, partial, detail};
@@ -1223,6 +1233,7 @@
     const coverage = element.querySelector(".team-coverage");
     if (coverage) {
       coverage.hidden = !view.partial;
+      coverage.textContent = view.turnLabel ? `Partial · ${view.turnLabel}` : "Partial";
       coverage.title = view.detail;
       coverage.setAttribute("aria-label", view.detail);
     }
