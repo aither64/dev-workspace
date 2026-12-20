@@ -3874,12 +3874,22 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   const sends = [], stops = [];
   const historyReply = Promise.withResolvers(), activityReply = Promise.withResolvers();
   const delayed = ["delayed-headers", "delayed-body", "expired"].includes(order);
-  let historyReads = 0, activityReads = 0;
+  const landingReply = Promise.withResolvers();
+  let historyReads = 0, activityReads = 0, landingReads = 0;
+  const noStop = () => {
+    assert.equal(sends.length, 1);
+    assert.deepEqual(stops, []);
+  };
   const readOnly = {status: "idle", threadId: "fixture-thread", hasOlder: false, olderCursor: null,
     entries: [{turnId: turn, itemId: `${turn}/0`, kind: "agentMessage", text: "Last settled answer", turnStatus: "completed"}]};
   const activity = {currentState: "working", currentTurnId: turn};
   const stopOffer = {json: activity, headers: {"X-Workspace-Stop-Frontier": stopFrontier}};
   const withdrawOffer = order === "failed-activity" || order === "missing-offer";
+  // A retry marked by the History endpoint retains the current read grant.
+  // Unqualified failure and retirement exercise separate denial paths.
+  const historyHold = {status: 503, json: {}, headers: {"X-Workspace-History-Retry": "1"}};
+  const refusal = order === "retired" ? {status: 404, json: {code: "conversation_scope_retired"}} :
+    order === "denied" ? {status: 404} : order === "unproved-history" ? {status: 503} : null;
   if (withdrawOffer) await page.clock.install();
   await page.addInitScript(({trackBody, holdOffer, trackStopTimeout}) => {
     const fetch = window.fetch;
@@ -3921,13 +3931,23 @@ async function checkPostSendStop(page, baseURL, slug, order) {
     };
   }, {trackBody: delayed || order === "scope-change-pending", holdOffer: order === "scope-change-pending",
     trackStopTimeout: order === "click"});
+  if (order === "unproved-history") {
+    await page.route(`**/${slug}/`, async route => {
+      if (!sends.length) return route.continue();
+      landingReads++;
+      await landingReply.promise;
+      return route.fulfill({status: 503});
+    });
+  }
   await page.route(`**/codex/conversations/${slug}/thread/page`, async route => {
     if (!sends.length) return route.fulfill({json: readOnly, headers: {"X-Workspace-Send-Frontier": sendFrontier}});
-    if (++historyReads > 1) return route.fulfill(withdrawOffer ? {json: readOnly} : {status: 404});
+    if (++historyReads > 1) return route.fulfill(withdrawOffer ? {json: readOnly} : refusal || historyHold);
     return route.fulfill(await historyReply.promise);
   });
   await page.route(`**/codex/conversations/${slug}/activity`, async route => {
     if (!sends.length) return route.fulfill({json: {currentState: "idle", currentTurnId: ""}});
+    const headers = route.request().headers();
+    assert.equal(headers["x-workspace-conversation-scope"], scope);
     if (++activityReads > 1) {
       if (order === "superseded") {
         return route.fulfill({...stopOffer, headers: {"X-Workspace-Stop-Frontier": "d".repeat(32)}});
@@ -3935,8 +3955,6 @@ async function checkPostSendStop(page, baseURL, slug, order) {
       return route.fulfill(order === "failed-activity" ? {status: 503} : {json: activity});
     }
     if (delayed) {
-      const headers = route.request().headers();
-      assert.equal(headers["x-workspace-conversation-scope"], scope);
       return route.continue({headers: {...headers, "x-fixture-activity-delay": order}});
     }
     return route.fulfill(await activityReply.promise);
@@ -3946,7 +3964,8 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   ]}));
   await page.route(`**/codex/conversations/${slug}/message`, route => {
     const request = route.request(), body = request.postDataJSON();
-    sends.push({body, frontier: request.headers()["x-workspace-send-frontier"]});
+    const headers = request.headers();
+    sends.push({body, scope: headers["x-workspace-conversation-scope"], frontier: headers["x-workspace-send-frontier"]});
     return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}});
   });
   await page.route(`**/codex/conversations/${slug}/interrupt`, route => {
@@ -3970,6 +3989,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   await send.click();
   await expect(page.locator("#message-submission-status")).toBeHidden();
   assert.equal(sends.length, 1);
+  assert.equal(sends[0].scope, scope);
   assert.equal(sends[0].frontier, sendFrontier);
   assert.equal(sends[0].body.delivery, undefined);
   await expect.poll(() => historyReads > 0 && activityReads > 0).toBe(true);
@@ -3984,7 +4004,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
     await page.clock.fastForward(5_100);
     await expect.poll(() => activityReads).toBe(2);
     await expect(stop).toBeDisabled();
-    assert.deepEqual(stops, []);
+    noStop();
     console.log(`Mounted post-Send Stop: ${order} cleared the action`);
     return;
   }
@@ -3993,16 +4013,35 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   } else if (order === "scope-change") {
     await page.evaluate(() => { document.body.dataset.conversationScope = "0".repeat(64); });
   } else if (order !== "click") {
-    historyReply.resolve(order === "retired" ? {status: 404, json: {code: "conversation_scope_retired"}} :
-      {status: order === "history-first" ? 503 : 404});
+    historyReply.resolve(refusal || historyHold);
   }
 
-  if (order === "history-first" || order === "pause") {
-    await expect(rows).toHaveText("Last settled answer");
-    await expect(draft).toHaveValue("");
-  } else if (order !== "click") {
+  if (order === "unproved-history") {
+    try {
+      await expect.poll(() => landingReads).toBe(1);
+      await expect(page.locator("#transcript-entries[inert]")).toHaveCount(1);
+      await expect(rows).toHaveText("Last settled answer");
+      await expect.poll(() => observed.evaluate(signal => signal.reason?.name)).toBe("AbortError");
+      activityReply.resolve(stopOffer);
+      await expect(stop).toBeDisabled();
+      noStop();
+      console.log("Mounted post-Send Stop: unproved History fenced the action before rechecking the landing");
+    } finally {
+      landingReply.resolve();
+    }
+    return;
+  }
+  if (["retired", "denied", "scope-change"].includes(order)) {
     await expect(rows).toHaveCount(0);
     await expect(queue).toHaveCount(0);
+  } else if (order !== "click") {
+    if (order !== "pause") {
+      // Wait until the browser has handled the retry before releasing Activity.
+      await expect(page.locator("#conversation-connection")).toBeVisible();
+      await expect(page.locator("#transcript-entries[inert]")).toHaveCount(0);
+    }
+    await expect(rows).toHaveText("Last settled answer");
+    await expect(draft).toHaveValue("");
   }
   if (delayed || order === "superseded") {
     await expect.poll(() => historyReads).toBeGreaterThan(1);
@@ -4018,7 +4057,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
     await expect.poll(read).toEqual({status: 200, reading: true, error: "AbortError"});
     await expect(stop).toBeDisabled();
     assert.equal(activityReads, 1);
-    assert.deepEqual(stops, []);
+    noStop();
     console.log("Mounted post-Send Stop: expired body never enabled Stop");
     return;
   }
@@ -4033,20 +4072,22 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   } else if (order === "scope-change-pending") {
     activityReply.resolve(stopOffer);
     await expect.poll(async () => (await read()).complete).toBe(true);
+    assert.equal(await observed.evaluate(signal => signal.aborted), false);
+    await expect(stop).toBeDisabled();
     await page.evaluate(() => { document.body.dataset.conversationScope = "0".repeat(64); });
     await expect.poll(() => observed.evaluate(signal => signal.reason?.name)).toBe("AbortError");
     await page.evaluate(() => window.releaseActivityBody());
     await expect.poll(async () => (await read()).released).toBe(true);
     await expect(stop).toBeDisabled();
-    assert.deepEqual(stops, []);
+    noStop();
     console.log("Mounted post-Send Stop: completed old-scope offer did not enable Stop");
     return;
   }
-  if (["history-first", "retired"].includes(order)) activityReply.resolve(stopOffer);
-  if (["retired", "pause", "scope-change"].includes(order)) {
-    if (order === "retired") assert.equal(aborted, true);
+  if (["history-first", "retired", "denied"].includes(order)) activityReply.resolve(stopOffer);
+  if (["retired", "denied", "pause", "scope-change"].includes(order)) {
+    if (order === "retired" || order === "denied") assert.equal(aborted, true);
     await expect(stop).toBeDisabled();
-    assert.deepEqual(stops, []);
+    noStop();
     console.log(`Mounted post-Send Stop: ${order} cleared the action`);
     return;
   }
@@ -4599,8 +4640,8 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       await checkProtectedComposer(page, baseURL, protectedSlug);
       await page.close();
       const failures = [];
-      for (const order of ["click", "history-first", "activity-first", "retired", "scope-change", "pause",
-        "failed-activity", "missing-offer", "delayed-headers", "delayed-body", "expired", "superseded", "scope-change-pending"]) {
+      for (const order of ["click", "history-first", "activity-first", "retired", "denied", "unproved-history",
+        "scope-change", "pause", "failed-activity", "missing-offer", "delayed-headers", "delayed-body", "expired", "superseded", "scope-change-pending"]) {
         const page = await browser.newPage({ignoreHTTPSErrors: true});
         try { await checkPostSendStop(page, baseURL, protectedSlug, order); }
         catch (error) { failures.push(order); console.error(order, error); }
