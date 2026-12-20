@@ -1063,8 +1063,11 @@ permissions. Every protected operation still requires its current scope.
 The page requests only the newest page of the conversation, which shows
 the first input and the completed answer. Each read requires a current
 grant and the original worker in the ready state. A transient read failure
-retries on the existing refresh schedule. Scope retirement clears the
-protected rows and discards offers from earlier reads. A successful
+retries on the existing refresh schedule. While the portal reconnects, you
+can still read the messages on screen. When it verifies the same
+conversation, it replaces them with the latest messages. It clears them if
+access is denied or the conversation changes. Scope retirement discards
+offers from earlier reads. A successful
 reconnect keeps the selected member and section, draft text and staged
 attachments in the same tab. Pending messages keep their existing delivery
 checks. If access or ownership changes, or an unfinished attachment makes
