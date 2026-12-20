@@ -32,6 +32,8 @@ type snajpagentMemberDirectHost interface {
 
 var _ snajpagentMemberDirectHost = (*hostcontroller.Controller)(nil)
 
+const snajpagentMemberRefusalHeader = "X-Workspace-Member-Refusal"
+
 type snajpagentMemberDirectRequest struct {
 	http      *http.Request
 	scope     string
@@ -249,6 +251,7 @@ type snajpagentMemberDirect struct {
 	request    snajpagentMemberDirectRequest
 	transport  *snajpagentHistoryTransport
 	inputEvent string
+	refusal    bool // An exact lookup proved a retained terminal refusal.
 	identity   backend.Identity
 	release    func()
 	publishing bool
@@ -344,6 +347,9 @@ func (op *snajpagentMemberDirect) Send(ctx context.Context, id backend.Identity,
 	if err == nil && result.Outcome == backend.Accepted && op.inputEvent != "" {
 		op.transport.Header().Set(snajpagentInputEventHeader, op.inputEvent)
 	}
+	if err == nil && request.Retry && result.Outcome == backend.NotSubmitted && op.refusal {
+		op.transport.Header().Set(snajpagentMemberRefusalHeader, "1")
+	}
 	op.publishing = true
 	return result, err
 }
@@ -386,9 +392,13 @@ func (op *snajpagentMemberDirect) deliver(ctx context.Context, request backend.S
 	if !errors.Is(err, inputdelivery.ErrNotFound) {
 		return unknown, err
 	}
+	// A receipt check can reach the destination before the original Send.
+	if request.Retry {
+		return unknown, checkRead(ctx)
+	}
 	// The retained writer can lose strict History on first-turn compaction.
 	// Keep the original receipt lookup above available for already saved attempts.
-	if request.Retry || op.server.config.SnajpagentNew.isRetainedPairedWriter(team.Custody.Spec.Descriptor.AppStorePath) {
+	if op.server.config.SnajpagentNew.isRetainedPairedWriter(team.Custody.Spec.Descriptor.AppStorePath) {
 		return notSent, checkRead(ctx)
 	}
 	checkWrite := func(ctx context.Context) error {
@@ -527,6 +537,7 @@ func (op *snajpagentMemberDirect) lookup(ctx context.Context, delivery snajpagen
 		if !ok || interval.Owner != issuer || receiptErr != nil || !row.InputIssued || delivery.checkRead(ctx) != nil {
 			return unknown, sessionlaunch.ErrHeld
 		}
+		op.refusal = row.InputProof.State == inputdelivery.ManagedProofRefused
 		result := snajpagentComposerResult(row, row.InputProof)
 		return delivery.withInputEvent(result, row.InputProof.Sequence, row.InputProof.Event), nil
 	}
@@ -552,5 +563,9 @@ func (op *snajpagentMemberDirect) lookup(ctx context.Context, delivery snajpagen
 	if err != nil {
 		return unknown, err
 	}
-	return delivery.retain(ctx, &row, request, saved, observed)
+	result, err := delivery.retain(ctx, &row, request, saved, observed)
+	// The marker requires a terminal receipt retained under this attempt.
+	// A saved unissued claim has no such receipt.
+	op.refusal = err == nil && row.InputProof.State == inputdelivery.ManagedProofRefused
+	return result, err
 }
