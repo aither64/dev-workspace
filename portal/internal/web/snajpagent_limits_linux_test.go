@@ -138,13 +138,18 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 		{Name: "fixture-web", Project: "fixture-web", Branch: "fixture"},
 	}
 	browser := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		currentScope := scope
+		if r.Header.Get("X-Fixture-Repository-Grant") == "renewed" {
+			currentScope = strings.Repeat("c", 64)
+		}
 		switch r.URL.Path {
 		case "/sidebar-fixture/":
 			s.render(w, "session", pageData{
 				Session: &session.Summary{Manifest: session.Manifest{Slug: "sidebar-fixture", Sensitive: true}},
 				BaseURL: "https://workspace.example", SessionBackend: "snajpagent", ProtectedLead: true,
 				ProtectedPaging: true, ProtectedTurns: true, ProtectedNavigation: true, ProtectedTeam: true, TeamOperatorScope: teamScope,
-				ConversationScope: scope, TeamCount: countSnapshot{Known: true, Value: 2},
+				ConversationScope: currentScope, ProtectedContinuity: strings.Repeat("d", 64),
+				TeamCount:       countSnapshot{Known: true, Value: 2},
 				RepositoryCount: countSnapshot{Known: true, Value: len(repositories)},
 				Repositories:    s.repository.Skeleton("sidebar-fixture", repositories, false),
 				TeamView:        &teamManagementView{RosterRevision: 1, Rows: []teamMemberView{{Address: "lead"}}},
@@ -170,7 +175,7 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 			"/api/sessions/sidebar-codex-fixture/repository-states", "/api/sessions/sidebar-codex-fixture/repository-histories":
 			s.writeJSON(w, http.StatusOK, map[string]any{"repositories": []any{}})
 		case "/api/sessions/sidebar-fixture/provider-limits", "/api/sessions/sidebar-fixture/details":
-			if r.Method != http.MethodGet || r.Header.Get(snajpagentConversationScopeHeader) != scope {
+			if r.Method != http.MethodGet || r.Header.Get(snajpagentConversationScopeHeader) != currentScope {
 				http.NotFound(w, r)
 				return
 			}
@@ -184,7 +189,7 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 				return
 			}
 			if r.URL.RawQuery == "section=repository-count" {
-				count, responseScope := countSnapshot{Known: true, Value: 3}, scope
+				count, responseScope := countSnapshot{Known: true, Value: 3}, currentScope
 				switch r.Header.Get("X-Fixture-Repository-Count") {
 				case "added":
 					count.Value = 4
@@ -223,7 +228,7 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 				http.Error(w, "fixture render failed", http.StatusInternalServerError)
 				return
 			}
-			s.writeJSON(w, http.StatusOK, map[string]any{"conversationScope": scope,
+			s.writeJSON(w, http.StatusOK, map[string]any{"conversationScope": currentScope,
 				"repositoriesHTML": list.String(), "repositoryCount": len(current)})
 		case "/api/sessions/sidebar-fixture/team-stats":
 			if r.Method != http.MethodGet || r.URL.RawQuery != "roster=1" || r.Header.Get(SnajpagentTeamScopeHeader) != teamScope {

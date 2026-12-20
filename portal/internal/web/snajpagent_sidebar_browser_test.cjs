@@ -183,6 +183,134 @@ const {chromium, expect} = require("@playwright/test");
     assert.equal(readCount("/api/sessions/sidebar-codex-fixture/details?section=repository-count"), 0);
     await instantCards("Codex", "/api/sessions/sidebar-codex-fixture/details", true);
     console.log("Both backends painted real cards without waiting for details or the review module. Fresh Snajpagent entries used zero list GETs.");
+
+    const repositoryPanel = page.locator("#repositories");
+    const card = repositoryPanel.locator("[data-repository-name=fixture-app]");
+    const comparison = repositoryPanel.locator(".repository-comparison");
+    const oldGrant = "a".repeat(64), newGrant = "c".repeat(64);
+    const head = "b".repeat(40);
+    const pair = {base: head, head, baseLabel: "Fixture base"};
+    const posts = [], reads = [], snapshots = new Map();
+    const historyGate = Promise.withResolvers(), summaryGate = Promise.withResolvers();
+    const captureGate = Promise.withResolvers();
+    let holdCapture = false, retireCapture = false, renewed = false;
+    await page.route("**/static/review-editor.js", route => route.fulfill({contentType: "text/javascript", body: `
+      export function createReviewEditor({parent, before, after}) {
+        const preview = document.createElement("pre");
+        preview.textContent = before + " → " + after;
+        parent.append(preview);
+        return {ready: Promise.resolve(), destroy() { preview.remove(); }};
+      }
+    `}));
+    await page.route("**/sidebar-fixture/repository-history?*", async route => {
+      await historyGate.promise;
+      await route.fulfill({json: {pair, snapshot: "f".repeat(32), review: "e".repeat(32), summaryDeferred: true,
+        history: {page: 0, hasMore: false, commits: [{id: "first", sha: head, subject: "Fixture commit"}]}}}).catch(() => {});
+    });
+    await page.route("**/sidebar-fixture/repository-summary?*", async route => {
+      await summaryGate.promise;
+      await route.fulfill({json: {commitCount: 1, stats: {files: 1, additions: 1, deletions: 1}}}).catch(() => {});
+    });
+    await page.route("**/sidebar-fixture/repository-comparison?*", async route => {
+      const request = route.request(), params = new URL(request.url()).searchParams;
+      const grant = request.headers()["x-workspace-conversation-scope"];
+      assert.equal(grant, renewed ? newGrant : oldGrant);
+      if (request.method() === "GET") {
+        const snapshot = params.get("snapshot");
+        reads.push(snapshot);
+        assert(snapshots.has(snapshot));
+        return route.fulfill({json: snapshots.get(snapshot)});
+      }
+      assert.equal(request.method(), "POST");
+      const {kind} = request.postDataJSON();
+      assert.deepEqual(request.postDataJSON(), {kind});
+      assert(["staged", "unstaged"].includes(kind));
+      posts.push({kind, grant});
+      if (retireCapture) {
+        return route.fulfill({status: 404, json: {code: "conversation_scope_retired", error: "Session navigation is unavailable."}});
+      }
+      const snapshot = posts.length.toString(16).padStart(32, "0");
+      const file = {id: "fixture-file", path: kind + ".txt", status: "M", oldMode: "100644", newMode: "100644",
+        additions: 1, deletions: 1};
+      const before = kind === "staged" ? "HEAD fixture" : "index fixture";
+      const after = kind === "staged" ? "index fixture" : "worktree fixture";
+      const reply = {snapshot, kind, ephemeral: true, review: "", pair, sourceHead: head, capturedAt: "2026-09-30T12:00:00Z",
+        stats: {files: 1, additions: 1, deletions: 1}, files: [file], preview: {file: file.id, content: {
+          before: {kind: "file", text: before}, after: {kind: "file", text: after}, diff: {changes: []},
+        }}};
+      snapshots.set(snapshot, reply);
+      if (holdCapture) await captureGate.promise;
+      await route.fulfill({json: reply}).catch(error => { if (!holdCapture) throw error; });
+    });
+    const clickCapture = kind => card.locator(`[data-review-worktree="${kind}"]`).click();
+    const mountedTitle = kind => comparison.getByRole("heading", {name: `fixture-app · ${kind === "staged" ? "Staged" : "Unstaged"} changes`, exact: true});
+    const comparisonRequest = request => new URL(request.url()).pathname === "/api/sessions/sidebar-fixture/repository-comparison";
+    try {
+      const historyStarted = page.waitForRequest("**/sidebar-fixture/repository-history?*");
+      await page.goto(`${process.argv[2]}/sidebar-fixture/?tab=repositories&layout=unified#repositories`);
+      await historyStarted;
+      await expect(card).toBeVisible();
+      await clickCapture("staged");
+      await expect(mountedTitle("staged")).toBeVisible();
+      await expect(comparison.locator(".repository-file-path")).toHaveText("staged.txt");
+      await expect(comparison.locator(".repository-editor pre")).toHaveText("HEAD fixture → index fixture");
+      assert.equal(reads.length, 0, "a current POST response already contains the comparison");
+      await page.goBack();
+      await expect(card).toBeVisible();
+      const summaryStarted = page.waitForRequest("**/sidebar-fixture/repository-summary?*");
+      historyGate.resolve();
+      await summaryStarted;
+      await clickCapture("unstaged");
+      await expect(mountedTitle("unstaged")).toBeVisible();
+      await expect(comparison.locator(".repository-file-path")).toHaveText("unstaged.txt");
+      await expect(comparison.locator(".repository-editor pre")).toHaveText("index fixture → worktree fixture");
+      assert.equal(reads.length, 0);
+      await comparison.getByRole("button", {name: "Split", exact: true}).click();
+      await expect(page).toHaveURL(/[?&]layout=split/);
+      assert.equal(reads.length, 0);
+      assert.deepEqual(posts, [{kind: "staged", grant: oldGrant}, {kind: "unstaged", grant: oldGrant}]);
+      await page.reload();
+      await expect(mountedTitle("unstaged")).toBeVisible();
+      assert.deepEqual(reads, ["2".padStart(32, "0")]);
+      assert.equal(posts.length, 2, "reloading an authorized snapshot must not recapture it");
+      await comparison.getByRole("button", {name: "← Repositories", exact: true}).click();
+
+      holdCapture = true;
+      const started = page.waitForRequest(request => comparisonRequest(request) && request.method() === "POST");
+      await clickCapture("staged");
+      await started;
+      const lateReply = page.waitForResponse(reply => comparisonRequest(reply.request()) && reply.request().method() === "POST");
+      await page.evaluate(() => {
+        history.pushState(null, "", "?tab=repositories&layout=unified#repositories");
+        dispatchEvent(new PopStateEvent("popstate"));
+      });
+      captureGate.resolve();
+      assert.equal((await lateReply).status(), 200);
+      holdCapture = false;
+      await expect(card.getByRole("button", {name: "Staged changes", exact: true})).toBeEnabled();
+      await expect(card).toBeVisible();
+      await expect(comparison).toBeHidden();
+      assert.equal(new URL(page.url()).searchParams.has("snapshot"), false);
+      await expect(repositoryPanel.locator("[data-worktree-capture-error]")).toHaveCount(0);
+
+      retireCapture = true;
+      await page.evaluate(() => { window.fixtureBeforeRepositoryRegrant = true; });
+      await page.setExtraHTTPHeaders({"X-Fixture-Repository-Grant": "renewed"});
+      await clickCapture("unstaged");
+      await expect(page.locator("body")).toHaveAttribute("data-conversation-scope", newGrant);
+      renewed = true;
+      retireCapture = false;
+      assert.equal(await page.evaluate(() => window.fixtureBeforeRepositoryRegrant), true);
+      await expect(card).toBeVisible();
+      assert.deepEqual(posts.slice(2), [{kind: "staged", grant: oldGrant}, {kind: "unstaged", grant: oldGrant}]);
+      await clickCapture("unstaged");
+      await expect(mountedTitle("unstaged")).toBeVisible();
+      assert.deepEqual(posts.at(-1), {kind: "unstaged", grant: newGrant});
+      assert.equal(posts.length, 5);
+      assert.equal(reads.length, 1, "only reopening should fetch an already-selected snapshot");
+    } finally {
+      historyGate.resolve(); summaryGate.resolve(); captureGate.resolve();
+    }
   } finally {
     await browser.close();
   }

@@ -126,7 +126,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     finally { clearTimeout(timer); reads.delete(abort); options.signal?.removeEventListener("abort", cancel); }
   };
   let active = null, sequence = 0, checking = false, destroyed = false;
-  let opening = null;
+  let opening = null, capturing = false;
   let route = reviewRoute(location.href, readMode());
   const historyQueue = new Set();
   let historyScheduled = false, historyJobs = 0;
@@ -304,13 +304,27 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     finally { loadingHistory(state, false); }
   };
   const captureWorktree = async (state, kind) => {
+    if (capturing || paused || destroyed || document.hidden || !element.classList.contains("active")) return;
+    capturing = true;
+    const source = route, generation = readGeneration, ticket = sequence, href = location.href;
+    const isCurrent = () => !destroyed && !paused && !document.hidden && element.classList.contains("active") &&
+      readGeneration === generation && sequence === ticket && route === source && location.href === href &&
+      states.get(state.id) === state;
     const controls = [...state.card.querySelectorAll("[data-review-worktree]")];
     state.card.querySelector("[data-worktree-capture-error]")?.remove();
     controls.forEach(control => { control.disabled = true; });
     try {
       const payload = await read(url("comparison", state.id), {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({kind})});
-      navigate({repository: state.id, snapshot: payload.snapshot, kind, view: "diff", layout: readMode()});
+      if (!isCurrent()) return;
+      if (payload?.ephemeral !== true || payload.kind !== kind || typeof payload.snapshot !== "string" ||
+          !/^[0-9a-f]{32}$/.test(payload.snapshot) || !payload.pair || !payload.stats ||
+          !(payload.files === null || Array.isArray(payload.files))) {
+        throw new Error("Invalid worktree comparison.");
+      }
+      setRoute({repository: state.id, snapshot: payload.snapshot, review: "", commit: "", kind, view: "diff", layout: source.layout});
+      void openComparison(state, null, payload);
     } catch (error) {
+      if (!isCurrent()) return;
       if (review.hidden) {
         const notice = node("p", "notice warning", error.message);
         notice.dataset.worktreeCaptureError = "";
@@ -323,7 +337,10 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
         review.prepend(notice);
       }
     }
-    finally { controls.forEach(control => { control.disabled = false; }); }
+    finally {
+      capturing = false;
+      controls.forEach(control => { control.disabled = false; });
+    }
   };
   const flushHistories = () => {
     historyScheduled = false;
@@ -680,7 +697,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
       title.append(identity);
     }
   };
-  const openComparison = async (state, hint = null) => {
+  const openComparison = async (state, hint = null, captured = null) => {
     const ticket = ++sequence;
     destroyEditors(); active = null;
     const requested = {...route};
@@ -690,7 +707,7 @@ export function mount({slug, nonce, element, createCopyButton, requestReview = r
     initialTitle.append(node("h2", "", comparisonTitle(state, hint)));
     review.replaceChildren(button("← Repositories", () => closeReview()), initialTitle, node("p", "muted", "Loading comparison…"));
     try {
-      const payload = await read(url("comparison", state.id, {review: requested.review, snapshot: requested.snapshot, commit: requested.commit, file: requested.file}), {signal: abort.signal});
+      const payload = captured ?? await read(url("comparison", state.id, {review: requested.review, snapshot: requested.snapshot, commit: requested.commit, file: requested.file}), {signal: abort.signal});
       if (ticket !== sequence || destroyed) return;
       const files = payload.files ?? [];
       if (!Array.isArray(files)) throw new Error("Invalid comparison files.");
