@@ -7,7 +7,7 @@
   <meta name="style-nonce" content="{{.StyleNonce}}">
   {{if .ProtectedContinuity}}<meta name="protected-conversation-binding" content="{{.ProtectedContinuity}}" data-scope="{{.ConversationScope}}"{{if .ProtectedOriginalPrevious}} data-original-previous-primary{{end}}>{{end}}
   <title>{{.Session.Slug}} · Workspace</title>
-  <link rel="stylesheet" href="/codex/assets/conversation.css?v=13">
+  <link rel="stylesheet" href="/codex/assets/conversation.css?v=14">
   <link rel="stylesheet" href="/static/style.css?v=157">
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
@@ -304,7 +304,7 @@
   {{template "session-goal-dialog" .}}
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
-  <script src="/static/app.js?v=168" defer></script>
+  <script src="/static/app.js?v=170" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>

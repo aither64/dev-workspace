@@ -179,7 +179,11 @@ goals, accounting and existing creation/recovery receipts.
 
 ## Managed snajpagent leads
 
-The Goals dialog can show multiple goals on a compatible managed lead.
+Open **Goals** to see each objective and its status. Select an objective to
+view its details and controls. On a compatible managed lead, the dialog opens
+the only active goal when the first page contains the complete list. If the
+only unfinished goal is paused or blocked, it opens that goal instead.
+Select **Next** for more goals.
 Access to goal wording, goal changes and automatic settings is granted
 separately. Editing requires all three permissions and the complete original
 objective from the current goal revision. Usage and time cover the lead's
