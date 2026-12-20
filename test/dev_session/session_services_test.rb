@@ -1037,6 +1037,33 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_session_services_registration_preserves_private_directory_metadata_and_repairs_mode
+    [0o700, 0o750].each do |mode|
+      with_snajpagent_services_fixture do |runner, manager, workspace, slug|
+        directory = File.dirname(services_files(runner, slug).fetch(:marker))
+        FileUtils.mkdir_p(directory)
+        File.chmod(mode, directory)
+        before = File.stat(directory)
+        # Sample before Tempfile creates an entry and changes directory ctime.
+        sleep 0.02
+        observed = nil
+        before_write = TracePoint.new(:call) do |call|
+          if call.defined_class == Tempfile && call.method_id == :initialize
+            observed ||= File.stat(directory)
+          end
+        end
+        before_write.enable(target_thread: Thread.current) { launch_service(runner, workspace, slug) }
+        assert_equal 0o700, observed.mode & 0o777
+        if mode == 0o700
+          assert_equal before.ctime, observed.ctime
+        else
+          refute_equal before.ctime, observed.ctime
+        end
+        assert_equal 1, manager.calls.count { |argv| argv.first == 'systemd-run' }
+      end
+    end
+  end
+
   def test_session_services_initialization_interruption_retries_the_same_intent_before_launch
     with_services_fixture do |runner, manager, workspace, slug|
       store = runner.session_services(slug)

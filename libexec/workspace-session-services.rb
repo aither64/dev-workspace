@@ -726,8 +726,10 @@ module WorkspaceSessionServices
       end
       FileUtils.mkdir_p(parent, mode: 0o700)
       raise Error, 'service state directory is a symlink' unless File.realpath(parent) == parent
-      raise Error, 'service state directory has another owner' unless File.stat(parent).uid == Process.euid
-      File.chmod(0o700, parent)
+      stat = File.stat(parent)
+      raise Error, 'service state directory has another owner' unless stat.uid == Process.euid
+      # Reapplying the same mode emits an attribute event on a watched directory.
+      File.chmod(0o700, parent) unless (stat.mode & 0o7777) == 0o700
       missing.reverse_each { |directory| fsync_directory(File.dirname(directory)) }
       file = Tempfile.new(['.session-services-', '.tmp'], parent)
       begin
