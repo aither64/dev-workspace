@@ -5785,8 +5785,8 @@
     function openMember(address, memberScope) {
       if (retired || (address !== "lead" && (!memberScope || memberScopes.get(address) !== memberScope))) return;
       const target = new URL(browser.location.href);
-      if (address === "lead") target.searchParams.delete("member");
-      else target.searchParams.set("member", address);
+      target.search = "";
+      if (address !== "lead") target.searchParams.set("member", address);
       target.hash = "codex";
       if (target.href !== browser.location.href) browser.history.pushState(null, "", target.href);
       selectSection();

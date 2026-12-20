@@ -3346,24 +3346,35 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
         return route.fulfill({json: {member: "implementer0", transcript: {threadId: scope,
           status: "unknown", entries: [], hasOlder: false, olderCursor: null}}});
       });
-      const target = `${baseURL}/${protectedSlug}/?member=implementer0#codex`;
+      const sessionURL = `${baseURL}/${protectedSlug}/`;
+      const target = `${sessionURL}?member=implementer0#codex`;
       const picker = page.locator("#codex-member");
-      const checkLanding = async navigate => {
-        const pending = page.waitForRequest(path);
-        const response = await navigate();
-        assert.equal(response.status(), 200);
+      const checkMember = async pending => {
         await expect(picker).toHaveValue("implementer0");
         const optionScope = await picker.locator('option[value="implementer0"]').getAttribute("data-member-scope");
         assert.match(optionScope, /^[a-f0-9]{64}$/);
         const request = await pending;
+        assert.ok(request, "Expected selected member History request");
         assert.equal(request.method(), "GET");
         assert.equal(request.headers()["x-workspace-conversation-scope"], optionScope);
         assert.notEqual(optionScope, await page.locator("body").getAttribute("data-conversation-scope"));
       };
-      await checkLanding(() => page.goto(target));
-      await checkLanding(() => page.reload());
+      assert.equal((await page.goto(`${sessionURL}?tab=files`)).status(), 200);
+      await expect(page.locator('[data-session-tab="files"]')).toHaveAttribute("aria-selected", "true");
+      await page.locator('[data-session-tab="codex"]').click();
+      await expect(page).toHaveURL(`${sessionURL}?tab=files#codex`);
+      await Promise.all([
+        checkMember(page.waitForRequest(path)),
+        picker.selectOption("implementer0"),
+      ]);
+      const pickedURL = page.url();
+      const reloadRequest = page.waitForRequest(path).catch(() => null);
+      const reloaded = await page.reload();
+      assert.equal(reloaded.status(), 200, `Reloading picker URL ${pickedURL}`);
+      assert.equal(pickedURL, target);
+      await checkMember(reloadRequest);
       await picker.selectOption("lead");
-      await expect(page).toHaveURL(`${baseURL}/${protectedSlug}/#codex`);
+      await expect(page).toHaveURL(`${sessionURL}#codex`);
       assert.ok(scoped.length >= 2);
       return;
     }
