@@ -3077,8 +3077,9 @@ async function checkProtectedSendDeparture(page, baseURL, slug, scenario) {
     }, {once: true}));
     await page.goto(away);
     assert.equal(await page.evaluate(() => sessionStorage.getItem("fixture-departure-aborted")), "true");
-    acceptReply(first, "event/15/input_received");
-    offer = "e".repeat(64);
+    first.reply({status: 409, json: {code: "message_delivery_unknown", notSent: false}});
+    const renewedFrontier = "e".repeat(64);
+    offer = renewedFrontier;
     const held = holdReturn = Promise.withResolvers();
     try {
       await page.goto(url);
@@ -3095,7 +3096,26 @@ async function checkProtectedSendDeparture(page, baseURL, slug, scenario) {
     assert.equal(await page.evaluate(() => performance.getEntriesByType("navigation")[0].type), "navigate");
     await expect(card(secondText)).toHaveAttribute("data-receipt-state", "waiting");
     assert.equal(await card(secondText).evaluate(row => row.inert), false);
-    assert.equal(calls.length, 1, "fresh navigation cannot adopt the earlier Send or queue");
+    const renewalReply = (lookup, proof) => {
+      assert.deepEqual(lookup.body, {...first.body, retry: true});
+      assert.equal(lookup.selection, first.selection);
+      assert.equal(lookup.renewal, "1");
+      lookup.reply({status: 503, headers: {"X-Workspace-Send-Renewal": proof},
+        json: {code: "message_not_sent", notSent: true, retryable: true}});
+    };
+    renewalReply(await next(1), "1");
+    renewalReply(await next(2), "direct");
+    const claimed = await next(3);
+    assert.deepEqual(claimed.body, first.body);
+    assert.equal(claimed.selection, renewedFrontier);
+    assert.equal(claimed.renewal, undefined);
+    const itemId = "event/15/input_received";
+    rows.push({itemId, kind: "userMessage", text: firstText});
+    acceptReply(claimed, itemId);
+    await expect(transcript).toHaveText(["Earlier input", firstText]);
+    await expect(card(firstText)).toHaveCount(0);
+    await expect(card(secondText)).toHaveCount(1);
+    assert.equal(calls.length, 4, "only the saved Direct with exact proof can issue on return");
     assert.deepEqual(await order(), waiting);
     return;
   }
