@@ -184,6 +184,16 @@ let
       wholeFork = true;
       wholeForkDirectV1 = true;
     };
+    "971f0d543f2f57be5fece21a7ee12e5d96af6906" = {
+      sha256 = "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1";
+      testStoreSHA256 = "4facf8f4e1c8580142b46b18188170c750d4febcd70c46f8646e460cf9dd9b59";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+    };
   };
   nativeProof =
     if managedSessionPackage == null then { }
