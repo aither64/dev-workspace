@@ -18,8 +18,10 @@
   const protectedProvisionalInput = Symbol("protectedProvisionalInput");
   const protectedHistoryMarkdown = Symbol("protectedHistoryMarkdown");
   const protectedHistoryRetry = Symbol("protectedHistoryRetry");
+  const protectedSendRenewal = Symbol("protectedSendRenewal");
+  const protectedWaitingOwner = Symbol("protectedWaitingOwner");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
-  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readOrdinaryEvent, readInputEvent, readQueueSequences, readStopFrontier, readComposerFrontiers, readControllerAttached, readTurnCounts, readControllerBusy, readHistoryProjection, expectedStatus, ...options} = {}) => {
+  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readOrdinaryEvent, readInputEvent, readQueueSequences, readStopFrontier, readComposerFrontiers, readControllerAttached, readTurnCounts, readControllerBusy, readSendRenewal, readHistoryProjection, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     const response = await fetchRequest(path, {
@@ -39,6 +41,7 @@
     options.signal?.throwIfAborted();
     if (!response.ok) { const error = new Error(data.error || `Request failed (${response.status})`); error.status = response.status; error.code = data.code; error.currentTarget = data.currentTarget; error.receiptId = data.receiptId; error.notSent = data.notSent === true; error.retryable = typeof data.retryable === "boolean" ? data.retryable : undefined; error.pending = data.pending === true; error.clientUserMessageId = data.clientUserMessageId; error.delivery = data.delivery; error.stop = data.stop;
       if (readControllerBusy) error.controllerBusy = response.headers.get("X-Workspace-Controller-Busy") === "1";
+      if (readSendRenewal) error[protectedSendRenewal] = response.headers.get("X-Workspace-Send-Renewal") === "1";
       if (readHistoryProjection && response.status === 503) {
         error[protectedHistoryRetry] = response.headers.get("X-Workspace-History-Retry") === "1";
       }
@@ -465,7 +468,7 @@
     (entry.delivery === "steer" ? "Waiting for Pi to accept the steer." : "Waiting for Pi to accept the follow-up.") : "";
   // This tab owns dispatch order; the existing send/queue records still own
   // retry identity. Persist uncertainty before HTTP so reload never replays it.
-  const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, reconcile = entry => entry, backend = "codex", limit = 20, promote, validateWaiting, selectWaitingIndex}) => {
+  const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, reconcile = entry => entry, backend = "codex", limit = 20, promote, validateWaiting, selectWaitingIndex, bindWaiting = entry => entry}) => {
     let entries = [], active = false, activeID = null, paused = false, storageError = null;
     const confirmed = new Map();
     const fresh = new Set();
@@ -491,11 +494,17 @@
               !Array.isArray(entry.attachmentIds) || entry.attachmentIds.some(id => typeof id !== "string")) ||
             new Set(record.entries.map(entry => entry.id)).size !== record.entries.length) throw new Error("Invalid saved message order");
         if (validateWaiting && record.entries.some(entry => !validateWaiting(entry))) throw new Error("Invalid saved message order");
-        entries = record.entries.map(entry => backend === "pi" && isTerminalPiSend(entry) ? {...entry, state: "failed"} : entry);
+        const owners = promote ? record.waitingOwners : undefined;
+        if (owners !== undefined && (!owners || Array.isArray(owners) || typeof owners !== "object" ||
+            Object.entries(owners).some(([id, owner]) => !record.entries.some(entry => entry.id === id) ||
+              typeof owner !== "string" || !/^[0-9a-f]{64}$/.test(owner)))) throw new Error("Invalid saved message owners");
+        entries = record.entries.map(entry => backend === "pi" && isTerminalPiSend(entry) ? {...entry, state: "failed"} :
+          owners && Object.hasOwn(owners, entry.id) ? {...entry, [protectedWaitingOwner]: owners[entry.id]} : entry);
       }
     } catch (error) { storageError = error; }
     const persist = next => {
-      const value = JSON.stringify({schema: 1, entries: next});
+      const owners = promote ? next.filter(entry => entry[protectedWaitingOwner]).map(entry => [entry.id, entry[protectedWaitingOwner]]) : [];
+      const value = JSON.stringify({schema: 1, entries: next, ...(owners.length ? {waitingOwners: Object.fromEntries(owners)} : {})});
       try {
         if (promote && storage.getItem(key) !== savedOrder) throw new Error("Saved message order changed");
         storage.setItem(key, value);
@@ -539,17 +548,18 @@
         active = true; activeID = original.id;
         try {
           if (storage.getItem(key) !== savedOrder) throw new Error("Saved message order changed");
-          // A saved issue can overlap only the first waiting UUID on reload.
-          if (index > 0) persist([original, ...entries.slice(0, index), ...entries.slice(index + 1)]);
-          const issued = promote(original, () => {
+          const waiting = bindWaiting(original);
+          // A saved issue can overlap only the exact first waiting UUID on reload.
+          if (index > 0 || waiting !== original) persist([waiting, ...entries.slice(0, index), ...entries.slice(index + 1)]);
+          const issued = promote(waiting, () => {
             persist(entries.slice(1));
             fresh.delete(original.id);
             publish();
           });
           await send(issued, () => {
             if (entries.length >= limit || entries.some(entry => entry.id === original.id)) throw new Error("Message order changed");
-            persist([original, ...entries]);
-          });
+            persist([waiting, ...entries]);
+          }, waiting);
         } catch (error) {
           storageError = error;
           failed?.(error, original);
@@ -2159,7 +2169,7 @@
       },
       ...(direct ? {message(attempt, retry, signal) {
         return readOrSend("message", signal, {
-          method: "POST", expectedStatus: 202, readControllerBusy: !retry, readOrdinaryEvent: true, readInputEvent: true,
+          method: "POST", expectedStatus: 202, readControllerBusy: !retry, readSendRenewal: !retry, readOrdinaryEvent: true, readInputEvent: true,
           headers: {"X-Workspace-Send-Frontier": attempt.selection,
             ...(attempt.ordinary ? {"X-Workspace-Ordinary-Send": "1"} : {})},
           body: JSON.stringify({message: attempt.message, clientUserMessageId: attempt.id, retry,
@@ -2259,7 +2269,11 @@
     let storage;
     try { storage = browser.sessionStorage; } catch (_) {}
     const leadKey = key;
-    const token = value => /^[0-9a-f]{64}$/.test(value || "");
+    const token = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+    const binding = () => page.querySelector?.('meta[name="protected-conversation-binding"]');
+    const owner = binding()?.content;
+    const admittedOwner = () => token(owner) && binding()?.content === owner ? owner : "";
+    const reloadedTab = !browser.opener && browser.performance?.getEntriesByType("navigation")[0]?.type === "reload";
     const turnID = value => /^[0-9a-f]{32}$/.test(value || "");
     const decode = (target, value) => {
       if (!token(value?.selection) || !validText(value?.message) || !validFiles(value.attachmentIds)) return null;
@@ -2327,14 +2341,27 @@
         ordinary ? {ordinary: true, selection: ordinary} : selection ? {selection} : null;
       return {send, queue: !ordinary && offers.followUp ? {delivery: "followUp", selection: offers.followUp} : null};
     };
+    const sameMode = (entry, offer) => entry.ordinary === offer.ordinary && entry.delivery === offer.delivery && entry.turn === offer.turn;
+    const plainLead = entry => target.key === leadKey && entry.action === "send" && !entry.ordinary &&
+      !entry.message.startsWith("/") && !entry.attachmentIds?.length;
+    const automaticWaiting = entry => {
+      if (!plainLead(entry) || !admittedOwner()) return false;
+      const savedOwner = entry[protectedWaitingOwner];
+      return savedOwner ? savedOwner === owner && (reloadedTab || target.ownedWaiting.has(entry.id)) :
+        reloadedTab && !entry.delivery && binding()?.hasAttribute("data-original-previous-primary");
+    };
+    const eligibleWaiting = entry => target.fresh.has(entry.id) || automaticWaiting(entry);
+    const canBindMode = entry => target.gestures.has(entry.id) &&
+      (target.renewal?.id !== entry.id || target.renewal.rebind);
     const selectionFor = entry => {
       const offer = liveActions()[entry.action];
-      if (!token(offer?.selection) || entry.ordinary !== offer.ordinary || entry.delivery !== offer.delivery || entry.turn !== offer.turn ||
+      if (!token(offer?.selection) || (!sameMode(entry, offer) && !(canBindMode(entry) && !offer.ordinary)) ||
           entry.delivery !== "followUp" && !inputReady() ||
-          target.renewal?.id === entry.id && target.renewal.selection === offer.selection) return "";
+          target.renewal?.id === entry.id && (target.renewal.capped || Date.now() < target.renewal.notBefore ||
+            !target.renewal.proved && target.renewal.selection === offer.selection)) return "";
       return offer.selection;
     };
-    const supersededSteer = (entry, offer) => entry.delivery === "steer" && token(offer?.selection) &&
+    const supersededSteer = (entry, offer) => entry.delivery === "steer" && !canBindMode(entry) && token(offer?.selection) &&
       (offer.delivery === "steer" ? entry.turn !== offer.turn : inputReady());
     const load = state => {
       const legacy = state.legacy?.load(), issued = state.issued?.load(), accepted = state.delivered?.load();
@@ -2367,7 +2394,8 @@
       decode: (_id, value) => decode(key, value)});
     const openTarget = (key, client) => {
       const state = {key, client, cut: null, visible: new Map(), known: new Map(), visibleOrigins: new Map(), knownOrigins: new Map(),
-        caption: "", queue: new Set(), previews: [], previewReadable: true, status: new Map(), fresh: new Set()};
+        caption: "", queue: new Set(), previews: [], previewReadable: true, status: new Map(), fresh: new Set(),
+        gestures: new Set(), ownedWaiting: new Set()};
       target = state;
       if (!key) { state.attempts = []; return state; }
       const prefix = `workspace-portal.protected-direct.${key}`;
@@ -2384,11 +2412,17 @@
           const offer = liveActions().send;
           // A current capture with a temporarily missing offer or a pending
           // renewal still owns its place. Only inert or superseded rows yield.
-          return entries.findIndex(entry => state.renewal?.id === entry.id ||
-            state.fresh.has(entry.id) && !supersededSteer(entry, offer));
+          return entries.findIndex(entry => state.renewal?.id === entry.id ? !state.renewal.capped :
+            eligibleWaiting(entry) && !supersededSteer(entry, offer));
         },
         canDispatch: entry => target === state && !blocked && !active && currentScope() && ownsScope() &&
-          state.fresh.has(entry.id) && Boolean(selectionFor(entry)),
+          eligibleWaiting(entry) && Boolean(selectionFor(entry)),
+        bindWaiting(entry) {
+          const offer = liveActions()[entry.action];
+          if (sameMode(entry, offer)) return entry;
+          const {delivery, turn, ...waiting} = entry;
+          return {...waiting, ...(offer.delivery ? {delivery: offer.delivery, turn: offer.turn} : {})};
+        },
         promote(entry, removeWaiting) {
           const {id, message, ordinary, delivery, turn} = entry;
           const selection = selectionFor(entry);
@@ -2400,7 +2434,7 @@
           state.fresh.delete(id);
           return original;
         },
-        send: (original, restoreWaiting) => execute(state, original, false, restoreWaiting),
+        send: (original, restoreWaiting, waiting) => execute(state, original, false, restoreWaiting, draftGeneration, waiting),
         changed: () => { if (target === state) update(); },
         failed: () => { if (target === state) { failStorage(); state.attempts = load(state)?.attempts; } },
       });
@@ -2566,11 +2600,15 @@
           const superseded = supersededSteer(entry, offer);
           const drop = {name: "Drop message", disabled: blocked || !current, run: () => {
             try {
-              if (target === state && currentScope() && ownsScope() && !blocked && state.dispatch.dropWaiting(entry.id)) state.fresh.delete(entry.id);
+              if (target === state && currentScope() && ownsScope() && !blocked && state.dispatch.dropWaiting(entry.id)) {
+                state.fresh.delete(entry.id);
+                state.gestures.delete(entry.id);
+                state.ownedWaiting.delete(entry.id);
+              }
             } catch (_) { failStorage(); update(); }
           }};
           const controls = [drop];
-          if (index === 0 && !state.fresh.has(entry.id) && !superseded) {
+          if (index === 0 && !eligibleWaiting(entry) && !plainLead(entry) && !superseded) {
             controls.unshift({name: "Resume sending", disabled: blocked || !current, run: () => {
               if (target !== state || !currentScope() || !ownsScope() || blocked || state.dispatch.entries[0]?.id !== entry.id) return;
               state.fresh.add(entry.id);
@@ -2622,7 +2660,7 @@
     };
     const pause = () => {
       submissions.pause(); submissions.resume();
-      target.fresh.clear();
+      target.fresh.clear(); target.gestures.clear();
       lastActions = {};
       if (!ownsScope()) { uploads?.destroy(); uploads = null; clearPreviews(); }
       update();
@@ -2633,7 +2671,7 @@
         target.previews.find(row => row.id === id && !row.anchor)?.original;
       if (original) void execute(target, original, true);
     };
-    const execute = async (state, original, retry = false, restoreWaiting, generation = draftGeneration) => {
+    const execute = async (state, original, retry = false, restoreWaiting, generation = draftGeneration, waiting) => {
       const saved = load(state);
       const accepted = saved?.accepted.find(row => row.id === original.id);
       if (!saved || !same(accepted?.original ?? saved.attempts.find(entry => entry.id === original.id), original) || accepted && !retry) {
@@ -2708,8 +2746,10 @@
         if (!current()) return;
         if ([401, 403, 404].includes(error.status)) clearPreviews();
         if (!read.signal.aborted && error.status === 503 && error.code === "message_not_sent" && error.notSent === true && !error.pending) {
-          if (restoreWaiting && state.key === leadKey && error.retryable === true &&
-              !original.ordinary && !original.delivery && !original.message.startsWith("/")) {
+          const gesture = state.gestures.has(original.id);
+          const proved = error[protectedSendRenewal] === true && waiting && plainLead(waiting) && (gesture || automaticWaiting(waiting));
+          const sameModeRenewal = !error[protectedSendRenewal] && !original.ordinary && !original.delivery && !original.message.startsWith("/");
+          if (restoreWaiting && state.key === leadKey && error.retryable === true && (proved || sameModeRenewal)) {
             consume();
             const saved = load(state);
             if (!saved || !same(saved.attempts.find(entry => entry.id === original.id), original)) { failStorage(); return; }
@@ -2718,8 +2758,12 @@
             restoreWaiting();
             if (!removeIssue(state, saved.legacy, original.id)) { failStorage(); return; }
             state.attempts = saved.attempts.filter(entry => entry.id !== original.id);
-            if (state.renewal?.id !== original.id) state.fresh.add(original.id);
-            state.renewal = {id: original.id, selection: original.selection};
+            const subsequent = state.renewal?.id === original.id;
+            if (proved || !subsequent) state.fresh.add(original.id);
+            // Repeated no-issue responses use the existing observation cadence.
+            const notBefore = proved && subsequent ? Date.now() + refreshPolicy.activityActiveMs : 0;
+            state.renewal = {id: original.id, selection: original.selection, proved, notBefore,
+              rebind: proved && gesture, capped: !proved && subsequent};
           } else settle(error);
         } else if (!read.signal.aborted && error.status === 409 && error.code === "message_pending" && error.pending && !error.notSent &&
             error.clientUserMessageId === original.id && error.delivery === (original.delivery || "")) {
@@ -2734,6 +2778,10 @@
         const checkOriginal = refreshOffer && ambiguous && !blocked && !retry && state.key === leadKey &&
           !original.action && !original.plan && !original.ordinary && !original.attachmentIds?.length &&
           (!original.delivery || original.delivery === "steer");
+        if (!state.dispatch?.entries.some(entry => entry.id === original.id)) {
+          state.gestures.delete(original.id);
+          state.ownedWaiting.delete(original.id);
+        }
         read.finish();
         if (active === operation) active = null;
         // The original durable record remains authoritative across lost replies.
@@ -2780,8 +2828,14 @@
         } else {
           const {delivery, turn, ordinary} = offer;
           state.fresh.add(id);
-          if (!state.dispatch.capture({id, action: actionName, message: text,
-            ...(delivery ? {delivery, ...(turn ? {turn} : {})} : {}), ...(ordinary ? {ordinary} : {})})) return;
+          const entry = {id, action: actionName, message: text,
+            ...(delivery ? {delivery, ...(turn ? {turn} : {})} : {}), ...(ordinary ? {ordinary} : {})};
+          if (plainLead(entry)) {
+            state.gestures.add(id);
+            const verified = admittedOwner();
+            if (verified) { entry[protectedWaitingOwner] = verified; state.ownedWaiting.add(id); }
+          }
+          if (!state.dispatch.capture(entry)) return;
           state.capturedDraft = id;
           draftGeneration++;
           textarea.value = "";
@@ -2831,7 +2885,7 @@
       const initialDraft = target ? "" : textarea?.value || "";
       if (target) {
         if (target.key && textarea) drafts.set(target.key, textarea.value);
-        submissions.pause(); submissions.resume(); target.fresh.clear();
+        submissions.pause(); submissions.resume(); target.fresh.clear(); target.gestures.clear();
       }
       uploads?.destroy(); uploads = null;
       lastActions = {};

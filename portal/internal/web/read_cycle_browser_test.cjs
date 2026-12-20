@@ -32,7 +32,8 @@ test("protected composer checks the original delivery once and fences its result
   const message = "saved draft", turn = "c".repeat(32);
   const receipt = attempt => ({clientUserMessageId: id, turnId: attempt.turn || "", steered: Boolean(attempt.turn)});
   function mount({saved = null, visible = true, steer = false, values = new Map(), issued = new Map(), accepted = new Map(),
-    failPromotion = false, failAfterMove = false, failAccepted = false, failIssueRemoval = false, draft = saved ? "" : message} = {}) {
+    failPromotion = false, failAfterMove = false, failAccepted = false, failIssueRemoval = false, draft = saved ? "" : message,
+    binding, originalD = false, reload = false, opener = null} = {}) {
     const textarea = Object.assign(new EventTarget(), {maxLength: 100, value: draft});
     const form = Object.assign(new EventTarget(), {elements: {message: textarea}, querySelector: () => null});
     const check = new EventTarget(), send = new EventTarget();
@@ -51,7 +52,8 @@ test("protected composer checks the original delivery once and fences its result
       if (failAfterMove && key.endsWith(".order") && issued.has(id)) throw new Error("interrupted after moving the chosen head");
       values.set(key, value);
     }};
-    const browser = {sessionStorage, crypto: {randomUUID() { uuidCalls++; return id; }}};
+    const browser = {sessionStorage, opener, performance: {getEntriesByType: () => [{type: reload ? "reload" : "navigate"}]},
+      crypto: {randomUUID() { uuidCalls++; return id; }}};
     const legacy = {load: () => saved ? [structuredClone(saved)] : [], remove(value) { assert.equal(value, saved.id); saved = null; return true; }};
     const storeFor = (entries, cannotStore = false) => ({
       load: () => [...entries.values()].map(value => structuredClone(value)),
@@ -63,7 +65,8 @@ test("protected composer checks the original delivery once and fences its result
     });
     const store = storeFor(issued), delivered = storeFor(accepted, failAccepted);
     const assets = {createDurableAttemptStore: ({prefix}) => prefix?.endsWith(".accepted.") ? delivered : prefix ? store : legacy};
-    const page = {getElementById: name => nodes[name], querySelectorAll: selector =>
+    const page = {getElementById: name => nodes[name], querySelector: () => binding &&
+      {content: binding, hasAttribute: attribute => attribute === "data-original-previous-primary" && originalD}, querySelectorAll: selector =>
       selector === "[data-protected-queue-mutation], [data-protected-plan-mutation]" ? mutations : []};
     const composer = mountProtectedDirectComposer({page, browser, client, assets, key: scope,
       currentScope: () => visible && activeScope, ownsScope: () => activeScope, frontier: () => frontier,
@@ -166,6 +169,23 @@ test("protected composer checks the original delivery once and fences its result
   assert.deepEqual(JSON.parse(skippedOrder.get(orderKey)).entries, [inert]);
   restoredSkip.check.dispatchEvent(new Event("click"));
   assert.deepEqual(restoredSkip.requests[0].body, {message, clientUserMessageId: id, retry: true});
+
+  for (const [reload, originalD, opener, issuedFirst, count] of [
+    [true, true, null, false, 1], [true, false, null, false, 0], [false, true, {}, false, 0],
+    [true, true, {}, false, 0], [true, true, null, true, 0],
+  ]) {
+    const entry = {...inert, id, message};
+    const order = new Map([[orderKey, JSON.stringify({schema: 1, entries: [entry]})]]);
+    const issued = new Map(issuedFirst ? [[id, saved]] : []);
+    const existing = mount({values: order, issued, draft: "", binding: "f".repeat(64), reload, originalD, opener});
+    await tick();
+    assert.equal(existing.requests.length, count);
+    if (count) {
+      assert.deepEqual(existing.requests[0].body, {message, clientUserMessageId: id, retry: false});
+      existing.requests[0].resolve(receipt(saved));
+      await tick();
+    }
+  }
 
   const renewingOrder = new Map(), renewingIssues = new Map();
   const renewing = mount({values: renewingOrder, issued: renewingIssues, failIssueRemoval: true});

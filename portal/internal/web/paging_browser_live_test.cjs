@@ -375,7 +375,7 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
     [firstQueued, "followUp", false], [nextQueued, "followUp", false]]);
   assert.equal(new Set(calls.map(body => body.clientUserMessageId)).size, 6);
 
-  const beforeTurnChange = "Steer already in flight", repeated = "Same text in a later turn";
+  const beforeTurnChange = "Steer already in flight", repeated = "//Same pinned text in a later turn";
   await capture(beforeTurnChange, "Steer now");
   await expect.poll(() => burst.has(beforeTurnChange)).toBe(true);
   await capture(repeated, "Steer now");
@@ -1052,7 +1052,7 @@ async function checkProtectedRenewableSend(page, baseURL, slug) {
   const oldRead = Promise.withResolvers(), releaseOld = Promise.withResolvers();
   const submitted = Promise.withResolvers(), refuse = Promise.withResolvers();
   const calls = [], projection = {"X-Workspace-History-Projection": "public-v1"};
-  let frontier = firstSelector, holdRead = false, working = false;
+  let frontier = firstSelector, holdRead = false, working = false, steerAvailable = true;
   const rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier input"}];
   page.setDefaultTimeout(5000);
   await page.clock.install();
@@ -1060,7 +1060,7 @@ async function checkProtectedRenewableSend(page, baseURL, slug) {
   await page.route("**/activity", async route => {
     const observedAtMs = await page.evaluate(() => Date.now());
     return route.fulfill({json: {threadId, observedAtMs, currentState: working ? "working" : "idle",
-      currentTurnId: working ? timerTurn : "", ...(working ? {startedAtMs: observedAtMs - 1000} : {})}, headers: working ? {
+      currentTurnId: working ? timerTurn : "", ...(working ? {startedAtMs: observedAtMs - 1000} : {})}, headers: working && steerAvailable ? {
         "X-Workspace-Steer-Frontier": "a".repeat(64), "X-Workspace-Queue-Frontier": "e".repeat(64),
       } : {}});
   });
@@ -1086,6 +1086,7 @@ async function checkProtectedRenewableSend(page, baseURL, slug) {
       return route.fulfill({status: 503, json: {code: "message_not_sent", notSent: true, retryable: true}});
     }
     working = true;
+    steerAvailable = false;
     return route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": "event/15/input_received"},
       json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}});
   });
@@ -1151,6 +1152,159 @@ async function checkProtectedRenewableSend(page, baseURL, slug) {
   await expect(receipts.filter({hasText: "Later waiting input"})).toHaveAttribute("data-receipt-state", "waiting");
   await expect(draft).toHaveValue("Independent editing draft");
   console.log("Mounted renewable FIFO keeps Direct waiting and droppable through timer work, then sends on a fresh idle offer");
+}
+
+async function checkProtectedSendRace(page, baseURL, slug, firstActive, nextActive, sameOffer = false) {
+  const threadId = "a".repeat(32), turn = "b".repeat(32);
+  const first = "c".repeat(64), next = sameOffer ? first : "d".repeat(64);
+  const posted = Promise.withResolvers(), refuse = Promise.withResolvers(), observed = Promise.withResolvers();
+  const calls = [];
+  const rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier input"}];
+  let active = firstActive, selection = first;
+  await page.clock.install();
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/activity", route => route.fulfill({json: {threadId, observedAtMs: Date.now(),
+    currentState: active ? "working" : "idle", currentTurnId: active ? turn : ""},
+    headers: active && selection ? {"X-Workspace-Steer-Frontier": selection} : {}}));
+  await page.route("**/thread/page**", route => route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
+    ...(!active && selection ? {"X-Workspace-Send-Frontier": selection} : {})},
+    json: {threadId, status: active ? "active" : "idle", entries: rows, hasOlder: false}}));
+  await page.route("**/message", async route => {
+    const request = route.request(), body = request.postDataJSON();
+    calls.push({body, selection: request.headers()["x-workspace-send-frontier"]});
+    if (calls.length === 1) {
+      posted.resolve();
+      await refuse.promise;
+      return route.fulfill({status: 503, headers: {"X-Workspace-Send-Renewal": "1",
+        ...(sameOffer ? {"X-Workspace-Controller-Busy": "1"} : {})},
+      json: {code: "message_not_sent", notSent: true, retryable: true}});
+    }
+    observed.resolve();
+    const event = active ? "steering_added" : "input_received";
+    return route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": `event/15/${event}`},
+      json: {clientUserMessageId: body.clientUserMessageId, turnId: active ? turn : "", steered: active}});
+  });
+  await page.goto(`${baseURL}/${slug}/`);
+  const draft = page.locator("#message-form textarea"), send = page.locator("#message-send");
+  const row = page.locator(pendingRow);
+  await draft.fill("Finish this gesture once");
+  await expect(send).toHaveText(firstActive ? "Steer now" : "Send");
+  await send.click();
+  await posted.promise;
+  await draft.fill("Independent later draft");
+  active = nextActive;
+  selection = "";
+  refuse.resolve();
+  await expect(row).toHaveAttribute("data-receipt-state", "waiting");
+  await expect(row.getByRole("button", {name: "Drop message", exact: true})).toBeEnabled();
+  assert.equal(calls.length, 1);
+  selection = next;
+  await page.clock.fastForward(30_100);
+  await page.evaluate(() => dispatchEvent(new Event("online")));
+  await observed.promise;
+  await expect(row).toHaveAttribute("data-receipt-state", "accepted");
+  const id = calls[0].body.clientUserMessageId;
+  assert.deepEqual(calls, [[first, firstActive], [next, nextActive]].map(([selection, steer]) => ({selection,
+    body: {message: "Finish this gesture once", clientUserMessageId: id, retry: false, ...(steer ? {delivery: "steer"} : {})}})));
+  await expect(draft).toHaveValue("Independent later draft");
+}
+
+async function checkProtectedTimerWaiting(page, baseURL, slug) {
+  const threadId = "a".repeat(32), firstOwner = "b".repeat(64);
+  const waitOffer = "c".repeat(64), finalOffer = "d".repeat(64);
+  const url = `${baseURL}/${slug}/`, calls = [];
+  const pending = page.locator(pendingRow);
+  const draft = page.locator("#message-form textarea");
+  const send = page.locator("#message-send");
+  const rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier input"}];
+  let owner = firstOwner, selection = waitOffer;
+  // Keep the browser's real navigation entry. Playwright's fake Performance
+  // implementation returns no entries, including on an actual reload.
+  await page.addInitScript(() => {
+    const now = Date.now;
+    window.fixtureTimeOffset = 0;
+    Date.now = () => now() + window.fixtureTimeOffset;
+  });
+  await page.route(url, async route => {
+    const response = await route.fetch();
+    const html = (await response.text()).replace("</head>",
+      `<meta name="protected-conversation-binding" content="${owner}" data-original-previous-primary></head>`);
+    await route.fulfill({response, body: html});
+  });
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/activity", route => route.fulfill({json: {threadId, observedAtMs: Date.now(), currentState: "idle"}}));
+  await page.route("**/thread/page**", route => route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
+    ...(selection ? {"X-Workspace-Send-Frontier": selection} : {})},
+    json: {threadId, status: "idle", entries: rows, hasOlder: false}}));
+  await page.route("**/message", route => {
+    const request = route.request(), body = request.postDataJSON();
+    const offer = request.headers()["x-workspace-send-frontier"];
+    calls.push({body, offer});
+    selection = "";
+    if (offer !== finalOffer) return route.fulfill({status: 503, headers: {"X-Workspace-Send-Renewal": "1"},
+      json: {code: "message_not_sent", notSent: true, retryable: true}});
+    rows.push({itemId: "event/15/input_received", kind: "userMessage", text: body.message});
+    return route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": "event/15/input_received"},
+      json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}});
+  });
+  const applyNewest = async () => {
+    const reply = page.waitForResponse(response => response.url().endsWith("/thread/page") && response.ok());
+    await page.evaluate(() => {
+      window.fixtureTimeOffset += 30_100;
+      dispatchEvent(new Event("online"));
+    });
+    await reply;
+  };
+  await page.goto(url);
+  await draft.fill("Wait through timer replacement");
+  await send.click();
+  await expect(pending).toHaveAttribute("data-receipt-state", "waiting");
+  assert.equal(calls.length, 1);
+  await page.getByRole("tab", {name: "Handoff", exact: true}).click();
+  await page.evaluate(() => { window.fixtureTimeOffset += 10 * 60_000; });
+  assert.equal(calls.length, 1);
+  await page.getByRole("tab", {name: "Conversation", exact: true}).click();
+  await expect(pending).toBeVisible();
+  await expect(pending.getByRole("button", {name: "Resume sending", exact: true})).toHaveCount(0);
+
+  selection = "e".repeat(64);
+  await applyNewest();
+  await expect.poll(() => calls.length).toBe(2);
+  await expect(pending).toHaveAttribute("data-receipt-state", "waiting");
+  await page.reload();
+  await expect(pending).toBeVisible();
+  await expect(pending.getByRole("button", {name: "Resume sending", exact: true})).toHaveCount(0);
+  await expect(pending.getByRole("button", {name: "Drop message", exact: true})).toBeEnabled();
+  assert.equal(calls.length, 2);
+
+  owner = "f".repeat(64);
+  selection = finalOffer;
+  await page.reload();
+  await expect(page.locator("#transcript .message.user")).toHaveCount(1);
+  await expect(pending).toBeVisible();
+  assert.equal(calls.length, 2, "crossed native owner cannot resume the saved wait");
+
+  owner = firstOwner;
+  await page.reload();
+  assert.deepEqual(await page.evaluate(expected => {
+    const binding = document.querySelector('meta[name="protected-conversation-binding"]');
+    const key = document.body.dataset.protectedDirectKey;
+    const order = JSON.parse(sessionStorage.getItem(`workspace-portal.protected-direct.${key}.order`));
+    return {owner: binding?.content === expected, waiting: Object.values(order?.waitingOwners || {}).includes(expected),
+      reload: performance.getEntriesByType("navigation")[0]?.type === "reload", opener: Boolean(window.opener)};
+  }, firstOwner), {owner: true, waiting: true, reload: true, opener: false});
+  await applyNewest();
+  await expect.poll(() => calls.length).toBe(3);
+  await applyNewest();
+  await expect(page.locator("#transcript .message.user")).toHaveText(["Earlier input", "Wait through timer replacement"]);
+  await expect(pending).toHaveCount(0);
+  const original = calls[0].body;
+  assert.deepEqual(calls, [waitOffer, "e".repeat(64), finalOffer].map(offer => ({body: original, offer})));
+  assert.equal(original.retry, false);
+  assert.equal(original.delivery, undefined);
+  await page.reload();
+  await expect(pending).toHaveCount(0);
+  assert.equal(calls.length, 3);
 }
 
 async function checkProtectedToolDisclosures(page, baseURL, slug, withMember = false) {
@@ -3563,7 +3717,16 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     }
     if (protectedSlug && process.argv[4] === "renewable-fifo") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
-      await checkProtectedRenewableSend(page, baseURL, protectedSlug);
+      try { await checkProtectedRenewableSend(page, baseURL, protectedSlug); }
+      finally { await page.close(); }
+      for (const [first, next, same] of [[true, false], [false, true], [false, false, true]]) {
+        const race = await browser.newPage({ignoreHTTPSErrors: true});
+        try { await checkProtectedSendRace(race, baseURL, protectedSlug, first, next, same); }
+        finally { await race.close(); }
+      }
+      const timer = await browser.newPage({ignoreHTTPSErrors: true});
+      try { await checkProtectedTimerWaiting(timer, baseURL, protectedSlug); }
+      finally { await timer.close(); }
       return;
     }
     if (protectedSlug && process.argv[4] === "ordinary-recovery") {
