@@ -836,6 +836,69 @@ func TestSnajpagentMemberPublicProjectionPublication(t *testing.T) {
 	}
 }
 
+type memberTimingStageResponse struct {
+	*protectedHistoryResponse
+	flushErr error
+}
+
+func (w *memberTimingStageResponse) FlushError() error {
+	w.flushes++
+	return w.flushErr
+}
+
+func TestSnajpagentSelectedMemberTimingReadOutcomes(t *testing.T) {
+	for _, test := range []struct {
+		name, stage, outcome string
+		aborted              bool
+	}{
+		{"final denial", "final_recheck", "hold", true},
+		{"flush error", "flush", "incomplete", true},
+		{"flush success", "cache", "matched", false},
+		{"different cache proof", "cache", "miss", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			scope := SnajpagentReceiptScope{Slug: "2026-12-18-team"}
+			grant := &snajpagentHistoryGrant{audience: snajpagentHistoryAudience{receipt: scope}}
+			s := &Server{snajpagentHistory: &snajpagentHistoryRuntime{grants: map[SnajpagentReceiptScope]*snajpagentHistoryGrant{scope: grant}}}
+			diagnostic := snajpagentTimingReadOutcome{stage: "publication", outcome: "incomplete", metadata: "partial"}
+			chosen := snajpagentMemberProjection{revision: 4, reader: snajpagentPublicHistoryReader{executable: "/original-reader"}, outcome: &diagnostic}
+			page := backend.TranscriptPage{Transcript: backend.Transcript{ThreadID: "private-scope", Status: "unknown"}}
+			timing := &snajpagentHistoryTiming{turn: history.TurnTiming{TurnID: "private-turn", StartedAtMS: 100}}
+			proof := snajpagentMemberHistoryProof{display: chosen.reader, files: snajpagentPublicHistoryFiles{configPath: "/private-config"}}
+			if test.name == "different cache proof" {
+				proof.display.executable = "/different-reader"
+			}
+			w := &memberTimingStageResponse{protectedHistoryResponse: &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}}
+			if test.name == "flush error" {
+				w.flushErr = errors.New("private writer error")
+			}
+			checks := 0
+			check := func(ctx context.Context) error {
+				checks++
+				if checks == 3 && test.name == "final denial" {
+					return history.ErrSourceLost
+				}
+				return ctx.Err()
+			}
+			aborted := recordProtectedHistoryAbort(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				s.publishSnajpagentMemberPage(req.Context(), w, grant, "implementer0", page, check, nil, func() {
+					recordSnajpagentFlushedMemberTiming(grant, chosen.revision, page.ThreadID, timing, proof, &diagnostic)
+				}, &chosen)
+			}), w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+			cached := grant.memberTiming.load(chosen.revision, page.ThreadID)
+			if aborted != test.aborted || (cached.timing != nil) != (test.outcome == "matched") ||
+				w.Code != http.StatusOK || w.Body.Len() == 0 || checks != 3 ||
+				diagnostic.stage != test.stage || diagnostic.outcome != test.outcome || diagnostic.metadata != "partial" {
+				t.Fatalf("publication or diagnostic changed: aborted=%t, cached=%t, checks=%d, diagnostic=%+v",
+					aborted, cached.timing != nil, checks, diagnostic)
+			}
+			if (w.flushes == 0) != (test.name == "final denial") {
+				t.Fatalf("terminal flush count = %d", w.flushes)
+			}
+		})
+	}
+}
+
 func TestSnajpagentMemberPublicTimeoutRequiresPublishedProof(t *testing.T) {
 	for _, loss := range []string{"none", "gateway key", "login", "access", "witness", "grant", "cut"} {
 		t.Run(loss, func(t *testing.T) {

@@ -141,10 +141,12 @@ func (w *readDiagnosticWriter) Write(data []byte) (int, error) {
 }
 
 type readDiagnosticState struct {
-	sequence       atomic.Uint64
-	lastLog        atomic.Int64
-	lastServiceLog atomic.Int64
-	lastRoomLog    atomic.Int64
+	sequence            atomic.Uint64
+	lastLog             atomic.Int64
+	lastServiceLog      atomic.Int64
+	lastRoomLog         atomic.Int64
+	lastMemberTimingLog atomic.Int64
+	lastTeamTimingLog   atomic.Int64
 }
 
 // Service producers can outlive their first HTTP waiter. Record their actual

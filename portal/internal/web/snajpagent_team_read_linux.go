@@ -266,6 +266,7 @@ type snajpagentMemberProjection struct {
 	reader   snajpagentPublicHistoryReader
 	strict   bool
 	prior    *snajpagentPublicHistoryReader
+	outcome  *snajpagentTimingReadOutcome
 }
 
 func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.ResponseWriter, grant *snajpagentHistoryGrant,
@@ -279,7 +280,10 @@ func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.Respons
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	if recheck(ctx) != nil {
+	if err := recheck(ctx); err != nil {
+		if display != nil && display.outcome != nil {
+			display.outcome.fail(ctx, "recheck", err)
+		}
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
@@ -304,6 +308,24 @@ func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.Respons
 				w.Header().Set(snajpagentPublicHistoryHeader, snajpagentPublicHistoryVersion)
 			}
 			return nil
+		}
+		if outcome := display.outcome; outcome != nil {
+			check := recheck
+			beforeBody := true
+			recheck = func(ctx context.Context) error {
+				err := check(ctx)
+				if err != nil {
+					stage := "final_recheck"
+					if beforeBody {
+						stage = "recheck"
+					}
+					outcome.fail(ctx, stage, err)
+				} else if !beforeBody {
+					outcome.stage, outcome.outcome = "flush", "incomplete"
+				}
+				beforeBody = false
+				return err
+			}
 		}
 	}
 	s.presentSnajpagentHistory(&page)

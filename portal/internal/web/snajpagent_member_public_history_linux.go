@@ -229,8 +229,19 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 	request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory, cursor backend.HistoryCursor,
 	selected *snajpagentPublicHistoryReader, checkScope func(context.Context) error,
 ) error {
+	var diagnostic *snajpagentTimingReadOutcome
+	if cursor == "" {
+		result := snajpagentTimingReadOutcome{stage: "prepare", outcome: "hold", metadata: "unread"}
+		diagnostic = &result
+		defer func() {
+			s.logSnajpagentTimingReads("selected", &s.readDiagnostics.lastMemberTimingLog, []snajpagentTimingReadOutcome{result})
+		}()
+	}
 	opened, err := s.openSnajpagentMemberPublicHistory(ctx, op, grant, grant.helpers, ready, request, pinned, selected, checkScope)
 	if err != nil {
+		if diagnostic != nil {
+			diagnostic.fail(ctx, "prepare", err)
+		}
 		return err
 	}
 	defer opened.close()
@@ -253,12 +264,21 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 	}
 	revision := op.Roster.Revision
 	page, err := reader.ReadPage(ctx, identity, cursor)
+	if diagnostic != nil && timing != nil {
+		diagnostic.metadata = snajpagentTimingMetadata(timing.turn, timing.activity)
+	}
 	if err != nil {
+		if diagnostic != nil {
+			diagnostic.fail(ctx, "page", err)
+		}
 		if selected != nil && errors.Is(err, context.DeadlineExceeded) &&
 			s.retrySnajpagentMemberPage(r.Context(), w, grant, revision, proof, pinned.bound, observe) {
 			return nil
 		}
 		return err
+	}
+	if diagnostic != nil {
+		diagnostic.stage, diagnostic.outcome = "publication", "incomplete"
 	}
 	page.ThreadID = identity.ScopeKey
 	recheck := func(ctx context.Context) error {
@@ -267,10 +287,26 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 	}
 	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, nil, func() {
 		if timing != nil {
-			grant.memberTiming.remember(revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: proof})
+			recordSnajpagentFlushedMemberTiming(grant, revision, identity.ScopeKey, timing, proof, diagnostic)
 		}
-	}, &snajpagentMemberProjection{revision: revision, reader: display})
+	}, &snajpagentMemberProjection{revision: revision, reader: display, outcome: diagnostic})
 	return nil
+}
+
+func recordSnajpagentFlushedMemberTiming(grant *snajpagentHistoryGrant, revision uint64, scope string,
+	timing *snajpagentHistoryTiming, proof snajpagentMemberHistoryProof, diagnostic *snajpagentTimingReadOutcome,
+) {
+	grant.memberTiming.remember(revision, scope, snajpagentMemberHistorySample{timing: timing, proof: proof})
+	// This observes the existing cache after flush. It cannot grant authority
+	// or reopen the source, and a concurrent replacement can miss the match.
+	diagnostic.stage, diagnostic.outcome = "cache", "miss"
+	cached := grant.memberTiming.load(revision, scope)
+	if cached.timing != nil && cached.proof == proof && cached.proof.matchesSelection(cached.display) &&
+		cached.timing.owner == timing.owner && cached.timing.bound == timing.bound &&
+		(timing.turn.TurnID == "" || cached.timing.turn == timing.turn) &&
+		(timing.activity.TurnID == "" || cached.timing.activity == timing.activity) {
+		diagnostic.outcome = "matched"
+	}
 }
 
 func requireSnajpagentMemberPublicInputs(ctx context.Context, store *inputdelivery.ManagedStore, request snajpagentProtectedSourceRequest) error {

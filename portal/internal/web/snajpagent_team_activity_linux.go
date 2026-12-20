@@ -76,8 +76,10 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 			defer stop()
 			stopGrant := context.AfterFunc(grant.ctx, stop)
 			defer stopGrant()
-			samples := sampleSnajpagentTeamTimings(batch, selected, func(ctx context.Context, index int) *snajpagentTeamTimingRead {
-				return s.readSnajpagentTeamTiming(ctx, op, grant, seats[index])
+			outcomes := make([]snajpagentTimingReadOutcome, len(selected))
+			defer s.logSnajpagentTimingReads("cold_team", &s.readDiagnostics.lastTeamTimingLog, outcomes)
+			samples := sampleSnajpagentTeamTimings(batch, selected, func(ctx context.Context, slot, index int) *snajpagentTeamTimingRead {
+				return s.readSnajpagentTeamTiming(ctx, op, grant, seats[index], &outcomes[slot])
 			})
 			for slot, sample := range samples {
 				if sample == nil {
@@ -89,15 +91,25 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 					continue
 				}
 				defer sample.close()
+				outcome := &outcomes[slot]
 				pending = append(pending, snajpagentTeamTimingPublication{
-					timing: sample.timing, observe: func() (snajpagentTeamSeatObservation, error) { return sample.observe(batch) },
-					index: index, cache: &grant.teamTiming,
+					timing: sample.timing, outcome: outcome, index: index, cache: &grant.teamTiming,
+					observe: func() (snajpagentTeamSeatObservation, error) {
+						seat, err := sample.observe(batch)
+						if err != nil {
+							outcome.fail(batch, "final_observation", err)
+						}
+						return seat, err
+					},
 				})
 			}
 		}
 		runtime.publication.RLock()
 		defer runtime.publication.RUnlock()
 		if runtime.grants[op.config.Scope] != grant || grant.ctx.Err() != nil {
+			for _, sample := range pending {
+				sample.outcome.fail(ctx, "publication", grant.ctx.Err())
+			}
 			cached, pending = nil, nil
 			for index, seat := range seats {
 				if rows[index].Observed != nil {
@@ -109,7 +121,7 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 	s.publishSnajpagentTeamActivity(ctx, w, scope, rev, rows, op.Check, pending, cached)
 }
 
-func sampleSnajpagentTeamTimings(batch context.Context, selected []int, read func(context.Context, int) *snajpagentTeamTimingRead) []*snajpagentTeamTimingRead {
+func sampleSnajpagentTeamTimings(batch context.Context, selected []int, read func(context.Context, int, int) *snajpagentTeamTimingRead) []*snajpagentTeamTimingRead {
 	deadline, _ := batch.Deadline()
 	// A stalled read must leave a window for the other seats' final checks.
 	readCtx, cancel := context.WithDeadline(batch, deadline.Add(-snajpagentTeamPublishReserve))
@@ -120,7 +132,7 @@ func sampleSnajpagentTeamTimings(batch context.Context, selected []int, read fun
 	for slot, index := range selected {
 		go func() {
 			defer workers.Done()
-			samples[slot] = read(readCtx, index)
+			samples[slot] = read(readCtx, slot, index)
 		}()
 	}
 	workers.Wait()
@@ -129,6 +141,7 @@ func sampleSnajpagentTeamTimings(batch context.Context, selected []int, read fun
 
 type snajpagentTeamTimingPublication struct {
 	timing   snajpagentHistoryTiming
+	outcome  *snajpagentTimingReadOutcome
 	selected *snajpagentHistoryTiming
 	observe  func() (snajpagentTeamSeatObservation, error)
 	seat     snajpagentTeamSeatObservation
@@ -181,6 +194,9 @@ func (s *Server) publishSnajpagentTeamActivity(ctx context.Context, w http.Respo
 						sample.selected = prior.timing
 					} else {
 						sample.valid = false
+						if outcome := sample.outcome; outcome != nil && outcome.outcome == "incomplete" {
+							outcome.fail(ctx, "publication", nil)
+						}
 					}
 					break
 				}
@@ -200,8 +216,26 @@ func (s *Server) publishSnajpagentTeamActivity(ctx context.Context, w http.Respo
 			}
 		}
 	}
+	if len(pending) != 0 && check != nil {
+		checkTeam := check
+		check = func(ctx context.Context) error {
+			err := checkTeam(ctx)
+			if err != nil {
+				for _, sample := range pending {
+					outcome := sample.outcome
+					if outcome != nil && outcome.stage == "publication" && outcome.outcome == "incomplete" {
+						outcome.fail(ctx, "publication", err)
+					}
+				}
+			}
+			return err
+		}
+	}
 	if s.publishSnajpagentPreparedTeamJSON(ctx, w, http.StatusOK, reply, check, prepare) {
 		for _, sample := range pending {
+			if sample.valid && sample.outcome != nil {
+				sample.outcome.outcome = "published"
+			}
 			if sample.valid && sample.timing.bound == snajpagentTeamStateCut(sample.seat.state) {
 				sample.cache.remember(revision, rows[sample.index].Address, sample.timing)
 			}

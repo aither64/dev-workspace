@@ -3,9 +3,11 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -362,7 +364,7 @@ func TestSnajpagentTeamTimingCacheRotatesAndReusesExactCut(t *testing.T) {
 }
 
 func TestSnajpagentTeamTimingReadsOnlyExactNewestMetadata(t *testing.T) {
-	for _, result := range []string{"observed", "advanced to pin", "changed cut", "denied", "timeout", "authenticated drift"} {
+	for _, result := range []string{"observed", "advanced to pin", "changed cut", "denied", "timeout", "canceled", "authenticated drift"} {
 		t.Run(result, func(t *testing.T) {
 			ref := agentbackend.ConversationRef{Member: "implementer0", NativeID: "cold-seat"}
 			seat := snajpagentTeamSeatObservation{
@@ -380,14 +382,18 @@ func TestSnajpagentTeamTimingReadsOnlyExactNewestMetadata(t *testing.T) {
 				}
 			}
 			cut := snajpagentTeamStateCut(seat.state)
+			outcome := snajpagentTimingReadOutcome{metadata: "unread"}
 			reads, checked := 0, 0
 			source := protectedHistorySourceFunc(func(_ context.Context, req history.PageRequest) (history.NativePage, error) {
 				reads++
 				if req.Target != ref || req.Watermark != cut || req.Before != cut.Sequence+1 || !req.Timing || !req.Activity {
 					t.Fatalf("unexpected optional read: %+v", req)
 				}
-				if result == "timeout" {
+				switch result {
+				case "timeout":
 					return history.NativePage{}, context.DeadlineExceeded
+				case "canceled":
+					return history.NativePage{}, context.Canceled
 				}
 				page := history.NativePage{Target: ref, Watermark: cut,
 					Rows:     []history.Row{{Role: "assistant", Text: "fixture row must stay private"}},
@@ -410,7 +416,15 @@ func TestSnajpagentTeamTimingReadsOnlyExactNewestMetadata(t *testing.T) {
 					return err
 				}
 				return nil
-			})
+			}, &outcome)
+			want := map[string]string{
+				"observed": "publication/incomplete/complete", "advanced to pin": "publication/incomplete/complete",
+				"changed cut": "page/hold/unread", "denied": "recheck/hold/complete",
+				"timeout": "page/deadline/unread", "canceled": "page/canceled/unread", "authenticated drift": "recheck/drift/complete",
+			}[result]
+			if got := outcome.stage + "/" + outcome.outcome + "/" + outcome.metadata; got != want {
+				t.Fatalf("diagnostic = %s, want %s", got, want)
+			}
 			metrics := snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, &timing, false)
 			if reads != 1 || metrics.CurrentState != "working" {
 				t.Fatalf("optional read displaced status or repeated: %+v, %d", metrics, reads)
@@ -478,16 +492,28 @@ func TestSnajpagentTeamTimingBatchReservesSiblingPublication(t *testing.T) {
 	selected := []int{1, 2, 3, 4}
 	ready := make(chan struct{})
 	attempted := make(chan int, len(selected))
-	samples := sampleSnajpagentTeamTimings(batch, selected, func(ctx context.Context, index int) *snajpagentTeamTimingRead {
+	outcomes := make([]snajpagentTimingReadOutcome, len(selected))
+	samples := sampleSnajpagentTeamTimings(batch, selected, func(ctx context.Context, slot, index int) *snajpagentTeamTimingRead {
 		attempted <- index
+		outcome := &outcomes[slot]
+		outcome.metadata = "unread"
 		switch index {
 		case 1:
-			<-ctx.Done()
+			source := protectedHistorySourceFunc(func(ctx context.Context, _ history.PageRequest) (history.NativePage, error) {
+				<-ctx.Done()
+				return history.NativePage{}, ctx.Err()
+			})
+			_, _ = readSnajpagentTeamTimingPage(ctx, source, agentbackend.ConversationRef{}, snajpagentTeamSeatObservation{}, nil, outcome)
 			return nil
 		case 2:
 			close(ready)
 		default:
 			<-ready
+		}
+		outcome.stage, outcome.outcome = "publication", "incomplete"
+		outcome.metadata = snajpagentTimingMetadata(history.TurnTiming{TurnID: "private-turn"}, history.TurnActivity{})
+		if index == 2 {
+			outcome.metadata = snajpagentTimingMetadata(history.TurnTiming{}, history.TurnActivity{})
 		}
 		return &snajpagentTeamTimingRead{observe: func(ctx context.Context) (snajpagentTeamSeatObservation, error) {
 			return snajpagentTeamSeatObservation{}, ctx.Err()
@@ -503,6 +529,14 @@ func TestSnajpagentTeamTimingBatchReservesSiblingPublication(t *testing.T) {
 		if _, err := sample.observe(batch); err != nil {
 			t.Fatal("a timed-out seat depleted the final check window for a fast sibling")
 		}
+	}
+	var logged bytes.Buffer
+	server := &Server{config: Config{Logger: log.New(&logged, "", 0)}}
+	server.logSnajpagentTimingReads("cold_team", &server.readDiagnostics.lastTeamTimingLog, outcomes)
+	server.logSnajpagentTimingReads("cold_team", &server.readDiagnostics.lastTeamTimingLog, outcomes)
+	want := "snajpagent_timing_read lane=cold_team outcomes=page/deadline/unread,publication/incomplete/empty,publication/incomplete/partial,publication/incomplete/partial\n"
+	if got := logged.String(); got != want {
+		t.Fatalf("unordered, rate-limited diagnostic = %q, want %q", got, want)
 	}
 }
 
@@ -548,9 +582,11 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 				return ctx.Err()
 			}
 			var cache snajpagentTeamTimingCache
+			trace := snajpagentTimingReadOutcome{stage: "publication", outcome: "incomplete", metadata: "complete"}
+			fastTrace := trace
 			seat := snajpagentTeamSeatObservation{snapshot: snapshot, owner: owner, state: state}
 			pending := snajpagentTeamTimingPublication{
-				timing: timing, cache: &cache, index: 1,
+				timing: timing, cache: &cache, index: 1, outcome: &trace,
 				observe: func() (snajpagentTeamSeatObservation, error) {
 					seatChecks++
 					if currentOwner != owner {
@@ -558,11 +594,16 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 					}
 					next := state
 					next.Sequence, next.End, next.SHA256 = currentCut.Sequence, currentCut.End, currentCut.SHA256
-					return seat.atTimingState(next, time.UnixMilli(250))
+					current, err := seat.atTimingState(next, time.UnixMilli(250))
+					if err != nil {
+						trace.fail(t.Context(), "final_observation", err)
+					}
+					return current, err
 				},
 			}
 			sibling := pending
 			sibling.index = 2
+			sibling.outcome = &fastTrace
 			sibling.observe = func() (snajpagentTeamSeatObservation, error) { return seat, nil }
 			w := &teamTimingPublicationResponse{
 				protectedHistoryResponse: &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()},
@@ -590,7 +631,8 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 			cached := cache.load(revision, rows[1].Address)
 			if outcome == "team owner lost" {
 				if aborted != http.ErrAbortHandler || teamChecks != 1 || w.Body.Len() != 0 || w.flushes != 0 ||
-					cached != nil || cache.load(revision, rows[2].Address) != nil {
+					cached != nil || cache.load(revision, rows[2].Address) != nil ||
+					fastTrace.stage != "publication" || fastTrace.outcome != "hold" {
 					t.Fatal("invalid Team owner published or cached activity")
 				}
 				return
@@ -608,7 +650,7 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 				t.Fatal("optional proof displaced authorized Team activity")
 			}
 			if fast := reply.Members[2].Observed; fast == nil || fast.Sent == nil || *fast.Sent != 2 ||
-				fast.StartedAtMS != 100 || cache.load(revision, rows[2].Address) == nil {
+				fast.StartedAtMS != 100 || cache.load(revision, rows[2].Address) == nil || fastTrace.outcome != "published" {
 				t.Fatal("a different seat's optional proof prevented the sibling's publication")
 			}
 			if outcome == "unchanged" {
@@ -622,6 +664,9 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 				}
 			} else if cached != nil || member.Sent != nil || member.Tools != nil || member.Turn != "" {
 				t.Fatal("stale optional timing was published or cached")
+			}
+			if outcome == "journal advanced" && (trace.stage != "final_observation" || trace.outcome != "drift") {
+				t.Fatalf("authenticated drift diagnostic = %+v", trace)
 			}
 		})
 	}
@@ -675,7 +720,8 @@ func TestSnajpagentTeamTimingPublicationKeepsPartialProof(t *testing.T) {
 				}
 				return page, ctx.Err()
 			})
-			optional, err := readSnajpagentTeamTimingPage(ctx, source, ref, pinned, context.Context.Err)
+			var outcome snajpagentTimingReadOutcome
+			optional, err := readSnajpagentTeamTimingPage(ctx, source, ref, pinned, context.Context.Err, &outcome)
 			if err != nil {
 				t.Fatal(err)
 			}
