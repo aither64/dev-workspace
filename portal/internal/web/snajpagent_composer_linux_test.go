@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -178,6 +179,38 @@ func TestProtectedSteerRecoversOriginalSend(t *testing.T) {
 			testProtectedComposerHTTP(t, "steer", "steering_added", "steer current work", "", mode)
 		})
 	}
+}
+
+func TestProtectedSteerHTTPSharedLockWait(t *testing.T) {
+	for _, lock := range []string{"transition-lock", "runtime-lock"} {
+		t.Run(lock, func(t *testing.T) {
+			testProtectedComposerHTTP(t, "steer", "steering_added", "steer current work", "", lock)
+		})
+	}
+}
+
+func postProtectedSteerWithHeldLock(t *testing.T, f *protectedDirectHTTPFixture, lock string, post func() *protectedHistoryResponse) *protectedHistoryResponse {
+	t.Helper()
+	var release func()
+	if lock == "transition-lock" {
+		_, unlock, err := f.server.acquireTransitionContext(t.Context(), unix.LOCK_EX)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release = unlock
+	} else {
+		file, err := session.LockRuntimeExclusive(f.config.AuthorityDir, f.audience.receipt.Slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release = func() { _ = file.Close() }
+	}
+	unlock := sync.OnceFunc(release)
+	defer unlock()
+	// Release after the old shared-lock window but within the plain Send window.
+	timer := time.AfterFunc(350*time.Millisecond, unlock)
+	defer timer.Stop()
+	return post()
 }
 
 func TestProtectedSteerHTTPFinishedTurn(t *testing.T) {
@@ -618,6 +651,8 @@ func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
 
 func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter, recovery string) {
 	t.Helper()
+	sharedLockWait := recovery == "transition-lock" || recovery == "runtime-lock"
+	immediateCommit := sharedLockWait || recovery == "direct-active"
 	var f *protectedDirectHTTPFixture
 	retainedFull := overlapWriter == "retained-full" || overlapWriter == "display-full" || overlapWriter == "previous-primary"
 	if retainedFull {
@@ -777,12 +812,12 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 	seq++ // The selector outlives streaming W when the action target still matches.
 	requestCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	post := func(retry bool) *protectedHistoryResponse {
+	postIn := func(ctx context.Context, retry bool) *protectedHistoryResponse {
 		t.Helper()
 		if isMode {
 			body, _ := json.Marshal(map[string]any{"delivery": action, "message": text, "clientUserMessageId": attempt, "retry": retry})
 			return f.post(t, scope, selector, string(body), func(req *http.Request) {
-				*req = *req.WithContext(requestCtx)
+				*req = *req.WithContext(ctx)
 			}, nil)
 		}
 		body := map[string]any{"action": action, "queuedSubmissionId": selector, "clientUserMessageId": attempt, "retry": retry}
@@ -794,6 +829,12 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 			req.Method = http.MethodPost
 			req.Header.Set("Origin", f.config.BaseURL)
 			req.Body, req.ContentLength = io.NopCloser(strings.NewReader(string(data))), int64(len(data))
+		})
+	}
+	post := func(retry bool) *protectedHistoryResponse { return postIn(requestCtx, retry) }
+	postWithHeldLock := func(ctx context.Context) *protectedHistoryResponse {
+		return postProtectedSteerWithHeldLock(t, f, recovery, func() *protectedHistoryResponse {
+			return postIn(ctx, false)
 		})
 	}
 	terminal := func(status sessionview.ReceiptStatus) initialInputFrame {
@@ -913,7 +954,7 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		}
 		staleContacts++
 	case "steer":
-		if recovery == "direct-active" {
+		if immediateCommit {
 			break
 		}
 		saved := turn
@@ -1025,7 +1066,7 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		// Simulate the original socket closing immediately after native issue
 		// or after the initial Pending frame has reached the portal.
 		switch recovery {
-		case "direct-active":
+		case "direct-active", "transition-lock", "runtime-lock":
 			return w.reply(terminal(sessionview.Committed))
 		case "canceled-http":
 			cancel()
@@ -1037,7 +1078,12 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		}
 	}
 	firstConnection := len(connections)
-	lost := overlap(func() *protectedHistoryResponse { return post(false) })
+	var lost *protectedHistoryResponse
+	if sharedLockWait {
+		lost = postWithHeldLock(requestCtx)
+	} else {
+		lost = overlap(func() *protectedHistoryResponse { return post(false) })
+	}
 	fresh := connections[firstConnection:]
 	// The overlap fixture opens its Activity client independently.
 	if overlapWriter == "original" || overlapWriter == "paired" {
@@ -1047,7 +1093,7 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 			awaitInitialInputPeer(t, done)
 		}
 	}
-	settled := recovery == "direct-active" || recovery == "lost-dispatch" || recovery == "lost-pending" || recovery == "canceled-http"
+	settled := immediateCommit || recovery == "lost-dispatch" || recovery == "lost-pending" || recovery == "canceled-http"
 	if recovery == "canceled-http" {
 		if lost.Body.Len() != 0 {
 			t.Fatalf("published to a canceled request: %d %s", lost.Code, lost.Body)
@@ -1070,10 +1116,10 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		t.Fatalf("composer Send event anchor = %q, want %q", got, wantInputEvent)
 	}
 	if action == "steer" {
-		if recovery == "direct-active" && len(fresh) != 1 {
-			t.Fatalf("expected one renewed Steer dispatch, got %d connections", len(fresh))
+		if immediateCommit && len(fresh) != 1 {
+			t.Fatalf("expected one Steer dispatch, got %d connections", len(fresh))
 		}
-		if recovery != "direct-active" && len(fresh) != 2 {
+		if !immediateCommit && len(fresh) != 2 {
 			t.Fatalf("expected one dispatch and one passive connection, got %d", len(fresh))
 		}
 		staleContacts++ // The existing Check delivery assertion counts this lookup.
@@ -1093,6 +1139,44 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		}
 		return nil
 	})
+	if sharedLockWait {
+		attempt = "e3a5e166-6ead-48f0-bc21-ff1996977b20"
+		contacts := f.connects.Load()
+		caller, cancelCaller := context.WithTimeout(requestCtx, 75*time.Millisecond)
+		canceled := postWithHeldLock(caller)
+		cancelCaller()
+		if !errors.Is(caller.Err(), context.DeadlineExceeded) || canceled.flushes != 0 || canceled.Body.Len() != 0 {
+			t.Fatalf("Steer exceeded caller deadline: HTTP %d, flushes %d, context %v", canceled.Code, canceled.flushes, caller.Err())
+		}
+
+		f.send.Store(false)
+		denied := postWithHeldLock(requestCtx)
+		if denied.Code != http.StatusForbidden || denied.Header().Get(snajpagentSendRenewalHeader) != "" || f.connects.Load() != contacts {
+			t.Fatalf("canceled or denied Steer reached native admission: HTTP %d, connections %d to %d", denied.Code, contacts, f.connects.Load())
+		}
+
+		f.send.Store(true)
+		turn = strings.Repeat("d", 32)
+		run = (*initialInputWirePeer).closed
+		crossed := postWithHeldLock(requestCtx)
+		await("changed active turn after lock wait", crossed)
+		if crossed.Code != http.StatusServiceUnavailable || !strings.Contains(crossed.Body.String(), "message_not_sent") ||
+			f.connects.Load() != contacts+1 {
+			t.Fatalf("Steer for a crossed turn = HTTP %d, connections %d", crossed.Code, f.connects.Load())
+		}
+
+		key.ExternalID = attempt
+		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+			if _, err := store.Load(t.Context(), key); !errors.Is(err, inputdelivery.ErrNotFound) {
+				t.Fatalf("refused Steer wrote a Composer claim: %v", err)
+			}
+			key.Kind = inputdelivery.ManagedDirect
+			if _, err := store.Load(t.Context(), key); !errors.Is(err, inputdelivery.ErrNotFound) {
+				t.Fatalf("refused Steer wrote a Direct claim: %v", err)
+			}
+			return nil
+		})
+	}
 	if recovery != "" {
 		return
 	}

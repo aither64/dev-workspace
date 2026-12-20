@@ -436,7 +436,8 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 	// bounded body is already in memory, to check its live Send capability.
 	budget := 200 * time.Millisecond
 	plainDirect, _ := ctx.Value(snajpagentWebPlainDirectKey{}).(bool)
-	if plainDirect {
+	plainSend, _ := ctx.Value(snajpagentWebPlainSendKey{}).(bool)
+	if plainDirect || composer && plainSend {
 		budget = snajpagentSnapshotTimeout
 	}
 	started := time.Now()
