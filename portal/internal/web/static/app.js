@@ -3295,48 +3295,55 @@
     const {session: slug, sessionBackend: backend} = body.dataset;
     const applyCount = mountResourceCounts(page);
     const {detailsMs, detailsDeadlineMs, readDeadlineMs} = assets.refreshPolicy;
-    let inPage = true;
+    let inPage = true, scope = body.dataset.conversationScope;
     const views = [
       {section: "resources", result: page.getElementById("session-resource-sample"),
         notice: page.getElementById("session-resources-status"), interval: detailsMs, deadline: detailsDeadlineMs,
-        loading: "Loading resources…", unavailable: "Resources are unavailable."},
+        loading: "Loading session usage…", failure: "Couldn’t load session usage."},
       {section: "clusters", interval: detailsMs, deadline: detailsDeadlineMs,
-        loading: "Loading resources…", unavailable: "Resources are unavailable."},
+        loading: "Loading development clusters…", failure: "Couldn’t load development clusters."},
       {section: "reservations", interval: 5_000, deadline: readDeadlineMs,
-        loading: "Loading reservations…", unavailable: "Reservation status is unavailable."},
-    ].map(({section, result, notice, interval, deadline, loading, unavailable}) => {
+        loading: "Loading reservations…", failure: "Couldn’t load reservations."},
+    ].map(({section, result, notice, interval, deadline, loading, failure}) => {
       const inventory = section !== "resources";
-      const child = inventory ? page.getElementById(section) : null;
+      const child = page.getElementById(inventory ? section : "clusters");
       result ??= child?.querySelector("[data-resource-inventory]");
       notice ??= child?.querySelector("[data-resource-status]");
-      if (!result || !notice) return null;
+      if (!child || !result || !notice) return null;
       const reads = createReadScope();
-      let timer = null, pending = null;
+      let timer = null, pending = null, verified = false;
       const active = () => inPage && !page.hidden && bound() && panel.classList.contains("active") &&
-        (!inventory || child && !child.hidden);
+        scope === body.dataset.conversationScope && !child.hidden;
       const show = (message, warning = false) => {
         notice.textContent = message;
         notice.hidden = !message;
         notice.classList.toggle("warning", warning);
       };
-      const clear = () => {
+      const pause = () => {
         browser.clearTimeout(timer);
         timer = pending = null;
         reads.pause();
+      };
+      const discard = () => {
+        verified = false;
         result.replaceChildren();
+        if (inventory) applyCount(section, null, false);
+      };
+      const clear = () => {
+        pause();
+        discard();
         const retired = isRetired();
-        if (inventory && !bound()) applyCount(section, null, false);
-        show(retired ? unavailable : "", retired);
+        show(retired ? failure : "", retired);
       };
       const refresh = async () => {
         timer = null;
         if (!active() || pending) return;
+        if (verified && reads.paused && inventory) applyCount(section, null);
+        show(verified ? "Refreshing…" : loading);
         reads.resume();
         const read = reads.begin(deadline);
         pending = read;
         const current = () => active() && read.isCurrent();
-        if (!result.hasChildNodes()) show(loading);
-        const scope = body.dataset.conversationScope;
         try {
           const payload = await request(`${apiPath(slug, "details")}?section=${section}`, {
             signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
@@ -3347,18 +3354,28 @@
           if (payload?.sessionBackend !== backend || payload.conversationScope !== scope || typeof payload.resourcesHTML !== "string" ||
               inventory && (payload.section !== section || !payload.count || typeof payload.count.known !== "boolean" ||
                 payload.count.known && (!Number.isSafeInteger(payload.count.value) || payload.count.value < 0))) {
-            throw new Error(unavailable);
+            throw new Error(failure);
           }
           if (inventory) applyCount(section, payload.count);
           result.innerHTML = payload.resourcesHTML;
+          verified = true;
           show("");
         } catch (error) {
           if (!current()) return;
           if (error.status === 404 && error.code === "conversation_scope_retired") onRetired();
-          else {
-            if (inventory) applyCount(section, null);
-            result.replaceChildren();
-            show(unavailable, true);
+          else if (error.status === 401 || error.status === 403) {
+            clearAll();
+            show(failure, true);
+          } else {
+            // Unclassified server failures can indicate a changed resource source.
+            const timedOut = read.signal.reason?.name === "TimeoutError";
+            if (verified && timedOut) {
+              if (inventory) applyCount(section, null);
+              show("Showing the last update. Refresh timed out.", true);
+            } else {
+              discard();
+              show(timedOut ? "Refresh timed out." : failure, true);
+            }
           }
         } finally {
           read.finish();
@@ -3369,22 +3386,26 @@
         }
       };
       return {clear, sync() {
-        if (!active()) clear();
+        if (!active()) pause();
         else if (pending === null && timer === null) void refresh();
       }};
     }).filter(Boolean);
-    const clear = () => { for (const view of views) view.clear(); };
-    const syncVisibility = () => { for (const view of views) view.sync(); };
+    const clearAll = () => { for (const view of views) view.clear(); };
+    const syncVisibility = () => {
+      if (!bound() || scope !== body.dataset.conversationScope) clearAll();
+      scope = body.dataset.conversationScope;
+      for (const view of views) view.sync();
+    };
     page.addEventListener("session-section-change", syncVisibility);
     page.addEventListener("visibilitychange", syncVisibility);
-    browser.addEventListener("pagehide", () => { inPage = false; clear(); });
+    browser.addEventListener("pagehide", () => { inPage = false; clearAll(); });
     browser.addEventListener("pageshow", event => {
       if (event.persisted) { inPage = true; syncVisibility(); }
     });
-    new browser.MutationObserver(() => { if (!bound()) clear(); }).observe(body, {
+    new browser.MutationObserver(syncVisibility).observe(body, {
       attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope"],
     });
-    return clear;
+    return clearAll;
   };
 
   const mountProtectedQueue = ({page, browser, assets, client, currentScope, canWrite, composer, activity}) => {

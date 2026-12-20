@@ -559,7 +559,18 @@ func TestSnajpagentResourcesBrowser(t *testing.T) {
 	}
 	f := mountResourceFixture(t, resourceFixtureAllow)
 	f.allowHistory = true
-	httpServer := httptest.NewUnstartedServer(f.server.Handler())
+	handler := f.server.Handler()
+	httpServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/fixture/codex-resources" {
+			f.server.render(w, "session", pageData{
+				Session: &session.Summary{Manifest: session.Manifest{Schema: 1, Slug: "codex-resources", Codex: session.Codex{ThreadID: "fixture-thread"}},
+					ObservationIdentity: "fixture-codex-observation"},
+				SessionBackend: "codex", HasConversation: true, ConversationReady: true,
+			})
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
 	f.server.config.BaseURL = "https://" + httpServer.Listener.Addr().String()
 	httpServer.StartTLS()
 	defer httpServer.Close()

@@ -75,18 +75,20 @@
       {{end}}
       {{if .ProtectedResources}}
       <section id="resources" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-resources">
-        <section class="panel">
-          <div class="section-heading"><h2>Resources</h2></div>
-          <p>These estimates cover the session’s local processes and visible scratch files. They exclude the portal, shared Nix builds, remote workloads, separate host services, worktree storage and deleted files that are still open. Scratch totals show usage only. They do not indicate a quota.</p>
-          <p id="session-resources-status" class="notice" role="status" hidden></p>
-          <div id="session-resource-sample"></div>
-        </section>
         {{template "session-resource-tabs" .}}
         <section id="clusters" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-clusters">
+          <div class="section-heading"><h2>Development clusters</h2></div>
           <p data-resource-status class="notice" role="status" hidden></p>
           <div data-resource-inventory></div>
+          <section class="panel">
+            <div class="section-heading"><h2>Session usage</h2></div>
+            <p>These estimates cover the session’s local processes and visible scratch files. They exclude the portal, shared Nix builds, remote workloads, separate host services, worktree storage and deleted files that are still open. Scratch totals show usage only. They do not indicate a quota.</p>
+            <p id="session-resources-status" class="notice" role="status" hidden></p>
+            <div id="session-resource-sample"></div>
+          </section>
         </section>
         <section id="reservations" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-reservations" hidden>
+          {{template "session-reservations-heading"}}
           <p data-resource-status class="notice" role="status" hidden></p>
           <div data-resource-inventory></div>
         </section>
@@ -157,8 +159,7 @@
         {{template "session-resource-tabs" .}}
         <section id="clusters" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-clusters">{{template "clusters" .}}</section>
       <section id="reservations" class="resource-panel" hidden role="tabpanel" aria-labelledby="resource-tab-reservations">
-        <div class="section-heading"><h2>Reservations</h2><a href="/operations">Workspace operations</a></div>
-        <p>Held machines are reserved by this session. Waiting requests do not reserve machines.</p>
+        {{template "session-reservations-heading"}}
         <p data-coordination-warning class="notice warning" role="status" hidden></p>
         <p class="muted" data-coordination-refreshed role="status"></p>
         <div data-coordination data-coordination-session="{{.Session.Slug}}" data-coordination-observation="{{.Session.ObservationIdentity}}" class="coordination-layout">Loading reservations…</div>
@@ -677,6 +678,11 @@
           {{if not .ProtectedResources}}<button id="resource-tab-services" type="button" class="quiet" role="tab" aria-controls="services" aria-selected="false" tabindex="-1" data-resource-tab="services">Services <span class="badge" data-resource-count="services" data-count-known="{{.ServiceCount.Known}}" data-count-value="{{.ServiceCount.Value}}" data-count-stale="{{.ServiceCount.Stale}}" data-count-observed-at="{{.ServiceCount.ObservedAt}}" title="{{.ServiceCount.Description "Services"}}" aria-label="{{.ServiceCount.Description "Services"}}"><span data-count-text>{{.ServiceCount.Display}}</span></span></button>{{end}}
           <button id="resource-tab-monitors" type="button" class="quiet" role="tab" aria-controls="monitors" aria-selected="false" tabindex="-1" data-resource-tab="monitors">Monitors</button>
         </div>
+{{end}}
+
+{{define "session-reservations-heading"}}
+        <div class="section-heading"><h2>Reservations</h2><a href="/operations">Workspace operations</a></div>
+        <p>Held machines are reserved by this session. Waiting requests do not reserve machines.</p>
 {{end}}
 
 {{define "session-monitors-panel"}}
