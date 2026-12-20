@@ -261,6 +261,7 @@ type ManagedStore struct {
 	workspace, path          string
 	version                  int
 	provisionedWorkspaceName string
+	intakeReady              bool
 	gate                     Gate
 	mu                       sync.Mutex
 	closed                   bool
@@ -761,6 +762,9 @@ func (s *ManagedStore) CAS(ctx context.Context, prior *ManagedAttempt, next Mana
 			}
 		}
 		if s.version == 2 && managedFreshWriter(prior, next) {
+			if err := s.checkLegacyIntake(ctx, next); err != nil {
+				return err
+			}
 			held, err := s.selectionPending(ctx)
 			if err != nil {
 				return err
@@ -777,10 +781,7 @@ func (s *ManagedStore) CAS(ctx context.Context, prior *ManagedAttempt, next Mana
 		}
 		claim := managedClaimColumns(next.Claim)
 		if prior == nil {
-			_, err = s.db.ExecContext(ctx, `INSERT INTO managed_attempts
-(kind,session_workspace,session_slug,session_incarnation,member,conversation,external_id,native_session,native_instance,native_id,body)
-VALUES(?,?,?,?,?,?,?,?,?,?,?)`, next.Key.Kind, next.Key.Session.Workspace, next.Key.Session.Slug, next.Key.Session.Incarnation,
-				next.Key.Member, next.Key.Conversation, next.Key.ExternalID, claim[0], claim[1], claim[2], body)
+			err = s.insertManagedAttempt(ctx, next, body)
 		} else {
 			var result sql.Result
 			result, err = s.db.ExecContext(ctx, `UPDATE managed_attempts SET native_session=?,native_instance=?,native_id=?,body=?
@@ -808,6 +809,15 @@ WHERE kind=? AND session_workspace=? AND session_slug=? AND session_incarnation=
 		return nil
 	})
 	return won, err
+}
+
+func (s *ManagedStore) insertManagedAttempt(ctx context.Context, next ManagedAttempt, body []byte) error {
+	key, claim := next.Key, managedClaimColumns(next.Claim)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO managed_attempts
+(kind,session_workspace,session_slug,session_incarnation,member,conversation,external_id,native_session,native_instance,native_id,body)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, key.Kind, key.Session.Workspace, key.Session.Slug, key.Session.Incarnation,
+		key.Member, key.Conversation, key.ExternalID, claim[0], claim[1], claim[2], body)
+	return err
 }
 
 func managedFreshWriter(prior *ManagedAttempt, next ManagedAttempt) bool {

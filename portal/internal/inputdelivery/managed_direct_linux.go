@@ -22,7 +22,7 @@ func (s *ManagedStore) IssueReservedDirect(ctx context.Context, prior, next Mana
 	expected := prior
 	expected.InputIssued = true
 	expected.Intent.Frontier = next.Intent.Frontier
-	return s.issueExactDirect(ctx, prior, next, expected, admit)
+	return s.issueExactDirect(ctx, prior, next, expected, nil, admit)
 }
 
 // ReissueUnadmittedDirect advances an issued reservation whose original frame
@@ -32,14 +32,29 @@ func (s *ManagedStore) IssueReservedDirect(ctx context.Context, prior, next Mana
 // The exact saved frontier and both IDs remain fixed. A retained input proof,
 // an uncertain commit or a stale prior supplies no permission to dispatch.
 func (s *ManagedStore) ReissueUnadmittedDirect(ctx context.Context, prior, next ManagedAttempt, admit ManagedAdmission) (bool, error) {
+	return s.reissueUnadmittedDirect(ctx, prior, next, nil, admit)
+}
+
+// ReissueIntakeDirect applies the same narrow H nonadmission exception to
+// the exact linked FIFO head. The caller still owes the original native
+// proof under destination exclusion. No new native claim is allocated.
+func (s *ManagedStore) ReissueIntakeDirect(ctx context.Context, job ManagedIntake, prior, next ManagedAttempt, admit ManagedAdmission) (bool, error) {
+	if job.State != ManagedIntakeDispatching || !job.Head || job.Request == nil || job.Request.Mode != ManagedIntakeSend ||
+		len(job.Request.AttachmentIDs) != 0 || job.AttemptKey() != prior.Key || !reflect.DeepEqual(job.Native, prior.Claim) {
+		return false, ErrInvalid
+	}
+	return s.reissueUnadmittedDirect(ctx, prior, next, &job, admit)
+}
+
+func (s *ManagedStore) reissueUnadmittedDirect(ctx context.Context, prior, next ManagedAttempt, job *ManagedIntake, admit ManagedAdmission) (bool, error) {
 	if !prior.InputIssued || prior.Retired || prior.InputProof.State != "" ||
 		next.Intent.ControllerGeneration <= prior.Intent.ControllerGeneration {
 		return false, ErrInvalid
 	}
-	return s.issueExactDirect(ctx, prior, next, prior, admit)
+	return s.issueExactDirect(ctx, prior, next, prior, job, admit)
 }
 
-func (s *ManagedStore) issueExactDirect(ctx context.Context, prior, next, expected ManagedAttempt, admit ManagedAdmission) (bool, error) {
+func (s *ManagedStore) issueExactDirect(ctx context.Context, prior, next, expected ManagedAttempt, job *ManagedIntake, admit ManagedAdmission) (bool, error) {
 	if s.version != 2 || s.provisionedWorkspaceName == "" || admit == nil ||
 		prior.Validate(s.workspace) != nil || next.Validate(s.workspace) != nil ||
 		!plainReservedDirect(prior) {
@@ -73,6 +88,22 @@ func (s *ManagedStore) issueExactDirect(ctx context.Context, prior, next, expect
 		}
 		if !reflect.DeepEqual(current, prior) {
 			return nil
+		}
+		if job == nil {
+			if err := s.checkLegacyIntake(ctx, next); err != nil {
+				return err
+			}
+		} else {
+			if available, err := s.intakeAvailable(ctx); err != nil || !available {
+				return errors.Join(ErrInvalid, err)
+			}
+			current, same, err := s.sameIntake(ctx, *job)
+			if err != nil || !same {
+				return err
+			}
+			if !intakeMatchesAttempt(current, prior, key.ExternalID) {
+				return ErrConflict
+			}
 		}
 		composer := key
 		composer.Kind = ManagedComposer
