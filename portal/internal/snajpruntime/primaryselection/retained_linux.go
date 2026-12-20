@@ -5,8 +5,10 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
@@ -42,4 +44,48 @@ func (o Origin) MatchesRetained(scope Scope, lead sessionlaunch.LeadCustody) boo
 		binding.Conversations[0] == (session.BackendConversation{
 			Address: "lead", State: "ready", Incarnation: scope.LeadIncarnation, NativeID: scope.NativeSessionID,
 		})
+}
+
+// AppliedSelection is the latest exact committed native settings change for a
+// retained lead. A zero sequence leaves the original launch choice in effect.
+type AppliedSelection struct {
+	Sequence    uint64
+	OperationID string
+	Choice      string
+	Settings    sessionview.PrimarySettings
+}
+
+// ReadAppliedSelection selects by native journal sequence, independent of
+// insertion order and unrelated journal changes to the SettingsRevision.
+func ReadAppliedSelection(ctx context.Context, store *inputdelivery.ManagedStore,
+	scope Scope, lead sessionlaunch.LeadCustody,
+) (AppliedSelection, error) {
+	var latest AppliedSelection
+	sequences := make(map[uint64]bool)
+	err := store.VisitSelections(ctx, scope.Session, scope.LeadIncarnation, func(value inputdelivery.ManagedSelectionRecord) error {
+		saved, err := decodeManagedSelection(value)
+		if err != nil {
+			return err
+		}
+		if saved.Scope != scope || !saved.Origin.MatchesRetained(scope, lead) || saved.Terminal == nil {
+			return errEvidence
+		}
+		if saved.Terminal.State != "completed" || !saved.Terminal.Proof.Changed {
+			return nil
+		}
+		proof := saved.Terminal.Proof
+		if sequences[proof.Sequence] {
+			return errEvidence
+		}
+		sequences[proof.Sequence] = true
+		if proof.Sequence > latest.Sequence {
+			latest = AppliedSelection{Sequence: proof.Sequence, OperationID: saved.Requested.OperationID,
+				Choice: *saved.Requested.ProviderID, Settings: proof.Applied}
+		}
+		return nil
+	})
+	if err != nil {
+		return AppliedSelection{}, err
+	}
+	return latest, nil
 }

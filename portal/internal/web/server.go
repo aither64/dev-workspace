@@ -292,6 +292,8 @@ type Server struct {
 	trustedOrigins         []string
 	installedTeams         *agentteams.Installed
 	readDiagnostics        readDiagnosticState
+
+	snajpagentDurableSendWake chan struct{}
 }
 
 type hostProfileIdentity struct {
@@ -811,6 +813,10 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		go server.reconcileThreadInstructions()
 	}
 	if err := server.resumeArchivePreparations(); err != nil {
+		server.Close()
+		return nil, err
+	}
+	if err := server.startSnajpagentDurableSend(ctx); err != nil {
 		server.Close()
 		return nil, err
 	}

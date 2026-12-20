@@ -1,0 +1,195 @@
+//go:build linux
+
+package web
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"time"
+
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+)
+
+var errSnajpagentDurableSendSuperseded = errors.New("saved delivery authority changed")
+
+// A worker obtains these checks from the exact retained head while holding
+// the transition, runtime, Team and destination guards. No HTTP grant enters
+// the native execution path.
+type snajpagentDurableDirect struct {
+	intent        snajpagentDirectIntent
+	nativeID      string
+	stop          string
+	admit         func(context.Context) error
+	selection     func(context.Context, snajpagentFrontierSelection) error
+	lookupRenewal bool
+	commit        func(context.Context, *inputdelivery.ManagedAttempt, inputdelivery.ManagedAttempt) error
+}
+
+// Without an exact intake commit callback this adapter only reconciles the
+// linked claim. A passive bare miss can advance only through the H proof.
+func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajpagentHistoryLead,
+	store *inputdelivery.ManagedStore, job snajpagentDurableDirect,
+) (backend.SendResult, error) {
+	held := backend.SendResult{Outcome: backend.Unknown}
+	scope, custody := lead.audience.receipt, lead.custody
+	writer := s.snajpagentDurableDirectWriter(lead)
+	installed, services := s.config.SnajpagentNew, s.snajpagentHistory.services.protected
+	if installed == nil || installed.CheckAuthority == nil || services.direct == nil || writer == nil ||
+		services.storeVersion != 2 || store == nil || job.admit == nil ||
+		job.intent.Recipient != lead.audience.handle.Conversation || job.intent.Files != nil ||
+		job.intent.PrivateInput != nil || job.intent.PlanContext != "" || job.intent.Ordinary ||
+		!validSnajpagentOrdinaryText(job.intent.Text) || !queueClientMessageIDPattern.MatchString(job.intent.BrowserID) {
+		return held, sessionlaunch.ErrHeld
+	}
+	read := func(ctx context.Context, requested SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		if requested != scope {
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}
+		if err := installed.CheckAuthority(ctx); err != nil {
+			return SnajpagentReceiptAdmission{}, err
+		}
+		return lead.admit(ctx, scope)
+	}
+	scopeForStore := inputdelivery.ManagedProvisionScope{
+		WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, StoreVersion: 2,
+	}
+	access := snajpagentDirectAccess{Transition: lead.transition, Provision: scopeForStore,
+		Read: read, Owner: custody.Owner, store: store, destination: lead,
+		openPassive: func(ctx context.Context, current sessionlaunch.LeadCustody) (*sessionview.Client, func(context.Context) error, error) {
+			if !reflect.DeepEqual(current, custody) {
+				return nil, nil, sessionlaunch.ErrHeld
+			}
+			client, peer, _, err := s.connectSnajpagentProtectedOwner(ctx, current)
+			return client, peer, err
+		},
+	}
+
+	if job.lookupRenewal && writer.AllowsDirectReadmission {
+		access.renewLookup = job.commit == nil
+		access.resumeCheck = job.admit
+		access.readAttached = func(ctx context.Context, current sessionlaunch.LeadCustody) (bool, error) {
+			ctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+			defer cancel()
+			if !reflect.DeepEqual(current, custody) {
+				return false, sessionlaunch.ErrHeld
+			}
+			group, err := verifySnajpagentHistoryOwner(ctx, services.host, current)
+			if err != nil {
+				return false, err
+			}
+			return services.direct.controllerAttached(ctx, current, group)
+		}
+	}
+
+	var issue *snajpagentDirectIssue
+	if job.commit != nil {
+		if job.selection == nil || !snajpagentNativeID.MatchString(job.nativeID) {
+			return held, sessionlaunch.ErrHeld
+		}
+		if custody.Spec.Worker.FixedPrimarySelection || lead.selection.Selectable && services.selectionMenu != nil {
+			if err := s.bindSnajpagentDeliverySelection(ctx, lead); err != nil {
+				return held, err
+			}
+		}
+
+		selection := lead.selection
+		var permitGatewayExpiry bool
+		action := func(ctx context.Context) error {
+			if err := job.admit(ctx); err != nil {
+				return err
+			}
+			if services.admitSend == nil || s.installedTeams == nil || s.installedTeams.Managed && !lead.teamHeld {
+				return sessionlaunch.ErrHeld
+			}
+			if err := s.checkSnajpagentFixedProvider(ctx, lead); err != nil {
+				return err
+			}
+			return services.admitSend(ctx, scope, custody, selection)
+		}
+		issue = &snajpagentDirectIssue{
+			RequestID: job.nativeID, host: services.host, native: *services.direct, commitIssue: job.commit,
+			action: func(ctx context.Context, _ snajpagentDirectIntent) error { return action(ctx) },
+			checkStop: func(ctx context.Context, settled stop.Settled) error {
+				if settled.OperationID != job.stop {
+					return errSnajpagentDurableSendSuperseded
+				}
+				return ctx.Err()
+			},
+			selection: func(ctx context.Context, _ snajpagentDirectIntent, snapshot ownerlaunch.JournalSnapshot, state sessionview.State) error {
+				current, err := s.snajpagentDirectSelectionAtState(lead, state)
+				if err != nil || snapshot.Owner != custody.Owner || !validSnajpagentFrontierSelection(current) ||
+					!snajpagentGoalMarkerMatches(state, custody.Spec.Worker.GoalPolicyV1, current.Selectable) ||
+					state.Provider != current.Provider || state.Model != current.Model || state.Effort != current.Effort {
+					return errSnajpagentDirectSelection
+				}
+				if err := s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state); err != nil {
+					return err
+				}
+				if err := job.selection(ctx, current); err != nil {
+					return err
+				}
+				selection = current
+				permitGatewayExpiry = snajpagentGatewayDeliveryAllowsExpiry(custody.Spec.Worker, lead.receipt, selection)
+				return ctx.Err()
+			},
+		}
+		if custody.Spec.Worker.NativeTeamFallback || custody.Spec.Worker.NativeDirect {
+			issue.enrollment = func(ctx context.Context, state sessionview.State) (string, error) {
+				return s.snajpagentDirectEnrollment(ctx, state, permitGatewayExpiry, action)
+			}
+		}
+		if writer.DurableDirectSnapshotReady {
+			issue.waitForTimer = s.snajpagentDurableDirectTimerProof
+		}
+	}
+	return s.deliverSnajpagentDirect(ctx, job.intent, access, issue)
+}
+
+func (s *Server) snajpagentDurableDirectTimerProof(ctx context.Context, client *sessionview.Client,
+	pin snajpagentDirectPin, _ *inputdelivery.ManagedStore,
+) error {
+	bound := sessionview.DirectWatermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
+	proved, err := snajpagentDirectSnapshotExcludesTimers(ctx, client, bound, pin.initial.ActiveGoals.GoalSetRevision)
+	if err != nil {
+		return err
+	}
+	if !proved {
+		return errSnajpagentDirectTimerUnavailable
+	}
+	return ctx.Err()
+}
+
+// These reasons certify pre-append refusal only on the exact qualified
+// native writer and an already validated scoped Direct receipt.
+func (s *Server) snajpagentDurableDirectCanRenew(lead *snajpagentHistoryLead, receipt sessionview.DirectReceipt) bool {
+	if s.snajpagentDurableDirectWriter(lead) == nil || !receipt.Scoped || receipt.Status != sessionview.Rejected || receipt.Sequence != 0 || receipt.Event != "" {
+		return false
+	}
+	switch receipt.Detail {
+	case "owner is busy", "stale direct input frontier":
+		return true
+	default:
+		return false
+	}
+}
+
+// The first durable worker supports only the qualified plain Direct pairs.
+// A retained read-only writer never supplies native issue authority.
+func (s *Server) snajpagentDurableDirectWriter(lead *snajpagentHistoryLead) *SnajpagentPairedWriter {
+	installed, app := s.config.SnajpagentNew, lead.custody.Spec.Descriptor.AppStorePath
+	if installed == nil || app == "" {
+		return nil
+	}
+	for _, writer := range []*SnajpagentPairedWriter{installed.PairedWriter, installed.PreviousPrimaryWriter} {
+		if writer != nil && writer.PackageRoot == app && (writer.AllowsDirectReadmission || writer.DurableDirectSnapshotReady) {
+			return writer
+		}
+	}
+	return nil
+}

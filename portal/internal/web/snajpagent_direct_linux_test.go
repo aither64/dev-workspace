@@ -1351,12 +1351,13 @@ func TestSnajpagentDirectRetainsReceiptAfterSendWithdrawal(t *testing.T) {
 
 type protectedDirectHTTPFixture struct {
 	*privateProtectedPagingFixture
-	native      snajpagentDirectNative
-	activeAtPin atomic.Bool
-	connects    atomic.Int32
-	pins        atomic.Int32
-	peer        func(*initialInputWirePeer) error
-	done        <-chan error
+	native        snajpagentDirectNative
+	snapshotReady bool
+	activeAtPin   atomic.Bool
+	connects      atomic.Int32
+	pins          atomic.Int32
+	peer          func(*initialInputWirePeer) error
+	done          <-chan error
 }
 
 func newProtectedDirectHTTPFixture(t *testing.T, provisioned bool) *protectedDirectHTTPFixture {
@@ -1402,6 +1403,9 @@ func newProtectedDirectHTTPFixtureWithPeer(t *testing.T, provisioned bool, peer 
 			features := []string{"observe", "control", "receipts", sessionview.DirectSubmitCapability}
 			if f.selected.Load() {
 				features = append(features, sessionview.SelectPrimaryCapability)
+			}
+			if f.snapshotReady {
+				features = append(features, sessionview.SnapshotReadyCapability)
 			}
 			if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
 				"type": "capabilities", "version": 1, "session": id.SessionID, "instance": id.InstanceID,
@@ -3987,5 +3991,88 @@ func TestSnajpagentProtectedDirectHTTPPartialIngressCancellation(t *testing.T) {
 	}
 	if f.sendChecks.Load() != checks || f.pins.Load() != 0 || f.connects.Load() != 0 {
 		t.Fatal("canceled staging reached resolver or native work")
+	}
+}
+
+func TestSnajpagentDurableDirectIssueBoundary(t *testing.T) {
+	for _, outcome := range []string{"uncertain commit", "withdrawn after commit", "pending"} {
+		t.Run(outcome, func(t *testing.T) {
+			f := newSnajpagentDirectFixture(t)
+			ctx := t.Context()
+			if err := f.withManagedStore(ctx, true, func(transition *os.File, store *inputdelivery.ManagedStore) error {
+				access, issue, live := f.live(t, transition, func(w *initialInputWirePeer) error {
+					if err := f.bindWire(w); err != nil {
+						return err
+					}
+					if err := f.lookupMiss(w); err != nil {
+						return err
+					}
+					if outcome != "pending" {
+						return w.closed()
+					}
+					if err := f.lookupMiss(w); err != nil {
+						return err
+					}
+					if err := w.exchange(f.submit(), f.reply(sessionview.Pending, 0, "")); err != nil {
+						return err
+					}
+					return w.closed()
+				})
+				access.store = store
+				commits := 0
+				issue.commitIssue = func(ctx context.Context, prior *inputdelivery.ManagedAttempt, issued inputdelivery.ManagedAttempt) error {
+					commits++
+					if prior != nil || !issued.InputIssued || issued.Key != f.key() || issued.Claim == nil ||
+						issued.Claim.RequestID != f.claim.RequestID {
+						return errors.New("inexact durable worker commit")
+					}
+					if _, err := store.Load(ctx, f.key()); !errors.Is(err, inputdelivery.ErrNotFound) {
+						return errors.New("unissued native row preceded the durable worker commit")
+					}
+					// The production intake links these in one transaction. Here
+					// use the legacy fixture store to test only the frame boundary.
+					row := issued
+					row.InputIssued = false
+					admit := func(ctx context.Context, _ inputdelivery.ManagedAttempt) error { return ctx.Err() }
+					if won, err := store.CAS(ctx, nil, row, admit); err != nil || !won {
+						return fmt.Errorf("fixture reservation: %t, %v", won, err)
+					}
+					if won, err := store.CAS(ctx, &row, issued, admit); err != nil || !won {
+						return fmt.Errorf("fixture issue: %t, %v", won, err)
+					}
+					if outcome == "uncertain commit" {
+						return errors.New("fixture lost commit reply")
+					}
+					return nil
+				}
+				if outcome == "withdrawn after commit" {
+					live.observe = func(ctx context.Context, calls int, state sessionview.State) (sessionview.State, error) {
+						if commits != 0 {
+							return sessionview.State{}, sessionlaunch.ErrHeld
+						}
+						return state, ctx.Err()
+					}
+				}
+				result, err := f.server.deliverSnajpagentDirect(ctx, f.intent, access, issue)
+				awaitInitialInputPeer(t, live.done)
+				if commits != 1 {
+					t.Fatalf("durable issue committed %d times", commits)
+				}
+				row, loadErr := store.Load(ctx, f.key())
+				if loadErr != nil || !row.InputIssued {
+					t.Fatalf("missing issued evidence: %v", loadErr)
+				}
+				if outcome == "pending" {
+					if err != nil || result.Outcome != backend.Pending || row.InputProof.State != inputdelivery.ManagedProofPending {
+						t.Fatalf("durable worker did not hand off Pending: %+v %v", result, err)
+					}
+				} else if err == nil || result.Outcome != backend.Unknown || row.InputProof.State != "" {
+					t.Fatalf("uncertain or denied issue admitted a frame: %+v %v", result, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

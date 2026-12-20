@@ -103,6 +103,8 @@ type snajpagentDirectIssue struct {
 	bindingRevision uint64
 	files           func(context.Context) (*uploads.UploadClaimProof, error)
 	waitForTimer    func(context.Context, *sessionview.Client, snajpagentDirectPin, *inputdelivery.ManagedStore) error
+	checkStop       func(context.Context, stop.Settled) error
+	commitIssue     func(context.Context, *inputdelivery.ManagedAttempt, inputdelivery.ManagedAttempt) error
 	store           *inputdelivery.ManagedStore
 	renewableOffer  bool
 	allowRenewal    bool
@@ -425,6 +427,11 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 			}
 			if err := s.checkSnajpagentDirectStopClaim(ctx, access.Transition, guard, destination.writerCustody(), target, settled, claim.RequestID, delivery.reserved); err != nil {
 				return err
+			}
+			if issue.checkStop != nil {
+				if err := issue.checkStop(ctx, settled); err != nil {
+					return err
+				}
 			}
 			issue.stop = settled
 			return nil
@@ -889,14 +896,9 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				pinned := snajpagentPinnedHistory{
 					snapshot: snapshot, bound: history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256},
 				}
-				selection := op.lead.selection
-				if lead.Spec.Worker.FixedPrimarySelection ||
-					selection.Selectable && op.runtime.services.protected.selectionMenu != nil {
-					var err error
-					selection, err = currentSnajpagentSelection(op.lead, state)
-					if err != nil {
-						return errors.Join(errSnajpagentDirectSelection, err)
-					}
+				selection, err := op.server.snajpagentDirectSelectionAtState(op.lead, state)
+				if err != nil {
+					return errors.Join(errSnajpagentDirectSelection, err)
 				}
 				current := snajpagentSendFrontier(op.runtime.key, op.grant, lead.Owner, pinned, selection, state, issue.stop.OperationID, op.lead.binding.Revision)
 				if op.ordinary && current != "" {
@@ -923,12 +925,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		}
 		if lead.Spec.Worker.NativeTeamFallback || lead.Spec.Worker.NativeDirect {
 			issue.enrollment = func(ctx context.Context, state sessionview.State) (string, error) {
-				installed := op.server.config.SnajpagentNew
-				value, err := snajpagentWriterEnrollment(ctx, installed, state, op.checkAction)
-				if err != nil || !snajpagentEnrollmentAdmitsGateway(value, allowGatewayExpiry) {
-					return "", errors.Join(sessionlaunch.ErrHeld, err)
-				}
-				return installed.AuthDirectory, ctx.Err()
+				return op.server.snajpagentDirectEnrollment(ctx, state, allowGatewayExpiry, op.checkAction)
 			}
 		}
 		if isPlan {
@@ -1052,6 +1049,27 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 	return op.publishSend(ctx, result, busy && !isPlan)
 }
 
+// Direct execution binds current settings from its proved native state.
+// The caller separately admits the action that selected those settings.
+func (s *Server) snajpagentDirectSelectionAtState(lead *snajpagentHistoryLead, state sessionview.State) (snajpagentFrontierSelection, error) {
+	selection := lead.selection
+	if lead.custody.Spec.Worker.FixedPrimarySelection || selection.Selectable && s.snajpagentHistory.services.protected.selectionMenu != nil {
+		return currentSnajpagentSelection(lead, state)
+	}
+	return selection, nil
+}
+
+func (s *Server) snajpagentDirectEnrollment(ctx context.Context, state sessionview.State, allowGatewayExpiry bool,
+	check func(context.Context) error,
+) (string, error) {
+	installed := s.config.SnajpagentNew
+	value, err := snajpagentWriterEnrollment(ctx, installed, state, check)
+	if err != nil || !snajpagentEnrollmentAdmitsGateway(value, allowGatewayExpiry) {
+		return "", errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	return installed.AuthDirectory, ctx.Err()
+}
+
 func (native *snajpagentDirectNative) controllerAttached(ctx context.Context, custody sessionlaunch.LeadCustody, group string) (bool, error) {
 	read := native.readAttached
 	if read == nil {
@@ -1116,6 +1134,7 @@ type snajpagentDirectDelivery struct {
 	recheck         func(context.Context) error
 	bindingRevision uint64
 	reserved        *inputdelivery.ManagedAttempt
+	commitIssue     func(context.Context, *inputdelivery.ManagedAttempt, inputdelivery.ManagedAttempt) error
 }
 
 // Only a validated, durably retained receipt supplies this response metadata.
@@ -1286,6 +1305,7 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 			return held, err
 		}
 	}
+	d.commitIssue = issue.commitIssue
 	issued, err := d.saveIssued(ctx, row, admit)
 	if err != nil {
 		return held, err
@@ -1358,7 +1378,9 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 	if d.access.recoverIssued != nil && (err != nil || settled.Outcome == backend.Unknown) {
 		return recover(err)
 	}
-	if err != nil || settled.Outcome != backend.Pending {
+	if err != nil || settled.Outcome != backend.Pending || issue.commitIssue != nil {
+		// The durable dispatcher can reopen this exact claim without
+		// occupying the destination while native execution settles.
 		return settled, err
 	}
 	// The Pending CAS completed before reading settlement on the same client.
@@ -1561,6 +1583,23 @@ func (d snajpagentDirectDelivery) saveIssued(ctx context.Context, row inputdeliv
 	if err := admit(); err != nil {
 		return zero, err
 	}
+	issued := row
+	issued.InputIssued = true
+	if d.commitIssue != nil {
+		// The accepted intake row replaces the legacy unissued row. Only
+		// a transaction joining that exact head to this native claim can
+		// authorize the effect. Do not retry on uncertain persistence.
+		if err := d.checkRead(ctx); err != nil {
+			return zero, err
+		}
+		if err := d.commitIssue(ctx, d.reserved, issued); err != nil {
+			return zero, err
+		}
+		if err := admit(); err != nil {
+			return zero, err
+		}
+		return issued, nil
+	}
 	prior := &row
 	if d.reserved == nil {
 		if err := d.save(ctx, nil, row); err != nil {
@@ -1575,8 +1614,6 @@ func (d snajpagentDirectDelivery) saveIssued(ctx context.Context, row inputdeliv
 			return zero, err
 		}
 	}
-	issued := row
-	issued.InputIssued = true
 	if err := d.save(ctx, prior, issued); err != nil {
 		return zero, err
 	}

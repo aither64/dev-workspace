@@ -45,6 +45,9 @@ const (
 // package. The creation owner independently checks registration and generation
 // with its transition and destination locks held.
 type SnajpagentNewServices struct {
+	// DurableSend requires a serving package and lifecycle paths that
+	// understand retained durable Send intake before admitting any jobs.
+	DurableSend                         bool
 	HostStateRoot, HostHelper, NixStore string
 	AuthDirectory, GatewayProvider      string
 	CheckAuthority                      func(context.Context) error
@@ -160,6 +163,9 @@ type SnajpagentPairedWriter struct {
 	Check       func(context.Context) error
 	// AllowsDirectReadmission is qualified by the exact installed native writer.
 	AllowsDirectReadmission bool
+	// DurableDirectSnapshotReady qualifies the original Direct writer for
+	// typed refusal retry and its positive native timer proof before issue.
+	DurableDirectSnapshotReady bool
 	// Fresh validates intake and returns the release function for its serving lock.
 	Fresh func(context.Context) (release func(), err error)
 	// CheckFileContinuity revalidates the retained pair and its writer's file

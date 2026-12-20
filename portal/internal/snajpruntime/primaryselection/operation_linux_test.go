@@ -2653,6 +2653,23 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(read, first) || fixtureFile(t, f.events) != "RS" {
 			t.Fatalf("cold terminal read = %+v, %v frames=%q", read, err, fixtureFile(t, f.events))
 		}
+		readApplied := func(id, hostProvider string, settings sessionview.PrimarySettings, after uint64) uint64 {
+			t.Helper()
+			opened, err := cold.Store.open(t.Context(), f.scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer opened.Close(t.Context())
+			projected, err := ReadAppliedSelection(t.Context(), opened.managed, f.scope, f.live.Custody)
+			if err != nil || projected.Sequence <= after || projected.OperationID != id ||
+				projected.Choice != hostProvider || projected.Settings != settings {
+				t.Fatalf("retained applied choice = %+v, %v", projected, err)
+			}
+			return projected.Sequence
+		}
+		firstSequence := readApplied(browserID, second.Choice.ID, sessionview.PrimarySettings{
+			Provider: second.Source.Provider, Model: model.Model, Effort: high,
+		}, 0)
 		f.lost = false
 
 		state, err = f.ReadWorkerProvider(t.Context(), f.id)
@@ -2668,6 +2685,9 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 			returned.Applied.ProviderID != original.Choice.ID || fixtureFile(t, f.events) != "RSRS" {
 			t.Fatalf("return provisioned selection = %+v, %v frames=%q", returned, err, fixtureFile(t, f.events))
 		}
+		readApplied(browserNext, original.Choice.ID, sessionview.PrimarySettings{
+			Provider: original.Source.Provider, Model: modelID, Effort: effort,
+		}, firstSequence)
 		again, err := cold.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
 		if err != nil || !reflect.DeepEqual(again, first) || fixtureFile(t, f.events) != "RSRS" {
 			t.Fatalf("first terminal changed after return = %+v, %v frames=%q", again, err, fixtureFile(t, f.events))
