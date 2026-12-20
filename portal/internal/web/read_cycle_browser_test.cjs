@@ -26,13 +26,13 @@ const conversationWorkSource = () => appSection("  const mountConversationWork =
 const tick = () => new Promise(setImmediate);
 const deferred = () => {let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};};
 
-test("protected composer explicitly checks the original delivery and fences its result", async t => {
+test("protected composer checks the original delivery once and fences its result", async t => {
   const {mountProtectedDirectComposer, createProtectedLeadClient} = require("./static/app.js");
   const id = "00112233-4455-4677-8899-aabbccddeeff", selection = "a".repeat(64), scope = "b".repeat(64);
   const message = "saved draft", turn = "c".repeat(32);
   const receipt = attempt => ({clientUserMessageId: id, turnId: attempt.turn || "", steered: Boolean(attempt.turn)});
   function mount({saved = null, visible = true, steer = false, values = new Map(), issued = new Map(), accepted = new Map(),
-    failPromotion = false, failAccepted = false, failIssueRemoval = false, draft = saved ? "" : message} = {}) {
+    failPromotion = false, failAfterMove = false, failAccepted = false, failIssueRemoval = false, draft = saved ? "" : message} = {}) {
     const textarea = Object.assign(new EventTarget(), {maxLength: 100, value: draft});
     const form = Object.assign(new EventTarget(), {elements: {message: textarea}, querySelector: () => null});
     const check = new EventTarget(), send = new EventTarget();
@@ -48,6 +48,7 @@ test("protected composer explicitly checks the original delivery and fences its 
     }});
     const sessionStorage = {getItem: key => values.get(key) ?? null, setItem(key, value) {
       if (failPromotion && key.endsWith(".order") && JSON.parse(value).entries.length === 0) throw new Error("interrupted promotion");
+      if (failAfterMove && key.endsWith(".order") && issued.has(id)) throw new Error("interrupted after moving the chosen head");
       values.set(key, value);
     }};
     const browser = {sessionStorage, crypto: {randomUUID() { uuidCalls++; return id; }}};
@@ -90,18 +91,29 @@ test("protected composer explicitly checks the original delivery and fences its 
     f.textarea.dispatchEvent(new Event("input"));
     original.reject(new TypeError("dispatch response lost"));
     await tick();
-    assert.equal(f.requests.length, 1);
-    f.check.dispatchEvent(new Event("click"));
+    assert.equal(f.requests.length, 2);
     sameLookup(original, f.requests[1]);
     for (let i = 0; i < 10; i++) f.composer.update();
+    f.check.dispatchEvent(new Event("click"));
     assert.equal(f.requests.length, 2);
     f.requests[1].resolve(receipt(f.saved()));
     await tick();
     assert.equal(f.saved().id, id, "accepted input stays lookup-only until visible");
     assert.equal(f.textarea.value, message, "an equal-text edit is still a newer draft");
     assert.equal(f.uuidCalls(), 1);
-    assert.equal(f.refreshes.length, 2);
+    assert.equal(f.refreshes.length, 1);
   }
+  const ambiguous = mount();
+  ambiguous.form.dispatchEvent(new Event("submit", {cancelable: true}));
+  ambiguous.requests[0].reject(new TypeError("original response lost"));
+  await tick();
+  sameLookup(ambiguous.requests[0], ambiguous.requests[1]);
+  ambiguous.requests[1].reject(new TypeError("lookup response lost"));
+  await tick();
+  assert.equal(ambiguous.requests.length, 2);
+  assert.equal(ambiguous.saved().id, id);
+  assert.equal(ambiguous.check.disabled, false);
+
   const saved = {id, selection, message};
   const restored = mount({saved, visible: false});
   await tick();
@@ -135,6 +147,25 @@ test("protected composer explicitly checks the original delivery and fences its 
   recovered.requests[0].resolve(receipt(issued.get(id)));
   await tick();
   assert.equal(issued.size, 1, "accepted original survives until the exact visible handoff");
+
+  const orderKey = `workspace-portal.protected-direct.${scope}.order`;
+  const inert = {id: "11112233-4455-4677-8899-aabbccddeeff", message: "Restored unsent text",
+    action: "send", attachmentIds: [], state: "waiting"};
+  const skippedOrder = new Map([[orderKey, JSON.stringify({schema: 1, entries: [inert]})]]);
+  const skippedIssues = new Map();
+  const interruptedSkip = mount({values: skippedOrder, issued: skippedIssues, failAfterMove: true});
+  interruptedSkip.form.dispatchEvent(new Event("submit", {cancelable: true}));
+  await tick();
+  assert.equal(interruptedSkip.requests.length, 0);
+  assert.deepEqual(JSON.parse(skippedOrder.get(orderKey)).entries.map(row => row.id), [id, inert.id]);
+  assert.deepEqual(skippedIssues.get(id), saved);
+  interruptedSkip.leave();
+  const restoredSkip = mount({values: skippedOrder, issued: skippedIssues, draft: ""});
+  await tick();
+  assert.equal(restoredSkip.requests.length, 0);
+  assert.deepEqual(JSON.parse(skippedOrder.get(orderKey)).entries, [inert]);
+  restoredSkip.check.dispatchEvent(new Event("click"));
+  assert.deepEqual(restoredSkip.requests[0].body, {message, clientUserMessageId: id, retry: true});
 
   const renewingOrder = new Map(), renewingIssues = new Map();
   const renewing = mount({values: renewingOrder, issued: renewingIssues, failIssueRemoval: true});

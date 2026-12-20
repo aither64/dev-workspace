@@ -772,9 +772,11 @@ refresh and has no effect on delivery.
 Snajpagent keeps a preview of your message and attachments in the same tab
 until the message appears in the conversation or under **Queued messages**.
 After a reload, choose **Resume sending** for the first message still waiting
-in the tab. **Drop message** removes a waiting message. **Check delivery** looks
-up the original submission without sending it again. You can send a separate
-message whenever the composer offers that action.
+in the tab. A new message can pass restored messages that have not resumed
+and steers whose original turn has ended. **Drop message** removes a waiting
+message. If a plain lead Send or Steer reply is ambiguous, the open composer
+checks the original submission once. **Check delivery** can look it up again
+without sending another message.
 
 Some retained Snajpagent sessions can only accept a new turn after a scheduled
 timer has run and the lead is idle again. A plain message can wait under

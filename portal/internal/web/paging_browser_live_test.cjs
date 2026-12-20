@@ -91,9 +91,6 @@ async function checkDirectComposer(browser, baseURL, slug) {
   await expect(notice(b)).toBeHidden();
   await expect(message(b)).toHaveValue("");
   await a.evaluate(() => window.fixtureSends[0].reject(new TypeError("Fixture lost the original response")));
-  await expect(check(a)).toBeEnabled();
-  await count(a, 1);
-  await check(a).click();
   await count(a, 2);
   await expect(preview(a)).toHaveText("Original draft");
   const retry = (await sends(a))[1];
@@ -142,10 +139,14 @@ async function checkDirectComposer(browser, baseURL, slug) {
   await send(a).click();
   await count(a, 3);
   await answer(a, 2, 503, {code: "message_not_sent", notSent: true, retryable: true});
-  await expect(notice(a)).toHaveText("The message was not sent. Try again.");
-  await expect(message(a)).toHaveValue("Later draft");
+  const renewal = a.locator(`${pendingRow}[data-receipt-state="waiting"]`).filter({hasText: "Later draft"});
+  await expect(renewal).toBeVisible();
+  await expect(notice(a)).toBeHidden();
+  await expect(message(a)).toHaveValue("");
   await a.clock.fastForward(10_000);
   await count(a, 3);
+  await renewal.getByRole("button", {name: "Drop message", exact: true}).click();
+  await expect(renewal).toHaveCount(0);
 
   const d = await context.newPage();
   await d.goto(url);
@@ -177,9 +178,6 @@ async function checkDirectComposer(browser, baseURL, slug) {
   assert.equal(stalled.body.message, "//retry");
   await message(d).fill("Edited while sending");
   await d.clock.fastForward(36_000);
-  await expect(check(d)).toBeEnabled();
-  await count(d, 1);
-  await check(d).click();
   await expect(d.locator(pendingRow)).toContainText("Checking delivery…");
   await expect(check(d)).toBeDisabled();
   await count(d, 2);
@@ -212,7 +210,8 @@ async function checkDirectComposer(browser, baseURL, slug) {
 }
 
 async function checkProtectedPendingLead(page, baseURL, slug) {
-  const threadId = "a".repeat(32), turnId = "b".repeat(32);
+  const threadId = "a".repeat(32);
+  let turnId = "b".repeat(32);
   const text = "Repeat <em>the message</em>";
   const incoming = (sequence, message, kind = "input_received") => ({
     itemId: `event/${sequence}/${kind}`, kind: "userMessage", text: message, turnId, turnStatus: "completed",
@@ -244,6 +243,7 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
     const request = route.request(), body = request.postDataJSON();
     assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
     const sequence = 8 + 4 * calls.length;
+    const issuedTurn = turnId;
     calls.push(body);
     if (working) {
       const gate = Promise.withResolvers();
@@ -253,7 +253,7 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
     const kind = body.delivery === "steer" ? "steering_added" :
       body.delivery === "followUp" ? "future_turn_queued" : "input_received";
     await route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": `event/${sequence}/${kind}`}, json: {clientUserMessageId: body.clientUserMessageId,
-      turnId: body.delivery === "steer" ? turnId : "", steered: body.delivery === "steer"}});
+      turnId: body.delivery === "steer" ? issuedTurn : "", steered: body.delivery === "steer"}});
   });
   const refreshNewest = async () => {
     const response = page.waitForResponse(reply => reply.url().endsWith("/thread/page"));
@@ -374,6 +374,37 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
     [text, undefined, false], [raw, "steer", false], [nextSteer, "steer", false],
     [firstQueued, "followUp", false], [nextQueued, "followUp", false]]);
   assert.equal(new Set(calls.map(body => body.clientUserMessageId)).size, 6);
+
+  const beforeTurnChange = "Steer already in flight", repeated = "Same text in a later turn";
+  await capture(beforeTurnChange, "Steer now");
+  await expect.poll(() => burst.has(beforeTurnChange)).toBe(true);
+  await capture(repeated, "Steer now");
+  const waitingID = await page.evaluate(() => {
+    const target = document.body.dataset.protectedDirectKey;
+    return JSON.parse(sessionStorage.getItem(`workspace-portal.protected-direct.${target}.order`)).entries[0].id;
+  });
+  const stranding = receipt.filter({hasText: "The original turn is no longer active."});
+  entries.push(incoming(32, beforeTurnChange, "steering_added"));
+  turnId = "e".repeat(32);
+  await release(beforeTurnChange);
+  await page.clock.fastForward(5_500);
+  await expect(stranding).toContainText(repeated);
+  assert.equal(calls.length, 7, "the waiting Steer was never issued against another turn");
+
+  await capture(repeated, "Steer now");
+  await expect.poll(() => calls.length).toBe(8);
+  assert.equal(calls[7].delivery, "steer");
+  assert.equal(calls[7].retry, false);
+  assert.notEqual(calls[7].clientUserMessageId, waitingID);
+  await draft.fill("Preserve an independent draft");
+  const unsent = page.locator(`${pendingRow}[data-receipt-state="waiting"]`).filter({hasText: repeated});
+  await unsent.getByRole("button", {name: "Drop message", exact: true}).click();
+  await expect(unsent).toHaveCount(0);
+  await expect(draft).toHaveValue("Preserve an independent draft");
+  entries.push(incoming(36, repeated, "steering_added"));
+  await release(repeated);
+  await expect(receipt).toHaveCount(0);
+  assert.equal(calls.length, 8);
 }
 
 async function checkProtectedComposer(page, baseURL, slug) {

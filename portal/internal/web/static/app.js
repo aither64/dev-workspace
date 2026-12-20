@@ -465,7 +465,7 @@
     (entry.delivery === "steer" ? "Waiting for Pi to accept the steer." : "Waiting for Pi to accept the follow-up.") : "";
   // This tab owns dispatch order; the existing send/queue records still own
   // retry identity. Persist uncertainty before HTTP so reload never replays it.
-  const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, reconcile = entry => entry, backend = "codex", limit = 20, promote, validateWaiting}) => {
+  const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, reconcile = entry => entry, backend = "codex", limit = 20, promote, validateWaiting, selectWaitingIndex}) => {
     let entries = [], active = false, activeID = null, paused = false, storageError = null;
     const confirmed = new Map();
     const fresh = new Set();
@@ -531,13 +531,16 @@
       }
     };
     const drain = async (explicit = false, retrying = false) => {
-      if (active || storageError || !reconcileEntries(explicit, retrying) || paused || !entries.length || !canDispatch(entries[0], explicit)) return;
-      const original = entries[0];
-      if (original.state !== "waiting" || !explicit && original.retry && !retrying) return;
+      if (active || storageError || !reconcileEntries(explicit, retrying) || paused || !entries.length) return;
+      const index = promote && selectWaitingIndex ? selectWaitingIndex(entries) : 0;
+      const original = entries[index];
+      if (!original || !canDispatch(original, explicit) || original.state !== "waiting" || !explicit && original.retry && !retrying) return;
       if (promote) {
         active = true; activeID = original.id;
         try {
           if (storage.getItem(key) !== savedOrder) throw new Error("Saved message order changed");
+          // A saved issue can overlap only the first waiting UUID on reload.
+          if (index > 0) persist([original, ...entries.slice(0, index), ...entries.slice(index + 1)]);
           const issued = promote(original, () => {
             persist(entries.slice(1));
             fresh.delete(original.id);
@@ -2331,6 +2334,8 @@
           target.renewal?.id === entry.id && target.renewal.selection === offer.selection) return "";
       return offer.selection;
     };
+    const supersededSteer = (entry, offer) => entry.delivery === "steer" && token(offer?.selection) &&
+      (offer.delivery === "steer" ? entry.turn !== offer.turn : inputReady());
     const load = state => {
       const legacy = state.legacy?.load(), issued = state.issued?.load(), accepted = state.delivered?.load();
       if (!legacy || !issued || !accepted || accepted.length > limit || issued.length > limit ||
@@ -2375,6 +2380,13 @@
       state.previews = saved?.accepted || [];
       if (!saved) return null;
       state.dispatch = createMessageDispatch({storage, key: `${prefix}.order`, validateWaiting: entry => validWaiting(entry, key),
+        selectWaitingIndex(entries) {
+          const offer = liveActions().send;
+          // A current capture with a temporarily missing offer or a pending
+          // renewal still owns its place. Only inert or superseded rows yield.
+          return entries.findIndex(entry => state.renewal?.id === entry.id ||
+            state.fresh.has(entry.id) && !supersededSteer(entry, offer));
+        },
         canDispatch: entry => target === state && !blocked && !active && currentScope() && ownsScope() &&
           state.fresh.has(entry.id) && Boolean(selectionFor(entry)),
         promote(entry, removeWaiting) {
@@ -2548,22 +2560,24 @@
             sending ? "Checking delivery…" : state.status.get(original.id) || unknown, [lookup(original.id)]);
         }
         const attempted = new Set(attempts.map(({id}) => id));
+        const offer = liveActions().send;
         for (const [index, entry] of waiting.entries()) {
           if (attempted.has(entry.id)) continue;
+          const superseded = supersededSteer(entry, offer);
           const drop = {name: "Drop message", disabled: blocked || !current, run: () => {
             try {
               if (target === state && currentScope() && ownsScope() && !blocked && state.dispatch.dropWaiting(entry.id)) state.fresh.delete(entry.id);
             } catch (_) { failStorage(); update(); }
           }};
           const controls = [drop];
-          if (index === 0 && !state.fresh.has(entry.id)) {
+          if (index === 0 && !state.fresh.has(entry.id) && !superseded) {
             controls.unshift({name: "Resume sending", disabled: blocked || !current, run: () => {
               if (target !== state || !currentScope() || !ownsScope() || blocked || state.dispatch.entries[0]?.id !== entry.id) return;
               state.fresh.add(entry.id);
               update();
             }});
           }
-          item(entry, "waiting", "", controls);
+          item(entry, "waiting", superseded ? "Not sent. The original turn is no longer active." : "", controls);
         }
       }
       // Preserve capture order even when accepted receipts and unresolved
@@ -2619,16 +2633,16 @@
         target.previews.find(row => row.id === id && !row.anchor)?.original;
       if (original) void execute(target, original, true);
     };
-    const execute = async (state, original, retry = false, restoreWaiting) => {
+    const execute = async (state, original, retry = false, restoreWaiting, generation = draftGeneration) => {
       const saved = load(state);
       const accepted = saved?.accepted.find(row => row.id === original.id);
       if (!saved || !same(accepted?.original ?? saved.attempts.find(entry => entry.id === original.id), original) || accepted && !retry) {
         failStorage(); update(); return;
       }
       const read = submissions.begin(35_000);
-      const operation = {state, original, retry, generation: draftGeneration};
+      const operation = {state, original, retry, generation};
       active = operation;
-      let settled = false;
+      let settled = false, ambiguous = false;
       consume();
       update();
       const current = () => target === state && currentScope() && ownsScope() && active === operation && read.isCurrent();
@@ -2688,6 +2702,7 @@
             (original.ordinary ? !ordinarySendEvents.has(ordinaryEvent) ||
               (receipt.queuedSubmissionId !== undefined && receipt.queuedSubmissionId !== "") : ordinaryEvent != null)) {
           state.status.set(original.id, unknown);
+          ambiguous = true;
         } else settle(null, receipt, ordinaryEvent);
       } catch (error) {
         if (!current()) return;
@@ -2709,14 +2724,25 @@
         } else if (!read.signal.aborted && error.status === 409 && error.code === "message_pending" && error.pending && !error.notSent &&
             error.clientUserMessageId === original.id && error.delivery === (original.delivery || "")) {
           state.status.set(original.id, "Message delivery is pending.");
-        } else state.status.set(original.id, unknown);
+        } else {
+          state.status.set(original.id, unknown);
+          ambiguous = ![401, 403, 404].includes(error.status);
+        }
       } finally {
         read.signal.removeEventListener("abort", abortRead);
-        const refreshOffer = !settled && target === state && currentScope() && ownsScope();
+        const refreshOffer = !settled && current();
+        const checkOriginal = refreshOffer && ambiguous && !blocked && !retry && state.key === leadKey &&
+          !original.action && !original.plan && !original.ordinary && !original.attachmentIds?.length &&
+          (!original.delivery || original.delivery === "steer");
         read.finish();
         if (active === operation) active = null;
-        if (refreshOffer) refresh(false, false, original);
-        update();
+        // The original durable record remains authoritative across lost replies.
+        // Keep the transport slot through one exact, lookup-only check.
+        if (checkOriginal) await execute(state, original, true, undefined, generation);
+        else {
+          if (refreshOffer) refresh(false, false, original);
+          update();
+        }
       }
     };
     const capture = (actionName, mutation, plan) => {
