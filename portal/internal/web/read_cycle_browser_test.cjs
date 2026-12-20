@@ -1323,7 +1323,29 @@ test("mounted work line keeps idle and classified-wait duration coherent beside 
  }
 });
 
-test("mounted protected Work shows authenticated timing and retries unavailable Activity promptly", async () => {
+test("protected Team uses neutral missing activity while preserving partial metrics", () => {
+  const {teamActivityPresentation} = require("./static/app.js");
+  const options = {neutralMissing: true};
+  const missing = teamActivityPresentation({state: "ready"}, options);
+  assert.equal(missing.activity, "-");
+  assert.equal(missing.detail, "");
+  const stale = teamActivityPresentation({state: "ready", snapshot: {
+    currentState: "working", stale: true, sentMessages: 0, workingMs: 2000, waitingMs: 0, idleMs: 0,
+  }}, options);
+  assert.equal(stale.activity, "-");
+  assert.equal(stale.sent, 0);
+  assert.equal(stale.working, "2s");
+  assert.equal(stale.received, "-");
+  assert.equal(stale.detail, "Partial statistics");
+  const refused = teamActivityPresentation({error: true}, options);
+  assert.equal(refused.activity, "Couldn’t load activity");
+  assert.equal(refused.detail, refused.activity);
+  assert.equal(teamActivityPresentation({state: "removed"}, options).activity, "Removed");
+  assert.equal(teamActivityPresentation({state: "stopped"}, options).activity, "Stopped");
+  assert.equal(teamActivityPresentation({state: "ready"}).activity, "Activity unavailable");
+});
+
+test("mounted protected Work shows authenticated timing and retries failed Activity promptly", async () => {
   const {activityPresentation, activityStatusPresentation} = require("./static/app.js");
   const elements = new Map(["codex-work", "codex-duration", "codex-work-elapsed", "codex-work-label",
     "codex-work-counts", "codex-status"].map(id => [id, {
@@ -1380,8 +1402,8 @@ test("mounted protected Work shows authenticated timing and retries unavailable 
   display.show({...uncovered, currentState: "idle", observedAtMs: now}, "0");
   assert.equal(showText("codex-work-label"), "Idle");
   assert.equal(showText("codex-work-elapsed"), "");
-  assert.equal(summary.textContent, "Timing unavailable");
-  assert.equal(summary.hidden, false);
+  assert.equal(summary.textContent, "");
+  assert.equal(summary.hidden, true);
 
   const covered = {...uncovered, currentState: "working", observedAtMs: now, startedAtMs: now - 4_000,
     coverageStartMs: now - 9_000, workingMs: 4_000, waitingMs: 2_000, idleMs: 3_000,
@@ -1417,6 +1439,8 @@ test("mounted protected Work shows authenticated timing and retries unavailable 
   let response = null;
   await stop.read();
   assert.equal(showText("codex-status"), "Couldn’t load activity");
+  assert.equal(summary.textContent, "");
+  assert.equal(summary.hidden, true);
   assert.equal(delay, 5_000, "a missing member snapshot must not choose the Idle interval");
   now += delay;
   response = {currentState: "idle", observedAtMs: now};

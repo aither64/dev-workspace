@@ -529,7 +529,7 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await expect(page.locator("#codex-status")).toHaveText("Working");
   await expect(page.locator("#codex-work-label")).toHaveText("Working");
   await expect(page.locator("#codex-work-counts")).toBeEmpty();
-  await expect(page.locator("#codex-duration")).toHaveText("Timing unavailable");
+  await expect(page.locator("#codex-duration")).toBeHidden();
   await expect(page.locator("#transcript .message")).toHaveCount(0);
   assert.equal(bound, true);
 

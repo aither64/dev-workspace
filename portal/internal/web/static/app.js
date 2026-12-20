@@ -1184,21 +1184,25 @@
     };
   };
 
-  const teamActivityPresentation = (row) => {
+  const teamActivityReadFailure = "Couldn’t load activity";
+  const teamActivityPresentation = (row, {neutralMissing = false} = {}) => {
     const snapshot = row.snapshot || row.observed;
-    const missing = {activity: row.state === "removed" ? "Removed" : row.state === "stopped" ? "Stopped" : "Activity unavailable",
+    const readFailure = row.error ? teamActivityReadFailure : "";
+    const stateMissing = neutralMissing ? readFailure || "-" : "Activity unavailable";
+    const missing = {activity: row.state === "removed" ? "Removed" : row.state === "stopped" ? "Stopped" : stateMissing,
       sent: "-", received: "-", tools: "-", working: "-", waiting: "-", idle: "-", partial: false,
-      detail: row.error || "Statistics unavailable"};
+      detail: neutralMissing ? readFailure : row.error || "Statistics unavailable"};
     if (!snapshot) return missing;
     const view = activityPresentation(snapshot);
-    const activity = ["removed", "stopped"].includes(row.state) ? missing.activity : snapshot.stale ? "Activity unavailable" :
+    const activity = ["removed", "stopped"].includes(row.state) || snapshot.stale ? missing.activity :
       view.state === "working" ? "Active" : view.state === "idle" ? "Idle" : view.state === "waiting" ?
         snapshot.waitReason === "sleep" ? "Sleeping" : snapshot.waitReason === "subagents" ? "Waiting for team" :
           snapshot.waitReason === "approval" ? "Awaiting approval" : snapshot.waitReason === "userInput" ? "Awaiting answer" : "Waiting" :
         view.state === "goals_active" ? "Goals active" :
-          snapshot.latestTurnStatus === "inProgress" ? "Turn in progress" : "Activity unavailable";
+          snapshot.latestTurnStatus === "inProgress" ? "Turn in progress" : stateMissing;
     const partial = snapshot.stale || snapshot.refreshing || snapshot.countsComplete === false || snapshot.coverageComplete === false;
-    const detail = [snapshot.stale ? "Activity update unavailable." : view.state === "waiting" ? activityWaitLabel(snapshot) : "", partial ? "Partial statistics" : "",
+    const detail = [snapshot.stale ? neutralMissing ? readFailure : "Activity update unavailable." :
+      view.state === "waiting" ? activityWaitLabel(snapshot) : "", partial ? "Partial statistics" : "",
       snapshot.coverageReason || "", snapshot.countsComplete === false ? "Message or tool history is incomplete." : "",
       view.unclassified ? `${formatElapsed(view.unclassified)} unclassified` : ""].filter(Boolean).join(" · ");
     if (row.observed) {
@@ -1210,8 +1214,8 @@
     return {activity, sent: snapshot.sentMessages ?? "-", received: snapshot.receivedMessages ?? "-",
       tools: snapshot.totalToolCalls ?? "-", working: view.working, waiting: view.waiting, idle: view.idle, partial, detail};
   };
-  const renderTeamActivityRow = (element, row) => {
-    const view = teamActivityPresentation(row);
+  const renderTeamActivityRow = (element, row, options) => {
+    const view = teamActivityPresentation(row, options);
     element.querySelectorAll("[data-team-metric]").forEach(cell => {
       cell.textContent = view[cell.dataset.teamMetric];
       cell.title = view.detail;
@@ -3956,11 +3960,18 @@
       if (control && active()) openMember(control.dataset.teamMemberHistory, control.dataset.teamMemberScope);
     });
     const reads = createReadScope();
-    let statsRead = null, timer = null;
+    let statsRead = null, timer = null, displayed = null;
     const render = members => {
       const rows = new Map(members.map(row => [row.address, row]));
       panel.querySelectorAll("[data-team-stats]").forEach(element => {
-        renderTeamActivityRow(element, rows.get(element.dataset.teamStats) || {state: "unavailable"});
+        renderTeamActivityRow(element, rows.get(element.dataset.teamStats) || {}, {neutralMissing: true});
+      });
+    };
+    const renderFailure = (clear) => {
+      if (clear) { displayed = null; render([]); }
+      panel.querySelectorAll('[data-team-metric="activity"]').forEach(cell => {
+        cell.textContent = teamActivityReadFailure;
+        cell.title = teamActivityReadFailure;
       });
     };
     const refreshStats = async () => {
@@ -3976,13 +3987,20 @@
           headers: {"X-Workspace-Team-Scope": scope},
         });
         if (!current() || read.signal.aborted) return;
-        if (result?.teamScope !== scope || result.roster !== roster || !Array.isArray(result.members)) throw new Error();
+        if (result?.teamScope !== scope || result.roster !== roster || !Array.isArray(result.members)) {
+          renderFailure(true);
+          return;
+        }
         render(result.members);
+        displayed = {scope, roster};
         updateRailCount(page, "team", "Team", {known: true, value: result.members.length});
       } catch (error) {
         if (!current()) return;
-        render([]);
-        if ([401, 403, 404].includes(error.status)) updateRailCount(page, "team", "Team", null);
+        const denied = [401, 403, 404].includes(error.status);
+        // A failed refresh can still show metrics from the same authorized
+        // roster. Permission and identity loss clear the previous display.
+        renderFailure(denied || displayed?.scope !== scope || displayed?.roster !== roster);
+        if (denied) updateRailCount(page, "team", "Team", null);
       } finally {
         if (statsRead === read) statsRead = null;
         if (current()) timer = browser.setTimeout(refreshStats, 5000);
@@ -4009,6 +4027,7 @@
     resume();
     return () => {
       pause();
+      displayed = null;
       render([]);
       updateRailCount(page, "team", "Team", null);
     };
@@ -4156,7 +4175,7 @@
       const total = hasTotals ?
         `Working ${view.working} · Waiting ${view.waiting} · Idle ${view.idle}` +
           (snapshot.coverageComplete ? "" : " · Partial timing") :
-        time ? "" : snapshot || failed ? "Timing unavailable" : "Loading timing…";
+        !snapshot && !failed ? "Loading timing…" : "";
       badge.textContent = failed ? failure : snapshot ? status.label : "Connecting";
       badge.classList.toggle("active", active && !failed);
       badge.title = fresh && attached === "1" ? "Another client had input control at the last check." :

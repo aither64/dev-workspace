@@ -837,20 +837,31 @@ async function protectedTeamStatistics(page) {
   page.setDefaultNavigationTimeout(5000);
   const panel = page.locator("#team");
   const calls = [];
+  const firstResult = Promise.withResolvers(), transientFailure = Promise.withResolvers();
   let roomReads = 0;
+  await page.clock.install();
   await page.route("**/api/sessions/fixture/team", route => {
     roomReads++;
     return route.fulfill({status: 404, json: {}});
   });
-  await page.route("**/api/sessions/fixture/team-stats?roster=3", route => {
+  await page.route("**/api/sessions/fixture/team-stats?roster=3", async route => {
     const scope = route.request().headers()["x-workspace-team-scope"];
     assert.equal(scope, "b".repeat(64));
     calls.push(route.request().method());
+    if (calls.length === 2) {
+      await transientFailure.promise;
+      return route.fulfill({status: 503, json: {}});
+    }
+    if (calls.length > 2) return route.fulfill({status: 403, json: {}});
+    await firstResult.promise;
     const observed = currentState => ({currentState, observedAtMs: Date.now()});
     return route.fulfill({json: {teamScope: scope, roster: "3", members: [
       {address: "lead", state: "ready", observed: {...observed("working"), sent: 0, tools: 3}},
       {address: "implementer0", state: "ready", observed: {...observed("idle"), idleMs: 12000}},
-      ...["architect0", "implementer1", "implementer2", "implementer3", "observer0", "reviewer0"].map(address => ({
+      {address: "implementer1", state: "ready"},
+      {address: "implementer2", state: "ready", snapshot: {stale: true, currentState: "working", sentMessages: 2,
+        workingMs: 4000, waitingMs: 0, idleMs: 0}},
+      ...["architect0", "implementer3", "observer0", "reviewer0"].map(address => ({
         address, state: "ready", observed: observed("idle"),
       })),
     ]}});
@@ -865,7 +876,12 @@ async function protectedTeamStatistics(page) {
 
   const lead = panel.locator('[data-team-stats="lead"]');
   const peer = panel.locator('[data-team-stats="implementer0"]');
+  const missing = panel.locator('[data-team-stats="implementer1"]');
+  const stale = panel.locator('[data-team-stats="implementer2"]');
   const cell = (row, metric) => row.locator(`[data-team-metric="${metric}"]`);
+  await expect(cell(lead, "activity")).toHaveText("Loading…");
+  await expect(cell(lead, "sent")).toHaveText("-");
+  firstResult.resolve();
   await expect(cell(lead, "activity")).toHaveText("Active");
   await expect(cell(lead, "sent")).toHaveText("0");
   await expect(cell(lead, "received")).toHaveText("-");
@@ -874,14 +890,30 @@ async function protectedTeamStatistics(page) {
   await expect(cell(peer, "activity")).toHaveText("Idle");
   await expect(cell(peer, "idle")).not.toHaveText("-");
   await expect(peer.locator(".team-coverage")).toBeVisible();
+  await expect(cell(missing, "activity")).toHaveText("-");
+  await expect(cell(missing, "activity")).toHaveAttribute("title", "");
+  await expect(cell(stale, "activity")).toHaveText("-");
+  await expect(cell(stale, "sent")).toHaveText("2");
+  await expect(cell(stale, "working")).toHaveText("4s");
   await expect(panel.locator("[data-team-stats]")).toHaveCount(8);
   await expect(cell(panel.locator('[data-team-stats="reviewer0"]'), "activity")).toHaveText("Idle");
+  await page.clock.fastForward(5100);
+  await expect.poll(() => calls.length).toBe(2);
+  await expect(cell(lead, "activity")).toHaveText("Active");
+  await expect(cell(lead, "sent")).toHaveText("0");
+  transientFailure.resolve();
+  await expect(cell(lead, "activity")).toHaveText("Couldn’t load activity");
+  await expect(cell(lead, "sent")).toHaveText("0");
+  await expect(cell(stale, "working")).toHaveText("4s");
+  await page.clock.fastForward(5100);
+  await expect(cell(lead, "sent")).toHaveText("-");
+  await expect(cell(stale, "working")).toHaveText("-");
   await page.setViewportSize({width: 390, height: 844});
   const conversation = peer.getByRole("button", {name: "Conversation"});
   assert.equal(await conversation.evaluate(button => getComputedStyle(button).whiteSpace), "nowrap");
   await conversation.click();
   await expect(page).toHaveURL(/[?]member=implementer0#codex$/);
-  assert.deepEqual(calls, ["GET"]);
+  assert.deepEqual(calls, ["GET", "GET", "GET"]);
   assert.equal(roomReads, 0);
 
   await page.goto(baseURL + "/fixture/team-room?legacy=1");
