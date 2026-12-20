@@ -3,11 +3,14 @@ package web
 import (
 	"context"
 	"errors"
+	"net"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -16,6 +19,63 @@ import (
 )
 
 var errSnajpagentDirectActivePin = errors.New("direct pin found an active turn")
+
+type snajpagentDirectAdmissionFailure struct {
+	reason    string
+	err       error
+	transient bool
+}
+
+func (e snajpagentDirectAdmissionFailure) Error() string { return e.reason }
+func (e snajpagentDirectAdmissionFailure) Unwrap() error { return e.err }
+
+func directPassiveFailure(reason string, err error) error {
+	var network net.Error
+	timeout := errors.Is(err, context.DeadlineExceeded) || errors.As(err, &network) && network.Timeout()
+	return snajpagentDirectAdmissionFailure{reason: reason, err: err, transient: timeout}
+}
+
+func directAdmissionReason(err error) string {
+	var failure snajpagentDirectAdmissionFailure
+	switch {
+	case errors.As(err, &failure):
+		return failure.reason
+	case errors.Is(err, errSnajpagentDirectExpiredOffer):
+		return "offer_changed"
+	case errors.Is(err, errSnajpagentDirectTimerWaiting):
+		return "timer_waiting"
+	case errors.Is(err, errSnajpagentDirectTimerUnavailable):
+		return "timer_timeout"
+	case errors.Is(err, sessionview.ErrControllerReservationBusy):
+		return "controller_busy"
+	default:
+		return "admission_held"
+	}
+}
+
+func shouldRecheckDirectAdmission(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= snajpagentHistoryWriteTimeout {
+		return false
+	}
+	var failure snajpagentDirectAdmissionFailure
+	return errors.Is(err, errSnajpagentDirectTimerUnavailable) ||
+		errors.Is(err, sessionview.ErrControllerReservationBusy) ||
+		errors.As(err, &failure) && failure.transient
+}
+
+func waitDirectControllerRelease(ctx context.Context) error {
+	timer := time.NewTimer(50 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
+}
 
 type snajpagentDirectPin struct {
 	snapshot ownerlaunch.JournalSnapshot
@@ -26,8 +86,9 @@ type snajpagentDirectPin struct {
 }
 
 type snajpagentDirectNative struct {
-	pin     func(context.Context, string, string, ownerlaunch.Owner, string) (snajpagentDirectPin, error)
-	connect func(context.Context, string, string, ownerlaunch.Owner, string) (*sessionview.Client, func(context.Context) error, error)
+	pin         func(context.Context, string, string, ownerlaunch.Owner, string) (snajpagentDirectPin, error)
+	connect     func(context.Context, string, string, ownerlaunch.Owner, string) (*sessionview.Client, func(context.Context) error, error)
+	futureTimer func(context.Context, snajpagentDirectPin, *inputdelivery.ManagedStore) (time.Time, error)
 }
 
 func openSnajpagentDirectPin(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
@@ -87,18 +148,18 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	}
 	lead, err := openLead(ctx)
 	if err != nil {
-		return zero, err
+		return zero, directPassiveFailure("custody", err)
 	}
 	group, err := verifySnajpagentHistoryOwner(ctx, issue.host, lead)
 	if err != nil {
-		return zero, err
+		return zero, directPassiveFailure("owner_observation", err)
 	}
 	// Match the native direct text rules before taking control. Existing
 	// keys are resolved by the caller before entering this fresh path.
 	first := strings.TrimLeft(intent.Text, " \t\r\n\v\f")
 	if !validCreationRequestText(intent.Text, session.MaxMessageBytes) || strings.Trim(intent.Text, " \t\r\n") == "" ||
 		(strings.HasPrefix(first, "/") && !strings.HasPrefix(first, "//")) {
-		return zero, errSnajpagentDirectBeforeEffect
+		return zero, directPassiveFailure("input_validation", errSnajpagentDirectBeforeEffect)
 	}
 	dotdir := filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir")
 	executable := filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
@@ -119,7 +180,11 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if err != nil {
 		// The passive pin can fail without a snapshot, including when a
 		// CLI turn has started. It has not acquired a controller or issued.
-		return zero, errors.Join(errSnajpagentDirectBeforeEffect, err)
+		reason := "journal_pin"
+		if errors.Is(err, errSnajpagentDirectActivePin) {
+			reason = "turn_active"
+		}
+		return zero, directPassiveFailure(reason, errors.Join(errSnajpagentDirectBeforeEffect, err))
 	}
 	keep := false
 	defer func() {
@@ -138,7 +203,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	}
 	if issue.readStop != nil {
 		if err := issue.readStop(ctx, target, pin.snapshot, group, pin.initial); err != nil {
-			return zero, err
+			return zero, directPassiveFailure("stop_proof", err)
 		}
 	} else if !verifySnajpagentStopContinuation(ctx, issue.stop, target, pin.snapshot, group, pin.initial, read) {
 		return zero, errSnajpagentDirectBeforeEffect
@@ -156,7 +221,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		intent.Frontier = sessionview.DirectWatermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
 	}
 	if !snajpagentDirectIdle(pin.initial, intent.Frontier, id) {
-		return zero, errSnajpagentDirectBeforeEffect
+		return zero, directPassiveFailure("idle_proof", errSnajpagentDirectBeforeEffect)
 	}
 	intent.ProtectedDirectRevision = pin.initial.ProtectedDirectRevision
 	if err := check(ctx); err != nil {
@@ -164,7 +229,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	}
 	selectionErr := issue.selection(ctx, *intent, pin.snapshot, pin.initial)
 	if selectionErr != nil && !errors.Is(selectionErr, errSnajpagentDirectExpiredOffer) {
-		return zero, selectionErr
+		return zero, directPassiveFailure("selection_or_policy", selectionErr)
 	}
 	if err := check(ctx); err != nil {
 		return zero, err
@@ -181,7 +246,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	}
 	client, peer, err := native.connect(ctx, dotdir, executable, lead.Owner, group)
 	if err != nil {
-		return zero, err
+		return zero, directPassiveFailure("native_connection", err)
 	}
 	defer func() {
 		if !keep {
@@ -193,26 +258,40 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		capability = "submit"
 	}
 	if client.Identity() != id || !client.Supports(capability) || !client.Supports("receipts") {
-		return zero, sessionview.ErrUnsupported
+		return zero, directPassiveFailure("native_capability", sessionview.ErrUnsupported)
 	}
 	authBound := lead.Spec.Worker.NativeTeamFallback || lead.Spec.Worker.NativeDirect
 	var checkEnrollment func(context.Context) error
 	if intent.ProtectedDirectRevision != "" || authBound {
 		state, err := client.NextState(ctx)
-		if err != nil || !snajpagentGoalMarkerMatches(state, lead.Spec.Worker.GoalPolicyV1, !authBound) ||
-			state.GoalPolicy != pin.initial.GoalPolicy || state.Active || state.ActiveTurnID != "" ||
-			state.ProtectedDirectRevision != intent.ProtectedDirectRevision ||
-			(sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) != intent.Frontier ||
+		if err != nil {
+			return zero, directPassiveFailure("native_state", errors.Join(errSnajpagentDirectBeforeEffect, err))
+		}
+		if !snajpagentGoalMarkerMatches(state, lead.Spec.Worker.GoalPolicyV1, !authBound) ||
+			state.GoalPolicy != pin.initial.GoalPolicy || state.ProtectedDirectRevision != intent.ProtectedDirectRevision ||
 			state.Provider != pin.initial.Provider || state.Model != pin.initial.Model || state.Effort != pin.initial.Effort {
-			return zero, errors.Join(errSnajpagentDirectBeforeEffect, err)
+			return zero, directPassiveFailure("native_state_mismatch", errSnajpagentDirectBeforeEffect)
 		}
 		if authBound {
 			if state.AuthDirectory != pin.initial.AuthDirectory || issue.enrollment == nil {
-				return zero, errSnajpagentDirectSelection
+				return zero, directPassiveFailure("enrollment_identity", errSnajpagentDirectSelection)
 			}
+		}
+		if state.Active || state.ActiveTurnID != "" ||
+			(sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) != intent.Frontier {
+			advanced := state.Sequence > pin.initial.Sequence && state.End > pin.initial.End &&
+				!state.Active && state.ActiveTurnID == ""
+			if advanced && peer(ctx) != nil {
+				return zero, sessionlaunch.ErrHeld
+			}
+			return zero, snajpagentDirectAdmissionFailure{
+				reason: "native_cut_changed", err: errSnajpagentDirectBeforeEffect, transient: advanced,
+			}
+		}
+		if authBound {
 			path, err := issue.enrollment(ctx, state)
 			if err != nil {
-				return zero, errors.Join(errSnajpagentDirectSelection, err)
+				return zero, directPassiveFailure("enrollment", errors.Join(errSnajpagentDirectSelection, err))
 			}
 			directory := state.AuthDirectory
 			checkEnrollment = func(ctx context.Context) error {
@@ -248,12 +327,16 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if selectionErr != nil {
 		return zero, selectionErr
 	}
-	controller, err := client.AcquireController(ctx)
+	controller, err := client.AcquireControllerWithReserveRefusal(ctx)
 	if err != nil {
-		if errors.Is(err, sessionview.ErrControllerBusy) && checkAction(ctx) != nil {
-			return zero, sessionlaunch.ErrHeld
+		if errors.Is(err, sessionview.ErrControllerBusy) {
+			if checkAction(ctx) != nil || issue.allowRenewal && !errors.Is(err, sessionview.ErrControllerReservationBusy) {
+				return zero, directPassiveFailure("controller_unconfirmed", sessionlaunch.ErrHeld)
+			}
+			return zero, err
 		}
-		return zero, err
+		// Once acquisition has begun, a lost reply must never reopen it.
+		return zero, snajpagentDirectAdmissionFailure{reason: "controller_unconfirmed", err: err}
 	}
 	if intent.Ordinary && !ordinary.matchesController(controller) {
 		return zero, errSnajpagentDirectBeforeEffect

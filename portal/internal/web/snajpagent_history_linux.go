@@ -1146,6 +1146,9 @@ func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Reque
 			_ = json.Unmarshal(fields["message"], &text)
 			if (delivery == "" || delivery == "steer") && validSnajpagentOrdinaryText(text) {
 				ctx = context.WithValue(ctx, snajpagentWebPlainSendKey{}, true)
+				if delivery == "" {
+					ctx = context.WithValue(ctx, snajpagentWebPlainDirectKey{}, true)
+				}
 			}
 		}
 	}
@@ -1157,6 +1160,7 @@ type snajpagentWebStopKey struct{}
 type snajpagentWebDirectRetryKey struct{}
 type snajpagentWebTextDeliveryKey struct{}
 type snajpagentWebPlainSendKey struct{}
+type snajpagentWebPlainDirectKey struct{}
 type snajpagentWebDirectFileLookupKey struct{}
 type snajpagentWebQueueMutationKey struct{}
 
@@ -3063,6 +3067,9 @@ func observeSnajpagentHistoryOwner(ctx context.Context, host snajpagentHistoryHo
 ) {
 	fresh, err := host.Inspect(ctx, lead.Host)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return hostcontroller.HostObservation{}, supervisor.Observation{}, supervisor.WorkerWireReply{}, context.DeadlineExceeded
+		}
 		return hostcontroller.HostObservation{}, supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
 	ready, reply, err := observeSnajpagentRunningOwner(ctx, host, lead, fresh)
@@ -3088,10 +3095,16 @@ func observeSnajpagentRunningOwner(ctx context.Context, host snajpagentHistoryHo
 	}
 	spec := lead.Spec
 	ready, err := host.ObserveReady(ctx, spec.Descriptor, fresh, filepath.Join(spec.InstanceDirectory, "control.sock"), spec.WorkspaceUID)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return supervisor.Observation{}, supervisor.WorkerWireReply{}, context.DeadlineExceeded
+	}
 	if err != nil || ready != lead.Supervisor {
 		return supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
 	reply, err := host.ExchangeWorker(ctx, fresh, ready, spec.WorkspaceUID, supervisor.WorkerWireInspect, lead.Worker)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return supervisor.Observation{}, supervisor.WorkerWireReply{}, context.DeadlineExceeded
+	}
 	if err != nil || !sessionlaunch.MatchesLeadWorkerInspect(lead, ready, reply) {
 		return supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}

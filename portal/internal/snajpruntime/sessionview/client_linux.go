@@ -19,15 +19,18 @@ import (
 )
 
 var (
-	ErrIdentity        = errors.New("SV/1 owner identity mismatch")
-	ErrProtocol        = errors.New("invalid SV/1 message")
-	ErrUnsupported     = errors.New("SV/1 capability unavailable")
-	ErrControllerBusy  = errors.New("SV/1 controller already reserved")
-	ErrStaleController = errors.New("stale SV/1 controller")
-	ErrInProgress      = errors.New("SV/1 client has an operation in progress")
-	ErrPendingReceipt  = errors.New("SV/1 client has a pending submission receipt")
-	ErrInvalidInput    = errors.New("invalid SV/1 submission input")
-	ErrRefused         = errors.New("SV/1 owner refused request")
+	ErrIdentity       = errors.New("SV/1 owner identity mismatch")
+	ErrProtocol       = errors.New("invalid SV/1 message")
+	ErrUnsupported    = errors.New("SV/1 capability unavailable")
+	ErrControllerBusy = errors.New("SV/1 controller already reserved")
+	// ErrControllerReservationBusy is an explicit refusal of the initial
+	// reserve frame. ErrControllerBusy by itself can also follow commit.
+	ErrControllerReservationBusy = fmt.Errorf("%w: reserve refused", ErrControllerBusy)
+	ErrStaleController           = errors.New("stale SV/1 controller")
+	ErrInProgress                = errors.New("SV/1 client has an operation in progress")
+	ErrPendingReceipt            = errors.New("SV/1 client has a pending submission receipt")
+	ErrInvalidInput              = errors.New("invalid SV/1 submission input")
+	ErrRefused                   = errors.New("SV/1 owner refused request")
 )
 
 const requestTimeout = 15 * time.Second
@@ -175,6 +178,16 @@ func (c *Client) Close() error                 { return c.conn.Close() }
 
 // AcquireController reserves and binds the shared classic/SV/1 controller.
 func (c *Client) AcquireController(ctx context.Context) (Controller, error) {
+	controller, err := c.AcquireControllerWithReserveRefusal(ctx)
+	if err == ErrControllerReservationBusy {
+		err = ErrControllerBusy
+	}
+	return controller, err
+}
+
+// AcquireControllerWithReserveRefusal distinguishes an explicit denial before
+// any controller reservation from a failure while committing a reservation.
+func (c *Client) AcquireControllerWithReserveRefusal(ctx context.Context) (Controller, error) {
 	done, err := c.begin(ctx, true)
 	if err != nil {
 		return Controller{}, err
@@ -191,6 +204,9 @@ func (c *Client) AcquireController(ctx context.Context) (Controller, error) {
 	}
 	reply, err := c.expect(ctx, "reserved", "")
 	if err != nil {
+		if errors.Is(err, ErrControllerBusy) {
+			return Controller{}, ErrControllerReservationBusy
+		}
 		return Controller{}, err
 	}
 	var generation uint64

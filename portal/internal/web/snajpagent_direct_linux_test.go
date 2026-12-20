@@ -2,12 +2,14 @@ package web
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1857,10 +1859,14 @@ func TestSnajpagentProtectedDirectHTTPControllerBusy(t *testing.T) {
 			if grantLost {
 				status, code, busy, renewal = http.StatusConflict, "message_delivery_unknown", "", ""
 			}
+			wantContacts := int32(2)
+			if grantLost {
+				wantContacts = 1
+			}
 			if reply.Code != status || !strings.Contains(reply.Body.String(), code) ||
 				reply.Header().Get(snajpagentSendRenewalHeader) != renewal ||
 				strings.Contains(reply.Body.String(), `"retryable":true`) != (renewal != "") ||
-				reply.Header().Get("X-Workspace-Controller-Busy") != busy || f.connects.Load() != 1 {
+				reply.Header().Get("X-Workspace-Controller-Busy") != busy || f.connects.Load() != wantContacts {
 				t.Fatalf("reservation refusal = %d, %s, %v, connects=%d",
 					reply.Code, reply.Body, reply.Header(), f.connects.Load())
 			}
@@ -1892,9 +1898,97 @@ func TestSnajpagentProtectedDirectHTTPControllerBusy(t *testing.T) {
 			}
 			reply = f.post(t, scope, current, directHTTPBody(false), nil, nil)
 			awaitInitialInputPeer(t, f.done)
-			if reply.Code != http.StatusAccepted || !strings.Contains(reply.Body.String(), directHTTPBrowserID) || f.connects.Load() != 2 {
+			if reply.Code != http.StatusAccepted || !strings.Contains(reply.Body.String(), directHTTPBrowserID) || f.connects.Load() != wantContacts+1 {
 				t.Fatalf("Send after controller release = %d %s", reply.Code, reply.Body)
 			}
+		})
+	}
+}
+
+func TestSnajpagentProtectedDirectHTTPRechecksPassivePin(t *testing.T) {
+	for _, mode := range []string{"recovers", "persistent_timeout", "owner_mismatch", "permission_lost"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			f.server.config.SnajpagentNew = &SnajpagentNewServices{
+				ManagedSessionV1: true,
+				CheckOperator:    func(ctx context.Context) error { return ctx.Err() },
+				PairedWriter:     &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot},
+			}
+			runtime := f.server.snajpagentHistory
+			runtime.services.protected.turns = true
+			var diagnostics bytes.Buffer
+			f.server.config.Logger = log.New(&diagnostics, "", 0)
+			landing := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+			f.grant, _ = runtime.observedHistoryGrant(f.audience.receipt)
+			if landing.Code != http.StatusOK || f.grant == nil {
+				t.Fatalf("recheck landing = %d", landing.Code)
+			}
+			scope := f.grant.scope
+			frontier := f.newestFrontier(t, scope)
+			pin := f.native.pin
+			var checks int
+			f.native.pin = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
+				checks++
+				if mode == "owner_mismatch" {
+					return snajpagentDirectPin{}, sessionview.ErrIdentity
+				}
+				if checks == 1 || mode == "persistent_timeout" {
+					if mode == "permission_lost" {
+						f.send.Store(false)
+					}
+					return snajpagentDirectPin{}, context.DeadlineExceeded
+				}
+				return pin(ctx, dotdir, executable, owner, group)
+			}
+			wire := f.directFixture(directHTTPText)
+			f.peer = func(w *initialInputWirePeer) error {
+				proved, err := wire.acceptWebSubmit(w)
+				if err != nil {
+					return err
+				}
+				if err := w.reply(proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			reply := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+			if mode == "recovers" {
+				awaitInitialInputPeer(t, f.done)
+				if reply.Code != http.StatusAccepted || !strings.Contains(reply.Body.String(), directHTTPBrowserID) ||
+					checks != 2 || f.connects.Load() != 1 {
+					t.Fatalf("original Send did not settle in one POST: %d, pin checks %d, connections %d", reply.Code, checks, f.connects.Load())
+				}
+			} else {
+				wantStatus, wantChecks, reason := http.StatusServiceUnavailable, 1, "journal_pin"
+				if mode == "persistent_timeout" {
+					wantChecks = 2
+				} else if mode == "permission_lost" {
+					wantStatus, wantChecks, reason = http.StatusConflict, 1, "admission_held"
+					if checks != 1 {
+						t.Fatalf("recheck crossed withdrawn Send grant: pin checks %d", checks)
+					}
+				}
+				if reply.Code != wantStatus || checks != wantChecks || f.connects.Load() != 0 ||
+					reply.Header().Get(snajpagentSendRenewalHeader) != "" ||
+					!strings.Contains(diagnostics.String(), "reason="+reason) ||
+					strings.Contains(diagnostics.String(), directHTTPText) ||
+					strings.Contains(diagnostics.String(), directHTTPBrowserID) ||
+					strings.Contains(diagnostics.String(), f.audience.receipt.Slug) {
+					t.Fatalf("pre-reservation failure was not held: HTTP %d, pin checks %d, connections %d", reply.Code, checks, f.connects.Load())
+				}
+			}
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				key := wire.key()
+				row, err := store.Load(t.Context(), key)
+				if mode == "recovers" {
+					if err != nil || row.InputProof.State != inputdelivery.ManagedProofAccepted {
+						return fmt.Errorf("original claim did not retain acceptance: %v", err)
+					}
+				} else if !errors.Is(err, inputdelivery.ErrNotFound) {
+					return fmt.Errorf("held proof wrote a Direct row: %v", err)
+				}
+				return requireSnajpagentComposerKeyMiss(t.Context(), store, key)
+			})
 		})
 	}
 }
@@ -2256,7 +2350,7 @@ func TestSnajpagentProtectedDirectHTTPRecoversOriginalSend(t *testing.T) {
 }
 
 func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
-	for _, mode := range []string{"slow custody", "contended destination", "released Team", "caller deadline", "canceled custody"} {
+	for _, mode := range []string{"slow custody", "contended destination", "released transition", "released runtime", "released Team", "caller deadline", "canceled custody"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newProtectedDirectHTTPFixture(t, true)
 			f.reopenPaired(t, GatewayTurnsWrite)
@@ -2270,8 +2364,21 @@ func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
 			defer cancel()
 			wire := f.directFixture(directHTTPText)
 			ref := wire.claim.Recipient
-			var releaseTeam func()
-			if mode == "released Team" {
+			var releaseLock func()
+			switch mode {
+			case "released transition":
+				_, unlock, err := f.server.acquireTransitionContext(ctx, unix.LOCK_EX)
+				if err != nil {
+					t.Fatal(err)
+				}
+				releaseLock = sync.OnceFunc(unlock)
+			case "released runtime":
+				lock, err := session.LockRuntimeExclusive(f.config.AuthorityDir, ref.Session.Slug)
+				if err != nil {
+					t.Fatal(err)
+				}
+				releaseLock = sync.OnceFunc(func() { _ = lock.Close() })
+			case "released Team":
 				targets, err := teamruntime.NewStore(f.config.UserStateRoot, ref.Session.Workspace)
 				if err != nil {
 					t.Fatal(err)
@@ -2280,8 +2387,7 @@ func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				releaseTeam = sync.OnceFunc(unlock)
-				defer releaseTeam()
+				releaseLock = sync.OnceFunc(unlock)
 			}
 			if mode == "contended destination" || mode == "caller deadline" {
 				targets, err := teamruntime.NewStore(f.config.UserStateRoot, ref.Session.Workspace)
@@ -2334,9 +2440,10 @@ func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
 				}
 				return w.closed()
 			}
-			// The held Team SH acquisition outlasts the old 200 ms budget.
-			if releaseTeam != nil {
-				timer := time.AfterFunc(350*time.Millisecond, releaseTeam)
+			// Release the held lock after the old 200 ms budget.
+			if releaseLock != nil {
+				defer releaseLock()
+				timer := time.AfterFunc(350*time.Millisecond, releaseLock)
 				defer timer.Stop()
 			}
 			reply := f.post(t, scope, frontier, directHTTPBody(false), func(r *http.Request) {
@@ -2348,7 +2455,7 @@ func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
 			if !checked {
 				t.Fatal("Send never reached the custody check")
 			}
-			if mode == "slow custody" || mode == "released Team" {
+			if mode == "slow custody" || releaseLock != nil {
 				if reply.Code != http.StatusAccepted || reply.flushes != 1 ||
 					!strings.Contains(reply.Body.String(), directHTTPBrowserID) || f.pins.Load() != 1 || f.connects.Load() != 1 {
 					t.Fatalf("Send after slow custody = %d, flushes %d, pins %d, connections %d",

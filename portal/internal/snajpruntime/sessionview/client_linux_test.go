@@ -346,6 +346,25 @@ func TestControllerRefusals(t *testing.T) {
 			t.Fatalf("busy: %v", err)
 		}
 	})
+	t.Run("reserve refusal is distinct from commit failure", func(t *testing.T) {
+		for _, stage := range []string{"reserve", "commit"} {
+			t.Run(stage, func(t *testing.T) {
+				socket := startOwner(t, func(o ownerFixture) {
+					o.hello("control")
+					o.want(wireObject{"type": "reserve"})
+					if stage == "commit" {
+						o.reply(wireObject{"type": "reserved", "generation": 7})
+						o.want(wireObject{"type": "commit", "generation": 7})
+					}
+					o.reply(wireObject{"type": "error", "message": "session already has a controller or reservation"})
+				})
+				_, err := dialTestOwner(t, socket).AcquireControllerWithReserveRefusal(t.Context())
+				if !errors.Is(err, ErrControllerBusy) || errors.Is(err, ErrControllerReservationBusy) != (stage == "reserve") {
+					t.Fatalf("%s failure classification = %v", stage, err)
+				}
+			})
+		}
+	})
 	t.Run("mismatched bound response", func(t *testing.T) {
 		socket := startOwner(t, func(o ownerFixture) {
 			o.hello("control")

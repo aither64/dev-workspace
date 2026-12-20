@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/aither64/codex-web/conversation/backend"
@@ -115,6 +116,9 @@ func snajpagentWriterEnrollment(ctx context.Context, installed *SnajpagentNewSer
 	value, err := installed.CheckSubscriptionEnrollment(ctx)
 	if check(ctx) != nil || !matches() {
 		return "", sessionlaunch.ErrHeld
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "", context.DeadlineExceeded
 	}
 	switch value {
 	case EnrollmentValid, EnrollmentAbsent, EnrollmentExpired, EnrollmentRefreshDue, EnrollmentUnknown:

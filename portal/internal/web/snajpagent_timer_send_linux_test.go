@@ -7,43 +7,48 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
-func TestSnajpagentDirectRetriesOnlyTimerQueryTimeout(t *testing.T) {
+func TestSnajpagentDirectTimerQueryUsesFullBudget(t *testing.T) {
 	bound := history.Watermark{Sequence: 10, End: 100}
 	due := time.UnixMilli(1900000000000)
 	for _, test := range []struct {
 		name  string
-		first error
 		due   time.Time
-		last  error
+		query error
 		want  error
-		calls int
 	}{
-		{"pending on retry", context.DeadlineExceeded, due, nil, errSnajpagentDirectTimerWaiting, 2},
-		{"absent on retry", context.DeadlineExceeded, time.Time{}, nil, nil, 2},
-		{"timeout on retry", context.DeadlineExceeded, time.Time{}, context.DeadlineExceeded, errSnajpagentDirectTimerUnavailable, 2},
-		{"unsupported", history.ErrProtectedUnsupported, time.Time{}, nil, nil, 1},
-		{"contradiction", history.ErrProtectedCoverage, time.Time{}, nil, nil, 1},
+		{"pending", due, nil, errSnajpagentDirectTimerWaiting},
+		{"absent", time.Time{}, nil, nil},
+		{"timeout", time.Time{}, context.DeadlineExceeded, errSnajpagentDirectTimerUnavailable},
+		{"unsupported", time.Time{}, history.ErrProtectedUnsupported, nil},
+		{"coverage", time.Time{}, history.ErrProtectedCoverage, nil},
+		{"contradiction", time.Time{}, history.ErrSourceLost, errSnajpagentDirectBeforeEffect},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			op := &snajpagentWebDirect{grant: &snajpagentHistoryGrant{}}
 			calls := 0
+			parent, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			originalDeadline, _ := parent.Deadline()
 			err := op.waitDirectForTimer(bound, func() (time.Time, error) {
-				return verifySnajpagentFutureTimerForSend(t.Context(), func(context.Context) (time.Time, error) {
+				return verifySnajpagentFutureTimerForSend(parent, func(ctx context.Context) (time.Time, error) {
 					calls++
-					if calls == 1 {
-						return time.Time{}, test.first
+					deadline, ok := ctx.Deadline()
+					if !ok || deadline != originalDeadline.Add(-snajpagentHistoryWriteTimeout) {
+						t.Fatalf("timer scan did not preserve the publication reserve")
 					}
-					return test.due, test.last
+					return test.due, test.query
 				})
 			})
-			if !errors.Is(err, test.want) || calls != test.calls ||
+			if !errors.Is(err, test.want) || calls != 1 ||
 				(op.timerWait != nil) != (test.want == errSnajpagentDirectTimerWaiting) {
 				t.Fatalf("timer proof: %v, %d calls, marker %v", err, calls, op.timerWait)
 			}
@@ -53,6 +58,26 @@ func TestSnajpagentDirectRetriesOnlyTimerQueryTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSnajpagentDirectTimerQueryCompletesSlowScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		calls := 0
+		_, err := verifySnajpagentFutureTimerForSend(ctx, func(ctx context.Context) (time.Time, error) {
+			calls++
+			select {
+			case <-time.After(2440 * time.Millisecond):
+				return time.Time{}, nil
+			case <-ctx.Done():
+				return time.Time{}, ctx.Err()
+			}
+		})
+		if err != nil || calls != 1 {
+			t.Fatalf("slow timer scan = %v, %d exchanges", err, calls)
+		}
+	})
 }
 
 func TestSnajpagentProtectedDirectHTTPWaitsForProvedTimer(t *testing.T) {
@@ -220,4 +245,86 @@ func TestSnajpagentFreshPrimaryDirectHTTPUsesNativeTimerAdmission(t *testing.T) 
 		}
 		return nil
 	})
+}
+
+func TestSnajpagentProtectedDirectHTTPRechecksTimerProof(t *testing.T) {
+	for _, mode := range []string{"recovers", "exhausted", "contradiction"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			f.server.config.SnajpagentNew = &SnajpagentNewServices{
+				ManagedSessionV1:          true,
+				CheckOperator:             func(ctx context.Context) error { return ctx.Err() },
+				PairedWriter:              &SnajpagentPairedWriter{PackageRoot: "/fresh"},
+				PreviousPrimaryWriter:     &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot},
+				SupportsHistoryTimerWakes: func(string) bool { return true },
+			}
+			runtime := f.server.snajpagentHistory
+			runtime.services.protected.turns = true
+			landing := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+			f.grant, _ = runtime.observedHistoryGrant(f.audience.receipt)
+			if landing.Code != http.StatusOK || f.grant == nil {
+				t.Fatalf("timer recheck landing = %d", landing.Code)
+			}
+			scope := f.grant.scope
+			frontier := f.newestFrontier(t, scope)
+			wire := f.directFixture(directHTTPText)
+			proofs, queries := 0, 0
+			f.native.futureTimer = func(ctx context.Context, pin snajpagentDirectPin, _ *inputdelivery.ManagedStore) (time.Time, error) {
+				proofs++
+				if pin.snapshot.Owner != f.host.owner || pin.snapshot.Sequence != wire.intent.Frontier.Sequence {
+					return time.Time{}, sessionlaunch.ErrHeld
+				}
+				return verifySnajpagentFutureTimerForSend(ctx, func(context.Context) (time.Time, error) {
+					queries++
+					if mode == "contradiction" {
+						return time.Time{}, history.ErrSourceLost
+					}
+					if proofs == 1 || mode == "exhausted" {
+						return time.Time{}, context.DeadlineExceeded
+					}
+					return time.Time{}, nil
+				})
+			}
+			connections := make(chan error, 2)
+			f.peer = func(w *initialInputWirePeer) (err error) {
+				defer func() { connections <- err }()
+				if f.connects.Load() == 1 || mode != "recovers" {
+					return w.closed()
+				}
+				proved, err := wire.acceptWebSubmit(w)
+				if err != nil {
+					return err
+				}
+				if err := w.reply(proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			reply := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+			wantStatus, wantProofs, wantQueries := http.StatusAccepted, 2, 2
+			if mode == "exhausted" {
+				wantStatus = http.StatusServiceUnavailable
+			} else if mode == "contradiction" {
+				wantStatus, wantProofs, wantQueries = http.StatusServiceUnavailable, 1, 1
+			}
+			if reply.Code != wantStatus || proofs != wantProofs || queries != wantQueries ||
+				f.connects.Load() != int32(wantProofs) || reply.Header().Get(snajpagentSendRenewalHeader) != "" {
+				t.Fatalf("timer recheck = %d, proofs=%d queries=%d connects=%d", reply.Code, proofs, queries, f.connects.Load())
+			}
+			for range wantProofs {
+				awaitInitialInputPeer(t, connections)
+			}
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				row, err := store.Load(t.Context(), wire.key())
+				if mode == "recovers" {
+					if err != nil || row.InputProof.State != inputdelivery.ManagedProofAccepted {
+						return fmt.Errorf("timer recheck did not retain the single acceptance: %v", err)
+					}
+				} else if !errors.Is(err, inputdelivery.ErrNotFound) {
+					return fmt.Errorf("unproved timer produced a Direct row: %v", err)
+				}
+				return requireSnajpagentComposerKeyMiss(t.Context(), store, wire.key())
+			})
+		})
+	}
 }

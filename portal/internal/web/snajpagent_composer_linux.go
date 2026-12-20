@@ -319,8 +319,11 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 			return unsent, nil
 		}
 	}
-	controller, err := client.AcquireController(ctx)
+	controller, err := client.AcquireControllerWithReserveRefusal(ctx)
 	if err != nil {
+		if renewableSteer && errors.Is(err, sessionview.ErrControllerBusy) && !errors.Is(err, sessionview.ErrControllerReservationBusy) {
+			return held, err
+		}
 		if errors.Is(err, sessionview.ErrControllerBusy) && action(ctx) == nil {
 			return unsent, sessionview.ErrControllerBusy
 		}

@@ -64,37 +64,37 @@ func (s *Server) proveSnajpagentFutureTimer(ctx context.Context, grant *snajpage
 }
 
 func verifySnajpagentFutureTimerForSend(ctx context.Context, verify func(context.Context) (time.Time, error)) (time.Time, error) {
-	// Reserve part of the existing proof budget for one re-observation of
-	// the same admitted cut. Unsupported coverage and contradictions do not
-	// become retryable just because the helper could not prove the timer.
-	first, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	due, err := verify(first)
-	cancel()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		return due, err
+	// Use the original deadline, leaving the established publication window.
+	// The shared helper also applies its own bounded exchange deadline.
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-snajpagentHistoryWriteTimeout))
+		defer cancel()
 	}
-	if ctx.Err() == nil {
-		due, err = verify(ctx)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			return due, err
-		}
+	if ctx.Err() != nil {
+		return time.Time{}, errSnajpagentDirectTimerUnavailable
 	}
-	return time.Time{}, errSnajpagentDirectTimerUnavailable
+	due, err := verify(ctx)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return time.Time{}, errSnajpagentDirectTimerUnavailable
+	}
+	return due, err
 }
 
 func (op *snajpagentWebDirect) waitForProvedTimer(ctx context.Context, pin snajpagentDirectPin, store *inputdelivery.ManagedStore) error {
 	bound := history.Watermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
 	return op.waitDirectForTimer(bound, func() (time.Time, error) {
+		if observe := op.runtime.services.protected.direct.futureTimer; observe != nil {
+			return observe(ctx, pin, store)
+		}
 		if pin.journal == nil || pin.observe == nil || !op.server.snajpagentTimerLeadScope(op.lead) {
 			return time.Time{}, nil
 		}
-		wait, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
 		pinned := snajpagentPinnedHistory{
 			snapshot: pin.snapshot, bound: bound, state: pin.initial, idlePin: pin.journal,
 			authDirectory: pin.initial.AuthDirectory, recheck: pin.journal.Recheck, observe: pin.observe,
 		}
-		return op.server.proveSnajpagentFutureTimer(wait, op.grant, op.lead, pinned, store, true)
+		return op.server.proveSnajpagentFutureTimer(ctx, op.grant, op.lead, pinned, store, true)
 	})
 }
 
@@ -106,14 +106,22 @@ func (op *snajpagentWebDirect) waitDirectForTimer(bound history.Watermark, obser
 	due, err := observe()
 	if err != nil {
 		if errors.Is(err, errSnajpagentDirectTimerUnavailable) {
-			// No positive timer was proved. Leave the existing offer usable
-			// for a later explicit Send at the same idle cut.
 			return err
 		}
 		if held != nil {
-			return sessionlaunch.ErrHeld
+			return directPassiveFailure("timer_proof", errors.Join(sessionlaunch.ErrHeld, err))
 		}
-		return nil
+		// In the absence of a retained hold, optional reader coverage
+		// leaves the independent native timer admission in effect.
+		if errors.Is(err, history.ErrProtectedUnsupported) || errors.Is(err, history.ErrProtectedCoverage) ||
+			errors.Is(err, history.ErrHelperLimit) {
+			return nil
+		}
+		failure := directPassiveFailure("timer_proof", errors.Join(errSnajpagentDirectBeforeEffect, err))
+		if errors.Is(err, history.ErrHelperUnavailable) {
+			return snajpagentDirectAdmissionFailure{reason: "timer_proof", err: failure, transient: true}
+		}
+		return failure
 	}
 	if due.IsZero() {
 		return nil

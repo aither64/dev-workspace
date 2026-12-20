@@ -219,6 +219,12 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		}
 		return nil
 	}
+	freshKeys := func() error {
+		if err := lateKey(); err != nil {
+			return err
+		}
+		return requireSnajpagentComposerKeyMiss(ctx, store, key)
+	}
 	dispatch := func(proved snajpagentDeliveryClaim) error {
 		if proved != claim {
 			return sessionlaunch.ErrHeld
@@ -255,8 +261,30 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 			}
 			delivery.intent.PrivateInput = private
 		}
+		original, originalStop := delivery.intent, issue.stop
+		started := time.Now()
 		live, err := openSnajpagentDirectLive(ctx, &delivery.intent, *issue, checkRead, openLead)
+		rechecked := false
+		if issue.allowRenewal && shouldRecheckDirectAdmission(ctx, err) {
+			if errors.Is(err, sessionview.ErrControllerReservationBusy) {
+				if err := waitDirectControllerRelease(ctx); err != nil {
+					return err
+				}
+			}
+			if err := checkRead(ctx); err != nil {
+				return err
+			}
+			if err := freshKeys(); err != nil {
+				return err
+			}
+			rechecked = true
+			delivery.intent, issue.stop = original, originalStop
+			live, err = openSnajpagentDirectLive(ctx, &delivery.intent, *issue, checkRead, openLead)
+		}
 		if err != nil {
+			if issue.allowRenewal {
+				s.logSnajpagentDirectHold(directAdmissionReason(err), started, rechecked)
+			}
 			// This key just missed under destination exclusion. The only
 			// supported refusals here precede any reservation or input. The
 			// Web owner still fences the result with current read and action.
@@ -267,12 +295,9 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 				expired := errors.Is(err, errSnajpagentDirectExpiredOffer)
 				timer := errors.Is(err, errSnajpagentDirectTimerWaiting)
 				renewal := issue.allowRenewal && (expired || errors.Is(err, errSnajpagentDirectActivePin) ||
-					errors.Is(err, sessionview.ErrControllerBusy) || timer)
+					errors.Is(err, sessionview.ErrControllerReservationBusy) || timer)
 				if renewal || issue.renewableOffer && provision.StoreVersion == 2 && (expired || timer) {
-					if err := lateKey(); err != nil {
-						return err
-					}
-					if err := requireSnajpagentComposerKeyMiss(ctx, store, key); err != nil {
+					if err := freshKeys(); err != nil {
 						return err
 					}
 					result.Retryable = true
@@ -326,6 +351,10 @@ func requireSnajpagentComposerKeyMiss(ctx context.Context, store *inputdelivery.
 		return err
 	}
 	return nil
+}
+
+func (s *Server) logSnajpagentDirectHold(reason string, start time.Time, rechecked bool) {
+	s.config.Logger.Printf("protected_direct_held reason=%s duration_ms=%d rechecked=%t", reason, time.Since(start).Milliseconds(), rechecked)
 }
 
 type snajpagentWebDirectKey struct{}
@@ -405,10 +434,19 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 	// The shared resolver returns capabilities by value before invoking
 	// MutationLock.Lock. Acquire the lock owner's lease here, after the
 	// bounded body is already in memory, to check its live Send capability.
-	wait, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
+	budget := 200 * time.Millisecond
+	plainDirect, _ := ctx.Value(snajpagentWebPlainDirectKey{}).(bool)
+	if plainDirect {
+		budget = snajpagentSnapshotTimeout
+	}
+	started := time.Now()
+	wait, stopWaiting := context.WithTimeout(ctx, budget)
 	defer stopWaiting()
 	op.transition, unlockTransition, err = s.acquireTransitionContext(wait, unix.LOCK_SH)
 	if err != nil || op.transition == nil {
+		if plainDirect {
+			s.logSnajpagentDirectHold("transition_lock", started, false)
+		}
 		return target, sessionlaunch.ErrHeld
 	}
 	_, observed := runtime.observedHistoryGrant(scope)
@@ -421,10 +459,20 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 	slugLock, err := session.LockExistingRuntimeSharedContext(wait, s.config.AuthorityDir, slug)
 	stopWaiting()
 	if err != nil {
+		if plainDirect {
+			s.logSnajpagentDirectHold("runtime_lock", started, false)
+		}
 		return target, err
 	}
 	op.lead, err = s.openProtectedHistoryLeadLocked(ctx, scope, slugLock, check)
 	if err != nil {
+		if plainDirect {
+			reason := "custody"
+			if errors.Is(err, errSnajpagentHistoryBusy) {
+				reason = "team_lock"
+			}
+			s.logSnajpagentDirectHold(reason, started, false)
+		}
 		if errors.Is(err, errSnajpagentHistoryAuthority) {
 			op.withdraw = observed
 		}
@@ -448,6 +496,9 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 	unlockDestination, err = op.lead.lockDeliveryDestination(destinationWait, s, ref)
 	stopDestination()
 	if err != nil {
+		if plainDirect {
+			s.logSnajpagentDirectHold("destination_lock", started, false)
+		}
 		return target, err
 	}
 	if err := op.recheck(ctx); err != nil {
@@ -661,8 +712,8 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				return op.checkAction(ctx)
 			},
 			selection: func(ctx context.Context, _ snajpagentDirectIntent, snapshot ownerlaunch.JournalSnapshot, state sessionview.State) error {
-				if op.server.checkSnajpagentEffectiveGoalPolicy(ctx, op.lead, state) != nil {
-					return errSnajpagentDirectSelection
+				if err := op.server.checkSnajpagentEffectiveGoalPolicy(ctx, op.lead, state); err != nil {
+					return errors.Join(errSnajpagentDirectSelection, err)
 				}
 				if isPlan {
 					return ctx.Err()
@@ -676,7 +727,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 					var err error
 					selection, err = currentSnajpagentSelection(op.lead, state)
 					if err != nil {
-						return errSnajpagentDirectSelection
+						return errors.Join(errSnajpagentDirectSelection, err)
 					}
 				}
 				current := snajpagentSendFrontier(op.runtime.key, op.grant, lead.Owner, pinned, selection, state, issue.stop.OperationID, op.lead.binding.Revision)
