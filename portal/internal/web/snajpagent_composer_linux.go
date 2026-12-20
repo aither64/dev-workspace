@@ -100,9 +100,8 @@ func (op *snajpagentWebDirect) composer(ctx context.Context, id backend.Identity
 			!snajpagentPlainDirectCaption(input.text))) {
 		return held, sessionlaunch.ErrHeld
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	stopLifetime := context.AfterFunc(op.ctx, cancel)
-	defer func() { stopLifetime(); cancel() }()
+	ctx, cancel := op.sendContext(ctx, !input.retry && input.action == inputdelivery.ComposerSteer)
+	defer cancel()
 	operator := op.server.config.SnajpagentNew.CheckOperator
 	read := func(ctx context.Context) error {
 		if err := operator(ctx); err != nil {
@@ -453,8 +452,8 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 }
 
 // The caller still owns destination and lifecycle exclusion. This window can
-// retain an already issued receipt after HTTP cancellation. Only the original
-// request context can authorize input or publish a response.
+// retain an already issued receipt after delivery is interrupted. Publication
+// still requires the original request, and this window cannot issue input.
 func (op *snajpagentWebDirect) recoverIssuedSend(parent context.Context, store *inputdelivery.ManagedStore,
 	issued inputdelivery.ManagedAttempt, cause error,
 	lookup func(context.Context, inputdelivery.ManagedAttempt) (backend.SendResult, error),

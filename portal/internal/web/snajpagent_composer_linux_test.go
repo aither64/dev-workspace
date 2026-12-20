@@ -174,11 +174,15 @@ func TestProtectedComposerHTTPKeepsOriginalAdmission(t *testing.T) {
 }
 
 func TestProtectedSteerRecoversOriginalSend(t *testing.T) {
-	for _, mode := range []string{"lost-dispatch", "lost-pending", "canceled-http", "wrong-turn", "still-pending"} {
+	for _, mode := range []string{"lost-dispatch", "lost-pending", "canceled-http", "disconnected-reply", "wrong-turn", "still-pending"} {
 		t.Run(mode, func(t *testing.T) {
 			testProtectedComposerHTTP(t, "steer", "steering_added", "steer current work", "", mode)
 		})
 	}
+}
+
+func TestProtectedFollowUpDisconnectStopsBeforeIssue(t *testing.T) {
+	testProtectedComposerHTTP(t, "followUp", "future_turn_queued", "queue work", "", "disconnected-probe")
 }
 
 func TestProtectedSteerHTTPSharedLockWait(t *testing.T) {
@@ -691,7 +695,9 @@ func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
 func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter, recovery string) {
 	t.Helper()
 	sharedLockWait := recovery == "transition-lock" || recovery == "runtime-lock"
-	immediateCommit := sharedLockWait || recovery == "direct-active"
+	disconnectedReply := recovery == "disconnected-reply"
+	disconnectedProbe := recovery == "disconnected-probe"
+	immediateCommit := sharedLockWait || recovery == "direct-active" || disconnectedReply
 	var f *protectedDirectHTTPFixture
 	retainedFull := overlapWriter == "retained-full" || overlapWriter == "display-full" || overlapWriter == "previous-primary"
 	if retainedFull {
@@ -715,6 +721,9 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 	}
 	installed.ManagedSessionV1 = true
 	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
+	if disconnectedReply || disconnectedProbe {
+		enableSnajpagentSendLookupRenewal(f, true)
+	}
 	if overlapWriter == "original" {
 		installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot, Check: installed.CheckOperator}
 	}
@@ -1082,6 +1091,15 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		if lookup["type"] != "receipt" || len(lookup) != 2 || !snajpagentNativeID.MatchString(nativeID) {
 			return sessionlaunch.ErrConflict
 		}
+		if disconnectedProbe {
+			cancel()
+			// A canceled exchange can close before or after this reply.
+			_ = w.reply(initialInputFrame{"type": "result", "id": nativeID, "status": "unknown"})
+			if _, err := w.read(); !errors.Is(err, io.EOF) && !errors.Is(err, unix.ECONNRESET) {
+				return fmt.Errorf("canceled Follow-up did not stop before dispatch: %v", err)
+			}
+			return nil
+		}
 		if err := w.reply(initialInputFrame{"type": "result", "id": nativeID, "status": "unknown"}); err != nil {
 			return fmt.Errorf("original receipt probe: %w", err)
 		}
@@ -1107,6 +1125,12 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		switch recovery {
 		case "direct-active", "transition-lock", "runtime-lock":
 			return w.reply(terminal(sessionview.Committed))
+		case "disconnected-reply":
+			cancel()
+			if err := w.reply(terminal(sessionview.Committed)); err != nil {
+				return err
+			}
+			return w.closed()
 		case "canceled-http":
 			cancel()
 			return nil
@@ -1132,9 +1156,24 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 			awaitInitialInputPeer(t, done)
 		}
 	}
+	if disconnectedProbe {
+		if lost.Body.Len() != 0 || lost.flushes != 0 || len(fresh) != 1 {
+			t.Fatalf("canceled Follow-up published or repeated work: HTTP %d, native connections %d", lost.Code, len(fresh))
+		}
+		ref := f.audience.handle.Conversation
+		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+			_, err := store.Load(t.Context(), inputdelivery.ManagedKey{Kind: inputdelivery.ManagedComposer,
+				Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ExternalID: attempt})
+			if !errors.Is(err, inputdelivery.ErrNotFound) {
+				return fmt.Errorf("canceled Follow-up left a durable attempt: %v", err)
+			}
+			return nil
+		})
+		return
+	}
 	settled := immediateCommit || recovery == "lost-dispatch" || recovery == "lost-pending" || recovery == "canceled-http"
-	if recovery == "canceled-http" {
-		if lost.Body.Len() != 0 {
+	if recovery == "canceled-http" || disconnectedReply {
+		if lost.Body.Len() != 0 || lost.flushes != 0 {
 			t.Fatalf("published to a canceled request: %d %s", lost.Code, lost.Body)
 		}
 	} else if settled {
@@ -1148,7 +1187,7 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		t.Fatalf("lost initial response = %d %s", lost.Code, lost.Body)
 	}
 	wantInputEvent := ""
-	if settled && recovery != "canceled-http" {
+	if settled && recovery != "canceled-http" && !disconnectedReply {
 		wantInputEvent = fmt.Sprintf("event/%d/%s", seq+10, event)
 	}
 	if got := lost.Header().Get("X-Workspace-Input-Event"); got != wantInputEvent {

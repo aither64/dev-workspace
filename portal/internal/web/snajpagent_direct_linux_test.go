@@ -2452,6 +2452,179 @@ func TestSnajpagentProtectedDirectHTTPRecoversOriginalSend(t *testing.T) {
 	}
 }
 
+func TestSnajpagentProtectedDirectHTTPAdmittedLifetime(t *testing.T) {
+	for _, mode := range []string{
+		"before admission", "between commits", "after issued commit", "after frame with Stop",
+		"deadline", "shutdown", "grant withdrawn", "Send withdrawn", "retained writer",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			f.reopenPaired(t, GatewayTurnsWrite)
+			scope := f.directLanding(t)
+			frontier := f.newestFrontier(t, scope)
+			enableSnajpagentSendLookupRenewal(f, mode == "between commits")
+			if mode == "retained writer" {
+				installed := f.server.config.SnajpagentNew
+				installed.RetainedPairedWriter = installed.PairedWriter
+			}
+			if mode == "after frame with Stop" {
+				// This case observes the original exchange alone. The receipt
+				// fallback is covered separately by RecoversOriginalSend.
+				f.server.config.SnajpagentNew.CheckOperator = nil
+			}
+			wire := f.directFixture(directHTTPText)
+			key := wire.key()
+			key.ExternalID = directHTTPBrowserID
+
+			services := f.server.snajpagentHistory.services.protected
+			var deadline time.Time
+			parent := t.Context()
+			if mode == "deadline" {
+				var expire context.CancelFunc
+				deadline = time.Now().Add(2 * time.Second)
+				parent, expire = context.WithDeadline(parent, deadline)
+				defer expire()
+			}
+			browser, disconnect := context.WithCancel(parent)
+			defer disconnect()
+			if mode == "before admission" {
+				checkPair := services.checkPair
+				services.checkPair = func(ctx context.Context) error {
+					disconnect()
+					return checkPair(ctx)
+				}
+			}
+
+			wantFrame := mode == "between commits" || mode == "after issued commit" || mode == "after frame with Stop"
+			var observeAt int
+			switch mode {
+			case "between commits", "retained writer":
+				observeAt = 2
+			case "after issued commit", "deadline", "shutdown", "grant withdrawn", "Send withdrawn":
+				observeAt = 3
+			}
+			var observed bool
+			if observeAt != 0 {
+				pin := f.native.pin
+				f.native.pin = func(ctx context.Context, dir, exe string, owner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
+					pinned, err := pin(ctx, dir, exe, owner, group)
+					if err != nil {
+						return pinned, err
+					}
+					observe, calls := pinned.observe, 0
+					pinned.observe = func(ctx context.Context) (sessionview.State, error) {
+						calls++
+						if calls == observeAt {
+							f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+								row, err := store.Load(t.Context(), key)
+								if err != nil || row.Claim == nil || row.InputIssued != (observeAt == 3) || row.InputProof.State != "" {
+									return fmt.Errorf("wrong durable boundary for disconnect: issued=%t, proof=%q, store error=%v", row.InputIssued, row.InputProof.State, err)
+								}
+								return nil
+							})
+							observed = true
+							disconnect()
+							switch mode {
+							case "deadline":
+								if got, _ := ctx.Deadline(); !got.Equal(deadline) {
+									t.Fatalf("admitted deadline = %v, want the caller's %v", got, deadline)
+								}
+								<-parent.Done()
+								<-ctx.Done()
+								if ctx.Err() != context.DeadlineExceeded {
+									t.Fatalf("admitted Send ended before the deadline: %v", ctx.Err())
+								}
+							case "shutdown":
+								go f.server.Close()
+								<-f.server.operationContext.Done()
+							case "grant withdrawn":
+								f.server.snajpagentHistory.retireHistoryGrant(f.grant)
+							case "Send withdrawn":
+								f.send.Store(false)
+							}
+						}
+						return observe(ctx)
+					}
+					return pinned, nil
+				}
+			}
+			var stopChecks atomic.Int32
+			if mode == "after frame with Stop" {
+				services.admitStop = func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error {
+					stopChecks.Add(1)
+					return sessionlaunch.ErrHeld
+				}
+			}
+			var submitted bool
+			f.peer = func(w *initialInputWirePeer) error {
+				proved, err := wire.acceptWebSubmit(w)
+				wire = proved
+				if !wantFrame && errors.Is(err, io.EOF) {
+					return nil
+				}
+				if err != nil {
+					return fmt.Errorf("original Direct did not reach submit: %w", err)
+				}
+				submitted = true
+				if !wantFrame {
+					return errors.New("interrupted Send issued a frame")
+				}
+				if mode == "after frame with Stop" {
+					disconnect()
+					// The disconnected POST is still holding destination exclusion
+					// while waiting for this original native reply.
+					reply := f.mountedRequest(t, "/codex/conversations/"+f.audience.receipt.Slug+"/interrupt", scope, func(req *http.Request) {
+						req.Method = http.MethodPost
+						req.Body, req.ContentLength = io.NopCloser(strings.NewReader("{}")), 2
+						req.Header.Set("Origin", f.config.BaseURL)
+						req.Header.Set(snajpagentStopFrontierHeader, strings.Repeat("a", 32))
+					})
+					if reply.Code != http.StatusNotFound || stopChecks.Load() != 0 {
+						return fmt.Errorf("Stop crossed the admitted Send: HTTP %d, Stop checks %d", reply.Code, stopChecks.Load())
+					}
+				}
+				if err := w.reply(proved.reply(sessionview.Committed, proved.intent.Frontier.Sequence+1, "input_received")); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			w := f.post(t, scope, frontier, directHTTPBody(false), func(r *http.Request) {
+				*r = *r.WithContext(browser)
+			}, nil)
+			if f.done != nil {
+				awaitInitialInputPeer(t, f.done)
+			}
+			if browser.Err() == nil || w.Body.Len() != 0 || w.flushes != 0 || w.Header().Get(snajpagentInputEventHeader) != "" {
+				t.Fatal("canceled transport published an HTTP result")
+			}
+			if mode == "before admission" {
+				if f.pins.Load() != 0 || f.connects.Load() != 0 {
+					t.Fatal("disconnect before admission reached the native worker")
+				}
+			} else if f.pins.Load() != 1 || f.connects.Load() != 1 || (observeAt != 0 && !observed) || submitted != wantFrame {
+				t.Fatalf("admitted Send: pins %d, connections %d, reached durable boundary %t, submitted %t",
+					f.pins.Load(), f.connects.Load(), observed, submitted)
+			}
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				row, err := store.Load(t.Context(), key)
+				if mode == "before admission" && errors.Is(err, inputdelivery.ErrNotFound) {
+					return nil
+				}
+				wantProof := inputdelivery.ManagedProofState("")
+				if wantFrame {
+					wantProof = inputdelivery.ManagedProofAccepted
+				}
+				if mode == "before admission" || err != nil || row.Claim == nil || row.Claim.RequestID != wire.claim.RequestID ||
+					row.InputIssued != (mode != "retained writer") || row.InputProof.State != wantProof ||
+					wantFrame && (row.InputProof.Sequence != wire.intent.Frontier.Sequence+1 || row.InputProof.Event != "input_received") {
+					return fmt.Errorf("unexpected durable Send result: issued=%t, proof=%q, store error=%v", row.InputIssued, row.InputProof.State, err)
+				}
+				return nil
+			})
+		})
+	}
+}
+
 func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
 	for _, mode := range []string{"slow custody", "contended destination", "released transition", "released runtime", "released Team", "caller deadline", "canceled custody"} {
 		t.Run(mode, func(t *testing.T) {

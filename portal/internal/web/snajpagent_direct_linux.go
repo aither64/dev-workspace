@@ -669,7 +669,7 @@ func (op *snajpagentWebDirect) recheck(ctx context.Context) error {
 }
 
 func (op *snajpagentWebDirect) recheckLocked(ctx context.Context) error {
-	if op.ctx.Err() != nil {
+	if op.sendLifetimeErr(ctx) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	return op.recheckCustodyLocked(ctx)
@@ -687,7 +687,7 @@ func (op *snajpagentWebDirect) recheckCustodyLocked(ctx context.Context) error {
 	}
 	current, err := lead.reopen(ctx, scope)
 	if err != nil || !reflect.DeepEqual(current, lead.custody) {
-		if ctx.Err() == nil && op.ctx.Err() == nil {
+		if ctx.Err() == nil && op.sendLifetimeErr(ctx) == nil {
 			if lead.authorityLost {
 				op.withdraw = op.runtime.nextGrant
 			} else {
@@ -720,7 +720,7 @@ func (s *Server) checkSnajpagentLeadSend(ctx context.Context, scope SnajpagentRe
 func (op *snajpagentWebDirect) readAdmission(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
 	op.runtime.publication.RLock()
 	defer op.runtime.publication.RUnlock()
-	if op.runtime.grants[scope] != op.grant || ctx.Err() != nil || op.ctx.Err() != nil {
+	if op.runtime.grants[scope] != op.grant || ctx.Err() != nil || op.sendLifetimeErr(ctx) != nil {
 		return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
 	}
 	return op.lead.admit(ctx, scope)
@@ -731,6 +731,38 @@ func (op *snajpagentWebDirect) Send(ctx context.Context, identity backend.Identi
 		return op.sendComposer(ctx, identity, request)
 	}
 	return op.send(ctx, identity, request, nil)
+}
+
+type snajpagentAdmittedSendKey struct{}
+
+// The shared handler supplies the admitted context after validation and
+// locking. Keep its absolute deadline and bind it to server and grant loss.
+// The original request still governs resolution, locking and HTTP publication.
+func (op *snajpagentWebDirect) sendContext(parent context.Context, fresh bool) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	staged, _ := parent.Value(snajpagentWebPlainSendKey{}).(bool)
+	_, bounded := parent.Deadline()
+	if !fresh || !staged || !bounded || op.ordinary || !op.server.snajpagentSendRenewalWriter(op.lead) {
+		stop := context.AfterFunc(op.ctx, cancel)
+		return ctx, func() { stop(); cancel() }
+	}
+	ctx = context.WithValue(ctx, snajpagentAdmittedSendKey{}, op)
+	stopServer := context.AfterFunc(op.server.operationContext, cancel)
+	stopGrant := context.AfterFunc(op.grant.ctx, cancel)
+	if op.sendLifetimeErr(ctx) != nil {
+		cancel()
+	}
+	return ctx, func() { stopServer(); stopGrant(); cancel() }
+}
+
+func (op *snajpagentWebDirect) sendLifetimeErr(ctx context.Context) error {
+	if ctx.Value(snajpagentAdmittedSendKey{}) == op {
+		if err := op.server.operationContext.Err(); err != nil {
+			return err
+		}
+		return op.grant.ctx.Err()
+	}
+	return op.ctx.Err()
 }
 
 func (op *snajpagentWebDirect) allowsSendRenewal(id, text string) bool {
@@ -790,9 +822,8 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		(request.Message == "" && files == nil) || len(request.Message) > session.MaxMessageBytes {
 		return held, sessionlaunch.ErrHeld
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(op.ctx, cancel)
-	defer func() { stop(); cancel() }()
+	ctx, cancel := op.sendContext(ctx, !request.Retry && !isPlan && files == nil && op.prepared == nil)
+	defer cancel()
 	if err := op.recheck(ctx); err != nil {
 		return held, err
 	}
@@ -1030,8 +1061,11 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 
 func (op *snajpagentWebDirect) publishSend(ctx context.Context, result backend.SendResult, busy bool) (backend.SendResult, error) {
 	held := backend.SendResult{Outcome: backend.Unknown}
+	if ctx.Err() != nil || op.ctx.Err() != nil {
+		return held, sessionlaunch.ErrHeld
+	}
 	op.runtime.publication.RLock()
-	if err := op.recheckLocked(ctx); err != nil {
+	if err := op.recheckLocked(op.ctx); err != nil {
 		op.runtime.publication.RUnlock()
 		return held, err
 	}
