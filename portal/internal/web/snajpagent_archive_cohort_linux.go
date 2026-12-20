@@ -409,10 +409,11 @@ func (c SnajpagentArchiveCohort) matchesRosterTransition(current teamruntime.Sna
 
 func (r SnajpagentArchiveRecord) finalizeCohortIdleCut(ctx context.Context, roster teamruntime.SnajpagentRoster,
 	lead ownerlaunch.StoppedJournalSnapshot, members []ownerlaunch.StoppedJournalSnapshot, check func(context.Context, string) error,
+	open stop.SettledReader,
 ) (SnajpagentArchiveRecord, error) {
 	return finishSnajpagentCohortCut(ctx, r, roster, lead, members,
 		func(ctx context.Context, sampled, final ownerlaunch.StoppedJournalSnapshot) error {
-			return stop.VerifyIdleJournalChain(ctx, sampled, final, r.Sample.ControlGroup, check)
+			return stop.VerifyIdleJournalChain(ctx, sampled, final, r.Sample.ControlGroup, check, open)
 		})
 }
 
@@ -627,6 +628,7 @@ func archiveCohortRequestID() (string, error) {
 func reconcileSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArchivePreflightOptions, scope SnajpagentReceiptScope,
 	record SnajpagentArchiveRecord, sample SnajpagentArchiveSample, cut SnajpagentArchiveCohort,
 	team *snajpagentArchiveTeamRead, attempts archiveTeamAttempts, contactsClosed bool, check func(context.Context) error,
+	open stop.SettledReader,
 ) (_ SnajpagentArchiveRecord, result error) {
 	zero := SnajpagentArchiveRecord{}
 	c := record.Cohort
@@ -660,7 +662,7 @@ func reconcileSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArc
 					return sessionlaunch.ErrHeld
 				}
 				return check(ctx)
-			})
+			}, open)
 	}
 	if (c.Final == nil && cut.RosterSHA256 != c.RosterSHA256) ||
 		(c.Final != nil && (cut.RosterSHA256 != c.Final.RosterSHA256 || !c.matchesRevokedRoster(team.roster))) {

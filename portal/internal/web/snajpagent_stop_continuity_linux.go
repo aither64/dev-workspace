@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
@@ -30,7 +31,7 @@ func (s *Server) readSnajpagentHistoryStop(ctx context.Context, target stop.Targ
 		if prior.Target == target {
 			settled := stop.Settled{OperationID: prior.OperationID, FinalIdle: prior.FinalIdle,
 				GoalSetRevision: prior.Pause.Receipt.GoalSetRevision}
-			if verifySnajpagentStopContinuation(ctx, settled, target, pinned, group, state, read) {
+			if verifySnajpagentStopContinuation(ctx, settled, target, pinned, group, state, read, s.settledStopReader(), settledStopCache(ctx, target)) {
 				return read(ctx)
 			}
 			return stop.ErrHeld
@@ -48,7 +49,7 @@ func (s *Server) readSnajpagentDirectStop(ctx context.Context, lead *snajpagentH
 	store := stop.Store{Root: s.config.UserStateRoot}
 	settled, err := store.ReadSettled(target)
 	if err == nil {
-		if !verifySnajpagentStopContinuation(ctx, settled, target, pin, group, state, read) {
+		if !verifySnajpagentStopContinuation(ctx, settled, target, pin, group, state, read, s.settledStopReader(), settledStopCache(ctx, target)) {
 			return stop.Settled{}, errSnajpagentDirectBeforeEffect
 		}
 		return settled, nil
@@ -80,14 +81,32 @@ func (s *Server) readSnajpagentLiveSettledStop(ctx context.Context, lead *snajpa
 		}
 		bound := snajpagentStopBound(state)
 		dotdir, executable := snajpagentStopPaths(lead.custody)
-		if bound.Sequence <= prior.FinalIdle.Sequence || bound.End <= prior.FinalIdle.End ||
-			!verifySnajpagentStopChain(ctx, barrier, target, dotdir, executable, group, bound,
-				func(live sessionview.State) bool { return matchesSnajpagentStopObservation(live, state) }, read) {
+		if bound.Sequence <= prior.FinalIdle.Sequence || bound.End <= prior.FinalIdle.End {
 			return stop.ErrHeld
 		}
-		return nil
+		reader := snajpagentStopChainReader(target, dotdir, executable, group,
+			func(live sessionview.State) bool { return matchesSnajpagentStopObservation(live, state) }, read)
+		return reader.VerifySettledChain(ctx, target, barrier.OperationID, barrier.FinalIdle, bound,
+			s.settledStopReader(), settledStopCache(ctx, target))
 	})
 	return settled, saved, err
+}
+
+func (s *Server) settledStopReader() stop.SettledReader {
+	if s.config.SnajpagentNew == nil {
+		return nil
+	}
+	return s.config.SnajpagentNew.OpenSettledStopReader
+}
+
+// The surrounding admission holds destination exclusion and rechecks the
+// current grant on every use. A retired grant cannot export its relation.
+func settledStopCache(ctx context.Context, target stop.Target) *atomic.Pointer[stop.SettledRelation] {
+	grant, _ := ctx.Value(snajpagentHistoryGrantKey{}).(*snajpagentHistoryGrant)
+	if grant == nil || grant.ctx == nil || grant.ctx.Err() != nil || grant.audience.handle.Conversation != target.Execution.Conversation {
+		return nil
+	}
+	return &grant.stopRelation
 }
 
 func snajpagentStopBound(state sessionview.State) stop.Bound {

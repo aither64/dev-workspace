@@ -308,7 +308,7 @@ func (s *Server) proveSnajpagentColdDeliveries(ctx context.Context, a *snajpagen
 	if pending, err := store.SelectionPending(ctx); err != nil || pending {
 		return "", sessionlaunch.ErrHeld
 	}
-	settled, err := readArchivedSnajpagentStop(ctx, a.scope.UserStateRoot, ref, journal, writers, check)
+	settled, err := readArchivedSnajpagentStop(ctx, a.scope.UserStateRoot, ref, journal, writers, check, nil)
 	if err != nil {
 		return "", err
 	}

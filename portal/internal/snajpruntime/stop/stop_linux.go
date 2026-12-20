@@ -88,6 +88,8 @@ type Selected struct {
 	// VerifyPredecessor proves a settled Stop from a different owner through
 	// the coordinator's current observation. It never authorizes replay.
 	VerifyPredecessor func(context.Context, Intent, sessionview.State) error
+	// VerifySettledPredecessor verifies the same owner's saved settled slot.
+	VerifySettledPredecessor func(context.Context, Intent, sessionview.State) error
 }
 
 func (c Coordinator) StartSelected(ctx context.Context, target Target, selection Selected) (Outcome, error) {
@@ -242,6 +244,8 @@ func (c Coordinator) start(ctx context.Context, target Target, selection *Select
 					return zero, IdleUnproved, ErrHeld
 				}
 				err = selection.VerifyPredecessor(ctx, *prior, state)
+			} else if selection.VerifySettledPredecessor != nil {
+				err = selection.VerifySettledPredecessor(ctx, *prior, state)
 			} else {
 				err = c.VerifyChain(ctx, target, prior.FinalIdle, bound)
 			}

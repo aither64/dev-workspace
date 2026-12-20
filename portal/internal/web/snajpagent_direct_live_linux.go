@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
@@ -16,6 +18,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"golang.org/x/sys/unix"
 )
 
 var errSnajpagentDirectActivePin = errors.New("direct pin found an active turn")
@@ -205,7 +208,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		if err := issue.readStop(ctx, target, pin.snapshot, group, pin.initial); err != nil {
 			return zero, directPassiveFailure("stop_proof", err)
 		}
-	} else if !verifySnajpagentStopContinuation(ctx, issue.stop, target, pin.snapshot, group, pin.initial, read) {
+	} else if !verifySnajpagentStopContinuation(ctx, issue.stop, target, pin.snapshot, group, pin.initial, read, nil, nil) {
 		return zero, errSnajpagentDirectBeforeEffect
 	}
 	if issue.plan != nil {
@@ -411,6 +414,7 @@ func matchesSnajpagentDirectStop(state sessionview.State, settled stop.Settled) 
 // caller already owns destination exclusion and keeps the selected pin.
 func verifySnajpagentStopContinuation(ctx context.Context, settled stop.Settled, target stop.Target,
 	snapshot ownerlaunch.JournalSnapshot, group string, state sessionview.State, read func(context.Context) error,
+	open stop.SettledReader, cache *atomic.Pointer[stop.SettledRelation],
 ) bool {
 	if matchesSnajpagentDirectStop(state, settled) {
 		return true
@@ -421,19 +425,27 @@ func verifySnajpagentStopContinuation(ctx context.Context, settled stop.Settled,
 		snapshot.End != bound.End || snapshot.SHA256 != bound.SHA256 {
 		return false
 	}
-	return verifySnajpagentStopChain(ctx, settled, target, snapshot.Dotdir, snapshot.Executable, group, bound,
-		func(live sessionview.State) bool {
-			return snajpagentDirectIdle(live, sessionview.DirectWatermark(bound), state.ActiveGoals.Owner) &&
-				live.ActiveGoals.GoalSetRevision == state.ActiveGoals.GoalSetRevision && live.ProtectedDirectRevision == state.ProtectedDirectRevision &&
-				live.Provider == state.Provider && live.Model == state.Model && live.Effort == state.Effort
-		}, read)
+	reader := snajpagentStopChainReader(target, snapshot.Dotdir, snapshot.Executable, group, func(live sessionview.State) bool {
+		return snajpagentDirectIdle(live, sessionview.DirectWatermark(bound), state.ActiveGoals.Owner) &&
+			live.ActiveGoals.GoalSetRevision == state.ActiveGoals.GoalSetRevision && live.ProtectedDirectRevision == state.ProtectedDirectRevision &&
+			live.Provider == state.Provider && live.Model == state.Model && live.Effort == state.Effort
+	}, read)
+	admit := reader.Admit
+	reader.Admit = func(ctx context.Context, target stop.Target) (stop.EvidenceSource, error) {
+		source, err := admit(ctx, target)
+		if err == nil && (!matchesStopFile(source.Directory, snapshot.Directory) ||
+			!matchesStopFile(source.Journal, snapshot.Journal)) {
+			err = stop.ErrConflict
+		}
+		return source, err
+	}
+	return reader.VerifySettledChain(ctx, target, settled.OperationID, settled.FinalIdle, bound, open, cache) == nil
 }
 
-func verifySnajpagentStopChain(ctx context.Context, settled stop.Settled, target stop.Target, dotdir, executable, group string,
-	bound stop.Bound, match func(sessionview.State) bool, read func(context.Context) error,
-) bool {
-	reader := snajpagentStopChainReader(target, dotdir, executable, group, match, read)
-	return reader.VerifyChain(ctx, target, settled.FinalIdle, bound) == nil
+func matchesStopFile(file *os.File, want ownerlaunch.JournalFileID) bool {
+	var stat unix.Stat_t
+	return file != nil && unix.Fstat(int(file.Fd()), &stat) == nil &&
+		uint64(stat.Dev) == want.Device && stat.Ino == want.Inode
 }
 
 func snajpagentStopChainReader(target stop.Target, dotdir, executable, group string,

@@ -68,7 +68,7 @@ func (r EvidenceReader) VerifyChain(ctx context.Context, target Target, from, th
 	if !validBound(from) || !follows(from, through) {
 		return ErrConflict
 	}
-	_, err := r.read(ctx, target, from, through, "")
+	_, err := r.read(ctx, target, from, through, "", nil)
 	return err
 }
 
@@ -154,10 +154,10 @@ func (r EvidenceReader) ReadTerminal(ctx context.Context, target Target, turn st
 	if !validBound(initial) || !lowerHex(turn, 32) {
 		return Terminal{}, ErrConflict
 	}
-	return r.read(ctx, target, initial, Bound{}, turn)
+	return r.read(ctx, target, initial, Bound{}, turn, nil)
 }
 
-func (r EvidenceReader) read(ctx context.Context, target Target, from, through Bound, turn string) (Terminal, error) {
+func (r EvidenceReader) read(ctx context.Context, target Target, from, through Bound, turn string, settled *settledChainRead) (Terminal, error) {
 	if !target.valid() || r.Admit == nil || r.VerifyHelper == nil {
 		return Terminal{}, ErrHeld
 	}
@@ -184,6 +184,9 @@ func (r EvidenceReader) read(ctx context.Context, target Target, from, through B
 	if turn != "" {
 		through = ceiling
 	}
+	if settled != nil && exceedsEvidenceBounds(from, through) {
+		return Terminal{}, verifyLongSettledChain(ctx, source, from, through, ceiling, r.VerifyHelper, *settled)
+	}
 	return readEvidenceSource(ctx, source, from, through, ceiling, turn, r.VerifyHelper)
 }
 
@@ -191,7 +194,7 @@ func (r EvidenceReader) read(ctx context.Context, target Target, from, through B
 // cut on the same live writer. The lifecycle caller owns admission throughout.
 // This helper establishes structural continuity only.
 func VerifyIdleJournalChain(ctx context.Context, sampled, final ownerlaunch.StoppedJournalSnapshot,
-	controlGroup string, check func(context.Context, string) error,
+	controlGroup string, check func(context.Context, string) error, openSettledReader SettledReader,
 ) error {
 	from := Bound{Sequence: sampled.Sequence, End: sampled.End, SHA256: sampled.SHA256}
 	through := Bound{Sequence: final.Sequence, End: final.End, SHA256: final.SHA256}
@@ -235,7 +238,10 @@ func VerifyIdleJournalChain(ctx context.Context, sampled, final ownerlaunch.Stop
 		return err
 	}
 	source := EvidenceSource{Target: target, Dotdir: final.Dotdir, Executable: final.Executable,
-		Directory: directory, Journal: journal, Recheck: checkSource}
+		Directory: directory, Journal: journal, Live: &state, Recheck: checkSource}
+	if exceedsEvidenceBounds(from, through) {
+		return verifyLongSettledChain(ctx, source, from, through, through, check, settledChainRead{open: openSettledReader})
+	}
 	_, err = readEvidenceSource(ctx, source, from, through, through, "", check)
 	return err
 }
@@ -246,8 +252,7 @@ func readEvidenceSource(ctx context.Context, source EvidenceSource, from, throug
 	if !follows(from, through) || !follows(through, ceiling) {
 		return Terminal{}, ErrConflict
 	}
-	if from.End > evidencePrefixMax || through.End-from.End > evidenceRangeMax ||
-		through.Sequence-from.Sequence > evidenceRecordsMax {
+	if exceedsEvidenceBounds(from, through) {
 		return Terminal{}, ErrHeld
 	}
 	if err := verifyHelper(ctx, source.Executable); err != nil {
@@ -362,11 +367,12 @@ type wireEvidenceBound struct {
 }
 
 type evidenceRequest struct {
-	Directory evidenceIdentity  `json:"directory"`
-	Journal   evidenceIdentity  `json:"journal"`
-	From      wireEvidenceBound `json:"from"`
-	Through   wireEvidenceBound `json:"through"`
-	TurnID    string            `json:"turn_id,omitempty"`
+	Directory    evidenceIdentity  `json:"directory"`
+	Journal      evidenceIdentity  `json:"journal"`
+	From         wireEvidenceBound `json:"from"`
+	Through      wireEvidenceBound `json:"through"`
+	TurnID       string            `json:"turn_id,omitempty"`
+	SettledChain uint64            `json:"settled_chain,omitempty"`
 }
 
 type evidenceFrame struct {
@@ -437,6 +443,12 @@ func decodeEvidence(fields map[string]json.RawMessage, id string, req evidenceRe
 	size := 6
 	if req.TurnID != "" {
 		size++
+	}
+	if req.SettledChain != 0 {
+		size++
+		if req.TurnID != "" || evidenceValue[uint64](fields["settled_chain"]) != req.SettledChain {
+			return Terminal{}, ErrConflict
+		}
 	}
 	if len(fields) != size || evidenceValue[string](fields["type"]) != "verified" ||
 		evidenceValue[string](fields["session_id"]) != id ||

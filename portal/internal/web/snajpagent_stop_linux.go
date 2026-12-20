@@ -379,6 +379,9 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 				if !reflect.DeepEqual(prior, op.predecessor) {
 					return stop.ErrConflict
 				}
+				if !stop.CanStartEvidence(snajpagentStopBound(state)) {
+					return stop.ErrHeld
+				}
 				var predecessor string
 				if prior != nil {
 					predecessor = prior.OperationID
@@ -395,6 +398,19 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 						return stop.ErrConflict
 					}
 					return op.server.verifySnajpagentPreviousStop(ctx, op.lead, op.target, prior, fresh.ControlGroup, &state, op.recheck)
+				}
+			}
+			if op.predecessor != nil && op.predecessor.Target == op.target {
+				access.selection.VerifySettledPredecessor = func(ctx context.Context, prior stop.Intent, state sessionview.State) error {
+					if prior != *op.predecessor {
+						return stop.ErrConflict
+					}
+					bound := snajpagentStopBound(state)
+					dotdir, writer := snajpagentStopPaths(op.lead.custody)
+					reader := snajpagentStopChainReader(op.target, dotdir, writer, fresh.ControlGroup,
+						func(live sessionview.State) bool { return matchesSnajpagentStopObservation(live, state) }, op.recheck)
+					return reader.VerifySettledChain(ctx, op.target, prior.OperationID, prior.FinalIdle, bound,
+						op.server.settledStopReader(), settledStopCache(ctx, op.target))
 				}
 			}
 			access.predecessor = op.predecessor

@@ -410,6 +410,9 @@ func (op *snajpagentObservation) stopSelector(ctx context.Context, state session
 	settled stop.Settled, saved stop.Intent,
 ) string {
 	scope, target := op.lead.audience.receipt, op.target
+	if !stop.CanStartEvidence(snajpagentStopBound(state)) {
+		return ""
+	}
 	if settled.OperationID != "" {
 		laterTurn := state.ActiveTurnID != "" && state.ActiveTurnID != saved.Goals.TurnID
 		laterGoals := state.ActiveGoals.ActiveGoalCount > 0 && state.ActiveGoals.GoalSetRevision > saved.FinalIdle.Sequence

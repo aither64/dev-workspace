@@ -301,6 +301,7 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 		return fail()
 	}
 	if selection != nil {
+		services.OpenSettledStopReader = selection.openSettledStopReader
 		baseCheck := services.CheckAuthority
 		services.CheckAuthority = func(ctx context.Context) error {
 			return errors.Join(check(ctx), baseCheck(ctx))

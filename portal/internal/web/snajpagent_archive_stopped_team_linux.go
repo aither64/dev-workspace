@@ -235,7 +235,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 			return err
 		}
 	}
-	if _, err := readArchivedSnajpagentStop(ctx, scope.UserStateRoot, archiveCommunicationRef(sample), sample.Journal, continuity, pageCheck); err != nil {
+	if _, err := readArchivedSnajpagentStop(ctx, scope.UserStateRoot, archiveCommunicationRef(sample), sample.Journal, continuity, pageCheck, installed.OpenSettledStopReader); err != nil {
 		return err
 	}
 

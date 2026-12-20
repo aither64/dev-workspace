@@ -836,6 +836,7 @@ type snajpagentHistoryGrant struct {
 	resources       *snajpagentResourceGrant
 	publicReader    atomic.Pointer[snajpagentPublicHistoryReader]
 	directTimerWait atomic.Pointer[history.Watermark]
+	stopRelation    atomic.Pointer[stop.SettledRelation]
 	timing          atomic.Pointer[snajpagentHistoryTiming]
 	memberTiming    snajpagentMemberHistoryTiming
 	teamTiming      snajpagentTeamTimingCache

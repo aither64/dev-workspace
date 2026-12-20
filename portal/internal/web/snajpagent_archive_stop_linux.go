@@ -20,16 +20,18 @@ func archiveStopTarget(ref agentbackend.ConversationRef, owner ownerlaunch.Owner
 // stopped invocation must already have been proved by the lifecycle owner.
 func readArchivedSnajpagentStop(ctx context.Context, stateRoot string, ref agentbackend.ConversationRef,
 	final ownerlaunch.StoppedJournalSnapshot, continuity sessionlaunch.WriterContinuity, check func(context.Context) error,
+	open stop.SettledReader,
 ) (stop.Settled, error) {
 	store := stop.Store{Root: stateRoot}
 	target := archiveStopTarget(ref, final.Owner)
 	return store.ReadSettledVerified(ctx, target, func(ctx context.Context, prior stop.Intent) error {
-		return verifyArchivedSnajpagentStop(ctx, target, prior, final, continuity, check)
+		return verifyArchivedSnajpagentStop(ctx, target, prior, final, continuity, check, open)
 	})
 }
 
 func verifyArchivedSnajpagentStop(ctx context.Context, target stop.Target, prior stop.Intent,
 	final ownerlaunch.StoppedJournalSnapshot, continuity sessionlaunch.WriterContinuity, check func(context.Context) error,
+	open stop.SettledReader,
 ) error {
 	if check == nil || continuity.Owner != final.Owner ||
 		prior.Target != archiveStopTarget(target.Execution.Conversation, prior.Target.Owner) {
@@ -69,6 +71,9 @@ func verifyArchivedSnajpagentStop(ctx context.Context, target stop.Target, prior
 		},
 	}
 	from := prior.FinalIdle
+	if prior.Target == target && *issuer.Outgoing == final {
+		return reader.VerifySettledChain(ctx, target, prior.OperationID, from, end, open, nil)
+	}
 	verify := false
 	for _, interval := range continuity.Intervals {
 		verify = verify || interval.Owner == issuer.Owner

@@ -1551,7 +1551,7 @@ func (inv *retainedInventory) inspectStops() error {
 				}
 				if sample, exists := inv.drains[lead.Spec.Descriptor.InstanceID]; exists {
 					if _, err := readArchivedSnajpagentStop(inv.ctx, inv.UserStateRoot, ref, sample.Journal, proof,
-						func(ctx context.Context) error { return ctx.Err() }); err != nil {
+						func(ctx context.Context) error { return ctx.Err() }, nil); err != nil {
 						return retainedInventoryUnsafe
 					}
 				}

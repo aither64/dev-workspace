@@ -12,6 +12,7 @@ var errPortalServingSelection = errors.New("workspace portal serving selection i
 var portalServingNativePlainReader string
 var portalServingTimerDueReader string
 var portalServingGoalFieldReader string
+var portalServingSettledChainReader string
 
 type portalServingSelection struct {
 	executable, packageRoot, reader, writer   string
@@ -99,4 +100,20 @@ func (s *portalServingSelection) supportsHistoryTimerDue(reader string) bool {
 
 func (s *portalServingSelection) supportsHistoryGoalField(reader string) bool {
 	return s.supportsHistoryActivity(reader) && reader == portalServingGoalFieldReader
+}
+
+// Only the selected primary and previous primary may use the additive proof.
+func (s *portalServingSelection) openSettledStopReader(ctx context.Context, writer string) (string, error) {
+	if portalServingSettledChainReader == "" {
+		return "", errPortalServingSelection
+	}
+	actual, err := filepath.EvalSymlinks(writer)
+	if err != nil || actual != s.primaryWriter && actual != s.previousPrimaryWriter {
+		return "", errPortalServingSelection
+	}
+	reader, err := s.openHistoryReader(ctx, actual)
+	if err != nil || reader != s.pairedReader || reader != portalServingSettledChainReader {
+		return "", errPortalServingSelection
+	}
+	return reader, nil
 }

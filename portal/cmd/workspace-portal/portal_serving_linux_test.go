@@ -753,3 +753,48 @@ func TestPortalServingFreshOwnWriterRequiresBothIntakes(t *testing.T) {
 		})
 	}
 }
+
+func TestPortalServingSettledStopReaderFollowsExactPrimaryPair(t *testing.T) {
+	root := t.TempDir()
+	paths := map[string]string{}
+	for _, name := range []string{"runtime", "retained", "D", "H", "passive", "old-passive"} {
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+		paths[name] = path
+	}
+	qualified := portalServingSettledChainReader
+	t.Cleanup(func() { portalServingSettledChainReader = qualified })
+	portalServingSettledChainReader = paths["passive"]
+	current := true
+	selection := portalServingSelection{writer: paths["runtime"], pairedWriter: paths["retained"],
+		primaryWriter: paths["H"], previousPrimaryWriter: paths["D"],
+		reader: paths["old-passive"], pairedReader: paths["passive"], check: func() error {
+			if !current {
+				return errPortalServingSelection
+			}
+			return nil
+		}}
+	for _, name := range []string{"D", "H", "retained", "runtime"} {
+		reader, err := selection.openSettledStopReader(t.Context(), paths[name])
+		switch name {
+		case "D", "H":
+			if err != nil || reader != paths["passive"] {
+				t.Fatalf("selected %s did not get exact passive reader: %q, %v", name, reader, err)
+			}
+		default:
+			if err == nil || reader != "" {
+				t.Fatalf("unpaired writer %s got a long reader: %q, %v", name, reader, err)
+			}
+		}
+	}
+	selection.pairedReader = paths["old-passive"]
+	if reader, err := selection.openSettledStopReader(t.Context(), paths["D"]); err == nil || reader != "" {
+		t.Fatalf("unqualified reader: %q, %v", reader, err)
+	}
+	selection.pairedReader, current = paths["passive"], false
+	if reader, err := selection.openSettledStopReader(t.Context(), paths["H"]); err == nil || reader != "" {
+		t.Fatalf("retired selection: %q, %v", reader, err)
+	}
+}

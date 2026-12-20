@@ -321,7 +321,7 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		team.cohort = cohort
 		if team.previous != nil {
 			team.reconciled, err = reconcileSnajpagentArchiveCohort(ctx, options, scope, *team.previous, sample, team.cohort,
-				teamRead, attempts, contactsClosed, teamCheck)
+				teamRead, attempts, contactsClosed, teamCheck, installed.OpenSettledStopReader)
 			if err != nil {
 				return zero, err
 			}
@@ -609,7 +609,7 @@ func recoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 		if err := verifySnajpagentArchivedCommunication(ctx, scope, sample, continuity[0], check, installed.deliveryStoreVersion()); err != nil {
 			return err
 		}
-		if _, err := readArchivedSnajpagentStop(ctx, scope.UserStateRoot, archiveCommunicationRef(sample), sample.Journal, continuity[0], check); err != nil {
+		if _, err := readArchivedSnajpagentStop(ctx, scope.UserStateRoot, archiveCommunicationRef(sample), sample.Journal, continuity[0], check, installed.OpenSettledStopReader); err != nil {
 			return err
 		}
 	}
