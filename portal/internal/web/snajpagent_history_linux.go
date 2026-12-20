@@ -21,6 +21,7 @@ import (
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/maintenance"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
@@ -1344,9 +1345,41 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		s.loadSnajpagentRepositoryPage(ctx, &data)
 		s.setSnajpagentLifecyclePage(ctx, &data, summary)
 	}
+	data.ProtectedOriginalPrevious = directKey != "" && originalSnajpagentPreviousPrimary(installed, lead.custody)
+	data.ProtectedContinuity = snajpagentLandingContinuity(grant.audience, &data)
 	s.render(transport, "session", data)
 	transport.finish()
 	return true
+}
+
+// The landing has already verified the retained receipt and original input.
+// Only its original start on D can own an unmarked older browser draft.
+func originalSnajpagentPreviousPrimary(installed *SnajpagentNewServices, custody sessionlaunch.LeadCustody) bool {
+	if installed == nil || installed.PreviousPrimaryWriter == nil {
+		return false
+	}
+	previous := installed.PreviousPrimaryWriter.PackageRoot
+	return previous != "" && custody.Spec.Descriptor.AppStorePath == previous &&
+		custody.Phase == sessionlaunch.InputProved && custody.Spec.Worker.Action == supervisor.WorkerStart &&
+		custody.Spec.Worker.ManagedResume.IsZero() && custody.Spec.Descriptor.ReplacesRequestID == ""
+}
+
+// This marker compares two independently admitted landings. It is never
+// accepted as a grant. In particular, keep the native owner generation in
+// the comparison even if the stable browser send key has not changed.
+func snajpagentLandingContinuity(audience snajpagentHistoryAudience, data *pageData) string {
+	return inputdelivery.Digest([]any{
+		"snajpagent-landing-continuity-v1",
+		audience.handle, audience.receiptSHA256, audience.deletionEpoch, audience.policyRevision, audience.sensitive, audience.archived,
+		data.protectedTeamContinuity, data.TeamOperatorScope, data.TeamIRCGeneration, data.CommunicationScope,
+		data.TeamIRCSaved, data.TeamIRCAutomatic, data.TeamIRCMember,
+		data.ProtectedDirectKey, data.ProtectedOriginalPrevious, data.ProtectedPaging, data.ProtectedTurns, data.ProtectedSend, data.ProtectedMemberSend,
+		data.ProtectedLifecycle, data.ProtectedNavigation, data.ProtectedResources, data.ProtectedStop, data.ProtectedActivity,
+		data.ProtectedComposer, data.ProtectedAttachments, data.ProtectedPlan, data.ProtectedPlanGateway,
+		data.ProtectedProviderSettings, data.ProtectedProviderWrite, data.ProtectedSettingsModel, data.ProtectedSettingsEffort,
+		data.GoalReadSupported, data.GoalWriteSupported, data.GoalPolicySupported, data.ProtectedGoalField, data.ProtectedGoalAccounting,
+		data.ForkAvailable, data.ForkWholeSession, data.ForkNotificationsDisabled,
+	})
 }
 
 func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *http.Request, transport *snajpagentHistoryTransport, slug, member string) bool {
@@ -1404,6 +1437,7 @@ func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *ht
 	data.ConversationScope = grant.scope
 	s.loadSnajpagentRepositoryPage(ctx, &data)
 	s.setSnajpagentLifecyclePage(ctx, &data, &summary)
+	data.ProtectedContinuity = snajpagentLandingContinuity(grant.audience, &data)
 	s.render(transport, "session", data)
 	transport.finish()
 	return true

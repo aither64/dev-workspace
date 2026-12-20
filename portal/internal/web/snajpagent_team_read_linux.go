@@ -900,6 +900,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 	data.TeamView, data.ProtectedTeam, data.TeamExecutionAccess = view, true, "full_access"
 	data.TeamRoles = teamRoles(s.directTeamPresets())
 	data.TeamOperatorScope = SnajpagentTeamScopeKey(lead.binding)
+	data.protectedTeamContinuity = inputdelivery.Digest(roster)
 }
 
 // dispatchSnajpagentArchivedTeamRead precedes ordinary session lookup. The
@@ -1060,4 +1061,5 @@ func (s *Server) setSnajpagentArchivedTeamPage(ctx context.Context, r *http.Requ
 	}
 	data.TeamCount = countSnapshot{Known: true, Value: len(view.Rows), ObservedAt: time.Now().UTC().Format(time.RFC3339)}
 	data.TeamView, data.ProtectedTeam = view, true
+	data.protectedTeamContinuity = inputdelivery.Digest(roster)
 }
