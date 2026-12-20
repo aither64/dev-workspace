@@ -2411,7 +2411,7 @@
   };
 
   const ordinarySendEvents = new Set(["input_received", "steering_added", "future_turn_queued"]);
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, uploadClient, memberDirect = false}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, uploadClient, memberDirect = false}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -2779,6 +2779,7 @@
       check.hidden = !attempts.some(attempt => manualAttempt(state, attempt)) || Boolean(preview);
       check.disabled = blocked || Boolean(active || state.dispatch?.active) || !current;
       if (!presentPending) return;
+      if (ownsScope() && holdPreview?.()) return;
       if (renderedTarget !== state || !preview) renderedRows.clear();
       renderedTarget = state;
       const next = new Map();
@@ -3422,7 +3423,7 @@
     return snapshot;
   };
 
-  const mountProtectedNavigation = ({page, browser, assets, request, slug, getScope, current, retire}) => {
+  const mountProtectedNavigation = ({page, browser, assets, request, slug, getScope, current, bound, retire}) => {
     const element = page.getElementById("repositories");
     const scopedRequest = async (path, options = {}) => {
       if (!current()) throw new Error("Session navigation is unavailable.");
@@ -3434,7 +3435,7 @@
         throw error;
       }
     };
-    const files = mountSessionFiles({slug, client: createSessionClient(slug, scopedRequest), current});
+    const files = mountSessionFiles({slug, client: createSessionClient(slug, scopedRequest), current, verifySelection: true});
     const reads = createReadScope(), countReads = createReadScope();
     const {detailsMs, detailsDeadlineMs} = assets.refreshPolicy;
     const archived = page.body.dataset.archived === "true";
@@ -3457,6 +3458,7 @@
     const discardList = () => {
       listAt = -Infinity; listCount = listHTML = null;
       review?.destroy(); review = null; reviewSuspended = false;
+      element.inert = false;
       element.replaceChildren();
     };
     const suspend = () => {
@@ -3464,6 +3466,12 @@
       if (review && !reviewSuspended) {
         review.suspend(); reviewSuspended = true;
       }
+    };
+    const clear = () => {
+      countReads.pause();
+      suspend(); discardList(); files.clear();
+      updateRailCount(page, "repositories", "Repositories", null);
+      page.getElementById("handoff")?.replaceChildren();
     };
     const showError = error => {
       element.querySelector(":scope > [data-repository-load-error]")?.remove();
@@ -3483,11 +3491,12 @@
       }).finally(() => { reviewLoading = null; });
     };
     const sync = async () => {
-      if (!current()) { suspend(); discardList(); return; }
+      if (!bound()) { suspend(); discardList(); return; }
       if (!active()) { suspend(); return; }
       if (reviewSuspended) { reviewSuspended = false; review.resume(); }
       if (listCount !== null) loadReview();
-      if (listRead || Date.now() - listAt < detailsMs) return;
+      if (listRead) return;
+      if (Date.now() - listAt < detailsMs) { element.inert = false; return; }
 
       reads.resume();
       const read = reads.begin(detailsDeadlineMs);
@@ -3512,10 +3521,14 @@
         }
         listCount = payload.repositoryCount;
         updateCount({known: true, value: listCount});
+        element.inert = false;
         loadReview();
       } catch (error) {
         if (active() && read.isCurrent()) {
-          updateCount(null);
+          if ([401, 403, 404].includes(error.status)) {
+            discardList();
+            repositoryCount = updateRailCount(page, "repositories", "Repositories", null);
+          } else updateCount(null);
           showError(error);
         }
       } finally {
@@ -3552,7 +3565,11 @@
       void sync();
     };
     const update = () => {
-      if (!inPage || !current()) files.clear(); else files.resume();
+      if (!bound()) files.clear();
+      else if (!inPage || !current()) {
+        files.pause(true);
+        element.inert = true;
+      } else files.resume();
       refreshNavigation();
     };
     page.addEventListener("session-section-change", refreshNavigation);
@@ -3567,12 +3584,7 @@
         if (!selected()) return refreshCount();
         if (!archived && active()) return sync();
       },
-      clear() {
-        countReads.pause();
-        suspend(); discardList(); files.clear();
-        updateRailCount(page, "repositories", "Repositories", null);
-        page.getElementById("handoff")?.replaceChildren();
-      },
+      clear,
     };
   };
 
@@ -3647,9 +3659,11 @@
         browser.clearTimeout(timer);
         timer = pending = null;
         reads.pause();
+        if (verified) result.inert = true;
       };
       const discard = (failed = false) => {
         verified = false;
+        result.inert = false;
         result.replaceChildren();
         if (inventory) applyCount(section, null, {retain: false, observed: failed});
       };
@@ -3683,6 +3697,7 @@
           if (inventory) applyCount(section, payload.count);
           result.innerHTML = payload.resourcesHTML;
           verified = true;
+          result.inert = false;
           show("");
         } catch (error) {
           if (!current()) return;
@@ -3723,7 +3738,7 @@
     };
     page.addEventListener("session-section-change", syncVisibility);
     page.addEventListener("visibilitychange", syncVisibility);
-    browser.addEventListener("pagehide", () => { inPage = false; clearAll(); });
+    browser.addEventListener("pagehide", () => { inPage = false; syncVisibility(); });
     browser.addEventListener("pageshow", event => {
       if (event.persisted) { inPage = true; syncVisibility(); }
     });
@@ -3744,9 +3759,16 @@
     const reads = createReadScope();
     let active = null, entries = [], editing = null, firstSeen = new Map(), pendingRefresh = false, lastRead = -Infinity;
     let refreshNotice = null, nativeRows = new Map(), pendingRows = [];
+    let paused = false, awaitingQueue = false, awaitingHistory = false;
+    const updateInert = () => {
+      for (const {row} of nativeRows.values()) if (row.inert !== awaitingQueue) row.inert = awaitingQueue;
+      for (const row of pendingRows) if (row.inert !== awaitingHistory) row.inert = awaitingHistory;
+    };
     const renderList = (focused = page.activeElement) => {
+      if (paused) return;
       const native = currentScope() ? [...nativeRows.values()].map(({row}) => row) : [];
       const rows = [...native, ...pendingRows];
+      updateInert();
       // Move only rows whose position changes. A pending update must leave
       // the native queue's editor and its focus in place.
       const wanted = new Set(rows);
@@ -3836,6 +3858,8 @@
     };
     const readQueue = async (force = false, manual = false) => {
       if (!nativeQueue || !currentScope() || active || !force && Date.now() - lastRead < refreshPolicy.activityActiveMs) return;
+      paused = false;
+      reads.resume();
       lastRead = Date.now();
       const read = reads.begin(6_000);
       active = read;
@@ -3855,6 +3879,8 @@
           throw new Error("Queued messages could not be loaded.");
         }
         firstSeen = new Map(rows.map(({id}) => [id, firstSeen.get(id) ?? performance.now()]));
+        awaitingQueue = false;
+        updateInert();
         const changed = JSON.stringify(entries) !== JSON.stringify(rows);
         entries = rows;
         // Give the composer the proved origins before painting the native
@@ -3865,7 +3891,7 @@
         queueNotice().success();
       } catch (error) {
         if (!current()) return;
-        if (error.status === 401 || error.status === 403) {
+        if ([401, 403, 404].includes(error.status)) {
           editing = null;
           entries = [];
           firstSeen.clear();
@@ -3884,8 +3910,17 @@
         }
       }
     };
+    const pause = () => {
+      reads.pause(); active = null; pendingRefresh = false; lastRead = -Infinity;
+      paused = awaitingHistory = true;
+      awaitingQueue = Boolean(nativeQueue);
+      updateInert();
+      refreshNotice?.cancel();
+    };
     const clear = (retired = false) => {
-      reads.pause(); reads.resume(); active = null; pendingRefresh = false; lastRead = -Infinity;
+      pause();
+      paused = awaitingQueue = awaitingHistory = false;
+      updateInert();
       entries = []; firstSeen.clear(); resetNotice();
       nativeRows.clear();
       if (retired) editing = null;
@@ -3893,7 +3928,10 @@
       renderList(); renderWait();
     };
     retry?.addEventListener("click", () => { void readQueue(true, true); });
-    return {clear, read: readQueue, presentPending(rows) { pendingRows = rows; renderList(); }, changed(sent, attempt) {
+    return {clear, pause, read: readQueue, resumePreviews() {
+      paused = awaitingHistory = false;
+      updateInert();
+    }, presentPending(rows) { pendingRows = rows; renderList(); }, changed(sent, attempt) {
       if (sent && attempt?.action && editing?.id === attempt.selection) {
         editing = null;
         render();
@@ -5037,7 +5075,7 @@
     const forkOpen = page.getElementById("fork-open");
     const forkOnlyMenu = forkOpen && !page.getElementById("delete-session-open") ? page.getElementById("session-actions-toggle") : null;
     const wholeFork = forkForm?.dataset.wholeSession === "true";
-    const canFork = () => forkOpen && !forkOpen.disabled && currentGoalScope() &&
+    const canFork = () => forkOpen && !forkOpen.disabled && !historyStale && currentGoalScope() &&
       (!member || (wholeFork && Boolean(member.scope)));
     forkOpen?.addEventListener("click", () => { if (canFork()) forkDialog?.showModal(); });
     forkDialog?.querySelector("[data-dialog-close]")?.addEventListener("click", () => forkDialog.close());
@@ -5217,8 +5255,6 @@
       goalView?.invalidate?.();
       showRetirement(message);
     };
-    const noticeSlot = notice.parentElement;
-    const afterNotice = notice.nextSibling;
     function retire(reconnect = true) {
       if (retired) {
         if (!reconnect && recovering) holdRetirement(conversationLoadFailure);
@@ -5247,9 +5283,8 @@
       clearNavigation?.();
       clearMonitors?.();
       clearLimits?.();
-      if (noticeSlot?.parentElement?.classList.contains("session-tabs")) noticeSlot.parentElement.before(notice);
       if (recovering) {
-        showRetirement(conversationReconnecting, () => sync?.retry());
+        assets.renderConnectionStatus(notice, {status: "syncing", showWarning: false}, () => sync?.retry());
         sync?.scheduleRefresh(0);
       } else {
         holdRetirement(composer?.reconnectSafe() === false ?
@@ -5328,7 +5363,6 @@
         memberSelect.disabled = false;
         memberSelect.value = member?.address || "lead";
       }
-      noticeSlot?.insertBefore(notice, afterNotice);
       composer?.resumeUploads();
       goalView?.refreshAccess?.();
       selectSection();
@@ -5801,7 +5835,7 @@
         else if (anchor) {
           const retained = anchor.isConnected ? anchor : [...entries.children].find(node =>
             node.dataset.transcriptEntryKey === anchor.dataset.transcriptEntryKey);
-          if (retained) transcript.scrollTop += retained.getBoundingClientRect().top - offset;
+          if (retained) viewport?.position(transcript.scrollTop + retained.getBoundingClientRect().top - offset);
         }
       } catch (_) {
         if (!current()) return;
@@ -6090,6 +6124,7 @@
       if (kind === "newest") {
         rejoiningHistory = false;
         setHistoryStale(false);
+        queueView?.resumePreviews();
         composer?.observeNewest([...result.entries, ...tools, ...captions]);
       }
       renderRows(changed, reset);
@@ -6292,6 +6327,8 @@
           void composer?.refreshUploads();
         } else {
           viewport?.resetInput();
+          queueView?.pause();
+          setHistoryStale(renderedPage);
           pauseHistoryReads();
           composer?.pause();
           activitySnapshot = null;
@@ -6299,7 +6336,6 @@
           stop?.invalidate(false);
           activityDisplay?.pause();
           peerActivity?.pause();
-          queueView?.clear();
         }
       }
       if (!visible) {
@@ -6344,7 +6380,6 @@
           const transient = historyTransportLost(error) || error.status === 503 && !error[protectedHistoryRetry];
           if (transient && canCheckHistoryBinding()) {
             holdHistoryRead();
-            showConnectionLoss(conversationReconnecting, refresh);
             const proofFence = newestFence.signal;
             const binding = await readFreshBinding(AbortSignal.any([signal, proofFence]), true);
             if (proofFence.aborted || signal.aborted || !currentHistoryScope()) return null;
@@ -6401,14 +6436,18 @@
         }
       },
       onStateChange: state => {
-        if (retired || historyLost) return;
+        if (retired) {
+          if (recovering && state.showWarning) showRetirement(conversationReconnecting, refresh);
+          return;
+        }
+        if (historyLost) return;
         if (!historyStale && (state.status === "offline" || state.status === "reconnecting" && !state.httpStatus)) {
           holdHistoryRead();
         }
-        if (rejoiningHistory || state.status === "offline" || state.status === "reconnecting" &&
-            (historyStale || !state.httpStatus || [502, 503, 504].includes(state.httpStatus))) {
+        if (state.showWarning && (state.status === "offline" || state.status === "reconnecting" &&
+            (historyStale || !state.httpStatus || [502, 503, 504].includes(state.httpStatus)))) {
           showConnectionLoss(conversationReconnecting, refresh);
-        } else if (state.status === "reconnecting") {
+        } else if (state.showWarning && state.status === "reconnecting") {
           showConnectionLoss(conversationLoadFailure, refresh);
         } else {
           assets.renderConnectionStatus(notice, {status: state.status, showWarning: false}, refresh);
@@ -6445,6 +6484,7 @@
         ordinaryFrontier: () => !member && displayedOffer?.ordinary ? displayedOffer.selection : "",
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
         consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh, presentPending: queueView?.presentPending,
+        holdPreview: () => !historyVisible || historyStale,
       });
     }
     new browser.MutationObserver(() => {
@@ -6544,7 +6584,8 @@
       page, browser, assets, request, slug, getScope, current: () => !retired && boundScope(),
     });
     if (body.dataset.protectedNavigation === "true") {
-      const navigation = mountProtectedNavigation({page, browser, assets, request, slug, getScope, current: currentGoalScope, retire});
+      const navigation = mountProtectedNavigation({page, browser, assets, request, slug, getScope, current: currentGoalScope,
+        bound: () => !retired && boundScope(), retire});
       clearNavigation = navigation.clear;
       refreshRepositories = navigation.refresh;
     }
@@ -6610,8 +6651,6 @@
       observeLead();
       if (!currentScope()) {
         protectedSettings?.suspend(!boundScope());
-        clearResources?.();
-        clearMonitors?.();
       } else if (!member) protectedSettings?.resume();
     };
     browser.addEventListener("pagehide", () => { inPage = false; observeVisibility(); });
@@ -10286,7 +10325,7 @@
       } else if (saveError) failAutoArchive(saveError, "Could not confirm the Keep open change. The checkbox shows the last confirmed setting.");
     });
   }
-  function mountSessionFiles({slug, client, current = () => true}) {
+  function mountSessionFiles({slug, client, current = () => true, verifySelection = false}) {
     const artifactList = document.getElementById("session-files");
     if (!artifactList) return {pause: () => {}, resume: () => {}, clear: () => {}};
     const filesStatus = document.getElementById("files-status");
@@ -10305,13 +10344,15 @@
       fileNotice.textContent = message; fileNotice.hidden = !message; fileNotice.classList.toggle("error", error);
     };
     const fileText = () => selectedFile && !selectedFile.content.binary && !selectedFile.content.limited && typeof selectedFile.content.text === "string" ? selectedFile.content.text : null;
+    const selectionHeld = () => verifySelection && fileStale;
     const updateFileControls = () => {
-      fileCopy.disabled = fileText() === null;
+      fileCopy.disabled = selectionHeld() || fileText() === null;
+      fileToggle.disabled = selectionHeld();
       fileToggle.hidden = !["markdown", "image"].includes(selectedFile?.preview?.kind);
       fileToggle.title = fileToggle.ariaLabel = fileMode === "preview" ? "Show raw" : "Show preview";
       fileToggle.textContent = fileMode === "preview" ? "‹›" : "◉";
       fileDownload.hidden = !selectedFile;
-      if (selectedFile) fileDownload.href = `${apiPath(slug, "file")}/download?artifact=${encodeURIComponent(selectedPath)}`;
+      if (selectedFile && !selectionHeld()) fileDownload.href = `${apiPath(slug, "file")}/download?artifact=${encodeURIComponent(selectedPath)}`;
       else fileDownload.removeAttribute("href");
     };
     const renderSelectedFile = async () => {
@@ -10333,7 +10374,8 @@
     const loadSelectedFile = async () => {
       if (!selectedPath || (selectedFile && !fileStale) || !filesActive() || fileReads.paused || fileRead?.isCurrent()) return;
       const read = fileReads.begin(refreshPolicy.detailsDeadlineMs), path = selectedPath;
-      fileRead = read; fileMessage("Loading file…");
+      fileRead = read;
+      if (!selectedFile || !verifySelection) fileMessage("Loading file…");
       try {
         const file = await client.file(path, {signal: read.signal});
         if (!read.isCurrent() || read.signal.aborted || path !== selectedPath || !filesActive()) return;
@@ -10341,12 +10383,13 @@
         const previous = selectedFile;
         const unchanged = previous && JSON.stringify(previous) === JSON.stringify(file);
         selectedFile = unchanged ? previous : file; fileStale = false;
+        updateFileControls();
         if (!previous) fileMode = ["markdown", "image"].includes(file.preview?.kind) ? "preview" : "raw";
         fileMessage(""); read.finish();
         if (!unchanged || fileNeedsRender) await renderSelectedFile();
       } catch (error) {
         if (read.isCurrent() && path === selectedPath && filesActive()) {
-          if (error.status === 404) {
+          if (error.status === 404 || verifySelection && [401, 403].includes(error.status)) {
             selectedFile = null; fileStale = false; ++fileRenderEpoch;
             fileRenderer?.destroy(); fileRenderer = null; fileContent.replaceChildren(); updateFileControls();
           }
@@ -10371,7 +10414,7 @@
     });
     fileCopy?.addEventListener("click", async () => {
       const text = fileText(), file = selectedFile, epoch = fileRenderEpoch;
-      if (text === null) return;
+      if (text === null || selectionHeld()) return;
       try { await navigator.clipboard.writeText(text); if (file === selectedFile && epoch === fileRenderEpoch && filesActive()) fileMessage("Content copied."); }
       catch (_) { if (file === selectedFile && epoch === fileRenderEpoch && filesActive()) fileMessage("Unable to copy the content. Download the file instead.", true); }
     });
@@ -10522,9 +10565,13 @@
         void loadSelectedFile();
       }
     };
-    const pauseFiles = () => {
+    const pauseFiles = (background = false) => {
       filesPaused = true; for (const node of directories.values()) cancelDirectory(node);
       fileReads.pause(); if (fileNeedsRender) ++fileRenderEpoch;
+      if (verifySelection && background && selectedFile) {
+        fileStale = true;
+        updateFileControls();
+      }
     };
     const resumeFiles = () => {
       if (!filesActive()) return;
