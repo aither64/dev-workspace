@@ -234,6 +234,10 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
   let composerRace = "";
   const composerRaces = [];
   let unknownComposerID = "";
+  const file = {id: "90000000-0000-4000-8000-000000000001", name: "held-fixture.txt", state: "ready", size: 12};
+  const fileAttempts = [];
+  const fileReply = Promise.withResolvers();
+  let fileResult = "released", fileFixture = false, fileHead;
   const mount = async () => {
     const context = await browser.newContext({ignoreHTTPSErrors: true});
     await context.route(url, async route => {
@@ -241,23 +245,33 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
       const body = await response.text();
       assert.match(body, /<meta name="protected-conversation-binding"[^>]+>/);
       const admission = canEnqueue ? ` data-delivery-selection="${currentSelection}"` : "";
-      await route.fulfill({response, body: body.replace(/<meta name="protected-conversation-binding"/,
-        `<meta name="protected-conversation-binding" data-durable-delivery="2"${admission}`)});
+      let document = body.replace(/<meta name="protected-conversation-binding"/,
+        `<meta name="protected-conversation-binding" data-durable-delivery="2"${admission}`);
+      if (fileFixture && !document.includes('id="message-uploads"')) {
+        document = document.replace(/<form[^>]+id="message-form"[^>]*>/, '$&<div id="message-uploads"></div>')
+          .replace('<div class="composer-actions">', '$&<span id="message-upload-controls"></span>');
+      }
+      await route.fulfill({response, body: document});
     });
     await context.route("**/thread/page", async route => {
       await history.promise;
-      return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1"}, json: {
+      return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
+        ...(!working ? {"X-Workspace-Send-Frontier": selection} : {})}, json: {
         threadId, entries, status: working ? "active" : "idle", hasOlder: false,
       }});
     });
     await context.route("**/activity", async route => {
-      const observedAtMs = await route.request().frame().evaluate(() => Date.now());
       return route.fulfill({headers: working ? {"X-Workspace-Steer-Frontier": steerFrontier,
         "X-Workspace-Queue-Frontier": queueFrontier} : {}, json: {
-        threadId, observedAtMs, currentState: working ? "working" : "idle", currentTurnId: working ? turnId : "",
+        threadId, observedAtMs: Date.now(), currentState: working ? "working" : "idle", currentTurnId: working ? turnId : "",
       }});
     });
     await context.route("**/queue", route => route.fulfill({json: []}));
+    await context.route(`**/uploads/s-${slug}`, route => {
+      assert.equal(route.request().method(), "GET");
+      assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
+      return route.fulfill({json: {files: [file], limits: {chunkBytes: 16, fileBytes: 64, promptBytes: 128, files: 2}}});
+    });
     await context.route("**/deliveries", async route => {
       const request = route.request();
       assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
@@ -327,6 +341,18 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     await context.route("**/message", async route => {
       const request = route.request(), body = request.postDataJSON();
       assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+      if (body.attachmentIds?.length) {
+        assert.deepEqual(body.attachmentIds, [file.id]);
+        assert.equal(request.headers()["x-workspace-send-renewal"], undefined);
+        fileAttempts.push(body);
+        if (body.retry) return route.fulfill({status: 409, json: {code: "message_delivery_unknown", notSent: false}});
+        if (fileAttempts.length === 1) {
+          committed.set(fileHead.clientUserMessageId, fileHead);
+          await fileReply.promise;
+        }
+        return route.fulfill({status: 503, headers: fileResult === "released" ? {"X-Workspace-Send-Attachments": "released"} : {},
+          json: {code: "message_not_sent", notSent: true, retryable: false}});
+      }
       if (body.message === "Unknown legacy attempt") {
         if (body.retry) assert.equal(body.clientUserMessageId, unknownComposerID);
         else {
@@ -603,8 +629,81 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     assert.equal(committed.get(acceptedWinnerID).state, "queued");
     assert.equal(drops.length, 2);
     await popup.page.close();
+
+    // Test a visible durable head and a second head that wins during the
+    // file request. Old deployments omit the positive release header.
+    for (const [id, {receipt, ...row}] of committed) committed.set(id, {...row, state: "not_sent"});
+    const fileHeadID = posts[0].clientUserMessageId;
+    fileHead = {...committed.get(fileHeadID), state: "queued"};
+    committed.set(fileHeadID, fileHead);
+    fileFixture = true;
+    const attached = await mount();
+    try {
+      await attached.page.evaluate(record => {
+        const key = document.body.dataset.protectedDirectKey;
+        localStorage.setItem(`workspace-portal.protected-uploads.${key}`,
+          JSON.stringify([{...record, clientId: record.id, creation: "created"}]));
+      }, file);
+      await attached.page.reload();
+      const card = attached.page.locator("#message-uploads .codex-attachment");
+      const pending = attached.page.locator(pendingRow);
+      await expect(card).toContainText(file.name);
+      await expect(card).toContainText("Ready");
+      await expect(attached.receipts.and(attached.page.locator('[data-receipt-state="queued"]'))).toHaveCount(1);
+      await attached.draft.fill("Editable attached draft");
+      await expect(attached.send).toBeDisabled();
+      await attached.draft.press("Enter");
+      await expect(attached.draft).toHaveValue("Editable attached draft");
+      assert.equal(fileAttempts.length, 0);
+
+      committed.set(fileHeadID, {...fileHead, state: "not_sent"});
+      await returnToConversation(attached.page);
+      await attached.send.click();
+      await expect.poll(() => fileAttempts.length).toBe(1);
+      await attached.draft.fill("Edit while release is pending");
+      fileReply.resolve();
+      await expect(attached.page.locator("#message-submission-status")).toBeVisible();
+      await expect(card).toContainText("Ready");
+      await expect(attached.draft).toHaveValue("Edit while release is pending");
+      assert.equal(fileAttempts[0].message, "Editable attached draft");
+      await returnToConversation(attached.page);
+      await expect(attached.send).toBeDisabled();
+      committed.set(fileHeadID, {...fileHead, state: "not_sent"});
+      await returnToConversation(attached.page);
+      await expect(attached.send).toBeEnabled();
+      assert.equal(fileAttempts.length, 1, "a proved release must require a new explicit click");
+
+      await attached.send.click();
+      await expect.poll(() => fileAttempts.length).toBe(2);
+      await expect(attached.draft).toHaveValue("Edit while release is pending");
+      await expect(card).toContainText(file.name);
+      const restored = fileAttempts[1];
+      assert.notEqual(restored.clientUserMessageId, fileAttempts[0].clientUserMessageId);
+
+      // Old replies can prove no message was sent without proving whether
+      // those file references are reusable for a new attempt.
+      fileResult = "unproved";
+      await attached.send.click();
+      await expect.poll(() => fileAttempts.length).toBe(3);
+      await expect(card).toHaveCount(0);
+      const unproved = fileAttempts[2];
+      assert.equal(unproved.message, "Edit while release is pending");
+      assert.notEqual(unproved.clientUserMessageId, restored.clientUserMessageId);
+      await expect(pending.filter({hasText: unproved.message})).toContainText("1 file");
+      const readAttempt = id => attached.page.evaluate(id => {
+        const key = document.body.dataset.protectedDirectKey;
+        return JSON.parse(sessionStorage.getItem(`workspace-portal.protected-direct.${key}.unresolved.${id}`));
+      }, id);
+      assert.equal(await readAttempt(restored.clientUserMessageId), null);
+      assert.deepEqual((await readAttempt(unproved.clientUserMessageId)).attachmentIds, [file.id]);
+      await returnToConversation(attached.page);
+      assert.equal(fileAttempts.filter(body => !body.retry).length, 3);
+      for (const request of fileAttempts.filter(body => body.retry)) {
+        assert.deepEqual(request, {...unproved, retry: true}, "lookup may only reconcile the unresolved file attempt");
+      }
+    } finally { await attached.context.close(); }
   } finally {
-    first.resolve(); second.resolve(); history.resolve();
+    first.resolve(); second.resolve(); history.resolve(); fileReply.resolve();
     await initial?.context.close();
     await returned?.context.close();
   }

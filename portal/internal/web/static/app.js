@@ -23,10 +23,11 @@
   const conversationLoadFailure = "Couldn’t load the conversation.";
   const conversationReconnecting = "Reconnecting…";
   const protectedSendRenewal = Symbol("protectedSendRenewal");
+  const protectedSendAttachmentsReleased = Symbol("protectedSendAttachmentsReleased");
   const protectedMemberRefusal = Symbol("protectedMemberRefusal");
   const protectedWaitingOwner = Symbol("protectedWaitingOwner");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
-  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readOrdinaryEvent, readInputEvent, readQueueSequences, readStopFrontier, readComposerFrontiers, readControllerAttached, readTurnCounts, readControllerBusy, readSendRenewal, readMemberRefusal, readHistoryProjection, expectedStatus, ...options} = {}) => {
+  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readOrdinaryEvent, readInputEvent, readQueueSequences, readStopFrontier, readComposerFrontiers, readControllerAttached, readTurnCounts, readControllerBusy, readSendRenewal, readSendAttachments, readMemberRefusal, readHistoryProjection, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     let response;
@@ -56,7 +57,12 @@
         const renewal = response.headers.get("X-Workspace-Send-Renewal");
         if (response.status === 503 && error.code === "message_not_sent" && data.notSent === true &&
             (data.pending === undefined || data.pending === false)) {
-          if (renewal === null) error[protectedSendRenewal] = false;
+          if (renewal === null) {
+            error[protectedSendRenewal] = false;
+            if (readSendAttachments && data.retryable === false && response.headers.get("X-Workspace-Send-Attachments") === "released") {
+              error[protectedSendAttachmentsReleased] = true;
+            }
+          }
           else if (data.retryable === true && (renewal === "1" || renewal === "direct")) {
             error[protectedSendRenewal] = renewal === "1" ? true : renewal;
           }
@@ -2372,6 +2378,7 @@
       ...(direct ? {message(attempt, retry, signal, renewal = false) {
         return readOrSend("message", signal, {
           method: "POST", expectedStatus: 202, readControllerBusy: !retry, readSendRenewal: true, readOrdinaryEvent: true, readInputEvent: true,
+          readSendAttachments: !retry && Boolean(attempt.attachmentIds?.length),
           headers: {"X-Workspace-Send-Frontier": attempt.selection,
             ...(retry && renewal ? {"X-Workspace-Send-Renewal": "1"} : {}),
             ...(attempt.ordinary ? {"X-Workspace-Ordinary-Send": "1"} : {})},
@@ -3419,7 +3426,7 @@
           steering,
           sendEnabled: portal ? Boolean(inbox && !blocked && inbox.size < limit && inbox.canCapture(portal)) :
             canQueue && Boolean(candidate) && (!portalHold || candidate.delivery !== "steer") && (buffering || inputReady()) &&
-            (count ? !buffering && !target.dispatch.entries.length && !candidate.delivery && !candidate.ordinary && uploads.ready() :
+            (count ? !portalHold && !buffering && !target.dispatch.entries.length && !candidate.delivery && !candidate.ordinary && uploads.ready() :
               Boolean(text && (!candidate.ordinary || !text.startsWith("/")))),
           queueVisible,
           queueEnabled: !portalHold && canQueue && Boolean(text && captureOffers.queue) && count === 0,
@@ -3476,8 +3483,10 @@
       const read = submissions.begin(35_000);
       const operation = {state, original, retry, generation};
       const requestScope = getScope(), requestClient = state.client, requestOwner = admittedOwner();
+      const attachmentDraft = !retry && original.attachmentIds?.length && deliveryAccess?.() ? uploads : null;
       active = operation;
-      let settled = false;
+      let settled = false, releasedFiles = false;
+      attachmentDraft?.lock(true);
       if (!retry) consume();
       update();
       const current = () => !operation.responsePaused && target === state && currentScope() && ownsScope() &&
@@ -3524,7 +3533,8 @@
         reconcile();
         if (failure) {
           if (!original.action && !original.plan) {
-            if (textarea && !textarea.value && !original.attachmentIds?.length && !state.dispatch.entries.length &&
+            if (textarea && !textarea.value && (!original.attachmentIds?.length || attachmentDraft && failure[protectedSendAttachmentsReleased]) &&
+                !state.dispatch.entries.length &&
                 operation.generation === draftGeneration && (!retry || state.capturedDraft === original.id) &&
                 (!state.capturedDraft || state.capturedDraft === original.id)) {
               textarea.value = original.message;
@@ -3571,7 +3581,11 @@
           }
           clearPreviews();
         }
-        if (!read.signal.aborted && error.status === 503 && error.code === "message_not_sent" && error.notSent === true && !error.pending) {
+        if (!read.signal.aborted && attachmentDraft && error[protectedSendAttachmentsReleased]) {
+          settle(error);
+          releasedFiles = settled;
+        } else if (!read.signal.aborted && error.status === 503 && error.code === "message_not_sent" && error.notSent === true && !error.pending &&
+            !original.attachmentIds?.length) {
           const gesture = state.gestures.has(original.id);
           if (lookup?.renewal) {
             const proof = error[protectedSendRenewal];
@@ -3627,6 +3641,11 @@
         }
       } finally {
         read.signal.removeEventListener("abort", abortRead);
+        if (attachmentDraft && uploads === attachmentDraft) {
+          try { if (!releasedFiles) attachmentDraft.clear(); }
+          catch (_) { failStorage(); }
+          finally { attachmentDraft.lock(!ownsScope()); }
+        }
         const refreshOffer = !settled && current();
         if (!state.dispatch?.entries.some(entry => entry.id === original.id) && !state.attempts?.some(entry => entry.id === original.id)) {
           state.gestures.delete(original.id);
@@ -3670,6 +3689,7 @@
         return;
       }
       if (!special && (offer?.delivery === "steer" || offer?.delivery === "followUp") && inbox?.holdsComposer()) return;
+      if (ids.length && inbox?.holdsComposer()) return;
       if (!canCapture()) return;
       if (!special && (!offer || !text || offer.ordinary && text.startsWith("/") || uploads?.count() ||
           offer.delivery !== "followUp" && !sending && !target.dispatch.entries.length && !inputReady())) return;
@@ -3689,9 +3709,11 @@
           prepare(state, original);
           if (ids.length) {
             if (!uploads.ready() || !sameAttemptAttachments(uploads.ids(), ids)) throw new Error(storageError);
-            uploads.clear();
+            if (!deliveryAccess?.()) uploads.clear();
+            state.capturedDraft = id;
             draftGeneration++;
             textarea.value = "";
+            inbox?.rememberDraft("");
           }
           void execute(state, original);
         } else {
