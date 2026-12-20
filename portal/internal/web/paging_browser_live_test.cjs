@@ -1227,7 +1227,7 @@ async function checkProtectedTimerWaiting(page, baseURL, slug) {
   });
   await page.route(url, async route => {
     const response = await route.fetch();
-    const html = (await response.text()).replace("</head>",
+    const html = (await response.text()).replace(/<meta name="protected-conversation-binding"[^>]*>/, "").replace("</head>",
       `<meta name="protected-conversation-binding" content="${owner}" data-original-previous-primary></head>`);
     await route.fulfill({response, body: html});
   });
@@ -2158,10 +2158,17 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
       return route.fulfill({json: {members: [{address: "implementer0", snapshot: await state(memberScope, "idle")}]}});
     }
     const focused = params.get("peers");
-    assert.ok(["lead", "implementer0"].includes(focused));
     assert.equal(params.get("roster"), "6");
     assert.equal(route.request().method(), "GET");
     assert.equal(route.request().headers()["x-workspace-team-scope"], teamScope);
+    if (focused === null) {
+      assert.deepEqual([...params.keys()], ["roster"]);
+      assert.equal(route.request().headers()["x-workspace-conversation-scope"], undefined);
+      return route.fulfill({json: {teamScope, roster: "6", members: [
+        {address: "lead", state: "ready"}, {address: "implementer0", state: "ready"}, {address: "implementer1", state: "ready"},
+      ]}});
+    }
+    assert.ok(["lead", "implementer0"].includes(focused));
     assert.equal(route.request().headers()["x-workspace-conversation-scope"], focused === "lead" ? undefined : memberScope);
     const observed = await page.evaluate(() => Date.now());
     const row = (address, state = "working", observedAtMs = observed) =>
@@ -2505,7 +2512,7 @@ async function checkProtectedMember(page, baseURL, slug) {
     const headers = address === "implementer1" ? {"X-Workspace-History-Markdown": "1"} : {};
     await route.fulfill({json, headers}).catch(error => { if (address !== "implementer0") throw error; });
   });
-  await page.route("**/team-stats?**", route => {
+  await page.route("**/team-stats?member=*", route => {
     const {address, scope} = selection(route.request());
     const snapshot = {...activity(scope, "working"), messages: 0, toolCalls: 1};
     if (address === "implementer1") snapshot.startedAtMs = snapshot.observedAtMs - 12_000;
