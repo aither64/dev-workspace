@@ -304,8 +304,15 @@ func (s *Server) snajpagentTeamSeatTiming(op *SnajpagentTeamScope, grant *snajpa
 	current := grant.memberTiming.load(revision, scope)
 	selected := current.timing != nil && current.proof.matchesSelection(current.display)
 	if team := grant.teamTiming.load(revision, address); team != nil && team.owner == seat.owner && team.bound == snajpagentTeamStateCut(seat.state) {
-		if !selected || current.timing.owner != seat.owner || current.timing.bound != team.bound || current.timing.activity.TurnID == "" {
+		if !selected || current.timing.owner != seat.owner {
 			return team, false, nil
+		}
+		if current.timing.bound != team.bound || current.timing.activity.TurnID == "" {
+			// A successful exact scan can still carry no timing or counts.
+			observed := snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, team, false)
+			if observed.StartedAtMS != 0 || observed.Idle != nil || observed.Sent != nil {
+				return team, false, nil
+			}
 		}
 	}
 	if !selected {

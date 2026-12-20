@@ -425,3 +425,32 @@ func TestSnajpagentCountsRefreshSameCut(t *testing.T) {
 		t.Fatal("same-cut renewal lost the last compatible published sample")
 	}
 }
+
+func TestSnajpagentExactPublicTimingKeepsCompatibleEvidence(t *testing.T) {
+	const turn = "turn"
+	prior := snajpagentHistoryTiming{
+		turn:       history.TurnTiming{TurnID: turn, StartedAtMS: 100},
+		activity:   history.TurnActivity{TurnID: turn, Messages: 2},
+		activeTurn: turn, observedAt: time.UnixMilli(150),
+	}
+	for _, step := range []struct {
+		name   string
+		change func(*snajpagentHistoryTiming)
+	}{
+		{"partial", func(latest *snajpagentHistoryTiming) {
+			latest.turn, latest.activity = history.TurnTiming{}, history.TurnActivity{}
+		}},
+		{"different turn", func(latest *snajpagentHistoryTiming) { latest.activeTurn = "other" }},
+		{"different start", func(latest *snajpagentHistoryTiming) { latest.turn.StartedAtMS++ }},
+		{"different pair", func(latest *snajpagentHistoryTiming) { latest.activity.Messages++ }},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			latest := prior
+			latest.observedAt = time.UnixMilli(200)
+			step.change(&latest)
+			if got := prior.enrichExactPublicTiming(&latest); got != &prior {
+				t.Fatal("partial or contradictory reread displaced or renewed proved evidence")
+			}
+		})
+	}
+}

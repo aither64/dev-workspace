@@ -142,6 +142,11 @@ func (timing *snajpagentMemberHistoryTiming) remember(revision uint64, scope str
 		timing.samples[scope] = current
 	} else if prior.owner == sample.timing.owner && prior.bound == sample.timing.bound &&
 		current.display != nil && sample.proof.matchesSelection(current.display) {
+		if current.proof == sample.proof {
+			current.timing = prior.enrichExactPublicTiming(sample.timing)
+			timing.samples[scope] = current
+			return
+		}
 		// The first public Newest can replace a strict page at the same cut.
 		current.timing = prior.refreshActiveCounts(sample.timing)
 		if current.timing == prior && !current.proof.matchesSelection(current.display) && prior.activeTurn != "" {
@@ -159,6 +164,39 @@ func (timing *snajpagentMemberHistoryTiming) remember(revision uint64, scope str
 		}
 		timing.samples[scope] = current
 	}
+}
+
+// Fill gaps in two published reads with the same exact source proof and cut.
+func (prior *snajpagentHistoryTiming) enrichExactPublicTiming(current *snajpagentHistoryTiming) *snajpagentHistoryTiming {
+	if prior.activeTurn != current.activeTurn {
+		return prior
+	}
+	turn, incoming := prior.turn, current.turn
+	if incoming.TurnID != "" {
+		if turn.TurnID != "" && (turn.TurnID != incoming.TurnID || turn.StartedAtMS != incoming.StartedAtMS ||
+			turn.CompletedAtMS != 0 && turn.CompletedAtMS != incoming.CompletedAtMS) {
+			return prior
+		}
+		turn = incoming
+	}
+	if turn.TurnID != "" && (prior.activity.TurnID != "" && prior.activity.TurnID != turn.TurnID ||
+		current.activity.TurnID != "" && current.activity.TurnID != turn.TurnID) {
+		return prior
+	}
+	if prior.activity.TurnID != "" && current.activity.TurnID != "" && prior.activity != current.activity {
+		return prior
+	}
+	updated := prior.refreshActiveCounts(current)
+	activity := updated.activity
+	if turn.CompletedAtMS > 0 && current.activeTurn == "" && activity.TurnID == "" && current.activity.TurnID == turn.TurnID {
+		activity = current.activity
+	}
+	if turn == updated.turn && activity == updated.activity {
+		return updated
+	}
+	enriched := *updated
+	enriched.turn, enriched.activity = turn, activity
+	return &enriched
 }
 
 func (timing *snajpagentMemberHistoryTiming) selectDisplay(revision uint64, scope string, display snajpagentPublicHistoryReader) bool {
