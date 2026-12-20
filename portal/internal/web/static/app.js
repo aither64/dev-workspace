@@ -9,6 +9,7 @@
   const validEventSequence = value => /^[1-9][0-9]{0,18}$/.test(value || "") && BigInt(value) <= 9223372036854775807n;
   const protectedStopFrontier = Symbol("protectedStopFrontier");
   const protectedComposerFrontiers = Symbol("protectedComposerFrontiers");
+  const protectedActivityRead = Symbol("protectedActivityRead");
   const protectedControllerAttached = Symbol("protectedControllerAttached");
   const protectedTurnCounts = Symbol("protectedTurnCounts");
   const protectedPlanOffer = Symbol("protectedPlanOffer");
@@ -369,12 +370,12 @@
     if (send) {
       const label = messageActionLabel(steering);
       if (send.textContent !== label) send.textContent = label;
-      send.disabled = !sendEnabled;
+      if (send.disabled !== !sendEnabled) send.disabled = !sendEnabled;
     }
     if (queue) {
-      queue.hidden = !queueVisible;
-      queue.disabled = !queueEnabled;
-      queue.title = queueTitle;
+      if (queue.hidden !== !queueVisible) queue.hidden = !queueVisible;
+      if (queue.disabled !== !queueEnabled) queue.disabled = !queueEnabled;
+      if (queue.title !== queueTitle) queue.title = queueTitle;
     }
   };
   const renderComposerStatus = (element, message, warning = false) => {
@@ -2859,8 +2860,10 @@
       const preview = selected && (canPreview() || local);
       const attempts = state.attempts || [], waiting = state.dispatch?.entries || [];
       const current = currentScope() && ownsScope();
-      check.hidden = Boolean(preview) || !receiptCandidates(state).some(original => manualAttempt(state, original));
-      check.disabled = blocked || Boolean(active || state.dispatch?.active) || !current;
+      const hideCheck = Boolean(preview) || !receiptCandidates(state).some(original => manualAttempt(state, original));
+      const disableCheck = blocked || Boolean(active || state.dispatch?.active) || !current;
+      if (check.hidden !== hideCheck) check.hidden = hideCheck;
+      if (check.disabled !== disableCheck) check.disabled = disableCheck;
       if (!presentPending) return;
       if (!local && selected && renderedTarget === state && ownsScope() &&
           state.previewReadable && holdPreview?.()) return;
@@ -2871,10 +2874,18 @@
         const files = entry.attachmentIds?.length || 0;
         const text = [entry.message, files ? `${files} ${files === 1 ? "file" : "files"}` : ""].filter(Boolean).join("\n");
         const previous = renderedRows.get(entry.id);
-        const signature = JSON.stringify([phase, label, text, controls.map(({name, disabled, title}) => [name, disabled, title])]);
+        const signature = JSON.stringify([phase, label, text, controls.map(({name}) => name)]);
         const {row, text: body} = previous || queuedMessageRow(page, text);
-        row.dataset.receiptState = phase;
+        if (row.dataset.receiptState !== phase) row.dataset.receiptState = phase;
+        const configure = (action, {run, disabled, title = ""}) => {
+          action.run = run;
+          const {button} = action;
+          if (button.disabled !== disabled) button.disabled = disabled;
+          if (button.title !== title) button.title = title;
+          return action;
+        };
         if (previous?.signature === signature) {
+          previous.actions.forEach((action, index) => configure(action, controls[index]));
           next.set(entry.id, previous);
           return;
         }
@@ -2889,14 +2900,13 @@
           if (progress) content.append(body, " ", status);
           else content.append(body, status);
         }
-        const actions = controls.map(({name, run, disabled, title}) => {
-          const control = queuedMessageControl(page, name, run);
-          control.disabled = disabled;
-          if (title) control.title = title;
-          return control;
+        const actions = controls.map(control => {
+          const action = {};
+          action.button = queuedMessageControl(page, control.name, () => action.run());
+          return configure(action, control);
         });
-        row.replaceChildren(content, ...queuedMessageActions(page, actions));
-        next.set(entry.id, {row, text: body, signature});
+        row.replaceChildren(content, ...queuedMessageActions(page, actions.map(({button}) => button)));
+        next.set(entry.id, {row, text: body, signature, actions});
       };
       const lookup = id => ({name: "Check delivery", disabled: check.disabled,
         run: () => { if (target === state) checkDelivery(id); }});
@@ -2959,6 +2969,20 @@
       presentPending([...renderedRows.values()].map(({row}) => row));
     };
     let lastActions = {}, draftGeneration = 0, capturing = false;
+    // Same-seat display during an invalidation. Offer tokens and turns stay
+    // in the existing capture and dispatch state.
+    let steering = false, queueVisible = false;
+    const clearActionMode = () => {
+      steering = queueVisible = false;
+    };
+    const observeActionOffers = () => {
+      const {send, queue} = liveActions();
+      // Unlike invalidation, a verified offer read explicitly replaces the
+      // previous capture offers, including a withdrawal.
+      lastActions = {send, queue};
+      steering = send?.delivery === "steer";
+      queueVisible = Boolean(queue);
+    };
     const canCapture = (current = currentScope() && ownsScope(), full = outstanding(target) >= limit) =>
       form && current && !blocked && target.dispatch?.available && !full;
     const resumeReservedDirect = (state, original) => {
@@ -3046,7 +3070,7 @@
       const buffering = sending || Boolean(unresolved);
       const offers = liveActions();
       if (offers.send || offers.queue) lastActions = offers;
-      const visibleOffers = buffering || target.dispatch?.entries.length ? lastActions : offers;
+      const captureOffers = buffering || target.dispatch?.entries.length ? lastActions : offers;
       const full = outstanding(target) >= limit;
       const space = canCapture(current, full);
       if (!blocked && form && current) {
@@ -3055,20 +3079,22 @@
       }
       if (send) {
         const text = freshText(textarea.value), count = uploads?.count() ?? 0;
-        const candidate = visibleOffers.send;
+        const candidate = captureOffers.send;
         const canQueue = space && text !== null;
-        textarea.required = count === 0;
+        const required = count === 0;
+        if (textarea.required !== required) textarea.required = required;
         renderComposerActions(send, queue, {
-          steering: candidate?.delivery === "steer",
+          steering,
           sendEnabled: canQueue && Boolean(candidate) && (buffering || inputReady()) &&
             (count ? !buffering && !target.dispatch.entries.length && !candidate.delivery && !candidate.ordinary && uploads.ready() :
               Boolean(text && (!candidate.ordinary || !text.startsWith("/")))),
-          queueVisible: Boolean(visibleOffers.queue),
-          queueEnabled: canQueue && Boolean(text && visibleOffers.queue) && count === 0,
+          queueVisible,
+          queueEnabled: canQueue && Boolean(text && captureOffers.queue) && count === 0,
         });
       }
       for (const control of page.querySelectorAll?.("[data-protected-queue-mutation], [data-protected-plan-mutation]") || []) {
-        control.disabled = !space || sending || Boolean(target.dispatch?.entries.length || target.attempts?.length);
+        const disabled = !space || sending || Boolean(target.dispatch?.entries.length || target.attempts?.length);
+        if (control.disabled !== disabled) control.disabled = disabled;
       }
       renderPreviews();
       if (drain && !capturing && !sending && !blocked && current && online()) {
@@ -3090,6 +3116,7 @@
       target.provedLookup = null;
       lastActions = {};
       if (!ownsScope()) {
+        clearActionMode();
         if (keepUploads) uploads?.lock(true);
         else { uploads?.destroy(); uploads = null; }
         clearPreviews();
@@ -3385,6 +3412,7 @@
       }
       uploads?.destroy(); uploads = null;
       lastActions = {};
+      clearActionMode();
       if (targetStates.has(nextKey)) {
         target = targetStates.get(nextKey);
         target.client = nextClient;
@@ -3427,6 +3455,7 @@
     });
     browser.addEventListener?.("online", () => update());
     return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, observeQueue, deniedDelivery, reauthorizeDelivery,
+      observeActionOffers, clearActionMode,
       reconnectSafe, resumeUploads: () => uploads?.lock(false), refreshUploads: () => uploads?.refresh(),
       setUploadMetadataActive: value => uploads?.setMetadataActive?.(value),
       mutateQueue: mutation => capture("send", mutation), implementPlan: plan => capture("send", null, plan)};
@@ -3592,9 +3621,11 @@
     const tab = page.querySelector(`[data-session-tab="${section}"]`);
     if (tab) {
       const title = `${label} (${snapshot.text})`;
-      tab.querySelector(".rail-label").textContent = title;
-      tab.title = snapshot.stale ? `${title}, last known count (${snapshot.observedAt || "time unavailable"})` : title;
-      tab.setAttribute("aria-label", tab.title);
+      const text = tab.querySelector(".rail-label");
+      if (text.textContent !== title) text.textContent = title;
+      const detail = snapshot.stale ? `${title}, last known count (${snapshot.observedAt || "time unavailable"})` : title;
+      if (tab.title !== detail) tab.title = detail;
+      if (tab.getAttribute("aria-label") !== detail) tab.setAttribute("aria-label", detail);
     }
     return snapshot;
   };
@@ -3971,7 +4002,7 @@
       for (const [index, row] of rows.entries()) {
         if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
       }
-      panel.hidden = rows.length === 0;
+      if (panel.hidden !== (rows.length === 0)) panel.hidden = rows.length === 0;
       if (focused === editing?.input && focused?.isConnected && page.activeElement !== focused) {
         focused.focus({preventScroll: true});
       }
@@ -3980,10 +4011,12 @@
       if (!wait) return;
       const snapshot = activity();
       // Queue can resolve before Activity supplies a current turn state.
-      const state = snapshot?.stale ? null : snapshot?.currentState;
-      wait.textContent = entries.length ? queueWaitPresentation(performance.now() - firstSeen.get(entries[0].id), {
+      const budget = snapshot?.currentState === "idle" ? refreshPolicy.activityIdleFreshMs : refreshPolicy.activityActiveFreshMs;
+      const state = snapshot && !snapshot.stale && Date.now() - snapshot.observedAtMs <= budget ? snapshot.currentState : null;
+      const text = entries.length ? queueWaitPresentation(performance.now() - firstSeen.get(entries[0].id), {
         interactive: canWrite, active: state ? state === "working" : null,
       }) : "";
+      if (wait.textContent !== text) wait.textContent = text;
     };
     const show = (text, retryable = false) => {
       if (!nativeQueue) return;
@@ -4123,8 +4156,11 @@
       renderList(); renderWait();
     };
     retry?.addEventListener("click", () => { void readQueue(true, true); });
-    return {clear, pause, read: readQueue, resumePaint() {
+    return {clear, pause, read: readQueue, refreshWait() {
+      if (!paused && currentScope()) renderWait();
+    }, resumePaint() {
       paused = false;
+      renderWait();
     }, resumePreviews() {
       paused = awaitingHistory = false;
       updateInert();
@@ -4683,21 +4719,22 @@
     const label = page.getElementById("codex-work-label"), counts = page.getElementById("codex-work-counts");
     const elapsed = page.getElementById("codex-work-elapsed");
     const detail = (node, value, title = value) => {
-      node.textContent = value;
-      node.title = title;
-      if (node !== counts) node.setAttribute("aria-label", title);
+      if (node.textContent !== value) node.textContent = value;
+      if (node.title !== title) node.title = title;
+      if (node !== counts && node.getAttribute("aria-label") !== title) node.setAttribute("aria-label", title);
     };
     return ({status, count, countTitle, time, total, totalTitle, hidden, refreshing, teamWork, waiting}) => {
-      work.classList.toggle("team-work", Boolean(teamWork));
-      work.classList.toggle("waiting", Boolean(waiting));
-      work.setAttribute("aria-busy", String(Boolean(refreshing)));
-      work.hidden = Boolean(hidden);
+      if (work.classList.contains("team-work") !== Boolean(teamWork)) work.classList.toggle("team-work", Boolean(teamWork));
+      if (work.classList.contains("waiting") !== Boolean(waiting)) work.classList.toggle("waiting", Boolean(waiting));
+      const busy = String(Boolean(refreshing));
+      if (work.getAttribute("aria-busy") !== busy) work.setAttribute("aria-busy", busy);
+      if (work.hidden !== Boolean(hidden)) work.hidden = Boolean(hidden);
       detail(label, status.label, status.detail);
       detail(counts, count, countTitle);
       detail(elapsed, time);
-      duration.textContent = total;
-      duration.title = totalTitle || "";
-      duration.hidden = !total;
+      if (duration.textContent !== total) duration.textContent = total;
+      if (duration.title !== (totalTitle || "")) duration.title = totalTitle || "";
+      if (duration.hidden !== !total) duration.hidden = !total;
     };
   };
 
@@ -4788,12 +4825,20 @@
     };
   };
 
-  const mountProtectedLeadActivity = ({page, browser, currentScope, peerWork}) => {
+  const mountProtectedLeadActivity = ({page, browser, currentScope, peerWork, refreshQueueWait}) => {
     const renderWork = mountConversationWork(page);
     const badge = page.getElementById("codex-status");
     if (!renderWork || !badge) return null;
     const failure = "Couldn’t load activity";
     let snapshot = null, attached = "", timer = null, failed = false, wakeFreshUntil = 0;
+    const renderBadge = (label, active, detail, warning = false) => {
+      if (badge.textContent !== label) badge.textContent = label;
+      if (badge.classList.contains("active") !== active) badge.classList.toggle("active", active);
+      if (badge.classList.contains("warning") !== warning) badge.classList.toggle("warning", warning);
+      if (detail) {
+        if (badge.title !== detail) badge.title = detail;
+      } else if (badge.hasAttribute("title")) badge.removeAttribute("title");
+    };
     const pause = () => { if (timer !== null) browser.clearTimeout(timer); timer = null; };
     const render = () => {
       pause();
@@ -4818,11 +4863,12 @@
         `Working ${view.working} · Waiting ${view.waiting} · Idle ${view.idle}` +
           (snapshot.coverageComplete ? "" : " · Partial timing") :
         !snapshot && !failed ? "Loading timing…" : "";
-      badge.textContent = failed ? failure : snapshot ? status.label : "Connecting";
-      badge.classList.toggle("active", active && !failed);
-      const badgeDetail = fresh && attached === "1" ? "Another client had input control at the last check." :
-        fresh && attached === "0" ? "No other client had input control at the last check." : failed ? failure : status.detail;
-      badge.title = wake && badgeDetail !== status.detail ? `${status.detail} · ${badgeDetail}` : badgeDetail;
+      const badgeDetail = failed ? failure : snapshot && !fresh ? `Last observed: ${status.detail}` :
+        attached === "1" ? "Another client had input control at the last check." :
+          attached === "0" ? "No other client had input control at the last check." : status.detail;
+      renderBadge(failed ? failure : snapshot ? status.label : "Connecting", active && fresh,
+        wake && badgeDetail !== status.detail ? `${status.detail} · ${badgeDetail}` : badgeDetail,
+        failed || Boolean(snapshot && !fresh));
       const count = active && fresh && hasProtectedTurnCounts(snapshot) ? view.counts : "";
       const countTitle = count && snapshot[protectedTurnCounts] === "sampled" ? "Counts from the latest conversation update." : undefined;
       const team = ["idle", "waiting", "goals_active"].includes(state) ? peerWork?.() : null;
@@ -4833,10 +4879,12 @@
         workStatus = state === "goals_active" ?
           {label: `${status.label} · ${projected.label}`, detail: `${status.detail} · ${projected.detail}`} : projected;
       }
+      if (snapshot && !fresh) workStatus = {...workStatus, detail: `Last observed: ${status.detail}`};
       renderWork({status: workStatus, count, countTitle, time, total, totalTitle: snapshot?.coverageReason || "",
         teamWork: team?.present, waiting: state === "waiting" || Boolean(wake)});
+      refreshQueueWait?.();
       const tick = time && !wake || hasTotals ? 1000 : Infinity;
-      const expiry = fresh && (attached || count) ? budget - age + 1 : Infinity;
+      const expiry = age <= budget ? budget - age + 1 : Infinity;
       const delay = Math.min(tick, expiry, team?.expiresIn ?? Infinity, wake ? wake.expiresAt - now : Infinity);
       if (Number.isFinite(delay)) timer = browser.setTimeout(render, delay);
       return fresh;
@@ -4863,9 +4911,7 @@
       clear() {
         pause();
         snapshot = null; attached = ""; failed = false; wakeFreshUntil = 0;
-        badge.textContent = "Connecting";
-        badge.classList.remove("active");
-        badge.removeAttribute("title");
+        renderBadge("Connecting", false, "");
         renderWork({status: {label: "Loading activity…", detail: "Loading activity…"},
           count: "", time: "", total: "Loading timing…", hidden: true});
       },
@@ -4908,14 +4954,18 @@
         const available = display?.show(activity, activity[protectedControllerAttached]) ?? !activity.stale;
         const offered = activity[protectedStopFrontier];
         frontier = canStop() && typeof offered === "string" && /^[0-9a-f]{32}$/.test(offered) ? offered : "";
-        setComposerOffers?.(activity[protectedComposerFrontiers]);
+        setComposerOffers?.(activity[protectedComposerFrontiers], available, activity[protectedActivityRead]);
         onActivity?.(activity);
         if (available && activity.currentState === "idle") {
           interval = refreshPolicy.activityIdleMs;
           idleWithoutTiming = needsIdleActivityTiming(activity);
         }
-      } catch {
-        if (reading === request && currentScope()) { frontier = ""; display?.fail(); setComposerOffers?.(); }
+      } catch (error) {
+        if (reading === request && currentScope()) {
+          frontier = "";
+          display?.fail();
+          setComposerOffers?.(undefined, [401, 403, 404].includes(error.status));
+        }
       } finally {
         if (reading === request) {
           reading = null;
@@ -5321,6 +5371,7 @@
     let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, clearLimits = null, stop = null;
     let refreshRepositories, peerActivity, ircLookup;
     let activeOffers = {}, queueView = null, activitySnapshot = null;
+    let activityReadNumber = 0, idleThroughActivityRead = 0;
     const changedHistory = new Error("Conversation history changed");
     const publicRows = new WeakMap();
     let workingToolRows = [], workingCaption = null;
@@ -5402,6 +5453,7 @@
       viewport?.resetInput();
       rejoiningHistory = keepHistory;
       setHistoryStale(keepHistory);
+      composer?.clearActionMode();
       pauseHistoryReads();
       ircLookup?.pause();
       memberFrontier = "";
@@ -5806,6 +5858,7 @@
       const selected = member;
       const expected = selected?.scope || threadID;
       const source = selected ? memberClient(selected) : client;
+      const activityAtDispatch = activityReadNumber;
       const result = await assets.readTranscriptPage({async threadPage(options) {
         const response = await source.threadPage(options);
         if (!response?.threadId || expected && response.threadId !== expected) throw changedHistory;
@@ -5866,6 +5919,7 @@
         if (firstActiveInput) result.entries[0][protectedProvisionalInput] = true;
         else bindProtectedQueueOrigins(result[protectedHistoryQueueOrigins], result.entries);
       }
+      result[protectedActivityRead] = activityAtDispatch;
       return result;
     };
     const filters = Array.from(page.querySelectorAll("#transcript-filters [data-transcript-filter]"));
@@ -6380,9 +6434,19 @@
         else if (leadStatusChanged || restoredHistory) void stop?.read();
         const value = result[protectedSendFrontier];
         const ordinary = result[protectedOrdinarySend];
-        displayedOffer = result.status === "idle" && paging && !history.gap &&
+        const activityAtDispatch = result[protectedActivityRead];
+        const newerWork = activity?.[protectedActivityRead] > activityAtDispatch &&
+          (activity.currentState === "working" || activity.currentState === "goals_active");
+        displayedOffer = result.status === "idle" && !newerWork && paging && !history.gap &&
           /^[0-9a-f]{64}$/.test(value || "") && (ordinary == null || ordinary === "1") ?
           {selection: value, ordinary: ordinary === "1"} : null;
+        if (!member && result.status === "idle") {
+          // A verified idle page supersedes Activity reads already dispatched
+          // at Newest start, even when their replies arrive after this page.
+          idleThroughActivityRead = Math.max(idleThroughActivityRead, activityAtDispatch);
+          if ((activeOffers.read ?? 0) <= idleThroughActivityRead) activeOffers = {};
+          if (!activeOffers.steer && !activeOffers.followUp) composer?.observeActionOffers();
+        }
         retryKind = "";
         planView?.setOffer(result.status === "idle" && !projected && ordinary == null ? result[protectedPlanOffer] : null, result.entries);
         composer?.update();
@@ -6464,15 +6528,21 @@
       viewport?.pauseFollowing();
       void readEarlier(history.repairCursor ? "repair" : retryKind);
     });
-    const setComposerOffers = offers => {
+    const setComposerOffers = (offers, verified = false, read) => {
+      if (read !== undefined && read <= idleThroughActivityRead) return;
       const offered = value => /^[0-9a-f]{64}$/.test(value || "") ? value : "";
       const turn = /^[0-9a-f]{32}$/.test(offers?.turn || "") ? offers.turn : "";
-      activeOffers = {followUp: offered(offers?.followUp), steer: turn ? offered(offers?.steer) : "", turn};
+      activeOffers = {followUp: offered(offers?.followUp), steer: turn ? offered(offers?.steer) : "", turn, read};
+      if (verified || activeOffers.steer || activeOffers.followUp) composer?.observeActionOffers();
       composer?.update();
     };
     const activityClient = client.activity && {...client, async activity(signal) {
       const selected = member;
-      if (!selected) return client.activity(signal);
+      if (!selected) {
+        const read = ++activityReadNumber;
+        const snapshot = await client.activity(signal);
+        return {...snapshot, [protectedActivityRead]: read};
+      }
       try {
         const result = await readMember("team-stats", selected, signal);
         const row = result?.members?.length === 1 ? result.members[0] : null;
@@ -6487,13 +6557,16 @@
         throw error;
       }
     }};
-    const activityDisplay = mountProtectedLeadActivity({page, browser, currentScope: activeConversation, peerWork: () => peerActivity?.view()});
+    const activityDisplay = mountProtectedLeadActivity({page, browser, currentScope: activeConversation,
+      peerWork: () => peerActivity?.view(), refreshQueueWait: () => queueView?.refreshWait()});
     if (activityDisplay) peerActivity = mountProtectedPeerActivity({page, browser, request, slug, memberScopes,
       selected: () => member, currentScope: activeConversation, onChange: activityDisplay.render});
     stop = mountProtectedStop({page, browser, client: activityClient || client, view: composerView, display: activityDisplay,
       currentScope: activeConversation,
       canStop: leadConversation, consume, refresh: () => sync?.retry(),
       setComposerOffers: composerEnabled ? setComposerOffers : null, onActivity: snapshot => {
+        const working = snapshot.currentState === "working" || snapshot.currentState === "goals_active";
+        if (!member && working && snapshot[protectedActivityRead] <= idleThroughActivityRead) return;
         const previous = member ? member.activity : activitySnapshot;
         if (member) member.activity = snapshot;
         else activitySnapshot = snapshot;
@@ -6512,7 +6585,8 @@
         }
         if (member) return;
         updateGoalActivity?.();
-        if (snapshot?.currentState === "working" || snapshot?.currentState === "goals_active") {
+        queueView?.refreshWait();
+        if (working) {
           displayedOffer = null;
           planView?.clear();
           composer?.update();
