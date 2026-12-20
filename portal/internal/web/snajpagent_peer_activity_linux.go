@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	snajpagentPeerSampleTimeout = 250 * time.Millisecond
+	snajpagentLeadSampleTimeout = 250 * time.Millisecond
 	snajpagentPeerSampleWorkers = 4
 )
 
@@ -146,7 +146,13 @@ func sampleSnajpagentTeamSeats(ctx context.Context, count int, addressAt func(in
 		go func() {
 			defer pending.Done()
 			defer func() { <-slots }()
-			read, cancel := context.WithTimeout(ctx, snajpagentPeerSampleTimeout)
+			// Members also authenticate their Ready receipt through the
+			// supervisor before they can sample native STATE.
+			timeout := snajpagentMemberStateTimeout
+			if address == "lead" {
+				timeout = snajpagentLeadSampleTimeout
+			}
+			read, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			sample(read, i, address)
 		}()
