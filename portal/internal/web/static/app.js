@@ -2418,7 +2418,7 @@
   };
 
   const ordinarySendEvents = new Set(["input_received", "steering_added", "future_turn_queued"]);
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, uploadClient, memberDirect = false, onRetired}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -2450,6 +2450,7 @@
     const binding = () => page.querySelector?.('meta[name="protected-conversation-binding"]');
     const owner = binding()?.content;
     const admittedOwner = () => token(owner) && binding()?.content === owner ? owner : "";
+    const matchesOwner = saved => !saved || saved === admittedOwner();
     const reloadedTab = !browser.opener && browser.performance?.getEntriesByType("navigation")[0]?.type === "reload";
     const turnID = value => /^[0-9a-f]{32}$/.test(value || "");
     const plainAttempt = value => !value.action && !value.plan && !value.ordinary && !value.attachmentIds?.length &&
@@ -2719,7 +2720,7 @@
       let saved;
       const previous = target.previews;
       const next = previous.flatMap(row => {
-        if (row.failed) return [row];
+        if (row.failed || !matchesOwner(row.original.owner)) return [row];
         const visible = exactPreview(target, row) && row.anchor.id !== target.caption &&
           !target.visible.get(row.anchor.id)?.[protectedProvisionalInput];
         const entry = previewEntry(target.known, target.knownOrigins, row.anchor);
@@ -2818,13 +2819,17 @@
     let renderedTarget, renderedRows = new Map();
     const renderPreviews = () => {
       const state = target;
-      const preview = canPreview();
+      // Local paint can precede Newest. Action readiness stays with the current scope and History.
+      const selected = !blocked && state.key && selectedTarget(state.key);
+      const local = selected && state.previewReadable && paintLocal();
+      const preview = selected && (canPreview() || local);
       const attempts = state.attempts || [], waiting = state.dispatch?.entries || [];
       const current = currentScope() && ownsScope();
       check.hidden = Boolean(preview) || !receiptCandidates(state).some(original => manualAttempt(state, original));
       check.disabled = blocked || Boolean(active || state.dispatch?.active) || !current;
       if (!presentPending) return;
-      if (ownsScope() && holdPreview?.()) return;
+      if (!local && selected && renderedTarget === state && ownsScope() &&
+          state.previewReadable && holdPreview?.()) return;
       if (renderedTarget !== state || !preview) renderedRows.clear();
       renderedTarget = state;
       const next = new Map();
@@ -2862,21 +2867,23 @@
       const lookup = id => ({name: "Check delivery", disabled: check.disabled,
         run: () => { if (target === state) checkDelivery(id); }});
       if (preview) {
-        for (const row of state.previewReadable ? state.previews : []) {
-          if (exactPreview(state, row) || row.original.owner && row.original.owner !== admittedOwner()) continue;
+        const readable = state.previewReadable;
+        for (const row of readable ? state.previews : []) {
+          if (exactPreview(state, row) || !matchesOwner(row.original.owner)) continue;
           const controls = !row.failed && !row.anchor && manualAttempt(state, row.original) ? [lookup(row.id)] : [];
           item({...row.original, message: row.displayText ?? row.original.message},
             row.failed ? "failed" : "accepted", row.failed ? row.label : "", controls);
         }
         for (const original of attempts) {
+          if (!matchesOwner(original.owner)) continue;
           const sending = active?.state === state && active.original.id === original.id;
           const driven = drivesLookup(state, original) && !lookupDenied(state, original);
           const denied = lookupDenied(state, original);
-          if (!state.previewReadable && !denied) continue;
+          if (!readable && !denied) continue;
           if (sending && !active.retry) {
             if (!original.action && !original.plan) item(original, "sending", driven ? "Sending…" : "");
           } else if (!manualAttempt(state, original)) {
-            const visible = state.previewReadable && canLookup(state, original) ? original : {...original, message: "", attachmentIds: []};
+            const visible = readable && canLookup(state, original) ? original : {...original, message: "", attachmentIds: []};
             item(visible, driven ? "sending" : "unknown", driven ? "Sending…" : unknown, [{
               name: "Drop message", disabled: blocked || !current,
               title: "Stop sending from this tab. The message may still arrive if it was already submitted.",
@@ -2887,8 +2894,8 @@
         }
         const attempted = new Set(attempts.map(({id}) => id));
         const offer = liveActions().send;
-        for (const [index, entry] of (state.previewReadable ? waiting : []).entries()) {
-          if (attempted.has(entry.id)) continue;
+        for (const [index, entry] of (readable ? waiting : []).entries()) {
+          if (attempted.has(entry.id) || !matchesOwner(entry[protectedWaitingOwner])) continue;
           const superseded = supersededSteer(entry, offer);
           const drop = {name: "Drop message", disabled: blocked || !current, run: () => {
             try {
@@ -3910,7 +3917,7 @@
     const reads = createReadScope();
     let active = null, entries = [], editing = null, firstSeen = new Map(), pendingRefresh = false, lastRead = -Infinity;
     let refreshNotice = null, nativeRows = new Map(), pendingRows = [];
-    let paused = false, awaitingQueue = false, awaitingHistory = false;
+    let paused = false, awaitingQueue = false, awaitingHistory = true;
     const updateInert = () => {
       for (const {row} of nativeRows.values()) if (row.inert !== awaitingQueue) row.inert = awaitingQueue;
       for (const row of pendingRows) if (row.inert !== awaitingHistory) row.inert = awaitingHistory;
@@ -4070,7 +4077,7 @@
     };
     const clear = (retired = false) => {
       pause();
-      paused = awaitingQueue = awaitingHistory = false;
+      paused = awaitingQueue = false;
       updateInert();
       entries = []; firstSeen.clear(); resetNotice();
       nativeRows.clear();
@@ -4079,7 +4086,9 @@
       renderList(); renderWait();
     };
     retry?.addEventListener("click", () => { void readQueue(true, true); });
-    return {clear, pause, read: readQueue, resumePreviews() {
+    return {clear, pause, read: readQueue, resumePaint() {
+      paused = false;
+    }, resumePreviews() {
       paused = awaitingHistory = false;
       updateInert();
     }, presentPending(rows) { pendingRows = rows; renderList(); }, changed(sent, attempt) {
@@ -5118,7 +5127,7 @@
     const scopeToken = value => /^[0-9a-f]{64}$/.test(value || "");
     let sendLookupRenewal = scopeToken(identity) && initialBinding.dataset.scope === scope &&
       initialBinding.hasAttribute("data-send-lookup-renewal");
-    let leadLandingPending = false;
+    let leadLandingPending = false, leadLandingRejected = false;
     const paging = body.dataset.protectedPaging === "true";
     const turns = paging && body.dataset.protectedTurns === "true";
     const directKey = body.dataset.protectedDirectKey || "";
@@ -5133,6 +5142,10 @@
       /^[0-9a-f]{64}$/.test(option.dataset.memberScope || "")).map(option => [option.value, option.dataset.memberScope]));
     const memberDirectKeys = new Map(Array.from(memberSelect?.options || []).filter(option =>
       /^[0-9a-f]{64}$/.test(option.dataset.memberDirectKey || "")).map(option => [option.value, option.dataset.memberDirectKey]));
+    const requestedMember = () => {
+      const requested = new URLSearchParams(browser.location.search).getAll("member");
+      return requested.length === 0 ? "lead" : requested.length === 1 ? requested[0] : "";
+    };
     if (memberSelect) memberSelect.closest("label").hidden = !memberScopes.size;
     let member = null, memberFrontier = "";
     let retired = false, recovering = false, goalView = null, protectedSettings = null;
@@ -5495,7 +5508,7 @@
       if (member) { member.scope = memberScopes.get(member.address); member.scopeChecked = null; }
       scope = binding.scope;
       sendLookupRenewal = binding.sendLookupRenewal;
-      leadLandingPending = false;
+      leadLandingPending = leadLandingRejected = false;
       body.dataset.conversationScope = scope;
       bindingFence = new AbortController();
       threadID = newestStatus = "";
@@ -6473,6 +6486,7 @@
           if (!restoreScroll) restoreView();
           sourceWarning();
           activityDisplay?.render();
+          queueView?.resumePaint();
           sync?.scheduleRefresh(0);
           composer?.update();
           void composer?.refreshUploads();
@@ -6519,8 +6533,12 @@
           const currentRead = AbortSignal.any([signal, fence]);
           // Reuse the normal refresh cycle to verify a new admission after
           // denial. A successful old-grant History page alone is insufficient.
-          const sendBinding = leadLanding || denial ? await readFreshBinding(currentRead, true).catch(() => null) : null;
+          const sendBinding = leadLanding || denial ? await readFreshBinding(currentRead, true).catch(() => undefined) : null;
           currentRead.throwIfAborted();
+          if (leadLanding && sendBinding !== undefined) {
+            leadLandingRejected = sendBinding === null;
+            if (leadLandingRejected) composer?.update(false);
+          }
           if (sendBinding && sendBinding.scope !== scope) return {fence, denial, leadLanding, sendBinding};
           const result = await readPage(currentRead);
           return {result, fence, countRefresh: read.countRefresh, denial, leadLanding, sendBinding};
@@ -6611,6 +6629,10 @@
       const current = () => !historyStale && !historyLost && (member ?
         activeConversation() && Boolean(member.scope && memberDirectKeys.get(member.address)) :
         direct && !leadLandingPending && leadConversation());
+      const selectedTarget = key => requestedMember() === (member?.address ?? "lead") &&
+        page.querySelector(bindingMeta)?.content === identity &&
+        (member ? Boolean(member.scope && memberDirectKeys.get(member.address) === key) : !leadLandingRejected && key === directKey);
+      const verifiedLanding = scopeToken(identity) && scopeToken(scope) && initialBinding.dataset.scope === scope;
       const uploadClient = page.getElementById("message-uploads") && assets.createUploadClient &&
         assets.createUploadClient(`/uploads/s-${encodeURIComponent(slug)}`, {
           fetch: (path, options) => {
@@ -6653,6 +6675,7 @@
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
         consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh, presentPending: queueView?.presentPending,
         holdPreview: () => !historyVisible || historyStale,
+        selectedTarget, paintLocal: () => verifiedLanding && !historyLost && activeConversation(),
       });
     }
     new browser.MutationObserver(() => {
@@ -6771,8 +6794,7 @@
     }
     const selectMember = () => {
       if (retired) return;
-      const requested = new URLSearchParams(browser.location.search).getAll("member");
-      const address = requested.length === 0 ? "lead" : requested.length === 1 ? requested[0] : "";
+      const address = requestedMember();
       if (address === (member?.address ?? "lead")) return;
       member = address === "lead" ? null : {address, scope: memberScopes.get(address)};
       sendLookupRenewal = false;

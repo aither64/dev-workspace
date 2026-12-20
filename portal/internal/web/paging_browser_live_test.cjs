@@ -2311,6 +2311,170 @@ async function checkProtectedBrowserReturn(baseURL, slug, executablePath) {
   } finally { await browser.close(); }
 }
 
+async function checkProtectedLocalQueueReturn(page, baseURL, slug) {
+  const url = `${baseURL}/${slug}/`, threadId = "a".repeat(32);
+  const owner = "b".repeat(64), memberScope = "a".repeat(64);
+  const message = "Accepted local queue row", crossed = "Saved for a different owner";
+  const rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier input"}];
+  const itemId = "event/15/input_received";
+  const writes = [], reads = {history: 0, activity: 0, queue: 0};
+  let gate, rejectedLanding, historyStatus = 200;
+  page.setDefaultTimeout(7500);
+  await page.clock.install();
+  await page.addInitScript(({key, owner, message, crossed, itemId}) => {
+    const prefix = `workspace-portal.protected-direct.${key}`;
+    if (!sessionStorage.getItem(`${prefix}.fixture-seeded`)) {
+      const id = "12345678-1234-4234-8234-123456789abc";
+      sessionStorage.setItem(`${prefix}.accepted.${id}`, JSON.stringify({
+        id, original: {id, owner, message, selection: "c".repeat(64)},
+        kind: "input_received", anchor: {id: itemId},
+      }));
+      sessionStorage.setItem(`${prefix}.fixture-seeded`, "1");
+    }
+    // Sample every painted frame, including initial mount on a direct member URL.
+    window.fixtureQueueLeaks = [];
+    window.fixtureQueueFrame = () => {
+      const queue = document.getElementById("queue-panel");
+      const rows = queue.hidden ? [] : [...queue.querySelectorAll("li[data-receipt-state]")];
+      return {rows: rows.map(row => row.textContent), inert: rows.length > 0 && rows.every(row => row.inert)};
+    };
+    const sameOwner = () => document.querySelector('meta[name="protected-conversation-binding"]')?.content === owner;
+    const sample = () => {
+      const panel = document.querySelector("#codex"), queue = document.querySelector("#queue-panel");
+      if (panel?.classList.contains("active") && queue) {
+        const text = queue.textContent;
+        const lead = !new URLSearchParams(location.search).has("member");
+        if (window.fixtureCaptureQueueReturn && lead) {
+          window.fixtureCaptureQueueReturn = false;
+          window.fixtureFirstQueueFrame = window.fixtureQueueFrame();
+        }
+        if (!queue.hidden && (text.includes(crossed) || text.includes(message) && (!sameOwner() || !lead))) {
+          window.fixtureQueueLeaks.push(text);
+        }
+      }
+      requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+  }, {key: "d".repeat(64), owner, message, crossed, itemId});
+  page.on("request", request => {
+    if (!["GET", "HEAD", "OPTIONS"].includes(request.method())) writes.push(request.method());
+  });
+  await page.route(url, async route => {
+    if (!rejectedLanding || route.request().resourceType() !== "fetch") return route.continue();
+    await rejectedLanding.promise;
+    return route.fulfill({status: 403});
+  });
+  const read = async (name, route, send) => {
+    const pending = gate;
+    reads[name]++;
+    if (pending) await pending[name].promise;
+    return route.fulfill(await send()).catch(() => {});
+  };
+  await page.route("**/queue", route => read("queue", route, () => ({json: []})));
+  await page.route("**/activity", route => read("activity", route, async () => ({json: {
+    threadId, currentState: "idle", observedAtMs: await page.evaluate(() => Date.now()),
+  }})));
+  await page.route("**/thread/page", route => read("history", route, () => historyStatus !== 200 ?
+    {status: historyStatus, headers: historyStatus === 503 ? {"X-Workspace-History-Retry": "1"} : {}, json: {}} : {
+      headers: {"X-Workspace-History-Projection": "public-v1", "X-Workspace-Send-Frontier": "c".repeat(64)},
+      json: {threadId, status: "idle", entries: rows, hasOlder: false},
+    }));
+  await page.route("**/team-thread?member=implementer0", route => route.fulfill({json: {
+    member: "implementer0", transcript: {threadId: memberScope, status: "unknown", entries: [], hasOlder: false},
+  }}));
+  await page.route("**/message", route => route.fulfill({status: 409, json: {}}));
+  const queue = page.locator("#queue-panel"), saved = queue.locator(pendingRow).filter({hasText: message});
+  const transcript = page.locator("#transcript .message.user"), picker = page.locator("#codex-member");
+  const send = page.locator("#message-send"), draft = page.locator("#message-form textarea");
+  const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(window.fixtureQueueFrame()))));
+  const assertPrivate = async () => {
+    assert.deepEqual((await frame()).rows, []);
+    assert.deepEqual(await page.evaluate(() => window.fixtureQueueLeaks), []);
+  };
+  await page.goto(url + "?changed=1");
+  await expect(transcript).toHaveText("Earlier input");
+  await assertPrivate();
+  await page.goto(url + "?member=implementer0");
+  await expect(picker).toHaveValue("implementer0");
+  await assertPrivate();
+  await page.goto(url);
+  await expect(transcript).toHaveText("Earlier input");
+  await expect(saved).toHaveCount(1);
+  await draft.fill("Keep the next draft independent");
+  await page.getByRole("tab", {name: "Settings", exact: true}).click();
+  const hold = () => { gate = Object.fromEntries(Object.keys(reads).map(name => [name, Promise.withResolvers()])); };
+  const back = async () => {
+    const before = {...reads};
+    hold();
+    await page.evaluate(() => {
+      window.fixtureFirstQueueFrame = null;
+      window.fixtureCaptureQueueReturn = true;
+    });
+    await page.goBack();
+    await expect(picker).toHaveValue("lead");
+    await expect.poll(() => page.evaluate(() => window.fixtureFirstQueueFrame)).toEqual({rows: [message], inert: true});
+    await expect(send).toBeDisabled();
+    await expect(draft).toHaveValue("Keep the next draft independent");
+    await expect.poll(() => Object.keys(reads).every(name => reads[name] > before[name])).toBe(true);
+    assert.deepEqual(writes, []);
+  };
+  await back();
+  historyStatus = 503;
+  const failed = page.waitForResponse(item => item.url().endsWith("/thread/page") && item.status() === 503);
+  gate.history.resolve();
+  assert.equal(await (await failed).finished(), null);
+  assert.deepEqual(await frame(), {rows: [message], inert: true});
+  gate.queue.resolve(); gate.activity.resolve();
+  gate = null;
+  await picker.selectOption("implementer0");
+  await assertPrivate();
+  historyStatus = 200;
+  await back();
+  rows.push({itemId, kind: "userMessage", text: message});
+  gate.history.resolve(); gate.queue.resolve(); gate.activity.resolve();
+  await expect(transcript).toHaveText(["Earlier input", message]);
+  await expect(saved).toHaveCount(0);
+  assert.deepEqual(await page.evaluate(() => window.fixtureQueueLeaks), []);
+  await page.evaluate(crossed => {
+    const key = document.body.dataset.protectedDirectKey, id = "12345678-1234-4234-8234-123456789abd";
+    sessionStorage.setItem(`workspace-portal.protected-direct.${key}.order`, JSON.stringify({
+      schema: 1, waitingOwners: {[id]: "9".repeat(64)},
+      entries: [{id, message: crossed, action: "send", state: "waiting", attachmentIds: []}],
+    }));
+  }, crossed);
+  gate = null;
+  await page.reload();
+  await expect(transcript).toHaveText(["Earlier input", message]);
+  await assertPrivate();
+
+  const deniedMessage = "Pending until History denies access";
+  await page.evaluate(({deniedMessage, owner}) => {
+    const key = document.body.dataset.protectedDirectKey, id = "12345678-1234-4234-8234-123456789abe";
+    sessionStorage.setItem(`workspace-portal.protected-direct.${key}.accepted.${id}`, JSON.stringify({
+      id, original: {id, owner, message: deniedMessage, selection: "c".repeat(64)},
+      kind: "input_received", anchor: {id: "event/16/input_received"},
+    }));
+  }, {deniedMessage, owner});
+  await page.reload();
+  await expect(queue.locator(pendingRow)).toHaveText(deniedMessage);
+  await picker.selectOption("implementer0");
+  await assertPrivate();
+  hold();
+  rejectedLanding = Promise.withResolvers();
+  await page.goBack();
+  await expect.poll(frame).toEqual({rows: [deniedMessage], inert: true});
+  rejectedLanding.resolve();
+  await expect(queue).toBeHidden();
+  historyStatus = 403;
+  const denied = page.waitForResponse(item => item.url().endsWith("/thread/page") && item.status() === 403);
+  gate.history.resolve();
+  assert.equal(await (await denied).finished(), null);
+  await expect(queue).toBeHidden();
+  await assertPrivate();
+  gate.activity.resolve(); gate.queue.resolve();
+  assert.deepEqual(writes, [], "painting and exact History handoff issue no writes");
+}
+
 async function checkProtectedQueueLayout(page, baseURL, slug, historyFirst) {
   const url = `${baseURL}/${slug}/`, threadId = "a".repeat(32), offer = "c".repeat(64);
   const input = (seq, text) => ({itemId: `event/${seq}/input_received`, kind: "userMessage", text});
@@ -2604,7 +2768,7 @@ async function checkProtectedTimerWaiting(page, baseURL, slug) {
   selection = finalOffer;
   await page.reload();
   await expect(page.locator("#transcript .message.user")).toHaveCount(1);
-  await expect(pending).toBeVisible();
+  await expect(pending).toHaveCount(0);
   assert.equal(calls.length, 2, "crossed native owner cannot resume the saved wait");
 
   owner = firstOwner;
@@ -5877,6 +6041,7 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       const page = await browser.newPage({ignoreHTTPSErrors: true, viewport: {width: 390, height: 844}});
       try {
         if (scenario === "layout-queue-wait") await checkProtectedQueueWait(page, baseURL, protectedSlug);
+        else if (scenario === "layout-queue-return") await checkProtectedLocalQueueReturn(page, baseURL, protectedSlug);
         else {
           assert.ok(["layout-queue-receipt-first", "layout-queue-history-first"].includes(scenario));
           await checkProtectedQueueLayout(page, baseURL, protectedSlug, scenario === "layout-queue-history-first");
