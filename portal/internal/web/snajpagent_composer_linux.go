@@ -161,6 +161,8 @@ func (op *snajpagentWebDirect) composer(ctx context.Context, id backend.Identity
 	if (!input.retry && op.checkAction(ctx) != nil) || read(ctx) != nil {
 		return held, sessionlaunch.ErrHeld
 	}
+	op.sendRenewal = !input.retry && input.action == inputdelivery.ComposerSteer &&
+		result.Outcome == backend.NotSubmitted && result.Retryable
 	op.transport.checkPublication = operator
 	return op.publishSend(ctx, result, busy)
 }
@@ -305,20 +307,22 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 	if !client.Supports(feature) || !client.Supports("receipts") {
 		return held, sessionview.ErrUnsupported
 	}
+	renewableSteer := input.action == inputdelivery.ComposerSteer && op.allowsSendRenewal(input.id, input.text)
+	unsent := backend.SendResult{Outcome: backend.NotSubmitted, Retryable: renewableSteer}
 	if input.action == inputdelivery.ComposerSteer && !state.Active {
 		// The displayed offer has no target on this proved idle owner. The
 		// fresh key missed under exclusion and no controller was acquired.
-		return backend.SendResult{Outcome: backend.NotSubmitted}, nil
+		return unsent, nil
 	}
 	if turn != "" || input.action == inputdelivery.ComposerEnqueue {
 		if !hmac.Equal([]byte(projection.offer(input.action, turn)), []byte(input.selector)) {
-			return backend.SendResult{Outcome: backend.NotSubmitted}, nil
+			return unsent, nil
 		}
 	}
 	controller, err := client.AcquireController(ctx)
 	if err != nil {
 		if errors.Is(err, sessionview.ErrControllerBusy) && action(ctx) == nil {
-			return backend.SendResult{Outcome: backend.NotSubmitted}, sessionview.ErrControllerBusy
+			return unsent, sessionview.ErrControllerBusy
 		}
 		return held, err
 	}

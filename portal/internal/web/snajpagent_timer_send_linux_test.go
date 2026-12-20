@@ -58,11 +58,24 @@ func TestSnajpagentDirectRetriesOnlyTimerQueryTimeout(t *testing.T) {
 func TestSnajpagentProtectedDirectHTTPWaitsForProvedTimer(t *testing.T) {
 	f := newProtectedDirectHTTPFixture(t, true)
 	f.server.config.SnajpagentNew = &SnajpagentNewServices{
+		ManagedSessionV1:          true,
+		CheckOperator:             func(ctx context.Context) error { return ctx.Err() },
 		PairedWriter:              &SnajpagentPairedWriter{PackageRoot: "/fresh"},
 		PreviousPrimaryWriter:     &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot},
 		SupportsHistoryTimerWakes: func(string) bool { return true },
 	}
-	scope := f.directLanding(t)
+	runtime := f.server.snajpagentHistory
+	runtime.services.protected.turns = true
+	landing := func() string {
+		t.Helper()
+		w := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+		f.grant, _ = runtime.observedHistoryGrant(f.audience.receipt)
+		if w.Code != http.StatusOK || f.grant == nil {
+			t.Fatalf("timer landing = %d", w.Code)
+		}
+		return f.grant.scope
+	}
+	scope := landing()
 	frontier := f.newestFrontier(t, scope)
 	original := history.Watermark(f.directFixture(directHTTPText).intent.Frontier)
 	key := f.directFixture(directHTTPText).key()
@@ -76,24 +89,35 @@ func TestSnajpagentProtectedDirectHTTPWaitsForProvedTimer(t *testing.T) {
 		})
 	}
 	checkNoDelivery()
-	first := &snajpagentWebDirect{grant: f.grant}
 	observations := 0
-	err := first.waitDirectForTimer(original, func() (time.Time, error) {
-		observations++
-		return time.UnixMilli(1900000000000), nil
-	})
-	if !errors.Is(err, errSnajpagentDirectTimerWaiting) || first.timerWait == nil || *first.timerWait != original || observations != 1 {
-		t.Fatalf("first fresh send did not use one timer proof: %v, observations=%d", err, observations)
+	future := time.UnixMilli(1900000000000)
+	markProvedTimer := func() {
+		t.Helper()
+		first := &snajpagentWebDirect{grant: f.grant}
+		before := observations
+		err := first.waitDirectForTimer(original, func() (time.Time, error) {
+			observations++
+			return future, nil
+		})
+		if !errors.Is(err, errSnajpagentDirectTimerWaiting) || first.timerWait == nil || *first.timerWait != original || observations != before+1 {
+			t.Fatalf("fresh grant did not use one timer proof: %v, observations=%d", err, observations)
+		}
+		f.grant.directTimerWait.Store(first.timerWait)
 	}
-	f.grant.directTimerWait.Store(first.timerWait)
 	f.peer = func(w *initialInputWirePeer) error { return w.closed() }
-	reply := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
-	awaitInitialInputPeer(t, f.done)
-	if reply.Code != http.StatusServiceUnavailable || !strings.Contains(reply.Body.String(), `"code":"message_not_sent"`) ||
-		!strings.Contains(reply.Body.String(), `"notSent":true`) || !strings.Contains(reply.Body.String(), `"retryable":true`) {
-		t.Fatalf("proved timer did not return the waiting result: %d %s", reply.Code, reply.Body)
+	waiting := func() {
+		t.Helper()
+		reply := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+		awaitInitialInputPeer(t, f.done)
+		if reply.Code != http.StatusServiceUnavailable || !strings.Contains(reply.Body.String(), `"code":"message_not_sent"`) ||
+			!strings.Contains(reply.Body.String(), `"notSent":true`) || !strings.Contains(reply.Body.String(), `"retryable":true`) ||
+			reply.Header().Get(snajpagentSendRenewalHeader) != "1" {
+			t.Fatalf("proved timer did not return the waiting result: %d %v %s", reply.Code, reply.Header(), reply.Body)
+		}
+		checkNoDelivery()
 	}
-	checkNoDelivery()
+	markProvedTimer()
+	waiting()
 	noOffer := func() {
 		t.Helper()
 		w := f.mountedRequest(t, f.path, scope, nil)
@@ -102,12 +126,24 @@ func TestSnajpagentProtectedDirectHTTPWaitsForProvedTimer(t *testing.T) {
 		}
 	}
 	noOffer()
+	old := f.grant
+	runtime.retireHistoryGrant(old)
+	scope = landing()
+	if scope == old.scope || f.grant.directTimerWait.Load() != nil {
+		t.Fatal("new grant inherited an old scope or timer cut")
+	}
+	frontier = f.newestFrontier(t, scope)
+	markProvedTimer()
+	waiting()
+	// Elapsed wall time cannot release the old journal cut after rearm.
+	future = future.Add(-20 * time.Minute)
+	noOffer()
 	f.checkpoint.Store(true)
 	noOffer()
 
 	wire := f.directFixture(directHTTPText)
 	advanced := history.Watermark(wire.intent.Frontier)
-	scheduled := func() (time.Time, error) { return time.UnixMilli(1900000000000), nil }
+	scheduled := func() (time.Time, error) { return future.Add(30 * time.Minute), nil }
 	var stillWaiting snajpagentHistoryGrant
 	stillWaiting.directTimerWait.Store(&original)
 	if !stillWaiting.holdDirectForTimer(advanced, scheduled) {
@@ -134,7 +170,7 @@ func TestSnajpagentProtectedDirectHTTPWaitsForProvedTimer(t *testing.T) {
 		}
 		return w.closed()
 	}
-	reply = f.post(t, scope, after, directHTTPBody(false), nil, nil)
+	reply := f.post(t, scope, after, directHTTPBody(false), nil, nil)
 	awaitInitialInputPeer(t, f.done)
 	if reply.Code != http.StatusAccepted {
 		t.Fatalf("waiting same-ID Direct did not issue on the settled offer: %d %s", reply.Code, reply.Body)

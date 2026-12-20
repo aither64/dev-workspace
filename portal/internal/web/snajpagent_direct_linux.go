@@ -33,6 +33,7 @@ import (
 )
 
 const snajpagentInputEventHeader = "X-Workspace-Input-Event"
+const snajpagentSendRenewalHeader = "X-Workspace-Send-Renewal"
 
 var (
 	errSnajpagentDirectReserved     = fmt.Errorf("%w: original direct reservation is unissued", sessionlaunch.ErrHeld)
@@ -99,6 +100,8 @@ type snajpagentDirectIssue struct {
 	waitForTimer    func(context.Context, snajpagentDirectPin, *inputdelivery.ManagedStore) error
 	store           *inputdelivery.ManagedStore
 	renewableOffer  bool
+	allowRenewal    bool
+	renewalProved   bool
 }
 
 // deliverSnajpagentDirect operates on the existing managed store. Opening the
@@ -261,8 +264,11 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 				errors.Is(err, errSnajpagentDirectSelection) || errors.Is(err, sessionview.ErrControllerBusy)) {
 				delivery.settleFiles(ctx, "")
 				result = backend.SendResult{Outcome: backend.NotSubmitted}
-				if issue.renewableOffer && provision.StoreVersion == 2 &&
-					(errors.Is(err, errSnajpagentDirectExpiredOffer) || errors.Is(err, errSnajpagentDirectTimerWaiting)) {
+				expired := errors.Is(err, errSnajpagentDirectExpiredOffer)
+				timer := errors.Is(err, errSnajpagentDirectTimerWaiting)
+				renewal := issue.allowRenewal && (expired || errors.Is(err, errSnajpagentDirectActivePin) ||
+					errors.Is(err, sessionview.ErrControllerBusy) || timer)
+				if renewal || issue.renewableOffer && provision.StoreVersion == 2 && (expired || timer) {
 					if err := lateKey(); err != nil {
 						return err
 					}
@@ -270,6 +276,7 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 						return err
 					}
 					result.Retryable = true
+					issue.renewalProved = renewal
 				}
 				if errors.Is(err, sessionview.ErrControllerBusy) {
 					return sessionview.ErrControllerBusy
@@ -335,6 +342,7 @@ type snajpagentWebDirect struct {
 	ordinary      bool
 	ordinaryEvent string
 	inputEvent    string
+	sendRenewal   bool
 	timerWait     *history.Watermark
 	ctx           context.Context
 	release       func()
@@ -574,6 +582,14 @@ func (op *snajpagentWebDirect) Send(ctx context.Context, identity backend.Identi
 	return op.send(ctx, identity, request, nil)
 }
 
+func (op *snajpagentWebDirect) allowsSendRenewal(id, text string) bool {
+	s := op.server
+	installed, app := s.config.SnajpagentNew, op.lead.custody.Spec.Descriptor.AppStorePath
+	return !op.ordinary && validSnajpagentOrdinaryText(text) && queueClientMessageIDPattern.MatchString(id) &&
+		s.snajpagentProtectedComposer() && op.runtime.services.protected.storeVersion == 2 &&
+		installed.isPrimaryPairedWriter(app) && !installed.isRetainedPairedWriter(app)
+}
+
 func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identity, request backend.SendRequest, files *snajpagentDirectFiles) (backend.SendResult, error) {
 	held := backend.SendResult{Outcome: backend.Unknown}
 	plan, isPlan := ctx.Value(snajpagentPlanRequestKey{}).(implementPlanRequest)
@@ -634,6 +650,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 			renewableOffer: !op.ordinary && !isPlan && files == nil && services.storeVersion == 2 &&
 				installed.isPrimaryPairedWriter(lead.Spec.Descriptor.AppStorePath) &&
 				!installed.isRetainedPairedWriter(lead.Spec.Descriptor.AppStorePath),
+			allowRenewal: !isPlan && files == nil && op.allowsSendRenewal(request.ClientUserMessageID, request.Message),
 			action: func(ctx context.Context, _ snajpagentDirectIntent) error {
 				sentFresh = true
 				if files != nil {
@@ -774,6 +791,13 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 			return op.recheckLocked(ctx)
 		}
 	}
+	if issue != nil && issue.renewalProved {
+		if err := installed.CheckOperator(ctx); err != nil {
+			return held, err
+		}
+		op.sendRenewal = true
+		op.transport.checkPublication = installed.CheckOperator
+	}
 	return op.publishSend(ctx, result, busy && !isPlan)
 }
 
@@ -797,6 +821,9 @@ func (op *snajpagentWebDirect) publishSend(ctx context.Context, result backend.S
 	}
 	if result.Outcome == backend.NotSubmitted && result.Retryable && op.timerWait != nil {
 		op.grant.directTimerWait.Store(op.timerWait)
+	}
+	if result.Outcome == backend.NotSubmitted && result.Retryable && op.sendRenewal {
+		op.transport.Header().Set(snajpagentSendRenewalHeader, "1")
 	}
 	if busy {
 		op.transport.Header().Set("X-Workspace-Controller-Busy", "1")

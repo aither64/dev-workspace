@@ -1834,15 +1834,32 @@ func TestSnajpagentProtectedDirectHTTPControllerBusy(t *testing.T) {
 				}
 				return w.closed()
 			}
-			scope := f.directLanding(t)
+			f.server.config.SnajpagentNew = &SnajpagentNewServices{
+				ManagedSessionV1: true,
+				CheckOperator:    func(ctx context.Context) error { return ctx.Err() },
+				PairedWriter:     &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot},
+			}
+			runtime := f.server.snajpagentHistory
+			runtime.services.protected.turns = true
+			landing := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+			f.grant, _ = runtime.observedHistoryGrant(f.audience.receipt)
+			if landing.Code != http.StatusOK || f.grant == nil {
+				t.Fatalf("controller-busy landing = %d", landing.Code)
+			}
+			scope := f.grant.scope
 			frontier := f.newestFrontier(t, scope)
 			reply := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+			if f.connects.Load() == 0 {
+				t.Fatalf("controller-busy attempt did not reach owner: %d %v %s", reply.Code, reply.Header(), reply.Body)
+			}
 			awaitInitialInputPeer(t, f.done)
-			status, code, busy := http.StatusServiceUnavailable, "message_not_sent", "1"
+			status, code, busy, renewal := http.StatusServiceUnavailable, "message_not_sent", "1", "1"
 			if grantLost {
-				status, code, busy = http.StatusConflict, "message_delivery_unknown", ""
+				status, code, busy, renewal = http.StatusConflict, "message_delivery_unknown", "", ""
 			}
 			if reply.Code != status || !strings.Contains(reply.Body.String(), code) ||
+				reply.Header().Get(snajpagentSendRenewalHeader) != renewal ||
+				strings.Contains(reply.Body.String(), `"retryable":true`) != (renewal != "") ||
 				reply.Header().Get("X-Workspace-Controller-Busy") != busy || f.connects.Load() != 1 {
 				t.Fatalf("reservation refusal = %d, %s, %v, connects=%d",
 					reply.Code, reply.Body, reply.Header(), f.connects.Load())
@@ -1853,8 +1870,31 @@ func TestSnajpagentProtectedDirectHTTPControllerBusy(t *testing.T) {
 				if _, err := store.Load(t.Context(), key); !errors.Is(err, inputdelivery.ErrNotFound) {
 					return fmt.Errorf("busy refusal left a claim: %v", err)
 				}
-				return nil
+				return requireSnajpagentComposerKeyMiss(t.Context(), store, key)
 			})
+			if grantLost {
+				return
+			}
+			current := f.newestFrontier(t, scope)
+			if current != frontier {
+				t.Fatal("controller-only contention changed the current offer")
+			}
+			wire := f.directFixture(directHTTPText)
+			f.peer = func(w *initialInputWirePeer) error {
+				proved, err := wire.acceptWebSubmit(w)
+				if err != nil {
+					return err
+				}
+				if err := w.reply(proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			reply = f.post(t, scope, current, directHTTPBody(false), nil, nil)
+			awaitInitialInputPeer(t, f.done)
+			if reply.Code != http.StatusAccepted || !strings.Contains(reply.Body.String(), directHTTPBrowserID) || f.connects.Load() != 2 {
+				t.Fatalf("Send after controller release = %d %s", reply.Code, reply.Body)
+			}
 		})
 	}
 }
@@ -2216,7 +2256,7 @@ func TestSnajpagentProtectedDirectHTTPRecoversOriginalSend(t *testing.T) {
 }
 
 func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
-	for _, mode := range []string{"slow custody", "contended destination", "caller deadline", "canceled custody"} {
+	for _, mode := range []string{"slow custody", "contended destination", "released Team", "caller deadline", "canceled custody"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newProtectedDirectHTTPFixture(t, true)
 			f.reopenPaired(t, GatewayTurnsWrite)
@@ -2230,6 +2270,19 @@ func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
 			defer cancel()
 			wire := f.directFixture(directHTTPText)
 			ref := wire.claim.Recipient
+			var releaseTeam func()
+			if mode == "released Team" {
+				targets, err := teamruntime.NewStore(f.config.UserStateRoot, ref.Session.Workspace)
+				if err != nil {
+					t.Fatal(err)
+				}
+				unlock, err := targets.LockOperation(ctx, ref.Session.Slug)
+				if err != nil {
+					t.Fatal(err)
+				}
+				releaseTeam = sync.OnceFunc(unlock)
+				defer releaseTeam()
+			}
 			if mode == "contended destination" || mode == "caller deadline" {
 				targets, err := teamruntime.NewStore(f.config.UserStateRoot, ref.Session.Workspace)
 				if err != nil {
@@ -2281,6 +2334,11 @@ func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
 				}
 				return w.closed()
 			}
+			// The held Team SH acquisition outlasts the old 200 ms budget.
+			if releaseTeam != nil {
+				timer := time.AfterFunc(350*time.Millisecond, releaseTeam)
+				defer timer.Stop()
+			}
 			reply := f.post(t, scope, frontier, directHTTPBody(false), func(r *http.Request) {
 				*r = *r.WithContext(ctx)
 			}, nil)
@@ -2290,7 +2348,7 @@ func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
 			if !checked {
 				t.Fatal("Send never reached the custody check")
 			}
-			if mode == "slow custody" {
+			if mode == "slow custody" || mode == "released Team" {
 				if reply.Code != http.StatusAccepted || reply.flushes != 1 ||
 					!strings.Contains(reply.Body.String(), directHTTPBrowserID) || f.pins.Load() != 1 || f.connects.Load() != 1 {
 					t.Fatalf("Send after slow custody = %d, flushes %d, pins %d, connections %d",
@@ -2301,7 +2359,7 @@ func TestSnajpagentProtectedDirectHTTPDestinationWait(t *testing.T) {
 			if mode == "contended destination" && (reply.Code != http.StatusNotFound || ctx.Err() != nil) ||
 				mode == "caller deadline" && (!errors.Is(ctx.Err(), context.DeadlineExceeded) || reply.flushes != 0 || reply.Body.Len() != 0) ||
 				mode == "canceled custody" && (reply.flushes != 0 || reply.Body.Len() != 0) ||
-				f.pins.Load() != 0 || f.connects.Load() != 0 {
+				f.pins.Load() != 0 || f.connects.Load() != 0 || reply.Header().Get(snajpagentSendRenewalHeader) != "" {
 				t.Fatalf("refused Send = %d, flushes %d, pins %d, connections %d, context %v",
 					reply.Code, reply.flushes, f.pins.Load(), f.connects.Load(), ctx.Err())
 			}

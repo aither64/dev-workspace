@@ -28,8 +28,12 @@ func (s *Server) admitSnajpagentLeadTeam(ctx context.Context, scope SnajpagentRe
 	lock := teams.TryLockOperationShared
 	lockContext := ctx
 	if waitForTeam {
+		budget := 200 * time.Millisecond
+		if plain, _ := ctx.Value(snajpagentWebPlainSendKey{}).(bool); plain {
+			budget = snajpagentSnapshotTimeout
+		}
 		var cancel context.CancelFunc
-		lockContext, cancel = context.WithTimeout(ctx, 200*time.Millisecond)
+		lockContext, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()
 		lock = teams.LockOperationShared
 	}

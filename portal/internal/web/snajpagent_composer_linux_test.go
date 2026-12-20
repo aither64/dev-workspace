@@ -191,6 +191,10 @@ func TestProtectedSteerHTTPFinishedTurn(t *testing.T) {
 	})
 }
 
+func TestProtectedDirectHTTPBecomesSteer(t *testing.T) {
+	testProtectedComposerHTTP(t, "steer", "steering_added", "steer current work", "original", "direct-active")
+}
+
 func TestProtectedComposerHTTPDuringActivity(t *testing.T) {
 	for _, writer := range []string{"original", "paired"} {
 		t.Run(writer, func(t *testing.T) {
@@ -627,6 +631,9 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 	}
 	installed.ManagedSessionV1 = true
 	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
+	if overlapWriter == "original" {
+		installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot, Check: installed.CheckOperator}
+	}
 	landing := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
 	f.grant, _ = f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
 	if landing.Code != http.StatusOK || f.grant == nil || !strings.Contains(landing.Body.String(), "data-protected-composer") {
@@ -647,6 +654,7 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 	var nativeID string
 	var connections []<-chan error
 	var run func(*initialInputWirePeer) error
+	directConnect := f.native.connect
 	await := func(phase string, response *protectedHistoryResponse) {
 		t.Helper()
 		if err := <-f.done; err != nil {
@@ -702,6 +710,21 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		client, err := sessionview.Dial(ctx, socket, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
 		return client, func(ctx context.Context) error { return ctx.Err() }, err
 	}
+	attempt := "f3a5e166-6ead-48f0-bc21-ff1996977b20"
+	if recovery == "direct-active" {
+		frontier := f.newestFrontier(t, scope)
+		pin := f.native.pin
+		f.native.pin = func(context.Context, string, string, ownerlaunch.Owner, string) (snajpagentDirectPin, error) {
+			return snajpagentDirectPin{}, errSnajpagentDirectActivePin
+		}
+		reply := f.post(t, scope, frontier, directHTTPMessage(attempt, text, false), nil, nil)
+		f.native.pin = pin
+		if reply.Code != http.StatusServiceUnavailable || !strings.Contains(reply.Body.String(), `"notSent":true`) ||
+			!strings.Contains(reply.Body.String(), `"retryable":true`) || !strings.Contains(reply.Body.String(), `"code":"message_not_sent"`) ||
+			reply.Header().Get(snajpagentSendRenewalHeader) != "1" || f.connects.Load() != 0 {
+			t.Fatalf("Direct active-pin refusal = %d %v %s", reply.Code, reply.Header(), reply.Body)
+		}
+	}
 	var selector, initialSteer string
 	if isMode {
 		run = (*initialInputWirePeer).closed
@@ -742,7 +765,6 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		selector = queue[0].ID
 	}
 	seq++ // The selector outlives streaming W when the action target still matches.
-	attempt := "f3a5e166-6ead-48f0-bc21-ff1996977b20"
 	requestCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	post := func(retry bool) *protectedHistoryResponse {
@@ -790,11 +812,16 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		refused := post(false)
 		await("finished turn", refused)
 		status, code, notSent := http.StatusServiceUnavailable, "message_not_sent", true
+		var renew string
 		if recovery == "malformed-idle" {
 			status, code, notSent = http.StatusConflict, "message_delivery_unknown", false
+		} else {
+			renew = "1"
 		}
 		if refused.Code != status || !strings.Contains(refused.Body.String(), fmt.Sprintf(`"code":%q`, code)) ||
-			!strings.Contains(refused.Body.String(), fmt.Sprintf(`"notSent":%t`, notSent)) || strings.Contains(refused.Body.String(), `"retryable":true`) ||
+			!strings.Contains(refused.Body.String(), fmt.Sprintf(`"notSent":%t`, notSent)) ||
+			strings.Contains(refused.Body.String(), `"retryable":true`) != (renew != "") ||
+			refused.Header().Get(snajpagentSendRenewalHeader) != renew ||
 			refused.Header().Get("X-Workspace-Controller-Busy") != "" {
 			t.Fatalf("finished turn was not a definite refusal: %d %s", refused.Code, refused.Body)
 		}
@@ -810,8 +837,44 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 			return nil
 		})
 		lookup := post(true)
-		if lookup.Code != http.StatusConflict || !strings.Contains(lookup.Body.String(), `"code":"message_delivery_unknown"`) || f.connects.Load() != 2 {
+		if lookup.Code != http.StatusConflict || !strings.Contains(lookup.Body.String(), `"code":"message_delivery_unknown"`) ||
+			lookup.Header().Get(snajpagentSendRenewalHeader) != "" || f.connects.Load() != 2 {
 			t.Fatalf("missing original receipt was not lookup-only: %d %s", lookup.Code, lookup.Body)
+		}
+		if overlapWriter == "original" {
+			// Newest supplies the fresh idle offer for the same owner.
+			services.direct.connect = directConnect
+			frontier := f.newestFrontier(t, scope)
+			wire := f.directFixture(text)
+			f.peer = func(w *initialInputWirePeer) error {
+				proved, err := wire.acceptWebSubmit(w)
+				if err != nil {
+					return err
+				}
+				if err := w.reply(proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			accepted := f.post(t, scope, frontier, directHTTPMessage(attempt, text, false), nil, nil)
+			await("renewed Direct", accepted)
+			var receipt backend.SendReceipt
+			if accepted.Code != http.StatusAccepted || json.Unmarshal(accepted.Body.Bytes(), &receipt) != nil ||
+				receipt.ClientUserMessageID != attempt || receipt.Steered || receipt.TurnID != "" ||
+				accepted.Header().Get(snajpagentInputEventHeader) != fmt.Sprintf("event/%d/input_received", wire.intent.Frontier.Sequence+1) ||
+				accepted.Header().Get(snajpagentSendRenewalHeader) != "" ||
+				f.connects.Load() != 3 {
+				t.Fatalf("renewed Direct = %d %v %s", accepted.Code, accepted.Header(), accepted.Body)
+			}
+			key := wire.key()
+			key.ExternalID = attempt
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				row, err := store.Load(t.Context(), key)
+				if err != nil || row.InputProof.State != inputdelivery.ManagedProofAccepted {
+					return fmt.Errorf("renewed Direct did not retain acceptance: %v", err)
+				}
+				return requireSnajpagentComposerKeyMiss(t.Context(), store, key)
+			})
 		}
 		return
 	}
@@ -834,11 +897,15 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		busy := post(false)
 		await("controller busy", busy)
 		if busy.Code != http.StatusServiceUnavailable || !strings.Contains(busy.Body.String(), "message_not_sent") ||
-			busy.Header().Get("X-Workspace-Controller-Busy") != "1" {
+			busy.Header().Get("X-Workspace-Controller-Busy") != "1" ||
+			busy.Header().Get(snajpagentSendRenewalHeader) != "" {
 			t.Fatalf("confirmed Composer contention = %d %v %s", busy.Code, busy.Header(), busy.Body)
 		}
 		staleContacts++
 	case "steer":
+		if recovery == "direct-active" {
+			break
+		}
 		saved := turn
 		turn = strings.Repeat("d", 32)
 		run = (*initialInputWirePeer).closed
@@ -848,7 +915,21 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 			stale.Header().Get("X-Workspace-Controller-Busy") != "" {
 			t.Fatalf("stale steer was not fenced: %d %s", stale.Code, stale.Body)
 		}
-		turn = saved
+		if overlapWriter == "original" {
+			if stale.Header().Get(snajpagentSendRenewalHeader) != "1" {
+				t.Fatal("rolled Steer offer did not qualify for renewal")
+			}
+			activity := f.mountedRequest(t, base+"activity", scope, nil)
+			await("new active turn", activity)
+			current := activity.Header().Get(snajpagentSteerFrontierHeader)
+			if activity.Code != http.StatusOK || !messageDigestPattern.MatchString(current) || current == selector {
+				t.Fatalf("rolled Steer offer was not refreshed: %d", activity.Code)
+			}
+			selector = current
+			staleContacts++
+		} else {
+			turn = saved
+		}
 		staleContacts++
 	case "edit":
 		textSequence++
@@ -934,6 +1015,8 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		// Simulate the original socket closing immediately after native issue
 		// or after the initial Pending frame has reached the portal.
 		switch recovery {
+		case "direct-active":
+			return w.reply(terminal(sessionview.Committed))
 		case "canceled-http":
 			cancel()
 			return nil
@@ -954,7 +1037,7 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 			awaitInitialInputPeer(t, done)
 		}
 	}
-	settled := recovery == "lost-dispatch" || recovery == "lost-pending" || recovery == "canceled-http"
+	settled := recovery == "direct-active" || recovery == "lost-dispatch" || recovery == "lost-pending" || recovery == "canceled-http"
 	if recovery == "canceled-http" {
 		if lost.Body.Len() != 0 {
 			t.Fatalf("published to a canceled request: %d %s", lost.Code, lost.Body)
@@ -965,7 +1048,8 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 			receipt.ClientUserMessageID != attempt || !receipt.Steered || receipt.TurnID != turn {
 			t.Fatalf("original Send did not settle: %d %s", lost.Code, lost.Body)
 		}
-	} else if lost.Code != http.StatusConflict || !strings.Contains(lost.Body.String(), "message_delivery_unknown") {
+	} else if lost.Code != http.StatusConflict || !strings.Contains(lost.Body.String(), "message_delivery_unknown") ||
+		lost.Header().Get(snajpagentSendRenewalHeader) != "" {
 		t.Fatalf("lost initial response = %d %s", lost.Code, lost.Body)
 	}
 	wantInputEvent := ""
@@ -976,7 +1060,10 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter,
 		t.Fatalf("composer Send event anchor = %q, want %q", got, wantInputEvent)
 	}
 	if action == "steer" {
-		if len(fresh) != 2 {
+		if recovery == "direct-active" && len(fresh) != 1 {
+			t.Fatalf("expected one renewed Steer dispatch, got %d connections", len(fresh))
+		}
+		if recovery != "direct-active" && len(fresh) != 2 {
 			t.Fatalf("expected one dispatch and one passive connection, got %d", len(fresh))
 		}
 		staleContacts++ // The existing Check delivery assertion counts this lookup.
