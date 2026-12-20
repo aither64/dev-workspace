@@ -318,7 +318,10 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		return zero, err
 	}
 	if issue.waitForTimer != nil {
-		if err := issue.waitForTimer(ctx, pin, issue.store); err != nil {
+		if err := issue.waitForTimer(ctx, client, pin, issue.store); err != nil {
+			return zero, err
+		}
+		if err := checkAction(ctx); err != nil {
 			return zero, err
 		}
 	}

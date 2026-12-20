@@ -10,6 +10,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
 var (
@@ -81,9 +82,22 @@ func verifySnajpagentFutureTimerForSend(ctx context.Context, verify func(context
 	return due, err
 }
 
-func (op *snajpagentWebDirect) waitForProvedTimer(ctx context.Context, pin snajpagentDirectPin, store *inputdelivery.ManagedStore) error {
+func (op *snajpagentWebDirect) waitForProvedTimer(ctx context.Context, client *sessionview.Client,
+	pin snajpagentDirectPin, store *inputdelivery.ManagedStore,
+) error {
 	bound := history.Watermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
 	return op.waitDirectForTimer(bound, func() (time.Time, error) {
+		installed := op.server.config.SnajpagentNew
+		if originalSnajpagentPreviousPrimary(installed, op.lead.custody) && op.server.snajpagentTimerLeadScope(op.lead) &&
+			client.Supports(sessionview.SnapshotReadyCapability) {
+			// The original writer's positive answer excludes both timer
+			// stores at the exact cut, including with a blocked goal.
+			proved, err := snajpagentDirectSnapshotExcludesTimers(ctx, client, sessionview.DirectWatermark(bound),
+				pin.initial.ActiveGoals.GoalSetRevision)
+			if proved || err != nil {
+				return time.Time{}, err
+			}
+		}
 		if observe := op.runtime.services.protected.direct.futureTimer; observe != nil {
 			return observe(ctx, pin, store)
 		}
@@ -96,6 +110,31 @@ func (op *snajpagentWebDirect) waitForProvedTimer(ctx context.Context, pin snajp
 		}
 		return op.server.proveSnajpagentFutureTimer(ctx, op.grant, op.lead, pinned, store, true)
 	})
+}
+
+func snajpagentDirectSnapshotExcludesTimers(ctx context.Context, client *sessionview.Client,
+	bound sessionview.DirectWatermark, goalRevision uint64,
+) (bool, error) {
+	wait, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	var err error
+	if goalRevision == 0 {
+		err = client.SnapshotReady(wait, bound)
+	} else {
+		err = client.GoalSnapshotReady(wait, bound, goalRevision)
+	}
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, sessionview.ErrUnsupported), errors.Is(err, sessionview.ErrSnapshotBusy),
+		errors.Is(err, sessionview.ErrSnapshotUnavailable), errors.Is(err, sessionview.ErrSnapshotConflict),
+		errors.Is(err, sessionview.ErrSnapshotInvalid):
+		return false, nil
+	default:
+		// Malformed replies and transport errors may have closed this
+		// client. Do not try to acquire control on an unproved connection.
+		return false, err
+	}
 }
 
 func (op *snajpagentWebDirect) waitDirectForTimer(bound history.Watermark, observe func() (time.Time, error)) error {

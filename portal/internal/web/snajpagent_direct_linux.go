@@ -97,7 +97,7 @@ type snajpagentDirectIssue struct {
 	readStop        func(context.Context, stop.Target, ownerlaunch.JournalSnapshot, string, sessionview.State) error
 	bindingRevision uint64
 	files           func(context.Context) (*uploads.UploadClaimProof, error)
-	waitForTimer    func(context.Context, snajpagentDirectPin, *inputdelivery.ManagedStore) error
+	waitForTimer    func(context.Context, *sessionview.Client, snajpagentDirectPin, *inputdelivery.ManagedStore) error
 	store           *inputdelivery.ManagedStore
 	renewableOffer  bool
 	allowRenewal    bool

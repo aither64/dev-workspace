@@ -11,10 +11,120 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
+
+func TestSnajpagentOriginalDirectTimerSnapshot(t *testing.T) {
+	for _, mode := range []string{"blocked_goal", "empty", "busy", "unavailable", "wrong_revision", "unsupported", "held", "resumed", "fresh_writer"} {
+		t.Run(mode, func(t *testing.T) {
+			owner := sessionview.Identity{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32)}
+			bound := history.Watermark{Sequence: 24, End: 1500, SHA256: planDigest("exact idle timer fixture")}
+			revision := uint64(17)
+			if mode == "empty" {
+				revision = 0
+			}
+			const previous = "/previous"
+			installed := &SnajpagentNewServices{
+				PairedWriter:              &SnajpagentPairedWriter{PackageRoot: "/current"},
+				PreviousPrimaryWriter:     &SnajpagentPairedWriter{PackageRoot: previous},
+				SupportsHistoryTimerWakes: func(string) bool { return true },
+			}
+			lead := &snajpagentHistoryLead{
+				binding: session.BackendBinding{State: "ready"},
+				receipt: snajpagentCreationReceipt{Request: snajpagentNewRequest{
+					Kind: "new", Team: &snajpagentNewTeam{}, Profile: providerconfig.Gateway,
+				}},
+				custody: sessionlaunch.LeadCustody{Phase: sessionlaunch.InputProved, Spec: sessionlaunch.Spec{
+					Descriptor: supervisor.Descriptor{AppStorePath: previous},
+					Worker: supervisor.WorkerRequest{
+						Action: supervisor.WorkerStart, FixedPrimarySelection: true, NativeTeamFallback: true,
+					},
+				}},
+			}
+			if mode == "resumed" {
+				lead.custody.Spec.Worker.Action = supervisor.WorkerResume
+			}
+			if mode == "fresh_writer" {
+				lead.custody.Spec.Descriptor.AppStorePath = "/current"
+			}
+			grant := &snajpagentHistoryGrant{}
+			if mode == "held" {
+				grant.directTimerWait.Store(&bound)
+			}
+			scans := 0
+			op := &snajpagentWebDirect{
+				server: &Server{config: Config{SnajpagentNew: installed}},
+				lead:   lead,
+				grant:  grant,
+				runtime: &snajpagentHistoryRuntime{services: SnajpagentHistoryServices{protected: &snajpagentProtectedHistoryServices{
+					direct: &snajpagentDirectNative{futureTimer: func(context.Context, snajpagentDirectPin, *inputdelivery.ManagedStore) (time.Time, error) {
+						scans++
+						return time.UnixMilli(1900000000000), nil
+					}},
+				}}},
+			}
+			pin := snajpagentDirectPin{
+				snapshot: ownerlaunch.JournalSnapshot{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256},
+				initial:  sessionview.State{ActiveGoals: sessionview.ActiveGoals{Owner: owner, GoalSetRevision: revision}},
+			}
+			socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+				features := []string{"observe", sessionview.GoalReadCapability, sessionview.GoalMutateCapability, sessionview.GoalPolicyCapability}
+				if mode != "unsupported" {
+					features = append(features, sessionview.SnapshotReadyCapability)
+				}
+				if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
+					"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID, "features": features,
+				}); err != nil {
+					return err
+				}
+				if mode == "unsupported" || mode == "held" || mode == "resumed" || mode == "fresh_writer" {
+					return w.closed()
+				}
+				watermark := initialInputFrame{"seq": bound.Sequence, "end": bound.End, "sha256": bound.SHA256}
+				request := initialInputFrame{"type": "snapshot_ready", "session": owner.SessionID, "instance": owner.InstanceID, "watermark": watermark}
+				reply := initialInputFrame{"type": "snapshot_ready", "status": "ok", "session": owner.SessionID, "instance": owner.InstanceID, "watermark": watermark}
+				if revision != 0 {
+					request["goal_set_revision"], reply["goal_set_revision"] = revision, revision
+				}
+				switch mode {
+				case "busy", "unavailable":
+					reply = initialInputFrame{"type": "snapshot_ready", "status": mode}
+				case "wrong_revision":
+					reply["goal_set_revision"] = revision + 1
+				}
+				if err := w.exchange(request, reply); err != nil {
+					return err
+				}
+				return w.closed()
+			})
+			client, err := sessionview.Dial(t.Context(), socket, owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = op.waitForProvedTimer(t.Context(), client, pin, nil)
+			_ = client.Close()
+			awaitInitialInputPeer(t, done)
+			want, wantScans := error(nil), 0
+			switch mode {
+			case "held":
+				want = errSnajpagentDirectTimerWaiting
+			case "busy", "unavailable", "unsupported", "resumed", "fresh_writer":
+				want, wantScans = errSnajpagentDirectTimerWaiting, 1
+			case "wrong_revision":
+				want = sessionview.ErrProtocol
+			}
+			if !errors.Is(err, want) || scans != wantScans {
+				t.Fatalf("timer path = %v, historical scans = %d", err, scans)
+			}
+		})
+	}
+}
 
 func TestSnajpagentDirectTimerQueryUsesFullBudget(t *testing.T) {
 	bound := history.Watermark{Sequence: 10, End: 100}
