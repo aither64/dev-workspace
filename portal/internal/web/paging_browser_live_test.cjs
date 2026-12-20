@@ -2985,8 +2985,8 @@ async function checkProtectedSendDeparture(page, baseURL, slug, scenario) {
   const threadId = "a".repeat(32), frontier = "b".repeat(64), steer = "c".repeat(64), turn = "d".repeat(32);
   const firstText = "Keep the admitted Send", secondText = "Keep the queued Send", draftText = "Keep the later draft";
   const calls = [], rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier input"}];
-  const activeSteer = scenario === "send-departure-pinned";
-  const visibility = scenario === "send-departure-hidden";
+  const activeSteer = scenario.startsWith("send-departure-pinned");
+  const visibility = scenario.endsWith("-hidden");
   const navigate = scenario === "send-departure-navigate";
   let offer = frontier, steerOffer = activeSteer ? steer : "", reads = 0;
   let holdReturn;
@@ -3065,7 +3065,7 @@ async function checkProtectedSendDeparture(page, baseURL, slug, scenario) {
   } else {
     await page.getByRole("tab", {name: "Handoff", exact: true}).click();
   }
-  assert.deepEqual(await aborts(), [activeSteer], "only an eligible fresh transport survives leaving Conversation");
+  assert.deepEqual(await aborts(), [false], "the eligible fresh transport survives leaving Conversation");
   const readCount = reads;
   await page.evaluate(() => dispatchEvent(new Event("online")));
   assert.equal(reads, readCount, "inactive Conversation cannot start new reads");
@@ -3120,8 +3120,9 @@ async function checkProtectedSendDeparture(page, baseURL, slug, scenario) {
     return;
   }
 
+  const itemId = activeSteer ? "event/15/steering_added" : "event/15/input_received";
   if (visibility || activeSteer) {
-    acceptReply(first, "event/15/input_received");
+    acceptReply(first, itemId);
     await expect.poll(() => page.evaluate(() => window.fixtureSendFetches[0].done)).toBe(true);
     assert.equal(calls.length, 1, "inactive Conversation cannot issue, check, or advance the queue");
     assert.equal(reads, readCount, "completing a hidden POST did not trigger a conversation refresh");
@@ -3151,12 +3152,12 @@ async function checkProtectedSendDeparture(page, baseURL, slug, scenario) {
   await expect(draft).toHaveValue(draftText);
   if (activeSteer) {
     assert.equal(first.body.delivery, "steer");
-    acceptReply(lookup, "event/15/steering_added");
+    assert.equal(first.selection, steer);
+    acceptReply(lookup, itemId);
     await expect(card(firstText)).toHaveAttribute("data-receipt-state", "accepted");
     assert.equal(calls.filter(call => !call.body.retry).length, 1);
     return;
   }
-  const itemId = "event/15/input_received";
   rows.push({itemId, kind: "userMessage", text: firstText});
   acceptReply(lookup, itemId);
   await expect(transcript).toHaveText(["Earlier input", firstText]);
@@ -6069,7 +6070,7 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     await checkProtectedBrowserReturn(baseURL, protectedSlug, process.env.FIREFOX_BINARY);
     return;
   }
-  const nativeVisibility = ["timer-wake-send", "send-departure-hidden"].includes(process.argv[4]);
+  const nativeVisibility = ["timer-wake-send", "send-departure-hidden", "send-departure-pinned-hidden"].includes(process.argv[4]);
   const browser = nativeVisibility ? await firefox.launch({headless: true,
     ...(process.env.FIREFOX_BINARY ? {channel: "moz-firefox", executablePath: process.env.FIREFOX_BINARY} : {}),
     firefoxUserPrefs: {"focusmanager.testmode": false, "browser.link.open_newwindow": 3, "browser.link.open_newwindow.restriction": 0},

@@ -264,7 +264,8 @@ func TestProtectedComposerBrowser(t *testing.T) {
 		"timer-wake-send", "timer-wake-send-drop", "timer-wake-pinned",
 		"layout-loading", "layout-queue-wait", "layout-queue-receipt-first", "layout-queue-history-first",
 		"layout-browser-return", "layout-queue-return",
-		"send-departure-hidden", "send-departure-section", "send-departure-navigate", "send-departure-pinned",
+		"send-departure-hidden", "send-departure-section", "send-departure-navigate",
+		"send-departure-pinned", "send-departure-pinned-hidden",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			if scenario == "layout-browser-return" && os.Getenv("FIREFOX_BINARY") == "" {

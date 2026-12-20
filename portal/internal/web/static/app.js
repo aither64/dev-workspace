@@ -3165,8 +3165,7 @@
         const submitted = original.plan ? client.implementPlan(original, retry, read.signal) :
           original.action ? client.mutateQueue(original, retry, read.signal) : client.message(request, retry, read.signal, lookup?.renewal);
         operation.finishWhenHidden = !read.signal.aborted && !retry && canRenew() && !original.ordinary &&
-          Boolean(restoreWaiting) && Boolean(original.owner) &&
-          automaticAttempt(state, original) && (!original.delivery || original.unbound === true);
+          Boolean(restoreWaiting) && Boolean(original.owner) && automaticAttempt(state, original);
         const receipt = await Promise.race([submitted, aborted]);
         if (!current() || read.signal.aborted) return;
         const ordinaryEvent = receipt?.[protectedOrdinaryEvent];
