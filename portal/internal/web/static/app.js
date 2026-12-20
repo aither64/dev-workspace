@@ -5114,13 +5114,21 @@
     const roomCurrent = () => currentHistoryScope() && showRoom() && roomBound();
     const communicationBound = () => communicationScope && communicationScope === communicationPanel.dataset.communicationScope;
     const discardRoom = () => { roomPage = null; roomRows = []; roomStatus = ""; };
+    const roomUnavailable = "The team room is unavailable.";
+    const withdrawRoomPage = () => {
+      if (!roomPage) return;
+      discardRoom();
+      renderRows(new Set(), false);
+      renderHistoryControls();
+      sourceWarning();
+    };
     const sourceWarning = () => {
       if (!sourceNotice) return;
       const sessionNotice = sessionRead === "failed" ? "Couldn’t load session messages." :
         sessionRead === "loaded" && !sessionRows.length ? "No session messages." : "";
       const text = filter === "sessions" && showSessions() ? sessionNotice :
         showRoom() && (roomGeneration || filter === "team") ?
-          roomStatus || (!roomBound() ? "The team room is unavailable." : "") : "";
+          roomStatus || (!roomBound() ? roomUnavailable : "") : "";
       if (sourceNotice.textContent !== text) sourceNotice.textContent = text;
       sourceNotice.hidden = !text;
     };
@@ -5143,6 +5151,7 @@
           if (routes.length !== 1 || !routes[0].token || !status.boundary) throw new Error();
           if (attempt === 0) {
             route = routes[0].token;
+            if (roomPage && roomPage.route !== route) withdrawRoomPage();
             before = olderPage && roomPage?.route === route ? roomPage.before : 0;
           } else if (routes[0].token !== route) throw new Error();
           boundary = status.boundary;
@@ -5152,11 +5161,19 @@
           } catch (error) {
             if (!current()) return;
             read.signal.throwIfAborted();
-            if (error.status !== 409 || error.code !== "irc_boundary_stale") throw error;
-            // A second race may keep only the current route's already proved
-            // rows. Never carry the signed boundary into the next read.
+            const stale = error.status === 409 && error.code === "irc_boundary_stale";
+            const mayRecover = error.status === 409 && !error.code ||
+              [502, 503, 504].includes(error.status) || error.name === "TypeError";
+            if (!stale && !mayRecover) throw error;
+            // Only a proved boundary advance can retain a page and its
+            // Older position. An ambiguous refusal gets one fresh Newest
+            // read on the same route, under this request's existing deadline.
+            if (!stale) {
+              withdrawRoomPage();
+              before = 0;
+            }
             if (attempt === 1) {
-              if (roomPage?.route === route) return;
+              if (stale && roomPage?.route === route) return;
               throw error;
             }
           }
@@ -5175,7 +5192,7 @@
         const continuing = sameRoom && !interrupted && (roomPage.stream !== "" || !roomRows.length);
         const incomplete = "Message or tool history is incomplete.";
         if (before && !continuing) {
-          roomPage.before = 0;
+          withdrawRoomPage();
           roomStatus = incomplete;
           return;
         }
@@ -5217,7 +5234,7 @@
       } catch (_) {
         if (!current()) return;
         discardRoom();
-        roomStatus = "The team room is unavailable.";
+        roomStatus = roomUnavailable;
         renderRows(new Set(), false);
       } finally {
         read.finish();

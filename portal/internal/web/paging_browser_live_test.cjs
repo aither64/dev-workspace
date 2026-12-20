@@ -1795,7 +1795,8 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   const history = {threadId, entries, status: "idle", hasOlder: false, olderCursor: null};
   const errors = [], irc = [];
   let reads = 0, sessionReads = 0, roomSequence = 40, roomMode = "", deny = false, sessionMode = "rows", pending;
-  let roomRaces = 0, afterRoomRace, holdRoomRead;
+  let roomRaces = 0, genericRoomRefusals = 0, authorizationLost = false, wrongRoomBoundary = false;
+  let afterRoomRace, holdRoomRead;
   page.setDefaultTimeout(5000);
   await page.clock.install();
   page.on("pageerror", error => errors.push(error.message));
@@ -1817,6 +1818,14 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
     assert.equal(input.irc.generation, generation);
     assert.notEqual(input.irc.route, "private");
     irc.push(input);
+    if (input.action === "irc-read" && authorizationLost) {
+      return route.fulfill({status: 403, json: {error: "Denied"}});
+    }
+    if (input.action === "irc-read" && genericRoomRefusals > 0) {
+      genericRoomRefusals--;
+      return route.continue({headers: {...request.headers(), "X-Fixture-IRC-Sequence": String(roomSequence),
+        "X-Fixture-IRC-Mode": "denied"}});
+    }
     const mode = roomMode;
     if (input.action === "irc-read" && roomRaces > 0) {
       roomRaces--;
@@ -1824,6 +1833,10 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
       if (afterRoomRace) { roomMode = afterRoomRace; afterRoomRace = null; }
     }
     const headers = {...request.headers(), "X-Fixture-IRC-Sequence": String(roomSequence), "X-Fixture-IRC-Mode": mode};
+    if (input.action === "irc-read" && wrongRoomBoundary) {
+      const response = await route.fetch({headers});
+      return route.fulfill({response, json: {...await response.json(), boundary: "0".repeat(64)}});
+    }
     if (input.action === "irc-read" && holdRoomRead) {
       const held = holdRoomRead;
       holdRoomRead = null;
@@ -2062,14 +2075,53 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   assert.notEqual(replacement.route, atStart.route);
   await expect(rows).toHaveCount(10);
   await expect(sourceNotice).toBeHidden();
+  // Reproduce joined status followed by the installed generic 409. Hold
+  // the fresh signed read long enough to check the intermediate UI.
+  genericRoomRefusals = 1;
+  const recovering = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
+  holdRoomRead = recovering;
+  const recoveryStart = irc.length;
+  const recoveredRead = roomRead(0, refreshRoom);
+  try {
+    assert.equal((await recovering.ready.promise).rows.length, 10);
+    assert.deepEqual(irc.slice(recoveryStart).map(input => input.action), ["irc-status", "irc-read", "irc-status", "irc-read"]);
+    assert.equal(irc[recoveryStart + 1].irc.route, irc[recoveryStart + 3].irc.route);
+    await expect(sourceNotice).toBeHidden();
+    await expect(rows).toHaveCount(0);
+    await expect(older).toBeHidden();
+  } finally { recovering.release.resolve(); }
+  await recoveredRead;
+  await expect(rows).toHaveCount(10);
+  await expect(sourceNotice).toBeHidden();
+
   roomMode = "denied";
   const deniedRead = irc.length;
   const generic = await roomResponse(0, 409, refreshRoom);
   assert.deepEqual(await generic.json(), {error: "Team roster is unavailable."});
   await expect(rows).toHaveCount(0);
   await expect(sourceNotice).toHaveText("The team room is unavailable.");
-  assert.deepEqual(irc.slice(deniedRead).map(input => input.action), ["irc-status", "irc-read"]);
+  assert.deepEqual(irc.slice(deniedRead).map(input => input.action), ["irc-status", "irc-read", "irc-status", "irc-read"]);
   roomMode = "";
+  await roomRead(0, refreshRoom);
+  await expect(rows).toHaveCount(10);
+
+  authorizationLost = true;
+  const lostRead = irc.length;
+  await roomResponse(0, 403, refreshRoom);
+  await expect(rows).toHaveCount(0);
+  await expect(sourceNotice).toHaveText("The team room is unavailable.");
+  assert.deepEqual(irc.slice(lostRead).map(input => input.action), ["irc-status", "irc-read"]);
+  authorizationLost = false;
+  await roomRead(0, refreshRoom);
+  await expect(rows).toHaveCount(10);
+
+  wrongRoomBoundary = true;
+  const crossedRead = irc.length;
+  await roomResponse(0, 200, refreshRoom);
+  await expect(rows).toHaveCount(0);
+  await expect(sourceNotice).toHaveText("The team room is unavailable.");
+  assert.deepEqual(irc.slice(crossedRead).map(input => input.action), ["irc-status", "irc-read"]);
+  wrongRoomBoundary = false;
   await roomRead(0, refreshRoom);
   await expect(rows).toHaveCount(10);
 
