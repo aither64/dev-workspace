@@ -1140,15 +1140,28 @@
             snapshot?.waitReason === "userInput" ? "Answer needed" : "Waiting (reason unknown)";
     return {label, detail: activityWaitLabel(snapshot)};
   };
-  const activityStatusPresentation = (snapshot, active, team = {}, backendLabel = "Codex") => {
+  const scheduledWakePresentation = (snapshot, now, freshUntil) => {
+    const observed = snapshot?.observedAtMs, due = snapshot?.waitUntilMs;
+    if (snapshot?.currentState !== "idle" || snapshot.stale || !Number.isSafeInteger(observed) || observed <= 0 ||
+        !Number.isSafeInteger(due) || due <= Math.max(now, observed) || now >= freshUntil) return null;
+    const wake = new Date(due), today = new Date(now);
+    if (!Number.isFinite(wake.getTime())) return null;
+    const time = {hour: "numeric", minute: "2-digit", second: "2-digit"};
+    const dateTime = {...time, month: "short", day: "numeric"};
+    if (wake.getFullYear() !== today.getFullYear()) dateTime.year = "numeric";
+    const when = wake.toDateString() === today.toDateString() ?
+      wake.toLocaleTimeString(undefined, time) : wake.toLocaleString(undefined, dateTime);
+    return {label: `Wakes at ${when}`, expiresAt: Math.min(due, freshUntil)};
+  };
+  const activityStatusPresentation = (snapshot, active, team = {}, backendLabel = "Codex", wake = null) => {
     const state = snapshot?.currentState;
     if (snapshot?.stale) return {label: "Activity unavailable", detail: "Activity update unavailable."};
     const otherWork = team.present && (state === "waiting" || state === "idle" && !active) ?
       team.stale ? {label: "Team status unavailable", detail: "Team activity update unavailable."} :
         {label: team.label, detail: team.text} : null;
-    if (state === "idle" && !active) return otherWork || activityWaitPresentation(snapshot);
-    if (state === "waiting") {
-      const wait = activityWaitPresentation(snapshot);
+    if (state === "idle" && !active && !wake) return otherWork || activityWaitPresentation(snapshot);
+    if (wake || state === "waiting") {
+      const wait = wake ? {label: "Sleeping", detail: `Sleeping · ${wake.label}`} : activityWaitPresentation(snapshot);
       return {label: [wait.label, otherWork?.label].filter(Boolean).join(" · "),
         detail: [wait.detail, otherWork?.detail].filter(Boolean).join(" · ")};
     }
@@ -1252,11 +1265,12 @@
     return {activity, sent: snapshot.sentMessages ?? "-", received: snapshot.receivedMessages ?? "-",
       tools: snapshot.totalToolCalls ?? "-", working: view.working, waiting: view.waiting, idle: view.idle, partial, detail};
   };
-  const renderTeamActivityRow = (element, row, options) => {
+  const renderTeamActivityRow = (element, row, {wake, ...options} = {}) => {
     const view = teamActivityPresentation(row, options);
     element.querySelectorAll("[data-team-metric]").forEach(cell => {
-      cell.textContent = view[cell.dataset.teamMetric];
-      cell.title = view.detail;
+      const activity = wake && cell.dataset.teamMetric === "activity";
+      cell.textContent = activity ? `Sleeping · ${wake.label}` : view[cell.dataset.teamMetric];
+      cell.title = activity ? cell.textContent : view.detail;
     });
     const coverage = element.querySelector(".team-coverage");
     if (coverage) {
@@ -1266,17 +1280,20 @@
       coverage.setAttribute("aria-label", view.detail);
     }
   };
-  const teamWorkPresentation = (rows, focusedAddress = "lead", now = Date.now()) => {
+  const teamWorkPresentation = (rows, focusedAddress = "lead", now = Date.now(), wakes) => {
     const members = rows.filter(row => {
       if (row.address === focusedAddress || row.state !== "ready" || !row.snapshot) return false;
       const snapshot = row.snapshot;
-      return snapshot.currentState === "working" ||
+      return wakes?.has(row.address) || snapshot.currentState === "working" ||
         snapshot.currentState === "waiting" && ["sleep", "subagents"].includes(snapshot.waitReason) ||
         snapshot.currentState === "unclassified" && snapshot.latestTurnStatus === "inProgress";
-    }).sort((left, right) => left.address === "lead" ? -1 : right.address === "lead" ? 1 :
-      left.address.localeCompare(right.address, "en", {numeric: true}));
+    }).sort((left, right) => Number(wakes?.has(left.address) ?? false) - Number(wakes?.has(right.address) ?? false) ||
+      (left.address === "lead" ? -1 : right.address === "lead" ? 1 :
+      left.address.localeCompare(right.address, "en", {numeric: true})));
     const labels = members.slice(0, 3).map(row => {
       const snapshot = row.snapshot;
+      const wake = wakes?.get(row.address);
+      if (wake) return `${row.address} (sleeping · ${wake.label})`;
       const state = snapshot.currentState === "unclassified" ? "turn in progress" :
         snapshot.waitReason === "sleep" ? "sleeping" : snapshot.waitReason === "subagents" ? "waiting for team" : "";
       return `${row.address}${state ? ` (${state})` : ""}`;
@@ -1284,6 +1301,8 @@
     if (members.length > 3) labels.push(`and ${members.length - 3} ${members.length === 4 ? "other" : "others"}`);
     const compact = members.slice(0, 3).map(row => {
       const snapshot = row.snapshot;
+      const wake = wakes?.get(row.address);
+      if (wake) return `${row.address} sleeping · ${wake.label}`;
       const state = snapshot.currentState === "unclassified" ? "in progress" :
         snapshot.currentState === "working" ? "working" :
           snapshot.waitReason === "sleep" ? "sleeping (auto)" : "waiting for team (auto)";
@@ -1293,7 +1312,8 @@
     if (members.length > 3) compact.push(`+${members.length - 3}`);
     const stale = members.some(row => row.snapshot.stale || !Number.isFinite(row.snapshot.observedAtMs) || row.snapshot.observedAtMs <= 0 ||
       now - row.snapshot.observedAtMs > 15_000);
-    return {members, stale, label: compact.join("; "), text: members.length ? `Other team members are working: ${labels.join(", ")}.` : ""};
+    const detail = wakes?.size ? "Other team members" : "Other team members are working";
+    return {members, stale, label: compact.join("; "), text: members.length ? `${detail}: ${labels.join(", ")}.` : ""};
   };
 
   // A read may settle after abort (for example from a cache or test transport).
@@ -4193,11 +4213,22 @@
     });
     const reads = createReadScope();
     let statsRead = null, timer = null, expiryTimer = null, displayed = null;
-    const render = members => {
+    const render = (members, receivedAt) => {
       const rows = new Map(members.map(row => [row.address, row]));
+      const now = Date.now();
+      let wakeExpiry = Infinity;
       panel.querySelectorAll("[data-team-stats]").forEach(element => {
-        renderTeamActivityRow(element, rows.get(element.dataset.teamStats) || {}, {neutralMissing: true});
+        const row = rows.get(element.dataset.teamStats) || {};
+        const wake = receivedAt && row.state === "ready" && !row.error && !row.snapshot ?
+          scheduledWakePresentation(row.observed, now,
+            Math.min(row.observed?.observedAtMs, receivedAt) + assets.refreshPolicy.activityIdleFreshMs) : null;
+        if (wake) wakeExpiry = Math.min(wakeExpiry, wake.expiresAt);
+        renderTeamActivityRow(element, row, {neutralMissing: true, wake});
       });
+      if (Number.isFinite(wakeExpiry)) expiryTimer = browser.setTimeout(() => {
+        if (!sameBinding()) { displayed = null; render([]); return; }
+        render(displayed.members, currentScope() ? receivedAt : undefined);
+      }, wakeExpiry - now);
     };
     const renderFailure = (clear) => {
       if (clear) { displayed = null; render([]); }
@@ -4252,8 +4283,8 @@
           renderFailure(true);
           return;
         }
-        render(result.members);
         displayed = {scope, roster, members: result.members, receivedAt: Date.now()};
+        render(result.members, displayed.receivedAt);
         updateRailCount(page, "team", "Team", {known: true, value: result.members.length});
       } catch (error) {
         if (!current()) return;
@@ -4404,9 +4435,14 @@
         const selected = focus();
         if (!active() || sampled !== selected) return null;
         const now = Date.now(), present = [...rows.values()].filter(row => now < row.expiresAt);
-        const team = teamWorkPresentation(present, selected.address, now);
+        const wakes = new Map();
+        for (const row of present) {
+          const wake = !row.error && scheduledWakePresentation(row.snapshot, now, row.expiresAt);
+          if (wake) wakes.set(row.address, wake);
+        }
+        const team = teamWorkPresentation(present, selected.address, now, wakes);
         return {...team, present: team.members.length > 0,
-          expiresIn: Math.min(...team.members.map(row => row.expiresAt - now))};
+          expiresIn: Math.min(...team.members.map(row => (wakes.get(row.address)?.expiresAt ?? row.expiresAt) - now))};
       },
     };
   };
@@ -4416,7 +4452,7 @@
     const badge = page.getElementById("codex-status");
     if (!renderWork || !badge) return null;
     const failure = "Couldn’t load activity";
-    let snapshot = null, attached = "", timer = null, failed = false;
+    let snapshot = null, attached = "", timer = null, failed = false, wakeFreshUntil = 0;
     const pause = () => { if (timer !== null) browser.clearTimeout(timer); timer = null; };
     const render = () => {
       pause();
@@ -4427,14 +4463,15 @@
       const budget = state === "idle" ? refreshPolicy.activityIdleFreshMs : refreshPolicy.activityActiveFreshMs;
       const age = snapshot ? Math.max(0, now - snapshot.observedAtMs) : Infinity;
       const fresh = !failed && age <= budget;
+      const wake = fresh ? scheduledWakePresentation(snapshot, now, wakeFreshUntil) : null;
       const status = state === "goals_active" ? {label: "Goals active", detail: "Goals active"} :
-        snapshot ? activityStatusPresentation(snapshot, active, {}, "Snajpagent") :
+        snapshot ? activityStatusPresentation(snapshot, active, {}, "Snajpagent", wake) :
           failed ? {label: failure, detail: failure} : {label: "Loading activity…", detail: "Loading activity…"};
       // The poll refreshes authority. This clock only displays the selected
       // scope's last verified timestamps, even when the next read is pending.
       const view = snapshot ? activityPresentation(snapshot, age, Infinity) : null;
-      const time = active && view?.turnElapsed ? `${view.turnElapsed} this turn` :
-        state === "idle" && view?.openWait ? `${view.openWait} idle` : "";
+      const time = wake?.label || (active && view?.turnElapsed ? `${view.turnElapsed} this turn` :
+        state === "idle" && view?.openWait ? `${view.openWait} idle` : "");
       const hasTotals = view && (snapshot.coverageComplete || snapshot.coverageStartMs > 0);
       const total = hasTotals ?
         `Working ${view.working} · Waiting ${view.waiting} · Idle ${view.idle}` +
@@ -4442,23 +4479,24 @@
         !snapshot && !failed ? "Loading timing…" : "";
       badge.textContent = failed ? failure : snapshot ? status.label : "Connecting";
       badge.classList.toggle("active", active && !failed);
-      badge.title = fresh && attached === "1" ? "Another client had input control at the last check." :
+      const badgeDetail = fresh && attached === "1" ? "Another client had input control at the last check." :
         fresh && attached === "0" ? "No other client had input control at the last check." : failed ? failure : status.detail;
+      badge.title = wake && badgeDetail !== status.detail ? `${status.detail} · ${badgeDetail}` : badgeDetail;
       const count = active && fresh && hasProtectedTurnCounts(snapshot) ? view.counts : "";
       const countTitle = count && snapshot[protectedTurnCounts] === "sampled" ? "Counts from the latest conversation update." : undefined;
       const team = ["idle", "waiting", "goals_active"].includes(state) ? peerWork?.() : null;
       let workStatus = status;
       if (team?.present) {
         const projected = activityStatusPresentation(
-          state === "goals_active" ? {...snapshot, currentState: "idle"} : snapshot, false, team, "Snajpagent");
+          state === "goals_active" ? {...snapshot, currentState: "idle"} : snapshot, false, team, "Snajpagent", wake);
         workStatus = state === "goals_active" ?
           {label: `${status.label} · ${projected.label}`, detail: `${status.detail} · ${projected.detail}`} : projected;
       }
       renderWork({status: workStatus, count, countTitle, time, total, totalTitle: snapshot?.coverageReason || "",
-        teamWork: team?.present, waiting: state === "waiting"});
-      const tick = time || hasTotals ? 1000 : Infinity;
+        teamWork: team?.present, waiting: state === "waiting" || Boolean(wake)});
+      const tick = time && !wake || hasTotals ? 1000 : Infinity;
       const expiry = fresh && (attached || count) ? budget - age + 1 : Infinity;
-      const delay = Math.min(tick, expiry, team?.expiresIn ?? Infinity);
+      const delay = Math.min(tick, expiry, team?.expiresIn ?? Infinity, wake ? wake.expiresAt - now : Infinity);
       if (Number.isFinite(delay)) timer = browser.setTimeout(render, delay);
       return fresh;
     };
@@ -4467,6 +4505,7 @@
       show(value, controller) {
         const proved = value && !value.stale && ["idle", "working", "waiting", "goals_active"].includes(value.currentState) &&
           Number.isSafeInteger(value.observedAtMs) && value.observedAtMs > 0;
+        wakeFreshUntil = proved ? Math.min(Date.now(), value.observedAtMs) + refreshPolicy.activityIdleFreshMs : 0;
         if (proved) {
           snapshot = value;
           attached = controller;
@@ -4482,7 +4521,7 @@
       },
       clear() {
         pause();
-        snapshot = null; attached = ""; failed = false;
+        snapshot = null; attached = ""; failed = false; wakeFreshUntil = 0;
         badge.textContent = "Connecting";
         badge.classList.remove("active");
         badge.removeAttribute("title");

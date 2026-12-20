@@ -2078,6 +2078,9 @@ the status row can name other ready team members with fresh working states.
 The selected conversation still supplies its badge, timer and Stop control.
 The portal omits a peer when its state is unavailable or stale.
 
+When Snajpagent confirms a scheduled wake, **Sleeping** shows the next wake time
+in your local time zone. The usual rules for **Send** and **Stop** still apply.
+
 The new-session form labels presets by size and role counts, such as
 `Full team (5): 1 lead, 1 architect, 2 implementers, 1 reviewer`. It also shows
 a copyable `dev-session start` command that tracks the selected name, team,
