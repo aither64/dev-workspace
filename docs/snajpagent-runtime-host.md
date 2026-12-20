@@ -332,6 +332,33 @@ command, Attach and lifecycle routing. Use the site's guarded reconnect and
 rollback procedure for this declaration. The `portal-serving install`,
 `restore` and `close-new` commands apply to the declarations described below.
 
+A selected viewer can enable automatic delivery for plain lead messages
+when its declaration has `freshManagedNew` and selects a primary with a
+previous writer. The enabled portal must be the sole delivery writer for
+the workspace. Use the site's guarded reconnect procedure and the same
+portal instance unit for both steps.
+
+1. To initialize the provisioned delivery store, set the instance override
+   temporarily to `Type=oneshot` and `Restart=no`. Clear the inherited
+   `ExecStart` and set it to the selected viewer's absolute
+   `bin/workspace-portal-serving`, with arguments
+   `run-selected-portal %i --initialize-snajpagent-intake`. Verify the
+   effective command, unit settings and selection after reload. Start the
+   unit in isolation and confirm a successful exit, a stopped unit with no
+   remaining process and no listening portal socket. Check the original
+   invocation before retrying an unconfirmed initialization.
+2. Restore the service type and restart policy. Set `ExecStart` to the same
+   selected wrapper with arguments `run-selected-portal %i --durable-snajpagent-send`.
+   After reload and the isolated start, check the selected executable,
+   serving socket peer and effective command. Compatible restarts keep the
+   enable option so the portal can pick up saved deliveries.
+
+Before reverting to a portal that is unaware of saved deliveries, close
+admission and settle outstanding deliveries on the enabled viewer. Drain
+HTTP requests and the worker under the site's guarded transition. Verify
+that zero deliveries remain outstanding under the stopped serving fence.
+Restore the compatible viewer if that check cannot be verified.
+
 Some retained Team leads lack a protected history record for a long turn. To
 display those turns, the paired reader needs independent evidence of the original
 login revision and running owner. Keep the owner and revision digests in the

@@ -2080,7 +2080,8 @@ module DevWorkspaceHost
       )
     end
 
-    def run_portal(argv, runtime_package: package_root, compatible_serving: false, cli_package: runtime_package)
+    def run_portal(argv, runtime_package: package_root, compatible_serving: false, cli_package: runtime_package,
+                   intake_mode: nil)
       entry = instance_argument(argv, 'run-portal')
       runtime = instance_runtime(entry)
       catalog = extension_catalog(runtime_package)
@@ -2118,6 +2119,10 @@ module DevWorkspaceHost
         arguments.concat(['--ssh-host', workspace.fetch('sshHost')])
       end
       arguments << '--compatible-serving' if compatible_serving
+      case intake_mode
+      when :initialize then arguments << '--initialize-snajpagent-intake'
+      when :enabled then arguments << '--durable-snajpagent-send'
+      end
       workspace.fetch('developmentClusterProviders').each do |provider_id|
         provider = catalog.cluster_providers.fetch(provider_id)
         arguments.concat([
@@ -2308,10 +2313,20 @@ module DevWorkspaceHost
 
     def run_selected_portal(argv)
       declaration, _, unit_file, unit_link = portal_serving_declaration(allow_paired_package: true, allow_primary_package: true)
-      selected, unit_file, unit_link = selected_portal_serving_pair(declaration, unit_file, unit_link)
-      unless argv == [declaration.fetch('workspaceName')] && File.symlink?(unit_link) &&
+      selected, unit_file, unit_link, previous_root = selected_portal_serving_pair(declaration, unit_file, unit_link)
+      workspace, *options = argv
+      unless workspace == declaration.fetch('workspaceName') && File.symlink?(unit_link) &&
              File.readlink(unit_link) == unit_file
         raise Error, 'portal serving selection is not installed for this workspace'
+      end
+      intake_mode = case options
+                    when [] then nil
+                    when ['--initialize-snajpagent-intake'] then :initialize
+                    when ['--durable-snajpagent-send'] then :enabled
+                    else raise Error, 'invalid selected portal serving options'
+                    end
+      if intake_mode && !(declaration['freshManagedNew'] && declaration.key?('primaryPackage') && previous_root)
+        raise Error, 'durable delivery requires a selected viewer with a primary and previous writer'
       end
       runtime = require_portal_serving_runtime!(declaration)
       if declaration['freshManagedNew']
@@ -2319,9 +2334,9 @@ module DevWorkspaceHost
           raise Error, 'paired managed session commands are not selected'
         end
         cli_package = declaration.fetch('primaryPackage') { declaration['useOwnWriter'] ? package_root : selected }
-        run_portal(argv, runtime_package: runtime, compatible_serving: true, cli_package:)
+        run_portal([workspace], runtime_package: runtime, compatible_serving: true, cli_package:, intake_mode:)
       else
-        run_portal(argv, runtime_package: runtime, compatible_serving: true)
+        run_portal([workspace], runtime_package: runtime, compatible_serving: true)
       end
     end
 

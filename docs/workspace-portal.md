@@ -774,9 +774,10 @@ refresh and has no effect on delivery.
 
 When the portal supports automatic delivery, it saves plain messages to the
 Snajpagent lead as soon as you choose **Send**. Once the portal has accepted
-your message, you can close the tab. Delivery continues in order, even after
-the portal restarts. Use **Drop message** to withdraw a message before the
-portal starts forwarding it.
+your message, you can close the tab. The portal forwards saved messages
+in order. If the portal restarts with delivery enabled, it continues sending
+queued messages. Use **Drop message** to withdraw a message before the portal
+starts forwarding it.
 
 For earlier clients and other Snajpagent actions, the tab keeps a preview
 until the message appears in the conversation or under **Queued messages**.

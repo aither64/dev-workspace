@@ -294,6 +294,45 @@ class WorkspaceHostTest < Minitest::Test
       assert_equal(File.join(web, 'bin/workspace-portal'), execution.first)
       assert_equal(runtime, execution.fetch(execution.index('--package-root') + 1))
       assert_equal(File.join(successor_root, 'bin/dev-session'), execution.fetch(execution.index('--dev-session') + 1))
+      ordinary = execution.dup
+      execution.clear
+      intake_options = %w[--initialize-snajpagent-intake --durable-snajpagent-send]
+      intake_options.each do |option|
+        expected = ordinary.dup
+        expected.insert(expected.index('--compatible-serving') + 1, option)
+        host.send(:run_selected_portal, ['fixture', option])
+        assert_equal(expected, execution)
+        execution.clear
+        [%w[other] + [option], ['fixture', option, option], ['fixture', option, 'extra']].each do |argv|
+          assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, argv) }
+        end
+      end
+      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', *intake_options]) }
+      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', '--unknown']) }
+      {
+        web_marker => [web_declaration, successor, successor_viewer.merge('primaryPackage' => web)],
+        successor_marker => [own_writer]
+      }.each do |marker, invalid_declarations|
+        original = File.read(marker)
+        invalid_declarations.each do |invalid|
+          File.write(marker, JSON.generate(invalid))
+          intake_options.each do |option|
+            assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', option]) }
+          end
+        end
+        File.write(marker, original)
+      end
+      {paths.fetch(:cli) => File.join(web, 'bin/dev-session'), paths.fetch(:link) => unit}.each do |link, target|
+        original = File.readlink(link)
+        FileUtils.ln_sf(target, link)
+        intake_options.each do |option|
+          assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', option]) }
+        end
+        FileUtils.ln_sf(original, link)
+      end
+      assert_empty(execution)
+      host.send(:run_selected_portal, ['fixture'])
+      assert_equal(ordinary, execution)
       execution.clear
       %w[attach worktree team list].each do |command|
         assert_equal([runtime, successor_root], host.send(:dispatch_serving_packages, entry, command))
