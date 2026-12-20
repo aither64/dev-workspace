@@ -34,12 +34,16 @@ func (r ManagedSelectionRecord) clone() ManagedSelectionRecord {
 }
 
 func (r ManagedSelectionRecord) valid(workspace string, validate ManagedSelectionValidator) error {
-	if validate == nil || r.Key.Kind != ManagedSelection || r.Key.validateBase(workspace) != nil || r.Key.Member != "lead" ||
-		!managedHex(r.Key.Conversation, 64) || !managedUUID.MatchString(r.Key.ExternalID) || !r.Claim.valid() ||
-		!validManagedSelectionPayload(r.Issued, r.Proof) {
+	if validate == nil || !r.validProjection(workspace) {
 		return ErrInvalid
 	}
 	return validate(r.clone())
+}
+
+func (r ManagedSelectionRecord) validProjection(workspace string) bool {
+	return r.Key.Kind == ManagedSelection && r.Key.validateBase(workspace) == nil && r.Key.Member == "lead" &&
+		managedHex(r.Key.Conversation, 64) && managedUUID.MatchString(r.Key.ExternalID) && r.Claim.valid() &&
+		validManagedSelectionPayload(r.Issued, r.Proof)
 }
 
 func validManagedSelectionPayload(issued, proof []byte) bool {
@@ -226,7 +230,37 @@ AND native_session=? AND native_instance=? AND native_id=? AND body=? AND proof 
 	return won, err
 }
 
+const managedSelectionRead = `SELECT
+CASE WHEN typeof(kind)='text' AND typeof(session_workspace)='text' AND typeof(session_slug)='text'
+ AND typeof(session_incarnation)='text' AND typeof(member)='text' AND typeof(conversation)='text'
+ AND typeof(external_id)='text' THEN kind ELSE '' END,
+session_workspace,session_slug,session_incarnation,member,conversation,substr(CAST(external_id AS BLOB),1,37),
+CASE WHEN typeof(native_session)='text' THEN substr(CAST(native_session AS BLOB),1,33) END,
+CASE WHEN typeof(native_instance)='text' THEN substr(CAST(native_instance AS BLOB),1,33) END,
+CASE WHEN typeof(native_id)='text' THEN substr(CAST(native_id AS BLOB),1,33) END,
+typeof(body),length(body),
+CASE WHEN typeof(body)='blob' AND length(body)>0 AND
+ (proof IS NULL OR (typeof(proof)='blob' AND length(proof)>0)) AND
+ length(body)+coalesce(length(proof),0)<=?1 THEN body END,
+typeof(proof),length(proof),
+CASE WHEN typeof(body)='blob' AND length(body)>0 AND
+ (proof IS NULL OR (typeof(proof)='blob' AND length(proof)>0)) AND
+ length(body)+coalesce(length(proof),0)<=?1 THEN proof END
+FROM managed_attempts`
+
 func (s *ManagedStore) loadSelection(ctx context.Context, uuid string, validate ManagedSelectionValidator) (ManagedSelectionRecord, error) {
+	row := s.db.QueryRowContext(ctx, managedSelectionRead+` WHERE kind=?2 AND external_id=?3`, managedDetailLimit, ManagedSelection, uuid)
+	record, err := s.scanManagedSelection(row)
+	if err != nil {
+		return ManagedSelectionRecord{}, err
+	}
+	if record.Key.ExternalID != uuid || validate(record.clone()) != nil {
+		return ManagedSelectionRecord{}, ErrInvalid
+	}
+	return record, nil
+}
+
+func (s *ManagedStore) scanManagedSelection(row interface{ Scan(...any) error }) (ManagedSelectionRecord, error) {
 	var kind string
 	var workspace, slug, incarnation, member, conversation, external string
 	var nativeSession, nativeInstance, nativeID sql.NullString
@@ -234,18 +268,8 @@ func (s *ManagedStore) loadSelection(ctx context.Context, uuid string, validate 
 	var bodyLength int64
 	var proofLength sql.NullInt64
 	var bodyType, proofType string
-	err := s.db.QueryRowContext(ctx, `SELECT kind,session_workspace,session_slug,session_incarnation,member,conversation,external_id,
-native_session,native_instance,native_id,typeof(body),length(body),
-CASE WHEN typeof(body)='blob' AND length(body)>0 AND
- (proof IS NULL OR (typeof(proof)='blob' AND length(proof)>0)) AND
- length(body)+coalesce(length(proof),0)<=? THEN body END,
-typeof(proof),length(proof),
-CASE WHEN typeof(body)='blob' AND length(body)>0 AND
- (proof IS NULL OR (typeof(proof)='blob' AND length(proof)>0)) AND
- length(body)+coalesce(length(proof),0)<=? THEN proof END
-FROM managed_attempts WHERE kind=? AND external_id=?`, managedDetailLimit, managedDetailLimit, ManagedSelection, uuid).
-		Scan(&kind, &workspace, &slug, &incarnation, &member, &conversation, &external, &nativeSession, &nativeInstance,
-			&nativeID, &bodyType, &bodyLength, &body, &proofType, &proofLength, &proof)
+	err := row.Scan(&kind, &workspace, &slug, &incarnation, &member, &conversation, &external, &nativeSession, &nativeInstance,
+		&nativeID, &bodyType, &bodyLength, &body, &proofType, &proofLength, &proof)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ManagedSelectionRecord{}, ErrNotFound
 	}
@@ -267,7 +291,7 @@ FROM managed_attempts WHERE kind=? AND external_id=?`, managedDetailLimit, manag
 		Claim:  ManagedClaim{SessionID: nativeSession.String, InstanceID: nativeInstance.String, RequestID: nativeID.String},
 		Issued: bytes.Clone(body), Proof: bytes.Clone(proof),
 	}
-	if record.Key.ExternalID != uuid || record.valid(s.workspace, validate) != nil {
+	if !record.validProjection(s.workspace) {
 		return ManagedSelectionRecord{}, ErrInvalid
 	}
 	return record, nil
