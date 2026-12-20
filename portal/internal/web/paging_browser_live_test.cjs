@@ -226,14 +226,16 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
   const committed = new Map(), posts = [], lookups = [], drops = [], legacy = [];
   const first = Promise.withResolvers(), second = Promise.withResolvers();
   let history = Promise.withResolvers(), working = false, lost = false;
+  let canEnqueue = true, sendRights = true;
   const mount = async () => {
     const context = await browser.newContext({ignoreHTTPSErrors: true});
     await context.route(url, async route => {
       const response = await route.fetch();
       const body = await response.text();
       assert.match(body, /<meta name="protected-conversation-binding"[^>]+>/);
+      const admission = canEnqueue ? ` data-delivery-selection="${selection}"` : "";
       await route.fulfill({response, body: body.replace(/<meta name="protected-conversation-binding"/,
-        `<meta name="protected-conversation-binding" data-durable-delivery="2" data-delivery-selection="${selection}"`)});
+        `<meta name="protected-conversation-binding" data-durable-delivery="2"${admission}`)});
     });
     await context.route("**/thread/page", async route => {
       await history.promise;
@@ -253,7 +255,8 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
       const request = route.request();
       assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
       if (request.method() === "GET") {
-        return route.fulfill({json: {version: 2, scope: inboxScope, canEnqueue: true, selection, modes: ["send"],
+        return route.fulfill({json: {version: 2, scope: inboxScope, canEnqueue, ...(canEnqueue ? {selection} : {}),
+          modes: sendRights ? ["send"] : [],
           entries: [...committed.values()]}});
       }
       assert.equal(request.method(), "POST");
@@ -275,11 +278,12 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
       assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
       const row = committed.get(id);
       if (request.method() === "DELETE") {
+        assert.ok(sendRights, "withdrawal must use the authenticated Send mode");
         drops.push(id);
         const withdrawn = {...row, state: "withdrawn"};
         committed.set(id, withdrawn);
         // The withdrawal commits even when its response is lost.
-        return route.abort();
+        return id === posts[1].clientUserMessageId ? route.abort() : route.fulfill({json: withdrawn});
       }
       assert.equal(request.method(), "GET");
       lookups.push(id);
@@ -379,6 +383,29 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     await expect(returned.receipts).toHaveCount(0);
     await expect(returned.send).toBeDisabled();
     await expect(returned.draft).toHaveValue("Draft after grant loss");
+    assert.equal(posts.length, 5);
+
+    await returned.context.close();
+    returned = null;
+    working = false;
+    canEnqueue = false;
+    sendRights = false;
+    returned = await mount();
+    const queued = returned.receipts.and(returned.page.locator('[data-receipt-state="queued"]'));
+    await expect(queued).toHaveCount(2);
+    const drop = queued.first().getByRole("button", {name: "Drop message", exact: true});
+    await expect(drop).toBeDisabled();
+    await drop.dispatchEvent("click");
+    assert.deepEqual(drops, [posts[1].clientUserMessageId], "empty modes grant no DELETE");
+    sendRights = true;
+    await returned.page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(drop).toBeEnabled({timeout: 12_000});
+    await returned.draft.fill("Retained while fresh Send is held");
+    await expect(returned.send).toBeDisabled();
+    await drop.click();
+    await expect.poll(() => drops).toEqual([posts[1].clientUserMessageId, posts[2].clientUserMessageId]);
+    await expect(queued).toHaveCount(1);
+    await expect(returned.draft).toHaveValue("Retained while fresh Send is held");
     assert.equal(posts.length, 5);
   } finally {
     first.resolve(); second.resolve(); history.resolve();

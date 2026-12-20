@@ -2447,6 +2447,7 @@
   const ordinarySendEvents = new Set(["input_received", "steering_added", "future_turn_queued"]);
   const createProtectedDeliveryInbox = ({api, access, online, storage, key, validText, changed, storageFailure, onRefused, onRetired}) => {
     let statuses = new Map(), statusRead = null, statusScope = "", denied = false, revision = 0;
+    let withdrawalAdmission = null;
     let submitting = null, draining = false;
     const echoes = new Map(), fresh = new Set(), withdrawals = new Set(), refusals = new Map();
     const sameScope = binding => {
@@ -2457,8 +2458,13 @@
     const currentEntry = (binding, entry) => entry[protectedWaitingOwner] === binding.owner;
     const selected = () => {
       const binding = access();
-      if (binding && binding.scope !== statusScope) {
+      if (!binding) {
+        withdrawalAdmission = null;
+        return null;
+      }
+      if (binding.scope !== statusScope) {
         statuses = new Map();
+        withdrawalAdmission = null;
         refusals.clear();
         statusScope = binding.scope;
         denied = false;
@@ -2466,6 +2472,7 @@
       }
       return binding;
     };
+    const canWithdraw = binding => Boolean(binding && online() && !denied && withdrawalAdmission === binding.admission);
     const apply = receipt => {
       statuses.set(receipt.id, receipt);
       revision++;
@@ -2473,12 +2480,17 @@
     };
     const failAccess = (binding, error) => {
       if (!sameScope(binding)) return;
+      const hadWithdrawal = withdrawalAdmission !== null;
+      withdrawalAdmission = null;
       if (error.status === 404 && error.code === "conversation_scope_retired") onRetired?.();
       if ([401, 403, 404].includes(error.status) && !api.missing(error)) {
         denied = true;
         statuses.clear();
         echoes.clear();
         refusals.clear();
+        revision++;
+        changed();
+      } else if (hadWithdrawal) {
         revision++;
         changed();
       }
@@ -2507,7 +2519,7 @@
         try {
           if (entry.dropRequested) {
             if (!receipt || receipt.state === "queued") {
-              if (!binding.selection) return;
+              if (!canWithdraw(binding)) return;
               receipt = await api.drop(binding, entry.id);
             }
           } else if (!receipt && !first) {
@@ -2575,6 +2587,7 @@
       pause() {
         statusRead?.abort();
         statusRead = null;
+        withdrawalAdmission = null;
       },
       refresh(signal) {
         const binding = selected();
@@ -2583,7 +2596,7 @@
         const read = new AbortController();
         const currentSignal = AbortSignal.any([signal, read.signal]);
         statusRead = read;
-        void api.list(binding, currentSignal).then(({rows, selection, scope}) => {
+        void api.list(binding, currentSignal).then(({rows, selection, scope, canWithdrawSend}) => {
           if (currentSignal.aborted || !sameScope(binding) || revision !== started) return;
           // Keep this tab's acknowledged echo while the bounded recent list
           // rolls forward. All other status-only rows come from the server.
@@ -2595,6 +2608,9 @@
           }
           statuses = next;
           denied = false;
+          // A scoped collection proves Send rights independently of the
+          // selector, which may be held by the fresh-admission barrier.
+          withdrawalAdmission = canWithdrawSend ? binding.admission : null;
           if (access()?.admission === binding.admission) {
             binding.admission.selection = selection;
             binding.admission.scope = scope;
@@ -2630,7 +2646,9 @@
       },
       async drop(id) {
         const binding = selected();
-        if (!binding?.selection || !online() || denied || withdrawals.has(id)) return;
+        if (!canWithdraw(binding) || withdrawals.has(id)) return;
+        const row = statuses.get(id);
+        if (row ? !row.droppable : !dispatch.entries.some(entry => entry.id === id && currentEntry(binding, entry))) return;
         withdrawals.add(id);
         try {
           dispatch.markWithdrawal(id);
@@ -2650,6 +2668,7 @@
           changed();
         }
       },
+      canDrop: () => canWithdraw(selected()),
     };
   };
   const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired, deliveryAPI, deliveryAccess}) => {
@@ -3192,7 +3211,7 @@
         };
         for (const row of inbox.rows(handedOff)) {
           const label = deliveryAPI.label(row);
-          const controls = row.droppable ? [{name: "Drop message", disabled: row.dropping || !deliveryAccess()?.selection,
+          const controls = row.droppable ? [{name: "Drop message", disabled: row.dropping || !inbox.canDrop(),
             run: () => { if (target === state) void inbox.drop(row.id); }}] : [];
           item(row, row.state, label, controls, true);
         }
@@ -3723,6 +3742,7 @@
     browser.addEventListener?.("offline", () => {
       cancelDeliveryCheck();
       if (active?.retry) { submissions.pause(); submissions.resume(); }
+      if (inbox) { inbox.pause(); update(false); }
     });
     browser.addEventListener?.("online", () => update());
     return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, observeQueue, deniedDelivery, reauthorizeDelivery,
@@ -7074,7 +7094,7 @@
         typeof deliveryClient(null).admitDeliveryV2 === "function";
       const deliveryRecord = value => ({
         id: value.clientUserMessageId, state: value.state, sequence: value.sequence, mode: value.mode,
-        droppable: value.state === "queued",
+        droppable: value.mode === "send" && value.state === "queued",
         event: value.receipt && {id: `event/${value.receipt.eventSequence}/${value.receipt.eventKind}`,
           kind: value.receipt.eventKind, turn: value.receipt.turnId},
       });
@@ -7096,8 +7116,9 @@
           error.status === 409 && ["delivery_conflict", "delivery_selection_changed"].includes(error.code),
         async list(binding, signal) {
           const value = verifyInbox(binding, await deliveryClient(binding).deliveriesV2(deliveryOptions(binding, signal)));
+          const canWithdrawSend = value.modes.includes("send");
           return {rows: value.entries.map(deliveryRecord), scope: value.scope,
-            selection: value.canEnqueue && value.modes.includes("send") ? value.selection : ""};
+            canWithdrawSend, selection: value.canEnqueue && canWithdrawSend ? value.selection : ""};
         },
         async lookup(binding, id) {
           const value = verifyInbox(binding, await deliveryClient(binding).deliveryV2(id, deliveryOptions(binding)));
