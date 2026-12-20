@@ -255,6 +255,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 		"automatic-send-denied-401", "automatic-send-denied-403", "automatic-send-denied-404", "automatic-send-denied-owner",
 		"automatic-send-member-lead", "automatic-send-member-lead-retained", "automatic-send-denied-capability",
 		"automatic-send-receipt-fairness", "automatic-send-receipt-drop",
+		"timer-wake-send", "timer-wake-send-drop", "timer-wake-pinned",
 		"layout-loading", "layout-queue-wait", "layout-queue-receipt-first", "layout-queue-history-first",
 		"layout-browser-return",
 	} {
@@ -284,7 +285,8 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	installed.ManagedSessionV1 = true
 	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
 	switch scenario {
-	case "renewable-fifo", "composer", "layout-queue-receipt-first", "layout-queue-history-first":
+	case "renewable-fifo", "composer", "layout-queue-receipt-first", "layout-queue-history-first",
+		"timer-wake-send", "timer-wake-send-drop", "timer-wake-pinned":
 		enableSnajpagentSendLookupRenewal(f, true)
 	}
 	portal := f.server.Handler()
