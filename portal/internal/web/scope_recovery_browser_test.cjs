@@ -11,8 +11,9 @@ async function main() {
   try {
     const page = await browser.newPage({ignoreHTTPSErrors: true});
     const member = mode === "member";
-    let staleMemberScope, memberUnavailable = false, memberRows = 35;
+    let staleMemberScope, memberUnavailable = false, memberRows = 35, holdMemberNewest = false;
     const releaseOlder = Promise.withResolvers();
+    const releaseNewest = Promise.withResolvers();
     const seenMemberScopes = [];
     if (member) {
       await page.route(url => url.href.startsWith(memberPath), async route => {
@@ -27,6 +28,7 @@ async function main() {
         seenMemberScopes.push(scope);
         if (memberUnavailable) return route.fulfill({status: 503, json: {}});
         if (scope === staleMemberScope) return route.fulfill({status: 404, json: {}});
+        if (holdMemberNewest) await releaseNewest.promise;
         const entries = Array.from({length: memberRows}, (_, index) => ({
           itemId: `fixture-${index}`, kind: "agentMessage", text: `Selected member row ${index}`,
         }));
@@ -46,19 +48,33 @@ async function main() {
     await page.evaluate(() => { window.fixtureOriginalDocument = true; });
 
     const connectionMessage = page.locator("#conversation-connection span").first();
+    const connectionNotice = page.locator("#conversation-connection");
     const draft = page.locator("#message-form textarea");
     const picker = page.locator("#codex-member");
+    const transcript = page.locator("#transcript");
+    const readPosition = () => transcript.evaluate(node => node.scrollTop);
+    const readAnchor = () => transcript.evaluate(node => {
+      const top = node.getBoundingClientRect().top;
+      const row = [...node.querySelectorAll("[data-transcript-entry-key]")]
+        .find(entry => entry.getBoundingClientRect().bottom > top);
+      return {key: row?.dataset.transcriptEntryKey, offset: row?.getBoundingClientRect().top - top};
+    });
+    const scrollEarlier = async () => {
+      await transcript.hover();
+      await page.mouse.wheel(0, 180 - await readPosition());
+      await expect.poll(readPosition).toBe(180);
+    };
     if (member) {
       await expect(picker).toHaveValue("implementer0");
-      await page.locator("#transcript").evaluate(node => { node.scrollTop = 180; });
+      await scrollEarlier();
       memberUnavailable = true;
       const failedPage = page.waitForResponse(response => response.url().startsWith(memberPath) && response.status() === 503, {timeout: 7000});
       await page.clock.runFor(300);
       await page.evaluate(() => dispatchEvent(new Event("online")));
       await page.clock.runFor(300);
       await failedPage;
-      await expect(connectionMessage).toHaveText("Reconnecting…");
       await expect(page.locator("#transcript-entries")).toHaveJSProperty("inert", true);
+      await expect(connectionNotice).toBeHidden();
       await page.locator('[data-session-tab="files"]').click();
       await page.locator('[data-session-tab="codex"]').click();
       await expect(page.locator("#transcript")).toContainText("Selected member row 0");
@@ -74,7 +90,7 @@ async function main() {
         new URL(request.url()).searchParams.has("cursor"), {timeout: 7000});
       await page.getByRole("button", {name: "Load older"}).click();
       await olderStarted;
-      await page.locator("#transcript").evaluate(node => { node.scrollTop = 180; });
+      await scrollEarlier();
       staleMemberScope = seenMemberScopes.at(-1);
     } else {
       await draft.fill("Unsent draft across portal restart");
@@ -109,18 +125,23 @@ async function main() {
       await releaseLanding.promise;
       await route.continue().catch(() => {});
     }, {times: 1});
+    const setHidden = hidden => page.evaluate(hidden => {
+      Object.defineProperty(document, "hidden", {configurable: true, value: hidden});
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+    if (member) await setHidden(true);
     assert.equal((await page.request.post(origin + "/fixture/restart")).status(), 204);
-    // Let the normal refresh discover retirement. Keep the member's
-    // original Older request in flight inside its read deadline.
     if (member) {
-      await page.clock.runFor(300);
-      await page.evaluate(() => dispatchEvent(new Event("online")));
-      await page.clock.runFor(350);
+      const hiddenReads = seenMemberScopes.length;
+      await page.clock.fastForward(120_000);
+      assert.equal(seenMemberScopes.length, hiddenReads);
+      holdMemberNewest = true;
+      await setHidden(false);
     } else await page.clock.fastForward(61_000);
     await landingStarted;
-    await expect(connectionMessage).toHaveText("Reconnecting…");
     await expect(page.locator("#transcript .message").first()).toBeAttached();
     await expect(page.locator("#transcript-entries")).toHaveJSProperty("inert", true);
+    await expect(connectionNotice).toBeHidden();
     if (member) assert.equal(await page.locator("#transcript").evaluate(node => node.scrollTop), 180);
     releaseLanding.resolve();
     await expect(page.locator("body")).not.toHaveAttribute("data-conversation-scope", initialScope);
@@ -133,10 +154,28 @@ async function main() {
       await expect(page.locator("#transcript")).toContainText("Selected member row 0");
       const newMemberScope = await picker.locator('option[value="implementer0"]').getAttribute("data-member-scope");
       assert.notEqual(newMemberScope, staleMemberScope);
-      await expect.poll(() => seenMemberScopes.at(-1)).toBe(newMemberScope);
+      let heldAnchor;
+      try {
+        await expect.poll(() => seenMemberScopes.at(-1)).toBe(newMemberScope);
+        releaseOlder.resolve();
+        await expect(transcript).not.toContainText("Late retired history");
+        await expect(page.locator("#transcript-entries")).toHaveJSProperty("inert", true);
+        await expect(connectionNotice).toBeHidden();
+        assert.equal(await readPosition(), 180);
+        await expect(page.getByRole("button", {name: "Load older"})).toBeDisabled();
+        const earlierAnchor = await readAnchor();
+        await transcript.hover();
+        await page.mouse.wheel(0, 170);
+        await expect.poll(async () => (await readAnchor()).key).not.toBe(earlierAnchor.key);
+        heldAnchor = await readAnchor();
+        assert.ok(heldAnchor.key);
+      } finally {
+        holdMemberNewest = false;
+        releaseNewest.resolve();
+      }
       await expect(page.locator("#transcript-entries")).toHaveJSProperty("inert", false);
-      assert.equal(await page.locator("#transcript").evaluate(node => node.scrollTop), 180);
-      releaseOlder.resolve();
+      await expect.poll(async () => (await readAnchor()).key).toBe(heldAnchor.key);
+      await expect.poll(async () => Math.abs((await readAnchor()).offset - heldAnchor.offset)).toBeLessThanOrEqual(2);
       await expect(page.locator("#transcript")).not.toContainText("Late retired history");
       staleMemberScope = newMemberScope;
     } else {

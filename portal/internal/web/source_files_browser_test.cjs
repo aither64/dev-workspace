@@ -144,13 +144,15 @@ const fs = require("node:fs");
   const inlineModule={renderSourceFileContent};
   const {createReadScope}=require("./static/app.js");
   let currentScope=true;
-  const mountInline=new Function("document","client","slug","createReadScope","refreshPolicy","inlineModule","apiPath","current",
+  const mountInline=new Function("document","client","slug","createReadScope","refreshPolicy","inlineModule","apiPath","current","verifySelection",
     filesBlock.replace('await import("/static/source-file.js?v=4")','inlineModule')
       .replace('return {pause: pauseFiles, resume: resumeFiles, clear};',
         'return {selectFile,pauseFiles,resumeFiles,refreshFiles,directories,rootDirectory,clear};')
-      +'return mountSessionFiles({slug,client,current});');
+      +'return mountSessionFiles({slug,client,current,verifySelection});');
   globalThis.sourceEditorImport=originalImporter;
-  const inline=mountInline(document,client,"example",createReadScope,{detailsDeadlineMs:10000},inlineModule,(slug,operation)=>`/api/sessions/${encodeURIComponent(slug)}/${operation}`,()=>currentScope);
+  const mountFiles=verifySelection=>mountInline(document,client,"example",createReadScope,{detailsDeadlineMs:10000},inlineModule,
+    (slug,operation)=>`/api/sessions/${encodeURIComponent(slug)}/${operation}`,()=>currentScope,verifySelection);
+  let inline=mountFiles(false);
   const settle=async()=>{for(let i=0;i<3;i++) await new Promise(setImmediate);};
   const directory=path=>inline.directories.get(path);
   const toggle=(path,open)=>{directory(path).details.open=open;directory(path).details.handlers.toggle();};
@@ -242,11 +244,73 @@ const fs = require("node:fs");
   statusButton("").handlers.click();lastRequest("").resolve({files:[]});await settle();
   assert.match(directory("").error,/Reload the page/);assert.equal(directory("").entries.length,4,"Invalid old-server shape retains rows");
   inline.pauseFiles();
-  console.log("Source file URL, lazy directory, cancellation and selection contracts passed.");
   currentScope=false;
   inline.clear();
   assert.equal(inlineElements["files-content"].children.length,0);
   assert.equal(inlineElements["session-files"].children.length,0);
   assert.equal(inlineElements["files-download"].hidden,true);
 
+  // Protected reads revoke only the denied directory's cached subtree.
+  currentScope=true;
+  inline=mountFiles(true);
+  await answer("",rootRows,"root-more");
+  toggle("alpha",true);
+  const protectedRows=[{path:"alpha/nested",kind:"directory"},{path:"alpha/inside.md",kind:"file"}];
+  await answer("alpha",protectedRows,"alpha-more");
+  toggle("beta",true);
+  await answer("beta",[{path:"beta/outside.txt",kind:"file"}]);
+  const visibleFiles=()=>inlineElements["session-files"].querySelectorAll("[data-file-path]").map(link=>link.dataset.filePath);
+  const directoryFailure=async(path,status)=>{
+    lastRequest(path).reject(Object.assign(new Error(`Directory read failed (${status})`),{status}));
+    await settle();
+  };
+
+  statusButton("alpha").handlers.click();
+  await directoryFailure("alpha",503);
+  assert(visibleFiles().includes("alpha/inside.md"),"A transient failure retains the displayed row");
+  statusButton("alpha").handlers.click();
+  assert.equal(lastRequest("alpha").cursor,"alpha-more");
+  toggle("alpha",false);
+  assert(lastRequest("alpha").options.signal.aborted);
+  await directoryFailure("alpha",401);
+  assert(visibleFiles().includes("alpha/inside.md"),"A stale denial must not clear rows");
+  assert.equal(directory("alpha").error,"");
+
+  toggle("alpha",true);
+  toggle("alpha/nested",true);
+  const pendingNested=lastRequest("alpha/nested");
+  inline.selectFile("alpha/inside.md");
+  releases["alpha/inside.md"].resolve({...raw,path:"alpha/inside.md"});
+  await settle();
+  assert.equal(inlineElements["files-content"].children.length,1);
+  await directoryFailure("alpha",403);
+  assert.deepEqual(visibleFiles(),["beta/outside.txt","a.md","b.txt"],"Keep sibling and parent rows only");
+  assert.equal(directory("alpha/nested"),undefined);
+  assert(pendingNested.options.signal.aborted,"Denial cancels an in-flight child read");
+  assert.equal(inlineElements["files-title"].textContent,"Select a file");
+  assert.equal(inlineElements["files-content"].children.length,0);
+  assert.equal(inlineElements["files-copy"].disabled,true);
+  assert.equal(inlineElements["files-download"].hidden,true);
+  pendingNested.resolve({path:"alpha/nested",entries:[{path:"alpha/nested/late",kind:"file"}],nextCursor:null});
+  await settle();
+  assert(!visibleFiles().some(path=>path.startsWith("alpha/")),"Late child completion must not restore denied rows");
+
+  inline.selectFile("beta/outside.txt");
+  const outsideRead=inlineRequests.at(-1);
+  statusButton("alpha").handlers.click();
+  assert.equal(lastRequest("alpha").cursor,null,"Retry must start with a fresh listing");
+  await directoryFailure("alpha",401);
+  assert.equal(outsideRead.options.signal.aborted,false,"A sibling selection survives a denied directory");
+  assert.equal(inlineElements["files-title"].textContent,"beta/outside.txt");
+  statusButton("").handlers.click();
+  await directoryFailure("",401);
+  assert.deepEqual(visibleFiles(),[],"A root denial removes all previously displayed links");
+  assert.equal(inline.directories.size,1);
+  assert(outsideRead.options.signal.aborted,"Root denial also cancels the selected file read");
+  releases["beta/outside.txt"].resolve({...raw,path:"beta/outside.txt"});
+  await settle();
+  assert.equal(inlineElements["files-title"].textContent,"Select a file");
+  assert.equal(inlineElements["files-content"].children.length,0);
+  inline.clear();
+  console.log("Source file URL, lazy directory, cancellation and selection contracts passed.");
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -312,14 +312,17 @@ responses cannot replace rows, selected content or controls. This state lives
 only in the page, without browser persistence or a server listing cache.
 
 **Refresh** reloads page one of the root and expanded, loaded directories only.
-It preserves old rows until replacement succeeds, keeps surviving directories
+It keeps old rows visible while loading fresh rows, keeps surviving directories
 open, and invalidates continuation pages. Collapsed cached directories reload
-when next expanded. Refresh also rereads the selected file. A path absent from
-a loaded page remains selected; only a failed content request that confirms the
-file is unavailable clears its content and actions. A transient content failure
-keeps the last successful content with a notice. Directory loading, retry and
-change notices appear beside the affected directory. A changed directory keeps
-its old rows and offers **Reload directory**, without automatically restarting.
+when next expanded. If a protected directory read returns HTTP 401 or 403, Files
+clears the directory's contents and any file selected within it. Temporary
+directory failures keep the last listing. Refresh also rereads the selected
+file. A path absent from a loaded page remains selected. If the file read
+confirms the file is unavailable, Files clears its content and actions. A
+temporary content failure keeps the last successful content with a notice.
+Directory loading, retry and change notices appear beside the affected directory.
+A changed directory keeps its old rows and offers **Reload directory** without
+automatically restarting.
 
 ### Session directory API
 

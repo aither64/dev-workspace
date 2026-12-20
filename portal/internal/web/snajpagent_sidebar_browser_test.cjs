@@ -123,15 +123,21 @@ const {chromium, expect} = require("@playwright/test");
 
     await page.setExtraHTTPHeaders({"X-Fixture-Repository-List": "unavailable"});
     await page.clock.fastForward(65_000);
-    await expect(page.locator("[data-repository-load-error]")).toBeVisible({timeout: 2_000});
+    const listError = page.locator("[data-repository-load-error]");
+    const retainedCard = page.locator("#repositories [data-repository-name=fixture-tools]");
+    await expect(listError).toBeVisible({timeout: 2_000});
     await expect(count).toHaveText("Repositories (2~)");
-    await expect(page.locator("#repositories [data-repository-name=fixture-tools]")).toBeVisible();
+    await expect(retainedCard).toBeVisible();
+    await page.evaluate(() => document.dispatchEvent(new CustomEvent("session-section-change", {detail: "repositories"})));
+    assert(await retainedCard.evaluate(card => Boolean(card.closest("[inert]"))), "a sync reactivated retained repository controls after a failed list refresh");
+    assert(await listError.evaluate(notice => !notice.closest("[inert]")), "the repository warning must remain accessible");
     assert.equal(readCount(listPath), 3);
 
     await page.setExtraHTTPHeaders({"X-Fixture-Repository-List": "changed"});
     await page.clock.fastForward(65_000);
     await expect(successor).toBeVisible({timeout: 2_000});
-    await expect(page.locator("[data-repository-load-error]")).toHaveCount(0);
+    await expect(listError).toHaveCount(0);
+    assert(await successor.evaluate(card => !card.closest("[inert]")), "a verified list refresh did not restore repository controls");
     await expect(count).toHaveText("Repositories (3)");
     assert.equal(readCount(listPath), 4);
     assert.equal(readCount(countPath), hiddenReads);
