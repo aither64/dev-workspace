@@ -1215,20 +1215,28 @@
       snapshot.coverageReason || "", snapshot.countsComplete === false ? "Message or tool history is incomplete." : "",
       view.unclassified ? `${formatElapsed(view.unclassified)} unclassified` : ""].filter(Boolean).join(" · ");
     if (row.observed) {
-      const {sent, tools, idleMs, turn} = row.observed;
+      const {sent, tools, idleMs, turn, startedAtMs, observedAtMs, sampled} = row.observed;
       const hasCounts = [sent, tools].every(count => Number.isSafeInteger(count) && count >= 0);
-      const turnLabel = hasCounts && (turn === "current" || turn === "last") ?
+      const open = activity === "Active" && row.state === "ready" && !row.error &&
+        (turn === undefined || turn === "current");
+      const lastSample = sampled === true && open && turn === "current" && hasCounts;
+      const countsUsable = sampled !== true || lastSample;
+      const turnLabel = hasCounts && countsUsable && (turn === "current" || turn === "last") ?
         turn === "current" ? "Current turn" : "Last turn" : "";
+      const elapsed = open && Number.isSafeInteger(startedAtMs) && Number.isSafeInteger(observedAtMs) &&
+        startedAtMs > 0 && startedAtMs <= observedAtMs ? `${formatElapsed(observedAtMs - startedAtMs)} this turn` : "";
       const hasIdle = Number.isFinite(idleMs);
       const idleDetail = "Idle shows time since the last turn.";
       const detail = [
-        turnLabel && `Sent and tools cover the ${turn} turn.`,
+        lastSample ? "Sent and tools show the last sample for this turn." : turnLabel && `Sent and tools cover the ${turn} turn.`,
+        elapsed,
         hasIdle && idleDetail,
       ].filter(Boolean).join(" ");
-      return {...missing, activity, partial: true, turnLabel,
-        detail: turn === undefined && hasCounts ?
+      return {...missing, activity, partial: true, turnLabel, elapsed, lastSample,
+        detail: turn === undefined && hasCounts && countsUsable && !elapsed ?
           `Sent and tools cover the current turn. ${idleDetail}` : detail || "Partial statistics",
-        sent: sent ?? "-", tools: tools ?? "-", idle: hasIdle ? formatElapsed(idleMs) : "-"};
+        sent: countsUsable ? sent ?? "-" : "-", tools: countsUsable ? tools ?? "-" : "-",
+        idle: hasIdle ? formatElapsed(idleMs) : "-"};
     }
     return {activity, sent: snapshot.sentMessages ?? "-", received: snapshot.receivedMessages ?? "-",
       tools: snapshot.totalToolCalls ?? "-", working: view.working, waiting: view.waiting, idle: view.idle, partial, detail};
@@ -1242,7 +1250,7 @@
     const coverage = element.querySelector(".team-coverage");
     if (coverage) {
       coverage.hidden = !view.partial;
-      coverage.textContent = view.turnLabel ? `Partial · ${view.turnLabel}` : "Partial";
+      coverage.textContent = ["Partial", view.elapsed || view.turnLabel, view.lastSample && "Last sample"].filter(Boolean).join(" · ");
       coverage.title = view.detail;
       coverage.setAttribute("aria-label", view.detail);
     }
@@ -4001,7 +4009,7 @@
       if (control && active()) openMember(control.dataset.teamMemberHistory, control.dataset.teamMemberScope);
     });
     const reads = createReadScope();
-    let statsRead = null, timer = null, displayed = null;
+    let statsRead = null, timer = null, expiryTimer = null, displayed = null;
     const render = members => {
       const rows = new Map(members.map(row => [row.address, row]));
       panel.querySelectorAll("[data-team-stats]").forEach(element => {
@@ -4015,11 +4023,37 @@
         cell.title = teamActivityReadFailure;
       });
     };
+    const sameBinding = () => displayed && displayed.scope === panel.dataset.protectedTeam &&
+      displayed.roster === panel.dataset.protectedRoster;
+    const renderTransportHold = () => {
+      if (!currentScope() || !sameBinding()) { displayed = null; render([]); return; }
+      const now = Date.now();
+      let nextExpiry = Infinity;
+      const fresh = displayed.members.flatMap(row => {
+        const observed = row.observed;
+        if (row.state !== "ready" || row.error || !Number.isSafeInteger(observed?.observedAtMs) || observed.observedAtMs <= 0) return [];
+        const budget = observed.currentState === "idle" ? assets.refreshPolicy.activityIdleFreshMs : assets.refreshPolicy.activityActiveFreshMs;
+        const expiry = Math.min(observed.observedAtMs, displayed.receivedAt) + budget;
+        if (expiry <= now) return [];
+        nextExpiry = Math.min(nextExpiry, expiry);
+        // The wire carries no age for an already sampled count pair.
+        return [observed.sampled === true ? {...row, observed: {...observed, sent: undefined, tools: undefined}} : row];
+      });
+      if (!fresh.length) { renderFailure(true); return; }
+      render(fresh);
+      expiryTimer = browser.setTimeout(renderTransportHold, nextExpiry - now);
+    };
     const refreshStats = async () => {
       const {protectedTeam: scope, protectedRoster: roster} = panel.dataset;
       if (!active() || !scope || !roster || statsRead) return;
+      if (displayed && !sameBinding()) {
+        browser.clearTimeout(expiryTimer);
+        displayed = null;
+        render([]);
+      }
       const read = reads.begin(assets.refreshPolicy.detailsDeadlineMs);
       statsRead = read;
+      let received = false;
       const current = () => read.isCurrent() && active() &&
         panel.dataset.protectedTeam === scope && panel.dataset.protectedRoster === roster;
       try {
@@ -4028,19 +4062,21 @@
           headers: {"X-Workspace-Team-Scope": scope},
         });
         if (!current() || read.signal.aborted) return;
+        received = true;
+        browser.clearTimeout(expiryTimer);
         if (result?.teamScope !== scope || result.roster !== roster || !Array.isArray(result.members)) {
           renderFailure(true);
           return;
         }
         render(result.members);
-        displayed = {scope, roster};
+        displayed = {scope, roster, members: result.members, receivedAt: Date.now()};
         updateRailCount(page, "team", "Team", {known: true, value: result.members.length});
       } catch (error) {
         if (!current()) return;
+        browser.clearTimeout(expiryTimer);
         const denied = [401, 403, 404].includes(error.status);
-        // A failed refresh can still show metrics from the same authorized
-        // roster. Permission and identity loss clear the previous display.
-        renderFailure(denied || displayed?.scope !== scope || displayed?.roster !== roster);
+        if (!received && sameBinding() && (error instanceof TypeError || read.error(error)?.name === "TimeoutError")) renderTransportHold();
+        else renderFailure(received || denied || !sameBinding());
         if (denied) updateRailCount(page, "team", "Team", null);
       } finally {
         if (statsRead === read) statsRead = null;
@@ -4068,6 +4104,7 @@
     resume();
     return () => {
       pause();
+      browser.clearTimeout(expiryTimer);
       displayed = null;
       render([]);
       updateRailCount(page, "team", "Team", null);
