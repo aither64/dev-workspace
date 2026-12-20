@@ -16,13 +16,26 @@ import (
 )
 
 type snajpagentTeamTimingRead struct {
-	timing snajpagentHistoryTiming
-	check  func(context.Context) error
-	close  func()
+	timing  snajpagentHistoryTiming
+	observe func(context.Context) (snajpagentTeamSeatObservation, error)
+	close   func()
 }
 
 func snajpagentTeamStateCut(state sessionview.State) history.Watermark {
 	return history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
+}
+
+// Both states come from the same authenticated owner. An append can preserve
+// an open turn, but idle and terminal samples must keep their exact cut.
+func (seat snajpagentTeamSeatObservation) atTimingState(state sessionview.State, observedAt time.Time) (snajpagentTeamSeatObservation, bool) {
+	prior, current := snajpagentTeamStateCut(seat.state), snajpagentTeamStateCut(state)
+	if state.Active != seat.state.Active || state.ActiveTurnID != seat.state.ActiveTurnID || state.ActiveGoals != seat.state.ActiveGoals ||
+		current != prior && (!state.Active || state.ActiveTurnID == "" || !timingBoundAdvances(current, prior)) {
+		return snajpagentTeamSeatObservation{}, false
+	}
+	seat.state = state
+	seat.snapshot.ObservedAtMS = observedAt.UnixMilli()
+	return seat, true
 }
 
 // Team uses a disposable reader lane. Canceling this exchange cannot evict
@@ -86,8 +99,8 @@ func (s *Server) readSnajpagentTeamTiming(ctx context.Context, op *SnajpagentTea
 			closeRead()
 		}
 	}()
-	cut := snajpagentTeamStateCut(seat.state)
-	if pinned.bound != cut || pinned.observe == nil || closeRead == nil {
+	atPin, compatible := seat.atTimingState(pinned.state, pinned.observedAt)
+	if !compatible || pinned.bound != snajpagentTeamStateCut(pinned.state) || pinned.observe == nil || closeRead == nil {
 		return nil
 	}
 	checkSource := func(ctx context.Context) error {
@@ -118,24 +131,33 @@ func (s *Server) readSnajpagentTeamTiming(ctx context.Context, op *SnajpagentTea
 	if source == nil {
 		return nil
 	}
-	check := func(ctx context.Context) error {
+	latest := atPin
+	observeSeat := func(ctx context.Context) (snajpagentTeamSeatObservation, error) {
 		if selection.strict {
 			if err := checkSource(ctx); err != nil {
-				return err
+				return snajpagentTeamSeatObservation{}, err
 			}
 		}
+		observedAt := time.Now()
 		state, err := observe(ctx)
-		if err != nil || snajpagentTeamStateCut(state) != cut || state.Active != seat.state.Active ||
-			state.ActiveTurnID != seat.state.ActiveTurnID || state.ActiveGoals != seat.state.ActiveGoals {
-			return history.ErrSourceLost
+		if err != nil {
+			return snajpagentTeamSeatObservation{}, err
 		}
-		return nil
+		current, compatible := latest.atTimingState(state, observedAt)
+		if !compatible {
+			return snajpagentTeamSeatObservation{}, history.ErrSourceLost
+		}
+		latest = current
+		return current, nil
 	}
-	timing, err := readSnajpagentTeamTimingPage(ctx, source, ref, seat, check)
+	timing, err := readSnajpagentTeamTimingPage(ctx, source, ref, atPin, func(ctx context.Context) error {
+		_, err := observeSeat(ctx)
+		return err
+	})
 	if err != nil {
 		return nil
 	}
-	return &snajpagentTeamTimingRead{timing: timing, check: check, close: closeRead}
+	return &snajpagentTeamTimingRead{timing: timing, observe: observeSeat, close: closeRead}
 }
 
 func readSnajpagentTeamTimingPage(ctx context.Context, source history.Source, ref agentbackend.ConversationRef,
