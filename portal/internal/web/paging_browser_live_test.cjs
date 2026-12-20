@@ -2630,6 +2630,153 @@ async function checkProtectedTimerWaiting(page, baseURL, slug) {
   assert.equal(calls.length, 3);
 }
 
+async function checkProtectedSendDeparture(page, baseURL, slug, scenario) {
+  const url = `${baseURL}/${slug}/`, away = `${baseURL}/departure-fixture`;
+  const threadId = "a".repeat(32), frontier = "b".repeat(64), steer = "c".repeat(64), turn = "d".repeat(32);
+  const firstText = "Keep the admitted Send", secondText = "Keep the queued Send", draftText = "Keep the later draft";
+  const calls = [], rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier input"}];
+  const activeSteer = scenario === "send-departure-pinned";
+  const visibility = scenario === "send-departure-hidden";
+  const navigate = scenario === "send-departure-navigate";
+  let offer = frontier, steerOffer = activeSteer ? steer : "", reads = 0;
+  await page.addInitScript(() => {
+    window.fixtureSendFetches = [];
+    const fetch = window.fetch;
+    window.fetch = (input, options) => {
+      if (!String(input).endsWith("/message") || options?.method !== "POST") return fetch(input, options);
+      const call = {body: JSON.parse(options.body), signal: options.signal, done: false};
+      window.fixtureSendFetches.push(call);
+      return fetch(input, options).finally(() => { call.done = true; });
+    };
+  });
+  await page.route(away, route => route.fulfill({contentType: "text/html", body: "<p>Outside Conversation</p>"}));
+  await page.route("**/queue", route => { reads++; return route.fulfill({json: []}).catch(() => {}); });
+  await page.route("**/activity", route => {
+    reads++;
+    return route.fulfill({headers: steerOffer ? {"X-Workspace-Steer-Frontier": steerOffer} : {}, json: {
+      threadId, currentState: activeSteer ? "working" : "idle", currentTurnId: activeSteer ? turn : "", observedAtMs: Date.now(),
+    }}).catch(() => {});
+  });
+  await page.route("**/thread/page**", route => {
+    reads++;
+    return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
+      ...(offer && !activeSteer ? {"X-Workspace-Send-Frontier": offer} : {})},
+    json: {threadId, status: activeSteer ? "active" : "idle", entries: rows, hasOlder: false}}).catch(() => {});
+  });
+  await page.route("**/message", async route => {
+    const request = route.request(), headers = request.headers();
+    const body = request.postDataJSON() ?? await page.evaluate(() => window.fixtureSendFetches.at(-1).body);
+    const reply = Promise.withResolvers();
+    calls.push({body, selection: headers["x-workspace-send-frontier"], renewal: headers["x-workspace-send-renewal"], reply: reply.resolve});
+    const response = await reply.promise;
+    await route.fulfill(response).catch(() => {});
+  });
+  const draft = page.locator("#message-form textarea"), send = page.locator("#message-send");
+  const card = text => page.locator(pendingRow).filter({hasText: text});
+  const transcript = page.locator("#transcript .message.user");
+  const order = () => page.evaluate(() => JSON.parse(sessionStorage.getItem(
+    `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}.order`)));
+  const aborts = () => page.evaluate(() => window.fixtureSendFetches.map(call => call.signal.aborted));
+  const capture = async text => { await draft.fill(text); await send.click(); await expect(draft).toHaveValue(""); };
+  const next = async position => { await expect.poll(() => calls.length).toBe(position + 1); return calls[position]; };
+  const acceptReply = (call, itemId) => call.reply({status: 202, headers: {"X-Workspace-Input-Event": itemId},
+    json: {clientUserMessageId: call.body.clientUserMessageId, turnId: activeSteer ? turn : "", steered: activeSteer}});
+
+  await page.goto(url);
+  await expect(page.locator('meta[name="protected-conversation-binding"]')).toHaveAttribute("data-send-lookup-renewal", "");
+  await expect(transcript).toHaveText("Earlier input");
+  await expect(send).toHaveText(activeSteer ? "Steer now" : "Send");
+  await capture(firstText);
+  const first = await next(0);
+  offer = "";
+  await capture(secondText);
+  steerOffer = "";
+  await expect(card(secondText)).toHaveAttribute("data-receipt-state", "waiting");
+  const waiting = await order();
+  assert.equal(waiting.entries[0].message, secondText);
+  await draft.fill(draftText);
+  let other;
+  if (visibility) {
+    const opened = page.waitForEvent("popup");
+    await page.evaluate(() => {
+      const link = document.createElement("a");
+      link.href = "about:blank";
+      link.target = "_blank";
+      document.body.append(link);
+      link.click();
+    });
+    other = await opened;
+    await other.bringToFront();
+    await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("hidden");
+  } else {
+    await page.getByRole("tab", {name: "Handoff", exact: true}).click();
+  }
+  assert.deepEqual(await aborts(), [activeSteer], "only an eligible fresh transport survives leaving Conversation");
+  const readCount = reads;
+  await page.evaluate(() => dispatchEvent(new Event("online")));
+  assert.equal(reads, readCount, "inactive Conversation cannot start new reads");
+  assert.deepEqual(await order(), waiting, "departure preserves the queued original UUID and bytes");
+
+  if (navigate) {
+    await page.evaluate(() => addEventListener("pagehide", () => {
+      sessionStorage.setItem("fixture-departure-aborted", String(window.fixtureSendFetches[0].signal.aborted));
+    }, {once: true}));
+    await page.goto(away);
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("fixture-departure-aborted")), "true");
+    acceptReply(first, "event/15/input_received");
+    offer = "e".repeat(64);
+    await page.goto(url);
+    await expect(transcript).toHaveText("Earlier input");
+    assert.equal(await page.evaluate(() => performance.getEntriesByType("navigation")[0].type), "navigate");
+    await expect(card(secondText)).toHaveAttribute("data-receipt-state", "waiting");
+    assert.equal(calls.length, 1, "fresh navigation cannot adopt the earlier Send or queue");
+    assert.deepEqual(await order(), waiting);
+    return;
+  }
+
+  if (visibility || activeSteer) {
+    acceptReply(first, "event/15/input_received");
+    await expect.poll(() => page.evaluate(() => window.fixtureSendFetches[0].done)).toBe(true);
+    assert.equal(calls.length, 1, "inactive Conversation cannot issue, check, or advance the queue");
+    assert.equal(reads, readCount, "completing a hidden POST did not trigger a conversation refresh");
+  }
+  if (visibility) {
+    await page.bringToFront();
+    await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("visible");
+    await other.close();
+  } else {
+    const newest = page.waitForResponse(response => response.url().endsWith("/thread/page") && response.ok());
+    await page.getByRole("tab", {name: "Conversation", exact: true}).click();
+    assert.equal(await (await newest).finished(), null);
+  }
+  if (!visibility && !activeSteer) {
+    // Let the new observation apply before the old POST response arrives.
+    await expect(draft).toHaveValue(draftText);
+    await expect.poll(() => page.locator("#transcript-entries").evaluate(node => node.inert)).toBe(false);
+    first.reply({status: 404, json: {code: "conversation_scope_retired"}});
+  }
+  const lookup = await next(1);
+  assert.deepEqual(lookup.body, {...first.body, retry: true});
+  assert.equal(lookup.selection, first.selection);
+  assert.equal(lookup.renewal, "1");
+  await expect(card(firstText)).toHaveAttribute("data-receipt-state", "sending");
+  await expect(card(secondText)).toHaveAttribute("data-receipt-state", "waiting");
+  await expect(transcript).toHaveText("Earlier input");
+  await expect(draft).toHaveValue(draftText);
+  if (activeSteer) {
+    assert.equal(first.body.delivery, "steer");
+    acceptReply(lookup, "event/15/steering_added");
+    await expect(card(firstText)).toHaveAttribute("data-receipt-state", "accepted");
+    assert.equal(calls.filter(call => !call.body.retry).length, 1);
+    return;
+  }
+  const itemId = "event/15/input_received";
+  rows.push({itemId, kind: "userMessage", text: firstText});
+  acceptReply(lookup, itemId);
+  await expect(transcript).toHaveText(["Earlier input", firstText]);
+  assert.equal(calls.filter(call => !call.body.retry).length, 1);
+}
+
 async function checkProtectedWakeSend(page, baseURL, slug, scenario) {
   const url = `${baseURL}/${slug}/`, threadId = "a".repeat(32), firstOwner = "b".repeat(64);
   const direct = "c".repeat(64), staleSteer = "d".repeat(64), newSteer = "e".repeat(64), laterDirect = "f".repeat(64);
@@ -5536,12 +5683,17 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     await checkProtectedBrowserReturn(baseURL, protectedSlug, process.env.FIREFOX_BINARY);
     return;
   }
-  const timerVisibility = process.argv[4] === "timer-wake-send";
-  const browser = timerVisibility ? await firefox.launch({headless: true,
+  const nativeVisibility = ["timer-wake-send", "send-departure-hidden"].includes(process.argv[4]);
+  const browser = nativeVisibility ? await firefox.launch({headless: true,
     ...(process.env.FIREFOX_BINARY ? {channel: "moz-firefox", executablePath: process.env.FIREFOX_BINARY} : {}),
     firefoxUserPrefs: {"focusmanager.testmode": false, "browser.link.open_newwindow": 3, "browser.link.open_newwindow.restriction": 0},
   }) : await chromium.launch({headless: true, channel: "chromium", ignoreDefaultArgs: ["--hide-scrollbars"]});
   try {
+    if (protectedSlug && process.argv[4]?.startsWith("send-departure-")) {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedSendDeparture(page, baseURL, protectedSlug, process.argv[4]);
+      return;
+    }
     if (protectedSlug && process.argv[4]?.startsWith("timer-wake-")) {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkProtectedWakeSend(page, baseURL, protectedSlug, process.argv[4]);

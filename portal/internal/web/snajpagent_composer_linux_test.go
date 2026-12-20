@@ -263,6 +263,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 		"timer-wake-send", "timer-wake-send-drop", "timer-wake-pinned",
 		"layout-loading", "layout-queue-wait", "layout-queue-receipt-first", "layout-queue-history-first",
 		"layout-browser-return",
+		"send-departure-hidden", "send-departure-section", "send-departure-navigate", "send-departure-pinned",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			if scenario == "layout-browser-return" && os.Getenv("FIREFOX_BINARY") == "" {
@@ -279,6 +280,9 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	f := newProtectedDirectHTTPFixture(t, true)
 	f.config.BaseURL = "https://" + web.Listener.Addr().String()
 	f.reopenPaired(t, GatewayTurnsWrite)
+	if strings.HasPrefix(scenario, "send-departure-") {
+		enableSnajpagentSendLookupRenewal(f, true)
+	}
 	services := f.server.snajpagentHistory.services.protected
 	services.turns = true
 	services.admitStop = func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error {

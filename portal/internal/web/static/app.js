@@ -2332,7 +2332,8 @@
       signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
       ...options, headers: {"X-Workspace-Conversation-Scope": getScope(), ...options.headers},
     }).catch(error => {
-      if (!signal?.aborted && error.status === 404 && error.code === "conversation_scope_retired") onRetired?.();
+      // The composer fences message replies against the selected operation.
+      if (path !== "message" && !signal?.aborted && error.status === 404 && error.code === "conversation_scope_retired") onRetired?.();
       throw error;
     });
     return {
@@ -3032,9 +3033,15 @@
       }
     };
     const reconnectSafe = () => !uploads?.count() || uploads.ready();
-    const pause = (keepUploads = false) => {
+    const pause = (keepUploads = false, finishStartedSend = false) => {
       cancelDeliveryCheck();
-      submissions.pause(); submissions.resume();
+      if (finishStartedSend && ownsScope() && active?.finishWhenHidden) {
+        // Hold the original transport and its deadline, but settle only by
+        // exact receipt lookup once this conversation is authorized again.
+        active.responsePaused = true;
+      } else {
+        submissions.pause(); submissions.resume();
+      }
       target.fresh.clear(); target.gestures.clear();
       target.provedLookup = null;
       lastActions = {};
@@ -3068,7 +3075,8 @@
       let settled = false;
       if (!retry) consume();
       update();
-      const current = () => target === state && currentScope() && ownsScope() && active === operation && read.isCurrent() &&
+      const current = () => !operation.responsePaused && target === state && currentScope() && ownsScope() &&
+        active === operation && read.isCurrent() &&
         requestScope === getScope() && requestClient === state.client && requestOwner === admittedOwner() &&
         (!original.owner || original.owner === requestOwner) &&
         (!lookup?.renewal || canRenew() && automaticHead(state) === original) &&
@@ -3132,6 +3140,9 @@
         const client = requestClient;
         const submitted = original.plan ? client.implementPlan(original, retry, read.signal) :
           original.action ? client.mutateQueue(original, retry, read.signal) : client.message(request, retry, read.signal, lookup?.renewal);
+        operation.finishWhenHidden = !read.signal.aborted && !retry && canRenew() && !original.ordinary &&
+          Boolean(restoreWaiting) && Boolean(original.owner) &&
+          automaticAttempt(state, original) && (!original.delivery || original.unbound === true);
         const receipt = await Promise.race([submitted, aborted]);
         if (!current() || read.signal.aborted) return;
         const ordinaryEvent = receipt?.[protectedOrdinaryEvent];
@@ -6470,7 +6481,7 @@
           queueView?.pause();
           setHistoryStale(renderedPage);
           pauseHistoryReads();
-          composer?.pause();
+          composer?.pause(false, inPage && !member);
           activitySnapshot = null;
           if (member) member.activity = null;
           stop?.invalidate(false);
@@ -6810,7 +6821,11 @@
         protectedSettings?.suspend(!boundScope());
       } else if (!member) protectedSettings?.resume();
     };
-    browser.addEventListener("pagehide", () => { inPage = false; observeVisibility(); });
+    browser.addEventListener("pagehide", () => {
+      inPage = false;
+      if (!historyVisible) composer?.pause();
+      observeVisibility();
+    });
     browser.addEventListener("pageshow", () => { inPage = true; observeVisibility(); });
     page.addEventListener("visibilitychange", observeVisibility);
     clearLimits = mountProtectedLimits({page, browser, assets, request, slug, getScope,
