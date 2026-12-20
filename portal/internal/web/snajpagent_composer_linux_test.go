@@ -254,6 +254,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 		"automatic-send-manual-first", "automatic-send-retained-steer",
 		"automatic-send-denied-401", "automatic-send-denied-403", "automatic-send-denied-404", "automatic-send-denied-owner",
 		"automatic-send-member-lead", "automatic-send-member-lead-retained", "automatic-send-denied-capability",
+		"automatic-send-receipt-fairness", "automatic-send-receipt-drop",
 		"layout-loading", "layout-queue-wait", "layout-queue-receipt-first", "layout-queue-history-first",
 		"layout-browser-return",
 	} {
@@ -339,6 +340,9 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				data.SelectedMember = r.URL.Query().Get("member")
 				data.ProtectedContinuity = strings.Repeat("b", 64)
 				data.ProtectedSendLookupRenewal = data.SelectedMember == "" && scenario == "automatic-send-member-lead"
+			}
+			if scenario == "member-direct" {
+				data.ProtectedContinuity = strings.Repeat("b", 64)
 			}
 			if scenario == "layout-browser-return" {
 				// Use the nondefault All filter without mounting the separate Room

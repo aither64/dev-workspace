@@ -11,6 +11,10 @@ const item = number => ({
   turnStatus: "completed",
 });
 const items = (first, last) => Array.from({length: last - first + 1}, (_, index) => item(first + index));
+const driveReceiptChecks = async (page, count, expected) => {
+  for (let elapsed = 0; count() < expected && elapsed < 12; elapsed++) await page.clock.runFor(500);
+  await expect.poll(count).toBe(expected);
+};
 
 async function checkDirectComposer(browser, baseURL, slug) {
   const context = await browser.newContext({ignoreHTTPSErrors: true});
@@ -60,7 +64,7 @@ async function checkDirectComposer(browser, baseURL, slug) {
   }, {position, status, result, headers});
   const committed = {turnId: "", steered: false};
   await expect(a.locator("#transcript .message")).toHaveCount(2);
-  assert.deepEqual(assets, ["?v=41"], "the shell selected the current shared composer after warming its predecessor");
+  assert.deepEqual(assets, ["?v=46"], "the shell selected the current shared composer after warming its predecessor");
   await expect(a.locator("#message-queue, #interrupt, #message-uploads")).toHaveCount(0);
   const frontierA = await a.evaluate(() => window.fixtureFrontiers.at(-1));
   assert.match(frontierA, /^[0-9a-f]{64}$/);
@@ -95,12 +99,12 @@ async function checkDirectComposer(browser, baseURL, slug) {
   await expect(preview(a)).toHaveText("Original draft");
   const retry = (await sends(a))[1];
   assert.deepEqual(retry, {...original, body: {...original.body, retry: true}});
-  await expect(check(a)).toBeDisabled();
+  await expect(check(a)).toBeHidden();
   await answer(a, 1, 409, {code: "message_pending", pending: true, delivery: ""});
-  await expect(a.locator(pendingRow)).toContainText("Message delivery is pending.");
+  await expect(a.locator(pendingRow)).toContainText("Sending…");
   await expect(message(a)).toHaveValue("Later draft");
   await count(a, 2);
-  await check(a).click();
+  await expect(check(a)).toBeHidden();
   await count(a, 3);
   assert.deepEqual((await sends(a))[2], retry);
   await answer(a, 2, 202, committed);
@@ -114,18 +118,18 @@ async function checkDirectComposer(browser, baseURL, slug) {
   await answer(a, 3, 202, committed);
   await expect(preview(a)).toHaveCount(0);
   await expect(message(a)).toHaveValue("");
-  await expect(check(a)).toBeDisabled();
+  await expect(check(a)).toBeHidden();
   await a.reload();
-  await count(a, 0);
-  await check(a).click();
   await count(a, 1);
   await expect(preview(a)).toHaveText("Later draft");
   assert.deepEqual((await sends(a))[0], {...changedScopeAttempt, body: {...changedScopeAttempt.body, retry: true}});
   await answer(a, 0, 503, {code: "message_not_sent", notSent: true, retryable: false});
-  await expect(preview(a)).toHaveCount(0);
+  await expect(a.locator(`${pendingRow}[data-receipt-state="failed"]`)).toContainText("Later draft");
+  await expect(a.locator(`${pendingRow}[data-receipt-state="failed"]`)).toContainText("Not sent");
   await expect(notice(a)).toHaveText("The message was not sent. Try again.");
-  await expect(message(a)).toHaveValue("Later draft");
+  await expect(message(a)).toHaveValue("");
 
+  await message(a).fill("Later draft");
   await send(a).click();
   await count(a, 2);
   await answer(a, 1, 503, {code: "message_not_sent", notSent: true, retryable: false},
@@ -178,12 +182,12 @@ async function checkDirectComposer(browser, baseURL, slug) {
   assert.equal(stalled.body.message, "//retry");
   await message(d).fill("Edited while sending");
   await d.clock.fastForward(36_000);
-  await expect(d.locator(pendingRow)).toContainText("Checking delivery…");
-  await expect(check(d)).toBeDisabled();
+  await expect(d.locator(pendingRow)).toContainText("Sending…");
+  await expect(check(d)).toBeHidden();
   await count(d, 2);
   assert.deepEqual((await sends(d))[1], {...stalled, body: {...stalled.body, retry: true}});
   await answer(d, 0, 404, {code: "conversation_scope_retired"});
-  await expect(d.locator(pendingRow)).toContainText("Checking delivery…");
+  await expect(d.locator(pendingRow)).toContainText("Sending…");
   await answer(d, 1, 202, committed);
   await expect(notice(d)).toBeHidden();
   await expect(message(d)).toHaveValue("Edited while sending");
@@ -476,7 +480,10 @@ async function checkProtectedComposer(page, baseURL, slug) {
   });
   const reply = (route, operation) => {
     const req = route.request(), body = req.postDataJSON();
-    calls.push({operation, body, frontier:req.headers()["x-workspace-send-frontier"]});
+    assert.equal(req.headers()["x-workspace-send-renewal"], undefined);
+    const scope = req.headers()["x-workspace-conversation-scope"];
+    assert.match(scope, /^[0-9a-f]{64}$/);
+    calls.push({operation, body, frontier:req.headers()["x-workspace-send-frontier"], scope});
     if (retained && body.delivery === "followUp" && !body.retry) {
       return route.fulfill({status: 503, json: {code: "message_not_sent", notSent: true, retryable: false}});
     }
@@ -583,12 +590,11 @@ async function checkProtectedComposer(page, baseURL, slug) {
     throw new Error(`queue offer unavailable after ${activityReads} activity reads: ${pageErrors.join("; ")}; ${await page.locator("#conversation-connection").textContent()}`,
       {cause: error});
   }
-  await expect(check).toBeEnabled();
-  assert.equal(calls.length, 1);
+  await expect.poll(() => calls.length).toBeGreaterThanOrEqual(1);
   assert.equal(calls[0].body.delivery, "followUp");
   assert.equal(calls[0].frontier, "b".repeat(64));
   await message.fill("keep this separate draft");
-  await check.click();
+  await driveReceiptChecks(page, () => calls.length, 2);
   await expect(check).toBeHidden();
   await expect(panel.getByText("queue work", {exact: true})).toHaveCount(1);
   await expect(page.locator(pendingRow)).toHaveCount(0);
@@ -616,8 +622,7 @@ async function checkProtectedComposer(page, baseURL, slug) {
   assert.equal(calls.length, 2, "command-like queue text entered the protected transport");
   await edit.fill("replace the queued message");
   await panel.getByRole("button", {name:"Save", exact:true}).click();
-  await expect(check).toBeEnabled();
-  await check.click();
+  await driveReceiptChecks(page, () => calls.length, 4);
   await expect(check).toBeHidden();
   assert.deepEqual(calls[3], {...calls[2], body:{...calls[2].body, retry:true}});
   assert.equal(calls[2].body.queuedSubmissionId, "e".repeat(64));
@@ -728,11 +733,12 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, nextInput
       downloadUrl: `/uploads/s-${slug}/${id}/content?conversationScope=${scope}`};
   });
   const first = Promise.withResolvers(), release = Promise.withResolvers(), requests = [], errors = [];
+  const releaseReloadLookup = Promise.withResolvers();
   let frontier = "c".repeat(64), ordinary = "1", offer = false, historyHeld = false;
   const joined = outcome === "steering_added", reloadLookup = outcome === "input_received" && !nextInput;
   page.on("pageerror", error => errors.push(error.message));
   page.setDefaultTimeout(5000);
-  await page.clock.install();
+  if (!reloadLookup) await page.clock.install();
   let queueReply = {json: []};
   await page.route("**/queue", route => route.fulfill(queueReply));
   await page.route("**/activity", route => route.fulfill({json: {
@@ -776,6 +782,7 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, nextInput
   });
   await page.route("**/message", async route => {
     const request = route.request(), body = request.postDataJSON();
+    assert.equal(request.headers()["x-workspace-send-renewal"], undefined);
     requests.push({body, mode: request.headers()["x-workspace-ordinary-send"],
       selection: request.headers()["x-workspace-send-frontier"], scope: request.headers()["x-workspace-conversation-scope"]});
     offer = false;
@@ -785,6 +792,7 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, nextInput
       // Here receipt settlement is still unresolved when the HTTP response is lost.
       if (reloadLookup) return route.abort();
     }
+    if (reloadLookup) await releaseReloadLookup.promise;
     // A settled race leaves Newest on the verified prefix without a new offer.
     historyHeld = false;
     const event = joined && !body.retry ? "input_received" : outcome;
@@ -796,7 +804,8 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, nextInput
   });
   const refresh = async (status = 200) => {
     const read = page.waitForResponse(response => response.url().endsWith("/thread/page"));
-    await page.clock.fastForward(300);
+    if (reloadLookup) await new Promise(resolve => setTimeout(resolve, 350));
+    else await page.clock.fastForward(300);
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
     assert.equal((await read).status(), status);
   };
@@ -883,23 +892,22 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, nextInput
     await refresh();
     await expect(receipts).toContainText(message);
   }
-  release.resolve();
   if (joined || reloadLookup) {
-    await expect(checkDelivery).toBeEnabled();
-    await expect(receipts).toContainText("Message delivery could not be confirmed.");
     if (reloadLookup) {
       const held = page.waitForResponse(response => response.url().endsWith("/thread/page"));
       await page.reload();
+      release.resolve();
       assert.equal((await held).status(), 503);
       await expect(retained).toHaveCount(0);
-      await expect(checkDelivery).toBeEnabled();
       await expect(draft).toHaveValue("");
-      assert.equal(requests.length, 1, "Reload cannot submit or look up the saved ordinary ID");
-    }
-    await checkDelivery.click();
-    await expectAcceptedRow();
+      releaseReloadLookup.resolve();
+    } else release.resolve();
+    if (reloadLookup) await expect.poll(() => requests.length).toBe(2);
+    else await driveReceiptChecks(page, () => requests.length, 2);
+    assert.equal(requests.filter(({body}) => !body.retry).length, 1);
     assert.deepEqual(requests[1], {...requests[0], body: {...requests[0].body, retry: true}});
-  }
+    if (!reloadLookup) await expectAcceptedRow();
+  } else release.resolve();
   await expect(checkDelivery).toBeHidden();
   await expect(draft).toHaveValue("");
   await expect(status).toBeHidden();
@@ -962,7 +970,6 @@ async function checkProtectedFIFO(page, baseURL, slug) {
   const legacy = {id: "e0b335be-55b4-4d12-8d27-44c95847f80a", selection: "a".repeat(64),
     message: "Legacy input with files", attachmentIds: ["903abb39-5c30-46a1-9c38-1436b03adaf1", "95777506-233f-46a2-a3d2-40649e5026c8"]};
   page.setDefaultTimeout(5000);
-  await page.clock.install();
   await page.route("**/queue", route => route.fulfill({json: []}));
   await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
   await page.route("**/thread/page**", route => route.fulfill({
@@ -972,7 +979,7 @@ async function checkProtectedFIFO(page, baseURL, slug) {
   await page.route("**/message", async route => {
     const request = route.request(), body = request.postDataJSON();
     calls.push({body, selection: request.headers()["x-workspace-send-frontier"]});
-    if (calls.length === 1) {
+    if (!body.retry && body.message === oldText) {
       original.resolve();
       await release.promise;
       return route.abort().catch(() => {});
@@ -988,6 +995,8 @@ async function checkProtectedFIFO(page, baseURL, slug) {
   const send = page.getByRole("button", {name: "Send", exact: true});
   const receipts = page.locator(pendingRow);
   const card = text => receipts.filter({hasText: text});
+  const fresh = () => calls.filter(({body}) => !body.retry);
+  const checksFor = id => calls.filter(({body}) => body.retry && body.clientUserMessageId === id);
   const capture = async text => { await draft.fill(text); await send.click(); await expect(draft).toHaveValue(""); };
   await page.goto(base);
   await expect(page.locator("#transcript .message.user")).toHaveCount(1);
@@ -1003,8 +1012,10 @@ async function checkProtectedFIFO(page, baseURL, slug) {
   await expect(card(legacy.message)).toContainText("2 files");
   await expect(draft).toHaveValue("");
   assert.equal(await page.evaluate(key => localStorage.getItem(key), legacyKeys.uploads), "[]");
-  assert.equal(calls.length, 0);
+  await expect.poll(() => checksFor(legacy.id).length).toBeGreaterThanOrEqual(1);
+  assert.equal(fresh().length, 0, "reload cannot issue an original saved attachment attempt");
   await capture(oldText);
+  await expect.poll(() => fresh().length).toBe(1);
   await original.promise;
   await capture("Drop this waiting input");
   await card("Drop this waiting input").getByRole("button", {name: "Drop message", exact: true}).click();
@@ -1012,42 +1023,46 @@ async function checkProtectedFIFO(page, baseURL, slug) {
   await capture(newText);
   await expect(card(newText)).toHaveAttribute("data-receipt-state", "waiting");
   await expect(card(newText).locator("span")).toHaveText(newText);
-  assert.equal(calls.length, 1);
+  assert.equal(fresh().length, 1);
 
-  const first = calls[0];
+  const first = fresh()[0];
   frontier = "d".repeat(64);
   rows.push({itemId: "event/14/input_received", kind: "userMessage", text: newText});
   await page.reload();
   release.resolve();
-  await expect(card(oldText)).toContainText("Message delivery could not be confirmed.");
+  await expect(card(oldText)).toBeVisible();
   await expect(draft).toHaveValue("");
   await expect(page.locator("#transcript .message.user")).toHaveCount(2);
-  assert.equal(calls.length, 1);
+  const olderID = first.body.clientUserMessageId;
+  await expect.poll(() => checksFor(olderID).length).toBeGreaterThanOrEqual(1);
+  assert.equal(fresh().length, 1, "passive recovery cannot activate the unissued waiting capture");
   await card(newText).getByRole("button", {name: "Resume sending", exact: true}).click();
-  await expect.poll(() => calls.length).toBe(2);
+  await expect.poll(() => fresh().length).toBe(2);
   await expect(card(newText)).toHaveAttribute("data-receipt-state", "accepted");
-  assert.notEqual(calls[1].body.clientUserMessageId, first.body.clientUserMessageId);
-  assert.deepEqual(calls[1], {body: {message: newText, clientUserMessageId: calls[1].body.clientUserMessageId, retry: false}, selection: frontier});
+  const successor = fresh()[1];
+  assert.notEqual(successor.body.clientUserMessageId, olderID);
+  assert.deepEqual(successor, {body: {message: newText, clientUserMessageId: successor.body.clientUserMessageId, retry: false}, selection: frontier});
 
-  await card(oldText).getByRole("button", {name: "Check delivery", exact: true}).click();
-  await expect(card(oldText)).toContainText("Message delivery is pending.");
-  assert.deepEqual(calls[2], {...first, body: {...first.body, retry: true}});
+  for (const call of calls.filter(({body}) => body.retry)) {
+    if (call.body.clientUserMessageId === olderID) {
+      assert.deepEqual(call, {...first, body: {...first.body, retry: true}});
+    } else assert.deepEqual(call, {selection: legacy.selection, body: {message: legacy.message,
+      attachmentIds: legacy.attachmentIds, clientUserMessageId: legacy.id, retry: true}});
+  }
+  await expect(page.getByRole("button", {name: "Check delivery", exact: true})).toBeHidden();
   await draft.fill("Preserve an independent draft");
-  await card(legacy.message).getByRole("button", {name: "Check delivery", exact: true}).click();
-  await expect(card(legacy.message)).toContainText("Message delivery is pending.");
-  assert.deepEqual(calls[3], {selection: legacy.selection, body: {message: legacy.message,
-    attachmentIds: legacy.attachmentIds, clientUserMessageId: legacy.id, retry: true}});
   assert.equal(await page.evaluate(key => sessionStorage.getItem(key), legacyKeys.key), JSON.stringify(legacy));
   await expect(draft).toHaveValue("Preserve an independent draft");
   rows.push({itemId: "event/15/input_received", kind: "userMessage", text: newText});
   const newest = page.waitForResponse(response => response.url().endsWith("/thread/page"));
-  await page.clock.fastForward(350);
+  await new Promise(resolve => setTimeout(resolve, 350));
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   assert.equal((await newest).status(), 200);
   await expect(page.locator('[data-transcript-entry-key="event/15/input_received"]')).toBeVisible();
   await expect(card(newText)).toHaveCount(0);
   await expect(card(oldText)).toBeVisible();
-  assert.equal(calls.length, 4);
+  assert.equal(fresh().length, 2);
+  assert.equal(checksFor(successor.body.clientUserMessageId).length, 0, "an anchored acceptance needs no receipt polling");
 }
 
 async function checkProtectedRenewableSend(page, baseURL, slug) {
@@ -1161,16 +1176,25 @@ async function checkProtectedRenewableSend(page, baseURL, slug) {
 async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
   const url = `${baseURL}/${slug}/`, threadId = "a".repeat(32), owner = "b".repeat(64);
   const retained = scenario === "retained-steer", turn = "7".repeat(32);
+  const receiptDrop = scenario === "receipt-drop";
   const memberLead = scenario.startsWith("member-lead"), resumedCapability = scenario === "denied-capability";
   const denied = /^denied-(401|403|404|owner)$/.exec(scenario);
   const firstText = "Original synthetic automatic input", secondText = "Later synthetic waiting input";
   const rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier input"}];
   const calls = [];
+  const legacyAttempts = Array.from({length: scenario === "manual-first" ? 1 : scenario === "receipt-fairness" ? 18 : 0}, (_, index) => ({
+    id: `${String(index + 1).padStart(8, "0")}-0000-4000-8000-000000000001`, selection: "2".repeat(64),
+    message: `Older attachment attempt ${index + 1}`, attachmentIds: ["903abb39-5c30-46a1-9c38-1436b03adaf1"],
+  }));
+  const legacyByID = new Map(legacyAttempts.map(attempt => [attempt.id, attempt]));
+  const legacyChecks = [];
+  const legacyTimes = [];
+  let historyReads = 0;
   const initialOffer = "c".repeat(64), renewedOffer = "d".repeat(64);
   let offer = initialOffer, currentOwner = owner, landingDenied = false, landingGate = null, landingRenewal = true;
   const landingCalls = [];
   let rejoinHTML = "";
-  const realNavigation = ["legacy", "owner"].includes(scenario);
+  const realNavigation = ["legacy", "owner", "late-winner"].includes(scenario) || legacyAttempts.length > 0;
   page.setDefaultTimeout(7500);
   // Use real navigation timing for the original-D compatibility witness.
   if (!realNavigation) await page.clock.install();
@@ -1185,7 +1209,7 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
       return fetchOriginal(input, {...options, signal: undefined});
     };
   }, `/${slug}/`);
-  if (scenario === "drop") await page.addInitScript(() => {
+  if (scenario === "drop" || receiptDrop) await page.addInitScript(() => {
     const fetchOriginal = window.fetch;
     window.fetch = (input, options) => {
       if (String(input).endsWith("/message") && JSON.parse(options.body).retry) {
@@ -1217,10 +1241,15 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
     const source = await response.text();
     const scope = /<body\b[^>]*\bdata-conversation-scope="([0-9a-f]{64})"/.exec(source)?.[1];
     assert(scope, "the fixture serves an admitted conversation scope");
-    const renewal = retained ? "" : " data-send-lookup-renewal";
+    const renewal = retained || receiptDrop || !landingRenewal ? "" : " data-send-lookup-renewal";
     const originalD = scenario === "legacy" ? " data-original-previous-primary" : "";
-    const html = source.replace(/<meta name="protected-conversation-binding"[^>]*>/, "")
+    let html = source.replace(/<meta name="protected-conversation-binding"[^>]*>/, "")
       .replace("</head>", `<meta name="protected-conversation-binding" content="${currentOwner}" data-scope="${scope}"${renewal}${originalD}></head>`);
+    if (scenario === "late-winner" && !landingRenewal) {
+      const delivery = /<button id="message-check-delivery"[^>]*>[^<]*<\/button>/.exec(html)?.[0];
+      assert(delivery);
+      html = html.replace(/<form id="message-form"[^>]*>[\s\S]*?<\/form>/, delivery);
+    }
     rejoinHTML = html;
     await route.fulfill({response, body: html});
   });
@@ -1237,11 +1266,24 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
   await page.route("**/activity", async route => route.fulfill({json: {threadId, observedAtMs: await page.evaluate(() => Date.now()),
     currentState: retained ? "working" : "idle", ...(retained ? {currentTurnId: turn} : {})},
     headers: retained ? {"X-Workspace-Steer-Frontier": initialOffer} : {}}));
-  await page.route("**/thread/page**", route => route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
-    ...(offer && !retained ? {"X-Workspace-Send-Frontier": offer} : {})},
-    json: {threadId, status: retained ? "active" : "idle", entries: rows, hasOlder: false}}));
+  await page.route("**/thread/page**", route => {
+    historyReads++;
+    return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
+      ...(offer && !retained ? {"X-Workspace-Send-Frontier": offer} : {})},
+      json: {threadId, status: retained ? "active" : "idle", entries: rows, hasOlder: false}});
+  });
   await page.route("**/message", async route => {
     const request = route.request(), body = request.postDataJSON(), headers = request.headers();
+    const saved = legacyByID.get(body.clientUserMessageId);
+    if (saved) {
+      assert.deepEqual(body, {clientUserMessageId: saved.id, message: saved.message, attachmentIds: saved.attachmentIds, retry: true});
+      assert.equal(headers["x-workspace-send-frontier"], saved.selection);
+      assert.equal(headers["x-workspace-send-renewal"], undefined);
+      legacyChecks.push(saved.id);
+      legacyTimes.push(Date.now());
+      return route.fulfill({status: 409, json: {code: "message_pending", pending: true,
+        clientUserMessageId: body.clientUserMessageId, delivery: ""}}).catch(() => {});
+    }
     const reply = Promise.withResolvers();
     calls.push({body, selection: headers["x-workspace-send-frontier"], scope: headers["x-workspace-conversation-scope"],
       renewal: headers["x-workspace-send-renewal"], reply: reply.resolve});
@@ -1272,6 +1314,7 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
     json: {clientUserMessageId: call.body.clientUserMessageId, turnId: "", steered: false}});
   const publishRow = (text, sequence) => rows.push({itemId: `event/${sequence}/input_received`, kind: "userMessage", text});
   const refresh = async () => {
+    if (realNavigation) await new Promise(resolve => setTimeout(resolve, 350));
     await page.evaluate(() => dispatchEvent(new Event("online")));
     if (!realNavigation) await page.clock.fastForward(500);
   };
@@ -1289,6 +1332,7 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
     // Let the first Lead check arrive only after another seat is selected.
     await expect.poll(() => landingCalls.length).toBe(1);
     await picker.selectOption("implementer0");
+    await page.clock.runFor(250);
     await expect(transcript).toHaveText("Selected member history");
     assert.equal(await page.evaluate(() => window.fixtureLeadLandings[0]?.aborted), true);
     const staleLanding = page.waitForResponse(reply => reply.url() === url && !reply.request().isNavigationRequest());
@@ -1311,34 +1355,29 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
     assert.equal(await page.evaluate(() => window.fixtureSameDocument), true);
   } else await page.goto(url);
   await expect(page.locator("#transcript .message.user")).toHaveCount(1);
-  const manual = {id: "00000000-0000-4000-8000-000000000001", selection: "2".repeat(64),
-    message: "Older manual attachment attempt", attachmentIds: ["903abb39-5c30-46a1-9c38-1436b03adaf1"]};
-  const manualRow = card(manual.message);
-  const manualCheck = row => row.getByRole("button", {name: "Check delivery", exact: true});
-  if (scenario === "manual-first") {
-    await page.evaluate(attempt => {
+  const olderRows = pending.filter({hasText: "Older attachment attempt"});
+  if (legacyAttempts.length) {
+    await page.evaluate(attempts => {
       const target = document.body.dataset.protectedDirectKey;
-      sessionStorage.setItem(`workspace-portal.protected-direct.${target}.unresolved.${attempt.id}`, JSON.stringify(attempt));
-    }, manual);
+      for (const attempt of attempts) {
+        sessionStorage.setItem(`workspace-portal.protected-direct.${target}.unresolved.${attempt.id}`, JSON.stringify(attempt));
+      }
+    }, legacyAttempts);
     await page.reload();
-    await expect(manualCheck(manualRow)).toBeEnabled();
+    assert.equal(await page.evaluate(() => performance.getEntriesByType("navigation")[0].type), "reload");
+    await expect(olderRows).toHaveCount(legacyAttempts.length);
+    await expect.poll(() => legacyChecks.length).toBeGreaterThanOrEqual(1);
   }
   await capture(firstText);
   const original = await next(0);
   assert.equal(original.body.retry, false);
   if (memberLead) {
-    const manual = scenario.endsWith("retained");
-    if (!manual) offer = "";
+    const retainedLead = scenario.endsWith("retained");
+    if (!retainedLead) offer = "";
     original.reply(null);
-    if (manual) {
-      await expect(manualCheck(card(firstText))).toBeEnabled();
-      await page.clock.fastForward(10_000);
-      assert.equal(calls.length, 1, "a scoped Lead landing with an absent capability stays manual");
-      await manualCheck(card(firstText)).click();
-    }
     const checked = await next(1);
     let delivery = checked;
-    if (manual) {
+    if (retainedLead) {
       assert.deepEqual(checked.body, {...original.body, retry: true});
       assert.equal(checked.selection, original.selection);
       assert.equal(checked.scope, original.scope);
@@ -1365,11 +1404,48 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
     await refresh();
     await expect(page.locator("#transcript .message.user")).toHaveText(["Earlier input", firstText]);
     await expect(pending).toHaveCount(0);
-    assert.equal(calls.length, manual ? 2 : 3);
+    await noManualCheck();
+    assert.equal(calls.length, retainedLead ? 2 : 3);
     return;
   }
-  if (scenario === "manual-first") {
-    assert(original.body.clientUserMessageId > manual.id, "the older manual UUID sorts before the automatic one");
+  if (receiptDrop) {
+    pendingReply(original);
+    const firstCheck = await next(1);
+    const passive = check => {
+      assert.deepEqual(check.body, {...original.body, retry: true});
+      assert.equal(check.selection, original.selection);
+      assert.equal(check.scope, original.scope);
+      assert.equal(check.renewal, undefined);
+    };
+    passive(firstCheck);
+    const hide = hidden => page.evaluate(hidden => {
+      Object.defineProperty(document, "hidden", {configurable: true, value: hidden});
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+    await hide(true);
+    assert.equal(await page.evaluate(() => window.fixtureLookupAbort.aborted), true);
+    pendingReply(firstCheck);
+    await page.clock.fastForward(10_000);
+    assert.equal(calls.length, 2, "hidden tabs do not check receipts");
+    await hide(false);
+    const resumed = await next(2);
+    passive(resumed);
+    await noManualCheck();
+    await draft.fill("Keep this independent draft");
+    await card(firstText).getByRole("button", {name: "Drop message", exact: true}).click();
+    assert.equal(await page.evaluate(() => window.fixtureLookupAbort.aborted), true);
+    acceptReply(resumed, 15);
+    await expect(pending).toHaveCount(0);
+    publishRow(firstText, 15);
+    await refresh();
+    await expect(page.locator("#transcript .message.user")).toHaveText(["Earlier input", firstText]);
+    await expect(draft).toHaveValue("Keep this independent draft");
+    await page.clock.fastForward(10_000);
+    assert.equal(calls.length, 3, "Drop removes only the local receipt retry");
+    return;
+  }
+  if (legacyAttempts.length) {
+    assert(original.body.clientUserMessageId > legacyAttempts[0].id, "an older attachment UUID sorts before the qualified one");
     await capture(secondText);
     offer = "";
     original.reply(null);
@@ -1377,12 +1453,12 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
     lookup(absence, original);
     await expect(card(secondText)).toHaveAttribute("data-receipt-state", "waiting");
     await expect(card(firstText)).toContainText("Sending…");
-    await expect(manualRow).toBeVisible();
+    await expect(olderRows).toHaveCount(legacyAttempts.length);
     const absenceReply = page.waitForResponse(response => response.url().endsWith("/message") && response.status() === 503);
     absence.reply({status: 503, headers: {"X-Workspace-Send-Renewal": "1"},
       json: {code: "message_not_sent", notSent: true, retryable: true}});
     assert.equal(await (await absenceReply).finished(), null);
-    await page.clock.runFor(350);
+    await expect(card(firstText)).toContainText("Sending…");
     assert.equal(calls.length, 2, "absence alone cannot issue when no offer is available");
     offer = renewedOffer;
     const newest = page.waitForResponse(response => response.url().endsWith("/thread/page") &&
@@ -1403,14 +1479,14 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
     acceptReply(successor, 16);
     await refresh();
     await expect(page.locator("#transcript .message.user")).toHaveText(["Earlier input", firstText, secondText]);
-    await expect(pending).toHaveCount(1);
-    await manualCheck(manualRow).click();
-    const check = await next(4);
-    assert.deepEqual(check.body, {message: manual.message, attachmentIds: manual.attachmentIds,
-      clientUserMessageId: manual.id, retry: true});
-    assert.equal(check.selection, manual.selection);
-    assert.equal(check.renewal, undefined);
-    pendingReply(check);
+    await expect(pending).toHaveCount(legacyAttempts.length);
+    assert.equal(calls.length, 4, "pending receipt checks did not block the qualified head or its successor");
+    await expect.poll(() => [...new Set(legacyChecks)].sort(), {timeout: 24_000,
+      message: "all eligible older receipts receive a turn"}).toEqual([...legacyByID.keys()]);
+    assert(legacyTimes.every((time, index) => !index || time - legacyTimes[index - 1] >= 800),
+      "the mixed queue must use the shared paced lookup lane");
+    assert.equal(calls.length, 4, "settled IDs do not return to the scheduler");
+    await noManualCheck();
     return;
   }
   if (retained) {
@@ -1418,19 +1494,33 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
     assert.equal(original.body.delivery, "steer");
     assert.equal(original.renewal, undefined);
     pendingReply(original);
-    await page.clock.fastForward(10_000);
-    await expect(manualCheck(card(firstText))).toBeEnabled();
-    assert.equal(calls.length, 1, "an owner proof without renewal authority cannot opt into automatic lookup");
-    await manualCheck(card(firstText)).click();
     const check = await next(1);
     assert.deepEqual(check.body, {...original.body, retry: true});
     assert.equal(check.selection, original.selection);
     assert.equal(check.renewal, undefined);
-    check.reply({status: 202, headers: {"X-Workspace-Input-Event": "event/15/steering_added"},
-      json: {clientUserMessageId: original.body.clientUserMessageId, turnId: turn, steered: true}});
+    await noManualCheck();
+    const steered = {clientUserMessageId: original.body.clientUserMessageId, turnId: turn, steered: true};
+    check.reply({status: 202, json: steered});
     await expect(card(firstText)).toHaveAttribute("data-receipt-state", "accepted");
+    await page.clock.runFor(250);
+    assert.equal(calls.length, 2, "acceptance without an anchor must not reset the lookup timer");
+    const unchanged = await next(2);
+    assert.deepEqual(unchanged.body, check.body);
+    const readsBeforeUnchanged = historyReads;
+    unchanged.reply({status: 202, json: steered});
+    await page.clock.runFor(750);
+    assert.equal(historyReads, readsBeforeUnchanged, "an unchanged acceptance does not refresh History");
+    assert.equal(calls.length, 3, "an unchanged acceptance keeps the same backoff");
+    const anchored = await next(3);
+    assert.deepEqual(anchored.body, check.body);
+    assert.equal(anchored.scope, check.scope);
+    assert.equal(anchored.selection, check.selection);
+    assert.equal(anchored.renewal, undefined);
+    await expect(card(firstText)).toHaveAttribute("data-receipt-state", "accepted");
+    anchored.reply({status: 202, headers: {"X-Workspace-Input-Event": "event/15/steering_added"}, json: steered});
     await page.clock.fastForward(10_000);
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 4);
+    assert.equal(calls.filter(({body}) => !body.retry).length, 1);
     return;
   }
   if (denied || resumedCapability) {
@@ -1484,11 +1574,13 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
       assert.equal(calls.length, 2, "the absent capability cannot issue the younger Send or check the held head");
       assert.equal((await savedAttempt())?.message, firstText);
       landingRenewal = true;
+      // Reproof without a renewal marker backs off before the next landing.
+      await page.clock.fastForward(5_500);
       await refresh();
+      await expect.poll(() => landingCalls.some(call => !call.denied && call.renewal)).toBe(true);
       const resumed = await next(2);
       lookup(resumed, original);
       await expect(card(secondText)).toHaveAttribute("data-receipt-state", "waiting");
-      assert(landingCalls.some(call => !call.denied && call.renewal), "a restored capability preceded the lookup");
       publishRow(firstText, 15);
       acceptReply(resumed, 15);
       const successor = await next(3);
@@ -1619,7 +1711,7 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
       json: {code: "message_not_sent", notSent: true, retryable: true}});
     const response = await absence;
     assert.equal(await response.finished(), null);
-    await page.clock.runFor(350);
+    await refresh();
     offer = renewedOffer;
     const newest = page.waitForResponse(response => response.url().endsWith("/thread/page") &&
       response.headers()["x-workspace-send-frontier"] === renewedOffer);
@@ -1628,21 +1720,69 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
     const renewed = await next(2);
     assert.deepEqual(renewed.body, original.body);
     assert.equal(renewed.selection, renewedOffer);
-    renewed.reply({status: 409, json: {error: "Receipt has original selection"}});
-    let winner = await next(3);
-    if (winner.selection === renewedOffer) {
-      lookup(winner, renewed);
-      winner.reply({status: 409, json: {error: "Receipt has original selection"}});
-      winner = await next(4);
-    }
-    lookup(winner, original);
+    landingRenewal = false;
+    offer = "";
+    const savedOffer = id => page.evaluate(id => {
+      const key = `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}.unresolved.${id}`;
+      return JSON.parse(sessionStorage.getItem(key));
+    }, id);
+    const beforeReload = await savedOffer(original.body.clientUserMessageId);
+    assert.deepEqual(beforeReload?.previousOffers, [{selection: original.selection}]);
+    await page.reload();
+    renewed.reply(null);
+    assert.equal(await page.evaluate(() => performance.getEntriesByType("navigation")[0]?.type), "reload");
+    assert.deepEqual(await savedOffer(original.body.clientUserMessageId), beforeReload);
+    const binding = page.locator('meta[name="protected-conversation-binding"]');
+    await expect(binding).toHaveAttribute("content", owner);
+    assert.equal(await binding.getAttribute("data-send-lookup-renewal"), null);
+    await expect(send).toHaveCount(0);
+
+    const passiveLookup = (call, expected) => {
+      assert.deepEqual(call.body, {...expected.body, retry: true});
+      assert.equal(call.selection, expected.selection);
+      assert.equal(call.scope, expected.scope);
+      assert.equal(call.renewal, undefined);
+    };
+    const miss = {status: 409, json: {error: "Receipt has original selection"}};
+    const latest = await next(3);
+    passiveLookup(latest, renewed);
+    latest.reply(miss);
+    const deniedOld = await next(4);
+    passiveLookup(deniedOld, original);
+    landingDenied = true;
+    const refusal = page.waitForResponse(reply => reply.url().endsWith("/message") && reply.status() === 403);
+    deniedOld.reply({status: 403, json: {error: "Authorization must be rechecked"}});
+    assert.equal(await (await refusal).finished(), null);
+    await expect.poll(async () => {
+      await refresh();
+      return landingCalls.some(call => call.denied);
+    }).toBe(true);
+    assert.equal(calls.length, 5, "a denied lookup cannot advance to another selector without fresh admission");
+    await expect(pending).toHaveCount(1);
+    await expect(page.locator("#transcript .message.user")).toHaveText("Earlier input");
+
+    landingDenied = false;
+    await expect.poll(async () => {
+      await refresh();
+      return calls.length;
+    }, {timeout: 10_000}).toBe(6);
+    const resumed = await next(5);
+    passiveLookup(resumed, renewed);
+    resumed.reply(miss);
+    const winner = await next(6);
+    passiveLookup(winner, original);
+    winner.reply({status: 202, json: {clientUserMessageId: original.body.clientUserMessageId, turnId: "", steered: false}});
+    await expect(card(firstText)).toHaveAttribute("data-receipt-state", "accepted");
+    // The accepted receipt may wait for the full passive backoff before it gains an anchor.
+    await expect.poll(() => calls.length, {timeout: 10_000}).toBe(8);
+    const anchored = await next(7);
+    passiveLookup(anchored, original);
     publishRow(firstText, 15);
-    acceptReply(winner, 15);
+    acceptReply(anchored, 15);
     await refresh();
     await expect(page.locator("#transcript .message.user")).toHaveText(["Earlier input", firstText]);
     await expect(pending).toHaveCount(0);
-    assert.deepEqual(calls.filter(call => !call.body.retry).map(call => call.body.clientUserMessageId),
-      [original.body.clientUserMessageId, original.body.clientUserMessageId]);
+    assert.deepEqual(calls.filter(call => !call.body.retry), [original, renewed]);
     return;
   }
   if (scenario === "owner") {
@@ -4103,6 +4243,8 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   const offers = {implementer0: "1".repeat(64), implementer1: "2".repeat(64)};
   const lead = "3".repeat(32);
   const calls = [];
+  const refusedMessage = "Original member draft with a lost refusal";
+  const refusedCalls = [], publishRefusal = Promise.withResolvers();
   await page.clock.install();
   let firstHistoryDenied = false, secondHistory = "initial", earlierPages = 0, deliveredPages = 0;
   const firstSecondHistory = Promise.withResolvers(), deliveredSecondHistory = Promise.withResolvers();
@@ -4169,8 +4311,19 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
     assert.ok(address in scopes);
     assert.equal(request.headers()["x-workspace-conversation-scope"], scopes[address]);
     assert.equal(request.headers()["x-workspace-send-frontier"], offers[address]);
+    assert.equal(request.headers()["x-workspace-send-renewal"], undefined);
     const body = request.postDataJSON();
     calls.push({address, body});
+    if (body.message === refusedMessage) {
+      assert.equal(address, "implementer0");
+      refusedCalls.push(body);
+      if (!body.retry) return route.abort("connectionreset");
+      const attempt = refusedCalls.length;
+      if (attempt === 4) await publishRefusal.promise;
+      const marker = attempt === 2 ? {} : {"X-Workspace-Member-Refusal": attempt === 3 ? "1, 1" : "1"};
+      return route.fulfill({status: 503, headers: marker,
+        json: {code: "message_not_sent", notSent: true, retryable: false}});
+    }
     if (address === "implementer0") {
       if (body.retry) await firstMemberDelivery.receipt.promise;
       else {
@@ -4179,8 +4332,10 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
       }
     }
     if (address === "implementer1") await secondReceipt.promise;
-    await route.fulfill({status: 202, ...(address === "implementer1" ? {headers: {"X-Workspace-Input-Event": "event/9/input_received"}} : {}), json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}})
-      .catch(error => { if (body.retry || address !== "implementer0") throw error; });
+    const anchor = address === "implementer1" ? 9 : body.retry ? 17 : 15;
+    await route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": `event/${anchor}/input_received`},
+      json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}})
+      .catch(error => { if (address !== "implementer0") throw error; });
   });
   await page.goto(`${baseURL}/${slug}/`);
   const picker = page.locator("#codex-member"), editor = page.locator("#message-form textarea");
@@ -4273,13 +4428,12 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   await picker.selectOption("lead");
   await expect(editor).toHaveValue("Lead draft");
   await expect(check).toBeHidden();
+  assert.equal(calls.length, 2, "the Lead view cannot look up a member's receipt");
   await picker.selectOption("implementer0");
-  await check.click();
-  await expect.poll(() => calls.filter(({body}) => body.retry).length).toBe(1);
+  await driveReceiptChecks(page, () => calls.filter(({body}) => body.retry).length, 1);
   await expect(preview).toHaveText("Only first member");
   await expect(editor).toHaveValue("");
-  await expect(check).toBeVisible();
-  await expect(check).toBeDisabled();
+  await expect(check).toBeHidden();
   await expect(send).toBeDisabled();
   firstMemberDelivery.receipt.resolve();
   await expect(editor).toHaveValue("");
@@ -4313,13 +4467,43 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   await expect(editor).toHaveValue("Lead draft");
   firstMemberDelivery.delayed.resolve();
   await picker.selectOption("implementer0");
-  await check.click();
-  await expect.poll(() => calls.filter(({body}) => body.retry).length).toBe(2);
+  await driveReceiptChecks(page, () => calls.filter(({body}) => body.retry).length, 2);
+  const cancelled = calls.at(-1);
+  const held = firstMemberDelivery.receipt;
+  await picker.selectOption("lead");
+  await expect(editor).toHaveValue("Lead draft");
+  held.resolve();
+  await page.clock.runFor(250);
+  assert.equal(calls.filter(({body}) => body.retry).length, 2);
+  firstMemberDelivery.receipt = Promise.withResolvers();
+  await picker.selectOption("implementer0");
+  await driveReceiptChecks(page, () => calls.filter(({body}) => body.retry).length, 3);
+  assert.deepEqual(calls.at(-1), cancelled);
   firstMemberDelivery.receipt.resolve();
   await expect(check).toBeHidden();
   await expect(editor).toHaveValue(edited);
-  assert.equal(calls.at(-1).body.clientUserMessageId, calls.at(-2).body.clientUserMessageId);
+  assert.deepEqual(calls.filter(({body}) => !body.retry).map(({address, body}) => [address, body.message]), [
+    ["implementer0", "Only first member"], ["implementer1", "Only second member"], ["implementer0", edited],
+  ]);
+  assert.equal(calls.at(-1).body.clientUserMessageId, calls.find(({body}) => !body.retry && body.message === edited).body.clientUserMessageId);
   assert.notEqual(calls.at(-1).body.clientUserMessageId, calls[0].body.clientUserMessageId);
+
+  await editor.fill(refusedMessage);
+  await expect(send).toBeEnabled();
+  await send.click();
+  await expect.poll(() => refusedCalls.length).toBe(1);
+  await editor.fill("A newer member draft");
+  await driveReceiptChecks(page, () => refusedCalls.length, 4);
+  const refusedRow = page.locator(pendingRow).filter({hasText: refusedMessage});
+  await expect(refusedRow).toHaveAttribute("data-receipt-state", "sending");
+  await expect(refusedRow).toContainText("Sending…");
+  publishRefusal.resolve();
+  await expect(refusedRow).toHaveAttribute("data-receipt-state", "failed");
+  await expect(refusedRow).toContainText("Not sent");
+  await expect(editor).toHaveValue("A newer member draft");
+  await page.clock.runFor(6000);
+  assert.deepEqual(refusedCalls, [refusedCalls[0], ...Array(3).fill({...refusedCalls[0], retry: true})]);
+  assert.equal(refusedCalls[0].retry, false);
 
   await page.goto(`${baseURL}/${slug}/?member-send-only=1`);
   await expect(editor).toBeHidden();
@@ -4587,6 +4771,7 @@ async function checkProtectedPlan(page, baseURL, slug) {
   });
   await page.route("**/implement-plan", route => {
     const req = route.request(), body = req.postDataJSON();
+    assert.equal(req.headers()["x-workspace-send-renewal"], undefined);
     calls.push({body, selection: req.headers()["x-workspace-plan-selection"]});
     if (body.action === "same") return route.fulfill({status: 409, json:{code:"message_pending", pending:true,
       clientUserMessageId:body.clientUserMessageId, delivery:""}});
@@ -4613,8 +4798,7 @@ async function checkProtectedPlan(page, baseURL, slug) {
   await expect(message).toBeHidden();
   assert.equal(calls.length, 0, "selection dispatched implementation");
   await same.click();
-  await expect(check).toBeEnabled();
-  await check.click();
+  await expect.poll(() => calls.length).toBe(2);
   await expect(check).toBeHidden();
   assert.equal(calls.length, 2);
   assert.match(calls[0].selection, /^[0-9a-f]{64}$/);
@@ -4792,9 +4976,16 @@ async function checkWorkingFileHistory(page, baseURL, slug, historyFirst) {
 }
 
 async function checkFileDelivery(page, baseURL, slug) {
-  const requests = [];
+  const requests = [], uploads = [];
+  const permitLookup = Promise.withResolvers();
   page.on("request", request => {
-    if (new URL(request.url()).pathname === `/codex/conversations/${slug}/message`) requests.push(request);
+    const path = new URL(request.url()).pathname;
+    if (path === `/codex/conversations/${slug}/message`) requests.push(request);
+    if (path.startsWith(`/uploads/s-${slug}`) && request.method() !== "GET") uploads.push(request.method());
+  });
+  await page.route("**/message", async route => {
+    if (route.request().postDataJSON().retry) await permitLookup.promise;
+    return route.continue();
   });
   const replyToMessage = () => page.waitForResponse(response => response.url().endsWith("/message"));
   const send = page.getByRole("button", {name: "Send", exact: true});
@@ -4839,17 +5030,18 @@ async function checkFileDelivery(page, baseURL, slug) {
   assert.equal((await first).status(), 409);
   const preview = page.locator(`${pendingRow} span`);
   await expect(preview).toHaveText("1 file");
-  await expect(check).toBeEnabled();
-  assert.equal(requests.length, 1);
+  await expect(check).toBeHidden();
   const original = requests[0].postDataJSON();
   assert.equal(original.message, "");
   assert.equal(original.retry, false);
   assert.equal(original.attachmentIds.length, 1);
   assert.match(original.attachmentIds[0], /^[a-f0-9-]{36}$/);
 
-  await page.getByRole("textbox", {name: "Message"}).fill("Keep this newer draft");
+  await message.fill("Keep this newer draft");
+  const originalUploadOperations = [...uploads];
   const second = replyToMessage();
-  await check.click();
+  await driveReceiptChecks(page, () => requests.length, 2);
+  permitLookup.resolve();
   assert.equal((await second).status(), 202);
   await expect(page.locator("#message-submission-status")).toBeHidden();
   await expect(check).toBeHidden();
@@ -4857,6 +5049,9 @@ async function checkFileDelivery(page, baseURL, slug) {
   assert.equal(requests.length, 2);
   assert.deepEqual(requests[1].postDataJSON(), {...original, retry: true});
   assert.equal(requests[1].headers()["x-workspace-send-frontier"], requests[0].headers()["x-workspace-send-frontier"]);
+  assert.equal(requests[1].headers()["x-workspace-conversation-scope"], requests[0].headers()["x-workspace-conversation-scope"]);
+  assert.equal(requests[1].headers()["x-workspace-send-renewal"], undefined);
+  assert.deepEqual(uploads, originalUploadOperations, "passive receipt lookup did not prepare or upload files again");
   const fileLink = page.locator("#transcript").getByRole("link", {name: "fixture.txt", exact: true});
   await expect(fileLink).toHaveAttribute("href", new RegExp(
     `^/uploads/s-${slug}/${original.attachmentIds[0]}/content\\?conversationScope=[0-9a-f]{64}$`));
@@ -4889,21 +5084,20 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
   await other.goto(url);
   await expect(other.locator("#transcript .message")).toHaveCount(2);
   await expect(other.getByRole("button", {name: "Check delivery", exact: true})).toBeHidden();
+  await expect(other.locator(pendingRow)).toHaveCount(0);
 
+  const reply = page.waitForResponse(response => response.url().endsWith("/message"));
   await page.reload();
   await expect(page.locator("#transcript .message")).toHaveCount(2);
   await expect(page.locator("#message-form, #message-send")).toHaveCount(0);
-  await expect(page.locator(pendingRow)).toHaveCount(0);
-  await expect(page.locator("body")).not.toContainText(attempt.message);
-  assert.equal(messages.length, 0);
-  const reply = page.waitForResponse(response => response.url().endsWith("/message"));
-  await check.click();
   assert.equal((await reply).status(), 202);
   await expect(page.locator("#message-submission-status")).toBeHidden();
   await expect(check).toBeHidden();
   assert.equal(messages.length, 1);
   assert.deepEqual(messages[0].postDataJSON(), {message: attempt.message, clientUserMessageId: attempt.id, retry: true});
   assert.equal(messages[0].headers()["x-workspace-send-frontier"], attempt.selection);
+  assert.equal(messages[0].headers()["x-workspace-conversation-scope"], await page.locator("body").getAttribute("data-conversation-scope"));
+  assert.equal(messages[0].headers()["x-workspace-send-renewal"], undefined);
   await page.reload();
   await expect(page.locator("#transcript .message")).toHaveCount(2);
   await expect(check).toBeHidden();
