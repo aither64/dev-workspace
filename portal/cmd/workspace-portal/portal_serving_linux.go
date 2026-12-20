@@ -167,12 +167,15 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 		}
 		selection.pairedReader = decl.Reader
 	}
-	primary := decl.PrimaryPackage
-	if decl.PreviousPrimaryPackage != "" {
-		primary = decl.PreviousPrimaryPackage
+	if primary := decl.PrimaryPackage; primary != "" {
+		previous, err := checkPortalServingPrimary(decl, primary, options, readDeclaration)
+		if err != nil || previous == root || previous == primary {
+			return nil, errPortalServingSelection
+		}
+		selection.previousPrimary = previous
 	}
-	if primary != "" {
-		if err := checkPortalServingPrimary(decl, primary, options, readDeclaration); err != nil {
+	if previous := selection.previousPrimary; previous != "" {
+		if _, err := checkPortalServingPrimary(decl, previous, options, readDeclaration); err != nil {
 			return nil, err
 		}
 	}
@@ -189,25 +192,29 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 	return selection, nil
 }
 
-// A referenced primary must declare its own writer over the same runtime and
-// retained package, with no second level of primary selection.
-func checkPortalServingPrimary(decl portalServingDeclaration, app string, options serveOptions, readDeclaration func(string) ([]byte, error)) error {
+// A viewer can inherit its primary's exact predecessor with the same reader.
+// The caller checks that predecessor as a flat own-writer declaration.
+func checkPortalServingPrimary(decl portalServingDeclaration, app string, options serveOptions, readDeclaration func(string) ([]byte, error)) (string, error) {
 	raw, err := readDeclaration(app)
 	if err != nil {
-		return errPortalServingSelection
+		return "", errPortalServingSelection
 	}
 	primary, err := decodePortalServingDeclaration(raw, options, false)
 	if err != nil {
-		return errPortalServingSelection
+		return "", errPortalServingSelection
+	}
+	previous := primary.PreviousPrimaryPackage
+	if previous != "" && (app != decl.PrimaryPackage || primary.Reader != decl.Reader) {
+		return "", errPortalServingSelection
 	}
 	decl.PrimaryPackage = ""
-	decl.PreviousPrimaryPackage = ""
+	decl.PreviousPrimaryPackage = previous
 	decl.UseOwnWriter = true
 	decl.Reader = primary.Reader
 	if primary != decl {
-		return errPortalServingSelection
+		return "", errPortalServingSelection
 	}
-	return nil
+	return previous, nil
 }
 
 func checkPortalServingReader(reader, writer string) error {

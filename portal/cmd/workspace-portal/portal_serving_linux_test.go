@@ -453,11 +453,15 @@ func TestPortalServingViewerKeepsExactPrimary(t *testing.T) {
 	primary := "/nix/store/" + strings.Repeat("c", 32) + "-primary"
 	viewer := "/nix/store/" + strings.Repeat("d", 32) + "-viewer"
 	passiveReader := "/nix/store/" + strings.Repeat("e", 32) + "-passive/bin/snajpagent"
+	previous := "/nix/store/" + strings.Repeat("f", 32) + "-previous"
 	executable := filepath.Join(viewer, "bin", "workspace-portal")
 
 	for _, name := range []string{
 		"serve", "command", "wrong-cli", "missing-primary", "crossed-primary",
 		"self-primary", "runtime-primary", "retained-primary", "viewer-writer", "primary-chain", "missing-reader",
+		"serve-with-previous", "command-with-previous", "missing-previous", "crossed-previous",
+		"nested-previous", "viewer-as-previous", "primary-as-previous", "different-reader-with-previous",
+		"viewer-declares-previous",
 	} {
 		t.Run(name, func(t *testing.T) {
 			options := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: runtime,
@@ -469,10 +473,17 @@ func TestPortalServingViewerKeepsExactPrimary(t *testing.T) {
 			fromPrimary.Reader, fromPrimary.PairedPackage, fromPrimary.UseOwnWriter =
 				primary+"/bin/snajpagent", retained, true
 			fromViewer.Reader, fromViewer.PairedPackage, fromViewer.PrimaryPackage = passiveReader, retained, primary
+			fromPrevious := fromPrimary
+			fromPrevious.Reader = previous + "/bin/snajpagent"
+			withPrevious := strings.Contains(name, "previous")
+			if withPrevious {
+				fromPrimary.Reader = passiveReader
+				fromPrimary.PreviousPrimaryPackage = previous
+			}
 
-			allowServeOnly := name != "command"
+			allowServeOnly := !strings.HasPrefix(name, "command")
 			switch name {
-			case "command":
+			case "command", "command-with-previous":
 				options.devSession, options.pairedCommand = "", true
 			case "wrong-cli":
 				options.devSession = filepath.Join(viewer, "bin", "dev-session")
@@ -490,6 +501,18 @@ func TestPortalServingViewerKeepsExactPrimary(t *testing.T) {
 				fromPrimary.UseOwnWriter, fromPrimary.PrimaryPackage = false, viewer
 			case "missing-reader":
 				fromPrimary.Reader = ""
+			case "crossed-previous":
+				fromPrevious.PairedPackage = viewer
+			case "nested-previous":
+				fromPrevious.PreviousPrimaryPackage = primary
+			case "viewer-as-previous":
+				fromPrimary.PreviousPrimaryPackage = viewer
+			case "primary-as-previous":
+				fromPrimary.PreviousPrimaryPackage = primary
+			case "different-reader-with-previous":
+				fromPrimary.Reader = primary + "/bin/snajpagent"
+			case "viewer-declares-previous":
+				fromViewer.PreviousPrimaryPackage = previous
 			}
 			declarations := map[string]portalServingDeclaration{
 				viewer: fromViewer, primary: fromPrimary, retained: fromRetained,
@@ -497,13 +520,16 @@ func TestPortalServingViewerKeepsExactPrimary(t *testing.T) {
 			if name == "missing-primary" {
 				delete(declarations, primary)
 			}
+			if withPrevious && name != "missing-previous" {
+				declarations[previous] = fromPrevious
+			}
 			selection, err := readPortalServingPackage(options, executable, allowServeOnly, func(root string) ([]byte, error) {
 				if declaration, ok := declarations[root]; ok {
 					return json.Marshal(declaration)
 				}
 				return nil, os.ErrNotExist
 			})
-			if name != "serve" && name != "command" {
+			if name != "serve" && name != "command" && name != "serve-with-previous" && name != "command-with-previous" {
 				if !errors.Is(err, errPortalServingSelection) {
 					t.Fatalf("invalid primary reference: %v", err)
 				}
@@ -518,6 +544,16 @@ func TestPortalServingViewerKeepsExactPrimary(t *testing.T) {
 				!selection.includesPairedPackage(primary) || !selection.includesPairedPackage(retained) ||
 				selection.includesPairedPackage(viewer) || selection.includesPairedPackage(runtime) {
 				t.Fatalf("viewer changed the retained writer pair: %+v", selection)
+			}
+			if withPrevious {
+				if selection.previousPrimary != previous || !selection.includesPairedPackage(previous) ||
+					!slices.Equal(selection.intakePackages(primary), []string{primary, previous, retained}) ||
+					!slices.Equal(selection.intakePackages(previous), []string{previous, retained}) ||
+					len(selection.intakePackages(viewer)) != 0 {
+					t.Fatalf("viewer changed New or Whole Fork intake: %+v", selection)
+				}
+			} else if selection.previousPrimary != "" || !slices.Equal(selection.intakePackages(primary), []string{primary, retained}) {
+				t.Fatalf("viewer changed flat primary intake: %+v", selection)
 			}
 		})
 	}

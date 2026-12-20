@@ -2189,10 +2189,20 @@ module DevWorkspaceHost
         primary_root = declaration['primaryPackage'] || declaration['previousPrimaryPackage']
         if primary_root
           primary, = portal_serving_declaration(primary_root, allow_own_writer: true)
-          # A referenced primary must keep its own writer and the installed incumbent.
-          unless primary == expected.merge('reader' => primary.fetch('reader'), 'pairedPackage' => selected,
-                                           'useOwnWriter' => true)
+          own_writer = expected.merge('pairedPackage' => selected, 'useOwnWriter' => true)
+          previous_root = primary['previousPrimaryPackage'] if declaration['primaryPackage']
+          observed = previous_root ? primary.reject { |key, _| key == 'previousPrimaryPackage' } : primary
+          unless observed == own_writer.merge('reader' => primary.fetch('reader'))
             raise Error, 'portal serving declaration does not match the selected primary'
+          end
+          if previous_root
+            if [package_root, primary_root].include?(previous_root) || primary.fetch('reader') != declaration.fetch('reader')
+              raise Error, 'portal serving declaration does not match the selected primary'
+            end
+            previous, = portal_serving_declaration(previous_root, allow_own_writer: true)
+            unless previous == own_writer.merge('reader' => previous.fetch('reader'))
+              raise Error, 'portal serving declaration does not match the previous primary'
+            end
           end
         end
         expected['reader'] = incumbent.fetch('reader')
