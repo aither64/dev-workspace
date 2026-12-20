@@ -2464,7 +2464,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	var publicReader snajpagentPublicHistoryReader
 	var publicFiles snajpagentPublicHistoryFiles
 	var checkPublicInputs, checkPublicAttachments, checkPublicSend func(context.Context) error
-	var provePublicDirectOffer func(context.Context) error
+	var openPublicDirectOffer func(context.Context) (snajpagentPublicDirectOffer, error)
 	var timing *snajpagentHistoryTiming
 	readerExecutable := ""
 	var retire bool
@@ -2645,7 +2645,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			}
 			if err == nil {
 				publicProjection, publicClipped, publicReader, publicFiles = true, display.clipped, candidate, display.files
-				provePublicDirectOffer = display.proveDirectOffer
+				openPublicDirectOffer = display.openDirectOffer
 				if display.attached.check != nil {
 					checkPublicAttachments = func(ctx context.Context) error {
 						current, err := lead.reopen(ctx, scope)
@@ -2733,7 +2733,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		sendEligible := !pinned.active && paging && newest && custody.Spec.Worker.ManagedNewV1 != "" &&
 			pinned.observe != nil && services.admitSend != nil
 		if sendEligible {
-			unlockDestination, sendEligible = s.checkSnajpagentHistorySendOffer(ctx, lead, checkPublicSend, provePublicDirectOffer, func(ctx context.Context) error {
+			unlockDestination, sendEligible = s.checkSnajpagentHistorySendOffer(ctx, lead, checkPublicSend, openPublicDirectOffer, func(ctx context.Context) error {
 				state, err := pinned.observe(ctx)
 				if err != nil {
 					return err
@@ -2994,11 +2994,13 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 // Direct exception only needs the locked observation. Send recomputes the
 // frontier, Stop barrier and claim admission before it can submit.
 func (s *Server) checkSnajpagentHistorySendOffer(ctx context.Context, lead *snajpagentHistoryLead,
-	checkDisplay, proveDirectOffer, proveStop func(context.Context) error,
+	checkDisplay func(context.Context) error,
+	openDirectOffer func(context.Context) (snajpagentPublicDirectOffer, error),
+	proveStop func(context.Context) error,
 ) (func(), bool) {
 	needsProof := checkDisplay != nil && checkDisplay(ctx) != nil
 	direct := s.snajpagentHistory.services.protected.direct
-	if needsProof && (proveDirectOffer == nil || direct == nil) {
+	if needsProof && (openDirectOffer == nil || direct == nil) {
 		return nil, false
 	}
 	if direct == nil {
@@ -3014,6 +3016,18 @@ func (s *Server) checkSnajpagentHistorySendOffer(ctx context.Context, lead *snaj
 	if !needsProof && emptySnajpagentClaimDirectory(root, directory) {
 		return nil, true
 	}
+	var offer snajpagentPublicDirectOffer
+	if needsProof {
+		// Native hello can span several idle poll visits. It is passive
+		// and adds no work to the time spent fencing Stop.
+		helloCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		offer, err = openDirectOffer(helloCtx)
+		cancel()
+		if err != nil {
+			return nil, false
+		}
+		defer offer.close()
+	}
 	wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	unlock, err := lead.lockDeliveryDestination(wait, s, ref)
 	cancel()
@@ -3026,7 +3040,7 @@ func (s *Server) checkSnajpagentHistorySendOffer(ctx context.Context, lead *snaj
 		// Publication may do slow fresh reads after we release this lock.
 		proofCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 		defer cancel()
-		if proveDirectOffer(proofCtx) != nil ||
+		if offer.check(proofCtx) != nil ||
 			!emptySnajpagentClaimDirectory(root, directory) && (proveStop == nil || proveStop(proofCtx) != nil) {
 			return nil, false
 		}

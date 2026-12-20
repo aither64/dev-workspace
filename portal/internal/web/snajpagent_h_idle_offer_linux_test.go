@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
@@ -141,18 +142,28 @@ func TestSnajpagentPublicNewestRestoresIssuedEmptyHOffer(t *testing.T) {
 	scope = land()
 
 	var statusReads atomic.Int32
+	// H services a read or a write at each idle poll. A fresh SV/1
+	// hello takes two visits, SA/5 STATUS three and a receipt two.
+	const visit = 16 * time.Millisecond
+	var stepped bool
 	f.native.readAttached = func(ctx context.Context, _, _ string, owner ownerlaunch.Owner, _ string) (bool, error) {
 		if owner != lead.custody.Owner {
 			return false, errors.New("crossed STATUS owner")
 		}
 		statusReads.Add(1)
+		if stepped {
+			select {
+			case <-time.After(3 * visit):
+			case <-ctx.Done():
+			}
+		}
 		return false, ctx.Err()
 	}
 	type newestResult struct {
 		response *protectedHistoryResponse
 		peers    []<-chan error
 	}
-	newest := func(stalled chan<- struct{}) newestResult {
+	newest := func(stalled chan<- struct{}, afterHello func(context.Context) error) newestResult {
 		t.Helper()
 		var waits []<-chan error
 		connect := f.native.connect
@@ -160,6 +171,12 @@ func TestSnajpagentPublicNewestRestoresIssuedEmptyHOffer(t *testing.T) {
 		f.native.connect = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (*sessionview.Client, func(context.Context) error, error) {
 			client, peer, err := connect(ctx, dotdir, executable, owner, group)
 			waits = append(waits, f.done)
+			if afterHello != nil && len(waits) == 2 && err == nil {
+				if err := afterHello(ctx); err != nil {
+					_ = client.Close()
+					return nil, nil, err
+				}
+			}
 			return client, peer, err
 		}
 		before := statusReads.Load()
@@ -171,7 +188,13 @@ func TestSnajpagentPublicNewestRestoresIssuedEmptyHOffer(t *testing.T) {
 				close(stalled)
 				return w.closed()
 			}
+			if stepped && statusReads.Load() == before+1 {
+				time.Sleep(2 * visit)
+			}
 			if err := w.reply(initialInputFrame{"type": "result", "id": wire.claim.RequestID, "status": "unknown"}); err != nil {
+				if stepped && errors.Is(err, unix.EPIPE) {
+					return nil // The route timed out and closed the passive request.
+				}
 				return err
 			}
 			return w.closed()
@@ -202,7 +225,7 @@ func TestSnajpagentPublicNewestRestoresIssuedEmptyHOffer(t *testing.T) {
 	t.Run("slow receipt yields destination to Stop", func(t *testing.T) {
 		stalled := make(chan struct{})
 		page := make(chan newestResult, 1)
-		go func() { page <- newest(stalled) }()
+		go func() { page <- newest(stalled, nil) }()
 		select {
 		case <-stalled:
 		case <-ctx.Done():
@@ -234,7 +257,30 @@ func TestSnajpagentPublicNewestRestoresIssuedEmptyHOffer(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		requirePage(t, awaitNewest(t, newest(nil)), false, "Initial [masked]")
+		requirePage(t, awaitNewest(t, newest(nil, nil)), false, "Initial [masked]")
+	})
+	t.Run("slow hello leaves destination free for Stop", func(t *testing.T) {
+		observing, resume := make(chan struct{}), make(chan struct{})
+		page := make(chan newestResult, 1)
+		go func() {
+			page <- newest(nil, func(ctx context.Context) error {
+				close(observing)
+				<-resume
+				return ctx.Err()
+			})
+		}()
+		select {
+		case <-observing:
+		case result := <-page:
+			t.Fatalf("public Newest did not reach hello: HTTP %d", awaitNewest(t, result).Code)
+		}
+		priorStops := stopAdmissions.Load()
+		admitted, err := resolveStop()
+		close(resume)
+		requirePage(t, awaitNewest(t, <-page), true, "Initial [masked]")
+		if err != nil || !admitted || stopAdmissions.Load() != priorStops+1 {
+			t.Fatalf("passive hello blocked Stop admission: %v", err)
+		}
 	})
 	var newOffer string
 	t.Run("slow STATE after successful proof yields destination to Stop", func(t *testing.T) {
@@ -249,7 +295,7 @@ func TestSnajpagentPublicNewestRestoresIssuedEmptyHOffer(t *testing.T) {
 				<-resume
 			}
 		}
-		go func() { page <- newest(nil) }()
+		go func() { page <- newest(nil, nil) }()
 		select {
 		case <-observing:
 		case result := <-page:
@@ -266,6 +312,19 @@ func TestSnajpagentPublicNewestRestoresIssuedEmptyHOffer(t *testing.T) {
 		if err != nil || !admitted || stopAdmissions.Load() != priorStops+1 {
 			t.Fatalf("STATE after successful proof blocked Stop admission: %v", err)
 		}
+	})
+	t.Run("idle native polling still offers Direct", func(t *testing.T) {
+		stepped = true
+		result := newest(nil, func(ctx context.Context) error {
+			select {
+			case <-time.After(2 * visit):
+			case <-ctx.Done():
+			}
+			return ctx.Err()
+		})
+		response := awaitNewest(t, result)
+		stepped = false
+		newOffer = requirePage(t, response, true, "Initial [masked]")
 	})
 	if newOffer == "" {
 		t.Fatal("public Newest did not produce the recovery selector")

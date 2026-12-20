@@ -254,14 +254,19 @@ func (s *Server) bindSnajpagentPublicHistoryPublication(transport *snajpagentHis
 }
 
 type snajpagentOpenedPublicHistory struct {
-	reader           *history.Reader
-	files            snajpagentPublicHistoryFiles
-	close            func()
-	checkInputs      func(context.Context) error
-	checkLiveInputs  func(context.Context) error
-	proveDirectOffer func(context.Context) error
-	attached         snajpagentPublicAttachments
-	clipped          bool
+	reader          *history.Reader
+	files           snajpagentPublicHistoryFiles
+	close           func()
+	checkInputs     func(context.Context) error
+	checkLiveInputs func(context.Context) error
+	openDirectOffer func(context.Context) (snajpagentPublicDirectOffer, error)
+	attached        snajpagentPublicAttachments
+	clipped         bool
+}
+
+type snajpagentPublicDirectOffer struct {
+	check func(context.Context) error
+	close func() error
 }
 
 func (display snajpagentOpenedPublicHistory) checkSend(ctx context.Context) error {
@@ -504,8 +509,20 @@ func (s *Server) bindSnajpagentPublicInputChecks(display *snajpagentOpenedPublic
 	}
 	if !display.clipped && !pinned.active && grant.audience.lookupSend && s.snajpagentSendRenewalWriter(lead) &&
 		s.config.SnajpagentNew.allowsDirectReadmission(lead.custody.Spec.Descriptor.AppStorePath) {
-		display.proveDirectOffer = func(ctx context.Context) error {
-			return s.proveSnajpagentPublicDirectOffer(ctx, lead, pinned.bound, store, proofs)
+		display.openDirectOffer = func(ctx context.Context) (snajpagentPublicDirectOffer, error) {
+			// History already inspected this exact supervisor, and checks it
+			// again before publishing. The locked proof still attests the peer.
+			group := lead.custody.Supervisor.ControlGroup
+			client, peer, err := s.connectSnajpagentProvedOwner(ctx, lead.custody, group)
+			if err != nil {
+				return snajpagentPublicDirectOffer{}, err
+			}
+			return snajpagentPublicDirectOffer{
+				close: client.Close,
+				check: func(ctx context.Context) error {
+					return s.proveSnajpagentPublicDirectOffer(ctx, lead, pinned.bound, store, proofs, client, peer)
+				},
+			}, nil
 		}
 	}
 }
@@ -515,6 +532,7 @@ func (s *Server) bindSnajpagentPublicInputChecks(display *snajpagentOpenedPublic
 // original attempt can be recovered only by its own scoped Send admission.
 func (s *Server) proveSnajpagentPublicDirectOffer(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
 	store *inputdelivery.ManagedStore, proofs map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredInput,
+	client *sessionview.Client, peer func(context.Context) error,
 ) error {
 	checkOperator := s.config.SnajpagentNew.CheckOperator
 	if checkOperator == nil || checkOperator(ctx) != nil {
@@ -547,21 +565,12 @@ func (s *Server) proveSnajpagentPublicDirectOffer(ctx context.Context, lead *sna
 		}
 		rows = append(rows, current)
 	}
-	// History already inspected this exact supervisor, and checks it again
-	// before publishing. The native peer and STATUS still attest the owner
-	// independently. Do not start a host helper under the short lock budget.
-	group := custody.Supervisor.ControlGroup
-	client, peer, err := s.connectSnajpagentProvedOwner(ctx, custody, group)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
 	delivery := snajpagentDirectDelivery{
 		intent: snajpagentDirectIntent{Recipient: ref}, access: snajpagentDirectAccess{Client: client},
 	}
 	native := s.snajpagentHistory.services.protected.direct
 	status := func(ctx context.Context) (bool, error) {
-		return native.controllerAttached(ctx, custody, group)
+		return native.controllerAttached(ctx, custody, custody.Supervisor.ControlGroup)
 	}
 	for _, row := range rows {
 		adapter, id, _, err := delivery.bind(row)

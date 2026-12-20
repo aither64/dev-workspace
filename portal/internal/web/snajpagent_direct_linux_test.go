@@ -3354,13 +3354,15 @@ func (f *protectedDirectHTTPFixture) checkPublicDirectOffer(t *testing.T, wire s
 		if err != nil {
 			t.Fatal(err)
 		}
-		prior := f.connects.Load()
-		unlock, got := f.server.checkSnajpagentHistorySendOffer(ctx, lead, display.checkSend, display.proveDirectOffer, nil)
+		f.peer = (*initialInputWirePeer).closed
+		prior, statuses := f.connects.Load(), statusReads.Load()
+		unlock, got := f.server.checkSnajpagentHistorySendOffer(ctx, lead, display.checkSend, display.openDirectOffer, nil)
 		if unlock != nil {
 			unlock()
 		}
 		held()
-		if got || f.connects.Load() != prior || display.checkInputs(ctx) != nil {
+		awaitInitialInputPeer(t, f.done)
+		if got || f.connects.Load() != prior+1 || statusReads.Load() != statuses || display.checkInputs(ctx) != nil {
 			t.Fatal("contended offer blocked History or reached native admission")
 		}
 	}
@@ -3380,6 +3382,9 @@ func (f *protectedDirectHTTPFixture) checkPublicDirectOffer(t *testing.T, wire s
 				return attached || mode == "attached", err
 			}
 			f.peer = func(w *initialInputWirePeer) error {
+				if mode == "changed cut" {
+					return w.closed()
+				}
 				if err := w.expect(initialInputFrame{"type": "receipt", "id": wire.claim.RequestID}); err != nil {
 					return err
 				}
@@ -3395,13 +3400,13 @@ func (f *protectedDirectHTTPFixture) checkPublicDirectOffer(t *testing.T, wire s
 				}
 				return w.closed()
 			}
-			prove := display.proveDirectOffer
+			prove := display.openDirectOffer
 			if mode == "changed cut" {
 				changed := pinned
 				changed.bound.SHA256 = strings.Repeat("f", 64)
 				var holds snajpagentOpenedPublicHistory
 				f.server.bindSnajpagentPublicInputChecks(&holds, f.grant, lead, changed, store, recovery.proofs)
-				prove = holds.proveDirectOffer
+				prove = holds.openDirectOffer
 			}
 			connections := f.connects.Load()
 			unlock, got := f.server.checkSnajpagentHistorySendOffer(ctx, lead, display.checkSend, prove, nil)
@@ -3413,9 +3418,6 @@ func (f *protectedDirectHTTPFixture) checkPublicDirectOffer(t *testing.T, wire s
 			}
 			want := mode == "detached"
 			expectedConnections := connections + 1
-			if mode == "changed cut" {
-				expectedConnections = connections
-			}
 			if got != want || unlock != nil || display.checkInputs(ctx) != nil || f.connects.Load() != expectedConnections {
 				t.Fatalf("idle offer=%t, want=%t, native connections=%d, want=%d", got, want, f.connects.Load(), expectedConnections)
 			}
@@ -3434,12 +3436,14 @@ func (f *protectedDirectHTTPFixture) checkPublicDirectOffer(t *testing.T, wire s
 					t.Fatalf("fixture did not retire the original claim: %v", err)
 				}
 			}
-			prior := f.connects.Load()
-			unlock, got := f.server.checkSnajpagentHistorySendOffer(ctx, lead, display.checkSend, display.proveDirectOffer, nil)
+			f.peer = (*initialInputWirePeer).closed
+			prior, statuses := f.connects.Load(), statusReads.Load()
+			unlock, got := f.server.checkSnajpagentHistorySendOffer(ctx, lead, display.checkSend, display.openDirectOffer, nil)
 			if unlock != nil {
 				unlock()
 			}
-			if got || f.connects.Load() != prior || display.checkInputs(ctx) == nil {
+			awaitInitialInputPeer(t, f.done)
+			if got || f.connects.Load() != prior+1 || statusReads.Load() != statuses || display.checkInputs(ctx) == nil {
 				t.Fatal("changed claim supplied an offer or passed History revalidation")
 			}
 		})
