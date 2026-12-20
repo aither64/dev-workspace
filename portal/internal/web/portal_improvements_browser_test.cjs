@@ -12,7 +12,8 @@ const fs = require("node:fs/promises");
     const page = await context.newPage(), errors = [], dialogs = [], sends = [], additions = [];
     page.on("pageerror", error => errors.push(error.message));
     page.on("dialog", dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
-    let filesReads = 0, fileReads = 0, failFiles = false, omittedFile = "", holdFile = false, releaseFile, oldFileDelivered = false, releaseAdd, turns = 0;
+    const directoryReads = [];
+    let fileReads = 0, failFiles = false, missingFile = "", holdFile = false, releaseFile, oldFileDelivered = false, releaseAdd, turns = 0;
     let loseResponse = true, showReceipt = false, observedEntry = null, releaseObserved = null;
     const attachmentRecovery = [];
     const transcript = await (await context.request.get(baseURL + "/fixture/presentation")).json();
@@ -23,18 +24,22 @@ const fs = require("node:fs/promises");
       const url = new URL(route.request().url()), operation = url.pathname.split("/").at(-1);
       if (["thread", "page"].includes(operation)) return route.fulfill({json: {...transcript, ...(showReceipt ? {entries: [...transcript.entries, observedEntry]} : {})}});
       if (operation === "details") return route.fulfill({json: {repositoriesHTML:"", teamHTML}});
-      if (operation === "files") {
-        filesReads++;
+      if (operation === "directory" || operation === "files") {
+        const path = url.searchParams.get("path"), cursor = url.searchParams.get("cursor");
+        directoryReads.push({path, cursor});
+        if (operation === "files") return route.continue();
         if (failFiles) return route.fulfill({status:503, json:{error:"Session files could not be listed. Refresh to try again."}});
-        if (omittedFile) {
+        if (missingFile && path === "") {
           const response=await route.fetch(), payload=await response.json();
-          return route.fulfill({json:{files:payload.files.filter(file=>file.path!==omittedFile)}});
+          return route.fulfill({response, json:{...payload, entries:payload.entries.filter(entry=>entry.path!==missingFile)}});
         }
         return route.continue();
       }
       if (operation === "file") {
         fileReads++;
-        if (holdFile && url.searchParams.get("artifact") === "reports/deep/001.md") {
+        const artifact = url.searchParams.get("artifact");
+        if (missingFile && artifact === missingFile) return route.fulfill({status:404, json:{error:"File not found."}});
+        if (holdFile && artifact === "reports/deep/001.md") {
           holdFile=false;
           const response=await route.fetch();
           await new Promise(resolve=>{releaseFile=resolve;});
@@ -198,14 +203,41 @@ const fs = require("node:fs/promises");
     await expect(page.locator("#message-receipts")).not.toContainText("Checking delivery…");
     await expect(input).toHaveValue("Draft survives attachment recovery");
 
-    assert.equal(filesReads, 0, "Unopened Files tab must not enumerate files");
+    assert.equal(directoryReads.length, 0, "Unopened Files tab must not enumerate files");
     await input.fill("Draft retained while browsing files");
+    const rootResponse = page.waitForResponse(response => response.url() === baseURL + "/api/sessions/example/directory?path=");
     await page.evaluate(() => {location.hash = "artifacts";});
     await expect(page.locator("#files")).toBeVisible();
-    const listed=await (await context.request.get(baseURL+"/api/sessions/example/files")).json();
-    await expect(page.locator(".session-file")).toHaveCount(listed.files.length);
-    assert.equal(filesReads,1);assert.equal(fileReads,0,"Listing must not read content before selection");
+    const root = await (await rootResponse).json();
+    const tree = page.locator("#session-files"), rows = tree.locator(".session-file");
+    await expect(rows).toHaveCount(root.entries.filter(entry => entry.kind === "file").length);
+    const reports = tree.locator('[data-file-directory="reports"]');
+    const directory = tree.locator('[data-file-directory="reports/deep"]');
+    assert.deepEqual(directoryReads, [{path:"", cursor:null}], "First open must read only the root");
+    await expect(reports).not.toHaveAttribute("open");
+    await expect(directory).toHaveCount(0);
+    await reports.locator("summary").click();
+    await expect(directory).not.toHaveAttribute("open");
+    assert.deepEqual(directoryReads.map(read=>read.path), ["", "reports"], "Opening reports must leave deep unloaded");
+    await directory.locator("summary").click();
+    const deepRows = directory.locator(".session-file");
+    const top = directory.locator('[data-file-path="reports/deep/001.md"]');
+    const loadMore = directory.getByRole("button", {name:"Load more", exact:true});
     const bottom=page.locator('.session-file a[href$="reports%2Fdeep%2F499.md"]');
+    await expect(top).toBeVisible();
+    await expect(bottom).toHaveCount(0);
+    const firstPageCount = await deepRows.count();
+    assert.deepEqual(directoryReads[2], {path:"reports/deep", cursor:null});
+    while (await bottom.count() === 0 && await deepRows.count() < 500) {
+      const count = await deepRows.count();
+      await loadMore.click();
+      await expect.poll(() => deepRows.count()).toBeGreaterThan(count);
+    }
+    const reportPaths = await deepRows.locator("a").evaluateAll(links => links.map(link => link.dataset.filePath));
+    assert.equal(new Set(reportPaths).size, 500, "Paging must reach every report");
+    assert.equal(reportPaths.length, 500, "Paging must not duplicate rows");
+    assert(directoryReads.slice(3).every(read=>read.path === "reports/deep" && read.cursor));
+    assert.equal(fileReads,0,"Listing must not read content before selection");
     await expect(bottom).toHaveText("499.md");
     assert.equal(await bottom.getAttribute("target"),null);
     await expect(bottom.locator("..")).not.toContainText("Registered");
@@ -244,7 +276,7 @@ const fs = require("node:fs/promises");
     assert.equal(await page.evaluate(()=>window.passiveFileExecuted),undefined);
 
     holdFile=true;
-    await page.locator('.session-file a[href$="reports%2Fdeep%2F001.md"]').click();
+    await top.click();
     await expect.poll(()=>Boolean(releaseFile)).toBe(true);
     await bottom.click();await expect(page.locator("#files-title")).toHaveText("reports/deep/499.md");
     await expect(page.locator("#files-content h1")).toHaveText("Original artifact bytes");
@@ -254,9 +286,9 @@ const fs = require("node:fs/promises");
 
     await page.locator('.session-file a[href$="long.md"]').click();
     await expect(page.locator("#files-content h2")).toHaveCount(100);
-    const directory=page.locator('[data-file-directory="reports/deep"]');
     await directory.evaluate(node=>{node.open=false;});await directory.evaluate(node=>{node.open=true;});
-    await bottom.scrollIntoViewIfNeeded();
+    // Keep the scroll offset within the first page that Refresh loads.
+    await tree.evaluate(node=>{node.scrollTop=200;});
     await page.locator(".files-view").evaluate(node=>{node.scrollTop=200;});
     const scrollBefore=await page.locator("#session-files").evaluate(node=>node.scrollTop);
     const contentScrollBefore=await page.locator(".files-view").evaluate(node=>node.scrollTop);
@@ -267,17 +299,26 @@ const fs = require("node:fs/promises");
       const range=document.createRange();range.selectNodeContents(node);
       const selection=getSelection();selection.removeAllRanges();selection.addRange(range);return selection.toString();
     });
+    const readsBeforeRefresh = directoryReads.length;
     await page.locator("#files-refresh").evaluate(node=>node.click());
-    await expect.poll(()=>filesReads).toBe(2);await expect(page.locator("#files-status")).toBeHidden();
+    await expect.poll(()=>directoryReads.length).toBe(readsBeforeRefresh+3);
+    assert.deepEqual(directoryReads.slice(readsBeforeRefresh).map(read=>read.path), ["", "reports", "reports/deep"]);
+    assert(directoryReads.slice(readsBeforeRefresh).every(read=>read.cursor===null));
+    await expect(page.locator("#files-status")).toBeHidden();
+    await expect(loadMore).toBeVisible();
+    await expect(deepRows).toHaveCount(firstPageCount);
+    await expect(page.locator("#files-content-status")).toBeHidden();
     assert.equal(await page.locator("#session-files").evaluate(node=>node.scrollTop),scrollBefore);
     assert.equal(await page.locator(".files-view").evaluate(node=>node.scrollTop),contentScrollBefore);
     assert.equal(await page.evaluate(()=>getSelection().toString()),selectionBefore);
     assert(await page.evaluate(()=>document.querySelector("#files-content .source-file-body")===window.retainedFileBody));
     await expect(page.locator('#session-files a[aria-current]')).toHaveText("long.md");
     assert.deepEqual(await page.locator("[data-file-directory]").evaluateAll(nodes=>nodes.map(node=>[node.dataset.fileDirectory,node.open])),directoriesBefore);
+    const rowsBeforeFailure = await rows.count();
     failFiles=true;await page.locator("#files-refresh").evaluate(node=>node.click());
     await expect(page.locator("#files-status")).toContainText("Session files could not be listed");
-    await expect(page.locator(".session-file")).toHaveCount(listed.files.length);
+    await expect(directory.getByRole("button", {name:"Retry", exact:true})).toBeVisible();
+    await expect(rows).toHaveCount(rowsBeforeFailure);
     await expect(page.locator("#files-title")).toHaveText("long.md");
     failFiles=false;await page.locator("#files-refresh").evaluate(node=>node.click());
     await expect(page.locator("#files-status")).toBeHidden();
@@ -286,8 +327,9 @@ const fs = require("node:fs/promises");
     const treeBox=await page.locator("#session-files").boundingBox(),viewBox=await page.locator(".files-view").boundingBox();
     assert(viewBox.y>=treeBox.y+treeBox.height,"Narrow Files panes must stack");
     await page.setViewportSize({width:1440,height:850});
-    omittedFile="long.md";await page.locator("#files-refresh").evaluate(node=>node.click());
-    await expect(page.locator("#files-title")).toHaveText("Select a file");
+    missingFile="long.md";await page.locator("#files-refresh").evaluate(node=>node.click());
+    await expect(tree.locator('[data-file-path="long.md"]')).toHaveCount(0);
+    await expect(page.locator("#files-content-status")).toHaveText("File not found.");
     await expect(page.locator("#files-copy")).toBeDisabled();await expect(page.locator("#files-download")).toBeHidden();
     await expect(page.locator("#files-content")).toBeEmpty();
     await expect(input).toHaveValue("Draft retained while browsing files");
