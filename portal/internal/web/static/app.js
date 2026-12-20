@@ -5847,7 +5847,8 @@
     const updateOutput = () => { if (newOutput) newOutput.hidden = !activeView().unread; };
     const viewport = transcript && mountProtectedTranscriptViewport({
       page, browser, transcript, entries, queuePanel: page.getElementById("queue-panel"), newOutput,
-      getView: activeView, current: () => historyVisible && currentHistoryScope() && !historyStale, onIntent: updateOutput,
+      getView: activeView, current: () => historyVisible && currentHistoryScope() && !rejoiningHistory && !historyLost,
+      onIntent: updateOutput,
     });
     const follow = () => viewport?.follow();
     const renderRows = (changed, reset) => {
