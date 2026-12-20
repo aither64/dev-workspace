@@ -56,7 +56,9 @@
         if (response.status === 503 && error.code === "message_not_sent" && data.notSent === true &&
             (data.pending === undefined || data.pending === false)) {
           if (renewal === null) error[protectedSendRenewal] = false;
-          else if (renewal === "1" && data.retryable === true) error[protectedSendRenewal] = true;
+          else if (data.retryable === true && (renewal === "1" || renewal === "direct")) {
+            error[protectedSendRenewal] = renewal === "1" ? true : renewal;
+          }
         }
       }
       if (readMemberRefusal && response.status === 503 && error.code === "message_not_sent" && error.notSent &&
@@ -2917,9 +2919,30 @@
     let lastActions = {}, draftGeneration = 0, capturing = false;
     const canCapture = (current = currentScope() && ownsScope(), full = outstanding(target) >= limit) =>
       form && current && !blocked && target.dispatch?.available && !full;
+    const resumeReservedDirect = (state, original) => {
+      const offer = liveActions().send;
+      if (!token(offer?.selection) || offer.delivery || offer.ordinary || !hasFreshNewest() || !inputReady()) return;
+      const previousOffers = [offerRef(original), ...(original.previousOffers || [])].filter(prior => !sameOffer(prior, offer));
+      if (previousOffers.length > limit) return;
+      const saved = load(state);
+      if (!saved || !same(automaticHead(state, saved.attempts), original)) { failStorage(); return; }
+      const next = {id: original.id, message: original.message, selection: offer.selection, owner: admittedOwner(),
+        ...(previousOffers.length ? {previousOffers} : {})};
+      const store = saved.legacy[0]?.id === original.id ? state.legacy : state.issued;
+      // Replace the same unresolved slot so a reload can only resume lookup.
+      if (!store.store(next)) { failStorage(); return; }
+      state.attempts = load(state)?.attempts;
+      if (!state.attempts?.some(attempt => same(attempt, next))) { failStorage(); return; }
+      cancelDeliveryCheck();
+      state.deliveryChecks.delete(original.id);
+      state.provedLookup = state.renewal = null;
+      state.issuedHere.add(original.id);
+      void execute(state, next, false, undefined, draftGeneration, undefined, {reservedDirect: true});
+    };
     const restoreProvedHead = () => {
       const state = target, original = state.provedLookup;
       if (!form || !original || !canRenew() || !same(automaticHead(state), original) || lookupDenied(state, original)) return;
+      if (state.renewal?.reservedDirect) { resumeReservedDirect(state, original); return; }
       // Retain every selector from which an earlier request could still win.
       // Once storage reaches its bound, keep checking those selectors.
       const previousOffers = [offerRef(original), ...(original.previousOffers || [])];
@@ -3136,10 +3159,14 @@
         if (!read.signal.aborted && error.status === 503 && error.code === "message_not_sent" && error.notSent === true && !error.pending) {
           const gesture = state.gestures.has(original.id);
           if (lookup?.renewal) {
-            if (error[protectedSendRenewal] === true && error.retryable === true) {
-              if (state.provedLookup?.id !== original.id) {
+            const proof = error[protectedSendRenewal];
+            const reservedDirect = proof === "direct" && !request.delivery ||
+              state.renewal?.id === original.id && state.renewal.reservedDirect === true;
+            if ((proof === true || proof === "direct" && !request.delivery) && error.retryable === true) {
+              if (state.provedLookup?.id !== original.id || reservedDirect && !state.renewal?.reservedDirect) {
                 state.provedLookup = original;
-                state.renewal = {id: original.id, selection: original.selection, proved: true, notBefore: 0, rebind: gesture, capped: false};
+                state.renewal = {id: original.id, selection: original.selection, proved: true, notBefore: 0,
+                  rebind: gesture, capped: false, reservedDirect};
                 consume();
                 refresh(false, false, original);
               }
@@ -3173,7 +3200,7 @@
             const notBefore = proved && subsequent ? Date.now() + activityActiveMs : 0;
             state.renewal = {id: original.id, selection: original.selection, proved, notBefore,
               rebind: proved && gesture, capped: !proved && subsequent};
-          } else if (!original.previousOffers?.length) settle(error);
+          } else if (!lookup?.reservedDirect && !original.previousOffers?.length) settle(error);
         } else if (!read.signal.aborted && error.status === 409 && error.code === "message_pending" && error.pending && !error.notSent &&
             error.clientUserMessageId === original.id && error.delivery === (request.delivery || "")) {
           forgetProof();
