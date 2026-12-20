@@ -448,7 +448,7 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	if clipped {
 		proof.admission.DisplayCeiling = limit.bound
 	}
-	source, err := grant.helpers.PublicDisplaySource(proof.admission)
+	source, err := s.snajpagentHistory.services.protected.openPublicDisplaySource(grant.helpers, proof.admission)
 	if err != nil {
 		if clipped {
 			return snajpagentOpenedPublicHistory{}, sessionlaunch.ErrHeld
@@ -516,10 +516,8 @@ func (s *Server) bindSnajpagentPublicInputChecks(display *snajpagentOpenedPublic
 func (s *Server) proveSnajpagentPublicDirectOffer(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
 	store *inputdelivery.ManagedStore, proofs map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredInput,
 ) error {
-	wait, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
 	checkOperator := s.config.SnajpagentNew.CheckOperator
-	if checkOperator == nil || checkOperator(wait) != nil {
+	if checkOperator == nil || checkOperator(ctx) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	var empty inputdelivery.ManagedInputProof
@@ -543,13 +541,17 @@ func (s *Server) proveSnajpagentPublicDirectOffer(ctx context.Context, lead *sna
 		if err != nil || request.PrivateInputSHA256 != "" || receipt != (sessionview.DirectReceipt{}) {
 			return sessionlaunch.ErrHeld
 		}
-		current, err := store.Claimed(wait, claim)
-		if err != nil || !reflect.DeepEqual(current, original) || requireSnajpagentComposerKeyMiss(wait, store, original.Key) != nil {
+		current, err := store.Claimed(ctx, claim)
+		if err != nil || !reflect.DeepEqual(current, original) || requireSnajpagentComposerKeyMiss(ctx, store, original.Key) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		rows = append(rows, current)
 	}
-	client, peer, _, err := s.connectSnajpagentProtectedOwner(wait, custody)
+	// History already inspected this exact supervisor, and checks it again
+	// before publishing. The native peer and STATUS still attest the owner
+	// independently. Do not start a host helper under the short lock budget.
+	group := custody.Supervisor.ControlGroup
+	client, peer, err := s.connectSnajpagentProvedOwner(ctx, custody, group)
 	if err != nil {
 		return err
 	}
@@ -557,20 +559,20 @@ func (s *Server) proveSnajpagentPublicDirectOffer(ctx context.Context, lead *sna
 	delivery := snajpagentDirectDelivery{
 		intent: snajpagentDirectIntent{Recipient: ref}, access: snajpagentDirectAccess{Client: client},
 	}
-	services := s.snajpagentHistory.services.protected
+	native := s.snajpagentHistory.services.protected.direct
 	status := func(ctx context.Context) (bool, error) {
-		return readSnajpagentDirectControllerStatus(ctx, services, custody)
+		return native.controllerAttached(ctx, custody, group)
 	}
 	for _, row := range rows {
 		adapter, id, _, err := delivery.bind(row)
 		if err != nil {
 			return err
 		}
-		if _, absent, err := adapter.LookupClientBeforeAdmission(wait, id, client, status, peer); err != nil || !absent {
+		if _, absent, err := adapter.LookupClientBeforeAdmission(ctx, id, client, status, peer); err != nil || !absent {
 			return sessionlaunch.ErrHeld
 		}
 	}
-	return wait.Err()
+	return ctx.Err()
 }
 
 func (s *Server) verifySnajpagentPublicStartup(ctx context.Context, grant *snajpagentHistoryGrant,

@@ -651,6 +651,12 @@ func TestDisplayPairHoldsQueueForIncumbent(t *testing.T) {
 
 func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
 	t.Helper()
+	f, _ := retainedFullComposerFixtureWithConfig(t)
+	return f
+}
+
+func retainedFullComposerFixtureWithConfig(t *testing.T) (*protectedDirectHTTPFixture, []byte) {
+	t.Helper()
 	peer := newSnajpagentCompositionPeer()
 	peer.launchAppStorePath = t.TempDir()
 	team, err := freezeSnajpagentNewTeam(managedFullTeamFixture(1), nil)
@@ -664,6 +670,7 @@ func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
 	gateway := codexproviders.Provider{ID: "fixture-gateway", Kind: "codex-lb", BaseURL: "https://gateway.invalid/v1", TokenFile: key}
 	catalog := codexproviders.Catalog{Providers: []codexproviders.Provider{{ID: "openai", Kind: "subscription"}, gateway}}
 	var menu providerconfig.LaunchMenu
+	var preparedConfig []byte
 	peer.configureRetained = func(receipt *snajpagentCreationReceipt, spec *sessionlaunch.Spec) {
 		receipt.Schema = snajpagentTeamNewReceiptSchema
 		receipt.Request.Team = team
@@ -682,6 +689,7 @@ func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
 			t.Fatal(err)
 		}
 		receipt.Snajpagent.ConfigDigest = planDigest(string(ini))
+		preparedConfig = ini
 		spec.Worker = newSnajpagentLaunchSpec(*receipt, snajpagentNewRuntime{installedWeb: true}).Worker
 	}
 	f := newProtectedDirectHTTPFixtureWithPeer(t, true, peer)
@@ -704,7 +712,7 @@ func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
 	installed.readProviderCatalog = func() (codexproviders.Catalog, error) { return catalog, nil }
 	installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: peer.launchAppStorePath, Check: allow}
 	installed.RetainedPairedWriter = &SnajpagentPairedWriter{PackageRoot: t.TempDir(), Check: allow}
-	return f
+	return f, preparedConfig
 }
 
 func testProtectedComposerHTTP(t *testing.T, action, event, text, overlapWriter, recovery string) {

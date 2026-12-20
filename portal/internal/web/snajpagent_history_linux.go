@@ -175,6 +175,9 @@ func newSnajpagentHistoryRuntime(services *SnajpagentHistoryServices) *snajpagen
 		if protected.open == nil {
 			protected.open = openSnajpagentProtectedSource
 		}
+		if protected.openPublicDisplaySource == nil {
+			protected.openPublicDisplaySource = (*history.HelperPool).PublicDisplaySource
+		}
 		if protected.resources != nil && protected.resources.host == nil {
 			host, ok := protected.host.(snajpagentResourceHost)
 			if !ok {
@@ -679,6 +682,8 @@ type snajpagentProtectedHistoryServices struct {
 	// proved the immutable selectable launch binding. An observed native
 	// offer or capability alone is insufficient.
 	selectedDirectBound bool
+
+	openPublicDisplaySource func(*history.HelperPool, history.PublicDisplayAdmission) (history.Source, error)
 }
 
 type snajpagentProtectedSourceRequest struct {
@@ -3003,9 +3008,16 @@ func (s *Server) checkSnajpagentHistorySendOffer(ctx context.Context, lead *snaj
 	if err != nil {
 		return nil, false
 	}
-	if needsProof && proveDirectOffer(ctx) != nil {
-		unlock()
-		return nil, false
+	if needsProof {
+		// Stop has 200ms for its entire lock acquisition. An optional
+		// History lookup gets only half that budget while holding the slot.
+		proofCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		proved := proveDirectOffer(proofCtx) == nil && proofCtx.Err() == nil
+		cancel()
+		if !proved {
+			unlock()
+			return nil, false
+		}
 	}
 	return unlock, true
 }
