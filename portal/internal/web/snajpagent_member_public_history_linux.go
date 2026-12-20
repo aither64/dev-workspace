@@ -137,29 +137,43 @@ func (s *Server) bindSnajpagentMemberStartupSource(ctx context.Context, op *Snaj
 	}, startup: startup, files: files, checkFiles: checkFiles}, nil
 }
 
-func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.ResponseWriter, r *http.Request,
-	op *SnajpagentTeamScope, grant *snajpagentHistoryGrant, ready teamruntime.SnajpagentReadyMember, identity backend.Identity,
-	request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory, cursor backend.HistoryCursor,
+type snajpagentOpenedMemberPublicHistory struct {
+	source  history.Source
+	display snajpagentPublicHistoryReader
+	files   snajpagentPublicHistoryFiles
+	observe func(context.Context) (sessionview.State, error)
+	close   func()
+}
+
+func (s *Server) openSnajpagentMemberPublicHistory(ctx context.Context, op *SnajpagentTeamScope,
+	grant *snajpagentHistoryGrant, pool *history.HelperPool, ready teamruntime.SnajpagentReadyMember,
+	request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory,
 	selected *snajpagentPublicHistoryReader, checkScope func(context.Context) error,
-) error {
+) (snajpagentOpenedMemberPublicHistory, error) {
+	var result snajpagentOpenedMemberPublicHistory
 	member, qualified := s.qualifiedSnajpagentMemberStartup(op, ready, request, pinned, true)
 	if !qualified {
 		if s.prefersSnajpagentPrimaryMemberDisplay(op, ready, request) && pinned.state.Startup != request.startup {
-			return history.ErrSourceLost
+			return result, history.ErrSourceLost
 		}
-		return errSnajpagentPublicHistoryOutsideScope
+		return result, errSnajpagentPublicHistoryOutsideScope
 	}
 	retained, err := openAdmittedSnajpagentReceipt(ctx, op.config.Scope, op.admit)
 	if err != nil {
-		return history.ErrSourceLost
+		return result, history.ErrSourceLost
 	}
-	defer retained.directory.Close()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = retained.directory.Close()
+		}
+	}()
 	if retained.facts.ReceiptSHA256 != grant.audience.receiptSHA256 {
-		return history.ErrSourceLost
+		return result, history.ErrSourceLost
 	}
 	bound, err := s.bindSnajpagentMemberStartupSource(ctx, op, ready, request, pinned, retained.receipt, member)
 	if err != nil {
-		return history.ErrSourceLost
+		return result, history.ErrSourceLost
 	}
 	startup, files := bound.startup, bound.files
 	ownerKey := snajpagentPublicHistoryOwnerKey(request.ref, grant.audience.receiptSHA256, request.owner,
@@ -169,31 +183,19 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 		OwnerSHA256: planDigest(ownerKey + "\x00" + inputdelivery.Digest(request.startup))}
 	display := snajpagentPublicHistoryReader{executable: request.reader, witness: witness}
 	if selected != nil && *selected != display {
-		return history.ErrSourceLost
+		return result, history.ErrSourceLost
 	}
 
 	store, err := op.Delivery(ctx)
 	if err != nil {
-		return err
+		return result, err
 	}
 	if err := requireSnajpagentMemberPublicInputs(ctx, store, request); err != nil {
-		return err
+		return result, err
 	}
-	source, err := grant.helpers.PublicDisplaySource(bound.admission)
+	source, err := pool.PublicDisplaySource(bound.admission)
 	if err != nil {
-		return history.ErrSourceLost
-	}
-	var timing *snajpagentHistoryTiming
-	if cursor == "" {
-		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing,
-			activity:   s.snajpagentHistory.services.protected.historyActivity(request.reader),
-			activeTurn: pinned.state.ActiveTurnID, observedAt: pinned.observedAt}
-	}
-	cursorKey := snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, display)
-	reader, err := history.NewReader(history.View{Identity: identity, Conversation: request.ref, Status: "unknown", Watermark: pinned.bound},
-		source, cursorKey)
-	if err != nil {
-		return history.ErrSourceLost
+		return result, history.ErrSourceLost
 	}
 	observe := func(ctx context.Context) (sessionview.State, error) {
 		if err := checkScope(ctx); err != nil {
@@ -216,6 +218,34 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 			return sessionview.State{}, err
 		}
 		return state, requireSnajpagentMemberPublicInputs(ctx, store, request)
+	}
+	keep = true
+	return snajpagentOpenedMemberPublicHistory{source: source, display: display, files: files,
+		observe: observe, close: func() { _ = retained.directory.Close() }}, nil
+}
+
+func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.ResponseWriter, r *http.Request,
+	op *SnajpagentTeamScope, grant *snajpagentHistoryGrant, ready teamruntime.SnajpagentReadyMember, identity backend.Identity,
+	request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory, cursor backend.HistoryCursor,
+	selected *snajpagentPublicHistoryReader, checkScope func(context.Context) error,
+) error {
+	opened, err := s.openSnajpagentMemberPublicHistory(ctx, op, grant, grant.helpers, ready, request, pinned, selected, checkScope)
+	if err != nil {
+		return err
+	}
+	defer opened.close()
+	source, display, files, observe := opened.source, opened.display, opened.files, opened.observe
+	var timing *snajpagentHistoryTiming
+	if cursor == "" {
+		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing,
+			activity:   s.snajpagentHistory.services.protected.historyActivity(request.reader),
+			activeTurn: pinned.state.ActiveTurnID, observedAt: pinned.observedAt}
+	}
+	cursorKey := snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, display)
+	reader, err := history.NewReader(history.View{Identity: identity, Conversation: request.ref, Status: "unknown", Watermark: pinned.bound},
+		source, cursorKey)
+	if err != nil {
+		return history.ErrSourceLost
 	}
 	proof := snajpagentMemberHistoryProof{
 		identity: identity, reader: request.reader, cursorKey: cursorKey, snapshot: pinned.snapshot,

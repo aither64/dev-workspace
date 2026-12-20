@@ -33,6 +33,7 @@ type teamObservedMetrics struct {
 	Sent         *int   `json:"sent,omitempty"`
 	Tools        *int   `json:"tools,omitempty"`
 	Idle         *int64 `json:"idleMs,omitempty"`
+	Turn         string `json:"turn,omitempty"`
 }
 
 func (s *Server) teamStatsAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) {

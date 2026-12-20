@@ -14,6 +14,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
 const (
@@ -70,7 +71,7 @@ func (s *Server) observeSnajpagentPeerActivity(ctx context.Context, op *Snajpage
 			return rows[index].Address
 		}
 		return ""
-	}, func(index int, snapshot backend.ActivitySnapshot, _ ownerlaunch.Owner, _ sessionview.State) {
+	}, func(index int, snapshot backend.ActivitySnapshot, _ ownerlaunch.Owner, _ sessionview.State, _ *teamruntime.SnajpagentReadyMember) {
 		rows[index].Snapshot = &snajpagentPeerState{CurrentState: snapshot.CurrentState, ObservedAtMS: snapshot.ObservedAtMS}
 	})
 }
@@ -78,7 +79,7 @@ func (s *Server) observeSnajpagentPeerActivity(ctx context.Context, op *Snajpage
 // Both Team surfaces borrow one host observation and take one passive STATE per
 // Ready seat. No controller, send offer or Room request is needed.
 func (s *Server) observeSnajpagentTeamActivity(ctx context.Context, op *SnajpagentTeamScope, count int,
-	addressAt func(int) string, apply func(int, backend.ActivitySnapshot, ownerlaunch.Owner, sessionview.State),
+	addressAt func(int) string, apply func(int, backend.ActivitySnapshot, ownerlaunch.Owner, sessionview.State, *teamruntime.SnajpagentReadyMember),
 ) {
 	deadline, ok := ctx.Deadline()
 	if !ok || count == 0 || !s.snajpagentLiveActivity() {
@@ -100,6 +101,7 @@ func (s *Server) observeSnajpagentTeamActivity(ctx context.Context, op *Snajpage
 	executable := filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
 	sampleSnajpagentTeamSeats(sampling, count, addressAt, func(ctx context.Context, index int, address string) {
 		dotdir, owner := op.leadCaller().Identity.Directory, custody.Owner
+		var ready *teamruntime.SnajpagentReadyMember
 		if address != "lead" {
 			if deliveryErr != nil {
 				return
@@ -109,6 +111,7 @@ func (s *Server) observeSnajpagentTeamActivity(ctx context.Context, op *Snajpage
 				return
 			}
 			dotdir, owner = member.Caller.Identity.Directory, member.Worker.Owner
+			ready = &member
 		}
 		client, peer, err := ownerlaunch.ConnectView(ctx, dotdir, executable, owner, fresh.ControlGroup)
 		if err != nil {
@@ -121,7 +124,7 @@ func (s *Server) observeSnajpagentTeamActivity(ctx context.Context, op *Snajpage
 			peer(ctx) != nil || ctx.Err() != nil {
 			return
 		}
-		apply(index, snapshot, owner, state)
+		apply(index, snapshot, owner, state, ready)
 	})
 }
 

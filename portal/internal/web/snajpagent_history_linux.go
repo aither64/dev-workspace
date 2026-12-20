@@ -824,6 +824,7 @@ type snajpagentHistoryGrant struct {
 	directTimerWait atomic.Pointer[history.Watermark]
 	timing          atomic.Pointer[snajpagentHistoryTiming]
 	memberTiming    snajpagentMemberHistoryTiming
+	teamTiming      snajpagentTeamTimingCache
 }
 
 type snajpagentHistoryGrantKey struct{}
