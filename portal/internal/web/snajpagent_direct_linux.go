@@ -615,17 +615,21 @@ func (op *snajpagentWebDirect) recheckCustodyLocked(ctx context.Context) error {
 }
 
 func (op *snajpagentWebDirect) checkAction(ctx context.Context) error {
-	admit := op.runtime.services.protected.admitSend
-	if admit == nil || op.server.installedTeams == nil || op.server.installedTeams.Managed && !op.lead.teamHeld {
+	return op.server.checkSnajpagentLeadSend(ctx, op.grant.audience.receipt, op.lead)
+}
+
+func (s *Server) checkSnajpagentLeadSend(ctx context.Context, scope SnajpagentReceiptScope, lead *snajpagentHistoryLead) error {
+	admit := s.snajpagentHistory.services.protected.admitSend
+	if admit == nil || s.installedTeams == nil || s.installedTeams.Managed && !lead.teamHeld {
 		return sessionlaunch.ErrHeld
 	}
-	if err := op.server.checkSnajpagentFixedProvider(ctx, op.lead); err != nil {
+	if err := s.checkSnajpagentFixedProvider(ctx, lead); err != nil {
 		return err
 	}
-	if _, plan := ctx.Value(snajpagentPlanRequestKey{}).(implementPlanRequest); plan && (op.lead.custody.Spec.Worker.NativeDirect || op.server.checkSnajpagentPlan(ctx, "same") != nil) {
+	if _, plan := ctx.Value(snajpagentPlanRequestKey{}).(implementPlanRequest); plan && (lead.custody.Spec.Worker.NativeDirect || s.checkSnajpagentPlan(ctx, "same") != nil) {
 		return sessionlaunch.ErrHeld
 	}
-	return admit(ctx, op.grant.audience.receipt, op.lead.custody, op.lead.selection)
+	return admit(ctx, scope, lead.custody, lead.selection)
 }
 
 func (op *snajpagentWebDirect) readAdmission(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
@@ -645,10 +649,13 @@ func (op *snajpagentWebDirect) Send(ctx context.Context, identity backend.Identi
 }
 
 func (op *snajpagentWebDirect) allowsSendRenewal(id, text string) bool {
-	s := op.server
-	installed, app := s.config.SnajpagentNew, op.lead.custody.Spec.Descriptor.AppStorePath
 	return !op.ordinary && validSnajpagentOrdinaryText(text) && queueClientMessageIDPattern.MatchString(id) &&
-		s.snajpagentProtectedComposer() && op.runtime.services.protected.storeVersion == 2 &&
+		op.server.snajpagentProtectedComposer() && op.server.snajpagentSendRenewalWriter(op.lead)
+}
+
+func (s *Server) snajpagentSendRenewalWriter(lead *snajpagentHistoryLead) bool {
+	installed, app := s.config.SnajpagentNew, lead.custody.Spec.Descriptor.AppStorePath
+	return s.snajpagentHistory.services.protected.storeVersion == 2 &&
 		installed.isPrimaryPairedWriter(app) && !installed.isRetainedPairedWriter(app)
 }
 

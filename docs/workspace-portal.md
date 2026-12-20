@@ -775,9 +775,13 @@ Plain text submitted to the lead can wait in this tab across a reload. The
 portal resumes delivery when it verifies the same conversation and an eligible
 Send offer. A message still waiting in the open composer can also use the
 current Steer offer. Some other saved actions require **Resume sending**.
-**Drop message** removes a waiting message. If a plain lead Send or Steer
-reply is ambiguous, the open composer checks the original submission once.
-**Check delivery** can look it up again without sending another message.
+When automatic delivery is supported, the tab keeps checking an uncertain
+plain Send or Steer to the lead and resumes after a reload if it can verify
+the same conversation. It can submit the same message again only after
+the server proves the original attempt is absent and offers a fresh Send.
+**Drop message** removes the message from this tab's sending queue. A request
+the tab already submitted may still arrive. Where **Check delivery** is shown,
+it looks up the original submission.
 
 Some retained Snajpagent sessions can only accept a new turn after a scheduled
 timer has run and the lead is idle again. A plain message can wait under
