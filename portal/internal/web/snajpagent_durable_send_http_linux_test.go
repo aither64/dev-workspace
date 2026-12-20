@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -125,9 +126,26 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 			t.Fatalf("late POST resurrected a Drop tombstone: %d %s", response.Code, response.Body)
 		}
 	}
+	// An unsettled Stop blocks fresh admission without revoking withdrawal.
+	stopStore := stop.Store{Root: f.server.config.UserStateRoot}
+	stopDir, err := stopStore.RetainedDirectory(lead.audience.handle.Conversation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stopDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stopFixture := f.directFixture(directHTTPText)
+	stopFixture.deliveryClaimFixture.stopDir = stopDir
+	writeDeliveryClaimStop(t, stopFixture.deliveryClaimFixture, false)
+
 	// Ignore the first acknowledgement and recover via a fresh landing/grant.
 	f.server.snajpagentHistory.retireHistoryGrant(f.grant)
-	f.mountedRequest(t, landingPath, "", nil)
+	landing = f.mountedRequest(t, landingPath, "", nil)
+	if strings.Contains(landing.Body.String(), "data-delivery-selection") ||
+		!strings.Contains(landing.Body.String(), `data-durable-delivery="2"`) {
+		t.Fatal("fresh same-owner landing did not retain status without an enqueue selection")
+	}
 	f.grant, _ = f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
 	if f.grant == nil || scope == f.grant.scope {
 		t.Fatal("fixture did not obtain a new grant")
@@ -141,6 +159,24 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &recovered); err != nil || response.Code != 200 || recovered != first {
 		t.Fatalf("fresh grant did not recover exact immutable acknowledgement: %d %s %v", response.Code, response.Body, err)
 	}
+	response = call(http.MethodGet, "", scope, "")
+	var held backend.DeliveryCollectionV2
+	if err := json.Unmarshal(response.Body.Bytes(), &held); err != nil || response.Code != 200 || held.CanEnqueue ||
+		held.Selection != "" || !slices.Equal(held.Modes, []backend.DeliveryMode{backend.DeliverySend}) {
+		t.Fatalf("collection confused enqueue readiness and write authority: %d %v %v", response.Code, held, err)
+	}
+	f.send.Store(false)
+	if response := call(http.MethodDelete, "/"+id, scope, ""); response.Code != 403 {
+		t.Fatalf("revoked write authority permitted withdrawal: %d %s", response.Code, response.Body)
+	}
+	f.send.Store(true)
+	response = call(http.MethodDelete, "/"+id, scope, "")
+	var withdrawn backend.DeliveryStatusV2
+	if err := json.Unmarshal(response.Body.Bytes(), &withdrawn); err != nil || response.Code != 200 ||
+		withdrawn.State != backend.DeliveryWithdrawn || withdrawn.Sequence != first.Sequence {
+		t.Fatalf("exact queued Drop required an enqueue selection: %d %s %v", response.Code, response.Body, err)
+	}
+
 	operator = false
 	if response := call(http.MethodGet, "", scope, ""); response.Code != 404 {
 		t.Fatalf("operator denial exposed the inbox: %d", response.Code)
