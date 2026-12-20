@@ -3579,7 +3579,7 @@
     return snapshot;
   };
 
-  const mountProtectedNavigation = ({page, browser, assets, request, slug, getScope, current, bound, retire}) => {
+  const mountProtectedNavigation = ({page, browser, assets, request, slug, getScope, current, bound, retire, canRefreshCount}) => {
     const element = page.getElementById("repositories");
     const scopedRequest = async (path, options = {}) => {
       if (!current()) throw new Error("Session navigation is unavailable.");
@@ -3716,7 +3716,7 @@
     };
     const refreshCount = async () => {
       const now = Date.now();
-      if (!inPage || !current() || selected() || countRead?.isCurrent() ||
+      if (!inPage || !current() || selected() || !canRefreshCount() || countRead?.isCurrent() ||
           now - countStarted < detailsMs) return;
       countStarted = now;
       countReads.resume();
@@ -5308,7 +5308,7 @@
     const toolDetails = new WeakMap();
     let expandedTools = new Set(), toolExpansionKey = "";
     let newestGeneration = 0, publicHistory = false;
-    let inPage = true, historyVisible = false, newestApplied = false;
+    let inPage = true, historyVisible = false, historyDispatched = false, newestApplied = false;
     const boundScope = () => body.dataset.session === slug && body.dataset.sessionBackend === backend &&
       body.dataset.conversationScope === scope &&
       (body.dataset.protectedPaging === "true") === paging &&
@@ -5346,6 +5346,7 @@
       controls.hidden = older.hidden && repair.hidden;
     };
     const pauseHistoryReads = () => {
+      historyDispatched = false;
       newestApplied = false;
       newestRead = null;
       lastCountRefresh = -Infinity;
@@ -6524,7 +6525,7 @@
         updateGoalActivity?.();
         return;
       }
-      void peerActivity?.refresh();
+      if (historyDispatched) void peerActivity?.refresh();
       void stop?.read();
       if (!member) void queueView?.read();
     };
@@ -6536,9 +6537,10 @@
       document: page,
       read: async signal => {
         if (recovering) return {binding: await readFreshBinding(signal)};
-        // Reuse the current page refresh cycle without awaiting repository discovery.
-        void refreshRepositories?.();
-        if (!currentHistoryScope()) return null;
+        if (!currentHistoryScope()) {
+          void refreshRepositories?.();
+          return null;
+        }
         const fence = newestFence.signal;
         const leadLanding = !member && leadLandingPending;
         const denied = canCheckHistoryBinding() ? composer?.deniedDelivery() : null;
@@ -6550,14 +6552,23 @@
           const currentRead = AbortSignal.any([signal, fence]);
           // Reuse the normal refresh cycle to verify a new admission after
           // denial. A successful old-grant History page alone is insufficient.
-          const sendBinding = leadLanding || denial ? await readFreshBinding(currentRead, true).catch(() => undefined) : null;
+          currentRead.throwIfAborted();
+          const checkBinding = leadLanding || Boolean(denial);
+          const pending = checkBinding ? readFreshBinding(currentRead, true).catch(() => undefined) : readPage(currentRead);
+          // Dispatch the scoped page or its required binding before optional reads.
+          if (!historyDispatched) {
+            historyDispatched = true;
+            void peerActivity?.refresh();
+          }
+          void refreshRepositories?.();
+          const sendBinding = checkBinding ? await pending : null;
           currentRead.throwIfAborted();
           if (leadLanding && sendBinding !== undefined) {
             leadLandingRejected = sendBinding === null;
             if (leadLandingRejected) composer?.update(false);
           }
           if (sendBinding && sendBinding.scope !== scope) return {fence, denial, leadLanding, sendBinding};
-          const result = await readPage(currentRead);
+          const result = checkBinding ? await readPage(currentRead) : await pending;
           return {result, fence, countRefresh: read.countRefresh, denial, leadLanding, sendBinding};
         } catch (error) {
           if (fence.aborted || signal.aborted || !currentHistoryScope()) return null;
@@ -6793,7 +6804,8 @@
     });
     if (body.dataset.protectedNavigation === "true") {
       const navigation = mountProtectedNavigation({page, browser, assets, request, slug, getScope, current: currentGoalScope,
-        bound: () => !retired && boundScope(), retire});
+        bound: () => !retired && boundScope(), retire,
+        canRefreshCount: () => !currentHistoryScope() || historyDispatched});
       clearNavigation = navigation.clear;
       refreshRepositories = navigation.refresh;
     }

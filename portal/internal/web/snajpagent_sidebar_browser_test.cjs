@@ -3,9 +3,148 @@
 const assert = require("node:assert/strict");
 const {chromium, expect} = require("@playwright/test");
 
+async function foregroundHistory(browser, origin) {
+  const page = await browser.newPage({ignoreHTTPSErrors: true, viewport: {width: 390, height: 844}});
+  const started = [], newest = [];
+  const entry = n => ({kind: "agentMessage", itemId: `${n.toString(16).padStart(32, "0")}/0`,
+    text: `Fixture message ${n}\n${"Text on a separate line.\n".repeat(15)}`});
+  const initial = [2, 3, 4].map(entry), latest = [...initial, entry(5)];
+  const thread = (entries, threadId = "fixture-owner", older = true) => ({
+    threadId, status: "idle", entries, hasOlder: older, olderCursor: older ? "earlier" : null,
+  });
+  const historyReply = (route, json) => route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1"}, json});
+  const changeVisibility = hidden => page.evaluate(value => {
+    Object.defineProperty(document, "hidden", {configurable: true, value});
+    if (!value) window.fixtureHistoryTiming.foreground = {trigger: performance.now()};
+    document.dispatchEvent(new Event("visibilitychange"));
+    if (!value) {
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("pageshow"));
+    }
+  }, hidden);
+  const expectOrder = async (offset = 0) => {
+    await expect.poll(() => started.length - offset).toBe(3);
+    const [first, ...optional] = started.slice(offset);
+    assert.equal(first, "newest", "Newest must dispatch before optional reads");
+    assert.deepEqual(optional.sort(), ["peers", "repositories"]);
+  };
+  const observeFirstFrame = (phase, count) => page.evaluate(({phase, count}) => {
+    const timing = window.fixtureHistoryTiming[phase];
+    const entries = document.getElementById("transcript-entries");
+    const observer = new MutationObserver(() => {
+      if (entries.querySelectorAll(".message").length !== count) return;
+      observer.disconnect();
+      requestAnimationFrame(() => { timing.frame = performance.now(); });
+    });
+    observer.observe(entries, {childList: true});
+  }, {phase, count});
+  try {
+    await page.clock.install();
+    await page.addInitScript(() => {
+      const readTiming = window.fixtureHistoryTiming = {entry: {trigger: performance.now()}};
+      const fetchPage = window.fetch;
+      window.fetch = async (path, options) => {
+        const url = new URL(path, location.href);
+        if (!url.pathname.endsWith("/thread/page") || url.search) return fetchPage(path, options);
+        const timing = readTiming.foreground || readTiming.entry;
+        if (timing.start !== undefined) return fetchPage(path, options);
+        timing.start = performance.now();
+        const response = await fetchPage(path, options);
+        timing.headers = performance.now();
+        const json = response.json.bind(response);
+        response.json = async () => {
+          const value = await json();
+          timing.decoded = performance.now();
+          return value;
+        };
+        return response;
+      };
+    });
+    await page.route("**/sidebar-fixture/thread/page*", async route => {
+      if (new URL(route.request().url()).searchParams.has("cursor")) return historyReply(route, thread([entry(1)], "fixture-owner", false));
+      started.push("newest");
+      newest.push(route);
+    });
+    await page.route("**/sidebar-fixture/details?section=repository-count", route => {
+      started.push("repositories");
+    });
+    await page.route("**/sidebar-fixture/team-stats?peers=*", route => {
+      started.push("peers");
+    });
+    let queueReads = 0;
+    await page.route("**/sidebar-fixture/queue", () => { queueReads++; });
+    let active = true;
+    await page.route("**/sidebar-fixture/activity", route => route.fulfill({
+      headers: {"X-Workspace-Turn-Counts": "1"},
+      json: {currentState: active ? "working" : "idle", currentTurnId: active ? "e".repeat(32) : "",
+        observedAtMs: Date.now(), messages: 1, toolCalls: 0},
+    }));
+    await page.goto(`${origin}/sidebar-fixture/?fixture=foreground#codex`);
+    await expectOrder();
+    await expect.poll(() => queueReads).toBe(1);
+    await observeFirstFrame("entry", 3);
+    await historyReply(newest[0], thread(initial));
+    const rows = page.locator("#transcript-entries .message");
+    await expect(rows).toHaveCount(3);
+    await page.locator("#load-older").click();
+    await expect(rows).toHaveCount(4);
+    const older = await rows.first().elementHandle();
+    const transcript = page.locator("#transcript");
+    const bottom = () => transcript.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop <= 2);
+    await transcript.hover();
+    // Load Older suspends following. Leaving and returning to the bottom
+    // records fresh scroll intent even if Older left us physically at the end.
+    await page.mouse.wheel(0, -10_000);
+    await expect.poll(bottom).toBe(false);
+    await page.mouse.wheel(0, 10_000);
+    await expect.poll(bottom).toBe(true);
+    const failed = page.waitForEvent("requestfailed", request => request === newest[1]?.request());
+
+    await page.clock.fastForward(65_000);
+    await expect.poll(() => newest.length).toBe(2);
+    await changeVisibility(true);
+    await failed;
+    await page.clock.fastForward(16_000);
+    const returnStart = started.length;
+    const queuedAtReturn = queueReads;
+    await changeVisibility(false);
+    await expectOrder(returnStart);
+    await expect.poll(() => queueReads).toBe(queuedAtReturn + 1);
+    await expect(rows).toHaveCount(4);
+    assert.equal(newest.length, 3);
+
+    // Let the independent Activity read see a real transition while Newest is held.
+    await expect(page.locator("#codex-status")).toHaveText("Working");
+    active = false;
+    await page.clock.runFor(5_500);
+    await expect(page.locator("#codex-status")).not.toHaveText("Working");
+    assert.equal(newest.length, 3);
+    await observeFirstFrame("foreground", 5);
+    await historyReply(newest[2], thread(latest));
+    await expect(rows).toHaveCount(5);
+    await page.clock.runFor(32);
+    await expect.poll(() => page.evaluate(() => window.fixtureHistoryTiming.foreground.frame !== undefined)).toBe(true);
+    assert(await older.evaluate(node => node === document.querySelector("#transcript-entries .message")));
+    await expect.poll(bottom).toBe(true);
+    const timing = await page.evaluate(() => Object.fromEntries(Object.entries(window.fixtureHistoryTiming)
+      .map(([phase, {trigger, start, headers, decoded, frame}]) => [phase, {startMs: start - trigger,
+        headersToFrameMs: frame - headers, decodedToFrameMs: frame - decoded}])));
+    assert(Object.values(timing).every(phase => Object.values(phase).every(elapsed => elapsed >= 0)));
+    console.log(JSON.stringify({timing, entryBytes: Buffer.byteLength(JSON.stringify(thread(initial))),
+      returnBytes: Buffer.byteLength(JSON.stringify(thread(latest))), mountedRows: 5, bottomAfterReturn: true}));
+    await expect.poll(() => newest.length).toBe(4);
+    await historyReply(newest[3], thread(latest, "changed-owner"));
+    await expect(rows).toHaveCount(0);
+    assert.equal(newest.length, 4);
+  } finally {
+    await page.close();
+  }
+}
+
 (async () => {
   const browser = await chromium.launch({channel: "chromium"});
   try {
+    await foregroundHistory(browser, process.argv[2]);
     const page = await browser.newPage({ignoreHTTPSErrors: true, viewport: {width: 390, height: 844}});
     await page.addInitScript(() => {
       Object.defineProperty(navigator, "clipboard", {value: {writeText: async value => { window.fixtureCopied = value; }}});
