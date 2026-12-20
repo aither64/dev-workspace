@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -204,6 +205,12 @@ func (s *Server) preflightSnajpagentDirectAfterStop(ctx context.Context, transit
 func (s *Server) checkSnajpagentDirectStopClaims(ctx context.Context, transition *os.File,
 	store snajpagentDeliveryStore, lead sessionlaunch.LeadCustody, target stop.Target, settled stop.Settled, id string,
 ) error {
+	return s.checkSnajpagentDirectStopClaim(ctx, transition, store, lead, target, settled, id, nil)
+}
+
+func (s *Server) checkSnajpagentDirectStopClaim(ctx context.Context, transition *os.File,
+	store snajpagentDeliveryStore, lead sessionlaunch.LeadCustody, target stop.Target, settled stop.Settled, id string, reserved *inputdelivery.ManagedAttempt,
+) error {
 	if err := s.checkSnajpagentWriterTarget(ctx, transition, store, lead, target.Execution, target.BindingRevision, lead.Owner, id); err != nil {
 		return err
 	}
@@ -211,7 +218,7 @@ func (s *Server) checkSnajpagentDirectStopClaims(ctx context.Context, transition
 		(stop.Store{Root: s.config.UserStateRoot}).CheckRetiredNativeIDs(target, id) != nil {
 		return errSnajpagentDeliveryClaimCollision
 	}
-	return s.requireSnajpagentManagedClaimMisses(ctx, store, target.Execution.Conversation, lead.Owner, id)
+	return s.requireSnajpagentManagedClaims(ctx, store, target.Execution.Conversation, lead.Owner, reserved, id)
 }
 
 func (s *Server) checkSnajpagentWriterTarget(ctx context.Context, transition *os.File, store snajpagentDeliveryStore,
@@ -258,6 +265,12 @@ func (s *Server) requireSnajpagentWriterClaimMisses(ctx context.Context, store s
 func (s *Server) requireSnajpagentManagedClaimMisses(ctx context.Context, store snajpagentDeliveryStore,
 	ref agentbackend.ConversationRef, owner ownerlaunch.Owner, ids ...string,
 ) error {
+	return s.requireSnajpagentManagedClaims(ctx, store, ref, owner, nil, ids...)
+}
+
+func (s *Server) requireSnajpagentManagedClaims(ctx context.Context, store snajpagentDeliveryStore,
+	ref agentbackend.ConversationRef, owner ownerlaunch.Owner, reserved *inputdelivery.ManagedAttempt, ids ...string,
+) error {
 	v2, err := s.snajpagentDeliveryStoreV2(store)
 	if err != nil {
 		return err
@@ -278,11 +291,13 @@ func (s *Server) requireSnajpagentManagedClaimMisses(ctx context.Context, store 
 	}
 
 	for _, id := range ids {
-		_, err := store.managed.Claimed(ctx, inputdelivery.ManagedClaim{
+		row, err := store.managed.Claimed(ctx, inputdelivery.ManagedClaim{
 			SessionID: owner.SessionID, InstanceID: owner.InstanceID, RequestID: id,
 		})
 		switch {
-		case errors.Is(err, inputdelivery.ErrNotFound):
+		case errors.Is(err, inputdelivery.ErrNotFound) && reserved == nil:
+			continue
+		case err == nil && reserved != nil && v2 && reflect.DeepEqual(row, *reserved):
 			continue
 		case errors.Is(err, inputdelivery.ErrConflict):
 			return errSnajpagentDeliveryClaimCollision
