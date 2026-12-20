@@ -98,17 +98,44 @@ func (a *DirectAdapter) AwaitClient(ctx context.Context, identity backend.Identi
 // An unscoped miss changes neither the saved witness nor dispatch authority.
 func (a *DirectAdapter) LookupClient(ctx context.Context, identity backend.Identity, client *sessionview.Client,
 	saved sessionview.DirectReceipt, recheck func(context.Context) error) (DirectResult, error) {
+	result, _, err := a.lookupClient(ctx, identity, client, saved, nil, recheck)
+	return result, err
+}
+
+// LookupClientBeforeAdmission is for an issued Direct with no saved receipt
+// on an attested writer that retains receipts for the lifetime of the instance.
+// The caller must fence competing admissions and read fresh controller status
+// for that same owner. Only a detached status followed by a bare miss proves
+// the original controller ceased to hold input control without admitting the
+// request. A failed status read still allows ordinary receipt reconciliation.
+func (a *DirectAdapter) LookupClientBeforeAdmission(ctx context.Context, identity backend.Identity, client *sessionview.Client,
+	readAttached func(context.Context) (bool, error), recheck func(context.Context) error) (DirectResult, bool, error) {
+	return a.lookupClient(ctx, identity, client, sessionview.DirectReceipt{}, readAttached, recheck)
+}
+
+func (a *DirectAdapter) lookupClient(ctx context.Context, identity backend.Identity, client *sessionview.Client,
+	saved sessionview.DirectReceipt, readAttached func(context.Context) (bool, error),
+	recheck func(context.Context) error) (DirectResult, bool, error) {
 	if saved != (sessionview.DirectReceipt{}) && !saved.ScopedFor(a.request) {
-		return directResultOf(backend.Unknown), sessionview.ErrInvalidInput
+		return directResultOf(backend.Unknown), false, sessionview.ErrInvalidInput
 	}
 	if err := a.checkClient(identity, client, recheck, false); err != nil {
-		return directObservation(saved, sessionview.DirectReceipt{}, err, nil)
+		result, err := directObservation(saved, sessionview.DirectReceipt{}, err, nil)
+		return result, false, err
 	}
 	if err := checkClient(ctx, recheck); err != nil {
-		return directObservation(saved, sessionview.DirectReceipt{}, err, nil)
+		result, err := directObservation(saved, sessionview.DirectReceipt{}, err, nil)
+		return result, false, err
+	}
+	detached := false
+	if readAttached != nil {
+		attached, err := readAttached(ctx)
+		detached = err == nil && !attached
 	}
 	receipt, err := client.LookupDirectReceipt(ctx, a.request)
-	return directObservation(saved, receipt, err, checkClient(ctx, recheck))
+	result, err := directObservation(saved, receipt, err, checkClient(ctx, recheck))
+	notAdmitted := err == nil && detached && !receipt.Scoped && receipt.Status == sessionview.Unknown
+	return result, notAdmitted, err
 }
 
 func (a *DirectAdapter) checkClient(identity backend.Identity, client *sessionview.Client,

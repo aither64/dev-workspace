@@ -254,6 +254,95 @@ func TestDirectAdapterLookupKeepsStrongerEvidence(t *testing.T) {
 	}
 }
 
+func TestDirectAdapterLookupBeforeAdmission(t *testing.T) {
+	a := directAdapterFixture(t, identity, generation)
+	miss := wire{"type": "result", "id": requestID, "status": "unknown"}
+	malformed := wire{"type": "result", "id": requestID, "status": "unknown", "event": ""}
+	statusFailure := errors.New("fixture STATUS unavailable")
+	changed := errors.New("fixture owner changed")
+	for _, test := range []struct {
+		name        string
+		reply       wire
+		attached    bool
+		statusErr   error
+		finalErr    error
+		notAdmitted bool
+		outcome     backend.SendOutcome
+		scoped      sessionview.ReceiptStatus
+		err         error
+	}{
+		{name: "detached then bare miss", reply: miss, notAdmitted: true, outcome: backend.Unknown},
+		{name: "attached then bare miss", reply: miss, attached: true, outcome: backend.Unknown},
+		{name: "failed status then bare miss", reply: miss, statusErr: statusFailure, outcome: backend.Unknown},
+		{name: "malformed miss", reply: malformed, outcome: backend.Unknown, err: sessionview.ErrProtocol},
+		{name: "detached then scoped unknown", reply: directReply(a, sessionview.Unknown, 0, "append uncertain"),
+			outcome: backend.Unknown, scoped: sessionview.Unknown},
+		{name: "detached then pending", reply: directReply(a, sessionview.Pending, 0, ""),
+			outcome: backend.Pending, scoped: sessionview.Pending},
+		{name: "detached then refusal", reply: directReply(a, sessionview.Rejected, 0, "owner busy"),
+			outcome: backend.NotSubmitted, scoped: sessionview.Rejected},
+		{name: "old frame committed before detach", reply: directReply(a, sessionview.Committed, 12, "input_received"),
+			outcome: backend.Accepted, scoped: sessionview.Committed},
+		{name: "failed status then commit", reply: directReply(a, sessionview.Committed, 12, "input_received"),
+			statusErr: statusFailure, outcome: backend.Accepted, scoped: sessionview.Committed},
+		{name: "custody changes after bare miss", reply: miss, finalErr: changed, outcome: backend.Unknown, err: changed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			statusReturned := make(chan struct{})
+			client := dialFixture(t, startPeer(t, func(p peer) {
+				p.helloFeatures(ownerID, "receipts", "submit_direct")
+				p.want(wire{"type": "receipt", "id": requestID})
+				select {
+				case <-statusReturned:
+				default:
+					t.Error("receipt request arrived before STATUS returned")
+				}
+				p.reply(test.reply)
+				p.wantClose()
+			}), ownerID)
+			checks := 0
+			got, notAdmitted, err := a.LookupClientBeforeAdmission(t.Context(), identity, client,
+				func(context.Context) (bool, error) {
+					close(statusReturned)
+					return test.attached, test.statusErr
+				},
+				func(context.Context) error {
+					checks++
+					if checks == 2 {
+						return test.finalErr
+					}
+					return nil
+				})
+			if !errors.Is(err, test.err) || notAdmitted != test.notAdmitted || got.Outcome != test.outcome ||
+				got.Native.Status != test.scoped || got.Native.Scoped != (test.scoped != "") || got.Retryable || checks != 2 {
+				t.Fatalf("lookup = %+v, not admitted=%v, err=%v, checks=%d", got, notAdmitted, err, checks)
+			}
+			if test.err != sessionview.ErrProtocol {
+				closeFixtureClient(t, client)
+			}
+		})
+	}
+}
+
+func TestDirectAdapterLookupBeforeAdmissionRejectsWrongInstance(t *testing.T) {
+	a := directAdapterFixture(t, identity, generation)
+	other := strings.Repeat("2", 32)
+	client := dialFixture(t, startPeer(t, func(p peer) {
+		p.helloFeatures(other, "receipts", "submit_direct")
+		p.wantClose()
+	}), other)
+	got, notAdmitted, err := a.LookupClientBeforeAdmission(t.Context(), identity, client,
+		func(context.Context) (bool, error) {
+			t.Error("STATUS called for a different native instance")
+			return false, nil
+		},
+		func(context.Context) error { return nil })
+	if !errors.Is(err, sessionview.ErrIdentity) || notAdmitted || got != directResultOf(backend.Unknown) {
+		t.Fatalf("wrong instance = %+v, not admitted=%v, err=%v", got, notAdmitted, err)
+	}
+	closeFixtureClient(t, client)
+}
+
 func TestDirectAdapterRejectsInvalidSavedCommitBeforeLookup(t *testing.T) {
 	for _, test := range []struct {
 		name     string
