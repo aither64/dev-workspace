@@ -429,6 +429,16 @@ successor's separate readiness record under the shared transition lock and
 exclusive serving lock. New requires both records and open intake for both
 packages. Use the successor's absolute `bin/dev-session` path for its sessions.
 
+An own-writer successor can also declare `portalServing.previousPrimaryPackage`
+for the exact previous own writer. That package must declare the same workspace,
+runtime and paired package. New and the matched Start client use the
+successor's writer. Starting from a plan still uses the original runtime.
+New checks intake for the successor, previous writer and paired package
+before reserving work. Whole Fork continues to use the previous
+writer and its existing companion, and checks intake for the previous writer
+and paired package. Attach and lifecycle resolve the writer from the saved
+session, so existing sessions keep their own package authority.
+
 Restore the previous override only if you can prove that the successor has
 no preparations, reservations or owners. Withdraw its exact readiness record
 under the same locks before reversing. If the successor has taken ownership or
