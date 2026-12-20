@@ -270,3 +270,129 @@ func TestManagedIssueReservedDirectConcurrentAndUncertain(t *testing.T) {
 		t.Fatalf("original claim after lost acknowledgement = %+v, %v", got, err)
 	}
 }
+
+func TestManagedReissueUnadmittedDirectRacesOnExactPrior(t *testing.T) {
+	root, scope, store := provisionManagedV2(t)
+	ctx := t.Context()
+	reserved, _ := reservedDirectIssue(scope.Workspace)
+	prior := reserved
+	prior.InputIssued = true
+	if won, err := store.CAS(ctx, nil, reserved, managedAllow); err != nil || !won {
+		t.Fatal(won, err)
+	}
+	if won, err := store.CAS(ctx, &reserved, prior, managedAllow); err != nil || !won {
+		t.Fatal(won, err)
+	}
+	other, err := OpenProvisionedManaged(ctx, root, scope, testGate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close(context.Background())
+	candidate := prior
+	candidate.Intent.ControllerGeneration++
+	candidate.Intent.Selection = strings.Repeat("f", 64)
+	if won, err := store.CAS(ctx, &prior, candidate, managedAllow); won || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("general CAS replaced the issued intent = %t, %v", won, err)
+	}
+	type outcome struct {
+		won bool
+		err error
+		row ManagedAttempt
+	}
+	start := make(chan struct{})
+	done := make(chan outcome, 2)
+	var admissions atomic.Int32
+	admit := func(ctx context.Context, _ ManagedAttempt) error {
+		admissions.Add(1)
+		return ctx.Err()
+	}
+	for i, handle := range []*ManagedStore{store, other} {
+		next := candidate
+		next.Intent.ControllerGeneration += uint64(i)
+		go func() {
+			<-start
+			won, err := handle.ReissueUnadmittedDirect(ctx, prior, next, admit)
+			done <- outcome{won, err, next}
+		}()
+	}
+	close(start)
+	var committed ManagedAttempt
+	wins := 0
+	for range 2 {
+		result := <-done
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		if result.won {
+			committed = result.row
+			wins++
+		}
+	}
+	if wins != 1 || admissions.Load() != 1 {
+		t.Fatalf("wins = %d, admissions = %d", wins, admissions.Load())
+	}
+	if got, err := other.Claimed(ctx, *prior.Claim); err != nil || !reflect.DeepEqual(got, committed) {
+		t.Fatalf("original claim = %+v, %v", got, err)
+	}
+}
+
+func TestManagedReissueUnadmittedDirectRejectsDriftAndProof(t *testing.T) {
+	_, scope, store := provisionManagedV2(t)
+	ctx := t.Context()
+	reserved, _ := reservedDirectIssue(scope.Workspace)
+	prior := reserved
+	prior.InputIssued = true
+	next := prior
+	next.Intent.ControllerGeneration++
+	next.Intent.Selection = strings.Repeat("f", 64)
+	if won, err := store.CAS(ctx, nil, reserved, managedAllow); err != nil || !won {
+		t.Fatal(won, err)
+	}
+	if won, err := store.CAS(ctx, &reserved, prior, managedAllow); err != nil || !won {
+		t.Fatal(won, err)
+	}
+	reject := func(t *testing.T, old, updated ManagedAttempt, want error) {
+		t.Helper()
+		if won, err := store.ReissueUnadmittedDirect(ctx, old, updated, func(context.Context, ManagedAttempt) error {
+			t.Fatal("ineligible row reached admission")
+			return nil
+		}); won || !errors.Is(err, want) {
+			t.Fatalf("ineligible reissue = %t, %v, want %v", won, err, want)
+		}
+	}
+	t.Run("unissued", func(t *testing.T) { reject(t, reserved, next, ErrInvalid) })
+	for name, change := range map[string]func(*ManagedAttempt){
+		"same generation":   func(r *ManagedAttempt) { r.Intent.ControllerGeneration = prior.Intent.ControllerGeneration },
+		"lower generation":  func(r *ManagedAttempt) { r.Intent.ControllerGeneration = prior.Intent.ControllerGeneration - 1 },
+		"frontier sequence": func(r *ManagedAttempt) { r.Intent.Frontier.Sequence++ },
+		"frontier end":      func(r *ManagedAttempt) { r.Intent.Frontier.End++ },
+		"frontier hash":     func(r *ManagedAttempt) { r.Intent.Frontier.SHA256 = strings.Repeat("a", 64) },
+		"browser ID": func(r *ManagedAttempt) {
+			r.Key.ExternalID = managedReportID
+			r.Intent.Operation = r.Key.ExternalID
+		},
+		"native ID": func(r *ManagedAttempt) {
+			claim := *r.Claim
+			claim.RequestID = managedReportNative
+			r.Claim = &claim
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := next
+			change(&changed)
+			reject(t, prior, changed, ErrInvalid)
+		})
+	}
+	scopedUnknown := prior
+	scopedUnknown.InputProof = ManagedInputProof{State: ManagedProofUnknown, RequestID: prior.Claim.RequestID,
+		Detail: json.RawMessage(`{"scope":"original","state":"unknown"}`)}
+	if won, err := store.CAS(ctx, &prior, scopedUnknown, managedAllow); err != nil || !won {
+		t.Fatal(won, err)
+	}
+	t.Run("proved result won", func(t *testing.T) { reject(t, prior, next, nil) })
+	t.Run("scoped unknown", func(t *testing.T) {
+		updated := scopedUnknown
+		updated.Intent.ControllerGeneration++
+		reject(t, scopedUnknown, updated, ErrInvalid)
+	})
+}

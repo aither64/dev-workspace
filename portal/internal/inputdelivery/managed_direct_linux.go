@@ -16,16 +16,37 @@ import (
 // runs under the store's short write transaction and must perform no native I/O.
 // Only an acknowledged commit with a successful gate permits dispatch.
 func (s *ManagedStore) IssueReservedDirect(ctx context.Context, prior, next ManagedAttempt, admit ManagedAdmission) (bool, error) {
-	if s.version != 2 || s.provisionedWorkspaceName == "" || admit == nil ||
-		prior.Validate(s.workspace) != nil || next.Validate(s.workspace) != nil ||
-		!prior.fresh() || !plainReservedDirect(prior) {
+	if !prior.fresh() {
 		return false, ErrInvalid
 	}
 	expected := prior
 	expected.InputIssued = true
+	expected.Intent.Frontier = next.Intent.Frontier
+	return s.issueExactDirect(ctx, prior, next, expected, admit)
+}
+
+// ReissueUnadmittedDirect advances an issued reservation whose original frame
+// was never admitted. The caller must attest the supported H owner and, under
+// destination exclusion and the newly bound exclusive controller, prove the
+// original ID absent on that same native instance before entering the store.
+// The exact saved frontier and both IDs remain fixed. A retained input proof,
+// an uncertain commit or a stale prior supplies no permission to dispatch.
+func (s *ManagedStore) ReissueUnadmittedDirect(ctx context.Context, prior, next ManagedAttempt, admit ManagedAdmission) (bool, error) {
+	if !prior.InputIssued || prior.Retired || prior.InputProof.State != "" ||
+		next.Intent.ControllerGeneration <= prior.Intent.ControllerGeneration {
+		return false, ErrInvalid
+	}
+	return s.issueExactDirect(ctx, prior, next, prior, admit)
+}
+
+func (s *ManagedStore) issueExactDirect(ctx context.Context, prior, next, expected ManagedAttempt, admit ManagedAdmission) (bool, error) {
+	if s.version != 2 || s.provisionedWorkspaceName == "" || admit == nil ||
+		prior.Validate(s.workspace) != nil || next.Validate(s.workspace) != nil ||
+		!plainReservedDirect(prior) {
+		return false, ErrInvalid
+	}
 	expected.Intent.ControllerGeneration = next.Intent.ControllerGeneration
 	expected.Intent.Selection = next.Intent.Selection
-	expected.Intent.Frontier = next.Intent.Frontier
 	if !reflect.DeepEqual(expected, next) {
 		return false, ErrInvalid
 	}
