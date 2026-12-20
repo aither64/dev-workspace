@@ -511,7 +511,8 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       const older = withTime(original, "2026-12-16T10:12:34.125Z", "e".repeat(32));
       let invalid = false;
       const unverifiedText = "Unverified invalid timestamp payload";
-      const viewport = Object.assign(new Element(), {scrollHeight: 0, getBoundingClientRect: () => ({top: 0})});
+      const rowHeight = 20;
+      const viewport = Object.assign(new Element(), {clientHeight: 2 * rowHeight, getBoundingClientRect: () => ({top: 0})});
       const fixture = mountedPaging(cursor => new Response(JSON.stringify(cursor ? privatePage(older) :
         privatePage(invalid ? [{...newest[0], timestamp: null, text: unverifiedText}, newest[1]] : newest, "old")), {
         headers: {
@@ -520,6 +521,7 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
         },
       }), true, viewport);
       const mounted = fixture.elements["transcript-entries"];
+      Object.defineProperty(viewport, "scrollHeight", {get: () => mounted.children.length * rowHeight});
       assert.equal(await fixture.sync.refresh(), true);
       const [separator, message, answer] = mounted.children;
       assert.equal(separator.className, "transcript-date");
@@ -530,8 +532,8 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
       viewport.scrollTop = 5;
       for (const row of mounted.children) {
         row.getBoundingClientRect = () => {
-          const top = mounted.children.indexOf(row) * 20 - viewport.scrollTop;
-          return {top, bottom: top + 20};
+          const top = mounted.children.indexOf(row) * rowHeight - viewport.scrollTop;
+          return {top, bottom: top + rowHeight};
         };
       }
       const messageTop = message.getBoundingClientRect().top;
