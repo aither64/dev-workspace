@@ -35,7 +35,8 @@ test("protected composer schedules exact original receipts and fences their resu
   const runCheck = async () => { await tick(); t.mock.timers.tick(2); await tick(); };
   function mount({saved = null, visible = true, steer = false, values = new Map(), issued = new Map(), accepted = new Map(),
     failPromotion = false, failAfterMove = false, failAccepted = false, failIssueRemoval = false, draft = saved ? "" : message,
-    binding = "f".repeat(64), originalD = false, renewal = false, reload = false, opener = null} = {}) {
+    binding = "f".repeat(64), originalD = false, renewal = false, reload = false, opener = null,
+    navigation = reload ? "reload" : "navigate", wire = false, fresh = true, nextID = id} = {}) {
     const textarea = Object.assign(new EventTarget(), {maxLength: 100, value: draft});
     const form = Object.assign(new EventTarget(), {elements: {message: textarea}, querySelector: () => null});
     const check = new EventTarget(), send = new EventTarget();
@@ -43,19 +44,24 @@ test("protected composer schedules exact original receipts and fences their resu
     const nodes = {"message-form": form, "message-send": send, "message-check-delivery": check, "message-submission-status": notice};
     const mutations = ["Save", "Remove", "Implement plan"].map(label => ({label, disabled: false}));
     const requests = [], refreshes = [];
-    let activeScope = true, uuidCalls = 0, frontier = selection;
-    const client = createProtectedLeadClient({slug: "fixture", scope, direct: true, request: (path, options) => {
+    let activeScope = true, selectedScope = scope, uuidCalls = 0, frontier = selection, pendingRows = [];
+    let offers = steer ? {steer: selection, turn} : {};
+    const intercept = (path, options) => {
       const request = deferred();
-      requests.push({...request, path, body: JSON.parse(options.body), signal: options.signal, headers: options.headers});
+      requests.push({...request, path, body: JSON.parse(options.body), signal: options.signal,
+        headers: wire ? Object.fromEntries(options.headers) : options.headers});
       return request.promise;
-    }});
+    };
+    const makeClient = (slug, targetScope) => createProtectedLeadClient({slug, scope: targetScope, direct: true,
+      request: wire ? createRequest(intercept) : intercept});
+    const client = makeClient("fixture", scope);
     const sessionStorage = {getItem: key => values.get(key) ?? null, setItem(key, value) {
       if (failPromotion && key.endsWith(".order") && JSON.parse(value).entries.length === 0) throw new Error("interrupted promotion");
       if (failAfterMove && key.endsWith(".order") && issued.has(id)) throw new Error("interrupted after moving the chosen head");
       values.set(key, value);
     }};
-    const browser = {sessionStorage, opener, performance: {getEntriesByType: () => [{type: reload ? "reload" : "navigate"}]},
-      crypto: {randomUUID() { uuidCalls++; return id; }}};
+    const browser = {sessionStorage, opener, performance: {getEntriesByType: () => [{type: navigation}]},
+      crypto: {randomUUID() { uuidCalls++; return nextID; }}};
     const legacy = {load: () => saved ? [structuredClone(saved)] : [], remove(value) { assert.equal(value, saved.id); saved = null; return true; }};
     const storeFor = (entries, cannotStore = false) => ({
       load: () => [...entries.values()].map(value => structuredClone(value)),
@@ -66,18 +72,38 @@ test("protected composer schedules exact original receipts and fences their resu
       remove: value => !(failIssueRemoval && entries === issued) && entries.delete(value),
     });
     const store = storeFor(issued), delivered = storeFor(accepted, failAccepted);
-    const assets = {createDurableAttemptStore: ({prefix}) => prefix?.endsWith(".accepted.") ? delivered : prefix ? store : legacy};
+    const assets = {createDurableAttemptStore: ({key, prefix}) => {
+      if (!(key || prefix).startsWith(`workspace-portal.protected-direct.${scope}`)) return storeFor(new Map());
+      return prefix?.endsWith(".accepted.") ? delivered : prefix ? store : legacy;
+    }};
     const page = {getElementById: name => nodes[name], querySelector: () => binding &&
       {content: binding, hasAttribute: attribute => attribute === "data-original-previous-primary" && originalD}, querySelectorAll: selector =>
-      selector === "[data-protected-queue-mutation], [data-protected-plan-mutation]" ? mutations : []};
+      selector === "[data-protected-queue-mutation], [data-protected-plan-mutation]" ? mutations : [],
+      createElement: tag => Object.assign(new EventTarget(), {tag, dataset: {}, children: [],
+        append(...children) { this.children.push(...children); },
+        replaceChildren(...children) { this.children = children; }})};
     const composer = mountProtectedDirectComposer({page, browser, client, assets, key: scope,
-      currentScope: () => visible && activeScope, ownsScope: () => activeScope, getScope: () => scope, frontier: () => frontier,
+      currentScope: () => visible && activeScope, ownsScope: () => activeScope, getScope: () => selectedScope, frontier: () => frontier,
       ordinaryFrontier: () => "", canRenew: () => Boolean(binding && renewal),
-      composerOffers: () => steer ? {steer: selection, turn} : {}, consume() {}, refresh: (...args) => refreshes.push(args)});
+      hasFreshNewest: () => fresh,
+      composerOffers: () => offers,
+      ...(wire ? {presentPending: rows => { pendingRows = rows; }} : {}),
+      consume() { if (wire) { frontier = ""; fresh = false; } },
+      refresh: (...args) => refreshes.push(args)});
     t.after(() => {activeScope = false; composer.pause();});
     return {textarea, form, check, notice, mutations, requests, refreshes, composer, store,
       saved: () => saved || issued.get(id) || null, uuidCalls: () => uuidCalls,
-      offer(value) { frontier = value; composer.update(); }, visible(value) { visible = value; composer.update(); },
+      offer(value) { frontier = value; composer.update(); },
+      newest(value, actions = {}) {
+        frontier = value; offers = actions; fresh = true; composer.observeNewest([]); composer.update();
+      },
+      controls: () => pendingRows.flatMap(row => row.children.flatMap(child =>
+        child?.tag === "button" ? [child] : child?.children?.filter(node => node?.tag === "button") || [])),
+      selectOtherTarget() {
+        selectedScope = "0".repeat(64);
+        composer.selectTarget(selectedScope, makeClient("different-fixture", selectedScope));
+      },
+      visible(value) { visible = value; composer.update(); },
       leave() { activeScope = false; composer.pause(); }};
   }
   function sameLookup(original, lookup) {
@@ -317,6 +343,129 @@ test("protected composer schedules exact original receipts and fences their resu
   assert.equal(unknown.requests.length, 1);
   assert.deepEqual(unknown.saved(), saved);
   assert.equal(unknown.uuidCalls(), 0);
+  unknown.leave();
+
+  const returnLookup = {message, clientUserMessageId: id, retry: true};
+  const returnOwner = "f".repeat(64), nextID = inert.id;
+  const nextOffer = "d".repeat(64), activeOffer = "e".repeat(64);
+  const proof = (marker, pending = false) => new Response(JSON.stringify({
+    code: "message_not_sent", notSent: true, retryable: true, pending,
+  }), {status: 503, headers: {"X-Workspace-Send-Renewal": marker}});
+  const runReturnLookup = async () => { await tick(); t.mock.timers.tick(5001); await tick(); };
+  const returnedHead = (hasOwner = true) => new Map([[id, hasOwner ? {...saved, owner: returnOwner} : saved]]);
+  const capture = f => f.form.dispatchEvent(new Event("submit", {cancelable: true}));
+
+  await t.test("ordinary return keeps a reserved Direct ahead of new captures", async () => {
+    for (const [navigation, hasOwner] of [["navigate", true], ["back_forward", true], ["navigate", false]]) {
+      const issued = returnedHead(hasOwner);
+      const f = mount({issued, navigation, originalD: !hasOwner, renewal: true, wire: true,
+        fresh: false, draft: "send after the original", nextID});
+      await runReturnLookup();
+      assert.equal(f.requests.length, 0, "fresh History is required");
+      f.newest(activeOffer);
+      capture(f);
+      await runReturnLookup();
+      const [lookup] = f.requests;
+      assert.equal(f.requests.length, 1, "later capture cannot pass the original head");
+      assert.deepEqual(lookup.body, returnLookup);
+      assert.equal(lookup.headers["x-workspace-send-renewal"], "1");
+      assert.equal(lookup.headers["x-workspace-send-frontier"], selection);
+      assert(!f.controls().some(button => button.textContent === "Check delivery" || button.textContent === "Resume sending"));
+      f.textarea.value = "newer draft stays";
+      f.textarea.dispatchEvent(new Event("input"));
+
+      lookup.resolve(proof("direct"));
+      await tick();
+      f.newest("", {steer: activeOffer, turn});
+      assert.equal(f.requests.filter(request => !request.body.retry).length, 0, "Direct proof cannot become Steer");
+      assert.deepEqual(issued.get(id), returnedHead(hasOwner).get(id), "hold the original through active work");
+      f.newest(nextOffer);
+      await tick();
+      const freshRequests = f.requests.filter(request => !request.body.retry);
+      assert.deepEqual(freshRequests.map(request => request.body), [{...returnLookup, retry: false}]);
+      assert.equal(freshRequests[0].headers["x-workspace-send-frontier"], nextOffer);
+      assert.equal(freshRequests[0].headers["x-workspace-send-renewal"], undefined);
+      assert.equal(f.textarea.value, "newer draft stays");
+      freshRequests[0].reject(new TypeError("Direct response lost"));
+      await runReturnLookup();
+      assert.deepEqual(f.requests.at(-1).body, returnLookup, "a lost Direct reply resumes original-ID lookup");
+      assert.equal(f.requests.at(-1).headers["x-workspace-send-renewal"], "1");
+      assert.equal(f.requests.filter(request => !request.body.retry).length, 1);
+      assert.deepEqual(issued.get(id).previousOffers, [{selection}]);
+      f.leave();
+    }
+  });
+
+  await t.test("ordinary return does not dispatch from a generic, pending or invalid proof", async () => {
+    for (const [marker, pending] of [["1", false], ["direct", true], ["direct, direct", false]]) {
+      const issued = returnedHead();
+      const f = mount({issued, renewal: true, wire: true});
+      f.newest(nextOffer);
+      await runReturnLookup();
+      assert.deepEqual(f.requests.map(({body}) => body), [returnLookup]);
+      f.requests[0].resolve(proof(marker, pending));
+      await tick();
+      f.newest(activeOffer);
+      await runReturnLookup();
+      assert(f.requests.every(request => request.body.retry), "an unproved return remains receipt-only");
+      assert.deepEqual(issued.get(id), returnedHead().get(id));
+      f.leave();
+    }
+  });
+
+  await t.test("return lookup is scoped and Drop fences a late Direct proof", async () => {
+    for (const options of [{opener: {}}, {binding: "0".repeat(64)}, {renewal: false}, {visible: false}]) {
+      const issued = returnedHead();
+      const f = mount({issued, renewal: true, wire: true, ...options});
+      f.newest(nextOffer);
+      await runReturnLookup();
+      assert.equal(f.requests.length, 0);
+      assert.deepEqual(issued.get(id), returnedHead().get(id));
+      f.leave();
+    }
+    const conflicting = returnedHead();
+    conflicting.set(nextID, {...conflicting.get(id), id: nextID, message: "no unique original head"});
+    const uncertain = mount({issued: conflicting, renewal: true, wire: true});
+    uncertain.newest(nextOffer);
+    await runReturnLookup();
+    assert.equal(uncertain.requests.length, 0);
+    assert.equal(conflicting.size, 2);
+    uncertain.leave();
+
+    const issued = returnedHead();
+    const f = mount({issued, renewal: true, wire: true});
+    f.newest(nextOffer);
+    await runReturnLookup();
+    const [lookup] = f.requests;
+    assert(lookup, "the current original head should start one marked receipt check");
+    assert.deepEqual(lookup.body, returnLookup);
+    const drop = f.controls().find(button => button.textContent === "Drop message");
+    assert(drop && !drop.disabled);
+    drop.dispatchEvent(new Event("click"));
+    assert(lookup.signal.aborted);
+    lookup.resolve(proof("direct"));
+    await tick();
+    f.newest(activeOffer);
+    await runReturnLookup();
+    assert.equal(f.requests.length, 1);
+    assert.equal(issued.has(id), false);
+    f.leave();
+
+    const switching = returnedHead();
+    const other = mount({issued: switching, renewal: true, wire: true});
+    other.newest(nextOffer);
+    await runReturnLookup();
+    const originalLookup = other.requests[0];
+    assert.deepEqual(originalLookup.body, returnLookup);
+    other.selectOtherTarget();
+    assert(originalLookup.signal.aborted);
+    originalLookup.resolve(proof("direct"));
+    other.newest(activeOffer);
+    await runReturnLookup();
+    assert.equal(other.requests.length, 1);
+    assert.deepEqual(switching.get(id), returnedHead().get(id));
+    other.leave();
+  });
 });
 
 test("protected queue origins require one complete verified set of sealed edited rows", () => {
