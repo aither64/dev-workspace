@@ -455,6 +455,7 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	proof.admission.InputSHA256 = inputSHA
 	proof.admission.PrivateInputs = display.attached.setup
 	proof.admission.TimerWakes = s.snajpagentTimerDisplayScope(lead, selected.executable)
+	proof.admission.ManagedPlain = s.snajpagentPublicManagedPlain(lead, selected.executable, inputs)
 	if clipped {
 		proof.admission.DisplayCeiling = limit.bound
 	}
@@ -471,7 +472,7 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	origin := lead.custody.Input
 	ref := grant.audience.handle.Conversation
 	var pageSource history.Source = snajpagentPublicHistorySource{Source: source, store: store, inputs: inputs,
-		initialSequence: origin.Sequence, lead: lead, recovered: recovery.proofs}
+		initialSequence: origin.Sequence, lead: lead, recovered: recovery.proofs, nativePlain: proof.admission.ManagedPlain != nil}
 	if !clipped {
 		pageSource = wrap(pageSource)
 	}
@@ -690,6 +691,7 @@ type snajpagentPublicHistorySource struct {
 	initialSequence uint64
 	lead            *snajpagentHistoryLead
 	recovered       map[inputdelivery.ManagedClaim]snajpagentPublicRecoveredInput
+	nativePlain     bool
 }
 
 func (s snajpagentPublicHistorySource) ReadHistoryPage(ctx context.Context, req history.PageRequest) (history.NativePage, error) {
@@ -703,10 +705,17 @@ func (s snajpagentPublicHistorySource) ReadHistoryPage(ctx context.Context, req 
 		}
 		seq := row.Input.Sequence
 		eventPrefix := "event/" + strconv.FormatUint(seq, 10) + "/"
-		if seq == s.initialSequence && row.ID == eventPrefix+"input_received" {
+		if !row.Input.NativePlain && seq == s.initialSequence && row.ID == eventPrefix+"input_received" {
 			continue
 		}
 		input, ok := s.inputs[seq]
+		if row.Input.NativePlain {
+			if !s.nativePlain || ok || seq <= s.initialSequence || row.ID != eventPrefix+"input_received" ||
+				row.Input.Request != "" || row.Input.PrivateInputSHA256 != "" {
+				return history.NativePage{}, sessionlaunch.ErrHeld
+			}
+			continue
+		}
 		if !ok {
 			return history.NativePage{}, sessionlaunch.ErrHeld
 		}
@@ -1026,6 +1035,26 @@ func snajpagentPublicSteerIntent(lead *snajpagentHistoryLead, row inputdelivery.
 	}
 	return snajpagentPublicInput{claim: *claim, predecessor: intent.Frontier,
 		textSHA256: inputdelivery.ManagedTextSHA256(text), steerTurn: intent.TurnID}, detail, nil
+}
+
+// The native reader still hashes every listed input. Only its independently
+// proved plain suffix can contain rows outside this receipt inventory.
+func (s *Server) snajpagentPublicManagedPlain(lead *snajpagentHistoryLead, reader string, inputs map[uint64]snajpagentPublicInput) []uint64 {
+	worker := lead.custody.Spec.Worker
+	installed := s.config.SnajpagentNew
+	if !s.snajpagentTimerDisplayScope(lead, reader) || installed.SupportsHistoryNativePlain == nil ||
+		!installed.SupportsHistoryNativePlain(reader) || worker.Action != supervisor.WorkerStart ||
+		!worker.ManagedResume.IsZero() || worker.Member != "lead" {
+		return nil
+	}
+	sequences := make([]uint64, 0, len(inputs))
+	for seq, input := range inputs {
+		if input.steerTurn == "" && input.privateSHA256 == "" {
+			sequences = append(sequences, seq)
+		}
+	}
+	sort.Slice(sequences, func(i, j int) bool { return sequences[i] < sequences[j] })
+	return sequences
 }
 
 func snajpagentPublicInputDigest(initialSeq uint64, initialSHA256 string, inputs map[uint64]snajpagentPublicInput) string {

@@ -32,7 +32,7 @@ const failedDirectRequestBytes = 256
 // diagnostic text and grants no input authority.
 func (p *HelperPool) VerifyPublicFailedDirect(ctx context.Context, admission PublicDisplayAdmission, input PublicFailedDirectInput) error {
 	if admission.Pin == nil || admission.ActivePin != nil || admission.Conversation.Member != "lead" ||
-		admission.Startup.Valid() || input.Predecessor.Sequence < admission.InitialSequence ||
+		admission.Startup.Valid() || admission.ManagedPlain != nil || input.Predecessor.Sequence < admission.InitialSequence ||
 		!input.Predecessor.valid() || input.Sequence <= input.Predecessor.Sequence ||
 		input.Sequence-input.Predecessor.Sequence != 1 || !lowerHex(input.WireSHA256, 64) {
 		return ErrSourceLost

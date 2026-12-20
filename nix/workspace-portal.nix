@@ -58,12 +58,13 @@
 }:
 let
   previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
+  servingReader = if portalServing == null then null else portalServing.historyReader or null;
   # A serving artifact cannot become the workspace runtime. Its instance unit
   # and launcher bind the reviewed frontend to one existing runtime closure.
   servingDeclaration =
     if portalServing == null then null else
     let
-      reader = portalServing.historyReader or null;
+      reader = servingReader;
       paired = portalServing.pairedPackage or null;
       primary = portalServing.primaryPackage or null;
       ownWriter = portalServing ? useOwnWriter;
@@ -97,7 +98,9 @@ let
         && toString previousPrimary != toString portalServing.runtimePackage
       ))
       && (reader == null || (
-        builtins.attrNames reader == [ "package" "revision" ]
+        (builtins.attrNames reader == [ "package" "revision" ]
+          || (builtins.attrNames reader == [ "nativePlain" "package" "revision" ]
+            && reader.nativePlain == true && paired != null && (primary != null || previousPrimary != null)))
         && lib.isDerivation reader.package
         && builtins.match "[0-9a-f]{40}" reader.revision != null
         && (reader.package.sourceRevision or null) == reader.revision
@@ -652,6 +655,8 @@ buildGoModule ({
   '';
 
   subPackages = [ "cmd/workspace-portal" ];
+  ldflags = lib.optional (servingReader != null && (servingReader.nativePlain or false))
+    "-X main.portalServingNativePlainReader=${servingReader.package}/bin/snajpagent";
   nativeBuildInputs = [ makeWrapper ];
 
   postInstall = ''

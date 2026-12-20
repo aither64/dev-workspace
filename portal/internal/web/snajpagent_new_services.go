@@ -61,6 +61,8 @@ type SnajpagentNewServices struct {
 	SupportsHistoryActivity func(string) bool
 	// Allows timer display for the selected original primary, if the reader advertises it.
 	SupportsHistoryTimerWakes func(string) bool
+	// SupportsHistoryNativePlain binds receipt-independent display to the reviewed reader.
+	SupportsHistoryNativePlain func(string) bool
 	// PairedWriter admits the independently qualified serving app for managed
 	// New. A persisted reservation selects its writer on every continuation.
 	PairedWriter *SnajpagentPairedWriter

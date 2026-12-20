@@ -132,7 +132,7 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 		return err
 	}
 	defer store.Close(context.WithoutCancel(ctx))
-	_, inputSHA, err := readSnajpagentPublicInputs(ctx, lead, pinned.bound, store, nil)
+	inputs, inputSHA, err := readSnajpagentPublicInputs(ctx, lead, pinned.bound, store, nil)
 	if err != nil {
 		return err
 	}
@@ -143,7 +143,8 @@ func (s *Server) publishSnajpagentPublicRoom(ctx context.Context, w http.Respons
 		ActivePin: pin.Active, Reader: reader, Config: launch.Native.ConfigPath, ConfigSHA256: launch.Native.ConfigDigest,
 		AuthDir: services.authDirectory, AuthDirectory: ownerlaunch.JournalFileID(pinned.authDirectory),
 		AuthRevisionSHA256: witness.AuthRevisionSHA256, InputSHA256: inputSHA,
-		TimerWakes: s.snajpagentTimerDisplayScope(lead, reader),
+		TimerWakes:   s.snajpagentTimerDisplayScope(lead, reader),
+		ManagedPlain: s.snajpagentPublicManagedPlain(lead, reader, inputs),
 	}, caller.Owner, route, before, pin)
 	if err != nil {
 		return err

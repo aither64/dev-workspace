@@ -113,12 +113,13 @@ type memberIRCDisplay struct {
 	itemID, nick string
 }
 
-// ProtectedTurnInput is the native receipt join retained only on a proved
-// direct user row. The browser projection excludes it.
+// ProtectedTurnInput carries a proved direct user row’s private admission.
+// The browser projection excludes it.
 type ProtectedTurnInput struct {
 	Sequence           uint64
 	Request            string
 	PrivateInputSHA256 string
+	NativePlain        bool // paired masked display only, carries no receipt
 }
 
 // Source performs one passive, exact-prefix read. It must enforce MaxEntries

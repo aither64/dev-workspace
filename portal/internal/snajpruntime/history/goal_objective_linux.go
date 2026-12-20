@@ -59,6 +59,9 @@ func (p *HelperPool) ReadPublicGoalObjective(ctx context.Context, admission Publ
 		if admission.TimerWakes && slot.child.timerWakes {
 			req.TimerWakes = 1
 		}
+		if source.managedPlain != nil && req.TimerWakes != 1 {
+			return "", ErrProtectedUnsupported
+		}
 		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+goalObjectiveRequestBytes+int(req.TimerWakes)*len(`,"timer_wakes":1`))
 		if err != nil {
 			return "", err

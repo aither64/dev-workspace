@@ -1101,6 +1101,7 @@ func serve(args []string) error {
 			snajpagentNew.SupportsHistoryActivity = selection.supportsHistoryActivity
 			if selection.declaredPrimary != "" || selection.previousPrimary != "" {
 				snajpagentNew.SupportsHistoryTimerWakes = selection.supportsHistoryActivity
+				snajpagentNew.SupportsHistoryNativePlain = selection.supportsHistoryNativePlain
 			}
 		}
 		if selection.freshManagedNew {

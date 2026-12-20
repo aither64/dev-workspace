@@ -33,6 +33,42 @@ const (
 	publicLoginCanary   = "login-fixture-canary"
 )
 
+func TestSnajpagentPublicHistoryNativePlainIsDisplayOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		qualified, typed, managed bool
+		seq                       uint64
+		allowed                   bool
+	}{
+		{name: "qualified plain", qualified: true, typed: true, seq: 10, allowed: true},
+		{name: "unknown user", qualified: true, seq: 10},
+		{name: "legacy cannot label", typed: true, seq: 10},
+		{name: "cannot relabel managed", qualified: true, typed: true, managed: true, seq: 10},
+		{name: "cannot relabel initial", qualified: true, typed: true, seq: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := history.Row{ID: fmt.Sprintf("event/%d/input_received", tc.seq), Role: "user", Text: "Masked fixture input",
+				Input: history.ProtectedTurnInput{Sequence: tc.seq, NativePlain: tc.typed}}
+			source := snajpagentPublicHistorySource{initialSequence: 2, nativePlain: tc.qualified,
+				Source: protectedHistorySourceFunc(func(context.Context, history.PageRequest) (history.NativePage, error) {
+					return history.NativePage{Rows: []history.Row{row}}, nil
+				}),
+			}
+			if tc.managed {
+				source.inputs = map[uint64]snajpagentPublicInput{tc.seq: {}}
+			}
+			page, err := source.ReadHistoryPage(t.Context(), history.PageRequest{})
+			if tc.allowed {
+				if err != nil || len(page.Rows) != 1 || page.Rows[0] != row {
+					t.Fatalf("proved masked row rejected: %v", err)
+				}
+			} else if !errors.Is(err, sessionlaunch.ErrHeld) || len(page.Rows) != 0 {
+				t.Fatalf("unproved or relabeled row escaped: %v", err)
+			}
+		})
+	}
+}
+
 func TestSnajpagentPublicInputWitnessBindsAcceptedOrdinarySend(t *testing.T) {
 	owner := ownerlaunch.Owner{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32),
 		PID: 1, StartTicks: 1, BootID: "12345678-2222-4222-8222-123456789012"}

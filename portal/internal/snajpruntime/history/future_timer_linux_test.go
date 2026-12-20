@@ -88,7 +88,7 @@ func TestPublicTimerWakePageRemainsDisplayOnly(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			page, err := decodePublicDisplayPage(readProtectedObject(raw, 9), ref, bound, local, 1, false, nil, "")
+			page, err := decodePublicDisplayPage(readProtectedObject(raw, 9), ref, bound, local, 1, false, nil, "", nil)
 			if mode == "newest" || mode == "older" {
 				if err != nil || len(page.Rows) != 1 || page.Rows[0].Role != "assistant" {
 					t.Fatalf("verified timer display page: %+v, %v", page, err)

@@ -340,6 +340,16 @@ private workspace authority directory in `snajpagent-display.witness` (mode
 revision. The reader checks the owner and login on each read. This recovery
 applies only to display. Send, Archive and Revive retain their own checks.
 
+A compatible site can set `historyReader.nativePlain = true` for the reviewed
+reader that supports masked plain input display. The serving binary connects
+this capability to the exact reader executable and checks the original fixed
+gateway Team lead. The reader verifies the journal and the transition after
+which that writer could no longer add private input annotations. It can then show
+qualifying terminal inputs alongside receipt-backed browser inputs. A masked
+row carries no delivery receipt. Existing file and steering inputs still
+require their durable proofs, and runtime actions keep their independent
+admission. Update the serving app and qualified reader together.
+
 Keep the original runtime and serving outputs rooted for as long as the
 selection is in use. Run the serving package's
 `bin/workspace-portal-serving portal-serving install` to replace the

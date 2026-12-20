@@ -8,6 +8,9 @@ import (
 
 var errPortalServingSelection = errors.New("workspace portal serving selection is unavailable")
 
+// Supplied at build time for an exact, reviewed passive-reader package.
+var portalServingNativePlainReader string
+
 type portalServingSelection struct {
 	executable, packageRoot, reader, writer   string
 	freshManagedNew, useOwnWriter             bool
@@ -82,4 +85,8 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 // A continues to use its separately retained reader and protocol.
 func (s *portalServingSelection) supportsHistoryActivity(reader string) bool {
 	return reader != "" && reader == s.pairedReader && reader != s.reader
+}
+
+func (s *portalServingSelection) supportsHistoryNativePlain(reader string) bool {
+	return s.supportsHistoryActivity(reader) && reader == portalServingNativePlainReader
 }

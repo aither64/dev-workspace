@@ -151,7 +151,7 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, localRequest, 2, false, captionBytes, "")
+			page, err := decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, localRequest, 2, false, captionBytes, "", nil)
 			if name == "exact" || name == "null final" || name == "timed newest" || name == "row timestamp" || name == "steering" || name == "activity newest" || name == "proved file-only" {
 				if err != nil || len(page.Rows) != 4 || page.Rows[0].Input.Sequence != 10 || page.Rows[0].Text != rows[0].Text || page.Rows[2] != rows[2] ||
 					!page.More || page.NextBefore != 12 || page.Watermark != frozen ||
@@ -173,6 +173,101 @@ func TestPublicDisplayPageBindsFrozenPrefixAndPublicRows(t *testing.T) {
 				}
 			} else if !errors.Is(err, ErrSourceLost) {
 				t.Fatalf("unexpected result for a rejected display page: %v", err)
+			}
+		})
+	}
+}
+
+func TestPublicDisplayNativePlainRow(t *testing.T) {
+	ref := testView().Conversation
+	ref.Member = "lead"
+	bound := pagingTestBound(44)
+	for _, tc := range []struct {
+		name       string
+		id         string
+		managed    []uint64
+		timerWakes uint8
+		caption    map[uint64]int
+		allowed    bool
+	}{
+		{name: "qualified", id: "event/10/input_received", managed: []uint64{}, timerWakes: 1, allowed: true},
+		{name: "legacy", id: "event/10/input_received", timerWakes: 1},
+		{name: "without wakes", id: "event/10/input_received", managed: []uint64{}},
+		{name: "initial", id: "event/2/input_received", managed: []uint64{}, timerWakes: 1},
+		{name: "managed", id: "event/10/input_received", managed: []uint64{10}, timerWakes: 1},
+		{name: "private caption", id: "event/10/input_received", managed: []uint64{}, timerWakes: 1, caption: map[uint64]int{10: 4}},
+		{name: "steer", id: "event/10/steering_added", managed: []uint64{}, timerWakes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := publicDisplayRequest{Watermark: helperWatermark(bound), Through: bound.Sequence,
+				Directory: protectedFileID{"1", "2"}, Journal: protectedFileID{"1", "3"},
+				InputSHA: strings.Repeat("b", 64), TimerWakes: tc.timerWakes}
+			reply, err := json.Marshal(map[string]any{
+				"type": "protected_public_page", "session": ref.NativeID, "request": req,
+				"page_watermark": helperWatermark(bound), "rows": []map[string]string{{
+					"id": tc.id, "role": "user", "text": "Masked fixture input", "source": "native_plain",
+				}}, "next_before": 0, "more": false, "final_id": nil,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			page, err := decodePublicDisplayPage(readProtectedObject(reply, 11), ref, bound, req, 2, false, tc.caption, "", tc.managed)
+			if !tc.allowed {
+				if !errors.Is(err, ErrSourceLost) || len(page.Rows) != 0 {
+					t.Fatalf("unqualified plain input escaped: %v", err)
+				}
+				return
+			}
+			if err != nil || len(page.Rows) != 1 || page.Rows[0].Input != (ProtectedTurnInput{Sequence: 10, NativePlain: true}) {
+				t.Fatalf("qualified plain input rejected or supplied a receipt: %v", err)
+			}
+			entries, err := projectRows(page.Rows)
+			if err != nil || entries[0].Kind != "userMessage" || entries[0].Text != "Masked fixture input" {
+				t.Fatalf("plain input did not project as an ordinary user row: %v", err)
+			}
+		})
+	}
+}
+
+func TestPublicDisplayManagedPlainSetup(t *testing.T) {
+	pool := NewHelperPool()
+	t.Cleanup(pool.Close)
+	fixture := fakeAdmission(t, "public-plain")
+	bound := pagingTestBound(44)
+	var legacy helperKey
+	for _, tc := range []struct {
+		name      string
+		sequences []uint64
+		want      string
+	}{
+		{name: "legacy"},
+		{name: "empty opt-in", sequences: []uint64{}, want: "[]"},
+		{name: "ordered opt-in", sequences: []uint64{7, 21}, want: "[7,21]"},
+		{name: "duplicate", sequences: []uint64{7, 7}},
+		{name: "earlier than initial", sequences: []uint64{1}},
+		{name: "beyond cut", sequences: []uint64{45}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			admission := PublicDisplayAdmission{
+				ProtectedAdmission: ProtectedAdmission{Conversation: fixture.Conversation, InitialSequence: 2},
+				TimerWakes:         true, ManagedPlain: tc.sequences,
+			}
+			admission.Conversation.Member = "lead"
+			source, err := preparePublicDisplayScope(pagingTestSource(t, pool, fixture, bound), admission, nil)
+			if tc.sequences != nil && tc.want == "" {
+				if !errors.Is(err, ErrSourceLost) {
+					t.Fatalf("invalid managed inventory accepted: %v", err)
+				}
+				return
+			}
+			var setup map[string]json.RawMessage
+			if err != nil || json.Unmarshal(source.helper.startup, &setup) != nil || string(setup["managed_plain"]) != tc.want {
+				t.Fatalf("wrong private setup shape: %v", err)
+			}
+			if tc.sequences == nil {
+				legacy = source.helper.key
+			} else if source.helper.key == legacy {
+				t.Fatal("opted-in source reused a legacy helper key")
 			}
 		})
 	}
@@ -434,7 +529,7 @@ func TestPublicDisplayStartupPeerWire(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, request, 1, true, nil, "")
+		return decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, request, 1, true, nil, "", nil)
 	}
 	page, err := decode()
 	if err != nil || len(page.Rows) != 2 || page.Watermark != frozen || page.NextBefore != 12 || page.DisplayFinalID != "" {
@@ -506,7 +601,7 @@ func TestPublicDisplayParticipantIRC(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, request, 1, peer, nil, endpoint)
+		return decodePublicDisplayPage(readProtectedObject(wire, 11), ref, frozen, request, 1, peer, nil, endpoint, nil)
 	}
 	page, err := decode([]map[string]any{first, second, authored}, room, true)
 	if err != nil || len(page.Rows) != 3 || page.NextBefore != 12 {

@@ -172,10 +172,10 @@ func readHelperRows(raw json.RawMessage, timestamps bool) ([]Row, error) {
 }
 
 func readHelperRowsWithTools(raw json.RawMessage, timestamps, tools bool) ([]Row, error) {
-	return decodeHelperRows(raw, timestamps, tools, "")
+	return decodeHelperRows(raw, timestamps, tools, "", false)
 }
 
-func decodeHelperRows(raw json.RawMessage, timestamps, tools bool, memberRoom string) ([]Row, error) {
+func decodeHelperRows(raw json.RawMessage, timestamps, tools bool, memberRoom string, nativePlain bool) ([]Row, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if start, err := decoder.Token(); err != nil || start != json.Delim('[') {
 		return nil, ErrSourceLost
@@ -202,6 +202,14 @@ func decodeHelperRows(raw json.RawMessage, timestamps, tools bool, memberRoom st
 		if memberRoom != "" && fields["irc"] != nil {
 			count++
 		}
+		if nativePlain && fields["source"] != nil {
+			var source string
+			if !fields.read("source", &source) || source != "native_plain" {
+				return nil, ErrSourceLost
+			}
+			count++
+			row.Input.NativePlain = true
+		}
 		if len(fields) != count || !fields.read("id", &row.ID) || !fields.read("role", &row.Role) ||
 			!fields.read("text", &row.Text) || !validRowID(row.ID) || ids[row.ID] ||
 			len(row.Text) > helperTextBytes || !plainText(row.Text) {
@@ -221,6 +229,9 @@ func decodeHelperRows(raw json.RawMessage, timestamps, tools bool, memberRoom st
 				return nil, ErrSourceLost
 			}
 		default:
+			return nil, ErrSourceLost
+		}
+		if row.Input.NativePlain && (row.Role != "user" || fields["tool"] != nil) {
 			return nil, ErrSourceLost
 		}
 		if fields["tool"] != nil {

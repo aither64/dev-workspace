@@ -86,6 +86,9 @@ func (s *Server) proveSnajpagentPublicIdleCut(ctx context.Context, grant *snajpa
 		return err
 	}
 	proof.admission.InputSHA256, proof.admission.PrivateInputs = digest, files.setup
+	if input == nil { // The passive timer caller is separate from failed-Direct proof.
+		proof.admission.ManagedPlain = s.snajpagentPublicManagedPlain(lead, candidate.executable, inputs)
+	}
 	if err := verify(proof.admission); err != nil {
 		return err
 	}

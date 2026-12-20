@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -34,6 +35,9 @@ type PublicDisplayAdmission struct {
 	MemberRoom    string
 	TimerWakes    bool
 	PrivateInputs []PublicDisplayPrivateInput
+	// ManagedPlain enables the qualified reader’s independent plain input
+	// projection. A non-nil empty slice still opts in.
+	ManagedPlain []uint64
 	// DisplayCeiling limits a lead Messages projection to an exact proved
 	// prefix. The actual live pin and helper publication checks stay current.
 	DisplayCeiling Watermark
@@ -60,6 +64,7 @@ type publicDisplaySetup struct {
 	Witness            *sessionview.DirectWatermark `json:"witness,omitempty"`
 	Room               *publicDisplayRoomSetup      `json:"room,omitempty"`
 	PrivateInputs      []PublicDisplayPrivateInput  `json:"private_inputs,omitempty"`
+	ManagedPlain       *[]uint64                    `json:"managed_plain,omitempty"`
 }
 
 type publicDisplayRoomSetup struct {
@@ -150,11 +155,26 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 			captionBytes[file.Sequence] = file.PrivateInput.VisibleBytes
 		}
 	}
+	var managedPlain *[]uint64
+	if admission.ManagedPlain != nil {
+		if !admission.TimerWakes || admission.Conversation.Member != "lead" || startup != nil ||
+			admission.Continuity != nil || admission.MemberDirect != nil || admission.MemberRoom != "" {
+			return publicDisplaySource{}, ErrSourceLost
+		}
+		last := admission.InitialSequence
+		for _, seq := range admission.ManagedPlain {
+			if _, attached := captionBytes[seq]; seq <= last || seq > helper.pagingBound.Sequence || attached {
+				return publicDisplaySource{}, ErrSourceLost
+			}
+			last = seq
+		}
+		managedPlain = &admission.ManagedPlain
+	}
 	setup, err := json.Marshal(publicDisplaySetup{
 		Config: admission.Config, ConfigSHA256: admission.ConfigSHA256,
 		AuthDir: admission.AuthDir, AuthDirectory: protectedIdentity(admission.AuthDirectory),
 		AuthRevisionSHA256: admission.AuthRevisionSHA256, InitialSeq: admission.InitialSequence, Startup: startup, Witness: witness, Room: room,
-		PrivateInputs: admission.PrivateInputs,
+		PrivateInputs: admission.PrivateInputs, ManagedPlain: managedPlain,
 	})
 	if err != nil || len(setup)+1 > helperSetupBytes {
 		return publicDisplaySource{}, ErrSourceLost
@@ -165,7 +185,7 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 	helper.member.display = true
 	helper.member.room = room != nil
 	return publicDisplaySource{helper: helper, inputSHA256: admission.InputSHA256,
-		startupWitness: Watermark(admission.StartupWitness), captionBytes: captionBytes, memberRoom: admission.MemberRoom}, nil
+		startupWitness: Watermark(admission.StartupWitness), captionBytes: captionBytes, memberRoom: admission.MemberRoom, managedPlain: admission.ManagedPlain}, nil
 }
 
 type publicDisplaySource struct {
@@ -176,6 +196,7 @@ type publicDisplaySource struct {
 	displayCeiling Watermark
 	memberRoom     string
 	timerWakes     uint8
+	managedPlain   []uint64
 }
 
 type publicDisplayRequest struct {
@@ -233,11 +254,14 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 		if slot.child.timerWakes {
 			req.TimerWakes = source.timerWakes
 		}
+		if source.managedPlain != nil && req.TimerWakes != 1 {
+			return NativePage{}, ErrProtectedUnsupported
+		}
 		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+int(req.Timing)*timingRequestBytes+int(req.Activity)*activityRequestBytes+int(req.TimerWakes)*timerWakesRequestBytes)
 		if err != nil {
 			return NativePage{}, err
 		}
-		return decodePublicDisplayPage(fields, page.Target, page.Watermark, req, floor, scope.startup.Valid(), source.captionBytes, source.memberRoom)
+		return decodePublicDisplayPage(fields, page.Target, page.Watermark, req, floor, scope.startup.Valid(), source.captionBytes, source.memberRoom, source.managedPlain)
 	})
 }
 
@@ -275,6 +299,9 @@ func (source publicDisplaySource) readRoom(ctx context.Context, owner sessionvie
 		// This advertisement is scoped to the child started with Room setup.
 		if timerWakes && slot.child.timerWakes {
 			req.TimerWakes = 1
+		}
+		if source.managedPlain != nil && req.TimerWakes != 1 {
+			return sessionview.IRCPage{}, ErrProtectedUnsupported
 		}
 		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+int(req.TimerWakes)*timerWakesRequestBytes)
 		if err != nil {
@@ -317,7 +344,7 @@ func (child *historyChild) readyPublicDisplay(setup []byte, session string) erro
 	return nil
 }
 
-func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationRef, frozen Watermark, req publicDisplayRequest, initial uint64, startupPeer bool, captionBytes map[uint64]int, memberRoom string) (NativePage, error) {
+func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationRef, frozen Watermark, req publicDisplayRequest, initial uint64, startupPeer bool, captionBytes map[uint64]int, memberRoom string, managedPlain []uint64) (NativePage, error) {
 	var kind, session string
 	if !fields.read("type", &kind) {
 		return NativePage{}, ErrSourceLost
@@ -360,7 +387,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 	if !startupPeer || ref.Member == "lead" || ref.Member == "" {
 		memberRoom = ""
 	}
-	rows, err := decodeHelperRows(fields["rows"], true, true, memberRoom)
+	rows, err := decodeHelperRows(fields["rows"], true, true, memberRoom, managedPlain != nil && req.TimerWakes == 1)
 	if err != nil || page.More && len(rows) == 0 {
 		return NativePage{}, ErrSourceLost
 	}
@@ -387,6 +414,13 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 		if row.Role == "user" {
 			if startupPeer {
 				return NativePage{}, ErrSourceLost
+			}
+			if row.Input.NativePlain {
+				_, managed := slices.BinarySearch(managedPlain, seq)
+				_, attached := captionBytes[seq]
+				if seq <= initial || managed || attached || row.ID != "event/"+strconv.FormatUint(seq, 10)+"/input_received" {
+					return NativePage{}, ErrSourceLost
+				}
 			}
 			row.Input.Sequence = seq
 		}
