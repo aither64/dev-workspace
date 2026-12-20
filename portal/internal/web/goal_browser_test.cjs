@@ -1065,7 +1065,8 @@ test("protected Settings and goal placement matches the session workflow", {skip
     for (const width of [1100, 360]) {
       const page = await browser.newPage({ignoreHTTPSErrors: true, viewport: {width, height: 900}, hasTouch: width === 360});
       page.setDefaultTimeout(5000);
-      const scope = "a".repeat(64), goalID = "0".repeat(31) + "1", secondID = "0".repeat(31) + "2";
+      const scope = "a".repeat(64), goalID = "0".repeat(31) + "1", secondID = "0".repeat(31) + "2",
+        archivedID = "0".repeat(31) + "3";
       const operations = [], policyChanges = [], goals = [], reads = [];
       let providerReads = 0, modelReads = 0, policyReads = 0, retireGoals = false, activityOffset = 0;
       const advanceActivity = async () => {
@@ -1074,10 +1075,11 @@ test("protected Settings and goal placement matches the session workflow", {skip
       };
       let finishFirstObjective;
       let objectiveFailures = 0, denyObjective = false, staleObjective = false;
-      let directoryFailure = false, goalScope = "goal-revision";
+      let directoryFailure = false, goalScope = "goal-revision", nextGoalPage = null;
       let idle = false, auto = false, working = true, selection = {revision: "settings-revision", providerId: "pool", inherited: false,
         defaultProviderId: "", model: "primary-model", reasoningEffort: "high", choices: [{id: "pool", label: "Gateway"}]};
       const currentObjective = "Verify the fixture <img src=x>", otherObjective = "Check retained work";
+      const archivedObjective = "Review the completed fixture";
       const first = {id: goalID, status: "active", revision: "1", locked: false, turns: "0", parent: null, replacedBy: null,
         accounting: {tokenBudget: null, tokensUsed: null, activeMs: "42999"}};
       const second = {...first, id: secondID, status: "blocked", parent: goalID,
@@ -1135,7 +1137,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
                 await route.fulfill({json: {scope, id, field, value: currentObjective}}).catch(() => {});
                 return;
               }
-              assert.ok(id === goalID || id === secondID);
+              assert.ok([goalID, secondID, archivedID].includes(id));
               if (denyObjective) return route.fulfill({status: 403, json: {error: "Hidden diagnostic"}});
               if (staleObjective) {
                 staleObjective = false;
@@ -1147,13 +1149,14 @@ test("protected Settings and goal placement matches the session workflow", {skip
                 objectiveFailures--;
                 return route.fulfill({status: 503, json: {code: "goal_unavailable", error: "Hidden diagnostic"}});
               }
-              return route.fulfill({json: {scope, id, field, value: id === goalID ? currentObjective : otherObjective}});
+              const value = id === goalID ? currentObjective : id === secondID ? otherObjective : archivedObjective;
+              return route.fulfill({json: {scope, id, field, value}});
             }
             if (directoryFailure) {
               directoryFailure = false;
               return route.fulfill({status: 503, json: {code: "goal_unavailable"}});
             }
-            return route.fulfill({json: {scope: goalScope, goals: rows, next: null}});
+            return route.fulfill({json: {scope: goalScope, goals: rows, next: nextGoalPage}});
           default:
             return route.fulfill({status: 409, json: {error: "Fixture observation unavailable"}});
         }
@@ -1231,16 +1234,53 @@ test("protected Settings and goal placement matches the session workflow", {skip
       assert.equal(reads.at(-1).get("id"), goalID);
       await page.locator("#goal-close").click();
 
-      rows = [second, first];
+      rows = [{...second, id: archivedID, status: "completed", parent: null},
+        {...second, status: "active"}, first];
+      const beforeMultiple = reads.length;
+      await page.locator("#message-form #goal-strip").click();
+      await expect(saved).toHaveAttribute("open", "");
+      await expect(saved.getByRole("button", {name: currentObjective, exact: true})).toBeVisible();
+      await expect(saved.getByRole("button", {name: otherObjective, exact: true})).toBeVisible();
+      await expect(saved.getByRole("button", {name: archivedObjective, exact: true})).toBeVisible();
+      await expect(goalStatus).toBeHidden();
+      await expect(objective).toBeHidden();
+      await expect(goalDialog.locator("#goal-pause")).toBeHidden();
+      assert.deepEqual(reads.slice(beforeMultiple).map(query => query.get("id")),
+        [null, secondID, goalID, archivedID]);
+      await saved.getByRole("button", {name: otherObjective, exact: true}).click();
+      await expect(saved).not.toHaveAttribute("open", "");
+      await expect(objective).toHaveText(otherObjective);
+      await expect(goalDialog.locator("#goal-pause")).toBeVisible();
+      await expect(goalDialog.locator("#goal-pause")).toBeEnabled();
+      assert.deepEqual(goals, []);
+      await page.locator("#goal-close").click();
+
+      rows = [first, ...Array.from({length: 63}, (_, index) => ({
+        ...second, id: (index + 2).toString(16).padStart(32, "0"), status: "completed", parent: null,
+      }))];
+      nextGoalPage = "more-goals";
+      const beforeIncomplete = reads.length;
       await page.locator("#message-form #goal-strip").click();
       await expect(goalStatus).toHaveText("Choose a saved goal.");
       await expect(objective).toBeHidden();
-      assert.equal(reads.length, 5);
+      await expect(saved).not.toHaveAttribute("open", "");
+      assert.equal(await saved.getByText("Next", {exact: true}).getAttribute("hidden"), null);
+      assert.deepEqual(reads.slice(beforeIncomplete).map(query => Object.fromEntries(query)),
+        [{view: "directory", accounting: "true"}]);
+      await page.locator("#goal-close").click();
+      nextGoalPage = null;
+
+      rows = [second, first];
+      const beforeCurrent = reads.length;
+      await page.locator("#message-form #goal-strip").click();
+      await expect(objective).toHaveText(currentObjective);
+      assert.deepEqual(reads.slice(beforeCurrent).map(query => query.get("id")), [null, goalID]);
+      await expect(browseSaved).toBeVisible();
       await browseSaved.click();
       await expect(saved.getByRole("button", {name: currentObjective, exact: true})).toBeVisible();
       await saved.getByRole("button", {name: otherObjective, exact: true}).click();
       await expect(objective).toHaveText(otherObjective);
-      assert.deepEqual(reads.slice(5).map(query => query.get("id")), [secondID, goalID]);
+      assert.deepEqual(reads.slice(beforeCurrent).map(query => query.get("id")), [null, goalID, secondID]);
       await expect(goalDialog.locator("#goal-details").locator("dd")).toHaveText([
         "Blocked", "0 tokens used", "120,000 tokens", "0 seconds", currentObjective, "",
       ]);

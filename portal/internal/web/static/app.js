@@ -3295,48 +3295,55 @@
     const {session: slug, sessionBackend: backend} = body.dataset;
     const applyCount = mountResourceCounts(page);
     const {detailsMs, detailsDeadlineMs, readDeadlineMs} = assets.refreshPolicy;
-    let inPage = true;
+    let inPage = true, scope = body.dataset.conversationScope;
     const views = [
       {section: "resources", result: page.getElementById("session-resource-sample"),
         notice: page.getElementById("session-resources-status"), interval: detailsMs, deadline: detailsDeadlineMs,
-        loading: "Loading resources…", unavailable: "Resources are unavailable."},
+        loading: "Loading session usage…", failure: "Couldn’t load session usage."},
       {section: "clusters", interval: detailsMs, deadline: detailsDeadlineMs,
-        loading: "Loading resources…", unavailable: "Resources are unavailable."},
+        loading: "Loading development clusters…", failure: "Couldn’t load development clusters."},
       {section: "reservations", interval: 5_000, deadline: readDeadlineMs,
-        loading: "Loading reservations…", unavailable: "Reservation status is unavailable."},
-    ].map(({section, result, notice, interval, deadline, loading, unavailable}) => {
+        loading: "Loading reservations…", failure: "Couldn’t load reservations."},
+    ].map(({section, result, notice, interval, deadline, loading, failure}) => {
       const inventory = section !== "resources";
-      const child = inventory ? page.getElementById(section) : null;
+      const child = page.getElementById(inventory ? section : "clusters");
       result ??= child?.querySelector("[data-resource-inventory]");
       notice ??= child?.querySelector("[data-resource-status]");
-      if (!result || !notice) return null;
+      if (!child || !result || !notice) return null;
       const reads = createReadScope();
-      let timer = null, pending = null;
+      let timer = null, pending = null, verified = false;
       const active = () => inPage && !page.hidden && bound() && panel.classList.contains("active") &&
-        (!inventory || child && !child.hidden);
+        scope === body.dataset.conversationScope && !child.hidden;
       const show = (message, warning = false) => {
         notice.textContent = message;
         notice.hidden = !message;
         notice.classList.toggle("warning", warning);
       };
-      const clear = () => {
+      const pause = () => {
         browser.clearTimeout(timer);
         timer = pending = null;
         reads.pause();
+      };
+      const discard = () => {
+        verified = false;
         result.replaceChildren();
+        if (inventory) applyCount(section, null, false);
+      };
+      const clear = () => {
+        pause();
+        discard();
         const retired = isRetired();
-        if (inventory && !bound()) applyCount(section, null, false);
-        show(retired ? unavailable : "", retired);
+        show(retired ? failure : "", retired);
       };
       const refresh = async () => {
         timer = null;
         if (!active() || pending) return;
+        if (verified && reads.paused && inventory) applyCount(section, null);
+        show(verified ? "Refreshing…" : loading);
         reads.resume();
         const read = reads.begin(deadline);
         pending = read;
         const current = () => active() && read.isCurrent();
-        if (!result.hasChildNodes()) show(loading);
-        const scope = body.dataset.conversationScope;
         try {
           const payload = await request(`${apiPath(slug, "details")}?section=${section}`, {
             signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
@@ -3347,18 +3354,25 @@
           if (payload?.sessionBackend !== backend || payload.conversationScope !== scope || typeof payload.resourcesHTML !== "string" ||
               inventory && (payload.section !== section || !payload.count || typeof payload.count.known !== "boolean" ||
                 payload.count.known && (!Number.isSafeInteger(payload.count.value) || payload.count.value < 0))) {
-            throw new Error(unavailable);
+            throw new Error(failure);
           }
           if (inventory) applyCount(section, payload.count);
           result.innerHTML = payload.resourcesHTML;
+          verified = true;
           show("");
         } catch (error) {
           if (!current()) return;
           if (error.status === 404 && error.code === "conversation_scope_retired") onRetired();
           else {
-            if (inventory) applyCount(section, null);
-            result.replaceChildren();
-            show(unavailable, true);
+            // Unclassified server failures can indicate a changed resource source.
+            const timedOut = read.signal.reason?.name === "TimeoutError";
+            if (verified && timedOut) {
+              if (inventory) applyCount(section, null);
+              show("Showing the last update. Refresh timed out.", true);
+            } else {
+              discard();
+              show(timedOut ? "Refresh timed out." : failure, true);
+            }
           }
         } finally {
           read.finish();
@@ -3369,19 +3383,23 @@
         }
       };
       return {clear, sync() {
-        if (!active()) clear();
+        if (!active()) pause();
         else if (pending === null && timer === null) void refresh();
       }};
     }).filter(Boolean);
     const clear = () => { for (const view of views) view.clear(); };
-    const syncVisibility = () => { for (const view of views) view.sync(); };
+    const syncVisibility = () => {
+      if (!bound() || scope !== body.dataset.conversationScope) clear();
+      scope = body.dataset.conversationScope;
+      for (const view of views) view.sync();
+    };
     page.addEventListener("session-section-change", syncVisibility);
     page.addEventListener("visibilitychange", syncVisibility);
     browser.addEventListener("pagehide", () => { inPage = false; clear(); });
     browser.addEventListener("pageshow", event => {
       if (event.persisted) { inPage = true; syncVisibility(); }
     });
-    new browser.MutationObserver(() => { if (!bound()) clear(); }).observe(body, {
+    new browser.MutationObserver(syncVisibility).observe(body, {
       attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope"],
     });
     return clear;
@@ -6785,7 +6803,7 @@
   // Coordination can publish the first reservation count while assets load.
   const applyCount = body.dataset.session && !body.hasAttribute("data-protected-lead")
     ? mountResourceCounts(document) : null;
-  const conversationAssets = await import("/codex/assets/conversation.js?v=43");
+  const conversationAssets = await import("/codex/assets/conversation.js?v=44");
   sharedTranscriptPresentation = conversationAssets.transcriptEntryPresentation;
   sharedTranscriptVisible = conversationAssets.transcriptEntryVisible;
   refreshPolicy = conversationAssets.refreshPolicy;
@@ -10389,6 +10407,14 @@
   let planImplementationInFlight = false;
   const pendingMessages = new Map();
   const receiptEnquiries = new Set();
+  let codexReceiptCheck = null;
+  const checkingCodexReceipt = id => codexReceiptCheck?.threadID === currentThreadId && codexReceiptCheck?.id === id;
+  const clearCodexReceiptCheck = () => {
+    if (!codexReceiptCheck) return;
+    clearTimeout(codexReceiptCheck.refresh);
+    clearTimeout(codexReceiptCheck.expiry);
+    codexReceiptCheck = null;
+  };
   let deliveryRetries = null;
   const inFlightMessageIDs = new Set();
   const requestInputDrafts = new Map(), promptStatuses = new Map(), respondingPrompts = new Set(), answeredOffers = new Set();
@@ -10593,7 +10619,8 @@
     for (const entry of pendingMessages.values()) {
       const cleanup = messageDispatcher?.isConfirmed(entry.id) && messageDispatcher.entries.some(candidate => candidate.id === entry.id);
       const heldUnknown = entry.state === "unknown" && messageDispatcher?.entries.some(candidate => candidate.id === entry.id);
-      const label = cleanup ? "Sent; delivery status could not be saved." : messageReceiptLabel({...entry, ...(heldUnknown ? {dismissed: false} : {}), checkingDelivery: receiptEnquiries.has(entry.id)}, sendAttemptStorage?.conversationScope ? "pi" : "codex");
+      const checkingCodex = checkingCodexReceipt(entry.id);
+      const label = cleanup ? "Sent; delivery status could not be saved." : messageReceiptLabel({...entry, ...(heldUnknown ? {dismissed: false} : {}), checkingDelivery: checkingCodex || receiptEnquiries.has(entry.id)}, sendAttemptStorage?.conversationScope ? "pi" : "codex");
       if (!label) continue;
       const item = messageReceiptRow(document, entry.state, label, entry.message);
       const description = cleanup ? "" : messageReceiptDescription(entry);
@@ -10612,7 +10639,7 @@
         failedDraft.addEventListener("input", () => failedMessageDrafts.set(entry.id, failedDraft.value));
         item.append(failedDraft);
       }
-      if (!(entry.context || "") && entry.state !== "sending") {
+      if (!(entry.context || "") && entry.state !== "sending" && !checkingCodex) {
         const actions = document.createElement("div");
         actions.className = "message-receipt-actions";
         if (cleanup || ["unknown", "unsent", "waiting", "failed", "pending"].includes(entry.state) &&
@@ -11363,15 +11390,20 @@
     historyControls.hidden = !historyStatus.textContent && repairHistoryButton.hidden;
   };
   const observePageReceipts = (entries, threadID) => {
+    const storage = sendAttemptStorage, dispatcher = messageDispatcher;
     void markTranscriptMessagesObserved(new Map(pendingMessages), entries).then((observed) => {
-      if (currentThreadId !== threadID || pageReads.paused) return;
+      if (currentThreadId !== threadID || pageReads.paused || storage !== sendAttemptStorage ||
+          dispatcher !== messageDispatcher || client.isCurrentConversation?.() === false) return;
       for (const receipt of observed) {
         const current = pendingMessages.get(receipt.id);
-        if (!current || current.message !== receipt.message || current.state === "observed") continue;
+        if (!current || current.message !== receipt.message || current.state === "observed" ||
+            !sameAttemptAttachments(current.attachmentIds, receipt.attachmentIds)) continue;
         pendingMessages.set(receipt.id, receipt);
-        storeSendAttempt(sendAttemptStorage, slug, threadID, receipt);
+        storeSendAttempt(storage, slug, threadID, receipt);
+        if (checkingCodexReceipt(receipt.id)) clearCodexReceiptCheck();
         clearSubmissionFailure(submissionIdentity(threadID, receipt.id));
-        try { messageDispatcher?.confirm(receipt.id); } catch (error) { showSubmissionFailure(error, submissionIdentity(threadID, receipt.id)); }
+        try { if (dispatcher?.threadID === threadID) dispatcher.confirm(receipt.id); }
+        catch (error) { showSubmissionFailure(error, submissionIdentity(threadID, receipt.id)); }
       }
       if (observed.length) renderMessageReceipts();
       acknowledgeTranscriptMessages();
@@ -11386,6 +11418,7 @@
     if (piBackend && !composerReady && kind !== "newest") return;
     const threadChanged = Boolean(currentThreadId && currentThreadId !== payload.threadId);
     if (threadChanged) {
+      clearCodexReceiptCheck();
       if (stopNotice && stopNotice.threadId !== payload.threadId) {
         stopNotice = null;
         composerView?.setInterruptPending(false);
@@ -12173,7 +12206,7 @@
   };
 
   const retryMessageReceipt = async (id, {automatic = false} = {}) => {
-    if (!piAttemptReady(pendingMessages.get(id)) || !automatic && !canSubmitExplicitInput()) return;
+    if (checkingCodexReceipt(id) || !piAttemptReady(pendingMessages.get(id)) || !automatic && !canSubmitExplicitInput()) return;
     if (piBackend && pendingMessages.get(id)?.piNativePending) {
       if (!automatic) await reconcilePiPendingMessages(id);
       return;
@@ -12249,6 +12282,7 @@
   };
 
   const resendMessageReceipt = async id => {
+    if (checkingCodexReceipt(id)) return;
     if (!interactive || executionHeld || liveSettingsSaving || messageDispatchInFlight || planImplementationInFlight || inFlightMessageIDs.has(id)) return;
     const threadID = currentThreadId;
     const original = pendingMessages.get(id);
@@ -12405,6 +12439,29 @@
       pendingMessages.set(entry.id, entry);
       clearSubmissionFailure(submissionIdentity(dispatchThreadID, entry.id), dispatchOperations.get(entry.id));
     };
+    const checkCodexReceipt = (attempt, error, entry) => {
+      const ambiguousReply = !error.status || [502, 503, 504].includes(error.status) || error.code === "message_delivery_unknown";
+      if (!codexBackend || attempt.action !== "send" || attempt.context || attempt.retry ||
+          entry?.state !== "unknown" || error.deliveryConfirmed || !inFlightMessageIDs.has(attempt.id) || !ambiguousReply) return false;
+      const id = attempt.id, operation = dispatchOperations.get(id);
+      const check = {id, threadID: dispatchThreadID};
+      clearCodexReceiptCheck();
+      codexReceiptCheck = check;
+      const stillUnknown = () => codexReceiptCheck === check && dispatchCurrent() && pendingMessages.get(id)?.state === "unknown";
+      // History can prove acceptance without retrying an ambiguous mutation.
+      // Keep the durable Unknown head in place while the normal reads converge.
+      check.refresh = setTimeout(() => {
+        if (stillUnknown() && !pageReads.paused && !document.hidden) scheduleRefresh(0);
+      }, refreshPolicy.retryInitialMs);
+      check.expiry = setTimeout(() => {
+        const unresolved = stillUnknown();
+        if (codexReceiptCheck === check) clearCodexReceiptCheck();
+        if (!unresolved) return;
+        renderMessageReceipts();
+        showSubmissionFailure(error, submissionIdentity(dispatchThreadID, id), operation);
+      }, 2 * refreshPolicy.retryInitialMs);
+      return true;
+    };
     messageDispatcher = createMessageDispatch({
       storage: sendAttemptStorage,
       backend: piBackend ? "pi" : "codex",
@@ -12462,7 +12519,8 @@
         const entry = messageDispatcher.entries.find(entry => entry.id === attempt.id);
         if (dispatchCurrent() && (entry?.state === "unsent" || piBackend && isTerminalPiSend(entry)) && storeSendAttempt(sendAttemptStorage, slug, dispatchThreadID, entry)) deliveryRetries?.schedule(attempt.id, error);
         else deliveryRetries?.stop(attempt.id);
-        if (dispatchCurrent() && (error.deliveryConfirmed || !["accepted", "observed"].includes(pendingMessages.get(attempt.id)?.state))) {
+        if (dispatchCurrent() && (error.deliveryConfirmed || !["accepted", "observed"].includes(pendingMessages.get(attempt.id)?.state)) &&
+            !checkCodexReceipt(attempt, error, entry)) {
           showSubmissionFailure(error, submissionIdentity(dispatchThreadID, attempt.id, attempt.action), dispatchOperations.get(attempt.id));
         }
         if (dispatchCurrent()) { scheduleRefresh(0); void refreshSessionDetails(); }
@@ -12615,7 +12673,7 @@
     dispatchInitialized = true;
     dropPendingMessage = id => {
       const attempt = pendingMessages.get(id);
-      if (!attempt || attempt.piNativePending || attempt.dropped || attempt.context || attempt.action === "queue" ||
+      if (!attempt || checkingCodexReceipt(id) || attempt.piNativePending || attempt.dropped || attempt.context || attempt.action === "queue" ||
           !["waiting", "failed", "unsent", "unknown"].includes(attempt.state) ||
           !dispatchCurrent() || messageDispatcher.active ||
           messageDispatchInFlight || inFlightMessageIDs.has(id) || messageDispatcher.isConfirmed(id)) return;

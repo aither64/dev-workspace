@@ -4,9 +4,41 @@ const assert = require("node:assert/strict");
 const {chromium, expect} = require("@playwright/test");
 const url = process.argv[2];
 
+const resourceTabsFirst = page => page.locator("#resources").evaluate(panel =>
+  panel.firstElementChild === panel.querySelector('[aria-label="Resource categories"]'));
+
+async function codexReference(browser) {
+  const page = await browser.newPage({ignoreHTTPSErrors: true, viewport: {width: 390, height: 844}});
+  try {
+    let reservations = 0;
+    await page.route("**/api/sessions/codex-resources/**", async route => {
+      if (!route.request().url().endsWith("/coordination")) return route.fulfill({json: {}});
+      if (++reservations > 1) return route.fulfill({status: 503, json: {}});
+      return route.fulfill({json: {owners: [], jobs: [], reservations: [], foreignReservations: [],
+        notifications: [], reservationHolders: []}});
+    });
+    await page.clock.install();
+    await page.goto(new URL("/fixture/codex-resources", url).href);
+    await page.locator("#session-tab-resources").click();
+    assert.equal(await resourceTabsFirst(page), true);
+    await expect(page.getByRole("heading", {name: "Development clusters"})).toBeVisible();
+    await page.locator("#resource-tab-reservations").click();
+    const section = page.locator("#reservations");
+    const operation = section.getByRole("link", {name: "Workspace operations"});
+    await expect(operation).toBeVisible();
+    await expect(section.getByText("This session does not hold any machines.")).toBeVisible();
+    await page.clock.fastForward(5_000);
+    await expect.poll(() => reservations).toBe(2);
+    await expect(section.getByText("Operation status is unavailable. Last known status remains shown.")).toBeVisible();
+    await expect(section.getByText("This session does not hold any machines.")).toBeVisible();
+    return await operation.getAttribute("href");
+  } finally { await page.close(); }
+}
+
 async function main() {
   const browser = await chromium.launch({headless: true, channel: "chromium"});
   try {
+    const operationsHref = await codexReference(browser);
     const page = await browser.newPage({ignoreHTTPSErrors: true});
     const errors = [];
     let reads = 0, fileReads = 0, repositoryReads = 0, monitorReads = 0;
@@ -50,6 +82,7 @@ async function main() {
     const reservationCount = reservations.locator("[data-count-text]");
     const clusterView = page.locator("#clusters [data-resource-inventory]");
     const reservationView = page.locator("#reservations [data-resource-inventory]");
+    const reservationNotice = page.locator("#reservations [data-resource-status]");
     const inventory = kind => page.evaluate(kind => window.fixtureInventory[kind].length, kind);
     const settle = (kind, position, html, count, {status = 200, scope, section = kind, code} = {}) => page.evaluate(args => {
       const {options, resolve} = window.fixtureInventory[args.kind][args.position];
@@ -89,6 +122,10 @@ async function main() {
     await expect(sample).toContainText("8 PiB");
     await expect(sample.locator('[title="9007199254740993 bytes"]')).toHaveText("8 PiB");
     await expect(sample).toContainText("8 B (Partial)");
+    assert.equal(await resourceTabsFirst(page), true, "Resources should display the tabs first, as Codex does");
+    await expect(page.locator("#clusters").getByRole("heading", {name: "Development clusters"})).toBeVisible();
+    assert.equal(await clusterView.evaluate(view =>
+      view.nextElementSibling?.querySelector("h2")?.textContent), "Session usage");
     await expect(refresh).toHaveCount(0);
     assert.equal(reads, 1, "one entry sample");
     assert.equal(monitorReads, 0, "Clusters must not read Monitors");
@@ -107,6 +144,8 @@ async function main() {
     await clusters.press("ArrowRight");
     await expect(reservations).toBeFocused();
     await expect(page).toHaveURL(url + "#reservations");
+    await expect(sample).toBeHidden();
+    await expect(page.locator("#reservations").getByRole("link", {name: "Workspace operations"})).toHaveAttribute("href", operationsHref);
     await expect.poll(() => inventory("reservations")).toBe(1);
     await page.clock.fastForward(5_000);
     assert.equal(await inventory("reservations"), 1, "read in flight suppresses the refresh timer");
@@ -116,43 +155,64 @@ async function main() {
     await expect(reservationView).toHaveText("No held machines");
     await page.clock.fastForward(5_000);
     await expect.poll(() => inventory("reservations")).toBe(2);
-    await settle("reservations", 1, "", undefined, {status: 503});
+    await expect(reservationNotice).toHaveText("Refreshing…");
+    await expect(reservationView).toHaveText("No held machines");
+    await page.clock.fastForward(30_000);
+    await expect.poll(() => aborted("reservations", 1)).toBe(true);
+    await settle("reservations", 1, "<p>Late reservation</p>", {known: true, value: 7});
     await expect(reservationCount).toHaveText("0~");
     await expect(reservationCount.locator("..")).toHaveAttribute("aria-label", /last known count/);
-    await expect(reservationView).toBeEmpty();
+    await expect(reservationView).toHaveText("No held machines");
+    await expect(reservationNotice).toHaveText("Showing the last update. Refresh timed out.");
     assert.equal(await inventory("clusters"), 1, "hidden Clusters did not refresh");
+    assert.equal(reads, 1, "Reservations did not sample usage");
 
     await page.clock.fastForward(5_000);
     await expect.poll(() => inventory("reservations")).toBe(3);
+    await settle("reservations", 2, "<p>One held machine</p>", {known: true, value: 1});
+    await expect(reservationCount).toHaveText("1");
+    await expect(reservationView).toHaveText("One held machine");
+    await expect(reservationNotice).toBeHidden();
+    await page.clock.fastForward(5_000);
+    await expect.poll(() => inventory("reservations")).toBe(4);
     await reservations.press("End");
     await expect(monitors).toBeFocused();
     await expect(page).toHaveURL(url + "#monitors");
-    await expect.poll(() => aborted("reservations", 2)).toBe(true);
-    await settle("reservations", 2, "<p>Expired reservations</p>", {known: true, value: 5});
-    await expect(reservationCount).toHaveText("0~");
+    await expect.poll(() => aborted("reservations", 3)).toBe(true);
+    await settle("reservations", 3, "<p>Expired reservations</p>", {known: true, value: 5});
+    await expect(reservationCount).toHaveText("1");
     await expect(page.locator("[data-monitor-status]")).toHaveText("Monitor visibility is not supported by this server.");
     await page.evaluate(() => document.dispatchEvent(new CustomEvent("session-section-change", {detail: "resources"})));
+    await page.clock.fastForward(30_000);
     assert.equal(monitorReads, 1, "one demand-only read for the visible entry");
-    await expect(sample).toContainText("8 PiB");
+    assert.equal(reads, 1, "Monitors did not sample usage");
+    await expect(sample).toBeHidden();
     await page.goBack();
     await expect(reservations).toHaveAttribute("aria-selected", "true");
-    await expect.poll(() => inventory("reservations")).toBe(4);
+    await expect.poll(() => inventory("reservations")).toBe(5);
+    await expect(reservationView).toHaveText("One held machine");
+    await expect(reservationCount).toHaveText("1~");
+    await settle("reservations", 4, "", undefined, {status: 503});
+    await expect(reservationNotice).toHaveText("Couldn’t load reservations.");
+    await expect(reservationView).toBeEmpty();
+    await expect(reservationCount).toHaveText("?");
     await page.goForward();
     await expect(monitors).toHaveAttribute("aria-selected", "true");
     await expect.poll(() => monitorReads).toBe(2);
     await monitors.press("Home");
     await expect(clusters).toBeFocused();
     await expect(page).toHaveURL(url + "#clusters");
+    await expect.poll(() => reads).toBe(2);
     await expect.poll(() => inventory("clusters")).toBe(2);
     await settle("clusters", 1, "<p>Wrong section</p>", {known: true, value: 9}, {section: "reservations"});
-    await expect(clusterCount).toHaveText("2~");
+    await expect(clusterCount).toHaveText("?");
     await expect(clusterView).toBeEmpty();
     await page.clock.fastForward(30_000);
     await expect.poll(() => inventory("clusters")).toBe(3);
     await settle("clusters", 2, "<p>Recovered clusters</p>", {known: true, value: 3});
     await expect(clusterCount).toHaveText("3");
     await expect(clusterView).toHaveText("Recovered clusters");
-    assert.equal(await inventory("reservations"), 4, "Clusters did not read Reservations");
+    assert.equal(await inventory("reservations"), 5, "Clusters did not read Reservations");
 
     await conversation.click();
     // Deliver held replies in reverse order across rail and visibility changes.
@@ -204,7 +264,7 @@ async function main() {
     await expect.poll(waiting).toBe(5);
     await answer(4, "", 404, "conversation_scope_retired");
     await expect(sample).toBeEmpty();
-    await expect(notice).toHaveText("Resources are unavailable.");
+    await expect(notice).toHaveText("Couldn’t load session usage.");
     await page.clock.fastForward(30_000);
     assert.equal(await waiting(), 5, "retired scope must not read");
     await expect(refresh).toHaveCount(0);
@@ -217,10 +277,11 @@ async function main() {
     const queryLanding = await page.goto(url + "?tab=reservations");
     assert.equal(queryLanding.status(), 200);
     await expect(reservations).toHaveAttribute("aria-selected", "true");
+    await expect(sample).toBeHidden();
     await expect.poll(() => inventory("reservations")).toBe(1);
     assert.equal(await inventory("clusters"), 0, "query opened only the selected child");
     await settle("reservations", 0, "<p>Wrong scope</p>", {known: true, value: 7}, {scope: "wrong"});
-    await expect(page.locator("#reservations [data-resource-status]")).toHaveText("Reservation status is unavailable.");
+    await expect(reservationNotice).toHaveText("Couldn’t load reservations.");
     await expect(reservationCount).toHaveText("?");
     await expect(reservationView).toBeEmpty();
     assert.deepEqual(errors, []);

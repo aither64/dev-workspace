@@ -792,11 +792,16 @@ can edit or remove them there. To start the next message from the terminal, use
 In Codex, reloading the same tab retains submission order. A saved message that has not
 been dispatched resumes automatically when the current conversation is ready.
 The portal keeps its original action, ID, text, attachments and delivery mode.
-Uncertain outcomes remain blocked; use **Retry original** to reconcile the
-original attempt. Saved transient retries follow the policy below. A
-buffered **Outcome unknown.** entry holds later submissions, including revised
-wording, until it is resolved, dropped or you explicitly choose another copy. Uncertain
-entries cannot be edited or replaced with the draft. An uncertain
+If the portal loses the reply to a new message, it shows **Checking delivery…**
+while it looks for that message in the conversation. Later messages wait. If the
+check ends without confirmation, the portal shows **Outcome unknown.** and
+**Retry original**.
+
+**Retry original** uses the same ID, text and attachments and may submit the
+message if the original did not go through. Saved transient retries follow the
+policy below. An **Outcome unknown.** entry holds later messages, including
+revised wording, until you resolve it, drop it or explicitly choose another
+copy. Uncertain entries cannot be edited or replaced with the draft. An uncertain
 **Queue next** entry uses its original queue ID for retry and observation; it
 offers no copy action.
 
