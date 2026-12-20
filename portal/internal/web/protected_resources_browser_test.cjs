@@ -72,7 +72,7 @@ async function main() {
         return new Promise(resolve => fixture.push({options, resolve}));
       };
     });
-    await page.goto(url);
+    const landing = await page.goto(url);
     const conversation = page.getByRole("tab", {name: "Conversation"});
     const resources = page.locator("#session-tab-resources");
     const clusters = page.locator("#resource-tab-clusters");
@@ -80,6 +80,8 @@ async function main() {
     const monitors = page.getByRole("tab", {name: "Monitors"});
     const clusterCount = clusters.locator("[data-count-text]");
     const reservationCount = reservations.locator("[data-count-text]");
+    const clusterBadge = clusters.locator("[data-resource-count]");
+    const reservationBadge = reservations.locator("[data-resource-count]");
     const clusterView = page.locator("#clusters [data-resource-inventory]");
     const reservationView = page.locator("#reservations [data-resource-inventory]");
     const reservationNotice = page.locator("#reservations [data-resource-status]");
@@ -99,6 +101,14 @@ async function main() {
     const sample = page.locator("#session-resource-sample");
     const notice = page.locator("#session-resources-status");
     await expect(page.locator("#transcript .message")).toHaveCount(2);
+    const originalResources = await page.evaluate(html => {
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      return doc.querySelector("#session-tab-resources").getAttribute("aria-label");
+    }, await landing.text());
+    assert.equal(originalResources, "Resources", "the cold landing has no unavailable count");
+    await expect(resources).toHaveAccessibleName("Resources");
+    await expect(resources.locator("[data-resource-count]")).toHaveCount(2);
+    await expect(resources.locator("[data-resource-count]:visible")).toHaveCount(0);
     assert.equal(reads + monitorReads, 0, "conversation did not sample");
     assert.equal(await inventory("clusters") + await inventory("reservations"), 0, "conversation did not read inventory");
     {
@@ -134,7 +144,9 @@ async function main() {
     await expect(page.locator("#resource-tab-services")).toHaveCount(0);
     await expect.poll(() => inventory("clusters")).toBe(1);
     assert.equal(await inventory("reservations"), 0, "unselected child did not read");
-    await expect(clusterCount).toHaveText("?");
+    await expect(clusterBadge).toBeHidden();
+    await expect(clusters).toHaveAccessibleName("Clusters");
+    await expect(page.locator("#clusters [data-resource-status]")).toHaveText("Loading development clusters…");
     await settle("clusters", 0, "<p>Current clusters</p>", {known: true, value: 2});
     await expect(clusterCount).toHaveText("2");
     await expect(clusterView).toHaveText("Current clusters");
@@ -147,6 +159,9 @@ async function main() {
     await expect(sample).toBeHidden();
     await expect(page.locator("#reservations").getByRole("link", {name: "Workspace operations"})).toHaveAttribute("href", operationsHref);
     await expect.poll(() => inventory("reservations")).toBe(1);
+    await expect(reservationBadge).toBeHidden();
+    await expect(reservations).toHaveAccessibleName("Reservations");
+    await expect(reservationNotice).toHaveText("Loading reservations…");
     await page.clock.fastForward(5_000);
     assert.equal(await inventory("reservations"), 1, "read in flight suppresses the refresh timer");
     await settle("reservations", 0, "<p>No held machines</p>", {known: true, value: 0});
@@ -157,6 +172,7 @@ async function main() {
     await expect.poll(() => inventory("reservations")).toBe(2);
     await expect(reservationNotice).toHaveText("Refreshing…");
     await expect(reservationView).toHaveText("No held machines");
+    await expect(reservationCount).toHaveText("0");
     await page.clock.fastForward(30_000);
     await expect.poll(() => aborted("reservations", 1)).toBe(true);
     await settle("reservations", 1, "<p>Late reservation</p>", {known: true, value: 7});
@@ -191,7 +207,9 @@ async function main() {
     await expect(reservations).toHaveAttribute("aria-selected", "true");
     await expect.poll(() => inventory("reservations")).toBe(5);
     await expect(reservationView).toHaveText("One held machine");
-    await expect(reservationCount).toHaveText("1~");
+    await expect(reservationNotice).toHaveText("Refreshing…");
+    await expect(reservationCount).toHaveText("1");
+    await expect(reservationBadge).toHaveAttribute("aria-label", "Held machines: 1");
     await settle("reservations", 4, "", undefined, {status: 503});
     await expect(reservationNotice).toHaveText("Couldn’t load reservations.");
     await expect(reservationView).toBeEmpty();
@@ -204,6 +222,8 @@ async function main() {
     await expect(page).toHaveURL(url + "#clusters");
     await expect.poll(() => reads).toBe(2);
     await expect.poll(() => inventory("clusters")).toBe(2);
+    await expect(clusterCount).toHaveText("2");
+    await expect(clusterView).toHaveText("Current clusters");
     await settle("clusters", 1, "<p>Wrong section</p>", {known: true, value: 9}, {section: "reservations"});
     await expect(clusterCount).toHaveText("?");
     await expect(clusterView).toBeEmpty();
@@ -299,7 +319,9 @@ async function main() {
       await expect.poll(() => inventory("clusters")).toBe(1);
       await settle("clusters", 0, "", undefined, {status});
       await expect(page.locator("#clusters [data-resource-status]")).toHaveText("Couldn’t load development clusters.");
-      await expect(reservationCount).toHaveText("?");
+      await expect(clusterCount).toHaveText("?");
+      await expect(reservationBadge).toBeHidden();
+      await expect(resources).not.toHaveAttribute("aria-label", /Held machines/);
       await expect(reservationView).toBeEmpty();
       assert.equal(await page.evaluate(() => window.fixtureResources[0].options.signal.aborted), true);
       await answer(0, "<p>Late session usage</p>");
@@ -308,7 +330,7 @@ async function main() {
       await reservations.click();
       await expect.poll(() => inventory("reservations")).toBe(2);
       await expect(reservationView).toBeEmpty();
-      await expect(reservationCount).toHaveText("?");
+      await expect(reservationBadge).toBeHidden();
       await expect(reservationNotice).toHaveText("Loading reservations…");
     }
 

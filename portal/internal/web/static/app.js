@@ -3453,19 +3453,23 @@
 
   const mountResourceCounts = page => {
     const countSnapshots = new Map();
-    const applyCount = (kind, snapshot, retain = true) => {
+    const applyCount = (kind, snapshot, {retain = true, observed = true} = {}) => {
       const elements = page.querySelectorAll(`[data-resource-count="${kind}"]`);
       if (!elements.length) return;
-      const state = resourceCountPresentation(snapshot, retain ? countSnapshots.get(kind) : null);
+      const state = resourceCountPresentation(snapshot, retain && observed ? countSnapshots.get(kind) : null);
       countSnapshots.set(kind, state);
       const label = {clusters: "Clusters", services: "Services", reservations: "Held machines"}[kind];
       const description = !state.known ? `${label}: count unavailable` : state.stale
         ? `${label}: ${state.value}, last known count${state.observedAt ? ` (${state.observedAt})` : ""}` : `${label}: ${state.value}`;
       for (const element of elements) {
-        element.hidden = state.hidden && !element.closest("[data-resource-tab]");
-        element.querySelector("[data-count-text]").textContent = state.text;
+        element.hidden = !observed || state.hidden && !element.closest("[data-resource-tab]");
+        element.querySelector("[data-count-text]").textContent = observed ? state.text : "";
         element.classList.toggle("stale", state.stale);
-        element.title = description; element.setAttribute("aria-label", description);
+        if (observed) {
+          element.title = description; element.setAttribute("aria-label", description);
+        } else {
+          element.removeAttribute("title"); element.removeAttribute("aria-label");
+        }
       }
       const parent = page.querySelector('[data-session-tab="resources"]');
       if (parent) {
@@ -3475,8 +3479,10 @@
       }
     };
     for (const element of page.querySelectorAll("[data-resource-count]")) {
-      applyCount(element.dataset.resourceCount, {known: element.dataset.countKnown === "true",
-        value: Number(element.dataset.countValue), stale: element.dataset.countStale === "true", observedAt: element.dataset.countObservedAt});
+      applyCount(element.dataset.resourceCount, {
+        known: element.dataset.countKnown === "true", value: Number(element.dataset.countValue),
+        stale: element.dataset.countStale === "true", observedAt: element.dataset.countObservedAt,
+      }, {observed: !element.hasAttribute("data-count-unobserved")});
     }
     page.addEventListener("resource-count", event => applyCount(event.detail.kind, event.detail.snapshot));
     return applyCount;
@@ -3517,21 +3523,21 @@
         timer = pending = null;
         reads.pause();
       };
-      const discard = () => {
+      const discard = (failed = false) => {
         verified = false;
         result.replaceChildren();
-        if (inventory) applyCount(section, null, false);
+        if (inventory) applyCount(section, null, {retain: false, observed: failed});
       };
       const clear = () => {
         pause();
-        discard();
         const retired = isRetired();
+        discard(retired);
         show(retired ? failure : "", retired);
       };
       const refresh = async () => {
         timer = null;
         if (!active() || pending) return;
-        if (verified && reads.paused && inventory) applyCount(section, null);
+        if (!verified && inventory) applyCount(section, null, {observed: false});
         show(verified ? "Refreshing…" : loading);
         reads.resume();
         const read = reads.begin(deadline);
@@ -3558,6 +3564,7 @@
           if (error.status === 404 && error.code === "conversation_scope_retired") onRetired();
           else if (error.status === 401 || error.status === 403) {
             clearAll();
+            if (inventory) applyCount(section, null, {retain: false});
             show(failure, true);
           } else {
             // Unclassified server failures can indicate a changed resource source.
@@ -3566,7 +3573,7 @@
               if (inventory) applyCount(section, null);
               show("Showing the last update. Refresh timed out.", true);
             } else {
-              discard();
+              discard(true);
               show(timedOut ? "Refresh timed out." : failure, true);
             }
           }
