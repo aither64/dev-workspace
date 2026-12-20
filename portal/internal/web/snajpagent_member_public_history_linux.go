@@ -266,12 +266,15 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 		_, err := observe(ctx)
 		return err
 	}
-	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, nil, func() {
-		if timing != nil {
+	var rememberTiming func()
+	if timing != nil {
+		rememberTiming = func() {
 			timing.wake.reader, timing.wake.observedAt = display, timing.observedAt
 			grant.memberTiming.remember(revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: proof})
 		}
-	}, &snajpagentMemberProjection{revision: revision, reader: display})
+	}
+	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, nil, rememberTiming,
+		&snajpagentMemberProjection{revision: revision, reader: display})
 	return nil
 }
 
