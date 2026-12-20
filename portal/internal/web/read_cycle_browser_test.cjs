@@ -387,6 +387,8 @@ test("protected composer schedules exact original receipts and fences their resu
       assert.equal(freshRequests[0].headers["x-workspace-send-renewal"], undefined);
       assert.equal(f.textarea.value, "newer draft stays");
       freshRequests[0].reject(new TypeError("Direct response lost"));
+      await tick();
+      f.newest("");
       await runReturnLookup();
       assert.deepEqual(f.requests.at(-1).body, returnLookup, "a lost Direct reply resumes original-ID lookup");
       assert.equal(f.requests.at(-1).headers["x-workspace-send-renewal"], "1");
@@ -411,16 +413,46 @@ test("protected composer schedules exact original receipts and fences their resu
       assert.deepEqual(issued.get(id), returnedHead().get(id));
       f.leave();
     }
+    const reload = mount({issued: returnedHead(), reload: true, renewal: true, wire: true});
+    reload.newest(nextOffer);
+    await runReturnLookup();
+    assert.deepEqual(reload.requests.map(({body}) => body), [returnLookup]);
+    reload.requests[0].resolve(proof("1"));
+    await tick();
+    reload.newest(activeOffer);
+    assert.deepEqual(reload.requests.map(({body}) => body), [returnLookup, {...returnLookup, retry: false}],
+      "the existing same-tab reload remains eligible for a generic renewal");
+    reload.leave();
+  });
+
+  await t.test("ordinary return preserves the head through denial and regrant", async () => {
+    const f = mount({issued: returnedHead(), renewal: true, wire: true, nextID, draft: "later capture"});
+    f.newest(nextOffer);
+    await runReturnLookup();
+    assert.deepEqual(f.requests.map(({body}) => body), [returnLookup]);
+    f.requests[0].resolve(new Response("{}", {status: 403}));
+    await tick();
+    const denial = f.composer.deniedDelivery();
+    assert(denial);
+    f.newest(activeOffer);
+    capture(f);
+    await runReturnLookup();
+    assert.deepEqual(f.requests.map(({body}) => body), [returnLookup]);
+    f.composer.reauthorizeDelivery(denial);
+    await runReturnLookup();
+    assert.deepEqual(f.requests.map(({body}) => body), [returnLookup, returnLookup]);
+    assert.equal(f.requests[1].headers["x-workspace-send-renewal"], "1");
+    f.leave();
   });
 
   await t.test("return lookup is scoped and Drop fences a late Direct proof", async () => {
-    for (const options of [{opener: {}}, {binding: "0".repeat(64)}, {renewal: false}, {visible: false}]) {
-      const issued = returnedHead();
+    for (const options of [{opener: {}}, {binding: "0".repeat(64)}, {renewal: false}, {visible: false}, {unmarked: true}]) {
+      const issued = returnedHead(!options.unmarked);
       const f = mount({issued, renewal: true, wire: true, ...options});
       f.newest(nextOffer);
       await runReturnLookup();
       assert.equal(f.requests.length, 0);
-      assert.deepEqual(issued.get(id), returnedHead().get(id));
+      assert.deepEqual(issued.get(id), returnedHead(!options.unmarked).get(id));
       f.leave();
     }
     const conflicting = returnedHead();
