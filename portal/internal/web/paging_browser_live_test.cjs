@@ -3640,7 +3640,7 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
   await expect(check).toBeHidden();
   // Seed the durable attempt saved by the write-mode tab before the lost reply.
   await page.evaluate(async attempt => {
-    const {createDurableAttemptStore} = await import("/codex/assets/conversation.js?v=42");
+    const {createDurableAttemptStore} = await import("/codex/assets/conversation.js?v=43");
     const key = `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}`;
     if (!createDurableAttemptStore({storage: sessionStorage, key, decode: (_id, value) => value}).store(attempt)) {
       throw new Error("could not save the fixture's original attempt");
