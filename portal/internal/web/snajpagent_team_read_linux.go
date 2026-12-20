@@ -38,15 +38,26 @@ func (s *Server) publishSnajpagentTeamJSON(ctx context.Context, w http.ResponseW
 }
 
 func (s *Server) publishSnajpagentTeamJSONStatus(ctx context.Context, w http.ResponseWriter, status int, value any, rechecks ...func(context.Context) error) bool {
+	var check func(context.Context) error
+	if len(rechecks) != 0 {
+		check = rechecks[0]
+	}
+	return s.publishSnajpagentPreparedTeamJSON(ctx, w, status, value, check, nil)
+}
+
+func (s *Server) publishSnajpagentPreparedTeamJSON(ctx context.Context, w http.ResponseWriter, status int, value any,
+	check func(context.Context) error, prepare func(),
+) bool {
 	transport := newSnajpagentHistoryTransport(w)
 	if transport == nil || transport.boundJSON(ctx) != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return false
 	}
-	if len(rechecks) != 0 {
-		transport.checkPublication = rechecks[0]
-	}
+	transport.checkPublication = check
 	defer transport.abortUnfinished()
+	if prepare != nil {
+		prepare()
+	}
 	s.writeJSON(transport, status, value)
 	transport.finish()
 	return true

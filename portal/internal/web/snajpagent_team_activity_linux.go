@@ -57,36 +57,60 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 		rows[index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, timing)
 	}
 
-	check := op.Check
-	var pending *snajpagentTeamTimingRead
-	var selected int
+	var pending *snajpagentTeamTimingPublication
 	if grant != nil {
-		selected = grant.teamTiming.begin(rev, rows, seats)
+		selected := grant.teamTiming.begin(rev, rows, seats)
 		if selected >= 0 {
 			defer grant.teamTiming.end()
 			optional, cancel := snajpagentOptionalMemberRead(ctx)
+			defer cancel()
 			readCtx, stop := context.WithTimeout(optional, snajpagentMemberStateTimeout)
+			defer stop()
 			stopGrant := context.AfterFunc(grant.ctx, stop)
-			pending = s.readSnajpagentTeamTiming(readCtx, op, grant, seats[selected])
-			if pending != nil {
-				defer pending.close()
+			defer stopGrant()
+			if sample := s.readSnajpagentTeamTiming(readCtx, op, grant, seats[selected]); sample != nil {
+				defer sample.close()
 				runtime.publication.RLock()
 				defer runtime.publication.RUnlock()
-				if runtime.grants[op.config.Scope] == grant && pending.check(readCtx) == nil {
-					seat := seats[selected]
-					rows[selected].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, &pending.timing)
-					check = pending.check
-				} else {
-					pending = nil
+				if runtime.grants[op.config.Scope] == grant {
+					pending = &snajpagentTeamTimingPublication{
+						timing: sample.timing, check: func() error { return sample.check(readCtx) },
+						seat: seats[selected], index: selected, cache: &grant.teamTiming,
+					}
 				}
 			}
-			stopGrant()
-			stop()
-			cancel()
 		}
 	}
-	if s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"teamScope": scope, "roster": revision, "members": rows}, check) && pending != nil {
-		grant.teamTiming.remember(rev, rows[selected].Address, pending.timing)
+	s.publishSnajpagentTeamActivity(ctx, w, scope, rev, rows, op.Check, pending)
+}
+
+type snajpagentTeamTimingPublication struct {
+	timing snajpagentHistoryTiming
+	check  func() error
+	seat   snajpagentTeamSeatObservation
+	index  int
+	cache  *snajpagentTeamTimingCache
+}
+
+func (s *Server) publishSnajpagentTeamActivity(ctx context.Context, w http.ResponseWriter, scope string, revision uint64,
+	rows []teamActivity, check func(context.Context) error, pending *snajpagentTeamTimingPublication,
+) {
+	reply := map[string]any{"teamScope": scope, "roster": strconv.FormatUint(revision, 10), "members": rows}
+	var prepare func()
+	if pending != nil {
+		prepare = func() {
+			// A moving seat journal only invalidates its optional timing.
+			// The transport still rechecks Team authority on write and flush.
+			if pending.check() != nil {
+				pending = nil
+				return
+			}
+			seat := pending.seat
+			rows[pending.index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, &pending.timing)
+		}
+	}
+	if s.publishSnajpagentPreparedTeamJSON(ctx, w, http.StatusOK, reply, check, prepare) && pending != nil {
+		pending.cache.remember(revision, rows[pending.index].Address, pending.timing)
 	}
 }
 

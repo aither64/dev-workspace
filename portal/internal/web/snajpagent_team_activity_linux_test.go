@@ -5,8 +5,11 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
@@ -146,6 +149,108 @@ func TestSnajpagentTeamTimingReadsOnlyExactNewestMetadata(t *testing.T) {
 				}
 			} else if err == nil || metrics.Sent != nil || metrics.Tools != nil || metrics.Turn != "" {
 				t.Fatalf("unproved optional read produced metrics: %+v, %v", metrics, err)
+			}
+		})
+	}
+}
+
+type teamTimingPublicationResponse struct {
+	*protectedHistoryResponse
+	onBind func()
+}
+
+func (w *teamTimingPublicationResponse) SetWriteDeadline(deadline time.Time) error {
+	if w.onBind != nil {
+		w.onBind()
+		w.onBind = nil
+	}
+	return w.protectedHistoryResponse.SetWriteDeadline(deadline)
+}
+
+func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
+	const revision = 4
+	for _, outcome := range []string{"unchanged", "journal advanced", "seat replaced", "team owner lost"} {
+		t.Run(outcome, func(t *testing.T) {
+			owner := ownerlaunch.Owner{SessionID: "member"}
+			state := sessionview.State{Sequence: 4, End: 10, SHA256: "cut", Active: true, ActiveTurnID: "turn"}
+			snapshot := backend.ActivitySnapshot{CurrentState: "working", CurrentTurnID: "turn", ObservedAtMS: 200}
+			timing := snajpagentHistoryTiming{
+				owner: owner, bound: snajpagentTeamStateCut(state),
+				turn:     history.TurnTiming{TurnID: "turn", StartedAtMS: 100},
+				activity: history.TurnActivity{TurnID: "turn", Messages: 2, ToolCalls: 0},
+			}
+			leadSent := 7
+			rows := []teamActivity{
+				{Address: "lead", State: "ready", Observed: &teamObservedMetrics{Sent: &leadSent}},
+				{Address: "implementer0", State: "ready", Observed: snajpagentTeamObservedMetrics(snapshot, owner, state, nil)},
+			}
+			currentCut, currentOwner, teamOwner := timing.bound, owner, ownerlaunch.Owner{SessionID: "lead"}
+			teamChecks, seatChecks := 0, 0
+			checkTeam := func(ctx context.Context) error {
+				teamChecks++
+				if teamOwner.SessionID != "lead" {
+					return history.ErrSourceLost
+				}
+				return ctx.Err()
+			}
+			var cache snajpagentTeamTimingCache
+			pending := &snajpagentTeamTimingPublication{
+				timing: timing, cache: &cache, index: 1,
+				seat: snajpagentTeamSeatObservation{snapshot: snapshot, owner: owner, state: state},
+				check: func() error {
+					seatChecks++
+					if currentOwner != owner || currentCut != timing.bound {
+						return history.ErrSourceLost
+					}
+					return nil
+				},
+			}
+			w := &teamTimingPublicationResponse{
+				protectedHistoryResponse: &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()},
+				onBind: func() {
+					// Move after sampling, as the publication is prepared.
+					switch outcome {
+					case "journal advanced":
+						currentCut.Sequence++
+					case "seat replaced":
+						currentOwner.SessionID = "replacement"
+					case "team owner lost":
+						teamOwner.SessionID = "replacement"
+					}
+				},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			aborted := func() (failure any) {
+				defer func() { failure = recover() }()
+				new(Server).publishSnajpagentTeamActivity(ctx, w, "scope", revision, rows, checkTeam, pending)
+				return nil
+			}()
+			cached := cache.load(revision, rows[1].Address)
+			if outcome == "team owner lost" {
+				if aborted != http.ErrAbortHandler || teamChecks != 1 || w.Body.Len() != 0 || w.flushes != 0 || cached != nil {
+					t.Fatal("invalid Team owner published or cached activity")
+				}
+				return
+			}
+			var reply struct {
+				Members []teamActivity
+			}
+			if aborted != nil || w.Code != http.StatusOK || w.flushes != 1 || teamChecks != 2 || seatChecks != 1 ||
+				json.Unmarshal(w.Body.Bytes(), &reply) != nil || len(reply.Members) != 2 {
+				t.Fatalf("Team publication failed: abort=%v, status=%d, team checks=%d, seat checks=%d",
+					aborted, w.Code, teamChecks, seatChecks)
+			}
+			lead, member := reply.Members[0].Observed, reply.Members[1].Observed
+			if lead == nil || lead.Sent == nil || *lead.Sent != leadSent || member == nil || member.CurrentState != "working" {
+				t.Fatal("optional proof displaced authorized Team activity")
+			}
+			if outcome == "unchanged" {
+				if cached == nil || member.Sent == nil || *member.Sent != 2 || member.Tools == nil || *member.Tools != 0 || member.Turn != "current" {
+					t.Fatal("valid timing was not published and cached")
+				}
+			} else if cached != nil || member.Sent != nil || member.Tools != nil || member.Turn != "" {
+				t.Fatal("stale optional timing was published or cached")
 			}
 		})
 	}
