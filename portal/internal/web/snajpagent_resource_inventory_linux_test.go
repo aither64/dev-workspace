@@ -249,8 +249,18 @@ func TestSnajpagentResourceInventoryHTTPReservations(t *testing.T) {
 	if !zero.Count.Known || zero.Count.Value != 0 || !strings.Contains(zero.ResourcesHTML, "does not hold any machines") {
 		t.Fatalf("complete scoped zero = %+v", zero)
 	}
+	// The coordinator's exact-slug portal snapshot is empty before the session
+	// registers any coordination work, and after it filters obsolete owners.
+	empty := map[string]any{"schema": 1, "counts": map[string]int{"owners": 0, "reservations": 0},
+		"owners": []any{}, "reservations": []any{}, "reservationHolders": []any{}}
+	writeInventoryStatus(t, payload, empty)
+	clock.Add(int64(coordinationTTL))
+	zero = checkResourceInventoryReply(t, f.mountedRequest(t, path, scope, nil), "reservations", scope)
+	if !zero.Count.Known || zero.Count.Value != 0 || !strings.Contains(zero.ResourcesHTML, "does not hold any machines") {
+		t.Fatalf("complete ownerless snapshot = %+v", zero)
+	}
 
-	for _, problem := range []string{"missing-owners", "wrong-identity", "truncated", "missing-holder", "unbound-holder", "malformed", "failed-helper"} {
+	for _, problem := range []string{"missing-owners", "wrong-identity", "truncated", "missing-holder", "unbound-holder", "ownerless-holder", "malformed", "failed-helper"} {
 		t.Run(problem, func(t *testing.T) {
 			status := reservationInventoryStatus(t, slug, tracking, true)
 			switch problem {
@@ -265,6 +275,8 @@ func TestSnajpagentResourceInventoryHTTPReservations(t *testing.T) {
 			case "unbound-holder":
 				status = reservationInventoryStatus(t, slug, tracking, false)
 				status["reservationHolders"].([]map[string]any)[0]["observationIdentity"] = tracking
+			case "ownerless-holder":
+				status["counts"], status["owners"], status["reservations"] = empty["counts"], empty["owners"], empty["reservations"]
 			}
 			writeInventoryStatus(t, payload, status)
 			if problem == "malformed" {

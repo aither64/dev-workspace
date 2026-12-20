@@ -203,11 +203,17 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 				return
 			}
 			current := repositories
-			if r.Header.Get("X-Fixture-Repository-List") == "changed" {
+			switch r.Header.Get("X-Fixture-Repository-List") {
+			case "changed":
 				current = []session.Repository{
 					{Name: "fixture-successor", Project: "fixture-successor", Branch: "fixture"},
 					repositories[1], repositories[2],
 				}
+			case "removed":
+				current = repositories[1:]
+			case "unavailable":
+				s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Repositories unavailable."})
+				return
 			}
 			summary := &session.Summary{Manifest: session.Manifest{Slug: "sidebar-fixture"}}
 			var list strings.Builder

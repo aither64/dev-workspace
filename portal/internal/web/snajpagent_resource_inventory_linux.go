@@ -218,7 +218,9 @@ func snajpagentReservationInventory(raw []byte, slug, identity string) (snajpage
 		owners[owner.ID] = current
 		matched = matched || current
 	}
-	if !matched {
+	// The exact-slug portal snapshot excludes owners from old tracking. A
+	// complete empty snapshot can also mean this session has never had an owner.
+	if !matched && (len(snapshot.Owners) != 0 || len(snapshot.Reservations) != 0 || len(snapshot.ReservationHolders) != 0) {
 		return held, sessionlaunch.ErrHeld
 	}
 

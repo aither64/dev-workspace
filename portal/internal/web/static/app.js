@@ -3014,8 +3014,11 @@
     };
     const files = mountSessionFiles({slug, client: createSessionClient(slug, scopedRequest), current});
     const reads = createReadScope(), countReads = createReadScope();
+    const {detailsMs, detailsDeadlineMs} = assets.refreshPolicy;
+    const archived = page.body.dataset.archived === "true";
     let review = null, reviewLoading = null, reviewSuspended = false;
-    let listRead = null, countRead = null, countStarted = -Infinity, inPage = true;
+    let listRead = null, listHTML = null;
+    let countRead = null, countStarted = -Infinity, inPage = true;
     const tab = page.querySelector('[data-session-tab="repositories"]');
     const initialCount = {known: tab?.dataset.repositoryCountKnown === "true",
       value: Number(tab?.dataset.repositoryCountValue)};
@@ -3030,7 +3033,7 @@
     const selected = () => element.classList.contains("active");
     const active = () => inPage && !page.hidden && current() && selected();
     const discardList = () => {
-      listAt = -Infinity; listCount = null;
+      listAt = -Infinity; listCount = listHTML = null;
       review?.destroy(); review = null; reviewSuspended = false;
       element.replaceChildren();
     };
@@ -3062,10 +3065,10 @@
       if (!active()) { suspend(); return; }
       if (reviewSuspended) { reviewSuspended = false; review.resume(); }
       if (listCount !== null) loadReview();
-      if (listRead || Date.now() - listAt < assets.refreshPolicy.detailsMs) return;
+      if (listRead || Date.now() - listAt < detailsMs) return;
 
       reads.resume();
-      const read = reads.begin(assets.refreshPolicy.detailsDeadlineMs);
+      const read = reads.begin(detailsDeadlineMs);
       listRead = read;
       try {
         const payload = await scopedRequest(`${apiPath(slug, "details")}?section=repositories`, {signal: read.signal});
@@ -3076,29 +3079,38 @@
           throw new Error("Session navigation is unavailable.");
         }
         element.querySelector(":scope > [data-repository-load-error]")?.remove();
-        if (review) review.updateHTML(payload.repositoriesHTML);
-        else {
-          const previousTop = element.scrollTop;
-          element.innerHTML = payload.repositoriesHTML;
-          element.scrollTop = previousTop;
+        if (payload.repositoriesHTML !== listHTML) {
+          if (review) review.updateHTML(payload.repositoriesHTML);
+          else {
+            const previousTop = element.scrollTop;
+            element.innerHTML = payload.repositoriesHTML;
+            element.scrollTop = previousTop;
+          }
+          listHTML = payload.repositoriesHTML;
         }
-        listAt = Date.now(); listCount = payload.repositoryCount;
+        listCount = payload.repositoryCount;
         updateCount({known: true, value: listCount});
         loadReview();
       } catch (error) {
-        if (active() && read.isCurrent()) showError(error);
+        if (active() && read.isCurrent()) {
+          updateCount(null);
+          showError(error);
+        }
       } finally {
-        if (listRead === read) listRead = null;
         read.finish();
+        if (listRead === read) {
+          listRead = null;
+          listAt = Date.now();
+        }
       }
     };
     const refreshCount = async () => {
       const now = Date.now();
       if (!inPage || !current() || selected() || countRead?.isCurrent() ||
-          now - countStarted < assets.refreshPolicy.detailsMs) return;
+          now - countStarted < detailsMs) return;
       countStarted = now;
       countReads.resume();
-      const read = countReads.begin(assets.refreshPolicy.detailsDeadlineMs);
+      const read = countReads.begin(detailsDeadlineMs);
       countRead = read;
       try {
         const payload = await scopedRequest(`${apiPath(slug, "details")}?section=repository-count`, {signal: read.signal});
@@ -3129,7 +3141,10 @@
       attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope"],
     });
     return {
-      refreshCount,
+      refresh() {
+        if (!selected()) return refreshCount();
+        if (!archived && active()) return sync();
+      },
       clear() {
         countReads.pause();
         suspend(); discardList(); files.clear();
@@ -4432,7 +4447,7 @@
     let historyRead = null, displayedOffer = null, retryKind = "";
     let newestRead = null, lastCountRefresh = -Infinity, countRefreshPending = false;
     let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, clearLimits = null, stop = null;
-    let refreshRepositoryCount, peerActivity;
+    let refreshRepositories, peerActivity;
     let activeOffers = {}, queueView = null, activitySnapshot = null;
     const changedHistory = new Error("Conversation history changed");
     const publicRows = new WeakMap();
@@ -5446,7 +5461,7 @@
       document: page,
       read: async signal => {
         // Reuse the current page refresh cycle without awaiting repository discovery.
-        void refreshRepositoryCount?.();
+        void refreshRepositories?.();
         if (!currentHistoryScope()) return null;
         const fence = newestFence.signal;
         const read = {countRefresh: countRefreshPending};
@@ -5622,7 +5637,7 @@
     if (body.dataset.protectedNavigation === "true") {
       const navigation = mountProtectedNavigation({page, browser, assets, request, slug, scope, current: currentGoalScope, retire});
       clearNavigation = navigation.clear;
-      refreshRepositoryCount = navigation.refreshCount;
+      refreshRepositories = navigation.refresh;
     }
     const rail = mountSessionRail(page, browser);
     const tabs = rail.sessionTabs.map(tab => tab.dataset.sessionTab);

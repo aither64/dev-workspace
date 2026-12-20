@@ -111,6 +111,59 @@ const {chromium, expect} = require("@playwright/test");
     await expect(page.getByRole("tab", {name: "Repositories (3)", exact: true})).toBeVisible();
     assert.equal(readCount(listPath), 1);
     assert.equal(routes.filter(path => path.endsWith("/team")).length, 1);
+    const hiddenReads = readCount(countPath);
+    const successor = page.locator("#repositories [data-repository-name=fixture-successor]");
+    await page.setExtraHTTPHeaders({"X-Fixture-Repository-List": "removed"});
+    await page.clock.fastForward(65_000);
+    await expect(count).toHaveText("Repositories (2)", {timeout: 2_000});
+    await expect(successor).toHaveCount(0);
+    await expect(page.locator("#repositories [data-repository-name=fixture-tools]")).toBeVisible();
+    assert.equal(readCount(listPath), 2);
+
+    await page.setExtraHTTPHeaders({"X-Fixture-Repository-List": "unavailable"});
+    await page.clock.fastForward(65_000);
+    await expect(page.locator("[data-repository-load-error]")).toBeVisible({timeout: 2_000});
+    await expect(count).toHaveText("Repositories (2~)");
+    await expect(page.locator("#repositories [data-repository-name=fixture-tools]")).toBeVisible();
+    assert.equal(readCount(listPath), 3);
+
+    await page.setExtraHTTPHeaders({"X-Fixture-Repository-List": "changed"});
+    await page.clock.fastForward(65_000);
+    await expect(successor).toBeVisible({timeout: 2_000});
+    await expect(page.locator("[data-repository-load-error]")).toHaveCount(0);
+    await expect(count).toHaveText("Repositories (3)");
+    assert.equal(readCount(listPath), 4);
+    assert.equal(readCount(countPath), hiddenReads);
+
+    let releaseList, finishList;
+    const listGate = new Promise(resolve => { releaseList = resolve; });
+    const listFinished = new Promise(resolve => { finishList = resolve; });
+    const isList = request => {
+      const {pathname, search} = new URL(request.url());
+      return pathname + search === listPath;
+    };
+    await page.route(`**${listPath}`, async route => {
+      try {
+        const reply = await route.fetch();
+        await listGate;
+        await route.fulfill({response: reply});
+      } finally { finishList(); }
+    }, {times: 1});
+    await page.setExtraHTTPHeaders({"X-Fixture-Repository-List": "removed"});
+    const pendingList = page.waitForRequest(isList);
+    await page.clock.fastForward(65_000);
+    await pendingList;
+    const canceledList = page.waitForEvent("requestfailed", {predicate: isList});
+    try {
+      await page.getByRole("tab", {name: "Handoff", exact: true}).click();
+      await canceledList;
+    } finally { releaseList(); }
+    await listFinished;
+    await page.clock.fastForward(65_000);
+    await expect(page.locator("#repositories")).toBeHidden();
+    await expect.poll(() => readCount(countPath)).toBeGreaterThan(hiddenReads);
+    await expect(count).toHaveText("Repositories (3)");
+    assert.equal(readCount(listPath), 5);
     await page.setExtraHTTPHeaders({"X-Fixture-Limits": "unavailable"});
     await page.reload();
     await expect(limits).toContainText("?");
