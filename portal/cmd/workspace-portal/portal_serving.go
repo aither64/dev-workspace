@@ -12,7 +12,8 @@ type portalServingSelection struct {
 	executable, packageRoot, reader, writer   string
 	freshManagedNew, useOwnWriter             bool
 	pairedWriter, primaryWriter, pairedReader string
-	declaredPrimary                           string
+	declaredPrimary, previousPrimary          string
+	previousPrimaryWriter                     string
 	check                                     func() error
 }
 
@@ -31,7 +32,23 @@ func (s *portalServingSelection) primaryPackage() string {
 }
 
 func (s *portalServingSelection) includesPairedPackage(app string) bool {
-	return app != "" && (app == s.packageRoot || app == s.primaryPackage())
+	return app != "" && (app == s.packageRoot || app == s.primaryPackage() || app == s.previousPrimary)
+}
+
+// Intake is owned by the fresh primary for New and by the previous
+// primary for Whole Fork when present. Both still depend on the incumbent.
+func (s *portalServingSelection) intakePackages(app string) []string {
+	if app == "" || app != s.primaryPackage() && app != s.previousPrimary {
+		return nil
+	}
+	packages := []string{app}
+	if app == s.primaryPackage() && s.previousPrimary != "" {
+		packages = append(packages, s.previousPrimary)
+	}
+	if s.hasSeparatePrimary() {
+		packages = append(packages, s.packageRoot)
+	}
+	return packages
 }
 
 func (s *portalServingSelection) displayPair() bool {
@@ -43,7 +60,8 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 		return "", err
 	}
 	actual, err := filepath.EvalSymlinks(writer)
-	if err != nil || actual != s.writer && actual != s.pairedWriter && actual != s.primaryWriter ||
+	if err != nil || actual != s.writer && actual != s.pairedWriter &&
+		actual != s.primaryWriter && actual != s.previousPrimaryWriter ||
 		s.reader == "" || s.check() != nil {
 		return "", errPortalServingSelection
 	}

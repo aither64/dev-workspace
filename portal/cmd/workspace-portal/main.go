@@ -1099,17 +1099,18 @@ func serve(args []string) error {
 		if selection.reader != "" {
 			snajpagentNew.OpenHistoryReader = selection.openHistoryReader
 			snajpagentNew.SupportsHistoryActivity = selection.supportsHistoryActivity
-			if selection.declaredPrimary != "" {
+			if selection.declaredPrimary != "" || selection.previousPrimary != "" {
 				snajpagentNew.SupportsHistoryTimerWakes = selection.supportsHistoryActivity
 			}
 		}
 		if selection.freshManagedNew {
-			paired, retained, err := loadServePairedSnajpagentWriters(stopContext, *options, selection)
+			paired, retained, previous, err := loadServePairedSnajpagentWriters(stopContext, *options, selection)
 			if err != nil {
 				return err
 			}
 			snajpagentNew.PairedWriter = paired
 			snajpagentNew.RetainedPairedWriter = retained
+			snajpagentNew.PreviousPrimaryWriter = previous
 			attachPackage := filepath.Dir(filepath.Dir(selection.executable))
 			if selection.declaredPrimary != "" {
 				attachPackage = selection.primaryPackage()

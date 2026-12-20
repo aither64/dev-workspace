@@ -243,6 +243,29 @@ class WorkspaceHostTest < Minitest::Test
       end
       File.write(primary_marker, JSON.generate(own_writer))
 
+      successor = own_writer.merge('previousPrimaryPackage' => primary, 'reader' => viewer.fetch('reader'))
+      File.write(web_marker, JSON.generate(successor))
+      host.send(:run_selected_portal, ['fixture'])
+      assert_equal(own_cli, execution.fetch(execution.index('--dev-session') + 1))
+      execution.clear
+      assert_snajpagent_start_dispatch(host, paths, runtime, web)
+      %w[attach worktree team archive delete revive list].each do |command|
+        assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, command))
+      end
+      assert_equal(cli, File.readlink(paths.fetch(:cli)))
+      assert_equal(paths.fetch(:candidate), File.readlink(paths.fetch(:link)))
+      %w[install restore close-new].each do |command|
+        assert_raises(DevWorkspaceHost::Error) { host.send(:portal_serving, [command]) }
+      end
+      [web, paired, runtime].each do |alias_root|
+        File.write(web_marker, JSON.generate(successor.merge('previousPrimaryPackage' => alias_root)))
+        assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      end
+      File.write(web_marker, JSON.generate(successor))
+      File.write(primary_marker, JSON.generate(own_writer.merge('previousPrimaryPackage' => web)))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      File.write(primary_marker, JSON.generate(own_writer))
+
       host.define_singleton_method(:serving_declaration_present?) { false }
       assert_raises(DevWorkspaceHost::Error) do
         host.send(:dispatch, %w[--workspace fixture start sample --backend snajpagent], 'dev-session')

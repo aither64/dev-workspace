@@ -2137,6 +2137,7 @@ module DevWorkspaceHost
       paired = data['pairedPackage']
       own_writer = data['useOwnWriter'] == true
       primary = data['primaryPackage']
+      previous = data['previousPrimaryPackage']
       primary_mode = allow_primary_package && data.key?('primaryPackage') && !data.key?('useOwnWriter')
       if (allow_paired_package || (allow_own_writer && own_writer) || primary_mode) && data['freshManagedNew'] == true &&
          portal_serving_store_path?(paired) &&
@@ -2146,6 +2147,10 @@ module DevWorkspaceHost
         if primary_mode && portal_serving_store_path?(primary) && ![root, data['runtimeRoot'], paired].include?(primary) &&
            portal_serving_reader_path?(data['reader'])
           fields << 'primaryPackage'
+        end
+        if own_writer && !data.key?('primaryPackage') && portal_serving_reader_path?(data['reader']) &&
+           portal_serving_store_path?(previous) && ![root, data['runtimeRoot'], paired].include?(previous)
+          fields << 'previousPrimaryPackage'
         end
       end
       valid = data.keys.sort == fields.sort &&
@@ -2180,11 +2185,11 @@ module DevWorkspaceHost
       selected = declaration.fetch('pairedPackage', package_root)
       if declaration.key?('pairedPackage')
         incumbent, _, unit_file, unit_link = portal_serving_declaration(selected)
-        expected = declaration.reject { |key, _| %w[pairedPackage primaryPackage useOwnWriter].include?(key) }
-        if declaration.key?('primaryPackage')
-          primary, = portal_serving_declaration(declaration.fetch('primaryPackage'), allow_own_writer: true)
-          # The viewer can update its passive reader. The primary still owns its
-          # original declaration and pairs with the exact installed incumbent.
+        expected = declaration.reject { |key, _| %w[pairedPackage primaryPackage previousPrimaryPackage useOwnWriter].include?(key) }
+        primary_root = declaration['primaryPackage'] || declaration['previousPrimaryPackage']
+        if primary_root
+          primary, = portal_serving_declaration(primary_root, allow_own_writer: true)
+          # A referenced primary must keep its own writer and the installed incumbent.
           unless primary == expected.merge('reader' => primary.fetch('reader'), 'pairedPackage' => selected,
                                            'useOwnWriter' => true)
             raise Error, 'portal serving declaration does not match the selected primary'

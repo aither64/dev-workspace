@@ -65,8 +65,10 @@ type SnajpagentNewServices struct {
 	// New. A persisted reservation selects its writer on every continuation.
 	PairedWriter *SnajpagentPairedWriter
 	// RetainedPairedWriter qualifies the incumbent app for saved operations.
-	// Only PairedWriter can accept a new paired reservation.
+	// It has no fresh intake.
 	RetainedPairedWriter *SnajpagentPairedWriter
+	// PreviousPrimaryWriter retains an earlier primary for saved work and Whole Fork.
+	PreviousPrimaryWriter *SnajpagentPairedWriter
 	// A display successor can supply an attach client for its admitted B pair.
 	AttachCLI string
 	// PairedLifecycleCLI runs managed lifecycle commands with the selected
@@ -135,6 +137,16 @@ type SnajpagentNewServices struct {
 
 	// Tests supply an isolated catalog. The installed default is host-owned.
 	readProviderCatalog func() (codexproviders.Catalog, error)
+}
+
+func (services *SnajpagentNewServices) wholeForkWriter() *SnajpagentPairedWriter {
+	if services == nil {
+		return nil
+	}
+	if services.PreviousPrimaryWriter != nil {
+		return services.PreviousPrimaryWriter
+	}
+	return services.PairedWriter
 }
 
 type SnajpagentPairedWriter struct {
