@@ -347,12 +347,20 @@ func (s *Server) snajpagentPairedWriter(app string) *SnajpagentPairedWriter {
 	if installed == nil || app == "" || app == s.config.PackageRoot {
 		return nil
 	}
-	for _, pair := range []*SnajpagentPairedWriter{installed.PairedWriter, installed.RetainedPairedWriter} {
+	for _, pair := range []*SnajpagentPairedWriter{installed.PairedWriter, installed.PreviousPrimaryWriter, installed.RetainedPairedWriter} {
 		if pair != nil && pair.PackageRoot == app {
 			return pair
 		}
 	}
 	return nil
+}
+
+func (installed *SnajpagentNewServices) isPrimaryPairedWriter(app string) bool {
+	if installed == nil || app == "" {
+		return false
+	}
+	return installed.PairedWriter != nil && installed.PairedWriter.PackageRoot == app ||
+		installed.PreviousPrimaryWriter != nil && installed.PreviousPrimaryWriter.PackageRoot == app
 }
 
 // The caller obtains app from the locked reservation or verified custody.

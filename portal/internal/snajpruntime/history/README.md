@@ -83,6 +83,13 @@ sources on the same operator grant through publication. The older explicit
 owner-specific display witness remains a separate source. Display rows carry
 no lifecycle, delivery, or protected close evidence.
 
+When a serving package admits a fresh primary and an earlier primary, each
+owner keeps its exact grant and reader qualification. Eligible owners of
+either role can display timer wakes through the qualified reader. A proved
+future timer can defer Direct on the earlier primary at its admitted idle
+cut. The fresh primary arbitrates Direct and future timers in its native
+writer under the ordinary input admission checks.
+
 An issued file or composer delivery can fall outside public display
 coverage. A successful strict Newest read can then select strict History
 for the grant. The `strict-v1` projection header tells a mounted browser to

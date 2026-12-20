@@ -28,10 +28,10 @@ type snajpagentMemberStartupSource struct {
 
 var errSnajpagentMemberDirectIssued = errors.New("selected member has issued Direct input")
 
-// The display-only primary is the separately declared successor to the retained writer.
+// Primary display requires a separately declared writer alongside the retained writer.
 func (installed *SnajpagentNewServices) isPrimaryHistoryWriter(app string) bool {
-	return installed != nil && installed.PairedWriter != nil && installed.RetainedPairedWriter != nil &&
-		app != "" && app == installed.PairedWriter.PackageRoot && app != installed.RetainedPairedWriter.PackageRoot
+	return installed.isPrimaryPairedWriter(app) && installed.RetainedPairedWriter != nil &&
+		app != installed.RetainedPairedWriter.PackageRoot
 }
 
 func (s *Server) prefersSnajpagentPrimaryMemberDisplay(op *SnajpagentTeamScope, ready teamruntime.SnajpagentReadyMember,

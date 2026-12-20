@@ -199,7 +199,7 @@ func (s *Server) proveSnajpagentMemberDirectGateway(lead supervisor.WorkerReques
 	member teamruntime.SnajpagentRosterMember, state sessionview.State,
 ) (bool, error) {
 	installed := s.config.SnajpagentNew
-	if installed == nil || installed.PairedWriter == nil || member.PackageRoot != installed.PairedWriter.PackageRoot ||
+	if !installed.isPrimaryPairedWriter(member.PackageRoot) ||
 		!snajpagentFixedGatewayFallback(lead, receipt) {
 		return false, nil
 	}

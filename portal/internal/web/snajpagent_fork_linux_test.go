@@ -376,6 +376,48 @@ func TestSnajpagentPairedWholeForkDispatchAndPermission(t *testing.T) {
 	}
 }
 
+func TestSnajpagentPreviousPrimaryWholeForkPermission(t *testing.T) {
+	const primary, previous, retained = "/primary", "/previous", "/retained"
+	s := &Server{}
+	checks := 0
+	destination := &SnajpagentPairedWriter{
+		PackageRoot: previous,
+		Fresh:       func(context.Context) (func(), error) { return func() {}, nil },
+		CheckWholeFork: func(ctx context.Context) error {
+			checks++
+			return ctx.Err()
+		},
+	}
+	s.config.SnajpagentNew = &SnajpagentNewServices{
+		PairedWriter:          &SnajpagentPairedWriter{PackageRoot: primary},
+		PreviousPrimaryWriter: destination,
+		RetainedPairedWriter:  &SnajpagentPairedWriter{PackageRoot: retained},
+		CheckForkTransfer: func(context.Context) error {
+			t.Fatal("previous primary Fork used the global permission")
+			return nil
+		},
+	}
+	if app := s.freshSnajpagentWholeForkApp(); app != previous {
+		t.Fatalf("Fork destination = %q", app)
+	}
+	if err := s.checkSnajpagentWholeForkPermission(t.Context(), previous); err != nil || checks != 1 {
+		t.Fatalf("previous primary Fork permission = %v, checks = %d", err, checks)
+	}
+	for _, app := range []string{primary, retained} {
+		if err := s.checkSnajpagentWholeForkPermission(t.Context(), app); !errors.Is(err, sessionlaunch.ErrHeld) {
+			t.Fatalf("crossed Fork permission for %q = %v", app, err)
+		}
+	}
+	destination.CheckWholeFork = nil
+	if err := s.checkSnajpagentWholeForkPermission(t.Context(), previous); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("missing previous primary companion = %v", err)
+	}
+	destination.Fresh = nil
+	if app := s.freshSnajpagentWholeForkApp(); app != "" {
+		t.Fatalf("missing D intake selected %q", app)
+	}
+}
+
 // The protected fixture models host inspection. The installed check proves
 // the complete child launch and its inherited seed against the native owner.
 func TestSnajpagentForkContinuationKeepsRequestBudget(t *testing.T) {

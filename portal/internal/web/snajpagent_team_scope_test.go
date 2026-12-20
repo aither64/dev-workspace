@@ -762,6 +762,16 @@ func TestSnajpagentPrimaryMemberDisplayScope(t *testing.T) {
 	if opens != 1 || strictReads != 0 || w.Code != http.StatusNotFound || w.Header().Get(snajpagentPublicHistoryHeader) != "" {
 		t.Fatalf("primary selector published through an unproved receipt: opens=%d, strict=%d, status=%d", opens, strictReads, w.Code)
 	}
+	installed.PreviousPrimaryWriter = installed.PairedWriter
+	installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: "/fresh"}
+	if _, ok := s.qualifiedSnajpagentMemberStartup(op, ready, request, pin, true); !ok {
+		t.Fatal("previous primary Startup member was excluded from display")
+	}
+	roster.Members[0].PackageRoot = installed.PairedWriter.PackageRoot
+	if _, ok := s.qualifiedSnajpagentMemberStartup(op, ready, request, pin, true); ok {
+		t.Fatal("previous primary display accepted a member from the fresh writer")
+	}
+	roster.Members[0].PackageRoot = primary
 	roster.RoomIRC = nil
 	if _, ok := s.qualifiedSnajpagentMemberStartup(op, ready, request, pin, true); ok {
 		t.Fatal("primary display accepted an unproved Room")

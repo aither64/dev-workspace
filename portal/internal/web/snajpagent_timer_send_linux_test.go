@@ -58,7 +58,8 @@ func TestSnajpagentDirectRetriesOnlyTimerQueryTimeout(t *testing.T) {
 func TestSnajpagentProtectedDirectHTTPWaitsForProvedTimer(t *testing.T) {
 	f := newProtectedDirectHTTPFixture(t, true)
 	f.server.config.SnajpagentNew = &SnajpagentNewServices{
-		PairedWriter:              &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot},
+		PairedWriter:              &SnajpagentPairedWriter{PackageRoot: "/fresh"},
+		PreviousPrimaryWriter:     &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot},
 		SupportsHistoryTimerWakes: func(string) bool { return true },
 	}
 	scope := f.directLanding(t)
@@ -142,6 +143,44 @@ func TestSnajpagentProtectedDirectHTTPWaitsForProvedTimer(t *testing.T) {
 		row, err := store.Load(t.Context(), wire.key())
 		if err != nil || row.InputProof.State != inputdelivery.ManagedProofAccepted {
 			return fmt.Errorf("resumed Direct receipt was not retained: %v", err)
+		}
+		return nil
+	})
+}
+
+func TestSnajpagentFreshPrimaryDirectHTTPUsesNativeTimerAdmission(t *testing.T) {
+	f := newProtectedDirectHTTPFixture(t, true)
+	f.server.config.SnajpagentNew = &SnajpagentNewServices{
+		PairedWriter:              &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot},
+		PreviousPrimaryWriter:     &SnajpagentPairedWriter{PackageRoot: "/previous"},
+		SupportsHistoryTimerWakes: func(string) bool { return true },
+	}
+	scope := f.directLanding(t)
+	wire := f.directFixture(directHTTPText)
+	bound := history.Watermark(wire.intent.Frontier)
+	// A timer observation at this cut must never apply the older Web fence
+	// to the fresh writer's offer or Send.
+	f.grant.directTimerWait.Store(&bound)
+	frontier := f.newestFrontier(t, scope)
+	f.peer = func(w *initialInputWirePeer) error {
+		proved, err := wire.acceptWebSubmit(w)
+		if err != nil {
+			return err
+		}
+		if err := w.reply(proved.reply(sessionview.Committed, bound.Sequence+1, "input_received")); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	reply := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+	awaitInitialInputPeer(t, f.done)
+	if reply.Code != http.StatusAccepted {
+		t.Fatalf("fresh primary Direct did not reach native admission: %d %s", reply.Code, reply.Body)
+	}
+	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+		row, err := store.Load(t.Context(), wire.key())
+		if err != nil || row.InputProof.State != inputdelivery.ManagedProofAccepted {
+			return fmt.Errorf("fresh primary Direct receipt was not retained: %v", err)
 		}
 		return nil
 	})

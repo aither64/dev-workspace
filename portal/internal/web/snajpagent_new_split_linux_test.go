@@ -469,6 +469,14 @@ func TestPairedNewServingLockCoversReservation(t *testing.T) {
 			if err != nil || grant != nil || reopened.Managed.Package != pair.PackageRoot || f.peer.started != 1 || f.peer.workersStarted != 1 {
 				t.Fatalf("saved incumbent handoff: grant=%t, host=%d, worker=%d, %v", grant != nil, f.peer.started, f.peer.workersStarted, err)
 			}
+			s.config.SnajpagentNew.PreviousPrimaryWriter = pair
+			s.config.SnajpagentNew.RetainedPairedWriter = &SnajpagentPairedWriter{
+				PackageRoot: t.TempDir(), Check: func(context.Context) error { return sessionlaunch.ErrHeld },
+			}
+			reopened, grant, err = handoff()
+			if err != nil || grant != nil || reopened.Managed.Package != pair.PackageRoot || f.peer.started != 1 || f.peer.workersStarted != 1 {
+				t.Fatalf("saved previous primary handoff: grant=%t, host=%d, worker=%d, %v", grant != nil, f.peer.started, f.peer.workersStarted, err)
+			}
 			pair.Check = func(context.Context) error { return sessionlaunch.ErrHeld }
 			if _, grant, err := handoff(); !errors.Is(err, sessionlaunch.ErrHeld) || grant != nil || f.peer.started != 1 {
 				t.Fatalf("withdrawn incumbent handoff: grant=%t, host=%d, %v", grant != nil, f.peer.started, err)

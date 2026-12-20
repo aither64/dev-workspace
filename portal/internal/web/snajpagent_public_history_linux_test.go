@@ -750,8 +750,22 @@ func TestSnajpagentPrimaryLeadDisplayScope(t *testing.T) {
 		t.Fatal("primary display preference displaced strict Plan coverage")
 	}
 	installed.CheckPlanTransfer = nil
+	installed.PreviousPrimaryWriter = installed.PairedWriter
+	installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: "/fresh"}
+	if !s.prefersSnajpagentPrimaryLeadDisplay(lead, plan) {
+		t.Fatal("previous primary lost masked display after selecting a new writer")
+	}
+	installed.SupportsHistoryTimerWakes = func(reader string) bool { return reader == "/reader" }
+	lead.custody.Phase = sessionlaunch.InputProved
+	lead.binding.State = "ready"
+	for _, writer := range []*SnajpagentPairedWriter{installed.PreviousPrimaryWriter, installed.PairedWriter} {
+		lead.custody.Spec.Descriptor.AppStorePath = writer.PackageRoot
+		if !s.snajpagentTimerDisplayScope(lead, "/reader") || s.snajpagentTimerDisplayScope(lead, "/unqualified") {
+			t.Fatalf("primary timer display lost its exact reader check for %s", writer.PackageRoot)
+		}
+	}
 	lead.custody.Spec.Descriptor.AppStorePath = installed.RetainedPairedWriter.PackageRoot
-	if s.prefersSnajpagentPrimaryLeadDisplay(lead, plan) {
+	if s.prefersSnajpagentPrimaryLeadDisplay(lead, plan) || s.snajpagentTimerDisplayScope(lead, "/reader") {
 		t.Fatal("idle retained writer received the primary preference")
 	}
 }
