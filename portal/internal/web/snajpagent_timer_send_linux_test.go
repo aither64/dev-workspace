@@ -525,7 +525,8 @@ func TestSnajpagentHeldDirectTimerOfferUsesSnapshot(t *testing.T) {
 }
 
 func TestSnajpagentProtectedDirectHTTPRechecksTimerProof(t *testing.T) {
-	for _, mode := range []string{"recovers", "exhausted", "contradiction"} {
+	for _, mode := range []string{"recovers", "exhausted", "helper unavailable", "contradiction",
+		"recheck contradiction", "unconfirmed reserve"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newProtectedDirectHTTPFixture(t, true)
 			f.server.config.SnajpagentNew = &SnajpagentNewServices{
@@ -546,6 +547,8 @@ func TestSnajpagentProtectedDirectHTTPRechecksTimerProof(t *testing.T) {
 			frontier := f.newestFrontier(t, scope)
 			wire := f.directFixture(directHTTPText)
 			proofs, queries := 0, 0
+			renewable := mode == "exhausted" || mode == "helper unavailable"
+			freshOffer := false
 			f.native.futureTimer = func(ctx context.Context, pin snajpagentDirectPin, _ *inputdelivery.ManagedStore) (time.Time, error) {
 				proofs++
 				if pin.snapshot.Owner != f.host.owner || pin.snapshot.Sequence != wire.intent.Frontier.Sequence {
@@ -553,25 +556,36 @@ func TestSnajpagentProtectedDirectHTTPRechecksTimerProof(t *testing.T) {
 				}
 				return verifySnajpagentFutureTimerForSend(ctx, func(context.Context) (time.Time, error) {
 					queries++
-					if mode == "contradiction" {
+					switch {
+					case freshOffer || mode == "unconfirmed reserve":
+						return time.Time{}, nil
+					case mode == "contradiction" || mode == "recheck contradiction" && proofs > 1:
 						return time.Time{}, history.ErrSourceLost
-					}
-					if proofs == 1 || mode == "exhausted" {
+					case mode == "helper unavailable":
+						return time.Time{}, history.ErrHelperUnavailable
+					case proofs == 1 || mode == "exhausted":
 						return time.Time{}, context.DeadlineExceeded
+					default:
+						return time.Time{}, nil
 					}
-					return time.Time{}, nil
 				})
 			}
 			connections := make(chan error, 2)
+			submits := 0
 			f.peer = func(w *initialInputWirePeer) (err error) {
 				defer func() { connections <- err }()
-				if f.connects.Load() == 1 || mode != "recovers" {
+				if mode == "unconfirmed reserve" {
+					return w.expect(initialInputFrame{"type": "reserve"})
+				}
+				if !freshOffer && (f.connects.Load() == 1 || mode != "recovers") {
 					return w.closed()
 				}
 				proved, err := wire.acceptWebSubmit(w)
 				if err != nil {
 					return err
 				}
+				wire.claim.RequestID = proved.claim.RequestID
+				submits++
 				if err := w.reply(proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
 					return err
 				}
@@ -579,14 +593,23 @@ func TestSnajpagentProtectedDirectHTTPRechecksTimerProof(t *testing.T) {
 			}
 			reply := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
 			wantStatus, wantProofs, wantQueries := http.StatusAccepted, 2, 2
-			if mode == "exhausted" {
+			wantRenewal := ""
+			switch {
+			case renewable:
 				wantStatus = http.StatusServiceUnavailable
-			} else if mode == "contradiction" {
+				wantRenewal = "1"
+			case mode == "recheck contradiction":
+				wantStatus = http.StatusServiceUnavailable
+			case mode == "contradiction":
 				wantStatus, wantProofs, wantQueries = http.StatusServiceUnavailable, 1, 1
+			case mode == "unconfirmed reserve":
+				wantStatus, wantProofs, wantQueries = http.StatusConflict, 1, 1
 			}
 			if reply.Code != wantStatus || proofs != wantProofs || queries != wantQueries ||
-				f.connects.Load() != int32(wantProofs) || reply.Header().Get(snajpagentSendRenewalHeader) != "" {
-				t.Fatalf("timer recheck = %d, proofs=%d queries=%d connects=%d", reply.Code, proofs, queries, f.connects.Load())
+				f.connects.Load() != int32(wantProofs) || reply.Header().Get(snajpagentSendRenewalHeader) != wantRenewal ||
+				strings.Contains(reply.Body.String(), `"retryable":true`) != renewable {
+				t.Fatalf("timer recheck = %d, proofs=%d queries=%d connects=%d, renewal=%q, body=%s",
+					reply.Code, proofs, queries, f.connects.Load(), reply.Header().Get(snajpagentSendRenewalHeader), reply.Body)
 			}
 			for range wantProofs {
 				awaitInitialInputPeer(t, connections)
@@ -599,6 +622,27 @@ func TestSnajpagentProtectedDirectHTTPRechecksTimerProof(t *testing.T) {
 					}
 				} else if !errors.Is(err, inputdelivery.ErrNotFound) {
 					return fmt.Errorf("unproved timer produced a Direct row: %v", err)
+				}
+				return requireSnajpagentComposerKeyMiss(t.Context(), store, wire.key())
+			})
+			if !renewable {
+				return
+			}
+			if submits != 0 || f.grant.directTimerWait.Load() != nil {
+				t.Fatal("unavailable proof issued input or recorded a proved timer")
+			}
+			freshOffer = true
+			reply = f.post(t, scope, f.newestFrontier(t, scope), directHTTPBody(false), nil, nil)
+			awaitInitialInputPeer(t, connections)
+			if reply.Code != http.StatusAccepted || reply.Header().Get(snajpagentSendRenewalHeader) != "" ||
+				proofs != wantProofs+1 || queries != wantQueries+1 || submits != 1 {
+				t.Fatalf("fresh offer = %d, proofs=%d queries=%d submits=%d", reply.Code, proofs, queries, submits)
+			}
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				row, err := store.Load(t.Context(), wire.key())
+				if err != nil || row.Claim == nil || row.Claim.RequestID != wire.claim.RequestID ||
+					!row.InputIssued || row.InputProof.State != inputdelivery.ManagedProofAccepted {
+					return fmt.Errorf("fresh offer did not retain the single same-ID acceptance: %v", err)
 				}
 				return requireSnajpagentComposerKeyMiss(t.Context(), store, wire.key())
 			})

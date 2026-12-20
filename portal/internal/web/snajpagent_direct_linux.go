@@ -315,8 +315,12 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 				result = backend.SendResult{Outcome: backend.NotSubmitted}
 				expired := errors.Is(err, errSnajpagentDirectExpiredOffer)
 				timer := errors.Is(err, errSnajpagentDirectTimerWaiting)
+				var passive snajpagentDirectAdmissionFailure
+				timerTransient := ctx.Err() == nil && !errors.Is(err, context.Canceled) &&
+					(errors.Is(err, errSnajpagentDirectTimerUnavailable) ||
+						errors.As(err, &passive) && passive.reason == "timer_proof" && passive.transient)
 				renewal := issue.allowRenewal && (expired || errors.Is(err, errSnajpagentDirectActivePin) ||
-					errors.Is(err, sessionview.ErrControllerReservationBusy) || timer)
+					errors.Is(err, sessionview.ErrControllerReservationBusy) || timer || timerTransient)
 				if renewal || issue.renewableOffer && provision.StoreVersion == 2 && (expired || timer) {
 					if err := freshKeys(); err != nil {
 						return err
