@@ -1185,9 +1185,13 @@ Before registering a managed Snajpagent service, ensure the installed lifecycle
 helper supports its registry. In a split deployment where the updated helper
 is available through a checked viewer, use that viewer's absolute
 `bin/dev-session` for service commands and any later authorized archive,
-delete or revive. Keep the viewer package available through retirement and
-recovery. Older CLI and portal lifecycle routes can refuse managed
-registrations, including after retirement. Preserve the registry for recovery.
+delete or revive.
+
+After the first registered service, use the compatible portal and its adjacent
+dev-session for all managed lifecycle operations, even after the service retires.
+Do not reconnect an older portal. Its Delete action can stop the session before
+it detects the incompatible service registry. Keep the compatible release rooted
+and recover forward. Preserve the registry for recovery.
 
 Existing unregistered services are outside this inventory. The launcher does not
 discover, inspect or adopt them, and their presence adds no archival check. A
