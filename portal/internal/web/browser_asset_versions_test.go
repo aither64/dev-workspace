@@ -102,5 +102,12 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 		t.Fatal(response.Code, response.Body.String())
 	}
 	versionAfter(response.Body.String(), "./retry_activity.js", 1)
-	versionAfter(response.Body.String(), "./goal-ui.js", 2)
+	goalModuleURLs := regexp.MustCompile(`\./goal-ui[.]js[?]v=([0-9]+)`).FindAllStringSubmatch(response.Body.String(), -1)
+	if len(goalModuleURLs) != 2 || goalModuleURLs[0][1] != goalModuleURLs[1][1] {
+		t.Fatal("the Goals view and deadline marker must load the same versioned module")
+	}
+	goalModuleVersion, err := strconv.Atoi(goalModuleURLs[0][1])
+	if err != nil || goalModuleVersion <= 9 {
+		t.Fatalf("Goals reuses cached predecessor identity: %s", goalModuleURLs[0][0])
+	}
 }
