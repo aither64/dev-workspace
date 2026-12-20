@@ -962,20 +962,13 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		}
 		if installed.allowsDirectReadmission(lead.Spec.Descriptor.AppStorePath) {
 			readAttached = func(ctx context.Context, custody sessionlaunch.LeadCustody) (bool, error) {
-				// Leave time for the SV/1 lookup when the SA/5 status
-				// socket does not answer.
 				ctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 				defer cancel()
 				group, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
 				if err != nil {
 					return false, err
 				}
-				read := services.direct.readAttached
-				if read == nil {
-					read = ownerlaunch.ReadControllerAttached
-				}
-				dotdir, executable := snajpagentStopPaths(custody)
-				return read(ctx, dotdir, executable, custody.Owner, group)
+				return services.direct.controllerAttached(ctx, custody, group)
 			}
 		}
 	}
@@ -1057,6 +1050,15 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		op.transport.checkPublication = installed.CheckOperator
 	}
 	return op.publishSend(ctx, result, busy && !isPlan)
+}
+
+func (native *snajpagentDirectNative) controllerAttached(ctx context.Context, custody sessionlaunch.LeadCustody, group string) (bool, error) {
+	read := native.readAttached
+	if read == nil {
+		read = ownerlaunch.ReadControllerAttached
+	}
+	dotdir, executable := snajpagentStopPaths(custody)
+	return read(ctx, dotdir, executable, custody.Owner, group)
 }
 
 func (op *snajpagentWebDirect) publishSend(ctx context.Context, result backend.SendResult, busy bool) (backend.SendResult, error) {
