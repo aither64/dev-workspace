@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
@@ -81,6 +82,38 @@ func CompletedRemovalHistory(workspace, slug, configuredStateRoot string) (strin
 		return "", err
 	}
 	return removalHistoryDigest(removals, ""), nil
+}
+
+// SnajpagentRemovalTarget identifies the exact last owner of a removed lead.
+// The receipt and pre-deletion epoch disambiguate reuse of the same slug.
+type SnajpagentRemovalTarget struct {
+	Session                                                  agentbackend.SessionRef
+	LeadIncarnation, ReceiptID, ReceiptSHA256, DeletionEpoch string
+	NativeSession, OwnerInstance                             string
+}
+
+// CompletedSnajpagentRemoval requires a verified terminal recovery marker
+// for the original destination. The caller holds session runtime admission.
+func CompletedSnajpagentRemoval(stateRoot string, want SnajpagentRemovalTarget) (bool, error) {
+	if !validLifecycleJournalID(want.Session.Incarnation) || !validLifecycleJournalID(want.LeadIncarnation) ||
+		!validLifecycleJournalID(want.ReceiptID) || !validLifecycleJournalID(want.ReceiptSHA256) ||
+		!validLifecycleJournalID(want.DeletionEpoch) || len(want.NativeSession) != 32 || len(want.OwnerInstance) != 32 ||
+		!validLifecycleJournalID(want.NativeSession+want.OwnerInstance) {
+		return false, errors.New("invalid managed snajpagent removal target")
+	}
+	removals, err := completedRemovals(want.Session.Workspace, want.Session.Slug, stateRoot, "", time.Time{}, nil)
+	if err != nil {
+		return false, err
+	}
+	if removalHistoryDigest(removals, "") == want.DeletionEpoch {
+		return false, nil
+	}
+	for _, removed := range removals {
+		if removed.snajpagent != nil && *removed.snajpagent == want {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func removalHistoryDigest(removals []completedRemoval, exclude string) string {
@@ -454,6 +487,7 @@ func RequireNoPendingRemoval(workspace, slug, configuredStateRoot string) error 
 type completedRemoval struct {
 	OperationID string
 	RemovedAt   time.Time
+	snajpagent  *SnajpagentRemovalTarget
 }
 
 type completedRemovalTarget struct {
@@ -676,11 +710,12 @@ func completedRemovalCandidate(
 		if target != nil {
 			trackingID = target.trackingID
 		}
+		var native SnajpagentRemovalTarget
 		if target != nil && (target.originalRoot != "" || target.targets != nil) ||
-			verifyRemovedSnajpagentTracking(marker, data, trackingInfo, trackingID) != nil {
+			verifyRemovedSnajpagentTracking(marker, data, trackingInfo, trackingID, &native) != nil {
 			return nil, errors.New("invalid managed snajpagent removal proof")
 		}
-		return &completedRemoval{OperationID: marker.OperationID, RemovedAt: removedAt}, nil
+		return &completedRemoval{OperationID: marker.OperationID, RemovedAt: removedAt, snajpagent: &native}, nil
 	}
 	if target != nil && target.trackingID == "" {
 		file, info, err := OpenRegularFile(directory, filepath.Join(marker.Tracking, ManifestName))
@@ -713,7 +748,7 @@ func validRemovalSchema(schema int) bool {
 	return schema == 1 || schema == 2 || schema == 3
 }
 
-func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, tracking os.FileInfo, trackingID string) error {
+func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, tracking os.FileInfo, trackingID string, proof *SnajpagentRemovalTarget) error {
 	held := errors.New("invalid managed snajpagent removal proof")
 	fields, targets, err := decodeRemovalLifecycleObject(data)
 	if err != nil || targets != nil {
@@ -903,7 +938,18 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 			return held
 		}
 	}
-	return verifyDigest(filepath.Join(marker.Tracking, ManifestName), native.Tracking.Manifest)
+	if err := verifyDigest(filepath.Join(marker.Tracking, ManifestName), native.Tracking.Manifest); err != nil {
+		return err
+	}
+	var owner ownerlaunch.Owner
+	if proof != nil && json.Unmarshal(record.Sample.Owner, &owner) == nil {
+		*proof = SnajpagentRemovalTarget{
+			Session: agentbackend.SessionRef(identity), LeadIncarnation: record.Sample.LeadIncarnation,
+			ReceiptID: record.Sample.ReceiptID, ReceiptSHA256: record.Sample.ReceiptSHA,
+			DeletionEpoch: origin.deletionEpoch, NativeSession: owner.SessionID, OwnerInstance: owner.InstanceID,
+		}
+	}
+	return nil
 }
 
 func removedSnajpagentObject(raw json.RawMessage) bool {
@@ -953,6 +999,7 @@ func readRemovedSnajpagentObject(marker removalRecoveryMarker, name, digest stri
 type removedSnajpagentOrigin struct {
 	inputRequired bool
 	fork          *removedWholeFork
+	deletionEpoch string
 }
 
 type removedSnajpagentCohort struct {
@@ -1257,10 +1304,11 @@ func readRemovedSnajpagentOrigin(marker removalRecoveryMarker, digest, incarnati
 		return zero, err
 	}
 	var receipt struct {
-		Schema    int    `json:"schema"`
-		Workspace string `json:"workspace"`
-		ReceiptID string `json:"receiptId"`
-		Request   struct {
+		Schema        int    `json:"schema"`
+		Workspace     string `json:"workspace"`
+		ReceiptID     string `json:"receiptId"`
+		DeletionEpoch string `json:"deletionHistorySha256"`
+		Request       struct {
 			Kind, Backend, Slug string
 			InitialInput        json.RawMessage `json:"initialInput"`
 			Fork                json.RawMessage `json:"fork"`
@@ -1332,7 +1380,7 @@ func readRemovedSnajpagentOrigin(marker removalRecoveryMarker, digest, incarnati
 			!fork.matchesResume(original.Schema, original.Resume, completed, len(coldCompleted) != 0, marker, incarnation, receiptID, lead, operation) {
 			return zero, held
 		}
-		return removedSnajpagentOrigin{fork: fork}, nil
+		return removedSnajpagentOrigin{fork: fork, deletionEpoch: receipt.DeletionEpoch}, nil
 	}
 	if len(request.WholeFork) != 0 || len(original.Spec.Worker.ForkRole) != 0 {
 		return zero, held
@@ -1352,7 +1400,7 @@ func readRemovedSnajpagentOrigin(marker removalRecoveryMarker, digest, incarnati
 			original.Phase != "fork-proved" || len(original.Input) != 0 {
 			return zero, held
 		}
-		return zero, nil
+		return removedSnajpagentOrigin{deletionEpoch: receipt.DeletionEpoch}, nil
 	}
 	newInput := receipt.Schema == 6 && request.Kind == "new" && len(request.Plan) == 0
 	planInput := receipt.Schema == 8 && request.Kind == "plan" && removedSnajpagentObject(request.Plan)
@@ -1371,7 +1419,7 @@ func readRemovedSnajpagentOrigin(marker removalRecoveryMarker, digest, incarnati
 		committed.RequestID != operation || committed.Status != "committed" || committed.Event != "input_received" || committed.Sequence != sequence {
 		return zero, held
 	}
-	return removedSnajpagentOrigin{inputRequired: true}, nil
+	return removedSnajpagentOrigin{inputRequired: true, deletionEpoch: receipt.DeletionEpoch}, nil
 }
 
 func readRemovedSnajpagentRoster(marker removalRecoveryMarker, archived bool, selector, sampled, final string) ([]byte, error) {

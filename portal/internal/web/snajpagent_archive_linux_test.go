@@ -1676,6 +1676,107 @@ func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
 	}
 }
 
+func TestSnajpagentIntakeRetirementRequiresTerminalArchive(t *testing.T) {
+	ctx := t.Context()
+	peer := newSnajpagentCompositionPeer()
+	peer.launchAppStorePath = "/nix/store/" + strings.Repeat("a", 32) + "-fixture"
+	f := newArchiveFixtureWithPeer(t, peer, 2)
+	scope := f.audience.receipt
+	store, err := openSnajpagentArchiveDelivery(ctx, scope, 2, func(ctx context.Context) error { return ctx.Err() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(ctx)
+	if err := store.InitializeIntake(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ref := f.audience.handle.Conversation
+	key := inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: "lead", Conversation: ref.Incarnation,
+		ID: "00000000-0000-4000-8000-000000000001"}
+	dest := inputdelivery.ManagedIntakeDestination{
+		Handle: f.audience.handle, ReceiptID: f.admitted.ExpectedReceiptID, ReceiptSHA256: f.admitted.ExpectedReceiptSHA256,
+		BindingRevision: f.lead.Binding.Revision, DeletionEpoch: f.admitted.DeletionHistorySHA256, OwnerInstance: f.lead.Owner.InstanceID,
+		SettingsSHA256: planDigest("fixture settings"), PolicySHA256: planDigest("fixture policy"),
+	}
+	row, err := store.AdmitIntake(ctx, key, dest, inputdelivery.ManagedIntakeRequest{
+		Mode: inputdelivery.ManagedIntakeSend, Message: "fixture Send", SelectionSHA256: planDigest("fixture selection"),
+	}, func(ctx context.Context) error { return ctx.Err() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkInventory := func(want error) {
+		t.Helper()
+		_, unlock, err := f.server.acquireTransitionContext(ctx, unix.LOCK_EX)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		inv := retainedInventory{ctx: ctx, SnajpagentInventoryScope: inventoryFixtureScope(f.server),
+			seal: map[string]inventoryStamp{}, delivery: store}
+		inv.ManagedSessionV1 = true
+		if err := inv.inspectManagedDelivery(); !errors.Is(err, want) {
+			t.Fatalf("inventory disposition = %v, want %v", err, want)
+		}
+	}
+	checkInventory(retainedInventoryUnsafe)
+	held := func(candidate inputdelivery.ManagedIntake) {
+		t.Helper()
+		if settled, err := f.server.settleRetiredSnajpagentIntake(ctx, candidate); settled {
+			t.Fatalf("premature retirement: %v", err)
+		}
+		got, err := store.LoadIntake(ctx, key)
+		if err != nil || !reflect.DeepEqual(got, row) {
+			t.Fatalf("held retirement changed the intake: %v", err)
+		}
+	}
+	held(row)
+	_, path, terminal := writeTerminalSnajpagentArchiveFixture(t, f, true)
+	partial := bytes.Replace(terminal, []byte(`"phase":"archived"`), []byte(`"phase":"prepared"`), 1)
+	if err := os.WriteFile(path, partial, 0600); err != nil {
+		t.Fatal(err)
+	}
+	held(row)
+	if err := os.WriteFile(path, terminal, 0600); err != nil {
+		t.Fatal(err)
+	}
+	runtimePath := f.runtimeLockName(".lock")
+	if err := os.Rename(runtimePath, runtimePath+".fixture"); err != nil {
+		t.Fatal(err)
+	}
+	held(row)
+	if _, err := os.Lstat(runtimePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retirement recreated missing runtime lock: %v", err)
+	}
+	if err := os.Rename(runtimePath+".fixture", runtimePath); err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := f.server.settleRetiredSnajpagentIntake(ctx, row); err != nil || !settled {
+		t.Fatalf("exact finalized Archive did not settle: %t, %v", settled, err)
+	}
+	got, err := store.LoadIntake(ctx, key)
+	if err != nil || got.State != inputdelivery.ManagedIntakeNotSent || got.Sequence != row.Sequence ||
+		got.Attempt != 0 || !reflect.DeepEqual(got.Request, row.Request) {
+		t.Fatalf("retirement changed the original request or allocated an attempt: %v", err)
+	}
+	checkInventory(nil)
+
+	crossedKey, crossedDest := key, dest
+	crossedKey.ID = "00000000-0000-4000-8000-000000000002"
+	crossedDest.OwnerInstance = strings.Repeat("9", 32)
+	crossedDest.Handle.Generation = crossedDest.OwnerInstance
+	crossed, err := store.AdmitIntake(ctx, crossedKey, crossedDest, *row.Request,
+		func(ctx context.Context) error { return ctx.Err() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := f.server.settleRetiredSnajpagentIntake(ctx, crossed); settled {
+		t.Fatalf("crossed owner retired the persisted head: %v", err)
+	}
+	if current, err := store.LoadIntake(ctx, crossedKey); err != nil || !reflect.DeepEqual(current, crossed) {
+		t.Fatalf("crossed owner changed intake: %v", err)
+	}
+}
+
 func TestSnajpagentArchivedForkMountedHistory(t *testing.T) {
 	f, receipt := newRetainedForkArchiveFixture(t, "/nix/store/"+strings.Repeat("a", 32)+"-fixture")
 	_, recovery, terminal := writeTerminalSnajpagentArchiveFixture(t, f, false)

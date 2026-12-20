@@ -307,6 +307,10 @@ func (inv *retainedInventory) inspectManagedDelivery() error {
 			if err != nil || pending {
 				return retainedInventoryUnsafe
 			}
+			pending, err = inv.delivery.HasAnyIntakeWork(inv.ctx)
+			if err != nil || pending {
+				return retainedInventoryUnsafe
+			}
 		}
 		return inv.required(inputdelivery.ManagedProvisionPath(inv.UserStateRoot, inv.Workspace), true, 4096)
 	}

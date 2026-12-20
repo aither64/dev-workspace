@@ -951,6 +951,7 @@ type serveOptions struct {
 	snajpagentReadAudience                                   workspaceRegistrationReader
 	clusterProviders                                         clusterProviderValues
 	compatibleServing                                        bool
+	durableSnajpagentSend, initializeSnajpagentIntake        bool
 	pairedCommand                                            bool
 	serving                                                  *portalServingSelection
 }
@@ -1009,6 +1010,8 @@ func newServeFlagSet() (*flag.FlagSet, *serveOptions) {
 	flags.StringVar(&options.hostProfile, "host-profile", "", "selected workspace host profile")
 	flags.StringVar(&options.transitionLock, "transition-lock", "", "host-wide runtime transition lock")
 	flags.BoolVar(&options.compatibleServing, "compatible-serving", false, "use the installed workspace serving selection")
+	flags.BoolVar(&options.durableSnajpagentSend, "durable-snajpagent-send", false, "enable initialized plain Send intake for the installed paired viewer")
+	flags.BoolVar(&options.initializeSnajpagentIntake, "initialize-snajpagent-intake", false, "initialize the provisioned paired viewer intake and exit")
 	flags.StringVar(&options.codexSocket, "codex-socket", codex.DefaultSocket(), "Codex App Server Unix socket")
 	flags.StringVar(&options.codexVersion, "codex-version", "", "Codex client version used by attached terminal sessions")
 	flags.StringVar(&options.gh, "gh", "gh", "GitHub CLI executable")
@@ -1127,6 +1130,23 @@ func serve(args []string) error {
 	}
 	if snajpagentNew != nil && operatorConnection != nil {
 		snajpagentNew.CheckOperator = portalweb.RequireWorkspaceOperator
+	}
+	if options.durableSnajpagentSend || options.initializeSnajpagentIntake {
+		if options.durableSnajpagentSend && options.initializeSnajpagentIntake {
+			return errors.New("initialize snajpagent intake separately from serving")
+		}
+		check := func(ctx context.Context) error {
+			return checkSnajpagentIntakeServing(ctx, *options, snajpagentNew, checkRegistration)
+		}
+		if err := check(stopContext); err != nil {
+			return err
+		}
+		if options.initializeSnajpagentIntake {
+			return initializeSnajpagentIntake(stopContext, *options, check)
+		}
+		// Startup opens and verifies the provisioned schema before enabling
+		// the dispatcher. It never invokes the explicit initializer.
+		snajpagentNew.DurableSend = true
 	}
 	installed, catalogErr := agentteams.LoadInstalled(options.packageRoot)
 	var monitorExecutable string

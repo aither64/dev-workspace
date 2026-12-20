@@ -743,6 +743,11 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 			if tc.archived {
 				marker.Tracking, archive = "archive", id("b")
 			}
+			stateRoot := t.TempDir()
+			marker.Recovery = filepath.Join(userstate.WorkspaceDirectory(stateRoot, "removed", marker.Workspace), "20261220T121101Z-child-9")
+			if err := os.MkdirAll(marker.Recovery, 0700); err != nil {
+				t.Fatal(err)
+			}
 			selectorDir := filepath.Join(marker.Recovery, "snajpagent-selectors")
 			trackingDir := filepath.Join(marker.Recovery, marker.Tracking)
 			for _, dir := range []string{selectorDir, trackingDir} {
@@ -844,8 +849,10 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 					request["plan"], receiptSchema = map[string]any{}, 8
 				}
 			}
+			epoch := removalHistoryDigest(nil, "")
 			creation := map[string]any{"schema": receiptSchema, "workspace": marker.Workspace, "receiptId": id("e"),
-				"snajpagent": identity, "request": request}
+				"deletionHistorySha256": epoch,
+				"snajpagent":            identity, "request": request}
 			selector := func(name string, value any) string { return write(filepath.Join(selectorDir, name+".json"), value) }
 			selectors := map[string]string{"creation": selector("creation", creation), "binding": selector("binding", map[string]any{})}
 			if !fork && tc.change != "missing-input" {
@@ -990,8 +997,38 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := verifyRemovedSnajpagentTracking(marker, data, info, ""); (err != nil) != (tc.change != "") {
+			if err := verifyRemovedSnajpagentTracking(marker, data, info, "", nil); (err != nil) != (tc.change != "") {
 				t.Fatalf("completed removal verify = %v", err)
+			}
+			if tc.change != "" {
+				return
+			}
+			var fields map[string]any
+			if err := json.Unmarshal(data, &fields); err != nil {
+				t.Fatal(err)
+			}
+			fields["schema"], fields["workspace"], fields["slug"] = 3, marker.Workspace, marker.Slug
+			fields["tracking"], fields["operation_id"], fields["recovery"] = marker.Tracking, marker.OperationID, marker.Recovery
+			fields["state"], fields["phase"], fields["removed_at"] = "removed", "removed", "2026-12-20T12:11:01Z"
+			proofPath := filepath.Join(marker.Recovery, "recovery.json")
+			write(proofPath, fields)
+			want := SnajpagentRemovalTarget{
+				Session:         agentbackend.SessionRef{Workspace: marker.Workspace, Slug: marker.Slug, Incarnation: id("d")},
+				LeadIncarnation: id("f"), ReceiptID: id("e"), ReceiptSHA256: selectors["creation"], DeletionEpoch: epoch,
+				NativeSession: strings.Repeat("d", 32), OwnerInstance: strings.Repeat("a", 32),
+			}
+			if ok, err := CompletedSnajpagentRemoval(stateRoot, want); err != nil || !ok {
+				t.Fatalf("exact terminal removal was held: %v", err)
+			}
+			crossed := want
+			crossed.OwnerInstance = strings.Repeat("9", 32)
+			if ok, err := CompletedSnajpagentRemoval(stateRoot, crossed); err != nil || ok {
+				t.Fatalf("crossed owner disposition = %t, %v", ok, err)
+			}
+			fields["phase"] = "prepared"
+			write(proofPath, fields)
+			if ok, err := CompletedSnajpagentRemoval(stateRoot, want); err != nil || ok {
+				t.Fatalf("interrupted removal disposition = %t, %v", ok, err)
 			}
 		})
 	}
