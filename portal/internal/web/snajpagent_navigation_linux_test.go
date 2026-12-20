@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/repository"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
@@ -220,6 +223,156 @@ func TestSnajpagentProtectedNavigationRoutes(t *testing.T) {
 	assert(api+"/file/download?artifact=note.md", "", 404, "")
 	if f.opens.Load() != 0 || f.host.inspections.Load() != 0 {
 		t.Fatal("repository or file navigation opened native history")
+	}
+}
+
+func TestSnajpagentProtectedWorktreeComparison(t *testing.T) {
+	f := newProtectedHistoryFixture(t, true, false)
+	scope := f.audience.receipt
+	_, worktree, _ := reviewWorktreeFixture(t, scope.Workspace, scope.Slug)
+	write := func(path, contents string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := filepath.Join(scope.Workspace, "work", scope.Slug, session.ManifestName)
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(manifest, strings.Replace(string(data), "repositories: []", "repositories:\n  - name: project\n    project: project\n    branch: feature", 1))
+	current := func(ctx context.Context) error { return ctx.Err() }
+	f.openMounted(t, current, current)
+	token := f.mountedLanding(t)
+	providerTestCatalog(t, new(Server), "http://127.0.0.1:1")
+	api := "/api/sessions/" + scope.Slug + "/repository-"
+	query := "?repository=" + repository.ReviewID("project")
+	capture := func(kind, grant, origin string) *protectedHistoryResponse {
+		t.Helper()
+		return protectedWorktreeComparisonRequest(t, f, api+"comparison"+query, kind, grant, origin)
+	}
+	checkRefusal := func(w *protectedHistoryResponse, status int, code string) {
+		t.Helper()
+		if w.Code != status || !strings.Contains(w.Body.String(), code) || strings.Contains(w.Body.String(), `"snapshot"`) {
+			t.Fatalf("comparison refusal = %d %s", w.Code, w.Body)
+		}
+	}
+
+	file := filepath.Join(worktree, "file")
+	write(file, "index version\n")
+	runWebGit(t, "-C", worktree, "add", "file")
+	write(file, "working version\n")
+	head := strings.TrimSpace(webGitOutput(t, "-C", worktree, "rev-parse", "HEAD"))
+
+	for _, layer := range []struct{ kind, before, after string }{
+		{"staged", "after\n", "index version\n"},
+		{"unstaged", "index version\n", "working version\n"},
+	} {
+		t.Run(layer.kind, func(t *testing.T) {
+			w := capture(layer.kind, token, f.config.BaseURL)
+			var snapshot reviewComparisonResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &snapshot); err != nil || w.Code != http.StatusOK ||
+				!snapshot.Ephemeral || snapshot.Kind != layer.kind || snapshot.SourceHead != head ||
+				!reviewToken(snapshot.Snapshot) || snapshot.Stats.Files != 1 || len(snapshot.Files) != 1 ||
+				snapshot.Files[0].Path != "file" || snapshot.Preview == nil ||
+				snapshot.Preview.Content.Before.Text != layer.before || snapshot.Preview.Content.After.Text != layer.after {
+				t.Fatalf("capture = %d %s (decode: %v)", w.Code, w.Body, err)
+			}
+			// A later edit must not change the authorized snapshot or its file.
+			write(file, "later version\n")
+			snapshotQuery := query + "&snapshot=" + snapshot.Snapshot
+			checkRefusal(f.mountedRequest(t, api+"comparison"+snapshotQuery, "", nil),
+				http.StatusNotFound, "conversation_scope_retired")
+			w = f.mountedRequest(t, api+"comparison"+snapshotQuery, token, nil)
+			var restored reviewComparisonResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &restored); err != nil || w.Code != http.StatusOK ||
+				restored.Snapshot != snapshot.Snapshot || restored.Preview == nil ||
+				restored.Preview.Content.After.Text != layer.after {
+				t.Fatalf("reopened snapshot = %d %s (decode: %v)", w.Code, w.Body, err)
+			}
+			w = f.mountedRequest(t, api+"file"+snapshotQuery+"&file="+snapshot.Files[0].ID, token, nil)
+			var content repository.ReviewContent
+			if err := json.Unmarshal(w.Body.Bytes(), &content); err != nil || w.Code != http.StatusOK ||
+				content.Before.Text != layer.before || content.After.Text != layer.after {
+				t.Fatalf("snapshot file = %d %s (decode: %v)", w.Code, w.Body, err)
+			}
+			write(file, "working version\n")
+		})
+	}
+
+	write(file, "index version\n")
+	empty := capture("unstaged", token, f.config.BaseURL)
+	var snapshot reviewComparisonResponse
+	if err := json.Unmarshal(empty.Body.Bytes(), &snapshot); err != nil || empty.Code != http.StatusOK ||
+		!reviewToken(snapshot.Snapshot) || snapshot.Files == nil || len(snapshot.Files) != 0 || snapshot.Preview != nil {
+		t.Fatalf("empty capture = %d %s (decode: %v)", empty.Code, empty.Body, err)
+	}
+	reviews := f.server.reviews()
+	reviews.mu.Lock()
+	delete(reviews.snapshots, snapshot.Snapshot) // The empty snapshot has no preview bytes.
+	reviews.mu.Unlock()
+	checkRefusal(f.mountedRequest(t, api+"comparison"+query+"&snapshot="+snapshot.Snapshot, token, nil), http.StatusConflict, "expired")
+	checkRefusal(capture("staged", strings.Repeat("a", 64), f.config.BaseURL), http.StatusNotFound, "conversation_scope_retired")
+	checkRefusal(capture("staged", token, "https://other.example.test"), http.StatusForbidden, "request origin is invalid")
+
+	catalog, state, err := f.server.providerState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Operation = &codexproviders.Operation{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		Target: "openai", CatalogDigest: catalog.Digest, Phase: "applying", Stage: "preparing", Blockers: []string{}}
+	providerPath, err := codexproviders.StatePath(scope.UserStateRoot, scope.WorkspaceName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorkerReaderJSON(t, providerPath, state)
+	if err := f.server.requireSnajpagentProviderAdmission(scope.Slug); err == nil || !strings.Contains(err.Error(), "transition is reserved") {
+		t.Fatalf("provider hold fixture: %v", err)
+	}
+	checkRefusal(capture("staged", token, f.config.BaseURL), http.StatusConflict, "navigation_unavailable")
+	if err := os.Remove(providerPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(f.config.HostProfile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), f.config.HostProfile); err != nil {
+		t.Fatal(err)
+	}
+	checkRefusal(capture("staged", token, f.config.BaseURL), http.StatusNotFound, "conversation_scope_retired")
+	if f.opens.Load() != 0 || f.host.inspections.Load() != 0 {
+		t.Fatal("repository capture opened native history")
+	}
+}
+
+func protectedWorktreeComparisonRequest(t *testing.T, f *protectedHistoryFixture, path, kind, token, origin string) *protectedHistoryResponse {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, f.config.BaseURL+path, strings.NewReader(`{"kind":"`+kind+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", origin)
+	req.Header.Set(snajpagentConversationScopeHeader, token)
+	w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+	f.server.Handler().ServeHTTP(w, req)
+	return w
+}
+
+func TestSnajpagentArchivedWorktreeComparisonRefused(t *testing.T) {
+	f := newArchiveFixture(t, "/nix/store/"+strings.Repeat("a", 32)+"-fixture")
+	writeTerminalSnajpagentArchiveFixture(t, f, true)
+	f.config.SnajpagentHistory.protected.paging = true
+	current := func(ctx context.Context) error { return ctx.Err() }
+	f.openMounted(t, current, current)
+	token := f.mountedLanding(t)
+	api := "/api/sessions/" + f.audience.receipt.Slug
+	w := protectedWorktreeComparisonRequest(t, f.protectedHistoryFixture,
+		api+"/repository-comparison?repository="+repository.ReviewID("project"), "staged", token, f.config.BaseURL)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "navigation_unavailable") || len(f.server.reviews().snapshots) != 0 {
+		t.Fatalf("archived worktree comparison = %d %s", w.Code, w.Body)
+	}
+	w = f.mountedRequest(t, api+"/details?section=repositories", token, nil)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"repositoriesHTML"`) {
+		t.Fatalf("archived repository inventory = %d %s", w.Code, w.Body)
 	}
 }
 

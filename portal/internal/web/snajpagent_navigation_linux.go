@@ -177,7 +177,7 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 		retired()
 		return true
 	}
-	if post && (s.requireCurrentHostProfileFor(slug) != nil || s.requireProviderAdmission(slug) != nil) {
+	if post && (s.requireCurrentHostProfileIdentity() != nil || s.requireSnajpagentProviderAdmission(slug) != nil) {
 		refuse(http.StatusConflict, "navigation_unavailable")
 		return true
 	}
