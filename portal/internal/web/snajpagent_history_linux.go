@@ -1382,7 +1382,7 @@ func snajpagentLandingContinuity(audience snajpagentHistoryAudience, data *pageD
 		"snajpagent-landing-continuity-v1",
 		audience.handle, audience.receiptSHA256, audience.deletionEpoch, audience.policyRevision, audience.sensitive, audience.archived,
 		data.protectedTeamContinuity, data.TeamOperatorScope, data.TeamIRCGeneration, data.CommunicationScope,
-		data.TeamIRCSaved, data.TeamIRCAutomatic, data.TeamIRCMember,
+		data.TeamIRCAutomatic,
 		data.ProtectedDirectKey, data.ProtectedOriginalPrevious, data.ProtectedPaging, data.ProtectedTurns, data.ProtectedSend, data.ProtectedMemberSend,
 		data.ProtectedLifecycle, data.ProtectedNavigation, data.ProtectedResources, data.ProtectedStop, data.ProtectedActivity,
 		data.ProtectedComposer, data.ProtectedAttachments, data.ProtectedPlan, data.ProtectedPlanGateway,
