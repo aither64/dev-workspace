@@ -623,11 +623,9 @@ func (s *Server) snajpagentTeamStatsAPI(w http.ResponseWriter, r *http.Request, 
 		http.NotFound(w, r)
 		return true
 	}
-	budget := snajpagentTeamReadTimeout
-	if peerRead {
-		budget = snajpagentPeerReadTimeout
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), budget)
+	// Scope custody, optional samples and final admission share the Team
+	// read window. Individual peer samples have their own shorter deadline.
+	ctx, cancel := context.WithTimeout(r.Context(), snajpagentTeamReadTimeout)
 	defer cancel()
 	op, err := OpenSnajpagentTeamScope(ctx, s.snajpagentTeamRequestConfig(r, summary.Slug), false, false, "", nil)
 	if err != nil {

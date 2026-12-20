@@ -1930,30 +1930,38 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
   const teamScope = "b".repeat(64), memberScope = "a".repeat(64), turn = "1".repeat(32);
   const leadThread = "2".repeat(32);
   const errors = [];
-  let leadWorking = false, noPeers = false, heldLead = null, peerReads = 0;
+  let leadState = "idle", peerState = "working", heldLead = null, heldActivity = null, peerReads = 0;
   page.on("pageerror", error => errors.push(error.message));
   await page.clock.install();
-  const state = async (threadId, working) => {
+  const state = async (threadId, currentState) => {
     const now = await page.evaluate(() => Date.now());
-    return {threadId, currentState: working ? "working" : "idle", currentTurnId: working ? turn : "",
-      observedAtMs: now, stateSinceMs: now - 1000, startedAtMs: working ? now - 1000 : 0};
+    return {threadId, currentState, currentTurnId: currentState === "idle" ? "" : turn,
+      ...(currentState === "waiting" ? {waitReason: "subagents"} : {}),
+      observedAtMs: now, stateSinceMs: now - 1000, startedAtMs: currentState === "working" ? now - 1000 : 0};
   };
   await page.route("**/thread/page**", route => route.fulfill({json: {
-    threadId: leadThread, status: leadWorking ? "active" : "idle", entries: [], hasOlder: false,
+    threadId: leadThread, status: leadState === "idle" ? "idle" : "active", entries: [], hasOlder: false,
   }}));
   await page.route("**/team-thread?**", route => route.fulfill({json: {
     member: "implementer0", transcript: {threadId: memberScope, status: "idle", entries: [], hasOlder: false},
   }}));
-  await page.route("**/activity", async route => route.fulfill({
-    json: await state(leadThread, leadWorking), headers: leadWorking ? {"X-Workspace-Stop-Frontier": turn} : {},
-  }));
+  await page.route("**/activity", async route => {
+    const held = heldActivity;
+    if (held) {
+      heldActivity = null;
+      held.started.resolve();
+      await held.release.promise;
+    }
+    await route.fulfill({json: await state(leadThread, leadState),
+      headers: leadState === "working" ? {"X-Workspace-Stop-Frontier": turn} : {}});
+  });
   await page.route("**/queue", route => route.fulfill({json: []}));
   await page.route("**/team-stats?**", async route => {
     const params = new URL(route.request().url()).searchParams;
     if (params.get("member")) {
       assert.equal(params.get("member"), "implementer0");
       assert.equal(route.request().headers()["x-workspace-conversation-scope"], memberScope);
-      return route.fulfill({json: {members: [{address: "implementer0", snapshot: await state(memberScope, false)}]}});
+      return route.fulfill({json: {members: [{address: "implementer0", snapshot: await state(memberScope, "idle")}]}});
     }
     const focused = params.get("peers");
     assert.ok(["lead", "implementer0"].includes(focused));
@@ -1964,9 +1972,9 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
     const observed = await page.evaluate(() => Date.now());
     const row = (address, state = "working", observedAtMs = observed) =>
       ({address, state: "ready", snapshot: {currentState: state, observedAtMs}});
-    const members = focused === "lead" ? noPeers ?
+    const members = focused === "lead" ? peerState === "partial" ?
       [row("implementer0", "idle"), row("implementer1", "working", observed - 45_000)] :
-      [row("implementer0"), row("implementer1")] :
+      [row("implementer0", peerState), row("implementer1", peerState)] :
       [row("lead"), row("implementer1"), row("implementer0"), row("unlisted")];
     peerReads++;
     const held = focused === "lead" ? heldLead : null;
@@ -1976,7 +1984,8 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
       await held.release.promise;
     }
     try {
-      await route.fulfill({json: {teamScope, roster: "6", focused, members}});
+      if (focused === "lead" && peerState === "denied") await route.fulfill({status: 404});
+      else await route.fulfill({json: {teamScope, roster: "6", focused, members}});
     } catch (error) {
       if (!held) throw error;
     } finally {
@@ -1994,6 +2003,15 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
   await expect(badge).toHaveText("Idle");
   assert.equal(peerReads, 1, "one aggregate on first mount");
 
+  const warm = holdNextLead();
+  await page.locator("#session-tab-team").click();
+  await page.locator("#session-tab-codex").click();
+  await warm.started.promise;
+  await expect(label).toHaveText("implementer0 working; implementer1 working");
+  await expect(badge).toHaveText("Idle");
+  warm.release.resolve();
+  await warm.finished.promise;
+
   const old = holdNextLead();
   await page.clock.fastForward(5200);
   await old.started.promise;
@@ -2004,15 +2022,49 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
   await old.finished.promise;
   await expect(label).toHaveText("lead working; implementer1 working");
 
-  noPeers = true;
+  peerState = "partial";
   await selector.selectOption("lead");
+  await expect(label).toHaveText("Team status unavailable");
+  await expect(badge).toHaveText("Idle");
+  peerState = "idle";
+  await page.clock.fastForward(5200);
   await expect(label).toHaveText("Idle");
+
+  await page.locator("#session-tab-team").click();
+  const hiddenReads = peerReads;
+  await page.clock.fastForward(40_000);
+  assert.equal(peerReads, hiddenReads, "hidden Conversation does not poll peers");
+  const resumed = {started: Promise.withResolvers(), release: Promise.withResolvers()};
+  heldActivity = resumed;
+  peerState = "working";
+  leadState = "waiting";
+  await page.locator("#session-tab-codex").click();
+  await resumed.started.promise;
+  await expect(badge).toHaveText("Connecting");
+  await expect(label).toHaveText("Loading activity…");
+  resumed.release.resolve();
+  await expect(label).toHaveText("Waiting for team (auto) · implementer0 working; implementer1 working");
+  await expect(stop).toBeDisabled();
+
+  peerState = "partial";
+  await page.clock.fastForward(5200);
+  await expect(label).toHaveText("Waiting for team (auto) · implementer1 is working");
+  await page.clock.fastForward(10_200);
+  await expect(label).toHaveText("Waiting for team (auto) · Team status unavailable");
+  peerState = "working";
+  await page.clock.fastForward(5200);
+  await expect(label).toHaveText("Waiting for team (auto) · implementer0 working; implementer1 working");
+  peerState = "denied";
+  await page.clock.fastForward(5200);
+  await expect(label).toHaveText("Waiting for team (auto) · Team status unavailable");
+
+  peerState = "idle";
   const slow = holdNextLead();
   await page.clock.fastForward(5200);
   await slow.started.promise;
-  leadWorking = true;
+  leadState = "working";
   await page.evaluate(() => dispatchEvent(new Event("focus")));
-  await page.clock.fastForward(1200);
+  await page.clock.fastForward(5000);
   await expect(badge).toHaveText("Working");
   await expect(label).toHaveText("Working");
   await expect(stop).toBeEnabled();

@@ -3891,29 +3891,51 @@
     if (!scope || !/^[1-9]\d*$/.test(roster || "") || !memberScopes.size) return null;
     const reads = createReadScope();
     const lead = {address: "lead"};
-    let rows = [], pending = null, timer = null;
+    let rows = new Map(), pending = null, timer = null, sampled = null, settled = false;
     const focus = () => selected() || lead;
     const active = () => currentScope() && panel.dataset.protectedTeam === scope && panel.dataset.protectedRoster === roster &&
       (focus() === lead || Boolean(focus().scope));
+    const peers = address => ["lead", ...memberScopes.keys()].filter(peer => peer !== address);
+    const freshSample = (row, now) => {
+      const snapshot = row?.snapshot;
+      if (row?.state !== "ready" || !snapshot || snapshot.stale ||
+          !["working", "waiting", "unclassified", "idle", "goals_active"].includes(snapshot.currentState) ||
+          snapshot.currentState === "unclassified" && snapshot.latestTurnStatus !== "inProgress" ||
+          !Number.isSafeInteger(snapshot.observedAtMs) || snapshot.observedAtMs <= 0) return null;
+      const expiresAt = Math.min(now, snapshot.observedAtMs) + 15_000;
+      return now < expiresAt ? {...row, expiresAt} : null;
+    };
     const refresh = async () => {
       if (!active() || pending || timer !== null) return;
       reads.resume();
       const selected = focus(), read = reads.begin(refreshPolicy.detailsDeadlineMs);
+      if (sampled !== selected) { sampled = selected; rows.clear(); settled = false; }
       const current = () => pending === read && read.isCurrent() && active() && focus() === selected;
       pending = read;
+      let incoming = null, withdrawn = false;
       try {
         const headers = {"X-Workspace-Team-Scope": scope};
         if (selected.scope) headers["X-Workspace-Conversation-Scope"] = selected.scope;
         const payload = await request(`${apiPath(slug, "team-stats")}?${new URLSearchParams({peers: selected.address, roster})}`, {
           signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store", headers,
         });
-        if (!current()) return;
-        rows = !read.signal.aborted && payload?.teamScope === scope && payload.roster === roster && payload.focused === selected.address &&
-          Array.isArray(payload.members) ? payload.members : [];
-      } catch {
-        if (current()) rows = [];
+        if (!read.signal.aborted && payload?.teamScope === scope && payload.roster === roster && payload.focused === selected.address &&
+          Array.isArray(payload.members)) incoming = new Map(payload.members.map(row => [row?.address, row]));
+        else if (!read.signal.aborted) withdrawn = true;
+      } catch (error) {
+        withdrawn = [401, 403, 404].includes(error.status);
       } finally {
         if (current()) {
+          const now = Date.now(), next = new Map();
+          if (!withdrawn) for (const address of peers(selected.address)) {
+            const row = incoming?.get(address), previous = rows.get(address);
+            const sample = freshSample(row, now);
+            if (sample) next.set(address, sample);
+            else if ((!row || row.state === "ready") && previous?.expiresAt > now &&
+              teamWorkPresentation([previous], selected.address, now).members.length) next.set(address, previous);
+          }
+          rows = next;
+          settled = true;
           timer = browser.setTimeout(() => { timer = null; void refresh(); }, 5000);
           onChange();
         }
@@ -3923,20 +3945,22 @@
     };
     return {
       refresh,
-      pause() {
+      pause(clear = false) {
         reads.pause();
         pending = null;
         if (timer !== null) browser.clearTimeout(timer);
         timer = null;
-        rows = [];
+        settled = false;
+        if (clear) { rows.clear(); sampled = null; }
       },
       view() {
-        const now = Date.now();
-        const present = active() ? rows.filter(row => row?.snapshot && (row.address === "lead" || memberScopes.has(row.address)) &&
-          !row.snapshot.stale && Number.isSafeInteger(row.snapshot.observedAtMs) &&
-          row.snapshot.observedAtMs > 0 && now - row.snapshot.observedAtMs <= 15_000) : [];
-        const team = teamWorkPresentation(present, focus().address, now);
-        return {...team, present: team.members.length > 0};
+        const selected = focus();
+        if (!active() || sampled !== selected) return null;
+        const now = Date.now(), present = [...rows.values()].filter(row => now < row.expiresAt);
+        const team = teamWorkPresentation(present, selected.address, now);
+        const unknown = settled && !team.members.length && present.length < peers(selected.address).length;
+        return {...team, present: team.members.length > 0 || unknown, stale: unknown,
+          expiresIn: Math.min(...present.map(row => row.expiresAt - now))};
       },
     };
   };
@@ -3946,7 +3970,7 @@
     const badge = page.getElementById("codex-status");
     if (!renderWork || !badge) return null;
     const clock = createTimingClock();
-    let snapshot = null, attached = "", timer = null, received = false;
+    let snapshot = null, attached = "", timer = null, received = false, resuming = false;
     const cancel = () => { if (timer !== null) browser.clearTimeout(timer); timer = null; };
     const render = () => {
       cancel();
@@ -3959,7 +3983,7 @@
       const active = state === "working";
       const status = state === "goals_active" ? {label: "Goals active", detail: "Goals active"} :
         available ? activityStatusPresentation(snapshot, active, {}, "Snajpagent") :
-          received ? {label: "Activity unavailable", detail: "Activity update unavailable."} :
+          received && !resuming ? {label: "Activity unavailable", detail: "Activity update unavailable."} :
             {label: "Loading activity…", detail: "Loading activity…"};
       const view = available ? activityPresentation(snapshot, tick.elapsed) : null;
       const time = active && view?.turnElapsed ? `${view.turnElapsed} this turn` :
@@ -3967,25 +3991,37 @@
       const total = view && (snapshot.coverageComplete || snapshot.coverageStartMs > 0) ?
         `Working ${view.working} · Waiting ${view.waiting} · Idle ${view.idle}` +
           (snapshot.coverageComplete ? "" : " · Partial timing") :
-        time ? "" : received ? "Timing unavailable" : "Loading timing…";
-      badge.textContent = available ? status.label : received ? "Activity unavailable" : "Connecting";
+        time ? "" : received && !resuming ? "Timing unavailable" : "Loading timing…";
+      badge.textContent = available ? status.label : received && !resuming ? "Activity unavailable" : "Connecting";
       badge.classList.toggle("active", active);
       badge.title = available && attached === "1" ? "Another client had input control at the last check." :
         available && attached === "0" ? "No other client had input control at the last check." : status.detail;
       const count = active && hasProtectedTurnCounts(snapshot) ? view.counts : "";
       const countTitle = count && snapshot[protectedTurnCounts] === "sampled" ? "Counts from the latest conversation update." : undefined;
-      const team = state === "idle" ? peerWork?.() : null;
-      const workStatus = team?.present ? activityStatusPresentation(snapshot, false, team, "Snajpagent") : status;
+      const team = ["idle", "waiting", "goals_active"].includes(state) ? peerWork?.() : null;
+      let workStatus = status;
+      if (team?.present) {
+        const projected = activityStatusPresentation(
+          state === "goals_active" ? {...snapshot, currentState: "idle"} : snapshot, false, team, "Snajpagent");
+        workStatus = state === "goals_active" ?
+          {label: `${status.label} · ${projected.label}`, detail: `${status.detail} · ${projected.detail}`} : projected;
+      }
       renderWork({status: workStatus, count, countTitle, time, total, totalTitle: available ? snapshot.coverageReason : "",
-        teamWork: team?.present});
-      if (available) timer = browser.setTimeout(render, time ? 1000 : Math.max(1, budget - age + 1));
+        teamWork: team?.present && !team.stale, waiting: state === "waiting"});
+      if (available) timer = browser.setTimeout(render, Math.min(time ? 1000 : Math.max(1, budget - age + 1),
+        team?.expiresIn ?? Infinity));
       return Boolean(available);
     };
     return {
       render,
+      resume() {
+        resuming = Boolean(snapshot);
+        render();
+      },
       show(value, controller) {
         received = true;
-        snapshot = value && ["idle", "working", "goals_active"].includes(value.currentState) &&
+        resuming = false;
+        snapshot = value && ["idle", "working", "waiting", "goals_active"].includes(value.currentState) &&
           Number.isSafeInteger(value.observedAtMs) && value.observedAtMs > 0 ? value : null;
         attached = controller;
         if (snapshot) clock.received(); else clock.failed();
@@ -3993,7 +4029,7 @@
       },
       clear() {
         cancel();
-        snapshot = null; attached = ""; received = false; clock.failed();
+        snapshot = null; attached = ""; received = resuming = false; clock.failed();
         badge.textContent = "Connecting";
         badge.classList.remove("active");
         badge.removeAttribute("title");
@@ -4499,7 +4535,7 @@
       clear();
       composer?.pause();
       stop?.clear();
-      peerActivity?.pause();
+      peerActivity?.pause(true);
       queueView?.clear(true);
       goalView?.invalidate?.();
       protectedSettings?.suspend(true);
@@ -5381,7 +5417,7 @@
           roomReads.resume();
           restoreView();
           sourceWarning();
-          if (peerActivity) activityDisplay.render();
+          activityDisplay?.resume();
           sync?.scheduleRefresh(0);
           composer?.update();
         } else {
@@ -5623,7 +5659,7 @@
       if (planDialog?.open) planDialog.close();
       composer?.pause();
       stop?.clear();
-      peerActivity?.pause();
+      peerActivity?.pause(true);
       clear();
       invalidateHistoryOffer();
       threadID = newestStatus = "";

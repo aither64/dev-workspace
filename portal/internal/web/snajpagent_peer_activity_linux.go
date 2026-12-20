@@ -17,7 +17,6 @@ import (
 )
 
 const (
-	snajpagentPeerReadTimeout   = 1200 * time.Millisecond
 	snajpagentPeerSampleTimeout = 250 * time.Millisecond
 	snajpagentPeerSampleWorkers = 4
 )
