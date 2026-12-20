@@ -1374,12 +1374,13 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
     clearTimeout() { timer = null; },
   };
   const {display, mountStop} = vm.runInNewContext(conversationWorkSource() +
+    appSection("  const scheduledWakePresentation =", "  const activityStatusPresentation =") +
     appSection("  const mountProtectedLeadActivity =", "  const mountProtectedPlan =") + `
     ({
       display: mountProtectedLeadActivity({page, browser, currentScope: () => true}),
       mountStop: client => mountProtectedStop({page, browser, client, currentScope: () => true}),
     });`, {
-    page: {getElementById: id => elements.get(id)}, browser, Date: {now: () => now},
+    page: {getElementById: id => elements.get(id)}, browser, Date: class extends Date { static now() { return now; } },
     refreshPolicy: {activityIdleMs: 30_000, activityActiveMs: 5_000, activityIdleFreshMs: 35_000, activityActiveFreshMs: 15_000},
     activityPresentation, activityStatusPresentation,
     protectedTurnCounts, AbortController, AbortSignal,
@@ -1417,6 +1418,20 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   assert.equal(showText("codex-work-elapsed"), "");
   assert.equal(summary.textContent, "");
   assert.equal(summary.hidden, true);
+
+  const sleeping = {currentState: "idle", observedAtMs: now, waitUntilMs: now + 60_000};
+  display.show(sleeping, "");
+  assert.equal(showText("codex-work-label"), "Sleeping");
+  assert.match(showText("codex-work-elapsed"), /^Wakes at /);
+  assert.equal(delay, 35_000, "a distant wake expires with the original idle observation");
+  now += delay;
+  timer();
+  assert.equal(showText("codex-work-label"), "Idle");
+  assert.equal(showText("codex-work-elapsed"), "");
+  display.show({...sleeping, observedAtMs: now, waitUntilMs: new Date(8.64e15).getTime() + 1}, "");
+  assert.equal(showText("codex-work-label"), "Idle");
+  display.show({...sleeping, observedAtMs: now, currentState: "goals_active"}, "");
+  assert.equal(showText("codex-work-label"), "Goals active");
 
   const covered = {...uncovered, currentState: "working", observedAtMs: now, startedAtMs: now - 4_000,
     coverageStartMs: now - 9_000, workingMs: 4_000, waitingMs: 2_000, idleMs: 3_000,

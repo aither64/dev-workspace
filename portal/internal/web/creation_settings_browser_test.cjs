@@ -1023,10 +1023,150 @@ async function protectedTeamStatistics(page) {
   console.log("Protected Team metrics, Conversation action, and absence of Team Room requests passed.");
 }
 
+async function protectedScheduledWake(page) {
+  page.setDefaultTimeout(5000);
+  const start = Date.parse("2026-12-31T23:59:54Z");
+  const leadScope = "a".repeat(64), teamScope = "b".repeat(64), memberScope = "c".repeat(64);
+  const threadId = "1".repeat(32), frontier = "e".repeat(64), member = "implementer0";
+  const dayEnd = start + 4_000, nextDay = start + 7_000;
+  const counters = {lead: 0, selected: 0, team: 0, peers: 0};
+  const sends = [];
+  let leadWake = nextDay, memberWake = dayEnd, working = false;
+  await page.clock.install({time: start});
+  await page.clock.pauseAt(start + 500);
+  const observation = (observedAtMs, waitUntilMs, currentState = "idle") => ({observedAtMs, currentState, waitUntilMs});
+  const now = () => page.evaluate(() => Date.now());
+  const history = (id, status) => ({threadId: id, status, entries: [], hasOlder: false, olderCursor: null});
+  await page.route("**/codex/conversations/fixture/thread/page", route =>
+    route.fulfill({json: history(threadId, "idle")}));
+  await page.route("**/api/sessions/fixture/team-thread?**", route => {
+    assert.equal(route.request().headers()["x-workspace-conversation-scope"], memberScope);
+    const transcript = history(memberScope, "unknown");
+    transcript.entries.push({itemId: `${threadId}/0`, kind: "agentMessage", text: "Fixture member ready"});
+    return route.fulfill({json: {member, transcript}});
+  });
+  await page.route("**/codex/conversations/fixture/activity", async route => {
+    assert.equal(route.request().headers()["x-workspace-conversation-scope"], leadScope);
+    counters.lead++;
+    const observed = await now();
+    return route.fulfill({json: {...observation(observed, leadWake, working ? "working" : "idle"),
+      threadId, stateSinceMs: observed - 2_000, startedAtMs: working ? observed - 1_000 : undefined}});
+  });
+  await page.route("**/api/sessions/fixture/team-stats?**", async route => {
+    const params = new URL(route.request().url()).searchParams;
+    const observed = await now();
+    const worker = observation(observed, memberWake), lead = observation(observed, leadWake, working ? "working" : "idle");
+    const row = (address, snapshot) => ({address, state: "ready", snapshot});
+    if (params.get("member") === member) {
+      assert.equal(route.request().headers()["x-workspace-conversation-scope"], memberScope);
+      counters.selected++;
+      return route.fulfill({headers: {"X-Workspace-Send-Frontier": frontier}, json: {
+        members: [row(member, {...worker, threadId: memberScope, stateSinceMs: observed - 1_000})],
+      }});
+    }
+    assert.equal(route.request().headers()["x-workspace-team-scope"], teamScope);
+    const focused = params.get("peers");
+    if (focused) {
+      counters.peers++;
+      return route.fulfill({json: {teamScope, roster: "3", focused, members: focused === "lead" ?
+        [row(member, worker)] : [row("lead", lead)]}});
+    }
+    counters.team++;
+    return route.fulfill({json: {teamScope, roster: "3", members: [
+      {address: "lead", state: "ready", observed: lead},
+      {address: member, state: "ready", observed: {...worker, idleMs: 12000, turn: "last", sent: 0, tools: 1}},
+    ]}});
+  });
+  await page.route("**/codex/conversations/fixture~implementer0/message", route => {
+    const request = route.request(), body = request.postDataJSON();
+    assert.equal(request.headers()["x-workspace-conversation-scope"], memberScope);
+    assert.equal(request.headers()["x-workspace-send-frontier"], frontier);
+    sends.push(body);
+    return route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": "event/17/input_received"}, json: {
+      clientUserMessageId: body.clientUserMessageId, turnId: "2".repeat(32), steered: false,
+    }});
+  });
+
+  const url = baseURL + "/fixture/team-wake";
+  const badge = page.locator("#codex-status"), label = page.locator("#codex-work-label");
+  const time = page.locator("#codex-work-elapsed");
+  const teamCell = (address, metric = "activity") =>
+    page.locator(`[data-team-stats="${address}"] [data-team-metric="${metric}"]`);
+  const sameDay = "Wakes at 11:59:58 PM", tomorrow = /Wakes at Jan 1, 2027.*12:00:01 AM/;
+  await page.goto(url);
+  await expect(badge).toHaveText("Sleeping");
+  await expect(time).toBeVisible();
+  await expect(time).toHaveText(tomorrow);
+  assert.match(await time.ariaSnapshot(), tomorrow);
+  await expect(label).toHaveText(`Sleeping · ${member} sleeping · ${sameDay}`);
+  const originalReads = {...counters};
+  await page.clock.runFor(3_600);
+  await expect(label).toHaveText("Sleeping");
+  assert.deepEqual(counters, originalReads, "peer wake expiration performs no read");
+
+  await page.locator("#session-tab-team").click();
+  await expect(teamCell("lead")).toHaveText(tomorrow);
+  await expect(teamCell(member)).toHaveText("Idle");
+  await expect(teamCell(member, "idle")).toHaveText("12s");
+  const originalTeamReads = counters.team;
+  await page.clock.runFor(3_000);
+  await expect(teamCell("lead")).toHaveText("Idle");
+  assert.equal(counters.team, originalTeamReads, "Team wake expiration performs no read");
+
+  leadWake = start + 20_000;
+  memberWake = start + 17_000;
+  await page.clock.fastForward(5_100);
+  await expect(teamCell(member)).toContainText("Sleeping · Wakes at");
+  await expect(teamCell(member, "sent")).toHaveText("0");
+  await page.locator(`[data-team-stats="${member}"]`).getByRole("button", {name: "Conversation"}).click();
+  await page.clock.runFor(300);
+  await expect(badge).toHaveText("Sleeping");
+  await expect(time).toHaveText(/Wakes at 12:00:11 AM/);
+  await expect(page.locator("#transcript")).toContainText("Fixture member ready");
+  const draft = page.getByRole("textbox", {name: "Message", exact: true}), send = page.locator("#message-send");
+  await draft.fill("One fixture message");
+  await expect(send).toBeEnabled();
+  await expect(send).toHaveText("Send");
+  await send.click();
+  await expect(draft).toHaveValue("");
+  assert.equal(sends.length, 1);
+  assert.match(sends[0].clientUserMessageId, /^[0-9a-f-]{36}$/);
+  assert.equal(sends[0].message, "One fixture message");
+  assert.equal(sends[0].retry, false);
+
+  await page.reload();
+  await page.clock.runFor(300);
+  await expect(badge).toHaveText("Sleeping");
+  memberWake = undefined;
+  await page.reload();
+  await page.clock.runFor(300);
+  await expect(badge).toHaveText("Idle");
+  await expect(time).toContainText("idle");
+  leadWake = await now() + 2_000;
+  await page.locator("#codex-member").selectOption("lead");
+  await page.clock.runFor(300);
+  await expect(badge).toHaveText("Sleeping");
+  const leadReads = counters.lead;
+  await page.clock.runFor(1_800);
+  await expect(badge).toHaveText("Idle");
+  assert.equal(counters.lead, leadReads, "selected wake expiration performs no read");
+  leadWake = await now() + 20_000;
+  working = true;
+  await page.reload();
+  await page.clock.runFor(300);
+  await expect(badge).toHaveText("Working");
+  await expect(time).toContainText("this turn");
+  await expect(page.locator("#codex-work")).not.toContainText("Wakes at");
+  assert.equal(sends.length, 1, "expiry, refresh and reload never repeat Send");
+  assert.ok(counters.selected > 0 && counters.lead > 0 && counters.team > 0 && counters.peers > 0);
+  console.log("Mounted selected, Team and peer wake expiry and one unchanged member Send passed.");
+}
+
 (async () => {
   const browser = await chromium.launch({headless: true, channel: "chromium"});
   try {
-    const page = await browser.newPage({ignoreHTTPSErrors: true});
+    const wakeFixture = process.argv[3] === "snajpagent-scheduled-wake";
+    const page = await browser.newPage({ignoreHTTPSErrors: true, ...(wakeFixture ? {locale: "en-US", timezoneId: "UTC"} : {})});
     if (process.argv[3] === "starting-preset") {
       page.setDefaultTimeout(7500);
       const url = baseURL + "/fixture/starting-preset";
@@ -1226,6 +1366,10 @@ async function protectedTeamStatistics(page) {
     }
     if (process.argv[3] === "snajpagent-team-statistics") {
       await protectedTeamStatistics(page);
+      return;
+    }
+    if (wakeFixture) {
+      await protectedScheduledWake(page);
       return;
     }
     if (process.argv[3] === "snajpagent-catalog") {

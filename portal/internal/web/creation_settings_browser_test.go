@@ -332,14 +332,19 @@ func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
 	s.uploadStore.MinFreeBytes = 0
 	handler := s.Handler()
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/fixture/team-room" {
+		wakeFixture := r.URL.Path == "/fixture/team-wake"
+		if r.URL.Path == "/fixture/team-room" || wakeFixture {
 			team := &teamManagementView{CanAdd: true, RosterRevision: 3, Rows: []teamMemberView{
 				{Address: "lead", State: "ready", Stats: true},
 			}}
 			for _, address := range []string{"architect0", "implementer0", "implementer1", "implementer2", "implementer3", "observer0", "reviewer0"} {
-				team.Rows = append(team.Rows, teamMemberView{
+				member := teamMemberView{
 					Address: address, State: "ready", Stats: true, ProtectedHistory: true, Scope: strings.Repeat("c", 64),
-				})
+				}
+				if wakeFixture && address == "implementer0" {
+					member.DirectKey = strings.Repeat("d", 64)
+				}
+				team.Rows = append(team.Rows, member)
 			}
 			s.render(w, "session", pageData{
 				Session:        &session.Summary{Manifest: session.Manifest{Slug: "fixture"}},
@@ -349,6 +354,8 @@ func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
 				TeamIRCGeneration: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
 				TeamOperatorScope: strings.Repeat("b", 64),
 				TeamView:          team,
+				ProtectedActivity: wakeFixture, ProtectedStop: wakeFixture,
+				ProtectedPaging: wakeFixture, ProtectedMemberSend: wakeFixture,
 			})
 			return
 		}
@@ -402,6 +409,14 @@ func TestSnajpagentFullTeamNewBrowser(t *testing.T) {
 		command := exec.CommandContext(t.Context(), "node", "creation_settings_browser_test.cjs", server.URL, "snajpagent-team-statistics")
 		if output, err := command.CombinedOutput(); err != nil {
 			t.Fatalf("Protected Team statistics browser: %v\n%s", err, output)
+		} else {
+			t.Log(string(output))
+		}
+	})
+	t.Run("scheduled-wake", func(t *testing.T) {
+		command := exec.CommandContext(t.Context(), "node", "creation_settings_browser_test.cjs", server.URL, "snajpagent-scheduled-wake")
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("Protected Team scheduled wake browser: %v\n%s", err, output)
 		} else {
 			t.Log(string(output))
 		}
