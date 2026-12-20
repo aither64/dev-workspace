@@ -847,7 +847,16 @@ func (source *journalSource) observeView(ctx context.Context, client *sessionvie
 	read func(context.Context, *sessionview.Client, sessionview.State) error,
 ) (sessionview.State, error) {
 	state, err := client.NextState(ctx)
-	if err != nil || state.Sequence == 0 || state.End == 0 ||
+	if err != nil {
+		refusal := journalRefusal(ctx)
+		// NextState uses the caller's deadline on its socket. That deadline
+		// can fire before the context's own timer records the same expiry.
+		if refusal == errJournalCustody && errors.Is(err, os.ErrDeadlineExceeded) {
+			return sessionview.State{}, context.DeadlineExceeded
+		}
+		return sessionview.State{}, refusal
+	}
+	if state.Sequence == 0 || state.End == 0 ||
 		observation == journalIdle && state.Active ||
 		observation != journalIdle && state.Active != (state.ActiveTurnID != "") ||
 		observation == journalStop && (state.ActiveGoals.Owner != client.Identity() ||
