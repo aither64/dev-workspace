@@ -2379,16 +2379,21 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
     // Chromium rounds the applied scroll offset to CSS pixels.
     assert(Math.abs(current - offset) <= 1, `Room anchor moved from ${offset} to ${current}`);
   };
+  const assertRoomLoading = async () => {
+    await expect(sourceNotice).toHaveText("Loading room messages…");
+    await expect(sourceNotice).not.toHaveClass(/warning/);
+    await expect(rows).toHaveCount(0);
+  };
   const firstRoom = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
   holdRoomRead = firstRoom;
   const firstRoomRead = roomRead(0, () => filter("Team").click());
   try {
     assert.equal((await firstRoom.ready.promise).rows.length, 10);
-    await expect(sourceNotice).toBeHidden();
-    await expect(rows).toHaveCount(0);
+    await assertRoomLoading();
   } finally { firstRoom.release.resolve(); }
   const atStart = await firstRoomRead;
   await expect(rows).toHaveCount(10);
+  await expect(sourceNotice).toBeHidden();
   await roomRead(31, () => older.click());
   await expect(rows).toHaveCount(20);
   await expect(rows.first()).toContainText("Shared content 21");
@@ -2504,23 +2509,32 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   assert.notEqual(replacement.route, atStart.route);
   await expect(rows).toHaveCount(10);
   await expect(sourceNotice).toBeHidden();
+  await roomRead(51, () => older.click());
+  await expect(rows).toHaveCount(20);
+  const recoveryOffset = await captureAnchor(13);
   // Reproduce joined status followed by the installed generic 409. Hold
-  // the fresh signed read long enough to check the intermediate UI.
+  // the fresh signed Newest after a refused Older to check the intermediate UI.
   genericRoomRefusals = 1;
   const recovering = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
   holdRoomRead = recovering;
   const recoveryStart = irc.length;
-  const recoveredRead = roomRead(0, refreshRoom);
+  const recoveredRead = roomRead(0, () => older.click());
   try {
     assert.equal((await recovering.ready.promise).rows.length, 10);
     assert.deepEqual(irc.slice(recoveryStart).map(input => input.action), ["irc-status", "irc-read", "irc-status", "irc-read"]);
     assert.equal(irc[recoveryStart + 1].irc.route, irc[recoveryStart + 3].irc.route);
+    assert.deepEqual(irc.slice(recoveryStart).filter(input => input.action === "irc-read").map(input => input.irc.before), [41, 0]);
     await expect(sourceNotice).toBeHidden();
-    await expect(rows).toHaveCount(0);
-    await expect(older).toBeHidden();
+    await expect(roomMessages).toHaveCount(20);
+    await expect(roomMessages.first()).toHaveAttribute("inert", "");
+    await expect(older).toBeVisible();
+    await expect(older).toBeDisabled();
+    await assertAnchor(recoveryOffset);
   } finally { recovering.release.resolve(); }
   await recoveredRead;
   await expect(rows).toHaveCount(10);
+  await expect(roomMessages.first()).not.toHaveAttribute("inert", "");
+  await expect(older).toBeEnabled();
   await expect(sourceNotice).toBeHidden();
 
   roomMode = "denied";
@@ -2588,6 +2602,69 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", {persisted: true})));
   await expect(rows).toHaveCount(0);
   await expect(send).toBeDisabled();
+
+  // Use a fresh document for the cold two-race case and let the existing
+  // visible refresh schedule fetch the signed page without another action.
+  deny = false;
+  roomSequence = 40;
+  await page.reload();
+  await expect(page.locator("#team")).toHaveAttribute("data-protected-team", teamScope);
+  await expect(rows).toHaveCount(entries.length);
+  await sourceNotice.evaluate(node => {
+    window.roomWarnings = 0;
+    new MutationObserver(() => {
+      if (!node.hidden && node.classList.contains("warning")) window.roomWarnings++;
+    }).observe(node, {attributes: true, childList: true});
+  });
+  const coldStart = irc.length;
+  roomRaces = 2;
+  const firstColdRoom = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
+  const secondRoom = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
+  holdRoomRead = firstColdRoom;
+  const staleColdReads = [];
+  const recordColdRead = response => {
+    if (response.url().endsWith("/team") && response.status() === 409) staleColdReads.push(response);
+  };
+  page.on("response", recordColdRead);
+  try {
+    await filter("Team").click();
+    await expect.poll(() => irc.length).toBe(coldStart + 2);
+    assert.deepEqual(await firstColdRoom.ready.promise, staleRoom);
+    await assertRoomLoading();
+    holdRoomRead = secondRoom;
+    firstColdRoom.release.resolve();
+    await expect.poll(() => irc.length).toBe(coldStart + 4);
+    assert.deepEqual(await secondRoom.ready.promise, staleRoom);
+    await assertRoomLoading();
+    secondRoom.release.resolve();
+    await expect.poll(() => staleColdReads.length).toBe(2);
+    await staleColdReads[1].finished();
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    await assertRoomLoading();
+  } finally {
+    firstColdRoom.release.resolve();
+    secondRoom.release.resolve();
+    page.off("response", recordColdRead);
+  }
+  assert.deepEqual(irc.slice(coldStart).map(input => input.action), ["irc-status", "irc-read", "irc-status", "irc-read"]);
+  const ordinaryRoom = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
+  holdRoomRead = ordinaryRoom;
+  const resumed = roomRead(0, () => {});
+  try {
+    await page.clock.runFor(65_000);
+    await expect.poll(() => irc.length).toBe(coldStart + 6);
+    assert.equal((await ordinaryRoom.ready.promise).rows.length, 10);
+    await assertRoomLoading();
+  } finally { ordinaryRoom.release.resolve(); }
+  const resumedRoom = await resumed;
+  assert.deepEqual(irc.slice(coldStart).map(input => input.action),
+    ["irc-status", "irc-read", "irc-status", "irc-read", "irc-status", "irc-read"]);
+  assert.deepEqual(irc.slice(coldStart).filter(input => input.action === "irc-read")
+    .map(input => [input.irc.route, input.irc.before]), Array.from({length: 3}, () => [resumedRoom.route, 0]));
+  await expect(rows).toHaveCount(10);
+  await expect(sourceNotice).toBeHidden();
+  assert.equal(await roomMessages.evaluateAll(nodes => new Set(nodes.map(node => node.dataset.transcriptEntryKey)).size), 10);
+  assert.equal(await page.evaluate(() => window.roomWarnings), 0);
   assert.deepEqual(errors, []);
   console.log("Mounted section/BFCache/visibility retention and scoped transcript filters passed");
 }
