@@ -158,6 +158,8 @@ func (services *SnajpagentNewServices) wholeForkWriter() *SnajpagentPairedWriter
 type SnajpagentPairedWriter struct {
 	PackageRoot string
 	Check       func(context.Context) error
+	// AllowsDirectReadmission is qualified by the exact installed native writer.
+	AllowsDirectReadmission bool
 	// Fresh validates intake and returns the release function for its serving lock.
 	Fresh func(context.Context) (release func(), err error)
 	// CheckFileContinuity revalidates the retained pair and its writer's file

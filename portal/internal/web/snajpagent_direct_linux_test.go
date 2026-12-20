@@ -2791,9 +2791,31 @@ func TestSnajpagentProtectedSendHTTPLookupRenewal(t *testing.T) {
 }
 
 func TestSnajpagentProtectedDirectHTTPResumesUnissued(t *testing.T) {
+	testSnajpagentProtectedDirectHTTPResumes(t, false)
+}
+
+func TestSnajpagentProtectedDirectHTTPReadmitsIssuedEmptyH(t *testing.T) {
+	testSnajpagentProtectedDirectHTTPResumes(t, true)
+}
+
+func testSnajpagentProtectedDirectHTTPResumes(t *testing.T, issued bool) {
+	t.Helper()
 	f := newProtectedDirectHTTPFixture(t, true)
 	f.reopenPaired(t, GatewayTurnsWrite)
 	enableSnajpagentSendLookupRenewal(f, true)
+	writer := f.server.config.SnajpagentNew.PreviousPrimaryWriter
+	writer.AllowsDirectReadmission = issued
+	var statusReads atomic.Int32
+	var attached bool
+	var statusErr error
+	f.native.readAttached = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (bool, error) {
+		if owner != f.host.owner || executable != filepath.Join(f.config.PackageRoot, "bin", "snajpagent") ||
+			filepath.Base(dotdir) != "dotdir" || !strings.HasPrefix(group, "/system.slice/workspace-snajpagent-session@") {
+			return false, errors.New("wrong owner in recovery status")
+		}
+		statusReads.Add(1)
+		return attached, statusErr
+	}
 	land := func() string {
 		t.Helper()
 		w := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
@@ -2816,7 +2838,7 @@ func TestSnajpagentProtectedDirectHTTPResumesUnissued(t *testing.T) {
 		checks := 0
 		proof.observe = func(ctx context.Context) (sessionview.State, error) {
 			checks++
-			if checks == 2 {
+			if checks == 2 && !issued || checks == 3 && issued {
 				return sessionview.State{}, sessionlaunch.ErrHeld
 			}
 			return observe(ctx)
@@ -2838,6 +2860,12 @@ func TestSnajpagentProtectedDirectHTTPResumesUnissued(t *testing.T) {
 		if err := w.reply(initialInputFrame{"type": "result", "id": id, "status": "unknown"}); err != nil {
 			return err
 		}
+		if issued {
+			wire.claim.RequestID = id
+			if err := wire.lookupMiss(w); err != nil {
+				return err
+			}
+		}
 		return w.closed()
 	}
 	first := f.post(t, scope, savedOffer, directHTTPBody(false), nil, nil)
@@ -2848,9 +2876,9 @@ func TestSnajpagentProtectedDirectHTTPResumesUnissued(t *testing.T) {
 	var saved inputdelivery.ManagedAttempt
 	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
 		row, err := store.Load(t.Context(), wire.key())
-		if err != nil || row.Claim == nil || row.InputIssued || row.Retired || row.Intent.Selection != savedOffer ||
+		if err != nil || row.Claim == nil || row.InputIssued != issued || row.Retired || row.Intent.Selection != savedOffer ||
 			row.InputProof.State != "" {
-			return fmt.Errorf("original did not retain an unissued claim: %v", err)
+			return fmt.Errorf("original did not retain the interrupted claim: %v", err)
 		}
 		saved = row
 		return nil
@@ -2865,6 +2893,13 @@ func TestSnajpagentProtectedDirectHTTPResumesUnissued(t *testing.T) {
 
 	mark := func(req *http.Request) { req.Header.Set(snajpagentSendRenewalHeader, "1") }
 	connections, pins := f.connects.Load(), f.pins.Load()
+	wire.claim.RequestID = saved.Claim.RequestID
+	passive := func(w *initialInputWirePeer) error {
+		if err := wire.lookupMiss(w); err != nil {
+			return err
+		}
+		return w.closed()
+	}
 	for _, tc := range []struct {
 		name, offer, body string
 		marker            bool
@@ -2878,22 +2913,77 @@ func TestSnajpagentProtectedDirectHTTPResumesUnissued(t *testing.T) {
 			if tc.marker {
 				setMarker = mark
 			}
+			if issued && tc.body == directHTTPBody(true) && tc.offer == savedOffer {
+				f.peer = passive
+			}
 			got := f.post(t, newScope, tc.offer, tc.body, setMarker, nil)
+			if f.connects.Load() != connections {
+				awaitInitialInputPeer(t, f.done)
+				connections = f.connects.Load()
+			}
 			if got.Code != http.StatusConflict || got.Header().Get(snajpagentSendRenewalHeader) != "" {
 				t.Fatalf("unproved retry escaped hold: %d", got.Code)
 			}
 		})
 	}
-	// A renewal hint is valid while active, but must keep this key pinned
-	// to Direct. No controller or journal pin can be acquired on lookup.
-	f.activeAtPin.Store(true)
-	lookup := f.post(t, newScope, savedOffer, directHTTPBody(true), mark, nil)
-	if lookup.Code != http.StatusServiceUnavailable || lookup.Header().Get(snajpagentSendRenewalHeader) != "direct" ||
-		!strings.Contains(lookup.Body.String(), "message_not_sent") || !strings.Contains(lookup.Body.String(), `"retryable":true`) ||
-		f.connects.Load() != connections || f.pins.Load() != pins {
-		t.Fatalf("lookup did not return a passive renewal: %d", lookup.Code)
+	if statusReads.Load() != 0 {
+		t.Fatal("ineligible lookup sampled STATUS")
 	}
-	f.activeAtPin.Store(false)
+	if issued {
+		for _, name := range []string{"different writer", "attached", "status timeout", "detached"} {
+			t.Run(name, func(t *testing.T) {
+				writer.AllowsDirectReadmission = name != "different writer"
+				attached = name == "attached"
+				statusErr = nil
+				if name == "status timeout" {
+					statusErr = context.DeadlineExceeded
+				}
+				prior := statusReads.Load()
+				f.peer = func(w *initialInputWirePeer) error {
+					if err := w.expect(initialInputFrame{"type": "receipt", "id": wire.claim.RequestID}); err != nil {
+						return err
+					}
+					want := prior + 1
+					if name == "different writer" {
+						want = prior
+					}
+					if statusReads.Load() != want {
+						return errors.New("receipt requested before required STATUS sample")
+					}
+					if err := w.reply(initialInputFrame{"type": "result", "id": wire.claim.RequestID, "status": "unknown"}); err != nil {
+						return err
+					}
+					return w.closed()
+				}
+				got := f.post(t, newScope, savedOffer, directHTTPBody(true), mark, nil)
+				awaitInitialInputPeer(t, f.done)
+				if name == "detached" {
+					if got.Code != http.StatusServiceUnavailable || got.Header().Get(snajpagentSendRenewalHeader) != "direct" ||
+						!strings.Contains(got.Body.String(), "message_not_sent") || !strings.Contains(got.Body.String(), `"retryable":true`) {
+						t.Fatalf("H detached lookup did not prove renewal: %d", got.Code)
+					}
+				} else if got.Code != http.StatusConflict || got.Header().Get(snajpagentSendRenewalHeader) != "" {
+					t.Fatalf("H lookup without ordered proof escaped hold: %d", got.Code)
+				}
+			})
+		}
+		connections = f.connects.Load()
+	}
+	if !issued {
+		// The lookup keeps this key pinned to Direct even while the lead
+		// is active. It cannot acquire a controller or a journal pin.
+		f.activeAtPin.Store(true)
+		lookup := f.post(t, newScope, savedOffer, directHTTPBody(true), mark, nil)
+		if lookup.Code != http.StatusServiceUnavailable || lookup.Header().Get(snajpagentSendRenewalHeader) != "direct" ||
+			!strings.Contains(lookup.Body.String(), "message_not_sent") || !strings.Contains(lookup.Body.String(), `"retryable":true`) ||
+			f.connects.Load() != connections {
+			t.Fatalf("lookup did not return a passive renewal: %d", lookup.Code)
+		}
+		f.activeAtPin.Store(false)
+	}
+	if f.pins.Load() != pins {
+		t.Fatal("passive recovery acquired a journal pin for dispatch")
+	}
 	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
 		row, err := store.Load(t.Context(), wire.key())
 		if err != nil || !reflect.DeepEqual(row, saved) {
@@ -2902,17 +2992,56 @@ func TestSnajpagentProtectedDirectHTTPResumesUnissued(t *testing.T) {
 		return nil
 	})
 
-	wire.claim.RequestID = saved.Claim.RequestID
 	const nextGeneration = directFixtureGeneration + 1
-	var inputs atomic.Int32
-	f.peer = func(w *initialInputWirePeer) error {
+	bind := func(w *initialInputWirePeer, generation uint64) error {
 		if err := w.exchange(initialInputFrame{"type": "reserve"},
-			initialInputFrame{"type": "reserved", "generation": nextGeneration}); err != nil {
+			initialInputFrame{"type": "reserved", "generation": generation}); err != nil {
 			return err
 		}
-		if err := w.exchange(initialInputFrame{"type": "commit", "generation": nextGeneration},
-			initialInputFrame{"type": "bound", "generation": nextGeneration, "unrouted_drafts": true}); err != nil {
+		return w.exchange(initialInputFrame{"type": "commit", "generation": generation},
+			initialInputFrame{"type": "bound", "generation": generation, "unrouted_drafts": true})
+	}
+	if issued {
+		t.Run("same controller generation", func(t *testing.T) {
+			f.peer = func(w *initialInputWirePeer) error {
+				if err := bind(w, directFixtureGeneration); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			got := f.post(t, newScope, newOffer, directHTTPBody(false), nil, nil)
+			awaitInitialInputPeer(t, f.done)
+			if got.Code != http.StatusConflict {
+				t.Fatalf("fresh POST used old generation: %d", got.Code)
+			}
+		})
+		t.Run("old input admitted", func(t *testing.T) {
+			f.peer = func(w *initialInputWirePeer) error {
+				if err := bind(w, nextGeneration); err != nil {
+					return err
+				}
+				pending := wire.reply(sessionview.Pending, 0, "")
+				if err := w.exchange(initialInputFrame{"type": "receipt", "id": wire.claim.RequestID}, pending); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			got := f.post(t, newScope, newOffer, directHTTPBody(false), nil, nil)
+			awaitInitialInputPeer(t, f.done)
+			if got.Code != http.StatusConflict {
+				t.Fatalf("fresh POST readmitted a scoped old receipt: %d", got.Code)
+			}
+		})
+	}
+	var inputs atomic.Int32
+	f.peer = func(w *initialInputWirePeer) error {
+		if err := bind(w, nextGeneration); err != nil {
 			return err
+		}
+		if issued {
+			if err := wire.lookupMiss(w); err != nil {
+				return err
+			}
 		}
 		for range 2 {
 			if err := wire.lookupMiss(w); err != nil {
@@ -2934,7 +3063,8 @@ func TestSnajpagentProtectedDirectHTTPResumesUnissued(t *testing.T) {
 	}
 	resumed := f.post(t, newScope, newOffer, directHTTPBody(false), nil, nil)
 	awaitInitialInputPeer(t, f.done)
-	if resumed.Code != http.StatusAccepted || !strings.Contains(resumed.Body.String(), directHTTPBrowserID) || inputs.Load() != 1 {
+	if resumed.Code != http.StatusAccepted || !strings.Contains(resumed.Body.String(), directHTTPBrowserID) ||
+		resumed.Header().Get(snajpagentInputEventHeader) != fmt.Sprintf("event/%d/input_received", wire.intent.Frontier.Sequence+1) || inputs.Load() != 1 {
 		t.Fatalf("original Direct did not issue once: %d, inputs=%d", resumed.Code, inputs.Load())
 	}
 	f.withStore(t, func(store *inputdelivery.ManagedStore) error {

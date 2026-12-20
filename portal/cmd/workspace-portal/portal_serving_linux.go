@@ -429,15 +429,20 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 		}
 		selection.pairedWriter = native
 	}
-	pair := &portalweb.SnajpagentPairedWriter{PackageRoot: app, Check: check, CheckFileContinuity: func(ctx context.Context) error {
-		if err := check(ctx); err != nil {
-			return err
-		}
-		if supported, err := supervisor.ReadNativeFileContinuityMarker(app); err != nil || !supported {
-			return errPortalServingSelection
-		}
-		return ctx.Err()
-	}}
+	pair := &portalweb.SnajpagentPairedWriter{
+		PackageRoot:             app,
+		Check:                   check,
+		AllowsDirectReadmission: (primary || previous) && allowsSnajpagentDirectReadmission(native),
+		CheckFileContinuity: func(ctx context.Context) error {
+			if err := check(ctx); err != nil {
+				return err
+			}
+			if supported, err := supervisor.ReadNativeFileContinuityMarker(app); err != nil || !supported {
+				return errPortalServingSelection
+			}
+			return ctx.Err()
+		},
+	}
 	if packages := selection.intakePackages(app); len(packages) != 0 {
 		servingDir := filepath.Join(paths.UserStateRoot, "portal-serving")
 		servingLock := filepath.Join(servingDir, authority.WorkspaceName+".lock")
@@ -450,6 +455,22 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 		}
 	}
 	return pair, nil
+}
+
+// H (971f0d54) retains every admitted Direct receipt for one native
+// instance and fences frames from superseded controllers. Match the ELF
+// pinned for this revision in nix/workspace-portal.nix. The paired writer's
+// check continues to attest this immutable executable path during use.
+func allowsSnajpagentDirectReadmission(native string) bool {
+	const hWriterSHA256 = "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1"
+	file, err := os.Open(native)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	digest := sha256.New()
+	_, err = io.Copy(digest, file)
+	return err == nil && fmt.Sprintf("%x", digest.Sum(nil)) == hWriterSHA256
 }
 
 type pairedWriterIntake struct {

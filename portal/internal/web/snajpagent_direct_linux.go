@@ -83,6 +83,7 @@ type snajpagentDirectAccess struct {
 	reservedLookup *bool
 	resumeCheck    func(context.Context) error
 	openPassive    func(context.Context, sessionlaunch.LeadCustody) (*sessionview.Client, func(context.Context) error, error)
+	readAttached   func(context.Context, sessionlaunch.LeadCustody) (bool, error)
 	ordinaryEvent  func(string)
 	inputEvent     *string
 	recoverIssued  func(context.Context, snajpagentDirectDelivery, inputdelivery.ManagedAttempt, error) (backend.SendResult, error)
@@ -194,7 +195,7 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		intent: intent, key: key, access: access, uploads: s.uploadStore, admission: admission, store: store, checkRead: checkRead,
 	}
 	if !missing && !row.Retired && !row.InputIssued && access.resumeCheck != nil {
-		if err := delivery.proveUnissued(ctx, scope, read, row, issue != nil); err != nil {
+		if err := delivery.proveReservation(ctx, scope, read, row, issue != nil); err != nil {
 			return result, err
 		}
 		if issue == nil {
@@ -205,10 +206,9 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 			}
 			return backend.SendResult{Outcome: backend.NotSubmitted, Retryable: true}, nil
 		}
-		if issue.RequestID != "" && issue.RequestID != row.Claim.RequestID {
-			return result, sessionlaunch.ErrConflict
-		}
-		issue.RequestID = row.Claim.RequestID
+		delivery.reserved = &row
+	} else if !missing && issue != nil && delivery.mayReissue(row) &&
+		delivery.proveReservation(ctx, scope, read, row, true) == nil {
 		delivery.reserved = &row
 	} else if !missing {
 		if issue == nil && intent.Files != nil {
@@ -218,6 +218,12 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 			delivery.intent.Text = row.Intent.Wire
 		}
 		return s.recoverSnajpagentDirect(ctx, scope, read, delivery, row, issue)
+	}
+	if delivery.reserved != nil {
+		if issue.RequestID != "" && issue.RequestID != row.Claim.RequestID {
+			return result, sessionlaunch.ErrConflict
+		}
+		issue.RequestID = row.Claim.RequestID
 	}
 
 	// Both scoped keys just missed under destination exclusion. This
@@ -393,8 +399,10 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 			check := issue.selection
 			issue.selection = func(ctx context.Context, fresh snajpagentDirectIntent, snapshot ownerlaunch.JournalSnapshot, state sessionview.State) error {
 				var saved snajpagentDirectIntentDetail
-				if json.Unmarshal(delivery.reserved.Intent.Detail, &saved) != nil ||
-					fresh.ProtectedDirectRevision != saved.ProtectedDirectRevision {
+				prior := delivery.reserved
+				if json.Unmarshal(prior.Intent.Detail, &saved) != nil ||
+					fresh.ProtectedDirectRevision != saved.ProtectedDirectRevision ||
+					prior.InputIssued && fresh.Frontier != sessionview.DirectWatermark(prior.Intent.Frontier) {
 					return sessionlaunch.ErrHeld
 				}
 				return check(ctx, fresh, snapshot, state)
@@ -409,7 +417,9 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 				prior := delivery.reserved.Intent.Frontier
 				bound := settled.FinalIdle
 				equal := prior.Sequence == bound.Sequence && prior.End == bound.End && prior.SHA256 == bound.SHA256
-				if !equal && (prior.Sequence <= bound.Sequence || prior.End <= bound.End) {
+				// For an already issued row, a barrier at the same cut
+				// cannot establish that the saved offer included it.
+				if (!equal || delivery.reserved.InputIssued) && (prior.Sequence <= bound.Sequence || prior.End <= bound.End) {
 					return sessionlaunch.ErrHeld
 				}
 			}
@@ -734,6 +744,18 @@ func (s *Server) snajpagentSendRenewalWriter(lead *snajpagentHistoryLead) bool {
 		installed.isPrimaryPairedWriter(app) && !installed.isRetainedPairedWriter(app)
 }
 
+func (installed *SnajpagentNewServices) allowsDirectReadmission(app string) bool {
+	if installed == nil || app == "" {
+		return false
+	}
+	for _, writer := range []*SnajpagentPairedWriter{installed.PairedWriter, installed.PreviousPrimaryWriter} {
+		if writer != nil && writer.PackageRoot == app && writer.AllowsDirectReadmission {
+			return true
+		}
+	}
+	return false
+}
+
 func (op *snajpagentWebDirect) wantsSendLookupRenewal(ctx context.Context, id, text string) bool {
 	requested, _ := ctx.Value(snajpagentWebSendLookupRenewalKey{}).(bool)
 	return requested && op.allowsSendRenewal(id, text)
@@ -899,12 +921,31 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 	renewLookup := request.Retry && !isPlan && files == nil &&
 		op.wantsSendLookupRenewal(ctx, request.ClientUserMessageID, request.Message)
 	var resumeCheck func(context.Context) error
+	var readAttached func(context.Context, sessionlaunch.LeadCustody) (bool, error)
 	if renewLookup || issue != nil && issue.allowRenewal && files == nil {
 		resumeCheck = func(ctx context.Context) error {
 			if err := installed.CheckOperator(ctx); err != nil {
 				return err
 			}
 			return op.checkAction(ctx)
+		}
+		if installed.allowsDirectReadmission(lead.Spec.Descriptor.AppStorePath) {
+			readAttached = func(ctx context.Context, custody sessionlaunch.LeadCustody) (bool, error) {
+				// Leave time for the SV/1 lookup when the SA/5 status
+				// socket does not answer.
+				ctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+				defer cancel()
+				group, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
+				if err != nil {
+					return false, err
+				}
+				read := services.direct.readAttached
+				if read == nil {
+					read = ownerlaunch.ReadControllerAttached
+				}
+				dotdir, executable := snajpagentStopPaths(custody)
+				return read(ctx, dotdir, executable, custody.Owner, group)
+			}
 		}
 	}
 	var recoverIssued func(context.Context, snajpagentDirectDelivery, inputdelivery.ManagedAttempt, error) (backend.SendResult, error)
@@ -925,6 +966,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		renewLookup:    renewLookup,
 		reservedLookup: &op.reservedLookup,
 		resumeCheck:    resumeCheck,
+		readAttached:   readAttached,
 		recoverIssued:  recoverIssued,
 		ordinaryEvent:  func(event string) { op.ordinaryEvent = event },
 		inputEvent:     &op.inputEvent,
@@ -1095,13 +1137,19 @@ func (d snajpagentDirectDelivery) reservation(id string, generation uint64) inpu
 	}
 }
 
-// proveUnissued joins a saved plain Direct to its current mounted owner. A
+func (d snajpagentDirectDelivery) mayReissue(row inputdelivery.ManagedAttempt) bool {
+	return !row.Retired && row.InputIssued && reflect.DeepEqual(row.InputProof, inputdelivery.ManagedInputProof{}) &&
+		d.access.readAttached != nil && d.access.resumeCheck != nil
+}
+
+// proveReservation joins a saved plain Direct to its current mounted owner. A
 // fresh POST proves its new selector separately against the live pin.
-func (d snajpagentDirectDelivery) proveUnissued(ctx context.Context, scope SnajpagentReceiptScope, read SnajpagentReceiptAdmit,
+func (d snajpagentDirectDelivery) proveReservation(ctx context.Context, scope SnajpagentReceiptScope, read SnajpagentReceiptAdmit,
 	row inputdelivery.ManagedAttempt, fresh bool,
 ) error {
-	if d.access.destination == nil || d.access.Provision.StoreVersion != 2 || row.Claim == nil || row.Retired || row.InputIssued ||
-		row.InputProof.State != "" || row.Key != d.key || row.Key.Member != "lead" || d.intent.Ordinary || d.intent.Files != nil || d.intent.PlanContext != "" {
+	if d.access.destination == nil || d.access.Provision.StoreVersion != 2 || row.Claim == nil || row.Retired ||
+		row.InputIssued && !d.mayReissue(row) || row.Key != d.key || row.Key.Member != "lead" ||
+		d.intent.Ordinary || d.intent.Files != nil || d.intent.PrivateInput != nil || d.intent.PlanContext != "" {
 		return sessionlaunch.ErrHeld
 	}
 	var detail snajpagentDirectIntentDetail
@@ -1115,7 +1163,9 @@ func (d snajpagentDirectDelivery) proveUnissued(ctx context.Context, scope Snajp
 	if fresh {
 		original.intent.Selection = row.Intent.Selection
 	}
-	if !reflect.DeepEqual(row, original.reservation(row.Claim.RequestID, row.Intent.ControllerGeneration)) {
+	canonical := original.reservation(row.Claim.RequestID, row.Intent.ControllerGeneration)
+	canonical.InputIssued = row.InputIssued
+	if !reflect.DeepEqual(row, canonical) {
 		return sessionlaunch.ErrConflict
 	}
 	indexed, err := d.store.Claimed(ctx, *row.Claim)
@@ -1168,6 +1218,24 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 ) (backend.SendResult, error) {
 	held := backend.SendResult{Outcome: backend.Unknown}
 	row := d.reservation(issue.RequestID, live.controller.Generation)
+	if prior := d.reserved; prior != nil && prior.InputIssued {
+		if live.controller.Generation <= prior.Intent.ControllerGeneration {
+			return held, sessionlaunch.ErrHeld
+		}
+		// Once the newer exclusive controller is bound to this instance,
+		// the old controller can no longer admit any buffered frame. Check
+		// its exact tuple before checking and committing the replacement.
+		_, _, oldRequest, err := d.bind(*prior)
+		if err != nil {
+			return held, err
+		}
+		if err := live.admit(ctx, oldRequest); err != nil {
+			return held, err
+		}
+		row = *prior
+		row.Intent.ControllerGeneration = live.controller.Generation
+		row.Intent.Selection = d.intent.Selection
+	}
 	adapter, identity, request, err := d.bind(row)
 	if err != nil {
 		return held, err
@@ -1400,6 +1468,26 @@ func (s *Server) recoverSnajpagentDirect(ctx context.Context, scope SnajpagentRe
 	if err != nil {
 		return held, err
 	}
+	if issue == nil && d.access.renewLookup && d.mayReissue(row) && d.proveReservation(ctx, scope, read, row, false) == nil {
+		status := func(ctx context.Context) (bool, error) { return d.access.readAttached(ctx, custody) }
+		observation, absent, err := adapter.LookupClientBeforeAdmission(ctx, identity, d.access.Client, status, d.recheck)
+		if err != nil {
+			return held, err
+		}
+		if absent {
+			if err := d.access.resumeCheck(ctx); err != nil {
+				return held, err
+			}
+			if err := d.recheck(ctx); err != nil {
+				return held, err
+			}
+			if d.access.reservedLookup != nil {
+				*d.access.reservedLookup = true
+			}
+			return backend.SendResult{Outcome: backend.NotSubmitted, Retryable: true}, nil
+		}
+		return d.retain(ctx, &row, request, saved, observation)
+	}
 	observation, err := adapter.LookupClient(ctx, identity, d.access.Client, saved, d.recheck)
 	if err != nil {
 		return held, err
@@ -1474,7 +1562,9 @@ func (d snajpagentDirectDelivery) save(ctx context.Context, prior *inputdelivery
 	}
 	var won bool
 	var err error
-	if d.reserved != nil && prior == d.reserved {
+	if d.reserved != nil && prior == d.reserved && prior.InputIssued {
+		won, err = d.store.ReissueUnadmittedDirect(ctx, *prior, next, admit)
+	} else if d.reserved != nil && prior == d.reserved {
 		won, err = d.store.IssueReservedDirect(ctx, *prior, next, admit)
 	} else {
 		won, err = d.store.CAS(ctx, prior, next, admit)

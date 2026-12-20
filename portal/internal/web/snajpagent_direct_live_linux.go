@@ -86,9 +86,10 @@ type snajpagentDirectPin struct {
 }
 
 type snajpagentDirectNative struct {
-	pin         func(context.Context, string, string, ownerlaunch.Owner, string) (snajpagentDirectPin, error)
-	connect     func(context.Context, string, string, ownerlaunch.Owner, string) (*sessionview.Client, func(context.Context) error, error)
-	futureTimer func(context.Context, snajpagentDirectPin, *inputdelivery.ManagedStore) (time.Time, error)
+	pin          func(context.Context, string, string, ownerlaunch.Owner, string) (snajpagentDirectPin, error)
+	connect      func(context.Context, string, string, ownerlaunch.Owner, string) (*sessionview.Client, func(context.Context) error, error)
+	futureTimer  func(context.Context, snajpagentDirectPin, *inputdelivery.ManagedStore) (time.Time, error)
+	readAttached func(context.Context, string, string, ownerlaunch.Owner, string) (bool, error)
 }
 
 func openSnajpagentDirectPin(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
