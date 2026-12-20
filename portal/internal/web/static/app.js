@@ -1071,6 +1071,102 @@
     const top = container.getBoundingClientRect?.().top;
     return Number.isFinite(top) ? Array.from(rows).find(row => row.getBoundingClientRect?.().bottom > top) : null;
   };
+  const mountProtectedTranscriptViewport = ({page, browser, transcript, entries, queuePanel, newOutput, getView, current, onIntent}) => {
+    let inputUntil = 0, touchY = null, scrollbar = null;
+    const active = () => current() && transcript.clientHeight > 0;
+    const rows = () => [...entries.children].filter(row => row.dataset.transcriptEntryKey);
+    const resetInput = () => { inputUntil = 0; touchY = null; scrollbar = null; };
+    const remember = () => {
+      if (!active()) return;
+      const view = getView();
+      const row = !view.follows && firstVisibleTranscriptRow(transcript, rows());
+      view.top = transcript.scrollTop;
+      view.anchor = row ? {key: row.dataset.transcriptEntryKey,
+        offset: row.getBoundingClientRect().top - transcript.getBoundingClientRect().top} : null;
+    };
+    const position = top => {
+      if (!active()) return;
+      transcript.scrollTop = top;
+      getView().top = transcript.scrollTop;
+    };
+    const follow = () => position(transcript.scrollHeight);
+    const restore = () => {
+      if (!active()) return;
+      const view = getView();
+      if (view.follows) { follow(); return; }
+      const row = view.anchor && rows().find(row => row.dataset.transcriptEntryKey === view.anchor.key);
+      if (row) position(transcript.scrollTop + row.getBoundingClientRect().top -
+        transcript.getBoundingClientRect().top - view.anchor.offset);
+      else { position(view.top); remember(); }
+    };
+    const pauseFollowing = () => {
+      if (!active()) return;
+      getView().follows = false;
+      remember();
+    };
+    const beginInput = upward => {
+      if (!active()) return;
+      inputUntil = Date.now() + 800;
+      if (upward && getView().follows) pauseFollowing();
+    };
+    transcript.tabIndex = 0;
+    transcript.addEventListener("wheel", event => {
+      if (!event.defaultPrevented && !event.ctrlKey && event.deltaY) beginInput(event.deltaY < 0);
+    }, {passive: true});
+    transcript.addEventListener("touchstart", event => {
+      touchY = active() && event.touches.length === 1 ? event.touches[0].clientY : null;
+    }, {passive: true});
+    transcript.addEventListener("touchmove", event => {
+      const next = event.touches.length === 1 ? event.touches[0].clientY : null;
+      if (next !== null && touchY !== null && next !== touchY) beginInput(next > touchY);
+      touchY = next;
+    }, {passive: true});
+    transcript.addEventListener("touchcancel", resetInput);
+    transcript.addEventListener("keydown", event => {
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
+          event.target.isContentEditable || event.target.closest("input, textarea, select, button, [contenteditable]")) return;
+      if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) {
+        beginInput(["ArrowUp", "PageUp", "Home"].includes(event.key) || event.key === " " && event.shiftKey);
+      }
+    });
+    page.addEventListener("pointerdown", event => {
+      if (!active() || !["mouse", "pen"].includes(event.pointerType) || transcript.scrollHeight <= transcript.clientHeight) return;
+      const bounds = transcript.getBoundingClientRect();
+      if (event.clientX >= bounds.right - 22 && event.clientX <= bounds.right &&
+          event.clientY >= bounds.top && event.clientY <= bounds.bottom) scrollbar = event.pointerId;
+    }, true);
+    browser.addEventListener("pointerup", event => {
+      if (event.pointerId === scrollbar) { scrollbar = null; beginInput(false); }
+    });
+    browser.addEventListener("pointercancel", event => { if (event.pointerId === scrollbar) resetInput(); });
+    browser.addEventListener("blur", resetInput);
+    transcript.addEventListener("scroll", () => {
+      if (!active()) return;
+      const view = getView(), top = transcript.scrollTop;
+      const bottom = Math.max(0, transcript.scrollHeight - transcript.clientHeight);
+      // Changing the viewport can clamp scrollTop without any user movement.
+      if (top === view.top || top === bottom && view.top > bottom ||
+          scrollbar === null && Date.now() >= inputUntil) return;
+      view.follows = transcriptFollowOnScroll(view.follows, transcript, true);
+      if (view.follows) view.unread = false;
+      remember();
+      onIntent();
+    }, {passive: true});
+    newOutput?.addEventListener("click", () => {
+      if (!active()) return;
+      resetInput();
+      Object.assign(getView(), {follows: true, unread: false, anchor: null});
+      follow();
+      onIntent();
+    });
+    if (browser.ResizeObserver) {
+      const resize = new browser.ResizeObserver(restore);
+      resize.observe(transcript);
+      resize.observe(entries);
+      if (queuePanel) resize.observe(queuePanel);
+    }
+    return {follow, position, remember, restore, resetInput, pauseFollowing};
+  };
   const refreshLegacyTranscriptView = (container, view, follow, render, messageList = container) => {
     const disclosures = captureTranscriptDisclosureState(messageList);
     const previousTop = container.scrollTop;
@@ -5063,6 +5159,7 @@
       }
     };
     const clear = (keepActivity = false, keepHistory = false) => {
+      viewport?.resetInput();
       rejoiningHistory = keepHistory;
       setHistoryStale(keepHistory);
       pauseHistoryReads();
@@ -5091,7 +5188,7 @@
       composer?.update();
       sourceWarning();
       renderedPage = false;
-      for (const view of [...views.values(), allView]) Object.assign(view, {top: 0, follows: true, unread: false});
+      for (const view of [...views.values(), allView]) Object.assign(view, {top: 0, follows: true, unread: false, anchor: null});
       updateOutput();
     };
     const showConnectionLoss = (message, retry) => {
@@ -5133,11 +5230,6 @@
         (!member || Boolean(member.scope)) && composer?.reconnectSafe() !== false;
       if (recovering) {
         recoveryViews = new Map([...views, [null, allView]].map(([name, view]) => [name, {...view}]));
-        if (transcript && historyVisible) {
-          const view = recoveryViews.get(filter) || recoveryViews.get(null);
-          view.top = transcript.scrollTop;
-          view.follows = shouldFollowTranscript(transcript);
-        }
       }
       bindingFence.abort();
       if (forkOpen) forkOpen.disabled = true;
@@ -5751,14 +5843,13 @@
     }
     const visible = (entry, name = filter) => member && entry.kind === "teamMessage" ?
       name === "all" || name === "messages" : transcriptEntryVisible(entry, name);
-    const updateOutput = () => { if (newOutput) newOutput.hidden = !(views.get(filter) || allView).unread; };
-    const follow = () => {
-      if (!transcript) return;
-      const view = views.get(filter) || allView;
-      view.follows = true; view.unread = false;
-      transcript.scrollTop = transcript.scrollHeight;
-      updateOutput();
-    };
+    const activeView = () => views.get(filter) || allView;
+    const updateOutput = () => { if (newOutput) newOutput.hidden = !activeView().unread; };
+    const viewport = transcript && mountProtectedTranscriptViewport({
+      page, browser, transcript, entries, queuePanel: page.getElementById("queue-panel"), newOutput,
+      getView: activeView, current: () => historyVisible && currentHistoryScope() && !historyStale, onIntent: updateOutput,
+    });
+    const follow = () => viewport?.follow();
     const renderRows = (changed, reset) => {
       if (historyStale) return;
       const current = new Map([...entries.children].filter(node => node.dataset.transcriptEntryKey)
@@ -5841,26 +5932,14 @@
       workingCaption = null;
       renderRows(new Set(), false);
     };
-    if (transcript) {
-      transcript.tabIndex = 0;
-      transcript.addEventListener("scroll", () => {
-        if (!historyVisible || !currentHistoryScope()) return;
-        const view = views.get(filter) || allView;
-        view.top = transcript.scrollTop;
-        view.follows = shouldFollowTranscript(transcript);
-        if (view.follows) view.unread = false;
-        updateOutput();
-      }, {passive: true});
-    }
-    newOutput?.addEventListener("click", follow);
     const restoreView = () => {
-      const view = views.get(filter) || allView;
-      if (view.follows) follow();
-      else if (transcript) transcript.scrollTop = view.top;
+      viewport?.resetInput();
+      viewport?.restore();
       updateOutput();
     };
     const selectFilter = button => {
       if (historyStale || button.dataset.transcriptFilter === filter) return;
+      viewport?.resetInput();
       filter = button.dataset.transcriptFilter;
       for (const control of filters) {
         const selected = control === button;
@@ -5896,6 +5975,7 @@
       }
       renderRows(changed, false);
       if (!historyStale && (views.get(filter) || allView).follows) follow();
+      else viewport?.restore();
       sourceWarning();
       updateOutput();
     });
@@ -5929,10 +6009,13 @@
         const open = new Set([...captions, ...tools]);
         result = {...result, entries: result.entries.filter(entry => !open.has(entry))};
       }
-      const view = views.get(filter) || allView;
-      let anchor = transcript && (kind !== "newest" || !view.follows) ?
-        firstVisibleTranscriptRow(transcript, [...entries.children].filter(row => row.dataset.transcriptEntryKey)) : null;
-      const offset = anchor ? anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top : 0;
+      const view = activeView(), previousRows = transcript && (kind !== "newest" || !view.follows) ?
+        [...entries.children].filter(row => row.dataset.transcriptEntryKey) : [];
+      const savedAnchor = !view.follows && view.anchor &&
+        previousRows.find(row => row.dataset.transcriptEntryKey === view.anchor.key);
+      let anchor = savedAnchor || (previousRows.length ? firstVisibleTranscriptRow(transcript, previousRows) : null);
+      const offset = savedAnchor ? view.anchor.offset :
+        anchor ? anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top : 0;
       const replacing = switching || rejoiningHistory;
       const anchorID = replacing && anchor ?
         history.rows.find(row => row.key === anchor.dataset.transcriptEntryKey)?.entry.itemId : "";
@@ -6048,8 +6131,11 @@
         const row = history.rows.find(({entry}) => entry.itemId === anchorID);
         anchor = row && [...entries.children].find(node => node.dataset.transcriptEntryKey === row.key);
       }
-      if (anchor?.isConnected) transcript.scrollTop +=
-        anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top - offset;
+      if (anchor?.isConnected) {
+        viewport?.position(transcript.scrollTop +
+          anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top - offset);
+        if (!view.follows) viewport?.remember();
+      } else if (!view.follows) viewport?.restore();
     };
     const pageCursor = kind => kind === "older" ? history.olderCursor : history.repairCursor;
     const readEarlier = async kind => {
@@ -6115,8 +6201,14 @@
         }
       }
     };
-    older?.addEventListener("click", () => { void (filter === "team" ? updateRoom(true) : readEarlier("older")); });
-    repair?.addEventListener("click", () => { void readEarlier(history.repairCursor ? "repair" : retryKind); });
+    older?.addEventListener("click", () => {
+      viewport?.pauseFollowing();
+      void (filter === "team" ? updateRoom(true) : readEarlier("older"));
+    });
+    repair?.addEventListener("click", () => {
+      viewport?.pauseFollowing();
+      void readEarlier(history.repairCursor ? "repair" : retryKind);
+    });
     const setComposerOffers = offers => {
       const offered = value => /^[0-9a-f]{64}$/.test(value || "") ? value : "";
       const turn = /^[0-9a-f]{32}$/.test(offers?.turn || "") ? offers.turn : "";
@@ -6198,6 +6290,7 @@
           composer?.update();
           void composer?.refreshUploads();
         } else {
+          viewport?.resetInput();
           pauseHistoryReads();
           composer?.pause();
           activitySnapshot = null;
