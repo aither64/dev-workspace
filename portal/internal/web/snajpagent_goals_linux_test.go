@@ -367,7 +367,7 @@ func TestSnajpagentGoalDirectoryFieldsStayIndependentlyAdmitted(t *testing.T) {
 	}
 }
 
-func TestSnajpagentGoalDirectoryCompactedObjective(t *testing.T) {
+func TestSnajpagentGoalDirectoryCompactedFields(t *testing.T) {
 	const revision = 8
 	policy := sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyActive, Generation: 1, Enabled: true}
 	selection, parent := strings.Repeat("1", 32), strings.Repeat("2", 32)
@@ -376,17 +376,35 @@ func TestSnajpagentGoalDirectoryCompactedObjective(t *testing.T) {
 		want      error
 		directory bool
 		fallback  bool
+		field     backend.GoalDirectoryField
+		reader    string
+		status    sessionview.GoalStatus
+		absent    bool
+		native    bool
+		broken    bool
 	}{
 		{name: "exact refusal", directory: true, fallback: true},
+		{name: "native blocker", field: backend.GoalDirectoryBlocker, reader: "/qualified", native: true},
+		{name: "native absent wait", field: backend.GoalDirectoryWaitFor, reader: "/qualified", native: true, absent: true},
+		{name: "native wait missing", field: backend.GoalDirectoryWaitFor, reader: "/qualified", want: backend.ErrGoalMissing},
+		{name: "native wait stale", field: backend.GoalDirectoryWaitFor, reader: "/qualified", want: backend.ErrGoalStale},
+		{name: "malformed native blocker", field: backend.GoalDirectoryBlocker, reader: "/qualified", want: backend.ErrGoalUnavailable},
 		{name: "different revision", want: backend.ErrGoalStale},
 		{name: "missing goal", want: backend.ErrGoalMissing},
 		{name: "missing directory row", directory: true, want: backend.ErrGoalMissing},
 		{name: "directory revision changed", directory: true, want: backend.ErrGoalStale},
 		{name: "wrong owner", want: backend.ErrGoalUnavailable},
 		{name: "extra refusal field", want: backend.ErrGoalUnavailable},
-		{name: "other field", want: backend.ErrGoalUnavailable},
+		{name: "old reader", field: backend.GoalDirectoryBlocker, want: backend.ErrGoalUnavailable},
+		{name: "blocked blocker", field: backend.GoalDirectoryBlocker, reader: "/qualified", directory: true, fallback: true, status: sessionview.GoalBlocked},
+		{name: "blocked wait", field: backend.GoalDirectoryWaitFor, reader: "/qualified", directory: true, fallback: true, status: sessionview.GoalBlocked},
+		{name: "absent wait", field: backend.GoalDirectoryWaitFor, reader: "/qualified", directory: true, fallback: true, status: sessionview.GoalBlocked, absent: true},
+		{name: "broken helper", field: backend.GoalDirectoryWaitFor, reader: "/qualified", directory: true, fallback: true,
+			status: sessionview.GoalBlocked, broken: true, want: backend.ErrGoalUnavailable},
+		{name: "unblocked row", field: backend.GoalDirectoryBlocker, reader: "/qualified", directory: true, status: sessionview.GoalPaused, want: backend.ErrGoalUnavailable},
 		{name: "right denied", want: backend.ErrGoalUnavailable},
-		{name: "right withdrawn after read", directory: true, fallback: true, want: backend.ErrGoalUnavailable},
+		{name: "right withdrawn after read", field: backend.GoalDirectoryBlocker, reader: "/qualified", directory: true, fallback: true,
+			status: sessionview.GoalBlocked, want: backend.ErrGoalUnavailable},
 		{name: "interrupted read", directory: true, fallback: true, want: backend.ErrGoalUnavailable},
 		{name: "stale scope", want: backend.ErrGoalStale},
 		{name: "legacy peer", want: backend.ErrGoalUnsupported},
@@ -394,19 +412,31 @@ func TestSnajpagentGoalDirectoryCompactedObjective(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := snajpagentGoalFixture()
 			d.managed = true
-			scope, field := d.observationAt(revision, policy), backend.GoalDirectoryObjective
+			scope, field := d.observationAt(revision, policy), tc.field
+			if field == "" {
+				field = backend.GoalDirectoryObjective
+			}
+			status := tc.status
+			if status == "" {
+				status = sessionview.GoalPaused
+			}
 			if tc.name == "stale scope" {
 				scope = d.observationAt(revision-1, policy)
 			}
-			if tc.name == "other field" {
-				field = backend.GoalDirectoryBlocker
-			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			calls, publications := 0, 0
-			d.field = func(ctx context.Context, _ backend.Identity, _ backend.GoalDirectoryScope,
-				_ string, _ backend.GoalDirectoryField,
+			calls, opens, publications := 0, 0, 0
+			d.openOptionalReader = func(ctx context.Context) (string, error) {
+				opens++
+				return tc.reader, ctx.Err()
+			}
+			d.field = func(ctx context.Context, got backend.Identity, gotScope backend.GoalDirectoryScope,
+				gotID string, gotField backend.GoalDirectoryField,
 			) error {
+				if got != d.identity || gotScope != scope || gotID != selection || gotField != field {
+					t.Error("field right used a different admitted selection")
+					return backend.ErrGoalUnavailable
+				}
 				if tc.name == "right denied" || tc.name == "right withdrawn after read" && calls > 0 {
 					return backend.ErrGoalUnavailable
 				}
@@ -416,18 +446,26 @@ func TestSnajpagentGoalDirectoryCompactedObjective(t *testing.T) {
 				publications++
 				return ctx.Err()
 			}
-			objective := "  retained objective\n"
-			d.objective = func(_ context.Context, read snajpagentGoalRead, row sessionview.GoalRow) (snajpagentGoalFieldProof, error) {
+			literal := "  retained field\n"
+			d.fallback = func(_ context.Context, read snajpagentGoalRead, row sessionview.GoalRow,
+				gotField backend.GoalDirectoryField, reader string,
+			) (snajpagentGoalFieldProof, error) {
 				calls++
 				if read.scope != scope || read.native.GoalSetRevision != revision || read.native.Policy != policy ||
-					read.native.Owner != d.owner || row.ID != selection || row.Revision != 2 || row.Status != sessionview.GoalPaused ||
-					row.Parent == nil || *row.Parent != parent || row.ReplacedBy != nil {
+					read.native.Owner != d.owner || row.ID != selection || row.Revision != 2 || row.Status != status ||
+					row.Parent == nil || *row.Parent != parent || row.ReplacedBy != nil || gotField != field || reader != tc.reader {
 					t.Errorf("fallback used a different admitted selection: %+v", row)
 				}
 				if tc.name == "interrupted read" {
 					cancel()
 				}
-				return snajpagentGoalFieldProof{value: &objective}, nil
+				if tc.broken {
+					return snajpagentGoalFieldProof{}, backend.ErrGoalUnavailable
+				}
+				if tc.absent {
+					return snajpagentGoalFieldProof{}, nil
+				}
+				return snajpagentGoalFieldProof{value: &literal}, nil
 			}
 			feature := sessionview.GoalReadCapability
 			var script func(*initialInputWirePeer) error
@@ -443,14 +481,22 @@ func TestSnajpagentGoalDirectoryCompactedObjective(t *testing.T) {
 					delete(reply, "goal_id")
 					delete(reply, "field")
 					reply["status"] = "unavailable"
+					if tc.native {
+						reply["status"], reply["goal_id"], reply["field"] = "ok", selection, string(field)
+						if tc.absent {
+							reply["value"] = nil
+						} else {
+							reply["value"] = literal
+						}
+					}
 					switch tc.name {
-					case "different revision":
+					case "different revision", "native wait stale":
 						reply["goal_set_revision"] = revision + 1
-					case "missing goal":
+					case "missing goal", "native wait missing":
 						reply["status"] = "missing"
 					case "wrong owner":
 						reply["instance"] = strings.Repeat("f", 32)
-					case "extra refusal field":
+					case "extra refusal field", "malformed native blocker":
 						reply["value"] = "unexpected"
 					}
 					if err := w.exchange(request, reply); err != nil || !tc.directory {
@@ -464,8 +510,10 @@ func TestSnajpagentGoalDirectoryCompactedObjective(t *testing.T) {
 						return w.exchange(pageRequest, pageReply)
 					}
 					rows := []initialInputFrame{}
-					if tc.fallback {
-						rows = append(rows, initialInputFrame{"id": selection, "status": "paused",
+					if tc.fallback || tc.status != "" {
+						rows = append(rows, initialInputFrame{"id": strings.Repeat("3", 32), "status": "blocked",
+							"revision": 7, "locked": false, "turns": 0, "parent": nil, "replaced_by": nil})
+						rows = append(rows, initialInputFrame{"id": selection, "status": status,
 							"revision": 2, "locked": false, "turns": 1, "parent": parent, "replaced_by": nil})
 					}
 					pageReply["status"], pageReply["goals"], pageReply["next"] = "ok", rows, nil
@@ -478,12 +526,16 @@ func TestSnajpagentGoalDirectoryCompactedObjective(t *testing.T) {
 			if err != tc.want || (calls == 1) != tc.fallback || calls > 1 {
 				t.Fatalf("got error %v and %d fallback calls, want %v and fallback %v", err, calls, tc.want, tc.fallback)
 			}
+			wantOpen := field != backend.GoalDirectoryObjective && tc.directory || tc.name == "old reader"
+			if (opens == 1) != wantOpen || opens > 1 {
+				t.Fatalf("unexpected optional reader qualifications: %d", opens)
+			}
 			if tc.want == nil {
-				if value == nil || *value != objective || publications != 1 {
-					t.Fatal("proved objective did not publish once")
+				if (value == nil) != tc.absent || value != nil && *value != literal || publications != 1 {
+					t.Fatal("proved field did not publish once")
 				}
 			} else if value != nil || publications != 0 {
-				t.Fatal("held objective was published")
+				t.Fatal("held field was published")
 			}
 		})
 	}
@@ -812,6 +864,63 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 	operator = true
 
 	if retainedFull {
+		t.Run("native field and old reader work counts", func(t *testing.T) {
+			revision = 8
+			defer func() { revision = 0 }()
+			fieldScope := readPage(t)
+			for _, tc := range []struct {
+				name, field, nativeStatus string
+				value                     any
+				httpStatus, pairChecks    int
+			}{
+				{name: "native blocker", field: "blocker", nativeStatus: "ok", value: "  admitted reason\n",
+					httpStatus: http.StatusOK, pairChecks: 15},
+				{name: "native absent wait", field: "wait_for", nativeStatus: "ok",
+					httpStatus: http.StatusOK, pairChecks: 15},
+				{name: "native unavailable", field: "blocker", nativeStatus: "unavailable",
+					httpStatus: http.StatusServiceUnavailable, pairChecks: 11},
+				{name: "native conflict", field: "wait_for", nativeStatus: "conflict",
+					httpStatus: http.StatusConflict, pairChecks: 11},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					checks, before := 0, connects
+					services.checkPair = func(ctx context.Context) error {
+						checks++
+						return ctx.Err()
+					}
+					defer func() { services.checkPair = allow }()
+					services.openReader = func(context.Context, string) (string, error) {
+						t.Error("unconfigured optional fallback opened a reader")
+						return "", sessionlaunch.ErrHeld
+					}
+					defer func() { services.openReader = nil }()
+					exchange = func(w *initialInputWirePeer) error {
+						request := snajpagentGoalWire(owner, "goal_field", revision)
+						request["goal_id"], request["field"] = goalID, tc.field
+						reply := snajpagentGoalWire(owner, "goal_field", revision)
+						reply["status"] = tc.nativeStatus
+						if tc.nativeStatus == "ok" {
+							reply["goal_id"], reply["field"], reply["value"] = goalID, tc.field, tc.value
+						}
+						return w.exchange(request, reply)
+					}
+					response := f.mountedRequest(t, path+"&scope="+string(fieldScope)+"&id="+goalID+"&field="+tc.field, browserScope, nil)
+					awaitInitialInputPeer(t, done)
+					if response.Code != tc.httpStatus || checks != tc.pairChecks || connects-before != 1 {
+						t.Fatalf("field read = HTTP %d, %d pair checks, %d native connections; want %d/%d/1",
+							response.Code, checks, connects-before, tc.httpStatus, tc.pairChecks)
+					}
+					if tc.httpStatus == http.StatusOK {
+						var got map[string]any
+						if json.Unmarshal(response.Body.Bytes(), &got) != nil ||
+							!maps.Equal(got, map[string]any{"scope": string(fieldScope), "id": goalID, "field": tc.field, "value": tc.value}) {
+							t.Fatal("mounted field response lost the literal or exact selection")
+						}
+					}
+				})
+			}
+		})
+
 		t.Run("failed idle holds before reserve", func(t *testing.T) {
 			exchange = func(w *initialInputWirePeer) error { return ready(w, "busy", nil) }
 			response := post(goalScope, "create", "", "No goal on the failed cut", nil)
