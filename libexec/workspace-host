@@ -2211,7 +2211,7 @@ module DevWorkspaceHost
           raise Error, 'portal serving declaration does not match the selected pair'
         end
       end
-      [selected, unit_file, unit_link]
+      [selected, unit_file, unit_link, previous_root]
     end
 
     def serving_declaration_present?
@@ -2255,7 +2255,6 @@ module DevWorkspaceHost
       # registration and lifecycle cleanup. The portal still uses the primary.
       viewer_command = primary && %w[service archive delete revive].include?(command)
       if managed_lifecycle && (!declaration.key?('pairedPackage') || declaration['useOwnWriter'] ||
-                               primary ||
                                entry.fetch('name') != declaration.fetch('workspaceName'))
         raise Error, 'paired managed lifecycle is not selected for this workspace'
       end
@@ -2268,7 +2267,10 @@ module DevWorkspaceHost
         return [original, original]
       end
       require_portal_serving_runtime!(declaration)
-      selected, unit_file, unit_link = selected_portal_serving_pair(declaration, unit_file, unit_link)
+      selected, unit_file, unit_link, previous_root = selected_portal_serving_pair(declaration, unit_file, unit_link)
+      if managed_lifecycle && primary && !previous_root
+        raise Error, 'paired managed lifecycle is not selected for this workspace'
+      end
       unless File.symlink?(unit_link) && File.readlink(unit_link) == unit_file &&
              File.symlink?(serving_cli_link) && File.readlink(serving_cli_link) == serving_cli_target(selected)
         raise Error, 'paired managed session commands are not selected'

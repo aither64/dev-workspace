@@ -151,6 +151,9 @@ class WorkspaceHostTest < Minitest::Test
       %w[attach worktree team archive delete revive list].each do |command|
         assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, command))
       end
+      assert_raises(DevWorkspaceHost::Error) do
+        host.send(:dispatch_serving_packages, entry, 'archive', managed_lifecycle: true)
+      end
       assert_equal([runtime, runtime], host.send(:dispatch_serving_packages, entry, 'current'))
       assert_equal([runtime, runtime], host.send(:dispatch_serving_packages, {'name' => 'other'}, 'team'))
       _, private_command, arguments = host.send(:dev_session_invocation, entry, ['revive', 'example'],
@@ -284,10 +287,14 @@ class WorkspaceHostTest < Minitest::Test
       assert_equal(runtime, execution.fetch(execution.index('--package-root') + 1))
       assert_equal(File.join(successor_root, 'bin/dev-session'), execution.fetch(execution.index('--dev-session') + 1))
       execution.clear
-      %w[attach worktree team archive delete revive list].each do |command|
+      %w[attach worktree team list].each do |command|
         assert_equal([runtime, successor_root], host.send(:dispatch_serving_packages, entry, command))
       end
+      %w[service archive delete revive].each do |command|
+        assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, command))
+      end
       assert_snajpagent_start_dispatch(host, paths, runtime, web)
+      assert_marked_viewer_lifecycle_dispatch(host, paths, runtime, web, entry)
 
       [successor_viewer.merge('reader' => own_writer.fetch('reader')),
        successor_viewer.merge('previousPrimaryPackage' => primary)].each do |invalid|
@@ -298,6 +305,9 @@ class WorkspaceHostTest < Minitest::Test
       [web, successor_root, paired, runtime].each do |alias_root|
         File.write(successor_marker, JSON.generate(successor.merge('previousPrimaryPackage' => alias_root)))
         assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+        assert_raises(DevWorkspaceHost::Error) do
+          host.send(:dispatch_serving_packages, entry, 'archive', managed_lifecycle: true)
+        end
       end
       File.write(successor_marker, JSON.generate(successor))
       [own_writer.merge('pairedPackage' => web), own_writer.merge('previousPrimaryPackage' => successor_root)].each do |invalid|
@@ -313,6 +323,46 @@ class WorkspaceHostTest < Minitest::Test
       assert_empty(execution)
       assert_empty(commands)
     end
+  end
+
+  private def assert_marked_viewer_lifecycle_dispatch(host, paths, runtime, viewer, entry)
+    dispatch = []
+    host.define_singleton_method(:exec_with_workspace) do |_entry, command, *args, environment:|
+      dispatch.replace([command, args, environment])
+    end
+    environment = host.instance_variable_get(:@env)
+    marker = 'DEV_WORKSPACE_PAIRED_MANAGED_LIFECYCLE'
+    environment[marker] = '1'
+    %w[archive delete revive].each do |operation|
+      argv = [operation, 'session', '--as-is', '--portal-authorized']
+      argv += ['--portal-operation-id', 'a' * 64] unless operation == 'revive'
+      assert_equal(0, host.run('dev-session', ['--workspace', 'fixture', *argv]))
+      command, args, env = dispatch
+      assert_equal(File.join(viewer, 'libexec/workspace-portal/dev-session'), command)
+      assert_equal(argv, args.drop(args.index('--') + 1))
+      assert_equal('1', env.fetch(marker))
+      assert_equal(runtime, args.fetch(args.index('--expected-host-generation') + 1))
+      assert_equal(paths.fetch(:profile), args.fetch(args.index('--host-profile') + 1))
+      assert_equal(host.send(:profile_link_token), args.fetch(args.index('--expected-host-profile-token') + 1))
+      assert_equal(File.join(paths.fetch(:state), 'transition.lock'), args.fetch(args.index('--transition-lock') + 1))
+    end
+    dispatch.clear
+    assert_equal(1, host.run('dev-session', %w[--workspace fixture archive session --as-is]))
+    assert_equal(1, host.run('dev-session', %w[--workspace fixture service list session --portal-authorized]))
+    assert_empty(dispatch)
+    assert_raises(DevWorkspaceHost::Error) do
+      host.send(:dispatch_serving_packages, entry.merge('name' => 'other'), 'archive', managed_lifecycle: true)
+    end
+    paths.values_at(:link, :cli).each do |path|
+      target = File.readlink(path)
+      File.unlink(path)
+      assert_raises(DevWorkspaceHost::Error) do
+        host.send(:dispatch_serving_packages, entry, 'archive', managed_lifecycle: true)
+      end
+      File.symlink(target, path)
+    end
+  ensure
+    environment.delete(marker)
   end
 
   private def assert_viewer_service_and_lifecycle_dispatch(host, paths, runtime, viewer, entry)
