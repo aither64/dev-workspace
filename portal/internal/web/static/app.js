@@ -7708,7 +7708,7 @@
   // Coordination can publish the first reservation count while assets load.
   const applyCount = body.dataset.session && !body.hasAttribute("data-protected-lead")
     ? mountResourceCounts(document) : null;
-  const conversationAssets = await import("/codex/assets/conversation.js?v=46");
+  const conversationAssets = await import("/codex/assets/conversation.js?v=47");
   sharedTranscriptPresentation = conversationAssets.transcriptEntryPresentation;
   sharedTranscriptVisible = conversationAssets.transcriptEntryVisible;
   refreshPolicy = conversationAssets.refreshPolicy;
