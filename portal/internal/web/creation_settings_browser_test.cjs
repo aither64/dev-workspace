@@ -837,7 +837,7 @@ async function protectedTeamStatistics(page) {
   page.setDefaultNavigationTimeout(5000);
   const panel = page.locator("#team");
   const calls = [];
-  const firstResult = Promise.withResolvers(), transientFailure = Promise.withResolvers();
+  const firstResult = Promise.withResolvers(), secondResult = Promise.withResolvers();
   let roomReads = 0;
   await page.clock.install();
   await page.route("**/api/sessions/fixture/team", route => {
@@ -847,23 +847,58 @@ async function protectedTeamStatistics(page) {
   await page.route("**/api/sessions/fixture/team-stats?roster=3", async route => {
     const scope = route.request().headers()["x-workspace-team-scope"];
     assert.equal(scope, "b".repeat(64));
-    calls.push(route.request().method());
-    if (calls.length === 2) {
-      await transientFailure.promise;
-      return route.fulfill({status: 503, json: {}});
+    const poll = calls.push(route.request().method());
+    if (poll === 3) return route.abort("connectionreset");
+    if (poll >= 5 && poll <= 8) return route.fulfill({status: 503, json: {}});
+    if (poll >= 10) return route.fulfill({status: 403, json: {}});
+    const now = await page.evaluate(() => Date.now());
+    const observed = currentState => ({currentState, observedAtMs: now});
+    const counts = (address, sent, tools) => ({address, state: "ready", observed: {
+      ...observed("idle"), sent, tools, turn: "last",
+    }});
+    if (poll === 2) {
+      await secondResult.promise;
+      return route.fulfill({json: {teamScope: scope, roster: "3", members: [
+        {address: "lead", state: "ready", observed: {
+          ...observed("working"), sent: 0, tools: 3, turn: "current", startedAtMs: now - 18000, sampled: true,
+        }},
+        counts("implementer0", 2, 0),
+        counts("implementer1", 0, 0),
+        counts("implementer2", 1, 0),
+        counts("architect0", 1, 0),
+        counts("implementer3", 0, 1),
+        {address: "observer0", state: "ready", observed: {
+          currentState: "working", observedAtMs: now - 8000, startedAtMs: now - 10000,
+          sent: 0, tools: 1, turn: "current",
+        }},
+        counts("reviewer0", 0, 1),
+      ]}});
     }
-    if (calls.length > 2) return route.fulfill({status: 403, json: {}});
+    if (poll === 4 || poll === 9) {
+      return route.fulfill({json: {teamScope: scope, roster: "3", members: [
+        {address: "lead", state: "ready", observed: observed("idle")},
+        {address: "implementer0", state: "ready", observed: {
+          currentState: "idle", observedAtMs: now - 17000, sent: 2, tools: 0, turn: "last", idleMs: 12000,
+        }},
+        {address: "observer0", state: "ready", observed: {
+          currentState: "working", observedAtMs: now - 2000, sent: 0, tools: 1, turn: "current", startedAtMs: now - 6000,
+        }},
+      ]}});
+    }
     await firstResult.promise;
-    const observed = currentState => ({currentState, observedAtMs: Date.now()});
     return route.fulfill({json: {teamScope: scope, roster: "3", members: [
-      {address: "lead", state: "ready", observed: {...observed("working"), sent: 0, tools: 3, turn: "current"}},
+      {address: "lead", state: "ready", observed: {
+        ...observed("working"), sent: 0, tools: 3, turn: "current", startedAtMs: now - 12000,
+      }},
       {address: "implementer0", state: "ready", observed: {...observed("idle"), sent: 2, tools: 0, turn: "last", idleMs: 12000}},
       {address: "implementer1", state: "ready"},
       {address: "implementer2", state: "ready", snapshot: {stale: true, currentState: "working", sentMessages: 2,
         workingMs: 4000, waitingMs: 0, idleMs: 0}},
       {address: "architect0", state: "ready", observed: {...observed("working"), sent: 1, tools: 0}},
       {address: "implementer3", state: "ready", observed: {...observed("idle"), idleMs: 5000}},
-      {address: "observer0", state: "ready", observed: {...observed("working"), sent: 0, turn: "current"}},
+      {address: "observer0", state: "ready", observed: {
+        ...observed("working"), startedAtMs: now + 1000, sent: 0, turn: "current", sampled: true,
+      }},
       {address: "reviewer0", state: "ready", observed: observed("idle")},
     ]}});
   });
@@ -888,8 +923,8 @@ async function protectedTeamStatistics(page) {
   await expect(cell(lead, "sent")).toHaveText("0");
   await expect(cell(lead, "received")).toHaveText("-");
   await expect(cell(lead, "tools")).toHaveText("3");
-  await expect(coverage("lead")).toHaveText("Partial · Current turn");
-  await expect(coverage("lead")).toHaveAttribute("title", "Sent and tools cover the current turn.");
+  await expect(coverage("lead")).toHaveText("Partial · 12s this turn");
+  await expect(coverage("lead")).toHaveAttribute("title", "Sent and tools cover the current turn. 12s this turn");
   await expect(cell(lead, "working")).toHaveText("-");
   await expect(cell(peer, "activity")).toHaveText("Idle");
   await expect(cell(peer, "idle")).not.toHaveText("-");
@@ -915,13 +950,61 @@ async function protectedTeamStatistics(page) {
   await expect.poll(() => calls.length).toBe(2);
   await expect(cell(lead, "activity")).toHaveText("Active");
   await expect(cell(lead, "sent")).toHaveText("0");
-  transientFailure.resolve();
-  await expect(cell(lead, "activity")).toHaveText("Couldn’t load activity");
+  secondResult.resolve();
+  await expect(coverage("lead")).toHaveText("Partial · 18s this turn · Last sample");
   await expect(cell(lead, "sent")).toHaveText("0");
-  await expect(cell(stale, "working")).toHaveText("4s");
+  await expect(cell(lead, "working")).toHaveText("-");
+  await expect(cell(lead, "waiting")).toHaveText("-");
+  for (const [address, sent] of Object.entries({
+    lead: 0, architect0: 1, implementer0: 2, implementer1: 0, implementer2: 1, implementer3: 0, observer0: 0, reviewer0: 0,
+  })) {
+    await expect(cell(panel.locator(`[data-team-stats="${address}"]`), "sent")).toHaveText(String(sent));
+  }
   await page.clock.fastForward(5100);
+  await expect.poll(() => calls.length).toBe(3);
   await expect(cell(lead, "sent")).toHaveText("-");
-  await expect(cell(stale, "working")).toHaveText("-");
+  await expect(cell(lead, "activity")).toHaveText("Active");
+  await expect(coverage("lead")).toHaveText("Partial · 18s this turn");
+  await expect(cell(peer, "sent")).toHaveText("2");
+  const observer = panel.locator('[data-team-stats="observer0"]');
+  await expect(cell(observer, "activity")).toHaveText("Active");
+  await page.clock.fastForward(2100);
+  await expect(cell(observer, "activity")).toHaveText("-");
+  await expect(cell(peer, "sent")).toHaveText("2");
+  await page.clock.fastForward(3100);
+  await expect(cell(lead, "activity")).toHaveText("Idle");
+  await expect(coverage("lead")).toHaveText("Partial");
+  await expect(cell(lead, "sent")).toHaveText("-");
+  await page.clock.fastForward(5100);
+  await expect(cell(lead, "activity")).toHaveText("Couldn’t load activity");
+  await expect(cell(peer, "sent")).toHaveText("2");
+  await expect(cell(peer, "idle")).toHaveText("12s");
+  await expect(cell(observer, "sent")).toHaveText("0");
+  await expect(coverage("observer0")).toHaveText("Partial · 4s this turn");
+  await page.clock.fastForward(5100);
+  await expect.poll(() => calls.length).toBe(6);
+  await page.clock.fastForward(3100);
+  await expect(cell(observer, "sent")).toHaveText("-");
+  await expect(coverage("observer0")).toBeHidden();
+  await expect(cell(observer, "activity")).toHaveText("Couldn’t load activity");
+  await expect(cell(peer, "sent")).toHaveText("2");
+  assert.equal(calls.length, 6);
+  await page.clock.fastForward(2000);
+  await expect.poll(() => calls.length).toBe(7);
+  await page.clock.fastForward(3100);
+  await expect(cell(peer, "idle")).toHaveText("-");
+  await expect(cell(peer, "sent")).toHaveText("-");
+  await expect(cell(peer, "activity")).toHaveText("Couldn’t load activity");
+  assert.equal(calls.length, 7);
+  await page.clock.fastForward(2100);
+  await expect.poll(() => calls.length).toBe(8);
+  await expect(cell(peer, "sent")).toHaveText("-");
+  await page.clock.fastForward(5100);
+  await expect(cell(peer, "sent")).toHaveText("2");
+  await expect(cell(peer, "activity")).toHaveText("Idle");
+  await page.clock.fastForward(5100);
+  await expect(cell(peer, "activity")).toHaveText("Couldn’t load activity");
+  await expect(cell(peer, "sent")).toHaveText("-");
   await expect(coverage("lead")).toHaveText("Partial");
   await expect(coverage("lead")).toBeHidden();
   await page.setViewportSize({width: 390, height: 844});
@@ -929,7 +1012,7 @@ async function protectedTeamStatistics(page) {
   assert.equal(await conversation.evaluate(button => getComputedStyle(button).whiteSpace), "nowrap");
   await conversation.click();
   await expect(page).toHaveURL(/[?]member=implementer0#codex$/);
-  assert.deepEqual(calls, ["GET", "GET", "GET"]);
+  assert.deepEqual(calls, Array(10).fill("GET"));
   assert.equal(roomReads, 0);
 
   await page.goto(baseURL + "/fixture/team-room?legacy=1");
