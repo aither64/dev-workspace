@@ -4871,6 +4871,21 @@ func (s *Server) resolveConversation(
 	}
 }
 
+// The authorized hot retry does its receipt proof and admission in one Send.
+// The legacy adapter's separate lookup would repeat that proof.
+type guardedCodexSendClient struct {
+	conversation.Client
+	thread string
+}
+
+func (c guardedCodexSendClient) SendAttempted(context.Context, string, string, string, string) (bool, error) {
+	return false, nil
+}
+
+func (c guardedCodexSendClient) Send(ctx context.Context, thread, text, id, action string) (codex.SendReceipt, error) {
+	return c.Client.Send(workspacecodex.WithGuardedSendRetry(ctx, c.thread), thread, text, id, action)
+}
+
 func (s *Server) resolveConversationOnce(
 	ctx context.Context, request conversation.ResolveRequest,
 ) (conversation.Target, error) {
@@ -5156,6 +5171,7 @@ func (s *Server) resolveConversationOnce(
 		if err != nil || !interactive || held || threadID == "" || messageCondition != observation+"/"+threadID {
 			return conversation.Target{}, errors.New("the selected live worker changed or is not ready")
 		}
+		conversationClient = guardedCodexSendClient{Client: conversationClient, thread: threadID}
 	}
 	if request.Mutation && held && !coldAdmission && (request.Operation == "message" || request.Operation == "settings" || request.Operation == "queue/start") {
 		return conversation.Target{}, errors.New("execution permission changed while waiting; retry the same request")

@@ -557,9 +557,9 @@ func TestWorkerMessageConditionRecoversOnlyCurrentLiveCodexThread(t *testing.T) 
 	}
 
 	call(http.MethodPost, "message", retry, http.StatusAccepted, current)
-	want := [][4]string{{"root-child", "saved input", id, ""}}
-	if !reflect.DeepEqual(client.lookups, want) || !reflect.DeepEqual(client.sends, want) {
-		t.Fatalf("original recovery changed: lookups=%v sends=%v", client.lookups, client.sends)
+	wantSends := [][4]string{{"root-child", "saved input", id, ""}}
+	if len(client.lookups) != 0 || !reflect.DeepEqual(client.sends, wantSends) {
+		t.Fatalf("guarded recovery changed original input or repeated its preflight: lookups=%v sends=%v", client.lookups, client.sends)
 	}
 
 	// Prepare real fixture uploads so the retry must preserve their order and
@@ -595,7 +595,7 @@ func TestWorkerMessageConditionRecoversOnlyCurrentLiveCodexThread(t *testing.T) 
 		return string(body)
 	}
 	call(http.MethodPost, "message", withFiles(attachmentIDs), http.StatusAccepted, current)
-	if len(client.sends) != 2 || len(client.lookups) != 2 {
+	if len(client.sends) != 2 || len(client.lookups) != 0 {
 		t.Fatal("attachment recovery did not reach the original client once")
 	}
 	wire := client.sends[1][1]
@@ -603,7 +603,7 @@ func TestWorkerMessageConditionRecoversOnlyCurrentLiveCodexThread(t *testing.T) 
 	if !strings.HasPrefix(wire, "saved with files") || first < 0 || second <= first {
 		t.Fatalf("attachment recovery changed ordered input: %q", wire)
 	}
-	want = append(want, [4]string{"root-child", wire, filesID, ""})
+	wantSends = append(wantSends, [4]string{"root-child", wire, filesID, ""})
 	call(http.MethodPost, "message", withFiles([]string{attachmentIDs[1], attachmentIDs[0]}), http.StatusConflict, current)
 
 	if err := s.recoveryStore().Update(ctx, "example", func(record *session.Recovery) error {
@@ -613,7 +613,23 @@ func TestWorkerMessageConditionRecoversOnlyCurrentLiveCodexThread(t *testing.T) 
 		t.Fatal(err)
 	}
 	call(http.MethodPost, "message", retry, http.StatusNotFound, current)
-	if !reflect.DeepEqual(client.lookups, want) || !reflect.DeepEqual(client.sends, want) {
+	if len(client.lookups) != 0 || !reflect.DeepEqual(client.sends, wantSends) {
 		t.Fatal("execution hold entered cold message recovery")
+	}
+}
+
+func TestWorkerMessageManualRetryRetainsLookup(t *testing.T) {
+	s := newTestServer(t)
+	prepareInteractiveConversation(t, s, "example")
+	client := &browserContractCodex{}
+	s.config.Codex = client
+	const id = "00000000-0000-4000-8000-000000000005"
+	r := httptest.NewRequest(http.MethodPost, "/codex/conversations/example/message", strings.NewReader(
+		`{"message":"saved input","clientUserMessageId":"`+id+`","retry":true}`))
+	r.Header.Set("Origin", s.config.BaseURL)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusAccepted || client.sendRetryCount != 1 || client.sendCount != 1 || client.messageID != id {
+		t.Fatalf("manual retry: status=%d lookups=%d sends=%d id=%q", w.Code, client.sendRetryCount, client.sendCount, client.messageID)
 	}
 }
