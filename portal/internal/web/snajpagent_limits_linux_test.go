@@ -144,15 +144,24 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/sidebar-fixture/":
+			foreground := r.URL.Query().Get("fixture") == "foreground"
+			team := &teamManagementView{RosterRevision: 1, Rows: []teamMemberView{{Address: "lead"}}}
+			directKey := ""
+			if foreground {
+				team.Rows = append(team.Rows, teamMemberView{Address: "worker", Scope: strings.Repeat("e", 64), ProtectedHistory: true})
+				directKey = strings.Repeat("f", 64)
+			}
 			s.render(w, "session", pageData{
 				Session: &session.Summary{Manifest: session.Manifest{Slug: "sidebar-fixture", Sensitive: true}},
 				BaseURL: "https://workspace.example", SessionBackend: "snajpagent", ProtectedLead: true,
 				ProtectedPaging: true, ProtectedTurns: true, ProtectedNavigation: true, ProtectedTeam: true, TeamOperatorScope: teamScope,
 				ConversationScope: currentScope, ProtectedContinuity: strings.Repeat("d", 64),
-				TeamCount:       countSnapshot{Known: true, Value: 2},
-				RepositoryCount: countSnapshot{Known: true, Value: len(repositories)},
-				Repositories:    s.repository.Skeleton("sidebar-fixture", repositories, false),
-				TeamView:        &teamManagementView{RosterRevision: 1, Rows: []teamMemberView{{Address: "lead"}}},
+				TeamCount:         countSnapshot{Known: true, Value: 2},
+				RepositoryCount:   countSnapshot{Known: true, Value: len(repositories)},
+				Repositories:      s.repository.Skeleton("sidebar-fixture", repositories, false),
+				TeamView:          team,
+				ProtectedActivity: foreground,
+				ProtectedComposer: foreground, ProtectedDirectKey: directKey,
 			})
 		case "/sidebar-codex-fixture/":
 			s.render(w, "session", pageData{
@@ -244,7 +253,11 @@ func TestProtectedSidebarBrowser(t *testing.T) {
 	}))
 	defer browser.Close()
 	cmd := exec.CommandContext(t.Context(), "node", "snajpagent_sidebar_browser_test.cjs", browser.URL)
-	if output, err := cmd.CombinedOutput(); err != nil {
+	output, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("protected sidebar browser: %v\n%s", err, output)
+	}
+	if len(output) != 0 {
+		t.Logf("%s", output)
 	}
 }
