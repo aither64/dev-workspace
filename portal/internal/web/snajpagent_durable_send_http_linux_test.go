@@ -98,12 +98,6 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 		return string(body)
 	}
 	input := makeInput(id, "ordinary message", collection.Selection)
-	if response := call(http.MethodPost, "", scope, makeInput(id, "ordinary message", strings.Repeat("a", 64))); response.Code != 409 {
-		t.Fatalf("stale selection was not rejected: %d %s", response.Code, response.Body)
-	}
-	if response := call(http.MethodGet, "/"+id, scope, ""); response.Code != 404 {
-		t.Fatalf("stale selection acquired a durable ID: %d", response.Code)
-	}
 	response = call(http.MethodPost, "", scope, input)
 	var first backend.DeliveryStatusV2
 	if err := json.Unmarshal(response.Body.Bytes(), &first); err != nil || response.Code != 202 ||
@@ -113,6 +107,85 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 	}
 	if response := call(http.MethodPost, "", scope, makeInput(id, "changed", collection.Selection)); response.Code != 409 {
 		t.Fatalf("same ID changed request: %d", response.Code)
+	}
+
+	stopStore := stop.Store{Root: f.server.config.UserStateRoot}
+	stopDir, err := stopStore.RetainedDirectory(lead.audience.handle.Conversation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stopDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stopFixture := f.directFixture(directHTTPText)
+	stopFixture.deliveryClaimFixture.stopDir = stopDir
+	stopPath := writeDeliveryClaimStop(t, stopFixture.deliveryClaimFixture, true)
+	var changed backend.DeliveryCollectionV2
+	response = call(http.MethodGet, "", scope, "")
+	if err := json.Unmarshal(response.Body.Bytes(), &changed); err != nil || response.Code != 200 ||
+		!changed.CanEnqueue || changed.Selection == collection.Selection {
+		t.Fatalf("fixture did not prove a different local selector: %d %s", response.Code, response.Body)
+	}
+	checkStatus := func(response *protectedHistoryResponse, code int, want backend.DeliveryStatusV2) {
+		t.Helper()
+		var got backend.DeliveryStatusV2
+		if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil || response.Code != code || got != want {
+			t.Fatalf("unexpected delivery status: %d %s (want %d %+v)", response.Code, response.Body, code, want)
+		}
+	}
+	// If original admission won, a stale retry recovers its unchanged row.
+	checkStatus(call(http.MethodPost, "", scope, input), 202, first)
+	if response := call(http.MethodPost, "", scope, makeInput(id, "ordinary message", changed.Selection)); response.Code != 409 {
+		t.Fatalf("retry replaced the original selector: %d %s", response.Code, response.Body)
+	}
+	select {
+	case <-f.server.snajpagentDurableSendWake:
+	default:
+		t.Fatal("fresh admission did not wake the worker")
+	}
+	// If refusal won, the same original POST remains refused after reversion.
+	staleID := "33333333-3333-4333-8333-333333333333"
+	stale := makeInput(staleID, "ordinary message", collection.Selection)
+	response = call(http.MethodPost, "", scope, stale)
+	var refused backend.DeliveryStatusV2
+	if err := json.Unmarshal(response.Body.Bytes(), &refused); err != nil || response.Code != 202 ||
+		refused.State != backend.DeliveryNotSent || refused.Mode != backend.DeliverySend || refused.Scope != collection.Scope ||
+		refused.ClientUserMessageID != staleID || refused.Receipt != nil || refused.Sequence <= first.Sequence {
+		t.Fatalf("stale retry did not record terminal no-issue: %d %s", response.Code, response.Body)
+	}
+	select {
+	case <-f.server.snajpagentDurableSendWake:
+		t.Fatal("stale refusal woke the worker")
+	default:
+	}
+	ref := lead.audience.handle.Conversation
+	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+		row, err := store.LoadIntake(t.Context(), inputdelivery.ManagedIntakeKey{
+			Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ID: staleID,
+		})
+		if err != nil {
+			return err
+		}
+		if row.State != inputdelivery.ManagedIntakeNotSent || row.Attempt != 0 || row.Head ||
+			row.NextAttemptMS != 0 || row.Native != nil || row.Request == nil ||
+			row.Request.SelectionSHA256 != collection.Selection || row.Request.Message != "ordinary message" {
+			return fmt.Errorf("incorrect exact terminal refusal: %+v", row)
+		}
+		return nil
+	})
+	if err := os.Remove(stopPath); err != nil {
+		t.Fatal(err)
+	}
+	var reverted backend.DeliveryCollectionV2
+	response = call(http.MethodGet, "", scope, "")
+	if err := json.Unmarshal(response.Body.Bytes(), &reverted); err != nil || response.Code != 200 ||
+		reverted.Selection != collection.Selection {
+		t.Fatalf("fixture did not restore the original selector: %d %s", response.Code, response.Body)
+	}
+	checkStatus(call(http.MethodPost, "", scope, stale), 202, refused)
+	checkStatus(call(http.MethodDelete, "/"+staleID, scope, ""), 200, refused)
+	if response := call(http.MethodPost, "", scope, makeInput(staleID, "changed", collection.Selection)); response.Code != 409 {
+		t.Fatalf("terminal ID allowed replacement text: %d %s", response.Code, response.Body)
 	}
 	// Drop can win before the first admission and survives a delayed exact POST.
 	droppedID := "22222222-2222-4222-8222-222222222222"
@@ -127,16 +200,6 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 		}
 	}
 	// An unsettled Stop blocks fresh admission without revoking withdrawal.
-	stopStore := stop.Store{Root: f.server.config.UserStateRoot}
-	stopDir, err := stopStore.RetainedDirectory(lead.audience.handle.Conversation)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(stopDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	stopFixture := f.directFixture(directHTTPText)
-	stopFixture.deliveryClaimFixture.stopDir = stopDir
 	writeDeliveryClaimStop(t, stopFixture.deliveryClaimFixture, false)
 
 	// Ignore the first acknowledgement and recover via a fresh landing/grant.
@@ -158,6 +221,17 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 	var recovered backend.DeliveryStatusV2
 	if err := json.Unmarshal(response.Body.Bytes(), &recovered); err != nil || response.Code != 200 || recovered != first {
 		t.Fatalf("fresh grant did not recover exact immutable acknowledgement: %d %s %v", response.Code, response.Body, err)
+	}
+	checkStatus(call(http.MethodGet, "/"+staleID, scope, ""), 200, refused)
+	checkStatus(call(http.MethodPost, "", scope, stale), 202, refused)
+	checkStatus(call(http.MethodPost, "", scope, input), 202, first)
+	heldID := "44444444-4444-4444-8444-444444444444"
+	response = call(http.MethodPost, "", scope, makeInput(heldID, "ordinary message", collection.Selection))
+	if response.Code != 503 || !strings.Contains(response.Body.String(), "delivery_unavailable") {
+		t.Fatalf("unproved selection did not give a transient hold: %d %s", response.Code, response.Body)
+	}
+	if response := call(http.MethodGet, "/"+heldID, scope, ""); response.Code != 404 {
+		t.Fatalf("unproved selection acquired a terminal ID: %d %s", response.Code, response.Body)
 	}
 	response = call(http.MethodGet, "", scope, "")
 	var held backend.DeliveryCollectionV2

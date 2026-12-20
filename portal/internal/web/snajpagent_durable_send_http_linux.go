@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -281,8 +282,9 @@ func durableSendError(err error) error {
 }
 
 func (op *snajpagentDurableSendRequest) DeliveriesV2(ctx context.Context, _ backend.Identity) (backend.DeliveryCollectionV2, error) {
+	const recentLimit = 100
 	out := backend.DeliveryCollectionV2{Version: 2, Scope: op.identity.ScopeKey}
-	rows, err := op.store.ListIntake(ctx, op.key(""), 100)
+	rows, err := op.store.ListIntake(ctx, op.key(""), recentLimit)
 	if err != nil {
 		return out, op.publishStatus(ctx, err)
 	}
@@ -292,13 +294,22 @@ func (op *snajpagentDurableSendRequest) DeliveriesV2(ctx context.Context, _ back
 			out.CanEnqueue, out.Selection = true, snajpagentDurableSendSelection(selected)
 		}
 	}
-	for _, row := range rows {
+	recent := 0
+	for _, row := range slices.Backward(rows) {
 		status, err := op.status(ctx, row)
 		if err != nil {
 			return out, op.publishStatus(ctx, err)
 		}
+		switch status.State {
+		case backend.DeliverySent, backend.DeliveryNotSent, backend.DeliveryWithdrawn:
+			if recent == recentLimit {
+				continue
+			}
+			recent++
+		}
 		out.Entries = append(out.Entries, status)
 	}
+	slices.Reverse(out.Entries)
 	return out, durableSendError(op.preparePublication(ctx))
 }
 
@@ -319,24 +330,16 @@ func (op *snajpagentDurableSendRequest) AdmitDeliveryV2(ctx context.Context, _ b
 			Mode: inputdelivery.ManagedIntakeSend, Message: input.Message, SelectionSHA256: input.Selection,
 		}
 		selected, err := op.selectDestination(ctx, dest)
-		if err != nil || input.Selection != snajpagentDurableSendSelection(selected) {
-			// A stale selector cannot create a new job. It can recover an
-			// exact acknowledged request under current same-owner authority.
-			row, err := op.store.LoadIntake(ctx, key)
+		if err != nil {
+			// Without positive selection proof, recover only an existing ID.
+			row, err := op.store.ResolvePlainIntake(ctx, key, dest, request, false, op.admitLocked)
 			if errors.Is(err, inputdelivery.ErrNotFound) {
-				return row, &backend.DeliveryError{Code: "delivery_selection_changed"}
+				return row, &backend.DeliveryError{Code: "delivery_unavailable"}
 			}
-			if err != nil {
-				return row, err
-			}
-			dest.StopOperationID = row.Destination.StopOperationID
-			dest.PolicySHA256, dest.SettingsSHA256 = row.Destination.PolicySHA256, row.Destination.SettingsSHA256
-			if dest != row.Destination || row.Request != nil &&
-				(row.Request.Mode != request.Mode || row.Request.Message != request.Message ||
-					row.Request.SelectionSHA256 != request.SelectionSHA256 || len(row.Request.AttachmentIDs) != 0) {
-				return row, inputdelivery.ErrConflict
-			}
-			return row, nil
+			return row, err
+		}
+		if input.Selection != snajpagentDurableSendSelection(selected) {
+			return op.store.ResolvePlainIntake(ctx, key, selected, request, true, op.admitLocked)
 		}
 		row, err := op.store.AdmitIntake(ctx, key, selected, request, op.admitLocked)
 		if err == nil && row.State == inputdelivery.ManagedIntakeQueued {

@@ -53,6 +53,7 @@ const (
 	managedIntakeWhere     = "workspace=? AND slug=? AND incarnation=? AND member=? AND conversation=?"
 	managedIntakeColumns   = "workspace,slug,incarnation,member,conversation,id,sequence,revision,state,head,due_ms,attempt,native_id,destination,request"
 	managedIntakeListLimit = 100
+	managedIntakeCapacity  = 20
 )
 
 type ManagedIntakeMode string
@@ -181,6 +182,10 @@ func (r ManagedIntakeRequest) kind() ManagedKind {
 		return ManagedDirect
 	}
 	return ManagedComposer
+}
+
+func (r ManagedIntakeRequest) plainLead(k ManagedIntakeKey) bool {
+	return k.Member == "lead" && r.Mode == ManagedIntakeSend && len(r.AttachmentIDs) == 0
 }
 
 func (r ManagedIntakeRequest) valid(k ManagedIntakeKey) bool {
@@ -488,7 +493,8 @@ WHERE kind IN (?1,CAST(?1 AS BLOB)) AND session_workspace IN (?2,CAST(?2 AS BLOB
 	return nil
 }
 
-func (s *ManagedStore) insertIntake(ctx context.Context, k ManagedIntakeKey, d ManagedIntakeDestination, request *ManagedIntakeRequest) (ManagedIntake, error) {
+func (s *ManagedStore) insertIntake(ctx context.Context, k ManagedIntakeKey, d ManagedIntakeDestination,
+	request *ManagedIntakeRequest, state ManagedIntakeState) (ManagedIntake, error) {
 	if err := s.checkIntakeLegacyKeys(ctx, k, k.ID); err != nil {
 		return ManagedIntake{}, err
 	}
@@ -497,15 +503,24 @@ func (s *ManagedStore) insertIntake(ctx context.Context, k ManagedIntakeKey, d M
 		return ManagedIntake{}, ErrInvalid
 	}
 	head := false
-	state := ManagedIntakeDropped
-	var input []byte
-	if request != nil {
+	if state == ManagedIntakeQueued {
+		var count int
+		if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM (SELECT 1 FROM "+managedIntakeTable+
+			" WHERE "+managedIntakeWhere+" AND "+managedIntakeActive+" LIMIT ?)",
+			append(k.args(), managedIntakeCapacity)...).Scan(&count); err != nil {
+			return ManagedIntake{}, err
+		}
+		if count >= managedIntakeCapacity {
+			return ManagedIntake{}, ErrCapacity
+		}
 		if exists, err := s.intakeHasHead(ctx, k); err != nil {
 			return ManagedIntake{}, err
 		} else {
 			head = !exists
 		}
-		state = ManagedIntakeQueued
+	}
+	var input []byte
+	if request != nil {
 		input, err = json.Marshal(request)
 		if err != nil || len(input) > 131072 {
 			return ManagedIntake{}, ErrInvalid
@@ -524,6 +539,27 @@ func (s *ManagedStore) insertIntake(ctx context.Context, k ManagedIntakeKey, d M
 // AdmitIntake commits before returning a public delivery receipt. admit
 // rechecks authority already held by the caller, without locks or native I/O.
 func (s *ManagedStore) AdmitIntake(ctx context.Context, k ManagedIntakeKey, d ManagedIntakeDestination, r ManagedIntakeRequest, admit func(context.Context) error) (ManagedIntake, error) {
+	return s.admitIntake(ctx, k, d, r, ManagedIntakeQueued, admit)
+}
+
+// ResolvePlainIntake recovers an exact plain lead delivery under current
+// custody. A caller that has proved a changed selection can fence a missing
+// ID with a terminal no-issue row in the same transaction. An unavailable
+// selection permits recovery only.
+func (s *ManagedStore) ResolvePlainIntake(ctx context.Context, k ManagedIntakeKey, d ManagedIntakeDestination,
+	r ManagedIntakeRequest, selectionChanged bool, admit func(context.Context) error) (ManagedIntake, error) {
+	if !r.plainLead(k) {
+		return ManagedIntake{}, ErrInvalid
+	}
+	var onMiss ManagedIntakeState
+	if selectionChanged {
+		onMiss = ManagedIntakeNotSent
+	}
+	return s.admitIntake(ctx, k, d, r, onMiss, admit)
+}
+
+func (s *ManagedStore) admitIntake(ctx context.Context, k ManagedIntakeKey, d ManagedIntakeDestination,
+	r ManagedIntakeRequest, onMiss ManagedIntakeState, admit func(context.Context) error) (ManagedIntake, error) {
 	if admit == nil || !k.valid(s.workspace, true) || !d.valid(k) || !r.valid(k) {
 		return ManagedIntake{}, ErrInvalid
 	}
@@ -539,16 +575,21 @@ func (s *ManagedStore) AdmitIntake(ctx context.Context, k ManagedIntakeKey, d Ma
 		current, err := s.loadIntake(ctx, k)
 		switch {
 		case errors.Is(err, ErrNotFound):
-			out, err = s.insertIntake(ctx, k, d, &r)
+			if onMiss == "" {
+				return err
+			}
+			out, err = s.insertIntake(ctx, k, d, &r, onMiss)
 			return err
 		case err != nil:
 			return err
-		case current.Request == nil:
-			if !current.Destination.sameCustody(d) {
-				return ErrConflict
-			}
-		default:
-			if current.Destination != d || !reflect.DeepEqual(*current.Request, r) {
+		case !current.Destination.sameCustody(d):
+			return ErrConflict
+		case current.Request != nil:
+			// A stale-selector refusal records the custody verified at
+			// refusal time, even if the original selection later returns.
+			unissuedPlainRefusal := current.State == ManagedIntakeNotSent && current.Attempt == 0 && r.plainLead(k)
+			if !reflect.DeepEqual(*current.Request, r) ||
+				onMiss == ManagedIntakeQueued && current.Destination != d && !unissuedPlainRefusal {
 				return ErrConflict
 			}
 		}
@@ -575,7 +616,7 @@ func (s *ManagedStore) DropIntake(ctx context.Context, k ManagedIntakeKey, d Man
 		current, err := s.loadIntake(ctx, k)
 		switch {
 		case errors.Is(err, ErrNotFound):
-			out, err = s.insertIntake(ctx, k, d, nil)
+			out, err = s.insertIntake(ctx, k, d, nil, ManagedIntakeDropped)
 			return err
 		case err != nil:
 			return err
