@@ -2451,7 +2451,9 @@
     const owner = binding()?.content;
     const admittedOwner = () => token(owner) && binding()?.content === owner ? owner : "";
     const matchesOwner = saved => !saved || saved === admittedOwner();
-    const reloadedTab = !browser.opener && browser.performance?.getEntriesByType("navigation")[0]?.type === "reload";
+    const navigationType = !browser.opener && browser.performance?.getEntriesByType("navigation")[0]?.type;
+    const reloadedTab = navigationType === "reload";
+    const returnedTab = navigationType === "navigate" || navigationType === "back_forward";
     const turnID = value => /^[0-9a-f]{32}$/.test(value || "");
     const plainAttempt = value => !value.action && !value.plan && !value.ordinary && !value.attachmentIds?.length &&
       (value.delivery === "steer" ? turnID(value.turn) : !value.delivery && !value.turn) && Boolean(value.message) &&
@@ -2556,8 +2558,9 @@
     const lookupDenied = (state, original) => state.deliveryChecks.get(original.id)?.denied === true;
     const automaticAttempt = (state, original) => state.key === leadKey && plainAttempt(original) && admittedOwner() &&
       (canRenew() || state.deliveryChecks.get(original.id)?.renewal && lookupDenied(state, original)) &&
-      (original.owner ? original.owner === owner && (reloadedTab || state.ownedWaiting.has(original.id)) :
-        state.originalDReload === original.id && binding()?.hasAttribute("data-original-previous-primary"));
+      (original.owner ? original.owner === owner :
+        state.originalDRecovery === original.id && binding()?.hasAttribute("data-original-previous-primary")) &&
+      (reloadedTab || state.ownedWaiting.has(original.id) || state.returnedDirect === original.id);
     const automaticHead = (state, attempts = state.attempts) => {
       const eligible = attempts?.filter(attempt => automaticAttempt(state, attempt));
       // Only one automatic issue can be outstanding. Storage keys cannot
@@ -2570,7 +2573,9 @@
     const drivesLookup = (state, original) => canLookup(state, original) &&
       (automaticAttempt(state, original) && state.attempts?.some(entry => entry.id === original.id) ?
         automaticHead(state)?.id === original.id :
-        admittedOwner() && token(getScope()) && (reloadedTab || state.issuedHere.has(original.id)));
+        admittedOwner() && token(getScope()) &&
+        (reloadedTab || state.issuedHere.has(original.id) ||
+          state.returnedDirect === original.id && state.previews.some(row => row.original === original)));
     const manualAttempt = (state, original) => canLookup(state, original) && !drivesLookup(state, original) &&
       !automaticAttempt(state, original) && !lookupDenied(state, original);
     const automaticWaiting = entry => {
@@ -2643,9 +2648,18 @@
       state.previews = saved?.accepted || [];
       if (!saved) return null;
       const [legacyOriginal] = saved.attempts;
-      if (key === leadKey && reloadedTab && saved.attempts.length === 1 && !legacyOriginal.owner &&
+      if (key === leadKey && (reloadedTab || returnedTab) && saved.attempts.length === 1 && !legacyOriginal.owner &&
           !legacyOriginal.delivery && plainAttempt(legacyOriginal) && binding()?.hasAttribute("data-original-previous-primary")) {
-        state.originalDReload = legacyOriginal.id;
+        state.originalDRecovery = legacyOriginal.id;
+      }
+      if (key === leadKey && returnedTab && admittedOwner()) {
+        const plain = saved.attempts.filter(plainAttempt);
+        const [original] = plain;
+        // The returned head can check its receipt without inheriting a gesture.
+        if (plain.length === 1 && (original.owner === owner || original.id === state.originalDRecovery) &&
+            (!original.delivery || original.unbound && original.previousOffers?.some(offer => !offer.delivery))) {
+          state.returnedDirect = original.id;
+        }
       }
       state.dispatch = createMessageDispatch({storage, key: `${prefix}.order`, validateWaiting: entry => validWaiting(entry, key),
         selectWaitingIndex(entries) {
@@ -2975,12 +2989,15 @@
     const receiptCandidates = state => [...(state.attempts || []),
       ...state.previews.filter(row => !row.failed && !row.anchor).map(row => row.original)];
     const scheduledReceipts = state => receiptCandidates(state).filter(original => drivesLookup(state, original));
+    const deliveryReady = (state, original) => !lookupDenied(state, original) &&
+      (state.returnedDirect !== original.id ||
+        canRenew() && (state.issuedHere.has(original.id) || hasFreshNewest() && inputReady()));
     const activityActiveMs = assets.refreshPolicy?.activityActiveMs ?? 5000;
     const deliveryDelay = check => Math.min(activityActiveMs, 2 * check.delay);
     const scheduleDeliveryCheck = () => {
       const state = target;
       if (deliveryCheckTimer !== null || !online()) return;
-      const candidates = scheduledReceipts(state).filter(original => !lookupDenied(state, original));
+      const candidates = scheduledReceipts(state).filter(original => deliveryReady(state, original));
       if (!candidates.length) return;
       const due = original => state.deliveryChecks.get(original.id)?.due ?? 0;
       const next = candidates.reduce((a, b) => due(a) <= due(b) ? a : b);
@@ -2988,10 +3005,10 @@
         deliveryCheckTimer = null;
         if (target !== state || blocked || active || state.dispatch?.active ||
             !currentScope() || !ownsScope() || !online() || !scheduledReceipts(state).includes(next) ||
-            lookupDenied(state, next)) { update(); return; }
+            !deliveryReady(state, next)) { update(); return; }
         // Give the qualified FIFO head its turn as soon as its backoff expires.
         const head = automaticHead(state);
-        const renewal = canRenew() && head && !lookupDenied(state, head) && due(head) <= Date.now();
+        const renewal = canRenew() && head && deliveryReady(state, head) && due(head) <= Date.now();
         const original = renewal ? head : next;
         const check = state.deliveryChecks.get(original.id) || {id: original.id, due: 0, delay: 1000, index: 0};
         state.deliveryChecks.set(original.id, check);
@@ -3180,7 +3197,8 @@
             const proof = error[protectedSendRenewal];
             const reservedDirect = proof === "direct" && !request.delivery ||
               state.renewal?.id === original.id && state.renewal.reservedDirect === true;
-            if ((proof === true || proof === "direct" && !request.delivery) && error.retryable === true) {
+            if ((proof === "direct" && !request.delivery || proof === true && state.returnedDirect !== original.id) &&
+                error.retryable === true) {
               if (state.provedLookup?.id !== original.id || reservedDirect && !state.renewal?.reservedDirect) {
                 state.provedLookup = original;
                 state.renewal = {id: original.id, selection: original.selection, proved: true, notBefore: 0,
