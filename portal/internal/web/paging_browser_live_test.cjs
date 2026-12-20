@@ -224,16 +224,23 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     itemId: `${turnId}/${index}`, kind: "agentMessage", text: `History row ${index}`,
   });
   const committed = new Map(), posts = [], lookups = [], drops = [], legacy = [];
+  const lookupPages = [], postPages = [];
   const first = Promise.withResolvers(), second = Promise.withResolvers();
   let history = Promise.withResolvers(), working = false, lost = false;
   let canEnqueue = true, sendRights = true;
+  let reloadAdmissionHeld = true;
+  let currentSelection = selection, selectionProbe = false, refusalVisible = false;
+  const acceptedWinner = "Accepted before selector changed";
+  let composerRace = "";
+  const composerRaces = [];
+  let unknownComposerID = "";
   const mount = async () => {
     const context = await browser.newContext({ignoreHTTPSErrors: true});
     await context.route(url, async route => {
       const response = await route.fetch();
       const body = await response.text();
       assert.match(body, /<meta name="protected-conversation-binding"[^>]+>/);
-      const admission = canEnqueue ? ` data-delivery-selection="${selection}"` : "";
+      const admission = canEnqueue ? ` data-delivery-selection="${currentSelection}"` : "";
       await route.fulfill({response, body: body.replace(/<meta name="protected-conversation-binding"/,
         `<meta name="protected-conversation-binding" data-durable-delivery="2"${admission}`)});
     });
@@ -255,19 +262,41 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
       const request = route.request();
       assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
       if (request.method() === "GET") {
-        return route.fulfill({json: {version: 2, scope: inboxScope, canEnqueue, ...(canEnqueue ? {selection} : {}),
+        return route.fulfill({json: {version: 2, scope: inboxScope, canEnqueue, ...(canEnqueue ? {selection: currentSelection} : {}),
           modes: sendRights ? ["send"] : [],
-          entries: [...committed.values()]}});
+          entries: [...committed.values()].filter(row => row.clientUserMessageId !== acceptedWinnerID &&
+            (refusalVisible || row.clientUserMessageId !== selectionProbe?.id))}});
       }
       assert.equal(request.method(), "POST");
       const body = request.postDataJSON();
       const id = body.clientUserMessageId;
       assert.match(id, /^[0-9a-f-]{36}$/);
-      assert.deepEqual(body, {version: 2, clientUserMessageId: id, message: body.message, selection, mode: "send"});
+      assert.deepEqual(body, {version: 2, clientUserMessageId: id, message: body.message,
+        selection: body.message === "Lost at old selection" ? selection : currentSelection, mode: "send"});
       posts.push(body);
+      postPages.push(request.frame().page());
       if (body.message === "Lost before commit" && !lost) { lost = true; return route.abort(); }
+      if (body.message === "Reload opener-backed draft" && reloadAdmissionHeld) return route.abort();
       const row = {version: 2, scope: inboxScope, clientUserMessageId: id, sequence: committed.size + 1, mode: "send", state: "queued"};
+      if (body.message === "Lost at old selection") {
+        if (!selectionProbe) {
+          selectionProbe = {id, posts: 1};
+          return route.abort();
+        }
+        assert.equal(id, selectionProbe.id);
+        assert.notEqual(body.selection, currentSelection);
+        selectionProbe.posts++;
+        if (selectionProbe.posts === 2) {
+          return route.fulfill({status: 409, json: {code: "delivery_selection_changed"}});
+        }
+        committed.set(id, {...row, state: "not_sent"});
+        return route.abort(); // Commit the refusal and lose its HTTP response.
+      }
       committed.set(id, row);
+      if (body.message === acceptedWinner) {
+        acceptedWinnerID = id;
+        return route.abort();
+      }
       if (posts.length === 1) await first.promise;
       if (posts.length === 2) await second.promise;
       if (body.message === "Browser closed") return route.abort();
@@ -287,11 +316,35 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
       }
       assert.equal(request.method(), "GET");
       lookups.push(id);
+      lookupPages.push(request.frame().page());
+      if (id === selectionProbe?.id && row && !refusalVisible) {
+        return route.fulfill({status: 503, json: {code: "delivery_unavailable"}});
+      }
+      if (!row && reloadAdmissionHeld && posts.some(body => body.message === "Reload opener-backed draft" &&
+          body.clientUserMessageId === id)) return route.fulfill({status: 503, json: {code: "delivery_unavailable"}});
       return row ? route.fulfill({json: row}) : route.fulfill({status: 404, json: {code: "delivery_not_found"}});
     });
     await context.route("**/message", async route => {
       const request = route.request(), body = request.postDataJSON();
       assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+      if (body.message === "Unknown legacy attempt") {
+        if (body.retry) assert.equal(body.clientUserMessageId, unknownComposerID);
+        else {
+          assert.equal(unknownComposerID, "");
+          unknownComposerID = body.clientUserMessageId;
+        }
+        return route.fulfill({status: 409, json: {code: "message_delivery_unknown", notSent: false}});
+      }
+      assert.ok(!composerRaces.some(held => held.id === body.clientUserMessageId),
+        "a definite pre-issue refusal must not renew or replay its original attempt");
+      if (!body.retry && body.message === composerRace) {
+        assert.equal(request.headers()["x-workspace-send-renewal"], undefined);
+        composerRaces.push({id: body.clientUserMessageId, delivery: body.delivery});
+        const head = `10000000-0000-4000-8000-${String(composerRaces.length).padStart(12, "0")}`;
+        committed.set(head, {version: 2, scope: inboxScope, clientUserMessageId: head, sequence: committed.size + 1,
+          mode: "send", state: "queued"});
+        return route.fulfill({status: 503, json: {code: "message_not_sent", notSent: true, retryable: false}});
+      }
       if (!body.retry) legacy.push({body, frontier: request.headers()["x-workspace-send-frontier"]});
       return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId,
         turnId: body.delivery === "steer" ? turnId : "", steered: body.delivery === "steer"}});
@@ -300,8 +353,37 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     page.on("pageerror", error => console.error("durable composer page error", error));
     await page.goto(url);
     await expect(page.locator('meta[name="protected-conversation-binding"]')).toHaveAttribute("data-durable-delivery", "2");
-    return {context, page, draft: page.locator("#message-form textarea"), send: page.locator("#message-send"),
-      queue: page.locator("#message-queue"), receipts: page.locator("#queue-list [data-portal-delivery]")};
+    return {context, ...controls(page)};
+  };
+  const controls = page => ({page, draft: page.locator("#message-form textarea"), send: page.locator("#message-send"),
+    queue: page.locator("#message-queue"), receipts: page.locator("#queue-list [data-portal-delivery]")});
+  const returnToConversation = async page => {
+    await page.locator('[data-session-tab="settings"]').click();
+    await page.locator('[data-session-tab="codex"]').click();
+  };
+  let acceptedWinnerID = "";
+  const clearComposerRace = async (target, delivery) => {
+    await expect.poll(() => composerRaces.at(-1)?.delivery).toBe(delivery);
+    await expect(target.draft).toHaveValue(composerRace);
+    await returnToConversation(target.page);
+    await expect(target.receipts.and(target.page.locator('[data-receipt-state="queued"]'))).toHaveCount(1);
+    await expect(target.send).toBeDisabled();
+    await expect(target.queue).toBeDisabled();
+    for (const [id, row] of committed) {
+      if (row.state === "queued") committed.set(id, {...row, state: "not_sent"});
+    }
+    await returnToConversation(target.page);
+    await expect(target.send).toBeEnabled({timeout: 12_000});
+    await expect(target.queue).toBeEnabled();
+    composerRace = "";
+  };
+  const open = async parent => {
+    const opened = parent.waitForEvent("popup");
+    await parent.evaluate(url => { window.open(url, "_blank"); }, url);
+    const child = await opened;
+    await child.waitForLoadState("domcontentloaded");
+    assert.equal(await child.evaluate(() => Boolean(window.opener)), true);
+    return controls(child);
   };
   let initial, returned;
   try {
@@ -364,20 +446,44 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     await returned.page.evaluate(() => window.dispatchEvent(new Event("online")));
     await returned.draft.fill("Pinned steer");
     await expect(returned.send).toHaveText("Steer now", {timeout: 12_000});
+    await expect(returned.send).toBeDisabled();
+    await expect(returned.queue).toBeDisabled();
+    await returned.queue.dispatchEvent("click");
+    await returned.draft.press("Enter");
+    await expect(returned.draft).toHaveValue("Pinned steer");
+    assert.equal(legacy.length, 0);
+    for (const [id, row] of committed) {
+      if (row.state === "queued") committed.set(id, {...row, state: "not_sent"});
+    }
+    await returned.page.evaluate(() => window.dispatchEvent(new Event("online")));
     await expect(returned.send).toBeEnabled();
     await expect(returned.queue).toBeEnabled();
+    composerRace = "Pinned steer";
+    await returned.send.click();
+    await clearComposerRace(returned, "steer");
+    await expect(returned.draft).toHaveValue("Pinned steer");
     await returned.send.click();
     await expect.poll(() => legacy.length).toBe(1);
     assert.equal(legacy[0].frontier, steerFrontier);
     assert.equal(legacy[0].body.delivery, "steer");
     await returned.draft.fill("Explicit next");
     await expect(returned.queue).toBeEnabled();
+    composerRace = "Explicit next";
+    await returned.queue.click();
+    await clearComposerRace(returned, "followUp");
+    await expect(returned.draft).toHaveValue("Explicit next");
     await returned.queue.click();
     await expect.poll(() => legacy.length).toBe(2);
     assert.equal(legacy[1].frontier, queueFrontier);
     assert.equal(legacy[1].body.delivery, "followUp");
     assert.equal(posts.length, 5);
     await expect(returned.page.getByRole("button", {name: "Resume sending", exact: true})).toHaveCount(0);
+    await returned.draft.fill("Unknown legacy attempt");
+    await returned.queue.click();
+    await expect.poll(() => Boolean(unknownComposerID)).toBe(true);
+    await expect(returned.draft).toHaveValue("");
+    await expect.poll(() => returned.page.evaluate(id => Object.keys(sessionStorage).some(
+      key => key.endsWith(`.unresolved.${id}`)), unknownComposerID)).toBe(true);
     await returned.draft.fill("Draft after grant loss");
     await returned.page.evaluate(() => { document.body.dataset.conversationScope = "f".repeat(64); });
     await expect(returned.receipts).toHaveCount(0);
@@ -388,11 +494,14 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     await returned.context.close();
     returned = null;
     working = false;
+    // Keep an outstanding row so the no-selector Drop still exercises DELETE.
+    const waiting = committed.get(posts[2].clientUserMessageId);
+    committed.set(waiting.clientUserMessageId, {...waiting, state: "queued"});
     canEnqueue = false;
     sendRights = false;
     returned = await mount();
     const queued = returned.receipts.and(returned.page.locator('[data-receipt-state="queued"]'));
-    await expect(queued).toHaveCount(2);
+    await expect(queued).toHaveCount(1);
     const drop = queued.first().getByRole("button", {name: "Drop message", exact: true});
     await expect(drop).toBeDisabled();
     await drop.dispatchEvent("click");
@@ -404,9 +513,83 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     await expect(returned.send).toBeDisabled();
     await drop.click();
     await expect.poll(() => drops).toEqual([posts[1].clientUserMessageId, posts[2].clientUserMessageId]);
-    await expect(queued).toHaveCount(1);
+    await expect(queued).toHaveCount(0);
     await expect(returned.draft).toHaveValue("Retained while fresh Send is held");
     assert.equal(posts.length, 5);
+
+    canEnqueue = true;
+    const popup = await open(returned.page);
+    const reloadText = "Reload opener-backed draft";
+    await popup.draft.fill(reloadText);
+    await popup.send.click();
+    await expect.poll(() => posts.length).toBe(6);
+    const saved = posts[5];
+    await expect(popup.receipts.getByText("Portal acceptance could not be confirmed.", {exact: true})).toBeVisible();
+    const clone = await open(popup.page);
+    await clone.draft.fill("Unrelated draft");
+    await expect(clone.send).toBeEnabled();
+    await expect(clone.receipts.getByText(reloadText, {exact: true})).toHaveCount(0);
+    assert.ok(!lookupPages.includes(clone.page) && !postPages.includes(clone.page));
+    await clone.page.close();
+
+    reloadAdmissionHeld = false;
+    await popup.page.reload();
+    await expect.poll(() => posts.length, {timeout: 12_000}).toBe(7);
+    assert.deepEqual(posts[6], saved);
+    assert.equal(postPages[6], popup.page);
+    assert.ok(lookups.includes(saved.clientUserMessageId));
+    assert.ok(committed.has(saved.clientUserMessageId));
+    await expect(popup.receipts.and(popup.page.locator('[data-receipt-state="queued"]'))).toHaveCount(1);
+    committed.set(saved.clientUserMessageId, {...committed.get(saved.clientUserMessageId), state: "sent",
+      receipt: {eventKind: "input_received", eventSequence: 51}});
+    entries.push({itemId: "event/51/input_received", kind: "userMessage", text: reloadText});
+    await popup.page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(popup.page.locator("#transcript .message.user").getByText(reloadText, {exact: true})).toHaveCount(1);
+    await expect(popup.receipts.getByText(reloadText, {exact: true})).toHaveCount(0);
+
+    await popup.draft.fill("Lost at old selection");
+    await popup.send.click();
+    await expect.poll(() => selectionProbe?.posts).toBe(1);
+    currentSelection = "8".repeat(64);
+    canEnqueue = false;
+    await popup.page.reload();
+    await expect.poll(() => lookups.includes(selectionProbe.id)).toBe(true);
+    await popup.draft.fill("Successor at new selection");
+    await expect(popup.send).toBeDisabled();
+    assert.equal(selectionProbe.posts, 1, "a scoped miss without a current selector cannot reissue the head");
+    // Regrant the same owner. The head must keep its old selector.
+    canEnqueue = true;
+    await returnToConversation(popup.page);
+    await expect.poll(() => selectionProbe.posts, {timeout: 12_000}).toBeGreaterThanOrEqual(2);
+    await popup.send.click();
+    await popup.draft.fill("Later draft after changed selection");
+    // A prior simulated 409 is insufficient to drain the FIFO. An ordinary
+    // return runs the existing recovery before the successor can advance.
+    await returnToConversation(popup.page);
+    await expect.poll(() => committed.get(selectionProbe.id)?.state, {timeout: 18_000}).toBe("not_sent");
+    assert.ok(!posts.some(body => body.message === "Successor at new selection"));
+    refusalVisible = true;
+    await returnToConversation(popup.page);
+    await expect.poll(() => posts.filter(body => body.message === "Successor at new selection").length,
+      {timeout: 12_000}).toBe(1);
+    const refused = popup.receipts.and(popup.page.locator('[data-receipt-state="not_sent"]'))
+      .filter({hasText: "Lost at old selection"});
+    await expect(refused).toHaveCount(1);
+    await expect(popup.draft).toHaveValue("Later draft after changed selection");
+    assert.equal(drops.length, 2);
+    assert.equal(legacy.length, 2);
+
+    await popup.draft.fill(acceptedWinner);
+    await popup.send.click();
+    await expect.poll(() => Boolean(acceptedWinnerID)).toBe(true);
+    currentSelection = "9".repeat(64);
+    await popup.page.reload();
+    await expect.poll(() => lookups.includes(acceptedWinnerID), {timeout: 12_000}).toBe(true);
+    await expect(popup.receipts.getByText(acceptedWinner, {exact: true})).toBeVisible();
+    assert.equal(posts.filter(body => body.message === acceptedWinner).length, 1);
+    assert.equal(committed.get(acceptedWinnerID).state, "queued");
+    assert.equal(drops.length, 2);
+    await popup.page.close();
   } finally {
     first.resolve(); second.resolve(); history.resolve();
     await initial?.context.close();

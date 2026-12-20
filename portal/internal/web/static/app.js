@@ -2513,7 +2513,8 @@
         if (!binding || !currentEntry(binding, entry) || withdrawals.has(entry.id)) return;
         const first = fresh.delete(entry.id), prior = statuses.get(entry.id);
         let receipt = prior?.mode === "send" || prior?.state === "withdrawn" ? prior : undefined;
-        let refusal;
+        let refusal, freshEnqueue = false;
+        if (!echoes.has(entry.id)) echoes.set(entry.id, {text: entry.message, owner: binding.owner});
         submitting = entry.id;
         changed();
         try {
@@ -2528,11 +2529,16 @@
           }
           if (!sameScope(binding) || withdrawals.has(entry.id)) return;
           if (!entry.dropRequested && !receipt) {
-            if (dispatch.entries[0]?.dropRequested || !sameSelection(access(), entry)) return;
+            const current = access(), head = dispatch.entries[0];
+            if (head?.id !== entry.id || head.dropRequested || !current?.selection) return;
+            freshEnqueue = first && sameSelection(current, entry);
+            if (!freshEnqueue && !canWithdraw(current)) return;
+            // The original selector can recover a winner or record a durable
+            // refusal. It never authorizes fresh work under a changed selector.
             receipt = await api.admit(binding, entry);
           }
         } catch (error) {
-          if (first && api.refused(error)) refusal = error;
+          if (freshEnqueue && sameSelection(access(), entry) && api.refused(error)) refusal = error;
           else { failAccess(binding, error); return; }
         } finally {
           submitting = null;
@@ -2575,6 +2581,11 @@
     return {
       get size() { return Math.max(dispatch.entries.length, [...echoes.keys()].filter(id =>
         !["withdrawn", "not_sent"].includes(statuses.get(id)?.state)).length); },
+      holdsComposer() {
+        const binding = selected();
+        return Boolean(binding && (dispatch.entries.some(entry => currentEntry(binding, entry)) ||
+          [...statuses.values()].some(row => ["queued", "dispatching", "pending", "unknown"].includes(row.state))));
+      },
       canCapture(binding) { return Boolean(selected() && !denied && binding?.selection && dispatch.available); },
       capture(binding, entry) {
         if (denied || !sameScope(binding) || !sameSelection(binding, entry) ||
@@ -2924,6 +2935,7 @@
         },
         canDispatch: entry => form && target === state && !blocked && !active &&
           !state.attempts?.some(attempt => automaticAttempt(state, attempt)) && currentScope() && ownsScope() && online() &&
+          (!(entry.delivery === "steer" || entry.delivery === "followUp") || !inbox?.holdsComposer()) &&
           eligibleWaiting(entry) && Boolean(selectionFor(entry)),
         bindWaiting(entry) {
           const offer = liveActions()[entry.action];
@@ -3330,6 +3342,7 @@
       const captureOffers = buffering || target.dispatch?.entries.length ? lastActions : offers;
       const full = outstanding(target) >= limit;
       const space = canCapture(current, full);
+      const portalHold = inbox?.holdsComposer();
       if (!blocked && form && current) {
         if (full && !notice.textContent) show(capacity);
         else if (!full && notice.textContent === capacity) show("");
@@ -3344,11 +3357,11 @@
         renderComposerActions(send, queue, {
           steering,
           sendEnabled: portal ? Boolean(inbox && !blocked && inbox.size < limit && inbox.canCapture(portal)) :
-            canQueue && Boolean(candidate) && (buffering || inputReady()) &&
+            canQueue && Boolean(candidate) && (!portalHold || candidate.delivery !== "steer") && (buffering || inputReady()) &&
             (count ? !buffering && !target.dispatch.entries.length && !candidate.delivery && !candidate.ordinary && uploads.ready() :
               Boolean(text && (!candidate.ordinary || !text.startsWith("/")))),
           queueVisible,
-          queueEnabled: canQueue && Boolean(text && captureOffers.queue) && count === 0,
+          queueEnabled: !portalHold && canQueue && Boolean(text && captureOffers.queue) && count === 0,
         });
       }
       for (const control of page.querySelectorAll?.("[data-protected-queue-mutation], [data-protected-plan-mutation]") || []) {
@@ -3594,6 +3607,7 @@
         } catch (_) { failStorage(); }
         return;
       }
+      if (!special && (offer?.delivery === "steer" || offer?.delivery === "followUp") && inbox?.holdsComposer()) return;
       if (!canCapture()) return;
       if (!special && (!offer || !text || offer.ordinary && text.startsWith("/") || uploads?.count() ||
           offer.delivery !== "followUp" && !sending && !target.dispatch.entries.length && !inputReady())) return;
@@ -3708,9 +3722,25 @@
       update();
     };
     if (deliveryAPI && key) {
-      // An opener can clone sessionStorage. Its copy must never feed this tab's FIFO.
-      const order = browser.opener ? `.delivery-v2.${browser.crypto.randomUUID()}` : ".delivery-v2";
-      inbox = createProtectedDeliveryInbox({api: deliveryAPI, access: deliveryAccess, online, storage,
+      // Unlike sessionStorage, the opener's history entry is not copied into
+      // a newly opened window. Reuse this entry's key on a same-window reload.
+      const history = browser.history;
+      let order = ".delivery-v2", inboxStorage = storage;
+      try {
+        let tab = history.state?.protectedDeliveryTab;
+        if (browser.opener || tab) {
+          if (!/^[0-9a-f-]{36}$/.test(tab || "")) tab = browser.crypto.randomUUID();
+          const preserveTab = () => {
+            if (history.state?.protectedDeliveryTab !== tab) {
+              history.replaceState({...history.state, protectedDeliveryTab: tab}, "");
+            }
+          };
+          preserveTab();
+          page.addEventListener("session-section-change", preserveTab);
+          order += `.${tab}`;
+        }
+      } catch (_) { inboxStorage = null; }
+      inbox = createProtectedDeliveryInbox({api: deliveryAPI, access: deliveryAccess, online, storage: inboxStorage,
         key: `workspace-portal.protected-direct.${key}${order}`, changed: () => update(false),
         validText: freshText, storageFailure: failStorage, onRetired,
         onRefused(entry) {
@@ -7113,7 +7143,7 @@
         validSelection: scopeToken,
         missing: error => error.status === 404 && error.code === "delivery_not_found",
         refused: error => error.status === 400 && error.code === "delivery_invalid" ||
-          error.status === 409 && ["delivery_conflict", "delivery_selection_changed"].includes(error.code),
+          error.status === 409 && error.code === "delivery_conflict",
         async list(binding, signal) {
           const value = verifyInbox(binding, await deliveryClient(binding).deliveriesV2(deliveryOptions(binding, signal)));
           const canWithdrawSend = value.modes.includes("send");
