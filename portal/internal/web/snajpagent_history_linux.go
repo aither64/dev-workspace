@@ -1140,15 +1140,21 @@ func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Reque
 	}
 	if snajpagentStagedTextDelivery(fields, queueMutation) {
 		ctx = context.WithValue(ctx, snajpagentWebTextDeliveryKey{}, true)
-		if !retry && !queueMutation && len(ordinary) == 0 {
+		if !queueMutation && len(ordinary) == 0 {
 			// The text stage has already validated both JSON fields.
 			var delivery, text string
 			_ = json.Unmarshal(fields["delivery"], &delivery)
 			_ = json.Unmarshal(fields["message"], &text)
 			if (delivery == "" || delivery == "steer") && validSnajpagentOrdinaryText(text) {
-				ctx = context.WithValue(ctx, snajpagentWebPlainSendKey{}, true)
-				if delivery == "" {
-					ctx = context.WithValue(ctx, snajpagentWebPlainDirectKey{}, true)
+				renewal := req.Header.Values(snajpagentSendRenewalHeader)
+				if retry && len(renewal) == 1 && renewal[0] == "1" {
+					ctx = context.WithValue(ctx, snajpagentWebSendLookupRenewalKey{}, true)
+				}
+				if !retry {
+					ctx = context.WithValue(ctx, snajpagentWebPlainSendKey{}, true)
+					if delivery == "" {
+						ctx = context.WithValue(ctx, snajpagentWebPlainDirectKey{}, true)
+					}
 				}
 			}
 		}
@@ -1159,6 +1165,7 @@ func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Reque
 
 type snajpagentWebStopKey struct{}
 type snajpagentWebDirectRetryKey struct{}
+type snajpagentWebSendLookupRenewalKey struct{}
 type snajpagentWebTextDeliveryKey struct{}
 type snajpagentWebPlainSendKey struct{}
 type snajpagentWebPlainDirectKey struct{}

@@ -140,7 +140,11 @@ func (op *snajpagentWebDirect) composer(ctx context.Context, id backend.Identity
 	delivery := snajpagentDirectDelivery{key: key, store: op.store, checkRead: read,
 		access: snajpagentDirectAccess{inputEvent: &op.inputEvent}}
 	var result backend.SendResult
-	if input.retry {
+	renewMissing := input.retry && input.action == inputdelivery.ComposerSteer &&
+		errors.Is(err, inputdelivery.ErrNotFound) && op.wantsSendLookupRenewal(ctx, input.id, input.text)
+	if renewMissing {
+		result, err = backend.SendResult{Outcome: backend.NotSubmitted, Retryable: true}, nil
+	} else if input.retry {
 		if errors.Is(err, inputdelivery.ErrNotFound) {
 			return held, sessionlaunch.ErrHeld
 		}
@@ -164,6 +168,11 @@ func (op *snajpagentWebDirect) composer(ctx context.Context, id backend.Identity
 	op.sendRenewal = !input.retry && input.action == inputdelivery.ComposerSteer &&
 		result.Outcome == backend.NotSubmitted && result.Retryable
 	op.transport.checkPublication = operator
+	if renewMissing {
+		if err := op.markSendLookupRenewal(ctx); err != nil {
+			return held, err
+		}
+	}
 	return op.publishSend(ctx, result, busy)
 }
 

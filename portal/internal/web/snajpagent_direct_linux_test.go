@@ -2314,6 +2314,23 @@ func TestSnajpagentProtectedDirectHTTPRecoversOriginalSend(t *testing.T) {
 				t.Fatalf("expected one dispatch and one passive contact, got %d contacts, %d pins", f.connects.Load(), f.pins.Load())
 			}
 			<-settled
+			if mode == "missing" {
+				enableSnajpagentSendLookupRenewal(f, true)
+				f.peer = func(w *initialInputWirePeer) error {
+					if err := wire.lookupMiss(w); err != nil {
+						return err
+					}
+					return w.closed()
+				}
+				lookup := f.post(t, scope, frontier, directHTTPBody(true), func(req *http.Request) {
+					req.Header.Set(snajpagentSendRenewalHeader, "1")
+				}, nil)
+				awaitInitialInputPeer(t, f.done)
+				if lookup.Code != http.StatusConflict || lookup.Header().Get(snajpagentSendRenewalHeader) != "" ||
+					!strings.Contains(lookup.Body.String(), "message_delivery_unknown") || f.pins.Load() != 1 || f.connects.Load() != 3 {
+					t.Fatalf("issued attempt with a native miss renewed Send: %d %s", lookup.Code, lookup.Body)
+				}
+			}
 			wantProof := inputdelivery.ManagedProofAccepted
 			switch mode {
 			case "canceled-http":
@@ -2543,6 +2560,257 @@ func TestSnajpagentProtectedDirectHTTPRefusesBeforeEffect(t *testing.T) {
 		_, err := store.Load(t.Context(), wire.key())
 		if !errors.Is(err, inputdelivery.ErrNotFound) {
 			return fmt.Errorf("refused work left a row: %v", err)
+		}
+		return nil
+	})
+}
+
+func enableSnajpagentSendLookupRenewal(f *protectedDirectHTTPFixture, previous bool) {
+	installed := f.server.config.SnajpagentNew
+	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
+	pair := &SnajpagentPairedWriter{PackageRoot: f.config.PackageRoot, Check: installed.CheckOperator}
+	if previous {
+		installed.PreviousPrimaryWriter = pair
+	} else {
+		installed.PairedWriter = pair
+	}
+	f.server.snajpagentHistory.services.protected.turns = true
+}
+
+func TestSnajpagentProtectedSendHTTPLookupRenewal(t *testing.T) {
+	for _, delivery := range []string{"", "steer"} {
+		name := "Direct"
+		if delivery != "" {
+			name = "Steer"
+		}
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				mark      []string
+				row       inputdelivery.ManagedKind
+				missing   bool
+				withdraw  bool
+				publish   bool
+				otherMode bool
+				ordinary  bool
+				previous  bool
+				renew     bool
+			}{
+				{name: "H", mark: []string{"1"}, renew: true},
+				{name: "D previous primary", mark: []string{"1"}, previous: true, renew: true},
+				{name: "old client"},
+				{name: "duplicated marker", mark: []string{"1", "1"}},
+				{name: "wrong marker", mark: []string{"0"}},
+				{name: "unissued Direct row", mark: []string{"1"}, row: inputdelivery.ManagedDirect},
+				{name: "unissued Composer row", mark: []string{"1"}, row: inputdelivery.ManagedComposer},
+				{name: "missing store", mark: []string{"1"}, missing: true},
+				{name: "no write authority", mark: []string{"1"}, withdraw: true},
+				{name: "authority lost before publication", mark: []string{"1"}, publish: true},
+				{name: "explicit Queue", mark: []string{"1"}, otherMode: true},
+				{name: "ordinary", mark: []string{"1"}, ordinary: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					f := newProtectedDirectHTTPFixture(t, true)
+					f.reopenPaired(t, GatewayTurnsWrite)
+					enableSnajpagentSendLookupRenewal(f, tc.previous)
+					landing := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+					f.grant, _ = f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
+					if landing.Code != http.StatusOK || f.grant == nil {
+						t.Fatalf("protected landing unavailable: %d", landing.Code)
+					}
+					f.send.Store(!tc.withdraw)
+					checks := 0
+					if tc.publish {
+						services := f.server.snajpagentHistory.services.protected
+						admit := services.admitSend
+						services.admitSend = func(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
+							checks++
+							if checks == 2 {
+								f.send.Store(false)
+							}
+							return admit(ctx, scope, lead, selection)
+						}
+					}
+					if tc.missing {
+						config := f.server.config
+						if err := os.Remove(inputdelivery.ManagedProvisionPath(config.UserStateRoot, config.Workspace)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if tc.row != "" {
+						claim := f.directFixture(directHTTPText).claim
+						claim.RequestID = strings.Repeat("a", 32)
+						row := managedLeadReservation(claim)
+						row.Key.Kind, row.Intent.Mode = tc.row, tc.row
+						if tc.row == inputdelivery.ManagedComposer {
+							row.Intent.ComposerAction = inputdelivery.ComposerSteer
+							row.Intent.TurnID = strings.Repeat("b", 32)
+						}
+						f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+							if won, err := store.CAS(t.Context(), nil, row, managedLeadAdmission(claim, row)); err != nil || !won {
+								return fmt.Errorf("seed delivery row: won=%t, %w", won, err)
+							}
+							return nil
+						})
+					}
+					mode := delivery
+					if tc.otherMode {
+						mode = "followUp"
+					}
+					if tc.ordinary {
+						mode = ""
+					}
+					body, err := json.Marshal(map[string]any{
+						"clientUserMessageId": directHTTPBrowserID, "message": directHTTPText, "retry": true, "delivery": mode,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.ordinary {
+						body = []byte(directHTTPBody(true))
+					}
+					w := f.post(t, f.grant.scope, strings.Repeat("f", 64), string(body), func(req *http.Request) {
+						for _, value := range tc.mark {
+							req.Header.Add(snajpagentSendRenewalHeader, value)
+						}
+						if tc.ordinary {
+							req.Header.Set(snajpagentOrdinarySendHeader, "1")
+						}
+					}, nil)
+					mark := w.Result().Header.Values(snajpagentSendRenewalHeader)
+					if f.connects.Load() != 0 || f.pins.Load() != 0 {
+						t.Fatal("a ledger-only lookup contacted the writer")
+					}
+					if tc.publish {
+						if checks != 2 || w.Body.Len() != 0 || w.flushes != 0 || w.Code != http.StatusOK {
+							t.Fatalf("withdrawn renewal was published: %d, %d checks, %s", w.Code, checks, w.Body)
+						}
+						return
+					}
+					if tc.renew {
+						if w.Code != http.StatusServiceUnavailable || !reflect.DeepEqual(mark, []string{"1"}) ||
+							!strings.Contains(w.Body.String(), `"code":"message_not_sent"`) ||
+							!strings.Contains(w.Body.String(), `"notSent":true`) || !strings.Contains(w.Body.String(), `"retryable":true`) ||
+							strings.Contains(w.Body.String(), `"pending":true`) || w.flushes != 1 {
+							t.Fatalf("lookup renewal = %d, %v, %s", w.Code, mark, w.Body)
+						}
+					} else if w.Code != http.StatusConflict || len(mark) != 0 ||
+						!strings.Contains(w.Body.String(), `"code":"message_delivery_unknown"`) {
+						t.Fatalf("unproved lookup renewed Send: %d, %v, %s", w.Code, mark, w.Body)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestSnajpagentProtectedDirectHTTPLookupRenewalRacesOriginal(t *testing.T) {
+	f := newProtectedDirectHTTPFixture(t, true)
+	f.reopenPaired(t, GatewayTurnsWrite)
+	enableSnajpagentSendLookupRenewal(f, true)
+	landing := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+	f.grant, _ = f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
+	if landing.Code != http.StatusOK || f.grant == nil {
+		t.Fatalf("protected landing unavailable: %d", landing.Code)
+	}
+	scope := f.grant.scope
+	frontier := f.newestFrontier(t, scope)
+	type renewalRaceRequest struct{}
+	renewalEntered := make(chan struct{})
+	entered := sync.OnceFunc(func() { close(renewalEntered) })
+	installed := f.server.config.SnajpagentNew
+	checkOperator := installed.CheckOperator
+	installed.CheckOperator = func(ctx context.Context) error {
+		if ctx.Value(renewalRaceRequest{}) == true {
+			entered()
+		}
+		return checkOperator(ctx)
+	}
+	lookup := f.post(t, scope, frontier, directHTTPBody(true), func(req *http.Request) {
+		req.Header.Set(snajpagentSendRenewalHeader, "1")
+	}, nil)
+	if lookup.Code != http.StatusServiceUnavailable || lookup.Header().Get(snajpagentSendRenewalHeader) != "1" {
+		t.Fatalf("pre-race lookup did not prove absence: %d %s", lookup.Code, lookup.Body)
+	}
+
+	wire := f.directFixture(directHTTPText)
+	submitting, allowReply := make(chan struct{}), make(chan struct{})
+	var frames atomic.Int32
+	var nativeID string
+	f.peer = func(w *initialInputWirePeer) error {
+		if frames.Add(1) == 1 {
+			proved, err := wire.acceptWebSubmit(w)
+			if err != nil {
+				return err
+			}
+			nativeID = proved.claim.RequestID
+			close(submitting)
+			select {
+			case <-allowReply:
+			case <-t.Context().Done():
+				return t.Context().Err()
+			}
+			if err := w.reply(proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+				return err
+			}
+			return w.closed()
+		}
+		proved := wire
+		proved.claim.RequestID = nativeID
+		if err := w.exchange(initialInputFrame{"type": "receipt", "id": nativeID},
+			proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	first, second := make(chan *protectedHistoryResponse, 1), make(chan *protectedHistoryResponse, 1)
+	go func() { first <- f.post(t, scope, frontier, directHTTPBody(false), nil, nil) }()
+	select {
+	case <-submitting:
+	case response := <-first:
+		t.Fatalf("original failed before native frame: %d %s", response.Code, response.Body)
+	case <-time.After(5 * time.Second):
+		t.Fatal("original did not issue")
+	}
+	firstPeer := f.done
+	go func() {
+		second <- f.post(t, scope, frontier, directHTTPBody(false), func(req *http.Request) {
+			*req = *req.WithContext(context.WithValue(req.Context(), renewalRaceRequest{}, true))
+		}, nil)
+	}()
+	select {
+	case <-renewalEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("renewed request did not reach admission")
+	}
+	close(allowReply)
+	for i, response := range []chan *protectedHistoryResponse{first, second} {
+		select {
+		case w := <-response:
+			if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), directHTTPBrowserID) ||
+				w.Header().Get(snajpagentSendRenewalHeader) != "" {
+				t.Fatalf("same-ID result = %d %s", w.Code, w.Body)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("same-ID admission did not settle")
+		}
+		if i == 0 {
+			awaitInitialInputPeer(t, firstPeer)
+		}
+	}
+	awaitInitialInputPeer(t, f.done)
+	if f.connects.Load() != 2 || f.pins.Load() != 1 || frames.Load() != 2 {
+		t.Fatalf("race used more than one dispatch path: contacts=%d pins=%d", f.connects.Load(), f.pins.Load())
+	}
+	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+		rows := 0
+		err := store.ReadDirect(t.Context(), wire.key().Session, func(row inputdelivery.ManagedAttempt) bool {
+			rows++
+			return row.Key == wire.key() && row.Claim != nil && row.Claim.RequestID == nativeID &&
+				row.InputIssued && row.InputProof.State == inputdelivery.ManagedProofAccepted
+		})
+		if rows != 1 || err != nil {
+			return fmt.Errorf("race did not retain one committed Direct row: rows=%d, %w", rows, err)
 		}
 		return nil
 	})

@@ -78,6 +78,7 @@ type snajpagentDirectAccess struct {
 
 	// Mounted Send supplies the already held destination and read fence.
 	destination   *snajpagentHistoryLead
+	renewMissing  bool
 	openPassive   func(context.Context, sessionlaunch.LeadCustody) (*sessionview.Client, func(context.Context) error, error)
 	ordinaryEvent func(string)
 	inputEvent    *string
@@ -196,6 +197,15 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 			delivery.intent.Text = row.Intent.Wire
 		}
 		return s.recoverSnajpagentDirect(ctx, scope, read, delivery, row, issue)
+	}
+
+	// Both scoped keys just missed under destination exclusion. This
+	// describes the ledger at this cut and grants no right to issue here.
+	if issue == nil && access.renewMissing && access.destination != nil && provision.StoreVersion == 2 {
+		if err := checkRead(ctx); err != nil {
+			return result, err
+		}
+		return backend.SendResult{Outcome: backend.NotSubmitted, Retryable: true}, nil
 	}
 
 	if issue == nil || (intent.Files != nil && issue.files == nil) || issue.host == nil || issue.action == nil || issue.selection == nil ||
@@ -642,6 +652,26 @@ func (op *snajpagentWebDirect) allowsSendRenewal(id, text string) bool {
 		installed.isPrimaryPairedWriter(app) && !installed.isRetainedPairedWriter(app)
 }
 
+func (op *snajpagentWebDirect) wantsSendLookupRenewal(ctx context.Context, id, text string) bool {
+	requested, _ := ctx.Value(snajpagentWebSendLookupRenewalKey{}).(bool)
+	return requested && op.allowsSendRenewal(id, text)
+}
+
+func (op *snajpagentWebDirect) markSendLookupRenewal(ctx context.Context) error {
+	check := func(ctx context.Context) error {
+		if err := op.server.config.SnajpagentNew.CheckOperator(ctx); err != nil {
+			return err
+		}
+		return op.checkAction(ctx)
+	}
+	if err := check(ctx); err != nil {
+		return err
+	}
+	op.sendRenewal = true
+	op.transport.checkPublication = check
+	return nil
+}
+
 func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identity, request backend.SendRequest, files *snajpagentDirectFiles) (backend.SendResult, error) {
 	held := backend.SendResult{Outcome: backend.Unknown}
 	plan, isPlan := ctx.Value(snajpagentPlanRequestKey{}).(implementPlanRequest)
@@ -782,6 +812,8 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 			}
 		}
 	}
+	renewMissing := request.Retry && !isPlan && files == nil &&
+		op.wantsSendLookupRenewal(ctx, request.ClientUserMessageID, request.Message)
 	var recoverIssued func(context.Context, snajpagentDirectDelivery, inputdelivery.ManagedAttempt, error) (backend.SendResult, error)
 	if !op.ordinary && !request.Retry && !isPlan && files == nil && installed != nil && installed.CheckOperator != nil {
 		recoverIssued = op.recoverIssuedDirect
@@ -797,6 +829,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 			StoreVersion:  op.runtime.services.protected.storeVersion,
 		},
 		destination:   op.lead,
+		renewMissing:  renewMissing,
 		recoverIssued: recoverIssued,
 		ordinaryEvent: func(event string) { op.ordinaryEvent = event },
 		inputEvent:    &op.inputEvent,
@@ -841,6 +874,11 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				return err
 			}
 			return op.recheckLocked(ctx)
+		}
+	}
+	if renewMissing && result.Outcome == backend.NotSubmitted && result.Retryable {
+		if err := op.markSendLookupRenewal(ctx); err != nil {
+			return held, err
 		}
 	}
 	if issue != nil && issue.renewalProved {
