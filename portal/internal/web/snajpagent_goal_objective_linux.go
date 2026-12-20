@@ -11,25 +11,30 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
-func (s *Server) readSnajpagentProtectedGoalObjective(ctx context.Context, grant *snajpagentHistoryGrant,
+func (s *Server) readSnajpagentProtectedGoalField(ctx context.Context, grant *snajpagentHistoryGrant,
 	lead *snajpagentHistoryLead, group string, read snajpagentGoalRead, row sessionview.GoalRow,
-	fieldRight func(context.Context) error,
-) (string, func(context.Context) error, func(), error) {
+	field sessionview.GoalField, reader string, fieldRight func(context.Context) error,
+) (*string, func(context.Context) error, func(), error) {
 	services := s.snajpagentHistory.services.protected
 	if services.openReader == nil || grant.helpers == nil || !read.native.Policy.Present() ||
 		read.native.Policy.Selectable || !lead.custody.Spec.Worker.FixedPrimarySelection || fieldRight(ctx) != nil {
-		return "", nil, nil, sessionlaunch.ErrHeld
+		return nil, nil, nil, sessionlaunch.ErrHeld
 	}
 	custody := lead.custody
 	executable := filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
 	dotdir := filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir")
-	reader, err := services.openReader(ctx, executable)
-	if err != nil || reader == "" {
-		return "", nil, nil, sessionlaunch.ErrHeld
+	if field == sessionview.GoalObjective {
+		var err error
+		reader, err = services.openReader(ctx, executable)
+		if err != nil || reader == "" {
+			return nil, nil, nil, sessionlaunch.ErrHeld
+		}
+	} else if reader == "" {
+		return nil, nil, nil, sessionlaunch.ErrHeld
 	}
 	idle, active, frozen, err := ownerlaunch.PinHistoryJournal(ctx, dotdir, executable, custody.Owner, group)
 	if err != nil {
-		return "", nil, nil, err
+		return nil, nil, nil, err
 	}
 	snapshot, observe, closePin := idle.Snapshot, idle.RecheckState, idle.Close
 	if active != nil {
@@ -43,11 +48,11 @@ func (s *Server) readSnajpagentProtectedGoalObjective(ctx context.Context, grant
 		}
 	}()
 	if !sameSnajpagentGoalObjectiveScope(read.state, frozen, read.native) {
-		return "", nil, nil, sessionlaunch.ErrHeld
+		return nil, nil, nil, sessionlaunch.ErrHeld
 	}
 	journal, err := snapshot()
 	if err != nil || journal.Owner != custody.Owner || journal.Executable != executable {
-		return "", nil, nil, sessionlaunch.ErrHeld
+		return nil, nil, nil, sessionlaunch.ErrHeld
 	}
 	checkState := func(ctx context.Context) error {
 		fresh, err := observe(ctx)
@@ -65,12 +70,12 @@ func (s *Server) readSnajpagentProtectedGoalObjective(ctx context.Context, grant
 	}
 	witness, err := readWitness(ctx)
 	if err != nil {
-		return "", nil, nil, err
+		return nil, nil, nil, err
 	}
 	selected := snajpagentPublicHistoryReader{executable: reader, witness: witness}
 	opened, err := s.openSnajpagentPublicDisplay(ctx, grant, lead, pinned, executable, selected)
 	if err != nil {
-		return "", nil, nil, err
+		return nil, nil, nil, err
 	}
 	closeProof = func() {
 		opened.close()
@@ -78,7 +83,7 @@ func (s *Server) readSnajpagentProtectedGoalObjective(ctx context.Context, grant
 	}
 	inputs, inputSHA, err := readSnajpagentPublicInputs(ctx, lead, pinned.bound, opened.store, nil)
 	if err != nil {
-		return "", nil, nil, err
+		return nil, nil, nil, err
 	}
 	opened.admission.InputSHA256 = inputSHA
 	opened.admission.TimerWakes = s.snajpagentTimerDisplayScope(lead, reader)
@@ -97,12 +102,12 @@ func (s *Server) readSnajpagentProtectedGoalObjective(ctx context.Context, grant
 		}
 		return checkState(ctx)
 	}
-	value, err := grant.helpers.ReadPublicGoalObjective(ctx, opened.admission, frozen, read.native, row, checkState)
+	value, err := grant.helpers.ReadPublicGoalField(ctx, opened.admission, frozen, read.native, row, field, checkState)
 	if err != nil {
-		return "", nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := check(ctx); err != nil {
-		return "", nil, nil, err
+		return nil, nil, nil, err
 	}
 	keep = true
 	return value, check, closeProof, nil

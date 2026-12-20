@@ -44,10 +44,13 @@ func TestSnajpagentGoalEditUsesCompleteObjectiveProof(t *testing.T) {
 				return ctx.Err()
 			}
 			scope := d.observationAt(revision, policy)
-			d.objective = func(_ context.Context, read snajpagentGoalRead, row sessionview.GoalRow) (snajpagentGoalFieldProof, error) {
+			d.fallback = func(_ context.Context, read snajpagentGoalRead, row sessionview.GoalRow,
+				field backend.GoalDirectoryField, reader string,
+			) (snajpagentGoalFieldProof, error) {
 				reads++
 				if read.scope != scope || read.native.Owner != d.owner || read.native.GoalSetRevision != revision ||
-					row.ID != goal || row.Revision != 2 || row.Status != sessionview.GoalPaused {
+					row.ID != goal || row.Revision != 2 || row.Status != sessionview.GoalPaused ||
+					field != backend.GoalDirectoryObjective || reader != "" {
 					t.Fatal("Edit selected a different objective proof")
 				}
 				if tc.incomplete {

@@ -61,6 +61,8 @@ type SnajpagentNewServices struct {
 	SupportsHistoryActivity func(string) bool
 	// SupportsHistoryTimerDue opts an exact passive reader in to wake metadata.
 	SupportsHistoryTimerDue func(string) bool
+	// SupportsHistoryGoalField opts an exact paired reader in to selected optional fields.
+	SupportsHistoryGoalField func(string) bool
 	// Allows timer display for the selected original primary, if the reader advertises it.
 	SupportsHistoryTimerWakes func(string) bool
 	// SupportsHistoryNativePlain binds receipt-independent display to the reviewed reader.

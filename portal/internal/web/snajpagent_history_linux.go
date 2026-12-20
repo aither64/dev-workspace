@@ -376,8 +376,8 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 	stopServer := context.AfterFunc(s.operationContext, cancel)
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
 	var lead *snajpagentHistoryLead
-	var unlockDelivery, closeObjective func()
-	var checkObjective func(context.Context) error
+	var unlockDelivery, closeFieldProof func()
+	var checkFieldProof func(context.Context) error
 	publicationLocked := false
 	retire := false
 	withdrawThrough := uint64(0)
@@ -386,8 +386,8 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 			if publicationLocked {
 				runtime.publication.RUnlock()
 			}
-			if closeObjective != nil {
-				closeObjective()
+			if closeFieldProof != nil {
+				closeFieldProof()
 			}
 			if unlockDelivery != nil {
 				unlockDelivery()
@@ -467,7 +467,8 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 		if _, err := lead.admit(ctx, scope); err != nil {
 			return err
 		}
-		if services.checkPair != nil && services.checkPair(ctx) != nil {
+		// The locked lead admission already checked the same serving pair.
+		if write && services.checkPair != nil && services.checkPair(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		return ctx.Err()
@@ -491,17 +492,30 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 			}
 			return installed.CheckGoalField(ctx)
 		}
-		directory.objective = func(ctx context.Context, read snajpagentGoalRead, row sessionview.GoalRow) (snajpagentGoalFieldProof, error) {
-			fieldRight := func(ctx context.Context) error {
-				return directory.field(ctx, id, read.scope, row.ID, backend.GoalDirectoryObjective)
+		if custody.Spec.Worker.FixedPrimarySelection && services.openReader != nil && installed.SupportsHistoryGoalField != nil {
+			executable := filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
+			directory.openOptionalReader = func(ctx context.Context) (string, error) {
+				reader, err := services.openReader(ctx, executable)
+				if err != nil || reader == "" || !installed.SupportsHistoryGoalField(reader) {
+					return "", sessionlaunch.ErrHeld
+				}
+				return reader, nil
 			}
-			value, check, close, err := s.readSnajpagentProtectedGoalObjective(ctx, grant, lead, group, read, row, fieldRight)
+		}
+		directory.fallback = func(ctx context.Context, read snajpagentGoalRead, row sessionview.GoalRow,
+			field backend.GoalDirectoryField, reader string,
+		) (snajpagentGoalFieldProof, error) {
+			fieldRight := func(ctx context.Context) error {
+				return directory.field(ctx, id, read.scope, row.ID, field)
+			}
+			value, check, close, err := s.readSnajpagentProtectedGoalField(ctx, grant, lead, group, read, row,
+				sessionview.GoalField(field), reader, fieldRight)
 			if err != nil {
 				return snajpagentGoalFieldProof{}, backend.ErrGoalUnavailable
 			}
-			proof := snajpagentGoalFieldProof{value: &value, check: check, close: close}
+			proof := snajpagentGoalFieldProof{value: value, check: check, close: close}
 			if !write {
-				checkObjective, closeObjective = check, close
+				checkFieldProof, closeFieldProof = check, close
 				proof.close = nil // The resolver keeps the read proof through publication.
 			}
 			return proof, nil
@@ -547,13 +561,13 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 			transport.boundJSON(ctx) != nil || ctx.Err() != nil {
 			return sessionlaunch.ErrHeld
 		}
-		if checkObjective != nil {
+		if checkFieldProof != nil {
 			previous := transport.checkPublication
 			transport.checkPublication = func(ctx context.Context) error {
 				if previous != nil && previous(ctx) != nil {
 					return sessionlaunch.ErrHeld
 				}
-				return checkObjective(ctx)
+				return checkFieldProof(ctx)
 			}
 		}
 		publicationLocked = true

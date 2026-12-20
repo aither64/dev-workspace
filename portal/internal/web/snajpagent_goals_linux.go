@@ -26,14 +26,15 @@ type snajpagentGoalDirectory struct {
 	grant    string
 	key      [sha256.Size]byte
 
-	read              func(context.Context, backend.Identity) error
-	connect           func(context.Context) (*sessionview.Client, func(context.Context) error, error)
-	field             func(context.Context, backend.Identity, backend.GoalDirectoryScope, string, backend.GoalDirectoryField) error
-	publish           func(context.Context, backend.Identity) error
-	objective         func(context.Context, snajpagentGoalRead, sessionview.GoalRow) (snajpagentGoalFieldProof, error)
-	managed           bool
-	checkOriginalIdle bool
-	write             func(context.Context, backend.Identity, sessionview.State, backend.GoalAction) error
+	read               func(context.Context, backend.Identity) error
+	connect            func(context.Context) (*sessionview.Client, func(context.Context) error, error)
+	field              func(context.Context, backend.Identity, backend.GoalDirectoryScope, string, backend.GoalDirectoryField) error
+	publish            func(context.Context, backend.Identity) error
+	openOptionalReader func(context.Context) (string, error)
+	fallback           func(context.Context, snajpagentGoalRead, sessionview.GoalRow, backend.GoalDirectoryField, string) (snajpagentGoalFieldProof, error)
+	managed            bool
+	checkOriginalIdle  bool
+	write              func(context.Context, backend.Identity, sessionview.State, backend.GoalAction) error
 }
 
 var _ backend.GoalDirectoryReader = snajpagentGoalDirectory{}
@@ -229,15 +230,28 @@ func (d snajpagentGoalDirectory) readGoalField(ctx context.Context, read snajpag
 ) (snajpagentGoalFieldProof, error) {
 	value, err := read.client.ReadGoalField(ctx, read.native, goal, sessionview.GoalField(field))
 	proof := snajpagentGoalFieldProof{value: value}
-	if err == sessionview.ErrGoalUnavailable && field == backend.GoalDirectoryObjective && d.managed && d.objective != nil {
+	if err == sessionview.ErrGoalUnavailable && d.managed && d.fallback != nil {
+		if field != backend.GoalDirectoryObjective && d.openOptionalReader == nil {
+			return snajpagentGoalFieldProof{}, backend.ErrGoalUnavailable
+		}
 		if err := permit(ctx); err != nil {
 			return snajpagentGoalFieldProof{}, err
 		}
-		row, rowErr := read.objectiveRow(ctx, goal)
+		var reader string
+		if field != backend.GoalDirectoryObjective {
+			reader, err = d.openOptionalReader(ctx)
+			if err != nil || reader == "" {
+				return snajpagentGoalFieldProof{}, backend.ErrGoalUnavailable
+			}
+		}
+		row, rowErr := read.accountingRow(ctx, goal)
 		if rowErr != nil {
 			return snajpagentGoalFieldProof{}, snajpagentGoalReadError(rowErr)
 		}
-		proof, err = d.objective(ctx, read, row)
+		if field != backend.GoalDirectoryObjective && row.Status != sessionview.GoalBlocked {
+			return snajpagentGoalFieldProof{}, backend.ErrGoalUnavailable
+		}
+		proof, err = d.fallback(ctx, read, row, field, reader)
 	}
 	if err != nil || !field.Valid(proof.value) {
 		proof.release()
@@ -246,7 +260,7 @@ func (d snajpagentGoalDirectory) readGoalField(ctx context.Context, read snajpag
 	return proof, nil
 }
 
-func (read snajpagentGoalRead) objectiveRow(ctx context.Context, id string) (sessionview.GoalRow, error) {
+func (read snajpagentGoalRead) accountingRow(ctx context.Context, id string) (sessionview.GoalRow, error) {
 	var after *string
 	seen := make(map[string]bool)
 	for {
