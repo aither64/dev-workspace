@@ -263,7 +263,8 @@ async function main() {
       Object.defineProperty(document, "hidden", {configurable: true, value: true});
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    await expect(sample).toBeEmpty();
+    await expect(sample).toHaveText("Current sample");
+    await expect(sample).toHaveJSProperty("inert", true);
     await page.clock.fastForward(30_000);
     assert.equal(await waiting(), 2, "hidden panel must not read");
     await page.evaluate(() => {
@@ -271,11 +272,15 @@ async function main() {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await expect.poll(waiting).toBe(3);
+    await expect(sample).toHaveText("Current sample");
+    await expect(sample).toHaveJSProperty("inert", true);
+    await expect(notice).not.toHaveClass(/warning/);
     await conversation.click();
     await resources.click();
     await expect.poll(waiting).toBe(4);
     await answer(3, "<p>Recovered sample</p>");
     await expect(sample).toHaveText("Recovered sample");
+    await expect(sample).toHaveJSProperty("inert", false);
     await answer(2, "", 404, "conversation_scope_retired");
     await expect(sample).toHaveText("Recovered sample");
     await expect(notice).toBeHidden();
