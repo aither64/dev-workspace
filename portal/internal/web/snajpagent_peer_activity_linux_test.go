@@ -150,7 +150,7 @@ func TestSnajpagentPeerSamplingAllowsReadyInspectBeforeState(t *testing.T) {
 			identity := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
 			snapshot, proved := snajpagentActivitySnapshot(state, identity, "")
 			if proved && ctx.Err() == nil {
-				roster[index].Observed = snajpagentTeamObservedMetrics(snapshot, owner, state, nil)
+				roster[index].Observed = snajpagentTeamObservedMetrics(snapshot, owner, state, nil, false)
 				peers[index-1].Snapshot = &snajpagentPeerState{CurrentState: snapshot.CurrentState, ObservedAtMS: snapshot.ObservedAtMS}
 			}
 		})

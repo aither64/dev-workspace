@@ -5,6 +5,7 @@ package web
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -46,42 +47,77 @@ func (s *Server) snajpagentTeamActivity(ctx context.Context, w http.ResponseWrit
 	if runtime != nil {
 		grant = runtime.memberHistoryGrant(op.config.Scope, op.leadCaller().Session, op.Custody.Owner.InstanceID, false)
 	}
+	var cached []snajpagentTeamCachedTiming
 	for index, seat := range seats {
 		if seat.snapshot.ObservedAtMS == 0 {
 			continue
 		}
 		var timing *snajpagentHistoryTiming
+		var checkSource func() bool
 		if grant != nil {
-			timing = s.snajpagentTeamSeatTiming(op, grant, rows[index].Address, seat)
+			timing, checkSource = s.snajpagentTeamSeatTiming(op, grant, rows[index].Address, seat)
 		}
-		rows[index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, timing)
+		rows[index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, timing, checkSource != nil)
+		if checkSource != nil {
+			cached = append(cached, snajpagentTeamCachedTiming{index: index, seat: seat, checkSource: checkSource})
+		}
 	}
 
-	var pending *snajpagentTeamTimingPublication
+	var pending []snajpagentTeamTimingPublication
 	if grant != nil {
 		selected := grant.teamTiming.begin(rev, rows, seats)
-		if selected >= 0 {
+		if len(selected) != 0 {
 			defer grant.teamTiming.end()
 			optional, cancel := snajpagentOptionalMemberRead(ctx)
 			defer cancel()
-			readCtx, stop := context.WithTimeout(optional, snajpagentMemberStateTimeout)
+			batch, stop := context.WithTimeout(optional, snajpagentMemberStateTimeout)
 			defer stop()
 			stopGrant := context.AfterFunc(grant.ctx, stop)
 			defer stopGrant()
-			if sample := s.readSnajpagentTeamTiming(readCtx, op, grant, seats[selected]); sample != nil {
-				defer sample.close()
-				runtime.publication.RLock()
-				defer runtime.publication.RUnlock()
-				if runtime.grants[op.config.Scope] == grant {
-					pending = &snajpagentTeamTimingPublication{
-						timing: sample.timing, check: func() error { return sample.check(readCtx) },
-						seat: seats[selected], index: selected, cache: &grant.teamTiming,
-					}
+			samples := sampleSnajpagentTeamTimings(batch, selected, func(ctx context.Context, index int) *snajpagentTeamTimingRead {
+				return s.readSnajpagentTeamTiming(ctx, op, grant, seats[index])
+			})
+			for slot, sample := range samples {
+				if sample != nil {
+					defer sample.close()
+					index := selected[slot]
+					pending = append(pending, snajpagentTeamTimingPublication{
+						timing: sample.timing, check: func() error { return sample.check(batch) },
+						seat: seats[index], index: index, cache: &grant.teamTiming,
+					})
+				}
+			}
+		}
+		runtime.publication.RLock()
+		defer runtime.publication.RUnlock()
+		if runtime.grants[op.config.Scope] != grant || grant.ctx.Err() != nil {
+			cached, pending = nil, nil
+			for index, seat := range seats {
+				if rows[index].Observed != nil {
+					rows[index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, nil, false)
 				}
 			}
 		}
 	}
-	s.publishSnajpagentTeamActivity(ctx, w, scope, rev, rows, op.Check, pending)
+	s.publishSnajpagentTeamActivity(ctx, w, scope, rev, rows, op.Check, pending, cached)
+}
+
+func sampleSnajpagentTeamTimings(batch context.Context, selected []int, read func(context.Context, int) *snajpagentTeamTimingRead) []*snajpagentTeamTimingRead {
+	deadline, _ := batch.Deadline()
+	// A stalled read must leave a window for the other seats' final checks.
+	readCtx, cancel := context.WithDeadline(batch, deadline.Add(-snajpagentTeamPublishReserve))
+	defer cancel()
+	samples := make([]*snajpagentTeamTimingRead, len(selected))
+	var workers sync.WaitGroup
+	workers.Add(len(selected))
+	for slot, index := range selected {
+		go func() {
+			defer workers.Done()
+			samples[slot] = read(readCtx, index)
+		}()
+	}
+	workers.Wait()
+	return samples
 }
 
 type snajpagentTeamTimingPublication struct {
@@ -90,27 +126,60 @@ type snajpagentTeamTimingPublication struct {
 	seat   snajpagentTeamSeatObservation
 	index  int
 	cache  *snajpagentTeamTimingCache
+	valid  bool
+}
+
+type snajpagentTeamCachedTiming struct {
+	index       int
+	seat        snajpagentTeamSeatObservation
+	checkSource func() bool
 }
 
 func (s *Server) publishSnajpagentTeamActivity(ctx context.Context, w http.ResponseWriter, scope string, revision uint64,
-	rows []teamActivity, check func(context.Context) error, pending *snajpagentTeamTimingPublication,
+	rows []teamActivity, check func(context.Context) error, pending []snajpagentTeamTimingPublication, cached []snajpagentTeamCachedTiming,
 ) {
 	reply := map[string]any{"teamScope": scope, "roster": strconv.FormatUint(revision, 10), "members": rows}
 	var prepare func()
-	if pending != nil {
+	if len(pending) != 0 || len(cached) != 0 {
 		prepare = func() {
-			// A moving seat journal only invalidates its optional timing.
-			// The transport still rechecks Team authority on write and flush.
-			if pending.check() != nil {
-				pending = nil
-				return
+			var workers sync.WaitGroup
+			workers.Add(len(pending))
+			for index := range pending {
+				sample := &pending[index]
+				go func() {
+					defer workers.Done()
+					// Each seat can lose its cut independently of Team authority.
+					sample.valid = sample.check() == nil
+				}()
 			}
-			seat := pending.seat
-			rows[pending.index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, &pending.timing)
+			workers.Wait()
+			// A member History request can select a new source during the optional batch.
+			for _, prior := range cached {
+				if !prior.checkSource() {
+					seat := prior.seat
+					rows[prior.index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, nil, false)
+					for index := range pending {
+						if pending[index].index == prior.index {
+							pending[index].valid = false
+							break
+						}
+					}
+				}
+			}
+			for _, sample := range pending {
+				if sample.valid {
+					seat := sample.seat
+					rows[sample.index].Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, &sample.timing, false)
+				}
+			}
 		}
 	}
-	if s.publishSnajpagentPreparedTeamJSON(ctx, w, http.StatusOK, reply, check, prepare) && pending != nil {
-		pending.cache.remember(revision, rows[pending.index].Address, pending.timing)
+	if s.publishSnajpagentPreparedTeamJSON(ctx, w, http.StatusOK, reply, check, prepare) {
+		for _, sample := range pending {
+			if sample.valid {
+				sample.cache.remember(revision, rows[sample.index].Address, sample.timing)
+			}
+		}
 	}
 }
 
@@ -129,27 +198,46 @@ type snajpagentTeamTimingCache struct {
 	seats    map[string]snajpagentHistoryTiming
 }
 
-func (cache *snajpagentTeamTimingCache) begin(revision uint64, rows []teamActivity, seats []snajpagentTeamSeatObservation) int {
+func (cache *snajpagentTeamTimingCache) begin(revision uint64, rows []teamActivity, seats []snajpagentTeamSeatObservation) []int {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if !cache.reading {
-		for offset := range seats {
-			index := (cache.last + offset) % len(seats)
-			seat, observed := seats[index], rows[index].Observed
-			if sample, ok := cache.seats[rows[index].Address]; ok && cache.revision == revision &&
-				sample.owner == seat.owner && sample.bound == snajpagentTeamStateCut(seat.state) {
-				continue
-			}
-			if seat.ready == nil || seat.ready.Startup == nil || seat.ready.Worker.PreviousOwner != (ownerlaunch.Owner{}) ||
-				observed == nil || observed.Sent != nil {
-				continue
-			}
-			cache.last = (index + 1) % len(seats)
-			cache.reading = true
-			return index
+	if cache.reading {
+		return nil
+	}
+	var selected []int
+	working := -1
+	for offset := range seats {
+		index := (cache.last + offset) % len(seats)
+		seat, observed := seats[index], rows[index].Observed
+		if sample, ok := cache.seats[rows[index].Address]; ok && cache.revision == revision &&
+			sample.owner == seat.owner && sample.bound == snajpagentTeamStateCut(seat.state) {
+			continue
+		}
+		if seat.ready == nil || seat.ready.Startup == nil || seat.ready.Worker.PreviousOwner != (ownerlaunch.Owner{}) ||
+			observed == nil || observed.Sent != nil && !observed.Sampled {
+			continue
+		}
+		if len(selected) < snajpagentPeerSampleWorkers {
+			selected = append(selected, index)
+		}
+		if working == -1 && observed.CurrentState == "working" {
+			working = index
+		}
+		if len(selected) == snajpagentPeerSampleWorkers && working >= 0 {
+			break
 		}
 	}
-	return -1
+	if len(selected) != 0 {
+		last := selected[len(selected)-1]
+		if working >= 0 && !slices.Contains(selected, working) {
+			// Leave the displaced seat first in the regular rotation.
+			selected[len(selected)-1] = working
+			last = selected[len(selected)-2]
+		}
+		cache.last = (last + 1) % len(seats)
+		cache.reading = true
+	}
+	return selected
 }
 
 func (cache *snajpagentTeamTimingCache) end() {
@@ -179,38 +267,54 @@ func (cache *snajpagentTeamTimingCache) load(revision uint64, address string) *s
 
 func (s *Server) snajpagentTeamSeatTiming(op *SnajpagentTeamScope, grant *snajpagentHistoryGrant, address string,
 	seat snajpagentTeamSeatObservation,
-) *snajpagentHistoryTiming {
+) (*snajpagentHistoryTiming, func() bool) {
 	runtime := s.snajpagentHistory
 	runtime.publication.RLock()
 	defer runtime.publication.RUnlock()
 	if runtime.grants[op.config.Scope] != grant {
-		return nil
+		return nil, nil
 	}
 	if address == "lead" {
-		return grant.timing.Load()
+		return grant.timing.Load(), nil
 	}
 	member, exists := op.member(address)
 	if !exists {
-		return nil
+		return nil, nil
 	}
 	scope := s.snajpagentTeamMemberScope(op.Roster, member, op.Custody.Owner.InstanceID)
-	current := grant.memberTiming.load(op.Roster.Revision, scope).timing
-	if team := grant.teamTiming.load(op.Roster.Revision, address); team != nil && team.owner == seat.owner && team.bound == snajpagentTeamStateCut(seat.state) {
-		if current == nil || current.owner != seat.owner || current.bound != team.bound || current.activity.TurnID == "" {
-			return team
+	revision := op.Roster.Revision
+	current := grant.memberTiming.load(revision, scope)
+	selected := current.timing != nil && current.proof.matchesSelection(current.display)
+	if team := grant.teamTiming.load(revision, address); team != nil && team.owner == seat.owner && team.bound == snajpagentTeamStateCut(seat.state) {
+		if !selected || current.timing.owner != seat.owner || current.timing.bound != team.bound || current.timing.activity.TurnID == "" {
+			return team, nil
 		}
 	}
-	return current
+	if !selected {
+		return nil, nil
+	}
+	return current.timing, func() bool {
+		fresh := grant.memberTiming.load(revision, scope)
+		return fresh.timing != nil && fresh.strict == current.strict && fresh.display == current.display
+	}
 }
 
 func snajpagentTeamObservedMetrics(snapshot backend.ActivitySnapshot, owner ownerlaunch.Owner, state sessionview.State,
-	timing *snajpagentHistoryTiming,
+	timing *snajpagentHistoryTiming, allowSampled bool,
 ) *teamObservedMetrics {
 	observed := &teamObservedMetrics{CurrentState: snapshot.CurrentState, ObservedAtMS: snapshot.ObservedAtMS}
-	if timing.apply(&snapshot, owner, state, false) == snajpagentTurnCountsExact {
+	counts := timing.apply(&snapshot, owner, state, allowSampled)
+	if counts != "" {
 		observed.Sent = &snapshot.Messages
 		observed.Tools = &snapshot.ToolCalls
 		observed.Turn = "current"
+		observed.Sampled = counts == snajpagentTurnCountsSampled
+	}
+	if snapshot.CurrentState == "working" && state.Active && timing != nil && timing.owner == owner &&
+		state.ActiveTurnID != "" && timing.turn.TurnID == state.ActiveTurnID && snapshot.CurrentTurnID == state.ActiveTurnID &&
+		timing.turn.CompletedAtMS == 0 && timing.turn.StartedAtMS > 0 && timing.turn.StartedAtMS <= snapshot.ObservedAtMS &&
+		(timing.bound == snajpagentTeamStateCut(state) || observed.Sampled) {
+		observed.StartedAtMS = timing.turn.StartedAtMS
 	}
 	if snapshot.CurrentState == "idle" && snapshot.StateSinceMS > 0 {
 		idle := snapshot.ObservedAtMS - snapshot.StateSinceMS

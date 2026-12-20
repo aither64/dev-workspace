@@ -34,6 +34,8 @@ type teamObservedMetrics struct {
 	Tools        *int   `json:"tools,omitempty"`
 	Idle         *int64 `json:"idleMs,omitempty"`
 	Turn         string `json:"turn,omitempty"`
+	StartedAtMS  int64  `json:"startedAtMs,omitempty"`
+	Sampled      bool   `json:"sampled,omitempty"`
 }
 
 func (s *Server) teamStatsAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) {
