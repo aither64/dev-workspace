@@ -26,6 +26,206 @@ const conversationWorkSource = () => appSection("  const mountConversationWork =
 const tick = () => new Promise(setImmediate);
 const deferred = () => {let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};};
 
+function protectedTranscriptFixture() {
+  let detached = 0, focus = null, formats = 0, reconciled = 0;
+  const element = (tag = "") => ({
+    tag, children: [], dataset: {}, inert: false, textContent: "", title: "",
+    append(...children) { for (const child of children) this.insertBefore(child, null); },
+    replaceChildren(...children) {
+      for (const child of [...this.children]) child.remove();
+      this.append(...children);
+    },
+    insertBefore(child, before) {
+      child.remove();
+      this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, child);
+      child.parent = this;
+    },
+    remove() {
+      if (!this.parent) return;
+      if (this.parent === entries) {
+        detached++;
+        for (let ancestor = focus; ancestor; ancestor = ancestor.parent) {
+          if (ancestor === this) focus = null;
+        }
+      }
+      this.parent.children.splice(this.parent.children.indexOf(this), 1);
+      this.parent = null;
+    },
+    removeAttribute(name) { delete this[name]; },
+  });
+  const entries = element();
+  const state = {
+    entries, transcript: null, history: {rows: []}, historyStale: false, workingCaption: null,
+    workingRows: () => state.workingCaption ? [state.workingCaption] : [], visible: () => true,
+    filter: "all", turns: true, roomRows: [], sessionRows: [], showSessions: () => true, showRoom: () => true,
+    roomRechecking: false, composer: {reconcileVisible: () => reconciled++},
+    page: {createElement: element, createTextNode: textContent => Object.assign(element(), {textContent})},
+    assets: {
+      formatTranscriptTimestamp(entry) {
+        formats++;
+        if (!entry.timestamp) return {};
+        const day = entry.timestamp.slice(0, 10);
+        return {dateKey: day, dateLabel: day, dateTime: entry.timestamp,
+          text: entry.timestampApproximate ? "Approximate" : "Exact", title: ""};
+      },
+      createTranscriptCopyButton: () => element("button"),
+      createTranscriptActivity() {
+        const activity = element("details"), summary = element("summary");
+        activity.append(summary);
+        activity.querySelector = () => activity;
+        return activity;
+      },
+    },
+    transcriptEntryPresentation: entry => ({kind: entry.kind, team: entry.kind === "teamMessage"}),
+    toolPresentation: () => ({activity: {status: "Started"}}),
+    bindToolExpansion: disclosure => { disclosure.open = true; },
+    renderMessageMarkdown: (node, {text}) => { node.textContent = text; },
+    wrapPlainMessageText: () => {},
+  };
+  const render = vm.runInNewContext(
+    appSection("  const updateTranscriptTimestamp =", "  const mountConversationWork =") +
+    appSection("    const updateOutput =", "    const clearWorkingCaption =") + "\nrenderRows", state);
+  const row = (key, timestamp, kind = "agentMessage") => ({key, entry: {kind, text: key, timestamp}});
+  return {state, row, render, entries, focus: node => { focus = node; },
+    counts: () => ({detached, focus, formats, reconciled})};
+}
+
+for (const length of [2, 180]) test(`protected transcript retains ${length} rows and formats only new timestamps`, () => {
+  const h = protectedTranscriptFixture();
+  const timestamp = "2026-12-20T12:00:00Z";
+  h.state.history.rows = Array.from({length}, (_, index) => h.row(`row-${index}`, timestamp));
+  h.state.history.rows[0].entry.kind = "tool";
+  h.render(new Set(), true);
+  const mounted = [...h.entries.children];
+  const disclosure = mounted[1].children[0], summary = disclosure.children[0];
+  h.focus(summary);
+  // The decoder can return new objects for the same retained history.
+  h.state.history.rows = structuredClone(h.state.history.rows);
+  h.render(new Set(), false);
+  h.state.history.rows.push(h.row("appended", timestamp));
+  h.render(new Set(["appended"]), false);
+  assert.ok(mounted.every((node, index) => h.entries.children[index] === node));
+  const {focus, ...counts} = h.counts();
+  assert.deepEqual(counts, {detached: 0, formats: length + 1, reconciled: 3});
+  assert.ok(focus === summary && disclosure.open);
+});
+
+test("protected transcript updates timestamps and removes withdrawn rows without detaching survivors", () => {
+  const h = protectedTranscriptFixture();
+  const firstDay = "2026-12-19T12:00:00Z", secondDay = "2026-12-20T12:00:00Z";
+  const prior = h.row("prior", firstDay), current = h.row("current", secondDay);
+  h.state.history.rows = [current];
+  h.state.workingCaption = h.row("working", secondDay);
+  h.state.roomRows = [h.row("room", undefined, "teamMessage")];
+  h.render(new Set(), true);
+  const [day, message, working, room] = h.entries.children;
+  h.state.roomRechecking = true;
+  h.render(new Set(), false);
+  assert.equal(room.inert, true);
+  assert.equal(h.counts().detached, 0);
+
+  h.state.history.rows = [prior, {...current, entry: {...current.entry, timestampApproximate: true}}];
+  h.state.roomRows = [];
+  h.state.workingCaption = {...h.state.workingCaption, entry: {...h.state.workingCaption.entry, timestamp: undefined}};
+  h.render(new Set(["prior", "current"]), false);
+  assert.ok([day, message, working].every((node, index) => h.entries.children[index + 2] === node));
+  assert.equal(message.children.at(-1).children.at(-1).textContent, "Approximate");
+  assert.equal(working.children.at(-1).children.length, 1);
+  assert.equal(h.counts().detached, 1);
+
+  h.state.workingCaption = null;
+  h.state.history.rows = [h.row("current", firstDay)];
+  h.render(new Set(["current"]), false);
+  assert.deepEqual(h.entries.children.map(node => node.dataset.transcriptEntryKey || node.textContent),
+    ["2026-12-19", "current"]);
+  assert.equal(h.entries.children[1], message);
+  h.state.filter = "sessions";
+  h.render(new Set(), false);
+  assert.equal(h.entries.children.length, 0);
+  h.state.filter = "all";
+  h.render(new Set(), false);
+  const returned = h.entries.children[1];
+  assert.ok(returned && returned !== message);
+  h.state.history.rows[0].entry = {...h.state.history.rows[0].entry, text: "changed answer"};
+  h.render(new Set(["current"]), false);
+  assert.equal(h.entries.children[1].textContent, "changed answer");
+  assert.ok(h.entries.children[1] !== returned);
+  const afterEdit = h.entries.children[1];
+  h.render(new Set(), true);
+  assert.ok(h.entries.children[1] !== afterEdit, "an incompatible reset discards the old node");
+});
+
+test("protected viewport keeps the latest visible survivor through a held reply and resize", () => {
+  const page = new EventTarget(), browser = new EventTarget();
+  let height = 100, scrollTop = 100, writes = 0, visible = true, resize;
+  const view = {top: 100, follows: false};
+  const transcript = Object.assign(new EventTarget(), {getBoundingClientRect: () => ({top: 20, bottom: 20 + height})});
+  Object.defineProperties(transcript, {
+    clientHeight: {get: () => height},
+    scrollHeight: {get: () => 400},
+    scrollTop: {get: () => scrollTop, set(value) {
+      writes++;
+      scrollTop = Math.max(0, Math.min(400 - height, value));
+    }},
+  });
+  const row = (key, top) => ({dataset: {transcriptEntryKey: key}, top,
+    getBoundingClientRect() { return {top: this.top + 20 - scrollTop, bottom: this.top + 60 - scrollTop}; }});
+  const before = row("before", 90), removed = row("removed", 135), survivor = row("survivor", 180);
+  const entries = {children: [before, removed, survivor, row("next", 225)]};
+  browser.ResizeObserver = class { constructor(callback) { resize = callback; } observe() {} };
+  const mount = vm.runInNewContext(
+    appSection("  const firstVisibleTranscriptRow =", "  const refreshLegacyTranscriptView =") +
+    "\nmountProtectedTranscriptViewport", {transcriptFollowOnScroll: (_, node) => node.scrollTop >= 400 - height});
+  const viewport = mount({page, browser, transcript, entries, getView: () => view, current: () => visible, onIntent() {}});
+  viewport.pauseFollowing();
+  const wheel = Object.assign(new Event("wheel"), {deltaY: 40});
+  transcript.dispatchEvent(wheel);
+  scrollTop = 140;
+  transcript.dispatchEvent(new Event("scroll"));
+  entries.children.splice(1, 1);
+  survivor.top = 205;
+  resize();
+  assert.equal(scrollTop, 165, "a withdrawn anchor keeps the next visible row at its prior offset");
+  assert.equal(survivor.getBoundingClientRect().top, 60);
+  viewport.restore();
+  assert.equal(writes, 1, "an unchanged offset needs no scroll assignment");
+  const replacement = row("replacement", 250);
+  // The retired anchor can return above the viewport. The successful restore
+  // must already have saved the new visible rows, even without user scrolling.
+  entries.children = [removed, survivor, replacement];
+  resize();
+  assert.equal(scrollTop, 165, "a returning offscreen row cannot reclaim the viewport");
+  entries.children = [replacement];
+  replacement.top = 270;
+  resize();
+  assert.equal(scrollTop, 185, "a second withdrawal uses a newly visible anchor");
+  entries.children = [survivor, replacement];
+  survivor.top = 225;
+  resize();
+  assert.equal(scrollTop, 185);
+  visible = false;
+  survivor.top = 270;
+  replacement.top = 315;
+  viewport.pauseFollowing();
+  resize();
+  assert.equal(scrollTop, 185);
+  visible = true;
+  resize();
+  assert.equal(scrollTop, 230, "hidden geometry cannot replace the saved offset");
+
+  transcript.dispatchEvent(wheel);
+  scrollTop = 250;
+  // The reply can finish before the browser delivers the scroll event.
+  viewport.captureScroll();
+  survivor.top = 280;
+  viewport.restore();
+  assert.equal(scrollTop, 260);
+  view.follows = true;
+  height = 120;
+  resize();
+  assert.equal(scrollTop, 280);
+});
+
 test("protected composer schedules exact original receipts and fences their results", async t => {
   const {mountProtectedDirectComposer, createProtectedLeadClient} = require("./static/app.js");
   const id = "00112233-4455-4677-8899-aabbccddeeff", selection = "a".repeat(64), scope = "b".repeat(64);
