@@ -387,8 +387,8 @@ read the recorded final Git object. No new file access is granted by downloading
 The existing upload store owns the file bytes. A managed New request reserves
 its original request ID and destination before claiming the selected draft.
 Send retains the exact caption digest, ordered file IDs and rendered prompt in
-its original delivery record. After a lost reply, **Check delivery** looks up
-that record and its original native receipt even if the payload is gone.
+its original delivery record. After a lost reply, the same authorized tab can
+look up that record and its native receipt even if the payload is gone.
 
 Before issuance, the portal verifies retained chunk hashes and compares each
 file with the object visible through the original worker’s mount namespace.
@@ -772,24 +772,24 @@ has seen it in the queue. Codex supplies no enqueue timestamp. Reloading
 starts the displayed time over. The display follows the existing queue
 refresh and has no effect on delivery.
 
-Snajpagent keeps a preview of your message and attachments in the same tab
-until the message appears in the conversation or under **Queued messages**.
-Plain text submitted to the lead can wait in this tab across a reload. The
-portal resumes delivery when it verifies the same conversation and an eligible
-Send offer. A message still waiting in the open composer can also use the
-current Steer offer. Some other saved actions require **Resume sending**.
-When automatic delivery is supported, the tab keeps checking an uncertain
-plain Send or Steer to the lead and resumes after a reload if it can verify
-the same conversation. It can submit the same message again only after
-the server proves the original attempt is absent and offers a fresh Send.
-**Drop message** removes the message from this tab's sending queue. A request
-the tab already submitted may still arrive. Where **Check delivery** is shown,
-it looks up the original submission.
+Snajpagent keeps a preview in the same tab until the message appears in the
+conversation or under **Queued messages**. When delivery is uncertain, the
+tab checks the original receipt while the conversation is visible and access
+is current. This includes messages with attachments, queue edits and removals,
+and **Implement here**. **Check delivery**, where shown, checks the same receipt.
 
-Some retained Snajpagent sessions can only accept a new turn after a scheduled
-timer has run and the lead is idle again. A plain message can wait under
-**Queued messages** in the same tab. Use **Drop message** if you want to remove
-it before it sends.
+A plain message waiting for the lead can stay in the same tab across a reload.
+On a conversation that supports automatic delivery, the tab can use a fresh
+**Send** offer or an exact **Steer now** offer for the current turn, including
+a turn started by a timer. If neither offer is available, the message waits.
+If you chose **Steer now** for a specific turn, the message stays tied to that
+turn.
+Once an attempt has been submitted, it can be issued again only if the server
+proves that the original attempt did not take effect and verifies a fresh offer.
+Some saved actions require **Resume sending**.
+
+**Drop message** removes a waiting or unresolved message from this tab's sending
+queue. A request the tab already submitted can still arrive.
 
 Messages accepted into the native queue appear under **Queued messages**. You
 can edit or remove them there. To start the next message from the terminal, use
@@ -1094,8 +1094,8 @@ When plan approval is available, choose **Use latest answer as plan** to
 review the latest verified final answer. To start work in the current session,
 choose **Implement here**. To start in a new session, choose **New session…**,
 review the details and select **Create session**. A newer final answer clears
-your selection, even if the wording is identical. If the portal cannot confirm
-the request, use **Check delivery** to look up that same attempt.
+your selection, even if the wording is identical. If an **Implement here** reply
+is lost, the tab checks that attempt when the same conversation is available.
 
 ## Session goals
 
@@ -1374,8 +1374,8 @@ the intervening controller generations. When this offer is available, click
 work can cause the message to join a current turn or enter the native queue.
 
 The portal retains the ordinary receipt and reports the recorded outcome.
-After a lost response, Check delivery uses the original request on the same
-owner. A matching predecessor and input proof also qualify the new input for
+After a lost response, the same authorized tab checks the original request.
+A matching predecessor and input proof also qualify the new input for
 protected History. A deployment that disables fresh ordinary issuance must
 keep readers compatible with existing ordinary receipts.
 
@@ -2052,9 +2052,8 @@ The member's work remains in its own transcript.
 
 For a ready Snajpagent team member using the fixed gateway, select that
 member in the Codex tab and use **Send** once the member is idle. Each
-conversation keeps its own draft and delivery status. If the portal
-cannot confirm delivery, return to that member and use **Check delivery**
-to look up the original message.
+conversation keeps its own draft and delivery status. If the reply is lost,
+return to that member in the same tab to resume checking the original receipt.
 
 When the focused conversation is idle or waiting, the Codex panel shows ongoing
 work by other ready members. A single peer appears as `architect0 is working`,
@@ -2755,8 +2754,8 @@ The portal can also sample whether another client held input control. The
 sample has its own check time. If the check is missing or stale, the status
 is unknown. Stop uses its own admission. When another client prevents a
 fresh send before input was accepted, the portal keeps the draft for the
-next explicit send. If delivery is uncertain, use Check delivery to inspect
-the original attempt.
+next explicit send. If delivery is uncertain, the tab checks the original
+attempt when the conversation is available.
 
 The idle waiting indicator measures time since the observed native state change
 and extends it while the observation is fresh. Polling, tab changes and page
