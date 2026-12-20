@@ -1079,8 +1079,8 @@ async function checkProtectedRenewableSend(page, baseURL, slug) {
   await page.route("**/activity", async route => {
     const observedAtMs = await page.evaluate(() => Date.now());
     return route.fulfill({json: {threadId, observedAtMs, currentState: working ? "working" : "idle",
-      currentTurnId: working ? timerTurn : "", ...(working ? {startedAtMs: observedAtMs - 1000} : {})}, headers: working && steerAvailable ? {
-        "X-Workspace-Steer-Frontier": "a".repeat(64), "X-Workspace-Queue-Frontier": "e".repeat(64),
+      currentTurnId: working ? timerTurn : "", ...(working ? {startedAtMs: observedAtMs - 1000} : {})}, headers: working ? {
+        ...(steerAvailable ? {"X-Workspace-Steer-Frontier": "a".repeat(64)} : {}), "X-Workspace-Queue-Frontier": "e".repeat(64),
       } : {}});
   });
   await page.route("**/thread/page**", async route => {
@@ -1147,18 +1147,20 @@ async function checkProtectedRenewableSend(page, baseURL, slug) {
   assert.equal(calls.length, 1);
 
   working = true;
+  steerAvailable = false;
   const timerStarted = page.waitForResponse(response => response.url().endsWith("/activity") &&
-    response.headers()["x-workspace-steer-frontier"] === "a".repeat(64));
+    response.headers()["x-workspace-queue-frontier"] === "e".repeat(64) &&
+    !response.headers()["x-workspace-steer-frontier"]);
   await page.clock.fastForward(30_100);
   await page.evaluate(() => dispatchEvent(new Event("focus")));
   await timerStarted;
   await newest();
   await expect(page.locator("#codex-status")).toHaveText("Working");
-  await expect(page.locator("#message-send")).toHaveText("Steer now");
+  await expect(page.getByRole("button", {name: "Queue next", exact: true})).toBeVisible();
   await expect(receipts.first()).toHaveAttribute("data-receipt-state", "waiting");
   await receipts.filter({hasText: "Renew this input"}).nth(1).getByRole("button", {name: "Drop message", exact: true}).click();
   await expect(receipts).toHaveCount(2);
-  assert.equal(calls.length, 1, "the timer turn cannot steer or queue a waiting Direct capture");
+  assert.equal(calls.length, 1, "a Queue offer cannot steer or queue a waiting Send");
 
   working = false;
   frontier = nextSelector;
@@ -2415,6 +2417,257 @@ async function checkProtectedTimerWaiting(page, baseURL, slug) {
   await page.reload();
   await expect(pending).toHaveCount(0);
   assert.equal(calls.length, 3);
+}
+
+async function checkProtectedWakeSend(page, baseURL, slug, scenario) {
+  const url = `${baseURL}/${slug}/`, threadId = "a".repeat(32), firstOwner = "b".repeat(64);
+  const direct = "c".repeat(64), staleSteer = "d".repeat(64), newSteer = "e".repeat(64), laterDirect = "f".repeat(64);
+  const staleTurn = "1".repeat(32), newTurn = "2".repeat(32), pinned = scenario === "timer-wake-pinned";
+  const firstText = "Send after the next authorized wake", secondText = "Keep FIFO after that send";
+  const calls = [], rows = [{itemId: "event/12/input_received", kind: "userMessage", text: "Earlier input"}];
+  let owner = firstOwner, history = {idle: !pinned, offer: pinned ? "" : direct};
+  let activity = {turn: pinned ? staleTurn : "", offer: pinned ? staleSteer : ""};
+  let gates;
+  await page.addInitScript(() => {
+    const now = Date.now;
+    window.fixtureNowOffset = 0;
+    Date.now = () => now() + window.fixtureNowOffset;
+    const fetch = window.fetch;
+    window.fixtureWakePosts = [];
+    window.fetch = (input, options) => {
+      if (String(input).endsWith("/message") && options?.method === "POST") {
+        window.fixtureWakePosts.push(JSON.parse(options.body));
+      }
+      return fetch(input, options);
+    };
+  });
+  await page.route(url, async route => {
+    const response = await route.fetch({ignoreHTTPSErrors: true});
+    const html = await response.text();
+    const binding = /(<meta name="protected-conversation-binding" content=")[a-f0-9]{64}("[^>]*>)/;
+    assert.match(html.match(binding)?.[0] ?? "", / data-send-lookup-renewal/);
+    assert.match(html.match(binding)?.[0] ?? "", / data-original-previous-primary/);
+    return route.fulfill({response, body: html.replace(binding, (_match, prefix, suffix) => `${prefix}${owner}${suffix}`)});
+  });
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/activity", async route => {
+    const snapshot = activity, gate = gates?.activity;
+    if (gate) { gate.started = true; await gate.release.promise; }
+    const now = await page.evaluate(() => Date.now());
+    return route.fulfill({headers: snapshot.offer ? {"X-Workspace-Steer-Frontier": snapshot.offer} : {}, json: {
+      threadId, currentState: snapshot.turn ? "working" : "idle", currentTurnId: snapshot.turn,
+      observedAtMs: now, ...(snapshot.turn ? {startedAtMs: now - 100, messages: 0, toolCalls: 0} : {stateSinceMs: now - 100}),
+    }}).catch(() => {});
+  });
+  await page.route("**/thread/page**", async route => {
+    const snapshot = history, gate = gates?.history;
+    if (gate) { gate.started = true; await gate.release.promise; }
+    return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
+      ...(snapshot.offer ? {"X-Workspace-Send-Frontier": snapshot.offer} : {})},
+    json: {threadId, status: snapshot.idle ? "idle" : "active", entries: rows, hasOlder: false}}).catch(() => {});
+  });
+  await page.route("**/message", async route => {
+    const request = route.request(), headers = request.headers();
+    assert.equal(request.method(), "POST");
+    // The pinned Firefox build can omit intercepted request bodies. Keep
+    // the browser's serialized payload as an exact fallback for this fixture.
+    const body = request.postDataJSON() ?? await page.evaluate(() => window.fixtureWakePosts.at(-1));
+    const reply = Promise.withResolvers();
+    calls.push({body, scope: headers["x-workspace-conversation-scope"],
+      offer: headers["x-workspace-send-frontier"], renewal: headers["x-workspace-send-renewal"], reply: reply.resolve});
+    const response = await reply.promise;
+    return (response ? route.fulfill(response) : route.abort()).catch(() => {});
+  });
+  const draft = page.locator("#message-form textarea"), send = page.locator("#message-send");
+  const pending = page.locator(pendingRow), card = text => pending.filter({hasText: text});
+  const transcript = page.locator("#transcript .message.user");
+  const eventKeys = () => transcript.evaluateAll(nodes => nodes.map(node => {
+    const key = node.dataset.transcriptEntryKey;
+    return key.startsWith("[") ? JSON.parse(key)[1] : key;
+  }));
+  const readOrder = () => page.evaluate(() => {
+    const key = document.body.dataset.protectedDirectKey;
+    return JSON.parse(sessionStorage.getItem(`workspace-portal.protected-direct.${key}.order`));
+  });
+  const capture = async text => { await draft.fill(text); await send.click(); await expect(draft).toHaveValue(""); };
+  const next = async position => { await expect.poll(() => calls.length).toBe(position + 1); return calls[position]; };
+  const noIssue = call => call.reply({status: 503, headers: {"X-Workspace-Send-Renewal": "1"},
+    json: {code: "message_not_sent", notSent: true, retryable: true}});
+  const settle = (call, itemId, turnId = "") => call.reply({status: 202, headers: {"X-Workspace-Input-Event": itemId},
+    json: {clientUserMessageId: call.body.clientUserMessageId, turnId, steered: Boolean(turnId)}});
+  const assertCall = (call, id, message, offer, delivery, retry = false) => {
+    assert.deepEqual(call.body, {clientUserMessageId: id, message, retry, ...(delivery ? {delivery} : {})});
+    assert.equal(call.offer, offer);
+    assert.equal(call.renewal, retry ? "1" : undefined);
+  };
+  const advance = () => page.evaluate(() => { window.fixtureNowOffset += 30_100; });
+  const requestNewest = async () => {
+    const reply = page.waitForResponse(item => item.url().endsWith("/thread/page") && item.ok());
+    await advance();
+    await page.evaluate(() => dispatchEvent(new Event("online")));
+    assert.equal(await (await reply).finished(), null);
+  };
+  const wake = (turn, offer) => { history = {idle: false, offer: ""}; activity = {turn, offer}; };
+  const idleHeld = () => { history = {idle: true, offer: ""}; activity = {turn: "", offer: ""}; };
+  const reload = async () => {
+    await page.reload();
+    assert.equal(await page.evaluate(() => performance.getEntriesByType("navigation")[0].type), "reload");
+  };
+  const gatedWake = async (count, order, open = reload) => {
+    const slot = () => ({started: false, release: Promise.withResolvers()});
+    const wanted = gates = {activity: slot(), history: slot()};
+    const apply = async lane => {
+      const suffix = lane === "activity" ? "/activity" : "/thread/page";
+      const reply = page.waitForResponse(item => item.url().endsWith(suffix) && item.ok());
+      wanted[lane].release.resolve();
+      assert.equal(await (await reply).finished(), null);
+    };
+    try {
+      await open();
+      await expect.poll(() => Object.values(wanted).every(gate => gate.started)).toBe(true);
+      await apply(order);
+      if (order === "activity") await expect(page.locator("#codex-status")).toHaveText("Working");
+      else await expect(transcript).toHaveText("Earlier input");
+      assert.equal(calls.length, count, "one observation cannot issue a waiting Send");
+      await apply(order === "activity" ? "history" : "activity");
+    } finally {
+      for (const gate of Object.values(wanted)) gate.release.resolve();
+      gates = null;
+    }
+  };
+  await page.goto(url);
+  await expect(transcript).toHaveText("Earlier input");
+  await capture(firstText);
+  const first = await next(0), id = first.body.clientUserMessageId;
+  assertCall(first, id, firstText, pinned ? staleSteer : direct, pinned ? "steer" : undefined);
+  if (scenario === "timer-wake-send") await capture(secondText);
+  idleHeld();
+  noIssue(first);
+  await expect(card(firstText)).toHaveAttribute("data-receipt-state", "waiting");
+  await expect(card(firstText).getByRole("button", {name: "Resume sending", exact: true})).toHaveCount(0);
+
+  if (pinned) {
+    wake(newTurn, newSteer);
+    await gatedWake(1, "history");
+    await expect(page.locator("#codex-status")).toHaveText("Working");
+    await expect(card(firstText)).toContainText("The original turn is no longer active.");
+    assert.equal(calls.length, 1, "a pinned Steer cannot follow a new timer turn");
+    return;
+  }
+  if (scenario === "timer-wake-send-drop") {
+    await card(firstText).getByRole("button", {name: "Drop message", exact: true}).click();
+    await expect(card(firstText)).toHaveCount(0);
+    wake(newTurn, newSteer);
+    await gatedWake(1, "history");
+    await expect(page.locator("#codex-status")).toHaveText("Working");
+    await expect(pending).toHaveCount(0);
+    assert.equal(calls.length, 1, "a dropped no-issue capture cannot wake after reload");
+    return;
+  }
+
+  const opened = page.waitForEvent("popup");
+  await page.evaluate(() => {
+    const link = document.createElement("a");
+    link.href = "about:blank";
+    link.target = "_blank";
+    document.body.append(link);
+    link.click();
+  });
+  const other = await opened;
+  await other.bringToFront();
+  await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("hidden");
+  // The timer woke and rearmed while no current signed turn was observable.
+  wake("3".repeat(32), "");
+  await advance();
+  idleHeld();
+  await advance();
+  assert.equal(calls.length, 1);
+  await page.bringToFront();
+  await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("visible");
+  await requestNewest();
+  await expect(card(firstText)).toHaveAttribute("data-receipt-state", "waiting");
+  assert.equal(calls.length, 1, "clock progression and an idle page with no frontier cannot submit");
+
+  await other.bringToFront();
+  await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("hidden");
+  wake(staleTurn, staleSteer);
+  await gatedWake(1, "activity", async () => {
+    await page.bringToFront();
+    await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("visible");
+  });
+  await other.close();
+  const stale = await next(1);
+  assertCall(stale, id, firstText, staleSteer, "steer");
+  idleHeld();
+  noIssue(stale);
+  await expect(card(firstText)).toHaveAttribute("data-receipt-state", "waiting");
+  const waiting = await readOrder();
+  assert.deepEqual(waiting.entries.map(({id, message, delivery, turn}) => ({id, message, delivery, turn})), [
+    {id, message: firstText, delivery: undefined, turn: undefined},
+    {id: waiting.entries[1]?.id, message: secondText, delivery: undefined, turn: undefined},
+  ]);
+  const successorID = waiting.entries[1].id;
+  assert.notEqual(successorID, id);
+  assert.equal(waiting.waitingOwners[id], firstOwner);
+  assert.equal(calls.length, 2);
+
+  wake(newTurn, newSteer);
+  owner = "9".repeat(64);
+  await gatedWake(2, "history");
+  await expect(page.locator("#codex-status")).toHaveText("Working");
+  assert.equal(calls.length, 2, "a changed owner cannot reuse the previous saved wait");
+  owner = firstOwner;
+  await gatedWake(2, "history");
+  const accepted = await next(2);
+  assertCall(accepted, id, firstText, newSteer, "steer");
+  assert.equal(accepted.scope, first.scope);
+
+  const event = "event/15/steering_added";
+  await page.evaluate(({id, waiting, newTurn}) => {
+    const key = document.body.dataset.protectedDirectKey;
+    const prefix = `workspace-portal.protected-direct.${key}`;
+    const issued = JSON.parse(sessionStorage.getItem(`${prefix}.unresolved.${id}`));
+    if (!issued.unbound || issued.turn !== newTurn || issued.delivery !== "steer" || issued.previousOffers) {
+      throw new Error("The exact unbound Steer must exclude proved no-issue selectors");
+    }
+    // Reproduce the overlap with the original waiting entry still present.
+    sessionStorage.setItem(`${prefix}.order`, JSON.stringify(waiting));
+  }, {id, waiting, newTurn});
+  await reload();
+  accepted.reply(null);
+  const recovered = await next(3);
+  assertCall(recovered, id, firstText, newSteer, "steer", true);
+  assert.equal(recovered.scope, accepted.scope);
+  await expect(card(secondText)).toHaveAttribute("data-receipt-state", "waiting");
+  idleHeld();
+  // Settle both observations of the rearm before releasing the held receipt.
+  // A test-side state change alone does not withdraw the last signed offer.
+  await requestNewest();
+  await page.evaluate(() => dispatchEvent(new Event("focus")));
+  await expect(page.locator("#codex-status")).toHaveText("Idle");
+  assert.equal(calls.length, 4);
+  rows.push({itemId: event, kind: "userMessage", text: firstText});
+  settle(recovered, event, newTurn);
+  await requestNewest();
+  await expect(transcript).toHaveText(["Earlier input", firstText]);
+  assert.deepEqual(await eventKeys(), ["event/12/input_received", event]);
+  await expect(card(firstText)).toHaveCount(0);
+  assert.equal(calls.length, 4, "committed head supplies no offer for the successor");
+
+  history = {idle: true, offer: laterDirect};
+  await requestNewest();
+  const successor = await next(4);
+  assertCall(successor, successorID, secondText, laterDirect);
+  await draft.fill("Preserve an independent later draft");
+  const successorEvent = "event/20/input_received";
+  rows.push({itemId: successorEvent, kind: "userMessage", text: secondText});
+  settle(successor, successorEvent);
+  await requestNewest();
+  await expect(transcript).toHaveText(["Earlier input", firstText, secondText]);
+  assert.deepEqual(await eventKeys(), ["event/12/input_received", event, successorEvent]);
+  await expect(pending).toHaveCount(0);
+  await expect(draft).toHaveValue("Preserve an independent later draft");
+  assert.deepEqual(calls.map(({offer}) => offer), [direct, staleSteer, newSteer, newSteer, laterDirect]);
 }
 
 async function checkProtectedToolDisclosures(page, baseURL, slug, withMember = false) {
@@ -5029,9 +5282,17 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     await checkProtectedBrowserReturn(baseURL, protectedSlug, process.env.FIREFOX_BINARY);
     return;
   }
-  const browser = await chromium.launch({headless: true, channel: "chromium",
-    ignoreDefaultArgs: ["--hide-scrollbars"]});
+  const timerVisibility = process.argv[4] === "timer-wake-send";
+  const browser = timerVisibility ? await firefox.launch({headless: true,
+    ...(process.env.FIREFOX_BINARY ? {channel: "moz-firefox", executablePath: process.env.FIREFOX_BINARY} : {}),
+    firefoxUserPrefs: {"focusmanager.testmode": false, "browser.link.open_newwindow": 3, "browser.link.open_newwindow.restriction": 0},
+  }) : await chromium.launch({headless: true, channel: "chromium", ignoreDefaultArgs: ["--hide-scrollbars"]});
   try {
+    if (protectedSlug && process.argv[4]?.startsWith("timer-wake-")) {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedWakeSend(page, baseURL, protectedSlug, process.argv[4]);
+      return;
+    }
     if (protectedSlug && process.argv[4] === "turns") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await page.goto(`${baseURL}/${protectedSlug}/`);
