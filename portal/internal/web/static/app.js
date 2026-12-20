@@ -2415,7 +2415,7 @@
   };
 
   const ordinarySendEvents = new Set(["input_received", "steering_added", "future_turn_queued"]);
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, uploadClient, memberDirect = false, onRetired}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, uploadClient, memberDirect = false, onRetired}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -2459,7 +2459,7 @@
         Object.keys(offer).every(field => ["selection", "delivery", "turn"].includes(field)) &&
         (offer.delivery === "steer" ? turnID(offer.turn) : offer.delivery === undefined && offer.turn === undefined)) &&
       offers.every((offer, index) => !offers.slice(0, index).some(prior => sameOffer(prior, offer)));
-    const attemptFields = new Set(["id", "message", "selection", "owner", "previousOffers", "ordinary", "ordinaryAfter",
+    const attemptFields = new Set(["id", "message", "selection", "owner", "previousOffers", "unbound", "ordinary", "ordinaryAfter",
       "plan", "action", "delivery", "turn", "attachmentIds"]);
     const decode = (target, value) => {
       if (!token(value?.selection) || !validText(value?.message) || !validFiles(value.attachmentIds) ||
@@ -2468,6 +2468,8 @@
           value.ordinary || value.attachmentIds?.length || freshText(value.message) !== value.message ||
           !value.message || value.message.startsWith("/") && !value.message.startsWith("//"))) return null;
       if (value.turn !== undefined && value.delivery !== "steer") return null;
+      if (value.unbound !== undefined && (value.unbound !== true || target !== leadKey ||
+          !token(value.owner) || value.delivery !== "steer" || !plainAttempt(value))) return null;
       if ((value.owner !== undefined || value.previousOffers !== undefined) &&
           (target !== leadKey || !plainAttempt(value) || !token(value.owner) || !validPreviousOffers(value.previousOffers) ||
             value.previousOffers?.some(offer => sameOffer(offer, value)))) return null;
@@ -2521,9 +2523,11 @@
     const failStorage = () => { blocked = target.blocked = true; show(storageError); };
     const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
     const matchesWaiting = (entry, original) => entry.message === original.message &&
-      entry.delivery === original.delivery && entry.turn === original.turn &&
       (entry.ordinary === true) === (original.ordinary === true) &&
-      !original.plan && !original.action && !original.attachmentIds?.length;
+      !original.plan && !original.action && !original.attachmentIds?.length &&
+      (original.unbound ? !entry.delivery && !entry.turn && entry[protectedWaitingOwner] === original.owner &&
+        same(entry.previousOffers?.filter(offer => !sameOffer(offer, original)) || [], original.previousOffers || []) :
+        entry.delivery === original.delivery && entry.turn === original.turn);
     const validWaiting = (entry, key) => entry.state === "waiting" &&
       Object.keys(entry).every(field => ["id", "action", "message", "state", "attachmentIds", "ordinary", "delivery", "turn", "previousOffers"].includes(field)) &&
       (entry.ordinary === undefined || entry.ordinary === true) &&
@@ -2573,17 +2577,21 @@
     };
     const eligibleWaiting = entry => (!entry.previousOffers || canRenew()) &&
       (target.fresh.has(entry.id) || automaticWaiting(entry));
-    const canBindMode = entry => target.gestures.has(entry.id) &&
+    // A captured Steer keeps its exact turn even after a proved refusal.
+    const canBindMode = entry => entry.delivery !== "steer" && target.gestures.has(entry.id) &&
       (target.renewal?.id !== entry.id || target.renewal.rebind);
+    const unboundWaiting = entry => !entry.delivery && !entry.turn && automaticWaiting(entry);
+    const wakeSteer = offer => offer.delivery === "steer" && turnID(offer.turn) && hasFreshNewest();
     const selectionFor = entry => {
       const offer = liveActions()[entry.action];
-      if (!token(offer?.selection) || (!sameMode(entry, offer) && !(canBindMode(entry) && !offer.ordinary)) ||
+      if (!token(offer?.selection) ||
+          (!sameMode(entry, offer) && !(unboundWaiting(entry) ? wakeSteer(offer) : canBindMode(entry) && !offer.ordinary)) ||
           entry.delivery !== "followUp" && !inputReady() ||
           target.renewal?.id === entry.id && (target.renewal.capped || Date.now() < target.renewal.notBefore ||
             !target.renewal.proved && target.renewal.selection === offer.selection)) return "";
       return offer.selection;
     };
-    const supersededSteer = (entry, offer) => entry.delivery === "steer" && !canBindMode(entry) && token(offer?.selection) &&
+    const supersededSteer = (entry, offer) => entry.delivery === "steer" && token(offer?.selection) &&
       (offer.delivery === "steer" ? entry.turn !== offer.turn : inputReady());
     const load = state => {
       const legacy = state.legacy?.load(), issued = state.issued?.load(), accepted = state.delivered?.load();
@@ -2640,8 +2648,8 @@
           const offer = liveActions().send;
           // A current capture with a temporarily missing offer or a pending
           // renewal still owns its place. Only inert or superseded rows yield.
-          return entries.findIndex(entry => state.renewal?.id === entry.id ? !state.renewal.capped :
-            eligibleWaiting(entry) && !supersededSteer(entry, offer));
+          return entries.findIndex(entry => !supersededSteer(entry, offer) &&
+            (state.renewal?.id === entry.id ? !state.renewal.capped : eligibleWaiting(entry)));
         },
         canDispatch: entry => form && target === state && !blocked && !active &&
           !state.attempts?.some(attempt => automaticAttempt(state, attempt)) && currentScope() && ownsScope() && online() &&
@@ -2649,17 +2657,26 @@
         bindWaiting(entry) {
           const offer = liveActions()[entry.action];
           if (sameMode(entry, offer)) return entry;
+          // Keep the waiting form unbound through promotion. Persist the
+          // owner on a previously unmarked original-D row before issue.
+          if (unboundWaiting(entry) && wakeSteer(offer)) {
+            return entry[protectedWaitingOwner] ? entry : {...entry, [protectedWaitingOwner]: admittedOwner()};
+          }
           const {delivery, turn, ...waiting} = entry;
           return {...waiting, ...(offer.delivery ? {delivery: offer.delivery, turn: offer.turn} : {})};
         },
         promote(entry, removeWaiting) {
-          const {id, message, ordinary, delivery, turn} = entry;
+          const {id, message, ordinary} = entry;
           const selection = selectionFor(entry);
           if (!selection || !currentScope() || !ownsScope()) throw new Error(storageError);
+          const offer = liveActions()[entry.action];
+          const unbound = unboundWaiting(entry) && wakeSteer(offer);
+          const {delivery, turn} = unbound ? offer : entry;
           const provedOwner = entry[protectedWaitingOwner];
           const previousOffers = entry.previousOffers?.filter(offer => !sameOffer(offer, {selection, delivery, turn}));
           const original = {id, message, selection, ...(delivery ? {delivery, ...(turn ? {turn} : {})} : {}),
             ...(provedOwner && provedOwner === admittedOwner() && (canRenew() || previousOffers?.length) ? {owner: provedOwner} : {}),
+            ...(unbound ? {unbound: true} : {}),
             ...(previousOffers?.length ? {previousOffers} : {}),
             ...(ordinary ? {ordinary, ordinaryAfter: String(state.cut)} : {})};
           prepare(state, original);
@@ -2907,7 +2924,7 @@
       // Once storage reaches its bound, keep checking those selectors.
       const previousOffers = [offerRef(original), ...(original.previousOffers || [])];
       const waiting = {id: original.id, action: "send", message: original.message, state: "waiting", attachmentIds: [],
-        ...(original.delivery ? {delivery: original.delivery, turn: original.turn} : {}),
+        ...(original.delivery && !original.unbound ? {delivery: original.delivery, turn: original.turn} : {}),
         previousOffers, [protectedWaitingOwner]: owner};
       if (previousOffers.length > limit || !selectionFor(waiting)) return;
       const saved = load(state);
@@ -2927,7 +2944,8 @@
     const receiptCandidates = state => [...(state.attempts || []),
       ...state.previews.filter(row => !row.failed && !row.anchor).map(row => row.original)];
     const scheduledReceipts = state => receiptCandidates(state).filter(original => drivesLookup(state, original));
-    const deliveryDelay = check => Math.min(assets.refreshPolicy?.activityActiveMs ?? 5000, 2 * check.delay);
+    const activityActiveMs = assets.refreshPolicy?.activityActiveMs ?? 5000;
+    const deliveryDelay = check => Math.min(activityActiveMs, 2 * check.delay);
     const scheduleDeliveryCheck = () => {
       const state = target;
       if (deliveryCheckTimer !== null || !online()) return;
@@ -3152,7 +3170,7 @@
             const subsequent = state.renewal?.id === original.id;
             if (proved || !subsequent) state.fresh.add(original.id);
             // Repeated no-issue responses use the existing observation cadence.
-            const notBefore = proved && subsequent ? Date.now() + refreshPolicy.activityActiveMs : 0;
+            const notBefore = proved && subsequent ? Date.now() + activityActiveMs : 0;
             state.renewal = {id: original.id, selection: original.selection, proved, notBefore,
               rebind: proved && gesture, capped: !proved && subsequent};
           } else if (!original.previousOffers?.length) settle(error);
@@ -6591,6 +6609,7 @@
         getScope: () => member ? member.scope : scope, canRenew: () => !member && sendLookupRenewal,
         uploadClient, memberDirect: memberDirectKeys.size > 0, onRetired: retire,
         hasNewest: () => renderedPage && !historyStale,
+        hasFreshNewest: () => newestApplied,
         frontier: () => member ? memberFrontier : displayedOffer?.ordinary ? "" : displayedOffer?.selection || "",
         ordinaryFrontier: () => !member && displayedOffer?.ordinary ? displayedOffer.selection : "",
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
