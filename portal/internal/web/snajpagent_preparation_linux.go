@@ -116,10 +116,20 @@ func (s *Server) managedNewRuntimeScope(runtime snajpagentNewRuntime) (app, stat
 
 func (s *Server) lockFreshSnajpagentWriter(ctx context.Context, input preparationInput, runtime snajpagentNewRuntime, original string) (string, func(), error) {
 	installed := s.config.SnajpagentNew
-	if !runtime.installedWeb || input.Plan != nil || installed == nil || installed.PairedWriter == nil {
+	if input.Plan != nil || installed == nil {
 		return original, nil, nil
 	}
-	pair := installed.PairedWriter
+	return s.lockSnajpagentWriterIntake(ctx, runtime, original, installed.PairedWriter)
+}
+
+func (s *Server) lockFreshSnajpagentWholeForkWriter(ctx context.Context, runtime snajpagentNewRuntime, original string) (string, func(), error) {
+	return s.lockSnajpagentWriterIntake(ctx, runtime, original, s.config.SnajpagentNew.wholeForkWriter())
+}
+
+func (s *Server) lockSnajpagentWriterIntake(ctx context.Context, runtime snajpagentNewRuntime, original string, pair *SnajpagentPairedWriter) (string, func(), error) {
+	if !runtime.installedWeb || pair == nil {
+		return original, nil, nil
+	}
 	if pair.Fresh == nil {
 		return "", nil, sessionlaunch.ErrHeld
 	}

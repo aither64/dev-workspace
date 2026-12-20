@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -218,23 +219,30 @@ func TestPortalServingReaderKeepsOriginalWriter(t *testing.T) {
 	if err := os.WriteFile(ownWriter, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	previousWriter := filepath.Join(filepath.Dir(writer), "previous-writer")
+	if err := os.WriteFile(previousWriter, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	reader := filepath.Join(t.TempDir(), "reader")
 	child := filepath.Join(filepath.Dir(reader), "child")
 	var withheld bool
-	selection := portalServingSelection{writer: writer, pairedWriter: pairedWriter, primaryWriter: ownWriter, reader: reader, pairedReader: child, check: func() error {
-		if withheld {
-			return errPortalServingSelection
-		}
-		return nil
-	}}
+	selection := portalServingSelection{writer: writer, pairedWriter: pairedWriter, primaryWriter: ownWriter,
+		previousPrimaryWriter: previousWriter, reader: reader, pairedReader: child, check: func() error {
+			if withheld {
+				return errPortalServingSelection
+			}
+			return nil
+		}}
 	if got, err := selection.openHistoryReader(t.Context(), writer); got != reader || err != nil || selection.supportsHistoryActivity(got) {
 		t.Fatalf("original writer did not select the legacy reader without Activity: %v", err)
 	}
 	if got, err := selection.openHistoryReader(t.Context(), pairedWriter); got != child || err != nil || !selection.supportsHistoryActivity(got) {
 		t.Fatalf("paired writer did not select the child display reader with Activity: %v", err)
 	}
-	if got, err := selection.openHistoryReader(t.Context(), ownWriter); got != child || err != nil || !selection.supportsHistoryActivity(got) {
-		t.Fatalf("own writer did not select the child reader with Activity: %v", err)
+	for _, primary := range []string{ownWriter, previousWriter} {
+		if got, err := selection.openHistoryReader(t.Context(), primary); got != child || err != nil || !selection.supportsHistoryActivity(got) {
+			t.Fatalf("primary writer did not select the child reader with Activity: %v", err)
+		}
 	}
 	for _, foreign := range []string{reader, child} {
 		if err := os.WriteFile(foreign, nil, 0600); err != nil {
@@ -245,7 +253,7 @@ func TestPortalServingReaderKeepsOriginalWriter(t *testing.T) {
 		}
 	}
 	withheld = true
-	for _, native := range []string{writer, pairedWriter, ownWriter} {
+	for _, native := range []string{writer, pairedWriter, ownWriter, previousWriter} {
 		if _, err := selection.openHistoryReader(t.Context(), native); err == nil {
 			t.Fatal("withdrawn serving selection kept reader authority")
 		}
@@ -510,6 +518,72 @@ func TestPortalServingViewerKeepsExactPrimary(t *testing.T) {
 				!selection.includesPairedPackage(primary) || !selection.includesPairedPackage(retained) ||
 				selection.includesPairedPackage(viewer) || selection.includesPairedPackage(runtime) {
 				t.Fatalf("viewer changed the retained writer pair: %+v", selection)
+			}
+		})
+	}
+}
+
+func TestPortalServingOwnWriterWithPreviousPrimary(t *testing.T) {
+	runtime := "/nix/store/" + strings.Repeat("a", 32) + "-runtime"
+	retained := "/nix/store/" + strings.Repeat("b", 32) + "-retained"
+	previous := "/nix/store/" + strings.Repeat("c", 32) + "-previous"
+	own := "/nix/store/" + strings.Repeat("d", 32) + "-own"
+	reader := "/nix/store/" + strings.Repeat("e", 32) + "-passive/bin/snajpagent"
+	executable := filepath.Join(own, "bin", "workspace-portal")
+
+	for _, name := range []string{"exact", "wrong-cli", "missing-previous", "crossed-pair", "nested", "self", "runtime", "retained", "viewer"} {
+		t.Run(name, func(t *testing.T) {
+			options := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: runtime,
+				devSession: filepath.Join(own, "bin", "dev-session")}
+			base := portalServingDeclaration{Schema: 1, WorkspaceName: options.workspaceName,
+				WorkspaceRoot: options.workspace, RuntimeRoot: runtime, FreshManagedNew: true}
+			fromRetained, fromPrevious, fromOwn := base, base, base
+			fromRetained.Reader = retained + "/bin/snajpagent"
+			fromPrevious.Reader, fromPrevious.PairedPackage, fromPrevious.UseOwnWriter = previous+"/bin/snajpagent", retained, true
+			fromOwn.Reader, fromOwn.PairedPackage, fromOwn.UseOwnWriter, fromOwn.PreviousPrimaryPackage = reader, retained, true, previous
+			switch name {
+			case "wrong-cli":
+				options.devSession = filepath.Join(previous, "bin", "dev-session")
+			case "crossed-pair":
+				fromPrevious.PairedPackage = own
+			case "nested":
+				fromPrevious.PreviousPrimaryPackage = own
+			case "self":
+				fromOwn.PreviousPrimaryPackage = own
+			case "runtime":
+				fromOwn.PreviousPrimaryPackage = runtime
+			case "retained":
+				fromOwn.PreviousPrimaryPackage = retained
+			case "viewer":
+				fromOwn.UseOwnWriter, fromOwn.PrimaryPackage = false, previous
+			}
+			declarations := map[string]portalServingDeclaration{own: fromOwn, previous: fromPrevious, retained: fromRetained}
+			if name == "missing-previous" {
+				delete(declarations, previous)
+			}
+			selection, err := readPortalServingPackage(options, executable, true, func(root string) ([]byte, error) {
+				if declaration, ok := declarations[root]; ok {
+					return json.Marshal(declaration)
+				}
+				return nil, os.ErrNotExist
+			})
+			if name != "exact" {
+				if !errors.Is(err, errPortalServingSelection) {
+					t.Fatalf("invalid previous primary reference: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if selection.primaryPackage() != own || selection.previousPrimary != previous || selection.pairedReader != reader ||
+				!selection.includesPairedPackage(previous) || !selection.includesPairedPackage(retained) || selection.includesPairedPackage(runtime) {
+				t.Fatalf("wrong own or retained writer: %+v", selection)
+			}
+			if !slices.Equal(selection.intakePackages(own), []string{own, previous, retained}) ||
+				!slices.Equal(selection.intakePackages(previous), []string{previous, retained}) ||
+				len(selection.intakePackages(retained)) != 0 {
+				t.Fatal("New and Fork did not require their distinct intake boundaries")
 			}
 		})
 	}

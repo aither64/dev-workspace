@@ -57,6 +57,7 @@
   src,
 }:
 let
+  previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
   # A serving artifact cannot become the workspace runtime. Its instance unit
   # and launcher bind the reviewed frontend to one existing runtime closure.
   servingDeclaration =
@@ -69,7 +70,7 @@ let
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" ]) (builtins.attrNames portalServing)
       && builtins.isBool (portalServing.freshManagedNew or false)
       && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
       && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
@@ -88,6 +89,13 @@ let
         && toString primary != toString paired
         && toString primary != toString portalServing.runtimePackage
       ))
+      && (previousPrimary == null || (
+        ownWriter
+        && primary == null
+        && lib.isDerivation previousPrimary
+        && toString previousPrimary != toString paired
+        && toString previousPrimary != toString portalServing.runtimePackage
+      ))
       && (reader == null || (
         builtins.attrNames reader == [ "package" "revision" ]
         && lib.isDerivation reader.package
@@ -103,7 +111,8 @@ let
     } // lib.optionalAttrs (portalServing.freshManagedNew or false) { freshManagedNew = true; }
       // lib.optionalAttrs (paired != null) { pairedPackage = toString paired; }
       // lib.optionalAttrs ownWriter { useOwnWriter = true; }
-      // lib.optionalAttrs (primary != null) { primaryPackage = toString primary; }));
+      // lib.optionalAttrs (primary != null) { primaryPackage = toString primary; }
+      // lib.optionalAttrs (previousPrimary != null) { previousPrimaryPackage = toString previousPrimary; }));
   snajpagentRuntimeManifest = writeText "dev-workspace-snajpagent-runtime.json" (builtins.toJSON {
     schema = 1;
     host_launcher_contract = 1;
@@ -1235,6 +1244,18 @@ buildGoModule ({
           echo 'portal serving requires a passive reader distinct from the original native writer' >&2
           exit 1
         fi
+      ''}
+      ${lib.optionalString (previousPrimary != null) ''
+        ${jq}/bin/jq -e --slurpfile serving ${servingDeclaration} '
+          .reader as $reader |
+          ($reader | type == "string" and test("^/nix/store/[a-z0-9]{32}-[^/]+/bin/snajpagent$")) and
+          . == ($serving[0] | del(.previousPrimaryPackage) | .reader = $reader)
+        ' ${previousPrimary}/share/dev-workspace/portal-serving.json >/dev/null
+        for original in ${portalServing.runtimePackage} ${portalServing.pairedPackage} ${previousPrimary}; do
+          test ! "$out/bin/snajpagent" -ef "$original/bin/snajpagent"
+          test ! "${portalServing.historyReader.package}/bin/snajpagent" -ef "$original/bin/snajpagent"
+        done
+        test ! "$out/bin/snajpagent" -ef "${portalServing.historyReader.package}/bin/snajpagent"
       ''}
       install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving.json"
       servingUnit="$out/share/dev-workspace/portal-serving/workspace-portal@${portalServing.workspaceName}.service"
