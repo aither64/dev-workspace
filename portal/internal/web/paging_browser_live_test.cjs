@@ -237,21 +237,37 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
   const file = {id: "90000000-0000-4000-8000-000000000001", name: "held-fixture.txt", state: "ready", size: 12};
   const fileAttempts = [];
   const fileReply = Promise.withResolvers();
-  let fileResult = "released", fileFixture = false, fileHead;
+  let fileResult = "released", fileFixture = false, fileHead, durableEnabled = true;
   const mount = async () => {
     const context = await browser.newContext({ignoreHTTPSErrors: true});
-    await context.route(url, async route => {
+    await context.route(target => target.origin === baseURL && target.pathname === `/${slug}/`, async route => {
       const response = await route.fetch();
       const body = await response.text();
       assert.match(body, /<meta name="protected-conversation-binding"[^>]+>/);
       const admission = canEnqueue ? ` data-delivery-selection="${currentSelection}"` : "";
-      let document = body.replace(/<meta name="protected-conversation-binding"/,
-        `<meta name="protected-conversation-binding" data-durable-delivery="2"${admission}`);
+      let document = durableEnabled ? body.replace(/<meta name="protected-conversation-binding"/,
+        `<meta name="protected-conversation-binding" data-durable-delivery="2"${admission}`) : body;
       if (fileFixture && !document.includes('id="message-uploads"')) {
         document = document.replace(/<form[^>]+id="message-form"[^>]*>/, '$&<div id="message-uploads"></div>')
           .replace('<div class="composer-actions">', '$&<span id="message-upload-controls"></span>');
       }
       await route.fulfill({response, body: document});
+    });
+    const memberScope = "a".repeat(64);
+    const selectedMember = route => {
+      assert.equal(new URL(route.request().url()).searchParams.get("member"), "implementer0");
+      assert.equal(route.request().headers()["x-workspace-conversation-scope"], memberScope);
+    };
+    await context.route("**/team-thread?**", route => {
+      selectedMember(route);
+      return route.fulfill({json: {member: "implementer0", transcript: {threadId: memberScope,
+        entries: [{itemId: `${turnId}/1`, kind: "agentMessage", text: "Selected member fixture",
+          turnId, turnStatus: "completed"}], status: "unknown", hasOlder: false, olderCursor: null}}});
+    });
+    await context.route("**/team-stats?member=*", route => {
+      selectedMember(route);
+      return route.fulfill({json: {members: [{address: "implementer0",
+        snapshot: {threadId: memberScope, currentState: "idle", observedAtMs: Date.now()}}]}});
     });
     await context.route("**/thread/page", async route => {
       await history.promise;
@@ -345,7 +361,9 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
         assert.deepEqual(body.attachmentIds, [file.id]);
         assert.equal(request.headers()["x-workspace-send-renewal"], undefined);
         fileAttempts.push(body);
-        if (body.retry) return route.fulfill({status: 409, json: {code: "message_delivery_unknown", notSent: false}});
+        if (body.retry && fileResult !== "lookup-rejected") {
+          return route.fulfill({status: 409, json: {code: "message_delivery_unknown", notSent: false}});
+        }
         if (fileAttempts.length === 1) {
           committed.set(fileHead.clientUserMessageId, fileHead);
           await fileReply.promise;
@@ -378,7 +396,9 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     const page = await context.newPage();
     page.on("pageerror", error => console.error("durable composer page error", error));
     await page.goto(url);
-    await expect(page.locator('meta[name="protected-conversation-binding"]')).toHaveAttribute("data-durable-delivery", "2");
+    const binding = page.locator('meta[name="protected-conversation-binding"]');
+    if (durableEnabled) await expect(binding).toHaveAttribute("data-durable-delivery", "2");
+    else await expect(binding).not.toHaveAttribute("data-durable-delivery", "2");
     return {context, ...controls(page)};
   };
   const controls = page => ({page, draft: page.locator("#message-form textarea"), send: page.locator("#message-send"),
@@ -605,13 +625,21 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     assert.equal(drops.length, 2);
     assert.equal(legacy.length, 2);
 
-    // The terminal row can roll out of the server's recent collection. The
-    // original text is still visible and a separate draft stays editable.
+    // The terminal row can roll out of the recent list. Leave the lead before
+    // reload, then recover the refusal and the lead's last edited draft.
     const settledPosts = posts.length;
     const oldLookups = lookups.filter(id => id === selectionProbe.id).length;
     await popup.draft.fill("Edited later draft");
     refusalVisible = false;
+    const member = popup.page.locator("#codex-member");
+    await member.selectOption("implementer0");
+    await expect(popup.page.locator("#transcript")).toContainText("Selected member fixture");
+    await expect(refused).toHaveCount(0);
     await popup.page.reload();
+    await expect(member).toHaveValue("implementer0");
+    await expect(popup.page.locator("#transcript")).toContainText("Selected member fixture");
+    await expect(refused).toHaveCount(0);
+    await member.selectOption("lead");
     await expect(refused).toHaveCount(1);
     await expect(popup.draft).toHaveValue("Edited later draft");
     await returnToConversation(popup.page);
@@ -637,14 +665,22 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     fileHead = {...committed.get(fileHeadID), state: "queued"};
     committed.set(fileHeadID, fileHead);
     fileFixture = true;
-    const attached = await mount();
-    try {
-      await attached.page.evaluate(record => {
+    const mountAttached = async () => {
+      const target = await mount();
+      await target.page.evaluate(record => {
         const key = document.body.dataset.protectedDirectKey;
         localStorage.setItem(`workspace-portal.protected-uploads.${key}`,
           JSON.stringify([{...record, clientId: record.id, creation: "created"}]));
       }, file);
-      await attached.page.reload();
+      await target.page.reload();
+      return target;
+    };
+    const readAttempt = (target, id) => target.page.evaluate(id => {
+      const key = document.body.dataset.protectedDirectKey;
+      return JSON.parse(sessionStorage.getItem(`workspace-portal.protected-direct.${key}.unresolved.${id}`));
+    }, id);
+    const attached = await mountAttached();
+    try {
       const card = attached.page.locator("#message-uploads .codex-attachment");
       const pending = attached.page.locator(pendingRow);
       await expect(card).toContainText(file.name);
@@ -690,18 +726,37 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
       assert.equal(unproved.message, "Edit while release is pending");
       assert.notEqual(unproved.clientUserMessageId, restored.clientUserMessageId);
       await expect(pending.filter({hasText: unproved.message})).toContainText("1 file");
-      const readAttempt = id => attached.page.evaluate(id => {
-        const key = document.body.dataset.protectedDirectKey;
-        return JSON.parse(sessionStorage.getItem(`workspace-portal.protected-direct.${key}.unresolved.${id}`));
-      }, id);
-      assert.equal(await readAttempt(restored.clientUserMessageId), null);
-      assert.deepEqual((await readAttempt(unproved.clientUserMessageId)).attachmentIds, [file.id]);
+      assert.equal(await readAttempt(attached, restored.clientUserMessageId), null);
+      assert.deepEqual((await readAttempt(attached, unproved.clientUserMessageId)).attachmentIds, [file.id]);
+      await attached.draft.fill("Keep draft after terminal file lookup");
       await returnToConversation(attached.page);
       assert.equal(fileAttempts.filter(body => !body.retry).length, 3);
+      fileResult = "lookup-rejected";
+      await expect(pending.filter({hasText: unproved.message})).toHaveAttribute("data-receipt-state", "failed", {timeout: 12_000});
+      assert.equal(await readAttempt(attached, unproved.clientUserMessageId), null);
+      await expect(card).toHaveCount(0);
+      await expect(attached.draft).toHaveValue("Keep draft after terminal file lookup");
+      assert.ok(fileAttempts.some(body => body.retry));
       for (const request of fileAttempts.filter(body => body.retry)) {
         assert.deepEqual(request, {...unproved, retry: true}, "lookup may only reconcile the unresolved file attempt");
       }
+      assert.equal(fileAttempts.filter(body => !body.retry).length, 3);
     } finally { await attached.context.close(); }
+
+    durableEnabled = false;
+    fileResult = "legacy";
+    const withoutDurable = await mountAttached();
+    try {
+      await withoutDurable.draft.fill("Legacy attached refusal");
+      await withoutDurable.send.click();
+      await expect.poll(() => fileAttempts.filter(body => !body.retry).length).toBe(4);
+      const legacyFile = fileAttempts.filter(body => !body.retry).at(-1);
+      await expect(withoutDurable.page.locator(pendingRow).filter({hasText: legacyFile.message}))
+        .toHaveAttribute("data-receipt-state", "failed");
+      assert.equal(await readAttempt(withoutDurable, legacyFile.clientUserMessageId), null);
+      await expect(withoutDurable.page.locator("#message-uploads .codex-attachment")).toHaveCount(0);
+      assert.equal(fileAttempts.filter(body => !body.retry).length, 4);
+    } finally { await withoutDurable.context.close(); }
   } finally {
     first.resolve(); second.resolve(); history.resolve(); fileReply.resolve();
     await initial?.context.close();

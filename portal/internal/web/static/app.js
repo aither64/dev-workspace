@@ -2640,9 +2640,10 @@
         const draft = retained?.draft;
         return draft && draft.owner === selected()?.owner && !denied ? draft.text : undefined;
       },
-      rememberDraft(text) {
+      rememberDraft(text, binding = selected()) {
         const draft = retained?.draft;
-        if (draft && draft.owner === selected()?.owner && !denied && text !== draft.text && validDraft(text)) {
+        if (draft && draft.owner === binding?.owner && binding.scope === statusScope && !denied &&
+            text !== draft.text && validDraft(text)) {
           saveRefusals({...retained, draft: {...draft, text}});
         }
       },
@@ -2745,7 +2746,7 @@
       canDrop: () => canWithdraw(selected()),
     };
   };
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired, deliveryAPI, deliveryAccess}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired, deliveryAPI, deliveryAccess, deliveryDraftAccess}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -3584,8 +3585,8 @@
         if (!read.signal.aborted && attachmentDraft && error[protectedSendAttachmentsReleased]) {
           settle(error);
           releasedFiles = settled;
-        } else if (!read.signal.aborted && error.status === 503 && error.code === "message_not_sent" && error.notSent === true && !error.pending &&
-            !original.attachmentIds?.length) {
+        } else if (!read.signal.aborted && !attachmentDraft && error.status === 503 && error.code === "message_not_sent" &&
+            error.notSent === true && !error.pending) {
           const gesture = state.gestures.has(original.id);
           if (lookup?.renewal) {
             const proof = error[protectedSendRenewal];
@@ -3805,6 +3806,11 @@
       leadUploads();
       update();
     };
+    const rememberDeliveryDraft = () => {
+      if (restoredDeliveryDraft && textarea && target.key === leadKey) {
+        inbox?.rememberDraft(textarea.value, deliveryDraftAccess());
+      }
+    };
     if (deliveryAPI && key) {
       // Unlike sessionStorage, the opener's history entry is not copied into
       // a newly opened window. Reuse this entry's key on a same-window reload.
@@ -3836,7 +3842,7 @@
           return true;
         },
       });
-      browser.addEventListener("pagehide", () => inbox.rememberDraft(textarea?.value || ""));
+      browser.addEventListener("pagehide", rememberDeliveryDraft);
     }
     selectTarget(key, client);
     const deniedDelivery = () => {
@@ -3862,7 +3868,7 @@
     });
     browser.addEventListener?.("online", () => update());
     return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, observeQueue, deniedDelivery, reauthorizeDelivery,
-      refreshDeliveries: signal => inbox?.refresh(signal),
+      refreshDeliveries: signal => inbox?.refresh(signal), rememberDeliveryDraft,
       observeActionOffers, clearActionMode,
       reconnectSafe, resumeUploads: () => uploads?.lock(false), refreshUploads: () => uploads?.refresh(),
       setUploadMetadataActive: value => uploads?.setMetadataActive?.(value),
@@ -7191,10 +7197,13 @@
         page.querySelector(bindingMeta)?.content === identity &&
         (member ? Boolean(member.scope && memberDirectKeys.get(member.address) === key) : !leadLandingRejected && key === directKey);
       const verifiedLanding = scopeToken(identity) && scopeToken(scope) && initialBinding.dataset.scope === scope;
-      const deliveryAccess = () => deliveryAdmission && leadConversation() && requestedMember() === "lead" &&
+      // Local draft retention uses the outgoing mounted owner. A member URL
+      // or a hidden page can already be in effect when the selection changes.
+      const deliveryDraftAccess = () => deliveryAdmission && !member && !retired && boundScope() &&
         !historyLost && !leadLandingRejected &&
         page.querySelector(bindingMeta)?.content === identity ?
         {owner: identity, scope, selection: deliveryAdmission.selection, admission: deliveryAdmission} : null;
+      const deliveryAccess = () => leadConversation() && requestedMember() === "lead" ? deliveryDraftAccess() : null;
       const deliveryClient = binding => assets.createConversationClient({id: slug, basePath: "/codex",
           fetch(path, options) {
             const current = deliveryAccess();
@@ -7304,7 +7313,7 @@
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
         consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh, presentPending: queueView?.presentPending,
         holdPreview: () => !historyVisible || historyStale,
-        selectedTarget, paintLocal: () => verifiedLanding && !historyLost && activeConversation(), deliveryAPI, deliveryAccess,
+        selectedTarget, paintLocal: () => verifiedLanding && !historyLost && activeConversation(), deliveryAPI, deliveryAccess, deliveryDraftAccess,
       });
     }
     new browser.MutationObserver(() => {
@@ -7426,6 +7435,7 @@
       if (retired) return;
       const address = requestedMember();
       if (address === (member?.address ?? "lead")) return;
+      composer?.rememberDeliveryDraft();
       member = address === "lead" ? null : {address, scope: memberScopes.get(address)};
       deliveryAdmission = null;
       sendLookupRenewal = false;
