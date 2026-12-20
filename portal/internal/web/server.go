@@ -4959,6 +4959,7 @@ func (s *Server) resolveConversationOnce(
 		}
 		s.normalizeInteractivity(ctx, summary)
 	}
+	messageCondition, conditionalMessage := ctx.Value(workerMessageCondition{}).(string)
 	coldAdmission := false
 	if request.Mutation {
 		var runtimeLock *session.RuntimeLock
@@ -4979,7 +4980,7 @@ func (s *Server) resolveConversationOnce(
 				}
 			}
 		}
-		coldAdmission = coldAdmission && (request.Operation == "message" || request.Operation == "settings" || request.Operation == "queue/start")
+		coldAdmission = !conditionalMessage && coldAdmission && (request.Operation == "message" || request.Operation == "settings" || request.Operation == "queue/start")
 		if coldAdmission {
 			runtimeLock, err = session.LockRuntimeExclusiveContext(ctx, s.config.AuthorityDir, summary.Slug)
 		} else if request.Operation == "automatic-retry" {
@@ -5018,7 +5019,7 @@ func (s *Server) resolveConversationOnce(
 			if _, _, _, err := s.retryPolicyAuthority(ctx, slug); err != nil {
 				return conversation.Target{}, err
 			}
-		} else if request.Operation == "message" && s.recoveryHeld(slug, summary.Codex.ThreadID) {
+		} else if !conditionalMessage && request.Operation == "message" && s.recoveryHeld(slug, summary.Codex.ThreadID) {
 			if err := s.requireRetainedInputIdentity(ctx, summary); err != nil {
 				return conversation.Target{}, err
 			}
@@ -5150,6 +5151,12 @@ func (s *Server) resolveConversationOnce(
 		releases = append(releases, unlock)
 	}
 	held := s.recoveryHeld(slug, threadID)
+	if conditionalMessage {
+		observation, err := monitorViewIdentity(summary)
+		if err != nil || !interactive || held || threadID == "" || messageCondition != observation+"/"+threadID {
+			return conversation.Target{}, errors.New("the selected live worker changed or is not ready")
+		}
+	}
 	if request.Mutation && held && !coldAdmission && (request.Operation == "message" || request.Operation == "settings" || request.Operation == "queue/start") {
 		return conversation.Target{}, errors.New("execution permission changed while waiting; retry the same request")
 	}
