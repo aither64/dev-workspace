@@ -1,7 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const {chromium, expect} = require("@playwright/test");
+const {chromium, expect, firefox} = require("@playwright/test");
 const baseURL = process.argv[2];
 const pendingRow = "#queue-list > li[data-receipt-state]";
 const item = number => ({
@@ -1711,6 +1711,465 @@ async function checkProtectedAutomaticSend(page, baseURL, slug, scenario) {
     assert.equal(calls.length, 3);
   }
   await noManualCheck();
+}
+
+async function checkProtectedLoadingAndRegrant(page, baseURL, slug, sameRoster) {
+  const url = `${baseURL}/${slug}/`, oldScope = "e".repeat(64), newScope = "f".repeat(64);
+  const historyReads = [], landings = [];
+  let teamStats = 0;
+  const first = Promise.withResolvers(), warm = Promise.withResolvers(), landing = Promise.withResolvers();
+  let phase = "cold";
+  page.setDefaultTimeout(5000);
+  await page.clock.install();
+  await page.route("**/team-stats?**", route => {
+    const query = new URL(route.request().url()).searchParams;
+    if (!query.has("peers")) teamStats++;
+    return route.fulfill({json: {teamScope: "b".repeat(64), roster: "6", focused: query.get("peers"), members: []}});
+  });
+  await page.route(url, async route => {
+    if (route.request().isNavigationRequest()) return route.continue();
+    landings.push(phase);
+    if (phase === "denied") return route.fulfill({status: 403});
+    assert.equal(phase, "renewed");
+    const response = await route.fetch({ignoreHTTPSErrors: true});
+    let html = await response.text();
+    assert(html.includes(`data-scope="${oldScope}"`));
+    if (!sameRoster) html = html.replace('data-protected-roster="6"', 'data-protected-roster="7"');
+    await landing.promise;
+    return route.fulfill({response, body: html.replace(`data-scope="${oldScope}"`, `data-scope="${newScope}"`)});
+  });
+  await page.route("**/activity", route => route.fulfill({json: {currentState: "idle", observedAtMs: Date.now()}}));
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/thread/page", async route => {
+    const scope = route.request().headers()["x-workspace-conversation-scope"];
+    const stage = phase;
+    historyReads.push([stage, scope]);
+    if (stage === "retired" || stage === "denied") {
+      if (stage === "retired") phase = "renewed";
+      return route.fulfill({status: 404, json: {code: "conversation_scope_retired"}});
+    }
+    if (stage === "cold") await first.promise;
+    if (stage === "warm") await warm.promise;
+    const text = stage === "renewed" ? "Conversation after regrant" : "Last verified conversation";
+    return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1"}, json: {
+      threadId: "a".repeat(32), status: "idle", hasOlder: false,
+      entries: [{itemId: "event/12/input_received", kind: "userMessage", text}],
+    }});
+  });
+  const refresh = async () => {
+    await page.clock.fastForward(300);
+    await page.evaluate(() => dispatchEvent(new Event("online")));
+  };
+  const transcript = page.locator("#transcript"), rows = transcript.locator(".message");
+  const team = page.locator("#session-tab-team"), notice = page.locator("#conversation-connection");
+  const draft = page.locator("#message-form textarea");
+  const teamLabel = async text => {
+    await expect(team).toHaveAccessibleName(text);
+    await expect(team).toHaveAttribute("title", text);
+    await expect(team.locator(".rail-label")).toHaveText(text);
+    await expect(team).toHaveAttribute("aria-selected", "false");
+  };
+  await page.goto(url);
+  await expect.poll(() => historyReads.length).toBe(1);
+  await expect(transcript).toContainText("Loading conversation…");
+  await expect(notice).toBeHidden();
+  await teamLabel("Team (4)");
+  first.resolve();
+  await expect(rows).toHaveText("Last verified conversation");
+  await draft.fill("Retained independent draft");
+  phase = "warm";
+  await refresh();
+  await expect.poll(() => historyReads.length).toBe(2);
+  await expect(rows).toHaveText("Last verified conversation");
+  await expect(notice).toBeHidden();
+  await teamLabel("Team (4)");
+  const warmReply = page.waitForResponse(response => response.url().endsWith("/thread/page"));
+  warm.resolve();
+  assert.equal(await (await warmReply).finished(), null);
+  await page.clock.fastForward(300);
+
+  phase = "retired";
+  // The retired request was made under the old scope. Let its exact
+  // replacement landing start, then hold the landing before it is applied.
+  const retiredReply = page.waitForResponse(response => response.url().endsWith("/thread/page") && response.status() === 404);
+  await refresh();
+  await retiredReply;
+  await page.clock.fastForward(300);
+  await expect.poll(() => landings.length).toBe(1);
+  await expect(rows).toHaveText("Last verified conversation");
+  await expect(page.locator("#transcript-entries")).toHaveAttribute("inert", "");
+  await teamLabel("Team (?)");
+  landing.resolve();
+  await expect.poll(() => page.locator("body").getAttribute("data-conversation-scope")).toBe(newScope);
+  // The navigation count is restored from all four retained seats in the
+  // authorized landing, including an unready one, before opening Team.
+  await teamLabel(sameRoster ? "Team (4)" : "Team (?)");
+  await page.clock.fastForward(400);
+  await expect(rows).toHaveText("Conversation after regrant");
+  assert.deepEqual(historyReads, [["cold", oldScope], ["warm", oldScope], ["retired", oldScope], ["renewed", newScope]]);
+  assert.deepEqual(landings, ["renewed"]);
+  await expect(draft).toHaveValue("Retained independent draft");
+
+  phase = "denied";
+  await refresh();
+  await page.clock.fastForward(400);
+  await expect.poll(() => landings).toEqual(["renewed", "denied"]);
+  await expect(rows).toHaveCount(0);
+  await teamLabel("Team (?)");
+  await expect(notice).toContainText("Couldn’t load the conversation.");
+  await expect(draft).toHaveValue("Retained independent draft");
+  assert.equal(teamStats, 0, "restoring the rail never issues a Team inventory read");
+}
+
+async function checkProtectedQueueWait(page, baseURL, slug) {
+  const activity = Promise.withResolvers(), queue = Promise.withResolvers();
+  let activityReads = 0, queueReads = 0;
+  await page.clock.install();
+  await page.route("**/thread/page", route => route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1"}, json: {
+    threadId: "a".repeat(32), status: "idle", entries: [], hasOlder: false,
+  }}));
+  await page.route("**/activity", async route => {
+    activityReads++;
+    await activity.promise;
+    const observedAtMs = await page.evaluate(() => Date.now());
+    return route.fulfill({json: {currentState: "idle", observedAtMs, stateSinceMs: observedAtMs - 1000}});
+  });
+  await page.route("**/queue", async route => {
+    queueReads++;
+    await queue.promise;
+    return route.fulfill({json: [{id: "b".repeat(64), text: "Verified native queue row", editable: true}]});
+  });
+  await page.goto(`${baseURL}/${slug}/`);
+  const panel = page.locator("#queue-panel"), wait = page.locator("#queue-wait");
+  const notice = page.locator("#queue-status"), activityBadge = page.locator("#codex-status");
+  await expect.poll(() => [activityReads, queueReads]).toEqual([1, 1]);
+  await expect(panel).toBeHidden();
+  await expect(notice).toBeHidden();
+  await expect(activityBadge).toHaveText(/Connecting|Loading activity/);
+  queue.resolve();
+  await expect(panel.locator("li")).toHaveText(/Verified native queue row/);
+  await expect(wait).toHaveText(/^In this queue for at least \ds$/);
+  await expect(notice).toBeHidden();
+  await page.clock.runFor(5_100);
+  activity.resolve();
+  await expect(activityBadge).toHaveText("Idle");
+  await expect(wait).toHaveText(/^Waiting for the next turn · In this queue for at least [5-6]s$/);
+  assert.deepEqual([activityReads, queueReads], [1, 2]);
+}
+
+async function checkProtectedBrowserReturn(baseURL, slug, executablePath) {
+  const browser = await firefox.launch({channel: "moz-firefox", executablePath, headless: true,
+    firefoxUserPrefs: {"focusmanager.testmode": false, "browser.link.open_newwindow": 3, "browser.link.open_newwindow.restriction": 0}});
+  try {
+    const page = await browser.newPage({ignoreHTTPSErrors: true});
+    const url = `${baseURL}/${slug}/`, threadId = "a".repeat(32), offer = "c".repeat(64);
+    const rows = Array.from({length: 24}, (_, index) => ({
+      itemId: `event/${index + 12}/input_received`, kind: "userMessage", text: `Protected row ${index + 1}`.repeat(4),
+    }));
+    const originalQueue = {id: "b".repeat(64), text: "Last verified native queue row", editable: true};
+    const extraQueue = {id: "d".repeat(64), text: "Second native queue row", editable: true};
+    const reads = {history: 0, activity: 0, queue: 0};
+    const writes = [];
+    let pending = null, navigations = 0, landings = 0;
+    page.setDefaultTimeout(7500);
+    await page.clock.install();
+    page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+    page.on("request", request => {
+      if (!["GET", "HEAD", "OPTIONS"].includes(request.method())) writes.push(request.method());
+      if (request.url() === url) landings++;
+    });
+    const read = async (name, route, response) => {
+      reads[name]++;
+      if (pending) await pending[name].promise;
+      return route.fulfill(await response());
+    };
+    await page.route("**/queue", route => read("queue", route, () => ({json: pending?.queueRows || [originalQueue]})));
+    await page.route("**/activity", route => read("activity", route, async () => {
+      const observedAtMs = await page.evaluate(() => Date.now());
+      return {headers: {"X-Workspace-Controller-Attached": "0"},
+        json: {threadId, currentState: "idle", observedAtMs, stateSinceMs: observedAtMs - 1000}};
+    }));
+    await page.route("**/thread/page", route => read("history", route, () => ({
+      headers: {"X-Workspace-History-Projection": "public-v1", "X-Workspace-Send-Frontier": offer},
+      json: {threadId, status: "idle", hasOlder: false, entries: rows},
+    })));
+    await page.route("**/message", route => route.fulfill({status: 409, json: {}}));
+    await page.goto(url);
+    const transcript = page.locator("#transcript"), draft = page.locator("#message-form textarea");
+    const send = page.locator("#message-send"), notice = page.locator("#conversation-connection");
+    const queue = page.locator("#queue-panel"), queueRows = queue.locator("li"), queueNotice = page.locator("#queue-status");
+    const activityBadge = page.locator("#codex-status"), filter = page.getByRole("tab", {name: "All", exact: true});
+    const messages = transcript.locator(".message.user"), newOutput = page.locator("#new-output");
+    const unsent = "Keep the unsent draft across a browser tab return";
+    const controller = "No other client had input control at the last check.";
+    const gap = () => transcript.evaluate(node => Math.abs(node.scrollHeight - node.clientHeight - node.scrollTop));
+    const atBottom = () => expect.poll(gap).toBeLessThanOrEqual(2);
+    const anchor = () => transcript.evaluate(node => {
+      const top = node.getBoundingClientRect().top;
+      const row = [...node.querySelectorAll("[data-transcript-entry-key]")].find(candidate => candidate.getBoundingClientRect().bottom > top);
+      return {id: row?.dataset.transcriptEntryKey, offset: row?.getBoundingClientRect().top - top};
+    });
+    const anchored = async keeper => {
+      await expect.poll(async () => (await anchor()).id).toBe(keeper.id);
+      await expect.poll(async () => Math.abs((await anchor()).offset - keeper.offset)).toBeLessThanOrEqual(2);
+    };
+    const wheelEarlier = async () => {
+      const before = await anchor();
+      await transcript.hover();
+      await page.mouse.wheel(0, -360);
+      await expect.poll(async () => (await anchor()).id).not.toBe(before.id);
+      await expect.poll(gap).toBeGreaterThan(150);
+      // Let the wheel's final scroll event establish the new visible anchor.
+      await page.clock.runFor(250);
+      return anchor();
+    };
+    await expect(messages).toHaveCount(rows.length);
+    await expect(queueRows).toHaveText([new RegExp(originalQueue.text)]);
+    await expect(activityBadge).toHaveAttribute("title", controller);
+    await filter.click();
+    await draft.fill(unsent);
+    await expect(send).toBeEnabled();
+    await atBottom();
+    let keeper = await wheelEarlier();
+
+    await page.evaluate(() => {
+      const visibility = [], lost = new Set();
+      window.fixtureBrowserReturn = {visibility, lost};
+      document.addEventListener("visibilitychange", () => visibility.push(document.visibilityState));
+      const link = document.createElement("a");
+      link.href = "about:blank"; link.target = "_blank"; link.id = "fixture-other-tab";
+      document.body.append(link);
+      const sample = () => {
+        if (!document.hidden) {
+          if (!document.querySelector("#transcript .message.user")) lost.add("History");
+          const queue = document.querySelector("#queue-panel");
+          if (queue.hidden || !queue.querySelector("li")?.textContent.includes("Last verified native queue row")) lost.add("Queue");
+          if (!document.querySelector("#conversation-connection").hidden) lost.add("History warning");
+          if (!document.querySelector("#queue-status").hidden) lost.add("Queue warning");
+          if (document.querySelector("#codex-status").textContent !== "Idle") lost.add("Activity");
+        }
+        requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    });
+    const opened = page.waitForEvent("popup");
+    await page.locator("#fixture-other-tab").evaluate(link => link.click());
+    const other = await opened;
+    const assertFrame = async (count, expectedQueue) => {
+      await expect(messages).toHaveCount(count);
+      await expect(queueRows).toHaveText(expectedQueue.map(row => new RegExp(row.text)));
+      await expect(queue).toBeVisible();
+      await expect(notice).toBeHidden();
+      await expect(queueNotice).toBeHidden();
+      await expect(activityBadge).toHaveText("Idle");
+      await expect(filter).toHaveAttribute("aria-selected", "true");
+      await expect(draft).toHaveValue(unsent);
+      if (keeper) await anchored(keeper);
+      else await atBottom();
+      assert.equal(navigations, 1, "the original document remains mounted");
+      assert.equal(landings, 1, "a same-scope refresh did not request a new landing");
+      assert.deepEqual(writes, [], "foreground refresh issued no writes");
+    };
+    const release = async (name, suffix) => {
+      const reply = page.waitForResponse(item => item.url().endsWith(suffix) && item.ok());
+      pending[name].resolve();
+      assert.equal(await (await reply).finished(), null);
+      await page.clock.runFor(50);
+    };
+    let shownQueue = [originalQueue];
+    for (const [index, followBottom] of [false, true].entries()) {
+      // The first popup may already be selected before the explicit switch.
+      await other.bringToFront();
+      await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("hidden");
+      const hiddenAt = await page.evaluate(() => Date.now()), before = {...reads};
+      await page.clock.fastForward(60_000);
+      assert.ok(await page.evaluate(() => Date.now()) - hiddenAt >= 60_000);
+      assert.deepEqual(reads, before, "the hidden document did not refresh");
+      const next = Object.fromEntries(Object.entries(before).map(([name, count]) => [name, count + 1]));
+      const queueRowsAfter = followBottom ? [originalQueue] : [originalQueue, extraQueue];
+      pending = {history: Promise.withResolvers(), activity: Promise.withResolvers(), queue: Promise.withResolvers(),
+        queueRows: queueRowsAfter};
+
+      await page.bringToFront();
+      await expect.poll(() => page.evaluate(() => document.visibilityState)).toBe("visible");
+      assert.deepEqual(await page.evaluate(() => window.fixtureBrowserReturn.visibility),
+        Array.from({length: index + 1}, () => ["hidden", "visible"]).flat());
+      await expect.poll(() => ({...reads})).toEqual(next);
+      await assertFrame(rows.length, shownQueue);
+      await expect(send).toBeDisabled();
+      await expect(queueRows.first()).toHaveAttribute("inert", "");
+      await expect(activityBadge).not.toHaveAttribute("title", controller);
+      if (!followBottom) {
+        keeper = await wheelEarlier();
+        await assertFrame(rows.length, shownQueue);
+      }
+
+      const height = await transcript.evaluate(node => node.clientHeight);
+      await release("queue", "/queue");
+      await assertFrame(rows.length, queueRowsAfter);
+      assert.notEqual(await transcript.evaluate(node => node.clientHeight), height, "the native Queue update resized the transcript");
+      await expect(queueRows.first()).not.toHaveAttribute("inert", "");
+      await expect(send).toBeDisabled();
+
+      await release("activity", "/activity");
+      await expect(activityBadge).toHaveAttribute("title", controller);
+      await assertFrame(rows.length, queueRowsAfter);
+      await expect(send).toBeDisabled();
+
+      const fresh = {itemId: `event/${40 + index}/input_received`, kind: "userMessage", text: `Fresh row after return ${index + 1}`};
+      rows.push(fresh);
+      await release("history", "/thread/page");
+      await expect(transcript.getByText(fresh.text, {exact: true})).toHaveCount(1);
+      await assertFrame(rows.length, queueRowsAfter);
+      await expect(send).toBeEnabled();
+      assert.deepEqual(reads, next, "one Queue, Activity and Newest read per return");
+      assert.deepEqual(await page.evaluate(() => [...window.fixtureBrowserReturn.lost]), []);
+
+      shownQueue = queueRowsAfter;
+      pending = null;
+      if (!followBottom) {
+        await expect(newOutput).toBeVisible();
+        await newOutput.click();
+        await atBottom();
+        keeper = null;
+      } else {
+        await expect(newOutput).toBeHidden();
+      }
+    }
+    await other.close();
+    console.log("Mounted native Firefox returned twice after 60s hidden with independently held Queue, Activity and Newest, a retained draft and filter, reading anchors, bottom follow and no writes");
+  } finally { await browser.close(); }
+}
+
+async function checkProtectedQueueLayout(page, baseURL, slug, historyFirst) {
+  const url = `${baseURL}/${slug}/`, threadId = "a".repeat(32), offer = "c".repeat(64);
+  const input = (seq, text) => ({itemId: `event/${seq}/input_received`, kind: "userMessage", text});
+  const earlier = input(11, "Earlier page, above the reading position");
+  const rows = Array.from({length: 24}, (_, i) => input(i + 12, `Retained conversation row ${i + 1}`.repeat(3)));
+  const message = "Long queued text ".repeat(42).trim(), waiting = "Drop this unsent waiting message";
+  const independent = "Keep this later draft";
+  const sent = Promise.withResolvers(), reply = Promise.withResolvers(), calls = [];
+  let olderReads = 0;
+  page.setDefaultTimeout(5000);
+  await page.clock.install();
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
+  await page.route("**/thread/page**", route => {
+    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    if (cursor) {
+      assert.equal(cursor, "fixture-layout-older");
+      olderReads++;
+    }
+    return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1", "X-Workspace-Send-Frontier": offer}, json: {
+      threadId, status: "idle", entries: cursor ? [earlier] : rows,
+      hasOlder: !cursor, olderCursor: cursor ? null : "fixture-layout-older",
+    }});
+  });
+  await page.route("**/message", async route => {
+    const request = route.request(), body = request.postDataJSON();
+    assert.equal(request.headers()["x-workspace-send-frontier"], offer);
+    calls.push(body);
+    sent.resolve(body);
+    await reply.promise;
+    return route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": "event/40/input_received"}, json: {
+      clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false,
+    }});
+  });
+  const transcript = page.locator("#transcript"), draft = page.locator("#message-form textarea");
+  const send = page.locator("#message-send"), pending = page.locator(pendingRow);
+  const head = pending.filter({hasText: message}), later = pending.filter({hasText: waiting});
+  const output = page.locator("#new-output");
+  const gap = () => transcript.evaluate(node => Math.abs(node.scrollHeight - node.clientHeight - node.scrollTop));
+  const atBottom = () => expect.poll(gap).toBeLessThanOrEqual(2);
+  const readPosition = () => transcript.evaluate(node => {
+    const top = node.getBoundingClientRect().top;
+    const row = [...node.querySelectorAll("[data-transcript-entry-key]")].find(candidate => candidate.getBoundingClientRect().bottom > top);
+    return {key: row?.dataset.transcriptEntryKey, offset: row?.getBoundingClientRect().top - top};
+  });
+  const anchored = async keeper => {
+    await expect.poll(async () => (await readPosition()).key).toBe(keeper.key);
+    await expect.poll(async () => Math.abs((await readPosition()).offset - keeper.offset)).toBeLessThanOrEqual(2);
+  };
+  const capture = async value => {
+    await draft.fill(value);
+    await send.click();
+    await expect(draft).toHaveValue("");
+  };
+  const newest = async () => {
+    const response = page.waitForResponse(item => item.url().endsWith("/thread/page") && item.ok());
+    await page.clock.fastForward(350);
+    await page.evaluate(() => dispatchEvent(new Event("online")));
+    assert.equal(await (await response).finished(), null);
+  };
+  const publish = () => rows.push(input(40, message));
+  await page.goto(url);
+  await expect(transcript.locator(".message.user")).toHaveCount(24);
+  await atBottom();
+  const originalHeight = await transcript.evaluate(node => node.clientHeight);
+  await capture(message);
+  const original = await sent.promise;
+  assert.equal(original.message, message);
+  assert.equal(original.retry, false);
+  await expect(head).toHaveAttribute("data-receipt-state", "sending");
+  await expect(head.locator("small")).toHaveText("Sending…");
+  await expect.poll(() => transcript.evaluate(node => node.clientHeight)).toBeLessThan(originalHeight);
+  await atBottom();
+
+  const previous = await readPosition();
+  await transcript.hover();
+  await page.mouse.wheel(0, -420);
+  await expect.poll(async () => (await readPosition()).key).not.toBe(previous.key);
+  const keeper = await readPosition();
+  await expect.poll(gap).toBeGreaterThan(150);
+
+  await capture(waiting);
+  await expect(later).toHaveAttribute("data-receipt-state", "waiting");
+  const drop = later.getByRole("button", {name: "Drop message", exact: true});
+  await expect(drop).toHaveClass(/quiet/);
+  await expect(later.locator(":scope > button")).toHaveCount(1);
+  assert.equal(await later.evaluate(row => row.scrollWidth <= row.clientWidth), true);
+  await draft.fill(independent);
+  await anchored(keeper);
+  await drop.click();
+  await expect(later).toHaveCount(0);
+  await expect(draft).toHaveValue(independent);
+  await expect(head).toHaveAttribute("data-receipt-state", "sending");
+  await anchored(keeper);
+  assert.deepEqual(calls, [original], "the dropped waiting row never issued");
+
+  const committed = transcript.locator('[data-transcript-entry-key="event/40/input_received"]');
+  if (historyFirst) {
+    publish();
+    await newest();
+    await expect(committed).toHaveText(message);
+    await expect(head).toHaveAttribute("data-receipt-state", "sending");
+    await anchored(keeper);
+    reply.resolve();
+  } else {
+    const receipt = page.waitForResponse(item => item.url().endsWith("/message") && item.status() === 202);
+    reply.resolve();
+    assert.equal(await (await receipt).finished(), null);
+    await expect(head).toHaveAttribute("data-receipt-state", "accepted");
+    await expect(committed).toHaveCount(0);
+    await anchored(keeper);
+    publish();
+    await newest();
+  }
+  await expect(committed).toHaveCount(1);
+  await expect(head).toHaveCount(0);
+  await anchored(keeper);
+  await expect(output).toBeVisible();
+  const older = page.getByRole("button", {name: "Load older", exact: true});
+  await older.click();
+  await expect(transcript.getByText(earlier.text, {exact: true})).toHaveCount(1);
+  await anchored(keeper);
+  await expect(output).toBeVisible();
+  assert.equal(olderReads, 1);
+  await output.click();
+  await atBottom();
+  await expect(output).toBeHidden();
+  await expect(draft).toHaveValue(independent);
+  assert.deepEqual(calls, [original], "receipt, History, Older and Drop never replay the original");
 }
 
 async function checkProtectedSendRace(page, baseURL, slug, firstActive, nextActive, sameOffer = false) {
@@ -4452,10 +4911,14 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
 }
 
 (async () => {
+  const protectedSlug = process.argv[3];
+  if (protectedSlug && process.argv[4] === "layout-browser-return") {
+    await checkProtectedBrowserReturn(baseURL, protectedSlug, process.env.FIREFOX_BINARY);
+    return;
+  }
   const browser = await chromium.launch({headless: true, channel: "chromium",
     ignoreDefaultArgs: ["--hide-scrollbars"]});
   try {
-    const protectedSlug = process.argv[3];
     if (protectedSlug && process.argv[4] === "turns") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await page.goto(`${baseURL}/${protectedSlug}/`);
@@ -4612,6 +5075,28 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       try { await checkProtectedAutomaticSend(page, baseURL, protectedSlug, scenario); }
       finally { await page.close(); }
+      return;
+    }
+    if (protectedSlug && process.argv[4]?.startsWith("layout-")) {
+      const scenario = process.argv[4];
+      if (scenario === "layout-loading") {
+        for (const sameRoster of [true, false]) {
+          const page = await browser.newPage({ignoreHTTPSErrors: true});
+          try { await checkProtectedLoadingAndRegrant(page, baseURL, protectedSlug, sameRoster); }
+          finally { await page.close(); }
+        }
+        console.log("Mounted loading and same/changed-roster regrant passed");
+        return;
+      }
+      const page = await browser.newPage({ignoreHTTPSErrors: true, viewport: {width: 390, height: 844}});
+      try {
+        if (scenario === "layout-queue-wait") await checkProtectedQueueWait(page, baseURL, protectedSlug);
+        else {
+          assert.ok(["layout-queue-receipt-first", "layout-queue-history-first"].includes(scenario));
+          await checkProtectedQueueLayout(page, baseURL, protectedSlug, scenario === "layout-queue-history-first");
+        }
+        console.log(`Mounted ${scenario} passed`);
+      } finally { await page.close(); }
       return;
     }
     if (protectedSlug && process.argv[4] === "ordinary-recovery") {
