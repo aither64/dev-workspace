@@ -222,13 +222,17 @@ func (s *Server) publishSnajpagentTeamActivity(ctx context.Context, w http.Respo
 			}
 		}
 	}
-	if s.publishSnajpagentPreparedTeamJSON(ctx, w, http.StatusOK, reply, check, prepare) {
-		for _, sample := range pending {
-			if sample.valid && sample.timing.bound == snajpagentTeamStateCut(sample.seat.state) {
-				sample.cache.remember(revision, rows[sample.index].Address, sample.timing)
+	var rememberTiming func()
+	if len(pending) != 0 {
+		rememberTiming = func() {
+			for _, sample := range pending {
+				if sample.valid && sample.timing.bound == snajpagentTeamStateCut(sample.seat.state) {
+					sample.cache.remember(revision, rows[sample.index].Address, sample.timing)
+				}
 			}
 		}
 	}
+	s.publishSnajpagentPreparedTeamJSON(ctx, w, http.StatusOK, reply, check, prepare, rememberTiming)
 }
 
 // Both projections used the final authenticated STATE, so a current count

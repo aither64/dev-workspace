@@ -79,7 +79,7 @@ func (s *Server) snajpagentPeerActivity(ctx context.Context, w http.ResponseWrit
 		}
 	}
 	s.publishSnajpagentPreparedTeamJSON(ctx, w, http.StatusOK,
-		map[string]any{"teamScope": scope, "roster": roster, "focused": focus, "members": rows}, op.Check, prepare)
+		map[string]any{"teamScope": scope, "roster": roster, "focused": focus, "members": rows}, op.Check, prepare, nil)
 }
 
 func (s *Server) observeSnajpagentPeerActivity(ctx context.Context, op *SnajpagentTeamScope, rows []snajpagentPeerActivityRow) []snajpagentTeamSeatObservation {

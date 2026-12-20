@@ -42,11 +42,11 @@ func (s *Server) publishSnajpagentTeamJSONStatus(ctx context.Context, w http.Res
 	if len(rechecks) != 0 {
 		check = rechecks[0]
 	}
-	return s.publishSnajpagentPreparedTeamJSON(ctx, w, status, value, check, nil)
+	return s.publishSnajpagentPreparedTeamJSON(ctx, w, status, value, check, nil, nil)
 }
 
 func (s *Server) publishSnajpagentPreparedTeamJSON(ctx context.Context, w http.ResponseWriter, status int, value any,
-	check func(context.Context) error, prepare func(),
+	check func(context.Context) error, prepare, rememberTiming func(),
 ) bool {
 	transport := newSnajpagentHistoryTransport(w)
 	if transport == nil || transport.boundJSON(ctx) != nil {
@@ -54,6 +54,7 @@ func (s *Server) publishSnajpagentPreparedTeamJSON(ctx context.Context, w http.R
 		return false
 	}
 	transport.checkPublication = check
+	transport.rememberTiming = rememberTiming
 	defer transport.abortUnfinished()
 	if prepare != nil {
 		prepare()
@@ -274,7 +275,7 @@ type snajpagentMemberProjection struct {
 
 func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.ResponseWriter, grant *snajpagentHistoryGrant,
 	address string, page backend.TranscriptPage, recheck func(context.Context) error,
-	addCaption func(context.Context, *backend.TranscriptPage), afterFlush func(), display *snajpagentMemberProjection,
+	addCaption func(context.Context, *backend.TranscriptPage), rememberTiming func(), display *snajpagentMemberProjection,
 ) {
 	runtime := s.snajpagentHistory
 	runtime.publication.RLock()
@@ -312,9 +313,8 @@ func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.Respons
 	}
 	s.presentSnajpagentHistory(&page)
 	w.Header().Set(snajpagentHistoryMarkdownHeader, "1")
-	if s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"member": address, "transcript": page}, recheck) && afterFlush != nil {
-		afterFlush()
-	}
+	s.publishSnajpagentPreparedTeamJSON(ctx, w, http.StatusOK,
+		map[string]any{"member": address, "transcript": page}, recheck, nil, rememberTiming)
 }
 
 func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) bool {
@@ -581,11 +581,13 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 	if cursor == "" && (issued || selection.strict) {
 		projection = &snajpagentMemberProjection{revision: revision, strict: true, prior: selection.display}
 	}
-	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, addCaption, func() {
-		if timing != nil {
+	var rememberTiming func()
+	if timing != nil {
+		rememberTiming = func() {
 			grant.memberTiming.remember(revision, identity.ScopeKey, snajpagentMemberHistorySample{timing: timing, proof: proof})
 		}
-	}, projection)
+	}
+	s.publishSnajpagentMemberPage(ctx, w, grant, request.ref.Member, page, recheck, addCaption, rememberTiming, projection)
 }
 
 func snajpagentOptionalMemberRead(ctx context.Context) (context.Context, context.CancelFunc) {

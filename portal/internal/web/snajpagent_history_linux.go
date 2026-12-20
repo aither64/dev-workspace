@@ -1849,6 +1849,7 @@ func snajpagentStagedFileLookup(fields map[string]json.RawMessage) bool {
 
 type snajpagentHTTPDeadline struct {
 	ctx  context.Context
+	at   time.Time
 	set  func(time.Time) error
 	stop func() bool
 	done chan struct{}
@@ -1865,7 +1866,7 @@ func snajpagentBoundHTTP(ctx context.Context, set func(time.Time) error) (*snajp
 	if err := set(at); err != nil {
 		return nil, err
 	}
-	d := &snajpagentHTTPDeadline{ctx: ctx, set: set, done: make(chan struct{})}
+	d := &snajpagentHTTPDeadline{ctx: ctx, at: at, set: set, done: make(chan struct{})}
 	d.stop = context.AfterFunc(ctx, func() {
 		_ = set(time.Now())
 		close(d.done)
@@ -1912,6 +1913,8 @@ type snajpagentHistoryTransport struct {
 	deadline         *snajpagentHTTPDeadline
 	refusal          context.Context
 	checkPublication func(context.Context) error
+	rememberTiming   func()
+	jsonEnd          [2]byte
 	single           bool
 	status           int
 	wrote            bool
@@ -1983,6 +1986,7 @@ func (w *snajpagentHistoryTransport) WriteHeader(status int) {
 
 func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 	w.checkWrite()
+	size := len(data)
 	if w.single {
 		header := w.Header()
 		if w.wrote || w.status == 0 || len(data) == 0 ||
@@ -2002,7 +2006,17 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 		w.checkAdditionalPublication()
 		// The shared JSON encoder supplies the complete response, including
 		// the newline, in one Write. Forward its bytes without a second copy.
-		header.Set("Content-Length", strconv.Itoa(len(data)))
+		header.Set("Content-Length", strconv.Itoa(size))
+		if w.rememberTiming != nil {
+			// Leave the object incomplete until the final proof. Encode
+			// reuses its buffer, so keep our own copy of the closing bytes.
+			if !bytes.HasSuffix(data, []byte("}\n")) {
+				w.abort()
+			}
+			end := size - len(w.jsonEnd)
+			copy(w.jsonEnd[:], data[end:])
+			data = data[:end]
+		}
 		w.ResponseWriter.WriteHeader(w.status)
 	} else {
 		w.startPublication()
@@ -2012,7 +2026,7 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 		w.abort()
 	}
 	w.wrote = w.wrote || n > 0
-	return n, err
+	return size, nil
 }
 
 // Finish the admitted result through both HTTP/1 buffers before releasing
@@ -2022,7 +2036,21 @@ func (w *snajpagentHistoryTransport) finish() {
 		w.abort()
 	}
 	w.checkAdditionalPublication()
-	if w.terminal.FlushError() != nil || w.deadline.end(true) != nil {
+	if w.rememberTiming != nil {
+		n, err := w.ResponseWriter.Write(w.jsonEnd[:])
+		if err != nil || n != len(w.jsonEnd) || w.deadline.ctx.Err() != nil {
+			w.abort()
+		}
+	}
+	if w.terminal.FlushError() != nil {
+		w.abort()
+	}
+	if w.rememberTiming != nil && time.Now().Before(w.deadline.at) {
+		// Completing the body can make the proxy close this connection.
+		// Keep the verified timing after local flush even if cleanup aborts.
+		w.rememberTiming()
+	}
+	if w.deadline.end(true) != nil {
 		w.abort()
 	}
 	w.finished = true
