@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,8 +30,9 @@ func TestSnajpagentTeamObservedMetricsRequireExactProof(t *testing.T) {
 		activity: history.TurnActivity{TurnID: "turn", Messages: 0, ToolCalls: 2},
 	}
 	working := backend.ActivitySnapshot{CurrentState: "working", CurrentTurnID: "turn", ObservedAtMS: 200}
-	observed := snajpagentTeamObservedMetrics(working, owner, state, latest)
-	if observed.Sent == nil || *observed.Sent != 0 || observed.Tools == nil || *observed.Tools != 2 || observed.Idle != nil || observed.Turn != "current" {
+	observed := snajpagentTeamObservedMetrics(working, owner, state, latest, true)
+	if observed.Sent == nil || *observed.Sent != 0 || observed.Tools == nil || *observed.Tools != 2 || observed.Idle != nil ||
+		observed.Turn != "current" || observed.Sampled || observed.StartedAtMS != 100 {
 		t.Fatalf("exact open-turn sample was not preserved: %+v", observed)
 	}
 	advanced := state
@@ -42,27 +45,57 @@ func TestSnajpagentTeamObservedMetricsRequireExactProof(t *testing.T) {
 		{owner: owner, state: advanced},
 		{owner: ownerlaunch.Owner{SessionID: "peer"}, state: state},
 	} {
-		observed = snajpagentTeamObservedMetrics(working, sample.owner, sample.state, latest)
+		observed = snajpagentTeamObservedMetrics(working, sample.owner, sample.state, latest, false)
 		if observed.Sent != nil || observed.Tools != nil || observed.Idle != nil {
 			t.Fatalf("wrong owner or boundary supplied metrics: %+v", observed)
 		}
 	}
+	latest.observedAt, latest.activeTurn = time.UnixMilli(working.ObservedAtMS), state.ActiveTurnID
+	observed = snajpagentTeamObservedMetrics(working, owner, advanced, latest, true)
+	if !observed.Sampled || observed.Turn != "current" || observed.Sent == nil || *observed.Sent != 0 ||
+		observed.Tools == nil || *observed.Tools != 2 || observed.StartedAtMS != 100 {
+		t.Fatalf("same open turn did not retain qualified recent metrics: %+v", observed)
+	}
+	expired := working
+	expired.ObservedAtMS += snajpagentTurnCountsMaxAge.Milliseconds() + 1
+	changedTurn := advanced
+	changedTurn.ActiveTurnID = "next"
+	for _, sample := range []struct {
+		snapshot backend.ActivitySnapshot
+		state    sessionview.State
+		owner    ownerlaunch.Owner
+	}{
+		{expired, advanced, owner},
+		{working, changedTurn, owner},
+		{working, advanced, ownerlaunch.Owner{SessionID: "replacement"}},
+	} {
+		observed = snajpagentTeamObservedMetrics(sample.snapshot, sample.owner, sample.state, latest, true)
+		if observed.Sampled || observed.Sent != nil || observed.Tools != nil || observed.StartedAtMS != 0 {
+			t.Fatalf("unproved sampled metrics: %+v", observed)
+		}
+	}
+	startOnly := *latest
+	startOnly.activity = history.TurnActivity{}
+	observed = snajpagentTeamObservedMetrics(working, owner, state, &startOnly, true)
+	if observed.StartedAtMS != 100 || observed.Sent != nil || observed.Sampled {
+		t.Fatalf("proved start disappeared with unproved counts: %+v", observed)
+	}
 	state.Active, state.ActiveTurnID = false, ""
 	latest.turn.CompletedAtMS = 150
 	idle := backend.ActivitySnapshot{CurrentState: "idle", ObservedAtMS: 200}
-	observed = snajpagentTeamObservedMetrics(idle, owner, state, latest)
+	observed = snajpagentTeamObservedMetrics(idle, owner, state, latest, true)
 	if observed.Idle == nil || *observed.Idle != 50 || observed.Turn != "last" || observed.Sent == nil ||
-		*observed.Sent != 0 || observed.Tools == nil || *observed.Tools != 2 {
+		*observed.Sent != 0 || observed.Tools == nil || *observed.Tools != 2 || observed.Sampled || observed.StartedAtMS != 0 {
 		t.Fatalf("idle interval or last-turn counts were lost: %+v", observed)
 	}
 	goals := idle
 	goals.CurrentState = "goals_active"
-	observed = snajpagentTeamObservedMetrics(goals, owner, state, latest)
+	observed = snajpagentTeamObservedMetrics(goals, owner, state, latest, true)
 	if observed.Idle != nil || observed.Turn != "last" || observed.Tools == nil {
 		t.Fatalf("a closed turn with active goals lost its counts or was called idle: %+v", observed)
 	}
 	latest.activity.TurnID = "other"
-	observed = snajpagentTeamObservedMetrics(idle, owner, state, latest)
+	observed = snajpagentTeamObservedMetrics(idle, owner, state, latest, true)
 	if observed.Idle == nil || observed.Turn != "" || observed.Sent != nil || observed.Tools != nil {
 		t.Fatalf("unmatched closed-turn counts were shown: %+v", observed)
 	}
@@ -73,30 +106,65 @@ func TestSnajpagentTeamTimingCacheRotatesAndReusesExactCut(t *testing.T) {
 	var cache snajpagentTeamTimingCache
 	ready := &teamruntime.SnajpagentReadyMember{Startup: &sessionview.StartupAnchor{}}
 	state := sessionview.State{Sequence: 4, End: 10, SHA256: "cut"}
-	rows := []teamActivity{{Address: "lead"}, {Address: "implementer0", Observed: &teamObservedMetrics{}},
-		{Address: "implementer1", Observed: &teamObservedMetrics{}}}
-	seats := []snajpagentTeamSeatObservation{{}, {ready: ready, state: state}, {ready: ready, state: state}}
-	if cache.begin(revision, rows, seats) != 1 || cache.begin(revision, rows, seats) != -1 {
-		t.Fatal("first miss did not reserve the only optional read")
+	rows, seats := make([]teamActivity, 8), make([]snajpagentTeamSeatObservation, 8)
+	rows[0] = teamActivity{Address: "lead", Observed: &teamObservedMetrics{}}
+	for index := 1; index < len(seats); index++ {
+		rows[index] = teamActivity{Address: "worker" + strconv.Itoa(index)}
+		seats[index] = snajpagentTeamSeatObservation{ready: ready, state: state,
+			owner:    ownerlaunch.Owner{SessionID: rows[index].Address},
+			snapshot: backend.ActivitySnapshot{CurrentState: "idle", ObservedAtMS: 200}}
 	}
-	cache.end() // The first seat timed out. The next poll starts after it.
-	if cache.begin(revision, rows, seats) != 2 {
-		t.Fatal("second seat was skipped after the first timed out")
+	seats[7].snapshot.CurrentState, seats[7].snapshot.CurrentTurnID = "working", "turn"
+	seats[7].state.Active, seats[7].state.ActiveTurnID = true, "turn"
+	for poll, want := range [][]int{{1, 2, 3, 7}, {4, 5, 6}, nil} {
+		for index, seat := range seats[1:] {
+			row := &rows[index+1]
+			row.Observed = snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, cache.load(revision, row.Address), false)
+		}
+		selected := cache.begin(revision, rows, seats)
+		if !slices.Equal(selected, want) || len(cache.begin(revision, rows, seats)) != 0 {
+			t.Fatalf("selected optional seats %v, want %v with no concurrent batch", selected, want)
+		}
+		var pending []snajpagentTeamTimingPublication
+		for _, index := range selected {
+			seat := seats[index]
+			timing := snajpagentHistoryTiming{owner: seat.owner, bound: snajpagentTeamStateCut(seat.state),
+				turn:     history.TurnTiming{TurnID: "turn", StartedAtMS: 100},
+				activity: history.TurnActivity{TurnID: "turn", Messages: index}}
+			if !seat.state.Active {
+				timing.turn.CompletedAtMS = 150
+			}
+			pending = append(pending, snajpagentTeamTimingPublication{seat: seat, index: index,
+				timing: timing, cache: &cache, check: func() error { return nil }})
+		}
+		response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		new(Server).publishSnajpagentTeamActivity(ctx, response, "scope", revision, rows, func(context.Context) error { return nil }, pending)
+		cancel()
+		cache.end()
+		if response.Code != http.StatusOK || response.flushes != 1 {
+			t.Fatalf("poll %d did not publish its Team reply", poll+1)
+		}
+		var observed int
+		for _, row := range rows[1:] {
+			if row.Observed.Sent != nil {
+				observed++
+			}
+		}
+		if want := []int{4, 7, 7}[poll]; observed != want {
+			t.Fatalf("poll %d proved %d seats, want %d", poll+1, observed, want)
+		}
 	}
-	cache.remember(revision, rows[2].Address, snajpagentHistoryTiming{bound: snajpagentTeamStateCut(state)})
-	cache.end()
-	if cache.begin(revision, rows, seats) != 1 {
-		t.Fatal("third poll did not wrap to the unsampled seat")
-	}
-	cache.remember(revision, rows[1].Address, snajpagentHistoryTiming{bound: snajpagentTeamStateCut(state)})
-	cache.end()
-	if cache.begin(revision, rows, seats) != -1 {
-		t.Fatal("unchanged exact cuts caused another read")
-	}
+	// A proved empty cut also suppresses repeat work while unchanged.
+	cache.remember(revision, rows[1].Address, snajpagentHistoryTiming{owner: seats[1].owner, bound: snajpagentTeamStateCut(state)})
+	rows[1].Observed.Sent = nil
 	seats[2].state.Sequence++
 	seats[2].state.End++
-	if cache.begin(revision, rows, seats) != 2 || cache.load(revision+1, rows[2].Address) != nil {
-		t.Fatal("changed cut was skipped or a different roster inherited a sample")
+	rows[2].Observed.Sampled = true
+	seats[5].owner.SessionID = "replacement"
+	rows[5].Observed.Sent = nil
+	if got := cache.begin(revision, rows, seats); !slices.Equal(got, []int{2, 5}) || cache.load(revision+1, rows[2].Address) != nil {
+		t.Fatalf("sampled count or old owner hid a changed cut, or another roster inherited it: %v", got)
 	}
 }
 
@@ -135,7 +203,7 @@ func TestSnajpagentTeamTimingReadsOnlyExactNewestMetadata(t *testing.T) {
 				}
 				return nil
 			})
-			metrics := snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, &timing)
+			metrics := snajpagentTeamObservedMetrics(seat.snapshot, seat.owner, seat.state, &timing, false)
 			if reads != 1 || metrics.CurrentState != "working" {
 				t.Fatalf("optional read displaced status or repeated: %+v, %d", metrics, reads)
 			}
@@ -151,6 +219,35 @@ func TestSnajpagentTeamTimingReadsOnlyExactNewestMetadata(t *testing.T) {
 				t.Fatalf("unproved optional read produced metrics: %+v, %v", metrics, err)
 			}
 		})
+	}
+}
+
+func TestSnajpagentTeamTimingBatchReservesSiblingPublication(t *testing.T) {
+	batch, stop := context.WithTimeout(t.Context(), 2*snajpagentTeamPublishReserve)
+	defer stop()
+	selected := []int{1, 2, 3, 4}
+	ready := make(chan struct{})
+	attempted := make(chan int, len(selected))
+	samples := sampleSnajpagentTeamTimings(batch, selected, func(ctx context.Context, index int) *snajpagentTeamTimingRead {
+		attempted <- index
+		switch index {
+		case 1:
+			<-ctx.Done()
+			return nil
+		case 2:
+			close(ready)
+		default:
+			<-ready
+		}
+		return &snajpagentTeamTimingRead{check: func(ctx context.Context) error { return ctx.Err() }}
+	})
+	if len(attempted) != len(selected) || samples[0] != nil {
+		t.Fatal("optional batch retried a slow seat or lost its own slot")
+	}
+	for _, sample := range samples[1:] {
+		if sample == nil || sample.check(batch) != nil {
+			t.Fatal("a timed-out seat depleted the final check window for a fast sibling")
+		}
 	}
 }
 
@@ -182,7 +279,8 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 			leadSent := 7
 			rows := []teamActivity{
 				{Address: "lead", State: "ready", Observed: &teamObservedMetrics{Sent: &leadSent}},
-				{Address: "implementer0", State: "ready", Observed: snajpagentTeamObservedMetrics(snapshot, owner, state, nil)},
+				{Address: "implementer0", State: "ready", Observed: snajpagentTeamObservedMetrics(snapshot, owner, state, nil, false)},
+				{Address: "implementer1", State: "ready", Observed: snajpagentTeamObservedMetrics(snapshot, owner, state, nil, false)},
 			}
 			currentCut, currentOwner, teamOwner := timing.bound, owner, ownerlaunch.Owner{SessionID: "lead"}
 			teamChecks, seatChecks := 0, 0
@@ -194,7 +292,7 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 				return ctx.Err()
 			}
 			var cache snajpagentTeamTimingCache
-			pending := &snajpagentTeamTimingPublication{
+			pending := snajpagentTeamTimingPublication{
 				timing: timing, cache: &cache, index: 1,
 				seat: snajpagentTeamSeatObservation{snapshot: snapshot, owner: owner, state: state},
 				check: func() error {
@@ -205,6 +303,9 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 					return nil
 				},
 			}
+			sibling := pending
+			sibling.index = 2
+			sibling.check = func() error { return nil }
 			w := &teamTimingPublicationResponse{
 				protectedHistoryResponse: &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()},
 				onBind: func() {
@@ -223,12 +324,13 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 			defer cancel()
 			aborted := func() (failure any) {
 				defer func() { failure = recover() }()
-				new(Server).publishSnajpagentTeamActivity(ctx, w, "scope", revision, rows, checkTeam, pending)
+				new(Server).publishSnajpagentTeamActivity(ctx, w, "scope", revision, rows, checkTeam, []snajpagentTeamTimingPublication{pending, sibling})
 				return nil
 			}()
 			cached := cache.load(revision, rows[1].Address)
 			if outcome == "team owner lost" {
-				if aborted != http.ErrAbortHandler || teamChecks != 1 || w.Body.Len() != 0 || w.flushes != 0 || cached != nil {
+				if aborted != http.ErrAbortHandler || teamChecks != 1 || w.Body.Len() != 0 || w.flushes != 0 ||
+					cached != nil || cache.load(revision, rows[2].Address) != nil {
 					t.Fatal("invalid Team owner published or cached activity")
 				}
 				return
@@ -237,13 +339,17 @@ func TestSnajpagentTeamTimingPublicationSeparatesOptionalProof(t *testing.T) {
 				Members []teamActivity
 			}
 			if aborted != nil || w.Code != http.StatusOK || w.flushes != 1 || teamChecks != 2 || seatChecks != 1 ||
-				json.Unmarshal(w.Body.Bytes(), &reply) != nil || len(reply.Members) != 2 {
+				json.Unmarshal(w.Body.Bytes(), &reply) != nil || len(reply.Members) != 3 {
 				t.Fatalf("Team publication failed: abort=%v, status=%d, team checks=%d, seat checks=%d",
 					aborted, w.Code, teamChecks, seatChecks)
 			}
 			lead, member := reply.Members[0].Observed, reply.Members[1].Observed
 			if lead == nil || lead.Sent == nil || *lead.Sent != leadSent || member == nil || member.CurrentState != "working" {
 				t.Fatal("optional proof displaced authorized Team activity")
+			}
+			if fast := reply.Members[2].Observed; fast == nil || fast.Sent == nil || *fast.Sent != 2 ||
+				fast.StartedAtMS != 100 || cache.load(revision, rows[2].Address) == nil {
+				t.Fatal("a different seat's optional proof prevented the sibling's publication")
 			}
 			if outcome == "unchanged" {
 				if cached == nil || member.Sent == nil || *member.Sent != 2 || member.Tools == nil || *member.Tools != 0 || member.Turn != "current" {
