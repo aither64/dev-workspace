@@ -772,12 +772,12 @@ has seen it in the queue. Codex supplies no enqueue timestamp. Reloading
 starts the displayed time over. The display follows the existing queue
 refresh and has no effect on delivery.
 
-When the portal supports automatic delivery, it saves plain messages to the
-Snajpagent lead as soon as you choose **Send**. Once the portal has accepted
-your message, you can close the tab. The portal forwards saved messages
-in order. If the portal restarts with delivery enabled, it continues sending
-queued messages. Use **Drop message** to withdraw a message before the portal
-starts forwarding it.
+When automatic delivery is available, the portal saves your plain text as
+soon as you choose **Send**. The Snajpagent lead and each supported Ready
+member have separate queues. Once the portal accepts your message, you can
+close the tab. The portal forwards messages in order within each queue and
+resumes after a restart if automatic delivery is enabled. Use **Drop message**
+to withdraw a message before the portal starts forwarding it.
 
 For earlier clients and other Snajpagent actions, the tab keeps a preview
 until the message appears in the conversation or under **Queued messages**.
