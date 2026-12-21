@@ -73,6 +73,7 @@ type NativePage struct {
 	Timing         TurnTiming   `json:"-"`
 	Activity       TurnActivity `json:"-"`
 	TimerDueMS     int64        `json:"-"` // earliest pending timer at this exact live cut
+	LastTurnFailed bool         `json:"-"` // newest validated protected group ended in failure
 	final          *ProtectedFinalAnswer
 }
 
