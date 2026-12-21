@@ -6090,6 +6090,204 @@ async function checkProtectedWholeFork(page, baseURL, slug) {
   await expect(fork).toBeHidden();
 }
 
+async function checkJoinedDurableLeadContinuity(page, baseURL, slug, mode) {
+  const capability = mode === "lead-capability", renewed = mode === "lead-renewal";
+  const recent = mode === "lead-replacement-recent", damaged = mode === "lead-damaged", denied = mode === "lead-denied";
+  const url = `${baseURL}/${slug}/`;
+  const priorID = "01234567-89ab-4cde-8f00-0123456789ab", priorText = "Unacknowledged lead fixture";
+  const nextID = "01234567-89ab-4cde-8f00-0123456789ac", nextText = "New lead fixture message";
+  const successorToken = "e".repeat(64), successorBinding = "d".repeat(64), successorSelection = "f".repeat(64);
+  const allowReply = Promise.withResolvers();
+  const originalPosts = [], newPosts = [], items = [], collections = [], legacy = [];
+  let previous, originalToken, changed = false;
+  const marker = page.locator('meta[name="protected-conversation-binding"]');
+  const draft = page.locator("#message-form textarea"), send = page.locator("#message-send");
+  const queue = page.locator("#queue-list");
+  const stored = ids => page.evaluate(ids => Object.entries(sessionStorage)
+    .filter(([key, value]) => key.includes(".delivery-v2") && ids.some(id => value.includes(id))), ids);
+  // Auxiliary reads still come from the original test portal. Its grant
+  // is used only for routes the replacement model does not intercept.
+  await page.route(`${baseURL}/**`, route => {
+    const headers = route.request().headers();
+    return changed && headers["x-workspace-conversation-scope"] === successorToken ?
+      route.continue({headers: {...headers, "x-workspace-conversation-scope": originalToken}}) : route.continue();
+  });
+  await page.route(target => target.origin === baseURL && target.pathname === `/${slug}/`, async route => {
+    if (!changed) return route.continue();
+    if (capability) return route.fulfill({response: await route.fetch({
+      headers: {...route.request().headers(), "X-Fixture-Enable-Member": "1"},
+    })});
+    const response = await route.fetch();
+    const html = await response.text();
+    const tokenBody = html.replace(/data-conversation-scope="[a-f0-9]{64}"/, `data-conversation-scope="${successorToken}"`)
+      .replace("data-team-irc-automatic", "data-fixture-room-inactive");
+    return route.fulfill({response, body: tokenBody.replace(/(<meta name="protected-conversation-binding" content=")[a-f0-9]{64}(" data-scope=")[a-f0-9]{64}("[^>]+>)/,
+      (full, prefix, middle, suffix) => renewed ? full.replace(/data-scope="[a-f0-9]{64}"/, `data-scope="${successorToken}"`) :
+        prefix + successorBinding + middle + successorToken +
+          suffix.replace(/data-delivery-selection="[a-f0-9]{64}"/, `data-delivery-selection="${successorSelection}"`))});
+  });
+  const threadId = "a".repeat(32);
+  await page.route("**/thread/page**", route => route.fulfill({headers: {},
+    json: {threadId, entries: [], status: "idle", hasOlder: false}}));
+  await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  // The replacement and rotation arms model the new grant only for this
+  // fixture's lead routes. Keep unrelated provider reads unavailable.
+  await page.route("**/{worker-provider,provider-limits}", route => route.fulfill({status: 503, json: {}}));
+  await page.route("**/message", route => { legacy.push(route.request().method()); return route.abort(); });
+  await page.route("**/deliveries{,/**}", async route => {
+    const req = route.request(), method = req.method();
+    const item = new URL(req.url()).pathname.split("/deliveries/")[1] || "";
+    const rotated = changed && req.headers()["x-workspace-conversation-scope"] === successorToken;
+    const successor = rotated && !renewed;
+    if (item) items.push({method, item, successor});
+    if (successor) {
+      if (method === "GET" && !item) {
+        if (denied) {
+          collections.push({changed, canEnqueue: false});
+          return route.fulfill({status: 403, json: {code: "delivery_forbidden"}});
+        }
+        const entries = recent ? [{...previous, state: "not_sent"}, ...newPosts.map(({receipt}) => receipt)] :
+          damaged ? [previous] : newPosts.map(({receipt}) => receipt);
+        collections.push({scope: previous.scope, entries, canEnqueue: true, changed});
+        return route.fulfill({json: {version: 2, scope: previous.scope, selection: successorSelection,
+          canEnqueue: true, modes: ["send"], entries}});
+      }
+      if (method === "GET") return route.fulfill({status: 404, json: {code: "delivery_not_found"}});
+      assert.equal(method, "POST");
+      const body = req.postDataJSON();
+      assert.deepEqual(body, {version: 2, clientUserMessageId: nextID, message: nextText,
+        selection: successorSelection, mode: "send"});
+      const receipt = {version: 2, scope: previous.scope, clientUserMessageId: nextID, sequence: previous.sequence + 1,
+        mode: "send", state: "queued"};
+      newPosts.push({body, receipt});
+      return route.fulfill({status: 202, json: receipt});
+    }
+    const response = await route.fetch({maxRedirects: 0, ...(rotated && renewed ?
+      {headers: {...req.headers(), "x-workspace-conversation-scope": originalToken}} : {})});
+    const value = await response.json();
+    if (method === "GET" && !item) {
+      collections.push({...value, changed});
+      if (rotated && renewed) return route.fulfill({response, json: {...value,
+        entries: value.entries.filter(row => row.clientUserMessageId !== priorID)}});
+    }
+    if (method === "POST") {
+      assert.equal(response.status(), 202);
+      assert.equal(value.state, "queued");
+      const body = req.postDataJSON();
+      assert.equal(body.clientUserMessageId, previous ? nextID : priorID);
+      originalPosts.push(body);
+      if (!previous) {
+        previous = value;
+        await allowReply.promise;
+        return route.abort();
+      }
+    }
+    return route.fulfill({response});
+  });
+  const submit = async (id, text) => {
+    await draft.fill(text);
+    await expect(send).toBeEnabled({timeout: 3000});
+    await page.evaluate(id => { crypto.randomUUID = () => id; }, id);
+    try { await send.click(); }
+    finally { await page.evaluate(() => { delete crypto.randomUUID; }); }
+  };
+  try {
+    await page.goto(url);
+    const continuity = await marker.getAttribute("content");
+    originalToken = await marker.getAttribute("data-scope");
+    const directKey = await page.locator("body").getAttribute("data-protected-direct-key");
+    const firstSelection = await marker.getAttribute("data-delivery-selection");
+    await expect(marker).toHaveAttribute("data-durable-delivery", "2");
+    await expect(marker).not.toHaveAttribute("data-member-durable-delivery", "2");
+    await submit(priorID, priorText);
+    await expect.poll(() => previous?.clientUserMessageId).toBe(priorID);
+    await expect(queue).toContainText("Submitting");
+    const pending = await stored([priorID]);
+    assert.equal(pending.length, 1);
+    const legacyKey = `workspace-portal.protected-direct.${directKey}.delivery-v2`;
+    const oldOrder = JSON.parse(pending[0][1]);
+    const oldRows = Array.from({length: renewed ? 18 : 19}, (_, index) => {
+      const row = {...oldOrder.entries[0], id: `12345678-9abc-4def-8123-${String(index).padStart(12, "0")}`,
+        message: "Inactive outgoing text", ...(index === 0 ? {dropRequested: true} : {})};
+      oldOrder.waitingOwners[row.id] = "6".repeat(64);
+      return row;
+    });
+    oldOrder.entries.unshift(...oldRows);
+    const refusalID = "00000000-0000-4000-8000-000000000001";
+    const refusalOwner = renewed ? continuity : "6".repeat(64), refusalText = "Existing saved refusal";
+    if (renewed) {
+      // Model a reload after saving the refusal but before retiring its
+      // exact waiting row. It must not be looked up or submitted again.
+      oldOrder.entries.push({...oldOrder.entries.at(-1), id: refusalID, message: refusalText});
+      oldOrder.waitingOwners[refusalID] = continuity;
+    }
+    const legacyValue = damaged ? "{" : JSON.stringify(oldOrder);
+    const refusal = JSON.stringify({entries: [{id: refusalID, owner: refusalOwner, message: refusalText}],
+      draft: {owner: refusalOwner, text: refusalText}});
+    await page.evaluate(({oldKey, legacyKey, legacyValue, refusal}) => {
+      sessionStorage.removeItem(oldKey);
+      sessionStorage.setItem(legacyKey, legacyValue);
+      sessionStorage.setItem(legacyKey + ".refused", refusal);
+    }, {oldKey: pending[0][0], legacyKey, legacyValue, refusal});
+    changed = true;
+    await page.reload();
+    allowReply.resolve();
+    if (renewed) await expect(marker).toHaveAttribute("content", continuity);
+    else await expect(marker).not.toHaveAttribute("content", continuity);
+    await expect(page.locator("body")).toHaveAttribute("data-protected-direct-key", directKey);
+    await expect(marker).toHaveAttribute("data-scope", capability ? originalToken : successorToken);
+    if (capability) {
+      await expect(marker).toHaveAttribute("data-member-durable-delivery", "2");
+      await expect(marker).toHaveAttribute("data-delivery-selection", firstSelection);
+    }
+    await expect.poll(() => collections.find(row => row.changed)?.canEnqueue).toBe(!denied);
+    if (capability) {
+      assert.ok(collections.find(row => row.changed)?.entries.some(row => row.clientUserMessageId === priorID));
+      await expect(queue).toContainText("Queued for delivery.");
+    }
+    if (renewed) {
+      await expect.poll(() => items.filter(row => row.method === "GET").map(row => row.item)).toEqual([priorID]);
+      await expect(draft).toHaveValue(refusalText);
+    } else {
+      await expect(draft).toHaveValue("");
+      await expect(queue).not.toContainText(priorText);
+      await expect(queue).not.toContainText(refusalText);
+    }
+    if (damaged || denied) {
+      await draft.fill(nextText);
+      await expect(send).toBeDisabled();
+      if (damaged) await expect(queue.getByRole("button", {name: "Drop message"})).toBeDisabled();
+      assert.deepEqual(newPosts, []);
+    } else {
+      await submit(nextID, nextText);
+      await expect.poll(() => (capability || renewed ? originalPosts.slice(1) : newPosts.map(({body}) => body))
+        .map(row => row.clientUserMessageId), {timeout: 3000}).toEqual([nextID]);
+    }
+    const saved = await page.evaluate(key => [sessionStorage.getItem(key), sessionStorage.getItem(key + ".refused")], legacyKey);
+    assert.equal(saved[1], refusal, "existing refused draft bytes stay in their original slot");
+    if (renewed) {
+      delete oldOrder.waitingOwners[priorID];
+      delete oldOrder.waitingOwners[refusalID];
+      assert.deepEqual(JSON.parse(saved[0]), {...oldOrder, entries: oldRows}, "only the two proved current rows retire");
+      assert.deepEqual(items.map(row => [row.method, row.item]), [["GET", priorID]]);
+      assert.deepEqual(originalPosts.map(row => row.clientUserMessageId), [priorID, nextID]);
+    } else {
+      assert.equal(saved[0], legacyValue, "foreign or damaged order bytes stay untouched");
+      assert.deepEqual(items.filter(row => row.item === priorID || row.method === "DELETE"), []);
+      assert.deepEqual(originalPosts.map(row => row.clientUserMessageId), capability ? [priorID, nextID] : [priorID]);
+    }
+    await expect(queue).not.toContainText("Inactive outgoing text");
+    assert.deepEqual(legacy, []);
+  } finally {
+    console.log("Lead continuity", {mode, originalPosts: originalPosts.length, successorPosts: newPosts.length,
+      itemReads: items.length, changedCollections: collections.filter(row => row.changed && row.canEnqueue).length,
+      storedRows: (await stored([priorID, nextID])).length,
+      notice: await page.locator("#conversation-connection").textContent()});
+    allowReply.resolve();
+  }
+}
+
 async function checkJoinedDurableMember(page, baseURL, slug, mode, first, second) {
   const enabled = mode !== "legacy";
   const seats = new Map(), posts = [], legacy = [], collections = [], recovered = [];
@@ -7557,6 +7755,10 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     if (protectedSlug && process.argv[4] === "durable-member-joined") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       const [mode, first, second] = process.argv.slice(5);
+      if (mode.startsWith("lead-")) {
+        await checkJoinedDurableLeadContinuity(page, baseURL, protectedSlug, mode);
+        return;
+      }
       await checkJoinedDurableMember(page, baseURL, protectedSlug, mode, first, second);
       console.log(`Real H member landing and inbox: ${mode} passed`);
       return;
