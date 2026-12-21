@@ -146,7 +146,7 @@ func (s *workerServer) launchRequest(ctx context.Context, request WorkerRequest,
 			return WorkerReceipt{}, channels, err
 		}
 	}
-	receipt, err := launchWorker(ctx, s.scope, request, func(ctx context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+	receipt, err := launchWorker(ctx, s.scopeForRequest(request), request, func(ctx context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
 		if request.IRCControl && request.Action == WorkerResume && request.HostContextSHA256 == "" {
 			if err := s.team.IRC(ctx, s.scope.Host, request); err != nil {
 				return ownerlaunch.Owner{}, err

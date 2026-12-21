@@ -1583,11 +1583,18 @@ before cleanup. Archival verifies the project identity and records the last
 commit of every remaining worktree, so archived pages retain trustworthy
 immutable comparison links.
 
-For a managed snajpagent session, worktree add, remove, capture-comparison and
-review-base require the current workspace package and a ready session in
-**Work**. The commands keep the existing tracking and update repository
-registrations under the session lock. After removing a checkout, re-add it
-using its retained branch and base.
+For a managed snajpagent session, use the public `dev-session` from the
+matching workspace package. Worktree add, remove, capture-comparison and
+review-base require a ready session in **Work**. The commands preserve tracking
+and update repository registrations under the session lock. After removing a
+checkout, re-add it using its retained branch and base.
+
+New managed Full workers find that command through their own package's tool
+path. For an operator shell, put the matched package's
+`share/dev-workspace/session-tools` directory first on the workspace shell's
+`PATH`. From outside the workspace, pass `--workspace NAME` before
+`worktree`. An operator shell with an older CLI can also call the matched
+package's public `bin/dev-session` by absolute path.
 
 Before fetching or creating a branch, the helper resolves the repository and
 requires it to be a bare clone directly under the canonical `repos/` root.

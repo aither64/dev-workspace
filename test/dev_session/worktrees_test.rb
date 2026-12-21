@@ -12,13 +12,17 @@ class DevSessionTest < Minitest::Test
       create_bare_repo(workspace, 'sample')
       authority = File.join(workspace, 'authority')
       FileUtils.mkdir_p(authority, mode: 0o700)
-      File.write(File.join(authority, "#{slug}.lock"), '', perm: 0o600)
+      runtime_lock = File.join(authority, "#{slug}.lock")
+      File.write(runtime_lock, '', perm: 0o600)
       package = File.join(workspace, 'candidate')
       profile = File.join(workspace, 'profile')
       FileUtils.mkdir_p(File.join(package, 'bin'))
       File.symlink(package, profile)
       proof_log = File.join(workspace, 'admission')
       held_path = File.join(workspace, 'held')
+      manifest_path = File.join(workspace, 'work', slug, 'portal.yml')
+      change_tracking = File.join(workspace, 'change-tracking')
+      registry = File.join(workspace, 'registry.json')
       helper = File.join(package, 'bin', 'workspace-portal')
       File.write(helper, <<~RUBY, perm: 0o700)
         #!#{RbConfig.ruby}
@@ -28,7 +32,11 @@ class DevSessionTest < Minitest::Test
         abort unless File.for_fd(Integer(ARGV.fetch(ARGV.index('--transition-fd') + 1)), autoclose: false).stat.file?
         fd = Integer(ARGV.fetch(ARGV.index('--runtime-fd') + 1))
         abort unless File.read("/proc/self/fdinfo/#{'#{fd}'}").split.each_cons(3).include?(%w[FLOCK ADVISORY WRITE])
-        abort if File.exist?(#{held_path.inspect})
+        abort 'private helper detail' if File.exist?(#{held_path.inspect})
+        abort unless ARGV.fetch(ARGV.index('--registry') + 1) == #{registry.inspect}
+        if File.exist?(#{change_tracking.inspect})
+          File.open(#{manifest_path.inspect}, 'a') { |file| file.puts '# concurrent tracking update' }
+        end
         File.open(#{proof_log.inspect}, 'a') { |file| file.puts(action) }
         case action
         when 'check' then puts 'ready'
@@ -40,11 +48,10 @@ class DevSessionTest < Minitest::Test
 
       out = StringIO.new
       runner = runner_for(workspace, authority_dir: authority, out:,
-        env: {'DEV_WORKSPACE_NAME' => 'example', 'DEV_WORKSPACES_CONFIG' => File.join(workspace, 'registry.json')})
+        env: {'DEV_WORKSPACE_NAME' => 'example', 'DEV_WORKSPACES_CONFIG' => registry})
       runner.ensure_tracking_files(slug)
       FileUtils.mkdir_p(File.join(workspace, 'worktrees', slug))
       tracking = File.join(workspace, 'work', slug)
-      manifest_path = File.join(tracking, 'portal.yml')
       manifest = {
         'schema' => 8, 'slug' => slug,
         'creation' => { 'state' => 'ready', 'initial_goal_sent' => true, 'goal_sha256' => 'b' * 64 },
@@ -55,14 +62,41 @@ class DevSessionTest < Minitest::Test
       before = %w[plan.md state.md].map { |file| File.binread(File.join(tracking, file)) }
       add = ->(base) { runner.worktree_add(slug, 'sample', as_is: true, name: nil, branch: nil, base:, fetch: false) }
       error = assert_raises(DevSession::Error) { add.call('master') }
-      assert_match(/admission is unavailable/, error.message)
+      assert_equal('Use the workspace dev-session launcher for managed worktree commands.', error.message)
       refute_path_exists(File.join(workspace, 'worktrees', slug, 'sample'))
 
       transition_path = File.join(workspace, 'transition.lock')
       File.open(transition_path, File::RDWR | File::CREAT, 0o600) do |transition|
         transition.flock(File::LOCK_SH)
         invocation = DevSession::CommunicationInvocation.new(file: transition, path: transition_path, package:, profile:)
+        [nil, '/wrong-registry'].each do |selected|
+          unqualified = runner_for(workspace, authority_dir: authority,
+            env: {'DEV_WORKSPACE_NAME' => 'example', 'DEV_WORKSPACES_CONFIG' => selected})
+          unqualified.with_communication_invocation(invocation) do
+            error = assert_raises(DevSession::Error) do
+              unqualified.worktree_add(slug, 'sample', as_is: true, name: nil, branch: nil, base: 'master', fetch: false)
+            end
+            expected = selected ? 'Could not verify the managed session for this worktree command.' :
+              'The workspace registry is unavailable for managed worktree commands.'
+            assert_equal(expected, error.message)
+          end
+        end
         runner.with_communication_invocation(invocation) do
+          File.unlink(runtime_lock)
+          error = assert_raises(DevSession::Error) { add.call('master') }
+          assert_equal('The managed session runtime lock is unavailable.', error.message)
+          refute_path_exists(runtime_lock)
+          File.write(runtime_lock, '', perm: 0o600)
+
+          original = File.binread(manifest_path)
+          File.write(change_tracking, '')
+          error = assert_raises(DevSession::Error) { add.call('master') }
+          assert_equal('Session tracking changed during the worktree check.', error.message)
+          assert_equal(original + "# concurrent tracking update\n", File.binread(manifest_path))
+          refute_path_exists(File.join(workspace, 'worktrees', slug, 'sample'))
+          File.unlink(change_tracking)
+          File.binwrite(manifest_path, original)
+
           add.call('master')
           repo = YAML.safe_load_file(manifest_path).fetch('repositories').fetch(0)
           base = repo.fetch('initial_base_sha')
@@ -78,9 +112,49 @@ class DevSessionTest < Minitest::Test
           assert_equal(before, %w[plan.md state.md].map { |file| File.binread(File.join(tracking, file)) })
           File.write(held_path, '')
           original = File.binread(manifest_path)
-          assert_raises(DevSession::CommandError) { runner.worktree_remove(slug, 'sample', as_is: true, force: false) }
+          error = assert_raises(DevSession::Error) { runner.worktree_remove(slug, 'sample', as_is: true, force: false) }
+          assert_equal('Could not verify the managed session for this worktree command.', error.message)
           assert_equal(original, File.binread(manifest_path))
           assert_path_exists(File.join(workspace, 'worktrees', slug, 'sample', '.git'))
+          File.unlink(held_path)
+
+          branch = "#{slug}-advanced"
+          path = File.join(workspace, 'worktrees', slug, 'advanced')
+          repository = File.join(workspace, 'repos', 'sample.git')
+          assert_git_success('git', "--git-dir=#{repository}", 'worktree', 'add', '-b', branch, path, 'master')
+          assert_git_success('git', '-C', path, '-c', 'user.name=Test User', '-c', 'user.email=test@example.invalid',
+                             'commit', '--allow-empty', '-m', 'Advance the original branch')
+          head = git_capture_success('git', '-C', path, 'rev-parse', 'HEAD').strip
+          file = File.join(path, 'README.md')
+          File.binwrite(file, "staged edit\n")
+          assert_git_success('git', '-C', path, 'add', 'README.md')
+          File.binwrite(file, "unstaged edit\n")
+          index = git_capture_success('git', '-C', path, 'ls-files', '--stage')
+          register = lambda do |project, requested_branch|
+            runner.worktree_add(slug, project, as_is: true, name: 'advanced', branch: requested_branch, base: nil, fetch: false)
+          end
+          create_bare_repo(workspace, 'other')
+          other = File.join(workspace, 'repos', 'other.git')
+          assert_git_success('git', "--git-dir=#{other}", 'branch', branch, 'master')
+          error = assert_raises(DevSession::Error) { register.call('other', branch) }
+          assert_includes(error.message, 'worktree belongs to a different repository')
+          error = assert_raises(DevSession::Error) { register.call('sample', 'master') }
+          assert_includes(error.message, 'worktree uses unexpected branch')
+          assert_equal(original, File.binread(manifest_path))
+
+          register.call('sample', branch)
+          registered = File.binread(manifest_path)
+          register.call('sample', branch)
+          assert_equal(registered, File.binread(manifest_path))
+          retained = YAML.safe_load(registered)
+          rows = retained.fetch('repositories').select { |row| row.fetch('name') == 'advanced' }
+          assert_equal(1, rows.length)
+          assert_equal(['sample', branch, 'master'], rows.first.values_at('project', 'branch', 'default_branch'))
+          refute(rows.first.key?('initial_base_sha'))
+          assert_equal(YAML.safe_load(original), retained.merge('repositories' => retained.fetch('repositories') - rows))
+          assert_equal(head, git_capture_success('git', '-C', path, 'rev-parse', 'HEAD').strip)
+          assert_equal(index, git_capture_success('git', '-C', path, 'ls-files', '--stage'))
+          assert_equal("unstaged edit\n", File.binread(file))
         end
       end
       assert_includes(File.readlines(proof_log, chomp: true), 'capture-comparison')

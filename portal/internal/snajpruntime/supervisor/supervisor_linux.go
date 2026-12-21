@@ -130,13 +130,14 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 		worker = &workerServer{scope: WorkerScope{
 			Host: observation, InstanceDirectory: launch.InstanceDirectory,
 			Executable:    filepath.Join(descriptor.AppStorePath, "bin", "snajpagent"),
-			AuthDirectory: launch.AuthDirectory, Environment: workerEnvironment(), managedNew: managedNew, managedSessionV1: managedSessionV1,
+			AuthDirectory: launch.AuthDirectory, Environment: workerEnvironment(""), managedNew: managedNew, managedSessionV1: managedSessionV1,
 			nativeTeam: nativeTeam, nativeTeamFallback: nativeTeamFallback, nativeTeamGoals: nativeTeamGoals, nativeDirect: nativeDirect,
 			fixedPrimarySelection: fixedPrimarySelection,
 			nativeWholeFork:       nativeWholeFork,
 		}, launch: LaunchWorker}
 		if launch.Team != nil && managedSessionV1 {
 			worker.bindTeam(ctx, *launch.Team)
+			worker.fullEnvironment = workerEnvironment(descriptor.AppStorePath)
 		}
 	}
 	return serve(ctx, dir, observation, worker)

@@ -4276,11 +4276,10 @@ module DevSession
     end
 
     def with_snajpagent_ready_lock(slug, wait_for_readers:)
-      unless @authority_dir && @communication_invocation
-        raise Error, 'managed session worktree admission is unavailable'
-      end
-      path = session_lock_file(slug)
-      raise Error, 'managed session worktree admission is unavailable' unless File.file?(path)
+      raise Error, 'Use the workspace dev-session launcher for managed worktree commands.' unless @communication_invocation
+
+      path = session_lock_file(slug) if @authority_dir
+      raise Error, 'The managed session runtime lock is unavailable.' unless path && File.file?(path)
 
       with_host_lock(path, "development session lock for #{slug}", wait_for_readers:,
         on_wait: -> { lifecycle_access_waiting(slug) }, busy_message: "another dev-session command is changing #{slug}") do |file|
@@ -4296,9 +4295,11 @@ module DevSession
     end
 
     def verify_snajpagent_worktree!(slug, managed)
-      unless managed.fetch(:manifest).fetch('schema') == 8 && snajpagent_worktree_command(slug, 'check', []) == "ready\n" &&
-             read_bounded_file(portal_file(slug), 'portal manifest', max_size: PORTAL_MANIFEST_MAX_SIZE) == managed.fetch(:contents)
-        raise Error, 'managed session worktree admission is unavailable'
+      unless managed.fetch(:manifest).fetch('schema') == 8 && snajpagent_worktree_command(slug, 'check', []) == "ready\n"
+        raise Error, 'Could not verify the managed session for this worktree command.'
+      end
+      unless read_bounded_file(portal_file(slug), 'portal manifest', max_size: PORTAL_MANIFEST_MAX_SIZE) == managed.fetch(:contents)
+        raise Error, 'Session tracking changed during the worktree check.'
       end
     end
 
@@ -4306,22 +4307,29 @@ module DevSession
       invocation = @communication_invocation
       runtime = @held_slug_lock
       name, registry = @env.values_at('DEV_WORKSPACE_NAME', 'DEV_WORKSPACES_CONFIG')
-      unless invocation && runtime&.values_at(:slug, :mode) == [slug, File::LOCK_EX] &&
-             name && registry && @authority_dir
-        raise Error, 'managed session worktree admission is unavailable'
+      unless runtime&.values_at(:slug, :mode) == [slug, File::LOCK_EX]
+        raise Error, 'The managed session runtime lock is unavailable.'
       end
-      invocation.arguments
-      file = runtime.fetch(:file)
-      helper = DevSession.snajpagent_lifecycle_helper(invocation.package)
-      profile_proof = helper == File.join(invocation.package, 'bin/workspace-portal') ? [] :
-        ['--expected-profile-identity', invocation.identity_json]
-      command = [helper, 'snajpagent-runtime', 'worktree', action,
-                 '--workspace', workspace, '--workspace-name', name, '--registry', registry,
-                 '--state-root', @workspace_state_root, '--package-root', invocation.package,
-                 '--host-profile', invocation.profile, '--transition-lock', invocation.path,
-                 '--authority-dir', @authority_dir, '--slug', slug,
-                 '--transition-fd', invocation.file.fileno.to_s, '--runtime-fd', file.fileno.to_s, *profile_proof, '--', *options]
-      @command_runner.capture(command, pass_fds: [invocation.file, file]).first
+      if name.to_s.empty? || registry.to_s.empty?
+        raise Error, 'The workspace registry is unavailable for managed worktree commands.'
+      end
+      begin
+        invocation.arguments
+        file = runtime.fetch(:file)
+        helper = DevSession.snajpagent_lifecycle_helper(invocation.package)
+        profile_proof = helper == File.join(invocation.package, 'bin/workspace-portal') ? [] :
+          ['--expected-profile-identity', invocation.identity_json]
+        command = [helper, 'snajpagent-runtime', 'worktree', action,
+                   '--workspace', workspace, '--workspace-name', name, '--registry', registry,
+                   '--state-root', @workspace_state_root, '--package-root', invocation.package,
+                   '--host-profile', invocation.profile, '--transition-lock', invocation.path,
+                   '--authority-dir', @authority_dir, '--slug', slug,
+                   '--transition-fd', invocation.file.fileno.to_s, '--runtime-fd', file.fileno.to_s, *profile_proof, '--', *options]
+        @command_runner.capture(command, pass_fds: [invocation.file, file]).first
+      rescue Error, SystemCallError, IOError
+        # A child error may contain the private proof arguments or its output.
+        raise Error, 'Could not verify the managed session for this worktree command.', cause: nil
+      end
     end
 
     def write_worktree_portal_manifest(slug, manifest, managed)
@@ -6997,6 +7005,8 @@ module DevSession
           file.fsync
         end
         if expected_contents && read_bounded_file(path, 'portal manifest', max_size: PORTAL_MANIFEST_MAX_SIZE) != expected_contents
+          raise Error, 'Session tracking changed during the worktree check.' if repositories_only
+
           raise Error, "portal manifest changed during artifact registration: #{slug}; retry"
         end
         File.rename(temporary, path)
@@ -8185,7 +8195,7 @@ module DevSession
 
       validate_portal_repository_identity!(repository, common_dir, worktree)
       if managed && git_capture(['git', '-C', worktree, 'symbolic-ref', '--quiet', '--short', 'HEAD']).strip != repository.fetch('branch')
-        raise Error, 'managed session worktree admission is unavailable'
+        raise Error, 'Could not verify the managed session for this worktree command.'
       end
 
       repository['final_head_sha'] = git_capture([
