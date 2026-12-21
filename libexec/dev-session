@@ -2940,6 +2940,14 @@ module DevSession
              e.stderr == "workspace-portal: Team request returned HTTP 422. Keep the same message ID.\n"
             raise Error, 'This Full team uses native IRC. To assign work, mention the member’s @nick in #team.'
           end
+          if kind == 'snajpagent' && action == 'list' && e.status.exitstatus == 1 && e.stdout.empty?
+            case e.stderr
+            when "workspace-portal: Team request returned HTTP 409. Keep the same message ID.\n"
+              raise Error, 'Could not read the Team roster (HTTP 409).', cause: nil
+            when "workspace-portal: Team request is unconfirmed. Keep the same message ID.\n"
+              raise Error, 'Could not read the Team roster.', cause: nil
+            end
+          end
 
           raise
         end
