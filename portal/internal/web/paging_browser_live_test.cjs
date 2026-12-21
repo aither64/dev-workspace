@@ -238,7 +238,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
   const fileAttempts = [];
   const fileReply = Promise.withResolvers();
   let fileResult = "released", fileFixture = false, fileHead, durableEnabled = true;
-  const mount = async () => {
+  const mount = async configure => {
     const context = await browser.newContext({ignoreHTTPSErrors: true});
     await context.route(target => target.origin === baseURL && target.pathname === `/${slug}/`, async route => {
       const response = await route.fetch();
@@ -393,6 +393,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
       return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId,
         turnId: body.delivery === "steer" ? turnId : "", steered: body.delivery === "steer"}});
     });
+    await configure?.(context);
     const page = await context.newPage();
     page.on("pageerror", error => console.error("durable composer page error", error));
     await page.goto(url);
@@ -431,6 +432,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     assert.equal(await child.evaluate(() => Boolean(window.opener)), true);
     return controls(child);
   };
+  await checkProtectedCompletedDeliveryReturn(mount, {scope, inboxScope, selection, threadId, turnId, entries});
   let initial, returned;
   try {
     initial = await mount();
@@ -466,8 +468,9 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     entries.push({...entries[0], itemId: "event/50/input_received"});
 
     returned = await mount();
-    await expect(returned.receipts).toHaveCount(3);
-    await expect(returned.receipts.first()).toHaveAttribute("data-receipt-state", "sent");
+    await expect(returned.receipts).toHaveCount(2);
+    await expect(returned.receipts.and(returned.page.locator('[data-receipt-state="queued"]'))).toHaveCount(1);
+    await expect(returned.receipts.and(returned.page.locator('[data-receipt-state="withdrawn"]'))).toHaveCount(1);
     await expect(returned.receipts.getByText(message, {exact: true})).toHaveCount(0);
     await expect(returned.receipts.getByText("Browser closed", {exact: true})).toHaveCount(0);
     assert.equal(posts.length, 3, "a new browser observes committed statuses without reissuing");
@@ -586,10 +589,13 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     assert.ok(lookups.includes(saved.clientUserMessageId));
     assert.ok(committed.has(saved.clientUserMessageId));
     await expect(popup.receipts.and(popup.page.locator('[data-receipt-state="queued"]'))).toHaveCount(1);
+    history = Promise.withResolvers();
     committed.set(saved.clientUserMessageId, {...committed.get(saved.clientUserMessageId), state: "sent",
       receipt: {eventKind: "input_received", eventSequence: 51}});
-    entries.push({itemId: "event/51/input_received", kind: "userMessage", text: reloadText});
     await popup.page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(popup.receipts.and(popup.page.locator('[data-receipt-state="sent"]'))).toContainText(reloadText);
+    entries.push({itemId: "event/51/input_received", kind: "userMessage", text: reloadText});
+    history.resolve();
     await expect(popup.page.locator("#transcript .message.user").getByText(reloadText, {exact: true})).toHaveCount(1);
     await expect(popup.receipts.getByText(reloadText, {exact: true})).toHaveCount(0);
 
@@ -761,6 +767,174 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     first.resolve(); second.resolve(); history.resolve(); fileReply.resolve();
     await initial?.context.close();
     await returned?.context.close();
+  }
+}
+
+
+async function checkProtectedCompletedDeliveryReturn(mount, {scope, inboxScope, selection, threadId, turnId, entries}) {
+  const receipt = (ordinal, state) => ({version: 2, scope: inboxScope, mode: "send", sequence: ordinal,
+    clientUserMessageId: `40000000-0000-4000-8000-${String(ordinal).padStart(12, "0")}`, state,
+    ...(state === "sent" ? {receipt: {eventKind: "input_received", eventSequence: 10 + ordinal, turnId}} : {})});
+  const completed = Array.from({length: 5}, (_, index) => receipt(index + 1, "sent"));
+  const newest = [{...entries[0], itemId: "event/60/input_received"}, ...entries.slice(1)];
+  const native = {id: "f".repeat(64), text: "Waiting in the native queue", editable: true};
+  const reads = {deliveries: 0, history: 0}, writes = [];
+  let holds, mixed = false;
+  const gates = [];
+  const hold = () => {
+    const pair = {deliveries: Promise.withResolvers(), history: Promise.withResolvers()};
+    gates.push(pair);
+    holds = pair;
+    return pair;
+  };
+  const initial = hold();
+  const answer = async (name, route, response) => {
+    assert.equal(route.request().method(), "GET");
+    assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
+    reads[name]++;
+    const outcome = await holds?.[name].promise;
+    // Leaving the selected seat can cancel an already dispatched read.
+    return route.fulfill(outcome || response).catch(() => {});
+  };
+  const {context, page, draft, receipts} = await mount(async context => {
+    context.on("request", request => {
+      if (!["GET", "HEAD", "OPTIONS"].includes(request.method())) writes.push(request.method());
+    });
+    await context.addInitScript(() => {
+      const probe = window.fixtureCompletedReturn = {first: null, bare: 0};
+      probe.sample = () => {
+        const panel = document.querySelector("#queue-panel");
+        if (document.hidden || !document.querySelector("#codex")?.classList.contains("active") || !panel) return null;
+        return {visible: !panel.hidden, bare: panel.hidden ? 0 : [...panel.querySelectorAll(
+          'li[data-portal-delivery][data-receipt-state="sent"]')].filter(row => row.textContent.trim() === "Accepted").length};
+      };
+      const sample = () => {
+        const frame = probe.sample();
+        if (frame) {
+          probe.first ??= frame;
+          probe.bare = Math.max(probe.bare, frame.bare);
+        }
+        requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    });
+    await context.route("**/queue", route => route.fulfill({json: mixed ? [native] : []}));
+    await context.route("**/deliveries", route => answer("deliveries", route, {json: {version: 2, scope: inboxScope,
+      selection, canEnqueue: true, modes: ["send"], entries: mixed ? [...completed,
+        receipt(6, "queued"), receipt(7, "not_sent"), receipt(8, "unknown")] : completed}}));
+    await context.route("**/thread/page", route => answer("history", route, {
+      headers: {"X-Workspace-History-Projection": "public-v1", "X-Workspace-Send-Frontier": selection},
+      json: {threadId, entries: newest, status: "idle", hasOlder: true, olderCursor: "older-receipt-page"},
+    }));
+  });
+  const panel = page.locator("#queue-panel"), picker = page.locator("#codex-member");
+  const settings = page.getByRole("tab", {name: "Settings", exact: true});
+  const messages = page.locator('[data-session-tab="codex"]');
+  const transcript = page.locator("#transcript");
+  const cleanFrame = {visible: false, bare: 0};
+  const painted = () => page.evaluate(() => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.fixtureCompletedReturn.sample())))));
+  const started = (name, before) => expect.poll(() => reads[name]).toBe(before[name] + 1);
+  const release = async (wave, name, response) => {
+    const path = name === "history" ? "/thread/page" : "/deliveries";
+    const pending = page.waitForResponse(item => item.url().endsWith(path));
+    wave[name].resolve(response);
+    await (await pending).finished();
+    return painted();
+  };
+  const view = hidden => page.evaluate(hidden => {
+    if (hidden) Object.defineProperty(document, "hidden", {configurable: true, value: true});
+    else delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  const arm = () => page.evaluate(() => { window.fixtureCompletedReturn.first = null; });
+  const firstFrame = () => page.evaluate(() => window.fixtureCompletedReturn.first);
+  try {
+    await started("deliveries", {deliveries: 0});
+    await started("history", {history: 0});
+    const listFirst = await release(initial, "deliveries");
+    await release(initial, "history");
+    await expect(transcript.locator(".message.user").first()).toHaveText(/Equal input/);
+    await expect(page.locator("#load-older")).toBeVisible();
+    await draft.fill("Retained draft while reading the conversation");
+
+    await settings.click();
+    let before = {...reads};
+    const section = hold();
+    await arm();
+    await messages.click();
+    await started("deliveries", before);
+    await started("history", before);
+    await expect.poll(firstFrame).toEqual(cleanFrame);
+    assert.deepEqual(listFirst, cleanFrame, "a list of five completions without their History must not open Queue");
+    // A readable older page still lacks the acceptance events. The failed
+    // list must not revive the five completed rows on the next paint.
+    assert.deepEqual(await release(section, "history"), cleanFrame);
+    assert.deepEqual(await release(section, "deliveries", {status: 503, json: {code: "delivery_unavailable"}}), cleanFrame);
+    assert.deepEqual(reads, {deliveries: before.deliveries + 1, history: before.history + 1});
+
+    await view(true);
+    before = {...reads};
+    const returned = hold();
+    await arm();
+    await view(false);
+    await started("deliveries", before);
+    await started("history", before);
+    await expect.poll(firstFrame).toEqual(cleanFrame);
+    assert.deepEqual(await release(returned, "deliveries"), cleanFrame);
+    assert.deepEqual(await release(returned, "history", {status: 503,
+      headers: {"X-Workspace-History-Retry": "1"}, json: {}}), cleanFrame);
+    assert.deepEqual(reads, {deliveries: before.deliveries + 1, history: before.history + 1});
+
+    await settings.click();
+    mixed = true;
+    holds = null;
+    await messages.click();
+    await expect(panel.locator("li").first()).toContainText(native.text);
+    await expect(receipts).toHaveCount(3);
+    for (const state of ["queued", "not_sent", "unknown"]) {
+      await expect(receipts.and(page.locator(`[data-receipt-state="${state}"]`))).toHaveCount(1);
+    }
+    await expect(receipts.getByRole("button", {name: "Drop message", exact: true}).first()).toBeEnabled();
+    await expect(draft).toHaveValue("Retained draft while reading the conversation");
+    const nativeRow = panel.getByRole("listitem").filter({hasText: native.text});
+    await nativeRow.getByRole("button", {name: "Edit", exact: true}).click();
+    const editor = nativeRow.getByRole("textbox", {name: "Message", exact: true});
+    await editor.fill("Unsaved queue edit");
+    const refreshed = page.waitForResponse(item => item.url().endsWith("/deliveries"));
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await (await refreshed).finished();
+    await painted();
+    await expect(editor).toBeFocused();
+    await expect(editor).toHaveValue("Unsaved queue edit");
+    await nativeRow.getByRole("button", {name: "Cancel", exact: true}).click();
+    await settings.click();
+    before = {...reads};
+    const late = hold();
+    await messages.click();
+    await started("deliveries", before);
+    await started("history", before);
+    await picker.selectOption("implementer0");
+    await expect(transcript).toContainText("Selected member fixture");
+    late.deliveries.resolve();
+    late.history.resolve();
+    assert.deepEqual(await painted(), cleanFrame);
+    await expect(panel).toBeHidden();
+    holds = null;
+    await picker.selectOption("lead");
+    await expect(receipts).toHaveCount(3);
+    await page.evaluate(() => { document.body.dataset.conversationScope = "f".repeat(64); });
+    await expect(panel).toBeHidden();
+    await expect(draft).toHaveValue("Retained draft while reading the conversation");
+    assert.equal(await page.evaluate(() => window.fixtureCompletedReturn.bare), 0);
+    assert.deepEqual(writes, [], "return and repaint must not issue, renew or withdraw a message");
+    console.log("Mounted completed delivery return preserved queue, draft and scope without bare receipt rows or writes");
+  } finally {
+    for (const wave of gates) {
+      wave.deliveries.resolve();
+      wave.history.resolve();
+    }
+    await context.close();
   }
 }
 
