@@ -4804,7 +4804,7 @@ async function checkPublicHistory(page, baseURL, slug) {
   console.log("Mounted public History verified a strict Newest transition with fresh cursors and the retained draft");
 }
 
-async function checkProtectedTabRetention(page, baseURL, slug) {
+async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold = false) {
   const turn = "1".repeat(32), threadId = "2".repeat(32), frontier = "f".repeat(64);
   const scope = "e".repeat(64), teamScope = "b".repeat(64), generation = "c".repeat(32);
   const entries = Array.from({length: 55}, (_, index) => ({
@@ -4814,6 +4814,7 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   const history = {threadId, entries, status: "idle", hasOlder: false, olderCursor: null};
   const errors = [], irc = [];
   let reads = 0, sessionReads = 0, roomSequence = 40, roomMode = "", deny = false, sessionMode = "rows", pending;
+  let historyHeld = coldHistoryHold;
   let roomRaces = 0, genericRoomRefusals = 0, authorizationLost = false, wrongRoomBoundary = false;
   let afterRoomRace, holdRoomRead;
   page.setDefaultTimeout(5000);
@@ -4825,6 +4826,7 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
     const held = pending;
     if (held) await held.promise;
     await route.fulfill(deny ? {status: 403, json: {error: "Denied"}} :
+      historyHeld ? {status: 503, json: {error: "Unavailable"}} :
       {json: history, headers: {"X-Workspace-Send-Frontier": frontier}}).catch(() => {});
   });
   await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
@@ -4890,6 +4892,93 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   const sourceNotice = page.locator("#protected-transcript-source");
   const draft = page.locator("#message-form textarea");
   const send = page.locator("#message-send");
+  const roomMessages = rows.and(page.locator('[data-transcript-entry-key^="team-irc:"]'));
+  const roomResponse = async (before, status, trigger) => {
+    const response = page.waitForResponse(response => response.url().endsWith("/team") && response.status() === status &&
+      response.request().postDataJSON().action === "irc-read" && response.request().postDataJSON().irc.before === before);
+    await trigger();
+    return response;
+  };
+  const roomRead = async (before, trigger) => {
+    const received = await roomResponse(before, 200, trigger);
+    const input = received.request().postDataJSON().irc;
+    assert.match(input.route, /^[0-9a-f]{64}$/);
+    assert.match(input.boundary, /^[0-9a-f]{64}$/);
+    assert.equal((await received.json()).boundary, input.boundary);
+    return input;
+  };
+  const refreshRoom = async () => {
+    await page.clock.fastForward(300);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  };
+  if (coldHistoryHold) {
+    const notice = page.locator("#conversation-connection");
+    const heldHistory = () => page.waitForResponse(response => response.url().endsWith("/thread/page") && response.status() === 503);
+    const assertHeldMessages = async () => {
+      await expect(filter("Messages")).toHaveAttribute("aria-selected", "true");
+      await expect(notice).toContainText("Couldn’t load the conversation.");
+      await expect(rows).toHaveCount(0);
+      await expect(send).toBeDisabled();
+    };
+    await assertHeldMessages();
+    await roomRead(0, () => filter("Team").click());
+    await expect(roomMessages).toHaveCount(10);
+    await filter("Messages").click();
+    await expect(rows).toHaveCount(0);
+    const reloadedHold = heldHistory();
+    assert.equal((await page.reload()).status(), 200);
+    await reloadedHold;
+    await assertHeldMessages();
+    await draft.fill("Keep the typed draft during the History hold");
+    await expect(send).toBeDisabled();
+    await roomRead(0, () => filter("Team").click());
+    await expect(roomMessages.last()).toContainText(`Shared content ${roomSequence}`);
+
+    // The existing refresh can obtain a fresh Room page even while Newest is held.
+    roomSequence = 45;
+    const refreshStart = irc.length;
+    const repeatedHold = heldHistory();
+    await refreshRoom();
+    await repeatedHold;
+    await expect.poll(() => irc.slice(refreshStart).map(input => input.action)).toEqual(["irc-status", "irc-read"]);
+    await expect(roomMessages.last()).toContainText(`Shared content ${roomSequence}`);
+    await expect(notice).toContainText("Couldn’t load the conversation.");
+    await expect(send).toBeDisabled();
+
+    authorizationLost = true;
+    await roomResponse(0, 403, refreshRoom);
+    await expect(rows).toHaveCount(0);
+    await expect(sourceNotice).toHaveText("The team room is unavailable.");
+    authorizationLost = false;
+    await roomRead(0, refreshRoom);
+    await expect(roomMessages).toHaveCount(10);
+
+    const lateRoom = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
+    holdRoomRead = lateRoom;
+    await refreshRoom();
+    try {
+      assert.equal((await lateRoom.ready.promise).rows.length, 10);
+      await page.locator("#team").evaluate(node => { node.dataset.protectedTeam = "a".repeat(64); });
+      await expect(rows).toHaveCount(0);
+    } finally { lateRoom.release.resolve(); }
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    await expect(rows).toHaveCount(0);
+    await filter("Messages").click();
+    const hiddenRoom = irc.length;
+    const hiddenHold = heldHistory();
+    await refreshRoom();
+    await hiddenHold;
+    await assertHeldMessages();
+    assert.equal(irc.length, hiddenRoom);
+    historyHeld = false;
+    await refreshRoom();
+    await expect(rows).toHaveCount(entries.length);
+    await expect(notice).toBeHidden();
+    await expect(draft).toHaveValue("Keep the typed draft during the History hold");
+    await expect(send).toBeEnabled();
+    assert.deepEqual(errors, []);
+    return;
+  }
   await expect(rows).toHaveCount(entries.length);
   await draft.fill("Keep the typed draft");
   await expect(send).toBeEnabled();
@@ -4935,26 +5024,7 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   assert.equal(await page.evaluate(() => window.retainedRow.isConnected), true);
 
   const older = page.locator("#load-older");
-  const roomMessages = rows.and(page.locator('[data-transcript-entry-key^="team-irc:"]'));
-  const roomResponse = async (before, status, trigger) => {
-    const response = page.waitForResponse(response => response.url().endsWith("/team") && response.status() === status &&
-      response.request().postDataJSON().action === "irc-read" && response.request().postDataJSON().irc.before === before);
-    await trigger();
-    return response;
-  };
   const staleRoom = {code: "irc_boundary_stale", error: "Team roster is unavailable."};
-  const roomRead = async (before, trigger) => {
-    const received = await roomResponse(before, 200, trigger);
-    const input = received.request().postDataJSON().irc;
-    assert.match(input.route, /^[0-9a-f]{64}$/);
-    assert.match(input.boundary, /^[0-9a-f]{64}$/);
-    assert.equal((await received.json()).boundary, input.boundary);
-    return input;
-  };
-  const refreshRoom = async () => {
-    await page.clock.fastForward(300);
-    await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  };
   const captureAnchor = async index => roomMessages.nth(index).evaluate(async node => {
     const transcript = document.getElementById("transcript");
     transcript.scrollTop += node.getBoundingClientRect().top - transcript.getBoundingClientRect().top - 12;
@@ -5255,6 +5325,7 @@ async function checkProtectedTabRetention(page, baseURL, slug) {
   await expect(sourceNotice).toBeHidden();
   assert.equal(await roomMessages.evaluateAll(nodes => new Set(nodes.map(node => node.dataset.transcriptEntryKey)).size), 10);
   assert.equal(await page.evaluate(() => window.roomWarnings), 0);
+
   assert.deepEqual(errors, []);
   console.log("Mounted section/BFCache/visibility retention and scoped transcript filters passed");
 }
@@ -7197,9 +7268,9 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       console.log("Ordinary Send, original-ID recovery and independent FIFO handoff passed");
       return;
     }
-    if (protectedSlug && process.argv[4] === "tabs") {
+    if (protectedSlug && ["tabs", "tabs-history-hold"].includes(process.argv[4])) {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
-      await checkProtectedTabRetention(page, baseURL, protectedSlug);
+      await checkProtectedTabRetention(page, baseURL, protectedSlug, process.argv[4] === "tabs-history-hold");
       return;
     }
     if (protectedSlug && process.argv[4] === "durable-composer") {

@@ -7157,7 +7157,8 @@
           if (fence.aborted || signal.aborted || !currentHistoryScope()) return null;
           const denied = [401, 403, 404].includes(error.status);
           const changed = error === changedHistory || error.code === "transcript_reset_required";
-          const transient = historyTransportLost(error) || error.status === 503 && !error[protectedHistoryRetry];
+          const unavailable = error.status === 503 && !error[protectedHistoryRetry];
+          const transient = historyTransportLost(error) || unavailable;
           if (transient && canCheckHistoryBinding()) {
             holdHistoryRead();
             const proofFence = newestFence.signal;
@@ -7171,6 +7172,9 @@
             holdHistoryRead();
           } else if (changed || denied || transient || member && !error[protectedHistoryRetry]) {
             loseHistory(!denied);
+            // A cold History refusal clears Room rows. Recheck the visible
+            // Room through its own scope and boundary on this refresh.
+            if (unavailable && !error.code && !leadLanding && !read.countRefresh && leadConversation()) void updateRoom();
           } else {
             if (member && error[protectedHistoryRetry]) clearWorkingCaption();
             displayedOffer = null;
