@@ -1294,9 +1294,10 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 	var rows []Row
 	var first, provedNextSeed uint64
 	var final *ProtectedFinalAnswer
+	var lastTurnFailed bool
 	var err error
 	if req.Turns == 1 {
-		rows, first, provedNextSeed, final, err = decodeProtectedTurnGroups(fields, ancestor, req, activity.TurnID, tools)
+		rows, first, provedNextSeed, final, lastTurnFailed, err = decodeProtectedTurnGroups(fields, ancestor, req, activity.TurnID, tools)
 	} else {
 		rows, first, err = decodeProtectedPairs(fields, ancestor, req)
 	}
@@ -1319,7 +1320,7 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 	state.current, state.staged, state.checked = current, current.Sequence, current.Sequence
 	return protectedPagingResult{page: NativePage{
 		Target: ref, Watermark: ancestor, Rows: rows, NextBefore: next, NextSeedBefore: nextSeed,
-		More: more, Timing: timing, Activity: activity, final: final,
+		More: more, Timing: timing, Activity: activity, LastTurnFailed: req.Before == 0 && lastTurnFailed, final: final,
 	}}, nil
 }
 

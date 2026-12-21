@@ -255,7 +255,7 @@ func TestProtectedTurnsFailedDirect(t *testing.T) {
 	turn := strings.Repeat("d", 32)
 	response := strings.Repeat("e", 32)
 	for _, name := range []string{
-		"lead submit", "lead IRC has older", "first Startup IRC", "retained producer", "later success",
+		"lead submit", "lead IRC has older", "first Startup IRC", "Startup IRC with passive tail", "retained producer", "later success", "older page",
 		"missing receipt", "shifted receipt", "wrong producer", "private submit", "initial submit",
 		"peer submit", "IRC request", "queued", "goal", "partial answer", "steering", "prior final",
 	} {
@@ -285,7 +285,7 @@ func TestProtectedTurnsFailedDirect(t *testing.T) {
 			switch name {
 			case "lead submit":
 				wantFailed = 3
-			case "lead IRC has older", "first Startup IRC":
+			case "lead IRC has older", "first Startup IRC", "Startup IRC with passive tail":
 				failed["input"], failed["items"] = object{"seq": 15, "source": "irc"}, []object{}
 				proofs, rows = []object{failed}, []object{}
 				if name == "lead IRC has older" {
@@ -295,6 +295,10 @@ func TestProtectedTurnsFailedDirect(t *testing.T) {
 					req.Startup = sessionview.StartupAnchor{Sequence: anchor.Sequence, End: anchor.End,
 						SHA256: anchor.SHA256, ContextSHA256: strings.Repeat("2", 64)}
 					req.Initial = protectedInitial{}
+				}
+				if name == "Startup IRC with passive tail" {
+					bound = pagingTestBound(26)
+					req.Through, req.Watermark = bound.Sequence, helperWatermark(bound)
 				}
 			case "retained producer":
 				wantFailed = 3
@@ -322,6 +326,10 @@ func TestProtectedTurnsFailedDirect(t *testing.T) {
 					"receipt": helperWatermark(bound), "input": object{"seq": 26, "source": "irc"}, "items": []object{answer}})
 				rows = append(rows, answerRow)
 				marker = object{"turn": newTurn, "response": newResponse, "item": strings.Repeat("4", 32), "id": newResponse + "/0"}
+			case "older page":
+				wantFailed = 3
+				bound = pagingTestBound(26)
+				req.Final, req.Before, req.Through, req.Watermark = 0, 25, bound.Sequence, helperWatermark(bound)
 			default:
 				forbidden = true
 				switch name {
@@ -384,6 +392,9 @@ func TestProtectedTurnsFailedDirect(t *testing.T) {
 			}
 			if err != nil || len(result.page.Rows) != len(rows) || result.page.More != (next != 0) || result.page.NextBefore != next {
 				t.Fatalf("failed turn history page = %+v, %v", result.page, err)
+			}
+			if wantLastTurnFailed := name != "later success" && name != "older page"; result.page.LastTurnFailed != wantLastTurnFailed {
+				t.Fatalf("last turn failed = %t, want %t", result.page.LastTurnFailed, wantLastTurnFailed)
 			}
 			entries, err := projectRows(result.page.Rows)
 			if err != nil {

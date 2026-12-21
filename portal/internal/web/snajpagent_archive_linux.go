@@ -91,6 +91,8 @@ type snajpagentArchiveServices struct {
 	open              func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
 	snapshot          func(context.Context, ownerlaunch.JournalSnapshot, string) (ownerlaunch.StoppedJournalSnapshot, error)
 	queueEmpty        func(context.Context, ownerlaunch.JournalSnapshot, string, func(context.Context) error) error
+
+	holdLastTurnFailed bool // Only the initial Full Room Archive sample.
 }
 
 type SnajpagentArchiveSample struct {
@@ -835,6 +837,10 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 	} else {
 		page, err := pin.source.ReadHistoryPage(ctx, history.PageRequest{Target: writer.ref, Watermark: bound, Before: bound.Sequence + 1})
 		if err != nil || page.Target != writer.ref || page.Watermark != bound || !services.turns && (len(page.Rows) == 0 || len(page.Rows)%2 != 0) {
+			return zero, sessionlaunch.ErrHeld
+		}
+		// Native Prepare refuses a terminal failure even after a passive tail.
+		if services.holdLastTurnFailed && page.LastTurnFailed {
 			return zero, sessionlaunch.ErrHeld
 		}
 	}

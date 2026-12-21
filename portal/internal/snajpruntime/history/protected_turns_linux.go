@@ -21,30 +21,31 @@ type protectedTurnDecoder struct {
 	replies        map[string]bool
 	seed           protectedSeedIDs
 	finalTurn      string
+	lastTurnFailed bool
 	firstPeerInput bool
 	nextSeedBefore uint64
 }
 
-func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protectedPagingRequest, activityTurn string, tools []Row) ([]Row, uint64, uint64, *ProtectedFinalAnswer, error) {
+func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protectedPagingRequest, activityTurn string, tools []Row) ([]Row, uint64, uint64, *ProtectedFinalAnswer, bool, error) {
 	rows, err := readHelperRowsWithTools(fields["rows"], true, req.Final == 0)
 	if err != nil {
-		return nil, 0, 0, nil, err
+		return nil, 0, 0, nil, false, err
 	}
 	d := protectedTurnDecoder{request: req, bound: bound, rows: rows,
 		turns: make(map[string]bool), inputs: make(map[string]bool), replies: make(map[string]bool)}
 	proofs := json.NewDecoder(bytes.NewReader(fields["proofs"]))
 	if start, err := proofs.Token(); err != nil || start != json.Delim('[') {
-		return nil, 0, 0, nil, ErrSourceLost
+		return nil, 0, 0, nil, false, ErrSourceLost
 	}
 	groupLimit := MaxEntries
 	for count := 0; proofs.More(); count++ {
 		var raw json.RawMessage
 		if count == groupLimit || proofs.Decode(&raw) != nil {
-			return nil, 0, 0, nil, ErrSourceLost
+			return nil, 0, 0, nil, false, ErrSourceLost
 		}
 		group := readProtectedObject(raw, 11)
 		if !d.group(group) {
-			return nil, 0, 0, nil, ErrSourceLost
+			return nil, 0, 0, nil, false, ErrSourceLost
 		}
 		// Native counts the sequence-2 seed separately from local turn groups.
 		if count == 0 && req.forkRole != nil && group["fork"] != nil {
@@ -54,32 +55,32 @@ func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protect
 	allowEmpty := req.Before == 0 && req.Final == 0 && (req.Startup.Valid() || req.Live == 1)
 	if end, err := proofs.Token(); err != nil || end != json.Delim(']') ||
 		d.start == 0 && !allowEmpty || len(d.rows) != 0 {
-		return nil, 0, 0, nil, ErrSourceLost
+		return nil, 0, 0, nil, false, ErrSourceLost
 	}
 	var more bool
 	if req.Startup.Valid() && d.start != 0 && (!fields.read("more", &more) || !more && !d.firstPeerInput) {
-		return nil, 0, 0, nil, ErrSourceLost
+		return nil, 0, 0, nil, false, ErrSourceLost
 	}
 	var final *ProtectedFinalAnswer
 	if req.Final == 1 {
 		final, err = readProtectedFinalMarker(fields["final"], rows, fields["rows"])
 		if err != nil || final != nil && final.TurnID != d.finalTurn {
-			return nil, 0, 0, nil, ErrSourceLost
+			return nil, 0, 0, nil, false, ErrSourceLost
 		}
 	}
 	if len(tools) != 0 {
 		firstTool, _, _ := protectedTurnEventID(tools[0].ID)
 		if len(rows)+len(tools) > MaxEntries || firstTool <= d.end || firstTool <= req.floor() ||
 			firstTool <= req.Startup.Sequence || d.turns[activityTurn] {
-			return nil, 0, 0, nil, ErrSourceLost
+			return nil, 0, 0, nil, false, ErrSourceLost
 		}
 		rows = append(rows, tools...)
 	}
-	return rows, d.start, d.nextSeedBefore, final, nil
+	return rows, d.start, d.nextSeedBefore, final, d.lastTurnFailed, nil
 }
 
 func (d *protectedTurnDecoder) group(proof helperFields) bool {
-	d.finalTurn = ""
+	d.finalTurn, d.lastTurnFailed = "", false
 	switch {
 	case proof["fork"] != nil:
 		if d.start != 0 || d.request.Fork == (protectedFork{}) {
@@ -203,13 +204,15 @@ func (d *protectedTurnDecoder) turn(fields helperFields) bool {
 	default:
 		return false
 	}
-	if !d.bindItems(fields["items"], turn, status, leading, input, privateSHA, start, close.Sequence, outcome == "turn_completed") {
+	if !d.bindItems(fields["items"], turn, status, leading, input, privateSHA, start, close.Sequence, outcome == "turn_completed") ||
+		!d.advance(start, receipt.Sequence, close.End, receipt.End) {
 		return false
 	}
 	if outcome == "turn_completed" {
 		d.finalTurn = turn
 	}
-	return d.advance(start, receipt.Sequence, close.End, receipt.End)
+	d.lastTurnFailed = outcome == "turn_failed"
+	return true
 }
 
 func readProtectedTurnInput(raw json.RawMessage) (protectedInitial, string, bool) {
