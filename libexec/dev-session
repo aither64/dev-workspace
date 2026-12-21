@@ -4083,10 +4083,7 @@ module DevSession
           base_sha = if branch_exists?(repo, branch)
                        existing_branch_base(repo, branch, requested_base, default_branch)
                      else
-                       git_capture([
-                         'git', "--git-dir=#{repo}", 'rev-parse',
-                         requested_base || default_branch
-                       ]).strip
+                       resolve_commit(repo, requested_base || default_branch)
                      end
         end
 
