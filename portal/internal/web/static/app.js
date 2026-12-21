@@ -3333,6 +3333,8 @@
             anchor.kind === "future_turn_queued" && state.queue.has(anchor.sequence);
         };
         for (const row of inbox.rows(handedOff)) {
+          // A textless completion still belongs to the receipt ledger.
+          if (row.state === "sent" && !row.message && !row.dropping) continue;
           const label = deliveryAPI.label(row);
           const controls = row.droppable ? [{name: "Drop message", disabled: row.dropping || !inbox.canDrop(),
             run: () => { if (target === state) void inbox.drop(row.id); }}] : [];
