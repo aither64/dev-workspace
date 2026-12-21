@@ -11,6 +11,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
@@ -23,9 +24,13 @@ func TestSnajpagentOrdinaryAdmissionAfterEarlierOrdinary(t *testing.T) {
 		sequence   uint64
 		edit       func(*inputdelivery.ManagedAttempt)
 		gap        bool
+		earlier    bool
+		attached   bool
 		wantHeld   bool
 	}{
 		{name: "accepted", status: sessionview.Committed, generation: 7, sequence: 11},
+		{name: "newer plain candidate replaces prior claim", status: sessionview.Committed, generation: 7, sequence: 11, earlier: true},
+		{name: "newer attached candidate clears prior claim", status: sessionview.Committed, generation: 7, sequence: 11, earlier: true, attached: true, wantHeld: true},
 		{name: "refused", status: sessionview.Rejected, generation: 7},
 		{name: "discarded", status: sessionview.Discarded, generation: 7},
 		{name: "pending", status: sessionview.Pending, generation: 7, wantHeld: true},
@@ -66,6 +71,12 @@ func TestSnajpagentOrdinaryAdmissionAfterEarlierOrdinary(t *testing.T) {
 					key.ExternalID = fmt.Sprintf("00000000-0000-4000-8000-%012x", index)
 					intent.BrowserID, intent.Ordinary = key.ExternalID, ordinary
 					intent.Frontier = sessionview.DirectWatermark(frontier)
+					if tc.attached && generation == 8 {
+						intent.Files = &snajpagentDirectFiles{
+							PrivateInputSHA256: planDigest("private input"), CaptionSHA256: planDigest("caption"),
+							IDs: []string{"11111111-2222-4222-8222-123456789012"},
+						}
+					}
 					delivery := snajpagentDirectDelivery{key: key, intent: intent,
 						access: snajpagentDirectAccess{Owner: owner},
 						admission: SnajpagentReceiptAdmission{ExpectedReceiptID: lead.receipt.ReceiptID,
@@ -120,6 +131,9 @@ func TestSnajpagentOrdinaryAdmissionAfterEarlierOrdinary(t *testing.T) {
 				}
 				// Key order deliberately differs from controller order.
 				save(3, tc.generation, cut(10), tc.status, event, tc.sequence, true, tc.edit)
+				if tc.earlier {
+					save(0, 6, cut(5), sessionview.Committed, "input_received", 6, false, nil)
+				}
 				save(1, 8, cut(20), sessionview.Committed, "input_received", 21, false, nil)
 				last := uint64(9)
 				if tc.gap {
@@ -135,6 +149,7 @@ func TestSnajpagentOrdinaryAdmissionAfterEarlierOrdinary(t *testing.T) {
 				}
 				want := snajpagentOrdinaryAdmission{LastGeneration: last, ProofInput: snajpagentOrdinaryFailedDirect{
 					Sequence: 21, Predecessor: cut(20), WireSHA256: inputdelivery.ManagedTextSHA256(f.intent.Text),
+					RequestID: fmt.Sprintf("%032x", 1), InstanceID: owner.InstanceID,
 				}}
 				if err != nil || admission != want {
 					t.Fatalf("later Direct admission = %+v, %v; want %+v", admission, err, want)
@@ -257,6 +272,35 @@ func TestSnajpagentOrdinarySendKeepsActualAdmission(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestSnajpagentOrdinarySendLostFailureProofPrecedesReservation(t *testing.T) {
+	f := newSnajpagentDirectFixture(t)
+	f.intent.Ordinary = true
+	ctx := t.Context()
+	err := f.withManagedStore(ctx, true, func(transition *os.File, store *inputdelivery.ManagedStore) error {
+		access, issue, live := f.live(t, transition, nil)
+		issue.native.connect = func(context.Context, string, string, ownerlaunch.Owner, string) (*sessionview.Client, func(context.Context) error, error) {
+			t.Error("lost passive proof reached the native input connection")
+			return nil, nil, sessionlaunch.ErrHeld
+		}
+		calls := 0
+		issue.ordinary = func(context.Context, snajpagentDirectPin, *inputdelivery.ManagedStore) (snajpagentOrdinaryAdmission, error) {
+			calls++
+			return snajpagentOrdinaryAdmission{}, history.ErrProtectedCoverage
+		}
+		got, err := f.server.deliverSnajpagentDirect(ctx, f.intent, access, issue)
+		if calls != 1 || !errors.Is(err, history.ErrProtectedCoverage) || got.Outcome != backend.Unknown || live.connections != 0 {
+			t.Fatalf("lost proof did not hold before controller admission: %d calls, %+v, %v", calls, got, err)
+		}
+		if _, err := store.Load(ctx, f.key()); !errors.Is(err, inputdelivery.ErrNotFound) {
+			t.Fatalf("lost proof reserved a Send key: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

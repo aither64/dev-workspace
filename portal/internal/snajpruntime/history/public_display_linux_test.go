@@ -512,6 +512,35 @@ func fakePublicRoomDisplay(dotdir, session string) int {
 		return 2
 	}
 	for input.Scan() {
+		if scenario, ok := strings.CutPrefix(filepath.Base(dotdir), "failed-direct-"); ok {
+			fmt.Fprintln(log, input.Text())
+			var proof publicFailedDirectRequest
+			if json.Unmarshal(input.Bytes(), &proof) != nil {
+				return 2
+			}
+			if scenario == "hold" {
+				if output.Encode(map[string]any{"type": "coverage_hold", "reason": "unsupported", "rows": []Row{}}) != nil {
+					return 2
+				}
+				continue
+			}
+			failed := proof.Watermark.Sequence - 1
+			switch scenario {
+			case "crossed-request":
+				proof.FailedDirect.RequestID = strings.Repeat("e", 32)
+			case "crossed-instance":
+				proof.FailedDirect.InstanceID = strings.Repeat("e", 32)
+			case "stripped-pair":
+				proof.FailedDirect.RequestID, proof.FailedDirect.InstanceID = "", ""
+			case "no-room-for-receipt":
+				failed++
+			}
+			if output.Encode(map[string]any{"type": "protected_failed_direct", "session": session, "request": proof,
+				"page_watermark": proof.Watermark, "turn_id": strings.Repeat("f", 32), "failed_seq": failed}) != nil {
+				return 2
+			}
+			continue
+		}
 		var req publicDisplayRequest
 		if json.Unmarshal(input.Bytes(), &req) != nil || req.Through > req.Watermark.Sequence ||
 			setup.Room != nil && req.Through != req.Watermark.Sequence || req.Timing != 0 {

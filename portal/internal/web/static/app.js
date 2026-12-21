@@ -6321,7 +6321,10 @@
     const validTurnEntry = entry => {
       if (!entry || (entry.text !== undefined && typeof entry.text !== "string") ||
         !/^[0-9a-f]{32}$/.test(entry.turnId) ||
-        (entry.turnStatus !== undefined && !["completed", "interrupted"].includes(entry.turnStatus))) return false;
+        (entry.turnStatus !== undefined && !["completed", "interrupted", "failed"].includes(entry.turnStatus))) return false;
+      if (entry.turnStatus === "failed") {
+        return entry.kind === "tool" ? validToolEntry(entry) : firstInput(entry) && entry.attachments === undefined;
+      }
       if (!validHistoryAttachments(entry)) return false;
       switch (entry.kind) {
         case "userMessage":
