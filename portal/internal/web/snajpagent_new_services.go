@@ -51,7 +51,8 @@ type SnajpagentNewServices struct {
 	// understand retained durable Send intake before admitting any jobs.
 	DurableSend bool
 	// Member delivery is a separately qualified use of the plain Send store.
-	DurableMemberSend bool
+	DurableMemberSend   bool
+	durableMemberWriter *SnajpagentPairedWriter
 	// DurableMemberSendD requires separate qualification of original D
 	// startup peers. Plain lead Send and H member Send do not use it.
 	DurableMemberSendD                  bool
@@ -155,6 +156,21 @@ type SnajpagentNewServices struct {
 	readProviderCatalog func() (codexproviders.Catalog, error)
 }
 
+// EnableDurableMemberSend is called after the paired intake startup check.
+// On a longer selection, saved is the checked slot for the original H.
+func (services *SnajpagentNewServices) EnableDurableMemberSend(saved *SnajpagentPairedWriter) {
+	writer := saved
+	if writer == nil {
+		writer = services.PairedWriter
+	}
+	services.DurableMemberSend = services.DurableSend && writer != nil && writer.PackageRoot != "" &&
+		writer.OriginalH && writer.AllowsDirectReadmission
+	services.durableMemberWriter = nil
+	if services.DurableMemberSend {
+		services.durableMemberWriter = writer
+	}
+}
+
 func (services *SnajpagentNewServices) wholeForkWriter() *SnajpagentPairedWriter {
 	if services == nil {
 		return nil
@@ -170,6 +186,9 @@ type SnajpagentPairedWriter struct {
 	Check       func(context.Context) error
 	// AllowsDirectReadmission is qualified by the exact installed native writer.
 	AllowsDirectReadmission bool
+	// OriginalH attests the exact original native executable, independent of
+	// lead Direct readmission also granted to a later primary.
+	OriginalH bool
 	// DurableDirectSnapshotReady qualifies the original Direct writer for
 	// typed refusal retry and its positive native timer proof before issue.
 	DurableDirectSnapshotReady bool

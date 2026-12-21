@@ -35,7 +35,42 @@ import (
 
 func TestSnajpagentDurableMemberSend(t *testing.T) {
 	t.Run("H", func(t *testing.T) { testSnajpagentDurableMemberSend(t, false, "", "") })
+	t.Run("H saved beside N", func(t *testing.T) { testSnajpagentDurableMemberSend(t, false, "", "saved_h") })
 	t.Run("D", func(t *testing.T) { testSnajpagentDurableMemberSend(t, true, "", "") })
+}
+
+func TestSnajpagentDurableMemberWriterSelection(t *testing.T) {
+	h := &SnajpagentPairedWriter{PackageRoot: "/original-h", OriginalH: true, AllowsDirectReadmission: true}
+	n := &SnajpagentPairedWriter{PackageRoot: "/new-n", AllowsDirectReadmission: true}
+	d := &SnajpagentPairedWriter{PackageRoot: "/original-d", DurableDirectSnapshotReady: true}
+	b := &SnajpagentPairedWriter{PackageRoot: "/retained-b"}
+	unproved := &SnajpagentPairedWriter{PackageRoot: h.PackageRoot, OriginalH: true}
+	for _, tc := range []struct {
+		name           string
+		primary, saved *SnajpagentPairedWriter
+		enabled        bool
+		want           bool
+	}{
+		{"primary H", h, nil, true, true},
+		{"saved H", n, h, true, true},
+		{"stock H", h, nil, false, false},
+		{"unproved H", n, unproved, true, false},
+		{"N lead readmission", n, nil, true, false},
+		{"crossed saved slot", h, n, true, false},
+		{"D", d, nil, true, false},
+		{"retained B", b, nil, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			installed := SnajpagentNewServices{DurableSend: tc.enabled, PairedWriter: tc.primary,
+				PreviousPrimaryWriter: d, RetainedPairedWriter: b}
+			installed.EnableDurableMemberSend(tc.saved)
+			if installed.DurableMemberSend != tc.want || installed.qualifiedDurableMemberWriter(h.PackageRoot) != tc.want ||
+				installed.qualifiedDurableMemberWriter(n.PackageRoot) || installed.qualifiedDurableMemberWriter(d.PackageRoot) ||
+				installed.qualifiedDurableMemberWriter(b.PackageRoot) || installed.qualifiedDurableMemberWriter("") {
+				t.Fatal("member activation did not require the exact selected H slot")
+			}
+		})
+	}
 }
 
 func TestSnajpagentDurableMemberNoFrame(t *testing.T) {
@@ -63,6 +98,10 @@ func TestSnajpagentDurableMemberJoinedBrowser(t *testing.T) {
 
 func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto string) {
 	t.Helper()
+	savedH := veto == "saved_h"
+	if savedH {
+		veto = ""
+	}
 	app := t.TempDir()
 	if veto == "removed_replacement" {
 		app = "/nix/store/" + strings.Repeat("a", 32) + "-fixture"
@@ -71,9 +110,14 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 	s, ctx := f.server, t.Context()
 	installed := s.config.SnajpagentNew
 	installed.DurableSend = true
-	installed.DurableMemberSend = true
 	installed.PairedWriter.AllowsDirectReadmission = !originalD
+	installed.PairedWriter.OriginalH = !originalD
 	installed.PairedWriter.DurableDirectSnapshotReady = originalD
+	installed.EnableDurableMemberSend(nil)
+	if originalD {
+		// Keep the original D test-only adapter exercise separate from startup.
+		installed.DurableMemberSend = true
+	}
 	var operatorCalls int
 	operatorAllowed := true
 	installed.CheckOperator = func(ctx context.Context) error {
@@ -585,6 +629,48 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 			t.Fatal("restarted portal accepted the old member token")
 		}
 		token = tokenFor(member)
+		if savedH {
+			original := installed.PairedWriter
+			n := *original
+			n.OriginalH = false
+			otherH := *original
+			otherH.PackageRoot = t.TempDir()
+			// The fixture's locked package now stands for a primary N. H is
+			// still available as a different saved slot, so the global member
+			// gate is open and the writer check must refuse this context.
+			installed.PairedWriter = &n
+			installed.EnableDurableMemberSend(&otherH)
+			const heldID = "55555555-5555-4555-8555-555555555555"
+			if !installed.DurableMemberSend || !installed.allowsDirectReadmission(n.PackageRoot) || advertised() ||
+				call(seat, token, http.MethodGet, "", "", false).Code != http.StatusNotFound ||
+				call(seat, token, http.MethodPost, "", request(heldID, directHTTPText, firstCollection.Selection), false).Code != http.StatusNotFound {
+				t.Fatal("N lead readmission authorized member offer, lookup or POST")
+			}
+			if err := s.dispatchSnajpagentDurableHead(ctx, first); !errors.Is(err, sessionlaunch.ErrHeld) ||
+				host.members != 0 || host.rooms != 0 || enrollmentOpens != 0 || connections != 0 || f.pins.Load() != 0 {
+				t.Fatalf("N dispatched the saved member intake: %v", err)
+			}
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				row, err := store.LoadIntake(ctx, first.Key)
+				if err != nil || !reflect.DeepEqual(row, first) {
+					t.Fatal("N changed the original queued row")
+				}
+				key := first.Key
+				key.ID = heldID
+				if _, err := store.LoadIntake(ctx, key); !errors.Is(err, inputdelivery.ErrNotFound) {
+					t.Fatalf("N POST created a member row: %v", err)
+				}
+				return nil
+			})
+			n.PackageRoot = otherH.PackageRoot
+			// The short viewer fixture has no saved-primary routing field.
+			// Keep its existing writer lookup able to open the original H.
+			installed.PreviousPrimaryWriter = original
+			installed.EnableDurableMemberSend(original)
+			if !advertised() {
+				t.Fatal("the now-saved original H lost its member offer")
+			}
+		}
 		checkHTTP(call(seat, token, http.MethodGet, "/"+first.Key.ID, "", false),
 			http.StatusOK, backend.DeliveryQueued, first.Key.ID, firstCollection.Scope)
 		checkHTTP(call(seat, token, http.MethodPost, "", request(first.Key.ID, directHTTPText, firstCollection.Selection), false),

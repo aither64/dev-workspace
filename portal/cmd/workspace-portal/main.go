@@ -1151,6 +1151,7 @@ func serve(args []string) error {
 		// Startup opens and verifies the provisioned schema before enabling
 		// the dispatcher. It never invokes the explicit initializer.
 		snajpagentNew.DurableSend = true
+		snajpagentNew.EnableDurableMemberSend(nil)
 	}
 	installed, catalogErr := agentteams.LoadInstalled(options.packageRoot)
 	var monitorExecutable string
