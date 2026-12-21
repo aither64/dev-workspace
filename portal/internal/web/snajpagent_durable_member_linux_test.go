@@ -44,6 +44,10 @@ func TestSnajpagentDurableMemberNoFrame(t *testing.T) {
 	}
 }
 
+func TestSnajpagentDurableMemberReplacementInbox(t *testing.T) {
+	testSnajpagentDurableMemberSend(t, false, "", "replacement_inbox")
+}
+
 func TestSnajpagentDurableMemberReplacedThenRemoved(t *testing.T) {
 	testSnajpagentDurableMemberSend(t, false, "", "removed_replacement")
 }
@@ -436,6 +440,91 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 			t.Fatalf("member intake: %s %v", row.State, err)
 		}
 		return row
+	}
+	if veto == "replacement_inbox" {
+		seat := member.Selection.Address
+		other := roster.Members[1]
+		const currentReceiptID = "11111111-1111-4111-8111-111111111111"
+		currentInbox := collection(member)
+		currentReceipt := checkHTTP(call(seat, token, http.MethodDelete, "/"+currentReceiptID, "", false),
+			http.StatusOK, backend.DeliveryWithdrawn, currentReceiptID, currentInbox.Scope)
+		op, err := s.openSnajpagentDurableMemberRead(ctx, req, scope.Slug, seat, token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current := op.destination
+		if err := op.close(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// A replacement retains the logical seat but changes the execution
+		// owner. Seed the outgoing owner's rows behind a real Ready-member
+		// route for the current custody, without invoking lifecycle actions.
+		old := current
+		old.OwnerInstance = strings.Repeat("a", 32)
+		old.Handle.Generation = old.OwnerInstance
+		old.BindingRevision--
+		key := inputdelivery.ManagedIntakeKey{Session: roster.Scope(), Member: seat, Conversation: member.Incarnation}
+		const oldHeadID = "22222222-2222-4222-8222-222222222222"
+		var oldHead inputdelivery.ManagedIntake
+		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+			for i := range 101 {
+				key.ID = fmt.Sprintf("33333333-3333-4333-8333-%012x", i)
+				if _, err := store.DropIntake(ctx, key, old, context.Context.Err); err != nil {
+					return err
+				}
+			}
+			key.ID = oldHeadID
+			var err error
+			oldHead, err = store.AdmitIntake(ctx, key, old, inputdelivery.ManagedIntakeRequest{
+				Mode: inputdelivery.ManagedIntakeSend, Message: directHTTPText,
+				SelectionSHA256: snajpagentDurableSendSelection(old),
+			}, context.Context.Err)
+			return err
+		})
+		staleReceipt := "/33333333-3333-4333-8333-000000000000"
+		for _, suffix := range []string{staleReceipt, "/" + oldHeadID} {
+			if get := call(seat, token, http.MethodGet, suffix, "", false); get.Code != http.StatusForbidden {
+				t.Fatalf("replacement owner read stale item %s: %d", suffix, get.Code)
+			}
+			if drop := call(seat, token, http.MethodDelete, suffix, "", false); drop.Code != http.StatusConflict {
+				t.Fatalf("replacement owner dropped stale item %s: %d", suffix, drop.Code)
+			}
+		}
+		if call(seat, tokenFor(other), http.MethodGet, "", "", false).Code != http.StatusNotFound ||
+			call(seat, tokenFor(other), http.MethodPost, "", request(oldHeadID, directHTTPText, currentInbox.Selection), false).Code != http.StatusNotFound {
+			t.Fatal("crossed seat token reached the replacement collection or POST")
+		}
+		replacement := collection(member)
+		if replacement.Scope != currentInbox.Scope || replacement.Selection != currentInbox.Selection ||
+			!reflect.DeepEqual(replacement.Entries, []backend.DeliveryStatusV2{currentReceipt}) {
+			t.Fatal("the current receipt was displaced by obsolete terminal rows or the old FIFO head was disclosed")
+		}
+		newHead := rowFor(member, "44444444-4444-4444-8444-444444444444")
+		follower := rowFor(member, "55555555-5555-4555-8555-555555555555")
+		sibling := rowFor(other, newHead.Key.ID)
+		replacement = collection(member)
+		if len(replacement.Entries) != 3 || replacement.Entries[0] != currentReceipt ||
+			replacement.Entries[1].ClientUserMessageID != newHead.Key.ID || replacement.Entries[2].ClientUserMessageID != follower.Key.ID ||
+			replacement.Entries[1].Sequence >= replacement.Entries[2].Sequence || newHead.Destination != current ||
+			newHead.Head || follower.Head || !sibling.Head || sibling.Key.Member == newHead.Key.Member {
+			t.Fatal("replacement collection or enqueue changed FIFO order or crossed seats")
+		}
+		if crossed := collection(other); len(crossed.Entries) != 1 || crossed.Scope == replacement.Scope ||
+			crossed.Entries[0].Sequence != uint64(sibling.Sequence) {
+			t.Fatal("the sibling seat did not retain an independent inbox")
+		}
+		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+			got, err := store.LoadIntake(ctx, oldHead.Key)
+			if err != nil || !reflect.DeepEqual(got, oldHead) || !got.Head || got.Attempt != 0 ||
+				got.Sequence >= newHead.Sequence || newHead.Sequence >= follower.Sequence {
+				t.Fatalf("collection, enqueue or denied Drop changed the retained worker head: %v", err)
+			}
+			return nil
+		})
+		if host.inspects != 0 || host.members != 0 || host.rooms != 0 || connections != 0 || enrollmentOpens != 0 {
+			t.Fatal("replacement inbox reached native readiness or issued a frame")
+		}
+		return
 	}
 	if veto == "removed_replacement" {
 		first := rowFor(member, "11111111-1111-4111-8111-111111111111")
