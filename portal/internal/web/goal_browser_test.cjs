@@ -1078,14 +1078,14 @@ test("protected Settings and goal placement matches the session workflow", {skip
         await page.clock.fastForward(35_000);
       };
       let finishFirstObjective;
-      let objectiveFailures = 0, denyObjective = false, staleObjective = false;
-      let optionalFieldReply, replyToGoalMutation, replyToGoalPage, replyToObjective;
-      let unauthorizedObjective = "", respondToUnauthorizedObjective;
+      let objectiveFailures = 0, replyToGoalMutation, replyToWait, replyToObjective;
       let directoryFailures = 0, goalScope = "goal-revision", nextGoalPage = null;
       let idle = false, auto = false, working = true, selection = {revision: "settings-revision", providerId: "pool", inherited: false,
         defaultProviderId: "", model: "primary-model", reasoningEffort: "high", choices: [{id: "pool", label: "Gateway"}]};
       const currentObjective = "Verify the fixture <img src=x>", otherObjective = "Check retained work";
       const archivedObjective = "Review the completed fixture";
+      const firstBlocker = "Waiting for the first fixture review", firstWait = "first operator";
+      const secondBlocker = "Waiting for fixture review", secondWait = "operator";
       const first = {id: goalID, status: "active", revision: "1", locked: false, turns: "0", parent: null, replacedBy: null,
         accounting: {tokenBudget: null, tokensUsed: null, activeMs: "42999"}};
       const second = {...first, id: secondID, status: "blocked", parent: goalID,
@@ -1139,11 +1139,19 @@ test("protected Settings and goal placement matches the session workflow", {skip
               const {scope, id, field} = Object.fromEntries(url.searchParams);
               assert.equal(scope, goalScope);
               if (field !== "objective") {
-                assert.equal(id, secondID);
+                assert.ok([goalID, secondID].includes(id));
                 assert.ok(["blocker", "wait_for"].includes(field));
-                if (optionalFieldReply) return optionalFieldReply(route, {scope, id, field});
-                const value = field === "blocker" ? "Waiting for fixture review" : "operator";
+                if (field === "wait_for" && replyToWait && id === (rows.length === 2 ? goalID : secondID)) {
+                  return replyToWait(route, {scope, id, field});
+                }
+                const value = field === "blocker" ? id === goalID ? firstBlocker : secondBlocker :
+                  id === goalID ? firstWait : secondWait;
                 return route.fulfill({json: {scope, id, field, value}});
+              }
+              if (replyToObjective && id === secondID) {
+                const reply = replyToObjective;
+                replyToObjective = undefined;
+                return reply(route, {scope, id, field});
               }
               if (id === goalID && !finishFirstObjective) {
                 await new Promise(resolve => { finishFirstObjective = resolve; });
@@ -1151,31 +1159,19 @@ test("protected Settings and goal placement matches the session workflow", {skip
                 return;
               }
               assert.ok(nextGoalPage !== null || [goalID, secondID, archivedID].includes(id));
-              if (id === unauthorizedObjective) {
-                await new Promise(resolve => { respondToUnauthorizedObjective = resolve; });
-                return route.fulfill({status: 401, json: {error: "Hidden diagnostic"}});
-              }
-              if (denyObjective) return route.fulfill({status: 403, json: {error: "Hidden diagnostic"}});
-              if (staleObjective) {
-                staleObjective = false;
-                goalScope = "changed-goal-directory";
-                rows.reverse();
-                return route.fulfill({status: 409, json: {code: "goal_stale"}});
-              }
               if (objectiveFailures > 0) {
                 objectiveFailures--;
                 return route.fulfill({status: 503, json: {code: "goal_unavailable", error: "Hidden diagnostic"}});
               }
               const value = id === goalID ? currentObjective : id === secondID ? otherObjective : archivedObjective;
-              if (replyToObjective) return replyToObjective(route, {scope, id, field, value});
               return route.fulfill({json: {scope, id, field, value}});
             }
             if (directoryFailures > 0) {
               directoryFailures--;
               return route.fulfill({status: 503, json: {code: "goal_unavailable"}});
             }
-            if (replyToGoalPage) return replyToGoalPage(route);
-            return route.fulfill({json: {scope: goalScope, goals: rows, next: nextGoalPage}});
+            const pageGoals = url.searchParams.has("accounting") ? rows : rows.map(({accounting, ...row}) => row);
+            return route.fulfill({json: {scope: goalScope, goals: pageGoals, next: nextGoalPage}});
           default:
             return route.fulfill({status: 409, json: {error: "Fixture observation unavailable"}});
         }
@@ -1223,456 +1219,302 @@ test("protected Settings and goal placement matches the session workflow", {skip
       assert.deepEqual(policyChanges, [{enabled: true, expectedEnabled: false, expectedPending: false}]);
       await page.locator("#session-tab-codex").click();
       assert.deepEqual(reads, []);
-      await page.locator("#message-form #goal-strip").click();
+      const strip = page.locator("#message-form #goal-strip");
       const goalDialog = page.getByRole("dialog", {name: "Goals"});
-      const objective = page.locator("#goal-objective");
-      const saved = goalDialog.locator(".codex-saved-goals");
-      const savedToggle = saved.locator("summary");
-      const blockedToggle = goalDialog.locator(".codex-goal-field summary");
-      const readIDs = start => reads.slice(start).map(query => query.get("id"));
+      const entry = goalDialog.locator(".codex-goal-entry");
+      const objective = entry.locator("p.goal-text");
+      const closeGoals = goalDialog.locator("#goal-close");
       const goalStatus = goalDialog.locator("#goal-status");
-      await expect(goalDialog.getByRole("combobox", {name: "Goal", exact: true})).toHaveCount(0);
-      await expect(goalDialog.getByRole("button", {name: "Show field", includeHidden: true})).toHaveCount(0);
-      await expect(goalDialog.getByText("Goal fields", {exact: true})).toHaveCount(0);
-      await expect(saved).toBeHidden();
-      await expect(goalDialog.locator("#goal-details").locator("dd")).toHaveText([
-        "Active", "Token usage unknown", "No goal token budget", "42 seconds", "", "",
+      const action = name => entry.getByRole("button", {name, exact: true});
+      const draft = goalDialog.locator("#goal-draft"), save = goalDialog.locator("#goal-save");
+      const form = goalDialog.locator("#goal-edit-form");
+      const cancel = goalDialog.locator("#goal-edit-cancel"), idleHint = goalDialog.locator("#goal-idle-hint");
+      const idleMessage = "Wait for the current turn to finish before changing the goal.";
+      const bothBlocked = [{...second, id: goalID, parent: null}, second];
+      const expectBothFields = async () => {
+        await expect(objective).toHaveText([currentObjective, otherObjective]);
+        await expect(entry.first().getByText(firstBlocker, {exact: true})).toBeVisible();
+        await expect(entry.first().getByText(firstWait, {exact: true})).toBeVisible();
+        await expect(entry.last().getByText(secondBlocker, {exact: true})).toBeVisible();
+        await expect(entry.last().getByText(secondWait, {exact: true})).toBeVisible();
+      };
+      await strip.click();
+      await expect(entry).toHaveCount(1);
+      await expect(entry.locator("dd:visible")).toHaveText([
+        "Active", "Token usage unknown", "No goal token budget", "42 seconds",
       ]);
-      await expect.poll(() => reads.length).toBe(2);
       await expect(objective).toHaveText("Loading objective…");
+      await expect.poll(() => reads.length).toBe(2);
       assert.deepEqual(Object.fromEntries(reads[0]), {view: "directory", accounting: "true"});
       assert.equal(reads[1].get("id"), goalID);
+      await expect(entry.getByRole("heading", {name: "Goal 1"})).toBeVisible();
+      await expect(goalDialog.getByRole("combobox", {name: "Goal", exact: true})).toHaveCount(0);
       finishFirstObjective();
       await expect(objective).toHaveText(currentObjective);
       await expect(objective.locator("img")).toHaveCount(0);
       await hide();
       await expect(goalDialog).toBeHidden();
-      await expect(objective).toHaveText("");
-      rows = [{...first, id: archivedID, status: "completed"}, {...second, parent: null}];
+      await expect(goalDialog.getByText(currentObjective, {exact: true})).toHaveCount(0);
       await show();
-      const beforeBlockedSibling = reads.length;
-      await page.locator("#message-form #goal-strip").click();
-      await expect(objective).toHaveText(otherObjective);
-      await expect(savedToggle).toBeVisible();
-      await expect(blockedToggle).toBeVisible();
-      await expect(saved.getByRole("button", {name: archivedObjective, exact: true})).toBeHidden();
-      await expect(goalDialog.getByRole("button", {name: "Blocker", exact: true})).toBeHidden();
-      assert.deepEqual(readIDs(beforeBlockedSibling), [null, secondID]);
-      assert.equal(await goalDialog.locator(".dialog-actions:visible").count(), 1);
-      if (process.env.PORTAL_GOAL_SCREENSHOTS) await goalDialog.screenshot({
-        path: path.join(process.env.PORTAL_GOAL_SCREENSHOTS, `blocked-sibling-${width}.png`), animations: "disabled",
-      });
-      await savedToggle.click();
-      await expect(saved.getByRole("button", {name: archivedObjective, exact: true})).toBeVisible();
-      await expect(saved.getByText("Complete", {exact: true})).toBeVisible();
-      assert.deepEqual(readIDs(beforeBlockedSibling), [null, secondID, archivedID]);
-      await page.locator("#goal-close").click();
-      rows = [{...second, parent: null}];
-      objectiveFailures = 1;
-      const beforeSoleBlocked = reads.length;
-      await page.locator("#message-form #goal-strip").click();
-      await expect(objective).toHaveText(otherObjective);
-      await expect(saved).toBeHidden();
-      assert.equal(await goalDialog.locator(".dialog-actions:visible").count(), 1);
-      assert.deepEqual(reads.slice(beforeSoleBlocked).map(query => query.get("id")),
-        [null, secondID, secondID]);
-      if (process.env.PORTAL_GOAL_SCREENSHOTS) await goalDialog.screenshot({
-        path: path.join(process.env.PORTAL_GOAL_SCREENSHOTS, `sole-blocked-${width}.png`), animations: "disabled",
-      });
-      await page.locator("#goal-close").click();
 
-      rows = [{...second, id: archivedID, status: "completed", parent: null}];
-      const beforeHistorical = reads.length;
-      await page.locator("#message-form #goal-strip").click();
-      await expect(objective).toHaveText(archivedObjective);
-      await expect(goalDialog.locator("#goal-state")).toHaveText("Complete");
-      await expect(saved).toBeHidden();
-      await expect(goalDialog.locator("#goal-resume")).toBeHidden();
-      assert.deepEqual(readIDs(beforeHistorical), [null, archivedID]);
-      await page.locator("#goal-close").click();
-
-      rows = [{...second, id: archivedID, status: "completed", parent: null},
-        {...second, status: "active"}, first];
-      const beforeMultiple = reads.length;
-      await page.locator("#message-form #goal-strip").click();
-      await expect(saved.getByRole("button", {name: currentObjective, exact: true})).toBeVisible();
-      await expect(saved.getByRole("button", {name: otherObjective, exact: true})).toBeVisible();
-      await expect(saved.getByRole("button", {name: archivedObjective, exact: true})).toBeVisible();
-      await expect(goalStatus).toBeHidden();
-      await expect(objective).toBeHidden();
-      await expect(goalDialog.locator("#goal-pause")).toBeHidden();
-      assert.deepEqual(reads.slice(beforeMultiple).map(query => query.get("id")),
-        [null, secondID, goalID, archivedID]);
-      await saved.getByRole("button", {name: otherObjective, exact: true}).click();
-      await expect(objective).toHaveText(otherObjective);
-      await expect(saved.getByRole("button", {name: currentObjective, exact: true})).toBeVisible();
-      await expect(saved.getByRole("button", {name: otherObjective, exact: true})).toBeHidden();
-      await expect(goalDialog.locator("#goal-pause")).toBeVisible();
-      await expect(goalDialog.locator("#goal-pause")).toBeEnabled();
-      assert.deepEqual(goals, []);
-      await page.locator("#goal-close").click();
-
+      // Keep finished rows behind the existing history affordance, without
+      // issuing their field requests or scanning a later page on open.
       rows = [first, ...Array.from({length: 63}, (_, index) => ({
-        ...second, id: (index + 2).toString(16).padStart(32, "0"), status: "completed", parent: null,
+        ...first, id: (index + 3).toString(16).padStart(32, "0"), status: "completed",
       }))];
       nextGoalPage = "more-goals";
-      const beforeIncomplete = reads.length;
-      await page.locator("#message-form #goal-strip").click();
-      await expect(objective).toBeHidden();
-      await expect(saved.getByRole("button", {name: currentObjective, exact: true})).toBeVisible();
-      await expect(saved.getByRole("button", {name: "Next", exact: true})).toBeVisible();
-      assert.equal(reads.slice(beforeIncomplete).some(query => query.has("cursor")), false);
-      await page.locator("#goal-close").click();
+      const beforePage = reads.length;
+      await strip.click();
+      await expect(goalDialog.getByText(currentObjective, {exact: true})).toBeVisible();
+      await expect(goalDialog.getByText(archivedObjective, {exact: true})).toHaveCount(0);
+      await expect(goalDialog.getByText("Goal history", {exact: true})).toBeVisible();
+      await expect(goalDialog.getByRole("button", {name: "Next", exact: true})).toBeVisible();
+      assert.deepEqual(reads.slice(beforePage).map(query => query.get("id")), [null, goalID]);
+      assert.equal(reads.slice(beforePage).some(query => query.has("cursor")), false);
+      await closeGoals.click();
+
+      rows = [second];
       nextGoalPage = null;
-
-      rows = [second, first];
-      const beforeCurrent = reads.length;
-      await page.locator("#message-form #goal-strip").click();
-      await expect(objective).toHaveText(currentObjective);
-      assert.deepEqual(readIDs(beforeCurrent), [null, goalID]);
-      await savedToggle.click();
-      await expect(saved.getByRole("button", {name: otherObjective, exact: true})).toBeVisible();
-      await saved.getByRole("button", {name: otherObjective, exact: true}).click();
+      await strip.click();
       await expect(objective).toHaveText(otherObjective);
-      await expect(saved.getByRole("button", {name: currentObjective, exact: true})).toBeVisible();
-      assert.deepEqual(reads.slice(beforeCurrent).map(query => query.get("id")), [null, goalID, secondID]);
-      await expect(goalDialog.locator("#goal-details").locator("dd")).toHaveText([
-        "Blocked", "0 tokens used", "120,000 tokens", "0 seconds", currentObjective, "",
-      ]);
-      await expect(goalDialog).not.toContainText(goalID);
-      await expect(goalDialog).not.toContainText(secondID);
-      const blocker = goalDialog.getByRole("button", {name: "Blocker", exact: true});
-      const waiting = goalDialog.getByRole("button", {name: "Waiting for", exact: true});
-      const reloadGoals = goalDialog.getByRole("button", {name: "Reload goals", exact: true, includeHidden: true});
-      await expect(reloadGoals).toHaveCount(0);
-      await blockedToggle.click();
-      const closeGoals = goalDialog.locator("#goal-close");
-      const fieldValue = page.locator("#goal-dialog .codex-goal-field details > p.goal-text");
-      const heldField = async (control, field, response = ({scope, id, field}) => ({
-        json: {scope, id, field, value: "Late fixture value"},
-      }), refresh = false) => {
-        if (!await control.isVisible()) await blockedToggle.click();
-        const before = reads.length, release = Promise.withResolvers(), finished = Promise.withResolvers();
-        optionalFieldReply = async (route, selection) => {
-          await release.promise;
-          try { await route.fulfill(response(selection)); }
-          catch (error) { finished.resolve(error); return; }
-          finished.resolve(null);
-        };
-        await control.click();
-        await expect(goalStatus).toHaveText("Loading field…");
-        const requested = {view: "directory", scope: goalScope, id: secondID, field};
-        await expect.poll(() => reads.slice(before).map(query => Object.fromEntries(query))).toEqual([requested]);
-        await expect(objective).toHaveText(otherObjective);
-        await expect(fieldValue).toBeHidden();
-        await page.clock.runFor(250);
-        await expect(goalStatus).toHaveText("Loading field…");
-        return async ({interrupted = false} = {}) => {
-          release.resolve();
-          const error = await finished.promise;
-          if (!interrupted && error) throw error;
-          optionalFieldReply = undefined;
-          await page.clock.runFor(250);
-          const observed = reads.slice(before).map(query => Object.fromEntries(query));
-          assert.deepEqual(refresh ? observed.slice(0, 1) : observed, [requested]);
-        };
-      };
-      for (const [control, field, makeReply, feedback, text] of [
-        [blocker, "blocker", proof => ({json: {...proof, value: "Waiting for fixture review"}}), "", "Waiting for fixture review"],
-        [waiting, "wait_for", proof => ({json: {...proof, value: null}}), "No value."],
-        [waiting, "wait_for", proof => ({json: {...proof, value: "operator"}}), "", "operator"],
-        [blocker, "blocker", () => ({status: 503, json: {code: "goal_unavailable"}}), "Couldn’t load the goal field."],
-        [blocker, "blocker", proof => ({json: proof}), "Couldn’t load the goal field."],
-        [waiting, "wait_for", proof => ({json: {...proof, scope: "foreign-page", value: "Crossed fixture value"}}), "Couldn’t load the goal field."],
-      ]) {
-        const finish = await heldField(control, field, makeReply);
-        await finish();
-        await expect(goalStatus).toHaveText(feedback);
-        if (text) {
-          await expect(fieldValue).toHaveText(text);
-          await expect(fieldValue).toBeVisible();
-        } else await expect(fieldValue).toBeHidden();
-        await expect(objective).toHaveText(otherObjective);
-        await expect(goalDialog).not.toContainText("Crossed fixture value");
-      }
-      const finishSwitchedField = await heldField(blocker, "blocker");
-      await saved.getByRole("button", {name: currentObjective, exact: true}).click();
-      await expect(objective).toHaveText(currentObjective);
-      await finishSwitchedField({interrupted: true});
-      await expect(fieldValue).toBeHidden();
-      await expect(goalStatus).toBeHidden();
-      await saved.getByRole("button", {name: otherObjective, exact: true}).click();
-      await expect(objective).toHaveText(otherObjective);
-
-      const [set, edit, resume, clear, save, pause] = ["set", "edit", "resume", "clear", "save", "pause"]
-        .map(action => goalDialog.locator(`#goal-${action}`));
-      const hint = goalDialog.locator("#goal-idle-hint");
-      await expect(page.locator("#codex-work")).toBeVisible();
-      await expect(page.locator("#codex-work-label")).toHaveText("Working");
-      await expect(hint).toHaveText("The conversation is still running. You can resume this goal when it finishes.");
-      await expect(hint).toBeVisible();
-      await expect(set).toBeHidden();
-      for (const control of [edit, resume, clear]) {
-        await expect(control).toBeDisabled();
-        await control.dispatchEvent("click");
-      }
-      await expect(goalDialog.locator("#goal-edit-form")).toBeHidden();
+      await expect(entry.getByText("Waiting for fixture review", {exact: true})).toBeVisible();
+      await expect(entry.getByText("operator", {exact: true})).toBeVisible();
+      await expect(action("Resume")).toBeDisabled();
+      await expect(action("Edit")).toBeDisabled();
+      await expect(action("Clear")).toBeDisabled();
+      await action("Resume").dispatchEvent("click");
+      await action("Edit").dispatchEvent("click");
+      await expect(form).toBeHidden();
       assert.deepEqual(goals, []);
-      await expect(goalDialog.locator("#goal-close")).toBeEnabled();
 
       working = false;
       await advanceActivity();
-      for (const control of [edit, resume, clear]) await expect(control).toBeEnabled();
-      await expect(hint).toBeHidden();
-      objectiveFailures = 1;
-      await edit.click();
-      await expect(goalStatus).toHaveText("Couldn’t load the objective for editing.");
-      await expect(goalDialog.locator("#goal-edit-form")).toBeHidden();
-      await expect(objective).toHaveText(otherObjective);
-      await edit.click();
-      const draft = goalDialog.locator("#goal-draft");
-      await draft.fill("Unsaved fixture draft");
-      await expect(save).toBeEnabled();
-      working = true;
-      await advanceActivity();
-      await expect(save).toBeDisabled();
-      await save.press("Enter");
-      await goalDialog.locator("#goal-edit-form").evaluate(form => form.requestSubmit());
-      await expect(draft).toHaveValue("Unsaved fixture draft");
-      assert.deepEqual(goals, []);
-      await goalDialog.locator("#goal-edit-cancel").click();
-
-      await saved.getByRole("button", {name: currentObjective, exact: true}).click();
-      await expect(objective).toHaveText(currentObjective);
-      await expect(pause).toBeEnabled();
-      await savedToggle.click();
-      working = false;
-      await advanceActivity();
-      const beforePause = reads.length;
-      await pause.click();
-      await expect(goalDialog.locator("#goal-state")).toHaveText("Paused");
-      await expect(objective).toHaveText(currentObjective);
-      await expect(resume).toBeEnabled();
-      assert.deepEqual(readIDs(beforePause), [null, goalID]);
-      assert.deepEqual(goals, [{action: "pause", id: goalID, scope: "goal-revision"}]);
-
-      // Hold each response independently so the receipt and actual status
-      // must paint before the following read completes.
-      const write = Promise.withResolvers(), readback = Promise.withResolvers(), fieldRead = Promise.withResolvers();
-      replyToGoalMutation = async (route, {id}) => {
-        await write.promise;
-        goalScope = "goal-after-resume";
-        rows = rows.map(row => row.id === id ? {...row, status: "active"} : row);
-        return route.fulfill({json: {id, scope: goalScope}});
-      };
-      replyToGoalPage = async route => {
-        await readback.promise;
-        return route.fulfill({json: {scope: goalScope, goals: rows, next: null}});
-      };
-      replyToObjective = async (route, {scope, id, field, value}) => {
-        await fieldRead.promise;
-        return route.fulfill({json: {scope, id, field, value}});
-      };
-      const beforeResume = reads.length;
-      await resume.focus();
-      await page.keyboard.press("Enter");
-      await expect.poll(() => goals.length).toBe(2);
-      await expect(resume).toBeDisabled();
-      await resume.dispatchEvent("click");
-      await expect(objective).toHaveText(currentObjective);
-      await expect(goalDialog.locator("#goal-state")).toHaveText("Paused");
-      await expect(goalStatus).not.toContainText("Goal resumed.");
-      write.resolve();
-      await expect.poll(() => reads.length).toBe(beforeResume + 1);
-      await expect(objective).toHaveText(currentObjective);
-      await expect(goalStatus).toHaveText("Resume accepted. Checking the goal’s status…");
-      await expect(goalDialog.locator("#goal-details")).toBeHidden();
-      await expect(resume).toBeDisabled();
-      readback.resolve();
-      await expect(goalStatus).toHaveText("Goal resumed.");
-      await expect(goalDialog.locator("#goal-state")).toHaveText("Active");
-      await expect(objective).toHaveText(currentObjective);
-      await expect(pause).toBeDisabled();
-      fieldRead.resolve();
-      await expect(pause).toBeEnabled();
-      await expect(goalDialog.locator("#goal-title")).toBeFocused();
-      assert.deepEqual(readIDs(beforeResume), [null, goalID]);
-      assert.deepEqual(goals.at(-1), {action: "resume", id: goalID, scope: "goal-after-pause"});
-      assert.equal(goals.length, 2);
-      replyToGoalMutation = replyToGoalPage = replyToObjective = undefined;
-      await expect(reloadGoals).toHaveCount(0);
-
-      await closeGoals.click();
-      rows = [{...first, status: "paused"}];
-      await page.locator("#message-form #goal-strip").click();
-      await expect(objective).toHaveText(currentObjective);
-      await expect(resume).toBeEnabled();
-      const beforeLimited = reads.length;
-      replyToGoalMutation = (route, {id}) => {
-        goalScope = "goal-stays-limited";
-        rows = [{...first, status: "budget_limited"}];
-        return route.fulfill({json: {id, scope: goalScope}});
-      };
-      await resume.click();
-      await expect(goalStatus).toHaveText("Goal budget reached");
-      await expect(goalDialog.locator("#goal-state")).toHaveText("Goal budget reached");
-      await expect(objective).toHaveText(currentObjective);
-      await expect(resume).toBeEnabled();
-      assert.deepEqual(readIDs(beforeLimited), [null, goalID]);
-
-      await closeGoals.click();
-      rows = [{...first, status: "paused"}];
-      await page.locator("#message-form #goal-strip").click();
-      await expect(objective).toHaveText(currentObjective);
-      await expect(resume).toBeEnabled();
-      // Lose the response after an external replacement. Read back once and
-      // require an explicit choice before acting on the new goal.
-      const beforeLost = reads.length;
-      replyToGoalMutation = async route => {
-        goalScope = "new-goal-after-lost-reply";
-        rows = [{...second, parent: null}];
-        return route.abort("connectionreset");
-      };
-      await resume.click();
-      await expect(goalStatus).toHaveText("Couldn’t confirm the Resume request.");
-      await expect(objective).toBeHidden();
-      await expect(resume).toBeHidden();
-      await expect(saved.getByRole("button", {name: otherObjective, exact: true})).toBeVisible();
-      assert.deepEqual(readIDs(beforeLost), [null, secondID]);
-      assert.deepEqual(goals.at(-1), {action: "resume", id: goalID, scope: "goal-stays-limited"});
-      assert.equal(goals.length, 4);
-      await saved.getByRole("button", {name: otherObjective, exact: true}).click();
-      await expect(objective).toHaveText(otherObjective);
-      await expect(resume).toBeEnabled();
+      await expect(action("Resume")).toBeEnabled();
+      // A stale local observation can permit the button while the server
+      // still knows the lead is busy. One POST, one refusal and no replay.
+      const refusedScope = goalScope;
+      replyToGoalMutation = route => route.fulfill({status: 409, json: {code: "goal_busy"}});
+      await action("Resume").click();
+      await expect(goalStatus).toContainText("Wait for the current turn");
+      await expect(entry.getByText("Blocked", {exact: true})).toBeVisible();
+      assert.deepEqual(goals, [{action: "resume", id: secondID, scope: refusedScope}]);
       replyToGoalMutation = undefined;
 
-      await edit.click();
+      await expect(action("Edit")).toBeEnabled();
+      objectiveFailures = 1;
+      await action("Edit").click();
+      await expect(goalStatus).toHaveText("Couldn’t load the objective for editing.");
+      await expect(form).toBeHidden();
+      await action("Edit").click();
       await draft.fill("Keep this fixture draft");
       await goalDialog.locator("#goal-budget-mode").selectOption("custom");
       const draftBudget = goalDialog.locator("#goal-budget-draft");
       await draftBudget.fill("140000");
+      await expect(save).toBeEnabled();
+      assert.equal(await save.evaluate(button => {
+        const dialog = button.closest("dialog");
+        const scrollport = dialog.querySelector(".codex-goal-scrollport");
+        return button.form === dialog.querySelector("#goal-edit-form") &&
+          scrollport.contains(button.form) && !scrollport.contains(button) &&
+          scrollport.getBoundingClientRect().bottom <= button.parentElement.getBoundingClientRect().top + 1;
+      }), true);
+
+      working = true;
+      await advanceActivity();
+      await expect(save).toBeDisabled();
+      await form.evaluate(form => form.requestSubmit());
+      await expect(draft).toHaveValue("Keep this fixture draft");
+      assert.equal(goals.length, 1);
+      working = false;
+      await advanceActivity();
+      await expect(save).toBeEnabled();
+      await expect(idleHint).toBeHidden();
+
       const editScope = goalScope, beforeEdit = reads.length;
       replyToGoalMutation = route => {
         goalScope = "new-edit-base";
+        rows = bothBlocked;
         directoryFailures = 2;
         return route.fulfill({status: 409, json: {code: "goal_stale"}});
       };
       await save.click();
       await expect(goalStatus).toContainText("changed");
-      await expect(edit).toBeEnabled();
       await expect(draft).toHaveValue("Keep this fixture draft");
       await expect(draftBudget).toHaveValue("140000");
       await expect(save).toBeDisabled();
-      await goalDialog.locator("#goal-edit-form").evaluate(form => form.requestSubmit());
-      assert.equal(goals.length, 5);
-      assert.deepEqual(readIDs(beforeEdit), [null, null]);
+      await form.evaluate(form => form.requestSubmit());
+      assert.equal(goals.length, 2);
+      assert.deepEqual(reads.slice(beforeEdit).map(query => query.get("id")), [null, null]);
       assert.deepEqual(goals.at(-1), {
         action: "edit", id: secondID, scope: editScope, objective: "Keep this fixture draft", tokenBudget: 140000,
       });
-      // Use Edit to check the same goal again. One typed failure can be
-      // retried, but Save needs the new page and the separately proved base.
-      const beforeEditRecovery = reads.length;
-      directoryFailures = 1;
-      await edit.click();
-      await expect(save).toBeEnabled();
-      await expect(draft).toHaveValue("Keep this fixture draft");
-      await expect(draftBudget).toHaveValue("140000");
-      assert.deepEqual(readIDs(beforeEditRecovery), [null, null, secondID]);
-      assert.deepEqual(Object.fromEntries(reads.at(-1)), {view: "directory", scope: goalScope, id: secondID, field: "objective"});
-      assert.equal(goals.length, 5);
-      await closeGoals.click();
-      await page.locator("#message-form #goal-strip").click();
-      await expect(draft).toHaveValue("Keep this fixture draft");
-      await expect(draftBudget).toHaveValue("140000");
-      await expect(edit).toBeEnabled();
-      await expect(save).toBeDisabled();
-      await goalDialog.locator("#goal-edit-cancel").click();
-      await expect(draft).toHaveValue("");
+      // Retry the same draft after the automatic refresh failed. Optional
+      // reads must resume after the exact Edit GET settles or is cancelled.
+      let retryProof, retryFinished = false;
+      const retryRelease = Promise.withResolvers();
+      replyToObjective = async (route, proof) => {
+        retryProof = proof;
+        const value = await retryRelease.promise;
+        await route.fulfill({json: {...proof, value}}).catch(() => {});
+        retryFinished = true;
+      };
+      const beforeRetry = reads.length;
+      try {
+        await action("Edit").click();
+        await expect.poll(() => reads.length).toBe(beforeRetry + 2);
+        await expect.poll(() => retryProof).toEqual({scope: "new-edit-base", id: secondID, field: "objective"});
+        await expect(goalStatus).toHaveText("Loading field…");
+        await expect(draft).toHaveValue("Keep this fixture draft");
+        await expect(draftBudget).toHaveValue("140000");
+        await expect(save).toBeDisabled();
+        if (width === 1100) {
+          retryRelease.resolve(otherObjective);
+          await expect(save).toBeEnabled();
+          await expect(draft).toHaveValue("Keep this fixture draft");
+          await expect(draftBudget).toHaveValue("140000");
+          await cancel.click();
+        } else {
+          await cancel.tap();
+          retryRelease.resolve("Cancelled retry must not paint");
+        }
+        await expect(form).toBeHidden();
+        await entry.last().getByRole("heading").scrollIntoViewIfNeeded();
+        await expectBothFields();
+        await expect.poll(() => retryFinished).toBe(true);
+        await expect(draft).toHaveValue("");
+        await expect(goalDialog.getByText("Cancelled retry must not paint", {exact: true})).toHaveCount(0);
+        const freshReads = reads.slice(beforeRetry);
+        assert.equal(freshReads.filter(query => !query.has("field")).length, 1);
+        assert.equal(freshReads.length, width === 1100 ? 7 : 8);
+        assert.ok(freshReads.slice(1).every(query => query.get("scope") === "new-edit-base"));
+        assert.equal(goals.length, 2);
+      } finally {
+        retryRelease.resolve(otherObjective);
+      }
       replyToGoalMutation = undefined;
 
+      // A stale sibling field must still invalidate a held ordinary Edit.
       await closeGoals.click();
-      rows = [first, second];
-      const oldEditScope = goalScope;
-      await page.locator("#message-form #goal-strip").click();
-      await expect(objective).toHaveText(currentObjective);
-      await expect(edit).toBeEnabled();
-
-      // A stale sibling reply invalidates the directory while Edit's separate
-      // objective request is still in flight. Its delayed old proof cannot
-      // install an edit base, even after the refresh of the same selected ID.
-      const siblingHeld = Promise.withResolvers(), editHeld = Promise.withResolvers();
-      const releaseSibling = Promise.withResolvers(), releaseEdit = Promise.withResolvers();
-      const lateEditFinished = Promise.withResolvers();
-      replyToObjective = async (route, proof) => {
-        if (proof.scope !== oldEditScope) return route.fulfill({json: proof});
-        if (proof.id === secondID) {
-          siblingHeld.resolve();
-          await releaseSibling.promise;
-          goalScope = "new-sibling-revision";
-          return route.fulfill({status: 409, json: {code: "goal_stale"}});
-        }
-        editHeld.resolve();
-        await releaseEdit.promise;
-        try {
-          await route.fulfill({json: {...proof, value: "Late old edit objective"}});
-        } catch {
-          // The browser is allowed to cancel the obsolete field request.
-        } finally {
-          lateEditFinished.resolve();
-        }
+      let siblingProof, heldEditProof, heldEditFinished = false;
+      const siblingRelease = Promise.withResolvers(), editRelease = Promise.withResolvers();
+      replyToWait = async (route, proof) => {
+        if (proof.scope !== "new-edit-base") return route.fulfill({json: {...proof, value: firstWait}});
+        siblingProof = proof;
+        await siblingRelease.promise;
+        await route.fulfill({status: 409, json: {code: "goal_stale"}}).catch(() => {});
       };
-      const beforeSiblingRace = reads.length;
-      await savedToggle.click();
-      await siblingHeld.promise;
-      await edit.click();
-      await editHeld.promise;
-      releaseSibling.resolve();
       try {
-        await expect.poll(() => readIDs(beforeSiblingRace)).toEqual([secondID, goalID, null, goalID, secondID]);
-        await expect(edit).toBeEnabled();
-        await expect(goalDialog.locator("#goal-edit-form")).toBeHidden();
+        await strip.click();
+        await entry.last().getByRole("heading").scrollIntoViewIfNeeded();
+        await expect(objective).toHaveText([currentObjective, otherObjective]);
+        await expect.poll(() => siblingProof).toEqual({scope: "new-edit-base", id: goalID, field: "wait_for"});
+        replyToObjective = async (route, proof) => {
+          heldEditProof = proof;
+          await editRelease.promise;
+          await route.fulfill({json: {...proof, value: "Stale Edit must not paint"}}).catch(() => {});
+          heldEditFinished = true;
+        };
+        await entry.last().getByRole("button", {name: "Edit", exact: true}).click();
+        await expect(goalStatus).toHaveText("Loading field…");
+        await expect.poll(() => heldEditProof).toEqual({scope: "new-edit-base", id: secondID, field: "objective"});
+        const beforeSibling = reads.length;
+        goalScope = "new-sibling-base";
+        siblingRelease.resolve();
+        await expectBothFields();
+        editRelease.resolve();
+        await expect.poll(() => heldEditFinished).toBe(true);
+        await expect(form).toBeHidden();
+        await expect(draft).toHaveValue("");
+        await expect(goalDialog.getByText("Stale Edit must not paint", {exact: true})).toHaveCount(0);
+        assert.equal(reads.slice(beforeSibling).filter(query => !query.has("field")).length, 1);
+        assert.equal(goals.length, 2);
       } finally {
-        releaseEdit.resolve();
+        siblingRelease.resolve();
+        editRelease.resolve();
       }
-      await lateEditFinished.promise;
+
+      // Closing and reopening still preserves the draft but cannot silently
+      // rebind it to a new edit base.
+      await entry.last().getByRole("button", {name: "Edit", exact: true}).click();
+      await draft.fill("Retained after close");
+      await closeGoals.click();
+      await strip.click();
+      await expect(draft).toHaveValue("Retained after close");
+      await expect(save).toBeDisabled();
+      await cancel.click();
       await expect(draft).toHaveValue("");
-      await expect(goalDialog).not.toContainText("Late old edit objective");
-      await edit.click();
-      await expect(draft).toHaveValue(currentObjective);
-      assert.deepEqual(Object.fromEntries(reads.at(-1)), {view: "directory", scope: goalScope, id: goalID, field: "objective"});
-      assert.equal(goals.length, 5);
-      await goalDialog.locator("#goal-edit-cancel").click();
-      replyToObjective = undefined;
+      assert.equal(goals.length, 2);
 
       await closeGoals.click();
-      rows = [{...first, status: "paused"}];
-      const beforeStale = reads.length;
-      staleObjective = true;
-      await page.locator("#message-form #goal-strip").click();
-      await expect(objective).toHaveText(currentObjective);
-      assert.deepEqual(readIDs(beforeStale), [null, goalID, null, goalID]);
-      assert.equal(reads.at(-1).get("scope"), goalScope);
-      await expect(reloadGoals).toHaveCount(0);
-      await closeGoals.click();
-      denyObjective = true;
-      await page.locator("#message-form #goal-strip").click();
-      await expect(blocker).toBeHidden();
-      await expect(goalStatus).toHaveText("Couldn’t load the objective.");
-      await expect(objective).toBeHidden();
-      await page.locator("#goal-close").click();
-      await expect(objective).toHaveText("");
+      rows = [second];
+      let waitStarted = false;
+      const waitRelease = Promise.withResolvers();
+      const waitFinished = Promise.withResolvers();
+      replyToWait = async (route, proof) => {
+        waitStarted = true;
+        await waitRelease.promise;
+        try { await route.fulfill({json: {...proof, value: "Late optional field after hiding"}}); }
+        catch { /* The browser may cancel a withdrawn request. */ }
+        finally { waitFinished.resolve(); }
+      };
+      try {
+        await strip.click();
+        await expect(objective).toHaveText(otherObjective);
+        await expect.poll(() => waitStarted).toBe(true);
+        await hide();
+        await expect(goalDialog).toBeHidden();
+      } finally {
+        waitRelease.resolve();
+      }
+      await waitFinished.promise;
+      await expect(goalDialog.getByText("Late optional field after hiding", {exact: true})).toHaveCount(0);
+      replyToWait = undefined;
+      await show();
       rows = [];
       directoryFailures = 2;
-      await page.locator("#message-form #goal-strip").click();
+      await strip.click();
       await expect(goalStatus).toHaveText("Couldn’t load the goal.");
-      await expect(objective).toBeHidden();
-      await expect(reloadGoals).toHaveCount(0);
+      await expect(entry).toHaveCount(0);
       await closeGoals.click();
-      await page.locator("#message-form #goal-strip").click();
+      await strip.click();
       await expect(goalStatus).toHaveText("No goal set");
-      await expect(objective).toBeHidden();
-      await page.locator("#goal-close").click();
-      // Exercise the permitted field before visibility loss retires its grant.
+      await expect(entry).toHaveCount(0);
+      const setGoal = goalDialog.getByRole("button", {name: "Set goal", exact: true});
+      await expect(setGoal).toBeEnabled();
+      working = true;
+      const beforeEmptyActivity = reads.length;
+      await advanceActivity();
+      await expect(setGoal).toBeDisabled();
+      await expect(idleHint).toHaveText(idleMessage);
+      await expect(idleHint).toBeVisible();
+      await setGoal.dispatchEvent("click");
+      await expect(form).toBeHidden();
+      working = false;
+      await advanceActivity();
+      await expect(setGoal).toBeEnabled();
+      await expect(idleHint).toBeHidden();
+      assert.equal(reads.length, beforeEmptyActivity);
+      await setGoal.click();
+      await draft.fill("Fixture goal draft");
+      await expect(save).toBeEnabled();
+      working = true;
+      await advanceActivity();
+      await expect(save).toBeDisabled();
+      await expect(idleHint).toHaveText(idleMessage);
+      await expect(idleHint).toBeVisible();
+      await expect(goalDialog.locator(":scope > #goal-idle-hint + .dialog-actions")).toContainText("Save");
+      await form.evaluate(form => form.requestSubmit());
+      await expect(draft).toHaveValue("Fixture goal draft");
+      working = false;
+      await advanceActivity();
+      await expect(save).toBeEnabled();
+      await expect(idleHint).toBeHidden();
+      assert.equal(reads.length, beforeEmptyActivity);
+      assert.equal(goals.length, 2);
+      await cancel.click();
+      await closeGoals.click();
+      console.log(JSON.stringify({check: "Protected Edit recovery and Activity", width, retry: width === 1100 ? "settled" : "cancelled"}));
+
       const beforeHide = providerReads;
       await hide();
       await expect(pencil).toBeDisabled();
@@ -1681,7 +1523,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await expect(summary).toHaveText("Gateway · other-model · xhigh");
       await expect.poll(() => providerReads).toBe(beforeHide + 1);
       retireGoals = true;
-      await page.locator("#message-form #goal-strip").click();
+      await strip.click();
       await expect(pencil).toBeDisabled();
       await expect(summary).toHaveText("Settings unavailable");
       const readCount = providerReads;
@@ -1690,71 +1532,17 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await expect(pencil).toBeDisabled();
       await expect(summary).toHaveText("Settings unavailable");
       assert.equal(providerReads, readCount);
+      retireGoals = false;
 
-      retireGoals = denyObjective = false;
-      rows = [first, second, {...first, id: archivedID, status: "completed"}];
-      unauthorizedObjective = secondID;
-      await page.goto(`${baseURL}/parity-fixture/?mode=editable`);
-      const beforeUnauthorized = reads.length;
-      await page.locator("#message-form #goal-strip").click();
-      await expect(objective).toHaveText(currentObjective);
-      assert.deepEqual(readIDs(beforeUnauthorized), [null, goalID]);
-      await savedToggle.click();
-      await expect.poll(() => typeof respondToUnauthorizedObjective).toBe("function");
-      respondToUnauthorizedObjective();
-      await expect(saved.getByRole("status")).toHaveText("Couldn’t load the objectives.");
-      await expect(objective).toHaveText("");
-      await expect(goalDialog).not.toContainText(currentObjective);
-      await expect(goalDialog).not.toContainText("Hidden diagnostic");
-      await expect(saved.getByRole("button", {name: "Saved goal", exact: true})).toHaveCount(2);
-      await advanceActivity();
-      assert.deepEqual(reads.slice(beforeUnauthorized).map(query => query.get("id")), [null, goalID, secondID]);
-
-      unauthorizedObjective = "";
       rows = [second];
-      await page.goto(`${baseURL}/parity-fixture/?mode=editable`);
-      const openBlocked = async () => {
-        await page.locator("#message-form #goal-strip").click();
-        await expect(objective).toHaveText(otherObjective);
-      };
-      await openBlocked();
-      const finishClosedField = await heldField(waiting, "wait_for");
-      await closeGoals.click();
-      await expect(goalDialog).toBeHidden();
-      await finishClosedField({interrupted: true});
-      await expect(fieldValue).toHaveText("");
-      await openBlocked();
-
-      const beforeStaleField = reads.length;
-      const finishStaleField = await heldField(blocker, "blocker", () => {
-        goalScope = "new-optional-field-scope";
-        return {status: 409, json: {code: "goal_stale"}};
-      }, true);
-      await finishStaleField();
-      await expect.poll(() => readIDs(beforeStaleField)).toEqual([secondID, null, secondID]);
-      await expect(objective).toHaveText(otherObjective);
-      await expect(reloadGoals).toHaveCount(0);
-      assert.deepEqual(Object.fromEntries(reads.at(-1)), {view: "directory", scope: goalScope, id: secondID, field: "objective"});
-
-      const finishDeniedField = await heldField(waiting, "wait_for", () => ({
-        status: 403, json: {error: "Hidden diagnostic"},
-      }));
-      await finishDeniedField();
-      await expect(goalStatus).toHaveText("Couldn’t load the goal field.");
-      await expect(objective).toBeHidden();
-      await expect(blocker).toBeHidden();
-      await expect(waiting).toBeHidden();
-      await expect(fieldValue).toHaveText("");
-      await expect(goalDialog).not.toContainText("Hidden diagnostic");
-      assert.deepEqual(goals, [
-        {action: "pause", id: goalID, scope: "goal-revision"},
-        {action: "resume", id: goalID, scope: "goal-after-pause"},
-        {action: "resume", id: goalID, scope: "goal-after-resume"},
-        {action: "resume", id: goalID, scope: "goal-stays-limited"},
-        {action: "edit", id: secondID, scope: "new-goal-after-lost-reply", objective: "Keep this fixture draft", tokenBudget: 140000},
-      ]);
-
       await page.goto(`${baseURL}/parity-fixture/?mode=readonly`);
+      await strip.click();
+      await expect(entry.getByText("Blocked", {exact: true})).toBeVisible();
+      await expect(goalDialog.getByText("You can view goals, but you can’t change them.", {exact: true})).toBeVisible();
+      await expect(action("Resume")).toHaveCount(0);
+      await expect(goalDialog.locator("#goal-idle-hint")).toBeHidden();
+      assert.equal(goals.length, 2);
+      await closeGoals.click();
       await expect(summary).toHaveText("fixed-model · high");
       await hide();
       await expect(pencil).toBeDisabled();
@@ -1771,13 +1559,289 @@ test("protected Settings and goal placement matches the session workflow", {skip
   } finally { await browser.close(); }
 });
 
+test("protected Goals expanded rows use fresh Activity and the addressed Resume", {
+  skip: !baseURL || !process.env.PORTAL_PROTECTED_GOAL_FIXTURE,
+}, async () => {
+  const {chromium, expect} = require("@playwright/test");
+  const browser = await chromium.launch({headless: true, channel: "chromium"});
+  try {
+    await checkExpandedGoalLayout(browser, expect, {width: 1100, height: 900});
+    await checkExpandedGoalLayout(browser, expect, {width: 360, height: 760});
+  } finally { await browser.close(); }
+});
+
+async function checkExpandedGoalLayout(browser, expect, viewport) {
+  const mobile = viewport.width === 360;
+  const page = await browser.newPage({ignoreHTTPSErrors: true, viewport, hasTouch: mobile});
+  page.setDefaultTimeout(5000);
+  const scope = "fixture-two-goals", updated = "fixture-two-goals-resumed";
+  const first = "1".repeat(32), second = "2".repeat(32), threadId = "3".repeat(32);
+  const binding = "a".repeat(64), nativeTurn = "d".repeat(32);
+  const objective = new Map([
+    [first, "First fixture objective. " + "Keep this literal <b> text wrapped. ".repeat(65)],
+    [second, "Second fixture objective. " + "Make the actionable text and the reason visible. ".repeat(60)],
+  ]);
+  const set = (id, status = "blocked", revision = "1") => ({
+    id, status, revision, locked: false, turns: "0", parent: null, replacedBy: null,
+    accounting: {tokenBudget: "120000", tokensUsed: "10", activeMs: "42000"},
+  });
+  const firstPage = [set(first), set(second)];
+  const nextPage = [set(second, "active", "2"), set(first)];
+  const fieldRequests = [], pages = [], posts = [];
+  const firstBlocker = "Fixture review stopped the first goal. " + "The full first reason stays readable. ".repeat(35);
+  const secondBlocker = "Fixture review stopped the second goal. " + "The full second reason stays readable. ".repeat(35);
+  const waitFor = "Wait for the operator’s fixture decision. " + "Keep the whole waiting note. ".repeat(35);
+  const held = new Map();
+  const postReply = Promise.withResolvers(), pageReply = Promise.withResolvers();
+  const activityHold = Promise.withResolvers();
+  let resumed = false, activity = "working", activityReads = 0, idleReplies = 0;
+  const clockStart = new Date();
+  const busyHint = "The lead is working. You can resume this goal when the turn ends.";
+  const dialog = page.getByRole("dialog", {name: "Goals"});
+  const body = dialog.locator(".codex-goal-scrollport");
+  const close = dialog.getByRole("button", {name: "Close", exact: true});
+  const entries = dialog.locator(".codex-goal-entries .codex-goal-entry");
+  const resume = dialog.getByRole("button", {name: "Resume", exact: true});
+  const fieldKey = (id, field) => `${id}/${field}`;
+  const release = async (id, field, value) => {
+    const key = fieldKey(id, field);
+    await expect.poll(() => held.has(key)).toBe(true);
+    held.get(key).resolve(value);
+  };
+  const literal = text => dialog.getByText(text, {exact: true});
+  const visibleExact = text => expect(literal(text)).toBeVisible();
+  const inBody = (locator, whole = true) => expect.poll(() => locator.evaluate((node, whole) => {
+    const body = node.closest(".codex-goal-scrollport").getBoundingClientRect();
+    const rect = node.getBoundingClientRect();
+    const text = document.createRange();
+    text.setStart(node.firstChild, 0);
+    text.setEnd(node.firstChild, 1);
+    const line = whole ? rect : text.getBoundingClientRect();
+    const center = document.elementFromPoint((line.left + line.right) / 2, (line.top + line.bottom) / 2);
+    return line.top >= body.top - 1 && line.bottom <= body.bottom + 1 && node.contains(center);
+  }, whole)).toBe(true);
+  const footerIsSeparate = () => expect.poll(() => close.evaluate(button => {
+    const dialog = button.closest("dialog");
+    const body = dialog.querySelector(".codex-goal-scrollport");
+    const footer = button.parentElement.getBoundingClientRect();
+    const rect = button.getBoundingClientRect();
+    return !body.contains(button) && body.getBoundingClientRect().bottom <= footer.top + 1 &&
+      dialog.scrollTop === 0 && body.scrollWidth <= body.clientWidth + 1 &&
+      button.contains(document.elementFromPoint((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2));
+  })).toBe(true);
+  try {
+    await page.clock.install({time: clockStart});
+    await page.route("**/codex/conversations/parity-fixture/**", async route => {
+      const request = route.request(), url = new URL(request.url());
+      const lane = url.pathname.split("/parity-fixture/")[1];
+      assert.equal(request.headers()["x-workspace-conversation-scope"], binding);
+      if (lane === "activity") {
+        activityReads++;
+        if (activity === "held") await activityHold.promise;
+        const state = activity, observedAtMs = await page.evaluate(() => Date.now());
+        if (state === "idle") idleReplies++;
+        return route.fulfill({json: {threadId, currentState: state, observedAtMs, stateSinceMs: observedAtMs,
+          coverageComplete: true, currentTurnId: state === "working" ? nativeTurn : ""}});
+      }
+      if (lane === "thread/page") {
+        return route.fulfill({json: {threadId, status: "idle", entries: [], hasOlder: false, olderCursor: null}});
+      }
+      if (lane === "queue") return route.fulfill({json: []});
+      if (lane !== "goal") return route.fulfill({status: 409, json: {}});
+      const query = Object.fromEntries(url.searchParams);
+      assert.equal(query.view, "directory");
+      if (request.method() === "POST") {
+        posts.push(request.postDataJSON());
+        await postReply.promise;
+        resumed = true;
+        return route.fulfill({json: {id: second, scope: updated}});
+      }
+      assert.equal(request.method(), "GET");
+      if (!query.field) {
+        pages.push(query);
+        if (resumed) await pageReply.promise;
+        const result = {scope: resumed ? updated : scope, goals: resumed ? nextPage : firstPage, next: null};
+        return route.fulfill({json: query.objective === "auto" ? {...result, objective: null} : result});
+      }
+      const {id, field} = query;
+      assert.deepEqual(query, {view: "directory", scope: resumed ? updated : scope, id, field});
+      assert.ok(objective.has(id));
+      assert.ok(["objective", "blocker", "wait_for"].includes(field));
+      fieldRequests.push(query);
+      if (resumed) return route.fulfill({json: {scope: updated, id, field,
+        value: field === "objective" ? objective.get(id) : field === "blocker" ? firstBlocker : null}});
+      const key = fieldKey(id, field), response = Promise.withResolvers();
+      assert.ok(!held.has(key), "duplicate request before mutation");
+      held.set(key, response);
+      const value = await response.promise;
+      // Writes cancel current field transports. A handler that has already
+      // started may still attempt to complete its old response.
+      try { await route.fulfill({json: {scope, id, field, value}}); }
+      catch (error) { if (!posts.length) throw error; }
+    });
+    await page.goto(`${baseURL}/parity-fixture/?mode=combined`);
+    await expect(page.locator("#codex-work-label")).toHaveText("Working");
+    await page.locator("#goal-strip").click();
+    await expect(resume).toHaveCount(2);
+    await expect(resume.first()).toBeDisabled();
+    await expect(resume.last()).toBeDisabled();
+    await expect(dialog.getByText(busyHint, {exact: true})).toHaveCount(2);
+    await expect(dialog.locator("#goal-idle-hint")).toBeHidden();
+    await footerIsSeparate();
+    await resume.first().dispatchEvent("click");
+    await resume.last().dispatchEvent("click");
+    assert.deepEqual(posts, []);
+    await expect.poll(() => fieldRequests.length).toBe(2);
+    assert.deepEqual(pages, [{view: "directory", accounting: "true", objective: "auto"}]);
+    assert.deepEqual(fieldRequests.map(({id, field}) => fieldKey(id, field)).sort(),
+      [fieldKey(first, "objective"), fieldKey(second, "objective")]);
+
+    await release(second, "objective", objective.get(second));
+    await visibleExact(objective.get(second));
+    await expect(dialog.getByText(objective.get(first), {exact: true})).toHaveCount(0);
+    await release(first, "objective", objective.get(first));
+    await visibleExact(objective.get(first));
+    await expect(dialog.locator(".codex-goal-entry .goal-text b")).toHaveCount(0);
+    const firstText = literal(objective.get(first));
+    assert.equal(await firstText.evaluate(node => node.scrollHeight > node.clientHeight), true);
+    if (mobile) {
+      await inBody(resume.first());
+      await entries.last().getByRole("heading", {name: "Goal 2"}).scrollIntoViewIfNeeded();
+    }
+    await expect.poll(() => fieldRequests.length).toBe(4);
+    assert.deepEqual(fieldRequests.slice(2).map(({id, field}) => fieldKey(id, field)).sort(),
+      [fieldKey(first, "blocker"), fieldKey(second, "blocker")]);
+    await release(second, "blocker", secondBlocker);
+    await visibleExact(secondBlocker);
+    await release(first, "blocker", firstBlocker);
+    await visibleExact(firstBlocker);
+    await expect.poll(() => fieldRequests.length).toBe(6);
+    const waiting = dialog.locator("dt:visible").filter({hasText: /^Waiting for$/});
+    await expect(waiting).toHaveCount(2);
+    await release(first, "wait_for", null);
+    await expect(waiting).toHaveCount(1);
+    if (!mobile) {
+      await release(second, "wait_for", waitFor);
+      await visibleExact(waitFor);
+    }
+
+    // Block a refresh while the old Working sample expires. On mobile the
+    // second optional field stays pending through all three Activity states.
+    activity = "held";
+    const beforeHeld = activityReads;
+    await page.clock.fastForward(16_000);
+    await expect.poll(() => activityReads).toBeGreaterThan(beforeHeld);
+    await expect(resume.first()).toBeEnabled();
+    await expect(resume.last()).toBeEnabled();
+    await expect(dialog.getByText(busyHint, {exact: true})).toHaveCount(0);
+    activity = "working";
+    activityHold.resolve();
+    await expect(resume.first()).toBeDisabled();
+    await expect(resume.last()).toBeDisabled();
+    await expect(dialog.getByText(busyHint, {exact: true})).toHaveCount(2);
+    activity = "idle";
+    await page.clock.fastForward(10_000);
+    await expect.poll(() => idleReplies).toBeGreaterThan(0);
+    await expect(resume.first()).toBeEnabled();
+    await expect(resume.last()).toBeEnabled();
+    await expect(dialog.getByText(busyHint, {exact: true})).toHaveCount(0);
+    assert.equal(pages.length, 1, "Activity changes must leave the open goal page in place");
+
+    for (const entry of await entries.all()) {
+      await expect(entry.locator(".codex-goal-entry-summary").getByRole("button", {name: "Resume"})).toBeEnabled();
+      await expect(entry.locator(".codex-goal-entry-details").getByText("Blocker", {exact: true})).toBeVisible();
+      await expect(entry.locator(".codex-goal-entry-accounting dt")).toHaveText(["Token usage", "Token budget", "Time spent"]);
+      assert.equal(await entry.evaluate(node => {
+        const summary = node.querySelector(".codex-goal-entry-summary");
+        const reasons = node.querySelector(".codex-goal-entry-details");
+        const accounting = node.querySelector(".codex-goal-entry-accounting");
+        return !!(summary.compareDocumentPosition(reasons) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+          !!(reasons.compareDocumentPosition(accounting) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+          summary.getBoundingClientRect().bottom <= reasons.getBoundingClientRect().top + 1 &&
+          reasons.getBoundingClientRect().bottom <= accounting.getBoundingClientRect().top + 1;
+      }), true);
+    }
+    if (!mobile) {
+      assert.equal(await body.evaluate(node => node.scrollTop), 0);
+      await inBody(resume.first());
+      await inBody(resume.last());
+      await inBody(literal(firstBlocker), false);
+      await inBody(literal(secondBlocker), false);
+      await inBody(literal(waitFor), false);
+    }
+    const scrollRange = await body.evaluate(node => node.scrollHeight - node.clientHeight);
+    if (mobile) assert.ok(scrollRange > 0, "mobile Goals must have a scrollable body");
+    for (const fraction of [0, 0.5, 1]) {
+      const offset = Math.round(fraction * scrollRange);
+      const actual = await body.evaluate((node, offset) => {
+        node.scrollTop = offset;
+        return node.scrollTop;
+      }, offset);
+      assert.ok(Math.abs(actual - offset) <= 1);
+      await footerIsSeparate();
+    }
+    await body.evaluate(node => { node.scrollTop = 0; });
+    await firstText.focus();
+    await expect(firstText).toBeFocused();
+    await inBody(firstText);
+    await firstText.press("ArrowDown");
+    await expect.poll(() => firstText.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+    await page.keyboard.press("Tab");
+    await expect(resume.first()).toBeFocused();
+    await inBody(resume.first());
+
+    const secondReason = literal(secondBlocker);
+    await secondReason.focus();
+    await expect(secondReason).toBeFocused();
+    assert.equal(await secondReason.evaluate(node => node.scrollHeight > node.clientHeight), true);
+    await inBody(secondReason);
+    await secondReason.press("ArrowDown");
+    await expect.poll(() => secondReason.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+    await resume.last().focus();
+    await inBody(resume.last());
+    if (mobile) await resume.last().tap();
+    else await page.keyboard.press("Enter");
+    await expect.poll(() => posts).toEqual([{action: "resume", id: second, scope}]);
+    await resume.first().dispatchEvent("click");
+    await resume.last().dispatchEvent("click");
+    if (mobile) await release(second, "wait_for", "Late value from before Resume");
+    postReply.resolve();
+    await expect(dialog.getByText(/Resume accepted/)).toBeVisible();
+    await expect.poll(() => pages.length).toBe(2);
+    await expect(dialog.getByText("Goal resumed.", {exact: true})).toHaveCount(0);
+    pageReply.resolve();
+    await expect(dialog.getByText("Goal resumed.", {exact: true})).toBeVisible();
+    const statusRows = dialog.locator(".codex-goal-entries .codex-goal-entry");
+    await expect(statusRows.first().getByText(objective.get(second), {exact: true})).toBeVisible();
+    await expect(statusRows.first().getByText("Active", {exact: true})).toBeVisible();
+    await expect(statusRows.last().getByText("Blocked", {exact: true})).toBeVisible();
+    await expect(dialog.getByText("Late value from before Resume", {exact: true})).toHaveCount(0);
+    await expect(resume).toHaveCount(1);
+    assert.deepEqual(posts, [{action: "resume", id: second, scope}]);
+    assert.ok(fieldRequests.filter(request => request.scope === scope).length <= 6);
+    assert.ok(pages.every(request => !Object.hasOwn(request, "cursor")));
+    assert.equal(await dialog.evaluate(node => node.scrollWidth > node.clientWidth), false);
+    await footerIsSeparate();
+    console.log(JSON.stringify({check: "Goals scroll body", viewport, requestsBeforeResume:
+      fieldRequests.filter(request => request.scope === scope).length, resumePOSTs: posts.length}));
+    await close.click();
+    await expect(dialog).toBeHidden();
+  } finally {
+    activityHold.resolve();
+    postReply.resolve();
+    pageReply.resolve();
+    for (const response of held.values()) response.resolve(null);
+    await page.close();
+  }
+}
+
 test("protected Goals open using one authorized read", {skip: !baseURL || !process.env.PORTAL_PROTECTED_GOAL_FIXTURE}, async () => {
   const {chromium, expect} = require("@playwright/test");
   const browser = await chromium.launch({headless: true, channel: "chromium"});
   const id = "1".repeat(32), threadId = "2".repeat(32), binding = "a".repeat(64), scope = "fixture_goal_scope";
   const wording = "Verify the fixture result";
   const objective = {scope, id, field: "objective", value: wording};
-  const pageResult = {scope, next: null, goals: [{id, status: "blocked", revision: "1", locked: false, turns: "0",
+  const pageResult = {scope, next: null, goals: [{id, status: "paused", revision: "1", locked: false, turns: "0",
     parent: null, replacedBy: null, accounting: {tokenBudget: null, tokensUsed: "0", activeMs: "0"}}]};
   try {
     for (let round = 0; round < 3; round++) {
@@ -1800,7 +1864,7 @@ test("protected Goals open using one authorized read", {skip: !baseURL || !proce
               if (event.isTrusted && event.target.closest("#goal-strip")) window.openedGoalAt = performance.now();
             }, true);
             new MutationObserver(() => {
-              const node = document.querySelector("#goal-dialog[open] #goal-objective");
+              const node = document.querySelector("#goal-dialog[open] .codex-goal-entry p.goal-text");
               if (window.openedGoalAt === undefined || node?.textContent !== expected || !node.checkVisibility()) return;
               const start = window.openedGoalAt;
               window.openedGoalAt = undefined;
@@ -1838,7 +1902,7 @@ test("protected Goals open using one authorized read", {skip: !baseURL || !proce
                   assert.deepEqual(query, {view: "directory", accounting: "true"});
                   if (mode === "abort-denied") return route.fulfill({status: 403, json: {code: "denied"}});
                   if (mode === "abort-stale") return route.fulfill({status: 409, json: {code: "goal_stale"}});
-                  return route.fulfill({json: pageResult});
+                  return route.fulfill({json: {...pageResult, goals: [{...pageResult.goals[0], status: "blocked"}]}});
                 }
                 if (query.field) {
                   assert.deepEqual(query, {view: "directory", scope, id, field: "objective"});
@@ -1854,6 +1918,7 @@ test("protected Goals open using one authorized read", {skip: !baseURL || !proce
           });
           await page.goto(`${baseURL}/parity-fixture/?mode=${combined ? "combined" : "editable"}`);
           await expect.poll(() => [...background].sort()).toEqual(["activity", "queue", "thread/page"]);
+          const entries = page.locator("#goal-dialog .codex-goal-entry");
           if (interrupted) {
             await page.locator("#goal-strip").click();
             await expect.poll(() => transportFailed).toBe(true);
@@ -1861,14 +1926,13 @@ test("protected Goals open using one authorized read", {skip: !baseURL || !proce
             if (mode === "abort-denied") await expect(page.locator("#goal-dialog")).toBeHidden();
             else if (mode === "abort-stale") {
               await expect(page.locator("#goal-status")).toHaveText("Couldn’t load the current goal.");
-              await expect(page.locator("#goal-resume")).toBeHidden();
+              await expect(entries.getByRole("button", {name: "Resume", exact: true})).toHaveCount(0);
             } else {
-              await expect(page.locator("#goal-state")).toHaveText("Blocked");
-              await expect(page.locator("#goal-tokens")).toHaveText("0 tokens used");
-              await expect(page.locator("#goal-resume")).toBeVisible();
-              await expect(page.locator("#goal-resume")).toBeEnabled();
+              await expect(entries.getByText("Blocked", {exact: true})).toBeVisible();
+              await expect(entries.getByText("0 tokens used", {exact: true})).toBeVisible();
+              await expect(entries.getByRole("button", {name: "Resume", exact: true})).toBeEnabled();
             }
-            await expect(page.locator("#goal-objective")).toBeHidden();
+            await expect(entries.locator("p.goal-text")).toBeHidden();
             assert.equal(reads.length, 2);
             continue;
           }
@@ -1876,8 +1940,8 @@ test("protected Goals open using one authorized read", {skip: !baseURL || !proce
             const before = reads.length;
             await page.evaluate(() => { window.goalPaintMs = undefined; });
             await page.locator("#goal-strip").click();
-            await expect(page.locator("#goal-objective")).toHaveText(wording);
-            await expect(page.locator("#goal-state")).toHaveText("Blocked");
+            await expect(entries.locator("p.goal-text")).toHaveText(wording);
+            await expect(entries.getByText("Paused", {exact: true})).toBeVisible();
             const paint = await page.waitForFunction(() => window.goalPaintMs, null, {timeout: 5000});
             assert.equal(reads.length - before, combined ? 1 : 2);
             console.log(JSON.stringify({check: "Goals first objective paint", round: round + 1, opening, combined,
