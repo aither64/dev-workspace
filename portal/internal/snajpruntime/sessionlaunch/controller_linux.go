@@ -62,6 +62,10 @@ type initialSupervisorObserver interface {
 	ObserveInitialReady(context.Context, supervisor.Descriptor, hostcontroller.HostObservation, string, uint32) (supervisor.Observation, error)
 }
 
+type newSupervisorObserver interface {
+	ObserveNewReady(context.Context, supervisor.Descriptor, hostcontroller.HostObservation, string, uint32) (supervisor.Observation, error)
+}
+
 // Worker is the composed supervisor client. Its implementation stages the
 // approved record and authenticates exchanges at the connected Unix peer.
 type Worker interface {
@@ -688,10 +692,17 @@ func checkOriginalHost(record *continuation, fresh hostcontroller.HostObservatio
 	return nil
 }
 
-func (c *Controller) observeOriginalSupervisor(ctx context.Context, record *continuation, fresh hostcontroller.HostObservation, waitForPublication bool) (supervisor.Observation, error) {
+func (c *Controller) observeOriginalSupervisor(ctx context.Context, record *continuation, fresh hostcontroller.HostObservation, freshInstalled bool) (supervisor.Observation, error) {
 	s := record.Spec
 	observe := c.Host.ObserveReady
-	if waitForPublication {
+	switch {
+	case freshInstalled && !s.isFork():
+		initial, ok := c.Host.(newSupervisorObserver)
+		if !ok {
+			return supervisor.Observation{}, ErrHeld
+		}
+		observe = initial.ObserveNewReady
+	case freshInstalled:
 		initial, ok := c.Host.(initialSupervisorObserver)
 		if !ok {
 			return supervisor.Observation{}, ErrHeld

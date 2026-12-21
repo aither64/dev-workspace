@@ -22,13 +22,30 @@ const (
 	supervisorObserve             = "{\"version\":1,\"operation\":\"observe\"}\n"
 	supervisorObserveLimit        = 64 << 10
 	supervisorObserveWait         = time.Second
+	supervisorNewObserveWait      = 2 * time.Second
 	supervisorPublicationInterval = 10 * time.Millisecond
 )
+
+type supervisorObserveMode uint8
+
+const (
+	observeExistingSupervisor supervisorObserveMode = iota
+	observeInitialSupervisor
+	observeNewSupervisor
+)
+
+// ObserveNewReady allows late socket publication on the first managed New
+// Start, within one total deadline. It still makes only one exchange.
+func (c *Controller) ObserveNewReady(ctx context.Context, d supervisor.Descriptor, fresh HostObservation, socketPath string, workspaceUID uint32) (supervisor.Observation, error) {
+	ctx, cancel := context.WithTimeout(ctx, supervisorNewObserveWait)
+	defer cancel()
+	return c.observeReady(ctx, d, fresh, socketPath, workspaceUID, observeNewSupervisor)
+}
 
 // ObserveInitialReady observes the supervisor for a newly started installed
 // session, which can publish its socket just after the host reports Running.
 func (c *Controller) ObserveInitialReady(ctx context.Context, d supervisor.Descriptor, fresh HostObservation, socketPath string, workspaceUID uint32) (supervisor.Observation, error) {
-	return c.observeReady(ctx, d, fresh, socketPath, workspaceUID, true)
+	return c.observeReady(ctx, d, fresh, socketPath, workspaceUID, observeInitialSupervisor)
 }
 
 // ObserveReady makes one passive request against the already authorized
@@ -36,10 +53,10 @@ func (c *Controller) ObserveInitialReady(ctx context.Context, d supervisor.Descr
 // invocation. A successful result binds the reply to that inspection and the
 // live Unix peer. This observation grants no authority for later effects.
 func (c *Controller) ObserveReady(ctx context.Context, d supervisor.Descriptor, fresh HostObservation, socketPath string, workspaceUID uint32) (supervisor.Observation, error) {
-	return c.observeReady(ctx, d, fresh, socketPath, workspaceUID, false)
+	return c.observeReady(ctx, d, fresh, socketPath, workspaceUID, observeExistingSupervisor)
 }
 
-func (c *Controller) observeReady(ctx context.Context, d supervisor.Descriptor, fresh HostObservation, socketPath string, workspaceUID uint32, waitForPublication bool) (supervisor.Observation, error) {
+func (c *Controller) observeReady(ctx context.Context, d supervisor.Descriptor, fresh HostObservation, socketPath string, workspaceUID uint32, mode supervisorObserveMode) (supervisor.Observation, error) {
 	if err := ctx.Err(); err != nil {
 		return supervisor.Observation{}, err
 	}
@@ -53,9 +70,25 @@ func (c *Controller) observeReady(ctx context.Context, d supervisor.Descriptor, 
 		return supervisor.Observation{}, fmt.Errorf("%w: expected supervisor socket and host invocation", ErrIdentity)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, supervisorObserveWait)
-	defer cancel()
-	conn, err := dialSupervisorSocket(ctx, socketPath, workspaceUID, waitForPublication)
+	if mode != observeNewSupervisor {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, supervisorObserveWait)
+		defer cancel()
+	}
+	waitForPublication := mode != observeExistingSupervisor
+	dir, err := openSupervisorSocketDir(ctx, socketPath, workspaceUID, waitForPublication)
+	if err != nil {
+		return supervisor.Observation{}, fmt.Errorf("dial supervisor: %w", err)
+	}
+	if mode == observeNewSupervisor {
+		// Cap the exchange from verified publication, including the dial,
+		// without extending the original observation deadline.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, supervisorObserveWait)
+		defer cancel()
+	}
+	conn, err := dialSupervisorSocket(ctx, dir)
+	_ = unix.Close(dir)
 	if err != nil {
 		return supervisor.Observation{}, fmt.Errorf("dial supervisor: %w", err)
 	}
@@ -98,33 +131,45 @@ func (c *Controller) observeReady(ctx context.Context, d supervisor.Descriptor, 
 }
 
 func dialSupervisor(ctx context.Context, socketPath string, uid uint32) (*net.UnixConn, error) {
-	return dialSupervisorSocket(ctx, socketPath, uid, false)
-}
-
-func dialSupervisorSocket(ctx context.Context, socketPath string, uid uint32, waitForPublication bool) (*net.UnixConn, error) {
-	path := filepath.Dir(socketPath)
-	if err := canonicalDirectory(path, false); err != nil {
-		return nil, err
-	}
-	fd, err := unix.Open(path, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	dir, err := openSupervisorSocketDir(ctx, socketPath, uid, false)
 	if err != nil {
 		return nil, err
 	}
-	defer unix.Close(fd)
+	defer unix.Close(dir)
+	return dialSupervisorSocket(ctx, dir)
+}
+
+func openSupervisorSocketDir(ctx context.Context, socketPath string, uid uint32, waitForPublication bool) (_ int, err error) {
+	path := filepath.Dir(socketPath)
+	if err := canonicalDirectory(path, false); err != nil {
+		return -1, err
+	}
+	fd, err := unix.Open(path, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	defer func() {
+		if err != nil {
+			_ = unix.Close(fd)
+		}
+	}()
 	var stat unix.Stat_t
 	if err := unix.Fstat(fd, &stat); err != nil {
-		return nil, err
+		return -1, err
 	}
 	if stat.Uid != uid || stat.Mode&0o777 != 0o700 {
-		return nil, fmt.Errorf("%w: supervisor instance directory", ErrIdentity)
+		return -1, fmt.Errorf("%w: supervisor instance directory", ErrIdentity)
 	}
+	if err := verifySupervisorSocket(ctx, fd, uid, waitForPublication); err != nil {
+		return -1, err
+	}
+	return fd, nil
+}
 
+func dialSupervisorSocket(ctx context.Context, fd int) (*net.UnixConn, error) {
 	// Pin the verified directory while connecting. The procfd address also
 	// avoids the Unix socket pathname length limit on persistent state roots.
 	socket := fmt.Sprintf("/proc/self/fd/%d/control.sock", fd)
-	if err := verifySupervisorSocket(ctx, fd, uid, waitForPublication); err != nil {
-		return nil, err
-	}
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "unix", socket)
 	if err != nil {

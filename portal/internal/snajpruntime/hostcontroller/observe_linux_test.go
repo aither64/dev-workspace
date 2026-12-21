@@ -132,6 +132,14 @@ func TestObserveReadyVerifiesConnectedSupervisor(t *testing.T) {
 }
 
 func TestObserveReadyAuthenticatesBeforeSending(t *testing.T) {
+	testObserveAuthenticatesBeforeSending(t, (*Controller).ObserveReady)
+}
+
+func TestObserveNewReadyAuthenticatesBeforeSending(t *testing.T) {
+	testObserveAuthenticatesBeforeSending(t, (*Controller).ObserveNewReady)
+}
+
+func testObserveAuthenticatesBeforeSending(t *testing.T, observe func(*Controller, context.Context, supervisor.Descriptor, HostObservation, string, uint32) (supervisor.Observation, error)) {
 	c, reply, host, socket, uid := observeFixture(t)
 	done := observeListener(t, socket, func(conn *net.UnixConn) error {
 		var input [1]byte
@@ -141,7 +149,7 @@ func TestObserveReadyAuthenticatesBeforeSending(t *testing.T) {
 		return nil
 	})
 	host.MainPID++
-	if _, err := c.ObserveReady(t.Context(), reply.Descriptor, host, socket, uid); !errors.Is(err, ErrIdentity) {
+	if _, err := observe(c, t.Context(), reply.Descriptor, host, socket, uid); !errors.Is(err, ErrIdentity) {
 		t.Fatalf("stale main PID: %v", err)
 	}
 	if err := <-done; err != nil {
@@ -302,6 +310,53 @@ func TestObserveInitialReadyWaitsForPublication(t *testing.T) {
 	})
 }
 
+func TestObserveNewReadyWaitsForLatePublication(t *testing.T) {
+	for _, bindEarly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bind-early=%t", bindEarly), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, reply, host, socket, uid := observeFixture(t)
+				var listener *net.UnixListener
+				if bindEarly {
+					listener = observeSocket(t, socket, 0o700)
+				}
+				result := make(chan error, 1)
+				go func() {
+					got, err := c.ObserveNewReady(t.Context(), reply.Descriptor, host, socket, uid)
+					if err == nil && got != reply {
+						err = fmt.Errorf("observation changed: %+v", got)
+					}
+					result <- err
+				}()
+				time.Sleep(1200 * time.Millisecond)
+				synctest.Wait()
+				select {
+				case err := <-result:
+					t.Fatalf("observed an unpublished socket: %v", err)
+				default:
+				}
+				if bindEarly {
+					assertNoObservationConnection(t, listener)
+					if err := os.Chmod(socket, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					listener = observeSocket(t, socket, 0o600)
+				}
+				time.Sleep(supervisorPublicationInterval)
+				data := observationBytes(t, reply)
+				done := serveObservation(listener, func(conn *net.UnixConn) error { return writeObservation(conn, data) })
+				if err := <-result; err != nil {
+					t.Fatal(err)
+				}
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				assertNoObservationConnection(t, listener)
+			})
+		})
+	}
+}
+
 func assertNoObservationConnection(t *testing.T, listener *net.UnixListener) {
 	t.Helper()
 	raw, err := listener.SyscallConn()
@@ -324,6 +379,14 @@ func assertNoObservationConnection(t *testing.T, listener *net.UnixListener) {
 }
 
 func TestObserveInitialReadyRefusesPublicationChange(t *testing.T) {
+	testObserveRefusesPublicationChange(t, (*Controller).ObserveInitialReady)
+}
+
+func TestObserveNewReadyRefusesPublicationChange(t *testing.T) {
+	testObserveRefusesPublicationChange(t, (*Controller).ObserveNewReady)
+}
+
+func testObserveRefusesPublicationChange(t *testing.T, observe func(*Controller, context.Context, supervisor.Descriptor, HostObservation, string, uint32) (supervisor.Observation, error)) {
 	for _, replace := range []bool{false, true} {
 		t.Run(fmt.Sprintf("replacement=%t", replace), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -331,7 +394,7 @@ func TestObserveInitialReadyRefusesPublicationChange(t *testing.T) {
 				listener := observeSocket(t, socket, 0o700)
 				result := make(chan error, 1)
 				go func() {
-					_, err := c.ObserveInitialReady(t.Context(), reply.Descriptor, host, socket, uid)
+					_, err := observe(c, t.Context(), reply.Descriptor, host, socket, uid)
 					result <- err
 				}()
 				synctest.Wait()
@@ -380,6 +443,115 @@ func TestObserveInitialReadyBoundsPublication(t *testing.T) {
 					t.Fatalf("publication ran for %v, err=%v, want %v and %v", time.Since(start), err, budget, want)
 				}
 			})
+		})
+	}
+}
+
+func TestObserveNewReadyBoundsPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		initial     bool
+		stopAfter   time.Duration
+		wantElapsed time.Duration
+		wantErr     error
+	}{
+		{name: "exhausted", wantElapsed: 2 * time.Second, wantErr: context.DeadlineExceeded},
+		{name: "shorter parent", stopAfter: 1400 * time.Millisecond, wantElapsed: 1400 * time.Millisecond, wantErr: context.DeadlineExceeded},
+		{name: "canceled", stopAfter: 1200 * time.Millisecond, wantElapsed: 1200 * time.Millisecond, wantErr: context.Canceled},
+		{name: "initial observer control", initial: true, wantElapsed: time.Second, wantErr: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, reply, host, socket, uid := observeFixture(t)
+				ctx := t.Context()
+				start := time.Now()
+				switch tc.wantErr {
+				case context.Canceled:
+					child, cancel := context.WithCancel(ctx)
+					defer cancel()
+					defer time.AfterFunc(tc.stopAfter, cancel).Stop()
+					ctx = child
+				case context.DeadlineExceeded:
+					if tc.stopAfter > 0 {
+						child, cancel := context.WithTimeout(ctx, tc.stopAfter)
+						defer cancel()
+						ctx = child
+					}
+				}
+				observe := c.ObserveNewReady
+				if tc.initial {
+					observe = c.ObserveInitialReady
+				}
+				got, err := observe(ctx, reply.Descriptor, host, socket, uid)
+				if got != (supervisor.Observation{}) || !errors.Is(err, tc.wantErr) || time.Since(start) != tc.wantElapsed {
+					t.Fatalf("publication ran for %v, got %+v and %v, want %v and %v", time.Since(start), got, err, tc.wantElapsed, tc.wantErr)
+				}
+			})
+		})
+	}
+}
+
+func TestObserveNewReadyBoundsReplyEOF(t *testing.T) {
+	// Use a real clock for the Unix connection. Socket I/O cannot advance
+	// the synctest clock while it waits for an external event.
+	for _, tc := range []struct {
+		name         string
+		publishAfter time.Duration
+		parent       time.Duration
+		wantDeadline time.Duration
+	}{
+		{name: "early publication", wantDeadline: time.Second},
+		{name: "late publication", publishAfter: 1500 * time.Millisecond, wantDeadline: 2 * time.Second},
+		{name: "shorter parent", parent: 300 * time.Millisecond, wantDeadline: 300 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, reply, host, socket, uid := observeFixture(t)
+			data := observationBytes(t, reply)
+			var listener *net.UnixListener
+			if tc.publishAfter == 0 {
+				listener = observeSocket(t, socket, 0o600)
+			}
+			started := make(chan struct{})
+			result := make(chan time.Duration, 1)
+			go func() {
+				start := time.Now()
+				ctx := t.Context()
+				if tc.parent != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.parent)
+					defer cancel()
+				}
+				close(started)
+				got, err := c.ObserveNewReady(ctx, reply.Descriptor, host, socket, uid)
+				elapsed := time.Since(start)
+				if got != (supervisor.Observation{}) || (!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded)) {
+					t.Errorf("reply without EOF: %+v, %v", got, err)
+				}
+				result <- elapsed
+			}()
+			<-started
+			if tc.publishAfter != 0 {
+				time.Sleep(tc.publishAfter)
+				listener = observeSocket(t, socket, 0o600)
+			}
+			done := serveObservation(listener, func(conn *net.UnixConn) error {
+				if err := writeObservation(conn, data); err != nil {
+					return err
+				}
+				var extra [1]byte
+				if n, err := conn.Read(extra[:]); n != 0 || !errors.Is(err, io.EOF) {
+					return fmt.Errorf("expected connection to close without another request: %d bytes, %v", n, err)
+				}
+				return nil
+			})
+			if elapsed := <-result; elapsed < tc.wantDeadline || elapsed > tc.wantDeadline+350*time.Millisecond {
+				t.Errorf("deadline after %v, expected %v", elapsed, tc.wantDeadline)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			assertNoObservationConnection(t, listener)
 		})
 	}
 }

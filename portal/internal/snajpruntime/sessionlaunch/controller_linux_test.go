@@ -164,6 +164,10 @@ func (p *peers) ObserveInitialReady(_ context.Context, d supervisor.Descriptor, 
 	return p.observe("observe-initial", d, fresh, path, uid)
 }
 
+func (p *peers) ObserveNewReady(_ context.Context, d supervisor.Descriptor, fresh hostcontroller.HostObservation, path string, uid uint32) (supervisor.Observation, error) {
+	return p.observe("observe-new", d, fresh, path, uid)
+}
+
 func (p *peers) observe(call string, d supervisor.Descriptor, fresh hostcontroller.HostObservation, path string, uid uint32) (supervisor.Observation, error) {
 	p.t.Helper()
 	p.calls = append(p.calls, call)
@@ -288,7 +292,7 @@ func TestFreshInstalledRunningObservesInitialSupervisorOnce(t *testing.T) {
 			if err != nil || owner != p.owner || record.Phase != LeadProved {
 				t.Fatalf("starting lead continuation = %+v phase=%s, %v", owner, record.Phase, err)
 			}
-			checkCalls(t, p, append(calls, "observe-initial", "worker-stage", "worker-start")...)
+			checkCalls(t, p, append(calls, "observe-new", "worker-stage", "worker-start")...)
 			if p.startDeadline.IsZero() || tc.starting && p.startDeadline != p.inspectDeadline {
 				t.Fatalf("start and inspect did not share one deadline: %v %v", p.startDeadline, p.inspectDeadline)
 			}
@@ -301,6 +305,66 @@ func TestFreshInstalledRunningObservesInitialSupervisorOnce(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFreshInstalledForkKeepsInitialSupervisorObservation(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		t.Run(fmt.Sprintf("whole=%t", whole), func(t *testing.T) {
+			c, spec, p := fixture(t)
+			watermark := ownerlaunch.ForkWatermark{Sequence: 4, End: 800, SHA256: strings.Repeat("6", 64)}
+			var err error
+			if whole {
+				role := ownerlaunch.ForkRoleSeed{Address: "lead", Child: p.owner.SessionID, Source: strings.Repeat("d", 32),
+					Watermark: watermark, Operation: spec.InitialOperationID, Rows: []ownerlaunch.ForkRoleRow{{Role: "user", Text: "inherited"}}}
+				spec.Worker.ForkRole, err = role.Ref()
+				spec.Worker.ManagedNewV1 = spec.Worker.ForkRole.SHA256
+			} else {
+				spec.Worker.Fork = ownerlaunch.ForkSeed{Child: p.owner.SessionID, Source: strings.Repeat("d", 32),
+					Watermark: watermark, Operation: spec.InitialOperationID, User: "inherited user", Assistant: "inherited assistant"}
+				spec.Worker.ManagedNewV1, err = spec.Worker.Fork.SHA256()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.spec = spec
+			c.RequireInstalledStartAdmission = true
+			record, err := c.begin(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := c.continueHost(t.Context(), record); err != nil || record.Phase != HostReady {
+				t.Fatalf("fork observation: phase=%s err=%v", record.Phase, err)
+			}
+			checkCalls(t, p, "host-prepare", "host-start", "observe-initial")
+		})
+	}
+}
+
+func TestFreshInstalledNewLostWorkerStartOnlyInspects(t *testing.T) {
+	c, spec, p, record := installedStartingFixture(t)
+	ctx := t.Context()
+	fresh, ready, err := c.continueHost(ctx, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.workerStartErr = errLost
+	if _, err := c.continueLead(ctx, record, fresh, ready); !errors.Is(err, errLost) || record.Phase != WorkerIssued {
+		t.Fatalf("uncertain worker start: phase=%s err=%v", record.Phase, err)
+	}
+	checkCalls(t, p, "host-prepare", "host-start", "observe-new", "worker-stage", "worker-start")
+
+	record, err = c.load(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, ready, err = c.continueHost(ctx, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.continueLead(ctx, record, fresh, ready); err != nil || record.Phase != LeadProved {
+		t.Fatalf("worker lookup: phase=%s err=%v", record.Phase, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
 }
 
 func TestStartingInspectionRequiresFreshInstalledManagedNew(t *testing.T) {
@@ -487,9 +551,9 @@ func TestFreshInstalledObservationHoldsBeforeWorker(t *testing.T) {
 		failAfter string
 	}{
 		{name: "observation failed", want: errLost},
-		{name: "admission withdrawn", want: denied, failAfter: "observe-initial"},
-		{name: "canceled during admission", want: context.Canceled, failAfter: "observe-initial"},
-		{name: "HostReady save failed", want: os.ErrExist, failAfter: "observe-initial"},
+		{name: "admission withdrawn", want: denied, failAfter: "observe-new"},
+		{name: "canceled during admission", want: context.Canceled, failAfter: "observe-new"},
+		{name: "HostReady save failed", want: os.ErrExist, failAfter: "observe-new"},
 		{name: "WorkerIssued save failed", want: os.ErrExist, failAfter: "worker-stage"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -542,7 +606,7 @@ func TestFreshInstalledObservationHoldsBeforeWorker(t *testing.T) {
 			if err == nil {
 				_, err = c.continueLead(ctx, record, fresh, ready)
 			}
-			calls := []string{"host-prepare", "host-start", "observe-initial"}
+			calls := []string{"host-prepare", "host-start", "observe-new"}
 			phase := HostRunning
 			if tc.failAfter == "worker-stage" {
 				calls = append(calls, "worker-stage")
