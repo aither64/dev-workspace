@@ -149,7 +149,7 @@ func (op *snajpagentDurableMember) check(ctx context.Context) error {
 }
 
 func (op *snajpagentDurableMember) qualifiedWriter() bool {
-	return op.server.config.SnajpagentNew.qualifiedDurableMemberWriter(op.team.config.PackageRoot)
+	return op.server.config.SnajpagentNew.qualifiedDurableMemberWriter(op.team.Custody.Spec.Descriptor.AppStorePath)
 }
 
 func (installed *SnajpagentNewServices) qualifiedDurableMemberWriter(app string) bool {
@@ -159,7 +159,8 @@ func (installed *SnajpagentNewServices) qualifiedDurableMemberWriter(app string)
 	if installed.isOriginalDDirectWriter(app) {
 		return installed.DurableMemberSendD
 	}
-	return installed.allowsDirectReadmission(app)
+	writer := installed.durableMemberWriter
+	return writer != nil && writer.PackageRoot == app && writer.OriginalH && writer.AllowsDirectReadmission
 }
 
 func (op *snajpagentDurableMember) originalDWriter() bool {
@@ -282,6 +283,9 @@ func (op *snajpagentDurableMember) advance(ctx context.Context, row inputdeliver
 	case inputdelivery.ManagedIntakeDispatching:
 		return op.reconcile(ctx, row, true)
 	case inputdelivery.ManagedIntakeQueued:
+		if !op.qualifiedWriter() {
+			return sessionlaunch.ErrHeld
+		}
 		if row.Destination != op.destination {
 			if err := op.check(ctx); err != nil {
 				return err

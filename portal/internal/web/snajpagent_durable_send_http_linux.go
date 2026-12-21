@@ -208,7 +208,7 @@ func (op *snajpagentDurableSendRequest) checkOperator(ctx context.Context) error
 
 func (op *snajpagentDurableSendRequest) checkPublication(ctx context.Context) error {
 	if op.member != nil {
-		if !op.server.snajpagentDurableMemberConfigured() {
+		if !op.server.snajpagentDurableMemberConfigured() || !op.member.qualifiedWriter() {
 			return sessionlaunch.ErrHeld
 		}
 		return op.member.check(ctx)
