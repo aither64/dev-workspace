@@ -43,7 +43,7 @@ func readProtectedFinalMarker(raw []byte, rows []Row, rawRows []byte) (*Protecte
 	for i := len(rows) - 1; i >= 0; i-- {
 		row := rows[i]
 		if row.ID == answer.RowID && row.Role == "assistant" && row.TurnID == answer.TurnID &&
-			row.TurnStatus != "interrupted" && strings.TrimSpace(row.Text) != "" {
+			(row.TurnStatus == "" || row.TurnStatus == "completed") && strings.TrimSpace(row.Text) != "" {
 			if strings.ContainsRune(row.Text, utf8.RuneError) && !validFinalUnicodeEscapes(rawRows) {
 				return nil, ErrSourceLost
 			}

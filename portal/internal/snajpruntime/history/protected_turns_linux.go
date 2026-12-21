@@ -191,6 +191,14 @@ func (d *protectedTurnDecoder) turn(fields helperFields) bool {
 	switch outcome {
 	case "turn_interrupted":
 		status = "interrupted"
+	case "turn_failed":
+		// The native failure proof only covers later plain lead Submit and
+		// shared Room input on an original Full owner.
+		if kind != "direct" || privateSHA != "" || d.request.Fork != (protectedFork{}) ||
+			(leading != "" && (peer || start <= d.request.Initial.Sequence)) {
+			return false
+		}
+		status = "failed"
 	case "turn_completed", "turn_completed_silent":
 	default:
 		return false
@@ -303,6 +311,9 @@ func (d *protectedTurnDecoder) bindItems(raw json.RawMessage, turn, status, lead
 				row.Input = ProtectedTurnInput{Sequence: input.Sequence, Request: input.ID, PrivateInputSHA256: privateSHA}
 			}
 		} else {
+			if status == "failed" && role != "tool" {
+				return false
+			}
 			switch role {
 			case "user":
 				source, event, ok := protectedTurnEventID(id)
