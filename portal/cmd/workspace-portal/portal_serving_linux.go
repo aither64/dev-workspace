@@ -440,10 +440,12 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 	if primary || previous {
 		nativeDigest = snajpagentDirectWriterDigest(native)
 	}
+	originalH := nativeDigest == "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1" // 971f0d54
 	pair := &portalweb.SnajpagentPairedWriter{
 		PackageRoot:                app,
 		Check:                      check,
-		AllowsDirectReadmission:    nativeDigest == "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1", // H
+		AllowsDirectReadmission:    originalH,
+		OriginalH:                  originalH,
 		DurableDirectSnapshotReady: nativeDigest == "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3", // D
 		CheckFileContinuity: func(ctx context.Context) error {
 			if err := check(ctx); err != nil {
