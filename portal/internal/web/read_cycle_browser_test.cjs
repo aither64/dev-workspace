@@ -1534,7 +1534,7 @@ function activityPage({pi=false}={}) {
    thread:options=>{const read=deferred();transcriptReads.push({...read,signal:options.signal});return read.promise;},eventsPath:()=>"/events"},
   conversationAssets:{createConversationSync:options=>{syncOptions=options;return context.sync;},renderConnectionStatus(){}},
   pagingHelpersAvailable:false,settingsWriteGeneration:0,piDispatchRevision:0,lastSyncStatus:"",dispatchReadReady:false,
-  threadActive:true,messageDispatchInFlight:false,piWorkflows:null,goalView:null,goalPolicyView:null,messageDispatcher:null,
+  threadActive:true,messageDispatchInFlight:false,piWorkflows:null,goalView:null,goalPolicyView:null,messageDispatcher:null,checkCodexRecovery(){},resetCodexRecovery(){},
   refreshPending(){},refreshQueue(){},scheduleHistoryRepair(){},updateMessageActions(){},reconcilePiPendingMessages(){}};
  const badgeStart=source.indexOf("  const threadStatusBadge ="),badgeEnd=source.indexOf(";",badgeStart)+1;
  const activitySource = appSection("  const renderConversationWork =", "  const loadMessageReceipts =");

@@ -32,7 +32,8 @@ type planDeliveryWire struct {
 	mu                                        sync.Mutex
 	t                                         *testing.T
 	cwd, rollout, mode, latest, status        string
-	starts, updates, resumes                  int
+	loadedStatus, loadedApproval              string
+	loads, starts, updates, resumes           int
 	queues                                    int
 	requireMode                               string
 	expectedInput                             string
@@ -80,12 +81,23 @@ func (p *planDeliveryWire) serve(socket string) {
 			p.mu.Lock()
 			var result any = map[string]any{}
 			failure := ""
+			failureCode := -32000
 			var notify any
 			switch req["method"] {
 			case "initialize":
 				result = map[string]any{"userAgent": "codex/fixture"}
 			case "thread/goal/get":
 				result = map[string]any{"goal": nil}
+			case "account/rateLimits/read":
+				result = map[string]any{"rateLimits": map[string]any{}}
+			case "thread/start":
+				p.loads++
+				p.loadedApproval, _ = params["approvalPolicy"].(string)
+				if p.loadedApproval == "" {
+					p.loadedApproval = "never"
+				}
+				result = map[string]any{"thread": map[string]any{"id": "thread-1", "sessionId": "fixture-load", "cwd": p.cwd},
+					"approvalPolicy": p.loadedApproval, "sandbox": map[string]any{"type": "dangerFullAccess"}}
 			case "thread/unsubscribe":
 				if thread != "thread-1" {
 					failure = "unsubscribe must address the fixture's retained thread"
@@ -96,7 +108,11 @@ func (p *planDeliveryWire) serve(socket string) {
 			case "model/list":
 				result = map[string]any{"data": []codex.Model{{ID: "retained-model", Model: "retained-model", DisplayName: "Retained model", IsDefault: true, DefaultReasoningEffort: "xhigh", SupportedReasoningEfforts: []codex.ReasoningEffortOption{{ReasoningEffort: "xhigh"}}}}}
 			case "thread/read":
-				result = map[string]any{"thread": map[string]any{"id": thread, "cwd": p.cwd, "path": p.rollout, "source": "vscode", "modelProvider": "fixture", "model": "retained-model", "reasoningEffort": "xhigh", "status": map[string]any{"type": "idle"}}}
+				status := "idle"
+				if p.loadedStatus != "" {
+					status = p.loadedStatus
+				}
+				result = map[string]any{"thread": map[string]any{"id": thread, "sessionId": "fixture-load", "cwd": p.cwd, "path": p.rollout, "source": "vscode", "modelProvider": "fixture", "model": "retained-model", "reasoningEffort": "xhigh", "status": map[string]any{"type": status}}}
 			case "thread/turns/list":
 				items := []any{}
 				if p.latest == "plan-turn" {
@@ -174,9 +190,15 @@ func (p *planDeliveryWire) serve(socket string) {
 				if p.expectedInput != "" && !strings.HasPrefix(text, p.expectedInput) || p.expectedInput == "" && text != "Implement the plan." && text != "manual message" {
 					p.t.Error("delivery changed input", text)
 				}
-				p.latest, p.status = "implementation", "inProgress"
+				if req["method"] == "turn/start" {
+					p.latest = "implementation"
+				}
+				p.status = "inProgress"
 				p.items = []any{map[string]any{"turnId": p.latest, "item": map[string]any{"id": "input-" + id, "type": "userMessage", "clientId": id, "content": []any{map[string]any{"type": "text", "text": text}}}}}
 				result = map[string]any{"turn": map[string]any{"id": p.latest}}
+				if req["method"] == "turn/steer" {
+					result = map[string]any{"turnId": p.latest}
+				}
 				if p.lost {
 					p.hide = true
 					result = map[string]any{"turn": map[string]any{}}
@@ -197,7 +219,7 @@ func (p *planDeliveryWire) serve(socket string) {
 			reply := map[string]any{"id": req["id"], "result": result}
 			if failure != "" {
 				delete(reply, "result")
-				reply["error"] = map[string]any{"code": -32000, "message": failure}
+				reply["error"] = map[string]any{"code": failureCode, "message": failure}
 			}
 			out, _ := json.Marshal(reply)
 			if conn.Write(context.Background(), websocket.MessageText, out) != nil {
@@ -325,6 +347,320 @@ func (f *planDeliveryFixture) request(ctx context.Context, id, turn, action stri
 	w := httptest.NewRecorder()
 	f.s.Handler().ServeHTTP(w, r)
 	return w
+}
+
+func TestGuardedMessageHoldsAfterSuccessfulStartWithoutPolicyCoverage(t *testing.T) {
+	f := newRetryBackendBrowserFixture(t, false, true)
+	ctx := context.Background()
+	const thread, message, id = "thread-1", "manual message", "00000000-0000-4000-8000-000000000075"
+	f.manual.mu.Lock()
+	f.manual.mode, f.manual.latest = "default", "completed-fixture"
+	f.manual.writeMode()
+	f.manual.mu.Unlock()
+	f.s.config.VerifyThread = f.client.VerifyThread
+	if got, err := f.client.StartThreadWithSettings(ctx, f.manual.cwd, nil, codex.ThreadSettings{}); err != nil || got != thread {
+		t.Fatalf("successful native thread start: %q, %v", got, err)
+	}
+	if err := f.client.ConfirmRetryBinding(ctx, thread, codex.ThreadPolicy{}); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := session.Find(f.s.config.Workspace, "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observation, err := monitorViewIdentity(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(text string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"message":%q,"clientUserMessageId":%q,"retry":true}`, text, id)
+		request := httptest.NewRequest(http.MethodPost, "/codex/conversations/example/message", strings.NewReader(body))
+		request.Header.Set("Origin", f.s.config.BaseURL)
+		request.Header.Set("X-Workspace-Worker-Condition", observation+"/"+thread)
+		recorder := httptest.NewRecorder()
+		f.s.Handler().ServeHTTP(recorder, request)
+		return recorder
+	}
+	// The native start succeeds without any attestation that its listener
+	// was attached. No observation here can authorize a fresh guarded input.
+	held := post(message)
+	if held.Code != http.StatusConflict || !strings.Contains(held.Body.String(), "message_delivery_unknown") {
+		t.Fatalf("successful thread/start authorized input: %d %s", held.Code, held.Body)
+	}
+	if err := f.client.PrepareSend(thread, message, id, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if changed := post("changed input"); changed.Code != http.StatusNotFound {
+		t.Fatalf("guard admitted a changed prepared input: %d %s", changed.Code, changed.Body)
+	}
+	const otherID = "00000000-0000-4000-8000-000000000076"
+	if err := f.client.PrepareSend(thread, message, otherID, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if blocked := post(message); blocked.Code != http.StatusNotFound {
+		t.Fatalf("guard ignored another unresolved input: %d %s", blocked.Code, blocked.Body)
+	}
+	if removed, err := f.client.DiscardPreparedSend(thread, message, otherID, ""); err != nil || !removed {
+		t.Fatalf("discard unrelated synthetic preparation: %v, %v", removed, err)
+	}
+	held = post(message)
+	if held.Code != http.StatusConflict || !strings.Contains(held.Body.String(), "message_delivery_unknown") {
+		t.Fatalf("loaded status alone rearmed Send: %d %s", held.Code, held.Body)
+	}
+	f.manual.mu.Lock()
+	defer f.manual.mu.Unlock()
+	if f.manual.starts != 0 || f.manual.resumes != 0 {
+		t.Fatal("guarded Send wrote input or resumed without policy coverage")
+	}
+}
+
+func TestGuardedMessageFileRecoveryUsesExistingBinding(t *testing.T) {
+	f := newPlanDeliveryFixture(t)
+	ctx := context.Background()
+	const thread, caption, id = "thread-1", "manual message", "00000000-0000-4000-8000-000000000075"
+	f.wire.mu.Lock()
+	f.wire.mode, f.wire.latest, f.wire.expectedInput = "default", "completed-fixture", caption
+	f.wire.writeMode()
+	f.wire.mu.Unlock()
+	f.s.config.VerifyThread = f.client.VerifyThread
+	if err := f.client.VerifyThread(ctx, thread, f.wire.cwd); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := session.Find(f.s.config.Workspace, "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := monitorViewIdentity(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(text string, attachments []string, retry bool) *httptest.ResponseRecorder {
+		t.Helper()
+		body, err := json.Marshal(guardedMessageRequest{
+			Message: text, ClientMessageID: id, AttachmentIDs: attachments, Retry: retry,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/codex/conversations/example/message", strings.NewReader(string(body)))
+		req.Header.Set("Origin", f.s.config.BaseURL)
+		if retry {
+			req.Header.Set("X-Workspace-Worker-Condition", owner+"/"+thread)
+		}
+		out := httptest.NewRecorder()
+		f.s.Handler().ServeHTTP(out, req)
+		return out
+	}
+	// The receipt route cannot open a new scope even when it names files.
+	noScope := post(caption, []string{preparationTestID(99)}, true)
+	if noScope.Code != http.StatusConflict || !strings.Contains(noScope.Body.String(), "message_delivery_unknown") {
+		t.Fatalf("missing scope: %d %s", noScope.Code, noScope.Body)
+	}
+	epoch, err := session.CompletedRemovalHistory(f.s.config.Workspace, "example", f.s.config.UserStateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.uploadStore.ExistingSessionScope(ctx, "example", thread, epoch); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("receipt lookup created an upload scope: %v", err)
+	}
+
+	f.s.uploadStore.MinFreeBytes = 0
+	files, err := f.s.sessionUploads(ctx, "example", thread, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for i, name := range []string{"first.txt", "second.txt"} {
+		file, err := files.Create(ctx, conversation.UploadRequest{ClientID: preparationTestID(i + 100), Name: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := files.Complete(ctx, file.ID); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, file.ID)
+	}
+	checkUnchanged := unchangedCreationWriterFile(t, filepath.Join(f.s.uploadStore.Directory, "catalog.json"))
+	missing := post(caption, ids, true)
+	checkUnchanged()
+	if _, found, err := files.ReadBoundSend(ctx, id, caption, ids); err != nil || found {
+		t.Fatalf("receipt lookup bound unissued files: found %t, %v", found, err)
+	}
+	if missing.Code != http.StatusConflict || !strings.Contains(missing.Body.String(), "message_delivery_unknown") {
+		t.Fatalf("missing original: %d %s", missing.Code, missing.Body)
+	}
+	f.wire.mu.Lock()
+	if f.wire.starts != 0 || f.wire.resumes != 0 || f.wire.updates != 0 {
+		t.Error("receipt lookup issued input or changed the worker")
+	}
+	f.wire.mu.Unlock()
+
+	initial := post(caption, ids, false)
+	var original codex.SendReceipt
+	if initial.Code != http.StatusAccepted || json.Unmarshal(initial.Body.Bytes(), &original) != nil ||
+		original.ClientUserMessageID != id || original.TurnID == "" {
+		t.Fatalf("ordinary Send: %d %s", initial.Code, initial.Body)
+	}
+	wire, found, err := files.ReadBoundSend(ctx, id, caption, ids)
+	if err != nil || !found {
+		t.Fatalf("ordinary Send did not bind files: found %t, %v", found, err)
+	}
+	checkUnchanged = unchangedCreationWriterFile(t, filepath.Join(f.s.uploadStore.Directory, "catalog.json"))
+	recovered := post(caption, ids, true)
+	var replay codex.SendReceipt
+	if recovered.Code != http.StatusAccepted || json.Unmarshal(recovered.Body.Bytes(), &replay) != nil || replay != original {
+		t.Fatalf("bound Send receipt: %d %s", recovered.Code, recovered.Body)
+	}
+	for _, request := range []struct {
+		message string
+		ids     []string
+	}{
+		{caption, []string{ids[1], ids[0]}},
+		{wire, nil},
+	} {
+		crossed := post(request.message, request.ids, true)
+		if crossed.Code == http.StatusAccepted {
+			t.Fatal("receipt lookup accepted changed attachment identity")
+		}
+	}
+	checkUnchanged()
+	f.wire.mu.Lock()
+	defer f.wire.mu.Unlock()
+	if f.wire.starts != 1 || f.wire.message != wire {
+		t.Fatalf("expected one native input with the bound wire prompt, got %d", f.wire.starts)
+	}
+}
+
+func TestGuardedMessageReconcilesCLIInputAfterViewerReplacement(t *testing.T) {
+	for _, mode := range []string{"idle", "active"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPlanDeliveryFixture(t)
+			ctx := context.Background()
+			const thread, message, id = "thread-1", "manual message", "00000000-0000-4000-8000-000000000075"
+			active := mode == "active"
+			f.wire.mu.Lock()
+			f.wire.mode, f.wire.latest, f.wire.loadedStatus = "default", "original-turn", mode
+			if active {
+				f.wire.status = "inProgress"
+			}
+			f.wire.writeMode()
+			f.wire.mu.Unlock()
+			cli := codex.NewWithOptions(f.socket, codex.ClientOptions{SubmissionLedgerPath: f.ledger, PreserveThreadInstructionsOnResume: true})
+			defer cli.Close()
+			policy := codex.ThreadPolicy{ApprovalPolicy: "never", DeveloperInstructions: "CLI policy"}
+			if got, err := cli.StartThreadWithSettings(ctx, f.wire.cwd, nil, codex.ThreadSettings{Policy: policy}); err != nil || got != thread {
+				t.Fatalf("CLI load: %q, %v", got, err)
+			}
+			connectViewer := func() {
+				f.s.config.VerifyThread = f.client.VerifyThread
+				if err := f.client.VerifyThread(ctx, thread, f.wire.cwd); err != nil {
+					t.Fatal(err)
+				}
+			}
+			connectViewer()
+			// A saved policy binding and all public native identities can
+			// survive a load that the viewer never witnessed.
+			if err := f.client.ConfirmRetryBinding(ctx, thread, codex.ThreadPolicy{}); err != nil {
+				t.Fatal(err)
+			}
+			readIdentity := func() (map[string]any, error) {
+				var reply struct {
+					Thread map[string]any `json:"thread"`
+				}
+				err := f.client.Request(ctx, "thread/read", map[string]any{"threadId": thread, "excludeTurns": true}, &reply)
+				return reply.Thread, err
+			}
+			before, err := readIdentity()
+			if err != nil || before["sessionId"] == nil || before["sessionId"] == "" {
+				t.Fatalf("read unchanged native identity: %+v, %v", before, err)
+			}
+			f.wire.mu.Lock()
+			f.wire.loadedApproval = "on-request"
+			f.wire.mu.Unlock()
+			after, err := readIdentity()
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatalf("fixture policy change was visible in passive metadata: %+v, %v", after, err)
+			}
+			summary, err := session.Find(f.s.config.Workspace, "example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner, err := monitorViewIdentity(summary)
+			if err != nil {
+				t.Fatal(err)
+			}
+			post := func(text, requestID string) *httptest.ResponseRecorder {
+				body := fmt.Sprintf(`{"message":%q,"clientUserMessageId":%q,"retry":true}`, text, requestID)
+				request := httptest.NewRequest(http.MethodPost, "/codex/conversations/example/message", strings.NewReader(body))
+				request.Header.Set("Origin", f.s.config.BaseURL)
+				request.Header.Set("X-Workspace-Worker-Condition", owner+"/"+thread)
+				out := httptest.NewRecorder()
+				f.s.Handler().ServeHTTP(out, request)
+				return out
+			}
+			expectUnknown := func(state, requestID string) {
+				t.Helper()
+				reply := post(message, requestID)
+				if reply.Code != http.StatusConflict || !strings.Contains(reply.Body.String(), "message_delivery_unknown") {
+					t.Fatalf("%s: %d %s", state, reply.Code, reply.Body)
+				}
+			}
+			expectUnknown("absent on the separate viewer", id)
+			preparedID := id
+			if err := cli.PrepareSend(thread, message, preparedID, "", active); err != nil {
+				t.Fatal(err)
+			}
+			f.restart(t)
+			connectViewer()
+			expectUnknown("exact preparation on the fresh viewer", preparedID)
+			f.wire.mu.Lock()
+			if f.wire.loads != 1 || f.wire.starts != 0 || f.wire.resumes != 0 || f.wire.updates != 0 {
+				t.Error("unwitnessed retry attempted native input or changed the load")
+			}
+			f.wire.lost = true
+			f.wire.mu.Unlock()
+			// The separate CLI issues the input. Keep the receipt lost and
+			// the matching native row hidden from the viewer.
+			var unknown *codex.UnknownSendOutcomeError
+			if _, err := cli.Send(ctx, thread, message, id, ""); !errors.As(err, &unknown) {
+				t.Fatalf("CLI did not leave an uncertain submission: %v", err)
+			}
+			f.restart(t)
+			connectViewer()
+			blocked := post(message, id)
+			if blocked.Code != http.StatusNotFound && blocked.Code != http.StatusConflict {
+				t.Fatalf("hidden acceptance crossed the retained gate: %d %s", blocked.Code, blocked.Body)
+			}
+			f.wire.mu.Lock()
+			f.wire.hide = false
+			resumes := f.wire.resumes
+			f.wire.mu.Unlock()
+			if changed := post("different message", id); changed.Code != http.StatusNotFound {
+				t.Fatalf("changed original: %d %s", changed.Code, changed.Body)
+			}
+			var receipt codex.SendReceipt
+			for i := 0; i < 2; i++ {
+				reply := post(message, id)
+				var current codex.SendReceipt
+				if reply.Code != http.StatusAccepted || json.Unmarshal(reply.Body.Bytes(), &current) != nil ||
+					current.ClientUserMessageID != id || current.TurnID == "" || current.Steered != active || i > 0 && current != receipt {
+					t.Fatalf("late original acceptance: %d %s", reply.Code, reply.Body)
+				}
+				receipt = current
+			}
+			f.wire.mu.Lock()
+			defer f.wire.mu.Unlock()
+			method := "turn/start"
+			if active {
+				method = "turn/steer"
+			}
+			if f.wire.loads != 1 || f.wire.starts != 1 || f.wire.messageID != id || f.wire.sendMethod != method || f.wire.loadedApproval != "on-request" ||
+				f.wire.resumes != resumes || f.wire.updates != 0 {
+				t.Fatalf("receipt recovery changed native work: inputs %d, resumes %d, settings %d",
+					f.wire.starts, f.wire.resumes-resumes, f.wire.updates)
+			}
+		})
+	}
 }
 
 func TestPlanDeliveryManagedHTTPFreshAndPreparedRestart(t *testing.T) {

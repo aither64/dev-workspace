@@ -23,8 +23,9 @@ const dispatchKey = "workspace-portal.message-dispatch.example.thread-1";
     page.on("request", request => {
       const path = new URL(request.url()).pathname;
       if (request.method() === "GET" && path === "/api/sessions/example/activity") activityReads++;
-      if (request.method() === "POST" && [messagePath, "/api/sessions/example/continue",
-        "/api/sessions/example/queue", "/api/sessions/example/queue/start"].includes(path)) {
+      if (request.method() === "POST" && [messagePath, "/codex/conversations/example/message",
+        "/api/sessions/example/continue", "/api/sessions/example/queue",
+        "/api/sessions/example/queue/start"].includes(path)) {
         executionRequests.push({path, body: request.postDataJSON()});
       }
     });
@@ -32,17 +33,22 @@ const dispatchKey = "workspace-portal.message-dispatch.example.thread-1";
     const receipt = page.locator("#message-receipts .message-receipt").filter({hasText: originalText});
     const savedAttempt = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), attemptKey);
     const savedDispatch = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), dispatchKey);
-    const assertRequests = count => {
-      assert.equal(executionRequests.length, count, "only explicit original message requests may execute");
-      assert(executionRequests.every(request => request.path === messagePath), "no Continue or queue action");
+    const assertRequests = expected => assert.deepEqual(executionRequests, expected,
+      "reload and History must not POST a retry, Continue or queue action");
+    const assertPending = async () => {
+      await expect(receipt).toContainText("Checking delivery…");
+      await expect(receipt).toHaveAttribute("data-receipt-state", "unknown");
+      await expect(receipt.getByRole("button", {name: "Retry original", exact: true})).toHaveCount(0);
+      await expect(receipt.getByRole("button", {name: "Send another copy…", exact: true})).toHaveCount(0);
+      await expect(receipt.getByRole("button", {name: "Drop message", exact: true})).toBeVisible();
     };
     await page.goto(`${baseURL}/example/#codex`, {waitUntil: "domcontentloaded"});
     await expect(page.locator("body")).toHaveAttribute("data-lifecycle", "active");
     await expect(send).toBeEnabled();
     await expect.poll(() => activityReads).toBeGreaterThan(0);
     await expect(page.locator("#codex-duration")).not.toHaveText("Timing unavailable");
-    assertRequests(0); // Idle timing must not activate execution.
-    const attachmentIds = [];
+    assertRequests([]); // Idle timing must not activate execution.
+    const attachmentIds = [], originalRequests = [];
     if (scenario === "accepted") {
       await expect(page.locator("#message-upload-controls .codex-upload-toggle")).toBeEnabled();
       const uploadResponse = page.waitForResponse(response => response.request().method() === "POST" &&
@@ -66,8 +72,22 @@ const dispatchKey = "workspace-portal.message-dispatch.example.thread-1";
       assert.equal(settings.request().postDataJSON().collaborationMode, "plan");
       await expect(plan).toHaveAttribute("aria-pressed", "true");
       await expect(send).toBeEnabled();
+
+      // Submit the original once before restoring the older browser records.
+      // Keep native History hidden until the fixture releases that evidence.
+      const body = {message: originalText, clientUserMessageId: originalID, retry: false, attachmentIds};
+      assertRequests([]);
+      const response = await page.evaluate(async ({path, body}) => {
+        const response = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(body)});
+        return {status: response.status, receipt: await response.json()};
+      }, {path: messagePath, body});
+      assert.equal(response.status, 202, JSON.stringify(response.receipt));
+      assert.equal(response.receipt.clientUserMessageId, originalID);
+      assert(response.receipt.turnId, "real admission must return an exact accepted receipt");
+      originalRequests.push({path: messagePath, body});
     }
-    assertRequests(0);
+    assertRequests(originalRequests);
     const attempt = {id: originalID, message: originalText, action: "send", attachmentIds,
       context: "", state: "unknown"};
     await page.evaluate(({attempt, attemptKey, dispatchKey}) => {
@@ -76,7 +96,8 @@ const dispatchKey = "workspace-portal.message-dispatch.example.thread-1";
       sessionStorage.setItem(dispatchKey, JSON.stringify({schema: 1, entries: [attempt]}));
     }, {attempt, attemptKey, dispatchKey});
     // The Go fixture creates a real exit75 failure, then runs the production
-    // coordinator step on the second read. These GETs replace no HTTP response.
+    // coordinator step on the second read. The last read releases accepted
+    // native History when available. These GETs replace no HTTP response.
     const recoveryRead = async () => {
       const response = await page.request.get(`${baseURL}/api/sessions/example/recovery`);
       assert.equal(response.status(), 200);
@@ -87,76 +108,48 @@ const dispatchKey = "workspace-portal.message-dispatch.example.thread-1";
     assert.match(failed.error, /another dev-session command is changing example/);
     const readsBeforeFailureReload = activityReads;
     await page.reload({waitUntil: "domcontentloaded"});
-    await expect(receipt).toContainText("Outcome unknown.");
+    await assertPending();
     await expect(send).toBeDisabled();
     await expect(page.locator("#session-recovery")).toContainText(failed.error.trim());
     await expect(page.locator("#codex-duration")).toHaveText("Timing unavailable");
     assert.equal(activityReads, readsBeforeFailureReload, "unavailable recovery fetched activity");
-    const retry = receipt.getByRole("button", {name: "Retry original", exact: true});
-    await expect(retry).toBeDisabled();
-    assertRequests(0);
+    assertRequests(originalRequests);
     const recovered = await recoveryRead();
     assert.equal(recovered.state, "idle");
     assert.equal(recovered.executionHeld, true);
     // Ordinary page refresh discovers readiness without another reload or send.
     await expect(send).toBeEnabled({timeout: 20000});
     await expect(page.locator("#session-recovery")).toBeHidden();
-    await expect(retry).toBeEnabled();
     await expect.poll(() => activityReads).toBeGreaterThan(readsBeforeFailureReload);
     await expect(page.locator("#codex-duration")).not.toHaveText("Timing unavailable");
-    assertRequests(0); // Reload, details and restored dispatcher must stay read-only.
-    const messageResponse = page.waitForResponse(response => response.request().method() === "POST" &&
-      new URL(response.url()).pathname === messagePath);
-    await retry.click();
-    const response = await messageResponse;
-    const raw = await response.text();
-    console.log(`${engineName}/${scenario} actual message HTTP ${response.status()}: ${raw}`);
-    assertRequests(1);
-    assert.deepEqual(executionRequests[0].body, {
-      message: originalText, clientUserMessageId: originalID, retry: true,
-      ...(attachmentIds.length ? {attachmentIds} : {}),
-    });
-    const result = JSON.parse(raw);
+    await assertPending();
+    assertRequests(originalRequests);
+
     if (scenario === "accepted") {
-      assert.equal(response.status(), 202, raw);
-      assert.equal(result.clientUserMessageId, originalID);
-      assert(result.turnId, "real admission must return the original accepted receipt");
-      await expect(receipt).toContainText("Sent to Codex");
-      const saved = await savedAttempt();
-      assert.equal(saved.state, "accepted");
-      assert.equal(saved.message, originalText);
-      assert.deepEqual(saved.attachmentIds, attachmentIds);
-    } else {
-      assert.equal(response.status(), 409, raw);
-      assert.equal(result.code, "message_delivery_unknown");
-      assert.equal(result.notSent, false);
-      await expect(receipt).toContainText("Outcome unknown.");
-      await expect(page.locator("#message-submission-status")).toContainText("Retry the original submission to check its status.");
-      const saved = await savedAttempt();
-      assert.equal(saved.state, undefined, "the send receipt encodes uncertainty by omitting a delivery state");
-      assert.equal(saved.message, originalText);
-      assert.deepEqual(saved.attachmentIds || [], []);
-      const dispatch = await savedDispatch();
-      assert.equal(dispatch.entries.length, 1);
-      assert.equal(dispatch.entries[0].id, originalID);
-      assert.equal(dispatch.entries[0].state, "unknown");
+      const reveal = await recoveryRead();
+      assert.equal(reveal.state, "idle");
+      assert.equal(reveal.executionHeld, true);
     }
     await page.reload({waitUntil: "domcontentloaded"});
     await expect(send).toBeEnabled();
-    await expect(receipt).toContainText(scenario === "accepted" ? "Sent to Codex" : "Outcome unknown.");
-    assertRequests(1); // Neither an accepted nor uncertain original is replayed.
-    const saved = await savedAttempt();
-    assert(saved, "the original receipt key must remain present");
-    assert.equal(saved.message, originalText);
-    assert.deepEqual(saved.attachmentIds || [], attachmentIds);
-    const dispatch = await savedDispatch();
-    assert.deepEqual(dispatch.entries, scenario === "accepted" ? [] : [{...attempt, retryable: false, retry: true}]);
-    if (scenario === "unknown") {
-      await expect(page.locator("#codex-duration")).not.toHaveText("Timing unavailable");
+    if (scenario === "accepted") {
+      const transcript = page.locator("#transcript");
+      await expect(transcript).toContainText(originalText);
+      await expect(transcript.getByText("recovery-original.txt", {exact: true})).toBeVisible();
+      await expect.poll(async () => (await savedDispatch()).entries).toEqual([]);
+      await expect(receipt).toHaveCount(0);
     } else {
-      await expect.poll(() => activityReads).toBeGreaterThan(0);
+      await expect(page.locator("#codex-duration")).not.toHaveText("Timing unavailable");
+      await assertPending();
+      const saved = await savedAttempt();
+      assert.equal(saved.state, undefined, "the older receipt encodes uncertainty by omitting a delivery state");
+      assert.equal(saved.codexObservation, undefined);
+      assert.equal(saved.message, originalText);
+      assert.deepEqual(saved.attachmentIds || [], []);
+      assert.deepEqual((await savedDispatch()).entries, [attempt]);
     }
+    assertRequests(originalRequests);
     assert.deepEqual(errors, []);
-    console.log(`${engineName}/${scenario}: original identity retained through actual HTTP admission and reload`);
+    console.log(`${engineName}/${scenario}: original identity retained through recovery and passive History`);
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

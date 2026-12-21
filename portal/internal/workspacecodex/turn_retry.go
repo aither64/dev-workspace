@@ -333,7 +333,8 @@ func holdRetryEvidence(tx *turnretry.Transaction) error {
 // Generic delivery identity is authoritative even when bounded retry evidence
 // has been retired. Reconciliation precedes cancellation, capture and rebind;
 // accepted input must never acquire today's settings or epoch on replay.
-func (c *Client) reconcileRetrySend(ctx context.Context, tx *turnretry.Transaction, thread, text, id, action string, options codex.TurnOptions) (codex.SendReceipt, bool, error) {
+// Only ordinary dispatch may use a managed snapshot as admission evidence.
+func (c *Client) reconcileRetrySend(ctx context.Context, state *turnretry.State, thread, text, id, action string, options codex.TurnOptions) (codex.SendReceipt, bool, error) {
 	started := time.Now()
 	receipt, found, err := c.ReconcileSendWithOptions(ctx, thread, text, id, action, options)
 	c.observeManagedDelivery(thread, id, "receipt-reconciliation", started, err)
@@ -354,12 +355,14 @@ func (c *Client) reconcileRetrySend(ctx context.Context, tx *turnretry.Transacti
 	if err != nil || found {
 		return receipt, found, err
 	}
-	p, err := tx.State.Snapshot(id)
-	if err != nil {
-		return codex.SendReceipt{}, false, err
-	}
-	if p != nil && p.TextDigest == textHash(text) {
-		return codex.SendReceipt{}, false, nil
+	if state != nil {
+		p, err := state.Snapshot(id)
+		if err != nil {
+			return codex.SendReceipt{}, false, err
+		}
+		if p != nil && p.TextDigest == textHash(text) {
+			return codex.SendReceipt{}, false, nil
+		}
 	}
 	started = time.Now()
 	if prepared, err := c.Client.IsPreparedSendWithOptions(thread, text, id, action, options); err != nil || prepared {
@@ -556,6 +559,18 @@ func (c *Client) SendMemberAssignmentWithOptions(ctx context.Context, thread, te
 	return c.sendWithOptions(ctx, thread, text, id, action, options, false)
 }
 
+type guardedSendRetryKey struct{}
+
+// GuardedSendRetry captures the ready connection for reconnect reconciliation.
+// The caller holds the conversation and lineage exclusions and applies the
+// returned function to both verification and Send.
+func (c *Client) GuardedSendRetry(thread string) func(context.Context) context.Context {
+	bind := c.Client.ReadyReadContext()
+	return func(ctx context.Context) context.Context {
+		return context.WithValue(bind(ctx), guardedSendRetryKey{}, thread)
+	}
+}
+
 func (c *Client) SendWithOptions(ctx context.Context, thread, text, id, action string, options codex.TurnOptions) (codex.SendReceipt, error) {
 	return c.sendWithOptions(ctx, thread, text, id, action, options, false)
 }
@@ -568,6 +583,10 @@ func (c *Client) SendRecoveredWithOptions(ctx context.Context, thread, text, id,
 }
 
 func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action string, options codex.TurnOptions, recovered bool) (codex.SendReceipt, error) {
+	expectedThread, guarded := ctx.Value(guardedSendRetryKey{}).(string)
+	if guarded && (expectedThread == "" || expectedThread != thread || id == "" || recovered) {
+		return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("guarded send identity is unavailable or changed")}
+	}
 	lineage, err := c.bindingReceiptTargets(thread)
 	if err != nil {
 		return codex.SendReceipt{}, err
@@ -576,9 +595,19 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 		if receipt, found, err := c.reconcileBindingSend(ctx, lineage, thread, text, id, action, options); err != nil || found {
 			return receipt, err
 		}
-		if !c.RetryAvailable() {
+		if !guarded && !c.RetryAvailable() {
 			return codex.SendReceipt{}, errors.New("current binding admission is unavailable")
 		}
+	} else if guarded {
+		// Acknowledged receipts can survive only in native history.
+		if receipt, found, err := c.reconcileRetrySend(ctx, nil, thread, text, id, action, options); err != nil || found {
+			return receipt, err
+		}
+	}
+	if guarded {
+		// This App Server exposes no continuous loaded-policy proof. Even a
+		// successful thread/start can leave the notification listener detached.
+		return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("earlier send has no confirmed receipt")}
 	}
 	send := c.sendWithRecovery
 	if recovered {
@@ -597,7 +626,8 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 		return receipt, err
 	}
 	defer tx.Close()
-	if receipt, found, err := c.reconcileRetrySend(ctx, tx, thread, text, id, action, options); err != nil || found {
+	receipt, found, err := c.reconcileRetrySend(ctx, &tx.State, thread, text, id, action, options)
+	if err != nil || found {
 		if err == nil {
 			retryReceiptDiagnostic(thread, recoverRetryReceipt(tx, id, text, receipt))
 		}
@@ -662,7 +692,7 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 			}
 		}
 	}
-	receipt, err := send(context.WithValue(ctx, retryTransactionKey{}, tx), thread, text, id, action, options)
+	receipt, err = send(context.WithValue(ctx, retryTransactionKey{}, tx), thread, text, id, action, options)
 	if err == nil && receipt.TurnID != "" {
 		// The durable generic receipt already proves delivery. Optional retry
 		// evidence cannot turn that acknowledgement into an unknown send.

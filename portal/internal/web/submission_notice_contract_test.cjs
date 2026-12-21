@@ -14,7 +14,7 @@ function fixture(options = {}) {
   const status = {hidden:true, textContent:"", classList:{toggle(){}}}, records = new Map(), pendingMessages = new Map();
   const form = {elements:{message:{value:"New draft"}}};
   const uploads = {values:["new-upload"], ids() {return this.values;}, ready:()=>true, clear() {this.values=[];}};
-  const context = vm.createContext({renderComposerStatus:helpers.renderComposerStatus, deliveryRetries: null, codexBackend:true, piBackend:false,
+  const context = vm.createContext({renderComposerStatus:helpers.renderComposerStatus, deliveryRetries: null, codexBackend:true, piBackend:false, body:{dataset:{}}, isTerminalCodexSend:helpers.isTerminalCodexSend, isOwnerBoundCodexSend:helpers.isOwnerBoundCodexSend,
     conversationID:"conversation", currentThreadId:"thread", slug:"session", interactive:true,
     confirm:()=>true, crypto:{randomUUID:()=>"00000000-0000-4000-8000-000000000100"},
     executionHeld:false, liveSettingsSaving:false, messageDispatchInFlight:false, planImplementationInFlight:false, messageDispatcher:null, enqueueMessageCopy:null, updateMessageActions(){}, form, composerUploads:uploads, pendingMessages,
@@ -33,6 +33,7 @@ function fixture(options = {}) {
   });
   vm.runInContext([
     section('  let piDispatchRevision =', '  let bindMessageComposer ='),
+    section('  const isCodexLookupOnly =', '  const isPendingPiSend ='),
     section('  let codexReceiptCheck =', '  let deliveryRetries ='),
     section('  const sameAttemptAttachments =', '  const configureDurableAttemptStore ='),
     section('  const submissionStatus =', '  const form = document.getElementById("message-form");'),

@@ -480,7 +480,15 @@
   };
   const isTerminalPiSend = entry => Boolean(entry && !entry.context && entry.action !== "queue" &&
     ["unsent", "failed"].includes(entry.state) && entry.retryable === false && entry.piTerminalNotSubmitted === true);
+  const isTerminalCodexSend = entry => entry?.state === "unsent" && entry.retryable === false &&
+    !entry.context && !entry.delivery && entry.action !== "queue";
   const isPiDelivery = entry => Boolean(entry && !entry.context && entry.action !== "queue" && ["steer", "followUp"].includes(entry.delivery));
+  const isOwnerBoundCodexSend = entry => Boolean(entry?.codexObservation && !entry.context && !entry.delivery &&
+    (entry.action === undefined || entry.action === "send"));
+  const isCodexLookupOnly = entry => isOwnerBoundCodexSend(entry) && entry.state === "unsent" &&
+    entry.codexLookupOnly === true && entry.retryable === undefined;
+  const sendRetryMetadata = (entry, retryable) => isOwnerBoundCodexSend(entry) && retryable === true ?
+    {codexLookupOnly: true, retryable: undefined} : {codexLookupOnly: undefined, retryable};
   const isPendingPiSend = (error, entry) => isPiDelivery(entry) && error?.status === 409 && error.code === "message_pending" &&
     error.pending === true && error.clientUserMessageId === entry.id && error.delivery === entry.delivery && error.notSent !== true;
   const messageReceiptLabel = (entry, backend = "codex") => entry.dropped || entry.dismissed || entry.state === "observed" ? "" :
@@ -504,8 +512,8 @@
     (entry.delivery === "steer" ? "Waiting for Pi to accept the steer." : "Waiting for Pi to accept the follow-up.") : "";
   // This tab owns dispatch order; the existing send/queue records still own
   // retry identity. Persist uncertainty before HTTP so reload never replays it.
-  const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, reconcile = entry => entry, backend = "codex", limit = 20, promote, validateWaiting, selectWaitingIndex, bindWaiting = entry => entry}) => {
-    let entries = [], active = false, activeID = null, paused = false, storageError = null;
+  const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, recoveryCondition, reconcile = entry => entry, backend = "codex", limit = 20, promote, validateWaiting, selectWaitingIndex, bindWaiting = entry => entry}) => {
+    let entries = [], active = false, activeID = null, recovering = false, paused = false, storageError = null;
     const confirmed = new Map();
     const fresh = new Set();
     // Pinned Send/Queue handlers return these exact validation errors before
@@ -542,14 +550,14 @@
       const owners = promote ? next.filter(entry => entry[protectedWaitingOwner]).map(entry => [entry.id, entry[protectedWaitingOwner]]) : [];
       const value = JSON.stringify({schema: 1, entries: next, ...(owners.length ? {waitingOwners: Object.fromEntries(owners)} : {})});
       try {
-        if (promote && storage.getItem(key) !== savedOrder) throw new Error("Saved message order changed");
+        if ((promote || recovering) && storage.getItem(key) !== savedOrder) throw new Error("Saved message order changed");
         storage.setItem(key, value);
         if (storage.getItem(key) !== value) throw new Error("Message order could not be verified");
         savedOrder = value;
       } catch (error) { throw new Error("Browser storage is unavailable; message order could not be saved.", {cause: error}); }
       entries = next;
     };
-    const publish = () => changed?.(entries.map(entry => ({...entry, ...(active && entry.id === activeID ? {state: "sending"} : {})})), active);
+    const publish = () => changed?.(entries.map(entry => ({...entry, ...(active && !recovering && entry.id === activeID ? {state: "sending"} : {})})), active);
     const checkCapacity = () => {
       if (storageError) throw new Error("Saved message order could not be loaded. Browser storage must be available before sending.");
       if (entries.length >= limit) throw new Error(`Up to ${limit} messages can wait in this tab. Resolve the first message before sending more.`);
@@ -575,11 +583,25 @@
         publish(); return false;
       }
     };
-    const drain = async (explicit = false, retrying = false) => {
-      if (active || storageError || !reconcileEntries(explicit, retrying) || paused || !entries.length) return;
+    const drain = async (explicit = false, retrying = false, recoveryID = null) => {
+      if (active || storageError || !entries.length) return;
+      if (recoveryID) {
+        try {
+          if (storage.getItem(key) !== savedOrder) throw new Error("Saved message order changed");
+        } catch (error) {
+          storageError = error;
+          paused = true; publish(); return;
+        }
+      }
+      if (!reconcileEntries(explicit, retrying) || paused && !recoveryID || !entries.length) return;
       const index = promote && selectWaitingIndex ? selectWaitingIndex(entries) : 0;
       const original = entries[index];
-      if (!original || !canDispatch(original, explicit) || original.state !== "waiting" || !explicit && original.retry && !retrying) return;
+      if (!original || !canDispatch(original, explicit)) return;
+      let condition;
+      if (recoveryID) {
+        if (original.id !== recoveryID || (original.state !== "unknown" && !isCodexLookupOnly(original)) ||
+            !(condition = recoveryCondition?.(original))) return;
+      } else if (original.state !== "waiting" || !explicit && original.retry && !retrying) return;
       if (promote) {
         active = true; activeID = original.id;
         try {
@@ -604,17 +626,26 @@
       const firstDispatch = fresh.delete(original.id);
       let attempted = false;
       active = true; activeID = original.id;
+      recovering = Boolean(condition);
       try {
-        persist([{...original, state: "unknown", retryable: false}, ...entries.slice(1)]);
+        // Receipt lookup cannot change what is known about the original send.
+        if (!recovering) {
+          persist([{...original, state: "unknown", retryable: false, codexLookupOnly: undefined}, ...entries.slice(1)]);
+        }
         publish();
         if (!confirmed.has(original.id)) {
           attempted = true;
-          const receipt = await send(original);
+          const receipt = await send(original, condition);
+          if (recovering && (!entries.some(entry => entry.id === original.id) || recoveryCondition(original) !== condition)) return;
+          if (recovering && (receipt?.clientUserMessageId !== original.id || typeof receipt.turnId !== "string" || !receipt.turnId || receipt.queuedSubmissionId)) {
+            throw new Error("Message delivery could not be confirmed.");
+          }
           if (backend === "pi" && isPiDelivery(original) && (receipt?.clientUserMessageId !== original.id || !receipt.turnId)) throw new Error("Pi delivery could not be confirmed.");
           confirmed.set(original.id, receipt);
         }
-        accepted(original, confirmed.get(original.id));
+        accepted(original, confirmed.get(original.id), {recovering});
         persist(entries.filter(entry => entry.id !== original.id));
+        paused = false;
       } catch (error) {
         if (backend === "pi" && !confirmed.has(original.id) && attempted && isPendingPiSend(error, original)) {
           try {
@@ -626,8 +657,9 @@
         // Positive transcript/HTTP evidence wins over a late transport failure.
         if (entries.some(entry => entry.id === original.id)) {
           paused = true;
-          const notSent = attempted && original.action === "send" && error.status === 503 &&
+          const sendRefused = attempted && original.action === "send" && error.status === 503 &&
             error.code === "message_not_sent" && error.notSent === true;
+          const notSent = !recovering && sendRefused;
           const refusedQueue = original.action === "queue" && attempted && error.status === 409 &&
             error.code === "daybreak_queue_unavailable" && error.notQueued === true && error.clientUserMessageId === original.id;
           const terminalPi = backend === "pi" && !original.context && notSent && error.retryable === false;
@@ -636,17 +668,17 @@
             try {
               persist(entries.map(entry => entry.id === original.id ? {...entry, state: notSent && !terminalPi ? "unsent" : "failed",
                 queueRefused: refusedQueue || undefined,
-                retryable: notSent && typeof error.retryable === "boolean" ? error.retryable : undefined,
+                ...sendRetryMetadata(original, notSent && typeof error.retryable === "boolean" ? error.retryable : undefined),
                 piTerminalNotSubmitted: terminalPi || undefined} : entry));
               error.notSent = true;
               error.piTerminal = terminalPi;
             } catch (_) {}
           }
           if (confirmed.has(original.id)) error.deliveryConfirmed = true;
-          failed?.(error, original);
+          failed?.(error, original, {recovering});
         }
       } finally {
-        active = false; activeID = null; publish();
+        active = false; activeID = null; recovering = false; publish();
         if (!paused) void drain();
       }
     };
@@ -656,9 +688,15 @@
       }
       persist([entry, ...entries]);
     };
+    const canRetry = (id, explicit, retained) => {
+      const head = entries[0] ?? retained;
+      return !active && head?.id === id && head.state !== "failed" &&
+        !(backend === "codex" && isTerminalCodexSend(head) && !confirmed.has(id)) && canDispatch(head, explicit);
+    };
     return {
       get entries() { return entries.map(entry => ({...entry})); },
       get active() { return active; },
+      canRetry(id, retained) { return !storageError && canRetry(id, false, retained); },
       get available() { return !storageError; },
       isConfirmed(id) { return confirmed.has(id); },
       checkCapacity,
@@ -679,11 +717,12 @@
         publish();
       },
       retry(id, {explicit = true} = {}) {
-        if (active || entries[0]?.id !== id || entries[0].state === "failed" || !canDispatch(entries[0], explicit)) return;
+        if (!canRetry(id, explicit)) return;
         persist(entries.map((entry, index) => index ? entry : {...entry, state: "waiting", retryable: false,
           retry: ["unknown", "unsent"].includes(entry.state) || entry.retry === true}));
         paused = false; publish(); return drain(explicit, true);
       },
+      recover(id) { return drain(false, false, id); },
       confirm(id) {
         if (!entries.some(entry => entry.id === id)) return;
         confirmed.set(id, confirmed.get(id) || {});
@@ -1798,9 +1837,12 @@
           ...(value.dismissed === true ? {dismissed: true} : {}),
           ...(value.dropped === true ? {dropped: true} : {}),
           ...(["accepted", "observed", "unsent", "failed"].includes(value.state) || storage?.conversationScope && isPiDelivery(value) && value.state === "pending" ? {state: value.state} : {}),
-          ...(["unsent", "failed"].includes(value.state) && (value.retryable === true || storage?.conversationScope && value.retryable === false) ? {retryable: value.retryable} : {}),
+          ...(["unsent", "failed"].includes(value.state) && (value.retryable === true || storage?.conversationScope && value.retryable === false || isTerminalCodexSend(value)) ? {retryable: value.retryable} : {}),
           ...(storage?.conversationScope && value.piTerminalNotSubmitted === true ? {piTerminalNotSubmitted: true} : {}),
           ...(typeof value.replacementId === "string" ? {replacementId: value.replacementId} : {}),
+          ...(!storage?.conversationScope && value.action === "send" && /^[0-9a-f]{64}$/.test(value.codexObservation || "") ?
+            {action: "send", codexObservation: value.codexObservation} : {}),
+          ...(!storage?.conversationScope && isCodexLookupOnly(value) ? {codexLookupOnly: true} : {}),
           ...(/^[0-9a-f]{64}$/.test(value.transcriptDigest || "") ? {transcriptDigest: value.transcriptDigest} : {}),
         };
       },
@@ -1812,9 +1854,12 @@
         ...(attempt.dismissed === true ? {dismissed: true} : {}),
         ...(attempt.dropped === true ? {dropped: true} : {}),
         ...(["accepted", "observed", "unsent", "failed"].includes(attempt.state) || storage?.conversationScope && isPiDelivery(attempt) && attempt.state === "pending" ? {state: attempt.state} : {}),
-        ...(["unsent", "failed"].includes(attempt.state) && (attempt.retryable === true || storage?.conversationScope && attempt.retryable === false) ? {retryable: attempt.retryable} : {}),
+        ...(["unsent", "failed"].includes(attempt.state) && (attempt.retryable === true || storage?.conversationScope && attempt.retryable === false || isTerminalCodexSend(attempt)) ? {retryable: attempt.retryable} : {}),
         ...(storage?.conversationScope && attempt.piTerminalNotSubmitted === true ? {piTerminalNotSubmitted: true} : {}),
         ...(typeof attempt.replacementId === "string" ? {replacementId: attempt.replacementId} : {}),
+        ...(!storage?.conversationScope && attempt.action === "send" && /^[0-9a-f]{64}$/.test(attempt.codexObservation || "") ?
+          {action: "send", codexObservation: attempt.codexObservation} : {}),
+        ...(!storage?.conversationScope && isCodexLookupOnly(attempt) ? {codexLookupOnly: true} : {}),
         ...(/^[0-9a-f]{64}$/.test(attempt.transcriptDigest || "") ? {transcriptDigest: attempt.transcriptDigest} : {}),
       }),
     });
@@ -8180,7 +8225,7 @@
       createPromptSnooze, promptIdentity, promptDraftKey, respondWithRecovery, autoResolutionLabel, beforeRequestInputAction, clearThreadStorage,
       configureDurableAttemptStore,
       deleteQueueAttempt, deleteRequestInputDraft, deleteSendAttempt,
-      loadQueueAttempts, loadRequestInputDraft, loadSendAttempts, messageActionLabel, createMessageDispatch, isTerminalPiSend, isPiDelivery, isPendingPiSend, transcriptVisibleContent, updateTranscriptUnread,
+      loadQueueAttempts, loadRequestInputDraft, loadSendAttempts, messageActionLabel, createMessageDispatch, isOwnerBoundCodexSend, isTerminalCodexSend, isTerminalPiSend, isPiDelivery, isPendingPiSend, transcriptVisibleContent, updateTranscriptUnread,
       markTranscriptMessagesObserved, matchingSendAttempt, messageReceiptLabel, messageReceiptDescription, mergeSessionCommunicationRows, mergePiPlanRows,
       createTranscriptAcknowledgementScheduler,
       createIndexSnapshotNotice, createTranscriptTimestampPresentation,
@@ -8404,9 +8449,11 @@
   configureDurableAttemptStore(conversationAssets.createDurableAttemptStore);
 
   const conversationID = body.dataset.conversationId || body.dataset.session || "";
-  const piConversationFetch = async (path, options = {}) => {
-    const response = await piPageScope.fetch(path, options);
-    if (!response.ok && options.method === "POST" && path === `/codex/conversations/${encodeURIComponent(conversationID)}/message`) {
+  const messagePath = codexBackend && !selectedMember ? apiPath(slug, "message") :
+    "/codex/conversations/" + encodeURIComponent(conversationID) + "/message";
+  const conversationFetch = async (path, options = {}) => {
+    const response = await (piBackend ? piPageScope.fetch(path, options) : globalThis.fetch(path, options));
+    if (!response.ok && options.method === "POST" && path === messagePath) {
       // The pinned shared parser collapses omitted retryability into false.
       // Preserve the actual refusal proof through the existing portal parser.
       await createRequest(() => Promise.resolve(response))(path, options);
@@ -8416,7 +8463,7 @@
   const conversation = slug ? conversationAssets.createConversationClient({
     id: conversationID,
     basePath: "/codex",
-    ...(piBackend ? {fetch: piConversationFetch} : {}),
+    ...(piBackend || codexBackend ? {fetch: conversationFetch} : {}),
     ...(selectedMember ? {} : {conversationPath: `/api/sessions/${encodeURIComponent(slug)}`}),
   }) : null;
   const client = createSessionClient(slug, piBackend ? createRequest(piPageScope.fetch) : request,
@@ -11857,13 +11904,17 @@
   const pendingMessages = new Map();
   const receiptEnquiries = new Set();
   let codexReceiptCheck = null;
-  const checkingCodexReceipt = id => codexReceiptCheck?.threadID === currentThreadId && codexReceiptCheck?.id === id;
+  let codexRecoveryHead = () => null, checkCodexRecovery = () => {}, resetCodexRecovery = () => {};
+  const checkingLegacyCodexReceipt = id => codexReceiptCheck?.threadID === currentThreadId && codexReceiptCheck?.id === id;
+  const checkingCodexReceipt = id => checkingLegacyCodexReceipt(id) || codexRecoveryHead()?.id === id;
   const clearCodexReceiptCheck = () => {
     if (!codexReceiptCheck) return;
     clearTimeout(codexReceiptCheck.refresh);
     clearTimeout(codexReceiptCheck.expiry);
     codexReceiptCheck = null;
   };
+  const canScheduleLegacyDeliveryRetry = entry => entry?.state === "unsent" && entry.retryable === true && !entry.dropped &&
+    !(codexBackend && isOwnerBoundCodexSend(entry));
   let deliveryRetries = null;
   const inFlightMessageIDs = new Set();
   const requestInputDrafts = new Map(), promptStatuses = new Map(), respondingPrompts = new Set(), answeredOffers = new Set();
@@ -12049,7 +12100,7 @@
     if (!entries) return;
     for (const entry of entries) {
       pendingMessages.set(entry.id, {...entry, state: piBackend && isTerminalPiSend(entry) ? "failed" : entry.state || "unknown"});
-      if (codexBackend && !entry.dropped && entry.state === "unsent" && entry.retryable) deliveryRetries?.schedule(entry.id, {code: "message_not_sent", notSent: true, retryable: true});
+      if (codexBackend && canScheduleLegacyDeliveryRetry(entry)) deliveryRetries?.schedule(entry.id, {code: "message_not_sent", notSent: true, retryable: true});
     }
     if (messageDispatcher?.threadID === currentThreadId) {
       for (const entry of messageDispatcher.entries) pendingMessages.set(entry.id, entry);
@@ -12062,13 +12113,14 @@
     if (!container) return;
     const copyReceipts = loadSendAttempts(sendAttemptStorage, slug, currentThreadId);
     const copyTargets = new Set((copyReceipts || []).map(entry => entry.replacementId).filter(Boolean));
+    const recoveringID = codexRecoveryHead()?.id;
     const editing = document.activeElement?.dataset?.failedMessageId;
     const selection = editing ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
     container.replaceChildren();
     for (const entry of pendingMessages.values()) {
       const cleanup = messageDispatcher?.isConfirmed(entry.id) && messageDispatcher.entries.some(candidate => candidate.id === entry.id);
       const heldUnknown = entry.state === "unknown" && messageDispatcher?.entries.some(candidate => candidate.id === entry.id);
-      const checkingCodex = checkingCodexReceipt(entry.id);
+      const checkingCodex = entry.state === "unknown" && (entry.id === recoveringID || checkingLegacyCodexReceipt(entry.id));
       const label = cleanup ? "Sent; delivery status could not be saved." : messageReceiptLabel({...entry, ...(heldUnknown ? {dismissed: false} : {}), checkingDelivery: checkingCodex || receiptEnquiries.has(entry.id)}, sendAttemptStorage?.conversationScope ? "pi" : "codex");
       if (!label) continue;
       const item = messageReceiptRow(document, entry.state, label, entry.message);
@@ -12088,11 +12140,11 @@
         failedDraft.addEventListener("input", () => failedMessageDrafts.set(entry.id, failedDraft.value));
         item.append(failedDraft);
       }
-      if (!(entry.context || "") && entry.state !== "sending" && !checkingCodex) {
+      if (!(entry.context || "") && entry.state !== "sending" && !checkingLegacyCodexReceipt(entry.id)) {
         const actions = document.createElement("div");
         actions.className = "message-receipt-actions";
-        if (cleanup || ["unknown", "unsent", "waiting", "failed", "pending"].includes(entry.state) &&
-            !(entry.piNativePending && entry.state === "pending")) {
+        if (cleanup || !checkingCodex && ["unknown", "unsent", "waiting", "failed", "pending"].includes(entry.state) &&
+            !(entry.piNativePending && entry.state === "pending") && !(codexBackend && isTerminalCodexSend(entry))) {
           const retry = document.createElement("button");
           retry.type = "button";
           retry.className = "quiet";
@@ -12846,6 +12898,7 @@
       for (const receipt of observed) {
         const current = pendingMessages.get(receipt.id);
         if (!current || current.message !== receipt.message || current.state === "observed" ||
+            current.codexObservation && current.codexObservation !== body.dataset.sessionObservation ||
             !sameAttemptAttachments(current.attachmentIds, receipt.attachmentIds)) continue;
         pendingMessages.set(receipt.id, receipt);
         storeSendAttempt(storage, slug, threadID, receipt);
@@ -13624,18 +13677,19 @@
     const notSent = error?.status === 503 && error.code === "message_not_sent" && error.notSent === true;
     const terminalPi = piBackend && !entry.context && notSent && error.retryable === false;
     const updated = {...entry, state: notSent ? terminalPi ? "failed" : "unsent" : "unknown",
-      retryable: notSent && typeof error.retryable === "boolean" ? error.retryable : undefined,
+      ...sendRetryMetadata(entry, notSent && typeof error.retryable === "boolean" ? error.retryable : undefined),
       piTerminalNotSubmitted: terminalPi || undefined, piNativePending: notSent ? undefined : entry.piNativePending};
     error.piTerminal = terminalPi;
     pendingMessages.set(id, updated);
-    if (storeSendAttempt(sendAttemptStorage, slug, currentThreadId, updated)) deliveryRetries?.schedule(id, error);
+    if (storeSendAttempt(sendAttemptStorage, slug, currentThreadId, updated) && canScheduleLegacyDeliveryRetry(updated)) deliveryRetries?.schedule(id, error);
     else deliveryRetries?.stop(id);
     renderMessageReceipts();
     scheduleRefresh(0);
   };
   const acceptMessageReceipt = (attempt, receipt, threadID = currentThreadId, operation = null) => {
     deliveryRetries?.stop(attempt.id);
-    const currentBinding = threadID === currentThreadId && (client.isCurrentConversation?.() ?? true);
+    const currentBinding = threadID === currentThreadId && (client.isCurrentConversation?.() ?? true) &&
+      (!attempt.codexObservation || attempt.codexObservation === body.dataset.sessionObservation);
     if (currentBinding) optionalQuestions?.ordinaryAccepted();
     const current = currentBinding ? pendingMessages.get(attempt.id) : null;
     const accepted = {
@@ -13655,7 +13709,8 @@
   };
 
   const retryMessageReceipt = async (id, {automatic = false} = {}) => {
-    if (checkingCodexReceipt(id) || !piAttemptReady(pendingMessages.get(id)) || !automatic && !canSubmitExplicitInput()) return;
+    if (codexBackend && isTerminalCodexSend(pendingMessages.get(id)) && !messageDispatcher?.isConfirmed(id)) return;
+    if (checkingCodexReceipt(id) && !messageDispatcher?.isConfirmed(id) || !piAttemptReady(pendingMessages.get(id)) || !automatic && !canSubmitExplicitInput()) return;
     if (piBackend && pendingMessages.get(id)?.piNativePending) {
       if (!automatic) await reconcilePiPendingMessages(id);
       return;
@@ -13669,6 +13724,7 @@
     }
     if (automatic) {
       const attempt = pendingMessages.get(id);
+      if (codexBackend && isOwnerBoundCodexSend(attempt)) return;
       if (!attempt || attempt.context || attempt.state !== "unsent" || !attempt.retryable ||
           !interactive || executionHeld || liveSettingsSaving || messageDispatchInFlight || planImplementationInFlight ||
           document.hidden || navigator.onLine === false || inFlightMessageIDs.has(id) || messageDispatcher?.threadID !== currentThreadId) return;
@@ -13700,7 +13756,7 @@
     const sendingClient = client;
     const operation = beginSubmission(submissionIdentity(threadID, id));
     // A reload after dispatch must not retain an earlier definitely-unsent label.
-    if (!storeSendAttempt(sendAttemptStorage, slug, threadID, {...attempt, state: "unknown", retryable: false})) {
+    if (!storeSendAttempt(sendAttemptStorage, slug, threadID, {...attempt, state: "unknown", retryable: false, codexLookupOnly: undefined})) {
       showSubmissionFailure(Object.assign(new Error("Browser storage is unavailable."), {notSent: attempt.state === "unsent"}), submissionIdentity(threadID, id), operation);
       return;
     }
@@ -13800,6 +13856,7 @@
     if (!submissionStatus || identity.conversationID !== conversationID || identity.threadID !== currentThreadId) return;
     if (operation && operation !== latestSubmission) return;
     submissionFailure = {...identity};
+    if (codexBackend && isCodexLookupOnly(pendingMessages.get(identity.id))) error.retryable = undefined;
     const message = error.piTerminal ? "Pi did not accept this message. Edit the message or choose Send as new message." : error.deliveryConfirmed ? "Sent; delivery status could not be saved. Use Retry saving to continue." :
       conversationAssets.submissionFailurePresentation?.(error).message || error.message || "Delivery could not be confirmed. Retry the original message to check its status.";
     renderComposerStatus(submissionStatus, message, true);
@@ -13846,7 +13903,10 @@
     let queueAttemptStorage = null;
     try { queueAttemptStorage = piBackend ? scopedConversationStorage(globalThis.localStorage, piPageScope.scope) : globalThis.localStorage; } catch (_error) {}
     const dispatchThreadID = currentThreadId, dispatchClient = client;
-    const dispatchCurrent = () => currentThreadId === dispatchThreadID && (dispatchClient.isCurrentConversation?.() ?? true);
+    const codexOwner = codexBackend && /^[0-9a-f]{64}$/.test(body.dataset.sessionObservation || "") ? body.dataset.sessionObservation : undefined;
+    const dispatchCurrent = () => currentThreadId === dispatchThreadID && (dispatchClient.isCurrentConversation?.() ?? true) &&
+      (!codexOwner || body.dataset.sessionObservation === codexOwner &&
+        (body.dataset.conversationId || body.dataset.session) === conversationID);
     const dispatchStorageID = sendAttemptStorage?.conversationScope ?
       `pi.${encodeURIComponent(sendAttemptStorage.conversationScope)}.${encodeURIComponent(dispatchThreadID)}` : encodeURIComponent(dispatchThreadID);
     const dispatchOperations = new Map();
@@ -13858,16 +13918,17 @@
       const saved = (entry.action === "queue" ? queued : receipts)?.find(attempt => attempt.id === entry.id);
       const unknown = () => ({...entry, state: "unknown", retry: true});
       if (!receipts || !saved || saved.message !== entry.message || (saved.context || "") !== (entry.context || "") ||
-          saved.delivery !== entry.delivery || saved.action && saved.action !== entry.action ||
+          saved.delivery !== entry.delivery || saved.action && saved.action !== entry.action || saved.codexObservation !== entry.codexObservation ||
           !sameAttemptAttachments(saved.attachmentIds, entry.attachmentIds)) return unknown();
       const linked = entry.replacementId || saved.replacementId || receipts.some(attempt => attempt.replacementId === entry.id);
       const state = saved.dropped ? "unknown" : saved.piNativePending ? saved.state === "pending" ? "pending" : "unknown" : saved.state;
       if (saved.dropped || entry.dropped) return unknown();
       if (["accepted", "observed", "pending", "failed", "unsent"].includes(state) || saved.piNativePending) {
         const resolved = {...entry, ...saved, action: entry.action, state,
+          ...(state === "unsent" && entry.state !== "unsent" ? {retryable: saved.retryable} : {}),
           ...(state === "failed" ? {dismissed: entry.dismissed} : {})};
         pendingMessages.set(entry.id, resolved);
-        if (state === "unsent" && entry.state === "waiting") {
+        if (state === "unsent" && entry.state === "waiting" && !(codexBackend && isTerminalCodexSend(resolved))) {
           if (fresh && linked && !entry.retry) return {...resolved, state: "waiting", retry: false};
           if (entry.retry && (explicit || retrying && saved.retryable === true)) return {...resolved, state: "waiting", retry: true};
         }
@@ -13888,10 +13949,56 @@
       pendingMessages.set(entry.id, entry);
       clearSubmissionFailure(submissionIdentity(dispatchThreadID, entry.id), dispatchOperations.get(entry.id));
     };
+    const retryableCodexRecovery = error => {
+      if (error.status === 503 && error.code === "message_not_sent") return error.retryable === true;
+      // Legacy records can still converge from projected History.
+      return !error.status || [404, 500, 502, 503, 504].includes(error.status) ||
+        error.status === 409 && ["message_delivery_unknown", "message_pending"].includes(error.code);
+    };
+    const recoveryHead = () => {
+      if (!codexBackend || currentThreadId !== dispatchThreadID) return null;
+      const head = messageDispatcher?.entries[0];
+      const recoverable = head?.state === "unknown" || isCodexLookupOnly(head);
+      if (!recoverable || head.action !== "send" || head.context || head.delivery ||
+          head.replacementId || head.dropped || messageDispatcher.isConfirmed(head.id) ||
+          [...pendingMessages.values()].some(entry => entry.replacementId === head.id)) return null;
+      return head;
+    };
+    const recoveryCondition = head => {
+      // The FIFO and receipt independently retain the originating owner.
+      // Older records can converge from History without authorizing a POST.
+      if (!dispatchCurrent() || recoveryHead()?.id !== head.id ||
+          !codexOwner || head.codexObservation !== codexOwner) return "";
+      const receipts = loadSendAttempts(sendAttemptStorage, slug, dispatchThreadID);
+      const saved = receipts?.find(entry => entry.id === head.id);
+      const matchingState = head.state === "unsent" ? isCodexLookupOnly(saved) :
+        !saved?.state || saved.state === "unknown";
+      if (!saved || !matchingState || saved.codexObservation !== codexOwner ||
+          saved.action !== "send" || saved.context || saved.delivery || saved.dropped || saved.replacementId ||
+          receipts.some(entry => entry.replacementId === head.id) ||
+          saved.message !== head.message || !sameAttemptAttachments(saved.attachmentIds, head.attachmentIds)) return "";
+      return `${codexOwner}/${dispatchThreadID}`;
+    };
+    let recoveryAttempted, readBeforeRecovery;
+    codexRecoveryHead = () => {
+      const head = recoveryHead();
+      return head?.state === "unknown" && (recoveryAttempted !== head.id || messageDispatcher.active) ? head : null;
+    };
+    resetCodexRecovery = () => { recoveryAttempted = undefined; };
+    // A verified History read can drive one receipt check for a head. A miss
+    // leaves History and the existing explicit actions in charge until reconnect.
+    checkCodexRecovery = appliedRead => {
+      const head = recoveryHead();
+      if (!head || recoveryAttempted === head.id || appliedRead === readBeforeRecovery ||
+          !recoveryCondition(head) || !messageDispatcher.canRetry(head.id)) return;
+      recoveryAttempted = head.id;
+      void messageDispatcher.recover(head.id);
+    };
     const checkCodexReceipt = (attempt, error, entry) => {
-      const ambiguousReply = !error.status || [502, 503, 504].includes(error.status) || error.code === "message_delivery_unknown";
-      if (!codexBackend || attempt.action !== "send" || attempt.context || attempt.retry ||
-          entry?.state !== "unknown" || error.deliveryConfirmed || !inFlightMessageIDs.has(attempt.id) || !ambiguousReply) return false;
+      if (!codexBackend || attempt.action !== "send" || attempt.context ||
+          entry?.state !== "unknown" || error.deliveryConfirmed || !inFlightMessageIDs.has(attempt.id)) return false;
+      if (codexRecoveryHead()?.id === attempt.id) return true;
+      if (attempt.retry || !retryableCodexRecovery(error)) return false;
       const id = attempt.id, operation = dispatchOperations.get(id);
       const check = {id, threadID: dispatchThreadID};
       clearCodexReceiptCheck();
@@ -13915,27 +14022,36 @@
       storage: sendAttemptStorage,
       backend: piBackend ? "pi" : "codex",
       reconcile: reconcileDispatchAttempt,
+      recoveryCondition,
       key: `workspace-portal.message-dispatch.${encodeURIComponent(slug)}.${dispatchStorageID}`,
       canDispatch: (attempt, explicit) => dispatchInitialized && codexMemberReady && !document.hidden && navigator.onLine !== false && !pageReads.paused &&
+        (!attempt.codexObservation || attempt.codexObservation === codexOwner) &&
         piAttemptReady(attempt) && (dispatchReadReady || explicit && !piBackend && executionHeld) &&
         (explicit ? canSubmitExplicitInput() : interactive && !executionHeld) && !liveSettingsSaving && !messageDispatchInFlight && !planImplementationInFlight && dispatchCurrent() &&
         ![...pendingMessages.values()].some(entry => entry.piNativePending && entry.state === "unknown") &&
         ![...pendingMessages.values()].some(entry => entry.replacementId && !messageDispatcher.entries.some(candidate => candidate.id === entry.replacementId) &&
           !pendingMessages.get(entry.replacementId)?.dropped && !["accepted", "observed", "failed"].includes(pendingMessages.get(entry.replacementId)?.state)),
-      send: attempt => {
-        if (!dispatchOperations.has(attempt.id)) dispatchOperations.set(attempt.id, beginSubmission(submissionIdentity(dispatchThreadID, attempt.id, attempt.action)));
-        if (attempt.action === "send" && !storeSendAttempt(sendAttemptStorage, slug, dispatchThreadID, {...attempt, state: "unknown", retryable: false})) {
+      send: (attempt, condition) => {
+        if (!condition && !dispatchOperations.has(attempt.id)) dispatchOperations.set(attempt.id, beginSubmission(submissionIdentity(dispatchThreadID, attempt.id, attempt.action)));
+        if (!condition && attempt.action === "send" &&
+            !storeSendAttempt(sendAttemptStorage, slug, dispatchThreadID, {...attempt, state: "unknown", retryable: false, codexLookupOnly: undefined})) {
           throw new Error("Browser storage is unavailable.");
         }
         consumePiIdle();
         inFlightMessageIDs.add(attempt.id);
         dispatchInFlightID = attempt.id;
+        if (condition) {
+          const guarded = conversationAssets.createConversationClient({id: conversationID, basePath: "/codex",
+            fetch: (path, options) => globalThis.fetch(path, {...options, redirect: "error",
+              headers: {...options.headers, "X-Workspace-Worker-Condition": condition}})});
+          return guarded.message(attempt.message, attempt.id, true, attempt.attachmentIds);
+        }
         return attempt.action === "queue" ?
           dispatchClient.queueMessage(attempt.message, attempt.id, attempt.attachmentIds) :
           dispatchClient.message(attempt.message, attempt.id, Boolean(attempt.retry), attempt.attachmentIds, ...(attempt.delivery ? [attempt.delivery] : []));
       },
       pending: savePiPending,
-      accepted: (attempt, receipt) => {
+      accepted: (attempt, receipt, {recovering = false} = {}) => {
         deliveryRetries?.stop(attempt.id);
         if (attempt.action === "queue") {
           if (!deleteQueueAttempt(queueAttemptStorage, slug, dispatchThreadID, attempt.id)) throw new Error("The queued message was accepted, but its retry record could not be cleared.");
@@ -13945,7 +14061,7 @@
             clearSubmissionFailure(submissionIdentity(dispatchThreadID, attempt.id, "queue"), dispatchOperations.get(attempt.id));
             void refreshQueue(true);
           }
-        } else if (!acceptMessageReceipt(attempt, receipt, dispatchThreadID, dispatchOperations.get(attempt.id))) throw new Error("The message was accepted, but its delivery status could not be saved.");
+        } else if (!acceptMessageReceipt(attempt, receipt, dispatchThreadID, recovering ? null : dispatchOperations.get(attempt.id))) throw new Error("The message was accepted, but its delivery status could not be saved.");
         if (dispatchCurrent()) { scheduleRefresh(0); void refreshSessionDetails(); }
       },
       changed: (entries, active) => {
@@ -13964,15 +14080,22 @@
         for (const id of dispatchOperations.keys()) if (!entries.some(entry => entry.id === id)) dispatchOperations.delete(id);
         renderMessageReceipts(); updateMessageActions();
       },
-      failed: (error, attempt) => {
+      failed: (error, attempt, {recovering = false} = {}) => {
         const entry = messageDispatcher.entries.find(entry => entry.id === attempt.id);
-        if (dispatchCurrent() && (entry?.state === "unsent" || piBackend && isTerminalPiSend(entry)) && storeSendAttempt(sendAttemptStorage, slug, dispatchThreadID, entry)) deliveryRetries?.schedule(attempt.id, error);
+        const saved = !recovering && dispatchCurrent() && (entry?.state === "unsent" || piBackend && isTerminalPiSend(entry)) &&
+          storeSendAttempt(sendAttemptStorage, slug, dispatchThreadID, entry);
+        if (saved && canScheduleLegacyDeliveryRetry(entry)) deliveryRetries?.schedule(attempt.id, error);
         else deliveryRetries?.stop(attempt.id);
-        if (dispatchCurrent() && (error.deliveryConfirmed || !["accepted", "observed"].includes(pendingMessages.get(attempt.id)?.state)) &&
+        if (!recovering && dispatchCurrent() && !error.deliveryConfirmed && recoveryHead()?.id === attempt.id) {
+          readBeforeRecovery = transcriptActivityRead;
+          recoveryAttempted = undefined;
+          dispatchReadReady = false;
+        }
+        if (dispatchCurrent() && (!recovering || error.deliveryConfirmed) && (error.deliveryConfirmed || !["accepted", "observed"].includes(pendingMessages.get(attempt.id)?.state)) &&
             !checkCodexReceipt(attempt, error, entry)) {
           showSubmissionFailure(error, submissionIdentity(dispatchThreadID, attempt.id, attempt.action), dispatchOperations.get(attempt.id));
         }
-        if (dispatchCurrent()) { scheduleRefresh(0); void refreshSessionDetails(); }
+        if (dispatchCurrent() && !recovering) { scheduleRefresh(0); void refreshSessionDetails(); }
       },
     });
     messageDispatcher.threadID = dispatchThreadID;
@@ -14053,7 +14176,7 @@
       }
     };
     enqueueMessageCopy = async (id, allowNew = false) => {
-      if (!interactive || executionHeld || liveSettingsSaving || messageDispatchInFlight || planImplementationInFlight || !dispatchCurrent()) return;
+      if (checkingCodexReceipt(id) || !interactive || executionHeld || liveSettingsSaving || messageDispatchInFlight || planImplementationInFlight || !dispatchCurrent()) return;
       const operation = beginSubmission(submissionIdentity(dispatchThreadID, id));
       let replacement = null;
       try {
@@ -14122,7 +14245,7 @@
     dispatchInitialized = true;
     dropPendingMessage = id => {
       const attempt = pendingMessages.get(id);
-      if (!attempt || checkingCodexReceipt(id) || attempt.piNativePending || attempt.dropped || attempt.context || attempt.action === "queue" ||
+      if (!attempt || checkingLegacyCodexReceipt(id) || attempt.piNativePending || attempt.dropped || attempt.context || attempt.action === "queue" ||
           !["waiting", "failed", "unsent", "unknown"].includes(attempt.state) ||
           !dispatchCurrent() || messageDispatcher.active ||
           messageDispatchInFlight || inFlightMessageIDs.has(id) || messageDispatcher.isConfirmed(id)) return;
@@ -14170,6 +14293,7 @@
         if (!message && !attachmentIds.length) throw new Error("Enter a message or attach a file.");
         draftSnapshot?.validate();
         revised = {...attempt, id: crypto.randomUUID(), action: attempt.queueRefused ? "send" : attempt.action, queueRefused: undefined, message, attachmentIds: [...attachmentIds], state: "waiting", retry: false,
+          codexObservation: attempt.action === "send" || attempt.queueRefused ? codexOwner : undefined,
           retryable: undefined, piTerminalNotSubmitted: undefined, piNativePending: undefined};
         const saved = revised.action === "queue" ? storeQueueAttempt(queueAttemptStorage, slug, dispatchThreadID, revised) :
           storeSendAttempt(sendAttemptStorage, slug, dispatchThreadID, revised);
@@ -14348,9 +14472,11 @@
           !["accepted", "observed"].includes(candidate.state) &&
           !["accepted", "observed"].includes(pendingMessages.get(candidate.id)?.state)), message, "", attachments);
         if (piBackend && isTerminalPiSend(attempt)) throw Object.assign(new Error("Pi did not accept this message. Edit the message or choose Send as new message."), {piTerminal: true});
+        if (codexBackend && isTerminalCodexSend(attempt)) return;
         if (attempt && attempt.delivery !== delivery) throw new Error("This message has an unresolved submission. Check its original delivery before changing its action.");
         const retry = Boolean(attempt);
-        attempt = {...(attempt || {id: crypto.randomUUID(), message, context: "", steered: threadActive}),
+        attempt = {...(attempt || {id: crypto.randomUUID(), message, context: "", steered: threadActive,
+          ...(action === "send" && codexOwner ? {codexObservation: codexOwner} : {})}),
           action, retry, ...(delivery ? {delivery} : {}), attachmentIds: [...attachments]};
         messageDispatcher.checkCapacity();
         newAttemptSaved = !retry;
@@ -14500,15 +14626,22 @@
   });
 
   deliveryRetries = conversationAssets.createDeliveryRetryScheduler({
-    isCurrent: id => pendingMessages.get(id)?.state === "unsent" && pendingMessages.get(id).retryable === true,
-    canRetry: id => (!pendingMessages.get(id)?.context || planActions) && interactive && !executionHeld && !document.hidden && navigator.onLine !== false &&
-      !liveSettingsSaving && !messageDispatchInFlight && !planImplementationInFlight &&
-      (pendingMessages.get(id)?.context || messageDispatcher?.threadID === currentThreadId && !messageDispatcher.active &&
-        (!messageDispatcher.entries.length || messageDispatcher.entries[0].id === id)),
+    isCurrent: id => canScheduleLegacyDeliveryRetry(pendingMessages.get(id)),
+    canRetry: id => {
+      const attempt = pendingMessages.get(id);
+      if (codexBackend && !attempt?.context) {
+        return messageDispatcher?.threadID === currentThreadId && !inFlightMessageIDs.has(id) &&
+          messageDispatcher.canRetry(id, attempt);
+      }
+      return (!attempt?.context || planActions) && interactive && !executionHeld && !document.hidden && navigator.onLine !== false &&
+        !liveSettingsSaving && !messageDispatchInFlight && !planImplementationInFlight &&
+        (attempt?.context || messageDispatcher?.threadID === currentThreadId && !messageDispatcher.active &&
+          (!messageDispatcher.entries.length || messageDispatcher.entries[0].id === id));
+    },
     retry: id => pendingMessages.get(id)?.context ? retryPlanImplementation(id, {automatic: true}) : retryMessageReceipt(id, {automatic: true}),
   });
   for (const entry of pendingMessages.values()) {
-    if (!entry.dropped && entry.state === "unsent" && entry.retryable) deliveryRetries.schedule(entry.id, {code: "message_not_sent", notSent: true, retryable: true});
+    if (canScheduleLegacyDeliveryRetry(entry)) deliveryRetries.schedule(entry.id, {code: "message_not_sent", notSent: true, retryable: true});
   }
 
   const planSessionDialog = codexBackend ? document.getElementById("plan-session-dialog") : null;
@@ -15174,6 +15307,7 @@
     apply: (thread, {isCurrent}) => {
       if (!isCurrent() || !transcriptActivityRead || transcriptActivityRead.signal.aborted ||
           transcriptActivityRead.binding !== activityDisplayBinding()) return;
+      const appliedRead = transcriptActivityRead;
       dispatchReadReady = false;
       if (piBackend) piIdleRevision = piDeliveryRevision = null;
       const wasActive = threadActive;
@@ -15201,6 +15335,7 @@
         updateMessageActions();
       }
       void messageDispatcher?.drain();
+      checkCodexRecovery(appliedRead);
       if (piBackend) void reconcilePiPendingMessages();
     },
     onPendingInvalidation: () => { void refreshPending(true); },
@@ -15217,6 +15352,10 @@
       }
       if (state.error || state.httpStatus || state.status === "offline") { transcriptActivityRead = null; transcriptReadFailed = true; updateCodexWork(true); }
       if (state.error || state.httpStatus || state.status === "offline") dispatchReadReady = false;
+      if (codexBackend && state.status !== lastSyncStatus && ["reconnecting", "offline"].includes(state.status)) {
+        dispatchReadReady = false;
+        resetCodexRecovery();
+      }
       if (piBackend && (state.error || state.httpStatus)) { piIdleRevision = piDeliveryRevision = null; updateMessageActions(); }
       lastSyncStatus = state.status;
     },

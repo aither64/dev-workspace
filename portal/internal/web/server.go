@@ -4818,8 +4818,8 @@ func (s *Server) requireOrdinaryRetainedMutationProof(ctx context.Context, summa
 		return err
 	}
 	var observation teamruntime.Observation
-	if prepared != nil && teamLocked {
-		observation, err = service.ObserveRetainedExceptPreparedRootLocked(ctx, summary.Slug, summary.Codex.ThreadID, identity, *prepared)
+	if teamLocked {
+		observation, err = service.ObserveRetainedWithPreparedSendLocked(ctx, summary.Slug, summary.Codex.ThreadID, identity, prepared)
 	} else if prepared != nil {
 		observation, err = service.ObserveRetainedExceptPreparedRoot(ctx, summary.Slug, summary.Codex.ThreadID, identity, *prepared)
 	} else {
@@ -4855,7 +4855,9 @@ func (s *Server) requireOrdinaryRetainedMutationProof(ctx context.Context, summa
 func (s *Server) resolveConversation(
 	ctx context.Context, request conversation.ResolveRequest,
 ) (conversation.Target, error) {
-	if !fallbackInputRequest(request) {
+	// A guarded retry holds on admission changes. It must not acquire a new
+	// connection generation after waiting for a provider transition.
+	if _, guarded := ctx.Value(workerMessageCondition{}).(guardedMessageRequest); guarded || !fallbackInputRequest(request) {
 		return s.resolveConversationOnce(ctx, request)
 	}
 	for {
@@ -4879,6 +4881,138 @@ func (s *Server) resolveConversation(
 		case <-timer.C:
 		}
 	}
+}
+
+// guardedRetainedPreparation reconciles exact late acceptance before the
+// retained activity check, which refuses unresolved submissions. Only a
+// matching unissued preparation is eligible for the observation exception.
+func (s *Server) guardedRetainedPreparation(ctx context.Context, summary *session.Summary, thread string, client conversation.Client, message guardedMessageRequest) (*workspacecodex.PreparedSend, error) {
+	preparer, ok := s.config.Codex.(preparedSendClient)
+	if !ok {
+		return nil, nil
+	}
+	text, id := strings.TrimSpace(message.Message), strings.TrimSpace(message.ClientMessageID)
+	if !queueClientMessageIDPattern.MatchString(id) {
+		return nil, nil
+	}
+	text, found, err := s.guardedSendWire(ctx, summary.Slug, thread, id, text, message.AttachmentIDs)
+	if err != nil || !found {
+		return nil, err
+	}
+	var options codex.TurnOptions
+	if member, ok := client.(interface {
+		turnOptions(string, string, string) (codex.TurnOptions, error)
+	}); ok {
+		var err error
+		options, err = member.turnOptions(text, id, "")
+		if err != nil {
+			return nil, err
+		}
+	}
+	prepared, err := preparer.IsPreparedSendWithOptions(thread, text, id, "", options)
+	if err != nil {
+		return nil, err
+	}
+	if prepared {
+		return &workspacecodex.PreparedSend{Thread: thread, Text: text, ID: id, Options: options}, nil
+	}
+	reconciler, ok := s.config.Codex.(interface {
+		ReconcileSendWithOptions(context.Context, string, string, string, string, codex.TurnOptions) (codex.SendReceipt, bool, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	if err := s.requireRetainedInputIdentity(ctx, summary); err != nil {
+		return nil, err
+	}
+	_, _, err = reconciler.ReconcileSendWithOptions(ctx, thread, text, id, "", options)
+	return nil, err
+}
+
+// guardedSendWire recovers the original attachment envelope without creating
+// a session scope or binding any file. A text-only lookup must also respect
+// any existing file binding for the same attempt.
+func (s *Server) guardedSendWire(ctx context.Context, slug, thread, id, text string, files []string) (string, bool, error) {
+	if s.uploadStore == nil {
+		return text, len(files) == 0, nil
+	}
+	epoch, err := session.CompletedRemovalHistory(s.config.Workspace, slug, s.config.UserStateRoot)
+	if err != nil {
+		return "", false, err
+	}
+	scope, err := s.uploadStore.ExistingSessionScope(ctx, slug, thread, epoch)
+	if errors.Is(err, os.ErrNotExist) {
+		return text, len(files) == 0, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	attachmentBackend := uploads.Backend{Store: s.uploadStore, ScopeID: scope.ID}
+	wire, found, err := attachmentBackend.ReadBoundSend(ctx, id, text, files)
+	if err == nil && !found {
+		return text, len(files) == 0, nil
+	}
+	return wire, found, err
+}
+
+type guardedCodexSendClient struct {
+	conversation.Client
+	bind func(context.Context) context.Context
+}
+
+func (c guardedCodexSendClient) Verify(ctx context.Context, id backend.Identity) error {
+	return c.VerifyThread(ctx, id.ConversationID, id.Directory)
+}
+
+func (c guardedCodexSendClient) VerifyThread(ctx context.Context, thread, directory string) error {
+	return c.Client.VerifyThread(c.bind(ctx), thread, directory)
+}
+
+func (c guardedCodexSendClient) Send(ctx context.Context, thread, text, id, action string) (codex.SendReceipt, error) {
+	receipt, err := c.Client.Send(c.bind(ctx), thread, text, id, action)
+	if err == nil && (receipt.ClientUserMessageID != id || receipt.TurnID == "" || receipt.QueuedSubmissionID != "") {
+		return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("guarded send has no exact turn receipt")}
+	}
+	return receipt, err
+}
+
+func (s *Server) resolveGuardedCodexMessage(ctx context.Context, request conversation.ResolveRequest) (conversation.BackendTarget, error) {
+	target, err := s.resolveConversationOnce(ctx, request)
+	if err != nil {
+		return conversation.BackendTarget{}, err
+	}
+	client, ok := target.Client.(guardedCodexSendClient)
+	if !ok {
+		if target.Release != nil {
+			target.Release()
+		}
+		return conversation.BackendTarget{}, errors.New("guarded send recovery is unavailable")
+	}
+	slug, _, _ := parseTeamConversationID(request.ID)
+	lookup := func(ctx context.Context, identity backend.Identity, input backend.SendRequest, files []string) (backend.SendResult, error) {
+		unknown := backend.SendResult{Outcome: backend.Unknown}
+		wire, found, err := s.guardedSendWire(ctx, slug, identity.ConversationID, input.ClientUserMessageID, input.Message, files)
+		if err != nil || !found {
+			return unknown, err
+		}
+		receipt, err := client.Send(ctx, identity.ConversationID, wire, input.ClientUserMessageID, input.ActionContext)
+		if err != nil {
+			return unknown, err
+		}
+		return backend.SendResult{Outcome: backend.Accepted, Receipt: backend.SendReceipt(receipt)}, nil
+	}
+	return conversation.BackendTarget{
+		Identity:   backend.Identity{BackendID: "codex", ScopeKey: target.ThreadID, ConversationID: target.ThreadID, Directory: target.Directory},
+		Operations: backend.Operations{Verify: client},
+		// The shared handler bypasses both attachment preparation and ordinary
+		// Send when it resolves a retry through these callbacks.
+		LookupSend: func(ctx context.Context, identity backend.Identity, input backend.SendRequest) (backend.SendResult, error) {
+			return lookup(ctx, identity, input, nil)
+		},
+		LookupSendAttachments: lookup,
+		MutationLock:          target.MutationLock,
+		Release:               target.Release,
+	}, nil
 }
 
 func (s *Server) resolveConversationOnce(
@@ -4942,6 +5076,25 @@ func (s *Server) resolveConversationOnce(
 	if err != nil {
 		return conversation.Target{}, err
 	}
+	message, conditionalMessage := ctx.Value(workerMessageCondition{}).(guardedMessageRequest)
+	var bindGuardedSend func(context.Context) context.Context
+	if conditionalMessage {
+		owner, claimedThread, split := strings.Cut(message.condition, "/")
+		observation, err := monitorViewIdentity(summary)
+		if err != nil || !split || claimedThread == "" || owner != observation {
+			return conversation.Target{}, errors.New("the selected live worker changed or is not ready")
+		}
+		client, ok := s.config.Codex.(interface {
+			GuardedSendRetry(string) func(context.Context) context.Context
+		})
+		if !ok {
+			return conversation.Target{}, errors.New("guarded send recovery is unavailable")
+		}
+		// Restrict even the first native read to this connection generation.
+		// The current effective thread is resolved independently below.
+		bindGuardedSend = client.GuardedSendRetry(claimedThread)
+		ctx = bindGuardedSend(ctx)
+	}
 	s.normalizeInteractivity(ctx, summary)
 	if summary.Codex.ThreadID == "" {
 		return conversation.Target{}, errors.New("session has no verified Codex thread")
@@ -4989,7 +5142,7 @@ func (s *Server) resolveConversationOnce(
 				}
 			}
 		}
-		coldAdmission = coldAdmission && (request.Operation == "message" || request.Operation == "settings" || request.Operation == "queue/start")
+		coldAdmission = !conditionalMessage && coldAdmission && (request.Operation == "message" || request.Operation == "settings" || request.Operation == "queue/start")
 		if coldAdmission {
 			runtimeLock, err = session.LockRuntimeExclusiveContext(ctx, s.config.AuthorityDir, summary.Slug)
 		} else if request.Operation == "automatic-retry" {
@@ -5028,11 +5181,11 @@ func (s *Server) resolveConversationOnce(
 			if _, _, _, err := s.retryPolicyAuthority(ctx, slug); err != nil {
 				return conversation.Target{}, err
 			}
-		} else if request.Operation == "message" && s.recoveryHeld(slug, summary.Codex.ThreadID) {
+		} else if !conditionalMessage && request.Operation == "message" && s.recoveryHeld(slug, summary.Codex.ThreadID) {
 			if err := s.requireRetainedInputIdentity(ctx, summary); err != nil {
 				return conversation.Target{}, err
 			}
-		} else if !((request.Operation == "settings" || strings.HasPrefix(request.Operation, "retry")) && !summary.Interactive && summary.RecoveryReady) {
+		} else if !conditionalMessage && !((request.Operation == "settings" || strings.HasPrefix(request.Operation, "retry")) && !summary.Interactive && summary.RecoveryReady) {
 			if err := s.requireOrdinaryRetainedMutation(ctx, summary); err != nil {
 				return conversation.Target{}, err
 			}
@@ -5160,6 +5313,22 @@ func (s *Server) resolveConversationOnce(
 		releases = append(releases, unlock)
 	}
 	held := s.recoveryHeld(slug, threadID)
+	if conditionalMessage {
+		observation, err := monitorViewIdentity(summary)
+		if err != nil || !interactive || held || threadID == "" || message.condition != observation+"/"+threadID {
+			return conversation.Target{}, errors.New("the selected live worker changed or is not ready")
+		}
+		if !summary.HasCreation() {
+			prepared, err := s.guardedRetainedPreparation(ctx, summary, threadID, conversationClient, message)
+			if err != nil {
+				return conversation.Target{}, err
+			}
+			if err := s.requireOrdinaryRetainedMutationProof(ctx, summary, prepared, true); err != nil {
+				return conversation.Target{}, err
+			}
+		}
+		conversationClient = guardedCodexSendClient{Client: conversationClient, bind: bindGuardedSend}
+	}
 	if request.Mutation && held && !coldAdmission && (request.Operation == "message" || request.Operation == "settings" || request.Operation == "queue/start") {
 		return conversation.Target{}, errors.New("execution permission changed while waiting; retry the same request")
 	}
@@ -5187,7 +5356,7 @@ func (s *Server) resolveConversationOnce(
 	}
 	expectedCwd := filepath.Join(s.config.Workspace, "work", summary.Slug)
 	var attachments conversation.AttachmentProvider
-	if s.uploadStore != nil && !strings.HasPrefix(request.Operation, "retry") {
+	if !conditionalMessage && s.uploadStore != nil && !strings.HasPrefix(request.Operation, "retry") {
 		backend, err := s.sessionUploads(ctx, summary.Slug, threadID, !interactive)
 		if err != nil {
 			return conversation.Target{}, err

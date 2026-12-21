@@ -448,7 +448,7 @@ function syncFixture(supported, goalReader = null) {
   client: {eventsPath: () => "/events", goal: async ({signal}) => { assert(signal); goalReads++; if (goalReader) return goalReader({signal}); if (failGoal) throw Error("goal failed"); return {threadId: "thread-1", goal: snapshot}; }},
   goalView: supported ? {apply: value => observedGoals.push(value)} : null, goalPolicyView: null, piWorkflows: null,
   currentThreadId: "thread-1", threadActive: false, threadStatusBadge: {isVerifiedIdle: () => false},
-  renderThread: value => applied.push(value), refreshActivityForTranscript() {}, scheduleHistoryRepair() {}, updateMessageActions() {}, messageDispatcher: null,
+  renderThread: value => applied.push(value), refreshActivityForTranscript() {}, scheduleHistoryRepair() {}, updateMessageActions() {}, messageDispatcher: null, checkCodexRecovery() {}, resetCodexRecovery() {}, codexBackend: true,
   activityDisplayBinding: () => "binding", updateCodexWork() {},
   pagingHelpersAvailable: true, pagingUnavailable: false, refreshPending() {}, refreshQueue() {}, refreshActivity() {}, loadCollaborationModes() {},
   Promise, Error};
@@ -545,7 +545,7 @@ test("the Codex composer retires a confirmed Stop when the conversation continue
       };
     });
     let threadId = "thread-1", turn = "turn-1", status = "active", state = "First turn", finishStop;
-    await page.route("**/codex/conversations/**", async route => {
+    await page.route("**/api/sessions/goal-fixture/**", async route => {
       const operation = new URL(route.request().url()).pathname.split("/").at(-1);
       const json = (data, status = 200) => route.fulfill({status, json: data});
       if (operation === "thread" || operation === "page") {
@@ -557,6 +557,8 @@ test("the Codex composer retires a confirmed Stop when the conversation continue
         const reply = await new Promise(resolve => { finishStop = resolve; });
         return json(reply.body, reply.status);
       }
+      if (operation === "details") return json({readyMembers: [], interactive: true,
+        recovery: {state: "active"}, repositoriesHTML: "", artifactsHTML: ""});
       if (operation === "goal") return json({threadId, goal: null});
       if (operation === "pending" || operation === "queue") return json([]);
       return route.continue();
@@ -576,7 +578,7 @@ test("the Codex composer retires a confirmed Stop when the conversation continue
     const confirmed = {goalPaused: true, interrupted: true, idle: false};
     const openOriginalThread = async () => {
       threadId = "thread-1"; turn = "turn-1"; status = "active"; state = "First turn";
-      await page.goto(`${baseURL}/goal-fixture/?capable=true`);
+      await page.goto(`${baseURL}/goal-fixture/?capable=true&root=true`);
       await expect(page.locator("#transcript-entries")).toContainText(state);
     };
     await openOriginalThread();

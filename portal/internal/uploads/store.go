@@ -1034,6 +1034,32 @@ func (backend *Backend) Prepare(ctx context.Context, kind, attempt, text string,
 	return wire, err
 }
 
+// ReadBoundSend returns the exact wire prompt of an already bound Send.
+// An absent binding is distinct from a crossed attempt. Neither permits
+// allocating a binding through this read.
+func (backend *Backend) ReadBoundSend(ctx context.Context, attempt, text string, ids []string) (string, bool, error) {
+	lock, err := backend.Store.lockCatalog(ctx, true)
+	if err != nil {
+		return "", false, err
+	}
+	defer lock.Close()
+	if backend.Store.catalogUnconfirmed.Load() {
+		return "", false, ErrPersistenceUnconfirmed
+	}
+	data, err := backend.Store.readCatalog(true)
+	if err != nil {
+		return "", false, err
+	}
+	entry, found := data.Submissions[backend.ScopeID+"/send/"+attempt]
+	if !found {
+		return "", false, ctx.Err()
+	}
+	if (entry.State != "pending" && entry.State != "observed") || entry.Text != text || !slices.Equal(entry.Files, ids) {
+		return "", false, problem(409, "Submission identity was reused with different attachments or text")
+	}
+	return entry.Wire, true, ctx.Err()
+}
+
 // DirectCreationAttempt preserves the original digest of text and ordered IDs.
 func DirectCreationAttempt(text string, ids []string) string {
 	data, _ := json.Marshal([]any{text, ids})

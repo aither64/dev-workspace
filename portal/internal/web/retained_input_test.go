@@ -357,6 +357,7 @@ func TestRetainedOpenInputBrowser(t *testing.T) {
 				}
 				helperCalls := installRecoveryFailureHelper(t, f.s, "75")
 				recoveryChecks := 0
+				var originalCalls []string
 				root := f.s.Handler()
 				var requestMu sync.Mutex
 				var requests []struct {
@@ -366,16 +367,36 @@ func TestRetainedOpenInputBrowser(t *testing.T) {
 					Attachments []string `json:"attachmentIds"`
 				}
 				httpServer.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					// Two ordinary read requests synchronize this isolated fixture:
-					// real temporary failure, then the coordinator's verified step.
+					// Ordinary reads synchronize the synthetic failure, verified
+					// coordinator step and delayed History visibility.
 					if r.Method == http.MethodGet && r.URL.Path == "/api/sessions/example/recovery" {
 						requestMu.Lock()
 						recoveryChecks++
 						check := recoveryChecks
 						requestMu.Unlock()
-						if check == 1 {
+						switch check {
+						case 1:
+							if scenario == "accepted" {
+								// The initial Send activated the thread. Simulate a later
+								// recovery hold on the same recorded conversation.
+								f.wire.mu.Lock()
+								originalCalls = slices.Clone(f.wire.calls)
+								f.wire.status = "completed"
+								f.wire.mu.Unlock()
+								if f.s.recoveryHeld("example", "thread-1") {
+									t.Error("original accepted input did not activate")
+								}
+								if err := f.s.recoveryStore().Set(r.Context(), "example", "thread-1", f.socket, false, false); err != nil {
+									t.Error(err)
+									return
+								}
+								if err := f.s.recoveryStore().Set(r.Context(), "example", "thread-1", f.socket, true, false); err != nil {
+									t.Error(err)
+									return
+								}
+							}
 							f.s.restoreRuntime(r.Context(), "example")
-						} else if check == 2 {
+						case 2:
 							summary, err := session.Find(f.s.config.Workspace, "example")
 							if err != nil {
 								t.Error(err)
@@ -391,7 +412,18 @@ func TestRetainedOpenInputBrowser(t *testing.T) {
 							if err != nil || !reflect.DeepEqual(before, after) {
 								t.Error("coordinator changed hold or continuation", err)
 							}
+						case 3:
+							if scenario != "accepted" {
+								t.Error("unproved original requested an unexpected third recovery read")
+								return
+							}
+							f.wire.mu.Lock()
+							f.wire.hide = false
+							f.wire.mu.Unlock()
 						}
+					}
+					if r.Method == http.MethodPost && r.URL.Path == "/codex/conversations/example/message" {
+						t.Error("underbound FIFO head sent a conditional recovery request")
 					}
 					if r.Method == http.MethodPost && r.URL.Path == "/api/sessions/example/message" {
 						f.wire.mu.Lock()
@@ -430,30 +462,35 @@ func TestRetainedOpenInputBrowser(t *testing.T) {
 				t.Log(string(output))
 				requestMu.Lock()
 				defer requestMu.Unlock()
-				if data, err := os.ReadFile(helperCalls); err != nil || string(data) != "resume example --as-is\n" || recoveryChecks != 2 {
-					t.Fatal("coordinator repeated helper or missed real failure", string(data), recoveryChecks, err)
+				wantRecoveryChecks := 2
+				if scenario == "accepted" {
+					wantRecoveryChecks++
 				}
-				if len(requests) != 1 || requests[0].ID != retainedInputID || requests[0].Message != "say hi" {
-					t.Fatal("browser changed original or replayed", requests)
+				if data, err := os.ReadFile(helperCalls); err != nil || string(data) != "resume example --as-is\n" || recoveryChecks != wantRecoveryChecks {
+					t.Fatal("coordinator repeated helper or missed real failure", string(data), recoveryChecks, err)
 				}
 				f.wire.mu.Lock()
 				defer f.wire.mu.Unlock()
 				if f.wire.starts != 1 || f.wire.queues != 0 || f.wire.messageID != retainedInputID {
 					t.Fatal("native replay or identity changed", f.wire.starts, f.wire.queues, f.wire.messageID)
 				}
+				if !f.s.recoveryHeld("example", "thread-1") || !slices.Equal(f.wire.calls, originalCalls) {
+					t.Fatal("recovery observation released the hold or changed native execution", f.wire.calls)
+				}
 				if scenario == "accepted" {
-					if !requests[0].Retry || len(requests[0].Attachments) != 1 || !f.wire.holdUntilReceipt || f.s.recoveryHeld("example", "thread-1") {
-						t.Fatal("cold delivery ordering or attachments changed", requests, f.wire.calls)
+					if len(requests) != 1 || requests[0].Retry || requests[0].ID != retainedInputID ||
+						requests[0].Message != "say hi" || len(requests[0].Attachments) != 1 || !f.wire.holdUntilReceipt {
+						t.Fatal("original admission changed action, identity, attachment or ordering", requests, f.wire.calls)
 					}
 					mode, send := slices.Index(f.wire.calls, "mode"), slices.Index(f.wire.calls, "send")
 					if mode < 0 || send <= mode {
 						t.Fatal("mode did not precede exact send", f.wire.calls)
 					}
 					if !strings.Contains(f.wire.message, requests[0].Attachments[0]) {
-						t.Fatal("original attachment is missing from native input", requests[0].Attachments, f.wire.message)
+						t.Fatal("original attachment is missing from native input", requests[0].Attachments)
 					}
-				} else if !requests[0].Retry || len(f.wire.calls) != 0 || !f.s.recoveryHeld("example", "thread-1") {
-					t.Fatal("unknown original activated", requests, f.wire.calls)
+				} else if len(requests) != 0 {
+					t.Fatal("unknown original activated", requests)
 				}
 			})
 		}

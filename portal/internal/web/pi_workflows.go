@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1247,8 +1248,45 @@ var _ piWorkflowRuntime = (*piruntime.Manager)(nil)
 // The resolver still chooses the session, worker and native route.
 type workerSettingsCondition struct{}
 
+// A reconnecting message checks the authorized effective thread. The shared
+// handler validates the original message and attachments for receipt lookup.
+type workerMessageCondition struct{}
+
+type guardedMessageRequest struct {
+	condition       string
+	Message         string   `json:"message"`
+	ClientMessageID string   `json:"clientUserMessageId"`
+	AttachmentIDs   []string `json:"attachmentIds"`
+	Retry           bool     `json:"retry"`
+	Delivery        string   `json:"delivery"`
+}
+
+func conditionalCodexMessage(w http.ResponseWriter, r *http.Request, condition string) (guardedMessageRequest, bool) {
+	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, session.MaxJSONRequestBodyBytes))
+	if err != nil {
+		return guardedMessageRequest{}, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	input := guardedMessageRequest{condition: condition}
+	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF || !input.Retry || input.Delivery != "" {
+		return guardedMessageRequest{}, false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(payload))
+	return input, true
+}
+
 func (s *Server) piConversationHandler(legacy http.Handler) (http.Handler, error) {
-	pi, err := conversation.NewBackendHandler(conversation.BackendOptions{Resolver: conversation.BackendResolverFunc(s.resolvePiBackend), AllowedOrigins: s.trustedOrigins, BasePath: "/codex", MaxMessageBytes: session.MaxMessageBytes, Shutdown: s.stopping, Logger: s.config.Logger})
+	handler, err := conversation.NewBackendHandler(conversation.BackendOptions{
+		AllowedOrigins: s.trustedOrigins, BasePath: "/codex", MaxMessageBytes: session.MaxMessageBytes,
+		Shutdown: s.stopping, Logger: s.config.Logger,
+		Resolver: conversation.BackendResolverFunc(func(ctx context.Context, request conversation.ResolveRequest) (conversation.BackendTarget, error) {
+			if _, guarded := ctx.Value(workerMessageCondition{}).(guardedMessageRequest); guarded {
+				return s.resolveGuardedCodexMessage(ctx, request)
+			}
+			return s.resolvePiBackend(ctx, request)
+		}),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1269,7 +1307,9 @@ func (s *Server) piConversationHandler(legacy http.Handler) (http.Handler, error
 			http.NotFound(w, r)
 			return
 		}
-		if s.dispatchSnajpagentHistory(w, r, history, slug, member, operation) {
+		conditions := r.Header.Values("X-Workspace-Worker-Condition")
+		conditionalMessage := operation == "message" && len(conditions) != 0
+		if !conditionalMessage && s.dispatchSnajpagentHistory(w, r, history, slug, member, operation) {
 			return
 		}
 		summary, err := session.Find(s.config.Workspace, slug)
@@ -1295,13 +1335,26 @@ func (s *Server) piConversationHandler(legacy http.Handler) (http.Handler, error
 			s.writeError(w, r, http.StatusConflict, "Conversation backend is unavailable.")
 			return
 		}
-		if values := r.Header.Values("X-Workspace-Worker-Condition"); len(values) != 0 {
-			_, operation, _ := strings.Cut(path, "/")
-			if len(values) != 1 || values[0] == "" || len(values[0]) > 512 || kind != agentbackend.Codex || operation != "settings" {
+		if len(conditions) != 0 {
+			if len(conditions) != 1 || conditions[0] == "" || len(conditions[0]) > 512 || kind != agentbackend.Codex {
 				s.writeError(w, r, http.StatusPreconditionFailed, "The selected worker changed. Reload the session.")
 				return
 			}
-			r = r.WithContext(context.WithValue(r.Context(), workerSettingsCondition{}, values[0]))
+			switch {
+			case operation == "settings":
+				r = r.WithContext(context.WithValue(r.Context(), workerSettingsCondition{}, conditions[0]))
+			case conditionalMessage && r.Method == http.MethodPost:
+				input, ok := conditionalCodexMessage(w, r, conditions[0])
+				if !ok {
+					s.writeError(w, r, http.StatusPreconditionFailed, "The selected worker changed. Reload the session.")
+					return
+				}
+				handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), workerMessageCondition{}, input)))
+				return
+			default:
+				s.writeError(w, r, http.StatusPreconditionFailed, "The selected worker changed. Reload the session.")
+				return
+			}
 		}
 		switch kind {
 		case agentbackend.Codex:
@@ -1312,7 +1365,7 @@ func (s *Server) piConversationHandler(legacy http.Handler) (http.Handler, error
 				s.writeError(w, r, http.StatusConflict, "The selected Pi conversation changed. Reload the session.")
 				return
 			}
-			pi.ServeHTTP(w, request)
+			handler.ServeHTTP(w, request)
 		default:
 			s.writeError(w, r, http.StatusServiceUnavailable, "Conversation backend is unavailable.")
 		}

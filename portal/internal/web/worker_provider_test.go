@@ -494,3 +494,187 @@ func TestWorkerSettingsConditionFollowsOriginalRoster(t *testing.T) {
 		t.Fatal(client.writes)
 	}
 }
+
+type conditionalMessageTestClient struct {
+	*browserContractCodex
+	lookups, sends [][4]string
+	binds          int
+	generation     int
+	queuedReceipt  bool
+}
+
+type conditionalMessageTestGeneration struct{}
+
+func (c *conditionalMessageTestClient) GuardedSendRetry(thread string) func(context.Context) context.Context {
+	c.binds++
+	generation := c.binds
+	return func(ctx context.Context) context.Context {
+		return context.WithValue(ctx, conditionalMessageTestGeneration{}, generation)
+	}
+}
+
+func (c *conditionalMessageTestClient) VerifyThread(ctx context.Context, thread, _ string) error {
+	generation, ok := ctx.Value(conditionalMessageTestGeneration{}).(int)
+	if thread != "root-child" || !ok || generation != c.binds {
+		return errors.New("unexpected effective thread or connection generation")
+	}
+	c.generation = generation
+	return nil
+}
+
+func (c *conditionalMessageTestClient) SendAttempted(_ context.Context, thread, message, id, action string) (bool, error) {
+	c.lookups = append(c.lookups, [4]string{thread, message, id, action})
+	return true, nil
+}
+
+func (c *conditionalMessageTestClient) Send(ctx context.Context, thread, message, id, action string) (codex.SendReceipt, error) {
+	if c.generation == 0 || ctx.Value(conditionalMessageTestGeneration{}) != c.generation {
+		return codex.SendReceipt{}, errors.New("guarded send changed connection generation")
+	}
+	c.sends = append(c.sends, [4]string{thread, message, id, action})
+	if c.queuedReceipt {
+		return codex.SendReceipt{QueuedSubmissionID: "queued-original", ClientUserMessageID: id}, nil
+	}
+	return codex.SendReceipt{TurnID: "turn-1", ClientUserMessageID: id}, nil
+}
+
+func TestWorkerMessageConditionRecoversOnlyCurrentLiveCodexThread(t *testing.T) {
+	s, _, summary, _ := lifecycleBoundCaptureFixture(t)
+	client := &conditionalMessageTestClient{browserContractCodex: &browserContractCodex{}}
+	s.config.Codex = client
+	s.config.VerifyThread = client.VerifyThread
+	observation, err := monitorViewIdentity(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "00000000-0000-4000-8000-000000000003"
+	const original = `{"message":"saved input","clientUserMessageId":"` + id + `"`
+	const retry = original + `,"retry":true}`
+	current := observation + "/root-child"
+	call := func(method, operation, body string, status int, condition ...string) {
+		t.Helper()
+		r := httptest.NewRequest(method, "/codex/conversations/example/"+operation, strings.NewReader(body))
+		r.Header.Set("Origin", s.config.BaseURL)
+		for _, value := range condition {
+			r.Header.Add("X-Workspace-Worker-Condition", value)
+		}
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, operation, w.Code, status, w.Body)
+		}
+	}
+
+	call(http.MethodPost, "message", original+`}`, http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "message", original+`,"retry":false}`, http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "message", original+`,"retry":true,"delivery":"steer"}`, http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "message", original+`,"retry":true,"actionContext":"plan"}`, http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "message", retry+` {}`, http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "message", retry, http.StatusPreconditionFailed, current, current)
+	call(http.MethodGet, "message", "", http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "queue", retry, http.StatusPreconditionFailed, current)
+	call(http.MethodPost, "message", retry, http.StatusNotFound, observation+"/thread-1")
+	call(http.MethodPost, "message", retry, http.StatusNotFound, "stale/root-child")
+	s.config.Codex = client.browserContractCodex
+	call(http.MethodPost, "message", retry, http.StatusNotFound, current)
+	s.config.Codex = client
+	if len(client.lookups) != 0 || len(client.sends) != 0 {
+		t.Fatal("an ineligible recovery reached the Codex client")
+	}
+
+	priorBinds := client.binds
+	call(http.MethodPost, "message", retry, http.StatusAccepted, current)
+	if client.binds != priorBinds+1 {
+		t.Fatal("guarded recovery must bind exactly one connection generation")
+	}
+	wantSends := [][4]string{{"root-child", "saved input", id, ""}}
+	if len(client.lookups) != 0 || !reflect.DeepEqual(client.sends, wantSends) {
+		t.Fatalf("guarded recovery changed original input or repeated its preflight: lookups=%v sends=%v", client.lookups, client.sends)
+	}
+
+	// Prepare real fixture uploads so the retry must preserve their order and
+	// the original upload binding before handing the attempt to Codex.
+	ctx := context.Background()
+	s.uploadStore.MinFreeBytes = 0
+	files, err := s.sessionUploads(ctx, "example", "root-child", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attachmentIDs []string
+	for _, fixture := range []struct{ id, name string }{
+		{"00000000-0000-4000-8000-000000000010", "first.txt"},
+		{"00000000-0000-4000-8000-000000000011", "second.txt"},
+	} {
+		file, err := files.Create(ctx, conversation.UploadRequest{ClientID: fixture.id, Name: fixture.name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := files.Complete(ctx, file.ID); err != nil {
+			t.Fatal(err)
+		}
+		attachmentIDs = append(attachmentIDs, file.ID)
+	}
+	const filesID = "00000000-0000-4000-8000-000000000004"
+	withFiles := func(ids []string) string {
+		body, err := json.Marshal(map[string]any{
+			"message": "saved with files", "clientUserMessageId": filesID, "retry": true, "attachmentIds": ids,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	call(http.MethodPost, "message", withFiles(attachmentIDs), http.StatusConflict, current)
+	if len(client.sends) != 1 {
+		t.Fatal("receipt lookup reached Codex before the files were bound")
+	}
+	boundWire, err := files.Prepare(ctx, "send", filesID, "saved with files", attachmentIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call(http.MethodPost, "message", withFiles(attachmentIDs), http.StatusAccepted, current)
+	if len(client.sends) != 2 || len(client.lookups) != 0 {
+		t.Fatal("attachment recovery did not reach the original client once")
+	}
+	wire := client.sends[1][1]
+	if wire != boundWire {
+		t.Fatal("receipt lookup did not reuse the original wire prompt")
+	}
+	first, second := strings.Index(wire, "first.txt"), strings.Index(wire, "second.txt")
+	if !strings.HasPrefix(wire, "saved with files") || first < 0 || second <= first {
+		t.Fatalf("attachment recovery changed ordered input: %q", wire)
+	}
+	wantSends = append(wantSends, [4]string{"root-child", wire, filesID, ""})
+	call(http.MethodPost, "message", withFiles([]string{attachmentIDs[1], attachmentIDs[0]}), http.StatusConflict, current)
+
+	client.queuedReceipt = true
+	call(http.MethodPost, "message", retry, http.StatusConflict, current)
+	wantSends = append(wantSends, [4]string{"root-child", "saved input", id, ""})
+
+	if err := s.recoveryStore().Update(ctx, "example", func(record *session.Recovery) error {
+		record.ActiveThreads = []string{}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	call(http.MethodPost, "message", retry, http.StatusNotFound, current)
+	if len(client.lookups) != 0 || !reflect.DeepEqual(client.sends, wantSends) {
+		t.Fatal("execution hold entered cold message recovery")
+	}
+}
+
+func TestWorkerMessageManualRetryRetainsLookup(t *testing.T) {
+	s := newTestServer(t)
+	prepareInteractiveConversation(t, s, "example")
+	client := &browserContractCodex{}
+	s.config.Codex = client
+	const id = "00000000-0000-4000-8000-000000000005"
+	r := httptest.NewRequest(http.MethodPost, "/codex/conversations/example/message", strings.NewReader(
+		`{"message":"saved input","clientUserMessageId":"`+id+`","retry":true}`))
+	r.Header.Set("Origin", s.config.BaseURL)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusAccepted || client.sendRetryCount != 1 || client.sendCount != 1 || client.messageID != id {
+		t.Fatalf("manual retry: status=%d lookups=%d sends=%d id=%q", w.Code, client.sendRetryCount, client.sendCount, client.messageID)
+	}
+}

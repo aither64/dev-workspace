@@ -43,10 +43,14 @@ func TestGoalViewProjectionAndBrowser(t *testing.T) {
 		}
 		capable := r.URL.Query().Get("capable") == "true"
 		writable := capable && r.URL.Query().Get("write") != "false"
+		selectedMember, conversationID := "lead", "opaque:lead+fixture"
+		if r.URL.Query().Get("root") == "true" {
+			selectedMember, conversationID = "", "goal-fixture"
+		}
 		server.render(w, "session", pageData{
 			Session:        &session.Summary{Manifest: session.Manifest{Slug: "goal-fixture"}, Lifecycle: "active", Interactive: true},
 			SessionBackend: "codex", HasConversation: true, ConversationReady: true, ConversationInteractive: true,
-			SelectedThreadID: "thread-1", SelectedMember: "lead", ConversationID: "opaque:lead+fixture",
+			SelectedThreadID: "thread-1", SelectedMember: selectedMember, ConversationID: conversationID,
 			GoalReadSupported: capable, GoalWriteSupported: writable, GoalPolicySupported: capable && r.URL.Query().Get("policy") != "false", MaxMessageBytes: 16384,
 			CodexAutomaticGoalsSupported: capable,
 			AgentTeams:                   server.agentTeamsPage(),
