@@ -1034,7 +1034,7 @@ func TestPortalServingFailedDirectReaderModes(t *testing.T) {
 	})
 	const (
 		incumbent   = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562"
-		legacy      = "6e2da67b140f53c99de4fc08d6082ee1e6c5623e01a1aa8df242c8832d89db72"
+		legacy      = "2f16a1234febfdfeef0328b847edd9f6ce720d1252342fb8866393a8cae50e1b"
 		boundWriter = "a411f4b9c5ded6b6ceec8785687880e85d76e45f7cff265c271720a0f58dff7e"
 		boundReader = "6924e59d074d2ebed099d1cebefb1ec69c923c5ecb2bcf39af362ac1e3dd0b3b"
 	)
@@ -1050,21 +1050,24 @@ func TestPortalServingFailedDirectReaderModes(t *testing.T) {
 		}
 		return link
 	}
+	aApp := filepath.Join(root, "a-app")
 	bApp, nApp := filepath.Join(root, "b-app"), filepath.Join(root, "n-app")
+	aWriter := filepath.Join(root, "a-native")
 	bWriter, nWriter := filepath.Join(root, "b-native"), filepath.Join(root, "n-native")
 	hWriter, dWriter := filepath.Join(root, "h-native"), filepath.Join(root, "d-native")
-	for _, writer := range []string{bWriter, nWriter, hWriter, dWriter} {
+	for _, writer := range []string{aWriter, bWriter, nWriter, hWriter, dWriter} {
 		if err := os.WriteFile(writer, nil, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
+	aLink := makeLink(aApp, aWriter)
 	bLink := makeLink(bApp, bWriter)
 	nLink := makeLink(nApp, nWriter)
 	hApp, dApp := filepath.Join(root, "h-app"), filepath.Join(root, "d-app")
 	hLink, dLink := makeLink(hApp, hWriter), makeLink(dApp, dWriter)
 	foreignLink := makeLink(filepath.Join(root, "foreign-app"), nWriter)
 	selection := portalServingSelection{
-		reader: "/a-reader", pairedWriter: bWriter, pairedReader: "/legacy",
+		writer: aWriter, reader: "/a-reader", pairedWriter: bWriter, pairedReader: "/legacy",
 		packageRoot: bApp, declaredPrimary: nApp, savedPrimary: hApp, previousPrimary: dApp,
 		primaryWriter: nWriter, primaryReader: "/bound", savedPrimaryWriter: hWriter, previousPrimaryWriter: dWriter,
 		check: func() error { return nil },
@@ -1094,6 +1097,7 @@ func TestPortalServingFailedDirectReaderModes(t *testing.T) {
 		link, reader string
 		mode         history.FailedDirectProofMode
 	}{
+		{aLink, selection.reader, 0},
 		{bLink, selection.pairedReader, history.FailedDirectLegacy},
 		{nLink, selection.primaryReader, history.FailedDirectBound},
 	} {
@@ -1130,10 +1134,14 @@ func TestPortalServingFailedDirectReaderModes(t *testing.T) {
 
 	// A crossed or uncorrected reader can be declared for other purposes,
 	// but it never earns the legacy proof form.
-	digests["/legacy"] = strings.Repeat("e", 64)
+	digests["/legacy"] = "6e2da67b140f53c99de4fc08d6082ee1e6c5623e01a1aa8df242c8832d89db72"
 	selection.loadFailedDirectReaders(digest)
 	assertMode(bLink, "/legacy", 0)
 	digests["/legacy"] = legacy
+	digests[bWriter] = boundWriter
+	selection.loadFailedDirectReaders(digest)
+	assertMode(bLink, "/legacy", 0)
+	digests[bWriter] = incumbent
 	selection.loadFailedDirectReaders(digest)
 
 	for _, crossed := range []struct {

@@ -394,7 +394,7 @@ func loadServePairedSnajpagentWriters(ctx context.Context, options serveOptions,
 // proved by the selected declarations and stay fixed for this process.
 func (s *portalServingSelection) loadFailedDirectReaders(digest func(string) string) {
 	const incumbent = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562"    // f8710c27
-	const legacyReader = "6e2da67b140f53c99de4fc08d6082ee1e6c5623e01a1aa8df242c8832d89db72" // fce8cadf
+	const legacyReader = "2f16a1234febfdfeef0328b847edd9f6ce720d1252342fb8866393a8cae50e1b" // 0e56d97b
 	s.legacyFailedDirectReader, s.boundFailedDirectReader = "", ""
 	reader := s.pairedReader
 	if reader == "" {
