@@ -1589,12 +1589,25 @@ review-base require a ready session in **Work**. The commands preserve tracking
 and update repository registrations under the session lock. After removing a
 checkout, re-add it using its retained branch and base.
 
-New managed Full workers find that command through their own package's tool
-path. For an operator shell, put the matched package's
+Managed Full workers can use the command on their tool path if their package
+includes the worktree helper. For an operator shell, put the matched package's
 `share/dev-workspace/session-tools` directory first on the workspace shell's
 `PATH`. From outside the workspace, pass `--workspace NAME` before
 `worktree`. An operator shell with an older CLI can also call the matched
 package's public `bin/dev-session` by absolute path.
+
+This command is available from a successor viewer paired with a primary
+and its previous primary. If the Full team still runs an older version,
+run the portal’s public `dev-session` command from the lead’s command tool.
+Set `$viewer` to the exact portal package directory from the deployment
+receipt. Set `$account_home` to the installed owner’s home directory after
+checking it independently. Set `DEV_WORKSPACE_HOST_HOME` for this command
+and leave `HOME` unchanged.
+
+```sh
+DEV_WORKSPACE_HOST_HOME="$account_home" "$viewer/bin/dev-session" --workspace NAME \
+  worktree add SESSION PROJECT --as-is
+```
 
 Before fetching or creating a branch, the helper resolves the repository and
 requires it to be a bare clone directly under the canonical `repos/` root.

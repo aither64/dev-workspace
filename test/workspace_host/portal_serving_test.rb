@@ -405,18 +405,20 @@ class WorkspaceHostTest < Minitest::Test
         intake_options.each do |option|
           assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', option]) }
         end
+        assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'worktree') }
         FileUtils.ln_sf(original, link)
       end
       assert_empty(execution)
       host.send(:run_selected_portal, ['fixture'])
       assert_equal(ordinary, execution)
       execution.clear
-      %w[attach worktree team list].each do |command|
+      %w[attach team list].each do |command|
         assert_equal([runtime, successor_root], host.send(:dispatch_serving_packages, entry, command))
       end
       %w[service archive delete revive].each do |command|
         assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, command))
       end
+      assert_successor_viewer_worktree_dispatch(host, paths, runtime, web, successor_root, entry)
       assert_snajpagent_start_dispatch(host, paths, runtime, web)
       assert_marked_viewer_lifecycle_dispatch(host, paths, runtime, web, entry)
 
@@ -436,6 +438,7 @@ class WorkspaceHostTest < Minitest::Test
       invalid_viewers.each do |invalid|
         File.write(web_marker, JSON.generate(invalid))
         assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+        assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'worktree') }
         assert_raises(DevWorkspaceHost::Error) do
           host.send(:dispatch_serving_packages, entry, 'archive', managed_lifecycle: true)
         end
@@ -453,6 +456,7 @@ class WorkspaceHostTest < Minitest::Test
         File.write(primary_marker, JSON.generate(invalid))
         assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
         assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'start', managed_start: true) }
+        assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'worktree') }
       end
 
       host.define_singleton_method(:serving_declaration_present?) { false }
@@ -462,6 +466,41 @@ class WorkspaceHostTest < Minitest::Test
       assert_empty(execution)
       assert_empty(commands)
     end
+  end
+
+  private def assert_successor_viewer_worktree_dispatch(host, paths, runtime, viewer, writer, entry)
+    links = paths.values_at(:profile, :link, :cli)
+    targets = links.map { |path| File.readlink(path) }
+    host_env = host.instance_variable_get(:@env)
+    owner_home = host.instance_variable_get(:@home)
+    tool_home = paths.fetch(:workspace)
+    with_tool_home = host.clone
+    with_tool_home.instance_variable_set(:@env, host_env.merge('HOME' => tool_home, 'DEV_WORKSPACE_HOST_HOME' => owner_home))
+    dispatched = []
+    with_tool_home.define_singleton_method(:exec_with_workspace) do |_entry, command, *args, environment:|
+      dispatched.replace([command, args, environment])
+    end
+    argv = %w[worktree add 2026-06-06-fixture sample --as-is]
+    assert_equal(0, with_tool_home.run('dev-session', ['--workspace', 'fixture', *argv]))
+    command, args, environment = dispatched
+    assert_equal(File.join(viewer, 'libexec/workspace-portal/dev-session'), command)
+    assert_equal(argv, args.drop(args.index('--') + 1))
+    assert_equal(runtime, args.fetch(args.index('--expected-host-generation') + 1))
+    assert_equal(paths.fetch(:profile), args.fetch(args.index('--host-profile') + 1))
+    assert_equal(host.send(:profile_link_token), args.fetch(args.index('--expected-host-profile-token') + 1))
+    assert_equal(File.join(runtime, 'bin/workspace-portal'), args.fetch(args.index('--portal-command') + 1))
+    assert_equal(File.join(paths.fetch(:state), 'transition.lock'), args.fetch(args.index('--transition-lock') + 1))
+    assert_equal([tool_home, owner_home, host_env.fetch('DEV_WORKSPACES_CONFIG'), 'fixture'],
+      environment.values_at('HOME', 'DEV_WORKSPACE_HOST_HOME', 'DEV_WORKSPACES_CONFIG', 'DEV_WORKSPACE_NAME'))
+
+    writer_host = host.clone
+    writer_host.define_singleton_method(:package_root) { writer }
+    assert_equal([runtime, writer], writer_host.send(:dispatch_serving_packages, entry, 'worktree'))
+    assert_equal([runtime, runtime], host.send(:dispatch_serving_packages, entry.merge('name' => 'other'), 'worktree'))
+    %w[current status communication].each do |ordinary|
+      assert_equal([runtime, runtime], host.send(:dispatch_serving_packages, entry, ordinary))
+    end
+    assert_equal(targets, links.map { |path| File.readlink(path) })
   end
 
   private def assert_marked_viewer_lifecycle_dispatch(host, paths, runtime, viewer, entry)
