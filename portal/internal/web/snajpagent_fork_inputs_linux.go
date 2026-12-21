@@ -90,9 +90,6 @@ func (s *Server) readSnajpagentForkInputs(ctx context.Context, lead *snajpagentH
 		if !row.InputIssued || row.Claim == nil || row.Intent.Frontier.Sequence > seat.state.Sequence || row.InputProof.Sequence > seat.state.Sequence {
 			return false
 		}
-		proof := inputs[seat.ref.Member]
-		proof.issuedDirect = true
-		inputs[seat.ref.Member] = proof
 		if seat.ref.Member == "lead" {
 			_, files, valid := snajpagentArchiveDirectSequence(seat.ref, lead.writerCustody(), receipt, stop.Settled{}, row)
 			if !valid || files != nil && row.InputProof.State == inputdelivery.ManagedProofAccepted {
@@ -103,11 +100,20 @@ func (s *Server) readSnajpagentForkInputs(ctx context.Context, lead *snajpagentH
 			if !ok {
 				return false
 			}
-			proof, err := snajpagentMemberDirectReceipt(row, seat.ref, issuer.Owner, receipt)
-			if err != nil || proof.Status != sessionview.Committed && proof.Status != sessionview.Rejected {
+			evidence, err := inspectSnajpagentMemberDirect(row, seat.ref, issuer.Owner, receipt)
+			if err != nil {
+				return false
+			}
+			if evidence.noFrame {
+				return true
+			}
+			if evidence.receipt.Status != sessionview.Committed && evidence.receipt.Status != sessionview.Rejected {
 				return false
 			}
 		}
+		proof := inputs[seat.ref.Member]
+		proof.issuedDirect = true
+		inputs[seat.ref.Member] = proof
 		if row.InputProof.State == inputdelivery.ManagedProofRefused {
 			return true
 		}

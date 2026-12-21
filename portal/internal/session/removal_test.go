@@ -817,7 +817,7 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 				if full {
 					var peerPayload map[string]any
 					peerRole, peerPayload = makeRole("peer0", strings.Repeat("1", 32), strings.Repeat("8", 32), []ownerlaunch.ForkRoleRow{})
-					peerOwner = ownerlaunch.Owner{SessionID: peerRole.Child, InstanceID: strings.Repeat("5", 32)}
+					peerOwner = ownerlaunch.Owner{SessionID: peerRole.Child, InstanceID: strings.Repeat("5", 32), PID: 50, StartTicks: 99, BootID: "test-boot"}
 					roles = append(roles, peerPayload)
 					wholeRequest["sourceRosterSha256"] = id("9")
 					request["team"] = map[string]any{"addIds": []string{"peer-add"}, "preset": map[string]any{
@@ -898,12 +898,13 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 				if tc.change == "missing-startup" {
 					anchor = sessionview.StartupAnchor{}
 				}
+				room := map[string]string{"state": "revoked", "generation": strings.Repeat("9", 32)}
 				roster := map[string]any{"schema": 6, "backend": "snajpagent", "backendContract": 1,
 					"workspace": marker.Workspace, "slug": marker.Slug, "rootCreationId": id("e"), "sessionIncarnation": id("d"),
-					"leadIncarnation": id("f"), "roomIrc": map[string]string{"state": "revoked"}, "members": []map[string]any{{
+					"leadIncarnation": id("f"), "roomIrc": room, "members": []map[string]any{{
 						"selection": map[string]string{"address": "peer0"}, "addId": "peer-add", "incarnation": id("7"),
 						"packageRoot": app, "hostContextSha256": startup.ContextSHA256,
-						"ready": map[string]any{"sessionId": peerRole.Child, "startup": startup},
+						"ready": map[string]any{"sessionId": peerRole.Child, "startup": startup, "bindingRevision": binding.Revision},
 					}}}
 				raw, err := json.Marshal(roster)
 				if err != nil {
@@ -916,7 +917,7 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 					}
 					selectors["roster"] = rosterDigest
 				}
-				record["cohort"] = map[string]any{"roster_sha256": rosterDigest, "room_irc": map[string]any{}, "members": []map[string]any{{
+				record["cohort"] = map[string]any{"roster_sha256": rosterDigest, "room_irc": room, "members": []map[string]any{{
 					"worker":  map[string]any{"worker": peerRef},
 					"startup": anchor, "first_input": sessionview.Receipt{},
 					"sampled": ownerlaunch.JournalSnapshot{Owner: sampledPeer, Sequence: 3, End: 128, SHA256: id("4")},
@@ -997,7 +998,7 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := verifyRemovedSnajpagentTracking(marker, data, info, "", nil, nil); (err != nil) != (tc.change != "") {
+			if err := verifyRemovedSnajpagentTracking(marker, data, info, "", nil, noRemovalSource); (err != nil) != (tc.change != "") {
 				t.Fatalf("completed removal verify = %v", err)
 			}
 			if tc.change != "" {
@@ -1025,10 +1026,49 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 			if ok, err := CompletedSnajpagentRemoval(stateRoot, crossed); err != nil || ok {
 				t.Fatalf("crossed owner disposition = %t, %v", ok, err)
 			}
+			if full {
+				ref := agentbackend.ConversationRef{Session: want.Session, Backend: snajpagentBindingKind, Member: "peer0",
+					Incarnation: id("7"), NativeID: peerRole.Child}
+				match := func(ref agentbackend.ConversationRef, owner, epoch string) bool {
+					ok, err := CompletedSnajpagentMemberRemoval(stateRoot, ref, owner, want.ReceiptID, want.ReceiptSHA256, epoch, binding.Revision)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return ok
+				}
+				if !match(ref, peerOwner.InstanceID, want.DeletionEpoch) || match(ref, crossed.OwnerInstance, want.DeletionEpoch) ||
+					match(ref, peerOwner.InstanceID, id("2")) {
+					t.Fatal("terminal member removal lost original owner or epoch isolation")
+				}
+				if tc.schema == 5 {
+					// The projected original writer differs from the Ready
+					// owner sealed by Delete. Only the exact moved source
+					// can prove the prior writer for subsequent settlement.
+					source, err := FindCompletedSnajpagentMemberRemoval(stateRoot, ref, crossed.OwnerInstance,
+						want.ReceiptID, want.ReceiptSHA256, want.DeletionEpoch, binding.Revision)
+					if err != nil || source == nil || source.FinalOwner != peerOwner.InstanceID || source.Directory != marker.Recovery ||
+						source.OperationID != marker.OperationID || source.Selectors["continuation"] != selectors["continuation"] || len(source.Record) == 0 {
+						t.Fatalf("replacement Delete lost the original seat recovery source: %v", err)
+					}
+				}
+				ref.Incarnation = id("3")
+				if match(ref, peerOwner.InstanceID, want.DeletionEpoch) {
+					t.Fatal("terminal member removal accepted a replacement seat")
+				}
+			}
 			fields["phase"] = "prepared"
 			write(proofPath, fields)
 			if ok, err := CompletedSnajpagentRemoval(stateRoot, want); err != nil || ok {
 				t.Fatalf("interrupted removal disposition = %t, %v", ok, err)
+			}
+			if full {
+				ref := agentbackend.ConversationRef{Session: want.Session, Backend: snajpagentBindingKind, Member: "peer0",
+					Incarnation: id("7"), NativeID: peerRole.Child}
+				source, err := FindCompletedSnajpagentMemberRemoval(stateRoot, ref, crossed.OwnerInstance,
+					want.ReceiptID, want.ReceiptSHA256, want.DeletionEpoch, binding.Revision)
+				if err != nil || source != nil {
+					t.Fatalf("pending removal supplied a prior writer source: %v", err)
+				}
 			}
 		})
 	}

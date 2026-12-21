@@ -6090,6 +6090,361 @@ async function checkProtectedWholeFork(page, baseURL, slug) {
   await expect(fork).toBeHidden();
 }
 
+async function checkJoinedDurableMember(page, baseURL, slug, mode, first, second) {
+  const enabled = mode === "enabled";
+  const seats = new Map(), posts = [], legacy = [], collections = [], recovered = [];
+  const returnReply = Promise.withResolvers();
+  const id = "01234567-89ab-4cde-8f00-0123456789ab";
+  const turn = "7".repeat(32), original = "Browser member fixture text";
+  const picker = page.locator("#codex-member"), draft = page.getByRole("textbox", {name: "Message", exact: true});
+  const send = page.locator("#message-send"), queue = page.locator("#queue-list");
+  let firstAck, returning = false;
+  const scout = route => {
+    const address = new URL(route.request().url()).searchParams.get("member");
+    const scope = route.request().headers()["x-workspace-conversation-scope"];
+    assert.match(scope || "", /^[a-f0-9]{64}$/);
+    return {address, scope};
+  };
+  await page.route("**/team-thread?**", route => {
+    const {address, scope} = scout(route);
+    return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1"}, json: {
+      member: address, transcript: {threadId: scope, state: "ready", status: "unknown", hasOlder: false,
+        entries: [{itemId: `${turn}/1`, kind: "agentMessage", text: `History fixture for ${address}`}]},
+    }});
+  });
+  await page.route("**/team-stats?member=*", route => {
+    const {address, scope} = scout(route);
+    return route.fulfill({headers: {"X-Workspace-Send-Frontier": "8".repeat(64)}, json: {
+      members: [{address, snapshot: {threadId: scope, currentState: "idle", observedAtMs: Date.now()}}],
+    }});
+  });
+  await page.route("**/message", route => { legacy.push(route.request().method()); return route.abort(); });
+  await page.route("**/deliveries{,/**}", async route => {
+    const req = route.request();
+    const match = /\/codex\/conversations\/([^/]+)\/deliveries(?:\/([^/]+))?$/.exec(new URL(req.url()).pathname);
+    const [session, seat] = decodeURIComponent(match[1]).split("~");
+    if (seat === undefined && req.method() === "GET") return route.continue();
+    assert.equal(session, slug);
+    assert.ok(seat === first || seat === second);
+    const scope = req.headers()["x-workspace-conversation-scope"];
+    assert.match(scope || "", /^[a-f0-9]{64}$/);
+    const proof = seats.get(seat);
+    if (proof) assert.equal(scope, proof.token);
+    const response = await route.fetch({maxRedirects: 0});
+    const value = await response.json();
+    if (req.method() === "GET") {
+      assert.equal(response.status(), 200);
+      assert.equal(value.version, 2);
+      assert.notEqual(value.scope, scope);
+      if (!match[2]) {
+        assert.deepEqual(value.modes, ["send"]);
+        assert.equal(value.canEnqueue, true);
+        assert.match(value.selection, /^[a-f0-9]{64}$/);
+        const other = seats.get(seat === first ? second : first);
+        if (other) assert.notEqual(value.scope, other.inbox);
+        seats.set(seat, {token: scope, inbox: value.scope, selection: value.selection});
+        collections.push(seat);
+      }
+      if (returning && seat === first) {
+        for (const row of value.entries ?? [value]) {
+          if (row.clientUserMessageId === id) recovered.push([row.state, row.sequence, row.scope]);
+        }
+      }
+      return route.fulfill({response});
+    }
+    if (req.method() === "DELETE") {
+      assert.equal(seat, second);
+      assert.equal(response.status(), 200);
+      assert.equal(value.state, "withdrawn");
+      return route.fulfill({response});
+    }
+    assert.equal(req.method(), "POST");
+    posts.push(seat);
+    assert.equal(response.status(), 202);
+    assert.equal(value.state, "queued");
+    assert.equal(value.clientUserMessageId, id);
+    assert.equal(value.scope, proof.inbox);
+    assert.deepEqual(req.postDataJSON(), {version: 2, clientUserMessageId: id, message: original,
+      selection: proof.selection, mode: "send"});
+    if (seat === first && posts.length === 1) {
+      firstAck = [value.state, value.sequence, value.scope];
+      await returnReply.promise;
+      return route.abort();
+    }
+    return route.fulfill({response});
+  });
+  const select = async address => {
+    await picker.selectOption(address);
+    await expect(page.locator("#transcript-entries")).toContainText(`History fixture for ${address}`);
+  };
+  const sendOriginal = async () => {
+    await draft.fill(original);
+    await expect(send).toBeEnabled();
+    await page.evaluate(id => { crypto.randomUUID = () => id; }, id);
+    await send.click();
+    await page.evaluate(() => { delete crypto.randomUUID; });
+  };
+  try {
+    await page.goto(`${baseURL}/${slug}/?member=${first}#codex`);
+    const marker = page.locator('meta[name="protected-conversation-binding"]');
+    await expect(marker).toHaveCount(1);
+    assert.equal(await marker.getAttribute("data-member-durable-delivery"), enabled ? "2" : null);
+    await expect(page.locator("#transcript-entries")).toContainText(`History fixture for ${first}`);
+    const firstToken = await picker.locator(`option[value="${first}"]`).getAttribute("data-member-scope");
+    if (!enabled) {
+      await draft.fill(original);
+      await expect(send).toBeEnabled();
+      assert.deepEqual(collections, []);
+      assert.deepEqual(posts, []);
+      assert.deepEqual(legacy, []);
+      return;
+    }
+    await expect.poll(() => seats.get(first)?.token).toBe(firstToken);
+    await sendOriginal();
+    await expect.poll(() => firstAck).not.toBeUndefined();
+    await expect(queue).toContainText("Submitting");
+    await select(second);
+    await expect.poll(() => seats.get(second)?.token).not.toBeUndefined();
+    assert.notEqual(seats.get(second).token, firstToken);
+    await expect(queue).not.toContainText(original);
+    await sendOriginal();
+    await expect(queue).toContainText("Queued for delivery.");
+    await queue.getByRole("button", {name: "Drop message"}).click();
+    await expect(queue).toContainText("Message dropped.");
+    returning = true;
+    returnReply.resolve();
+    await select(first);
+    await expect.poll(() => recovered).toContainEqual(firstAck);
+    await expect(queue).toContainText("Queued for delivery.");
+    await page.reload();
+    await expect(queue).toContainText("Queued for delivery.");
+    assert.deepEqual(posts, [first, second]);
+    assert.deepEqual(legacy, []);
+  } finally {
+    returnReply.resolve();
+  }
+}
+
+async function checkProtectedDurableMember(page, baseURL, slug) {
+  await page.clock.install();
+  const first = "implementer0", second = "implementer1";
+  const seats = {
+    [first]: {scope: "a".repeat(64), inbox: "3".repeat(64), selection: "5".repeat(64), entries: new Map()},
+    [second]: {scope: "b".repeat(64), inbox: "4".repeat(64), selection: "6".repeat(64), entries: new Map()},
+  };
+  const duplicateID = "01234567-89ab-4cde-8f00-0123456789ab";
+  const masked = "Member text <redacted:secret>";
+  const original = "Member text synthetic-secret";
+  const nextSeatDraft = "Second member text";
+  const turn = "7".repeat(32), frozen = "first-seat-frozen";
+  const posts = [], lookups = [], drops = [], collectionReads = [], legacy = [], uploadRequests = [];
+  const firstCollection = Promise.withResolvers(), firstHistory = Promise.withResolvers();
+  const oldReply = Promise.withResolvers(), committed = Promise.withResolvers(), older = Promise.withResolvers();
+  let marked = true, holdFirstHistory = true, found = false, delivered = false;
+  let moving = false, malformed = "", olderReads = 0, crossedScope = false, noEnqueue = false;
+  const target = `${baseURL}/${slug}/`;
+  const json = (route, value, headers = {}) => route.fulfill({json: value, headers});
+  const proofHeaders = {"X-Workspace-History-Projection": "public-v1"};
+  const assistant = (id, text) => ({itemId: `${turn}/${id}`, kind: "agentMessage", text});
+  const currentSeat = route => {
+    const url = new URL(route.request().url()), address = url.searchParams.get("member");
+    assert.ok(seats[address]);
+    assert.equal(route.request().headers()["x-workspace-conversation-scope"], seats[address].scope);
+    return [address, url.searchParams.get("cursor")];
+  };
+  await page.route(url => url.origin === baseURL && url.pathname === `/${slug}/`, async route => {
+    const response = await route.fetch();
+    const body = await response.text();
+    const marker = ` data-durable-delivery="2" data-delivery-selection="${"9".repeat(64)}"${marked ? ' data-member-durable-delivery="2"' : ""}`;
+    return route.fulfill({response, body: body.replace(/<meta name="protected-conversation-binding"/,
+      `<meta name="protected-conversation-binding"${marker}`)});
+  });
+  await page.route("**/team-thread?**", async route => {
+    const [address, cursor] = currentSeat(route);
+    let entries;
+    if (address === first && cursor) {
+      assert.equal(cursor, frozen);
+      olderReads++;
+      await older.promise;
+      entries = [assistant(0, "Frozen member prefix")];
+    } else {
+      if (address === first && holdFirstHistory) await firstHistory.promise;
+      entries = address === first ? [assistant(1, "First member history")] : [assistant(2, "Second member history")];
+      if (address === first && delivered) entries.push({itemId: "event/19/input_received", kind: "userMessage", text: masked});
+      if (address === first && moving) entries.push(assistant(3, "New member suffix"));
+      if (address === first && malformed) {
+        const row = {itemId: "event/020/input_received", kind: "userMessage", text: "Rejected projected row"};
+        if (malformed === "files") {
+          row.itemId = "event/20/input_received";
+          row.attachments = [{id: duplicateID}];
+        }
+        entries.push(row);
+      }
+    }
+    const newest = address === first && !cursor;
+    return json(route, {member: address, transcript: {threadId: seats[address].scope, state: "ready",
+      status: "unknown", entries, hasOlder: newest, olderCursor: newest ? frozen : null}}, proofHeaders);
+  });
+  await page.route("**/team-stats?member=*", route => {
+    const [address] = currentSeat(route);
+    return json(route, {members: [{address, snapshot: {threadId: seats[address].scope, currentState: "idle",
+      observedAtMs: Date.now()}}]}, {"X-Workspace-Send-Frontier": "8".repeat(64)});
+  });
+  await page.route("**/thread/page**", route => json(route, {threadId: turn, status: "idle", entries: [], hasOlder: false}));
+  await page.route("**/activity", route => json(route, {threadId: turn, currentState: "idle", observedAtMs: Date.now()}));
+  await page.route("**/queue", route => json(route, []));
+  await page.route("**/message", route => { legacy.push(route.request().url()); return route.abort(); });
+  await page.route("**/uploads/**", route => { uploadRequests.push(route.request().method()); return route.abort(); });
+  await page.route("**/deliveries{,/**}", async route => {
+    const request = route.request(), path = new URL(request.url()).pathname;
+    const match = /\/codex\/conversations\/([^/]+)\/deliveries(?:\/([^/]+))?$/.exec(path);
+    assert.ok(match);
+    const [session, address] = decodeURIComponent(match[1]).split("~");
+    assert.equal(session, slug);
+    const seat = seats[address], id = match[2];
+    assert.ok(seat, "no lead delivery call from a selected member");
+    assert.equal(request.headers()["x-workspace-conversation-scope"], seat.scope);
+    if (request.method() === "GET" && !id) {
+      collectionReads.push(address);
+      if (address === first) await firstCollection.promise;
+      const scope = address === second && crossedScope ? seats[first].inbox : seat.inbox;
+      const eligible = address !== second || !noEnqueue;
+      return json(route, {version: 2, scope, modes: ["send"], canEnqueue: eligible,
+        ...(eligible ? {selection: seat.selection} : {}),
+        entries: address === first && !found ? [] : [...seat.entries.values()]});
+    }
+    if (request.method() === "GET") {
+      lookups.push([address, id]);
+      const row = seat.entries.get(id);
+      assert.ok(row);
+      found = true;
+      return json(route, row);
+    }
+    if (request.method() === "DELETE") {
+      drops.push([address, id]);
+      const row = {...seat.entries.get(id), state: "withdrawn"};
+      seat.entries.set(id, row);
+      return json(route, row);
+    }
+    assert.equal(request.method(), "POST");
+    const payload = request.postDataJSON();
+    assert.deepEqual(payload, {version: 2, clientUserMessageId: duplicateID, mode: "send", selection: seat.selection,
+      message: address === first ? original : nextSeatDraft});
+    posts.push(address);
+    const row = {version: 2, scope: seat.inbox, clientUserMessageId: duplicateID, sequence: 1, mode: "send", state: "queued"};
+    assert.ok(!seat.entries.has(duplicateID), "accept only one POST per selected seat");
+    seat.entries.set(duplicateID, row);
+    if (address === first) {
+      committed.resolve();
+      await oldReply.promise;
+      return route.abort();
+    }
+    return route.fulfill({status: 202, json: row});
+  });
+
+  const picker = page.locator("#codex-member"), draft = page.getByRole("textbox", {name: "Message", exact: true});
+  const send = page.locator("#message-send"), queue = page.locator("#queue-list"), transcript = page.locator("#transcript-entries");
+  const refresh = async () => {
+    await page.clock.runFor(300);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await page.clock.runFor(300);
+  };
+  const sendWithSameID = async () => {
+    await page.evaluate(id => { crypto.randomUUID = () => id; }, duplicateID);
+    await send.click();
+    await page.evaluate(() => { delete crypto.randomUUID; });
+  };
+  try {
+    await page.goto(`${target}?member=${first}#codex`);
+    await expect.poll(() => collectionReads.length).toBe(1);
+    await draft.fill(original);
+    await expect(draft).toHaveValue(original);
+    await expect(send).toBeDisabled();
+    await expect(page.locator("#message-upload-controls input[type=file]")).toHaveCount(0);
+    await expect(transcript).not.toContainText("First member history");
+    firstCollection.resolve();
+    await expect(send).toBeEnabled();
+    await sendWithSameID();
+    await committed.promise;
+    await expect(queue).toContainText(original);
+    await expect(queue).toContainText("Submitting");
+    await expect(draft).toHaveValue("");
+    holdFirstHistory = false;
+    firstHistory.resolve();
+
+    await picker.selectOption(second);
+    await expect(transcript).toContainText("Second member history");
+    await expect(queue).not.toContainText(original);
+    await draft.fill(nextSeatDraft);
+    await expect(send).toBeEnabled();
+    await sendWithSameID();
+    await expect(queue).toContainText("Queued for delivery.");
+    assert.deepEqual(posts, [first, second]);
+
+    crossedScope = true;
+    await draft.fill("Keep the second seat draft");
+    const priorCollections = collectionReads.length;
+    await refresh();
+    await expect.poll(() => collectionReads.length).toBeGreaterThan(priorCollections);
+    await expect(send).toBeDisabled();
+    await expect(draft).toHaveValue("Keep the second seat draft");
+    crossedScope = false;
+    noEnqueue = true;
+    await refresh();
+    await expect(queue.getByRole("button", {name: "Drop message"})).toBeEnabled();
+    await expect(send).toBeDisabled();
+    await queue.getByRole("button", {name: "Drop message"}).click();
+    await expect(queue).toContainText("Message dropped.");
+    assert.deepEqual(drops, [[second, duplicateID]]);
+
+    seats[first].entries.set(duplicateID, {...seats[first].entries.get(duplicateID), state: "sent",
+      receipt: {eventKind: "input_received", eventSequence: 19, turnId: turn}});
+    oldReply.resolve();
+    await picker.selectOption(first);
+    await expect.poll(() => lookups).toEqual([[first, duplicateID]]);
+    delivered = true;
+    await expect.poll(async () => { await refresh(); return transcript.locator(".message.user").count(); }).toBe(1);
+    await expect(transcript.locator(".message.user")).toHaveText(masked);
+    await expect(queue).not.toContainText(original);
+    assert.deepEqual(posts, [first, second]);
+
+    await page.locator("#load-older").click();
+    await expect.poll(() => olderReads).toBe(1);
+    moving = true;
+    await expect.poll(async () => { await refresh(); return transcript.getByText("New member suffix").count(); }).toBe(1);
+    older.resolve();
+    await expect(transcript).toContainText("Frozen member prefix");
+    await expect(transcript.locator(".message.user")).toHaveText(masked);
+    await page.reload();
+    await expect(transcript.locator(".message.user")).toHaveText(masked);
+    await expect(queue).not.toContainText(original);
+
+    for (const kind of ["sequence", "files"]) {
+      malformed = kind;
+      await page.reload();
+      await expect(page.locator("#conversation-connection")).toContainText("Couldn’t load the conversation.");
+      await expect(transcript).not.toContainText("Rejected projected row");
+    }
+
+    marked = false;
+    malformed = "";
+    const before = collectionReads.length;
+    await page.reload();
+    await expect(transcript.locator(".message.user")).toHaveText(masked);
+    await draft.fill("Legacy member draft");
+    await expect(send).toBeEnabled();
+    assert.equal(collectionReads.length, before, "default-off still uses the legacy member offer");
+    assert.deepEqual(legacy, []);
+    assert.deepEqual(uploadRequests, []);
+    assert.deepEqual(posts, [first, second]);
+  } finally {
+    firstCollection.resolve();
+    firstHistory.resolve();
+    oldReply.resolve();
+    older.resolve();
+  }
+}
+
 async function checkProtectedMemberDirect(page, baseURL, slug) {
   const scopes = {implementer0: "a".repeat(64), implementer1: "b".repeat(64)};
   const offers = {implementer0: "1".repeat(64), implementer1: "2".repeat(64)};
@@ -7074,6 +7429,19 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     if (protectedSlug && process.argv[4] === "irc-lookup") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkProtectedIRCLookup(page, baseURL, protectedSlug);
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "durable-member-joined") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      const [mode, first, second] = process.argv.slice(5);
+      await checkJoinedDurableMember(page, baseURL, protectedSlug, mode, first, second);
+      console.log(`Real H member landing and inbox: ${mode} passed`);
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "durable-member") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedDurableMember(page, baseURL, protectedSlug);
+      console.log("Mounted member v2 scope, exact settlement and masked History passed");
       return;
     }
     if (protectedSlug && process.argv[4] === "member-direct") {

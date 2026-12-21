@@ -721,6 +721,25 @@ func TestSnajpagentMemberDirectEvidence(t *testing.T) {
 			errors.Is(err, errSnajpagentMemberDirectIssued) {
 			t.Fatalf("crossed conversation retired the display: %v", err)
 		}
+		local := delivery
+		local.key.ExternalID = "c18020bb-e140-4cc7-a236-2f8bd3d54e05"
+		local.intent.BrowserID = local.key.ExternalID
+		reservedLocal := local.reservation(strings.Repeat("9", 32), 2)
+		issuedLocal := reservedLocal
+		issuedLocal.InputIssued = true
+		save(nil, reservedLocal)
+		save(&reservedLocal, issuedLocal)
+		local.store, local.checkRead = store, context.Context.Err
+		if err := saveSnajpagentIssuedNonissue(ctx, issuedLocal, local.save); err != nil {
+			t.Fatal(err)
+		}
+		localRow, err := store.Load(ctx, local.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := snajpagentMemberDirectReceipt(localRow, target, issuer, admission); err == nil {
+			t.Fatal("local nonissue decoded as a native receipt")
+		}
 	})
 	seal := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
 		Owner: issuer, Sequence: 7, End: 880, SHA256: strings.Repeat("4", 64)}}
@@ -750,6 +769,30 @@ func TestSnajpagentMemberDirectEvidence(t *testing.T) {
 	row.Intent.BindingRevision = 8
 	if _, ok := snajpagentMemberDirectInterval(row, writers, 7); ok {
 		t.Fatal("member receipt admitted across a changed binding")
+	}
+
+	interval := &writers.Intervals[0]
+	interval.Worker = supervisor.WorkerRequestRef{Member: target.Member, MemberIncarnation: target.Incarnation}
+	interval.Binding = session.BackendBinding{Workspace: root.Workspace, Slug: root.Slug,
+		SessionIncarnation: root.Incarnation, Backend: target.Backend, Revision: 7, CreationReceiptID: admission.ExpectedReceiptID,
+		Conversations: []session.BackendConversation{{Address: target.Member, Incarnation: target.Incarnation, NativeID: issuer.SessionID, State: "ready"}}}
+	dest := inputdelivery.ManagedIntakeDestination{Handle: agentbackend.ExecutionHandle{Conversation: target, Generation: issuer.InstanceID},
+		ReceiptID: admission.ExpectedReceiptID, BindingRevision: 7, OwnerInstance: issuer.InstanceID}
+	if !snajpagentIntakeMemberOutgoing(dest, writers) {
+		t.Fatal("sealed archive did not match the original seat")
+	}
+	writers.Owner.InstanceID = strings.Repeat("9", 32)
+	if !snajpagentIntakeMemberOutgoing(dest, writers) {
+		t.Fatal("the original sealed seat did not match after replacement")
+	}
+	changedDest := dest
+	changedDest.Handle.Conversation.Member = sibling.Member
+	if snajpagentIntakeMemberOutgoing(changedDest, writers) {
+		t.Fatal("the seal matched a different seat")
+	}
+	interval.Outgoing = nil
+	if snajpagentIntakeMemberOutgoing(dest, writers) {
+		t.Fatal("an unsealed member writer counted as retired")
 	}
 }
 

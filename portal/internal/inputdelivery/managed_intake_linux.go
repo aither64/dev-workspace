@@ -184,8 +184,12 @@ func (r ManagedIntakeRequest) kind() ManagedKind {
 	return ManagedComposer
 }
 
+func (r ManagedIntakeRequest) plainText() bool {
+	return r.Mode == ManagedIntakeSend && len(r.AttachmentIDs) == 0
+}
+
 func (r ManagedIntakeRequest) plainLead(k ManagedIntakeKey) bool {
-	return k.Member == "lead" && r.Mode == ManagedIntakeSend && len(r.AttachmentIDs) == 0
+	return k.Member == "lead" && r.plainText()
 }
 
 func (r ManagedIntakeRequest) valid(k ManagedIntakeKey) bool {
@@ -542,13 +546,13 @@ func (s *ManagedStore) AdmitIntake(ctx context.Context, k ManagedIntakeKey, d Ma
 	return s.admitIntake(ctx, k, d, r, ManagedIntakeQueued, admit)
 }
 
-// ResolvePlainIntake recovers an exact plain lead delivery under current
+// ResolvePlainIntake recovers an exact plain text delivery under current
 // custody. A caller that has proved a changed selection can fence a missing
 // ID with a terminal no-issue row in the same transaction. An unavailable
 // selection permits recovery only.
 func (s *ManagedStore) ResolvePlainIntake(ctx context.Context, k ManagedIntakeKey, d ManagedIntakeDestination,
 	r ManagedIntakeRequest, selectionChanged bool, admit func(context.Context) error) (ManagedIntake, error) {
-	if !r.plainLead(k) {
+	if !r.plainText() {
 		return ManagedIntake{}, ErrInvalid
 	}
 	var onMiss ManagedIntakeState
@@ -587,7 +591,7 @@ func (s *ManagedStore) admitIntake(ctx context.Context, k ManagedIntakeKey, d Ma
 		case current.Request != nil:
 			// A stale-selector refusal records the custody verified at
 			// refusal time, even if the original selection later returns.
-			unissuedPlainRefusal := current.State == ManagedIntakeNotSent && current.Attempt == 0 && r.plainLead(k)
+			unissuedPlainRefusal := current.State == ManagedIntakeNotSent && current.Attempt == 0 && r.plainText()
 			if !reflect.DeepEqual(*current.Request, r) ||
 				onMiss == ManagedIntakeQueued && current.Destination != d && !unissuedPlainRefusal {
 				return ErrConflict

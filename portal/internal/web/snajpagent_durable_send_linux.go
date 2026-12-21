@@ -175,12 +175,17 @@ func (s *Server) processSnajpagentDurableSend(parent context.Context, discovery 
 		ctx, pass = newSnajpagentPlainSendPass(ctx)
 		defer pass.finish()
 	}
-	scope := s.snajpagentHistoryScope(due.Key.Session.Slug)
-	err := s.withSnajpagentDurableHead(ctx, scope, due, func(lead *snajpagentHistoryLead, store *inputdelivery.ManagedStore,
-		row inputdelivery.ManagedIntake,
-	) error {
-		return s.advanceSnajpagentDurableSend(ctx, lead, store, row)
-	})
+	var err error
+	if due.Key.Member != "lead" {
+		err = s.dispatchSnajpagentDurableHead(ctx, due)
+	} else {
+		scope := s.snajpagentHistoryScope(due.Key.Session.Slug)
+		err = s.withSnajpagentDurableHead(ctx, scope, due, func(lead *snajpagentHistoryLead, store *inputdelivery.ManagedStore,
+			row inputdelivery.ManagedIntake,
+		) error {
+			return s.advanceSnajpagentDurableSend(ctx, lead, store, row)
+		})
+	}
 	snajpagentDurableFailed(ctx, err)
 	if hold != nil && hold.outcome != "" {
 		s.config.Logger.Printf("protected_durable_send_held stage=%s check=%s outcome=%s duration_ms=%d",
@@ -424,6 +429,10 @@ func (s *Server) updateSnajpagentDurableReceipt(ctx context.Context, lead *snajp
 // intake row needs no current native owner. An absent, pending or unknown
 // receipt supplies no permission to retire or retry it.
 func (s *Server) reconcileRetainedSnajpagentDurableSend(ctx context.Context, row inputdelivery.ManagedIntake) (bool, error) {
+	installed := s.config.SnajpagentNew
+	if installed == nil || installed.CheckAuthority == nil {
+		return false, sessionlaunch.ErrHeld
+	}
 	wait, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	transition, unlock, err := s.acquireTransitionContext(wait, unix.LOCK_SH)
 	cancel()
@@ -435,7 +444,7 @@ func (s *Server) reconcileRetainedSnajpagentDurableSend(ctx context.Context, row
 		if err := s.checkSnajpagentHistoryAuthority(ctx, transition, false); err != nil {
 			return err
 		}
-		return s.config.SnajpagentNew.CheckAuthority(ctx)
+		return installed.CheckAuthority(ctx)
 	}
 	if err := admit(); err != nil {
 		return false, err
@@ -450,7 +459,12 @@ func (s *Server) reconcileRetainedSnajpagentDurableSend(ctx context.Context, row
 		attempt.InputProof.State != inputdelivery.ManagedProofRefused {
 		return false, err
 	}
-	if _, err := snajpagentDurableSavedDirect(ctx, store, row, attempt); err != nil {
+	if row.Key.Member == "lead" {
+		_, err = snajpagentDurableSavedDirect(ctx, store, row, attempt)
+	} else {
+		_, err = snajpagentDurableSavedMember(ctx, store, row, attempt)
+	}
+	if err != nil {
 		return false, err
 	}
 	if err := admit(); err != nil {

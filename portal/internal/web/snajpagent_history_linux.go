@@ -231,6 +231,9 @@ func (s *Server) resolveSnajpagentHistory(ctx context.Context, request conversat
 		return target, sessionlaunch.ErrHeld
 	}
 	if member != "" {
+		if isSnajpagentDurableSendOperation(request.Operation) {
+			return s.resolveSnajpagentDurableMember(ctx, slug, member, request.Mutation)
+		}
 		if selected, ok := ctx.Value(snajpagentMemberDirectRequest{}).(snajpagentMemberDirectRequest); ok &&
 			request.Method == http.MethodPost && request.Mutation && request.Operation == "message" {
 			return s.resolveSnajpagentMemberDirect(ctx, slug, member, selected)
@@ -712,6 +715,7 @@ type snajpagentProtectedSourceRequest struct {
 	fork                       *history.ForkPageOrigin
 	continuity                 *history.ProtectedContinuity
 	memberDirect               func(context.Context, uint64) (*history.MemberDirectInputs, error)
+	memberWriters              *sessionlaunch.WriterContinuity
 	memberCaption              *snajpagentMemberCaption
 }
 
@@ -1073,6 +1077,10 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	if member != "" {
+		if isSnajpagentDurableSendOperation(operation) {
+			s.dispatchSnajpagentDurableMember(w, req, handler, slug, member, operation)
+			return true
+		}
 		s.dispatchSnajpagentMemberDirect(w, req, handler, slug, member, operation)
 		return true
 	}
@@ -1449,6 +1457,9 @@ func snajpagentLandingContinuity(audience snajpagentHistoryAudience, data *pageD
 	if data.ProtectedDurableDelivery {
 		fields = append(fields, data.ProtectedDurableDelivery)
 	}
+	if data.ProtectedMemberDelivery {
+		fields = append(fields, "durable-member-v2")
+	}
 	return inputdelivery.Digest(fields)
 }
 
@@ -1669,7 +1680,8 @@ func (r *snajpagentHistoryRuntime) protectedHandler(handler http.Handler) http.H
 		grant := r.currentHistoryGrant(req.Context())
 		scope := req.Header.Values(snajpagentConversationScopeHeader)
 		_, memberSend := req.Context().Value(snajpagentMemberDirectRequest{}).(snajpagentMemberDirectRequest)
-		if !memberSend && (grant == nil || len(scope) != 1 || scope[0] != grant.scope) {
+		_, memberDelivery := req.Context().Value(snajpagentDurableMemberRequestKey{}).(snajpagentDurableMemberRequest)
+		if !memberSend && !memberDelivery && (grant == nil || len(scope) != 1 || scope[0] != grant.scope) {
 			refuseSnajpagentHTTP(w, req, http.NotFound)
 			return
 		}

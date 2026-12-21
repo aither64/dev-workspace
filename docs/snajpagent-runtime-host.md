@@ -374,6 +374,16 @@ HTTP requests and the worker under the site's guarded transition. Verify
 that zero deliveries remain outstanding under the stopped serving fence.
 Restore the compatible viewer if that check cannot be verified.
 
+The plain lead option leaves automatic delivery for Ready members disabled.
+When a viewer supports member delivery, each member has a separate plain
+text queue. The browser uses the existing conversation delivery v2 API with
+the selected member's conversation token and checks the scope of that
+member's inbox. Before switching to a viewer without member delivery, let
+the compatible viewer finish outstanding deliveries, stop intake and verify
+that each member's queue is empty. For original D sessions, verify the
+writer and its paired masked History reader separately before enabling
+member delivery.
+
 Some retained Team leads lack a protected history record for a long turn. To
 display those turns, the paired reader needs independent evidence of the original
 login revision and running owner. Keep the owner and revision digests in the
