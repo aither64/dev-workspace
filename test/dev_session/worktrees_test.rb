@@ -101,6 +101,17 @@ class DevSessionTest < Minitest::Test
           File.unlink(change_tracking)
           File.binwrite(manifest_path, original)
 
+          repository = File.join(workspace, 'repos', 'sample.git')
+          master = git_capture_success('git', "--git-dir=#{repository}", 'rev-parse', 'master').strip
+          identity = ['-c', 'user.name=Test User', '-c', 'user.email=test@example.invalid']
+          tagged_commit = git_capture_success('git', "--git-dir=#{repository}", *identity, 'commit-tree',
+                                              "#{master}^{tree}", '-p', master, '-m', 'Tagged branch base').strip
+          tag = 'refs/tags/branch-base'
+          assert_git_success('git', "--git-dir=#{repository}", *identity, 'tag', '-a', 'branch-base', '-m', 'Branch base', tagged_commit)
+          tag_object = git_capture_success('git', "--git-dir=#{repository}", 'rev-parse', tag).strip
+          refute_equal(master, tagged_commit)
+          refute_equal(tag_object, tagged_commit)
+
           other = File.join(workspace, 'repos', 'other.git')
           create_bare_repo(workspace, 'other')
           other_path = File.join(workspace, 'worktrees', slug, 'other')
@@ -112,9 +123,15 @@ class DevSessionTest < Minitest::Test
             {'name' => 'other', 'project' => 'other', 'branch' => 'different-registered-branch', 'default_branch' => 'master'}
           ])
           File.write(manifest_path, YAML.dump(blocker))
-          add.call('master')
+          add.call(tag)
           added = YAML.safe_load_file(manifest_path)
           assert_equal(blocker, added.merge('repositories' => added.fetch('repositories').reject { |item| item['name'] == 'sample' }))
+          assert_equal(tagged_commit, added.fetch('repositories').find { |item| item['name'] == 'sample' }.fetch('initial_base_sha'))
+          checkout = File.join(workspace, 'worktrees', slug, 'sample')
+          assert_equal(tagged_commit, git_capture_success('git', '-C', checkout, 'rev-parse', 'HEAD').strip)
+          registered_bytes = File.binread(manifest_path)
+          add.call(tag)
+          assert_equal(registered_bytes, File.binread(manifest_path))
           assert_equal(sibling_head, git_capture_success('git', '-C', other_path, 'rev-parse', 'HEAD'))
           assert_equal("unregistered-sibling\n", git_capture_success('git', '-C', other_path, 'branch', '--show-current'))
           assert_equal("unrelated\n", git_capture_success('git', '-C', unrelated_path, 'branch', '--show-current'))
@@ -161,7 +178,6 @@ class DevSessionTest < Minitest::Test
 
           branch = "#{slug}-advanced"
           path = File.join(workspace, 'worktrees', slug, 'advanced')
-          repository = File.join(workspace, 'repos', 'sample.git')
           assert_git_success('git', "--git-dir=#{repository}", 'worktree', 'add', '-b', branch, path, 'master')
           assert_git_success('git', '-C', path, '-c', 'user.name=Test User', '-c', 'user.email=test@example.invalid',
                              'commit', '--allow-empty', '-m', 'Advance the original branch')
