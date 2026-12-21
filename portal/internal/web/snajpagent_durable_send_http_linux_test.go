@@ -60,6 +60,18 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 		t.Fatalf("initialized local intake was not advertised, status=%d", landing.Code)
 	}
 	scope := f.grant.scope
+	admitSend := f.server.snajpagentHistory.services.protected.admitSend
+	var delayed bool
+	f.server.snajpagentHistory.services.protected.admitSend = func(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
+		if delayed {
+			if err := probeSnajpagentClaimsExclusive(f.server); !errors.Is(err, unix.EWOULDBLOCK) {
+				t.Fatalf("Lead proof ran outside its writer slot: %v", err)
+			}
+			delayed = false
+			time.Sleep(275 * time.Millisecond)
+		}
+		return admitSend(ctx, scope, lead, selection)
+	}
 	path := f.config.BaseURL + "/codex/conversations/" + f.audience.receipt.Slug + "/deliveries"
 	call := func(method, suffix, token, body string) *protectedHistoryResponse {
 		t.Helper()
@@ -103,7 +115,11 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 		return string(body)
 	}
 	input := makeInput(id, "ordinary message", collection.Selection)
+	delayed = true
 	response = call(http.MethodPost, "", scope, input)
+	if delayed {
+		t.Fatal("Lead POST skipped the delayed local proof")
+	}
 	var first backend.DeliveryStatusV2
 	if err := json.Unmarshal(response.Body.Bytes(), &first); err != nil || response.Code != 202 ||
 		first.State != backend.DeliveryQueued || first.Receipt != nil || first.ClientUserMessageID != id ||
@@ -199,7 +215,11 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 		if method == http.MethodPost {
 			suffix, body, want = "", makeInput(droppedID, "ordinary message", collection.Selection), 202
 		}
+		delayed = true
 		response := call(method, suffix, scope, body)
+		if delayed {
+			t.Fatalf("Lead %s skipped the delayed local proof", method)
+		}
 		if response.Code != want || !strings.Contains(response.Body.String(), `"state":"withdrawn"`) {
 			t.Fatalf("late POST resurrected a Drop tombstone: %d %s", response.Code, response.Body)
 		}

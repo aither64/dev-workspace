@@ -245,16 +245,12 @@ func (op *snajpagentDurableSendRequest) Lock(ctx context.Context) error {
 	// The existing reciprocal writer slot excludes Stop intent publication
 	// and provider changes during this short local transaction.
 	wait, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	check, unlock, err := op.server.lockSnajpagentWriterClaims(wait, store, unix.LOCK_EX)
+	defer cancel()
+	check, unlock, err := op.server.lockSnajpagentWriterClaimsWithWait(ctx, wait, store, unix.LOCK_EX)
 	if err != nil {
-		cancel()
 		return err
 	}
-	op.checkClaims = check
-	op.releaseClaims = func() {
-		unlock()
-		cancel()
-	}
+	op.checkClaims, op.releaseClaims = check, unlock
 	return nil
 }
 
