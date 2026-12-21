@@ -1779,9 +1779,16 @@ test("protected Goals open using one authorized read", {skip: !baseURL || !proce
     parent: null, replacedBy: null, accounting: {tokenBudget: null, tokensUsed: "0", activeMs: "0"}}]};
   try {
     for (let round = 0; round < 3; round++) {
-      for (const combined of [round % 2 === 0, round % 2 !== 0]) {
+      const modes = round % 2 === 0 ? ["combined", "editable"] : ["editable", "combined"];
+      if (round === 0) modes.push("abort", "abort-denied", "abort-stale");
+      for (const mode of modes) {
+        const combined = mode !== "editable", interrupted = mode.startsWith("abort");
         const page = await browser.newPage({ignoreHTTPSErrors: true});
         const reads = [], background = new Set();
+        let transportFailed = false;
+        if (interrupted) page.on("requestfailed", request => {
+          if (new URL(request.url()).searchParams.get("objective") === "auto") transportFailed = true;
+        });
         // Keep the stock lanes in flight in both modes while measuring the
         // dialog. Goals must paint independently of those requests.
         const stock = Promise.withResolvers();
@@ -1821,6 +1828,16 @@ test("protected Goals open using one authorized read", {skip: !baseURL || !proce
               case "goal": {
                 const query = Object.fromEntries(url.searchParams);
                 reads.push(query);
+                if (interrupted) {
+                  if (reads.length === 1) {
+                    assert.deepEqual(query, {view: "directory", accounting: "true", objective: "auto"});
+                    return route.continue();
+                  }
+                  assert.deepEqual(query, {view: "directory", accounting: "true"});
+                  if (mode === "abort-denied") return route.fulfill({status: 403, json: {code: "denied"}});
+                  if (mode === "abort-stale") return route.fulfill({status: 409, json: {code: "goal_stale"}});
+                  return route.fulfill({json: pageResult});
+                }
                 if (query.field) {
                   assert.deepEqual(query, {view: "directory", scope, id, field: "objective"});
                   return route.fulfill({json: objective});
@@ -1835,6 +1852,24 @@ test("protected Goals open using one authorized read", {skip: !baseURL || !proce
           });
           await page.goto(`${baseURL}/parity-fixture/?mode=${combined ? "combined" : "editable"}`);
           await expect.poll(() => [...background].sort()).toEqual(["activity", "queue", "thread/page"]);
+          if (interrupted) {
+            await page.locator("#goal-strip").click();
+            await expect.poll(() => transportFailed).toBe(true);
+            await expect.poll(() => reads.length).toBe(2);
+            if (mode === "abort-denied") await expect(page.locator("#goal-dialog")).toBeHidden();
+            else if (mode === "abort-stale") {
+              await expect(page.locator("#goal-status")).toHaveText("Couldn’t load the current goal.");
+              await expect(page.locator("#goal-resume")).toBeHidden();
+            } else {
+              await expect(page.locator("#goal-state")).toHaveText("Blocked");
+              await expect(page.locator("#goal-tokens")).toHaveText("0 tokens used");
+              await expect(page.locator("#goal-resume")).toBeVisible();
+              await expect(page.locator("#goal-resume")).toBeEnabled();
+            }
+            await expect(page.locator("#goal-objective")).toBeHidden();
+            assert.equal(reads.length, 2);
+            continue;
+          }
           for (const opening of ["first", "return"]) {
             const before = reads.length;
             await page.evaluate(() => { window.goalPaintMs = undefined; });

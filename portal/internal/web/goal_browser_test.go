@@ -146,6 +146,15 @@ func TestProtectedSettingsAndGoalPlacement(t *testing.T) {
 	s := newTestServer(t)
 	portal := s.Handler()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/codex/conversations/parity-fixture/goal" &&
+			r.URL.RawQuery == "view=directory&accounting=true&objective=auto" {
+			// The mounted abort cases let this request reach the wire.
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "128")
+			_, _ = w.Write([]byte("{"))
+			_ = http.NewResponseController(w).Flush()
+			panic(http.ErrAbortHandler)
+		}
 		if r.URL.Path != "/parity-fixture/" {
 			portal.ServeHTTP(w, r)
 			return
