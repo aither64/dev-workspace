@@ -55,6 +55,12 @@ func (s *Server) snajpagentDeliveryStoreV2(store snajpagentDeliveryStore) (bool,
 // reservation on the existing workspace delivery directory. The returned
 // lease remains valid independently of the borrowed store's checked close.
 func (s *Server) lockSnajpagentWriterClaims(ctx context.Context, store snajpagentDeliveryStore, mode int) (check func() error, release func(), err error) {
+	return s.lockSnajpagentWriterClaimsWithWait(ctx, ctx, store, mode)
+}
+
+// A bounded wait ends after acquisition. The held lease continues to use the
+// caller's authority context through the local transaction.
+func (s *Server) lockSnajpagentWriterClaimsWithWait(ctx, wait context.Context, store snajpagentDeliveryStore, mode int) (check func() error, release func(), err error) {
 	if mode != unix.LOCK_SH && mode != unix.LOCK_EX {
 		return nil, nil, sessionlaunch.ErrHeld
 	}
@@ -62,7 +68,7 @@ func (s *Server) lockSnajpagentWriterClaims(ctx context.Context, store snajpagen
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := wait.Err(); err != nil {
 		return nil, nil, err
 	}
 	if !v2 {
@@ -86,8 +92,10 @@ func (s *Server) lockSnajpagentWriterClaims(ctx context.Context, store snajpagen
 		}
 		return ctx.Err()
 	}
-	if err = flockCreationDirectory(ctx, file, mode); err == nil {
-		err = check()
+	if err = flockCreationDirectory(wait, file, mode); err == nil {
+		if err = check(); err == nil {
+			err = wait.Err()
+		}
 	}
 	if err != nil {
 		release()

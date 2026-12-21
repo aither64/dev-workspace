@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -81,6 +82,13 @@ func TestSnajpagentDurableMemberNoFrame(t *testing.T) {
 
 func TestSnajpagentDurableMemberReplacementInbox(t *testing.T) {
 	testSnajpagentDurableMemberSend(t, false, "", "replacement_inbox")
+}
+
+func TestSnajpagentDurableMemberAdmissionTiming(t *testing.T) {
+	for _, mode := range []string{"uncontended", "writer_wait", "post_lock_proof", "sqlite_begin", "drop",
+		"post_lock_refusal", "canceled", "revoked", "replaced_directory", "crossed_token"} {
+		t.Run(mode, func(t *testing.T) { testSnajpagentDurableMemberSend(t, false, "", "admission_"+mode) })
+	}
 }
 
 func TestSnajpagentDurableMemberReplacedThenRemoved(t *testing.T) {
@@ -393,21 +401,24 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 		return s.snajpagentTeamMemberScope(&roster, member, custody.Owner.InstanceID)
 	}
 	token := tokenFor(member)
+	requestCtx := ctx
+	var beforeReply func()
 	call := func(seat, token, method, suffix, body string, loseAck bool) *protectedHistoryResponse {
 		t.Helper()
 		path := s.config.BaseURL + "/codex/conversations/" + teamConversationID(scope.Slug, seat) + "/deliveries" + suffix
-		r := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
+		r := httptest.NewRequestWithContext(requestCtx, method, path, strings.NewReader(body))
 		r.Header.Set("Origin", s.config.BaseURL)
 		r.Header.Set(snajpagentConversationScopeHeader, token)
 		if method != http.MethodPost {
 			r.Body = http.NoBody
 		}
-		response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+		response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder(), before: beforeReply}
 		if loseAck {
 			response.before = func() { operatorAllowed = false }
 		}
-		if aborted := recordProtectedHistoryAbort(s.Handler(), &protectedDirectHTTPResponse{response}, r); aborted != loseAck {
-			t.Fatalf("delivery HTTP abort = %t, want %t (status %d)", aborted, loseAck, response.Code)
+		aborted := recordProtectedHistoryAbort(s.Handler(), &protectedDirectHTTPResponse{response}, r)
+		if wantAbort := loseAck || requestCtx.Err() != nil; aborted != wantAbort {
+			t.Fatalf("delivery HTTP abort = %t, want %t (status %d)", aborted, wantAbort, response.Code)
 		}
 		t.Logf("%s member delivery, item=%t lost=%t: %d", method, suffix != "", loseAck, response.Code)
 		return response
@@ -476,6 +487,270 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 		if !advertised() {
 			t.Fatal("admitted H Ready members had no member delivery marker")
 		}
+	}
+	if admission, ok := strings.CutPrefix(veto, "admission_"); ok {
+		inbox := collection(member)
+		database := inputdelivery.ManagedPath(scope.UserStateRoot, scope.Workspace)
+		writerDir := filepath.Dir(database)
+		writerHeld := func() bool {
+			err := probeSnajpagentClaimsExclusive(s)
+			if err != nil && !errors.Is(err, unix.EWOULDBLOCK) {
+				t.Fatal(err)
+			}
+			return err != nil
+		}
+		for _, address := range roster.Members[:2] {
+			op, err := s.openSnajpagentDurableMemberRead(ctx, req, scope.Slug, address.Selection.Address, tokenFor(address))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := op.destination.Handle.Conversation
+			if err := op.close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			unlock, err := s.lockSnajpagentDeliveryConversation(ctx, ref, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unlock()
+		}
+		if writerHeld() {
+			t.Fatal("conversation exclusions held the separate writer-claim slot")
+		}
+		const delay = 275 * time.Millisecond
+		var cancel context.CancelFunc
+		if admission == "canceled" {
+			requestCtx, cancel = context.WithCancel(ctx)
+			defer cancel()
+		}
+		var proofStarted, proofDone, admitAt time.Duration
+		var preProofs int
+		var sqliteRelease chan error
+		var sqliteConn *sql.Conn
+		if admission == "writer_wait" {
+			exclusion, err := openCreationDirectory(writerDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer exclusion.Close()
+			if err := unix.Flock(int(exclusion.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if admission == "sqlite_begin" {
+			db, err := sql.Open("sqlite", database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			sqliteConn, err = db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sqliteConn.Close()
+		}
+		start := time.Now()
+		fallback := installed.CheckNativeTeamFallback
+		installed.CheckNativeTeamFallback = func(checkCtx context.Context) error {
+			if admission == "writer_wait" || !writerHeld() {
+				preProofs++
+				return fallback(checkCtx)
+			}
+			if proofStarted != 0 {
+				return fallback(checkCtx)
+			}
+			proofStarted = time.Since(start)
+			defer func() { proofDone = time.Since(start) }()
+			switch admission {
+			case "post_lock_proof", "drop":
+				time.Sleep(delay)
+			case "post_lock_refusal":
+				return sessionlaunch.ErrHeld
+			case "canceled":
+				cancel()
+				return checkCtx.Err()
+			case "revoked":
+				operatorAllowed = false
+			case "sqlite_begin":
+				if _, err := sqliteConn.ExecContext(checkCtx, "BEGIN IMMEDIATE"); err != nil {
+					t.Fatal(err)
+				}
+				sqliteRelease = make(chan error, 1)
+				go func() {
+					time.Sleep(delay)
+					_, err := sqliteConn.ExecContext(ctx, "ROLLBACK")
+					sqliteRelease <- err
+				}()
+			}
+			return fallback(checkCtx)
+		}
+		checkOperator := installed.CheckOperator
+		var restoreDirectory func()
+		defer func() {
+			if restoreDirectory != nil {
+				restoreDirectory()
+			}
+		}()
+		installed.CheckOperator = func(checkCtx context.Context) error {
+			if proofDone != 0 && admitAt == 0 && writerHeld() {
+				admitAt = time.Since(start)
+				if admission == "replaced_directory" {
+					moved := writerDir + ".original"
+					if err := os.Rename(writerDir, moved); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(writerDir, 0700); err != nil {
+						t.Fatal(err)
+					}
+					restoreDirectory = func() {
+						if err := os.Remove(writerDir); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Rename(moved, writerDir); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+			return checkOperator(checkCtx)
+		}
+		const id = "77777777-7777-4777-8777-777777777777"
+		sendToken := token
+		if admission == "crossed_token" {
+			sendToken = tokenFor(roster.Members[1])
+		}
+		key := inputdelivery.ManagedIntakeKey{Session: roster.Scope(), Member: member.Selection.Address,
+			Conversation: member.Incarnation, ID: id}
+		beforeReply = func() {
+			if admission != "writer_wait" && writerHeld() {
+				t.Error("writer slot was still held during HTTP publication")
+			}
+			if admission == "post_lock_proof" || admission == "sqlite_begin" || admission == "drop" {
+				f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+					_, err := store.LoadIntake(ctx, key)
+					return err
+				})
+			}
+		}
+		method, suffix, body := http.MethodPost, "", request(id, directHTTPText, inbox.Selection)
+		if admission == "drop" {
+			method, suffix, body = http.MethodDelete, "/"+id, ""
+		}
+		res := call(member.Selection.Address, sendToken, method, suffix, body, false)
+		elapsed := time.Since(start)
+		if restoreDirectory != nil {
+			restoreDirectory()
+			restoreDirectory = nil
+		}
+		if admission != "writer_wait" && writerHeld() {
+			t.Fatal("writer slot survived the HTTP operation")
+		}
+		if admission == "drop" {
+			changed := call(member.Selection.Address, token, http.MethodPost, "", request(id, directHTTPText, inbox.Selection), false)
+			dropped := checkHTTP(res, http.StatusOK, backend.DeliveryWithdrawn, id, inbox.Scope)
+			if late := checkHTTP(changed, http.StatusAccepted, backend.DeliveryWithdrawn, id, inbox.Scope); late != dropped {
+				t.Fatal("late POST changed the dropped identity")
+			}
+		}
+		if sqliteRelease != nil {
+			if err := <-sqliteRelease; err != nil {
+				t.Fatal(err)
+			}
+		}
+		var wire struct {
+			Code string `json:"code"`
+		}
+		status := res.Code
+		if admission == "canceled" {
+			if res.Body.Len() != 0 || res.flushes != 0 {
+				t.Fatal("canceled request published a delivery response")
+			}
+			status = 0
+		} else if err := json.Unmarshal(res.Body.Bytes(), &wire); err != nil {
+			t.Fatal(err)
+		}
+		var queued, attempts int
+		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+			rows, err := store.ListIntake(ctx, key, 100)
+			if err != nil {
+				return err
+			}
+			queued = len(rows)
+			for _, row := range rows {
+				attempts += int(row.Attempt)
+				want := inputdelivery.ManagedIntakeQueued
+				if admission == "drop" {
+					want = inputdelivery.ManagedIntakeDropped
+				}
+				if row.Key.ID != id || row.Head != (want == inputdelivery.ManagedIntakeQueued) || row.State != want || row.Native != nil ||
+					want == inputdelivery.ManagedIntakeQueued && (row.Request == nil || row.Request.Message != directHTTPText ||
+						row.Request.SelectionSHA256 != inbox.Selection) || want == inputdelivery.ManagedIntakeDropped && row.Request != nil {
+					t.Fatal("unexpected saved row in the admission fixture")
+				}
+			}
+			return store.ReadDirect(ctx, key.Session, func(row inputdelivery.ManagedAttempt) bool {
+				if row.Key.Member == key.Member {
+					attempts++
+				}
+				return true
+			})
+		})
+		t.Logf("case=%s status=%d code=%q bytes=%d elapsed=%v preproofs=%d locked_proof_start=%v locked_proof_done=%v transaction_operator=%v rows=%d attempts=%d native=%d",
+			admission, status, wire.Code, res.Body.Len(), elapsed.Round(time.Millisecond), preProofs, proofStarted.Round(time.Millisecond),
+			proofDone.Round(time.Millisecond), admitAt.Round(time.Millisecond), queued, attempts, connections)
+		if attempts != 0 || connections != 0 || host.members != 0 || host.rooms != 0 || enrollmentOpens != 0 {
+			t.Fatal("HTTP admission reached a native or worker gate")
+		}
+		wantStatus, wantCode, wantRows := http.StatusServiceUnavailable, "delivery_unavailable", 0
+		switch admission {
+		case "uncontended":
+			wantStatus, wantCode, wantRows = http.StatusAccepted, "", 1
+			if proofDone == 0 || admitAt < proofDone {
+				t.Fatal("uncontended control missed the post-lock gate")
+			}
+		case "writer_wait":
+			wantCode = ""
+			if proofStarted != 0 || admitAt != 0 || elapsed < 200*time.Millisecond {
+				t.Fatal("the genuine writer wait did not stop before the post-lock proof")
+			}
+		case "post_lock_proof", "drop":
+			wantStatus, wantCode, wantRows = http.StatusAccepted, "", 1
+			if admission == "drop" {
+				wantStatus = http.StatusOK
+			}
+			if proofStarted == 0 || proofDone-proofStarted < delay || admitAt < proofDone {
+				t.Fatal("the delayed proof did not complete successfully under the held lock before transaction admission")
+			}
+		case "sqlite_begin":
+			wantStatus, wantCode, wantRows = http.StatusAccepted, "", 1
+			if proofDone == 0 || admitAt-proofDone < 250*time.Millisecond {
+				t.Fatal("the independent SQLite writer did not delay transaction admission")
+			}
+		case "post_lock_refusal":
+			wantStatus, wantCode = http.StatusForbidden, "delivery_forbidden"
+			if proofStarted == 0 || admitAt != 0 {
+				t.Fatal("a rejected post-lock proof reached the transaction")
+			}
+		case "canceled":
+			wantStatus, wantCode = 0, ""
+			if proofStarted == 0 || admitAt != 0 || !errors.Is(requestCtx.Err(), context.Canceled) {
+				t.Fatal("canceled authority reached transaction admission")
+			}
+		case "revoked", "replaced_directory":
+			wantStatus, wantCode = http.StatusForbidden, "delivery_forbidden"
+			if admitAt == 0 {
+				t.Fatal("the test did not revoke authority during the transaction")
+			}
+		case "crossed_token":
+			wantStatus, wantCode = http.StatusNotFound, ""
+			if proofStarted != 0 || admitAt != 0 {
+				t.Fatal("the crossed token reached the post-lock proof")
+			}
+		}
+		if status != wantStatus || wire.Code != wantCode || queued != wantRows {
+			t.Fatalf("status/code/rows = %d/%s/%d, expected %d/%s/%d", status, wire.Code, queued, wantStatus, wantCode, wantRows)
+		}
+		return
 	}
 	var firstCollection backend.DeliveryCollectionV2
 	rowFor := func(member teamruntime.SnajpagentRosterMember, id string) inputdelivery.ManagedIntake {
