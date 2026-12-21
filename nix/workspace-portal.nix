@@ -865,11 +865,14 @@ buildGoModule ({
         --set-default DEV_WORKSPACES_NAMESPACE ${lib.escapeShellArg userNamespace} \
         --set-default DEV_WORKSPACES_ROUTER_SOCKET ${lib.escapeShellArg routerSocket}
     done
+    mkdir -p "$out/share/dev-workspace/session-tools"
+    ln -s ../../../bin/dev-session "$out/share/dev-workspace/session-tools/dev-session"
   '';
 
   postFixup = ''
     mkdir -p "$TMPDIR/workspace"
     test -x "$out/bin/dev-session"
+    test "$(readlink -f "$out/share/dev-workspace/session-tools/dev-session")" = "$out/bin/dev-session"
     test -x "$out/bin/workspace-host"
     test -f "$out/share/workspace-portal/runtime-contract.json"
     test -f "$out/share/dev-workspace/extensions.json"

@@ -14,6 +14,8 @@ import (
 type workerServer struct {
 	scope  WorkerScope
 	launch func(context.Context, WorkerScope, WorkerRequest) (WorkerReceipt, error)
+	// Frozen at supervisor startup from the admitted writer package.
+	fullEnvironment []string
 	// The installed supervisor has no member admission reader. A reader must
 	// recheck the original lead and the exact reserved Add and assignment.
 	admitMember func(context.Context, Observation, WorkerWireRequest, WorkerRequest) error
@@ -198,7 +200,7 @@ func (s *workerServer) inspect(ctx context.Context, wire WorkerWireRequest, requ
 }
 
 func (s *workerServer) lookup(request WorkerRequest) (*WorkerReceipt, WorkerOutcome) {
-	attempt, err := inspectWorkerAttempt(s.scope, request.Member)
+	attempt, err := inspectWorkerAttempt(s.scopeForRequest(request), request.Member)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return nil, WorkerMissing
@@ -212,11 +214,32 @@ func (s *workerServer) lookup(request WorkerRequest) (*WorkerReceipt, WorkerOutc
 	}
 }
 
+// Inspect must compare the same frozen launch environment as the writer.
+func (s *workerServer) scopeForRequest(request WorkerRequest) WorkerScope {
+	scope := s.scope
+	if s.fullEnvironment != nil && request.IRCControl && (request.HostContextSHA256 != "" || request.HostToolSHA256 != "") {
+		scope.Environment = s.fullEnvironment
+	}
+	return scope
+}
+
 // The fixed host bootstrap supplies the tool search path and host CA paths.
 // Keep its systemd invocation and credential snapshot out of the child env.
-func workerEnvironment() []string {
+func workerEnvironment(app string) []string {
 	env := []string{"LANG=C.UTF-8", "LC_ALL=C.UTF-8"}
-	for _, key := range []string{"PATH", "NIX_SSL_CERT_FILE", "SSL_CERT_FILE", "LOCALE_ARCHIVE", "TMPDIR", "USER", "LOGNAME"} {
+	path, pathSet := os.LookupEnv("PATH")
+	if home := os.Getenv("HOME"); app != "" && validPath(home) {
+		bin := filepath.Join(app, "share", "dev-workspace", "session-tools")
+		if path != "" {
+			bin += string(os.PathListSeparator) + path
+		}
+		path, pathSet = bin, true
+		env = append(env, "DEV_WORKSPACE_HOST_HOME="+home)
+	}
+	if pathSet {
+		env = append(env, "PATH="+path)
+	}
+	for _, key := range []string{"NIX_SSL_CERT_FILE", "SSL_CERT_FILE", "LOCALE_ARCHIVE", "TMPDIR", "USER", "LOGNAME"} {
 		if value, ok := os.LookupEnv(key); ok {
 			env = append(env, key+"="+value)
 		}

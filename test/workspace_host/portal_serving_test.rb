@@ -4,6 +4,80 @@ require 'timeout'
 require_relative '../support/workspace_host_test_case'
 
 class WorkspaceHostTest < Minitest::Test
+  def test_same_package_worktree_projects_the_selected_registry
+    with_portal_serving_fixture do |host, paths, commands|
+      runtime = File.realpath(paths.fetch(:profile))
+      registry = host.instance_variable_get(:@config)
+      host.instance_variable_get(:@env).delete('DEV_WORKSPACES_CONFIG')
+      host.define_singleton_method(:codex_version) { |_command| '1.2.3' }
+      dispatch = []
+      host.define_singleton_method(:exec_with_workspace) do |_entry, command, *args, environment:|
+        dispatch.replace([command, args, environment])
+      end
+
+      argv = %w[worktree add 2026-06-06-fixture sample --as-is]
+      assert_equal(0, host.run('dev-session', ['--workspace', 'fixture', *argv]))
+      command, args, environment = dispatch
+      assert_equal(File.join(runtime, 'libexec/workspace-portal/dev-session'), command)
+      assert_equal(argv, args.drop(args.index('--') + 1))
+      assert_equal(registry, environment.fetch('DEV_WORKSPACES_CONFIG'))
+      assert_equal('fixture', environment.fetch('DEV_WORKSPACE_NAME'))
+      assert_equal(runtime, args.fetch(args.index('--expected-host-generation') + 1))
+      assert_includes(args, '--expected-host-profile-token')
+      assert_includes(args, '--transition-lock')
+      assert_empty(commands)
+    end
+  end
+
+  def test_bare_public_worktree_uses_host_home_with_a_native_shell_home
+    with_portal_serving_fixture do |host, paths, _commands|
+      runtime = File.realpath(paths.fetch(:profile))
+      owner_home = host.instance_variable_get(:@home)
+      registry = File.join(owner_home, '.config/dev-workspaces/registry.json')
+      state = File.join(owner_home, '.local/state/dev-workspaces')
+      FileUtils.mkdir_p([File.dirname(registry), state])
+      FileUtils.cp(host.instance_variable_get(:@config), registry)
+      File.symlink(runtime, File.join(state, 'profile'))
+
+      sources = File.expand_path('../../libexec', __dir__)
+      FileUtils.cp(Dir[File.join(sources, 'workspace-*.rb')], File.join(runtime, 'libexec'))
+      host_entry = File.join(runtime, 'libexec/workspace-host')
+      FileUtils.cp(File.join(sources, 'workspace-host'), host_entry)
+      contract = File.expand_path('../../portal/internal/session/runtime-contract.json', __dir__)
+      FileUtils.cp(contract, File.join(runtime, 'share/workspace-portal/runtime-contract.json'))
+      File.write(File.join(runtime, 'bin/dev-session'), <<~SH, perm: 0o700)
+        #!/bin/sh
+        export DEV_WORKSPACE_HOST_MODE=dev-session
+        exec "#{RbConfig.ruby}" "#{host_entry}" "$@"
+      SH
+      tools = File.join(runtime, 'share/dev-workspace/session-tools')
+      FileUtils.mkdir_p(tools)
+      File.symlink('../../../bin/dev-session', File.join(tools, 'dev-session'))
+      File.write(File.join(runtime, 'libexec/workspace-portal/dev-session'), <<~RUBY, perm: 0o700)
+        #!#{RbConfig.ruby}
+        require 'json'
+        selected = %w[--host-profile --expected-host-generation --authority-dir].map do |flag|
+          ARGV.fetch(ARGV.index(flag) + 1)
+        end
+        puts JSON.generate([ENV.fetch('DEV_WORKSPACES_CONFIG'), ENV.fetch('HOME'), *selected, ARGV.drop(ARGV.index('--') + 1)])
+      RUBY
+      environment = {
+        'PATH' => "#{tools}:#{owner_home}/bin:#{ENV.fetch('PATH')}",
+        'XDG_RUNTIME_DIR' => File.join(owner_home, 'runtime'),
+        'DEV_WORKSPACES_SYSTEM_CODEX' => host.instance_variable_get(:@system_codex)
+      }
+      argv = %w[worktree add 2026-06-06-fixture sample --as-is]
+      [environment.merge('HOME' => owner_home),
+       environment.merge('HOME' => paths.fetch(:workspace), 'DEV_WORKSPACE_HOST_HOME' => owner_home)].each do |env|
+        output, error, status = Open3.capture3(env, '/bin/sh', '-ec', 'dev-session "$@"', 'sh', *argv,
+          chdir: paths.fetch(:workspace), unsetenv_others: true)
+        assert(status.success?, error)
+        authority = File.join(env.fetch('XDG_RUNTIME_DIR'), 'dev-workspaces/fixture/authority')
+        assert_equal([registry, env.fetch('HOME'), File.join(state, 'profile'), runtime, authority, argv], JSON.parse(output))
+      end
+    end
+  end
+
   def test_portal_serving_replaces_only_the_declared_instance_link
     with_portal_serving_fixture do |host, paths, commands|
       original_profile = File.readlink(paths.fetch(:profile))
@@ -188,6 +262,7 @@ class WorkspaceHostTest < Minitest::Test
         File.symlink(target, link)
         assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
         assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'team') }
+        assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'worktree') }
         assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'start', managed_start: true) }
         File.unlink(link)
         File.symlink(original, link)

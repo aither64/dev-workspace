@@ -11,7 +11,9 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +25,84 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"golang.org/x/sys/unix"
 )
+
+func TestFullWorkerUsesOnlyItsWriterSessionTool(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "writer")
+	hostHome := filepath.Join(root, "owner")
+	sessionHome := filepath.Join(root, "session")
+	hostBin := filepath.Join(root, "host-bin")
+	sessionTools := filepath.Join(app, "share", "dev-workspace", "session-tools")
+	for _, directory := range []string{hostBin, sessionTools, filepath.Join(app, "bin")} {
+		if err := os.MkdirAll(directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", hostHome)
+	t.Setenv("PATH", hostBin)
+	t.Setenv("SSL_CERT_FILE", "/fixture/host-ca")
+	t.Setenv("CREDENTIALS_DIRECTORY", "/fixture/systemd")
+	t.Setenv("OPENAI_API_KEY", "synthetic-secret")
+	public := filepath.Join(app, "bin", "dev-session")
+	if err := os.WriteFile(public, []byte("#!/bin/sh\nprintf '%s\\n' \"$DEV_WORKSPACE_HOST_HOME\" \"$HOME\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../../bin/dev-session", filepath.Join(sessionTools, "dev-session")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(hostBin, "dev-session"), filepath.Join(hostBin, "git"), filepath.Join(app, "bin", "git")} {
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scope, request, directory := workerFixture(t)
+	scope.Environment = workerEnvironment("")
+	server := workerServer{scope: scope, fullEnvironment: workerEnvironment(app)}
+	t.Setenv("HOME", "/different-supervisor-home")
+	t.Setenv("PATH", "/different-supervisor-path")
+
+	solo := request
+	solo.IRCControl = true
+	if !slices.Equal(server.scopeForRequest(solo).Environment, scope.Environment) {
+		t.Fatal("Solo IRC request changed its environment")
+	}
+	request.IRCControl, request.ManagedNewV1 = true, strings.Repeat("a", 64)
+	var err error
+	request.HostContext, request.HostContextSHA256, err = TeamHostContext("Fixture lead.", []string{"lead", "implementer0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := server.scopeForRequest(request)
+	cmd := exec.Command("/bin/sh", "-ec", "command -v dev-session; command -v git; dev-session")
+	cmd.Env = append(slices.Clone(full.Environment), "HOME="+sessionHome)
+	output, err := cmd.CombinedOutput()
+	want := strings.Join([]string{filepath.Join(sessionTools, "dev-session"), filepath.Join(hostBin, "git"), hostHome, sessionHome, ""}, "\n")
+	if err != nil || string(output) != want {
+		t.Fatalf("bare CLI lookup with a native tool HOME: %q, %v", output, err)
+	}
+	for _, entry := range full.Environment {
+		if strings.HasPrefix(entry, "CREDENTIALS_DIRECTORY=") || strings.HasPrefix(entry, "OPENAI_API_KEY=") {
+			t.Fatal("worker environment included a private host variable")
+		}
+	}
+	if !slices.Contains(full.Environment, "SSL_CERT_FILE=/fixture/host-ca") {
+		t.Fatal("host CA path was lost")
+	}
+	binding, err := full.binding()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := workerAttempt{Schema: 1, Binding: binding, Request: request, State: WorkerPending}
+	if err := writeWorkerAttempt(directory, record, syncWorkerDirectory); err != nil {
+		t.Fatal(err)
+	}
+	if receipt, got := server.lookup(request); got != WorkerFound || receipt == nil || *receipt != record.receipt() {
+		t.Fatalf("Inspect lost the exact environment binding: %s", got)
+	}
+	if _, err := inspectWorkerAttempt(scope, request.Member); !errors.Is(err, ErrWorkerHeld) {
+		t.Fatalf("ordinary environment accepted a Full binding: %v", err)
+	}
+}
 
 func serveWorkerFixture(t *testing.T, worker *workerServer) string {
 	t.Helper()

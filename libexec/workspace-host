@@ -384,12 +384,12 @@ module DevWorkspaceHost
     include CodexProviderHost
     include WorkspaceCoordinationHost
     include WorkspaceCoordinationClaimsHost
-    def initialize(env: ENV, input: $stdin, out: $stdout, err: $stderr)
+    def initialize(env: ENV, input: $stdin, out: $stdout, err: $stderr, home: env.fetch('HOME'))
       @env = env
       @input = input
       @out = out
       @err = err
-      @home = File.expand_path(env.fetch('HOME'))
+      @home = File.expand_path(home)
       namespace = env.fetch('DEV_WORKSPACES_NAMESPACE', 'dev-workspaces')
       unless namespace.is_a?(String) && namespace.match?(NAME)
         raise Error, "invalid workspace user namespace: #{namespace.inspect}"
@@ -1981,7 +1981,7 @@ module DevWorkspaceHost
         'DEV_WORKSPACE_SAVED_SCOPE' => '1',
         'DEV_WORKSPACES_STATE' => @state
       )
-      if %w[attach archive revive delete].include?(argv.first) || command_package != package
+      if %w[attach archive revive delete worktree].include?(argv.first) || command_package != package
         environment['DEV_WORKSPACES_CONFIG'] = File.expand_path(@config)
       end
       [environment, private_command, arguments]
@@ -5783,5 +5783,9 @@ end
 
 if $PROGRAM_NAME == __FILE__ || File.basename($PROGRAM_NAME).include?('workspace-host')
   program = ENV.fetch('DEV_WORKSPACE_HOST_MODE', File.basename($PROGRAM_NAME))
-  exit DevWorkspaceHost::Host.new.run(program, ARGV.dup)
+  # A native tool shell has its own HOME. The public session launcher still
+  # selects the host registry, profile and installed pairing links.
+  home = ENV.fetch('HOME')
+  home = ENV.fetch('DEV_WORKSPACE_HOST_HOME', home) if program == 'dev-session'
+  exit DevWorkspaceHost::Host.new(home:).run(program, ARGV.dup)
 end
