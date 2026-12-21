@@ -1,0 +1,77 @@
+set -eu
+
+jq=$1
+declaration=$2
+application=$3
+primary=$4
+previous=$5
+qualified_reader=$6
+
+expected=$("$jq" -ce 'del(.primaryPackage, .previousPrimaryPackage) | .useOwnWriter = true' "$declaration")
+read_previous() {
+  "$jq" -er --argjson expected "$expected" '
+    .reader as $reader |
+    if ($reader | type == "string" and test("^/nix/store/[a-z0-9]{32}-[^/]+/bin/snajpagent$")) and
+       ((has("previousPrimaryPackage") | not) or
+        (.previousPrimaryPackage | type == "string" and test("^/nix/store/[a-z0-9]{32}-[^/]+$"))) and
+       del(.previousPrimaryPackage) == ($expected | .reader = $reader)
+    then .previousPrimaryPackage // ""
+    else error("invalid own-writer serving declaration") end
+  ' "$1/share/dev-workspace/portal-serving.json"
+}
+
+runtime=$("$jq" -er .runtimeRoot "$declaration")
+paired=$("$jq" -er .pairedPackage "$declaration")
+reader=$("$jq" -er .reader "$declaration")
+head=$application
+if [[ -n "$primary" ]]; then
+  head=$primary
+  previous=$(read_previous "$primary")
+fi
+
+if [[ -z "$previous" ]]; then
+  test -z "$qualified_reader"
+  exit
+fi
+
+case "$previous" in "$application"|"$head"|"$paired"|"$runtime") exit 1 ;; esac
+tail=$(read_previous "$previous")
+if [[ -z "$tail" ]]; then
+  test -z "$qualified_reader"
+else
+  case "$tail" in "$application"|"$head"|"$previous"|"$paired"|"$runtime") exit 1 ;; esac
+  older=$(read_previous "$tail")
+  test -z "$older"
+  if [[ -n "$primary" ]]; then
+    test -n "$qualified_reader"
+    test "$qualified_reader" = "$("$jq" -er .reader "$primary/share/dev-workspace/portal-serving.json")"
+    test "$qualified_reader" != "$reader"
+  fi
+  for retained in "$runtime" "$paired" "$previous"; do
+    test ! "$tail/bin/snajpagent" -ef "$retained/bin/snajpagent"
+  done
+  for retained in "$runtime" "$paired"; do
+    test ! "$previous/bin/snajpagent" -ef "$retained/bin/snajpagent"
+  done
+  for retained in "$paired" "$previous" "$tail"; do
+    retained_reader=$("$jq" -er .reader "$retained/share/dev-workspace/portal-serving.json")
+    test "$reader" != "$retained_reader"
+    if [[ -n "$primary" ]]; then
+      test "$qualified_reader" != "$retained_reader"
+    fi
+  done
+fi
+
+for original in "$runtime" "$paired" "$previous" "$tail"; do
+  if [[ -n "$original" ]]; then
+    test ! "$head/bin/snajpagent" -ef "$original/bin/snajpagent"
+    test ! "$reader" -ef "$original/bin/snajpagent"
+    if [[ -n "$qualified_reader" ]]; then
+      test ! "$qualified_reader" -ef "$original/bin/snajpagent"
+    fi
+  fi
+done
+test ! "$head/bin/snajpagent" -ef "$reader"
+if [[ -n "$qualified_reader" ]]; then
+  test ! "$head/bin/snajpagent" -ef "$qualified_reader"
+fi

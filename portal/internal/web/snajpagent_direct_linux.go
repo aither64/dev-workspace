@@ -795,15 +795,8 @@ func (s *Server) snajpagentSendRenewalWriter(lead *snajpagentHistoryLead) bool {
 }
 
 func (installed *SnajpagentNewServices) allowsDirectReadmission(app string) bool {
-	if installed == nil || app == "" {
-		return false
-	}
-	for _, writer := range []*SnajpagentPairedWriter{installed.PairedWriter, installed.PreviousPrimaryWriter} {
-		if writer != nil && writer.PackageRoot == app && writer.AllowsDirectReadmission {
-			return true
-		}
-	}
-	return false
+	writer := installed.primaryPairedWriter(app)
+	return writer != nil && writer.AllowsDirectReadmission
 }
 
 func (op *snajpagentWebDirect) wantsSendLookupRenewal(ctx context.Context, id, text string) bool {

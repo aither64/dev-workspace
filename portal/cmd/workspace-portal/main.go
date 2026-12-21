@@ -1103,7 +1103,7 @@ func serve(args []string) error {
 			snajpagentNew.OpenHistoryReader = selection.openHistoryReader
 			snajpagentNew.SupportsHistoryActivity = selection.supportsHistoryActivity
 			snajpagentNew.SupportsHistoryTimerDue = selection.supportsHistoryTimerDue
-			if selection.supportsHistoryGoalField(selection.pairedReader) {
+			if selection.supportsHistoryGoalField(selection.pairedReader) || selection.supportsPrimaryHistoryReader(selection.primaryReader) {
 				snajpagentNew.SupportsHistoryGoalField = selection.supportsHistoryGoalField
 			}
 			if selection.declaredPrimary != "" || selection.previousPrimary != "" {
@@ -1112,13 +1112,14 @@ func serve(args []string) error {
 			}
 		}
 		if selection.freshManagedNew {
-			paired, retained, previous, err := loadServePairedSnajpagentWriters(stopContext, *options, selection)
+			paired, retained, previous, saved, err := loadServePairedSnajpagentWriters(stopContext, *options, selection)
 			if err != nil {
 				return err
 			}
 			snajpagentNew.PairedWriter = paired
 			snajpagentNew.RetainedPairedWriter = retained
 			snajpagentNew.PreviousPrimaryWriter = previous
+			snajpagentNew.SavedPrimaryWriter = saved
 			attachPackage := filepath.Dir(filepath.Dir(selection.executable))
 			if selection.declaredPrimary != "" {
 				attachPackage = selection.primaryPackage()

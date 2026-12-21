@@ -78,6 +78,9 @@ type SnajpagentNewServices struct {
 	RetainedPairedWriter *SnajpagentPairedWriter
 	// PreviousPrimaryWriter retains an earlier primary for saved work and Whole Fork.
 	PreviousPrimaryWriter *SnajpagentPairedWriter
+	// SavedPrimaryWriter keeps the original authority of the intervening primary.
+	// It supplies neither fresh New nor the Whole Fork destination.
+	SavedPrimaryWriter *SnajpagentPairedWriter
 	// A display successor can supply an attach client for its admitted B pair.
 	AttachCLI string
 	// PairedLifecycleCLI runs managed lifecycle commands with the selected

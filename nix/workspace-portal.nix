@@ -59,6 +59,8 @@
 let
   previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
   servingReader = if portalServing == null then null else portalServing.historyReader or null;
+  primaryPackage = if portalServing == null then null else portalServing.primaryPackage or null;
+  primaryServingReader = if portalServing == null then null else portalServing.primaryHistoryReader or null;
   # A serving artifact cannot become the workspace runtime. Its instance unit
   # and launcher bind the reviewed frontend to one existing runtime closure.
   servingDeclaration =
@@ -66,12 +68,12 @@ let
     let
       reader = servingReader;
       paired = portalServing.pairedPackage or null;
-      primary = portalServing.primaryPackage or null;
+      primary = primaryPackage;
       ownWriter = portalServing ? useOwnWriter;
     in
     assert lib.assertMsg (
       builtins.isAttrs portalServing
-      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" ]) (builtins.attrNames portalServing)
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" ]) (builtins.attrNames portalServing)
       && builtins.isBool (portalServing.freshManagedNew or false)
       && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
       && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
@@ -96,6 +98,14 @@ let
         && lib.isDerivation previousPrimary
         && toString previousPrimary != toString paired
         && toString previousPrimary != toString portalServing.runtimePackage
+      ))
+      && (primaryServingReader == null || (
+        primary != null
+        && builtins.attrNames primaryServingReader == [ "package" "revision" ]
+        && lib.isDerivation primaryServingReader.package
+        && builtins.match "[0-9a-f]{40}" primaryServingReader.revision != null
+        && (primaryServingReader.package.sourceRevision or null) == primaryServingReader.revision
+        && toString primaryServingReader.package != toString reader.package
       ))
       && (reader == null || (
         (builtins.attrNames reader == [ "package" "revision" ]
@@ -670,7 +680,8 @@ buildGoModule ({
       "6969ef8c53016e900831a78876b18b34a4470688"
       "fce8cadf93f0a74239ece1b052fae2e66fbee8b4"
     ]) "-X main.portalServingGoalFieldReader=${servingReader.package}/bin/snajpagent"
-  );
+  ) ++ lib.optional (primaryServingReader != null)
+    "-X main.portalServingPrimaryReader=${primaryServingReader.package}/bin/snajpagent";
   nativeBuildInputs = [ makeWrapper ];
 
   postInstall = ''
@@ -1274,17 +1285,11 @@ buildGoModule ({
           exit 1
         fi
       ''}
-      ${lib.optionalString (previousPrimary != null) ''
-        ${jq}/bin/jq -e --slurpfile serving ${servingDeclaration} '
-          .reader as $reader |
-          ($reader | type == "string" and test("^/nix/store/[a-z0-9]{32}-[^/]+/bin/snajpagent$")) and
-          . == ($serving[0] | del(.previousPrimaryPackage) | .reader = $reader)
-        ' ${previousPrimary}/share/dev-workspace/portal-serving.json >/dev/null
-        for original in ${portalServing.runtimePackage} ${portalServing.pairedPackage} ${previousPrimary}; do
-          test ! "$out/bin/snajpagent" -ef "$original/bin/snajpagent"
-          test ! "${portalServing.historyReader.package}/bin/snajpagent" -ef "$original/bin/snajpagent"
-        done
-        test ! "$out/bin/snajpagent" -ef "${portalServing.historyReader.package}/bin/snajpagent"
+      ${lib.optionalString (previousPrimary != null || primaryPackage != null) ''
+        bash ${./portal-serving-predecessors.sh} ${jq}/bin/jq ${servingDeclaration} "$out" \
+          ${lib.escapeShellArg (if primaryPackage == null then "" else toString primaryPackage)} \
+          ${lib.escapeShellArg (if previousPrimary == null then "" else toString previousPrimary)} \
+          ${lib.escapeShellArg (if primaryServingReader == null then "" else "${primaryServingReader.package}/bin/snajpagent")}
       ''}
       install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving.json"
       servingUnit="$out/share/dev-workspace/portal-serving/workspace-portal@${portalServing.workspaceName}.service"

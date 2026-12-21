@@ -2191,27 +2191,41 @@ module DevWorkspaceHost
       if declaration.key?('pairedPackage')
         incumbent, _, unit_file, unit_link = portal_serving_declaration(selected)
         expected = declaration.reject { |key, _| %w[pairedPackage primaryPackage previousPrimaryPackage useOwnWriter].include?(key) }
-        primary_root = declaration['primaryPackage'] || declaration['previousPrimaryPackage']
-        if primary_root
-          primary, = portal_serving_declaration(primary_root, allow_own_writer: true)
+        viewer = declaration.key?('primaryPackage')
+        primary_root = declaration.fetch('primaryPackage', package_root)
+        if viewer || declaration['useOwnWriter']
           own_writer = expected.merge('pairedPackage' => selected, 'useOwnWriter' => true)
-          previous_root = primary['previousPrimaryPackage'] if declaration['primaryPackage']
-          observed = previous_root ? primary.reject { |key, _| key == 'previousPrimaryPackage' } : primary
-          unless observed == own_writer.merge('reader' => primary.fetch('reader'))
-            raise Error, 'portal serving declaration does not match the selected primary'
-          end
+          primary = viewer ? selected_portal_serving_writer(primary_root, own_writer) : declaration
+          previous_root = primary['previousPrimaryPackage']
           if previous_root
-            if [package_root, primary_root].include?(previous_root)
-              raise Error, 'portal serving declaration does not match the selected primary'
-            end
-            previous, = portal_serving_declaration(previous_root, allow_own_writer: true)
-            unless previous == own_writer.merge('reader' => previous.fetch('reader'))
+            applications = [package_root, primary_root, selected, declaration.fetch('runtimeRoot')]
+            if applications.include?(previous_root)
               raise Error, 'portal serving declaration does not match the previous primary'
             end
+            previous = selected_portal_serving_writer(previous_root, own_writer)
+            applications << previous_root
             reader = declaration.fetch('reader')
             primary_reader = primary.fetch('reader')
-            if reader != primary_reader
-              applications = [package_root, primary_root, previous_root, selected, declaration.fetch('runtimeRoot')]
+            tail_root = previous['previousPrimaryPackage']
+            if tail_root
+              if applications.include?(tail_root)
+                raise Error, 'portal serving declaration does not match the previous primary'
+              end
+              oldest = selected_portal_serving_writer(tail_root, own_writer)
+              if oldest.key?('previousPrimaryPackage')
+                raise Error, 'portal serving declaration does not match the previous primary'
+              end
+              applications << tail_root
+              readers = viewer ? [reader, primary_reader] : [primary_reader]
+              retained_readers = [incumbent, previous, oldest].map { |writer| writer.fetch('reader') }
+              reader_conflict = readers.any? do |path|
+                retained_readers.include?(path) || applications.include?(path.delete_suffix('/bin/snajpagent'))
+              end
+              if reader_conflict || readers.uniq != readers
+                raise Error, 'portal serving declaration has a conflicting viewer reader'
+              end
+              previous_root = tail_root
+            elsif viewer && reader != primary_reader
               if [incumbent.fetch('reader'), previous.fetch('reader')].include?(reader) ||
                  [reader, primary_reader].any? { |path| applications.include?(path.delete_suffix('/bin/snajpagent')) }
                 raise Error, 'portal serving declaration has a conflicting viewer reader'
@@ -2225,7 +2239,15 @@ module DevWorkspaceHost
           raise Error, 'portal serving declaration does not match the selected pair'
         end
       end
-      [selected, unit_file, unit_link, previous_root]
+      [selected, unit_file, unit_link, previous_root, !tail_root.nil?]
+    end
+
+    def selected_portal_serving_writer(root, expected)
+      writer, = portal_serving_declaration(root, allow_own_writer: true)
+      unless writer.reject { |key, _| key == 'previousPrimaryPackage' } == expected.merge('reader' => writer.fetch('reader'))
+        raise Error, 'portal serving declaration does not match the selected primary'
+      end
+      writer
     end
 
     def serving_declaration_present?
@@ -2313,7 +2335,10 @@ module DevWorkspaceHost
 
     def run_selected_portal(argv)
       declaration, _, unit_file, unit_link = portal_serving_declaration(allow_paired_package: true, allow_primary_package: true)
-      selected, unit_file, unit_link, previous_root = selected_portal_serving_pair(declaration, unit_file, unit_link)
+      selected, unit_file, unit_link, previous_root, saved_primary = selected_portal_serving_pair(declaration, unit_file, unit_link)
+      if saved_primary && declaration['useOwnWriter']
+        raise Error, 'the selected portal requires a viewer with separate readers'
+      end
       workspace, *options = argv
       unless workspace == declaration.fetch('workspaceName') && File.symlink?(unit_link) &&
              File.readlink(unit_link) == unit_file

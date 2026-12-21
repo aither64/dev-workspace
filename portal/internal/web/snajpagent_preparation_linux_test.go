@@ -285,6 +285,16 @@ func TestManagedNewPairedWriterIntakeAndRetention(t *testing.T) {
 			return func() {}, nil
 		},
 	}}
+	installed := server.config.SnajpagentNew
+	previous := filepath.Join(t.TempDir(), "previous")
+	saved := filepath.Join(t.TempDir(), "saved")
+	installed.PreviousPrimaryWriter = &SnajpagentPairedWriter{
+		PackageRoot: previous, Check: func(context.Context) error { return nil },
+		Fresh: func(context.Context) (func(), error) { return func() {}, nil },
+	}
+	installed.SavedPrimaryWriter = &SnajpagentPairedWriter{
+		PackageRoot: saved, Check: func(context.Context) error { return nil }, AllowsDirectReadmission: true,
+	}
 	if app, release, err := server.lockFreshSnajpagentWriter(ctx, input, runtime, original); err != nil || app != original || release != nil {
 		t.Fatal("ordinary intake changed")
 	}
@@ -294,7 +304,21 @@ func TestManagedNewPairedWriterIntakeAndRetention(t *testing.T) {
 		t.Fatal("fresh paired intake did not choose and lock the serving writer")
 	}
 	release()
+	fromPlan := input
+	fromPlan.Plan = &snajpagentPlanRequest{}
+	if app, release, err := server.lockFreshSnajpagentWriter(ctx, fromPlan, runtime, original); err != nil || app != original || release != nil {
+		t.Fatal("Plan selected a paired writer")
+	}
 	intake = false
+	if app, release, err := server.lockFreshSnajpagentWholeForkWriter(ctx, runtime, original); err != nil || app != previous || release == nil {
+		t.Fatal("Whole Fork did not keep its original destination and independent intake")
+	} else {
+		release()
+	}
+	if server.requireSnajpagentWriter(ctx, saved) != nil || server.snajpagentPairedWriter(saved) != installed.SavedPrimaryWriter ||
+		!installed.isPrimaryPairedWriter(saved) || !installed.allowsDirectReadmission(saved) || installed.allowsDirectReadmission(replacement) {
+		t.Fatal("saved primary did not keep exact writer and native readmission authority")
+	}
 	if _, _, err := server.lockFreshSnajpagentWriter(ctx, input, runtime, original); err == nil {
 		t.Fatal("closed paired intake fell back to the original root")
 	}
