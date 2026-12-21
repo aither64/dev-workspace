@@ -1454,9 +1454,9 @@ test("protected Settings and goal placement matches the session workflow", {skip
       assert.deepEqual(readIDs(beforePause), [null, goalID]);
       assert.deepEqual(goals, [{action: "pause", id: goalID, scope: "goal-revision"}]);
 
-      // Hold both the write and the later readback. The confirmed objective
-      // and status stay mounted while duplicate actions are fenced.
-      const write = Promise.withResolvers(), readback = Promise.withResolvers();
+      // Hold each response independently so the receipt and actual status
+      // must paint before the following read completes.
+      const write = Promise.withResolvers(), readback = Promise.withResolvers(), fieldRead = Promise.withResolvers();
       replyToGoalMutation = async (route, {id}) => {
         await write.promise;
         goalScope = "goal-after-resume";
@@ -1466,6 +1466,10 @@ test("protected Settings and goal placement matches the session workflow", {skip
       replyToGoalPage = async route => {
         await readback.promise;
         return route.fulfill({json: {scope: goalScope, goals: rows, next: null}});
+      };
+      replyToObjective = async (route, {scope, id, field, value}) => {
+        await fieldRead.promise;
+        return route.fulfill({json: {scope, id, field, value}});
       };
       const beforeResume = reads.length;
       await resume.focus();
@@ -1479,17 +1483,21 @@ test("protected Settings and goal placement matches the session workflow", {skip
       write.resolve();
       await expect.poll(() => reads.length).toBe(beforeResume + 1);
       await expect(objective).toHaveText(currentObjective);
-      await expect(goalDialog.locator("#goal-state")).toHaveText("Paused");
+      await expect(goalStatus).toHaveText("Resume accepted. Checking the goal’s status…");
+      await expect(goalDialog.locator("#goal-details")).toBeHidden();
+      await expect(resume).toBeDisabled();
       readback.resolve();
       await expect(goalStatus).toHaveText("Goal resumed.");
       await expect(goalDialog.locator("#goal-state")).toHaveText("Active");
       await expect(objective).toHaveText(currentObjective);
+      await expect(pause).toBeDisabled();
+      fieldRead.resolve();
       await expect(pause).toBeEnabled();
       await expect(goalDialog.locator("#goal-title")).toBeFocused();
       assert.deepEqual(readIDs(beforeResume), [null, goalID]);
       assert.deepEqual(goals.at(-1), {action: "resume", id: goalID, scope: "goal-after-pause"});
       assert.equal(goals.length, 2);
-      replyToGoalMutation = replyToGoalPage = undefined;
+      replyToGoalMutation = replyToGoalPage = replyToObjective = undefined;
       await expect(reloadGoals).toHaveCount(0);
 
       await closeGoals.click();
@@ -1504,7 +1512,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
         return route.fulfill({json: {id, scope: goalScope}});
       };
       await resume.click();
-      await expect(goalStatus).toHaveText("The goal could not be activated. Check its current status and budget.");
+      await expect(goalStatus).toHaveText("Goal budget reached");
       await expect(goalDialog.locator("#goal-state")).toHaveText("Goal budget reached");
       await expect(objective).toHaveText(currentObjective);
       await expect(resume).toBeEnabled();
@@ -1524,7 +1532,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
         return route.abort("connectionreset");
       };
       await resume.click();
-      await expect(goalStatus).toHaveText("Could not confirm the change. Review the current goal before trying again.");
+      await expect(goalStatus).toHaveText("Couldn’t confirm the Resume request.");
       await expect(objective).toBeHidden();
       await expect(resume).toBeHidden();
       await expect(saved.getByRole("button", {name: otherObjective, exact: true})).toBeVisible();
@@ -1652,7 +1660,7 @@ test("protected Settings and goal placement matches the session workflow", {skip
       await page.locator("#goal-close").click();
       await expect(objective).toHaveText("");
       rows = [];
-      directoryFailures = 1;
+      directoryFailures = 2;
       await page.locator("#message-form #goal-strip").click();
       await expect(goalStatus).toHaveText("Couldn’t load the goal.");
       await expect(objective).toBeHidden();
