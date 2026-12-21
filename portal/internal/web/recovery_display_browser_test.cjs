@@ -12,6 +12,7 @@ const baseURL = process.argv[2];
       const errors = [], sends = [], conditions = [];
       let reads = 0, threadId = "thread-1", metadataPending = true;
       let failSend = true, observedEntry = null;
+      let finishLookup;
       let entry = {turnId: "turn-1", itemId: "message-1", kind: "agentMessage", text: "Timestamp fixture",
         timestamp: "2026-10-18T11:00:00Z", timestampApproximate: true};
       page.on("pageerror", error => { errors.push(error.message); console.error("Page error:", error.message); });
@@ -48,7 +49,10 @@ const baseURL = process.argv[2];
           sends.push(body);
           conditions.push(condition);
           if (failSend) { failSend = false; return route.abort("failed"); }
-          if (condition) return route.fulfill({status: 409, json: {code: "message_delivery_unknown"}});
+          if (condition) {
+            await new Promise(resolve => { finishLookup = resolve; });
+            return route.fulfill({status: 409, json: {code: "message_delivery_unknown"}});
+          }
           return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId, turnId: "turn-2"}});
         }
         if (operation === "pending" || operation === "queue") return route.fulfill({json: []});
@@ -179,9 +183,9 @@ const baseURL = process.argv[2];
       await message.fill("Original request");
       await page.locator("#message-send").click();
       const original = receipt("Original request");
-      await expect(original).toContainText("Checking delivery…");
+      await expect(original).toContainText("Outcome unknown.");
       await expect(original).toHaveAttribute("data-receipt-state", "unknown");
-      await expect(original.getByRole("button", {name: "Retry original", exact: true})).toHaveCount(0);
+      await expect(original.getByRole("button", {name: "Retry original", exact: true})).toBeVisible();
       await expect(message).toBeEmpty();
       await message.fill("Revised request");
       await page.locator("#message-send").click();
@@ -197,7 +201,11 @@ const baseURL = process.argv[2];
       assert.equal(sends.length, 2);
       assert.deepEqual(sends[1], {...first, retry: true});
       assert.equal(conditions[1], owner + "/thread-1");
+      await expect(original).toContainText("Checking delivery…");
+      await expect(original.getByRole("button", {name: "Retry original", exact: true})).toHaveCount(0);
+      finishLookup();
       await expect(original).toContainText("Outcome unknown.");
+      await expect(original.getByRole("button", {name: "Retry original", exact: true})).toBeVisible();
       await expect(receipt("Revised request")).toContainText("Waiting to send");
 
       observedEntry = {

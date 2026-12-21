@@ -35,12 +35,17 @@ const dispatchKey = "workspace-portal.message-dispatch.example.thread-1";
     const savedDispatch = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), dispatchKey);
     const assertRequests = expected => assert.deepEqual(executionRequests, expected,
       "reload and History must not POST a retry, Continue or queue action");
-    const assertPending = async () => {
-      await expect(receipt).toContainText("Checking delivery…");
+    const assertPending = async retryEnabled => {
+      await expect(receipt).toContainText("Outcome unknown.");
       await expect(receipt).toHaveAttribute("data-receipt-state", "unknown");
-      await expect(receipt.getByRole("button", {name: "Retry original", exact: true})).toHaveCount(0);
-      await expect(receipt.getByRole("button", {name: "Send another copy…", exact: true})).toHaveCount(0);
-      await expect(receipt.getByRole("button", {name: "Drop message", exact: true})).toBeVisible();
+      const retry = receipt.getByRole("button", {name: "Retry original", exact: true});
+      const copy = receipt.getByRole("button", {name: "Send another copy…", exact: true});
+      await expect(retry).toBeVisible();
+      if (retryEnabled) await expect(retry).toBeEnabled();
+      else await expect(retry).toBeDisabled();
+      await expect(copy).toBeVisible();
+      await expect(copy).toBeDisabled(); // This fixture retains the execution hold.
+      await expect(receipt.getByRole("button", {name: "Drop message", exact: true})).toBeEnabled();
     };
     await page.goto(`${baseURL}/example/#codex`, {waitUntil: "domcontentloaded"});
     await expect(page.locator("body")).toHaveAttribute("data-lifecycle", "active");
@@ -108,7 +113,7 @@ const dispatchKey = "workspace-portal.message-dispatch.example.thread-1";
     assert.match(failed.error, /another dev-session command is changing example/);
     const readsBeforeFailureReload = activityReads;
     await page.reload({waitUntil: "domcontentloaded"});
-    await assertPending();
+    await assertPending(false);
     await expect(send).toBeDisabled();
     await expect(page.locator("#session-recovery")).toContainText(failed.error.trim());
     await expect(page.locator("#codex-duration")).toHaveText("Timing unavailable");
@@ -122,7 +127,7 @@ const dispatchKey = "workspace-portal.message-dispatch.example.thread-1";
     await expect(page.locator("#session-recovery")).toBeHidden();
     await expect.poll(() => activityReads).toBeGreaterThan(readsBeforeFailureReload);
     await expect(page.locator("#codex-duration")).not.toHaveText("Timing unavailable");
-    await assertPending();
+    await assertPending(true);
     assertRequests(originalRequests);
 
     if (scenario === "accepted") {
@@ -140,13 +145,21 @@ const dispatchKey = "workspace-portal.message-dispatch.example.thread-1";
       await expect(receipt).toHaveCount(0);
     } else {
       await expect(page.locator("#codex-duration")).not.toHaveText("Timing unavailable");
-      await assertPending();
+      await assertPending(true);
       const saved = await savedAttempt();
       assert.equal(saved.state, undefined, "the older receipt encodes uncertainty by omitting a delivery state");
       assert.equal(saved.codexObservation, undefined);
       assert.equal(saved.message, originalText);
       assert.deepEqual(saved.attachmentIds || [], []);
       assert.deepEqual((await savedDispatch()).entries, [attempt]);
+      const draft = page.locator('#message-form textarea[name="message"]');
+      await draft.fill("Keep the unsent draft");
+      page.once("dialog", dialog => dialog.accept());
+      await receipt.getByRole("button", {name: "Drop message", exact: true}).click();
+      await expect(receipt).toHaveCount(0);
+      await expect(draft).toHaveValue("Keep the unsent draft");
+      await expect.poll(async () => (await savedDispatch()).entries).toEqual([]);
+      assert.equal((await savedAttempt()).dropped, true);
     }
     assertRequests(originalRequests);
     assert.deepEqual(errors, []);
