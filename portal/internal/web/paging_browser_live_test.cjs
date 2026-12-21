@@ -4978,7 +4978,7 @@ async function checkPublicHistory(page, baseURL, slug) {
   console.log("Mounted public History verified a strict Newest transition with fresh cursors and the retained draft");
 }
 
-async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold = false) {
+async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold = false, memberReturn = false) {
   const turn = "1".repeat(32), threadId = "2".repeat(32), frontier = "f".repeat(64);
   const scope = "e".repeat(64), teamScope = "b".repeat(64), generation = "c".repeat(32);
   const entries = Array.from({length: 55}, (_, index) => ({
@@ -4991,6 +4991,7 @@ async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold =
   let historyHeld = coldHistoryHold;
   let roomRaces = 0, genericRoomRefusals = 0, authorizationLost = false, wrongRoomBoundary = false;
   let afterRoomRace, holdRoomRead;
+  let leadLanding = "", landingReads = 0;
   page.setDefaultTimeout(5000);
   await page.clock.install();
   page.on("pageerror", error => errors.push(error.message));
@@ -5005,6 +5006,31 @@ async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold =
   });
   await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
   await page.route("**/queue", route => route.fulfill({json: []}));
+  if (memberReturn) {
+    const memberScope = "a".repeat(64), owner = "b".repeat(64);
+    await page.route(url => url.pathname === `/${slug}/`, async route => {
+      if (route.request().isNavigationRequest()) return route.continue();
+      assert.equal(route.request().method(), "GET");
+      assert.equal(new URL(route.request().url()).search, "");
+      landingReads++;
+      if (leadLanding === "denied") return route.fulfill({status: 404, json: {}});
+      const response = await route.fetch();
+      const source = await response.text();
+      const binding = `name="protected-conversation-binding" content="${owner}" data-scope="${scope}"`;
+      assert.ok(source.includes(binding), "fresh landing has the actual continuity and current lead scope");
+      await route.fulfill({response, body: leadLanding === "crossed" ?
+        source.replace(binding, binding.replace(owner, "9".repeat(64))) : source});
+    });
+    await page.route("**/team-thread?member=implementer0", route => {
+      assert.equal(route.request().headers()["x-workspace-conversation-scope"], memberScope);
+      return route.fulfill({json: {member: "implementer0", transcript: {
+        ...history, threadId: memberScope, status: "unknown", entries: entries.slice(0, 1),
+      }}});
+    });
+    await page.route("**/team-stats?member=implementer0", route => route.fulfill({json: {
+      threadId: memberScope, currentState: "idle", observedAtMs: Date.now(),
+    }}));
+  }
   await page.route("**/team", async route => {
     const request = route.request();
     const input = request.postDataJSON();
@@ -5108,8 +5134,41 @@ async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold =
     await roomRead(0, () => filter("Team").click());
     await expect(roomMessages.last()).toContainText(`Shared content ${roomSequence}`);
 
+    if (memberReturn) {
+      const picker = page.locator("#codex-member");
+      const pane = page.locator("#codex");
+      const binding = page.locator('meta[name="protected-conversation-binding"]');
+      await expect(binding).toHaveAttribute("content", "b".repeat(64));
+      await expect(binding).toHaveAttribute("data-scope", scope);
+      for (const proof of ["denied", "crossed", "same"]) {
+        const memberPage = page.waitForResponse(response => response.url().endsWith("team-thread?member=implementer0") &&
+          response.status() === 200);
+        await roomRead(0, () => picker.selectOption("implementer0"));
+        await memberPage;
+        await expect(pane).toHaveAttribute("data-protected-member", "");
+        await expect(filter("Team")).toHaveAttribute("aria-selected", "true");
+        leadLanding = proof;
+        const beforeLanding = landingReads, beforeRoom = irc.length;
+        roomSequence += 5;
+        const held = heldHistory();
+        await picker.selectOption("lead");
+        await held;
+        await expect(pane).not.toHaveAttribute("data-protected-member", "");
+        await expect(notice).toContainText("Couldn’t load the conversation.");
+        await expect(send).toBeDisabled();
+        assert.equal(landingReads, beforeLanding + 1);
+        if (proof === "same") {
+          await expect.poll(() => irc.slice(beforeRoom).map(input => input.action)).toEqual(["irc-status", "irc-read"]);
+          await expect(roomMessages.last()).toContainText(`Shared content ${roomSequence}`);
+        } else {
+          await expect(rows).toHaveCount(0);
+          assert.equal(irc.length, beforeRoom, "unproved fresh lead landing cannot refresh Room after a bare 503");
+        }
+      }
+    }
+
     // The existing refresh can obtain a fresh Room page even while Newest is held.
-    roomSequence = 45;
+    roomSequence = Math.max(45, roomSequence + 1);
     const refreshStart = irc.length;
     const repeatedHold = heldHistory();
     await refreshRoom();
@@ -7442,9 +7501,10 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       console.log("Ordinary Send, original-ID recovery and independent FIFO handoff passed");
       return;
     }
-    if (protectedSlug && ["tabs", "tabs-history-hold"].includes(process.argv[4])) {
+    if (protectedSlug && ["tabs", "tabs-history-hold", "tabs-member-return-hold"].includes(process.argv[4])) {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
-      await checkProtectedTabRetention(page, baseURL, protectedSlug, process.argv[4] === "tabs-history-hold");
+      await checkProtectedTabRetention(page, baseURL, protectedSlug, process.argv[4] !== "tabs",
+        process.argv[4] === "tabs-member-return-hold");
       return;
     }
     if (protectedSlug && process.argv[4] === "durable-composer") {

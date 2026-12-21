@@ -7130,6 +7130,7 @@
         const read = {countRefresh: countRefreshPending};
         countRefreshPending = false;
         newestRead = read;
+        let provedLeadLanding = false;
         try {
           const currentRead = AbortSignal.any([signal, fence]);
           // Reuse the normal refresh cycle to verify a new admission after
@@ -7148,7 +7149,8 @@
           currentRead.throwIfAborted();
           if (leadLanding && sendBinding !== undefined) {
             leadLandingRejected = sendBinding === null;
-            if (sendBinding?.scope === scope) deliveryAdmission = sendBinding.deliveryAdmission;
+            provedLeadLanding = sendBinding?.scope === scope;
+            if (provedLeadLanding) deliveryAdmission = sendBinding.deliveryAdmission;
             composer?.update(false);
           }
           if (sendBinding && sendBinding.scope !== scope) return {fence, denial, leadLanding, sendBinding};
@@ -7176,7 +7178,8 @@
             loseHistory(!denied);
             // A cold History refusal clears Room rows. Recheck the visible
             // Room through its own scope and boundary on this refresh.
-            if (unavailable && !error.code && !leadLanding && !read.countRefresh && leadConversation()) void updateRoom();
+            if (unavailable && !error.code && (!leadLanding || provedLeadLanding) &&
+                !read.countRefresh && leadConversation()) void updateRoom();
           } else {
             if (member && error[protectedHistoryRetry]) clearWorkingCaption();
             displayedOffer = null;
