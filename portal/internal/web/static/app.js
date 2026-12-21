@@ -2737,6 +2737,7 @@
         const read = new AbortController();
         const currentSignal = AbortSignal.any([signal, read.signal]);
         statusRead = read;
+        let verified = false;
         void api.list(binding, currentSignal).then(({rows, selection, scope, canWithdrawSend}) => {
           if (currentSignal.aborted || !sameScope(binding) || revision !== started) return;
           // Keep this tab's acknowledged echo while the bounded recent list
@@ -2756,12 +2757,13 @@
             binding.admission.selection = selection;
             binding.admission.scope = scope;
           }
+          verified = true;
           changed();
         }).catch(error => {
           if (!currentSignal.aborted) failAccess(binding, error);
         }).finally(() => {
           if (statusRead === read) statusRead = null;
-          if (!currentSignal.aborted && sameScope(binding)) void drain();
+          if ((!binding.address || verified) && !currentSignal.aborted && sameScope(binding)) void drain();
         });
       },
       rows(handedOff) {
@@ -3470,7 +3472,10 @@
     };
     const update = (drain = true) => {
       const sending = Boolean(active || target.dispatch?.active), current = currentScope() && ownsScope();
-      if (!inbox && target.key && deliveryDraftAccess?.()?.key === target.key) inbox = inboxFor(target);
+      if (!inbox && target.key) {
+        const binding = deliveryDraftAccess?.();
+        if (binding?.key === target.key) inbox = inboxFor(target, binding);
+      }
       if (inbox && textarea && !target.restoredDeliveryDraft && deliveryAccess?.()) {
         target.restoredDeliveryDraft = true;
         if (!textarea.value) textarea.value = inbox.restoredDraft() ?? "";
@@ -3886,14 +3891,16 @@
       }
     };
     let order = ".delivery-v2", inboxStorage = storage;
-    const inboxFor = state => {
+    const inboxFor = (state, binding) => {
       if (!deliveryAPI || !state.key) return null;
+      const memberOwner = binding.address ? binding.owner : "";
+      const key = memberOwner ? `${state.key}.${memberOwner}` : state.key;
       return state.inbox ||= createProtectedDeliveryInbox({api: deliveryAPI, online, storage: inboxStorage,
         access() {
           const binding = deliveryAccess();
-          return target === state && binding?.key === state.key ? binding : null;
+          return target === state && binding?.key === state.key && (!memberOwner || binding.owner === memberOwner) ? binding : null;
         },
-        key: `workspace-portal.protected-direct.${state.key}${order}`, changed: () => { if (target === state) update(false); },
+        key: `workspace-portal.protected-direct.${key}${order}`, changed: () => { if (target === state) update(false); },
         validText: freshText, validDraft: value => typeof value === "string" && value.length <= maxBytes,
         draftText: () => textarea?.value || "", storageFailure: () => { if (target === state) failStorage(); }, onRetired,
         onRefused(entry) {
@@ -5715,7 +5722,6 @@
     let deliveryAdmission = scopeToken(identity) && initialBinding.dataset.scope === scope ? deliveryBinding(initialBinding) : null;
     const memberDeliveryMarker = proof => proof?.dataset.memberDurableDelivery === "2";
     let memberDeliveryAvailable = memberDeliveryMarker(initialBinding);
-    const memberDeliveryScopes = new Map();
     let sendLookupRenewal = scopeToken(identity) && initialBinding.dataset.scope === scope &&
       initialBinding.hasAttribute("data-send-lookup-renewal");
     let leadLandingPending = false, leadLandingRejected = false;
@@ -5733,6 +5739,8 @@
       /^[0-9a-f]{64}$/.test(option.dataset.memberScope || "")).map(option => [option.value, option.dataset.memberScope]));
     const memberDirectKeys = new Map(Array.from(memberSelect?.options || []).filter(option =>
       /^[0-9a-f]{64}$/.test(option.dataset.memberDirectKey || "")).map(option => [option.value, option.dataset.memberDirectKey]));
+    const memberDeliveryScopes = new Map(Array.from(memberSelect?.options || []).filter(option =>
+      scopeToken(option.dataset.memberDeliveryScope)).map(option => [option.value, option.dataset.memberDeliveryScope]));
     const requestedMember = () => {
       const requested = new URLSearchParams(browser.location.search).getAll("member");
       return requested.length === 0 ? "lead" : requested.length === 1 ? requested[0] : "";
@@ -5744,7 +5752,7 @@
       const key = memberDirectKeys.get(member.address);
       return key && key !== directKey ? key : "";
     };
-    const memberDeliveryAdmission = () => ({selection: "", scope: memberDeliveryScopes.get(memberDeliveryKey()) || ""});
+    const memberDeliveryAdmission = () => ({selection: "", scope: memberDeliveryScopes.get(member?.address) || ""});
     let retired = false, recovering = false, goalView = null, protectedSettings = null;
     let bindingFence = new AbortController();
     const scopedTransport = send => async (path, options = {}) => {
@@ -6074,7 +6082,8 @@
       for (const option of landing.content.querySelectorAll("#codex-member option[data-member-scope]")) {
         const newScope = option.dataset.memberScope;
         if (!memberScopes.has(option.value) || seats.has(option.value) || !scopeToken(newScope) ||
-            (option.dataset.memberDirectKey || "") !== (memberDirectKeys.get(option.value) || "")) return null;
+            (option.dataset.memberDirectKey || "") !== (memberDirectKeys.get(option.value) || "") ||
+            (option.dataset.memberDeliveryScope || "") !== (memberDeliveryScopes.get(option.value) || "")) return null;
         seats.set(option.value, newScope);
       }
       if (seats.size !== memberScopes.size || selected && !seats.has(selected.address) ||
@@ -7304,8 +7313,10 @@
         if (!verifiedLanding || !deliveryAdmission || retired || !boundScope() ||
             page.querySelector(bindingMeta)?.content !== identity) return null;
         const key = memberDeliveryKey();
-        if (member && key) return {key, owner: key, address: member.address, scope: member.scope,
-          selection: deliveryAdmission.selection, admission: deliveryAdmission};
+        if (member && key && deliveryAdmission.scope && deliveryAdmission.scope !== member.scope) {
+          return {key, owner: deliveryAdmission.scope, address: member.address, scope: member.scope,
+            selection: deliveryAdmission.selection, admission: deliveryAdmission};
+        }
         if (member || historyLost || leadLandingRejected) return null;
         return {key: directKey, owner: identity, scope, selection: deliveryAdmission.selection, admission: deliveryAdmission};
       };
@@ -7360,9 +7371,6 @@
           const value = verifyInbox(binding, await deliveryClient(binding).deliveriesV2(deliveryOptions(binding, signal)));
           const canWithdrawSend = value.modes.includes("send") && (!binding.address || value.modes.length === 1);
           const rows = value.entries.map(row => checkedDeliveryRecord(binding, row));
-          if (binding.address && deliveryAccess()?.admission === binding.admission && !signal.aborted) {
-            memberDeliveryScopes.set(binding.key, value.scope);
-          }
           return {rows, scope: value.scope, canWithdrawSend, selection: value.canEnqueue && canWithdrawSend ? value.selection : ""};
         },
         async lookup(binding, id) {
