@@ -337,6 +337,7 @@ type pageData struct {
 	ProtectedOriginalPrevious    bool
 	ProtectedSendLookupRenewal   bool
 	ProtectedDurableDelivery     bool
+	ProtectedMemberDelivery      bool
 	ProtectedDeliverySelection   string
 	protectedTeamContinuity      string
 	CommunicationScope           string

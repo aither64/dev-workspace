@@ -36,7 +36,7 @@ func CompletedRemoval(
 	if !validLifecycleJournalID(operationID) {
 		return false, errors.New("invalid removal operation identity")
 	}
-	removals, err := completedRemovals(workspace, slug, configuredStateRoot, operationID, notBefore, nil, false)
+	removals, err := completedRemovals(workspace, slug, configuredStateRoot, operationID, notBefore, nil, noRemovalSource)
 	if err != nil {
 		return false, err
 	}
@@ -59,7 +59,7 @@ func CompletedRemovalForTarget(workspace, slug, configuredStateRoot, operationID
 			return false, errors.New("invalid captured removal target")
 		}
 	}
-	removals, err := completedRemovals(workspace, slug, configuredStateRoot, operationID, notBefore, &completedRemovalTarget{originalRoot: originalRoot, targets: targets.Clone()}, false)
+	removals, err := completedRemovals(workspace, slug, configuredStateRoot, operationID, notBefore, &completedRemovalTarget{originalRoot: originalRoot, targets: targets.Clone()}, noRemovalSource)
 	return len(removals) != 0 && err == nil, err
 }
 
@@ -70,14 +70,14 @@ func CompletedRemovalAtTracking(workspace, slug, stateRoot, operationID string, 
 	if !validLifecycleJournalID(operationID) || !validLifecycleJournalID(targetID) {
 		return false, errors.New("invalid removal operation or target")
 	}
-	removals, err := completedRemovals(workspace, slug, stateRoot, operationID, notBefore, &completedRemovalTarget{trackingID: targetID}, false)
+	removals, err := completedRemovals(workspace, slug, stateRoot, operationID, notBefore, &completedRemovalTarget{trackingID: targetID}, noRemovalSource)
 	return len(removals) == 1 && err == nil, err
 }
 
 // CompletedRemovalHistory identifies completed deletion operations without
 // ordering them by wall-clock time. Callers hold the session runtime lock.
 func CompletedRemovalHistory(workspace, slug, configuredStateRoot string) (string, error) {
-	removals, err := completedRemovals(workspace, slug, configuredStateRoot, "", time.Time{}, nil, false)
+	removals, err := completedRemovals(workspace, slug, configuredStateRoot, "", time.Time{}, nil, noRemovalSource)
 	if err != nil {
 		return "", err
 	}
@@ -95,7 +95,7 @@ type SnajpagentRemovalTarget struct {
 // CompletedSnajpagentRemoval requires a verified terminal recovery marker
 // for the original destination. The caller holds session runtime admission.
 func CompletedSnajpagentRemoval(stateRoot string, want SnajpagentRemovalTarget) (bool, error) {
-	removals, err := snajpagentRemovalHistory(stateRoot, want, false)
+	removals, err := snajpagentRemovalHistory(stateRoot, want, noRemovalSource)
 	if err != nil {
 		return false, err
 	}
@@ -119,7 +119,7 @@ type SnajpagentLeadRemoval struct {
 // as CompletedSnajpagentRemoval, except for the owner. The caller holds runtime
 // admission and must prove any earlier owner using this record's sources.
 func FindCompletedSnajpagentLeadRemoval(stateRoot string, want SnajpagentRemovalTarget) (*SnajpagentLeadRemoval, error) {
-	removals, err := snajpagentRemovalHistory(stateRoot, want, true)
+	removals, err := snajpagentRemovalHistory(stateRoot, want, leadRemovalSource)
 	if err != nil {
 		return nil, err
 	}
@@ -141,18 +141,71 @@ func FindCompletedSnajpagentLeadRemoval(stateRoot string, want SnajpagentRemoval
 	return found, nil
 }
 
-func snajpagentRemovalHistory(stateRoot string, want SnajpagentRemovalTarget, leadSource bool) ([]completedRemoval, error) {
+func snajpagentRemovalHistory(stateRoot string, want SnajpagentRemovalTarget, source removalSource) ([]completedRemoval, error) {
 	if !validLifecycleJournalID(want.Session.Incarnation) || !validLifecycleJournalID(want.LeadIncarnation) ||
 		!validLifecycleJournalID(want.ReceiptID) || !validLifecycleJournalID(want.ReceiptSHA256) ||
 		!validLifecycleJournalID(want.DeletionEpoch) || len(want.NativeSession) != 32 || len(want.OwnerInstance) != 32 ||
 		!validLifecycleJournalID(want.NativeSession+want.OwnerInstance) {
 		return nil, errors.New("invalid managed snajpagent removal target")
 	}
-	removals, err := completedRemovals(want.Session.Workspace, want.Session.Slug, stateRoot, "", time.Time{}, nil, leadSource)
+	removals, err := completedRemovals(want.Session.Workspace, want.Session.Slug, stateRoot, "", time.Time{}, nil, source)
 	if err != nil || removalHistoryDigest(removals, "") == want.DeletionEpoch {
 		return nil, err
 	}
 	return removals, nil
+}
+
+// CompletedSnajpagentMemberRemoval checks a drained, original seat in verified
+// terminal recovery. The caller holds session runtime admission.
+func CompletedSnajpagentMemberRemoval(stateRoot string, ref agentbackend.ConversationRef, owner, receiptID, receiptSHA, epoch string,
+	bindingRevision uint64,
+) (bool, error) {
+	removed, err := FindCompletedSnajpagentMemberRemoval(stateRoot, ref, owner, receiptID, receiptSHA, epoch, bindingRevision)
+	return removed != nil && removed.FinalOwner == owner, err
+}
+
+// SnajpagentMemberRemoval is a verified terminal recovery source for an
+// exact seat. A different final owner requires the sealed outgoing chain.
+type SnajpagentMemberRemoval struct {
+	Directory, OperationID, ArchivedFrom, FinalOwner string
+	Record                                           json.RawMessage
+	Selectors                                        map[string]string
+}
+
+// FindCompletedSnajpagentMemberRemoval admits only the original session,
+// receipt, epoch and Ready seat. It does not prove a preceding writer.
+// The caller holds session runtime admission across use of the source.
+func FindCompletedSnajpagentMemberRemoval(stateRoot string, ref agentbackend.ConversationRef, owner, receiptID, receiptSHA, epoch string,
+	bindingRevision uint64,
+) (*SnajpagentMemberRemoval, error) {
+	if ref.Backend != "snajpagent" || ref.Member == "" || ref.Member == "lead" || bindingRevision == 0 ||
+		!validLifecycleJournalID(ref.Session.Incarnation) || !validLifecycleJournalID(ref.Incarnation) ||
+		!validLifecycleJournalID(receiptID) || !validLifecycleJournalID(receiptSHA) || !validLifecycleJournalID(epoch) ||
+		len(ref.NativeID) != 32 || len(owner) != 32 || !validLifecycleJournalID(ref.NativeID+owner) {
+		return nil, errors.New("invalid managed snajpagent member removal target")
+	}
+	removals, err := completedRemovals(ref.Session.Workspace, ref.Session.Slug, stateRoot, "", time.Time{}, nil, memberRemovalSource)
+	if err != nil || removalHistoryDigest(removals, "") == epoch {
+		return nil, err
+	}
+	var found *SnajpagentMemberRemoval
+	for _, removed := range removals {
+		root := removed.snajpagent
+		if root == nil || root.Session != ref.Session || root.ReceiptID != receiptID || root.ReceiptSHA256 != receiptSHA || root.DeletionEpoch != epoch {
+			continue
+		}
+		for _, member := range removed.snajpagentMembers {
+			if member.ref == ref && bindingRevision >= member.readyRevision && bindingRevision <= member.cutRevision && removed.snajpagentSource != nil {
+				if found != nil {
+					return nil, errors.New("conflicting managed snajpagent member removal records")
+				}
+				source := *removed.snajpagentSource
+				source.FinalOwner = member.ownerInstance
+				found = &source
+			}
+		}
+	}
+	return found, nil
 }
 
 func removalHistoryDigest(removals []completedRemoval, exclude string) string {
@@ -260,7 +313,7 @@ func InspectRemovedPreparation(ctx context.Context, workspace, slug, stateRoot s
 			}
 			continue
 		}
-		terminal, err := completedRemovalCandidate(directory, workspace, slug, "", time.Time{}, nil, false)
+		terminal, err := completedRemovalCandidate(directory, workspace, slug, "", time.Time{}, nil, noRemovalSource)
 		if err != nil {
 			return false, err
 		}
@@ -421,7 +474,7 @@ func provedUnrelatedRemoval(directory, workspace string, marker removalRecoveryM
 	if _, _, err := decodeRemovalLifecycleObject(data); err != nil {
 		return false, err
 	}
-	completed, err := completedRemovalCandidate(directory, workspace, marker.Slug, "", time.Time{}, nil, false)
+	completed, err := completedRemovalCandidate(directory, workspace, marker.Slug, "", time.Time{}, nil, noRemovalSource)
 	return completed != nil, err
 }
 
@@ -512,7 +565,7 @@ func RequireNoPendingRemoval(workspace, slug, configuredStateRoot string) error 
 		if marker.State != "removed" || marker.Phase != "removed" {
 			return errors.New("an accepted removal reserves this session; retry its original deletion")
 		}
-		completed, err := completedRemovalCandidate(directory, workspace, slug, "", time.Time{}, nil, false)
+		completed, err := completedRemovalCandidate(directory, workspace, slug, "", time.Time{}, nil, noRemovalSource)
 		if err != nil {
 			return err
 		}
@@ -527,7 +580,15 @@ type completedRemoval struct {
 	OperationID          string
 	RemovedAt            time.Time
 	snajpagent           *SnajpagentRemovalTarget
+	snajpagentMembers    []removedSnajpagentMember
+	snajpagentSource     *SnajpagentMemberRemoval
 	snajpagentLeadSource *SnajpagentLeadRemoval
+}
+
+type removedSnajpagentMember struct {
+	ref                        agentbackend.ConversationRef
+	ownerInstance              string
+	readyRevision, cutRevision uint64
 }
 
 type completedRemovalTarget struct {
@@ -584,7 +645,15 @@ func removalRecoveryCandidates(workspace, slug, configuredStateRoot string) ([]s
 	return candidates, nil
 }
 
-func completedRemovals(workspace, slug, configuredStateRoot, operationID string, notBefore time.Time, target *completedRemovalTarget, leadSource bool) ([]completedRemoval, error) {
+type removalSource uint8
+
+const (
+	noRemovalSource removalSource = iota
+	leadRemovalSource
+	memberRemovalSource
+)
+
+func completedRemovals(workspace, slug, configuredStateRoot, operationID string, notBefore time.Time, target *completedRemovalTarget, source removalSource) ([]completedRemoval, error) {
 	candidates, err := removalRecoveryCandidates(workspace, slug, configuredStateRoot)
 	if err != nil {
 		return nil, err
@@ -592,7 +661,7 @@ func completedRemovals(workspace, slug, configuredStateRoot, operationID string,
 	var removals []completedRemoval
 	for _, directory := range candidates {
 		completed, err := completedRemovalCandidate(
-			directory, workspace, slug, operationID, notBefore, target, leadSource,
+			directory, workspace, slug, operationID, notBefore, target, source,
 		)
 		if err != nil {
 			return nil, err
@@ -687,7 +756,7 @@ func readRemovalMarkerFile(path string) (removalRecoveryMarker, []byte, error) {
 
 func completedRemovalCandidate(
 	directory, workspace, slug, operationID string, notBefore time.Time,
-	target *completedRemovalTarget, leadSource bool,
+	target *completedRemovalTarget, source removalSource,
 ) (*completedRemoval, error) {
 	marker, data, err := readRemovalRecoveryMarker(directory)
 	if err != nil {
@@ -750,16 +819,12 @@ func completedRemovalCandidate(
 		if target != nil {
 			trackingID = target.trackingID
 		}
-		var native SnajpagentRemovalTarget
-		var source *SnajpagentLeadRemoval
-		if leadSource {
-			source = new(SnajpagentLeadRemoval)
-		}
+		completed := &completedRemoval{OperationID: marker.OperationID, RemovedAt: removedAt}
 		if target != nil && (target.originalRoot != "" || target.targets != nil) ||
-			verifyRemovedSnajpagentTracking(marker, data, trackingInfo, trackingID, &native, source) != nil {
+			verifyRemovedSnajpagentTracking(marker, data, trackingInfo, trackingID, completed, source) != nil {
 			return nil, errors.New("invalid managed snajpagent removal proof")
 		}
-		return &completedRemoval{OperationID: marker.OperationID, RemovedAt: removedAt, snajpagent: &native, snajpagentLeadSource: source}, nil
+		return completed, nil
 	}
 	if target != nil && target.trackingID == "" {
 		file, info, err := OpenRegularFile(directory, filepath.Join(marker.Tracking, ManifestName))
@@ -792,7 +857,9 @@ func validRemovalSchema(schema int) bool {
 	return schema == 1 || schema == 2 || schema == 3
 }
 
-func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, tracking os.FileInfo, trackingID string, proof *SnajpagentRemovalTarget, source *SnajpagentLeadRemoval) error {
+func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, tracking os.FileInfo, trackingID string,
+	proof *completedRemoval, source removalSource,
+) error {
 	held := errors.New("invalid managed snajpagent removal proof")
 	fields, targets, err := decodeRemovalLifecycleObject(data)
 	if err != nil || targets != nil {
@@ -973,6 +1040,14 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 			if err != nil || origin.fork != nil && !origin.fork.matchesRoster(roster, forkBinding, record.Cohort) {
 				return held
 			}
+			if proof != nil && source == memberRemovalSource {
+				raw, err := readRemovedSnajpagentObject(marker, "binding", native.Selectors["binding"])
+				var binding BackendBinding
+				if err == nil && json.Unmarshal(raw, &binding) == nil {
+					proof.snajpagentMembers = removedSnajpagentMembers(roster, binding, record.Cohort, agentbackend.SessionRef(identity),
+						record.Sample.ReceiptID, record.Sample.LeadIncarnation, record.Sample.Target.BindingDigest, record.Sample.Target.BindingRevision)
+				}
+			}
 			continue
 		case "binding", "input", "archive", "privacy", "stop", "mapping", "preparation":
 		default:
@@ -987,14 +1062,20 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 	}
 	var owner ownerlaunch.Owner
 	if proof != nil && json.Unmarshal(record.Sample.Owner, &owner) == nil {
-		*proof = SnajpagentRemovalTarget{
+		proof.snajpagent = &SnajpagentRemovalTarget{
 			Session: agentbackend.SessionRef(identity), LeadIncarnation: record.Sample.LeadIncarnation,
 			ReceiptID: record.Sample.ReceiptID, ReceiptSHA256: record.Sample.ReceiptSHA,
 			DeletionEpoch: origin.deletionEpoch, NativeSession: owner.SessionID, OwnerInstance: owner.InstanceID,
 		}
+		if source == memberRemovalSource && len(proof.snajpagentMembers) > 0 {
+			proof.snajpagentSource = &SnajpagentMemberRemoval{
+				Directory: marker.Recovery, OperationID: marker.OperationID, ArchivedFrom: native.Archive,
+				Record: fields["snajpagent"], Selectors: native.Selectors,
+			}
+		}
 	}
-	if source != nil {
-		*source = SnajpagentLeadRemoval{Directory: marker.Recovery, OperationID: marker.OperationID,
+	if proof != nil && source == leadRemovalSource {
+		proof.snajpagentLeadSource = &SnajpagentLeadRemoval{Directory: marker.Recovery, OperationID: marker.OperationID,
 			ArchivedFrom: native.Archive, FinalOwner: owner.InstanceID, Record: fields["snajpagent"], Selectors: native.Selectors}
 	}
 	return nil
@@ -1053,7 +1134,9 @@ type removedSnajpagentOrigin struct {
 type removedSnajpagentCohort struct {
 	RosterSHA256 string `json:"roster_sha256"`
 	Final        *struct {
-		RosterSHA256 string `json:"roster_sha256"`
+		RosterSHA256       string                               `json:"roster_sha256"`
+		ReleasedGeneration string                               `json:"released_generation"`
+		Members            []ownerlaunch.StoppedJournalSnapshot `json:"members"`
 	} `json:"final"`
 	RoomIRC json.RawMessage `json:"room_irc"`
 	Members []struct {
@@ -1064,6 +1147,64 @@ type removedSnajpagentCohort struct {
 		Startup    sessionview.StartupAnchor   `json:"startup"`
 		FirstInput sessionview.Receipt         `json:"first_input"`
 	} `json:"members"`
+}
+
+// A legacy roster can still prove removal of the lead without supplying
+// evidence for a durable member admitted on a Startup and version 2 Room.
+func removedSnajpagentMembers(raw []byte, binding BackendBinding, cohort *removedSnajpagentCohort, session agentbackend.SessionRef,
+	receipt, lead, bindingSHA string, revision uint64,
+) []removedSnajpagentMember {
+	var roster struct {
+		Schema, BackendContract                                                       int
+		Backend, Workspace, Slug, RootCreationID, SessionIncarnation, LeadIncarnation string
+		RoomIRC                                                                       *struct{ State, Generation string }
+		Members                                                                       []struct {
+			Selection          struct{ Address string }
+			AddID, Incarnation string
+			Ready              *struct {
+				SessionID       string
+				BindingRevision uint64
+				Startup         sessionview.StartupAnchor
+			}
+		}
+	}
+	var sampledRoom struct{ State, Generation string }
+	encoded, err := json.Marshal(binding)
+	if err != nil || binding.validate(session.Workspace, session.Slug, true) != nil || binding.Backend != "snajpagent" || binding.State != "ready" ||
+		binding.SessionIncarnation != session.Incarnation || binding.CreationReceiptID != receipt || binding.Conversations[0].Incarnation != lead ||
+		binding.Revision != revision || fmt.Sprintf("%x", sha256.Sum256(encoded)) != bindingSHA ||
+		json.Unmarshal(raw, &roster) != nil || roster.Schema != 6 || roster.BackendContract != 1 || roster.Backend != "snajpagent" ||
+		roster.Workspace != session.Workspace || roster.Slug != session.Slug || roster.SessionIncarnation != session.Incarnation ||
+		roster.RootCreationID != receipt || roster.LeadIncarnation != lead || roster.RoomIRC == nil || roster.RoomIRC.State != "revoked" ||
+		json.Unmarshal(cohort.RoomIRC, &sampledRoom) != nil || len(sampledRoom.Generation) != 32 ||
+		!validLifecycleJournalID(sampledRoom.Generation+sampledRoom.Generation) || roster.RoomIRC.Generation != sampledRoom.Generation ||
+		(cohort.Final == nil && sampledRoom.State != "revoked") ||
+		(cohort.Final != nil && (sampledRoom.State != "enabled" && sampledRoom.State != "closing" ||
+			cohort.Final.ReleasedGeneration != sampledRoom.Generation)) ||
+		len(roster.Members) != len(cohort.Members) || len(binding.Conversations) != 1+len(roster.Members) ||
+		cohort.Final != nil && len(cohort.Final.Members) != len(cohort.Members) {
+		return nil
+	}
+	out := make([]removedSnajpagentMember, 0, len(roster.Members))
+	for i, m := range roster.Members {
+		seat, cut := binding.Conversations[i+1], cohort.Members[i]
+		owner, worker := cut.Sampled.Owner, cut.Worker.Ref
+		if seat.Address != m.Selection.Address || seat.Address == "lead" || seat.Incarnation != m.Incarnation || seat.State != "ready" ||
+			worker.Member != seat.Address || worker.MemberIncarnation != seat.Incarnation || worker.AddID == "" || worker.AddID != m.AddID ||
+			worker.RequestID == "" || !validLifecycleJournalID(worker.Digest) ||
+			m.Ready == nil || m.Ready.SessionID != seat.NativeID || m.Ready.BindingRevision == 0 || m.Ready.BindingRevision > revision ||
+			!m.Ready.Startup.Valid() || m.Ready.Startup != cut.Startup || cut.Sampled.Sequence < cut.Startup.Sequence ||
+			cut.Sampled.End < cut.Startup.End || !validLifecycleJournalID(cut.Sampled.SHA256) ||
+			owner.SessionID != seat.NativeID || len(owner.InstanceID) != 32 || !validLifecycleJournalID(owner.InstanceID+owner.InstanceID) ||
+			owner.PID <= 0 || owner.StartTicks == 0 || owner.BootID == "" ||
+			cohort.Final != nil && (cohort.Final.Members[i].Owner != owner || cohort.Final.Members[i].Sequence < cut.Sampled.Sequence ||
+				cohort.Final.Members[i].End < cut.Sampled.End || !validLifecycleJournalID(cohort.Final.Members[i].SHA256)) {
+			return nil
+		}
+		ref := agentbackend.ConversationRef{Session: session, Backend: binding.Backend, Member: seat.Address, Incarnation: seat.Incarnation, NativeID: seat.NativeID}
+		out = append(out, removedSnajpagentMember{ref: ref, ownerInstance: owner.InstanceID, readyRevision: m.Ready.BindingRevision, cutRevision: revision})
+	}
+	return out
 }
 
 type removedForkDescriptor struct {

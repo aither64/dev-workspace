@@ -15,7 +15,22 @@ import (
 
 func snajpagentMemberDirectReceipt(row inputdelivery.ManagedAttempt, ref agentbackend.ConversationRef,
 	issuer ownerlaunch.Owner, proof SnajpagentReceiptAdmission) (sessionview.DirectReceipt, error) {
-	var zero sessionview.DirectReceipt
+	evidence, err := inspectSnajpagentMemberDirect(row, ref, issuer, proof)
+	if evidence.noFrame {
+		return sessionview.DirectReceipt{}, inputdelivery.ErrInvalid
+	}
+	return evidence.receipt, err
+}
+
+type snajpagentMemberDirectEvidence struct {
+	request sessionview.DirectRequest
+	receipt sessionview.DirectReceipt
+	noFrame bool
+}
+
+func inspectSnajpagentMemberDirect(row inputdelivery.ManagedAttempt, ref agentbackend.ConversationRef,
+	issuer ownerlaunch.Owner, proof SnajpagentReceiptAdmission) (snajpagentMemberDirectEvidence, error) {
+	var zero snajpagentMemberDirectEvidence
 	if row.Key.Kind != inputdelivery.ManagedDirect || row.Key.Session != ref.Session || row.Key.Member != ref.Member ||
 		ref.Member == "lead" || row.Key.Conversation != ref.Incarnation || issuer.SessionID != ref.NativeID ||
 		row.Claim == nil || !messageDigestPattern.MatchString(row.Intent.Selection) ||
@@ -35,10 +50,24 @@ func snajpagentMemberDirectReceipt(row inputdelivery.ManagedAttempt, ref agentba
 	if err != nil {
 		return zero, err
 	}
-	if row.InputProof.State == "" {
-		return sessionview.DirectReceipt{Request: request, Status: sessionview.Unknown}, nil
+	return decodeSnajpagentMemberDirect(row, request)
+}
+
+func decodeSnajpagentMemberDirect(row inputdelivery.ManagedAttempt, request sessionview.DirectRequest) (snajpagentMemberDirectEvidence, error) {
+	if request.ProtectedDirectRevision != "" {
+		return snajpagentMemberDirectEvidence{}, inputdelivery.ErrInvalid
 	}
-	return snajpagentSavedDirectReceipt(row.InputProof, request)
+	evidence := snajpagentMemberDirectEvidence{request: request, noFrame: snajpagentIssuedNonissue(row)}
+	if evidence.noFrame {
+		return evidence, nil
+	}
+	if row.InputProof.State == "" {
+		evidence.receipt = sessionview.DirectReceipt{Request: request, Status: sessionview.Unknown}
+		return evidence, nil
+	}
+	var err error
+	evidence.receipt, err = snajpagentSavedDirectReceipt(row.InputProof, request)
+	return evidence, err
 }
 
 func snajpagentMemberDirectInterval(row inputdelivery.ManagedAttempt, writers sessionlaunch.WriterContinuity,
@@ -84,11 +113,12 @@ func readSnajpagentMemberDirectEvidence(ctx context.Context, store *inputdeliver
 		if !ok {
 			return false
 		}
-		receipt, err := snajpagentMemberDirectReceipt(row, ref, issuer.Owner, proof)
+		evidence, err := inspectSnajpagentMemberDirect(row, ref, issuer.Owner, proof)
 		if err != nil {
 			return false
 		}
-		if receipt.Status != sessionview.Committed {
+		receipt := evidence.receipt
+		if evidence.noFrame || receipt.Status != sessionview.Committed {
 			return true
 		}
 		if _, exists := inputs[receipt.Sequence]; exists {
