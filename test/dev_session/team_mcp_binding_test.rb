@@ -111,24 +111,42 @@ class DevSessionTest < Minitest::Test
     assert_equal(1, recorder.calls.length)
   end
 
-  def test_paired_cli_only_explains_the_exact_full_assignment_refusal
+  def test_paired_cli_only_explains_the_exact_full_team_failures
     with_workspace do |workspace|
       original = File.join(workspace, 'original', 'bin', 'workspace-portal')
       diagnostic = "workspace-portal: Team request returned HTTP 422. Keep the same message ID.\n"
       guidance = 'This Full team uses native IRC. To assign work, mention the member’s @nick in #team.'
+      refused = "workspace-portal: Team request returned HTTP 409. Keep the same message ID.\n"
+      lost = "workspace-portal: Team request is unconfirmed. Keep the same message ID.\n"
+      roster = '{"members":[]}'
       cases = [
+        ['snajpagent', 'list', refused, 'Could not read the Team roster (HTTP 409).'],
+        ['snajpagent', 'list', lost, 'Could not read the Team roster.'],
+        ['snajpagent', 'list', '', nil, {exitstatus: 0, stdout: roster}],
+        ['snajpagent', 'list', refused + "additional error\n", nil],
+        ['snajpagent', 'list', lost + "additional error\n", nil],
+        ['snajpagent', 'list', refused, nil, {stdout: roster}],
+        ['snajpagent', 'list', lost, nil, {exitstatus: 75}],
+        ['snajpagent', 'list', refused.sub('409', '403'), nil],
+        ['pi', 'list', refused, nil],
+        ['pi', 'list', lost, nil],
         ['snajpagent', 'assign', diagnostic, guidance],
-        ['snajpagent', 'assign', diagnostic.sub('422', '409'), nil],
+        ['snajpagent', 'assign', refused, nil],
         ['snajpagent', 'assign', diagnostic + "additional error\n", nil],
-        ['snajpagent', 'assign', "workspace-portal: Team request is unconfirmed. Keep the same message ID.\n", nil],
+        ['snajpagent', 'assign', lost, nil],
         ['snajpagent', 'list', diagnostic, nil],
         ['pi', 'assign', diagnostic, nil]
       ]
-      cases.each do |backend, action, stderr, expected|
+      cases.each do |backend, action, stderr, expected, options|
+        options ||= {}
+        status = Struct.new(:exitstatus).new(options.fetch(:exitstatus, 1))
+        stdout = options.fetch(:stdout, '')
         capture = RecordingCapture.new
         capture.define_singleton_method(:capture) do |argv, input: nil|
           calls << [argv, input]
-          raise DevSession::CommandError.new(argv, Struct.new(:exitstatus).new(1), '', stderr)
+          next [stdout, stderr, status] if status.exitstatus.zero?
+
+          raise DevSession::CommandError.new(argv, status, stdout, stderr)
         end
         runner = DevSession::Runner.new(
           workspace:, tmux: Object.new, command_runner: capture, portal_command: [original],
@@ -136,22 +154,28 @@ class DevSessionTest < Minitest::Test
           portal_url: 'https://workspace.example', env: { 'XDG_STATE_HOME' => File.join(workspace, '.xdg-state') }
         )
         runner.define_singleton_method(:load_portal_manifest) { |*, **| { 'backend' => { 'kind' => backend } } }
-        error = assert_raises(DevSession::Error) do
-          runner.team('2026-12-13-team', action:, to: 'implementer0', message: 'Private task', message_id: 'original-id')
-        end
-        if expected
-          assert_equal(expected, error.message)
+        invoke = -> { runner.team('2026-12-13-team', action:, to: 'implementer0', message: 'Private task', message_id: 'original-id') }
+        if status.exitstatus.zero?
+          assert_equal(roster, invoke.call)
         else
-          assert_instance_of(DevSession::CommandError, error)
-          assert_equal(stderr, error.stderr)
+          error = assert_raises(DevSession::Error, &invoke)
+          if expected
+            assert_equal(expected, error.message)
+          else
+            assert_instance_of(DevSession::CommandError, error)
+            assert_equal([status, stdout, stderr], [error.status, error.stdout, error.stderr])
+          end
         end
         assert_equal(1, capture.calls.length)
         argv, input = capture.calls.first
         assert_equal([original, 'team', action], argv.first(3))
         if action == 'assign'
           assert_equal('Private task', input)
+          assert_equal('original-id', argv.fetch(argv.index('--message-id') + 1))
         else
           assert_nil(input)
+          refute_includes(argv, '--message-id')
+          refute_includes(argv, '--input-file')
         end
         refute_includes(argv, 'Private task')
       end
