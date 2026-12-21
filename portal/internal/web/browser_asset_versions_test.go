@@ -44,7 +44,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 			t.Fatalf("goal helper import did not select v5: %s", helper[0])
 		}
 	}
-	conversationVersion := versionAfter(app, "/codex/assets/conversation.js", 48)
+	conversationVersion := versionAfter(app, "/codex/assets/conversation.js", 49)
 	providerHelpers := regexp.MustCompile(`/static/codex-providers[.]js[?]v=([0-9]+)`).FindAllStringSubmatch(app, -1)
 	if len(providerHelpers) != 4 {
 		t.Fatalf("expected four provider helper imports, got %d", len(providerHelpers))
@@ -55,7 +55,10 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 		}
 	}
 	session := read("templates/session.html")
-	versionAfter(session, "/codex/assets/conversation.css", 11)
+	conversationCSS := versionAfter(session, "/codex/assets/conversation.css", 14)
+	if creationCSS := versionAfter(read("templates/creation.html"), "/codex/assets/conversation.css", 14); creationCSS != conversationCSS {
+		t.Fatalf("creation selects conversation CSS v%d, expected v%d", creationCSS, conversationCSS)
+	}
 	versionAfter(session, "/static/style.css", 38)
 	versionAfter(session, "/static/communication.js", 157)
 	for _, identity := range []string{`id="session-actions-toggle"`, `aria-label="More session actions"`, `id="session-actions"`, `popover="auto"`, `id="fork-open"`, `id="archive-session-open"`, `id="revive-session-open"`, `id="delete-session-open"`} {
@@ -80,7 +83,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// bytes, including navigation from index/archival to the conversation.
 	var appVersion int
 	for _, name := range []string{"session.html", "index.html", "automatic-archival.html"} {
-		version := versionAfter(read("templates/"+name), "/static/app.js", 188)
+		version := versionAfter(read("templates/"+name), "/static/app.js", 193)
 		if appVersion != 0 && version != appVersion {
 			t.Fatalf("%s selects app v%d, expected v%d", name, version, appVersion)
 		}
@@ -89,7 +92,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// A new parent module still needs a new child URL: a browser may already
 	// hold the old retry_activity bytes under the child's independent cache key.
 	server := newTestServer(t)
-	for _, path := range []string{"/codex/assets/conversation.css?v=12", "/static/style.css?v=39", "/static/style.css?v=25"} {
+	for _, path := range []string{"/codex/assets/conversation.css?v=" + strconv.Itoa(conversationCSS), "/static/style.css?v=39", "/static/style.css?v=25"} {
 		response := httptest.NewRecorder()
 		server.Handler().ServeHTTP(response, httptest.NewRequest("GET", path, nil))
 		if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), "text/css") {
@@ -108,7 +111,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 		t.Fatal("the Goals view and deadline marker must load the same versioned module")
 	}
 	goalModuleVersion, err := strconv.Atoi(goalModuleURLs[0][1])
-	if err != nil || goalModuleVersion <= 10 {
+	if err != nil || goalModuleVersion <= 11 {
 		t.Fatalf("Goals reuses cached predecessor identity: %s", goalModuleURLs[0][0])
 	}
 }

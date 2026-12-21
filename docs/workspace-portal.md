@@ -1116,11 +1116,12 @@ are shortened to fit; select the row to read the full text, status, token usage 
 budget. An absent goal reserves no row. A failed refresh keeps the last confirmed
 goal with an unavailable warning. Pi conversations do not expose goal controls.
 
-In a Snajpagent lead conversation, **Goals** shows the current objective, status
-and usage. If several goals could be current, choose one under **Saved goals**.
-Open **Why blocked?** to see what’s stopping a blocked goal. Select **Resume**
-to continue when the conversation is idle. The dialog checks the status
-automatically and tells you if it can’t confirm the change.
+In a Snajpagent lead conversation, open **Goals** to see each unfinished
+goal’s objective, status, token usage, budget and time. For a blocked goal,
+**Blocker** and **Waiting for** explain what the agent recorded when it
+stopped. The lead can still be working on other requests. Once the lead is
+idle, choose **Resume** beside the goal you want to continue. The portal
+checks that goal again and tells you if it can’t confirm the change.
 
 When the conversation is idle and has no goal, select **Set goal** beside **Queue
 next** to enter an objective and optional token budget. **Save** creates the goal
