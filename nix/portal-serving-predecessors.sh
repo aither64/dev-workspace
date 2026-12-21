@@ -23,6 +23,13 @@ read_previous() {
 runtime=$("$jq" -er .runtimeRoot "$declaration")
 paired=$("$jq" -er .pairedPackage "$declaration")
 reader=$("$jq" -er .reader "$declaration")
+paired_reader=$("$jq" -er --argjson expected "$expected" '
+  .reader as $reader |
+  if ($reader | type == "string" and test("^/nix/store/[a-z0-9]{32}-[^/]+/bin/snajpagent$")) and
+     . == ($expected | del(.pairedPackage, .useOwnWriter) | .reader = $reader)
+  then $reader
+  else error("invalid paired serving declaration") end
+' "$paired/share/dev-workspace/portal-serving.json")
 head=$application
 if [[ -n "$primary" ]]; then
   head=$primary
@@ -53,8 +60,9 @@ else
   for retained in "$runtime" "$paired"; do
     test ! "$previous/bin/snajpagent" -ef "$retained/bin/snajpagent"
   done
-  for retained in "$paired" "$previous" "$tail"; do
-    retained_reader=$("$jq" -er .reader "$retained/share/dev-workspace/portal-serving.json")
+  previous_reader=$("$jq" -er .reader "$previous/share/dev-workspace/portal-serving.json")
+  tail_reader=$("$jq" -er .reader "$tail/share/dev-workspace/portal-serving.json")
+  for retained_reader in "$paired_reader" "$previous_reader" "$tail_reader"; do
     test "$reader" != "$retained_reader"
     if [[ -n "$primary" ]]; then
       test "$qualified_reader" != "$retained_reader"
