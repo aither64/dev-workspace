@@ -327,9 +327,18 @@ This shape requires different passive readers for the current primary and
 retained pair. The viewer binds `portalServing.primaryHistoryReader` to the
 current primary's declared reader, with the exact installed revision and
 qualified Activity, NativePlain, TimerWakes, TimerDue and GoalField support.
+Set `portalServing.historyReader.nativePlain = true` so earlier sessions keep
+their History, timer and goal support.
 The configured viewer reader covers the incumbent and both saved writers.
 The original runtime keeps its reader. If the primary reader binding is
 missing or crossed, serving holds this selection.
+
+For this longer chain, verify the installed packages together before you open
+New. The portal checks the primary writer's executable digest. Both the writer
+package and the viewer check the digest of the primary's History reader.
+Direct readmission still requires the original receipt and controller checks.
+Earlier writers keep their own digest requirements for readmission and
+SnapshotReady. New uses the existing workspace readiness records and locks.
 
 The serving package supplies the portal and the matched Snajpagent Start
 client. Use the serving package's absolute `bin/dev-session` for Snajpagent

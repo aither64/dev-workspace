@@ -479,11 +479,15 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 	if primary || previous || saved {
 		nativeDigest = snajpagentDirectWriterDigest(native)
 	}
+	readmission, snapshotReady, err := selection.pairedWriterDirectCapabilities(app, nativeDigest)
+	if err != nil {
+		return nil, err
+	}
 	pair := &portalweb.SnajpagentPairedWriter{
 		PackageRoot:                app,
 		Check:                      check,
-		AllowsDirectReadmission:    nativeDigest == "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1", // H
-		DurableDirectSnapshotReady: nativeDigest == "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3", // D
+		AllowsDirectReadmission:    readmission,
+		DurableDirectSnapshotReady: snapshotReady,
 		CheckFileContinuity: func(ctx context.Context) error {
 			if err := check(ctx); err != nil {
 				return err
@@ -508,9 +512,20 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 	return pair, nil
 }
 
-// These Direct contracts are bound to the exact D (80ab8c29) and H
-// (971f0d54) ELFs in nix/workspace-portal.nix. The paired writer check
-// continues to attest the immutable executable path during use.
+// The longer chain requires the rebased writer whose packaged transport and
+// History are qualified together. Original D and H keep their Direct grants.
+func (s *portalServingSelection) pairedWriterDirectCapabilities(app, digest string) (bool, bool, error) {
+	const n = "654a07299ee2f796aa3f28791636dc40086520622fc916ef8e22f1fc1ce3ae46" // bfa497fd
+	const h = "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1" // 971f0d54
+	const d = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3" // 80ab8c29
+	newPrimary := s.savedPrimary != "" && app == s.primaryPackage()
+	if newPrimary != (digest == n) {
+		return false, false, errPortalServingSelection
+	}
+	return newPrimary || digest == h, digest == d, nil
+}
+
+// The paired writer check attests the immutable executable path during use.
 func snajpagentDirectWriterDigest(native string) string {
 	file, err := os.Open(native)
 	if err != nil {

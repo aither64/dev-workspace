@@ -883,6 +883,44 @@ func TestPortalServingSavedPrimaryHistoryReader(t *testing.T) {
 	}
 }
 
+func TestPortalServingPairedWriterDirectCapabilities(t *testing.T) {
+	const n = "654a07299ee2f796aa3f28791636dc40086520622fc916ef8e22f1fc1ce3ae46"
+	const h = "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1"
+	const d = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3"
+	layered := portalServingSelection{declaredPrimary: "N", savedPrimary: "H", previousPrimary: "D", packageRoot: "B"}
+	legacy := portalServingSelection{declaredPrimary: "H", previousPrimary: "D", packageRoot: "B"}
+	own := portalServingSelection{executable: "/N/bin/workspace-portal", useOwnWriter: true, savedPrimary: "H"}
+	for _, tc := range []struct {
+		name               string
+		selection          portalServingSelection
+		app, digest        string
+		readmission, ready bool
+		held               bool
+	}{
+		{"new current primary", layered, "N", n, true, false, false},
+		{"own-writer command", own, "/N", n, true, false, false},
+		{"saved H", layered, "H", h, true, false, false},
+		{"legacy H", legacy, "H", h, true, false, false},
+		{"original D", layered, "D", d, false, true, false},
+		{"legacy D", legacy, "D", d, false, true, false},
+		{"incumbent B", layered, "B", "", false, false, false},
+		{"missing N digest", layered, "N", "", false, false, true},
+		{"wrong N digest", layered, "N", strings.Repeat("0", 64), false, false, true},
+		{"H digest in N slot", layered, "N", h, false, false, true},
+		{"N digest in saved H slot", layered, "H", n, false, false, true},
+		{"N digest in Fork slot", layered, "D", n, false, false, true},
+		{"N digest outside bounded chain", legacy, "H", n, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotReadmission, gotReady, err := tc.selection.pairedWriterDirectCapabilities(tc.app, tc.digest)
+			if gotReadmission != tc.readmission || gotReady != tc.ready ||
+				tc.held && !errors.Is(err, errPortalServingSelection) || !tc.held && err != nil {
+				t.Fatalf("readmission=%t snapshot-ready=%t err=%v", gotReadmission, gotReady, err)
+			}
+		})
+	}
+}
+
 func TestPortalServingSavedPrimaryIntake(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "fixture.lock")

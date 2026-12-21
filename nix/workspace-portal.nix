@@ -61,6 +61,15 @@ let
   servingReader = if portalServing == null then null else portalServing.historyReader or null;
   primaryPackage = if portalServing == null then null else portalServing.primaryPackage or null;
   primaryServingReader = if portalServing == null then null else portalServing.primaryHistoryReader or null;
+  newPrimaryWriterRevision = "bfa497fd8c3412dc8a6944a29e1cda4903a026e9";
+  newPrimaryReaderProof = {
+    revision = "950b5c7a3da8b6f956a5271c3be244dd8ff0f795";
+    sha256 = "17234aea7803c1bd8faf31fd2ca442ee09d608254e8e2499e341548d9c825e94";
+  };
+  newPrimaryOwnWriter = (portalServing.useOwnWriter or false)
+    && managedSessionPackage != null
+    && managedSessionPackage.sourceRevision == newPrimaryWriterRevision;
+  newPrimaryReader = if newPrimaryOwnWriter then servingReader else primaryServingReader;
   # A serving artifact cannot become the workspace runtime. Its instance unit
   # and launcher bind the reviewed frontend to one existing runtime closure.
   servingDeclaration =
@@ -99,12 +108,17 @@ let
         && toString previousPrimary != toString paired
         && toString previousPrimary != toString portalServing.runtimePackage
       ))
+      && (!newPrimaryOwnWriter || (
+        previousPrimary != null && reader.revision == newPrimaryReaderProof.revision
+      ))
       && (primaryServingReader == null || (
         primary != null
         && builtins.attrNames primaryServingReader == [ "package" "revision" ]
         && lib.isDerivation primaryServingReader.package
-        && builtins.match "[0-9a-f]{40}" primaryServingReader.revision != null
+        && primaryServingReader.revision == newPrimaryReaderProof.revision
         && (primaryServingReader.package.sourceRevision or null) == primaryServingReader.revision
+        && reader.revision == "fce8cadf93f0a74239ece1b052fae2e66fbee8b4"
+        && (reader.nativePlain or false) == true
         && toString primaryServingReader.package != toString reader.package
       ))
       && (reader == null || (
@@ -200,6 +214,16 @@ let
     "971f0d543f2f57be5fece21a7ee12e5d96af6906" = {
       sha256 = "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1";
       testStoreSHA256 = "4facf8f4e1c8580142b46b18188170c750d4febcd70c46f8646e460cf9dd9b59";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+    };
+    "${newPrimaryWriterRevision}" = {
+      sha256 = "654a07299ee2f796aa3f28791636dc40086520622fc916ef8e22f1fc1ce3ae46";
+      testStoreSHA256 = "051d53d5db1933375ee81397b889ff3d1c9675ba597189f75c3f49d7efa00dc1";
       teamFallback = true;
       directSubscription = true;
       fixedPrimarySelection = true;
@@ -1284,6 +1308,10 @@ buildGoModule ({
           echo 'portal serving requires a passive reader distinct from the original native writer' >&2
           exit 1
         fi
+      ''}
+      ${lib.optionalString (newPrimaryReader != null) ''
+        printf '%s  %s\n' '${newPrimaryReaderProof.sha256}' '${newPrimaryReader.package}/bin/snajpagent' | \
+          ${coreutils}/bin/sha256sum --check
       ''}
       ${lib.optionalString (previousPrimary != null || primaryPackage != null) ''
         bash ${./portal-serving-predecessors.sh} ${jq}/bin/jq ${servingDeclaration} "$out" \
