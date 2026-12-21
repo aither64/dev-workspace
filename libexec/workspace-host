@@ -2295,6 +2295,8 @@ module DevWorkspaceHost
              File.symlink?(serving_cli_link) && File.readlink(serving_cli_link) == serving_cli_target(selected)
         raise Error, 'paired managed session commands are not selected'
       end
+      return [original, package_root] if primary && previous_root && command == 'worktree'
+
       [original, (managed_start || viewer_command) ? package_root : (primary || package_root)]
     end
 
