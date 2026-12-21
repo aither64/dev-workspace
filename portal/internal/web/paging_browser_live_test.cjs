@@ -6497,7 +6497,8 @@ async function checkJoinedDurableMember(page, baseURL, slug, mode, first, second
       await expect.poll(() => page.evaluate(ids => Object.values(sessionStorage)
         .some(value => ids.some(id => value.includes(id))), [nextID, followerID])).toBe(false);
       const oldEntries = (await pending()).filter(([key]) => key !== refusalKey);
-      assert.deepEqual(oldEntries, preserved, "the successor must keep both original storage records intact");
+      // Adding the successor's keys can reorder Storage enumeration.
+      assert.deepEqual(new Map(oldEntries), new Map(preserved), "the successor must keep both original storage records intact");
       assert.equal(await page.evaluate(key => sessionStorage.getItem(key), refusalKey), refusal);
       assert.equal(successorTraffic.some(([method, item]) => method === "DELETE" || item === id), false,
         "successor cannot look up or drop an outgoing execution's browser entry");
