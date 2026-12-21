@@ -244,6 +244,171 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 	}
 }
 
+func TestProtectedTurnsFailedDirect(t *testing.T) {
+	type object = map[string]any
+	row := func(seq uint64, id, role, text string) (object, object) {
+		return object{"seq": seq, "id": id, "role": role}, object{"id": id, "role": role, "text": text}
+	}
+	instance := strings.Repeat("a", 32)
+	initial := strings.Repeat("b", 32)
+	request := strings.Repeat("c", 32)
+	turn := strings.Repeat("d", 32)
+	response := strings.Repeat("e", 32)
+	for _, name := range []string{
+		"lead submit", "lead IRC has older", "first Startup IRC", "retained producer", "later success",
+		"missing receipt", "shifted receipt", "wrong producer", "private submit", "initial submit",
+		"peer submit", "IRC request", "queued", "goal", "partial answer", "steering", "prior final",
+	} {
+		t.Run(name, func(t *testing.T) {
+			bound := pagingTestBound(24)
+			req := protectedPagingRequest{Instance: instance, Initial: protectedInitial{Sequence: 7, ID: initial},
+				Turns: 1, Final: 1, Through: bound.Sequence, Watermark: helperWatermark(bound)}
+			first := object{"input": object{"seq": 7, "source": "submit", "request": initial},
+				"instance": instance, "policy": 1, "turn": strings.Repeat("1", 32), "response": response,
+				"terminal": helperWatermark(pagingTestBound(9)), "receipt": helperWatermark(pagingTestBound(10))}
+			initialRows := []object{
+				{"id": "event/7/input_received", "role": "user", "text": "first input"},
+				{"id": response + "/0", "role": "assistant", "text": "earlier answer"},
+			}
+			input, inputRow := row(15, "event/15/input_received", "user", "[masked] request")
+			toolStart, toolStartRow := row(17, "event/17/tool_started", "tool", "Tool started")
+			toolFinish, toolFinishRow := row(18, "event/18/tool_finished", "tool", "Tool finished")
+			failed := object{"v": 4, "instance": instance, "policy": 1, "turn": turn, "start": 15,
+				"kind": "direct", "outcome": "turn_failed", "close": helperWatermark(pagingTestBound(23)),
+				"receipt": helperWatermark(bound), "input": object{"seq": 15, "source": "submit", "request": request},
+				"items": []object{input, toolStart, toolFinish}}
+			proofs, rows := []object{first, failed}, append(initialRows, inputRow, toolStartRow, toolFinishRow)
+			var marker object
+			var next uint64
+			var wantFailed int
+			forbidden := false
+			switch name {
+			case "lead submit":
+				wantFailed = 3
+			case "lead IRC has older", "first Startup IRC":
+				failed["input"], failed["items"] = object{"seq": 15, "source": "irc"}, []object{}
+				proofs, rows = []object{failed}, []object{}
+				if name == "lead IRC has older" {
+					req.Final, next = 0, 15
+				} else {
+					anchor := pagingTestBound(1)
+					req.Startup = sessionview.StartupAnchor{Sequence: anchor.Sequence, End: anchor.End,
+						SHA256: anchor.SHA256, ContextSHA256: strings.Repeat("2", 64)}
+					req.Initial = protectedInitial{}
+				}
+			case "retained producer":
+				wantFailed = 3
+				original := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
+					Owner:    ownerlaunch.Owner{SessionID: testView().Conversation.NativeID, InstanceID: instance},
+					Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256,
+				}, Lock: ownerlaunch.JournalFileID{Inode: 5}}
+				var err error
+				req.continuity, err = NewProtectedContinuity([]ownerlaunch.StoppedJournalSnapshot{original})
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Instance, req.Sealed = strings.Repeat("2", 32), helperWatermark(bound)
+				bound = pagingTestBound(26)
+				req.Through, req.Watermark = bound.Sequence, helperWatermark(bound)
+			case "later success":
+				wantFailed = 3
+				newTurn := strings.Repeat("2", 32)
+				newResponse := strings.Repeat("3", 32)
+				answer, answerRow := row(29, newResponse+"/0", "assistant", "later answer")
+				bound = pagingTestBound(31)
+				req.Through, req.Watermark = bound.Sequence, helperWatermark(bound)
+				proofs = append(proofs, object{"v": 4, "instance": instance, "policy": 1, "turn": newTurn, "start": 26,
+					"kind": "direct", "outcome": "turn_completed", "close": helperWatermark(pagingTestBound(30)),
+					"receipt": helperWatermark(bound), "input": object{"seq": 26, "source": "irc"}, "items": []object{answer}})
+				rows = append(rows, answerRow)
+				marker = object{"turn": newTurn, "response": newResponse, "item": strings.Repeat("4", 32), "id": newResponse + "/0"}
+			default:
+				forbidden = true
+				switch name {
+				case "missing receipt":
+					delete(failed, "receipt")
+				case "shifted receipt":
+					failed["close"] = helperWatermark(pagingTestBound(22))
+				case "wrong producer":
+					failed["instance"] = strings.Repeat("2", 32)
+				case "private submit":
+					failed["input"].(object)["private_input_sha256"] = strings.Repeat("2", 64)
+				case "initial submit":
+					failed["start"], failed["input"], failed["items"] = 7, first["input"], []object{{"seq": 7, "id": "event/7/input_received", "role": "user"}}
+					proofs, rows = []object{failed}, initialRows[:1]
+				case "peer submit":
+					anchor := pagingTestBound(1)
+					req.Startup = sessionview.StartupAnchor{Sequence: anchor.Sequence, End: anchor.End,
+						SHA256: anchor.SHA256, ContextSHA256: strings.Repeat("2", 64)}
+					req.Initial = protectedInitial{}
+					req.memberDirect = &MemberDirectInputs{15: {Request: request, Instance: instance}}
+					proofs, rows = []object{failed}, rows[2:]
+				case "IRC request":
+					failed["input"].(object)["source"] = "irc"
+				case "queued", "goal":
+					failed["kind"], failed["items"] = name, []object{}
+					delete(failed, "input")
+					rows = initialRows
+					if name == "queued" {
+						queued, queuedRow := row(15, "event/13/future_turn_queued", "user", "queued input")
+						failed["items"] = []object{queued}
+						rows = append(rows, queuedRow)
+					}
+				case "partial answer", "steering":
+					extra, extraRow := row(21, strings.Repeat("2", 32)+"/0", "assistant", "partial answer")
+					if name == "steering" {
+						extra, extraRow = row(21, "event/20/steering_added", "user", "mixed input")
+					}
+					failed["items"] = append(failed["items"].([]object), extra)
+					rows = append(rows, extraRow)
+				case "prior final":
+					marker = object{"turn": first["turn"], "response": response, "item": strings.Repeat("f", 32), "id": response + "/0"}
+				}
+			}
+			ref := testView().Conversation
+			wire := object{"type": "protected_turns_page", "session": ref.NativeID, "request": req,
+				"page_watermark": helperWatermark(bound), "proofs": proofs, "rows": rows, "next_before": next, "more": next != 0}
+			if req.Final == 1 {
+				wire["final"] = marker
+			}
+			raw, err := json.Marshal(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := new(protectedPagingState).accept(readProtectedObject(raw, 11), ref, req, bound)
+			if forbidden {
+				if !errors.Is(err, ErrSourceLost) {
+					t.Fatalf("unsafe page admitted: %+v, %v", result.page, err)
+				}
+				return
+			}
+			if err != nil || len(result.page.Rows) != len(rows) || result.page.More != (next != 0) || result.page.NextBefore != next {
+				t.Fatalf("failed turn history page = %+v, %v", result.page, err)
+			}
+			entries, err := projectRows(result.page.Rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var statusCount int
+			for _, entry := range entries {
+				if entry.TurnStatus == "failed" {
+					statusCount++
+					if entry.TurnID != turn || entry.Kind == "agentMessage" || entry.ClientUserMessageID != "" {
+						t.Fatalf("wrong failed row projection: %+v", entry)
+					}
+				}
+			}
+			if statusCount != wantFailed {
+				t.Fatalf("failed row count = %d, want %d", statusCount, wantFailed)
+			}
+			if marker == nil && result.page.final != nil ||
+				marker != nil && (result.page.final == nil || result.page.final.Text != "later answer") {
+				t.Fatalf("incorrect final from failed prefix: %+v", result.page.final)
+			}
+		})
+	}
+}
+
 func TestProtectedTurnsForkSealedWriterProof(t *testing.T) {
 	ref := testView().Conversation
 	bound := pagingTestBound(40)

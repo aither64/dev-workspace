@@ -20,6 +20,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// These remain empty until the corrected writer and reader are qualified
+// together and their executable digests are supplied by the serving build.
+var portalServingBoundFailedDirectWriterSHA256 string
+var portalServingBoundFailedDirectReaderSHA256 string
+
 type portalServingDeclaration struct {
 	Schema                 int    `json:"schema"`
 	WorkspaceName          string `json:"workspaceName"`
@@ -103,32 +108,44 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 	if err != nil {
 		return nil, errPortalServingSelection
 	}
-	for _, reader := range []string{selection.reader, selection.pairedReader} {
+	if (portalServingPrimaryReader != "" || selection.declaredPrimary != "" && selection.savedPrimary != "") &&
+		!selection.supportsPrimaryHistoryReader(selection.primaryReader) {
+		return nil, errPortalServingSelection
+	}
+	// The own-writer package supplies the CLI and supervisor. The viewer
+	// supplies both passive readers for serving this successor chain.
+	if allowServeOnly && selection.useOwnWriter && selection.savedPrimary != "" {
+		return nil, errPortalServingSelection
+	}
+	readers := []string{selection.reader, selection.pairedReader, selection.primaryReader}
+	for _, reader := range readers {
 		if err := checkPortalServingReader(reader, writer); err != nil {
 			return nil, err
 		}
 	}
 	selection.writer = writer
-	if selection.hasSeparatePrimary() {
-		selection.pairedWriter, err = snajpagentReadNative(selection.packageRoot)
-		if err != nil {
-			return nil, errPortalServingSelection
-		}
-		selection.primaryWriter, err = snajpagentReadNative(selection.primaryPackage())
-		if err != nil || selection.primaryWriter == writer || selection.pairedWriter == writer ||
-			selection.primaryWriter == selection.pairedWriter ||
-			selection.pairedReader == selection.primaryWriter || selection.pairedReader == selection.pairedWriter ||
-			selection.reader == selection.primaryWriter || selection.reader == selection.pairedWriter {
-			return nil, errPortalServingSelection
-		}
+	if !selection.hasSeparatePrimary() {
+		return selection, nil
 	}
-	if selection.previousPrimary != "" {
-		previous, err := snajpagentReadNative(selection.previousPrimary)
-		if err != nil || previous == writer || previous == selection.pairedWriter || previous == selection.primaryWriter ||
-			previous == selection.reader || previous == selection.pairedReader {
+	writers := []string{writer}
+	for _, app := range []struct {
+		root string
+		path *string
+	}{
+		{selection.packageRoot, &selection.pairedWriter},
+		{selection.primaryPackage(), &selection.primaryWriter},
+		{selection.savedPrimary, &selection.savedPrimaryWriter},
+		{selection.previousPrimary, &selection.previousPrimaryWriter},
+	} {
+		if app.root == "" {
+			continue
+		}
+		native, err := snajpagentReadNative(app.root)
+		if err != nil || slices.Contains(writers, native) || slices.Contains(readers, native) {
 			return nil, errPortalServingSelection
 		}
-		selection.previousPrimaryWriter = previous
+		*app.path = native
+		writers = append(writers, native)
 	}
 	return selection, nil
 }
@@ -177,7 +194,7 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 	}
 	var primaryReader string
 	if decl.PrimaryPackage != "" {
-		primary, err := checkPortalServingPrimary(decl, decl.PrimaryPackage, options, readDeclaration)
+		primary, err := checkPortalServingPrimary(decl, decl.PrimaryPackage, true, options, readDeclaration)
 		previous := primary.PreviousPrimaryPackage
 		if err != nil || previous == root || previous == decl.PrimaryPackage {
 			return nil, errPortalServingSelection
@@ -186,11 +203,32 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 		primaryReader = primary.Reader
 	}
 	if previous := selection.previousPrimary; previous != "" {
-		predecessor, err := checkPortalServingPrimary(decl, previous, options, readDeclaration)
+		predecessor, err := checkPortalServingPrimary(decl, previous, true, options, readDeclaration)
 		if err != nil {
 			return nil, err
 		}
-		if primaryReader != "" && decl.Reader != primaryReader {
+		if tail := predecessor.PreviousPrimaryPackage; tail != "" {
+			applications := []string{root, decl.PrimaryPackage, previous, paired, decl.RuntimeRoot}
+			if slices.Contains(applications, tail) {
+				return nil, errPortalServingSelection
+			}
+			oldest, err := checkPortalServingPrimary(decl, tail, false, options, readDeclaration)
+			if err != nil {
+				return nil, err
+			}
+			if decl.UseOwnWriter {
+				primaryReader = decl.Reader
+			}
+			applications = append(applications, tail)
+			if primaryReader == incumbent.Reader || primaryReader == predecessor.Reader || primaryReader == oldest.Reader ||
+				slices.Contains(applications, strings.TrimSuffix(primaryReader, "/bin/snajpagent")) ||
+				!decl.UseOwnWriter && (decl.Reader == primaryReader || decl.Reader == incumbent.Reader ||
+					decl.Reader == predecessor.Reader || decl.Reader == oldest.Reader ||
+					slices.Contains(applications, strings.TrimSuffix(decl.Reader, "/bin/snajpagent"))) {
+				return nil, errPortalServingSelection
+			}
+			selection.savedPrimary, selection.previousPrimary, selection.primaryReader = previous, tail, primaryReader
+		} else if primaryReader != "" && decl.Reader != primaryReader {
 			if decl.Reader == incumbent.Reader || decl.Reader == predecessor.Reader {
 				return nil, errPortalServingSelection
 			}
@@ -215,9 +253,9 @@ func readPortalServingPackage(options serveOptions, executable string, allowServ
 	return selection, nil
 }
 
-// A viewer can inherit its primary's exact predecessor.
-// The caller checks that predecessor as a flat own-writer declaration.
-func checkPortalServingPrimary(decl portalServingDeclaration, app string, options serveOptions, readDeclaration func(string) ([]byte, error)) (portalServingDeclaration, error) {
+// Match an own-writer declaration to the original workspace and incumbent.
+// The caller validates the predecessor package before using a non-flat declaration.
+func checkPortalServingPrimary(decl portalServingDeclaration, app string, allowPrevious bool, options serveOptions, readDeclaration func(string) ([]byte, error)) (portalServingDeclaration, error) {
 	raw, err := readDeclaration(app)
 	if err != nil {
 		return portalServingDeclaration{}, errPortalServingSelection
@@ -227,7 +265,7 @@ func checkPortalServingPrimary(decl portalServingDeclaration, app string, option
 		return portalServingDeclaration{}, errPortalServingSelection
 	}
 	previous := primary.PreviousPrimaryPackage
-	if previous != "" && app != decl.PrimaryPackage {
+	if previous != "" && !allowPrevious {
 		return portalServingDeclaration{}, errPortalServingSelection
 	}
 	decl.PrimaryPackage = ""
@@ -307,32 +345,40 @@ func openFreshPortalServingSelection(options serveOptions) (*portalServingSelect
 	return selection, nil
 }
 
-func loadServePairedSnajpagentWriters(ctx context.Context, options serveOptions, selection *portalServingSelection) (primary, retained, previous *portalweb.SnajpagentPairedWriter, err error) {
+func loadServePairedSnajpagentWriters(ctx context.Context, options serveOptions, selection *portalServingSelection) (primary, retained, previous, saved *portalweb.SnajpagentPairedWriter, err error) {
 	authority, err := loadInstalledSnajpagentNewAuthority()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	primary, err = preparePairedSnajpagentWriter(ctx, options, authority, selection, selection.primaryPackage())
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	readFiles := func() ([]byte, error) {
 		return readSnajpagentAuthorityFile(snajpagentPairedFilesPath, 0)
 	}
 	bindSnajpagentPairedFiles(primary, authority, readFiles)
 	if !selection.hasSeparatePrimary() {
-		return primary, nil, nil, nil
+		selection.loadFailedDirectReaders(snajpagentDirectWriterDigest)
+		return primary, nil, nil, nil, nil
 	}
 	retained, err = preparePairedSnajpagentWriter(ctx, options, authority, selection, selection.packageRoot)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	bindSnajpagentPairedFiles(retained, authority, readFiles)
+	if selection.savedPrimary != "" {
+		saved, err = preparePairedSnajpagentWriter(ctx, options, authority, selection, selection.savedPrimary)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		bindSnajpagentPairedFiles(saved, authority, readFiles)
+	}
 	fork := primary
 	if selection.previousPrimary != "" {
 		previous, err = preparePairedSnajpagentWriter(ctx, options, authority, selection, selection.previousPrimary)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		bindSnajpagentPairedFiles(previous, authority, readFiles)
 		fork = previous
@@ -340,7 +386,30 @@ func loadServePairedSnajpagentWriters(ctx context.Context, options serveOptions,
 	bindSnajpagentPairedFork(fork, authority, func() ([]byte, error) {
 		return readSnajpagentAuthorityFile(snajpagentPairedForkPath, 0)
 	})
-	return primary, retained, previous, nil
+	selection.loadFailedDirectReaders(snajpagentDirectWriterDigest)
+	return primary, retained, previous, saved, nil
+}
+
+// Resolve the private proof modes at serving startup. Native paths were
+// proved by the selected declarations and stay fixed for this process.
+func (s *portalServingSelection) loadFailedDirectReaders(digest func(string) string) {
+	const incumbent = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562"    // f8710c27
+	const legacyReader = "6e2da67b140f53c99de4fc08d6082ee1e6c5623e01a1aa8df242c8832d89db72" // fce8cadf
+	s.legacyFailedDirectReader, s.boundFailedDirectReader = "", ""
+	reader := s.pairedReader
+	if reader == "" {
+		reader = s.reader
+	}
+	if s.pairedWriter != "" && reader != "" &&
+		digest(s.pairedWriter) == incumbent && digest(reader) == legacyReader {
+		s.legacyFailedDirectReader = reader
+	}
+	if portalServingBoundFailedDirectWriterSHA256 != "" && portalServingBoundFailedDirectReaderSHA256 != "" &&
+		s.primaryWriter != "" && s.supportsPrimaryHistoryReader(s.primaryReader) &&
+		digest(s.primaryWriter) == portalServingBoundFailedDirectWriterSHA256 &&
+		digest(s.primaryReader) == portalServingBoundFailedDirectReaderSHA256 {
+		s.boundFailedDirectReader = s.primaryReader
+	}
 }
 
 func checkInstalledSnajpagentWriter(ctx context.Context, options serveOptions, authority snajpagentNewAuthority, selection *portalServingSelection, app string) error {
@@ -374,11 +443,14 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 	}
 	primary := app == selection.primaryPackage()
 	previous := app == selection.previousPrimary
+	saved := app == selection.savedPrimary
 	if selection.hasSeparatePrimary() {
 		expected := selection.pairedWriter
 		switch {
 		case primary:
 			expected = selection.primaryWriter
+		case saved:
+			expected = selection.savedPrimaryWriter
 		case previous:
 			expected = selection.previousPrimaryWriter
 		}
@@ -415,12 +487,15 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 		supervisor.ReadNativeTeamFallbackMarker, supervisor.ReadNativeTeamGoalsMarker, supervisor.ReadNativeDirectMarker,
 	}
 	predecessor := original
-	if selection.hasSeparatePrimary() && (primary || previous) {
+	if selection.hasSeparatePrimary() && (primary || previous || saved) {
 		predecessor = selection.packageRoot
 		markers = append(markers, supervisor.ReadFixedPrimarySelectionMarker, supervisor.ReadNativeFileContinuityMarker)
 	}
-	if primary && selection.previousPrimary != "" {
+	if saved || primary && selection.previousPrimary != "" {
 		predecessor = selection.previousPrimary
+		if primary && selection.savedPrimary != "" {
+			predecessor = selection.savedPrimary
+		}
 		markers = append(markers, supervisor.ReadNativeWholeForkMarker, supervisor.ReadNativeWholeForkDirectV1Marker)
 	}
 	for _, marker := range markers {
@@ -437,16 +512,19 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 		selection.pairedWriter = native
 	}
 	var nativeDigest string
-	if primary || previous {
+	if primary || previous || saved {
 		nativeDigest = snajpagentDirectWriterDigest(native)
 	}
-	originalH := nativeDigest == "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1" // 971f0d54
+	readmission, snapshotReady, err := selection.pairedWriterDirectCapabilities(app, nativeDigest)
+	if err != nil {
+		return nil, err
+	}
 	pair := &portalweb.SnajpagentPairedWriter{
 		PackageRoot:                app,
 		Check:                      check,
-		AllowsDirectReadmission:    originalH,
-		OriginalH:                  originalH,
-		DurableDirectSnapshotReady: nativeDigest == "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3", // D
+		AllowsDirectReadmission:    readmission,
+		OriginalH:                  nativeDigest == originalHWriterSHA256,
+		DurableDirectSnapshotReady: snapshotReady,
 		CheckFileContinuity: func(ctx context.Context) error {
 			if err := check(ctx); err != nil {
 				return err
@@ -471,9 +549,21 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 	return pair, nil
 }
 
-// These Direct contracts are bound to the exact D (80ab8c29) and H
-// (971f0d54) ELFs in nix/workspace-portal.nix. The paired writer check
-// continues to attest the immutable executable path during use.
+const originalHWriterSHA256 = "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1" // 971f0d54
+
+// The longer chain requires the rebased writer whose packaged transport and
+// History are qualified together. Original D and H keep their Direct grants.
+func (s *portalServingSelection) pairedWriterDirectCapabilities(app, digest string) (bool, bool, error) {
+	const n = "a411f4b9c5ded6b6ceec8785687880e85d76e45f7cff265c271720a0f58dff7e" // 9c726743
+	const d = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3" // 80ab8c29
+	newPrimary := s.savedPrimary != "" && app == s.primaryPackage()
+	if newPrimary != (digest == n) {
+		return false, false, errPortalServingSelection
+	}
+	return newPrimary || digest == originalHWriterSHA256, digest == d, nil
+}
+
+// The paired writer check attests the immutable executable path during use.
 func snajpagentDirectWriterDigest(native string) string {
 	file, err := os.Open(native)
 	if err != nil {

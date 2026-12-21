@@ -6,6 +6,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
@@ -68,6 +69,9 @@ type SnajpagentNewServices struct {
 	// OpenHistoryReader qualifies a passive display helper for the proved writer.
 	// A nil callback keeps the original reader and grants no live display mode.
 	OpenHistoryReader func(context.Context, string) (string, error)
+	// FailedDirectReaderMode qualifies the exact writer and passive reader
+	// for a private proof. It grants no Send authority.
+	FailedDirectReaderMode func(writer, reader string) history.FailedDirectProofMode
 	// SupportsHistoryActivity applies only to the already qualified reader path.
 	SupportsHistoryActivity func(string) bool
 	// SupportsHistoryTimerDue opts an exact passive reader in to wake metadata.
@@ -86,6 +90,9 @@ type SnajpagentNewServices struct {
 	RetainedPairedWriter *SnajpagentPairedWriter
 	// PreviousPrimaryWriter retains an earlier primary for saved work and Whole Fork.
 	PreviousPrimaryWriter *SnajpagentPairedWriter
+	// SavedPrimaryWriter keeps the original authority of the intervening primary.
+	// It supplies neither fresh New nor the Whole Fork destination.
+	SavedPrimaryWriter *SnajpagentPairedWriter
 	// A display successor can supply an attach client for its admitted B pair.
 	AttachCLI string
 	// PairedLifecycleCLI runs managed lifecycle commands with the selected

@@ -28,7 +28,7 @@ import (
 type privateProtectedPagingFixture struct {
 	*protectedHistoryFixture
 	checkpoint, send, goals, pair, selected, withdraw atomic.Bool
-	working, emptyWorking                             atomic.Bool
+	working, emptyWorking, failed                     atomic.Bool
 	withdrawSend                                      atomic.Bool
 	expired                                           atomic.Bool
 	observations, sendChecks                          atomic.Int32
@@ -140,7 +140,12 @@ func newPrivateProtectedPagingFixtureWithPeer(t *testing.T, baseURL string, peer
 					if f.emptyWorking.Load() && f.working.Load() {
 						return history.NativePage{Target: req.ref, Watermark: bound}, nil
 					}
-					return history.NativePage{Target: req.ref, Watermark: bound, NextBefore: cut, More: true, Rows: pair(cut, "c", "Latest")}, nil
+					rows := pair(cut, "c", "Latest")
+					if f.failed.Load() {
+						rows = rows[:1]
+						rows[0].TurnStatus = "failed"
+					}
+					return history.NativePage{Target: req.ref, Watermark: bound, NextBefore: cut, More: true, Rows: rows}, nil
 				case read.Before == cut && (read.Watermark == frozen || read.Watermark == bound):
 					if f.expired.Load() {
 						return history.NativePage{}, history.ErrBoundExpired
@@ -417,6 +422,15 @@ func TestSnajpagentProtectedWorkingHistoryAndIdleFrontier(t *testing.T) {
 	if f.sendChecks.Load() != 1 {
 		t.Fatal("older history reached idle Send admission")
 	}
+	f.failed.Store(true)
+	failed := read("", "idle", 1, true)
+	if failed.Entries[0].Kind != "userMessage" || failed.Entries[0].TurnStatus != "failed" {
+		t.Fatalf("failed Direct input was replaced or lost: %+v", failed.Entries)
+	}
+	read("?cursor="+url.QueryEscape(string(*failed.OlderCursor)), "idle", 2, false)
+	if f.sendChecks.Load() != 2 {
+		t.Fatal("the failed group changed the Send admission budget")
+	}
 	f.read = func(context.Context) error { return history.ErrProtectedCoverage }
 	w := f.mountedRequest(t, f.path, scope, nil)
 	if w.Code != http.StatusServiceUnavailable || w.Header().Get(snajpagentSendFrontierHeader) != "" ||
@@ -525,11 +539,13 @@ func TestSnajpagentProtectedHistoryNegotiatedTurnsBrowser(t *testing.T) {
 				page.Rows = []history.Row{}
 			case cut:
 				earlier.Add(1)
-				turn := strings.Repeat("a", 32)
+				turn, failed := strings.Repeat("a", 32), strings.Repeat("c", 32)
 				page.Rows = []history.Row{
 					{ID: fmt.Sprintf("event/%d/input_received", req.initialSequence), Role: "user", Text: "Protected request", TurnID: turn, TurnStatus: "completed"},
-					{ID: fmt.Sprintf("event/%d/tool_started", req.initialSequence+2), Role: "tool", Text: "Tool started", TurnID: turn, TurnStatus: "completed"},
 					{ID: strings.Repeat("b", 32) + "/0", Role: "assistant", Text: "Protected final", TurnID: turn, TurnStatus: "completed"},
+					{ID: fmt.Sprintf("event/%d/input_received", req.initialSequence+4), Role: "user", Text: "Failed request [masked]", TurnID: failed, TurnStatus: "failed"},
+					{ID: fmt.Sprintf("event/%d/tool_started", req.initialSequence+5), Role: "tool", Text: "Tool started", TurnID: failed, TurnStatus: "failed"},
+					{ID: fmt.Sprintf("event/%d/tool_finished", req.initialSequence+6), Role: "tool", Text: "Tool finished", TurnID: failed, TurnStatus: "failed"},
 				}
 			default:
 				return history.NativePage{}, history.ErrSourceLost

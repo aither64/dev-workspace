@@ -207,14 +207,9 @@ func (s *Server) snajpagentDurableDirectCanRenew(lead *snajpagentHistoryLead, re
 // The first durable worker supports only the qualified plain Direct pairs.
 // A retained read-only writer never supplies native issue authority.
 func (s *Server) snajpagentDurableDirectWriter(lead *snajpagentHistoryLead) *SnajpagentPairedWriter {
-	installed, app := s.config.SnajpagentNew, lead.custody.Spec.Descriptor.AppStorePath
-	if installed == nil || app == "" {
-		return nil
-	}
-	for _, writer := range []*SnajpagentPairedWriter{installed.PairedWriter, installed.PreviousPrimaryWriter} {
-		if writer != nil && writer.PackageRoot == app && (writer.AllowsDirectReadmission || writer.DurableDirectSnapshotReady) {
-			return writer
-		}
+	writer := s.config.SnajpagentNew.primaryPairedWriter(lead.custody.Spec.Descriptor.AppStorePath)
+	if writer != nil && (writer.AllowsDirectReadmission || writer.DurableDirectSnapshotReady) {
+		return writer
 	}
 	return nil
 }

@@ -7770,13 +7770,16 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       await expect(older).toBeEnabled();
       await expect(page.locator("#transcript .message")).toHaveCount(0);
       await older.click();
-      await expect(page.locator("#transcript .message")).toHaveCount(2);
-      await expect(page.getByText("Protected final", {exact: true})).toBeVisible();
-      await page.getByRole("tab", {name: "All", exact: true}).click();
       await expect(page.locator("#transcript .message")).toHaveCount(3);
+      await expect(page.getByText("Protected final", {exact: true})).toBeVisible();
+      await expect(page.getByText("Failed request [masked]", {exact: true})).toBeVisible();
+      await expect(page.locator("#transcript .message.agent")).toHaveCount(1);
+      await page.getByRole("tab", {name: "All", exact: true}).click();
+      await expect(page.locator("#transcript .message")).toHaveCount(5);
       await expect(page.getByText("Tool started", {exact: true})).toBeVisible();
+      await expect(page.getByText("Tool finished", {exact: true})).toBeVisible();
       await expect(older).toBeHidden();
-      console.log("Mounted coding-turn pager advanced from an empty group to an odd-sized protected page");
+      console.log("Mounted coding-turn pager advanced from an empty group to completed and failed protected turns");
       return;
     }
     if (protectedSlug && process.argv[4] === "plan") {
