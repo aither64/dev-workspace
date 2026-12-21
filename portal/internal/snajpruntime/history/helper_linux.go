@@ -51,10 +51,23 @@ type HelperPool struct {
 	closed   bool
 	order    uint64
 	timeout  time.Duration
+
+	completeProtectedPage bool
+	checkLiveArchive      func(context.Context) error
 }
 
 func NewHelperPool() *HelperPool {
 	return newHelperPool(maxWarmHelpers, defaultHelperTimeout)
+}
+
+// NewArchiveProofHelperPool completes protected paging within one admitted
+// read. The caller must retain its lifecycle exclusion until the proof ends.
+// For stopped proofs the journal pin already rechecks lifecycle admission.
+func NewArchiveProofHelperPool(checkLive func(context.Context) error) *HelperPool {
+	pool := NewHelperPool()
+	pool.completeProtectedPage = true
+	pool.checkLiveArchive = checkLive
+	return pool
 }
 
 func newHelperPool(capacity int, timeout time.Duration) *HelperPool {
@@ -342,6 +355,14 @@ func (source *helperSource) read(ctx context.Context, req *PageRequest) (NativeP
 }
 
 func runHelper[T any](ctx context.Context, source *helperSource, older bool, exchange func(*helperSlot) (T, error)) (T, error) {
+	return runHelperWithContext(ctx, source, older, func(_ context.Context, slot *helperSlot) (T, error) {
+		return exchange(slot)
+	})
+}
+
+func runHelperWithContext[T any](ctx context.Context, source *helperSource, older bool,
+	exchange func(context.Context, *helperSlot) (T, error),
+) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
 		return zero, err
@@ -393,7 +414,7 @@ func runHelper[T any](ctx context.Context, source *helperSource, older bool, exc
 	}
 	var result T
 	if err == nil {
-		result, err = exchange(slot)
+		result, err = exchange(ctx, slot)
 	}
 	if err == nil && source.checkPagingPin != nil && source.checkPagingPin(ctx) != nil {
 		err = ErrSourceLost

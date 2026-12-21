@@ -479,6 +479,126 @@ func TestStoppedProtectedReaderFrozenMaskedPages(t *testing.T) {
 	}
 }
 
+func TestArchiveProtectedPageCompletesInOneHelper(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		name := "live"
+		if stopped {
+			name = "stopped"
+		}
+		t.Run(name, func(t *testing.T) {
+			var authorityChecks int
+			pool := NewArchiveProofHelperPool(func(ctx context.Context) error {
+				authorityChecks++
+				return ctx.Err()
+			})
+			t.Cleanup(pool.Close)
+			ctx := t.Context()
+			var admission HelperAdmission
+			var reader *Reader
+			var id backend.Identity
+			var pinChecks int
+			if stopped {
+				input, scope, check := stoppedPagingFixture(t, "archive-progress")
+				admission = input
+				id = scope.Identity
+				opened, err := pool.OpenStoppedProtectedReader(ctx, scope, testCursorKey, func(ctx context.Context, supplied StoppedProtectedAdmission) error {
+					pinChecks++
+					return check(ctx, supplied)
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer opened.Close()
+				assertPagingWriterLock(t, scope, true)
+				reader = opened.Reader
+			} else {
+				admission = fakeAdmission(t, "paging-archive-progress")
+				source := pagingTestSource(t, pool, admission, pagingTestBound(40))
+				source.checkPagingPin = func(ctx context.Context) error { pinChecks++; return ctx.Err() }
+				opened, view := pagingTestReader(t, source)
+				reader, id = opened, view.Identity
+			}
+			page, err := reader.ReadPage(ctx, id, "")
+			if err != nil || len(page.Entries) != 4 || !page.HasOlder || page.OlderCursor == nil ||
+				page.Entries[0].Text != "[masked user]" || page.Entries[1].Text != "[masked assistant]" {
+				t.Fatalf("exact final page missing: %+v, %v", page, err)
+			}
+			if log := traffic(t, admission); strings.Count(log, "protected-start") != 1 ||
+				strings.Count(log, "paging-read 40 40 0\n") != 4 || strings.Contains(log, "changed-request") {
+				t.Fatalf("read left the same-helper request: %q", log)
+			}
+			if pinChecks < 5 || !stopped && (pinChecks != 5 || authorityChecks != 3) ||
+				stopped && authorityChecks != 0 {
+				t.Fatalf("pin rechecks %d, live authority rechecks %d", pinChecks, authorityChecks)
+			}
+		})
+	}
+}
+
+func TestArchiveProtectedPageHoldsOnInvalidProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name, fixture string
+		want          error
+		reads         int
+	}{
+		{"repeated progress", "stalled", ErrSourceLost, 2},
+		{"regressing counters", "archive-regress", ErrSourceLost, 2},
+		{"crossed echo", "archive-echo", ErrSourceLost, 2},
+		{"rows in progress", "archive-rows", ErrSourceLost, 2},
+		{"generic unavailable", "archive-unavailable", ErrHelperUnavailable, 2},
+		{"native limit", "archive-limit", ErrHelperLimit, 2},
+		{"native unsupported", "archive-unsupported", ErrProtectedUnsupported, 2},
+		{"pin loss", "archive-progress", ErrSourceLost, 1},
+		{"authority loss", "archive-progress", ErrSourceLost, 1},
+		{"cancellation", "archive-progress", context.Canceled, 1},
+		{"helper deadline", "archive-progress", context.DeadlineExceeded, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			pool := NewArchiveProofHelperPool(func(ctx context.Context) error {
+				if tc.name == "authority loss" {
+					return ErrSourceLost
+				}
+				return ctx.Err()
+			})
+			defer pool.Close()
+			if tc.name == "helper deadline" {
+				pool.timeout = time.Second
+			}
+			admission := fakeAdmission(t, "paging-"+tc.fixture)
+			source := pagingTestSource(t, pool, admission, pagingTestBound(40))
+			var pinChecks int
+			source.checkPagingPin = func(ctx context.Context) error {
+				pinChecks++
+				if pinChecks == 2 {
+					switch tc.name {
+					case "pin loss":
+						return ErrSourceLost
+					case "cancellation":
+						cancel()
+					case "helper deadline":
+						<-ctx.Done()
+					}
+				}
+				return ctx.Err()
+			}
+			reader := &ProtectedSource{source: source}
+			page, err := reader.ReadHistoryPage(ctx, PageRequest{
+				Target: source.key.ref, Watermark: source.pagingBound, Before: source.pagingBound.Sequence + 1,
+			})
+			if !errors.Is(err, tc.want) || !reflect.DeepEqual(page, NativePage{}) {
+				t.Fatalf("held page = %+v, %v, want %v", page, err, tc.want)
+			}
+			log := traffic(t, admission)
+			if strings.Count(log, "protected-start") != 1 || strings.Count(log, "paging-read") != tc.reads ||
+				len(pool.running) != 0 {
+				t.Fatalf("failed proof repeated or retained a child: %q", log)
+			}
+		})
+	}
+}
+
 func TestStoppedProtectedForkReader(t *testing.T) {
 	for _, scenario := range []string{"fork-seed", "fork-rotated"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -1407,6 +1527,7 @@ func fakeProtectedPager(scanner *bufio.Scanner, out *json.Encoder, log *os.File,
 	}
 	var reads int
 	var latest uint64
+	var archiveRequest []byte
 	for scanner.Scan() {
 		var req protectedPagingRequest
 		dec := json.NewDecoder(bytes.NewReader(scanner.Bytes()))
@@ -1494,6 +1615,35 @@ func fakeProtectedPager(scanner *bufio.Scanner, out *json.Encoder, log *os.File,
 				row["text"] = strings.Repeat("<", helperTextBytes)
 			}
 			reply = page
+		case "paging-archive-regress", "paging-archive-echo", "paging-archive-rows",
+			"paging-archive-unavailable", "paging-archive-limit", "paging-archive-unsupported":
+			reply = pagingTestProgress(session, req, 20, 10)
+			if reads > 1 {
+				switch scenario {
+				case "paging-archive-regress":
+					reply = pagingTestProgress(session, req, 40, 9)
+				case "paging-archive-echo":
+					req.Through--
+					reply = pagingTestProgress(session, req, 40, 20)
+				case "paging-archive-rows":
+					reply = pagingTestProgress(session, req, 40, 20)
+					reply["rows"] = []string{"unexpected"}
+				case "paging-archive-unavailable":
+					reply = map[string]any{"type": "error", "code": "unavailable"}
+				case "paging-archive-limit":
+					reply = map[string]any{"type": "coverage_hold", "reason": "limit", "rows": []string{}}
+				case "paging-archive-unsupported":
+					reply = map[string]any{"type": "coverage_hold", "reason": "unsupported", "rows": []string{}}
+				}
+			}
+		case "paging-archive-progress":
+			if archiveRequest == nil {
+				archiveRequest = bytes.Clone(scanner.Bytes())
+			} else if !bytes.Equal(archiveRequest, scanner.Bytes()) {
+				fmt.Fprintln(log, "changed-request")
+				return 2
+			}
+			fallthrough
 		case "paging-progress":
 			switch {
 			case reads == 1:
