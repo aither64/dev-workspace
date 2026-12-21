@@ -1019,6 +1019,9 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 			}
 
 			t.Run("field withdrawal before flush", func(t *testing.T) {
+				// Exceed the HTTP/1 write buffer so an unchecked Write could
+				// expose the field even without an explicit flush.
+				literal = strings.Repeat("private objective ", 1024)
 				exchange = func(w *initialInputWirePeer) error {
 					if err := accounting(w); err != nil {
 						return err
@@ -1041,12 +1044,43 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 					before: func() { withdrawn = true }}
 				defer func() {
 					awaitInitialInputPeer(t, done)
-					if caught := recover(); caught != http.ErrAbortHandler || !withdrawn || response.flushes != 0 {
-						t.Fatalf("withdrawn goal field reached final flush: panic=%v, flushes=%d", caught, response.flushes)
+					if caught := recover(); caught != http.ErrAbortHandler || !withdrawn ||
+						response.flushes != 0 || response.Body.String() != "{" {
+						t.Fatalf("withdrawn goal response: panic=%v, flushes=%d, body bytes=%d",
+							caught, response.flushes, response.Body.Len())
 					}
 				}()
 				f.server.Handler().ServeHTTP(response, req)
 			})
+
+			for _, phase := range []string{"before field read", "at presentation"} {
+				t.Run("field denial preserves metadata permission "+phase, func(t *testing.T) {
+					installed := f.server.config.SnajpagentNew
+					checks := 0
+					installed.CheckGoalField = func(ctx context.Context) error {
+						checks++
+						if phase == "before field read" || checks > 2 {
+							return sessionlaunch.ErrHeld
+						}
+						return ctx.Err()
+					}
+					defer func() { installed.CheckGoalField = allow }()
+					exchange = func(w *initialInputWirePeer) error {
+						if err := accounting(w); err != nil || phase == "before field read" {
+							return err
+						}
+						return field(w)
+					}
+					response := f.mountedRequest(t, path+"&accounting=true&objective=auto", browserScope, nil)
+					awaitInitialInputPeer(t, done)
+					if response.Code != http.StatusForbidden ||
+						!strings.Contains(response.Body.String(), `"code":"goal_field_denied"`) ||
+						strings.Contains(response.Body.String(), literal) {
+						t.Fatalf("combined field denial = HTTP %d: %s", response.Code, response.Body.String())
+					}
+					readPage(t)
+				})
+			}
 		})
 
 		t.Run("native field and old reader work counts", func(t *testing.T) {

@@ -499,6 +499,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 			return installed.CheckGoalField(ctx)
 		}
 		directory.guardObjective = func(check func(context.Context) error) {
+			transport.stageObjective = true
 			// A retained literal proof already checks the same field right.
 			if checkFieldProof == nil {
 				checkFieldProof = check
@@ -578,6 +579,9 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 			transport.checkPublication = func(ctx context.Context) error {
 				if previous != nil && previous(ctx) != nil {
 					return sessionlaunch.ErrHeld
+				}
+				if transport.stageObjective && transport.status != http.StatusOK {
+					return nil // A combined refusal carries no field.
 				}
 				return checkFieldProof(ctx)
 			}
@@ -1957,6 +1961,8 @@ type snajpagentHistoryTransport struct {
 	checkPublication func(context.Context) error
 	rememberTiming   func()
 	jsonEnd          [2]byte
+	objectiveBody    []byte
+	stageObjective   bool
 	single           bool
 	status           int
 	wrote            bool
@@ -2050,11 +2056,19 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 		}
 		w.checkAdditionalPublication()
 		// The shared JSON encoder supplies the complete response, including
-		// the newline, in one Write. Forward its bytes without a second copy.
+		// the newline, in one Write. Encode reuses its buffer after return.
 		header.Set("Content-Length", strconv.Itoa(size))
-		if w.rememberTiming != nil {
+		if w.stageObjective && w.status == http.StatusOK {
+			// Start the response with only the opening brace. A large
+			// objective could reach the peer during Write, before Flush.
+			if data[0] != '{' {
+				w.abort()
+			}
+			w.objectiveBody = bytes.Clone(data[1:])
+			data = data[:1]
+		} else if w.rememberTiming != nil {
 			// Leave the object incomplete until the final proof. Encode
-			// reuses its buffer, so keep our own copy of the closing bytes.
+			// reuses its buffer, so keep a copy of the closing bytes.
 			if !bytes.HasSuffix(data, []byte("}\n")) {
 				w.abort()
 			}
@@ -2081,7 +2095,13 @@ func (w *snajpagentHistoryTransport) finish() {
 		w.abort()
 	}
 	w.checkAdditionalPublication()
-	if w.rememberTiming != nil {
+	if w.objectiveBody != nil {
+		n, err := w.ResponseWriter.Write(w.objectiveBody)
+		if err != nil || n != len(w.objectiveBody) || w.deadline.ctx.Err() != nil {
+			w.abort()
+		}
+		w.checkAdditionalPublication()
+	} else if w.rememberTiming != nil {
 		n, err := w.ResponseWriter.Write(w.jsonEnd[:])
 		if err != nil || n != len(w.jsonEnd) || w.deadline.ctx.Err() != nil {
 			w.abort()
