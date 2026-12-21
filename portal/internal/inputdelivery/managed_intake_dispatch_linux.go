@@ -159,11 +159,38 @@ const ManagedDirectNonissueDiagnostic = "portal: Direct frame not attempted"
 func (s *ManagedStore) RequeueUnwrittenIntakeDirect(ctx context.Context, queued ManagedIntake,
 	issued ManagedAttempt, nextMS int64,
 ) (bool, error) {
-	if queued.State != ManagedIntakeQueued || !queued.Head || queued.Request == nil ||
-		!queued.Request.plainLead(queued.Key) || queued.Attempt < 0 || queued.Attempt == math.MaxInt64 ||
-		nextMS <= 0 || !plainReservedDirect(issued) || !issued.InputIssued || issued.Retired ||
-		issued.Validate(s.workspace) != nil || issued.InputProof.State != "" ||
-		!intakeMatchesAttempt(queued, issued, ManagedIntakeAttemptID(queued)) {
+	if queued.Request == nil || !queued.Request.plainLead(queued.Key) || !plainReservedDirect(issued) || issued.Claim == nil {
+		return false, ErrInvalid
+	}
+	proof := ManagedInputProof{
+		State: ManagedProofRefused, RequestID: issued.Claim.RequestID,
+		Detail: json.RawMessage(`{"diagnostic":"` + ManagedDirectNonissueDiagnostic + `","schema":1}`),
+	}
+	return s.requeueUnwrittenIntake(ctx, queued, issued, proof, nextMS)
+}
+
+const ManagedIntakeNonissueDetail = `{"portal_no_frame":true,"schema":1}`
+
+// RequeueUnwrittenIntake retains the gated issuer's exact pre-frame proof and
+// requeues that same head atomically. Callers hold the original destination
+// exclusion and must have acknowledged the issue without attempting a frame.
+func (s *ManagedStore) RequeueUnwrittenIntake(ctx context.Context, queued ManagedIntake, issued ManagedAttempt,
+	proof ManagedInputProof, nextMS int64,
+) (bool, error) {
+	if queued.Request == nil || queued.Request.plainLead(queued.Key) || issued.Claim == nil ||
+		proof.State != ManagedProofRefused || proof.RequestID != issued.Claim.RequestID || proof.TurnID != issued.Intent.TurnID ||
+		proof.Sequence != 0 || proof.Event != "" || string(proof.Detail) != ManagedIntakeNonissueDetail {
+		return false, ErrInvalid
+	}
+	return s.requeueUnwrittenIntake(ctx, queued, issued, proof, nextMS)
+}
+
+func (s *ManagedStore) requeueUnwrittenIntake(ctx context.Context, queued ManagedIntake, issued ManagedAttempt,
+	proof ManagedInputProof, nextMS int64,
+) (bool, error) {
+	if queued.State != ManagedIntakeQueued || !queued.Head || queued.Attempt < 0 || queued.Attempt == math.MaxInt64 ||
+		nextMS <= 0 || !issued.InputIssued || issued.Retired || issued.Validate(s.workspace) != nil ||
+		issued.InputProof.State != "" || !intakeMatchesAttempt(queued, issued, ManagedIntakeAttemptID(queued)) {
 		return false, ErrInvalid
 	}
 	before, err := encodeManaged(issued)
@@ -171,10 +198,7 @@ func (s *ManagedStore) RequeueUnwrittenIntakeDirect(ctx context.Context, queued 
 		return false, err
 	}
 	proved := issued
-	proved.InputProof = ManagedInputProof{
-		State: ManagedProofRefused, RequestID: issued.Claim.RequestID,
-		Detail: json.RawMessage(`{"diagnostic":"` + ManagedDirectNonissueDiagnostic + `","schema":1}`),
-	}
+	proved.InputProof = proof
 	body, err := encodeManaged(proved)
 	if err != nil {
 		return false, err
