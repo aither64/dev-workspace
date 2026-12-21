@@ -216,6 +216,19 @@ func (s *snajpagentArchiveCommandScope) archiveSampleError(err, fallback error) 
 	return errSnajpagentArchiveProtectedHistory
 }
 
+func snajpagentArchiveServeOptions(options snajpagentArchiveOptions) serveOptions {
+	serve := serveOptions{workspace: options.workspace, workspaceName: options.workspaceName,
+		userStateRoot: options.stateRoot, packageRoot: options.packageRoot, registrationMarker: options.registry,
+		hostProfile: options.hostProfile, transitionLock: options.transitionLock, authorityDir: options.authorityDir,
+		pairedCommand: !options.worktree}
+	if options.worktree {
+		// Native tools keep their session HOME. Only installed pair link
+		// lookup uses the owner home already selected by the public CLI.
+		serve.servingLinksHome = os.Getenv("DEV_WORKSPACE_HOST_HOME")
+	}
+	return serve
+}
+
 func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagentArchiveCommandScope, error) {
 	started := time.Now()
 	transition := os.NewFile(uintptr(options.transitionFD), "snajpagent archive transition")
@@ -269,10 +282,7 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 		options.hasProfileIdentity && profileIdentity != options.profileIdentity {
 		return fail()
 	}
-	serve := serveOptions{workspace: options.workspace, workspaceName: options.workspaceName,
-		userStateRoot: options.stateRoot, packageRoot: options.packageRoot, registrationMarker: options.registry,
-		hostProfile: options.hostProfile, transitionLock: options.transitionLock, authorityDir: options.authorityDir,
-		pairedCommand: !options.worktree}
+	serve := snajpagentArchiveServeOptions(options)
 	selection, err := selectSnajpagentLifecycleCommand(serve, executable)
 	if err != nil || selection != nil && !options.hasProfileIdentity {
 		return fail()

@@ -41,13 +41,23 @@ func openPortalServingSelection(options serveOptions, allowServeOnly bool) (*por
 	if err != nil {
 		return nil, err
 	}
+	if err := bindPortalServingLinks(options, selection); err != nil {
+		return nil, err
+	}
+	return selection, nil
+}
+
+func bindPortalServingLinks(options serveOptions, selection *portalServingSelection) error {
 	profile, err := readCommunicationProfileIdentity(options.hostProfile)
 	if err != nil {
-		return nil, errPortalServingSelection
+		return errPortalServingSelection
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || !canonicalAbsolutePath(home) {
-		return nil, errPortalServingSelection
+	home := options.servingLinksHome
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if !canonicalAbsolutePath(home) {
+		return errPortalServingSelection
 	}
 	name := "workspace-portal@" + options.workspaceName + ".service"
 	unitLink := filepath.Join(home, ".config/systemd/user", name)
@@ -65,10 +75,7 @@ func openPortalServingSelection(options serveOptions, allowServeOnly bool) (*por
 		}
 		return nil
 	}
-	if err := selection.check(); err != nil {
-		return nil, err
-	}
-	return selection, nil
+	return selection.check()
 }
 
 // The host checks the profile and unit separately before changing the link.

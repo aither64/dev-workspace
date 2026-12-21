@@ -4092,32 +4092,10 @@ module DevSession
 
         fresh_checkout = !path_exists?(path)
         if !fresh_checkout
-          common_dir = validate_worktree_path!(slug, { name:, path: })
-          unless File.realpath(common_dir) == File.realpath(repo)
-            raise Error, "worktree belongs to a different repository: #{path}"
-          end
-          current_branch = git_capture([
-            'git', '-C', path, 'symbolic-ref', '--quiet', '--short', 'HEAD'
-          ]).strip
-          raise Error, "worktree uses unexpected branch #{current_branch.inspect}: #{path}" unless current_branch == branch
+          verify_worktree_attachment!(slug, name, path, repo, branch, expected_head: registered ? nil : base_sha)
+        end
 
-          unless registered
-            head_sha = git_capture(['git', '-C', path, 'rev-parse', 'HEAD']).strip
-            unless base_sha.nil? || head_sha == base_sha
-              raise Error, "unregistered worktree has advanced from its recoverable base: #{path}"
-            end
-            update_portal_repository(
-              slug,
-              name:,
-              project:,
-              github:,
-              branch:,
-              base_sha:,
-              default_branch:,
-              managed:
-            )
-          end
-        else
+        unless registered || managed
           update_portal_repository(
             slug,
             name:,
@@ -4125,10 +4103,11 @@ module DevSession
             github:,
             branch:,
             base_sha:,
-            default_branch:,
-            managed:
-          ) unless registered
+            default_branch:
+          )
+        end
 
+        if fresh_checkout
           verify_snajpagent_worktree!(slug, managed) if managed
           if branch_exists?(repo, branch)
             @command_runner.run(['git', "--git-dir=#{repo}", 'worktree', 'add', *('workspace' == project ? ['--no-checkout'] : []), path, branch])
@@ -4150,10 +4129,38 @@ module DevSession
         if project == 'workspace'
           WorkspaceSourceCheckout.configure(path, ->(argv, **options) { @command_runner.capture(argv, **options) }, initialize_index: fresh_checkout)
         end
-        sync_worktree_repositories(slug, pi:, managed:)
+        if managed
+          if fresh_checkout
+            verify_worktree_attachment!(slug, name, path, repo, branch, expected_head: registered ? nil : base_sha)
+          end
+          if registered
+            verify_snajpagent_worktree!(slug, managed) if fresh_checkout
+          else
+            # Publish only this attachment after Git and the final admission
+            # check. An interrupted attempt can reattach the same checkout.
+            update_portal_repository(slug, name:, project:, github:, branch:, base_sha:, default_branch:, managed:)
+          end
+        else
+          sync_worktree_repositories(slug, pi:)
+        end
         @out.puts path
       end
     end
+
+    def verify_worktree_attachment!(slug, name, path, repo, branch, expected_head:)
+      common_dir = validate_worktree_path!(slug, { name:, path: })
+      unless File.realpath(common_dir) == File.realpath(repo)
+        raise Error, "worktree belongs to a different repository: #{path}"
+      end
+      ref = git_capture(['git', '-C', path, 'symbolic-ref', '--quiet', 'HEAD']).strip
+      unless ref == "refs/heads/#{branch}"
+        raise Error, "worktree uses unexpected branch #{ref.delete_prefix('refs/heads/').inspect}: #{path}"
+      end
+      if expected_head && git_capture(['git', '-C', path, 'rev-parse', 'HEAD']).strip != expected_head
+        raise Error, "unregistered worktree has advanced from its recoverable base: #{path}"
+      end
+    end
+    private :verify_worktree_attachment!
 
     def worktree_capture_comparison(input, name, as_is:, base:, head:)
       slug = lookup_slug(input, as_is:)
@@ -4325,11 +4332,31 @@ module DevSession
                    '--host-profile', invocation.profile, '--transition-lock', invocation.path,
                    '--authority-dir', @authority_dir, '--slug', slug,
                    '--transition-fd', invocation.file.fileno.to_s, '--runtime-fd', file.fileno.to_s, *profile_proof, '--', *options]
-        @command_runner.capture(command, pass_fds: [invocation.file, file]).first
+        stdout, stderr, status = @command_runner.capture(command, allow_failure: true, pass_fds: [invocation.file, file])
       rescue Error, SystemCallError, IOError
-        # A child error may contain the private proof arguments or its output.
         raise Error, 'Could not verify the managed session for this worktree command.', cause: nil
       end
+      return stdout if status.success?
+
+      # Only fixed repository errors are safe to show. The private command
+      # arguments, Git diagnostics and raw helper output stay out of the CLI.
+      detail = stderr.strip.delete_prefix('workspace-portal: ')
+      if action != 'check'
+        case detail
+        when 'repository is not registered in this session',
+             'explicit comparison requires full commit IDs and the registered head',
+             'comparison base commit is unavailable',
+             'comparison base is not an ancestor of its head',
+             'comparison base and head are identical',
+             'a different comparison is already saved for this head',
+             'repository head changed during comparison capture; retry',
+             'repository changed during review-base selection; retry'
+          raise Error, detail
+        when /\A(review base commit is unavailable locally|review base is not an ancestor of the current head)(?::[^\r\n]*)?\z/
+          raise Error, Regexp.last_match(1)
+        end
+      end
+      raise Error, 'Could not verify the managed session for this worktree command.'
     end
 
     def write_worktree_portal_manifest(slug, manifest, managed)

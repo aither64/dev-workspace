@@ -59,7 +59,8 @@ class WorkspaceHostTest < Minitest::Test
         selected = %w[--host-profile --expected-host-generation --authority-dir].map do |flag|
           ARGV.fetch(ARGV.index(flag) + 1)
         end
-        puts JSON.generate([ENV.fetch('DEV_WORKSPACES_CONFIG'), ENV.fetch('HOME'), *selected, ARGV.drop(ARGV.index('--') + 1)])
+        puts JSON.generate([ENV.fetch('DEV_WORKSPACES_CONFIG'), ENV.fetch('HOME'),
+                           ENV.fetch('DEV_WORKSPACE_HOST_HOME'), *selected, ARGV.drop(ARGV.index('--') + 1)])
       RUBY
       environment = {
         'PATH' => "#{tools}:#{owner_home}/bin:#{ENV.fetch('PATH')}",
@@ -73,7 +74,7 @@ class WorkspaceHostTest < Minitest::Test
           chdir: paths.fetch(:workspace), unsetenv_others: true)
         assert(status.success?, error)
         authority = File.join(env.fetch('XDG_RUNTIME_DIR'), 'dev-workspaces/fixture/authority')
-        assert_equal([registry, env.fetch('HOME'), File.join(state, 'profile'), runtime, authority, argv], JSON.parse(output))
+        assert_equal([registry, env.fetch('HOME'), owner_home, File.join(state, 'profile'), runtime, authority, argv], JSON.parse(output))
       end
     end
   end
