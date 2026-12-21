@@ -145,6 +145,10 @@ func installedPortalOperatorConnection(options serveOptions) func(context.Contex
 	ordinary := func(peer operatorPeer) bool {
 		return (selection == nil || selection.check() == nil) && allow(peer)
 	}
+	var rosterPeer func(net.Conn) func(context.Context, portalweb.CommunicationLeadOrigin) error
+	if selection != nil {
+		rosterPeer = communicationLeadConnection(executable, uint32(os.Geteuid()), selection.check)
+	}
 	var own func(operatorPeer) bool
 	var reportPeer func(net.Conn) func(context.Context, portalweb.CommunicationLeadOrigin) error
 	if selection != nil && selection.hasSeparatePrimary() && selection.freshManagedNew {
@@ -172,6 +176,11 @@ func installedPortalOperatorConnection(options serveOptions) func(context.Contex
 		if reportPeer != nil {
 			if verify := reportPeer(conn); verify != nil {
 				return portalweb.WithCommunicationLeadPeer(ctx, verify)
+			}
+		}
+		if rosterPeer != nil {
+			if verify := rosterPeer(conn); verify != nil {
+				return portalweb.WithManagedTeamRosterPeer(ctx, verify)
 			}
 		}
 		return ctx

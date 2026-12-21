@@ -52,7 +52,25 @@ func TestCommunicationLeadAncestry(t *testing.T) {
 	if !communicationLeadAncestry(peer, origin) {
 		t.Fatal("live parent ancestry was not recognized")
 	}
+	sibling := exec.CommandContext(t.Context(), executable, "-test.run=^TestCommunicationLeadAncestry$")
+	sibling.Env = child.Env
+	otherInput, err := sibling.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sibling.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = otherInput.Close()
+		_ = sibling.Wait()
+	})
+	other, err := readCommunicationProcess(sibling.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, denied := range map[string]portalweb.CommunicationLeadOrigin{
+		"sibling":       {PID: sibling.Process.Pid, BootID: origin.BootID, StartTicks: other.start, Cgroup: origin.Cgroup},
 		"same PID":      {PID: child.Process.Pid, BootID: origin.BootID, StartTicks: origin.StartTicks, Cgroup: origin.Cgroup},
 		"wrong birth":   {PID: origin.PID, BootID: origin.BootID, StartTicks: origin.StartTicks + 1, Cgroup: origin.Cgroup},
 		"wrong boot":    {PID: origin.PID, BootID: "different", StartTicks: origin.StartTicks, Cgroup: origin.Cgroup},

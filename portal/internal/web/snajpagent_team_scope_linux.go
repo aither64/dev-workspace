@@ -71,6 +71,7 @@ type SnajpagentTeamConfig struct {
 	CheckGoalPolicy         func(context.Context) error
 	CheckDirectProviderMenu func(context.Context) error
 	IRCWatchPaths           []string
+	requireSavedFullRoster  bool
 	// CheckIRCRoomWatch can only withdraw an armed Full Room. It does not
 	// establish the transition lock ownership required by Check.
 	CheckIRCRoomWatch func(context.Context, *os.File) error
@@ -257,8 +258,14 @@ func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamCon
 		}
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
+	var qualifyReceipt func(snajpagentCreationReceipt) bool
+	if config.requireSavedFullRoster {
+		qualifyReceipt = func(receipt snajpagentCreationReceipt) bool {
+			return operation.Roster != nil && matchesSnajpagentFullLifecycleRoster(receipt, *operation.Roster)
+		}
+	}
 	startup := snajpagentForkPeerStartup{roster: operation.Roster, address: startupAddress, addID: addID}
-	operation.Custody, err = openSnajpagentLeadCustodyForStartup(ctx, scope, binding, operation.admit, false, verifyTeam, nil, startup)
+	operation.Custody, err = openSnajpagentLeadCustodyForStartup(ctx, scope, binding, operation.admit, false, verifyTeam, qualifyReceipt, startup)
 	if err != nil {
 		return nil, err
 	}

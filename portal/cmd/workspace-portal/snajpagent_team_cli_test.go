@@ -25,7 +25,7 @@ func TestInstalledSnajpagentTeamCLI(t *testing.T) {
 			{Address: "implementer0", State: "ready", Incarnation: "member", NativeID: "peer"},
 		},
 	}
-	const roster = `{"roster":{"members":[{"address":"implementer0","state":"ready"}]}}`
+	const roster = `{"roster":{"members":[{"address":"implementer0","role":"implementer","purpose":"implementation","access":"workspace_write","state":"ready"}]}}`
 	const conflict = `{"error":"Team roster is unavailable."}`
 	const unknown = "Team request returned HTTP 409. Keep the same message ID."
 	for _, test := range []struct {
@@ -34,7 +34,8 @@ func TestInstalledSnajpagentTeamCLI(t *testing.T) {
 	}{
 		{"list", "list", roster, "", http.StatusOK},
 		{"classic assignment", "assign", `{"code":"team_native_irc_required"}`, "Team request returned HTTP 422. Keep the same message ID.", http.StatusUnprocessableEntity},
-		{"held roster", "assign", conflict, unknown, http.StatusConflict},
+		{"held list", "list", conflict, unknown, http.StatusConflict},
+		{"held assignment", "assign", conflict, unknown, http.StatusConflict},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir, err := os.MkdirTemp("", "team-cli-")
@@ -61,8 +62,9 @@ func TestInstalledSnajpagentTeamCLI(t *testing.T) {
 					r.Header.Get(portalweb.SnajpagentTeamScopeHeader) != portalweb.SnajpagentTeamScopeKey(binding):
 					err = errors.New("request missed the scoped operator route")
 				case test.command == "list":
-					if r.Method != http.MethodGet {
-						err = errors.New("list did not use GET")
+					if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.ContentLength != 0 ||
+						len(r.TransferEncoding) != 0 || r.Body != http.NoBody {
+						err = errors.New("list did not use the original bodyless GET")
 					}
 				default:
 					var body map[string]any

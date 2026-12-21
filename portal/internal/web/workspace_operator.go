@@ -72,6 +72,19 @@ func communicationLeadPeer(ctx context.Context) communicationLeadProof {
 	return verify
 }
 
+type managedTeamRosterPeerKey struct{}
+
+// WithManagedTeamRosterPeer binds proof from the selected runtime helper.
+// Only the saved roster GET can use it.
+func WithManagedTeamRosterPeer(ctx context.Context, verify func(context.Context, CommunicationLeadOrigin) error) context.Context {
+	return context.WithValue(ctx, managedTeamRosterPeerKey{}, communicationLeadProof(verify))
+}
+
+func managedTeamRosterPeer(ctx context.Context) communicationLeadProof {
+	verify, _ := ctx.Value(managedTeamRosterPeerKey{}).(communicationLeadProof)
+	return verify
+}
+
 // Only the authenticated HTTP router supplies Settings intent. The direct
 // operator and native CLI connections must carry explicit approval evidence.
 func WithCommunicationSettings(ctx context.Context) context.Context {

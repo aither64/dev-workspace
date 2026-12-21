@@ -685,6 +685,13 @@ access, model settings and state. Omit `--compact` for full instructions,
 presets and history. Check capacity with the owner before assigning more
 work. A ready member can still be busy.
 
+In a managed Snajpagent Full Team, the running lead can use its command
+tool to run `dev-session team list <session> --as-is --compact` for its
+own session. With or without `--compact`, the lead sees only each member’s
+address, role, purpose, saved access and initialization state. A member
+can be ready and still be busy. Check availability before assigning work
+and use native IRC to see who has joined the team room.
+
 With or without a goal, use `report_to_lead` immediately for blockers,
 conflicts and decisions that require the lead. Always send a concise final
 result, even if the lead is busy. Include what changed, the revision or

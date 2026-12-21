@@ -127,12 +127,26 @@ func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summa
 		http.NotFound(w, r)
 		return true
 	}
-	config := s.snajpagentTeamRequestConfig(r, summary.Slug)
 	expected := SnajpagentTeamScopeKey(binding)
 	values := r.Header.Values(SnajpagentTeamScopeHeader)
 	if expected == "" || len(values) != 1 || values[0] != expected {
 		http.NotFound(w, r)
 		return true
+	}
+	peer := managedTeamRosterPeer(r.Context())
+	managedRead := r.Method == http.MethodGet && peer != nil
+	var config SnajpagentTeamConfig
+	if managedRead {
+		origins := r.Header.Values("Origin")
+		if r.URL.EscapedPath() != "/api/sessions/"+summary.Slug+"/team" || len(origins) != 1 ||
+			origins[0] != s.config.BaseURL || !s.snajpagentHistoryIngress(r) || !snajpagentPrivateHTTP1(r) {
+			http.NotFound(w, r)
+			return true
+		}
+		config = s.snajpagentTeamConfig(summary.Slug)
+		config.requireSavedFullRoster = true
+	} else {
+		config = s.snajpagentTeamRequestConfig(r, summary.Slug)
 	}
 	if check := config.Check; check != nil {
 		config.Check = func(ctx context.Context, transition *os.File, write bool) error {
@@ -149,6 +163,10 @@ func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summa
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
+	if managedRead {
+		s.serveManagedSnajpagentRoster(ctx, w, config, peer)
+		return true
+	}
 	if request.IRC != nil {
 		if err := s.snajpagentIRCAction(ctx, w, config, request); err != nil {
 			s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
@@ -233,6 +251,58 @@ func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summa
 	}
 	s.publishSnajpagentTeamJSON(ctx, w, payload)
 	return true
+}
+
+func (s *Server) serveManagedSnajpagentRoster(ctx context.Context, w http.ResponseWriter, config SnajpagentTeamConfig, peer communicationLeadProof) {
+	held := func() {
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
+	}
+	operation, err := OpenSnajpagentTeamScope(ctx, config, false, false, "", nil)
+	if err != nil {
+		held()
+		return
+	}
+	defer operation.Close(ctx)
+	lead := operation.Custody
+	if lead.Spec.Worker.HostContextSHA256 == "" {
+		held()
+		return
+	}
+	group, err := verifySnajpagentHistoryOwner(ctx, s.snajpagentHistory.services.protected.host, lead)
+	if err != nil {
+		held()
+		return
+	}
+	origin := CommunicationLeadOrigin{PID: int(lead.Owner.PID), StartTicks: lead.Owner.StartTicks,
+		BootID: lead.Owner.BootID, Cgroup: group}
+	check := func(ctx context.Context) error {
+		if err := operation.Check(ctx); err != nil {
+			return err
+		}
+		return peer(ctx, origin)
+	}
+	if check(ctx) != nil {
+		held()
+		return
+	}
+
+	type memberView struct {
+		Address string `json:"address"`
+		Role    string `json:"role"`
+		Purpose string `json:"purpose"`
+		Access  string `json:"access"`
+		State   string `json:"state"`
+	}
+	members := make([]memberView, 0, len(operation.Roster.Members))
+	for _, member := range operation.Roster.Members {
+		selection := member.Selection
+		// The receipt and binding join above requires every saved Ready.
+		members = append(members, memberView{
+			Address: selection.Address, Role: selection.Role, Purpose: selection.Purpose,
+			Access: selection.Access, State: "ready",
+		})
+	}
+	s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"roster": map[string]any{"members": members}}, check)
 }
 
 func (s *Server) addSnajpagentTeamMember(ctx context.Context, op *SnajpagentTeamScope, request teamRequestBody) error {
