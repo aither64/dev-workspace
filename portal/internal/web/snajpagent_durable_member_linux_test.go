@@ -96,6 +96,15 @@ func TestSnajpagentDurableMemberJoinedBrowser(t *testing.T) {
 	}
 }
 
+func TestSnajpagentDurableLeadBrowserContinuity(t *testing.T) {
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		t.Skip("set PORTAL_BROWSER_TEST=1 to mount the joined lead inbox")
+	}
+	for _, mode := range []string{"lead-capability", "lead-renewal", "lead-replacement", "lead-replacement-recent", "lead-damaged", "lead-denied"} {
+		t.Run(mode, func(t *testing.T) { testSnajpagentDurableMemberSend(t, false, mode, "") })
+	}
+}
+
 func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto string) {
 	t.Helper()
 	savedH := veto == "saved_h"
@@ -288,7 +297,8 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 	})
 
 	if browser != "" {
-		installed.DurableMemberSend = browser != "legacy"
+		leadBrowser := strings.HasPrefix(browser, "lead-")
+		installed.DurableMemberSend = !leadBrowser && browser != "legacy"
 		web := httptest.NewUnstartedServer(nil)
 		s.config.BaseURL = "https://" + web.Listener.Addr().String()
 		s.trustedOrigins = []string{s.config.BaseURL}
@@ -310,6 +320,10 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 			// readers legitimately observe their own fixture owner.
 			traffic.Lock()
 			defer traffic.Unlock()
+			if browser == "lead-capability" && r.Method == http.MethodGet && r.URL.Path == "/"+scope.Slug+"/" &&
+				r.Header.Get("X-Fixture-Enable-Member") == "1" {
+				installed.DurableMemberSend = true
+			}
 			if strings.Contains(r.URL.Path, "/deliveries") {
 				inspects, members, rooms, enrollments := host.inspects, host.members, host.rooms, enrollmentOpens
 				defer func() {
@@ -330,6 +344,26 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 		}
 		t.Log(strings.TrimSpace(string(output)))
 		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+			if leadBrowser {
+				ref := f.audience.handle.Conversation
+				key := inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: ref.Member,
+					Conversation: ref.Incarnation, ID: "01234567-89ab-4cde-8f00-0123456789ab"}
+				original, err := store.LoadIntake(ctx, key)
+				if err != nil || original.State != inputdelivery.ManagedIntakeQueued || !original.Head || original.Attempt != 0 {
+					t.Fatalf("the real first admission changed: %s %v", original.State, err)
+				}
+				key.ID = "01234567-89ab-4cde-8f00-0123456789ac"
+				next, err := store.LoadIntake(ctx, key)
+				if browser == "lead-capability" || browser == "lead-renewal" {
+					if err != nil || next.State != inputdelivery.ManagedIntakeQueued || next.Head || next.Attempt != 0 ||
+						next.Sequence <= original.Sequence || next.Destination != original.Destination {
+						t.Fatalf("same-owner follower did not preserve the real FIFO: %s %v", next.State, err)
+					}
+				} else if !errors.Is(err, inputdelivery.ErrNotFound) {
+					t.Fatal("scripted replacement wrote to the old real inbox")
+				}
+				return nil
+			}
 			for i, member := range roster.Members[:2] {
 				key := inputdelivery.ManagedIntakeKey{Session: roster.Scope(), Member: member.Selection.Address,
 					Conversation: member.Incarnation, ID: "01234567-89ab-4cde-8f00-0123456789ab"}

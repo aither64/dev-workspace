@@ -1629,7 +1629,21 @@ func TestSnajpagentProtectedDirectHTTPRecoversAcrossResume(t *testing.T) {
 	f.config.HostProfile, f.config.PackageRoot = profile, app
 	f.server.config.HostProfile, f.server.config.PackageRoot = profile, app
 	f.server.hostProfile = profileIdentity
+	landingKeys := func() (string, string) {
+		t.Helper()
+		w := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+		attribute := func(prefix string) string {
+			_, tail, found := strings.Cut(w.Body.String(), prefix)
+			value, _, end := strings.Cut(tail, `"`)
+			if !found || !end || !messageDigestPattern.MatchString(value) {
+				t.Fatal("the admitted landing lacks its expected proof")
+			}
+			return value
+		}
+		return attribute(`<meta name="protected-conversation-binding" content="`), attribute(`data-protected-direct-key="`)
+	}
 	scope := f.directLanding(t)
+	originalOwner, directKey := landingKeys()
 	frontier := f.newestFrontier(t, scope)
 	wire := f.directFixture(directHTTPText)
 	f.peer = func(w *initialInputWirePeer) error {
@@ -1704,7 +1718,9 @@ func TestSnajpagentProtectedDirectHTTPRecoversAcrossResume(t *testing.T) {
 	// supervisor Inspect is needed to recover the old terminal Send.
 	f.server.snajpagentHistory.services.protected.host = peer
 	currentScope := f.directLanding(t)
-	if currentScope == scope || f.grant.audience.handle.Generation != current.Owner.InstanceID {
+	successorOwner, successorDirectKey := landingKeys()
+	if currentScope == scope || f.grant.audience.handle.Generation != current.Owner.InstanceID ||
+		successorOwner == originalOwner || successorDirectKey != directKey {
 		t.Fatal("the mounted route kept the previous writer grant")
 	}
 	f.send.Store(false)
