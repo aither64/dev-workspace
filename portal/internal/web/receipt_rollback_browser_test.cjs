@@ -38,8 +38,12 @@ async function continuingRecovery(browser) {
       return route.continue();
     });
     await page.route(url => url.pathname.endsWith("/message"), async route => {
-      const data = route.request().postDataJSON();
-      const condition = route.request().headers()["x-workspace-worker-condition"];
+      const request = route.request();
+      const data = request.postDataJSON();
+      const condition = request.headers()["x-workspace-worker-condition"];
+      const guarded = new URL(request.url()).pathname === "/codex/conversations/example/message";
+      assert.equal(request.method(), "POST");
+      assert.equal(guarded, condition !== undefined, "only the guarded route can check delivery");
       posts.push({data, condition});
       if (posts.length === 1) {
         const response = await route.fetch();
