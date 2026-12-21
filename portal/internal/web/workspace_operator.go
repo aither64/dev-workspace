@@ -48,3 +48,37 @@ func (peer managedNewCLIPeer) check(ctx context.Context, app string) error {
 	}
 	return ctx.Err()
 }
+
+type communicationLeadPeerKey struct{}
+type communicationSettingsKey struct{}
+
+// CommunicationLeadOrigin comes from admitted Team custody. The transport
+// verifier compares it with the original connected peer and its ancestors.
+type CommunicationLeadOrigin struct {
+	PID        int
+	StartTicks uint64
+	BootID     string
+	Cgroup     string
+}
+
+type communicationLeadProof func(context.Context, CommunicationLeadOrigin) error
+
+func WithCommunicationLeadPeer(ctx context.Context, verify func(context.Context, CommunicationLeadOrigin) error) context.Context {
+	return context.WithValue(ctx, communicationLeadPeerKey{}, communicationLeadProof(verify))
+}
+
+func communicationLeadPeer(ctx context.Context) communicationLeadProof {
+	verify, _ := ctx.Value(communicationLeadPeerKey{}).(communicationLeadProof)
+	return verify
+}
+
+// Only the authenticated HTTP router supplies Settings intent. The direct
+// operator and native CLI connections must carry explicit approval evidence.
+func WithCommunicationSettings(ctx context.Context) context.Context {
+	return context.WithValue(ctx, communicationSettingsKey{}, true)
+}
+
+func communicationSettings(ctx context.Context) bool {
+	settings, _ := ctx.Value(communicationSettingsKey{}).(bool)
+	return settings
+}

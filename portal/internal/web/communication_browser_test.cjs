@@ -7,14 +7,37 @@ const {chromium, firefox, expect} = require("@playwright/test");
     try {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       const mutations = [], errors = [];
-      let grants = [];
+      let grants = [], reportSettings = false, lostReportApproval = false;
+      const reportPairs = [];
+      const beforeReplacement = "a".repeat(64), afterReplacement = "b".repeat(64);
+      let reportPair = beforeReplacement;
       page.on("pageerror", error => errors.push(error.message));
       await page.route("**/api/sessions/example/communication", async route => {
         const request = route.request();
         if (request.method() === "POST") {
           const body = request.postDataJSON(); mutations.push(body);
-          if (body.action === "allow") grants = [{id: "grant", a: {slug: "example"}, b: {slug: "peer"}, approvedBy: "example", approval: "User approved this pair in the portal"}];
-          else {
+          if (body.action === "allow" && reportSettings) {
+            assert.equal(body.peer, "full-report");
+            assert.match(body.messageId, /^[0-9a-f-]{36}$/);
+            const shown = request.headers()["x-workspace-communication-report-pair"];
+            reportPairs.push(shown);
+            if (shown !== reportPair) {
+              await route.fulfill({status: 409, json: {code: "report_selection_changed",
+                error: "The selected sessions changed. Select the other session again."}});
+              return;
+            }
+            if (!lostReportApproval) {
+              lostReportApproval = true;
+              await route.abort("connectionreset");
+              return;
+            }
+            grants.push({id: "report-grant", a: {slug: "example"}, b: {backend: "snajpagent", session: {slug: "full-report"}},
+              approvedBy: "example", approval: `settings/${body.messageId}: User approved this pair in the portal from example`,
+              reportDirection: "receive"});
+          } else if (body.action === "allow") {
+            assert.equal(request.headers()["x-workspace-communication-report-pair"], undefined);
+            grants = [{id: "grant", a: {slug: "example"}, b: {slug: "peer"}, approvedBy: "example", approval: "User approved this pair in the portal"}];
+          } else {
             const grant = grants.find(grant => grant.id === body.grantId);
             assert(grant, "withdrawal must name the selected grant");
             grant.revokedAt = "2026-10-28T12:00:00Z";
@@ -22,7 +45,10 @@ const {chromium, firefox, expect} = require("@playwright/test");
             delete grant.disconnectPending;
           }
         }
-        await route.fulfill({json: {candidates: ["peer"], grants, messages: [
+        await route.fulfill({json: {
+          candidates: reportSettings ? ["peer", "full-report"] : ["peer"],
+          reportCandidates: reportSettings ? ["full-report"] : [],
+          reportSelections: reportSettings ? {"full-report": {scope: reportPair, direction: "receive"}} : {}, grants, messages: [
           {id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", from: {slug: "peer", thread: "peer-thread"}, to: {slug: "example", thread: "thread-1"}, status: "delivered", createdAt: "2026-10-28T12:00:00Z", text: 'Shared session result <img src=x onerror="window.peerExecuted=true">', html: '<p>Shared <strong>session</strong> result &lt;img src=x&gt;</p>'},
           {id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", from: {slug: "example", thread: "thread-1"}, to: {slug: "peer", thread: "peer-thread"}, status: "delivered", createdAt: "2026-10-28T12:01:00Z", text: "Outbound CLI message", html: "<p><strong>Outbound</strong> CLI message</p>"},
         ]}});
@@ -81,6 +107,8 @@ const {chromium, firefox, expect} = require("@playwright/test");
       const panel = page.locator("#communication");
       await expect(panel).toContainText("No sessions have permission");
       await panel.locator("select").selectOption("peer");
+      await expect(panel.locator("[data-communication-default-route]")).toBeVisible();
+      await expect(panel.locator("[data-communication-report-route]")).toBeHidden();
       await panel.locator("[data-communication-allow]").click();
       await expect(panel).toContainText("Communication allowed in both directions");
       await panel.getByRole("button", {name: "Revoke access"}).click();
@@ -107,6 +135,70 @@ const {chromium, firefox, expect} = require("@playwright/test");
       await expect(panel.getByRole("button", {name: "Retry disconnect"})).toHaveCount(0);
       await expect(panel.getByRole("button", {name: "Revoke access"})).toHaveCount(1);
       assert.deepEqual(mutations.at(-1), {action: "revoke", peer: "peer", grantId: "grant"});
+      reportSettings = true;
+      grants = [{id: "historic", a: {slug: "example"}, b: {backend: "snajpagent", session: {slug: "full-report"}},
+        approvedBy: "example", approval: "Earlier fixture approval", reportDirection: "historical"}];
+      await page.reload();
+      await expect(panel).toContainText("This approval remains in history. Reports require a current approval.");
+      const selector = panel.locator("select");
+      await selector.selectOption("full-report");
+      const allow = panel.locator("[data-communication-allow]");
+      const route = panel.locator("[data-communication-report-route]");
+      await expect(route).toHaveText("The Snajpagent Full lead in full-report can send reports to the Codex lead in example. The Codex lead can’t reply.");
+      await expect(panel.locator("[data-communication-default-route]")).toBeHidden();
+      // The session changed after showing the pair but before the user's click.
+      reportPair = afterReplacement;
+      await allow.click();
+      await expect(panel.locator("[data-communication-warning]")).toHaveText("The selected sessions changed. Select the other session again.");
+      await expect(selector).toHaveValue("");
+      await expect(route).toBeHidden();
+      assert.deepEqual(reportPairs, [beforeReplacement]);
+      assert.equal(grants.length, 1, "replacement must not inherit the click");
+      await selector.selectOption("full-report");
+      await expect(route).toBeVisible();
+      await allow.click();
+      await expect.poll(() => reportPairs.length).toBe(2);
+      await expect(panel.locator("[data-communication-warning]")).not.toHaveText("The selected sessions changed. Select the other session again.");
+      await expect(panel.locator("[data-communication-warning]")).toBeVisible();
+      await allow.click();
+      await expect(panel).toContainText("This lead can receive reports from the Snajpagent lead. Replies are unavailable.");
+      await expect(panel).not.toContainText("Both leads joined the IRC contact.");
+      assert.deepEqual(mutations.at(-1), mutations.at(-2), "retry must keep the original click ID");
+      assert.deepEqual(reportPairs, [beforeReplacement, afterReplacement, afterReplacement]);
+      assert.notEqual(mutations.at(-1).messageId, mutations.at(-3).messageId, "a new selection needs a new click ID");
+      const report = panel.locator(".panel").filter({hasText: "This lead can receive reports"});
+      await report.getByRole("button", {name: "Revoke access"}).click();
+      await expect(report).toHaveCount(0);
+      assert.deepEqual(mutations.at(-1), {action: "revoke", peer: "full-report", grantId: "report-grant"});
+      const full = await browser.newPage({ignoreHTTPSErrors: true});
+      let fullWrites = 0, fullScope = beforeReplacement;
+      full.on("pageerror", error => errors.push(error.message));
+      await full.route("**/codex/conversations/report-full/thread/page", mocked => mocked.fulfill({json: {
+        threadId: "2".repeat(32), status: "idle", entries: [], hasOlder: false,
+      }}));
+      await full.route("**/api/sessions/report-full/communication", async mocked => {
+        if (mocked.request().method() === "POST") fullWrites++;
+        await mocked.fulfill({json: {candidates: ["example"], grants: [], messages: [],
+          reportCandidates: ["example"], reportSelections: {example: {scope: fullScope, direction: "send"}}}});
+      });
+      await full.goto(process.argv[2] + "/report-full/");
+      await full.locator('[data-session-tab="settings"]').click();
+      await full.locator('[data-settings-tab="communication"]').click();
+      const fullPanel = full.locator("#communication");
+      const fullSelector = fullPanel.locator("select");
+      const fullRoute = fullPanel.locator("[data-communication-report-route]");
+      await expect(fullPanel).toBeVisible();
+      await fullSelector.selectOption("example");
+      await expect(fullRoute).toHaveText("The Snajpagent Full lead in report-full can send reports to the Codex lead in example. The Codex lead can’t reply.");
+      await expect(fullPanel.locator("[data-communication-default-route]")).toBeHidden();
+      // A fresh Settings read may replace the same slug while it is selected.
+      fullScope = afterReplacement;
+      await full.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await expect(fullSelector).toHaveValue("");
+      await expect(fullRoute).toBeHidden();
+      await expect(fullPanel.locator("[data-communication-warning]")).toHaveText("The selected sessions changed. Select the other session again.");
+      assert.equal(fullWrites, 0, "selection and refresh are read-only");
+      await full.close();
       assert.deepEqual(errors, []);
     } finally { await browser.close(); }
   }

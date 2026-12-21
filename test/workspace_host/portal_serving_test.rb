@@ -299,6 +299,7 @@ class WorkspaceHostTest < Minitest::Test
         assert_equal([runtime, primary], host.send(:dispatch_serving_packages, entry, command))
       end
       assert_viewer_service_and_lifecycle_dispatch(host, paths, runtime, web, entry)
+      assert_report_pair_dispatch(host, paths, runtime, web)
       assert_raises(DevWorkspaceHost::Error) do
         host.send(:dispatch_serving_packages, entry, 'archive', managed_lifecycle: true)
       end
@@ -534,6 +535,35 @@ class WorkspaceHostTest < Minitest::Test
     assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'archive') }
     File.symlink(before.last, paths.fetch(:cli))
     assert_equal(before, paths.values_at(:profile, :link, :cli).map { |path| File.readlink(path) })
+  end
+
+  private def assert_report_pair_dispatch(host, paths, runtime, viewer)
+    env = host.instance_variable_get(:@env)
+    prior_home = env['DEV_WORKSPACE_HOST_HOME']
+    owner_home = host.instance_variable_get(:@home)
+    env['DEV_WORKSPACE_HOST_HOME'] = owner_home
+    dispatch = []
+    host.define_singleton_method(:exec_with_workspace) do |_entry, command, *args, environment:|
+      dispatch.replace([command, args, environment])
+    end
+
+    [
+      %w[communication report-pair source --as-is --peer replacement],
+      %w[communication allow source --as-is --request-stdin]
+    ].each do |argv|
+      assert_equal(0, host.run('dev-session', ['--workspace', 'fixture', *argv]))
+      command, args, environment = dispatch
+      assert_equal(File.join(viewer, 'libexec/workspace-portal/dev-session'), command)
+      assert_equal(argv, args.drop(args.index('--') + 1))
+      assert_equal(runtime, args.fetch(args.index('--expected-host-generation') + 1))
+      assert_equal(paths.fetch(:profile), args.fetch(args.index('--host-profile') + 1))
+      assert_equal(owner_home, environment.fetch('DEV_WORKSPACE_HOST_HOME'))
+      assert_equal(host.instance_variable_get(:@config), environment.fetch('DEV_WORKSPACES_CONFIG'))
+    end
+    assert_equal(0, host.run('dev-session', %w[--workspace fixture communication list source --as-is]))
+    assert_equal(File.join(runtime, 'libexec/workspace-portal/dev-session'), dispatch.first)
+  ensure
+    prior_home.nil? ? env.delete('DEV_WORKSPACE_HOST_HOME') : env['DEV_WORKSPACE_HOST_HOME'] = prior_home
   end
 
   private def assert_snajpagent_start_dispatch(host, paths, runtime, web)

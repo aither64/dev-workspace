@@ -24,7 +24,7 @@ import (
 )
 
 func TestCommunicationForwardKeepsOwningScopeAndExactApproval(t *testing.T) {
-	for _, backend := range []string{"codex", "pi"} {
+	for _, backend := range []string{"codex", "pi", "snajpagent"} {
 		for _, outcome := range []string{"ready", "expired-parent", "redirect", "foreign-receipt", "oversized"} {
 			t.Run(backend+"/"+outcome, func(t *testing.T) {
 				ctx := context.Background()
@@ -70,6 +70,14 @@ func TestCommunicationForwardKeepsOwningScopeAndExactApproval(t *testing.T) {
 					}
 					caller = communication.EndpointRecord{Pi: &communication.PiEndpoint{Backend: "pi", Session: monitoroperation.PiSessionRecord{Workspace: workspace, Slug: b.Slug, Incarnation: b.SessionIncarnation}, LeadIncarnation: ref.Incarnation, NativeID: ref.NativeID}}
 					scope, generation = portalweb.PiConversationScope(ref), a.Generation
+				}
+				if backend == "snajpagent" {
+					nativeCaller = ""
+					caller = communication.EndpointRecord{Snajpagent: &communication.SnajpagentEndpoint{
+						Backend: "snajpagent", Session: monitoroperation.PiSessionRecord{Workspace: workspace, Slug: id.Slug, Incarnation: strings.Repeat("a", 64)},
+						LeadIncarnation: strings.Repeat("b", 64), NativeID: strings.Repeat("c", 32),
+					}}
+					scope = portalweb.PiConversationScope(caller.Conversation())
 				}
 				directory, err := os.Open(t.TempDir())
 				if err != nil {

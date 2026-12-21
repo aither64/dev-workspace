@@ -60,7 +60,7 @@ func (s Service) settleContactDisconnect(ctx context.Context, pending PiGrantRec
 }
 
 func IsSnajpagentLegacySend(caller, peer EndpointRecord, req Request) bool {
-	return (req.Action == "send" || req.Action == "reply") && (caller.Snajpagent != nil || peer.Snajpagent != nil)
+	return !IsFullCodexReportSend(caller, peer, req) && (req.Action == "send" || req.Action == "reply") && (caller.Snajpagent != nil || peer.Snajpagent != nil)
 }
 
 // ReadSnajpagentLegacySend serves only the exact old outcome. It takes no
@@ -68,6 +68,9 @@ func IsSnajpagentLegacySend(caller, peer EndpointRecord, req Request) bool {
 func (s Service) ReadSnajpagentLegacySend(ctx context.Context, caller, peer EndpointRecord, req Request) (EndpointView, error) {
 	if err := validateRequest(caller, req); err != nil {
 		return EndpointView{}, err
+	}
+	if req.GrantID != "" {
+		return EndpointView{}, piruntime.ErrScope
 	}
 	view, err := s.ReadEndpoint(ctx, caller)
 	if err != nil {
@@ -79,6 +82,11 @@ func (s Service) ReadSnajpagentLegacySend(ctx context.Context, caller, peer Endp
 		}
 		if !m.From.equal(caller) || !m.To.equal(peer) || m.Text != req.Message || m.ReplyTo != req.ReplyTo {
 			return EndpointView{}, errors.New("message ID was already used with different content")
+		}
+		for _, g := range view.Grants {
+			if g.ID == m.GrantID && g.FullCodexReport(s.Store.workspace) {
+				return EndpointView{}, piruntime.ErrScope
+			}
 		}
 		view.Messages = []PiMessageRecord{m}
 		return view, nil

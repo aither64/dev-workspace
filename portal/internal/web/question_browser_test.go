@@ -352,6 +352,16 @@ func TestQuestionBrowser(t *testing.T) {
 			return
 		}
 
+		if r.URL.Path == "/report-full/" {
+			server.render(w, "session", pageData{
+				Session:        &session.Summary{Manifest: session.Manifest{Slug: "report-full"}, Lifecycle: "active"},
+				SessionBackend: "snajpagent", ProtectedLead: true, ProtectedPaging: true, ProtectedNavigation: true,
+				ConversationScope: strings.Repeat("e", 64), ProtectedContinuity: strings.Repeat("d", 64),
+				CommunicationScope: "fixture-report-source", ProtectedSettingsModel: "fixture-model",
+			})
+			return
+		}
+
 		if r.URL.Path == "/fixture/presentation" {
 			transcript := codex.Transcript{ThreadID: "thread-1", Status: "idle", CollaborationMode: "default", Entries: []codex.TranscriptEntry{
 				{Kind: "userMessage", ItemID: "user", Text: "# User heading\n\n- item\n\n[Plan](" + filepath.Join(server.config.Workspace, "work", "example", "plan.md") + ":1)"},

@@ -258,6 +258,7 @@ module DevSession
         [--base SHA | --clear] [--json]
       dev-session artifact add <name-or-slug> <path> [--label TEXT] [--as-is]
         Deprecated: session files appear automatically in Files.
+      dev-session communication report-pair <session> --as-is --peer SLUG
       dev-session communication allow|revoke|list|send|reply|history <session> [--as-is]
         [--peer SLUG] [--grant-id ID] [--approval REFERENCE] [--message TEXT | --message-stdin]
         [--message-id ID] [--reply-to ID] [--json]
@@ -2619,7 +2620,7 @@ module DevSession
       end
     end
 
-    def communication(slug, request, expected_root: nil)
+    def communication(slug, request, expected_root: nil, approval_stdin: false)
       raise Error, 'workspace-portal is required for communication' unless @portal_command && !@portal_command.empty?
       if @env[ENV_MEMBER_ADDRESS] && !@env[ENV_MEMBER_ADDRESS].empty?
         raise Error, 'only leads can communicate with other sessions'
@@ -2631,10 +2632,29 @@ module DevSession
                  '--user-state-root', @workspace_state_root, '--authority-dir', @authority_dir,
                  '--socket', @codex_socket, '--session-slug', slug,
                  '--portal-socket', File.join(File.dirname(@codex_socket), 'portal.sock'), '--portal-origin', @portal_url]
+      command << '--approval-stdin' if approval_stdin
       expected_root ||= @env[ENV_EXPECTED_ROOT_THREAD_ID]
       command.concat(['--expected-root-thread-id', expected_root]) if expected_root
       invocation = @communication_invocation
       command.concat(invocation.arguments) if invocation
+      # The selected viewer's helper performs the paired and caller checks.
+      # Use the retained ordinary helper for existing host/native commands.
+      selected_report = request['action'] == 'report-pair' ||
+        request['action'] == 'allow' && request.key?('reportPair')
+      if !selected_report && request['action'] == 'send' && request['grantId'] &&
+         request['peer'].is_a?(String) && request['peer'].match?(SAFE_PART) && snajpagent_worktree_selected?(slug) &&
+         !snajpagent_worktree_selected?(request['peer']) &&
+         !WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, request['peer'])
+        selected_report = true
+      end
+      if invocation && selected_report
+        selected = DevSession.snajpagent_lifecycle_helper(invocation.package)
+        if selected != File.join(invocation.package, 'bin/workspace-portal')
+          command[0, @portal_command.length] = [selected]
+          command.concat(['--workspace-name', @env['DEV_WORKSPACE_NAME'].to_s,
+                          '--registry', @env['DEV_WORKSPACES_CONFIG'].to_s])
+        end
+      end
       output, = @command_runner.capture(command, input: JSON.generate(request), pass_fds: invocation ? [invocation.file] : [])
       output
     end
@@ -14646,8 +14666,21 @@ module DevSession
         raise Error, 'choose --message or --message-stdin' if request.key?('message')
         request['message'] = @input.read(MAX_MESSAGE_BYTES + 1)
       end
+      if request.key?('reportPair') &&
+         (action != 'allow' || !options[:json_stdin] || !request['reportPair'].is_a?(String) || !request['reportPair'].match?(/\A[0-9a-f]{64}\z/))
+        raise Error, 'The selected sessions changed. Select the other session again.'
+      end
+      if action == 'send' && request['grantId'] &&
+         (!request['messageId'] || !(options[:stdin] || options[:json_stdin]))
+        raise Error, 'Specify a stable message ID and pass the report through standard input.'
+      end
       request['messageId'] ||= SecureRandom.uuid if %w[send reply].include?(action)
-      @out.write(runner.communication(slug, request))
+      output = if action == 'allow' && options[:json_stdin]
+                 runner.communication(slug, request, approval_stdin: true)
+               else
+                 runner.communication(slug, request)
+               end
+      @out.write(output)
     rescue JSON::ParserError
       raise Error, 'invalid communication request'
     end

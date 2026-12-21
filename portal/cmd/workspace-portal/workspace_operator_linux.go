@@ -84,16 +84,21 @@ func workspaceOperatorConnection(allow func(operatorPeer) bool) func(context.Con
 }
 
 func operatorConnectionProof(conn net.Conn, allow func(operatorPeer) bool) func(context.Context) error {
+	_, verify := operatorConnectionPeerProof(conn, allow)
+	return verify
+}
+
+func operatorConnectionPeerProof(conn net.Conn, allow func(operatorPeer) bool) (operatorPeer, func(context.Context) error) {
 	unixConn, ok := conn.(*net.UnixConn)
 	if !ok {
-		return nil
+		return operatorPeer{}, nil
 	}
 	// The kernel peer is anchored across requests. Guarded effects recheck it.
 	peer, err := readOperatorPeer(unixConn, allow)
 	if err != nil {
-		return nil
+		return operatorPeer{}, nil
 	}
-	return func(ctx context.Context) error {
+	return peer, func(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -136,31 +141,41 @@ func installedPortalOperatorConnection(options serveOptions) func(context.Contex
 	if allow == nil {
 		return nil
 	}
-	if selection := options.serving; selection != nil {
-		ordinary := func(peer operatorPeer) bool {
-			return selection.check() == nil && allow(peer)
-		}
-		if !selection.hasSeparatePrimary() || !selection.freshManagedNew {
-			return workspaceOperatorConnection(ordinary)
-		}
-		own := portalOperatorPolicy(serving, serving, "", uint32(os.Geteuid()))
+	selection := options.serving
+	ordinary := func(peer operatorPeer) bool {
+		return (selection == nil || selection.check() == nil) && allow(peer)
+	}
+	var own func(operatorPeer) bool
+	var reportPeer func(net.Conn) func(context.Context, portalweb.CommunicationLeadOrigin) error
+	if selection != nil && selection.hasSeparatePrimary() && selection.freshManagedNew {
+		own = portalOperatorPolicy(serving, serving, "", uint32(os.Geteuid()))
 		if own == nil {
 			return nil
 		}
-		managedNew := func(peer operatorPeer) bool {
-			return selection.check() == nil && own(peer)
-		}
-		return func(ctx context.Context, conn net.Conn) context.Context {
-			if verify := operatorConnectionProof(conn, ordinary); verify != nil {
-				return portalweb.WithWorkspaceOperator(ctx, verify)
-			}
-			if verify := operatorConnectionProof(conn, managedNew); verify != nil {
-				return portalweb.WithManagedNewCLI(ctx, selection.primaryPackage(), verify)
+		reportPeer = communicationLeadConnection(serving, uint32(os.Geteuid()), selection.check)
+	}
+	return func(ctx context.Context, conn net.Conn) context.Context {
+		if peer, verify := operatorConnectionPeerProof(conn, ordinary); verify != nil {
+			ctx = portalweb.WithWorkspaceOperator(ctx, verify)
+			if peer.cgroup == router {
+				ctx = portalweb.WithCommunicationSettings(ctx)
 			}
 			return ctx
 		}
+		if own != nil {
+			if verify := operatorConnectionProof(conn, func(peer operatorPeer) bool {
+				return selection.check() == nil && own(peer)
+			}); verify != nil {
+				return portalweb.WithManagedNewCLI(ctx, selection.primaryPackage(), verify)
+			}
+		}
+		if reportPeer != nil {
+			if verify := reportPeer(conn); verify != nil {
+				return portalweb.WithCommunicationLeadPeer(ctx, verify)
+			}
+		}
+		return ctx
 	}
-	return workspaceOperatorConnection(allow)
 }
 
 func installedPortalGroup(group, workspace string) bool {
