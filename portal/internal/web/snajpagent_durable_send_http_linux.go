@@ -153,11 +153,23 @@ func (s *Server) resolveSnajpagentDurableMember(ctx context.Context, slug, addre
 	return op.target(member.destination.Handle, mutation), nil
 }
 
+// The member inbox follows the same execution custody as an individual
+// receipt. The scope is a browser binding, not request authorization.
+func snajpagentDurableMemberScope(handle agentbackend.ExecutionHandle, owner, receiptID, receiptSHA256, deletionEpoch string) string {
+	return inputdelivery.Digest([]any{"snajpagent-member-delivery-v2", handle, owner, receiptID, receiptSHA256, deletionEpoch})
+}
+
 func (op *snajpagentDurableSendRequest) target(handle agentbackend.ExecutionHandle, mutation bool) conversation.BackendTarget {
 	// Scope survives a portal restart. Authorization always uses the current
 	// lead grant or the selected member token with independently held custody.
 	ref := handle.Conversation
-	scope := inputdelivery.Digest([]any{"snajpagent-durable-send-v2", ref.Session, ref.Member, ref.Incarnation})
+	var scope string
+	if op.member != nil {
+		d := op.member.destination
+		scope = snajpagentDurableMemberScope(handle, d.OwnerInstance, d.ReceiptID, d.ReceiptSHA256, d.DeletionEpoch)
+	} else {
+		scope = inputdelivery.Digest([]any{"snajpagent-durable-send-v2", ref.Session, ref.Member, ref.Incarnation})
+	}
 	op.ref = ref
 	op.identity = backend.Identity{BackendID: string(ref.Backend), ScopeKey: scope, ConversationID: ref.NativeID,
 		Directory: filepath.Join(ref.Session.Workspace, "work", ref.Session.Slug), Generation: handle.Generation}

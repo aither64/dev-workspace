@@ -91,7 +91,7 @@ func TestSnajpagentDurableMemberJoinedBrowser(t *testing.T) {
 	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
 		t.Skip("set PORTAL_BROWSER_TEST=1 to mount the joined member inbox")
 	}
-	for _, mode := range []string{"enabled", "legacy"} {
+	for _, mode := range []string{"enabled", "legacy", "replacement"} {
 		t.Run(mode, func(t *testing.T) { testSnajpagentDurableMemberSend(t, false, mode, "") })
 	}
 }
@@ -288,7 +288,7 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 	})
 
 	if browser != "" {
-		installed.DurableMemberSend = browser == "enabled"
+		installed.DurableMemberSend = browser != "legacy"
 		web := httptest.NewUnstartedServer(nil)
 		s.config.BaseURL = "https://" + web.Listener.Addr().String()
 		s.trustedOrigins = []string{s.config.BaseURL}
@@ -334,7 +334,7 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 				key := inputdelivery.ManagedIntakeKey{Session: roster.Scope(), Member: member.Selection.Address,
 					Conversation: member.Incarnation, ID: "01234567-89ab-4cde-8f00-0123456789ab"}
 				row, err := store.LoadIntake(ctx, key)
-				if browser == "legacy" {
+				if browser == "legacy" || browser == "replacement" && i == 1 {
 					if !errors.Is(err, inputdelivery.ErrNotFound) {
 						return fmt.Errorf("default-off browser wrote a delivery row: %v", err)
 					}
@@ -507,6 +507,10 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 		old.OwnerInstance = strings.Repeat("a", 32)
 		old.Handle.Generation = old.OwnerInstance
 		old.BindingRevision--
+		oldScope := snajpagentDurableMemberScope(old.Handle, old.OwnerInstance, old.ReceiptID, old.ReceiptSHA256, old.DeletionEpoch)
+		if currentInbox.Scope == oldScope || !strings.Contains(landing(), `data-member-delivery-scope="`+currentInbox.Scope+`"`) {
+			t.Fatal("the current member landing and collection did not bind the same execution")
+		}
 		key := inputdelivery.ManagedIntakeKey{Session: roster.Scope(), Member: seat, Conversation: member.Incarnation}
 		const oldHeadID = "22222222-2222-4222-8222-222222222222"
 		var oldHead inputdelivery.ManagedIntake

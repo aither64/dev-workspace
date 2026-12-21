@@ -3,7 +3,7 @@ package web
 import "github.com/aither64/dev-workspace/portal/internal/teamruntime"
 
 type teamMemberView struct {
-	DirectKey                                                                                                       string
+	DirectKey, DeliveryScope                                                                                        string
 	Role                                                                                                            string
 	Address, State, StateLabel, Thread, URL, Model, Effort, Access, Scope, Generation, SettingsReason, RemoveReason string
 	Stats, CanSettings, CanRemove, CanRetry, DeferredModel, ProtectedHistory                                        bool

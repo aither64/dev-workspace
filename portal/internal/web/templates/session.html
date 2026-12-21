@@ -304,7 +304,7 @@
   {{template "session-goal-dialog" .}}
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
-  <script src="/static/app.js?v=190" defer></script>
+  <script src="/static/app.js?v=191" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
@@ -738,7 +738,7 @@
 <label class="member-selector"{{if .ProtectedLead}} hidden{{end}}><span>Member</span><select id="codex-member">
   <option value="lead">lead</option>
   {{if .ProtectedLead}}
-    {{range .TeamView.Rows}}{{if and .ProtectedHistory .Scope}}<option value="{{.Address}}" data-member-scope="{{.Scope}}"{{if .DirectKey}} data-member-direct-key="{{.DirectKey}}"{{end}}>{{.Address}}</option>{{end}}{{end}}
+    {{range .TeamView.Rows}}{{if and .ProtectedHistory .Scope}}<option value="{{.Address}}" data-member-scope="{{.Scope}}"{{if .DirectKey}} data-member-direct-key="{{.DirectKey}}"{{end}}{{if .DeliveryScope}} data-member-delivery-scope="{{.DeliveryScope}}"{{end}}>{{.Address}}</option>{{end}}{{end}}
   {{else}}
     {{range .ReadyMembers}}<option value="{{.Address}}"{{if eq .Address $.SelectedMember}} selected{{end}}>{{.Address}}</option>{{end}}
   {{end}}
