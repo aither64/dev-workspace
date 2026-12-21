@@ -363,7 +363,14 @@ func durableSendError(err error) error {
 func (op *snajpagentDurableSendRequest) DeliveriesV2(ctx context.Context, _ backend.Identity) (backend.DeliveryCollectionV2, error) {
 	const recentLimit = 100
 	out := backend.DeliveryCollectionV2{Version: 2, Scope: op.identity.ScopeKey}
-	rows, err := op.store.ListIntake(ctx, op.key(""), recentLimit)
+	key := op.key("")
+	var rows []inputdelivery.ManagedIntake
+	var err error
+	if op.member != nil {
+		rows, err = op.store.ListMemberIntake(ctx, key, op.member.destination, recentLimit)
+	} else {
+		rows, err = op.store.ListIntake(ctx, key, recentLimit)
+	}
 	if err != nil {
 		return out, op.publishStatus(ctx, err)
 	}

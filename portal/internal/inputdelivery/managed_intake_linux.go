@@ -424,15 +424,38 @@ func (s *ManagedStore) LoadIntake(ctx context.Context, k ManagedIntakeKey) (out 
 
 // ListIntake returns all outstanding and up to recentLimit terminal rows in
 // FIFO order. Only the recipient portion of k is used.
-func (s *ManagedStore) ListIntake(ctx context.Context, k ManagedIntakeKey, recentLimit int) (out []ManagedIntake, err error) {
+func (s *ManagedStore) ListIntake(ctx context.Context, k ManagedIntakeKey, recentLimit int) ([]ManagedIntake, error) {
+	return s.listIntake(ctx, k, recentLimit, managedIntakeWhere, k.args())
+}
+
+// ListMemberIntake lists only the current member execution's rows. The
+// caller holds current custody through publication. Binding revision may
+// advance without changing the execution that owns a saved receipt.
+func (s *ManagedStore) ListMemberIntake(ctx context.Context, k ManagedIntakeKey, d ManagedIntakeDestination, recentLimit int) ([]ManagedIntake, error) {
+	if k.Member == "lead" || !d.valid(k) {
+		return nil, ErrInvalid
+	}
+	// The recipient indexes restrict both branches to this seat. Apply the
+	// same custody scope as individual status before counting recent rows.
+	const custody = ` AND json_extract(CAST(destination AS TEXT),'$.Handle.Generation')=?
+		AND json_extract(CAST(destination AS TEXT),'$.Handle.Conversation.NativeID')=?
+		AND json_extract(CAST(destination AS TEXT),'$.OwnerInstance')=?
+		AND json_extract(CAST(destination AS TEXT),'$.ReceiptID')=?
+		AND json_extract(CAST(destination AS TEXT),'$.ReceiptSHA256')=?
+		AND json_extract(CAST(destination AS TEXT),'$.DeletionEpoch')=?`
+	args := append(k.args(), d.Handle.Generation, d.Handle.Conversation.NativeID, d.OwnerInstance,
+		d.ReceiptID, d.ReceiptSHA256, d.DeletionEpoch)
+	return s.listIntake(ctx, k, recentLimit, managedIntakeWhere+custody, args)
+}
+
+func (s *ManagedStore) listIntake(ctx context.Context, k ManagedIntakeKey, recentLimit int, where string, scopeArgs []any) (out []ManagedIntake, err error) {
 	if !k.valid(s.workspace, false) || recentLimit < 0 || recentLimit > managedIntakeListLimit {
 		return nil, ErrInvalid
 	}
 	err = s.withIntake(ctx, func(ctx context.Context) error {
-		args := append(k.args(), k.args()...)
-		args = append(args, recentLimit)
-		query := "SELECT " + managedIntakeColumns + " FROM " + managedIntakeTable + " WHERE " + managedIntakeWhere + " AND " + managedIntakeActive +
-			" UNION ALL SELECT * FROM (SELECT " + managedIntakeColumns + " FROM " + managedIntakeTable + " WHERE " + managedIntakeWhere +
+		args := append(append(scopeArgs, scopeArgs...), recentLimit)
+		query := "SELECT " + managedIntakeColumns + " FROM " + managedIntakeTable + " WHERE " + where + " AND " + managedIntakeActive +
+			" UNION ALL SELECT * FROM (SELECT " + managedIntakeColumns + " FROM " + managedIntakeTable + " WHERE " + where +
 			" AND state IN ('sent','not_sent','dropped') ORDER BY sequence DESC LIMIT ?) ORDER BY sequence"
 		out, err = s.intakeRows(ctx, query, args...)
 		return err
