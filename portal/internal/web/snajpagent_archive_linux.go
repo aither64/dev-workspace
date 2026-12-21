@@ -785,7 +785,7 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 			return zero, err
 		}
 	}
-	pool := history.NewHelperPool()
+	pool := history.NewArchiveProofHelperPool(check)
 	defer pool.Close()
 	pin, err := services.open(ctx, pool, snajpagentProtectedSourceRequest{
 		dotdir: dotdir, executable: executable, cgroup: group, owner: writer.owner, ref: writer.ref,

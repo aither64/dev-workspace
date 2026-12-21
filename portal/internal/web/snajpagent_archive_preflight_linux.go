@@ -696,7 +696,7 @@ func proveSnajpagentStoppedProtectedPage(ctx context.Context, ref agentbackend.C
 	if _, err := rand.Read(key[:]); err != nil {
 		return err
 	}
-	pool := history.NewHelperPool()
+	pool := history.NewArchiveProofHelperPool(nil)
 	defer pool.Close()
 	reader, err := pool.OpenStoppedProtectedReader(ctx, admission, key, func(ctx context.Context, supplied history.StoppedProtectedAdmission) error {
 		if supplied != admission {

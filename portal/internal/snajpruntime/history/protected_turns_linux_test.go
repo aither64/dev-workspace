@@ -328,7 +328,7 @@ func TestProtectedTurnsProgressKeepsExactOptIn(t *testing.T) {
 		return readProtectedObject(wire, 11)
 	}
 	progress, err := new(protectedPagingState).accept(decode(request), ref, req, bound)
-	if err != nil || !errors.Is(progress.hold, ErrHelperUnavailable) || len(progress.page.Rows) != 0 {
+	if err != nil || !progress.progress || progress.hold != nil || len(progress.page.Rows) != 0 {
 		t.Fatalf("negotiated progress: %+v, %v", progress, err)
 	}
 	for name, modify := range map[string]func(string) string{

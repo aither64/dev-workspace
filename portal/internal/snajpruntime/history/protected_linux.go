@@ -1122,8 +1122,9 @@ type protectedPagingState struct {
 // Temporary progress and a locally expired cursor both complete the exchange
 // successfully. They have no rows and do not retire a still-admitted helper.
 type protectedPagingResult struct {
-	page NativePage
-	hold error
+	page     NativePage
+	hold     error
+	progress bool
 }
 
 func (source *helperSource) readProtectedPaging(ctx context.Context, page PageRequest) (NativePage, error) {
@@ -1192,7 +1193,7 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 	if !roleFork && !final && (older && source.liveOlder || !older && source.liveNewest) {
 		req.Live = 1
 	}
-	result, err := runHelper(ctx, source, older, func(slot *helperSlot) (protectedPagingResult, error) {
+	result, err := runHelperWithContext(ctx, source, older, func(ctx context.Context, slot *helperSlot) (protectedPagingResult, error) {
 		state := &slot.paging
 		if older && (state.firstNewest.Sequence == 0 || !sameOrLaterBound(frozen, state.firstNewest)) {
 			return protectedPagingResult{hold: ErrBoundExpired}, nil
@@ -1205,14 +1206,33 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 		if stopped && state.current.Sequence == 0 && source.checkPagingPin(ctx) != nil {
 			return protectedPagingResult{}, ErrSourceLost
 		}
-		fields, err := slot.child.exchangeProtectedLimit(req, req.requestLimit())
-		if err != nil {
-			return protectedPagingResult{}, err
+		for {
+			if err := ctx.Err(); err != nil {
+				return protectedPagingResult{}, err
+			}
+			fields, err := slot.child.exchangeProtectedLimit(req, req.requestLimit())
+			if err != nil {
+				return protectedPagingResult{}, err
+			}
+			result, err := state.accept(fields, page.Target, req, frozen)
+			if err != nil || !result.progress || !source.pool.completeProtectedPage {
+				return result, err
+			}
+			// Only validated progress can continue this exact request, in
+			// the same slot and under the original helper deadline.
+			if slot.ctx.Err() != nil || source.checkPagingPin(ctx) != nil {
+				return protectedPagingResult{}, ErrSourceLost
+			}
+			if !stopped && (source.pool.checkLiveArchive == nil || source.pool.checkLiveArchive(ctx) != nil) {
+				return protectedPagingResult{}, ErrSourceLost
+			}
 		}
-		return state.accept(fields, page.Target, req, frozen)
 	})
 	if err != nil {
 		return NativePage{}, err
+	}
+	if result.progress {
+		return NativePage{}, ErrHelperUnavailable
 	}
 	return result.page, result.hold
 }
@@ -1266,7 +1286,7 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 			return result, ErrSourceLost
 		}
 		state.current, state.staged, state.checked = current, staged, checked
-		return protectedPagingResult{hold: ErrHelperUnavailable}, nil
+		return protectedPagingResult{progress: true}, nil
 	}
 	wantKind := "protected_pairs_page"
 	if req.Turns == 1 {
