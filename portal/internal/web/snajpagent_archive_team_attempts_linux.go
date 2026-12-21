@@ -72,7 +72,7 @@ func readArchiveTeamAttempts(ctx context.Context, store *inputdelivery.ManagedSt
 			if !ok {
 				return false
 			}
-			_, err := snajpagentMemberDirectReceipt(row, snajpagentMemberDirectRef(member.Ready), interval.Owner, receipt)
+			_, err := inspectSnajpagentMemberDirect(row, snajpagentMemberDirectRef(member.Ready), interval.Owner, receipt)
 			return err == nil && record(row, member.Cut)
 		}); err != nil {
 			return err

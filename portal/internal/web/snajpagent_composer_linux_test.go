@@ -255,7 +255,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	for _, scenario := range []string{
 		"normal-return-link", "normal-return-back", "normal-return-copy",
 		"composer", "durable-composer", "public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "automatic-send", "member",
-		"member-irc", "irc-lookup", "member-direct", "member-caption", "tabs", "tabs-history-hold", "tabs-member-return-hold", "whole-fork", "peer-status",
+		"member-irc", "irc-lookup", "member-direct", "durable-member", "member-caption", "tabs", "tabs-history-hold", "tabs-member-return-hold", "whole-fork", "peer-status",
 		"automatic-send-manual-first", "automatic-send-retained-steer",
 		"automatic-send-denied-401", "automatic-send-denied-403", "automatic-send-denied-404", "automatic-send-denied-owner",
 		"automatic-send-member-lead", "automatic-send-member-lead-retained", "automatic-send-denied-capability",
@@ -304,7 +304,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 		enableSnajpagentSendLookupRenewal(f, true)
 	}
 	portal := f.server.Handler()
-	if scenario == "durable-composer" {
+	if scenario == "durable-composer" || scenario == "durable-member" {
 		sdk := httptest.NewRecorder()
 		portal.ServeHTTP(sdk, httptest.NewRequest(http.MethodGet, "/codex/assets/conversation.js", nil))
 		if sdk.Code != http.StatusOK {
@@ -317,7 +317,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	memberLead := strings.HasPrefix(scenario, "automatic-send-member-lead")
 	queueReturn := scenario == "layout-queue-return"
 	offerOrder := scenario == "layout-composer-offer-order"
-	durableComposer := scenario == "durable-composer"
+	durableComposer := scenario == "durable-composer" || scenario == "durable-member"
 	roomTabs := scenario == "tabs" || scenario == "tabs-history-hold" || scenario == "tabs-member-return-hold"
 	foregroundLayout := strings.HasPrefix(scenario, "layout-browser-return")
 	steadyTranscript := strings.HasPrefix(scenario, "steady-transcript-")
@@ -339,7 +339,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				{Address: "implementer1", State: "ready", StateLabel: "ready", ProtectedHistory: true, Scope: strings.Repeat("b", 64)},
 				{Address: "reviewer0", State: "creating", StateLabel: "Awaiting first assignment"},
 			}}
-			if scenario == "member-direct" {
+			if scenario == "member-direct" || scenario == "durable-member" {
 				team.Rows[1].DirectKey, team.Rows[2].DirectKey = strings.Repeat("1", 64), strings.Repeat("2", 64)
 			}
 			if scenario == "peer-status" {
@@ -350,8 +350,9 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				Session:        &session.Summary{Manifest: session.Manifest{Slug: f.audience.receipt.Slug, Sensitive: wholeFork}},
 				SessionBackend: "snajpagent", ProtectedLead: true, ProtectedPaging: true, ProtectedTurns: true,
 				ProtectedActivity: true, ProtectedStop: true, ProtectedSend: r.URL.Query().Get("member-send-only") == "", ProtectedComposer: true,
-				ProtectedMemberSend: scenario == "member-direct",
-				ProtectedTeam:       true, ProtectedDirectKey: strings.Repeat("d", 64), ConversationScope: strings.Repeat("e", 64),
+				ProtectedMemberSend:  scenario == "member-direct" || scenario == "durable-member",
+				ProtectedAttachments: scenario == "durable-member",
+				ProtectedTeam:        true, ProtectedDirectKey: strings.Repeat("d", 64), ConversationScope: strings.Repeat("e", 64),
 				ProtectedSettingsModel: "fixture-model", ProtectedSettingsEffort: "high", MaxMessageBytes: session.MaxMessageBytes,
 				GoalPolicySupported: true,
 				TeamOperatorScope:   strings.Repeat("b", 64), CommunicationScope: "fixture-contact-scope",

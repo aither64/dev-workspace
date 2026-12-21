@@ -11,6 +11,7 @@ import (
 
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
@@ -18,6 +19,12 @@ import (
 )
 
 type snajpagentDurableSendKey struct{}
+type snajpagentDurableMemberRequestKey struct{}
+
+type snajpagentDurableMemberRequest struct {
+	http  *http.Request
+	token string
+}
 
 func isSnajpagentDurableSendOperation(operation string) bool {
 	return operation == "deliveries" || strings.HasPrefix(operation, "deliveries/")
@@ -28,6 +35,24 @@ func (s *Server) snajpagentDurableSendConfigured() bool {
 	return installed != nil && installed.DurableSend && installed.GatewayTurns == GatewayTurnsWrite &&
 		installed.CheckOperator != nil && s.snajpagentProtectedDirect() && s.snajpagentDurableSendReady() &&
 		s.snajpagentHistory.services.protected.storeVersion == 2
+}
+
+func (s *Server) snajpagentDurableMemberConfigured() bool {
+	return s.snajpagentDurableSendConfigured() && s.config.SnajpagentNew.DurableMemberSend
+}
+
+func (s *Server) dispatchSnajpagentDurableMember(w http.ResponseWriter, req *http.Request, handler http.Handler, slug, member, operation string) {
+	tokens := req.Header.Values(snajpagentConversationScopeHeader)
+	if handler == nil || !s.snajpagentDurableMemberConfigured() || len(tokens) != 1 ||
+		!messageDigestPattern.MatchString(tokens[0]) || req.URL.ForceQuery ||
+		req.URL.EscapedPath() != "/codex/conversations/"+teamConversationID(slug, member)+"/"+operation {
+		refuseSnajpagentHTTP(w, req, http.NotFound)
+		return
+	}
+	if s.stageSnajpagentDurableSend(w, req) {
+		staged := snajpagentDurableMemberRequest{http: req, token: tokens[0]}
+		handler.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), snajpagentDurableMemberRequestKey{}, staged)))
+	}
 }
 
 func (s *Server) stageSnajpagentDurableSend(w http.ResponseWriter, req *http.Request) bool {
@@ -75,7 +100,9 @@ type snajpagentDurableSendRequest struct {
 	transport       *snajpagentHistoryTransport
 	ctx             context.Context
 	identity        backend.Identity
+	ref             agentbackend.ConversationRef
 	lead            *snajpagentHistoryLead
+	member          *snajpagentDurableMember
 	store           *inputdelivery.ManagedStore
 	publicationHeld bool
 
@@ -99,25 +126,57 @@ func (s *Server) resolveSnajpagentDurableSend(ctx context.Context, slug string, 
 	if ref.Member != "lead" || !filepath.IsAbs(filepath.Join(ref.Session.Workspace, "work", slug)) {
 		return zero, sessionlaunch.ErrHeld
 	}
-	// The receipt namespace survives a portal restart and grant renewal.
-	// The live browser grant is independently checked by Verify and through publication.
-	scope := inputdelivery.Digest([]any{"snajpagent-durable-send-v2", ref.Session, ref.Member, ref.Incarnation})
-	op := &snajpagentDurableSendRequest{server: s, runtime: runtime, grant: grant, transport: transport, ctx: ctx,
-		identity: backend.Identity{
-			BackendID: string(ref.Backend), ScopeKey: scope, ConversationID: ref.NativeID,
-			Directory: filepath.Join(ref.Session.Workspace, "work", slug), Generation: grant.audience.handle.Generation,
-		},
+	op := &snajpagentDurableSendRequest{server: s, runtime: runtime, grant: grant, transport: transport, ctx: ctx}
+	return op.target(grant.audience.handle, mutation), nil
+}
+
+func (s *Server) resolveSnajpagentDurableMember(ctx context.Context, slug, address string, mutation bool) (conversation.BackendTarget, error) {
+	var zero conversation.BackendTarget
+	staged, _ := ctx.Value(snajpagentDurableMemberRequestKey{}).(snajpagentDurableMemberRequest)
+	transport, _ := ctx.Value(snajpagentHistoryWriteKey{}).(*snajpagentHistoryTransport)
+	if staged.http == nil || transport == nil || !s.snajpagentDurableMemberConfigured() {
+		return zero, sessionlaunch.ErrHeld
 	}
+	open := s.openSnajpagentDurableMemberRead
+	if mutation {
+		open = s.openSnajpagentDurableMemberWrite
+	}
+	member, err := open(ctx, staged.http, slug, address, staged.token)
+	if err != nil {
+		return zero, err
+	}
+	available, err := member.store.IntakeAvailable(ctx)
+	if err != nil || !available || !member.qualifiedWriter() {
+		return zero, errors.Join(err, sessionlaunch.ErrHeld, member.close(ctx))
+	}
+	op := &snajpagentDurableSendRequest{server: s, member: member, store: member.store, transport: transport, ctx: ctx}
+	return op.target(member.destination.Handle, mutation), nil
+}
+
+func (op *snajpagentDurableSendRequest) target(handle agentbackend.ExecutionHandle, mutation bool) conversation.BackendTarget {
+	// Scope survives a portal restart. Authorization always uses the current
+	// lead grant or the selected member token with independently held custody.
+	ref := handle.Conversation
+	scope := inputdelivery.Digest([]any{"snajpagent-durable-send-v2", ref.Session, ref.Member, ref.Incarnation})
+	op.ref = ref
+	op.identity = backend.Identity{BackendID: string(ref.Backend), ScopeKey: scope, ConversationID: ref.NativeID,
+		Directory: filepath.Join(ref.Session.Workspace, "work", ref.Session.Slug), Generation: handle.Generation}
 	target := conversation.BackendTarget{Identity: op.identity, Operations: backend.Operations{Verify: op, DeliveriesV2: op},
 		Capabilities: conversation.Capabilities{DurableDeliveryV2: true}, Release: op.release}
 	if mutation {
 		target.MutationLock = op
 	}
-	return target, nil
+	return target
 }
 
 func (op *snajpagentDurableSendRequest) Verify(ctx context.Context, identity backend.Identity) error {
-	if identity != op.identity || op.checkOperator(ctx) != nil {
+	if identity != op.identity {
+		return sessionlaunch.ErrHeld
+	}
+	if op.member != nil {
+		return op.checkPublication(ctx)
+	}
+	if op.checkOperator(ctx) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	scope := op.grant.audience.receipt
@@ -148,6 +207,12 @@ func (op *snajpagentDurableSendRequest) checkOperator(ctx context.Context) error
 }
 
 func (op *snajpagentDurableSendRequest) checkPublication(ctx context.Context) error {
+	if op.member != nil {
+		if !op.server.snajpagentDurableMemberConfigured() {
+			return sessionlaunch.ErrHeld
+		}
+		return op.member.check(ctx)
+	}
 	scope := op.grant.audience.receipt
 	if !op.publicationHeld || op.runtime.grants[scope] != op.grant ||
 		!sameSnajpagentHistoryLock(op.lead.transition, op.server.config.TransitionLock) ||
@@ -162,9 +227,8 @@ func (op *snajpagentDurableSendRequest) Lock(ctx context.Context) error {
 	if err := op.checkPublication(ctx); err != nil {
 		return err
 	}
-	scope := op.grant.audience.receipt
 	store := snajpagentDeliveryStore{managed: op.store, scope: inputdelivery.ManagedProvisionScope{
-		WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, StoreVersion: 2,
+		WorkspaceName: op.server.config.WorkspaceName, Workspace: op.ref.Session.Workspace, StoreVersion: 2,
 	}}
 	// The existing reciprocal writer slot excludes Stop intent publication
 	// and provider changes during this short local transaction.
@@ -190,13 +254,16 @@ func (op *snajpagentDurableSendRequest) Unlock() {
 }
 
 func (op *snajpagentDurableSendRequest) release() {
+	if op.member != nil {
+		defer op.member.close(op.ctx)
+	}
 	if op.lead != nil {
 		defer op.lead.release()
 	}
 	if op.publicationHeld {
 		defer op.runtime.publication.RUnlock()
 	}
-	if op.store != nil {
+	if op.store != nil && op.member == nil {
 		defer op.store.Close(context.WithoutCancel(op.ctx))
 	}
 	if op.transport.single && op.transport.wrote {
@@ -217,11 +284,14 @@ func (op *snajpagentDurableSendRequest) preparePublication(ctx context.Context) 
 }
 
 func (op *snajpagentDurableSendRequest) key(id string) inputdelivery.ManagedIntakeKey {
-	ref := op.grant.audience.handle.Conversation
+	ref := op.ref
 	return inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ID: id}
 }
 
 func (op *snajpagentDurableSendRequest) destination(ctx context.Context) (inputdelivery.ManagedIntakeDestination, error) {
+	if op.member != nil {
+		return op.member.destination, op.member.checkWrite(ctx)
+	}
 	lead, audience := op.lead, op.grant.audience
 	if err := op.server.checkSnajpagentLeadSend(ctx, audience.receipt, lead); err != nil {
 		return inputdelivery.ManagedIntakeDestination{}, err
@@ -237,6 +307,9 @@ func (op *snajpagentDurableSendRequest) destination(ctx context.Context) (inputd
 }
 
 func (op *snajpagentDurableSendRequest) selectDestination(ctx context.Context, dest inputdelivery.ManagedIntakeDestination) (inputdelivery.ManagedIntakeDestination, error) {
+	if op.member != nil {
+		return dest, nil
+	}
 	target := stop.Target{Execution: dest.Handle, OriginalRoot: op.lead.custody.Owner.SessionID,
 		BindingRevision: dest.BindingRevision, Owner: op.lead.custody.Owner}
 	stopID, err := (stop.Store{Root: op.grant.audience.receipt.UserStateRoot}).ObserveIntakeBarrier(target)
@@ -256,8 +329,14 @@ func snajpagentDurableSendSelection(destination inputdelivery.ManagedIntakeDesti
 }
 
 func (op *snajpagentDurableSendRequest) admitLocked(ctx context.Context) error {
-	if ctx.Err() != nil || op.ctx.Err() != nil || op.server.operationContext.Err() != nil || op.grant.ctx.Err() != nil ||
-		op.runtime.grants[op.grant.audience.receipt] != op.grant || op.checkClaims == nil {
+	if ctx.Err() != nil || op.ctx.Err() != nil || op.server.operationContext.Err() != nil || op.checkClaims == nil {
+		return sessionlaunch.ErrHeld
+	}
+	if op.member != nil {
+		if !op.server.snajpagentDurableMemberConfigured() || op.server.config.SnajpagentNew.CheckOperator(op.ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+	} else if op.grant.ctx.Err() != nil || op.runtime.grants[op.grant.audience.receipt] != op.grant {
 		return sessionlaunch.ErrHeld
 	}
 	return op.checkClaims()
@@ -392,6 +471,14 @@ func (op *snajpagentDurableSendRequest) publishStatus(ctx context.Context, err e
 
 func (op *snajpagentDurableSendRequest) status(ctx context.Context, row inputdelivery.ManagedIntake) (backend.DeliveryStatusV2, error) {
 	out := backend.DeliveryStatusV2{Version: 2, Scope: op.identity.ScopeKey, Sequence: uint64(row.Sequence), ClientUserMessageID: row.Key.ID}
+	if op.member != nil {
+		current, saved := op.member.destination, row.Destination
+		if current.Handle != saved.Handle || current.OwnerInstance != saved.OwnerInstance ||
+			current.ReceiptID != saved.ReceiptID || current.ReceiptSHA256 != saved.ReceiptSHA256 ||
+			current.DeletionEpoch != saved.DeletionEpoch {
+			return out, sessionlaunch.ErrHeld
+		}
+	}
 	if row.Request != nil {
 		switch row.Request.Mode {
 		case inputdelivery.ManagedIntakeSend:

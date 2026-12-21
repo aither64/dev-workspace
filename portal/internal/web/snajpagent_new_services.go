@@ -49,7 +49,12 @@ type SnajpagentNewServices struct {
 	CheckReportServing func() error
 	// DurableSend requires a serving package and lifecycle paths that
 	// understand retained durable Send intake before admitting any jobs.
-	DurableSend                         bool
+	DurableSend bool
+	// Member delivery is a separately qualified use of the plain Send store.
+	DurableMemberSend bool
+	// DurableMemberSendD requires separate qualification of original D
+	// startup peers. Plain lead Send and H member Send do not use it.
+	DurableMemberSendD                  bool
 	HostStateRoot, HostHelper, NixStore string
 	AuthDirectory, GatewayProvider      string
 	CheckAuthority                      func(context.Context) error

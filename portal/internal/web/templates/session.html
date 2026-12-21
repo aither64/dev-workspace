@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="style-nonce" content="{{.StyleNonce}}">
-  {{if .ProtectedContinuity}}<meta name="protected-conversation-binding" content="{{.ProtectedContinuity}}" data-scope="{{.ConversationScope}}"{{if .ProtectedOriginalPrevious}} data-original-previous-primary{{end}}{{if .ProtectedSendLookupRenewal}} data-send-lookup-renewal{{end}}{{if .ProtectedDurableDelivery}} data-durable-delivery="2"{{end}}{{if .ProtectedDeliverySelection}} data-delivery-selection="{{.ProtectedDeliverySelection}}"{{end}}>{{end}}
+  {{if .ProtectedContinuity}}<meta name="protected-conversation-binding" content="{{.ProtectedContinuity}}" data-scope="{{.ConversationScope}}"{{if .ProtectedOriginalPrevious}} data-original-previous-primary{{end}}{{if .ProtectedSendLookupRenewal}} data-send-lookup-renewal{{end}}{{if .ProtectedDurableDelivery}} data-durable-delivery="2"{{end}}{{if .ProtectedMemberDelivery}} data-member-durable-delivery="2"{{end}}{{if .ProtectedDeliverySelection}} data-delivery-selection="{{.ProtectedDeliverySelection}}"{{end}}>{{end}}
   <title>{{.Session.Slug}} · Workspace</title>
   <link rel="stylesheet" href="/codex/assets/conversation.css?v=16">
   <link rel="stylesheet" href="/static/style.css?v=159">

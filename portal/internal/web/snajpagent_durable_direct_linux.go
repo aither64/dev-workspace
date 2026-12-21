@@ -225,11 +225,21 @@ func (s *Server) snajpagentDurableDirectWriter(lead *snajpagentHistoryLead) *Sna
 func snajpagentDurableSavedDirect(ctx context.Context, store *inputdelivery.ManagedStore,
 	row inputdelivery.ManagedIntake, attempt inputdelivery.ManagedAttempt,
 ) (sessionview.DirectReceipt, error) {
+	request, err := snajpagentDurableSavedDirectRequest(ctx, store, row, attempt)
+	if err != nil {
+		return sessionview.DirectReceipt{}, err
+	}
+	return snajpagentSavedDirectReceipt(attempt.InputProof, request)
+}
+
+func snajpagentDurableSavedDirectRequest(ctx context.Context, store *inputdelivery.ManagedStore,
+	row inputdelivery.ManagedIntake, attempt inputdelivery.ManagedAttempt,
+) (sessionview.DirectRequest, error) {
 	var detail snajpagentDirectIntentDetail
 	if attempt.Retired || attempt.Claim == nil || json.Unmarshal(attempt.Intent.Detail, &detail) != nil ||
 		detail.Protocol != "" || detail.PlanContext != "" || detail.Files != nil ||
 		detail.PID <= 0 || detail.Start == 0 || detail.Boot == "" {
-		return sessionview.DirectReceipt{}, inputdelivery.ErrInvalid
+		return sessionview.DirectRequest{}, inputdelivery.ErrInvalid
 	}
 	owner := ownerlaunch.Owner{SessionID: attempt.Claim.SessionID, InstanceID: attempt.Claim.InstanceID,
 		PID: detail.PID, StartTicks: detail.Start, BootID: detail.Boot}
@@ -244,15 +254,11 @@ func snajpagentDurableSavedDirect(ctx context.Context, store *inputdelivery.Mana
 	indexed, err := store.Claimed(ctx, *attempt.Claim)
 	if err != nil || !reflect.DeepEqual(indexed, attempt) || !reflect.DeepEqual(expected.Intent, attempt.Intent) || expected.Key != attempt.Key ||
 		*expected.Claim != *attempt.Claim {
-		return sessionview.DirectReceipt{}, errors.Join(inputdelivery.ErrConflict, err)
+		return sessionview.DirectRequest{}, errors.Join(inputdelivery.ErrConflict, err)
 	}
 	var guard []string
 	if detail.ProtectedDirectRevision != "" {
 		guard = []string{detail.ProtectedDirectRevision}
 	}
-	request, err := d.directRequest(attempt, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}, guard...)
-	if err != nil {
-		return sessionview.DirectReceipt{}, err
-	}
-	return snajpagentSavedDirectReceipt(attempt.InputProof, request)
+	return d.directRequest(attempt, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}, guard...)
 }

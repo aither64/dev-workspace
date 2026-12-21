@@ -466,35 +466,46 @@ func checkArchiveTeamAttemptCut(ctx context.Context, store *inputdelivery.Manage
 	}
 	roles := make(map[string]teamruntime.SnajpagentLifecycleMember, len(roster.Members))
 	for i, m := range roster.Members {
-		original, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, roster.Scope(), m)
+		role, err := readSealedArchiveMember(ctx, store, roster, record.Cohort, i, source, &from)
 		if err != nil {
 			return err
 		}
-		ready := original
-		var proof sessionlaunch.WriterContinuity
-		if source != nil {
-			ready, err = teamruntime.CurrentSnajpagentReadyMember(ctx, store, roster.Scope(), m, source.lead)
-			if err != nil {
-				return err
-			}
-			proof, err = resolveSnajpagentRetainedMemberContinuity(ctx, source.controller, store, source.lead,
-				m, original, ready, &from, source.fork)
-			if err != nil {
-				return err
-			}
-		}
-		seal := record.Cohort.Members[i]
-		if err != nil || ready.WorkerRef != seal.Worker.Worker || ready.Worker.Owner != seal.Sampled.Owner ||
-			!seal.matchesOrigin(ready.FirstInput, ready.Startup) || inputdelivery.Digest(ready) != seal.ReadySHA256 {
-			return errors.Join(err, sessionlaunch.ErrHeld)
-		}
-		roles[m.Selection.Address] = teamruntime.SnajpagentLifecycleMember{
-			Member: m, Original: original, Ready: ready, Continuity: proof, Cut: record.Cohort.memberCut(i).Sequence,
-		}
+		roles[m.Selection.Address] = role
 	}
 	plan, err := readArchiveTeamAttempts(ctx, store, roster, caller, sample.Journal, sample.InitialRequestID, sample.ControlGroup, roles, sample.ReceiptSHA256, nil, chain...)
 	if err != nil || plan.Digest != record.Cohort.AttemptsSHA256 || len(plan.retire) > 0 {
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
 	return ctx.Err()
+}
+
+func readSealedArchiveMember(ctx context.Context, store *inputdelivery.ManagedStore, roster teamruntime.SnajpagentRoster,
+	cohort *SnajpagentArchiveCohort, i int, source *archiveTeamContinuity, from *sessionlaunch.ManagedResumeArchive,
+) (teamruntime.SnajpagentLifecycleMember, error) {
+	var zero teamruntime.SnajpagentLifecycleMember
+	m := roster.Members[i]
+	original, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, roster.Scope(), m)
+	if err != nil {
+		return zero, err
+	}
+	ready := original
+	var proof sessionlaunch.WriterContinuity
+	if source != nil {
+		ready, err = teamruntime.CurrentSnajpagentReadyMember(ctx, store, roster.Scope(), m, source.lead)
+		if err != nil {
+			return zero, err
+		}
+		proof, err = resolveSnajpagentRetainedMemberContinuity(ctx, source.controller, store, source.lead, m, original, ready, from, source.fork)
+		if err != nil {
+			return zero, err
+		}
+	}
+	seal := cohort.Members[i]
+	if ready.WorkerRef != seal.Worker.Worker || ready.Worker.Owner != seal.Sampled.Owner ||
+		!seal.matchesOrigin(ready.FirstInput, ready.Startup) || inputdelivery.Digest(ready) != seal.ReadySHA256 {
+		return zero, sessionlaunch.ErrHeld
+	}
+	return teamruntime.SnajpagentLifecycleMember{
+		Member: m, Original: original, Ready: ready, Continuity: proof, Cut: cohort.memberCut(i).Sequence,
+	}, ctx.Err()
 }

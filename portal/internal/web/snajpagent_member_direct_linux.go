@@ -110,8 +110,16 @@ func checkSnajpagentMemberDirectRun(ctx context.Context, host snajpagentRoomObse
 }
 
 func snajpagentMemberDirectRoom(op *SnajpagentTeamScope, proof teamruntime.SnajpagentReadyMember) *teamruntime.SnajpagentIRCRoom {
+	room := snajpagentMemberBoundRoom(op, proof)
+	if room == nil || room.State != "enabled" {
+		return nil
+	}
+	return room
+}
+
+func snajpagentMemberBoundRoom(op *SnajpagentTeamScope, proof teamruntime.SnajpagentReadyMember) *teamruntime.SnajpagentIRCRoom {
 	room := op.Roster.RoomIRC
-	if room == nil || room.State != "enabled" || room.RosterRevision != op.Roster.Revision {
+	if room == nil || room.RosterRevision != op.Roster.Revision {
 		return nil
 	}
 	owner := teamruntime.SnajpagentIRCRoomOwner{Address: proof.Caller.Member, WorkerSHA256: inputdelivery.Digest(proof.WorkerRef),
