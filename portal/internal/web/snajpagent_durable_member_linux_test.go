@@ -44,6 +44,10 @@ func TestSnajpagentDurableMemberNoFrame(t *testing.T) {
 	}
 }
 
+func TestSnajpagentDurableMemberReplacedThenRemoved(t *testing.T) {
+	testSnajpagentDurableMemberSend(t, false, "", "removed_replacement")
+}
+
 func TestSnajpagentDurableMemberJoinedBrowser(t *testing.T) {
 	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
 		t.Skip("set PORTAL_BROWSER_TEST=1 to mount the joined member inbox")
@@ -55,7 +59,11 @@ func TestSnajpagentDurableMemberJoinedBrowser(t *testing.T) {
 
 func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto string) {
 	t.Helper()
-	f := retainedFullComposerFixture(t)
+	app := t.TempDir()
+	if veto == "removed_replacement" {
+		app = "/nix/store/" + strings.Repeat("a", 32) + "-fixture"
+	}
+	f, _ := retainedFullComposerFixtureForApp(t, app, false)
 	s, ctx := f.server, t.Context()
 	installed := s.config.SnajpagentNew
 	installed.DurableSend = true
@@ -131,6 +139,10 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 			Session: custody.Owner.SessionID, Instance: custody.Owner.InstanceID}}}
 	states := make(map[ownerlaunch.Owner]sessionview.State)
 	menu := installed.SelectionMenu
+	addresses := []string{"lead"}
+	for _, selected := range receipt.Request.Team.Preset.Members {
+		addresses = append(addresses, selected.Address)
+	}
 	team := &SnajpagentTeamScope{Custody: custody}
 	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
 		if err := store.InitializeIntake(ctx); err != nil {
@@ -160,6 +172,13 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 				PriorBindingRevision: roster.Revision + 3, GrantDigest: planDigest("grant"), CatalogDigest: planDigest("catalog"),
 				PackageRoot: custody.Spec.Descriptor.AppStorePath, ExecutionAccess: "full_access", ConfigDigest: planDigest(string(ini)),
 				HostContextSHA256: planDigest("startup context " + selected.Address)}
+			if veto == "removed_replacement" {
+				_, digest, err := supervisor.TeamHostContext(selected.Instructions, addresses)
+				if err != nil {
+					return err
+				}
+				member.HostContextSHA256 = digest
+			}
 			added := roster
 			added.Revision++
 			added.Members = append(append([]teamruntime.SnajpagentRosterMember(nil), roster.Members...), member)
@@ -417,6 +436,20 @@ func testSnajpagentDurableMemberSend(t *testing.T, originalD bool, browser, veto
 			t.Fatalf("member intake: %s %v", row.State, err)
 		}
 		return row
+	}
+	if veto == "removed_replacement" {
+		first := rowFor(member, "11111111-1111-4111-8111-111111111111")
+		follower := rowFor(member, "22222222-2222-4222-8222-222222222222")
+		if !first.Head || follower.Head || first.Sequence >= follower.Sequence {
+			t.Fatal("original seat FIFO did not retain both requests")
+		}
+		pins, nativeConnections := f.pins.Load(), f.connects.Load()
+		testSnajpagentDurableMemberRemoval(t, f, receipt, custody, roster, first, follower)
+		if call(member.Selection.Address, token, http.MethodGet, "/"+first.Key.ID, "", false).Code != http.StatusNotFound ||
+			f.pins.Load() != pins || f.connects.Load() != nativeConnections || enrollmentOpens != 0 || host.members != 0 || host.rooms != 0 {
+			t.Fatal("removed seat exposed delivery state or reached native issue gates")
+		}
+		return
 	}
 	first, second := rowFor(roster.Members[0], directHTTPBrowserID), rowFor(roster.Members[1], directHTTPBrowserID)
 	waiting := rowFor(roster.Members[1], "22222222-2222-4222-8222-222222222222")
