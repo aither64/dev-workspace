@@ -30,6 +30,7 @@ type snajpagentDurableDirect struct {
 	selection     func(context.Context, snajpagentFrontierSelection) error
 	lookupRenewal bool
 	commit        func(context.Context, *inputdelivery.ManagedAttempt, inputdelivery.ManagedAttempt) error
+	onUnwritten   func(inputdelivery.ManagedAttempt, func(context.Context) error) error
 }
 
 // Without an exact intake commit callback this adapter only reconciles the
@@ -121,7 +122,8 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 		}
 		issue = &snajpagentDirectIssue{
 			RequestID: job.nativeID, host: services.host, native: *services.direct, commitIssue: job.commit,
-			action: func(ctx context.Context, _ snajpagentDirectIntent) error { return action(ctx) },
+			onUnwritten: job.onUnwritten,
+			action:      func(ctx context.Context, _ snajpagentDirectIntent) error { return action(ctx) },
 			checkStop: func(ctx context.Context, settled stop.Settled) error {
 				if settled.OperationID != job.stop {
 					return errSnajpagentDurableSendSuperseded

@@ -293,7 +293,8 @@ type Server struct {
 	installedTeams         *agentteams.Installed
 	readDiagnostics        readDiagnosticState
 
-	snajpagentDurableSendWake chan struct{}
+	snajpagentDurableSendWake   chan struct{}
+	snajpagentPlainSendPriority snajpagentPlainSendPriority
 }
 
 type hostProfileIdentity struct {

@@ -136,6 +136,13 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 		return target, err
 	}
 	ref := grant.audience.handle.Conversation
+	op.target = stop.Target{Execution: grant.audience.handle, OriginalRoot: op.lead.custody.Owner.SessionID,
+		BindingRevision: op.lead.originalBinding.Revision, Owner: op.lead.custody.Owner}
+	if installed := s.config.SnajpagentNew; installed != nil && installed.DurableSend {
+		if releasePriority := op.prioritizePlainSend(wait); releasePriority != nil {
+			defer releasePriority()
+		}
+	}
 	unlockDestination, err = op.lead.lockDeliveryDestination(wait, s, ref)
 	if err != nil {
 		return target, err
@@ -147,8 +154,6 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 	}
 	op.identity = backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: op.lead.custody.Spec.Worker.WorkingDirectory, Generation: grant.audience.handle.Generation}
-	op.target = stop.Target{Execution: grant.audience.handle, OriginalRoot: op.lead.custody.Owner.SessionID,
-		BindingRevision: op.lead.originalBinding.Revision, Owner: op.lead.custody.Owner}
 	store := stop.Store{Root: scope.UserStateRoot}
 	intent, loadErr := store.ReadCurrent(op.target)
 	switch {
@@ -278,6 +283,26 @@ func (op *snajpagentWebStop) noteCustodyLossLocked(ctx context.Context) {
 	} else {
 		op.retire = true
 	}
+}
+
+// A priority hint needs independent current Stop write authority. It does
+// not admit the operation or change the recovery path.
+func (op *snajpagentWebStop) prioritizePlainSend(ctx context.Context) func() {
+	admit := op.runtime.services.protected.admitStop
+	if admit == nil || op.lead.automaticGoal && !op.lead.custody.Spec.Worker.GoalPolicyV1 ||
+		admit(ctx, op.grant.audience.receipt, op.lead.custody, op.lead.selection) != nil {
+		return nil
+	}
+	op.runtime.publication.RLock()
+	defer op.runtime.publication.RUnlock()
+	if !op.currentGrantLocked(ctx) {
+		return nil
+	}
+	current, err := op.lead.reopen(ctx, op.grant.audience.receipt)
+	if err != nil || !reflect.DeepEqual(current, op.lead.custody) || ctx.Err() != nil {
+		return nil
+	}
+	return op.server.snajpagentPlainSendPriority.awaitStop(op.target.Execution)
 }
 
 func (op *snajpagentWebStop) checkAdmission(ctx context.Context, recovery bool) error {

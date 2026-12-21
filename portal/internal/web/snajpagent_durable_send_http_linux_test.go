@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -270,7 +271,7 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 
 func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 	for _, outcome := range []string{"slow owner", "settings superseded", "Stop superseded",
-		"quiet pin hold", "pre-commit deadline", "post-commit deadline", "post-commit hold", "shutdown"} {
+		"quiet pin hold", "pre-commit deadline", "post-commit deadline", "post-commit hold", "shutdown", "same lead Stop", "same lead Stop post-link", "same lead Stop settled", "same lead Stop after frame", "first frame veto"} {
 		t.Run(outcome, func(t *testing.T) {
 			ctx := t.Context()
 			const changedModel = "gpt-6-durable-fixture"
@@ -411,6 +412,24 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				t.Fatalf("POST did not acknowledge waiting before native work = %d, %s", res.Code, res.Body)
 			}
 			key := inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ID: directHTTPBrowserID}
+			var follower inputdelivery.ManagedIntakeKey
+			if outcome == "first frame veto" {
+				follower = key
+				follower.ID = "1f5a1f3a-a575-4fa8-950d-62e78cf94c24"
+				later, err := json.Marshal(backend.DeliveryRequestV2{
+					Version: 2, ClientUserMessageID: follower.ID, Mode: backend.DeliverySend,
+					Message: directHTTPText, Selection: collection.Selection,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				res := call(http.MethodPost, "", string(later))
+				var queued backend.DeliveryStatusV2
+				if err := json.Unmarshal(res.Body.Bytes(), &queued); err != nil || res.Code != http.StatusAccepted ||
+					queued.State != backend.DeliveryQueued || queued.Sequence <= ack.Sequence || f.connects.Load() != 0 {
+					t.Fatalf("follower did not queue behind the original: HTTP %d, %v", res.Code, err)
+				}
+			}
 			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
 				row, err := store.LoadIntake(ctx, key)
 				if err != nil || row.Destination.BindingRevision != original.Revision || row.Attempt != 0 {
@@ -427,7 +446,7 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				})
 				current = next
 			}
-			if outcome == "Stop superseded" {
+			saveSupersedingStop := func() {
 				store := stop.Store{Root: f.config.UserStateRoot}
 				dir, err := store.RetainedDirectory(ref)
 				if err != nil {
@@ -455,6 +474,9 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				}
 			}
 
+			if outcome == "Stop superseded" {
+				saveSupersedingStop()
+			}
 			s.snajpagentHistory.retireHistoryGrant(grant)
 			operator = false
 			previousOperatorCalls := operatorCalls.Load()
@@ -462,10 +484,49 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 			f.reopenPaired(t, GatewayTurnsWrite)
 			s = f.server
 			s.installedTeams, s.config.SnajpagentNew = teamsConfig, installed
+
+			var stopAdmission atomic.Int32
+			resolveStop := func() error {
+				stopCtx := context.WithValue(ctx, snajpagentHistoryGrantKey{}, f.grant)
+				stopCtx = context.WithValue(stopCtx, snajpagentHistoryWriteKey{},
+					newSnajpagentHistoryTransport(&protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}))
+				stopCtx = context.WithValue(stopCtx, snajpagentStopSelectorKey{}, strings.Repeat("a", 32))
+				target, err := s.resolveSnajpagentWebStop(stopCtx, scope.Slug)
+				if target.Release != nil {
+					target.Release()
+				}
+				if err == nil && !target.Capabilities.Interrupt {
+					return fmt.Errorf("Stop target did not enable interrupt")
+				}
+				return err
+			}
+			if strings.HasPrefix(outcome, "same lead Stop") {
+				operator = true
+				services := s.snajpagentHistory.services.protected
+				services.turns = true
+				services.admitStop = func(ctx context.Context, _ SnajpagentReceiptScope, _ sessionlaunch.LeadCustody, _ snajpagentFrontierSelection) error {
+					stopAdmission.Add(1)
+					return ctx.Err()
+				}
+				landing := f.mountedRequest(t, "/"+scope.Slug+"/", "", nil)
+				f.grant, _ = s.snajpagentHistory.observedHistoryGrant(scope)
+				if landing.Code != http.StatusOK || f.grant == nil {
+					t.Fatalf("same-lead Stop fixture lost its current scope, HTTP %d", landing.Code)
+				}
+				if err := resolveStop(); err != nil {
+					t.Fatalf("same-lead Stop failed without worker contention: %v", err)
+				}
+			}
 			var logged bytes.Buffer
 			s.config.Logger = log.New(&logged, "", 0)
 			inspectBefore := f.host.hostInspects.Load()
 			entered := make(chan struct{})
+			allowInspectReturn := make(chan struct{})
+			stopSettled := outcome == "same lead Stop settled"
+			stopPostLink := outcome == "same lead Stop post-link" || stopSettled
+			stopAfterFrame := outcome == "same lead Stop after frame"
+			firstFrameVeto := outcome == "first frame veto"
+			var postCommitLookups, afterLookupChecks atomic.Int32
 			f.host.inspect = func(ctx context.Context, n int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
 				switch outcome {
 				case "slow owner":
@@ -478,6 +539,13 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				case "post-commit deadline":
 					if n-inspectBefore == 3 {
 						<-ctx.Done()
+						return fresh, ctx.Err()
+					}
+				case "same lead Stop", "same lead Stop post-link", "same lead Stop settled":
+					if !stopPostLink && n-inspectBefore == 1 || stopPostLink && n-inspectBefore == 3 {
+						close(entered)
+						<-ctx.Done()
+						<-allowInspectReturn
 						return fresh, ctx.Err()
 					}
 				case "shutdown":
@@ -524,15 +592,17 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				}
 				return snajpagentDirectPin{snapshot: pin.snapshot, initial: state, observe: observe, close: pin.close}, nil
 			}
-			postCommit := outcome == "post-commit hold" || outcome == "post-commit deadline"
+			postCommit := outcome == "post-commit hold" || outcome == "post-commit deadline" || stopPostLink || firstFrameVeto
 			var submitted atomic.Int32
 			var peerError atomic.Pointer[error]
+			recovering := false
 			f.native.connect = func(ctx context.Context, _, _ string, got ownerlaunch.Owner, _ string) (*sessionview.Client, func(context.Context) error, error) {
 				f.connects.Add(1)
-				if (outcome != "slow owner" && outcome != "pre-commit deadline" && !postCommit) || got != owner {
+				if (outcome != "slow owner" && outcome != "pre-commit deadline" && !postCommit && !stopAfterFrame) || got != owner {
 					return nil, nil, errors.New("retired or mismatched Full admission reached native")
 				}
 				identity := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
+				thisWire := f.directFixture(directHTTPText)
 				run := func(w *initialInputWirePeer) error {
 					features := []string{"observe", "control", "receipts", sessionview.DirectSubmitCapability,
 						sessionview.GoalReadCapability, sessionview.GoalPolicyCapability, sessionview.GoalMutateCapability}
@@ -541,7 +611,7 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 					}); err != nil {
 						return err
 					}
-					bound := wire.intent.Frontier
+					bound := thisWire.intent.Frontier
 					if err := w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
 						"schema": 4, "seq": bound.Sequence, "end": bound.End, "sha256": bound.SHA256,
 						"active": false, "active_turn_id": nil, "active_goal_count": 0, "goal_set_revision": 1,
@@ -554,11 +624,15 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 					}}); err != nil {
 						return err
 					}
-					if outcome == "pre-commit deadline" || postCommit {
-						if err := wire.bindWire(w); err != nil {
+					if !recovering && (outcome == "pre-commit deadline" || postCommit) {
+						if err := thisWire.bindWire(w); err != nil {
 							return err
 						}
-						if postCommit {
+						lookups := 1
+						if firstFrameVeto {
+							lookups = 2
+						}
+						for i := 0; postCommit && i < lookups; i++ {
 							frame, err := w.read()
 							if err != nil {
 								return err
@@ -567,17 +641,27 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 							if len(frame) != 2 || frame["type"] != "receipt" || !snajpagentNativeID.MatchString(id) {
 								return errors.New("expected original receipt miss before issue")
 							}
+							postCommitLookups.Add(1)
 							if err := w.reply(initialInputFrame{"type": "result", "id": id, "status": "unknown"}); err != nil {
 								return err
 							}
 						}
 						return w.closed()
 					}
-					proved, err := acceptDurableWorkerDirect(w, wire)
+					proved, err := acceptDurableWorkerDirect(w, thisWire)
 					if err != nil {
 						return err
 					}
-					submitted.Add(1)
+					firstFrame := submitted.Add(1) == 1
+					if stopAfterFrame {
+						close(entered)
+						<-allowInspectReturn
+						// Lost reply after a complete frame remains ambiguous.
+						return nil
+					}
+					if firstFrame && recovering {
+						f.checkpoint.Store(true)
+					}
 					if err := w.reply(proved.reply(sessionview.Committed, bound.Sequence+1, "input_received")); err != nil {
 						return err
 					}
@@ -591,7 +675,133 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 					return err
 				})
 				client, err := sessionview.Dial(ctx, socket, identity)
-				return client, context.Context.Err, err
+				recheck := func(ctx context.Context) error {
+					if firstFrameVeto && !recovering && postCommitLookups.Load() == 2 && afterLookupChecks.Add(1) == 2 {
+						return errors.New("private fixture frame veto")
+					}
+					return ctx.Err()
+				}
+				return client, recheck, err
+			}
+
+			if strings.HasPrefix(outcome, "same lead Stop") {
+				f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+					head, err := store.LoadIntake(ctx, key)
+					if err != nil {
+						return err
+					}
+					pass, cancel := context.WithCancel(ctx)
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						s.processSnajpagentDurableSend(pass, store, head)
+					}()
+					released := false
+					defer func() {
+						cancel()
+						if !released {
+							close(allowInspectReturn)
+						}
+						<-done
+					}()
+					select {
+					case <-entered:
+					case <-done:
+						return fmt.Errorf("worker did not enter same-lead owner check")
+					case <-time.After(5 * time.Second):
+						return fmt.Errorf("timed out waiting for worker's owner check")
+					}
+					stopChecks := stopAdmission.Load()
+					started := time.Now()
+					err = resolveStop()
+					elapsed := time.Since(started).Milliseconds()
+					if stopAfterFrame {
+						if !errors.Is(err, context.DeadlineExceeded) || submitted.Load() != 1 {
+							return fmt.Errorf("Stop crossed a possible frame: %v, frames %d", err, submitted.Load())
+						}
+						close(allowInspectReturn)
+						released = true
+						<-done
+						row, err := store.LoadIntake(ctx, key)
+						if err != nil || row.State != inputdelivery.ManagedIntakeDispatching || row.Attempt != 1 {
+							return fmt.Errorf("possible native write was not kept linked: %v", err)
+						}
+						attempt, err := store.LoadIntakeAttempt(ctx, row)
+						if err != nil || attempt.InputProof.State != "" {
+							return fmt.Errorf("lost frame reply invented a refusal: %v", err)
+						}
+						t.Logf("Stop retained the %dms lock refusal after a complete frame", elapsed)
+						return nil
+					}
+					if err != nil || stopAdmission.Load() <= stopChecks {
+						return fmt.Errorf("same-lead Stop failed during delayed owner check: %v, elapsed=%dms policy_calls=%d", err, elapsed, stopAdmission.Load())
+					}
+					select {
+					case <-done:
+						return fmt.Errorf("worker slot finished before its canceled Inspect")
+					default:
+					}
+					t.Logf("Stop resolved in %dms while canceled Inspect still waited", elapsed)
+					row, err := store.LoadIntake(ctx, key)
+					var attempt int64
+					if stopPostLink {
+						attempt = 1
+					}
+					if err != nil || row.State != inputdelivery.ManagedIntakeQueued || row.Attempt != attempt || submitted.Load() != 0 {
+						return fmt.Errorf("race did not leave the original queued with zero frames: %s %d %v", row.State, row.Attempt, err)
+					}
+					if stopPostLink {
+						linked, err := store.LoadIntakeAttempt(ctx, row)
+						if err != nil || linked.InputProof.State != inputdelivery.ManagedProofRefused {
+							return fmt.Errorf("Stop lost the acknowledged pre-frame proof: %v", err)
+						}
+					} else if f.connects.Load() != 0 {
+						return fmt.Errorf("pre-link Stop reached native issue")
+					}
+					return nil
+				})
+				if !stopPostLink {
+					return
+				}
+				// Stop released its target. Model either a proved completed
+				// Stop or a request that left no Stop record.
+				if stopSettled {
+					saveSupersedingStop()
+				}
+				recovering = true
+				before := f.connects.Load()
+				if err := s.startSnajpagentDurableSend(ctx); err != nil {
+					t.Fatal(err)
+				}
+				wait, cancel := context.WithTimeout(ctx, 6*time.Second)
+				defer cancel()
+				f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+					for wait.Err() == nil {
+						if err := peerError.Load(); err != nil {
+							return *err
+						}
+						row, err := store.LoadIntake(wait, key)
+						if err != nil {
+							return err
+						}
+						if row.State == inputdelivery.ManagedIntakeSent || row.State == inputdelivery.ManagedIntakeNotSent {
+							if stopSettled && (row.State != inputdelivery.ManagedIntakeNotSent || row.Attempt != 1 ||
+								f.connects.Load() != before || submitted.Load() != 0) {
+								return fmt.Errorf("completed Stop did not supersede the exact requeued head")
+							}
+							if !stopSettled && (row.State != inputdelivery.ManagedIntakeSent || row.Attempt != 2 || submitted.Load() != 1) {
+								return fmt.Errorf("worker did not resume the original after abandoned Stop")
+							}
+							return nil
+						}
+						select {
+						case <-wait.Done():
+						case <-time.After(15 * time.Millisecond):
+						}
+					}
+					return wait.Err()
+				})
+				return
 			}
 			if outcome == "shutdown" {
 				if err := s.startSnajpagentDurableSend(ctx); err != nil {
@@ -619,10 +829,12 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 			}{
 				"quiet pin hold":       {"pin", "none", "held", inputdelivery.ManagedIntakeQueued, 0},
 				"pre-commit deadline":  {"pre_commit", "inspect", "deadline", inputdelivery.ManagedIntakeQueued, 0},
-				"post-commit deadline": {"post_commit", "inspect", "deadline", inputdelivery.ManagedIntakeDispatching, 1},
-				"post-commit hold":     {"post_commit", "inspect", "held", inputdelivery.ManagedIntakeDispatching, 1},
+				"post-commit deadline": {"post_commit", "inspect", "deadline", inputdelivery.ManagedIntakeQueued, 1},
+				"post-commit hold":     {"post_commit", "inspect", "held", inputdelivery.ManagedIntakeQueued, 1},
+				"first frame veto":     {"frame", "none", "held", inputdelivery.ManagedIntakeQueued, 1},
 			}
 			if hold, ok := holds[outcome]; ok {
+				var originalAttempt inputdelivery.ManagedAttempt
 				f.withStore(t, func(store *inputdelivery.ManagedStore) error {
 					row, err := store.LoadIntake(ctx, key)
 					if err != nil {
@@ -645,9 +857,24 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 					}
 					if current.Native != nil {
 						linked, err := store.LoadIntakeAttempt(ctx, current)
-						if err != nil || linked.InputProof.State != "" {
-							return fmt.Errorf("post-commit failure invented native proof: %v", err)
+						want := fmt.Sprintf(`{"diagnostic":%q,"schema":1}`, inputdelivery.ManagedDirectNonissueDiagnostic)
+						if err != nil || linked.InputProof.State != inputdelivery.ManagedProofRefused ||
+							string(linked.InputProof.Detail) != want || linked.InputProof.Sequence != 0 || !linked.InputIssued {
+							return fmt.Errorf("acknowledged failure did not retain the exact zero-effect proof: %v", err)
 						}
+						receipt, err := snajpagentDurableSavedDirect(ctx, store, current, linked)
+						if err != nil || receipt.Status != sessionview.Rejected || s.snajpagentDurableDirectCanRenew(lead, receipt) {
+							return fmt.Errorf("local proof failed its saved check or looked like a native retry: %v", err)
+						}
+						if _, err := snajpagentDirectProof(receipt, receipt.Request); !errors.Is(err, inputdelivery.ErrInvalid) {
+							return fmt.Errorf("the live receipt converter accepted the reserved local proof: %v", err)
+						}
+						if seq, files, ok := snajpagentArchiveDirectSequence(ref, lead.custody,
+							SnajpagentReceiptAdmission{ExpectedReceiptID: current.Destination.ReceiptID, ExpectedReceiptSHA256: current.Destination.ReceiptSHA256},
+							stop.Settled{}, linked); !ok || seq != 0 || files != nil {
+							return fmt.Errorf("unchanged Archive reader rejected the local zero-effect proof")
+						}
+						originalAttempt = linked
 					}
 					return nil
 				})
@@ -657,6 +884,49 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 					strings.Contains(lines, scope.Slug) || strings.Contains(lines, key.ID) {
 					t.Fatalf("unsafe or inaccurate worker hold diagnostic: %q", lines)
 				}
+				if !firstFrameVeto {
+					return
+				}
+				// No ingress after either 202. The reopened dispatcher must
+				// deliver the same original, then let its follower advance.
+				f.reopenPaired(t, GatewayTurnsWrite)
+				s = f.server
+				s.installedTeams, s.config.SnajpagentNew = teamsConfig, installed
+				recovering = true
+				if err := s.startSnajpagentDurableSend(ctx); err != nil {
+					t.Fatal(err)
+				}
+				wait, cancel := context.WithTimeout(ctx, 8*time.Second)
+				defer cancel()
+				f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+					for wait.Err() == nil {
+						if err := peerError.Load(); err != nil {
+							return *err
+						}
+						later, err := store.LoadIntake(wait, follower)
+						if err != nil {
+							return err
+						}
+						if later.State == inputdelivery.ManagedIntakeSent {
+							first, err := store.LoadIntake(wait, key)
+							if err != nil || first.State != inputdelivery.ManagedIntakeSent || first.Attempt != 2 || later.Attempt != 1 ||
+								uint64(first.Sequence) != ack.Sequence || submitted.Load() != 2 {
+								return fmt.Errorf("restart changed delivery identity or order: %v", err)
+							}
+							prior, err := store.Claimed(wait, *originalAttempt.Claim)
+							if err != nil || !reflect.DeepEqual(prior, originalAttempt) ||
+								*first.Native == *prior.Claim || *later.Native == *first.Native {
+								return fmt.Errorf("restart changed or reused the first native claim: %v", err)
+							}
+							return nil
+						}
+						select {
+						case <-wait.Done():
+						case <-time.After(15 * time.Millisecond):
+						}
+					}
+					return wait.Err()
+				})
 				return
 			}
 			var nextKey inputdelivery.ManagedIntakeKey

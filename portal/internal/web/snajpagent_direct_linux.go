@@ -105,6 +105,7 @@ type snajpagentDirectIssue struct {
 	waitForTimer    func(context.Context, *sessionview.Client, snajpagentDirectPin, *inputdelivery.ManagedStore) error
 	checkStop       func(context.Context, stop.Settled) error
 	commitIssue     func(context.Context, *inputdelivery.ManagedAttempt, inputdelivery.ManagedAttempt) error
+	onUnwritten     func(inputdelivery.ManagedAttempt, func(context.Context) error) error
 	store           *inputdelivery.ManagedStore
 	renewableOffer  bool
 	allowRenewal    bool
@@ -1327,6 +1328,9 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 	d.commitIssue = issue.commitIssue
 	issued, err := d.saveIssued(ctx, row, admit)
 	if err != nil {
+		if issue.onUnwritten != nil && issued.InputIssued {
+			return held, errors.Join(err, issue.onUnwritten(issued, d.checkRead))
+		}
 		if err == inputdelivery.ErrDirectIntakeHead && files != nil && d.reserved == nil && d.commitIssue == nil {
 			prior, readErr := d.store.Load(ctx, d.key)
 			if errors.Is(readErr, inputdelivery.ErrNotFound) {
@@ -1384,9 +1388,28 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 		_ = live.client.Close()
 		return d.access.recoverIssued(ctx, d, issued, cause)
 	}
+	var firstFrameCheckFailed bool
+	if issue.onUnwritten != nil {
+		check := checkFrame
+		beforeFrame := true
+		checkFrame = func(ctx context.Context) error {
+			err := check(ctx)
+			if beforeFrame {
+				beforeFrame = false
+				if pass := snajpagentPlainSendPassFrom(ctx); err == nil && pass != nil {
+					err = pass.enterFrame(ctx)
+				}
+				firstFrameCheckFailed = err != nil
+			}
+			return err
+		}
+	}
 	snajpagentDurableStage(ctx, "frame")
 	observation, err := adapter.DispatchClient(ctx, identity, d.access.Client, live.controller, checkFrame)
 	if err != nil {
+		if firstFrameCheckFailed {
+			return held, errors.Join(err, issue.onUnwritten(issued, d.checkRead))
+		}
 		var actionDenied snajpagentDirectActionDenied
 		receipt := observation.Native
 		if errors.As(err, &actionDenied) && receipt.ScopedFor(request) && receipt.Status != sessionview.Unknown {
@@ -1630,7 +1653,9 @@ func (d snajpagentDirectDelivery) saveIssued(ctx context.Context, row inputdeliv
 		}
 		snajpagentDurableStage(ctx, "post_commit")
 		if err := admit(); err != nil {
-			return zero, err
+			// Only the acknowledged caller may use this row as evidence
+			// that the final check reached no frame.
+			return issued, err
 		}
 		return issued, nil
 	}
@@ -1743,6 +1768,13 @@ type snajpagentDirectProofDetail struct {
 }
 
 func snajpagentDirectProof(receipt sessionview.DirectReceipt, request sessionview.DirectRequest) (inputdelivery.ManagedInputProof, error) {
+	if receipt.Detail == inputdelivery.ManagedDirectNonissueDiagnostic {
+		return inputdelivery.ManagedInputProof{}, inputdelivery.ErrInvalid
+	}
+	return encodeSnajpagentDirectProof(receipt, request)
+}
+
+func encodeSnajpagentDirectProof(receipt sessionview.DirectReceipt, request sessionview.DirectRequest) (inputdelivery.ManagedInputProof, error) {
 	if !receipt.ScopedFor(request) {
 		return inputdelivery.ManagedInputProof{}, inputdelivery.ErrInvalid
 	}
@@ -1765,7 +1797,8 @@ func snajpagentSavedDirectReceipt(proof inputdelivery.ManagedInputProof, request
 		return sessionview.DirectReceipt{}, nil
 	}
 	var detail snajpagentDirectProofDetail
-	if json.Unmarshal(proof.Detail, &detail) != nil || detail.Schema != 1 {
+	if json.Unmarshal(proof.Detail, &detail) != nil || detail.Schema != 1 ||
+		detail.Diagnostic == inputdelivery.ManagedDirectNonissueDiagnostic && proof.State != inputdelivery.ManagedProofRefused {
 		return sessionview.DirectReceipt{}, inputdelivery.ErrInvalid
 	}
 	status := sessionview.Unknown
@@ -1779,7 +1812,7 @@ func snajpagentSavedDirectReceipt(proof inputdelivery.ManagedInputProof, request
 	}
 	receipt := sessionview.DirectReceipt{Request: request, Status: status, Scoped: true,
 		Sequence: proof.Sequence, Event: proof.Event, Detail: detail.Diagnostic}
-	expected, err := snajpagentDirectProof(receipt, request)
+	expected, err := encodeSnajpagentDirectProof(receipt, request)
 	if err != nil || expected.State != proof.State || expected.RequestID != proof.RequestID ||
 		proof.TurnID != "" || !bytes.Equal(expected.Detail, proof.Detail) {
 		return sessionview.DirectReceipt{}, inputdelivery.ErrInvalid

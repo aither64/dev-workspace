@@ -170,6 +170,11 @@ func (s *Server) processSnajpagentDurableSend(parent context.Context, discovery 
 	}
 	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
+	if hold != nil {
+		var pass *snajpagentPlainSendPass
+		ctx, pass = newSnajpagentPlainSendPass(ctx)
+		defer pass.finish()
+	}
 	scope := s.snajpagentHistoryScope(due.Key.Session.Slug)
 	err := s.withSnajpagentDurableHead(ctx, scope, due, func(lead *snajpagentHistoryLead, store *inputdelivery.ManagedStore,
 		row inputdelivery.ManagedIntake,
@@ -215,6 +220,13 @@ func (s *Server) withSnajpagentDurableHead(ctx context.Context, scope Snajpagent
 		return errSnajpagentDurableSendCustody
 	}
 	snajpagentDurableStage(ctx, "destination_lock")
+	if pass := snajpagentPlainSendPassFrom(ctx); pass != nil {
+		release, err := s.snajpagentPlainSendPriority.register(lead.audience.handle, pass)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	unlock, err := lead.lockDeliveryDestination(wait, s, due.Destination.Handle.Conversation)
 	cancel()
@@ -293,7 +305,25 @@ func (s *Server) advanceSnajpagentDurableSend(ctx context.Context, lead *snajpag
 		if prior != nil {
 			return sessionlaunch.ErrHeld
 		}
-		won, err := store.IssueIntake(ctx, row, issued, func(ctx context.Context, _ inputdelivery.ManagedAttempt) error { return ctx.Err() })
+		commit := func(ctx context.Context) error {
+			won, err := store.IssueIntake(ctx, row, issued, func(ctx context.Context, _ inputdelivery.ManagedAttempt) error { return ctx.Err() })
+			if err == nil && !won {
+				return inputdelivery.ErrConflict
+			}
+			return err
+		}
+		if pass := snajpagentPlainSendPassFrom(ctx); pass != nil {
+			return pass.commit(ctx, commit)
+		}
+		return commit(ctx)
+	}
+	job.onUnwritten = func(issued inputdelivery.ManagedAttempt, checkRead func(context.Context) error) error {
+		cleanup, cancel := context.WithTimeout(s.operationContext, time.Second)
+		defer cancel()
+		if err := checkRead(cleanup); err != nil {
+			return err
+		}
+		won, err := store.RequeueUnwrittenIntakeDirect(cleanup, row, issued, time.Now().Add(2*time.Second).UnixMilli())
 		if err == nil && !won {
 			return inputdelivery.ErrConflict
 		}
@@ -313,6 +343,11 @@ func (s *Server) advanceSnajpagentDurableSend(ctx context.Context, lead *snajpag
 		// A persisted terminal or Pending proof can settle immediately.
 		// A live lookup is the next due pass if the original frame was lost.
 		return s.updateSnajpagentDurableReceipt(ctx, lead, store, current)
+	}
+	if current.State == inputdelivery.ManagedIntakeQueued && current.Attempt != row.Attempt {
+		// The no-frame transaction already scheduled this head. Reopen
+		// every guard on the next pass, including any intervening Stop.
+		return issueErr
 	}
 	if errors.Is(issueErr, errSnajpagentDurableSendSuperseded) {
 		return s.refuseSnajpagentDurableSend(ctx, store, current, admit)

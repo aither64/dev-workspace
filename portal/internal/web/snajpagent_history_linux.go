@@ -3204,7 +3204,13 @@ func observeSnajpagentHistoryOwner(ctx context.Context, host snajpagentHistoryHo
 	hostcontroller.HostObservation, supervisor.Observation, supervisor.WorkerWireReply, error,
 ) {
 	snajpagentDurableOwnerCheck(ctx, "inspect")
-	fresh, err := host.Inspect(ctx, lead.Host)
+	inspect := host.Inspect
+	if pass := snajpagentPlainSendPassFrom(ctx); pass != nil {
+		inspect = func(ctx context.Context, ref hostcontroller.RequestRef) (hostcontroller.HostObservation, error) {
+			return pass.inspect(ctx, host, ref)
+		}
+	}
+	fresh, err := inspect(ctx, lead.Host)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return hostcontroller.HostObservation{}, supervisor.Observation{}, supervisor.WorkerWireReply{}, context.DeadlineExceeded

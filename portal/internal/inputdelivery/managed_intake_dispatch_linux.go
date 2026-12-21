@@ -128,12 +128,7 @@ func (s *ManagedStore) IssueIntake(ctx context.Context, prior ManagedIntake, iss
 		if err := s.insertManagedAttempt(ctx, issued, body); err != nil {
 			return err
 		}
-		next := current
-		next.State = ManagedIntakeDispatching
-		next.Revision++
-		next.Attempt++
-		next.Native = issued.Claim
-		if err := s.updateIntake(ctx, current, next); err != nil {
+		if err := s.updateIntake(ctx, current, linkedIntake(current, issued)); err != nil {
 			return err
 		}
 		won = true
@@ -143,6 +138,69 @@ func (s *ManagedStore) IssueIntake(ctx context.Context, prior ManagedIntake, iss
 		err = ctx.Err()
 	}
 	return won && err == nil, err
+}
+
+func linkedIntake(queued ManagedIntake, issued ManagedAttempt) ManagedIntake {
+	queued.State = ManagedIntakeDispatching
+	queued.Revision++
+	queued.Attempt++
+	queued.Native = issued.Claim
+	return queued
+}
+
+// ManagedDirectNonissueDiagnostic is reserved for a local, positive no-frame
+// proof. Its encoding remains readable by the existing Direct proof readers.
+const ManagedDirectNonissueDiagnostic = "portal: Direct frame not attempted"
+
+// RequeueUnwrittenIntakeDirect is for the original issuer holding destination
+// exclusion after acknowledged IssueIntake and positive proof that it never
+// entered frame submission. Neither a saved empty proof nor a native miss
+// qualifies. Keep the claim and FIFO head together in one write.
+func (s *ManagedStore) RequeueUnwrittenIntakeDirect(ctx context.Context, queued ManagedIntake,
+	issued ManagedAttempt, nextMS int64,
+) (bool, error) {
+	if queued.State != ManagedIntakeQueued || !queued.Head || queued.Request == nil ||
+		!queued.Request.plainLead(queued.Key) || queued.Attempt < 0 || queued.Attempt == math.MaxInt64 ||
+		nextMS <= 0 || !plainReservedDirect(issued) || !issued.InputIssued || issued.Retired ||
+		issued.Validate(s.workspace) != nil || issued.InputProof.State != "" ||
+		!intakeMatchesAttempt(queued, issued, ManagedIntakeAttemptID(queued)) {
+		return false, ErrInvalid
+	}
+	before, err := encodeManaged(issued)
+	if err != nil {
+		return false, err
+	}
+	proved := issued
+	proved.InputProof = ManagedInputProof{
+		State: ManagedProofRefused, RequestID: issued.Claim.RequestID,
+		Detail: json.RawMessage(`{"diagnostic":"` + ManagedDirectNonissueDiagnostic + `","schema":1}`),
+	}
+	body, err := encodeManaged(proved)
+	if err != nil {
+		return false, err
+	}
+	return s.changeIntakeHead(ctx, linkedIntake(queued, issued), func(ctx context.Context, current ManagedIntake) error {
+		saved, err := s.intakeAttempt(ctx, current)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(saved, issued) {
+			return ErrConflict
+		}
+		key, claim := issued.Key, issued.Claim
+		result, err := s.db.ExecContext(ctx, `UPDATE managed_attempts SET body=?
+WHERE kind=? AND session_workspace=? AND session_slug=? AND session_incarnation=? AND member=? AND conversation=? AND external_id=?
+AND native_session=? AND native_instance=? AND native_id=? AND body=?`,
+			body, key.Kind, key.Session.Workspace, key.Session.Slug, key.Session.Incarnation, key.Member, key.Conversation, key.ExternalID,
+			claim.SessionID, claim.InstanceID, claim.RequestID, before)
+		if err != nil {
+			return err
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			return errors.Join(ErrConflict, err)
+		}
+		return s.requeueIntake(ctx, current, nextMS)
+	})
 }
 
 func (s *ManagedStore) intakeAttempt(ctx context.Context, r ManagedIntake) (ManagedAttempt, error) {
@@ -268,11 +326,15 @@ func (s *ManagedStore) RetryIntake(ctx context.Context, prior ManagedIntake, nex
 		if err := admit(ctx, attempt); err != nil {
 			return err
 		}
-		next := current
-		next.State, next.NextAttemptMS = ManagedIntakeQueued, nextMS
-		next.Revision++
-		return s.updateIntake(ctx, current, next)
+		return s.requeueIntake(ctx, current, nextMS)
 	})
+}
+
+func (s *ManagedStore) requeueIntake(ctx context.Context, current ManagedIntake, nextMS int64) error {
+	next := current
+	next.State, next.NextAttemptMS = ManagedIntakeQueued, nextMS
+	next.Revision++
+	return s.updateIntake(ctx, current, next)
 }
 
 // ErrComposerIntakeHead certifies that a different pending delivery blocked

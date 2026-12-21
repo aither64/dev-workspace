@@ -593,3 +593,101 @@ func TestManagedIntakeRejectsSchemaDrift(t *testing.T) {
 		t.Fatal("v1 acquired the v2 intake", err)
 	}
 }
+
+func TestManagedIntakeUnwrittenDirectRequeueAtomic(t *testing.T) {
+	for _, outcome := range []string{"acknowledged", "lost reply", "rolled back", "stale body", "stale head", "dropped"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx := t.Context()
+			root, scope, store := newManagedIntakeFixture(t)
+			first := admitIntakeFixture(t, store, 1)
+			later := admitIntakeFixture(t, store, 2)
+			issued := intakeAttemptFixture(first, managedDirectNative)
+			if won, err := store.IssueIntake(ctx, first, issued, managedAllow); err != nil || !won {
+				t.Fatal(won, err)
+			}
+			linked, err := store.LoadIntake(ctx, first.Key)
+			if err != nil || linked.State != ManagedIntakeDispatching {
+				t.Fatal("missing issued link", err)
+			}
+			originalCommit := store.commit
+			lost := errors.New("fixture commit acknowledgement lost")
+			switch outcome {
+			case "lost reply", "rolled back":
+				store.commit = func(ctx context.Context) error {
+					if outcome == "lost reply" {
+						if err := originalCommit(ctx); err != nil {
+							return err
+						}
+					}
+					return lost
+				}
+			case "stale body":
+				issued.Intent.ControllerGeneration++
+			case "stale head":
+				first.Revision++
+			}
+			won, err := store.RequeueUnwrittenIntakeDirect(ctx, first, issued, 200)
+			switch outcome {
+			case "acknowledged", "dropped":
+				if !won || err != nil {
+					t.Fatal(won, err)
+				}
+			case "lost reply", "rolled back":
+				if won || !errors.Is(err, lost) {
+					t.Fatal("uncertain transaction was acknowledged", won, err)
+				}
+			case "stale body":
+				if won || !errors.Is(err, ErrConflict) {
+					t.Fatal("crossed issued body permitted cleanup", won, err)
+				}
+			case "stale head":
+				if won || err != nil {
+					t.Fatal("crossed head permitted cleanup", won, err)
+				}
+			}
+			if err := store.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			cold, err := OpenProvisionedManaged(ctx, root, scope, testGate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cold.Close(context.Background())
+			current, err := cold.LoadIntake(ctx, first.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claim, err := cold.LoadIntakeAttempt(ctx, current)
+			if err != nil || !claim.InputIssued || *claim.Claim != *linked.Native || current.Attempt != 1 ||
+				current.Sequence != linked.Sequence || !current.Head {
+				t.Fatal("reopen lost the original claim or FIFO", err)
+			}
+			if outcome == "rolled back" || outcome == "stale body" || outcome == "stale head" {
+				if !reflect.DeepEqual(current, linked) || claim.InputProof.State != "" {
+					t.Fatal("uncertain or stale cleanup changed the linked attempt")
+				}
+				return
+			}
+			want := ManagedInputProof{State: ManagedProofRefused, RequestID: issued.Claim.RequestID,
+				Detail: json.RawMessage(`{"diagnostic":"portal: Direct frame not attempted","schema":1}`)}
+			if !reflect.DeepEqual(claim.InputProof, want) || current.State != ManagedIntakeQueued ||
+				current.Revision != linked.Revision+1 || current.NextAttemptMS != 200 {
+				t.Fatal("store split the no-frame proof from the exact requeue")
+			}
+			if outcome == "dropped" {
+				dropped, err := cold.DropIntake(ctx, first.Key, first.Destination, intakeAllow)
+				if err != nil || dropped.State != ManagedIntakeDropped {
+					t.Fatal("Drop did not win the requeued head", err)
+				}
+				again := intakeAttemptFixture(current, managedReportNative)
+				if won, err := cold.IssueIntake(ctx, current, again, managedAllow); won || err != nil {
+					t.Fatal("stale worker could issue after Drop", won, err)
+				}
+				due, err := cold.DueIntake(ctx, 200, ManagedIntakeCursor{}, 3)
+				if err != nil || len(due) != 1 || due[0].Key != later.Key {
+					t.Fatal("Drop did not advance the exact follower", err)
+				}
+			}
+		})
+	}
+}

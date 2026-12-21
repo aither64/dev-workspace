@@ -353,6 +353,19 @@ portal instance unit for both steps.
    serving socket peer and effective command. Compatible restarts keep the
    enable option so the portal can pick up saved deliveries.
 
+A plain lead delivery can return to the head of the queue if the portal
+acknowledged its attempt and then proved that it never entered frame
+submission. The original delivery ID and its position stay the same. The
+next pass checks current settings and Stop before trying again. An uncertain
+commit or possible write keeps the original attempt linked for recovery.
+The saved zero-effect proof uses the existing Direct record format, which
+Archive and retained readers can still read after the queue drains.
+
+An authorized Stop on the same lead asks the worker to yield before a
+possible frame. Stop still has its ordinary 200 ms lock acquisition budget.
+An in-progress commit, a frame already authorized, slow cleanup or an
+independent lock holder can exhaust that budget.
+
 Before reverting to a portal that is unaware of saved deliveries, close
 admission and settle outstanding deliveries on the enabled viewer. Drain
 HTTP requests and the worker under the site's guarded transition. Verify

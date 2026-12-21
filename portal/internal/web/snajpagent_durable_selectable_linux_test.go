@@ -143,6 +143,7 @@ func TestSnajpagentDurableSendSelectableSoloRestart(t *testing.T) {
 		return snajpagentDirectPin{snapshot: pinned.snapshot, initial: state, observe: pinned.observe, close: pinned.close}, nil
 	}
 	var frames atomic.Int32
+	var postLinkHold bool
 	runPeer := func(w *initialInputWirePeer, timerBusy, attached bool) error {
 		features := []string{"observe", "control", "receipts", sessionview.DirectSubmitCapability,
 			sessionview.SelectPrimaryCapability, sessionview.SnapshotReadyCapability, sessionview.GoalReadCapability,
@@ -181,6 +182,20 @@ func TestSnajpagentDurableSendSelectableSoloRestart(t *testing.T) {
 		if attached {
 			if err := w.exchange(initialInputFrame{"type": "reserve"},
 				initialInputFrame{"type": "error", "message": "session already has a controller or reservation"}); err != nil {
+				return err
+			}
+			return w.closed()
+		}
+		if postLinkHold {
+			if err := wire.bindWire(w); err != nil {
+				return err
+			}
+			frame, err := w.read()
+			id, _ := frame["id"].(string)
+			if err != nil || len(frame) != 2 || frame["type"] != "receipt" || !snajpagentNativeID.MatchString(id) {
+				return fmt.Errorf("D expected the exact pre-commit receipt miss: %v", err)
+			}
+			if err := w.reply(initialInputFrame{"type": "result", "id": id, "status": "unknown"}); err != nil {
 				return err
 			}
 			return w.closed()
@@ -263,6 +278,35 @@ func TestSnajpagentDurableSendSelectableSoloRestart(t *testing.T) {
 	}
 	assertUnissued()
 
+	// The D binder adds an Inspect. Hold the fourth check after the
+	// acknowledged link, before the original frame can reach the writer.
+	postLinkHold = true
+	f.peer = func(w *initialInputWirePeer) error { return runPeer(w, false, false) }
+	initialInspects := f.host.hostInspects.Load()
+	f.host.inspect = func(ctx context.Context, call int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+		if call-initialInspects == 4 {
+			return fresh, sessionlaunch.ErrHeld
+		}
+		return fresh, ctx.Err()
+	}
+	if err := attempt(); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("D post-link hold did not reach the final check: %v", err)
+	}
+	awaitInitialInputPeer(t, f.done)
+	requeued := load()
+	if requeued.State != inputdelivery.ManagedIntakeQueued || requeued.Attempt != 1 || !requeued.Head ||
+		requeued.Sequence != queued.Sequence || frames.Load() != 0 {
+		t.Fatal("D did not retain the same queued head after proving no frame")
+	}
+	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+		attempt, err := store.LoadIntakeAttempt(ctx, requeued)
+		if err != nil || attempt.InputProof.State != inputdelivery.ManagedProofRefused || attempt.InputProof.Sequence != 0 {
+			return fmt.Errorf("D lost the first private refusal: %v", err)
+		}
+		return nil
+	})
+	postLinkHold = false
+
 	reopen()
 	var wireErr atomic.Pointer[error]
 	f.peer = func(w *initialInputWirePeer) error {
@@ -287,8 +331,8 @@ func TestSnajpagentDurableSendSelectableSoloRestart(t *testing.T) {
 		}
 		row := load()
 		if row.State == inputdelivery.ManagedIntakeSent {
-			if row.Attempt != 1 || row.Native == nil || row.Sequence != queued.Sequence || frames.Load() != 1 ||
-				f.connects.Load() != 3 || operators.Load() != 0 {
+			if row.Attempt != 2 || row.Native == nil || *row.Native == *requeued.Native || row.Sequence != queued.Sequence || frames.Load() != 1 ||
+				f.connects.Load() != 4 || operators.Load() != 0 {
 				t.Fatal("restart did not deliver the original queue position exactly once without an operator")
 			}
 			if inspections := f.host.hostInspects.Load() - inspectBefore; inspections != 4 {
