@@ -95,7 +95,11 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 			return held, sessionlaunch.ErrHeld
 		}
 		snajpagentDurableStage(ctx, "launch")
-		if custody.Spec.Worker.FixedPrimarySelection || lead.selection.Selectable && services.selectionMenu != nil {
+		worker := custody.Spec.Worker
+		if worker.AllowPrimarySelection && services.selectionMenu == nil {
+			return held, sessionlaunch.ErrHeld
+		}
+		if snajpagentCanSelectPrimary(worker) {
 			if err := s.bindSnajpagentDeliverySelection(ctx, lead); err != nil {
 				return held, err
 			}
@@ -158,14 +162,30 @@ func (s *Server) snajpagentDurableDirectTimerProof(ctx context.Context, client *
 	pin snajpagentDirectPin, _ *inputdelivery.ManagedStore,
 ) error {
 	bound := sessionview.DirectWatermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
-	proved, err := snajpagentDirectSnapshotExcludesTimers(ctx, client, bound, pin.initial.ActiveGoals.GoalSetRevision)
-	if err != nil {
+	wait, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+
+	var err error
+	if revision := pin.initial.ActiveGoals.GoalSetRevision; revision != 0 {
+		err = client.GoalSnapshotReady(wait, bound, revision)
+		// D can report a nonzero revision for an empty goal map. Only a
+		// positive plain echo on the original peer and cut can clear this hold.
+		if errors.Is(err, sessionview.ErrSnapshotConflict) {
+			err = client.SnapshotReady(wait, bound)
+		}
+	} else {
+		err = client.SnapshotReady(wait, bound)
+	}
+	switch {
+	case err == nil:
+		return wait.Err()
+	case errors.Is(err, sessionview.ErrUnsupported), errors.Is(err, sessionview.ErrSnapshotBusy),
+		errors.Is(err, sessionview.ErrSnapshotUnavailable), errors.Is(err, sessionview.ErrSnapshotConflict),
+		errors.Is(err, sessionview.ErrSnapshotInvalid):
+		return errSnajpagentDirectTimerUnavailable
+	default:
 		return err
 	}
-	if !proved {
-		return errSnajpagentDirectTimerUnavailable
-	}
-	return ctx.Err()
 }
 
 // These reasons certify pre-append refusal only on the exact qualified

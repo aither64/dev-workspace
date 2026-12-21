@@ -1479,7 +1479,7 @@ func (f *protectedDirectHTTPFixture) withStore(t *testing.T, run func(*inputdeli
 
 // Use the installed constructor and startup slot. Replace only the endpoint
 // ports after startup so the retained Ready and store are real fixture state.
-func (f *protectedDirectHTTPFixture) reopenPaired(t *testing.T, mode GatewayTurnsMode) {
+func (f *protectedDirectHTTPFixture) reopenPaired(t *testing.T, mode GatewayTurnsMode, configure ...func(*SnajpagentNewServices)) {
 	t.Helper()
 	f.server.Close()
 	config := f.config
@@ -1499,6 +1499,9 @@ func (f *protectedDirectHTTPFixture) reopenPaired(t *testing.T, mode GatewayTurn
 			}
 			return ctx.Err()
 		},
+	}
+	for _, apply := range configure {
+		apply(config.SnajpagentNew)
 	}
 	cold := 0
 	config.CheckSnajpagentColdAdmission = func(ctx context.Context, transition *os.File) error {
