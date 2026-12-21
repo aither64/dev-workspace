@@ -27,7 +27,8 @@ func (s *Server) checkSnajpagentTeamOperator(context.Context, *http.Request) err
 
 func (s *Server) bindSnajpagentCommunication(*communication.Service) {}
 
-func (s *Server) borrowSnajpagentCommunicationLocks(*communication.Service, *piPackageInvocation) {}
+func (s *Server) borrowSnajpagentCommunicationLocks(*communication.Service, *piPackageInvocation, *http.Request) {
+}
 
 func (s *Server) checkSnajpagentCommunicationCandidate(context.Context, communication.EndpointRecord) error {
 	return communication.ErrSnajpagentNativeContact
@@ -43,4 +44,8 @@ func (s *Server) snajpagentTeamLifecycleControls(context.Context, session.Backen
 
 func (s *Server) dispatchSnajpagentArchivedTeamRead(http.ResponseWriter, *http.Request, []string) bool {
 	return false
+}
+
+func (s *Server) checkReportCandidate(context.Context, communication.EndpointRecord) error {
+	return communication.ErrSnajpagentNativeContact
 }

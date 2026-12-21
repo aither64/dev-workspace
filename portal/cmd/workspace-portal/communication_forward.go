@@ -80,6 +80,10 @@ func forwardCommunication(ctx context.Context, workspace, stateRoot, authorityDi
 	if err != nil || len(data) > 1<<20 {
 		return errors.New("communication receipt exceeds its limit or is unavailable")
 	}
+	if response.StatusCode == http.StatusNotFound && caller.Snajpagent != nil &&
+		request.Action == "send" && request.GrantID != "" {
+		return errCommunicationReportForwarder
+	}
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("communication request %s returned HTTP %d; retain the original ID", request.MessageID, response.StatusCode)
 	}

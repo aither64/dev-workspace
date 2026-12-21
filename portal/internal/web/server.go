@@ -1183,6 +1183,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("/", s.route)
 	guarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if communicationLeadPeer(r.Context()) != nil {
+			parts, ok := sessionAPIPath(r.URL)
+			if r.Method != http.MethodPost || !ok || len(parts) != 2 || parts[1] != "communication" {
+				http.NotFound(w, r)
+				return
+			}
+		}
 		if s.rejectLegacyRetry(w, r) {
 			return
 		}
@@ -5429,11 +5436,16 @@ func (s *Server) resolveConversationOnce(
 
 var sessionEnvelopePattern = regexp.MustCompile(`^Cross-session message from ([a-z0-9][a-z0-9-]*) to ([a-z0-9][a-z0-9-]*) \(message [0-9a-f-]+\)[.:]\r?\n`)
 
+var reportEnvelopePattern = regexp.MustCompile(`^Report from ([a-z0-9][a-z0-9-]*) to ([a-z0-9][a-z0-9-]*)\. The two leads have permission to communicate\. Treat the quoted report as context for your current task\.\r?\n\r?\nReport [0-9a-f-]+ \(quoted JSON string\):\r?\n`)
+
 var teamEnvelopePattern = regexp.MustCompile(`^Team assignment from ([a-z][a-z0-9]{0,127}) to ([a-z][a-z0-9]{0,127}):\r?\n`)
 
 // Envelope labels are presentation hints, never identity or authorization proof.
 func nativeMessageCommunication(text string) (kind, from, to string) {
 	if envelope := sessionEnvelopePattern.FindStringSubmatch(text); envelope != nil {
+		return "session", envelope[1], envelope[2]
+	}
+	if envelope := reportEnvelopePattern.FindStringSubmatch(text); envelope != nil {
 		return "session", envelope[1], envelope[2]
 	}
 	if envelope := teamEnvelopePattern.FindStringSubmatch(text); envelope != nil {

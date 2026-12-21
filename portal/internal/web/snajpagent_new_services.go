@@ -45,6 +45,8 @@ const (
 // package. The creation owner independently checks registration and generation
 // with its transition and destination locks held.
 type SnajpagentNewServices struct {
+	// Qualified selected viewer for managed Full lead reports.
+	CheckReportServing func() error
 	// DurableSend requires a serving package and lifecycle paths that
 	// understand retained durable Send intake before admitting any jobs.
 	DurableSend                         bool

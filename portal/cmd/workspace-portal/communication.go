@@ -16,11 +16,14 @@ func communicationCommand(args []string) error {
 	flags := flag.NewFlagSet("communication", flag.ContinueOnError)
 	workspace := flags.String("workspace", "", "workspace root")
 	state := flags.String("user-state-root", "", "private state root")
+	name := flags.String("workspace-name", "", "registered workspace for the selected viewer")
+	registry := flags.String("registry", "", "workspace registration for the selected viewer")
 	authority := flags.String("authority-dir", "", "runtime authority directory")
 	socket := flags.String("socket", "", "Codex socket")
 	slug := flags.String("session-slug", "", "source session")
 	portalSocket := flags.String("portal-socket", "", "serving portal private socket")
 	portalOrigin := flags.String("portal-origin", "", "registered portal origin")
+	approvalStdin := flags.Bool("approval-stdin", false, "original user approval read from request stdin")
 	expected := flags.String("expected-root-thread-id", "", "bound native caller")
 	expire := flags.Bool("expire", false, "lifecycle owner expires grants under its session lock")
 	var admissionOptions communicationAdmissionOptions
@@ -41,7 +44,15 @@ func communicationCommand(args []string) error {
 	if err != nil {
 		return err
 	}
-	admission, err := newCommunicationAdmission(admissionOptions, executable)
+	var checkForwarder func() error
+	if *name != "" || *registry != "" {
+		checkForwarder, err = communicationSelectedForwarder(ctx, admissionOptions, executable,
+			*name, *workspace, *registry, *state, *authority, *socket, *portalSocket, *portalOrigin)
+		if err != nil {
+			return err
+		}
+	}
+	admission, err := newCommunicationAdmissionWithForwarder(admissionOptions, executable, checkForwarder)
 	if err != nil {
 		return err
 	}
@@ -57,6 +68,9 @@ func communicationCommand(args []string) error {
 		service.Store.Schema2Write = admission.withWrite
 	}
 	if *expire {
+		if checkForwarder != nil {
+			return errCommunicationReportForwarder
+		}
 		return service.Expire(ctx, *slug)
 	}
 	var request communication.Request
@@ -86,6 +100,29 @@ func communicationCommand(args []string) error {
 	service.ResolveEndpoint = func(slug string) (communication.EndpointRecord, error) {
 		return communication.EndpointFor(*workspace, *state, slug, false)
 	}
+	if request.Action == "report-pair" {
+		if checkForwarder == nil || admission == nil ||
+			request != (communication.Request{Action: "report-pair", Peer: request.Peer}) {
+			return errCommunicationReportForwarder
+		}
+		if err := admission.recheck(); err != nil {
+			return err
+		}
+		selection, err := service.ReadReportPair(ctx, caller, request.Peer)
+		if err != nil {
+			return err
+		}
+		if err := admission.recheck(); err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(selection)
+	}
+	if checkForwarder != nil && (caller.Snajpagent == nil || request.Action != "allow" && request.Action != "send") {
+		return errCommunicationReportForwarder
+	}
+	if request.ReportPair != "" && (request.Action != "allow" || !*approvalStdin) {
+		return communication.ErrReportSelectionChanged
+	}
 	if caller.Snajpagent != nil && (request.Action == "list" || request.Action == "history") {
 		if admission == nil {
 			return errors.New("communication parent invocation is required")
@@ -97,7 +134,22 @@ func communicationCommand(args []string) error {
 	if request.Action != "list" && request.Action != "history" {
 		peer, err := service.ResolveEndpoint(request.Peer)
 		if err != nil {
+			if request.ReportPair != "" {
+				return communication.ErrReportSelectionChanged
+			}
 			return err
+		}
+		reportSend := communication.IsFullCodexReportSend(caller, peer, request)
+		reportAllow := request.Action == "allow" && communication.FullCodexReportPair(caller, peer)
+		if (reportAllow || request.ReportPair != "") && (request.ReportPair == "" ||
+			request.ReportPair != communication.ReportPairScope(*workspace, caller, peer)) {
+			return communication.ErrReportSelectionChanged
+		}
+		if reportAllow && (!*approvalStdin || !communication.ExplicitReportApproval(request.Approval)) {
+			return communication.ErrReportApproval
+		}
+		if reportSend && checkForwarder == nil || checkForwarder != nil && !(reportSend || reportAllow && caller.Snajpagent != nil) {
+			return errCommunicationReportForwarder
 		}
 		if communication.IsSnajpagentLegacySend(caller, peer, request) {
 			view, err := service.ReadSnajpagentLegacySend(ctx, caller, peer, request)

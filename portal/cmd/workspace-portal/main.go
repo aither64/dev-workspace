@@ -1127,6 +1127,9 @@ func serve(args []string) error {
 			snajpagentNew.AttachCLI = filepath.Join(attachPackage, "bin", "dev-session")
 			snajpagentNew.HoldPairedQueue = selection.displayPair()
 			snajpagentNew.PairedLifecycleCLI = selection.pairedLifecycleCLI()
+			if selection.hasSeparatePrimary() {
+				snajpagentNew.CheckReportServing = selection.check
+			}
 		}
 	}
 	if snajpagentNew != nil && operatorConnection != nil {

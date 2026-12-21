@@ -216,7 +216,7 @@ func validateRequest(caller EndpointRecord, req Request) error {
 	if req.Action != "allow" && req.Action != "revoke" && req.Action != "send" && req.Action != "reply" {
 		return errors.New("unknown communication operation")
 	}
-	if req.GrantID != "" && (req.Action != "revoke" || !messageIDPattern.MatchString(req.GrantID)) {
+	if req.GrantID != "" && (req.Action != "revoke" && !(req.Action == "send" && caller.Snajpagent != nil) || !messageIDPattern.MatchString(req.GrantID)) {
 		return piruntime.ErrScope
 	}
 	if req.Peer == caller.slug() {
@@ -287,6 +287,22 @@ func (s Service) authorizeEndpoint(ctx context.Context, endpoint EndpointRecord,
 }
 
 func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Request) (EndpointView, error) {
+	if req.ReportPair != "" && req.Action != "allow" {
+		return EndpointView{}, ErrReportSelectionChanged
+	}
+	return s.runEndpoint(ctx, caller, req, req.ReportPair)
+}
+
+// RunSettingsReportAllow keeps the displayed identity bound across the
+// existing pair-lock wait. The HTTP caller qualifies Settings independently.
+func (s Service) RunSettingsReportAllow(ctx context.Context, caller EndpointRecord, req Request, scope string) (EndpointView, error) {
+	if req.Action != "allow" || scope == "" || req.ReportPair != "" {
+		return EndpointView{}, ErrReportSelectionChanged
+	}
+	return s.runEndpoint(ctx, caller, req, scope)
+}
+
+func (s Service) runEndpoint(ctx context.Context, caller EndpointRecord, req Request, reportScope string) (EndpointView, error) {
 	if req.Action == "list" || req.Action == "history" {
 		return s.ReadEndpoint(ctx, caller)
 	}
@@ -300,9 +316,15 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 	defer unlock()
 	current, err := s.resolveEndpoint(caller.slug())
 	if err != nil || !current.equal(caller) {
+		if reportScope != "" {
+			return EndpointView{}, ErrReportSelectionChanged
+		}
 		return EndpointView{}, errors.New("calling session identity changed")
 	}
 	peer, err := s.resolveEndpoint(req.Peer)
+	if reportScope != "" && (err != nil || reportScope != ReportPairScope(s.Store.workspace, current, peer)) {
+		return EndpointView{}, ErrReportSelectionChanged
+	}
 	if err != nil {
 		return EndpointView{}, err
 	}
@@ -310,13 +332,25 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 		return s.ReadSnajpagentLegacySend(ctx, caller, peer, req)
 	}
 	contact := caller.Snajpagent != nil && peer.Snajpagent != nil
-	if contact && req.Action == "revoke" && req.GrantID == "" {
+	reportPair := FullCodexReportPair(caller, peer)
+	reportSend := IsFullCodexReportSend(caller, peer, req)
+	reportAllow := reportPair && req.Action == "allow"
+	if reportAllow && reportScope == "" {
+		return EndpointView{}, ErrReportSelectionChanged
+	}
+	if req.Action == "send" && req.GrantID != "" && (!reportSend || req.ReplyTo != "") {
+		return EndpointView{}, piruntime.ErrScope
+	}
+	if (contact || reportPair) && req.Action == "revoke" && req.GrantID == "" {
 		return EndpointView{}, errors.New("Select a specific Communication approval to revoke.")
 	}
-	if req.Action == "allow" && (caller.Snajpagent != nil || peer.Snajpagent != nil) && (!contact || s.Contact == nil || s.CheckContact == nil) {
+	if req.Action == "allow" && !reportAllow && (caller.Snajpagent != nil || peer.Snajpagent != nil) && (!contact || s.Contact == nil || s.CheckContact == nil) {
 		return EndpointView{}, ErrSnajpagentNativeContact
 	}
 	for _, endpoint := range []EndpointRecord{caller, peer} {
+		if (reportSend || reportAllow) && endpoint.Snajpagent != nil {
+			continue // The report guard holds independently admitted Team custody.
+		}
 		if err := s.authorizeEndpoint(ctx, endpoint, req.Action != "revoke"); err != nil {
 			return EndpointView{}, err
 		}
@@ -326,11 +360,28 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 			}
 		}
 	}
+	var recheckReport func(context.Context) error
+	if reportSend || reportAllow {
+		if s.HoldReportRequest == nil || s.Transport == nil {
+			return EndpointView{}, piruntime.ErrUnavailable
+		}
+		recheck, release, err := s.HoldReportRequest(ctx, caller, peer, req)
+		if err != nil {
+			return EndpointView{}, err
+		}
+		defer release()
+		recheckReport = recheck
+	}
 	mixed := caller.Codex == nil || peer.Codex == nil
 	var selected PiGrantRecord
 	err = s.writeEndpoints(ctx, mixed, func(st *state) error {
 		p := st.aggregate()
 		old, _ := json.Marshal(p)
+		if reportSend || reportAllow {
+			if err := recheckReport(ctx); err != nil {
+				return err
+			}
+		}
 		var grant *PiGrantRecord
 		for i := range p.Grants {
 			g := &p.Grants[i]
@@ -340,7 +391,13 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 				break
 			}
 		}
-		if req.Action == "allow" {
+		if reportAllow {
+			report, appendGrant, err := fullCodexReportGrant(s.Store.workspace, p.Grants, caller, peer, req.Approval)
+			if err != nil || !appendGrant {
+				return err
+			}
+			p.Grants = append(p.Grants, report)
+		} else if req.Action == "allow" {
 			if grant != nil {
 				selected = *grant
 				return nil
@@ -369,13 +426,14 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 		} else {
 			for _, m := range p.Messages {
 				if m.ID == req.MessageID {
-					if !m.From.equal(caller) || !m.To.equal(peer) || m.Text != req.Message || m.ReplyTo != req.ReplyTo {
+					if !m.From.equal(caller) || !m.To.equal(peer) || m.Text != req.Message || m.ReplyTo != req.ReplyTo ||
+						reportSend && (grant == nil || !canonicalFullCodexReport(s.Store.workspace, *grant, m)) {
 						return errors.New("message ID was already used with different content")
 					}
 					return nil
 				}
 			}
-			if grant == nil {
+			if grant == nil || reportSend && (grant.RevokedAt != nil || !grant.FullCodexReport(s.Store.workspace)) {
 				return errors.New("user approval is required for this session pair")
 			}
 			if req.ReplyTo != "" {
@@ -393,6 +451,12 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 			message := PiMessageRecord{ID: req.MessageID, GrantID: grant.ID, From: caller, To: peer, Text: req.Message, ReplyTo: req.ReplyTo, CreatedAt: time.Now().UTC(), Status: "pending"}
 			if caller.Codex != nil && peer.Codex != nil {
 				message.Envelope = envelope(*caller.Codex, *peer.Codex, message.ID, message.Text)
+			} else if reportSend {
+				var err error
+				message.Envelope, err = fullCodexReportEnvelope(message)
+				if err != nil {
+					return err
+				}
 			}
 			p.Messages = append(p.Messages, message)
 		}
@@ -406,6 +470,11 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 		}
 		if req.Action == "revoke" {
 			return s.Store.save(st)
+		}
+		if recheckReport != nil {
+			if err := recheckReport(ctx); err != nil {
+				return err
+			}
 		}
 		return s.Store.admit(st)
 	})
@@ -446,10 +515,18 @@ func revokeEndpoint(st *PiCommunicationState, g *PiGrantRecord, reason string, a
 
 func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 	var original PiMessageRecord
+	var reportCandidate bool
 	err := s.Store.locked(ctx, false, func(st *state) error {
-		for _, m := range st.aggregate().Messages {
+		aggregate := st.aggregate()
+		for _, m := range aggregate.Messages {
 			if m.ID == id {
 				original = m
+				for _, grant := range aggregate.Grants {
+					if grant.ID == m.GrantID && grant.RevokedAt == nil {
+						reportCandidate = canonicalFullCodexReport(s.Store.workspace, grant, m)
+						break
+					}
+				}
 				return nil
 			}
 		}
@@ -463,6 +540,17 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 		return err
 	}
 	defer unlock()
+	var reportChecks []func(context.Context) error
+	if reportCandidate && s.HoldReportEndpoint != nil {
+		for _, endpoint := range []EndpointRecord{original.From, original.To} {
+			check, release, err := s.HoldReportEndpoint(ctx, endpoint)
+			if err != nil {
+				break // A possible prior issue can still reconcile.
+			}
+			defer release()
+			reportChecks = append(reportChecks, check)
+		}
+	}
 	mixed := original.From.Codex == nil || original.To.Codex == nil
 	err = s.writeEndpoints(ctx, mixed, func(st *state) error {
 		p := st.aggregate()
@@ -505,7 +593,8 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 			old, _ = json.Marshal(p)
 			return nil
 		}
-		if m.From.Snajpagent != nil || m.To.Snajpagent != nil {
+		report := grant != nil && canonicalFullCodexReport(s.Store.workspace, *grant, *m)
+		if !report && (m.From.Snajpagent != nil || m.To.Snajpagent != nil) {
 			switch {
 			case m.SnajpagentDelivery != nil:
 				return errSnajpagentCommunicationDispatch
@@ -566,11 +655,25 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 			m.Detail = "Approval or session identity is no longer valid"
 			return save()
 		}
-		for _, endpoint := range []EndpointRecord{from, to} {
-			if err := s.authorizeEndpoint(ctx, endpoint, true); err != nil {
+		checkReport := func() error {
+			if len(reportChecks) != 2 {
+				return piruntime.ErrUnavailable
+			}
+			return errors.Join(reportChecks[0](ctx), reportChecks[1](ctx))
+		}
+		if report {
+			if err := checkReport(); err != nil {
 				m.Status = "held"
 				m.Detail = "Session admission is unavailable"
 				return save()
+			}
+		} else {
+			for _, endpoint := range []EndpointRecord{from, to} {
+				if err := s.authorizeEndpoint(ctx, endpoint, true); err != nil {
+					m.Status = "held"
+					m.Detail = "Session admission is unavailable"
+					return save()
+				}
 			}
 		}
 		if m.To.Pi != nil {
@@ -627,7 +730,11 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 		if m.Options == nil {
 			options, err := s.Transport.Prepare(ctx, *m.To.Codex)
 			if err == nil {
-				options, err = withEndpointAuthorizationContext(options, *grant, *m)
+				if report {
+					options, err = withFullCodexReportContext(options, *grant, *m)
+				} else {
+					options, err = withEndpointAuthorizationContext(options, *grant, *m)
+				}
 			}
 			if err != nil {
 				m.Status = "held"
@@ -652,6 +759,11 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 		m.Detail = ""
 		if err := save(); err != nil {
 			return err
+		}
+		if report {
+			if err := checkReport(); err != nil {
+				return err
+			}
 		}
 		receipt, err := s.Transport.Send(ctx, m.legacy())
 		if err != nil {

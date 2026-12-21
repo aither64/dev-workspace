@@ -11,7 +11,9 @@ class CommunicationTest < DevSessionTest
     def resolve_slug(value, as_is:)
       value
     end
-    def communication(slug, request)
+    attr_reader :approval_stdin
+    def communication(slug, request, approval_stdin: false)
+      @approval_stdin = approval_stdin
       @calls << [slug, request]
       '{}'
     end
@@ -25,6 +27,61 @@ class CommunicationTest < DevSessionTest
     cli.instance_variable_set(:@runner, recorder)
     assert_equal 0, cli.run
     assert_equal [['source', request]], recorder.calls
+  end
+
+  def test_report_cli_marks_private_user_approval_source
+    recorder = Recorder.new
+    request = { 'action' => 'allow', 'peer' => 'peer', 'reportPair' => 'a' * 64, 'approval' => "chat/42: synthetic user approval\n" }
+    cli = DevSession::CLI.new(['communication', 'allow', 'source', '--as-is', '--request-stdin'],
+      input: StringIO.new(JSON.generate(request)), out: StringIO.new, err: StringIO.new)
+    cli.instance_variable_set(:@runner, recorder)
+    assert_equal 0, cli.run
+    assert recorder.approval_stdin
+    assert_equal [['source', request]], recorder.calls
+  end
+
+  def test_report_pair_projection_uses_exact_peer
+    recorder = Recorder.new
+    cli = DevSession::CLI.new(%w[communication report-pair source --as-is --peer peer],
+      input: StringIO.new, out: StringIO.new, err: StringIO.new)
+    cli.instance_variable_set(:@runner, recorder)
+    assert_equal 0, cli.run
+    assert_equal [['source', { 'action' => 'report-pair', 'peer' => 'peer' }]], recorder.calls
+  end
+
+  def test_report_allow_rejects_an_invalid_pair_instead_of_dispatching_it
+    ['', 'a' * 63, nil].each do |pair|
+      recorder = Recorder.new
+      request = { 'action' => 'allow', 'peer' => 'peer', 'reportPair' => pair, 'approval' => 'chat/event: sample' }
+      cli = DevSession::CLI.new(%w[communication allow source --as-is --request-stdin],
+        input: StringIO.new(JSON.generate(request)), out: StringIO.new, err: StringIO.new)
+      cli.instance_variable_set(:@runner, recorder)
+      assert_equal 1, cli.run
+      assert_empty recorder.calls
+    end
+  end
+
+  def test_report_requires_explicit_id_and_stdin
+    grant = '4' * 32
+    id = 'a' * 32
+    [
+      [%w[--message-stdin], false],
+      [%W[--message-id #{id} --message synthetic], false],
+      [%W[--message-id #{id} --message-stdin], true]
+    ].each do |arguments, accepted|
+      recorder = Recorder.new
+      cli = DevSession::CLI.new(['communication', 'send', 'source', '--as-is', '--peer', 'peer',
+                                '--grant-id', grant, *arguments],
+        input: StringIO.new('synthetic report'), out: StringIO.new, err: StringIO.new)
+      cli.instance_variable_set(:@runner, recorder)
+      assert_equal(accepted ? 0 : 1, cli.run)
+      if accepted
+        assert_equal [['source', { 'action' => 'send', 'peer' => 'peer', 'grantId' => grant,
+                                  'messageId' => id, 'message' => 'synthetic report' }]], recorder.calls
+      else
+        assert_empty recorder.calls
+      end
+    end
   end
 
   def test_member_and_foreign_source_are_refused

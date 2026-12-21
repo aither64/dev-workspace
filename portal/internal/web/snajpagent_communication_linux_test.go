@@ -16,6 +16,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/communication"
+	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -247,6 +248,106 @@ func TestSnajpagentContactFenceUsesRetainedLead(t *testing.T) {
 			if closed != wantClosed || wantClosed && err != nil || !wantClosed && !errors.Is(err, teamruntime.ErrSnajpagentTeamHeld) ||
 				tc.lost != nil && !errors.Is(err, tc.lost) || (calls == 1) != (tc.outcome != "") {
 				t.Fatalf("closed=%t, exchange calls=%d, error=%v", closed, calls, err)
+			}
+		})
+	}
+}
+
+func TestCommunicationLeadPeerCannotEnterOtherRoutes(t *testing.T) {
+	s := newTestServer(t)
+	defer s.Close()
+	proofCalls := 0
+	ctx := WithCommunicationLeadPeer(t.Context(), func(context.Context, CommunicationLeadOrigin) error {
+		proofCalls++
+		return nil
+	})
+	for _, request := range []struct{ method, path string }{
+		{http.MethodGet, "/healthz"},
+		{http.MethodGet, "/api/sessions/peer/communication"},
+		{http.MethodPost, "/api/sessions/peer/team"},
+		{http.MethodPost, "/api/sessions/peer/communication/extra"},
+	} {
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, httptest.NewRequestWithContext(ctx, request.method, s.config.BaseURL+request.path, nil))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("managed CLI context entered %s %s: %d", request.method, request.path, w.Code)
+		}
+	}
+	if proofCalls != 0 || RequireWorkspaceOperator(ctx) == nil {
+		t.Fatal("Communication peer proof escaped its endpoint or became operator authority")
+	}
+}
+
+func TestCommunicationSettingsBindsExactReportSelection(t *testing.T) {
+	s := newTestServer(t)
+	defer s.Close()
+	ordinary := communication.EndpointRecord{Codex: &communication.Identity{Slug: "codex-fixture", Thread: "codex-lead", Incarnation: "codex-original"}}
+	managed := communication.EndpointRecord{Snajpagent: &communication.SnajpagentEndpoint{
+		Backend: "snajpagent", Session: monitoroperation.PiSessionRecord{Workspace: s.config.Workspace, Slug: "full-fixture", Incarnation: strings.Repeat("a", 64)},
+		LeadIncarnation: strings.Repeat("b", 64), NativeID: strings.Repeat("c", 32),
+	}}
+	replacement := *managed.Snajpagent
+	replacement.Session.Incarnation = strings.Repeat("d", 64)
+	for _, tc := range []struct {
+		name      string
+		caller    communication.EndpointRecord
+		shown     communication.EndpointRecord
+		current   communication.EndpointRecord
+		header    string
+		chatScope bool
+		settings  bool
+		approval  string
+		wantError error
+	}{
+		{name: "receiving lead", caller: ordinary, shown: managed, current: managed, header: "shown", settings: true},
+		{name: "sending lead", caller: managed, shown: ordinary, current: ordinary, header: "shown", settings: true},
+		{name: "replaced before click", caller: ordinary, shown: managed, current: communication.EndpointRecord{Snajpagent: &replacement}, header: "shown", settings: true, wantError: communication.ErrReportSelectionChanged},
+		{name: "changed to ordinary", caller: ordinary, shown: managed, current: communication.EndpointRecord{Codex: &communication.Identity{Slug: managed.Slug(), Thread: "replacement", Incarnation: "new"}}, header: "shown", settings: true, wantError: communication.ErrReportSelectionChanged},
+		{name: "cached browser without scope", caller: ordinary, shown: managed, current: managed, settings: true, wantError: communication.ErrReportSelectionChanged},
+		{name: "copied scope is not Settings", caller: ordinary, shown: managed, current: managed, header: "shown", wantError: communication.ErrReportSelectionChanged},
+		{name: "Settings cannot use chat evidence without a scope", caller: ordinary, shown: managed, current: managed, settings: true, approval: "chat/42: synthetic approval", wantError: communication.ErrReportSelectionChanged},
+		{name: "CLI explicit evidence", caller: ordinary, shown: managed, current: managed, chatScope: true, approval: "chat/42: synthetic approval"},
+		{name: "CLI missing pair", caller: ordinary, shown: managed, current: managed, approval: "chat/42: synthetic approval", wantError: communication.ErrReportSelectionChanged},
+		{name: "CLI replacement before submission", caller: ordinary, shown: managed, current: communication.EndpointRecord{Snajpagent: &replacement}, chatScope: true, approval: "chat/42: synthetic approval", wantError: communication.ErrReportSelectionChanged},
+		{name: "CLI replacement would become native contact", caller: managed, shown: ordinary, current: communication.EndpointRecord{Snajpagent: &communication.SnajpagentEndpoint{
+			Backend: "snajpagent", Session: monitoroperation.PiSessionRecord{Workspace: s.config.Workspace, Slug: ordinary.Slug(), Incarnation: strings.Repeat("f", 64)},
+			LeadIncarnation: strings.Repeat("e", 64), NativeID: strings.Repeat("d", 32),
+		}}, chatScope: true, approval: "chat/42: synthetic approval", wantError: communication.ErrReportSelectionChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.settings {
+				ctx = WithCommunicationSettings(ctx)
+			}
+			r := httptest.NewRequestWithContext(ctx, http.MethodPost, s.config.BaseURL+"/api/sessions/"+tc.caller.Slug()+"/communication", nil)
+			pairScope := communication.ReportPairScope(s.config.Workspace, tc.caller, tc.shown)
+			if tc.header == "shown" {
+				r.Header.Set(reportSelectionHeader, pairScope)
+			}
+			svc := communication.Service{ResolveEndpoint: func(slug string) (communication.EndpointRecord, error) {
+				if slug != tc.current.Slug() {
+					return communication.EndpointRecord{}, errors.New("other fixture endpoint")
+				}
+				return tc.current, nil
+			}}
+			request := communication.Request{Action: "allow", Peer: tc.shown.Slug(), MessageID: strings.Repeat("9", 32), Approval: tc.approval}
+			if tc.chatScope {
+				request.ReportPair = pairScope
+			}
+			scope, send, err := s.prepareCommunicationRequest(r, svc, tc.caller, &request, false)
+			if !errors.Is(err, tc.wantError) || send {
+				t.Fatalf("scope %q, send %v, err %v, want %v", scope, send, err, tc.wantError)
+			}
+			if err != nil {
+				if request.Approval != tc.approval {
+					t.Fatal("a rejected approval was synthesized")
+				}
+			} else if tc.settings {
+				if scope != pairScope || request.Approval != communication.ReportSettingsApproval(request.MessageID, tc.caller.Slug()) {
+					t.Fatal("selected scope or click evidence was lost")
+				}
+			} else if scope != "" || request.Approval != tc.approval {
+				t.Fatal("existing explicit chat evidence changed")
 			}
 		})
 	}

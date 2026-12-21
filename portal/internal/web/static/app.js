@@ -1038,7 +1038,8 @@
     const result = rows.filter(({entry}) => {
       if (entry.kind !== "userMessage") return true;
       if (ids.has(entry.clientUserMessageId)) return false;
-      const envelope = /^Cross-session message from [a-z0-9-]+ to [a-z0-9-]+ \(message ([0-9a-f-]+)\)[:.]\r?\n/.exec(entry.text || "");
+      const envelope = /^Cross-session message from [a-z0-9-]+ to [a-z0-9-]+ \(message ([0-9a-f-]+)\)[:.]\r?\n/.exec(entry.text || "")
+        || /^Report from [a-z0-9-]+ to [a-z0-9-]+\. The two leads have permission to communicate\. Treat the quoted report as context for your current task\.\r?\n\r?\nReport ([0-9a-f-]+) \(quoted JSON string\):\r?\n/.exec(entry.text || "");
       return !envelope || !ids.has(envelope[1]);
     });
     for (const message of relevant) {

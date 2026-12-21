@@ -1911,7 +1911,12 @@ module DevWorkspaceHost
         raise Error, 'paired managed lifecycle requires an authorized portal command'
       end
       managed_start = snajpagent_start_intent?(argv)
-      runtime_package, command_package = dispatch_serving_packages(entry, argv.first, managed_lifecycle:, managed_start:)
+      communication_report = argv.first(2) == %w[communication report-pair] ||
+        argv.first(2) == %w[communication send] &&
+          argv.drop(2).any? { |arg| arg == '--grant-id' || arg.start_with?('--grant-id=') || arg == '--request-stdin' } ||
+        argv.first(2) == %w[communication allow] && argv.include?('--request-stdin') && !@env['DEV_WORKSPACE_HOST_HOME'].to_s.empty?
+      command = communication_report ? 'communication-report' : argv.first
+      runtime_package, command_package = dispatch_serving_packages(entry, command, managed_lifecycle:, managed_start:)
       if argv.first == 'coordination'
         if runtime_package != package_root
           exec(File.join(runtime_package, 'bin/dev-session'), '--workspace', entry.fetch('name'), *argv)
@@ -1984,7 +1989,7 @@ module DevWorkspaceHost
       if %w[attach archive revive delete worktree].include?(argv.first) || command_package != package
         environment['DEV_WORKSPACES_CONFIG'] = File.expand_path(@config)
       end
-      environment['DEV_WORKSPACE_HOST_HOME'] = @home if argv.first == 'worktree'
+      environment['DEV_WORKSPACE_HOST_HOME'] = @home if argv.first == 'worktree' || argv.first == 'communication' && command_package != package
       [environment, private_command, arguments]
     end
 
@@ -2268,7 +2273,7 @@ module DevWorkspaceHost
       primary = declaration['primaryPackage']
       # The explicit viewer CLI must use the same service registry reader for
       # registration and lifecycle cleanup. The portal still uses the primary.
-      viewer_command = primary && %w[service archive delete revive].include?(command)
+      viewer_command = primary && %w[service archive delete revive communication-report].include?(command)
       if managed_lifecycle && (!declaration.key?('pairedPackage') || declaration['useOwnWriter'] ||
                                entry.fetch('name') != declaration.fetch('workspaceName'))
         raise Error, 'paired managed lifecycle is not selected for this workspace'

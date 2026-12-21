@@ -304,14 +304,14 @@
   {{template "session-goal-dialog" .}}
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
-  <script src="/static/app.js?v=186" defer></script>
+  <script src="/static/app.js?v=189" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
   <script src="/static/session-attention.js?v=3" defer></script>
   <script src="/static/coordination.js?v=7" defer></script>
   {{end}}
-  {{if or (not .ProtectedLead) .CommunicationScope}}<script src="/static/communication.js?v=156" defer></script>{{end}}
+  {{if or (not .ProtectedLead) .CommunicationScope}}<script src="/static/communication.js?v=158" defer></script>{{end}}
 </body>
 </html>
 {{end}}
@@ -555,8 +555,9 @@
 {{define "session-communication-panel"}}
   <section id="communication" class="settings-panel" hidden role="tabpanel" aria-labelledby="settings-tab-communication"{{if .CommunicationScope}} data-communication-scope="{{.CommunicationScope}}"{{end}}>
     <h2>Communication</h2>
-    {{if .CommunicationScope}}<p>Allow the two leads to exchange messages over IRC. Either session can revoke access. Archiving or deleting either session ends access.</p>
-    {{else}}<p>Allow this lead and another session's lead to exchange messages. Your approval here permits both directions until you revoke it or either session is archived.</p>{{end}}
+    {{if .CommunicationScope}}<p data-communication-default-route>Allow the two leads to exchange messages over IRC. Either session can revoke access. Archiving or deleting either session ends access.</p>
+    {{else}}<p data-communication-default-route>Allow this lead and another session's lead to exchange messages. Your approval here permits both directions until you revoke it or either session is archived.</p>{{end}}
+    <p data-communication-report-route role="status" hidden></p>
     <p data-communication-warning class="notice warning" role="status" hidden></p>
     {{if .CommunicationScope}}<p data-communication-status class="notice" role="status" hidden></p>{{end}}
     <div class="communication-form"><label>Session <select aria-label="Session to communicate with"><option value="">Choose a session</option></select></label><button type="button" data-communication-allow>Allow communication</button></div>

@@ -27,12 +27,13 @@ type communicationProfileIdentity struct {
 }
 
 type communicationAdmission struct {
-	mu         sync.Mutex
-	active     bool
-	options    communicationAdmissionOptions
-	fd         int
-	profile    communicationProfileIdentity
-	executable string
+	mu             sync.Mutex
+	active         bool
+	options        communicationAdmissionOptions
+	fd             int
+	profile        communicationProfileIdentity
+	executable     string
+	checkForwarder func() error
 }
 
 func decodeCommunicationProfileIdentity(data string) (communicationProfileIdentity, error) {
@@ -65,6 +66,10 @@ func readCommunicationProfileIdentity(path string) (communicationProfileIdentity
 }
 
 func newCommunicationAdmission(options communicationAdmissionOptions, executable string) (*communicationAdmission, error) {
+	return newCommunicationAdmissionWithForwarder(options, executable, nil)
+}
+
+func newCommunicationAdmissionWithForwarder(options communicationAdmissionOptions, executable string, checkForwarder func() error) (*communicationAdmission, error) {
 	values := []string{options.packageRoot, options.profile, options.lockPath, options.descriptor, options.identity}
 	present := 0
 	for _, value := range values {
@@ -72,7 +77,7 @@ func newCommunicationAdmission(options communicationAdmissionOptions, executable
 			present++
 		}
 	}
-	if present == 0 {
+	if present == 0 && checkForwarder == nil {
 		return nil, nil // Direct legacy schema-1 commands retain their old contract.
 	}
 	if present != len(values) || !canonicalAbsolutePath(options.packageRoot) || !canonicalAbsolutePath(options.profile) || !canonicalAbsolutePath(options.lockPath) {
@@ -86,7 +91,7 @@ func newCommunicationAdmission(options communicationAdmissionOptions, executable
 	if err != nil {
 		return nil, err
 	}
-	a := &communicationAdmission{active: true, options: options, fd: fd, profile: identity, executable: executable}
+	a := &communicationAdmission{active: true, options: options, fd: fd, profile: identity, executable: executable, checkForwarder: checkForwarder}
 	if err := a.recheck(); err != nil {
 		return nil, err
 	}
@@ -162,6 +167,9 @@ func (a *communicationAdmission) recheckParentInvocation() error {
 	selected, err := filepath.EvalSymlinks(a.options.profile)
 	if err != nil || selected != root {
 		return errors.New("communication profile does not select its package")
+	}
+	if a.checkForwarder != nil {
+		return a.checkForwarder()
 	}
 	executable, err := filepath.EvalSymlinks(a.executable)
 	if err != nil || executable != filepath.Join(root, "bin/workspace-portal") {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"reflect"
 
@@ -42,7 +43,7 @@ func (s *Server) bindSnajpagentCommunication(service *communication.Service) {
 // Communication already acquires its endpoint runtime locks in sorted order
 // under the selected package's transition guard. The managed endpoint proof
 // borrows that exact custody instead of reopening the same locks.
-func (s *Server) borrowSnajpagentCommunicationLocks(service *communication.Service, invocation *piPackageInvocation) {
+func (s *Server) borrowSnajpagentCommunicationLocks(service *communication.Service, invocation *piPackageInvocation, r *http.Request) {
 	if service.Snajpagent == nil || invocation == nil || invocation.file == nil {
 		return
 	}
@@ -57,6 +58,15 @@ func (s *Server) borrowSnajpagentCommunicationLocks(service *communication.Servi
 			delete(held, slug)
 			_ = lock.Close()
 		}, nil
+	}
+	service.HoldReportEndpoint = func(ctx context.Context, endpoint communication.EndpointRecord) (func(context.Context) error, func(), error) {
+		check, release, _, err := s.holdReportEndpoint(ctx, endpoint, invocation.file, held)
+		return check, release, err
+	}
+	if r != nil {
+		service.HoldReportRequest = func(ctx context.Context, caller, peer communication.EndpointRecord, request communication.Request) (func(context.Context) error, func(), error) {
+			return s.holdReportRequest(ctx, r, caller, peer, request, invocation.file, held)
+		}
 	}
 	service.Contact = func(ctx context.Context, grant communication.PiGrantRecord, revoke bool) error {
 		return s.updateSnajpagentContact(ctx, invocation.file, held, grant, revoke)
