@@ -7401,13 +7401,8 @@
       const blockedControls = ["set", "edit", "save", "resume", "clear"]
         .map(action => page.getElementById(`goal-${action}`)).filter(Boolean);
       const resume = page.getElementById("goal-resume");
-      const idleHint = page.getElementById("goal-idle-hint");
-      let expiry = null;
-      updateGoalActivity = () => {
-        if (expiry !== null) browser.clearTimeout(expiry);
+      const paintLegacyGoalActivity = () => {
         const blocked = working() && canWrite();
-        // Expire the hint even if the existing Activity refresh fails.
-        expiry = blocked ? browser.setTimeout(updateGoalActivity, Math.max(1, activityExpires() - Date.now() + 1)) : null;
         for (const control of blockedControls) {
           if (blocked) control.setAttribute("aria-disabled", "true");
           else control.removeAttribute("aria-disabled");
@@ -7420,6 +7415,15 @@
           idleHint.hidden = !blocked;
         }
       };
+      let expiry = null;
+      updateGoalActivity = () => {
+        if (expiry !== null) browser.clearTimeout(expiry);
+        // Recompute access when the sample expires even if the next Activity read fails.
+        expiry = working() && canWrite() ?
+          browser.setTimeout(updateGoalActivity, Math.max(1, activityExpires() - Date.now() + 1)) : null;
+        goalView?.refreshAccess?.();
+        paintLegacyGoalActivity();
+      };
       const stopBusyAction = event => {
         if (!working()) return;
         event.preventDefault();
@@ -7431,7 +7435,7 @@
       goalView = assets.mountGoalView({document: page, isCurrent: currentLeadScope,
         confirm: text => browser.confirm(text), directory: {
           goalPage: scopedGoal(goals.goalPage), accounting: goalStrip.dataset.goalAccounting === "true", selectedDetails: true,
-          goalPageWithObjective, goalField, canReadField, canWrite,
+          goalPageWithObjective, goalField, canReadField, canWrite, isWorking: working,
           readEditObjective: selection => working() ? Promise.reject(goalBusy()) : goalField({...selection, field: "objective"}),
           canEditObjective: () => canWrite() && canReadField() && Boolean(page.getElementById("goal-policy")),
           mutateGoalDirectory: scopedGoal(async (change, options) => {
@@ -7439,8 +7443,10 @@
             return goals.mutateGoalDirectory(change, options);
           }),
         }});
+      // Expanded rows publish their own activity hint beside the affected action.
+      const idleHint = page.querySelector("#goal-dialog .codex-goal-entries") ? null : page.getElementById("goal-idle-hint");
       if (resume && idleHint) {
-        new browser.MutationObserver(updateGoalActivity).observe(resume, {attributes: true, attributeFilter: ["hidden", "disabled"]});
+        new browser.MutationObserver(paintLegacyGoalActivity).observe(resume, {attributes: true, attributeFilter: ["hidden", "disabled"]});
       }
       updateGoalActivity();
     }
@@ -8258,7 +8264,7 @@
   // Coordination can publish the first reservation count while assets load.
   const applyCount = body.dataset.session && !body.hasAttribute("data-protected-lead")
     ? mountResourceCounts(document) : null;
-  const conversationAssets = await import("/codex/assets/conversation.js?v=49");
+  const conversationAssets = await import("/codex/assets/conversation.js?v=51");
   sharedTranscriptPresentation = conversationAssets.transcriptEntryPresentation;
   sharedTranscriptVisible = conversationAssets.transcriptEntryVisible;
   refreshPolicy = conversationAssets.refreshPolicy;

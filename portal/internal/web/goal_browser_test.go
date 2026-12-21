@@ -200,7 +200,7 @@ func TestProtectedSettingsAndGoalPlacement(t *testing.T) {
 	}
 	browser := httptest.NewTLSServer(handler)
 	defer browser.Close()
-	cmd := exec.CommandContext(t.Context(), "node", "--test-name-pattern=protected (Settings and goal placement|Goals open using one authorized read)",
+	cmd := exec.CommandContext(t.Context(), "node", "--test-name-pattern=protected (Settings and goal placement|Goals open using one authorized read|Goals expanded rows)",
 		"goal_browser_test.cjs", browser.URL)
 	cmd.Env = append(os.Environ(), "PORTAL_PROTECTED_GOAL_FIXTURE=1")
 	if output, err := cmd.CombinedOutput(); err != nil {
