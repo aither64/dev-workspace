@@ -114,6 +114,15 @@ type memberIRCDisplay struct {
 	itemID, nick string
 }
 
+// FailedDirectProofMode is established by installed writer and reader
+// qualification. Its zero value authorizes neither request shape.
+type FailedDirectProofMode uint8
+
+const (
+	FailedDirectLegacy FailedDirectProofMode = iota + 1
+	FailedDirectBound
+)
+
 // ProtectedTurnInput carries a proved direct user row’s private admission.
 // The browser projection excludes it.
 type ProtectedTurnInput struct {
@@ -255,7 +264,16 @@ func projectRows(rows []Row) ([]backend.TranscriptEntry, error) {
 	for _, row := range rows {
 		if len(row.Text) > MaxPageBytes-textBytes || !plainText(row.Text) ||
 			!validRowID(row.ID) || (row.TurnID != "" && !validRowID(row.TurnID)) ||
-			(row.TurnStatus != "" && (row.TurnID == "" || row.TurnStatus != "completed" && row.TurnStatus != "interrupted")) {
+			(row.TurnStatus != "" && row.TurnID == "") {
+			return nil, ErrInvalidPage
+		}
+		switch row.TurnStatus {
+		case "", "completed", "interrupted":
+		case "failed":
+			if row.Role != "user" && row.Role != "tool" {
+				return nil, ErrInvalidPage
+			}
+		default:
 			return nil, ErrInvalidPage
 		}
 		textBytes += len(row.Text)
