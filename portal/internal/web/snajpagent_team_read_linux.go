@@ -932,12 +932,19 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 		return
 	}
 	writable := s.snajpagentGatewayTurns() == GatewayTurnsWrite && s.requireSnajpagentProviderAdmission(scope.Slug) == nil
+	room := roster.RoomIRC
 	durable := s.snajpagentDurableMemberConfigured() &&
 		s.config.SnajpagentNew.qualifiedDurableMemberWriter(lead.custody.Spec.Descriptor.AppStorePath) &&
-		roster.RoomIRC != nil && roster.RoomIRC.State == "enabled" && roster.RoomIRC.RosterRevision == roster.Revision
+		room != nil && room.State == "enabled" && room.RosterRevision == roster.Revision
+	roomBound := durable && roster.Scope() == lead.audience.handle.Conversation.Session &&
+		roster.RootCreationID == lead.binding.CreationReceiptID &&
+		room.SupervisorSHA256 == inputdelivery.Digest(lead.custody.Supervisor.WorkerHost()) &&
+		len(room.Owners) == len(roster.Members)+1 &&
+		room.Owners[0] == (teamruntime.SnajpagentIRCRoomOwner{Address: "lead", WorkerSHA256: inputdelivery.Digest(lead.custody.Worker),
+			Session: lead.custody.Owner.SessionID, Instance: lead.custody.Owner.InstanceID})
 	view := &teamManagementView{RosterRevision: roster.Revision, CanAdd: writable && !lead.custody.Spec.Worker.NativeDirect, Rows: []teamMemberView{{Address: "lead", Role: "lead", State: "ready", StateLabel: "ready", Stats: true,
 		Model: lead.selection.Model, Effort: lead.selection.Effort}}}
-	for _, member := range roster.Members {
+	for i, member := range roster.Members {
 		selection := member.Selection
 		row := teamMemberView{Address: selection.Address, Role: selection.Role, State: "creating", StateLabel: "Awaiting first assignment",
 			Model: selection.Model, Effort: selection.Effort, Access: selection.Access}
@@ -950,6 +957,16 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 				row.DirectKey = inputdelivery.Digest([]string{"member-direct-browser-v1", roster.SessionIncarnation, member.Incarnation})
 				data.ProtectedMemberSend = true
 				data.ProtectedMemberDelivery = durable
+				if roomBound && member.PackageRoot == lead.custody.Spec.Descriptor.AppStorePath {
+					owner := room.Owners[i+1]
+					if owner.Address == selection.Address && owner.Session == member.Ready.SessionID {
+						ref := agentbackend.ConversationRef{Session: roster.Scope(), Backend: snajpagentNewBackend,
+							Member: selection.Address, Incarnation: member.Incarnation, NativeID: owner.Session}
+						handle := agentbackend.ExecutionHandle{Conversation: ref, Generation: owner.Instance}
+						row.DeliveryScope = snajpagentDurableMemberScope(handle, owner.Instance, lead.binding.CreationReceiptID,
+							lead.audience.receiptSHA256, lead.audience.deletionEpoch)
+					}
+				}
 			}
 		}
 		view.Rows = append(view.Rows, row)

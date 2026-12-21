@@ -6265,14 +6265,38 @@ async function checkProtectedWholeFork(page, baseURL, slug) {
 }
 
 async function checkJoinedDurableMember(page, baseURL, slug, mode, first, second) {
-  const enabled = mode === "enabled";
+  const enabled = mode !== "legacy";
   const seats = new Map(), posts = [], legacy = [], collections = [], recovered = [];
   const returnReply = Promise.withResolvers();
   const id = "01234567-89ab-4cde-8f00-0123456789ab";
   const turn = "7".repeat(32), original = "Browser member fixture text";
   const picker = page.locator("#codex-member"), draft = page.getByRole("textbox", {name: "Message", exact: true});
   const send = page.locator("#message-send"), queue = page.locator("#queue-list");
-  let firstAck, returning = false;
+  let firstAck, returning = false, replaced = false, refreshed = false;
+  const successorToken = "e".repeat(64), refreshedToken = "d".repeat(64);
+  const successorSelection = "f".repeat(64), successorInbox = "3".repeat(64);
+  const successorReply = Promise.withResolvers();
+  const nextID = "01234567-89ab-4cde-8f00-0123456789ac", nextText = "Replacement member fixture text";
+  const followerID = "01234567-89ab-4cde-8f00-0123456789ad", followerText = "Replacement member follower";
+  const successorTraffic = [], successorEntries = [];
+  const submit = async uuid => {
+    await page.evaluate(id => { crypto.randomUUID = () => id; }, uuid);
+    try { await send.click(); }
+    finally { await page.evaluate(() => { delete crypto.randomUUID; }); }
+  };
+  if (mode === "replacement") {
+    await page.route(url => url.origin === baseURL && url.pathname === `/${slug}/`, async route => {
+      if (!replaced) return route.continue();
+      // Keep the seat and real mounted page. Model the newly admitted
+      // execution using the server's post-replacement inbox dispositions.
+      const response = await route.fetch();
+      const html = await response.text();
+      const option = new RegExp(`(<option value="${first}" data-member-scope=")[a-f0-9]{64}(" data-member-direct-key="[a-f0-9]{64}" data-member-delivery-scope=")[a-f0-9]{64}(")`);
+      assert.match(html, option);
+      return route.fulfill({response, body: html.replace(option, (_, prefix, middle, suffix) =>
+        prefix + (refreshed ? refreshedToken : successorToken) + middle + successorInbox + suffix)});
+    });
+  }
   const scout = route => {
     const address = new URL(route.request().url()).searchParams.get("member");
     const scope = route.request().headers()["x-workspace-conversation-scope"];
@@ -6302,6 +6326,34 @@ async function checkJoinedDurableMember(page, baseURL, slug, mode, first, second
     assert.ok(seat === first || seat === second);
     const scope = req.headers()["x-workspace-conversation-scope"];
     assert.match(scope || "", /^[a-f0-9]{64}$/);
+    if (replaced && seat === first && (scope === successorToken || scope === refreshedToken)) {
+      const item = match[2] || "";
+      successorTraffic.push([req.method(), item]);
+      const inbox = successorInbox;
+      if (req.method() === "GET" && !item) {
+        return route.fulfill({json: {version: 2, scope: inbox, modes: ["send"], canEnqueue: true,
+          selection: successorSelection, entries: successorEntries}});
+      }
+      if (req.method() === "GET" && item) {
+        const row = successorEntries.find(row => row.clientUserMessageId === item);
+        if (row) return route.fulfill({json: row});
+        return item === id ? route.fulfill({status: 403, json: {code: "delivery_forbidden"}}) :
+          route.fulfill({status: 404, json: {code: "delivery_not_found"}});
+      }
+      assert.equal(req.method(), "POST");
+      const follower = successorEntries.length === 1;
+      const expected = follower ? [followerID, followerText] : [nextID, nextText];
+      assert.equal(scope, follower ? refreshedToken : successorToken);
+      assert.deepEqual(req.postDataJSON(), {version: 2, clientUserMessageId: expected[0], message: expected[1],
+        selection: successorSelection, mode: "send"});
+      const row = {version: 2, scope: inbox, clientUserMessageId: expected[0], sequence: firstAck[1] + successorEntries.length + 1,
+        mode: "send", state: "queued"};
+      assert.ok(successorEntries.length < 2, "each replacement gesture is accepted only once");
+      successorEntries.push(row);
+      if (follower) return route.fulfill({status: 202, json: row});
+      await successorReply.promise;
+      return route.abort();
+    }
     const proof = seats.get(seat);
     if (proof) assert.equal(scope, proof.token);
     const response = await route.fetch({maxRedirects: 0});
@@ -6354,9 +6406,7 @@ async function checkJoinedDurableMember(page, baseURL, slug, mode, first, second
   const sendOriginal = async () => {
     await draft.fill(original);
     await expect(send).toBeEnabled();
-    await page.evaluate(id => { crypto.randomUUID = () => id; }, id);
-    await send.click();
-    await page.evaluate(() => { delete crypto.randomUUID; });
+    await submit(id);
   };
   try {
     await page.goto(`${baseURL}/${slug}/?member=${first}#codex`);
@@ -6374,9 +6424,63 @@ async function checkJoinedDurableMember(page, baseURL, slug, mode, first, second
       return;
     }
     await expect.poll(() => seats.get(first)?.token).toBe(firstToken);
+    await expect(picker.locator(`option[value="${first}"]`)).toHaveAttribute("data-member-delivery-scope", seats.get(first).inbox);
     await sendOriginal();
     await expect.poll(() => firstAck).not.toBeUndefined();
     await expect(queue).toContainText("Submitting");
+    if (mode === "replacement") {
+      const pending = () => page.evaluate(id => Object.entries(sessionStorage)
+        .filter(([key, value]) => key.includes(".delivery-v2") && value.includes(id)), id);
+      const old = await pending();
+      assert.equal(old.length, 1, "the admitted message must remain in the tab while its reply is lost");
+      const directKey = await picker.locator(`option[value="${first}"]`).getAttribute("data-member-direct-key");
+      const unscoped = `workspace-portal.protected-direct.${directKey}.delivery-v2`;
+      // Keep older seat-only bytes alongside the current owner's record.
+      // Even if those bytes contain the exact UUID, they have no owner proof.
+      assert.notEqual(old[0][0], unscoped, "current Member storage needs the validated execution scope");
+      await page.evaluate(([key, value]) => { sessionStorage.setItem(key, value); }, [unscoped, old[0][1]]);
+      const preserved = await pending();
+      assert.equal(preserved.length, 2);
+      const oldDraft = "Refused draft from the outgoing execution";
+      const refusal = JSON.stringify({entries: [{id, owner: firstAck[2], message: original}], draft: {owner: firstAck[2], text: oldDraft}});
+      const refusalKey = old[0][0] + ".refused";
+      await page.evaluate(([key, value]) => { sessionStorage.setItem(key, value); }, [refusalKey, refusal]);
+      replaced = true;
+      await page.reload();
+      returnReply.resolve();
+      await expect(picker.locator(`option[value="${first}"]`)).toHaveAttribute("data-member-scope", successorToken);
+      await expect(picker.locator(`option[value="${first}"]`)).toHaveAttribute("data-member-delivery-scope", successorInbox);
+      assert.notEqual(successorInbox, firstAck[2]);
+      await expect.poll(() => successorTraffic).toContainEqual(["GET", ""]);
+      await expect(queue).not.toContainText(original);
+      await expect(draft).toHaveValue("");
+      await draft.fill(nextText);
+      await expect(send).toBeEnabled({timeout: 3000});
+      await submit(nextID);
+      await expect.poll(() => successorEntries.length, {timeout: 3000}).toBe(1);
+      await draft.fill(followerText);
+      await expect(send).toBeEnabled();
+      await submit(followerID);
+      assert.equal(successorEntries.length, 1, "the admitted head owns FIFO until its reply is resolved");
+      // The next page has a refreshed grant for the same successor. Its
+      // validated collection must recover the lost acknowledgement once.
+      refreshed = true;
+      await page.reload();
+      successorReply.resolve();
+      await expect(picker.locator(`option[value="${first}"]`)).toHaveAttribute("data-member-scope", refreshedToken);
+      await expect(queue).toContainText("Queued for delivery.");
+      await expect.poll(() => successorEntries.map(row => row.clientUserMessageId)).toEqual([nextID, followerID]);
+      await expect.poll(() => page.evaluate(ids => Object.values(sessionStorage)
+        .some(value => ids.some(id => value.includes(id))), [nextID, followerID])).toBe(false);
+      const oldEntries = (await pending()).filter(([key]) => key !== refusalKey);
+      assert.deepEqual(oldEntries, preserved, "the successor must keep both original storage records intact");
+      assert.equal(await page.evaluate(key => sessionStorage.getItem(key), refusalKey), refusal);
+      assert.equal(successorTraffic.some(([method, item]) => method === "DELETE" || item === id), false,
+        "successor cannot look up or drop an outgoing execution's browser entry");
+      assert.deepEqual(posts, [first], "the original portal receives only its first write");
+      assert.deepEqual(legacy, []);
+      return;
+    }
     await select(second);
     await expect.poll(() => seats.get(second)?.token).not.toBeUndefined();
     assert.notEqual(seats.get(second).token, firstToken);
@@ -6395,7 +6499,9 @@ async function checkJoinedDurableMember(page, baseURL, slug, mode, first, second
     assert.deepEqual(posts, [first, second]);
     assert.deepEqual(legacy, []);
   } finally {
+    if (mode === "replacement") console.log("Replacement traffic", successorTraffic.map(([method, item]) => [method, item ? "item" : "collection"]));
     returnReply.resolve();
+    successorReply.resolve();
   }
 }
 
@@ -6414,7 +6520,7 @@ async function checkProtectedDurableMember(page, baseURL, slug) {
   const posts = [], lookups = [], drops = [], collectionReads = [], legacy = [], uploadRequests = [];
   const firstCollection = Promise.withResolvers(), firstHistory = Promise.withResolvers();
   const oldReply = Promise.withResolvers(), committed = Promise.withResolvers(), older = Promise.withResolvers();
-  let marked = true, holdFirstHistory = true, found = false, delivered = false;
+  let marked = true, seedMemberScope = true, holdFirstHistory = true, found = false, delivered = false;
   let moving = false, malformed = "", olderReads = 0, crossedScope = false, noEnqueue = false;
   const target = `${baseURL}/${slug}/`;
   const json = (route, value, headers = {}) => route.fulfill({json: value, headers});
@@ -6428,7 +6534,14 @@ async function checkProtectedDurableMember(page, baseURL, slug) {
   };
   await page.route(url => url.origin === baseURL && url.pathname === `/${slug}/`, async route => {
     const response = await route.fetch();
-    const body = await response.text();
+    let body = await response.text();
+    if (marked && seedMemberScope) {
+      for (const [address, seat] of Object.entries(seats)) {
+        const option = new RegExp(`(<option value="${address}"[^>]*)(>)`);
+        assert.match(body, option);
+        body = body.replace(option, (_, start, end) => `${start} data-member-delivery-scope="${seat.inbox}"${end}`);
+      }
+    }
     const marker = ` data-durable-delivery="2" data-delivery-selection="${"9".repeat(64)}"${marked ? ' data-member-durable-delivery="2"' : ""}`;
     return route.fulfill({response, body: body.replace(/<meta name="protected-conversation-binding"/,
       `<meta name="protected-conversation-binding"${marker}`)});
@@ -6600,9 +6713,16 @@ async function checkProtectedDurableMember(page, baseURL, slug) {
       await expect(transcript).not.toContainText("Rejected projected row");
     }
 
-    marked = false;
     malformed = "";
+    seedMemberScope = false;
     const before = collectionReads.length;
+    await page.reload();
+    await expect(transcript.locator(".message.user")).toHaveText(masked);
+    await draft.fill("Member draft without an inbox proof");
+    await expect(send).toBeDisabled();
+    assert.equal(collectionReads.length, before, "an advertised member without proof cannot open a durable inbox");
+    assert.deepEqual(legacy, []);
+    marked = false;
     await page.reload();
     await expect(transcript.locator(".message.user")).toHaveText(masked);
     await draft.fill("Legacy member draft");

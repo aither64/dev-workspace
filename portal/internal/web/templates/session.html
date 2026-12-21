@@ -738,7 +738,7 @@
 <label class="member-selector"{{if .ProtectedLead}} hidden{{end}}><span>Member</span><select id="codex-member">
   <option value="lead">lead</option>
   {{if .ProtectedLead}}
-    {{range .TeamView.Rows}}{{if and .ProtectedHistory .Scope}}<option value="{{.Address}}" data-member-scope="{{.Scope}}"{{if .DirectKey}} data-member-direct-key="{{.DirectKey}}"{{end}}>{{.Address}}</option>{{end}}{{end}}
+    {{range .TeamView.Rows}}{{if and .ProtectedHistory .Scope}}<option value="{{.Address}}" data-member-scope="{{.Scope}}"{{if .DirectKey}} data-member-direct-key="{{.DirectKey}}"{{end}}{{if .DeliveryScope}} data-member-delivery-scope="{{.DeliveryScope}}"{{end}}>{{.Address}}</option>{{end}}{{end}}
   {{else}}
     {{range .ReadyMembers}}<option value="{{.Address}}"{{if eq .Address $.SelectedMember}} selected{{end}}>{{.Address}}</option>{{end}}
   {{end}}
