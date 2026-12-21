@@ -945,6 +945,7 @@ type serveOptions struct {
 	packageRoot, workspaceName, registrationMarker           string
 	displayLabel, hostLabel, sshHost                         string
 	hostProfile, transitionLock                              string
+	servingLinksHome                                         string
 	codexSocket, codexVersion                                string
 	gh, tmux                                                 string
 	trustedOrigins                                           trustedOriginValues

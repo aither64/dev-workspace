@@ -1984,6 +1984,7 @@ module DevWorkspaceHost
       if %w[attach archive revive delete worktree].include?(argv.first) || command_package != package
         environment['DEV_WORKSPACES_CONFIG'] = File.expand_path(@config)
       end
+      environment['DEV_WORKSPACE_HOST_HOME'] = @home if argv.first == 'worktree'
       [environment, private_command, arguments]
     end
 

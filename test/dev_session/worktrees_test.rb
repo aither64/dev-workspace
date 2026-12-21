@@ -20,6 +20,7 @@ class DevSessionTest < Minitest::Test
       File.symlink(package, profile)
       proof_log = File.join(workspace, 'admission')
       held_path = File.join(workspace, 'held')
+      comparison_refusal = File.join(workspace, 'comparison-refusal')
       manifest_path = File.join(workspace, 'work', slug, 'portal.yml')
       change_tracking = File.join(workspace, 'change-tracking')
       registry = File.join(workspace, 'registry.json')
@@ -38,6 +39,9 @@ class DevSessionTest < Minitest::Test
           File.open(#{manifest_path.inspect}, 'a') { |file| file.puts '# concurrent tracking update' }
         end
         File.open(#{proof_log.inspect}, 'a') { |file| file.puts(action) }
+        if action != 'check' && File.exist?(#{comparison_refusal.inspect})
+          abort File.binread(#{comparison_refusal.inspect})
+        end
         case action
         when 'check' then puts 'ready'
         when 'capture-comparison' then puts '{}'
@@ -97,11 +101,48 @@ class DevSessionTest < Minitest::Test
           File.unlink(change_tracking)
           File.binwrite(manifest_path, original)
 
+          other = File.join(workspace, 'repos', 'other.git')
+          create_bare_repo(workspace, 'other')
+          other_path = File.join(workspace, 'worktrees', slug, 'other')
+          assert_git_success('git', "--git-dir=#{other}", 'worktree', 'add', '-b', 'unregistered-sibling', other_path, 'master')
+          unrelated_path = File.join(workspace, 'worktrees', slug, 'unrelated')
+          assert_git_success('git', "--git-dir=#{other}", 'worktree', 'add', '-b', 'unrelated', unrelated_path, 'master')
+          sibling_head = git_capture_success('git', '-C', other_path, 'rev-parse', 'HEAD')
+          blocker = manifest.merge('repositories' => [
+            {'name' => 'other', 'project' => 'other', 'branch' => 'different-registered-branch', 'default_branch' => 'master'}
+          ])
+          File.write(manifest_path, YAML.dump(blocker))
           add.call('master')
+          added = YAML.safe_load_file(manifest_path)
+          assert_equal(blocker, added.merge('repositories' => added.fetch('repositories').reject { |item| item['name'] == 'sample' }))
+          assert_equal(sibling_head, git_capture_success('git', '-C', other_path, 'rev-parse', 'HEAD'))
+          assert_equal("unregistered-sibling\n", git_capture_success('git', '-C', other_path, 'branch', '--show-current'))
+          assert_equal("unrelated\n", git_capture_success('git', '-C', unrelated_path, 'branch', '--show-current'))
+          File.write(manifest_path, YAML.dump(added.merge('repositories' => added.fetch('repositories').reject { |item| item['name'] == 'other' })))
+          [other_path, unrelated_path].each do |sibling|
+            assert_git_success('git', "--git-dir=#{other}", 'worktree', 'remove', sibling)
+          end
           repo = YAML.safe_load_file(manifest_path).fetch('repositories').fetch(0)
           base = repo.fetch('initial_base_sha')
           assert_match(/\A[0-9a-f]{40}\z/, base)
           runner.worktree_capture_comparison(slug, 'sample', as_is: true, base: nil, head: nil)
+          detail = 'a different comparison is already saved for this head'
+          File.write(comparison_refusal, "workspace-portal: #{detail}")
+          error = assert_raises(DevSession::Error) do
+            runner.worktree_capture_comparison(slug, 'sample', as_is: true, base: nil, head: nil)
+          end
+          assert_equal(detail, error.message)
+          File.write(comparison_refusal, "workspace-portal: #{detail}\nprivate helper output")
+          error = assert_raises(DevSession::Error) do
+            runner.worktree_capture_comparison(slug, 'sample', as_is: true, base: nil, head: nil)
+          end
+          assert_equal('Could not verify the managed session for this worktree command.', error.message)
+          File.write(comparison_refusal, 'workspace-portal: review base commit is unavailable locally: private Git detail')
+          error = assert_raises(DevSession::Error) do
+            runner.worktree_review_base(slug, 'sample', as_is: true, base: 'c' * 40, clear: false, json: false)
+          end
+          assert_equal('review base commit is unavailable locally', error.message)
+          File.unlink(comparison_refusal)
           runner.worktree_review_base(slug, 'sample', as_is: true, base: nil, clear: false, json: false)
           runner.worktree_remove(slug, 'sample', as_is: true, force: false)
           assert_equal(base, YAML.safe_load_file(manifest_path).fetch('repositories').fetch(0).fetch('final_head_sha'))
@@ -133,8 +174,6 @@ class DevSessionTest < Minitest::Test
           register = lambda do |project, requested_branch|
             runner.worktree_add(slug, project, as_is: true, name: 'advanced', branch: requested_branch, base: nil, fetch: false)
           end
-          create_bare_repo(workspace, 'other')
-          other = File.join(workspace, 'repos', 'other.git')
           assert_git_success('git', "--git-dir=#{other}", 'branch', branch, 'master')
           error = assert_raises(DevSession::Error) { register.call('other', branch) }
           assert_includes(error.message, 'worktree belongs to a different repository')
@@ -155,6 +194,24 @@ class DevSessionTest < Minitest::Test
           assert_equal(head, git_capture_success('git', '-C', path, 'rev-parse', 'HEAD').strip)
           assert_equal(index, git_capture_success('git', '-C', path, 'ls-files', '--stage'))
           assert_equal("unstaged edit\n", File.binread(file))
+
+          # A new checkout may cross Git before authority is withdrawn.
+          # Keep its attached branch and let a later authorized retry adopt it.
+          blocked = File.join(workspace, 'worktrees', slug, 'blocked')
+          hook = File.join(repository, 'hooks', 'post-checkout')
+          File.write(hook, "#!/bin/sh\ntouch #{held_path.shellescape}\n", perm: 0o700)
+          error = assert_raises(DevSession::Error) do
+            runner.worktree_add(slug, 'sample', as_is: true, name: 'blocked', branch: 'blocked', base: 'master', fetch: false)
+          end
+          assert_equal('Could not verify the managed session for this worktree command.', error.message)
+          assert_equal(registered, File.binread(manifest_path))
+          blocked_head = git_capture_success('git', '-C', blocked, 'rev-parse', 'HEAD')
+          File.unlink(hook)
+          File.unlink(held_path)
+          runner.worktree_add(slug, 'sample', as_is: true, name: 'blocked', branch: 'blocked', base: nil, fetch: false)
+          assert_equal(blocked_head, git_capture_success('git', '-C', blocked, 'rev-parse', 'HEAD'))
+          resumed = YAML.safe_load_file(manifest_path).fetch('repositories').find { |item| item['name'] == 'blocked' }
+          refute(resumed.key?('initial_base_sha'))
         end
       end
       assert_includes(File.readlines(proof_log, chomp: true), 'capture-comparison')

@@ -213,6 +213,63 @@ func TestPortalServingSelectionRechecksProfileAndUnit(t *testing.T) {
 	}
 }
 
+func TestPortalServingWorktreeChecksOwnerLinksFromSessionHome(t *testing.T) {
+	root := t.TempDir()
+	home, session := filepath.Join(root, "owner"), filepath.Join(root, "session")
+	runtime, paired := filepath.Join(root, "runtime"), filepath.Join(root, "paired")
+	unitName := "workspace-portal@fixture.service"
+	unitLink := filepath.Join(home, ".config", "systemd", "user", unitName)
+	cliLink := filepath.Join(home, "bin", "dev-session")
+	unit := filepath.Join(paired, "share", "dev-workspace", "portal-serving", unitName)
+	cli := filepath.Join(paired, "bin", "dev-session")
+	profile := filepath.Join(home, "profile")
+	for _, directory := range []string{session, runtime, filepath.Dir(unitLink), filepath.Dir(cliLink), filepath.Dir(unit), filepath.Dir(cli)} {
+		if err := os.MkdirAll(directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{unit, cli} {
+		if err := os.WriteFile(file, nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, link := range [][2]string{{runtime, profile}, {unit, unitLink}, {cli, cliLink}} {
+		if err := os.Symlink(link[0], link[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", session)
+	t.Setenv("DEV_WORKSPACE_HOST_HOME", "")
+	command := snajpagentArchiveOptions{workspaceName: "fixture", packageRoot: runtime, hostProfile: profile, worktree: true}
+	selection := portalServingSelection{packageRoot: paired, freshManagedNew: true}
+	if err := bindPortalServingLinks(snajpagentArchiveServeOptions(command), &selection); err == nil {
+		t.Fatal("paired worktree proof found host links under session HOME")
+	}
+
+	t.Setenv("DEV_WORKSPACE_HOST_HOME", home)
+	if err := bindPortalServingLinks(snajpagentArchiveServeOptions(command), &selection); err != nil {
+		t.Fatalf("paired worktree proof did not find the owner's real links: %v", err)
+	}
+	if os.Getenv("HOME") != session {
+		t.Fatal("link selection changed the session HOME")
+	}
+	archive := command
+	archive.worktree = false
+	ordinary := portalServingSelection{packageRoot: paired, freshManagedNew: true}
+	if err := bindPortalServingLinks(snajpagentArchiveServeOptions(archive), &ordinary); err == nil {
+		t.Fatal("another command inherited the worktree-only link selection")
+	}
+	if err := os.Remove(cliLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(runtime, "bin", "dev-session"), cliLink); err != nil {
+		t.Fatal(err)
+	}
+	if selection.check() == nil {
+		t.Fatal("crossed public CLI link retained paired worktree authority")
+	}
+}
+
 func TestPortalServingReaderKeepsOriginalWriter(t *testing.T) {
 	writer := filepath.Join(t.TempDir(), "writer")
 	if err := os.WriteFile(writer, nil, 0600); err != nil {
