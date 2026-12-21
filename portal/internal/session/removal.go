@@ -36,7 +36,7 @@ func CompletedRemoval(
 	if !validLifecycleJournalID(operationID) {
 		return false, errors.New("invalid removal operation identity")
 	}
-	removals, err := completedRemovals(workspace, slug, configuredStateRoot, operationID, notBefore, nil)
+	removals, err := completedRemovals(workspace, slug, configuredStateRoot, operationID, notBefore, nil, false)
 	if err != nil {
 		return false, err
 	}
@@ -59,7 +59,7 @@ func CompletedRemovalForTarget(workspace, slug, configuredStateRoot, operationID
 			return false, errors.New("invalid captured removal target")
 		}
 	}
-	removals, err := completedRemovals(workspace, slug, configuredStateRoot, operationID, notBefore, &completedRemovalTarget{originalRoot: originalRoot, targets: targets.Clone()})
+	removals, err := completedRemovals(workspace, slug, configuredStateRoot, operationID, notBefore, &completedRemovalTarget{originalRoot: originalRoot, targets: targets.Clone()}, false)
 	return len(removals) != 0 && err == nil, err
 }
 
@@ -70,14 +70,14 @@ func CompletedRemovalAtTracking(workspace, slug, stateRoot, operationID string, 
 	if !validLifecycleJournalID(operationID) || !validLifecycleJournalID(targetID) {
 		return false, errors.New("invalid removal operation or target")
 	}
-	removals, err := completedRemovals(workspace, slug, stateRoot, operationID, notBefore, &completedRemovalTarget{trackingID: targetID})
+	removals, err := completedRemovals(workspace, slug, stateRoot, operationID, notBefore, &completedRemovalTarget{trackingID: targetID}, false)
 	return len(removals) == 1 && err == nil, err
 }
 
 // CompletedRemovalHistory identifies completed deletion operations without
 // ordering them by wall-clock time. Callers hold the session runtime lock.
 func CompletedRemovalHistory(workspace, slug, configuredStateRoot string) (string, error) {
-	removals, err := completedRemovals(workspace, slug, configuredStateRoot, "", time.Time{}, nil)
+	removals, err := completedRemovals(workspace, slug, configuredStateRoot, "", time.Time{}, nil, false)
 	if err != nil {
 		return "", err
 	}
@@ -95,18 +95,9 @@ type SnajpagentRemovalTarget struct {
 // CompletedSnajpagentRemoval requires a verified terminal recovery marker
 // for the original destination. The caller holds session runtime admission.
 func CompletedSnajpagentRemoval(stateRoot string, want SnajpagentRemovalTarget) (bool, error) {
-	if !validLifecycleJournalID(want.Session.Incarnation) || !validLifecycleJournalID(want.LeadIncarnation) ||
-		!validLifecycleJournalID(want.ReceiptID) || !validLifecycleJournalID(want.ReceiptSHA256) ||
-		!validLifecycleJournalID(want.DeletionEpoch) || len(want.NativeSession) != 32 || len(want.OwnerInstance) != 32 ||
-		!validLifecycleJournalID(want.NativeSession+want.OwnerInstance) {
-		return false, errors.New("invalid managed snajpagent removal target")
-	}
-	removals, err := completedRemovals(want.Session.Workspace, want.Session.Slug, stateRoot, "", time.Time{}, nil)
+	removals, err := snajpagentRemovalHistory(stateRoot, want, false)
 	if err != nil {
 		return false, err
-	}
-	if removalHistoryDigest(removals, "") == want.DeletionEpoch {
-		return false, nil
 	}
 	for _, removed := range removals {
 		if removed.snajpagent != nil && *removed.snajpagent == want {
@@ -114,6 +105,54 @@ func CompletedSnajpagentRemoval(stateRoot string, want SnajpagentRemovalTarget) 
 		}
 	}
 	return false, nil
+}
+
+// SnajpagentLeadRemoval is the verified terminal source for the original
+// conversation. An earlier owner must be proved against its sealed writers.
+type SnajpagentLeadRemoval struct {
+	Directory, OperationID, ArchivedFrom, FinalOwner string
+	Record                                           json.RawMessage
+	Selectors                                        map[string]string
+}
+
+// FindCompletedSnajpagentLeadRemoval requires the same original destination
+// as CompletedSnajpagentRemoval, except for the owner. The caller holds runtime
+// admission and must prove any earlier owner using this record's sources.
+func FindCompletedSnajpagentLeadRemoval(stateRoot string, want SnajpagentRemovalTarget) (*SnajpagentLeadRemoval, error) {
+	removals, err := snajpagentRemovalHistory(stateRoot, want, true)
+	if err != nil {
+		return nil, err
+	}
+	var found *SnajpagentLeadRemoval
+	for _, removed := range removals {
+		if removed.snajpagent == nil {
+			continue
+		}
+		target := *removed.snajpagent
+		target.OwnerInstance = want.OwnerInstance
+		if target != want {
+			continue
+		}
+		if found != nil || removed.snajpagentLeadSource == nil {
+			return nil, errors.New("conflicting managed snajpagent lead removal records")
+		}
+		found = removed.snajpagentLeadSource
+	}
+	return found, nil
+}
+
+func snajpagentRemovalHistory(stateRoot string, want SnajpagentRemovalTarget, leadSource bool) ([]completedRemoval, error) {
+	if !validLifecycleJournalID(want.Session.Incarnation) || !validLifecycleJournalID(want.LeadIncarnation) ||
+		!validLifecycleJournalID(want.ReceiptID) || !validLifecycleJournalID(want.ReceiptSHA256) ||
+		!validLifecycleJournalID(want.DeletionEpoch) || len(want.NativeSession) != 32 || len(want.OwnerInstance) != 32 ||
+		!validLifecycleJournalID(want.NativeSession+want.OwnerInstance) {
+		return nil, errors.New("invalid managed snajpagent removal target")
+	}
+	removals, err := completedRemovals(want.Session.Workspace, want.Session.Slug, stateRoot, "", time.Time{}, nil, leadSource)
+	if err != nil || removalHistoryDigest(removals, "") == want.DeletionEpoch {
+		return nil, err
+	}
+	return removals, nil
 }
 
 func removalHistoryDigest(removals []completedRemoval, exclude string) string {
@@ -221,7 +260,7 @@ func InspectRemovedPreparation(ctx context.Context, workspace, slug, stateRoot s
 			}
 			continue
 		}
-		terminal, err := completedRemovalCandidate(directory, workspace, slug, "", time.Time{}, nil)
+		terminal, err := completedRemovalCandidate(directory, workspace, slug, "", time.Time{}, nil, false)
 		if err != nil {
 			return false, err
 		}
@@ -382,7 +421,7 @@ func provedUnrelatedRemoval(directory, workspace string, marker removalRecoveryM
 	if _, _, err := decodeRemovalLifecycleObject(data); err != nil {
 		return false, err
 	}
-	completed, err := completedRemovalCandidate(directory, workspace, marker.Slug, "", time.Time{}, nil)
+	completed, err := completedRemovalCandidate(directory, workspace, marker.Slug, "", time.Time{}, nil, false)
 	return completed != nil, err
 }
 
@@ -473,7 +512,7 @@ func RequireNoPendingRemoval(workspace, slug, configuredStateRoot string) error 
 		if marker.State != "removed" || marker.Phase != "removed" {
 			return errors.New("an accepted removal reserves this session; retry its original deletion")
 		}
-		completed, err := completedRemovalCandidate(directory, workspace, slug, "", time.Time{}, nil)
+		completed, err := completedRemovalCandidate(directory, workspace, slug, "", time.Time{}, nil, false)
 		if err != nil {
 			return err
 		}
@@ -485,9 +524,10 @@ func RequireNoPendingRemoval(workspace, slug, configuredStateRoot string) error 
 }
 
 type completedRemoval struct {
-	OperationID string
-	RemovedAt   time.Time
-	snajpagent  *SnajpagentRemovalTarget
+	OperationID          string
+	RemovedAt            time.Time
+	snajpagent           *SnajpagentRemovalTarget
+	snajpagentLeadSource *SnajpagentLeadRemoval
 }
 
 type completedRemovalTarget struct {
@@ -544,7 +584,7 @@ func removalRecoveryCandidates(workspace, slug, configuredStateRoot string) ([]s
 	return candidates, nil
 }
 
-func completedRemovals(workspace, slug, configuredStateRoot, operationID string, notBefore time.Time, target *completedRemovalTarget) ([]completedRemoval, error) {
+func completedRemovals(workspace, slug, configuredStateRoot, operationID string, notBefore time.Time, target *completedRemovalTarget, leadSource bool) ([]completedRemoval, error) {
 	candidates, err := removalRecoveryCandidates(workspace, slug, configuredStateRoot)
 	if err != nil {
 		return nil, err
@@ -552,7 +592,7 @@ func completedRemovals(workspace, slug, configuredStateRoot, operationID string,
 	var removals []completedRemoval
 	for _, directory := range candidates {
 		completed, err := completedRemovalCandidate(
-			directory, workspace, slug, operationID, notBefore, target,
+			directory, workspace, slug, operationID, notBefore, target, leadSource,
 		)
 		if err != nil {
 			return nil, err
@@ -647,7 +687,7 @@ func readRemovalMarkerFile(path string) (removalRecoveryMarker, []byte, error) {
 
 func completedRemovalCandidate(
 	directory, workspace, slug, operationID string, notBefore time.Time,
-	target *completedRemovalTarget,
+	target *completedRemovalTarget, leadSource bool,
 ) (*completedRemoval, error) {
 	marker, data, err := readRemovalRecoveryMarker(directory)
 	if err != nil {
@@ -711,11 +751,15 @@ func completedRemovalCandidate(
 			trackingID = target.trackingID
 		}
 		var native SnajpagentRemovalTarget
+		var source *SnajpagentLeadRemoval
+		if leadSource {
+			source = new(SnajpagentLeadRemoval)
+		}
 		if target != nil && (target.originalRoot != "" || target.targets != nil) ||
-			verifyRemovedSnajpagentTracking(marker, data, trackingInfo, trackingID, &native) != nil {
+			verifyRemovedSnajpagentTracking(marker, data, trackingInfo, trackingID, &native, source) != nil {
 			return nil, errors.New("invalid managed snajpagent removal proof")
 		}
-		return &completedRemoval{OperationID: marker.OperationID, RemovedAt: removedAt, snajpagent: &native}, nil
+		return &completedRemoval{OperationID: marker.OperationID, RemovedAt: removedAt, snajpagent: &native, snajpagentLeadSource: source}, nil
 	}
 	if target != nil && target.trackingID == "" {
 		file, info, err := OpenRegularFile(directory, filepath.Join(marker.Tracking, ManifestName))
@@ -748,7 +792,7 @@ func validRemovalSchema(schema int) bool {
 	return schema == 1 || schema == 2 || schema == 3
 }
 
-func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, tracking os.FileInfo, trackingID string, proof *SnajpagentRemovalTarget) error {
+func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, tracking os.FileInfo, trackingID string, proof *SnajpagentRemovalTarget, source *SnajpagentLeadRemoval) error {
 	held := errors.New("invalid managed snajpagent removal proof")
 	fields, targets, err := decodeRemovalLifecycleObject(data)
 	if err != nil || targets != nil {
@@ -948,6 +992,10 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 			ReceiptID: record.Sample.ReceiptID, ReceiptSHA256: record.Sample.ReceiptSHA,
 			DeletionEpoch: origin.deletionEpoch, NativeSession: owner.SessionID, OwnerInstance: owner.InstanceID,
 		}
+	}
+	if source != nil {
+		*source = SnajpagentLeadRemoval{Directory: marker.Recovery, OperationID: marker.OperationID,
+			ArchivedFrom: native.Archive, FinalOwner: owner.InstanceID, Record: fields["snajpagent"], Selectors: native.Selectors}
 	}
 	return nil
 }
@@ -1403,6 +1451,12 @@ func readRemovedSnajpagentOrigin(marker removalRecoveryMarker, digest, incarnati
 		return removedSnajpagentOrigin{deletionEpoch: receipt.DeletionEpoch}, nil
 	}
 	newInput := receipt.Schema == 6 && request.Kind == "new" && len(request.Plan) == 0
+	teamInput := receipt.Schema == 9 && request.Kind == "new" && len(request.Plan) == 0 &&
+		receipt.Native.Contract == 1 && receipt.Native.IRC == 2 && removedSnajpagentObject(request.Team)
+	if teamInput && (len(completed) == 0 && (original.Schema != 1 || len(original.Resume) != 0) ||
+		len(completed) != 0 && !sameRemovedSnajpagentObject(completed, original.Resume)) {
+		return zero, held
+	}
 	planInput := receipt.Schema == 8 && request.Kind == "plan" && removedSnajpagentObject(request.Plan)
 	var initial struct {
 		Operation string  `json:"operationId"`
@@ -1412,7 +1466,7 @@ func readRemovedSnajpagentOrigin(marker removalRecoveryMarker, digest, incarnati
 		RequestID, Status, Event string
 		Sequence                 uint64
 	}
-	if (!newInput && !planInput) || len(request.Fork) != 0 || original.Phase != "input-proved" ||
+	if (!newInput && !teamInput && !planInput) || len(request.Fork) != 0 || original.Phase != "input-proved" ||
 		!removedSnajpagentObject(request.InitialInput) || json.Unmarshal(request.InitialInput, &initial) != nil ||
 		initial.Text == nil || initial.Operation != operation || (planInput && *initial.Text == "") ||
 		!removedSnajpagentObject(original.Input) || json.Unmarshal(original.Input, &committed) != nil ||

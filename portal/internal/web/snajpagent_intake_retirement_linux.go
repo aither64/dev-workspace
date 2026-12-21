@@ -2,13 +2,17 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 )
 
@@ -55,14 +59,14 @@ func (s *Server) settleRetiredSnajpagentIntake(ctx context.Context, row inputdel
 		return false, sessionlaunch.ErrHeld
 	}
 	dest := row.Destination
-	deleted, err := session.CompletedSnajpagentRemoval(scope.UserStateRoot, session.SnajpagentRemovalTarget{
+	deleted, err := session.FindCompletedSnajpagentLeadRemoval(scope.UserStateRoot, session.SnajpagentRemovalTarget{
 		Session: ref.Session, LeadIncarnation: ref.Incarnation, ReceiptID: dest.ReceiptID, ReceiptSHA256: dest.ReceiptSHA256,
 		DeletionEpoch: dest.DeletionEpoch, NativeSession: ref.NativeID, OwnerInstance: dest.OwnerInstance,
 	})
 	if err != nil {
 		return false, err
 	}
-	if !deleted {
+	if deleted == nil {
 		tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
 		if err != nil {
 			return false, err
@@ -89,6 +93,11 @@ func (s *Server) settleRetiredSnajpagentIntake(ctx context.Context, row inputdel
 			if err := proveSnajpagentIntakeRevive(ctx, scope, lead, dest); err != nil {
 				return false, err
 			}
+		}
+	} else if deleted.FinalOwner != dest.OwnerInstance {
+		installed := s.config.SnajpagentNew
+		if err := proveSnajpagentRemovedLeadOutgoing(ctx, scope, dest, *deleted, installed != nil && installed.ManagedSessionV1); err != nil {
+			return false, err
 		}
 	}
 
@@ -137,6 +146,84 @@ func proveSnajpagentIntakeRevive(ctx context.Context, scope SnajpagentReceiptSco
 	prior, found := continuity.ClaimedBy(ref.NativeID, dest.OwnerInstance)
 	if !found || prior.Outgoing == nil || *prior.Outgoing != cut.Journal || expected != dest.Handle ||
 		cut.ReceiptID != dest.ReceiptID || cut.ReceiptSHA256 != dest.ReceiptSHA256 {
+		return sessionlaunch.ErrHeld
+	}
+	return ctx.Err()
+}
+
+// Resolve only the moved sources of the verified removal. A live session now
+// using the same slug cannot supply any part of the old writer proof.
+func proveSnajpagentRemovedLeadOutgoing(ctx context.Context, scope SnajpagentReceiptScope,
+	dest inputdelivery.ManagedIntakeDestination, removed session.SnajpagentLeadRemoval, managedSession bool,
+) error {
+	ref := dest.Handle.Conversation
+	operation := removed.OperationID
+	if removed.ArchivedFrom != "" {
+		operation = removed.ArchivedFrom
+	}
+	var record SnajpagentArchiveRecord
+	if ctx.Err() != nil || json.Unmarshal(removed.Record, &record) != nil || record.Phase != "drained" ||
+		!record.Valid(operation, scope.Workspace, scope.Slug) || record.CompletedResume == nil ||
+		record.Sample.Target.Session != ref.Session || record.Sample.ReceiptID != dest.ReceiptID ||
+		record.Sample.ReceiptSHA256 != dest.ReceiptSHA256 {
+		return sessionlaunch.ErrHeld
+	}
+	cut := record.LeadCut()
+	if cut.LeadIncarnation != ref.Incarnation || cut.Owner.SessionID != ref.NativeID || cut.Owner.InstanceID != removed.FinalOwner {
+		return sessionlaunch.ErrHeld
+	}
+	root := userstate.WorkspaceDirectory(scope.UserStateRoot, "removed", scope.Workspace)
+	if filepath.Dir(removed.Directory) != root {
+		return sessionlaunch.ErrHeld
+	}
+	directory, err := openRetainedSnajpagentDirectory(scope.UserStateRoot, "removed", filepath.Base(root), filepath.Base(removed.Directory), "snajpagent-selectors")
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	read := func(name string, limit int64) ([]byte, error) {
+		file, err := openRetainedSnajpagentFile(directory, name+".json")
+		if err != nil {
+			return nil, err
+		}
+		raw, err := readSnajpagentPrivateRecord(file, limit)
+		return raw, errors.Join(err, file.Close(), ctx.Err())
+	}
+	var roster *teamruntime.SnajpagentRoster
+	if record.Cohort != nil {
+		raw, err := read("roster", 256<<10)
+		decoded, decodeErr := teamruntime.DecodeRosterRecord(raw)
+		digest := record.Cohort.RosterSHA256
+		if record.Cohort.Final != nil {
+			digest = record.Cohort.Final.RosterSHA256
+		}
+		if err != nil || decodeErr != nil || decoded.Snajpagent == nil ||
+			planDigest(strings.TrimSuffix(string(raw), "\n")) != digest || decoded.Snajpagent.Scope() != ref.Session ||
+			!record.Cohort.matchesTerminalRoster(*decoded.Snajpagent) {
+			return sessionlaunch.ErrHeld
+		}
+		roster = decoded.Snajpagent
+	}
+	controller, original, receipt, err := readRetiredArchiveIssuerSource(ctx, snajpagentContinuityReadController(scope), scope,
+		record, roster, directory.Name(), removed.Selectors, managedSession, read)
+	if err != nil {
+		return err
+	}
+	if receipt.Request.Team != nil && (roster == nil || !matchesSnajpagentFullLifecycleRoster(receipt, *roster)) {
+		return sessionlaunch.ErrHeld
+	}
+	lead, err := resolveRetiredArchiveLead(ctx, &controller, original, record, receipt)
+	if err != nil {
+		return err
+	}
+	archive := record.resumeArchive()
+	writers, err := controller.ReadWriterContinuity(ctx, lead, &archive)
+	if err != nil || writers.Owner != cut.Owner {
+		return sessionlaunch.ErrHeld
+	}
+	prior, found := writers.ClaimedBy(ref.NativeID, dest.OwnerInstance)
+	if !found || prior.Outgoing == nil || prior.Outgoing.Owner != prior.Owner ||
+		dest.BindingRevision != 3 || !snajpagentLeadBindingPrefix(prior.Binding, original.Binding, ref) {
 		return sessionlaunch.ErrHeld
 	}
 	return ctx.Err()

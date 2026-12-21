@@ -997,7 +997,7 @@ func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := verifyRemovedSnajpagentTracking(marker, data, info, "", nil); (err != nil) != (tc.change != "") {
+			if err := verifyRemovedSnajpagentTracking(marker, data, info, "", nil, nil); (err != nil) != (tc.change != "") {
 				t.Fatalf("completed removal verify = %v", err)
 			}
 			if tc.change != "" {

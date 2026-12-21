@@ -855,7 +855,25 @@ func (inv *retainedInventory) readRetiredArchiveIssuers(dir string, scope Snajpa
 ) error {
 	directory := filepath.Join(dir, "snajpagent-selectors")
 	read := func(name string, limit int64) ([]byte, error) {
-		raw, err := inv.readTeamArtifact(filepath.Join(directory, name+".json"), limit)
+		return inv.readTeamArtifact(filepath.Join(directory, name+".json"), limit)
+	}
+	source, original, receipt, err := readRetiredArchiveIssuerSource(inv.ctx, inv.continuityController(scope), scope,
+		record, roster, directory, selectors, inv.ManagedSessionV1, read)
+	if err != nil {
+		return err
+	}
+	_, err = inv.retainArchivedIssuers(source, original, record, receipt)
+	return err
+}
+
+func readRetiredArchiveIssuerSource(ctx context.Context, controller sessionlaunch.Controller, scope SnajpagentReceiptScope,
+	record SnajpagentArchiveRecord, roster *teamruntime.SnajpagentRoster, directory string, selectors map[string]string,
+	managedSession bool, readSelector func(string, int64) ([]byte, error),
+) (sessionlaunch.Controller, sessionlaunch.LeadCustody, snajpagentCreationReceipt, error) {
+	var zero sessionlaunch.LeadCustody
+	var noReceipt snajpagentCreationReceipt
+	read := func(name string, limit int64) ([]byte, error) {
+		raw, err := readSelector(name, limit)
 		if err != nil || planDigest(string(raw)) != selectors[name] {
 			return nil, retainedInventoryUnsafe
 		}
@@ -865,23 +883,23 @@ func (inv *retainedInventory) readRetiredArchiveIssuers(dir string, scope Snajpa
 	var binding session.BackendBinding
 	if err != nil || rejectDuplicateCreationJSONKeys(raw) != nil || json.Unmarshal(raw, &binding) != nil ||
 		inputdelivery.Digest(binding) != record.Sample.Target.BindingDigest {
-		return retainedInventoryUnsafe
+		return controller, zero, noReceipt, retainedInventoryUnsafe
 	}
 	raw, err = read("creation", 1<<20)
 	receipt, decodeErr := decodeSnajpagentCreationReceipt(raw, scope.WorkspaceName, scope.Workspace, scope.Slug)
 	if err != nil || decodeErr != nil || planDigest(string(raw)) != record.Sample.ReceiptSHA256 ||
 		!record.matchesReceiptProvider(receipt.Snajpagent) {
-		return retainedInventoryUnsafe
+		return controller, zero, noReceipt, retainedInventoryUnsafe
 	}
 	if fork := receipt.Request.WholeFork; fork != nil {
-		if !snajpagentArchiveOriginSupported(receipt, inv.ManagedSessionV1) ||
+		if !snajpagentArchiveOriginSupported(receipt, managedSession) ||
 			(receipt.Request.Team != nil) != (roster != nil) || !matchesWholeForkBinding(fork, binding, true) ||
 			roster != nil && !matchesSnajpagentFullLifecycleRoster(receipt, *roster) {
-			return retainedInventoryUnsafe
+			return controller, zero, noReceipt, retainedInventoryUnsafe
 		}
 	}
 	if _, err := read("continuation", sessionlaunch.ContinuationReadLimit); err != nil {
-		return err
+		return controller, zero, noReceipt, err
 	}
 	var verify sessionlaunch.TeamBindingRead
 	if roster != nil {
@@ -889,30 +907,30 @@ func (inv *retainedInventory) readRetiredArchiveIssuers(dir string, scope Snajpa
 			return errors.Join(ctx.Err(), roster.VerifyBinding(original, current))
 		}
 	}
-	controller, original, err := inv.continuityController(scope).FromRemoval(inv.ctx, filepath.Join(directory, "continuation.json"),
+	controller, original, err := controller.FromRemoval(ctx, filepath.Join(directory, "continuation.json"),
 		retainedSnajpagentCreationRef(receipt), binding, verify)
 	if err != nil || !matchesSnajpagentSpec(receipt, original.Spec) {
-		return retainedInventoryUnsafe
+		return controller, zero, noReceipt, retainedInventoryUnsafe
 	}
 	if receipt.hasInitialInput() {
 		if _, err := read("input", 1<<20); err != nil {
-			return err
+			return controller, zero, noReceipt, err
 		}
 	} else if receipt.retainedForkSource() == "" || selectors["input"] != "" {
-		return retainedInventoryUnsafe
+		return controller, zero, noReceipt, retainedInventoryUnsafe
 	}
-	inputDir, err := openRetainedSnajpagentDirectory(inv.UserStateRoot, "removed", filepath.Base(inv.namespace("removed")), filepath.Base(dir), "snajpagent-selectors")
+	inputDir, err := openRetainedSnajpagentDirectory(scope.UserStateRoot, "removed", filepath.Base(filepath.Dir(filepath.Dir(directory))),
+		filepath.Base(filepath.Dir(directory)), "snajpagent-selectors")
 	if err != nil {
-		return err
+		return controller, zero, noReceipt, err
 	}
 	prefix := binding
 	prefix.Revision, prefix.Conversations = 3, prefix.Conversations[:1]
 	err = verifySnajpagentLeadOrigin(inputDir, "input.json", receipt, original, prefix, original.Owner)
 	if closeErr := inputDir.Close(); err != nil || closeErr != nil {
-		return retainedInventoryUnsafe
+		return controller, zero, noReceipt, retainedInventoryUnsafe
 	}
-	_, err = inv.retainArchivedIssuers(controller, original, record, receipt)
-	return err
+	return controller, original, receipt, ctx.Err()
 }
 
 func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
@@ -1215,8 +1233,28 @@ func (inv *retainedInventory) continuityController(scope SnajpagentReceiptScope)
 func (inv *retainedInventory) retainArchivedIssuers(controller sessionlaunch.Controller,
 	original sessionlaunch.LeadCustody, record SnajpagentArchiveRecord, receipt snajpagentCreationReceipt,
 ) (sessionlaunch.LeadCustody, error) {
+	lead, err := resolveRetiredArchiveLead(inv.ctx, &controller, original, record, receipt)
+	if err != nil {
+		return sessionlaunch.LeadCustody{}, err
+	}
 	archive := record.resumeArchive()
-	lead, err := controller.ArchivedLead(inv.ctx, original, archive)
+	writer, err := controller.ReadWriterContinuity(inv.ctx, lead, &archive)
+	if err != nil {
+		return sessionlaunch.LeadCustody{}, err
+	}
+	if inv.issuers == nil {
+		inv.issuers = make(map[string]archiveTeamContinuity)
+	}
+	inv.issuers[lead.Spec.Descriptor.InstanceID] = archiveTeamContinuity{
+		controller: &controller, lead: lead, proof: writer, fork: receipt.Request.WholeFork}
+	return lead, nil
+}
+
+func resolveRetiredArchiveLead(ctx context.Context, controller *sessionlaunch.Controller,
+	original sessionlaunch.LeadCustody, record SnajpagentArchiveRecord, receipt snajpagentCreationReceipt,
+) (sessionlaunch.LeadCustody, error) {
+	archive := record.resumeArchive()
+	lead, err := controller.ArchivedLead(ctx, original, archive)
 	if err != nil {
 		return sessionlaunch.LeadCustody{}, err
 	}
@@ -1235,15 +1273,6 @@ func (inv *retainedInventory) retainArchivedIssuers(controller sessionlaunch.Con
 			return sessionlaunch.LeadCustody{}, retainedInventoryUnsafe
 		}
 	}
-	writer, err := controller.ReadWriterContinuity(inv.ctx, lead, &archive)
-	if err != nil {
-		return sessionlaunch.LeadCustody{}, err
-	}
-	if inv.issuers == nil {
-		inv.issuers = make(map[string]archiveTeamContinuity)
-	}
-	inv.issuers[lead.Spec.Descriptor.InstanceID] = archiveTeamContinuity{
-		controller: &controller, lead: lead, proof: writer, fork: fork}
 	return lead, nil
 }
 
