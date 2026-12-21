@@ -298,6 +298,7 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 				return zero, err
 			}
 			services.running = &fresh
+			services.holdLastTurnFailed = options.Operation == "archive" && previous == nil
 		}
 	}
 	sample, err := server.preflightSnajpagentArchive(ctx, archiveRequest, access, services)

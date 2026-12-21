@@ -53,6 +53,7 @@ type archiveFixture struct {
 	withdrawArchive, withdrawRead                                                        context.CancelFunc
 	beforeInspect, beforePage, finalState                                                func()
 	readFailure                                                                          error
+	lastTurnFailed, rowlessPage                                                          bool
 	attached                                                                             bool
 	confirmations, admissions, validated, current, ready, detached, observations, closed int
 }
@@ -539,8 +540,8 @@ func newArchiveFixtureForHistory(t *testing.T, historyFixture *protectedHistoryF
 					if f.readFailure != nil {
 						return history.NativePage{}, f.readFailure
 					}
-					page := history.NativePage{Target: req.Target, Watermark: req.Watermark}
-					if want.startup.Sequence != f.bound.Sequence {
+					page := history.NativePage{Target: req.Target, Watermark: req.Watermark, LastTurnFailed: f.lastTurnFailed}
+					if !f.rowlessPage && want.startup.Sequence != f.bound.Sequence {
 						page.Rows = []history.Row{
 							{ID: "original-input", Role: "user", Text: "[masked]"},
 							{ID: "reply", Role: "assistant", Text: "[masked]"},
@@ -1371,17 +1372,22 @@ func TestSnajpagentArchivePreflightOneBoundedSample(t *testing.T) {
 
 func TestArchiveRoomLiveSampleHostBoundaries(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		writers    int
-		holdWriter bool
-		holdClose  bool
-		cancel     bool
+		name         string
+		writers      int
+		holdWriter   bool
+		holdClose    bool
+		cancel       bool
+		failedWriter int  // One-based, zero means all writers are clear.
+		allowFailed  bool // Exercise the same idle proof outside initial Room Archive.
 	}{
 		{name: "one writer", writers: 1},
 		{name: "six writers including an unused peer", writers: 6},
 		{name: "last peer startup drift", writers: 6, holdWriter: true},
 		{name: "closing invocation drift", writers: 6, holdClose: true},
 		{name: "canceled during closing inspection", writers: 6, holdClose: true, cancel: true},
+		{name: "terminal lead before archive", writers: 1, failedWriter: 1},
+		{name: "terminal rowless Startup peer before archive", writers: 6, failedWriter: 6},
+		{name: "terminal group outside initial Room Archive", writers: 1, failedWriter: 1, allowFailed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writers := make([]*archiveFixture, 0, tc.writers)
@@ -1390,11 +1396,14 @@ func TestArchiveRoomLiveSampleHostBoundaries(t *testing.T) {
 				peer.owner.SessionID = fmt.Sprintf("%032x", i+1)
 				writer := newArchiveFixtureWithPeer(t, peer, 1)
 				writer.services.turns = true
+				writer.services.holdLastTurnFailed = !tc.allowFailed
+				writer.lastTurnFailed = tc.failedWriter == i+1
 				if i != 0 {
 					writer.state.Startup = sessionview.StartupAnchor{
 						Sequence: 1, End: 200, SHA256: planDigest("startup"), ContextSHA256: planDigest("context"),
 					}
-					if i == tc.writers-1 {
+					writer.rowlessPage = writer.lastTurnFailed
+					if i == tc.writers-1 && !writer.lastTurnFailed {
 						writer.state.Startup.End, writer.state.Startup.SHA256 = writer.bound.End, writer.bound.SHA256
 						writer.bound.Sequence, writer.state.Sequence, writer.snapshot.Sequence, writer.stopped.Sequence = 1, 1, 1, 1
 						writer.state.ActiveGoals.GoalSetRevision = 1
@@ -1458,6 +1467,15 @@ func TestArchiveRoomLiveSampleHostBoundaries(t *testing.T) {
 						func(ctx context.Context) (string, error) { return sampled.verifyOwner(ctx, lead.lead) },
 						check, func(ctx context.Context) error { reopens++; return check(ctx) },
 						func(ctx context.Context) bool { return check(ctx) == nil })
+					if f.lastTurnFailed && !tc.allowFailed {
+						if !errors.Is(err, sessionlaunch.ErrHeld) || cut != (ownerlaunch.StoppedJournalSnapshot{}) ||
+							f.observations != 1 || queues != 1 || reopens != 0 || seals != 0 || lead.current != 1 ||
+							f.opens.Load() != 1 || f.reads.Load() != 1 || f.closed != 1 {
+							t.Fatalf("terminal writer %d reached archive sampling: %v, states=%d queues=%d reopens=%d seals=%d",
+								i, err, f.observations, queues, reopens, seals)
+						}
+						return
+					}
 					if hold {
 						if !errors.Is(err, sessionlaunch.ErrHeld) || cut != (ownerlaunch.StoppedJournalSnapshot{}) ||
 							f.observations != 2 || queues != 1 || reopens != 1 || seals != 0 || lead.current != 1 {
