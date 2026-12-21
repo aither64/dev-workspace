@@ -361,10 +361,12 @@ commit or possible write keeps the original attempt linked for recovery.
 The saved zero-effect proof uses the existing Direct record format, which
 Archive and retained readers can still read after the queue drains.
 
-An authorized Stop on the same lead asks the worker to yield before a
-possible frame. Stop still has its ordinary 200 ms lock acquisition budget.
-An in-progress commit, a frame already authorized, slow cleanup or an
-independent lock holder can exhaust that budget.
+When the conversation lock is busy, an authorized Stop can ask a
+competing plain delivery on the same lead to yield before a possible frame.
+A free lock follows the ordinary acquisition path before write admission.
+Stop still has its 200 ms lock acquisition budget. An in-progress commit,
+a frame already authorized, slow cleanup or an independent lock holder
+can exhaust that budget.
 
 Before reverting to a portal that is unaware of saved deliveries, close
 admission and settle outstanding deliveries on the enabled viewer. Drain

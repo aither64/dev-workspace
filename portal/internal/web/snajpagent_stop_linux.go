@@ -138,12 +138,23 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 	ref := grant.audience.handle.Conversation
 	op.target = stop.Target{Execution: grant.audience.handle, OriginalRoot: op.lead.custody.Owner.SessionID,
 		BindingRevision: op.lead.originalBinding.Revision, Owner: op.lead.custody.Owner}
+	var onContention func()
 	if installed := s.config.SnajpagentNew; installed != nil && installed.DurableSend {
-		if releasePriority := op.prioritizePlainSend(wait); releasePriority != nil {
-			defer releasePriority()
+		var triedPriority bool
+		var releasePriority func()
+		defer func() {
+			if releasePriority != nil {
+				releasePriority()
+			}
+		}()
+		onContention = func() {
+			if !triedPriority && wait.Err() == nil && s.snajpagentPlainSendPriority.hasYieldableWorker(op.target.Execution) {
+				triedPriority = true
+				releasePriority = op.prioritizePlainSend(wait)
+			}
 		}
 	}
-	unlockDestination, err = op.lead.lockDeliveryDestination(wait, s, ref)
+	unlockDestination, err = op.lead.lockDeliveryDestinationOnContention(wait, s, ref, onContention)
 	if err != nil {
 		return target, err
 	}

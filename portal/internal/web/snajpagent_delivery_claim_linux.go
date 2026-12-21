@@ -116,26 +116,38 @@ func (s *Server) lockSnajpagentDeliveryDestination(ctx context.Context, ref agen
 }
 
 func (lead *snajpagentHistoryLead) lockDeliveryDestination(ctx context.Context, s *Server, ref agentbackend.ConversationRef) (func(), error) {
+	return lead.lockDeliveryDestinationOnContention(ctx, s, ref, nil)
+}
+
+func (lead *snajpagentHistoryLead) lockDeliveryDestinationOnContention(ctx context.Context, s *Server,
+	ref agentbackend.ConversationRef, onContention func(),
+) (func(), error) {
 	if lead.audience.handle.Conversation != ref {
 		return nil, sessionlaunch.ErrHeld
 	}
-	return s.lockSnajpagentDeliveryConversation(ctx, ref, lead.teamHeld)
+	return s.lockSnajpagentDeliveryConversationOnContention(ctx, ref, lead.teamHeld, onContention)
 }
 
 func (s *Server) lockSnajpagentDeliveryConversation(ctx context.Context, ref agentbackend.ConversationRef, teamHeld bool) (func(), error) {
+	return s.lockSnajpagentDeliveryConversationOnContention(ctx, ref, teamHeld, nil)
+}
+
+func (s *Server) lockSnajpagentDeliveryConversationOnContention(ctx context.Context, ref agentbackend.ConversationRef,
+	teamHeld bool, onContention func(),
+) (func(), error) {
 	targets, err := teamruntime.NewStore(s.config.UserStateRoot, ref.Session.Workspace)
 	if err != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
 	key := ref.Session.Incarnation + "/" + ref.Incarnation
 	if teamHeld {
-		return targets.LockConversation(ctx, ref.Session.Slug, key)
+		return targets.LockConversationOnContention(ctx, ref.Session.Slug, key, onContention)
 	}
 	team, err := targets.LockOperationShared(ctx, ref.Session.Slug)
 	if err != nil {
 		return nil, err
 	}
-	conversation, err := targets.LockConversation(ctx, ref.Session.Slug, key)
+	conversation, err := targets.LockConversationOnContention(ctx, ref.Session.Slug, key, onContention)
 	if err != nil {
 		team()
 		return nil, err

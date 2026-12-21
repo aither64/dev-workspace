@@ -36,6 +36,18 @@ func (p *snajpagentPlainSendPriority) register(handle agentbackend.ExecutionHand
 	}, nil
 }
 
+func (p *snajpagentPlainSendPriority) hasYieldableWorker(handle agentbackend.ExecutionHandle) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pass := p.workers[handle]
+	if pass == nil {
+		return false
+	}
+	pass.mu.Lock()
+	defer pass.mu.Unlock()
+	return !pass.frame && !pass.yielded
+}
+
 func (p *snajpagentPlainSendPriority) awaitStop(handle agentbackend.ExecutionHandle) func() {
 	p.mu.Lock()
 	if p.stops == nil {

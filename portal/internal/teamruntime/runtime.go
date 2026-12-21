@@ -908,7 +908,7 @@ func (store *Store) lockOperation(ctx context.Context, slug string, mode int, wa
 	if err := store.ensureDirectoryMode(); err != nil {
 		return nil, err
 	}
-	return acquireTeamFile(ctx, store.operationLockPath(slug), mode, wait)
+	return acquireTeamFile(ctx, store.operationLockPath(slug), mode, wait, nil)
 }
 
 func (store *Store) ensureDirectoryMode() error {
@@ -927,34 +927,40 @@ func (store *Store) ensureDirectoryMode() error {
 // LockConversation serializes CLI and portal mutations for one native target,
 // including same-ID receipt recovery. Acquire after runtime -> team ownership.
 func (store *Store) LockConversation(ctx context.Context, slug, thread string) (func(), error) {
-	return store.lockConversation(ctx, slug, thread, unix.LOCK_EX, true)
+	return store.LockConversationOnContention(ctx, slug, thread, nil)
+}
+
+// LockConversationOnContention does the normal exclusive acquisition. The
+// callback runs only after a busy flock, in the same context and before retry.
+func (store *Store) LockConversationOnContention(ctx context.Context, slug, thread string, onContention func()) (func(), error) {
+	return store.lockConversation(ctx, slug, thread, unix.LOCK_EX, true, onContention)
 }
 
 // LockConversationShared excludes mutations while independent stopped readers
 // reprove the same destination under their runtime and Team read locks.
 func (store *Store) LockConversationShared(ctx context.Context, slug, thread string) (func(), error) {
-	return store.lockConversation(ctx, slug, thread, unix.LOCK_SH, true)
+	return store.lockConversation(ctx, slug, thread, unix.LOCK_SH, true, nil)
 }
 
 // TryLockConversationShared lets an optional read yield to an exclusive
 // conversation operation without waiting or using a second lock inode.
 func (store *Store) TryLockConversationShared(ctx context.Context, slug, thread string) (func(), error) {
-	return store.lockConversation(ctx, slug, thread, unix.LOCK_SH, false)
+	return store.lockConversation(ctx, slug, thread, unix.LOCK_SH, false, nil)
 }
 
-func (store *Store) lockConversation(ctx context.Context, slug, thread string, mode int, wait bool) (func(), error) {
+func (store *Store) lockConversation(ctx context.Context, slug, thread string, mode int, wait bool, onContention func()) (func(), error) {
 	if ctx == nil || !session.ValidSlug(slug) || strings.TrimSpace(thread) == "" {
 		return nil, errors.New("invalid team conversation")
 	}
 	digest := sha256.Sum256([]byte(thread))
-	return acquireTeamFile(ctx, filepath.Join(store.directory, slug+".conversation-"+hex.EncodeToString(digest[:])+".lock"), mode, wait)
+	return acquireTeamFile(ctx, filepath.Join(store.directory, slug+".conversation-"+hex.EncodeToString(digest[:])+".lock"), mode, wait, onContention)
 }
 
 func lockTeamFile(ctx context.Context, path string, mode int) (func(), error) {
-	return acquireTeamFile(ctx, path, mode, true)
+	return acquireTeamFile(ctx, path, mode, true, nil)
 }
 
-func acquireTeamFile(ctx context.Context, path string, mode int, wait bool) (func(), error) {
+func acquireTeamFile(ctx context.Context, path string, mode int, wait bool, onContention func()) (func(), error) {
 	if err := ctx.Err(); !wait && err != nil {
 		return nil, err
 	}
@@ -983,6 +989,9 @@ func acquireTeamFile(ctx context.Context, path string, mode int, wait bool) (fun
 		if !wait || err != unix.EWOULDBLOCK && err != unix.EAGAIN {
 			lock.Close()
 			return nil, err
+		}
+		if onContention != nil {
+			onContention()
 		}
 		select {
 		case <-ctx.Done():

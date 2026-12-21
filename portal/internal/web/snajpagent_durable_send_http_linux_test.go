@@ -271,7 +271,7 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 
 func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 	for _, outcome := range []string{"slow owner", "settings superseded", "Stop superseded",
-		"quiet pin hold", "pre-commit deadline", "post-commit deadline", "post-commit hold", "shutdown", "same lead Stop", "same lead Stop post-link", "same lead Stop settled", "same lead Stop after frame", "first frame veto"} {
+		"quiet pin hold", "pre-commit deadline", "post-commit deadline", "post-commit hold", "shutdown", "same lead Stop", "same lead Stop post-link", "same lead Stop settled", "same lead Stop after frame", "first frame veto", "canceled before adapter callback", "slow uncontended Stop authority"} {
 		t.Run(outcome, func(t *testing.T) {
 			ctx := t.Context()
 			const changedModel = "gpt-6-durable-fixture"
@@ -413,7 +413,8 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 			}
 			key := inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ID: directHTTPBrowserID}
 			var follower inputdelivery.ManagedIntakeKey
-			if outcome == "first frame veto" {
+			cancelBeforeCallback := outcome == "canceled before adapter callback"
+			if outcome == "first frame veto" || cancelBeforeCallback {
 				follower = key
 				follower.ID = "1f5a1f3a-a575-4fa8-950d-62e78cf94c24"
 				later, err := json.Marshal(backend.DeliveryRequestV2{
@@ -500,12 +501,20 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				}
 				return err
 			}
-			if strings.HasPrefix(outcome, "same lead Stop") {
+			slowStopAuthority := outcome == "slow uncontended Stop authority"
+			if strings.HasPrefix(outcome, "same lead Stop") || slowStopAuthority {
 				operator = true
 				services := s.snajpagentHistory.services.protected
 				services.turns = true
 				services.admitStop = func(ctx context.Context, _ SnajpagentReceiptScope, _ sessionlaunch.LeadCustody, _ snajpagentFrontierSelection) error {
 					stopAdmission.Add(1)
+					if slowStopAuthority {
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-time.After(250 * time.Millisecond):
+						}
+					}
 					return ctx.Err()
 				}
 				landing := f.mountedRequest(t, "/"+scope.Slug+"/", "", nil)
@@ -513,8 +522,29 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				if landing.Code != http.StatusOK || f.grant == nil {
 					t.Fatalf("same-lead Stop fixture lost its current scope, HTTP %d", landing.Code)
 				}
+				started := time.Now()
 				if err := resolveStop(); err != nil {
-					t.Fatalf("same-lead Stop failed without worker contention: %v", err)
+					t.Fatalf("same-lead Stop failed without worker contention: %v (%dms)", err, time.Since(started).Milliseconds())
+				}
+				if slowStopAuthority {
+					if stopAdmission.Load() != 1 {
+						t.Fatalf("free lock ran %d authority checks; want only final Stop admission", stopAdmission.Load())
+					}
+					t.Logf("free lock admitted Stop with one slow authority check in %dms", time.Since(started).Milliseconds())
+					// Registration precedes a worker's lock acquisition. An
+					// idle lock needs no priority proof even in that window.
+					workerCtx, worker := newSnajpagentPlainSendPass(ctx)
+					defer worker.finish()
+					unregister, err := s.snajpagentPlainSendPriority.register(f.grant.audience.handle, worker)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer unregister()
+					if err := resolveStop(); err != nil || stopAdmission.Load() != 2 || workerCtx.Err() != nil {
+						t.Fatalf("registered worker with free lock triggered priority: Stop=%v worker=%v checks=%d",
+							err, workerCtx.Err(), stopAdmission.Load())
+					}
+					return
 				}
 			}
 			var logged bytes.Buffer
@@ -592,7 +622,7 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				}
 				return snajpagentDirectPin{snapshot: pin.snapshot, initial: state, observe: observe, close: pin.close}, nil
 			}
-			postCommit := outcome == "post-commit hold" || outcome == "post-commit deadline" || stopPostLink || firstFrameVeto
+			postCommit := outcome == "post-commit hold" || outcome == "post-commit deadline" || stopPostLink || firstFrameVeto || cancelBeforeCallback
 			var submitted atomic.Int32
 			var peerError atomic.Pointer[error]
 			recovering := false
@@ -629,7 +659,7 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 							return err
 						}
 						lookups := 1
-						if firstFrameVeto {
+						if firstFrameVeto || cancelBeforeCallback {
 							lookups = 2
 						}
 						for i := 0; postCommit && i < lookups; i++ {
@@ -676,8 +706,10 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				})
 				client, err := sessionview.Dial(ctx, socket, identity)
 				recheck := func(ctx context.Context) error {
-					if firstFrameVeto && !recovering && postCommitLookups.Load() == 2 && afterLookupChecks.Add(1) == 2 {
-						return errors.New("private fixture frame veto")
+					if !recovering && postCommitLookups.Load() == 2 {
+						if afterLookupChecks.Add(1) == 2 && firstFrameVeto {
+							return errors.New("private fixture frame veto")
+						}
 					}
 					return ctx.Err()
 				}
@@ -716,8 +748,9 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 					err = resolveStop()
 					elapsed := time.Since(started).Milliseconds()
 					if stopAfterFrame {
-						if !errors.Is(err, context.DeadlineExceeded) || submitted.Load() != 1 {
-							return fmt.Errorf("Stop crossed a possible frame: %v, frames %d", err, submitted.Load())
+						if !errors.Is(err, context.DeadlineExceeded) || submitted.Load() != 1 || stopAdmission.Load() != stopChecks {
+							return fmt.Errorf("Stop crossed a possible frame: %v, frames %d, priority checks %d",
+								err, submitted.Load(), stopAdmission.Load()-stopChecks)
 						}
 						close(allowInspectReturn)
 						released = true
@@ -827,11 +860,12 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				state                 inputdelivery.ManagedIntakeState
 				attempt               int64
 			}{
-				"quiet pin hold":       {"pin", "none", "held", inputdelivery.ManagedIntakeQueued, 0},
-				"pre-commit deadline":  {"pre_commit", "inspect", "deadline", inputdelivery.ManagedIntakeQueued, 0},
-				"post-commit deadline": {"post_commit", "inspect", "deadline", inputdelivery.ManagedIntakeQueued, 1},
-				"post-commit hold":     {"post_commit", "inspect", "held", inputdelivery.ManagedIntakeQueued, 1},
-				"first frame veto":     {"frame", "none", "held", inputdelivery.ManagedIntakeQueued, 1},
+				"quiet pin hold":                   {"pin", "none", "held", inputdelivery.ManagedIntakeQueued, 0},
+				"pre-commit deadline":              {"pre_commit", "inspect", "deadline", inputdelivery.ManagedIntakeQueued, 0},
+				"post-commit deadline":             {"post_commit", "inspect", "deadline", inputdelivery.ManagedIntakeQueued, 1},
+				"post-commit hold":                 {"post_commit", "inspect", "held", inputdelivery.ManagedIntakeQueued, 1},
+				"first frame veto":                 {"frame", "none", "held", inputdelivery.ManagedIntakeQueued, 1},
+				"canceled before adapter callback": {"frame", "none", "held", inputdelivery.ManagedIntakeQueued, 1},
 			}
 			if hold, ok := holds[outcome]; ok {
 				var originalAttempt inputdelivery.ManagedAttempt
@@ -846,7 +880,24 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 						pass, cancel = context.WithTimeout(ctx, 600*time.Millisecond)
 						defer cancel()
 					}
-					s.processSnajpagentDurableSend(pass, store, row)
+					if cancelBeforeCallback {
+						hold := &snajpagentDurableHold{stage: "custody", check: "none"}
+						workerCtx, priority := newSnajpagentPlainSendPass(context.WithValue(pass, snajpagentDurableHoldKey{}, hold))
+						defer priority.finish()
+						frameCtx := &cancelBeforeDirectCallback{
+							Context: workerCtx, yield: priority.yield, afterLookupChecks: &afterLookupChecks,
+						}
+						err := s.withSnajpagentDurableHead(frameCtx, scope, row,
+							func(lead *snajpagentHistoryLead, store *inputdelivery.ManagedStore, current inputdelivery.ManagedIntake) error {
+								return s.advanceSnajpagentDurableSend(frameCtx, lead, store, current)
+							})
+						if !frameCtx.yielded || !errors.Is(err, context.Canceled) || hold.stage != "frame" || afterLookupChecks.Load() != 1 {
+							return fmt.Errorf("did not cancel after final admission and before the adapter callback: %v, stage %s, checks %d",
+								err, hold.stage, afterLookupChecks.Load())
+						}
+					} else {
+						s.processSnajpagentDurableSend(pass, store, row)
+					}
 					current, err := store.LoadIntake(ctx, key)
 					if err != nil {
 						return err
@@ -879,12 +930,12 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 					return nil
 				})
 				want := fmt.Sprintf("protected_durable_send_held stage=%s check=%s outcome=%s duration_ms=", hold.stage, hold.check, hold.outcome)
-				if lines := logged.String(); strings.Count(lines, "protected_durable_send_held") != 1 || !strings.Contains(lines, want) ||
+				if lines := logged.String(); !cancelBeforeCallback && (strings.Count(lines, "protected_durable_send_held") != 1 || !strings.Contains(lines, want) ||
 					strings.Contains(lines, "private fixture") || strings.Contains(lines, directHTTPText) ||
-					strings.Contains(lines, scope.Slug) || strings.Contains(lines, key.ID) {
+					strings.Contains(lines, scope.Slug) || strings.Contains(lines, key.ID)) {
 					t.Fatalf("unsafe or inaccurate worker hold diagnostic: %q", lines)
 				}
-				if !firstFrameVeto {
+				if !firstFrameVeto && !cancelBeforeCallback {
 					return
 				}
 				// No ingress after either 202. The reopened dispatcher must
@@ -1086,4 +1137,23 @@ func waitDurableFixtureInspect(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// Cancel on the frame stage transition after the final live admission has
+// returned, before the real adapter can run its first recheck callback.
+type cancelBeforeDirectCallback struct {
+	context.Context
+	yield             func()
+	afterLookupChecks *atomic.Int32
+	yielded           bool
+}
+
+func (c *cancelBeforeDirectCallback) Value(key any) any {
+	value := c.Context.Value(key)
+	if hold, ok := value.(*snajpagentDurableHold); ok && hold.stage == "post_commit" &&
+		c.afterLookupChecks.Load() == 1 && !c.yielded {
+		c.yielded = true
+		c.yield()
+	}
+	return value
 }

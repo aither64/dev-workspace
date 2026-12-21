@@ -1371,13 +1371,21 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 			return nil
 		}
 	}
-	// The adapter returns before dispatch when its pre-frame check fails.
+	// DispatchClient reaches submission only after the first callback
+	// succeeds. Some exits never call it. After success, ignore later
+	// callback outcomes when deciding whether a frame was possible.
 	mayHaveIssued := false
-	if d.access.recoverIssued != nil {
+	if d.access.recoverIssued != nil || issue.onUnwritten != nil {
 		check := checkFrame
+		pass := snajpagentPlainSendPassFrom(ctx)
 		checkFrame = func(ctx context.Context) error {
 			err := check(ctx)
-			mayHaveIssued = mayHaveIssued || err == nil
+			if err == nil && !mayHaveIssued {
+				if issue.onUnwritten != nil && pass != nil {
+					err = pass.enterFrame(ctx)
+				}
+				mayHaveIssued = err == nil
+			}
 			return err
 		}
 	}
@@ -1388,26 +1396,10 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 		_ = live.client.Close()
 		return d.access.recoverIssued(ctx, d, issued, cause)
 	}
-	var firstFrameCheckFailed bool
-	if issue.onUnwritten != nil {
-		check := checkFrame
-		beforeFrame := true
-		checkFrame = func(ctx context.Context) error {
-			err := check(ctx)
-			if beforeFrame {
-				beforeFrame = false
-				if pass := snajpagentPlainSendPassFrom(ctx); err == nil && pass != nil {
-					err = pass.enterFrame(ctx)
-				}
-				firstFrameCheckFailed = err != nil
-			}
-			return err
-		}
-	}
 	snajpagentDurableStage(ctx, "frame")
 	observation, err := adapter.DispatchClient(ctx, identity, d.access.Client, live.controller, checkFrame)
 	if err != nil {
-		if firstFrameCheckFailed {
+		if issue.onUnwritten != nil && !mayHaveIssued {
 			return held, errors.Join(err, issue.onUnwritten(issued, d.checkRead))
 		}
 		var actionDenied snajpagentDirectActionDenied
