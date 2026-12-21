@@ -541,6 +541,97 @@ func TestSnajpagentGoalDirectoryCompactedFields(t *testing.T) {
 	}
 }
 
+func TestSnajpagentGoalPageWithObjectiveKeepsOneNativeObservation(t *testing.T) {
+	const revision = 8
+	for _, name := range []string{"direct", "compacted", "ambiguous", "denied", "crossed"} {
+		t.Run(name, func(t *testing.T) {
+			d := snajpagentGoalFixture()
+			d.managed = true
+			goal, literal := strings.Repeat("1", 32), "fixture objective"
+			var checkPublication func(context.Context) error
+			d.guardObjective = func(check func(context.Context) error) { checkPublication = check }
+			if name == "denied" {
+				d.field = func(context.Context, backend.Identity, backend.GoalDirectoryScope, string, backend.GoalDirectoryField) error {
+					return sessionlaunch.ErrHeld
+				}
+			}
+			publications, connections, fallbacks := 0, 0, 0
+			d.publish = func(ctx context.Context, _ backend.Identity) error {
+				publications++
+				return ctx.Err()
+			}
+			d.fallback = func(_ context.Context, read snajpagentGoalRead, row sessionview.GoalRow, field backend.GoalDirectoryField, reader string,
+			) (snajpagentGoalFieldProof, error) {
+				fallbacks++
+				if row.ID != goal || row.Revision != 2 || row.Status != sessionview.GoalBlocked ||
+					read.native.GoalSetRevision != revision || field != backend.GoalDirectoryObjective || reader != "" {
+					t.Errorf("unexpected pinned fallback row: %+v", row)
+				}
+				return snajpagentGoalFieldProof{value: &literal}, nil
+			}
+			done := installSnajpagentGoalPeer(t, &d, sessionview.GoalReadCapability, revision, func(w *initialInputWirePeer) error {
+				request := snajpagentGoalWire(d.owner, "goal_read", revision)
+				request["after"], request["accounting"] = nil, true
+				page := snajpagentGoalWire(d.owner, "goal_page", revision)
+				row := initialInputFrame{"id": goal, "status": "blocked", "revision": 2, "locked": false,
+					"turns": 0, "parent": nil, "replaced_by": nil}
+				rows := []initialInputFrame{row}
+				if name == "ambiguous" {
+					sibling := maps.Clone(row)
+					sibling["id"] = strings.Repeat("2", 32)
+					rows = append(rows, sibling)
+				}
+				page["status"], page["goals"], page["next"] = "ok", rows, nil
+				if err := w.exchange(request, page); err != nil || name == "ambiguous" || name == "denied" {
+					return err
+				}
+				request = snajpagentGoalWire(d.owner, "goal_field", revision)
+				request["goal_id"], request["field"] = goal, "objective"
+				field := snajpagentGoalWire(d.owner, "goal_field", revision)
+				switch name {
+				case "compacted":
+					field["status"] = "unavailable"
+				case "crossed":
+					field["status"], field["goal_set_revision"] = "conflict", revision+1
+				default:
+					field["status"], field["goal_id"], field["field"], field["value"] = "ok", goal, "objective", literal
+				}
+				return w.exchange(request, field)
+			})
+			connect := d.connect
+			d.connect = func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
+				connections++
+				return connect(ctx)
+			}
+			page, objective, err := d.ReadGoalPageWithObjective(t.Context(), d.identity)
+			awaitInitialInputPeer(t, done)
+			wantError := map[string]error{"denied": backend.ErrGoalFieldDenied, "crossed": backend.ErrGoalStale}[name]
+			if connections != 1 || err != wantError || (fallbacks == 1) != (name == "compacted") {
+				t.Fatalf("read: %d connections, %d fallbacks, error %v", connections, fallbacks, err)
+			}
+			if wantError != nil {
+				if page.Scope != "" || objective != nil || publications != 0 || checkPublication != nil {
+					t.Fatal("held objective published")
+				}
+				return
+			}
+			if !page.Valid() || publications != 1 {
+				t.Fatal("page did not publish exactly once")
+			}
+			if name == "ambiguous" {
+				if objective != nil || checkPublication != nil {
+					t.Fatal("ambiguous page read a field")
+				}
+				return
+			}
+			if objective == nil || objective.Scope != page.Scope || objective.ID != goal ||
+				objective.Value == nil || *objective.Value != literal || checkPublication == nil || checkPublication(t.Context()) != nil {
+				t.Fatal("selected field lost scope or publication guard")
+			}
+		})
+	}
+}
+
 func TestSnajpagentGoalObjectiveFrozenScope(t *testing.T) {
 	scope := sessionview.GoalReadScope{
 		Owner:           sessionview.Identity{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32)},
@@ -864,6 +955,100 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 	operator = true
 
 	if retainedFull {
+		t.Run("combined open saves a native observation", func(t *testing.T) {
+			revision = 8
+			defer func() { revision = 0 }()
+			literal := "fixture objective"
+			field := func(w *initialInputWirePeer) error {
+				request := snajpagentGoalWire(owner, "goal_field", revision)
+				request["goal_id"], request["field"] = goalID, "objective"
+				reply := maps.Clone(request)
+				reply["status"], reply["value"] = "ok", literal
+				return w.exchange(request, reply)
+			}
+			for i := 0; i < 3; i++ {
+				for _, combined := range []bool{i%2 == 0, i%2 != 0} {
+					before, start := connects, time.Now()
+					var response *protectedHistoryResponse
+					var scope backend.GoalDirectoryScope
+					if combined {
+						exchange = func(w *initialInputWirePeer) error {
+							if err := accounting(w); err != nil {
+								return err
+							}
+							return field(w)
+						}
+						response = f.mountedRequest(t, path+"&accounting=true&objective=auto", browserScope, nil)
+					} else {
+						scope = readPage(t)
+						exchange = field
+						response = f.mountedRequest(t, path+"&scope="+string(scope)+"&id="+goalID+"&field=objective", browserScope, nil)
+					}
+					elapsed := time.Since(start)
+					awaitInitialInputPeer(t, done)
+					var got struct {
+						ID        string
+						Scope     backend.GoalDirectoryScope
+						Field     string
+						Value     string
+						Objective *struct {
+							ID    string
+							Scope backend.GoalDirectoryScope
+							Field string
+							Value string
+						}
+					}
+					if response.Code != http.StatusOK || response.flushes == 0 || json.Unmarshal(response.Body.Bytes(), &got) != nil {
+						t.Fatalf("Goal open result = HTTP %d, flushes %d, %s", response.Code, response.flushes, response.Body.String())
+					}
+					wantConnects := 2
+					if combined {
+						if got.Objective == nil {
+							t.Fatal("accounting page omitted the selected objective")
+						}
+						wantConnects = 1
+						scope = got.Scope
+						got.ID, got.Field, got.Value, got.Scope = got.Objective.ID, got.Objective.Field, got.Objective.Value, got.Objective.Scope
+					}
+					if got.ID != goalID || got.Field != "objective" || got.Value != literal ||
+						got.Scope == "" || got.Scope != scope || connects-before != wantConnects {
+						t.Fatalf("Goal open lost the original field or native observation count: %+v, %d", got, connects-before)
+					}
+					t.Logf("Goals through flush: combined=%t round=%d connects=%d elapsed=%s", combined, i+1, connects-before, elapsed)
+				}
+			}
+
+			t.Run("field withdrawal before flush", func(t *testing.T) {
+				exchange = func(w *initialInputWirePeer) error {
+					if err := accounting(w); err != nil {
+						return err
+					}
+					return field(w)
+				}
+				installed := f.server.config.SnajpagentNew
+				var withdrawn bool
+				installed.CheckGoalField = func(ctx context.Context) error {
+					if withdrawn {
+						return sessionlaunch.ErrHeld
+					}
+					return ctx.Err()
+				}
+				defer func() { installed.CheckGoalField = allow }()
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+					f.config.BaseURL+path+"&accounting=true&objective=auto", nil)
+				req.Header.Set(snajpagentConversationScopeHeader, browserScope)
+				response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder(),
+					before: func() { withdrawn = true }}
+				defer func() {
+					awaitInitialInputPeer(t, done)
+					if caught := recover(); caught != http.ErrAbortHandler || !withdrawn || response.flushes != 0 {
+						t.Fatalf("withdrawn goal field reached final flush: panic=%v, flushes=%d", caught, response.flushes)
+					}
+				}()
+				f.server.Handler().ServeHTTP(response, req)
+			})
+		})
+
 		t.Run("native field and old reader work counts", func(t *testing.T) {
 			revision = 8
 			defer func() { revision = 0 }()

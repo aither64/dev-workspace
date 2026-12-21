@@ -6,7 +6,7 @@
 {{end}}
 
 {{define "session-goal-strip"}}
-{{if .GoalReadSupported}}<button id="goal-strip" type="button" class="quiet" data-goal-write="{{.GoalWriteSupported}}"{{if .ProtectedLead}} data-goal-field="{{.ProtectedGoalField}}" data-goal-accounting="{{.ProtectedGoalAccounting}}"{{end}} aria-haspopup="dialog" aria-controls="goal-dialog" hidden>{{if .ProtectedLead}}Goals{{else}}Goal: <span id="goal-summary"></span><span id="goal-warning" class="muted" hidden>· unavailable</span>{{end}}</button>{{end}}
+{{if .GoalReadSupported}}<button id="goal-strip" type="button" class="quiet" data-goal-write="{{.GoalWriteSupported}}"{{if .ProtectedLead}} data-goal-field="{{.ProtectedGoalField}}" data-goal-accounting="{{.ProtectedGoalAccounting}}" data-goal-objective-auto="{{.ProtectedGoalObjectiveAuto}}"{{end}} aria-haspopup="dialog" aria-controls="goal-dialog" hidden>{{if .ProtectedLead}}Goals{{else}}Goal: <span id="goal-summary"></span><span id="goal-warning" class="muted" hidden>· unavailable</span>{{end}}</button>{{end}}
 {{end}}
 
 {{define "session-goal-set"}}

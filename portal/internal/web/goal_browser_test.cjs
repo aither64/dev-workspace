@@ -1768,3 +1768,95 @@ test("protected Settings and goal placement matches the session workflow", {skip
     }
   } finally { await browser.close(); }
 });
+
+test("protected Goals open using one authorized read", {skip: !baseURL || !process.env.PORTAL_PROTECTED_GOAL_FIXTURE}, async () => {
+  const {chromium, expect} = require("@playwright/test");
+  const browser = await chromium.launch({headless: true, channel: "chromium"});
+  const id = "1".repeat(32), threadId = "2".repeat(32), binding = "a".repeat(64), scope = "fixture_goal_scope";
+  const wording = "Verify the fixture result";
+  const objective = {scope, id, field: "objective", value: wording};
+  const pageResult = {scope, next: null, goals: [{id, status: "blocked", revision: "1", locked: false, turns: "0",
+    parent: null, replacedBy: null, accounting: {tokenBudget: null, tokensUsed: "0", activeMs: "0"}}]};
+  try {
+    for (let round = 0; round < 3; round++) {
+      for (const combined of [round % 2 === 0, round % 2 !== 0]) {
+        const page = await browser.newPage({ignoreHTTPSErrors: true});
+        const reads = [], background = new Set();
+        // Keep the stock lanes in flight in both modes while measuring the
+        // dialog. Goals must paint independently of those requests.
+        const stock = Promise.withResolvers();
+        try {
+          await page.addInitScript(expected => {
+            document.addEventListener("click", event => {
+              if (event.isTrusted && event.target.closest("#goal-strip")) window.openedGoalAt = performance.now();
+            }, true);
+            new MutationObserver(() => {
+              const node = document.querySelector("#goal-dialog[open] #goal-objective");
+              if (window.openedGoalAt === undefined || node?.textContent !== expected || !node.checkVisibility()) return;
+              const start = window.openedGoalAt;
+              window.openedGoalAt = undefined;
+              requestAnimationFrame(() => { window.goalPaintMs = performance.now() - start; });
+            }).observe(document, {subtree: true, attributes: true, childList: true});
+          }, wording);
+          await page.route("**/codex/conversations/parity-fixture/**", async route => {
+            const request = route.request(), url = new URL(request.url());
+            assert.equal(request.method(), "GET");
+            assert.equal(request.headers()["x-workspace-conversation-scope"], binding);
+            const lane = url.pathname.split("/parity-fixture/")[1];
+            switch (lane) {
+              case "thread/page":
+                background.add(lane);
+                await stock.promise;
+                return route.fulfill({json: {threadId, status: "idle", entries: [], hasOlder: false, olderCursor: null}});
+              case "activity": {
+                background.add(lane);
+                await stock.promise;
+                const now = Date.now();
+                return route.fulfill({json: {threadId, currentState: "idle", observedAtMs: now, stateSinceMs: now}});
+              }
+              case "queue":
+                background.add(lane);
+                await stock.promise;
+                return route.fulfill({json: []});
+              case "goal": {
+                const query = Object.fromEntries(url.searchParams);
+                reads.push(query);
+                if (query.field) {
+                  assert.deepEqual(query, {view: "directory", scope, id, field: "objective"});
+                  return route.fulfill({json: objective});
+                }
+                assert.deepEqual(query, combined ? {view: "directory", accounting: "true", objective: "auto"} :
+                  {view: "directory", accounting: "true"});
+                return route.fulfill({json: combined ? {...pageResult, objective} : pageResult});
+              }
+              default:
+                return route.fulfill({status: 409, json: {}});
+            }
+          });
+          await page.goto(`${baseURL}/parity-fixture/?mode=${combined ? "combined" : "editable"}`);
+          await expect.poll(() => [...background].sort()).toEqual(["activity", "queue", "thread/page"]);
+          for (const opening of ["first", "return"]) {
+            const before = reads.length;
+            await page.evaluate(() => { window.goalPaintMs = undefined; });
+            await page.locator("#goal-strip").click();
+            await expect(page.locator("#goal-objective")).toHaveText(wording);
+            await expect(page.locator("#goal-state")).toHaveText("Blocked");
+            const paint = await page.waitForFunction(() => window.goalPaintMs, null, {timeout: 5000});
+            assert.equal(reads.length - before, combined ? 1 : 2);
+            console.log(JSON.stringify({check: "Goals first objective paint", round: round + 1, opening, combined,
+              requests: reads.length - before, ms: await paint.jsonValue()}));
+            await paint.dispose();
+            await page.locator("#goal-close").click();
+            await expect(page.locator("#goal-dialog")).toBeHidden();
+          }
+        } finally {
+          stock.resolve();
+          await page.unrouteAll({behavior: "wait"});
+          await page.close();
+        }
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+});

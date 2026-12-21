@@ -7343,6 +7343,8 @@
       const canWrite = () => currentLeadScope() && goalStrip.dataset.goalWrite === "true";
       const canReadField = () => currentLeadScope() && goalStrip.dataset.goalField === "true";
       const goalField = scopedGoal(goals.goalField);
+      const goalPageWithObjective = goalStrip.dataset.goalObjectiveAuto === "true" &&
+        typeof goals.goalPageWithObjective === "function" ? scopedGoal(goals.goalPageWithObjective) : undefined;
       const activityExpires = () => activitySnapshot?.observedAtMs + refreshPolicy.activityActiveFreshMs;
       const working = () => currentLeadScope() && !activitySnapshot?.stale && activitySnapshot?.currentState === "working" &&
         Number.isSafeInteger(activitySnapshot.observedAtMs) && activitySnapshot.observedAtMs > 0 && Date.now() <= activityExpires();
@@ -7382,7 +7384,7 @@
       goalView = assets.mountGoalView({document: page, isCurrent: currentLeadScope,
         confirm: text => browser.confirm(text), directory: {
           goalPage: scopedGoal(goals.goalPage), accounting: goalStrip.dataset.goalAccounting === "true", selectedDetails: true,
-          goalField, canReadField, canWrite,
+          goalPageWithObjective, goalField, canReadField, canWrite,
           readEditObjective: selection => working() ? Promise.reject(goalBusy()) : goalField({...selection, field: "objective"}),
           canEditObjective: () => canWrite() && canReadField() && Boolean(page.getElementById("goal-policy")),
           mutateGoalDirectory: scopedGoal(async (change, options) => {

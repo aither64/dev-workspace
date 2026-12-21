@@ -404,6 +404,7 @@ type pageData struct {
 	SnajpagentFullGoalsSupported      bool
 	ProtectedGoalField                bool
 	ProtectedGoalAccounting           bool
+	ProtectedGoalObjectiveAuto        bool
 	ProtectedProviderSettings         string
 	ProtectedSettingsModel            string
 	ProtectedSettingsEffort           string

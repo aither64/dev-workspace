@@ -67,7 +67,7 @@ func (d snajpagentGoalDirectory) MutateGoalDirectory(ctx context.Context, id bac
 	var objective snajpagentGoalFieldProof
 	if change.Action == backend.GoalEdit {
 		wait, cancel := context.WithTimeout(ctx, snajpagentSnapshotTimeout)
-		objective, err = d.readGoalField(wait, read, change.ID, backend.GoalDirectoryObjective, permit)
+		objective, err = d.readGoalField(wait, read, change.ID, backend.GoalDirectoryObjective, nil, permit)
 		cancel()
 		if err != nil {
 			return zero, err

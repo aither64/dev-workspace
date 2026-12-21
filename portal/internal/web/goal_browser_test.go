@@ -151,13 +151,16 @@ func TestProtectedSettingsAndGoalPlacement(t *testing.T) {
 			return
 		}
 		mode := r.URL.Query().Get("mode")
+		goalFields := mode == "editable" || mode == "combined"
 		data := pageData{
 			Session:       &session.Summary{Manifest: session.Manifest{Slug: "parity-fixture"}, Lifecycle: "active"},
 			ProtectedLead: true, ProtectedPaging: true, ProtectedNavigation: true, ProtectedActivity: true,
 			SessionBackend: "snajpagent", ProtectedSend: true, ProtectedDirectKey: strings.Repeat("d", 64),
+			ProtectedComposer: goalFields,
 			ConversationScope: strings.Repeat("a", 64), MaxMessageBytes: session.MaxMessageBytes,
 			GoalReadSupported: true, GoalWriteSupported: mode != "readonly", GoalPolicySupported: mode != "readonly",
-			ProtectedGoalField: mode == "editable", ProtectedGoalAccounting: mode == "editable",
+			ProtectedGoalField: goalFields, ProtectedGoalAccounting: goalFields,
+			ProtectedGoalObjectiveAuto: mode == "combined",
 		}
 		switch mode {
 		case "editable":
@@ -184,7 +187,7 @@ func TestProtectedSettingsAndGoalPlacement(t *testing.T) {
 	}
 	browser := httptest.NewTLSServer(handler)
 	defer browser.Close()
-	cmd := exec.CommandContext(t.Context(), "node", "--test-name-pattern=protected Settings and goal placement",
+	cmd := exec.CommandContext(t.Context(), "node", "--test-name-pattern=protected (Settings and goal placement|Goals open using one authorized read)",
 		"goal_browser_test.cjs", browser.URL)
 	cmd.Env = append(os.Environ(), "PORTAL_PROTECTED_GOAL_FIXTURE=1")
 	if output, err := cmd.CombinedOutput(); err != nil {

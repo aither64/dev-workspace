@@ -498,6 +498,12 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 			}
 			return installed.CheckGoalField(ctx)
 		}
+		directory.guardObjective = func(check func(context.Context) error) {
+			// A retained literal proof already checks the same field right.
+			if checkFieldProof == nil {
+				checkFieldProof = check
+			}
+		}
 		if custody.Spec.Worker.FixedPrimarySelection && services.openReader != nil && installed.SupportsHistoryGoalField != nil {
 			executable := filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
 			directory.openOptionalReader = func(ctx context.Context) (string, error) {
@@ -1316,6 +1322,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 			settingsModel, settingsEffort = request.Model, request.Effort
 		}
 	}
+	goalField := managedGoals && installed != nil && installed.CheckGoalField != nil && installed.CheckGoalField(ctx) == nil
 	upload := s.snajpagentDirectFileChecks(lead, runtime.services.protected).upload
 	allowAttachments := upload != nil && upload(ctx) == nil && s.checkPairedSnajpagentDirectFiles(ctx, lead) == nil
 	fork := runtime.services.protected.admitForkTransfer
@@ -1325,28 +1332,29 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	forkNotifications := lead.receipt.Request.BrowserNotificationsEnabled
 	data := pageData{
 		ProtectedLead: true, ProtectedNavigation: trackingErr == nil, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
-		ProtectedTurns:            s.snajpagentProtectedPaging() && runtime.services.protected.turns,
-		ProtectedStop:             s.snajpagentSelectedStop(),
-		ProtectedPlan:             planRecovery && (planGateway != "" || directKey != ""),
-		ProtectedPlanGateway:      planGateway,
-		ProtectedComposer:         directKey != "" && allowComposer,
-		ProtectedActivity:         s.snajpagentLiveActivity(),
-		ProtectedSend:             directKey != "" && runtime.services.protected.admitSend != nil,
-		ProtectedAttachments:      directKey != "" && allowAttachments,
-		GoalReadSupported:         true,
-		GoalWriteSupported:        operator && installed.CheckGoalWrite != nil && installed.CheckGoalWrite(ctx) == nil,
-		GoalPolicySupported:       operator && installed.CheckGoalPolicy != nil && installed.CheckGoalPolicy(ctx) == nil,
-		ProtectedGoalField:        managedGoals && installed != nil && installed.CheckGoalField != nil && installed.CheckGoalField(ctx) == nil,
-		ProtectedGoalAccounting:   managedGoals,
-		ProtectedProviderSettings: providerSettings,
-		ProtectedSettingsModel:    settingsModel,
-		ProtectedSettingsEffort:   settingsEffort,
-		ProtectedProviderWrite:    providerSettings != "" && s.checkSnajpagentProviderOperator(ctx, true) == nil,
-		ForkAvailable:             forkAvailable || wholeFork,
-		ForkInheritsSettings:      forkAvailable || wholeFork,
-		ForkWholeSession:          wholeFork,
-		ForkNotificationsDisabled: wholeFork && forkNotifications != nil && !*forkNotifications,
-		MaxMessageBytes:           session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend),
+		ProtectedTurns:             s.snajpagentProtectedPaging() && runtime.services.protected.turns,
+		ProtectedStop:              s.snajpagentSelectedStop(),
+		ProtectedPlan:              planRecovery && (planGateway != "" || directKey != ""),
+		ProtectedPlanGateway:       planGateway,
+		ProtectedComposer:          directKey != "" && allowComposer,
+		ProtectedActivity:          s.snajpagentLiveActivity(),
+		ProtectedSend:              directKey != "" && runtime.services.protected.admitSend != nil,
+		ProtectedAttachments:       directKey != "" && allowAttachments,
+		GoalReadSupported:          true,
+		GoalWriteSupported:         operator && installed.CheckGoalWrite != nil && installed.CheckGoalWrite(ctx) == nil,
+		GoalPolicySupported:        operator && installed.CheckGoalPolicy != nil && installed.CheckGoalPolicy(ctx) == nil,
+		ProtectedGoalField:         goalField,
+		ProtectedGoalAccounting:    managedGoals,
+		ProtectedGoalObjectiveAuto: goalField,
+		ProtectedProviderSettings:  providerSettings,
+		ProtectedSettingsModel:     settingsModel,
+		ProtectedSettingsEffort:    settingsEffort,
+		ProtectedProviderWrite:     providerSettings != "" && s.checkSnajpagentProviderOperator(ctx, true) == nil,
+		ForkAvailable:              forkAvailable || wholeFork,
+		ForkInheritsSettings:       forkAvailable || wholeFork,
+		ForkWholeSession:           wholeFork,
+		ForkNotificationsDisabled:  wholeFork && forkNotifications != nil && !*forkNotifications,
+		MaxMessageBytes:            session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend),
 		Session:      summary,
 		BaseURL:      s.config.BaseURL,
 		CreationDate: time.Now().Format(time.DateOnly),
