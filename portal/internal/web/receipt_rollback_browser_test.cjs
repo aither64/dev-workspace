@@ -8,15 +8,124 @@ const rollback = process.env.PORTAL_ACK_ROLLBACK_APP;
 const red = process.env.PORTAL_ACK_ROLLBACK_RED === "1";
 const prior = process.env.PORTAL_ACK_PRIOR_APP;
 
+
+async function continuingRecovery(browser) {
+  const page = await browser.newPage({ignoreHTTPSErrors: true});
+  const posts = [], errors = [];
+  let reads = 0, releaseLookup, readsAtFinalCheck, accepted;
+  await page.addInitScript(() => {
+    window.EventSource = class {
+      constructor() { window.receiptEvents = this; queueMicrotask(() => this.onopen?.()); }
+      addEventListener() {}
+      close() {}
+    };
+  });
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    await page.route("**/api/sessions/example/**", route => {
+      const op = new URL(route.request().url()).pathname.split("/").at(-1);
+      if (op === "thread" || op === "page") {
+        reads++;
+        return route.fulfill({json: {threadId: "thread-1", status: "idle", collaborationMode: "default",
+          model: "model-1", reasoningEffort: "medium", latestTurnId: "turn-1", metadataPending: false, hasOlder: false,
+          entries: [{kind: "agentMessage", itemId: "ready", text: "Ready fixture"}]}});
+      }
+      if (op === "pending" || op === "queue") return route.fulfill({json: []});
+      if (op === "reconcile") return route.fulfill({json: {ok: true}});
+      if (op === "activity") return route.fulfill({json: {currentState: "idle", coverageComplete: true}});
+      if (op === "details") return route.fulfill({json: {readyMembers: [], interactive: true,
+        recovery: {state: "active"}, repositoriesHTML: "", artifactsHTML: ""}});
+      return route.continue();
+    });
+    await page.route(url => url.pathname.endsWith("/message"), async route => {
+      const data = route.request().postDataJSON();
+      const condition = route.request().headers()["x-workspace-worker-condition"];
+      posts.push({data, condition});
+      if (posts.length === 1) {
+        const response = await route.fetch();
+        assert.equal(response.status(), 202, await response.text());
+        accepted = await response.json();
+        assert.equal(accepted.clientUserMessageId, data.clientUserMessageId);
+        assert(accepted.turnId);
+        return route.abort("failed");
+      }
+      if (posts.length === 2) return route.fulfill({status: 503, json: {error: "Codex service is unavailable"}});
+      if (posts.length === 3) {
+        await new Promise(resolve => { releaseLookup = resolve; });
+        return route.fulfill({status: 409, json: {code: "message_delivery_unknown"}});
+      }
+      if (!condition) return route.continue();
+      readsAtFinalCheck = reads;
+      return route.fulfill({status: 202, json: accepted});
+    });
+    const time = new Date("2026-10-18T12:00:00Z");
+    await page.clock.install({time});
+    await page.clock.pauseAt(new Date(time.getTime() + 1000));
+    await page.goto(baseURL + "/example/#codex");
+    const until = async (count, advance = 300) => expect.poll(async () => {
+      await page.clock.runFor(advance);
+      return posts.length;
+    }).toBe(count);
+    await expect.poll(async () => { await page.clock.runFor(0); return reads; }).toBeGreaterThan(0);
+    await expect.poll(async () => {
+      await page.clock.runFor(250);
+      return page.locator("#transcript").textContent();
+    }).toContain("Ready fixture");
+    const input = page.locator('#message-form textarea[name="message"]');
+    const send = page.locator("#message-send");
+    const owner = await page.locator("body").getAttribute("data-session-observation");
+    assert.match(owner, /^[a-f0-9]{64}$/);
+    await expect(page.locator("#message-upload-controls .codex-upload-toggle")).toBeEnabled();
+    await page.locator('#message-form input[type="file"]').setInputFiles(["one.txt", "two.txt"].map(name =>
+      ({name, mimeType: "text/plain", buffer: Buffer.from(name)})));
+    const ready = page.locator("#message-uploads .codex-attachment-detail").filter({hasText: "Ready"});
+    await expect(ready).toHaveCount(2);
+    const files = await page.evaluate(() => JSON.parse(localStorage.getItem("workspace-portal.upload-draft.example.thread-1")).map(file => file.id));
+    await send.click(); // File-only is an ordinary Send.
+    await until(1, 250);
+    const first = posts[0].data;
+    assert.equal(first.message, "");
+    assert.deepEqual(first.attachmentIds, files);
+    const original = page.locator('#message-receipts [data-receipt-state="unknown"]');
+    await expect(original).toContainText("Checking delivery");
+    await expect(original.getByRole("button", {name: /Retry original|another copy|Check delivery/i})).toHaveCount(0);
+    await input.fill("Waiting follower");
+    await send.click();
+    await input.fill("Keep draft");
+    await until(2);
+    assert.deepEqual(posts[1], {data: {...first, retry: true}, condition: owner + "/thread-1"});
+    await until(3, 500);
+    await page.clock.runFor(5000);
+    assert.equal(posts.length, 3, "a slow receipt check cannot overlap itself");
+    const applied = reads;
+    const miss = page.waitForResponse(response => response.status() === 409 && response.url().endsWith("/message"));
+    releaseLookup();
+    await miss;
+    await page.clock.runFor(4500);
+    await until(5, 1000);
+    assert.equal(readsAtFinalCheck, applied, "a lookup miss must not force a History read before the next check");
+    assert.deepEqual(posts.slice(2, 4), [posts[1], posts[1]]);
+    assert.equal(posts[4].data.message, "Waiting follower");
+    assert.equal(posts[4].condition, undefined);
+    await expect(original).toHaveCount(0);
+    await expect(input).toHaveValue("Keep draft");
+    await page.clock.runFor(60_000);
+    assert.equal(posts.length, 5, "settled receipt checks must stop");
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+}
+
 (async () => {
   const browser = await chromium.launch({channel: "chromium"});
   try {
-    for (const phase of red ? ["unsent"] : ["unknown", "unsent", "terminal", "omitted", "acknowledged"]) {
-      const checkable = ["unknown", "unsent", "acknowledged"].includes(phase);
-      const unsent = phase !== "unknown" && phase !== "acknowledged";
+    if (!red) await continuingRecovery(browser);
+    if (process.env.PORTAL_ACK_P34_ONLY === "1") return;
+    for (const phase of red ? ["unsent"] : ["unknown", "quota", "unsent", "terminal", "omitted", "acknowledged"]) {
+      const checkable = ["unknown", "quota", "unsent", "acknowledged"].includes(phase);
+      const unsent = !["unknown", "quota", "acknowledged"].includes(phase);
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       const errors = [], posts = [];
-      let reads = 0, rollbackMounted = false, oldScripts = 0, lookupStatus = 409;
+      let reads = 0, rollbackMounted = false, oldScripts = 0, lookupStatus = 409, acknowledgements = 0;
       const transcript = {threadId: "thread-1", status: "idle", latestTurnId: "turn-1",
         collaborationMode: "default", model: "model-1", reasoningEffort: "medium", metadataPending: false, hasOlder: false, entries: [{kind: "agentMessage", itemId: "ready", text: "Ready fixture"}]};
       await page.addInitScript(() => {
@@ -38,6 +147,10 @@ const prior = process.env.PORTAL_ACK_PRIOR_APP;
         return route.continue();
       };
       await page.route("**/api/sessions/example/**", api);
+      if (phase === "quota") await page.route(url => url.pathname.endsWith("/message-ack"), route => {
+        acknowledgements++;
+        return route.fulfill({status: 503, json: {error: "Acknowledgement unavailable"}});
+      });
       await page.route(url => url.pathname.endsWith("/message"), async route => {
         const data = route.request().postDataJSON();
         const condition = route.request().headers()["x-workspace-worker-condition"];
@@ -45,7 +158,14 @@ const prior = process.env.PORTAL_ACK_PRIOR_APP;
         if (condition) return route.fulfill({status: lookupStatus, json: lookupStatus === 202 ?
           {clientUserMessageId: data.clientUserMessageId, turnId: "turn-2"} : {code: "message_delivery_unknown"}});
         if (posts.length > 1) return route.fulfill({status: 202, json: {clientUserMessageId: data.clientUserMessageId, turnId: "turn-2"}});
-        if (!unsent) return route.abort("failed");
+        if (!unsent) {
+          if (phase === "quota") {
+            const response = await route.fetch();
+            assert.equal(response.status(), 202, await response.text());
+            assert.equal((await response.json()).clientUserMessageId, data.clientUserMessageId);
+          }
+          return route.abort("failed");
+        }
         return route.fulfill({status: 503, json: {code: "message_not_sent", notSent: true,
           ...(phase === "omitted" ? {} : {retryable: phase === "unsent"})}});
       });
@@ -153,14 +273,60 @@ const prior = process.env.PORTAL_ACK_PRIOR_APP;
       assert.deepEqual(await records(), saved);
       await expect(original).toHaveAttribute("data-receipt-state", unsent ? "unsent" : "unknown");
       await expect(input).toHaveValue("Keep the draft");
+      if (checkable) {
+        await expect(original).toContainText("Delivery couldn’t be verified.");
+        await expect(original.getByRole("button", {name: /Retry original|another copy|Check delivery/i})).toHaveCount(0);
+      }
       if (phase === "terminal" || phase === "omitted") {
         await expect(original.getByRole("button", {name: "Retry original"})).toHaveCount(phase === "terminal" ? 0 : 1);
       }
-      if (phase === "unknown") {
-        transcript.entries.push({kind: "userMessage", itemId: "original", turnId: "turn-2", text: first.message,
+      if (phase === "unknown" || phase === "quota") {
+        const observed = {kind: "userMessage", itemId: "original", turnId: "turn-2", text: first.message,
           clientUserMessageId: first.clientUserMessageId,
-          clientUserMessageDigest: require("node:crypto").createHash("sha256").update(first.message).digest("hex")});
+          clientUserMessageDigest: require("node:crypto").createHash("sha256").update(first.message).digest("hex")};
+        if (phase === "quota") {
+          await page.evaluate(id => {
+            const key = "workspace-portal.send-attempt.example.thread-1." + id;
+            const setItem = Storage.prototype.setItem;
+            window.rejectedObservations = 0;
+            Storage.prototype.setItem = function(name, value) {
+              if (this === sessionStorage && name === key && JSON.parse(value).state === "observed") {
+                window.rejectedObservations++;
+                throw new DOMException("Receipt exceeds quota", "QuotaExceededError");
+              }
+              return setItem.call(this, name, value);
+            };
+          }, first.clientUserMessageId);
+          transcript.entries.push(observed);
+          await history();
+          await expect.poll(() => page.evaluate(() => window.rejectedObservations)).toBeGreaterThan(0);
+          const afterQuota = await records();
+          const acksAfterQuota = acknowledgements;
+
+          // The next mount has working storage but its first page omits the
+          // delivered row. Only the retained order can fence its old receipt.
+          transcript.entries.pop();
+          const beforeReload = reads;
+          await page.reload();
+          await readAfter(beforeReload);
+          await expect(original).toHaveAttribute("data-receipt-state", "unknown");
+          const unsafeActions = original.getByRole("button", {name: /Retry original|another copy|Check delivery/i});
+          assert.equal(await unsafeActions.count(), 0, "a rejected observation exposed resend actions after reload");
+          assert.deepEqual(afterQuota, saved, "the failed receipt write retired the order despite writable FIFO storage");
+          assert.equal(acksAfterQuota, 0, "an undurable observation cannot acknowledge delivery");
+          assert.deepEqual(await records(), saved);
+          await expect.poll(async () => { await page.clock.runFor(250); return posts.length; }).toBe(beforeRollback + 2);
+          assert.deepEqual(posts.at(-1), {data: {...first, retry: true}, condition: owner + "/thread-1"});
+          assert.equal(posts.filter(post => !post.condition).length, 1, "the follower must wait for durable observation");
+          await input.fill("Keep the draft");
+        }
+        transcript.entries.push(observed);
         await history();
+        if (phase === "quota") {
+          await expect.poll(async () => (await records()).receipt?.state).toBe("observed");
+          await expect(original).toHaveCount(0);
+          console.log("Quota rejection retained the original FIFO through reload; durable History released one successor.");
+        }
       } else if (phase === "acknowledged") {
         lookupStatus = 202;
         const beforeReconnect = reads;
@@ -172,7 +338,7 @@ const prior = process.env.PORTAL_ACK_PRIOR_APP;
       } else {
         await original.getByRole("button", {name: "Drop message"}).click();
       }
-      const total = beforeRollback + (phase === "acknowledged" ? 3 : checkable ? 2 : 1);
+      const total = beforeRollback + (["acknowledged", "quota"].includes(phase) ? 3 : checkable ? 2 : 1);
       await expect.poll(() => posts.length).toBe(total);
       assert.equal(posts.at(-1).data.message, "Waiting successor");
       assert.equal(posts.at(-1).data.retry, false);

@@ -808,19 +808,22 @@ can edit or remove them there. To start the next message from the terminal, use
 In Codex, reloading the same tab retains submission order. A saved message that has not
 been dispatched resumes automatically when the current conversation is ready.
 The portal keeps its original action, ID, text, attachments and delivery mode.
-When the portal reconnects to Codex, it checks the original receipt and
-conversation history. For older messages saved without an owner identifier,
-the portal can confirm delivery only from conversation history. If the
-portal can’t confirm delivery, the message stays in place. Sending it again
-could create a duplicate. **Drop message** removes it from this tab’s waiting
-list. Codex may still hold later messages until it resolves the original
-submission.
+If the portal loses the response to a Codex Send, the message shows
+**Checking delivery**. When the conversation is available, the portal checks
+whether Codex received the message and its attachments. Once it confirms
+delivery, the portal sends the next message in this tab’s queue.
+**Drop message** stops the checks in this tab. The original message may still
+arrive.
+If the portal can no longer check delivery, it keeps the original message in
+the queue. It won’t send another copy.
 
-**Retry original** uses the same ID, text and attachments and may submit the
-message if the original did not go through. Saved transient retries follow the
-policy below. An **Outcome unknown.** entry holds later messages, including
-revised wording, until you resolve it, drop it or explicitly choose another
-copy. Uncertain entries cannot be edited or replaced with the draft. An uncertain
+For older messages saved without an owner identifier, the portal can confirm
+delivery from conversation history. **Retry original** uses the same ID, text
+and attachments and may submit the message if the original did not go through.
+An **Outcome unknown.** entry holds later messages, including revised wording,
+until you resolve it, drop it or explicitly choose another copy. Codex may
+still hold later messages until it resolves the original submission.
+Uncertain entries cannot be edited or replaced with the draft. An uncertain
 **Queue next** entry uses its original queue ID for retry and observation; it
 offers no copy action.
 
@@ -836,8 +839,8 @@ fails, restore browser storage and reload to finish any saved drop. Older
 portal versions do not understand the drop marker and may show an uncertain
 receipt again; it stays subject to their explicit recovery controls.
 
-For Codex, **Not sent.** records confirmed non-submission. If the refusal
-allows retry, **Retry original** uses the same ID, text and attachments. A lost
+For Codex, **Not sent.** records confirmed non-submission. Where the receipt
+offers **Retry original**, it uses the same ID, text and attachments. A lost
 reply to that retry can make the outcome uncertain again. Older refusals that
 omit retryability keep the existing manual retry action.
 
@@ -957,8 +960,8 @@ the draft intact. **Drop message** abandons a rejected Send entry. **Discard uns
 same for a rejected Queue next entry. The same validation error during recovery of an uncertain ID does
 not establish that its earlier request was unsent.
 
-For an uncertain Send or Steer receipt, **Send another copy…** first waits for
-reconciliation of the original ID. If delivery is still unknown, it asks you to
+When an uncertain Send or Steer receipt offers **Send another copy…**, the
+portal first waits for reconciliation of the original ID. If delivery is still unknown, it asks you to
 confirm that the original might still arrive. If the check confirms delivery
 or proves the message was not sent, the portal uses that result without
 creating a copy. The copy gets a new saved ID and retains the original unknown

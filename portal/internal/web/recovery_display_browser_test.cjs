@@ -183,9 +183,9 @@ const baseURL = process.argv[2];
       await message.fill("Original request");
       await page.locator("#message-send").click();
       const original = receipt("Original request");
-      await expect(original).toContainText("Outcome unknown.");
+      await expect(original).toContainText("Checking delivery…");
       await expect(original).toHaveAttribute("data-receipt-state", "unknown");
-      await expect(original.getByRole("button", {name: "Retry original", exact: true})).toBeVisible();
+      await expect(original.getByRole("button", {name: "Retry original", exact: true})).toHaveCount(0);
       await expect(message).toBeEmpty();
       await message.fill("Revised request");
       await page.locator("#message-send").click();
@@ -204,8 +204,8 @@ const baseURL = process.argv[2];
       await expect(original).toContainText("Checking delivery…");
       await expect(original.getByRole("button", {name: "Retry original", exact: true})).toHaveCount(0);
       finishLookup();
-      await expect(original).toContainText("Outcome unknown.");
-      await expect(original.getByRole("button", {name: "Retry original", exact: true})).toBeVisible();
+      await expect(original).toContainText("Checking delivery…");
+      await expect(original.getByRole("button", {name: "Retry original", exact: true})).toHaveCount(0);
       await expect(receipt("Revised request")).toContainText("Waiting to send");
 
       observedEntry = {

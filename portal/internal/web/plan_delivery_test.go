@@ -506,10 +506,14 @@ func TestGuardedMessageFileRecoveryUsesExistingBinding(t *testing.T) {
 		t.Fatalf("ordinary Send did not bind files: found %t, %v", found, err)
 	}
 	checkUnchanged = unchangedCreationWriterFile(t, filepath.Join(f.s.uploadStore.Directory, "catalog.json"))
-	recovered := post(caption, ids, true)
-	var replay codex.SendReceipt
-	if recovered.Code != http.StatusAccepted || json.Unmarshal(recovered.Body.Bytes(), &replay) != nil || replay != original {
-		t.Fatalf("bound Send receipt: %d %s", recovered.Code, recovered.Body)
+	// Each HTTP response can disappear independently. Repeated receipt-only
+	// requests still reconcile the one accepted file binding and native input.
+	for i := 0; i < 3; i++ {
+		recovered := post(caption, ids, true)
+		var replay codex.SendReceipt
+		if recovered.Code != http.StatusAccepted || json.Unmarshal(recovered.Body.Bytes(), &replay) != nil || replay != original {
+			t.Fatalf("bound Send receipt: %d %s", recovered.Code, recovered.Body)
+		}
 	}
 	for _, request := range []struct {
 		message string

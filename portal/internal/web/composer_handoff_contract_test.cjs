@@ -21,27 +21,34 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
   const uploads = {values: [...attachmentIds], locked: false, count() {return this.values.length;},
     ready: () => true, ids() {return [...this.values];}, clear() {this.values = [];}, lock(value) {this.locked = value;}};
   const dispatch = action => (...args) => {
-    calls.push({action, args: json(args)}); return new Promise((resolve, reject) => held.push({resolve, reject, id: args[1]}));
+    calls.push({action, args: json(args)}); return new Promise((resolve, reject) => held.push({resolve, reject, id: action === "lookup" ? args[2] : args[1]}));
   };
   const context = vm.createContext({portalDeliverySupported:false, deliveryRetries: null, crypto: {randomUUID}, currentThreadId: retained.threadId || "thread-1", conversationID: "conversation", slug: "example",
     client: {message: dispatch("send"), queueMessage: dispatch("queue")}, interactive: true, executionHeld: false,
     confirmCodexRecoveryOwner() {},
     canSubmitExplicitInput: () => context.interactive && !context.inputBlockedReason,
-    codexBackend: false, isTerminalCodexSend: helpers.isTerminalCodexSend, isOwnerBoundCodexSend: helpers.isOwnerBoundCodexSend,
+    codexBackend: Boolean(retained.owner), isTerminalCodexSend: helpers.isTerminalCodexSend, isOwnerBoundCodexSend: helpers.isOwnerBoundCodexSend,
     piBackend: retained.pi === true, isTerminalPiSend: helpers.isTerminalPiSend, isPiDelivery: helpers.isPiDelivery, isPendingPiSend: helpers.isPendingPiSend, piReady: true,
     piInputDeliverySupported: retained.delivery === true, reconcilePiPendingMessages: null,
     piSendReady: () => !context.piBackend || context.piReady, consumePiIdle: () => { if (context.piBackend) context.piReady = false; },
     piDeliveryReady: () => context.piBackend && context.piInputDeliverySupported && context.piReady,
     piAttemptReady: () => !context.piBackend || context.piReady,
     composerUploadReady: true, liveSettingsSaving: false, threadActive: true, messageDispatchInFlight: false, planImplementationInFlight: false, messageDispatcher: null,
-    body: {dataset: {}}, document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,goalView:null,goalPolicyView:null,stopNotice:null,invalidateGoalPage(){},resetMode(){},resetImageViewer(){},
+    body: {dataset: retained.owner ? {sessionObservation: retained.owner, conversationId: "conversation"} : {}}, document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,goalView:null,goalPolicyView:null,stopNotice:null,invalidateGoalPage(){},resetMode(){},resetImageViewer(){},
     selectedMemberProviderID:"",bindSelectedMemberProviderRoute(){context.selectedMemberProviderID="";return true;},
     requestInputDrafts:new Map(),promptStatuses:new Map(),answeredOffers:new Set(),transcriptHistory:null,piLiveEntries:[],historyError:"",historyFailure:null,
     navigator: {onLine: true}, pageReads: {paused: false}, dispatchReadReady: true, transcriptActivityRead: null, codexMemberReady: true,
     retryFailedMessage: null, discardFailedMessage: null, dropPendingMessage: null, replaceFailedWithDraft: null, enqueueMessageCopy: null, confirm: () => true, failedMessageDrafts: new Map(),
     form, textarea, composerUploads: uploads, pendingMessages, receiptEnquiries: new Set(), inFlightMessageIDs: new Set(),
     queueAttemptStorage: {}, sendAttemptStorage: Object.assign(saved, retained.pi ? {conversationScope:"fixture-pi"} : {}), createMessageDispatch: helpers.createMessageDispatch,
-    conversationAssets: {sameAttachments: (a = [], b = []) => JSON.stringify(a) === JSON.stringify(b)},
+    refreshPolicy: {retryInitialMs: 2000, retryMaxMs: 30_000}, AbortSignal,
+    conversationAssets: {createConversationClient: ({fetch}) => ({message: (...args) => {
+      context.fetch = async (_path, options) => {
+        const receipt = await dispatch("lookup")(options.headers["X-Workspace-Worker-Condition"], ...args);
+        return {ok: true, status: 202, receipt};
+      };
+      return fetch("/codex/conversations/example/message", {headers: {}}).then(response => response.receipt);
+    }}), sameAttachments: (a = [], b = []) => JSON.stringify(a) === JSON.stringify(b)},
     sameAttemptAttachments: (a = [], b = []) => JSON.stringify(a) === JSON.stringify(b), matchingSendAttempt: helpers.matchingSendAttempt,
     requireQueueAttempts: () => [...queues.values()], loadSendAttempts: () => [...records.values()],
     storeSendAttempt: (_store, _slug, thread, attempt) => {records.set(attempt.id, json(attempt)); return true;},
@@ -141,6 +148,113 @@ async function codexRetryAfterFreshRead() {
     assert.deepEqual(f.uploads.ids(), draftFiles);
   }
 }
+async function codexReceiptRecovery() {
+  const owner = "a".repeat(64), files = [randomUUID(), randomUUID()];
+  for (const phase of ["busy", "hidden", "offline", "regrant", "incompatible", "retired", "drop", "stored files changed", "stored order changed", "changed owner"]) {
+    const f = fixture(files, storage(), {owner});
+    const run = script => vm.runInContext(script, f.context);
+    let timer, now = 100;
+    f.context.Date = {now: () => now};
+    f.context.setTimeout = (callback, delay) => {
+      assert.equal(timer, undefined, "there must be only one pending check");
+      timer = {callback, delay};
+      return timer;
+    };
+    f.context.clearTimeout = id => { if (timer === id) timer = undefined; };
+    const fire = async delay => {
+      assert.equal(timer?.delay, delay);
+      const due = timer;
+      timer = undefined;
+      now += delay;
+      void due.callback();
+      await settle();
+    };
+    const read = () => {f.context.dispatchReadReady = true; run("checkCodexRecovery({})");};
+    await f.context.submit(false);
+    const [text, id] = f.calls[0].args;
+    await f.lose(Object.assign(new Error("unavailable"), {status: 503}));
+    assert.equal(f.failures.length, 0, "an eligible receipt carries its own state");
+    assert.equal(f.calls.length, 1);
+    const buttons = receiptButtons(f)[0];
+    assert.equal(buttons.label, "Checking delivery…");
+    assert.deepEqual(buttons.buttons, ["Drop message"]);
+    f.context.document.hidden = false;
+    f.textarea.value = text;
+    f.uploads.values = files.slice();
+    await f.context.submit(false);
+    await f.context.retry(id);
+    await f.context.enqueueMessageCopy(id, true);
+    assert.equal(f.context.messageDispatcher.entries.length, 1);
+    assert.equal(f.calls.length, 1, "equal draft and direct actions cannot replay the head");
+    read(); await fire(0);
+    const lookup = {action: "lookup", args: [`${owner}/thread-1`, text, id, true, files]};
+    assert.deepEqual(f.calls[1], lookup);
+    read(); read();
+    assert.equal(timer, undefined, "fresh reads cannot overlap the check");
+    const reply = phase === "regrant" ? {status: 403} : phase === "incompatible" ? {status: 412} :
+      phase === "retired" ? {status: 404, code: "conversation_scope_retired"} : {status: 409, code: "message_delivery_unknown"};
+    await f.lose(Object.assign(new Error("fixture miss"), reply));
+    if (["incompatible", "retired"].includes(phase)) {
+      run("resetCodexRecovery(403)"); read();
+      assert.equal(timer, undefined);
+      assert.deepEqual(receiptButtons(f)[0].buttons, ["Drop message"]);
+      assert.equal(receiptButtons(f)[0].label, "Delivery couldn’t be verified.");
+      continue;
+    }
+    if (phase === "drop") {
+      f.context.dropPendingMessage(id); run("checkCodexRecovery()");
+      assert.equal(timer, undefined);
+      assert.equal(f.records.get(id).dropped, true);
+      continue;
+    }
+    if (phase === "stored files changed") {
+      f.records.set(id, {...f.records.get(id), attachmentIds: files.toReversed()});
+      await fire(2000); read();
+      assert.equal(f.calls.length, 2);
+      assert.equal(timer, undefined);
+      continue;
+    }
+    if (phase === "regrant") {
+      assert.equal(timer, undefined);
+      f.context.dispatchReadReady = false;
+      run("resetCodexRecovery(403); checkCodexRecovery()");
+      assert.equal(timer, undefined);
+      read();
+    } else if (!["stored order changed", "changed owner"].includes(phase)) {
+      const [target, field, hold] = phase === "busy" ? [f.context, "liveSettingsSaving", true] :
+        phase === "hidden" ? [f.context.document, "hidden", true] : [f.context.navigator, "onLine", false];
+      target[field] = hold;
+      await fire(2000);
+      assert.equal(f.calls.length, 2);
+      target[field] = !hold;
+      run("checkCodexRecovery()");
+    }
+    await fire(["regrant", "stored order changed", "changed owner"].includes(phase) ? 2000 : 0);
+    assert.deepEqual(f.calls[2], lookup);
+    if (phase === "changed owner") {
+      f.context.body.dataset.sessionObservation = "b".repeat(64);
+      await f.accept(); read();
+      assert.equal(f.records.get(id).state, "unknown");
+      assert.equal(timer, undefined);
+      continue;
+    }
+    if (phase === "stored order changed") {
+      const key = "workspace-portal.message-dispatch.example.thread-1";
+      const stored = JSON.parse(f.saved.getItem(key));
+      stored.entries[0].attachmentIds.reverse();
+      f.saved.setItem(key, JSON.stringify(stored));
+      await f.accept();
+      assert.equal(f.records.get(id).state, "unknown");
+      assert.equal(timer, undefined);
+      continue;
+    }
+    await f.accept();
+    assert.equal(timer, undefined);
+    assert.equal(f.records.get(id).state, "accepted");
+    assert.equal(f.textarea.value, text);
+    assert.deepEqual(f.uploads.ids(), files);
+  }
+}
 function receiptButtons(f) {
   if (!f.context.testRenderReceipts) {
     const element = tag => ({tag, children: [], get childElementCount() {return this.children.length;}, dataset: {}, textContent: "", append(...nodes) {this.children.push(...nodes);},
@@ -167,6 +281,7 @@ if (require.main === module) (async () => {
     completed = true;
     return;
   }
+  await codexReceiptRecovery();
   await codexRetryAfterFreshRead();
   assert.equal(helpers.messageReceiptLabel({state:"pending",delivery:"steer"},"pi"),"Steer pending");
   assert.equal(helpers.messageReceiptLabel({state:"pending",delivery:"followUp"},"pi"),"Follow-up queued");

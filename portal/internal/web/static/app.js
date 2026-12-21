@@ -514,6 +514,7 @@
   // retry identity. Persist uncertainty before HTTP so reload never replays it.
   const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, recoveryCondition, reconcile = entry => entry, backend = "codex", limit = 20, promote, validateWaiting, selectWaitingIndex, bindWaiting = entry => entry}) => {
     let entries = [], active = false, activeID = null, recovering = false, paused = false, storageError = null;
+    let activeLookup = null;
     const confirmed = new Map();
     const fresh = new Set();
     // Pinned Send/Queue handlers return these exact validation errors before
@@ -626,7 +627,9 @@
       const firstDispatch = fresh.delete(original.id);
       let attempted = false;
       active = true; activeID = original.id;
-      recovering = Boolean(condition);
+      const lookup = condition ? new AbortController() : null;
+      activeLookup = lookup;
+      recovering = Boolean(lookup);
       try {
         // Receipt lookup cannot change what is known about the original send.
         if (!recovering) {
@@ -635,10 +638,22 @@
         publish();
         if (!confirmed.has(original.id)) {
           attempted = true;
-          const receipt = await send(original, condition);
-          if (recovering && (!entries.some(entry => entry.id === original.id) || recoveryCondition(original) !== condition)) return;
-          if (recovering && (receipt?.clientUserMessageId !== original.id || typeof receipt.turnId !== "string" || !receipt.turnId || receipt.queuedSubmissionId)) {
-            throw new Error("Message delivery could not be confirmed.");
+          const canceled = lookup && new Promise((_, reject) => {
+            lookup.signal.addEventListener("abort", () => reject(lookup.signal.reason), {once: true});
+          });
+          const response = send(original, condition, lookup?.signal);
+          const receipt = await (canceled ? Promise.race([response, canceled]) : response);
+          if (recovering) {
+            if (entries[0]?.id !== original.id || recoveryCondition(original) !== condition) return;
+            try {
+              if (storage.getItem(key) !== savedOrder) throw new Error("Saved message order changed");
+            } catch (error) {
+              storageError = error;
+              throw error;
+            }
+            if (receipt?.clientUserMessageId !== original.id || typeof receipt.turnId !== "string" || !receipt.turnId.trim() || receipt.queuedSubmissionId) {
+              throw new Error("Message delivery could not be confirmed.");
+            }
           }
           if (backend === "pi" && isPiDelivery(original) && (receipt?.clientUserMessageId !== original.id || !receipt.turnId)) throw new Error("Pi delivery could not be confirmed.");
           confirmed.set(original.id, receipt);
@@ -678,7 +693,7 @@
           failed?.(error, original, {recovering});
         }
       } finally {
-        active = false; activeID = null; recovering = false; publish();
+        active = false; activeID = null; activeLookup = null; recovering = false; publish();
         if (!paused) void drain();
       }
     };
@@ -696,9 +711,13 @@
     return {
       get entries() { return entries.map(entry => ({...entry})); },
       get active() { return active; },
-      isRecovering(id) { return recovering && activeID === id; },
+      get head() { return entries[0] && {...entries[0]}; },
       canRetry(id, retained) { return !storageError && canRetry(id, false, retained); },
       get available() { return !storageError; },
+      matchesSavedOrder() {
+        try { return !storageError && storage.getItem(key) === savedOrder; }
+        catch (_) { return false; }
+      },
       isConfirmed(id) { return confirmed.has(id); },
       checkCapacity,
       reconcile: reconcileEntries,
@@ -724,10 +743,12 @@
         paused = false; publish(); return drain(explicit, true);
       },
       recover(id) { return drain(false, false, id); },
-      confirm(id) {
+      confirm(id, {fromHistory = false} = {}) {
         if (!entries.some(entry => entry.id === id)) return;
         confirmed.set(id, confirmed.get(id) || {});
         persist(entries.filter(entry => entry.id !== id));
+        // History has settled this exact head. Retire only its receipt lookup.
+        if (fromHistory && activeID === id) activeLookup?.abort();
         paused = false; publish(); if (!active) void drain();
       },
       releasePending(id) {
@@ -11921,10 +11942,10 @@
   const pendingMessages = new Map();
   const receiptEnquiries = new Set();
   let codexReceiptCheck = null;
-  let checkCodexRecovery = () => {}, resetCodexRecovery = () => {};
+  let checkCodexRecovery = () => {}, pauseCodexRecovery = () => {}, resetCodexRecovery = () => {};
+  let pendingCodexRecovery = () => null, matchesCodexRecoveryReceipt = () => false, codexRecoveryStopped = () => false;
   const checkingLegacyCodexReceipt = id => codexReceiptCheck?.threadID === currentThreadId && codexReceiptCheck?.id === id;
-  const checkingCodexReceipt = id => checkingLegacyCodexReceipt(id) ||
-    messageDispatcher?.threadID === currentThreadId && messageDispatcher.isRecovering(id);
+  const checkingCodexReceipt = id => checkingLegacyCodexReceipt(id) || pendingCodexRecovery()?.id === id;
   const clearCodexReceiptCheck = () => {
     if (!codexReceiptCheck) return;
     clearTimeout(codexReceiptCheck.refresh);
@@ -12131,14 +12152,18 @@
     if (!container) return;
     const copyReceipts = loadSendAttempts(sendAttemptStorage, slug, currentThreadId);
     const copyTargets = new Set((copyReceipts || []).map(entry => entry.replacementId).filter(Boolean));
+    const codexRecoveryID = pendingCodexRecovery()?.id;
     const editing = document.activeElement?.dataset?.failedMessageId;
     const selection = editing ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
     container.replaceChildren();
     for (const entry of pendingMessages.values()) {
       const cleanup = messageDispatcher?.isConfirmed(entry.id) && messageDispatcher.entries.some(candidate => candidate.id === entry.id);
       const heldUnknown = entry.state === "unknown" && messageDispatcher?.entries.some(candidate => candidate.id === entry.id);
-      const checkingCodex = entry.state === "unknown" && checkingCodexReceipt(entry.id);
-      const label = cleanup ? "Sent; delivery status could not be saved." : messageReceiptLabel({...entry, ...(heldUnknown ? {dismissed: false} : {}), checkingDelivery: checkingCodex || receiptEnquiries.has(entry.id)}, sendAttemptStorage?.conversationScope ? "pi" : "codex");
+      const checkingCodex = entry.state === "unknown" ? entry.id === codexRecoveryID || checkingLegacyCodexReceipt(entry.id) :
+        entry.id === codexRecoveryID && isCodexLookupOnly(entry);
+      const label = cleanup ? "Sent; delivery status could not be saved." :
+        checkingCodex && codexRecoveryStopped(entry.id) ? "Delivery couldn’t be verified." :
+        messageReceiptLabel({...entry, ...(heldUnknown ? {dismissed: false} : {}), checkingDelivery: checkingCodex || receiptEnquiries.has(entry.id)}, sendAttemptStorage?.conversationScope ? "pi" : "codex");
       if (!label) continue;
       const item = messageReceiptRow(document, entry.state, label, entry.message);
       const description = cleanup ? "" : messageReceiptDescription(entry);
@@ -12481,6 +12506,7 @@
   addEventListener("pagehide", resetHistoryNavigation);
 
   const updateMessageActions = () => {
+    checkCodexRecovery();
     if (piBackend) updatePiPlanConversation();
     renderMessageReceipts();
     liveSettingsController?.render();
@@ -12913,15 +12939,18 @@
       if (currentThreadId !== threadID || pageReads.paused || storage !== sendAttemptStorage ||
           dispatcher !== messageDispatcher || client.isCurrentConversation?.() === false) return;
       for (const receipt of observed) {
+        const head = pendingCodexRecovery();
+        if (head?.id === receipt.id && (!dispatcher.matchesSavedOrder() || !matchesCodexRecoveryReceipt(head))) continue;
         const current = pendingMessages.get(receipt.id);
         if (!current || current.message !== receipt.message || current.state === "observed" ||
             current.codexObservation && current.codexObservation !== body.dataset.sessionObservation ||
             !sameAttemptAttachments(current.attachmentIds, receipt.attachmentIds)) continue;
+        // Keep the FIFO and recovery fence until this proof survives reload.
+        if (!storeSendAttempt(storage, slug, threadID, receipt)) continue;
         pendingMessages.set(receipt.id, receipt);
-        storeSendAttempt(storage, slug, threadID, receipt);
         if (checkingCodexReceipt(receipt.id)) clearCodexReceiptCheck();
         clearSubmissionFailure(submissionIdentity(threadID, receipt.id));
-        try { if (dispatcher?.threadID === threadID) dispatcher.confirm(receipt.id); }
+        try { if (dispatcher?.threadID === threadID) dispatcher.confirm(receipt.id, {fromHistory: head?.id === receipt.id}); }
         catch (error) { showSubmissionFailure(error, submissionIdentity(threadID, receipt.id)); }
       }
       if (observed.length) renderMessageReceipts();
@@ -13672,6 +13701,7 @@
   queueRetry?.addEventListener("click", () => { void refreshQueue(true, true); });
 
   pauseConversationReads = () => {
+    pauseCodexRecovery();
     clearTimeout(pendingRetryTimer); pendingRetryTimer = null;
     clearTimeout(pendingDueTimer); pendingDueTimer = null;
     clearTimeout(queueRetryTimer); queueRetryTimer = null;
@@ -13818,7 +13848,7 @@
     if (original.replacementId) { await enqueueMessageCopy?.(id); return; }
     await retryMessageReceipt(id);
     const current = pendingMessages.get(id);
-    if (threadID !== currentThreadId || !interactive || executionHeld || liveSettingsSaving || messageDispatchInFlight || planImplementationInFlight ||
+    if (threadID !== currentThreadId || checkingCodexReceipt(id) || !interactive || executionHeld || liveSettingsSaving || messageDispatchInFlight || planImplementationInFlight ||
         !current || current.state !== "unknown" || current.replacementId) return;
     const currentReceipts = loadSendAttempts(sendAttemptStorage, slug, threadID);
     if (currentReceipts === null) {
@@ -13968,50 +13998,91 @@
     };
     const retryableCodexRecovery = error => {
       if (error.status === 503 && error.code === "message_not_sent") return error.retryable === true;
-      // Legacy records can still converge from projected History.
+      if (error.code === "conversation_scope_retired") return false;
       return !error.status || [404, 500, 502, 503, 504].includes(error.status) ||
         error.status === 409 && ["message_delivery_unknown", "message_pending"].includes(error.code);
     };
     const recoveryHead = () => {
       if (!codexBackend || currentThreadId !== dispatchThreadID) return null;
-      const head = messageDispatcher?.entries[0];
+      const head = messageDispatcher?.head;
       const recoverable = head?.state === "unknown" || isCodexLookupOnly(head);
-      if (!recoverable || head.action !== "send" || head.context || head.delivery ||
+      if (!recoverable || !isOwnerBoundCodexSend(head) || head.action !== "send" ||
           head.replacementId || head.dropped || messageDispatcher.isConfirmed(head.id) ||
           [...pendingMessages.values()].some(entry => entry.replacementId === head.id)) return null;
       return head;
     };
-    const recoveryCondition = head => {
+    pendingCodexRecovery = recoveryHead;
+    const recoveryReady = () => dispatchCurrent() && dispatchReadReady && codexMemberReady && interactive && !executionHeld &&
+      !document.hidden && navigator.onLine !== false && !pageReads.paused && !liveSettingsSaving && !planImplementationInFlight;
+    matchesCodexRecoveryReceipt = head => {
       // The FIFO and receipt independently retain the originating owner.
-      // Older records can converge from History without authorizing a POST.
-      if (!dispatchCurrent() || recoveryHead()?.id !== head.id ||
-          !codexOwner || head.codexObservation !== codexOwner) return "";
+      if (!dispatchCurrent() || !codexOwner || head.codexObservation !== codexOwner) return false;
       const receipts = loadSendAttempts(sendAttemptStorage, slug, dispatchThreadID);
       const saved = receipts?.find(entry => entry.id === head.id);
       const matchingState = head.state === "unsent" ? isCodexLookupOnly(saved) :
         !saved?.state || saved.state === "unknown";
-      if (!saved || !matchingState || saved.codexObservation !== codexOwner ||
-          saved.action !== "send" || saved.context || saved.delivery || saved.dropped || saved.replacementId ||
-          receipts.some(entry => entry.replacementId === head.id) ||
-          saved.message !== head.message || !sameAttemptAttachments(saved.attachmentIds, head.attachmentIds)) return "";
-      return `${codexOwner}/${dispatchThreadID}`;
+      return Boolean(saved && matchingState && saved.codexObservation === codexOwner &&
+        saved.action === "send" && !saved.context && !saved.delivery && !saved.dropped && !saved.replacementId &&
+        !receipts.some(entry => entry.replacementId === head.id) &&
+        saved.message === head.message && sameAttemptAttachments(saved.attachmentIds, head.attachmentIds));
     };
-    let recoveryAttempted, readBeforeRecovery;
-    resetCodexRecovery = () => { recoveryAttempted = undefined; };
-    // A verified History read can drive one receipt check for a head. A miss
-    // leaves History and the existing explicit actions in charge until reconnect.
+    const recoveryCondition = head => recoveryReady() && recoveryHead()?.id === head.id && matchesCodexRecoveryReceipt(head) ?
+      `${codexOwner}/${dispatchThreadID}` : "";
+    let receiptRecovery = null, readBeforeRecovery;
+    codexRecoveryStopped = id => receiptRecovery?.id === id && Boolean(receiptRecovery.stopped);
+    const stopCodexRecovery = () => {
+      receiptRecovery.stopped = "unavailable";
+      renderMessageReceipts();
+    };
+    pauseCodexRecovery = () => {
+      if (!receiptRecovery || receiptRecovery.timer === null) return;
+      clearTimeout(receiptRecovery.timer);
+      receiptRecovery.timer = null;
+    };
+    resetCodexRecovery = status => {
+      pauseCodexRecovery();
+      // A denied History read followed by a fresh authorized read can regrant
+      // access. An incompatible lookup remains stopped for this page.
+      if ([401, 403].includes(status) && receiptRecovery?.stopped === "denied") {
+        receiptRecovery.stopped = "";
+        renderMessageReceipts();
+      }
+    };
+    // Start from applied History after the fault. The same healthy read can
+    // authorize subsequent receipt-only checks without requesting new History.
     checkCodexRecovery = appliedRead => {
       const head = recoveryHead();
-      if (!head || recoveryAttempted === head.id || appliedRead === readBeforeRecovery ||
-          !recoveryCondition(head) || !messageDispatcher.canRetry(head.id)) return;
-      recoveryAttempted = head.id;
-      void messageDispatcher.recover(head.id);
+      if (receiptRecovery?.id !== head?.id) { pauseCodexRecovery(); receiptRecovery = null; }
+      if (!head) return;
+      if (!receiptRecovery) {
+        if (!appliedRead || appliedRead === readBeforeRecovery) return;
+        receiptRecovery = {id: head.id, timer: null, due: 0, delay: refreshPolicy.retryInitialMs, stopped: ""};
+      }
+      const check = receiptRecovery;
+      if (check.stopped || check.timer !== null || check.due === Infinity) return;
+      if (!messageDispatcher.available) { stopCodexRecovery(); return; }
+      if (!recoveryReady() || !messageDispatcher.canRetry(head.id)) return;
+      if (!recoveryCondition(head)) { stopCodexRecovery(); return; }
+      check.timer = setTimeout(async () => {
+        check.timer = null;
+        if (receiptRecovery !== check || !recoveryReady() || !messageDispatcher.canRetry(head.id)) return;
+        if (!recoveryCondition(head)) { stopCodexRecovery(); return; }
+        // Record the due time before entering drain, whose change callback can
+        // run synchronously. A hold leaves this deadline available on wakeup.
+        check.due = Infinity;
+        try { await messageDispatcher.recover(head.id); }
+        finally {
+          check.due = Date.now() + check.delay;
+          check.delay = Math.min(refreshPolicy.retryMaxMs, check.delay * 2);
+          checkCodexRecovery();
+        }
+      }, Math.max(0, check.due - Date.now()));
     };
     const checkCodexReceipt = (attempt, error, entry) => {
+      if (error.deliveryConfirmed) return false;
+      if (recoveryHead()?.id === attempt.id) return true;
       if (!codexBackend || attempt.action !== "send" || attempt.context ||
-          entry?.state !== "unknown" || error.deliveryConfirmed || !inFlightMessageIDs.has(attempt.id)) return false;
-      const head = recoveryHead();
-      if (head?.id === attempt.id && recoveryCondition(head)) return true;
+          entry?.state !== "unknown" || !inFlightMessageIDs.has(attempt.id)) return false;
       if (attempt.retry || !retryableCodexRecovery(error)) return false;
       const id = attempt.id, operation = dispatchOperations.get(id);
       const check = {id, threadID: dispatchThreadID};
@@ -14045,7 +14116,7 @@
         ![...pendingMessages.values()].some(entry => entry.piNativePending && entry.state === "unknown") &&
         ![...pendingMessages.values()].some(entry => entry.replacementId && !messageDispatcher.entries.some(candidate => candidate.id === entry.replacementId) &&
           !pendingMessages.get(entry.replacementId)?.dropped && !["accepted", "observed", "failed"].includes(pendingMessages.get(entry.replacementId)?.state)),
-      send: (attempt, condition) => {
+      send: (attempt, condition, lookupSignal) => {
         if (!condition && !dispatchOperations.has(attempt.id)) dispatchOperations.set(attempt.id, beginSubmission(submissionIdentity(dispatchThreadID, attempt.id, attempt.action)));
         if (!condition && attempt.action === "send" &&
             !storeSendAttempt(sendAttemptStorage, slug, dispatchThreadID, {...attempt, state: "unknown", retryable: false, codexLookupOnly: undefined})) {
@@ -14056,8 +14127,13 @@
         dispatchInFlightID = attempt.id;
         if (condition) {
           const guarded = conversationAssets.createConversationClient({id: conversationID, basePath: "/codex",
-            fetch: (path, options) => globalThis.fetch(path, {...options, redirect: "error",
-              headers: {...options.headers, "X-Workspace-Worker-Condition": condition}})});
+            signal: AbortSignal.any([lookupSignal, AbortSignal.timeout(35_000)]),
+            fetch: async (path, options) => {
+              const response = await globalThis.fetch(path, {...options, redirect: "error",
+                headers: {...options.headers, "X-Workspace-Worker-Condition": condition}});
+              if (response.ok && response.status !== 202) throw new Error("Message delivery could not be confirmed.");
+              return response;
+            }});
           return guarded.message(attempt.message, attempt.id, true, attempt.attachmentIds);
         }
         return attempt.action === "queue" ?
@@ -14102,8 +14178,11 @@
         else deliveryRetries?.stop(attempt.id);
         if (!recovering && dispatchCurrent() && !error.deliveryConfirmed && recoveryHead()?.id === attempt.id) {
           readBeforeRecovery = transcriptActivityRead;
-          recoveryAttempted = undefined;
+          pauseCodexRecovery(); receiptRecovery = null;
           dispatchReadReady = false;
+        }
+        if (recovering && receiptRecovery?.id === attempt.id && !retryableCodexRecovery(error)) {
+          receiptRecovery.stopped = [401, 403].includes(error.status) ? "denied" : "unavailable";
         }
         if (dispatchCurrent() && (!recovering || error.deliveryConfirmed) && (error.deliveryConfirmed || !["accepted", "observed"].includes(pendingMessages.get(attempt.id)?.state)) &&
             !checkCodexReceipt(attempt, error, entry)) {
@@ -14468,6 +14547,9 @@
         const sendAttempts = loadSendAttempts(sendAttemptStorage, slug, threadID);
         if (sendAttempts === null) throw new Error("Browser storage is unavailable; messages cannot be submitted safely.");
         const buffered = messageDispatcher.entries;
+        const checking = pendingCodexRecovery();
+        if (checking?.message === message && pendingMessages.get(checking.id)?.state !== "sending" &&
+            sameAttemptAttachments(checking.attachmentIds, attachments)) return;
         const unresolved = buffered.find(entry => ["unknown", "unsent", "failed"].includes(entry.state) &&
           !inFlightMessageIDs.has(entry.id) && entry.message === message && sameAttemptAttachments(entry.attachmentIds, attachments));
         if (unresolved) {
@@ -15366,9 +15448,9 @@
       }
       if (state.error || state.httpStatus || state.status === "offline") { transcriptActivityRead = null; transcriptReadFailed = true; updateCodexWork(true); }
       if (state.error || state.httpStatus || state.status === "offline") dispatchReadReady = false;
-      if (codexBackend && state.status !== lastSyncStatus && ["reconnecting", "offline"].includes(state.status)) {
+      if (codexBackend && (state.error || state.httpStatus || ["offline", "reconnecting"].includes(state.status))) {
         dispatchReadReady = false;
-        resetCodexRecovery();
+        resetCodexRecovery(state.httpStatus);
       }
       if (piBackend && (state.error || state.httpStatus)) { piIdleRevision = piDeliveryRevision = null; updateMessageActions(); }
       lastSyncStatus = state.status;

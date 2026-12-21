@@ -15,6 +15,7 @@ const digest = text => createHash("sha256").update(text).digest("hex");
       let entries = [], holdReads = false, holdAck = true, ackCount = 0, interruptCount = 0, queueCount = 0;
       let lost = false, validationRefusal = null, phase = "startup", transientRefusals = 0;
       let threadReads = 0, threadResponses = 0, streamHints = 0, lastTranscript = null;
+      let lateLookupReply = false;
       const transcriptTimeline = [];
       const uploadTimeline = [];
       const traceUpload = (event, detail = {}) => {
@@ -82,21 +83,28 @@ const digest = text => createHash("sha256").update(text).digest("hex");
             route.request().postDataJSON().acknowledgements.map(row => row.clientUserMessageId)});
         }
         if (operation === "message") {
-          const body = route.request().postDataJSON(); sends.push({body, url: route.request().url()});
+          const body = route.request().postDataJSON(); sends.push({body, url: route.request().url(), condition: route.request().headers()["x-workspace-worker-condition"]});
           if (validationRefusal) {const error = validationRefusal; validationRefusal = null; return json(error, 400);}
           await new Promise(resolve => held.push(resolve));
           if (body.message === "Transient ordered retry" && transientRefusals > 0) {
             transientRefusals--;
             return json({code: "message_not_sent", notSent: true, retryable: true, error: "Connection was unavailable"}, 503);
           }
-          if (body.message === "Accepted while the response was unavailable") return json({error: "Service unavailable"}, 503);
+          if (body.message === "Accepted while the response was unavailable") {
+            if (!route.request().headers()["x-workspace-worker-condition"]) return json({error: "Service unavailable"}, 503);
+            // The browser may already have canceled this response after History won.
+            await json({turnId: "turn-1", clientUserMessageId: body.clientUserMessageId}, 202).catch(() => {});
+            lateLookupReply = true;
+            return;
+          }
           if (lost) {lost = false; return route.abort("failed");}
           return json({turnId: "turn-1", clientUserMessageId: body.clientUserMessageId, steered: true}, 202);
         }
         if (operation === "interrupt") {interruptCount++; return json({ok: true});}
         if (operation === "reconcile") return json({ok: true});
         if (operation === "activity") return json({currentState: "working", coverageComplete: true});
-        if (operation === "details") return json({repositoriesHTML: "", artifactsHTML: ""});
+        if (operation === "details") return json({repositoriesHTML: "", artifactsHTML: "", interactive: true,
+          readyMembers: ["implementer0"], recovery: {state: "active"}});
         return route.continue();
       };
       await page.route("**/api/sessions/example/**", serve);
@@ -217,16 +225,17 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         const sendsBeforeUncertainty = sends.length;
         await prompt.fill("Unrelated next draft"); lost = true; release();
         await expect(row("Lost original")).toContainText("Checking delivery…");
-        await expect(row("Lost original")).toContainText("Outcome unknown.");
-        await expect(row("Lost original").getByRole("button", {name: "Retry original"})).toBeEnabled();
-        assert.equal(sends.length, sendsBeforeUncertainty, "expiry does not reissue the original");
+        await expect(row("Lost original").getByRole("button", {name: "Retry original"})).toHaveCount(0);
         await expect(prompt).toHaveValue("Unrelated next draft");
+        await expect.poll(() => held.length).toBe(1);
+        assert.equal(sends.length, sendsBeforeUncertainty + 1);
+        assert(sends.at(-1).condition, "the original can only be checked");
         await page.reload(); await expect(send).toBeEnabled();
-        await prompt.fill("Lost original");
-        await row("Lost original").getByRole("button", {name: "Retry original"}).click();
+        release(); // Release the obsolete document's read-only check.
         await expect.poll(() => held.length).toBe(1);
         assert.equal(sends.at(-1).body.clientUserMessageId, original.clientUserMessageId);
         assert.equal(sends.at(-1).body.retry, true);
+        assert(sends.at(-1).condition);
         await prompt.fill("Lost original"); // Equal content is a separately owned new draft.
         release(); await expect(send).toBeEnabled(); await expect(prompt).toHaveValue("Lost original");
 
@@ -253,7 +262,7 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         phase = "transient-unknown-convergence";
         await prompt.fill("Accepted while the response was unavailable"); await send.click();
         await expect.poll(() => held.length).toBe(1);
-        const ambiguous = sends.at(-1).body, sendsBeforeProof = sends.length;
+        const ambiguous = sends.at(-1).body, sendsBeforeProof = sends.filter(send => !send.condition).length;
         await prompt.fill("Next message waits for confirmation"); await send.click();
         await expect(row("Next message waits for confirmation")).toContainText("Waiting to send");
         await prompt.fill("New draft survives receipt convergence");
@@ -267,18 +276,34 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         await expect(row(ambiguous.message).getByRole("button", {name: "Send another copy…"})).toHaveCount(0);
         await expect(page.locator("#message-submission-status")).toBeHidden();
         await expect(page.locator("#transcript-entries").getByText(ambiguous.message, {exact: true})).toHaveCount(2);
-        assert.equal(sends.length, sendsBeforeProof, "a different ID or digest cannot release the FIFO");
+        assert.equal(sends.filter(send => !send.condition).length, sendsBeforeProof,
+          "a different ID or digest cannot release the FIFO");
+        await expect.poll(() => held.length).toBe(1);
+        assert.equal(sends.at(-1).body.clientUserMessageId, ambiguous.clientUserMessageId);
+        assert(sends.at(-1).condition);
+        const finishLookup = held.shift();
+        const canceledLookup = page.waitForEvent("requestfailed", request => Boolean(request.headers()["x-workspace-worker-condition"]) &&
+          request.postDataJSON()?.clientUserMessageId === ambiguous.clientUserMessageId);
         entries = [{...historyRow, clientUserMessageDigest: digest(ambiguous.message)}];
-        await expect.poll(() => sends.length).toBe(sendsBeforeProof + 1);
+        await refresh();
+        const successorRequests = () => sends.filter(send => send.body.message === "Next message waits for confirmation");
+        await expect.poll(() => successorRequests().length, {message: "exact History releases the follower before the lookup reply"}).toBe(1);
+        assert.equal(lateLookupReply, false);
+        assert.equal((await canceledLookup).failure()?.errorText, "net::ERR_ABORTED");
         await expect(row(ambiguous.message)).toHaveCount(0);
         assert.equal(sends.at(-1).body.message, "Next message waits for confirmation");
         assert.equal(sends.at(-1).body.retry, false);
         assert.notEqual(sends.at(-1).body.clientUserMessageId, ambiguous.clientUserMessageId);
-        assert.equal(sends.filter(send => send.body.clientUserMessageId === ambiguous.clientUserMessageId).length, 1);
+        assert.equal(sends.filter(send => send.body.clientUserMessageId === ambiguous.clientUserMessageId && !send.condition).length, 1);
         await expect.poll(() => held.length).toBe(1);
+        finishLookup();
+        await expect.poll(() => lateLookupReply).toBe(true);
+        await expect(row("Next message waits for confirmation")).toContainText("Sending…");
+        assert.equal(successorRequests().length, 1);
         release();
         await expect(rows.filter({hasText: "Sending…"})).toHaveCount(0);
         await expect(prompt).toHaveValue("New draft survives receipt convergence");
+        await expect(page.locator("#message-submission-status")).toBeHidden();
         entries = [];
 
         for (const fault of ["write", "readback", "detach"]) {

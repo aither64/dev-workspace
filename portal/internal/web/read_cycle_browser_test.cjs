@@ -1353,7 +1353,7 @@ function historyLane({gap = true, citationsPending = false} = {}) {
     pauseFiles() {}, resumeFiles() {},
     pageLeaving: false, detailsTimer: null, teamStatsReceivedAt: 0, repositoryReview: null,
     setCodexMemberReady() {},
-    pauseTiming() {}, resumeTiming() {}, refreshSessionDetails() {}, refreshTeamStats() {},
+    pauseTiming() {}, resumeTiming() {}, pauseCodexRecovery() {}, refreshSessionDetails() {}, refreshTeamStats() {},
     pendingRetryTimer: null, pendingDueTimer: null, queueRetryTimer: null, pendingRerun: false, queueRerun: false,
     pendingNotice: {cancel() {}}, queueNotice: {cancel() {}}, detailsNotice: {cancel() {}},
     refreshPending() {}, refreshQueue() {},
