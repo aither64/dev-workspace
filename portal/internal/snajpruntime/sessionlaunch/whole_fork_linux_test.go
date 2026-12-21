@@ -14,11 +14,13 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 func TestWholeTeamForkInstalledHostRechecksOnlyAtIssueBoundaries(t *testing.T) {
@@ -342,6 +344,41 @@ func testWholeForkTeamResume(t *testing.T, c *Controller, spec Spec, p *peers, l
 ) {
 	t.Helper()
 	ctx := t.Context()
+	storeScope := inputdelivery.ManagedProvisionScope{WorkspaceName: "fixture", Workspace: spec.Descriptor.Workspace, StoreVersion: 2}
+	if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedProvisionPath(c.Bindings.Root, storeScope.Workspace)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	gate := func(_ context.Context, call func() error) error { return call() }
+	store, err := inputdelivery.ProvisionManaged(ctx, c.Bindings.Root, storeScope, gate,
+		func(ctx context.Context, _ inputdelivery.ManagedProvisionScope) error { return ctx.Err() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InitializeIntake(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ref := agentbackend.ConversationRef{Session: spec.creationRef().Session, Backend: "snajpagent", Member: peerRef.Member,
+		Incarnation: peerRef.MemberIncarnation, NativeID: worker.Owner.SessionID}
+	destination := inputdelivery.ManagedIntakeDestination{
+		Handle:        agentbackend.ExecutionHandle{Conversation: ref, Generation: worker.Owner.InstanceID},
+		OwnerInstance: worker.Owner.InstanceID, BindingRevision: lead.Binding.Revision,
+		ReceiptID: spec.ReceiptID, ReceiptSHA256: strings.Repeat("d", 64), DeletionEpoch: strings.Repeat("e", 64),
+		SettingsSHA256: strings.Repeat("a", 64), PolicySHA256: strings.Repeat("b", 64),
+	}
+	requestText := inputdelivery.ManagedIntakeRequest{Mode: inputdelivery.ManagedIntakeSend, Message: "fixture pending delivery",
+		SelectionSHA256: strings.Repeat("c", 64)}
+	keys := []inputdelivery.ManagedIntakeKey{
+		{Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ID: "a0000000-0000-4000-8000-000000000001"},
+		{Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation, ID: "a0000000-0000-4000-8000-000000000002"},
+	}
+	for _, key := range keys {
+		if _, err := store.AdmitIntake(ctx, key, destination, requestText, context.Context.Err); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
 	auth := ":" + strings.Repeat("9", 32) + ".1.2.3.4"
 	projection := func(ref supervisor.WorkerRequestRef, owner ownerlaunch.Owner, proof, cut string) supervisor.ManagedResumeProjection {
 		return supervisor.ManagedResumeProjection{Predecessor: supervisor.ManagedResumePredecessor{
@@ -502,6 +539,91 @@ func testWholeForkTeamResume(t *testing.T, c *Controller, spec Spec, p *peers, l
 	if err != nil || peerWriter.ForkOrigin.Role != peer.ForkRole || len(peerWriter.Intervals) != 2 ||
 		!peerWriter.Through(peerPin) || peerWriter.Through(peerCut.JournalSnapshot) || !reflect.DeepEqual(peerWriter.Startup, &startup) {
 		t.Fatalf("linked archive lost the peer seed or independent Startup across owners: %v", err)
+	}
+	// Delete seals the replacement, but an older queued row still names the
+	// original writer. Only the moved continuation can prove that interval.
+	completed, err := cold(c).CompletedResume(ctx, settled)
+	if err != nil || completed == nil {
+		t.Fatalf("missing completed replacement: %v", err)
+	}
+	final := ManagedResumeArchive(cut)
+	final.Completed = completed
+	final.Lead.Worker.Host, final.Lead.Worker.Worker = settled.Supervisor, settled.Worker
+	final.Lead.ReadySHA256 = digestValue(settled)
+	final.Lead.Journal.JournalSnapshot = leadPin
+	finalMember := final.Members[0]
+	finalMember.Worker.Host, finalMember.Worker.Worker = settled.Supervisor, successor.Worker
+	finalMember.ReadySHA256 = digestValue(successor.Ready)
+	finalMember.Journal.JournalSnapshot = peerPin
+	final.Members = []SealedResumeWriter{finalMember}
+	path, err := c.continuationPathForSlug(spec.Descriptor.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed := filepath.Join(userstate.WorkspaceDirectory(c.Bindings.Root, "removed", c.Bindings.Workspace), "fixture-delete", "snajpagent-selectors")
+	if err := os.MkdirAll(removed, 0700); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(removed, "continuation.json")
+	if err := os.Rename(path, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reader, original, err := c.FromRemoval(ctx, moved, spec.creationRef(), settled.Binding, verifyTeam)
+	if err != nil {
+		t.Fatalf("exact moved continuation was held after slug reuse: %v", err)
+	}
+	archived, err := reader.ArchivedLead(ctx, original, final)
+	if err != nil || !reflect.DeepEqual(archived, settled) {
+		t.Fatalf("the terminal successor was not proved from its moved source: %v", err)
+	}
+	readMember := func(cut ManagedResumeArchive, ref supervisor.WorkerRequestRef) (WriterContinuity, error) {
+		return reader.ReadMemberWriterContinuity(ctx, archived, &cut, ref, worker, successor.Ready, successor.Worker,
+			sessionview.Receipt{}, lead.Binding.Revision, func(_ supervisor.WorkerRequestRef, record supervisor.WorkerReceipt) string {
+				return digestValue(record)
+			}, &startup, peer.ForkRole)
+	}
+	writers, err := readMember(final, peerRef)
+	prior, ok := writers.ClaimedBy(worker.Owner.SessionID, worker.Owner.InstanceID)
+	if err != nil || !ok || prior.Outgoing == nil || *prior.Outgoing != peerCut || prior.Binding.Revision != lead.Binding.Revision || writers.Owner != successor.Ready.Owner {
+		t.Fatalf("terminal removal lost the original outgoing member interval: %v", err)
+	}
+	broken := final
+	broken.Members = append([]SealedResumeWriter(nil), final.Members...)
+	broken.Members[0].ReadySHA256 = strings.Repeat("f", 64)
+	if _, err := readMember(broken, peerRef); err == nil {
+		t.Fatal("terminal removal used a broken Ready seal")
+	}
+	crossedPeer := peerRef
+	crossedPeer.MemberIncarnation = spec.LeadIncarnation
+	if _, err := readMember(final, crossedPeer); err == nil {
+		t.Fatal("terminal removal used a crossed seat")
+	}
+	// Retained proof and the real intake are independently reopened after the
+	// moved-selector step. Neither original row has ever reached issue.
+	store, err = inputdelivery.OpenProvisionedManaged(ctx, c.Bindings.Root, storeScope, gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(context.WithoutCancel(ctx))
+	for _, key := range keys {
+		row, err := store.LoadIntake(ctx, key)
+		if err != nil || row.Destination != destination || !row.Head || row.Attempt != 0 || row.Native != nil ||
+			prior.Owner.InstanceID != row.Destination.OwnerInstance {
+			t.Fatalf("old queued head did not survive the replacement and removal fixture: %v", err)
+		}
+		if won, err := store.RefuseIntake(ctx, row, context.Context.Err); err != nil || !won {
+			t.Fatalf("proven unissued row did not settle: %t, %v", won, err)
+		}
+		finished, err := store.LoadIntake(ctx, key)
+		if err != nil || finished.State != inputdelivery.ManagedIntakeNotSent || finished.Native != nil || finished.Attempt != 0 {
+			t.Fatalf("retired queued row gained a native claim: %v", err)
+		}
+	}
+	if active, err := store.HasIntakeWork(ctx, ref.Session); err != nil || active {
+		t.Fatalf("the original seat did not drain: %t, %v", active, err)
 	}
 	checkCalls(t, p)
 }

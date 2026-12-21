@@ -503,7 +503,7 @@ func (m snajpagentColdDirectMember) matches(row inputdelivery.ManagedAttempt, ad
 			return false
 		}
 	}
-	_, err := snajpagentMemberDirectReceipt(row, m.ref, issuer.Owner, admission)
+	_, err := inspectSnajpagentMemberDirect(row, m.ref, issuer.Owner, admission)
 	return err == nil
 }
 

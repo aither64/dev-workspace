@@ -433,7 +433,7 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 		owner: proof.Worker.Owner, cgroup: op.Custody.Supervisor.ControlGroup, ref: ref,
 		policyRevision: policy, initialID: proof.FirstInput.RequestID, initialSequence: proof.FirstInput.Sequence,
 		paging: true, turns: runtime.services.protected.turns, startup: startup, fork: fork, continuity: continuity,
-		memberDirect: memberDirect, memberCaption: caption,
+		memberDirect: memberDirect, memberWriters: &writers, memberCaption: caption,
 	}, cursor, proof)
 	return true
 }
@@ -932,6 +932,9 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 		return
 	}
 	writable := s.snajpagentGatewayTurns() == GatewayTurnsWrite && s.requireSnajpagentProviderAdmission(scope.Slug) == nil
+	durable := s.snajpagentDurableMemberConfigured() &&
+		s.config.SnajpagentNew.qualifiedDurableMemberWriter(lead.custody.Spec.Descriptor.AppStorePath) &&
+		roster.RoomIRC != nil && roster.RoomIRC.State == "enabled" && roster.RoomIRC.RosterRevision == roster.Revision
 	view := &teamManagementView{RosterRevision: roster.Revision, CanAdd: writable && !lead.custody.Spec.Worker.NativeDirect, Rows: []teamMemberView{{Address: "lead", Role: "lead", State: "ready", StateLabel: "ready", Stats: true,
 		Model: lead.selection.Model, Effort: lead.selection.Effort}}}
 	for _, member := range roster.Members {
@@ -946,6 +949,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 			if member.Ready.Startup != nil && roster.RoomIRC != nil && s.snajpagentProtectedDirect() {
 				row.DirectKey = inputdelivery.Digest([]string{"member-direct-browser-v1", roster.SessionIncarnation, member.Incarnation})
 				data.ProtectedMemberSend = true
+				data.ProtectedMemberDelivery = durable
 			}
 		}
 		view.Rows = append(view.Rows, row)

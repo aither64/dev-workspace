@@ -79,7 +79,7 @@ func (s *Server) readSnajpagentTeamTiming(ctx context.Context, op *SnajpagentTea
 		executable: executable, reader: reader, owner: seat.owner, cgroup: op.Custody.Supervisor.ControlGroup,
 		ref: ref, policyRevision: planDigest(grant.policyRevision + "\x00" + scope),
 		initialID: ready.FirstInput.RequestID, initialSequence: ready.FirstInput.Sequence,
-		paging: true, turns: services.turns, startup: *ready.Startup}
+		paging: true, turns: services.turns, startup: *ready.Startup, memberWriters: &writers}
 	if selection.strict {
 		store, err := op.Delivery(ctx)
 		if err != nil {
