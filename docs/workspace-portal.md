@@ -808,10 +808,12 @@ can edit or remove them there. To start the next message from the terminal, use
 In Codex, reloading the same tab retains submission order. A saved message that has not
 been dispatched resumes automatically when the current conversation is ready.
 The portal keeps its original action, ID, text, attachments and delivery mode.
-When the portal reconnects to Codex, it checks the original receipt and conversation
-history. If the portal can’t confirm delivery, the message stays in place. Sending
-it again could create a duplicate. **Drop message** removes it from this tab’s
-waiting list. Codex may still hold later messages until it resolves the original
+When the portal reconnects to Codex, it checks the original receipt and
+conversation history. For older messages saved without an owner identifier,
+the portal can confirm delivery only from conversation history. If the
+portal can’t confirm delivery, the message stays in place. Sending it again
+could create a duplicate. **Drop message** removes it from this tab’s waiting
+list. Codex may still hold later messages until it resolves the original
 submission.
 
 **Retry original** uses the same ID, text and attachments and may submit the
