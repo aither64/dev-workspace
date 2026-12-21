@@ -38,6 +38,7 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 	store *inputdelivery.ManagedStore, job snajpagentDurableDirect,
 ) (backend.SendResult, error) {
 	held := backend.SendResult{Outcome: backend.Unknown}
+	snajpagentDurableStage(ctx, "issue_admission")
 	scope, custody := lead.audience.receipt, lead.custody
 	writer := s.snajpagentDurableDirectWriter(lead)
 	installed, services := s.config.SnajpagentNew, s.snajpagentHistory.services.protected
@@ -93,6 +94,7 @@ func (s *Server) executeSnajpagentDurableDirect(ctx context.Context, lead *snajp
 		if job.selection == nil || !snajpagentNativeID.MatchString(job.nativeID) {
 			return held, sessionlaunch.ErrHeld
 		}
+		snajpagentDurableStage(ctx, "launch")
 		if custody.Spec.Worker.FixedPrimarySelection || lead.selection.Selectable && services.selectionMenu != nil {
 			if err := s.bindSnajpagentDeliverySelection(ctx, lead); err != nil {
 				return held, err

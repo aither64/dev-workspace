@@ -5,6 +5,7 @@ package web
 import (
 	"context"
 	"errors"
+	"os"
 	"reflect"
 	"sync"
 	"time"
@@ -126,10 +127,48 @@ func (s *Server) runSnajpagentDurableSend(ctx context.Context, store *inputdeliv
 	}
 }
 
+const snajpagentDurableSendIssueTimeout = 15 * time.Second
+
+type snajpagentDurableHoldKey struct{}
+
+type snajpagentDurableHold struct {
+	stage, check, outcome string
+}
+
+func snajpagentDurableStage(ctx context.Context, stage string) {
+	if hold, _ := ctx.Value(snajpagentDurableHoldKey{}).(*snajpagentDurableHold); hold != nil && hold.outcome == "" {
+		hold.stage, hold.check = stage, "none"
+	}
+}
+
+func snajpagentDurableOwnerCheck(ctx context.Context, check string) {
+	if hold, _ := ctx.Value(snajpagentDurableHoldKey{}).(*snajpagentDurableHold); hold != nil && hold.outcome == "" {
+		hold.check = check
+	}
+}
+
+func snajpagentDurableFailed(ctx context.Context, err error) {
+	if hold, _ := ctx.Value(snajpagentDurableHoldKey{}).(*snajpagentDurableHold); hold != nil && hold.outcome == "" && err != nil {
+		hold.outcome = "held"
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, os.ErrDeadlineExceeded) {
+			hold.outcome = "deadline"
+		}
+	}
+}
+
 // A due index row is only a scheduling hint. Reopen current custody, take the
 // existing recipient guard, then read the exact head again before it can act.
 func (s *Server) processSnajpagentDurableSend(parent context.Context, discovery *inputdelivery.ManagedStore, due inputdelivery.ManagedIntake) {
-	ctx, cancel := context.WithTimeout(parent, snajpagentSnapshotTimeout)
+	budget := snajpagentSnapshotTimeout
+	var hold *snajpagentDurableHold
+	started := time.Now()
+	if due.State == inputdelivery.ManagedIntakeQueued && snajpagentDurablePlainHead(due) {
+		budget = snajpagentDurableSendIssueTimeout
+		hold = &snajpagentDurableHold{stage: "custody", check: "none"}
+		parent = context.WithValue(parent, snajpagentDurableHoldKey{}, hold)
+	}
+	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
 	scope := s.snajpagentHistoryScope(due.Key.Session.Slug)
 	err := s.withSnajpagentDurableHead(ctx, scope, due, func(lead *snajpagentHistoryLead, store *inputdelivery.ManagedStore,
@@ -137,6 +176,11 @@ func (s *Server) processSnajpagentDurableSend(parent context.Context, discovery 
 	) error {
 		return s.advanceSnajpagentDurableSend(ctx, lead, store, row)
 	})
+	snajpagentDurableFailed(ctx, err)
+	if hold != nil && hold.outcome != "" {
+		s.config.Logger.Printf("protected_durable_send_held stage=%s check=%s outcome=%s duration_ms=%d",
+			hold.stage, hold.check, hold.outcome, time.Since(started).Milliseconds())
+	}
 	if ctx.Err() == nil && errors.Is(err, errSnajpagentDurableSendCustody) && snajpagentDurablePlainHead(due) {
 		var settled bool
 		var settlementErr error
@@ -170,6 +214,7 @@ func (s *Server) withSnajpagentDurableHead(ctx context.Context, scope Snajpagent
 	if lead.audience.handle != due.Destination.Handle {
 		return errSnajpagentDurableSendCustody
 	}
+	snajpagentDurableStage(ctx, "destination_lock")
 	wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	unlock, err := lead.lockDeliveryDestination(wait, s, due.Destination.Handle.Conversation)
 	cancel()
@@ -177,6 +222,7 @@ func (s *Server) withSnajpagentDurableHead(ctx context.Context, scope Snajpagent
 		return err
 	}
 	defer unlock()
+	snajpagentDurableStage(ctx, "reload_head")
 	store, err := s.openSnajpagentDurableStore(ctx, func(_ context.Context, call func() error) error { return call() })
 	if err != nil {
 		return err
@@ -230,6 +276,7 @@ func (s *Server) advanceSnajpagentDurableSend(ctx context.Context, lead *snajpag
 	if row.State != inputdelivery.ManagedIntakeQueued {
 		return nil
 	}
+	snajpagentDurableStage(ctx, "fingerprints")
 	if err := s.bindSnajpagentDurableSelection(ctx, lead, store, row, &job); err != nil {
 		if errors.Is(err, errSnajpagentDurableSendSuperseded) {
 			return s.refuseSnajpagentDurableSend(ctx, store, row, admit)
@@ -252,7 +299,12 @@ func (s *Server) advanceSnajpagentDurableSend(ctx context.Context, lead *snajpag
 		}
 		return err
 	}
-	_, issueErr := s.executeSnajpagentDurableDirect(ctx, lead, store, job)
+	result, issueErr := s.executeSnajpagentDurableDirect(ctx, lead, store, job)
+	if issueErr != nil {
+		snajpagentDurableFailed(ctx, issueErr)
+	} else if result.Outcome == backend.Unknown {
+		snajpagentDurableFailed(ctx, sessionlaunch.ErrHeld)
+	}
 	current, err := store.LoadIntake(ctx, row.Key)
 	if err != nil {
 		return errors.Join(issueErr, err)

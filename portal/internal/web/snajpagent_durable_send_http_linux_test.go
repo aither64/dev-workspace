@@ -1,18 +1,22 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -265,11 +269,12 @@ func TestSnajpagentDurableSendHTTPAdmissionBeforeNative(t *testing.T) {
 }
 
 func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
-	for _, outcome := range []string{"same settings", "settings superseded", "Stop superseded"} {
+	for _, outcome := range []string{"slow owner", "settings superseded", "Stop superseded",
+		"quiet pin hold", "pre-commit deadline", "post-commit deadline", "post-commit hold", "shutdown"} {
 		t.Run(outcome, func(t *testing.T) {
 			ctx := t.Context()
 			const changedModel = "gpt-6-durable-fixture"
-			f, _ := retainedFullComposerFixtureWithConfig(t, changedModel)
+			f, _ := retainedFullComposerFixtureWithGoals(t, true, changedModel)
 			s := f.server
 			installed := s.config.SnajpagentNew
 			installed.DurableSend = true
@@ -331,6 +336,10 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 
 			lead, err := s.openProtectedHistoryLead(ctx, scope)
 			if err != nil {
+				t.Fatal(err)
+			}
+			goalScope := snajpagentGoalPreference(lead.receipt, lead.custody.Owner.SessionID)
+			if err := s.snajpagentGoalStore().Save(userstate.GoalPolicy{Schema: 1, Scope: goalScope, Enabled: true}); err != nil {
 				t.Fatal(err)
 			}
 			ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
@@ -434,6 +443,9 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				}
 				bound := stop.Bound(wire.intent.Frontier)
 				saved.Initial, saved.FinalIdle, saved.Pause.Receipt.Watermark = bound, bound, bound
+				saved.Goals.GoalSetRevision = 1
+				saved.Pause.Receipt.Request.GoalSetRevision = 1
+				saved.Pause.Receipt.GoalSetRevision = 1
 				raw, err := json.Marshal(saved)
 				if err != nil {
 					t.Fatal(err)
@@ -450,11 +462,43 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 			f.reopenPaired(t, GatewayTurnsWrite)
 			s = f.server
 			s.installedTeams, s.config.SnajpagentNew = teamsConfig, installed
+			var logged bytes.Buffer
+			s.config.Logger = log.New(&logged, "", 0)
+			inspectBefore := f.host.hostInspects.Load()
+			entered := make(chan struct{})
+			f.host.inspect = func(ctx context.Context, n int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+				switch outcome {
+				case "slow owner":
+					return fresh, waitDurableFixtureInspect(ctx)
+				case "pre-commit deadline":
+					if n-inspectBefore == 2 {
+						<-ctx.Done()
+						return fresh, ctx.Err()
+					}
+				case "post-commit deadline":
+					if n-inspectBefore == 3 {
+						<-ctx.Done()
+						return fresh, ctx.Err()
+					}
+				case "shutdown":
+					close(entered)
+					<-ctx.Done()
+					return fresh, ctx.Err()
+				case "post-commit hold":
+					if n-inspectBefore == 3 {
+						return fresh, errors.New("private fixture owner detail")
+					}
+				}
+				return fresh, ctx.Err()
+			}
 			var auth unix.Stat_t
 			if err := unix.Lstat(installed.AuthDirectory, &auth); err != nil {
 				t.Fatal(err)
 			}
 			f.native.pin = func(ctx context.Context, dotdir, executable string, currentOwner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
+				if outcome == "quiet pin hold" {
+					return snajpagentDirectPin{}, fmt.Errorf("%w: private fixture pin detail", errSnajpagentDirectActivePin)
+				}
 				f.pins.Add(1)
 				pin, err := f.config.SnajpagentHistory.protected.open(ctx, nil, snajpagentProtectedSourceRequest{
 					dotdir: dotdir, executable: executable, cgroup: group, owner: currentOwner, ref: ref,
@@ -466,6 +510,9 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				observe := func(ctx context.Context) (sessionview.State, error) {
 					state, err := pin.observe(ctx)
 					state.Provider, state.Model, state.Effort = current.Provider, current.Model, current.Effort
+					state.ManagedNewOffV1 = false
+					state.GoalPolicy = sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyActive, Enabled: true, Generation: 1}
+					state.ActiveGoals.GoalSetRevision = 1
 					state.SettingsRevision = currentRevision
 					state.AuthDirectory = sessionview.ManagedAuthDirectory{Device: uint64(auth.Dev), Inode: auth.Ino}
 					return state, err
@@ -477,16 +524,18 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				}
 				return snajpagentDirectPin{snapshot: pin.snapshot, initial: state, observe: observe, close: pin.close}, nil
 			}
+			postCommit := outcome == "post-commit hold" || outcome == "post-commit deadline"
 			var submitted atomic.Int32
 			var peerError atomic.Pointer[error]
 			f.native.connect = func(ctx context.Context, _, _ string, got ownerlaunch.Owner, _ string) (*sessionview.Client, func(context.Context) error, error) {
 				f.connects.Add(1)
-				if outcome != "same settings" || got != owner {
+				if (outcome != "slow owner" && outcome != "pre-commit deadline" && !postCommit) || got != owner {
 					return nil, nil, errors.New("retired or mismatched Full admission reached native")
 				}
 				identity := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
 				run := func(w *initialInputWirePeer) error {
-					features := []string{"observe", "control", "receipts", sessionview.DirectSubmitCapability}
+					features := []string{"observe", "control", "receipts", sessionview.DirectSubmitCapability,
+						sessionview.GoalReadCapability, sessionview.GoalPolicyCapability, sessionview.GoalMutateCapability}
 					if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
 						"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID, "features": features,
 					}); err != nil {
@@ -495,11 +544,34 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 					bound := wire.intent.Frontier
 					if err := w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
 						"schema": 4, "seq": bound.Sequence, "end": bound.End, "sha256": bound.SHA256,
-						"active": false, "managed_new_off_v1": 1, "provider": current.Provider, "model": current.Model,
+						"active": false, "active_turn_id": nil, "active_goal_count": 0, "goal_set_revision": 1,
+						sessionview.GoalPolicyMarker: initialInputFrame{
+							"selectable": false, "policy_generation": 1, "enabled": true, "phase": "active",
+						},
+						"provider": current.Provider, "model": current.Model,
 						"effort": current.Effort, "service_tier": "", "settings_revision": currentRevision,
 						"managed_auth_directory_v1": initialInputFrame{"dev": fmt.Sprint(auth.Dev), "ino": fmt.Sprint(auth.Ino)},
 					}}); err != nil {
 						return err
+					}
+					if outcome == "pre-commit deadline" || postCommit {
+						if err := wire.bindWire(w); err != nil {
+							return err
+						}
+						if postCommit {
+							frame, err := w.read()
+							if err != nil {
+								return err
+							}
+							id, _ := frame["id"].(string)
+							if len(frame) != 2 || frame["type"] != "receipt" || !snajpagentNativeID.MatchString(id) {
+								return errors.New("expected original receipt miss before issue")
+							}
+							if err := w.reply(initialInputFrame{"type": "result", "id": id, "status": "unknown"}); err != nil {
+								return err
+							}
+						}
+						return w.closed()
 					}
 					proved, err := acceptDurableWorkerDirect(w, wire)
 					if err != nil {
@@ -521,15 +593,97 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				client, err := sessionview.Dial(ctx, socket, identity)
 				return client, context.Context.Err, err
 			}
+			if outcome == "shutdown" {
+				if err := s.startSnajpagentDurableSend(ctx); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("worker did not enter the cancellable owner check")
+				}
+				s.Close()
+				f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+					row, err := store.LoadIntake(ctx, key)
+					if err != nil || row.State != inputdelivery.ManagedIntakeQueued || row.Attempt != 0 || f.connects.Load() != 0 {
+						return fmt.Errorf("shutdown changed the unissued head: %v", err)
+					}
+					return nil
+				})
+				return
+			}
+			holds := map[string]struct {
+				stage, check, outcome string
+				state                 inputdelivery.ManagedIntakeState
+				attempt               int64
+			}{
+				"quiet pin hold":       {"pin", "none", "held", inputdelivery.ManagedIntakeQueued, 0},
+				"pre-commit deadline":  {"pre_commit", "inspect", "deadline", inputdelivery.ManagedIntakeQueued, 0},
+				"post-commit deadline": {"post_commit", "inspect", "deadline", inputdelivery.ManagedIntakeDispatching, 1},
+				"post-commit hold":     {"post_commit", "inspect", "held", inputdelivery.ManagedIntakeDispatching, 1},
+			}
+			if hold, ok := holds[outcome]; ok {
+				f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+					row, err := store.LoadIntake(ctx, key)
+					if err != nil {
+						return err
+					}
+					pass := ctx
+					if strings.HasSuffix(outcome, "deadline") {
+						var cancel context.CancelFunc
+						pass, cancel = context.WithTimeout(ctx, 600*time.Millisecond)
+						defer cancel()
+					}
+					s.processSnajpagentDurableSend(pass, store, row)
+					current, err := store.LoadIntake(ctx, key)
+					if err != nil {
+						return err
+					}
+					if current.State != hold.state || current.Attempt != hold.attempt || submitted.Load() != 0 ||
+						(current.Native != nil) != (hold.attempt != 0) {
+						return fmt.Errorf("unexpected held row state=%s attempt=%d frames=%d", current.State, current.Attempt, submitted.Load())
+					}
+					if current.Native != nil {
+						linked, err := store.LoadIntakeAttempt(ctx, current)
+						if err != nil || linked.InputProof.State != "" {
+							return fmt.Errorf("post-commit failure invented native proof: %v", err)
+						}
+					}
+					return nil
+				})
+				want := fmt.Sprintf("protected_durable_send_held stage=%s check=%s outcome=%s duration_ms=", hold.stage, hold.check, hold.outcome)
+				if lines := logged.String(); strings.Count(lines, "protected_durable_send_held") != 1 || !strings.Contains(lines, want) ||
+					strings.Contains(lines, "private fixture") || strings.Contains(lines, directHTTPText) ||
+					strings.Contains(lines, scope.Slug) || strings.Contains(lines, key.ID) {
+					t.Fatalf("unsafe or inaccurate worker hold diagnostic: %q", lines)
+				}
+				return
+			}
+			var nextKey inputdelivery.ManagedIntakeKey
+			if outcome == "slow owner" {
+				f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+					row, err := store.LoadIntake(ctx, key)
+					if err != nil {
+						return err
+					}
+					nextKey = row.Key
+					nextKey.Session.Slug = "2026-12-21-independent-destination"
+					dest := row.Destination
+					dest.Handle.Conversation.Session = nextKey.Session
+					_, err = store.AdmitIntake(ctx, nextKey, dest, *row.Request, context.Context.Err)
+					return err
+				})
+			}
 			if err := s.startSnajpagentDurableSend(ctx); err != nil {
 				t.Fatal(err)
 			}
 			want, effects := inputdelivery.ManagedIntakeNotSent, int32(0)
-			if outcome == "same settings" {
+			if outcome == "slow owner" {
 				want, effects = inputdelivery.ManagedIntakeSent, 1
 			}
 			waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
+			independentProgress := nextKey == (inputdelivery.ManagedIntakeKey{})
 			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
 				for waitCtx.Err() == nil {
 					if peerErr := peerError.Load(); peerErr != nil {
@@ -538,6 +692,13 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 					row, err := store.LoadIntake(waitCtx, key)
 					if err != nil {
 						return err
+					}
+					if !independentProgress && row.State == inputdelivery.ManagedIntakeQueued {
+						next, err := store.LoadIntake(waitCtx, nextKey)
+						if err != nil {
+							return err
+						}
+						independentProgress = next.State == inputdelivery.ManagedIntakeQueued && next.Revision > 1 && next.Attempt == 0
 					}
 					if row.State == want {
 						if row.Attempt != int64(effects) {
@@ -560,6 +721,12 @@ func TestSnajpagentDurableSendHTTPFullRestart(t *testing.T) {
 				return fmt.Errorf("Full job did not reach %s: %w", want, waitCtx.Err())
 			})
 			s.Close()
+			if !independentProgress {
+				t.Fatal("slow Full worker blocked the independent destination's due pass")
+			}
+			if inspections := f.host.hostInspects.Load() - inspectBefore; effects == 1 && inspections != 3 {
+				t.Fatalf("fixed Full owner checks = %d, want initial, pre-CAS and post-CAS checks", inspections)
+			}
 			if operatorCalls.Load() != previousOperatorCalls || submitted.Load() != effects ||
 				f.connects.Load() != effects {
 				t.Fatalf("after restart operator calls=%d, native connections=%d, frames=%d", operatorCalls.Load()-previousOperatorCalls, f.connects.Load(), submitted.Load())
@@ -638,4 +805,15 @@ func seedJoinedFullSelection(ctx context.Context, store *inputdelivery.ManagedSt
 		return fmt.Errorf("seed Settings proof: %v", err)
 	}
 	return nil
+}
+
+func waitDurableFixtureInspect(ctx context.Context) error {
+	timer := time.NewTimer(1800 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

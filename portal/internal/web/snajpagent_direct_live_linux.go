@@ -144,6 +144,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		}
 		return ctx.Err()
 	}
+	snajpagentDurableStage(ctx, "authority")
 	if err := check(ctx); err != nil {
 		return zero, err
 	}
@@ -151,6 +152,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if err != nil {
 		return zero, directPassiveFailure("custody", err)
 	}
+	snajpagentDurableStage(ctx, "owner")
 	group, err := verifySnajpagentHistoryOwner(ctx, issue.host, lead)
 	if err != nil {
 		return zero, directPassiveFailure("owner_observation", err)
@@ -171,6 +173,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if native.connect == nil {
 		native.connect = ownerlaunch.ConnectView
 	}
+	snajpagentDurableStage(ctx, "pin")
 	pin, err := native.pin(ctx, dotdir, executable, lead.Owner, group)
 	if issue.renewableOffer && errors.Is(err, errSnajpagentDirectActivePin) {
 		if err := check(ctx); err != nil {
@@ -202,6 +205,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		Execution:    agentbackend.ExecutionHandle{Conversation: intent.Recipient, Generation: lead.Owner.InstanceID},
 		OriginalRoot: lead.Owner.SessionID, BindingRevision: bindingRevision, Owner: lead.Owner,
 	}
+	snajpagentDurableStage(ctx, "stop")
 	if issue.readStop != nil {
 		if err := issue.readStop(ctx, target, pin.snapshot, group, pin.initial); err != nil {
 			return zero, directPassiveFailure("stop_proof", err)
@@ -221,17 +225,21 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if intent.Frontier == (sessionview.DirectWatermark{}) {
 		intent.Frontier = sessionview.DirectWatermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
 	}
+	snajpagentDurableStage(ctx, "idle")
 	if !snajpagentDirectIdle(pin.initial, intent.Frontier, id) {
 		return zero, directPassiveFailure("idle_proof", errSnajpagentDirectBeforeEffect)
 	}
 	intent.ProtectedDirectRevision = pin.initial.ProtectedDirectRevision
+	snajpagentDurableStage(ctx, "authority")
 	if err := check(ctx); err != nil {
 		return zero, err
 	}
+	snajpagentDurableStage(ctx, "selection_policy")
 	selectionErr := issue.selection(ctx, *intent, pin.snapshot, pin.initial)
 	if selectionErr != nil && !errors.Is(selectionErr, errSnajpagentDirectExpiredOffer) {
 		return zero, directPassiveFailure("selection_or_policy", selectionErr)
 	}
+	snajpagentDurableStage(ctx, "authority")
 	if err := check(ctx); err != nil {
 		return zero, err
 	}
@@ -245,6 +253,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 			return zero, errors.Join(errSnajpagentDirectBeforeEffect, err)
 		}
 	}
+	snajpagentDurableStage(ctx, "native_peer")
 	client, peer, err := native.connect(ctx, dotdir, executable, lead.Owner, group)
 	if err != nil {
 		return zero, directPassiveFailure("native_connection", err)
@@ -264,6 +273,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	authBound := lead.Spec.Worker.NativeTeamFallback || lead.Spec.Worker.NativeDirect
 	var checkEnrollment func(context.Context) error
 	if intent.ProtectedDirectRevision != "" || authBound {
+		snajpagentDurableStage(ctx, "native_state")
 		state, err := client.NextState(ctx)
 		if err != nil {
 			return zero, directPassiveFailure("native_state", errors.Join(errSnajpagentDirectBeforeEffect, err))
@@ -290,6 +300,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 			}
 		}
 		if authBound {
+			snajpagentDurableStage(ctx, "enrollment")
 			path, err := issue.enrollment(ctx, state)
 			if err != nil {
 				return zero, directPassiveFailure("enrollment", errors.Join(errSnajpagentDirectSelection, err))
@@ -319,6 +330,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		return zero, err
 	}
 	if issue.waitForTimer != nil {
+		snajpagentDurableStage(ctx, "timer")
 		if err := issue.waitForTimer(ctx, client, pin, issue.store); err != nil {
 			return zero, err
 		}
@@ -331,6 +343,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if selectionErr != nil {
 		return zero, selectionErr
 	}
+	snajpagentDurableStage(ctx, "controller")
 	controller, err := client.AcquireControllerWithReserveRefusal(ctx)
 	if err != nil {
 		if errors.Is(err, sessionview.ErrControllerBusy) {
@@ -346,6 +359,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		return zero, errSnajpagentDirectBeforeEffect
 	}
 	ready := func(ctx context.Context) error {
+		snajpagentDurableOwnerCheck(ctx, "custody")
 		current, err := openLead(ctx)
 		if err != nil || !reflect.DeepEqual(current, lead) {
 			return errors.Join(sessionlaunch.ErrHeld, err)
@@ -384,6 +398,7 @@ func (l snajpagentDirectLive) admitInput(ctx context.Context, frontier sessionvi
 	if err := l.ready(ctx); err != nil {
 		return err
 	}
+	snajpagentDurableOwnerCheck(ctx, "pin")
 	state, err := l.pin.observe(ctx)
 	initial := l.pin.initial
 	idle := l.idle

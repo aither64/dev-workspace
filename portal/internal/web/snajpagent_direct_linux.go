@@ -348,6 +348,7 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 			live, err = openSnajpagentDirectLive(ctx, &delivery.intent, *issue, checkRead, openLead)
 		}
 		if err != nil {
+			snajpagentDurableFailed(ctx, err)
 			if delivery.reserved != nil {
 				// Keep the original lookup and earlier offer available. This
 				// request did not change the durable reservation.
@@ -1308,6 +1309,7 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 		row.Intent.ControllerGeneration = live.controller.Generation
 		row.Intent.Selection = d.intent.Selection
 	}
+	snajpagentDurableStage(ctx, "bind_request")
 	adapter, identity, request, err := d.bind(row)
 	if err != nil {
 		return held, err
@@ -1382,6 +1384,7 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 		_ = live.client.Close()
 		return d.access.recoverIssued(ctx, d, issued, cause)
 	}
+	snajpagentDurableStage(ctx, "frame")
 	observation, err := adapter.DispatchClient(ctx, identity, d.access.Client, live.controller, checkFrame)
 	if err != nil {
 		var actionDenied snajpagentDirectActionDenied
@@ -1401,6 +1404,7 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 		}
 		return recover(err)
 	}
+	snajpagentDurableStage(ctx, "receipt")
 	settled, err := d.retain(ctx, &issued, request, sessionview.DirectReceipt{}, observation)
 	if d.access.recoverIssued != nil && (err != nil || settled.Outcome == backend.Unknown) {
 		return recover(err)
@@ -1607,6 +1611,7 @@ func (d snajpagentDirectDelivery) readyLead(ctx context.Context, scope Snajpagen
 // Once the issued CAS starts, uncertainty is recoverable only by lookup.
 func (d snajpagentDirectDelivery) saveIssued(ctx context.Context, row inputdelivery.ManagedAttempt, admit func() error) (inputdelivery.ManagedAttempt, error) {
 	var zero inputdelivery.ManagedAttempt
+	snajpagentDurableStage(ctx, "pre_commit")
 	if err := admit(); err != nil {
 		return zero, err
 	}
@@ -1619,9 +1624,11 @@ func (d snajpagentDirectDelivery) saveIssued(ctx context.Context, row inputdeliv
 		if err := d.checkRead(ctx); err != nil {
 			return zero, err
 		}
+		snajpagentDurableStage(ctx, "issue_commit")
 		if err := d.commitIssue(ctx, d.reserved, issued); err != nil {
 			return zero, err
 		}
+		snajpagentDurableStage(ctx, "post_commit")
 		if err := admit(); err != nil {
 			return zero, err
 		}

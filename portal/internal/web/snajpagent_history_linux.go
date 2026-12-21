@@ -3203,6 +3203,7 @@ func verifySnajpagentHistoryOwner(ctx context.Context, host snajpagentHistoryHos
 func observeSnajpagentHistoryOwner(ctx context.Context, host snajpagentHistoryHost, lead sessionlaunch.LeadCustody) (
 	hostcontroller.HostObservation, supervisor.Observation, supervisor.WorkerWireReply, error,
 ) {
+	snajpagentDurableOwnerCheck(ctx, "inspect")
 	fresh, err := host.Inspect(ctx, lead.Host)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -3232,6 +3233,7 @@ func observeSnajpagentRunningOwner(ctx context.Context, host snajpagentHistoryHo
 		return supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
 	spec := lead.Spec
+	snajpagentDurableOwnerCheck(ctx, "ready")
 	ready, err := host.ObserveReady(ctx, spec.Descriptor, fresh, filepath.Join(spec.InstanceDirectory, "control.sock"), spec.WorkspaceUID)
 	if errors.Is(err, context.DeadlineExceeded) {
 		return supervisor.Observation{}, supervisor.WorkerWireReply{}, context.DeadlineExceeded
@@ -3239,6 +3241,7 @@ func observeSnajpagentRunningOwner(ctx context.Context, host snajpagentHistoryHo
 	if err != nil || ready != lead.Supervisor {
 		return supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
+	snajpagentDurableOwnerCheck(ctx, "worker")
 	reply, err := host.ExchangeWorker(ctx, fresh, ready, spec.WorkspaceUID, supervisor.WorkerWireInspect, lead.Worker)
 	if errors.Is(err, context.DeadlineExceeded) {
 		return supervisor.Observation{}, supervisor.WorkerWireReply{}, context.DeadlineExceeded
@@ -3246,6 +3249,7 @@ func observeSnajpagentRunningOwner(ctx context.Context, host snajpagentHistoryHo
 	if err != nil || !sessionlaunch.MatchesLeadWorkerInspect(lead, ready, reply) {
 		return supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
+	snajpagentDurableOwnerCheck(ctx, "none")
 	return ready, reply, nil
 }
 

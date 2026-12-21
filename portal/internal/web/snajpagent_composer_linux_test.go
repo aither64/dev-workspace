@@ -677,6 +677,11 @@ func retainedFullComposerFixture(t *testing.T) *protectedDirectHTTPFixture {
 
 func retainedFullComposerFixtureWithConfig(t *testing.T, extraModels ...string) (*protectedDirectHTTPFixture, []byte) {
 	t.Helper()
+	return retainedFullComposerFixtureWithGoals(t, false, extraModels...)
+}
+
+func retainedFullComposerFixtureWithGoals(t *testing.T, goals bool, extraModels ...string) (*protectedDirectHTTPFixture, []byte) {
+	t.Helper()
 	peer := newSnajpagentCompositionPeer()
 	peer.launchAppStorePath = t.TempDir()
 	team, err := freezeSnajpagentNewTeam(managedFullTeamFixture(1), nil)
@@ -697,6 +702,9 @@ func retainedFullComposerFixtureWithConfig(t *testing.T, extraModels ...string) 
 		receipt.Snajpagent.IRCControlVersion = 2
 		receipt.Snajpagent.NativeTeamFallback = true
 		receipt.Snajpagent.FixedPrimarySelection = true
+		receipt.Snajpagent.GoalPolicyV1 = goals
+		receipt.Snajpagent.OriginalEffortFallback = goals
+		receipt.Request.AutomaticGoal = goals
 
 		config, err := projectSnajpagentProvider(catalog, gateway.ID, receipt.Request)
 		if err != nil {
@@ -704,6 +712,11 @@ func retainedFullComposerFixtureWithConfig(t *testing.T, extraModels ...string) 
 		}
 		config.GatewayExactTokenCountOff = true
 		menu = fullFallbackTestMenu(config, gateway.ID)
+		if goals {
+			menu.FallbackOriginalEffort = true
+			menu.Fallback.Model.Effort = ""
+			menu.Profiles[1].Models[0].Efforts = []string{"low", "high", "xhigh"}
+		}
 		for _, name := range extraModels {
 			menu.Profiles[0].Models = append(menu.Profiles[0].Models, providerconfig.LaunchModel{ID: name, Efforts: []string{"high", "xhigh"}})
 		}
@@ -732,6 +745,11 @@ func retainedFullComposerFixtureWithConfig(t *testing.T, extraModels ...string) 
 		t.Fatal(err)
 	}
 	installed.SelectionMenu = &menu
+	if goals {
+		installed.OriginalEffortFallbackMenu = &menu
+		installed.CheckOriginalEffortFallbackMenu = allow
+		installed.CheckNativeTeamGoals, installed.CheckGoalPolicy = allow, allow
+	}
 	installed.readProviderCatalog = func() (codexproviders.Catalog, error) { return catalog, nil }
 	installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: peer.launchAppStorePath, Check: allow}
 	installed.RetainedPairedWriter = &SnajpagentPairedWriter{PackageRoot: t.TempDir(), Check: allow}
