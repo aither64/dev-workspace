@@ -327,6 +327,9 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		queueCut = &cut
 	}
 	snapshot, err := verifySnajpagentArchiveIdle(ctx, services, lead, ref, settled, last, recheck, reopen, local, access.team, continuity, verifySettled, menu, forkOrigin, queueCut, model)
+	if errors.Is(err, history.ErrProtectedUnsupported) {
+		return sample, err
+	}
 	if err != nil || !local(ctx) || files.recheck(ctx) != nil || !composer.coveredBy(history.Watermark{
 		Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256,
 	}) {
@@ -356,7 +359,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 // lifetimes and the borrowed names after it, without a waiting callback.
 func finishSnajpagentArchive(release func(), current func() bool, result error) error {
 	release()
-	if result == nil && !current() {
+	if (result == nil || errors.Is(result, history.ErrProtectedUnsupported)) && !current() {
 		return sessionlaunch.ErrHeld
 	}
 	return result
@@ -834,6 +837,12 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 		}
 	} else {
 		page, err := pin.source.ReadHistoryPage(ctx, history.PageRequest{Target: writer.ref, Watermark: bound, Before: bound.Sequence + 1})
+		// The reader's refusal identifies this proof only while the
+		// original admission and its exact live EOF remain current.
+		if errors.Is(err, history.ErrProtectedUnsupported) && pin.recheck != nil &&
+			check(ctx) == nil && pin.recheck(ctx) == nil && archiveJournalAtEOF(pin.snapshot) && local(ctx) {
+			return zero, errors.Join(sessionlaunch.ErrHeld, history.ErrProtectedUnsupported)
+		}
 		if err != nil || page.Target != writer.ref || page.Watermark != bound || !services.turns && (len(page.Rows) == 0 || len(page.Rows)%2 != 0) {
 			return zero, sessionlaunch.ErrHeld
 		}

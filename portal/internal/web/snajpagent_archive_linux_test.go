@@ -516,6 +516,7 @@ func newArchiveFixtureForHistory(t *testing.T, historyFixture *protectedHistoryF
 			}
 			return snajpagentPinnedHistory{
 				bound: f.bound, snapshot: f.snapshot, close: func() { f.closed++ },
+				recheck: func(ctx context.Context) error { return ctx.Err() },
 				observe: func(ctx context.Context) (sessionview.State, error) {
 					f.observations++
 					if f.observations == 2 {
@@ -1951,9 +1952,10 @@ func TestSnajpagentArchivePreflightStopAndLateRow(t *testing.T) {
 
 func TestSnajpagentArchivePreflightRefusesChangedObservation(t *testing.T) {
 	tests := []struct {
-		name  string
-		setup func(*testing.T, *archiveFixture)
-		pages int32
+		name        string
+		setup       func(*testing.T, *archiveFixture)
+		pages       int32
+		unsupported bool
 	}{
 		{name: "CLI attached", setup: func(_ *testing.T, f *archiveFixture) { f.attached = true }},
 		{name: "CLI attached after page", pages: 1, setup: func(_ *testing.T, f *archiveFixture) {
@@ -1978,6 +1980,21 @@ func TestSnajpagentArchivePreflightRefusesChangedObservation(t *testing.T) {
 		}},
 		{name: "protected progress", pages: 1, setup: func(_ *testing.T, f *archiveFixture) { f.readFailure = history.ErrHelperUnavailable }},
 		{name: "missing protection", pages: 1, setup: func(_ *testing.T, f *archiveFixture) { f.readFailure = history.ErrProtectedCoverage }},
+		{name: "typed unsupported history", pages: 1, unsupported: true, setup: func(_ *testing.T, f *archiveFixture) {
+			f.readFailure = history.ErrProtectedUnsupported
+		}},
+		{name: "unsupported history after journal change", pages: 1, setup: func(t *testing.T, f *archiveFixture) {
+			f.readFailure = history.ErrProtectedUnsupported
+			f.beforePage = func() {
+				if err := os.Truncate(f.journal, int64(f.bound.End+1)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+		{name: "unsupported history after admission loss", pages: 1, setup: func(_ *testing.T, f *archiveFixture) {
+			f.readFailure = history.ErrProtectedUnsupported
+			f.beforePage = f.withdrawArchive
+		}},
 		{name: "worker successor", setup: func(_ *testing.T, f *archiveFixture) { f.host.replaced.Store(true) }},
 		{name: "owner state advances after page", pages: 1, setup: func(_ *testing.T, f *archiveFixture) {
 			f.finalState = func() { f.state.Sequence++ }
@@ -2011,7 +2028,9 @@ func TestSnajpagentArchivePreflightRefusesChangedObservation(t *testing.T) {
 			f := newArchiveFixture(t)
 			test.setup(t, f)
 			f.lock(t)
-			if err := f.preflight(t); !errors.Is(err, sessionlaunch.ErrHeld) || f.reads.Load() != test.pages || int(f.opens.Load()) != f.closed {
+			if err := f.preflight(t); !errors.Is(err, sessionlaunch.ErrHeld) ||
+				errors.Is(err, history.ErrProtectedUnsupported) != test.unsupported ||
+				f.reads.Load() != test.pages || int(f.opens.Load()) != f.closed {
 				t.Fatalf("unproved result: %v, pages %d, opens %d, closes %d", err, f.reads.Load(), f.opens.Load(), f.closed)
 			}
 			if strings.Contains(test.name, "lock displaced") && f.current != 1 {

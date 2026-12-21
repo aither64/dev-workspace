@@ -19,6 +19,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/maintenance"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
@@ -27,6 +28,7 @@ import (
 )
 
 var errSnajpagentArchive = errors.New("snajpagent archive preparation unavailable")
+var errSnajpagentArchiveProtectedHistory = errors.New("Could not verify the protected session history. The session remains open.")
 var snajpagentArchiveID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type snajpagentArchiveOptions struct {
@@ -151,7 +153,10 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 	if binding.Revision > 3 {
 		scope.extendArchiveSampleDeadline(binding)
 		record, err := portalweb.SampleSnajpagentArchiveCohort(scope.ctx, scope.preflightOptions(nil))
-		if err != nil || scope.check(scope.ctx) != nil {
+		if err != nil {
+			return scope.archiveSampleError(err, errSnajpagentArchive)
+		}
+		if scope.check(scope.ctx) != nil {
 			return errSnajpagentArchive
 		}
 		return json.NewEncoder(os.Stdout).Encode(record)
@@ -161,7 +166,7 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 	preflight.CompletedResume = &completed
 	sample, err := portalweb.PreflightSnajpagentArchive(scope.ctx, preflight)
 	if err != nil {
-		return err
+		return scope.archiveSampleError(err, err)
 	}
 	if err := scope.check(scope.ctx); err != nil {
 		return err
@@ -192,6 +197,23 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 		return errSnajpagentArchive
 	}
 	return nil
+}
+
+// Only a fresh live Archive sample can say the session remains open.
+func (s *snajpagentArchiveCommandScope) archiveSampleError(err, fallback error) error {
+	if !errors.Is(err, history.ErrProtectedUnsupported) {
+		return fallback
+	}
+	options := s.options
+	if options.kind != "archive" || options.continuation || options.worktree || options.archivedFrom != "" ||
+		s.ctx.Err() != nil {
+		return errSnajpagentArchive
+	}
+	progress, err := session.PendingLifecycleProgress(options.workspace, options.slug)
+	if err != nil || progress != nil || s.check(s.ctx) != nil {
+		return errSnajpagentArchive
+	}
+	return errSnajpagentArchiveProtectedHistory
 }
 
 func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagentArchiveCommandScope, error) {
