@@ -82,6 +82,7 @@ function mount(assets) {
     return source.slice(first, last);
   };
   const api = vm.runInNewContext(
+    section("  const isTerminalCodexSend =", "  const sendRetryMetadata =") +
     section("  const renderComposerStatus =", "  const shouldFollowTranscript =") +
     section("  let piDispatchRevision =", "  let bindMessageComposer =") +
     section("  const createReadScope =", "  const createTimingClock =") +
