@@ -60,9 +60,11 @@ let
   previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
   servingReader = if portalServing == null then null else portalServing.historyReader or null;
   earlierHistoryReaderRevision = "f4ccd57b02be9dc3ad5b6922cca285ad2f103557";
+  earlierFrontierReaderRevision = "772dc353cb2302694d826c2cd382071cebc0e3d0";
   retainedReaderProofs = {
     "6e5946ded608756dd15f6cd114fc1e569aeeca00" = "c070fab4a9904b983710f2832f376f86fdc83619d77f8ed355aae2b6c14a517b";
     "${earlierHistoryReaderRevision}" = "af621540625233207250a604f2f0ae661ba6b45bd9048ab1e0757737e76aec07";
+    "${earlierFrontierReaderRevision}" = "fd5f828df0c90d60c615047b18ad479464548a1ad2cb0c00317f450104072e5a";
   };
   retainedReaderSHA256 = if servingReader == null then null else retainedReaderProofs.${servingReader.revision} or null;
   qualifiedRetainedReader = retainedReaderSHA256 != null;
@@ -119,7 +121,10 @@ let
         && toString previousPrimary != toString portalServing.runtimePackage
       ))
       && (!qualifiedRetainedReader || (!ownWriter && (reader.nativePlain or false) == true))
-      && (!(reader.earlier or false) || (reader.revision == earlierHistoryReaderRevision && (reader.readSteps or false)))
+      && (!(reader.earlier or false) || (
+        (reader.revision == earlierHistoryReaderRevision || reader.revision == earlierFrontierReaderRevision)
+        && (reader.readSteps or false)
+      ))
       && (!newPrimaryOwnWriter || (
         previousPrimary != null && reader.revision == originalPrimaryReaderProof.revision
       ))
@@ -731,6 +736,8 @@ buildGoModule ({
       "-X main.portalServingSessionTimingReader=${servingReader.package}/bin/snajpagent"
     ++ lib.optional (servingReader.earlier or false)
       "-X main.portalServingEarlierReader=${servingReader.package}/bin/snajpagent"
+    ++ lib.optional ((servingReader.earlier or false) && servingReader.revision == earlierFrontierReaderRevision)
+      "-X main.portalServingEarlierFrontierReader=${servingReader.package}/bin/snajpagent"
   ) ++ lib.optionals (primaryServingReader != null) (
     [
       "-X main.portalServingPrimaryReader=${primaryServingReader.package}/bin/snajpagent"
