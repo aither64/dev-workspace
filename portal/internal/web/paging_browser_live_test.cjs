@@ -247,6 +247,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
   const fileAttempts = [];
   const fileReply = Promise.withResolvers();
   let fileResult = "released", fileFixture = false, fileHead, durableEnabled = true;
+  let ordinarySend = false;
   const mount = async configure => {
     const context = await browser.newContext({ignoreHTTPSErrors: true});
     if (historyDenial) await context.addInitScript(() => {
@@ -298,6 +299,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
       if (status !== 200) return route.fulfill({status, headers: status === 503 ? {"X-Workspace-History-Retry": "1"} : {},
         json: {code: "fixture_history_unavailable"}});
       return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
+        ...(ordinarySend ? {"X-Workspace-Ordinary-Send": "1"} : {}),
         ...(!working ? {"X-Workspace-Send-Frontier": selection} : {})}, json: {
         threadId, entries, status: working ? "active" : "idle", hasOlder: false,
       }});
@@ -408,7 +410,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
     await context.route("**/message", async route => {
       const request = route.request(), body = request.postDataJSON();
       assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
-      if (foreground) legacy.push({body});
+      if (foreground) legacy.push({body, ordinary: request.headers()["x-workspace-ordinary-send"]});
       if (body.attachmentIds?.length) {
         assert.deepEqual(body.attachmentIds, [file.id]);
         assert.equal(request.headers()["x-workspace-send-renewal"], undefined);
@@ -442,7 +444,8 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
         return route.fulfill({status: 503, json: {code: "message_not_sent", notSent: true, retryable: false}});
       }
       if (!body.retry && !foreground) legacy.push({body, frontier: request.headers()["x-workspace-send-frontier"]});
-      return route.fulfill({status: 202, headers: passiveActivity ? {"X-Workspace-Input-Event": "event/60/steering_added"} : {},
+      return route.fulfill({status: 202, headers: passiveActivity ? {"X-Workspace-Input-Event": "event/60/steering_added"} :
+        ordinarySend ? {"X-Workspace-Ordinary-Event": "input_received", "X-Workspace-Input-Event": "event/60/input_received"} : {},
         json: {clientUserMessageId: body.clientUserMessageId,
         turnId: body.delivery === "steer" ? turnId : "", steered: body.delivery === "steer"}});
     });
@@ -489,6 +492,51 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
   if (scenario === "durable-composer-owner-order") {
     first.resolve(); second.resolve(); history.resolve();
     checkFailure = false;
+    const savedOrderKey = `workspace-portal.protected-direct.${"d".repeat(64)}.delivery-v2`;
+    for (const [mode, damage] of [["direct", "both"], ["ordinary", "both"], ["durable", "order"], ["durable", "refusal"]]) {
+      durableEnabled = mode === "durable";
+      ordinarySend = mode === "ordinary";
+      const damagedKeys = (damage === "order" ? [savedOrderKey] : damage === "refusal" ? [savedOrderKey + ".refused"] :
+        [savedOrderKey, savedOrderKey + ".refused"]);
+      const target = await mount(context => context.addInitScript(keys => {
+        for (const key of keys) sessionStorage.setItem(key, "{");
+        const getItem = Storage.prototype.getItem;
+        window.damagedInboxReads = 0;
+        Storage.prototype.getItem = function(key) {
+          if (this === sessionStorage && keys.includes(key)) window.damagedInboxReads++;
+          return getItem.call(this, key);
+        };
+      }, damagedKeys));
+      try {
+        const {page, draft, send} = target;
+        const collections = collectionReads.length;
+        await expect(page.locator("#transcript")).toContainText(message);
+        await draft.fill("Use the authorized Send");
+        if (durableEnabled) {
+          await expect(page.locator("#message-submission-status")).toContainText("Browser storage is unavailable");
+          await expect(send).toBeDisabled();
+          await expect(draft).toHaveValue("Use the authorized Send");
+          assert.ok(await page.evaluate(() => window.damagedInboxReads > 0));
+          assert.deepEqual(legacy, []);
+        } else {
+          await expect(send).toBeEnabled({timeout: 3000});
+          assert.equal(await page.evaluate(() => window.damagedInboxReads), 0);
+          await send.click();
+          await expect.poll(() => legacy.length).toBe(1);
+          assert.equal(legacy[0].body.retry, false);
+          assert.equal(legacy[0].body.message, "Use the authorized Send");
+          assert.equal(legacy[0].ordinary, ordinarySend ? "1" : undefined);
+          assert.equal(collectionReads.length, collections);
+        }
+        assert.deepEqual(posts, []);
+        assert.deepEqual(lookups, []);
+        assert.deepEqual(drops, []);
+        assert.deepEqual(await page.evaluate(keys => keys.map(key => sessionStorage[key]), damagedKeys), damagedKeys.map(() => "{"));
+      } finally { await target.context.close(); }
+      legacy.length = 0;
+    }
+    durableEnabled = true;
+    ordinarySend = false;
     const newID = index => `88888888-0000-4000-8000-${String(index).padStart(12, "0")}`;
     const waiting = (id, message, dropRequested) => ({id, message, selection, generation: 1,
       action: "send", attachmentIds: [], state: "waiting", ...(dropRequested && {dropRequested})});

@@ -7543,7 +7543,8 @@
               redirect: "error", cache: "no-store"});
           },
         });
-      const supportsDelivery = verifiedLanding && typeof fetchResponse === "function" &&
+      // Only a landing that advertises durable Send owns this inbox.
+      const supportsDelivery = verifiedLanding && deliveryAdmission && typeof fetchResponse === "function" &&
         typeof assets.createConversationClient === "function" &&
         typeof deliveryClient(null).admitDeliveryV2 === "function";
       const deliveryRecord = value => ({
