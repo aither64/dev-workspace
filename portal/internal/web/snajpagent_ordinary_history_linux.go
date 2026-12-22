@@ -35,9 +35,7 @@ func snajpagentOrdinarySendFrontier(key [32]byte, directFrontier string) string 
 func (s *Server) proveSnajpagentOrdinaryTerminal(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
 	pinned snajpagentPinnedHistory, store *inputdelivery.ManagedStore, input snajpagentOrdinaryFailedDirect,
 ) error {
-	return s.proveSnajpagentPublicIdleCut(ctx, grant, lead, pinned, store, &input, func(admission history.PublicDisplayAdmission) error {
-		return grant.helpers.VerifyPublicFailedDirect(ctx, admission, input)
-	})
+	return s.proveSnajpagentPublicIdleCut(ctx, grant, lead, pinned, store, &input, nil)
 }
 
 func (s *Server) proveSnajpagentPublicIdleCut(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
@@ -56,9 +54,17 @@ func (s *Server) proveSnajpagentPublicIdleCut(ctx context.Context, grant *snajpa
 	if err != nil || reader == "" {
 		return sessionlaunch.ErrHeld
 	}
-	if input != nil && installed.SupportsRetainedFailedDirect != nil &&
-		!installed.SupportsRetainedFailedDirect(executable, reader) {
-		return sessionlaunch.ErrHeld
+	if input != nil {
+		if installed.FailedDirectReaderMode == nil {
+			return sessionlaunch.ErrHeld
+		}
+		mode := installed.FailedDirectReaderMode(executable, reader)
+		if mode != history.FailedDirectLegacy && mode != history.FailedDirectBound {
+			return sessionlaunch.ErrHeld
+		}
+		verify = func(admission history.PublicDisplayAdmission) error {
+			return grant.helpers.VerifyPublicFailedDirect(ctx, admission, *input, mode)
+		}
 	}
 	selected := grant.publicReader.Load()
 	if selected == snajpagentStrictHistorySelection {
@@ -80,8 +86,7 @@ func (s *Server) proveSnajpagentPublicIdleCut(ctx context.Context, grant *snajpa
 	}
 	if input != nil {
 		prior, ok := inputs[input.Sequence]
-		if !ok || history.Watermark(prior.predecessor) != input.Predecessor ||
-			prior.textSHA256 != input.WireSHA256 || prior.steerTurn != "" || prior.privateSHA256 != "" || prior.ordinary {
+		if !ok || !prior.matchesFailedDirect(lead.custody.Owner.SessionID, *input) {
 			return sessionlaunch.ErrHeld
 		}
 	}
@@ -103,6 +108,13 @@ func (s *Server) proveSnajpagentPublicIdleCut(ctx context.Context, grant *snajpa
 		return sessionlaunch.ErrHeld
 	}
 	return ctx.Err()
+}
+
+func (prior snajpagentPublicInput) matchesFailedDirect(sessionID string, input snajpagentOrdinaryFailedDirect) bool {
+	return input.RequestID != "" && input.InstanceID != "" &&
+		prior.claim == (inputdelivery.ManagedClaim{SessionID: sessionID, InstanceID: input.InstanceID, RequestID: input.RequestID}) &&
+		history.Watermark(prior.predecessor) == input.Predecessor && prior.textSHA256 == input.WireSHA256 &&
+		prior.steerTurn == "" && prior.privateSHA256 == "" && !prior.ordinary
 }
 
 // A successful close for the latest turn rules out ordinary failure recovery

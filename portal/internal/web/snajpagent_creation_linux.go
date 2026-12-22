@@ -347,7 +347,20 @@ func (s *Server) snajpagentPairedWriter(app string) *SnajpagentPairedWriter {
 	if installed == nil || app == "" || app == s.config.PackageRoot {
 		return nil
 	}
-	for _, pair := range []*SnajpagentPairedWriter{installed.PairedWriter, installed.PreviousPrimaryWriter, installed.RetainedPairedWriter} {
+	if pair := installed.primaryPairedWriter(app); pair != nil {
+		return pair
+	}
+	if installed.RetainedPairedWriter != nil && installed.RetainedPairedWriter.PackageRoot == app {
+		return installed.RetainedPairedWriter
+	}
+	return nil
+}
+
+func (installed *SnajpagentNewServices) primaryPairedWriter(app string) *SnajpagentPairedWriter {
+	if installed == nil || app == "" {
+		return nil
+	}
+	for _, pair := range []*SnajpagentPairedWriter{installed.PairedWriter, installed.PreviousPrimaryWriter, installed.SavedPrimaryWriter} {
 		if pair != nil && pair.PackageRoot == app {
 			return pair
 		}
@@ -356,11 +369,7 @@ func (s *Server) snajpagentPairedWriter(app string) *SnajpagentPairedWriter {
 }
 
 func (installed *SnajpagentNewServices) isPrimaryPairedWriter(app string) bool {
-	if installed == nil || app == "" {
-		return false
-	}
-	return installed.PairedWriter != nil && installed.PairedWriter.PackageRoot == app ||
-		installed.PreviousPrimaryWriter != nil && installed.PreviousPrimaryWriter.PackageRoot == app
+	return installed.primaryPairedWriter(app) != nil
 }
 
 // The caller obtains app from the locked reservation or verified custody.

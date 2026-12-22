@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 )
 
 var errPortalServingSelection = errors.New("workspace portal serving selection is unavailable")
@@ -14,14 +16,19 @@ var portalServingTimerDueReader string
 var portalServingGoalFieldReader string
 var portalServingReadStepsReader string
 var portalServingSessionTimingReader string
+var portalServingPrimaryReader string
+var portalServingPrimaryReadStepsReader string
+var portalServingPrimarySessionTimingReader string
 
 type portalServingSelection struct {
-	executable, packageRoot, reader, writer   string
-	freshManagedNew, useOwnWriter             bool
-	pairedWriter, primaryWriter, pairedReader string
-	declaredPrimary, previousPrimary          string
-	previousPrimaryWriter                     string
-	check                                     func() error
+	executable, packageRoot, reader, writer           string
+	freshManagedNew, useOwnWriter                     bool
+	pairedWriter, primaryWriter, pairedReader         string
+	declaredPrimary, previousPrimary, savedPrimary    string
+	previousPrimaryWriter, savedPrimaryWriter         string
+	primaryReader, originalPrimaryReader              string
+	legacyFailedDirectReader, boundFailedDirectReader string
+	check                                             func() error
 }
 
 func (s *portalServingSelection) hasSeparatePrimary() bool {
@@ -39,7 +46,7 @@ func (s *portalServingSelection) primaryPackage() string {
 }
 
 func (s *portalServingSelection) includesPairedPackage(app string) bool {
-	return app != "" && (app == s.packageRoot || app == s.primaryPackage() || app == s.previousPrimary)
+	return app != "" && (app == s.packageRoot || app == s.primaryPackage() || app == s.previousPrimary || app == s.savedPrimary)
 }
 
 // Intake is owned by the fresh primary for New and by the previous
@@ -49,8 +56,13 @@ func (s *portalServingSelection) intakePackages(app string) []string {
 		return nil
 	}
 	packages := []string{app}
-	if app == s.primaryPackage() && s.previousPrimary != "" {
-		packages = append(packages, s.previousPrimary)
+	if app == s.primaryPackage() {
+		if s.savedPrimary != "" {
+			packages = append(packages, s.savedPrimary)
+		}
+		if s.previousPrimary != "" {
+			packages = append(packages, s.previousPrimary)
+		}
 	}
 	if s.hasSeparatePrimary() {
 		packages = append(packages, s.packageRoot)
@@ -75,9 +87,15 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 	}
 	actual, err := filepath.EvalSymlinks(writer)
 	if err != nil || actual != s.writer && actual != s.pairedWriter &&
-		actual != s.primaryWriter && actual != s.previousPrimaryWriter ||
+		actual != s.primaryWriter && actual != s.previousPrimaryWriter && actual != s.savedPrimaryWriter ||
 		s.reader == "" || s.check() != nil {
 		return "", errPortalServingSelection
+	}
+	if actual == s.primaryWriter && s.savedPrimary != "" {
+		if !s.supportsPrimaryHistoryReader(s.primaryReader) {
+			return "", errPortalServingSelection
+		}
+		return s.primaryReader, nil
 	}
 	if actual != s.writer && s.pairedReader != "" {
 		return s.pairedReader, nil
@@ -85,39 +103,56 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 	return s.reader, nil
 }
 
-// A retained proof only applies to the measured B writer and retained reader.
-// The receipt pin may carry B's package-local writer link.
-func (s *portalServingSelection) supportsRetainedFailedDirect(writer, reader string) bool {
-	if reader == "" || reader != s.pairedReader || s.pairedWriter == "" {
-		return false
+func (s *portalServingSelection) failedDirectReaderMode(writer, reader string) history.FailedDirectProofMode {
+	if writer == "" || reader == "" {
+		return 0
 	}
 	actual, err := filepath.EvalSymlinks(writer)
-	return err == nil && actual == s.pairedWriter &&
-		(writer == actual || writer == filepath.Join(s.packageRoot, "bin", "snajpagent"))
+	if err != nil {
+		return 0
+	}
+	// The receipt pin carries the app's writer link. Keep it tied to its
+	// own slot even if it now resolves to another qualified writer.
+	switch {
+	case actual == s.pairedWriter && reader == s.legacyFailedDirectReader &&
+		(writer == actual || writer == filepath.Join(s.packageRoot, "bin", "snajpagent")):
+		return history.FailedDirectLegacy
+	case actual == s.primaryWriter && reader == s.boundFailedDirectReader &&
+		(writer == actual || writer == filepath.Join(s.primaryPackage(), "bin", "snajpagent")):
+		return history.FailedDirectBound
+	}
+	return 0
 }
 
 // History Activity is qualified with the paired reader in the serving release.
 // A continues to use its separately retained reader and protocol.
 func (s *portalServingSelection) supportsHistoryActivity(reader string) bool {
-	return reader != "" && reader == s.pairedReader && reader != s.reader
+	return reader != "" && reader == s.pairedReader && reader != s.reader || s.supportsPrimaryHistoryReader(reader)
+}
+
+func (s *portalServingSelection) supportsPrimaryHistoryReader(reader string) bool {
+	return s.declaredPrimary != "" && s.savedPrimary != "" && reader != "" &&
+		reader == s.primaryReader && reader == portalServingPrimaryReader
 }
 
 func (s *portalServingSelection) supportsHistoryNativePlain(reader string) bool {
-	return s.supportsHistoryActivity(reader) && reader == portalServingNativePlainReader
+	return s.supportsHistoryActivity(reader) && reader == portalServingNativePlainReader || s.supportsPrimaryHistoryReader(reader)
 }
 
 func (s *portalServingSelection) supportsHistoryTimerDue(reader string) bool {
-	return s.supportsHistoryActivity(reader) && reader == portalServingTimerDueReader
+	return s.supportsHistoryActivity(reader) && reader == portalServingTimerDueReader || s.supportsPrimaryHistoryReader(reader)
 }
 
 func (s *portalServingSelection) supportsHistoryGoalField(reader string) bool {
-	return s.supportsHistoryActivity(reader) && reader == portalServingGoalFieldReader
+	return s.supportsHistoryActivity(reader) && reader == portalServingGoalFieldReader || s.supportsPrimaryHistoryReader(reader)
 }
 
 func (s *portalServingSelection) supportsHistoryReadSteps(reader string) bool {
-	return s.supportsHistoryActivity(reader) && reader == portalServingReadStepsReader
+	return (reader != "" && reader == s.pairedReader && reader != s.reader && reader == portalServingReadStepsReader) ||
+		(s.supportsPrimaryHistoryReader(reader) && reader == portalServingPrimaryReadStepsReader)
 }
 
 func (s *portalServingSelection) supportsHistorySessionTiming(reader string) bool {
-	return reader != "" && reader == s.pairedReader && reader != s.reader && reader == portalServingSessionTimingReader
+	return (reader != "" && reader == s.pairedReader && reader != s.reader && reader == portalServingSessionTimingReader) ||
+		(s.supportsPrimaryHistoryReader(reader) && reader == portalServingPrimarySessionTimingReader)
 }

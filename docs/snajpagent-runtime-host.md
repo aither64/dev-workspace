@@ -319,17 +319,35 @@ own-writer package and its exact `pairedPackage`. The primary still owns New,
 receipts and recovery. If that primary declares a previous own writer, the
 viewer can use the primary's History reader or a separate qualified passive
 reader. The original runtime keeps the retained pair's reader. The portal
-inherits the previous writer and its Whole Fork companion. Both writers
-must match the workspace, runtime and retained pair. The previous writer
-must be a flat own-writer package. New checks all three intakes and Whole
-Fork checks the previous writer and retained pair.
+inherits the previous writer and its Whole Fork companion. All writers
+must match the workspace, runtime and retained pair. A flat predecessor
+keeps the existing three-package New intake. A new primary can also keep
+one saved primary whose declaration points to the original flat predecessor.
+This shape requires different passive readers for the current primary and
+retained pair. The current primary's own package keeps its declared reader
+for its CLI and supervisor contract. The viewer binds
+`portalServing.primaryHistoryReader` to a separate measured executable for
+that exact writer. Set `portalServing.historyReader.nativePlain = true` so
+earlier sessions keep their History, timer and goal support. Steps and session
+timing are independent opt-ins for each viewer reader. The retained viewer
+reader covers the incumbent and both saved writers. The original runtime
+keeps its reader. Missing or crossed primary reader bindings hold serving.
+
+For this longer chain, verify the installed packages together before opening
+New. The portal checks the primary writer's executable digest, the reader in
+its immutable declaration and the selected viewer reader. The incumbent and
+current primary keep their distinct failed-Direct proof forms. Direct
+readmission still requires the original receipt and controller checks.
+Earlier writers keep their own digest requirements for readmission and
+SnapshotReady. New uses the existing workspace readiness records and locks.
 
 The serving package supplies the portal and the matched Snajpagent Start
 client. Use the serving package's absolute `bin/dev-session` for Snajpagent
 Start while it serves, and settle outstanding Start requests before switching
 in either direction. The primary continues to supply the server's dev-session
-command, Attach and lifecycle routing. Use the site's guarded reconnect and
-rollback procedure for this declaration. The `portal-serving install`,
+command and Attach routing. Managed lifecycle and service commands use the
+viewer adjacent to the running portal and resolve the original writer from
+saved custody. Use the site's guarded reconnect and recovery procedure. The `portal-serving install`,
 `restore` and `close-new` commands apply to the declarations described below.
 
 A selected viewer can enable automatic delivery for plain lead messages
@@ -381,6 +399,14 @@ private workspace authority directory in `snajpagent-display.witness` (mode
 `0600`). A current login or a file timestamp alone cannot establish the original
 revision. The reader checks the owner and login on each read. This recovery
 applies only to display. Send, Archive and Revive retain their own checks.
+
+On a fixed-gateway Full Team, protected History can remain readable after a
+verified provider failure. Deploy matching versions of the native writer,
+History reader, portal and browser assets together. The reader needs
+the failed turn's adjacent receipt and a complete protected prefix.
+The failed group has no final answer. A later successful turn can supply
+its own answer. A failure at the current cut still blocks Prepare for
+shutdown, and a failed group remains ineligible for a role snapshot.
 
 A compatible site can set `historyReader.nativePlain = true` for the reviewed
 reader that supports masked plain input display. The serving binary connects
@@ -498,8 +524,14 @@ successor's writer. Starting from a plan still uses the original runtime.
 New checks intake for the successor, previous writer and paired package
 before reserving work. Whole Fork continues to use the previous
 writer and its existing companion, and checks intake for the previous writer
-and paired package. Attach and lifecycle resolve the writer from the saved
-session, so existing sessions keep their own package authority.
+and paired package. If the predecessor is itself a saved primary pointing to
+the original flat predecessor, New checks all four package records under the
+same serving lock. Whole Fork still checks the original flat predecessor and
+paired package. Only the current primary admits fresh New. The intermediate
+primary keeps its existing lifecycle, History, file and input recovery through
+its exact saved package. Native Direct qualifications remain executable-specific.
+The current own-writer CLI can participate in the longer chain, and the viewer
+with both passive reader bindings supplies the server for that shape.
 
 Restore the previous override only if you can prove that the successor has
 no preparations, reservations or owners. Withdraw its exact readiness record

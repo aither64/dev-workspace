@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"golang.org/x/sys/unix"
 )
 
@@ -427,40 +428,6 @@ func TestPortalServingRetainedReaderQualification(t *testing.T) {
 				t.Fatal("retained capability selection did not match opt-ins")
 			}
 		})
-	}
-}
-
-func TestPortalServingRetainedFailedDirectWriterLink(t *testing.T) {
-	root := t.TempDir()
-	selection := portalServingSelection{packageRoot: filepath.Join(root, "b-app"), pairedReader: "/retained/bin/snajpagent"}
-	paths := make(map[string]string)
-	for _, cohort := range []string{"a", "b", "d", "h", "foreign"} {
-		native := filepath.Join(root, cohort+"-native")
-		if cohort == "foreign" {
-			native = selection.pairedWriter
-		} else if err := os.WriteFile(native, nil, 0700); err != nil {
-			t.Fatal(err)
-		}
-		if cohort == "b" {
-			selection.pairedWriter = native
-		}
-		link := filepath.Join(root, cohort+"-app", "bin", "snajpagent")
-		if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(native, link); err != nil {
-			t.Fatal(err)
-		}
-		paths[cohort] = link
-	}
-	if !selection.supportsRetainedFailedDirect(selection.pairedWriter, selection.pairedReader) ||
-		selection.supportsRetainedFailedDirect(paths["b"], "/old/bin/snajpagent") {
-		t.Fatal("legacy proof did not require the exact writer and reader")
-	}
-	for cohort, link := range paths {
-		if selection.supportsRetainedFailedDirect(link, selection.pairedReader) != (cohort == "b") {
-			t.Fatalf("wrong legacy proof admission for cohort %s", cohort)
-		}
 	}
 }
 
@@ -917,4 +884,386 @@ func TestPortalServingFreshOwnWriterRequiresBothIntakes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPortalServingSavedPrimaryChain(t *testing.T) {
+	store := func(character, name string) string { return "/nix/store/" + strings.Repeat(character, 32) + "-" + name }
+	runtime, paired, oldest := store("a", "runtime"), store("b", "paired"), store("c", "oldest")
+	saved, primary, viewer := store("d", "saved"), store("e", "primary"), store("f", "viewer")
+	reader := func(character, name string) string { return filepath.Join(store(character, name), "bin", "snajpagent") }
+	originalReader, oldReader, newReader := reader("g", "original"), reader("h", "previous"), reader("i", "new")
+	options := serveOptions{workspaceName: "fixture", workspace: "/workspace/fixture", packageRoot: runtime,
+		devSession: filepath.Join(primary, "bin", "dev-session")}
+	base := portalServingDeclaration{Schema: 1, WorkspaceName: options.workspaceName, WorkspaceRoot: options.workspace,
+		RuntimeRoot: runtime, FreshManagedNew: true, Reader: originalReader}
+	legacy := base
+	legacy.UseOwnWriter, legacy.PairedPackage, legacy.Reader = true, paired, reader("j", "oldest")
+	former := legacy
+	former.PreviousPrimaryPackage, former.Reader = oldest, reader("k", "saved")
+	next := former
+	next.PreviousPrimaryPackage, next.Reader = saved, newReader
+	display := base
+	display.PairedPackage, display.PrimaryPackage, display.Reader = paired, primary, oldReader
+
+	for _, name := range []string{"viewer", "viewer-split-reader", "viewer-original-reader", "viewer-retained-reader", "own-cli", "stale-cli", "missing-saved", "crossed-tail", "aliased-tail", "deeper", "one-reader", "original-reader", "old-writer-reader"} {
+		t.Run(name, func(t *testing.T) {
+			declarations := map[string]portalServingDeclaration{paired: base, oldest: legacy, saved: former, primary: next, viewer: display}
+			candidateOptions := options
+			application, expectedReader := viewer, newReader
+			originalLink := portalServingPrimaryReader
+			t.Cleanup(func() { portalServingPrimaryReader = originalLink })
+			switch name {
+			case "viewer-split-reader":
+				expectedReader = reader("m", "viewer-primary")
+				portalServingPrimaryReader = expectedReader
+			case "viewer-original-reader":
+				portalServingPrimaryReader = next.Reader
+			case "viewer-retained-reader":
+				portalServingPrimaryReader = display.Reader
+			case "own-cli":
+				application = primary
+				candidateOptions.devSession = ""
+			case "stale-cli":
+				candidateOptions.devSession = filepath.Join(saved, "bin", "dev-session")
+			case "missing-saved":
+				delete(declarations, saved)
+			case "crossed-tail":
+				tail := legacy
+				tail.PairedPackage = saved
+				declarations[oldest] = tail
+			case "aliased-tail":
+				head := former
+				head.PreviousPrimaryPackage = primary
+				declarations[saved] = head
+			case "deeper":
+				tail := legacy
+				tail.PreviousPrimaryPackage = store("l", "another")
+				declarations[oldest], declarations[tail.PreviousPrimaryPackage] = tail, legacy
+			case "one-reader", "original-reader", "old-writer-reader":
+				head := next
+				head.Reader = map[string]string{
+					"one-reader": oldReader, "original-reader": originalReader,
+					"old-writer-reader": filepath.Join(saved, "bin", "snajpagent"),
+				}[name]
+				declarations[primary] = head
+			}
+			selection, err := readPortalServingPackage(candidateOptions, filepath.Join(application, "bin", "workspace-portal"),
+				name != "own-cli", func(root string) ([]byte, error) {
+					if declaration, ok := declarations[root]; ok {
+						return json.Marshal(declaration)
+					}
+					return nil, os.ErrNotExist
+				})
+			if name != "viewer" && name != "viewer-split-reader" && name != "own-cli" {
+				if !errors.Is(err, errPortalServingSelection) {
+					t.Fatalf("invalid chain: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if selection.primaryPackage() != primary || selection.savedPrimary != saved || selection.previousPrimary != oldest ||
+				selection.primaryReader != expectedReader || !selection.includesPairedPackage(saved) || !selection.includesPairedPackage(oldest) {
+				t.Fatalf("wrong roles: %+v", selection)
+			}
+			if !slices.Equal(selection.intakePackages(primary), []string{primary, saved, oldest, paired}) ||
+				!slices.Equal(selection.intakePackages(oldest), []string{oldest, paired}) ||
+				len(selection.intakePackages(saved)) != 0 {
+				t.Fatal("New, Fork and saved work share the wrong intake records")
+			}
+			if name == "viewer-split-reader" && selection.originalPrimaryReader != next.Reader {
+				t.Fatalf("original N reader was lost: %+v", selection)
+			}
+			if name != "own-cli" && (selection.pairedReader != oldReader || selection.pairedLifecycleCLI() != filepath.Join(viewer, "bin", "dev-session")) {
+				t.Fatalf("wrong retained reader or viewer CLI: %+v", selection)
+			}
+		})
+	}
+}
+
+func TestPortalServingSavedPrimaryHistoryReader(t *testing.T) {
+	root := t.TempDir()
+	program := func(name string) string {
+		p := filepath.Join(root, name)
+		if err := os.WriteFile(p, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	selection := portalServingSelection{
+		declaredPrimary: "primary", savedPrimary: "saved",
+		writer: program("A"), pairedWriter: program("B"), previousPrimaryWriter: program("D"),
+		savedPrimaryWriter: program("H"), primaryWriter: program("N"),
+		reader: "original-reader", pairedReader: "retained-reader", primaryReader: "new-reader",
+		check: func() error { return nil },
+	}
+	original := portalServingPrimaryReader
+	t.Cleanup(func() { portalServingPrimaryReader = original })
+	for _, mismatched := range []string{"", selection.pairedReader} {
+		portalServingPrimaryReader = mismatched
+		if got, err := selection.openHistoryReader(t.Context(), selection.primaryWriter); got != "" || !errors.Is(err, errPortalServingSelection) {
+			t.Fatalf("unqualified primary fell back to %q (%v)", got, err)
+		}
+		if selection.supportsHistoryGoalField(selection.primaryReader) {
+			t.Fatal("unqualified reader advertises GoalField")
+		}
+	}
+	portalServingPrimaryReader = selection.primaryReader
+	for writer, expected := range map[string]string{
+		selection.writer: selection.reader, selection.pairedWriter: selection.pairedReader,
+		selection.previousPrimaryWriter: selection.pairedReader, selection.savedPrimaryWriter: selection.pairedReader,
+		selection.primaryWriter: selection.primaryReader,
+	} {
+		if got, err := selection.openHistoryReader(t.Context(), writer); got != expected || err != nil {
+			t.Fatalf("reader for %s = %q, %v; want %q", writer, got, err, expected)
+		}
+	}
+	for _, qualified := range []func(string) bool{selection.supportsHistoryActivity, selection.supportsHistoryNativePlain,
+		selection.supportsHistoryTimerDue, selection.supportsHistoryGoalField} {
+		if !qualified(selection.primaryReader) || qualified(selection.reader) || qualified("foreign") {
+			t.Fatal("reader capability escaped its bound path")
+		}
+	}
+}
+
+func TestPortalServingPairedWriterDirectCapabilities(t *testing.T) {
+	const n = "a411f4b9c5ded6b6ceec8785687880e85d76e45f7cff265c271720a0f58dff7e"
+	const h = "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1"
+	const d = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3"
+	layered := portalServingSelection{declaredPrimary: "N", savedPrimary: "H", previousPrimary: "D", packageRoot: "B"}
+	legacy := portalServingSelection{declaredPrimary: "H", previousPrimary: "D", packageRoot: "B"}
+	own := portalServingSelection{executable: "/N/bin/workspace-portal", useOwnWriter: true, savedPrimary: "H"}
+	for _, tc := range []struct {
+		name               string
+		selection          portalServingSelection
+		app, digest        string
+		readmission, ready bool
+		held               bool
+	}{
+		{"new current primary", layered, "N", n, true, false, false},
+		{"own-writer command", own, "/N", n, true, false, false},
+		{"saved H", layered, "H", h, true, false, false},
+		{"legacy H", legacy, "H", h, true, false, false},
+		{"original D", layered, "D", d, false, true, false},
+		{"legacy D", legacy, "D", d, false, true, false},
+		{"incumbent B", layered, "B", "", false, false, false},
+		{"missing N digest", layered, "N", "", false, false, true},
+		{"previous N digest", layered, "N", "654a07299ee2f796aa3f28791636dc40086520622fc916ef8e22f1fc1ce3ae46", false, false, true},
+		{"wrong N digest", layered, "N", strings.Repeat("0", 64), false, false, true},
+		{"H digest in N slot", layered, "N", h, false, false, true},
+		{"N digest in saved H slot", layered, "H", n, false, false, true},
+		{"N digest in Fork slot", layered, "D", n, false, false, true},
+		{"N digest outside bounded chain", legacy, "H", n, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotReadmission, gotReady, err := tc.selection.pairedWriterDirectCapabilities(tc.app, tc.digest)
+			if gotReadmission != tc.readmission || gotReady != tc.ready ||
+				tc.held && !errors.Is(err, errPortalServingSelection) || !tc.held && err != nil {
+				t.Fatalf("readmission=%t snapshot-ready=%t err=%v", gotReadmission, gotReady, err)
+			}
+		})
+	}
+}
+
+func TestPortalServingSavedPrimaryIntake(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fixture.lock")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	selection := &portalServingSelection{declaredPrimary: "N", savedPrimary: "H", previousPrimary: "D", packageRoot: "B"}
+	authority := snajpagentNewAuthority{WorkspaceName: "fixture", WorkspaceRoot: "/workspace/fixture"}
+	check := func(app string) error {
+		var intakes []pairedWriterIntake
+		for _, required := range selection.intakePackages(app) {
+			intakes = append(intakes, newPairedWriterIntake(dir, authority, "A", required))
+		}
+		release, err := lockPairedWriterIntake(path, func() error { return nil }, intakes...)
+		if release != nil {
+			release()
+		}
+		return err
+	}
+	for _, app := range []string{"N", "H", "D", "B"} {
+		intake := newPairedWriterIntake(dir, authority, "A", app)
+		if err := os.WriteFile(intake.path+".ready", []byte(intake.expected), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := check("N"); err != nil {
+		t.Fatalf("New held with all four records: %v", err)
+	}
+	for _, app := range []string{"N", "H", "D", "B"} {
+		closed := newPairedWriterIntake(dir, authority, "A", app).path + ".closed"
+		if err := os.WriteFile(closed, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := check("N"); !errors.Is(err, errPortalServingSelection) {
+			t.Fatalf("New ignored closed %s: %v", app, err)
+		}
+		if err := check("D"); (err != nil) != (app == "D" || app == "B") {
+			t.Fatalf("D Fork depended on the wrong record when %s closed: %v", app, err)
+		}
+		if err := os.Remove(closed); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPortalServingFailedDirectReaderModes(t *testing.T) {
+	originalPrimary, originalRetained := portalServingPrimaryReader, portalServingRetainedReaderSHA256
+	originalSteps, originalTiming := portalServingPrimaryReadStepsReader, portalServingPrimarySessionTimingReader
+	originalBoundWriter, originalBoundReader := portalServingBoundFailedDirectWriterSHA256, portalServingBoundFailedDirectReaderSHA256
+	t.Cleanup(func() {
+		portalServingPrimaryReader, portalServingRetainedReaderSHA256 = originalPrimary, originalRetained
+		portalServingPrimaryReadStepsReader, portalServingPrimarySessionTimingReader = originalSteps, originalTiming
+		portalServingBoundFailedDirectWriterSHA256, portalServingBoundFailedDirectReaderSHA256 = originalBoundWriter, originalBoundReader
+	})
+	const (
+		incumbent      = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562"
+		legacy         = "8948338875ff0822333c65b1e61a1d9f5ff79a45e07c395505e9f49ef02cd31f"
+		boundWriter    = "a411f4b9c5ded6b6ceec8785687880e85d76e45f7cff265c271720a0f58dff7e"
+		boundReader    = "eb5c46e609676ae1692b04283ee591ade9f91e93b161ad382031c8b0e5b6e9e0"
+		originalReader = "6924e59d074d2ebed099d1cebefb1ec69c923c5ecb2bcf39af362ac1e3dd0b3b"
+	)
+	root := t.TempDir()
+	makeLink := func(app, writer string) string {
+		t.Helper()
+		link := filepath.Join(app, "bin", "snajpagent")
+		if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(writer, link); err != nil {
+			t.Fatal(err)
+		}
+		return link
+	}
+	bApp, nApp := filepath.Join(root, "b-app"), filepath.Join(root, "n-app")
+	bWriter, nWriter := filepath.Join(root, "b-native"), filepath.Join(root, "n-native")
+	hWriter, dWriter := filepath.Join(root, "h-native"), filepath.Join(root, "d-native")
+	for _, writer := range []string{bWriter, nWriter, hWriter, dWriter} {
+		if err := os.WriteFile(writer, nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bLink := makeLink(bApp, bWriter)
+	nLink := makeLink(nApp, nWriter)
+	hApp, dApp := filepath.Join(root, "h-app"), filepath.Join(root, "d-app")
+	hLink, dLink := makeLink(hApp, hWriter), makeLink(dApp, dWriter)
+	foreignLink := makeLink(filepath.Join(root, "foreign-app"), nWriter)
+	selection := portalServingSelection{
+		reader: "/a-reader", pairedWriter: bWriter, pairedReader: "/legacy",
+		packageRoot: bApp, declaredPrimary: nApp, savedPrimary: hApp, previousPrimary: dApp,
+		primaryWriter: nWriter, primaryReader: "/bound", originalPrimaryReader: "/own", savedPrimaryWriter: hWriter, previousPrimaryWriter: dWriter,
+		check: func() error { return nil },
+	}
+	portalServingPrimaryReader, portalServingRetainedReaderSHA256 = selection.primaryReader, legacy
+	digests := map[string]string{bWriter: incumbent, "/legacy": legacy, nWriter: boundWriter, "/bound": boundReader, "/own": originalReader}
+	digest := func(path string) string { return digests[path] }
+	assertMode := func(writer, reader string, want history.FailedDirectProofMode) {
+		t.Helper()
+		if got := selection.failedDirectReaderMode(writer, reader); got != want {
+			t.Fatalf("private proof mode for %s / %s = %v, want %v", writer, reader, got, want)
+		}
+	}
+
+	portalServingBoundFailedDirectWriterSHA256, portalServingBoundFailedDirectReaderSHA256 = "", ""
+	selection.loadFailedDirectReaders(digest)
+	assertMode(bWriter, "/legacy", history.FailedDirectLegacy)
+	assertMode(nWriter, "/bound", 0)
+	portalServingBoundFailedDirectWriterSHA256 = boundWriter
+	selection.loadFailedDirectReaders(digest)
+	assertMode(nWriter, "/bound", 0) // Both digest bindings are required.
+
+	portalServingBoundFailedDirectReaderSHA256 = boundReader
+	selection.loadFailedDirectReaders(digest)
+	assertMode(nWriter, "/bound", history.FailedDirectBound)
+	for _, flags := range []struct{ steps, timing string }{
+		{}, {steps: "/bound"}, {timing: "/bound"}, {steps: "/bound", timing: "/bound"},
+	} {
+		portalServingPrimaryReadStepsReader, portalServingPrimarySessionTimingReader = flags.steps, flags.timing
+		if err := selection.checkPrimaryHistoryReader(digest); err != nil ||
+			selection.supportsHistoryReadSteps("/bound") != (flags.steps != "") ||
+			selection.supportsHistorySessionTiming("/bound") != (flags.timing != "") ||
+			selection.supportsHistoryReadSteps("/own") || selection.supportsHistorySessionTiming("/own") {
+			t.Fatalf("wrong viewer primary flags %+v: %v", flags, err)
+		}
+	}
+	portalServingPrimaryReadStepsReader = "/legacy"
+	if err := selection.checkPrimaryHistoryReader(digest); !errors.Is(err, errPortalServingSelection) {
+		t.Fatalf("crossed primary opt-in was admitted: %v", err)
+	}
+	portalServingPrimaryReadStepsReader, portalServingPrimarySessionTimingReader = "", ""
+	digests["/own"] = boundReader
+	selection.loadFailedDirectReaders(digest)
+	assertMode(nWriter, "/bound", 0)
+	digests["/own"] = originalReader
+	selection.loadFailedDirectReaders(digest)
+	for _, route := range []struct {
+		link, reader string
+		mode         history.FailedDirectProofMode
+	}{
+		{bLink, selection.pairedReader, history.FailedDirectLegacy},
+		{nLink, selection.primaryReader, history.FailedDirectBound},
+	} {
+		// The idle journal snapshot preserves this receipt-derived app path.
+		reader, err := selection.openHistoryReader(t.Context(), route.link)
+		if err != nil || reader != route.reader {
+			t.Fatalf("ordinary reader selection = %q, %v", reader, err)
+		}
+		assertMode(route.link, reader, route.mode)
+	}
+	for _, retainedLink := range []string{hLink, dLink} {
+		reader, err := selection.openHistoryReader(t.Context(), retainedLink)
+		if err != nil || reader != selection.pairedReader {
+			t.Fatalf("retained History route for %s = %q, %v", retainedLink, reader, err)
+		}
+		assertMode(retainedLink, selection.legacyFailedDirectReader, 0)
+		assertMode(retainedLink, selection.boundFailedDirectReader, 0)
+	}
+	for _, entry := range [][2]string{
+		{nLink, "/legacy"}, {bLink, "/bound"},
+		{bLink, "/a-reader"}, {"", "/bound"}, {nLink, ""},
+		{foreignLink, "/bound"}, {filepath.Join(root, "missing"), "/legacy"},
+	} {
+		assertMode(entry[0], entry[1], 0)
+	}
+	digests["/bound"] = "17234aea7803c1bd8faf31fd2ca442ee09d608254e8e2499e341548d9c825e94"
+	selection.loadFailedDirectReaders(digest)
+	assertMode(nWriter, "/bound", 0)
+	digests["/bound"] = boundReader
+	digests[nWriter] = "654a07299ee2f796aa3f28791636dc40086520622fc916ef8e22f1fc1ce3ae46"
+	selection.loadFailedDirectReaders(digest)
+	assertMode(nLink, "/bound", 0)
+	digests[nWriter] = boundWriter
+
+	// A crossed or uncorrected reader can be declared for other purposes,
+	// but it never earns the legacy proof form.
+	digests["/legacy"] = strings.Repeat("e", 64)
+	selection.loadFailedDirectReaders(digest)
+	assertMode(bLink, "/legacy", 0)
+	digests["/legacy"] = legacy
+	selection.loadFailedDirectReaders(digest)
+
+	for _, crossed := range []struct {
+		link, target string
+	}{
+		{bLink, nWriter},
+		{nLink, bWriter},
+	} {
+		if err := os.Remove(crossed.link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(crossed.target, crossed.link); err != nil {
+			t.Fatal(err)
+		}
+		assertMode(crossed.link, "/legacy", 0)
+		assertMode(crossed.link, "/bound", 0)
+	}
+	if err := os.Remove(nWriter); err != nil {
+		t.Fatal(err)
+	}
+	assertMode(bLink, "/bound", 0)   // Dangling receipt path.
+	assertMode(nWriter, "/bound", 0) // Missing canonical path.
 }

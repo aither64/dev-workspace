@@ -128,6 +128,7 @@ func readSnajpagentOrdinaryAdmission(ctx context.Context, lead *snajpagentHistor
 				if plain {
 					admission.ProofInput = snajpagentOrdinaryFailedDirect{
 						Sequence: receipt.Sequence, Predecessor: history.Watermark(request.Watermark), WireSHA256: request.TextSHA256,
+						RequestID: request.RequestID, InstanceID: request.Owner.InstanceID,
 					}
 				}
 			}

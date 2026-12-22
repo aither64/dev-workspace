@@ -83,6 +83,52 @@ func TestSnajpagentWriterClaimsDirectoryLease(t *testing.T) {
 	}
 }
 
+func TestSnajpagentWriterClaimsAcquisitionLifetime(t *testing.T) {
+	f := newDeliveryClaimFixture(t, true)
+	ctx := t.Context()
+	err := f.withProvisionedManagedStore(ctx, unix.LOCK_SH, true, nil, func(_ *os.File, store snajpagentDeliveryStore) error {
+		s := f.server
+		held, cancelHeld := context.WithCancel(ctx)
+		defer cancelHeld()
+		wait, cancelWait := context.WithCancel(held)
+		defer cancelWait()
+		check, release, err := s.lockSnajpagentWriterClaimsWithWait(held, wait, store, unix.LOCK_EX)
+		if err != nil {
+			return err
+		}
+		defer release()
+		cancelWait()
+		if err := check(); err != nil {
+			return fmt.Errorf("acquisition cancellation affected the held lease: %w", err)
+		}
+		if err := probeSnajpagentClaimsExclusive(s); !errors.Is(err, unix.EWOULDBLOCK) {
+			return fmt.Errorf("acquisition cancellation released exclusion: %v", err)
+		}
+		directory := filepath.Dir(inputdelivery.ManagedPath(s.config.UserStateRoot, s.config.Workspace))
+		if err := os.Chmod(directory, 0750); err != nil {
+			return err
+		}
+		modeErr := check()
+		if err := os.Chmod(directory, 0700); err != nil {
+			return err
+		}
+		if !errors.Is(modeErr, sessionlaunch.ErrHeld) {
+			return fmt.Errorf("held lease skipped the directory mode check: %v", modeErr)
+		}
+		cancelHeld()
+		if err := check(); !errors.Is(err, context.Canceled) {
+			return fmt.Errorf("held lease ignored request cancellation: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := probeSnajpagentClaimsExclusive(f.server); err != nil {
+		t.Fatalf("release leaked the writer slot: %v", err)
+	}
+}
+
 func (f deliveryClaimFixture) reciprocalLead(ctx context.Context) (sessionlaunch.LeadCustody, error) {
 	config, ref := f.server.config, f.claim.Recipient
 	scope := SnajpagentReceiptScope{

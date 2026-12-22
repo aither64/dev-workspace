@@ -394,6 +394,21 @@ func TestSnajpagentOrdinaryHistoryOfferSkipsCompletedIdleCuts(t *testing.T) {
 	if proofChecks != 4 {
 		t.Fatalf("four ambiguous Newest reads reached terminal proof %d times", proofChecks)
 	}
+
+	installed.PairedWriter = &SnajpagentPairedWriter{PackageRoot: t.TempDir()}
+	lead.custody.Spec.Descriptor.AppStorePath = installed.PairedWriter.PackageRoot
+	if server.snajpagentOrdinarySendScope(lead) {
+		t.Fatal("the current primary gained retained ordinary Send scope")
+	}
+	installed.FailedDirectReaderMode = func(string, string) history.FailedDirectProofMode {
+		t.Error("ordinary Send tried to use the primary's private lookup")
+		return history.FailedDirectBound
+	}
+	offer(state, &timing, &page)
+	op := &snajpagentWebDirect{server: server, grant: grant, lead: lead}
+	if _, err := op.proveOrdinary(ctx, snajpagentDirectPin{journal: new(ownerlaunch.JournalPin)}, nil); !errors.Is(err, sessionlaunch.ErrHeld) || proofChecks != 4 {
+		t.Fatalf("primary gained ordinary POST admission or offer: %v, %d checks", err, proofChecks)
+	}
 }
 
 func TestSnajpagentOrdinaryHistoryOfferHeaders(t *testing.T) {
@@ -423,5 +438,35 @@ func TestSnajpagentOrdinaryHistoryOfferHeaders(t *testing.T) {
 			!afterWrite && (err != nil || w.Header().Get(snajpagentSendFrontierHeader) != "" || w.Header().Get(snajpagentOrdinarySendHeader) != "") {
 			t.Fatalf("ordinary action authority loss after write=%t: %v", afterWrite, err)
 		}
+	}
+}
+
+func TestSnajpagentFailedDirectMatchesIndependentClaim(t *testing.T) {
+	session := strings.Repeat("a", 32)
+	input := snajpagentOrdinaryFailedDirect{Sequence: 7,
+		Predecessor: history.Watermark{Sequence: 6, End: 640, SHA256: strings.Repeat("d", 64)},
+		WireSHA256:  strings.Repeat("e", 64), RequestID: strings.Repeat("b", 32), InstanceID: strings.Repeat("c", 32)}
+	claim := inputdelivery.ManagedClaim{SessionID: session, RequestID: input.RequestID, InstanceID: input.InstanceID}
+	prior := snajpagentPublicInput{claim: claim, predecessor: inputdelivery.ManagedFrontier(input.Predecessor), textSHA256: input.WireSHA256}
+	if !prior.matchesFailedDirect(session, input) {
+		t.Fatal("exact saved Direct and inventory disagree")
+	}
+	for name, change := range map[string]func(*snajpagentPublicInput){
+		"crossed request":  func(row *snajpagentPublicInput) { row.claim.RequestID = strings.Repeat("3", 32) },
+		"crossed producer": func(row *snajpagentPublicInput) { row.claim.InstanceID = strings.Repeat("4", 32) },
+		"crossed session":  func(row *snajpagentPublicInput) { row.claim.SessionID = strings.Repeat("5", 32) },
+		"crossed frontier": func(row *snajpagentPublicInput) { row.predecessor.End++ },
+		"crossed wire":     func(row *snajpagentPublicInput) { row.textSHA256 = strings.Repeat("6", 64) },
+		"steering":         func(row *snajpagentPublicInput) { row.steerTurn = strings.Repeat("7", 32) },
+		"attached":         func(row *snajpagentPublicInput) { row.privateSHA256 = strings.Repeat("8", 64) },
+		"ordinary":         func(row *snajpagentPublicInput) { row.ordinary = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			crossed := prior
+			change(&crossed)
+			if crossed.matchesFailedDirect(session, input) {
+				t.Fatal("changed independent inventory qualified the failed Direct")
+			}
+		})
 	}
 }
