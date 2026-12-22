@@ -862,6 +862,11 @@ func teamPresetCommand(args []string) error {
 	model := flags.String("model", "", "explicit lead Codex model")
 	effort := flags.String("effort", "", "explicit lead reasoning effort")
 	socket := flags.String("socket", "", "Codex App Server Unix socket for lead override validation")
+	var paired serveOptions
+	flags.StringVar(&paired.unixSocket, "paired-daybreak-portal-socket", "", "selected viewer socket")
+	flags.StringVar(&paired.workspaceName, "workspace-name", "", "selected workspace name")
+	flags.StringVar(&paired.hostProfile, "host-profile", "", "selected runtime profile")
+	flags.StringVar(&paired.servingLinksHome, "serving-links-home", "", "installed serving links home")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -873,6 +878,10 @@ func teamPresetCommand(args []string) error {
 	}
 	if (*model != "" || *daybreak) && !canonicalAbsolutePath(*socket) {
 		return errors.New("team-preset model validation requires --socket")
+	}
+	pairedDaybreak := paired.unixSocket != "" || paired.workspaceName != "" || paired.hostProfile != "" || paired.servingLinksHome != ""
+	if pairedDaybreak && !*daybreak {
+		return errPairedCodexDaybreak
 	}
 	installed, err := agentteams.LoadInstalled(*packageRoot)
 	if err != nil {
@@ -890,14 +899,32 @@ func teamPresetCommand(args []string) error {
 		defer client.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		policyRoot := *packageRoot
+		var verify func(context.Context) error
+		if pairedDaybreak {
+			paired.workspace, paired.packageRoot = *workspace, *packageRoot
+			root, check, err := bindPairedCodexDaybreak(ctx, paired)
+			if err != nil {
+				return err
+			}
+			policyRoot, verify = root, check
+		}
 		effectiveProvider, models, err := client.ModelsForDirectoryWithProvider(ctx, "", *packageRoot, *provider)
 		if err != nil {
 			return fmt.Errorf("load live Codex models: %w", err)
 		}
+		blue := false
 		if *daybreak && effectiveProvider == "openai" {
-			daybreakModel, err := teamruntime.LoadDaybreakStartingPreset(*packageRoot)
+			policy, err := teamruntime.LoadDaybreakStartingPolicy(policyRoot)
 			if err != nil {
 				return err
+			}
+			if pairedDaybreak && !policy.OffersBlue() {
+				return errPairedCodexDaybreak
+			}
+			daybreakModel := policy.Model
+			if policy.OffersBlue() {
+				daybreakModel = teamruntime.DaybreakBluePreset
 			}
 			if daybreakModel != "" {
 				catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
@@ -909,12 +936,16 @@ func teamPresetCommand(args []string) error {
 					return err
 				}
 				if subscription.Kind == "subscription" {
+					blue = daybreakModel == teamruntime.DaybreakBluePreset
 					preset, err = teamruntime.ProjectDaybreakPreset(preset, daybreakModel)
 					if err != nil {
 						return err
 					}
 				}
 			}
+		}
+		if pairedDaybreak && !blue {
+			return errPairedCodexDaybreak
 		}
 		if *model != "" {
 			settings, err := workspacecodex.ResolveNewThreadSettings(models, codex.ThreadSettings{
@@ -926,9 +957,16 @@ func teamPresetCommand(args []string) error {
 			preset.LeadModel, preset.LeadEffort = settings.Model, settings.ReasoningEffort
 		}
 		if *daybreak {
-			if err := teamruntime.ValidateDaybreakWorkers(models, codex.ThreadSettings{Model: preset.LeadModel, ReasoningEffort: preset.LeadEffort}, preset.Members); err != nil {
+			validate := teamruntime.ValidateDaybreakWorkers
+			if blue {
+				validate = teamruntime.ValidateDaybreakBlueWorkers
+			}
+			if err := validate(models, codex.ThreadSettings{Model: preset.LeadModel, ReasoningEffort: preset.LeadEffort}, preset.Members); err != nil {
 				return err
 			}
+		}
+		if verify != nil && verify(ctx) != nil {
+			return errPairedCodexDaybreak
 		}
 	}
 	if err := preset.ValidateCreationSize(); err != nil {
@@ -1072,6 +1110,20 @@ func serve(args []string) error {
 		return err
 	}
 	options.serving = selection
+	var codexDaybreakPolicyRoot string
+	var codexDaybreakViewerCLI func() string
+	if selection != nil {
+		// In nested pairing, selection.packageRoot may name the incumbent.
+		codexDaybreakPolicyRoot = filepath.Dir(filepath.Dir(selection.executable))
+		if selection.declaredPrimary != "" && selection.freshManagedNew {
+			codexDaybreakViewerCLI = func() string {
+				if selection.check() != nil {
+					return ""
+				}
+				return filepath.Join(codexDaybreakPolicyRoot, "bin", "dev-session")
+			}
+		}
+	}
 	piProviderConfig, piProviderError := loadServePiProviderConfiguration(options.packageRoot)
 	logger := log.New(os.Stderr, "workspace-portal: ", log.LstdFlags|log.LUTC)
 	stopContext, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -1202,6 +1254,7 @@ func serve(args []string) error {
 		PiHostStateRoot: options.piHostStateRoot,
 		RecoverSessions: true,
 		PackageRoot:     options.packageRoot, WorkspaceName: options.workspaceName, RegistrationMarker: options.registrationMarker,
+		CodexDaybreakPolicyRoot: codexDaybreakPolicyRoot, CodexDaybreakViewerCLI: codexDaybreakViewerCLI,
 		CodexSocket: options.codexSocket, CodexVersion: options.codexVersion,
 		NamingSocket: namingSocket, NamingModelCatalogFile: namingCatalog,
 		ClusterProviders: options.clusterProviders,

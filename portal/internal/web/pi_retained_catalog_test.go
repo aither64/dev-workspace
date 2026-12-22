@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 type piCatalogInitialFixture struct {
@@ -378,6 +379,124 @@ func TestPiDirectPackagePreflightDaybreakPreparation(t *testing.T) {
 	}
 	if _, err := inspect(); err == nil || !strings.Contains(err.Error(), "saved Daybreak starting preset") {
 		t.Fatalf("target without the saved marker was accepted: %v", err)
+	}
+	t.Run("paired-mixed-inventory", func(t *testing.T) {
+		assertPairedCodexPreparationInventory(t, s, source, want)
+	})
+}
+
+func assertPairedCodexPreparationInventory(t *testing.T, s *Server, source string, want []PiPreparationReference) {
+	t.Helper()
+	viewer := t.TempDir()
+	path := filepath.Join(viewer, "share/dev-workspace/daybreak-starting-preset.json")
+	makeCodex := func(number int, team, marker string) sessionPreparation {
+		t.Helper()
+		record := fixturePreparation(t, s, number, "paused")
+		input := record.Snapshot.Input
+		input.Provider, input.Daybreak, input.DaybreakPreset = "openai", true, marker
+		catalog := creationSettingsTestTeams().Catalog
+		input.Team, input.Catalog = preparationValue{true, team}, preparationValue{true, catalog.CatalogDigest}
+		preset, err := teamruntime.FindCatalogPreset(*catalog, team)
+		if err != nil {
+			t.Fatal(err)
+		}
+		preset.LeadModel = "gpt-6.2-sol"
+		for i := range preset.Members {
+			preset.Members[i].Model = "gpt-6.3-astra"
+		}
+		preset, err = teamruntime.ProjectDaybreakPreset(preset, marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if team == "solo" {
+			input.Model, input.Effort = preparationValue{true, preset.LeadModel}, preparationValue{true, preset.LeadEffort}
+		}
+		record.Snapshot.Input, record.Snapshot.Preset = input, &preset
+		record.InputDigest = versionedPreparationDigest(input, record.InputVersion)
+		record.SnapshotDigest = preparationDigest(record.Snapshot)
+		return record
+	}
+	state, workspace, foreign := s.config.UserStateRoot, s.config.Workspace, t.TempDir()
+	save := func(record sessionPreparation) string {
+		t.Helper()
+		if err := validatePreparation(record, record.Workspace); err != nil {
+			t.Fatal(err)
+		}
+		body, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		destination := filepath.Join(userstate.WorkspaceDirectory(state, "portal", record.Workspace), "session-preparations", record.RequestID+".json")
+		writeDaybreakFixture(t, destination, string(body), 0600)
+		return destination
+	}
+	legacy := save(makeCodex(922, "lead_reviewed", "gpt-6-sol"))
+	mixed := save(makeCodex(923, "lead_reviewed", teamruntime.DaybreakBluePreset))
+	soloRecord := makeCodex(924, "solo", teamruntime.DaybreakBluePreset)
+	solo := save(soloRecord)
+	piPath := s.preparationPath(want[0].RequestID, false)
+	before := map[string][]byte{}
+	for _, file := range []string{legacy, mixed, solo, piPath} {
+		var err error
+		before[file], err = os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	inspect := func(marker string) ([]PiPreparationReference, error) {
+		t.Helper()
+		writeDaybreakFixture(t, path, marker, 0600)
+		policy, err := teamruntime.LoadDaybreakStartingPolicy(viewer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := PiDirectPackagePreflight{Source: source, Target: source,
+			PairedCodexPolicy: &PairedCodexPreparationPolicy{Workspace: workspace, Policy: policy}}
+		return check.InspectPreparations(t.Context(), state, []string{workspace, foreign})
+	}
+	withdraw := strings.Replace(bluePresetMarker, "true", "false", 1)
+	for _, marker := range []string{bluePresetMarker, withdraw} {
+		if got, err := inspect(marker); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("mixed pending inventory = %v, %v", got, err)
+		}
+	}
+	ordinary := PiDirectPackagePreflight{Source: source, Target: viewer}
+	if _, err := ordinary.InspectPreparations(t.Context(), state, []string{workspace}); err == nil || !strings.Contains(err.Error(), "retained Pi subscription") {
+		t.Fatalf("using the viewer for both backends must fail Pi compatibility: %v", err)
+	}
+	scoped := soloRecord
+	scoped.Workspace = foreign
+	foreignPath := save(scoped)
+	if _, err := inspect(withdraw); err == nil || !strings.Contains(err.Error(), "saved Daybreak starting preset") {
+		t.Fatalf("paired policy was applied to another registered workspace: %v", err)
+	}
+	if err := os.Remove(foreignPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inspect(strings.Replace(withdraw, "gpt-6-sol", "other-legacy-model", 1)); err == nil || !strings.Contains(err.Error(), "original Daybreak starting model") {
+		t.Fatalf("legacy model drift was accepted: %v", err)
+	}
+	writeDaybreakFixture(t, filepath.Join(source, piruntime.InstalledDirectModelsPath), "incompatible Pi catalog", 0600)
+	if _, err := inspect(withdraw); err == nil || !strings.Contains(err.Error(), "retained Pi subscription") {
+		t.Fatalf("incompatible Pi accepted by paired inventory: %v", err)
+	}
+	for file, want := range before {
+		if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("preflight changed preparation bytes: %v", err)
+		}
+	}
+	for _, file := range []string{legacy, mixed, piPath} {
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const schemaOne = `{"schema":1,"model":"gpt-6-sol"}` + "\n"
+	if _, err := inspect(schemaOne); err == nil || !strings.Contains(err.Error(), "saved Daybreak starting preset") {
+		t.Fatalf("schema-1 viewer accepted sole explicit-lead Blue Solo: %v", err)
+	}
+	ordinary.Target = source
+	if _, err := ordinary.InspectPreparations(t.Context(), state, []string{workspace}); err == nil || !strings.Contains(err.Error(), "saved Daybreak starting preset") {
+		t.Fatalf("ordinary schema-1 target accepted sole explicit-lead Blue Solo: %v", err)
 	}
 }
 

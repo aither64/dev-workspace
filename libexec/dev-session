@@ -26,6 +26,7 @@ require_relative 'workspace-tracking-summaries'
 require_relative 'workspace-source-checkout'
 require_relative 'workspace-session-services'
 require_relative 'workspace-session-backends'
+require_relative 'workspace-start-options'
 
 module DevSession
   SAFE_PART = /\A[A-Za-z0-9][A-Za-z0-9_-]*\z/
@@ -1389,7 +1390,8 @@ module DevSession
 	  team_preset: nil,
       expected_source: nil,
       expected_source_thread: nil,
-      expected_source_identity: nil
+      expected_source_identity: nil,
+      paired_codex_daybreak: nil
     )
       if required_provider && (required_provider != 'openai' || provider || !daybreak || !creation_receipt_id || !creation_evidence)
         raise Error, 'invalid inherited Daybreak provider requirement'
@@ -1495,7 +1497,7 @@ module DevSession
 		elsif journal_exists && (team || direct_team)
 		  raise Error, 'agent team selection does not match the existing session creation'
 		elsif team
-		  direct_team = resolve_current_direct_team!(team, model:, effort:, provider:, daybreak:)
+		  direct_team = resolve_current_direct_team!(team, model:, effort:, provider:, daybreak:, paired_codex_daybreak:)
 		  model = direct_team.fetch('leadModel')
 		  effort = direct_team.fetch('leadEffort')
 		end
@@ -7613,7 +7615,7 @@ module DevSession
 	# returned object is a complete snapshot, not a capability token: creation
 	# journals retain it verbatim so later package changes cannot alter staff,
 	# addresses, lead settings, or specialist settings during recovery.
-	def resolve_current_direct_team!(team, model: nil, effort: nil, provider: nil, daybreak: false)
+	def resolve_current_direct_team!(team, model: nil, effort: nil, provider: nil, daybreak: false, paired_codex_daybreak: nil)
 	  unless team.is_a?(String) && team.match?(SAFE_PART) && @portal_command && !@portal_command.empty?
 		raise Error, 'direct team selection requires the installed workspace portal'
 	  end
@@ -7630,6 +7632,13 @@ module DevSession
 		command.concat(['--model', model, '--effort', effort])
 	  end
       command.concat(['--socket', @codex_socket]) if (model || daybreak) && @codex_socket
+      if paired_codex_daybreak
+        viewer_socket, host_home = paired_codex_daybreak
+        command[0, @portal_command.length] = [File.expand_path('../../bin/workspace-portal', __dir__)]
+        command.concat(['--paired-daybreak-portal-socket', viewer_socket,
+                        '--workspace-name', @env.fetch('DEV_WORKSPACE_NAME'),
+                        '--host-profile', @host_profile, '--serving-links-home', host_home])
+      end
 	  stdout, _stderr, _status = @command_runner.capture(command)
 	  preset = JSON.parse(stdout)
 	  raise Error, 'workspace-portal returned an invalid direct team preset' unless valid_direct_team_preset?(preset)
@@ -14182,6 +14191,10 @@ module DevSession
         when /\A--portal-command=(.+)\z/
           @portal_command = Regexp.last_match(1)
           @argv.shift
+        when '--paired-codex-daybreak'
+          @argv.shift
+          @paired_codex_daybreak = @argv.shift(2)
+          raise Error, 'missing Daybreak Blue viewer selection' unless @paired_codex_daybreak.length == 2
         when '--portal-base-url'
           @argv.shift
           @portal_url = @argv.shift || raise(Error, '--portal-base-url requires URL')
@@ -14247,18 +14260,6 @@ module DevSession
       @cluster_providers[provider_id] = path
     end
 
-    def parse_creation_receipt_options(parser, opts)
-      parser.on('--automatic-goals BOOLEAN') do |value|
-        raise Error, 'automatic goal preference must be true or false' unless %w[true false].include?(value)
-        opts[:automatic_goals] = value == 'true'
-      end
-      parser.on('--creation-receipt-id ID') { |value| opts[:creation_receipt_id] = value }
-      parser.on('--creation-evidence FILE') { |value| opts[:creation_evidence] = value }
-      parser.on('--expected-source SLUG') { |value| opts[:expected_source] = value }
-      parser.on('--expected-source-thread ID') { |value| opts[:expected_source_thread] = value }
-      parser.on('--expected-source-identity ID') { |value| opts[:expected_source_identity] = value }
-    end
-
     def run_start
       opts = {
         as_is: false,
@@ -14274,35 +14275,7 @@ module DevSession
         team_binding: nil,
         goal_text: nil
       }
-      parser = OptionParser.new do |parser_opts|
-        parse_creation_receipt_options(parser_opts, opts)
-        parser_opts.on('--backend KIND') { |value| opts[:backend] = value }
-        parser_opts.on('--creation-phase PHASE') { |value| opts[:creation_phase] = value }
-        parser_opts.on('--creation-attempt ATTEMPT', Integer) { |value| opts[:creation_attempt] = value }
-        parser_opts.on('--session-incarnation ID') { |value| opts[:session_incarnation] = value }
-        parser_opts.on('--binding-revision REVISION', Integer) { |value| opts[:binding_revision] = value }
-        parser_opts.on('--execution-generation ID') { |value| opts[:execution_generation] = value }
-        parser_opts.on('--daybreak') { opts[:daybreak] = true }
-        parser_opts.on('--sensitive') { opts[:sensitive] = true }
-        parser_opts.on('--as-is') { opts[:as_is] = true }
-        parser_opts.on('--new') { opts[:new] = true }
-        parser_opts.on('--attach') { opts[:attach] = true }
-        parser_opts.on('--no-attach') { opts[:attach] = false }
-        parser_opts.on('--no-codex') { opts[:run_codex] = false }
-        parser_opts.on('--goal-file FILE') { |value| opts[:goal_file] = value }
-        parser_opts.on('--json') { opts[:json] = true }
-        parser_opts.on('--exclusive') { opts[:exclusive] = true }
-        parser_opts.on('--model MODEL') { |value| opts[:model] = value }
-        parser_opts.on('--effort EFFORT') { |value| opts[:effort] = value }
-        parser_opts.on('--provider PROVIDER') { |value| opts[:provider] = value }
-        parser_opts.on('--require-inherited-provider PROVIDER') { |value| opts[:required_provider] = value }
-		parser_opts.on('--team TEAM') { |value| opts[:team] = value }
-		parser_opts.on('--team-binding TOKEN') { |value| opts[:team_binding] = value }
-		# Browser creation passes its accepted immutable snapshot through this
-		# private transport. Normal terminal callers use --team, which resolves
-		# the installed catalog once before any creation effect.
-		parser_opts.on('--team-preset FILE') { |value| opts[:team_preset] = value }
-      end
+      parser = WorkspaceStartOptions.configure(OptionParser.new, opts, Error)
       parser.parse!(@argv)
       require_arity!(1, @argv, 'start')
 
@@ -14336,6 +14309,13 @@ module DevSession
         opts[:goal_text] = request
       end
 
+      if @paired_codex_daybreak
+        unless @transition_lock && @expected_host_generation && @expected_host_profile_token &&
+               opts[:run_codex] && opts[:daybreak] && opts[:team]
+          raise Error, 'Daybreak Blue requires the selected viewer for this workspace'
+        end
+        opts[:paired_codex_daybreak] = @paired_codex_daybreak
+      end
       runner.start(input, **opts)
     end
 
@@ -14528,7 +14508,7 @@ module DevSession
     def run_fork
       opts = { as_is: false, json: false, model: nil, effort: nil }
       parser = OptionParser.new do |parser_opts|
-        parse_creation_receipt_options(parser_opts, opts)
+        WorkspaceStartOptions.add_creation_receipt_options(parser_opts, opts, Error)
         parser_opts.on('--member ADDRESS') { |value| opts[:member] = value }
         parser_opts.on('--sensitive') { opts[:sensitive] = true }
         parser_opts.on('--as-is') { opts[:as_is] = true }
