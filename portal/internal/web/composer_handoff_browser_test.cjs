@@ -17,7 +17,7 @@ const digest = text => createHash("sha256").update(text).digest("hex");
       let entries = [], holdReads = false, holdAck = true, ackCount = 0, interruptCount = 0, queueCount = 0;
       let lost = false, validationRefusal = null, phase = "startup", transientRefusals = 0;
       let threadReads = 0, threadResponses = 0, streamHints = 0, lastTranscript = null;
-      const acknowledged = new Map();
+      const acknowledged = new Map(), failedAcknowledgements = new Map();
       let lateLookupReply = false;
       let threadStatus = "active", denyHistory = false;
       const nativeQueue = [];
@@ -92,8 +92,11 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         }
         if (operation === "message-ack") {
           ackCount++;
-          if (holdAck) return json({error: "Fixture acknowledgment unavailable"}, 503);
           const attempts = route.request().postDataJSON().acknowledgements;
+          if (holdAck) {
+            for (const {clientUserMessageId, digest} of attempts) failedAcknowledgements.set(clientUserMessageId, digest);
+            return json({error: "Fixture acknowledgment unavailable"}, 503);
+          }
           for (const {clientUserMessageId, digest} of attempts) acknowledged.set(clientUserMessageId, digest);
           return json({acknowledgedClientUserMessageIds: attempts.map(row => row.clientUserMessageId)});
         }
@@ -380,6 +383,10 @@ const digest = text => createHash("sha256").update(text).digest("hex");
           await expectModes(sameChat.first(), [modeWords[0]]);
           await expectModes(queuedChat, ["Requested · Send", modeWords[1]]);
           assert.deepEqual(await page.evaluate(() => window.fixtureModeRemovals), [], "equivalent Newest does not flash before acknowledgment");
+          await expect.poll(() => [failedAcknowledgements.get(steerID), failedAcknowledgements.get(queuedID)])
+            .toEqual([digest(identical), digest(queuedMessage)]);
+          await expect.poll(async () => (await stored()).filter(attempt => [steerID, queuedID].includes(attempt.id)).length)
+            .toBe(2);
           holdAck = false;
           await refreshWithMarker(1);
           await expect.poll(() => [acknowledged.get(steerID), acknowledged.get(queuedID)])

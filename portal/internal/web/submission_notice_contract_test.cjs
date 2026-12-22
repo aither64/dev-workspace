@@ -32,6 +32,7 @@ function fixture(options = {}) {
     client:{message:async()=>({steered:false}), acknowledgeMessages:async batch=>({acknowledgedClientUserMessageIds:batch.map(x=>x.clientUserMessageId)})},
   });
   vm.runInContext([
+    section('  const codexRequestedMode =', '  const protectedEventMode ='),
     section('  let piDispatchRevision =', '  let bindMessageComposer ='),
     section('  const isCodexLookupOnly =', '  const isPendingPiSend ='),
     section('  let codexReceiptCheck =', '  let deliveryRetries ='),
@@ -40,6 +41,7 @@ function fixture(options = {}) {
     section('  const markMessageOutcomeUnknown =', '  const recoverPlanAttempts ='),
     section('  const messageDispatchStorageKey =', '  // This tab owns dispatch order'),
     section('  const acknowledgeTranscriptMessages =', '  const renderPlanActions ='),
+    section('  const transcriptNodeEntries =', '  const transcriptContent ='),
     section('  const observePageReceipts =', '  const renderThread ='),
     'globalThis.test = {showSubmissionFailure, clearSubmissionFailure, submissionIdentity, beginSubmission, acceptMessageReceipt, retryMessageReceipt, resendMessageReceipt, observePageReceipts, acknowledgeTranscriptMessages};',
   ].join("\n"), context);
@@ -49,7 +51,7 @@ function fixture(options = {}) {
   const fail = () => context.test.showSubmissionFailure(new Error("Delivery could not be confirmed."), identity);
   const entry = {kind:"userMessage",clientUserMessageId:attempt.id,text:"Canonical envelope",displayText:attempt.message,attachments:[{id:"original-upload"}],clientUserMessageDigest:createHash("sha256").update("Canonical envelope").digest("hex")};
   const observe = async (entries = [entry]) => {
-    context.transcriptEntries=entries; context.test.observePageReceipts(entries,"thread");
+    context.transcriptEntries=entries; context.test.observePageReceipts(entries,"thread",entries);
     await observation; await tick(); await tick();
   };
   return {context,status,records,pendingMessages,form,uploads,attempt,identity,fail,observe,ackResults};
@@ -66,6 +68,7 @@ function fixture(options = {}) {
   await f.context.test.retryMessageReceipt(f.attempt.id);
   assert(f.status.hidden); assert.equal(f.status.textContent,"");
   assert.equal(f.records.get(f.attempt.id).state,"accepted");
+  assert.equal(f.records.get(f.attempt.id).confirmedMode, undefined, "an older reply cannot prove a mode");
   assert.equal(JSON.stringify(calls),JSON.stringify([[f.attempt.message,f.attempt.id,true,f.attempt.attachmentIds]]));
   assert.equal(f.form.elements.message.value,"New draft"); assert.deepEqual(f.uploads.values,["new-upload"]);
 
@@ -85,6 +88,30 @@ function fixture(options = {}) {
   // eventual acknowledgement retains a newer draft and different uploads.
   f=fixture(); f.fail(); await f.observe();
   assert(f.status.hidden); assert(!f.records.has(f.attempt.id));
+  assert.equal(f.form.elements.message.value,"New draft"); assert.deepEqual(f.uploads.values,["new-upload"]);
+
+  // Typed acceptance and matching History clear the old warning even when ACK
+  // confirms nothing. Keep the receipt and its mode until the exact ACK.
+  f=fixture({directACK:true}); f.fail();
+  const typed = {...f.attempt, requestedMode:"send"};
+  f.context.test.acceptMessageReceipt(typed, {clientUserMessageId:typed.id, turnId:"turn-1", steered:true});
+  const batches = [];
+  f.context.client.acknowledgeMessages = async batch => {
+    batches.push(Array.from(batch, row => ({...row})));
+    return {acknowledgedClientUserMessageIds:batches.length === 1 ? [] : [typed.id]};
+  };
+  await f.observe();
+  assert(f.status.hidden);
+  const observed = f.records.get(typed.id);
+  assert.equal(observed.state,"observed");
+  assert.equal(observed.requestedMode,"send");
+  assert.equal(observed.confirmedMode,"steer");
+  assert.equal(f.ackResults.at(-1)?.retry,true);
+  f.context.test.acknowledgeTranscriptMessages(); await tick(); await tick();
+  const expectedACK = [{clientUserMessageId:typed.id, digest:createHash("sha256").update("Canonical envelope").digest("hex")}];
+  assert.deepEqual(batches,[expectedACK,expectedACK]);
+  assert(!f.records.has(typed.id));
+  assert(f.status.hidden);
   assert.equal(f.form.elements.message.value,"New draft"); assert.deepEqual(f.uploads.values,["new-upload"]);
 
   // Observation or acceptance before a lost retry response keeps precedence.

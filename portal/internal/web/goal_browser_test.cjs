@@ -379,7 +379,8 @@ test("thread replacement retires goals until explicit page reload restores the n
   const app = fs.readFileSync(path.join(__dirname, "static/app.js"), "utf8");
   let releaseGoal, goalSignal, releasePolicy, policyReads = 0, reloads = 0, writes = 0, imageResets = 0, receiptChecksCleared = 0;
   let readingPositionCanceled = 0;
-  const context = {goalPageInvalid: false, currentThreadId: "thread-1", piBackend: false, stopNotice: null,
+  const context = {goalPageInvalid: false, currentThreadId: "thread-1", codexBackend: true, piBackend: false, stopNotice: null,
+    transcriptEntriesRoot: {children: []},
     pauseCodexGoal() {},
     codexReadingPosition: {cancel() { readingPositionCanceled++; }},
     piWorkflows: null, resetMode() {}, resetImageViewer() {imageResets++;}, requestInputDrafts: new Map(), promptStatuses: new Map(), answeredOffers: new Map(),
@@ -403,11 +404,18 @@ test("thread replacement retires goals until explicit page reload restores the n
   const functionEnd = "\n  };";
   const invalidateEnd = app.indexOf(functionEnd, invalidateStart);
   const renderStart = app.indexOf("  const renderThread = "), renderEnd = app.indexOf("    if (bindingChanged) {", renderStart);
+  const modesStart = app.indexOf("  const transcriptNodeEntries = "), modesEnd = app.indexOf("  const transcriptContent = ", modesStart);
   assert(invalidateStart >= 0 && invalidateEnd > invalidateStart);
   assert(renderStart >= 0 && renderEnd > renderStart);
+  assert(modesStart >= 0 && modesEnd > modesStart);
   const invalidate = app.slice(invalidateStart, invalidateEnd + functionEnd.length);
-  const replace = vm.runInNewContext(invalidate + "\n" + app.slice(renderStart, renderEnd) + "\n}; renderThread;", context);
+  const {replace, modeProof} = vm.runInNewContext([
+    invalidate, app.slice(modesStart, modesEnd), app.slice(renderStart, renderEnd) + "\n};",
+    'codexChatBinding = "old binding"; codexChatRows.set("old message", {labels: ["Steer"]});',
+    "({replace: renderThread, modeProof: () => [codexChatBinding, codexChatRows.size]});",
+  ].join("\n"), context);
   replace({threadId: "thread-2"});
+  assert.deepEqual(Array.from(modeProof()), ["", 0]);
   assert.equal(imageResets, 1);
   assert.equal(readingPositionCanceled, 1);
   assert.equal(receiptChecksCleared, 1);
