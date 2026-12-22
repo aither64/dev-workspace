@@ -12,6 +12,7 @@ import (
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
@@ -31,8 +32,13 @@ type snajpagentGoalDirectory struct {
 	field              func(context.Context, backend.Identity, backend.GoalDirectoryScope, string, backend.GoalDirectoryField) error
 	publish            func(context.Context, backend.Identity) error
 	guardObjective     func(func(context.Context) error)
+	guardDetails       func(func(context.Context) error, func())
+	step               *history.ReadStep
+	stepContext        context.Context
+	checkStepState     func(context.Context, snajpagentGoalRead) error
 	openOptionalReader func(context.Context) (string, error)
 	fallback           func(context.Context, snajpagentGoalRead, sessionview.GoalRow, backend.GoalDirectoryField, string) (snajpagentGoalFieldProof, error)
+	fallbackDetails    snajpagentGoalDetailsFallback
 	managed            bool
 	checkOriginalIdle  bool
 	write              func(context.Context, backend.Identity, sessionview.State, backend.GoalAction) error
@@ -258,6 +264,9 @@ func (d snajpagentGoalDirectory) ReadGoalField(ctx context.Context, id backend.I
 	default:
 		return nil, backend.ErrGoalUnavailable
 	}
+	if d.step != nil {
+		ctx = d.stepContext
+	}
 	read, err := d.open(ctx, id)
 	if err != nil {
 		return nil, err
@@ -267,13 +276,22 @@ func (d snajpagentGoalDirectory) ReadGoalField(ctx context.Context, id backend.I
 		return nil, backend.ErrGoalStale
 	}
 	value, err := d.readAdmittedGoalField(ctx, id, read, goal, field, nil)
-	if err != nil {
+	var progress *backend.ReadProgress
+	if err != nil && !errors.As(err, &progress) {
 		return nil, err
+	}
+	if d.step != nil {
+		d.guardObjective(func(ctx context.Context) error {
+			if err := d.field(ctx, id, read.scope, goal, field); err != nil {
+				return err
+			}
+			return d.checkStepState(ctx, read)
+		})
 	}
 	if err := d.publish(ctx, id); err != nil {
 		return nil, backend.ErrGoalUnavailable
 	}
-	return value, nil
+	return value, err
 }
 
 func (d snajpagentGoalDirectory) readAdmittedGoalField(ctx context.Context, id backend.Identity, read snajpagentGoalRead,
@@ -310,6 +328,12 @@ func (d snajpagentGoalDirectory) readGoalField(ctx context.Context, read snajpag
 ) (snajpagentGoalFieldProof, error) {
 	value, err := read.client.ReadGoalField(ctx, read.native, goal, sessionview.GoalField(field))
 	proof := snajpagentGoalFieldProof{value: value}
+	if d.step != nil && d.step.Lane() != 0 && err != sessionview.ErrGoalUnavailable {
+		if err != nil {
+			return snajpagentGoalFieldProof{}, snajpagentGoalReadError(err)
+		}
+		return snajpagentGoalFieldProof{}, backend.ErrGoalStale
+	}
 	if err == sessionview.ErrGoalUnavailable && d.managed && d.fallback != nil {
 		if field != backend.GoalDirectoryObjective && d.openOptionalReader == nil {
 			return snajpagentGoalFieldProof{}, backend.ErrGoalUnavailable
@@ -335,6 +359,15 @@ func (d snajpagentGoalDirectory) readGoalField(ctx context.Context, read snajpag
 			return snajpagentGoalFieldProof{}, backend.ErrGoalUnavailable
 		}
 		proof, err = d.fallback(ctx, read, *row, field, reader)
+	}
+	var progress *backend.ReadProgress
+	if d.step != nil {
+		if errors.As(err, &progress) {
+			return proof, progress
+		}
+		if errors.Is(err, backend.ErrGoalStale) {
+			return proof, backend.ErrGoalStale
+		}
 	}
 	if err != nil || !field.Valid(proof.value) {
 		proof.release()

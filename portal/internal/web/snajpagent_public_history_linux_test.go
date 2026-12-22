@@ -688,7 +688,7 @@ func testSnajpagentPublicMaskedInputsHTTP(t *testing.T, ref agentbackend.Convers
 			var files snajpagentPublicHistoryFiles
 			var selected bool
 			page := &snajpagentProtectedHistoryPage{Reader: strict, ctx: ctx, paging: true, turns: true,
-				readPublic: func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
+				readPublic: func(_ context.Context, cursor backend.HistoryCursor, _ *history.ReadStep) (backend.TranscriptPage, error) {
 					files, err = sampleSnajpagentPublicHistoryFiles(config, gatewayPath, auth, dir)
 					if err != nil {
 						return backend.TranscriptPage{}, err
@@ -841,7 +841,7 @@ func TestSnajpagentPublicHistoryReaderSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	readPublic := func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
+	readPublic := func(_ context.Context, cursor backend.HistoryCursor, _ *history.ReadStep) (backend.TranscriptPage, error) {
 		return public.ReadPage(ctx, id, cursor)
 	}
 	page := &snajpagentProtectedHistoryPage{Reader: strict, ctx: ctx, paging: true, turns: true,
@@ -874,7 +874,7 @@ func TestSnajpagentPublicHistoryReaderSelection(t *testing.T) {
 		t.Fatalf("strict cursor reached the selected public reader: %v", err)
 	}
 
-	page.readPublic = func(backend.HistoryCursor) (backend.TranscriptPage, error) {
+	page.readPublic = func(context.Context, backend.HistoryCursor, *history.ReadStep) (backend.TranscriptPage, error) {
 		return backend.TranscriptPage{}, errSnajpagentPublicHistoryDelivery
 	}
 	if _, err := page.ReadPage(ctx, id, *newest.OlderCursor); !errors.Is(err, errSnajpagentPublicHistoryDelivery) || strictReads != 2 {
@@ -884,7 +884,7 @@ func TestSnajpagentPublicHistoryReaderSelection(t *testing.T) {
 		next.OlderCursor == nil || *next.OlderCursor != *strictPage.OlderCursor || strictReads != 3 {
 		t.Fatalf("unsupported delivery kept Newest pinned to the public reader: %v", err)
 	}
-	page.readPublic = func(backend.HistoryCursor) (backend.TranscriptPage, error) {
+	page.readPublic = func(context.Context, backend.HistoryCursor, *history.ReadStep) (backend.TranscriptPage, error) {
 		return backend.TranscriptPage{}, sessionlaunch.ErrHeld
 	}
 	if _, err := page.ReadPage(ctx, id, ""); !errors.Is(err, sessionlaunch.ErrHeld) || page.strictFallback || strictReads != 3 {
@@ -898,13 +898,13 @@ func TestSnajpagentPublicHistoryReaderSelection(t *testing.T) {
 	}
 	strictErr = nil
 	page.tryPublicNewest = true
-	page.readPublic = func(backend.HistoryCursor) (backend.TranscriptPage, error) {
+	page.readPublic = func(context.Context, backend.HistoryCursor, *history.ReadStep) (backend.TranscriptPage, error) {
 		return backend.TranscriptPage{}, history.ErrSourceLost
 	}
 	if _, err := page.ReadPage(ctx, id, ""); !errors.Is(err, history.ErrSourceLost) || strictReads != 4 {
 		t.Fatalf("malformed public result retried as strict: %v", err)
 	}
-	page.readPublic = func(backend.HistoryCursor) (backend.TranscriptPage, error) {
+	page.readPublic = func(context.Context, backend.HistoryCursor, *history.ReadStep) (backend.TranscriptPage, error) {
 		return backend.TranscriptPage{}, history.ErrProtectedCoverage
 	}
 	if _, err := page.ReadPage(ctx, id, ""); err != nil || strictReads != 5 {
@@ -917,7 +917,7 @@ func TestSnajpagentPublicHistoryReaderSelection(t *testing.T) {
 	if _, err := page.ReadPage(ctx, id, ""); !errors.Is(err, errSnajpagentPublicHistoryOrdinaryPending) || strictReads != 5 {
 		t.Fatalf("idle reload fell back during ordinary receipt settlement: %v", err)
 	}
-	page.readOrdinaryHold = func() (backend.TranscriptPage, error) { return readPublic("") }
+	page.readOrdinaryHold = func() (backend.TranscriptPage, error) { return readPublic(ctx, "", nil) }
 	if next, err := page.ReadPage(ctx, id, ""); err != nil || next.OlderCursor == nil || strictReads != 5 {
 		t.Fatalf("settled ordinary reload did not select its public prefix: %v", err)
 	}

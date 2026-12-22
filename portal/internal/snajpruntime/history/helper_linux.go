@@ -102,6 +102,7 @@ type helperSlot struct {
 	stoppedBound   Watermark            // only accessed in the exchange lane
 	preview        previewBound         // only accessed in the exchange lane
 	paging         protectedPagingState // only accessed in the exchange lane
+	step           *readStepCursor      // protected by pool.mu
 	waiting        int                  // protected by pool.mu, includes the active exchange
 	used           uint64
 	admissionOrder uint64
@@ -121,6 +122,8 @@ type helperSource struct {
 	liveNewest     bool
 	liveOlder      bool
 	timerDue       bool
+	readSteps      bool
+	goalRead       goalReadIdentity
 	admissionOrder uint64
 	slot           *helperSlot // protected by pool.mu, pinned once used
 	closed         bool        // protected by pool.mu
@@ -192,7 +195,7 @@ func (p *HelperPool) source(admission HelperAdmission, forward bool) (*helperSou
 	}, nil
 }
 
-func (p *HelperPool) lease(ctx context.Context, source *helperSource, older bool) (*helperSlot, error) {
+func (p *HelperPool) lease(ctx context.Context, source *helperSource, older bool, step *ReadStep) (*helperSlot, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if source.key.protected.stoppedLock.Inode != 0 {
@@ -206,6 +209,17 @@ func (p *HelperPool) lease(ctx context.Context, source *helperSource, older bool
 	slot := p.slots[source.member]
 	if source.slot != nil && (slot != source.slot || slot.ctx.Err() != nil) {
 		return nil, ErrSourceLost
+	}
+	if slot != nil && slot.step != nil && (step == nil || step.slot == nil) &&
+		source.goalRead != (goalReadIdentity{}) && slot.step.goal != source.goalRead &&
+		source.admissionOrder >= slot.admissionOrder && ctx.Err() == nil {
+		// Exact fresh Goal scope after a mutation invalidates the paused
+		// prior scope. An old request or a different field cannot evict it.
+		p.retireLocked(source.member, slot)
+		slot = nil
+	}
+	if err := p.checkReadStep(source, slot, step); err != nil {
+		return nil, err
 	}
 	members := []helperMember{source.member}
 	if !source.member.protected {
@@ -296,6 +310,10 @@ func (p *HelperPool) retireLocked(member helperMember, slot *helperSlot) {
 	if p.slots[member] == slot {
 		delete(p.slots, member)
 	}
+	if slot.step != nil {
+		slot.step.timer.Stop()
+		slot.step = nil
+	}
 	slot.cancel()
 }
 
@@ -342,6 +360,12 @@ func (source *helperSource) read(ctx context.Context, req *PageRequest) (NativeP
 }
 
 func runHelper[T any](ctx context.Context, source *helperSource, older bool, exchange func(*helperSlot) (T, error)) (T, error) {
+	return runCheckedHelper(ctx, source, older, nil, exchange, nil)
+}
+
+func runCheckedHelper[T any](ctx context.Context, source *helperSource, older bool, step *ReadStep,
+	exchange func(*helperSlot) (T, error), complete func(*helperSlot) error,
+) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
 		return zero, err
@@ -358,7 +382,7 @@ func runHelper[T any](ctx context.Context, source *helperSource, older bool, exc
 		source.retireDeniedStoppedAdmission()
 		return zero, ErrSourceLost
 	}
-	slot, err := p.lease(ctx, source, older)
+	slot, err := p.lease(ctx, source, older, step)
 	if err != nil {
 		return zero, err
 	}
@@ -381,6 +405,9 @@ func runHelper[T any](ctx context.Context, source *helperSource, older bool, exc
 	}
 	if slot.ctx.Err() != nil || (slot.child == nil && older) {
 		return zero, ErrSourceLost
+	}
+	if err := p.consumeReadStep(source, slot, step); err != nil {
+		return zero, err
 	}
 
 	// Cancellation while waiting for the lane leaves the current exchange
@@ -413,6 +440,9 @@ func runHelper[T any](ctx context.Context, source *helperSource, older bool, exc
 		}
 		return zero, err
 	}
+	if complete != nil {
+		return result, complete(slot)
+	}
 	return result, nil
 }
 
@@ -426,7 +456,7 @@ func (source *helperSource) readyChild(ctx context.Context, slot *helperSlot) er
 	}
 	slot.child = child
 	if source.member.display {
-		return child.readyPublicDisplay(source.startup, source.key.ref.NativeID, source.timerDue)
+		return child.readyPublicDisplay(source.startup, source.key.ref.NativeID, source.timerDue, source.readSteps)
 	}
 	if source.member.protected {
 		return child.readyProtected(source.key.ref.NativeID)

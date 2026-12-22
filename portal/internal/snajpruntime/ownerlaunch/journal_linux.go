@@ -351,6 +351,12 @@ type ExactHistoryJournalPin struct {
 	Idle   *JournalPin
 	Active *ActiveJournalPin
 	State  sessionview.State
+
+	// Protected by the underlying pin's mutex. Only a joined prefix
+	// recheck can advance this observation.
+	room       sessionview.IRCObservation
+	roomCut    sessionview.DirectWatermark
+	roomSchema uint64
 }
 
 // ConnectRoomHistory pins the authenticated passive view's first cut. The
@@ -428,6 +434,21 @@ func (pin *ExactHistoryJournalPin) RecheckRoomPrefix(ctx context.Context, room s
 	return pin.recheckRoom(ctx, room, true)
 }
 
+// RoomPrefixObservation returns the most recent successful prefix check for
+// this exact route. It does not open a new passive connection.
+func (pin *ExactHistoryJournalPin) RoomPrefixObservation(room sessionview.IRCObservation) (sessionview.DirectWatermark, uint64, error) {
+	selected := pin.Idle
+	if pin.Active != nil {
+		selected = &pin.Active.pin
+	}
+	selected.mu.Lock()
+	defer selected.mu.Unlock()
+	if selected.journalSource == nil || pin.roomSchema == 0 || pin.room != room {
+		return sessionview.DirectWatermark{}, 0, errJournalCustody
+	}
+	return pin.roomCut, pin.roomSchema, nil
+}
+
 func (pin *ExactHistoryJournalPin) recheckRoom(ctx context.Context, room sessionview.IRCObservation, allowAppend bool) error {
 	selected, observation := pin.Idle, journalIdle
 	if pin.Active != nil {
@@ -455,7 +476,7 @@ func (pin *ExactHistoryJournalPin) recheckRoom(ctx context.Context, room session
 	if pin.Active != nil {
 		last = pin.Active.last
 	}
-	if state.AuthDirectory != last.AuthDirectory || state.Schema < last.Schema {
+	if state.AuthDirectory != last.AuthDirectory || state.Schema < max(last.Schema, pin.roomSchema) {
 		return errJournalCustody
 	}
 	advanced := state.Sequence > last.Sequence && state.End > last.End
@@ -476,6 +497,11 @@ func (pin *ExactHistoryJournalPin) recheckRoom(ctx context.Context, room session
 			return ErrRoomBoundaryAdvanced
 		}
 		return errJournalCustody
+	}
+	if allowAppend {
+		pin.room = room
+		pin.roomCut = sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
+		pin.roomSchema = state.Schema
 	}
 	return nil
 }

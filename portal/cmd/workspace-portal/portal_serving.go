@@ -12,6 +12,7 @@ var errPortalServingSelection = errors.New("workspace portal serving selection i
 var portalServingNativePlainReader string
 var portalServingTimerDueReader string
 var portalServingGoalFieldReader string
+var portalServingReadStepsReader string
 
 type portalServingSelection struct {
 	executable, packageRoot, reader, writer   string
@@ -99,4 +100,8 @@ func (s *portalServingSelection) supportsHistoryTimerDue(reader string) bool {
 
 func (s *portalServingSelection) supportsHistoryGoalField(reader string) bool {
 	return s.supportsHistoryActivity(reader) && reader == portalServingGoalFieldReader
+}
+
+func (s *portalServingSelection) supportsHistoryReadSteps(reader string) bool {
+	return s.supportsHistoryActivity(reader) && reader == portalServingReadStepsReader
 }

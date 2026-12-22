@@ -64,6 +64,8 @@ type SnajpagentNewServices struct {
 	OpenHistoryReader func(context.Context, string) (string, error)
 	// SupportsHistoryActivity applies only to the already qualified reader path.
 	SupportsHistoryActivity func(string) bool
+	// SupportsHistoryReadSteps binds the measured passive reader of the matched app.
+	SupportsHistoryReadSteps func(string) bool
 	// SupportsHistoryTimerDue opts an exact passive reader in to wake metadata.
 	SupportsHistoryTimerDue func(string) bool
 	// SupportsHistoryGoalField opts an exact paired reader in to selected optional fields.

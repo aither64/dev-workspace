@@ -248,6 +248,8 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 		receipt: scope, handle: agentbackend.ExecutionHandle{Generation: lead.InstanceID,
 			Conversation: agentbackend.ConversationRef{Session: ref, Member: "lead"}},
 	}}
+	grant.helpers = history.NewHelperPool()
+	t.Cleanup(grant.helpers.Close)
 	roster := &teamruntime.SnajpagentRoster{Revision: 4, Workspace: workspace, Slug: slug}
 	access := true
 	op := &SnajpagentTeamScope{
@@ -262,7 +264,7 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 		runtime:    openLock(filepath.Join(authorityDir, slug+".lock")),
 		Roster:     roster, Custody: sessionlaunch.LeadCustody{Owner: lead},
 	}
-	services := &snajpagentProtectedHistoryServices{turns: true}
+	services := &snajpagentProtectedHistoryServices{paging: true, turns: true}
 	s := &Server{markdown: goldmark.New(), sanitizer: bluemonday.UGCPolicy(), snajpagentHistory: &snajpagentHistoryRuntime{
 		key: [32]byte{1}, services: SnajpagentHistoryServices{protected: services},
 		grants: map[SnajpagentReceiptScope]*snajpagentHistoryGrant{scope: grant},
@@ -366,9 +368,9 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 				}),
 			}, nil
 		}
-		request := func(cursor backend.HistoryCursor) *protectedHistoryResponse {
+		requestStep := func(ctx context.Context, cursor backend.HistoryCursor, handle string, before func()) (*protectedHistoryResponse, bool) {
 			t.Helper()
-			w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+			w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder(), before: before}
 			r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/sessions/"+slug+"/team-thread?member="+current.address, nil)
 			id := identity
 			id.ScopeKey = memberScope
@@ -383,7 +385,17 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 			if proof.Startup != nil {
 				request.startup = *proof.Startup
 			}
-			s.serveSnajpagentReadyMemberThread(ctx, w, r, op, grant, id, request, cursor, proof)
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				s.serveSnajpagentReadyMemberThread(r.Context(), w, r, op, grant, id, request, cursor, proof, handle)
+			})
+			return w, recordProtectedHistoryAbort(handler, w, r)
+		}
+		request := func(cursor backend.HistoryCursor) *protectedHistoryResponse {
+			t.Helper()
+			w, aborted := requestStep(ctx, cursor, "", nil)
+			if aborted {
+				t.Fatal("one-shot member request unexpectedly aborted")
+			}
 			return w
 		}
 		if previousScope == "" {
@@ -472,6 +484,45 @@ func TestSnajpagentSelectedMemberThreadUsesQualifiedReaderAndOwnTiming(t *testin
 		checks, swapReader = 0, true
 		if withdrawn := request(""); withdrawn.Code != http.StatusNotFound || grant.memberTiming.load(roster.Revision, memberScope).timing != sample {
 			t.Fatal("changed native reader published rows or a new timing sample")
+		}
+		if current.address != "implementer0" {
+			continue
+		}
+		swapReader = false
+		services.readStepReader = func(path string) bool { return path == reader }
+		token := strings.Repeat("a", 64)
+		readErr = &history.ReadProgress{Continuation: token}
+		w, aborted := requestStep(ctx, "", "1", nil)
+		if aborted || w.Code != http.StatusAccepted || w.flushes != 1 ||
+			w.Body.String() != `{"continuation":"`+token+`"}`+"\n" ||
+			grant.memberTiming.load(roster.Revision, memberScope).timing != sample {
+			t.Fatal("member progress changed the terminal page or timing contract")
+		}
+		for name := range w.Result().Header {
+			if strings.HasPrefix(name, "X-Workspace-") {
+				t.Fatalf("member progress published scoped terminal metadata: %s", name)
+			}
+		}
+		priorReads := reads
+		w, aborted = requestStep(ctx, *page.Transcript.OlderCursor, token, nil)
+		if aborted || w.Code != http.StatusNotFound || reads != priorReads || w.flushes != 0 {
+			t.Fatal("unbound continuation reached the member source")
+		}
+		w, aborted = requestStep(ctx, "", "1", func() { access = false })
+		access = true
+		if !aborted || w.flushes != 0 {
+			t.Fatal("member progress was flushed after access withdrawal")
+		}
+		canceled, cancel := context.WithCancel(ctx)
+		w, aborted = requestStep(canceled, "", "1", cancel)
+		cancel()
+		if !aborted || w.flushes != 0 {
+			t.Fatal("canceled member progress reached flush")
+		}
+		readErr = nil
+		w, aborted = requestStep(ctx, "", "1", nil)
+		if aborted || w.Code != http.StatusOK || w.flushes != 1 || !strings.Contains(w.Body.String(), "[masked]") {
+			t.Fatal("qualified terminal member page changed the one-shot contract")
 		}
 	}
 }
@@ -634,7 +685,7 @@ func TestSnajpagentRetainedIRCRejectsMutationFieldsBeforeAdmission(t *testing.T)
 		{Action: "irc-status", IRC: &teamIRCRequest{Retained: true, Route: "live"}},
 	} {
 		s := &Server{}
-		if err := s.snajpagentIRCAction(t.Context(), nil, SnajpagentTeamConfig{}, test); err != teamruntime.ErrSnajpagentTeamPolicy {
+		if err := s.snajpagentIRCAction(t.Context(), nil, SnajpagentTeamConfig{}, test, ""); err != teamruntime.ErrSnajpagentTeamPolicy {
 			t.Fatalf("%s reached retained admission: %v", test.Action, err)
 		}
 	}
@@ -758,7 +809,7 @@ func TestSnajpagentPrimaryMemberDisplayScope(t *testing.T) {
 	request.memberDirect = func(context.Context, uint64) (*history.MemberDirectInputs, error) { return nil, nil }
 	w := httptest.NewRecorder()
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/sessions/fixture/team-thread?member="+address, nil)
-	s.serveSnajpagentReadyMemberThread(t.Context(), w, r, op, &snajpagentHistoryGrant{}, backend.Identity{ScopeKey: "fixture"}, request, "", ready)
+	s.serveSnajpagentReadyMemberThread(t.Context(), w, r, op, &snajpagentHistoryGrant{}, backend.Identity{ScopeKey: "fixture"}, request, "", ready, "")
 	if opens != 1 || strictReads != 0 || w.Code != http.StatusNotFound || w.Header().Get(snajpagentPublicHistoryHeader) != "" {
 		t.Fatalf("primary selector published through an unproved receipt: opens=%d, strict=%d, status=%d", opens, strictReads, w.Code)
 	}

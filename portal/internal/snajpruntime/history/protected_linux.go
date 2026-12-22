@@ -648,15 +648,22 @@ func (child *historyChild) exchangeProtected(req any) (helperFields, error) {
 }
 
 func (child *historyChild) exchangeProtectedLimit(req any, limit int) (helperFields, error) {
+	if _, err := child.startProtectedExchange(req, limit); err != nil {
+		return nil, err
+	}
+	return child.protectedReply(MaxPageBytes)
+}
+
+func (child *historyChild) startProtectedExchange(req any, limit int) ([]byte, error) {
 	body, err := json.Marshal(req)
 	if err != nil || len(body)+1 > limit {
 		return nil, ErrInvalidPage
 	}
-	body = append(body, '\n')
-	if n, err := child.input.Write(body); err != nil || n != len(body) {
+	frame := append(body, '\n')
+	if n, err := child.input.Write(frame); err != nil || n != len(frame) {
 		return nil, ErrSourceLost
 	}
-	return child.protectedReply(MaxPageBytes)
+	return body, nil
 }
 
 func (child *historyChild) protectedReply(limit int) (helperFields, error) {
@@ -1119,11 +1126,26 @@ type protectedPagingState struct {
 	staged, checked uint64
 }
 
-// Temporary progress and a locally expired cursor both complete the exchange
-// successfully. They have no rows and do not retire a still-admitted helper.
+// pagingProgress is a validated native advance. Keep it private to the
+// helper exchange so a public read cannot mistake it for a page or refusal.
+type pagingProgress struct {
+	staged, checked uint64
+	roomChecked     uint64
+}
+
+// Progress and a locally expired cursor both complete the exchange without
+// retiring the child. Neither can carry a page.
 type protectedPagingResult struct {
-	page NativePage
-	hold error
+	page     NativePage
+	progress pagingProgress
+	hold     error
+}
+
+func (result protectedPagingResult) oneShot() (NativePage, error) {
+	if result.progress != (pagingProgress{}) {
+		return NativePage{}, ErrHelperUnavailable
+	}
+	return result.page, result.hold
 }
 
 func (source *helperSource) readProtectedPaging(ctx context.Context, page PageRequest) (NativePage, error) {
@@ -1131,7 +1153,28 @@ func (source *helperSource) readProtectedPaging(ctx context.Context, page PageRe
 }
 
 func (source *helperSource) readProtectedPagingMode(ctx context.Context, page PageRequest, final bool) (NativePage, error) {
-	scope, current, frozen := source.key.protected, source.pagingBound, page.Watermark
+	result, err := source.readProtectedPagingStep(ctx, page, final)
+	if err != nil {
+		return NativePage{}, err
+	}
+	return result.oneShot()
+}
+
+func (source *helperSource) readProtectedPagingStep(ctx context.Context, page PageRequest, final bool) (protectedPagingResult, error) {
+	scope, current := source.key.protected, source.pagingBound
+	step := activeReadStep(ctx)
+	if step != nil {
+		if !scope.turns || !source.liveOlder || source.key.protected.stoppedLock.Inode != 0 ||
+			step.Lane() != 0 && step.Lane() != ReadStepStrict {
+			return protectedPagingResult{}, ErrReadStepDenied
+		}
+		var err error
+		current, page, err = applyReadStepCut(step, current, page)
+		if err != nil {
+			return protectedPagingResult{}, err
+		}
+	}
+	frozen := page.Watermark
 	floor := scope.initial.Sequence
 	if scope.startup.Valid() {
 		floor = scope.startup.Sequence
@@ -1150,7 +1193,7 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 		(page.SeedBefore != 0 && !seedContinuation) ||
 		(older && page.Before <= floor && !seedContinuation) ||
 		(!older && (frozen != current || page.Before != current.Sequence+1)) {
-		return NativePage{}, ErrSourceLost
+		return protectedPagingResult{}, ErrSourceLost
 	}
 	req := protectedPagingRequest{
 		Watermark: helperWatermark(current), Instance: scope.source.Owner.InstanceID, Initial: scope.initial, Startup: scope.startup,
@@ -1168,19 +1211,19 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 	}
 	if final {
 		if !scope.turns || older || stopped || source.liveNewest {
-			return NativePage{}, ErrSourceLost
+			return protectedPagingResult{}, ErrSourceLost
 		}
 		req.Final = 1
 	}
 	if page.Timing {
 		if !scope.turns || older || stopped || !source.liveOlder {
-			return NativePage{}, ErrSourceLost
+			return protectedPagingResult{}, ErrSourceLost
 		}
 		req.Timing = 1
 	}
 	if page.Activity {
 		if !scope.turns || older || stopped || !source.liveOlder {
-			return NativePage{}, ErrSourceLost
+			return protectedPagingResult{}, ErrSourceLost
 		}
 		req.Activity = 1
 	}
@@ -1192,7 +1235,18 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 	if !roleFork && !final && (older && source.liveOlder || !older && source.liveNewest) {
 		req.Live = 1
 	}
-	result, err := runHelper(ctx, source, older, func(slot *helperSlot) (protectedPagingResult, error) {
+	if step != nil && step.slot != nil {
+		req.Live = 0
+		if step.cursor.live {
+			req.Live = 1
+		}
+	}
+	frame, err := readStepFrame(step, req)
+	if err != nil {
+		return protectedPagingResult{}, err
+	}
+	var progress pagingProgress
+	return runCheckedHelper(ctx, source, older, step, func(slot *helperSlot) (protectedPagingResult, error) {
 		state := &slot.paging
 		if older && (state.firstNewest.Sequence == 0 || !sameOrLaterBound(frozen, state.firstNewest)) {
 			return protectedPagingResult{hold: ErrBoundExpired}, nil
@@ -1209,12 +1263,18 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 		if err != nil {
 			return protectedPagingResult{}, err
 		}
-		return state.accept(fields, page.Target, req, frozen)
+		if step != nil {
+			state.staged, state.checked = step.cursor.result.staged, step.cursor.result.checked
+		}
+		result, err := state.accept(fields, page.Target, req, frozen)
+		progress = result.progress
+		return result, err
+	}, func(slot *helperSlot) error {
+		if step == nil || progress == (pagingProgress{}) {
+			return nil
+		}
+		return source.nextReadStep(slot, step, readStepCursor{cut: current, page: page, frame: frame, live: req.Live == 1, result: progress})
 	})
-	if err != nil {
-		return NativePage{}, err
-	}
-	return result.page, result.hold
 }
 
 func (req protectedPagingRequest) requestLimit() int {
@@ -1235,6 +1295,37 @@ func (req protectedPagingRequest) requestLimit() int {
 // A changed bound must advance both coordinates before we ask it to do so.
 func sameOrLaterBound(next, prior Watermark) bool {
 	return next == prior || (next.Sequence > prior.Sequence && next.End > prior.End)
+}
+
+// The caller must first bind the session and complete request echo. Only
+// advancing counters within the proved cut and an empty array count as work.
+func decodePagingProgress(fields helperFields, bound Watermark, prior pagingProgress) (pagingProgress, error) {
+	return decodePagingProgressFrame(fields, bound, prior, false)
+}
+
+func decodePagingProgressFrame(fields helperFields, bound Watermark, prior pagingProgress, room bool) (pagingProgress, error) {
+	var step pagingProgress
+	if !fields.read("staged", &step.staged) || !fields.read("checked", &step.checked) ||
+		!bytes.Equal(bytes.TrimSpace(fields["rows"]), []byte("[]")) ||
+		step.checked > step.staged || step.staged > bound.Sequence || step.staged < prior.staged ||
+		step.checked < prior.checked {
+		return pagingProgress{}, ErrSourceLost
+	}
+	expected := 6
+	if _, present := fields["room_checked"]; present {
+		expected++
+		if !room || !fields.read("room_checked", &step.roomChecked) || step.roomChecked == 0 ||
+			step.roomChecked >= step.checked || step.staged != bound.Sequence {
+			return pagingProgress{}, ErrSourceLost
+		}
+	}
+	// A paused Room probe may advance its earlier-prefix position while
+	// the main traversal remains at the candidate. A later checked record
+	// can start a new probe.
+	if len(fields) != expected || step == prior || step.checked == prior.checked && step.roomChecked < prior.roomChecked {
+		return pagingProgress{}, ErrSourceLost
+	}
+	return step, nil
 }
 
 func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.ConversationRef, req protectedPagingRequest, frozen Watermark) (protectedPagingResult, error) {
@@ -1258,15 +1349,12 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 	}
 	current := Watermark(req.Watermark)
 	if kind == "protected_progress" {
-		var staged, checked uint64
-		if len(fields) != 6 || !fields.read("staged", &staged) || !fields.read("checked", &checked) ||
-			!bytes.Equal(bytes.TrimSpace(fields["rows"]), []byte("[]")) ||
-			checked > staged || staged > current.Sequence || staged < state.staged || checked < state.checked ||
-			(staged == state.staged && checked == state.checked) {
-			return result, ErrSourceLost
+		progress, err := decodePagingProgress(fields, current, pagingProgress{staged: state.staged, checked: state.checked})
+		if err != nil {
+			return result, err
 		}
-		state.current, state.staged, state.checked = current, staged, checked
-		return protectedPagingResult{hold: ErrHelperUnavailable}, nil
+		state.current, state.staged, state.checked = current, progress.staged, progress.checked
+		return protectedPagingResult{progress: progress}, nil
 	}
 	wantKind := "protected_pairs_page"
 	if req.Turns == 1 {

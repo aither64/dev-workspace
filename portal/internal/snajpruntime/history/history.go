@@ -183,6 +183,8 @@ func (r *Reader) Verify(ctx context.Context, id backend.Identity) error {
 	return nil
 }
 
+type readStepPageContextKey struct{}
+
 func (r *Reader) ReadPage(ctx context.Context, id backend.Identity, cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
 	if err := r.Verify(ctx, id); err != nil {
 		return backend.TranscriptPage{}, err
@@ -195,6 +197,14 @@ func (r *Reader) ReadPage(ctx context.Context, id backend.Identity, cursor backe
 		if err != nil {
 			return backend.TranscriptPage{}, err
 		}
+	}
+
+	if frozen, ok := ctx.Value(readStepPageContextKey{}).(PageRequest); ok {
+		if request.Target != frozen.Target || !r.view.Watermark.valid() ||
+			(frozen.Watermark != bound && (frozen.Watermark.Sequence >= bound.Sequence || frozen.Watermark.End >= bound.End)) {
+			return backend.TranscriptPage{}, cursorReset()
+		}
+		request = frozen
 	}
 
 	native, err := r.source.ReadHistoryPage(ctx, request)

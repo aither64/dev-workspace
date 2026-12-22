@@ -338,7 +338,7 @@ func TestConnectRoomHistoryFreezesNativeReadAcrossActiveAppend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"append", "rollback", "changed digest", "changed turn", "idle", "closed turn", "left", "slow state", "lost writer"} {
+	for _, mode := range []string{"append", "rollback", "fresh pin rollback", "changed digest", "changed turn", "idle", "closed turn", "left", "slow state", "lost writer"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			dotdir := t.TempDir()
@@ -381,6 +381,32 @@ func TestConnectRoomHistoryFreezesNativeReadAcrossActiveAppend(t *testing.T) {
 				return
 			}
 			switch mode {
+			case "fresh pin rollback":
+				if err := pin.RecheckRoomPrefix(ctx, routes[0]); err != nil {
+					t.Fatal(err)
+				}
+				live, schema, err := pin.RoomPrefixObservation(routes[0])
+				if err != nil || live.Sequence != 6 || live.End != 224 || schema != 4 {
+					t.Fatalf("publication observation: %+v schema %d, %v", live, schema, err)
+				}
+				crossed := routes[0]
+				crossed.Route.Generation++
+				if _, _, err := pin.RoomPrefixObservation(crossed); !errors.Is(err, errJournalCustody) {
+					t.Fatalf("crossed route recovered a prior observation: %v", err)
+				}
+				fresh, view, _, err := ConnectRoomHistory(ctx, dotdir, executable, owner, group)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer view.Close()
+				defer fresh.Close()
+				original, err := pin.Active.Snapshot()
+				current, freshErr := fresh.Active.Snapshot()
+				if err != nil || freshErr != nil || original.Directory != current.Directory ||
+					original.Journal != current.Journal || original.Sequence != 4 || current.Sequence != 5 || current.End != 192 {
+					t.Fatalf("expected 4 to 6 to 5 on unchanged files: %+v, %+v, %v, %v", original, current, err, freshErr)
+				}
+				return
 			case "append", "rollback":
 				if err := pin.RecheckRoomPrefix(ctx, routes[0]); err != nil {
 					t.Fatalf("same open turn did not retain its proved Room prefix: %v", err)
@@ -1022,6 +1048,11 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 				case "rollback":
 					if observation == 1 {
 						sequence, end = 5, 192
+					}
+				case "fresh pin rollback":
+					sequence, end = 5, 192
+					if observation == 1 {
+						sequence, end = 6, 224
 					}
 				case "changed digest":
 					digest = strings.Repeat("c", 64)

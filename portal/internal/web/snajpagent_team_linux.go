@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -161,6 +162,11 @@ func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summa
 	if r.Method == http.MethodPost && !s.decodeJSON(w, r, &request) {
 		return true
 	}
+	handle, validStep := snajpagentTeamReadStep(r, request)
+	if !validStep {
+		http.NotFound(w, r)
+		return true
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if managedRead {
@@ -168,7 +174,7 @@ func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summa
 		return true
 	}
 	if request.IRC != nil {
-		if err := s.snajpagentIRCAction(ctx, w, config, request); err != nil {
+		if err := s.snajpagentIRCAction(ctx, w, config, request, handle); err != nil {
 			s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
 		}
 		return true
@@ -251,6 +257,16 @@ func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summa
 	}
 	s.publishSnajpagentTeamJSON(ctx, w, payload)
 	return true
+}
+
+func snajpagentTeamReadStep(r *http.Request, request teamRequestBody) (string, bool) {
+	handle, ok := conversation.ParseReadStep(r.Header)
+	if !ok || handle == "" {
+		return handle, ok
+	}
+	return handle, r.Method == http.MethodPost && r.URL.RawPath == "" && r.URL.RawQuery == "" &&
+		!r.URL.ForceQuery && request.Action == "irc-read" && request.Address == "lead" && request.MessageID == "" &&
+		request.IRC != nil && !request.IRC.Retained
 }
 
 func (s *Server) serveManagedSnajpagentRoster(ctx context.Context, w http.ResponseWriter, config SnajpagentTeamConfig, peer communicationLeadProof) {

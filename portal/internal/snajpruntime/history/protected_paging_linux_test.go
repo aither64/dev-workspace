@@ -1494,6 +1494,12 @@ func fakeProtectedPager(scanner *bufio.Scanner, out *json.Encoder, log *os.File,
 				row["text"] = strings.Repeat("<", helperTextBytes)
 			}
 			reply = page
+		case "paging-step-coverage":
+			if reads == 1 {
+				reply = pagingTestProgress(session, req, 20, 10)
+			} else {
+				reply = map[string]any{"type": "coverage_hold", "reason": "unsupported", "rows": []Row{}}
+			}
 		case "paging-progress":
 			switch {
 			case reads == 1:

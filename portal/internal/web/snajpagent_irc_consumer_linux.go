@@ -33,7 +33,9 @@ type snajpagentIRCRouteView struct {
 	CanSend   bool   `json:"canSend"`
 }
 
-func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter, config SnajpagentTeamConfig, request teamRequestBody) (resultErr error) {
+func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter, config SnajpagentTeamConfig, request teamRequestBody,
+	handle string,
+) (resultErr error) {
 	send := request.Action == "irc-send"
 	read := request.Action == "irc-read"
 	lookup := request.Action == "irc-lookup"
@@ -43,7 +45,7 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		return teamruntime.ErrSnajpagentTeamPolicy
 	}
 	if request.IRC.Retained {
-		if send || lookup || request.IRC.Generation != "" || request.MessageID != "" ||
+		if handle != "" || send || lookup || request.IRC.Generation != "" || request.MessageID != "" ||
 			(!read && (request.IRC.Route != "" || request.IRC.Boundary != "" || request.IRC.Before != 0)) {
 			return teamruntime.ErrSnajpagentTeamPolicy
 		}
@@ -64,6 +66,9 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	automatic := op.Custody.Spec.Worker.HostContextSHA256 != ""
+	if handle != "" && (!automatic || !read || request.Address != "lead" || request.MessageID != "") {
+		return teamruntime.ErrSnajpagentTeamPolicy
+	}
 	if !automatic {
 		stage = ""
 	}
@@ -104,6 +109,24 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 	}
 	group := op.Custody.Supervisor.ControlGroup
 	executable := filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
+	var readStep *snajpagentRoomReadStep
+	if handle != "" {
+		// A continuation can arrive while the prior response is finishing
+		// publication. Wait for its live floor before taking a fresh pin.
+		ctx, readStep, err = s.beginSnajpagentRoomReadStep(ctx, op, executable, *request.IRC, handle)
+		if err != nil {
+			return err
+		}
+		defer readStep.step.Discard()
+		if lane := readStep.step.Lane(); lane != 0 && lane != history.ReadStepRoom {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		stopGrant := context.AfterFunc(readStep.grant.ctx, cancel)
+		defer stopGrant()
+	}
 	var client *sessionview.Client
 	var checkPeer func(context.Context) error
 	var roomPin *ownerlaunch.ExactHistoryJournalPin
@@ -204,7 +227,7 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 				!snajpagentTeamIRCPeer(route.Route.Peer, request.Address, op.Roster.LeadIncarnation, grant.MemberIncarnation)) {
 			continue
 		}
-		token := s.signedSnajpagentIRC([]any{caller.Session, caller.Incarnation, caller.Owner, grant.Generation, route.Route})
+		token := s.snajpagentIRCLiveRouteToken(caller, grant.Generation, route.Route)
 		if token == request.IRC.Route {
 			selected = route
 		}
@@ -227,6 +250,15 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 	}
 	if selected.Route == (sessionview.IRCRoute{}) {
 		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	if readStep != nil && readStep.step.Lane() == history.ReadStepRoom {
+		// A continuation is signed for its frozen cut. The current
+		// watermark can advance while this same Room remains joined.
+		if !s.validSnajpagentRoomContinuation(caller, grant.Generation, grant.Endpoint, selected, *request.IRC, readStep.step.Cut()) {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		return s.publishSnajpagentPublicRoom(ctx, w, op, roomPin, executable, selected,
+			request.IRC.Boundary, request.IRC.Before, check, step, readStep)
 	}
 	if request.IRC.Boundary != boundary {
 		if !automatic || !read || request.MessageID != "" || request.IRC.Before > watermark.Sequence {
@@ -273,7 +305,13 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 			return s.snajpagentRoomReadResult(ctx, w, request.IRC.Boundary, check, err)
 		}
 		if fallback {
-			return s.publishSnajpagentPublicRoom(ctx, w, op, roomPin, executable, selected, boundary, request.IRC.Before, check, step)
+			return s.publishSnajpagentPublicRoom(ctx, w, op, roomPin, executable, selected, boundary, request.IRC.Before, check, step, readStep)
+		}
+		if readStep != nil {
+			return s.publishSnajpagentRoomReadResult(ctx, w, readStep.grant, page, boundary, nil,
+				func(ctx context.Context) error {
+					return errors.Join(check(ctx), recheckPin(ctx), s.checkSnajpagentRoomStepReader(ctx, executable, readStep))
+				})
 		}
 		s.publishSnajpagentTeamJSON(ctx, w, snajpagentLiveIRCPage(page, boundary, automatic),
 			func(ctx context.Context) error { return errors.Join(check(ctx), recheckPin(ctx)) })
@@ -285,6 +323,19 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 	}
 	s.publishSnajpagentTeamJSON(ctx, w, map[string]string{"state": outcome})
 	return nil
+}
+
+func (s *Server) snajpagentIRCLiveRouteToken(caller teamruntime.SnajpagentTeamCaller, generation string, route sessionview.IRCRoute) string {
+	return s.signedSnajpagentIRC([]any{caller.Session, caller.Incarnation, caller.Owner, generation, route})
+}
+
+func (s *Server) validSnajpagentRoomContinuation(caller teamruntime.SnajpagentTeamCaller, generation, endpoint string,
+	route sessionview.IRCObservation, request teamIRCRequest, frozen history.Watermark,
+) bool {
+	return request.Generation == generation && request.Before <= frozen.Sequence &&
+		isSnajpagentRoomOperatorRoute(route, endpoint) &&
+		request.Route == s.snajpagentIRCLiveRouteToken(caller, generation, route.Route) &&
+		request.Boundary == s.signedSnajpagentIRC([]any{caller.Owner, generation, sessionview.DirectWatermark(frozen)})
 }
 
 // Record only closed categories for a Room read that returned a hold.

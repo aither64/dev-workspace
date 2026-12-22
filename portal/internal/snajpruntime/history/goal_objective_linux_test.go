@@ -130,3 +130,58 @@ func TestPublicDisplayOptionalGoalFieldReply(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicGoalFieldsExactBundleAndEscaping(t *testing.T) {
+	bound := helperWatermark{Sequence: 11, End: 512, SHA256: strings.Repeat("a", 64)}
+	req := publicGoalFieldsRequest{
+		publicDisplayRequest: publicDisplayRequest{Watermark: bound, Through: bound.Sequence, InputSHA: strings.Repeat("b", 64)},
+	}
+	for _, digit := range []string{"1", "2"} {
+		row := goalObjectiveSelection{ID: strings.Repeat(digit, 32), Revision: 2, GoalSetRevision: 10, Status: sessionview.GoalBlocked}
+		for _, field := range []sessionview.GoalField{sessionview.GoalObjective, sessionview.GoalBlocker, sessionview.GoalWaitFor} {
+			req.Fields = append(req.Fields, publicGoalFieldSelection{row, field})
+		}
+	}
+	owner := strings.Repeat("3", 32)
+	literal := strings.Repeat("\"\\", helperTextBytes/2)
+	values := []any{literal, literal, nil, literal, literal, "result"}
+	crossed := req
+	crossed.Fields = append([]publicGoalFieldSelection(nil), req.Fields...)
+	crossed.Fields[0], crossed.Fields[1] = crossed.Fields[1], crossed.Fields[0]
+	for _, tc := range []struct {
+		name, change string
+		value        any
+	}{
+		{name: "exact escaped literals"},
+		{name: "crossed order", change: "request", value: crossed},
+		{name: "crossed owner", change: "session", value: strings.Repeat("4", 32)},
+		{name: "short", change: "values", value: values[:5]},
+		{name: "extra", change: "values", value: append(append([]any(nil), values...), "extra")},
+		{name: "not scalar", change: "values", value: []any{[]int{}, literal, nil, literal, literal, "x"}},
+		{name: "null blocker", change: "values", value: []any{literal, nil, nil, literal, literal, "x"}},
+		{name: "long blocker", change: "values", value: []any{literal, literal + "z", nil, literal, literal, "x"}},
+		{name: "extra key", change: "rows", value: []any{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := map[string]any{"type": "protected_goal_fields", "session": owner, "request": req,
+				"page_watermark": bound, "values": values}
+			if tc.change != "" {
+				reply[tc.change] = tc.value
+			}
+			wire, err := json.Marshal(reply)
+			if err != nil || len(wire)+1 > MaxPageBytes {
+				t.Fatalf("test fixture does not fit the reply frame: %d bytes, %v", len(wire)+1, err)
+			}
+			got, err := decodePublicGoalFields(readProtectedObject(wire, 6), owner, req)
+			if tc.change != "" {
+				if err == nil || got != nil {
+					t.Fatal("invalid bundle exposed a value")
+				}
+				return
+			}
+			if err != nil || len(got) != 6 || got[2] != nil || got[0] == nil || *got[0] != literal || got[5] == nil || *got[5] != "result" {
+				t.Fatalf("terminal values did not retain the exact order and literals: %v", err)
+			}
+		})
+	}
+}

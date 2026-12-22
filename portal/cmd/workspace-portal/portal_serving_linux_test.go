@@ -356,6 +356,28 @@ func TestPortalServingGoalFieldRequiresExactPairedReader(t *testing.T) {
 	}
 }
 
+func TestPortalServingReadStepsRequiresExactPairedReader(t *testing.T) {
+	previous := portalServingReadStepsReader
+	t.Cleanup(func() { portalServingReadStepsReader = previous })
+	selection := portalServingSelection{reader: "/original/bin/snajpagent", pairedReader: "/old/bin/snajpagent"}
+	portalServingReadStepsReader = ""
+	if selection.supportsHistoryReadSteps(selection.pairedReader) {
+		t.Fatal("unconfigured portal enabled optional fields")
+	}
+	portalServingReadStepsReader = "/qualified/bin/snajpagent"
+	if selection.supportsHistoryReadSteps(selection.pairedReader) || selection.supportsHistoryReadSteps(portalServingReadStepsReader) {
+		t.Fatal("qualified reader was enabled under a different serving pair")
+	}
+	selection.pairedReader = portalServingReadStepsReader
+	if !selection.supportsHistoryReadSteps(selection.pairedReader) {
+		t.Fatal("selected exact successor was not enabled")
+	}
+	selection.reader = selection.pairedReader
+	if selection.supportsHistoryReadSteps(selection.reader) {
+		t.Fatal("original writer's reader was enabled")
+	}
+}
+
 func TestPortalServingPairedIntakeRequiresReadyPair(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "fixture.lock")

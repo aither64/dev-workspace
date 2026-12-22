@@ -251,7 +251,7 @@ func (s *Server) openSnajpagentPublicAttachments(ctx context.Context, grant *sna
 		if len(sampled[i].Files) == 0 || err != nil || digest != inputs[seq].privateSHA256 {
 			return snajpagentPublicAttachments{}, errSnajpagentPublicHistoryDelivery
 		}
-		proof.setup[i] = history.PublicDisplayPrivateInput{Sequence: seq, PrivateInput: *private}
+		proof.setup[i] = history.PublicDisplayPrivateInput{Sequence: seq, PrivateInput: *private, SHA256: digest}
 		proof.rows[claims[i].ItemID] = sampled[i].Files
 	}
 	proof.check = func(ctx context.Context) error {

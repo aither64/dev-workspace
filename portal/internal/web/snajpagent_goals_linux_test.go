@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
@@ -955,6 +956,143 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 	operator = true
 
 	if retainedFull {
+		t.Run("stepped details preserve the protected publication boundary", func(t *testing.T) {
+			const reader = "/nix/store/fixture/bin/snajpagent-history-reader"
+			installed := f.server.config.SnajpagentNew
+			runtime := f.server.snajpagentHistory
+			oldReader, oldSteps := services.openReader, services.readStepReader
+			oldPaging, oldTurns, oldObserve := services.paging, services.turns, runtime.services.observeOwner
+			resetLanding := func() {
+				t.Helper()
+				landing := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+				grant, _ := runtime.observedHistoryGrant(f.audience.receipt)
+				if landing.Code != http.StatusOK || grant == nil {
+					t.Fatalf("fresh Goals fixture landing: code=%d", landing.Code)
+				}
+				browserScope = grant.scope
+			}
+			defer func() {
+				services.openReader, services.readStepReader = oldReader, oldSteps
+				services.paging, services.turns, runtime.services.observeOwner = oldPaging, oldTurns, oldObserve
+				installed.SupportsHistoryGoalField, installed.CheckGoalField = nil, allow
+				revision = 0
+				resetLanding()
+				goalScope = readPage(t)
+			}()
+			services.openReader = func(context.Context, string) (string, error) { return reader, nil }
+			services.readStepReader = func(path string) bool { return path == reader }
+			installed.SupportsHistoryGoalField = services.readStepReader
+			services.paging, services.turns = true, true
+			revision = 8
+			runtime.services.observeOwner = func(ctx context.Context, _, _ string, got ownerlaunch.Owner) (sessionview.State, error) {
+				if got != peer.owner {
+					return sessionview.State{}, sessionlaunch.ErrHeld
+				}
+				state := sessionview.State{Sequence: 10, End: 1000, SHA256: strings.Repeat("f", 64),
+					Schema: 4, Provider: "fixture", Model: "fixture", Effort: "low",
+					GoalPolicy: sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyActive}}
+				state.ActiveGoals.Owner, state.ActiveGoals.GoalSetRevision = owner, revision
+				return state, ctx.Err()
+			}
+			resetLanding()
+			ids := []string{goalID, strings.Repeat("2", 32)}
+			fields := []string{"objective", "blocker", "wait_for"}
+			literal := strings.Repeat("fixture private field ", 1024)
+			for _, phase := range []string{"direct", "field denied", "withdrawn", "crossed token"} {
+				t.Run(phase, func(t *testing.T) {
+					withdrawn := phase == "field denied"
+					installed.CheckGoalField = func(ctx context.Context) error {
+						if withdrawn {
+							return sessionlaunch.ErrHeld
+						}
+						return ctx.Err()
+					}
+					exchange = func(w *initialInputWirePeer) error {
+						request := snajpagentGoalWire(owner, "goal_read", revision)
+						request["after"], request["accounting"] = nil, true
+						page := snajpagentGoalWire(owner, "goal_page", revision)
+						rows := make([]initialInputFrame, 0, len(ids))
+						for _, id := range ids {
+							rows = append(rows, initialInputFrame{"id": id, "status": "blocked", "revision": 8,
+								"locked": false, "turns": 0, "parent": nil, "replaced_by": nil})
+						}
+						page["status"], page["goals"], page["next"] = "ok", rows, nil
+						if err := w.exchange(request, page); err != nil || phase == "field denied" {
+							return err
+						}
+						for range 2 {
+							for _, field := range fields {
+								for i, id := range ids {
+									request := snajpagentGoalWire(owner, "goal_field", revision)
+									request["goal_id"], request["field"] = id, field
+									reply := maps.Clone(request)
+									reply["status"], reply["value"] = "ok", literal
+									if field == "wait_for" && i == 1 {
+										reply["value"] = nil
+									}
+									if err := w.exchange(request, reply); err != nil {
+										return err
+									}
+								}
+							}
+						}
+						return nil
+					}
+					req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+						f.config.BaseURL+path+"&accounting=true&details=auto", nil)
+					req.Header.Set(snajpagentConversationScopeHeader, browserScope)
+					req.Header.Set(conversation.ReadStepHeader, "1")
+					if phase == "crossed token" {
+						req.Header.Set(conversation.ReadStepHeader, strings.Repeat("c", 64))
+					}
+					w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder(),
+						before: func() { withdrawn = phase == "withdrawn" || withdrawn }}
+					before := connects
+					aborted := recordProtectedHistoryAbort(f.server.Handler(), w, req)
+					if phase == "crossed token" {
+						if connects != before || aborted || w.Code != http.StatusNotFound {
+							t.Fatalf("crossed token reached owner: connections=%d, code=%d, aborted=%t", connects-before, w.Code, aborted)
+						}
+						return
+					}
+					if connects-before != 1 {
+						t.Fatalf("expected one directory observation, got %d (code=%d, aborted=%t)", connects-before, w.Code, aborted)
+					}
+					awaitInitialInputPeer(t, done)
+					switch phase {
+					case "field denied":
+						if aborted || w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "goal_field_denied") ||
+							strings.Contains(w.Body.String(), literal) {
+							t.Fatalf("typed field denial: code=%d, aborted=%t, bytes=%d", w.Code, aborted, w.Body.Len())
+						}
+					case "withdrawn":
+						if !aborted || w.flushes != 0 || w.Body.String() != "{" {
+							t.Fatalf("field exposed after withdrawal: aborted=%t, flushes=%d, bytes=%d", aborted, w.flushes, w.Body.Len())
+						}
+					default:
+						var result struct {
+							Scope  string
+							Fields []struct {
+								Scope, ID, Field string
+								Value            *string
+							}
+						}
+						if aborted || w.Code != http.StatusOK || w.flushes != 1 ||
+							json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Scope == "" || len(result.Fields) != 6 {
+							t.Fatalf("direct bundle: code=%d, flushes=%d, fields=%d", w.Code, w.flushes, len(result.Fields))
+						}
+						for i, item := range result.Fields {
+							null := i == 5
+							if item.Scope != result.Scope || item.ID != ids[i%2] || item.Field != fields[i/2] ||
+								(item.Value == nil) != null || !null && *item.Value != literal {
+								t.Fatalf("incorrect direct bundle value at %d", i)
+							}
+						}
+					}
+				})
+			}
+		})
+
 		t.Run("combined open saves a native observation", func(t *testing.T) {
 			revision = 8
 			defer func() { revision = 0 }()

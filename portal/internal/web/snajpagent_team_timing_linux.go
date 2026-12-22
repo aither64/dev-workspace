@@ -128,7 +128,7 @@ func (s *Server) readSnajpagentTeamTiming(ctx context.Context, op *SnajpagentTea
 	source, observe := pinned.source, pinned.observe
 	var display snajpagentPublicHistoryReader
 	if !selection.strict {
-		opened, err := s.openSnajpagentMemberPublicHistory(ctx, op, grant, pool, ready, request, pinned, selection.display, checkSource)
+		opened, err := s.openSnajpagentMemberPublicHistory(ctx, op, grant, pool, ready, request, pinned, selection.display, checkSource, false)
 		if err != nil {
 			return nil
 		}

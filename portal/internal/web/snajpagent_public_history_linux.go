@@ -347,7 +347,7 @@ func (s *Server) prepareSnajpagentPublicDisplay(ctx context.Context, grant *snaj
 }
 
 func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
-	pinned snajpagentPinnedHistory, id backend.Identity, status, executable string, receiptOnly bool,
+	pinned snajpagentPinnedHistory, id backend.Identity, status, executable string, receiptOnly bool, step *history.ReadStep,
 	selectReader func() (snajpagentPublicHistoryReader, error), wrap func(history.Source) history.Source,
 ) (snajpagentOpenedPublicHistory, error) {
 	ordinaryScope := s.snajpagentOrdinarySendScope(lead)
@@ -393,6 +393,14 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		}
 	}
 	clipped := limit.bound != pinned.bound
+	proofBound := limit.bound
+	if step != nil && step.Cut() != (history.Watermark{}) {
+		cut := step.Cut()
+		if cut != proofBound && (cut.Sequence >= proofBound.Sequence || cut.End >= proofBound.End) {
+			return snajpagentOpenedPublicHistory{}, history.ErrReadStepDenied
+		}
+		proofBound = cut
+	}
 	if receiptOnly && !clipped {
 		return snajpagentOpenedPublicHistory{}, errSnajpagentPublicHistoryOutsideScope
 	}
@@ -415,12 +423,12 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 	display := snajpagentOpenedPublicHistory{files: proof.files, close: closeStore, clipped: clipped}
 	attached := make(map[uint64]inputdelivery.ManagedAttempt)
 	readRecovery := &recovery
-	if clipped {
+	if clipped || proofBound != limit.bound {
 		// Use only durable inputs for the verified prefix. No suffix receipt
 		// or native lookup can be used to complete its independent proof.
 		readRecovery = nil
 	}
-	inputs, inputSHA, err := readSnajpagentPublicInputsWithFiles(ctx, lead, limit.bound, store, readRecovery, attached)
+	inputs, inputSHA, err := readSnajpagentPublicInputsWithFiles(ctx, lead, proofBound, store, readRecovery, attached, step != nil)
 	s.bindSnajpagentPublicInputChecks(&display, grant, lead, pinned, store, recovery.proofs)
 	if err != nil {
 		if clipped {
@@ -445,6 +453,7 @@ func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpag
 		return display, errSnajpagentPublicHistoryOrdinaryPending
 	}
 	proof.admission.InputSHA256 = inputSHA
+	proof.admission.ReadSteps = step != nil
 	proof.admission.PrivateInputs = display.attached.setup
 	proof.admission.TimerWakes = s.snajpagentTimerDisplayScope(lead, selected.executable)
 	timerDue := s.config.SnajpagentNew.SupportsHistoryTimerDue
@@ -846,11 +855,11 @@ func (s snajpagentPublicHistorySource) ReadHistoryPage(ctx context.Context, req 
 func readSnajpagentPublicInputs(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
 	store *inputdelivery.ManagedStore, recovery *snajpagentPublicInputRecovery,
 ) (map[uint64]snajpagentPublicInput, string, error) {
-	return readSnajpagentPublicInputsWithFiles(ctx, lead, bound, store, recovery, nil)
+	return readSnajpagentPublicInputsWithFiles(ctx, lead, bound, store, recovery, nil, false)
 }
 
 func readSnajpagentPublicInputsWithFiles(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
-	store *inputdelivery.ManagedStore, recovery *snajpagentPublicInputRecovery, attached map[uint64]inputdelivery.ManagedAttempt,
+	store *inputdelivery.ManagedStore, recovery *snajpagentPublicInputRecovery, attached map[uint64]inputdelivery.ManagedAttempt, windowed bool,
 ) (map[uint64]snajpagentPublicInput, string, error) {
 	sequence, _, err := lead.custody.Origin()
 	initial := lead.receipt.Request.InitialInput
@@ -928,7 +937,7 @@ func readSnajpagentPublicInputsWithFiles(ctx context.Context, lead *snajpagentHi
 			// The receipt check above proved the exact reservation and owner.
 			// Reopen the catalog only after releasing the indexed store scan.
 			if _, duplicate := inputs[seq]; duplicate || seq <= sequence || seq > bound.Sequence ||
-				row.Retired || seq != frontier.Sequence+1 || len(attached) >= history.MaxPublicDisplayPrivateInputs ||
+				row.Retired || seq != frontier.Sequence+1 || !windowed && len(attached) >= history.MaxPublicDisplayPrivateInputs ||
 				json.Unmarshal(row.Intent.Detail, &detail) != nil ||
 				detail.Files == nil || !messageDigestPattern.MatchString(detail.Files.PrivateInputSHA256) {
 				outsideCoverage = true

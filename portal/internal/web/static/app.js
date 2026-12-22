@@ -1531,14 +1531,19 @@
       get paused() { return paused; },
       begin(timeout = refreshPolicy?.readDeadlineMs || 10_000) {
         const abort = new AbortController(), ticket = generation;
-        let timedOut = false;
-        const timer = setTimeout(() => {
-          timedOut = true;
-          abort.abort(new DOMException("The request timed out. Try again.", "TimeoutError"));
-        }, timeout);
+        let timedOut = false, timer;
+        const renew = () => {
+          if (abort.signal.aborted || !reads.has(abort)) return;
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            timedOut = true;
+            abort.abort(new DOMException("The request timed out. Try again.", "TimeoutError"));
+          }, timeout);
+        };
         reads.add(abort);
         if (paused) abort.abort();
-        return {signal: abort.signal, isCurrent: () => !paused && generation === ticket,
+        renew();
+        return {signal: abort.signal, isCurrent: () => !paused && generation === ticket, renew,
           error: error => timedOut ? abort.signal.reason : error,
           finish() { clearTimeout(timer); reads.delete(abort); }};
       },
@@ -2426,10 +2431,10 @@
     element.append(content);
   };
 
-  const createProtectedLeadClient = ({slug, scope, getScope = () => scope, paging = false, direct = false, stop = false, activity = stop, composer = false, request, onRetired}) => {
+  const createProtectedLeadClient = ({slug, scope, getScope = () => scope, paging = false, direct = false, stop = false, activity = stop, composer = false, request, requestPage = request, onRetired}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(slug) || !/^[0-9a-f]{64}$/.test(scope)) return null;
     const unavailable = () => new Error(conversationLoadFailure);
-    const readOrSend = (path, signal, options) => request(`/codex/conversations/${encodeURIComponent(slug)}/${path}`, {
+    const readOrSend = (path, signal, options, send = request) => send(`/codex/conversations/${encodeURIComponent(slug)}/${path}`, {
       signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
       ...options, headers: {"X-Workspace-Conversation-Scope": getScope(), ...options.headers},
     }).catch(error => {
@@ -2438,10 +2443,11 @@
       throw error;
     });
     return {
-      threadPage({cursor, signal}) {
+      threadPage({cursor, signal, onAdvance}) {
         if (!paging && cursor != null) throw unavailable();
         const query = cursor == null ? "" : `?cursor=${encodeURIComponent(cursor)}`;
-        return readOrSend(`thread/page${query}`, signal, {readHistoryProjection: true, readSendFrontier: paging && cursor == null});
+        return readOrSend(`thread/page${query}`, signal, {readHistoryProjection: true, readSendFrontier: paging && cursor == null},
+          (path, options) => requestPage(path, options, onAdvance));
       },
       ...(direct ? {message(attempt, retry, signal, renewal = false) {
         return readOrSend("message", signal, {
@@ -5739,27 +5745,40 @@
     };
     const request = scopedTransport(requestJSON);
     const fetchRequest = typeof fetchResponse === "function" ? scopedTransport(fetchResponse) : null;
+    const readStepsBinding = proof => Boolean(fetchRequest && typeof assets.readConversationSteps === "function" &&
+      scopeToken(identity) && proof?.dataset.protectedReadSteps === "1");
+    let readSteps = initialBinding?.dataset.scope === scope && readStepsBinding(initialBinding);
+    const requestPage = (path, options, onAdvance, timeoutMs = refreshPolicy.transcriptDeadlineMs) => {
+      if (!readSteps || !onAdvance) return request(path, options);
+      const stepRequest = createRequest((path, init) => assets.readConversationSteps((step, signal) => {
+        const headers = new Headers(init.headers);
+        headers.set("X-Workspace-Read-Step", step);
+        return fetchRequest(path, {...init, headers, signal});
+      }, response => response, {signal: init.signal, timeoutMs, onAdvance}));
+      return stepRequest(path, options);
+    };
     let updateGoalActivity = null;
     const stopAvailable = Boolean(page.getElementById("interrupt"));
     const client = createProtectedLeadClient({slug, scope, getScope, paging, direct, composer: composerEnabled, stop: stopAvailable,
-      activity: stopAvailable || Boolean(page.getElementById("codex-work")), request, onRetired: retire});
+      activity: stopAvailable || Boolean(page.getElementById("codex-work")), request, requestPage, onRetired: retire});
     if (!entries || !notice) return;
     if (!client || !hasTranscriptPagingHelpers(assets)) {
       entries.textContent = conversationLoadFailure;
       return;
     }
-    const readMember = async (operation, target, signal, cursor) => {
+    const readMember = async (operation, target, signal, cursor, onAdvance) => {
       if (!target.scope) throw new Error(conversationLoadFailure);
       const params = new URLSearchParams({member: target.address});
       if (cursor) params.set("cursor", cursor);
       try {
-        const reply = await request(`${apiPath(slug, operation)}?${params}`, {
+        const send = operation === "team-thread" ? requestPage : request;
+        const reply = await send(`${apiPath(slug, operation)}?${params}`, {
           signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
           headers: {"X-Workspace-Conversation-Scope": target.scope}, readControllerAttached: operation === "team-stats",
           readSendFrontier: operation === "team-stats",
           readTurnCounts: operation === "team-stats",
           readHistoryProjection: operation === "team-thread",
-        });
+        }, onAdvance);
         if (operation === "team-thread") target.scopeChecked = null;
         return reply;
       } catch (error) {
@@ -5798,9 +5817,9 @@
           body: JSON.stringify({message: attempt.message, clientUserMessageId: attempt.id, retry}),
         });
       },
-      async threadPage({cursor, signal}) {
+      async threadPage({cursor, signal, onAdvance}) {
         if (!target.scope) throw changedHistory;
-        const result = await readMember("team-thread", target, signal, cursor);
+        const result = await readMember("team-thread", target, signal, cursor, onAdvance);
         if (result.member !== target.address || result.transcript?.threadId !== target.scope ||
             result.transcript.status !== "unknown" || result.transcript.assistantPreview !== undefined ||
             result.transcript.hasOlder !== (result.transcript.olderCursor != null)) {
@@ -5856,6 +5875,7 @@
     const repair = page.getElementById("repair-history");
     let threadID = "", newestStatus = "", sync = null;
     let historyRead = null, displayedOffer = null, retryKind = "", recoveryViews = null;
+    let pendingEarlier = "", historyRefreshPending = false;
     let restoreScroll = false, rejoiningHistory = false, historyStale = false;
     let newestRead = null, lastCountRefresh = -Infinity, countRefreshPending = false;
     let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, clearLimits = null, stop = null;
@@ -5902,8 +5922,8 @@
       const conversation = filter !== "team" && filter !== "sessions";
       older.hidden = filter === "team" ? !roomPage?.before : !conversation || !history.hasOlder || history.gap || Boolean(retryKind);
       repair.hidden = !conversation || !history.repairCursor && !retryKind;
-      older.disabled = historyStale || (filter === "team" ? Boolean(roomRead) : Boolean(historyRead));
-      repair.disabled = historyStale || Boolean(historyRead);
+      older.disabled = historyStale || (filter === "team" ? Boolean(roomRead) : Boolean(historyRead || pendingEarlier));
+      repair.disabled = historyStale || Boolean(historyRead || pendingEarlier);
       controls.hidden = older.hidden && repair.hidden;
     };
     const pauseHistoryReads = () => {
@@ -5912,6 +5932,8 @@
       newestRead = null;
       lastCountRefresh = -Infinity;
       countRefreshPending = false;
+      pendingEarlier = "";
+      historyRefreshPending = false;
       reads.pause();
       pauseRoomRead();
       historyRead = null;
@@ -6067,6 +6089,7 @@
         Number.isSafeInteger(value) ?
         {scope: team.dataset.protectedTeam, roster: team.dataset.protectedRoster, value} : null;
       return {scope: proof.dataset.scope, seats, selected, teamCount,
+        readSteps: readStepsBinding(proof),
         deliveryAdmission: !selected ? deliveryBinding(proof) : null,
         sendLookupRenewal: proof.hasAttribute("data-send-lookup-renewal")};
     };
@@ -6088,6 +6111,7 @@
       }
       if (member) { member.scope = memberScopes.get(member.address); member.scopeChecked = null; }
       scope = binding.scope;
+      readSteps = binding.readSteps;
       deliveryAdmission = binding.deliveryAdmission;
       sendLookupRenewal = binding.sendLookupRenewal;
       leadLandingPending = leadLandingRejected = false;
@@ -6345,14 +6369,14 @@
       }
       return true;
     };
-    const readPage = async (signal, cursor) => {
+    const readPage = async (signal, cursor, onAdvance) => {
       if (retired || !currentHistoryScope()) throw new Error(conversationLoadFailure);
       const selected = member;
       const expected = selected?.scope || threadID;
       const source = selected ? memberClient(selected) : client;
       const activityAtDispatch = activityReadNumber;
       const result = await assets.readTranscriptPage({async threadPage(options) {
-        const response = await source.threadPage(options);
+        const response = await source.threadPage({...options, onAdvance});
         if (!response?.threadId || expected && response.threadId !== expected) throw changedHistory;
         return response;
       }}, {
@@ -6477,7 +6501,16 @@
       renderHistoryControls();
       sourceWarning();
       const current = () => read.isCurrent() && roomRead === read && roomCurrent();
-      const ask = (action, extra) => sendProtectedTeamAction(request, slug, teamScope, {
+      let stepped = false, advanced = false;
+      const readRoom = (path, options) => {
+        stepped = readSteps;
+        return requestPage(path, options, () => {
+          if (!current()) throw new DOMException("", "AbortError");
+          advanced = true;
+          read.renew();
+        }, 8_000);
+      };
+      const ask = (action, extra) => sendProtectedTeamAction(action === "irc-read" ? readRoom : request, slug, teamScope, {
         action, address: "lead", irc: {generation: roomGeneration, ...extra},
       }, read.signal);
       try {
@@ -6501,6 +6534,7 @@
             if (!current()) return;
             read.signal.throwIfAborted();
             const stale = error.status === 409 && error.code === "irc_boundary_stale";
+            if (advanced || stepped && !stale) throw error;
             const mayRecover = error.status === 409 && !error.code ||
               [502, 503, 504].includes(error.status) || error.name === "TypeError";
             if (!stale && !mayRecover) throw error;
@@ -6750,6 +6784,11 @@
       viewport?.captureScroll();
       viewport?.resetInput();
       filter = button.dataset.transcriptFilter;
+      if (readSteps && (filter === "team" || filter === "sessions")) {
+        pendingEarlier = "";
+        reads.pause();
+        reads.resume();
+      }
       for (const control of filters) {
         const selected = control === button;
         control.classList.toggle("active", selected);
@@ -6953,6 +6992,11 @@
       if (retired || historyStale || !currentHistoryScope() || historyRead) return;
       const cursor = pageCursor(kind);
       if (!cursor) return;
+      if (readSteps && newestRead) {
+        pendingEarlier ||= kind;
+        renderHistoryControls();
+        return;
+      }
       const version = history.repairVersion;
       const requestedGeneration = newestGeneration;
       const read = reads.begin(assets.refreshPolicy?.transcriptDeadlineMs);
@@ -6965,7 +7009,7 @@
       try {
         if (retryMember) {
           // A timeout can retire the strict reader's paging lane.
-          const newest = await readPage(read.signal);
+          const newest = await readPage(read.signal, undefined, read.renew);
           if (!isCurrent()) return;
           read.signal.throwIfAborted();
           const projection = newest[protectedHistoryProjection];
@@ -6977,7 +7021,7 @@
           }
           if (!samePage()) return;
         }
-        const result = await readPage(read.signal, cursor);
+        const result = await readPage(read.signal, cursor, read.renew);
         if (!samePage()) return;
         read.signal.throwIfAborted();
         applyPage(result, isCurrent, kind, requestedGeneration);
@@ -7009,6 +7053,10 @@
         if (historyRead === read) {
           historyRead = null;
           renderHistoryControls();
+          if (historyRefreshPending) {
+            historyRefreshPending = false;
+            sync?.scheduleRefresh(0);
+          }
         }
       }
     };
@@ -7138,10 +7186,14 @@
       eventStream: false,
       window: browser,
       document: page,
-      read: async signal => {
+      read: async (signal, {renewDeadline} = {}) => {
         if (recovering) return {binding: await readFreshBinding(signal)};
         if (!currentHistoryScope()) {
           void refreshRepositories?.();
+          return null;
+        }
+        if (readSteps && historyRead) {
+          historyRefreshPending = true;
           return null;
         }
         const fence = newestFence.signal;
@@ -7158,7 +7210,8 @@
           // denial. A successful old-grant History page alone is insufficient.
           currentRead.throwIfAborted();
           const checkBinding = leadLanding || Boolean(denial);
-          const pending = checkBinding ? readFreshBinding(currentRead, true).catch(() => undefined) : readPage(currentRead);
+          const pending = checkBinding ? readFreshBinding(currentRead, true).catch(() => undefined) :
+            readPage(currentRead, undefined, renewDeadline);
           if (!leadLanding) composer?.refreshDeliveries(bindingFence.signal);
           // Dispatch the scoped page or its required binding before optional reads.
           if (!historyDispatched) {
@@ -7168,6 +7221,7 @@
           void refreshRepositories?.();
           const sendBinding = checkBinding ? await pending : null;
           currentRead.throwIfAborted();
+          if (sendBinding?.scope === scope) readSteps = sendBinding.readSteps;
           if (leadLanding && sendBinding !== undefined) {
             leadLandingRejected = sendBinding === null;
             provedLeadLanding = sendBinding?.scope === scope;
@@ -7176,7 +7230,7 @@
           }
           if (sendBinding && sendBinding.scope !== scope) return {fence, denial, leadLanding, sendBinding};
           if (leadLanding && sendBinding) composer?.refreshDeliveries(bindingFence.signal);
-          const result = checkBinding ? await readPage(currentRead) : await pending;
+          const result = checkBinding ? await readPage(currentRead, undefined, renewDeadline) : await pending;
           return {result, fence, countRefresh: read.countRefresh, denial, leadLanding, sendBinding};
         } catch (error) {
           if (fence.aborted || signal.aborted || !currentHistoryScope()) return null;
@@ -7245,6 +7299,12 @@
           }
           composer?.reauthorizeDelivery(denial);
           composer?.update();
+        }
+        if (pendingEarlier && isCurrent() && currentHistoryScope()) {
+          const kind = pendingEarlier;
+          pendingEarlier = "";
+          renderHistoryControls();
+          void readEarlier(kind);
         }
       },
       onStateChange: state => {
@@ -7393,14 +7453,22 @@
         selectedTarget, paintLocal: () => verifiedLanding && !historyLost && activeConversation(), deliveryAPI, deliveryAccess, deliveryDraftAccess,
       });
     }
+    const goalStepMarker = body.dataset.protectedReadSteps === "1";
+    const goalReadSteps = goalStepMarker && scopeToken(identity) && initialBinding.dataset.scope === scope &&
+      initialBinding.dataset.protectedReadSteps === "1";
+    const goalStepBindingCurrent = () => (body.dataset.protectedReadSteps === "1") === goalStepMarker;
     new browser.MutationObserver(() => {
       if (!boundScope()) retire(false);
-    }).observe(body, {attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope", "data-protected-paging", "data-protected-turns", "data-protected-direct-key", "data-protected-composer"]});
+      else if (!goalStepBindingCurrent()) goalView?.invalidate();
+    }).observe(body, {attributes: true, attributeFilter: ["data-session", "data-session-backend",
+      "data-conversation-scope", "data-protected-paging", "data-protected-turns", "data-protected-direct-key",
+      "data-protected-composer", "data-protected-read-steps"]});
     const goalStrip = page.getElementById("goal-strip");
     if (goalStrip && typeof fetchRequest === "function" &&
         typeof assets.createConversationClient === "function" && typeof assets.mountGoalView === "function") {
+      const goalScopeCurrent = () => currentLeadScope() && goalStepBindingCurrent();
       const scopedFetch = (path, options = {}) => {
-        if (!currentLeadScope()) return Promise.reject(new Error(conversationLoadFailure));
+        if (!goalScopeCurrent()) return Promise.reject(new Error(conversationLoadFailure));
         const headers = new Headers(options.headers);
         if (headers.has("X-Workspace-Conversation-Scope") && headers.get("X-Workspace-Conversation-Scope") !== scope) {
           return Promise.reject(new Error(conversationLoadFailure));
@@ -7409,7 +7477,7 @@
         return fetchRequest(path, {...options, headers, mode: "same-origin", credentials: "same-origin",
           redirect: "error", cache: "no-store"});
       };
-      const goals = assets.createConversationClient({id: slug, basePath: "/codex", fetch: scopedFetch});
+      const goals = assets.createConversationClient({id: slug, basePath: "/codex", fetch: scopedFetch, readSteps: goalReadSteps});
       const scopedGoal = call => async (...args) => {
         try { return await call(...args); }
         catch (error) {
@@ -7422,6 +7490,8 @@
       const goalField = scopedGoal(goals.goalField);
       const goalPageWithObjective = goalStrip.dataset.goalObjectiveAuto === "true" &&
         typeof goals.goalPageWithObjective === "function" ? scopedGoal(goals.goalPageWithObjective) : undefined;
+      const goalPageWithDetails = goalReadSteps && goalStrip.dataset.goalObjectiveAuto === "true" &&
+        typeof goals.goalPageWithDetails === "function" ? scopedGoal(goals.goalPageWithDetails) : undefined;
       const activityExpires = () => activitySnapshot?.observedAtMs + refreshPolicy.activityActiveFreshMs;
       const working = () => currentLeadScope() && !activitySnapshot?.stale && activitySnapshot?.currentState === "working" &&
         Number.isSafeInteger(activitySnapshot.observedAtMs) && activitySnapshot.observedAtMs > 0 && Date.now() <= activityExpires();
@@ -7462,10 +7532,10 @@
       for (const control of blockedControls) control.addEventListener("click", stopBusyAction, true);
       page.getElementById("goal-edit-form")?.addEventListener("submit", stopBusyAction, true);
 
-      goalView = assets.mountGoalView({document: page, isCurrent: currentLeadScope,
+      goalView = assets.mountGoalView({document: page, isCurrent: goalScopeCurrent,
         confirm: text => browser.confirm(text), directory: {
           goalPage: scopedGoal(goals.goalPage), accounting: goalStrip.dataset.goalAccounting === "true", selectedDetails: true,
-          goalPageWithObjective, goalField, canReadField, canWrite, isWorking: working,
+          goalPageWithObjective, goalPageWithDetails, goalField, canReadField, canWrite, isWorking: working,
           readEditObjective: selection => working() ? Promise.reject(goalBusy()) : goalField({...selection, field: "objective"}),
           canEditObjective: () => canWrite() && canReadField() && Boolean(page.getElementById("goal-policy")),
           mutateGoalDirectory: scopedGoal(async (change, options) => {

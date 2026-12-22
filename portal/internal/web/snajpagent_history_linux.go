@@ -85,7 +85,8 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 		hostHelper: installed.HostHelper, authDirectory: installed.AuthDirectory,
 		checkPair: installed.CheckHistoryPair, requireCommittedLead: true,
 		openReader: installed.OpenHistoryReader, activityReader: installed.SupportsHistoryActivity,
-		resources: &snajpagentResourceReader{},
+		readStepReader: installed.SupportsHistoryReadSteps,
+		resources:      &snajpagentResourceReader{},
 	}
 	if installed.SelectionMenu != nil {
 		if installed.GatewayTurns == "" {
@@ -256,17 +257,17 @@ func (s *Server) resolveSnajpagentHistory(ctx context.Context, request conversat
 	}
 	if request.Operation == "goal" && runtime.services.protected != nil {
 		if request.Method == http.MethodGet && !request.Mutation {
-			return s.resolveSnajpagentProtectedGoals(ctx, slug, false)
+			return s.resolveSnajpagentProtectedGoals(ctx, slug, false, request.ReadStep, request.ReadStepQuery)
 		}
 		if request.Method == http.MethodPost && request.Mutation {
-			return s.resolveSnajpagentProtectedGoals(ctx, slug, true)
+			return s.resolveSnajpagentProtectedGoals(ctx, slug, true, "", "")
 		}
 	}
 	if request.Mutation || request.Method != http.MethodGet || request.Operation != "thread/page" {
 		return target, sessionlaunch.ErrHeld
 	}
 	if runtime.services.protected != nil {
-		return s.resolveSnajpagentProtectedHistory(ctx, slug)
+		return s.resolveSnajpagentProtectedHistory(ctx, slug, request.ReadStep, request.ReadStepQuery)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(s.operationContext, cancel)
@@ -367,7 +368,7 @@ func (s *Server) resolveSnajpagentHistory(ctx context.Context, request conversat
 		Capabilities: conversation.Capabilities{Read: true}, Release: release}, nil
 }
 
-func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug string, write bool) (target conversation.BackendTarget, err error) {
+func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug string, write bool, readStep, selector string) (target conversation.BackendTarget, err error) {
 	runtime := s.snajpagentHistory
 	grant := runtime.currentHistoryGrant(ctx)
 	transport, _ := ctx.Value(snajpagentHistoryWriteKey{}).(*snajpagentHistoryTransport)
@@ -384,6 +385,8 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 	var lead *snajpagentHistoryLead
 	var unlockDelivery, closeFieldProof func()
 	var checkFieldProof func(context.Context) error
+	var step *history.ReadStep
+	var pendingProgress *history.ReadProgress
 	publicationLocked := false
 	retire := false
 	withdrawThrough := uint64(0)
@@ -391,6 +394,12 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 		defer func() {
 			if publicationLocked {
 				runtime.publication.RUnlock()
+			}
+			if pendingProgress != nil && transport.stepProgress != pendingProgress {
+				pendingProgress.Discard()
+			}
+			if step != nil {
+				step.Discard()
 			}
 			if closeFieldProof != nil {
 				closeFieldProof()
@@ -489,6 +498,49 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 				filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), custody.Owner, group)
 		},
 	}
+	executable := filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
+	var stepReader string
+	if readStep != "" {
+		if write || installed == nil || !qualified(ctx) || !custody.Spec.Worker.FixedPrimarySelection ||
+			installed.CheckGoalField == nil || installed.SupportsHistoryGoalField == nil ||
+			services.openReader == nil || !services.turns || !s.snajpagentProtectedPaging() {
+			return target, sessionlaunch.ErrHeld
+		}
+		stepReader, err = services.openReader(ctx, executable)
+		if err != nil || !installed.SupportsHistoryGoalField(stepReader) {
+			return target, sessionlaunch.ErrHeld
+		}
+		ctx, step, err = beginSnajpagentReadStep(ctx, grant, readStep, "lead-goals", selector, services.historyReadSteps(stepReader))
+		if err != nil {
+			return target, err
+		}
+		directory.step, directory.stepContext = step, ctx
+		directory.checkStepState = func(ctx context.Context, read snajpagentGoalRead) error {
+			dotdir := filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir")
+			fresh, err := runtime.services.observeOwner(ctx, dotdir, executable, custody.Owner)
+			if err != nil {
+				return backend.ErrGoalUnavailable
+			}
+			if !sameSnajpagentGoalObjectiveScope(read.state, fresh, read.native) {
+				return backend.ErrGoalStale
+			}
+			return ctx.Err()
+		}
+	}
+	stepResult := func(err error) error {
+		if err == nil {
+			return nil
+		}
+		var advance *history.ReadProgress
+		if errors.As(err, &advance) {
+			pendingProgress = advance
+			return &backend.ReadProgress{Continuation: advance.Continuation}
+		}
+		if errors.Is(err, backend.ErrGoalStale) {
+			return backend.ErrGoalStale
+		}
+		return backend.ErrGoalUnavailable
+	}
 	if managed && installed != nil && installed.CheckGoalField != nil {
 		directory.field = func(ctx context.Context, got backend.Identity, _ backend.GoalDirectoryScope,
 			_ string, _ backend.GoalDirectoryField,
@@ -505,9 +557,15 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 				checkFieldProof = check
 			}
 		}
+		directory.guardDetails = func(check func(context.Context) error, close func()) {
+			transport.stageObjective = true
+			checkFieldProof, closeFieldProof = check, close
+		}
 		if custody.Spec.Worker.FixedPrimarySelection && services.openReader != nil && installed.SupportsHistoryGoalField != nil {
-			executable := filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
 			directory.openOptionalReader = func(ctx context.Context) (string, error) {
+				if step != nil {
+					return stepReader, ctx.Err()
+				}
 				reader, err := services.openReader(ctx, executable)
 				if err != nil || reader == "" || !installed.SupportsHistoryGoalField(reader) {
 					return "", sessionlaunch.ErrHeld
@@ -521,17 +579,66 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 			fieldRight := func(ctx context.Context) error {
 				return directory.field(ctx, id, read.scope, row.ID, field)
 			}
-			value, check, close, err := s.readSnajpagentProtectedGoalField(ctx, grant, lead, group, read, row,
-				sessionview.GoalField(field), reader, fieldRight)
-			if err != nil {
-				return snajpagentGoalFieldProof{}, backend.ErrGoalUnavailable
+			if step != nil {
+				reader = stepReader
 			}
-			proof := snajpagentGoalFieldProof{value: value, check: check, close: close}
+			native, err := s.openSnajpagentProtectedGoalRead(ctx, grant, lead, group, read, reader, step, fieldRight)
+			if err != nil {
+				return snajpagentGoalFieldProof{}, stepResult(err)
+			}
+			value, err := grant.helpers.ReadPublicGoalField(ctx, native.admission, native.frozen, read.native, row,
+				sessionview.GoalField(field), native.recheck)
+			err = native.retain(ctx, err)
+			proof := snajpagentGoalFieldProof{value: value, check: native.check, close: native.close}
+			if err != nil {
+				var advance *history.ReadProgress
+				if !errors.As(err, &advance) {
+					return snajpagentGoalFieldProof{}, stepResult(err)
+				}
+			}
 			if !write {
-				checkFieldProof, closeFieldProof = check, close
+				checkFieldProof, closeFieldProof = native.check, native.close
 				proof.close = nil // The resolver keeps the read proof through publication.
 			}
-			return proof, nil
+			return proof, stepResult(err)
+		}
+		if step != nil {
+			directory.fallbackDetails = func(ctx context.Context, read snajpagentGoalRead,
+				fields []snajpagentGoalFieldSelection,
+			) (snajpagentGoalDetailsProof, error) {
+				rights := func(ctx context.Context) error {
+					for _, selection := range fields {
+						if err := directory.field(ctx, id, read.scope, selection.row.ID, selection.field); err != nil {
+							return err
+						}
+					}
+					return ctx.Err()
+				}
+				native, err := s.openSnajpagentProtectedGoalRead(ctx, grant, lead, group, read, stepReader, step, rights)
+				if err != nil {
+					return snajpagentGoalDetailsProof{}, stepResult(err)
+				}
+				var values []*string
+				if len(fields) == 1 && fields[0].row.Status != sessionview.GoalBlocked {
+					selection := fields[0]
+					var value *string
+					value, err = grant.helpers.ReadPublicGoalField(ctx, native.admission, native.frozen, read.native,
+						selection.row, sessionview.GoalField(selection.field), native.recheck)
+					values = []*string{value}
+				} else {
+					selections := make([]history.PublicGoalFieldSelection, len(fields))
+					for i, field := range fields {
+						selections[i] = history.PublicGoalFieldSelection{Row: field.row, Field: sessionview.GoalField(field.field)}
+					}
+					values, err = grant.helpers.ReadPublicGoalFields(ctx, native.admission, native.frozen, read.native, selections, native.recheck)
+				}
+				err = native.retain(ctx, err)
+				var advance *history.ReadProgress
+				if err != nil && !errors.As(err, &advance) {
+					return snajpagentGoalDetailsProof{}, stepResult(err)
+				}
+				return snajpagentGoalDetailsProof{values: values, check: native.check, close: native.close}, stepResult(err)
+			}
 		}
 	}
 	if write {
@@ -561,29 +668,59 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 				runtime.publication.RUnlock()
 			}
 		}()
-		current, err := lead.reopen(ctx, scope)
-		if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, custody) {
-			retire = ctx.Err() == nil
-			if lead.authorityLost {
-				withdrawThrough = runtime.nextGrant
+		checkRoute := func(ctx context.Context) error {
+			current, err := lead.reopen(ctx, scope)
+			if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, custody) {
+				retire = ctx.Err() == nil
+				if lead.authorityLost {
+					withdrawThrough = runtime.nextGrant
+				}
+				return sessionlaunch.ErrHeld
 			}
-			return sessionlaunch.ErrHeld
-		}
-		currentGroup, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
-		if err != nil || currentGroup != group || services.checkPair != nil && services.checkPair(ctx) != nil ||
-			transport.boundJSON(ctx) != nil || ctx.Err() != nil {
-			return sessionlaunch.ErrHeld
-		}
-		if checkFieldProof != nil {
-			previous := transport.checkPublication
-			transport.checkPublication = func(ctx context.Context) error {
-				if previous != nil && previous(ctx) != nil {
+			currentGroup, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
+			if err != nil || currentGroup != group || services.checkPair != nil && services.checkPair(ctx) != nil {
+				return sessionlaunch.ErrHeld
+			}
+			if step != nil {
+				reader, err := services.openReader(ctx, executable)
+				if err != nil || reader != stepReader || !services.historyReadSteps(reader) ||
+					!installed.SupportsHistoryGoalField(reader) {
 					return sessionlaunch.ErrHeld
 				}
-				if transport.stageObjective && transport.status != http.StatusOK {
-					return nil // A combined refusal carries no field.
+			}
+			return ctx.Err()
+		}
+		previous := transport.checkPublication
+		check := func(ctx context.Context) error {
+			if previous != nil && previous(ctx) != nil {
+				return sessionlaunch.ErrHeld
+			}
+			if pendingProgress == nil && transport.stageObjective && transport.status != 0 && transport.status != http.StatusOK {
+				return nil // A combined refusal carries no field.
+			}
+			if step != nil {
+				if err := checkRoute(ctx); err != nil {
+					return err
 				}
+			}
+			if checkFieldProof != nil {
 				return checkFieldProof(ctx)
+			}
+			return ctx.Err()
+		}
+		if pendingProgress != nil {
+			if checkFieldProof == nil {
+				return sessionlaunch.ErrHeld
+			}
+			if err := transport.bindReadProgress(ctx, pendingProgress, check); err != nil {
+				return err
+			}
+		} else {
+			if checkRoute(ctx) != nil || transport.boundJSON(ctx) != nil {
+				return sessionlaunch.ErrHeld
+			}
+			if checkFieldProof != nil || step != nil {
+				transport.checkPublication = check
 			}
 		}
 		publicationLocked = true
@@ -595,7 +732,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 		operations.GoalDirectoryWrite = directory
 	}
 	target = conversation.BackendTarget{Identity: id, Operations: operations,
-		Capabilities: conversation.Capabilities{GoalRead: true, GoalWrite: write}, Release: release}
+		Capabilities: conversation.Capabilities{GoalRead: true, GoalWrite: write, ReadSteps: step != nil}, Release: release}
 	if write {
 		// The resolver already holds the conversation lease through Release.
 		target.MutationLock = conversation.NewMutationLock()
@@ -677,6 +814,7 @@ type snajpagentProtectedHistoryServices struct {
 	checkPair            func(context.Context) error
 	openReader           func(context.Context, string) (string, error)
 	activityReader       func(string) bool
+	readStepReader       func(string) bool
 	requireCommittedLead bool
 	resources            *snajpagentResourceReader
 	open                 func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
@@ -1337,6 +1475,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	data := pageData{
 		ProtectedLead: true, ProtectedNavigation: trackingErr == nil, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
 		ProtectedTurns:             s.snajpagentProtectedPaging() && runtime.services.protected.turns,
+		ProtectedReadSteps:         s.snajpagentLandingReadSteps(ctx, runtime.services.protected, lead),
 		ProtectedStop:              s.snajpagentSelectedStop(),
 		ProtectedPlan:              planRecovery && (planGateway != "" || directKey != ""),
 		ProtectedPlanGateway:       planGateway,
@@ -1448,6 +1587,9 @@ func snajpagentLandingContinuity(audience snajpagentHistoryAudience, data *pageD
 	}
 	if data.ProtectedDurableDelivery {
 		fields = append(fields, data.ProtectedDurableDelivery)
+	}
+	if data.ProtectedReadSteps {
+		fields = append(fields, "protected-read-steps-v1")
 	}
 	return inputdelivery.Digest(fields)
 }
@@ -1960,6 +2102,7 @@ type snajpagentHistoryTransport struct {
 	refusal          context.Context
 	checkPublication func(context.Context) error
 	rememberTiming   func()
+	stepProgress     *history.ReadProgress
 	jsonEnd          [2]byte
 	objectiveBody    []byte
 	stageObjective   bool
@@ -2010,6 +2153,17 @@ func (w *snajpagentHistoryTransport) checkWrite() {
 
 func (w *snajpagentHistoryTransport) WriteHeader(status int) {
 	w.checkWrite()
+	if w.stepProgress != nil {
+		if status != http.StatusAccepted {
+			w.abort()
+		}
+		for name := range w.Header() {
+			if strings.HasPrefix(http.CanonicalHeaderKey(name), "X-Workspace-") {
+				delete(w.Header(), name)
+			}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if status != http.StatusServiceUnavailable {
 		w.Header().Del(snajpagentSendRenewalHeader)
 	}
@@ -2053,6 +2207,9 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 			header.Del(snajpagentSendFrontierHeader)
 			header.Del(snajpagentOrdinarySendHeader)
 			header.Del(snajpagentPublicHistoryHeader)
+		}
+		if w.stepProgress != nil && !bytes.Equal(data, []byte(`{"continuation":"`+w.stepProgress.Continuation+`"}`+"\n")) {
+			w.abort()
 		}
 		w.checkAdditionalPublication()
 		// The shared JSON encoder supplies the complete response, including
@@ -2110,12 +2267,20 @@ func (w *snajpagentHistoryTransport) finish() {
 	if w.terminal.FlushError() != nil {
 		w.abort()
 	}
+	if w.stepProgress != nil {
+		w.checkAdditionalPublication()
+	}
 	if w.rememberTiming != nil && time.Now().Before(w.deadline.at) {
 		// Completing the body can make the proxy close this connection.
 		// Keep the verified timing after local flush even if cleanup aborts.
 		w.rememberTiming()
 	}
 	if w.deadline.end(true) != nil {
+		w.abort()
+	}
+	// Release a waiting continuation only after flush, the final authority
+	// check and the write-deadline reset have all succeeded.
+	if w.stepProgress != nil && w.stepProgress.FinishPublication() != nil {
 		w.abort()
 	}
 	w.finished = true
@@ -2135,12 +2300,18 @@ func (w *snajpagentHistoryTransport) checkAdditionalPublication() {
 }
 
 func (w *snajpagentHistoryTransport) abortUnfinished() {
+	if !w.finished && w.stepProgress != nil {
+		w.stepProgress.Discard()
+	}
 	if !w.finished && w.deadline != nil {
 		w.deadline.abort()
 	}
 }
 
 func (w *snajpagentHistoryTransport) abort() {
+	if w.stepProgress != nil {
+		w.stepProgress.Discard()
+	}
 	if w.finished || w.deadline == nil {
 		_ = w.terminal.SetWriteDeadline(time.Now())
 	} else {
@@ -2487,7 +2658,7 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 	return lead, nil
 }
 
-func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug string) (target conversation.BackendTarget, err error) {
+func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, readStep, selector string) (target conversation.BackendTarget, err error) {
 	runtime := s.snajpagentHistory
 	grant := runtime.currentHistoryGrant(ctx)
 	transport, _ := ctx.Value(snajpagentHistoryWriteKey{}).(*snajpagentHistoryTransport)
@@ -2496,6 +2667,9 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		return target, sessionlaunch.ErrHeld
 	}
 	if grant.audience.archived {
+		if readStep != "" {
+			return target, sessionlaunch.ErrHeld
+		}
 		return s.resolveSnajpagentArchivedHistory(ctx, scope, grant, transport)
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -2510,6 +2684,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	var openPublicDirectOffer func(context.Context) (snajpagentPublicDirectOffer, error)
 	var timing *snajpagentHistoryTiming
 	readerExecutable := ""
+	var step *history.ReadStep
 	var retire bool
 	var withdrawThrough uint64
 	mounted := runtime.services.protected.checkPair != nil
@@ -2518,6 +2693,9 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	runtime.publication.RUnlock()
 	release := func() {
 		defer func() {
+			if step != nil {
+				step.Discard()
+			}
 			if unlockPublication != nil {
 				unlockPublication()
 			}
@@ -2603,6 +2781,11 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	if pinned.active && readerExecutable == "" {
 		return target, sessionlaunch.ErrHeld
 	}
+	readSteps := mounted && paging && services.turns && services.historyReadSteps(readerExecutable)
+	ctx, step, err = beginSnajpagentReadStep(ctx, grant, readStep, "lead-history", selector, readSteps)
+	if err != nil {
+		return target, err
+	}
 	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: custody.Spec.Worker.WorkingDirectory, Generation: audience.handle.Generation}
 	source := pinned.source
@@ -2638,7 +2821,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		return target, sessionlaunch.ErrHeld
 	}
 
-	historyPage := &snajpagentProtectedHistoryPage{Reader: reader, ctx: ctx, paging: paging, turns: paging && services.turns,
+	historyPage := &snajpagentProtectedHistoryPage{Reader: reader, ctx: ctx, paging: paging, turns: paging && services.turns, step: step,
 		present: func(page *backend.TranscriptPage) {
 			s.presentSnajpagentHistory(page)
 			transport.Header().Set(snajpagentHistoryMarkdownHeader, "1")
@@ -2648,7 +2831,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		historyPage.preferPublic = selectedReader != nil
 		historyPage.tryPublicNewest = pinned.active || mounted && continuity == nil &&
 			s.prefersSnajpagentPrimaryLeadDisplay(lead, planPage)
-		readPublic := func(cursor backend.HistoryCursor, receiptOnly bool) (backend.TranscriptPage, error) {
+		readPublic := func(ctx context.Context, cursor backend.HistoryCursor, publicStep *history.ReadStep, receiptOnly bool) (backend.TranscriptPage, error) {
 			var candidate snajpagentPublicHistoryReader
 			selectReader := func() (snajpagentPublicHistoryReader, error) {
 				witness, err := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, selectedReader)
@@ -2658,12 +2841,12 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				}
 				return candidate, err
 			}
-			display, err := s.openSnajpagentPublicHistory(ctx, grant, lead, pinned, id, status, executable, receiptOnly, selectReader, withTiming)
+			display, err := s.openSnajpagentPublicHistory(ctx, grant, lead, pinned, id, status, executable, receiptOnly, publicStep, selectReader, withTiming)
 			receiptHold := errors.Is(err, errSnajpagentPublicHistoryFilePending) || errors.Is(err, errSnajpagentPublicHistoryOrdinaryPending)
 			if err != nil && !receiptHold && (!errors.Is(err, errSnajpagentPublicHistoryLookupTimeout) || display.checkInputs == nil) {
 				return backend.TranscriptPage{}, err
 			}
-			if display.checkInputs == nil && display.attached.check == nil {
+			if publicStep == nil && display.checkInputs == nil && display.attached.check == nil {
 				defer display.close()
 			} else {
 				closePublicStore = display.close
@@ -2686,7 +2869,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				selectedReader == nil && errors.Is(err, history.ErrHelperUnavailable)) {
 				return backend.TranscriptPage{}, sessionlaunch.ErrHeld
 			}
-			if err == nil {
+			var progress *history.ReadProgress
+			if err == nil || errors.As(err, &progress) {
 				publicProjection, publicClipped, publicReader, publicFiles = true, display.clipped, candidate, display.files
 				openPublicDirectOffer = display.openDirectOffer
 				if display.attached.check != nil {
@@ -2739,22 +2923,66 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			}
 			return result, err
 		}
-		historyPage.readPublic = func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
-			return readPublic(cursor, false)
+		historyPage.readPublic = func(ctx context.Context, cursor backend.HistoryCursor, step *history.ReadStep) (backend.TranscriptPage, error) {
+			return readPublic(ctx, cursor, step, false)
 		}
 		if selectedReader == nil && !pinned.active && s.snajpagentOrdinarySendScope(lead) {
 			// Check for a retained receipt before an idle reload can adopt a
 			// strict page. A normal cut does not start the public helper here.
 			historyPage.readOrdinaryHold = func() (backend.TranscriptPage, error) {
-				return readPublic("", true)
+				return readPublic(ctx, "", step, true)
 			}
 		}
 	}
+	checkReadStep := func(ctx context.Context) error {
+		if ctx.Err() != nil || runtime.grants[scope] != grant || services.checkPair(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		current, err := lead.reopen(ctx, scope)
+		if err != nil || !reflect.DeepEqual(current, custody) {
+			return sessionlaunch.ErrHeld
+		}
+		currentGroup, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
+		if err != nil || currentGroup != group || pinned.recheck(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		reader, err := services.openReader(ctx, executable)
+		if err != nil || reader != readerExecutable || !services.historyReadSteps(reader) {
+			return sessionlaunch.ErrHeld
+		}
+		selected := grant.publicReader.Load()
+		if !publicProjection {
+			if selected != selectedReader && selected != snajpagentStrictHistorySelection {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		}
+		if selected != nil && *selected != publicReader || !publicFiles.unchanged() ||
+			checkPublicInputs != nil && checkPublicInputs(ctx) != nil ||
+			checkPublicAttachments != nil && checkPublicAttachments(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		witness, err := s.snajpagentPublicHistoryWitness(ctx, lead, pinned, &publicReader)
+		if err != nil || witness != publicReader.witness {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	historyPage.publishProgress = func(progress *history.ReadProgress) error {
+		runtime.publication.RLock()
+		if err := transport.bindReadProgress(ctx, progress, checkReadStep); err != nil {
+			runtime.publication.RUnlock()
+			return err
+		}
+		unlockPublication = runtime.publication.RUnlock
+		return &backend.ReadProgress{Continuation: progress.Continuation}
+	}
 	historyPage.publish = func(newest bool, page *backend.TranscriptPage) error {
+		lagged := step != nil && step.Cut() != (history.Watermark{}) && step.Cut() != pinned.bound
 		var queueOrigins string
 		if annotated != nil && !publicProjection {
 			s.snajpagentHistoryAttachments(ctx, grant, lead, continuity, annotated.rows, page)
-			if mounted {
+			if mounted && !lagged {
 				queueOrigins = s.snajpagentHistoryQueueOrigins(ctx, grant, lead, writerContinuity, pinned, page)
 			}
 		}
@@ -2773,7 +3001,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				})
 			return err
 		}
-		sendEligible := !pinned.active && paging && newest && custody.Spec.Worker.ManagedNewV1 != "" &&
+		sendEligible := !lagged && !pinned.active && paging && newest && custody.Spec.Worker.ManagedNewV1 != "" &&
 			pinned.observe != nil && services.admitSend != nil
 		if sendEligible {
 			unlockDestination, sendEligible = s.checkSnajpagentHistorySendOffer(ctx, lead, checkPublicSend, openPublicDirectOffer, func(ctx context.Context) error {
@@ -2810,13 +3038,13 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}
 		var initialPrompt backend.TranscriptEntry
 		var checkOperator func(context.Context) error
-		if mounted && newest && pinned.active && !publicProjection && pinned.observe != nil && s.config.SnajpagentNew != nil {
+		if mounted && !lagged && newest && pinned.active && !publicProjection && pinned.observe != nil && s.config.SnajpagentNew != nil {
 			initialPrompt = snajpagentWorkingInitialPrompt(lead, page, timing, pinned.bound)
 			checkOperator = s.config.SnajpagentNew.CheckOperator
 		}
 		var state sessionview.State
 		selection := lead.selection
-		planReady := !publicProjection && !custody.Spec.Worker.NativeDirect && newest &&
+		planReady := !lagged && !publicProjection && !custody.Spec.Worker.NativeDirect && newest &&
 			planPage != nil && planPage.answer != nil && pinned.observe != nil
 		if sendEligible && (custody.Spec.Worker.FixedPrimarySelection ||
 			!custody.Spec.Worker.NativeDirect && lead.receipt.Request.Team == nil && services.selectionMenu != nil) &&
@@ -2870,7 +3098,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}
 		var ordinaryFrontier string
 		// Ordinary recovery still requires a complete inventory at the live cut.
-		if !publicClipped && mounted && services.direct != nil && readerExecutable != "" {
+		if !lagged && !publicClipped && mounted && services.direct != nil && readerExecutable != "" {
 			ordinaryFrontier = s.snajpagentOrdinaryHistoryOffer(ctx, grant, lead, pinned, frontier, state, timing, page)
 		}
 		var planRow, planSame, planTransfer string
@@ -3016,7 +3244,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		if queueOrigins != "" {
 			bindSnajpagentHistoryQueueOrigins(transport, queueOrigins, s.config.SnajpagentNew.CheckOperator)
 		}
-		if newest && timing != nil {
+		if newest && !lagged && timing != nil {
 			transport.rememberTiming = func() {
 				if publicProjection && !publicClipped {
 					timing.wake.reader, timing.wake.observedAt = publicReader, timing.observedAt
@@ -3024,12 +3252,21 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				grant.rememberHistoryTiming(timing)
 			}
 		}
+		if step != nil {
+			previous := transport.checkPublication
+			transport.checkPublication = func(ctx context.Context) error {
+				if previous != nil && previous(ctx) != nil {
+					return sessionlaunch.ErrHeld
+				}
+				return checkReadStep(ctx)
+			}
+		}
 		unlockPublication = runtime.publication.RUnlock
 		publish = true
 		return nil
 	}
 	return conversation.BackendTarget{Identity: id, Operations: backend.Operations{Verify: reader, Page: historyPage},
-		Capabilities: conversation.Capabilities{Read: true}, Release: release}, nil
+		Capabilities: conversation.Capabilities{Read: true, ReadSteps: readSteps}, Release: release}, nil
 }
 
 // Take destination exclusion before the publication read lock. The ordinary
@@ -3320,13 +3557,15 @@ func snajpagentWorkingInitialPrompt(lead *snajpagentHistoryLead, page *backend.T
 
 type snajpagentProtectedHistoryPage struct {
 	*history.Reader
-	ctx     context.Context
-	paging  bool
-	turns   bool
-	publish func(newest bool, page *backend.TranscriptPage) error
-	present func(*backend.TranscriptPage)
+	ctx             context.Context
+	paging          bool
+	turns           bool
+	publish         func(newest bool, page *backend.TranscriptPage) error
+	step            *history.ReadStep
+	publishProgress func(*history.ReadProgress) error
+	present         func(*backend.TranscriptPage)
 
-	readPublic       func(backend.HistoryCursor) (backend.TranscriptPage, error)
+	readPublic       func(context.Context, backend.HistoryCursor, *history.ReadStep) (backend.TranscriptPage, error)
 	readOrdinaryHold func() (backend.TranscriptPage, error)
 	preferPublic     bool
 	tryPublicNewest  bool
@@ -3342,12 +3581,32 @@ func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backen
 	}
 	var page backend.TranscriptPage
 	var err error
+	var lane history.ReadStepLane
+	if p.step != nil {
+		lane = p.step.Lane()
+	}
 	switch {
+	case lane == history.ReadStepDisplay:
+		if p.readPublic == nil {
+			return backend.TranscriptPage{}, history.ErrReadStepDenied
+		}
+		page, err = p.readPublic(p.ctx, cursor, p.step)
+	case lane == history.ReadStepStrict:
+		page, err = p.Reader.ReadPage(p.ctx, id, cursor)
+		if p.readPublic != nil && cursor == "" && errors.Is(err, history.ErrProtectedCoverage) {
+			fallback := p.step.PublicFallback()
+			public, publicErr := p.readPublic(fallback.Context(p.ctx), cursor, fallback)
+			if !errors.Is(publicErr, errSnajpagentPublicHistoryOutsideScope) && !errors.Is(publicErr, errSnajpagentPublicHistoryDelivery) {
+				page, err = public, publicErr
+			}
+		}
+	case lane != 0:
+		return backend.TranscriptPage{}, history.ErrReadStepDenied
 	case p.preferPublic || p.tryPublicNewest && cursor == "":
-		page, err = p.readPublic(cursor)
+		page, err = p.readPublic(p.ctx, cursor, p.step)
 		p.strictFallback = cursor == "" && errors.Is(err, errSnajpagentPublicHistoryDelivery)
 		if p.strictFallback || !p.preferPublic && (errors.Is(err, errSnajpagentPublicHistoryOutsideScope) ||
-			errors.Is(err, history.ErrProtectedCoverage) || errors.Is(err, history.ErrHelperUnavailable)) {
+			errors.Is(err, history.ErrProtectedCoverage) || p.step == nil && errors.Is(err, history.ErrHelperUnavailable)) {
 			page, err = p.Reader.ReadPage(p.ctx, id, cursor)
 		}
 	default:
@@ -3359,11 +3618,19 @@ func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backen
 		}
 		page, err = p.Reader.ReadPage(p.ctx, id, cursor)
 		if p.readPublic != nil && cursor == "" && errors.Is(err, history.ErrProtectedCoverage) {
-			public, publicErr := p.readPublic(cursor)
+			public, publicErr := p.readPublic(p.ctx, cursor, p.step)
 			if !errors.Is(publicErr, errSnajpagentPublicHistoryOutsideScope) && !errors.Is(publicErr, errSnajpagentPublicHistoryDelivery) {
 				page, err = public, publicErr
 			}
 		}
+	}
+	var progress *history.ReadProgress
+	if errors.As(err, &progress) {
+		if p.step == nil || p.publishProgress == nil {
+			progress.Discard()
+			return backend.TranscriptPage{}, sessionlaunch.ErrHeld
+		}
+		return backend.TranscriptPage{}, p.publishProgress(progress)
 	}
 	if err != nil {
 		return backend.TranscriptPage{}, err

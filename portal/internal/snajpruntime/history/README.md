@@ -118,6 +118,42 @@ optional user row stays outside the paging cursor. The sealed turn supplies
 the same row ID, and the browser clears the open caption when the proof or
 selection changes.
 
+## Qualified read steps
+
+An opted-in protected read can advance without producing a page. A qualified
+public display sends `read_steps:1` in setup and requires the same readiness
+echo. Strict reads retain their existing progress frame and request shape.
+A step must match the session and complete frozen request and carry an empty
+row array. Progress normally advances the verified staged or checked
+sequence. Only a qualified stepped Room helper may report `room_checked`,
+the unsigned 64-bit sequence of the last verified record in an earlier
+prefix. In that case, `staged` equals the frozen watermark sequence,
+`checked` is the parked candidate's sequence, and
+`0 < room_checked < checked`.
+If `staged` and `checked` are unchanged, `room_checked` must strictly increase
+from zero or its prior value. At the same `checked`, a reported `room_checked`
+cannot regress or disappear. An advance in `checked` can reset or omit the
+counter. The HTTP progress response still carries only the continuation. Only
+a terminal page uses the normal transcript and Older cursor contracts.
+
+Each active read keeps one single-use continuation in its existing helper
+slot. The grant, child, route, request and cut must match when the lane
+atomically consumes it. A competing request cannot replace a pending scan.
+Keep the fresh caller pin through each step and publication, then release it
+before returning. Idle expiry uses the existing helper exchange budget.
+Eviction, authority changes and interrupted exchanges retire the child.
+A resumed cut can survive certified append under the route's pin rules.
+The reader performs no work between steps. One-shot callers retain their
+existing response contract.
+
+An oversized qualified setup commits the ordered input inventories by count
+and digest. The native reader requests each next window within the same
+exchange. The portal sends complete entries within the 32 KiB setup frame
+limit and binds every demand to the exact request and session. A new step
+re-proves its frozen inventories. Setup traffic cannot advance the read.
+The native input join checks the complete commitments before returning a
+page. Legacy setup and its per-entry limits remain in use.
+
 ## Private live preview fixture
 
 `ForwardFixture` opens a separate forward lane for an authorized live fixture.

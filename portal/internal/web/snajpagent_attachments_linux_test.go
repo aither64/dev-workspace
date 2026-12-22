@@ -973,7 +973,7 @@ func checkProtectedAttachmentHTTPLostReply(t *testing.T, paired, pairOriginal, r
 		f.withStore(t, func(store *inputdelivery.ManagedStore) error {
 			bound := history.Watermark{Sequence: seq + 5, End: 5000, SHA256: planDigest("public file cut")}
 			attached := make(map[uint64]inputdelivery.ManagedAttempt)
-			inputs, digest, err := readSnajpagentPublicInputsWithFiles(ctx, lead, bound, store, nil, attached)
+			inputs, digest, err := readSnajpagentPublicInputsWithFiles(ctx, lead, bound, store, nil, attached, false)
 			want := planDigest(fmt.Sprintf("%d:%s\nfile:%d:%d:%s:%s:%s\n",
 				lead.custody.Input.Sequence, lead.receipt.Request.InitialInput.WireSHA256, seq,
 				saved.Intent.Frontier.End, saved.Intent.Frontier.SHA256, saved.Intent.TextSHA256, selection.PrivateInputSHA256))
@@ -1196,9 +1196,9 @@ func checkProtectedAttachmentHistorySettlement(t *testing.T, f *protectedDirectH
 			page := &snajpagentProtectedHistoryPage{Reader: strict, ctx: ctx, paging: true, turns: true,
 				preferPublic: currentReader == selected, tryPublicNewest: true,
 				publish: func(bool, *backend.TranscriptPage) error { return nil }}
-			page.readPublic = func(cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
+			page.readPublic = func(_ context.Context, cursor backend.HistoryCursor, _ *history.ReadStep) (backend.TranscriptPage, error) {
 				attached := make(map[uint64]inputdelivery.ManagedAttempt)
-				inputs, _, err := readSnajpagentPublicInputsWithFiles(ctx, lead, view.Watermark, store, nil, attached)
+				inputs, _, err := readSnajpagentPublicInputsWithFiles(ctx, lead, view.Watermark, store, nil, attached, false)
 				if err != nil {
 					return backend.TranscriptPage{}, err
 				}

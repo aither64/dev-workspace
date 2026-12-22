@@ -149,7 +149,7 @@ type snajpagentOpenedMemberPublicHistory struct {
 func (s *Server) openSnajpagentMemberPublicHistory(ctx context.Context, op *SnajpagentTeamScope,
 	grant *snajpagentHistoryGrant, pool *history.HelperPool, ready teamruntime.SnajpagentReadyMember,
 	request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory,
-	selected *snajpagentPublicHistoryReader, checkScope func(context.Context) error,
+	selected *snajpagentPublicHistoryReader, checkScope func(context.Context) error, readSteps bool,
 ) (snajpagentOpenedMemberPublicHistory, error) {
 	var result snajpagentOpenedMemberPublicHistory
 	member, qualified := s.qualifiedSnajpagentMemberStartup(op, ready, request, pinned, true)
@@ -194,6 +194,7 @@ func (s *Server) openSnajpagentMemberPublicHistory(ctx context.Context, op *Snaj
 	if err := requireSnajpagentMemberPublicInputs(ctx, store, request); err != nil {
 		return result, err
 	}
+	bound.admission.ReadSteps = readSteps
 	source, err := pool.PublicDisplaySource(bound.admission)
 	if err != nil {
 		return result, history.ErrSourceLost
@@ -228,9 +229,9 @@ func (s *Server) openSnajpagentMemberPublicHistory(ctx context.Context, op *Snaj
 func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.ResponseWriter, r *http.Request,
 	op *SnajpagentTeamScope, grant *snajpagentHistoryGrant, ready teamruntime.SnajpagentReadyMember, identity backend.Identity,
 	request snajpagentProtectedSourceRequest, pinned snajpagentPinnedHistory, cursor backend.HistoryCursor,
-	selected *snajpagentPublicHistoryReader, checkScope func(context.Context) error,
+	selected *snajpagentPublicHistoryReader, checkScope func(context.Context) error, step *history.ReadStep,
 ) error {
-	opened, err := s.openSnajpagentMemberPublicHistory(ctx, op, grant, grant.helpers, ready, request, pinned, selected, checkScope)
+	opened, err := s.openSnajpagentMemberPublicHistory(ctx, op, grant, grant.helpers, ready, request, pinned, selected, checkScope, step != nil)
 	if err != nil {
 		return err
 	}
@@ -254,6 +255,22 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 	}
 	revision := op.Roster.Revision
 	page, err := reader.ReadPage(ctx, identity, cursor)
+	recheck := func(ctx context.Context) error {
+		_, err := observe(ctx)
+		return err
+	}
+	var progress *history.ReadProgress
+	if step != nil && errors.As(err, &progress) {
+		check := func(ctx context.Context) error {
+			selection := grant.memberTiming.load(revision, identity.ScopeKey)
+			if selection.strict || (selection.display == nil) != (selected == nil) ||
+				selected != nil && *selection.display != *selected {
+				return history.ErrSourceLost
+			}
+			return recheck(ctx)
+		}
+		return s.publishSnajpagentTeamReadProgress(ctx, w, grant, progress, check)
+	}
 	if err != nil {
 		if selected != nil && errors.Is(err, context.DeadlineExceeded) &&
 			s.retrySnajpagentMemberPage(r.Context(), w, grant, revision, proof, pinned.bound, observe) {
@@ -262,9 +279,8 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 		return err
 	}
 	page.ThreadID = identity.ScopeKey
-	recheck := func(ctx context.Context) error {
-		_, err := observe(ctx)
-		return err
+	if step != nil && step.Cut() != (history.Watermark{}) && step.Cut() != pinned.bound {
+		timing = nil
 	}
 	var rememberTiming func()
 	if timing != nil {

@@ -35,6 +35,7 @@ type PublicDisplayAdmission struct {
 	MemberRoom    string
 	TimerWakes    bool
 	TimerDue      bool // negotiated only with the qualified live display reader
+	ReadSteps     bool // qualified matched display reader and opted-in read
 	PrivateInputs []PublicDisplayPrivateInput
 	// ManagedPlain enables the qualified reader’s independent plain input
 	// projection. A non-nil empty slice still opts in.
@@ -49,24 +50,28 @@ type PublicDisplayAdmission struct {
 type PublicDisplayPrivateInput struct {
 	Sequence     uint64                   `json:"seq"`
 	PrivateInput sessionview.PrivateInput `json:"private_input"`
+	SHA256       string                   `json:"-"`
 }
 
 // Even the smallest valid item needs these bytes in the private setup.
 const MaxPublicDisplayPrivateInputs = helperSetupBytes / len(`{"seq":1,"private_input":{"visible_bytes":0,"literals":["x"]}}`)
 
 type publicDisplaySetup struct {
-	Config             string                       `json:"config"`
-	ConfigSHA256       string                       `json:"config_sha256"`
-	AuthDir            string                       `json:"auth_dir"`
-	AuthDirectory      protectedFileID              `json:"auth_directory"`
-	AuthRevisionSHA256 string                       `json:"auth_revision_sha256"`
-	TimerDue           uint8                        `json:"timer_due,omitempty"`
-	InitialSeq         uint64                       `json:"initial_seq,omitempty"`
-	Startup            *sessionview.StartupAnchor   `json:"startup,omitempty"`
-	Witness            *sessionview.DirectWatermark `json:"witness,omitempty"`
-	Room               *publicDisplayRoomSetup      `json:"room,omitempty"`
-	PrivateInputs      []PublicDisplayPrivateInput  `json:"private_inputs,omitempty"`
-	ManagedPlain       *[]uint64                    `json:"managed_plain,omitempty"`
+	Config              string                       `json:"config"`
+	ConfigSHA256        string                       `json:"config_sha256"`
+	AuthDir             string                       `json:"auth_dir"`
+	AuthDirectory       protectedFileID              `json:"auth_directory"`
+	AuthRevisionSHA256  string                       `json:"auth_revision_sha256"`
+	ReadSteps           uint8                        `json:"read_steps,omitempty"`
+	TimerDue            uint8                        `json:"timer_due,omitempty"`
+	InitialSeq          uint64                       `json:"initial_seq,omitempty"`
+	Startup             *sessionview.StartupAnchor   `json:"startup,omitempty"`
+	Witness             *sessionview.DirectWatermark `json:"witness,omitempty"`
+	Room                *publicDisplayRoomSetup      `json:"room,omitempty"`
+	PrivateInputs       []PublicDisplayPrivateInput  `json:"private_inputs,omitempty"`
+	ManagedPlain        *[]uint64                    `json:"managed_plain,omitempty"`
+	ManagedPlainWindow  *displayInputCommitment      `json:"managed_plain_window,omitempty"`
+	PrivateInputsWindow *displayInputCommitment      `json:"private_inputs_window,omitempty"`
 }
 
 type publicDisplayRoomSetup struct {
@@ -144,7 +149,7 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 	var captionBytes map[uint64]int
 	if len(admission.PrivateInputs) != 0 {
 		if room != nil || startup != nil || admission.Conversation.Member != "lead" ||
-			len(admission.PrivateInputs) > MaxPublicDisplayPrivateInputs {
+			!admission.ReadSteps && len(admission.PrivateInputs) > MaxPublicDisplayPrivateInputs {
 			return publicDisplaySource{}, ErrSourceLost
 		}
 		captionBytes = make(map[uint64]int, len(admission.PrivateInputs))
@@ -185,13 +190,27 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 	if admission.TimerDue {
 		fields.TimerDue = 1
 	}
-	setup, err := json.Marshal(fields)
-	if err == nil && len(setup)+1 > helperSetupBytes && fields.TimerDue != 0 {
+	if admission.ReadSteps {
+		fields.ReadSteps = 1
+	}
+	var windows displayInputWindows
+	var setup []byte
+	var err error
+	if len(admission.PrivateInputs) <= MaxPublicDisplayPrivateInputs {
+		setup, err = json.Marshal(fields)
+	}
+	if err == nil && admission.ReadSteps && (setup == nil || len(setup)+1 > helperSetupBytes) {
+		windows, err = windowDisplayInputs(&fields)
+		if err == nil {
+			setup, err = json.Marshal(fields)
+		}
+	}
+	if err == nil && !admission.ReadSteps && len(setup)+1 > helperSetupBytes && fields.TimerDue != 0 {
 		// Prefer the caller's existing row coverage over optional timing.
 		fields.TimerDue = 0
 		setup, err = json.Marshal(fields)
 	}
-	if err == nil && len(setup)+1 > helperSetupBytes && fields.ManagedPlain != nil {
+	if err == nil && !admission.ReadSteps && len(setup)+1 > helperSetupBytes && fields.ManagedPlain != nil {
 		// With the complete digest and original setup, the legacy reader path
 		// can still verify chat that needs no independent plain input coverage.
 		fields.ManagedPlain = nil
@@ -205,10 +224,12 @@ func preparePublicDisplayScope(helper *helperSource, admission PublicDisplayAdmi
 	helper.key.mode = publicDisplayMode
 	helper.key.redactionHash = sha256.Sum256(setup)
 	helper.timerDue = fields.TimerDue != 0
+	helper.readSteps = fields.ReadSteps != 0
 	helper.member.display = true
 	helper.member.room = room != nil
 	return publicDisplaySource{helper: helper, inputSHA256: admission.InputSHA256,
-		startupWitness: Watermark(admission.StartupWitness), captionBytes: captionBytes, memberRoom: admission.MemberRoom, managedPlain: admission.ManagedPlain}, nil
+		startupWitness: Watermark(admission.StartupWitness), captionBytes: captionBytes, memberRoom: admission.MemberRoom,
+		managedPlain: admission.ManagedPlain, windows: windows}, nil
 }
 
 type publicDisplaySource struct {
@@ -220,6 +241,7 @@ type publicDisplaySource struct {
 	memberRoom     string
 	timerWakes     uint8
 	managedPlain   []uint64
+	windows        displayInputWindows
 }
 
 type publicDisplayRequest struct {
@@ -243,6 +265,17 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 			return NativePage{}, ErrSourceLost
 		}
 		bound = source.displayCeiling
+	}
+	step := activeReadStep(ctx)
+	if step != nil {
+		if !helper.readSteps || step.Lane() != 0 && step.Lane() != ReadStepDisplay {
+			return NativePage{}, ErrReadStepDenied
+		}
+		var err error
+		bound, page, err = applyReadStepCut(step, bound, page)
+		if err != nil {
+			return NativePage{}, err
+		}
 	}
 	older := page.Before <= page.Watermark.Sequence
 	floor := scope.initial.Sequence
@@ -274,19 +307,64 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 	if older {
 		req.Before = page.Before
 	}
-	return runHelper(ctx, helper, older, func(slot *helperSlot) (NativePage, error) {
-		req.timerDue = helper.timerDue
+	return runPublicDisplayStep(ctx, source, older, step, readStepCursor{cut: bound, page: page}, req, source.timerWakes,
+		func(fields helperFields, req publicDisplayRequest) (NativePage, error) {
+			return decodePublicDisplayPage(fields, page.Target, page.Watermark, req, floor, scope.startup.Valid(), source.captionBytes, source.memberRoom, source.managedPlain)
+		})
+}
+
+func runPublicDisplayStep[T any](ctx context.Context, source publicDisplaySource, older bool, step *ReadStep,
+	cursor readStepCursor, req publicDisplayRequest, timerWakes uint8,
+	decode func(helperFields, publicDisplayRequest) (T, error),
+) (T, error) {
+	req.timerDue = source.helper.timerDue
+	limit := helperRequestBytes + int(req.Timing)*timingRequestBytes + int(req.Activity)*activityRequestBytes
+	return runPublicReadStep(ctx, source, older, step, cursor, timerWakes, limit, &req, &req,
+		func(raw json.RawMessage) bool { return echoesPublicDisplayRequest(raw, req) },
+		func(fields helperFields) (T, error) { return decode(fields, req) })
+}
+
+func runPublicReadStep[T any](ctx context.Context, source publicDisplaySource, older bool, step *ReadStep,
+	cursor readStepCursor, timerWakes uint8, limit int, base *publicDisplayRequest, request any,
+	echoes func(json.RawMessage) bool, decode func(helperFields) (T, error),
+) (T, error) {
+	helper := source.helper
+	return runCheckedHelper(ctx, helper, older, step, func(slot *helperSlot) (T, error) {
+		var zero T
 		if slot.child.timerWakes {
-			req.TimerWakes = source.timerWakes
+			base.TimerWakes = timerWakes
 		}
-		if source.managedPlain != nil && req.TimerWakes != 1 {
-			return NativePage{}, ErrProtectedUnsupported
+		if source.managedPlain != nil && base.TimerWakes != 1 {
+			return zero, ErrProtectedUnsupported
 		}
-		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+int(req.Timing)*timingRequestBytes+int(req.Activity)*activityRequestBytes+int(req.TimerWakes)*timerWakesRequestBytes)
+		var err error
+		cursor.frame, err = readStepFrame(step, request)
 		if err != nil {
-			return NativePage{}, err
+			return zero, err
 		}
-		return decodePublicDisplayPage(fields, page.Target, page.Watermark, req, floor, scope.startup.Valid(), source.captionBytes, source.memberRoom, source.managedPlain)
+		if step != nil {
+			cursor.inputs = step.cursor.inputs
+		}
+		fields, err := slot.child.exchangeDisplayRequest(request, limit+int(base.TimerWakes)*timerWakesRequestBytes,
+			helper.key.ref.NativeID, source.windows, &cursor.inputs)
+		if err != nil {
+			return zero, err
+		}
+		var kind string
+		if fields.read("type", &kind) && kind == "protected_progress" && step != nil {
+			var session string
+			if !fields.read("session", &session) || session != helper.key.ref.NativeID || !echoes(fields["request"]) {
+				return zero, ErrSourceLost
+			}
+			cursor.result, err = decodePagingProgressFrame(fields, cursor.cut, step.cursor.result, helper.member.room)
+			return zero, err
+		}
+		return decode(fields)
+	}, func(slot *helperSlot) error {
+		if cursor.result == (pagingProgress{}) {
+			return nil
+		}
+		return helper.nextReadStep(slot, step, cursor)
 	})
 }
 
@@ -307,31 +385,59 @@ func (p *HelperPool) ReadPublicRoom(ctx context.Context, admission PublicDisplay
 		return sessionview.IRCPage{}, err
 	}
 	source.helper.checkPagingPin = func(ctx context.Context) error { return pin.RecheckRoomPrefix(ctx, room) }
+	if step := activeReadStep(ctx); step != nil {
+		cut := source.helper.pagingBound
+		page, err := source.readSteppedRoom(ctx, owner, route, before, admission.TimerWakes, readStepCursor{
+			cut: cut, turn: pin.State.ActiveTurnID, active: pin.State.Active,
+			roomLive: roomReadObservation{bound: cut, schema: pin.State.Schema},
+		}, step)
+		if progress, ok := err.(*ReadProgress); ok {
+			progress.roomObservation = func() (roomReadObservation, error) {
+				live, schema, err := pin.RoomPrefixObservation(room)
+				return roomReadObservation{bound: Watermark(live), schema: schema}, err
+			}
+		}
+		return page, err
+	}
 	return source.readRoom(ctx, owner, route, before, admission.TimerWakes && admission.Conversation.Member == "lead")
 }
 
 func (source publicDisplaySource) readRoom(ctx context.Context, owner sessionview.Identity, route sessionview.IRCRoute, before uint64, timerWakes bool) (sessionview.IRCPage, error) {
+	return source.readSteppedRoom(ctx, owner, route, before, timerWakes, readStepCursor{cut: source.helper.pagingBound}, nil)
+}
+
+func (source publicDisplaySource) readSteppedRoom(ctx context.Context, owner sessionview.Identity, route sessionview.IRCRoute,
+	before uint64, timerWakes bool, cursor readStepCursor, step *ReadStep,
+) (sessionview.IRCPage, error) {
 	helper := source.helper
-	snapshot, bound := helper.key.protected.source, helper.pagingBound
+	snapshot := helper.key.protected.source
+	if step != nil {
+		if !helper.readSteps || cursor.active && cursor.turn == "" || step.Lane() != 0 && step.Lane() != ReadStepRoom {
+			return sessionview.IRCPage{}, ErrReadStepDenied
+		}
+		if step.slot != nil {
+			old := step.cursor
+			if cursor.active != old.active || cursor.turn != old.turn ||
+				!cursor.roomLive.follows(old.roomLive, cursor.active) {
+				step.Discard()
+				return sessionview.IRCPage{}, ErrReadStepDenied
+			}
+			cursor.cut = old.cut
+		}
+	}
+	bound := cursor.cut
 	if snapshot.Owner.SessionID != owner.SessionID || snapshot.Owner.InstanceID != owner.InstanceID || before > bound.Sequence {
 		return sessionview.IRCPage{}, ErrSourceLost
 	}
 	req := publicDisplayRequest{Watermark: helperWatermark(bound), Directory: protectedIdentity(snapshot.Directory),
 		Journal: protectedIdentity(snapshot.Journal), Through: bound.Sequence, Before: before, InputSHA: source.inputSHA256}
-	// IRC Before is an exclusive position in the exact current signed journal,
-	// so a request can open a fresh bounded scan after helper eviction.
-	return runHelper(ctx, helper, false, func(slot *helperSlot) (sessionview.IRCPage, error) {
-		// This advertisement is scoped to the child started with Room setup.
-		if timerWakes && slot.child.timerWakes {
-			req.TimerWakes = 1
-		}
-		if source.managedPlain != nil && req.TimerWakes != 1 {
-			return sessionview.IRCPage{}, ErrProtectedUnsupported
-		}
-		fields, err := slot.child.exchangeProtectedLimit(req, helperRequestBytes+int(req.TimerWakes)*timerWakesRequestBytes)
-		if err != nil {
-			return sessionview.IRCPage{}, err
-		}
+	var wakes uint8
+	if timerWakes {
+		wakes = 1
+	}
+	// A fresh Room read can open a bounded scan. A continued read can only
+	// use the exact slot and the same joined operator route and open turn.
+	return runPublicDisplayStep(ctx, source, false, step, cursor, req, wakes, func(fields helperFields, _ publicDisplayRequest) (sessionview.IRCPage, error) {
 		var kind string
 		if fields.read("type", &kind) && (kind == "coverage_hold" || kind == "error") {
 			return sessionview.IRCPage{}, protectedRefusal(fields, kind)
@@ -353,7 +459,7 @@ func (source publicDisplaySource) readRoom(ctx context.Context, owner sessionvie
 	})
 }
 
-func (child *historyChild) readyPublicDisplay(setup []byte, session string, timerDue bool) error {
+func (child *historyChild) readyPublicDisplay(setup []byte, session string, timerDue, readSteps bool) error {
 	reply, err := child.roundTrip(setup, helperReadyBytes)
 	if err != nil {
 		return err
@@ -365,18 +471,40 @@ func (child *historyChild) readyPublicDisplay(setup []byte, session string, time
 	if advertised {
 		expected++
 	}
-	var due uint8
+	var due, steps uint8
+	if readSteps {
+		expected++
+	}
 	if timerDue {
 		expected++
 	}
 	if reply.kind != "display_ready" || !reply.fields.read("session", &echoed) || echoed != session ||
 		len(reply.fields) != expected || (reply.fields["timer_wakes"] != nil && !advertised) ||
 		(timerDue && (!reply.fields.read("timer_due", &due) || due != 1)) ||
-		(!timerDue && reply.fields["timer_due"] != nil) {
+		(!timerDue && reply.fields["timer_due"] != nil) ||
+		(readSteps && (!reply.fields.read("read_steps", &steps) || steps != 1)) ||
+		(!readSteps && reply.fields["read_steps"] != nil) {
 		return ErrSourceLost
 	}
 	child.timerWakes = advertised
 	return nil
+}
+
+func echoesPublicDisplayRequest(raw json.RawMessage, req publicDisplayRequest) bool {
+	echo := readProtectedObject(raw, 9)
+	bound, boundOK := readHelperWatermark(echo["watermark"])
+	var through, before uint64
+	var inputSHA string
+	var timing, activity, timerWakes uint8
+	return len(echo) == 6+int(req.Timing)+int(req.Activity)+int(req.TimerWakes) &&
+		boundOK && helperWatermark(bound) == req.Watermark &&
+		echoesProtectedFile(echo["directory"], req.Directory) && echoesProtectedFile(echo["journal"], req.Journal) &&
+		echo.read("through", &through) && through == req.Through &&
+		echo.read("before", &before) && before == req.Before &&
+		echo.read("input_sha256", &inputSHA) && inputSHA == req.InputSHA &&
+		(req.Timing != 0 || echo["timing"] == nil) && (req.Timing != 1 || echo.read("timing", &timing) && timing == 1) &&
+		(req.Activity != 0 || echo["activity"] == nil) && (req.Activity != 1 || echo.read("activity", &activity) && activity == 1) &&
+		(req.TimerWakes != 0 || echo["timer_wakes"] == nil) && (req.TimerWakes != 1 || echo.read("timer_wakes", &timerWakes) && timerWakes == 1)
 }
 
 func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationRef, frozen Watermark, req publicDisplayRequest, initial uint64, startupPeer bool, captionBytes map[uint64]int, memberRoom string, managedPlain []uint64) (NativePage, error) {
@@ -388,11 +516,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 		return NativePage{}, protectedRefusal(fields, kind)
 	}
 	page := NativePage{Target: ref, Watermark: frozen}
-	echo := readProtectedObject(fields["request"], 9)
-	bound, boundOK := readHelperWatermark(echo["watermark"])
 	ancestor, ancestorOK := readHelperWatermark(fields["page_watermark"])
-	var through, before uint64
-	var inputSHA string
 	cut := req.Before
 	if cut == 0 {
 		cut = frozen.Sequence + 1
@@ -411,21 +535,11 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 			return NativePage{}, ErrSourceLost
 		}
 	}
-	var timingEcho, activityEcho, timerWakesEcho uint8
 	if kind != "protected_public_page" || len(fields) != expected ||
 		!activityOK || len(tools) != 0 || !activity.matchesTiming(timing) ||
-		(req.TimerWakes == 0 && echo["timer_wakes"] != nil) ||
-		(req.TimerWakes == 1 && (!echo.read("timer_wakes", &timerWakesEcho) || timerWakesEcho != 1)) ||
-		(req.Activity == 0 && echo["activity"] != nil) ||
-		(req.Activity == 1 && (!echo.read("activity", &activityEcho) || activityEcho != 1)) ||
 		json.Unmarshal(fields["final_id"], &finalID) != nil || !timingOK ||
-		(req.Timing == 0 && echo["timing"] != nil) ||
-		(req.Timing == 1 && (!echo.read("timing", &timingEcho) || timingEcho != 1)) ||
 		!fields.read("session", &session) || session != ref.NativeID ||
-		len(echo) != 6+int(req.Timing)+int(req.Activity)+int(req.TimerWakes) || !boundOK || helperWatermark(bound) != req.Watermark || !ancestorOK || ancestor != frozen ||
-		!echoesProtectedFile(echo["directory"], req.Directory) || !echoesProtectedFile(echo["journal"], req.Journal) ||
-		!echo.read("through", &through) || through != req.Through || !echo.read("before", &before) || before != req.Before ||
-		!echo.read("input_sha256", &inputSHA) || inputSHA != req.InputSHA ||
+		!echoesPublicDisplayRequest(fields["request"], req) || !ancestorOK || ancestor != frozen ||
 		!fields.read("more", &page.More) || !fields.read("next_before", &page.NextBefore) ||
 		(page.More && (page.NextBefore <= initial || page.NextBefore >= cut)) || (!page.More && page.NextBefore != 0) {
 		return NativePage{}, ErrSourceLost

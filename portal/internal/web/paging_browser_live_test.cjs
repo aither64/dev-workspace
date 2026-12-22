@@ -4978,6 +4978,187 @@ async function checkPublicHistory(page, baseURL, slug) {
   console.log("Mounted public History verified a strict Newest transition with fresh cursors and the retained draft");
 }
 
+async function checkProtectedReadSteps(page, baseURL, slug) {
+  const scope = "e".repeat(64), memberScope = "a".repeat(64), teamScope = "b".repeat(64);
+  const stepHeader = "x-workspace-read-step";
+  const newestStep = "1".repeat(64), olderStep = "2".repeat(64);
+  const memberStep = "3".repeat(64), roomStep = "4".repeat(64), pausedRoomStep = "5".repeat(64);
+  const path = `/${slug}/`;
+  const traces = {newest: [], older: [], member: [], room: []};
+  const roomStatus = [];
+  const firstNewest = Promise.withResolvers(), finalNewest = Promise.withResolvers();
+  const firstRoom = Promise.withResolvers(), finalRoom = Promise.withResolvers(), dropPausedRoom = Promise.withResolvers();
+  const errors = [];
+  let qualified = false, holdLead = false, roomMode = "long", leadLandings = 0;
+  let working = false, activityUpdates = 0;
+  const pageReply = (threadId, text, turn, cursor = null, status = "idle") => ({
+    threadId, status, hasOlder: cursor !== null, olderCursor: cursor,
+    entries: [{itemId: `${turn}/0`, kind: "agentMessage", text}],
+  });
+  const progress = (route, continuation) => route.fulfill({
+    status: 202, headers: {"Cache-Control": "no-store"}, json: {continuation},
+  });
+  page.on("pageerror", error => errors.push(error.message));
+  page.setDefaultTimeout(5000);
+  await page.clock.install();
+  await page.route(url => url.pathname === path, async route => {
+    const response = await route.fetch();
+    const source = await response.text();
+    assert.match(source, /<meta name="protected-conversation-binding"[^>]+>/);
+    if (!route.request().isNavigationRequest()) leadLandings++;
+    await route.fulfill({response, body: qualified ?
+      source.replace('<meta name="protected-conversation-binding"', '<meta name="protected-conversation-binding" data-protected-read-steps="1"') : source});
+  });
+  await page.route("**/thread/page**", async route => {
+    const request = route.request(), cursor = new URL(request.url()).searchParams.get("cursor");
+    const calls = cursor ? traces.older : traces.newest;
+    const step = request.headers()[stepHeader];
+    assert.equal(request.method(), "GET");
+    assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+    calls.push({step, cursor});
+    if (step === "1") {
+      if (!cursor && calls.length === 1) await firstNewest.promise;
+      return progress(route, cursor ? olderStep : newestStep);
+    }
+    if (step === newestStep && calls.length === 2) {
+      await finalNewest.promise;
+    }
+    if (!cursor && holdLead) return route.fulfill({status: 503, json: {error: "Unavailable"}});
+    return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1", "X-Workspace-Send-Frontier": "f".repeat(64)},
+      json: cursor ? pageReply(scope, "Earlier lead row", "7".repeat(32)) :
+        pageReply(scope, "Final lead row", "8".repeat(32), "fixture-older")});
+  });
+  await page.route("**/team-thread?**", route => {
+    const request = route.request();
+    const step = request.headers()[stepHeader];
+    assert.equal(request.method(), "GET");
+    assert.equal(request.headers()["x-workspace-conversation-scope"], memberScope);
+    assert.equal(new URL(request.url()).searchParams.get("member"), "implementer0");
+    traces.member.push(step);
+    if (step === "1") return progress(route, memberStep);
+    return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1"},
+      json: {member: "implementer0", transcript: pageReply(memberScope, "Final member row", "9".repeat(32), null, "unknown")}});
+  });
+  await page.route("**/activity", route => {
+    if (working) activityUpdates++;
+    return route.fulfill({json: {threadId: scope, currentState: working ? "working" : "idle",
+      currentTurnId: working ? "b".repeat(32) : "", observedAtMs: Date.now()}});
+  });
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/team-stats?**", route => route.fulfill({json: {member: "implementer0", currentState: "idle"}}));
+  await page.route("**/team", async route => {
+    const request = route.request(), input = request.postDataJSON();
+    const step = request.headers()[stepHeader];
+    assert.equal(request.method(), "POST");
+    assert.equal(request.headers()["x-workspace-team-scope"], teamScope);
+    const headers = {...request.headers(), "X-Fixture-IRC-Sequence": "40"};
+    if (input.action === "irc-status") {
+      roomStatus.push(step);
+      return route.continue({headers});
+    }
+    assert.equal(input.action, "irc-read");
+    assert.equal(input.irc.before, 0);
+    traces.room.push({step, body: request.postData()});
+    if (roomMode === "drop") return route.abort("failed");
+    if (roomMode === "pause") {
+      if (step === "1") return progress(route, pausedRoomStep);
+      assert.equal(step, pausedRoomStep);
+      await dropPausedRoom.promise;
+      return route.abort("failed").catch(() => {});
+    }
+    if (step === "1") {
+      await firstRoom.promise;
+      return progress(route, roomStep);
+    }
+    if (step === roomStep) await finalRoom.promise;
+    return route.continue({headers}).catch(() => {});
+  });
+
+  await page.goto(baseURL + path + "#codex");
+  await expect(page.getByText("Final lead row", {exact: true})).toBeVisible();
+  assert.deepEqual(traces.newest, [{step: undefined, cursor: null}], "old mount uses one ordinary read");
+  traces.newest.length = 0;
+  qualified = true;
+  await page.reload();
+  await expect.poll(() => traces.newest[0]?.step, {message: "qualified lead mount opts into read steps"}).toBe("1");
+  await page.clock.fastForward(18_000);
+  firstNewest.resolve();
+  await expect.poll(() => traces.newest[1]?.step).toBe(newestStep);
+  working = true;
+  try {
+    await page.clock.fastForward(18_000);
+    await expect.poll(() => activityUpdates).toBeGreaterThan(0);
+    await expect(page.getByText("Final lead row", {exact: true})).toHaveCount(0);
+    await expect(page.locator("#conversation-connection")).not.toContainText("Couldn’t load the conversation.");
+  } finally { finalNewest.resolve(); }
+  await expect(page.getByText("Final lead row", {exact: true})).toBeVisible();
+  assert.deepEqual(traces.newest, [{step: "1", cursor: null}, {step: newestStep, cursor: null}]);
+  const draft = page.locator("#message-form textarea");
+  await draft.fill("Keep the typed draft while reading");
+  await expect(page.locator("#message-send")).toBeDisabled();
+  working = false;
+  await page.locator("#load-older").click();
+  await expect(page.getByText("Earlier lead row", {exact: true})).toBeVisible();
+  assert.deepEqual(traces.older, [{step: "1", cursor: "fixture-older"}, {step: olderStep, cursor: "fixture-older"}]);
+  await expect(draft).toHaveValue("Keep the typed draft while reading");
+
+  const team = page.locator('[data-transcript-filter="team"]');
+  const messages = page.locator('[data-transcript-filter="messages"]');
+  const roomRows = page.locator('[data-transcript-entry-key^="team-irc:"]');
+  await team.click();
+  await expect.poll(() => traces.room[0]?.step).toBe("1");
+  await page.clock.fastForward(5_000);
+  firstRoom.resolve();
+  await expect.poll(() => traces.room[1]?.step).toBe(roomStep);
+  try {
+    await page.clock.fastForward(5_000);
+    await expect(roomRows).toHaveCount(0);
+  } finally { finalRoom.resolve(); }
+  await expect(roomRows.last()).toContainText("Shared content 40");
+  assert.deepEqual(roomStatus, [undefined], "continuation does not repeat Room status");
+  assert.deepEqual(traces.room.map(({step}) => step), ["1", roomStep]);
+  assert.equal(traces.room[0].body, traces.room[1].body);
+  await expect(draft).toHaveValue("Keep the typed draft while reading");
+
+  await messages.click();
+  roomMode = "pause";
+  await team.click();
+  await expect.poll(() => traces.room[3]?.step).toBe(pausedRoomStep);
+  await messages.click();
+  dropPausedRoom.resolve();
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.deepEqual(traces.room.map(({step}) => step), ["1", roomStep, "1", pausedRoomStep]);
+  assert.deepEqual(roomStatus, [undefined, undefined]);
+
+  roomMode = "drop";
+  await team.click();
+  await expect(page.locator("#protected-transcript-source")).toHaveText("The team room is unavailable.");
+  assert.deepEqual(traces.room.map(({step}) => step), ["1", roomStep, "1", pausedRoomStep, "1"]);
+  assert.deepEqual(roomStatus, [undefined, undefined, undefined], "a dropped opted-in read does not restart with status");
+  await messages.click();
+
+  const picker = page.locator("#codex-member");
+  await picker.selectOption("implementer0");
+  await expect(page.getByText("Final member row", {exact: true})).toBeVisible();
+  assert.deepEqual(traces.member, ["1", memberStep]);
+
+  roomMode = "long";
+  await team.click();
+  await expect(roomRows.last()).toContainText("Shared content 40");
+  const before = {newest: traces.newest.length, room: traces.room.length, landings: leadLandings, status: roomStatus.length};
+  holdLead = true;
+  await picker.selectOption("lead");
+  await expect(page.locator("#conversation-connection")).toContainText("Couldn’t load the conversation.");
+  await expect(roomRows.last()).toContainText("Shared content 40");
+  await expect(page.locator("#message-send")).toBeDisabled();
+  assert.equal(leadLandings, before.landings + 1);
+  assert.deepEqual(traces.newest.slice(before.newest).map(({step}) => step), ["1", newestStep]);
+  assert.deepEqual(traces.room.slice(before.room).map(({step}) => step), ["1", roomStep]);
+  assert.deepEqual(roomStatus.slice(before.status), [undefined]);
+
+  assert.deepEqual(errors, []);
+}
+
 async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold = false, memberReturn = false) {
   const turn = "1".repeat(32), threadId = "2".repeat(32), frontier = "f".repeat(64);
   const scope = "e".repeat(64), teamScope = "b".repeat(64), generation = "c".repeat(32);
@@ -7499,6 +7680,11 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       try { await checkProtectedFIFO(fifo, baseURL, protectedSlug); }
       finally { await fifo.close(); }
       console.log("Ordinary Send, original-ID recovery and independent FIFO handoff passed");
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "read-steps") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedReadSteps(page, baseURL, protectedSlug);
       return;
     }
     if (protectedSlug && ["tabs", "tabs-history-hold", "tabs-member-return-hold"].includes(process.argv[4])) {

@@ -167,7 +167,7 @@ func TestSnajpagentOrdinaryHistoryInventory(t *testing.T) {
 					t.Fatal("advancing ordinary effect did not retain the earliest exact pre-issue prefix and claim")
 				}
 				files := make(map[uint64]inputdelivery.ManagedAttempt)
-				inputs, digest, err := readSnajpagentPublicInputsWithFiles(ctx, lead, limit.bound, store, nil, files)
+				inputs, digest, err := readSnajpagentPublicInputsWithFiles(ctx, lead, limit.bound, store, nil, files, false)
 				if err != nil || len(inputs) != wantFiles || len(files) != wantFiles || digest == "" ||
 					earlierFiles != nil && inputs[101].privateSHA256 != earlierFiles.PrivateInputSHA256 {
 					t.Fatalf("ordinary evidence entered the earlier prefix or displaced its file inventory: %v", err)

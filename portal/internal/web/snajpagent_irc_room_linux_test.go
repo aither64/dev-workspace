@@ -5,6 +5,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -16,10 +17,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
 func TestIRCRoomFailureLogUsesOnlyFixedCategories(t *testing.T) {
@@ -316,5 +319,177 @@ func TestIRCRoomFallbackRequiresExactNativeRefusal(t *testing.T) {
 	route.Joined = false
 	if useSnajpagentPublicRoom(unavailable, true, route, endpoint) {
 		t.Fatal("a left room started the passive reader")
+	}
+}
+
+func TestIRCRoomStepKeepsOriginalSignedBoundaryAndJoinedRoute(t *testing.T) {
+	const endpoint = "team/3f46cfabf6f74080a17c829e4f6e0015"
+	s := &Server{snajpagentHistory: &snajpagentHistoryRuntime{key: [32]byte{1}}}
+	caller := teamruntime.SnajpagentTeamCaller{Incarnation: "lead-incarnation", Owner: sessionview.Identity{
+		SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32),
+	}}
+	generation := strings.Repeat("c", 32)
+	route := sessionview.IRCObservation{Endpoint: endpoint, Connected: true, Joined: true,
+		Route: sessionview.IRCRoute{
+			Connection: strings.Repeat("1", 32), Conversation: strings.Repeat("2", 32), Membership: strings.Repeat("3", 32),
+			Generation: 2, CaseMapping: 1, Endpoint: endpoint, Room: "#team", Identity: "operator",
+		}}
+	frozen := history.Watermark{Sequence: 4, End: 128, SHA256: strings.Repeat("a", 64)}
+	later := history.Watermark{Sequence: 6, End: 192, SHA256: strings.Repeat("b", 64)}
+	boundary := func(cut history.Watermark) string {
+		return s.signedSnajpagentIRC([]any{caller.Owner, generation, sessionview.DirectWatermark(cut)})
+	}
+	request := teamIRCRequest{Generation: generation, Route: s.snajpagentIRCLiveRouteToken(caller, generation, route.Route),
+		Boundary: boundary(frozen), Before: 3}
+	if !s.validSnajpagentRoomContinuation(caller, generation, endpoint, route, request, frozen) {
+		t.Fatal("original boundary and exact operator route did not continue")
+	}
+	for _, test := range []struct {
+		name   string
+		change func(*sessionview.IRCObservation, *teamIRCRequest, *teamruntime.SnajpagentTeamCaller)
+	}{
+		{"connection changed", func(r *sessionview.IRCObservation, _ *teamIRCRequest, _ *teamruntime.SnajpagentTeamCaller) {
+			r.Route.Connection = strings.Repeat("4", 32)
+		}},
+		{"membership changed", func(r *sessionview.IRCObservation, _ *teamIRCRequest, _ *teamruntime.SnajpagentTeamCaller) {
+			r.Route.Membership = strings.Repeat("4", 32)
+		}},
+		{"native generation changed", func(r *sessionview.IRCObservation, _ *teamIRCRequest, _ *teamruntime.SnajpagentTeamCaller) {
+			r.Route.Generation++
+		}},
+		{"left", func(r *sessionview.IRCObservation, _ *teamIRCRequest, _ *teamruntime.SnajpagentTeamCaller) {
+			r.Joined = false
+		}},
+		{"different owner", func(_ *sessionview.IRCObservation, _ *teamIRCRequest, c *teamruntime.SnajpagentTeamCaller) {
+			c.Owner.InstanceID = strings.Repeat("4", 32)
+		}},
+		{"different Room generation", func(_ *sessionview.IRCObservation, q *teamIRCRequest, _ *teamruntime.SnajpagentTeamCaller) {
+			q.Generation = strings.Repeat("4", 32)
+		}},
+		{"different cursor", func(_ *sessionview.IRCObservation, q *teamIRCRequest, _ *teamruntime.SnajpagentTeamCaller) {
+			q.Before = later.Sequence
+		}},
+		{"today's boundary", func(_ *sessionview.IRCObservation, q *teamIRCRequest, _ *teamruntime.SnajpagentTeamCaller) {
+			q.Boundary = boundary(later)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			current, supplied, owner := route, request, caller
+			test.change(&current, &supplied, &owner)
+			if s.validSnajpagentRoomContinuation(owner, generation, endpoint, current, supplied, frozen) {
+				t.Fatal("crossed Room continuation was admitted")
+			}
+		})
+	}
+}
+
+func TestIRCRoomStepHeaderIsOnlyForTypedRoomRead(t *testing.T) {
+	for _, test := range []struct {
+		name, method, action, address, message, query string
+		irc                                           *teamIRCRequest
+		headers                                       []string
+		valid                                         bool
+	}{
+		{"initial", "POST", "irc-read", "lead", "", "", &teamIRCRequest{}, []string{"1"}, true},
+		{"duplicate", "POST", "irc-read", "lead", "", "", &teamIRCRequest{}, []string{"1", "1"}, false},
+		{"status", "POST", "irc-status", "lead", "", "", &teamIRCRequest{}, []string{"1"}, false},
+		{"send", "POST", "irc-send", "lead", "", "", &teamIRCRequest{}, []string{"1"}, false},
+		{"assign", "POST", "assign", "lead", "", "", nil, []string{"1"}, false},
+		{"retained", "POST", "irc-read", "lead", "", "", &teamIRCRequest{Retained: true}, []string{"1"}, false},
+		{"seat", "POST", "irc-read", "implementer0", "", "", &teamIRCRequest{}, []string{"1"}, false},
+		{"message", "POST", "irc-read", "lead", "attempt", "", &teamIRCRequest{}, []string{"1"}, false},
+		{"query", "POST", "irc-read", "lead", "", "?other=1", &teamIRCRequest{}, []string{"1"}, false},
+		{"GET", "GET", "irc-read", "lead", "", "", &teamIRCRequest{}, []string{"1"}, false},
+		{"ordinary write", "POST", "irc-send", "lead", "attempt", "", &teamIRCRequest{}, nil, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := httptest.NewRequest(test.method, "/api/sessions/fixture/team"+test.query, nil)
+			for _, value := range test.headers {
+				r.Header.Add(conversation.ReadStepHeader, value)
+			}
+			handle, valid := snajpagentTeamReadStep(r, teamRequestBody{
+				Action: test.action, Address: test.address, MessageID: test.message, IRC: test.irc,
+			})
+			if valid != test.valid || valid && (handle != "") != (len(test.headers) != 0) {
+				t.Fatal("wrong capability for this Team operation")
+			}
+		})
+	}
+}
+
+func TestIRCRoomStepPublishesProgressAndFrozenTerminalThroughGuard(t *testing.T) {
+	token, boundary := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for _, mode := range []string{
+		"advance", "terminal", "changed grant", "changed route before write",
+		"lost route before flush", "lost terminal route before flush", "canceled",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			scope := SnajpagentReceiptScope{Slug: "2026-12-21-room"}
+			grant := &snajpagentHistoryGrant{ctx: ctx, audience: snajpagentHistoryAudience{receipt: scope}}
+			s := &Server{snajpagentHistory: &snajpagentHistoryRuntime{grants: map[SnajpagentReceiptScope]*snajpagentHistoryGrant{scope: grant}}}
+			page := sessionview.IRCPage{Rows: []sessionview.IRCRow{
+				{Seq: 3, Sequence: 3, Stream: strings.Repeat("c", 32), Kind: "message", Direction: "incoming", Text: "Scoped Room row"},
+				{Seq: 4, Sequence: 1, Stream: strings.Repeat("d", 32), Kind: "notice", Direction: "incoming", Text: "Historical stream changed"},
+			}, StreamReset: true}
+			var progress *history.ReadProgress
+			if mode != "terminal" && mode != "lost terminal route before flush" {
+				progress = &history.ReadProgress{Continuation: token}
+			}
+			joined := mode != "changed route before write"
+			w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+			w.Header().Set("X-Workspace-Send-Frontier", "terminal only")
+			w.before = func() {
+				if mode == "lost route before flush" || mode == "lost terminal route before flush" {
+					joined = false
+				}
+				if mode == "canceled" {
+					cancel()
+				}
+			}
+			if mode == "changed grant" {
+				delete(s.snajpagentHistory.grants, scope)
+			}
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				err := s.publishSnajpagentRoomReadResult(r.Context(), w, grant, page, boundary, progress,
+					func(ctx context.Context) error {
+						if !joined {
+							return ownerlaunch.ErrRoomBoundaryAdvanced
+						}
+						return ctx.Err()
+					})
+				if err != nil {
+					w.WriteHeader(http.StatusConflict)
+				}
+			})
+			aborted := recordProtectedHistoryAbort(handler, w, httptest.NewRequestWithContext(ctx, http.MethodPost, "/team", nil))
+			switch mode {
+			case "advance":
+				if aborted || w.Code != http.StatusAccepted || w.flushes != 1 ||
+					w.Body.String() != `{"continuation":"`+token+`"}`+"\n" || w.Header().Get("Cache-Control") != "no-store" ||
+					w.Header().Get("X-Workspace-Send-Frontier") != "" {
+					t.Fatal("Room progress carried terminal data or missed its guarded flush")
+				}
+			case "terminal":
+				var result struct {
+					Boundary    string
+					Rows        []sessionview.IRCRow
+					StreamReset bool
+				}
+				if aborted || w.Code != http.StatusOK || w.flushes != 1 || json.Unmarshal(w.Body.Bytes(), &result) != nil ||
+					result.Boundary != boundary || !result.StreamReset || !reflect.DeepEqual(result.Rows, page.Rows) {
+					t.Fatal("terminal Room page changed the frozen boundary or historical stream rows")
+				}
+			case "changed grant", "changed route before write":
+				if aborted || w.Code != http.StatusConflict || w.Body.Len() != 0 || w.flushes != 0 {
+					t.Fatal("crossed Room publication wrote a result")
+				}
+			case "lost route before flush", "lost terminal route before flush", "canceled":
+				if !aborted || w.flushes != 0 {
+					t.Fatal("withdrawn Room result reached flush")
+				}
+			}
+		})
 	}
 }

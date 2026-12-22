@@ -70,7 +70,7 @@ func (s *Server) proveSnajpagentPublicIdleCut(ctx context.Context, grant *snajpa
 		return err
 	}
 	attached := make(map[uint64]inputdelivery.ManagedAttempt)
-	inputs, digest, err := readSnajpagentPublicInputsWithFiles(ctx, lead, pinned.bound, store, nil, attached)
+	inputs, digest, err := readSnajpagentPublicInputsWithFiles(ctx, lead, pinned.bound, store, nil, attached, false)
 	if err != nil {
 		return sessionlaunch.ErrHeld
 	}

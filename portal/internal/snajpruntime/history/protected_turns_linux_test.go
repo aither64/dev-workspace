@@ -328,8 +328,11 @@ func TestProtectedTurnsProgressKeepsExactOptIn(t *testing.T) {
 		return readProtectedObject(wire, 11)
 	}
 	progress, err := new(protectedPagingState).accept(decode(request), ref, req, bound)
-	if err != nil || !errors.Is(progress.hold, ErrHelperUnavailable) || len(progress.page.Rows) != 0 {
+	if err != nil || progress.progress != (pagingProgress{staged: 12, checked: 8}) || progress.hold != nil || len(progress.page.Rows) != 0 {
 		t.Fatalf("negotiated progress: %+v, %v", progress, err)
+	}
+	if page, err := progress.oneShot(); !errors.Is(err, ErrHelperUnavailable) || len(page.Rows) != 0 {
+		t.Fatalf("one-shot progress escaped as a page: %+v, %v", page, err)
 	}
 	for name, modify := range map[string]func(string) string{
 		"timing omitted": func(s string) string { return strings.Replace(s, `,"timing":1`, "", 1) },

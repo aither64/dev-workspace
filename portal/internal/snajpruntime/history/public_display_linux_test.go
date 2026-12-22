@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
@@ -487,6 +488,123 @@ func TestPublicDisplayPageCeilingUsesExactWatermarkWithCurrentPin(t *testing.T) 
 	}
 }
 
+func TestReadStepRoomCarriesPublishedLiveCutAcrossPins(t *testing.T) {
+	frozen, published := pagingTestBound(44), pagingTestBound(46)
+	crossed := published
+	crossed.SHA256 = strings.Repeat("b", 64)
+	oneCoordinate := pagingTestBound(47)
+	oneCoordinate.End = published.End
+	for _, tc := range []struct {
+		name    string
+		live    Watermark
+		schema  uint64
+		active  bool
+		turn    string
+		discard bool
+	}{
+		{name: "active append", live: pagingTestBound(47), schema: 4, active: true, turn: "turn"},
+		{name: "unchanged idle", live: frozen, schema: 4},
+		{name: "rollback above frozen cut", live: pagingTestBound(45), schema: 4, active: true, turn: "turn"},
+		{name: "same coordinates crossed digest", live: crossed, schema: 4, active: true, turn: "turn"},
+		{name: "only sequence advanced", live: oneCoordinate, schema: 4, active: true, turn: "turn"},
+		{name: "schema regressed", live: published, schema: 3, active: true, turn: "turn"},
+		{name: "turn changed", live: published, schema: 4, active: true, turn: "other"},
+		{name: "idle advance", live: pagingTestBound(47), schema: 4},
+		{name: "crossed Room echo", live: published, schema: 4, active: true, turn: "turn"},
+		{name: "publication lost", active: true, discard: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := NewHelperPool()
+			t.Cleanup(pool.Close)
+			scenario := "public-room-probe"
+			if tc.name == "crossed Room echo" {
+				scenario = "public-room-probe-cross"
+			}
+			fixture := fakeAdmission(t, scenario)
+			scope := [32]byte{1}
+			owner := sessionview.Identity{SessionID: fixture.Conversation.NativeID, InstanceID: protectedInstance}
+			room := sessionview.IRCRoute{Endpoint: "team/" + strings.Repeat("1", 32), Room: "#team", Identity: "operator",
+				Generation: 1, Connection: strings.Repeat("2", 32), Conversation: strings.Repeat("3", 32), Membership: strings.Repeat("4", 32)}
+			read := func(step *ReadStep, current Watermark, schema uint64, active bool, turn string) (sessionview.IRCPage, error) {
+				t.Helper()
+				source, err := preparePublicDisplayScope(pagingTestSource(t, pool, fixture, current), PublicDisplayAdmission{
+					InputSHA256: strings.Repeat("a", 64), ProtectedAdmission: ProtectedAdmission{InitialSequence: 2},
+					ReadSteps: true,
+				}, &publicDisplayRoomSetup{Instance: owner.InstanceID, Route: room.WireFields()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return source.readSteppedRoom(t.Context(), owner, room, 20, false, readStepCursor{
+					cut: current, roomLive: roomReadObservation{bound: current, schema: schema}, active: active, turn: turn,
+				}, step)
+			}
+			turn := ""
+			latest := frozen
+			if tc.active {
+				turn, latest = "turn", published
+			}
+			_, err := read(beginFixtureReadStep(t, pool, "1", scope), frozen, 3, tc.active, turn)
+			advance := requireFixtureProgress(t, err)
+			if advance.step.cursor.result != (pagingProgress{staged: 44, checked: 30, roomChecked: 5}) {
+				t.Fatalf("first Room probe did not latch its prefix: %+v", advance.step.cursor.result)
+			}
+			canceled, cancel := context.WithCancel(t.Context())
+			cancel()
+			if _, err := pool.BeginReadStep(canceled, advance.Continuation, scope); !errors.Is(err, context.Canceled) {
+				t.Fatalf("continuation escaped before guarded flush: %v", err)
+			}
+			if tc.discard {
+				advance.Discard()
+				if _, err := pool.BeginReadStep(t.Context(), advance.Continuation, scope); !errors.Is(err, ErrReadStepDenied) {
+					t.Fatalf("failed publication kept continuation: %v", err)
+				}
+				return
+			}
+			advance.roomObservation = func() (roomReadObservation, error) {
+				return roomReadObservation{bound: latest, schema: 4}, nil
+			}
+			if err := advance.FinishPublication(); err != nil {
+				t.Fatal(err)
+			}
+
+			step := beginFixtureReadStep(t, pool, advance.Continuation, scope)
+			if step.Cut() != frozen {
+				t.Fatalf("publication advanced helper cut to %+v", step.Cut())
+			}
+			_, err = read(step, tc.live, tc.schema, tc.active, tc.turn)
+			if tc.name == "crossed Room echo" {
+				if !errors.Is(err, ErrSourceLost) || len(pool.running) != 0 {
+					t.Fatalf("crossed Room progress did not retire the child: %v", err)
+				}
+				return
+			}
+			wantsPage := tc.name == "active append" || tc.name == "unchanged idle"
+			if !wantsPage {
+				if !errors.Is(err, ErrReadStepDenied) || strings.Count(traffic(t, fixture), "public-read") != 1 {
+					t.Fatalf("unproved live cut reached native child: %v", err)
+				}
+				return
+			}
+			advance = requireFixtureProgress(t, err)
+			if advance.step.cursor.result != (pagingProgress{staged: 44, checked: 30, roomChecked: 12}) {
+				t.Fatalf("Room probe did not advance at the same candidate: %+v", advance.step.cursor.result)
+			}
+			advance.roomObservation = func() (roomReadObservation, error) {
+				return roomReadObservation{bound: tc.live, schema: 4}, nil
+			}
+			if err := advance.FinishPublication(); err != nil {
+				t.Fatal(err)
+			}
+			page, err := read(beginFixtureReadStep(t, pool, advance.Continuation, scope), tc.live, 4, tc.active, tc.turn)
+			log := traffic(t, fixture)
+			if err != nil || len(page.Rows) != 1 || page.Rows[0].Seq != 11 || page.More ||
+				strings.Count(log, "display-room\n") != 1 || strings.Count(log, "public-read 44 20\n") != 3 {
+				t.Fatalf("Room Older changed the frozen cut or child: %+v, %v, %q", page, err, log)
+			}
+		})
+	}
+}
+
 func fakePublicRoomDisplay(dotdir, session string) int {
 	input, output := bufio.NewScanner(os.Stdin), json.NewEncoder(os.Stdout)
 	var setup publicDisplaySetup
@@ -505,9 +623,16 @@ func fakePublicRoomDisplay(dotdir, session string) int {
 	}
 	timerRoom := setup.Room != nil && filepath.Base(dotdir) == "public-room-timer"
 	ready := map[string]any{"type": "display_ready", "session": session}
-	if timerRoom {
+	if timerRoom || setup.ManagedPlainWindow != nil {
 		ready["timer_wakes"] = 1
 	}
+	if setup.ReadSteps == 1 {
+		ready["read_steps"] = 1
+	}
+	scenario := filepath.Base(dotdir)
+	var reads uint64
+	var windowState fixtureInputWindowState
+	windowed := setup.ManagedPlainWindow != nil || setup.PrivateInputsWindow != nil
 	if output.Encode(ready) != nil {
 		return 2
 	}
@@ -518,6 +643,36 @@ func fakePublicRoomDisplay(dotdir, session string) int {
 			return 2
 		}
 		fmt.Fprintf(log, "public-read %d %d\n", req.Through, req.Before)
+		reads++
+		if setup.ReadSteps == 1 && reads == 2 && scenario == "public-step-cancel" {
+			time.Sleep(time.Hour)
+			return 2
+		}
+		if windowed && !windowState.read(input, output, log, setup, scenario, session, req, reads) {
+			return 0
+		}
+		if setup.ReadSteps == 1 && (!windowed && reads <= 2 || windowed && reads == 1 && scenario != "window-premature") {
+			checked := reads
+			if scenario == "public-step-stall" {
+				checked = 1
+			}
+			echo := req
+			if scenario == "public-step-cross" {
+				echo.Through--
+			}
+			if scenario == "public-room-probe-cross" && reads == 2 {
+				echo.Before--
+			}
+			progress := map[string]any{"type": "protected_progress", "session": session, "request": echo,
+				"rows": []Row{}, "staged": checked, "checked": checked}
+			if strings.HasPrefix(scenario, "public-room-probe") {
+				progress["staged"], progress["checked"], progress["room_checked"] = req.Watermark.Sequence, 30, 5+7*(reads-1)
+			}
+			if output.Encode(progress) != nil {
+				return 2
+			}
+			continue
+		}
 		if setup.Room == nil {
 			fmt.Fprintf(log, "public-watermark %d\n", req.Watermark.Sequence)
 			if req.Watermark != helperWatermark(pagingTestBound(req.Watermark.Sequence)) {
@@ -793,7 +948,7 @@ func TestPublicDisplayReadyBindsTimerDueOptIn(t *testing.T) {
 			}
 			defer setup.Close()
 			child := historyChild{input: setup, output: bufio.NewReader(strings.NewReader(prefix + tc.fields + "}\n"))}
-			err = child.readyPublicDisplay([]byte("{}\n"), session, tc.optedIn)
+			err = child.readyPublicDisplay([]byte("{}\n"), session, tc.optedIn, false)
 			if (err == nil) != tc.ok {
 				t.Fatalf("display ready accepted=%t, want %t: %v", err == nil, tc.ok, err)
 			}
