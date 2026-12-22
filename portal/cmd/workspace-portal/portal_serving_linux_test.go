@@ -381,23 +381,28 @@ func TestPortalServingReadStepsRequiresExactPairedReader(t *testing.T) {
 
 func TestPortalServingRetainedReaderQualification(t *testing.T) {
 	previousSHA := portalServingRetainedReaderSHA256
-	previousSteps, previousTiming := portalServingReadStepsReader, portalServingSessionTimingReader
+	previousSteps, previousTiming, previousEarlier := portalServingReadStepsReader, portalServingSessionTimingReader, portalServingEarlierReader
 	t.Cleanup(func() {
 		portalServingRetainedReaderSHA256 = previousSHA
 		portalServingReadStepsReader, portalServingSessionTimingReader = previousSteps, previousTiming
+		portalServingEarlierReader = previousEarlier
 	})
 	const incumbent = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562"
 	selection := portalServingSelection{
 		reader: "/original/bin/snajpagent", pairedReader: "/retained/bin/snajpagent", pairedWriter: "/original-b/bin/snajpagent",
 	}
 	for _, tc := range []struct {
-		name, expectedSHA, steps, timing, actualSHA string
-		wrongWriter, wantError                      bool
+		name, expectedSHA, steps, timing, earlier, actualSHA string
+		wrongWriter, wantError                               bool
 	}{
 		{name: "legacy"},
 		{name: "steps", expectedSHA: "retained", actualSHA: "retained", steps: selection.pairedReader},
 		{name: "timing", expectedSHA: "retained", actualSHA: "retained", timing: selection.pairedReader},
 		{name: "both", expectedSHA: "retained", actualSHA: "retained", steps: selection.pairedReader, timing: selection.pairedReader},
+		{name: "earlier", expectedSHA: "retained", actualSHA: "retained", steps: selection.pairedReader, earlier: selection.pairedReader},
+		{name: "earlier without steps", expectedSHA: "retained", actualSHA: "retained", earlier: selection.pairedReader, wantError: true},
+		{name: "unmeasured earlier", steps: selection.pairedReader, earlier: selection.pairedReader, wantError: true},
+		{name: "crossed earlier", expectedSHA: "retained", actualSHA: "retained", steps: selection.pairedReader, earlier: selection.reader, wantError: true},
 		{name: "unmeasured", steps: selection.pairedReader, wantError: true},
 		{name: "wrong ELF", expectedSHA: "retained", actualSHA: "foreign", wantError: true},
 		{name: "wrong B writer", expectedSHA: "retained", actualSHA: "retained", wrongWriter: true, wantError: true},
@@ -406,6 +411,7 @@ func TestPortalServingRetainedReaderQualification(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			portalServingRetainedReaderSHA256 = tc.expectedSHA
 			portalServingReadStepsReader, portalServingSessionTimingReader = tc.steps, tc.timing
+			portalServingEarlierReader = tc.earlier
 			err := selection.checkRetainedHistoryReader(func(path string) string {
 				switch path {
 				case selection.pairedReader:
@@ -424,7 +430,8 @@ func TestPortalServingRetainedReaderQualification(t *testing.T) {
 				t.Fatalf("retained reader qualification = %v, want refusal %t", err, tc.wantError)
 			}
 			if !tc.wantError && (selection.supportsHistoryReadSteps(selection.pairedReader) != (tc.steps != "") ||
-				selection.supportsHistorySessionTiming(selection.pairedReader) != (tc.timing != "")) {
+				selection.supportsHistorySessionTiming(selection.pairedReader) != (tc.timing != "") ||
+				selection.supportsHistoryEarlier(selection.pairedReader) != (tc.earlier != "")) {
 				t.Fatal("retained capability selection did not match opt-ins")
 			}
 		})

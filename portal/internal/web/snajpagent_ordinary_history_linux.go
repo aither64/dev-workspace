@@ -224,28 +224,33 @@ type snajpagentOrdinaryHistoryLimit struct {
 func checkSnajpagentClippedHistorySend(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
 	store *inputdelivery.ManagedStore,
 ) error {
-	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
+	ref := lead.audience.handle.Conversation
 	settled := func(row inputdelivery.ManagedAttempt) bool {
 		if !row.InputIssued || row.Key.Member != ref.Member || row.Key.Conversation != ref.Incarnation {
 			return true
 		}
-		frontier := history.Watermark(row.Intent.Frontier)
-		if row.Claim == nil || row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
-			row.Intent.Incarnation != ref.Incarnation || row.Intent.BindingRevision != lead.originalBinding.Revision ||
-			frontier != bound && (frontier.Sequence >= bound.Sequence || frontier.End >= bound.End) {
-			return false
-		}
-		switch row.InputProof.State {
-		case inputdelivery.ManagedProofAccepted, inputdelivery.ManagedProofUnexpected, inputdelivery.ManagedProofRefused:
-			return row.InputProof.Sequence <= bound.Sequence
-		default:
-			return false
-		}
+		return snajpagentClippedHistorySettledInput(lead, bound, row)
 	}
 	if err := store.ReadDirect(ctx, ref.Session, settled); err != nil {
 		return err
 	}
 	return store.ReadComposer(ctx, ref.Session, settled)
+}
+
+func snajpagentClippedHistorySettledInput(lead *snajpagentHistoryLead, bound history.Watermark, row inputdelivery.ManagedAttempt) bool {
+	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
+	frontier := history.Watermark(row.Intent.Frontier)
+	if row.Claim == nil || row.Claim.SessionID != owner.SessionID || row.Claim.InstanceID != owner.InstanceID ||
+		row.Intent.Incarnation != ref.Incarnation || row.Intent.BindingRevision != lead.originalBinding.Revision ||
+		frontier != bound && (frontier.Sequence >= bound.Sequence || frontier.End >= bound.End) {
+		return false
+	}
+	switch row.InputProof.State {
+	case inputdelivery.ManagedProofAccepted, inputdelivery.ManagedProofUnexpected, inputdelivery.ManagedProofRefused:
+		return row.InputProof.Sequence <= bound.Sequence
+	default:
+		return false
+	}
 }
 
 func readSnajpagentOrdinaryHistoryLimit(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,

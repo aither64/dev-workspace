@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -54,6 +55,103 @@ func TestSnajpagentOrdinaryHistoryInventory(t *testing.T) {
 				}},
 		}
 	}
+	t.Run("earlier only exact unresolved Direct", func(t *testing.T) {
+		ctx := t.Context()
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedProvisionPath(root, ref.Session.Workspace)), 0700); err != nil {
+			t.Fatal(err)
+		}
+		store, err := inputdelivery.ProvisionManaged(ctx, root, inputdelivery.ManagedProvisionScope{
+			WorkspaceName: "fixture", Workspace: ref.Session.Workspace, StoreVersion: 2,
+		}, func(_ context.Context, run func() error) error { return run() },
+			func(ctx context.Context, _ inputdelivery.ManagedProvisionScope) error { return ctx.Err() })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close(context.WithoutCancel(ctx))
+		admit := func(ctx context.Context, _ inputdelivery.ManagedAttempt) error { return ctx.Err() }
+		save := func(delivery snajpagentDirectDelivery, id string) inputdelivery.ManagedAttempt {
+			t.Helper()
+			row := delivery.reservation(id, 7)
+			if won, err := store.CAS(ctx, nil, row, admit); err != nil || !won {
+				t.Fatalf("reserve synthetic Direct: won=%t error=%v", won, err)
+			}
+			issued := row
+			issued.InputIssued = true
+			if won, err := store.CAS(ctx, &row, issued, admit); err != nil || !won {
+				t.Fatalf("issue synthetic Direct: won=%t error=%v", won, err)
+			}
+			return issued
+		}
+		delivery := newDelivery(false, "11111111-2222-4222-8222-123456789012", 125)
+		bound := history.Watermark(delivery.intent.Frontier)
+		issued := save(delivery, strings.Repeat("1", 32))
+		digest, err := readSnajpagentEarlierDeliveries(ctx, lead, bound, store)
+		if err != nil || digest == ([32]byte{}) {
+			t.Fatalf("exact same-cut Direct held: %v", err)
+		}
+		current, err := store.Claimed(ctx, *issued.Claim)
+		if err != nil || !reflect.DeepEqual(current, issued) {
+			t.Fatal("read changed the unproved attempt")
+		}
+		if checkSnajpagentClippedHistorySend(ctx, lead, bound, store) == nil {
+			t.Fatal("earlier-only exception reached the action fence")
+		}
+		for _, different := range []history.Watermark{
+			{Sequence: bound.Sequence - 1, End: bound.End - 50, SHA256: bound.SHA256},
+			{Sequence: bound.Sequence + 1, End: bound.End + 50, SHA256: bound.SHA256},
+			{Sequence: bound.Sequence, End: bound.End + 1, SHA256: bound.SHA256},
+			{Sequence: bound.Sequence, End: bound.End, SHA256: strings.Repeat("f", 64)},
+		} {
+			if _, err := readSnajpagentEarlierDeliveries(ctx, lead, different, store); err == nil {
+				t.Fatalf("unsupported live cut %+v accepted", different)
+			}
+		}
+		conflicting := issued
+		conflicting.Key.Kind, conflicting.Intent.Mode = inputdelivery.ManagedComposer, inputdelivery.ManagedComposer
+		conflicting.Intent.ComposerAction, conflicting.Intent.TurnID = inputdelivery.ComposerSteer, strings.Repeat("3", 32)
+		conflicting.Claim = &inputdelivery.ManagedClaim{SessionID: owner.SessionID, InstanceID: owner.InstanceID, RequestID: strings.Repeat("4", 32)}
+		conflicting.InputIssued = false
+		if won, err := store.CAS(ctx, nil, conflicting, admit); won || !errors.Is(err, inputdelivery.ErrConflict) {
+			t.Fatalf("store must reject a crossed Composer key: won=%t error=%v", won, err)
+		}
+		for _, other := range []snajpagentDirectDelivery{
+			newDelivery(true, delivery.key.ExternalID, bound.Sequence),
+			func() snajpagentDirectDelivery {
+				withFile := delivery
+				withFile.intent.Files = &snajpagentDirectFiles{PrivateInputSHA256: strings.Repeat("f", 64), IDs: []string{"fixture-file"}}
+				return withFile
+			}(),
+		} {
+			row := other.reservation(issued.Claim.RequestID, 7)
+			row.InputIssued = true
+			if snajpagentEarlierSameCutDirect(lead, bound, row) {
+				t.Fatal("file or ordinary input joined the exception")
+			}
+		}
+		req, err := delivery.directRequest(issued, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		settled := issued
+		settled.InputProof, err = snajpagentDirectProof(sessionview.DirectReceipt{Request: req, Status: sessionview.Rejected, Scoped: true}, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if won, err := store.CAS(ctx, &issued, settled, admit); err != nil || !won {
+			t.Fatalf("settle synthetic Direct: won=%t error=%v", won, err)
+		}
+		if fresh, err := readSnajpagentEarlierDeliveries(ctx, lead, bound, store); err != nil || fresh == digest {
+			t.Fatalf("publication census missed a changed input: %v", err)
+		}
+		second := newDelivery(false, "22222222-2222-4222-8222-123456789012", bound.Sequence)
+		third := newDelivery(false, "33333333-2222-4222-8222-123456789012", bound.Sequence)
+		save(second, strings.Repeat("2", 32))
+		save(third, strings.Repeat("3", 32))
+		if _, err := readSnajpagentEarlierDeliveries(ctx, lead, bound, store); err == nil {
+			t.Fatal("two unresolved issues must hold")
+		}
+	})
 	for _, tc := range []struct {
 		name, event       string
 		status            sessionview.ReceiptStatus

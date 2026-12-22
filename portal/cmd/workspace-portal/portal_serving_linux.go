@@ -161,12 +161,14 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 func (s *portalServingSelection) checkRetainedHistoryReader(digest func(string) string) error {
 	const incumbent = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562" // f8710c27
 	steps, timing := portalServingReadStepsReader != "", portalServingSessionTimingReader != ""
-	if portalServingRetainedReaderSHA256 == "" && !steps && !timing {
+	earlier := portalServingEarlierReader != ""
+	if portalServingRetainedReaderSHA256 == "" && !steps && !timing && !earlier {
 		return nil
 	}
 	reader := s.pairedReader
 	if reader == "" || reader == s.reader || portalServingRetainedReaderSHA256 == "" ||
 		steps && !s.supportsHistoryReadSteps(reader) || timing && !s.supportsHistorySessionTiming(reader) ||
+		earlier && (!steps || !s.supportsHistoryEarlier(reader)) ||
 		digest(reader) != portalServingRetainedReaderSHA256 || s.pairedWriter == "" || digest(s.pairedWriter) != incumbent {
 		return errPortalServingSelection
 	}
@@ -577,6 +579,7 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 	pair := &portalweb.SnajpagentPairedWriter{
 		PackageRoot:                app,
 		Check:                      check,
+		EarlierHistory:             nativeDigest == originalDWriterSHA256 || nativeDigest == originalHWriterSHA256,
 		AllowsDirectReadmission:    readmission,
 		DurableDirectSnapshotReady: snapshotReady,
 		CheckFileContinuity: func(ctx context.Context) error {
@@ -604,17 +607,17 @@ func preparePairedSnajpagentWriter(ctx context.Context, options serveOptions, au
 }
 
 const originalHWriterSHA256 = "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1" // 971f0d54
+const originalDWriterSHA256 = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3" // 80ab8c29
 
 // The longer chain requires the rebased writer whose packaged transport and
 // History are qualified together. Original D and H keep their Direct grants.
 func (s *portalServingSelection) pairedWriterDirectCapabilities(app, digest string) (bool, bool, error) {
 	const n = "a411f4b9c5ded6b6ceec8785687880e85d76e45f7cff265c271720a0f58dff7e" // 9c726743
-	const d = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3" // 80ab8c29
 	newPrimary := s.savedPrimary != "" && app == s.primaryPackage()
 	if newPrimary != (digest == n) {
 		return false, false, errPortalServingSelection
 	}
-	return newPrimary || digest == originalHWriterSHA256, digest == d, nil
+	return newPrimary || digest == originalHWriterSHA256, digest == originalDWriterSHA256, nil
 }
 
 // The paired writer check attests the immutable executable path during use.

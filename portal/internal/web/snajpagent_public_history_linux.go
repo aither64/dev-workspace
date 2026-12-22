@@ -98,6 +98,7 @@ const (
 	snajpagentPublicHistoryStartup snajpagentPublicWitnessKind = iota
 	snajpagentPublicRoomStartup
 	snajpagentPublicObjectiveStartup
+	snajpagentEarlierHistoryStartup
 )
 
 func (s *Server) prefersSnajpagentPrimaryLeadDisplay(lead *snajpagentHistoryLead, plan *snajpagentPlanPageSource) bool {
@@ -312,22 +313,16 @@ func (s *Server) openSnajpagentDisplayStore(ctx context.Context, grant *snajpage
 func (s *Server) prepareSnajpagentPublicDisplay(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
 	pinned snajpagentPinnedHistory, executable string, selected snajpagentPublicHistoryReader,
 ) (snajpagentPublicDisplayProof, error) {
-	worker := lead.custody.Spec.Worker
 	authDirectory := s.snajpagentHistory.services.protected.authDirectory
-	launch, err := supervisor.ReadWorkerLaunch(lead.custody.Spec.InstanceDirectory, lead.custody.Supervisor,
-		lead.custody.Worker, lead.custody.Owner, executable, authDirectory)
-	if err != nil || launch.Request != worker || launch.Native.ConfigDigest != lead.receipt.Snajpagent.ConfigDigest {
+	launch, err := readSnajpagentPublicLaunch(lead, executable, authDirectory)
+	if err != nil {
 		return snajpagentPublicDisplayProof{}, sessionlaunch.ErrHeld
 	}
 	if selected.witness.startup.AuthRevisionSHA256 != "" &&
 		s.verifySnajpagentPublicStartup(ctx, grant, lead, pinned, selected) != nil {
 		return snajpagentPublicDisplayProof{}, errSnajpagentPublicHistoryOutsideScope
 	}
-	gatewayPath, ok := providerconfig.ManagedGatewayKeyPath(launch.Config)
-	if !ok {
-		return snajpagentPublicDisplayProof{}, sessionlaunch.ErrHeld
-	}
-	files, err := sampleSnajpagentPublicHistoryFiles(launch.Native.ConfigPath, gatewayPath, authDirectory, pinned.authDirectory)
+	files, err := sampleSnajpagentPublicLaunchFiles(launch, authDirectory, pinned.authDirectory)
 	if err != nil {
 		return snajpagentPublicDisplayProof{}, err
 	}
@@ -344,6 +339,24 @@ func (s *Server) prepareSnajpagentPublicDisplay(ctx context.Context, grant *snaj
 		AuthRevisionSHA256: selected.witness.AuthRevisionSHA256,
 	}
 	return snajpagentPublicDisplayProof{admission: admission, files: files}, nil
+}
+
+func readSnajpagentPublicLaunch(lead *snajpagentHistoryLead, executable, authDirectory string) (supervisor.WorkerLaunchProjection, error) {
+	custody := lead.custody
+	launch, err := supervisor.ReadWorkerLaunch(custody.Spec.InstanceDirectory, custody.Supervisor,
+		custody.Worker, custody.Owner, executable, authDirectory)
+	if err != nil || launch.Request != custody.Spec.Worker || launch.Native.ConfigDigest != lead.receipt.Snajpagent.ConfigDigest {
+		return supervisor.WorkerLaunchProjection{}, sessionlaunch.ErrHeld
+	}
+	return launch, nil
+}
+
+func sampleSnajpagentPublicLaunchFiles(launch supervisor.WorkerLaunchProjection, authDirectory string, pinned sessionview.ManagedAuthDirectory) (snajpagentPublicHistoryFiles, error) {
+	gatewayPath, ok := providerconfig.ManagedGatewayKeyPath(launch.Config)
+	if !ok {
+		return snajpagentPublicHistoryFiles{}, sessionlaunch.ErrHeld
+	}
+	return sampleSnajpagentPublicHistoryFiles(launch.Native.ConfigPath, gatewayPath, authDirectory, pinned)
 }
 
 func (s *Server) openSnajpagentPublicHistory(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,

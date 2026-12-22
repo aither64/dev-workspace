@@ -255,6 +255,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	for _, scenario := range []string{
 		"normal-return-link", "normal-return-back", "normal-return-copy",
 		"composer", "durable-composer", "durable-composer-foreground", "durable-composer-owner-order",
+		"durable-composer-earlier-history",
 		"durable-composer-passive-activity", "durable-composer-passive-retry", "durable-composer-history-denial",
 		"public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "automatic-send", "member",
 		"member-irc", "irc-lookup", "member-direct", "member-caption", "tabs", "tabs-history-hold", "tabs-member-return-hold", "read-steps", "whole-fork", "peer-status",
@@ -394,6 +395,10 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 			if durableComposer {
 				data.ProtectedContinuity = strings.Repeat("b", 64)
 				data.TeamIRCAutomatic, data.TeamIRCGeneration, data.CommunicationScope = false, "", ""
+			}
+			if scenario == "durable-composer-earlier-history" {
+				data.GoalReadSupported, data.GoalWriteSupported = true, true
+				data.ProtectedGoalField, data.ProtectedGoalAccounting = true, true
 			}
 			if scenario == "layout-loading" {
 				team.RosterRevision = 6

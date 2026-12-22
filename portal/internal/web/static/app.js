@@ -15,6 +15,8 @@
   const protectedTurnCounts = Symbol("protectedTurnCounts");
   const protectedPlanOffer = Symbol("protectedPlanOffer");
   const protectedHistoryProjection = Symbol("protectedHistoryProjection");
+  const protectedHistoryEarlierBound = Symbol("protectedHistoryEarlierBound");
+  const earlierHistoryVersion = "earlier-v1";
   const protectedHistoryQueueOrigins = Symbol("protectedHistoryQueueOrigins");
   const protectedQueueOrigin = Symbol("protectedQueueOrigin");
   const protectedProvisionalInput = Symbol("protectedProvisionalInput");
@@ -79,6 +81,14 @@
     }
     if (readHistoryProjection && data && typeof data === "object") {
       data[protectedHistoryProjection] = response.headers.get("X-Workspace-History-Projection");
+      if (data[protectedHistoryProjection] === earlierHistoryVersion && response.status === 200) {
+        if (["X-Workspace-Send-Frontier", "X-Workspace-Ordinary-Send", "X-Workspace-Plan-Row",
+          "X-Workspace-Plan-Same", "X-Workspace-Plan-Transfer", "X-Workspace-History-Queue-Origins",
+          "X-Workspace-History-Markdown"].some(header => response.headers.has(header))) {
+          throw new Error(conversationLoadFailure);
+        }
+        data[protectedHistoryEarlierBound] = response.headers.get("X-Workspace-History-Earlier-Bound");
+      }
       data[protectedHistoryMarkdown] = response.headers.get("X-Workspace-History-Markdown") === "1";
       if (response.status === 200) data[protectedHistoryQueueOrigins] = response.headers.get("X-Workspace-History-Queue-Origins");
     }
@@ -2444,7 +2454,7 @@
     element.append(content);
   };
 
-  const createProtectedLeadClient = ({slug, scope, getScope = () => scope, paging = false, direct = false, stop = false, activity = stop, activityTiming = false, composer = false, request, requestPage = request, onRetired}) => {
+  const createProtectedLeadClient = ({slug, scope, getScope = () => scope, paging = false, earlier = false, direct = false, stop = false, activity = stop, activityTiming = false, composer = false, request, requestPage = request, onRetired}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(slug) || !/^[0-9a-f]{64}$/.test(scope)) return null;
     const unavailable = () => new Error(conversationLoadFailure);
     const readOrSend = (path, signal, options, send = request) => send(`/codex/conversations/${encodeURIComponent(slug)}/${path}`, {
@@ -2459,7 +2469,10 @@
       threadPage({cursor, signal, onAdvance}) {
         if (!paging && cursor != null) throw unavailable();
         const query = cursor == null ? "" : `?cursor=${encodeURIComponent(cursor)}`;
-        return readOrSend(`thread/page${query}`, signal, {readHistoryProjection: true, readSendFrontier: paging && cursor == null},
+        return readOrSend(`thread/page${query}`, signal, {
+          readHistoryProjection: true, readSendFrontier: paging && cursor == null,
+          headers: earlier ? {"X-Workspace-History-Accept": earlierHistoryVersion} : {},
+        },
           (path, options) => requestPage(path, options, onAdvance));
       },
       ...(direct ? {message(attempt, retry, signal, renewal = false) {
@@ -2540,7 +2553,7 @@
   };
 
   const ordinarySendEvents = new Set(["input_received", "steering_added", "future_turn_queued"]);
-  const createProtectedDeliveryInbox = ({api, access, online, storage, key, legacyKey, owner, validText, validDraft, draftText, changed,
+  const createProtectedDeliveryInbox = ({api, access, canMutate = () => true, online, storage, key, legacyKey, owner, validText, validDraft, draftText, changed,
     storageFailure, onRefused, onRetired, onSent, deliveryDelay}) => {
     let statuses = new Map(), statusRead = null, statusScope = "", denied = false, revision = 0;
     let withdrawalAdmission = null;
@@ -2600,7 +2613,7 @@
       }
       return binding;
     };
-    const canWithdraw = binding => Boolean(binding && online() && !denied && withdrawalAdmission === binding.admission && readyStorage());
+    const canWithdraw = binding => Boolean(canMutate() && binding && online() && !denied && withdrawalAdmission === binding.admission && readyStorage());
     const following = row => row.mode === "send" && ["queued", "dispatching", "pending"].includes(row.state);
     const ownsEcho = (binding, id) => sameBinding(echoes.get(id)?.binding, binding);
     const stopFollow = () => {
@@ -2703,13 +2716,13 @@
       selectWaitingIndex: usingLegacy ? entries => entries.findIndex(entry => entry[protectedWaitingOwner] === owner) : undefined,
       canDispatch: entry => {
         const binding = selected();
-        return readyStorage() && binding && online() && !denied && currentEntry(binding, entry) && !withdrawals.has(entry.id);
+        return canMutate() && readyStorage() && binding && online() && !denied && currentEntry(binding, entry) && !withdrawals.has(entry.id);
       },
       // Reuse the saved FIFO head, retiring it only once the portal proves custody.
       promote: (entry, removeWaiting) => ({entry, removeWaiting}),
       send: async ({entry, removeWaiting}) => {
         const binding = selected();
-        if (!binding || !currentEntry(binding, entry) || withdrawals.has(entry.id)) return;
+        if (!canMutate() || !binding || !currentEntry(binding, entry) || withdrawals.has(entry.id)) return;
         const saved = savedRefusal(binding, entry.id);
         if (saved) {
           if (saved.message !== entry.message) throw new Error("Saved refusal changed");
@@ -2735,7 +2748,7 @@
           if (!sameScope(binding) || withdrawals.has(entry.id)) return;
           if (!entry.dropRequested && !receipt) {
             const current = access(), waiting = head(current);
-            if (waiting?.id !== entry.id || waiting.dropRequested || !current?.selection) return;
+            if (!canMutate() || waiting?.id !== entry.id || waiting.dropRequested || !current?.selection) return;
             freshEnqueue = first && sameSelection(current, entry);
             if (!freshEnqueue && !canWithdraw(current)) return;
             // The original selector can recover a winner or record a durable
@@ -2779,7 +2792,7 @@
     let dispatch = openDispatch(usingLegacy ? legacyKey : key);
     if (!readyStorage()) storageFailure();
     const drain = async () => {
-      if (draining) return;
+        if (draining || !canMutate()) return;
       draining = true;
       try {
         // A held head waits for the next visible refresh. The next matching
@@ -2808,7 +2821,7 @@
           [...statuses.values()].some(row => ["queued", "dispatching", "pending", "unknown"].includes(row.state))));
       },
       canCapture(binding) {
-        return Boolean(readyStorage() && !usingLegacy && selected() && !denied && binding?.selection);
+        return Boolean(canMutate() && readyStorage() && !usingLegacy && selected() && !denied && binding?.selection);
       },
       restoredDraft() {
         const draft = refusalDraft(selected());
@@ -2823,7 +2836,7 @@
         }
       },
       capture(binding, entry) {
-        if (usingLegacy || denied || !sameScope(binding) || !sameSelection(binding, entry) ||
+        if (!canMutate() || usingLegacy || denied || !sameScope(binding) || !sameSelection(binding, entry) ||
             !dispatch.capture({...entry, action: "send", [protectedWaitingOwner]: binding.owner})) return false;
         echoes.set(entry.id, {text: entry.message, owner: binding.owner, binding});
         fresh.add(entry.id);
@@ -2930,7 +2943,7 @@
       canDrop: () => canWithdraw(selected()),
     };
   };
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired, deliveryAPI, deliveryAccess, deliveryDraftAccess, onDeliverySent}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, historyDisplayOnly = () => false, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired, deliveryAPI, deliveryAccess, deliveryDraftAccess, onDeliverySent}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -3182,7 +3195,7 @@
             (state.renewal?.id === entry.id ? !state.renewal.capped : eligibleWaiting(entry)));
         },
         canDispatch: entry => form && target === state && !blocked && !active &&
-          !state.attempts?.some(attempt => automaticAttempt(state, attempt)) && currentScope() && ownsScope() && online() &&
+          !state.attempts?.some(attempt => automaticAttempt(state, attempt)) && canAct() && online() &&
           (!(entry.delivery === "steer" || entry.delivery === "followUp") || !inbox?.holdsComposer()) &&
           eligibleWaiting(entry) && Boolean(selectionFor(entry)),
         bindWaiting(entry) {
@@ -3199,7 +3212,7 @@
         promote(entry, removeWaiting) {
           const {id, message, ordinary} = entry;
           const selection = selectionFor(entry);
-          if (!selection || !currentScope() || !ownsScope()) throw new Error(storageError);
+          if (!selection || !canAct()) throw new Error(storageError);
           const offer = liveActions()[entry.action];
           const unbound = unboundWaiting(entry) && wakeSteer(offer);
           const {delivery, turn} = unbound ? offer : entry;
@@ -3312,18 +3325,22 @@
       if (reconcile()) update(false);
       else renderPreviews();
     };
-    const clearPreviews = () => {
+    const clearHistoryAnchors = () => {
       target.cut = null;
-      target.previewReadable = false;
+      target.caption = "";
       target.visible.clear();
       target.known.clear();
       target.visibleOrigins.clear(); target.knownOrigins.clear();
+    };
+    const clearPreviews = () => {
+      clearHistoryAnchors();
+      target.previewReadable = false;
       target.queue.clear();
       target.previews = target.previews.filter(row => !row.failed);
       renderPreviews();
     };
     const dropUnconfirmed = (state, original) => {
-      if (target !== state || blocked || !currentScope() || !ownsScope() ||
+      if (target !== state || blocked || !canAct() ||
           active?.state === state && active.original.id === original.id && !active.retry) return;
       const saved = load(state);
       if (!saved || !same(saved.attempts.find(entry => entry.id === original.id), original)) {
@@ -3351,7 +3368,7 @@
       const local = selected && state.previewReadable && paintLocal();
       const preview = selected && (canPreview() || local);
       const attempts = state.attempts || [], waiting = state.dispatch?.entries || [];
-      const current = currentScope() && ownsScope();
+      const current = canAct();
       const hideCheck = Boolean(preview) || !receiptCandidates(state).some(original => manualAttempt(state, original));
       const disableCheck = blocked || Boolean(active || state.dispatch?.active) || !current;
       if (check.hidden !== hideCheck) check.hidden = hideCheck;
@@ -3440,7 +3457,7 @@
           const superseded = supersededSteer(entry, offer);
           const drop = {name: "Drop message", disabled: blocked || !current, run: () => {
             try {
-              if (target === state && currentScope() && ownsScope() && !blocked && state.dispatch.dropWaiting(entry.id)) {
+              if (target === state && canAct() && !blocked && state.dispatch.dropWaiting(entry.id)) {
                 state.fresh.delete(entry.id);
                 state.gestures.delete(entry.id);
                 state.ownedWaiting.delete(entry.id);
@@ -3451,7 +3468,7 @@
           const controls = [drop];
           if (index === 0 && !eligibleWaiting(entry) && !plainLead(entry) && !superseded) {
             controls.unshift({name: "Resume sending", disabled: blocked || !current, run: () => {
-              if (target !== state || !currentScope() || !ownsScope() || blocked || state.dispatch.entries[0]?.id !== entry.id) return;
+              if (target !== state || !canAct() || blocked || state.dispatch.entries[0]?.id !== entry.id) return;
               state.fresh.add(entry.id);
               update();
             }});
@@ -3501,7 +3518,8 @@
       steering = send?.delivery === "steer";
       queueVisible = Boolean(queue);
     };
-    const canCapture = (current = currentScope() && ownsScope(), full = outstanding(target) >= limit) =>
+    const canAct = () => !historyDisplayOnly() && currentScope() && ownsScope();
+    const canCapture = (current = canAct(), full = outstanding(target) >= limit) =>
       form && current && !blocked && target.dispatch?.available && !full;
     const portalCapture = (text, offer, count) => target.key === leadKey && !steering && !offer?.delivery &&
       Boolean(text) && !text.startsWith("/") && !count ? deliveryAccess?.() : null;
@@ -3568,7 +3586,7 @@
       deliveryCheckTimer = setTimeout(() => {
         deliveryCheckTimer = null;
         if (target !== state || blocked || active || state.dispatch?.active ||
-            !currentScope() || !ownsScope() || !online() || !scheduledReceipts(state).includes(next) ||
+            !canAct() || !online() || !scheduledReceipts(state).includes(next) ||
             !deliveryReady(state, next)) { update(); return; }
         // Give the qualified FIFO head its turn as soon as its backoff expires.
         const head = automaticHead(state);
@@ -3584,7 +3602,7 @@
       }, Math.max(0, nextDeliveryCheckAt - Date.now(), due(next) - Date.now()));
     };
     const update = (drain = true) => {
-      const sending = Boolean(active || target.dispatch?.active), current = currentScope() && ownsScope();
+      const sending = Boolean(active || target.dispatch?.active), current = canAct();
       if (inbox && textarea && target.key === leadKey && !restoredDeliveryDraft && deliveryAccess?.()) {
         restoredDeliveryDraft = true;
         if (!textarea.value) textarea.value = inbox.restoredDraft() ?? "";
@@ -3652,7 +3670,7 @@
       update();
     };
     const checkDelivery = id => {
-      if (blocked || active || target.dispatch?.active || !currentScope() || !ownsScope() || !online()) return;
+      if (blocked || active || target.dispatch?.active || !canAct() || !online()) return;
       const unresolved = target.attempts?.find(entry => entry.id === id);
       const preview = target.previews.find(row => row.id === id && !row.failed && !row.anchor);
       const original = unresolved || preview?.original;
@@ -3852,6 +3870,7 @@
       }
     };
     const capture = (actionName, mutation, plan) => {
+      if (historyDisplayOnly()) return;
       const sending = Boolean(active || target.dispatch?.active || automaticHead(target));
       const offers = liveActions();
       const offer = offers[actionName] || (sending || target.dispatch?.entries.length ? lastActions[actionName] : null);
@@ -4019,7 +4038,7 @@
       } catch (_) { inboxStorage = null; }
       const prefix = `workspace-portal.protected-direct.${key}`;
       inbox = createProtectedDeliveryInbox({
-        api: deliveryAPI, access: deliveryAccess, online, storage: inboxStorage, owner,
+        api: deliveryAPI, access: deliveryAccess, canMutate: () => !historyDisplayOnly(), online, storage: inboxStorage, owner,
         key: `${prefix}.${owner}${order}`, legacyKey: `${prefix}${order}`, changed: () => update(false),
         validText: freshText, validDraft: value => typeof value === "string" && value.length <= maxBytes,
         draftText: () => textarea?.value || "", storageFailure: failStorage, onRetired, deliveryDelay,
@@ -4057,7 +4076,7 @@
       if (inbox) { inbox.pause(); update(false); }
     });
     browser.addEventListener?.("online", () => update());
-    return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, observeQueue, deniedDelivery, reauthorizeDelivery,
+    return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, clearHistoryAnchors, observeQueue, deniedDelivery, reauthorizeDelivery,
       refreshDeliveries: (signal, passive) => inbox?.refresh(signal, passive), pauseDeliveries: () => inbox?.pause(),
       rememberDeliveryDraft,
       observeActionOffers, clearActionMode,
@@ -5681,7 +5700,10 @@
       else display?.freeze();
       setComposerOffers?.(undefined, false, undefined, passiveDelivery); update();
     };
-    return {read, readAfterHistory, invalidate, clear() {
+    return {read, readAfterHistory, invalidate, holdOffer() {
+      frontier = "";
+      update();
+    }, clear() {
       invalidate();
       stopping?.abort();
       stopping = null;
@@ -5927,7 +5949,8 @@
     let updateGoalActivity = null;
     const stopAvailable = Boolean(page.getElementById("interrupt"));
     const activityTiming = Boolean(page.getElementById("codex-duration"));
-    const client = createProtectedLeadClient({slug, scope, getScope, paging, direct, composer: composerEnabled, stop: stopAvailable,
+    const acceptEarlier = backend === "snajpagent" && turns;
+    const client = createProtectedLeadClient({slug, scope, getScope, paging, earlier: acceptEarlier, direct, composer: composerEnabled, stop: stopAvailable,
       activity: stopAvailable || Boolean(page.getElementById("codex-work")), activityTiming, request, requestPage, onRetired: retire});
     if (!entries || !notice) return;
     if (!client || !hasTranscriptPagingHelpers(assets)) {
@@ -6004,7 +6027,7 @@
     const forkOpen = page.getElementById("fork-open");
     const forkOnlyMenu = forkOpen && !page.getElementById("delete-session-open") ? page.getElementById("session-actions-toggle") : null;
     const wholeFork = forkForm?.dataset.wholeSession === "true";
-    const canFork = () => forkOpen && !forkOpen.disabled && !historyStale && currentGoalScope() &&
+    const canFork = () => forkOpen && !forkOpen.disabled && !historyStale && !earlierHistory && currentGoalScope() &&
       (!member || (wholeFork && Boolean(member.scope)));
     forkOpen?.addEventListener("click", () => { if (canFork()) forkDialog?.showModal(); });
     forkDialog?.querySelector("[data-dialog-close]")?.addEventListener("click", () => forkDialog.close());
@@ -6044,6 +6067,7 @@
     const repair = page.getElementById("repair-history");
     let threadID = "", newestStatus = "", sync = null;
     let historyRead = null, displayedOffer = null, retryKind = "", recoveryViews = null;
+    let earlierHistory = null;
     let pendingEarlier = "", historyRefreshPending = false;
     let restoreScroll = false, rejoiningHistory = false, historyStale = false;
     let newestRead = null, lastCountRefresh = -Infinity, countRefreshPending = false;
@@ -6069,12 +6093,13 @@
     const currentLeadScope = () => !member && currentGoalScope();
     const activeConversation = () => !retired && currentScope() && (conversationPanel?.classList.contains("active") ?? true);
     const leadConversation = () => !member && activeConversation();
+    const leadHistoryActions = () => !earlierHistory && leadConversation();
     const currentHistoryScope = activeConversation;
     const composerForm = page.getElementById("message-form"), interrupt = page.getElementById("interrupt");
     const composerView = (composerForm || interrupt) ?
       createComposerView(page.getElementById("plan-actions"), composerForm, null, interrupt) : null;
     const planView = mountProtectedPlan({page, browser, assets, request, client, view: composerView,
-      key: directKey || scope, currentScope: leadConversation, composer: () => composer});
+      key: directKey || scope, currentScope: leadHistoryActions, composer: () => composer});
     const invalidateHistoryOffer = (passiveDelivery = false) => {
       displayedOffer = null;
       planView?.clear();
@@ -6089,7 +6114,8 @@
     const renderHistoryControls = () => {
       if (!controls) return;
       const conversation = filter !== "team" && filter !== "sessions";
-      older.hidden = filter === "team" ? !roomPage?.before : !conversation || !history.hasOlder || history.gap || Boolean(retryKind);
+      const historyFilter = conversation && (!earlierHistory || filter === "messages" || filter === "all");
+      older.hidden = filter === "team" ? !roomPage?.before : !historyFilter || !history.hasOlder || history.gap || Boolean(retryKind);
       repair.hidden = !conversation || !history.repairCursor && !retryKind;
       older.disabled = historyStale || (filter === "team" ? Boolean(roomRead) : Boolean(historyRead || pendingEarlier));
       repair.disabled = historyStale || Boolean(historyRead || pendingEarlier);
@@ -6113,6 +6139,13 @@
     const setHistoryStale = stale => {
       historyStale = stale;
       entries.inert = stale;
+      if (stale && earlierHistory?.bound) {
+        earlierHistory = {};
+        removeSourceRows(history.rows);
+        for (const row of [...entries.children]) if (row.dataset.transcriptDateKey) row.remove();
+        history.clear(threadID);
+        sourceWarning();
+      }
       renderHistoryControls();
     };
     const holdHistoryRead = (passiveDelivery = false) => {
@@ -6132,6 +6165,7 @@
       }
     };
     const clear = (keepActivity = false, keepHistory = false, passiveDelivery = false) => {
+      keepHistory = keepHistory && !earlierHistory;
       viewport?.resetInput();
       rejoiningHistory = keepHistory;
       setHistoryStale(keepHistory);
@@ -6153,6 +6187,8 @@
       sessionRows = [];
       sessionRead = "";
       if (keepHistory) { sourceWarning(); return; }
+      if (earlierHistory) forkOpen?.removeAttribute("inert");
+      earlierHistory = null;
       history.clear();
       workingToolRows = [];
       workingCaption = null;
@@ -6555,6 +6591,23 @@
       }
       return true;
     };
+    const validEarlierEntries = rows => {
+      if (!Array.isArray(rows) || !rows.length || rows.length > 100) return false;
+      const groups = new Map(), ids = new Set();
+      let turn = "";
+      for (const entry of rows) {
+        if (!validTurnEntry(entry) || typeof entry.itemId !== "string" ||
+            !["userMessage", "agentMessage"].includes(entry.kind) || !entry.turnStatus ||
+            Object.keys(entry).some(key => !["itemId", "kind", "text", "turnId", "turnStatus", "timestamp"].includes(key)) ||
+            ids.has(entry.itemId)) return false;
+        if (turn !== entry.turnId && groups.has(entry.turnId) ||
+            groups.has(entry.turnId) && groups.get(entry.turnId) !== entry.turnStatus) return false;
+        turn = entry.turnId;
+        groups.set(turn, entry.turnStatus);
+        ids.add(entry.itemId);
+      }
+      return rows.some(entry => Boolean(entry.text));
+    };
     const readPage = async (signal, cursor, onAdvance) => {
       if (retired || !currentHistoryScope()) throw new Error(conversationLoadFailure);
       const selected = member;
@@ -6564,6 +6617,11 @@
       const result = await assets.readTranscriptPage({async threadPage(options) {
         const response = await source.threadPage({...options, onAdvance});
         if (!response?.threadId || expected && response.threadId !== expected) throw changedHistory;
+        if (response[protectedHistoryProjection] === earlierHistoryVersion &&
+            (selected || !acceptEarlier || !scopeToken(response[protectedHistoryEarlierBound]) ||
+             response.status !== "unknown" || (response.metadataPending !== undefined && response.metadataPending !== false) ||
+             Object.keys(response).some(key => !["threadId", "status", "entries", "hasOlder", "olderCursor", "metadataPending"].includes(key)) ||
+             !validEarlierEntries(response.entries))) throw changedHistory;
         return response;
       }}, {
         signal, cursor,
@@ -6584,6 +6642,10 @@
            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp) ||
            !Number.isFinite(Date.parse(timestamp))))) throw changedHistory;
       const projection = result[protectedHistoryProjection];
+      if (projection === earlierHistoryVersion) {
+        if (result.hasOlder !== (result.olderCursor != null)) throw changedHistory;
+        return result;
+      }
       const projected = projection === "public-v1";
       const strict = projection === "strict-v1" && !cursor;
       if (result.entries.some(entry => entry?.kind === "tool" && !normalizeTool(entry, projected))) throw changedHistory;
@@ -6673,11 +6735,13 @@
       const sessionNotice = sessionRead === "failed" ? "Couldn’t load session messages." :
         sessionRead === "loaded" && !sessionRows.length ? "No session messages." : "";
       const loadingRoom = showRoom() && roomBound() && !roomPage && (roomRead || roomAwaitingBoundary) && !roomStatus;
-      const text = filter === "sessions" && showSessions() ? sessionNotice :
+      const earlier = earlierHistory?.bound && filter !== "team" && filter !== "sessions";
+      const text = earlier ? "Only earlier messages are shown. The portal couldn’t verify the newer messages." :
+        filter === "sessions" && showSessions() ? sessionNotice :
         showRoom() && (roomGeneration || filter === "team") ?
           roomStatus || (!roomBound() ? roomUnavailable : loadingRoom ? "Loading room messages…" : "") : "";
       if (sourceNotice.textContent !== text) sourceNotice.textContent = text;
-      sourceNotice.classList.toggle("warning", !loadingRoom);
+      sourceNotice.classList.toggle("warning", earlier || !loadingRoom);
       sourceNotice.hidden = !text;
     };
     const updateRoom = async (olderPage = false) => {
@@ -6854,9 +6918,10 @@
       }
       const knownHistory = [...history.rows, ...workingRows()];
       const historyRows = filter === "team" || filter === "sessions" ? [] : knownHistory.filter(({entry}) => visible(entry));
-      const visibleSessions = showSessions() ? sessionRows : [];
+      const earlier = earlierHistory && filter === "all";
+      const visibleSessions = !earlier && showSessions() ? sessionRows : [];
       const participants = new Set(historyRows.filter(({entry}) => entry.kind === "teamMessage").map(({entry}) => entry.itemId));
-      const sharedRoom = showRoom() ? roomRows.filter(({key}) => !participants.has(key)) : [];
+      const sharedRoom = !earlier && showRoom() ? roomRows.filter(({key}) => !participants.has(key)) : [];
       const visibleRows = [...historyRows, ...sharedRoom, ...visibleSessions];
       const dateOccurrences = new Map();
       let lastDate = "";
@@ -6917,8 +6982,10 @@
           if (turns && entry.attachments?.length) message.append(assets.renderAttachments(entry.attachments));
           const footer = page.createElement("div");
           footer.className = "message-footer";
-          footer.append(assets.createTranscriptCopyButton(tool ?
-            {...tool, kind: entry.kind, text: tool.activity.status} : entry));
+          if (!earlierHistory || source !== "history") {
+            footer.append(assets.createTranscriptCopyButton(tool ?
+              {...tool, kind: entry.kind, text: tool.activity.status} : entry));
+          }
           message.append(footer);
           mounted = {source, footer, time: null};
           mountedRows.set(message, mounted);
@@ -6947,7 +7014,7 @@
       nodes.forEach((node, index) => {
         if (entries.children[index] !== node) entries.insertBefore(node, entries.children[index] || null);
       });
-      composer?.reconcileVisible(historyRows, workingCaption?.entry, knownHistory);
+      if (!earlierHistory) composer?.reconcileVisible(historyRows, workingCaption?.entry, knownHistory);
     };
     const paintRows = (changed = new Set()) => {
       // The response can arrive before the browser dispatches a queued scroll event.
@@ -7023,13 +7090,73 @@
         selectFilter(filters[next]); filters[next].focus();
       });
     });
+    const replaceHistory = threadId => {
+      reads.pause(); reads.resume();
+      historyRead = null; retryKind = "";
+      displayedOffer = null;
+      planView?.clear();
+      history.clear(threadId);
+    };
+    const applyEarlierPage = (result, kind) => {
+      const bound = result[protectedHistoryEarlierBound];
+      const replacing = earlierHistory?.bound !== bound;
+      let update;
+      if (kind === "newest") {
+        const newest = JSON.stringify(result.entries);
+        if (!replacing && newest !== earlierHistory.newest) throw changedHistory;
+        if (replacing) {
+          pendingEarlier = "";
+          replaceHistory(result.threadId);
+          for (const view of [...views.values(), allView]) view.unread = false;
+        }
+        earlierHistory = {bound, newest};
+        forkOpen?.setAttribute("inert", "");
+        if (forkDialog?.open && forkForm.dataset.requestLocked !== "true") forkDialog.close();
+        threadID = result.threadId;
+        workingToolRows = [];
+        workingCaption = null;
+        if (replacing) {
+          newestStatus = "";
+          activeOffers = {};
+          composer?.clearActionMode();
+          // Earlier rows never settle an existing receipt. Keep the delivery
+          // state, but detach its previous History anchors.
+          composer?.clearHistoryAnchors();
+          stop?.holdOffer();
+        }
+        newestApplied = false;
+        rejoiningHistory = restoreScroll = false;
+        setHistoryStale(false);
+        update = history.applyNewest(result);
+        renderedPage = true;
+      } else {
+        if (kind !== "older" || replacing) throw changedHistory;
+        const ids = new Set(history.rows.map(({entry}) => entry.itemId));
+        const knownTurns = new Set(history.rows.map(({entry}) => entry.turnId));
+        if (result.entries.some(entry => ids.has(entry.itemId) || knownTurns.has(entry.turnId))) throw changedHistory;
+        update = history.applyOlder(result);
+      }
+      renderRows(update.changed, replacing);
+      renderHistoryControls();
+      sourceWarning();
+      composer?.update(false);
+      viewport?.restore();
+      updateOutput();
+    };
     const applyPage = (result, isCurrent, kind, requestedGeneration, passiveDelivery = false) => {
       if (!isCurrent()) return;
       if (retired || !currentHistoryScope()) return;
       const projection = result[protectedHistoryProjection];
+      viewport?.captureScroll();
+      if (projection === earlierHistoryVersion) {
+        applyEarlierPage(result, kind);
+        return;
+      }
+      const recoveringEarlier = Boolean(earlierHistory);
+      if (recoveringEarlier && kind !== "newest") throw changedHistory;
       const projected = projection === "public-v1";
       const switching = projected !== publicHistory;
-      if (switching && (kind !== "newest" || !projected && projection !== "strict-v1")) throw changedHistory;
+      if (!recoveringEarlier && switching && (kind !== "newest" || !projected && projection !== "strict-v1")) throw changedHistory;
       // Open rows have no sealed turn group and cannot anchor paging.
       const tools = projected ? [] : result.entries.filter(openToolEntry);
       const captions = member ? result.entries.filter(provisionalInput) : [];
@@ -7041,20 +7168,18 @@
         const open = new Set([...captions, ...tools]);
         result = {...result, entries: result.entries.filter(entry => !open.has(entry))};
       }
-      viewport?.captureScroll();
-      const replacing = switching || rejoiningHistory;
+      const replacing = switching || rejoiningHistory || recoveringEarlier;
       const savedViews = replacing ? [...views.values(), allView].filter(view => view.anchors?.length) : [];
       const previousKeys = savedViews.length ?
         new Map(history.rows.map(({entry, key}) => [key, entry.itemId])) : null;
       if (replacing) {
         // Cursors belong to their original reader and scope. Replace the
         // displayed snapshot once a current Newest has passed validation.
-        reads.pause(); reads.resume();
-        historyRead = null; retryKind = "";
-        displayedOffer = null;
-        planView?.clear();
-        history.clear(result.threadId);
+        replaceHistory(result.threadId);
+        if (recoveringEarlier) pendingEarlier = "";
       }
+      earlierHistory = null;
+      if (recoveringEarlier) forkOpen?.removeAttribute("inert");
       if (paging || member) {
         const rowContent = entry => {
           const {html: _html, ...content} = entry;
@@ -7171,6 +7296,7 @@
         if (!member && (reset || changed.size)) protectedSettings?.refresh();
       }
       renderHistoryControls();
+      if (recoveringEarlier) sourceWarning();
       viewport?.restore();
       updateOutput();
     };
@@ -7179,7 +7305,7 @@
       if (retired || historyStale || !currentHistoryScope() || historyRead) return;
       const cursor = pageCursor(kind);
       if (!cursor) return;
-      if (readSteps && newestRead) {
+      if ((readSteps || earlierHistory) && newestRead) {
         pendingEarlier ||= kind;
         renderHistoryControls();
         return;
@@ -7217,7 +7343,11 @@
         if (!samePage()) return;
         displayedOffer = null;
         composer?.update();
-        if (error.code === "transcript_reset_required") {
+        if (earlierHistory) {
+          holdHistoryRead();
+          showConnectionLoss(conversationReconnecting, retryHistory);
+          sync.scheduleRefresh(0);
+        } else if (error.code === "transcript_reset_required") {
           loseHistory();
           sync.scheduleRefresh(0);
         } else if (error.code === "transcript_cursor_expired") {
@@ -7256,6 +7386,7 @@
       void readEarlier(history.repairCursor ? "repair" : retryKind);
     });
     const setComposerOffers = (offers, verified = false, read, passiveDelivery = false) => {
+      if (earlierHistory) return;
       if (read !== undefined && read <= idleThroughActivityRead) return;
       const offered = value => /^[0-9a-f]{64}$/.test(value || "") ? value : "";
       const turn = /^[0-9a-f]{32}$/.test(offers?.turn || "") ? offers.turn : "";
@@ -7290,7 +7421,7 @@
       selected: () => member, currentScope: activeConversation, onChange: activityDisplay.render});
     stop = mountProtectedStop({page, browser, client: activityClient || client, view: composerView, display: activityDisplay,
       currentScope: activeConversation,
-      canStop: leadConversation, consume, refresh: retryHistory,
+      canStop: leadHistoryActions, consume, refresh: retryHistory,
       setComposerOffers: composerEnabled ? setComposerOffers : null,
       activityCurrent: snapshot => member || snapshot[protectedActivityRead] > idleThroughActivityRead ||
         !["working", "goals_active"].includes(snapshot.currentState),
@@ -7383,7 +7514,7 @@
           void refreshRepositories?.();
           return null;
         }
-        if (readSteps && historyRead) {
+        if ((readSteps || earlierHistory) && historyRead) {
           historyRefreshPending = true;
           return null;
         }
@@ -7442,7 +7573,7 @@
             loseHistory(true, passiveDelivery);
           } else if (historyTransportLost(error)) {
             holdHistoryRead(passiveDelivery);
-          } else if (changed || denied || transient || member && !error[protectedHistoryRetry]) {
+          } else if (earlierHistory || changed || denied || transient || member && !error[protectedHistoryRetry]) {
             loseHistory(!denied, passiveDelivery);
             // A cold History refusal clears Room rows. Recheck the visible
             // Room through its own scope and boundary on this refresh.
@@ -7607,14 +7738,16 @@
       const uploadClient = page.getElementById("message-uploads") && assets.createUploadClient &&
         assets.createUploadClient(`/uploads/s-${encodeURIComponent(slug)}`, {
           fetch: (path, options) => {
-            if (!leadConversation()) return Promise.reject(Object.assign(new Error("File is unavailable"), {status: 403}));
+            if (!leadConversation() || earlierHistory && (options.method || "GET") !== "GET") {
+              return Promise.reject(Object.assign(new Error("File is unavailable"), {status: 403}));
+            }
             const headers = new Headers(options.headers);
             headers.set("X-Workspace-Conversation-Scope", scope);
             return fetchRequest(path, {...options, headers});
           },
           XMLHttpRequest: browser.XMLHttpRequest ? class extends browser.XMLHttpRequest {
             send(content) {
-              if (!leadConversation()) { this.dispatchEvent(new Event("abort")); return; }
+              if (!leadHistoryActions()) { this.dispatchEvent(new Event("abort")); return; }
               this.setRequestHeader("X-Workspace-Conversation-Scope", scope);
               return super.send(content);
             }
@@ -7646,6 +7779,7 @@
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
         consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh, presentPending: queueView?.presentPending,
         holdPreview: () => !historyVisible || historyStale,
+        historyDisplayOnly: () => Boolean(earlierHistory),
         selectedTarget, paintLocal: () => verifiedLanding && !historyLost && activeConversation(), deliveryAPI, deliveryAccess, deliveryDraftAccess,
         onDeliverySent: scheduleDeliveryRefresh,
       });

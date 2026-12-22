@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
@@ -18,9 +19,18 @@ const managedStartupWitnessLimit = 2048
 // record. Only a digest of its credential revision leaves this reader.
 // A native chain proof must still match Startup to the pinned journal.
 type ManagedStartupWitness struct {
-	Startup            sessionview.DirectWatermark
-	AuthRevisionSHA256 string
-	file, lock         JournalFileID
+	Startup                sessionview.DirectWatermark
+	AuthRevisionSHA256     string
+	file, lock             JournalFileID
+	authFile               JournalFileID
+	authSeconds, authNanos uint64
+}
+
+// NamedAuthRevisionChanged compares only previously sampled file metadata.
+// Equality gives the caller no authority to open or use the login.
+func (w ManagedStartupWitness) NamedAuthRevisionChanged(file JournalFileID, ctime unix.Timespec) bool {
+	return w.authFile.Inode != 0 && file.Inode != 0 && ctime.Sec > 0 && ctime.Nsec >= 0 &&
+		(w.authFile != file || w.authSeconds != uint64(ctime.Sec) || w.authNanos != uint64(ctime.Nsec))
 }
 
 type managedStartupFileID struct {
@@ -140,5 +150,10 @@ func decodeManagedStartupWitness(data []byte, snapshot JournalSnapshot, lock Jou
 		return empty, errJournalCustody
 	}
 	digest := sha256.Sum256([]byte(raw.AuthRevision))
-	return ManagedStartupWitness{Startup: raw.Startup, AuthRevisionSHA256: hex.EncodeToString(digest[:]), lock: lock}, nil
+	parts := strings.Split(raw.AuthRevision, ".")
+	return ManagedStartupWitness{
+		Startup: raw.Startup, AuthRevisionSHA256: hex.EncodeToString(digest[:]), lock: lock,
+		authFile:    JournalFileID{Device: parseResumeUint(parts[1]), Inode: parseResumeUint(parts[2])},
+		authSeconds: parseResumeUint(parts[3]), authNanos: parseResumeUint(parts[4]),
+	}, nil
 }

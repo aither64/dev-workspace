@@ -74,6 +74,8 @@ type SnajpagentNewServices struct {
 	SupportsHistorySessionTiming func(string) bool
 	// SupportsHistoryTimerDue opts an exact passive reader in to wake metadata.
 	SupportsHistoryTimerDue func(string) bool
+	// SupportsHistoryEarlier qualifies only the exact retained passive reader.
+	SupportsHistoryEarlier func(string) bool
 	// SupportsHistoryGoalField opts an exact paired reader in to selected optional fields.
 	SupportsHistoryGoalField func(string) bool
 	// Allows timer display for the selected original primary, if the reader advertises it.
@@ -174,6 +176,8 @@ func (services *SnajpagentNewServices) wholeForkWriter() *SnajpagentPairedWriter
 type SnajpagentPairedWriter struct {
 	PackageRoot string
 	Check       func(context.Context) error
+	// EarlierHistory identifies a measured original D or H writer.
+	EarlierHistory bool
 	// AllowsDirectReadmission is qualified by the exact installed native writer.
 	AllowsDirectReadmission bool
 	// DurableDirectSnapshotReady qualifies the original Direct writer for

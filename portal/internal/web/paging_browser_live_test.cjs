@@ -218,6 +218,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
   const passiveActivity = scenario.endsWith("-passive-activity");
   const passiveRetry = scenario.endsWith("-passive-retry");
   const historyDenial = scenario.endsWith("-history-denial");
+  const earlierHistory = scenario === "durable-composer-earlier-history";
   const url = `${baseURL}/${slug}/`;
   const scope = "e".repeat(64), inboxScope = "2".repeat(64), selection = "1".repeat(64);
   const threadId = "a".repeat(32), turnId = "b".repeat(32);
@@ -228,6 +229,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
     itemId: `${turnId}/${index}`, kind: "agentMessage", text: `History row ${index}`,
   });
   const committed = new Map(), posts = [], lookups = [], drops = [], legacy = [];
+  const goalWrites = [];
   const lookupPages = [], postPages = [];
   const newestReads = [], observedSent = Promise.withResolvers();
   const collectionReads = [];
@@ -236,6 +238,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
   const first = Promise.withResolvers(), second = Promise.withResolvers();
   let history = Promise.withResolvers(), working = false, lost = false;
   let historyStatus = 200;
+  let earlier = false;
   let canEnqueue = true, sendRights = true;
   let reloadAdmissionHeld = true;
   let currentSelection = selection, selectionProbe = false, refusalVisible = false;
@@ -292,12 +295,27 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
       return route.fulfill({json: {members: [{address: "implementer0",
         snapshot: {threadId: memberScope, currentState: "idle", observedAtMs: Date.now()}}]}});
     });
-    await context.route("**/thread/page", async route => {
+    await context.route(earlierHistory ? "**/thread/page*" : "**/thread/page", async route => {
       if (foreground) newestReads.push(Date.now());
       const status = historyStatus;
       await history.promise;
+      if (earlierHistory) {
+        assert.equal(route.request().headers()["x-workspace-history-accept"], "earlier-v1");
+      }
       if (status !== 200) return route.fulfill({status, headers: status === 503 ? {"X-Workspace-History-Retry": "1"} : {},
         json: {code: "fixture_history_unavailable"}});
+      if (earlier) {
+        const cursor = new URL(route.request().url()).searchParams.get("cursor");
+        assert.ok(!cursor || cursor === "prefix-older");
+        const seq = cursor ? 2 : 3, turn = (cursor ? "d" : "c").repeat(32);
+        const rows = [
+          {itemId: `event/${seq}/input_received`, kind: "userMessage", text: cursor ? "Past prompt [masked]" : "Earlier prompt [masked]"},
+          {itemId: `${turn}/0`, kind: "agentMessage", text: cursor ? "Past answer [masked]" : "Earlier answer [masked]"},
+        ].map(row => ({...row, turnId: turn, turnStatus: "completed"}));
+        return route.fulfill({headers: {"X-Workspace-History-Projection": "earlier-v1",
+          "X-Workspace-History-Earlier-Bound": "7".repeat(64)}, json: {threadId, entries: rows, status: "unknown",
+          hasOlder: !cursor, olderCursor: cursor ? null : "prefix-older", metadataPending: false}});
+      }
       return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
         ...(ordinarySend ? {"X-Workspace-Ordinary-Send": "1"} : {}),
         ...(!working ? {"X-Workspace-Send-Frontier": selection} : {})}, json: {
@@ -314,6 +332,19 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
     });
     await context.route("**/queue", route => route.fulfill({json: passiveActivity && working ?
       [{id: "9".repeat(64), text: "Native queue fixture", editable: false}] : []}));
+    if (earlierHistory) await context.route("**/goal?*", route => {
+      const request = route.request(), params = new URL(request.url()).searchParams;
+      assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+      if (request.method() !== "GET") {
+        goalWrites.push(request.method());
+        return route.fulfill({status: 403, json: {}});
+      }
+      if (params.has("field")) return route.fulfill({status: 503, json: {code: "goal_unavailable"}});
+      const goals = [1, 2].map(value => ({id: String(value).padStart(32, "0"), status: "blocked", revision: "1",
+        locked: false, turns: "0", parent: null, replacedBy: null,
+        accounting: {tokenBudget: null, tokensUsed: String(value), activeMs: "0"}}));
+      return route.fulfill({json: {scope: "fixture-goals", goals, next: null}});
+    });
     await context.route(`**/uploads/s-${slug}`, route => {
       assert.equal(route.request().method(), "GET");
       assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
@@ -465,6 +496,66 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
     await page.locator('[data-session-tab="codex"]').click();
   };
   let acceptedWinnerID = "";
+  if (earlierHistory) {
+    first.resolve(); second.resolve(); history.resolve();
+    checkFailure = false;
+    const target = await mount();
+    try {
+      const {page, draft, send, receipts} = target;
+      const users = page.locator("#transcript .message.user .message-text");
+      const banner = page.getByRole("status").filter({hasText: "Only earlier messages are shown."});
+      await expect(users).toHaveText([message]);
+      await draft.fill("Existing independent delivery");
+      await expect(send).toBeEnabled();
+      await send.click();
+      await expect(receipts.filter({hasText: "Existing independent delivery"})).toHaveAttribute("data-receipt-state", "queued");
+      await expect.poll(() => posts.length).toBe(1);
+      const id = posts[0].clientUserMessageId;
+      await draft.fill("Keep the next draft");
+      earlier = true;
+      await returnToConversation(page);
+      await expect(users).toHaveText(["Earlier prompt [masked]"]);
+      await expect(banner).toHaveText("Only earlier messages are shown. The portal couldn’t verify the newer messages.");
+      await expect(send).toBeDisabled();
+      await page.getByRole("button", {name: "Goals", exact: true}).click();
+      const goals = page.getByRole("dialog", {name: "Goals"});
+      await expect(goals.locator(".codex-goal-entry")).toHaveCount(2);
+      for (const row of await goals.locator(".codex-goal-entry").all()) {
+        await expect(row.getByRole("button", {name: "Resume"})).toBeEnabled();
+      }
+      await expect(goals.getByText("Blocked", {exact: true})).toHaveCount(2);
+      await goals.getByRole("button", {name: "Close", exact: true}).click();
+      assert.deepEqual(goalWrites, []);
+      const delivery = receipts.filter({hasText: "Existing independent delivery"});
+      await expect(delivery.getByRole("button", {name: "Drop message"})).toBeDisabled();
+      await send.dispatchEvent("click");
+      await delivery.getByRole("button", {name: "Drop message"}).dispatchEvent("click");
+      await page.getByRole("button", {name: "Load older"}).click();
+      await expect(users).toHaveText(["Past prompt [masked]", "Earlier prompt [masked]"]);
+      await expect(banner).toBeVisible();
+      await expect(draft).toHaveValue("Keep the next draft");
+      const receipt = committed.get(id);
+      committed.set(id, {...receipt, state: "sent", receipt: {eventKind: "input_received", eventSequence: 60, turnId}});
+      await expect.poll(() => lookups.includes(id)).toBe(true);
+      await expect(delivery).toContainText("Accepted");
+      assert.equal(posts.length, 1);
+      assert.deepEqual(drops, []);
+      assert.deepEqual(legacy, []);
+      await page.locator('[data-session-tab="settings"]').click();
+      history = Promise.withResolvers();
+      await page.locator('[data-session-tab="codex"]').click();
+      await expect(users).toHaveCount(0);
+      await expect(banner).toBeHidden();
+      await expect(send).toBeDisabled();
+      earlier = false;
+      history.resolve();
+      await expect(users).toHaveText([message]);
+      await expect(send).toBeEnabled();
+      await expect(draft).toHaveValue("Keep the next draft");
+      console.log("Mounted earlier-only History preserves independent delivery and draft while holding actions");
+    } finally { await target.context.close(); }
+    return;
+  }
   const bodyMessage = id => posts.find(body => body.clientUserMessageId === id)?.message;
   const clearComposerRace = async (target, delivery) => {
     await expect.poll(() => composerRaces.at(-1)?.delivery).toBe(delivery);

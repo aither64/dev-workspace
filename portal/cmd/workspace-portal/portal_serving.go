@@ -13,6 +13,7 @@ var errPortalServingSelection = errors.New("workspace portal serving selection i
 // Supplied at build time for an exact, reviewed passive-reader package.
 var portalServingNativePlainReader string
 var portalServingTimerDueReader string
+var portalServingEarlierReader string
 var portalServingGoalFieldReader string
 var portalServingReadStepsReader string
 var portalServingSessionTimingReader string
@@ -141,6 +142,10 @@ func (s *portalServingSelection) supportsHistoryNativePlain(reader string) bool 
 
 func (s *portalServingSelection) supportsHistoryTimerDue(reader string) bool {
 	return s.supportsHistoryActivity(reader) && reader == portalServingTimerDueReader || s.supportsPrimaryHistoryReader(reader)
+}
+
+func (s *portalServingSelection) supportsHistoryEarlier(reader string) bool {
+	return reader != "" && reader == s.pairedReader && reader != s.reader && reader == portalServingEarlierReader
 }
 
 func (s *portalServingSelection) supportsHistoryGoalField(reader string) bool {

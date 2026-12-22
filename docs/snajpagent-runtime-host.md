@@ -379,6 +379,24 @@ commit or possible write keeps the original attempt linked for recovery.
 The saved zero-effect proof uses the existing Direct record format, which
 Archive and retained readers can still read after the queue drains.
 
+An earlier-only History response requires the mounted client's
+`X-Workspace-History-Accept: earlier-v1` header and a qualified retained
+reader for an original fixed mixed lead. A definite change to the named
+launch-time login file and a verified native coverage gap are both
+required. The helper checks the journal and index through the current
+pin, then the ordinary protected pager reads an earlier sealed prefix.
+The response carries `X-Workspace-History-Projection: earlier-v1` and an
+opaque prefix identity. Its cursor applies only to that prefix. Validated
+paging progress uses the existing read-step protocol.
+
+Only masked message rows are published in this projection. The current
+audience, files, owner and delivery census are checked through publication.
+One unproved plain Direct with the exact current predecessor can be outside
+the prefix. It remains in the delivery ledger for independent recovery.
+Pages with this projection supply neither a Send frontier nor a delivery
+receipt. The browser replaces the rows and cursor together on recovery.
+Older clients continue to receive ordinary History responses or refusals.
+
 When the conversation lock is busy, an authorized Stop can ask a
 competing plain delivery on the same lead to yield before a possible frame.
 A free lock follows the ordinary acquisition path before write admission.

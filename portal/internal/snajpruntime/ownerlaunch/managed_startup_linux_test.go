@@ -38,6 +38,13 @@ func TestManagedStartupWitness(t *testing.T) {
 	if err != nil || resolved.Startup != record.Startup || resolved.AuthRevisionSHA256 != hex.EncodeToString(digest[:]) {
 		t.Fatal("original startup did not yield a bound revision digest")
 	}
+	same := JournalFileID{Device: 1, Inode: 2}
+	if resolved.NamedAuthRevisionChanged(same, unix.Timespec{Sec: 3, Nsec: 4}) ||
+		!resolved.NamedAuthRevisionChanged(same, unix.Timespec{Sec: 3, Nsec: 5}) ||
+		!resolved.NamedAuthRevisionChanged(JournalFileID{Device: 1, Inode: 3}, unix.Timespec{Sec: 3, Nsec: 4}) ||
+		resolved.NamedAuthRevisionChanged(JournalFileID{}, unix.Timespec{Sec: 3, Nsec: 4}) {
+		t.Fatal("named file must conclusively differ from the startup revision")
+	}
 	anchor := sessionview.StartupAnchor{
 		Sequence: record.Startup.Sequence, End: record.Startup.End, SHA256: record.Startup.SHA256,
 		ContextSHA256: observeDigest,
