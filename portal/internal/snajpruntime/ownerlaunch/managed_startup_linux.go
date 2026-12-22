@@ -26,6 +26,11 @@ type ManagedStartupWitness struct {
 	authSeconds, authNanos uint64
 }
 
+// SourceFiles identifies the startup witness and writer lock for a continued read.
+func (w ManagedStartupWitness) SourceFiles() [2]JournalFileID {
+	return [2]JournalFileID{w.file, w.lock}
+}
+
 // NamedAuthRevisionChanged compares only previously sampled file metadata.
 // Equality gives the caller no authority to open or use the login.
 func (w ManagedStartupWitness) NamedAuthRevisionChanged(file JournalFileID, ctime unix.Timespec) bool {
