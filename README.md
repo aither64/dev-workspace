@@ -13,6 +13,9 @@ Session records and local worktrees remain in each configured workspace.
 
 ## Documentation
 
+Use [session tasks](docs/session-tasks.md) to track milestones, priorities,
+assignments and progress privately.
+
 See [communication between session leads](docs/session-communication.md) for
 user-approved cooperation between sessions.
 
