@@ -66,7 +66,7 @@ let
   qualifiedRetainedReader = servingReader != null && servingReader.revision == retainedReaderProof.revision;
   primaryPackage = if portalServing == null then null else portalServing.primaryPackage or null;
   primaryServingReader = if portalServing == null then null else portalServing.primaryHistoryReader or null;
-  newPrimaryWriterRevision = "9c72674329bfbc3a7530fc1f15dca93f27d12fdc";
+  newPrimaryWriterRevision = "a3b672cd62b73af1f699eda0de2512473da174ed";
   originalPrimaryReaderProof = {
     revision = "0cca80ce3670c2f8e26af0cedc19803fb18e8b6e";
     sha256 = "6924e59d074d2ebed099d1cebefb1ec69c923c5ecb2bcf39af362ac1e3dd0b3b";
@@ -235,8 +235,8 @@ let
       wholeForkDirectV1 = true;
     };
     "${newPrimaryWriterRevision}" = {
-      sha256 = "a411f4b9c5ded6b6ceec8785687880e85d76e45f7cff265c271720a0f58dff7e";
-      testStoreSHA256 = "04e5925ed2c0d1ee602821d41561565f7461908412eb6bcff7d2032c90876edb";
+      sha256 = "bcd9a8ddc4fb8412a42c682eac5195623be2fa81bf8b59cf1327ecfd80ae785e";
+      testStoreSHA256 = "cbf95f8d543a33b141ac6aac86a309138656acfb3b9b86c2b7fe2ee74b213dc5";
       teamFallback = true;
       directSubscription = true;
       fixedPrimarySelection = true;

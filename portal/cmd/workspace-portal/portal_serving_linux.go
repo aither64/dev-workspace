@@ -608,7 +608,7 @@ const originalHWriterSHA256 = "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985b
 // The longer chain requires the rebased writer whose packaged transport and
 // History are qualified together. Original D and H keep their Direct grants.
 func (s *portalServingSelection) pairedWriterDirectCapabilities(app, digest string) (bool, bool, error) {
-	const n = "a411f4b9c5ded6b6ceec8785687880e85d76e45f7cff265c271720a0f58dff7e" // 9c726743
+	const n = "bcd9a8ddc4fb8412a42c682eac5195623be2fa81bf8b59cf1327ecfd80ae785e" // a3b672cd
 	const d = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3" // 80ab8c29
 	newPrimary := s.savedPrimary != "" && app == s.primaryPackage()
 	if newPrimary != (digest == n) {
