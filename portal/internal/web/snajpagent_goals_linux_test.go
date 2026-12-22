@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1022,14 +1023,19 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 			ids := []string{goalID, strings.Repeat("2", 32)}
 			fields := []string{"objective", "blocker", "wait_for"}
 			literal := strings.Repeat("fixture private field ", 1024)
-			for _, phase := range []string{"owner refused", "direct", "canceled before write", "field denied", "withdrawn", "crossed token"} {
+			for _, phase := range []string{"owner refused", "direct", "direct alongside Activity",
+				"canceled before write", "field denied", "presentation denied", "withdrawn",
+				"owner changed during presentation", "owner changed after brace", "owner changed before flush",
+				"reader changed before output", "crossed token"} {
 				t.Run(phase, func(t *testing.T) {
 					if phase != "owner refused" {
 						runtime.services.observeOwner = observe
 					}
 					withdrawn := phase == "field denied"
+					fieldChecks := 0
 					installed.CheckGoalField = func(ctx context.Context) error {
-						if withdrawn {
+						fieldChecks++
+						if withdrawn || phase == "presentation denied" && fieldChecks > 3*len(ids)*len(fields) {
 							return sessionlaunch.ErrHeld
 						}
 						return ctx.Err()
@@ -1077,18 +1083,51 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 					w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder(),
 						before: func() { withdrawn = phase == "withdrawn" || withdrawn }}
 					var inspectDeadlines []time.Time
-					if phase == "direct" || phase == "canceled before write" {
+					if phase == "direct" || phase == "direct alongside Activity" ||
+						phase == "canceled before write" || strings.HasPrefix(phase, "owner changed") {
 						defer func() { f.host.inspect = nil }()
 						f.host.inspect = func(ctx context.Context, _ int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+							if phase == "direct alongside Activity" && goalActivityRequest(ctx) {
+								return fresh, ctx.Err()
+							}
 							inspectDeadlines = append(inspectDeadlines, w.deadline)
-							if phase == "canceled before write" && len(inspectDeadlines) == 3 {
+							round := len(inspectDeadlines)
+							if phase == "canceled before write" && round == 2 {
 								cancel()
+							}
+							// The presentation pass follows two literal passes and
+							// the initial set of field proofs. Hold the subsequent
+							// full owner check if the owner changed in that window.
+							if phase == "owner changed during presentation" && fieldChecks >= 4*len(ids)*len(fields) ||
+								phase == "owner changed after brace" && round == 3 ||
+								phase == "owner changed before flush" && round == 4 {
+								fresh.MainPID++
 							}
 							return fresh, ctx.Err()
 						}
 					}
+					if phase == "reader changed before output" {
+						original := services.openReader
+						defer func() { services.openReader = original }()
+						reads := 0
+						services.openReader = func(ctx context.Context, executable string) (string, error) {
+							reads++
+							if reads == 3 {
+								return reader + "-other", ctx.Err()
+							}
+							return original(ctx, executable)
+						}
+					}
 					before := connects
-					aborted := recordProtectedHistoryAbort(f.server.Handler(), w, req)
+					read := func() bool { return recordProtectedHistoryAbort(f.server.Handler(), w, req) }
+					var aborted bool
+					if phase == "direct alongside Activity" {
+						state := snajpagentGoalState(revision, false)
+						state["state"].(initialInputFrame)[sessionview.GoalPolicyMarker] = policy
+						aborted = readGoalsDuringActivity(t, f, browserScope, state, read)
+					} else {
+						aborted = read()
+					}
 					if phase == "crossed token" {
 						if connects != before || aborted || w.Code != http.StatusNotFound {
 							t.Fatalf("crossed token reached owner: connections=%d, code=%d, aborted=%t", connects-before, w.Code, aborted)
@@ -1106,14 +1145,14 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 							strings.Contains(w.Body.String(), literal) {
 							t.Fatalf("typed owner refusal: code=%d, aborted=%t, bytes=%d", w.Code, aborted, w.Body.Len())
 						}
-					case "field denied":
+					case "field denied", "presentation denied":
 						if aborted || w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "goal_field_denied") ||
 							strings.Contains(w.Body.String(), literal) {
 							t.Fatalf("typed field denial: code=%d, aborted=%t, bytes=%d", w.Code, aborted, w.Body.Len())
 						}
 					case "canceled before write":
-						if !aborted || w.flushes != 0 || w.Body.Len() != 0 || len(inspectDeadlines) != 3 ||
-							!inspectDeadlines[2].IsZero() {
+						if !aborted || w.flushes != 0 || w.Body.Len() != 0 || len(inspectDeadlines) != 2 ||
+							!inspectDeadlines[1].IsZero() {
 							t.Fatalf("canceled first publication: aborted=%t, flushes=%d, bytes=%d, deadlines=%v",
 								aborted, w.flushes, w.Body.Len(), inspectDeadlines)
 						}
@@ -1121,10 +1160,25 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 						if !aborted || w.flushes != 0 || w.Body.String() != "{" {
 							t.Fatalf("field exposed after withdrawal: aborted=%t, flushes=%d, bytes=%d", aborted, w.flushes, w.Body.Len())
 						}
+					case "owner changed during presentation", "reader changed before output":
+						if !aborted || w.flushes != 0 || w.Body.Len() != 0 {
+							t.Fatalf("changed proof reached output: aborted=%t, flushes=%d, bytes=%d",
+								aborted, w.flushes, w.Body.Len())
+						}
+					case "owner changed after brace":
+						if !aborted || w.flushes != 0 || w.Body.String() != "{" {
+							t.Fatalf("changed owner exposed field data: aborted=%t, flushes=%d, bytes=%d",
+								aborted, w.flushes, w.Body.Len())
+						}
+					case "owner changed before flush":
+						if !aborted || w.flushes != 0 || w.Body.Len() <= 1 {
+							t.Fatalf("changed owner before flush: aborted=%t, flushes=%d, bytes=%d",
+								aborted, w.flushes, w.Body.Len())
+						}
 					default:
-						if len(inspectDeadlines) != 5 || !inspectDeadlines[0].IsZero() ||
-							!inspectDeadlines[1].IsZero() || !inspectDeadlines[2].IsZero() ||
-							inspectDeadlines[3].IsZero() || inspectDeadlines[3] != inspectDeadlines[4] ||
+						if len(inspectDeadlines) != 4 || !inspectDeadlines[0].IsZero() ||
+							!inspectDeadlines[1].IsZero() || inspectDeadlines[2].IsZero() ||
+							inspectDeadlines[2] != inspectDeadlines[3] ||
 							!w.deadline.IsZero() {
 							t.Fatalf("deadline must start after first publication proof and reset after flush: %v", inspectDeadlines)
 						}
@@ -1456,4 +1510,72 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 		t.Fatalf("withdrawn write grant = %d %s", response.Code, response.Body.String())
 	}
 	awaitInitialInputPeer(t, done)
+}
+
+type goalActivityRequestKey struct{}
+
+func goalActivityRequest(ctx context.Context) bool {
+	marked, _ := ctx.Value(goalActivityRequestKey{}).(bool)
+	return marked
+}
+
+func readGoalsDuringActivity(t *testing.T, f *protectedHistoryFixture, scope string, state initialInputFrame, read func() bool) bool {
+	t.Helper()
+	services := f.server.snajpagentHistory.services.protected
+	original := services.direct
+	native := *original
+	entered, resume := make(chan (<-chan error), 1), make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(resume) }) }
+	native.connect = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (*sessionview.Client, func(context.Context) error, error) {
+		if !goalActivityRequest(ctx) {
+			release()
+			return original.connect(ctx, dotdir, executable, owner, group)
+		}
+		socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+			if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
+				"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
+				"features": []string{"observe", sessionview.GoalReadCapability,
+					sessionview.GoalMutateCapability, sessionview.GoalPolicyCapability},
+			}); err != nil {
+				return err
+			}
+			<-resume
+			if err := w.reply(state); err != nil {
+				return err
+			}
+			return w.closed()
+		})
+		client, err := sessionview.Dial(ctx, socket, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+		entered <- done
+		return client, func(ctx context.Context) error { return ctx.Err() }, err
+	}
+	services.direct = &native
+	defer func() { services.direct = original }()
+	result := make(chan *protectedHistoryResponse, 1)
+	go func() {
+		result <- f.mountedRequest(t, "/codex/conversations/"+f.audience.receipt.Slug+"/activity", scope, func(r *http.Request) {
+			*r = *r.WithContext(context.WithValue(r.Context(), goalActivityRequestKey{}, true))
+		})
+	}()
+	var done <-chan error
+	select {
+	case done = <-entered:
+	case w := <-result:
+		release()
+		t.Fatalf("Activity did not reach its native read: HTTP %d", w.Code)
+	case <-time.After(snajpagentSnapshotTimeout):
+		release()
+		<-result
+		t.Fatal("Activity did not reach its native read")
+	}
+	defer release()
+	aborted := read()
+	release()
+	activity := <-result
+	awaitInitialInputPeer(t, done)
+	if activity.Code != http.StatusOK || !strings.Contains(activity.Body.String(), `"currentState":"idle"`) {
+		t.Fatalf("overlapping Activity = %d %s", activity.Code, activity.Body)
+	}
+	return aborted
 }

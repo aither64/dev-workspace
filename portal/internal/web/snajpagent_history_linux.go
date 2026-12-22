@@ -671,7 +671,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 				runtime.publication.RUnlock()
 			}
 		}()
-		checkRoute := func(ctx context.Context) error {
+		checkRoute := func(ctx context.Context, verifyHost bool) error {
 			current, err := lead.reopen(ctx, scope)
 			if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, custody) {
 				retire = ctx.Err() == nil
@@ -680,8 +680,13 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 				}
 				return sessionlaunch.ErrHeld
 			}
-			currentGroup, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
-			if err != nil || currentGroup != group || services.checkPair != nil && services.checkPair(ctx) != nil {
+			if verifyHost {
+				currentGroup, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
+				if err != nil || currentGroup != group {
+					return sessionlaunch.ErrHeld
+				}
+			}
+			if services.checkPair != nil && services.checkPair(ctx) != nil {
 				return sessionlaunch.ErrHeld
 			}
 			if step != nil {
@@ -693,16 +698,24 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 			}
 			return ctx.Err()
 		}
+		// Terminal details are private through SDK presentation. Delay only
+		// this host round until the mandatory proof before the first write.
+		deferHost := pendingProgress == nil && step != nil && stageDetails && checkFieldProof != nil
 		previous := transport.checkPublication
 		check := func(ctx context.Context) error {
 			if previous != nil && previous(ctx) != nil {
 				return sessionlaunch.ErrHeld
 			}
 			if pendingProgress == nil && transport.stageObjective && transport.status != 0 && transport.status != http.StatusOK {
-				return nil // A combined refusal carries no field.
+				// A combined refusal carries no field. With staged details
+				// its deferred route check still precedes the first write.
+				if deferHost && transport.detailsWrite != nil {
+					return checkRoute(ctx, true)
+				}
+				return nil
 			}
 			if step != nil {
-				if err := checkRoute(ctx); err != nil {
+				if err := checkRoute(ctx, true); err != nil {
 					return err
 				}
 			}
@@ -719,7 +732,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 				return err
 			}
 		} else {
-			if checkRoute(ctx) != nil {
+			if checkRoute(ctx, !deferHost) != nil {
 				return sessionlaunch.ErrHeld
 			}
 			if stageDetails {
