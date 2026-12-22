@@ -372,7 +372,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
         const withdrawn = {...row, state: "withdrawn"};
         committed.set(id, withdrawn);
         // The withdrawal commits even when its response is lost.
-        return id === posts[1].clientUserMessageId ? route.abort() : route.fulfill({json: withdrawn});
+        return id === posts[1]?.clientUserMessageId ? route.abort() : route.fulfill({json: withdrawn});
       }
       assert.equal(request.method(), "GET");
       lookups.push(id);
@@ -486,6 +486,64 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
     assert.equal(await child.evaluate(() => Boolean(window.opener)), true);
     return controls(child);
   };
+  if (scenario === "durable-composer-owner-order") {
+    first.resolve(); second.resolve(); history.resolve();
+    checkFailure = false;
+    const newID = index => `88888888-0000-4000-8000-${String(index).padStart(12, "0")}`;
+    const waiting = (id, message, dropRequested) => ({id, message, selection, generation: 1,
+      action: "send", attachmentIds: [], state: "waiting", ...(dropRequested && {dropRequested})});
+    const row = id => ({version: 2, scope: inboxScope, clientUserMessageId: id, sequence: 1, mode: "send", state: "queued"});
+    for (const mixed of [false, true]) {
+      committed.clear(); posts.length = lookups.length = drops.length = 0;
+      const current = "b".repeat(64), foreign = "a".repeat(64);
+      const foreignRows = Array.from({length: mixed ? 18 : 20}, (_, index) => waiting(newID(index), "Foreign delivery", index === 0));
+      const original = waiting(newID(21), "Old current delivery");
+      const refused = waiting(newID(22), "Retained refusal draft");
+      const foreignOwners = Object.fromEntries(foreignRows.map(entry => [entry.id, foreign]));
+      const inert = {schema: 1, entries: foreignRows, waitingOwners: foreignOwners};
+      const order = mixed ? {...inert, entries: [foreignRows[0], original, ...foreignRows.slice(1), refused],
+        waitingOwners: {...foreignOwners, [original.id]: current, [refused.id]: current}} : inert;
+      const owner = mixed ? current : foreign;
+      const legacyKey = `workspace-portal.protected-direct.${"d".repeat(64)}.delivery-v2`;
+      const raw = JSON.stringify(order), savedRefusal = JSON.stringify({
+        entries: [{id: refused.id, owner, message: refused.message}], draft: {owner, text: refused.message},
+      });
+      committed.set(foreignRows[0].id, row(foreignRows[0].id));
+      if (mixed) committed.set(original.id, row(original.id));
+      acceptedWinnerID = original.id; // This original requires its exact item lookup.
+      const target = await mount(context => context.addInitScript(({legacyKey, raw, savedRefusal}) => {
+        sessionStorage.setItem(legacyKey, raw);
+        sessionStorage.setItem(legacyKey + ".refused", savedRefusal);
+      }, {legacyKey, raw, savedRefusal}));
+      try {
+        const {page, draft, send} = target;
+        const queue = page.locator("#queue-list");
+        await expect(queue).toContainText("Queued for delivery.");
+        if (mixed) {
+          await expect.poll(() => lookups).toEqual([original.id]);
+          await expect(queue).toContainText(refused.message);
+        } else {
+          await expect(queue.getByRole("button", {name: "Drop message"})).toHaveCount(0);
+        }
+        await expect(queue).not.toContainText("Foreign delivery");
+        await expect(draft).toHaveValue(mixed ? refused.message : "");
+        await draft.fill("New owner delivery");
+        await expect(send).toBeEnabled();
+        await send.click();
+        await expect.poll(() => posts.map(post => post.message)).toEqual(["New owner delivery"]);
+        const ownReceipt = queue.locator("[data-portal-delivery]").filter({hasText: "New owner delivery"});
+        await ownReceipt.getByRole("button", {name: "Drop message"}).click();
+        await expect.poll(() => drops).toEqual([posts[0].clientUserMessageId]);
+        const stored = await page.evaluate(key => [sessionStorage.getItem(key), sessionStorage.getItem(key + ".refused")], legacyKey);
+        if (mixed) assert.deepEqual(JSON.parse(stored[0]), inert);
+        else assert.equal(stored[0], raw);
+        assert.equal(stored[1], savedRefusal);
+        assert.deepEqual(lookups.filter(id => id !== posts[0].clientUserMessageId), mixed ? [original.id] : []);
+        assert.deepEqual(legacy, []);
+      } finally { await target.context.close(); }
+    }
+    return;
+  }
   await checkProtectedCompletedDeliveryReturn(mount, {scope, inboxScope, selection, threadId, turnId, entries});
   let initial, returned;
   try {
