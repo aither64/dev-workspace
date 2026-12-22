@@ -23,6 +23,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -1021,7 +1022,7 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 			ids := []string{goalID, strings.Repeat("2", 32)}
 			fields := []string{"objective", "blocker", "wait_for"}
 			literal := strings.Repeat("fixture private field ", 1024)
-			for _, phase := range []string{"owner refused", "direct", "field denied", "withdrawn", "crossed token"} {
+			for _, phase := range []string{"owner refused", "direct", "canceled before write", "field denied", "withdrawn", "crossed token"} {
 				t.Run(phase, func(t *testing.T) {
 					if phase != "owner refused" {
 						runtime.services.observeOwner = observe
@@ -1064,7 +1065,9 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 						}
 						return nil
 					}
-					req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					req := httptest.NewRequestWithContext(ctx, http.MethodGet,
 						f.config.BaseURL+path+"&accounting=true&details=auto", nil)
 					req.Header.Set(snajpagentConversationScopeHeader, browserScope)
 					req.Header.Set(conversation.ReadStepHeader, "1")
@@ -1073,6 +1076,17 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 					}
 					w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder(),
 						before: func() { withdrawn = phase == "withdrawn" || withdrawn }}
+					var inspectDeadlines []time.Time
+					if phase == "direct" || phase == "canceled before write" {
+						defer func() { f.host.inspect = nil }()
+						f.host.inspect = func(ctx context.Context, _ int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+							inspectDeadlines = append(inspectDeadlines, w.deadline)
+							if phase == "canceled before write" && len(inspectDeadlines) == 3 {
+								cancel()
+							}
+							return fresh, ctx.Err()
+						}
+					}
 					before := connects
 					aborted := recordProtectedHistoryAbort(f.server.Handler(), w, req)
 					if phase == "crossed token" {
@@ -1097,11 +1111,23 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 							strings.Contains(w.Body.String(), literal) {
 							t.Fatalf("typed field denial: code=%d, aborted=%t, bytes=%d", w.Code, aborted, w.Body.Len())
 						}
+					case "canceled before write":
+						if !aborted || w.flushes != 0 || w.Body.Len() != 0 || len(inspectDeadlines) != 3 ||
+							!inspectDeadlines[2].IsZero() {
+							t.Fatalf("canceled first publication: aborted=%t, flushes=%d, bytes=%d, deadlines=%v",
+								aborted, w.flushes, w.Body.Len(), inspectDeadlines)
+						}
 					case "withdrawn":
 						if !aborted || w.flushes != 0 || w.Body.String() != "{" {
 							t.Fatalf("field exposed after withdrawal: aborted=%t, flushes=%d, bytes=%d", aborted, w.flushes, w.Body.Len())
 						}
 					default:
+						if len(inspectDeadlines) != 5 || !inspectDeadlines[0].IsZero() ||
+							!inspectDeadlines[1].IsZero() || !inspectDeadlines[2].IsZero() ||
+							inspectDeadlines[3].IsZero() || inspectDeadlines[3] != inspectDeadlines[4] ||
+							!w.deadline.IsZero() {
+							t.Fatalf("deadline must start after first publication proof and reset after flush: %v", inspectDeadlines)
+						}
 						var result struct {
 							Scope  string
 							Fields []struct {

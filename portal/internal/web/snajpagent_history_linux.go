@@ -389,6 +389,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 	var step *history.ReadStep
 	var pendingProgress *history.ReadProgress
 	publicationLocked := false
+	stageDetails := false
 	retire := false
 	withdrawThrough := uint64(0)
 	release := func() {
@@ -559,6 +560,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 			}
 		}
 		directory.guardDetails = func(check func(context.Context) error, close func()) {
+			stageDetails = true
 			transport.stageObjective = true
 			checkFieldProof, closeFieldProof = check, close
 		}
@@ -717,7 +719,15 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 				return err
 			}
 		} else {
-			if checkRoute(ctx) != nil || transport.boundJSON(ctx) != nil {
+			if checkRoute(ctx) != nil {
+				return sessionlaunch.ErrHeld
+			}
+			if stageDetails {
+				// Keep the request context through presentation and the first
+				// publication check. Start the socket clock at the first write.
+				transport.detailsWrite = ctx
+				transport.single = true
+			} else if transport.boundJSON(ctx) != nil {
 				return sessionlaunch.ErrHeld
 			}
 			if checkFieldProof != nil || step != nil {
@@ -2104,6 +2114,7 @@ type snajpagentHistoryTransport struct {
 	http.ResponseWriter
 	terminal         snajpagentHistoryTerminal
 	deadline         *snajpagentHTTPDeadline
+	detailsWrite     context.Context
 	refusal          context.Context
 	checkPublication func(context.Context) error
 	rememberTiming   func()
@@ -2150,6 +2161,12 @@ func (w *snajpagentHistoryTransport) boundJSON(ctx context.Context) error {
 }
 
 func (w *snajpagentHistoryTransport) checkWrite() {
+	if w.detailsWrite != nil {
+		if w.finished || w.detailsWrite.Err() != nil {
+			w.abort()
+		}
+		return
+	}
 	if w.finished || w.deadline == nil && (w.refusal == nil || w.boundWrite(w.refusal) != nil) ||
 		w.deadline.ctx.Err() != nil {
 		w.abort()
@@ -2238,6 +2255,12 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 			copy(w.jsonEnd[:], data[end:])
 			data = data[:end]
 		}
+		if ctx := w.detailsWrite; ctx != nil {
+			w.detailsWrite = nil
+			if w.boundWrite(ctx) != nil || ctx.Err() != nil {
+				w.abort()
+			}
+		}
 		w.ResponseWriter.WriteHeader(w.status)
 	} else {
 		w.startPublication()
@@ -2299,7 +2322,14 @@ func (w *snajpagentHistoryTransport) startPublication() {
 }
 
 func (w *snajpagentHistoryTransport) checkAdditionalPublication() {
-	if w.checkPublication != nil && (w.checkPublication(w.deadline.ctx) != nil || w.deadline.ctx.Err() != nil) {
+	if w.checkPublication == nil {
+		return
+	}
+	ctx := w.detailsWrite
+	if ctx == nil {
+		ctx = w.deadline.ctx
+	}
+	if w.checkPublication(ctx) != nil || ctx.Err() != nil {
 		w.abort()
 	}
 }
