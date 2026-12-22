@@ -1,11 +1,14 @@
 package sessionview
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"math"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -112,6 +115,96 @@ func TestSubmitDirectRetainsExactPushedSettlement(t *testing.T) {
 	got, err = client.AwaitDirectReceipt(t.Context(), request)
 	if err != nil || got != (DirectReceipt{Request: request, Scoped: true, Status: Committed, Sequence: 12, Event: "input_received"}) {
 		t.Fatalf("settled = %+v, %v", got, err)
+	}
+}
+
+func TestSubmitDirectRetainsExactPushedSettlementWithoutWaiting(t *testing.T) {
+	for _, outcome := range []string{"commit", "silence", "split", "state first", "crossed generation",
+		"wrong sequence", "wrong event", "refused", "malformed", "canceled"} {
+		t.Run(outcome, func(t *testing.T) {
+			request := directFixtureRequest(t)
+			ready := make(chan struct{})
+			socket := startOwner(t, func(o ownerFixture) {
+				o.hello(DirectSubmitCapability, "control", "receipts")
+				o.bind()
+				o.want(directWireRequest(request))
+				o.reply(directWireReceipt(request, Pending, 0, ""))
+				reply := directWireReceipt(request, Committed, 12, "input_received")
+				switch outcome {
+				case "silence":
+				case "split":
+					raw, _ := json.Marshal(reply)
+					var frame bytes.Buffer
+					if err := writeMessage(&frame, raw); err != nil {
+						o.abort("encode split reply: %v", err)
+					}
+					if _, err := o.conn.Write(frame.Bytes()[:frame.Len()-1]); err != nil {
+						o.abort("write partial reply: %v", err)
+					}
+				case "malformed":
+					if err := writeMessage(o.conn, []byte(`{"type":"result","type":"result"}`)); err != nil {
+						o.abort("write malformed reply: %v", err)
+					}
+				default:
+					switch outcome {
+					case "state first":
+						o.reply(nativeState(12, 1600, strings.Repeat("b", 64), true))
+					case "crossed generation":
+						reply["expected"].(wireObject)["generation"] = request.Generation + 1
+					case "wrong sequence":
+						reply["seq"] = 13
+					case "wrong event":
+						reply["event"] = "turn_started"
+					case "refused":
+						reply = directWireReceipt(request, Rejected, 0, "owner busy")
+					}
+					o.reply(reply)
+				}
+				close(ready)
+				if outcome == "canceled" {
+					var next [1]byte
+					if n, err := o.conn.Read(next[:]); n != 0 || !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+						o.abort("canceled probe sent another request: %d, %v", n, err)
+					}
+				} else {
+					o.wantClose()
+				}
+			})
+			client := dialTestOwner(t, socket)
+			controller := bindDirectFixture(t, client)
+			pending, err := client.SubmitDirect(t.Context(), controller, request, directText)
+			if err != nil || pending.Status != Pending || !pending.ScopedFor(request) {
+				t.Fatalf("pending = %+v, %v", pending, err)
+			}
+			<-ready
+			ctx := t.Context()
+			if outcome == "canceled" {
+				var cancel func()
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			wrong := request
+			wrong.Generation++
+			if client.BufferCommittedDirectReceipt(ctx, wrong) {
+				t.Fatal("buffered for the wrong generation")
+			}
+			hit := client.BufferCommittedDirectReceipt(ctx, request)
+			if hit != (outcome == "commit") {
+				t.Fatalf("buffered commit = %t", hit)
+			}
+			if !hit {
+				if client.terminalDirect.Status != "" || client.pendingDirect != request {
+					t.Fatal("a miss replaced the original pending request")
+				}
+				return
+			}
+			// A closed socket proves the normal Await path performs no read.
+			_ = client.Close()
+			got, err := client.AwaitDirectReceipt(ctx, request)
+			if err != nil || got != (DirectReceipt{Request: request, Scoped: true, Status: Committed, Sequence: 12, Event: "input_received"}) {
+				t.Fatalf("buffered settlement = %+v, %v", got, err)
+			}
+		})
 	}
 }
 
