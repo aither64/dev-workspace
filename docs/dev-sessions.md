@@ -1839,6 +1839,26 @@ makes it unavailable or no longer an ancestor, the portal asks for a valid base
 instead of choosing a different one. Existing open comparisons and shared links
 remain frozen. Refresh commits opens a new view with the current setting.
 
+## Check for internal task references
+
+Before merging, resolve the exact target and feature commits after the final
+rebase. Run this from the workspace. The path can point to a worktree or a
+bare repository.
+
+```sh
+dev-session worktree check-task-refs <repository-path> <base-sha> <head-sha>
+```
+
+Supply full commit IDs. The target must be an ancestor of the proposed head.
+The command checks each commit message and added lines for standalone
+`DEV-<number>` references. It asks Git to treat even files marked `-diff`
+as text. This includes references removed by
+a later commit. It reports the commit and reference without printing the
+matching line. A match or a failed inspection returns a nonzero exit status.
+Remove references from the proposed series and check again after any
+change to the range. The check leaves Git and session state unchanged.
+It runs separately from comparison capture and does not install a Git hook.
+
 ## Preserve the final repository comparison
 
 After the final rebase and commit, and before integrating a feature branch, run:

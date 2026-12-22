@@ -257,6 +257,7 @@ module DevSession
       dev-session worktree remove <name-or-slug> <name> [--as-is] [--force]
       dev-session worktree capture-comparison <name-or-slug> <name> [--as-is]
         [--base SHA --head SHA]
+      dev-session worktree check-task-refs <repository-path> <base-sha> <head-sha>
       dev-session worktree review-base <name-or-slug> <name> [--as-is]
         [--base SHA | --clear] [--json]
       dev-session artifact add <name-or-slug> <path> [--label TEXT] [--as-is]
@@ -4221,6 +4222,49 @@ module DevSession
       end
     end
     private :verify_worktree_attachment!
+
+    # Use the actual integration range, independent of the portal review base.
+    # Scan each commit so a later removal cannot hide a reference in history.
+    def check_task_refs(path, base, head)
+      git = ['git', '-C', path, '--no-replace-objects']
+      [base, head].each do |sha|
+        unless sha.match?(/\A[0-9a-f]{40}(?:[0-9a-f]{24})?\z/) &&
+               git_capture([*git, 'rev-parse', '--verify', "#{sha}^{commit}"]).strip == sha
+          raise Error, 'supply full base and head commit IDs'
+        end
+      end
+      git_capture([*git, 'merge-base', '--is-ancestor', base, head])
+
+      # NUL markers separate commit messages from patches. Stream the diff and
+      # report only the reference and commit, never the surrounding private text.
+      args = [*git, 'log', '--no-color', '--no-notes', '--no-ext-diff', '--no-textconv',
+              '--text', '--no-renames', '--no-show-signature', '--diff-merges=first-parent', '--unified=0', '--patch',
+              '--format=%x00%H%n%B%x00', "#{base}..#{head}", '--']
+      commit = nil
+      message = false
+      found = false
+      @command_runner.stream(args, input: '') do |log|
+        log.binmode.each_line do |line|
+          if !message && line.start_with?("\0")
+            commit = line[1..].chomp
+            message = true
+            next
+          end
+          next unless message || line.start_with?('+')
+
+          location = message ? 'message' : 'addition'
+          message = false if line.include?("\0")
+          line.scan(/\bDEV-[0-9]+\b/) do |ref|
+            @out.puts "#{commit} #{location} #{ref}"
+            found = true
+          end
+        end
+      end
+      raise Error, 'could not inspect the complete Git range' if message || (!commit && base != head)
+      raise Error, 'remove internal task references from the proposed commits' if found
+
+      @out.puts "No task references in #{base}..#{head}"
+    end
 
     def worktree_capture_comparison(input, name, as_is:, base:, head:)
       slug = lookup_slug(input, as_is:)
@@ -15383,6 +15427,9 @@ module DevSession
         run_worktree_remove
       when 'review-base'
         run_worktree_review_base
+      when 'check-task-refs'
+        require_arity!(3, @argv, 'worktree check-task-refs')
+        runner.check_task_refs(*@argv)
       when 'capture-comparison'
         run_worktree_capture_comparison
       else
