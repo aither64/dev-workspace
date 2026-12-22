@@ -66,6 +66,8 @@ type snajpagentHistoryRuntime struct {
 	provider http.Handler
 	key      [32]byte
 
+	memberReady snajpagentMemberReadyGuard
+
 	grantChange sync.Mutex
 	publication sync.RWMutex
 	grants      map[SnajpagentReceiptScope]*snajpagentHistoryGrant
@@ -3558,6 +3560,15 @@ func verifySnajpagentHistoryOwner(ctx context.Context, host snajpagentHistoryHos
 func observeSnajpagentHistoryOwner(ctx context.Context, host snajpagentHistoryHost, lead sessionlaunch.LeadCustody) (
 	hostcontroller.HostObservation, supervisor.Observation, supervisor.WorkerWireReply, error,
 ) {
+	fresh, err := inspectSnajpagentHistoryHost(ctx, host, lead)
+	if err != nil {
+		return hostcontroller.HostObservation{}, supervisor.Observation{}, supervisor.WorkerWireReply{}, err
+	}
+	ready, reply, err := observeSnajpagentRunningOwner(ctx, host, lead, fresh)
+	return fresh, ready, reply, err
+}
+
+func inspectSnajpagentHistoryHost(ctx context.Context, host snajpagentHistoryHost, lead sessionlaunch.LeadCustody) (hostcontroller.HostObservation, error) {
 	snajpagentDurableOwnerCheck(ctx, "inspect")
 	inspect := host.Inspect
 	if pass := snajpagentPlainSendPassFrom(ctx); pass != nil {
@@ -3568,12 +3579,11 @@ func observeSnajpagentHistoryOwner(ctx context.Context, host snajpagentHistoryHo
 	fresh, err := inspect(ctx, lead.Host)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return hostcontroller.HostObservation{}, supervisor.Observation{}, supervisor.WorkerWireReply{}, context.DeadlineExceeded
+			return hostcontroller.HostObservation{}, context.DeadlineExceeded
 		}
-		return hostcontroller.HostObservation{}, supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
+		return hostcontroller.HostObservation{}, sessionlaunch.ErrHeld
 	}
-	ready, reply, err := observeSnajpagentRunningOwner(ctx, host, lead, fresh)
-	return fresh, ready, reply, err
+	return fresh, nil
 }
 
 func verifySnajpagentRunningOwner(ctx context.Context, host snajpagentHistoryHost, lead sessionlaunch.LeadCustody,

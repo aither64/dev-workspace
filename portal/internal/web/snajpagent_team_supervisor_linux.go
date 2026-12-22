@@ -55,6 +55,46 @@ func (op *SnajpagentTeamScope) verifyReadyMember(ctx context.Context, address, h
 	return proof, fresh, nil
 }
 
+type snajpagentReadyHistoryHost interface {
+	snajpagentHistoryHost
+	snajpagentReadyMemberObserver
+}
+
+func (runtime *snajpagentHistoryRuntime) verifyHistoryMember(ctx context.Context, op *SnajpagentTeamScope, address string) (teamruntime.SnajpagentReadyMember, error) {
+	var zero teamruntime.SnajpagentReadyMember
+	proof, err := op.currentReadyMember(ctx, address)
+	if err != nil {
+		return zero, err
+	}
+	host, ok := runtime.services.protected.host.(snajpagentReadyHistoryHost)
+	if !ok {
+		return zero, teamruntime.ErrSnajpagentTeamHeld
+	}
+	fresh, err := inspectSnajpagentHistoryHost(ctx, host, op.Custody)
+	if err != nil {
+		return zero, err
+	}
+	if err := runtime.inspectHistoryMember(ctx, op, host, fresh, proof); err != nil {
+		return zero, err
+	}
+	return proof, op.Check(ctx)
+}
+
+func (runtime *snajpagentHistoryRuntime) inspectHistoryMember(ctx context.Context, op *SnajpagentTeamScope,
+	host snajpagentReadyHistoryHost, fresh hostcontroller.HostObservation, proof teamruntime.SnajpagentReadyMember,
+) error {
+	release, err := runtime.memberReady.acquire(ctx, op.Custody.Supervisor, false)
+	if err != nil {
+		return err
+	}
+	defer release()
+	observed, _, err := observeSnajpagentRunningOwner(ctx, host, op.Custody, fresh)
+	if err != nil {
+		return err
+	}
+	return op.exchangeReadyMember(ctx, host, fresh, observed, proof)
+}
+
 func (op *SnajpagentTeamScope) currentReadyMember(ctx context.Context, address string) (teamruntime.SnajpagentReadyMember, error) {
 	member, exists := op.member(address)
 	if !exists || member.PackageRoot != op.config.PackageRoot {
@@ -86,15 +126,24 @@ func (op *SnajpagentTeamScope) verifyReadyMemberObserved(ctx context.Context, ad
 func (op *SnajpagentTeamScope) inspectReadyMember(ctx context.Context, host snajpagentReadyMemberObserver,
 	fresh hostcontroller.HostObservation, observed supervisor.Observation, proof teamruntime.SnajpagentReadyMember,
 ) (teamruntime.SnajpagentReadyMember, error) {
+	if err := op.exchangeReadyMember(ctx, host, fresh, observed, proof); err != nil {
+		return teamruntime.SnajpagentReadyMember{}, err
+	}
+	return proof, op.Check(ctx)
+}
+
+func (op *SnajpagentTeamScope) exchangeReadyMember(ctx context.Context, host snajpagentReadyMemberObserver,
+	fresh hostcontroller.HostObservation, observed supervisor.Observation, proof teamruntime.SnajpagentReadyMember,
+) error {
 	var previous []ownerlaunch.Owner
 	if proof.Worker.PreviousOwner != (ownerlaunch.Owner{}) {
 		previous = append(previous, proof.Worker.PreviousOwner)
 	}
 	reply, err := host.ExchangeMember(ctx, fresh, observed, op.Custody.Spec.WorkspaceUID, supervisor.WorkerWireInspect, proof.WorkerRef, previous...)
 	if err != nil || reply.Outcome != supervisor.WorkerFound || reply.Receipt == nil || *reply.Receipt != proof.Worker {
-		return teamruntime.SnajpagentReadyMember{}, teamruntime.ErrSnajpagentTeamHeld
+		return teamruntime.ErrSnajpagentTeamHeld
 	}
-	return proof, op.Check(ctx)
+	return nil
 }
 
 // SnajpagentSupervisorTeam uses the same admitted receipt and Team store as

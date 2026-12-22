@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"path/filepath"
 	"time"
 
@@ -118,6 +119,104 @@ func (c *Controller) ExchangeIRC(ctx context.Context, fresh HostObservation, rea
 	return reply, err
 }
 
+// BeginMemberOfferStatus sends the selected Activity's sole optional Status
+// frame and transfers the connection to finish only after a complete write.
+// Awaiting finish does not grant another exchange. The serving lifetime and
+// original wire deadline own cleanup after the request stops waiting.
+func (c *Controller) BeginMemberOfferStatus(ctx, serving context.Context, fresh HostObservation, ready supervisor.Observation,
+	uid uint32, request supervisor.IRCWireRequest,
+) (finish func() (supervisor.IRCWireReply, error), err error) {
+	if request.Version != 2 || request.Operation != supervisor.IRCRoomStatus || request.Host != ready.WorkerHost() {
+		return nil, ErrIdentity
+	}
+	data, err := request.Encode()
+	if err != nil {
+		return nil, err
+	}
+	_, wait := request.RoomTimeouts(ready.Descriptor)
+	end := time.Now().Add(wait)
+	wire, cancelWire := context.WithDeadline(serving, end)
+	admit, cancelAdmission := context.WithDeadline(ctx, end)
+	defer cancelAdmission()
+	stopAdmission := context.AfterFunc(wire, cancelAdmission)
+	defer stopAdmission()
+	if err := wire.Err(); err != nil {
+		cancelWire()
+		return nil, err
+	}
+	path := filepath.Join(c.stateRoot, "instances", ready.Descriptor.InstanceID, "control.sock")
+	conn, err := dialSupervisor(admit, path, uid)
+	if err != nil {
+		cancelWire()
+		return nil, err
+	}
+	stopClose := context.AfterFunc(wire, func() { _ = conn.Close() })
+	cleanup := func() {
+		stopClose()
+		_ = conn.Close()
+		cancelWire()
+	}
+	defer func() {
+		if finish == nil {
+			cleanup()
+		}
+	}()
+	writeDeadline, _ := admit.Deadline()
+	if err := conn.SetWriteDeadline(writeDeadline); err != nil {
+		return nil, err
+	}
+	if err := conn.SetReadDeadline(end); err != nil {
+		return nil, err
+	}
+	// A canceled write may still have sent the entire frame. Leave its read
+	// half open so the caller can keep the exclusion until the same reply.
+	stopWrite := context.AfterFunc(admit, func() { _ = conn.SetWriteDeadline(time.Now()) })
+	defer stopWrite()
+	if err := c.verifySupervisorConnection(conn, fresh, ready, uid); err != nil {
+		return nil, err
+	}
+	if err := admit.Err(); err != nil {
+		return nil, err
+	}
+	if err := wire.Err(); err != nil {
+		return nil, err
+	}
+	n, writeErr := conn.Write(data)
+	if n != len(data) {
+		if err := admit.Err(); err != nil {
+			return nil, err
+		}
+		return nil, errors.Join(io.ErrShortWrite, writeErr)
+	}
+	return func() (supervisor.IRCWireReply, error) {
+		defer cleanup()
+		closeErr := conn.CloseWrite()
+		body, readErr := io.ReadAll(io.LimitReader(conn, supervisor.WorkerWireLimit+1))
+		if err := errors.Join(wire.Err(), writeErr, closeErr, readErr); err != nil {
+			return supervisor.IRCWireReply{}, err
+		}
+		return supervisor.DecodeIRCReply(body, request)
+	}, nil
+}
+
+func (c *Controller) verifySupervisorConnection(conn *net.UnixConn, fresh HostObservation, ready supervisor.Observation, workspaceUID uint32) error {
+	peer, err := supervisorPeer(conn)
+	if err != nil {
+		return err
+	}
+	if workspaceUID == 0 || peer.UID != workspaceUID || peer.PID != fresh.MainPID || peer.PID <= 0 {
+		return ErrIdentity
+	}
+	peer.PIDStart, err = readPeerBirth(peer.PID)
+	if err != nil {
+		return err
+	}
+	if err := c.VerifyReady(ready.Descriptor, fresh, ready, peer, workspaceUID); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (c *Controller) exchangeVerifiedSupervisor(ctx context.Context, fresh HostObservation, ready supervisor.Observation,
 	workspaceUID uint32, data []byte, wait time.Duration, startAdmission, effect bool, fds ...int,
 ) ([]byte, error) {
@@ -135,18 +234,7 @@ func (c *Controller) exchangeVerifiedSupervisor(ctx context.Context, fresh HostO
 	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, err
 	}
-	peer, err := supervisorPeer(conn)
-	if err != nil {
-		return nil, err
-	}
-	if workspaceUID == 0 || peer.UID != workspaceUID || peer.PID != fresh.MainPID || peer.PID <= 0 {
-		return nil, ErrIdentity
-	}
-	peer.PIDStart, err = readPeerBirth(peer.PID)
-	if err != nil {
-		return nil, err
-	}
-	if err := c.VerifyReady(ready.Descriptor, fresh, ready, peer, workspaceUID); err != nil {
+	if err := c.verifySupervisorConnection(conn, fresh, ready, workspaceUID); err != nil {
 		return nil, err
 	}
 	if startAdmission {
