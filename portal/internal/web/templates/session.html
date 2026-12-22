@@ -13,7 +13,7 @@
   <link rel="modulepreload" href="/static/reset-credits.js?v=1">
   {{end}}
   <link rel="stylesheet" href="/codex/assets/conversation.css?v=16">
-  <link rel="stylesheet" href="/static/style.css?v=159">
+  <link rel="stylesheet" href="/static/style.css?v=160">
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
 <body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}"{{if .ProtectedLead}} data-protected-lead{{end}}{{if .ProtectedLifecycle}} data-protected-lifecycle{{end}}{{if .LifecycleOnly}} data-lifecycle-only{{end}}{{if .ProtectedNavigation}} data-protected-navigation="true"{{end}}{{if .ProtectedPaging}} data-protected-paging="true"{{end}}{{if .ProtectedTurns}} data-protected-turns="true"{{end}}{{if .ProtectedReadSteps}} data-protected-read-steps="1"{{end}}{{if .ProtectedComposer}} data-protected-composer="true"{{end}}{{if .ProtectedDirectKey}} data-protected-direct-key="{{.ProtectedDirectKey}}"{{end}}>
@@ -309,7 +309,7 @@
   {{template "session-goal-dialog" .}}
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
-  <script src="/static/app.js?v=1733" defer></script>
+  <script src="/static/app.js?v=1734" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
