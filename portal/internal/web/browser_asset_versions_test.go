@@ -44,7 +44,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 			t.Fatalf("goal helper import did not select v5: %s", helper[0])
 		}
 	}
-	conversationVersion := versionAfter(app, "/codex/assets/conversation.js", 51)
+	conversationVersion := versionAfter(app, "/codex/assets/conversation.js", 52)
 	providerHelpers := regexp.MustCompile(`/static/codex-providers[.]js[?]v=([0-9]+)`).FindAllStringSubmatch(app, -1)
 	if len(providerHelpers) != 4 {
 		t.Fatalf("expected four provider helper imports, got %d", len(providerHelpers))
@@ -83,7 +83,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// bytes, including navigation from index/archival to the conversation.
 	var appVersion int
 	for _, name := range []string{"session.html", "index.html", "automatic-archival.html"} {
-		version := versionAfter(read("templates/"+name), "/static/app.js", 199)
+		version := versionAfter(read("templates/"+name), "/static/app.js", 1714)
 		if appVersion != 0 && version != appVersion {
 			t.Fatalf("%s selects app v%d, expected v%d", name, version, appVersion)
 		}
