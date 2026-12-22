@@ -792,11 +792,14 @@
         fresh.delete(id);
         publish(); return true;
       },
-      markWithdrawal(id) {
+      updateWaiting(id, update) {
         const entry = entries.find(candidate => candidate.id === id);
-        if (!entry || entry.dropRequested) return;
-        persist(entries.map(candidate => candidate === entry ? {...entry, dropRequested: true} : candidate));
+        if (!entry) return false;
+        const next = update(entry);
+        if (next === entry) return true;
+        persist(entries.map(candidate => candidate === entry ? next : candidate));
         publish();
+        return true;
       },
       drop(id) {
         if (active || confirmed.has(id)) return false;
@@ -2699,76 +2702,202 @@
   };
 
   const ordinarySendEvents = new Set(["input_received", "steering_added", "future_turn_queued"]);
-  const createProtectedDeliveryInbox = ({api, access, canMutate = () => true, online, storage, key, legacyKey, owner, validText, validDraft, draftText, changed,
+  const durableComposerMode = offer => offer?.delivery === "steer" ? "steer" :
+    offer?.delivery === "followUp" ? "queue" : "";
+  const deliveryMode = entry => entry.mode ?? "send";
+  const deliverySelection = entry => entry.mode === undefined ? entry.selection : entry.offer;
+  const createProtectedDeliveryInbox = ({api, access, offerFor, earlierLegacy, endedSteer, canMutate = () => true, online, storage, key, legacyKey, owner, validText, validDraft, draftText, changed,
     storageFailure, onRefused, onRetired, onSent, deliveryDelay}) => {
-    let statuses = new Map(), statusRead = null, statusScope = "", denied = false, revision = 0;
-    let withdrawalAdmission = null;
+    let statuses = new Map(), statusRead = null, statusBinding = null, denied = false, epoch = 0;
+    let withdrawalAdmission = null, modes = [], conflictingReceipts = new Set(), omitted = new Set();
+    const lookedUp = new Set(), attemptedPendingDrops = new WeakSet();
+    let observation = 0;
     let submitting = null, draining = false;
     let followTimer = null, followRead = null, followCheck = null;
-    const echoes = new Map(), fresh = new Set(), withdrawals = new Set(), refusals = new Map();
-    const refusalKey = `${key}.refused`;
+    const echoes = new Map(), fresh = new Set(), withdrawals = new Map(), queueHandoffs = new Set();
+    const limit = 20;
+    const refusalKey = `${key}.refused`, pendingKey = `${key}.pending`, draftKey = `${key}.draft`;
+    const validTurn = turn => typeof turn === "string" && /^[0-9a-f]{32}$/.test(turn);
     const validID = id => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
-    const loadRefusals = key => {
+    const validTarget = row => (row.mode === "steer" ? validTurn(row.turn) : row.mode === "queue" && row.turn === undefined) &&
+      api.validSelection(row.scope) && Number.isSafeInteger(row.sequence) && row.sequence > 0;
+    const validRows = (entries, validRow) => Array.isArray(entries) && entries.length <= limit &&
+      entries.every(row => validID(row?.id) && row.message && validText(row.message) === row.message && validRow(row)) &&
+      new Set(entries.map(row => row.id)).size === entries.length;
+    const validDropIntent = row => row.dropRequested === undefined || row.dropRequested === true;
+    const validOwnedDraft = draft => draft?.owner === owner && validDraft(draft.text);
+    const readSaved = (recordKey, fallback, valid) => {
       try {
-        const raw = storage.getItem(key);
-        if (raw === null) return {raw, saved: {entries: []}};
-        const saved = JSON.parse(raw);
-        if (!Array.isArray(saved?.entries) || saved.entries.length > 20 ||
-            saved.entries.some(row => !validID(row?.id) || !api.validSelection(row.owner) ||
-              !row.message || validText(row.message) !== row.message) ||
-            new Set(saved.entries.map(row => row.id)).size !== saved.entries.length ||
-            !saved.entries.some(row => row.owner === saved.draft?.owner) || !validDraft(saved.draft.text)) return {};
-        return {raw, saved};
-      } catch (_) { return {}; }
+        const raw = storage.getItem(recordKey);
+        if (raw === null) return {recordKey, raw, value: fallback};
+        const value = JSON.parse(raw);
+        if (valid(value)) return {recordKey, raw, value};
+      } catch (_) {}
+      return {recordKey};
     };
-    const refusalFile = loadRefusals(refusalKey);
-    const legacyRefusals = loadRefusals(`${legacyKey}.refused`).saved;
-    let {raw: savedRefusals, saved: retained} = refusalFile;
-    const savedRefusal = (binding, id) => retained?.entries.find(row => row.id === id && row.owner === binding.owner) ||
-      legacyRefusals?.entries.find(row => row.id === id && row.owner === binding.owner);
-    const refusalDraft = binding => [retained?.draft, legacyRefusals?.draft].find(draft => draft?.owner === binding?.owner);
-    const saveRefusals = next => {
+    const refusalFile = recordKey => readSaved(recordKey, {entries: []}, value =>
+      validRows(value?.entries, row => api.validSelection(row.owner) && (row.scope === undefined || validTarget(row))) &&
+      value.entries.some(row => row.owner === value.draft?.owner) && validDraft(value.draft.text));
+    const retained = refusalFile(refusalKey), legacyRefusals = refusalFile(`${legacyKey}.refused`);
+    const pending = readSaved(pendingKey, {entries: []}, value =>
+      validRows(value?.entries, row => row.owner === owner && !row.message.startsWith("/") && validTarget(row) && validDropIntent(row)));
+    const draft = readSaved(draftKey, {owner}, validOwnedDraft);
+    const save = (record, next) => {
       try {
         const value = JSON.stringify(next);
-        if (storage.getItem(refusalKey) !== savedRefusals) throw new Error("Saved refusals changed");
-        storage.setItem(refusalKey, value);
-        if (storage.getItem(refusalKey) !== value) throw new Error("Saved refusals could not be verified");
-        savedRefusals = value;
-        retained = next;
+        if (storage.getItem(record.recordKey) !== record.raw) throw new Error("Saved message text changed");
+        storage.setItem(record.recordKey, value);
+        if (storage.getItem(record.recordKey) !== value) throw new Error("Saved message text could not be verified");
+        record.raw = value;
+        record.value = next;
+        return true;
       } catch (_) { storageFailure(); return false; }
-      return true;
     };
-    const sameBinding = (current, binding) => current?.scope === binding.scope &&
-      current.owner === binding.owner && current.admission === binding.admission;
+    const refusalRows = () => [...(legacyRefusals.value?.entries || []), ...(retained.value?.entries || [])];
+    const savedRefusal = (binding, id) => refusalRows().findLast(row => row.id === id && row.owner === binding.owner);
+    const pendingRows = () => pending.value?.entries || [];
+    const savedPending = id => pendingRows().find(row => row.id === id);
+    const sameBinding = (current, binding) => Boolean(current && binding && current.scope === binding.scope &&
+      current.owner === binding.owner && current.admission === binding.admission);
     const sameScope = binding => sameBinding(access(), binding);
-    const sameSelection = (binding, entry) => Boolean(binding?.selection && binding.selection === entry.selection);
+    const sameSelection = (binding, entry) => {
+      if (!binding) return false;
+      const mode = deliveryMode(entry);
+      if (mode === "send") return Boolean(binding.selection && binding.selection === entry.selection);
+      const offer = offerFor(mode);
+      return withdrawalAdmission === binding.admission && modes.includes(mode) &&
+        offer?.selection === entry.offer && offer.turn === entry.turn;
+    };
+    const matchesReceipt = (entry, receipt) => receipt && (!entry.id || receipt.id === entry.id) &&
+      (entry.sequence === undefined || entry.sequence === receipt.sequence) &&
+      (receipt.state === "withdrawn" && receipt.mode === undefined ||
+        receipt.mode === deliveryMode(entry) &&
+          (receipt.mode !== "steer" || !receipt.event || entry.turn === undefined || receipt.event.turn === entry.turn));
+    const terminal = row => ["sent", "not_sent", "withdrawn"].includes(row?.state);
+    const echo = (entry, binding) => ({text: entry.message, owner: binding.owner, binding, mode: entry.mode, turn: entry.turn});
+    const ownsEcho = (binding, id) => sameBinding(echoes.get(id)?.binding, binding);
     const currentEntry = (binding, entry) => entry[protectedWaitingOwner] === binding.owner;
+    const waitingFor = (binding, id) => dispatch.entries.find(entry => entry.id === id && currentEntry(binding, entry));
+    const inInbox = (record, binding, scope = binding.admission.scope) => record.owner === binding.owner && record.scope === scope;
+    const current = (binding, started) => started === epoch && sameScope(binding);
+    const authorized = (binding, started) => current(binding, started) && online() && !denied;
+    const stopFollow = (keepTargetedRead = false) => {
+      clearTimeout(followTimer);
+      followTimer = null;
+      if (!keepTargetedRead || !followRead?.targeted) followRead?.controller.abort();
+    };
+    const fence = () => {
+      epoch++;
+      stopFollow();
+      followCheck = null;
+      statusRead?.abort();
+      statusRead = null;
+      withdrawalAdmission = null;
+      lookedUp.clear();
+      omitted.clear();
+      submitting?.prove();
+    };
     const selected = () => {
       const binding = access();
       if (!binding) {
         withdrawalAdmission = null;
         return null;
       }
-      if (binding.scope !== statusScope) {
+      if (!sameBinding(binding, statusBinding)) {
+        fence();
         statuses = new Map();
-        withdrawalAdmission = null;
-        refusals.clear();
-        statusScope = binding.scope;
+        queueHandoffs.clear();
+        modes = [];
+        conflictingReceipts.clear();
+        statusBinding = binding;
         denied = false;
-        revision++;
       }
       return binding;
     };
-    const canWithdraw = binding => Boolean(canMutate() && binding && online() && !denied && withdrawalAdmission === binding.admission && readyStorage());
-    const following = row => row.mode === "send" && ["queued", "dispatching", "pending"].includes(row.state);
-    const ownsEcho = (binding, id) => sameBinding(echoes.get(id)?.binding, binding);
-    const stopFollow = () => {
-      clearTimeout(followTimer);
-      followTimer = null;
-      followRead?.abort();
+    const canWithdraw = binding => Boolean(canMutate() && readyStorage() && binding && online() && !denied &&
+      withdrawalAdmission === binding.admission && modes.includes("send"));
+    const dropTarget = (binding, id) => {
+      if (!canWithdraw(binding) || withdrawals.has(id) || foreign.has(id) || conflictingReceipts.has(id) || savedRefusal(binding, id)) return null;
+      const row = statuses.get(id), waiting = waitingFor(binding, id), saved = savedPending(id);
+      if (saved && (!inInbox(saved, binding) || row && !matchesReceipt(saved, row)) ||
+          (row ? !row.droppable : !waiting)) return null;
+      return {waiting, row, saved};
     };
+    const markPendingDrop = saved => saved.dropRequested || save(pending, {
+      entries: pendingRows().map(row => row === saved ? {...row, dropRequested: true} : row),
+    });
+    const resumePendingDrop = (binding, observed) => {
+      if (!canWithdraw(binding) || withdrawals.size) return;
+      const saved = pendingRows().find(row => row.dropRequested && !attemptedPendingDrops.has(row) &&
+        inInbox(row, binding) && !waitingFor(binding, row.id) && !conflictingReceipts.has(row.id) &&
+        observed.some(receipt => receipt.droppable && matchesReceipt(row, receipt)));
+      if (saved) void drop(saved.id);
+    };
+    const retainRefusal = (binding, entry, proof) => {
+      const {id, message} = entry;
+      const saved = savedRefusal(binding, id);
+      if (saved) return saved.message === message && (!proof || inInbox(saved, binding) && matchesReceipt(saved, proof));
+      const row = {id, owner: binding.owner, message, ...(proof && {
+        mode: entry.mode, turn: entry.turn, scope: proof.scope, sequence: proof.sequence,
+      })};
+      return save(retained, {entries: [...retained.value.entries.slice(1 - limit), row],
+        draft: {owner: binding.owner, text: draftText()}});
+    };
+    const settleText = (binding, waiting, saved, row) => {
+      if (saved && waiting && saved.message !== waiting.message) return false;
+      if (row.state === "not_sent" && !retainRefusal(binding, saved || waiting, row)) return false;
+      if (terminal(row)) return !saved || save(pending, {entries: pendingRows().filter(entry => entry !== saved)});
+      if (saved) return !waiting?.dropRequested || markPendingDrop(saved);
+      if (pendingRows().length >= limit) return false;
+      const {id, mode, turn, message} = waiting;
+      return save(pending, {entries: [...pendingRows(), {id, mode, turn, message,
+        owner: binding.owner, scope: row.scope, sequence: row.sequence,
+        ...(waiting.dropRequested && {dropRequested: true})}]});
+    };
+    const requestReceipt = async (request, fromRead = false) => {
+      const since = observation;
+      return {...await request(), since, fromRead};
+    };
+    // A receipt sequence identifies a row. A plain Send can move from issue
+    // back to queued after verified nonissue. Only a scoped read with no
+    // intervening observation of this row can establish that transition.
+    const reconcileReceipt = (binding, receipt, scope, expected) => {
+      if (receipt.scope !== scope || binding.admission.scope && binding.admission.scope !== scope) return null;
+      const {id} = receipt;
+      const waiting = waitingFor(binding, id), saved = savedPending(id), refusal = savedRefusal(binding, id);
+      const local = waiting || echoes.get(id);
+      const previous = statuses.get(id);
+      if (expected && !matchesReceipt(expected, receipt) || local && !matchesReceipt(local, receipt) ||
+          saved && (!inInbox(saved, binding, scope) || !matchesReceipt(saved, receipt)) ||
+          refusal?.scope && (!inInbox(refusal, binding, scope) || !matchesReceipt(refusal, receipt) || receipt.state !== "not_sent") ||
+          previous && (previous.sequence !== receipt.sequence || previous.mode !== undefined &&
+            receipt.mode !== undefined && previous.mode !== receipt.mode || previous.event && receipt.event &&
+              (previous.event.id !== receipt.event.id || previous.event.turn !== receipt.event.turn))) return null;
+      binding.admission.scope = scope;
+      const plain = receipt.mode === "send";
+      const stale = plain && !terminal(receipt) && previous?.observed > receipt.since;
+      const preserve = stale || (expected || saved || local) && (terminal(previous) ||
+        (!plain || !receipt.fromRead) && (previous && previous.state !== "queued" && receipt.state === "queued" ||
+          ["pending", "unknown"].includes(previous?.state) && receipt.state === "dispatching"));
+      const row = preserve || receipt === previous ? previous : {...receipt, observed: ++observation};
+      if ((saved || waiting?.mode) && !echoes.has(id)) echoes.set(id, echo(saved || waiting, binding));
+      statuses.set(id, row);
+      const persisted = saved || waiting?.mode ? settleText(binding, waiting, saved, row) :
+        !waiting || row.state !== "not_sent" || retainRefusal(binding, waiting);
+      if (persisted && submitting?.id === id && !(waiting?.dropRequested && row.state === "queued")) submitting.prove();
+      return {row, persisted};
+    };
+    const following = row => row.mode === "send" && ["queued", "dispatching", "pending"].includes(row.state);
     const nextFollow = binding => {
       let next;
+      // The collection includes every live row. Look up an omitted saved
+      // receipt once on return via the existing single passive slot.
+      for (const row of pendingRows()) {
+        if (inInbox(row, binding) && omitted.has(row.id) && !lookedUp.has(row.id) &&
+            !conflictingReceipts.has(row.id) && !withdrawals.has(row.id) &&
+            (!next || row.sequence < next.sequence)) next = row;
+      }
+      if (next) return next;
       for (const row of statuses.values()) {
         if (following(row) && ownsEcho(binding, row.id) && !withdrawals.has(row.id) &&
             (!next || row.sequence < next.sequence)) next = row;
@@ -2779,27 +2908,28 @@
       clearTimeout(followTimer);
       followTimer = null;
       const binding = access();
-      if (!binding || !online() || denied || statusRead || followRead) return;
+      if (!sameBinding(binding, statusBinding) || !online() || denied || statusRead || followRead) return;
       const next = nextFollow(binding);
       if (!next) { followCheck = null; return; }
       if (followCheck?.id !== next.id) followCheck = {id: next.id, delay: 1000, due: Date.now() + 1000};
-      const check = followCheck;
+      const check = followCheck, started = epoch;
       followTimer = setTimeout(async () => {
         followTimer = null;
-        if (!sameScope(binding) || !online() || denied || statusRead || followRead ||
+        if (!authorized(binding, started) || statusRead || followRead ||
             nextFollow(binding) !== next) { scheduleFollow(); return; }
         const read = new AbortController();
-        const started = revision;
-        followRead = read;
+        followRead = {controller: read, targeted: next.mode !== "send"};
         try {
-          const receipt = await api.lookup(binding, next.id, read.signal);
-          if (!read.signal.aborted && sameScope(binding) && online() && started === revision &&
-              !withdrawals.has(next.id) && receipt.id === next.id && receipt.sequence === next.sequence) {
-            apply(binding, receipt);
+          const receipt = await requestReceipt(() => api.lookup(binding, next.id, read.signal), true);
+          if (!read.signal.aborted && authorized(binding, started) && !withdrawals.has(next.id)) {
+            if (next.mode !== "send") lookedUp.add(next.id);
+            accept(binding, receipt, next);
           }
         } catch (error) {
-          if (!read.signal.aborted && sameScope(binding) && online() && started === revision &&
-              [401, 403, 404].includes(error.status) && !api.missing(error)) failAccess(binding, error);
+          if (!read.signal.aborted && authorized(binding, started)) {
+            if (next.mode !== "send") lookedUp.add(next.id);
+            if (accessDenied(error)) failAccess(binding, started, error);
+          }
         } finally {
           followRead = null;
           if (followCheck === check) {
@@ -2812,49 +2942,55 @@
     };
     const observeReceipts = (binding, rows) => {
       changed(); // A published History anchor can consume the echo here.
-      if (sameScope(binding) && online() && !denied) {
-        for (const row of rows) {
-          if (following(row) || !ownsEcho(binding, row.id)) continue;
-          delete echoes.get(row.id).binding;
-          if (row.state === "sent" && row.mode === "send" && row.event) onSent(row.event);
-        }
+      for (const row of rows) {
+        if (following(row) || !ownsEcho(binding, row.id)) continue;
+        delete echoes.get(row.id).binding;
+        if (row.state === "sent" && row.mode === "send" && row.event) onSent(row.event);
       }
       scheduleFollow();
     };
-    const apply = (binding, receipt) => {
-      statuses.set(receipt.id, receipt);
-      revision++;
-      observeReceipts(binding, [receipt]);
+    const accept = (binding, receipt, expected) => {
+      const result = reconcileReceipt(binding, receipt, receipt.scope, expected);
+      if (result) observeReceipts(binding, [result.row]);
+      return result;
     };
-    const failAccess = (binding, error) => {
-      if (!sameScope(binding)) return;
+    const accessDenied = error => [401, 403, 404].includes(error.status) && !api.missing(error);
+    const failAccess = (binding, started, error) => {
+      if (!current(binding, started)) return;
       const hadWithdrawal = withdrawalAdmission !== null;
       withdrawalAdmission = null;
-      if (error.status === 404 && error.code === "conversation_scope_retired") onRetired?.();
-      if ([401, 403, 404].includes(error.status) && !api.missing(error)) {
-        stopFollow();
-        followCheck = null;
+      if (accessDenied(error)) {
+        rememberDraft(draftText(), binding);
+        fence();
         denied = true;
         statuses.clear();
+        queueHandoffs.clear();
         echoes.clear();
-        refusals.clear();
-        revision++;
+        if (error.status === 404 && error.code === "conversation_scope_retired") onRetired?.();
         changed();
       } else if (hadWithdrawal) {
-        revision++;
         changed();
       }
     };
-    const validateWaiting = entry => entry.state === "waiting" && entry.action === "send" && !entry.attachmentIds.length &&
-      entry.message && !entry.message.startsWith("/") && validText(entry.message) === entry.message &&
-      (entry.dropRequested === undefined || entry.dropRequested === true) &&
-      Number.isSafeInteger(entry.generation) && entry.generation > 0 && api.validSelection(entry.selection) && validID(entry.id);
+    const deferredAdmission = entry => entry?.deferred && !entry.dropRequested &&
+      !matchesReceipt(entry, statuses.get(entry.id));
+    const expiredDeferredSteer = entry => entry?.mode === "steer" && deferredAdmission(entry) &&
+      !statuses.has(entry.id) && endedSteer(entry);
+    const validateWaiting = entry => entry.state === "waiting" && !entry.attachmentIds.length &&
+        entry.action === (entry.mode === "queue" ? "queue" : "send") &&
+        (entry.mode === "steer" ? validTurn(entry.turn) :
+          (entry.mode === undefined || entry.mode === "queue") && entry.turn === undefined) &&
+        entry.message && !entry.message.startsWith("/") && validText(entry.message) === entry.message &&
+        validDropIntent(entry) &&
+        (entry.deferred === undefined || entry.deferred === true) &&
+        Number.isSafeInteger(entry.generation) && entry.generation > 0 && api.validSelection(deliverySelection(entry)) &&
+        (entry.mode === undefined ? entry.offer === undefined : entry.selection === undefined) && validID(entry.id);
     let legacyEntries;
-    try { legacyEntries = readMessageDispatchOrder(storage, legacyKey, "codex", 20, true, validateWaiting).entries; }
+    try { legacyEntries = readMessageDispatchOrder(storage, legacyKey, "codex", limit, true, validateWaiting).entries; }
     catch (_) { legacyEntries = null; }
     const foreign = new Set((legacyEntries || []).filter(entry => entry[protectedWaitingOwner] !== owner).map(entry => entry.id));
     let usingLegacy = Boolean(legacyEntries?.some(entry => entry[protectedWaitingOwner] === owner));
-    const readyStorage = () => retained && legacyRefusals && legacyEntries && dispatch.available;
+    const readyStorage = () => retained.value && legacyRefusals.value && pending.value && draft.value && legacyEntries && dispatch.available;
     const head = binding => binding && dispatch.entries.find(entry => currentEntry(binding, entry));
     const openDispatch = orderKey => createMessageDispatch({
       storage, key: orderKey, validateWaiting,
@@ -2862,75 +2998,100 @@
       selectWaitingIndex: usingLegacy ? entries => entries.findIndex(entry => entry[protectedWaitingOwner] === owner) : undefined,
       canDispatch: entry => {
         const binding = selected();
-        return canMutate() && readyStorage() && binding && online() && !denied && currentEntry(binding, entry) && !withdrawals.has(entry.id);
+        if (!canMutate() || !readyStorage() || !binding || !online() || denied || !currentEntry(binding, entry) ||
+            withdrawals.has(entry.id) || conflictingReceipts.has(entry.id)) return false;
+        return !deferredAdmission(entry) || !earlierLegacy();
       },
       // Reuse the saved FIFO head, retiring it only once the portal proves custody.
       promote: (entry, removeWaiting) => ({entry, removeWaiting}),
       send: async ({entry, removeWaiting}) => {
-        const binding = selected();
-        if (!canMutate() || !binding || !currentEntry(binding, entry) || withdrawals.has(entry.id)) return;
-        const saved = savedRefusal(binding, entry.id);
-        if (saved) {
-          if (saved.message !== entry.message) throw new Error("Saved refusal changed");
+        const binding = selected(), started = epoch, {id} = entry;
+        if (!canMutate() || !binding || !currentEntry(binding, entry) || withdrawals.has(id)) return;
+        const saved = savedRefusal(binding, id);
+        // An interrupted refusal transfer can leave both exact copies.
+        const acknowledged = savedPending(id);
+        if (saved || acknowledged && !entry.dropRequested) {
+          if (saved && (saved.message !== entry.message || saved.scope && !inInbox(saved, binding))) return;
+          if (acknowledged && (!inInbox(acknowledged, binding) || acknowledged.mode !== entry.mode ||
+              acknowledged.turn !== entry.turn || acknowledged.message !== entry.message)) return;
+          if (saved && acknowledged && (saved.sequence !== acknowledged.sequence ||
+              !save(pending, {entries: pendingRows().filter(row => row !== acknowledged)}))) return;
+          fresh.delete(id);
           removeWaiting();
           return;
         }
-        const first = fresh.delete(entry.id), prior = statuses.get(entry.id);
-        let receipt = prior?.mode === "send" || prior?.state === "withdrawn" ? prior : undefined;
-        let refusal, freshEnqueue = false;
-        if (!echoes.has(entry.id)) echoes.set(entry.id, {text: entry.message, owner: binding.owner});
-        submitting = entry.id;
-        changed();
+        // Only a positively never-issued Steer can expire from Activity.
+        const waiting = head(binding);
+        if (waiting?.id === id && !earlierLegacy() && expiredDeferredSteer(waiting) && !savedPending(id)) {
+          if (retainRefusal(binding, waiting)) {
+            fresh.delete(id);
+            removeWaiting();
+          }
+          return;
+        }
+        const mode = deliveryMode(entry);
+        const first = mode === "send" ? fresh.delete(id) : fresh.has(id);
+        let receipt = statuses.get(id), freshEnqueue = false, releaseWaiting = false, withdrawal;
+        if (!echoes.has(id)) echoes.set(id, echo(entry, binding));
+        const observed = new Promise(prove => { submitting = {id, prove}; });
+        const wait = request => Promise.race([request, observed]);
+        const live = () => authorized(binding, started) && canMutate() &&
+          (!withdrawals.has(id) || withdrawals.get(id) === withdrawal);
         try {
-          if (entry.dropRequested) {
-            if (!receipt || receipt.state === "queued") {
-              if (!canWithdraw(binding)) return;
-              receipt = await api.drop(binding, entry.id);
-            }
-          } else if (!receipt && !first) {
-            try { receipt = await api.lookup(binding, entry.id); }
+          if (!receipt && (!first || entry.dropRequested || savedPending(id))) {
+            try { receipt = await wait(requestReceipt(() => api.lookup(binding, id), true)); }
             catch (error) { if (!api.missing(error)) throw error; }
+            receipt ||= statuses.get(id);
+            if (!live()) return;
+            if (receipt) {
+              const result = accept(binding, receipt, entry);
+              if (!result?.persisted) return;
+              receipt = result.row;
+            }
           }
-          if (!sameScope(binding) || withdrawals.has(entry.id)) return;
-          if (!entry.dropRequested && !receipt) {
-            const current = access(), waiting = head(current);
-            if (!canMutate() || waiting?.id !== entry.id || waiting.dropRequested || !current?.selection) return;
-            freshEnqueue = first && sameSelection(current, entry);
-            if (!freshEnqueue && !canWithdraw(current)) return;
-            // The original selector can recover a winner or record a durable
-            // refusal. It never authorizes fresh work under a changed selector.
-            receipt = await api.admit(binding, entry);
+          if (!live()) return;
+          if (entry.dropRequested && (!receipt || receipt.state === "queued")) {
+            withdrawal = startWithdrawal(binding, started, id);
+            if (!withdrawal) return;
+            receipt = await wait(withdrawal.reply) || statuses.get(id);
+          } else if (!entry.dropRequested && !receipt) {
+            const currentBinding = access(), currentWaiting = head(currentBinding);
+            if (currentWaiting?.id !== id || currentWaiting.dropRequested || savedPending(id) ||
+                entry.deferred && earlierLegacy() || conflictingReceipts.has(id)) return;
+            const matching = sameSelection(currentBinding, entry);
+            freshEnqueue = first && matching;
+            if (mode === "send") {
+              if (!currentBinding?.selection || !freshEnqueue && !canWithdraw(currentBinding)) return;
+            } else if (!matching || !first && !entry.deferred) return;
+            // Publish uncertainty before a targeted POST. Reload can only
+            // recover that ID, even when the previous offer is still visible.
+            if (entry.deferred) {
+              try {
+                if (!dispatch.updateWaiting(id, ({deferred, ...waiting}) => waiting)) return;
+              } catch (_) { storageFailure(); return; }
+            }
+            fresh.delete(id);
+            receipt = await wait(requestReceipt(() => api.admit(binding, entry))) || statuses.get(id);
           }
+          if (!live() || !entry.dropRequested && head(binding)?.dropRequested) return;
+          const result = receipt && accept(binding, receipt, entry);
+          if (!result?.persisted || entry.dropRequested && result.row.state === "queued") return;
+          releaseWaiting = true;
         } catch (error) {
-          if (freshEnqueue && sameSelection(access(), entry) && api.refused(error)) refusal = error;
-          else { failAccess(binding, error); return; }
+          if (!live()) return;
+          if (freshEnqueue && !statuses.has(id) && sameSelection(access(), entry) && api.refused(error)) {
+            if (!onRefused(entry) && !retainRefusal(binding, entry)) return;
+            echoes.delete(id);
+            releaseWaiting = true;
+          } else failAccess(binding, started, error);
         } finally {
           submitting = null;
           changed();
         }
-        if (!sameScope(binding) || withdrawals.has(entry.id)) return;
-        if (!entry.dropRequested && head(binding)?.dropRequested) return;
-        if (refusal) {
+        if (releaseWaiting && live()) {
+          fresh.delete(id);
           removeWaiting();
-          echoes.delete(entry.id);
-          if (!onRefused(entry)) {
-            if (refusals.size === 20) refusals.delete(refusals.keys().next().value);
-            refusals.set(entry.id, {id: entry.id, state: "not_sent", message: entry.message});
-          }
-          changed();
-          return;
         }
-        // A concurrent Drop or collection can already have stronger state.
-        if (statuses.get(entry.id) === prior) apply(binding, receipt);
-        if (receipt.state === "not_sent") {
-          // Retain the exact local text before releasing the FIFO. A reload
-          // between these writes must not reissue the retired request.
-          const owner = binding.owner, message = entry.message, text = draftText();
-          if (!saveRefusals({entries: [...retained.entries.slice(-19), {id: entry.id, owner, message}],
-            draft: {owner, text}})) return;
-          echoes.delete(entry.id);
-        }
-        removeWaiting();
       },
       failed: storageFailure,
       changed,
@@ -2958,135 +3119,185 @@
         }
       } finally { draining = false; }
     };
+    const rememberDraft = (text, binding = selected()) => {
+      if (binding && sameBinding(binding, statusBinding) && !denied && draft.value && text !== draft.value.text &&
+          validDraft(text)) save(draft, {owner: binding.owner, text});
+    };
+    const startWithdrawal = (binding, started, id, observe = receipt => receipt) => {
+      const target = dropTarget(binding, id);
+      if (!target || !authorized(binding, started)) return null;
+      const {waiting, row, saved} = target;
+      const withdrawal = {};
+      withdrawals.set(id, withdrawal);
+      if (followCheck?.id === id) stopFollow();
+      // Keep the owner until HTTP settles, even if a collection already
+      // proves the outcome and the waiting FIFO can advance.
+      withdrawal.reply = (async () => {
+        if (waiting) {
+          try {
+            if (!dispatch.updateWaiting(id, entry => entry.dropRequested ? entry : {...entry, dropRequested: true})) return;
+          } catch (_) { storageFailure(); return; }
+        }
+        if (saved) {
+          if (!markPendingDrop(saved)) return;
+          attemptedPendingDrops.add(savedPending(id));
+        }
+        changed();
+        if (!authorized(binding, started) || !canWithdraw(binding)) return;
+        const receipt = await requestReceipt(() => api.drop(binding, id));
+        if (authorized(binding, started)) return observe(receipt, saved || waiting || row);
+      })().catch(error => {
+        // A collection may already have released the FIFO, but only
+        // the HTTP settlement observes a late publication denial.
+        if (accessDenied(error)) failAccess(binding, started, error);
+        else throw error;
+      }).finally(() => {
+        if (withdrawals.get(id) === withdrawal) withdrawals.delete(id);
+        changed();
+        scheduleFollow();
+      });
+      return withdrawal;
+    };
+    const drop = async id => {
+      const binding = selected(), started = epoch;
+      const withdrawal = startWithdrawal(binding, started, id,
+        (receipt, expected) => accept(binding, receipt, expected));
+      if (!withdrawal) return;
+      try {
+        await withdrawal.reply;
+      } catch (error) {
+        failAccess(binding, started, error);
+      } finally {
+        if (authorized(binding, started)) void drain();
+      }
+    };
+    const unresolvedIDs = () => new Set([
+      ...dispatch.entries.filter(entry => entry[protectedWaitingOwner] === owner).map(entry => entry.id),
+      ...pendingRows().map(entry => entry.id),
+      ...[...echoes.keys()].filter(id => !terminal(statuses.get(id))),
+    ]);
     return {
-      get size() { return Math.max(dispatch.entries.filter(entry => entry[protectedWaitingOwner] === owner).length, [...echoes.keys()].filter(id =>
-        !["withdrawn", "not_sent"].includes(statuses.get(id)?.state)).length); },
-      holdsComposer() {
+      get size() { return unresolvedIDs().size; },
+      holdsComposer(resumingLegacy = false) {
         const binding = selected();
-        return Boolean(binding && (dispatch.entries.some(entry => currentEntry(binding, entry)) ||
-          [...statuses.values()].some(row => ["queued", "dispatching", "pending", "unknown"].includes(row.state))));
+        return Boolean(binding && (denied || dispatch.entries.some(entry => currentEntry(binding, entry) &&
+          (!resumingLegacy || !entry.deferred)) ||
+          [...statuses.values()].some(row => !terminal(row))));
       },
-      canCapture(binding) {
-        return Boolean(canMutate() && readyStorage() && !usingLegacy && selected() && !denied && binding?.selection);
+      usesMode(mode) { return Boolean(selected() && modes.includes(mode)); },
+      canCapture(binding, entry) {
+        return Boolean(canMutate() && readyStorage() && !usingLegacy && selected() && !denied && sameSelection(binding, entry));
       },
       restoredDraft() {
-        const draft = refusalDraft(selected());
-        return readyStorage() && draft && !denied ? draft.text : undefined;
+        const binding = selected();
+        if (!binding || !readyStorage() || denied) return;
+        return draft.value.text ?? [retained.value.draft, legacyRefusals.value.draft]
+          .find(value => value?.owner === binding.owner)?.text;
       },
-      rememberDraft(text, binding = selected()) {
-        const draft = refusalDraft(binding);
-        if (retained && draft && binding.scope === statusScope && !denied && text !== draft.text && validDraft(text)) {
-          const entries = retained.entries.some(row => row.owner === draft.owner) ? retained.entries :
-            legacyRefusals.entries.filter(row => row.owner === draft.owner);
-          saveRefusals({entries, draft: {...draft, text}});
-        }
-      },
+      rememberDraft,
       capture(binding, entry) {
+        const waiting = {...entry, action: entry.mode === "queue" ? "queue" : "send",
+          ...(entry.mode !== undefined || earlierLegacy() ? {deferred: true} : {}), [protectedWaitingOwner]: binding.owner};
         if (!canMutate() || usingLegacy || denied || !sameScope(binding) || !sameSelection(binding, entry) ||
-            !dispatch.capture({...entry, action: "send", [protectedWaitingOwner]: binding.owner})) return false;
-        echoes.set(entry.id, {text: entry.message, owner: binding.owner, binding});
+            unresolvedIDs().size >= limit || !dispatch.capture(waiting)) return false;
+        echoes.set(entry.id, echo(waiting, binding));
         fresh.add(entry.id);
         return true;
       },
       drain,
-      pause() {
-        stopFollow();
-        followCheck = null;
-        statusRead?.abort();
-        statusRead = null;
-        withdrawalAdmission = null;
+      resumeDeferred() {
+        if (draining) return;
+        const binding = selected(), waiting = head(binding);
+        if (!deferredAdmission(waiting) || earlierLegacy() ||
+            !sameSelection(binding, waiting) && !expiredDeferredSteer(waiting)) return;
+        void drain();
       },
+      pause: fence,
       refresh(signal, passive) {
         const binding = selected();
         if (!binding || statusRead) return;
-        stopFollow();
-        const started = revision;
+        stopFollow(true);
+        const started = epoch, since = observation, priorPending = pendingRows(), observed = [];
         const read = new AbortController();
         const currentSignal = AbortSignal.any([signal, read.signal]);
         statusRead = read;
-        void api.list(binding, currentSignal).then(({rows, selection, scope, canWithdrawSend}) => {
-          if (currentSignal.aborted || !sameScope(binding) || revision !== started) return;
-          // Keep this tab's acknowledged echo while the bounded recent list
-          // rolls forward. All other status-only rows come from the server.
-          const next = new Map(rows.map(row => [row.id, row]));
-          for (const [id, row] of statuses) {
-            if (next.has(id) || !echoes.has(id)) continue;
-            if (row.state === "withdrawn" || row.state === "not_sent") echoes.delete(id);
-            else next.set(id, row);
-          }
-          statuses = next;
+        void api.list(binding, currentSignal).then(({rows, selection, scope, modes: advertised}) => {
+          if (currentSignal.aborted || !current(binding, started) || !online() ||
+              binding.admission.scope && binding.admission.scope !== scope) return;
+          binding.admission.scope = scope;
+          binding.admission.selection = selection;
           denied = false;
-          // A scoped collection proves Send rights independently of the
-          // selector, which may be held by the fresh-admission barrier.
-          withdrawalAdmission = canWithdrawSend ? binding.admission : null;
-          if (access()?.admission === binding.admission) {
-            binding.admission.selection = selection;
-            binding.admission.scope = scope;
+          modes = advertised;
+          withdrawalAdmission = binding.admission;
+          const listed = new Set(rows.map(row => row.id));
+          omitted = new Set(priorPending.filter(row => inInbox(row, binding) && !listed.has(row.id)).map(row => row.id));
+          conflictingReceipts = new Set();
+          for (const row of rows) {
+            const result = reconcileReceipt(binding, {...row, since, fromRead: true}, scope);
+            if (result) {
+              lookedUp.delete(row.id);
+              observed.push(result.row);
+            } else conflictingReceipts.add(row.id);
           }
-          observeReceipts(binding, rows);
+          for (const [id, row] of statuses) {
+            if (listed.has(id) || savedPending(id) || waitingFor(binding, id) ||
+                echoes.has(id) && !["withdrawn", "not_sent"].includes(row.state)) continue;
+            statuses.delete(id);
+            if (terminal(row)) echoes.delete(id);
+          }
+          for (const id of queueHandoffs) if (!statuses.has(id)) queueHandoffs.delete(id);
+          observeReceipts(binding, observed);
         }).catch(error => {
-          if (!currentSignal.aborted) failAccess(binding, error);
+          if (!currentSignal.aborted) failAccess(binding, started, error);
         }).finally(() => {
           if (statusRead === read) statusRead = null;
           scheduleFollow();
-          if (!passive && !currentSignal.aborted && sameScope(binding)) void drain();
+          if (!passive && !currentSignal.aborted && authorized(binding, started)) {
+            resumePendingDrop(binding, observed);
+            void drain();
+          }
         });
       },
       rows(handedOff) {
         const binding = selected();
         if (!binding || denied) return [];
-        const retainedRows = new Map([...(legacyRefusals?.entries || []), ...(retained?.entries || [])]
-          .filter(row => row.owner === binding.owner).map(row => [row.id, row]));
+        const retainedRows = new Map(refusalRows().filter(row => row.owner === binding.owner &&
+          (row.scope === undefined || inInbox(row, binding))).map(row => [row.id, row]));
         const rows = [...statuses.values()].sort((a, b) => a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0);
         const displayed = rows.filter(row => {
-          if (!handedOff(row)) return true;
+          if (!queueHandoffs.has(row.id) && !handedOff(row)) return true;
+          if (row.mode === "queue") queueHandoffs.add(row.id);
           echoes.delete(row.id);
           return false;
         }).map(row => {
-          const echo = row.state === "not_sent" && retainedRows.has(row.id) ?
-            {owner: binding.owner, text: retainedRows.get(row.id).message} : echoes.get(row.id);
+          const saved = savedPending(row.id);
+          const echo = echoes.get(row.id);
+          const message = row.state === "not_sent" && retainedRows.has(row.id) ? retainedRows.get(row.id).message :
+            saved && inInbox(saved, binding) && matchesReceipt(saved, row) ? saved.message :
+            echo?.owner === binding.owner ? echo.text : "";
           retainedRows.delete(row.id);
-          return {...row, droppable: row.droppable && !foreign.has(row.id),
-            message: echo?.owner === binding.owner ? echo.text : "", dropping: withdrawals.has(row.id)};
+          const withdrawing = saved?.dropRequested && inInbox(saved, binding) && row.state === "queued";
+          return {...row, ...(withdrawing && {state: "withdrawal_unconfirmed"}),
+            droppable: row.droppable && !foreign.has(row.id), message, dropping: withdrawals.has(row.id)};
         });
         for (const entry of dispatch.entries) {
           if (!currentEntry(binding, entry) || statuses.has(entry.id) || retainedRows.has(entry.id)) continue;
           const state = entry.dropRequested ? "withdrawal_unconfirmed" :
-            submitting === entry.id || fresh.has(entry.id) ? "submitting" : "unconfirmed";
-          displayed.push({id: entry.id, state, droppable: true, dropping: withdrawals.has(entry.id),
-            message: echoes.get(entry.id)?.owner === binding.owner ? entry.message : ""});
+            submitting?.id === entry.id ? "submitting" :
+            entry.deferred ? "waiting" : fresh.has(entry.id) ? "submitting" : "unconfirmed";
+          displayed.push({id: entry.id, state, mode: deliveryMode(entry), droppable: true, dropping: withdrawals.has(entry.id),
+            message: entry.mode !== undefined || echoes.get(entry.id)?.owner === binding.owner ? entry.message : ""});
+        }
+        for (const row of pendingRows()) {
+          if (inInbox(row, binding) && !statuses.has(row.id) && !retainedRows.has(row.id) && !waitingFor(binding, row.id)) {
+            displayed.push({id: row.id, state: row.dropRequested ? "withdrawal_unconfirmed" : "unknown", message: row.message});
+          }
         }
         for (const {id, message} of retainedRows.values()) displayed.push({id, state: "not_sent", message});
-        return [...displayed, ...refusals.values()];
+        return displayed;
       },
-      async drop(id) {
-        const binding = selected();
-        if (!canWithdraw(binding) || withdrawals.has(id) || foreign.has(id) || savedRefusal(binding, id)) return;
-        const row = statuses.get(id);
-        if (row ? !row.droppable : !dispatch.entries.some(entry => entry.id === id && currentEntry(binding, entry))) return;
-        withdrawals.add(id);
-        if (followCheck?.id === id) stopFollow();
-        try {
-          dispatch.markWithdrawal(id);
-          changed();
-        } catch (_) {
-          withdrawals.delete(id);
-          storageFailure();
-          scheduleFollow();
-          return;
-        }
-        try {
-          const receipt = await api.drop(binding, id);
-          if (sameScope(binding)) apply(binding, receipt);
-        } catch (error) {
-          failAccess(binding, error);
-        } finally {
-          withdrawals.delete(id);
-          changed();
-          scheduleFollow();
-        }
-      },
-      canDrop: () => canWithdraw(selected()),
+      drop,
+      canDrop: id => Boolean(dropTarget(selected(), id)),
     };
   };
   const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, historyDisplayOnly = () => false, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired, deliveryAPI, deliveryAccess, deliveryDraftAccess, onDeliverySent}) => {
@@ -3273,6 +3484,16 @@
     };
     const supersededSteer = (entry, offer) => entry.delivery === "steer" && token(offer?.selection) &&
       (offer.delivery === "steer" ? entry.turn !== offer.turn : inputReady());
+    const orderedWaiting = (state, entry, offer) => matchesOwner(entry[protectedWaitingOwner]) && !supersededSteer(entry, offer) &&
+      (state.renewal?.id === entry.id ? !state.renewal.capped : eligibleWaiting(entry));
+    const earlierLegacy = () => {
+      if (!target || target.key !== leadKey) return false;
+      if (active?.state === target || target.dispatch?.active ||
+          target.attempts?.some(attempt => !attempt.action && !attempt.plan && !attempt.attachmentIds?.length &&
+            canLookup(target, attempt) && (target.issuedHere.has(attempt.id) || drivesLookup(target, attempt)))) return true;
+      const offer = liveActions().send;
+      return target.dispatch?.entries.some(entry => orderedWaiting(target, entry, offer)) === true;
+    };
     const load = state => {
       const legacy = state.legacy?.load(), issued = state.issued?.load(), accepted = state.delivered?.load();
       if (!legacy || !issued || !accepted || accepted.length > limit || issued.length > limit ||
@@ -3337,12 +3558,11 @@
           const offer = liveActions().send;
           // A current capture with a temporarily missing offer or a pending
           // renewal still owns its place. Only inert or superseded rows yield.
-          return entries.findIndex(entry => !supersededSteer(entry, offer) &&
-            (state.renewal?.id === entry.id ? !state.renewal.capped : eligibleWaiting(entry)));
+          return entries.findIndex(entry => orderedWaiting(state, entry, offer));
         },
         canDispatch: entry => form && target === state && !blocked && !active &&
           !state.attempts?.some(attempt => automaticAttempt(state, attempt)) && canAct() && online() &&
-          (!(entry.delivery === "steer" || entry.delivery === "followUp") || !inbox?.holdsComposer()) &&
+          (!durableComposerMode(entry) || !inbox?.holdsComposer(true)) &&
           eligibleWaiting(entry) && Boolean(selectionFor(entry)),
         bindWaiting(entry) {
           const offer = liveActions()[entry.action];
@@ -3636,7 +3856,7 @@
           // A textless completion still belongs to the receipt ledger.
           if (row.state === "sent" && !row.message && !row.dropping) continue;
           const label = deliveryAPI.label(row);
-          const controls = row.droppable ? [{name: "Drop message", disabled: row.dropping || !inbox.canDrop(),
+          const controls = row.droppable ? [{name: "Drop message", disabled: row.dropping || !inbox.canDrop(row.id),
             run: () => { if (target === state) void inbox.drop(row.id); }}] : [];
           item(row, row.state, label, controls, true);
         }
@@ -3667,8 +3887,22 @@
     const canAct = () => !historyDisplayOnly() && currentScope() && ownsScope();
     const canCapture = (current = canAct(), full = outstanding(target) >= limit) =>
       form && current && !blocked && target.dispatch?.available && !full;
-    const portalCapture = (text, offer, count) => target.key === leadKey && !steering && !offer?.delivery &&
-      Boolean(text) && !text.startsWith("/") && !count ? deliveryAccess?.() : null;
+    const portalCapture = (text, offer, count) => {
+      if (target.key !== leadKey) return null;
+      const binding = deliveryAccess?.();
+      if (!binding) return null;
+      const plain = Boolean(text) && !text.startsWith("/") && !count;
+      const mode = durableComposerMode(offer);
+      if (mode) {
+        if (!inbox?.usesMode(mode)) return null;
+        // An older plain-only reader must hold a saved Composer head
+        // rather than interpret its signed offer as a plain selector.
+        return {binding, entry: {mode, offer: plain ? offer.selection : "", ...(mode === "steer" ? {turn: offer.turn} : {})}};
+      }
+      return plain && !steering ? {binding, entry: {selection: binding.selection}} : null;
+    };
+    const canCapturePortal = ({binding, entry}) => Boolean(deliverySelection(entry) && inbox && !blocked &&
+      inbox.size < limit && inbox.canCapture(binding, entry));
     const resumeReservedDirect = (state, original) => {
       const offer = liveActions().send;
       if (!token(offer?.selection) || offer.delivery || offer.ordinary || !hasFreshNewest() || !inputReady()) return;
@@ -3771,16 +4005,18 @@
         const candidate = captureOffers.send;
         const canQueue = space && text !== null;
         const portal = portalCapture(text, candidate, count);
+        const portalQueue = captureOffers.queue && portalCapture(text, captureOffers.queue, count);
         const required = count === 0;
         if (textarea.required !== required) textarea.required = required;
         renderComposerActions(send, queue, {
           steering,
-          sendEnabled: portal ? Boolean(inbox && !blocked && inbox.size < limit && inbox.canCapture(portal)) :
+          sendEnabled: portal ? canCapturePortal(portal) :
             canQueue && Boolean(candidate) && (!portalHold || candidate.delivery !== "steer") && (buffering || inputReady()) &&
             (count ? !portalHold && !buffering && !target.dispatch.entries.length && !candidate.delivery && !candidate.ordinary && uploads.ready() :
               Boolean(text && (!candidate.ordinary || !text.startsWith("/")))),
           queueVisible,
-          queueEnabled: !portalHold && canQueue && Boolean(text && captureOffers.queue) && count === 0,
+          queueEnabled: portalQueue ? canCapturePortal(portalQueue) :
+            !portalHold && canQueue && Boolean(text && captureOffers.queue) && count === 0,
         });
       }
       for (const control of page.querySelectorAll?.("[data-protected-queue-mutation], [data-protected-plan-mutation]") || []) {
@@ -3791,6 +4027,7 @@
       if (drain && !capturing && !sending && !blocked && current && online()) {
         if (!unresolved && target.dispatch?.entries.length) void target.dispatch.drain();
         if (!active && !target.dispatch?.active) scheduleDeliveryCheck();
+        inbox?.resumeDeferred();
       }
     };
     const reconnectSafe = () => !uploads?.count() || uploads.ready();
@@ -4024,12 +4261,12 @@
       if (text === null || mutation?.action === "edit" && !text) return;
       const ids = mutation || plan ? [] : uploads?.ready() ? uploads.ids() : [];
       const special = mutation || plan || ids.length;
-      const portal = !special && actionName === "send" && portalCapture(text, offer, uploads?.count());
+      const portal = !special && (actionName === "send" || offer) && portalCapture(text, offer, uploads?.count());
       if (portal) {
         try {
+          if (!canCapturePortal(portal)) return;
           const id = browser.crypto.randomUUID();
-          if (!inbox || blocked || inbox.size >= limit || !inbox.canCapture(portal) ||
-              !inbox.capture(portal, {id, message: text, selection: portal.selection, generation: draftGeneration + 1})) return;
+          if (!inbox.capture(portal.binding, {...portal.entry, id, message: text, generation: draftGeneration + 1})) return;
           draftGeneration++;
           target.capturedDraft = id;
           textarea.value = "";
@@ -4182,9 +4419,21 @@
           order += `.${tab}`;
         }
       } catch (_) { inboxStorage = null; }
+      const freshComposerOffer = offer => {
+        const observedAt = composerOffers?.()?.observedAt;
+        return Number.isSafeInteger(observedAt) && observedAt > 0 &&
+          Date.now() - observedAt <= assets.refreshPolicy.activityActiveFreshMs && token(offer?.selection);
+      };
       const prefix = `workspace-portal.protected-direct.${key}`;
-      inbox = createProtectedDeliveryInbox({
-        api: deliveryAPI, access: deliveryAccess, canMutate: () => !historyDisplayOnly(), online, storage: inboxStorage, owner,
+      inbox = createProtectedDeliveryInbox({api: deliveryAPI, access: deliveryAccess, earlierLegacy,
+        offerFor: mode => {
+          const actions = liveActions(), offer = mode === "steer" ? actions.send : actions.queue;
+          return durableComposerMode(offer) === mode && freshComposerOffer(offer) ? offer : null;
+        }, endedSteer: entry => {
+          const offer = liveActions().send;
+          if (offer?.delivery === "steer" ? !freshComposerOffer(offer) : !hasFreshNewest() || !inputReady()) return false;
+          return supersededSteer({delivery: "steer", turn: entry.turn}, offer);
+        }, canMutate: () => !historyDisplayOnly(), online, storage: inboxStorage, owner,
         key: `${prefix}.${owner}${order}`, legacyKey: `${prefix}${order}`, changed: () => update(false),
         validText: freshText, validDraft: value => typeof value === "string" && value.length <= maxBytes,
         draftText: () => textarea?.value || "", storageFailure: failStorage, onRetired, deliveryDelay,
@@ -5806,7 +6055,8 @@
         const available = display?.show(activity, activity[protectedControllerAttached]) ?? !activity.stale;
         const offered = activity[protectedStopFrontier];
         frontier = canStop() && typeof offered === "string" && /^[0-9a-f]{32}$/.test(offered) ? offered : "";
-        setComposerOffers?.(activity[protectedComposerFrontiers], available, activity[protectedActivityRead], passiveDelivery);
+        setComposerOffers?.(activity[protectedComposerFrontiers], available, activity[protectedActivityRead],
+          passiveDelivery, available && activity.currentState === "working" ? activity.observedAtMs : 0);
         onActivity?.(activity, passiveDelivery);
         if (available && activity.currentState === "idle") {
           interval = refreshPolicy.activityIdleMs;
@@ -7819,12 +8069,12 @@
       viewport?.pauseFollowing();
       void readEarlier(history.repairCursor ? "repair" : retryKind);
     });
-    const setComposerOffers = (offers, verified = false, read, passiveDelivery = false) => {
+    const setComposerOffers = (offers, verified = false, read, passiveDelivery = false, observedAt = 0) => {
       if (earlierHistory) return;
       if (read !== undefined && read <= idleThroughActivityRead) return;
       const offered = value => /^[0-9a-f]{64}$/.test(value || "") ? value : "";
       const turn = /^[0-9a-f]{32}$/.test(offers?.turn || "") ? offers.turn : "";
-      activeOffers = {followUp: offered(offers?.followUp), steer: turn ? offered(offers?.steer) : "", turn, read};
+      activeOffers = {followUp: offered(offers?.followUp), steer: turn ? offered(offers?.steer) : "", turn, read, observedAt};
       if (verified || activeOffers.steer || activeOffers.followUp) composer?.observeActionOffers();
       composer?.update(!passiveDelivery);
     };
@@ -8159,12 +8409,14 @@
         page.querySelector(bindingMeta)?.content === identity ?
         {owner: identity, scope, selection: deliveryAdmission.selection, admission: deliveryAdmission} : null;
       const deliveryAccess = () => leadConversation() && requestedMember() === "lead" ? deliveryDraftAccess() : null;
-      const deliveryClient = binding => assets.createConversationClient({id: slug, basePath: "/codex",
+      const deliveryClient = (binding, queueSequence = false) => assets.createConversationClient({id: slug, basePath: "/codex",
           fetch(path, options) {
             const current = deliveryAccess();
-            if (current?.scope !== binding.scope || current.owner !== binding.owner) throw new Error("Delivery scope changed");
+            if (current?.scope !== binding.scope || current.owner !== binding.owner ||
+                current.admission !== binding.admission) throw new Error("Delivery scope changed");
             const headers = new Headers(options.headers);
             headers.set("X-Workspace-Conversation-Scope", binding.scope);
+            if (queueSequence) headers.set("X-Workspace-Delivery-Receipts", "queue-sequence");
             return fetchResponse(path, {...options, headers, mode: "same-origin", credentials: "same-origin",
               redirect: "error", cache: "no-store"});
           },
@@ -8173,12 +8425,17 @@
       const supportsDelivery = verifiedLanding && deliveryAdmission && typeof fetchResponse === "function" &&
         typeof assets.createConversationClient === "function" &&
         typeof deliveryClient(null).admitDeliveryV2 === "function";
-      const deliveryRecord = value => ({
-        id: value.clientUserMessageId, state: value.state, sequence: value.sequence, mode: value.mode,
-        droppable: value.mode === "send" && value.state === "queued",
-        event: value.receipt && {id: `event/${value.receipt.eventSequence}/${value.receipt.eventKind}`,
-          kind: value.receipt.eventKind, turn: value.receipt.turnId},
-      });
+      const deliveryRecord = value => {
+        if (value.receipt &&
+            (value.mode === "steer" && (value.receipt.eventKind !== "steering_added" || !/^[0-9a-f]{32}$/.test(value.receipt.turnId)) ||
+             value.mode === "queue" && value.receipt.eventKind !== "future_turn_queued")) {
+          throw new Error("Delivery event changed");
+        }
+        return {id: value.clientUserMessageId, scope: value.scope, state: value.state, sequence: value.sequence, mode: value.mode,
+          droppable: value.mode !== undefined && value.state === "queued",
+          event: value.receipt && {id: `event/${value.receipt.eventSequence}/${value.receipt.eventKind}`,
+            kind: value.receipt.eventKind, turn: value.receipt.turnId}};
+      };
       const deliveryOptions = (binding, signal) => ({
         scope: binding.admission.scope || undefined,
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(refreshPolicy.transcriptDeadlineMs)]) :
@@ -8196,31 +8453,28 @@
         refused: error => error.status === 400 && error.code === "delivery_invalid" ||
           error.status === 409 && error.code === "delivery_conflict",
         async list(binding, signal) {
-          const value = verifyInbox(binding, await deliveryClient(binding).deliveriesV2(deliveryOptions(binding, signal)));
-          const canWithdrawSend = value.modes.includes("send");
-          return {rows: value.entries.map(deliveryRecord), scope: value.scope,
-            canWithdrawSend, selection: value.canEnqueue && canWithdrawSend ? value.selection : ""};
+          const value = verifyInbox(binding, await deliveryClient(binding, true).deliveriesV2(deliveryOptions(binding, signal)));
+          return {rows: value.entries.map(deliveryRecord), scope: value.scope, modes: value.modes,
+            selection: value.canEnqueue && value.modes.includes("send") ? value.selection : ""};
         },
         async lookup(binding, id, signal) {
           const value = verifyInbox(binding, await deliveryClient(binding).deliveryV2(id, deliveryOptions(binding, signal)));
-          if (value.mode !== undefined && value.mode !== "send") throw new Error("Delivery mode changed");
           return deliveryRecord(value);
         },
         async admit(binding, entry) {
           const value = verifyInbox(binding, await deliveryClient(binding).admitDeliveryV2({
-            version: 2, clientUserMessageId: entry.id, message: entry.message, selection: entry.selection, mode: "send",
+            version: 2, clientUserMessageId: entry.id, message: entry.message, selection: deliverySelection(entry),
+            mode: deliveryMode(entry), ...(entry.turn ? {turnId: entry.turn} : {}),
           }, deliveryOptions(binding)));
-          if (deliveryAccess()?.admission === binding.admission) binding.admission.scope = value.scope;
           return deliveryRecord(value);
         },
         async drop(binding, id) {
           const value = verifyInbox(binding, await deliveryClient(binding).dropDeliveryV2(id, deliveryOptions(binding)));
-          if (deliveryAccess()?.admission === binding.admission) binding.admission.scope = value.scope;
           return deliveryRecord(value);
         },
         label(row) {
           if (row.dropping) return "Dropping message…";
-          return {submitting: "Submitting…", unconfirmed: "Portal acceptance could not be confirmed.",
+          return {waiting: "Waiting to send", submitting: "Submitting…", unconfirmed: "Portal acceptance could not be confirmed.",
             queued: "Queued for delivery.", dispatching: "Sending…", pending: "Message delivery is pending.",
             sent: "Accepted", not_sent: "Not sent", unknown: "Message delivery could not be confirmed.",
             withdrawal_unconfirmed: "Message withdrawal could not be confirmed.",
@@ -9204,7 +9458,7 @@
   }
 
   const body = document.body;
-  const conversationModule = import("/codex/assets/conversation.js?v=54");
+  const conversationModule = import("/codex/assets/conversation.js?v=55");
   // Coordination can publish the first reservation count while assets load.
   const applyCount = body.dataset.session && !body.hasAttribute("data-protected-lead")
     ? mountResourceCounts(document) : null;

@@ -57,7 +57,7 @@ type snajpagentComposerReceipt struct {
 }
 
 type snajpagentComposerExchange struct {
-	dispatch func(context.Context, sessionview.Controller) (snajpagentComposerReceipt, error)
+	dispatch func(context.Context, sessionview.Controller, func(context.Context) error) (snajpagentComposerReceipt, error)
 	await    func(context.Context) (snajpagentComposerReceipt, error)
 	lookup   func(context.Context) (snajpagentComposerReceipt, error)
 }
@@ -78,8 +78,8 @@ func bindSnajpagentComposerNative(client *sessionview.Client, row inputdelivery.
 	switch intent.ComposerAction {
 	case inputdelivery.ComposerEnqueue:
 		return snajpagentComposerExchange{
-			dispatch: func(ctx context.Context, controller sessionview.Controller) (snajpagentComposerReceipt, error) {
-				return ordinary(client.Queue(ctx, controller, id, text))
+			dispatch: func(ctx context.Context, controller sessionview.Controller, beforeFrame func(context.Context) error) (snajpagentComposerReceipt, error) {
+				return ordinary(client.QueueWithFrameCheck(ctx, controller, id, text, beforeFrame))
 			},
 			await: func(ctx context.Context) (snajpagentComposerReceipt, error) {
 				return ordinary(client.AwaitReceipt(ctx, id))
@@ -94,8 +94,8 @@ func bindSnajpagentComposerNative(client *sessionview.Client, row inputdelivery.
 			return ordinary(receipt.Receipt, err)
 		}
 		return snajpagentComposerExchange{
-			dispatch: func(ctx context.Context, controller sessionview.Controller) (snajpagentComposerReceipt, error) {
-				return steer(client.Steer(ctx, controller, target, text))
+			dispatch: func(ctx context.Context, controller sessionview.Controller, beforeFrame func(context.Context) error) (snajpagentComposerReceipt, error) {
+				return steer(client.SteerWithFrameCheck(ctx, controller, target, text, beforeFrame))
 			},
 			await: func(ctx context.Context) (snajpagentComposerReceipt, error) {
 				return steer(client.AwaitTurnReceipt(ctx, target, sessionview.TurnSteer))
@@ -122,7 +122,7 @@ func bindSnajpagentComposerNative(client *sessionview.Client, row inputdelivery.
 			}, diagnostic: receipt.Detail}, nil
 		}
 		return snajpagentComposerExchange{
-			dispatch: func(ctx context.Context, controller sessionview.Controller) (snajpagentComposerReceipt, error) {
+			dispatch: func(ctx context.Context, controller sessionview.Controller, _ func(context.Context) error) (snajpagentComposerReceipt, error) {
 				return mutation(client.MutateQueue(ctx, controller, target, text))
 			},
 			await: func(ctx context.Context) (snajpagentComposerReceipt, error) {

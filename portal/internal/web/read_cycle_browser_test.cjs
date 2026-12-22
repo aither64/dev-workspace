@@ -2179,3 +2179,446 @@ test("a lost pre-journal revive retry never adopts unrelated or unchanged operat
     assert.equal([...h.timers.values()].some(timer=>timer.delay===1200),false);
   }
 });
+
+function protectedInboxFixture() {
+  const values = new Map(), writes = [], timers = new Map(), calls = [];
+  let failed = "", failures = 0, serial = 0, text = "";
+  let binding = {owner: "a".repeat(64), scope: "b".repeat(64), admission: {}};
+  const inboxScope = "c".repeat(64), selection = "d".repeat(64), turn = "e".repeat(32);
+  const scopeToken = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+  let rows = [], listError, list, admit, lookup, drop;
+  const storage = {
+    getItem: key => values.get(key) ?? null,
+    setItem(key, value) {
+      if (key === failed) throw new Error("storage interrupted");
+      values.set(key, value);
+      writes.push(key);
+    },
+  };
+  const makeInbox = vm.runInNewContext(
+    'const protectedWaitingOwner = Symbol("owner");\n' +
+    appSection("  const readMessageDispatchOrder =", "  // Project the rendered body,") +
+    appSection("  const deliveryMode =", "  const mountProtectedDirectComposer =") +
+    "\ncreateProtectedDeliveryInbox",
+    {AbortController, AbortSignal,
+      setTimeout(run) { timers.set(++serial, run); return serial; },
+      clearTimeout(id) { timers.delete(id); }},
+  );
+  const id = n => `12345678-4321-4123-8123-${String(n).padStart(12, "0")}`;
+  const input = (n, mode = "steer") => ({id:id(n), generation:n, message:`Input ${n}`,
+    ...(mode === "send" ? {selection} : {mode, offer:selection}), ...(mode === "steer" ? {turn} : {})});
+  const receipt = (n, mode, state = "queued", sequence = n) => ({
+    id:id(n), mode, state, sequence, scope:inboxScope, droppable:state === "queued",
+  });
+  const access = () => ({...binding, selection:binding.admission.selection});
+  const doc = () => makeInbox({
+    api: {
+      validSelection:scopeToken,
+      missing:error => error.code === "delivery_not_found",
+      refused:error => error.status === 400 && error.code === "delivery_invalid",
+      async list() {
+        if (listError) throw listError;
+        const current = list ? await list() : rows;
+        return {rows:current, selection, scope:inboxScope, modes:["send","queue","steer"]};
+      },
+      admit(_binding, entry) { calls.push(["post", entry.id]); return admit(entry); },
+      lookup(_binding, id) { calls.push(["get", id]); return lookup(id); },
+      drop(_binding, id) { calls.push(["drop", id]); return drop(id); },
+    },
+    access, offerFor:mode => ({selection, turn:mode === "steer" ? turn : undefined}),
+    earlierLegacy:() => false, endedSteer:() => false, online:() => true, storage,
+    owner:"a".repeat(64), key:"inbox", legacyKey:"legacy", validText:text => text?.trim(),
+    validDraft:text => typeof text === "string", draftText:() => text, changed:() => {},
+    storageFailure:() => { failures++; }, onRefused:() => false, deliveryDelay:check => check.delay * 2,
+  });
+  return {values, writes, calls, id, input, receipt, doc,
+    state(key) { return JSON.parse(values.get(key) || "null"); },
+    capture(inbox, n, mode) { return inbox.capture(access(), input(n, mode)); },
+    replace() { binding = {...binding, scope:"f".repeat(64), admission:{}}; },
+    setRows(next) { rows = next; listError = null; },
+    deny() { listError = {status:403}; },
+    onAdmit(fn) { admit = fn; }, onLookup(fn) { lookup = fn; }, onDrop(fn) { drop = fn; },
+    onList(fn) { list = fn; }, type(value) { text = value; },
+    fail(key) { failed = key; }, get failures() { return failures; },
+    async refresh(inbox, passive = true) { inbox.refresh(new AbortController().signal, passive); await tick(); },
+    async follow() {
+      const job = timers.entries().next().value;
+      assert.ok(job, "one passive lookup was scheduled");
+      timers.delete(job[0]);
+      await job[1]();
+    },
+  };
+}
+
+test("targeted inbox counts distinct unresolved IDs and holds an interrupted custody save", async () => {
+  const f = protectedInboxFixture();
+  const prior = Array.from({length:19}, (_, i) => {
+    const n = i + 1, {id, mode, turn, message} = f.input(n);
+    return {id, mode, turn, message, owner:"a".repeat(64), scope:"c".repeat(64), sequence:n};
+  });
+  f.values.set("inbox.pending", JSON.stringify({entries:prior}));
+  const inbox = f.doc();
+  await f.refresh(inbox);
+  assert.equal(inbox.size, 19);
+  assert.equal(f.capture(inbox, 20, "queue"), true);
+  assert.equal(f.capture(inbox, 21), false);
+  f.fail("inbox.pending");
+  f.onAdmit(async () => f.receipt(20, "queue"));
+  await inbox.drain();
+  assert.ok(f.failures);
+  assert.equal(f.state("inbox").entries[0].id, f.id(20));
+  assert.equal(f.state("inbox.pending").entries.length, 19);
+  f.fail("");
+  await inbox.drain();
+  assert.equal(f.state("inbox").entries.length, 0);
+  assert.equal(f.state("inbox.pending").entries.length, 20);
+  assert.equal(inbox.size, 20);
+  assert.equal(f.capture(inbox, 21), false);
+  assert.deepEqual(f.calls, [["post", f.id(20)]]);
+});
+
+test("targeted inbox transfers a refusal once and recovers an aged acknowledgement by exact sequence", async () => {
+  const f = protectedInboxFixture();
+  let inbox = f.doc();
+  await f.refresh(inbox);
+  assert.equal(f.capture(inbox, 1, "queue"), true);
+  f.onAdmit(async () => f.receipt(1, "queue"));
+  await inbox.drain();
+  inbox.pause();
+  inbox = f.doc();
+  await f.refresh(inbox);
+  f.onLookup(async () => f.receipt(1, "queue", "not_sent", 2));
+  await f.follow();
+  assert.equal(f.state("inbox.refused"), null);
+  assert.equal(f.state("inbox.pending").entries[0].sequence, 1);
+
+  inbox.pause();
+  inbox = f.doc();
+  await f.refresh(inbox);
+  f.fail("inbox.pending");
+  f.onLookup(async () => f.receipt(1, "queue", "not_sent"));
+  await f.follow();
+  assert.equal(f.state("inbox.pending").entries.length, 1);
+  assert.equal(f.state("inbox.refused").entries[0].message, "Input 1");
+  inbox.pause();
+  inbox = f.doc();
+  f.fail("");
+  f.setRows([f.receipt(1, "queue", "not_sent")]);
+  await f.refresh(inbox);
+  assert.equal(f.state("inbox.pending").entries.length, 0);
+  assert.equal(f.writes.filter(key => key === "inbox.refused").length, 1);
+  assert.equal(inbox.rows(() => false).length, 1);
+  assert.equal(inbox.rows(() => false)[0].message, "Input 1");
+  assert.deepEqual(f.calls, [["post", f.id(1)], ["get", f.id(1)], ["get", f.id(1)]]);
+});
+
+test("a collection can prove a targeted head while its POST reply is held", {timeout: 2000}, async () => {
+  const f = protectedInboxFixture(), inbox = f.doc(), late = deferred();
+  await f.refresh(inbox);
+  assert.equal(f.capture(inbox, 1), true);
+  assert.equal(f.capture(inbox, 2, "queue"), true);
+  f.onAdmit(entry => entry.id === f.id(1) ? late.promise : Promise.resolve(f.receipt(2, "queue")));
+  const draining = inbox.drain();
+  await tick();
+  assert.deepEqual(f.calls, [["post", f.id(1)]]);
+  f.setRows([f.receipt(1, "steer", "not_sent")]);
+  await f.refresh(inbox);
+  await draining;
+  late.resolve(f.receipt(1, "steer"));
+  await tick();
+  assert.deepEqual(f.calls, [["post", f.id(1)], ["post", f.id(2)]]);
+  assert.equal(f.state("inbox.refused").entries[0].id, f.id(1));
+  assert.equal(f.state("inbox.pending").entries[0].id, f.id(2));
+});
+
+test("an inbox denial fences held callbacks even after renewed collection on the same binding", async () => {
+  for (const action of ["post", "get", "drop"]) {
+    const f = protectedInboxFixture(), first = f.doc(), reply = deferred();
+    await f.refresh(first);
+    assert.equal(f.capture(first, 1), true);
+    let inbox = first;
+    let operating;
+    if (action === "post") {
+      f.onAdmit(() => reply.promise);
+      operating = inbox.drain();
+    } else if (action === "get") {
+      f.onAdmit(async () => f.receipt(1, "steer"));
+      await inbox.drain();
+      inbox.pause();
+      inbox = f.doc();
+      await f.refresh(inbox);
+      f.onLookup(() => reply.promise);
+      operating = f.follow();
+    } else {
+      f.onDrop(() => reply.promise);
+      operating = inbox.drop(f.id(1));
+    }
+    await tick();
+    f.deny();
+    await f.refresh(inbox);
+    assert.equal(inbox.rows(() => false).length, 0);
+    assert.equal(inbox.holdsComposer(), true, "denied aware delivery cannot fall through to legacy Composer");
+    const before = [...f.values];
+    f.setRows([]);
+    await f.refresh(inbox);
+    reply.resolve(f.receipt(1, action === "drop" ? undefined : "steer", action === "drop" ? "withdrawn" : "not_sent"));
+    await operating;
+    await tick();
+    assert.deepEqual([...f.values], before, action);
+    assert.equal(inbox.rows(() => false).some(row => ["not_sent","withdrawn"].includes(row.state)), false, action);
+  }
+});
+
+
+test("a fresh owner admission cannot publish a disposed inbox callback", async () => {
+  const f = protectedInboxFixture(), inbox = f.doc(), oldRead = deferred();
+  await f.refresh(inbox);
+  assert.equal(f.capture(inbox, 1, "queue"), true);
+  f.onAdmit(() => oldRead.promise);
+  const old = inbox.drain();
+  await tick();
+  inbox.pause();
+  f.replace();
+  await f.refresh(inbox);
+  oldRead.resolve(f.receipt(1, "queue"));
+  await old;
+  assert.equal(f.state("inbox").entries[0].id, f.id(1));
+  assert.equal(f.state("inbox.pending"), null);
+  f.onLookup(async () => f.receipt(1, "queue"));
+  await inbox.drain();
+  assert.equal(f.state("inbox").entries.length, 0);
+  assert.equal(f.state("inbox.pending").entries[0].id, f.id(1));
+  assert.deepEqual(f.calls, [["post", f.id(1)], ["get", f.id(1)]]);
+});
+
+test("an acknowledged Queue or Steer keeps an exact Drop intent across reload before commit", async () => {
+  for (const mode of ["queue", "steer"]) {
+    const f = protectedInboxFixture(), held = deferred();
+    const queued = f.receipt(1, mode), withdrawn = f.receipt(1, undefined, "withdrawn");
+    const first = f.doc();
+    await f.refresh(first);
+    assert.equal(f.capture(first, 1, mode), true);
+    f.onAdmit(async () => queued);
+    await first.drain();
+    assert.equal(f.state("inbox").entries.length, 0);
+    f.fail("inbox.pending");
+    f.onDrop(() => held.promise);
+    const failed = first.drop(f.id(1));
+    await tick();
+    assert.deepEqual(f.calls, [["post", f.id(1)]], "failed intent storage cannot issue Delete");
+    await failed;
+    f.fail("");
+    const original = first.drop(f.id(1));
+    await tick();
+    assert.equal(f.state("inbox.pending").entries[0].dropRequested, true);
+    assert.equal(f.state("inbox").entries.length, 0, "an acknowledged Drop does not rejoin the posting FIFO");
+    first.pause();
+
+    const reopened = f.doc();
+    f.setRows([queued]);
+    await f.refresh(reopened);
+    assert.deepEqual(f.calls, [["post", f.id(1)], ["drop", f.id(1)]], "a passive collection cannot retry a withdrawal");
+    f.setRows([f.receipt(1, mode, "queued", 2)]);
+    await f.refresh(reopened, false);
+    assert.deepEqual(f.calls, [["post", f.id(1)], ["drop", f.id(1)]], "crossed sequence cannot retry");
+    assert.equal(f.state("inbox.pending").entries[0].dropRequested, true);
+    f.onDrop(async () => withdrawn);
+    f.setRows([queued]);
+    await f.refresh(reopened, false);
+    assert.deepEqual(f.calls, [["post", f.id(1)], ["drop", f.id(1)], ["drop", f.id(1)]]);
+    assert.equal(f.state("inbox.pending").entries.length, 0);
+    assert.equal(reopened.rows(() => false)[0].state, "withdrawn");
+    held.resolve(queued);
+    await original;
+    assert.equal(reopened.rows(() => false)[0].state, "withdrawn");
+  }
+});
+
+test("a later exact plain Send collection can observe RetryIntake requeue without a stale rewind", async () => {
+  const f = protectedInboxFixture(), inbox = f.doc(), held = deferred();
+  const queued = f.receipt(1, "send"), dispatching = f.receipt(1, "send", "dispatching");
+  await f.refresh(inbox);
+  f.onList(() => held.promise);
+  inbox.refresh(new AbortController().signal, true);
+  assert.equal(f.capture(inbox, 1, "send"), true);
+  f.onAdmit(async () => dispatching);
+  await inbox.drain();
+  assert.equal(inbox.rows(() => false)[0].state, "dispatching");
+  held.resolve([queued]);
+  await tick();
+  assert.equal(inbox.rows(() => false)[0].state, "dispatching", "older collection cannot rewind the newer observation");
+  assert.equal(inbox.canDrop(f.id(1)), false);
+  f.onList(null);
+  f.setRows([queued]);
+  await f.refresh(inbox);
+  assert.equal(inbox.rows(() => false)[0].state, "queued");
+  assert.equal(inbox.canDrop(f.id(1)), true);
+  f.onDrop(async () => f.receipt(1, "send", "withdrawn"));
+  await inbox.drop(f.id(1));
+  assert.deepEqual(f.calls, [["post", f.id(1)], ["drop", f.id(1)]]);
+  assert.equal(inbox.rows(() => false)[0].state, "withdrawn");
+
+  const other = protectedInboxFixture(), next = other.doc(), olderIssue = deferred();
+  await other.refresh(next);
+  other.onList(() => olderIssue.promise);
+  next.refresh(new AbortController().signal, true);
+  assert.equal(other.capture(next, 1, "send"), true);
+  other.onAdmit(async () => queued);
+  await next.drain();
+  olderIssue.resolve([dispatching]);
+  await tick();
+  assert.equal(next.rows(() => false)[0].state, "queued", "a late old issue read cannot hide current Drop");
+  assert.equal(next.canDrop(other.id(1)), true);
+});
+
+for (const mode of ["queue", "steer"]) {
+  for (const overlap of [false, true]) {
+    test(`resumed waiting ${mode} Drop owns its UUID${overlap ? " with overlapping acknowledgement" : ""}`, async () => {
+      const f = protectedInboxFixture(), first = f.doc(), held = deferred();
+      const id = f.id(1), queued = f.receipt(1, mode), withdrawn = f.receipt(1, undefined, "withdrawn");
+      await f.refresh(first);
+      assert.equal(f.capture(first, 1, mode), true);
+      assert.equal(f.capture(first, 2, "send"), true);
+      first.rememberDraft("Independent later draft");
+      first.pause();
+
+      // Restore the exact waiting entry after an interrupted explicit Drop.
+      // The independently persisted acknowledgement can still overlap it.
+      const waiting = f.state("inbox");
+      waiting.entries[0].dropRequested = true;
+      f.values.set("inbox", JSON.stringify(waiting));
+      if (overlap) {
+        const {id, mode, turn, message} = waiting.entries[0];
+        f.values.set("inbox.pending", JSON.stringify({entries:[{
+          id, mode, turn, message, owner:waiting.waitingOwners[id],
+          scope:queued.scope, sequence:queued.sequence, dropRequested:true,
+        }]}));
+      }
+      const reopened = f.doc();
+      const calls = [["drop", id]];
+      f.setRows(overlap ? [queued] : []);
+      f.onLookup(async id => {
+        if (id === f.id(1)) return queued;
+        throw Object.assign(new Error("not found"), {status:404, code:"delivery_not_found"});
+      });
+      f.onAdmit(async () => f.receipt(2, "send"));
+      f.onDrop(() => held.promise);
+      await f.refresh(reopened, false);
+      await tick();
+      if (!overlap) calls.unshift(["get", id]);
+      assert.deepEqual(f.calls, calls);
+      const enabled = reopened.canDrop(id);
+      const click = reopened.drop(id);
+      await tick();
+      const during = [...f.calls];
+      const heldOrder = f.state("inbox").entries.map(row => row.id);
+      const completed = [...calls, ["get", f.id(2)], ["post", f.id(2)]];
+      let beforeReply;
+      if (overlap) {
+        f.setRows([withdrawn]);
+        await f.refresh(reopened, false);
+        await tick();
+        beforeReply = [...f.calls];
+      }
+      held.resolve(withdrawn);
+      await click;
+      await tick();
+      assert.deepEqual(during, calls, "even an invoked click handler cannot send a second DELETE");
+      assert.equal(enabled, false, "the same row cannot be clicked while its exact DELETE owns the ID");
+      assert.deepEqual(heldOrder, [id, f.id(2)], "the follower stays behind the unresolved head");
+      if (overlap) assert.deepEqual(beforeReply, completed, "collection proof releases the follower before the DELETE reply");
+      assert.deepEqual(f.calls, completed);
+      assert.equal(f.state("inbox").entries.length, 0);
+      assert.equal(f.state("inbox.pending").entries.length, 0);
+      assert.equal(reopened.restoredDraft(), "Independent later draft");
+    });
+  }
+}
+
+for (const mode of ["queue", "steer", "send"]) {
+  test(`fresh ${mode} refusal keeps the original text beside the newer draft through reload`, async () => {
+    const f = protectedInboxFixture(), held = deferred(), first = f.doc(), id = f.id(1);
+    await f.refresh(first);
+    assert.equal(f.capture(first, 1, mode), true);
+    first.rememberDraft("");
+    f.onAdmit(() => held.promise);
+    const posting = first.drain();
+    await tick();
+    f.type("A separate later draft");
+    held.reject(Object.assign(new Error("delivery_invalid"), {status:400, code:"delivery_invalid"}));
+    await posting;
+    const displayed = first.rows(() => false).find(row => row.id === id);
+    assert.equal(displayed?.state, "not_sent");
+    assert.equal(displayed?.message, "Input 1");
+    assert.equal(f.state("inbox").entries.length, 0);
+    first.rememberDraft("A separate later draft");
+    first.pause();
+
+    const reopened = f.doc();
+    await f.refresh(reopened, false);
+    const restored = reopened.rows(() => false).filter(row => row.id === id);
+    assert.equal(restored.length, 1);
+    assert.equal(restored[0].state, "not_sent");
+    assert.equal(restored[0].message, "Input 1");
+    assert.equal(reopened.restoredDraft(), "A separate later draft");
+    assert.deepEqual(f.calls, [["post", id]]);
+  });
+}
+
+for (const renew of [false, true]) {
+  test(`late resumed DELETE denial ${renew ? "respects a renewed epoch" : "fences the current epoch after early settlement"}`, async () => {
+    const f = protectedInboxFixture(), first = f.doc(), held = deferred();
+    const id = f.id(1);
+    await f.refresh(first);
+    assert.equal(f.capture(first, 1, "queue"), true);
+    assert.equal(f.capture(first, 2, "send"), true);
+    first.rememberDraft("An independent draft");
+    first.pause();
+
+    const waiting = f.state("inbox");
+    waiting.entries[0].dropRequested = true;
+    f.values.set("inbox", JSON.stringify(waiting));
+    const reopened = f.doc();
+    const queued = f.receipt(1, "queue"), withdrawn = f.receipt(1, undefined, "withdrawn");
+    f.setRows([queued]);
+    f.onLookup(async () => { throw Object.assign(new Error("missing"), {status:404, code:"delivery_not_found"}); });
+    f.onDrop(() => held.promise);
+    const follower = f.receipt(2, "send");
+    f.onAdmit(async () => follower);
+    await f.refresh(reopened, false);
+    assert.deepEqual(f.calls, [["drop", id]]);
+    f.setRows([withdrawn]);
+    await f.refresh(reopened, false);
+    assert.deepEqual(f.calls, [["drop", id], ["get", f.id(2)], ["post", f.id(2)]],
+      "collection proof releases the follower before the DELETE reply");
+
+    if (renew) reopened.pause();
+    f.setRows([withdrawn, follower]);
+    await f.refresh(reopened);
+    assert.equal(reopened.canDrop(f.id(2)), true);
+    f.type("An independent draft");
+    held.reject(Object.assign(new Error("delivery_forbidden"), {status:403, code:"delivery_forbidden"}));
+    await tick();
+    await tick();
+    assert.equal(reopened.canDrop(f.id(2)), renew);
+    assert.equal(reopened.rows(() => false).some(row => row.id === f.id(2)), renew);
+    assert.deepEqual(f.calls, [["drop", id], ["get", f.id(2)], ["post", f.id(2)]]);
+    assert.equal(f.state("inbox.draft").text, "An independent draft");
+  });
+}
+
+test("failed definite refusal storage keeps the original targeted waiting entry", async () => {
+  const f = protectedInboxFixture(), inbox = f.doc(), id = f.id(1);
+  await f.refresh(inbox);
+  assert.equal(f.capture(inbox, 1, "queue"), true);
+  assert.equal(f.capture(inbox, 2, "send"), true);
+  f.type("A separate later draft");
+  f.fail("inbox.refused");
+  f.onAdmit(async () => { throw Object.assign(new Error("delivery_invalid"), {status:400, code:"delivery_invalid"}); });
+  await inbox.drain();
+  assert.ok(f.failures);
+  assert.deepEqual(f.state("inbox").entries.map(row => [row.id, row.message]),
+    [[id, "Input 1"], [f.id(2), "Input 2"]]);
+  assert.equal(f.state("inbox.refused"), null);
+  assert.deepEqual(f.calls, [["post", id]]);
+});

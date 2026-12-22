@@ -2,22 +2,30 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"golang.org/x/sys/unix"
 )
 
 type snajpagentDurableSendKey struct{}
+type snajpagentDurableComposerPostKey struct{}
+type snajpagentDeliveryQueueSequenceKey struct{}
+
+const snajpagentDeliveryReceiptsHeader = "X-Workspace-Delivery-Receipts"
 
 func isSnajpagentDurableSendOperation(operation string) bool {
 	return operation == "deliveries" || strings.HasPrefix(operation, "deliveries/")
@@ -42,6 +50,9 @@ func (s *Server) stageSnajpagentDurableSend(w http.ResponseWriter, req *http.Req
 		if !s.snajpagentHistoryIngress(req) {
 			return refuse(http.StatusNotFound)
 		}
+		if values := req.Header.Values(snajpagentDeliveryReceiptsHeader); len(values) == 1 && values[0] == "queue-sequence" {
+			*req = *req.WithContext(context.WithValue(req.Context(), snajpagentDeliveryQueueSequenceKey{}, true))
+		}
 	} else {
 		origins := req.Header.Values("Origin")
 		if !s.snajpagentCanonicalHost(req) || len(origins) != 1 || origins[0] != s.config.BaseURL {
@@ -53,8 +64,19 @@ func (s *Server) stageSnajpagentDurableSend(w http.ResponseWriter, req *http.Req
 			if req.Body == nil || req.ContentLength <= 0 || transport == nil {
 				return refuse(http.StatusNotFound)
 			}
-			if _, status := stageSnajpagentHTTPBody(req.Context(), req, transport); status != 0 {
+			body, status := stageSnajpagentHTTPBody(req.Context(), req, transport)
+			if status != 0 {
 				return refuse(status)
+			}
+			if s.config.SnajpagentNew.DurableSendComposer {
+				// Select the lock order only. The SDK validates the complete body.
+				var post struct {
+					Mode backend.DeliveryMode `json:"mode"`
+				}
+				if json.Unmarshal(body, &post) == nil &&
+					(post.Mode == backend.DeliverySteer || post.Mode == backend.DeliveryQueue) {
+					*req = *req.WithContext(context.WithValue(req.Context(), snajpagentDurableComposerPostKey{}, true))
+				}
 			}
 		case http.MethodDelete:
 			if req.ContentLength != 0 || req.Body != nil && req.Body != http.NoBody {
@@ -78,9 +100,12 @@ type snajpagentDurableSendRequest struct {
 	lead            *snajpagentHistoryLead
 	store           *inputdelivery.ManagedStore
 	publicationHeld bool
+	composerPost    bool
+	queueSequence   bool
 
-	checkClaims   func() error
-	releaseClaims func()
+	readComposerContinuity func() (sessionlaunch.WriterContinuity, error)
+	checkClaims            func() error
+	releaseClaims          func()
 }
 
 func (s *Server) resolveSnajpagentDurableSend(ctx context.Context, slug string, mutation bool) (conversation.BackendTarget, error) {
@@ -102,7 +127,10 @@ func (s *Server) resolveSnajpagentDurableSend(ctx context.Context, slug string, 
 	// The receipt namespace survives a portal restart and grant renewal.
 	// The live browser grant is independently checked by Verify and through publication.
 	scope := inputdelivery.Digest([]any{"snajpagent-durable-send-v2", ref.Session, ref.Member, ref.Incarnation})
+	composerPost, _ := ctx.Value(snajpagentDurableComposerPostKey{}).(bool)
+	queueSequence, _ := ctx.Value(snajpagentDeliveryQueueSequenceKey{}).(bool)
 	op := &snajpagentDurableSendRequest{server: s, runtime: runtime, grant: grant, transport: transport, ctx: ctx,
+		composerPost: composerPost, queueSequence: queueSequence,
 		identity: backend.Identity{
 			BackendID: string(ref.Backend), ScopeKey: scope, ConversationID: ref.NativeID,
 			Directory: filepath.Join(ref.Session.Workspace, "work", slug), Generation: grant.audience.handle.Generation,
@@ -112,6 +140,13 @@ func (s *Server) resolveSnajpagentDurableSend(ctx context.Context, slug string, 
 		Capabilities: conversation.Capabilities{DurableDeliveryV2: true}, Release: op.release}
 	if mutation {
 		target.MutationLock = op
+	} else {
+		op.readComposerContinuity = sync.OnceValues(func() (sessionlaunch.WriterContinuity, error) {
+			if err := op.checkPublication(ctx); err != nil {
+				return sessionlaunch.WriterContinuity{}, err
+			}
+			return loadSnajpagentLeadWriterContinuity(ctx, grant.audience.receipt, op.lead.custody, nil)
+		})
 	}
 	return target, nil
 }
@@ -148,8 +183,15 @@ func (op *snajpagentDurableSendRequest) checkOperator(ctx context.Context) error
 }
 
 func (op *snajpagentDurableSendRequest) checkPublication(ctx context.Context) error {
+	if !op.publicationHeld {
+		return sessionlaunch.ErrHeld
+	}
+	return op.checkPublicationLocked(ctx)
+}
+
+func (op *snajpagentDurableSendRequest) checkPublicationLocked(ctx context.Context) error {
 	scope := op.grant.audience.receipt
-	if !op.publicationHeld || op.runtime.grants[scope] != op.grant ||
+	if op.runtime.grants[scope] != op.grant ||
 		!sameSnajpagentHistoryLock(op.lead.transition, op.server.config.TransitionLock) ||
 		op.checkOperator(ctx) != nil {
 		return sessionlaunch.ErrHeld
@@ -159,6 +201,13 @@ func (op *snajpagentDurableSendRequest) checkPublication(ctx context.Context) er
 }
 
 func (op *snajpagentDurableSendRequest) Lock(ctx context.Context) error {
+	if op.composerPost {
+		return op.checkPublication(ctx)
+	}
+	return op.lockClaims(ctx)
+}
+
+func (op *snajpagentDurableSendRequest) lockClaims(ctx context.Context) error {
 	if err := op.checkPublication(ctx); err != nil {
 		return err
 	}
@@ -286,6 +335,12 @@ func (op *snajpagentDurableSendRequest) DeliveriesV2(ctx context.Context, _ back
 	}
 	if dest, err := op.destination(ctx); err == nil {
 		out.Modes = []backend.DeliveryMode{backend.DeliverySend}
+		if op.composerAllowed(backend.DeliverySteer) {
+			out.Modes = append(out.Modes, backend.DeliverySteer)
+		}
+		if op.composerAllowed(backend.DeliveryQueue) {
+			out.Modes = append(out.Modes, backend.DeliveryQueue)
+		}
 		if selected, err := op.selectDestination(ctx, dest); err == nil {
 			out.CanEnqueue, out.Selection = true, snajpagentDurableSendSelection(selected)
 		}
@@ -295,6 +350,13 @@ func (op *snajpagentDurableSendRequest) DeliveriesV2(ctx context.Context, _ back
 		status, err := op.status(ctx, row)
 		if err != nil {
 			return out, op.publishStatus(ctx, err)
+		}
+		// An older tab requires a Queue ID in a sent receipt. Keep the
+		// incompatible terminal receipt available by exact ID and leave
+		// every outstanding row visible to both client versions.
+		if !op.queueSequence && status.State == backend.DeliverySent && status.Mode == backend.DeliveryQueue &&
+			status.Receipt != nil && status.Receipt.QueueID == "" {
+			continue
 		}
 		switch status.State {
 		case backend.DeliverySent, backend.DeliveryNotSent, backend.DeliveryWithdrawn:
@@ -313,7 +375,116 @@ func (op *snajpagentDurableSendRequest) DeliveryV2(ctx context.Context, _ backen
 	return op.respond(ctx, op.store.LoadIntake, op.key(id))
 }
 
+func (op *snajpagentDurableSendRequest) composerAllowed(mode backend.DeliveryMode) bool {
+	installed := op.server.config.SnajpagentNew
+	return installed.DurableSendComposer && op.server.snajpagentProtectedComposer() &&
+		(mode != backend.DeliveryQueue || installed.composerEnqueueAllowed(op.lead.custody))
+}
+
+func (op *snajpagentDurableSendRequest) savedComposerIntake(ctx context.Context, key inputdelivery.ManagedIntakeKey,
+	request inputdelivery.ManagedIntakeRequest,
+) (inputdelivery.ManagedIntake, error) {
+	row, err := op.store.LoadIntake(ctx, key)
+	if err != nil {
+		return row, err
+	}
+	if _, err := snajpagentDurableComposerTarget(op.lead, row.Destination); err != nil ||
+		(row.Request != nil && !reflect.DeepEqual(*row.Request, request)) {
+		return inputdelivery.ManagedIntake{}, inputdelivery.ErrConflict
+	}
+	return row, nil
+}
+
+func (op *snajpagentDurableSendRequest) admitComposer(ctx context.Context, key inputdelivery.ManagedIntakeKey,
+	input backend.DeliveryRequestV2,
+) (inputdelivery.ManagedIntake, error) {
+	var zero inputdelivery.ManagedIntake
+	request := inputdelivery.ManagedIntakeRequest{
+		Mode: inputdelivery.ManagedIntakeMode(input.Mode), TurnID: input.TurnID, Message: input.Message, SelectionSHA256: input.Selection,
+	}
+	dest, err := op.destination(ctx)
+	if err != nil {
+		return zero, err
+	}
+	if saved, err := op.savedComposerIntake(ctx, key, request); !errors.Is(err, inputdelivery.ErrNotFound) {
+		return saved, err
+	}
+	if !op.composerAllowed(input.Mode) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	dest, err = op.selectDestination(ctx, dest)
+	if err != nil {
+		return zero, err
+	}
+
+	// Native observation holds publication only at its custody checks.
+	// The short write path below repeats local authorization and selection.
+	op.publicationHeld = false
+	op.runtime.publication.RUnlock()
+	verifyErr := op.server.verifySnajpagentDurableComposerOffer(ctx, op.lead, op.grant, dest,
+		input.Mode, input.TurnID, input.Selection, func(ctx context.Context) error {
+			op.runtime.publication.RLock()
+			defer op.runtime.publication.RUnlock()
+			return op.checkPublicationLocked(ctx)
+		})
+	op.runtime.publication.RLock()
+	op.publicationHeld = true
+	if err := op.checkPublication(ctx); err != nil {
+		return zero, err
+	}
+	if verifyErr != nil {
+		// If another exact POST won during passive proof, return its receipt.
+		if saved, err := op.savedComposerIntake(ctx, key, request); !errors.Is(err, inputdelivery.ErrNotFound) {
+			return saved, err
+		}
+		return zero, composerIntakeOfferError(verifyErr)
+	}
+	if err := op.lockClaims(ctx); err != nil {
+		return zero, err
+	}
+	current, err := op.destination(ctx)
+	if err != nil {
+		return zero, err
+	}
+	current, err = op.selectDestination(ctx, current)
+	if err != nil {
+		return zero, err
+	}
+	if current != dest {
+		if saved, err := op.savedComposerIntake(ctx, key, request); !errors.Is(err, inputdelivery.ErrNotFound) {
+			return saved, err
+		}
+		return zero, composerIntakeOfferError(errSnajpagentDurableComposerOfferChanged)
+	}
+	if err := op.checkPublication(ctx); err != nil {
+		return zero, err
+	}
+	if !op.composerAllowed(input.Mode) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	row, err := op.store.AdmitIntake(ctx, key, dest, request, op.admitLocked)
+	if err == nil && row.State == inputdelivery.ManagedIntakeQueued {
+		op.server.wakeSnajpagentDurableSend()
+	}
+	return row, err
+}
+
+func composerIntakeOfferError(err error) error {
+	if errors.Is(err, errSnajpagentDurableComposerOfferChanged) {
+		return &backend.DeliveryError{Code: "delivery_selection_changed"}
+	}
+	return err
+}
+
 func (op *snajpagentDurableSendRequest) AdmitDeliveryV2(ctx context.Context, _ backend.Identity, input backend.DeliveryRequestV2) (backend.DeliveryStatusV2, error) {
+	if op.composerPost && len(input.AttachmentIDs) == 0 &&
+		snajpagentDurableComposerAction(inputdelivery.ManagedIntakeMode(input.Mode), input.TurnID) != "" &&
+		input.Message != "" && snajpagentPlainDirectCaption(input.Message) &&
+		(op.server.uploadStore == nil || op.server.uploadStore.ValidateInitialText(input.Message) == nil) {
+		return op.respond(ctx, func(ctx context.Context, key inputdelivery.ManagedIntakeKey) (inputdelivery.ManagedIntake, error) {
+			return op.admitComposer(ctx, key, input)
+		}, op.key(input.ClientUserMessageID))
+	}
 	if input.Mode != backend.DeliverySend || len(input.AttachmentIDs) != 0 || !validSnajpagentOrdinaryText(input.Message) {
 		return backend.DeliveryStatusV2{}, &backend.DeliveryError{Code: "delivery_invalid"}
 	}
@@ -410,10 +581,31 @@ func (op *snajpagentDurableSendRequest) status(ctx context.Context, row inputdel
 		if err != nil {
 			return out, err
 		}
+		if out.Mode != backend.DeliverySend {
+			if err := op.checkComposerStatus(ctx, row, attempt); err != nil {
+				return out, err
+			}
+		}
 		proof := attempt.InputProof
 		switch {
 		case proof.State == inputdelivery.ManagedProofAccepted:
-			if out.Mode != backend.DeliverySend || proof.Event != "input_received" || proof.Sequence == 0 {
+			switch out.Mode {
+			case backend.DeliverySend:
+				if proof.Event != "input_received" {
+					return out, inputdelivery.ErrInvalid
+				}
+			case backend.DeliverySteer:
+				if proof.Event != "steering_added" || proof.TurnID != row.Request.TurnID {
+					return out, inputdelivery.ErrInvalid
+				}
+			case backend.DeliveryQueue:
+				if proof.Event != "future_turn_queued" || proof.TurnID != "" {
+					return out, inputdelivery.ErrInvalid
+				}
+			default:
+				return out, inputdelivery.ErrInvalid
+			}
+			if proof.Sequence == 0 {
 				return out, inputdelivery.ErrInvalid
 			}
 			out.State = backend.DeliverySent
@@ -431,6 +623,35 @@ func (op *snajpagentDurableSendRequest) status(ctx context.Context, row inputdel
 		return out, inputdelivery.ErrInvalid
 	}
 	return out, nil
+}
+
+// A GET may publish a saved receipt from a sealed predecessor. Keep the
+// live link check for mutations and for every row still bound to this owner.
+func (op *snajpagentDurableSendRequest) checkComposerStatus(ctx context.Context, row inputdelivery.ManagedIntake, attempt inputdelivery.ManagedAttempt) error {
+	lead := op.lead
+	dest := row.Destination
+	if op.readComposerContinuity == nil || dest.OwnerInstance == lead.custody.Owner.InstanceID {
+		_, err := snajpagentDurableComposerLink(lead, row, attempt)
+		return err
+	}
+	ref := lead.audience.handle.Conversation
+	if dest.Handle.Conversation != ref || dest.Handle.Generation != dest.OwnerInstance ||
+		dest.ReceiptID != lead.receipt.ReceiptID || dest.ReceiptSHA256 != lead.audience.receiptSHA256 ||
+		dest.DeletionEpoch != lead.audience.deletionEpoch || dest.BindingRevision != lead.originalBinding.Revision {
+		return inputdelivery.ErrConflict
+	}
+	detail, err := snajpagentSavedComposerIntake(ctx, op.store, row, attempt)
+	if err != nil {
+		return err
+	}
+	continuity, err := op.readComposerContinuity()
+	issuer := ownerlaunch.Owner{SessionID: attempt.Claim.SessionID, InstanceID: attempt.Claim.InstanceID,
+		BootID: detail.Boot, PID: detail.PID, StartTicks: detail.Start}
+	if err != nil || continuity.Owner != lead.custody.Owner ||
+		!snajpagentHistoricalDeliveryInterval(continuity, lead.originalBinding, ref, attempt, issuer) {
+		return inputdelivery.ErrConflict
+	}
+	return nil
 }
 
 // Landing already holds the same local Ready and publication guards as status.

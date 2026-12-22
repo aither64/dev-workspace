@@ -191,7 +191,13 @@ func (s archiveComposerScope) matches(row inputdelivery.ManagedAttempt) bool {
 	if proof.State == "" {
 		return row.Retired && !row.InputIssued
 	}
-	if row.Retired || !row.InputIssued || proof.RequestID != claim.RequestID || proof.TurnID != intent.TurnID || !archiveComposerProofDetail(proof.Detail) {
+	if row.Retired || !row.InputIssued || proof.RequestID != claim.RequestID || proof.TurnID != intent.TurnID {
+		return false
+	}
+	if snajpagentIssuedNonissue(row) {
+		return fields["queue"] == nil && (intent.ComposerAction == inputdelivery.ComposerEnqueue || intent.ComposerAction == inputdelivery.ComposerSteer)
+	}
+	if !snajpagentComposerProofDetail(proof.Detail) {
 		return false
 	}
 	if proof.State == inputdelivery.ManagedProofRefused {
@@ -263,7 +269,7 @@ func archiveComposerQueueMatches(raw json.RawMessage, seq uint64) bool {
 		target.Sequence > 0 && target.Sequence <= target.Text && target.Text <= seq
 }
 
-func archiveComposerProofDetail(raw json.RawMessage) bool {
+func snajpagentComposerProofDetail(raw json.RawMessage) bool {
 	if _, err := snajpagentReceiptFields(raw, []string{"diagnostic", "schema"}); err != nil {
 		return false
 	}

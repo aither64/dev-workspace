@@ -691,3 +691,63 @@ func TestManagedIntakeUnwrittenDirectRequeueAtomic(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedIntakeUnwrittenGatedRequeue(t *testing.T) {
+	for _, mode := range []ManagedIntakeMode{ManagedIntakeSend, ManagedIntakeSteer, ManagedIntakeQueue} {
+		t.Run(string(mode), func(t *testing.T) {
+			ctx := t.Context()
+			root, scope, store := newManagedIntakeFixture(t)
+			key, destination, request := intakeFixture(scope.Workspace, 1)
+			request.Mode = mode
+			switch mode {
+			case ManagedIntakeSend:
+				key.Member, destination.Handle.Conversation.Member = "implementer0", "implementer0"
+			case ManagedIntakeSteer:
+				request.TurnID = managedTurnID
+			}
+			queued, err := store.AdmitIntake(ctx, key, destination, request, intakeAllow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			issued := intakeAttemptFixture(queued, managedDirectNative)
+			if won, err := store.IssueIntake(ctx, queued, issued, managedAllow); err != nil || !won {
+				t.Fatalf("issue = %t, %v", won, err)
+			}
+			proof := ManagedInputProof{State: ManagedProofRefused, RequestID: issued.Claim.RequestID, TurnID: request.TurnID,
+				Detail: json.RawMessage(ManagedIntakeNonissueDetail)}
+			crossed := proof
+			crossed.RequestID = managedReportNative
+			if won, err := store.RequeueUnwrittenIntake(ctx, queued, issued, crossed, 900); won || !errors.Is(err, ErrInvalid) {
+				t.Fatalf("crossed proof = %t, %v", won, err)
+			}
+			if mode == ManagedIntakeSteer {
+				crossed = proof
+				crossed.TurnID = ""
+				if won, err := store.RequeueUnwrittenIntake(ctx, queued, issued, crossed, 900); won || !errors.Is(err, ErrInvalid) {
+					t.Fatalf("missing Steer turn = %t, %v", won, err)
+				}
+			}
+			if won, err := store.RequeueUnwrittenIntake(ctx, queued, issued, proof, 900); err != nil || !won {
+				t.Fatalf("cleanup = %t, %v", won, err)
+			}
+			if won, err := store.RequeueUnwrittenIntake(ctx, queued, issued, proof, 901); err != nil || won {
+				t.Fatalf("stale issuer rewrote the retry schedule: %t, %v", won, err)
+			}
+			cold, err := OpenProvisionedManaged(ctx, root, scope, testGate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cold.Close(context.Background())
+			row, err := cold.LoadIntake(ctx, key)
+			if err != nil || row.State != ManagedIntakeQueued || row.Key != key || row.Sequence != queued.Sequence ||
+				row.Attempt != 1 || !row.Head || row.NextAttemptMS != 900 || !reflect.DeepEqual(row.Request, queued.Request) {
+				t.Fatalf("reopen lost the original FIFO position: %v", err)
+			}
+			saved, err := cold.LoadIntakeAttempt(ctx, row)
+			issued.InputProof = proof
+			if err != nil || !reflect.DeepEqual(saved, issued) {
+				t.Fatalf("reopen lost the exact refusal: %v", err)
+			}
+		})
+	}
+}

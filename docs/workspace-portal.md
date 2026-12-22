@@ -772,19 +772,23 @@ has seen it in the queue. Codex supplies no enqueue timestamp. Reloading
 starts the displayed time over. The display follows the existing queue
 refresh and has no effect on delivery.
 
-When the portal supports automatic delivery, it saves plain messages to the
-Snajpagent lead as soon as you choose **Send**. Once the portal has accepted
-your message, you can close the tab. The portal forwards saved messages
-in order. If the portal restarts with delivery enabled, it continues sending
-queued messages. Use **Drop message** to withdraw a message before the portal
-starts forwarding it.
+When automatic delivery is enabled for the Snajpagent lead, the portal
+saves plain messages when you choose **Send**. Some sessions also support
+automatic delivery for **Steer now** and **Queue next**. **Steer now**
+targets only the turn you selected. **Queue next** asks Snajpagent to
+add the message to its queue.
 
-For earlier clients and other Snajpagent actions, the tab keeps a preview
-until the message appears in the conversation or under **Queued messages**.
-When delivery is uncertain, the tab checks the original receipt while the
-conversation is visible and access is current. This includes messages with
-attachments, queue edits and removals, and **Implement here**.
-**Check delivery**, where shown, checks the same receipt.
+Once the portal accepts a message, you can close the tab. The portal
+forwards saved messages in order and continues after a restart if
+automatic delivery is still enabled. To withdraw one message before
+the portal starts forwarding it, choose **Drop message** on that message.
+
+For actions without automatic delivery and for earlier clients, the tab
+keeps a preview until the message appears in the conversation or under
+**Queued messages**. When delivery is uncertain, the tab checks the
+original receipt while the conversation is visible and access is current.
+This includes messages with attachments, queue edits and removals, and
+**Implement here**. **Check delivery**, where shown, checks the same receipt.
 
 With tab-based delivery, a plain message waiting for the lead can stay in the
 same tab across a reload. The tab can use a fresh
