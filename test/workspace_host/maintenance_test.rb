@@ -344,6 +344,7 @@ class WorkspaceHostTest < Minitest::Test
         source_contract = DevWorkspaceHost::RUNTIME_CONTRACT.merge('livePackageSwitchPolicy' => source_policy)
         # The frozen helper predates automatic goals and retains three tools.
         source_contract.delete('codexAutomaticGoals')
+        source_contract.delete('sessionTasks')
         File.write(File.join(source, 'share/workspace-portal/runtime-contract.json'), JSON.generate(source_contract))
         host.extend(source_policy == 2 ? DevWorkspaceHost::LiveSwitchPolicyTwo : DevWorkspaceHost::LiveSwitchPolicyThree)
         assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))
@@ -361,7 +362,7 @@ class WorkspaceHostTest < Minitest::Test
         # already selected source's ordinary maintenance path before selection.
         contract = File.join(host.candidate, 'share/workspace-portal/runtime-contract.json')
         # Keep the optional goal tool absent to isolate the helper-epoch cutover.
-        current_contract = DevWorkspaceHost::RUNTIME_CONTRACT.reject { |key, _| key == 'codexAutomaticGoals' }
+        current_contract = DevWorkspaceHost::RUNTIME_CONTRACT.reject { |key, _| %w[codexAutomaticGoals sessionTasks].include?(key) }
         File.write(contract, JSON.generate(current_contract))
         prepared = host.send(:prepare_profile, ['--source', paths.fetch(:source)])
         assert_equal(native, prepared.fetch('candidateCodex'))

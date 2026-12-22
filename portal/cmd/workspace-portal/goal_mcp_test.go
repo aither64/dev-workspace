@@ -176,27 +176,7 @@ func testGoalMCPProductionAdmission(t *testing.T, unmarked bool) {
 		t.Fatal(err)
 	}
 	policyStore := userstate.GoalPolicyStore{Root: b.stateRoot, Workspace: b.workspace}
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	selected, err := filepath.EvalSymlinks(b.hostProfile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	child := filepath.Join(selected, "bin", "workspace-portal")
-	if err := os.Link(executable, child); err != nil {
-		data, readErr := os.ReadFile(executable)
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		if err := os.WriteFile(child, data, 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(b.stateRoot, "transition.lock"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	child := selectedMCPExecutable(t, b)
 	for _, tc := range []struct {
 		name, caller                                                string
 		enabled, pending, held, paused, success, creating, complete bool
@@ -257,4 +237,30 @@ func testGoalMCPProductionAdmission(t *testing.T, unmarked bool) {
 			}
 		})
 	}
+}
+
+func selectedMCPExecutable(t *testing.T, b teamMCPBinding) string {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := filepath.EvalSymlinks(b.hostProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(selected, "bin", "workspace-portal")
+	if err := os.Link(executable, child); err != nil {
+		data, readErr := os.ReadFile(executable)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if err := os.WriteFile(child, data, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(b.stateRoot, "transition.lock"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return child
 }

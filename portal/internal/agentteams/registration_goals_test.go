@@ -103,3 +103,27 @@ func TestRetainedGoalRegistrationUsesActualLaunchAndCompatibleProfile(t *testing
 		t.Fatal("accepted rewritten launch command")
 	}
 }
+
+func TestSessionTasksRegistration(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "share/workspace-portal/runtime-contract.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"workspaceReportingPolicy":4,"sessionTasks":1}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	next, err := (RegistrationPlan{}).WithWorkspaceReporting(root, "/state", "/workspace", "/profile")
+	argv := strings.Join(next.Argv, " ")
+	if err != nil || !strings.Contains(argv, `"monitor_operation","session_tasks"]`) || !strings.Contains(argv, `tools.session_tasks.approval_mode="approve"`) {
+		t.Fatal(argv, err)
+	}
+	for _, bad := range []string{`null`, `0`, `1.0`, `true`, `"1"`, `2`} {
+		if err := os.WriteFile(path, []byte(`{"workspaceReportingPolicy":4,"sessionTasks":`+bad+`}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := (RegistrationPlan{}).WithWorkspaceReporting(root, "/state", "/workspace", "/profile"); err == nil {
+			t.Fatalf("accepted sessionTasks %s", bad)
+		}
+	}
+}

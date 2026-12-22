@@ -47,6 +47,7 @@
   "piPreparationSchema": 3,
   "livePackageSwitchPolicy": 5,
   "workspaceReportingPolicy": 4,
+  "sessionTasks": 1,
   "monitorOperationStateSchema": 1,
   "monitorOperationPolicy": 1,
   "monitorObserverStateSchema": 1,

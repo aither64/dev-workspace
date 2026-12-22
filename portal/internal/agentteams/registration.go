@@ -81,16 +81,19 @@ func (plan RegistrationPlan) WithWorkspaceReporting(packageRoot, stateRoot, work
 			return RegistrationPlan{}, errors.New("reporting registration requires canonical absolute authorities")
 		}
 	}
-	goals := false
+	goals, tasks := false, false
 	contract, err := os.ReadFile(filepath.Join(packageRoot, "share/workspace-portal/runtime-contract.json"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) { return RegistrationPlan{}, err }
 	if err == nil {
 		if len(contract) > 64<<10 { return RegistrationPlan{}, errors.New("runtime contract exceeds bound") }
+		tasks, err = session.DecodeSessionTasks(contract)
+		if err != nil { return RegistrationPlan{}, err }
 		goals, err = session.DecodeCodexAutomaticGoals(contract)
 		if err != nil { return RegistrationPlan{}, err }
 	}
 	tools := []string{"report_to_lead", "session_communication", "monitor_operation"}
 	if goals { tools = append(tools, "maintain_goal") }
+	if tasks { tools = append(tools, "session_tasks") }
 	values := []struct {
 		key   string
 		value any
@@ -104,6 +107,7 @@ func (plan RegistrationPlan) WithWorkspaceReporting(packageRoot, stateRoot, work
 		{"tools.monitor_operation.approval_mode", "approve"},
 	}
 	if goals { values = append(values, struct{key string; value any}{"tools.maintain_goal.approval_mode", "approve"}) }
+	if tasks { values = append(values, struct{key string; value any}{"tools.session_tasks.approval_mode", "approve"}) }
 	for _, value := range values {
 		encoded, err := json.Marshal(value.value)
 		if err != nil {

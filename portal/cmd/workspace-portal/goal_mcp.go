@@ -78,45 +78,59 @@ func (b teamMCPBinding) maintainGoal(ctx context.Context, raw, meta json.RawMess
 	return teamMCPToolResult(string(data), false)
 }
 
-// The existing global transition and session runtime locks provide cross-process
-// serialization with browser Clear/Stop and other callbacks. No model-turn lock,
-// SH-to-EX upgrade, submission ledger or secondary goal store is involved.
-func (b teamMCPBinding) maintainGoalForCaller(ctx context.Context, thread string, request workspacecodex.GoalReconciliation) (workspacecodex.GoalReconciliationResult, error) {
+func (b teamMCPBinding) lockSelectedPackage(ctx context.Context) (*os.File, error) {
 	transition, err := os.OpenFile(filepath.Join(b.stateRoot, "transition.lock"), os.O_RDWR, 0)
 	if err != nil {
-		return workspacecodex.GoalReconciliationResult{}, err
+		return nil, err
 	}
-	defer transition.Close()
+	keep := false
+	defer func() {
+		if !keep {
+			transition.Close()
+		}
+	}()
 	for {
 		err = unix.Flock(int(transition.Fd()), unix.LOCK_SH|unix.LOCK_NB)
 		if err == nil {
 			break
 		}
 		if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) {
-			return workspacecodex.GoalReconciliationResult{}, err
+			return nil, err
 		}
 		select {
 		case <-ctx.Done():
-			return workspacecodex.GoalReconciliationResult{}, ctx.Err()
+			return nil, ctx.Err()
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	defer unix.Flock(int(transition.Fd()), unix.LOCK_UN)
 	profile, err := filepath.EvalSymlinks(b.hostProfile)
 	if err != nil {
-		return workspacecodex.GoalReconciliationResult{}, err
+		return nil, err
 	}
 	executable, err := os.Executable()
 	if err != nil {
-		return workspacecodex.GoalReconciliationResult{}, err
+		return nil, err
 	}
 	executable, err = filepath.EvalSymlinks(executable)
 	if err != nil || executable != filepath.Join(profile, "bin", "workspace-portal") {
-		return workspacecodex.GoalReconciliationResult{}, errors.New("goal tool package is no longer selected")
+		return nil, errors.New("tool package is no longer selected")
 	}
 	if err := maintenance.RequireAdmission(b.stateRoot, b.hostProfile, b.workspace); err != nil {
+		return nil, err
+	}
+	keep = true
+	return transition, nil
+}
+
+// The existing global transition and session runtime locks provide cross-process
+// serialization with browser Clear/Stop and other callbacks. No model-turn lock,
+// SH-to-EX upgrade, submission ledger or secondary goal store is involved.
+func (b teamMCPBinding) maintainGoalForCaller(ctx context.Context, thread string, request workspacecodex.GoalReconciliation) (workspacecodex.GoalReconciliationResult, error) {
+	transition, err := b.lockSelectedPackage(ctx)
+	if err != nil {
 		return workspacecodex.GoalReconciliationResult{}, err
 	}
+	defer transition.Close()
 	caller, err := communication.ResolveLead(b.workspace, thread, b.stateRoot)
 	if err != nil {
 		return workspacecodex.GoalReconciliationResult{}, err
