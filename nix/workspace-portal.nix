@@ -60,8 +60,8 @@ let
   previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
   servingReader = if portalServing == null then null else portalServing.historyReader or null;
   retainedReaderProof = {
-    revision = "1b467cd44f00581d993615a720e6689496513af6";
-    sha256 = "8948338875ff0822333c65b1e61a1d9f5ff79a45e07c395505e9f49ef02cd31f";
+    revision = "6e5946ded608756dd15f6cd114fc1e569aeeca00";
+    sha256 = "c070fab4a9904b983710f2832f376f86fdc83619d77f8ed355aae2b6c14a517b";
   };
   qualifiedRetainedReader = servingReader != null && servingReader.revision == retainedReaderProof.revision;
   primaryPackage = if portalServing == null then null else portalServing.primaryPackage or null;
@@ -72,8 +72,8 @@ let
     sha256 = "6924e59d074d2ebed099d1cebefb1ec69c923c5ecb2bcf39af362ac1e3dd0b3b";
   };
   viewerPrimaryReaderProof = {
-    revision = "461aad728cb06c3933ab6a3be6620228b1c7768b";
-    sha256 = "eb5c46e609676ae1692b04283ee591ade9f91e93b161ad382031c8b0e5b6e9e0";
+    revision = "4dff61b1f024810e52199f642c9423afde116e45";
+    sha256 = "39e9e319bacf2910fd96827c8c5c0a1bfc4d58c07117c78b292fde35e97118e5";
   };
   newPrimaryOwnWriter = (portalServing.useOwnWriter or false)
     && managedSessionPackage != null
