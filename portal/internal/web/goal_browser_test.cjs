@@ -378,8 +378,10 @@ test("thread replacement retires goals until explicit page reload restores the n
   const {mountGoalView, mountGoalPolicyView} = await viewModule, f = fixture(), p = policyFixture();
   const app = fs.readFileSync(path.join(__dirname, "static/app.js"), "utf8");
   let releaseGoal, goalSignal, releasePolicy, policyReads = 0, reloads = 0, writes = 0, imageResets = 0, receiptChecksCleared = 0;
+  let readingPositionCanceled = 0;
   const context = {goalPageInvalid: false, currentThreadId: "thread-1", piBackend: false, stopNotice: null,
     pauseCodexGoal() {},
+    codexReadingPosition: {cancel() { readingPositionCanceled++; }},
     piWorkflows: null, resetMode() {}, resetImageViewer() {imageResets++;}, requestInputDrafts: new Map(), promptStatuses: new Map(), answeredOffers: new Map(),
     clearCodexReceiptCheck() { receiptChecksCleared++; },
     pendingMessages: new Map(), transcriptHistory: null, piLiveEntries: [], historyError: "", historyFailure: null};
@@ -407,6 +409,7 @@ test("thread replacement retires goals until explicit page reload restores the n
   const replace = vm.runInNewContext(invalidate + "\n" + app.slice(renderStart, renderEnd) + "\n}; renderThread;", context);
   replace({threadId: "thread-2"});
   assert.equal(imageResets, 1);
+  assert.equal(readingPositionCanceled, 1);
   assert.equal(receiptChecksCleared, 1);
   assert.equal(context.currentThreadId, "thread-2"); assert(goalSignal.aborted);
   assert.equal(f.get("dialog").open, false); assert.equal(f.get("draft").value, "");

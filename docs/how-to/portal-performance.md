@@ -107,6 +107,14 @@ repeating History. A superseded response cannot grant Goal actions.
 Keep the post-reconnect read that supersedes a read started before the
 event stream opened.
 
+A recreated conversation document starts with the normal loading frame.
+A small, versioned position in the current browser history entry can
+restore a matching row or the tail before the first fresh History frame.
+It carries a digest of the landing binding and an opaque row identifier
+with its offset. Apply it only to the same selection and projection on
+the first authorized Newest. The page makes its ordinary read immediately
+and falls back to the cold viewport when the proof or row is missing.
+
 A verified protected lead return can refresh Room after a bare History
 503. Apply the separately verified Room page alongside the inert
 History window without using either for delivery reconciliation. Keep

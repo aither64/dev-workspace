@@ -1165,7 +1165,139 @@
     const top = container.getBoundingClientRect?.().top;
     return Number.isFinite(top) ? Array.from(rows).find(row => row.getBoundingClientRect?.().bottom > top) : null;
   };
-  const mountProtectedTranscriptViewport = ({page, browser, transcript, entries, queuePanel, newOutput, getView, current, onIntent}) => {
+  const readingPositionKey = "conversationReadingPosition";
+  const readingFilters = new Set(["all", "messages", "activity"]);
+  const readingProjections = new Set(["codex-page", "codex-legacy", "protected-page", "public-v1", "strict-v1"]);
+  const readingKinds = new Set(["userMessage", "agentMessage", "tool", "commandExecution", "fileChange", "mcpToolCall", "reasoning", "plan"]);
+  const readingID = value => typeof value === "string" && /^[A-Za-z0-9_:/.-]{1,128}$/.test(value);
+  const readingOffset = value => Number.isFinite(value) && Math.abs(value) <= 16_777_216;
+  const readingRowIdentity = (entry, projection) => {
+    if (!entry || !readingKinds.has(entry.kind) || entry.communication || !readingID(entry.itemId) ||
+        entry.turnStatus && !["completed", "interrupted", "failed"].includes(entry.turnStatus)) return null;
+    const turn = projection === "public-v1" ? "" : entry.turnId;
+    if (projection !== "public-v1" && !readingID(turn)) return null;
+    return [entry.kind, turn, entry.itemId];
+  };
+  const decodeReadingPosition = record => {
+    if (record?.version !== 1 || Object.keys(record).length !== 5 ||
+        typeof record.binding !== "string" || !/^[0-9a-f]{64}$/.test(record.binding) ||
+        !readingFilters.has(record.filter) || !readingProjections.has(record.projection)) return null;
+    const {version, binding, filter, projection, position} = record;
+    if (position?.tail === true && Object.keys(position).length === 1) {
+      return {version, binding, filter, projection, position: {tail: true}};
+    }
+    const row = position?.row;
+    if (!row || Object.keys(position).length !== 2 || !Array.isArray(row) || row.length !== 3 || !readingKinds.has(row[0]) ||
+        (record.projection === "public-v1" ? row[1] !== "" : !readingID(row[1])) ||
+        !readingID(row[2]) || !readingOffset(position.offset)) return null;
+    return {version, binding, filter, projection, position: {row: [...row], offset: position.offset}};
+  };
+  const matchReadingAnchor = (position, projection, newest, rows, visible) => {
+    if (!position?.row) return null;
+    const match = entry => {
+      const row = readingRowIdentity(entry, projection);
+      return row && row.every((part, index) => part === position.row[index]) && visible(entry);
+    };
+    if (newest.filter(match).length !== 1) return null;
+    const found = rows.filter(({entry}) => match(entry));
+    return found.length === 1 ? {key: found[0].key, offset: position.offset} : null;
+  };
+  const createEntryReadingPosition = browser => {
+    const currentEntry = () => browser.navigation?.currentEntry?.key || browser.location.href;
+    let entry = currentEntry(), url = browser.location.href, binding, digest = "", pending = null, sample, timer;
+    try { pending = decodeReadingPosition(browser.history.state?.[readingPositionKey]); } catch (_) {}
+    const sameEntry = () => entry === currentEntry() && url === browser.location.href;
+    const write = record => {
+      if (!sameEntry()) return;
+      try {
+        const previous = browser.history.state;
+        if (previous != null && (typeof previous !== "object" || Object.getPrototypeOf(previous) !== Object.prototype)) return;
+        const state = {...previous};
+        if (record) {
+          if (JSON.stringify(state[readingPositionKey]) === JSON.stringify(record)) return;
+          state[readingPositionKey] = record;
+        } else {
+          if (!(readingPositionKey in state)) return;
+          delete state[readingPositionKey];
+        }
+        browser.history.replaceState(state, "");
+      } catch (_) { /* A blocked browser history is an ordinary cold return. */ }
+    };
+    const abandon = () => {
+      clearTimeout(timer);
+      sample = undefined;
+      pending = null;
+    };
+    const cancel = () => { abandon(); write(null); };
+    const flush = () => {
+      clearTimeout(timer);
+      if (sample === undefined || !digest || !sameEntry()) return;
+      const checkpoint = sample && {version: 1, binding: digest, ...sample};
+      sample = undefined;
+      write(checkpoint);
+    };
+    browser.navigation?.addEventListener("navigate", event => {
+      if (event.navigationType !== "replace") flush();
+    });
+    return {
+      bind(next) {
+        const same = sameEntry();
+        if (same && next === binding) return;
+        if (!same || binding !== undefined) {
+          if (same) cancel();
+          else abandon();
+        }
+        entry = currentEntry();
+        url = browser.location.href;
+        binding = next;
+        digest = "";
+        if (!next) return;
+        const startedAt = entry;
+        void sha256Hex(next).then(value => {
+          if (binding === next && entry === startedAt && sameEntry()) digest = value;
+        }).catch(() => {});
+      },
+      abortRestore() {
+        if (pending) cancel();
+      },
+      cancel,
+      note(filter, projection, position) {
+        if (pending || !binding || !sameEntry()) return;
+        sample = position && readingFilters.has(filter) && readingProjections.has(projection) ?
+          {filter, projection, position} : null;
+        clearTimeout(timer);
+        timer = setTimeout(flush, 150);
+      },
+      flush,
+      take(filter, projection) {
+        const saved = pending;
+        if (!saved) return null;
+        pending = null;
+        write(null);
+        return sameEntry() && digest && saved.binding === digest && saved.filter === filter &&
+          saved.projection === projection ? saved.position : null;
+      },
+    };
+  };
+  const firstReadablePosition = (container, children, identify) => {
+    const bounds = container.getBoundingClientRect();
+    let start = 0, end = children.length;
+    // The History rows are ordered in normal flow. Skip the offscreen prefix.
+    while (start < end) {
+      const middle = Math.floor((start + end) / 2);
+      if (children[middle].getBoundingClientRect().bottom <= bounds.top) start = middle + 1;
+      else end = middle;
+    }
+    for (let i = start; i < children.length; i++) {
+      const node = children[i], rect = node.getBoundingClientRect();
+      if (rect.top >= bounds.bottom) break;
+      const row = identify(node), offset = rect.top - bounds.top;
+      if (row && readingOffset(offset)) return {row, offset};
+    }
+    return null;
+  };
+  const mountProtectedTranscriptViewport = ({page, browser, transcript, entries, queuePanel, newOutput, getView, current, onIntent,
+    readingRow, noteReadingPosition, abortReadingRestore}) => {
     let inputUntil = 0, touchY = null, scrollbar = null;
     const active = () => current() && transcript.clientHeight > 0;
     const resetInput = () => { inputUntil = 0; touchY = null; scrollbar = null; };
@@ -1174,15 +1306,22 @@
       const view = getView();
       view.top = transcript.scrollTop;
       view.anchors = [];
-      if (view.follows) return;
+      if (view.follows) { noteReadingPosition?.({tail: true}); return; }
       const bounds = transcript.getBoundingClientRect();
+      let readingAnchor = null;
       for (const row of entries.children) {
         const key = row.dataset.transcriptEntryKey;
         if (!key) continue;
         const rect = row.getBoundingClientRect();
         if (rect.top >= bounds.bottom) break;
-        if (rect.bottom > bounds.top) view.anchors.push({key, offset: rect.top - bounds.top});
+        if (rect.bottom > bounds.top) {
+          const offset = rect.top - bounds.top;
+          view.anchors.push({key, offset});
+          const identity = !readingAnchor && readingRow?.(row);
+          if (identity && readingOffset(offset)) readingAnchor = {row: identity, offset};
+        }
       }
+      noteReadingPosition?.(readingAnchor);
     };
     const position = top => {
       if (!active()) return;
@@ -1195,7 +1334,7 @@
     const restore = () => {
       if (!active()) return;
       const view = getView();
-      if (view.follows) { follow(); return; }
+      if (view.follows) { follow(); noteReadingPosition?.({tail: true}); return; }
       if (view.anchors?.length) {
         const rows = new Map([...entries.children].map(row => [row.dataset.transcriptEntryKey, row]));
         for (const {key, offset} of view.anchors) {
@@ -1219,6 +1358,7 @@
     };
     const beginInput = upward => {
       if (!active()) return;
+      abortReadingRestore?.();
       inputUntil = Date.now() + 800;
       if (upward && getView().follows) pauseFollowing();
     };
@@ -1246,7 +1386,10 @@
       if (!active() || !["mouse", "pen"].includes(event.pointerType) || transcript.scrollHeight <= transcript.clientHeight) return;
       const bounds = transcript.getBoundingClientRect();
       if (event.clientX >= bounds.right - 22 && event.clientX <= bounds.right &&
-          event.clientY >= bounds.top && event.clientY <= bounds.bottom) scrollbar = event.pointerId;
+          event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
+        abortReadingRestore?.();
+        scrollbar = event.pointerId;
+      }
     }, true);
     browser.addEventListener("pointerup", event => {
       if (event.pointerId === scrollbar) { scrollbar = null; beginInput(false); }
@@ -1269,8 +1412,10 @@
     newOutput?.addEventListener("click", () => {
       if (!active()) return;
       resetInput();
+      abortReadingRestore?.();
       Object.assign(getView(), {follows: true, unread: false, anchors: []});
       follow();
+      noteReadingPosition?.({tail: true});
       onIntent();
     });
     if (browser.ResizeObserver) {
@@ -4110,7 +4255,7 @@
     return positionSidebarMenu;
   };
 
-  const mountSessionRail = (page, browser) => {
+  const mountSessionRail = (page, browser, beforeNavigate) => {
     const sessionTabBar = page.querySelector?.('[aria-label="Session sections"]');
     if (!sessionTabBar) return {sessionTabs: [], sessionPanels: [], defaultSessionTab: "", activateSessionTab: () => {}, activateResourceHash: () => false};
     const sessionTabs = Array.from(sessionTabBar?.children || []).filter((element) => (
@@ -4147,7 +4292,10 @@
     resourceTabs.forEach((tab, index) => {
       tab.addEventListener("click", () => {
         const oldURL = browser.location.href, hash = `#${tab.dataset.resourceTab}`;
-        if (browser.location.hash !== hash) browser.history.pushState(null, "", hash);
+        if (browser.location.hash !== hash) {
+          beforeNavigate?.();
+          browser.history.pushState(null, "", hash);
+        }
         browser.dispatchEvent(new browser.HashChangeEvent("hashchange", {oldURL, newURL: browser.location.href}));
       });
       tab.addEventListener("keydown", event => {
@@ -4161,7 +4309,9 @@
     const activateResourceHash = () => activateResourceTab(browser.location.hash.slice(1) ||
       new URLSearchParams(browser.location.search).get("tab"));
     sessionTabs.forEach((tab, index) => {
-      tab.addEventListener("click", () => {
+      tab.addEventListener("click", event => {
+        if (!event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey &&
+            !event.shiftKey && !event.altKey && tab.href !== browser.location.href) beforeNavigate?.();
         if (tab.dataset.sessionTab === "resources" && activateResourceTab("resources")) return;
         activateSessionTab(tab.dataset.sessionTab);
       });
@@ -4173,7 +4323,10 @@
         event.preventDefault();
         // Native fragment navigation can move focus away after the key handler.
         const oldURL = browser.location.href;
-        if (oldURL !== sessionTabs[next].href) browser.history.pushState(null, "", sessionTabs[next].href);
+        if (oldURL !== sessionTabs[next].href) {
+          beforeNavigate?.();
+          browser.history.pushState(null, "", sessionTabs[next].href);
+        }
         browser.dispatchEvent(new browser.HashChangeEvent("hashchange", {oldURL, newURL: browser.location.href}));
         sessionTabs[next].focus();
       });
@@ -5918,7 +6071,7 @@
       return requested.length === 0 ? "lead" : requested.length === 1 ? requested[0] : "";
     };
     if (memberSelect) memberSelect.closest("label").hidden = !memberScopes.size;
-    let member = null, memberFrontier = "";
+    let member = null, memberFrontier = "", readingPosition = null;
     let retired = false, recovering = false, goalView = null, protectedSettings = null;
     let bindingFence = new AbortController();
     const scopedTransport = send => async (path, options = {}) => {
@@ -6234,6 +6387,7 @@
         return;
       }
       retired = true;
+      readingPosition?.cancel();
       seatPaint.clear();
       discardReturningSeat();
       if (memberSelect) memberSelect.disabled = true;
@@ -6895,13 +7049,36 @@
     const visible = (entry, name = filter) => member && entry.kind === "teamMessage" ?
       name === "all" || name === "messages" : transcriptEntryVisible(entry, name);
     const activeView = () => views.get(filter) || allView;
+    readingPosition = transcript ? createEntryReadingPosition(browser) : null;
+    let readingProjection = "";
+    const protectedReadingBinding = () => {
+      const address = member?.address ?? "lead";
+      const proof = page.querySelector(bindingMeta);
+      const roster = teamPanel?.dataset.protectedRoster;
+      if (retired || !boundScope() || !scopeToken(identity) || proof?.content !== identity ||
+          proof.dataset.scope !== scope || !scopeToken(scope) || address !== requestedMember() ||
+          (!member && leadLandingRejected) || (teamPanel && (!teamScope || !roster || teamPanel.dataset.protectedTeam !== teamScope))) return "";
+      if (member && (!scopeToken(member.scope) || memberScopes.get(address) !== member.scope ||
+          [...(memberSelect?.options || [])].find(option => option.value === address)?.dataset.memberScope !== member.scope)) return "";
+      return JSON.stringify([browser.location.origin, slug, backend, body.dataset.sessionObservation,
+        body.dataset.lifecycle, body.dataset.lifecycleTargetId, body.dataset.archived, identity, scope, teamScope, roster, address, member?.scope]);
+    };
+    const mountedRows = new WeakMap();
     const updateOutput = () => { if (newOutput) newOutput.hidden = !activeView().unread; };
     const viewport = transcript && mountProtectedTranscriptViewport({
       page, browser, transcript, entries, queuePanel: page.getElementById("queue-panel"), newOutput,
       getView: activeView, current: () => historyVisible && currentHistoryScope() && !historyLost,
       onIntent: updateOutput,
+      readingRow: node => {
+        const row = mountedRows.get(node);
+        return row?.source === "history" && row.entry !== workingCaption?.entry &&
+          !workingToolRows.some(({entry}) => entry === row.entry) ? readingRowIdentity(row.entry, readingProjection) : null;
+      },
+      noteReadingPosition: position => {
+        if (renderedPage && !historyStale && !historyLost) readingPosition.note(filter, readingProjection, position);
+      },
+      abortReadingRestore: () => readingPosition.abortRestore(),
     });
-    const mountedRows = new WeakMap();
     const contentWithoutTimestamp = ({timestamp, timestampApproximate, ...content}) => JSON.stringify(content);
     const renderRows = (changed, reset, roomOnly = false) => {
       if (historyStale && !roomOnly) return;
@@ -7031,6 +7208,7 @@
     };
     const selectFilter = button => {
       if (historyStale || button.dataset.transcriptFilter === filter) return;
+      readingPosition?.cancel();
       viewport?.captureScroll();
       viewport?.resetInput();
       filter = button.dataset.transcriptFilter;
@@ -7344,8 +7522,18 @@
         composer?.observeNewest([...result.entries, ...tools, ...captions]);
       }
       renderRows(changed, reset || replacing);
+      let restoredReadingPosition = false;
       if (kind === "newest") {
         renderedPage = true;
+        readingProjection = result[protectedHistoryProjection] || "protected-page";
+        readingPosition?.bind(protectedReadingBinding());
+        const saved = readingPosition?.take(filter, readingProjection);
+        const point = matchReadingAnchor(saved, readingProjection, result.entries, history.rows, visible);
+        if (point || saved?.tail) {
+          restoredReadingPosition = true;
+          Object.assign(activeView(), {follows: !point, unread: false, anchors: point ? [point] : []});
+          viewport?.resetInput();
+        }
         if (restoreScroll) {
           if (forkOpen && wholeFork) forkOpen.disabled = false;
           viewport?.resetInput();
@@ -7390,6 +7578,7 @@
       renderHistoryControls();
       viewport?.restore();
       updateOutput();
+      return restoredReadingPosition;
     };
     const pageCursor = kind => kind === "older" ? history.olderCursor : history.repairCursor;
     const readEarlier = async kind => {
@@ -7646,6 +7835,7 @@
             provedLeadLanding = sendBinding?.scope === scope;
             if (provedLeadLanding) deliveryAdmission = sendBinding.deliveryAdmission;
             if (leadLandingRejected) {
+              readingPosition?.cancel();
               seatPaint.clear();
               if (returningSeat) {
                 invalidateRoomBinding();
@@ -7671,6 +7861,7 @@
               requestedMember() !== (member?.address ?? "lead")) return null;
           const denied = [401, 403, 404].includes(error.status);
           const changed = error === changedHistory || error.code === "transcript_reset_required";
+          if (denied || changed) readingPosition?.cancel();
           const unavailable = error.status === 503 && !error[protectedHistoryRetry];
           const transient = historyTransportLost(error) || unavailable;
           if (transient && canCheckHistoryBinding()) {
@@ -7720,16 +7911,19 @@
           return;
         }
         if (!reply.result) return;
+        let restoredReadingPosition;
         try {
-          applyPage(reply.result, isCurrent, "newest", undefined, reply.passiveDelivery);
+          restoredReadingPosition = applyPage(reply.result, isCurrent, "newest", undefined, reply.passiveDelivery);
           if (!reply.countRefresh) void updateRoom();
         } catch (error) {
+          readingPosition?.cancel();
           loseHistory(true, reply.passiveDelivery);
           throw error;
         }
         if (isCurrent() && deliveryRefresh === reply.deliveryRefresh) deliveryRefresh = null;
         if (historyLost && isCurrent() && currentScope() && !retired) {
           historyLost = false;
+          if (restoredReadingPosition) viewport?.restore();
           composer?.update(!reply.passiveDelivery);
           ircLookup?.refresh();
           // The sync lane may already have completed a fenced cycle internally.
@@ -8025,7 +8219,7 @@
       clearNavigation = navigation.clear;
       refreshRepositories = navigation.refresh;
     }
-    const rail = mountSessionRail(page, browser);
+    const rail = mountSessionRail(page, browser, readingPosition?.flush);
     const tabs = rail.sessionTabs.map(tab => tab.dataset.sessionTab);
     const activateSettingsHash = mountSettingsTabs(page, browser);
     function openMember(address, memberScope) {
@@ -8034,7 +8228,10 @@
       target.search = "";
       if (address !== "lead") target.searchParams.set("member", address);
       target.hash = "codex";
-      if (target.href !== browser.location.href) browser.history.pushState(null, "", target.href);
+      if (target.href !== browser.location.href) {
+        readingPosition?.flush();
+        browser.history.pushState(null, "", target.href);
+      }
       selectSection();
     }
     const selectMember = () => {
@@ -8086,6 +8283,7 @@
     memberSelect?.addEventListener("change", () => openMember(memberSelect.value, memberScopes.get(memberSelect.value)));
     const selectSection = () => {
       const changed = selectMember();
+      readingPosition?.bind(protectedReadingBinding());
       if (!rail.activateResourceHash()) {
         rail.activateSessionTab(activateSettingsHash() ? "settings" :
           sessionTabFromLocation(browser.location, tabs, rail.defaultSessionTab));
@@ -8100,6 +8298,7 @@
     selectSection();
     if (!tabs.length) observeLead();
     const observeVisibility = () => {
+      if (page.hidden || !inPage) readingPosition?.flush();
       observeLead();
       if (!currentScope()) {
         protectedSettings?.suspend(!boundScope());
@@ -8810,7 +9009,7 @@
       storeQueueAttempt, storeRequestInputDraft, storeSendAttempt,
       captureTranscriptDisclosureState, captureTranscriptViewState, hasTranscriptPagingHelpers,
       legacyTranscriptEntryKey, legacyTranscriptChanges, piTranscriptEntryKey, splitPiTranscriptEntries,
-      refreshLegacyTranscriptView,
+      refreshLegacyTranscriptView, createEntryReadingPosition, decodeReadingPosition, matchReadingAnchor,
       cleanupCompletedDeleteStorage,
       encodeQuestionAnswer,
       createReadScope, createTimingClock, projectActivityDisplay, createActivityPresentation, activityAge, activityPresentation, fileChangeDiffs, formatElapsed, queueWaitPresentation, indexStatusFreshForPage,
@@ -9057,6 +9256,18 @@
   client.isCurrentConversation = () => !piBackend || piPageScope.current();
 
   let currentThreadId = body.dataset.threadId || "";
+  const codexReadingPosition = codexBackend && document.getElementById("transcript") ?
+    createEntryReadingPosition(window) : null;
+  const codexReadingBinding = () => {
+    const {sessionObservation, rootThreadId, lifecycle, lifecycleTargetId, archived} = body.dataset;
+    const requested = new URLSearchParams(location.search).getAll("member");
+    if (!sessionObservation || !rootThreadId || !currentThreadId || !conversationID || requested.length > 1 ||
+        (requested[0] || "lead") !== (selectedMember || "lead")) return "";
+    return JSON.stringify([location.origin, slug, "codex", lifecycle, lifecycleTargetId, archived,
+      selectedMember || "lead", sessionObservation, rootThreadId, conversationID, currentThreadId]);
+  };
+  codexReadingPosition?.bind(codexReadingBinding());
+  let codexReadingProjection = "";
   const goalBinding = () => JSON.stringify([body.dataset.session, body.dataset.sessionObservation,
     body.dataset.conversationId, body.dataset.conversationScope, body.dataset.selectedMember, currentThreadId,
     ...(codexBackend ? [body.dataset.sessionBackend, body.dataset.rootThreadId, body.dataset.lifecycleTargetId,
@@ -11550,7 +11761,7 @@
   restoreManagedCreationDrafts();
   if (document.querySelector("[data-model-select]")) loadModels();
 
-  const {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab, activateResourceHash} = mountSessionRail(document, window);
+  const {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab, activateResourceHash} = mountSessionRail(document, window, codexReadingPosition?.flush);
   const activateSettingsHash = mountSettingsTabs(document, window);
   const activateSessionHash = () => {
     if (activateResourceHash()) return;
@@ -11662,6 +11873,7 @@
   }
   document.getElementById("codex-member")?.addEventListener("change", (event) => {
     resetImageViewer();
+    codexReadingPosition?.flush();
     const target = new URL(location.href);
     const member = event.target.value;
     if (member === "lead") target.searchParams.delete("member");
@@ -12206,6 +12418,7 @@
       const payload = await client.details({signal: read.signal});
       if (!currentDetails() || read.signal.aborted) return;
       if (payload.observationIdentity && payload.observationIdentity !== body.dataset.sessionObservation) {
+        codexReadingPosition?.cancel();
         invalidateGoalPage();
         throw new Error("Session identity changed. Reload the session.");
       }
@@ -12234,6 +12447,7 @@
         const membersKnown = Array.isArray(payload.readyMembers);
         if (selectedMember && membersKnown && !payload.readyMembers.includes(selectedMember)) {
           setCodexMemberReady(false);
+          codexReadingPosition?.cancel();
           const target = new URL(location.href);
           target.searchParams.delete("member");
           target.hash = "codex";
@@ -12336,6 +12550,7 @@
     }
   };
   const suspendPageReads = (leaving = false) => {
+    codexReadingPosition?.flush();
     dispatchReadReady = false;
     setCodexMemberReady(false);
     pauseCodexGoal();
@@ -12954,7 +13169,18 @@
     if (view.unread && transcriptReadable() && shouldFollowTranscript(transcript)) view.unread = false;
     if (newOutput) newOutput.hidden = !view.unread;
   };
+  const noteCodexReadingPosition = view => {
+    if (!codexReadingPosition || !codexReadingProjection || !transcriptInitialized || !conversationSectionActive || !transcriptReadable()) return;
+    const position = view.follow ? {tail: true} : firstReadablePosition(transcript, transcriptEntriesRoot.children,
+      node => {
+        const entry = transcriptNodeEntries.get(node);
+        if (latestThreadPayload?.status === "active" && entry?.turnId === latestThreadPayload.latestTurnId) return null;
+        return readingRowIdentity(entry, codexReadingProjection);
+      });
+    codexReadingPosition.note(transcriptFilter, codexReadingProjection, position);
+  };
   const followTranscript = () => {
+    codexReadingPosition?.abortRestore();
     resetHistoryNavigation();
     const view = transcriptViews.get(transcriptFilter);
     view.follow = true;
@@ -12963,9 +13189,11 @@
     if (transcriptScrollTimer !== null) clearTimeout(transcriptScrollTimer);
     transcript.scrollTop = transcript.scrollHeight;
     scrollbarLastTop = historyScrollTop();
+    noteCodexReadingPosition(view);
     updateNewOutput();
   };
   const beginTranscriptScroll = (pause = false) => {
+    codexReadingPosition?.abortRestore();
     transcriptUserScroll = true;
     if (pause) transcriptViews.get(transcriptFilter).follow = false;
     if (transcriptScrollTimer !== null) clearTimeout(transcriptScrollTimer);
@@ -13002,6 +13230,7 @@
       event.clientX >= bounds.right - 22 && event.clientX <= bounds.right &&
       event.clientY >= bounds.top && event.clientY <= bounds.bottom &&
       transcript.scrollHeight > transcript.clientHeight ? event.pointerId : null;
+    if (scrollbarPointer !== null) codexReadingPosition?.abortRestore();
     scrollbarLastTop = historyScrollTop();
     scrollbarFresh = scrollbarPointer !== null && Boolean(canReadOlderHistory());
   }, true);
@@ -13035,6 +13264,7 @@
     view.follow = transcriptFollowOnScroll(view.follow, transcript, transcriptUserScroll || transcriptPointerDown);
     view.scrollTop = transcript.scrollTop;
     view.initialized = true;
+    if (transcriptUserScroll || transcriptPointerDown || upwardScrollbarDrag) noteCodexReadingPosition(view);
     updateNewOutput();
     if (upwardScrollbarDrag && position <= 200 && canReadOlderHistory()) {
       clearHistoryInput();
@@ -13055,6 +13285,7 @@
   document.addEventListener("session-section-change", (event) => {
     const wasActive = conversationSectionActive;
     conversationSectionActive = event.detail === "codex";
+    codexReadingPosition?.bind(codexReadingBinding());
     if (!conversationSectionActive) return;
     if (!wasActive) scheduleRefresh(0);
     if (!transcriptReadable()) return;
@@ -13345,7 +13576,7 @@
     }
   };
 
-  const patchTranscriptEntries = (rows, changed, {follow = false, prepend = false} = {}) => {
+  const patchTranscriptEntries = (rows, changed, {follow = false, prepend = false, readingAnchor = null} = {}) => {
     rows = displayedTranscriptRows(rows);
     changed = new Set([...changed, ...rows.filter(row => row.entry.kind === "sessionMessage" || row.entry.piPlanId || piBackend && piLiveEntries.includes(row.entry)).map(row => row.key)]);
     resetHistoryNavigation();
@@ -13353,7 +13584,7 @@
       .map((node) => [node.dataset.transcriptEntryKey, node]));
     const oldDates = new Map([...transcriptEntriesRoot.children].filter((node) => node.dataset.transcriptDateKey)
       .map((node) => [node.dataset.transcriptDateKey, node]));
-    const anchor = !follow ? firstVisibleTranscriptRow(transcript, transcriptEntriesRoot.children) : null;
+    const anchor = !follow && !readingAnchor ? firstVisibleTranscriptRow(transcript, transcriptEntriesRoot.children) : null;
     const anchorTop = anchor?.getBoundingClientRect().top;
     const anchorKey = anchor?.dataset.transcriptEntryKey;
     const anchorDateKey = anchor?.dataset.transcriptDateKey;
@@ -13407,7 +13638,10 @@
     const currentAnchor = anchor?.isConnected ? anchor : desired.find((node) =>
       (anchorKey && node.dataset.transcriptEntryKey === anchorKey) ||
       (anchorDateKey && node.dataset.transcriptDateKey === anchorDateKey));
-    if (follow) transcript.scrollTop = transcript.scrollHeight;
+    const readingRow = readingAnchor && desired.find(node => node.dataset.transcriptEntryKey === readingAnchor.key);
+    if (readingRow) {
+      transcript.scrollTop += readingRow.getBoundingClientRect().top - transcript.getBoundingClientRect().top - readingAnchor.offset;
+    } else if (follow) transcript.scrollTop = transcript.scrollHeight;
     else if (currentAnchor && Number.isFinite(anchorTop)) {
       transcript.scrollTop += currentAnchor.getBoundingClientRect().top - anchorTop;
     } else if (prepend) transcript.scrollTop = previousTop + Math.max(0, transcript.scrollHeight - previousHeight);
@@ -13462,6 +13696,7 @@
     button.addEventListener("click", () => {
       const nextFilter = button.dataset.transcriptFilter;
       if (!transcriptViews.has(nextFilter) || nextFilter === transcriptFilter) return;
+      codexReadingPosition?.cancel();
       resetHistoryNavigation();
       saveTranscriptView();
       transcriptFilter = nextFilter;
@@ -13478,6 +13713,7 @@
       view.scrollTop = transcript.scrollTop;
       scrollbarLastTop = historyScrollTop();
       view.initialized = true;
+      noteCodexReadingPosition(view);
       updateNewOutput();
     });
   });
@@ -13531,6 +13767,7 @@
     if (piBackend && !composerReady && kind !== "newest") return;
     const threadChanged = Boolean(currentThreadId && currentThreadId !== payload.threadId);
     if (threadChanged) {
+      codexReadingPosition?.cancel();
       clearCodexReceiptCheck();
       if (stopNotice && stopNotice.threadId !== payload.threadId) {
         stopNotice = null;
@@ -13560,7 +13797,7 @@
     const historyPayload = piBackend ? {...payload, entries: projected.entries} : payload;
     transcriptTimestamps.observe(historyPayload);
     const view = transcriptViews.get(transcriptFilter);
-    const follow = transcriptReadable() && (!transcriptInitialized || threadChanged || kind === "newest" && view.follow);
+    let follow = transcriptReadable() && (!transcriptInitialized || threadChanged || kind === "newest" && view.follow);
     saveTranscriptView();
     const previousEntries = [...transcriptEntries, ...piLiveEntries];
     const update = transcriptHistory ? (kind === "older" ? transcriptHistory.applyOlder(historyPayload) :
@@ -13583,7 +13820,19 @@
         content: (entry, index, entries, disclosures) => transcriptVisibleContent(appendMessage(entry, index, entries, disclosures, true)),
       });
     }
-    if (transcriptHistory) patchTranscriptEntries(transcriptHistory.rows, update.changed, {follow, prepend: kind !== "newest"});
+    let readingAnchor = null;
+    if (codexReadingPosition && kind === "newest") {
+      codexReadingProjection = payload.legacy ? "codex-legacy" : "codex-page";
+      codexReadingPosition.bind(codexReadingBinding());
+      const saved = codexReadingPosition.take(transcriptFilter, codexReadingProjection);
+      if (transcriptHistory && saved && conversationSectionActive && transcriptReadable()) {
+        readingAnchor = matchReadingAnchor(saved, codexReadingProjection, payload.entries, transcriptHistory.rows, entry =>
+          transcriptEntryVisible(entry, transcriptFilter) &&
+          !(payload.status === "active" && entry.turnId === payload.latestTurnId));
+        if (readingAnchor || saved.tail) view.follow = follow = !readingAnchor;
+      }
+    }
+    if (transcriptHistory) patchTranscriptEntries(transcriptHistory.rows, update.changed, {follow, prepend: kind !== "newest", readingAnchor});
     else {
       refreshLegacyTranscriptView(transcript, view, follow, (disclosures) =>
         renderTranscriptEntries(transcriptEntries, disclosures), transcriptEntriesRoot);
@@ -13660,6 +13909,7 @@
       } else metadataRetryDelay = refreshPolicy.retryInitialMs;
     }
     transcriptInitialized = true;
+    noteCodexReadingPosition(view);
     observePageReceipts(transcriptEntries, currentThreadId);
     renderMessageReceipts();
     renderHistoryControls();
@@ -16026,7 +16276,10 @@
       // transcript item changed. Unsupported pages perform no goal reads.
       if (codexBackend) {
         const codexGoal = observeCodexGoal(signal);
-        return reading.then(payload => ({...payload, settingsGeneration, codexGoal}));
+        return reading.then(payload => ({...payload, settingsGeneration, codexGoal}), error => {
+          if (!signal.aborted && error.code === "transcript_reset_required") codexReadingPosition?.cancel();
+          throw error;
+        });
       }
       const goalEpoch = goalView?.capture?.();
       const goalReading = goalView ? Promise.resolve().then(() => client.goal({signal})).then(
@@ -16105,6 +16358,10 @@
       if (codexBackend && (streamRecovery || state.error || state.httpStatus || state.status === "offline")) pauseCodexGoal();
       if (codexBackend && (state.error || state.httpStatus || ["offline", "reconnecting"].includes(state.status))) {
         dispatchReadReady = false;
+        if ([401, 403, 404].includes(state.httpStatus)) {
+          codexReadingProjection = "";
+          codexReadingPosition?.cancel();
+        }
         resetCodexRecovery(state.httpStatus);
       }
       if (piBackend && (state.error || state.httpStatus)) { piIdleRevision = piDeliveryRevision = null; updateMessageActions(); }

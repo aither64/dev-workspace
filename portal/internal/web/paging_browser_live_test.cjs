@@ -7610,6 +7610,13 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   assert.deepEqual(refusedCalls, [refusedCalls[0], ...Array(3).fill({...refusedCalls[0], retry: true})]);
   assert.equal(refusedCalls[0].retry, false);
 
+  const sendsBeforeSeatReturn = calls.length;
+  await picker.selectOption("lead");
+  await expect(editor).toHaveValue("Lead draft");
+  await picker.selectOption("implementer0");
+  await expect(editor).toHaveValue("A newer member draft");
+  assert.equal(calls.length, sendsBeforeSeatReturn);
+
   await page.goto(`${baseURL}/${slug}/?member-send-only=1`);
   await expect(editor).toBeHidden();
   await expect(page.locator("#interrupt")).toBeVisible();
