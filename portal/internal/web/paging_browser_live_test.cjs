@@ -6056,6 +6056,10 @@ async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
     memberCursor = "reading-expired";
     await picker.selectOption("implementer0");
     await expect(peer).toBeVisible();
+    // Warm rows can be visible before the live page restores its position.
+    await expect(log).not.toHaveAttribute("inert", "");
+    await expect(older).toBeVisible();
+    await expect(older).toBeEnabled();
     const beforeExpiry = await moveReadingRow(peer);
     const expiry = page.waitForResponse(item => item.url().includes("cursor=reading-expired") && item.status() === 409);
     await older.click();
