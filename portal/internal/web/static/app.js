@@ -519,7 +519,28 @@
   };
   // This tab owns dispatch order; the existing send/queue records still own
   // retry identity. Persist uncertainty before HTTP so reload never replays it.
-  const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, recoveryCondition, reconcile = entry => entry, backend = "codex", limit = 20, promote, validateWaiting, selectWaitingIndex, bindWaiting = entry => entry}) => {
+  const readMessageDispatchOrder = (storage, key, backend, limit, promote, validateWaiting) => {
+    const savedOrder = storage.getItem(key);
+    let entries = [];
+    if (promote ? savedOrder !== null : savedOrder) {
+      const record = JSON.parse(savedOrder);
+      if (record.schema !== 1 || !Array.isArray(record.entries) || record.entries.length > limit ||
+          record.entries.some(entry => !entry || typeof entry.id !== "string" || typeof entry.message !== "string" ||
+            !["send", "queue"].includes(entry.action) || !["waiting", "unknown", "unsent", "failed"].includes(entry.state) ||
+            !Array.isArray(entry.attachmentIds) || entry.attachmentIds.some(id => typeof id !== "string")) ||
+          new Set(record.entries.map(entry => entry.id)).size !== record.entries.length) throw new Error("Invalid saved message order");
+      if (validateWaiting && record.entries.some(entry => !validateWaiting(entry))) throw new Error("Invalid saved message order");
+      const owners = promote ? record.waitingOwners : undefined;
+      if (owners !== undefined && (!owners || Array.isArray(owners) || typeof owners !== "object" ||
+          Object.entries(owners).some(([id, owner]) => !record.entries.some(entry => entry.id === id) ||
+            typeof owner !== "string" || !/^[0-9a-f]{64}$/.test(owner)))) throw new Error("Invalid saved message owners");
+      entries = record.entries.map(entry => backend === "pi" && isTerminalPiSend(entry) ? {...entry, state: "failed"} :
+        owners && Object.hasOwn(owners, entry.id) ? {...entry, [protectedWaitingOwner]: owners[entry.id]} : entry);
+    }
+    return {savedOrder, entries};
+  };
+
+  const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, recoveryCondition, reconcile = entry => entry, backend = "codex", limit = 20, promote, validateWaiting, selectWaitingIndex, keepWaitingPosition = false, bindWaiting = entry => entry}) => {
     let entries = [], active = false, activeID = null, recovering = false, paused = false, storageError = null;
     let activeLookup = null;
     const confirmed = new Map();
@@ -537,22 +558,7 @@
     ]);
     let savedOrder;
     try {
-      const saved = savedOrder = storage.getItem(key);
-      if (promote ? saved !== null : saved) {
-        const record = JSON.parse(saved);
-        if (record.schema !== 1 || !Array.isArray(record.entries) || record.entries.length > limit ||
-            record.entries.some(entry => !entry || typeof entry.id !== "string" || typeof entry.message !== "string" ||
-              !["send", "queue"].includes(entry.action) || !["waiting", "unknown", "unsent", "failed"].includes(entry.state) ||
-              !Array.isArray(entry.attachmentIds) || entry.attachmentIds.some(id => typeof id !== "string")) ||
-            new Set(record.entries.map(entry => entry.id)).size !== record.entries.length) throw new Error("Invalid saved message order");
-        if (validateWaiting && record.entries.some(entry => !validateWaiting(entry))) throw new Error("Invalid saved message order");
-        const owners = promote ? record.waitingOwners : undefined;
-        if (owners !== undefined && (!owners || Array.isArray(owners) || typeof owners !== "object" ||
-            Object.entries(owners).some(([id, owner]) => !record.entries.some(entry => entry.id === id) ||
-              typeof owner !== "string" || !/^[0-9a-f]{64}$/.test(owner)))) throw new Error("Invalid saved message owners");
-        entries = record.entries.map(entry => backend === "pi" && isTerminalPiSend(entry) ? {...entry, state: "failed"} :
-          owners && Object.hasOwn(owners, entry.id) ? {...entry, [protectedWaitingOwner]: owners[entry.id]} : entry);
-      }
+      ({savedOrder, entries} = readMessageDispatchOrder(storage, key, backend, limit, promote, validateWaiting));
     } catch (error) { storageError = error; }
     const persist = next => {
       const owners = promote ? next.filter(entry => entry[protectedWaitingOwner]).map(entry => [entry.id, entry[protectedWaitingOwner]]) : [];
@@ -616,9 +622,11 @@
           if (storage.getItem(key) !== savedOrder) throw new Error("Saved message order changed");
           const waiting = bindWaiting(original);
           // A saved issue can overlap only the exact first waiting UUID on reload.
-          if (index > 0 || waiting !== original) persist([waiting, ...entries.slice(0, index), ...entries.slice(index + 1)]);
+          if (keepWaitingPosition) {
+            if (waiting !== original) persist(entries.map(entry => entry === original ? waiting : entry));
+          } else if (index > 0 || waiting !== original) persist([waiting, ...entries.slice(0, index), ...entries.slice(index + 1)]);
           const issued = promote(waiting, () => {
-            persist(entries.slice(1));
+            persist(keepWaitingPosition ? entries.filter(entry => entry.id !== original.id) : entries.slice(1));
             fresh.delete(original.id);
             publish();
           });
@@ -2532,7 +2540,7 @@
   };
 
   const ordinarySendEvents = new Set(["input_received", "steering_added", "future_turn_queued"]);
-  const createProtectedDeliveryInbox = ({api, access, online, storage, key, validText, validDraft, draftText, changed,
+  const createProtectedDeliveryInbox = ({api, access, online, storage, key, legacyKey, owner, validText, validDraft, draftText, changed,
     storageFailure, onRefused, onRetired, onSent, deliveryDelay}) => {
     let statuses = new Map(), statusRead = null, statusScope = "", denied = false, revision = 0;
     let withdrawalAdmission = null;
@@ -2541,21 +2549,25 @@
     const echoes = new Map(), fresh = new Set(), withdrawals = new Set(), refusals = new Map();
     const refusalKey = `${key}.refused`;
     const validID = id => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
-    let savedRefusals;
-    const loadRefusals = () => {
+    const loadRefusals = key => {
       try {
-        savedRefusals = storage.getItem(refusalKey);
-        if (savedRefusals === null) return {entries: []};
-        const saved = JSON.parse(savedRefusals);
+        const raw = storage.getItem(key);
+        if (raw === null) return {raw, saved: {entries: []}};
+        const saved = JSON.parse(raw);
         if (!Array.isArray(saved?.entries) || saved.entries.length > 20 ||
             saved.entries.some(row => !validID(row?.id) || !api.validSelection(row.owner) ||
               !row.message || validText(row.message) !== row.message) ||
             new Set(saved.entries.map(row => row.id)).size !== saved.entries.length ||
-            !saved.entries.some(row => row.owner === saved.draft?.owner) || !validDraft(saved.draft.text)) return null;
-        return saved;
-      } catch (_) { return null; }
+            !saved.entries.some(row => row.owner === saved.draft?.owner) || !validDraft(saved.draft.text)) return {};
+        return {raw, saved};
+      } catch (_) { return {}; }
     };
-    let retained = loadRefusals();
+    const refusalFile = loadRefusals(refusalKey);
+    const legacyRefusals = loadRefusals(`${legacyKey}.refused`).saved;
+    let {raw: savedRefusals, saved: retained} = refusalFile;
+    const savedRefusal = (binding, id) => retained?.entries.find(row => row.id === id && row.owner === binding.owner) ||
+      legacyRefusals?.entries.find(row => row.id === id && row.owner === binding.owner);
+    const refusalDraft = binding => [retained?.draft, legacyRefusals?.draft].find(draft => draft?.owner === binding?.owner);
     const saveRefusals = next => {
       try {
         const value = JSON.stringify(next);
@@ -2588,7 +2600,7 @@
       }
       return binding;
     };
-    const canWithdraw = binding => Boolean(binding && online() && !denied && withdrawalAdmission === binding.admission);
+    const canWithdraw = binding => Boolean(binding && online() && !denied && withdrawalAdmission === binding.admission && readyStorage());
     const following = row => row.mode === "send" && ["queued", "dispatching", "pending"].includes(row.state);
     const ownsEcho = (binding, id) => sameBinding(echoes.get(id)?.binding, binding);
     const stopFollow = () => {
@@ -2674,25 +2686,33 @@
         changed();
       }
     };
-    const dispatch = createMessageDispatch({
-      storage, key,
-      validateWaiting: entry => entry.state === "waiting" && entry.action === "send" && !entry.attachmentIds.length &&
-        entry.message && !entry.message.startsWith("/") && validText(entry.message) === entry.message &&
-        (entry.dropRequested === undefined || entry.dropRequested === true) &&
-        Number.isSafeInteger(entry.generation) && entry.generation > 0 && api.validSelection(entry.selection) &&
-        validID(entry.id),
+    const validateWaiting = entry => entry.state === "waiting" && entry.action === "send" && !entry.attachmentIds.length &&
+      entry.message && !entry.message.startsWith("/") && validText(entry.message) === entry.message &&
+      (entry.dropRequested === undefined || entry.dropRequested === true) &&
+      Number.isSafeInteger(entry.generation) && entry.generation > 0 && api.validSelection(entry.selection) && validID(entry.id);
+    let legacyEntries;
+    try { legacyEntries = readMessageDispatchOrder(storage, legacyKey, "codex", 20, true, validateWaiting).entries; }
+    catch (_) { legacyEntries = null; }
+    const foreign = new Set((legacyEntries || []).filter(entry => entry[protectedWaitingOwner] !== owner).map(entry => entry.id));
+    let usingLegacy = Boolean(legacyEntries?.some(entry => entry[protectedWaitingOwner] === owner));
+    const readyStorage = () => retained && legacyRefusals && legacyEntries && dispatch.available;
+    const head = binding => binding && dispatch.entries.find(entry => currentEntry(binding, entry));
+    const openDispatch = orderKey => createMessageDispatch({
+      storage, key: orderKey, validateWaiting,
+      keepWaitingPosition: usingLegacy,
+      selectWaitingIndex: usingLegacy ? entries => entries.findIndex(entry => entry[protectedWaitingOwner] === owner) : undefined,
       canDispatch: entry => {
         const binding = selected();
-        return retained && binding && online() && !denied && currentEntry(binding, entry) && !withdrawals.has(entry.id);
+        return readyStorage() && binding && online() && !denied && currentEntry(binding, entry) && !withdrawals.has(entry.id);
       },
       // Reuse the saved FIFO head, retiring it only once the portal proves custody.
       promote: (entry, removeWaiting) => ({entry, removeWaiting}),
       send: async ({entry, removeWaiting}) => {
         const binding = selected();
         if (!binding || !currentEntry(binding, entry) || withdrawals.has(entry.id)) return;
-        const saved = retained.entries.find(row => row.id === entry.id);
+        const saved = savedRefusal(binding, entry.id);
         if (saved) {
-          if (saved.owner !== binding.owner || saved.message !== entry.message) throw new Error("Saved refusal changed");
+          if (saved.message !== entry.message) throw new Error("Saved refusal changed");
           removeWaiting();
           return;
         }
@@ -2714,8 +2734,8 @@
           }
           if (!sameScope(binding) || withdrawals.has(entry.id)) return;
           if (!entry.dropRequested && !receipt) {
-            const current = access(), head = dispatch.entries[0];
-            if (head?.id !== entry.id || head.dropRequested || !current?.selection) return;
+            const current = access(), waiting = head(current);
+            if (waiting?.id !== entry.id || waiting.dropRequested || !current?.selection) return;
             freshEnqueue = first && sameSelection(current, entry);
             if (!freshEnqueue && !canWithdraw(current)) return;
             // The original selector can recover a winner or record a durable
@@ -2730,7 +2750,7 @@
           changed();
         }
         if (!sameScope(binding) || withdrawals.has(entry.id)) return;
-        if (!entry.dropRequested && dispatch.entries[0]?.dropRequested) return;
+        if (!entry.dropRequested && head(binding)?.dropRequested) return;
         if (refusal) {
           removeWaiting();
           echoes.delete(entry.id);
@@ -2756,43 +2776,54 @@
       failed: storageFailure,
       changed,
     });
+    let dispatch = openDispatch(usingLegacy ? legacyKey : key);
+    if (!readyStorage()) storageFailure();
     const drain = async () => {
       if (draining) return;
       draining = true;
       try {
-        // A held head waits for the next visible refresh. A committed head
-        // releases the successor immediately, even while native work is queued.
-        let head = dispatch.entries[0];
-        while (head && access()) {
+        // A held head waits for the next visible refresh. The next matching
+        // legacy row keeps its original position among the inert old rows.
+        let waiting = head(access());
+        while (waiting && access()) {
           await dispatch.drain();
-          const next = dispatch.entries[0];
-          if (next?.id === head.id) break;
-          head = next;
+          if (usingLegacy && dispatch.available && !head(access()) && access()) {
+            usingLegacy = false;
+            dispatch = openDispatch(key);
+            if (!dispatch.available) storageFailure();
+            changed();
+          }
+          const next = head(access());
+          if (next?.id === waiting.id) break;
+          waiting = next;
         }
       } finally { draining = false; }
     };
     return {
-      get size() { return Math.max(dispatch.entries.length, [...echoes.keys()].filter(id =>
+      get size() { return Math.max(dispatch.entries.filter(entry => entry[protectedWaitingOwner] === owner).length, [...echoes.keys()].filter(id =>
         !["withdrawn", "not_sent"].includes(statuses.get(id)?.state)).length); },
       holdsComposer() {
         const binding = selected();
         return Boolean(binding && (dispatch.entries.some(entry => currentEntry(binding, entry)) ||
           [...statuses.values()].some(row => ["queued", "dispatching", "pending", "unknown"].includes(row.state))));
       },
-      canCapture(binding) { return Boolean(retained && selected() && !denied && binding?.selection && dispatch.available); },
+      canCapture(binding) {
+        return Boolean(readyStorage() && !usingLegacy && selected() && !denied && binding?.selection);
+      },
       restoredDraft() {
-        const draft = retained?.draft;
-        return draft && draft.owner === selected()?.owner && !denied ? draft.text : undefined;
+        const draft = refusalDraft(selected());
+        return readyStorage() && draft && !denied ? draft.text : undefined;
       },
       rememberDraft(text, binding = selected()) {
-        const draft = retained?.draft;
-        if (draft && draft.owner === binding?.owner && binding.scope === statusScope && !denied &&
-            text !== draft.text && validDraft(text)) {
-          saveRefusals({...retained, draft: {...draft, text}});
+        const draft = refusalDraft(binding);
+        if (retained && draft && binding.scope === statusScope && !denied && text !== draft.text && validDraft(text)) {
+          const entries = retained.entries.some(row => row.owner === draft.owner) ? retained.entries :
+            legacyRefusals.entries.filter(row => row.owner === draft.owner);
+          saveRefusals({entries, draft: {...draft, text}});
         }
       },
       capture(binding, entry) {
-        if (denied || !sameScope(binding) || !sameSelection(binding, entry) ||
+        if (usingLegacy || denied || !sameScope(binding) || !sameSelection(binding, entry) ||
             !dispatch.capture({...entry, action: "send", [protectedWaitingOwner]: binding.owner})) return false;
         echoes.set(entry.id, {text: entry.message, owner: binding.owner, binding});
         fresh.add(entry.id);
@@ -2845,7 +2876,8 @@
       rows(handedOff) {
         const binding = selected();
         if (!binding || denied) return [];
-        const retainedRows = new Map((retained?.entries || []).filter(row => row.owner === binding.owner).map(row => [row.id, row]));
+        const retainedRows = new Map([...(legacyRefusals?.entries || []), ...(retained?.entries || [])]
+          .filter(row => row.owner === binding.owner).map(row => [row.id, row]));
         const rows = [...statuses.values()].sort((a, b) => a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0);
         const displayed = rows.filter(row => {
           if (!handedOff(row)) return true;
@@ -2855,7 +2887,8 @@
           const echo = row.state === "not_sent" && retainedRows.has(row.id) ?
             {owner: binding.owner, text: retainedRows.get(row.id).message} : echoes.get(row.id);
           retainedRows.delete(row.id);
-          return {...row, message: echo?.owner === binding.owner ? echo.text : "", dropping: withdrawals.has(row.id)};
+          return {...row, droppable: row.droppable && !foreign.has(row.id),
+            message: echo?.owner === binding.owner ? echo.text : "", dropping: withdrawals.has(row.id)};
         });
         for (const entry of dispatch.entries) {
           if (!currentEntry(binding, entry) || statuses.has(entry.id) || retainedRows.has(entry.id)) continue;
@@ -2869,7 +2902,7 @@
       },
       async drop(id) {
         const binding = selected();
-        if (!canWithdraw(binding) || withdrawals.has(id) || retained?.entries.some(row => row.id === id)) return;
+        if (!canWithdraw(binding) || withdrawals.has(id) || foreign.has(id) || savedRefusal(binding, id)) return;
         const row = statuses.get(id);
         if (row ? !row.droppable : !dispatch.entries.some(entry => entry.id === id && currentEntry(binding, entry))) return;
         withdrawals.add(id);
@@ -3964,7 +3997,8 @@
         inbox?.rememberDraft(textarea.value, deliveryDraftAccess());
       }
     };
-    if (deliveryAPI && key) {
+    selectTarget(key, client);
+    if (deliveryAPI && key && admittedOwner()) {
       // Unlike sessionStorage, the opener's history entry is not copied into
       // a newly opened window. Reuse this entry's key on a same-window reload.
       const history = browser.history;
@@ -3983,8 +4017,10 @@
           order += `.${tab}`;
         }
       } catch (_) { inboxStorage = null; }
-      inbox = createProtectedDeliveryInbox({api: deliveryAPI, access: deliveryAccess, online, storage: inboxStorage,
-        key: `workspace-portal.protected-direct.${key}${order}`, changed: () => update(false),
+      const prefix = `workspace-portal.protected-direct.${key}`;
+      inbox = createProtectedDeliveryInbox({
+        api: deliveryAPI, access: deliveryAccess, online, storage: inboxStorage, owner,
+        key: `${prefix}.${owner}${order}`, legacyKey: `${prefix}${order}`, changed: () => update(false),
         validText: freshText, validDraft: value => typeof value === "string" && value.length <= maxBytes,
         draftText: () => textarea?.value || "", storageFailure: failStorage, onRetired, deliveryDelay,
         onSent: event => { if (inputAnchor(event.id, event.kind)) onDeliverySent?.(); },
@@ -3997,8 +4033,8 @@
         },
       });
       browser.addEventListener("pagehide", rememberDeliveryDraft);
+      update(false);
     }
-    selectTarget(key, client);
     const deniedDelivery = () => {
       const checks = scheduledReceipts(target).map(({id}) => target.deliveryChecks.get(id))
         .filter(check => check?.denied);
@@ -5879,13 +5915,13 @@
     const readStepsBinding = proof => Boolean(fetchRequest && typeof assets.readConversationSteps === "function" &&
       scopeToken(identity) && proof?.dataset.protectedReadSteps === "1");
     let readSteps = initialBinding?.dataset.scope === scope && readStepsBinding(initialBinding);
-    const requestPage = (path, options, onAdvance, timeoutMs = refreshPolicy.transcriptDeadlineMs) => {
+    const requestPage = (path, options, onAdvance, timeoutMs) => {
       if (!readSteps || !onAdvance) return request(path, options);
       const stepRequest = createRequest((path, init) => assets.readConversationSteps((step, signal) => {
         const headers = new Headers(init.headers);
         headers.set("X-Workspace-Read-Step", step);
         return fetchRequest(path, {...init, headers, signal});
-      }, response => response, {signal: init.signal, timeoutMs, onAdvance}));
+      }, response => response, {signal: init.signal, timeoutMs: timeoutMs ?? refreshPolicy.transcriptDeadlineMs, onAdvance}));
       return stepRequest(path, options);
     };
     let updateGoalActivity = null;
