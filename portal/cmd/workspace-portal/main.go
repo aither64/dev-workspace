@@ -818,6 +818,8 @@ func run(args []string) error {
 		return piForkCommand(args[1:])
 	case "team":
 		return teamCommand(args[1:])
+	case "tasks":
+		return tasksCommand(args[1:])
 	case "team-mcp":
 		return teamMCPCommand(args[1:], os.Stdin, os.Stdout, os.Stderr, teamMCPDependencies{forwardCalls: true})
 	case "team-mcp-call":

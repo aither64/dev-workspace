@@ -67,8 +67,20 @@ class DevSessionTest < Minitest::Test
         out:,
         err: StringIO.new,
         today: TODAY,
-        env: {}
+        env: { 'DEV_WORKSPACES_STATE' => File.join(workspace, 'private') }
       )
+
+      workspace_id = "#{File.basename(workspace)}-#{Digest::SHA256.hexdigest(workspace)[0, 16]}"
+      database = File.join(workspace, 'private', 'tasks', workspace_id, 'tasks.sqlite')
+      FileUtils.mkdir_p(File.dirname(database))
+      FileUtils.touch(database)
+      File.open(portal, 'a') do |file|
+        file.puts <<~RUBY
+          if ARGV[0, 2] == ['tasks', '--adopt']
+            File.write(#{(portal + '.adopted').inspect}, File.read(#{File.join(tracking, 'portal.yml').inspect}))
+          end
+        RUBY
+      end
 
       interrupted = accepted_retained_creation_fixture(runner, slug, goal)
       assert_equal('retained', interrupted.fetch('tracking_origin'))
@@ -85,6 +97,10 @@ class DevSessionTest < Minitest::Test
         exclusive: true
       )
 
+      adopted = YAML.safe_load(File.read(portal + '.adopted'))
+      assert_equal('creating', adopted.dig('creation', 'state'))
+      assert_equal('retained', adopted.dig('creation', 'tracking_origin'))
+      assert_equal('thread-retained', adopted.dig('codex', 'thread_id'))
       assert_equal('thread-retained', JSON.parse(out.string).fetch('threadId'))
       assert_equal(plan.b, File.binread(File.join(tracking, 'plan.md')))
       assert_equal(state.b, File.binread(File.join(tracking, 'state.md')))
@@ -102,6 +118,12 @@ class DevSessionTest < Minitest::Test
       assert_equal(Digest::SHA256.hexdigest(plan), journal.fetch('tracking_plan_sha256'))
       assert_equal(Digest::SHA256.hexdigest(state), journal.fetch('tracking_state_sha256'))
       refute(journal.key?('tracking_portal_sha256'))
+
+      # A task-aware restart also recovers a first conversation created
+      # during rollback, after the manifest discarded its tracking origin.
+      runner.start(slug, as_is: true, new: false, attach: false, run_codex: true,
+                   goal_file: goal, json: true, exclusive: true)
+      assert_equal('ready', YAML.safe_load(File.read(portal + '.adopted')).dig('creation', 'state'))
     end
   end
 

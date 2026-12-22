@@ -4,6 +4,34 @@ require_relative '../support/dev_session_test_case'
 require 'timeout'
 
 class DevSessionTest < Minitest::Test
+  def test_tasks_keep_session_origin_for_peer_reads
+    with_workspace do |workspace|
+      output = StringIO.new
+      runner = runner_for(workspace, out: output, env: {
+        'DEV_SESSION_PORTAL_COMMAND' => '/test/portal',
+        'DEV_SESSION_SLUG' => 'current',
+        'DEV_SESSION_WORKSPACE' => workspace,
+        'DEV_SESSION_MEMBER_ADDRESS' => 'builder0'
+      })
+      runner.ensure_tracking_files('current')
+      runner.ensure_tracking_files('peer')
+      commands = []
+      fake = Object.new
+      fake.define_singleton_method(:capture) do |argv, input:|
+        commands << [argv, JSON.parse(input)]
+        ['{"items":[]}']
+      end
+      runner.instance_variable_set(:@command_runner, fake)
+      runner.tasks('peer', as_is: true, request: '{"action":"list"}')
+      argv, body = commands.fetch(0)
+      assert_equal ['--actor', 'builder0'], argv.last(2)
+      assert_equal 'current', argv[argv.index('--session-slug') + 1]
+      assert_equal({ 'action' => 'list', 'session' => 'peer' }, body)
+      assert_equal '{"items":[]}', output.string
+      assert_raises(DevSession::Error) { runner.tasks('peer', as_is: true, request: '[]') }
+    end
+  end
+
   def test_slug_validation_rejects_paths_and_tmux_targets
     with_workspace do |workspace|
       runner = runner_for(workspace)
