@@ -14,6 +14,7 @@
   {{end}}
   <link rel="stylesheet" href="/codex/assets/conversation.css?v=16">
   <link rel="stylesheet" href="/static/style.css?v=161">
+  {{if .HasTasks}}<link rel="stylesheet" href="/static/tasks.css?v=1">{{end}}
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
 <body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}"{{if .CodexMessageDiscovery}} data-codex-message-discovery="true"{{end}}{{if .CodexFreshSend}} data-codex-fresh-send="true"{{end}} data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}"{{if .ProtectedLead}} data-protected-lead{{end}}{{if .ProtectedLifecycle}} data-protected-lifecycle{{end}}{{if .LifecycleOnly}} data-lifecycle-only{{end}}{{if .ProtectedNavigation}} data-protected-navigation="true"{{end}}{{if .ProtectedPaging}} data-protected-paging="true"{{end}}{{if .ProtectedTurns}} data-protected-turns="true"{{end}}{{if .ProtectedReadSteps}} data-protected-read-steps="1"{{end}}{{if .ProtectedComposer}} data-protected-composer="true"{{end}}{{if .ProtectedDirectKey}} data-protected-direct-key="{{.ProtectedDirectKey}}"{{end}}>
@@ -31,6 +32,7 @@
           <a id="session-tab-codex" class="tab active" href="#codex" role="tab" aria-selected="true" aria-controls="codex" data-session-tab="codex" title="Conversation"><span class="rail-icon" aria-hidden="true">◇</span><span class="rail-label">Conversation</span></a>
           {{if .ProtectedNavigation}}{{template "session-tab-handoff" .}}{{end}}
           {{if .ProtectedTeam}}{{template "session-tab-team" .}}{{end}}
+          {{if .HasTasks}}{{template "tasks-tab"}}{{end}}
           {{if .ProtectedResources}}{{template "session-tab-resources" .}}{{end}}
           {{if .ProtectedNavigation}}{{template "session-tab-repositories" .}}{{template "session-tab-files"}}{{end}}
           {{template "session-tab-settings"}}
@@ -46,6 +48,7 @@
       {{if .ProtectedLifecycle}}{{template "session-lifecycle-status" .}}{{end}}
       {{if not .LifecycleOnly}}
       <div class="session-tabs">
+      {{if .HasTasks}}{{template "tasks-panel"}}{{end}}
       <section id="codex" class="tab-panel chat-panel active" role="tabpanel" aria-labelledby="session-tab-codex">
         <div class="chat-heading"><div class="codex-heading-title"><h2>Snajpagent</h2></div>
           {{if .ProtectedTurns}}{{template "session-conversation-filters" .}}{{end}}
@@ -135,6 +138,7 @@
         {{if .HasConversation}}<a id="session-tab-codex" class="tab active" href="#codex" role="tab" aria-selected="true" aria-controls="codex" data-session-tab="codex" title="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}" aria-label="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}"><span class="rail-icon" aria-hidden="true">◇<span id="codex-waiting-indicator" class="codex-waiting-indicator" hidden></span></span><span class="rail-label">{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}</span></a>{{end}}
         {{template "session-tab-handoff" .}}
         {{if .HasConversation}}{{template "session-tab-team" .}}{{end}}
+        {{if .HasTasks}}{{template "tasks-tab"}}{{end}}
         {{template "session-tab-repositories" .}}
         {{template "session-tab-resources" .}}
         {{template "session-tab-files"}}
@@ -169,6 +173,7 @@
     <section class="panel"><h2>Deletion recovery</h2><p>This session's tracking has already moved to private recovery storage. The deletion status above remains available so you can retry or force the unfinished operation.</p></section>
     {{else}}
     <section class="session-tabs">
+      {{if .HasTasks}}{{template "tasks-panel"}}{{end}}
       <section id="resources" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-resources">
         {{template "session-resource-tabs" .}}
         <section id="clusters" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-clusters">{{template "clusters" .}}</section>
@@ -318,7 +323,8 @@
   {{template "session-goal-dialog" .}}
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
-  <script src="/static/app.js?v=1752" defer></script>
+  {{if .HasTasks}}<script src="/static/tasks.js?v=1" defer></script>{{end}}
+  <script src="/static/app.js?v=1753" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>

@@ -35,7 +35,7 @@ func (s *Server) dispatchSnajpagentNavigation(w http.ResponseWriter, r *http.Req
 			http.NotFound(w, r)
 			return true
 		}
-	case "file", "file/download", "files", "directory", "artifact-preview",
+	case "tasks", "file", "file/download", "files", "directory", "artifact-preview",
 		"repository-history", "repository-histories", "repository-summary", "repository-counts",
 		"repository-comparison", "repository-file", "repository-files", "repository-state", "repository-states":
 	default:
@@ -43,8 +43,12 @@ func (s *Server) dispatchSnajpagentNavigation(w http.ResponseWriter, r *http.Req
 	}
 	return s.withSnajpagentNavigation(w, r, parts[0], bookmark, false,
 		r.URL.EscapedPath() == "/api/sessions/"+strings.Join(parts, "/") &&
-			(r.Method == http.MethodGet || post && route == "repository-comparison"),
+			(r.Method == http.MethodGet || post && (route == "repository-comparison" || route == "tasks")),
 		func(writer http.ResponseWriter, request *http.Request, summary *session.Summary, scope string, lead *snajpagentHistoryLead) {
+			if route == "tasks" {
+				s.tasksAPI(writer, request, parts[0], true)
+				return
+			}
 			if route == "details" {
 				if request.URL.RawQuery == snajpagentRepositoryCountQuery {
 					count := s.snajpagentRepositoryCount(request.Context(), summary)
@@ -78,9 +82,13 @@ func (s *Server) withSnajpagentNavigation(w http.ResponseWriter, req *http.Reque
 	post := req.Method == http.MethodPost
 	if post {
 		transport = newSnajpagentHistoryTransport(w)
+		limit := int64(4096)
+		if req.URL.EscapedPath() == "/api/sessions/"+slug+"/tasks" {
+			limit = 128 << 10
+		}
 		ingress = s.snajpagentCanonicalHost(req) && snajpagentPrivateHTTP1(req) &&
 			len(req.Header.Values("Origin")) == 1 && s.validMutation(req) &&
-			req.ContentLength > 0 && req.ContentLength <= 4096 && len(req.TransferEncoding) == 0 && req.Body != nil
+			req.ContentLength > 0 && req.ContentLength <= limit && len(req.TransferEncoding) == 0 && req.Body != nil
 	}
 	refuse := func(status int, code string) {
 		refuseSnajpagentHTTP(w, req, func(writer http.ResponseWriter, request *http.Request) {
@@ -293,7 +301,7 @@ func validSnajpagentNavigationQuery(raw string) bool {
 		return false
 	}
 	switch values.Get("tab") {
-	case "files", "artifacts", "resources", "clusters", "reservations", "monitors":
+	case "files", "artifacts", "resources", "clusters", "reservations", "monitors", "tasks":
 		return len(values) == 1 && len(values["tab"]) == 1
 	case "repositories":
 	default:

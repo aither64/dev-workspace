@@ -1,0 +1,52 @@
+{{define "tasks-tab"}}
+<a id="session-tab-tasks" class="tab" href="#tasks" role="tab" aria-selected="false" aria-controls="tasks" data-session-tab="tasks" title="Tasks" tabindex="-1"><span class="rail-icon" aria-hidden="true">☑</span><span class="rail-label">Tasks</span></a>
+{{end}}
+
+{{define "tasks-panel"}}
+<section id="tasks" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-tasks">
+  <div class="section-heading">
+    <h2>Tasks</h2>
+    <div class="header-actions">
+      <button type="button" class="quiet" id="tasks-refresh">Refresh</button>
+      <button type="button" id="tasks-new" hidden>New item</button>
+    </div>
+  </div>
+  <p class="muted" id="tasks-summary"></p>
+  <p class="operation-progress" id="tasks-result" role="status" hidden></p>
+  <div class="task-fields" id="tasks-filters">
+    <label>Milestone<select id="tasks-milestone"></select></label>
+    <label>Owner<select id="tasks-owner"></select></label>
+    <label>Status<select id="tasks-status"></select></label>
+    <label>Priority<select id="tasks-priority"></select></label>
+    <label>Search<input type="search" id="tasks-search" placeholder="Title or description"></label>
+  </div>
+  <div id="tasks-list"></div>
+  <dialog id="task-detail" aria-labelledby="task-heading">
+    <div class="section-heading"><h2 id="task-heading"></h2><button class="quiet" id="task-close" type="button">Close</button></div>
+    <form id="task-form">
+      <fieldset>
+        <div class="task-fields">
+          <label>Kind<select name="kind"></select></label>
+          <label>Status<select name="status"></select></label>
+          <label>Priority<select name="priority"></select></label>
+        </div>
+        <label>Title<input name="title" required maxlength="512"></label>
+        <label>Description or goal<textarea name="description" rows="3" maxlength="16000"></textarea></label>
+        <div class="task-fields">
+          <label>Owner<select name="owner"></select></label>
+          <label>Milestone<select name="milestone"></select></label>
+        </div>
+        <label>Depends on<input name="depends" placeholder="Item numbers separated by commas" pattern="[0-9, ]*"></label>
+        <label>Progress note<textarea name="note" rows="2" maxlength="16000"></textarea></label>
+      </fieldset>
+      <p class="muted" id="task-delivery"></p>
+      <p class="operation-progress" id="task-error" role="alert" hidden></p>
+      <div class="operation-item-actions">
+        <button type="submit" value="save">Save</button>
+        <button type="submit" class="quiet" value="send" hidden>Save and send</button>
+      </div>
+    </form>
+    <ol id="task-history"></ol>
+  </dialog>
+</section>
+{{end}}
