@@ -2823,6 +2823,15 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 	if s.dispatchSnajpagentActivityRoutes(w, r, parts) || s.dispatchSnajpagentNavigation(w, r, parts) {
 		return
 	}
+	if len(parts) == 2 && parts[1] == "tasks" {
+		run := func() { s.tasksAPI(w, r, parts[0], false) }
+		if r.Method == http.MethodPost {
+			s.withPortalMutation(w, r, parts[0], run)
+		} else {
+			run()
+		}
+		return
+	}
 	if s.dispatchSnajpagentResources(w, r, parts) || s.creationAPI(w, r, parts) || s.earlyCreationRequest(w, r, parts) {
 		return
 	}

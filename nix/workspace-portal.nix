@@ -1933,6 +1933,7 @@ buildGoModule ({
       --coverage-only ${codexWebSrc}/codex/client.go
     go test -json -timeout=15m ./...
     node --check internal/web/static/app.js
+    node --check internal/web/static/tasks.js
     node --test ../test/creation_acceptance_browser_test.cjs
     node --test internal/web/read_cycle_browser_test.cjs
     node --check internal/web/static/session-attention-store.js

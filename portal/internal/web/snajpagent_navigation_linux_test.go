@@ -174,12 +174,14 @@ func TestSnajpagentProtectedNavigationRoutes(t *testing.T) {
 	assert("/"+slug+"/?tab=repositories", "", 200, "data-protected-navigation")
 	assert("/"+slug+"/?tab=repositories&tab=files", "", 404, "")
 	assert("/"+slug+"/?tab=files&extra=x", "", 404, "")
-	for _, tab := range []string{"resources", "clusters", "reservations", "monitors"} {
+	for _, tab := range []string{"resources", "clusters", "reservations", "monitors", "tasks"} {
 		assert("/"+slug+"/?tab="+tab, "", 200, "data-protected-navigation")
 		assert("/"+slug+"/?tab="+tab+"&extra=x", "", 404, "")
 		assert("/"+slug+"/?tab="+tab+"&tab="+tab, "", 404, "")
 	}
 	assert("/"+slug+"/?tab=services", "", 404, "")
+	assert(api+"/tasks", "", 404, "conversation_scope_retired")
+	assert(api+"/tasks", token, 200, `"items":[]`)
 	assert(api+"/directory?path=", token, 200, "note.md")
 	assert(api+"/details?section=repositories", token, 200, `"repositoryCount":0`)
 	assert(api+"/details?section=repository-count", token, 200, `"repositoryCountSnapshot":{"value":0,"known":true`)

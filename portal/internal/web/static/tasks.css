@@ -1,0 +1,12 @@
+#tasks .task-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); gap: .75rem; }
+#tasks label, #tasks-list, #task-form fieldset { display: grid; gap: .5rem; min-width: 0; }
+#tasks select, #tasks input, #tasks textarea { width: 100%; min-width: 0; }
+#tasks-list, #tasks-filters { margin-top: 1rem; }
+#tasks-list button { width: 100%; text-align: left; color: var(--text); font-weight: normal; }
+#tasks-list button:hover { border-color: var(--accent); }
+#tasks-list .operation-state.pending { max-height: none; flex: none; }
+#tasks-list strong, #task-history li { white-space: pre-wrap; overflow-wrap: anywhere; }
+#task-detail { width: min(40rem, 95vw); max-height: 92dvh; overflow-y: auto; }
+#task-form fieldset { border: 0; margin: 0; padding: 0; }
+#task-history { display: grid; gap: .5rem; padding-left: 1.4rem; }
+#task-form button[hidden] { display: none; }

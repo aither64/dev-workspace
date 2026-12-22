@@ -4934,6 +4934,7 @@
         throw error;
       }
     };
+    const tasks = browser.mountSessionTasks?.(scopedRequest);
     const files = mountSessionFiles({slug, client: createSessionClient(slug, scopedRequest), current, verifySelection: true});
     const reads = createReadScope(), countReads = createReadScope();
     const {detailsMs, detailsDeadlineMs} = assets.refreshPolicy;
@@ -4978,7 +4979,7 @@
     };
     const clear = () => {
       countReads.pause();
-      suspend(); discardList(); files.clear();
+      suspend(); discardList(); files.clear(); tasks?.clear();
       updateRailCount(page, "repositories", "Repositories", null);
       page.getElementById("handoff")?.replaceChildren();
     };
@@ -10391,6 +10392,7 @@
     piBackend && piPageScope.current() && composerReady && interactive && !executionHeld;
   let applyRecoveryStatus = () => {};
   const request = createRequest(fetch.bind(globalThis));
+  window.mountSessionTasks?.(request);
   if (body.hasAttribute("data-automatic-archival")) {
     const status = document.getElementById("workspace-auto-archive-status");
     const list = document.getElementById("workspace-auto-archive-rows");
