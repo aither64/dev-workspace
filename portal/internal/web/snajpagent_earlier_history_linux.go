@@ -83,13 +83,18 @@ func (s *Server) readSnajpagentEarlierHistory(ctx context.Context, grant *snajpa
 	if err != nil {
 		return empty, true, err
 	}
+	needsFrontierProof := census.frontier != (history.Watermark{})
+	if needsFrontierProof && (installed.SupportsHistoryEarlierFrontier == nil ||
+		!installed.SupportsHistoryEarlierFrontier(executable)) {
+		return empty, true, sessionlaunch.ErrHeld
+	}
 	ref := audience.handle.Conversation
 	proof, source, err := grant.helpers.EarlierTurnsSource(ctx, history.ProtectedAdmission{
 		Conversation: ref, Pin: pinned.idlePin, PolicyRevision: grant.policyRevision,
 		InitialSequence: custody.Input.Sequence, InitialID: custody.Input.RequestID,
-	}, executable, census)
+	}, executable, census.digest, census.frontier)
 	if err != nil {
-		if errors.Is(err, history.ErrProtectedUnsupported) {
+		if !needsFrontierProof && errors.Is(err, history.ErrProtectedUnsupported) {
 			(*closeStore)()
 			*closeStore = nil
 			return empty, true, errSnajpagentEarlierDiscoveryUnsupported
@@ -106,7 +111,7 @@ func (s *Server) readSnajpagentEarlierHistory(ctx context.Context, grant *snajpa
 	if err != nil {
 		return empty, true, err
 	}
-	key, err := snajpagentEarlierPageKey(runtime.key, grant, lead, pinned.snapshot, proof.IndexIdentity(), bound)
+	key, err := snajpagentEarlierPageKey(runtime.key, grant, lead, pinned.snapshot, proof.IndexIdentity(), bound, pinned.bound, census)
 	if err != nil {
 		return empty, true, err
 	}
@@ -133,6 +138,8 @@ func (s *Server) readSnajpagentEarlierHistory(ctx context.Context, grant *snajpa
 		currentWitness, witnessErr := pinned.readManagedStartupWitness(custody.Input.Sequence)
 		currentCensus, censusErr := readSnajpagentEarlierDeliveries(ctx, lead, pinned.bound, store)
 		if err != nil || currentReader != executable || !installed.SupportsHistoryEarlier(currentReader) ||
+			needsFrontierProof && (installed.SupportsHistoryEarlierFrontier == nil ||
+				!installed.SupportsHistoryEarlierFrontier(currentReader)) ||
 			witnessErr != nil || currentWitness != witness.startup || censusErr != nil || census != currentCensus {
 			return sessionlaunch.ErrHeld
 		}
@@ -190,13 +197,19 @@ func (installed *SnajpagentNewServices) earlierHistoryWriter(app string) bool {
 }
 
 func snajpagentEarlierPageKey(key [32]byte, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
-	snapshot ownerlaunch.JournalSnapshot, index ownerlaunch.JournalFileID, prefix history.Watermark,
+	snapshot ownerlaunch.JournalSnapshot, index ownerlaunch.JournalFileID, prefix, live history.Watermark,
+	census snajpagentEarlierDeliveryCensus,
 ) ([32]byte, error) {
 	var scoped [32]byte
 	mac := hmac.New(sha256.New, key[:])
 	_, _ = mac.Write([]byte("dev-workspace/snajpagent/earlier-history-v1\x00"))
-	err := json.NewEncoder(mac).Encode([]any{grant.scope, grant.audience.handle, grant.audience.receiptSHA256,
-		snapshot.Owner, snapshot.Directory, snapshot.Journal, index, lead.custody.Input.Sequence, lead.custody.Input.RequestID, prefix})
+	scope := []any{grant.scope, grant.audience.handle, grant.audience.receiptSHA256,
+		snapshot.Owner, snapshot.Directory, snapshot.Journal, index, lead.custody.Input.Sequence, lead.custody.Input.RequestID, prefix}
+	if census.frontier != (history.Watermark{}) {
+		// An older unresolved claim authorizes only this proved cut and census.
+		scope = append(scope, live, census.frontier, census.digest)
+	}
+	err := json.NewEncoder(mac).Encode(scope)
 	if err == nil {
 		copy(scoped[:], mac.Sum(nil))
 	}
@@ -234,10 +247,15 @@ func projectSnajpagentEarlierMessages(page *backend.TranscriptPage) bool {
 	return true
 }
 
+type snajpagentEarlierDeliveryCensus struct {
+	digest   [32]byte
+	frontier history.Watermark // Nonzero only when discovery must prove the older pending predecessor.
+}
+
 func readSnajpagentEarlierDeliveries(ctx context.Context, lead *snajpagentHistoryLead, bound history.Watermark,
 	store *inputdelivery.ManagedStore,
-) ([32]byte, error) {
-	var digest [32]byte
+) (snajpagentEarlierDeliveryCensus, error) {
+	var empty snajpagentEarlierDeliveryCensus
 	hash := sha256.New()
 	encode := json.NewEncoder(hash)
 	ref := lead.audience.handle.Conversation
@@ -248,7 +266,7 @@ func readSnajpagentEarlierDeliveries(ctx context.Context, lead *snajpagentHistor
 		}
 		settled := snajpagentClippedHistorySettledInput(lead, bound, row)
 		if !settled {
-			if pending != nil || !snajpagentEarlierSameCutDirect(lead, bound, row) {
+			if pending != nil || !snajpagentEarlierPendingDirect(lead, bound, row) {
 				return false
 			}
 			pending = &row
@@ -256,30 +274,37 @@ func readSnajpagentEarlierDeliveries(ctx context.Context, lead *snajpagentHistor
 		return encode.Encode(row) == nil
 	}
 	if err := store.ReadDirect(ctx, ref.Session, observe); err != nil {
-		return digest, err
+		return empty, err
 	}
 	if err := store.ReadComposer(ctx, ref.Session, observe); err != nil {
-		return digest, err
+		return empty, err
 	}
 	limit, err := readSnajpagentOrdinaryHistoryLimit(ctx, lead, bound, store, &snajpagentPublicInputRecovery{})
 	if err != nil || limit.bound != bound || limit.pending {
-		return digest, sessionlaunch.ErrHeld
+		return empty, sessionlaunch.ErrHeld
 	}
+	census := snajpagentEarlierDeliveryCensus{}
 	if pending != nil {
 		current, err := store.Claimed(ctx, *pending.Claim)
 		if err != nil || !reflect.DeepEqual(current, *pending) || requireSnajpagentComposerKeyMiss(ctx, store, pending.Key) != nil {
-			return digest, sessionlaunch.ErrHeld
+			return empty, sessionlaunch.ErrHeld
+		}
+		frontier := history.Watermark(pending.Intent.Frontier)
+		if frontier != bound {
+			census.frontier = frontier
 		}
 	}
-	copy(digest[:], hash.Sum(nil))
-	return digest, ctx.Err()
+	copy(census.digest[:], hash.Sum(nil))
+	return census, ctx.Err()
 }
 
-func snajpagentEarlierSameCutDirect(lead *snajpagentHistoryLead, bound history.Watermark, row inputdelivery.ManagedAttempt) bool {
+func snajpagentEarlierPendingDirect(lead *snajpagentHistoryLead, bound history.Watermark, row inputdelivery.ManagedAttempt) bool {
 	ref := lead.audience.handle.Conversation
+	frontier := history.Watermark(row.Intent.Frontier)
 	if row.Claim == nil || row.Retired || !row.InputIssued || row.Key.Kind != inputdelivery.ManagedDirect ||
 		row.Key.Session != ref.Session || row.Key.Member != "lead" || row.Key.Conversation != ref.Incarnation ||
-		row.Intent.BindingRevision != lead.originalBinding.Revision || history.Watermark(row.Intent.Frontier) != bound ||
+		row.Intent.BindingRevision != lead.originalBinding.Revision ||
+		frontier != bound && (frontier.Sequence >= bound.Sequence || frontier.End >= bound.End || frontier.SHA256 == bound.SHA256) ||
 		!queueClientMessageIDPattern.MatchString(row.Key.ExternalID) || !validSnajpagentOrdinaryText(row.Intent.Wire) ||
 		!reflect.DeepEqual(row.InputProof, inputdelivery.ManagedInputProof{}) {
 		return false

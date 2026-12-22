@@ -161,14 +161,15 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 func (s *portalServingSelection) checkRetainedHistoryReader(digest func(string) string) error {
 	const incumbent = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562" // f8710c27
 	steps, timing := portalServingReadStepsReader != "", portalServingSessionTimingReader != ""
-	earlier := portalServingEarlierReader != ""
-	if portalServingRetainedReaderSHA256 == "" && !steps && !timing && !earlier {
+	earlier, earlierFrontier := portalServingEarlierReader != "", portalServingEarlierFrontierReader != ""
+	if portalServingRetainedReaderSHA256 == "" && !steps && !timing && !earlier && !earlierFrontier {
 		return nil
 	}
 	reader := s.pairedReader
 	if reader == "" || reader == s.reader || portalServingRetainedReaderSHA256 == "" ||
 		steps && !s.supportsHistoryReadSteps(reader) || timing && !s.supportsHistorySessionTiming(reader) ||
 		earlier && (!steps || !s.supportsHistoryEarlier(reader)) ||
+		earlierFrontier && !s.supportsHistoryEarlierFrontier(reader) ||
 		digest(reader) != portalServingRetainedReaderSHA256 || s.pairedWriter == "" || digest(s.pairedWriter) != incumbent {
 		return errPortalServingSelection
 	}

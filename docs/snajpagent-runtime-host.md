@@ -399,6 +399,14 @@ for independent recovery. Pages with this projection supply neither a
 Send frontier nor a delivery receipt. The browser replaces the rows and cursor together on recovery.
 Older clients continue to receive ordinary History responses or refusals.
 
+A qualified retained reader can also verify the predecessor of one
+unchanged older Direct with no receipt. The predecessor must equal the
+sealed prefix or be a verified batch end between that prefix and the
+current pin. The viewer binds this case's cursor and continuation to the
+current pin and delivery census. A failed predecessor proof holds the
+request. The projection leaves the unresolved delivery available for
+independent recovery.
+
 When the conversation lock is busy, an authorized Stop can ask a
 competing plain delivery on the same lead to yield before a possible frame.
 A free lock follows the ordinary acquisition path before write admission.

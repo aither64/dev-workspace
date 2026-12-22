@@ -1105,6 +1105,7 @@ func serve(args []string) error {
 			snajpagentNew.SupportsHistoryActivity = selection.supportsHistoryActivity
 			snajpagentNew.SupportsHistoryTimerDue = selection.supportsHistoryTimerDue
 			snajpagentNew.SupportsHistoryEarlier = selection.supportsHistoryEarlier
+			snajpagentNew.SupportsHistoryEarlierFrontier = selection.supportsHistoryEarlierFrontier
 			if selection.supportsHistoryGoalField(selection.pairedReader) || selection.supportsPrimaryHistoryReader(selection.primaryReader) {
 				snajpagentNew.SupportsHistoryGoalField = selection.supportsHistoryGoalField
 			}

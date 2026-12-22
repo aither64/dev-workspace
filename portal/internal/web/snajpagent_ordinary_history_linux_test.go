@@ -86,8 +86,8 @@ func TestSnajpagentOrdinaryHistoryInventory(t *testing.T) {
 		delivery := newDelivery(false, "11111111-2222-4222-8222-123456789012", 125)
 		bound := history.Watermark(delivery.intent.Frontier)
 		issued := save(delivery, strings.Repeat("1", 32))
-		digest, err := readSnajpagentEarlierDeliveries(ctx, lead, bound, store)
-		if err != nil || digest == ([32]byte{}) {
+		census, err := readSnajpagentEarlierDeliveries(ctx, lead, bound, store)
+		if err != nil || census.digest == ([32]byte{}) || census.frontier != (history.Watermark{}) {
 			t.Fatalf("exact same-cut Direct held: %v", err)
 		}
 		current, err := store.Claimed(ctx, *issued.Claim)
@@ -107,6 +107,43 @@ func TestSnajpagentOrdinaryHistoryInventory(t *testing.T) {
 				t.Fatalf("unsupported live cut %+v accepted", different)
 			}
 		}
+		live := history.Watermark{Sequence: bound.Sequence + 25, End: bound.End + 1024, SHA256: strings.Repeat("c", 64)}
+		provisional, err := readSnajpagentEarlierDeliveries(ctx, lead, live, store)
+		if err != nil || provisional.digest != census.digest || provisional.frontier != bound {
+			t.Fatalf("older Direct was not retained provisionally: %v", err)
+		}
+		if err := checkSnajpagentClippedHistorySend(ctx, lead, live, store); err == nil {
+			t.Fatal("older provisional claim escaped the unchanged Send fence")
+		}
+		prefix := history.Watermark{Sequence: 110, End: 5500, SHA256: strings.Repeat("b", 64)}
+		grant := &snajpagentHistoryGrant{scope: "fixture", audience: lead.audience}
+		snapshot := ownerlaunch.JournalSnapshot{Owner: owner}
+		key := func(w history.Watermark, rows snajpagentEarlierDeliveryCensus) [32]byte {
+			t.Helper()
+			got, err := snajpagentEarlierPageKey([32]byte{1}, grant, lead, snapshot, ownerlaunch.JournalFileID{Inode: 3},
+				prefix, w, rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+		advanced := live
+		advanced.Sequence++
+		advanced.End += 50
+		advanced.SHA256 = strings.Repeat("a", 64)
+		changed := provisional
+		changed.digest[0]++
+		if key(live, provisional) == key(advanced, provisional) || key(live, provisional) == key(live, changed) {
+			t.Fatal("older cursor was not fenced by live cut and census")
+		}
+		if key(live, census) != key(advanced, census) {
+			t.Fatal("the legacy Earlier cursor stopped supporting verified growth")
+		}
+		inputs, _, err := readSnajpagentPublicInputsWithFiles(ctx, lead, prefix, store, nil,
+			make(map[uint64]inputdelivery.ManagedAttempt), true)
+		if err != nil || len(inputs) != 0 {
+			t.Fatal("a provisional claim supplied a prefix input")
+		}
 		conflicting := issued
 		conflicting.Key.Kind, conflicting.Intent.Mode = inputdelivery.ManagedComposer, inputdelivery.ManagedComposer
 		conflicting.Intent.ComposerAction, conflicting.Intent.TurnID = inputdelivery.ComposerSteer, strings.Repeat("3", 32)
@@ -125,7 +162,7 @@ func TestSnajpagentOrdinaryHistoryInventory(t *testing.T) {
 		} {
 			row := other.reservation(issued.Claim.RequestID, 7)
 			row.InputIssued = true
-			if snajpagentEarlierSameCutDirect(lead, bound, row) {
+			if snajpagentEarlierPendingDirect(lead, bound, row) {
 				t.Fatal("file or ordinary input joined the exception")
 			}
 		}
@@ -141,7 +178,7 @@ func TestSnajpagentOrdinaryHistoryInventory(t *testing.T) {
 		if won, err := store.CAS(ctx, &issued, settled, admit); err != nil || !won {
 			t.Fatalf("settle synthetic Direct: won=%t error=%v", won, err)
 		}
-		if fresh, err := readSnajpagentEarlierDeliveries(ctx, lead, bound, store); err != nil || fresh == digest {
+		if fresh, err := readSnajpagentEarlierDeliveries(ctx, lead, bound, store); err != nil || fresh == census {
 			t.Fatalf("publication census missed a changed input: %v", err)
 		}
 		second := newDelivery(false, "22222222-2222-4222-8222-123456789012", bound.Sequence)

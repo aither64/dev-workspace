@@ -76,6 +76,8 @@ type SnajpagentNewServices struct {
 	SupportsHistoryTimerDue func(string) bool
 	// SupportsHistoryEarlier qualifies only the exact retained passive reader.
 	SupportsHistoryEarlier func(string) bool
+	// SupportsHistoryEarlierFrontier qualifies the retained reader's exact older predecessor proof.
+	SupportsHistoryEarlierFrontier func(string) bool
 	// SupportsHistoryGoalField opts an exact paired reader in to selected optional fields.
 	SupportsHistoryGoalField func(string) bool
 	// Allows timer display for the selected original primary, if the reader advertises it.

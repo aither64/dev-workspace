@@ -90,3 +90,60 @@ func TestProtectedEarlierReadStepKeepsBothCuts(t *testing.T) {
 		t.Fatal("crossed continuation entered the strict helper")
 	}
 }
+
+func TestProtectedEarlierFrontierBound(t *testing.T) {
+	session := strings.Repeat("a", 32)
+	live := Watermark{Sequence: 300, End: 10800, SHA256: strings.Repeat("b", 64)}
+	prefix := Watermark{Sequence: 99, End: 4072, SHA256: strings.Repeat("e", 64)}
+	interior := Watermark{Sequence: 140, End: 5072, SHA256: strings.Repeat("f", 64)}
+	for _, tc := range []struct {
+		name      string
+		frontier  Watermark
+		change    func(*protectedEarlierRequest)
+		refusal   bool
+		wantError bool
+	}{
+		{name: "verified interior", frontier: interior},
+		{name: "verified equality", frontier: prefix},
+		{name: "crossed echo", frontier: interior, wantError: true, change: func(req *protectedEarlierRequest) {
+			changed := *req.Frontier
+			changed.End--
+			req.Frontier = &changed
+		}},
+		{name: "missing echo", frontier: interior, wantError: true, change: func(req *protectedEarlierRequest) {
+			req.Frontier = nil
+		}},
+		{name: "inside prefix", frontier: Watermark{Sequence: 98, End: 4060, SHA256: interior.SHA256}, wantError: true},
+		{name: "crossed prefix end", frontier: Watermark{Sequence: 100, End: 4050, SHA256: interior.SHA256}, wantError: true},
+		{name: "different prefix digest", frontier: Watermark{Sequence: 99, End: 4072, SHA256: interior.SHA256}, wantError: true},
+		{name: "at live cut", frontier: live, wantError: true},
+		{name: "after live cut", frontier: Watermark{Sequence: 301, End: 11000, SHA256: interior.SHA256}, wantError: true},
+		{name: "native refused predecessor", frontier: interior, refusal: true, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := helperWatermark(tc.frontier)
+			req := protectedEarlierRequest{
+				Watermark: helperWatermark(live), Frontier: &wire,
+				Instance: strings.Repeat("c", 32), Initial: protectedInitial{Sequence: 5, ID: strings.Repeat("d", 32)},
+				Directory: protectedFileID{Device: "1", Inode: "2"}, Journal: protectedFileID{Device: "1", Inode: "3"},
+			}
+			echo := req
+			if tc.change != nil {
+				tc.change(&echo)
+			}
+			reply := map[string]any{"type": "protected_earlier_bound", "session": session, "request": echo,
+				"page_watermark": helperWatermark(prefix)}
+			if tc.refusal {
+				reply = map[string]any{"type": "coverage_hold", "reason": "contradiction", "rows": []Row{}}
+			}
+			raw, err := json.Marshal(reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := decodeEarlierBound(readProtectedObject(raw, 12), session, req)
+			if tc.wantError && (err == nil || got != (Watermark{})) || !tc.wantError && (err != nil || got != prefix) {
+				t.Fatalf("bound=%+v err=%v, expected refusal %t", got, err, tc.wantError)
+			}
+		})
+	}
+}

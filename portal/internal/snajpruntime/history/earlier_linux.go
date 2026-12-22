@@ -14,6 +14,7 @@ import (
 
 type protectedEarlierRequest struct {
 	Watermark helperWatermark  `json:"watermark"`
+	Frontier  *helperWatermark `json:"frontier,omitempty"`
 	Instance  string           `json:"instance"`
 	Initial   protectedInitial `json:"initial"`
 	Directory protectedFileID  `json:"directory"`
@@ -71,7 +72,9 @@ func earlierHistoryIndex(pin *ownerlaunch.JournalPin) (unix.Stat_t, error) {
 // coverage gap. It then admits only ordinary strict pages through the
 // resulting P in a separate helper lane. No caller-supplied offset enters
 // this proof, and the original pin always remains at W.
-func (p *HelperPool) EarlierTurnsSource(ctx context.Context, admission ProtectedAdmission, executable string, delivery [32]byte) (EarlierHistory, Source, error) {
+func (p *HelperPool) EarlierTurnsSource(ctx context.Context, admission ProtectedAdmission, executable string,
+	delivery [32]byte, frontier Watermark,
+) (EarlierHistory, Source, error) {
 	if admission.Pin == nil || admission.Conversation.Member != "lead" || admission.Startup.Valid() ||
 		admission.Continuity != nil || admission.MemberDirect != nil || !canonicalPath(executable) {
 		return EarlierHistory{}, nil, ErrSourceLost
@@ -93,6 +96,13 @@ func (p *HelperPool) EarlierTurnsSource(ctx context.Context, admission Protected
 	req := protectedEarlierRequest{
 		Watermark: helperWatermark(h.pagingBound), Instance: scope.source.Owner.InstanceID, Initial: scope.initial,
 		Directory: protectedIdentity(scope.source.Directory), Journal: protectedIdentity(scope.source.Journal),
+	}
+	if frontier != (Watermark{}) {
+		if !earlierFrontierBeforeLive(frontier, Watermark(req.Watermark)) {
+			return EarlierHistory{}, nil, ErrSourceLost
+		}
+		wire := helperWatermark(frontier)
+		req.Frontier = &wire
 	}
 	proof.bound, err = runHelper(ctx, h, false, func(slot *helperSlot) (Watermark, error) {
 		fields, err := slot.child.exchangeProtected(req)
@@ -150,5 +160,19 @@ func decodeEarlierBound(fields helperFields, session string, req protectedEarlie
 		bound.End <= binaryHeaderBytes || bound.End >= req.Watermark.End {
 		return Watermark{}, ErrSourceLost
 	}
+	if req.Frontier != nil {
+		// The qualified helper echoes the exact request only after proving this
+		// predecessor against the same scan that established P and W.
+		frontier := Watermark(*req.Frontier)
+		if !earlierFrontierBeforeLive(frontier, Watermark(req.Watermark)) ||
+			!sameOrLaterBound(frontier, bound) || frontier != bound && frontier.SHA256 == bound.SHA256 {
+			return Watermark{}, ErrSourceLost
+		}
+	}
 	return bound, nil
+}
+
+func earlierFrontierBeforeLive(frontier, live Watermark) bool {
+	return frontier.valid() && frontier.Sequence > 0 && frontier.End >= binaryHeaderBytes &&
+		frontier.Sequence < live.Sequence && frontier.End < live.End && frontier.SHA256 != live.SHA256
 }
