@@ -44,6 +44,7 @@ type snajpagentWebStop struct {
 	ctx              context.Context
 	cancelPhase      context.CancelFunc
 	selectedParent   context.Context
+	publishParent    context.Context
 	actionCtx        context.Context
 	actionCancel     context.CancelFunc
 	recoveryCtx      context.Context
@@ -460,7 +461,7 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 	} else {
 		outcome, err = op.server.reconcileSnajpagentStop(ctx, op.target, op.operationID, access)
 	}
-	// A verified Pause may have handed this request to a second child.
+	// The selected Stop may have moved to Cancel or to passive publication.
 	ctx = op.ctx
 	if closeErr := op.closeStore(ctx); closeErr != nil {
 		return backend.StopResult{}, errors.Join(err, closeErr)
@@ -506,8 +507,32 @@ func (op *snajpagentWebStop) beginCancel(first context.Context) (context.Context
 	}
 	op.cancelPhase()
 	op.ctx, op.cancelPhase = next, cancel
+	op.publishParent = op.selectedParent
 	op.selectedParent = nil
 	return next, nil
+}
+
+// After synced interruption and idle, only passive publication may use the
+// original ingress parent. Both effect phases must finish on their own clocks.
+func (op *snajpagentWebStop) beginPublication(child context.Context, outcome stop.Outcome) (context.Context, error) {
+	parent := op.publishParent
+	if parent == nil || outcome.OperationID != op.selector || !outcome.Result.Complete() ||
+		!outcome.Result.Interrupted || !outcome.Result.Idle {
+		return child, nil
+	}
+	op.runtime.publication.RLock()
+	defer op.runtime.publication.RUnlock()
+	childEnd, childBounded := child.Deadline()
+	parentEnd, parentBounded := parent.Deadline()
+	if child != op.ctx || !op.currentGrantLocked(child) || op.grant.ctx.Err() != nil || op.actionCtx.Err() != nil ||
+		parent.Err() != nil || op.server.operationContext.Err() != nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	if now := time.Now(); !childBounded || !parentBounded || !now.Before(childEnd) || !now.Before(parentEnd) {
+		return nil, sessionlaunch.ErrHeld
+	}
+	op.ctx, op.publishParent = parent, nil
+	return parent, nil
 }
 
 // The caller keeps its original transition SH and exact admitted workspace
@@ -720,6 +745,13 @@ func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, oper
 	if call.intentRequired && call.intent.operationID == "" {
 		// First publication never returned to the coordinator's admit cut.
 		return stop.Outcome{}, errors.Join(err, stop.ErrHeld)
+	}
+	if access.web != nil && !call.recovery && access.selection != nil && err == nil && call.intent.operationID == outcome.OperationID {
+		var transferErr error
+		ctx, transferErr = access.web.beginPublication(ctx, outcome)
+		if transferErr != nil {
+			return stop.Outcome{}, transferErr
+		}
 	}
 	if check := call.publication(ctx, outcome); check != nil {
 		return stop.Outcome{}, errors.Join(err, check)

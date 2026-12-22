@@ -70,6 +70,110 @@ func TestSnajpagentStopLocalRecheckUsesEarlierDeadline(t *testing.T) {
 	}
 }
 
+func TestSnajpagentStopTransfersOnlyLiveCompletedPublication(t *testing.T) {
+	for _, mode := range []string{
+		"remaining request", "earlier caller", "wrong selector", "natural end", "no idle", "unproved Pause",
+		"wrong child", "expired child", "expired parent", "canceled caller", "retired grant", "canceled grant", "canceled action", "shutdown",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			end := time.Now().Add(time.Minute)
+			if mode == "earlier caller" {
+				end = end.Add(-45 * time.Second)
+			}
+			parent, cancelParent := context.WithDeadline(t.Context(), end)
+			defer cancelParent()
+			first, cancelFirst := context.WithTimeout(parent, stop.SelectedOperationTimeout)
+			defer cancelFirst()
+			grantCtx, revokeGrant := context.WithCancel(t.Context())
+			defer revokeGrant()
+			action, revokeAction := context.WithCancel(grantCtx)
+			defer revokeAction()
+			operation, shutdown := context.WithCancel(t.Context())
+			defer shutdown()
+			grant := &snajpagentHistoryGrant{ctx: grantCtx}
+			scope := grant.audience.receipt
+			op := snajpagentWebStop{
+				server: &Server{operationContext: operation}, grant: grant, lead: &snajpagentHistoryLead{audience: grant.audience},
+				runtime: &snajpagentHistoryRuntime{grants: map[SnajpagentReceiptScope]*snajpagentHistoryGrant{scope: grant}},
+				ctx:     first, cancelPhase: cancelFirst, selectedParent: parent, actionCtx: action, selector: strings.Repeat("a", 32),
+			}
+			child, err := op.beginCancel(first)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer op.cancelPhase()
+			outcome := stop.Outcome{OperationID: op.selector, Result: backend.StopResult{GoalPaused: true, Interrupted: true, Idle: true}}
+			var wantErr, wantTransfer bool
+			switch mode {
+			case "remaining request", "earlier caller":
+				wantTransfer = true
+			case "wrong selector":
+				outcome.OperationID = strings.Repeat("b", 32)
+			case "natural end":
+				outcome.Result.Interrupted = false
+			case "no idle":
+				outcome.Result.Idle = false
+			case "unproved Pause":
+				outcome.Result.GoalPaused = false
+			case "wrong child":
+				wantErr, child = true, parent
+			case "expired child", "expired parent":
+				wantErr = true
+				expired, cancelExpired := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+				defer cancelExpired()
+				if mode == "expired child" {
+					op.ctx, child = expired, expired
+				} else {
+					op.publishParent = expired
+				}
+			case "canceled caller":
+				wantErr = true
+				cancelParent()
+			case "retired grant":
+				wantErr = true
+				delete(op.runtime.grants, scope)
+			case "canceled grant":
+				wantErr = true
+				revokeGrant()
+			case "canceled action":
+				wantErr = true
+				revokeAction()
+			case "shutdown":
+				wantErr = true
+				shutdown()
+			}
+			before := op.ctx
+			publication, err := op.beginPublication(child, outcome)
+			if wantErr {
+				if !errors.Is(err, sessionlaunch.ErrHeld) || publication != nil || op.ctx != before {
+					t.Fatalf("refused transfer changed context: publication %v, error %v", publication != nil, err)
+				}
+				return
+			}
+			if !wantTransfer {
+				if err != nil || publication != child || op.ctx != before {
+					t.Fatalf("unqualified outcome left Cancel phase: %v", err)
+				}
+				return
+			}
+			if err != nil || publication != parent || op.ctx != parent || op.publishParent != nil {
+				t.Fatalf("completed transfer did not consume the original parent: %v", err)
+			}
+			if publishedEnd, ok := publication.Deadline(); !ok || !publishedEnd.Equal(end) {
+				t.Fatalf("publication end %v, want the original end %v", publishedEnd, end)
+			}
+			op.cancelPhase()
+			if second, err := op.beginPublication(child, outcome); err != nil || second != child || op.ctx != parent || publication.Err() != nil {
+				t.Fatalf("second transfer or cleanup changed original parent: %v", err)
+			}
+			cancelParent()
+			if publication.Err() != context.Canceled {
+				t.Fatalf("publication survived caller cancellation: %v", publication.Err())
+			}
+		})
+	}
+}
+
 func TestProtectedStopBorrowedCustodyRechecksAdmission(t *testing.T) {
 	for _, mode := range []string{"current", "earlier deadline", "changed origin", "authority withdrawn", "canceled", "recovery denied"} {
 		t.Run(mode, func(t *testing.T) {
