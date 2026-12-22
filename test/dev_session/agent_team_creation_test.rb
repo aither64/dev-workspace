@@ -135,12 +135,18 @@ class DevSessionTest < Minitest::Test
   end
 
   def test_portal_direct_creation_preserves_provider_through_initialization_and_retry
-    [nil, 'openai', 'pool', :inherited_daybreak].each do |choice|
-      inherited_daybreak = choice == :inherited_daybreak
+    [nil, 'openai', 'pool', :inherited_daybreak, :inherited_blue].each do |choice|
+      inherited_daybreak = %i[inherited_daybreak inherited_blue].include?(choice)
       provider = inherited_daybreak ? nil : choice
       with_workspace do |workspace|
         slug = '2026-09-22-portal-provider'
         preset = recovery_direct_team_preset
+        if choice == :inherited_blue
+          preset['leadModel'] = 'gpt-6.1-sol'
+          preset.fetch('members').each do |member|
+            member['model'] = member['role'] == 'architect' ? 'gpt-6-astra' : 'gpt-6.1-sol'
+          end
+        end
         # Large saved instructions exercise retry against a full team snapshot.
         2.times do |i|
           member = preset.fetch('members').last.merge('address' => "implementer#{i + 1}")
@@ -199,7 +205,10 @@ class DevSessionTest < Minitest::Test
             'schema' => 1, 'inputVersion' => 1, 'workspace' => workspace, 'requestId' => preparation_id,
             'receiptId' => id, 'inputDigest' => 'a' * 64, 'state' => 'handed_off', 'slug' => slug,
             'epoch' => current.fetch('deletionHistorySha256'), 'handoff' => current.fetch('request'),
-            'snapshot' => {'input' => {'daybreak' => true, 'daybreakPreset' => 'model-lead'}, 'preset' => preset}
+            'snapshot' => {
+              'input' => {'daybreak' => true, 'daybreakPreset' => choice == :inherited_blue ? 'blue-v2' : 'model-lead'},
+              'preset' => preset
+            }
           }
           File.write(File.join(pending, "#{preparation_id}.json"), JSON.generate(preparation), perm: 0o600)
           runner.instance_variable_set(:@workspace_state_root, state_root)

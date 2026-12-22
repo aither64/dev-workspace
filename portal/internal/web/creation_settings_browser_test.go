@@ -473,3 +473,39 @@ func TestStartingPresetBrowser(t *testing.T) {
 		t.Fatalf("starting preset browser: %v\n%s", err, output)
 	}
 }
+
+func TestCodexDaybreakBlueBrowser(t *testing.T) {
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		t.Skip("set PORTAL_BROWSER_TEST=1 to run the starting preset regression")
+	}
+	s, _, helper, _ := bluePresetTestServer(t)
+	server := httptest.NewUnstartedServer(nil)
+	s.config.BaseURL = "https://" + server.Listener.Addr().String()
+	s.trustedOrigins = []string{s.config.BaseURL}
+	if err := s.initUploads(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.uploadStore.MinFreeBytes = 0
+	server.Config.Handler = s.Handler()
+	server.StartTLS()
+	defer server.Close()
+	command := exec.CommandContext(t.Context(), "node", "creation_settings_browser_test.cjs", server.URL, "codex-blue-preset")
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("Blue starting preset browser: %v\n%s", err, output)
+	}
+	s.operationMu.Lock()
+	defer s.operationMu.Unlock()
+	if len(s.preparations) != 1 {
+		t.Fatalf("expected one durable preparation, got %d", len(s.preparations))
+	}
+	for _, record := range s.preparations {
+		if record.Snapshot == nil || record.Snapshot.Input.DaybreakPreset != teamruntime.DaybreakBluePreset ||
+			record.Snapshot.Input.Provider != "" || record.Snapshot.Preset.LeadModel != "fixture-override" ||
+			record.Snapshot.Preset.Members[0].Model != "gpt-6-astra" {
+			t.Fatal("admitted browser preparation changed the preset or ownership")
+		}
+	}
+	if calls, err := os.ReadFile(helper + ".calls"); err != nil || string(calls) != "hit\n" {
+		t.Fatalf("model discovery was not reused by the real POST: %q, %v", calls, err)
+	}
+}

@@ -14,19 +14,28 @@ func validDaybreakPresetInput(input preparationInput) bool {
 	model := input.DaybreakPreset
 	inheritedCodex := input.Backend == "" && input.Provider == ""
 	return input.Daybreak && (input.Provider == "openai" || inheritedCodex) &&
+		(model != teamruntime.DaybreakBluePreset || input.Backend == "") &&
 		model != "" && len(model) <= 128 && strings.TrimSpace(model) == model &&
 		validateCreationSettingValue(model) == nil
+}
+
+func (s *Server) codexDaybreakStartingPolicy() (teamruntime.DaybreakStartingPolicy, error) {
+	root := s.config.CodexDaybreakPolicyRoot
+	if root == "" {
+		root = s.config.PackageRoot
+	}
+	return teamruntime.LoadDaybreakStartingPolicy(root)
 }
 
 func (s *Server) requireDaybreakStartingPreset(input preparationInput) error {
 	if !validDaybreakPresetInput(input) {
 		return errPreparationDaybreakPreset
 	}
-	model, err := teamruntime.LoadDaybreakStartingPreset(s.config.PackageRoot)
-	if err != nil || model != input.DaybreakPreset {
-		return errPreparationDaybreakPreset
-	}
+	var selected string
 	if input.Backend == "" {
+		if policy, err := s.codexDaybreakStartingPolicy(); err == nil && policy.OffersBlue() {
+			selected = teamruntime.DaybreakBluePreset
+		}
 		catalog, state, err := s.providerState()
 		if err != nil || input.Provider == "" && state.Active != "openai" {
 			return errPreparationDaybreakPreset
@@ -35,6 +44,16 @@ func (s *Server) requireDaybreakStartingPreset(input preparationInput) error {
 		if err != nil || subscription.Kind != "subscription" {
 			return errPreparationDaybreakPreset
 		}
+	}
+	if selected == "" {
+		var err error
+		selected, err = teamruntime.LoadDaybreakStartingPreset(s.config.PackageRoot)
+		if err != nil {
+			return errPreparationDaybreakPreset
+		}
+	}
+	if selected != input.DaybreakPreset {
+		return errPreparationDaybreakPreset
 	}
 	return nil
 }

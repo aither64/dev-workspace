@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -337,12 +338,28 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 	}
 	if input.DaybreakPreset != "" {
 		preset := record.Snapshot.Preset
-		if !validDaybreakPresetInput(input) || preset == nil ||
-			strings.TrimSpace(input.Model.Value) == "" && preset.LeadModel != input.DaybreakPreset {
+		if !validDaybreakPresetInput(input) || preset == nil {
+			return errors.New("invalid Daybreak starting settings")
+		}
+		blue := input.DaybreakPreset == teamruntime.DaybreakBluePreset
+		if blue && (!input.Team.Present || !input.Catalog.Present ||
+			strings.TrimSpace(input.Team.Value) != preset.ID || input.Catalog.Value != preset.CatalogDigest) {
+			return errors.New("invalid Daybreak starting team")
+		}
+		matches := func(model string) bool {
+			if blue {
+				return teamruntime.IsDaybreakBlueProjectedModel(model)
+			}
+			return model == input.DaybreakPreset
+		}
+		leadModel := strings.TrimSpace(input.Model.Value)
+		if leadModel == "" && !matches(preset.LeadModel) || blue && leadModel != "" &&
+			(leadModel == teamruntime.DaybreakBluePreset || leadModel != preset.LeadModel ||
+				strings.TrimSpace(input.Effort.Value) != preset.LeadEffort) {
 			return errors.New("invalid Daybreak starting settings")
 		}
 		for _, member := range preset.Members {
-			if member.Model != input.DaybreakPreset {
+			if !matches(member.Model) {
 				return errors.New("invalid Daybreak starting member")
 			}
 		}
@@ -602,7 +619,9 @@ func (packages *PiDirectPackagePreflight) InspectPreparations(ctx context.Contex
 		owners[filepath.Base(userstate.WorkspaceDirectory(stateRoot, "portal", workspace))] = workspace
 	}
 	result := []PiPreparationReference{}
-	var targetDaybreakModel string
+	loadTargetDaybreak := sync.OnceValues(func() (teamruntime.DaybreakStartingPolicy, error) {
+		return teamruntime.LoadDaybreakStartingPolicy(packages.Target)
+	})
 	inventoried := 0
 	base := filepath.Join(stateRoot, "portal")
 	info, err := os.Lstat(base)
@@ -657,10 +676,9 @@ func (packages *PiDirectPackagePreflight) InspectPreparations(ctx context.Contex
 				return nil, errors.New("preparation namespace identity mismatch")
 			}
 			if packages != nil && record.Snapshot != nil && record.Snapshot.Input.DaybreakPreset != "" {
-				if targetDaybreakModel == "" {
-					targetDaybreakModel, err = teamruntime.LoadDaybreakStartingPreset(packages.Target)
-				}
-				if err != nil || targetDaybreakModel != record.Snapshot.Input.DaybreakPreset {
+				policy, err := loadTargetDaybreak()
+				marker := record.Snapshot.Input.DaybreakPreset
+				if err != nil || marker != policy.Model && marker != policy.CodexPolicy {
 					return nil, errors.New("target package cannot continue a saved Daybreak starting preset")
 				}
 			}

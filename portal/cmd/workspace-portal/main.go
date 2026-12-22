@@ -894,10 +894,15 @@ func teamPresetCommand(args []string) error {
 		if err != nil {
 			return fmt.Errorf("load live Codex models: %w", err)
 		}
+		blue := false
 		if *daybreak && effectiveProvider == "openai" {
-			daybreakModel, err := teamruntime.LoadDaybreakStartingPreset(*packageRoot)
+			policy, err := teamruntime.LoadDaybreakStartingPolicy(*packageRoot)
 			if err != nil {
 				return err
+			}
+			daybreakModel := policy.Model
+			if policy.OffersBlue() {
+				daybreakModel = teamruntime.DaybreakBluePreset
 			}
 			if daybreakModel != "" {
 				catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
@@ -909,6 +914,7 @@ func teamPresetCommand(args []string) error {
 					return err
 				}
 				if subscription.Kind == "subscription" {
+					blue = daybreakModel == teamruntime.DaybreakBluePreset
 					preset, err = teamruntime.ProjectDaybreakPreset(preset, daybreakModel)
 					if err != nil {
 						return err
@@ -926,7 +932,11 @@ func teamPresetCommand(args []string) error {
 			preset.LeadModel, preset.LeadEffort = settings.Model, settings.ReasoningEffort
 		}
 		if *daybreak {
-			if err := teamruntime.ValidateDaybreakWorkers(models, codex.ThreadSettings{Model: preset.LeadModel, ReasoningEffort: preset.LeadEffort}, preset.Members); err != nil {
+			validate := teamruntime.ValidateDaybreakWorkers
+			if blue {
+				validate = teamruntime.ValidateDaybreakBlueWorkers
+			}
+			if err := validate(models, codex.ThreadSettings{Model: preset.LeadModel, ReasoningEffort: preset.LeadEffort}, preset.Members); err != nil {
 				return err
 			}
 		}
@@ -1072,6 +1082,11 @@ func serve(args []string) error {
 		return err
 	}
 	options.serving = selection
+	var codexDaybreakPolicyRoot string
+	if selection != nil {
+		// In nested pairing, selection.packageRoot may name the incumbent.
+		codexDaybreakPolicyRoot = filepath.Dir(filepath.Dir(selection.executable))
+	}
 	piProviderConfig, piProviderError := loadServePiProviderConfiguration(options.packageRoot)
 	logger := log.New(os.Stderr, "workspace-portal: ", log.LstdFlags|log.LUTC)
 	stopContext, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -1200,7 +1215,8 @@ func serve(args []string) error {
 		PiHostStateRoot: options.piHostStateRoot,
 		RecoverSessions: true,
 		PackageRoot:     options.packageRoot, WorkspaceName: options.workspaceName, RegistrationMarker: options.registrationMarker,
-		CodexSocket: options.codexSocket, CodexVersion: options.codexVersion,
+		CodexDaybreakPolicyRoot: codexDaybreakPolicyRoot,
+		CodexSocket:             options.codexSocket, CodexVersion: options.codexVersion,
 		NamingSocket: namingSocket, NamingModelCatalogFile: namingCatalog,
 		ClusterProviders: options.clusterProviders,
 		Logger:           logger, Codex: codexClient,
