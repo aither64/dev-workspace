@@ -79,6 +79,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
   // Keep the extracted renderer out of the shared VM's collaborator bindings.
   vm.runInContext("(() => {"+section("  const renderThread = ", "    monitorView?.selectionChanged();")+"};\nglobalThis.observeThread=renderThread;})();",context);
   vm.runInContext("let draftGeneration = 0;\n" +
+    section("  const messageDispatchStorageKey =", "  // This tab owns dispatch order") +
     section("  const markMessageOutcomeUnknown =", "  const recoverPlanAttempts =") +
     section("    const dispatchThreadID =", "    bindComposerActions(form, listen") +
     "\nglobalThis.submit = submitMessage; globalThis.retry = retryMessageReceipt; globalThis.resend = resendMessageReceipt;", context);
