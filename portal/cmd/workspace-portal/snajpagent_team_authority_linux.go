@@ -4,12 +4,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/maintenance"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/tasks"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 )
 
@@ -166,7 +169,40 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth, dige
 			return checkAuthority(ctx, true)
 		})
 	}
-	return portalweb.SnajpagentSupervisorTeam(config, authority.HostHelper)
+	team := portalweb.SnajpagentSupervisorTeam(config, authority.HostHelper)
+	// The marker belongs to the exact native derivation selected by this app.
+	marker, err := os.ReadFile(filepath.Join(filepath.Dir(filepath.Dir(native)), "share/snajpagent/host-tasks"))
+	if err == nil && string(marker) == "1\n" {
+		definition, _ := json.Marshal(map[string]any{"v": 1, "type": "host_tool", "instructions": tasks.Description,
+			"tool": map[string]any{"name": tasks.ToolName, "description": tasks.Description, "parameters": tasks.Schema()}})
+		team.Tasks = &supervisor.TaskTool{Definition: definition, Call: func(ctx context.Context, host supervisor.Observation, ref supervisor.WorkerRequestRef, owner ownerlaunch.Owner, raw json.RawMessage) (string, bool) {
+			scoped := config
+			scoped.Scope.Slug = host.Descriptor.Slug
+			request, err := tasks.Decode(raw)
+			if err != nil {
+				return err.Error(), true
+			}
+			write := request.Action != "get" && request.Action != "list"
+			op, err := portalweb.OpenSnajpagentTeamScope(ctx, scoped, write, false, "", nil)
+			if err != nil {
+				return "The current task session is unavailable.", true
+			}
+			defer op.Close(ctx)
+			valid := op.Custody.Supervisor == host && host.Descriptor.Workspace == authority.WorkspaceRoot && host.Descriptor.AppStorePath == app
+			if ref.Member == "lead" {
+				valid = valid && op.Custody.Worker == ref && op.Custody.Owner == owner
+			} else {
+				proof, err := op.VerifyReadyMember(ctx, ref.Member, authority.HostHelper)
+				valid = valid && err == nil && proof.WorkerRef == ref && proof.Worker.Owner == owner
+			}
+			if !valid || op.Check(ctx) != nil {
+				return "The current task caller is unavailable.", true
+			}
+			caller := tasks.Caller{HostProfile: paths.HostProfile, AuthorityDir: paths.AuthorityDir, Root: paths.UserStateRoot, Workspace: authority.WorkspaceRoot, Slug: host.Descriptor.Slug, Identity: host.Descriptor.Incarnation, Actor: ref.Member, DevSession: filepath.Join(paths.HostProfile, "bin", "dev-session")}
+			return caller.Tool(ctx, request)
+		}}
+	}
+	return team
 }
 
 func readSnajpagentTeamPaths(hostHelper string) (snajpagentTeamPaths, error) {
