@@ -1,8 +1,13 @@
 #tasks .task-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); gap: .75rem; }
 #tasks label, #tasks-list, #task-form fieldset { display: grid; gap: .5rem; min-width: 0; }
 #tasks select, #tasks input, #tasks textarea { width: 100%; min-width: 0; }
+#tasks #tasks-filters { grid-template-columns: repeat(auto-fit, minmax(min(9rem, 100%), 1fr)); }
 #tasks-list, #tasks-filters { margin-top: 1rem; }
 #tasks-list button { width: 100%; text-align: left; color: var(--text); font-weight: normal; }
+#tasks-list button.subtask { margin-left: 1.25rem; width: calc(100% - 1.25rem); border-left: 2px solid var(--accent); }
+#tasks-list .task-labels { display: flex; flex-wrap: wrap; gap: .4rem; }
+#tasks-list .task-labels span, #tasks-list .muted, #tasks-list .task-note { max-width: 100%; overflow-wrap: anywhere; min-width: 0; }
+#tasks-list .task-note { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: .9rem; }
 #tasks-list button:hover { border-color: var(--accent); }
 #tasks-list .operation-state.pending { max-height: none; flex: none; }
 #tasks-list strong, #task-history li { white-space: pre-wrap; overflow-wrap: anywhere; }

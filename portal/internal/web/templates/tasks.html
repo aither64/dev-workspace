@@ -14,11 +14,13 @@
   <p class="muted" id="tasks-summary"></p>
   <p class="operation-progress" id="tasks-result" role="status" hidden></p>
   <div class="task-fields" id="tasks-filters">
+    <label>View<select id="tasks-view"><option value="priority">Priority order</option><option value="group">By parent</option></select></label>
     <label>Milestone<select id="tasks-milestone"></select></label>
     <label>Owner<select id="tasks-owner"></select></label>
     <label>Status<select id="tasks-status"></select></label>
     <label>Priority<select id="tasks-priority"></select></label>
-    <label>Search<input type="search" id="tasks-search" placeholder="Title or description"></label>
+    <label>Label<select id="tasks-label"></select></label>
+    <label>Search<input type="search" id="tasks-search" placeholder="ID or text"></label>
   </div>
   <div id="tasks-list"></div>
   <dialog id="task-detail" aria-labelledby="task-heading">
@@ -35,8 +37,11 @@
         <div class="task-fields">
           <label>Owner<select name="owner"></select></label>
           <label>Milestone<select name="milestone"></select></label>
+          <label>Parent task<select name="parent"></select></label>
         </div>
-        <label>Depends on<input name="depends" placeholder="Item numbers separated by commas" pattern="[0-9, ]*"></label>
+        <label>Labels<input name="labels" placeholder="Separate labels with commas" maxlength="16000" list="task-labels"></label>
+        <datalist id="task-labels"></datalist>
+        <label>Depends on<input name="depends" placeholder="Task IDs separated by commas" pattern=" *(?:[Dd][Ee][Vv]-)?[0-9]+(?:[, ]+(?:[Dd][Ee][Vv]-)?[0-9]+)* *"></label>
         <label>Progress note<textarea name="note" rows="2" maxlength="16000"></textarea></label>
       </fieldset>
       <p class="muted" id="task-delivery"></p>

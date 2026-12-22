@@ -16,14 +16,14 @@ import (
 )
 
 const ToolName = "session_tasks"
-const Description = "List, get, create or update private session tasks and milestones. List with ready=true to pick unblocked to-do work in priority order, highest first. Use get for the description and notes. If nextOffset is present, pass it as offset to read more. Pass the current id and version for edits. Set owner to assign silently. Use send with an existing id and version to notify a member when notifyVia is send. For room, use irc_state then irc_send with the exact @nick. For team, use Team controls. Check unknown delivery before retrying. Members may capture unassigned work and report status or notes on their own tasks. Only the lead accepts completion. Set session for read-only peer lookups. Keep internal IDs out of project history."
+const Description = "List, get, create or update private session tasks and milestones. List with ready=true to pick unblocked to-do work in priority order, highest first. Use get for the description and notes. If compact is true, use the portal for omitted fields. Use ref (DEV- followed by the number) or numeric id. Use labels (string array) and parent (numeric task ID) to organize work or filter list. Subtasks inherit the parent milestone. Clear with labels=[] or parent=0. If nextOffset is present, pass it as offset to read more. Pass the current id or ref and version for edits. Set owner to assign silently. Use send with an existing id and version to notify a member when notifyVia is send. For room, use irc_state then irc_send with the exact @nick. For team, use Team controls. Check unknown delivery before retrying. Members may capture unassigned work and report status or notes on their own tasks. Use note for progress and explain blockers with status=blocked. Only the lead accepts completion. Set session for read-only peer lookups. Keep internal IDs out of project history."
 
 func Schema() map[string]any {
 	props := map[string]any{}
-	for _, name := range []string{"session", "title", "description", "owner", "note"} {
+	for _, name := range []string{"session", "title", "description", "owner", "note", "ref"} {
 		props[name] = map[string]string{"type": "string"}
 	}
-	for _, name := range []string{"id", "version", "milestone", "offset"} {
+	for _, name := range []string{"id", "version", "milestone", "offset", "parent"} {
 		props[name] = map[string]string{"type": "integer"}
 	}
 	props["action"] = map[string]any{"type": "string", "enum": []string{"list", "get", "create", "update", "send"}}
@@ -31,6 +31,7 @@ func Schema() map[string]any {
 	props["priority"] = map[string]any{"type": "string", "enum": priorities}
 	props["kind"] = map[string]any{"type": "string", "enum": []string{"task", "bug", "feature", "milestone"}}
 	props["status"] = map[string]any{"type": "string", "enum": []string{"todo", "doing", "blocked", "review", "done", "dropped"}}
+	props["labels"] = map[string]any{"type": "array", "items": map[string]string{"type": "string"}}
 	props["depends"] = map[string]any{"type": "array", "items": map[string]string{"type": "integer"}}
 	return map[string]any{"type": "object", "properties": props, "required": []string{"action"}, "additionalProperties": false}
 }
@@ -216,9 +217,19 @@ func (c Caller) Tool(ctx context.Context, r Request) (string, bool) {
 	}
 	// Keep native replies inside the managed writer's 128 KiB result
 	// packet, including the second JSON encoding of the text field.
-	if r.Action == "list" {
-		for i := range result.Items {
-			result.Items[i].Description = ""
+	for i := range result.Items {
+		item := &result.Items[i]
+		// History already contains the complete note. Avoid duplicating it
+		// on get, and only preview the latest update on the queue.
+		if r.Action == "get" {
+			item.Latest = nil
+		} else if r.Action == "list" {
+			item.Description = ""
+			if item.Latest != nil {
+				if text := []rune(item.Latest.Note); len(text) > 256 {
+					item.Latest.Note = string(text[:256]) + "…"
+				}
+			}
 		}
 	}
 	for {
@@ -237,6 +248,14 @@ func (c Caller) Tool(ctx context.Context, r Request) (string, bool) {
 		case r.Action == "get" && len(result.History) > 1:
 			result.History = result.History[:len(result.History)/2]
 			result.NextOffset = r.Offset + len(result.History)
+		case len(result.Items) == 1 && !result.Compact:
+			// One escaped note can occupy most of the packet. Preserve its
+			// history and the saved revision even when metadata cannot fit.
+			item := &result.Items[0]
+			item.Description, item.Latest, item.Labels = "", nil, nil
+			item.Depends, item.Waiting = nil, nil
+			result.Owners = nil
+			result.Compact = true
 		default:
 			return "The task is too large for this tool. Check it in the portal before retrying.", true
 		}
