@@ -6989,6 +6989,8 @@
             before = olderPage && roomPage?.route === route ? roomPage.before : 0;
           } else if (routes[0].token !== route) throw new Error();
           boundary = status.boundary;
+          // The validated status should leave a full budget for the signed page.
+          read.renew();
           try {
             result = await ask("irc-read", {route, boundary, before});
             break;

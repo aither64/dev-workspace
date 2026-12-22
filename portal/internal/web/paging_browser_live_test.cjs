@@ -5431,6 +5431,119 @@ async function checkPublicHistory(page, baseURL, slug) {
   console.log("Mounted public History verified a strict Newest transition with fresh cursors and the retained draft");
 }
 
+async function checkProtectedRoomClock(page, baseURL, slug, mode, stepped) {
+  const calls = [], errors = [];
+  const scope = "e".repeat(64), teamScope = "b".repeat(64);
+  const gates = {status: Promise.withResolvers(), read: Promise.withResolvers()};
+  const released = {status: Promise.withResolvers(), read: Promise.withResolvers()};
+  page.on("pageerror", error => errors.push(error.message));
+  page.setDefaultTimeout(5000);
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.roomAborts = [];
+    window.fetch = (url, options) => {
+      if (!new URL(url, location.href).pathname.endsWith("/team") || options?.method !== "POST") {
+        return fetch(url, options);
+      }
+      const {action} = JSON.parse(options.body);
+      const start = Date.now(), signal = options.signal;
+      const recordAbort = () => {
+        window.roomAborts.push({action, reason: signal.reason.name, elapsed: Date.now() - start});
+      };
+      signal.addEventListener("abort", recordAbort, {once: true});
+      return fetch(url, options).finally(() => signal.removeEventListener("abort", recordAbort));
+    };
+  });
+  if (stepped) await page.route(url => url.pathname === `/${slug}/`, async route => {
+    const response = await route.fetch();
+    const source = await response.text();
+    const binding = '<meta name="protected-conversation-binding"';
+    assert.ok(source.includes(binding));
+    return route.fulfill({response, body: source.replace(binding, binding + ' data-protected-read-steps="1"')});
+  });
+  await page.route("**/thread/page", route => route.fulfill({
+    headers: {"X-Workspace-History-Projection": "public-v1", "X-Workspace-Send-Frontier": "f".repeat(64)},
+    json: {threadId: scope, status: "idle", hasOlder: false, olderCursor: null,
+      entries: [{itemId: "1".repeat(32) + "/0", kind: "agentMessage", text: "Room clock fixture"}]},
+  }));
+  await page.route("**/activity", route => route.fulfill({json: {threadId: scope, currentState: "idle", observedAtMs: Date.now()}}));
+  await page.route("**/queue", route => route.fulfill({json: []}));
+  await page.route("**/team", async route => {
+    const request = route.request(), input = request.postDataJSON();
+    assert.equal(request.method(), "POST");
+    assert.equal(request.headers()["x-workspace-team-scope"], teamScope);
+    assert.equal(input.address, "lead");
+    assert.equal(input.irc.generation, "c".repeat(32));
+    const action = input.action;
+    assert.ok(action === "irc-status" || action === "irc-read");
+    const hop = action === "irc-status" ? "status" : "read";
+    assert.equal(request.headers()["x-workspace-read-step"], stepped && hop === "read" ? "1" : undefined);
+    if (hop === "read") assert.equal(input.irc.before, 0);
+    // The existing Go handler issues and verifies the signed route and boundary.
+    const response = await route.fetch({headers: {...request.headers(), "X-Fixture-IRC-Sequence": "40"}});
+    assert.equal(response.status(), 200);
+    calls.push(action);
+    await gates[hop].promise;
+    try {
+      await route.fulfill({response});
+    } catch (error) {
+      // Playwright may already have torn down the intercepted request on abort.
+      const aborted = await page.evaluate(action => window.roomAborts.some(record => record.action === action), action);
+      if (!aborted) throw error;
+    } finally { released[hop].resolve(); }
+  });
+
+  await page.goto(`${baseURL}/${slug}/#codex`);
+  await expect(page.getByText("Room clock fixture", {exact: true})).toBeVisible();
+  const rows = page.locator('[data-transcript-entry-key^="team-irc:"]');
+  const notice = page.locator("#protected-transcript-source");
+  const aborts = () => page.evaluate(() => window.roomAborts);
+  await page.locator('[data-transcript-filter="team"]').click();
+  await expect.poll(() => calls.slice()).toEqual(["irc-status"]);
+  if (mode === "combined") await page.clock.fastForward(4_000);
+  if (mode === "status-timeout") await page.clock.fastForward(8_100);
+  gates.status.resolve();
+  await released.status.promise;
+  if (mode === "status-timeout") {
+    await expect(notice).toHaveText("The team room is unavailable.");
+    const records = await aborts();
+    assert.deepEqual(records.map(({action, reason}) => [action, reason]), [["irc-status", "TimeoutError"]]);
+    console.log("Room clock", mode, JSON.stringify(records));
+    await expect(rows).toHaveCount(0);
+    assert.deepEqual(calls, ["irc-status"]);
+    assert.deepEqual(errors, []);
+    return;
+  }
+  await expect.poll(() => calls.slice()).toEqual(["irc-status", "irc-read"]);
+  if (mode === "combined") await page.clock.fastForward(5_000);
+  if (mode === "read-timeout") await page.clock.fastForward(8_100);
+  if (mode === "view") await page.locator('[data-transcript-filter="messages"]').click();
+  if (mode === "pause") await page.locator("#session-tab-team").click();
+  if (mode === "authority") await page.locator("#team").evaluate(node => { node.dataset.protectedTeam = "a".repeat(64); });
+  if (["view", "pause", "authority"].includes(mode)) {
+    await expect.poll(aborts).toHaveLength(1);
+  }
+  gates.read.resolve();
+  await released.read.promise;
+  if (mode === "combined" || mode === "fast") {
+    await expect.poll(async () => await rows.count() > 0 || (await aborts()).length > 0).toBe(true);
+    console.log("Room clock", mode, stepped ? "stepped" : "one-shot",
+      JSON.stringify({rows: await rows.count(), aborts: await aborts()}));
+    assert.deepEqual(await aborts(), [], "the first read has its own budget");
+    await expect(rows.last()).toContainText("Shared content 40");
+  } else {
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    const records = await aborts();
+    assert.deepEqual(records.map(({action, reason}) => [action, reason]),
+      [["irc-read", mode === "read-timeout" ? "TimeoutError" : "AbortError"]]);
+    await expect(rows).toHaveCount(0);
+    console.log("Room clock", mode, JSON.stringify(records));
+  }
+  assert.deepEqual(calls, ["irc-status", "irc-read"]);
+  assert.deepEqual(errors, []);
+}
+
 async function checkProtectedReadSteps(page, baseURL, slug) {
   const scope = "e".repeat(64), memberScope = "a".repeat(64), teamScope = "b".repeat(64);
   const stepHeader = "x-workspace-read-step";
@@ -8651,6 +8764,20 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       try { await checkProtectedFIFO(fifo, baseURL, protectedSlug); }
       finally { await fifo.close(); }
       console.log("Ordinary Send, original-ID recovery and independent FIFO handoff passed");
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "tabs-room-clock") {
+      const failures = [];
+      for (const [mode, stepped] of [
+        ["fast", false], ["status-timeout", false], ["read-timeout", true],
+        ["view", false], ["pause", true], ["authority", true], ["combined", false], ["combined", true],
+      ]) {
+        const page = await browser.newPage({ignoreHTTPSErrors: true});
+        try { await checkProtectedRoomClock(page, baseURL, protectedSlug, mode, stepped); }
+        catch (error) { failures.push({mode, stepped}); console.error(error); }
+        finally { await page.close(); }
+      }
+      assert.deepEqual(failures, [], "mounted Room clock controls failed");
       return;
     }
     if (protectedSlug && process.argv[4] === "read-steps") {
