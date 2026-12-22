@@ -430,6 +430,16 @@ private workspace authority directory in `snajpagent-display.witness` (mode
 revision. The reader checks the owner and login on each read. This recovery
 applies only to display. Send, Archive and Revive retain their own checks.
 
+For a retained fixed-gateway Full Team with the qualified earlier History
+writer, a fresh selected Member read can use the strict protected reader
+when the original Startup witness proves that the named login changed.
+The Member must be idle and have no issued or pending Member input.
+The portal checks the original owner, journal cut, files and delivery
+scope again for every continuation and before publication. The strict
+reader must cover the selected Member's journal. A generic display
+failure supplies no recovery proof, and a selected display cursor keeps
+its original projection.
+
 On a fixed-gateway Full Team, protected History can remain readable after a
 verified provider failure. Deploy matching versions of the native writer,
 History reader, portal and browser assets together. The reader needs

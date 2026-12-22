@@ -261,6 +261,12 @@ func (timing *snajpagentMemberHistoryTiming) selectDisplay(revision uint64, scop
 }
 
 func (timing *snajpagentMemberHistoryTiming) selectStrict(revision uint64, scope string, prior *snajpagentPublicHistoryReader) bool {
+	return timing.selectStrictFrom(revision, scope, prior, false)
+}
+
+func (timing *snajpagentMemberHistoryTiming) selectStrictFrom(revision uint64, scope string,
+	prior *snajpagentPublicHistoryReader, unselected bool,
+) bool {
 	timing.mu.Lock()
 	defer timing.mu.Unlock()
 	if !timing.acceptRevision(revision) {
@@ -268,7 +274,7 @@ func (timing *snajpagentMemberHistoryTiming) selectStrict(revision uint64, scope
 	}
 	current := timing.samples[scope]
 	if current.strict {
-		return true
+		return !unselected
 	}
 	if (current.display == nil) != (prior == nil) || prior != nil && *current.display != *prior {
 		return false
@@ -299,10 +305,11 @@ func (timing *snajpagentMemberHistoryTiming) load(revision uint64, scope string)
 }
 
 type snajpagentMemberProjection struct {
-	revision uint64
-	reader   snajpagentPublicHistoryReader
-	strict   bool
-	prior    *snajpagentPublicHistoryReader
+	revision   uint64
+	reader     snajpagentPublicHistoryReader
+	strict     bool
+	prior      *snajpagentPublicHistoryReader
+	unselected bool
 }
 
 func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.ResponseWriter, grant *snajpagentHistoryGrant,
@@ -322,6 +329,41 @@ func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.Respons
 	}
 	if addCaption != nil {
 		addCaption(ctx, &page)
+	}
+	s.presentSnajpagentHistory(&page)
+	w.Header().Set(snajpagentHistoryMarkdownHeader, "1")
+	value := map[string]any{"member": address, "transcript": page}
+	if display != nil && display.unselected {
+		transport := newSnajpagentHistoryTransport(w)
+		if transport == nil || transport.boundJSON(ctx) != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer transport.abortUnfinished()
+		transport.stageBody, transport.checkBodyFirst = true, true
+		transport.rememberTiming = rememberTiming
+		// Recheck before any write and again before the staged body. A denied
+		// or superseded read cannot select strict or expose the page rows.
+		firstWrite := true
+		transport.checkPublication = func(ctx context.Context) error {
+			if err := recheck(ctx); err != nil {
+				return err
+			}
+			if firstWrite {
+				firstWrite = false
+				current := grant.memberTiming.load(display.revision, page.ThreadID)
+				if current.strict || current.display != nil {
+					return history.ErrSourceLost
+				}
+			} else if !grant.memberTiming.selectStrictFrom(display.revision, page.ThreadID, nil, true) {
+				return history.ErrSourceLost
+			}
+			return nil
+		}
+		w.Header().Set(snajpagentPublicHistoryHeader, snajpagentStrictHistoryVersion)
+		s.writeJSON(transport, http.StatusOK, value)
+		transport.finish()
+		return
 	}
 	if display != nil {
 		check := recheck
@@ -343,10 +385,7 @@ func (s *Server) publishSnajpagentMemberPage(ctx context.Context, w http.Respons
 			return nil
 		}
 	}
-	s.presentSnajpagentHistory(&page)
-	w.Header().Set(snajpagentHistoryMarkdownHeader, "1")
-	s.publishSnajpagentPreparedTeamJSON(ctx, w, http.StatusOK,
-		map[string]any{"member": address, "transcript": page}, recheck, nil, rememberTiming)
+	s.publishSnajpagentPreparedTeamJSON(ctx, w, http.StatusOK, value, recheck, nil, rememberTiming)
 }
 
 func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) bool {
@@ -493,8 +532,57 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 		key := snajpagentPublicHistoryCursorKey(runtime.key, *selection.display)
 		projectionKey = hex.EncodeToString(key[:])
 	}
+	var step *history.ReadStep
+	var err error
+	checkScope := func(ctx context.Context) error {
+		if err := op.Check(ctx); err != nil {
+			return err
+		}
+		if request.reader != "" {
+			current, err := services.openReader(ctx, request.executable)
+			if err != nil || current != request.reader ||
+				step != nil && (grant.ctx.Err() != nil || !services.historyReadSteps(current)) {
+				return history.ErrSourceLost
+			}
+		}
+		return nil
+	}
+	prefer := s.prefersSnajpagentPrimaryMemberDisplay(op, ready, request) && cursor == "" && !selection.strict
 	selector := identity.ScopeKey + "\x00" + projectionKey + "\x00" + strconv.FormatBool(selection.strict) + "\x00" + r.URL.RawQuery
-	ctx, step, err := beginSnajpagentReadStep(ctx, grant, handle, "member-history", selector,
+	publicRequest := request
+	publicRequest.memberDirect = nil
+	var publicPin snajpagentPinnedHistory
+	var publicProof *snajpagentBoundMemberPublicHistory
+	var publicErr error
+	var recoveryCheck func(context.Context) error
+	// A strict recovery continuation must match a newly admitted witness and cut.
+	if s.canRecoverSnajpagentMemberStrict(op, request, prefer, selection) {
+		publicPin, publicErr = services.open(ctx, grant.helpers, publicRequest)
+		if publicPin.close != nil {
+			defer publicPin.close()
+		}
+		if publicErr == nil && (publicPin.source == nil || publicPin.recheck == nil || publicPin.close == nil) {
+			publicErr = history.ErrSourceLost
+		}
+		if publicErr == nil {
+			bound, err := s.bindSnajpagentMemberPublicHistory(ctx, op, grant, ready, publicRequest, publicPin, nil)
+			publicErr = err
+			if err == nil {
+				publicProof = &bound
+				defer bound.close()
+				scope, check, err := bound.strictRecovery(ctx, request, publicPin, checkScope, s.config.SnajpagentNew.CheckOperator)
+				if err != nil {
+					http.NotFound(w, r)
+					return
+				}
+				if check != nil {
+					recoveryCheck = check
+					selector += "\x00" + scope + "\x00" + inputdelivery.Digest(ready.WorkerRef)
+				}
+			}
+		}
+	}
+	ctx, step, err = beginSnajpagentReadStep(ctx, grant, handle, "member-history", selector,
 		request.turns && services.paging && services.historyReadSteps(request.reader))
 	if err != nil {
 		http.NotFound(w, r)
@@ -510,21 +598,6 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 		stopGrant := context.AfterFunc(grant.ctx, cancel)
 		defer stopGrant()
 	}
-	checkScope := func(ctx context.Context) error {
-		if err := op.Check(ctx); err != nil {
-			return err
-		}
-		if request.reader != "" {
-			current, err := services.openReader(ctx, request.executable)
-			if err != nil || current != request.reader ||
-				step != nil && (grant.ctx.Err() != nil || !services.historyReadSteps(current)) {
-				return history.ErrSourceLost
-			}
-		}
-		return nil
-	}
-	primary := s.prefersSnajpagentPrimaryMemberDisplay(op, ready, request)
-	prefer := primary && cursor == "" && !selection.strict
 	if lane != 0 && lane != history.ReadStepStrict && lane != history.ReadStepDisplay {
 		http.NotFound(w, r)
 		return
@@ -532,19 +605,22 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 	// A strict continuation admitted with a selected display reader already
 	// took the exact issued-input fallback. Its selector binds that reader.
 	issued := lane == history.ReadStepStrict && selection.display != nil
-	if lane == history.ReadStepDisplay || lane == 0 && (selection.display != nil || prefer) {
-		publicRequest := request
-		// The qualified display path proves its own input inventory. Keep the
-		// original callback for an independently pinned strict fallback.
-		publicRequest.memberDirect = nil
+	if recoveryCheck == nil && (lane == history.ReadStepDisplay || lane == 0 && (selection.display != nil || prefer)) {
 		err := func() error {
-			pinned, err := services.open(ctx, grant.helpers, publicRequest)
-			if err != nil || pinned.source == nil || pinned.recheck == nil || pinned.close == nil {
-				return history.ErrSourceLost
+			if publicErr != nil {
+				return publicErr
 			}
-			defer pinned.close()
+			pinned := publicPin
+			if publicProof == nil {
+				var err error
+				pinned, err = services.open(ctx, grant.helpers, publicRequest)
+				if err != nil || pinned.source == nil || pinned.recheck == nil || pinned.close == nil {
+					return history.ErrSourceLost
+				}
+				defer pinned.close()
+			}
 			return s.serveSnajpagentMemberPublicHistory(ctx, w, r, op, grant, ready, identity,
-				publicRequest, pinned, cursor, selection.display, checkScope, step)
+				publicRequest, pinned, cursor, selection.display, checkScope, step, publicProof)
 		}()
 		if err == nil {
 			return
@@ -567,6 +643,22 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 		return
 	}
 	defer pinned.close()
+	checkStrict := func(ctx context.Context) error {
+		if recoveryCheck != nil {
+			if err := recoveryCheck(ctx); err != nil {
+				return err
+			}
+		} else if err := checkScope(ctx); err != nil {
+			return err
+		}
+		return pinned.recheck(ctx)
+	}
+	if recoveryCheck != nil && (lane == history.ReadStepDisplay || pinned.active || pinned.state.Active || pinned.idlePin == nil ||
+		pinned.snapshot != publicPin.snapshot || pinned.bound != publicPin.bound || pinned.authDirectory != publicPin.authDirectory ||
+		pinned.state.Startup != request.startup || checkStrict(ctx) != nil) {
+		http.NotFound(w, r)
+		return
+	}
 	source := pinned.source
 	var timing *snajpagentHistoryTiming
 	roleSHA256 := snajpagentHistoryForkRoleSHA256(request.fork)
@@ -586,13 +678,13 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 	}
 	proof := snajpagentMemberHistoryProof{identity: identity, reader: request.reader, cursorKey: cursorKey, snapshot: pinned.snapshot}
 	page, err := reader.ReadPage(ctx, identity, cursor)
-	if cursor == "" && !prefer && !selection.strict && errors.Is(err, history.ErrProtectedUnsupported) {
+	if recoveryCheck == nil && cursor == "" && !prefer && !selection.strict && errors.Is(err, history.ErrProtectedUnsupported) {
 		publicStep := step
 		if lane == history.ReadStepStrict {
 			publicStep = step.PublicFallback()
 			ctx = publicStep.Context(ctx)
 		}
-		if err := s.serveSnajpagentMemberPublicHistory(ctx, w, r, op, grant, ready, identity, request, pinned, cursor, nil, checkScope, publicStep); err != nil {
+		if err := s.serveSnajpagentMemberPublicHistory(ctx, w, r, op, grant, ready, identity, request, pinned, cursor, nil, checkScope, publicStep, nil); err != nil {
 			http.NotFound(w, r)
 		}
 		return
@@ -605,7 +697,10 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 				current.display != nil && *current.display != *selection.display {
 				return history.ErrSourceLost
 			}
-			return errors.Join(checkScope(ctx), pinned.recheck(ctx))
+			if recoveryCheck == nil {
+				return errors.Join(checkScope(ctx), pinned.recheck(ctx))
+			}
+			return checkStrict(ctx)
 		}
 		if err := s.publishSnajpagentTeamReadProgress(ctx, w, grant, progress, check); err != nil {
 			http.NotFound(w, r)
@@ -613,7 +708,7 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 		return
 	}
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && pinned.observe != nil {
+		if recoveryCheck == nil && errors.Is(err, context.DeadlineExceeded) && pinned.observe != nil {
 			observe := func(ctx context.Context) (sessionview.State, error) {
 				if err := checkScope(ctx); err != nil {
 					return sessionview.State{}, err
@@ -633,7 +728,7 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 		timing = nil
 	}
 	var caption backend.TranscriptEntry
-	if cursor == "" && request.memberCaption != nil && request.reader != "" && !movingStep {
+	if recoveryCheck == nil && cursor == "" && request.memberCaption != nil && request.reader != "" && !movingStep {
 		sample, cancel := snajpagentOptionalMemberRead(ctx)
 		caption = s.readSnajpagentMemberCaption(sample, op, grant, request, pinned, timing)
 		cancel()
@@ -645,11 +740,11 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 			(!issued || selection.display == nil || *current != *selection.display) {
 			return history.ErrSourceLost
 		}
+		if caption.ItemID == "" {
+			return checkStrict(ctx)
+		}
 		if err := checkScope(ctx); err != nil {
 			return err
-		}
-		if caption.ItemID == "" {
-			return pinned.recheck(ctx)
 		}
 		state, err := pinned.observe(ctx)
 		if err != nil {
@@ -672,8 +767,8 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 		}
 	}
 	var projection *snajpagentMemberProjection
-	if cursor == "" && (issued || selection.strict) {
-		projection = &snajpagentMemberProjection{revision: revision, strict: true, prior: selection.display}
+	if cursor == "" && (issued || selection.strict || recoveryCheck != nil) {
+		projection = &snajpagentMemberProjection{revision: revision, strict: true, prior: selection.display, unselected: recoveryCheck != nil}
 	}
 	var rememberTiming func()
 	if timing != nil {

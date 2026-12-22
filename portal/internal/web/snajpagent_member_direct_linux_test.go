@@ -707,14 +707,23 @@ func TestSnajpagentMemberDirectEvidence(t *testing.T) {
 				t.Fatalf("synthetic member attempt update: %v", err)
 			}
 		}
-		save(nil, reserved)
 		request := snajpagentProtectedSourceRequest{ref: target, owner: issuer}
+		if _, ok, err := snajpagentMemberStrictInputs(ctx, store, request); err != nil || !ok {
+			t.Fatal("empty selected Member census must qualify", ok, err)
+		}
+		save(nil, reserved)
+		if _, ok, err := snajpagentMemberStrictInputs(ctx, store, request); err != nil || ok {
+			t.Fatal("pending Member input qualified renewal recovery", ok, err)
+		}
 		if err := requireSnajpagentMemberPublicInputs(ctx, store, request); err != nil {
 			t.Fatalf("unissued reservation retired public display: %v", err)
 		}
 		issued := reserved
 		issued.InputIssued = true
 		save(&reserved, issued)
+		if _, ok, err := snajpagentMemberStrictInputs(ctx, store, request); err != nil || ok {
+			t.Fatal("issued Member input qualified renewal recovery", ok, err)
+		}
 		if err := requireSnajpagentMemberPublicInputs(ctx, store, request); !errors.Is(err, errSnajpagentMemberDirectIssued) {
 			t.Fatalf("exact member issue was not distinguished: %v", err)
 		}
