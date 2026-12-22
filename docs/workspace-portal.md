@@ -1520,6 +1520,26 @@ configuration and launch helpers on the registered runtime. To withdraw the
 offer during a portal-only reconnect, keep a compatible viewer and inventory
 reader while saved requests are pending.
 
+Before selecting a paired viewer that offers or withdraws Blue, run the
+candidate's inventory command under the release lock. Use the exact reviewed
+viewer output, the selected runtime, and every registered workspace root.
+Pass the original runtime as both Pi package arguments.
+
+```sh
+"$viewer/bin/workspace-portal" pi-team-preflight \
+  --state-root "$state_root" \
+  --source-package "$runtime" --target-package "$runtime" \
+  --paired-workspace-name "$workspace_name" \
+  --paired-workspace-root "$workspace_root" \
+  --workspace "$workspace_root"
+```
+
+Add one `--workspace` argument for each other registered root. The command
+reads the viewer's marker for pending Codex requests in the named workspace
+and uses the original runtime for Pi. A viewer with `offerCodex: false`
+can read saved Blue requests. If the inventory refuses the candidate,
+keep the current selection until a compatible viewer passes.
+
 Reporting policy 4 validates Pi and Codex rosters with their respective readers
 before resolving a Codex caller. Adopting policy 4 from policy 3 requires ordinary
 daemon reconciliation when the workspace is idle. Busy workspaces retain their

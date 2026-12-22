@@ -175,12 +175,13 @@ func checkPiDirectPhysicalModels(original, target string) error {
 // PiDirectPackagePreflight checks one candidate in a single read-only inventory.
 // Only successful comparisons are reused within that inventory.
 type PiDirectPackagePreflight struct {
-	Source, Target string
-	current        *piproviders.PackageConfiguration
-	sourceDigest   string
-	originals      map[string]piproviders.PackageConfiguration
-	targetProvider *piProviderComposition
-	teams          *agentteams.Installed
+	Source, Target    string
+	PairedCodexPolicy *PairedCodexPreparationPolicy
+	current           *piproviders.PackageConfiguration
+	sourceDigest      string
+	originals         map[string]piproviders.PackageConfiguration
+	targetProvider    *piProviderComposition
+	teams             *agentteams.Installed
 }
 
 func (p *PiDirectPackagePreflight) checkOrigin(origin string) error {

@@ -602,6 +602,13 @@ func InspectRetainedPiPreparations(ctx context.Context, stateRoot string, worksp
 	return (*PiDirectPackagePreflight)(nil).InspectPreparations(ctx, stateRoot, workspaces)
 }
 
+// PairedCodexPreparationPolicy is the verified candidate viewer policy for
+// one registered workspace. The original runtime still owns Pi compatibility.
+type PairedCodexPreparationPolicy struct {
+	Workspace string
+	Policy    teamruntime.DaybreakStartingPolicy
+}
+
 func (packages *PiDirectPackagePreflight) InspectPreparations(ctx context.Context, stateRoot string, workspaces []string) ([]PiPreparationReference, error) {
 	canonical := func(path string) bool {
 		return filepath.IsAbs(path) && filepath.Clean(path) == path && !strings.ContainsAny(path, "\x00\n\r") && utf8.ValidString(path)
@@ -622,6 +629,19 @@ func (packages *PiDirectPackagePreflight) InspectPreparations(ctx context.Contex
 	loadTargetDaybreak := sync.OnceValues(func() (teamruntime.DaybreakStartingPolicy, error) {
 		return teamruntime.LoadDaybreakStartingPolicy(packages.Target)
 	})
+	var paired *PairedCodexPreparationPolicy
+	if packages != nil {
+		paired = packages.PairedCodexPolicy
+	}
+	if paired != nil {
+		if packages.Source != packages.Target || !canonical(packages.Target) || !seen[paired.Workspace] {
+			return nil, errors.New("invalid paired Daybreak inventory scope")
+		}
+		original, err := loadTargetDaybreak()
+		if err != nil || original.Model != paired.Policy.Model {
+			return nil, errors.New("paired viewer changes the original Daybreak starting model")
+		}
+	}
 	inventoried := 0
 	base := filepath.Join(stateRoot, "portal")
 	info, err := os.Lstat(base)
@@ -677,6 +697,9 @@ func (packages *PiDirectPackagePreflight) InspectPreparations(ctx context.Contex
 			}
 			if packages != nil && record.Snapshot != nil && record.Snapshot.Input.DaybreakPreset != "" {
 				policy, err := loadTargetDaybreak()
+				if paired != nil && record.Schema == 1 && workspace == paired.Workspace {
+					policy = paired.Policy
+				}
 				marker := record.Snapshot.Input.DaybreakPreset
 				if err != nil || marker != policy.Model && marker != policy.CodexPolicy {
 					return nil, errors.New("target package cannot continue a saved Daybreak starting preset")
