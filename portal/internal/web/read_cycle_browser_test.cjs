@@ -104,7 +104,7 @@ function protectedTranscriptFixture() {
   };
   const render = vm.runInNewContext(
     appSection("  const updateTranscriptTimestamp =", "  const mountConversationWork =") +
-    appSection("    const updateOutput =", "    const clearWorkingCaption =") + "\nrenderRows", state);
+    appSection("    const mountedRows =", "    const clearWorkingCaption =") + "\nrenderRows", state);
   const row = (key, timestamp, kind = "agentMessage") => ({key, entry: {kind, text: key, timestamp}});
   return {state, row, render, entries, focus: node => { focus = node; },
     counts: () => ({detached, focus, formats, reconciled})};
@@ -823,7 +823,7 @@ test("only entering Conversation schedules an immediate snapshot, independently 
     slice("  if (retryRoot) transcriptResize.observe(retryRoot);", "  document.addEventListener(\"visibilitychange\", resizeTranscript);") +
     slice("  function scheduleRefresh(", "  const markMessageOutcomeUnknown =") + "\nactivateSessionTab",
     {document:page, page, browser:{CustomEvent}, sessionPanels, sessionTabs, retryRoot:null,
-      transcriptReadable:() => false, sync:{scheduleRefresh:delay => scheduled.push(delay)}},
+      codexReadingPosition: null, transcriptReadable:() => false, sync:{scheduleRefresh:delay => scheduled.push(delay)}},
   );
   activate("codex"); // Click/hash events can reselect the active section.
   activate("settings");
@@ -888,6 +888,7 @@ function lane(name, typed = false) {
     pendingStatus:element,pageReads:createReadScope(),client:{details:options=>request("details",options),pending:options=>request("pending",options),reconcileQueue:async()=>{},queue:options=>request("queue",options),activity:options=>request("activity",options)},request,
     currentThreadId:"thread-1",slug:"example",interactive:true,executionHeld:false,artifactList:{},teamSettingsGeneration:0,teamSettingsGenerationRead:0,
     codexBackend:true,codexMemberReady:true,dispatchReadReady:true,piBackend:false,piPageScope:{epoch:0},
+    codexReadingPosition: null, goalView: null, pauseCodexGoal() {},
     threadStatusBadge:createThreadStatusBadge(element,"thread-1"),
     conversationAssets:{createRefreshNotice:()=>notice},
     lifecycle:{reconcileCompletedArchive:()=>false,refreshTarget(){}},applyRecoveryStatus(){},
@@ -1352,7 +1353,7 @@ function historyLane({gap = true, citationsPending = false} = {}) {
     filesReads: {pause() {}, resume() {}}, filesLoaded: true,
     pauseFiles() {}, resumeFiles() {},
     pageLeaving: false, detailsTimer: null, teamStatsReceivedAt: 0, repositoryReview: null,
-    setCodexMemberReady() {},
+    setCodexMemberReady() {}, codexReadingPosition: null, pauseCodexGoal() {},
     pauseTiming() {}, resumeTiming() {}, pauseCodexRecovery() {}, refreshSessionDetails() {}, refreshTeamStats() {},
     pendingRetryTimer: null, pendingDueTimer: null, queueRetryTimer: null, pendingRerun: false, queueRerun: false,
     pendingNotice: {cancel() {}}, queueNotice: {cancel() {}}, detailsNotice: {cancel() {}},
@@ -1534,6 +1535,7 @@ function activityPage({pi=false}={}) {
    thread:options=>{const read=deferred();transcriptReads.push({...read,signal:options.signal});return read.promise;},eventsPath:()=>"/events"},
   conversationAssets:{createConversationSync:options=>{syncOptions=options;return context.sync;},renderConnectionStatus(){}},
   pagingHelpersAvailable:false,settingsWriteGeneration:0,piDispatchRevision:0,lastSyncStatus:"",dispatchReadReady:false,
+  codexReadingPosition: null, codexGoalReady: false, observeCodexGoal: () => null, pauseCodexGoal() {},
   threadActive:true,messageDispatchInFlight:false,piWorkflows:null,goalView:null,goalPolicyView:null,messageDispatcher:null,checkCodexRecovery(){},resetCodexRecovery(){},
   refreshPending(){},refreshQueue(){},scheduleHistoryRepair(){},updateMessageActions(){},reconcilePiPendingMessages(){}};
  const badgeStart=source.indexOf("  const threadStatusBadge ="),badgeEnd=source.indexOf(";",badgeStart)+1;
