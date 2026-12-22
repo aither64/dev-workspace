@@ -192,6 +192,13 @@ Archived sessions show retained tracking files and committed repository content.
 Working changes and uploads are unavailable on archived pages. When a lifecycle
 operation is pending, use the session’s lifecycle controls.
 
+Open [Tasks](session-tasks.md) to triage work, see who owns it and read
+progress notes. The tab reads the session list on selection or refresh.
+Item changes use the session scope and current item version. Managed sessions
+also require the current conversation scope through protected navigation.
+Starting a managed member can require exclusive access to publish its first
+input, so that operation stays in Team.
+
 ### Attach to the managed lead
 
 If Handoff is available, open it for terminal access. If you see **Attach to the lead**,
