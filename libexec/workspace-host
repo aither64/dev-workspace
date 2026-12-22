@@ -16,6 +16,7 @@ require_relative 'workspace-profile-identity'
 require_relative 'workspace-maintenance'
 require_relative 'workspace-session-services'
 require_relative 'workspace-session-backends'
+require_relative 'workspace-start-options'
 require_relative 'workspace-codex-providers'
 require_relative 'workspace-coordination-host'
 require_relative 'workspace-coordination-claims-host'
@@ -2286,23 +2287,13 @@ module DevWorkspaceHost
     def codex_daybreak_team_start?(argv)
       return false unless argv.first == 'start'
 
-      daybreak = team = false
-      arguments = argv.drop(1).take_while { |argument| argument != '--' }
-      until arguments.empty?
-        option, value = arguments.shift.split('=', 2)
-        return false if %w[-h --help --no-codex].include?(option)
-        next unless option.start_with?('--')
-        daybreak = true if option == '--daybreak' && value.nil?
-        operands = START_OPTIONS_WITH_VALUES.select { |known| known.start_with?(option) }
-        option = operands.first if operands.one?
-        next unless operands.include?(option)
-
-        operand = value || arguments.shift
-        return false if option == '--backend' && operand != 'codex'
-
-        team = true if option == '--team' && !operand.to_s.empty?
-      end
-      daybreak && team
+      options = {run_codex: true}
+      parser = WorkspaceStartOptions.configure(WorkspaceStartOptions::IntentParser.new, options, Error)
+      operands = parser.parse(argv.drop(1))
+      operands.length == 1 && options[:run_codex] && options[:daybreak] && options[:team] &&
+        !options[:team_binding] && !options[:team_preset] && [nil, 'codex'].include?(options[:backend])
+    rescue OptionParser::ParseError, Error
+      false
     end
 
     def dispatch_serving_packages(entry, command, managed_lifecycle: false, managed_start: false, paired_daybreak: false)

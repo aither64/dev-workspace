@@ -672,7 +672,10 @@ class WorkspaceHostTest < Minitest::Test
     refute(environment.key?('DEV_WORKSPACE_HOST_HOME'))
     [
       %w[--workspace fixture start fixture-blue --daybreak --team lead_reviewed --model fixture-override --effort medium],
-      %w[--workspace=fixture start sample --backend codex --provider openai --daybreak --team=lead_reviewed]
+      %w[--workspace=fixture start sample --backend codex --provider openai --daybreak --team=lead_reviewed],
+      %w[--workspace=fixture start sample --d --te=solo --ba=codex --p=openai --goal-f goal.txt],
+      %w[--workspace=fixture start sample --DaY --TEAM=solo],
+      %w[--workspace=fixture start sample -d --team solo --no-at]
     ].each do |argv|
       expected = argv.drop_while { |option| option != 'start' }
       assert_equal(0, host.run('dev-session', argv))
@@ -689,7 +692,11 @@ class WorkspaceHostTest < Minitest::Test
       %w[start sample --goal-file --daybreak --team solo],
       %w[start sample --daybreak --goal-file --team],
       %w[start sample --daybreak -- --team solo],
-      %w[start sample --daybreak --team-preset snapshot.json]
+      %w[start sample --daybreak --team-preset snapshot.json],
+      %w[start sample --da --te-p snapshot.json], %w[start sample --d --te-b token],
+      %w[start sample --goal-f --d --te solo], %w[start sample --day --te solo --no-co],
+      %w[start sample --d --te solo --ba=pi], %w[start sample --d --te solo --help],
+      %w[start --team solo -- sample --da]
     ].each do |argv|
       assert_equal(0, host.run('dev-session', ['--workspace', 'fixture', *argv]))
       assert_equal(File.join(runtime, 'libexec/workspace-portal/dev-session'), dispatch.first)

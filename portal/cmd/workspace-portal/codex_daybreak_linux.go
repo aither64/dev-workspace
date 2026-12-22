@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -62,6 +63,11 @@ func pairedCodexDaybreakPeerPolicy(selection *portalServingSelection, workspace 
 		return nil
 	}
 	return func(peer operatorPeer) bool {
-		return installedPortalGroup(peer.cgroup, workspace) && allow(peer) && selection.check() == nil
+		if !installedPortalGroup(peer.cgroup, workspace) || !allow(peer) {
+			return false
+		}
+		// Different marker-bearing store roots may share an executable inode.
+		executable, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", peer.Pid))
+		return err == nil && executable == selection.executable && selection.check() == nil
 	}
 }
