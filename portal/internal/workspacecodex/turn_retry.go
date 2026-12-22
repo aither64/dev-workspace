@@ -334,7 +334,7 @@ func holdRetryEvidence(tx *turnretry.Transaction) error {
 // has been retired. Reconciliation precedes cancellation, capture and rebind;
 // accepted input must never acquire today's settings or epoch on replay.
 // Only ordinary dispatch may use a managed snapshot as admission evidence.
-func (c *Client) reconcileRetrySend(ctx context.Context, state *turnretry.State, thread, text, id, action string, options codex.TurnOptions, entryLineage *bindingReceiptLineage) (codex.SendReceipt, bool, error) {
+func (c *Client) reconcileRetrySend(ctx context.Context, state *turnretry.State, thread, text, id, action string, options codex.TurnOptions, entryLineage *bindingReceiptLineage, indexAbsence bool) (codex.SendReceipt, bool, error) {
 	var receipt codex.SendReceipt
 	var found, attempted bool
 	var err error
@@ -352,7 +352,7 @@ func (c *Client) reconcileRetrySend(ctx context.Context, state *turnretry.State,
 	if entryLineage != nil {
 		receipt, found, attempted, err = c.reconcileBoundRetrySendAttempt(ctx, entryLineage, thread, text, id, action, options)
 	} else {
-		attempted, err = c.SendAttemptedWithOptions(ctx, thread, text, id, action, options)
+		attempted, err = c.sendAttemptedWithOptions(ctx, thread, text, id, action, options, indexAbsence)
 	}
 	c.observeManagedDelivery(thread, id, "history-discovery", started, err)
 	if err != nil || found || !attempted {
@@ -550,6 +550,10 @@ func (c *Client) SendAttempted(ctx context.Context, thread, text, id, action str
 }
 
 func (c *Client) SendAttemptedWithOptions(ctx context.Context, thread, text, id, action string, options codex.TurnOptions) (bool, error) {
+	return c.sendAttemptedWithOptions(ctx, thread, text, id, action, options, false)
+}
+
+func (c *Client) sendAttemptedWithOptions(ctx context.Context, thread, text, id, action string, options codex.TurnOptions, indexAbsence bool) (bool, error) {
 	lineage, err := c.bindingReceiptTargets(thread)
 	if err != nil {
 		return false, err
@@ -565,6 +569,9 @@ func (c *Client) SendAttemptedWithOptions(ctx context.Context, thread, text, id,
 		return c.localSendAttemptedWithOptions(ctx, thread, text, id, action, options)
 	}
 	// Retain the SDK's exact current-source/append-catching negative proof.
+	if indexAbsence {
+		return c.Client.SendAttemptedWithOptionsIndexed(ctx, thread, text, id, action, options)
+	}
 	return c.Client.SendAttemptedWithOptionsResumable(ctx, thread, text, id, action, options)
 }
 
@@ -618,6 +625,7 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 	if guarded && (expectedThread == "" || expectedThread != thread || id == "" || recovered) {
 		return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("guarded send identity is unavailable or changed")}
 	}
+	ordinary := action == "" && !recovered && ctx.Value(memberAssignmentAdmissionKey{}) == nil
 	lineage, err := c.bindingReceiptTargets(thread)
 	if err != nil {
 		return codex.SendReceipt{}, err
@@ -631,7 +639,7 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 		}
 	} else if guarded {
 		// Acknowledged receipts can survive only in native history.
-		if receipt, found, err := c.reconcileRetrySend(ctx, nil, thread, text, id, action, options, nil); err != nil || found {
+		if receipt, found, err := c.reconcileRetrySend(ctx, nil, thread, text, id, action, options, nil, ordinary); err != nil || found {
 			return receipt, err
 		}
 	}
@@ -658,10 +666,10 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 	}
 	defer tx.Close()
 	var entryLineage *bindingReceiptLineage
-	if action == "" && !recovered && ctx.Value(memberAssignmentAdmissionKey{}) == nil {
+	if ordinary {
 		entryLineage = lineage
 	}
-	receipt, found, err := c.reconcileRetrySend(ctx, &tx.State, thread, text, id, action, options, entryLineage)
+	receipt, found, err := c.reconcileRetrySend(ctx, &tx.State, thread, text, id, action, options, entryLineage, ordinary && lineage == nil)
 	if err != nil || found {
 		if err == nil {
 			retryReceiptDiagnostic(thread, recoverRetryReceipt(tx, id, text, receipt))
