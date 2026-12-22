@@ -1173,6 +1173,9 @@ async function protectedScheduledWake(page) {
       const preview = form.locator("[data-creation-starting-models]");
       const conflict = form.locator("[data-creation-daybreak-conflict]");
       const submit = form.getByRole("button", {name: "Create session", exact: true});
+      const command = form.locator("[data-cli-command]");
+      const copy = form.locator(".cli-preview [data-copy]");
+      const blueCommand = "dev-session start 'fixture-blue' --daybreak --team 'lead_reviewed' --model 'fixture-override' --effort 'medium'";
       const draft = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), draftKey);
       const attempts = [], errors = [];
       page.on("pageerror", error => errors.push(error.message));
@@ -1205,6 +1208,9 @@ async function protectedScheduledWake(page) {
       await expect(preview).toContainText("Reviewer · gpt-6-astra / xhigh");
       await expect(conflict).toBeHidden();
       await field("goal").fill("Synthetic Blue browser request");
+      await field("name").fill("fixture-blue");
+      await expect(command).toHaveValue(blueCommand);
+      await expect(copy).toBeEnabled();
       const original = await draft();
       for (const oldMarker of ["gpt-6-sol", null]) {
         await page.evaluate(({key, oldMarker}) => {
@@ -1219,13 +1225,21 @@ async function protectedScheduledWake(page) {
         await page.reload();
         await expect(conflict).toContainText("Use the current Daybreak preset or switch to Standard.");
         await expect(submit).toBeDisabled();
+        await expect(field("name")).toHaveValue("fixture-blue");
+        await expect(preview).toContainText("Lead · fixture-override / medium");
+        await expect(command).toHaveValue("");
+        await expect(copy).toBeDisabled();
         await form.getByRole("button", {name: "Use Daybreak settings"}).click();
         await expect(preview).toContainText("Lead · fixture-override / medium");
         await expect(preview).toContainText("Reviewer · gpt-6-astra / xhigh");
         await expect(submit).toBeEnabled();
+        await expect(command).toHaveValue(blueCommand);
+        await expect(copy).toBeEnabled();
         assert.equal((await draft()).requestId, original.requestId);
         assert.equal((await draft()).daybreakPreset, "blue-v2");
       }
+      await form.locator("summary").click();
+      await field("name").fill("");
       await expect(field("uploadScope")).not.toHaveValue("");
       await form.locator("#creation-upload-controls input[type=file]").setInputFiles({
         name: "fixture.txt", mimeType: "text/plain", buffer: Buffer.from("Synthetic Blue attachment"),

@@ -10139,6 +10139,7 @@
       if (form.id === "new-session-form") {
         renderCreationBackend(form);
         updateManagedFormSubmitEligibility(form);
+        updateCreationCLI();
       }
       if (defaultChanged && !intent && form.dataset.requestLocked !== "true") {
         modelCatalogs.clear(); void loadModels(form);
@@ -10296,7 +10297,12 @@
       updateCreationCLI = () => {
         const output = form.querySelector("[data-cli-command]");
         if (!output) return;
-        if (!supportsCreationPreview(form)) { output.value = ""; output.parentElement.querySelector("[data-copy]").disabled = true; return; }
+        const copy = output.parentElement.querySelector("[data-copy]");
+        if (!supportsCreationPreview(form) || renderCreationStartingPreset(form)) {
+          output.value = "";
+          copy.disabled = true;
+          return;
+        }
         const team = form.elements.team?.selectedOptions?.[0];
         const defaultPair = !form.elements.model.value && !form.elements.effort.value;
         const command = creationCLICommand({
@@ -10309,7 +10315,7 @@
         output.value = command || (form.elements.name.value.trim() ?
           "Choose a model and reasoning effort for the CLI command." :
           "Enter a custom short name in Options to copy a CLI command.");
-        output.parentElement.querySelector("[data-copy]").disabled = !command || managedFormRecoveryPending(form);
+        copy.disabled = !command || managedFormRecoveryPending(form);
       };
       const followAccepted = () => {
         const destination = savedRequest.clearAccepted();
