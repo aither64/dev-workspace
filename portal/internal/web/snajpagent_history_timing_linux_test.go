@@ -20,12 +20,12 @@ import (
 
 func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 	for _, step := range []struct {
-		name                  string
-		pair, activity, flush bool
+		name                           string
+		pair, activity, session, flush bool
 	}{
-		{name: "paired", pair: true, activity: true, flush: true},
+		{name: "paired", pair: true, activity: true, session: true, flush: true},
 		{name: "legacy paired reader", pair: true, flush: true},
-		{name: "write failure", pair: true, activity: true},
+		{name: "write failure", pair: true, activity: true, session: true},
 		{name: "original reader", flush: true},
 	} {
 		t.Run(step.name, func(t *testing.T) {
@@ -38,6 +38,8 @@ func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 				}
 			}
 			services.activityReader = func(path string) bool { return step.activity && strings.HasSuffix(path, "-paired-reader") }
+			services.sessionTimingReader = func(path string) bool { return step.session && strings.HasSuffix(path, "-paired-reader") }
+			totals := &history.SessionTiming{CoverageStartMS: 70, WorkingMS: 50, IdleMS: 30, Complete: true, Tail: "idle", TailAtMS: 150}
 			timing := history.TurnTiming{TurnID: strings.Repeat("c", 32), StartedAtMS: 100, CompletedAtMS: 150}
 			measuredAt := time.UnixMilli(300)
 			var activity history.TurnActivity
@@ -53,7 +55,7 @@ func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 				pinned.observedAt = measuredAt
 				source := pinned.source
 				pinned.source = protectedHistorySourceFunc(func(ctx context.Context, pageReq history.PageRequest) (history.NativePage, error) {
-					if pageReq.Timing != step.pair || pageReq.Activity != step.activity {
+					if pageReq.Timing != step.pair || pageReq.Activity != step.activity || pageReq.SessionTiming != step.session {
 						t.Error("timing or Activity request differed from the selected reader")
 					}
 					page, err := source.ReadHistoryPage(ctx, pageReq)
@@ -62,6 +64,9 @@ func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 					}
 					if pageReq.Activity {
 						page.Activity = activity
+					}
+					if pageReq.SessionTiming {
+						page.Totals = totals
 					}
 					return page, err
 				})
@@ -75,7 +80,7 @@ func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 			}
 			if step.flush {
 				status, body := readProtectedHistoryHTTP(t, client)
-				if status != http.StatusOK || strings.Contains(string(body), "started_at_ms") || strings.Contains(string(body), "assistant_messages") {
+				if status != http.StatusOK || strings.Contains(string(body), "started_at_ms") || strings.Contains(string(body), "assistant_messages") || strings.Contains(string(body), "coverage_start_ms") {
 					t.Fatalf("unexpected timing response status %d or private field", status)
 				}
 			} else if err := client.Close(); err != nil {
@@ -86,6 +91,9 @@ func TestSnajpagentHistoryTimingPublishesAfterFlush(t *testing.T) {
 			if step.pair && step.flush {
 				if sample == nil || sample.owner != f.host.owner || sample.turn != timing || sample.activity != activity || sample.observedAt != measuredAt {
 					t.Fatal("flushed paired page did not publish its timing and Activity")
+				}
+				if got := sample.session.totals; (got != nil) != step.session || got != nil && *got != *totals {
+					t.Fatalf("unexpected lifetime coverage after flush: %+v", got)
 				}
 			} else if sample != nil {
 				t.Fatal("timing was published without a flushed paired page")
@@ -560,5 +568,172 @@ func TestSnajpagentMemberWakeReusesOnlyPublishedExactSource(t *testing.T) {
 	grant.memberTiming.selectStrict(revision, scope, &reader)
 	if wake(revision) != 0 {
 		t.Fatal("strict selection retained public wake evidence")
+	}
+}
+
+func TestSnajpagentSessionTimingUsesExactAndFrozenSpans(t *testing.T) {
+	const created = int64(1700000000000)
+	owner := ownerlaunch.Owner{PID: 12}
+	turn := strings.Repeat("a", 32)
+	bound := history.Watermark{Sequence: 4, End: 128, SHA256: strings.Repeat("b", 64)}
+	totals := history.SessionTiming{CoverageStartMS: created, WorkingMS: 5000,
+		IdleMS: 7000, UnclassifiedMS: 3000, Tail: "working", TailAtMS: created + 15000}
+	timing := &snajpagentHistoryTiming{owner: owner, bound: bound,
+		session: snajpagentHistorySessionTiming{totals: &totals, bound: bound,
+			observedAt: time.UnixMilli(created + 19000), activeTurn: turn, reader: "qualified", fork: true}}
+	services := &snajpagentProtectedHistoryServices{
+		sessionTimingReader: func(path string) bool { return path == "qualified" },
+	}
+	state := sessionview.State{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256,
+		Active: true, ActiveTurnID: turn}
+	working := backend.ActivitySnapshot{CurrentState: "working", CurrentTurnID: turn, ObservedAtMS: created + 19000}
+	timing.applySessionTiming(&working, owner, state, services)
+	if working.WorkingMS != 9000 || working.WaitingMS != 0 || working.BetweenTurnsMS != 7000 ||
+		working.UnclassifiedMS != 3000 || working.CoverageStartMS != created ||
+		working.CoverageComplete || working.TimingApproximate || working.Scope != "sinceFork" ||
+		working.StateSinceMS != created+15000 {
+		t.Fatalf("selected fork Activity = %+v", working)
+	}
+
+	state.Sequence++
+	state.End++
+	state.SHA256 = strings.Repeat("c", 64)
+	frozen := backend.ActivitySnapshot{CurrentState: "working", CurrentTurnID: turn, ObservedAtMS: created + 26000}
+	timing.applySessionTiming(&frozen, owner, state, services)
+	if frozen.WorkingMS != 9000 || !frozen.TimingApproximate || frozen.ObservedAtMS != created+26000 {
+		t.Fatalf("advancing Activity extended a frozen sample: %+v", frozen)
+	}
+	for name, modify := range map[string]func(*backend.ActivitySnapshot, *sessionview.State){
+		"stale":       func(s *backend.ActivitySnapshot, _ *sessionview.State) { s.ObservedAtMS += 16000 },
+		"future":      func(s *backend.ActivitySnapshot, _ *sessionview.State) { s.ObservedAtMS = created + 16000 },
+		"replacement": func(_ *backend.ActivitySnapshot, v *sessionview.State) { v.ActiveTurnID += "0" },
+		"crossed exact cut": func(_ *backend.ActivitySnapshot, v *sessionview.State) {
+			v.Sequence, v.End = bound.Sequence, bound.End
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := backend.ActivitySnapshot{CurrentState: "working", CurrentTurnID: turn, ObservedAtMS: created + 26000}
+			current := state
+			modify(&got, &current)
+			timing.applySessionTiming(&got, owner, current, services)
+			if got.CoverageStartMS != 0 {
+				t.Fatalf("unproved totals published: %+v", got)
+			}
+		})
+	}
+
+	omitted := *timing
+	omitted.session.totals = nil
+	omitted.session.observedAt = omitted.session.observedAt.Add(time.Second)
+	if timing.refreshSessionTiming(&omitted).session.totals != nil ||
+		omitted.refreshSessionTiming(timing).session.totals != nil {
+		t.Fatal("same-cut omission or late Newest reused lifetime timing")
+	}
+}
+
+func TestSnajpagentSessionTimingOptIn(t *testing.T) {
+	for _, values := range [][]string{nil, {"0"}, {"1, 1"}, {"1", "1"}, {"1"}} {
+		r := &http.Request{Header: http.Header{snajpagentSessionTimingHeader: values}}
+		if got, want := snajpagentWantsSessionTiming(r), len(values) == 1 && values[0] == "1"; got != want {
+			t.Fatalf("header %q = %t, want %t", values, got, want)
+		}
+	}
+}
+
+func TestSnajpagentSessionTimingRoleChildDoesNotPublishLegacyTurn(t *testing.T) {
+	bound := history.Watermark{Sequence: 4, End: 128, SHA256: strings.Repeat("a", 64)}
+	turn := history.TurnTiming{TurnID: strings.Repeat("b", 32), StartedAtMS: 100}
+	totals := &history.SessionTiming{CoverageStartMS: 80, IdleMS: 20, Complete: true, Tail: "working", TailAtMS: 100}
+	var sample *snajpagentHistoryTiming
+	source := snajpagentHistoryTimingSource{sample: &sample, sessionOnly: true, sessionTiming: true, fork: true,
+		activeTurn: turn.TurnID, observedAt: time.UnixMilli(120), Source: protectedHistorySourceFunc(
+			func(_ context.Context, req history.PageRequest) (history.NativePage, error) {
+				if !req.SessionTiming || req.Timing || req.Activity {
+					t.Fatalf("unexpected role child timing request: %+v", req)
+				}
+				return history.NativePage{Watermark: bound, Timing: turn, Totals: totals}, nil
+			})}
+	if _, err := source.ReadHistoryPage(t.Context(), history.PageRequest{Watermark: bound, Before: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if sample == nil || sample.session.totals != totals || sample.session.activeTurn != turn.TurnID ||
+		!sample.session.fork || sample.turn != (history.TurnTiming{}) || sample.activeTurn != "" {
+		t.Fatalf("role child changed the legacy timing sample: %+v", sample)
+	}
+}
+
+func TestSnajpagentSessionTimingCountsOpenIdleOnce(t *testing.T) {
+	const created = int64(1700000000000)
+	owner := ownerlaunch.Owner{PID: 12}
+	bound := history.Watermark{Sequence: 4, End: 128, SHA256: strings.Repeat("b", 64)}
+	state := sessionview.State{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256}
+	services := &snajpagentProtectedHistoryServices{sessionTimingReader: func(path string) bool { return path == "qualified" }}
+	for _, test := range []struct {
+		name                              string
+		working, closedIdle, wantOpenIdle int64
+	}{
+		{name: "after a closed turn", working: 5000, closedIdle: 2000, wantOpenIdle: 3000},
+		{name: "empty startup", wantOpenIdle: 10000},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tailAt := created + test.working + test.closedIdle
+			timing := &snajpagentHistoryTiming{owner: owner, bound: bound,
+				session: snajpagentHistorySessionTiming{bound: bound, observedAt: time.UnixMilli(tailAt), reader: "qualified",
+					totals: &history.SessionTiming{CoverageStartMS: created, Complete: true, WorkingMS: test.working,
+						IdleMS: test.closedIdle, Tail: "idle", TailAtMS: tailAt}}}
+			got := backend.ActivitySnapshot{CurrentState: "goals_active", ObservedAtMS: created + 10000, Scope: "thread"}
+			timing.applySessionTiming(&got, owner, state, services)
+			if got.CurrentState != "goals_active" || got.WorkingMS != test.working || got.WaitingMS != 0 ||
+				got.BetweenTurnsMS != test.closedIdle || got.OpenWaitingMS != test.wantOpenIdle ||
+				got.IdleMS != test.closedIdle+test.wantOpenIdle || got.StateSinceMS != tailAt ||
+				got.CoverageStartMS != created || !got.CoverageComplete || got.TimingApproximate {
+				t.Fatalf("idle timing = %+v", got)
+			}
+		})
+	}
+}
+
+func TestSnajpagentSessionTimingDoesNotExtendClosedPartialSpans(t *testing.T) {
+	bound := history.Watermark{Sequence: 4, End: 128, SHA256: strings.Repeat("b", 64)}
+	state := sessionview.State{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256}
+	owner := ownerlaunch.Owner{PID: 12}
+	totals := &history.SessionTiming{CoverageStartMS: 100, WorkingMS: 5, Tail: "none", TailAtMS: 120}
+	timing := &snajpagentHistoryTiming{owner: owner, session: snajpagentHistorySessionTiming{
+		bound: bound, totals: totals, observedAt: time.UnixMilli(121), reader: "qualified",
+	}}
+	services := &snajpagentProtectedHistoryServices{sessionTimingReader: func(path string) bool { return path == "qualified" }}
+	got := backend.ActivitySnapshot{ObservedAtMS: 150}
+	timing.applySessionTiming(&got, owner, state, services)
+	if got.CoverageStartMS != 100 || got.WorkingMS != 5 || got.IdleMS != 0 || got.CoverageComplete || !got.TimingApproximate {
+		t.Fatalf("closed partial timing = %+v", got)
+	}
+	totals.TailAtMS = 122 // The latest closed bound must fit the pinned observation.
+	got = backend.ActivitySnapshot{ObservedAtMS: 150}
+	timing.applySessionTiming(&got, owner, state, services)
+	if got.CoverageStartMS != 0 {
+		t.Fatalf("future span published: %+v", got)
+	}
+}
+
+func TestSnajpagentHistoryTimingKeepsFrozenObservation(t *testing.T) {
+	frozenAt := time.UnixMilli(1700000000000)
+	currentAt := frozenAt.Add(9 * time.Second)
+	frozen := history.Watermark{Sequence: 10, End: 1600}
+	var sample *snajpagentHistoryTiming
+	source := snajpagentHistoryTimingSource{
+		sessionTiming: true, observedAt: currentAt, activeTurn: "current", sample: &sample,
+		Source: protectedHistorySourceFunc(func(_ context.Context, req history.PageRequest) (history.NativePage, error) {
+			if !req.SessionTiming || !req.TimingObservedAt.Equal(frozenAt) || req.TimingObservedTurn != "original" {
+				t.Fatalf("stepped timing observation advanced: %+v", req)
+			}
+			return history.NativePage{Watermark: frozen, Totals: &history.SessionTiming{}}, nil
+		}),
+	}
+	_, err := source.ReadHistoryPage(t.Context(), history.PageRequest{
+		Watermark: frozen, Before: 11, TimingObservedAt: frozenAt, TimingObservedTurn: "original",
+	})
+	if err != nil || sample == nil || !sample.session.observedAt.Equal(frozenAt) ||
+		sample.session.activeTurn != "original" || !sample.observedAt.Equal(frozenAt) {
+		t.Fatalf("stepped sample lost its original observation: %+v, %v", sample, err)
 	}
 }

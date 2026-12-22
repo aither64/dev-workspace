@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"net/http"
 	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
@@ -14,22 +15,43 @@ import (
 
 type snajpagentHistoryTimingSource struct {
 	history.Source
-	owner      ownerlaunch.Owner
-	sample     **snajpagentHistoryTiming
-	activity   bool
-	activeTurn string
-	observedAt time.Time
+	owner         ownerlaunch.Owner
+	sample        **snajpagentHistoryTiming
+	activity      bool
+	sessionTiming bool
+	sessionOnly   bool // role-row children had no legacy per-turn sample
+	reader        string
+	fork          bool
+	activeTurn    string
+	observedAt    time.Time
 }
 
 func (s snajpagentHistoryTimingSource) ReadHistoryPage(ctx context.Context, req history.PageRequest) (history.NativePage, error) {
 	*s.sample = nil
-	req.Timing = req.Before == req.Watermark.Sequence+1
+	newest := req.Before == req.Watermark.Sequence+1
+	req.Timing = newest && !s.sessionOnly
 	req.Activity = req.Timing && s.activity
+	req.SessionTiming = newest && s.sessionTiming
+	if !req.TimingObservedAt.IsZero() && !req.Timing && !req.SessionTiming {
+		return history.NativePage{}, history.ErrReadStepDenied
+	}
+	observedAt, observedTurn := s.observedAt, s.activeTurn
+	if !req.TimingObservedAt.IsZero() {
+		observedAt, observedTurn = req.TimingObservedAt, req.TimingObservedTurn
+	}
+	if req.Timing || req.SessionTiming {
+		req.TimingObservedAt, req.TimingObservedTurn = observedAt, observedTurn
+	}
 	page, err := s.Source.ReadHistoryPage(ctx, req)
-	if err == nil && req.Timing && page.Watermark == req.Watermark {
-		sample := &snajpagentHistoryTiming{owner: s.owner, bound: page.Watermark, turn: page.Timing,
-			activeTurn: s.activeTurn, observedAt: s.observedAt, displayFinalID: page.DisplayFinalID,
-			wake: snajpagentHistoryWake{dueMS: page.TimerDueMS}}
+	if err == nil && (req.Timing || req.SessionTiming) && page.Watermark == req.Watermark {
+		sample := &snajpagentHistoryTiming{owner: s.owner, bound: page.Watermark,
+			session: snajpagentHistorySessionTiming{totals: page.Totals, bound: page.Watermark, observedAt: observedAt,
+				activeTurn: observedTurn, reader: s.reader, fork: s.fork}}
+		if req.Timing {
+			sample.turn, sample.activeTurn, sample.observedAt = page.Timing, observedTurn, observedAt
+			sample.displayFinalID = page.DisplayFinalID
+			sample.wake.dueMS = page.TimerDueMS
+		}
 		if req.Activity {
 			sample.activity = page.Activity
 		}
@@ -42,6 +64,10 @@ func (s *snajpagentProtectedHistoryServices) historyActivity(reader string) bool
 	return reader != "" && s.activityReader != nil && s.activityReader(reader)
 }
 
+func (s *snajpagentProtectedHistoryServices) historySessionTiming(reader string) bool {
+	return reader != "" && s.sessionTimingReader != nil && s.sessionTimingReader(reader)
+}
+
 type snajpagentHistoryTiming struct {
 	owner          ownerlaunch.Owner
 	bound          history.Watermark
@@ -51,6 +77,132 @@ type snajpagentHistoryTiming struct {
 	activeTurn     string
 	observedAt     time.Time
 	wake           snajpagentHistoryWake
+	session        snajpagentHistorySessionTiming
+}
+
+const snajpagentSessionTimingHeader = "X-Workspace-Session-Timing"
+
+type snajpagentSessionTimingKey struct{}
+
+func snajpagentWantsSessionTiming(r *http.Request) bool {
+	values := r.Header.Values(snajpagentSessionTimingHeader)
+	return len(values) == 1 && values[0] == "1"
+}
+
+type snajpagentHistorySessionTiming struct {
+	bound              history.Watermark
+	totals             *history.SessionTiming
+	observedAt         time.Time
+	activeTurn, reader string
+	fork               bool
+	selection          *snajpagentPublicHistoryReader // lead selection under the same grant
+}
+
+// Replace lifetime evidence independently of per-turn counters and timer wake.
+func (sample *snajpagentHistoryTiming) refreshSessionTiming(current *snajpagentHistoryTiming) *snajpagentHistoryTiming {
+	if sample.owner != current.owner || !timingSessionAdvances(current.session, sample.session) {
+		return sample
+	}
+	updated := *sample
+	updated.session = current.session
+	return &updated
+}
+
+func timingSessionAdvances(current, prior snajpagentHistorySessionTiming) bool {
+	return current.observedAt.After(prior.observedAt) &&
+		(current.bound == prior.bound || timingBoundAdvances(current.bound, prior.bound))
+}
+
+// A verified clipped Newest can supersede an earlier lifetime measurement
+// without supplying per-turn evidence for the current cut.
+func (g *snajpagentHistoryGrant) clearSessionTiming(owner ownerlaunch.Owner, bound history.Watermark, observedAt time.Time) {
+	for {
+		prior := g.timing.Load()
+		if prior == nil || prior.owner != owner {
+			return
+		}
+		current := snajpagentHistoryTiming{owner: owner, session: snajpagentHistorySessionTiming{
+			bound: bound, observedAt: observedAt,
+		}}
+		next := prior.refreshSessionTiming(&current)
+		if next == prior || g.timing.CompareAndSwap(prior, next) {
+			return
+		}
+	}
+}
+
+func (sample *snajpagentHistoryTiming) applySessionTiming(snapshot *backend.ActivitySnapshot,
+	owner ownerlaunch.Owner, state sessionview.State, services *snajpagentProtectedHistoryServices) {
+	if sample == nil || sample.owner != owner || sample.session.totals == nil ||
+		!services.historySessionTiming(sample.session.reader) {
+		return
+	}
+	evidence := sample.session
+	if evidence.activeTurn != state.ActiveTurnID || evidence.observedAt.IsZero() {
+		return
+	}
+	bound := snajpagentTeamStateCut(state)
+	observed := snapshot.ObservedAtMS
+	provedAt := evidence.observedAt.UnixMilli()
+	sampled := bound != evidence.bound
+	if sampled {
+		age := time.UnixMilli(observed).Sub(evidence.observedAt)
+		if state.ActiveTurnID == "" || !timingBoundAdvances(bound, evidence.bound) ||
+			age < 0 || age > snajpagentTurnCountsMaxAge {
+			return
+		}
+		observed = provedAt
+	}
+	value := *evidence.totals
+	known := value.WorkingMS + value.IdleMS + value.UnclassifiedMS
+	if provedAt <= 0 || provedAt > snapshot.ObservedAtMS ||
+		value.CoverageStartMS > provedAt || known > provedAt-value.CoverageStartMS ||
+		value.TailAtMS > provedAt {
+		return
+	}
+	switch value.Tail {
+	case "working":
+		if state.ActiveTurnID == "" {
+			return
+		}
+		value.WorkingMS += observed - value.TailAtMS
+	case "unclassified":
+		if state.ActiveTurnID == "" {
+			return
+		}
+		value.UnclassifiedMS += observed - value.TailAtMS
+	case "idle":
+		if state.ActiveTurnID != "" {
+			return
+		}
+		value.IdleMS += observed - value.TailAtMS
+	case "none":
+		// Closed measured spans can remain useful without a proved tail.
+	default:
+		return
+	}
+	if value.WorkingMS == 0 && value.IdleMS == 0 && value.UnclassifiedMS == 0 {
+		return
+	}
+	snapshot.WorkingMS, snapshot.IdleMS, snapshot.UnclassifiedMS =
+		value.WorkingMS, value.IdleMS, value.UnclassifiedMS
+	snapshot.BetweenTurnsMS = evidence.totals.IdleMS
+	snapshot.CoverageStartMS = value.CoverageStartMS
+	snapshot.TimingApproximate = sampled || value.Tail == "unclassified" || value.Tail == "none"
+	snapshot.CoverageComplete = value.Complete && value.UnclassifiedMS == 0 && !snapshot.TimingApproximate
+	if !snapshot.CoverageComplete {
+		snapshot.CoverageReason = "Some turn time was not observed."
+	}
+	if evidence.fork {
+		snapshot.Scope = "sinceFork"
+	}
+	if !sampled && value.Tail == "working" {
+		snapshot.StateSinceMS = value.TailAtMS
+	}
+	if !sampled && value.Tail == "idle" {
+		snapshot.StateSinceMS = value.TailAtMS
+		snapshot.OpenWaitingMS = observed - value.TailAtMS
+	}
 }
 
 // The timed page can replace a deadline with omission at the same cut.
@@ -108,10 +260,15 @@ func (g *snajpagentHistoryGrant) rememberHistoryTiming(sample *snajpagentHistory
 		prior := g.timing.Load()
 		next := sample
 		if prior != nil && (sample.owner != prior.owner || !timingBoundAdvances(sample.bound, prior.bound)) {
-			next = prior.refreshWake(sample).refreshActiveCounts(sample)
+			next = prior.refreshWake(sample).refreshActiveCounts(sample).refreshSessionTiming(sample)
 			if next == prior {
 				return
 			}
+		} else if prior != nil && sample.session != prior.session &&
+			!timingSessionAdvances(sample.session, prior.session) {
+			updated := *sample
+			updated.session = prior.session
+			next = &updated
 		}
 		if g.timing.CompareAndSwap(prior, next) {
 			return

@@ -66,6 +66,8 @@ type SnajpagentNewServices struct {
 	SupportsHistoryActivity func(string) bool
 	// SupportsHistoryReadSteps binds the measured passive reader of the matched app.
 	SupportsHistoryReadSteps func(string) bool
+	// SupportsHistorySessionTiming enables timing v2 only for the paired executable.
+	SupportsHistorySessionTiming func(string) bool
 	// SupportsHistoryTimerDue opts an exact passive reader in to wake metadata.
 	SupportsHistoryTimerDue func(string) bool
 	// SupportsHistoryGoalField opts an exact paired reader in to selected optional fields.

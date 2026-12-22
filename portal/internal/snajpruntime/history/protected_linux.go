@@ -671,7 +671,7 @@ func (child *historyChild) protectedReply(limit int) (helperFields, error) {
 	if err != nil || len(frame) > limit || child.output.Buffered() != 0 || !utf8.Valid(frame) {
 		return nil, ErrSourceLost
 	}
-	fields := readProtectedObject(frame, 11)
+	fields := readProtectedObject(frame, 12)
 	if fields == nil {
 		return nil, ErrSourceLost
 	}
@@ -967,7 +967,7 @@ func (req protectedPagingRequest) validForkOrdinal() bool {
 	if req.Fork.Version != forkRoleVersion {
 		return req.SeedBefore == 0
 	}
-	return req.Turns == 1 && req.Live == 0 && req.Timing == 0 && req.Activity == 0 &&
+	return req.Turns == 1 && req.Live == 0 && (req.Timing == 0 || req.Timing == sessionTimingVersion) && req.Activity == 0 &&
 		(req.Before == 2 && req.SeedBefore >= 2 && req.Final == 0 ||
 			req.Before != 2 && req.SeedBefore == 0)
 }
@@ -975,7 +975,7 @@ func (req protectedPagingRequest) validForkOrdinal() bool {
 func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
 	if !req.validForkOrdinal() ||
 		req.Live != 0 && (req.Live != 1 || req.Turns != 1 || req.Final != 0) ||
-		req.Timing != 0 && (req.Timing != 1 || req.Turns != 1 || req.Before != 0 ||
+		req.Timing != 0 && (req.Timing > sessionTimingVersion || req.Turns != 1 || req.Before != 0 ||
 			req.Through != req.Watermark.Sequence) ||
 		req.Activity != 0 && (req.Activity != 1 || req.Turns != 1 || req.Before != 0 ||
 			req.Through != req.Watermark.Sequence) {
@@ -1049,7 +1049,7 @@ func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
 	}
 	if fields["timing"] != nil {
 		fieldCount++
-		if req.Turns != 1 || !fields.read("timing", &req.Timing) || req.Timing != 1 {
+		if req.Turns != 1 || !fields.read("timing", &req.Timing) || req.Timing == 0 || req.Timing > sessionTimingVersion {
 			return ErrSourceLost
 		}
 	}
@@ -1077,7 +1077,7 @@ func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
 		!readProtectedFile(fields["journal"], &req.Journal) {
 		return ErrSourceLost
 	}
-	if (req.Final == 1 || req.Timing == 1 || req.Activity == 1) && (req.Before != 0 || req.Through != bound.Sequence) {
+	if (req.Final == 1 || req.Timing != 0 || req.Activity == 1) && (req.Before != 0 || req.Through != bound.Sequence) {
 		return ErrSourceLost
 	}
 	req.Watermark = helperWatermark(bound)
@@ -1215,11 +1215,14 @@ func (source *helperSource) readProtectedPagingStep(ctx context.Context, page Pa
 		}
 		req.Final = 1
 	}
-	if page.Timing {
+	if page.Timing || page.SessionTiming {
 		if !scope.turns || older || stopped || !source.liveOlder {
 			return protectedPagingResult{}, ErrSourceLost
 		}
 		req.Timing = 1
+		if page.SessionTiming {
+			req.Timing = sessionTimingVersion
+		}
 	}
 	if page.Activity {
 		if !scope.turns || older || stopped || !source.liveOlder {
@@ -1278,7 +1281,7 @@ func (source *helperSource) readProtectedPagingStep(ctx context.Context, page Pa
 }
 
 func (req protectedPagingRequest) requestLimit() int {
-	extra := int(req.Timing)*timingRequestBytes + int(req.Activity)*activityRequestBytes
+	extra := timingFieldCount(req.Timing)*timingRequestBytes + int(req.Activity)*activityRequestBytes
 	if req.Fork != (protectedFork{}) || req.Startup.Valid() {
 		if req.Sealed != (helperWatermark{}) {
 			return sealedForkRequestBytes + extra
@@ -1362,7 +1365,11 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 	}
 	timing, timingOK := readTurnTiming(fields["timing"], req.Timing)
 	activity, tools, activityOK := readTurnActivity(fields["activity"], req.Activity, req.Through)
-	fieldCount := 8 + int(req.Final) + int(req.Timing) + int(req.Activity)
+	totals, totalsOK := readSessionTiming(fields["totals"], req.Timing, timing)
+	fieldCount := 8 + int(req.Final) + timingFieldCount(req.Timing) + int(req.Activity)
+	if fields["totals"] != nil {
+		fieldCount++
+	}
 	var nextSeed uint64
 	if fields["next_seed_before"] != nil {
 		fieldCount++
@@ -1371,7 +1378,7 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 		}
 	}
 	if kind != wantKind || len(fields) != fieldCount ||
-		req.Final == 0 && fields["final"] != nil || !timingOK || !activityOK ||
+		req.Final == 0 && fields["final"] != nil || !timingOK || !totalsOK || !activityOK ||
 		!activity.matchesTiming(timing) || len(tools) != 0 && (req.Live != 1 || timing.CompletedAtMS != 0) {
 		return result, ErrSourceLost
 	}
@@ -1407,7 +1414,7 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 	state.current, state.staged, state.checked = current, current.Sequence, current.Sequence
 	return protectedPagingResult{page: NativePage{
 		Target: ref, Watermark: ancestor, Rows: rows, NextBefore: next, NextSeedBefore: nextSeed,
-		More: more, Timing: timing, Activity: activity, final: final,
+		More: more, Timing: timing, Totals: totals, Activity: activity, final: final,
 	}}, nil
 }
 

@@ -1891,6 +1891,22 @@ test("protected Team uses neutral missing activity while preserving partial metr
   assert.equal(teamActivityPresentation({state: "ready"}).activity, "Activity unavailable");
 });
 
+test("protected lead requests timing only on opted-in Activity", async () => {
+  const {createProtectedLeadClient} = require("./static/app.js");
+  const requests = [];
+  const request = async (path, options) => { requests.push([path, options.headers]); };
+  const scope = "e".repeat(64);
+  const ordinary = createProtectedLeadClient({slug: "synthetic", scope, stop: true, request});
+  const timed = createProtectedLeadClient({slug: "synthetic", scope, stop: true, request, activityTiming: true});
+  await ordinary.activity();
+  await timed.activity();
+  await timed.threadPage({});
+  await timed.interrupt("selector");
+  assert.deepEqual(requests.map(([path, headers]) => [path.split("/").at(-1), headers["X-Workspace-Session-Timing"]]),
+    [["activity", undefined], ["activity", "1"], ["page", undefined], ["interrupt", undefined]]);
+  assert(requests.every(([, headers]) => headers["X-Workspace-Conversation-Scope"] === scope));
+});
+
 test("mounted protected Work shows authenticated timing and retries failed Activity promptly", async () => {
   const {activityPresentation, activityStatusPresentation} = require("./static/app.js");
   const writes = [];
@@ -1924,6 +1940,7 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
     }
   }
   const protectedTurnCounts = Symbol("protectedTurnCounts");
+  const protectedActivityRead = Symbol("protectedActivityRead");
   const summary = elements.get("codex-duration");
   let now = 30_000, timer = null, delay = null;
   const browser = {
@@ -1931,6 +1948,7 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
     clearTimeout() { timer = null; },
   };
   const {display, mountStop} = vm.runInNewContext(conversationWorkSource() +
+    appSection("  const formatElapsed =", "  const queueWaitPresentation =") +
     appSection("  const scheduledWakePresentation =", "  const activityStatusPresentation =") +
     appSection("  const mountProtectedLeadActivity =", "  const mountProtectedPlan =") + `
     ({
@@ -1940,7 +1958,7 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
     page: {getElementById: id => elements.get(id)}, browser, Date: class extends Date { static now() { return now; } },
     refreshPolicy: {activityIdleMs: 30_000, activityActiveMs: 5_000, activityIdleFreshMs: 35_000, activityActiveFreshMs: 15_000},
     activityPresentation, activityStatusPresentation,
-    protectedTurnCounts, AbortController, AbortSignal,
+    protectedTurnCounts, protectedActivityRead, AbortController, AbortSignal,
     protectedControllerAttached: Symbol(), protectedStopFrontier: Symbol(), protectedComposerFrontiers: Symbol(),
   });
 
@@ -1993,34 +2011,83 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
   display.show({...sleeping, observedAtMs: now, currentState: "goals_active"}, "");
   assert.equal(showText("codex-work-label"), "Goals active");
 
-  const covered = {...uncovered, currentState: "working", observedAtMs: now, startedAtMs: now - 4_000,
-    coverageStartMs: now - 9_000, workingMs: 4_000, waitingMs: 2_000, idleMs: 3_000,
-    countsComplete: false, messages: 1, toolCalls: 2, [protectedTurnCounts]: true};
+  const covered = {...uncovered, scope: "thread", currentState: "working", observedAtMs: now, startedAtMs: now - 4_000,
+    coverageStartMs: now - 19_000, stateSinceMs: now - 4_000, workingMs: 9_000, waitingMs: 0,
+    openWaitingMs: 0, idleMs: 7_000, betweenTurnsMs: 7_000, unclassifiedMs: 3_000, timingApproximate: false,
+    coverageReason: "Some turn time was not observed.",
+    countsComplete: false, messages: 1, toolCalls: 2, [protectedTurnCounts]: true, [protectedActivityRead]: 1};
+  const text = work => `Working ${work}s · Waiting 0s · Idle 7s · 3s unclassified`;
   display.show(covered, "0");
-  assert.equal(summary.textContent, "Working 4s · Waiting 2s · Idle 3s · Partial timing");
+  assert.equal(summary.textContent, text(9));
   assert.equal(summary.hidden, false);
   assert.equal(showText("codex-work-counts"), "1 message · 2 tool calls");
-  display.show({...covered, coverageComplete: true}, "0");
-  assert.equal(summary.textContent, "Working 4s · Waiting 2s · Idle 3s");
-
-  now += 15_001;
+  now += 1_000;
   timer();
-  assert.equal(showText("codex-work-label"), "Working");
-  assert.equal(showText("codex-work-elapsed"), "19s this turn");
-  assert.equal(summary.textContent, "Working 19s · Waiting 2s · Idle 3s");
-  assert.equal(delay, 1000);
+  assert.equal(summary.textContent, text(10), "only the proved bucket advances");
+  display.freeze();
+  now += 1_000;
+  timer();
+  assert.equal(summary.textContent, text(10), "pending Activity leaves the last totals frozen");
+  display.pause();
+  assert.equal(timer, null);
+  now += 1_000;
+  display.render();
+  assert.equal(summary.textContent, text(10), "return from hidden leaves the totals frozen");
+  display.newerIdle(1);
+  assert.equal(summary.hidden, true, "newer idle History removes overtaken working timing");
+
+  display.show({...covered, scope: "sinceFork", observedAtMs: now, timingApproximate: true,
+    unclassifiedMs: 0}, "0");
+  const approximate = "Since fork · Working 9s · Waiting 0s · Idle 7s · Partial timing";
+  assert.equal(summary.textContent, approximate);
+  now += 1_000;
+  timer();
+  assert.equal(summary.textContent, approximate, "an approximate sample stays at its original observation");
+  now += 14_001;
+  timer();
+  assert.equal(summary.textContent, approximate + " · Update unavailable");
   assert.equal(showText("codex-work-counts"), "");
   assert.equal(elements.get("codex-status").classList.contains("active"), false);
   assert.match(elements.get("codex-status").title, /^Last observed:/);
 
-  assert.equal(display.show({...covered, observedAtMs: now, stale: true}, "0"), false);
-  assert.equal(showText("codex-status"), "Working");
-  display.fail();
-  assert.equal(showText("codex-status"), "Couldn’t load activity");
-  assert.equal(showText("codex-work-elapsed"), "19s this turn");
+  const openIdle = currentState => ({...covered, currentState, observedAtMs: now, coverageStartMs: now - 23_000,
+    stateSinceMs: now - 4_000, openWaitingMs: 4_000, idleMs: 11_000});
+  const idleText = idle => `Working 9s · Waiting 0s · Idle ${idle}s · 3s unclassified`;
+  display.show(openIdle("idle"), "0");
+  assert.equal(summary.textContent, idleText(11), "the wire idle total already includes the four-second open interval");
+  assert.equal(summary.title, "Some turn time was not observed.");
   now += 1_000;
   timer();
-  assert.equal(showText("codex-work-elapsed"), "20s this turn");
+  assert.equal(summary.textContent, idleText(12), "only time since the observation extends Idle");
+  display.fail();
+  assert.equal(summary.textContent, idleText(12) + " · Update unavailable");
+  assert.equal(showText("codex-status"), "Couldn’t load activity");
+  display.fail(true);
+  assert.equal(summary.hidden, true, "denial clears retained timing");
+
+  display.show(openIdle("goals_active"), "0");
+  assert.equal(showText("codex-work-label"), "Goals active");
+  assert.equal(summary.textContent, idleText(11));
+  now += 1_000;
+  timer();
+  assert.equal(summary.textContent, idleText(12));
+  now += 34_001;
+  timer();
+  assert.equal(showText("codex-work-label"), "Goals active");
+  assert.equal(summary.textContent, idleText(12) + " · Update unavailable", "expired idle timing stays frozen");
+  display.show({...covered, observedAtMs: now, coverageComplete: true, coverageStartMs: undefined}, "0");
+  assert.equal(summary.hidden, true, "the older response's serialized zeros never establish coverage");
+  for (const invalid of [{scope: "unknown"}, {coverageStartMs: now + 1}, {observedAtMs: now + 1},
+    {workingMs: Number.MAX_SAFE_INTEGER}, {workingMs: -1}, {idleMs: -1}, {idleMs: 12_000}, {idleMs: undefined}]) {
+    display.show({...covered, observedAtMs: now, coverageStartMs: now - 19_000, ...invalid}, "0");
+    assert.equal(summary.hidden, true);
+  }
+  now = Date.parse("2026-03-29T02:00:00Z");
+  const hours = 25 * 60 * 60_000;
+  display.show({...covered, currentState: "idle", observedAtMs: now, stateSinceMs: now - hours,
+    coverageStartMs: now - hours, workingMs: 0, openWaitingMs: hours, idleMs: hours, betweenTurnsMs: 0, unclassifiedMs: 0,
+    coverageComplete: true}, "0");
+  assert.equal(summary.textContent, "Working 0s · Waiting 0s · Idle 25h 00m");
 
   const stop = mountStop({async activity() {
     if (!response) throw new Error("Missing selected member snapshot");

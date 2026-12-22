@@ -13,6 +13,7 @@ var portalServingNativePlainReader string
 var portalServingTimerDueReader string
 var portalServingGoalFieldReader string
 var portalServingReadStepsReader string
+var portalServingSessionTimingReader string
 
 type portalServingSelection struct {
 	executable, packageRoot, reader, writer   string
@@ -104,4 +105,8 @@ func (s *portalServingSelection) supportsHistoryGoalField(reader string) bool {
 
 func (s *portalServingSelection) supportsHistoryReadSteps(reader string) bool {
 	return s.supportsHistoryActivity(reader) && reader == portalServingReadStepsReader
+}
+
+func (s *portalServingSelection) supportsHistorySessionTiming(reader string) bool {
+	return reader != "" && reader == s.pairedReader && reader != s.reader && reader == portalServingSessionTimingReader
 }

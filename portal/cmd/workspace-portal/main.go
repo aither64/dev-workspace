@@ -1110,6 +1110,9 @@ func serve(args []string) error {
 			if selection.supportsHistoryReadSteps(selection.pairedReader) {
 				snajpagentNew.SupportsHistoryReadSteps = selection.supportsHistoryReadSteps
 			}
+			if selection.supportsHistorySessionTiming(selection.pairedReader) {
+				snajpagentNew.SupportsHistorySessionTiming = selection.supportsHistorySessionTiming
+			}
 			if selection.declaredPrimary != "" || selection.previousPrimary != "" {
 				snajpagentNew.SupportsHistoryTimerWakes = selection.supportsHistoryActivity
 				snajpagentNew.SupportsHistoryNativePlain = selection.supportsHistoryNativePlain

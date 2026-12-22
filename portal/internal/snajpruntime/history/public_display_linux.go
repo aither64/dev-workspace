@@ -261,7 +261,7 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 	helper := source.helper
 	scope, bound := helper.key.protected, helper.pagingBound
 	if source.displayCeiling != (Watermark{}) {
-		if page.Timing || page.Activity {
+		if page.Timing || page.Activity || page.SessionTiming {
 			return NativePage{}, ErrSourceLost
 		}
 		bound = source.displayCeiling
@@ -292,11 +292,14 @@ func (source publicDisplaySource) ReadHistoryPage(ctx context.Context, page Page
 		Watermark: helperWatermark(bound), Directory: protectedIdentity(scope.source.Directory),
 		Journal: protectedIdentity(scope.source.Journal), Through: page.Watermark.Sequence, InputSHA: source.inputSHA256,
 	}
-	if page.Timing {
+	if page.Timing || page.SessionTiming {
 		if older || !helper.liveOlder {
 			return NativePage{}, ErrSourceLost
 		}
 		req.Timing = 1
+		if page.SessionTiming {
+			req.Timing = sessionTimingVersion
+		}
 	}
 	if page.Activity {
 		if older || !helper.liveOlder {
@@ -318,7 +321,7 @@ func runPublicDisplayStep[T any](ctx context.Context, source publicDisplaySource
 	decode func(helperFields, publicDisplayRequest) (T, error),
 ) (T, error) {
 	req.timerDue = source.helper.timerDue
-	limit := helperRequestBytes + int(req.Timing)*timingRequestBytes + int(req.Activity)*activityRequestBytes
+	limit := helperRequestBytes + timingFieldCount(req.Timing)*timingRequestBytes + int(req.Activity)*activityRequestBytes
 	return runPublicReadStep(ctx, source, older, step, cursor, timerWakes, limit, &req, &req,
 		func(raw json.RawMessage) bool { return echoesPublicDisplayRequest(raw, req) },
 		func(fields helperFields) (T, error) { return decode(fields, req) })
@@ -496,13 +499,13 @@ func echoesPublicDisplayRequest(raw json.RawMessage, req publicDisplayRequest) b
 	var through, before uint64
 	var inputSHA string
 	var timing, activity, timerWakes uint8
-	return len(echo) == 6+int(req.Timing)+int(req.Activity)+int(req.TimerWakes) &&
+	return len(echo) == 6+timingFieldCount(req.Timing)+int(req.Activity)+int(req.TimerWakes) &&
 		boundOK && helperWatermark(bound) == req.Watermark &&
 		echoesProtectedFile(echo["directory"], req.Directory) && echoesProtectedFile(echo["journal"], req.Journal) &&
 		echo.read("through", &through) && through == req.Through &&
 		echo.read("before", &before) && before == req.Before &&
 		echo.read("input_sha256", &inputSHA) && inputSHA == req.InputSHA &&
-		(req.Timing != 0 || echo["timing"] == nil) && (req.Timing != 1 || echo.read("timing", &timing) && timing == 1) &&
+		(req.Timing != 0 || echo["timing"] == nil) && (req.Timing == 0 || echo.read("timing", &timing) && timing == req.Timing) &&
 		(req.Activity != 0 || echo["activity"] == nil) && (req.Activity != 1 || echo.read("activity", &activity) && activity == 1) &&
 		(req.TimerWakes != 0 || echo["timer_wakes"] == nil) && (req.TimerWakes != 1 || echo.read("timer_wakes", &timerWakes) && timerWakes == 1)
 }
@@ -525,10 +528,14 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 	timing, timingOK := readTurnTiming(fields["timing"], req.Timing)
 	activity, tools, activityOK := readTurnActivity(fields["activity"], req.Activity, req.Through)
 	member := startupPeer && ref.Member != "lead" && ref.Member != ""
-	expected := 8 + int(req.Timing) + int(req.Activity)
+	totals, totalsOK := readSessionTiming(fields["totals"], req.Timing, timing)
+	expected := 8 + timingFieldCount(req.Timing) + int(req.Activity)
+	if fields["totals"] != nil {
+		expected++
+	}
 	if fields["timer_due_ms"] != nil {
 		expected++
-		if !req.timerDue || (!member && req.TimerWakes != 1) || req.Timing != 1 ||
+		if !req.timerDue || (!member && req.TimerWakes != 1) || req.Timing == 0 ||
 			req.Before != 0 || req.Through != frozen.Sequence ||
 			req.Watermark != helperWatermark(frozen) || !fields.read("timer_due_ms", &page.TimerDueMS) ||
 			page.TimerDueMS <= 0 || page.TimerDueMS > maxTimerDueMS {
@@ -537,7 +544,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 	}
 	if kind != "protected_public_page" || len(fields) != expected ||
 		!activityOK || len(tools) != 0 || !activity.matchesTiming(timing) ||
-		json.Unmarshal(fields["final_id"], &finalID) != nil || !timingOK ||
+		json.Unmarshal(fields["final_id"], &finalID) != nil || !timingOK || !totalsOK ||
 		!fields.read("session", &session) || session != ref.NativeID ||
 		!echoesPublicDisplayRequest(fields["request"], req) || !ancestorOK || ancestor != frozen ||
 		!fields.read("more", &page.More) || !fields.read("next_before", &page.NextBefore) ||
@@ -591,7 +598,7 @@ func decodePublicDisplayPage(fields helperFields, ref agentbackend.ConversationR
 	if finalID != nil && page.DisplayFinalID == "" {
 		return NativePage{}, ErrSourceLost
 	}
-	page.Rows, page.Timing, page.Activity = rows, timing, activity
+	page.Rows, page.Timing, page.Totals, page.Activity = rows, timing, totals, activity
 	return page, nil
 }
 

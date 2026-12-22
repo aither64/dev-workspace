@@ -160,7 +160,16 @@ func (timing *snajpagentMemberHistoryTiming) remember(revision uint64, scope str
 		prior = prior.refreshWake(sample.timing)
 		current.timing = prior
 	}
+	if prior != nil {
+		prior = prior.refreshSessionTiming(sample.timing)
+		current.timing = prior
+	}
 	if prior == nil || (sample.timing.owner == prior.owner && timingBoundAdvances(sample.timing.bound, prior.bound)) {
+		if prior != nil && prior.session != sample.timing.session {
+			updated := *sample.timing
+			updated.session = prior.session
+			sample.timing = &updated
+		}
 		sample.display = current.display
 		sample.strict = current.strict
 		timing.samples[scope] = sample
@@ -561,9 +570,12 @@ func (s *Server) serveSnajpagentReadyMemberThread(ctx context.Context, w http.Re
 	source := pinned.source
 	var timing *snajpagentHistoryTiming
 	roleSHA256 := snajpagentHistoryForkRoleSHA256(request.fork)
-	if request.reader != "" && cursor == "" && roleSHA256 == "" {
+	sessionTiming := services.historySessionTiming(request.reader)
+	if request.reader != "" && cursor == "" && (roleSHA256 == "" || sessionTiming) {
 		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing,
-			activity: services.historyActivity(request.reader), activeTurn: pinned.state.ActiveTurnID, observedAt: pinned.observedAt}
+			activity:      roleSHA256 == "" && services.historyActivity(request.reader),
+			sessionTiming: sessionTiming, sessionOnly: roleSHA256 != "", reader: request.reader, fork: request.fork != nil,
+			activeTurn: pinned.state.ActiveTurnID, observedAt: pinned.observedAt}
 	}
 	cursorKey := history.ProtectedPageCursorKey(runtime.key, request.fork, request.continuity)
 	reader, err := history.NewReader(history.View{Identity: identity, Conversation: request.ref, Status: "unknown", Watermark: pinned.bound,
@@ -909,7 +921,11 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		var counts string
 		if grant != nil && runtime.grants[op.config.Scope] == grant {
 			current := grant.memberTiming.load(op.Roster.Revision, scopes[0])
-			counts = current.timing.apply(&snapshot, owner, state, current.proof.matchesSelection(current.display))
+			selected := current.proof.matchesSelection(current.display)
+			counts = current.timing.apply(&snapshot, owner, state, selected)
+			if selected && snajpagentWantsSessionTiming(r) {
+				current.timing.applySessionTiming(&snapshot, owner, state, runtime.services.protected)
+			}
 			snapshot.WaitUntilMS = grant.memberWake(op.Roster.Revision, scopes[0], row.Address, snapshot, owner, state, nil)
 		}
 		row.Snapshot = &snapshot

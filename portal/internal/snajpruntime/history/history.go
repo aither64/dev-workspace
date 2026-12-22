@@ -52,12 +52,15 @@ type View struct {
 // PageRequest has a trusted target. Before is an exclusive canonical sequence,
 // starting at Watermark.Sequence+1 for the newest page.
 type PageRequest struct {
-	Target     agentbackend.ConversationRef
-	Watermark  Watermark
-	Before     uint64
-	SeedBefore uint64 // exclusive ordinal within a v3 seed, at sequence 2
-	Timing     bool   // qualified live Newest only
-	Activity   bool   // matched Activity reader on live Newest only
+	Target             agentbackend.ConversationRef
+	Watermark          Watermark
+	Before             uint64
+	SeedBefore         uint64 // exclusive ordinal within a v3 seed, at sequence 2
+	Timing             bool   // qualified live Newest only
+	SessionTiming      bool   // negotiated lifetime totals at the same live Newest cut
+	Activity           bool   // matched Activity reader on live Newest only
+	TimingObservedAt   time.Time
+	TimingObservedTurn string
 }
 
 // NativePage holds chronological rows. A continuation lowers Before and leaves
@@ -69,10 +72,11 @@ type NativePage struct {
 	NextSeedBefore uint64 `json:"-"`
 	More           bool
 	Rows           []Row
-	DisplayFinalID string       `json:"-"` // masked display selection only
-	Timing         TurnTiming   `json:"-"`
-	Activity       TurnActivity `json:"-"`
-	TimerDueMS     int64        `json:"-"` // earliest pending timer at this exact live cut
+	DisplayFinalID string         `json:"-"` // masked display selection only
+	Timing         TurnTiming     `json:"-"`
+	Totals         *SessionTiming `json:"-"`
+	Activity       TurnActivity   `json:"-"`
+	TimerDueMS     int64          `json:"-"` // earliest pending timer at this exact live cut
 	final          *ProtectedFinalAnswer
 }
 
@@ -82,6 +86,16 @@ type TurnTiming struct {
 	TurnID        string
 	StartedAtMS   int64
 	CompletedAtMS int64
+}
+
+// SessionTiming contains disjoint, verified local spans at a Newest watermark.
+// The current tail has an anchor but no duration until a matching STATE observation.
+type SessionTiming struct {
+	CoverageStartMS                   int64
+	Complete                          bool
+	WorkingMS, IdleMS, UnclassifiedMS int64
+	Tail                              string
+	TailAtMS                          int64
 }
 
 // TurnActivity reports counts proved for one turn at the page watermark.

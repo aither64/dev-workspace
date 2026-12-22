@@ -426,3 +426,61 @@ func TestProtectedTurnsLiveEmptyPageRequiresExactNegotiation(t *testing.T) {
 		}
 	}
 }
+
+func TestProtectedTurnsSessionTimingRequiresExactOption(t *testing.T) {
+	ref := testView().Conversation
+	startup := sessionview.StartupAnchor{Sequence: 1, End: 184,
+		SHA256: strings.Repeat("a", 64), ContextSHA256: strings.Repeat("b", 64)}
+	bound := Watermark{Sequence: 4, End: 446, SHA256: strings.Repeat("c", 64)}
+	req := protectedPagingRequest{Watermark: helperWatermark(bound), Instance: strings.Repeat("d", 32),
+		Startup: startup, Turns: 1, Through: bound.Sequence, Timing: 2,
+		Directory: protectedFileID{Device: "1", Inode: "2"}, Journal: protectedFileID{Device: "1", Inode: "3"}}
+	page := map[string]any{"type": "protected_turns_page", "session": ref.NativeID, "request": req,
+		"page_watermark": helperWatermark(bound), "proofs": []any{}, "rows": []any{},
+		"next_before": 0, "more": false, "timing": nil}
+	valid := json.RawMessage(`{"coverage_start_ms":100,"complete":true,"working_ms":0,"idle_ms":0,"unclassified_ms":0,"tail":"idle","tail_at_ms":100}`)
+	read := func(want protectedPagingRequest) (protectedPagingResult, error) {
+		raw, err := json.Marshal(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return new(protectedPagingState).accept(readProtectedObject(raw, 12), ref, want, bound)
+	}
+	page["totals"] = valid
+	got, err := read(req)
+	if err != nil || got.page.Totals == nil || got.page.Totals.TailAtMS != 100 {
+		t.Fatalf("idle startup totals = %+v, %v", got, err)
+	}
+	legacy := req
+	legacy.Timing = 1
+	page["request"] = legacy
+	if _, err := read(legacy); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("legacy reader sent unsolicited totals: %v", err)
+	}
+	if _, err := read(req); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("timing version mismatch accepted: %v", err)
+	}
+	page["request"] = req
+	for _, bad := range []string{
+		`"working_ms":1`, `"working_ms":9007199254740992`, `"working_ms":null`,
+		`"working_ms":0,"working_ms":0`, `"working_ms":0,"extra":1`,
+	} {
+		page["totals"] = json.RawMessage(strings.Replace(string(valid), `"working_ms":0`, bad, 1))
+		if _, err := read(req); !errors.Is(err, ErrSourceLost) {
+			t.Fatalf("unsafe totals %s accepted: %v", bad, err)
+		}
+	}
+	partial := `{"coverage_start_ms":100,"complete":false,"working_ms":5,"idle_ms":0,"unclassified_ms":0,"tail":"none","tail_at_ms":120}`
+	page["totals"] = json.RawMessage(partial)
+	if got, err := read(req); err != nil || got.page.Totals == nil || got.page.Totals.TailAtMS != 120 {
+		t.Fatalf("closed partial spans = %+v, %v", got, err)
+	}
+	page["totals"] = json.RawMessage(strings.Replace(partial, `"tail_at_ms":120`, `"tail_at_ms":0`, 1))
+	if _, err := read(req); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("unbounded closed spans accepted: %v", err)
+	}
+	delete(page, "totals")
+	if got, err := read(req); err != nil || got.page.Totals != nil {
+		t.Fatalf("timing option with omitted totals = %+v, %v", got, err)
+	}
+}

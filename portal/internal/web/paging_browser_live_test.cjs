@@ -5787,9 +5787,11 @@ async function checkProtectedPeerStatus(page, baseURL, slug) {
     const params = new URL(route.request().url()).searchParams;
     if (params.get("member")) {
       assert.equal(params.get("member"), "implementer0");
+      assert.equal(route.request().headers()["x-workspace-session-timing"], "1");
       assert.equal(route.request().headers()["x-workspace-conversation-scope"], memberScope);
       return route.fulfill({json: {members: [{address: "implementer0", snapshot: await state(memberScope, "idle")}]}});
     }
+    assert.equal(route.request().headers()["x-workspace-session-timing"], undefined);
     const focused = params.get("peers");
     assert.equal(params.get("roster"), "6");
     assert.equal(route.request().method(), "GET");
@@ -6084,11 +6086,20 @@ async function checkProtectedMember(page, baseURL, slug) {
   const scopes = {implementer0: "a".repeat(64), implementer1: "b".repeat(64)};
   const turn = "1".repeat(32), leadThread = "2".repeat(32);
   const held = Promise.withResolvers(), release = Promise.withResolvers();
+  const heldTiming = Promise.withResolvers(), releaseTiming = Promise.withResolvers(), finishedTiming = Promise.withResolvers();
+  let firstMemberTiming = true, leadGoalsActive = false;
   const errors = [], reads = [];
   const entry = (ordinal, text) => ({itemId: `${turn}/${ordinal}`, kind: "agentMessage", text, turnId: turn, turnStatus: "completed"});
   const history = (threadId, entries, status, cursor = null) => ({threadId, status, entries, hasOlder: cursor !== null, olderCursor: cursor});
-  const activity = (threadId, currentState) => ({threadId, currentState, observedAtMs: Date.now(),
-    currentTurnId: currentState === "working" ? turn : ""});
+  const activity = async (threadId, currentState, workingMs, scope = "thread") => {
+    const observedAtMs = await page.evaluate(() => Date.now());
+    const openIdleMs = currentState === "goals_active" ? 4_000 : 0;
+    return {threadId, currentState, observedAtMs, currentTurnId: currentState === "working" ? turn : "",
+      coverageStartMs: observedAtMs - workingMs - 10_000 - openIdleMs, coverageComplete: false,
+      timingApproximate: openIdleMs === 0, scope, coverageReason: "Some turn time was not observed.",
+      workingMs, waitingMs: 0, openWaitingMs: openIdleMs, idleMs: 7_000 + openIdleMs, betweenTurnsMs: 7_000, unclassifiedMs: 3_000,
+      ...(openIdleMs ? {stateSinceMs: observedAtMs - openIdleMs} : {})};
+  };
   page.on("pageerror", error => errors.push(error.message));
   page.setDefaultTimeout(5000);
   await page.clock.install();
@@ -6098,7 +6109,10 @@ async function checkProtectedMember(page, baseURL, slug) {
     return route.fulfill({json: history(leadThread, [entry(0, "Lead answer")], "idle"),
       headers: {"X-Workspace-Send-Frontier": "f".repeat(64)}});
   });
-  await page.route("**/activity", route => route.fulfill({json: activity(leadThread, "idle")}));
+  await page.route("**/activity", async route => {
+    assert.equal(route.request().headers()["x-workspace-session-timing"], "1");
+    return route.fulfill({json: await activity(leadThread, leadGoalsActive ? "goals_active" : "idle", 5_000)});
+  });
   await page.route("**/queue", route => route.fulfill({json: []}));
   let policyReads = 0;
   await page.route("**/goal-policy", route => {
@@ -6145,12 +6159,26 @@ async function checkProtectedMember(page, baseURL, slug) {
     const headers = address === "implementer1" ? {"X-Workspace-History-Markdown": "1"} : {};
     await route.fulfill({json, headers}).catch(error => { if (address !== "implementer0") throw error; });
   });
-  await page.route("**/team-stats?member=*", route => {
+  await page.route("**/team-stats?member=*", async route => {
     const {address, scope} = selection(route.request());
-    const snapshot = {...activity(scope, "working"), messages: 0, toolCalls: 1};
-    if (address === "implementer1") snapshot.startedAtMs = snapshot.observedAtMs - 12_000;
-    return route.fulfill({json: {members: [{address, snapshot}]}, headers: address === "implementer1" ?
-      {"X-Workspace-Turn-Counts": "1"} : {}});
+    assert.equal(route.request().headers()["x-workspace-session-timing"], "1");
+    const heldRead = address === "implementer0" && firstMemberTiming;
+    if (heldRead) {
+      firstMemberTiming = false;
+      heldTiming.resolve();
+      await releaseTiming.promise;
+    }
+    const selected = address === "implementer1";
+    const snapshot = {...await activity(scope, "working", selected ? 9_000 : 47_000, selected ? "sinceFork" : "thread"),
+      messages: 0, toolCalls: 1};
+    if (selected) snapshot.startedAtMs = snapshot.observedAtMs - 12_000;
+    try {
+      await route.fulfill({json: {members: [{address, snapshot}]}, headers: selected ? {"X-Workspace-Turn-Counts": "1"} : {}});
+    } catch (error) {
+      if (!heldRead) throw error;
+    } finally {
+      if (heldRead) finishedTiming.resolve();
+    }
   });
   const url = `${baseURL}/${slug}/`;
   await page.goto(url);
@@ -6158,15 +6186,19 @@ async function checkProtectedMember(page, baseURL, slug) {
   const editor = page.locator("#message-form textarea");
   const send = page.getByRole("button", {name: "Send", exact: true}), stop = page.locator("#interrupt");
   const status = page.locator("#codex-status"), counts = page.locator("#codex-work-counts");
-  const elapsed = page.locator("#codex-work-elapsed");
+  const elapsed = page.locator("#codex-work-elapsed"), duration = page.locator("#codex-duration");
+  const leadDuration = "Working 5s · Waiting 0s · Idle 7s · 3s unclassified";
+  const memberDuration = "Since fork · Working 9s · Waiting 0s · Idle 7s · 3s unclassified";
   await expect(members).toBeVisible();
   await expect(members.locator("option")).toHaveText(["lead", "implementer0", "implementer1"]);
   await expect(transcript).toContainText("Lead answer");
   await expect(status).toHaveText("Idle");
+  await expect(duration).toHaveText(leadDuration);
   await editor.fill("Lead draft");
   await expect(send).toBeEnabled();
   await members.selectOption("implementer0");
-  await held.promise;
+  await Promise.all([held.promise, heldTiming.promise]);
+  await expect(duration).toHaveText("Loading timing…");
   await expect(transcript).not.toContainText("Lead answer");
   await expect(editor).toBeHidden();
   await expect(stop).toBeHidden();
@@ -6176,7 +6208,14 @@ async function checkProtectedMember(page, baseURL, slug) {
   await expect(status).toHaveText("Working");
   await expect(counts).toHaveText("0 messages · 1 tool call");
   await expect(elapsed).toContainText("this turn");
+  await expect(duration).toHaveText(memberDuration);
+  const clipped = await duration.evaluate(node => node.scrollWidth > node.clientWidth ||
+    node.getBoundingClientRect().right > document.documentElement.clientWidth);
+  assert.equal(clipped, false, "the duration fits the selected conversation at this width");
   release.resolve();
+  releaseTiming.resolve();
+  await finishedTiming.promise;
+  await expect(duration).toHaveText(memberDuration);
   const retryResponse = {status: 503, headers: {"X-Workspace-History-Retry": "1"}, json: {}};
   olderFailure = retryResponse;
   await page.getByRole("button", {name: "Load older", exact: true}).click();
@@ -6241,6 +6280,7 @@ async function checkProtectedMember(page, baseURL, slug) {
   await expect(counts).toBeEmpty();
   await expect(elapsed).toBeEmpty();
   await expect(editor).toHaveValue("Lead draft");
+  await expect(duration).toHaveText(leadDuration);
   await expect(send).toBeEnabled();
   await expect(page.locator("#codex-settings-open")).toBeEnabled();
 
@@ -6270,6 +6310,16 @@ async function checkProtectedMember(page, baseURL, slug) {
   await expect(transcript.locator(".message")).toHaveCount(0);
   await expect(editor).toBeHidden();
   assert.ok(reads.includes("lead") && reads.includes("implementer0") && reads.includes("implementer1"));
+
+  leadGoalsActive = true;
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+  await page.goto(url);
+  await expect(status).toHaveText("Goals active");
+  await expect(duration).toHaveText("Working 5s · Waiting 0s · Idle 11s · 3s unclassified");
+  await expect(duration).toHaveAttribute("title", "Some turn time was not observed.");
+  await page.clock.runFor(1_000);
+  await expect(status).toHaveText("Goals active");
+  await expect(duration).toHaveText("Working 5s · Waiting 0s · Idle 12s · 3s unclassified");
   assert.deepEqual(errors, []);
 }
 
@@ -7539,7 +7589,7 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       return;
     }
     if (protectedSlug && process.argv[4] === "member") {
-      for (const viewport of [{width: 1280, height: 720}, {width: 390, height: 844}]) {
+      for (const viewport of [{width: 1280, height: 720}, {width: 360, height: 844}]) {
         const page = await browser.newPage({ignoreHTTPSErrors: true, viewport});
         try { await checkProtectedMember(page, baseURL, protectedSlug); }
         finally { await page.close(); }

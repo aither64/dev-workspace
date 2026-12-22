@@ -10,6 +10,7 @@
   const protectedStopFrontier = Symbol("protectedStopFrontier");
   const protectedComposerFrontiers = Symbol("protectedComposerFrontiers");
   const protectedActivityRead = Symbol("protectedActivityRead");
+  const protectedSessionTiming = {"X-Workspace-Session-Timing": "1"};
   const protectedControllerAttached = Symbol("protectedControllerAttached");
   const protectedTurnCounts = Symbol("protectedTurnCounts");
   const protectedPlanOffer = Symbol("protectedPlanOffer");
@@ -2431,7 +2432,7 @@
     element.append(content);
   };
 
-  const createProtectedLeadClient = ({slug, scope, getScope = () => scope, paging = false, direct = false, stop = false, activity = stop, composer = false, request, requestPage = request, onRetired}) => {
+  const createProtectedLeadClient = ({slug, scope, getScope = () => scope, paging = false, direct = false, stop = false, activity = stop, activityTiming = false, composer = false, request, requestPage = request, onRetired}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(slug) || !/^[0-9a-f]{64}$/.test(scope)) return null;
     const unavailable = () => new Error(conversationLoadFailure);
     const readOrSend = (path, signal, options, send = request) => send(`/codex/conversations/${encodeURIComponent(slug)}/${path}`, {
@@ -2463,7 +2464,8 @@
       }} : {}),
       ...(activity || composer ? {activity(signal) {
         return readOrSend("activity", signal, {readStopFrontier: stop, readComposerFrontiers: composer,
-          readControllerAttached: true, readTurnCounts: true});
+          readControllerAttached: true, readTurnCounts: true,
+          headers: activityTiming ? protectedSessionTiming : {}});
       }} : {}),
       ...(stop ? {
         interrupt(frontier, signal) {
@@ -5231,6 +5233,32 @@
     };
   };
 
+  const formatActivityDuration = (snapshot, view, unavailable) => {
+    const prefix = snapshot.scope === "sinceFork" ? "Since fork · " : "";
+    let duration = `${prefix}Working ${view.working} · Waiting ${view.waiting} · Idle ${view.idle}`;
+    if (view.unclassified > 0 || snapshot.coverageComplete === false) duration += view.unclassified > 0 ?
+      ` · ${formatElapsed(view.unclassified)} unclassified` : " · Partial timing";
+    if (unavailable) duration += " · Update unavailable";
+    return duration;
+  };
+
+  const protectedTimingSnapshot = (snapshot, now) => {
+    const {scope, coverageStartMs, observedAtMs, workingMs, waitingMs, openWaitingMs,
+      idleMs, unclassifiedMs, currentState, timingApproximate, coverageComplete} = snapshot;
+    if (!["thread", "sinceFork"].includes(scope) || !Number.isSafeInteger(coverageStartMs) ||
+        coverageStartMs <= 0 || coverageStartMs > observedAtMs || observedAtMs > now ||
+        typeof coverageComplete !== "boolean" || typeof timingApproximate !== "boolean") return null;
+    // Idle already includes the open idle interval through observation.
+    // OpenWaiting adds a separate interval only during a blocking wait.
+    const durations = [workingMs, waitingMs, idleMs, unclassifiedMs];
+    const openWait = currentState === "waiting" ? openWaitingMs : 0;
+    if (!Number.isSafeInteger(openWaitingMs) || openWaitingMs < 0 ||
+        !durations.every(value => Number.isSafeInteger(value) && value >= 0) ||
+        durations.reduce((sum, value) => sum + value, openWait) > observedAtMs - coverageStartMs) return null;
+    return {...snapshot, currentState: currentState === "goals_active" ? "idle" : currentState,
+      coverageComplete: coverageComplete && !timingApproximate};
+  };
+
   const hasProtectedTurnCounts = snapshot => [true, "sampled"].includes(snapshot?.[protectedTurnCounts]) &&
     [snapshot.messages, snapshot.toolCalls].every(value => Number.isSafeInteger(value) && value >= 0);
 
@@ -5324,6 +5352,7 @@
     if (!renderWork || !badge) return null;
     const failure = "Couldn’t load activity";
     let snapshot = null, attached = "", timer = null, failed = false, wakeFreshUntil = 0;
+    let timing = null, timingElapsed = 0, timingFrozen = false, timingFailed = false;
     const renderBadge = (label, active, detail, warning = false) => {
       if (badge.textContent !== label) badge.textContent = label;
       if (badge.classList.contains("active") !== active) badge.classList.toggle("active", active);
@@ -5332,9 +5361,10 @@
         if (badge.title !== detail) badge.title = detail;
       } else if (badge.hasAttribute("title")) badge.removeAttribute("title");
     };
-    const pause = () => { if (timer !== null) browser.clearTimeout(timer); timer = null; };
+    const cancelClock = () => { if (timer !== null) browser.clearTimeout(timer); timer = null; };
+    const freeze = () => { timingFrozen = true; };
     const render = () => {
-      pause();
+      cancelClock();
       if (!currentScope()) return;
       const now = Date.now();
       const state = snapshot?.currentState || "";
@@ -5346,15 +5376,18 @@
       const status = state === "goals_active" ? {label: "Goals active", detail: "Goals active"} :
         snapshot ? activityStatusPresentation(snapshot, active, {}, "Snajpagent", wake) :
           failed ? {label: failure, detail: failure} : {label: "Loading activity…", detail: "Loading activity…"};
-      // The poll refreshes authority. This clock only displays the selected
-      // scope's last verified timestamps, even when the next read is pending.
+      // Per-turn presentation remains available to older Activity responses.
       const view = snapshot ? activityPresentation(snapshot, age, Infinity) : null;
       const time = wake?.label || (active && view?.turnElapsed ? `${view.turnElapsed} this turn` :
         state === "idle" && view?.openWait ? `${view.openWait} idle` : "");
-      const hasTotals = view && (snapshot.coverageComplete || snapshot.coverageStartMs > 0);
-      const total = hasTotals ?
-        `Working ${view.working} · Waiting ${view.waiting} · Idle ${view.idle}` +
-          (snapshot.coverageComplete ? "" : " · Partial timing") :
+      const timingAge = timing ? now - timing.observedAtMs : Infinity;
+      const timingBudget = timing?.currentState === "idle" ? refreshPolicy.activityIdleFreshMs : refreshPolicy.activityActiveFreshMs;
+      if (timing && timingAge > timingBudget) timingFailed = true;
+      const timingFresh = !timingFailed && timingAge >= 0 && timingAge <= timingBudget;
+      const projectTiming = timingFresh && !timingFrozen && timing && !timing.timingApproximate &&
+        Number.isSafeInteger(timing.stateSinceMs) && timing.stateSinceMs > 0 && timing.stateSinceMs <= timing.observedAtMs;
+      if (projectTiming) timingElapsed = timingAge;
+      const total = timing ? formatActivityDuration(timing, activityPresentation(timing, timingElapsed, timingBudget), !timingFresh) :
         !snapshot && !failed ? "Loading timing…" : "";
       const badgeDetail = failed ? failure : snapshot && !fresh ? `Last observed: ${status.detail}` :
         attached === "1" ? "Another client had input control at the last check." :
@@ -5373,17 +5406,25 @@
           {label: `${status.label} · ${projected.label}`, detail: `${status.detail} · ${projected.detail}`} : projected;
       }
       if (snapshot && !fresh) workStatus = {...workStatus, detail: `Last observed: ${status.detail}`};
-      renderWork({status: workStatus, count, countTitle, time, total, totalTitle: snapshot?.coverageReason || "",
+      renderWork({status: workStatus, count, countTitle, time, total, totalTitle: timing?.coverageReason || "",
         teamWork: team?.present, waiting: state === "waiting" || Boolean(wake)});
       refreshQueueWait?.();
-      const tick = time && !wake || hasTotals ? 1000 : Infinity;
+      const tick = time && !wake || projectTiming ? 1000 : Infinity;
       const expiry = age <= budget ? budget - age + 1 : Infinity;
-      const delay = Math.min(tick, expiry, team?.expiresIn ?? Infinity, wake ? wake.expiresAt - now : Infinity);
+      const timingExpiry = timingFresh ? timingBudget - timingAge + 1 : Infinity;
+      const delay = Math.min(tick, expiry, timingExpiry, team?.expiresIn ?? Infinity, wake ? wake.expiresAt - now : Infinity);
       if (Number.isFinite(delay)) timer = browser.setTimeout(render, delay);
       return fresh;
     };
     return {
-      render, pause,
+      render, freeze,
+      pause() { freeze(); cancelClock(); },
+      newerIdle(read) {
+        if (timing?.[protectedActivityRead] <= read && ["working", "waiting"].includes(timing.currentState)) {
+          timing = null;
+          render();
+        }
+      },
       show(value, controller) {
         const proved = value && !value.stale && ["idle", "working", "waiting", "goals_active"].includes(value.currentState) &&
           Number.isSafeInteger(value.observedAtMs) && value.observedAtMs > 0;
@@ -5392,18 +5433,28 @@
           snapshot = value;
           attached = controller;
           failed = false;
+          timing = protectedTimingSnapshot(value, Date.now());
+          timingElapsed = 0;
+          timingFrozen = timingFailed = false;
+        } else {
+          freeze();
+          timingFailed = true;
         }
         const fresh = render();
         return Boolean(proved && fresh);
       },
-      fail() {
+      fail(denied) {
+        freeze();
+        timingFailed = true;
+        if (denied) timing = null;
         failed = true;
         attached = "";
         render();
       },
       clear() {
-        pause();
-        snapshot = null; attached = ""; failed = false; wakeFreshUntil = 0;
+        cancelClock();
+        snapshot = timing = null; attached = ""; failed = false; wakeFreshUntil = timingElapsed = 0;
+        timingFrozen = timingFailed = false;
         renderBadge("Connecting", false, "");
         renderWork({status: {label: "Loading activity…", detail: "Loading activity…"},
           count: "", time: "", total: "Loading timing…", hidden: true});
@@ -5411,7 +5462,7 @@
     };
   };
 
-  const mountProtectedStop = ({page, browser, client, view, currentScope, canStop = currentScope, consume, refresh, setComposerOffers, onActivity,
+  const mountProtectedStop = ({page, browser, client, view, currentScope, canStop = currentScope, consume, refresh, setComposerOffers, onActivity, activityCurrent = () => true,
     display = mountProtectedLeadActivity({page, browser, currentScope})}) => {
     const button = page.getElementById("interrupt");
     const notice = page.getElementById("message-stop-status");
@@ -5438,12 +5489,13 @@
       lastRead = Date.now();
       const request = new AbortController();
       reading = request;
+      display?.freeze();
       let interval = refreshPolicy.activityActiveMs;
       let idleWithoutTiming = false;
       try {
         // Allow one second for delivery beyond the five-second server snapshot.
         const activity = await client.activity(AbortSignal.any([request.signal, AbortSignal.timeout(6000)]));
-        if (reading !== request || !currentScope()) return;
+        if (reading !== request || !currentScope() || !activityCurrent(activity)) return;
         const available = display?.show(activity, activity[protectedControllerAttached]) ?? !activity.stale;
         const offered = activity[protectedStopFrontier];
         frontier = canStop() && typeof offered === "string" && /^[0-9a-f]{32}$/.test(offered) ? offered : "";
@@ -5456,8 +5508,9 @@
       } catch (error) {
         if (reading === request && currentScope()) {
           frontier = "";
-          display?.fail();
-          setComposerOffers?.(undefined, [401, 403, 404].includes(error.status));
+          const denied = [401, 403, 404].includes(error.status);
+          display?.fail(denied);
+          setComposerOffers?.(undefined, denied);
         }
       } finally {
         if (reading === request) {
@@ -5513,6 +5566,7 @@
       lastRead = -Infinity;
       frontier = "";
       if (clearDisplay) display?.clear();
+      else display?.freeze();
       setComposerOffers?.(); update();
     };
     return {read, readAfterHistory, invalidate, clear() {
@@ -5759,8 +5813,9 @@
     };
     let updateGoalActivity = null;
     const stopAvailable = Boolean(page.getElementById("interrupt"));
+    const activityTiming = Boolean(page.getElementById("codex-duration"));
     const client = createProtectedLeadClient({slug, scope, getScope, paging, direct, composer: composerEnabled, stop: stopAvailable,
-      activity: stopAvailable || Boolean(page.getElementById("codex-work")), request, requestPage, onRetired: retire});
+      activity: stopAvailable || Boolean(page.getElementById("codex-work")), activityTiming, request, requestPage, onRetired: retire});
     if (!entries || !notice) return;
     if (!client || !hasTranscriptPagingHelpers(assets)) {
       entries.textContent = conversationLoadFailure;
@@ -5774,8 +5829,9 @@
         const send = operation === "team-thread" ? requestPage : request;
         const reply = await send(`${apiPath(slug, operation)}?${params}`, {
           signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
-          headers: {"X-Workspace-Conversation-Scope": target.scope}, readControllerAttached: operation === "team-stats",
-          readSendFrontier: operation === "team-stats",
+          headers: {"X-Workspace-Conversation-Scope": target.scope,
+            ...(activityTiming && operation === "team-stats" ? protectedSessionTiming : {})},
+          readControllerAttached: operation === "team-stats", readSendFrontier: operation === "team-stats",
           readTurnCounts: operation === "team-stats",
           readHistoryProjection: operation === "team-thread",
         }, onAdvance);
@@ -6975,6 +7031,7 @@
           // A verified idle page supersedes Activity reads already dispatched
           // at Newest start, even when their replies arrive after this page.
           idleThroughActivityRead = Math.max(idleThroughActivityRead, activityAtDispatch);
+          activityDisplay?.newerIdle(idleThroughActivityRead);
           if ((activeOffers.read ?? 0) <= idleThroughActivityRead) activeOffers = {};
           if (!activeOffers.steer && !activeOffers.followUp) composer?.observeActionOffers();
         }
@@ -7104,9 +7161,11 @@
     stop = mountProtectedStop({page, browser, client: activityClient || client, view: composerView, display: activityDisplay,
       currentScope: activeConversation,
       canStop: leadConversation, consume, refresh: () => sync?.retry(),
-      setComposerOffers: composerEnabled ? setComposerOffers : null, onActivity: snapshot => {
+      setComposerOffers: composerEnabled ? setComposerOffers : null,
+      activityCurrent: snapshot => member || snapshot[protectedActivityRead] > idleThroughActivityRead ||
+        !["working", "goals_active"].includes(snapshot.currentState),
+      onActivity: snapshot => {
         const working = snapshot.currentState === "working" || snapshot.currentState === "goals_active";
-        if (!member && working && snapshot[protectedActivityRead] <= idleThroughActivityRead) return;
         const previous = member ? member.activity : activitySnapshot;
         if (member) member.activity = snapshot;
         else activitySnapshot = snapshot;
@@ -12094,14 +12153,7 @@
     const elapsed = !display.available ? "Timing update unavailable" : state === "idle" ?
       view.openWait ? `${view.openWait} idle` : "Timing unavailable" : state === "waiting" ?
         view.openWait ? `${view.openWait} waiting` : "Timing unavailable" : view.turnElapsed ? `${view.turnElapsed} this turn` : "";
-    let duration = "Timing unavailable";
-    if (view) {
-      const prefix = snapshot.scope === "sinceFork" ? "Since fork · " : "";
-      duration = `${prefix}Working ${view.working} · Waiting ${view.waiting} · Idle ${view.idle}`;
-      if (view.unclassified > 0 || snapshot.coverageComplete === false) duration += view.unclassified > 0 ?
-        ` · ${formatElapsed(view.unclassified)} unclassified` : " · Partial timing";
-      if (!display.available) duration += " · Update unavailable";
-    }
+    const duration = view ? formatActivityDuration(snapshot, view, !display.available) : "Timing unavailable";
     const pending = pageReads.paused || Boolean(activityRead?.isCurrent() && activityRead.displayBinding === binding) ||
       Boolean(transcriptActivityRead && !transcriptActivityRead.signal.aborted && transcriptActivityRead.binding === binding);
     // A completed contradictory feed is not a refresh. Ignore only the paused

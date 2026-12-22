@@ -2766,6 +2766,18 @@ writer can still have active goals. Member Send requires a writer that
 preserves the first turn through compaction. On older teams, you can still read
 member conversations.
 
+With a paired History reader that supports session timing, the selected
+conversation can also show **Working**, **Waiting** and **Idle** totals for
+that worker. **Since fork** starts the totals at the verified fork. Provider
+and tool execution count as working time. Gaps and recovery can leave part of
+the timing unclassified. The current-turn display remains available when
+History can verify that turn alone.
+
+The portal requests these totals with `X-Workspace-Session-Timing: 1` on
+protected Activity or selected member statistics. The totals use the existing
+verified Newest read and current STATE sample. They add no requests or
+background observer. Older tabs and readers keep their existing timing.
+
 The portal can also sample whether another client held input control. The
 sample has its own check time. If the check is missing or stale, the status
 is unknown. Stop uses its own admission. When another client prevents a

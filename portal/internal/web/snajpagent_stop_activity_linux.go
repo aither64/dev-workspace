@@ -381,8 +381,13 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 		if err := op.publish(readCtx, peer); err != nil {
 			return withheld, err
 		}
-		if counts := op.grant.timing.Load().apply(&snapshot, custody.Owner, state, true); counts != "" {
+		timing := op.grant.timing.Load()
+		if counts := timing.apply(&snapshot, custody.Owner, state, true); counts != "" {
 			op.transport.Header().Set(snajpagentTurnCountsHeader, counts)
+		}
+		if requested, _ := op.ctx.Value(snajpagentSessionTimingKey{}).(bool); requested &&
+			timing != nil && timing.session.selection == op.grant.publicReader.Load() {
+			timing.applySessionTiming(&snapshot, custody.Owner, state, s.snajpagentHistory.services.protected)
 		}
 		snapshot.WaitUntilMS = op.grant.leadWake(snapshot, custody.Owner, state)
 		if selector != "" {

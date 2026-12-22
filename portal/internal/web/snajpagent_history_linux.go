@@ -85,8 +85,9 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 		hostHelper: installed.HostHelper, authDirectory: installed.AuthDirectory,
 		checkPair: installed.CheckHistoryPair, requireCommittedLead: true,
 		openReader: installed.OpenHistoryReader, activityReader: installed.SupportsHistoryActivity,
-		readStepReader: installed.SupportsHistoryReadSteps,
-		resources:      &snajpagentResourceReader{},
+		readStepReader:      installed.SupportsHistoryReadSteps,
+		sessionTimingReader: installed.SupportsHistorySessionTiming,
+		resources:           &snajpagentResourceReader{},
 	}
 	if installed.SelectionMenu != nil {
 		if installed.GatewayTurns == "" {
@@ -815,6 +816,7 @@ type snajpagentProtectedHistoryServices struct {
 	openReader           func(context.Context, string) (string, error)
 	activityReader       func(string) bool
 	readStepReader       func(string) bool
+	sessionTimingReader  func(string) bool
 	requireCommittedLead bool
 	resources            *snajpagentResourceReader
 	open                 func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
@@ -1245,6 +1247,9 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 			return true
 		}
 		req = req.WithContext(context.WithValue(req.Context(), snajpagentHistoryGrantKey{}, grant))
+		if activity && snajpagentWantsSessionTiming(req) {
+			req = req.WithContext(context.WithValue(req.Context(), snajpagentSessionTimingKey{}, true))
+		}
 	}
 	if durableSend && !s.stageSnajpagentDurableSend(w, req) {
 		return true
@@ -2808,11 +2813,14 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 		source = annotated
 	}
 	withTiming := func(source history.Source) history.Source {
-		if !mounted || readerExecutable == "" || roleSHA256 != "" {
+		sessionTiming := services.historySessionTiming(readerExecutable)
+		if !mounted || readerExecutable == "" || (roleSHA256 != "" && !sessionTiming) {
 			return source
 		}
 		return snajpagentHistoryTimingSource{Source: source, owner: custody.Owner, sample: &timing,
-			activity: services.historyActivity(readerExecutable), activeTurn: pinned.state.ActiveTurnID, observedAt: pinned.observedAt}
+			activity:      roleSHA256 == "" && services.historyActivity(readerExecutable),
+			sessionTiming: sessionTiming, sessionOnly: roleSHA256 != "", reader: readerExecutable, fork: lead.fork != nil,
+			activeTurn: pinned.state.ActiveTurnID, observedAt: pinned.observedAt}
 	}
 	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: status, Watermark: pinned.bound,
 		ForkRoleSHA256: roleSHA256},
@@ -3249,7 +3257,23 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 				if publicProjection && !publicClipped {
 					timing.wake.reader, timing.wake.observedAt = publicReader, timing.observedAt
 				}
+				timing.session.selection = grant.publicReader.Load()
 				grant.rememberHistoryTiming(timing)
+			}
+		} else if newest && lagged && timing != nil && timing.session.activeTurn != "" &&
+			timing.session.activeTurn == pinned.state.ActiveTurnID && pinned.active {
+			frozen := &snajpagentHistoryTiming{owner: custody.Owner, session: timing.session}
+			transport.rememberTiming = func() {
+				age := time.Since(frozen.session.observedAt)
+				if age < 0 || age > snajpagentTurnCountsMaxAge {
+					return
+				}
+				frozen.session.selection = grant.publicReader.Load()
+				grant.rememberHistoryTiming(frozen)
+			}
+		} else if newest && publicProjection && publicClipped {
+			transport.rememberTiming = func() {
+				grant.clearSessionTiming(custody.Owner, pinned.bound, pinned.observedAt)
 			}
 		}
 		if step != nil {

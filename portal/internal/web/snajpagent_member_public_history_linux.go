@@ -239,8 +239,10 @@ func (s *Server) serveSnajpagentMemberPublicHistory(ctx context.Context, w http.
 	source, display, files, observe := opened.source, opened.display, opened.files, opened.observe
 	var timing *snajpagentHistoryTiming
 	if cursor == "" {
+		services := s.snajpagentHistory.services.protected
 		source = snajpagentHistoryTimingSource{Source: source, owner: request.owner, sample: &timing,
-			activity:   s.snajpagentHistory.services.protected.historyActivity(request.reader),
+			activity:      services.historyActivity(request.reader),
+			sessionTiming: services.historySessionTiming(request.reader), reader: request.reader,
 			activeTurn: pinned.state.ActiveTurnID, observedAt: pinned.observedAt}
 	}
 	cursorKey := snajpagentPublicHistoryCursorKey(s.snajpagentHistory.key, display)
