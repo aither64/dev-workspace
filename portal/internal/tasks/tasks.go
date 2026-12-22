@@ -1,0 +1,460 @@
+// Package tasks owns the private, per-session development checklist.
+package tasks
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
+)
+
+type Request struct {
+	Action      string  `json:"action"`
+	Offset      int     `json:"offset,omitempty"`
+	Priority    string  `json:"priority,omitempty"`
+	Ready       bool    `json:"ready,omitempty"`
+	Session     string  `json:"session,omitempty"`
+	ID          int     `json:"id,omitempty"`
+	Version     int     `json:"version,omitempty"`
+	Kind        string  `json:"kind,omitempty"`
+	Title       *string `json:"title,omitempty"`
+	Description *string `json:"description,omitempty"`
+	Owner       *string `json:"owner,omitempty"`
+	Status      string  `json:"status,omitempty"`
+	Milestone   *int    `json:"milestone,omitempty"`
+	Depends     *[]int  `json:"depends,omitempty"`
+	Note        string  `json:"note,omitempty"`
+}
+
+type Item struct {
+	ID          int    `json:"id"`
+	Version     int    `json:"version"`
+	Kind        string `json:"kind"`
+	Priority    string `json:"priority"`
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+	Owner       string `json:"owner,omitempty"`
+	Status      string `json:"status"`
+	Milestone   int    `json:"milestone,omitempty"`
+	Depends     []int  `json:"depends,omitempty"`
+	Waiting     []int  `json:"waiting,omitempty"`
+	Delivery    string `json:"delivery,omitempty"`
+	MessageID   string `json:"messageId,omitempty"`
+}
+
+type Event struct {
+	At       time.Time `json:"at"`
+	Actor    string    `json:"actor"`
+	Action   string    `json:"action"`
+	Priority string    `json:"priority"`
+	Status   string    `json:"status"`
+	Owner    string    `json:"owner,omitempty"`
+	Note     string    `json:"note,omitempty"`
+}
+
+type Result struct {
+	Session    string   `json:"session"`
+	NextOffset int      `json:"nextOffset,omitempty"`
+	Scope      string   `json:"scope"`
+	ReadOnly   bool     `json:"readOnly"`
+	Owners     []string `json:"owners,omitempty"`
+	NotifyVia  string   `json:"notifyVia,omitempty"`
+	Items      []Item   `json:"items"`
+	History    []Event  `json:"history,omitempty"`
+}
+
+// The adapter resolves the caller and roster. No tool argument selects a role.
+type Space struct {
+	Root, Workspace, Slug, Scope, Actor string
+	ReadOnly                            bool
+	NotifyVia                           string
+	Owners                              []string
+	Send                                func(ctx context.Context, slug, owner, messageID, text string) error
+}
+
+var ErrConflict = errors.New("The task changed. Refresh and check the latest version before saving.")
+var ErrDenied = errors.New("You cannot make this change in this session.")
+
+func open(ctx context.Context, root, workspace string) (*sql.DB, error) {
+	if !filepath.IsAbs(root) || !filepath.IsAbs(workspace) {
+		return nil, ErrDenied
+	}
+	dir := userstate.WorkspaceDirectory(root, "tasks", workspace)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	uri := url.URL{Scheme: "file", Path: filepath.Join(dir, "tasks.sqlite")}
+	db, err := sql.Open("sqlite", uri.String()+"?_pragma=busy_timeout(5000)&_txlock=immediate")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	tx, err := db.BeginTx(ctx, nil)
+	if err == nil {
+		defer tx.Rollback()
+		var version int
+		if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err == nil {
+			switch version {
+			case 0:
+				_, err = tx.ExecContext(ctx, `CREATE TABLE items(slug TEXT, scope TEXT, id INTEGER, body TEXT NOT NULL, PRIMARY KEY(slug,scope,id));
+    CREATE TABLE history(slug TEXT, scope TEXT, id INTEGER, version INTEGER, body TEXT NOT NULL, PRIMARY KEY(slug,scope,id,version));
+    PRAGMA user_version = 1`)
+			case 1:
+			default:
+				err = errors.New("Unsupported task database version.")
+			}
+		}
+		if err == nil {
+			err = tx.Commit()
+		}
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+// The lifecycle owner holds the exclusive slug lock for both operations.
+func Delete(ctx context.Context, root, workspace, slug string) error {
+	return changeScope(ctx, root, workspace, slug, "", "")
+}
+
+// Adopt moves tracking-only work when the retained conversation becomes
+// ready. The lifecycle owner supplies the validated journal's goal digest,
+// including when an older package completed creation without moving tasks.
+func Adopt(ctx context.Context, root, workspace, slug, goal string) error {
+	m, err := session.Find(workspace, slug)
+	if err != nil || m.Archived || m.Terminal || m.ForkedFrom != "" || m.Codex.ThreadID == "" ||
+		goal == "" || m.Creation.GoalSHA256 != goal ||
+		!(m.Creation.State == "creating" && m.Creation.TrackingOrigin != "" ||
+			m.Creation.State == "ready" && m.Creation.InitialGoalSent) {
+		return ErrDenied
+	}
+	old, err := session.ObservationIdentity(workspace, slug, filepath.Join(workspace, m.Root, slug), "")
+	if err != nil {
+		return err
+	}
+	return changeScope(ctx, root, workspace, slug, old, m.Codex.ThreadID)
+}
+
+func changeScope(ctx context.Context, root, workspace, slug, old, next string) error {
+	if !session.ValidSlug(slug) {
+		return ErrDenied
+	}
+	db, err := open(ctx, root, workspace)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, table := range []string{"history", "items"} {
+		if next == "" {
+			_, err = tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE slug=?", slug)
+		} else {
+			_, err = tx.ExecContext(ctx, "UPDATE "+table+" SET scope=? WHERE slug=? AND scope=?", next, slug, old)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s Space) Run(ctx context.Context, r Request) (Result, error) {
+	out := Result{Session: s.Slug, Scope: s.Scope, Owners: s.Owners, ReadOnly: s.ReadOnly, NotifyVia: s.NotifyVia, Items: []Item{}}
+	if s.Scope == "" || s.Actor == "" || !session.ValidSlug(s.Slug) || r.Session != "" && r.Session != s.Slug {
+		return out, ErrDenied
+	}
+	read := r.Action == "list" || r.Action == "get"
+	if r.Offset < 0 || !read && r.Offset != 0 {
+		return out, problem("Use a nonnegative offset with list or get.")
+	}
+	if !read && s.ReadOnly {
+		return out, ErrDenied
+	}
+	db, err := open(ctx, s.Root, s.Workspace)
+	if err != nil {
+		return out, err
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return out, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, "SELECT body FROM items WHERE slug=? AND scope=? ORDER BY id", s.Slug, s.Scope)
+	if err != nil {
+		return out, err
+	}
+	items := map[int]Item{}
+	for rows.Next() {
+		var data []byte
+		var t Item
+		if err := rows.Scan(&data); err != nil {
+			return out, err
+		}
+		if err := json.Unmarshal(data, &t); err != nil {
+			return out, err
+		}
+		items[t.ID] = t
+	}
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	if r.Action == "list" {
+		for i := 1; i <= len(items); i++ {
+			t := items[i]
+			if r.Owner != nil && *r.Owner != t.Owner || r.Status != "" && r.Status != t.Status || r.Milestone != nil && *r.Milestone != t.Milestone || r.Kind != "" && r.Kind != t.Kind {
+				continue
+			}
+			t.Waiting = waiting(t, items)
+			if r.Priority != "" && t.Priority != r.Priority || r.Ready && !t.ready() {
+				continue
+			}
+			out.Items = append(out.Items, t)
+		}
+		slices.SortStableFunc(out.Items, func(a, b Item) int {
+			if a.ready() != b.ready() {
+				if a.ready() {
+					return -1
+				}
+				return 1
+			}
+			return slices.Index(priorities, a.Priority) - slices.Index(priorities, b.Priority)
+		})
+		out.Items = out.Items[min(r.Offset, len(out.Items)):]
+		return out, nil
+	}
+	t, exists := items[r.ID]
+	if r.Action == "get" && exists {
+		rows, err := tx.QueryContext(ctx, "SELECT body FROM history WHERE slug=? AND scope=? AND id=? ORDER BY version LIMIT -1 OFFSET ?", s.Slug, s.Scope, t.ID, r.Offset)
+		if err != nil {
+			return out, err
+		}
+		for rows.Next() {
+			var data []byte
+			var event Event
+			if err := rows.Scan(&data); err != nil {
+				return out, err
+			}
+			if err := json.Unmarshal(data, &event); err != nil {
+				return out, err
+			}
+			out.History = append(out.History, event)
+		}
+		if err := rows.Err(); err != nil {
+			return out, err
+		}
+		t.Waiting = waiting(t, items)
+		out.Items = []Item{t}
+		return out, nil
+	}
+	manager := s.Actor == "lead" || s.Actor == "operator"
+	switch r.Action {
+	case "create":
+		if r.ID != 0 || r.Version != 0 {
+			return out, ErrConflict
+		}
+		t = Item{ID: len(items) + 1, Kind: r.Kind, Status: "todo", Priority: "normal"}
+		if t.Kind == "" {
+			t.Kind = "task"
+		}
+	case "update", "send":
+		if !exists || t.Version != r.Version {
+			return out, ErrConflict
+		}
+		if r.Kind != "" && r.Kind != t.Kind {
+			return out, ErrDenied
+		}
+	default:
+		return out, problem("Choose list, get, create, update or send and check the item ID.")
+	}
+	if !manager {
+		if r.Priority != "" || r.Owner != nil || r.Milestone != nil || r.Depends != nil || t.Kind == "milestone" ||
+			r.Action == "send" || r.Status == "done" || r.Status == "dropped" ||
+			exists && (t.Owner != s.Actor || closed(t) || r.Title != nil || r.Description != nil) ||
+			!exists && r.Status != "" && r.Status != "todo" {
+			return out, ErrDenied
+		}
+	}
+	if r.Title != nil {
+		t.Title = strings.TrimSpace(*r.Title)
+	}
+	if r.Description != nil {
+		t.Description = strings.TrimSpace(*r.Description)
+	}
+	if r.Owner != nil && *r.Owner != t.Owner {
+		if *r.Owner != "" && !slices.Contains(s.Owners, *r.Owner) {
+			return out, problem("Choose a current team member.")
+		}
+		t.Owner = *r.Owner
+		t.Delivery, t.MessageID = "", ""
+	}
+	if r.Priority != "" {
+		if !slices.Contains(priorities, r.Priority) {
+			return out, problem("Choose high, normal or low priority.")
+		}
+		t.Priority = r.Priority
+	}
+	if r.Status != "" {
+		t.Status = r.Status
+	}
+	if r.Milestone != nil {
+		t.Milestone = *r.Milestone
+	}
+	if r.Depends != nil {
+		t.Depends = *r.Depends
+	}
+	if !slices.Contains([]string{"task", "bug", "feature", "milestone"}, t.Kind) ||
+		!slices.Contains([]string{"todo", "doing", "blocked", "review", "done", "dropped"}, t.Status) ||
+		t.Title == "" || strings.ContainsAny(t.Title, "\r\n\x00") || len(t.Title) > 512 || len(t.Description) > 16000 || len(r.Note) > 16000 ||
+		strings.ContainsRune(t.Description+r.Note, 0) {
+		return out, problem("Check the kind, status and text. Use a single-line title up to 512 bytes and up to 16,000 bytes per description or note.")
+	}
+	if t.Milestone != 0 && (t.Kind == "milestone" || items[t.Milestone].Kind != "milestone") {
+		return out, problem("Choose an existing milestone.")
+	}
+	items[t.ID] = t
+	if err := validateDependencies(t, items); err != nil {
+		return out, err
+	}
+	if r.Action == "send" {
+		if s.NotifyVia == "team" {
+			return out, problem("Save the owner, then use Team to start the member or send a follow-up.")
+		}
+		if s.NotifyVia == "room" {
+			return out, problem("Use an @mention in the team room to send this assignment.")
+		}
+		if s.Send == nil || closed(t) || t.Status == "blocked" || t.Owner == "" || t.Owner == "lead" || !slices.Contains(s.Owners, t.Owner) || len(waiting(t, items)) > 0 {
+			return out, problem("Choose a current team member and clear outstanding dependencies before sending.")
+		}
+		t.Delivery, t.MessageID = "unknown", uuid.NewString()
+	}
+	if err := s.save(ctx, tx, &t, r.Action, r.Note); err != nil {
+		return out, err
+	}
+	if err := tx.Commit(); err != nil {
+		return out, err
+	}
+	// A transport failure can mean the recipient already received the input.
+	// Reserve the version first and never retry or hold SQLite across a send.
+	if r.Action == "send" {
+		message := fmt.Sprintf("Internal task %d (%s, %s priority): %s\n%s\nRead the latest details in the session task list and report progress. Keep task references out of project history.", t.ID, t.Kind, t.Priority, t.Title, t.Description)
+		if s.Send(ctx, s.Slug, t.Owner, t.MessageID, message) == nil {
+			if err := s.confirm(ctx, db, &t); err != nil {
+				return out, err
+			}
+		}
+	}
+	t.Waiting = waiting(t, items)
+	out.Items = []Item{t}
+	return out, nil
+}
+
+func (s Space) save(ctx context.Context, tx *sql.Tx, t *Item, action, note string) error {
+	t.Version++
+	data, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT OR REPLACE INTO items VALUES(?,?,?,?)", s.Slug, s.Scope, t.ID, string(data)); err != nil {
+		return err
+	}
+	event, err := json.Marshal(Event{time.Now().UTC(), s.Actor, action, t.Priority, t.Status, t.Owner, note})
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO history VALUES(?,?,?,?,?)", s.Slug, s.Scope, t.ID, t.Version, string(event))
+	return err
+}
+
+func (s Space) confirm(ctx context.Context, db *sql.DB, t *Item) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var data []byte
+	if err := tx.QueryRowContext(ctx, "SELECT body FROM items WHERE slug=? AND scope=? AND id=?", s.Slug, s.Scope, t.ID).Scan(&data); err != nil {
+		return err
+	}
+	var current Item
+	if err := json.Unmarshal(data, &current); err != nil {
+		return err
+	}
+	if current.MessageID != t.MessageID {
+		return ErrConflict
+	}
+	current.Delivery = "sent"
+	if err := s.save(ctx, tx, &current, "sent", ""); err != nil {
+		return err
+	}
+	*t = current
+	return tx.Commit()
+}
+
+var priorities = []string{"high", "normal", "low"}
+
+func (t Item) ready() bool { return t.Kind != "milestone" && t.Status == "todo" && len(t.Waiting) == 0 }
+func closed(t Item) bool   { return t.Status == "done" || t.Status == "dropped" }
+func waiting(t Item, items map[int]Item) []int {
+	var ids []int
+	for _, id := range t.Depends {
+		if !closed(items[id]) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func validateDependencies(t Item, items map[int]Item) error {
+	seen := map[int]bool{}
+	var reaches func(int) bool
+	reaches = func(id int) bool {
+		if id == t.ID {
+			return true
+		}
+		if seen[id] {
+			return false
+		}
+		seen[id] = true
+		return slices.ContainsFunc(items[id].Depends, reaches)
+	}
+	for i, id := range t.Depends {
+		if items[id].ID == 0 || slices.Contains(t.Depends[:i], id) || reaches(id) {
+			return problem("Dependencies must be distinct existing items and cannot form a cycle.")
+		}
+	}
+	if t.Status == "done" && len(waiting(t, items)) > 0 {
+		return problem("Finish the dependencies before marking this item done.")
+	}
+	return nil
+}
+
+type problem string
+
+func (p problem) Error() string { return string(p) }
+func PublicError(err error) string {
+	var p problem
+	if errors.As(err, &p) || errors.Is(err, ErrConflict) || errors.Is(err, ErrDenied) {
+		return err.Error()
+	}
+	return "Task operation could not be confirmed. Refresh before retrying."
+}

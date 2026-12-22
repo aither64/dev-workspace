@@ -495,6 +495,12 @@ func Find(workspace, slug string) (*Summary, error) {
 // FindDeletionTracking admits schema 8 only for explicit lifecycle target
 // selection. The removal executor still has to prove exact native custody.
 func FindDeletionTracking(workspace, slug string) (*Summary, error) {
+	return FindTracking(workspace, slug)
+}
+
+// FindTracking reads current or archived metadata, including managed sessions.
+// This alone does not grant access to native runtime operations.
+func FindTracking(workspace, slug string) (*Summary, error) {
 	summary, err := Find(workspace, slug)
 	if errors.Is(err, errSnajpagentTrackingOnly) {
 		return FindSnajpagentTracking(workspace, slug)

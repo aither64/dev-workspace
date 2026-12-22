@@ -272,6 +272,7 @@ module DevSession
       dev-session team configure <name-or-slug> <address> --model MODEL --effort EFFORT [--as-is]
       dev-session team update-access <name-or-slug> <address> --access read_only|workspace_write [--as-is]
       dev-session team remove <name-or-slug> <address> [--as-is]
+      dev-session tasks [SLUG] [--as-is] [--json-stdin]
       dev-session team assign <name-or-slug> --to ADDRESS --message TEXT [--message-id ID] [--as-is]
       dev-session monitor start|report|status|cancel|resolve <name-or-slug> --request-stdin [--as-is]
         [--from ADDRESS] [--model MODEL] [--effort EFFORT]
@@ -1604,6 +1605,9 @@ module DevSession
              manifest.dig('creation', 'goal_sha256') != creation_journal.fetch('goal_sha256')
             raise Error, "creation request does not match the recorded goal for #{slug}"
           end
+          if completed_preserved_creation?(creation_journal, manifest)
+            task_lifecycle!(slug, '--adopt', creation_journal.fetch('goal_sha256'))
+          end
           if exclusive && creation_journal&.fetch('state', nil) == 'ready' &&
              manifest.dig('creation', 'state') == 'ready'
             trusted_thread_id = current_thread
@@ -1861,6 +1865,9 @@ module DevSession
               raise Error, "session creation state changed while starting Codex: #{slug}"
             end
             current = reconcile_native_client!(slug, current, allow_creating: true)
+            if creation_journal&.fetch('preserve_tracking', false)
+              task_lifecycle!(slug, '--adopt', creation_journal.fetch('goal_sha256'))
+            end
             current_manifest['creation']['initial_goal_sent'] = true
             current_manifest['creation']['state'] = 'ready'
             current_manifest['creation'].delete('initial_goal_attempted')
@@ -3867,6 +3874,7 @@ module DevSession
             commit_removed_tracking!(slug, removal)
             advance_removal!(slug, removal, 'tracking_committed')
           end
+          task_lifecycle!(slug, '--cleanup')
           remove_session_uploads!(slug, removal)
           preserve_removed_services!(slug, removal)
           finalize_removal!(slug, removal)
@@ -4031,6 +4039,26 @@ module DevSession
         end
       end
       @out.puts "validated #{count} portal manifest#{count == 1 ? '' : 's'}"
+    end
+
+    def tasks(input, as_is:, request:)
+      slug = input ? resolve_slug(input, as_is:) : current_slug
+      raise Error, 'workspace-portal is required for tasks' if !@portal_command || @portal_command.empty?
+      origin = @env[ENV_SLUG].to_s.empty? && !tmux_caller_context? ? slug : current_slug
+      actor = @env[ENV_MEMBER_ADDRESS].to_s
+      actor = 'operator' if actor.empty?
+      if origin != slug
+        parsed = JSON.parse(request)
+        raise Error, 'expected a task object' unless parsed.is_a?(Hash)
+        request = JSON.generate(parsed.merge('session' => slug))
+      end
+      output, = @command_runner.capture([*@portal_command, 'tasks', '--workspace', workspace,
+                                         '--user-state-root', @workspace_state_root, '--session-slug', origin,
+                                         '--authority-dir', @authority_dir.to_s, '--host-profile', @host_profile.to_s,
+                                         '--actor', actor], input: request)
+      @out.write(output)
+    rescue JSON::ParserError
+      raise Error, 'invalid task JSON'
     end
 
     def current
@@ -5992,6 +6020,18 @@ module DevSession
              Digest::SHA256.hexdigest(state) == expected_state
         raise Error, "preserved tracking changed before conversation creation: #{slug}"
       end
+    end
+
+    def task_lifecycle!(slug, *operation)
+      return unless @workspace_state_root
+
+      workspace_id = "#{File.basename(workspace)}-#{Digest::SHA256.hexdigest(workspace)[0, 16]}"
+      return unless File.file?(File.join(@workspace_state_root, 'tasks', workspace_id, 'tasks.sqlite'))
+
+      raise Error, 'workspace-portal is required for tasks' if !@portal_command || @portal_command.empty?
+
+      @command_runner.capture([*@portal_command, 'tasks', *operation, '--workspace', workspace,
+                               '--user-state-root', @workspace_state_root, '--session-slug', slug])
     end
 
     def clear_preserved_tracking_metadata!(manifest)
@@ -14087,6 +14127,15 @@ module DevSession
         run_communication
       when 'monitor'
         run_monitor
+      when 'tasks'
+        as_is = stdin = false
+        OptionParser.new do |flags|
+          flags.on('--as-is') { as_is = true }
+          flags.on('--json-stdin') { stdin = true }
+        end.parse!(@argv)
+        raise Error, 'usage: dev-session tasks [SLUG] [--as-is] [--json-stdin]' if @argv.length > 1
+
+        runner.tasks(@argv.first, as_is:, request: stdin ? @input.read(131_073).to_s : '{"action":"list"}')
       when 'team'
         run_team
       else
