@@ -37,7 +37,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     body: {dataset: retained.owner ? {sessionObservation: retained.owner, conversationId: "conversation"} : {}}, document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,goalView:null,goalPolicyView:null,stopNotice:null,invalidateGoalPage(){},resetMode(){},resetImageViewer(){},
     selectedMemberProviderID:"",bindSelectedMemberProviderRoute(){context.selectedMemberProviderID="";return true;},
     requestInputDrafts:new Map(),promptStatuses:new Map(),answeredOffers:new Set(),transcriptHistory:null,piLiveEntries:[],historyError:"",historyFailure:null,
-    codexReadingPosition: null, latestThreadPayload: null,
+    codexReadingPosition: null, latestThreadPayload: null, clearCodexChatModes() {},
     navigator: {onLine: true}, pageReads: {paused: false}, dispatchReadReady: true, transcriptActivityRead: null, codexMemberReady: true,
     retryFailedMessage: null, discardFailedMessage: null, dropPendingMessage: null, replaceFailedWithDraft: null, enqueueMessageCopy: null, confirm: () => true, failedMessageDrafts: new Map(),
     form, textarea, composerUploads: uploads, pendingMessages, receiptEnquiries: new Set(), inFlightMessageIDs: new Set(),
@@ -63,7 +63,8 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     applyCurrentSettings() {}, acknowledgeTranscriptMessages() {},
   });
   const queueSaved = retained.queueSaved || storage();
-  vm.runInContext(section("  const isCodexLookupOnly =", "  const isPendingPiSend =") +
+  vm.runInContext(section("  const messageMode =", "  const queuedMessageRow =") +
+    section("  const isCodexLookupOnly =", "  const isPendingPiSend =") +
     section("  let codexReceiptCheck =", "  let deliveryRetries ="), context);
   if (retained.assets) {
     helpers.configureDurableAttemptStore(retained.assets.createDurableAttemptStore);
@@ -85,7 +86,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     section("    const dispatchThreadID =", "    bindComposerActions(form, listen") +
     "\nglobalThis.submit = submitMessage; globalThis.retry = retryMessageReceipt; globalThis.resend = resendMessageReceipt;", context);
   return {context, textarea, uploads, calls, records, queues, pendingMessages, failures, saved, queueSaved, readWakes,
-    accept: async () => {const reply = held.shift(); reply.resolve({steered: true, clientUserMessageId: reply.id, turnId: "accepted"}); await settle();},
+    accept: async (route = {}) => {const reply = held.shift(); reply.resolve({steered: true, clientUserMessageId: reply.id, turnId: "accepted", ...route}); await settle();},
     lose: async error => {held.shift().reject(error || new Error("Lost response")); await settle();}};
 }
 async function codexRetryAfterFreshRead() {
@@ -285,6 +286,21 @@ if (require.main === module) (async () => {
   }
   await codexReceiptRecovery();
   await codexRetryAfterFreshRead();
+  for (const activeAtCapture of [false, true]) {
+    const f = fixture([], storage(), {owner: "a".repeat(64)});
+    f.context.threadActive = activeAtCapture;
+    await f.context.submit(false);
+    const id = f.calls[0].args[1], requestedMode = activeAtCapture ? "steer" : "send";
+    assert.equal(f.pendingMessages.get(id).requestedMode, requestedMode);
+    f.context.threadActive = !activeAtCapture;
+    await f.accept({steered: !activeAtCapture});
+    assert.equal(f.records.get(id).requestedMode, requestedMode);
+    assert.equal(f.records.get(id).confirmedMode, activeAtCapture ? "send" : "steer");
+    assert.equal(f.calls.length, 1);
+    const reopened = fixture([], f.saved, {owner: "a".repeat(64), records: f.records});
+    assert.equal(reopened.pendingMessages.get(id).requestedMode, requestedMode);
+    assert.deepEqual(reopened.calls, []);
+  }
   assert.equal(helpers.messageReceiptLabel({state:"pending",delivery:"steer"},"pi"),"Steer pending");
   assert.equal(helpers.messageReceiptLabel({state:"pending",delivery:"followUp"},"pi"),"Follow-up queued");
   assert.equal(helpers.messageReceiptDescription({state:"pending",delivery:"steer"}),"Waiting for Pi to accept the steer.");

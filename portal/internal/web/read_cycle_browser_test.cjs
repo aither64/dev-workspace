@@ -20,6 +20,8 @@ const mountResourceCounts = vm.runInNewContext(
   appSection("  const mountResourceCounts =", "  const mountProtectedResources =") + "\nmountResourceCounts",
   {resourceCountPresentation},
 );
+const messageModeSource = appSection("  const messageMode =", "  const queuedMessageRow =");
+const eventSequenceSource = appSection("  const validEventSequence =", "  const protectedStopFrontier =");
 const detailsStart = "  const initialTeamTab =";
 const detailsEnd = "  const suspendPageReads";
 const conversationWorkSource = () => appSection("  const mountConversationWork =", "  const mountProtectedLeadActivity =");
@@ -46,6 +48,7 @@ test("unchanged rail count leaves text, title, and the accessible name alone", (
   assert.deepEqual(writes, ["textContent", "title", "name"]);
 });
 
+const protectedProvisionalInput = Symbol("protectedProvisionalInput");
 function protectedTranscriptFixture() {
   let detached = 0, focus = null, formats = 0, reconciled = 0;
   const element = (tag = "") => ({
@@ -75,7 +78,7 @@ function protectedTranscriptFixture() {
   });
   const entries = element();
   const state = {
-    entries, transcript: null, history: {rows: []}, historyStale: false, earlierHistory: null, workingCaption: null,
+    protectedProvisionalInput, entries, transcript: null, history: {rows: []}, historyStale: false, earlierHistory: null, workingCaption: null,
     workingRows: () => state.workingCaption ? [state.workingCaption] : [], visible: () => true,
     filter: "all", turns: true, roomRows: [], sessionRows: [], showSessions: () => true, showRoom: () => true,
     roomRechecking: false, composer: {reconcileVisible: () => reconciled++},
@@ -103,12 +106,62 @@ function protectedTranscriptFixture() {
     wrapPlainMessageText: () => {},
   };
   const render = vm.runInNewContext(
+    messageModeSource + eventSequenceSource +
     appSection("  const updateTranscriptTimestamp =", "  const mountConversationWork =") +
     appSection("    const mountedRows =", "    const clearWorkingCaption =") + "\nrenderRows", state);
   const row = (key, timestamp, kind = "agentMessage") => ({key, entry: {kind, text: key, timestamp}});
   return {state, row, render, entries, focus: node => { focus = node; },
     counts: () => ({detached, focus, formats, reconciled})};
 }
+
+test("protected History footer labels only proved local user events", () => {
+  const h = protectedTranscriptFixture();
+  const keys = ["event/1/steering_added", "event/2/future_turn_queued", "event/3/future_turn_edited",
+    "event/4/input_received", "fork/abcd/user", "event/5/steering_added", "event/9223372036854775808/steering_added"];
+  h.state.history.rows = keys.map(key => h.row(key, "", "userMessage"));
+  for (const {entry, key} of h.state.history.rows) entry.itemId = key;
+  h.state.history.rows[5].entry[protectedProvisionalInput] = true;
+  h.render(new Set(), true);
+  const modes = row => row.children.at(-1).children.flatMap(child =>
+    child.children.filter(item => item.className === "message-mode").map(item => item.textContent));
+  assert.deepEqual(h.entries.children.map(modes), [["Steer"], ["Queued"], ["Queued"], [], [], [], []]);
+  assert.deepEqual(h.entries.children.map(row => row.textContent), keys);
+  h.state.earlierHistory = {};
+  h.render(new Set(), false);
+  assert.deepEqual(h.entries.children.map(modes), keys.map(() => []));
+});
+
+test("Codex mode display uses only matching typed receipts and owner-bound transcript proof", () => {
+  const {chat, confirmed, requested, protectedMode} = vm.runInNewContext(messageModeSource +
+    appSection("  const sameAttemptAttachments =", "  const configureDurableAttemptStore =") +
+    "\n({chat: codexChatModes, confirmed: codexConfirmedMode, requested: codexRequestedMode, protectedMode: protectedRequestedMode})");
+  const owner = "a".repeat(64), digest = "b".repeat(64);
+  const receipt = {id: "same", codexObservation: owner, state: "observed", transcriptDigest: digest,
+    attachmentIds: ["file"], requestedMode: "send", confirmedMode: "steer"};
+  const entry = {kind: "userMessage", itemId: "local-user", clientUserMessageId: "same",
+    clientUserMessageDigest: digest, attachments: [{id: "file"}]};
+  assert.deepEqual([...chat(entry, receipt, owner)], ["Requested · Send", "Confirmed · Steer"]);
+  assert.deepEqual([...chat(entry, {...receipt, requestedMode: "steer"}, owner)], ["Steer"]);
+  assert.deepEqual([...chat(entry, {...receipt, confirmedMode: "queue"}, owner)], ["Requested · Send", "Confirmed · Queued"]);
+  assert.deepEqual([...chat(entry, {...receipt, confirmedMode: "send"}, owner)], ["Send"]);
+  assert.deepEqual([...chat(entry, {...receipt, confirmedMode: undefined}, owner)], ["Requested · Send"]);
+  for (const crossed of [{clientUserMessageId: "different"}, {clientUserMessageDigest: owner},
+    {attachments: []}, {itemId: "fork/a/user"}, {kind: "agentMessage"}]) {
+    assert.equal(chat({...entry, ...crossed}, receipt, owner).length, 0);
+  }
+  assert.equal(chat(entry, receipt, digest).length, 0);
+  assert.equal(chat(entry, {...receipt, requestedMode: "invalid"}, owner).length, 0);
+  assert.equal(requested({action: "queue", steered: true, requestedMode: "send"}), "queue");
+  assert.equal(requested({action: "send", steered: true}), undefined);
+  assert.equal(confirmed(receipt, {clientUserMessageId: "same", queuedSubmissionId: "q", turnId: "", steered: true}), "queue");
+  assert.equal(confirmed(receipt, {clientUserMessageId: "same", turnId: "turn", steered: false}), "send");
+  assert.equal(confirmed(receipt, {clientUserMessageId: "same", turnId: "turn"}), undefined);
+  assert.equal(confirmed(receipt, {clientUserMessageId: "different", turnId: "turn", steered: true}), undefined);
+  assert.equal(confirmed(receipt, {clientUserMessageId: "same", queuedSubmissionId: "q", turnId: "turn", steered: false}), undefined);
+  assert.equal(protectedMode({unbound: true, delivery: "steer"}), "send");
+  assert.equal(protectedMode({delivery: "steer"}), "steer");
+  assert.equal(protectedMode({delivery: "followUp"}), "queue");
+});
 
 for (const length of [2, 180]) test(`protected transcript retains ${length} rows and formats only new timestamps`, () => {
   const h = protectedTranscriptFixture();
@@ -2196,7 +2249,7 @@ function protectedInboxFixture() {
     },
   };
   const makeInbox = vm.runInNewContext(
-    'const protectedWaitingOwner = Symbol("owner");\n' +
+    'const protectedWaitingOwner = Symbol("owner");\n' + messageModeSource +
     appSection("  const readMessageDispatchOrder =", "  // Project the rendered body,") +
     appSection("  const deliveryMode =", "  const mountProtectedDirectComposer =") +
     "\ncreateProtectedDeliveryInbox",
@@ -2549,6 +2602,7 @@ for (const mode of ["queue", "steer", "send"]) {
     await posting;
     const displayed = first.rows(() => false).find(row => row.id === id);
     assert.equal(displayed?.state, "not_sent");
+    assert.equal(displayed?.requestedMode, mode);
     assert.equal(displayed?.message, "Input 1");
     assert.equal(f.state("inbox").entries.length, 0);
     first.rememberDraft("A separate later draft");
@@ -2559,6 +2613,7 @@ for (const mode of ["queue", "steer", "send"]) {
     const restored = reopened.rows(() => false).filter(row => row.id === id);
     assert.equal(restored.length, 1);
     assert.equal(restored[0].state, "not_sent");
+    assert.equal(restored[0].requestedMode, mode);
     assert.equal(restored[0].message, "Input 1");
     assert.equal(reopened.restoredDraft(), "A separate later draft");
     assert.deepEqual(f.calls, [["post", id]]);

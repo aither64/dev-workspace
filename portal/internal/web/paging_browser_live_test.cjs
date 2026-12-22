@@ -4,6 +4,8 @@ const assert = require("node:assert/strict");
 const {chromium, expect, firefox} = require("@playwright/test");
 const baseURL = process.argv[2];
 const pendingRow = "#queue-list > li[data-receipt-state]";
+const modeLabel = (row, mode) => row.getByText(mode, {exact: true}).and(row.locator(".message-mode"));
+const chatMode = (row, mode) => row.locator(".message-footer").getByText(mode, {exact: true});
 const item = number => ({
   turnId: "turn-1", itemId: `item-${number}`,
   kind: number === 200 ? "plan" : "agentMessage",
@@ -663,10 +665,14 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
       try {
         const {page, draft, send} = target;
         const queue = page.locator("#queue-list");
-        await expect(queue).toContainText("Queued for delivery.");
+        const waitingStatus = queue.locator('[data-portal-delivery][data-receipt-state="queued"]').first();
+        await expect(waitingStatus.getByText("Waiting for delivery", {exact:true})).toBeVisible();
+        await expect(modeLabel(waitingStatus, "Send")).toBeVisible();
         if (mixed) {
           await expect.poll(() => lookups).toEqual([original.id]);
-          await expect(queue).toContainText(refused.message);
+          const oldRefusal = queue.locator('[data-portal-delivery][data-receipt-state="not_sent"]')
+            .filter({hasText:refused.message});
+          await expect(oldRefusal.getByText("Mode unknown", {exact:true})).toBeVisible();
         } else {
           await expect(queue.getByRole("button", {name: "Drop message"})).toHaveCount(0);
         }
@@ -1225,10 +1231,13 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
 
 
 async function checkProtectedCompletedDeliveryReturn(mount, {scope, inboxScope, selection, threadId, turnId, entries}) {
-  const receipt = (ordinal, state) => ({version: 2, scope: inboxScope, mode: "send", sequence: ordinal,
+  const receipt = (ordinal, state, mode = "send") => ({version: 2, scope: inboxScope, mode, sequence: ordinal,
     clientUserMessageId: `40000000-0000-4000-8000-${String(ordinal).padStart(12, "0")}`, state,
-    ...(state === "sent" ? {receipt: {eventKind: "input_received", eventSequence: 10 + ordinal, turnId}} : {})});
-  const completed = Array.from({length: 5}, (_, index) => receipt(index + 1, "sent"));
+    ...(state === "sent" ? {receipt: {
+      eventKind: {send: "input_received", steer: "steering_added", queue: "future_turn_queued"}[mode],
+      eventSequence: 10 + ordinal, ...(mode !== "queue" ? {turnId} : {}),
+    }} : {})});
+  const completed = ["send", "queue", "steer", "queue", "steer"].map((mode, index) => receipt(index + 1, "sent", mode));
   const newest = [{...entries[0], itemId: "event/60/input_received"}, ...entries.slice(1)];
   const native = {id: "f".repeat(64), text: "Waiting in the native queue", editable: true};
   const reads = {deliveries: 0, history: 0}, writes = [];
@@ -1259,7 +1268,7 @@ async function checkProtectedCompletedDeliveryReturn(mount, {scope, inboxScope, 
         const panel = document.querySelector("#queue-panel");
         if (document.hidden || !document.querySelector("#codex")?.classList.contains("active") || !panel) return null;
         return {visible: !panel.hidden, bare: panel.hidden ? 0 : [...panel.querySelectorAll(
-          'li[data-portal-delivery][data-receipt-state="sent"]')].filter(row => row.textContent.trim() === "Accepted").length};
+          'li[data-portal-delivery][data-receipt-state="sent"]')].length};
       };
       const sample = () => {
         const frame = probe.sample();
@@ -1707,6 +1716,10 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     await draft.press("Enter");
     const plainCard = pending.filter({hasText:"Earlier plain Send"});
     await expect(plainCard).toHaveAttribute("data-receipt-state", "queued");
+    await expect(modeLabel(plainCard, "Send")).toBeVisible();
+    await expect(plainCard.getByText("Waiting for delivery", {exact:true})).toBeVisible();
+    await expect(plainCard.getByText("Queue next", {exact:true})).toHaveCount(0);
+    await expect(page.locator("#queue-panel").getByRole("heading", {name:"Message delivery", exact:true})).toBeVisible();
     await checkPlainRequeue(plainCard);
     active = true;
     // The added idle observations can leave Activity on its idle cadence.
@@ -1715,13 +1728,36 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     await expect(steer).toBeVisible();
     await expect.poll(() => queueReads).toBeGreaterThan(0);
     const before = {listed, queueReads};
+    await page.evaluate(text => {
+      const sample = () => {
+        const row = [...document.querySelectorAll("#queue-list > li[data-portal-delivery]")]
+          .find(item => item.getClientRects().length && item.innerText.includes(text));
+        if (row) window.fixtureFirstQueueFrame = row.innerText;
+        else requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    }, repeated);
     await click(enqueue, repeated);
     await expect.poll(() => posts.length).toBe(1);
+    // The first admission reply is still held here.
+    await expect.poll(() => page.evaluate(() => window.fixtureFirstQueueFrame)).toMatch(/(?:^|\n)Queue next(?:\n|$)/);
     await click(enqueue, repeated);
     await draft.fill("Steer for the original turn");
     await draft.press("Enter");
     await expect(draft).toHaveValue("");
-    await expect(pending).toHaveCount(4);
+    const expectMixedModes = async () => {
+      await expect(pending).toHaveCount(4);
+      for (const [index, [mode, body]] of [
+        ["Send", "Earlier plain Send"], ["Queue next", repeated], ["Queue next", repeated],
+        ["Steer now", "Steer for the original turn"],
+      ].entries()) {
+        await expect(modeLabel(pending.nth(index), mode)).toBeVisible();
+        const text = pending.nth(index).getByText(body, {exact:true});
+        // The server collection may provide a plain status row with no local text.
+        if (index !== 0) await expect(text).toBeVisible();
+      }
+    };
+    await expectMixedModes();
     await expect(pending.filter({hasText:"Steer for the original turn"})).toHaveAttribute("data-receipt-state", "waiting");
     const saved = await page.evaluate(() => {
       const prefix = `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}.`;
@@ -1740,6 +1776,7 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     await page.reload();
     await expect(draft).toHaveValue("Later draft before the first acknowledgement");
     await expect(pending.filter({hasText:repeated})).toHaveCount(2);
+    await expectMixedModes();
     await expect.poll(() => lookups).toEqual([posts[0].clientUserMessageId]);
     assert.equal(posts.length, 1, "the FIFO waits for exact-ID recovery");
     lookup.resolve();
@@ -1763,13 +1800,17 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
       {id:"9".repeat(64), text:"Edited before first Queue read", sequence:"20", editable:true}];
     active = false;
     await forward(5_100);
-    await expect(queue.getByText("Edited before first Queue read", {exact:true})).toBeVisible();
+    const nativeEdit = queue.locator("li:not([data-receipt-state])").filter({hasText:"Edited before first Queue read"});
+    await expect(nativeEdit.getByText("Queue next", {exact:true})).toBeVisible();
+    await expect(nativeEdit.getByRole("button", {name:"Edit", exact:true})).toBeEnabled();
     await expect(pending.filter({hasText:repeated})).toHaveCount(1);
     assert.equal(await queue.getByRole("button", {name:"Edit", exact:true}).count(), 2);
     history = [user(29, "future_turn_edited", "Consumed edited input")];
     origins = "29:24";
     await refresh();
-    await expect(page.locator("#transcript .message.user")).toHaveText("Consumed edited input");
+    const chat = page.locator("#transcript .message.user");
+    await expect(chat.getByText("Consumed edited input", {exact:true})).toHaveCount(1);
+    await expect(chatMode(chat, "Queued")).toBeVisible();
     await expect(pending.filter({hasText:repeated})).toHaveCount(0);
     const originalSteer = pending.filter({hasText:"Steer for the original turn"});
     await expect(originalSteer).toHaveAttribute("data-receipt-state", "queued");
@@ -1863,6 +1904,25 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     status(5, "sent", {eventKind:"steering_added", eventSequence:30, turnId:turn});
     await refresh();
     await expect(sameTurnSteer).toHaveAttribute("data-receipt-state", "sent");
+    history.push(user(30, "steering_added", "Consumed edited input"), user(31, "input_received", "Consumed edited input"));
+    await refresh();
+    await expect(chat).toHaveCount(3);
+    await expect(chat.getByText("Consumed edited input", {exact:true})).toHaveCount(3);
+    await expect(chatMode(chat.nth(0), "Queued")).toBeVisible();
+    await expect(chatMode(chat.nth(1), "Steer")).toBeVisible();
+    await expect(chatMode(chat.nth(2), "Queued").or(chatMode(chat.nth(2), "Steer"))).toHaveCount(0);
+    await expect(sameTurnSteer).toHaveCount(0);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator.clipboard, "writeText", {
+        value: async text => { window.fixtureCopiedMessage = text; },
+      });
+    });
+    const copy = chat.nth(1).getByRole("button", {name:"Copy message", exact:true});
+    await copy.focus();
+    await expect(copy).toBeFocused();
+    await copy.press("Enter");
+    await expect.poll(() => page.evaluate(() => window.fixtureCopiedMessage)).toBe("Consumed edited input");
+    assert.equal(posts.length, 6, "History and Copy cannot reissue an admission");
     await page.reload();
     await expect(sameTurnSteer).toHaveCount(0);
 
@@ -1881,6 +1941,7 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     await page.reload();
     await expect(queuedText).toHaveCount(1);
     await expect(queuedText).toHaveAttribute("data-receipt-state", "not_sent");
+    await expect(modeLabel(queuedText, "Queue next")).toBeVisible();
     await expect(draft).toHaveValue("Independent Queue draft");
 
     await click(steer, "Admission reply after denial");
@@ -1900,6 +1961,7 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.ok((await savedInboxIDs()).includes(lateID), "the retired callback cannot remove the original waiting entry");
     await expect(late).toHaveCount(0);
+    await expect(modeLabel(pending, "Steer now")).toHaveCount(0);
     await expect(draft).toHaveValue("Keep the draft after denied delivery access");
     assert.equal(posts.length, 8);
 
@@ -2350,7 +2412,7 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
   releaseHistory = Promise.withResolvers();
   releasePost.resolve();
   await expect(receipt).toHaveAttribute("data-receipt-state", "accepted");
-  await expect(receipt).toHaveText(text);
+  await expect(preview).toHaveText(text);
   assert.equal(await receipt.evaluate(node => node === window.fixturePendingRow), true);
   await expect(draft).toHaveValue("");
   await expect(rows).toHaveText([text]);
@@ -2414,12 +2476,12 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
   entries.push(incoming(20, nextSteer, "steering_added"));
   await release(nextSteer, 5);
   await refreshNewest();
-  await expect(rows.last()).toHaveText(nextSteer);
+  await expect(rows.last().locator(".message-text")).toHaveText(nextSteer);
   await expect(receipt.filter({hasText: nextSteer})).toHaveCount(0);
 
   releaseQueue = Promise.withResolvers();
   await release(firstQueued, 6);
-  await expect(receipt.filter({hasText: firstQueued})).toHaveText(firstQueued);
+  await expect(receipt.filter({hasText: firstQueued}).locator("span")).toHaveText(firstQueued);
   nativeQueue = [{id: "e".repeat(64), sequence: "24", text: firstQueued, editable: true},
     {id: "f".repeat(64), sequence: "28", text: nextQueued, editable: true}];
   const queue = page.locator("#queue-list");
@@ -2429,11 +2491,11 @@ async function checkProtectedPendingLead(page, baseURL, slug) {
   await earlyQueue;
   // The native row can arrive while its receipt is still held. Only the
   // exact event anchor can retire the local row, even when the text matches.
-  await expect(queue.locator("li:not([data-receipt-state]) > span")).toHaveText([firstQueued, nextQueued]);
+  await expect(queue.locator("li:not([data-receipt-state]) > div:first-child > span")).toHaveText([firstQueued, nextQueued]);
   await expect(receipt.filter({hasText: nextQueued})).toHaveAttribute("data-receipt-state", "sending");
   await release(nextQueued);
   await expect(receipt).toHaveCount(0);
-  await expect(queue.locator("li > span")).toHaveText([firstQueued, nextQueued]);
+  await expect(queue.locator("li > div:first-child > span")).toHaveText([firstQueued, nextQueued]);
   await expect(queue.getByRole("button", {name: "Remove", exact: true})).toHaveCount(2);
   await expect(page.locator("body")).not.toContainText("fixture-secret");
   assert.deepEqual(calls.map(body => [body.message, body.delivery, body.retry]), [[text, undefined, false],
@@ -2572,7 +2634,7 @@ async function checkProtectedComposer(page, baseURL, slug) {
       const queue = doc.getElementById("queue-panel");
       return {
         queue: [queue.tagName, queue.className, queue.parentElement.className,
-          queue.querySelector("h3").textContent, queue.querySelector("#queue-list").tagName,
+          queue.querySelector("#queue-list").tagName,
           Boolean(queue.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING)],
         label: textarea.getAttribute("aria-label"), placeholder: textarea.placeholder, rows: textarea.rows,
         actions: [...form.querySelectorAll(".chat-actions button")].filter(button =>
@@ -2611,7 +2673,7 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await page.clock.fastForward(5_100);
   await expect.poll(() => queueReads).toBe(2);
   timelyQueue.resolve();
-  await expect(panel.getByRole("heading", {name: "Queued messages"})).toBeVisible();
+  await expect(panel.getByRole("heading", {name: "Message delivery", exact:true})).toBeVisible();
   await expect(panel.locator("#queue-wait")).toContainText("Waiting for this turn to finish");
   await expect(panel.locator("li")).toContainText("literal <em>queued</em>");
   await expect(panel.locator("em")).toHaveCount(0);
@@ -2662,6 +2724,8 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await panel.getByRole("button", {name:"Edit", exact:true}).click();
   const edit = panel.getByRole("textbox", {name:"Message", exact:true});
   await expect(edit).toHaveValue("literal <em>queued</em>");
+  const editingRow = panel.locator("li").filter({has:edit});
+  await expect(editingRow.getByText("Queue next", {exact:true})).toBeVisible();
   await edit.fill("Keep the queue edit through refresh");
   const reread = page.waitForResponse(response => response.url().endsWith("/queue"));
   queued.push({id: "f".repeat(64), text: "Another queued message", editable: false});
@@ -2669,6 +2733,7 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await reread;
   await expect(edit).toHaveValue("Keep the queue edit through refresh");
   await expect(edit).toBeFocused();
+  await expect(editingRow.getByText("Queue next", {exact:true})).toBeVisible();
   await expect(panel.getByText("Another queued message", {exact: true})).toHaveCount(1);
   queued.pop();
   const restored = page.waitForResponse(response => response.url().endsWith("/queue"));
@@ -2772,7 +2837,14 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, nextInput
   const threadId = "a".repeat(32), base = `${baseURL}/${slug}/`;
   const send = page.locator("#message-send"), draft = page.locator("#message-form textarea");
   const receipts = page.locator(pendingRow), status = page.locator("#message-submission-status");
-  const expectAcceptedRow = () => expect(receipts).toHaveText(message);
+  const expectAcceptedRow = async () => {
+    const confirmed = outcome === "steering_added" ? "Steer now" :
+      outcome === "future_turn_queued" ? "Queue next" : "";
+    await expect(receipts).toHaveCount(1);
+    await expect(receipts.getByText(message, {exact:true})).toBeVisible();
+    await expect(receipts.locator(".message-mode")).toHaveText(
+      confirmed ? ["Requested · Send", `Confirmed · ${confirmed}`] : ["Send"]);
+  };
   const checkDelivery = page.getByRole("button", {name: "Check delivery", exact: true});
   const older = page.getByRole("button", {name: "Load older", exact: true});
   const retryHistory = page.getByRole("button", {name: "Retry history", exact: true});
@@ -2907,6 +2979,7 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, nextInput
   else await send.click();
   await first.promise;
   await expect(receipts).toContainText(message);
+  await expect(modeLabel(receipts, "Send")).toBeVisible();
   await expect(draft).toHaveValue("");
   assert.equal(requests.length, 1);
   assert.equal(requests[0].mode, "1");
@@ -3009,7 +3082,7 @@ async function checkOrdinaryRecoverySend(page, baseURL, slug, outcome, nextInput
     const queueList = page.locator("#queue-list");
     await expect(queueList.locator("li")).toHaveCount(2);
     await expect(queueList.locator("li").first()).toContainText("Edited queued input");
-    await expect(receipts).toHaveText(message);
+    await expectAcceptedRow();
     await nextQueue("13");
     await expect(receipts).toHaveCount(0);
     await expect(queueList.locator("li")).toHaveCount(1);
@@ -5011,7 +5084,7 @@ async function checkProtectedLocalQueueReturn(page, baseURL, slug) {
     }));
   }, {deniedMessage, owner});
   await page.reload();
-  await expect(queue.locator(pendingRow)).toHaveText(deniedMessage);
+  await expect(queue.locator(pendingRow).locator("span")).toHaveText(deniedMessage);
   await picker.selectOption("implementer0");
   await assertPrivate();
   hold();
@@ -5090,7 +5163,7 @@ async function checkProtectedQueueLayout(page, baseURL, slug, historyFirst) {
     await page.evaluate(() => dispatchEvent(new Event("online")));
     assert.equal(await (await response).finished(), null);
   };
-  const publish = () => rows.push(input(40, message));
+  const publish = () => rows.push(input(39, message), input(40, message));
   await page.goto(url);
   await expect(page.locator('meta[name="protected-conversation-binding"]')).toHaveAttribute("data-send-lookup-renewal", "");
   await expect(transcript.locator(".message.user")).toHaveCount(24);
@@ -5101,7 +5174,8 @@ async function checkProtectedQueueLayout(page, baseURL, slug, historyFirst) {
   assert.equal(original.message, message);
   assert.equal(original.retry, false);
   await expect(head).toHaveAttribute("data-receipt-state", "sending");
-  await expect(head.locator("small")).toHaveText("Sending…");
+  await expect(head.getByText("Sending…", {exact:true})).toBeVisible();
+  await expect(modeLabel(head, "Send")).toBeVisible();
   await expect.poll(() => transcript.evaluate(node => node.clientHeight)).toBeLessThan(originalHeight);
   await atBottom();
 
@@ -5116,11 +5190,15 @@ async function checkProtectedQueueLayout(page, baseURL, slug, historyFirst) {
   await expect(later).toHaveAttribute("data-receipt-state", "waiting");
   const drop = later.getByRole("button", {name: "Drop message", exact: true});
   await expect(drop).toHaveClass(/quiet/);
+  await expect(modeLabel(later, "Send")).toBeVisible();
+  await expect(later.getByText("Queue next", {exact:true})).toHaveCount(0);
   await expect(later.locator(":scope > button")).toHaveCount(1);
+  await drop.focus();
+  await expect(drop).toBeFocused();
   assert.equal(await later.evaluate(row => row.scrollWidth <= row.clientWidth), true);
   await draft.fill(independent);
   await anchored(keeper);
-  await drop.click();
+  await drop.press("Enter");
   await expect(later).toHaveCount(0);
   await expect(draft).toHaveValue(independent);
   await expect(head).toHaveAttribute("data-receipt-state", "sending");
@@ -5169,6 +5247,8 @@ async function checkProtectedQueueLayout(page, baseURL, slug, historyFirst) {
     await newest();
   }
   await expect(committed).toHaveCount(1);
+  const unrelated = transcript.locator('[data-transcript-entry-key="event/39/input_received"]');
+  await expect(unrelated).toHaveText(message);
   await expect(head).toHaveCount(0);
   const frames = await page.evaluate(() => new Promise(resolve =>
     requestAnimationFrame(() => {
@@ -5485,6 +5565,7 @@ async function checkProtectedSendDeparture(page, baseURL, slug, scenario) {
       await page.goto(url);
       await expect(card(secondText)).toBeVisible();
       await expect(card(secondText)).toHaveCount(1);
+      await expect(modeLabel(card(secondText), "Send")).toBeVisible();
       assert.equal(await card(secondText).evaluate(row => row.inert), true);
       await expect(send).toBeDisabled();
       assert.equal(calls.length, 1, "visible local rows do not start a write or lookup while reads are held");
@@ -5808,7 +5889,7 @@ async function checkProtectedWakeSend(page, baseURL, slug, scenario) {
   rows.push({itemId: event, kind: "userMessage", text: firstText});
   settle(recovered, event, newTurn);
   await requestNewest();
-  await expect(transcript).toHaveText(["Earlier input", firstText]);
+  await expect(transcript.locator(".message-text")).toHaveText(["Earlier input", firstText]);
   assert.deepEqual(await eventKeys(), ["event/12/input_received", event]);
   await expect(card(firstText)).toHaveCount(0);
   assert.equal(calls.length, 4, "committed head supplies no offer for the successor");
@@ -5822,7 +5903,7 @@ async function checkProtectedWakeSend(page, baseURL, slug, scenario) {
   rows.push({itemId: successorEvent, kind: "userMessage", text: secondText});
   settle(successor, successorEvent);
   await requestNewest();
-  await expect(transcript).toHaveText(["Earlier input", firstText, secondText]);
+  await expect(transcript.locator(".message-text")).toHaveText(["Earlier input", firstText, secondText]);
   assert.deepEqual(await eventKeys(), ["event/12/input_received", event, successorEvent]);
   await expect(pending).toHaveCount(0);
   await expect(draft).toHaveValue("Preserve an independent later draft");
@@ -9273,6 +9354,7 @@ async function checkWorkingFileHistory(page, baseURL, slug, historyFirst) {
   await send.click();
   await submitted.promise;
   await expect(preview.locator("span")).toHaveText(caption ? `${caption}\n2 files` : "2 files");
+  await expect(modeLabel(preview, "Send")).toBeVisible();
   await expect(row).toHaveCount(0);
   const acceptance = page.waitForResponse(response => response.url().endsWith("/message"));
   if (!historyFirst) {

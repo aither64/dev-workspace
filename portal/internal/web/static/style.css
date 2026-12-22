@@ -471,8 +471,11 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 [data-protected-composer="true"] .composer-actions :is(#message-send, #message-queue) { white-space: nowrap; }
 [data-protected-lead] .codex-work time:empty { display: block; }
 [data-protected-lead] .codex-work time { max-inline-size: 45%; }
+.message-mode { display: block; color: var(--muted); }
 .message-footer { display: flex; align-items: center; justify-content: flex-end; gap: .65rem; margin-top: .5rem; white-space: normal; }
-.message-time { color: var(--muted); opacity: .8; font-size: .7rem; line-height: 1.2; font-family: inherit; text-align: right; }
+.message-time, .message-mode-labels { color: var(--muted); opacity: .8; font-size: .7rem; line-height: 1.2; font-family: inherit; text-align: right; }
+.message-footer:has(.message-mode) { flex-wrap: wrap; }
+.message-footer .message-mode { font-size: inherit; }
 .message-footer .codex-entry-copy { flex: none; padding: .2rem .4rem; border: 0; background: transparent; color: var(--muted); font-size: .7rem; font-weight: 400; }
 .message-footer .codex-entry-copy:hover, .message-footer .codex-entry-copy:focus-visible { background: var(--panel-2); color: var(--text); }
 .message-footer .codex-entry-copy[data-copy-state="error"] { color: var(--danger); }

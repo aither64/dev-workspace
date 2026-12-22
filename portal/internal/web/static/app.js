@@ -401,6 +401,68 @@
     element.classList.toggle("warning", warning);
     element.hidden = !message;
   };
+  const messageMode = value => ["send", "steer", "queue"].includes(value) ? value : undefined;
+  const messageModeText = (requested, confirmed, chat = false) => {
+    const labels = {send: "Send", steer: "Steer now", queue: "Queue next"};
+    const outcomes = chat ? {send: "Send", steer: "Steer", queue: "Queued"} : labels;
+    requested = messageMode(requested);
+    confirmed = messageMode(confirmed);
+    if (!requested) return confirmed ? ["Mode unknown", `Confirmed · ${outcomes[confirmed]}`] : ["Mode unknown"];
+    if (confirmed === requested) return [outcomes[confirmed]];
+    if (confirmed) return [`Requested · ${labels[requested]}`, `Confirmed · ${outcomes[confirmed]}`];
+    return [chat ? `Requested · ${labels[requested]}` : labels[requested]];
+  };
+  const appendMessageModes = (page, container, labels) => {
+    for (const label of labels) {
+      const mode = page.createElement("small");
+      mode.className = "message-mode";
+      mode.textContent = label;
+      container.append(mode);
+    }
+  };
+  const codexRequestedMode = entry => entry.action === "queue" ? "queue" :
+    ["send", "steer"].includes(entry.requestedMode) ? entry.requestedMode : undefined;
+  const codexConfirmedMode = (attempt, receipt) => {
+    if (receipt?.clientUserMessageId !== attempt.id) return;
+    if (typeof receipt.queuedSubmissionId === "string" && receipt.queuedSubmissionId.trim() &&
+        !receipt.turnId) return "queue";
+    if (!receipt.queuedSubmissionId && typeof receipt.turnId === "string" && receipt.turnId.trim() &&
+        typeof receipt.steered === "boolean") return receipt.steered ? "steer" : "send";
+  };
+  const protectedEventMode = kind => kind === "steering_added" ? "steer" :
+    kind === "future_turn_queued" || kind === "future_turn_edited" ? "queue" :
+    kind === "input_received" ? "send" : undefined;
+  const protectedRequestedMode = entry => entry.unbound ? "send" :
+    entry.delivery === "steer" ? "steer" : entry.delivery === "followUp" ? "queue" : "send";
+  const protectedChatModeLabel = entry => {
+    if (entry.kind !== "userMessage" || entry[protectedProvisionalInput]) return "";
+    const event = /^event\/([1-9][0-9]{0,18})\/(steering_added|future_turn_queued|future_turn_edited)$/.exec(entry.itemId);
+    if (!event || !validEventSequence(event[1])) return "";
+    return protectedEventMode(event[2]) === "steer" ? "Steer" : "Queued";
+  };
+  const codexChatModes = (entry, receipt, owner) => {
+    const requested = receipt && codexRequestedMode(receipt);
+    if (!requested || !owner || receipt.codexObservation !== owner || receipt.context ||
+        entry.kind !== "userMessage" || entry.itemId?.startsWith("fork/") || receipt.state !== "observed" ||
+        entry.clientUserMessageId !== receipt.id || !/^[0-9a-f]{64}$/.test(receipt.transcriptDigest || "") ||
+        entry.clientUserMessageDigest !== receipt.transcriptDigest ||
+        !sameAttemptAttachments(receipt.attachmentIds, (entry.attachments || []).map(file => file.id))) return [];
+    return messageModeText(requested, receipt.confirmedMode, true);
+  };
+  const updateMessageModeFooter = (page, footer, previous, labels) => {
+    const signature = labels.join("\n");
+    if (previous?.signature === signature) return previous;
+    if (!labels.length) {
+      previous?.node.remove();
+      return;
+    }
+    const node = previous?.node || page.createElement("span");
+    node.className = "message-mode-labels";
+    node.replaceChildren();
+    appendMessageModes(page, node, labels);
+    if (!previous) footer.insertBefore(node, footer.firstChild || null);
+    return {node, signature};
+  };
   const queuedMessageRow = (page, message) => {
     const row = page.createElement("li"), text = page.createElement("span");
     text.textContent = message;
@@ -503,7 +565,7 @@
   const isPendingPiSend = (error, entry) => isPiDelivery(entry) && error?.status === 409 && error.code === "message_pending" &&
     error.pending === true && error.clientUserMessageId === entry.id && error.delivery === entry.delivery && error.notSent !== true;
   const messageReceiptLabel = (entry, backend = "codex") => entry.dropped || entry.dismissed || entry.state === "observed" ? "" :
-    entry.state === "accepted" ? (backend === "codex" ? "Sent to Codex" : "Sent") : entry.checkingDelivery ? "Checking delivery…" : entry.state === "pending" ? (isPiDelivery(entry) ? (entry.delivery === "steer" ? "Steer pending" : "Follow-up queued") : "Queued for Pi") : entry.state === "waiting" ? "Waiting to send" :
+    entry.state === "accepted" ? (backend === "codex" ? entry.confirmedMode === "queue" ? "Accepted" : "Sent to Codex" : "Sent") : entry.checkingDelivery ? "Checking delivery…" : entry.state === "pending" ? (isPiDelivery(entry) ? (entry.delivery === "steer" ? "Steer pending" : "Follow-up queued") : "Queued for Pi") : entry.state === "waiting" ? "Waiting to send" :
       (backend === "pi" && isTerminalPiSend(entry)) ? "Pi did not accept this message" : entry.state === "failed" ? "Not sent" : entry.state === "sending" ? "Sending…" :
       entry.state === "unsent" ? "Not sent." : entry.replacementId ? "Original outcome unknown. Another copy requested." : "Outcome unknown.";
   const messageReceiptRow = (page, state, label, text) => {
@@ -2042,6 +2104,8 @@
           ...(!storage?.conversationScope && value.action === "send" && /^[0-9a-f]{64}$/.test(value.codexObservation || "") ?
             {action: "send", codexObservation: value.codexObservation} : {}),
           ...(!storage?.conversationScope && isCodexLookupOnly(value) ? {codexLookupOnly: true} : {}),
+          ...(!storage?.conversationScope && codexRequestedMode(value) ? {requestedMode: codexRequestedMode(value)} : {}),
+          ...(!storage?.conversationScope && messageMode(value.confirmedMode) ? {confirmedMode: value.confirmedMode} : {}),
           ...(/^[0-9a-f]{64}$/.test(value.transcriptDigest || "") ? {transcriptDigest: value.transcriptDigest} : {}),
         };
       },
@@ -2059,6 +2123,8 @@
         ...(!storage?.conversationScope && attempt.action === "send" && /^[0-9a-f]{64}$/.test(attempt.codexObservation || "") ?
           {action: "send", codexObservation: attempt.codexObservation} : {}),
         ...(!storage?.conversationScope && isCodexLookupOnly(attempt) ? {codexLookupOnly: true} : {}),
+        ...(!storage?.conversationScope && codexRequestedMode(attempt) ? {requestedMode: codexRequestedMode(attempt)} : {}),
+        ...(!storage?.conversationScope && messageMode(attempt.confirmedMode) ? {confirmedMode: attempt.confirmedMode} : {}),
         ...(/^[0-9a-f]{64}$/.test(attempt.transcriptDigest || "") ? {transcriptDigest: attempt.transcriptDigest} : {}),
       }),
     });
@@ -2837,9 +2903,9 @@
       const {id, message} = entry;
       const saved = savedRefusal(binding, id);
       if (saved) return saved.message === message && (!proof || inInbox(saved, binding) && matchesReceipt(saved, proof));
-      const row = {id, owner: binding.owner, message, ...(proof && {
+      const row = {id, owner: binding.owner, message, ...(proof ? {
         mode: entry.mode, turn: entry.turn, scope: proof.scope, sequence: proof.sequence,
-      })};
+      } : {requestedMode: deliveryMode(entry)})};
       return save(retained, {entries: [...retained.value.entries.slice(1 - limit), row],
         draft: {owner: binding.owner, text: draftText()}});
     };
@@ -3278,6 +3344,8 @@
           retainedRows.delete(row.id);
           const withdrawing = saved?.dropRequested && inInbox(saved, binding) && row.state === "queued";
           return {...row, ...(withdrawing && {state: "withdrawal_unconfirmed"}),
+            requestedMode: row.mode,
+            confirmedMode: protectedEventMode(row.event?.kind),
             droppable: row.droppable && !foreign.has(row.id), message, dropping: withdrawals.has(row.id)};
         });
         for (const entry of dispatch.entries) {
@@ -3285,15 +3353,19 @@
           const state = entry.dropRequested ? "withdrawal_unconfirmed" :
             submitting?.id === entry.id ? "submitting" :
             entry.deferred ? "waiting" : fresh.has(entry.id) ? "submitting" : "unconfirmed";
-          displayed.push({id: entry.id, state, mode: deliveryMode(entry), droppable: true, dropping: withdrawals.has(entry.id),
+          displayed.push({id: entry.id, state, mode: deliveryMode(entry), requestedMode: deliveryMode(entry), droppable: true, dropping: withdrawals.has(entry.id),
             message: entry.mode !== undefined || echoes.get(entry.id)?.owner === binding.owner ? entry.message : ""});
         }
         for (const row of pendingRows()) {
           if (inInbox(row, binding) && !statuses.has(row.id) && !retainedRows.has(row.id) && !waitingFor(binding, row.id)) {
-            displayed.push({id: row.id, state: row.dropRequested ? "withdrawal_unconfirmed" : "unknown", message: row.message});
+            displayed.push({id: row.id, state: row.dropRequested ? "withdrawal_unconfirmed" : "unknown",
+              requestedMode: row.mode, message: row.message});
           }
         }
-        for (const {id, message} of retainedRows.values()) displayed.push({id, state: "not_sent", message});
+        for (const row of retainedRows.values()) {
+          displayed.push({id: row.id, state: "not_sent", message: row.message,
+            requestedMode: row.scope === undefined ? messageMode(row.requestedMode) : row.mode});
+        }
         return displayed;
       },
       drop,
@@ -3747,14 +3819,21 @@
       renderedTarget = state;
       const next = new Map();
       const deliveryIDs = [];
-      const item = (entry, phase, label = "", controls = [], portalDelivery = false) => {
+      const item = (entry, phase, label = "", controls = [], portalDelivery = false, modes = []) => {
         const files = entry.attachmentIds?.length || 0;
         const text = [entry.message, files ? `${files} ${files === 1 ? "file" : "files"}` : ""].filter(Boolean).join("\n");
         const id = portalDelivery ? `delivery:${entry.id}` : entry.id;
         if (portalDelivery) deliveryIDs.push(id);
         const previous = renderedRows.get(id);
         const signature = JSON.stringify([phase, label, text, controls.map(({name}) => name)]);
+        const modeSignature = JSON.stringify(modes);
         const {row, text: body} = previous || queuedMessageRow(page, text);
+        const mode = previous?.mode || page.createElement("div");
+        if (previous?.modeSignature !== modeSignature) {
+          mode.replaceChildren();
+          appendMessageModes(page, mode, modes);
+          mode.hidden = !modes.length;
+        }
         if (portalDelivery) row.dataset.portalDelivery = "";
         if (row.dataset.receiptState !== phase) row.dataset.receiptState = phase;
         const configure = (action, {run, disabled, title = ""}) => {
@@ -3766,19 +3845,19 @@
         };
         if (previous?.signature === signature) {
           previous.actions.forEach((action, index) => configure(action, controls[index]));
-          next.set(id, previous);
+          next.set(id, {...previous, modeSignature});
           return;
         }
         if (body.textContent !== text) body.textContent = text;
-        let content = body;
+        const content = page.createElement("div");
+        content.append(mode, body);
         if (label) {
-          content = page.createElement("div");
           const progress = phase === "sending";
           const status = page.createElement(progress ? "small" : "div");
           status.className = "muted";
           status.textContent = label;
-          if (progress) content.append(body, " ", status);
-          else content.append(body, status);
+          if (progress) content.append(" ");
+          content.append(status);
         }
         const actions = controls.map(control => {
           const action = {};
@@ -3786,7 +3865,7 @@
           return configure(action, control);
         });
         row.replaceChildren(content, ...queuedMessageActions(page, actions.map(({button}) => button)));
-        next.set(id, {row, text: body, signature, actions});
+        next.set(id, {row, text: body, mode, modeSignature, signature, actions});
       };
       const lookup = id => ({name: "Check delivery", disabled: check.disabled,
         run: () => { if (target === state) checkDelivery(id); }});
@@ -3796,7 +3875,8 @@
           if (exactPreview(state, row) || !matchesOwner(row.original.owner)) continue;
           const controls = !row.failed && !row.anchor && manualAttempt(state, row.original) ? [lookup(row.id)] : [];
           item({...row.original, message: row.displayText ?? row.original.message},
-            row.failed ? "failed" : "accepted", row.failed ? row.label : "", controls);
+            row.failed ? "failed" : "accepted", row.failed ? row.label : "", controls, false,
+            messageModeText(protectedRequestedMode(row.original), protectedEventMode(row.kind)));
         }
         for (const original of attempts) {
           if (!matchesOwner(original.owner)) continue;
@@ -3804,17 +3884,19 @@
           const driven = drivesLookup(state, original) && !lookupDenied(state, original);
           const denied = lookupDenied(state, original);
           if (!readable && !denied) continue;
+          const modes = readable && !denied && !original.action && !original.plan ?
+            messageModeText(protectedRequestedMode(original)) : [];
           if (sending && !active.retry) {
-            if (!original.action && !original.plan) item(original, "sending", driven ? "Sending…" : "");
+            if (!original.action && !original.plan) item(original, "sending", driven ? "Sending…" : "", [], false, modes);
           } else if (!manualAttempt(state, original)) {
             const visible = readable && canLookup(state, original) ? original : {...original, message: "", attachmentIds: []};
             item(visible, driven ? "sending" : "unknown", driven ? "Sending…" : unknown, [{
               name: "Drop message", disabled: blocked || !current,
               title: "Stop sending from this tab. The message may still arrive if it was already submitted.",
               run: () => dropUnconfirmed(state, original),
-            }]);
+            }], false, modes);
           } else item(original, sending ? "sending" : "unknown",
-            sending ? "Checking delivery…" : state.status.get(original.id) || unknown, [lookup(original.id)]);
+            sending ? "Checking delivery…" : state.status.get(original.id) || unknown, [lookup(original.id)], false, modes);
         }
         const attempted = new Set(attempts.map(({id}) => id));
         const offer = liveActions().send;
@@ -3839,7 +3921,8 @@
               update();
             }});
           }
-          item(entry, "waiting", superseded ? "Not sent. The original turn is no longer active." : "", controls);
+          item(entry, "waiting", superseded ? "Not sent. The original turn is no longer active." : "", controls, false,
+            messageModeText(protectedRequestedMode(entry)));
         }
       }
       if (inbox && state.key === leadKey) {
@@ -3858,7 +3941,9 @@
           const label = deliveryAPI.label(row);
           const controls = row.droppable ? [{name: "Drop message", disabled: row.dropping || !inbox.canDrop(row.id),
             run: () => { if (target === state) void inbox.drop(row.id); }}] : [];
-          item(row, row.state, label, controls, true);
+          item(row, row.state, label, controls, true,
+            row.state === "withdrawn" && !row.requestedMode ? [] :
+              messageModeText(row.requestedMode, row.confirmedMode));
         }
       }
       // Preserve capture order even when accepted receipts and unresolved
@@ -5079,7 +5164,9 @@
         const message = entry.text || "Queued input";
         const {row, text} = previous || queuedMessageRow(page, message);
         if (text.textContent !== message) text.textContent = message;
-        let content = text;
+        const content = page.createElement("div");
+        if (!entry.stale) appendMessageModes(page, content, messageModeText("queue"));
+        content.append(text);
         const actions = [];
         const control = (label, run) => {
           const button = queuedMessageControl(page, label, run);
@@ -5088,9 +5175,8 @@
         };
         if (isEditing) {
           const edit = editing.input;
-          content = page.createElement("div");
           content.className = "stack";
-          content.append(text, edit);
+          content.append(edit);
           if (entry.editable) control("Save", () => composer()?.mutateQueue({action: "edit", selection: entry.id, message: edit.value}));
           control("Cancel", () => { editing = null; render(); });
         } else if (canWrite && entry.editable) {
@@ -6623,7 +6709,14 @@
       discardRoom();
       sessionRows = [];
       sessionRead = "";
-      if (keepHistory) { sourceWarning(); return; }
+      if (keepHistory) {
+        for (const node of entries.children) {
+          const mounted = mountedRows.get(node);
+          if (mounted?.mode) mounted.mode = updateMessageModeFooter(page, mounted.footer, mounted.mode, []);
+        }
+        sourceWarning();
+        return;
+      }
       returningSeat = false;
       if (earlierHistory) forkOpen?.removeAttribute("inert");
       earlierHistory = null;
@@ -7510,6 +7603,8 @@
             mounted.time = null;
           }
         }
+        const mode = source === "history" && !earlierHistory ? protectedChatModeLabel(entry) : "";
+        mounted.mode = updateMessageModeFooter(page, mounted.footer, mounted.mode, mode ? [mode] : []);
         mounted.entry = entry;
         mounted.timestamp = timestamp;
         nodes.push(message);
@@ -8475,7 +8570,7 @@
         label(row) {
           if (row.dropping) return "Dropping message…";
           return {waiting: "Waiting to send", submitting: "Submitting…", unconfirmed: "Portal acceptance could not be confirmed.",
-            queued: "Queued for delivery.", dispatching: "Sending…", pending: "Message delivery is pending.",
+            queued: "Waiting for delivery", dispatching: "Sending…", pending: "Message delivery is pending.",
             sent: "Accepted", not_sent: "Not sent", unknown: "Message delivery could not be confirmed.",
             withdrawal_unconfirmed: "Message withdrawal could not be confirmed.",
             withdrawn: "Message dropped."}[row.state];
@@ -8507,7 +8602,7 @@
         panel.id = "queue-panel";
         panel.className = "queue-panel";
         panel.hidden = true;
-        heading.textContent = "Queued messages";
+        heading.textContent = "Message delivery";
         list.id = "queue-list";
         panel.append(heading, list);
         deliveryControl.before(panel);
@@ -12881,6 +12976,7 @@
       const payload = await client.details({signal: read.signal});
       if (!currentDetails() || read.signal.aborted) return;
       if (payload.observationIdentity && payload.observationIdentity !== body.dataset.sessionObservation) {
+        if (codexBackend) clearCodexChatModes();
         codexReadingPosition?.cancel();
         invalidateGoalPage();
         throw new Error("Session identity changed. Reload the session.");
@@ -13018,6 +13114,7 @@
     setCodexMemberReady(false);
     pauseCodexGoal();
     pageLeaving ||= leaving;
+    if (leaving && codexBackend) clearCodexChatModes();
     pageReads.pause(); pauseFiles(); clearTimeout(detailsTimer); detailsTimer = null;
     pauseConversationReads();
     teamStatsReceivedAt = 0;
@@ -13402,6 +13499,12 @@
         messageReceiptLabel({...entry, ...(heldUnknown ? {dismissed: false} : {}), checkingDelivery: checkingCodex || receiptEnquiries.has(entry.id)}, sendAttemptStorage?.conversationScope ? "pi" : "codex");
       if (!label) continue;
       const item = messageReceiptRow(document, entry.state, label, entry.message);
+      if (codexBackend && !entry.context) {
+        const mode = document.createElement("div");
+        appendMessageModes(document, mode, messageModeText(codexRequestedMode(entry),
+          ["accepted", "observed"].includes(entry.state) ? entry.confirmedMode : undefined));
+        item.append(mode);
+      }
       const description = cleanup ? "" : messageReceiptDescription(entry);
       if (description) {
         const detail = document.createElement("p");
@@ -13917,6 +14020,19 @@
   };
 
   const transcriptNodeEntries = new WeakMap();
+  const codexModeFooters = new WeakMap(), codexModeRows = new WeakMap();
+  let codexMessageModes = new WeakMap(), codexModeEpoch = 0;
+  const renderCodexChatMode = (node, entry) => {
+    const mounted = codexModeFooters.get(node);
+    if (!mounted) return;
+    if (entry) codexModeRows.set(entry, node);
+    mounted.mode = updateMessageModeFooter(document, mounted.footer, mounted.mode, codexMessageModes.get(entry) || []);
+  };
+  const clearCodexChatModes = () => {
+    codexModeEpoch++;
+    codexMessageModes = new WeakMap();
+    for (const node of transcriptEntriesRoot.children) renderCodexChatMode(node, transcriptNodeEntries.get(node));
+  };
   const transcriptContent = ({timestamp, timestampApproximate, piPlanRequest, ...content}) => JSON.stringify(content);
 
   const renderPiPlanRequest = (element, entry) => {
@@ -14006,6 +14122,10 @@
     const footer = document.createElement("div");
     footer.className = "message-footer";
     footer.append(conversationAssets.createTranscriptCopyButton(entry), time);
+    if (codexBackend && entry.kind === "userMessage") {
+      codexModeFooters.set(element, {footer});
+      renderCodexChatMode(element, entry);
+    }
     element.append(footer);
     renderPiPlanRequest(element, entry);
     transcriptNodeEntries.set(element, entry);
@@ -14081,6 +14201,7 @@
         node = appendMessage(entry, index, entries, disclosures);
       } else {
         updateTranscriptTimestamp(node.querySelector(".message-footer .message-time"), timestamp);
+        renderCodexChatMode(node, entry);
         transcriptNodeEntries.set(node, entry);
       }
       renderPiPlanRequest(node, entry);
@@ -14197,8 +14318,9 @@
       historyNoticeState.loading ? "Loading earlier messages…" : "";
     historyControls.hidden = !historyStatus.textContent && repairHistoryButton.hidden;
   };
-  const observePageReceipts = (entries, threadID) => {
+  const observePageReceipts = (entries, threadID, newest) => {
     const storage = sendAttemptStorage, dispatcher = messageDispatcher;
+    const owner = body.dataset.sessionObservation, modeEpoch = codexModeEpoch;
     void markTranscriptMessagesObserved(new Map(pendingMessages), entries).then((observed) => {
       if (currentThreadId !== threadID || pageReads.paused || storage !== sendAttemptStorage ||
           dispatcher !== messageDispatcher || client.isCurrentConversation?.() === false) return;
@@ -14210,14 +14332,33 @@
             current.codexObservation && current.codexObservation !== body.dataset.sessionObservation ||
             !sameAttemptAttachments(current.attachmentIds, receipt.attachmentIds)) continue;
         // Keep the FIFO and recovery fence until this proof survives reload.
-        if (!storeSendAttempt(storage, slug, threadID, receipt)) continue;
-        pendingMessages.set(receipt.id, receipt);
+        const verified = codexBackend ? {...receipt, requestedMode: codexRequestedMode(current), confirmedMode: current.confirmedMode} : receipt;
+        if (!storeSendAttempt(storage, slug, threadID, verified)) continue;
+        pendingMessages.set(verified.id, verified);
         if (checkingCodexReceipt(receipt.id)) clearCodexReceiptCheck();
         clearSubmissionFailure(submissionIdentity(threadID, receipt.id));
         try { if (dispatcher?.threadID === threadID) dispatcher.confirm(receipt.id, {fromHistory: head?.id === receipt.id}); }
         catch (error) { showSubmissionFailure(error, submissionIdentity(threadID, receipt.id)); }
       }
       if (observed.length) renderMessageReceipts();
+      if (codexBackend && pendingMessages.size && newest.length && modeEpoch === codexModeEpoch &&
+          owner === body.dataset.sessionObservation) {
+        const ids = new Set(), repeated = new Set();
+        for (const {clientUserMessageId: id} of newest) {
+          if (!id) continue;
+          if (ids.has(id)) repeated.add(id);
+          ids.add(id);
+        }
+        for (const entry of newest) {
+          const id = entry.clientUserMessageId;
+          if (!id || repeated.has(id)) continue;
+          const modes = codexChatModes(entry, pendingMessages.get(id), owner);
+          if (!modes.length) continue;
+          codexMessageModes.set(entry, modes);
+          const node = codexModeRows.get(entry);
+          if (node?.isConnected && transcriptNodeEntries.get(node) === entry) renderCodexChatMode(node, entry);
+        }
+      }
       acknowledgeTranscriptMessages();
     }).catch(() => {});
   };
@@ -14230,6 +14371,7 @@
     if (piBackend && !composerReady && kind !== "newest") return;
     const threadChanged = Boolean(currentThreadId && currentThreadId !== payload.threadId);
     if (threadChanged) {
+      if (codexBackend) clearCodexChatModes();
       codexReadingPosition?.cancel();
       clearCodexReceiptCheck();
       if (stopNotice && stopNotice.threadId !== payload.threadId) {
@@ -14373,7 +14515,7 @@
     }
     transcriptInitialized = true;
     noteCodexReadingPosition(view);
-    observePageReceipts(transcriptEntries, currentThreadId);
+    observePageReceipts(transcriptEntries, currentThreadId, kind === "newest" ? payload.entries : []);
     renderMessageReceipts();
     renderHistoryControls();
     renderPlanActions({...((latestThreadPayload) || payload), entries: transcriptEntries});
@@ -14913,7 +15055,11 @@
       held: executionHeld, active: threadActive, interactive, blocking: actionablePrompts().some(entry => entry.isBlocking),
     }) : "";
     for (const entry of entries) {
-      const {row} = queuedMessageRow(document, entry.displayText ?? entry.text ?? "Queued input");
+      const {row, text} = queuedMessageRow(document, entry.displayText ?? entry.text ?? "Queued input");
+      const content = document.createElement("div");
+      appendMessageModes(document, content, messageModeText("queue"));
+      content.append(text);
+      row.append(content);
       const remove = queuedMessageControl(document, "Remove", async () => {
         remove.disabled = true;
         try {
@@ -15021,6 +15167,7 @@
       ...attempt, ...current,
       state: current?.state === "observed" || attempt.state === "observed" ? "observed" : "accepted",
       steered: Boolean(receipt.steered), piNativePending: undefined,
+      ...(codexBackend ? {confirmedMode: codexConfirmedMode(attempt, receipt)} : {}),
     };
     if (currentBinding) pendingMessages.set(attempt.id, accepted);
     // The original retry identity remains durable even when this metadata
@@ -15562,6 +15709,7 @@
           if (!allowNew) return;
           if (!messageDispatcher.entries.some(entry => entry.id === id)) messageDispatcher.checkCapacity();
           replacement = {id: crypto.randomUUID(), message: original.message, state: "unsent", context: "", ...(original.delivery ? {delivery: original.delivery} : {}),
+            ...(codexBackend ? {requestedMode: threadActive ? "steer" : "send"} : {}),
             attachmentIds: [...(original.attachmentIds || [])]};
           if (!storeSendAttempt(sendAttemptStorage, slug, dispatchThreadID, replacement)) throw new Error("Browser storage is unavailable; another copy was not sent.");
           original = {...original, replacementId: replacement.id};
@@ -15665,7 +15813,9 @@
         draftSnapshot?.validate();
         revised = {...attempt, id: crypto.randomUUID(), action: attempt.queueRefused ? "send" : attempt.action, queueRefused: undefined, message, attachmentIds: [...attachmentIds], state: "waiting", retry: false,
           codexObservation: attempt.action === "send" || attempt.queueRefused ? codexOwner : undefined,
-          retryable: undefined, piTerminalNotSubmitted: undefined, piNativePending: undefined};
+          retryable: undefined, piTerminalNotSubmitted: undefined, piNativePending: undefined,
+          ...(codexBackend ? {requestedMode: attempt.queueRefused ? "send" :
+            attempt.action === "queue" ? "queue" : threadActive ? "steer" : "send", confirmedMode: undefined} : {})};
         const saved = revised.action === "queue" ? storeQueueAttempt(queueAttemptStorage, slug, dispatchThreadID, revised) :
           storeSendAttempt(sendAttemptStorage, slug, dispatchThreadID, revised);
         if (!saved) throw new Error("The edited message could not be saved because browser storage is unavailable.");
@@ -15850,6 +16000,7 @@
         if (attempt && attempt.delivery !== delivery) throw new Error("This message has an unresolved submission. Check its original delivery before changing its action.");
         const retry = Boolean(attempt);
         attempt = {...(attempt || {id: crypto.randomUUID(), message, context: "", steered: threadActive,
+          ...(codexBackend ? {requestedMode: action === "queue" ? "queue" : threadActive ? "steer" : "send"} : {}),
           ...(action === "send" && codexOwner ? {codexObservation: codexOwner} : {})}),
           action, retry, ...(delivery ? {delivery} : {}), attachmentIds: [...attachments]};
         messageDispatcher.checkCapacity();
@@ -16822,6 +16973,7 @@
       if (codexBackend && (state.error || state.httpStatus || ["offline", "reconnecting"].includes(state.status))) {
         dispatchReadReady = false;
         if ([401, 403, 404].includes(state.httpStatus)) {
+          clearCodexChatModes();
           codexReadingProjection = "";
           codexReadingPosition?.cancel();
         }
