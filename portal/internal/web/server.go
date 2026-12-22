@@ -116,6 +116,8 @@ type Config struct {
 	// CodexDaybreakPolicyRoot is the verified paired viewer's package, when
 	// applicable. PackageRoot continues to own the catalog and legacy policy.
 	CodexDaybreakPolicyRoot string
+	// The paired viewer supplies this public command while its selection is current.
+	CodexDaybreakViewerCLI func() string
 	// MonitorLaunchProof joins one isolated receipt lookup within the item budget.
 	MonitorLaunchProof monitoroperation.LaunchReceiptProof
 	// SessionNamer injects the isolated naming boundary in tests. Normal server
@@ -317,6 +319,8 @@ type pageData struct {
 	NewCodexProviderDefault      string
 	DaybreakStartingModel        string
 	CodexDaybreakPolicy          string
+	CodexDaybreakCLI             string
+	CodexDaybreakCLIWorkspace    string
 	SnajpagentGateway            string
 	SnajpagentProviderOptions    string
 	ManagedNewAttachments        bool
@@ -1537,6 +1541,10 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	}
 	if daybreak.OffersBlue() && data.AgentTeams.Managed {
 		data.CodexDaybreakPolicy = teamruntime.DaybreakBluePreset
+		if s.config.CodexDaybreakViewerCLI != nil {
+			data.CodexDaybreakCLI = s.config.CodexDaybreakViewerCLI()
+			data.CodexDaybreakCLIWorkspace = s.config.WorkspaceName
+		}
 	}
 	if data.SnajpagentGateway != "" {
 		data.ManagedNewAttachments = s.checkFreshSnajpagentNewUpload(r.Context()) == nil

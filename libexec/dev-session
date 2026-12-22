@@ -1389,7 +1389,8 @@ module DevSession
 	  team_preset: nil,
       expected_source: nil,
       expected_source_thread: nil,
-      expected_source_identity: nil
+      expected_source_identity: nil,
+      paired_codex_daybreak: nil
     )
       if required_provider && (required_provider != 'openai' || provider || !daybreak || !creation_receipt_id || !creation_evidence)
         raise Error, 'invalid inherited Daybreak provider requirement'
@@ -1495,7 +1496,7 @@ module DevSession
 		elsif journal_exists && (team || direct_team)
 		  raise Error, 'agent team selection does not match the existing session creation'
 		elsif team
-		  direct_team = resolve_current_direct_team!(team, model:, effort:, provider:, daybreak:)
+		  direct_team = resolve_current_direct_team!(team, model:, effort:, provider:, daybreak:, paired_codex_daybreak:)
 		  model = direct_team.fetch('leadModel')
 		  effort = direct_team.fetch('leadEffort')
 		end
@@ -7613,7 +7614,7 @@ module DevSession
 	# returned object is a complete snapshot, not a capability token: creation
 	# journals retain it verbatim so later package changes cannot alter staff,
 	# addresses, lead settings, or specialist settings during recovery.
-	def resolve_current_direct_team!(team, model: nil, effort: nil, provider: nil, daybreak: false)
+	def resolve_current_direct_team!(team, model: nil, effort: nil, provider: nil, daybreak: false, paired_codex_daybreak: nil)
 	  unless team.is_a?(String) && team.match?(SAFE_PART) && @portal_command && !@portal_command.empty?
 		raise Error, 'direct team selection requires the installed workspace portal'
 	  end
@@ -7630,6 +7631,13 @@ module DevSession
 		command.concat(['--model', model, '--effort', effort])
 	  end
       command.concat(['--socket', @codex_socket]) if (model || daybreak) && @codex_socket
+      if paired_codex_daybreak
+        viewer_socket, host_home = paired_codex_daybreak
+        command[0, @portal_command.length] = [File.expand_path('../../bin/workspace-portal', __dir__)]
+        command.concat(['--paired-daybreak-portal-socket', viewer_socket,
+                        '--workspace-name', @env.fetch('DEV_WORKSPACE_NAME'),
+                        '--host-profile', @host_profile, '--serving-links-home', host_home])
+      end
 	  stdout, _stderr, _status = @command_runner.capture(command)
 	  preset = JSON.parse(stdout)
 	  raise Error, 'workspace-portal returned an invalid direct team preset' unless valid_direct_team_preset?(preset)
@@ -14182,6 +14190,10 @@ module DevSession
         when /\A--portal-command=(.+)\z/
           @portal_command = Regexp.last_match(1)
           @argv.shift
+        when '--paired-codex-daybreak'
+          @argv.shift
+          @paired_codex_daybreak = @argv.shift(2)
+          raise Error, 'missing Daybreak Blue viewer selection' unless @paired_codex_daybreak.length == 2
         when '--portal-base-url'
           @argv.shift
           @portal_url = @argv.shift || raise(Error, '--portal-base-url requires URL')
@@ -14336,6 +14348,13 @@ module DevSession
         opts[:goal_text] = request
       end
 
+      if @paired_codex_daybreak
+        unless @transition_lock && @expected_host_generation && @expected_host_profile_token &&
+               opts[:run_codex] && opts[:daybreak] && opts[:team]
+          raise Error, 'Daybreak Blue requires the selected viewer for this workspace'
+        end
+        opts[:paired_codex_daybreak] = @paired_codex_daybreak
+      end
       runner.start(input, **opts)
     end
 

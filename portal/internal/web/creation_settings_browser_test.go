@@ -479,6 +479,8 @@ func TestCodexDaybreakBlueBrowser(t *testing.T) {
 		t.Skip("set PORTAL_BROWSER_TEST=1 to run the starting preset regression")
 	}
 	s, _, helper, _ := bluePresetTestServer(t)
+	s.config.WorkspaceName = "fixture"
+	s.config.CodexDaybreakViewerCLI = func() string { return "/nix/store/fixture-viewer/bin/dev-session" }
 	server := httptest.NewUnstartedServer(nil)
 	s.config.BaseURL = "https://" + server.Listener.Addr().String()
 	s.trustedOrigins = []string{s.config.BaseURL}

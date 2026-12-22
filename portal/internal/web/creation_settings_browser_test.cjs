@@ -1175,7 +1175,7 @@ async function protectedScheduledWake(page) {
       const submit = form.getByRole("button", {name: "Create session", exact: true});
       const command = form.locator("[data-cli-command]");
       const copy = form.locator(".cli-preview [data-copy]");
-      const blueCommand = "dev-session start 'fixture-blue' --daybreak --team 'lead_reviewed' --model 'fixture-override' --effort 'medium'";
+      const blueCommand = "'/nix/store/fixture-viewer/bin/dev-session' --workspace 'fixture' start 'fixture-blue' --daybreak --team 'lead_reviewed' --model 'fixture-override' --effort 'medium'";
       const draft = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), draftKey);
       const attempts = [], errors = [];
       page.on("pageerror", error => errors.push(error.message));
@@ -1211,6 +1211,19 @@ async function protectedScheduledWake(page) {
       await field("name").fill("fixture-blue");
       await expect(command).toHaveValue(blueCommand);
       await expect(copy).toBeEnabled();
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {value: {
+          writeText: async text => { globalThis.copiedFixtureCommand = text; },
+        }});
+      });
+      await copy.click();
+      assert.equal(await page.evaluate(() => globalThis.copiedFixtureCommand), blueCommand);
+      await form.evaluate(node => {
+        delete node.dataset.codexDaybreakCli;
+        node.elements.name.dispatchEvent(new Event("input", {bubbles: true}));
+      });
+      await expect(command).toHaveValue("");
+      await expect(copy).toBeDisabled();
       const original = await draft();
       for (const oldMarker of ["gpt-6-sol", null]) {
         await page.evaluate(({key, oldMarker}) => {

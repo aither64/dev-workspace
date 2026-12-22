@@ -2402,9 +2402,10 @@
     Boolean(uploadReady) && Boolean(selectionReady) && !recoveryPending && !inFlight
   );
   const shellQuote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
-  const creationCLICommand = ({name, team, model, effort, sensitive, daybreak, provider}) => {
+  const creationCLICommand = ({name, team, model, effort, sensitive, daybreak, provider, viewerCLI, workspace}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(name || "") || !model || !effort) return "";
-    const args = ["dev-session start", shellQuote(name)];
+    const args = viewerCLI ? [shellQuote(viewerCLI), "--workspace", shellQuote(workspace), "start"] : ["dev-session start"];
+    args.push(shellQuote(name));
     if (sensitive) args.push("--sensitive");
     if (daybreak) args.push("--daybreak");
     if (team) args.push("--team", shellQuote(team));
@@ -10303,9 +10304,18 @@
           copy.disabled = true;
           return;
         }
+        const blue = creationDaybreakPreset(form) === daybreakBluePreset;
+        const {codexDaybreakCli, codexDaybreakCliWorkspace} = form.dataset;
+        if (blue && (!codexDaybreakCli || !codexDaybreakCliWorkspace || !form.elements.team?.value)) {
+          output.value = "";
+          copy.disabled = true;
+          return;
+        }
         const team = form.elements.team?.selectedOptions?.[0];
         const defaultPair = !form.elements.model.value && !form.elements.effort.value;
         const command = creationCLICommand({
+          viewerCLI: blue ? codexDaybreakCli : "",
+          workspace: blue ? codexDaybreakCliWorkspace : "",
           daybreak: creationDaybreakEnabled(form),
           sensitive: Boolean(form.elements.sensitive?.checked), name: form.elements.name.value.trim(), team: form.elements.team?.value || "",
           provider:creationProviderValue(form),

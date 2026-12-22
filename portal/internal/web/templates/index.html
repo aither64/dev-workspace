@@ -43,7 +43,7 @@
     <p data-coordination-warning class="notice warning" role="status" hidden></p>
     <section class="panel new-session">
       <div><p class="eyebrow">Start work</p><h2>New session</h2><p class="muted" data-codex-creation-guidance>Codex will decide which repositories the request affects. From {{.HostLabel}}, use <code>dev-session start &lt;short-name&gt;</code>.</p></div>
-      <form id="new-session-form" method="post" action="/sessions" class="stack" data-new-codex-provider-default="{{.NewCodexProviderDefault}}" data-daybreak-starting-model="{{.DaybreakStartingModel}}" data-codex-daybreak-policy="{{.CodexDaybreakPolicy}}">
+      <form id="new-session-form" method="post" action="/sessions" class="stack" data-new-codex-provider-default="{{.NewCodexProviderDefault}}" data-daybreak-starting-model="{{.DaybreakStartingModel}}" data-codex-daybreak-policy="{{.CodexDaybreakPolicy}}"{{with .CodexDaybreakCLI}} data-codex-daybreak-cli="{{.}}" data-codex-daybreak-cli-workspace="{{$.CodexDaybreakCLIWorkspace}}"{{end}}>
         <input type="hidden" name="creation_date" value="{{.CreationDate}}">
         <label>Backend<select name="backend" data-creation-backend disabled><option value="codex" data-automatic-goals-supported="{{.CodexAutomaticGoalsSupported}}" data-supports-daybreak selected>Codex</option>{{if .PiCreation}}<option value="pi" data-automatic-goals-supported="false"{{with .PiCreation.ProviderOptionsJSON}} data-creation-provider-options="{{.}}"{{end}}>Pi</option>{{end}}{{if .SnajpagentGateway}}<option value="snajpagent" {{if .SnajpagentProviderOptions}}data-creation-provider-options="{{.SnajpagentProviderOptions}}"{{else}}data-fixed-provider="{{.SnajpagentGateway}}"{{end}} data-text-only{{if .ManagedNewAttachments}} data-managed-attachments{{end}} data-cli-preview="false" data-automatic-goals-supported="{{.SnajpagentAutomaticGoalsSupported}}" data-full-automatic-goals-supported="{{.SnajpagentFullGoalsSupported}}">snajpagent</option>{{end}}</select></label>
         <p class="muted" data-pi-creation-help hidden>For Pi, select a starting team and add a message or files. Leave the name blank for automatic naming. If you attach files without a message, enter a name.</p>
@@ -131,7 +131,7 @@
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
   <script src="/static/preparation.js?v=16" defer></script>
-  <script src="/static/app.js?v=1720" defer></script>
+  <script src="/static/app.js?v=1727" defer></script>
   <script src="/static/coordination.js?v=7" defer></script>
 </body>
 </html>

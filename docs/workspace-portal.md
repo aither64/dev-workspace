@@ -1514,11 +1514,11 @@ catalog update nor a live switch rewrites launch provenance. Existing rosters
 keep their saved settings; newly selected presets and members use the selected
 catalog.
 
-When a paired viewer offers the Codex subscription Daybreak Blue preset, use
-the same preset policy in the selected public CLI package. The viewer reads
-this policy from its own package and uses the registered runtime for the team
-catalog. To withdraw the preset during a portal-only reconnect, disable the
-offer and keep a reader for both generations while saved requests are pending.
+A paired viewer that offers Codex subscription Daybreak Blue supplies the
+preset policy for New and for its public CLI. Keep the team catalog, provider
+configuration and launch helpers on the registered runtime. To withdraw the
+offer during a portal-only reconnect, keep a compatible viewer and inventory
+reader while saved requests are pending.
 
 Reporting policy 4 validates Pi and Codex rosters with their respective readers
 before resolving a Codex caller. Adopting policy 4 from policy 3 requires ordinary
@@ -2039,6 +2039,9 @@ Each role keeps its starting reasoning effort. **Starting models** shows the
 team's settings before creation. A compatible model and effort chosen in
 **Options** apply to the lead only. If a saved draft asks you to review the
 preset, choose **Use Daybreak settings** or switch to **Standard**.
+For a paired viewer, **Copy** includes the viewer's public `dev-session`
+path and workspace. Run that command on the host while the viewer is active
+and Daybreak Blue is available.
 
 The selected team and its member settings are saved with the creation receipt.
 Member threads are created before the lead receives the initial request. A
