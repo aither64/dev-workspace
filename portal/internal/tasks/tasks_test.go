@@ -77,7 +77,7 @@ func TestSessionTasksDelivery(t *testing.T) {
 	calls := 0
 	s.Send = func(ctx context.Context, slug, owner, id, text string) error {
 		calls++
-		if slug != s.Slug || owner != "builder" || id == "" || !strings.Contains(text, "Fix reports") {
+		if slug != s.Slug || owner != "builder" || id == "" || !strings.Contains(text, "Fix reports") || !strings.Contains(text, reference(1)) {
 			t.Fatal("incorrect delivery", slug, owner, id, text)
 		}
 		saved := run(t, s, `{"action":"get","id":1}`).Items[0]
@@ -370,4 +370,118 @@ func TestSessionTasksPriority(t *testing.T) {
 		t.Fatal(got)
 	}
 	reject(t, s, `{"action":"update","id":3,"version":1,"priority":"urgent"}`)
+}
+
+func TestSessionTasksOrganization(t *testing.T) {
+	s := testSpace(t)
+	run(t, s, `{"action":"create","kind":"milestone","title":"Ship"}`)
+	parent := run(t, s, `{"action":"create","kind":"feature","title":"Reports","milestone":1,"labels":[" API ","api","needs review"]}`).Items[0]
+	if parent.Ref != reference(2) || strings.Join(parent.Labels, ",") != "api,needs review" {
+		t.Fatal(parent)
+	}
+	for _, request := range []string{
+		`{"action":"create","title":"Missing","parent":9}`,
+		`{"action":"create","title":"Wrong","parent":1}`,
+		`{"action":"create","kind":"milestone","title":"Goal","parent":2}`,
+		`{"action":"create","title":"Empty","labels":[" "]}`,
+		`{"action":"create","title":"Bad","labels":["a,b"]}`,
+		`{"action":"update","id":2,"version":1,"parent":2}`,
+		`{"action":"get","ref":"2"}`,
+		`{"action":"get","ref":"DEV-"}`,
+		`{"action":"get","id":1,"ref":"` + parent.Ref + `"}`,
+	} {
+		reject(t, s, request)
+	}
+	sub := run(t, s, `{"action":"create","title":"Export","parent":2,"labels":["api"],"owner":"builder"}`).Items[0]
+	if sub.Milestone != 1 || sub.Parent != 2 {
+		t.Fatal(sub)
+	}
+	run(t, s, `{"action":"create","title":"Preview","parent":2,"status":"done"}`)
+	run(t, s, `{"action":"create","title":"Charts","parent":2,"status":"dropped"}`)
+	run(t, s, `{"action":"create","title":"Later","kind":"milestone"}`)
+	reject(t, s, `{"action":"update","id":3,"version":1,"milestone":6}`)
+	reject(t, s, `{"action":"update","id":2,"version":1,"parent":3}`)
+	reject(t, s, `{"action":"create","title":"Nested","parent":3}`)
+	got := run(t, s, `{"action":"list","labels":["API","needs review"]}`).Items
+	if len(got) != 1 || *got[0].Subtasks != (Progress{Done: 1, Total: 2}) {
+		t.Fatal(got)
+	}
+	run(t, s, `{"action":"update","ref":"`+parent.Ref+`","version":1,"milestone":6,"labels":[]}`)
+	if got := run(t, s, `{"action":"list","parent":2,"milestone":6,"labels":["api"],"ready":true}`).Items; len(got) != 1 || got[0].ID != 3 {
+		t.Fatal(got)
+	}
+	s.Actor = "builder"
+	reject(t, s, `{"action":"update","id":3,"version":1,"labels":["other"]}`)
+	reject(t, s, `{"action":"update","id":3,"version":1,"parent":0}`)
+	run(t, s, `{"action":"update","ref":"`+sub.Ref+`","version":1,"status":"blocked","note":"Needs review"}`)
+	run(t, s, `{"action":"update","id":3,"version":2,"note":"Waiting for input"}`)
+	s.Actor = "lead"
+	run(t, s, `{"action":"update","id":3,"version":3,"parent":0}`)
+	item := run(t, s, `{"action":"get","ref":"`+sub.Ref+`"}`)
+	row := item.Items[0]
+	if row.Milestone != 0 || row.Parent != 0 || row.Latest == nil || *row.Latest != item.History[2] || row.Latest.Actor != "builder" || row.Latest.Note != "Waiting for input" || row.Latest.Status != "blocked" {
+		t.Fatal(item)
+	}
+	if row := run(t, s, `{"action":"get","id":2}`).Items[0]; row.Subtasks.Done != 1 || row.Subtasks.Total != 1 || len(row.Labels) != 0 {
+		t.Fatal(row)
+	}
+}
+
+func TestSessionTasksUpgrade(t *testing.T) {
+	s := testSpace(t)
+	run(t, s, `{"action":"create","title":"Legacy","note":"Saved before upgrade"}`)
+	db, err := open(t.Context(), s.Root, s.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE items SET body=json_remove(body, '$.latest'); PRAGMA user_version=1`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	run(t, s, `{"action":"update","id":1,"version":1,"labels":["visible"]}`)
+	got := run(t, s, `{"action":"get","id":1}`)
+	if len(got.History) != 2 || got.Items[0].Title != "Legacy" || got.Items[0].Labels[0] != "visible" || got.Items[0].Latest == nil || got.Items[0].Latest.Note != "Saved before upgrade" {
+		t.Fatal(got)
+	}
+	db, err = open(t.Context(), s.Root, s.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+		t.Fatal(version, err)
+	}
+}
+
+func TestSessionTasksLargeNativeItem(t *testing.T) {
+	c := threadlessCaller(t)
+	text := strings.Repeat("<", 16000)
+	labels := []string{text}
+	tool := func(req Request) Result {
+		t.Helper()
+		data, failed := c.Tool(t.Context(), req)
+		encoded, _ := json.Marshal(data)
+		var got Result
+		if failed || len(encoded) >= 127<<10 || json.Unmarshal([]byte(data), &got) != nil || len(got.Items) != 1 {
+			t.Fatalf("reply failed=%v bytes=%d", failed, len(encoded))
+		}
+		return got
+	}
+	created := tool(Request{Action: "create", Title: ptr("Review"), Description: &text, Labels: &labels, Note: text})
+	if !created.Compact || created.Items[0].Version != 1 {
+		t.Fatal("missing successful write receipt")
+	}
+	list := tool(Request{Action: "list"})
+	if list.Items[0].Latest == nil || !strings.HasSuffix(list.Items[0].Latest.Note, "…") {
+		t.Fatal("missing preview")
+	}
+	got := tool(Request{Action: "get", ID: 1})
+	if !got.Compact || len(got.History) != 1 || got.History[0].Note != text {
+		t.Fatal("missing history")
+	}
+	full, err := c.Execute(t.Context(), Request{Action: "get", ID: 1}, "")
+	if err != nil || full.Items[0].Description != text || full.Items[0].Labels[0] != text || full.Items[0].Latest.Note != text {
+		t.Fatal("stored data changed", err)
+	}
 }

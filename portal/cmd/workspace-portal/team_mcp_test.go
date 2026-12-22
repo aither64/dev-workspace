@@ -787,7 +787,9 @@ func TestTeamMCPSessionTasksChild(t *testing.T) {
 		return
 	}
 	call("unknown", `{"action":"list"}`, true)
-	call("lead-thread", `{"action":"create","title":"Review","owner":"reviewer0"}`, false)
+	call("lead-thread", `{"action":"create","title":"Review","owner":"reviewer0","labels":["team"]}`, false)
+	call("lead-thread", `{"action":"create","title":"Browser","parent":1}`, false)
+	call("member-thread", fmt.Sprintf(`{"action":"get","ref":"DEV-%d"}`, 1), false)
 	release, err := b.store.LockOperation(t.Context(), "test-session")
 	if err != nil {
 		t.Fatal(err)

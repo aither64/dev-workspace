@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,37 +22,50 @@ import (
 )
 
 type Request struct {
-	Action      string  `json:"action"`
-	Offset      int     `json:"offset,omitempty"`
-	Priority    string  `json:"priority,omitempty"`
-	Ready       bool    `json:"ready,omitempty"`
-	Session     string  `json:"session,omitempty"`
-	ID          int     `json:"id,omitempty"`
-	Version     int     `json:"version,omitempty"`
-	Kind        string  `json:"kind,omitempty"`
-	Title       *string `json:"title,omitempty"`
-	Description *string `json:"description,omitempty"`
-	Owner       *string `json:"owner,omitempty"`
-	Status      string  `json:"status,omitempty"`
-	Milestone   *int    `json:"milestone,omitempty"`
-	Depends     *[]int  `json:"depends,omitempty"`
-	Note        string  `json:"note,omitempty"`
+	Action      string    `json:"action"`
+	Offset      int       `json:"offset,omitempty"`
+	Priority    string    `json:"priority,omitempty"`
+	Ready       bool      `json:"ready,omitempty"`
+	Session     string    `json:"session,omitempty"`
+	ID          int       `json:"id,omitempty"`
+	Ref         string    `json:"ref,omitempty"`
+	Labels      *[]string `json:"labels,omitempty"`
+	Parent      *int      `json:"parent,omitempty"`
+	Version     int       `json:"version,omitempty"`
+	Kind        string    `json:"kind,omitempty"`
+	Title       *string   `json:"title,omitempty"`
+	Description *string   `json:"description,omitempty"`
+	Owner       *string   `json:"owner,omitempty"`
+	Status      string    `json:"status,omitempty"`
+	Milestone   *int      `json:"milestone,omitempty"`
+	Depends     *[]int    `json:"depends,omitempty"`
+	Note        string    `json:"note,omitempty"`
+}
+
+type Progress struct {
+	Done  int `json:"done"`
+	Total int `json:"total"`
 }
 
 type Item struct {
-	ID          int    `json:"id"`
-	Version     int    `json:"version"`
-	Kind        string `json:"kind"`
-	Priority    string `json:"priority"`
-	Title       string `json:"title"`
-	Description string `json:"description,omitempty"`
-	Owner       string `json:"owner,omitempty"`
-	Status      string `json:"status"`
-	Milestone   int    `json:"milestone,omitempty"`
-	Depends     []int  `json:"depends,omitempty"`
-	Waiting     []int  `json:"waiting,omitempty"`
-	Delivery    string `json:"delivery,omitempty"`
-	MessageID   string `json:"messageId,omitempty"`
+	Ref         string    `json:"ref,omitempty"`
+	Labels      []string  `json:"labels,omitempty"`
+	Parent      int       `json:"parent,omitempty"`
+	Subtasks    *Progress `json:"subtasks,omitempty"`
+	Latest      *Event    `json:"latest,omitempty"`
+	ID          int       `json:"id"`
+	Version     int       `json:"version"`
+	Kind        string    `json:"kind"`
+	Priority    string    `json:"priority"`
+	Title       string    `json:"title"`
+	Description string    `json:"description,omitempty"`
+	Owner       string    `json:"owner,omitempty"`
+	Status      string    `json:"status"`
+	Milestone   int       `json:"milestone,omitempty"`
+	Depends     []int     `json:"depends,omitempty"`
+	Waiting     []int     `json:"waiting,omitempty"`
+	Delivery    string    `json:"delivery,omitempty"`
+	MessageID   string    `json:"messageId,omitempty"`
 }
 
 type Event struct {
@@ -67,6 +81,7 @@ type Event struct {
 type Result struct {
 	Session    string   `json:"session"`
 	NextOffset int      `json:"nextOffset,omitempty"`
+	Compact    bool     `json:"compact,omitempty"`
 	Scope      string   `json:"scope"`
 	ReadOnly   bool     `json:"readOnly"`
 	Owners     []string `json:"owners,omitempty"`
@@ -110,8 +125,16 @@ func open(ctx context.Context, root, workspace string) (*sql.DB, error) {
 			case 0:
 				_, err = tx.ExecContext(ctx, `CREATE TABLE items(slug TEXT, scope TEXT, id INTEGER, body TEXT NOT NULL, PRIMARY KEY(slug,scope,id));
     CREATE TABLE history(slug TEXT, scope TEXT, id INTEGER, version INTEGER, body TEXT NOT NULL, PRIMARY KEY(slug,scope,id,version));
-    PRAGMA user_version = 1`)
+    PRAGMA user_version = 2`)
 			case 1:
+				// The prototype rewrites the whole item on edits. Fence it
+				// before adding fields it would silently discard.
+				_, err = tx.ExecContext(ctx, `UPDATE items AS item SET body=json_set(body, '$.latest', json((
+                    SELECT h.body FROM history AS h WHERE h.slug=item.slug AND h.scope=item.scope AND h.id=item.id
+                    AND trim(json_extract(h.body, '$.note')) <> '' ORDER BY h.version DESC LIMIT 1
+                )));
+                PRAGMA user_version = 2`)
+			case 2:
 			default:
 				err = errors.New("Unsupported task database version.")
 			}
@@ -182,6 +205,13 @@ func (s Space) Run(ctx context.Context, r Request) (Result, error) {
 	if s.Scope == "" || s.Actor == "" || !session.ValidSlug(s.Slug) || r.Session != "" && r.Session != s.Slug {
 		return out, ErrDenied
 	}
+	if r.Ref != "" {
+		id, err := strconv.Atoi(strings.TrimPrefix(r.Ref, "DEV-"))
+		if err != nil || id < 1 || reference(id) != r.Ref || r.ID != 0 && r.ID != id || r.Action == "list" {
+			return out, problem("Use one valid task reference for this item.")
+		}
+		r.ID = id
+	}
 	read := r.Action == "list" || r.Action == "get"
 	if r.Offset < 0 || !read && r.Offset != 0 {
 		return out, problem("Use a nonnegative offset with list or get.")
@@ -218,13 +248,48 @@ func (s Space) Run(ctx context.Context, r Request) (Result, error) {
 	if err := rows.Err(); err != nil {
 		return out, err
 	}
+	var labels []string
+	if r.Labels != nil {
+		labels, err = normalizeLabels(*r.Labels)
+		if err != nil {
+			return out, err
+		}
+	}
+	progress := make(map[int]*Progress)
+	for _, child := range items {
+		if child.Parent == 0 {
+			continue
+		}
+		count := progress[child.Parent]
+		if count == nil {
+			count = &Progress{}
+			progress[child.Parent] = count
+		}
+		if child.Status != "dropped" {
+			count.Total++
+		}
+		if child.Status == "done" {
+			count.Done++
+		}
+	}
+	present := func(t Item) Item {
+		t.Ref = reference(t.ID)
+		t.Subtasks = progress[t.ID]
+		if t.Parent != 0 {
+			t.Milestone = items[t.Parent].Milestone
+		}
+		t.Waiting = waiting(t, items)
+		return t
+	}
 	if r.Action == "list" {
 		for i := 1; i <= len(items); i++ {
-			t := items[i]
+			t := present(items[i])
+			if r.Parent != nil && t.Parent != *r.Parent || slices.ContainsFunc(labels, func(l string) bool { return !slices.Contains(t.Labels, l) }) {
+				continue
+			}
 			if r.Owner != nil && *r.Owner != t.Owner || r.Status != "" && r.Status != t.Status || r.Milestone != nil && *r.Milestone != t.Milestone || r.Kind != "" && r.Kind != t.Kind {
 				continue
 			}
-			t.Waiting = waiting(t, items)
 			if r.Priority != "" && t.Priority != r.Priority || r.Ready && !t.ready() {
 				continue
 			}
@@ -262,8 +327,7 @@ func (s Space) Run(ctx context.Context, r Request) (Result, error) {
 		if err := rows.Err(); err != nil {
 			return out, err
 		}
-		t.Waiting = waiting(t, items)
-		out.Items = []Item{t}
+		out.Items = []Item{present(t)}
 		return out, nil
 	}
 	manager := s.Actor == "lead" || s.Actor == "operator"
@@ -287,7 +351,7 @@ func (s Space) Run(ctx context.Context, r Request) (Result, error) {
 		return out, problem("Choose list, get, create, update or send and check the item ID.")
 	}
 	if !manager {
-		if r.Priority != "" || r.Owner != nil || r.Milestone != nil || r.Depends != nil || t.Kind == "milestone" ||
+		if r.Labels != nil || r.Parent != nil || r.Priority != "" || r.Owner != nil || r.Milestone != nil || r.Depends != nil || t.Kind == "milestone" ||
 			r.Action == "send" || r.Status == "done" || r.Status == "dropped" ||
 			exists && (t.Owner != s.Actor || closed(t) || r.Title != nil || r.Description != nil) ||
 			!exists && r.Status != "" && r.Status != "todo" {
@@ -316,8 +380,24 @@ func (s Space) Run(ctx context.Context, r Request) (Result, error) {
 	if r.Status != "" {
 		t.Status = r.Status
 	}
+	if r.Labels != nil {
+		t.Labels = labels
+	}
 	if r.Milestone != nil {
 		t.Milestone = *r.Milestone
+	}
+	if r.Parent != nil {
+		t.Parent = *r.Parent
+	}
+	if t.Parent != 0 {
+		parent, ok := items[t.Parent]
+		if !ok || t.Kind == "milestone" || parent.Kind == "milestone" || parent.Parent != 0 || parent.ID == t.ID || progress[t.ID] != nil {
+			return out, problem("Choose a top-level task, bug or feature. A subtask cannot have its own subtasks.")
+		}
+		if r.Milestone != nil && *r.Milestone != 0 && *r.Milestone != parent.Milestone {
+			return out, problem("Subtasks share their parent's milestone.")
+		}
+		t.Milestone = 0
 	}
 	if r.Depends != nil {
 		t.Depends = *r.Depends
@@ -356,20 +436,23 @@ func (s Space) Run(ctx context.Context, r Request) (Result, error) {
 	// A transport failure can mean the recipient already received the input.
 	// Reserve the version first and never retry or hold SQLite across a send.
 	if r.Action == "send" {
-		message := fmt.Sprintf("Internal task %d (%s, %s priority): %s\n%s\nRead the latest details in the session task list and report progress. Keep task references out of project history.", t.ID, t.Kind, t.Priority, t.Title, t.Description)
+		message := fmt.Sprintf("Internal task %s (%s, %s priority): %s\n%s\nRead the latest details in the session task list and report progress. Keep task references out of project history.", reference(t.ID), t.Kind, t.Priority, t.Title, t.Description)
 		if s.Send(ctx, s.Slug, t.Owner, t.MessageID, message) == nil {
 			if err := s.confirm(ctx, db, &t); err != nil {
 				return out, err
 			}
 		}
 	}
-	t.Waiting = waiting(t, items)
-	out.Items = []Item{t}
+	out.Items = []Item{present(t)}
 	return out, nil
 }
 
 func (s Space) save(ctx context.Context, tx *sql.Tx, t *Item, action, note string) error {
 	t.Version++
+	change := Event{time.Now().UTC(), s.Actor, action, t.Priority, t.Status, t.Owner, note}
+	if strings.TrimSpace(note) != "" {
+		t.Latest = &change
+	}
 	data, err := json.Marshal(t)
 	if err != nil {
 		return err
@@ -377,7 +460,7 @@ func (s Space) save(ctx context.Context, tx *sql.Tx, t *Item, action, note strin
 	if _, err := tx.ExecContext(ctx, "INSERT OR REPLACE INTO items VALUES(?,?,?,?)", s.Slug, s.Scope, t.ID, string(data)); err != nil {
 		return err
 	}
-	event, err := json.Marshal(Event{time.Now().UTC(), s.Actor, action, t.Priority, t.Status, t.Owner, note})
+	event, err := json.Marshal(change)
 	if err != nil {
 		return err
 	}
@@ -408,6 +491,27 @@ func (s Space) confirm(ctx context.Context, db *sql.DB, t *Item) error {
 	}
 	*t = current
 	return tx.Commit()
+}
+
+func reference(id int) string { return "DEV-" + strconv.Itoa(id) }
+
+func normalizeLabels(input []string) ([]string, error) {
+	var labels []string
+	size := 0
+	seen := map[string]bool{}
+	for _, value := range input {
+		label := strings.ToLower(strings.TrimSpace(value))
+		if seen[label] {
+			continue
+		}
+		size += len(label)
+		if label == "" || strings.ContainsAny(label, ",\r\n\x00") || size > 16000 {
+			return nil, problem("Use nonempty labels without commas or line breaks, up to 16,000 bytes in total.")
+		}
+		labels = append(labels, label)
+		seen[label] = true
+	}
+	return labels, nil
 }
 
 var priorities = []string{"high", "normal", "low"}

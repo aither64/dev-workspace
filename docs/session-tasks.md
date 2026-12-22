@@ -13,6 +13,26 @@ oldest first. A task is ready when it is still to do and every dependency
 is done or dropped. A blocked task needs someone to change its status.
 Changing priority leaves current work alone.
 
+## Organize a milestone
+
+Select **Parent task** to put a subtask under a task, bug or feature. Each
+subtask shares its parent's milestone and can have its own owner, priority
+and dependencies. Moving the parent moves its subtasks to the new milestone.
+The default **Priority order** view keeps ready work first. Select
+**By parent** to see subtasks directly under each parent.
+A parent shows completed subtasks out of all subtasks except dropped ones.
+The lead closes the parent separately. To make one task wait for another,
+set **Depends on**. The parent relationship alone leaves both available.
+
+Enter comma-separated **Labels** such as `portal, needs review`. The list
+reuses labels within the session and matches them regardless of case. Filter
+by label to find related work across milestones. A matching subtask stays
+visible even if its parent is filtered out.
+
+Use the short reference `DEV-<id>` to search for an item or name it in a
+message. Include the session slug before the reference when sharing work
+across sessions, as in `<slug>/DEV-<id>`. Numbers are local to each session.
+
 ## Assign work
 
 **Save** records the owner silently. Check their availability before sending
@@ -33,6 +53,10 @@ Members can capture unassigned work and add notes or change the status of
 their own open tasks through review. They still report results to the lead.
 Reading a list or saving an owner never starts a worker.
 
+Add a **Progress note** when work advances. If work stops, choose **Blocked**
+and explain what you need in the same update. The list shows the latest
+note with its author and time. Open the item for the full history.
+
 ## Agent tools and CLI
 
 Use `session_tasks` in Codex or `host_session_tasks` in managed Snajpagent.
@@ -43,9 +67,15 @@ For example, send these arguments to find the next available task.
 ```
 
 Omit `owner` to include assigned work. Filter by `kind`, `milestone`, `status`
-or `priority`. Use `get` with an item ID to see its description and history.
+or `priority`. Set `labels` to an array of strings to match all of them.
+Use `parent` with a numeric ID to list direct subtasks, or zero to list
+top-level items. The parent returns `subtasks.done` and `subtasks.total`.
+Use `get` with numeric `id` or the item's `ref` to see its description and history.
 If the tool returns `nextOffset`, repeat the same query with that value in
-`offset` to continue reading.
+`offset` to continue reading. A list includes a preview of the latest note.
+If a single item is too large for a native reply, `compact: true` indicates
+that the portal has the full description, labels, dependencies and roster.
+The saved version and requested history stay in the reply.
 
 The CLI accepts the same JSON on standard input. Run `dev-session tasks` to
 list items in the current session. Outside a session, supply its slug after
@@ -60,7 +90,11 @@ printf '%s\n' '{"action":"update","id":2,"version":1,"status":"doing","owner":"l
   dev-session tasks --json-stdin
 ```
 
-For edits, use the latest `id` and `version`. If another edit wins, read the
+To organize an item, set `labels` and a numeric `parent` on create or update.
+An empty array clears labels. A zero parent detaches the subtask. Set its
+own `milestone` on the same update if it should stay in the group.
+
+For edits, use `id` or `ref` with the latest `version`. If another edit wins, read the
 item again before applying your change. Use `note` for progress, `depends`
 for a list of prerequisite IDs, and `status` for `todo`, `doing`, `blocked`,
 `review`, `done` or `dropped`. Send an empty owner, an empty dependency list or
@@ -80,9 +114,17 @@ The portal, tools and CLI share a private SQLite database in the workspace's
 `tasks` directory under the user's dev-workspaces state. The list is local to
 that host. Attaching the first Codex conversation to retained tracking
 preserves the list and its notes. Archiving makes it read-only. Revival
-preserves it. A fork gets its own list. Use a package with task support
+preserves it. A fork gets its own list. Use the current package with task support
 when deleting a session so it also removes the items and history.
 Tasks leave native goals and public issue trackers alone.
+
+Before upgrading a workspace that used the version 1 tracking prototype,
+stop its task clients and let all pending task calls finish. An older
+write that already opened the database could otherwise discard new fields.
+On first use, the current package upgrades the prototype database from
+version 1 to 2. Existing IDs and history are preserved. The earlier tracking
+prototype refuses version 2. Use the current package to resume editing after
+a rollback.
 
 The Codex reporting server advertises the tool with the optional
 `sessionTasks` version 1 contract. Use the normal package switch and let the
