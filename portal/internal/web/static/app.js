@@ -5767,7 +5767,7 @@
   };
 
   const mountProtectedStop = ({page, browser, client, view, currentScope, canStop = currentScope, consume, refresh, setComposerOffers, onActivity, activityCurrent = () => true,
-    display = mountProtectedLeadActivity({page, browser, currentScope})}) => {
+    memberSelected, display = mountProtectedLeadActivity({page, browser, currentScope})}) => {
     const button = page.getElementById("interrupt");
     const notice = page.getElementById("message-stop-status");
     if (!client.activity || !button && !display && !setComposerOffers) return null;
@@ -5797,8 +5797,10 @@
       let interval = refreshPolicy.activityActiveMs;
       let idleWithoutTiming = false;
       try {
-        // Allow one second for delivery beyond the five-second server snapshot.
-        const activity = await client.activity(AbortSignal.any([request.signal, AbortSignal.timeout(6000)]));
+        // Lead snapshots have five seconds and selected Member snapshots have eight.
+        // Give each one second for delivery and capture the seat at dispatch.
+        const timeoutMs = memberSelected() ? 9000 : 6000;
+        const activity = await client.activity(AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)]));
         if (reading !== request || !currentScope() || !activityCurrent(activity)) return;
         const available = display?.show(activity, activity[protectedControllerAttached]) ?? !activity.stale;
         const offered = activity[protectedStopFrontier];
@@ -7851,7 +7853,7 @@
     if (activityDisplay) peerActivity = mountProtectedPeerActivity({page, browser, request, slug, memberScopes,
       selected: () => member, currentScope: activeConversation, onChange: activityDisplay.render});
     stop = mountProtectedStop({page, browser, client: activityClient || client, view: composerView, display: activityDisplay,
-      currentScope: activeConversation,
+      currentScope: activeConversation, memberSelected: () => Boolean(member),
       canStop: leadHistoryActions, consume, refresh: retryHistory,
       setComposerOffers: composerEnabled ? setComposerOffers : null,
       activityCurrent: snapshot => member || snapshot[protectedActivityRead] > idleThroughActivityRead ||
