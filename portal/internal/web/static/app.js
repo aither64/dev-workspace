@@ -2528,10 +2528,12 @@
   };
 
   const ordinarySendEvents = new Set(["input_received", "steering_added", "future_turn_queued"]);
-  const createProtectedDeliveryInbox = ({api, access, online, storage, key, validText, validDraft, draftText, changed, storageFailure, onRefused, onRetired}) => {
+  const createProtectedDeliveryInbox = ({api, access, online, storage, key, validText, validDraft, draftText, changed,
+    storageFailure, onRefused, onRetired, onSent, deliveryDelay}) => {
     let statuses = new Map(), statusRead = null, statusScope = "", denied = false, revision = 0;
     let withdrawalAdmission = null;
     let submitting = null, draining = false;
+    let followTimer = null, followRead = null, followCheck = null;
     const echoes = new Map(), fresh = new Set(), withdrawals = new Set(), refusals = new Map();
     const refusalKey = `${key}.refused`;
     const validID = id => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
@@ -2561,10 +2563,9 @@
       } catch (_) { storageFailure(); return false; }
       return true;
     };
-    const sameScope = binding => {
-      const current = access();
-      return current?.scope === binding.scope && current.owner === binding.owner && current.admission === binding.admission;
-    };
+    const sameBinding = (current, binding) => current?.scope === binding.scope &&
+      current.owner === binding.owner && current.admission === binding.admission;
+    const sameScope = binding => sameBinding(access(), binding);
     const sameSelection = (binding, entry) => Boolean(binding?.selection && binding.selection === entry.selection);
     const currentEntry = (binding, entry) => entry[protectedWaitingOwner] === binding.owner;
     const selected = () => {
@@ -2584,10 +2585,71 @@
       return binding;
     };
     const canWithdraw = binding => Boolean(binding && online() && !denied && withdrawalAdmission === binding.admission);
-    const apply = receipt => {
+    const following = row => row.mode === "send" && ["queued", "dispatching", "pending"].includes(row.state);
+    const ownsEcho = (binding, id) => sameBinding(echoes.get(id)?.binding, binding);
+    const stopFollow = () => {
+      clearTimeout(followTimer);
+      followTimer = null;
+      followRead?.abort();
+    };
+    const nextFollow = binding => {
+      let next;
+      for (const row of statuses.values()) {
+        if (following(row) && ownsEcho(binding, row.id) && !withdrawals.has(row.id) &&
+            (!next || row.sequence < next.sequence)) next = row;
+      }
+      return next;
+    };
+    const scheduleFollow = () => {
+      clearTimeout(followTimer);
+      followTimer = null;
+      const binding = access();
+      if (!binding || !online() || denied || statusRead || followRead) return;
+      const next = nextFollow(binding);
+      if (!next) { followCheck = null; return; }
+      if (followCheck?.id !== next.id) followCheck = {id: next.id, delay: 1000, due: Date.now() + 1000};
+      const check = followCheck;
+      followTimer = setTimeout(async () => {
+        followTimer = null;
+        if (!sameScope(binding) || !online() || denied || statusRead || followRead ||
+            nextFollow(binding) !== next) { scheduleFollow(); return; }
+        const read = new AbortController();
+        const started = revision;
+        followRead = read;
+        try {
+          const receipt = await api.lookup(binding, next.id, read.signal);
+          if (!read.signal.aborted && sameScope(binding) && online() && started === revision &&
+              !withdrawals.has(next.id) && receipt.id === next.id && receipt.sequence === next.sequence) {
+            apply(binding, receipt);
+          }
+        } catch (error) {
+          if (!read.signal.aborted && sameScope(binding) && online() && started === revision &&
+              [401, 403, 404].includes(error.status) && !api.missing(error)) failAccess(binding, error);
+        } finally {
+          followRead = null;
+          if (followCheck === check) {
+            check.delay = deliveryDelay(check);
+            check.due = Date.now() + check.delay;
+          }
+          scheduleFollow();
+        }
+      }, Math.max(0, check.due - Date.now()));
+    };
+    const observeReceipts = (binding, rows) => {
+      changed(); // A published History anchor can consume the echo here.
+      if (sameScope(binding) && online() && !denied) {
+        for (const row of rows) {
+          if (following(row) || !ownsEcho(binding, row.id)) continue;
+          delete echoes.get(row.id).binding;
+          if (row.state === "sent" && row.mode === "send" && row.event) onSent(row.event);
+        }
+      }
+      scheduleFollow();
+    };
+    const apply = (binding, receipt) => {
       statuses.set(receipt.id, receipt);
       revision++;
-      changed();
+      observeReceipts(binding, [receipt]);
     };
     const failAccess = (binding, error) => {
       if (!sameScope(binding)) return;
@@ -2595,6 +2657,8 @@
       withdrawalAdmission = null;
       if (error.status === 404 && error.code === "conversation_scope_retired") onRetired?.();
       if ([401, 403, 404].includes(error.status) && !api.missing(error)) {
+        stopFollow();
+        followCheck = null;
         denied = true;
         statuses.clear();
         echoes.clear();
@@ -2674,7 +2738,7 @@
           return;
         }
         // A concurrent Drop or collection can already have stronger state.
-        if (statuses.get(entry.id) === prior) apply(receipt);
+        if (statuses.get(entry.id) === prior) apply(binding, receipt);
         if (receipt.state === "not_sent") {
           // Retain the exact local text before releasing the FIFO. A reload
           // between these writes must not reissue the retired request.
@@ -2726,19 +2790,22 @@
       capture(binding, entry) {
         if (denied || !sameScope(binding) || !sameSelection(binding, entry) ||
             !dispatch.capture({...entry, action: "send", [protectedWaitingOwner]: binding.owner})) return false;
-        echoes.set(entry.id, {text: entry.message, owner: binding.owner});
+        echoes.set(entry.id, {text: entry.message, owner: binding.owner, binding});
         fresh.add(entry.id);
         return true;
       },
       drain,
       pause() {
+        stopFollow();
+        followCheck = null;
         statusRead?.abort();
         statusRead = null;
         withdrawalAdmission = null;
       },
-      refresh(signal) {
+      refresh(signal, passive) {
         const binding = selected();
         if (!binding || statusRead) return;
+        stopFollow();
         const started = revision;
         const read = new AbortController();
         const currentSignal = AbortSignal.any([signal, read.signal]);
@@ -2762,12 +2829,13 @@
             binding.admission.selection = selection;
             binding.admission.scope = scope;
           }
-          changed();
+          observeReceipts(binding, rows);
         }).catch(error => {
           if (!currentSignal.aborted) failAccess(binding, error);
         }).finally(() => {
           if (statusRead === read) statusRead = null;
-          if (!currentSignal.aborted && sameScope(binding)) void drain();
+          scheduleFollow();
+          if (!passive && !currentSignal.aborted && sameScope(binding)) void drain();
         });
       },
       rows(handedOff) {
@@ -2801,28 +2869,31 @@
         const row = statuses.get(id);
         if (row ? !row.droppable : !dispatch.entries.some(entry => entry.id === id && currentEntry(binding, entry))) return;
         withdrawals.add(id);
+        if (followCheck?.id === id) stopFollow();
         try {
           dispatch.markWithdrawal(id);
           changed();
         } catch (_) {
           withdrawals.delete(id);
           storageFailure();
+          scheduleFollow();
           return;
         }
         try {
           const receipt = await api.drop(binding, id);
-          if (sameScope(binding)) apply(receipt);
+          if (sameScope(binding)) apply(binding, receipt);
         } catch (error) {
           failAccess(binding, error);
         } finally {
           withdrawals.delete(id);
           changed();
+          scheduleFollow();
         }
       },
       canDrop: () => canWithdraw(selected()),
     };
   };
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired, deliveryAPI, deliveryAccess, deliveryDraftAccess}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired, deliveryAPI, deliveryAccess, deliveryDraftAccess, onDeliverySent}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -3911,7 +3982,8 @@
       inbox = createProtectedDeliveryInbox({api: deliveryAPI, access: deliveryAccess, online, storage: inboxStorage,
         key: `workspace-portal.protected-direct.${key}${order}`, changed: () => update(false),
         validText: freshText, validDraft: value => typeof value === "string" && value.length <= maxBytes,
-        draftText: () => textarea?.value || "", storageFailure: failStorage, onRetired,
+        draftText: () => textarea?.value || "", storageFailure: failStorage, onRetired, deliveryDelay,
+        onSent: event => { if (inputAnchor(event.id, event.kind)) onDeliverySent?.(); },
         onRefused(entry) {
           if (target.capturedDraft !== entry.id || draftGeneration !== entry.generation || textarea.value) return false;
           textarea.value = entry.message;
@@ -3946,7 +4018,8 @@
     });
     browser.addEventListener?.("online", () => update());
     return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, observeQueue, deniedDelivery, reauthorizeDelivery,
-      refreshDeliveries: signal => inbox?.refresh(signal), rememberDeliveryDraft,
+      refreshDeliveries: (signal, passive) => inbox?.refresh(signal, passive), pauseDeliveries: () => inbox?.pause(),
+      rememberDeliveryDraft,
       observeActionOffers, clearActionMode,
       reconnectSafe, resumeUploads: () => uploads?.lock(false), refreshUploads: () => uploads?.refresh(),
       setUploadMetadataActive: value => uploads?.setMetadataActive?.(value),
@@ -4527,7 +4600,7 @@
       refreshNotice = null;
       show("");
     };
-    const render = () => {
+    const render = (passiveDelivery = false) => {
       const focused = page.activeElement;
       const next = new Map();
       const staleEdit = editing && !entries.some(entry => entry.id === editing.id);
@@ -4577,9 +4650,9 @@
       nativeRows = next;
       renderList(focused);
       renderWait();
-      composer()?.update();
+      composer()?.update(!passiveDelivery);
     };
-    const readQueue = async (force = false, manual = false) => {
+    const readQueue = async (force = false, manual = false, passiveDelivery = false) => {
       if (!nativeQueue || !currentScope() || active || !force && Date.now() - lastRead < refreshPolicy.activityActiveMs) return;
       paused = false;
       reads.resume();
@@ -4609,7 +4682,7 @@
         // Give the composer the proved origins before painting the native
         // rows so the accepted local row yields in this same update.
         composer()?.observeQueue(rows[protectedQueueSequences] || []);
-        if (changed) render();
+        if (changed) render(passiveDelivery);
         else renderWait();
         queueNotice().success();
       } catch (error) {
@@ -4619,7 +4692,7 @@
           entries = [];
           firstSeen.clear();
           composer()?.observeQueue([]);
-          render();
+          render(passiveDelivery);
           resetNotice();
         }
         queueNotice().failure(read.error(error), {immediate: manual});
@@ -5468,21 +5541,21 @@
     const notice = page.getElementById("message-stop-status");
     if (!client.activity || !button && !display && !setComposerOffers) return null;
     let frontier = "", reading = null, stopping = null, timer = null, lastRead = -Infinity;
-    let readAfterHistoryPending = false;
+    let readAfterHistoryPending = null;
     const update = () => view?.setInterruptEnabled(canStop() && Boolean(frontier) && !stopping);
     const show = (message, failed = false) => {
       if (currentScope()) renderComposerStatus(notice, message, failed);
     };
     const cancelTimer = () => { if (timer !== null) browser.clearTimeout(timer); timer = null; };
-    const schedule = delay => {
+    const schedule = (delay, passiveDelivery = false) => {
       cancelTimer();
-      if (currentScope()) timer = browser.setTimeout(() => { timer = null; void read(); }, delay);
+      if (currentScope()) timer = browser.setTimeout(() => { timer = null; void read(false, passiveDelivery); }, delay);
     };
-    const read = async (afterMutation = false) => {
+    const read = async (afterMutation = false, passiveDelivery = false) => {
       if (!currentScope() || stopping || reading) return;
       const elapsed = Date.now() - lastRead;
       if (!afterMutation && elapsed < refreshPolicy.activityActiveMs) {
-        if (timer === null) schedule(refreshPolicy.activityActiveMs - elapsed);
+        if (timer === null) schedule(refreshPolicy.activityActiveMs - elapsed, passiveDelivery);
         return;
       }
       cancelTimer();
@@ -5499,8 +5572,8 @@
         const available = display?.show(activity, activity[protectedControllerAttached]) ?? !activity.stale;
         const offered = activity[protectedStopFrontier];
         frontier = canStop() && typeof offered === "string" && /^[0-9a-f]{32}$/.test(offered) ? offered : "";
-        setComposerOffers?.(activity[protectedComposerFrontiers], available, activity[protectedActivityRead]);
-        onActivity?.(activity);
+        setComposerOffers?.(activity[protectedComposerFrontiers], available, activity[protectedActivityRead], passiveDelivery);
+        onActivity?.(activity, passiveDelivery);
         if (available && activity.currentState === "idle") {
           interval = refreshPolicy.activityIdleMs;
           idleWithoutTiming = needsIdleActivityTiming(activity);
@@ -5510,28 +5583,27 @@
           frontier = "";
           const denied = [401, 403, 404].includes(error.status);
           display?.fail(denied);
-          setComposerOffers?.(undefined, denied);
+          setComposerOffers?.(undefined, denied, undefined, passiveDelivery);
         }
       } finally {
         if (reading === request) {
           reading = null;
-          if (readAfterHistoryPending && idleWithoutTiming) {
-            interval = Math.max(0, refreshPolicy.activityActiveMs - (Date.now() - lastRead));
-          }
-          readAfterHistoryPending = false;
-          schedule(interval);
+          const sooner = readAfterHistoryPending !== null && idleWithoutTiming;
+          if (sooner) interval = Math.max(0, refreshPolicy.activityActiveMs - (Date.now() - lastRead));
+          schedule(interval, sooner && readAfterHistoryPending);
+          readAfterHistoryPending = null;
         }
         update();
       }
     };
-    const readAfterHistory = () => {
+    const readAfterHistory = (passiveDelivery = false) => {
       if (!currentScope() || stopping) return;
       if (reading) {
-        readAfterHistoryPending = true;
+        readAfterHistoryPending = (readAfterHistoryPending ?? true) && passiveDelivery;
         return;
       }
       cancelTimer();
-      void read();
+      void read(false, passiveDelivery);
     };
     button?.addEventListener("click", async () => {
       if (!canStop() || !frontier || stopping) return;
@@ -5559,15 +5631,15 @@
         if (currentScope()) refresh();
       }
     });
-    const invalidate = (clearDisplay = true) => {
+    const invalidate = (clearDisplay = true, passiveDelivery = false) => {
       reading?.abort(); reading = null;
       cancelTimer();
-      readAfterHistoryPending = false;
+      readAfterHistoryPending = null;
       lastRead = -Infinity;
       frontier = "";
       if (clearDisplay) display?.clear();
       else display?.freeze();
-      setComposerOffers?.(); update();
+      setComposerOffers?.(undefined, false, undefined, passiveDelivery); update();
     };
     return {read, readAfterHistory, invalidate, clear() {
       invalidate();
@@ -5762,6 +5834,7 @@
     const deliveryBinding = proof => proof?.dataset.durableDelivery === "2" ?
       {selection: scopeToken(proof.dataset.deliverySelection) ? proof.dataset.deliverySelection : "", scope: ""} : null;
     let deliveryAdmission = scopeToken(identity) && initialBinding.dataset.scope === scope ? deliveryBinding(initialBinding) : null;
+    let deliveryRefresh = null;
     let sendLookupRenewal = scopeToken(identity) && initialBinding.dataset.scope === scope &&
       initialBinding.hasAttribute("data-send-lookup-renewal");
     let leadLandingPending = false, leadLandingRejected = false;
@@ -5962,12 +6035,12 @@
       createComposerView(page.getElementById("plan-actions"), composerForm, null, interrupt) : null;
     const planView = mountProtectedPlan({page, browser, assets, request, client, view: composerView,
       key: directKey || scope, currentScope: leadConversation, composer: () => composer});
-    const invalidateHistoryOffer = () => {
+    const invalidateHistoryOffer = (passiveDelivery = false) => {
       displayedOffer = null;
       planView?.clear();
       newestFence.abort();
       newestFence = new AbortController();
-      composer?.update();
+      composer?.update(!passiveDelivery);
     };
     const consume = () => {
       if (composerEnabled) stop?.invalidate(false);
@@ -5982,7 +6055,8 @@
       repair.disabled = historyStale || Boolean(historyRead || pendingEarlier);
       controls.hidden = older.hidden && repair.hidden;
     };
-    const pauseHistoryReads = () => {
+    const pauseHistoryReads = (passiveDelivery = false) => {
+      if (!passiveDelivery) deliveryRefresh = null;
       historyDispatched = false;
       newestApplied = false;
       newestRead = null;
@@ -5993,7 +6067,7 @@
       reads.pause();
       pauseRoomRead();
       historyRead = null;
-      invalidateHistoryOffer();
+      invalidateHistoryOffer(passiveDelivery);
       renderHistoryControls();
     };
     const setHistoryStale = stale => {
@@ -6001,12 +6075,12 @@
       entries.inert = stale;
       renderHistoryControls();
     };
-    const holdHistoryRead = () => {
+    const holdHistoryRead = (passiveDelivery = false) => {
       setHistoryStale(renderedPage);
       memberFrontier = "";
       activeOffers = {};
-      pauseHistoryReads();
-      stop?.invalidate(false);
+      pauseHistoryReads(passiveDelivery);
+      stop?.invalidate(false, passiveDelivery);
       if (historyVisible) { reads.resume(); roomReads.resume(); }
     };
     const canCheckHistoryBinding = () => renderedPage && scopeToken(identity) && typeof fetchResponse === "function";
@@ -6017,19 +6091,19 @@
         if (keys.has(row.dataset.transcriptEntryKey)) row.remove();
       }
     };
-    const clear = (keepActivity = false, keepHistory = false) => {
+    const clear = (keepActivity = false, keepHistory = false, passiveDelivery = false) => {
       viewport?.resetInput();
       rejoiningHistory = keepHistory;
       setHistoryStale(keepHistory);
       composer?.clearActionMode();
-      pauseHistoryReads();
+      pauseHistoryReads(passiveDelivery);
       ircLookup?.pause();
       memberFrontier = "";
       if (!keepActivity) {
         activitySnapshot = null;
         if (member) member.activity = null;
         updateGoalActivity?.();
-        stop?.invalidate();
+        stop?.invalidate(true, passiveDelivery);
       }
       queueView?.clear();
       if (historyVisible) { reads.resume(); roomReads.resume(); }
@@ -6045,7 +6119,7 @@
       entries.replaceChildren();
       composer?.reconcileVisible([]);
       renderHistoryControls();
-      composer?.update();
+      composer?.update(!passiveDelivery);
       sourceWarning();
       renderedPage = false;
       for (const view of [...views.values(), allView]) Object.assign(view, {top: 0, follows: true, unread: false, anchors: []});
@@ -6057,13 +6131,26 @@
       }, retry);
       notice.firstChild.textContent = message;
     };
-    const loseHistory = (keepActivity = true) => {
+    const retryHistory = () => {
+      deliveryRefresh = null;
+      sync?.retry();
+    };
+    const scheduleDeliveryRefresh = () => {
+      // Keep the hint through SDK retries and allow one trailing refresh when
+      // a second receipt arrives after the current read has started.
+      if (deliveryRefresh && !deliveryRefresh.dispatched) return;
+      deliveryRefresh = {dispatched: false};
+      sync.scheduleRefresh(0);
+    };
+    const loseHistory = (keepActivity = true, passiveDelivery = false) => {
       // Fence the old result before updating the composer or clearing rows.
       historyLost = true;
+      // The same scope can recover before an old receipt response arrives.
+      composer?.pauseDeliveries();
       activeOffers = {};
       composer?.clearPreviews();
-      clear(keepActivity);
-      showConnectionLoss(conversationLoadFailure, () => sync?.retry());
+      clear(keepActivity, false, passiveDelivery);
+      showConnectionLoss(conversationLoadFailure, retryHistory);
     };
     const showRetirement = (message, retry = () => {}) => {
       showConnectionLoss(message, retry);
@@ -6893,7 +6980,7 @@
         selectFilter(filters[next]); filters[next].focus();
       });
     });
-    const applyPage = (result, isCurrent, kind, requestedGeneration) => {
+    const applyPage = (result, isCurrent, kind, requestedGeneration, passiveDelivery = false) => {
       if (!isCurrent()) return;
       if (retired || !currentHistoryScope()) return;
       const projection = result[protectedHistoryProjection];
@@ -7017,8 +7104,8 @@
         const activity = member ? member.activity : activitySnapshot;
         const refreshIdleTiming = !newestApplied && (member || result.status === "idle") && needsIdleActivityTiming(activity);
         newestApplied = true;
-        if (refreshIdleTiming) stop?.readAfterHistory();
-        else if (leadStatusChanged || restoredHistory) void stop?.read();
+        if (refreshIdleTiming) stop?.readAfterHistory(passiveDelivery);
+        else if (leadStatusChanged || restoredHistory) void stop?.read(false, passiveDelivery);
         const value = result[protectedSendFrontier];
         const ordinary = result[protectedOrdinarySend];
         const activityAtDispatch = result[protectedActivityRead];
@@ -7037,7 +7124,7 @@
         }
         retryKind = "";
         planView?.setOffer(result.status === "idle" && !projected && ordinary == null ? result[protectedPlanOffer] : null, result.entries);
-        composer?.update();
+        composer?.update(!passiveDelivery);
         if (!member && (reset || changed.size)) protectedSettings?.refresh();
       }
       renderHistoryControls();
@@ -7125,13 +7212,13 @@
       viewport?.pauseFollowing();
       void readEarlier(history.repairCursor ? "repair" : retryKind);
     });
-    const setComposerOffers = (offers, verified = false, read) => {
+    const setComposerOffers = (offers, verified = false, read, passiveDelivery = false) => {
       if (read !== undefined && read <= idleThroughActivityRead) return;
       const offered = value => /^[0-9a-f]{64}$/.test(value || "") ? value : "";
       const turn = /^[0-9a-f]{32}$/.test(offers?.turn || "") ? offers.turn : "";
       activeOffers = {followUp: offered(offers?.followUp), steer: turn ? offered(offers?.steer) : "", turn, read};
       if (verified || activeOffers.steer || activeOffers.followUp) composer?.observeActionOffers();
-      composer?.update();
+      composer?.update(!passiveDelivery);
     };
     const activityClient = client.activity && {...client, async activity(signal) {
       const selected = member;
@@ -7160,11 +7247,11 @@
       selected: () => member, currentScope: activeConversation, onChange: activityDisplay.render});
     stop = mountProtectedStop({page, browser, client: activityClient || client, view: composerView, display: activityDisplay,
       currentScope: activeConversation,
-      canStop: leadConversation, consume, refresh: () => sync?.retry(),
+      canStop: leadConversation, consume, refresh: retryHistory,
       setComposerOffers: composerEnabled ? setComposerOffers : null,
       activityCurrent: snapshot => member || snapshot[protectedActivityRead] > idleThroughActivityRead ||
         !["working", "goals_active"].includes(snapshot.currentState),
-      onActivity: snapshot => {
+      onActivity: (snapshot, passiveDelivery) => {
         const working = snapshot.currentState === "working" || snapshot.currentState === "goals_active";
         const previous = member ? member.activity : activitySnapshot;
         if (member) member.activity = snapshot;
@@ -7176,11 +7263,13 @@
           !(snapshot[protectedTurnCounts] === true && hasProtectedTurnCounts(snapshot));
         if (completed) {
           countRefreshPending = false;
-          sync?.scheduleRefresh(0);
+          if (passiveDelivery) scheduleDeliveryRefresh();
+          else sync?.scheduleRefresh(0);
         } else if (needsCounts && !newestRead && Date.now() - lastCountRefresh >= 2 * refreshPolicy.activityActiveMs) {
           lastCountRefresh = Date.now();
           countRefreshPending = renderedPage;
-          sync?.scheduleRefresh(0);
+          if (passiveDelivery) scheduleDeliveryRefresh();
+          else sync?.scheduleRefresh(0);
         }
         if (member) return;
         updateGoalActivity?.();
@@ -7188,14 +7277,14 @@
         if (working) {
           displayedOffer = null;
           planView?.clear();
-          composer?.update();
+          composer?.update(!passiveDelivery);
         }
-        void queueView?.read();
+        void queueView?.read(false, false, passiveDelivery);
       }});
     const refresh = (queueChanged, sent, attempt) => {
       if (queueChanged === true) queueView?.changed(sent, attempt);
       void stop?.read(true);
-      sync?.retry();
+      retryHistory();
       if (sent && attempt && !attempt.action && !attempt.plan && attempt.delivery !== "followUp") {
         sync?.scheduleRefresh(0);
       }
@@ -7256,10 +7345,12 @@
           return null;
         }
         const fence = newestFence.signal;
+        const passiveDelivery = Boolean(deliveryRefresh);
+        if (deliveryRefresh) deliveryRefresh.dispatched = true;
         const leadLanding = !member && leadLandingPending;
-        const denied = canCheckHistoryBinding() ? composer?.deniedDelivery() : null;
+        const denied = !passiveDelivery && canCheckHistoryBinding() ? composer?.deniedDelivery() : null;
         const denial = denied && denied.due <= Date.now() ? denied : null;
-        const read = {countRefresh: countRefreshPending};
+        const read = {countRefresh: countRefreshPending, deliveryRefresh};
         countRefreshPending = false;
         newestRead = read;
         let provedLeadLanding = false;
@@ -7271,7 +7362,7 @@
           const checkBinding = leadLanding || Boolean(denial);
           const pending = checkBinding ? readFreshBinding(currentRead, true).catch(() => undefined) :
             readPage(currentRead, undefined, renewDeadline);
-          if (!leadLanding) composer?.refreshDeliveries(bindingFence.signal);
+          if (!leadLanding) composer?.refreshDeliveries(bindingFence.signal, passiveDelivery);
           // Dispatch the scoped page or its required binding before optional reads.
           if (!historyDispatched) {
             historyDispatched = true;
@@ -7288,9 +7379,9 @@
             composer?.update(false);
           }
           if (sendBinding && sendBinding.scope !== scope) return {fence, denial, leadLanding, sendBinding};
-          if (leadLanding && sendBinding) composer?.refreshDeliveries(bindingFence.signal);
+          if (leadLanding && sendBinding) composer?.refreshDeliveries(bindingFence.signal, passiveDelivery);
           const result = checkBinding ? await readPage(currentRead, undefined, renewDeadline) : await pending;
-          return {result, fence, countRefresh: read.countRefresh, denial, leadLanding, sendBinding};
+          return {result, fence, ...read, denial, leadLanding, sendBinding, passiveDelivery};
         } catch (error) {
           if (fence.aborted || signal.aborted || !currentHistoryScope()) return null;
           const denied = [401, 403, 404].includes(error.status);
@@ -7298,18 +7389,18 @@
           const unavailable = error.status === 503 && !error[protectedHistoryRetry];
           const transient = historyTransportLost(error) || unavailable;
           if (transient && canCheckHistoryBinding()) {
-            holdHistoryRead();
+            holdHistoryRead(passiveDelivery);
             const proofFence = newestFence.signal;
             const binding = await readFreshBinding(AbortSignal.any([signal, proofFence]), true);
             if (proofFence.aborted || signal.aborted || !currentHistoryScope()) return null;
             if (binding?.scope === scope) throw error;
             if (binding) { retire(); return {binding}; }
             // A generic refusal does not establish continued authority.
-            loseHistory();
+            loseHistory(true, passiveDelivery);
           } else if (historyTransportLost(error)) {
-            holdHistoryRead();
+            holdHistoryRead(passiveDelivery);
           } else if (changed || denied || transient || member && !error[protectedHistoryRetry]) {
-            loseHistory(!denied);
+            loseHistory(!denied, passiveDelivery);
             // A cold History refusal clears Room rows. Recheck the visible
             // Room through its own scope and boundary on this refresh.
             if (unavailable && !error.code && (!leadLanding || provedLeadLanding) &&
@@ -7318,7 +7409,7 @@
             if (member && error[protectedHistoryRetry]) clearWorkingCaption();
             displayedOffer = null;
             planView?.clear();
-            composer?.update();
+            composer?.update(!passiveDelivery);
           }
           throw error;
         } finally {
@@ -7338,18 +7429,19 @@
         }
         if (!reply.result) return;
         try {
-          applyPage(reply.result, isCurrent, "newest");
+          applyPage(reply.result, isCurrent, "newest", undefined, reply.passiveDelivery);
           if (!reply.countRefresh) void updateRoom();
         } catch (error) {
-          loseHistory();
+          loseHistory(true, reply.passiveDelivery);
           throw error;
         }
+        if (isCurrent() && deliveryRefresh === reply.deliveryRefresh) deliveryRefresh = null;
         if (historyLost && isCurrent() && currentScope() && !retired) {
           historyLost = false;
-          composer?.update();
+          composer?.update(!reply.passiveDelivery);
           ircLookup?.refresh();
           // The sync lane may already have completed a fenced cycle internally.
-          assets.renderConnectionStatus(notice, {status: "connected"}, () => sync?.retry());
+          assets.renderConnectionStatus(notice, {status: "connected"}, retryHistory);
         }
         if (reauthorized && isCurrent() && currentHistoryScope()) {
           if (!member) {
@@ -7371,9 +7463,10 @@
           if (recovering && state.showWarning) showRetirement(conversationReconnecting, refresh);
           return;
         }
+        if (state.status === "offline") deliveryRefresh = null;
         if (historyLost) return;
         if (!historyStale && (state.status === "offline" || state.status === "reconnecting" && !state.httpStatus)) {
-          holdHistoryRead();
+          holdHistoryRead(Boolean(deliveryRefresh));
         }
         if (state.showWarning && (state.status === "offline" || state.status === "reconnecting" &&
             (historyStale || !state.httpStatus || [502, 503, 504].includes(state.httpStatus)))) {
@@ -7441,8 +7534,8 @@
           return {rows: value.entries.map(deliveryRecord), scope: value.scope,
             canWithdrawSend, selection: value.canEnqueue && canWithdrawSend ? value.selection : ""};
         },
-        async lookup(binding, id) {
-          const value = verifyInbox(binding, await deliveryClient(binding).deliveryV2(id, deliveryOptions(binding)));
+        async lookup(binding, id, signal) {
+          const value = verifyInbox(binding, await deliveryClient(binding).deliveryV2(id, deliveryOptions(binding, signal)));
           if (value.mode !== undefined && value.mode !== "send") throw new Error("Delivery mode changed");
           return deliveryRecord(value);
         },
@@ -7510,6 +7603,7 @@
         consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh, presentPending: queueView?.presentPending,
         holdPreview: () => !historyVisible || historyStale,
         selectedTarget, paintLocal: () => verifiedLanding && !historyLost && activeConversation(), deliveryAPI, deliveryAccess, deliveryDraftAccess,
+        onDeliverySent: scheduleDeliveryRefresh,
       });
     }
     const goalStepMarker = body.dataset.protectedReadSteps === "1";

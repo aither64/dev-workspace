@@ -213,7 +213,11 @@ async function checkDirectComposer(browser, baseURL, slug) {
   console.log("Mounted protected Send verified warmed assets, two tabs, command refusal, active CLI, timeout recovery, stale replies and storage refusal");
 }
 
-async function checkProtectedDurableComposer(browser, baseURL, slug) {
+async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
+  const foreground = scenario !== "durable-composer";
+  const passiveActivity = scenario.endsWith("-passive-activity");
+  const passiveRetry = scenario.endsWith("-passive-retry");
+  const historyDenial = scenario.endsWith("-history-denial");
   const url = `${baseURL}/${slug}/`;
   const scope = "e".repeat(64), inboxScope = "2".repeat(64), selection = "1".repeat(64);
   const threadId = "a".repeat(32), turnId = "b".repeat(32);
@@ -225,8 +229,13 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
   });
   const committed = new Map(), posts = [], lookups = [], drops = [], legacy = [];
   const lookupPages = [], postPages = [];
+  const newestReads = [], observedSent = Promise.withResolvers();
+  const collectionReads = [];
+  const activityReads = [];
+  let checkFailure = foreground, itemReads = 0, maxItemReads = 0, itemHold, revoked;
   const first = Promise.withResolvers(), second = Promise.withResolvers();
   let history = Promise.withResolvers(), working = false, lost = false;
+  let historyStatus = 200;
   let canEnqueue = true, sendRights = true;
   let reloadAdmissionHeld = true;
   let currentSelection = selection, selectionProbe = false, refusalVisible = false;
@@ -240,6 +249,17 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
   let fileResult = "released", fileFixture = false, fileHead, durableEnabled = true;
   const mount = async configure => {
     const context = await browser.newContext({ignoreHTTPSErrors: true});
+    if (historyDenial) await context.addInitScript(() => {
+      const fetchPage = window.fetch;
+      window.fetch = (input, options) => {
+        const hold = window.fixtureHeldReceipt;
+        if (!hold || hold.started || !String(input).endsWith(`/deliveries/${hold.id}`)) return fetchPage(input, options);
+        hold.started = true;
+        hold.signal = options.signal;
+        // Model a transport that can still deliver a response after cancellation.
+        return new Promise(resolve => { hold.release = resolve; });
+      };
+    });
     await context.route(target => target.origin === baseURL && target.pathname === `/${slug}/`, async route => {
       const response = await route.fetch();
       const body = await response.text();
@@ -247,6 +267,8 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
       const admission = canEnqueue ? ` data-delivery-selection="${currentSelection}"` : "";
       let document = durableEnabled ? body.replace(/<meta name="protected-conversation-binding"/,
         `<meta name="protected-conversation-binding" data-durable-delivery="2"${admission}`) : body;
+      if (passiveActivity) document = document.replace('<meta name="protected-conversation-binding"',
+        '<meta name="protected-conversation-binding" data-send-lookup-renewal');
       if (fileFixture && !document.includes('id="message-uploads"')) {
         document = document.replace(/<form[^>]+id="message-form"[^>]*>/, '$&<div id="message-uploads"></div>')
           .replace('<div class="composer-actions">', '$&<span id="message-upload-controls"></span>');
@@ -270,19 +292,26 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
         snapshot: {threadId: memberScope, currentState: "idle", observedAtMs: Date.now()}}]}});
     });
     await context.route("**/thread/page", async route => {
+      if (foreground) newestReads.push(Date.now());
+      const status = historyStatus;
       await history.promise;
+      if (status !== 200) return route.fulfill({status, headers: status === 503 ? {"X-Workspace-History-Retry": "1"} : {},
+        json: {code: "fixture_history_unavailable"}});
       return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
         ...(!working ? {"X-Workspace-Send-Frontier": selection} : {})}, json: {
         threadId, entries, status: working ? "active" : "idle", hasOlder: false,
       }});
     });
     await context.route("**/activity", async route => {
+      if (passiveActivity) activityReads.push(working);
       return route.fulfill({headers: working ? {"X-Workspace-Steer-Frontier": steerFrontier,
-        "X-Workspace-Queue-Frontier": queueFrontier} : {}, json: {
+        "X-Workspace-Queue-Frontier": queueFrontier, ...(passiveActivity ? {"X-Workspace-Turn-Counts": "1"} : {})} : {}, json: {
         threadId, observedAtMs: Date.now(), currentState: working ? "working" : "idle", currentTurnId: working ? turnId : "",
+        ...(passiveActivity ? {stateSinceMs: Date.now() - 100, messages: 0, toolCalls: 0} : {}),
       }});
     });
-    await context.route("**/queue", route => route.fulfill({json: []}));
+    await context.route("**/queue", route => route.fulfill({json: passiveActivity && working ?
+      [{id: "9".repeat(64), text: "Native queue fixture", editable: false}] : []}));
     await context.route(`**/uploads/s-${slug}`, route => {
       assert.equal(route.request().method(), "GET");
       assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
@@ -292,6 +321,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
       const request = route.request();
       assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
       if (request.method() === "GET") {
+        if (foreground) collectionReads.push(Date.now());
         return route.fulfill({json: {version: 2, scope: inboxScope, canEnqueue, ...(canEnqueue ? {selection: currentSelection} : {}),
           modes: sendRights ? ["send"] : [],
           entries: [...committed.values()].filter(row => row.clientUserMessageId !== acceptedWinnerID &&
@@ -347,6 +377,27 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
       assert.equal(request.method(), "GET");
       lookups.push(id);
       lookupPages.push(request.frame().page());
+      if (foreground) {
+        maxItemReads = Math.max(maxItemReads, ++itemReads);
+        try {
+          if (checkFailure) {
+            checkFailure = false;
+            return await route.fulfill({status: 503, json: {code: "delivery_unavailable"}});
+          }
+          if (id === revoked) return await route.fulfill({status: 403, json: {code: "delivery_forbidden"}});
+          if (itemHold && row?.state === "queued" && bodyMessage(id) === itemHold.message) {
+            const hold = itemHold;
+            itemHold = null;
+            hold.id = id;
+            await hold.release.promise;
+            // The browser may have already aborted this guarded read.
+            return await route.fulfill({json: row}).catch(() => {});
+          }
+          if (row?.state === "sent") observedSent.resolve(Date.now());
+          return await (row ? route.fulfill({json: row}) :
+            route.fulfill({status: 404, json: {code: "delivery_not_found"}}));
+        } finally { itemReads--; }
+      }
       if (id === selectionProbe?.id && row && !refusalVisible) {
         return route.fulfill({status: 503, json: {code: "delivery_unavailable"}});
       }
@@ -357,6 +408,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     await context.route("**/message", async route => {
       const request = route.request(), body = request.postDataJSON();
       assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+      if (foreground) legacy.push({body});
       if (body.attachmentIds?.length) {
         assert.deepEqual(body.attachmentIds, [file.id]);
         assert.equal(request.headers()["x-workspace-send-renewal"], undefined);
@@ -389,8 +441,9 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
           mode: "send", state: "queued"});
         return route.fulfill({status: 503, json: {code: "message_not_sent", notSent: true, retryable: false}});
       }
-      if (!body.retry) legacy.push({body, frontier: request.headers()["x-workspace-send-frontier"]});
-      return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId,
+      if (!body.retry && !foreground) legacy.push({body, frontier: request.headers()["x-workspace-send-frontier"]});
+      return route.fulfill({status: 202, headers: passiveActivity ? {"X-Workspace-Input-Event": "event/60/steering_added"} : {},
+        json: {clientUserMessageId: body.clientUserMessageId,
         turnId: body.delivery === "steer" ? turnId : "", steered: body.delivery === "steer"}});
     });
     await configure?.(context);
@@ -409,6 +462,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     await page.locator('[data-session-tab="codex"]').click();
   };
   let acceptedWinnerID = "";
+  const bodyMessage = id => posts.find(body => body.clientUserMessageId === id)?.message;
   const clearComposerRace = async (target, delivery) => {
     await expect.poll(() => composerRaces.at(-1)?.delivery).toBe(delivery);
     await expect(target.draft).toHaveValue(composerRace);
@@ -435,6 +489,202 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
   await checkProtectedCompletedDeliveryReturn(mount, {scope, inboxScope, selection, threadId, turnId, entries});
   let initial, returned;
   try {
+    if (foreground) {
+      first.resolve(); second.resolve(); history.resolve();
+      initial = await mount();
+      const {page, draft, send, receipts} = initial;
+      const transcript = page.locator("#transcript .message.user");
+      const local = message => receipts.filter({hasText: message});
+      const sendOnce = async message => {
+        const before = posts.length;
+        await draft.fill(message);
+        await expect(send).toBeEnabled();
+        await send.click();
+        await expect(local(message)).toHaveAttribute("data-receipt-state", "queued");
+        assert.equal(posts.length, before + 1);
+        return posts.at(-1).clientUserMessageId;
+      };
+      const markSent = (id, message, sequence) => {
+        committed.set(id, {...committed.get(id), state: "sent", receipt: {eventKind: "input_received", eventSequence: sequence, turnId}});
+        entries.push({itemId: `event/${sequence}/input_received`, kind: "userMessage", text: message});
+      };
+      const holdItem = message => {
+        const hold = {message, release: Promise.withResolvers()};
+        itemHold = hold;
+        return hold;
+      };
+      const itemCount = id => lookups.filter(value => value === id).length;
+      const hide = hidden => page.evaluate(hidden => {
+        Object.defineProperty(document, "hidden", {configurable: true, value: hidden});
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, hidden);
+      await expect(transcript).toHaveCount(1);
+      if (passiveActivity) {
+        const waiting = {id: "12345678-1234-4234-8234-123456789abc", message: "Earlier saved Steer",
+          action: "send", delivery: "steer", turn: turnId, attachmentIds: [], state: "waiting"};
+        await page.evaluate(waiting => {
+          const key = document.body.dataset.protectedDirectKey;
+          const owner = document.querySelector('meta[name="protected-conversation-binding"]').content;
+          sessionStorage.setItem(`workspace-portal.protected-direct.${key}.order`,
+            JSON.stringify({schema: 1, entries: [waiting], waitingOwners: {[waiting.id]: owner}}));
+        }, waiting);
+        await page.reload();
+        await expect(transcript).toHaveCount(1);
+        await expect(page.locator("#queue-list")).toContainText(waiting.message);
+        const activityBefore = activityReads.filter(Boolean).length;
+        // Wait outside the active throttle, ahead of the next ordinary idle poll.
+        await new Promise(resolve => setTimeout(resolve, 5_100));
+        const id = await sendOnce("Receipt before Activity");
+        working = true;
+        const activity = page.waitForResponse(async response => response.url().endsWith("/activity") && response.ok() &&
+          (await response.json()).currentState === "working", {timeout: 8_000});
+        markSent(id, "Receipt before Activity", 50);
+        await expect(transcript.getByText("Receipt before Activity", {exact: true})).toHaveCount(1);
+        assert.equal(await (await activity).finished(), null);
+        await expect(page.locator("#message-send")).toHaveText("Steer now");
+        await expect(page.locator("#queue-list")).toContainText("Native queue fixture");
+        await new Promise(resolve => setTimeout(resolve, 250));
+        assert.deepEqual(legacy, [], "receipt-triggered Activity drained unrelated saved work");
+        assert.equal(activityReads.filter(Boolean).length, activityBefore + 1);
+        await expect.poll(() => legacy.map(({body}) => body.clientUserMessageId), {timeout: 7_000}).toEqual([waiting.id]);
+        assert.deepEqual([posts.length, drops.length], [1, 0]);
+        return;
+      }
+      if (passiveRetry) {
+        const id = await sendOnce("Receipt before History retry");
+        await draft.fill("Lost before commit");
+        await send.click();
+        await expect(local("Lost before commit")).toHaveAttribute("data-receipt-state", "unconfirmed");
+        const unresolved = posts.at(-1).clientUserMessageId;
+        assert.equal(itemCount(unresolved), 0);
+        const before = newestReads.length;
+        historyStatus = 503;
+        history = Promise.withResolvers();
+        markSent(id, "Receipt before History retry", 50);
+        await expect.poll(() => newestReads.length).toBe(before + 1);
+        historyStatus = 200;
+        const retryList = page.waitForResponse(response => response.url().endsWith("/deliveries") &&
+          response.request().method() === "GET" && newestReads.length > before + 1);
+        history.resolve();
+        await expect.poll(() => newestReads.length).toBe(before + 2);
+        assert.equal(await (await retryList).finished(), null);
+        await expect(transcript.getByText("Receipt before History retry", {exact: true})).toHaveCount(1);
+        // Give the retry collection's continuation a chance to enter drain.
+        await new Promise(resolve => setTimeout(resolve, 250));
+        assert.equal(itemCount(unresolved), 0, "automatic History retry drained unresolved inbox work");
+        assert.deepEqual([posts.length, drops.length, legacy.length], [2, 0, 0]);
+        await returnToConversation(page);
+        await expect.poll(() => posts.filter(body => body.clientUserMessageId === unresolved).length).toBe(2);
+        await expect(local("Lost before commit")).toHaveAttribute("data-receipt-state", "queued");
+        assert.equal(itemCount(unresolved), 1);
+        assert.deepEqual([posts.length, drops.length, legacy.length], [3, 0, 0]);
+        return;
+      }
+      if (historyDenial) {
+        for (const lateStatus of [200, 403]) {
+          const message = `Receipt across History denial ${lateStatus}`;
+          const id = await sendOnce(message);
+          await page.evaluate(id => { window.fixtureHeldReceipt = {id}; }, id);
+          const before = newestReads.length, lists = collectionReads.length;
+          historyStatus = 403;
+          history = Promise.withResolvers();
+          await returnToConversation(page);
+          await expect.poll(() => newestReads.length).toBe(before + 1);
+          await expect.poll(() => collectionReads.length).toBe(lists + 1);
+          await expect.poll(() => page.evaluate(() => window.fixtureHeldReceipt.started)).toBe(true);
+          historyStatus = 200;
+          history.resolve();
+          await expect(page.locator("#conversation-connection")).toBeVisible();
+          assert.equal(await page.evaluate(() => window.fixtureHeldReceipt.signal.aborted), true,
+            "History denial left the in-flight receipt request alive");
+          await expect.poll(() => newestReads.length).toBe(before + 2);
+          await expect(transcript).toHaveCount(1);
+          await expect(local(message)).toHaveAttribute("data-receipt-state", "queued");
+          const row = {...committed.get(id), state: "sent", receipt: {eventKind: "input_received", eventSequence: 60, turnId}};
+          await page.evaluate(async ({row, lateStatus}) => {
+            window.fixtureHeldReceipt.release(Response.json(lateStatus === 200 ? row : {code: "delivery_forbidden"}, {status: lateStatus}));
+            // Wait for the app's fetch, decoder and promise continuation.
+            await new Promise(resolve => setTimeout(resolve, 0));
+          }, {row, lateStatus});
+          await expect(local(message)).toHaveAttribute("data-receipt-state", "queued");
+          assert.equal(newestReads.length, before + 2, "stale item reply woke Newest");
+          assert.deepEqual([posts.length, drops.length, legacy.length], [lateStatus === 200 ? 1 : 2, 0, 0]);
+          committed.set(id, {...committed.get(id), state: "not_sent"});
+          await returnToConversation(page);
+          await expect(local(message)).toHaveAttribute("data-receipt-state", "not_sent");
+        }
+        return;
+      }
+      const newestBefore = newestReads.length;
+      const id = await sendOnce("Foreground durable input");
+      const queuedAt = Date.now();
+      await new Promise(resolve => setTimeout(resolve, 11_000));
+      assert.equal(newestReads.length, newestBefore, "the queued receipt alone does not wake Newest");
+      assert.equal(posts.length, 1);
+      markSent(id, "Foreground durable input", 50);
+      await expect.poll(() => newestReads.length, {timeout: 8_000, message: "sent item wakes Newest ahead of the watchdog"})
+        .toBe(newestBefore + 1);
+      const seen = await observedSent.promise;
+      await expect(transcript.getByText("Foreground durable input", {exact: true})).toHaveCount(1);
+      await expect(receipts).toHaveCount(0);
+      assert(lookups.length >= 2 && lookups.every(value => value === id));
+      assert.equal(maxItemReads, 1);
+      assert.deepEqual([posts.length, drops.length, legacy.length], [1, 0, 0]);
+      console.log(JSON.stringify({queuedToSentObservationMs: seen - queuedAt,
+        sentObservationToNewestMs: newestReads.at(-1) - seen, lookups: lookups.length, maxItemReads, posts: posts.length}));
+
+      const settledChecks = itemCount(id);
+      const old = holdItem("Older local Send");
+      const older = await sendOnce(old.message);
+      try {
+        await expect.poll(() => old.id).toBe(older);
+        const follower = await sendOnce("Waiting follower");
+        assert.equal(lookups.at(-1), older, "only the oldest acknowledged Send is checked");
+        assert.equal(itemCount(follower), 0);
+        const waiting = holdItem("Waiting follower");
+        try {
+          await local(old.message).getByRole("button", {name: "Drop message", exact: true}).click();
+          await expect.poll(() => drops).toEqual([older]);
+          // The retained fixture loses the second POST's Drop response.
+          // A normal collection is the authority for the committed withdrawal.
+          old.release.resolve();
+          await returnToConversation(page);
+          await expect(local(old.message)).toHaveAttribute("data-receipt-state", "withdrawn");
+          await expect.poll(() => waiting.id).toBe(follower);
+
+          await hide(true);
+          const stoppedChecks = itemCount(follower);
+          await new Promise(resolve => setTimeout(resolve, 1_200));
+          assert.equal(itemCount(follower), stoppedChecks, "background receipt check survived leaving the conversation");
+          markSent(follower, waiting.message, 51);
+          const before = newestReads.length, lists = collectionReads.length;
+          history = Promise.withResolvers();
+          await hide(false);
+          await expect.poll(() => newestReads.length).toBe(before + 1);
+          await expect.poll(() => collectionReads.length).toBe(lists + 1);
+          await expect(local(waiting.message)).toHaveAttribute("data-receipt-state", "sent");
+          waiting.release.resolve(); // Return the older queued reply after the newer list.
+          assert.equal(newestReads.length, before + 1, "the sent hint did not interrupt the held Newest");
+          await expect(local(waiting.message)).toHaveAttribute("data-receipt-state", "sent");
+          history.resolve();
+          await expect(transcript.getByText(waiting.message, {exact: true})).toHaveCount(1);
+          await expect(local(waiting.message)).toHaveCount(0);
+          await expect.poll(() => newestReads.length).toBe(before + 2);
+          assert.equal(itemCount(follower), stoppedChecks);
+        } finally { waiting.release.resolve(); }
+      } finally { old.release.resolve(); }
+
+      revoked = await sendOnce("Revoked foreground check");
+      const beforeRevoke = newestReads.length;
+      await expect(local("Revoked foreground check")).toHaveCount(0);
+      assert.equal(itemCount(revoked), 1);
+      await new Promise(resolve => setTimeout(resolve, 1_200));
+      assert.equal(itemCount(revoked), 1);
+      assert.equal(itemCount(id), settledChecks, "a settled Send was polled again");
+      assert.equal(newestReads.length, beforeRevoke, "a denial does not wake Newest");
+      assert.deepEqual([posts.length, drops.length, legacy.length], [4, 1, 0]);
+      return;
+    }
     initial = await mount();
     await initial.draft.fill(message);
     await expect(initial.send).toBeEnabled();
@@ -487,7 +737,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug) {
     await returned.page.evaluate(() => window.dispatchEvent(new Event("online")));
     await expect.poll(() => posts.length, {timeout: 12_000}).toBe(5);
     assert.deepEqual(posts[4], posts[3], "automatic recovery uses the identical private request and UUID");
-    assert.deepEqual(lookups, [posts[3].clientUserMessageId]);
+    assert.deepEqual(lookups.filter((_, index) => lookupPages[index] === returned.page), [posts[3].clientUserMessageId]);
     assert.equal(legacy.length, 0);
     await expect.poll(atBottom).toBe(true);
 
@@ -7743,8 +7993,8 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
         process.argv[4] === "tabs-member-return-hold");
       return;
     }
-    if (protectedSlug && process.argv[4] === "durable-composer") {
-      await checkProtectedDurableComposer(browser, baseURL, protectedSlug);
+    if (protectedSlug && process.argv[4]?.startsWith("durable-composer")) {
+      await checkProtectedDurableComposer(browser, baseURL, protectedSlug, process.argv[4]);
       return;
     }
     if (protectedSlug && process.argv[4] === "composer") {

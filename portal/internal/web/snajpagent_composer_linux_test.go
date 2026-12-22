@@ -254,7 +254,9 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	}
 	for _, scenario := range []string{
 		"normal-return-link", "normal-return-back", "normal-return-copy",
-		"composer", "durable-composer", "public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "automatic-send", "member",
+		"composer", "durable-composer", "durable-composer-foreground",
+		"durable-composer-passive-activity", "durable-composer-passive-retry", "durable-composer-history-denial",
+		"public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "automatic-send", "member",
 		"member-irc", "irc-lookup", "member-direct", "member-caption", "tabs", "tabs-history-hold", "tabs-member-return-hold", "read-steps", "whole-fork", "peer-status",
 		"automatic-send-manual-first", "automatic-send-retained-steer",
 		"automatic-send-denied-401", "automatic-send-denied-403", "automatic-send-denied-404", "automatic-send-denied-owner",
@@ -304,7 +306,8 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 		enableSnajpagentSendLookupRenewal(f, true)
 	}
 	portal := f.server.Handler()
-	if scenario == "durable-composer" {
+	durableComposer := strings.HasPrefix(scenario, "durable-composer")
+	if durableComposer {
 		sdk := httptest.NewRecorder()
 		portal.ServeHTTP(sdk, httptest.NewRequest(http.MethodGet, "/codex/assets/conversation.js", nil))
 		if sdk.Code != http.StatusOK {
@@ -317,7 +320,6 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	memberLead := strings.HasPrefix(scenario, "automatic-send-member-lead")
 	queueReturn := scenario == "layout-queue-return"
 	offerOrder := scenario == "layout-composer-offer-order"
-	durableComposer := scenario == "durable-composer"
 	roomTabs := scenario == "tabs" || scenario == "tabs-history-hold" || scenario == "tabs-member-return-hold" || scenario == "read-steps"
 	foregroundLayout := strings.HasPrefix(scenario, "layout-browser-return")
 	steadyTranscript := strings.HasPrefix(scenario, "steady-transcript-")
