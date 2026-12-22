@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -730,11 +731,10 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 	}
 	f := newProtectedHistoryFixtureWithPeer(t, false, false, true, peer, gateway...)
 	allow := func(ctx context.Context) error { return ctx.Err() }
-	f.openMounted(t, allow, allow)
 	operator := true
 	var write atomic.Bool
 	write.Store(true)
-	f.server.config.SnajpagentNew = &SnajpagentNewServices{
+	installed := &SnajpagentNewServices{
 		GatewayTurns: GatewayTurnsWrite, ManagedSessionV1: true,
 		CheckGoalPolicy: allow, CheckGoalField: allow,
 		CheckOperator: func(ctx context.Context) error {
@@ -753,15 +753,38 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 	writerApp := f.config.PackageRoot
 	if pairedApp != "" {
 		writerApp = pairedApp
-		installed := f.server.config.SnajpagentNew
 		pair := &SnajpagentPairedWriter{PackageRoot: pairedApp, Check: allow}
 		if retainedFull {
 			installed.RetainedPairedWriter = pair
 			installed.CheckTeam, installed.CheckNativeTeam, installed.CheckNativeTeamGoals = allow, allow, allow
-			f.server.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
 		} else {
 			installed.PairedWriter = pair
 		}
+	}
+	if retainedFull {
+		f.server.Close()
+		config := f.config
+		fixture := config.SnajpagentHistory
+		config.SnajpagentHistory, config.SnajpagentNew = nil, installed
+		installed.HostStateRoot = fixture.HostStateRoot
+		installed.HostHelper = "/nix/store/" + strings.Repeat("a", 32) + "-fixture/bin/workspace-snajpagent-host"
+		installed.GatewayProvider, installed.CheckHistoryPair = gateway[0], allow
+		installed.CheckAuthority = allow
+		config.CheckSnajpagentColdAdmission = func(ctx context.Context, _ *os.File) error { return ctx.Err() }
+		server, err := New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(server.Close)
+		if !server.snajpagentProtectedPaging() {
+			t.Fatal("installed protected paging is unavailable")
+		}
+		server.snajpagentHistory.services.protected.host = f.host
+		server.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
+		f.server = server
+	} else {
+		f.openMounted(t, allow, allow)
+		f.server.config.SnajpagentNew = installed
 	}
 	var browserScope string
 	if retainedFull {
@@ -984,7 +1007,7 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 			installed.SupportsHistoryGoalField = services.readStepReader
 			services.paging, services.turns = true, true
 			revision = 8
-			runtime.services.observeOwner = func(ctx context.Context, _, _ string, got ownerlaunch.Owner) (sessionview.State, error) {
+			observe := func(ctx context.Context, _, _ string, got ownerlaunch.Owner) (sessionview.State, error) {
 				if got != peer.owner {
 					return sessionview.State{}, sessionlaunch.ErrHeld
 				}
@@ -998,8 +1021,11 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 			ids := []string{goalID, strings.Repeat("2", 32)}
 			fields := []string{"objective", "blocker", "wait_for"}
 			literal := strings.Repeat("fixture private field ", 1024)
-			for _, phase := range []string{"direct", "field denied", "withdrawn", "crossed token"} {
+			for _, phase := range []string{"owner refused", "direct", "field denied", "withdrawn", "crossed token"} {
 				t.Run(phase, func(t *testing.T) {
+					if phase != "owner refused" {
+						runtime.services.observeOwner = observe
+					}
 					withdrawn := phase == "field denied"
 					installed.CheckGoalField = func(ctx context.Context) error {
 						if withdrawn {
@@ -1060,6 +1086,12 @@ func testSnajpagentMountedGoals(t *testing.T, pairedApp string, retainedFull boo
 					}
 					awaitInitialInputPeer(t, done)
 					switch phase {
+					case "owner refused":
+						// The installed observer must reject the fixture's synthetic boot identity.
+						if aborted || w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "goal_unavailable") ||
+							strings.Contains(w.Body.String(), literal) {
+							t.Fatalf("typed owner refusal: code=%d, aborted=%t, bytes=%d", w.Code, aborted, w.Body.Len())
+						}
 					case "field denied":
 						if aborted || w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "goal_field_denied") ||
 							strings.Contains(w.Body.String(), literal) {
