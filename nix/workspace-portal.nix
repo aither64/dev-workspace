@@ -59,6 +59,11 @@
 let
   previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
   servingReader = if portalServing == null then null else portalServing.historyReader or null;
+  retainedReaderProof = {
+    revision = "1b467cd44f00581d993615a720e6689496513af6";
+    sha256 = "8948338875ff0822333c65b1e61a1d9f5ff79a45e07c395505e9f49ef02cd31f";
+  };
+  qualifiedRetainedReader = servingReader != null && servingReader.revision == retainedReaderProof.revision;
   # A serving artifact cannot become the workspace runtime. Its instance unit
   # and launcher bind the reviewed frontend to one existing runtime closure.
   servingDeclaration =
@@ -97,10 +102,13 @@ let
         && toString previousPrimary != toString paired
         && toString previousPrimary != toString portalServing.runtimePackage
       ))
+      && (!qualifiedRetainedReader || (!ownWriter && (reader.nativePlain or false) == true))
       && (reader == null || (
         (builtins.attrNames reader == [ "package" "revision" ]
-          || (builtins.attrNames reader == [ "nativePlain" "package" "revision" ]
-            && reader.nativePlain == true && paired != null && (primary != null || previousPrimary != null)))
+          || (builtins.attrNames (builtins.removeAttrs reader (lib.optionals qualifiedRetainedReader [ "readSteps" "sessionTiming" ]))
+              == [ "nativePlain" "package" "revision" ]
+            && reader.nativePlain == true && paired != null && (primary != null || previousPrimary != null)
+            && builtins.isBool (reader.readSteps or false) && builtins.isBool (reader.sessionTiming or false)))
         && lib.isDerivation reader.package
         && builtins.match "[0-9a-f]{40}" reader.revision != null
         && (reader.package.sourceRevision or null) == reader.revision
@@ -657,7 +665,7 @@ buildGoModule ({
   subPackages = [ "cmd/workspace-portal" ];
   ldflags = lib.optionals (servingReader != null && (servingReader.nativePlain or false)) (
     [ "-X main.portalServingNativePlainReader=${servingReader.package}/bin/snajpagent" ]
-    ++ lib.optional (builtins.elem servingReader.revision [
+    ++ lib.optional (qualifiedRetainedReader || builtins.elem servingReader.revision [
       "77aeeb1c2f897df9fc4db22b975c969cb9f12ed8"
       "9c1ff32e7a488f4999b8d1265e05644bd9fc48fd"
       "a44e89b4c489a7cb8c06f9414b3d376988ee9357"
@@ -665,13 +673,19 @@ buildGoModule ({
       "0e56d97ba9265b8e692bd1457b0891eaf182f58c"
       "fce8cadf93f0a74239ece1b052fae2e66fbee8b4"
     ]) "-X main.portalServingTimerDueReader=${servingReader.package}/bin/snajpagent"
-    ++ lib.optional (builtins.elem servingReader.revision [
+    ++ lib.optional (qualifiedRetainedReader || builtins.elem servingReader.revision [
       "9c1ff32e7a488f4999b8d1265e05644bd9fc48fd"
       "a44e89b4c489a7cb8c06f9414b3d376988ee9357"
       "6969ef8c53016e900831a78876b18b34a4470688"
       "0e56d97ba9265b8e692bd1457b0891eaf182f58c"
       "fce8cadf93f0a74239ece1b052fae2e66fbee8b4"
     ]) "-X main.portalServingGoalFieldReader=${servingReader.package}/bin/snajpagent"
+  ) ++ lib.optionals qualifiedRetainedReader (
+    [ "-X main.portalServingRetainedReaderSHA256=${retainedReaderProof.sha256}" ]
+    ++ lib.optional (servingReader.readSteps or false)
+      "-X main.portalServingReadStepsReader=${servingReader.package}/bin/snajpagent"
+    ++ lib.optional (servingReader.sessionTiming or false)
+      "-X main.portalServingSessionTimingReader=${servingReader.package}/bin/snajpagent"
   );
   nativeBuildInputs = [ makeWrapper ];
 
@@ -1278,6 +1292,10 @@ buildGoModule ({
           echo 'portal serving requires a passive reader distinct from the original native writer' >&2
           exit 1
         fi
+      ''}
+      ${lib.optionalString qualifiedRetainedReader ''
+        printf '%s  %s\n' '${retainedReaderProof.sha256}' '${servingReader.package}/bin/snajpagent' | \
+          ${coreutils}/bin/sha256sum --check
       ''}
       ${lib.optionalString (previousPrimary != null) ''
         ${jq}/bin/jq -e --slurpfile serving ${servingDeclaration} '

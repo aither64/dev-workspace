@@ -378,6 +378,92 @@ func TestPortalServingReadStepsRequiresExactPairedReader(t *testing.T) {
 	}
 }
 
+func TestPortalServingRetainedReaderQualification(t *testing.T) {
+	previousSHA := portalServingRetainedReaderSHA256
+	previousSteps, previousTiming := portalServingReadStepsReader, portalServingSessionTimingReader
+	t.Cleanup(func() {
+		portalServingRetainedReaderSHA256 = previousSHA
+		portalServingReadStepsReader, portalServingSessionTimingReader = previousSteps, previousTiming
+	})
+	const incumbent = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562"
+	selection := portalServingSelection{
+		reader: "/original/bin/snajpagent", pairedReader: "/retained/bin/snajpagent", pairedWriter: "/original-b/bin/snajpagent",
+	}
+	for _, tc := range []struct {
+		name, expectedSHA, steps, timing, actualSHA string
+		wrongWriter, wantError                      bool
+	}{
+		{name: "legacy"},
+		{name: "steps", expectedSHA: "retained", actualSHA: "retained", steps: selection.pairedReader},
+		{name: "timing", expectedSHA: "retained", actualSHA: "retained", timing: selection.pairedReader},
+		{name: "both", expectedSHA: "retained", actualSHA: "retained", steps: selection.pairedReader, timing: selection.pairedReader},
+		{name: "unmeasured", steps: selection.pairedReader, wantError: true},
+		{name: "wrong ELF", expectedSHA: "retained", actualSHA: "foreign", wantError: true},
+		{name: "wrong B writer", expectedSHA: "retained", actualSHA: "retained", wrongWriter: true, wantError: true},
+		{name: "crossed flags", expectedSHA: "retained", actualSHA: "retained", timing: selection.reader, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			portalServingRetainedReaderSHA256 = tc.expectedSHA
+			portalServingReadStepsReader, portalServingSessionTimingReader = tc.steps, tc.timing
+			err := selection.checkRetainedHistoryReader(func(path string) string {
+				switch path {
+				case selection.pairedReader:
+					return tc.actualSHA
+				case selection.pairedWriter:
+					if tc.wrongWriter {
+						return "foreign"
+					}
+					return incumbent
+				default:
+					t.Fatalf("digest requested for the wrong executable: %s", path)
+					return ""
+				}
+			})
+			if tc.wantError && !errors.Is(err, errPortalServingSelection) || !tc.wantError && err != nil {
+				t.Fatalf("retained reader qualification = %v, want refusal %t", err, tc.wantError)
+			}
+			if !tc.wantError && (selection.supportsHistoryReadSteps(selection.pairedReader) != (tc.steps != "") ||
+				selection.supportsHistorySessionTiming(selection.pairedReader) != (tc.timing != "")) {
+				t.Fatal("retained capability selection did not match opt-ins")
+			}
+		})
+	}
+}
+
+func TestPortalServingRetainedFailedDirectWriterLink(t *testing.T) {
+	root := t.TempDir()
+	selection := portalServingSelection{packageRoot: filepath.Join(root, "b-app"), pairedReader: "/retained/bin/snajpagent"}
+	paths := make(map[string]string)
+	for _, cohort := range []string{"a", "b", "d", "h", "foreign"} {
+		native := filepath.Join(root, cohort+"-native")
+		if cohort == "foreign" {
+			native = selection.pairedWriter
+		} else if err := os.WriteFile(native, nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if cohort == "b" {
+			selection.pairedWriter = native
+		}
+		link := filepath.Join(root, cohort+"-app", "bin", "snajpagent")
+		if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(native, link); err != nil {
+			t.Fatal(err)
+		}
+		paths[cohort] = link
+	}
+	if !selection.supportsRetainedFailedDirect(selection.pairedWriter, selection.pairedReader) ||
+		selection.supportsRetainedFailedDirect(paths["b"], "/old/bin/snajpagent") {
+		t.Fatal("legacy proof did not require the exact writer and reader")
+	}
+	for cohort, link := range paths {
+		if selection.supportsRetainedFailedDirect(link, selection.pairedReader) != (cohort == "b") {
+			t.Fatalf("wrong legacy proof admission for cohort %s", cohort)
+		}
+	}
+}
+
 func TestPortalServingPairedIntakeRequiresReadyPair(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "fixture.lock")

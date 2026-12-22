@@ -120,6 +120,11 @@ selection changes.
 
 ## Qualified read steps
 
+The serving package binds `historyReader.readSteps` and
+`historyReader.sessionTiming` independently to the qualified retained
+reader's installed path and measured executable. Each defaults to off.
+An old document continues to request one-shot reads.
+
 An opted-in protected read can advance without producing a page. A qualified
 public display sends `read_steps:1` in setup and requires the same readiness
 echo. Strict reads retain their existing progress frame and request shape.

@@ -20,6 +20,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Qualified viewer builds bind the retained passive reader's measured ELF.
+var portalServingRetainedReaderSHA256 string
+
 type portalServingDeclaration struct {
 	Schema                 int    `json:"schema"`
 	WorkspaceName          string `json:"workspaceName"`
@@ -130,7 +133,25 @@ func readPortalServingPair(options serveOptions, allowServeOnly bool) (*portalSe
 		}
 		selection.previousPrimaryWriter = previous
 	}
+	if err := selection.checkRetainedHistoryReader(snajpagentDirectWriterDigest); err != nil {
+		return nil, err
+	}
 	return selection, nil
+}
+
+func (s *portalServingSelection) checkRetainedHistoryReader(digest func(string) string) error {
+	const incumbent = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562" // f8710c27
+	steps, timing := portalServingReadStepsReader != "", portalServingSessionTimingReader != ""
+	if portalServingRetainedReaderSHA256 == "" && !steps && !timing {
+		return nil
+	}
+	reader := s.pairedReader
+	if reader == "" || reader == s.reader || portalServingRetainedReaderSHA256 == "" ||
+		steps && !s.supportsHistoryReadSteps(reader) || timing && !s.supportsHistorySessionTiming(reader) ||
+		digest(reader) != portalServingRetainedReaderSHA256 || s.pairedWriter == "" || digest(s.pairedWriter) != incumbent {
+		return errPortalServingSelection
+	}
+	return nil
 }
 
 // A serving executable can declare the incumbent that owns the installed

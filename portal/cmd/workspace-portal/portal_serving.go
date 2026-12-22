@@ -85,6 +85,17 @@ func (s *portalServingSelection) openHistoryReader(ctx context.Context, writer s
 	return s.reader, nil
 }
 
+// A retained proof only applies to the measured B writer and retained reader.
+// The receipt pin may carry B's package-local writer link.
+func (s *portalServingSelection) supportsRetainedFailedDirect(writer, reader string) bool {
+	if reader == "" || reader != s.pairedReader || s.pairedWriter == "" {
+		return false
+	}
+	actual, err := filepath.EvalSymlinks(writer)
+	return err == nil && actual == s.pairedWriter &&
+		(writer == actual || writer == filepath.Join(s.packageRoot, "bin", "snajpagent"))
+}
+
 // History Activity is qualified with the paired reader in the serving release.
 // A continues to use its separately retained reader and protocol.
 func (s *portalServingSelection) supportsHistoryActivity(reader string) bool {

@@ -56,6 +56,10 @@ func (s *Server) proveSnajpagentPublicIdleCut(ctx context.Context, grant *snajpa
 	if err != nil || reader == "" {
 		return sessionlaunch.ErrHeld
 	}
+	if input != nil && installed.SupportsRetainedFailedDirect != nil &&
+		!installed.SupportsRetainedFailedDirect(executable, reader) {
+		return sessionlaunch.ErrHeld
+	}
 	selected := grant.publicReader.Load()
 	if selected == snajpagentStrictHistorySelection {
 		selected = nil

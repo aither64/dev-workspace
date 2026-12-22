@@ -1102,6 +1102,9 @@ func serve(args []string) error {
 		}
 		if selection.reader != "" {
 			snajpagentNew.OpenHistoryReader = selection.openHistoryReader
+			if portalServingRetainedReaderSHA256 != "" {
+				snajpagentNew.SupportsRetainedFailedDirect = selection.supportsRetainedFailedDirect
+			}
 			snajpagentNew.SupportsHistoryActivity = selection.supportsHistoryActivity
 			snajpagentNew.SupportsHistoryTimerDue = selection.supportsHistoryTimerDue
 			if selection.supportsHistoryGoalField(selection.pairedReader) {

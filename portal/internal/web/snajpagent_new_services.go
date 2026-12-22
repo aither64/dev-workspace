@@ -62,6 +62,8 @@ type SnajpagentNewServices struct {
 	// OpenHistoryReader qualifies a passive display helper for the proved writer.
 	// A nil callback keeps the original reader and grants no live display mode.
 	OpenHistoryReader func(context.Context, string) (string, error)
+	// SupportsRetainedFailedDirect restricts the qualified viewer's private B proof.
+	SupportsRetainedFailedDirect func(writer, reader string) bool
 	// SupportsHistoryActivity applies only to the already qualified reader path.
 	SupportsHistoryActivity func(string) bool
 	// SupportsHistoryReadSteps binds the measured passive reader of the matched app.
