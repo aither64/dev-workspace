@@ -168,16 +168,22 @@ func (s *Server) startRecovery() {
 		ctx := s.operationContext
 		backoff := make(map[string]time.Time)
 		slots := make(chan struct{}, 2)
+		boot := s.snajpagentRecoveryBoot()
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
-			summaries, listErr := session.List(s.config.Workspace)
+			summaries, managed, listErr := session.Discover(s.config.Workspace)
 			if listErr != nil {
 				s.config.Logger.Printf("list sessions for runtime recovery: %v", listErr)
 			}
 			for _, summary := range summaries {
 				if s.recoverRuntimeSession(ctx, summary, backoff[summary.Slug], slots) {
 					backoff[summary.Slug] = time.Now().Add(30 * time.Second)
+				}
+			}
+			for _, slug := range managed {
+				if s.recoverSnajpagentRuntimeSession(ctx, slug, boot, backoff[slug], slots) {
+					backoff[slug] = time.Now().Add(30 * time.Second)
 				}
 			}
 			select {

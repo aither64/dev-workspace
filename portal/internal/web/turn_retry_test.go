@@ -13,6 +13,7 @@ import (
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/codex-web/conversation"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/turnretry"
 )
 
@@ -39,6 +40,37 @@ func (c *retryHTTPClient) RetryScope(context.Context, string) (turnretry.Scope, 
 	return c.scope, nil
 }
 func (c *retryHTTPClient) RetryBackend() turnretry.Backend { return c.backend }
+
+func TestTurnRetryManagedSnajpagentIsIneligible(t *testing.T) {
+	s := newTestServer(t)
+	const ordinary = "2026-12-11-ordinary"
+	prepareInteractiveConversation(t, s, ordinary)
+	const slug = "2026-12-11-managed"
+	dir := filepath.Join(s.config.Workspace, "work", slug)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := "schema: 8\nslug: " + slug + "\nbackend:\n  kind: snajpagent\n  contract: 1\n  session_incarnation: " +
+		strings.Repeat("a", 64) + "\ncreation:\n  state: ready\n  goal_sha256: " + planDigest("fixture input") +
+		"\n  initial_goal_sent: true\nrepositories: []\nartifacts: []\n"
+	if err := os.WriteFile(filepath.Join(dir, session.ManifestName), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeWebTrackingFiles(t, dir, "active")
+	sessions, err := session.List(s.config.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 1 || sessions[0].Slug != ordinary ||
+		session.RequireRetainedReady(&sessions[0], s.config.CodexSocket) != nil {
+		t.Fatalf("unexpected ordinary retry candidates: %+v", sessions)
+	}
+	managed, err := session.FindSnajpagentTracking(s.config.Workspace, slug)
+	if err != nil || managed.Creation.State != "ready" ||
+		session.RequireRetainedReady(managed, s.config.CodexSocket) == nil {
+		t.Fatalf("valid managed session entered the Codex retry scope: %v", err)
+	}
+}
 
 func TestTurnRetryWorkersReserveEachConversationUntilCompletion(t *testing.T) {
 	queue := retryJobs{jobs: make(chan string, 2), active: make(map[string]bool)}

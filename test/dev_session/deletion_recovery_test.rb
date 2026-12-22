@@ -831,6 +831,136 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_remove_after_a_completed_prefix_neighbor
+    with_workspace do |workspace|
+      slug = '2026-06-06-prefix'
+      neighbor = "#{slug}-neighbor"
+      runner = runner_for(workspace)
+      runner.ensure_tracking_files(neighbor)
+      runner.delete(neighbor, as_is: true, force: false, operation_id: 'a' * 64)
+      recovery = removal_recovery(workspace, neighbor)
+      marker = File.join(recovery, 'recovery.json')
+      tracking = File.join(recovery, 'work')
+      original_marker = File.binread(marker)
+      original_tracking_inode = File.lstat(tracking).ino
+
+      runner.ensure_tracking_files(slug)
+      runner.delete(slug, as_is: true, force: false, operation_id: 'b' * 64)
+
+      assert_equal(Digest::SHA256.hexdigest('b' * 64), runner.send(:completed_removal_history, slug))
+      assert_equal(Digest::SHA256.hexdigest('a' * 64), runner.send(:completed_removal_history, neighbor))
+      assert_equal(original_marker, File.binread(marker))
+      assert_equal(original_tracking_inode, File.lstat(tracking).ino)
+      refute(File.exist?(File.join(workspace, 'work', slug)))
+    end
+  end
+
+  def test_original_marker_only_removal_retries_alongside_a_completed_prefix_neighbor
+    with_workspace do |workspace|
+      slug = '2026-06-06-prefix'
+      neighbor = "#{slug}-neighbor"
+      runner = runner_for(workspace)
+      runner.ensure_tracking_files(neighbor)
+      runner.delete(neighbor, as_is: true, force: false, operation_id: 'a' * 64)
+      neighbor_recovery = removal_recovery(workspace, neighbor)
+      neighbor_marker = File.join(neighbor_recovery, 'recovery.json')
+      neighbor_bytes = File.binread(neighbor_marker)
+
+      runner.ensure_tracking_files(slug)
+      runner.define_singleton_method(:write_removal_journal!) do |*, **|
+        raise DevSession::Error, 'interrupted before deletion journal'
+      end
+      original_id = 'b' * 64
+      error = assert_raises(DevSession::Error) do
+        runner.delete(slug, as_is: true, force: false, operation_id: original_id)
+      end
+      assert_includes(error.message, 'interrupted before deletion journal')
+      root = File.dirname(neighbor_recovery)
+      recovery = File.join(root, (Dir.children(root) - [File.basename(neighbor_recovery)]).fetch(0))
+      marker = File.join(recovery, 'recovery.json')
+      assert_equal(['prepared', 'prepared', original_id], JSON.parse(File.binread(marker)).values_at('state', 'phase', 'operation_id'))
+      journal = runner.send(:lifecycle_journal_file, slug, 'delete')
+      refute(File.exist?(journal))
+
+      retry_runner = runner_for(workspace)
+      %i[archive revive].each do |operation|
+        error = assert_raises(DevSession::Error) { retry_runner.public_send(operation, slug, as_is: true) }
+        assert_includes(error.message, 'an accepted removal reserves this session')
+      end
+      wrong = assert_raises(DevSession::Error) do
+        retry_runner.delete(slug, as_is: true, force: false, operation_id: 'c' * 64)
+      end
+      assert_includes(wrong.message, 'accepted lifecycle owner identity changed')
+      retry_runner.delete(slug, as_is: true, force: false, operation_id: original_id)
+
+      assert_equal(['removed', 'removed', original_id], JSON.parse(File.binread(marker)).values_at('state', 'phase', 'operation_id'))
+      assert_equal(neighbor_bytes, File.binread(neighbor_marker))
+      assert_equal(2, Dir.children(root).length)
+      refute(File.exist?(journal))
+    end
+  end
+
+  def test_remove_holds_unproved_prefix_neighbors_before_effects
+    %i[pending malformed duplicate misnamed invalid_stamp invalid_time invalid_capture invalid_pi conflict missing_tracking].each do |fault|
+      with_workspace do |workspace|
+        slug = '2026-06-06-prefix'
+        neighbor = "#{slug}-neighbor"
+        runner = runner_for(workspace)
+        runner.ensure_tracking_files(neighbor)
+        runner.delete(neighbor, as_is: true, force: false, operation_id: 'a' * 64)
+        recovery = removal_recovery(workspace, neighbor)
+        root = File.dirname(recovery)
+        marker = File.join(recovery, 'recovery.json')
+        record = JSON.parse(File.binread(marker))
+        case fault
+        when :malformed
+          File.write(marker, '{')
+        when :duplicate
+          copy = recovery.sub(/-\d+\z/, "-#{Process.pid + 1}")
+          FileUtils.cp_r(recovery, copy)
+          File.write(File.join(copy, 'recovery.json'), JSON.generate(record.merge('recovery' => copy)))
+        when :misnamed, :invalid_stamp
+          basename = if fault == :misnamed
+                       File.basename(recovery).sub(/-\d+\z/, '-0')
+                     else
+                       File.basename(recovery).sub(/\A\d{8}/, '20260231')
+                     end
+          moved = File.join(root, basename)
+          File.rename(recovery, moved)
+          File.write(File.join(moved, 'recovery.json'), JSON.generate(record.merge('recovery' => moved)))
+        when :conflict
+          journal = runner.send(:lifecycle_journal_file, neighbor, 'delete')
+          File.write(journal, JSON.generate(record.reject { |key, _| key == 'removed_at' }), perm: 0o600)
+        when :missing_tracking
+          File.rename(File.join(recovery, 'work'), File.join(recovery, 'displaced'))
+        else
+          case fault
+          when :pending
+            record.update('state' => 'prepared', 'phase' => 'prepared')
+            record.delete('removed_at')
+          when :invalid_time
+            record['removed_at'] = '2026-02-31T12:00:00Z'
+          when :invalid_capture
+            record['codex_targets'] = {'schema' => 0}
+          when :invalid_pi
+            record.update('schema' => 2, 'pi' => {'terminal' => true})
+          end
+          File.write(marker, JSON.generate(record))
+        end
+
+        runner.ensure_tracking_files(slug)
+        tracking = File.join(workspace, 'work', slug)
+        original_inode = File.lstat(tracking).ino
+        original_candidates = Dir.children(root).sort
+        runner.define_singleton_method(:quiesce_native_client!) { |*| raise 'unproved removal reached runtime effects' }
+        assert_raises(DevSession::Error, fault.to_s) { runner.delete(slug, as_is: true, force: false) }
+        assert_equal(original_inode, File.lstat(tracking).ino, fault)
+        assert_equal(original_candidates, Dir.children(root).sort, fault)
+        refute(File.exist?(runner.send(:lifecycle_journal_file, slug, 'delete')), fault)
+      end
+    end
+  end
+
   def test_archive_journal_is_bound_to_the_portal_operation_identity
     with_workspace do |workspace|
       slug = '2026-06-06-archive-operation-identity'

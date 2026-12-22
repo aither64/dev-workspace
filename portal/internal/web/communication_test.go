@@ -87,8 +87,13 @@ func TestCommunicationPortalApprovalAndRevocationFromEitherSide(t *testing.T) {
 	if w := post("a", `{"action":"allow","peer":"b","approval":"user approved pair"}`, "former-a"); w.Code != http.StatusConflict {
 		t.Fatalf("former native caller: %d %s", w.Code, w.Body)
 	}
-	if w := post("a", `{"action":"allow","peer":"b","approval":"  exact user approval; chat reference 17  "}`, "lead-a"); w.Code != 200 || !strings.Contains(w.Body.String(), "  exact user approval; chat reference 17  ") {
-		t.Fatalf("allow: %d %s", w.Code, w.Body)
+	approved := post("a", `{"action":"allow","peer":"b","approval":"  exact user approval; chat reference 17  "}`, "lead-a")
+	if approved.Code != 200 || !strings.Contains(approved.Body.String(), "  exact user approval; chat reference 17  ") {
+		t.Fatalf("allow: %d %s", approved.Code, approved.Body)
+	}
+	var original communication.EndpointView
+	if err := json.Unmarshal(approved.Body.Bytes(), &original); err != nil || len(original.Grants) != 1 {
+		t.Fatal(approved.Body.String(), err)
 	}
 	if w := post("b", `{"action":"send","peer":"a","message":"**hello** <script>alert(1)</script>","messageId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}`); w.Code != 200 {
 		t.Fatalf("reverse: %d %s", w.Code, w.Body)
@@ -120,6 +125,12 @@ func TestCommunicationPortalApprovalAndRevocationFromEitherSide(t *testing.T) {
 	}
 	if w := post("a", `{"action":"allow","peer":"b"}`); w.Code != 200 || !strings.Contains(w.Body.String(), "User approved this pair in the portal from a") {
 		t.Fatalf("browser approval: %d %s", w.Code, w.Body)
+	}
+	stale := post("b", fmt.Sprintf(`{"action":"revoke","peer":"a","grantId":%q}`, original.Grants[0].ID))
+	var latest communication.EndpointView
+	if err := json.Unmarshal(stale.Body.Bytes(), &latest); stale.Code != http.StatusOK || err != nil || len(latest.Grants) != 2 ||
+		latest.Grants[0].RevokedAt == nil || latest.Grants[1].RevokedAt != nil {
+		t.Fatalf("stale row changed the newer approval: %d %s", stale.Code, stale.Body)
 	}
 	request := httptest.NewRequest(http.MethodPost, "https://workspace.example.test/api/sessions/a/communication", strings.NewReader(`{"action":"allow","peer":"b"}`))
 	request.Header.Set("Origin", "https://foreign.example")

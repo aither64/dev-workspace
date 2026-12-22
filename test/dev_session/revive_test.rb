@@ -6,6 +6,302 @@ require_relative '../support/pi_creation_fixture'
 class DevSessionTest < Minitest::Test
   include PiCreationFixture
 
+  def test_snajpagent_revive_routes_the_archived_operation_to_one_successor
+    with_workspace do |workspace|
+      runner = runner_for(workspace)
+      calls = []
+      runner.define_singleton_method(:load_portal_manifest) do |*, **|
+        { 'schema' => 8, 'backend' => { 'kind' => 'snajpagent', 'contract' => 1 } }
+      end
+      runner.define_singleton_method(:snajpagent_archive_command) do |*args, **keywords|
+        calls << [args, keywords]
+      end
+      runner.send(:snajpagent_revive_runtime!, 'managed', {
+                    'archive_operation_id' => 'a' * 64,
+                    'operation_id' => 'b' * 64
+                  })
+      assert_equal(
+        [[['revive-continue', 'managed', 'a' * 64], { revive_operation_id: 'b' * 64 }]],
+        calls
+      )
+    end
+  end
+
+  def test_snajpagent_revive_keeps_schema_eight_and_retries_the_original_operation
+    assert_snajpagent_revive_tracking
+  end
+
+  def test_snajpagent_fork_revive_preserves_fork_provenance_after_lost_reply
+    assert_snajpagent_revive_tracking(fork: true)
+  end
+
+  def test_snajpagent_cold_only_upload_stays_archived_when_revive_preflight_holds
+    assert_snajpagent_revive_tracking(cold_only: true)
+  end
+
+  def test_snajpagent_cohort_revive_keeps_the_original_operation_after_lost_reply
+    assert_snajpagent_revive_tracking(cohort: true)
+  end
+
+  def test_sensitive_snajpagent_solo_revive_keeps_the_original_operation_after_lost_reply
+    assert_snajpagent_revive_tracking(sensitive: true)
+  end
+
+  def test_sensitive_snajpagent_full_revive_keeps_the_original_operation_after_lost_reply
+    assert_snajpagent_revive_tracking(cohort: true, sensitive: true)
+  end
+
+  def assert_snajpagent_revive_tracking(fork: false, cold_only: false, cohort: false, sensitive: false)
+    with_workspace do |workspace|
+      slug = '2026-06-06-managed-revive'
+      archive_operation = 'a' * 64
+      revive_operation = 'b' * 64
+      sealed_archive = 'c' * 64
+      state = File.join(workspace, '.xdg-state', 'dev-workspaces')
+      authority = File.join(workspace, 'authority')
+      package = File.join(workspace, 'package')
+      profile = File.join(workspace, 'profile')
+      runner = runner_for(workspace, authority_dir: authority, env: {
+                            'DEV_WORKSPACE_NAME' => 'fixture', 'DEV_WORKSPACES_CONFIG' => File.join(workspace, 'registry'),
+                            'DEV_WORKSPACE_DEFER_TRACKING' => '1'
+                          })
+      if sensitive
+        assert_git_success('git', 'init', '-b', 'master', workspace)
+        configure_git_identity(workspace)
+        assert_git_success('git', '-C', workspace, 'commit', '--allow-empty', '-m', 'fixture base')
+        initial_head = git_capture_success('git', '-C', workspace, 'rev-parse', 'HEAD')
+        runner.send(:select_sensitivity!, slug, requested: true)
+      end
+      runner.ensure_tracking_files(slug)
+      commit_terminal_tracking_only(workspace, slug, lifecycle: 'active') unless sensitive
+      manifest = {
+        'schema' => 8, 'slug' => slug, 'backend' => {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => 'd' * 64},
+        'repositories' => [], 'creation' => {'state' => 'ready', 'goal_sha256' => 'e' * 64, 'initial_goal_sent' => true}
+      }
+      if fork
+        manifest['creation'] = {'state' => 'ready'}
+        manifest['forked_from'] = '2026-06-05-fork-parent'
+      elsif cold_only
+        manifest['creation']['goal_sha256'] = Digest::SHA256.hexdigest('')
+      end
+      manifest['sensitive'] = true if sensitive
+      runner.send(:write_portal_manifest, slug, manifest, snajpagent_new: true)
+      runner.instance_variable_set(:@explicit_archive_operation_id, archive_operation)
+      runner.send(:finalize_portal_manifest, slug, nil, finalized_at: '2026-06-06T00:00:00Z')
+      runner.remove_instance_variable(:@explicit_archive_operation_id)
+      set_lifecycle(workspace, slug, 'archived')
+      archived = File.join(workspace, 'archive', slug)
+      FileUtils.mkdir_p(File.dirname(archived))
+      File.rename(File.join(workspace, 'work', slug), archived)
+      Dir.rmdir(File.join(workspace, 'worktrees', slug))
+      archive_portal = File.join(archived, 'portal.yml')
+      archive_bytes = File.binread(archive_portal)
+      local_archive = !sensitive && (fork || cohort)
+      marker_path = runner.send(:sensitivity_file, slug)
+      if sensitive
+        active_marker = runner.send(:sensitivity_record, slug)
+        archived_marker = active_marker.merge('archived' => true)
+        runner.send(:write_sensitivity_record!, slug, archived_marker)
+        error = assert_raises(DevSession::Error) { runner.send(:validate_archive_committed!, slug) }
+        assert_equal("unsupported portal manifest: #{archive_portal}", error.message)
+      elsif local_archive
+        runner.save_tracking_transition!(slug, {
+          'schema' => 6, 'operation_id' => archive_operation, 'mode' => 'archived',
+          'target_tracking_sha256' => runner.send(:tracking_tree_sha256, archived)
+        }, direction: 'archive')
+        assert_equal(%w[archive pending], runner.tracking_sync_receipt(slug).values_at('direction', 'state'))
+        error = assert_raises(DevSession::Error) { runner.send(:locally_archived_tracking?, slug) }
+        assert_equal("unsupported portal manifest: #{archive_portal}", error.message)
+      else
+        commit_archive_move(workspace, slug)
+      end
+
+      binding_dir = WorkspaceSessionBackends.binding_directory(state, workspace)
+      FileUtils.mkdir_p(binding_dir, mode: 0700)
+      binding = {
+        'schema' => 1, 'workspace' => workspace, 'slug' => slug, 'backend' => 'snajpagent', 'backend_contract' => 1,
+        'session_incarnation' => 'd' * 64, 'creation_receipt_id' => 'f' * 64, 'revision' => 3, 'state' => 'ready',
+        'conversations' => [{'address' => 'lead', 'incarnation' => 'a' * 64, 'native_id' => '1' * 32, 'state' => 'ready'}]
+      }
+      if cohort
+        addresses = sensitive ? %w[architect0 implementer0 implementer1 observer0 reviewer0] : %w[implementer0]
+        binding['revision'] += 2 * addresses.length
+        addresses.each_with_index do |address, index|
+          binding['conversations'] << {
+            'address' => address, 'incarnation' => (index + 2).to_s * 64, 'native_id' => (index + 2).to_s * 32, 'state' => 'ready'
+          }
+        end
+      end
+      File.write(File.join(binding_dir, slug + '.json'), JSON.generate(binding), perm: 0600)
+      roster = runner.send(:direct_team_state_path, slug)
+      FileUtils.mkdir_p(File.dirname(roster), mode: 0700)
+      File.write(roster, '{}', perm: 0600) unless cohort
+      recovery = File.join(state, 'archived-worktrees', File.basename(File.dirname(roster)), slug, archive_operation)
+      FileUtils.mkdir_p(recovery, mode: 0700)
+      File.write(File.join(recovery, 'inventory.json'), JSON.generate('schema' => 3, 'worktrees' => []), perm: 0600)
+      journal_path = runner.send(:lifecycle_journal_file, slug, 'revive')
+      calls = File.join(workspace, 'helper-calls')
+      preflight_hold = File.join(workspace, 'hold-preflight')
+      helper = File.join(package, 'bin', 'workspace-portal')
+      FileUtils.mkdir_p(File.dirname(helper))
+      File.write(helper, <<~RUBY, perm: 0700)
+        #!#{RbConfig.ruby}
+        require 'json'
+        verb, action, operation, *remainder = ARGV
+        flags = remainder.each_slice(2).to_h
+        abort unless verb == 'snajpagent-runtime' && operation == #{revive_operation.inspect} &&
+          flags.fetch('--operation-id') == #{archive_operation.inspect} && flags.fetch('--slug') == #{slug.inspect}
+        abort unless flags.values_at('--package-root', '--host-profile') == [#{package.inspect}, #{profile.inspect}]
+        %w[transition creation runtime].each { |name| IO.for_fd(Integer(flags.fetch('--' + name + '-fd')), autoclose: false).stat }
+        File.open(#{calls.inspect}, 'a') { |file| file.puts(action) }
+        if action == 'revive-preflight'
+          exit 8 if #{cold_only} || File.exist?(#{preflight_hold.inspect})
+          puts JSON.generate('schema' => 1, 'archive_sha256' => #{sealed_archive.inspect})
+        elsif action == 'revive-continue'
+          journal = JSON.parse(File.read(#{journal_path.inspect}))
+          abort unless journal.values_at('schema', 'phase', 'snajpagent_archive_sha256') == [7, 'runtime_starting', #{sealed_archive.inspect}]
+          abort if #{sensitive} && JSON.parse(File.read(#{marker_path.inspect})) != #{active_marker.inspect}
+          exit 9 if File.readlines(#{calls.inspect}, chomp: true).count(action) == 1
+          puts JSON.generate('schema' => 1, 'operation_id' => operation, 'status' => 'resumed')
+        else
+          abort
+        end
+      RUBY
+      File.symlink(package, profile)
+      transition_path = File.join(state, 'transition.lock')
+      File.open(transition_path, File::RDWR | File::CREAT, 0600) do |file|
+        file.flock(File::LOCK_SH)
+        invocation = DevSession::CommunicationInvocation.new(file:, path: transition_path, package:, profile:)
+        revive = -> { runner.revive(slug, as_is: true, operation_id: revive_operation) }
+        runner.with_communication_invocation(invocation) do
+          assert_raises(DevSession::Error, &revive)
+          assert_equal(archive_bytes, File.binread(archive_portal))
+          refute(File.exist?(journal_path))
+          refute(File.exist?(calls))
+        end
+        if cohort
+          File.write(roster, JSON.generate('schema' => 6, 'revision' => binding['revision'] - 3), perm: 0600)
+        else
+          File.unlink(roster)
+        end
+        if sensitive
+          denied = assert_raises(DevSession::Error, &revive)
+          assert_equal('managed snajpagent archive requires its installed admission', denied.message)
+          assert_equal(archive_bytes, File.binread(archive_portal))
+          assert_equal(archived_marker, runner.send(:sensitivity_record, slug))
+          refute(File.exist?(journal_path))
+          refute(File.exist?(calls))
+        end
+        runner.with_communication_invocation(invocation) do
+          expected_calls = %w[revive-preflight revive-preflight revive-continue revive-continue]
+          if sensitive
+            assert_sensitive_snajpagent_revive_holds(runner, revive, slug, archived_marker, calls:, preflight_hold:)
+          elsif cohort
+            assert_equal({lifecycle: 'archived', pending: false}, runner.revive_confirmation(slug))
+            receipt = runner.tracking_sync_receipt(slug)
+            File.write(preflight_hold, '')
+            held = assert_raises(DevSession::CommandError, &revive)
+            assert_equal(8, held.status.exitstatus, held.message)
+            assert_equal(receipt, runner.tracking_sync_receipt(slug))
+            assert_equal(archive_bytes, File.binread(archive_portal))
+            refute(File.exist?(journal_path))
+            refute(File.exist?(File.join(workspace, 'work', slug)))
+            File.unlink(preflight_hold)
+            expected_calls.unshift('revive-preflight')
+
+            runner.send(:write_tracking_sync!, slug, receipt.merge('operation_id' => '9' * 64))
+            changed_receipt = assert_raises(DevSession::Error, &revive)
+            assert_equal('archive move must be committed before stopping the session', changed_receipt.message)
+            refute(File.exist?(journal_path))
+            runner.send(:write_tracking_sync!, slug, receipt)
+            expected_calls.unshift('revive-preflight')
+          end
+          if cold_only
+            held = assert_raises(DevSession::CommandError, &revive)
+            assert_equal(8, held.status.exitstatus, held.message)
+            assert_equal(['revive-preflight'], File.readlines(calls, chomp: true))
+            assert_equal(archive_bytes, File.binread(archive_portal))
+            refute(File.exist?(journal_path))
+            refute(File.exist?(File.join(workspace, 'work', slug)))
+            next
+          end
+
+          if local_archive
+            File.binwrite(archive_portal, archive_bytes + "# changed after local archive\n")
+            changed = assert_raises(DevSession::Error, &revive)
+            assert_equal("locally archived tracking changed: #{slug}", changed.message)
+            refute(File.exist?(journal_path))
+            refute(File.exist?(File.join(workspace, 'work', slug)))
+            File.binwrite(archive_portal, archive_bytes)
+            expected_calls.unshift('revive-preflight')
+          end
+
+          interruption = assert_raises(DevSession::CommandError, &revive)
+          assert_equal(9, interruption.status.exitstatus, interruption.message)
+          journal = JSON.parse(File.read(journal_path))
+          assert_equal([revive_operation, 'runtime_starting', sealed_archive], journal.values_at('operation_id', 'phase', 'snajpagent_archive_sha256'))
+          revived = YAML.safe_load_file(File.join(workspace, 'work', slug, 'portal.yml'))
+          assert_equal(manifest, revived)
+          assert_equal(active_marker, runner.send(:sensitivity_record, slug)) if sensitive
+
+          assert_raises(DevSession::Error) { runner.revive(slug, as_is: true, operation_id: '9' * 64) }
+          err = StringIO.new
+          cli = DevSession::CLI.new(['revive', slug, '--as-is'], out: StringIO.new, err:)
+          cli.define_singleton_method(:runner) { runner }
+          assert_equal(0, cli.run, err.string)
+          refute(File.exist?(journal_path))
+          if local_archive
+            assert_equal([revive_operation, 'revive', 'pending'],
+                         runner.tracking_sync_receipt(slug).values_at('operation_id', 'direction', 'state'))
+          end
+          if sensitive
+            assert_equal(active_marker, runner.send(:sensitivity_record, slug))
+            assert_equal(initial_head, git_capture_success('git', '-C', workspace, 'rev-parse', 'HEAD'))
+            paths = ["work/#{slug}/portal.yml", "archive/#{slug}/portal.yml", "worktrees/.locks/#{slug}.revive.json"]
+            paths.each { |path| assert_git_success('git', '-C', workspace, 'check-ignore', '--quiet', '--', path) }
+            assert_empty(git_capture_success('git', '-C', workspace, 'ls-files', '--', *paths))
+            assert_nil(runner.tracking_sync_receipt(slug))
+          end
+          assert_equal(expected_calls, File.readlines(calls, chomp: true))
+        end
+      end
+    end
+  end
+
+  def assert_sensitive_snajpagent_revive_holds(runner, revive, slug, archived_marker, calls:, preflight_hold:)
+    archive_portal = File.join(runner.workspace, 'archive', slug, 'portal.yml')
+    archive_bytes = File.binread(archive_portal)
+    journal_path = runner.send(:lifecycle_journal_file, slug, 'revive')
+    marker_path = runner.send(:sensitivity_file, slug)
+    [nil, archived_marker.merge('archived' => false), archived_marker.merge('slug' => 'wrong-slug')].each do |marker|
+      if marker
+        runner.send(:write_sensitivity_record!, slug, marker)
+      else
+        File.unlink(marker_path)
+      end
+      before = File.binread(marker_path) if marker
+      assert_raises(DevSession::Error, &revive)
+      assert_equal(archive_bytes, File.binread(archive_portal))
+      refute(File.exist?(journal_path))
+      refute(File.exist?(File.join(runner.workspace, 'work', slug)))
+      if marker
+        assert_equal(before, File.binread(marker_path))
+      else
+        refute(File.exist?(marker_path))
+      end
+      refute_includes(File.readlines(calls, chomp: true), 'revive-continue') if File.exist?(calls)
+    end
+    runner.send(:write_sensitivity_record!, slug, archived_marker)
+    File.write(preflight_hold, '')
+    held = assert_raises(DevSession::CommandError, &revive)
+    assert_equal(8, held.status.exitstatus, held.message)
+    assert_equal(archive_bytes, File.binread(archive_portal))
+    assert_equal(archived_marker, runner.send(:sensitivity_record, slug))
+    refute(File.exist?(journal_path))
+    File.unlink(preflight_hold)
+    File.unlink(calls)
+  end
+
   def test_pi_lifecycle_revive_retry_uses_one_frozen_successor_without_create_or_send
     with_workspace do |workspace|
       f = pi_lifecycle_fixture(workspace)

@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,13 +14,16 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/piproviders"
+	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
@@ -27,6 +31,8 @@ import (
 )
 
 const (
+	managedNewPreparationSchema  = 4
+	managedTeamPreparationSchema = 5
 	maxUnfinishedPreparations    = 512
 	maxPreparationMappings       = 10000
 	maxPreparationBytes          = 2*maxCreationReceiptBytes + 16384
@@ -44,6 +50,7 @@ type preparationInput struct {
 	Backend                     string           `json:"backend,omitempty"`
 	PiProviderDigest            string           `json:"piProviderDigest,omitempty"`
 	Daybreak                    bool             `json:"daybreak,omitempty"`
+	DaybreakPreset              string           `json:"daybreakPreset,omitempty"`
 	Sensitive                   bool             `json:"sensitive,omitempty"`
 	RawPrompt                   string           `json:"rawPrompt"`
 	Date                        string           `json:"date"`
@@ -57,44 +64,168 @@ type preparationInput struct {
 	BrowserNotificationsEnabled *bool            `json:"browserNotificationsEnabled,omitempty"`
 	AutomaticGoals              *bool            `json:"automaticGoals,omitempty"`
 	Provider                    string           `json:"provider,omitempty"`
+
+	Plan *snajpagentPlanRequest `json:"plan,omitempty"`
 }
 
 type preparationSnapshot struct {
-	Input  preparationInput    `json:"input"`
-	Preset *teamruntime.Preset `json:"preset,omitempty"`
-	Goal   string              `json:"goal"`
-	Pi     *preparationPi      `json:"pi,omitempty"`
+	Input              preparationInput    `json:"input"`
+	Preset             *teamruntime.Preset `json:"preset,omitempty"`
+	ManagedTeam        *snajpagentNewTeam  `json:"managedTeam,omitempty"`
+	Goal               string              `json:"goal"`
+	Pi                 *preparationPi      `json:"pi,omitempty"`
+	PrivateInputSHA256 string              `json:"privateInputSha256,omitempty"`
 }
 
 type preparationPi struct {
-	CatalogDigest string                `json:"catalogDigest"`
-	Default       piproviders.Selection `json:"default"`
+	CatalogDigest            string                `json:"catalogDigest"`
+	Default                  piproviders.Selection `json:"default"`
+	SubscriptionAccountProof string                `json:"subscriptionAccountProof,omitempty"`
 }
 
 // A terminal record is replaced atomically with a compact mapping, then moved
 // to the completed directory. The CLI scans only the bounded unfinished dir;
 // a crash between replacement and move leaves a valid compact record there.
 type sessionPreparation struct {
-	Schema         int                  `json:"schema"`
-	Workspace      string               `json:"workspace"`
-	RequestID      string               `json:"requestId"`
-	InputVersion   int                  `json:"inputVersion"`
-	InputDigest    string               `json:"inputDigest"`
-	SnapshotDigest string               `json:"snapshotDigest,omitempty"`
-	ReceiptID      string               `json:"receiptId"`
-	Attempt        int                  `json:"attempt"`
-	State          string               `json:"state"`
-	Phase          string               `json:"phase"`
-	Error          string               `json:"error,omitempty"`
-	StartedAt      string               `json:"startedAt"`
-	UpdatedAt      string               `json:"updatedAt"`
-	Snapshot       *preparationSnapshot `json:"snapshot,omitempty"`
-	Base           string               `json:"base,omitempty"`
-	NamingOutcome  string               `json:"namingOutcome,omitempty"`
-	Slug           string               `json:"slug,omitempty"`
-	Epoch          string               `json:"epoch,omitempty"`
-	Handoff        *creationRequest     `json:"handoff,omitempty"`
-	Terminal       string               `json:"terminal,omitempty"`
+	Schema         int                    `json:"schema"`
+	Workspace      string                 `json:"workspace"`
+	RequestID      string                 `json:"requestId"`
+	InputVersion   int                    `json:"inputVersion"`
+	InputDigest    string                 `json:"inputDigest"`
+	SnapshotDigest string                 `json:"snapshotDigest,omitempty"`
+	ReceiptID      string                 `json:"receiptId"`
+	Attempt        int                    `json:"attempt"`
+	State          string                 `json:"state"`
+	Phase          string                 `json:"phase"`
+	Error          string                 `json:"error,omitempty"`
+	StartedAt      string                 `json:"startedAt"`
+	UpdatedAt      string                 `json:"updatedAt"`
+	Snapshot       *preparationSnapshot   `json:"snapshot,omitempty"`
+	Base           string                 `json:"base,omitempty"`
+	NamingOutcome  string                 `json:"namingOutcome,omitempty"`
+	Slug           string                 `json:"slug,omitempty"`
+	Epoch          string                 `json:"epoch,omitempty"`
+	Handoff        *creationRequest       `json:"handoff,omitempty"`
+	Managed        *managedNewReservation `json:"managed,omitempty"`
+	Terminal       string                 `json:"terminal,omitempty"`
+}
+
+// The ordinary preparation file reserves the name and all future identities.
+// The receipt is projected from these fields and the frozen input snapshot.
+type managedNewReservation struct {
+	WorkspaceName string                     `json:"workspaceName"`
+	Package       string                     `json:"package"`
+	HostStateRoot string                     `json:"hostStateRoot"`
+	Profile       providerconfig.ProfileID   `json:"profile"`
+	Identity      snajpagentCreationIdentity `json:"identity"`
+	OperationID   string                     `json:"operationId"`
+}
+
+func (record sessionPreparation) managedNew() bool {
+	return record.Schema == managedNewPreparationSchema || record.Schema == managedTeamPreparationSchema
+}
+
+func managedNewInputVersion(input preparationInput) int {
+	if input.Team.Present {
+		return managedTeamPreparationSchema
+	}
+	return managedNewPreparationSchema
+}
+
+func managedNewInput(input preparationInput) (string, bool) {
+	text := strings.TrimSpace(input.RawPrompt)
+	files := len(input.Attachments) != 0
+	if plan := input.Plan; plan != nil {
+		slug, err := creationDestination(input.CustomName, input.Date)
+		text = normalizedCreationGoal(input.RawPrompt)
+		if err != nil || files || input.Provider == "openai" || !plan.valid(slug) ||
+			plan.SourceSensitive && !input.Sensitive || input.RawPrompt != planCreationGoal(plan.SourceSlug, plan.Text) {
+			return "", false
+		}
+	}
+	selection := input.Attachments != nil && (files && validPreparationID(input.UploadScope) ||
+		!files && input.UploadScope == "")
+	if files {
+		if len(input.Attachments) > uploads.DefaultPromptFiles {
+			return "", false
+		}
+		seen := make(map[string]bool, len(input.Attachments))
+		for _, id := range input.Attachments {
+			if !validPreparationID(id) || seen[id] {
+				return "", false
+			}
+			seen[id] = true
+		}
+	}
+	return text, input.Backend == snajpagentNewBackend && input.PiProviderDigest == "" && (!input.Daybreak || input.Provider == "openai") && selection &&
+		(input.DaybreakPreset == "" || input.Daybreak && input.DaybreakPreset == "gpt-6-sol") &&
+		validManagedNewTeamInput(input) &&
+		codexproviders.ValidID(input.Provider) && input.Model.Present && input.Effort.Present &&
+		validSnajpagentCreationSetting(input.Model.Value, 255) && validSnajpagentCreationSetting(input.Effort.Value, 63) &&
+		(files && text == "" || validCreationRequestText(input.RawPrompt, session.MaxMessageBytes) && validCreationRequestText(text, session.MaxMessageBytes)) &&
+		!strings.HasPrefix(text, "/")
+}
+
+func (record sessionPreparation) managedReceipt() snajpagentCreationReceipt {
+	input := record.Snapshot.Input
+	initial := snajpagentInitialInput{BrowserID: record.RequestID, OperationID: record.Managed.OperationID,
+		Text: normalizedCreationGoal(input.RawPrompt), AttachmentIDs: input.Attachments, WireSHA256: planDigest(record.Snapshot.Goal),
+		PrivateInputSHA256: record.Snapshot.PrivateInputSHA256}
+	initial.PayloadDigest = initial.digest()
+	receipt := snajpagentCreationReceipt{
+		Schema: snajpagentNewReceiptSchema, Workspace: record.Workspace, WorkspaceName: record.Managed.WorkspaceName,
+		ReceiptID: record.ReceiptID, DeletionHistorySHA256: record.Epoch, AcceptedAt: record.StartedAt,
+		Request: snajpagentNewRequest{
+			Kind: "new", Backend: snajpagentNewBackend, Slug: record.Slug, PreparationID: record.RequestID,
+			PreparationDigest: record.SnapshotDigest, Sensitive: input.Sensitive, BrowserNotificationsEnabled: input.BrowserNotificationsEnabled,
+			AutomaticGoal: input.AutomaticGoals != nil && *input.AutomaticGoals,
+			HostProvider:  input.Provider, Profile: record.Managed.Profile, Model: input.Model.Value, Effort: input.Effort.Value, InitialInput: initial,
+		},
+		Snajpagent: record.Managed.Identity,
+	}
+	if record.Schema == managedTeamPreparationSchema {
+		receipt.Schema = snajpagentTeamNewReceiptSchema
+		receipt.Request.Team = record.Snapshot.ManagedTeam
+	}
+	if input.Plan != nil {
+		receipt.Schema, receipt.Request.Kind, receipt.Request.Plan = snajpagentPlanReceiptSchema, "plan", input.Plan
+	}
+	return receipt
+}
+
+func validateManagedNewPreparation(record sessionPreparation) error {
+	if record.Managed == nil || record.Handoff != nil || record.Terminal != "" || record.Attempt != 1 ||
+		record.Error != "" || record.Snapshot == nil || record.Snapshot.Preset != nil || record.Snapshot.Pi != nil ||
+		record.InputDigest != versionedPreparationDigest(record.Snapshot.Input, record.InputVersion) ||
+		record.SnapshotDigest != preparationDigest(record.Snapshot) ||
+		!((record.State == "running" && record.Phase == "reserving") || (record.State == "handed_off" && record.Phase == "initializing")) {
+		return errors.New("invalid managed New preparation")
+	}
+	input := record.Snapshot.Input
+	text, valid := managedNewInput(input)
+	wire := record.Snapshot.Goal
+	slug, err := creationDestination(input.CustomName, input.Date)
+	if !valid || record.Schema != managedNewInputVersion(input) ||
+		record.Managed.Identity.PrimaryDaybreak != input.Daybreak ||
+		record.Managed.Identity.DaybreakPreset != input.DaybreakPreset ||
+		record.Managed.Identity.NativeDirect && input.Provider != "openai" ||
+		(record.Snapshot.ManagedTeam != nil) != (record.Schema == managedTeamPreparationSchema) ||
+		!validCreationRequestText(wire, session.MaxMessageBytes) ||
+		(len(input.Attachments) == 0 && wire != text) || err != nil || slug != record.Slug ||
+		record.Base != input.CustomName || record.NamingOutcome != "custom" {
+		return errors.New("managed New preparation input changed")
+	}
+	for _, path := range []string{record.Managed.Package, record.Managed.HostStateRoot} {
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" || strings.ContainsAny(path, "\x00\n\r") {
+			return errors.New("invalid managed New package or state path")
+		}
+	}
+	if team := record.Snapshot.ManagedTeam; team != nil &&
+		(team.Preset.ID != input.Team.Value || team.Preset.CatalogDigest != input.Catalog.Value) {
+		return errors.New("managed New team input changed")
+	}
+	receipt := record.managedReceipt()
+	return receipt.validate(record.Managed.WorkspaceName, record.Workspace, record.Slug)
 }
 
 func preparationDigest(value any) string {
@@ -135,7 +266,7 @@ func validPreparationID(id string) bool {
 }
 
 func validatePreparation(record sessionPreparation, workspace string) error {
-	if (record.Schema != 1 && record.Schema != 2 && record.Schema != 3) || record.Workspace != workspace || !validPreparationID(record.RequestID) || record.InputVersion != record.Schema ||
+	if (record.Schema < 1 || record.Schema > managedTeamPreparationSchema) || record.Workspace != workspace || !validPreparationID(record.RequestID) || record.InputVersion != record.Schema ||
 		!messageDigestPattern.MatchString(record.InputDigest) || !messageDigestPattern.MatchString(record.ReceiptID) || record.Attempt < 1 || len(record.Error) > 4096 {
 		return errors.New("invalid preparation identity")
 	}
@@ -143,6 +274,12 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 		if _, err := time.Parse(time.RFC3339Nano, value); err != nil {
 			return errors.New("invalid preparation timestamp")
 		}
+	}
+	if record.managedNew() {
+		return validateManagedNewPreparation(record)
+	}
+	if record.Managed != nil || record.Snapshot != nil && record.Snapshot.ManagedTeam != nil {
+		return errors.New("managed reservation in an ordinary preparation")
 	}
 	if (record.Slug == "" && record.Epoch != "") || (record.Slug != "" && (!session.ValidSlug(record.Slug) || !messageDigestPattern.MatchString(record.Epoch))) {
 		return errors.New("invalid preparation reservation")
@@ -173,6 +310,9 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 		return errors.New("preparation snapshot digest mismatch")
 	}
 	input := record.Snapshot.Input
+	if input.Plan != nil {
+		return errors.New("managed plan in an ordinary preparation")
+	}
 	if record.Schema == 1 {
 		if input.Backend != "" || input.PiProviderDigest != "" || record.Snapshot.Pi != nil {
 			return errors.New("mixed Codex/Pi preparation")
@@ -180,7 +320,8 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 	} else {
 		if input.Backend != "pi" || !messageDigestPattern.MatchString(input.PiProviderDigest) || record.Snapshot.Pi == nil ||
 			!messageDigestPattern.MatchString(record.Snapshot.Pi.CatalogDigest) || input.PiProviderDigest != piPreparationProviderDigest(*record.Snapshot.Pi) ||
-			input.Provider != "" || (record.Schema == 2 && (input.UploadScope != "" || len(input.Attachments) != 0 || input.CustomName == "")) ||
+			validatePiPreparationChoice(input, record.Snapshot.Pi.Default) != nil ||
+			(record.Snapshot.Pi.SubscriptionAccountProof != "" && (input.Provider != "openai" || !piruntime.ValidSubscriptionAccountProof(record.Snapshot.Pi.SubscriptionAccountProof))) || (record.Schema == 2 && (input.Provider != "" || input.UploadScope != "" || len(input.Attachments) != 0 || input.CustomName == "")) ||
 			!input.Team.Present || !input.Catalog.Present || !input.Model.Present || !input.Effort.Present || input.Model.Value == "" || input.Effort.Value == "" ||
 			record.Snapshot.Preset == nil || requirePiRoster(*record.Snapshot.Preset) != nil ||
 			input.Team.Value != record.Snapshot.Preset.ID || input.Catalog.Value != record.Snapshot.Preset.CatalogDigest ||
@@ -192,8 +333,36 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 			return errors.New("Pi preparation cannot use automatic naming")
 		}
 	}
-	if input.Daybreak && input.Backend != "" {
+	if input.Daybreak && input.Backend != "" && input.Backend != "pi" {
 		return errors.New("invalid backend for Daybreak")
+	}
+	if input.DaybreakPreset != "" {
+		preset := record.Snapshot.Preset
+		if !validDaybreakPresetInput(input) || preset == nil {
+			return errors.New("invalid Daybreak starting settings")
+		}
+		blue := input.DaybreakPreset == teamruntime.DaybreakBluePreset
+		if blue && (!input.Team.Present || !input.Catalog.Present ||
+			strings.TrimSpace(input.Team.Value) != preset.ID || input.Catalog.Value != preset.CatalogDigest) {
+			return errors.New("invalid Daybreak starting team")
+		}
+		matches := func(model string) bool {
+			if blue {
+				return teamruntime.IsDaybreakBlueProjectedModel(model)
+			}
+			return model == input.DaybreakPreset
+		}
+		leadModel := strings.TrimSpace(input.Model.Value)
+		if leadModel == "" && !matches(preset.LeadModel) || blue && leadModel != "" &&
+			(leadModel == teamruntime.DaybreakBluePreset || leadModel != preset.LeadModel ||
+				strings.TrimSpace(input.Effort.Value) != preset.LeadEffort) {
+			return errors.New("invalid Daybreak starting settings")
+		}
+		for _, member := range preset.Members {
+			if !matches(member.Model) {
+				return errors.New("invalid Daybreak starting member")
+			}
+		}
 	}
 	if input.Provider != "" && !codexproviders.ValidID(input.Provider) {
 		return errors.New("preparation has an invalid provider")
@@ -255,7 +424,7 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 
 func readPreparation(path, workspace string) (sessionPreparation, error) {
 	var record sessionPreparation
-	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return record, err
 	}
@@ -333,9 +502,13 @@ func readPreparation(path, workspace string) (sessionPreparation, error) {
 // readPreparations is the single read-only traversal for boot and transition
 // inspection. Publication, pausing and recovery remain owned by the Server.
 func readPreparations(ctx context.Context, baseDirectory, workspace string) (map[string]sessionPreparation, error) {
+	return readPreparationDirectories(ctx, baseDirectory, workspace, []bool{false, true})
+}
+
+func readPreparationDirectories(ctx context.Context, baseDirectory, workspace string, locations []bool) (map[string]sessionPreparation, error) {
 	records := map[string]sessionPreparation{}
 	unfinished, totalBytes := 0, 0
-	for _, completed := range []bool{false, true} {
+	for _, completed := range locations {
 		directory := filepath.Join(baseDirectory, "session-preparations")
 		if completed {
 			directory = filepath.Join(filepath.Dir(directory), "session-preparation-mappings")
@@ -399,11 +572,16 @@ func (s *Server) loadPreparations() error {
 	s.preparations = records
 	s.preparationUnconfirmed = make(map[string]string)
 	s.preparationWork = make(map[string]preparationWork)
+	s.foreignPreparations = make(map[string]bool)
 	for id, record := range records {
-		if record.State == "running" {
-			record.State, record.Phase = "paused", "stopped"
-			record.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-			s.preparations[id] = record
+		if record.managedNew() {
+			if !s.config.EnableInternalSnajpagentCreation {
+				return errors.New("managed New preparation requires its compatible portal")
+			}
+			continue
+		}
+		if !s.creationColdAuthority {
+			s.foreignPreparations[id] = true
 		}
 	}
 	return nil
@@ -415,11 +593,23 @@ type PiPreparationReference struct {
 	Workspace string `json:"workspace"`
 	RequestID string `json:"requestId"`
 	Schema    int    `json:"schema,omitempty"`
+	Provider  string `json:"provider,omitempty"`
 }
 
 // InspectRetainedPiPreparations inspects both authoritative preparation stores
 // without constructing a Server, pausing records, or rewriting legacy state.
 func InspectRetainedPiPreparations(ctx context.Context, stateRoot string, workspaces []string) ([]PiPreparationReference, error) {
+	return (*PiDirectPackagePreflight)(nil).InspectPreparations(ctx, stateRoot, workspaces)
+}
+
+// PairedCodexPreparationPolicy is the verified candidate viewer policy for
+// one registered workspace. The original runtime still owns Pi compatibility.
+type PairedCodexPreparationPolicy struct {
+	Workspace string
+	Policy    teamruntime.DaybreakStartingPolicy
+}
+
+func (packages *PiDirectPackagePreflight) InspectPreparations(ctx context.Context, stateRoot string, workspaces []string) ([]PiPreparationReference, error) {
 	canonical := func(path string) bool {
 		return filepath.IsAbs(path) && filepath.Clean(path) == path && !strings.ContainsAny(path, "\x00\n\r") && utf8.ValidString(path)
 	}
@@ -436,6 +626,22 @@ func InspectRetainedPiPreparations(ctx context.Context, stateRoot string, worksp
 		owners[filepath.Base(userstate.WorkspaceDirectory(stateRoot, "portal", workspace))] = workspace
 	}
 	result := []PiPreparationReference{}
+	loadTargetDaybreak := sync.OnceValues(func() (teamruntime.DaybreakStartingPolicy, error) {
+		return teamruntime.LoadDaybreakStartingPolicy(packages.Target)
+	})
+	var paired *PairedCodexPreparationPolicy
+	if packages != nil {
+		paired = packages.PairedCodexPolicy
+	}
+	if paired != nil {
+		if packages.Source != packages.Target || !canonical(packages.Target) || !seen[paired.Workspace] {
+			return nil, errors.New("invalid paired Daybreak inventory scope")
+		}
+		original, err := loadTargetDaybreak()
+		if err != nil || original.Model != paired.Policy.Model {
+			return nil, errors.New("paired viewer changes the original Daybreak starting model")
+		}
+	}
 	inventoried := 0
 	base := filepath.Join(stateRoot, "portal")
 	info, err := os.Lstat(base)
@@ -489,11 +695,28 @@ func InspectRetainedPiPreparations(ctx context.Context, stateRoot string, worksp
 			if filepath.Base(userstate.WorkspaceDirectory(stateRoot, "portal", record.Workspace)) != entry.Name() {
 				return nil, errors.New("preparation namespace identity mismatch")
 			}
-			if record.Schema >= 2 {
+			if packages != nil && record.Snapshot != nil && record.Snapshot.Input.DaybreakPreset != "" {
+				policy, err := loadTargetDaybreak()
+				if paired != nil && record.Schema == 1 && workspace == paired.Workspace {
+					policy = paired.Policy
+				}
+				marker := record.Snapshot.Input.DaybreakPreset
+				if err != nil || marker != policy.Model && marker != policy.CodexPolicy {
+					return nil, errors.New("target package cannot continue a saved Daybreak starting preset")
+				}
+			}
+			if record.Schema == 2 || record.Schema == 3 {
 				if workspace == "" {
 					return nil, errors.New("Pi preparation has no registered workspace")
 				}
-				result = append(result, PiPreparationReference{Workspace: workspace, RequestID: id, Schema: record.Schema})
+				reference := PiPreparationReference{Workspace: workspace, RequestID: id, Schema: record.Schema}
+				if record.Snapshot != nil {
+					reference.Provider = record.Snapshot.Input.Provider
+					if packages != nil && reference.Provider == "openai" && packages.checkPreparation(record.Snapshot) != nil {
+						return nil, errors.New("retained Pi subscription preparation is incompatible with target package")
+					}
+				}
+				result = append(result, reference)
 			}
 		}
 		if len(result) > 65536 {
@@ -522,6 +745,13 @@ func (s *Server) syncPreparationDirectory(directory string) error {
 // never reconstruct them from an earlier snapshot after an uncertain write.
 // The caller holds operationMu and a revalidated transition lock.
 func (s *Server) confirmPreparationLocked(id string) error {
+	if s.preparationUnconfirmed[id] == "" {
+		return nil
+	}
+	return s.withCreationMetadata(func() error { return s.confirmPreparationMetadataLocked(id) })
+}
+
+func (s *Server) confirmPreparationMetadataLocked(id string) error {
 	path, pending := s.preparationUnconfirmed[id]
 	if !pending {
 		return nil
@@ -546,7 +776,12 @@ func (s *Server) confirmPreparationLocked(id string) error {
 			err = s.syncPreparationDirectory(s.operationStore.directory)
 		}
 		if err == nil && path != s.preparationPath(id, true) {
-			err = os.Rename(path, s.preparationPath(id, true))
+			// Check both names under the same lock as first UUID publication.
+			if _, targetErr := os.Lstat(s.preparationPath(id, true)); !errors.Is(targetErr, os.ErrNotExist) {
+				err = creationIdentityHeld
+			} else {
+				err = os.Rename(path, s.preparationPath(id, true))
+			}
 			if err == nil {
 				path = s.preparationPath(id, true)
 				s.preparationUnconfirmed[id] = path
@@ -593,8 +828,133 @@ func privatePreparationDirectory(directory string) error {
 
 // The caller holds operationMu and a revalidated transition lock.
 func (s *Server) savePreparation(record sessionPreparation) error {
-	if err := s.confirmPreparationLocked(record.RequestID); err != nil {
+	if s.foreignPreparations[record.RequestID] {
+		return creationIdentityHeld
+	}
+	return s.withCreationMetadata(func() error { return s.savePreparationMetadataLocked(record) })
+}
+
+// readPreparationUUID selects only the two exact UUID paths. An active
+// terminal record is valid before its compact move. Both paths present hold.
+func (s *Server) readPreparationUUID(id string) (sessionPreparation, string, error) {
+	var found sessionPreparation
+	var selected string
+	if !validPreparationID(id) {
+		return found, "", creationIdentityHeld
+	}
+	for _, completed := range []bool{false, true} {
+		if err := privatePreparationDirectory(s.preparationDirectory(completed)); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return sessionPreparation{}, "", creationFilesHeld
+		}
+		path := s.preparationPath(id, completed)
+		record, err := readPreparation(path, s.config.Workspace)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || record.RequestID != id || (completed && record.State != "terminal") || selected != "" {
+			return sessionPreparation{}, "", creationFilesHeld
+		}
+		found, selected = record, path
+	}
+	return found, selected, nil
+}
+
+// Foreign status confirms the exact published version under the publisher's
+// flock. It may settle an uncertain link or move by syncing the directories.
+// It never moves the record, caches a mutation owner, or dispatches work.
+func (s *Server) readConfirmedPreparationUUID(ctx context.Context, id string, requireFiles bool) (sessionPreparation, string, error) {
+	var record sessionPreparation
+	var path string
+	err := s.withExistingCreationMetadataContext(ctx, func() error {
+		var err error
+		record, path, err = s.readPreparationUUID(id)
+		if err != nil || path == "" || record.managedNew() {
+			return err
+		}
+		if record.State == "accepting" {
+			return errPreparationPersistenceUnconfirmed
+		}
+		if err := s.confirmObservedPreparation(filepath.Dir(path)); err != nil {
+			return fmt.Errorf("%w: %v", errPreparationPersistenceUnconfirmed, err)
+		}
+		return nil
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return sessionPreparation{}, "", nil
+	}
+	if err == nil && path != "" && !record.managedNew() {
+		if requireFiles {
+			err = s.confirmPreparationAdmission(ctx, record, false)
+		} else {
+			err = s.confirmObservedPreparationClaim(ctx, record)
+		}
+		if err == nil {
+			err = s.requirePreparationVersion(record)
+		}
+	}
+	return record, path, err
+}
+
+func (s *Server) confirmObservedPreparation(directory string) error {
+	if err := s.syncPreparationDirectory(s.operationStore.directory); err != nil {
 		return err
+	}
+	if directory == s.preparationDirectory(true) {
+		active := s.preparationDirectory(false)
+		if err := privatePreparationDirectory(active); err == nil {
+			if err := s.syncPreparationDirectory(active); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return s.syncPreparationDirectory(directory)
+}
+
+func (s *Server) publishOrdinaryPreparation(record *sessionPreparation) error {
+	return s.withCreationMetadata(func() error {
+		_, path, err := s.readPreparationUUID(record.RequestID)
+		if err != nil {
+			return err
+		}
+		if path != "" {
+			return os.ErrExist
+		}
+		var id [32]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return err
+		}
+		record.ReceiptID = hex.EncodeToString(id[:])
+		return s.savePreparationMetadataLocked(*record)
+	})
+}
+
+func (s *Server) savePreparationMetadataLocked(record sessionPreparation) error {
+	return s.savePreparationMetadataLockedContext(context.Background(), record)
+}
+
+func (s *Server) savePreparationMetadataLockedContext(ctx context.Context, record sessionPreparation) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.confirmPreparationMetadataLocked(record.RequestID); err != nil {
+		return err
+	}
+	previous, path, err := s.readPreparationUUID(record.RequestID)
+	if err != nil {
+		return err
+	}
+	cached, known := s.preparations[record.RequestID]
+	if path != "" && (!known || previous.ReceiptID != cached.ReceiptID || previous.ReceiptID != record.ReceiptID ||
+		previous.Attempt != cached.Attempt || !samePreparationVersion(previous, cached)) {
+		return creationIdentityHeld
+	}
+	if path == "" && known {
+		return creationIdentityHeld
 	}
 	if err := validatePreparation(record, s.config.Workspace); err != nil {
 		return err
@@ -610,12 +970,17 @@ func (s *Server) savePreparation(record sessionPreparation) error {
 	if len(encoded) > limit {
 		return errors.New("preparation record exceeds its byte limit")
 	}
-	directory := s.preparationDirectory(false)
-	if previous, ok := s.preparations[record.RequestID]; ok && previous.State == "terminal" {
-		if _, err := os.Lstat(s.preparationPath(record.RequestID, true)); err == nil {
-			directory = s.preparationDirectory(true)
+	first := path == ""
+	if first {
+		if err := s.requirePreparationCapacityLocked(record.State == "terminal"); err != nil {
+			return err
 		}
+		path = s.preparationPath(record.RequestID, false)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	directory := filepath.Dir(path)
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return err
 	}
@@ -639,8 +1004,14 @@ func (s *Server) savePreparation(record sessionPreparation) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(directory, record.RequestID+".json")
-	if err := os.Rename(file.Name(), path); err != nil {
+	publish := os.Rename
+	if first {
+		publish = os.Link
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := publish(file.Name(), path); err != nil {
 		return err
 	}
 	// Rename has published the identity even if the following sync reports an
@@ -650,18 +1021,80 @@ func (s *Server) savePreparation(record sessionPreparation) error {
 		s.preparationUnconfirmed = make(map[string]string)
 	}
 	s.preparationUnconfirmed[record.RequestID] = path
-	return s.confirmPreparationLocked(record.RequestID)
+	return s.confirmPreparationMetadataLocked(record.RequestID)
 }
 
-func (s *Server) preparationCapacity() error {
+func samePreparationVersion(disk, cached sessionPreparation) bool {
+	return preparationDigest(disk) == preparationDigest(cached)
+}
+
+func (s *Server) requirePreparationVersion(expected sessionPreparation) error {
+	current, path, err := s.readPreparationUUID(expected.RequestID)
+	if err != nil {
+		return err
+	}
+	if path == "" || !samePreparationVersion(current, expected) {
+		return creationIdentityHeld
+	}
+	return nil
+}
+
+var errPreparationCapacity = errors.New("session request history is full")
+
+// First UUID publishers hold the metadata flock through counting and linking.
+// Decode only the active records, where a terminal mapping can still reside
+// after an interrupted move. Completed mappings contribute one UUID each.
+func (s *Server) requirePreparationCapacityLocked(terminal bool) error {
+	active, err := s.scanCreationReservations(context.Background())
+	if err != nil {
+		return err
+	}
 	unfinished := 0
-	for _, record := range s.preparations {
+	for _, record := range active {
 		if record.State != "terminal" {
 			unfinished++
 		}
 	}
-	if unfinished >= maxUnfinishedPreparations || len(s.preparations) >= maxPreparationMappings {
-		return errors.New("session request history is full")
+	total := len(active)
+	if (!terminal && unfinished >= maxUnfinishedPreparations) || total >= maxPreparationMappings {
+		return errPreparationCapacity
 	}
-	return nil
+	directory := s.preparationDirectory(true)
+	if err := privatePreparationDirectory(directory); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return creationFilesHeld
+	}
+	file, err := os.OpenFile(directory, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return creationFilesHeld
+	}
+	defer file.Close()
+	for {
+		entries, err := file.ReadDir(128)
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".tmp") {
+				continue
+			}
+			id, suffix := strings.CutSuffix(name, ".json")
+			if !suffix || !validPreparationID(id) || !entry.Type().IsRegular() {
+				return creationFilesHeld
+			}
+			if _, duplicate := active[id]; duplicate {
+				return creationIdentityHeld
+			}
+			total++
+			if total >= maxPreparationMappings {
+				return errPreparationCapacity
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return creationFilesHeld
+		}
+	}
 }

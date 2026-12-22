@@ -8,6 +8,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/piproviders"
+	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 )
 
 var piInitialInputID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -62,10 +63,11 @@ type PiCreationNative struct {
 }
 type PiCreationJournal struct {
 	PiCreationIntent
-	State               string            `json:"state"`
-	NativeCreateStarted bool              `json:"native_create_started"`
-	NativeGeneration    string            `json:"native_generation,omitempty"`
-	Native              *PiCreationNative `json:"native,omitempty"`
+	State                string            `json:"state"`
+	NativeCreateStarted  bool              `json:"native_create_started"`
+	NativeGeneration     string            `json:"native_generation,omitempty"`
+	Native               *PiCreationNative `json:"native,omitempty"`
+	QualificationRefused *PiCreationNative `json:"qualification_refused,omitempty"`
 }
 
 func (i PiCreationIntent) SessionRef() agentbackend.SessionRef {
@@ -78,6 +80,10 @@ func (i PiCreationIntent) Binding() BackendBinding {
 	}
 	return b
 }
+func (i PiCreationIntent) DirectSubscription() bool {
+	return i.Schema == 4 && len(i.ProviderSelection.Members) != 0 && i.ProviderSelection.Members[0].Settings.Subscription != ""
+}
+
 func (i PiCreationIntent) ValidateShape() error {
 	if i.Schema == 5 {
 		return i.validateForkShape()
@@ -101,9 +107,24 @@ func (i PiCreationIntent) ValidateShape() error {
 	if i.ProviderSelection.Schema != 1 || !isLowerHex(i.ProviderSelection.CatalogDigest, 64) || i.ProviderSelection.Policy.Public().Session != i.SessionRef() || i.ProviderSelection.Policy.Revision != 1 || i.ProviderSelection.Policy.Default.Revision != 1 || i.ProviderSelection.Policy.Overrides == nil {
 		return errors.New("invalid Pi creation provider policy")
 	}
+	lead := i.ProviderSelection.Members[0].Settings
+	mode := i.ProviderSelection.Policy.Default.Selection.Subscription
+	if mode != lead.Subscription || !piruntime.ValidSubscription(lead.Provider, mode) || !i.ProviderSelection.ValidSubscriptionAccountProof() {
+		return errors.New("invalid frozen Pi subscription mode")
+	}
+	if mode != "" {
+		for _, override := range i.ProviderSelection.Policy.Overrides {
+			if override.Value.Selection.Subscription != mode {
+				return errors.New("frozen Pi role subscription mode changed")
+			}
+		}
+	}
 	incarnations := map[string]bool{}
 	for index, member := range i.Conversations {
 		saved := i.ProviderSelection.Members[index]
+		if saved.Settings.Subscription != mode || mode != "" && (saved.Settings.Provider != lead.Provider || saved.Settings.AccountRef != lead.AccountRef) {
+			return errors.New("frozen Pi role subscription account or mode changed")
+		}
 		if incarnations[member.Incarnation] || saved.Address != member.Address || saved.Incarnation != member.Incarnation || !isLowerHex(saved.PolicyDigest, 64) || saved.Settings.PolicyRevision != saved.PolicyDigest || saved.Settings.Revision != 1 || !backendScalar(saved.Settings.Provider) || !backendScalar(saved.Settings.AccountRef) || !backendScalar(saved.Settings.Model) || !backendScalar(saved.Settings.Thinking) || (saved.Source != "session_default" && saved.Source != "member_override") {
 			return errors.New("invalid frozen Pi member selection")
 		}
@@ -169,6 +190,14 @@ func DecodePiCreationJournal(data []byte) (PiCreationJournal, error) {
 	}
 	if journal.Native != nil && (!backendScalar(journal.Native.NativeID) || !backendScalar(journal.Native.HistoryRef)) {
 		return journal, errors.New("invalid Pi native creation result")
+	}
+	if _, present := raw["qualification_refused"]; present {
+		proof := journal.QualificationRefused
+		if !journal.DirectSubscription() || !isLowerHex(journal.ProviderSelection.SubscriptionAccountProof, 64) ||
+			journal.State != "creating" || !journal.NativeCreateStarted || journal.Native != nil ||
+			proof == nil || !piInitialInputID.MatchString(proof.NativeID) || !isLowerHex(proof.HistoryRef, 64) {
+			return journal, errors.New("invalid Pi qualification refusal")
+		}
 	}
 	if journal.State == "ready" && (!journal.NativeCreateStarted || journal.Native == nil) {
 		return journal, errors.New("ready Pi journal lacks native identity")

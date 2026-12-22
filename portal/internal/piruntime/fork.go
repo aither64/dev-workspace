@@ -310,7 +310,7 @@ func (s *supervisor) fork(ctx context.Context, op forkOperation) (ForkProof, err
 		}
 		releases = append(releases, release)
 	}
-	manager := &Manager{config: Config{UserStateRoot: s.config.UserStateRoot, HostStateRoot: filepath.Dir(filepath.Dir(s.verifiedInstanceDirectory)), AuthDirectory: s.config.AuthDirectory, AccountBindings: s.config.AccountBindings, Dial: func(ctx context.Context, path string) (net.Conn, error) {
+	manager := &Manager{config: Config{UserStateRoot: s.config.UserStateRoot, HostStateRoot: filepath.Dir(filepath.Dir(s.verifiedInstanceDirectory)), AuthDirectory: s.config.AuthDirectory, AccountBindings: s.config.AccountBindings, DirectAccountBindings: s.config.AccountBindings, Dial: func(ctx context.Context, path string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", path)
 	}}}
 	for _, ref := range []RuntimeRef{s.ref, op.Destination} {

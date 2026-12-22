@@ -845,7 +845,7 @@ func workflowHistoricalResourceFixture(t *testing.T) (*supervisor, *Manager, run
 	}
 	s.ref = current.Runtime
 	s.launch = launchFor(next, current.Runtime)
-	s.config = m.runtimeConfiguration(s.launch, s.ref)
+	s.config = m.runtimeConfiguration(s.launch, s.ref, StartRequest{})
 	s.stateRoot = directory
 	s.handshake = Handshake{HostObservation: HostObservation{LaunchRequest: s.launch, Digest: s.ref.Digest, BootID: "owned-current-boot", InvocationID: strings.Repeat("d", 32), MainPID: os.Getpid()}, RuntimeConfigSHA256: current.RuntimeConfigSHA256}
 	s.verifiedInstanceDirectory = instance

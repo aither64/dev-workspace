@@ -40,6 +40,12 @@ each starting team member uses it for assignments. Each keeps its selected
 provider, model and reasoning effort. All selected models must support Daybreak
 on that provider. The option is available for Codex sessions.
 
+If your workspace offers a Daybreak preset for the Codex subscription,
+choosing it sets the Daybreak model for the lead and all starting members.
+Each role keeps its usual reasoning effort. In **Options**, you can change
+the lead's model and effort independently. The portal checks that the
+provider supports each team member's settings before it creates the session.
+
 From a terminal, select a team or model, for example
 `dev-session start my-task --team solo --daybreak`.
 
@@ -85,8 +91,14 @@ existing provider dialog. See [Worker provider settings](worker-provider-setting
 for the controls, inheritance, pending requests and confirmed settings.
 
 New-session, plan and fork forms show the provider directly in the form.
-**Workspace default (Codex subscription)** follows the current workspace default;
-the name in parentheses updates with the actual default. Choosing an individual
+New sessions default to `codex-lb` when the workspace offers it. Choose
+**Codex subscription** to use your subscription from the first request.
+Daybreak starts unchecked. You can enable
+it for the lead and starting team when their models and reasoning efforts
+support it on the chosen provider.
+
+**Workspace default (Codex subscription)** follows the current workspace default.
+The name in parentheses updates with the actual default. Choosing an individual
 provider pins the session to it, including when it equals the current default.
 Fork selection belongs to the new session independently of the source provider.
 You can also use:

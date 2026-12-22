@@ -21,6 +21,7 @@ import (
 
 type repositoryReviewSnapshot struct {
 	ID, Review, Slug, Scope, CommitSHA string
+	Incarnation                        string
 	Repo                               repository.ReviewRepository
 	Pair                               repository.ReviewPair
 	Created                            time.Time
@@ -308,7 +309,7 @@ func (s *Server) repositoryReviewAPI(w http.ResponseWriter, r *http.Request, sum
 		if err != nil {
 			s.writeReviewError(w, summary, err)
 		} else {
-			s.writeJSON(w, 200, service.state(ctx, summary.Slug, scope, repo))
+			s.writeJSON(w, 200, service.state(ctx, summary.Slug, scope, repo, repositoryIncarnation(summary)))
 		}
 		return true
 	}
@@ -330,7 +331,10 @@ func (s *Server) repositoryReviewAPI(w http.ResponseWriter, r *http.Request, sum
 		}
 		return true
 	}
-	snapshot := service.get(r.URL.Query().Get("snapshot"), summary.Slug, repoID, scope)
+	lookup := func(id string) *repositoryReviewSnapshot {
+		return service.getForSession(id, summary, repoID, scope)
+	}
+	snapshot := lookup(r.URL.Query().Get("snapshot"))
 	if operation == "repository-counts" {
 		if snapshot == nil || snapshot.Worktree != nil {
 			s.writeReviewError(w, summary, reviewError(409, "This review expired. Reopen its comparison link."))
@@ -427,7 +431,7 @@ func (s *Server) repositoryReviewAPI(w http.ResponseWriter, r *http.Request, sum
 			}
 			return true
 		}
-		snapshot = service.get(body.Snapshot, summary.Slug, repoID, scope)
+		snapshot = lookup(body.Snapshot)
 		if snapshot == nil {
 			s.writeReviewError(w, summary, reviewError(409, "This review expired. Reload the repository history to open it again."))
 			return true
@@ -453,7 +457,7 @@ func (s *Server) repositoryReviewAPI(w http.ResponseWriter, r *http.Request, sum
 			s.writeReviewError(w, summary, reviewError(400, "Invalid worktree comparison link"))
 			return true
 		}
-		snapshot = service.get(token, summary.Slug, repoID, scope)
+		snapshot = lookup(token)
 		if snapshot == nil || snapshot.Worktree == nil {
 			s.writeReviewError(w, summary, expiredWorktreeReview())
 			return true
@@ -486,10 +490,19 @@ func (s *Server) repositoryReviewAPI(w http.ResponseWriter, r *http.Request, sum
 	return true
 }
 
+func (service *repositoryReviewService) getForSession(id string, summary *session.Summary, repo, scope string) *repositoryReviewSnapshot {
+	snapshot := service.get(id, summary.Slug, repo, scope)
+	if snapshot != nil && summary.Archived && repositoryIncarnation(summary) != "" &&
+		(snapshot.Repo.Worktree != "" || snapshot.Worktree != nil) {
+		return nil
+	}
+	return snapshot
+}
+
 func (s *Server) reviewHistory(ctx context.Context, summary *session.Summary, registration session.Repository, scope, snapshotID string, page int) (reviewHistoryResponse, error) {
 	service := s.reviews()
 	repoID := repository.ReviewID(registration.Name)
-	snapshot := service.get(snapshotID, summary.Slug, repoID, scope)
+	snapshot := service.getForSession(snapshotID, summary, repoID, scope)
 	if snapshot != nil && snapshot.Worktree != nil {
 		return reviewHistoryResponse{}, expiredWorktreeReview()
 	}
@@ -501,7 +514,7 @@ func (s *Server) reviewHistory(ctx context.Context, summary *session.Summary, re
 		if err != nil {
 			return reviewHistoryResponse{}, err
 		}
-		selection, err := service.selection(ctx, summary.Slug, scope, repo)
+		selection, err := service.selection(ctx, summary.Slug, scope, repo, repositoryIncarnation(summary))
 		if err != nil {
 			return reviewHistoryResponse{}, err
 		}
@@ -513,19 +526,19 @@ func (s *Server) reviewHistory(ctx context.Context, summary *session.Summary, re
 		if err != nil {
 			return reviewHistoryResponse{}, err
 		}
-		snapshot, err = service.put(&repositoryReviewSnapshot{Review: review, Slug: summary.Slug, Scope: scope, Repo: repo, Pair: pair, Branch: true, ExplicitBase: selection.Base != "", ComparisonVersion: selection.Version})
+		snapshot, err = service.put(&repositoryReviewSnapshot{Review: review, Slug: summary.Slug, Incarnation: repositoryIncarnation(summary), Scope: scope, Repo: repo, Pair: pair, Branch: true, ExplicitBase: selection.Base != "", ComparisonVersion: selection.Version})
 		if err != nil {
 			return reviewHistoryResponse{}, err
 		}
 	}
-	history, err := cachedReview(ctx, service, fmt.Sprintf("history\x00%s\x00%s\x00%s\x00%s\x00%d", snapshot.Repo.Directory, snapshot.Repo.GitHub, snapshot.Pair.Base, snapshot.Pair.Head, page), func(ctx context.Context) (repository.ReviewHistory, error) {
+	history, err := cachedReview(ctx, service, repositoryIncarnationKey(snapshot.Incarnation, fmt.Sprintf("history\x00%s\x00%s\x00%s\x00%s\x00%d", snapshot.Repo.Directory, snapshot.Repo.GitHub, snapshot.Pair.Base, snapshot.Pair.Head, page)), func(ctx context.Context) (repository.ReviewHistory, error) {
 		return service.reader.History(ctx, snapshot.Repo, snapshot.Pair, page)
 	})
 	if err != nil {
 		return reviewHistoryResponse{}, err
 	}
 	if snapshot.Branch && !snapshot.ExplicitBase {
-		if err := service.saveComparison(ctx, summary.Slug, repoID, snapshot.Pair); err != nil {
+		if err := service.saveComparison(ctx, summary.Slug, repositoryIncarnationKey(snapshot.Incarnation, repoID), snapshot.Pair); err != nil {
 			s.config.Logger.Printf("save comparison for %s/%s: %v", summary.Slug, repoID, err)
 		}
 	}
@@ -541,7 +554,7 @@ func (s *Server) reviewHistory(ctx context.Context, summary *session.Summary, re
 }
 
 func (service *repositoryReviewService) reviewSummary(ctx context.Context, snapshot *repositoryReviewSnapshot) (reviewHistorySummary, error) {
-	return cachedReview(ctx, service, fmt.Sprintf("summary:%t\x00", snapshot.LegacyFiles)+snapshot.Repo.Directory+"\x00"+snapshot.Pair.Base+"\x00"+snapshot.Pair.Head, func(ctx context.Context) (reviewHistorySummary, error) {
+	return cachedReview(ctx, service, repositoryIncarnationKey(snapshot.Incarnation, fmt.Sprintf("summary:%t\x00", snapshot.LegacyFiles)+snapshot.Repo.Directory+"\x00"+snapshot.Pair.Base+"\x00"+snapshot.Pair.Head), func(ctx context.Context) (reviewHistorySummary, error) {
 		count, err := service.reader.CommitCount(ctx, snapshot.Repo, snapshot.Pair)
 		if err != nil {
 			return reviewHistorySummary{}, err
@@ -565,14 +578,14 @@ func (s *Server) restoreReview(ctx context.Context, summary *session.Summary, re
 	if err != nil {
 		return nil, err
 	}
-	return service.put(&repositoryReviewSnapshot{Review: id, Slug: summary.Slug, Scope: scope, Repo: repo, Pair: saved.Pair, Branch: true})
+	return service.put(&repositoryReviewSnapshot{Review: id, Slug: summary.Slug, Incarnation: repositoryIncarnation(summary), Scope: scope, Repo: repo, Pair: saved.Pair, Branch: true})
 }
 
 func (service *repositoryReviewService) comparisonFiles(ctx context.Context, snapshot *repositoryReviewSnapshot) ([]repository.ReviewFile, error) {
 	if snapshot.Worktree != nil {
 		return snapshot.Worktree.Files, nil
 	}
-	return cachedReview(ctx, service, fmt.Sprintf("files:%t\x00", snapshot.LegacyFiles)+snapshot.Repo.Directory+"\x00"+snapshot.Pair.Base+"\x00"+snapshot.Pair.Head, func(ctx context.Context) ([]repository.ReviewFile, error) {
+	return cachedReview(ctx, service, repositoryIncarnationKey(snapshot.Incarnation, fmt.Sprintf("files:%t\x00", snapshot.LegacyFiles)+snapshot.Repo.Directory+"\x00"+snapshot.Pair.Base+"\x00"+snapshot.Pair.Head), func(ctx context.Context) ([]repository.ReviewFile, error) {
 		if snapshot.LegacyFiles {
 			return service.reader.LegacyFiles(ctx, snapshot.Repo, snapshot.Pair)
 		}
@@ -580,7 +593,7 @@ func (service *repositoryReviewService) comparisonFiles(ctx context.Context, sna
 	})
 }
 func (service *repositoryReviewService) countedComparisonFiles(ctx context.Context, snapshot *repositoryReviewSnapshot) ([]repository.ReviewFile, error) {
-	return cachedReview(ctx, service, fmt.Sprintf("counts:%t\x00", snapshot.LegacyFiles)+snapshot.Repo.Directory+"\x00"+snapshot.Pair.Base+"\x00"+snapshot.Pair.Head, func(ctx context.Context) ([]repository.ReviewFile, error) {
+	return cachedReview(ctx, service, repositoryIncarnationKey(snapshot.Incarnation, fmt.Sprintf("counts:%t\x00", snapshot.LegacyFiles)+snapshot.Repo.Directory+"\x00"+snapshot.Pair.Base+"\x00"+snapshot.Pair.Head), func(ctx context.Context) ([]repository.ReviewFile, error) {
 		files, err := service.comparisonFiles(ctx, snapshot)
 		if err != nil {
 			return nil, err
@@ -604,7 +617,7 @@ func (service *repositoryReviewService) fileContent(ctx context.Context, snapsho
 	for _, file := range files {
 		if file.ID == id {
 			key := "content\x00" + snapshot.Repo.Directory + "\x00" + snapshot.Pair.Base + "\x00" + snapshot.Pair.Head + "\x00" + file.ID + "\x00" + file.OldObject + "\x00" + file.NewObject + "\x00" + file.OldMode + "\x00" + file.NewMode
-			return cachedReview(ctx, service, key, func(ctx context.Context) (repository.ReviewContent, error) {
+			return cachedReview(ctx, service, repositoryIncarnationKey(snapshot.Incarnation, key), func(ctx context.Context) (repository.ReviewContent, error) {
 				return service.reader.Content(ctx, snapshot.Repo, file)
 			})
 		}
@@ -650,7 +663,7 @@ func (s *Server) reviewComparison(ctx context.Context, summary *session.Summary,
 			return reviewComparisonResponse{}, err
 		}
 		historyHead = saved.Pair.Head
-		item, err := cachedReview(ctx, service, "commit\x00"+snapshot.Repo.Directory+"\x00"+snapshot.Repo.GitHub+"\x00"+saved.Pair.Base+"\x00"+saved.Pair.Head+"\x00"+commitSHA, func(ctx context.Context) (repository.ReviewCommit, error) {
+		item, err := cachedReview(ctx, service, repositoryIncarnationKey(snapshot.Incarnation, "commit\x00"+snapshot.Repo.Directory+"\x00"+snapshot.Repo.GitHub+"\x00"+saved.Pair.Base+"\x00"+saved.Pair.Head+"\x00"+commitSHA), func(ctx context.Context) (repository.ReviewCommit, error) {
 			return service.reader.ComparisonCommit(ctx, snapshot.Repo, saved.Pair, commitSHA)
 		})
 		if err != nil {
@@ -661,7 +674,7 @@ func (s *Server) reviewComparison(ctx context.Context, summary *session.Summary,
 		if err != nil {
 			return reviewComparisonResponse{}, err
 		}
-		snapshot, err = service.put(&repositoryReviewSnapshot{Review: snapshot.Review, Slug: summary.Slug, Scope: snapshot.Scope, Repo: snapshot.Repo, Pair: pair, CommitSHA: item.SHA})
+		snapshot, err = service.put(&repositoryReviewSnapshot{Review: snapshot.Review, Slug: summary.Slug, Incarnation: repositoryIncarnation(summary), Scope: snapshot.Scope, Repo: snapshot.Repo, Pair: pair, CommitSHA: item.SHA})
 		if err != nil {
 			return reviewComparisonResponse{}, err
 		}
@@ -685,7 +698,7 @@ func (s *Server) reviewComparison(ctx context.Context, summary *session.Summary,
 			return false
 		}
 		if !contains(files) && !snapshot.LegacyFiles {
-			legacy := &repositoryReviewSnapshot{Review: snapshot.Review, Slug: snapshot.Slug, Scope: snapshot.Scope, Repo: snapshot.Repo, Pair: snapshot.Pair, CommitSHA: snapshot.CommitSHA, Branch: snapshot.Branch, LegacyFiles: true}
+			legacy := &repositoryReviewSnapshot{Review: snapshot.Review, Slug: snapshot.Slug, Incarnation: snapshot.Incarnation, Scope: snapshot.Scope, Repo: snapshot.Repo, Pair: snapshot.Pair, CommitSHA: snapshot.CommitSHA, Branch: snapshot.Branch, LegacyFiles: true}
 			files, err = service.comparisonFiles(ctx, legacy)
 			if err != nil {
 				return reviewComparisonResponse{}, err
@@ -703,7 +716,7 @@ func (s *Server) reviewComparison(ctx context.Context, summary *session.Summary,
 	}
 
 	if snapshot.Branch {
-		if err := service.saveComparison(ctx, summary.Slug, snapshot.Repo.ID, snapshot.Pair); err != nil {
+		if err := service.saveComparison(ctx, summary.Slug, repositoryIncarnationKey(snapshot.Incarnation, snapshot.Repo.ID), snapshot.Pair); err != nil {
 			s.config.Logger.Printf("save comparison for %s/%s: %v", summary.Slug, snapshot.Repo.ID, err)
 		}
 	}

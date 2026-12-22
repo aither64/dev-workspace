@@ -19,9 +19,10 @@ const (
 var errCoordinationUnavailable = errors.New("Operations cannot be read: ")
 
 type coordinationKey struct {
-	workspace, name, slug string
-	profile               hostProfileIdentity
-	thread, incarnation   string
+	workspace, name, slug    string
+	profile                  hostProfileIdentity
+	thread, incarnation      string
+	section, grant, tracking string
 }
 
 type coordinationSnapshot struct {

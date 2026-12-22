@@ -4120,7 +4120,7 @@ func TestLifecycleRetryCompareAndSwapRejectsAReplacementReceipt(t *testing.T) {
 	server.operationMu.Unlock()
 	response := httptest.NewRecorder()
 	server.startLifecycleOperation(
-		response, "example", "archive", "/", []string{"archive", "example"},
+		t.Context(), response, "example", "archive", "/", []string{"archive", "example"},
 		replacement.Options, strings.Repeat("a", 64),
 	)
 	if response.Code != http.StatusConflict ||
@@ -4679,7 +4679,11 @@ func TestShippedBrowserClientMatchesSessionAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	modulePath := filepath.Join(t.TempDir(), "conversation.mjs")
-	for _, name := range []string{"uploads.js", "sync.js", "refresh.js", "questions.js", "citations.js", "retry.js", "retry_activity.js", "delivery_retry.js", "deliveries.js"} {
+	dependencies := []string{"uploads.js", "sync.js", "refresh.js", "questions.js", "citations.js", "retry.js", "retry_activity.js", "delivery_retry.js", "deliveries.js"}
+	if bytes.Contains(asset, []byte("./goal-ui.js?")) {
+		dependencies = append(dependencies, "goal-ui.js")
+	}
+	for _, name := range dependencies {
 		dependency, err := http.Get(httpServer.URL + "/codex/assets/" + name)
 		if err != nil {
 			t.Fatal(err)
@@ -4833,11 +4837,15 @@ func newTestServer(t *testing.T) *Server {
 
 func newTestServerWithTrustedOrigins(t *testing.T, trustedOrigins []string) *Server {
 	t.Helper()
+	return newTestServerWithAuthority(t, trustedOrigins, filepath.Join(t.TempDir(), "authority"))
+}
+
+func newTestServerWithAuthority(t *testing.T, trustedOrigins []string, authorityDir string) *Server {
+	t.Helper()
 	// The host may have a real provider catalog; fixtures opt in explicitly.
 	t.Setenv("DEV_WORKSPACES_CODEX_PROVIDERS", filepath.Join(t.TempDir(), "absent-catalog.json"))
 	workspace := t.TempDir()
-	authorityDir := filepath.Join(t.TempDir(), "authority")
-	if err := os.Mkdir(authorityDir, 0o700); err != nil {
+	if err := os.MkdirAll(authorityDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	profile := filepath.Join(t.TempDir(), "profile")
@@ -4964,18 +4972,24 @@ func TestSessionDetailsRetainsDirectTeamRoster(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	response := httptest.NewRecorder()
-	server.Handler().ServeHTTP(response, httptest.NewRequest("GET", "/api/sessions/example/details", nil))
-	if response.Code != http.StatusOK {
-		t.Fatal(response.Body.String())
-	}
-	var payload struct {
+	type details struct {
 		TeamHTML     string   `json:"teamHTML"`
 		ReadyMembers []string `json:"readyMembers"`
 	}
-	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
-		t.Fatal(err)
+	read := func(member string) details {
+		t.Helper()
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, httptest.NewRequest("GET", "/api/sessions/example/details?member="+member, nil))
+		if response.Code != http.StatusOK {
+			t.Fatal(response.Body.String())
+		}
+		var payload details
+		if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		return payload
 	}
+	payload := read("implementer0")
 	if !strings.Contains(payload.TeamHTML, "implementer0") || strings.Contains(payload.TeamHTML, "No team roster yet") {
 		t.Fatalf("direct roster disappeared during refresh: %s", payload.TeamHTML)
 	}
@@ -4984,6 +4998,36 @@ func TestSessionDetailsRetainsDirectTeamRoster(t *testing.T) {
 		!slices.Equal(payload.ReadyMembers, []string{"implementer0"}) {
 		t.Fatalf("team controls disappeared during refresh: %#v", payload)
 	}
+
+	t.Run("runtime verification timeout", func(t *testing.T) {
+		verify := server.config.VerifyThread
+		t.Cleanup(func() { server.config.VerifyThread = verify })
+		server.config.VerifyThread = func(context.Context, string, string) error { return context.DeadlineExceeded }
+		if members := read("implementer0").ReadyMembers; members != nil {
+			t.Fatalf("runtime verification timeout populated readyMembers: %v", members)
+		}
+		server.config.VerifyThread = verify
+		if members := read("implementer0").ReadyMembers; !slices.Equal(members, []string{"implementer0"}) {
+			t.Fatalf("ready member did not recover: %v", members)
+		}
+	})
+	t.Run("removed member", func(t *testing.T) {
+		if members := read("reviewer0").ReadyMembers; !slices.Equal(members, []string{"implementer0"}) {
+			t.Fatalf("verified removal did not publish the ready list: %v", members)
+		}
+	})
+	t.Run("retirement in progress", func(t *testing.T) {
+		if _, err := store.Update(context.Background(), "example", "thread-1", false, func(roster *teamruntime.Roster) error {
+			roster.Members[0].ProjectID = "11111111-1111-4111-8111-111111111111"
+			roster.Members[0].RetireIntent = "replace"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if members := read("implementer0").ReadyMembers; members != nil {
+			t.Fatalf("unready retained member was treated as removed: %v", members)
+		}
+	})
 }
 
 type memberPageProbe struct {
@@ -5284,7 +5328,7 @@ func TestPiNewSessionFormBrowser(t *testing.T) {
 	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
 		t.Skip("set PORTAL_BROWSER_TEST=1 for the existing Playwright fixture")
 	}
-	for _, mode := range []string{"pi-only", "attachment-controls"} {
+	for _, mode := range []string{"pi-only", "pi-direct", "attachment-controls"} {
 		t.Run(mode, func(t *testing.T) {
 			s := creationSettingsTestServer(t)
 			httpServer := httptest.NewUnstartedServer(nil)
@@ -5296,6 +5340,15 @@ func TestPiNewSessionFormBrowser(t *testing.T) {
 					data := pageData{CreationDate: "2026-11-13", AgentTeams: s.agentTeamsPage(), MaxMessageBytes: session.MaxMessageBytes}
 					if r.URL.Query().Get("unavailable") == "" {
 						data.PiCreation = &piCreationPage{Provider: "Builtin fixture", Digest: strings.Repeat("b", 64), Model: "model-lead", Thinking: "xhigh", ModelsJSON: `[{"model":"model-lead","label":"Lead model","thinking":["high","xhigh"]},{"model":"gpt-6.2-sol","label":"Solo model","thinking":["high"]}]`}
+						if mode == "pi-direct" {
+							digest, effort := strings.Repeat("c", 64), "high"
+							if r.URL.Query().Get("previous") == "1" {
+								digest, effort = strings.Repeat("d", 64), "xhigh"
+							}
+							data.PiCreation.ProviderOptionsJSON = fmt.Sprintf(`{"defaultProvider":"codex-lb","providers":[
+								{"id":"codex-lb","label":"codex-lb","daybreak":false,"piProviderDigest":%q,"defaultModel":"model-lead","defaultEffort":"xhigh","models":[{"model":"model-lead","supportedReasoningEfforts":[{"reasoningEffort":"xhigh"}]}]},
+								{"id":"openai","label":"Codex subscription","daybreak":true,"piProviderDigest":%q,"defaultModel":"model-lead","defaultEffort":%q,"models":[{"model":"model-lead","supportedReasoningEfforts":[{"reasoningEffort":%q}]}]}]}`, data.PiCreation.Digest, digest, effort, effort)
+						}
 					}
 					s.render(w, "index", data)
 					return

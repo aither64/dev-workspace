@@ -1,4 +1,13 @@
 {
+  lockedLinuxNative,
+  verifyComposer,
+  standaloneAttach,
+  standaloneEnrollment,
+  standaloneManagedNew,
+  standaloneGatewayTurns,
+  nativeLocales,
+}:
+{
   activationEnvironmentAliases ? [ ],
   bash,
   buildGoModule,
@@ -25,14 +34,21 @@
   ruby,
   runCommand,
   routerSocket,
+  snajpagentPackage ? null,
+  snajpagentManagedSessionRevision ? null,
+  snajpagentNativeTeamRevision ? null,
+  snajpagentNativeTeamGoalsRevision ? null,
+  snajpagentNativeDirectRevision ? null,
   systemd,
   teamConfig ? null,
   coordinationConfig ? null,
   machineIdentityConfig ? null,
   integrationConfig ? null,
   piProviderConfig ? null,
+  piDirectProviderConfig ? null,
   piModelConfig ? null,
   providerFallbackConfig ? null,
+  portalServing ? null,
   tmux,
   userNamespace ? "dev-workspaces",
   util-linux,
@@ -41,6 +57,265 @@
   src,
 }:
 let
+  previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
+  servingReader = if portalServing == null then null else portalServing.historyReader or null;
+  earlierHistoryReaderRevision = "f4ccd57b02be9dc3ad5b6922cca285ad2f103557";
+  earlierFrontierReaderRevision = "772dc353cb2302694d826c2cd382071cebc0e3d0";
+  retainedReaderProofs = {
+    "6e5946ded608756dd15f6cd114fc1e569aeeca00" = "c070fab4a9904b983710f2832f376f86fdc83619d77f8ed355aae2b6c14a517b";
+    "${earlierHistoryReaderRevision}" = "af621540625233207250a604f2f0ae661ba6b45bd9048ab1e0757737e76aec07";
+    "${earlierFrontierReaderRevision}" = "fd5f828df0c90d60c615047b18ad479464548a1ad2cb0c00317f450104072e5a";
+  };
+  retainedReaderSHA256 = if servingReader == null then null else retainedReaderProofs.${servingReader.revision} or null;
+  qualifiedRetainedReader = retainedReaderSHA256 != null;
+  primaryPackage = if portalServing == null then null else portalServing.primaryPackage or null;
+  primaryServingReader = if portalServing == null then null else portalServing.primaryHistoryReader or null;
+  newPrimaryWriterRevision = "a3b672cd62b73af1f699eda0de2512473da174ed";
+  originalPrimaryReaderProof = {
+    revision = "0cca80ce3670c2f8e26af0cedc19803fb18e8b6e";
+    sha256 = "6924e59d074d2ebed099d1cebefb1ec69c923c5ecb2bcf39af362ac1e3dd0b3b";
+  };
+  viewerPrimaryReaderProof = {
+    revision = "4dff61b1f024810e52199f642c9423afde116e45";
+    sha256 = "39e9e319bacf2910fd96827c8c5c0a1bfc4d58c07117c78b292fde35e97118e5";
+  };
+  newPrimaryOwnWriter = (portalServing.useOwnWriter or false)
+    && managedSessionPackage != null
+    && managedSessionPackage.sourceRevision == newPrimaryWriterRevision;
+  # A serving artifact cannot become the workspace runtime. Its instance unit
+  # and launcher bind the reviewed frontend to one existing runtime closure.
+  servingDeclaration =
+    if portalServing == null then null else
+    let
+      reader = servingReader;
+      paired = portalServing.pairedPackage or null;
+      primary = primaryPackage;
+      ownWriter = portalServing ? useOwnWriter;
+    in
+    assert lib.assertMsg (
+      builtins.isAttrs portalServing
+      && builtins.all (name: builtins.elem name [ "workspaceName" "workspaceRoot" "runtimePackage" "historyReader" "primaryHistoryReader" "freshManagedNew" "pairedPackage" "useOwnWriter" "primaryPackage" "previousPrimaryPackage" ]) (builtins.attrNames portalServing)
+      && builtins.isBool (portalServing.freshManagedNew or false)
+      && builtins.match "[a-z0-9][a-z0-9-]{0,62}" portalServing.workspaceName != null
+      && builtins.match "/[^\n\r]+" portalServing.workspaceRoot != null
+      && lib.isDerivation portalServing.runtimePackage
+      && (paired == null || (
+        (portalServing.freshManagedNew or false)
+        && lib.isDerivation paired
+        && toString paired != toString portalServing.runtimePackage
+      ))
+      && (!ownWriter || (portalServing.useOwnWriter == true && paired != null && reader != null))
+      && (primary == null || (
+        !ownWriter
+        && paired != null
+        && reader != null
+        && lib.isDerivation primary
+        && toString primary != toString paired
+        && toString primary != toString portalServing.runtimePackage
+      ))
+      && (previousPrimary == null || (
+        ownWriter
+        && primary == null
+        && lib.isDerivation previousPrimary
+        && toString previousPrimary != toString paired
+        && toString previousPrimary != toString portalServing.runtimePackage
+      ))
+      && (!qualifiedRetainedReader || (!ownWriter && (reader.nativePlain or false) == true))
+      && (!(reader.earlier or false) || (
+        (reader.revision == earlierHistoryReaderRevision || reader.revision == earlierFrontierReaderRevision)
+        && (reader.readSteps or false)
+      ))
+      && (!newPrimaryOwnWriter || (
+        previousPrimary != null && reader.revision == originalPrimaryReaderProof.revision
+      ))
+      && (primaryServingReader == null || (
+        primary != null
+        && builtins.attrNames (builtins.removeAttrs primaryServingReader [ "readSteps" "sessionTiming" ]) == [ "package" "revision" ]
+        && builtins.isBool (primaryServingReader.readSteps or false)
+        && builtins.isBool (primaryServingReader.sessionTiming or false)
+        && lib.isDerivation primaryServingReader.package
+        && primaryServingReader.revision == viewerPrimaryReaderProof.revision
+        && (primaryServingReader.package.sourceRevision or null) == primaryServingReader.revision
+        && qualifiedRetainedReader
+        && (reader.nativePlain or false) == true
+        && toString primaryServingReader.package != toString reader.package
+      ))
+      && (reader == null || (
+        (builtins.attrNames reader == [ "package" "revision" ]
+          || (builtins.attrNames (builtins.removeAttrs reader (lib.optionals qualifiedRetainedReader [ "readSteps" "sessionTiming" "earlier" ]))
+              == [ "nativePlain" "package" "revision" ]
+            && reader.nativePlain == true && paired != null && (primary != null || previousPrimary != null)
+            && builtins.isBool (reader.readSteps or false) && builtins.isBool (reader.sessionTiming or false)
+            && builtins.isBool (reader.earlier or false)))
+        && lib.isDerivation reader.package
+        && builtins.match "[0-9a-f]{40}" reader.revision != null
+        && (reader.package.sourceRevision or null) == reader.revision
+      ))
+    ) "portal serving requires one exact workspace, runtime and optional reviewed reader or selected pair";
+    writeText "workspace-portal-serving.json" (builtins.toJSON ({
+      schema = 1;
+      inherit (portalServing) workspaceName workspaceRoot;
+      runtimeRoot = toString portalServing.runtimePackage;
+      reader = if reader == null then "" else "${reader.package}/bin/snajpagent";
+    } // lib.optionalAttrs (portalServing.freshManagedNew or false) { freshManagedNew = true; }
+      // lib.optionalAttrs (paired != null) { pairedPackage = toString paired; }
+      // lib.optionalAttrs ownWriter { useOwnWriter = true; }
+      // lib.optionalAttrs (primary != null) { primaryPackage = toString primary; }
+      // lib.optionalAttrs (previousPrimary != null) { previousPrimaryPackage = toString previousPrimary; }));
+  snajpagentRuntimeManifest = writeText "dev-workspace-snajpagent-runtime.json" (builtins.toJSON {
+    schema = 1;
+    host_launcher_contract = 1;
+    launch_request_schema = 1;
+    supervisor_protocol = 1;
+  });
+  # Validate the effective package here, including after a caller uses override.
+  managedSessionPackage = lockedLinuxNative "managed session" snajpagentManagedSessionRevision;
+  nativeTeamPackage = lockedLinuxNative "native Team" snajpagentNativeTeamRevision;
+  nativeTeamGoalsPackage = lockedLinuxNative "native Team goals" snajpagentNativeTeamGoalsRevision;
+  nativeDirectPackage = lockedLinuxNative "native direct subscription" snajpagentNativeDirectRevision;
+  # These proofs exercise real credential xattrs on the exact packaged native
+  # executable outside the Nix sandbox. Each marker keeps its own proof.
+  nativeProofs = {
+    "2b177b849d910b9a2857a747448f402af13d73de" = {
+      sha256 = "01ed3d0b531221ce4728c510bfaa6357c6fc82f254b3fa2a8a59064b53a3a5b3";
+      teamFallback = true;
+    };
+    "3fd5bbef2f160f4ef6cde9072206de9b4bc63056" = {
+      sha256 = "56fbe69519c300297319b99ddcb495318be8bd43087df15e8508ad93b7e520cf";
+      teamFallback = true;
+      directSubscription = true;
+    };
+    "013582ae032b62ecdecdeb9f47a594e400010930" = {
+      sha256 = "206153dfdad41c803852b7dcf0fe5461da56433d971ee32c308a40ac49a3c1da";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+    };
+    "818e80c62557afc49fe7a10dd914990f54c2e908" = {
+      sha256 = "40f4f8207e5384ea2327300bc33e623002e89494d3b0f430f4c2d83c43229ef7";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+    };
+    "f8710c27fc7670f363ef8105ebdccbb4d3d69639" = {
+      sha256 = "5a1c448ffb345ddd3b7984a140972736d285e87aa41a3d1973fc7da43d8b2562";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+    };
+    "46b7c8b5d6d39e5191d648dd3e0067c010bfdfef" = {
+      sha256 = "06c58e26a80d2067527d1ceda54b95c8a7482a256ca9efee22bc587dff16f629";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+    };
+    "4b807ecf82496e2460489300ac34350e788a5008" = {
+      sha256 = "cd26f2132c86ad9e2fe5d3990483a91d0b6b350b01f983413a9a05c5e527e537";
+      testStoreSHA256 = "b29494c7be66bdc10f0b9fea32ed75f1b3272cc9e895da56479678524abc44d4";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+    };
+    "80ab8c2930d75b7ae40be18dd1e0aeaf15aa491e" = {
+      sha256 = "576f4bf307bae53acd06040f8fd381dfc4bd025eeacac94f56d4d09a8932dbc3";
+      testStoreSHA256 = "495c76a62f8ee980f056dc65d97757000a5605818cb7b380fad17ef6660c9358";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+    };
+    "971f0d543f2f57be5fece21a7ee12e5d96af6906" = {
+      sha256 = "0c25f0d216b43dc8204d86b852371c8b0340cdf9e22b5985bf51e65bc5eec8e1";
+      testStoreSHA256 = "4facf8f4e1c8580142b46b18188170c750d4febcd70c46f8646e460cf9dd9b59";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+    };
+    "${newPrimaryWriterRevision}" = {
+      sha256 = "bcd9a8ddc4fb8412a42c682eac5195623be2fa81bf8b59cf1327ecfd80ae785e";
+      testStoreSHA256 = "cbf95f8d543a33b141ac6aac86a309138656acfb3b9b86c2b7fe2ee74b213dc5";
+      teamFallback = true;
+      directSubscription = true;
+      fixedPrimarySelection = true;
+      fileContinuity = true;
+      wholeFork = true;
+      wholeForkDirectV1 = true;
+    };
+  };
+  nativeProof =
+    if managedSessionPackage == null then { }
+    else nativeProofs.${managedSessionPackage.sourceRevision} or { };
+  # Match the proof decoder built alongside the qualified native writer.
+  nativeTeamTestStore =
+    if nativeTeamPackage == null || !(nativeProof ? testStoreSHA256) then null
+    else nativeTeamPackage.overrideAttrs {
+      pname = "snajpagent-writer-proof-test-store";
+      buildFlags = [ "tests/test_store" ];
+      installPhase = ''install -m0555 tests/test_store "$out"'';
+      postInstall = "";
+      dontFixup = true;
+      doInstallCheck = false;
+    };
+  stageNativeTeamTestStore = directory: lib.optionalString (nativeTeamTestStore != null) ''
+    # store_history resolves its own file path before looking for test_store.
+    test -x ${nativeTeamTestStore}
+    printf '%s  %s\n' '${nativeProof.testStoreSHA256}' '${nativeTeamTestStore}' | \
+      ${coreutils}/bin/sha256sum --check
+    mkdir "${directory}/tests"
+    cp -R "$team_fixture_root/tests/." "${directory}/tests/"
+    chmod -R u+w "${directory}/tests"
+    ln -s ${nativeTeamTestStore} "${directory}/tests/test_store"
+    team_fixture_root="${directory}"
+  '';
+  nativeTeamFallbackQualified = nativeTeamPackage != null
+    && (nativeProof.teamFallback or false);
+  nativeFileContinuityQualified = managedSessionPackage != null
+    && (nativeProof.fileContinuity or false);
+  nativeWholeForkQualified = managedSessionPackage != null
+    && (nativeProof.wholeFork or false);
+  nativeWholeForkDirectV1Qualified = nativeWholeForkQualified && nativeDirectPackage != null
+    && (nativeProof.wholeForkDirectV1 or false);
+  # Qualify the exact packaged writer with the fixed-primary fixture on the
+  # host before recording its digest and proof, as for the other xattr cases.
+  nativeTeamPrimarySelectionQualified = nativeTeamPackage != null
+    && (nativeProof.fixedPrimarySelection or false);
+  attachPackage =
+    if standaloneAttach != null then standaloneAttach.package else managedSessionPackage;
+  attachLocales = if standaloneAttach != null then standaloneAttach.glibcLocales else nativeLocales;
+  enrollmentPackage =
+    if standaloneEnrollment != null then standaloneEnrollment else managedSessionPackage;
+  managedNewPackage =
+    if standaloneManagedNew != null then standaloneManagedNew else managedSessionPackage;
+  gatewayTurnsPackage =
+    if standaloneGatewayTurns != null then standaloneGatewayTurns else managedSessionPackage;
+  usesCanonicalNative =
+    canonical:
+    canonical == null
+    || (
+      lib.isDerivation snajpagentPackage
+      && (snajpagentPackage.sourceRevision or null) == canonical.sourceRevision
+      && snajpagentPackage.drvPath == canonical.drvPath
+      && snajpagentPackage.outPath == canonical.outPath
+      && toString snajpagentPackage == toString canonical
+    );
+  selectedNative =
+    if attachPackage != null then attachPackage
+    else if enrollmentPackage != null then enrollmentPackage
+    else if managedNewPackage != null then managedNewPackage
+    else snajpagentPackage;
+  snajpagentExecutable = "${selectedNative}/bin/snajpagent";
   reviewAssets = import ./review-ui.nix {
     inherit buildNpmPackage lib git doCheck;
   };
@@ -64,7 +339,16 @@ let
   };
   contractPython = python3.withPackages (pythonPackages: [ pythonPackages.jsonschema ]);
   piProviderJSON = if piProviderConfig == null then null else builtins.toJSON piProviderConfig;
-  piModelJSON = if piModelConfig == null then null else builtins.toJSON piModelConfig;
+  piModelJSON = if piModelConfig == null || !(piModelConfig.providers ? openai) then null
+    else builtins.toJSON { providers.openai = piModelConfig.providers.openai; };
+  piDirectModels = if piModelConfig == null || !(piModelConfig.providers ? openai-codex) then null
+    else writeText "dev-workspace-pi-direct-models.json" (builtins.toJSON {
+      providers.openai-codex = piModelConfig.providers.openai-codex;
+    });
+  piInitialProviderSelection = writeText "dev-workspace-pi-initial-provider-selection.json"
+    ((builtins.toJSON { schema = 1; pi_initial_provider_selection = 2; }) + "\n");
+  piDirectProviderCatalog = if piDirectProviderConfig == null then null
+    else writeText "dev-workspace-pi-direct-providers.json" (builtins.toJSON piDirectProviderConfig);
   validProviderFallbackConfig = (import ./provider-fallback.nix { inherit lib; }) providerFallbackConfig;
   providerFallbackJSON = if providerFallbackConfig == null then null else writeText
     "dev-workspace-provider-fallback.json" (builtins.toJSON providerFallbackConfig);
@@ -113,34 +397,38 @@ let
       builtins.isAttrs piModelConfig
       && builtins.attrNames piModelConfig == [ "providers" ]
       && builtins.isAttrs piModelConfig.providers
-      && builtins.attrNames piModelConfig.providers == [ "openai" ]
-      && builtins.isAttrs piModelConfig.providers.openai
-      && builtins.attrNames (builtins.removeAttrs piModelConfig.providers.openai [ "modelOverrides" "models" ]) == [ "api" "baseUrl" ]
-      && (
-        !(piModelConfig.providers.openai ? modelOverrides)
-        || validPiModelOverrides piModelConfig.providers.openai.modelOverrides
-      )
-      && (!(piModelConfig.providers.openai ? models) || validPiPhysicalModels piModelConfig.providers.openai)
-      && piModelConfig.providers.openai.api == "openai-responses"
-      && builtins.isString piModelConfig.providers.openai.baseUrl
-      && builtins.stringLength piModelJSON <= 65536
+      && builtins.attrNames piModelConfig.providers != []
+      && builtins.all (name: builtins.elem name [ "openai" "openai-codex" ]) (builtins.attrNames piModelConfig.providers)
+      && (!(piModelConfig.providers ? openai) || (
+        let gateway = piModelConfig.providers.openai;
+        in builtins.isAttrs gateway
+        && builtins.attrNames (builtins.removeAttrs gateway [ "modelOverrides" "models" ]) == [ "api" "baseUrl" ]
+        && (!(gateway ? modelOverrides) || validPiModelOverrides gateway.modelOverrides)
+        && (!(gateway ? models) || validPiPhysicalModels gateway)
+        && gateway.api == "openai-responses"
+        && builtins.isString gateway.baseUrl
+        && builtins.stringLength piModelJSON <= 65536
+      ))
+      && (!(piModelConfig.providers ? openai-codex) || (
+        let direct = piModelConfig.providers.openai-codex;
+        in builtins.isAttrs direct
+        && builtins.attrNames direct == [ "api" "baseUrl" "models" ]
+        && direct.api == "openai-codex-responses"
+        && direct.baseUrl == "https://chatgpt.com/backend-api"
+        && validPiPhysicalModels direct
+        && builtins.stringLength (builtins.toJSON direct) <= 65472
+      ))
     );
   piProviderCatalog =
     if piProviderJSON == null then null else writeText "dev-workspace-pi-providers.json" piProviderJSON;
-  validPiProviderConfig =
-    piProviderConfig == null
-    || (
-      builtins.isAttrs piProviderConfig
-      &&
-        builtins.attrNames piProviderConfig == [
-          "catalog"
-          "default"
-          "schema"
-        ]
-      && piProviderConfig.schema == 1
-      && builtins.isAttrs piProviderConfig.catalog
-      && builtins.isAttrs piProviderConfig.default
-      && builtins.stringLength piProviderJSON <= 1048576
+  validPiProviderConfig = config:
+    config == null || (
+      builtins.isAttrs config
+      && builtins.attrNames config == [ "catalog" "default" "schema" ]
+      && config.schema == 1
+      && builtins.isAttrs config.catalog
+      && builtins.isAttrs config.default
+      && builtins.stringLength (builtins.toJSON config) <= 1048576
     );
   validActivationEnvironmentAliases =
     builtins.isList activationEnvironmentAliases
@@ -340,10 +628,49 @@ let
 in
 assert lib.assertMsg validActivationEnvironmentAliases
   "dev-workspace activation environment aliases must be unique uppercase names";
-assert lib.assertMsg validPiProviderConfig
+assert lib.assertMsg (usesCanonicalNative attachPackage)
+  "snajpagent terminal attach requires the canonical locked native derivation and output";
+assert lib.assertMsg (usesCanonicalNative enrollmentPackage)
+  "snajpagent Codex enrollment requires the canonical locked native derivation and output";
+assert lib.assertMsg (usesCanonicalNative managedNewPackage)
+  "snajpagent managed New requires the canonical locked native derivation and output";
+assert lib.assertMsg (
+  managedSessionPackage == null || (verifyComposer codexWebSrc codexWebVersion && usesCanonicalNative managedSessionPackage)
+) "snajpagent managed sessions require the qualified shared composer and canonical locked native output";
+assert lib.assertMsg (
+  nativeTeamPackage == null || (
+    managedSessionPackage != null
+    && nativeTeamPackage.drvPath == managedSessionPackage.drvPath
+    && nativeTeamPackage.outPath == managedSessionPackage.outPath
+    && usesCanonicalNative nativeTeamPackage
+  )
+) "snajpagent native Team requires the exact locked managed session executable";
+assert lib.assertMsg (
+  nativeTeamGoalsPackage == null || (
+    nativeTeamPackage != null
+    && nativeTeamGoalsPackage.drvPath == nativeTeamPackage.drvPath
+    && nativeTeamGoalsPackage.outPath == nativeTeamPackage.outPath
+  )
+) "snajpagent native Team goals require the exact locked native Team executable";
+assert lib.assertMsg (
+  nativeDirectPackage == null || (
+    managedSessionPackage != null
+    && nativeDirectPackage.drvPath == managedSessionPackage.drvPath
+    && nativeDirectPackage.outPath == managedSessionPackage.outPath
+    && (nativeProof.directSubscription or false)
+  )
+) "snajpagent native direct subscription requires a proved locked managed session executable";
+assert lib.assertMsg (
+  gatewayTurnsPackage == null || (managedNewPackage != null && usesCanonicalNative gatewayTurnsPackage)
+) "snajpagent gateway turns require managed New with the canonical locked native derivation and output";
+assert lib.assertMsg (validPiProviderConfig piProviderConfig)
   "dev-workspace piProviderConfig requires a schema-1 catalog/default object bounded to 1 MiB";
+assert lib.assertMsg (validPiProviderConfig piDirectProviderConfig
+  && ((piDirectProviderCatalog == null) == (piDirectModels == null))
+  && (piDirectProviderCatalog == null || piProviderCatalog != null))
+  "dev-workspace direct Pi requires a paired model configuration and separate schema-1 provider catalog";
 assert lib.assertMsg validPiModelConfig
-  "dev-workspace piModelConfig requires one bounded native OpenAI Responses endpoint";
+  "dev-workspace piModelConfig requires bounded built-in OpenAI Responses configurations";
 assert lib.assertMsg validProviderFallbackConfig
   "dev-workspace providerFallbackConfig requires strict schema-1 rules with one transition and no effort override";
 assert lib.assertMsg validUserNamespace
@@ -369,7 +696,7 @@ buildGoModule ({
 
   inherit src doCheck;
   modRoot = "portal";
-  vendorHash = "sha256-s1A1Uz/7rqoWuElgXAkbuA7req1JrTSJa9KqyJoaLsY=";
+  vendorHash = "sha256-4VNUluaU7SMvNruKJAaTlqrio5/dW9x26sCs0jzeSAQ=";
 
   postPatch = ''
     expected=${lib.escapeShellArg codexWebVersion}
@@ -384,16 +711,59 @@ buildGoModule ({
   '';
 
   subPackages = [ "cmd/workspace-portal" ];
+  ldflags = lib.optionals (servingReader != null && (servingReader.nativePlain or false)) (
+    [ "-X main.portalServingNativePlainReader=${servingReader.package}/bin/snajpagent" ]
+    ++ lib.optional (qualifiedRetainedReader || builtins.elem servingReader.revision [
+      "77aeeb1c2f897df9fc4db22b975c969cb9f12ed8"
+      "9c1ff32e7a488f4999b8d1265e05644bd9fc48fd"
+      "a44e89b4c489a7cb8c06f9414b3d376988ee9357"
+      "6969ef8c53016e900831a78876b18b34a4470688"
+      "0e56d97ba9265b8e692bd1457b0891eaf182f58c"
+      "fce8cadf93f0a74239ece1b052fae2e66fbee8b4"
+    ]) "-X main.portalServingTimerDueReader=${servingReader.package}/bin/snajpagent"
+    ++ lib.optional (qualifiedRetainedReader || builtins.elem servingReader.revision [
+      "9c1ff32e7a488f4999b8d1265e05644bd9fc48fd"
+      "a44e89b4c489a7cb8c06f9414b3d376988ee9357"
+      "6969ef8c53016e900831a78876b18b34a4470688"
+      "0e56d97ba9265b8e692bd1457b0891eaf182f58c"
+      "fce8cadf93f0a74239ece1b052fae2e66fbee8b4"
+    ]) "-X main.portalServingGoalFieldReader=${servingReader.package}/bin/snajpagent"
+  ) ++ lib.optionals qualifiedRetainedReader (
+    [ "-X main.portalServingRetainedReaderSHA256=${retainedReaderSHA256}" ]
+    ++ lib.optional (servingReader.readSteps or false)
+      "-X main.portalServingReadStepsReader=${servingReader.package}/bin/snajpagent"
+    ++ lib.optional (servingReader.sessionTiming or false)
+      "-X main.portalServingSessionTimingReader=${servingReader.package}/bin/snajpagent"
+    ++ lib.optional (servingReader.earlier or false)
+      "-X main.portalServingEarlierReader=${servingReader.package}/bin/snajpagent"
+    ++ lib.optional ((servingReader.earlier or false) && servingReader.revision == earlierFrontierReaderRevision)
+      "-X main.portalServingEarlierFrontierReader=${servingReader.package}/bin/snajpagent"
+  ) ++ lib.optionals (primaryServingReader != null) (
+    [
+      "-X main.portalServingPrimaryReader=${primaryServingReader.package}/bin/snajpagent"
+      "-X main.portalServingBoundFailedDirectWriterSHA256=${nativeProofs.${newPrimaryWriterRevision}.sha256}"
+      "-X main.portalServingBoundFailedDirectReaderSHA256=${viewerPrimaryReaderProof.sha256}"
+    ]
+    ++ lib.optional (primaryServingReader.readSteps or false)
+      "-X main.portalServingPrimaryReadStepsReader=${primaryServingReader.package}/bin/snajpagent"
+    ++ lib.optional (primaryServingReader.sessionTiming or false)
+      "-X main.portalServingPrimarySessionTimingReader=${primaryServingReader.package}/bin/snajpagent"
+  );
   nativeBuildInputs = [ makeWrapper ];
 
   postInstall = ''
     mkdir -p "$out/libexec/workspace-portal" "$out/share/dev-workspace"
+    ${lib.optionalString (snajpagentPackage != null) ''
+      ln -s ${snajpagentExecutable} "$out/bin/snajpagent"
+      install -Dm444 ${snajpagentRuntimeManifest} "$out/share/dev-workspace/snajpagent-runtime.json"
+    ''}
     ${lib.optionalString (providerFallbackJSON != null) ''
       install -Dm444 ${providerFallbackJSON} "$out/share/dev-workspace/provider-fallback.json"
     ''}
     ln -s ${codex} "$out/libexec/codex"
     ln -s ${piWorker}/libexec/pi-runtime "$out/libexec/pi-runtime"
     install -Dm444 ${piRuntimeManifest} "$out/share/dev-workspace/pi-runtime.json"
+    install -Dm444 ${piInitialProviderSelection} "$out/share/dev-workspace/pi-initial-provider-selection.json"
     install -Dm444 ${piWorker}/share/dev-workspace/pi-worker.json \
       "$out/share/dev-workspace/pi-worker.json"
     ${lib.optionalString (piModels != null) ''
@@ -401,6 +771,10 @@ buildGoModule ({
     ''}
     ${lib.optionalString (piProviderCatalog != null) ''
       install -Dm444 ${piProviderCatalog} "$out/share/dev-workspace/pi-providers.json"
+    ''}
+    ${lib.optionalString (piDirectProviderCatalog != null) ''
+      install -Dm444 ${piDirectProviderCatalog} "$out/share/dev-workspace/pi-direct-providers.json"
+      install -Dm444 ${piDirectModels} "$out/share/dev-workspace/pi-direct-models.json"
     ''}
     install -Dm444 ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"
     install -Dm755 ${src}/libexec/dev-session \
@@ -447,7 +821,7 @@ buildGoModule ({
       "$out/libexec/workspace-archive-recovery.rb"
     ln -s ../workspace-archive-recovery.rb \
       "$out/libexec/workspace-portal/workspace-archive-recovery.rb"
-    for name in workspace-tracking-summaries workspace-source-checkout workspace-cleanup-permissions workspace-session-services workspace-session-backends workspace-session-fork; do
+    for name in workspace-tracking-summaries workspace-source-checkout workspace-cleanup-permissions workspace-session-services workspace-session-backends workspace-session-fork workspace-start-options; do
       install -Dm644 "${src}/libexec/$name.rb" "$out/libexec/$name.rb"
       ln -s "../$name.rb" "$out/libexec/workspace-portal/$name.rb"
     done
@@ -569,16 +943,20 @@ buildGoModule ({
         --set-default DEV_WORKSPACES_NAMESPACE ${lib.escapeShellArg userNamespace} \
         --set-default DEV_WORKSPACES_ROUTER_SOCKET ${lib.escapeShellArg routerSocket}
     done
+    mkdir -p "$out/share/dev-workspace/session-tools"
+    ln -s ../../../bin/dev-session "$out/share/dev-workspace/session-tools/dev-session"
   '';
 
   postFixup = ''
     mkdir -p "$TMPDIR/workspace"
     test -x "$out/bin/dev-session"
+    test "$(readlink -f "$out/share/dev-workspace/session-tools/dev-session")" = "$out/bin/dev-session"
     test -x "$out/bin/workspace-host"
     test -f "$out/share/workspace-portal/runtime-contract.json"
     test -f "$out/share/dev-workspace/extensions.json"
     test -f "$out/share/dev-workspace/package.json"
     cmp ${piRuntimeManifest} "$out/share/dev-workspace/pi-runtime.json"
+    cmp ${piInitialProviderSelection} "$out/share/dev-workspace/pi-initial-provider-selection.json"
     cmp ${piWorker}/share/dev-workspace/pi-worker.json "$out/share/dev-workspace/pi-worker.json"
     ${
       if piModels == null then
@@ -606,6 +984,11 @@ buildGoModule ({
           "$out/bin/workspace-portal" pi-providers validate --package-root "$out"
         ''
     }
+    ${lib.optionalString (piDirectProviderCatalog != null) ''
+      cmp ${piDirectProviderCatalog} "$out/share/dev-workspace/pi-direct-providers.json"
+      cmp ${piDirectModels} "$out/share/dev-workspace/pi-direct-models.json"
+      ${coreutils}/bin/chmod 444 "$out/share/dev-workspace/pi-direct-providers.json" "$out/share/dev-workspace/pi-direct-models.json"
+    ''}
     test -r "$out/libexec/pi-runtime/worker.mjs"
     ${ruby}/bin/ruby -I "$out/libexec/workspace-portal" -r workspace-session-backends -e \
       'abort "missing installed session backend helper" unless defined?(WorkspaceSessionBackends)'
@@ -614,6 +997,280 @@ buildGoModule ({
     grep -Fq '# Resource claims and session notifications' "$TMPDIR/installed-coordination-guide"
     grep -Fq '# Coordination operations and recovery' "$TMPDIR/installed-coordination-guide"
     test -x "$out/bin/workspace-portal"
+    ${lib.optionalString (snajpagentPackage != null) ''
+      test -x "$out/bin/snajpagent"
+      test "$(readlink "$out/bin/snajpagent")" = ${snajpagentExecutable}
+      ${ruby}/bin/ruby -r ${src}/libexec/workspace-snajpagent-host.rb - "$out" "$TMPDIR/workspace" <<'RUBY'
+      package, workspace = ARGV
+      instance = '11111111-1111-4111-8111-111111111111'
+      request = WorkspaceSnajpagentHost::Request.new(JSON.generate({
+        schema: 1, workspace: File.realpath(workspace), slug: '2026-09-03-candidate',
+        session_incarnation: 'a' * 64, binding_revision: 1, instance_id: instance,
+        request_id: '22222222-2222-4222-8222-222222222222', app_store_path: package
+      }), instance)
+      abort 'unexpected snajpagent supervisor entry point' unless request.executable == File.join(package, 'bin/workspace-portal')
+      RUBY
+      if "$out/bin/workspace-portal" snajpagent-runtime supervise >"$TMPDIR/snajpagent-supervise.log" 2>&1; then
+        echo 'snajpagent supervisor accepted a missing launch request' >&2
+        exit 1
+      fi
+      grep -F 'snajpagent supervisor launch identity mismatch' "$TMPDIR/snajpagent-supervise.log"
+
+      fixture="$TMPDIR/snajpagent-login-status"
+      mkdir -m700 "$fixture" "$fixture/dotdir" "$fixture/auth"
+      mkdir -m755 "$fixture/dotdir/auth"
+      cat >"$fixture/config.ini" <<'INI'
+      [provider codex]
+      auth = chatgpt
+      base_url = https://chatgpt.com/backend-api/codex
+      INI
+      # Use the launcher's flag order. Local status checks the explicit empty
+      # store without authenticating or contacting the provider.
+      ${coreutils}/bin/env -i HOME="$fixture" SHELL=${bash}/bin/bash \
+        "$out/bin/snajpagent" --dotdir "$fixture/dotdir" --config "$fixture/config.ini" \
+        --auth-dir "$fixture/auth" login status >"$fixture/status"
+      grep -Fx 'codex: chatgpt (not logged in)' "$fixture/status"
+    ''}
+    ${lib.optionalString (attachPackage != null) ''
+      (
+        set -e
+        # A short directory keeps the fixture's Unix socket within sun_path.
+        attach_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-attach.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$attach_tmp"' EXIT
+        attach_test=${lib.escapeShellArg "${attachPackage.src}/tests/test_session_attach_fd.py"}
+        printf '%s  %s\n' fcfcb2437331c71c49107a2ea40bd7b600326bf8d7c3339d79b5d239e2fbc119 "$attach_test" \
+          | ${coreutils}/bin/sha256sum --check
+        # timeout signals the process group, including any fixture child.
+        ${coreutils}/bin/timeout --kill-after=5s 60s \
+          ${coreutils}/bin/env -i HOME="$attach_tmp" TMPDIR="$attach_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${attachLocales}/lib/locale/locale-archive \
+          ${contractPython}/bin/python3 "$attach_test" "$out/bin/snajpagent"
+        printf '%s\n' '{"schema":1,"terminal_fd_contract":1}' >"$attach_tmp/marker.json"
+        install -Dm444 "$attach_tmp/marker.json" "$out/share/dev-workspace/snajpagent-terminal-attach.json"
+      )
+    ''}${lib.optionalString (enrollmentPackage != null) ''
+      (
+        set -eu
+        umask 077
+        shopt -s dotglob nullglob
+        enrollment_tmp=$(${coreutils}/bin/mktemp -d "$TMPDIR/snajpagent-enrollment.XXXXXXXX")
+        trap '${coreutils}/bin/rm -rf -- "$enrollment_tmp"' EXIT
+        enrollment_home="$enrollment_tmp/home"
+        enrollment_auth="$enrollment_tmp/auth"
+        ${coreutils}/bin/mkdir -m700 "$enrollment_home" "$enrollment_auth"
+
+        enrollment_inventory() {
+          # Ignore access times. Include name, inode, metadata and link count.
+          ${coreutils}/bin/stat -c '%n:%d:%i:%f:%h:%s:%y:%z' -- \
+            "$enrollment_auth" "$enrollment_home" "$enrollment_auth"/* "$enrollment_home"/*
+        }
+
+        check_enrollment() {
+          enrollment_inventory >"$enrollment_tmp/before" || return 1
+          printf 'enrollment-v1 %s\n' "$1" >"$enrollment_tmp/expected" || return 1
+          (
+            ulimit -f 1 || exit 1
+            exec ${coreutils}/bin/timeout --kill-after=1s 5s \
+              ${coreutils}/bin/env -i HOME="$enrollment_home" TMPDIR="$enrollment_tmp" \
+              "$out/bin/snajpagent" --internal-codex-enrollment-v1
+          ) </dev/null >"$enrollment_tmp/stdout" 2>"$enrollment_tmp/stderr" || return 1
+          test ! -s "$enrollment_tmp/stderr" || return 1
+          cmp -s "$enrollment_tmp/expected" "$enrollment_tmp/stdout" || return 1
+          enrollment_inventory >"$enrollment_tmp/after" || return 1
+          cmp -s "$enrollment_tmp/before" "$enrollment_tmp/after"
+        }
+
+        check_enrollment absent 3<"$enrollment_auth" || exit 1
+        # Synthetic method record from the native login storage fixture.
+        expiry_ms=$(( ($(${coreutils}/bin/date +%s) + 3600) * 1000 ))
+        printf '%s\n' \
+          '{"kind":"chatgpt","base_url":"https://chatgpt.com/backend-api/codex",' \
+          '"access_token":"stored-login-fixture-token","refresh_token":"enrollment-fixture-refresh",' \
+          '"account_id":"enrollment-fixture-account",' \
+          "\"expires_at_ms\":$expiry_ms}" >"$enrollment_tmp/record.json"
+        ${coreutils}/bin/install -m600 "$enrollment_tmp/record.json" "$enrollment_auth/codex.chatgpt.json"
+        check_enrollment valid 3<"$enrollment_auth" || exit 1
+        cmp -s "$enrollment_tmp/record.json" "$enrollment_auth/codex.chatgpt.json"
+        # An invalid descriptor is a semantic hold with a successful wire reply.
+        check_enrollment unknown 3<&- || exit 1
+        cmp -s "$enrollment_tmp/record.json" "$enrollment_auth/codex.chatgpt.json"
+
+        printf '%s\n' '{"schema":1,"enrollment_contract":1}' >"$enrollment_tmp/marker.json"
+        install -Dm444 "$enrollment_tmp/marker.json" "$out/share/dev-workspace/snajpagent-codex-enrollment.json"
+      )
+    ''}${lib.optionalString (managedNewPackage != null) ''
+      (
+        set -eu
+        # Keep the fixture's Unix socket names within sun_path.
+        new_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-new.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$new_tmp"' EXIT
+        new_script=${./tests/snajpagent-managed-new.py}
+        ${coreutils}/bin/timeout --kill-after=5s 30s \
+          ${coreutils}/bin/env -i HOME="$new_tmp" TMPDIR="$new_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
+          ${python3}/bin/python3 "$new_script" "$out/bin/snajpagent"
+        if ! ${coreutils}/bin/timeout --kill-after=5s 40s \
+          ${coreutils}/bin/env -i HOME="$new_tmp" TMPDIR="$new_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
+          SNAJP_PACKAGE_PYTHON=${python3}/bin/python3 SNAJP_PACKAGE_SCRIPT="$new_script" \
+          SNAJP_PACKAGE_BINARY="$out/bin/snajpagent" "$TMPDIR/snajpagent-managed-new-probe" \
+          -test.run='^TestManagedNewPackageProtectedPage$' -test.v -test.timeout=35s \
+          >"$new_tmp/readback.log" 2>&1; then
+          cat "$new_tmp/readback.log" >&2
+          exit 1
+        fi
+        grep -Fxq 'managed New protected page package proof passed' "$new_tmp/readback.log"
+        printf '%s\n' '{"schema":1,"managed_new_contract":1}' >"$new_tmp/marker.json"
+        install -Dm444 "$new_tmp/marker.json" "$out/share/dev-workspace/snajpagent-managed-new.json"
+      )
+    ''}${lib.optionalString (gatewayTurnsPackage != null) ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-managed-new.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${snajpagentExecutable}
+        turns_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-turns.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$turns_tmp"' EXIT
+        if ! ${coreutils}/bin/timeout --kill-after=5s 40s \
+          ${coreutils}/bin/env -i HOME="$turns_tmp" TMPDIR="$turns_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
+          SNAJP_PACKAGE_PYTHON=${python3}/bin/python3 SNAJP_PACKAGE_SCRIPT=${./tests/snajpagent-managed-new.py} \
+          SNAJP_PACKAGE_BINARY="$out/bin/snajpagent" "$TMPDIR/snajpagent-managed-new-probe" \
+          -test.run='^TestManagedNewPackageGatewayTurns$' -test.v -test.timeout=35s \
+          >"$turns_tmp/proof.log" 2>&1; then
+          cat "$turns_tmp/proof.log" >&2
+          exit 1
+        fi
+        grep -Fxq 'gateway turns package proof passed' "$turns_tmp/proof.log"
+        printf '%s\n' '{"schema":1,"gateway_turns_contract":1}' >"$turns_tmp/marker.json"
+        install -Dm444 "$turns_tmp/marker.json" "$out/share/dev-workspace/snajpagent-gateway-turns.json"
+      )
+    ''}
+    ${lib.optionalString (managedSessionPackage != null) ''
+      (
+        set -eu
+        for marker in terminal-attach codex-enrollment managed-new gateway-turns; do
+          test -f "$out/share/dev-workspace/snajpagent-$marker.json"
+        done
+        test "$(readlink "$out/bin/snajpagent")" = ${managedSessionPackage}/bin/snajpagent
+        session_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-session.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$session_tmp"' EXIT
+        if ! ${coreutils}/bin/timeout --kill-after=5s 60s \
+          ${coreutils}/bin/env -i HOME="$session_tmp" TMPDIR="$session_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
+          SNAJP_PACKAGE_PYTHON=${python3}/bin/python3 SNAJP_PACKAGE_SCRIPT=${./tests/snajpagent-managed-new.py} \
+          SNAJP_PACKAGE_BINARY="$out/bin/snajpagent" "$TMPDIR/snajpagent-managed-new-probe" \
+          -test.run='^TestManagedSessionPackage$' -test.v -test.timeout=55s \
+          >"$session_tmp/proof.log" 2>&1; then
+          cat "$session_tmp/proof.log" >&2
+          exit 1
+        fi
+        grep -Fxq 'managed session package proof passed' "$session_tmp/proof.log"
+        printf '%s\n' '{"schema":1,"managed_session_contract":1}' >"$session_tmp/marker.json"
+        install -Dm444 "$session_tmp/marker.json" "$out/share/dev-workspace/snajpagent-managed-session.json"
+      )
+    ''}
+    ${lib.optionalString (nativeTeamPackage != null) ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-managed-session.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${nativeTeamPackage}/bin/snajpagent
+        team_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-team.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$team_tmp"' EXIT
+        team_fixture_root=${lib.escapeShellArg (toString nativeTeamPackage.src)}
+        ${stageNativeTeamTestStore "$team_tmp"}
+        ${coreutils}/bin/timeout --kill-after=5s 90s \
+          ${coreutils}/bin/env -i HOME="$team_tmp" TMPDIR="$team_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
+          ${python3}/bin/python3 "$team_fixture_root/tests/test_managed_team_irc.py" "$out/bin/snajpagent"
+        printf '%s\n' '{"schema":1,"native_team_contract":1}' >"$team_tmp/marker.json"
+        install -Dm444 "$team_tmp/marker.json" "$out/share/dev-workspace/snajpagent-native-team.json"
+      )
+    ''}${lib.optionalString nativeTeamFallbackQualified ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-native-team.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${nativeTeamPackage}/bin/snajpagent
+        test -f ${lib.escapeShellArg "${nativeTeamPackage.src}/tests/test_managed_team_fallback.py"}
+        # Before updating the revision and digest, run this fixture against the
+        # packaged executable outside the Nix build sandbox. It needs real xattrs.
+        printf '%s  %s\n' '${nativeProof.sha256}' "$out/bin/snajpagent" | \
+          ${coreutils}/bin/sha256sum --check
+        fallback_marker="$out/share/dev-workspace/snajpagent-native-team-fallback.json"
+        printf '%s\n' '{"schema":1,"native_team_fallback_contract":1}' >"$fallback_marker"
+        chmod 0444 "$fallback_marker"
+      )
+    ''}${lib.optionalString (nativeTeamGoalsPackage != null) ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-managed-session.json"
+        test -f "$out/share/dev-workspace/snajpagent-native-team.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${nativeTeamGoalsPackage}/bin/snajpagent
+        goals_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-goals.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$goals_tmp"' EXIT
+        team_fixture_root=${lib.escapeShellArg (toString nativeTeamGoalsPackage.src)}
+        ${stageNativeTeamTestStore "$goals_tmp"}
+        if ! ${coreutils}/bin/timeout --kill-after=5s 90s \
+          ${coreutils}/bin/env -i HOME="$goals_tmp" TMPDIR="$goals_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
+          ${python3}/bin/python3 "$team_fixture_root/tests/test_managed_team_irc.py" "$out/bin/snajpagent" goals \
+          >"$goals_tmp/proof.log" 2>&1 ||
+          ! grep -Fxq 'managed Team goal policy package proof passed' "$goals_tmp/proof.log"; then
+          cat "$goals_tmp/proof.log" >&2
+          exit 1
+        fi
+        printf '%s\n' '{"schema":1,"native_team_goals_contract":1}' >"$goals_tmp/marker.json"
+        install -Dm444 "$goals_tmp/marker.json" "$out/share/dev-workspace/snajpagent-native-team-goals.json"
+      )
+    ''}${lib.optionalString (nativeDirectPackage != null) ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-managed-session.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${nativeDirectPackage}/bin/snajpagent
+        test -f ${lib.escapeShellArg "${nativeDirectPackage.src}/tests/test_managed_team_fallback.py"}
+        printf '%s  %s\n' '${nativeProof.sha256}' "$out/bin/snajpagent" | \
+          ${coreutils}/bin/sha256sum --check
+        direct_marker="$out/share/dev-workspace/snajpagent-native-direct.json"
+        printf '%s\n' '{"schema":1,"native_direct_contract":1}' >"$direct_marker"
+        chmod 0444 "$direct_marker"
+      )
+    ''}${lib.optionalString nativeFileContinuityQualified ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-managed-session.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${managedSessionPackage}/bin/snajpagent
+        printf '%s  %s\n' '${nativeProof.sha256}' "$out/bin/snajpagent" | \
+          ${coreutils}/bin/sha256sum --check
+        marker="$out/share/dev-workspace/snajpagent-native-file-continuity.json"
+        printf '%s\n' '{"schema":1,"native_file_continuity_contract":1}' >"$marker"
+        chmod 0444 "$marker"
+      )
+    ''}${lib.optionalString nativeTeamPrimarySelectionQualified ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-native-team.json"
+        printf '%s  %s\n' '${nativeProof.sha256}' "$out/bin/snajpagent" | \
+          ${coreutils}/bin/sha256sum --check
+        selection_marker="$out/share/dev-workspace/snajpagent-native-team-primary-selection.json"
+        printf '%s\n' '{"schema":1,"native_team_primary_selection_contract":1}' >"$selection_marker"
+        chmod 0444 "$selection_marker"
+      )
+    ''}${lib.optionalString nativeWholeForkQualified ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-managed-session.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${managedSessionPackage}/bin/snajpagent
+        printf '%s  %s\n' '${nativeProof.sha256}' "$out/bin/snajpagent" | \
+          ${coreutils}/bin/sha256sum --check
+        marker="$out/share/dev-workspace/snajpagent-native-whole-fork.json"
+        printf '%s\n' '{"schema":1,"native_whole_fork_contract":3}' >"$marker"
+        chmod 0444 "$marker"
+        ${lib.optionalString nativeWholeForkDirectV1Qualified ''
+          direct_v1_marker="$out/share/dev-workspace/snajpagent-native-whole-fork-direct-v1.json"
+          printf '%s\n' '{"schema":1,"native_whole_fork_direct_v1_contract":1}' >"$direct_v1_marker"
+          chmod 0444 "$direct_v1_marker"
+        ''}
+      )
+    ''}
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"
     test "$(sha256sum "$out/share/workspace-portal/codex-models.json" | cut -d' ' -f1)" = 6ee3502083c2d11d597e370823db0ea850a77c56b621d9ea07fff7e87214814a
     test "$(wc -c < "$out/share/workspace-portal/codex-models.json")" -eq 62432
@@ -688,6 +1345,45 @@ buildGoModule ({
       exit 1
     fi
     grep -q 'workspace activation is private' "$TMPDIR/hostile-activation"
+    ${lib.optionalString (servingDeclaration != null) ''
+      # Use the product unit's ordinary dependencies and shutdown behavior.
+      # Publish the unit for only the declared instance, outside the template
+      # directory scanned by ordinary profile installation.
+      ${lib.optionalString ((portalServing.historyReader or null) != null) ''
+        if [ "${portalServing.historyReader.package}/bin/snajpagent" -ef "${portalServing.runtimePackage}/bin/snajpagent" ]; then
+          echo 'portal serving requires a passive reader distinct from the original native writer' >&2
+          exit 1
+        fi
+      ''}
+      ${lib.optionalString qualifiedRetainedReader ''
+        printf '%s  %s\n' '${retainedReaderSHA256}' '${servingReader.package}/bin/snajpagent' | \
+          ${coreutils}/bin/sha256sum --check
+      ''}
+      ${lib.optionalString newPrimaryOwnWriter ''
+        printf '%s  %s\n' '${originalPrimaryReaderProof.sha256}' '${servingReader.package}/bin/snajpagent' | \
+          ${coreutils}/bin/sha256sum --check
+      ''}
+      ${lib.optionalString (primaryServingReader != null) ''
+        printf '%s  %s\n' \
+          '${viewerPrimaryReaderProof.sha256}' '${primaryServingReader.package}/bin/snajpagent' \
+          '${nativeProofs.${newPrimaryWriterRevision}.sha256}' '${primaryPackage}/bin/snajpagent' | \
+          ${coreutils}/bin/sha256sum --check
+      ''}
+      ${lib.optionalString (previousPrimary != null || primaryPackage != null) ''
+        bash ${./portal-serving-predecessors.sh} ${jq}/bin/jq ${servingDeclaration} "$out" \
+          ${lib.escapeShellArg (if primaryPackage == null then "" else toString primaryPackage)} \
+          ${lib.escapeShellArg (if previousPrimary == null then "" else toString previousPrimary)} \
+          ${lib.escapeShellArg (if primaryServingReader == null then "" else "${primaryServingReader.package}/bin/snajpagent")} \
+          '${originalPrimaryReaderProof.sha256}'
+      ''}
+      install -Dm444 ${servingDeclaration} "$out/share/dev-workspace/portal-serving.json"
+      servingUnit="$out/share/dev-workspace/portal-serving/workspace-portal@${portalServing.workspaceName}.service"
+      install -Dm644 "$out/share/systemd/user/workspace-portal@.service" "$servingUnit"
+      substituteInPlace "$servingUnit" --replace-fail \
+        '%h/.local/state/${userNamespace}/profile/bin/workspace-host run-portal %i' \
+        "$out/bin/workspace-portal-serving run-selected-portal %i"
+      mv "$out/bin/workspace-host" "$out/bin/workspace-portal-serving"
+    ''}
   '';
 
   passthru.rubyChecks = rubyChecks.checks // {
@@ -755,4 +1451,9 @@ buildGoModule ({
     runHook postCheck
   '';
 
+} // lib.optionalAttrs (managedNewPackage != null) {
+  postBuild = ''
+    go test -mod=vendor -tags snajpagent_managed_new_package -c \
+      -o "$TMPDIR/snajpagent-managed-new-probe" ./internal/snajpruntime/history
+  '';
 })

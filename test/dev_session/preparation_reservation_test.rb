@@ -117,6 +117,138 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_managed_new_reservation_fences_its_slug_and_allows_unrelated_start
+    with_workspace do |workspace|
+      slug = '2026-10-03-managed'
+      destination = '2026-10-03-clear-destination'
+      out = StringIO.new
+      runner = runner_for(workspace, tmux: ManagedTmux.new(destination, workspace:), out:)
+      runner.ensure_tracking_files(destination)
+      runner.send(:ensure_portal_manifest, destination, tracking_only: true)
+      record, pending = preparation_reservation_fixture(runner, workspace, slug, version: 4)
+      record.delete('handoff')
+      record.merge!(
+        'phase' => 'reserving', 'base' => 'managed', 'namingOutcome' => 'custom', 'attempt' => 1,
+        'snapshotDigest' => 'a' * 64, 'startedAt' => '2026-10-03T00:00:00Z', 'updatedAt' => '2026-10-03T00:00:00Z',
+        'snapshot' => { 'goal' => 'text', 'input' => { 'backend' => 'snajpagent', 'attachments' => [], 'uploadScope' => '',
+          'date' => '2026-10-03', 'customName' => 'managed', 'provider' => 'fixture-gateway', 'rawPrompt' => 'text',
+          'team' => { 'present' => false, 'value' => '' }, 'catalog' => { 'present' => false, 'value' => '' },
+          'model' => { 'present' => true, 'value' => 'fixture' }, 'effort' => { 'present' => true, 'value' => 'low' } } },
+        'managed' => { 'hostStateRoot' => '/fixture/state', 'package' => '/fixture/app', 'profile' => 'codex-lb',
+          'workspaceName' => 'example', 'operationId' => '9' * 32,
+          'identity' => { 'backendContract' => 1, 'configDigest' => 'e' * 64, 'sessionIncarnation' => 'a' * 64, 'leadIncarnation' => 'b' * 64,
+            'hostInstanceId' => '11111111-1111-4111-8111-111111111111', 'hostRequestId' => '22222222-2222-4222-8222-222222222222',
+            'workerRequestId' => '33333333-3333-4333-8333-333333333333' } }
+      )
+      path = File.join(pending, "#{record.fetch('requestId')}.json")
+      File.write(path, JSON.generate(record))
+      runner.start(destination, as_is: true, new: false, attach: false, run_codex: false)
+      assert_includes(out.string, "session: #{destination}\n")
+      error = assert_raises(DevSession::Error) do
+        runner.send(:guard_portal_preparation_reservation!, slug, { 'receipt_id' => record.fetch('receiptId') })
+      end
+      assert_match(/reserved by an accepted managed portal request/, error.message)
+      refute_path_exists(File.join(workspace, 'work', slug))
+
+      identity = record.fetch('managed').fetch('identity')
+      snapshot = record.fetch('snapshot')
+      input = snapshot.fetch('input')
+      identity['goalPolicyV1'] = true
+      input['automaticGoals'] = true
+      input['attachments'] = ['55555555-5555-4555-8555-555555555555']
+      input['uploadScope'] = '66666666-6666-4666-8666-666666666666'
+      snapshot['privateInputSha256'] = 'b' * 64
+      File.write(path, JSON.generate(record))
+      runner.send(:guard_portal_preparation_reservation!, destination, nil)
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, slug, nil) }
+      assert_match(/reserved by an accepted managed portal request/, error.message)
+
+      identity.delete('goalPolicyV1')
+      File.write(path, JSON.generate(record))
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+      assert_equal('invalid portal session preparation identity', error.message)
+      identity['goalPolicyV1'] = true
+      snapshot.delete('privateInputSha256')
+      File.write(path, JSON.generate(record))
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+      assert_equal('invalid portal session preparation identity', error.message)
+      snapshot['privateInputSha256'] = 'b' * 64
+      File.write(path, JSON.generate(record.merge('phase' => 'unknown')))
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+      assert_equal('invalid portal session preparation identity', error.message)
+
+      record.merge!('schema' => 5, 'inputVersion' => 5)
+      identity['ircControlVersion'] = 2
+      preset = {'id' => 'delegated', 'catalogDigest' => 'a' * 64, 'teamDigest' => 'b' * 64,
+        'leadModel' => 'fixture', 'leadEffort' => 'low', 'members' => [{'address' => 'reviewer0'}]}
+      snapshot['managedTeam'] = {'preset' => preset, 'addIds' => ['11111111-1111-4111-8111-111111111111'],
+        'leadContextSha256' => 'c' * 64}
+      input['team'] = {'present' => true, 'value' => preset.fetch('id')}
+      input['catalog'] = {'present' => true, 'value' => preset.fetch('catalogDigest')}
+      identity['nativeTeamFallback'] = true
+      File.write(path, JSON.generate(record))
+      runner.send(:guard_portal_preparation_reservation!, destination, nil)
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, slug, nil) }
+      assert_match(/reserved by an accepted managed portal request/, error.message)
+
+      [false, nil, 'true'].each do |invalid|
+        identity['nativeTeamFallback'] = invalid
+        File.write(path, JSON.generate(record))
+        error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+        assert_equal('invalid portal session preparation identity', error.message)
+      end
+      identity['nativeTeamFallback'] = true
+      identity['originalEffortFallback'] = true
+      runner.send(:require_managed_new_reservation!, record)
+      identity.delete('nativeTeamFallback')
+      assert_raises(DevSession::Error) { runner.send(:require_managed_new_reservation!, record) }
+      identity.delete('originalEffortFallback')
+      identity['nativeDirect'] = true
+      record['managed']['profile'] = 'codex'
+      input['provider'] = 'openai'
+      [false, true].each do |daybreak|
+        if daybreak
+          identity['primaryDaybreak'] = input['daybreak'] = true
+        end
+        File.write(path, JSON.generate(record))
+        runner.send(:guard_portal_preparation_reservation!, destination, nil)
+        error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, slug, nil) }
+        assert_match(/reserved by an accepted managed portal request/, error.message)
+      end
+      [false, nil, 'true'].each do |invalid|
+        identity['primaryDaybreak'] = invalid
+        File.write(path, JSON.generate(record))
+        error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+        assert_equal('invalid portal session preparation identity', error.message)
+      end
+      identity['primaryDaybreak'] = true
+      input.delete('daybreak')
+      File.write(path, JSON.generate(record))
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+      assert_equal('invalid portal session preparation identity', error.message)
+
+      input['daybreak'] = true
+      identity['nativeTeamFallback'] = true
+      File.write(path, JSON.generate(record))
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+      assert_equal('invalid portal session preparation identity', error.message)
+
+      identity.delete('nativeTeamFallback')
+      identity['daybreakPreset'] = input['daybreakPreset'] = 'gpt-6-sol'
+      runner.send(:require_managed_new_reservation!, record)
+      identity['originalEffortFallback'] = true
+      assert_raises(DevSession::Error) { runner.send(:require_managed_new_reservation!, record) }
+      identity.delete('originalEffortFallback')
+      input['daybreakPreset'] = 'gpt-6-luna'
+      assert_raises(DevSession::Error) { runner.send(:require_managed_new_reservation!, record) }
+      input['daybreakPreset'] = 'gpt-6-sol'
+      input['catalog']['value'] = 'c' * 64
+      File.write(path, JSON.generate(record))
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+      assert_equal('invalid portal session preparation identity', error.message)
+    end
+  end
+
   def test_preparation_reservation_ignores_completed_mappings_but_bounds_unfinished_scan
     with_workspace do |workspace|
       runner = runner_for(workspace)

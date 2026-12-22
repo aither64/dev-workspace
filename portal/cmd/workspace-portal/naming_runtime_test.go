@@ -501,9 +501,13 @@ func TestNamingRuntimeHTTPExitKeepsChildForWorkerCleanup(t *testing.T) {
 			if err := os.Symlink(t.TempDir(), profile); err != nil {
 				t.Fatal(err)
 			}
+			authority := filepath.Join(t.TempDir(), "authority")
+			if err := os.Mkdir(authority, 0700); err != nil {
+				t.Fatal(err)
+			}
 			entered, cleanup := make(chan struct{}), make(chan bool, 1)
 			application, err := portalweb.New(portalweb.Config{
-				Workspace: t.TempDir(), UserStateRoot: t.TempDir(), BaseURL: "https://workspace.example.test", DevSession: "/missing/dev-session", HostProfile: profile, Logger: log.New(io.Discard, "", 0),
+				Workspace: t.TempDir(), UserStateRoot: t.TempDir(), AuthorityDir: authority, BaseURL: "https://workspace.example.test", DevSession: "/missing/dev-session", HostProfile: profile, Logger: log.New(io.Discard, "", 0),
 				SessionNamer: func(ctx context.Context, _ string, _ string) (string, error) {
 					close(entered)
 					<-ctx.Done()

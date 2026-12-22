@@ -28,13 +28,17 @@ func (m *Manager) reserveRuntimeRecord(start StartRequest, instance string) (run
 	if err != nil {
 		return runtimeRecord{}, err
 	}
-	config, err := json.Marshal(m.runtimeConfiguration(launch, ref))
+	bindings := m.startAccountBindings(start)
+	if validateAccountBindings(bindings) != nil {
+		return runtimeRecord{}, ErrUnavailable
+	}
+	config, err := json.Marshal(m.runtimeConfiguration(launch, ref, start))
 	if err != nil {
 		return runtimeRecord{}, err
 	}
 	config = append(config, '\n')
 	sum := sha256.Sum256(config)
-	return runtimeRecord{Schema: 1, Start: start, Runtime: ref, RuntimeConfigSHA256: hex.EncodeToString(sum[:]), Phase: "preparing", HostStateRoot: m.config.HostStateRoot, AuthDirectory: m.config.AuthDirectory, AccountBindings: append([]AccountBinding{}, m.config.AccountBindings...)}, nil
+	return runtimeRecord{Schema: 1, Start: start, Runtime: ref, RuntimeConfigSHA256: hex.EncodeToString(sum[:]), Phase: "preparing", HostStateRoot: m.config.HostStateRoot, AuthDirectory: m.config.AuthDirectory, AccountBindings: append([]AccountBinding{}, bindings...)}, nil
 }
 
 func (m *Manager) frozenRequestBytes(record runtimeRecord) ([]byte, []byte, error) {
@@ -43,7 +47,7 @@ func (m *Manager) frozenRequestBytes(record runtimeRecord) ([]byte, []byte, erro
 		return nil, nil, err
 	}
 	launch = append(launch, '\n')
-	config, err := json.Marshal(m.runtimeConfiguration(launchFor(record.Start, record.Runtime), record.Runtime))
+	config, err := json.Marshal(m.runtimeConfiguration(launchFor(record.Start, record.Runtime), record.Runtime, record.Start))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -138,7 +142,7 @@ func (m *Manager) prepareSuccessor(ctx context.Context, start StartRequest, reco
 		}
 	}
 	previous, ok := records.Requests[start.ReplacesRequestID]
-	if !ok || previous.Phase != "starting" || start.ReplacesRequestID == start.RequestID {
+	if !ok || previous.Phase != "starting" || !sameSubscriptionStart(previous.Start, start) || start.ReplacesRequestID == start.RequestID {
 		return unknown, ErrHeld
 	}
 	if err := m.config.validatePackage(start.AppStorePath); err != nil {
@@ -233,7 +237,7 @@ func (m *Manager) prepareSuccessor(ctx context.Context, start StartRequest, reco
 }
 
 func (m *Manager) reserveSuccessorRecord(start StartRequest, records runtimeRecords, previous runtimeRecord, descriptor []byte, admit ...func(runtimeRecord) error) (runtimeRecord, error) {
-	if start.ReplacesRequestID != records.CurrentRequestID || previous.Runtime != records.Requests[records.CurrentRequestID].Runtime {
+	if start.ReplacesRequestID != records.CurrentRequestID || previous.Runtime != records.Requests[records.CurrentRequestID].Runtime || !sameSubscriptionStart(previous.Start, start) {
 		return runtimeRecord{}, ErrConflict
 	}
 	if err := m.checkPredecessorFiles(previous, descriptor); err != nil {

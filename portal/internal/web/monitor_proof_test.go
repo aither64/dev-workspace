@@ -234,7 +234,16 @@ func TestMonitorWorkerRealLedgerContentionKeepsNextVisit(t *testing.T) {
 			go func() {
 				done <- f.server.runMonitorOperations(ctx, f.delivery, &opCursor, &eventCursor, batch, item)
 			}()
-			if n, err := unix.Poll([]unix.PollFd{{Fd: int32(watch), Events: unix.POLLIN}}, 5000); err != nil || n != 1 {
+			poll := []unix.PollFd{{Fd: int32(watch), Events: unix.POLLIN}}
+			deadline := time.Now().Add(5 * time.Second)
+			var ready int
+			for remaining := time.Until(deadline); remaining > 0; remaining = time.Until(deadline) {
+				ready, err = unix.Poll(poll, int(remaining.Round(time.Millisecond).Milliseconds()))
+				if !errors.Is(err, unix.EINTR) {
+					break
+				}
+			}
+			if err != nil || ready != 1 {
 				cancel()
 				release()
 				<-done

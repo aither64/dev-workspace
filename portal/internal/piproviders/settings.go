@@ -24,7 +24,7 @@ func Apply(ctx context.Context, c Configurer, h agentbackend.ExecutionHandle, cu
 		return rejected, ErrInvalidPolicy
 	}
 	providerChanged, accountChanged := current.Provider != r.Settings.Provider, current.AccountRef != r.Settings.AccountRef
-	if providerChanged != accountChanged {
+	if providerChanged != accountChanged || current.Subscription != r.Settings.Subscription || current.Subscription != "" && (providerChanged || accountChanged) {
 		return rejected, ErrUnsupportedAccountSwitch
 	}
 	if r.Settings.Revision == current.Revision {
@@ -43,7 +43,7 @@ func Apply(ctx context.Context, c Configurer, h agentbackend.ExecutionHandle, cu
 	result, err := c.Configure(ctx, h, r.Settings)
 	switch result.Outcome {
 	case "applied":
-		if err != nil || result.Requested != r.Settings || result.Effective.Revision != r.Settings.Revision || result.Effective.PolicyRevision != r.PolicyDigest || result.Effective.Provider != r.Settings.Provider || result.Effective.AccountRef != r.Settings.AccountRef || result.Effective.Model != r.Settings.Model || !textOK(result.Effective.Thinking) {
+		if err != nil || result.Requested != r.Settings || result.Effective.Revision != r.Settings.Revision || result.Effective.PolicyRevision != r.PolicyDigest || result.Effective.Provider != r.Settings.Provider || result.Effective.AccountRef != r.Settings.AccountRef || result.Effective.Model != r.Settings.Model || result.Effective.Subscription != r.Settings.Subscription || r.Settings.Subscription != "" && result.Effective.Thinking != r.Settings.Thinking || !textOK(result.Effective.Thinking) {
 			result.Outcome = "unknown"
 			return result, errors.Join(ErrHeld, err)
 		}
@@ -59,7 +59,7 @@ func Apply(ctx context.Context, c Configurer, h agentbackend.ExecutionHandle, cu
 }
 
 func completeSettings(s piruntime.EffectiveSettings) bool {
-	if !identifier.MatchString(s.Provider) || !identifier.MatchString(s.AccountRef) || !textOK(s.Model) || !digestPattern.MatchString(s.PolicyRevision) || s.Revision == 0 {
+	if !piruntime.ValidSubscription(s.Provider, s.Subscription) || !identifier.MatchString(s.Provider) || !identifier.MatchString(s.AccountRef) || !textOK(s.Model) || !digestPattern.MatchString(s.PolicyRevision) || s.Revision == 0 {
 		return false
 	}
 	switch s.Thinking {

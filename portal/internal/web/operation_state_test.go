@@ -711,7 +711,7 @@ func TestNewLifecycleAfterCompletedRecoveredArchive(t *testing.T) {
 				}
 			}
 			response := httptest.NewRecorder()
-			server.startLifecycleOperation(response, "example", "revive", "/example/", []string{"revive", "example"},
+			server.startLifecycleOperation(t.Context(), response, "example", "revive", "/example/", []string{"revive", "example"},
 				lifecycleOperationOptions{TargetID: deletionTargetForTest(t, server, "example"), JournalID: strings.Repeat("d", 64)}, "")
 			if response.Code != testCase.want {
 				t.Fatalf("new revive after recovered archive: %d %s, want %d", response.Code, response.Body.String(), testCase.want)

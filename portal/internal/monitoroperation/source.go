@@ -23,6 +23,10 @@ func (s *Store) sourceCommand(op Operation) string {
 	return strings.Join(args, " ")
 }
 
+func (s *Store) hasFrozenSourceLauncher(op Operation) bool {
+	return strings.HasPrefix(op.Launch.Envelope, sourceInstruction+s.sourceCommand(op)+"\n")
+}
+
 func (s *Store) sourceState(op Operation) (string, error) {
 	if op.Source.Kind != "local" {
 		return "", nil
@@ -44,12 +48,35 @@ func (s *Store) sourceState(op Operation) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return decodeSourceReceipt(data, op.RequestDigest)
+}
+
+func decodeSourceReceipt(data []byte, requestDigest string) (string, error) {
 	for _, state := range []string{"launching", "launched", "failed_to_start"} {
-		if string(data) == op.RequestDigest+" "+state+"\n" {
+		if string(data) == requestDigest+" "+state+"\n" {
 			return state, nil
 		}
 	}
 	return "", errors.New("invalid monitor source receipt")
+}
+
+// ValidateRetainedSourceReceipt binds the source receipt to its original
+// local operation. Package preflight supplies private, bounded bytes.
+func (s *Store) ValidateRetainedSourceReceipt(id string, operation, receipt []byte) error {
+	path, err := s.path(id)
+	if err != nil {
+		return err
+	}
+	op, err := s.decodeOperation(path, operation)
+	launch := op.Launch
+	if err != nil || op.Pi != nil || op.Source.Kind != "local" || !s.hasFrozenSourceLauncher(op) ||
+		launch.ThreadID == "" || launch.ThreadID == op.Owner.RootThreadID || launch.ThreadID == op.Owner.LeadTarget() ||
+		launch.Receipt == nil || launch.Receipt.ClientUserMessageID != launch.MessageID || launch.Receipt.TurnID == "" ||
+		launch.Receipt.QueuedSubmissionID != "" || launch.Receipt.Steered {
+		return errors.New("invalid retained monitor source owner")
+	}
+	_, err = decodeSourceReceipt(receipt, op.RequestDigest)
+	return err
 }
 
 // StartSource runs in the assigned utility's shell. The same lock protects
@@ -64,7 +91,7 @@ func (service *Service) StartSource(ctx context.Context, id, thread string) (*ex
 	defer tx.Close()
 	op := tx.Operation
 	if thread == "" || op.Pi != nil || op.Launch.ThreadID != thread || op.Source.Kind != "local" ||
-		!strings.HasPrefix(op.Launch.Envelope, sourceInstruction+s.sourceCommand(*op)+"\n") ||
+		!s.hasFrozenSourceLauncher(*op) ||
 		op.Launch.TerminatedAt != nil || op.CanceledAt != nil || op.Disposition != "" || len(op.Events) != 0 {
 		return nil, errors.New("monitor source has no active launch assignment")
 	}

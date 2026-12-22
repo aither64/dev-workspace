@@ -38,7 +38,7 @@ func (a *piAdmittedConversation) ReadProvider(ctx context.Context, id backend.Id
 		if e != nil || start.Session != a.handle.Conversation.Session {
 			return piruntime.ErrUnavailable
 		}
-		frozen, e := piproviders.LoadInstalled(start.AppStorePath)
+		frozen, e := loadPiInstalledCatalog(start.AppStorePath, observed.Settings.Subscription != "")
 		if e != nil {
 			return piruntime.ErrUnavailable
 		}

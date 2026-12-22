@@ -19,10 +19,11 @@ import (
 // no catalog account objects, auth paths or credentials. The exact catalog must
 // be available again to validate recovery; current defaults cannot replace it.
 type PiCreationSelection struct {
-	Schema        int                         `json:"schema"`
-	CatalogDigest string                      `json:"catalog_digest"`
-	Policy        PiCreationPolicy            `json:"policy"`
-	Members       []PiCreationMemberSelection `json:"members"`
+	Schema                   int                         `json:"schema"`
+	CatalogDigest            string                      `json:"catalog_digest"`
+	Policy                   PiCreationPolicy            `json:"policy"`
+	Members                  []PiCreationMemberSelection `json:"members"`
+	SubscriptionAccountProof string                      `json:"subscription_account_proof,omitempty"`
 }
 type PiCreationSession struct {
 	Workspace   string `json:"workspace"`
@@ -42,13 +43,14 @@ type PiCreationSettings struct {
 	Thinking       string `json:"thinking"`
 	PolicyRevision string `json:"policy_revision"`
 	Revision       uint64 `json:"revision"`
+	Subscription   string `json:"subscription,omitempty"`
 }
 
 func (s PiCreationSettings) Effective() piruntime.EffectiveSettings {
-	return piruntime.EffectiveSettings{Provider: s.Provider, AccountRef: s.AccountRef, Model: s.Model, Thinking: s.Thinking, PolicyRevision: s.PolicyRevision, Revision: s.Revision}
+	return piruntime.EffectiveSettings{Provider: s.Provider, AccountRef: s.AccountRef, Model: s.Model, Thinking: s.Thinking, PolicyRevision: s.PolicyRevision, Revision: s.Revision, Subscription: s.Subscription}
 }
 func creationSettings(s piruntime.EffectiveSettings) PiCreationSettings {
-	return PiCreationSettings{s.Provider, s.AccountRef, s.Model, s.Thinking, s.PolicyRevision, s.Revision}
+	return PiCreationSettings{s.Provider, s.AccountRef, s.Model, s.Thinking, s.PolicyRevision, s.Revision, s.Subscription}
 }
 
 type PiCreationMemberSelection struct {
@@ -89,10 +91,20 @@ func FreezePiCreationSelection(c piproviders.Catalog, p piproviders.Policy, conv
 	}
 	return frozen, nil
 }
+
+// A prior direct record without a proof remains readable. Active admission
+// requires the original binding and cannot fill it from a later login.
+func (s PiCreationSelection) ValidSubscriptionAccountProof() bool {
+	return s.SubscriptionAccountProof == "" || s.Policy.Default.Selection.Subscription != "" && piruntime.ValidSubscriptionAccountProof(s.SubscriptionAccountProof)
+}
+
 func (s PiCreationSelection) Validate(c piproviders.Catalog, ref agentbackend.SessionRef, conversations []PiReservedConversation) error {
 	if s.Schema != 1 || !isLowerHex(s.CatalogDigest, 64) || s.CatalogDigest != c.Digest || s.Policy.Public().Session != ref ||
 		s.Policy.Revision != 1 || s.Policy.Default.Revision != 1 || s.Policy.Overrides == nil || len(s.Members) != len(conversations) || len(conversations) == 0 {
 		return errors.New("Pi creation provider selection is unavailable or conflicting")
+	}
+	if !s.ValidSubscriptionAccountProof() {
+		return errors.New("invalid frozen Pi subscription account proof")
 	}
 	if err := piproviders.ValidatePolicy(c, s.Policy.Public()); err != nil {
 		return err
@@ -208,6 +220,15 @@ func piCreationShape(data json.RawMessage, typ reflect.Type) error {
 			}
 			if typ == reflect.TypeOf(piruntime.ForkSnapshot{}) && key == "ToolPolicy" && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 				continue
+			}
+			if key == "subscription" && (typ == reflect.TypeOf(PiCreationSettings{}) || typ == reflect.TypeOf(piproviders.Selection{})) && bytes.Equal(bytes.TrimSpace(value), []byte(`""`)) {
+				return errors.New("Pi subscription mode cannot be empty")
+			}
+			if typ == reflect.TypeOf(PiCreationSelection{}) && key == "subscription_account_proof" {
+				var proof string
+				if json.Unmarshal(value, &proof) != nil || !piruntime.ValidSubscriptionAccountProof(proof) {
+					return errors.New("invalid Pi subscription account proof")
+				}
 			}
 			if err := piCreationShape(value, field.Type); err != nil {
 				return err

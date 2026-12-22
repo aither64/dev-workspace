@@ -111,6 +111,53 @@ class DevSessionTest < Minitest::Test
     assert_equal(1, recorder.calls.length)
   end
 
+  def test_paired_cli_only_explains_the_exact_full_assignment_refusal
+    with_workspace do |workspace|
+      original = File.join(workspace, 'original', 'bin', 'workspace-portal')
+      diagnostic = "workspace-portal: Team request returned HTTP 422. Keep the same message ID.\n"
+      guidance = 'This Full team uses native IRC. To assign work, mention the member’s @nick in #team.'
+      cases = [
+        ['snajpagent', 'assign', diagnostic, guidance],
+        ['snajpagent', 'assign', diagnostic.sub('422', '409'), nil],
+        ['snajpagent', 'assign', diagnostic + "additional error\n", nil],
+        ['snajpagent', 'assign', "workspace-portal: Team request is unconfirmed. Keep the same message ID.\n", nil],
+        ['snajpagent', 'list', diagnostic, nil],
+        ['pi', 'assign', diagnostic, nil]
+      ]
+      cases.each do |backend, action, stderr, expected|
+        capture = RecordingCapture.new
+        capture.define_singleton_method(:capture) do |argv, input: nil|
+          calls << [argv, input]
+          raise DevSession::CommandError.new(argv, Struct.new(:exitstatus).new(1), '', stderr)
+        end
+        runner = DevSession::Runner.new(
+          workspace:, tmux: Object.new, command_runner: capture, portal_command: [original],
+          codex_socket: File.join(workspace, 'app-server.sock'), authority_dir: File.join(workspace, 'authority'),
+          portal_url: 'https://workspace.example', env: { 'XDG_STATE_HOME' => File.join(workspace, '.xdg-state') }
+        )
+        runner.define_singleton_method(:load_portal_manifest) { |*, **| { 'backend' => { 'kind' => backend } } }
+        error = assert_raises(DevSession::Error) do
+          runner.team('2026-12-13-team', action:, to: 'implementer0', message: 'Private task', message_id: 'original-id')
+        end
+        if expected
+          assert_equal(expected, error.message)
+        else
+          assert_instance_of(DevSession::CommandError, error)
+          assert_equal(stderr, error.stderr)
+        end
+        assert_equal(1, capture.calls.length)
+        argv, input = capture.calls.first
+        assert_equal([original, 'team', action], argv.first(3))
+        if action == 'assign'
+          assert_equal('Private task', input)
+        else
+          assert_nil(input)
+        end
+        refute_includes(argv, 'Private task')
+      end
+    end
+  end
+
   def test_assignment_keeps_portal_readers_available_during_native_delivery
     with_workspace do |workspace|
       slug = 'member-report'

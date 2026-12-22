@@ -21,6 +21,10 @@ import (
 
 const maxLifecycleJournalBytes = 64 * 1024
 
+// MaxManagedCohortLifecycleBytes matches the native archive pair and cleanup
+// budget. The larger envelope can carry a completed Resume with all custody.
+const MaxManagedCohortLifecycleBytes = 1 << 20
+
 // CodexTargets is immutable selection owned by the first lifecycle receipt,
 // prelude or journal. Absence remains an accepted legacy choice forever.
 type CodexTargets struct {
@@ -167,6 +171,112 @@ func readLifecycleObject(data []byte, maximum int) (map[string]json.RawMessage, 
 	return fields, nil
 }
 
+// readLargeManagedLifecycleObject projects the managed envelope only. The
+// owning command still validates native proofs before using the retained record.
+func readLargeManagedLifecycleObject(data []byte, operation string) (map[string]json.RawMessage, error) {
+	fields, err := readLifecycleObject(data, MaxManagedCohortLifecycleBytes)
+	if err != nil {
+		return nil, err
+	}
+	invalid := errors.New("oversize lifecycle record has no matching managed cohort")
+	if fields["pi"] != nil || fields["codex_targets"] != nil {
+		return nil, invalid
+	}
+	var envelope struct {
+		Schema                          int
+		Workspace, Slug, Mode, Tracking string
+		OperationID                     string `json:"operation_id"`
+		ArchiveOperation                string `json:"snajpagent_archive_operation"`
+		Snajpagent                      struct {
+			Schema      int
+			OperationID string `json:"operation_id"`
+			Sample      struct {
+				Target struct {
+					Session struct{ Workspace, Slug string }
+				}
+			}
+			Cohort *struct {
+				Members []json.RawMessage
+				RoomIRC json.RawMessage `json:"room_irc"`
+			}
+			CompletedResume json.RawMessage `json:"completed_resume"`
+		}
+	}
+	if json.Unmarshal(data, &envelope) != nil || !validLifecycleJournalID(envelope.OperationID) ||
+		envelope.Workspace == "" || !ValidSlug(envelope.Slug) {
+		return nil, invalid
+	}
+	record := envelope.Snajpagent
+	expectedOperation := envelope.OperationID
+	switch operation {
+	case "archive":
+		if envelope.Schema != 6 || envelope.Mode != "archived" || string(fields["retained_thread_id"]) != "null" {
+			return nil, invalid
+		}
+	case "delete":
+		if envelope.Schema != 3 || (envelope.Tracking != "work" && envelope.Tracking != "archive") {
+			return nil, invalid
+		}
+		if envelope.Tracking == "archive" {
+			expectedOperation = envelope.ArchiveOperation
+			if !validLifecycleJournalID(expectedOperation) {
+				return nil, invalid
+			}
+		} else if envelope.ArchiveOperation != "" {
+			return nil, invalid
+		}
+	default:
+		return nil, invalid
+	}
+	if record.OperationID != expectedOperation || record.Cohort == nil || len(record.Cohort.Members) == 0 ||
+		record.Sample.Target.Session.Workspace != envelope.Workspace || record.Sample.Target.Session.Slug != envelope.Slug {
+		return nil, invalid
+	}
+	switch record.Schema {
+	case 4:
+		if record.CompletedResume != nil {
+			return nil, invalid
+		}
+	case 5:
+		var completed struct {
+			Phase   string
+			Members []json.RawMessage
+			Request struct {
+				Cohort *struct{ Members []json.RawMessage }
+			}
+		}
+		if json.Unmarshal(record.CompletedResume, &completed) != nil || completed.Phase != "ready" ||
+			completed.Request.Cohort == nil || len(completed.Members) == 0 ||
+			len(completed.Request.Cohort.Members) != len(completed.Members) {
+			return nil, invalid
+		}
+		// Classic Teams can add members after Resume. Fixed Full rooms
+		// retain the same roster through the current seal.
+		if record.Cohort.RoomIRC != nil && len(completed.Members) != len(record.Cohort.Members) {
+			return nil, invalid
+		}
+	default:
+		return nil, invalid
+	}
+	return fields, nil
+}
+
+// ValidateLargeManagedArchive checks the expanded managed envelope. The
+// caller binds it to the inventory location and validates terminal evidence.
+func ValidateLargeManagedArchive(data []byte) error {
+	fields, err := readLargeManagedLifecycleObject(data, "archive")
+	if err != nil {
+		return err
+	}
+	// The qualifying managed envelope records the absent Codex root as null.
+	delete(fields, "retained_thread_id")
+	if _, err := validateLifecycleFields(fields); err != nil {
+		return err
+	}
+	_, err = managedDrainEvidence(fields["snajpagent"])
+	return err
+}
+
 func validateLifecycleFields(fields map[string]json.RawMessage) (*CodexTargets, error) {
 	var targets *CodexTargets
 	for name, raw := range fields {
@@ -221,18 +331,24 @@ func ValidateDeletionJournalTargets(data []byte) (*CodexTargets, error) {
 }
 
 type LifecycleProgress struct {
-	CodexTargets           *CodexTargets `json:"-"`
-	ServicePrelude         bool          `json:"-"`
-	ServicePreludeEvidence string        `json:"-"`
-	Operation              string        `json:"operation"`
-	Phase                  string        `json:"phase"`
-	Mode                   string        `json:"mode,omitempty"`
-	Force                  bool          `json:"force,omitempty"`
-	JournalID              string        `json:"journalId,omitempty"`
-	Evidence               string        `json:"-"`
-	RetainedThreadID       *string       `json:"-"`
-	RootRecorded           bool          `json:"-"`
-	UpdatedAt              time.Time     `json:"updatedAt"`
+	CodexTargets           *CodexTargets        `json:"-"`
+	ServicePrelude         bool                 `json:"-"`
+	ServicePreludeEvidence string               `json:"-"`
+	Operation              string               `json:"operation"`
+	Phase                  string               `json:"phase"`
+	Mode                   string               `json:"mode,omitempty"`
+	Force                  bool                 `json:"force,omitempty"`
+	JournalID              string               `json:"journalId,omitempty"`
+	Evidence               string               `json:"-"`
+	RetainedThreadID       *string              `json:"-"`
+	RootRecorded           bool                 `json:"-"`
+	ManagedDrain           bool                 `json:"-"`
+	ManagedRevive          *ManagedReviveOrigin `json:"-"`
+	UpdatedAt              time.Time            `json:"updatedAt"`
+}
+
+type ManagedReviveOrigin struct {
+	ArchiveOperation, ArchiveSHA256 string
 }
 
 // PendingLifecycles discovers lifecycle journals, including deletions whose
@@ -347,8 +463,15 @@ func PendingLifecycle(workspace, slug string) (string, error) {
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || !ok ||
 			stat.Uid != uint32(os.Geteuid()) || info.Mode().Perm() != 0o600 ||
-			info.Size() > 64*1024 {
+			info.Size() > MaxManagedCohortLifecycleBytes {
 			return "", fmt.Errorf("lifecycle journal is unsafe: %s", path)
+		}
+		if info.Size() > maxLifecycleJournalBytes {
+			if _, found, err := readLifecycleProgressFile(path, slug, workspace, journal.Command, nil); err != nil {
+				return "", err
+			} else if !found {
+				continue
+			}
 		}
 		if operation != "" && operation != journal.Command {
 			return "", fmt.Errorf("conflicting lifecycle journals reserve session %s", slug)
@@ -377,6 +500,21 @@ func PendingLifecycle(workspace, slug string) (string, error) {
 // public command remains the recovery authority; this function never mutates
 // or attempts to infer a completed transition.
 func PendingLifecycleProgress(workspace, slug string) (*LifecycleProgress, error) {
+	return pendingLifecycleProgress(workspace, slug, nil)
+}
+
+// ReadManagedDrainProgress returns the private managed record from the same
+// validated observation that selected the sole local lifecycle operation.
+func ReadManagedDrainProgress(workspace, slug string) (*LifecycleProgress, json.RawMessage, error) {
+	var record json.RawMessage
+	progress, err := pendingLifecycleProgress(workspace, slug, &record)
+	if err != nil {
+		return nil, nil, err
+	}
+	return progress, record, nil
+}
+
+func pendingLifecycleProgress(workspace, slug string, drain *json.RawMessage) (*LifecycleProgress, error) {
 	if !ValidSlug(slug) {
 		return nil, errors.New("invalid session slug")
 	}
@@ -395,7 +533,7 @@ func PendingLifecycleProgress(workspace, slug string) (*LifecycleProgress, error
 	var progress *LifecycleProgress
 	for _, journal := range LifecycleJournals() {
 		candidate, found, readErr := readLifecycleProgressFile(
-			filepath.Join(root, slug+"."+journal.Name+".json"), slug, workspace, journal.Command,
+			filepath.Join(root, slug+"."+journal.Name+".json"), slug, workspace, journal.Command, drain,
 		)
 		if readErr != nil {
 			return nil, readErr
@@ -416,7 +554,7 @@ func PendingLifecycleProgress(workspace, slug string) (*LifecycleProgress, error
 }
 
 func readLifecycleProgressFile(
-	path, slug, workspace, operation string,
+	path, slug, workspace, operation string, drain *json.RawMessage,
 ) (*LifecycleProgress, bool, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
@@ -432,24 +570,34 @@ func readLifecycleProgressFile(
 		return nil, false, fmt.Errorf("inspect open lifecycle journal progress: %w", err)
 	}
 	stat, ok := opened.Sys().(*syscall.Stat_t)
+	limit := maxLifecycleJournalBytes
+	if operation == "archive" || operation == "delete" {
+		limit = MaxManagedCohortLifecycleBytes
+	}
 	if !opened.Mode().IsRegular() || !ok || stat.Uid != uint32(os.Geteuid()) ||
-		opened.Mode().Perm() != 0o600 || opened.Size() > maxLifecycleJournalBytes {
+		opened.Mode().Perm() != 0o600 || opened.Size() > int64(limit) {
 		return nil, false, errors.New("open lifecycle journal progress is unsafe")
 	}
-	data, err := io.ReadAll(io.LimitReader(file, maxLifecycleJournalBytes+1))
+	data, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
 	if err != nil {
 		return nil, false, fmt.Errorf("read lifecycle journal progress: %w", err)
 	}
-	if len(data) > maxLifecycleJournalBytes {
-		return nil, false, errors.New("lifecycle journal progress exceeds 64 KiB")
+	if len(data) > limit {
+		return nil, false, errors.New("lifecycle journal progress exceeds its size limit")
 	}
-	fields, err := readLifecycleObject(data, maxLifecycleJournalBytes)
+	var fields map[string]json.RawMessage
+	if len(data) <= maxLifecycleJournalBytes {
+		fields, err = readLifecycleObject(data, maxLifecycleJournalBytes)
+	} else {
+		fields, err = readLargeManagedLifecycleObject(data, operation)
+	}
 	if err != nil {
 		return nil, false, err
 	}
 	// Legacy progress explicitly records a threadless retained root as null.
 	// This exception belongs only to progress, not command or deletion input.
-	if raw, ok := fields["retained_thread_id"]; ok && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	threadless := bytes.Equal(bytes.TrimSpace(fields["retained_thread_id"]), []byte("null"))
+	if threadless {
 		delete(fields, "retained_thread_id")
 	}
 	targets, err := validateLifecycleFields(fields)
@@ -457,6 +605,7 @@ func readLifecycleProgressFile(
 		return nil, false, err
 	}
 	var payload struct {
+		Schema      int    `json:"schema"`
 		Slug        string `json:"slug"`
 		Workspace   string `json:"workspace"`
 		Phase       string `json:"phase"`
@@ -482,6 +631,24 @@ func readLifecycleProgressFile(
 	if !validLifecycleJournalID(payload.OperationID) {
 		return nil, false, errors.New("lifecycle journal has an invalid operation identity")
 	}
+	var managedRevive *ManagedReviveOrigin
+	if operation == "revive" && payload.Schema == 7 {
+		var origin ManagedReviveOrigin
+		var local bool
+		var lifecycle string
+		if targets != nil || fields["pi"] != nil || !threadless ||
+			json.Unmarshal(fields["lifecycle"], &lifecycle) != nil || lifecycle != "archived" ||
+			json.Unmarshal(fields["archive_operation_id"], &origin.ArchiveOperation) != nil ||
+			json.Unmarshal(fields["snajpagent_archive_sha256"], &origin.ArchiveSHA256) != nil ||
+			json.Unmarshal(fields["snajpagent_tracking_local"], &local) != nil ||
+			!validLifecycleJournalID(origin.ArchiveOperation) || !validLifecycleJournalID(origin.ArchiveSHA256) ||
+			(local && payload.Phase == "tracking_committed") || (!local && payload.Phase == "tracking_saved") {
+			return nil, false, errors.New("managed revive journal has an invalid archived owner")
+		}
+		managedRevive = &origin
+	} else if fields["snajpagent_archive_sha256"] != nil || fields["snajpagent_tracking_local"] != nil {
+		return nil, false, errors.New("unexpected managed revive journal fields")
+	}
 	force := false
 	if payload.Force != nil {
 		force = *payload.Force
@@ -500,6 +667,18 @@ func readLifecycleProgressFile(
 		immutable["codex_targets"] = targets
 	}
 	delete(immutable, "phase")
+	record := fields["snajpagent"]
+	managedDrain := record != nil && (operation == "archive" && payload.Schema == 6 || operation == "delete" && payload.Schema == 3)
+	if managedDrain {
+		if drain != nil {
+			*drain = record
+		}
+		evidence, err := managedDrainEvidence(record)
+		if err != nil {
+			return nil, false, err
+		}
+		immutable["snajpagent"] = evidence
+	}
 	if pi, ok := immutable["pi"].(map[string]any); ok {
 		encoded, _ := json.Marshal(pi)
 		if err := validatePiLifecycleField(encoded, workspace, slug); err != nil {
@@ -529,7 +708,70 @@ func readLifecycleProgressFile(
 		CodexTargets: targets, Operation: operation, Phase: payload.Phase, Mode: payload.Mode,
 		Force: force, JournalID: payload.OperationID, UpdatedAt: opened.ModTime(),
 		Evidence: fmt.Sprintf("%x", sha256.Sum256(encoded)), RetainedThreadID: retained, RootRecorded: rootRecorded,
+		ManagedDrain: managedDrain, ManagedRevive: managedRevive,
 	}, true, nil
+}
+
+func managedDrainEvidence(data json.RawMessage) (json.RawMessage, error) {
+	var record, request map[string]json.RawMessage
+	if json.Unmarshal(data, &record) != nil || json.Unmarshal(record["prepare"], &request) != nil ||
+		record["sample"] == nil || record["phase"] == nil || request["Generation"] == nil {
+		return nil, errors.New("managed drain journal has no frozen request")
+	}
+	delete(record, "phase")
+	delete(record, "receipt")
+	delete(record, "drained")
+	delete(request, "Generation")
+	if record["cohort"] != nil {
+		var schema int
+		completed := bytes.TrimSpace(record["completed_resume"])
+		if json.Unmarshal(record["schema"], &schema) != nil ||
+			!(schema == 4 && len(completed) == 0 || schema == 5 && len(completed) > 0 && completed[0] == '{') {
+			return nil, errors.New("managed drain journal has an unsupported cohort")
+		}
+		// Freeze only shutdown progress. The previous Resume stays in the
+		// retry evidence in full, with its owner and all member custody.
+		if err := freezeManagedDrainCohort(record); err != nil {
+			return nil, err
+		}
+		delete(request, "Watermark")
+	}
+	prepare, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	record["prepare"] = prepare
+	return json.Marshal(record)
+}
+
+func freezeManagedDrainCohort(record map[string]json.RawMessage) error {
+	var cohort map[string]json.RawMessage
+	var members []map[string]json.RawMessage
+	if json.Unmarshal(record["cohort"], &cohort) != nil || json.Unmarshal(cohort["members"], &members) != nil || len(members) == 0 {
+		return errors.New("managed drain journal has no frozen cohort")
+	}
+	for _, member := range members {
+		var request map[string]json.RawMessage
+		if json.Unmarshal(member["prepare"], &request) != nil || request["RequestID"] == nil || request["Owner"] == nil {
+			return errors.New("managed drain journal has no frozen member request")
+		}
+		delete(request, "Generation")
+		delete(request, "Watermark")
+		delete(member, "receipt")
+		prepare, err := json.Marshal(request)
+		if err != nil {
+			return err
+		}
+		member["prepare"] = prepare
+	}
+	frozen, err := json.Marshal(members)
+	if err != nil {
+		return err
+	}
+	cohort["members"] = frozen
+	delete(cohort, "final")
+	record["cohort"], err = json.Marshal(cohort)
+	return err
 }
 
 func validLifecycleJournalID(value string) bool {

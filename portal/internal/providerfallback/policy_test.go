@@ -46,6 +46,9 @@ func TestMatchingPreservesExecutedEffortAndBudget(t *testing.T) {
 			}
 		}
 	}
+	if c.Match(FailureEvent{Backend: "snajpagent", Provider: "codex-lb", Model: "gpt-6.1-sol", ReasoningEffort: "high", Category: CyberPolicy}, 0) != nil {
+		t.Fatal("Codex portal rules selected a target for Snajpagent")
+	}
 	if c.Match(FailureEvent{Backend: "codex", Provider: "openai", Category: UsageExhausted}, 0) != nil {
 		t.Fatal("usage enabled without an opt-in rule")
 	}

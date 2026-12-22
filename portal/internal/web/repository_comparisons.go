@@ -159,6 +159,20 @@ type savedRepositoryReview struct {
 	Pair       repository.ReviewPair `json:"pair"`
 }
 
+func repositoryIncarnation(summary *session.Summary) string {
+	if summary.Backend != nil && summary.Backend.Kind == snajpagentNewBackend {
+		return summary.Backend.SessionIncarnation
+	}
+	return ""
+}
+
+func repositoryIncarnationKey(incarnation, key string) string {
+	if incarnation == "" {
+		return key
+	}
+	return "snajpagent:" + incarnation + "\x00" + key
+}
+
 func repositoryReviewScope(summary *session.Summary, registration session.Repository) (string, error) {
 	var stat unix.Stat_t
 	if err := unix.Lstat(filepath.Join(summary.Workspace, summary.Root, summary.Slug), &stat); err != nil {
@@ -181,7 +195,7 @@ func repositoryReviewScope(summary *session.Summary, registration session.Reposi
 	if err != nil {
 		return "", err
 	}
-	return repository.ReviewID(string(data)), nil
+	return repository.ReviewID(repositoryIncarnationKey(repositoryIncarnation(summary), string(data))), nil
 }
 
 func (s *repositoryReviewService) reviewPath(slug, repo, id string) string {
@@ -283,7 +297,7 @@ func (s *repositoryReviewService) loadReview(slug, repo, scope, id string) (*sav
 // CaptureRepositoryComparison is the CLI entry point for the portal-owned store.
 // Both CLI captures and browser observations use the same validation and writer.
 func CaptureRepositoryComparison(ctx context.Context, workspace, stateRoot, slug, name, base, head string) (repository.ReviewPair, error) {
-	summary, err := session.Find(workspace, slug)
+	summary, err := loadRepositoryCommandTracking(ctx, workspace, stateRoot, slug)
 	if err != nil {
 		return repository.ReviewPair{}, err
 	}
@@ -313,7 +327,7 @@ func CaptureRepositoryComparison(ctx context.Context, workspace, stateRoot, slug
 	}
 	var selection reviewSelection
 	if base == "" {
-		selection, err = service.selection(ctx, slug, scope, repo)
+		selection, err = service.selection(ctx, slug, scope, repo, repositoryIncarnation(summary))
 		if err != nil {
 			return repository.ReviewPair{}, err
 		}
@@ -327,6 +341,12 @@ func CaptureRepositoryComparison(ctx context.Context, workspace, stateRoot, slug
 	if err != nil {
 		return pair, err
 	}
+	// Reopen managed tracking under the inherited locks before naming the pair.
+	if repositoryIncarnation(summary) != "" {
+		if _, err := loadRepositoryCommandTracking(ctx, workspace, stateRoot, slug); err != nil {
+			return pair, err
+		}
+	}
 	// Recheck after resolving the pair so a concurrent rebase cannot label another head.
 	current, err := service.reader.Resolve(ctx, slug, *registration, summary.Archived)
 	if err != nil {
@@ -339,11 +359,11 @@ func CaptureRepositoryComparison(ctx context.Context, workspace, stateRoot, slug
 		_, err := service.saveReview(slug, repo.ID, scope, pair)
 		return pair, err
 	}
-	return pair, service.saveComparison(ctx, slug, repo.ID, pair)
+	return pair, service.saveComparison(ctx, slug, repositoryIncarnationKey(repositoryIncarnation(summary), repo.ID), pair)
 }
 
 func (s *repositoryReviewService) observeComparison(ctx context.Context, slug, scope string, repo repository.ReviewRepository) error {
-	selection, err := s.selection(ctx, slug, scope, repo)
+	selection, err := s.selection(ctx, slug, scope, repo, "")
 	if err != nil {
 		return err
 	}

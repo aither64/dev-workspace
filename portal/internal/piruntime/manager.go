@@ -33,6 +33,7 @@ type Config struct {
 	UtilityAuthority                                        UtilityAuthority
 	UtilityReadAuthority                                    UtilityReadAuthority
 	AccountBindings                                         []AccountBinding
+	DirectAccountBindings                                   []AccountBinding
 	UserStateRoot, HostStateRoot, AuthDirectory, HostHelper string
 	Host                                                    Host
 	Dial                                                    func(context.Context, string) (net.Conn, error)
@@ -54,15 +55,17 @@ type Manager struct{ config Config }
 var ErrHostIntentAbsent = fmt.Errorf("Pi host intent absent: %w", ErrUnavailable)
 
 type runtimeConfig struct {
-	Schema          int              `json:"schema"`
-	Scope           LaunchScope      `json:"scope"`
-	InstanceID      string           `json:"instance_id"`
-	RequestID       string           `json:"request_id"`
-	Generation      string           `json:"generation"`
-	LaunchDigest    string           `json:"launch_request_sha256"`
-	UserStateRoot   string           `json:"user_state_root"`
-	AuthDirectory   string           `json:"auth_directory"`
-	AccountBindings []AccountBinding `json:"account_bindings"`
+	Schema                   int              `json:"schema"`
+	Scope                    LaunchScope      `json:"scope"`
+	InstanceID               string           `json:"instance_id"`
+	RequestID                string           `json:"request_id"`
+	Generation               string           `json:"generation"`
+	LaunchDigest             string           `json:"launch_request_sha256"`
+	UserStateRoot            string           `json:"user_state_root"`
+	AuthDirectory            string           `json:"auth_directory"`
+	AccountBindings          []AccountBinding `json:"account_bindings"`
+	DirectSubscription       bool             `json:"direct_subscription,omitempty"`
+	SubscriptionAccountProof string           `json:"subscription_account_proof,omitempty"`
 }
 type runtimeRecord struct {
 	Schema                              int
@@ -101,6 +104,12 @@ func NewManager(config Config) (*Manager, error) {
 		return nil, err
 	}
 	config.AccountBindings = append([]AccountBinding{}, config.AccountBindings...)
+	if len(config.DirectAccountBindings) != 0 {
+		if validateAccountBindings(config.DirectAccountBindings) != nil {
+			return nil, ErrUnavailable
+		}
+		config.DirectAccountBindings = append([]AccountBinding{}, config.DirectAccountBindings...)
+	}
 	if config.AuthDirectory, err = ownedDirectory(config.AuthDirectory); err != nil {
 		return nil, fmt.Errorf("Pi auth directory unavailable: %w", err)
 	}
@@ -225,6 +234,9 @@ func (m *Manager) Ensure(ctx context.Context, start StartRequest) (RuntimeStatus
 	if !uuidPattern.MatchString(start.RequestID) || start.BindingRevision == 0 || !storePattern.MatchString(start.AppStorePath) || !filepath.IsAbs(start.ProfilePath) || start.ProfileGeneration == "" || (start.ReplacesRequestID != "" && !uuidPattern.MatchString(start.ReplacesRequestID)) {
 		return RuntimeStatus{}, ErrScope
 	}
+	if err := m.checkSubscriptionExecution(start); err != nil {
+		return RuntimeStatus{}, err
+	}
 	release, err := runtimeLock(directory)
 	if err != nil {
 		return RuntimeStatus{}, err
@@ -297,7 +309,7 @@ func (m *Manager) Ensure(ctx context.Context, start StartRequest) (RuntimeStatus
 	if err := freezeBytes(filepath.Join(instance, "launch.json"), encoded); err != nil {
 		return RuntimeStatus{}, err
 	}
-	configBytes, _ := json.Marshal(m.runtimeConfiguration(launch, ref))
+	configBytes, _ := json.Marshal(m.runtimeConfiguration(launch, ref, record.Start))
 	configBytes = append(configBytes, '\n')
 	sum := sha256.Sum256(configBytes)
 	if hex.EncodeToString(sum[:]) != record.RuntimeConfigSHA256 {
@@ -345,8 +357,15 @@ func (m *Manager) Ensure(ctx context.Context, start StartRequest) (RuntimeStatus
 func launchFor(start StartRequest, ref RuntimeRef) LaunchRequest {
 	return LaunchRequest{Schema: 1, HostContract: 1, Scope: LaunchScope{Workspace: start.Session.Workspace, Slug: start.Session.Slug, SessionIncarnation: start.Session.Incarnation, Backend: "pi", BackendContract: 1, BindingRevision: start.BindingRevision}, InstanceID: ref.InstanceID, RequestID: ref.RequestID, Generation: ref.Generation, AppStorePath: start.AppStorePath, ProfilePath: start.ProfilePath, ProfileGeneration: start.ProfileGeneration, ReplacesRequestID: start.ReplacesRequestID}
 }
-func (m *Manager) runtimeConfiguration(launch LaunchRequest, ref RuntimeRef) runtimeConfig {
-	return runtimeConfig{Schema: 1, Scope: launch.Scope, InstanceID: ref.InstanceID, RequestID: ref.RequestID, Generation: ref.Generation, LaunchDigest: ref.Digest, UserStateRoot: m.config.UserStateRoot, AuthDirectory: m.config.AuthDirectory, AccountBindings: append([]AccountBinding{}, m.config.AccountBindings...)}
+func (m *Manager) startAccountBindings(start StartRequest) []AccountBinding {
+	if start.DirectSubscription {
+		return m.config.DirectAccountBindings
+	}
+	return m.config.AccountBindings
+}
+
+func (m *Manager) runtimeConfiguration(launch LaunchRequest, ref RuntimeRef, start StartRequest) runtimeConfig {
+	return runtimeConfig{Schema: 1, Scope: launch.Scope, InstanceID: ref.InstanceID, RequestID: ref.RequestID, Generation: ref.Generation, LaunchDigest: ref.Digest, UserStateRoot: m.config.UserStateRoot, AuthDirectory: m.config.AuthDirectory, AccountBindings: append([]AccountBinding{}, m.startAccountBindings(start)...), DirectSubscription: start.DirectSubscription, SubscriptionAccountProof: start.SubscriptionAccountProof}
 }
 
 func (m *Manager) Inspect(ctx context.Context, ref RuntimeRef) (RuntimeStatus, error) {
@@ -354,9 +373,11 @@ func (m *Manager) Inspect(ctx context.Context, ref RuntimeRef) (RuntimeStatus, e
 	if err != nil {
 		return RuntimeStatus{}, err
 	}
-	if record.Runtime != ref {
-		return RuntimeStatus{}, ErrScope
-	}
+	return m.inspectRecord(ctx, record, current)
+}
+
+func (m *Manager) inspectRecord(ctx context.Context, record runtimeRecord, current bool) (RuntimeStatus, error) {
+	ref := record.Runtime
 	observation, err := m.config.Host.Inspect(ctx, ref)
 	if err != nil {
 		return RuntimeStatus{Runtime: ref, Phase: "unknown"}, err
@@ -371,6 +392,9 @@ func (m *Manager) Inspect(ctx context.Context, ref RuntimeRef) (RuntimeStatus, e
 // proved there is no native creation intent. Ensure and Inspect never resume.
 func (m *Manager) ResumeInitialStart(ctx context.Context, start StartRequest) (RuntimeStatus, error) {
 	if err := ctx.Err(); err != nil {
+		return RuntimeStatus{}, err
+	}
+	if err := m.checkSubscriptionExecution(start); err != nil {
 		return RuntimeStatus{}, err
 	}
 	// Do not create a missing namespace or reconstruct a lost reservation.
@@ -438,7 +462,7 @@ func (m *Manager) ResumeInitialStart(ctx context.Context, start StartRequest) (R
 		return RuntimeStatus{}, ErrConflict
 	}
 	configuration, hash, err := readRuntimeConfiguration(filepath.Join(instance, "requests", ref.RequestID, "runtime-config.json"), launch, digest)
-	if err != nil || hash != record.RuntimeConfigSHA256 || !equalJSON(configuration, m.runtimeConfiguration(launch, ref)) {
+	if err != nil || hash != record.RuntimeConfigSHA256 || !equalJSON(configuration, m.runtimeConfiguration(launch, ref, record.Start)) {
 		return RuntimeStatus{}, ErrConflict
 	}
 	target, err := os.Readlink(filepath.Join(instance, "package-root"))

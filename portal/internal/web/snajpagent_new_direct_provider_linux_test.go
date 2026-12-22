@@ -1,0 +1,197 @@
+//go:build linux
+
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+)
+
+func TestManagedNewDirectProviderCommitsRoleAndConsent(t *testing.T) {
+	s, input, runtime := managedNewFixture(t)
+	input.Provider, input.Model.Value = "openai", "gpt-6-luna"
+	request := snajpagentNewRequest{HostProvider: input.Provider, Profile: providerconfig.Subscription,
+		Model: input.Model.Value, Effort: input.Effort.Value}
+	installed, config, _ := installedWorkerFixture(t, s, request)
+	installed.GatewayTurns, installed.ManagedSessionV1 = GatewayTurnsWrite, true
+	allow := func(ctx context.Context) error { return ctx.Err() }
+	installed.CheckTeam, installed.CheckNativeDirect, installed.CheckDirectProviderMenu = allow, allow, allow
+	s.config.SnajpagentNew = installed
+	s.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
+
+	preset := managedFullTeamFixture(4)
+	preset.LeadModel = "gpt-6.2-sol"
+	for i := range preset.Members {
+		preset.Members[i].Model = preset.LeadModel
+	}
+	preset.Members[0].Model = "gpt-6.3-astra"
+	team, err := freezeSnajpagentNewTeam(preset, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := fullFallbackTestMenu(config, installed.GatewayProvider)
+	gateway.Initial.Profile = providerconfig.Gateway
+	gateway.Initial.Model = providerconfig.Model{ID: preset.LeadModel, Effort: "high"}
+	gateway.Profiles[0].Models = []providerconfig.LaunchModel{
+		{ID: preset.LeadModel, Efforts: []string{"high", "xhigh"}},
+		{ID: "gpt-6.3-astra", Efforts: []string{"xhigh"}},
+	}
+	direct := gateway.Clone()
+	direct.Initial, direct.Fallback = config.Primary, nil
+	direct.Profiles[1].Models = append(direct.Profiles[1].Models, direct.Profiles[0].Models...)
+	installed.SelectionMenu, installed.DirectSelectionMenu = &gateway, &direct
+	runtime.SelectionMenu = &direct
+	var offer struct {
+		DefaultProvider string                        `json:"defaultProvider"`
+		Providers       []snajpagentNewProviderOption `json:"providers"`
+	}
+	if err := json.Unmarshal([]byte(s.snajpagentNewProviderOptions(t.Context(), installed.GatewayProvider)), &offer); err != nil ||
+		offer.DefaultProvider != installed.GatewayProvider || len(offer.Providers) != 2 ||
+		offer.Providers[0].Daybreak || !offer.Providers[1].Daybreak || offer.Providers[1].ID != "openai" ||
+		offer.Providers[1].DefaultModel != "gpt-6-luna" || offer.Providers[1].DefaultEffort != "low" {
+		t.Fatalf("direct New projection changed the default or consent: %v", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		team      *snajpagentNewTeam
+		daybreak  bool
+		authority bool
+		marker    bool
+		fixed     bool
+		badRole   bool
+	}{
+		{name: "Solo ordinary", authority: true, marker: true},
+		{name: "Solo with Daybreak", daybreak: true, authority: true, marker: true},
+		{name: "Full ordinary", team: team, authority: true, marker: true},
+		{name: "Full with Daybreak", team: team, daybreak: true, authority: true, marker: true},
+		{name: "qualified Full", team: team, daybreak: true, authority: true, marker: true, fixed: true},
+		{name: "qualified package keeps Solo fixed", authority: true, marker: true, fixed: true},
+		{name: "withdrawn companion", marker: true},
+		{name: "missing marker", authority: true},
+		{name: "missing private gateway role", team: team, daybreak: true, authority: true, marker: true, badRole: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			installed.CheckNativeDirect, installed.CheckDirectProviderMenu = nil, nil
+			installed.CheckFixedPrimarySelection = func(ctx context.Context, app string) (bool, error) {
+				if app != runtime.AppStorePath {
+					t.Fatal("looked up the qualification for another writer")
+				}
+				return tc.fixed, ctx.Err()
+			}
+			if tc.marker {
+				installed.CheckNativeDirect = allow
+			}
+			if tc.authority {
+				installed.CheckDirectProviderMenu = allow
+			}
+			menu := direct.Clone()
+			installed.DirectSelectionMenu = &menu
+			selected := input
+			selected.Daybreak = tc.daybreak
+			if tc.team != nil {
+				selected.Team, selected.Catalog = preparationValue{true, preset.ID}, preparationValue{true, preset.CatalogDigest}
+				selected.Model.Value, selected.Effort.Value = preset.LeadModel, preset.LeadEffort
+			}
+			if tc.badRole {
+				menu.Profiles[0].Models = menu.Profiles[0].Models[:1]
+			}
+			version := managedNewInputVersion(selected)
+			now := time.Now().UTC().Format(time.RFC3339Nano)
+			record := sessionPreparation{
+				Schema: version, InputVersion: version, Workspace: s.config.Workspace, RequestID: managedTestRequestID,
+				InputDigest: versionedPreparationDigest(selected, version), Attempt: 1, State: "running", Phase: "reserving",
+				StartedAt: now, UpdatedAt: now, Base: selected.CustomName, NamingOutcome: "custom",
+				Slug: selected.Date + "-" + selected.CustomName, Epoch: strings.Repeat("a", 64),
+				Snapshot: &preparationSnapshot{Input: selected, Goal: strings.TrimSpace(selected.RawPrompt), ManagedTeam: tc.team},
+				Managed:  &managedNewReservation{WorkspaceName: s.config.WorkspaceName, Package: runtime.AppStorePath, HostStateRoot: runtime.HostStateRoot},
+			}
+			config, err := s.freezeManagedPreparation(t.Context(), &record, runtime.Provider)
+			if !tc.marker || !tc.authority || tc.badRole {
+				if !errors.Is(err, sessionlaunch.ErrHeld) || record.ReceiptID != "" {
+					t.Fatalf("unsupported selection obtained a reservation: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			runtime.installedWeb = true
+			receipt := record.managedReceipt()
+			ini, err := s.installedSnajpagentProviderConfig(receipt)
+			if err != nil || !bytes.Contains(ini, []byte("\nprovider = codex\nmodel = "+selected.Model.Value+"\n")) ||
+				bytes.Contains(ini, []byte("fallback_model")) || bytes.Contains(ini, []byte("fallback_daybreak")) ||
+				bytes.Contains(ini, []byte("primary_daybreak = true")) != tc.daybreak ||
+				bytes.Index(ini, []byte("[provider codex-lb]")) < 0 ||
+				bytes.Index(ini, []byte("[provider codex-lb]")) >= bytes.Index(ini, []byte("[provider codex]")) {
+				t.Fatalf("direct render did not bind the exact selection: %v", err)
+			}
+			spec := newSnajpagentLaunchSpec(receipt, runtime)
+			worker := spec.Worker
+			if !worker.NativeDirect || worker.NativeTeamFallback || worker.AllowPrimarySelection || worker.PrimaryDaybreak != tc.daybreak ||
+				worker.FixedPrimarySelection != (tc.team != nil && tc.fixed) ||
+				worker.ConfigDigest != planDigest(string(ini)) || !s.installedSnajpagentNeedsEnrollment(receipt) {
+				t.Fatal("unexpected direct launch projection")
+			}
+			lead := sessionlaunch.LeadCustody{Spec: spec}
+			if worker.FixedPrimarySelection {
+				projected, frozen, err := s.snajpagentFixedPrimaryMenu(t.Context(), lead, receipt)
+				if err != nil || len(projected.Profiles) != 1 || projected.Profiles[0].Native != providerconfig.Subscription ||
+					!bytes.Equal(frozen, ini) {
+					t.Fatalf("fixed selection did not bind the accepted direct configuration: %v", err)
+				}
+				unmarked := receipt
+				unmarked.Snajpagent.FixedPrimarySelection = false
+				if _, _, err := s.snajpagentFixedPrimaryMenu(t.Context(), lead, unmarked); err == nil {
+					t.Fatal("an installed marker retroactively qualified a retained receipt")
+				}
+			}
+			data, err := receipt.encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := decodeSnajpagentCreationReceipt(data, receipt.WorkspaceName, receipt.Workspace, record.Slug)
+			if err != nil || newSnajpagentLaunchSpec(reopened, runtime).Worker != worker {
+				t.Fatalf("saved direct receipt changed the launch: %v", err)
+			}
+			record.Snapshot.Input.Daybreak = !tc.daybreak
+			record.InputDigest = versionedPreparationDigest(record.Snapshot.Input, record.InputVersion)
+			record.SnapshotDigest = preparationDigest(record.Snapshot)
+			if err := validateManagedNewPreparation(record); err == nil {
+				t.Fatal("changed Daybreak consent passed receipt verification")
+			}
+			for _, invalid := range []string{"false", "null", "1"} {
+				changed := bytes.Replace(data, []byte(`"nativeDirect":true`), []byte(`"nativeDirect":`+invalid), 1)
+				if _, err := decodeSnajpagentCreationReceipt(changed, receipt.WorkspaceName, receipt.Workspace, record.Slug); err == nil {
+					t.Fatalf("accepted noncanonical provider flag %s", invalid)
+				}
+			}
+			// This fixture has no host App Server. Direct admission must use
+			// its frozen menu and the exact local pin, with the catalog left
+			// to the native runtime.
+			pin := &SnajpagentEnrollmentPin{Directory: sessionview.ManagedAuthDirectory{Inode: 42},
+				Sample: func(context.Context) (EnrollmentState, error) { return EnrollmentValid, nil }, Recheck: allow}
+			observed, err := s.authorizeInstalledSnajpagentProviderWithPin(t.Context(), receipt, allow, pin)
+			if err != nil || config != observed {
+				t.Fatalf("direct preflight used another provider: %v", err)
+			}
+			pin.Recheck = func(context.Context) error { return sessionlaunch.ErrHeld }
+			if _, err := s.authorizeInstalledSnajpagentProviderWithPin(t.Context(), receipt, allow, pin); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("replacement enrollment directory passed admission: %v", err)
+			}
+			menu.AuthorityRevision = strings.Repeat("d", 64)
+			if _, err := s.installedSnajpagentProviderConfig(receipt); !errors.Is(err, sessionlaunch.ErrConflict) {
+				t.Fatalf("changed authority matched the original direct INI: %v", err)
+			}
+		})
+	}
+}

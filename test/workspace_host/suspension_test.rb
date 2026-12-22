@@ -400,7 +400,7 @@ class WorkspaceHostTest < Minitest::Test
       executing_package || (File.symlink?(@profile) ? File.realpath(@profile) : super)
     end
 
-    def run_pi_team_preflight(_roots)
+    def run_pi_team_preflight(_roots, _target = nil)
       return team_preflight_output if team_preflight_output
       namespaces = %w[codex-teams monitor-operations session-communication progress-observers pi-runtime]
       if namespaces.any? { |name| File.directory?(File.join(@state, name)) && !Dir.empty?(File.join(@state, name)) }
@@ -492,7 +492,11 @@ class WorkspaceHostTest < Minitest::Test
         self.fail_activation = false
         raise DevWorkspaceHost::Error, 'injected activation failure'
       end
+      # This lightweight service fixture stands in for the selected child.
+      @selected_switch_pending = pending_codex_update unless @registration_reconciliation
       reconcile_codex_update(defer_busy: true)
+    ensure
+      @selected_switch_pending = nil
     end
 
     def quiesce_sessions(*args, **options)
@@ -514,7 +518,7 @@ class WorkspaceHostTest < Minitest::Test
       @events << [:codex_ready]
     end
 
-    def restore_quiesced_sessions(_sessions, package: nil)
+    def restore_quiesced_sessions(_sessions, package: nil, **)
       @events << [:sessions_restored, package && File.realpath(package)]
       if fail_restore
         self.fail_restore = false
@@ -596,7 +600,7 @@ class WorkspaceHostTest < Minitest::Test
       @configured = true
     end
 
-    def reconcile_codex_update(defer_busy:)
+    def reconcile_codex_update(defer_busy:, **)
       defer_busy
     end
   end

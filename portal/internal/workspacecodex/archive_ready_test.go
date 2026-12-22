@@ -142,6 +142,7 @@ func TestRequireRootArchiveReadyUsesReadOnlyActiveAndArchivedProof(t *testing.T)
 				if err := handshake(connection); err != nil {
 					return err
 				}
+				initialRead := true
 				for {
 					request, err := readObject(connection)
 					if err != nil {
@@ -150,6 +151,13 @@ func TestRequireRootArchiveReadyUsesReadOnlyActiveAndArchivedProof(t *testing.T)
 					var result any
 					switch request["method"] {
 					case "thread/read":
+						if initialRead {
+							initialRead = false
+							params, _ := request["params"].(map[string]any)
+							if len(params) != 1 || params["threadId"] != identity.ThreadID {
+								return fmt.Errorf("initial archive identity proof must read only the exact thread metadata")
+							}
+						}
 						result = map[string]any{"thread": metadata}
 					case "thread/loaded/list":
 						result = map[string]any{"data": []any{}, "nextCursor": nil}

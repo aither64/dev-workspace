@@ -263,11 +263,11 @@ func (s *Server) piCreatingLifecycleIdentity(ctx context.Context, b session.Back
 		return i, j, piruntime.ErrUnavailable
 	}
 	start, original, err := reader.ReadInitialStart(ctx, i.SessionRef(), i.RuntimeRequestID())
-	if err != nil || original != current || current.RequestID != i.RuntimeRequestID() || start.Session != i.SessionRef() || start.RequestID != i.RuntimeRequestID() || start.BindingRevision != 1 || start.ReplacesRequestID != "" {
+	if err != nil || original != current || current.RequestID != i.RuntimeRequestID() || start.Session != i.SessionRef() || start.RequestID != i.RuntimeRequestID() || start.BindingRevision != 1 || start.ReplacesRequestID != "" || start.DirectSubscription != i.DirectSubscription() || start.SubscriptionAccountProof != i.ProviderSelection.SubscriptionAccountProof {
 		return i, j, errors.Join(agentbackend.ErrBindingConflict, err)
 	}
-	if i.ProviderSelection.CatalogDigest == s.config.PiCreation.Catalog.Digest {
-		err = i.Validate(s.config.PiCreation.Catalog)
+	if !i.DirectSubscription() && s.config.PiCreation.matchesCatalog(i) {
+		err = s.config.PiCreation.validateIntent(i)
 	} else {
 		err = s.validatePiOriginalCatalog(i, start)
 	}
@@ -416,11 +416,16 @@ func (s *Server) piLifecycleOperation(ctx context.Context, action, slug string, 
 		if err != nil || current != capture.Runtime {
 			return capture, errors.Join(piruntime.ErrConflict, err)
 		}
+		direct := capture.Members[0].Slot.InitialSettings.Subscription != ""
+		proof, err := s.piRestoreSubscriptionAccount(ctx, runtime, capture, direct)
+		if err != nil {
+			return capture, err
+		}
 		id, err := newPiInitialInputID()
 		if err != nil {
 			return capture, err
 		}
-		start := piruntime.StartRequest{Session: capture.Ref(), BindingRevision: capture.Binding.Revision, RequestID: id, ReplacesRequestID: capture.Runtime.RequestID, AppStorePath: s.config.PackageRoot, ProfilePath: s.config.HostProfile, ProfileGeneration: piProfileToken(s.hostProfile)}
+		start := piruntime.StartRequest{Session: capture.Ref(), BindingRevision: capture.Binding.Revision, RequestID: id, ReplacesRequestID: capture.Runtime.RequestID, AppStorePath: s.config.PackageRoot, ProfilePath: s.config.HostProfile, ProfileGeneration: piProfileToken(s.hostProfile), DirectSubscription: direct, SubscriptionAccountProof: proof}
 		capture.Successor = &start
 		return capture, capture.Validate(s.config.Workspace, slug)
 	case "restore":
@@ -428,8 +433,12 @@ func (s *Server) piLifecycleOperation(ctx context.Context, action, slug string, 
 			return capture, piruntime.ErrScope
 		}
 		start := *capture.Successor
-		if start.AppStorePath != s.config.PackageRoot || start.ProfilePath != s.config.HostProfile || start.ProfileGeneration != piProfileToken(s.hostProfile) {
+		if start.AppStorePath != s.config.PackageRoot || start.ProfilePath != s.config.HostProfile || start.ProfileGeneration != piProfileToken(s.hostProfile) || start.DirectSubscription != (capture.Members[0].Slot.InitialSettings.Subscription != "") {
 			return capture, piruntime.ErrConflict
+		}
+		accountProof, err := s.piRestoreSubscriptionAccount(ctx, runtime, capture, start.DirectSubscription)
+		if err != nil || accountProof != start.SubscriptionAccountProof {
+			return capture, errors.Join(piruntime.ErrHeld, err)
 		}
 		authority, err := session.LoadPiRuntimeAuthority(s.config.AuthorityDir, slug, s.config.Workspace)
 		if errors.Is(err, agentbackend.ErrNotBound) {
@@ -534,6 +543,26 @@ func (s *Server) piLifecycleOperation(ctx context.Context, action, slug string, 
 	default:
 		return capture, piruntime.ErrScope
 	}
+}
+
+func (s *Server) piRestoreSubscriptionAccount(ctx context.Context, runtime piLifecycleRuntime, capture session.PiLifecycleCapture, direct bool) (string, error) {
+	if !direct {
+		return "", nil
+	}
+	request := creationReceipt{ReceiptID: capture.Binding.CreationReceiptID, Request: creationRequest{Slug: capture.Binding.Slug}}
+	intent, err := readPiCreationIntent(s.creationEvidencePath(request) + ".request")
+	if err != nil || intent.SessionRef() != capture.Ref() || intent.ReceiptID != capture.Binding.CreationReceiptID || !intent.DirectSubscription() {
+		return "", errors.Join(piruntime.ErrHeld, err)
+	}
+	start, err := runtime.ReadStart(ctx, capture.Ref())
+	proof := intent.ProviderSelection.SubscriptionAccountProof
+	if err != nil || !start.DirectSubscription || start.SubscriptionAccountProof != proof {
+		return "", errors.Join(piruntime.ErrHeld, err)
+	}
+	if err := s.requirePiIntentSubscriptionAccount(intent); err != nil {
+		return "", err
+	}
+	return proof, nil
 }
 
 type piDeleteRecoveryKey struct{}

@@ -59,7 +59,7 @@ func (s *repositoryReviewService) loadReviewBase(slug, repo, scope string) (stri
 // as it does for capture-comparison. Readers see either complete atomic record.
 func RepositoryReviewBase(ctx context.Context, workspace, stateRoot, slug, name, base string, clear bool) (RepositoryReviewBaseResult, error) {
 	var result RepositoryReviewBaseResult
-	summary, err := session.Find(workspace, slug)
+	summary, err := loadRepositoryCommandTracking(ctx, workspace, stateRoot, slug)
 	if err != nil {
 		return result, err
 	}
@@ -104,7 +104,7 @@ func RepositoryReviewBase(ctx context.Context, workspace, stateRoot, slug, name,
 			return result, err
 		}
 	}
-	current, err := session.Find(workspace, slug)
+	current, err := loadRepositoryCommandTracking(ctx, workspace, stateRoot, slug)
 	if err != nil {
 		return result, err
 	}
@@ -182,17 +182,17 @@ type reviewSelection struct {
 	Version     string
 }
 
-func (s *repositoryReviewService) state(ctx context.Context, slug, scope string, repo repository.ReviewRepository) map[string]string {
+func (s *repositoryReviewService) state(ctx context.Context, slug, scope string, repo repository.ReviewRepository, incarnation string) map[string]string {
 	result := map[string]string{"head": repo.Head}
 	// HEAD remains readable when comparison persistence or selection fails.
 	// History reports the comparison error; version metadata is optional.
-	if selection, err := s.selection(ctx, slug, scope, repo); err == nil {
+	if selection, err := s.selection(ctx, slug, scope, repo, incarnation); err == nil {
 		result["comparisonVersion"] = selection.Version
 	}
 	return result
 }
 
-func (s *repositoryReviewService) selection(ctx context.Context, slug, scope string, repo repository.ReviewRepository) (reviewSelection, error) {
+func (s *repositoryReviewService) selection(ctx context.Context, slug, scope string, repo repository.ReviewRepository, incarnation string) (reviewSelection, error) {
 	base, err := s.loadReviewBase(slug, repo.ID, scope)
 	if err != nil {
 		return reviewSelection{}, err
@@ -206,7 +206,7 @@ func (s *repositoryReviewService) selection(ctx context.Context, slug, scope str
 	}
 	var saved *repository.ReviewPair
 	if base == "" {
-		saved, err = s.loadComparison(slug, repo.ID, repo.Head)
+		saved, err = s.loadComparison(slug, repositoryIncarnationKey(incarnation, repo.ID), repo.Head)
 		if err != nil {
 			return reviewSelection{}, err
 		}

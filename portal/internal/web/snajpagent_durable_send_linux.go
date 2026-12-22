@@ -1,0 +1,547 @@
+//go:build linux
+
+package web
+
+import (
+	"context"
+	"errors"
+	"os"
+	"reflect"
+	"sync"
+	"time"
+
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"golang.org/x/sys/unix"
+)
+
+const snajpagentDurableSendSlots = 4
+
+var errSnajpagentDurableSendCustody = errors.New("saved delivery custody is unavailable")
+
+func snajpagentDurablePlainHead(row inputdelivery.ManagedIntake) bool {
+	return row.Head && row.Key.Member == "lead" && row.Request != nil && row.Request.Mode == inputdelivery.ManagedIntakeSend &&
+		len(row.Request.AttachmentIDs) == 0 && validSnajpagentOrdinaryText(row.Request.Message)
+}
+
+func (s *Server) openSnajpagentDurableStore(ctx context.Context, gate inputdelivery.Gate) (*inputdelivery.ManagedStore, error) {
+	return inputdelivery.OpenProvisionedManaged(ctx, s.config.UserStateRoot, inputdelivery.ManagedProvisionScope{
+		WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace, StoreVersion: 2,
+	}, gate)
+}
+
+func (s *Server) startSnajpagentDurableSend(ctx context.Context) error {
+	installed := s.config.SnajpagentNew
+	if installed == nil || !installed.DurableSend {
+		return nil
+	}
+	if !s.snajpagentProtectedDirect() || installed.CheckAuthority == nil ||
+		s.snajpagentHistory.services.protected.storeVersion != 2 || s.snajpagentHistory.services.protected.admitSend == nil {
+		return sessionlaunch.ErrHeld
+	}
+	if err := s.inputDeliveryDatabaseGate(ctx, func() error { return installed.CheckAuthority(ctx) }); err != nil {
+		return err
+	}
+	store, err := s.openSnajpagentDurableStore(ctx, s.inputDeliveryDatabaseGate)
+	if err != nil {
+		return err
+	}
+	// Startup must only reopen the explicitly provisioned intake. A
+	// missing table can hide accepted requests and must never be recreated.
+	if available, err := store.IntakeAvailable(ctx); err != nil || !available {
+		return errors.Join(sessionlaunch.ErrHeld, err, store.Close(context.WithoutCancel(ctx)))
+	}
+	s.snajpagentDurableSendWake = make(chan struct{}, 1)
+	s.operationWG.Add(1)
+	go s.runSnajpagentDurableSend(s.operationContext, store)
+	return nil
+}
+
+func (s *Server) snajpagentDurableSendReady() bool {
+	return s.snajpagentDurableSendWake != nil && s.operationContext.Err() == nil
+}
+
+// The worker discovers committed due heads on startup and after wake. A wake
+// only shortens the delay to the next indexed scan.
+func (s *Server) wakeSnajpagentDurableSend() {
+	select {
+	case s.snajpagentDurableSendWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) runSnajpagentDurableSend(ctx context.Context, store *inputdelivery.ManagedStore) {
+	defer s.operationWG.Done()
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		if err := store.Close(closeCtx); err != nil {
+			s.config.Logger.Print("protected durable delivery store close failed")
+		}
+	}()
+
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	done := make(chan agentbackend.ConversationRef, snajpagentDurableSendSlots)
+	active := make(map[agentbackend.ConversationRef]bool)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	for ctx.Err() == nil {
+		if len(active) < snajpagentDurableSendSlots {
+			// Active heads can occupy the first rows in the due index. Read
+			// at most one page large enough to fill all other worker slots.
+			rows, err := store.DueIntake(ctx, time.Now().UnixMilli(), inputdelivery.ManagedIntakeCursor{}, 2*snajpagentDurableSendSlots)
+			if err == nil {
+				for _, row := range rows {
+					ref := row.Destination.Handle.Conversation
+					if active[ref] || ctx.Err() != nil {
+						continue
+					}
+					active[ref] = true
+					workers.Add(1)
+					go func() {
+						defer workers.Done()
+						defer func() { done <- ref }()
+						s.processSnajpagentDurableSend(ctx, store, row)
+					}()
+					if len(active) == snajpagentDurableSendSlots {
+						break
+					}
+				}
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case ref := <-done:
+			delete(active, ref)
+		case <-s.snajpagentDurableSendWake:
+		case <-ticker.C:
+		}
+	}
+}
+
+const snajpagentDurableSendIssueTimeout = 15 * time.Second
+
+type snajpagentDurableHoldKey struct{}
+
+type snajpagentDurableHold struct {
+	stage, check, outcome string
+}
+
+func snajpagentDurableStage(ctx context.Context, stage string) {
+	if hold, _ := ctx.Value(snajpagentDurableHoldKey{}).(*snajpagentDurableHold); hold != nil && hold.outcome == "" {
+		hold.stage, hold.check = stage, "none"
+	}
+}
+
+func snajpagentDurableOwnerCheck(ctx context.Context, check string) {
+	if hold, _ := ctx.Value(snajpagentDurableHoldKey{}).(*snajpagentDurableHold); hold != nil && hold.outcome == "" {
+		hold.check = check
+	}
+}
+
+func snajpagentDurableFailed(ctx context.Context, err error) {
+	if hold, _ := ctx.Value(snajpagentDurableHoldKey{}).(*snajpagentDurableHold); hold != nil && hold.outcome == "" && err != nil {
+		hold.outcome = "held"
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, os.ErrDeadlineExceeded) {
+			hold.outcome = "deadline"
+		}
+	}
+}
+
+// A due index row is only a scheduling hint. Reopen current custody, take the
+// existing recipient guard, then read the exact head again before it can act.
+func (s *Server) processSnajpagentDurableSend(parent context.Context, discovery *inputdelivery.ManagedStore, due inputdelivery.ManagedIntake) {
+	budget := snajpagentSnapshotTimeout
+	var hold *snajpagentDurableHold
+	started := time.Now()
+	if due.State == inputdelivery.ManagedIntakeQueued && snajpagentDurablePlainHead(due) {
+		budget = snajpagentDurableSendIssueTimeout
+		hold = &snajpagentDurableHold{stage: "custody", check: "none"}
+		parent = context.WithValue(parent, snajpagentDurableHoldKey{}, hold)
+	}
+	ctx, cancel := context.WithTimeout(parent, budget)
+	defer cancel()
+	if hold != nil {
+		var pass *snajpagentPlainSendPass
+		ctx, pass = newSnajpagentPlainSendPass(ctx)
+		defer pass.finish()
+	}
+	scope := s.snajpagentHistoryScope(due.Key.Session.Slug)
+	err := s.withSnajpagentDurableHead(ctx, scope, due, func(lead *snajpagentHistoryLead, store *inputdelivery.ManagedStore,
+		row inputdelivery.ManagedIntake,
+	) error {
+		return s.advanceSnajpagentDurableSend(ctx, lead, store, row)
+	})
+	snajpagentDurableFailed(ctx, err)
+	if hold != nil && hold.outcome != "" {
+		s.config.Logger.Printf("protected_durable_send_held stage=%s check=%s outcome=%s duration_ms=%d",
+			hold.stage, hold.check, hold.outcome, time.Since(started).Milliseconds())
+	}
+	if ctx.Err() == nil && errors.Is(err, errSnajpagentDurableSendCustody) &&
+		(snajpagentDurablePlainHead(due) || snajpagentDurableComposerHead(due)) {
+		var settled bool
+		var settlementErr error
+		switch due.State {
+		case inputdelivery.ManagedIntakeQueued:
+			settled, settlementErr = s.settleRetiredSnajpagentIntake(ctx, due)
+		case inputdelivery.ManagedIntakeDispatching:
+			settled, settlementErr = s.reconcileRetainedSnajpagentDurableSend(ctx, due)
+		}
+		if settlementErr == nil && settled {
+			return
+		}
+	}
+	if err != nil && parent.Err() == nil {
+		// If another operation or a prior commit advanced the revision, this
+		// compare fails. The next scan reads the actual durable state.
+		retry, done := context.WithTimeout(parent, time.Second)
+		defer done()
+		_, _ = discovery.DeferIntake(retry, due, time.Now().Add(2*time.Second).UnixMilli())
+	}
+}
+
+func (s *Server) withSnajpagentDurableHead(ctx context.Context, scope SnajpagentReceiptScope, due inputdelivery.ManagedIntake,
+	run func(*snajpagentHistoryLead, *inputdelivery.ManagedStore, inputdelivery.ManagedIntake) error,
+) error {
+	lead, err := s.openProtectedHistoryLead(ctx, scope)
+	if err != nil {
+		return errors.Join(errSnajpagentDurableSendCustody, err)
+	}
+	defer lead.release()
+	if lead.audience.handle != due.Destination.Handle {
+		return errSnajpagentDurableSendCustody
+	}
+	snajpagentDurableStage(ctx, "destination_lock")
+	if pass := snajpagentPlainSendPassFrom(ctx); pass != nil {
+		release, err := s.snajpagentPlainSendPriority.register(lead.audience.handle, pass)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+	wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	unlock, err := lead.lockDeliveryDestination(wait, s, due.Destination.Handle.Conversation)
+	cancel()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	snajpagentDurableStage(ctx, "reload_head")
+	store, err := s.openSnajpagentDurableStore(ctx, func(_ context.Context, call func() error) error { return call() })
+	if err != nil {
+		return err
+	}
+	defer store.Close(context.WithoutCancel(ctx))
+	row, err := store.LoadIntake(ctx, due.Key)
+	if err != nil {
+		return err
+	}
+	if !row.Head || !reflect.DeepEqual(row, due) {
+		return nil
+	}
+	return run(lead, store, row)
+}
+
+func (s *Server) advanceSnajpagentDurableSend(ctx context.Context, lead *snajpagentHistoryLead,
+	store *inputdelivery.ManagedStore, row inputdelivery.ManagedIntake,
+) error {
+	ref := row.Destination.Handle.Conversation
+	admit := func(ctx context.Context) error {
+		if err := s.config.SnajpagentNew.CheckAuthority(ctx); err != nil {
+			return err
+		}
+		current, err := lead.reopen(ctx, lead.audience.receipt)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(current, lead.custody) {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	custodyMatches := row.Destination.Handle == lead.audience.handle &&
+		row.Destination.ReceiptID == lead.receipt.ReceiptID && row.Destination.ReceiptSHA256 == lead.audience.receiptSHA256 &&
+		row.Destination.DeletionEpoch == lead.audience.deletionEpoch && row.Destination.OwnerInstance == lead.custody.Owner.InstanceID &&
+		row.Destination.BindingRevision == lead.originalBinding.Revision
+	if !custodyMatches {
+		return errSnajpagentDurableSendCustody
+	}
+	if row.Request != nil && len(row.Request.AttachmentIDs) == 0 &&
+		snajpagentDurableComposerAction(row.Request.Mode, row.Request.TurnID) != "" {
+		return s.advanceSnajpagentDurableComposer(ctx, lead, store, row, admit)
+	}
+	if !snajpagentDurablePlainHead(row) {
+		return sessionlaunch.ErrHeld
+	}
+
+	job := snajpagentDurableDirect{
+		intent: snajpagentDirectIntent{Recipient: ref, Text: row.Request.Message, Selection: row.Request.SelectionSHA256},
+		stop:   row.Destination.StopOperationID, admit: admit,
+	}
+	if row.State == inputdelivery.ManagedIntakeDispatching {
+		return s.reconcileSnajpagentDurableSend(ctx, lead, store, row, job)
+	}
+	if row.State != inputdelivery.ManagedIntakeQueued {
+		return nil
+	}
+	snajpagentDurableStage(ctx, "fingerprints")
+	if err := s.bindSnajpagentDurableSelection(ctx, lead, store, row, &job); err != nil {
+		if errors.Is(err, errSnajpagentDurableSendSuperseded) {
+			return s.refuseSnajpagentDurableSend(ctx, store, row, admit)
+		}
+		return err
+	}
+	job.intent.BrowserID = inputdelivery.ManagedIntakeAttemptID(row)
+	nativeID, err := snajpagentGoalRequestID()
+	if err != nil {
+		return err
+	}
+	job.nativeID = nativeID
+	job.commit = func(ctx context.Context, prior *inputdelivery.ManagedAttempt, issued inputdelivery.ManagedAttempt) error {
+		if prior != nil {
+			return sessionlaunch.ErrHeld
+		}
+		commit := func(ctx context.Context) error {
+			won, err := store.IssueIntake(ctx, row, issued, func(ctx context.Context, _ inputdelivery.ManagedAttempt) error { return ctx.Err() })
+			if err == nil && !won {
+				return inputdelivery.ErrConflict
+			}
+			return err
+		}
+		if pass := snajpagentPlainSendPassFrom(ctx); pass != nil {
+			return pass.commit(ctx, commit)
+		}
+		return commit(ctx)
+	}
+	job.onUnwritten = func(issued inputdelivery.ManagedAttempt, checkRead func(context.Context) error) error {
+		cleanup, cancel := context.WithTimeout(s.operationContext, time.Second)
+		defer cancel()
+		if err := checkRead(cleanup); err != nil {
+			return err
+		}
+		won, err := store.RequeueUnwrittenIntakeDirect(cleanup, row, issued, time.Now().Add(2*time.Second).UnixMilli())
+		if err == nil && !won {
+			return inputdelivery.ErrConflict
+		}
+		return err
+	}
+	result, issueErr := s.executeSnajpagentDurableDirect(ctx, lead, store, job)
+	if issueErr != nil {
+		snajpagentDurableFailed(ctx, issueErr)
+	} else if result.Outcome == backend.Unknown {
+		snajpagentDurableFailed(ctx, sessionlaunch.ErrHeld)
+	}
+	current, err := store.LoadIntake(ctx, row.Key)
+	if err != nil {
+		return errors.Join(issueErr, err)
+	}
+	if current.State == inputdelivery.ManagedIntakeDispatching {
+		// A persisted terminal or Pending proof can settle immediately.
+		// A live lookup is the next due pass if the original frame was lost.
+		return s.updateSnajpagentDurableReceipt(ctx, lead, store, current)
+	}
+	if current.State == inputdelivery.ManagedIntakeQueued && current.Attempt != row.Attempt {
+		// The no-frame transaction already scheduled this head. Reopen
+		// every guard on the next pass, including any intervening Stop.
+		return issueErr
+	}
+	if errors.Is(issueErr, errSnajpagentDurableSendSuperseded) {
+		return s.refuseSnajpagentDurableSend(ctx, store, current, admit)
+	}
+	if issueErr != nil {
+		return issueErr
+	}
+	_, err = store.DeferIntake(ctx, current, time.Now().Add(time.Second).UnixMilli())
+	return err
+}
+
+func (s *Server) reconcileSnajpagentDurableSend(ctx context.Context, lead *snajpagentHistoryLead,
+	store *inputdelivery.ManagedStore, row inputdelivery.ManagedIntake, job snajpagentDurableDirect,
+) error {
+	attempt, err := store.LoadIntakeAttempt(ctx, row)
+	if err != nil {
+		return err
+	}
+	switch attempt.InputProof.State {
+	case inputdelivery.ManagedProofAccepted, inputdelivery.ManagedProofRefused:
+		return s.updateSnajpagentDurableReceipt(ctx, lead, store, row)
+	}
+	job.intent.BrowserID = row.AttemptKey().ExternalID
+	job.lookupRenewal = attempt.InputProof.State == "" &&
+		s.config.SnajpagentNew.allowsDirectReadmission(lead.custody.Spec.Descriptor.AppStorePath)
+	result, lookupErr := s.executeSnajpagentDurableDirect(ctx, lead, store, job)
+	if lookupErr == nil && job.lookupRenewal && result.Outcome == backend.NotSubmitted && result.Retryable &&
+		s.bindSnajpagentDurableSelection(ctx, lead, store, row, &job) == nil {
+		job.nativeID = attempt.Claim.RequestID
+		job.commit = func(ctx context.Context, prior *inputdelivery.ManagedAttempt, issued inputdelivery.ManagedAttempt) error {
+			if prior == nil || !reflect.DeepEqual(*prior, attempt) {
+				return inputdelivery.ErrConflict
+			}
+			won, err := store.ReissueIntakeDirect(ctx, row, *prior, issued,
+				func(ctx context.Context, _ inputdelivery.ManagedAttempt) error { return ctx.Err() })
+			if err == nil && !won {
+				return inputdelivery.ErrConflict
+			}
+			return err
+		}
+		_, _ = s.executeSnajpagentDurableDirect(ctx, lead, store, job)
+	}
+	return s.updateSnajpagentDurableReceipt(ctx, lead, store, row)
+}
+
+func (s *Server) updateSnajpagentDurableReceipt(ctx context.Context, lead *snajpagentHistoryLead,
+	store *inputdelivery.ManagedStore, row inputdelivery.ManagedIntake,
+) error {
+	attempt, err := store.LoadIntakeAttempt(ctx, row)
+	if err != nil {
+		return err
+	}
+	next := time.Now().Add(time.Second).UnixMilli()
+	if attempt.InputProof.State == inputdelivery.ManagedProofRefused || attempt.InputProof.State == inputdelivery.ManagedProofAccepted {
+		receipt, err := snajpagentDurableSavedDirect(ctx, store, row, attempt)
+		if err != nil {
+			return err
+		}
+		if s.snajpagentDurableDirectCanRenew(lead, receipt) {
+			_, err := store.RetryIntake(ctx, row, next, func(ctx context.Context, current inputdelivery.ManagedAttempt) error {
+				if !reflect.DeepEqual(current, attempt) {
+					return inputdelivery.ErrConflict
+				}
+				return ctx.Err()
+			})
+			return err
+		}
+	}
+	_, err = store.ReconcileIntake(ctx, row, next)
+	return err
+}
+
+// Once the exact native terminal proof is durable, finishing the original
+// intake row needs no current native owner. An absent, pending or unknown
+// receipt supplies no permission to retire or retry it.
+func (s *Server) reconcileRetainedSnajpagentDurableSend(ctx context.Context, row inputdelivery.ManagedIntake) (bool, error) {
+	wait, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	transition, unlock, err := s.acquireTransitionContext(wait, unix.LOCK_SH)
+	cancel()
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	admit := func() error {
+		if err := s.checkSnajpagentHistoryAuthority(ctx, transition, false); err != nil {
+			return err
+		}
+		return s.config.SnajpagentNew.CheckAuthority(ctx)
+	}
+	if err := admit(); err != nil {
+		return false, err
+	}
+	store, err := s.openSnajpagentDurableStore(ctx, func(_ context.Context, call func() error) error { return call() })
+	if err != nil {
+		return false, err
+	}
+	defer store.Close(context.WithoutCancel(ctx))
+	attempt, err := store.LoadIntakeAttempt(ctx, row)
+	if err != nil || attempt.InputProof.State != inputdelivery.ManagedProofAccepted &&
+		attempt.InputProof.State != inputdelivery.ManagedProofRefused {
+		return false, err
+	}
+	if snajpagentDurableComposerHead(row) {
+		if _, err := snajpagentSavedComposerIntake(ctx, store, row, attempt); err != nil {
+			return false, err
+		}
+	} else if _, err := snajpagentDurableSavedDirect(ctx, store, row, attempt); err != nil {
+		return false, err
+	}
+	if err := admit(); err != nil {
+		return false, err
+	}
+	return store.ReconcileIntake(ctx, row, time.Now().UnixMilli())
+}
+
+func (s *Server) refuseSnajpagentDurableSend(ctx context.Context, store *inputdelivery.ManagedStore,
+	row inputdelivery.ManagedIntake, admit func(context.Context) error,
+) error {
+	if row.State != inputdelivery.ManagedIntakeQueued {
+		return sessionlaunch.ErrHeld
+	}
+	_, err := store.RefuseIntake(ctx, row, admit)
+	return err
+}
+
+type snajpagentDurablePrimary struct {
+	HostProvider string
+	sessionview.PrimarySettings
+}
+
+func (s *Server) bindSnajpagentDurableSelection(ctx context.Context, lead *snajpagentHistoryLead,
+	store *inputdelivery.ManagedStore, row inputdelivery.ManagedIntake, job *snajpagentDurableDirect,
+) error {
+	settings, policy, expected, err := s.snajpagentDurableLeadFingerprints(ctx, lead, store)
+	if err != nil {
+		return err
+	}
+	if settings != row.Destination.SettingsSHA256 || policy != row.Destination.PolicySHA256 {
+		return errSnajpagentDurableSendSuperseded
+	}
+	job.selection = func(ctx context.Context, current snajpagentFrontierSelection) error {
+		if current.HostProvider != expected.HostProvider || current.Provider != expected.Provider ||
+			current.Model != expected.Model || current.Effort != expected.Effort {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	return nil
+}
+
+// The HTTP intake and the worker bind the same local evidence. No live
+// journal, browser grant, menu request, or native peer enters this projection.
+func (s *Server) snajpagentDurableLeadFingerprints(ctx context.Context, lead *snajpagentHistoryLead,
+	store *inputdelivery.ManagedStore,
+) (settings, policy string, expected snajpagentDurablePrimary, err error) {
+	worker, request := lead.custody.Spec.Worker, lead.receipt.Request
+	if ctx.Err() != nil || lead.originalBinding.Revision == 0 || worker.ConfigDigest == "" || store == nil {
+		return "", "", expected, sessionlaunch.ErrHeld
+	}
+	launch := snajpagentDurablePrimary{HostProvider: request.HostProvider, PrimarySettings: sessionview.PrimarySettings{
+		Provider: string(request.Profile), Model: request.Model, Effort: request.Effort,
+	}}
+	expected = launch
+	var applied primaryselection.AppliedSelection
+	if worker.FixedPrimarySelection || worker.AllowPrimarySelection {
+		ref := lead.audience.handle.Conversation
+		scope := primaryselection.Scope{
+			Session: ref.Session, DeletionEpoch: lead.audience.deletionEpoch, ReceiptID: lead.custody.Spec.ReceiptID,
+			ReceiptSHA256: lead.audience.receiptSHA256, LeadIncarnation: lead.custody.Spec.LeadIncarnation,
+			NativeSessionID: lead.custody.Owner.SessionID, BindingRevision: lead.originalBinding.Revision,
+		}
+		applied, err = primaryselection.ReadAppliedSelection(ctx, store, scope, lead.writerCustody())
+		if err != nil {
+			return "", "", snajpagentDurablePrimary{}, err
+		}
+		if applied.Sequence != 0 {
+			expected = snajpagentDurablePrimary{HostProvider: applied.Choice, PrimarySettings: applied.Settings}
+		}
+	}
+	settings = inputdelivery.Digest([]any{"snajpagent-durable-lead-settings-v1", launch, worker.ConfigDigest,
+		worker.ManagedNewV1, worker.FixedPrimarySelection, worker.AllowPrimarySelection, worker.NativeDirect,
+		worker.PrimaryDaybreak, worker.NativeTeamFallback, lead.binding.Revision, applied})
+	var goal userstate.GoalPolicy
+	if worker.GoalPolicyV1 {
+		goal, err = s.snajpagentGoalStore().Load(snajpagentGoalPreference(lead.receipt, lead.custody.Owner.SessionID))
+		if err != nil || goal.Pending || lead.automaticGoal && goal.Schema == 0 {
+			return "", "", snajpagentDurablePrimary{}, errors.Join(sessionlaunch.ErrHeld, err)
+		}
+	}
+	policy = inputdelivery.Digest([]any{"snajpagent-durable-lead-policy-v1", lead.custody.Owner, worker.GoalPolicyV1, lead.automaticGoal, goal})
+	return settings, policy, expected, ctx.Err()
+}

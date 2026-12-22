@@ -254,6 +254,30 @@ identity, registration, profile tokens, claims and pending-target recovery keep
 their existing checks. Portals and stopped clients can remain held until resume
 delivery is settled.
 
+### Keep Codex running during a switch
+
+Use this option when the switch must leave active Codex clients and
+their tmux panes running. Codex and tmux must already be running. Hold the
+machine claim and keep the maintenance setting unchanged. Both packages must
+support passing the transition lock to the selected package. Run the new
+package directly from its store path. The source must build that exact package.
+
+```sh
+"$candidate/bin/workspace-host" switch --source "$source" --from-candidate --no-codex-restart
+```
+
+If Codex would need to restart, the switch stops before it closes any
+Codex client. Portal services can still restart. After an interruption,
+check which package the profile selects and whether an update is pending.
+Keep the claim, source and both packages available.
+
+- If the previous package is still selected, repeat the candidate command.
+- If the new package is selected and the update is pending, use the
+  selected `workspace-host switch --source "$source" --no-codex-restart`.
+
+Resolve the cause of a refusal before retrying. Automatic reconciliation
+leaves this update pending. Never clear the pending record by hand.
+
 ## Resume and Stop
 
 After activation succeeds, each captured participant that the user has not

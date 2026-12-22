@@ -16,6 +16,9 @@ func (m *Manager) ResumeSuccessorStart(ctx context.Context, request UpgradeReque
 		return RuntimeStatus{}, err
 	}
 	start := request.Start
+	if err := m.checkSubscriptionExecution(start); err != nil {
+		return RuntimeStatus{}, err
+	}
 	if _, err := m.readSavedRuntimeRecord(ctx, start.Session); err != nil {
 		return RuntimeStatus{}, err
 	}
@@ -47,7 +50,7 @@ func (m *Manager) ResumeSuccessorStart(ctx context.Context, request UpgradeReque
 	}
 	current, exists := records.Requests[start.RequestID]
 	previous, previousExists := records.Requests[start.ReplacesRequestID]
-	if records.Schema != 2 || !exists || !previousExists || records.CurrentRequestID != start.RequestID || current.Start != start || current.Phase != "starting" || start.ReplacesRequestID == "" || start.ReplacesRequestID == start.RequestID || previous.Phase != "starting" || previous.Runtime.Generation != request.ExpectedGeneration || previous.Runtime.InstanceID != current.Runtime.InstanceID || previous.Runtime.Session != current.Runtime.Session {
+	if records.Schema != 2 || !exists || !previousExists || records.CurrentRequestID != start.RequestID || current.Start != start || current.Phase != "starting" || start.ReplacesRequestID == "" || start.ReplacesRequestID == start.RequestID || previous.Phase != "starting" || !sameSubscriptionStart(previous.Start, start) || previous.Runtime.Generation != request.ExpectedGeneration || previous.Runtime.InstanceID != current.Runtime.InstanceID || previous.Runtime.Session != current.Runtime.Session {
 		return RuntimeStatus{}, ErrScope
 	}
 	_, members, err := m.upgradeMembers(ctx, request, records)

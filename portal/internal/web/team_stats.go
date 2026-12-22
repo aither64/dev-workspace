@@ -19,11 +19,30 @@ import (
 type teamActivity struct {
 	Address  string                    `json:"address"`
 	State    string                    `json:"state"`
+	Role     string                    `json:"role,omitempty"`
+	Access   string                    `json:"access,omitempty"`
 	Error    string                    `json:"error,omitempty"`
 	Snapshot *backend.ActivitySnapshot `json:"snapshot,omitempty"`
+	// Some backends can prove recent metrics without cumulative coverage.
+	Observed *teamObservedMetrics `json:"observed,omitempty"`
+}
+
+type teamObservedMetrics struct {
+	CurrentState string `json:"currentState"`
+	ObservedAtMS int64  `json:"observedAtMs"`
+	Sent         *int   `json:"sent,omitempty"`
+	Tools        *int   `json:"tools,omitempty"`
+	Idle         *int64 `json:"idleMs,omitempty"`
+	Turn         string `json:"turn,omitempty"`
+	StartedAtMS  int64  `json:"startedAtMs,omitempty"`
+	WaitUntilMS  int64  `json:"waitUntilMs,omitempty"`
+	Sampled      bool   `json:"sampled,omitempty"`
 }
 
 func (s *Server) teamStatsAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) {
+	if s.snajpagentTeamStatsAPI(w, r, summary) {
+		return
+	}
 	kind, binding, err := s.workflowPageBackend(summary)
 	if err != nil {
 		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Conversation backend is unavailable."})

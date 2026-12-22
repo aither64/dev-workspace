@@ -188,6 +188,16 @@ func (client *creationTestCodex) ListModels(ctx context.Context) ([]codex.Model,
 		DefaultReasoningEffort:    "medium",
 		SupportedReasoningEfforts: []codex.ReasoningEffortOption{{ReasoningEffort: "medium"}}}), nil
 }
+func runReadyCreationFixture(t *testing.T, server *Server, receipt creationReceipt) {
+	t.Helper()
+	server.operationWG.Add(1)
+	server.runCreation(receipt)
+	retained, err := server.readConfirmedCreation(receipt.Request.Slug)
+	if err != nil || retained == nil || retained.State != "ready" || retained.ReceiptID != receipt.ReceiptID {
+		t.Fatalf("creation fixture did not publish its Ready receipt: %+v, %v", retained, err)
+	}
+}
+
 func awaitCreation(t *testing.T, server *Server, slug string) creationReceipt {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -694,9 +704,13 @@ func TestTeamMutationsWaitForCreationProof(t *testing.T) {
 	server := newTestServer(t)
 	defer server.Close()
 	slug := "2026-09-22-pending-team"
-	server.creations[slug] = creationReceipt{Schema: 3, Workspace: server.config.Workspace,
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	receipt := creationReceipt{Schema: 1, Workspace: server.config.Workspace,
 		Request: creationRequest{Kind: "new", Slug: slug}, ReceiptID: strings.Repeat("a", 64),
-		DeletionHistorySHA256: planDigest(""), State: "paused"}
+		DeletionHistorySHA256: planDigest(""), Attempt: 1, State: "paused", StartedAt: now, UpdatedAt: now}
+	if err := server.saveCreation(receipt); err != nil {
+		t.Fatal(err)
+	}
 	summary := &session.Summary{Manifest: session.Manifest{Schema: 3, Slug: slug, Codex: session.Codex{ThreadID: "created-thread"}}, Interactive: true}
 	for _, method := range []string{http.MethodPost, http.MethodDelete} {
 		request := httptest.NewRequest(method, "/api/sessions/"+slug+"/team", strings.NewReader(`{"action":"remove","address":"reviewer0"}`))
@@ -1329,9 +1343,8 @@ func TestCreationReconcilesDeployedUntrimmedPlanReceipt(t *testing.T) {
 	if err := server.proveCreation(changed); err == nil {
 		t.Fatal("normalization accepted different plan content")
 	}
-	if err := server.loadCreations(); err != nil {
-		t.Fatal(err)
-	}
+	server.Close()
+	server = reopenManagedNewServer(t, server.config)
 	server.config.DevSession = fixtureDevSessionCommand(t, server.config.Workspace, filepath.Join(t.TempDir(), "must-not-run"))
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/sessions/deployed-plan/creation", nil))
@@ -1477,9 +1490,8 @@ func TestCreationRetiresCompletedReceiptsAcrossRestartWithoutLosingRecovery(t *t
 			writeCreationProof(t, server, receipt)
 		}
 	}
-	if err := server.loadCreations(); err != nil {
-		t.Fatal(err)
-	}
+	server.Close()
+	server = reopenManagedNewServer(t, server.config)
 	if len(server.creations) != maxCreationReceipts {
 		t.Fatalf("loaded %d receipts", len(server.creations))
 	}
@@ -1500,9 +1512,8 @@ func TestCreationRetiresCompletedReceiptsAcrossRestartWithoutLosingRecovery(t *t
 	if len(server.creations) != maxCreationReceipts-1 {
 		t.Fatal("completed history did not release a creation slot")
 	}
-	if err := server.loadCreations(); err != nil {
-		t.Fatal(err)
-	}
+	server.Close()
+	server = reopenManagedNewServer(t, server.config)
 	replayed, err := server.acceptCreation(pending.Request)
 	if err != nil || replayed.ReceiptID != pending.ReceiptID || replayed.Attempt != 3 || replayed.State != "paused" {
 		t.Fatalf("pending retry identity changed: %#v, %v", replayed, err)
@@ -1992,8 +2003,12 @@ func TestCreationReclaimsDeletedReceiptsForUnrelatedAdmissionAndStartup(t *testi
 			}
 			server.operationMu.Lock()
 			defer server.operationMu.Unlock()
-			if len(server.creations) != 5 {
-				t.Fatalf("admission retained %d receipts", len(server.creations))
+			want := maxCreationReceipts
+			if restart {
+				want = 5 // Cold recovery already retired completed deletions.
+			}
+			if len(server.creations) != want {
+				t.Fatalf("admission retained %d receipts, want %d", len(server.creations), want)
 			}
 			for i := 0; i < 4; i++ {
 				receipt, ok := server.creations[fmt.Sprintf("deleted-cache-%04d", i)]

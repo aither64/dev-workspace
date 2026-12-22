@@ -1,0 +1,176 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
+	"github.com/aither64/dev-workspace/portal/internal/maintenance"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
+)
+
+type snajpagentTeamPaths struct {
+	Schema        int    `json:"schema"`
+	Registry      string `json:"registry"`
+	UserStateRoot string `json:"user_state_root"`
+	HostProfile   string `json:"host_profile"`
+	AuthorityDir  string `json:"authority_dir"`
+}
+
+func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth string) *supervisor.TeamAuthority {
+	authority, err := loadInstalledSnajpagentNewAuthority()
+	if err != nil || authority.Schema != snajpagentGatewayTurnsSchema || authority.OwnerUID != os.Geteuid() ||
+		auth != snajpagentNewAuthDirectory(authority) || filepath.Dir(instance) != filepath.Join(authority.StateRoot, "instances") {
+		return nil
+	}
+	path, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	app := filepath.Dir(filepath.Dir(path))
+	if path != filepath.Join(app, "bin", "workspace-portal") {
+		return nil
+	}
+	paths, err := readSnajpagentTeamPaths(authority.HostHelper)
+	if err != nil {
+		return nil
+	}
+	original, err := filepath.EvalSymlinks(paths.HostProfile)
+	if err != nil {
+		return nil
+	}
+	var checkCurrent func(context.Context) error
+	if app != original {
+		options := serveOptions{packageRoot: original, workspace: authority.WorkspaceRoot,
+			workspaceName: authority.WorkspaceName, hostProfile: paths.HostProfile}
+		selection, err := openFreshPortalServingSelection(options)
+		if err != nil {
+			return nil
+		}
+		pair, err := preparePairedSnajpagentWriter(ctx, options, authority, selection, app)
+		if err != nil || pair.PackageRoot != app {
+			return nil
+		}
+		checkCurrent = pair.Check
+	}
+	catalog, err := loadSnajpagentTeamCatalog(app)
+	if err != nil {
+		return nil
+	}
+	native, err := snajpagentReadNative(app)
+	if err != nil {
+		return nil
+	}
+	options := serveOptions{transitionLock: filepath.Join(paths.UserStateRoot, "transition.lock")}
+	if checkCurrent == nil {
+		checkCurrent = func(ctx context.Context) error { return paths.checkCurrent(ctx, app, authority, native) }
+	}
+	if checkCurrent(ctx) != nil {
+		return nil
+	}
+	checkDirectMenu := bindSnajpagentDirectMenu(authority, newSnajpagentNativeDirectCheck(app, checkCurrent))
+	checkAuthority := func(ctx context.Context, write bool) error {
+		if write && authority.GatewayTurns != "write" {
+			return errSnajpagentNewAuthority
+		}
+		if err := maintenance.RequireAdmission(paths.UserStateRoot, paths.HostProfile, authority.WorkspaceRoot); err != nil {
+			return err
+		}
+		// The canonical startup app supplies this invocation's immutable
+		// catalog. Recheck current authority and selection on every use.
+		return checkCurrent(ctx)
+	}
+	config := portalweb.SnajpagentTeamConfig{PackageRoot: app, HostStateRoot: authority.StateRoot, AuthorityDir: paths.AuthorityDir,
+		Catalog: catalog, CheckDirectProviderMenu: checkDirectMenu,
+		IRCWatchPaths: []string{snajpagentNewAuthorityPath, paths.Registry, paths.HostProfile, options.transitionLock}, Scope: portalweb.SnajpagentReceiptScope{
+			WorkspaceName: authority.WorkspaceName, Workspace: authority.WorkspaceRoot, UserStateRoot: paths.UserStateRoot,
+		}, Check: func(ctx context.Context, transition *os.File, write bool) error {
+			if !validSnajpagentColdTransition(options, transition) {
+				return errSnajpagentNewAuthority
+			}
+			return checkAuthority(ctx, write)
+		}, CheckIRCRoomWatch: func(ctx context.Context, transition *os.File) error {
+			if !validSnajpagentColdTransitionFile(options, transition) {
+				return errSnajpagentNewAuthority
+			}
+			return checkAuthority(ctx, true)
+		}, CheckGoalPolicy: func(ctx context.Context) error {
+			if !authority.GoalPolicy {
+				return errSnajpagentNewAuthority
+			}
+			return checkCurrent(ctx)
+		}}
+	return portalweb.SnajpagentSupervisorTeam(config, authority.HostHelper)
+}
+
+func readSnajpagentTeamPaths(hostHelper string) (snajpagentTeamPaths, error) {
+	var paths snajpagentTeamPaths
+	if !snajpagentStoreProgram(hostHelper, "workspace-snajpagent-host") {
+		return paths, errSnajpagentNewAuthority
+	}
+	path := filepath.Join(filepath.Dir(filepath.Dir(hostHelper)), "share", "dev-workspace", "snajpagent-team-authority.json")
+	data, err := readSnajpagentAuthorityFile(path, 0)
+	if err != nil {
+		return paths, err
+	}
+	if decodeSnajpagentInstalledObject(data, &paths, "schema", "registry", "user_state_root", "host_profile", "authority_dir") != nil ||
+		paths.Schema != 1 || !canonicalAbsolutePath(paths.Registry) || !canonicalAbsolutePath(paths.UserStateRoot) ||
+		!canonicalAbsolutePath(paths.HostProfile) || !canonicalAbsolutePath(paths.AuthorityDir) ||
+		paths.UserStateRoot == "/" || paths.AuthorityDir == "/" {
+		return snajpagentTeamPaths{}, errSnajpagentNewAuthority
+	}
+	return paths, nil
+}
+
+func (paths snajpagentTeamPaths) verifyPackage(app string, authority snajpagentNewAuthority, expectedNative string) error {
+	opts := serveOptions{workspace: authority.WorkspaceRoot, packageRoot: app, hostProfile: paths.HostProfile}
+	native, err := verifySnajpagentGatewayTurnsPackage(opts, authority)
+	if err != nil || expectedNative != "" && native != expectedNative {
+		return errSnajpagentNewAuthority
+	}
+	if enabled, err := supervisor.ReadManagedSessionMarker(app); err != nil || !enabled {
+		return errSnajpagentNewAuthority
+	}
+	return nil
+}
+
+func loadSnajpagentTeamCatalog(app string) (*agentteams.Catalog, error) {
+	policy, err := agentteams.LoadInstalled(app)
+	if err != nil || !policy.Managed || policy.Catalog == nil || !policy.Catalog.FullExecutionAccess() {
+		return nil, errSnajpagentNewAuthority
+	}
+	return policy.Catalog, nil
+}
+
+func (paths snajpagentTeamPaths) check(ctx context.Context, app string, authority snajpagentNewAuthority, expectedNative string) error {
+	if err := paths.verifyCurrent(app, authority, expectedNative); err != nil {
+		return err
+	}
+	if _, err := loadSnajpagentTeamCatalog(app); err != nil {
+		return err
+	}
+	return workspaceRegistrationCheck(paths.Registry)(ctx, authority.WorkspaceName, authority.WorkspaceRoot)
+}
+
+func (paths snajpagentTeamPaths) checkCurrent(ctx context.Context, app string, authority snajpagentNewAuthority, expectedNative string) error {
+	if err := paths.verifyCurrent(app, authority, expectedNative); err != nil {
+		return err
+	}
+	return workspaceRegistrationCheck(paths.Registry)(ctx, authority.WorkspaceName, authority.WorkspaceRoot)
+}
+
+func (paths snajpagentTeamPaths) verifyCurrent(app string, authority snajpagentNewAuthority, expectedNative string) error {
+	current, err := loadInstalledSnajpagentNewAuthority()
+	if err != nil || current != authority || int(os.Geteuid()) != current.OwnerUID || current.Schema != snajpagentGatewayTurnsSchema {
+		return errSnajpagentNewAuthority
+	}
+	reopened, err := readSnajpagentTeamPaths(current.HostHelper)
+	if err != nil || reopened != paths {
+		return errSnajpagentNewAuthority
+	}
+	return paths.verifyPackage(app, current, expectedNative)
+}

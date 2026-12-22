@@ -1614,3 +1614,71 @@ func TestArchivePreparationReaderWait(t *testing.T) {
 		}
 	}
 }
+
+func TestArchivePreparationConversationBlockerRechecksWithoutRepair(t *testing.T) {
+	for _, scenario := range []struct {
+		name       string
+		diagnostic string
+		recover    bool
+		cancel     bool
+	}{
+		{"transient deadline", "read exact Codex thread metadata: context deadline exceeded", true, false},
+		{"persistent deadline", "read exact Codex thread metadata: context deadline exceeded", false, false},
+		{"wrong identity", "retained thread has the wrong directory", false, false},
+		{"canceled wait", "read exact Codex thread metadata: context deadline exceeded", false, true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			s, op, c, marker := archivePreparationFixture(t)
+			archiveReadinessFixture(t, s, marker, archiveCheckResult{
+				Schema: 1, Workspace: s.config.Workspace, Slug: op.Slug, Total: 6, Passed: 5, Stage: 2,
+				Count: 1, Blockers: []archiveBlocker{{Code: "conversation", Message: scenario.diagnostic}},
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- s.runArchivePreparation(ctx, op) }()
+		wait:
+			for {
+				p, _ := s.archivePreparationFor(op.Slug)
+				if p.Error == archiveConversationWaitMessage {
+					break wait
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("preparation finished before the readiness recheck: %v", err)
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			if scenario.recover {
+				if err := os.WriteFile(marker, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario.cancel {
+				cancel()
+			}
+			err := <-done
+			p, _ := s.archivePreparationFor(op.Slug)
+			if c.sends != 0 || p.Round != 0 || p.NoProgress != 0 || p.MessageID != "" || p.Delivery != nil || !p.matches(op) {
+				t.Fatalf("conversation blocker reached repair or changed the receipt: sends=%d preparation=%#v", c.sends, p)
+			}
+			switch {
+			case scenario.recover:
+				if err != nil || p.State != "archiving" || p.Error != "" || p.Check == nil || !p.Check.Ready {
+					t.Fatalf("readiness recheck failed: %v, %#v", err, p)
+				}
+			case scenario.cancel:
+				if !errors.Is(err, context.Canceled) || p.State == "archiving" {
+					t.Fatalf("cancel did not stop readiness: %v, %#v", err, p)
+				}
+			default:
+				if err == nil || !strings.Contains(err.Error(), "Check the preparation details and retry.") || p.State != "failed" {
+					t.Fatalf("unproved identity did not stop readiness: %v, %#v", err, p)
+				}
+				if p.Check == nil || len(p.Check.Blockers) != 1 || p.Check.Blockers[0].Message != scenario.diagnostic {
+					t.Fatalf("readiness lost its diagnostic: %#v", p.Check)
+				}
+			}
+		})
+	}
+}

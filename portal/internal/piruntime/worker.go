@@ -27,24 +27,26 @@ type workerMetadata struct {
 	PiPackage  string `json:"pi_package_root"`
 }
 type workerConfig struct {
-	Fork            *NativeForkSnapshot `json:"fork,omitempty"`
-	Instructions    string              `json:"instructions,omitempty"`
-	ToolPolicy      *ToolPolicyTarget   `json:"toolPolicy,omitempty"`
-	Generation      string              `json:"generation"`
-	HostTools       []string            `json:"hostTools,omitempty"`
-	CallbackSubject *CallbackSubject    `json:"callbackSubject,omitempty"`
-	onHostCall      func(context.Context, nativeHostCall) (HostReply, error)
-	AccountBindings []AccountBinding  `json:"accountBindings"`
-	NativeID        string            `json:"nativeId"`
-	EmptyProven     bool              `json:"emptyProven"`
-	Cwd             string            `json:"cwd"`
-	AgentDir        string            `json:"agentDir"`
-	HistoryDir      string            `json:"historyDir"`
-	HistoryFile     string            `json:"historyFile,omitempty"`
-	AuthDirectory   string            `json:"authDirectory"`
-	ModelsPath      string            `json:"modelsPath,omitempty"`
-	PiPackage       string            `json:"piPackage"`
-	Settings        EffectiveSettings `json:"settings"`
+	Fork                     *NativeForkSnapshot `json:"fork,omitempty"`
+	Instructions             string              `json:"instructions,omitempty"`
+	ToolPolicy               *ToolPolicyTarget   `json:"toolPolicy,omitempty"`
+	Generation               string              `json:"generation"`
+	HostTools                []string            `json:"hostTools,omitempty"`
+	CallbackSubject          *CallbackSubject    `json:"callbackSubject,omitempty"`
+	onHostCall               func(context.Context, nativeHostCall) (HostReply, error)
+	AccountBindings          []AccountBinding          `json:"accountBindings"`
+	NativeID                 string                    `json:"nativeId"`
+	EmptyProven              bool                      `json:"emptyProven"`
+	Cwd                      string                    `json:"cwd"`
+	AgentDir                 string                    `json:"agentDir"`
+	HistoryDir               string                    `json:"historyDir"`
+	HistoryFile              string                    `json:"historyFile,omitempty"`
+	AuthDirectory            string                    `json:"authDirectory"`
+	ModelsPath               string                    `json:"modelsPath,omitempty"`
+	PiPackage                string                    `json:"piPackage"`
+	Settings                 EffectiveSettings         `json:"settings"`
+	SubscriptionRequirements []SubscriptionRequirement `json:"subscriptionRequirements,omitempty"`
+	SubscriptionAccountProof string                    `json:"subscriptionAccountProof,omitempty"`
 }
 
 type workerSnapshot struct {
@@ -68,17 +70,19 @@ type workerSnapshot struct {
 // This distinct reply leaves every legacy snapshot/init byte unchanged. All
 // scalar fields are required, including false flags and an empty role digest.
 type workerIdentityProof struct {
-	Version            int    `json:"version"`
-	NativeID           string `json:"nativeId"`
-	HistoryFile        string `json:"historyFile"`
-	Persisted          bool   `json:"persisted"`
-	Busy               bool   `json:"busy"`
-	Held               bool   `json:"held"`
-	Model              string `json:"model"`
-	Provider           string `json:"provider"`
-	Thinking           string `json:"thinking"`
-	InstructionsDigest string `json:"instructionsDigest"`
-	InputDelivery      int    `json:"inputDelivery"`
+	Version                  int    `json:"version"`
+	NativeID                 string `json:"nativeId"`
+	HistoryFile              string `json:"historyFile"`
+	Persisted                bool   `json:"persisted"`
+	Busy                     bool   `json:"busy"`
+	Held                     bool   `json:"held"`
+	Model                    string `json:"model"`
+	Provider                 string `json:"provider"`
+	Thinking                 string `json:"thinking"`
+	InstructionsDigest       string `json:"instructionsDigest"`
+	InputDelivery            int    `json:"inputDelivery"`
+	Subscription             string `json:"subscription,omitempty"`
+	SubscriptionAccountProof string `json:"subscriptionAccountProof,omitempty"`
 }
 
 func (proof *workerIdentityProof) UnmarshalJSON(data []byte) error {
@@ -88,7 +92,23 @@ func (proof *workerIdentityProof) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(data, &fields) != nil || len(fields) != 11 || value.Version != 1 || value.InputDelivery != 1 || value.NativeID == "" || !validString(value.NativeID) || value.Model == "" || !validString(value.Model) || value.Provider == "" || !validString(value.Provider) || value.Thinking == "" || !validString(value.Thinking) || value.InstructionsDigest != "" && !hexPattern.MatchString(value.InstructionsDigest) {
+	if json.Unmarshal(data, &fields) != nil || value.Version != 1 || value.InputDelivery != 1 || value.NativeID == "" || !validString(value.NativeID) || value.Model == "" || !validString(value.Model) || value.Provider == "" || !validString(value.Provider) || value.Thinking == "" || !validString(value.Thinking) || value.InstructionsDigest != "" && !hexPattern.MatchString(value.InstructionsDigest) {
+		return ErrScope
+	}
+	expectedFields := 11
+	if _, present := fields["subscription"]; present {
+		if value.Subscription == "" || !ValidSubscription(value.Provider, value.Subscription) {
+			return ErrScope
+		}
+		expectedFields++
+	}
+	if _, present := fields["subscriptionAccountProof"]; present {
+		if value.Subscription == "" || !ValidSubscriptionAccountProof(value.SubscriptionAccountProof) {
+			return ErrScope
+		}
+		expectedFields++
+	}
+	if len(fields) != expectedFields {
 		return ErrScope
 	}
 	*proof = workerIdentityProof(value)
@@ -129,6 +149,11 @@ type workerReply struct {
 	Event       string          `json:"event,omitempty"`
 	NativeEvent json.RawMessage `json:"nativeEvent,omitempty"`
 }
+
+const subscriptionInitRefused = "subscription_init_refused"
+
+var errWorkerSubscriptionInitRefused = errors.New("Pi worker refused subscription initialization")
+
 type worker interface {
 	Call(context.Context, string, any, any) error
 	Wait(context.Context) error
@@ -144,6 +169,7 @@ type workerProcess struct {
 	pending            map[string]chan workerReply
 	changed            func()
 	hostPending        map[string]context.CancelFunc
+	hostCalled         bool
 	hostHandler        func(context.Context, nativeHostCall) (HostReply, error)
 }
 type hostAdmission struct {
@@ -200,6 +226,9 @@ func startOwnedWorker(ctx context.Context, metadata workerMetadata, handle worke
 	if err != nil {
 		_ = h.command.Process.Kill()
 		<-h.closed
+		if err == errWorkerSubscriptionInitRefused && (!processGroupEmpty(h.command.Process.Pid) || ctx.Err() != nil) {
+			return nil, ErrHeld
+		}
 		return nil, err
 	}
 	return p, nil
@@ -264,6 +293,17 @@ func (h *workerHost) attach(ctx context.Context, handle workerIdentity, config w
 	h.mu.Unlock()
 	var initial workerSnapshot
 	if err = p.Call(ctx, "init", config, &initial); err != nil {
+		if err == errWorkerSubscriptionInitRefused {
+			h.mu.Lock()
+			p.mu.Lock()
+			if h.endpoints[key] != p || len(p.pending) != 0 || p.hostCalled || len(p.hostPending) != 0 || ctx.Err() != nil {
+				err = ErrHeld
+			} else {
+				delete(h.endpoints, key)
+			}
+			p.mu.Unlock()
+			h.mu.Unlock()
+		}
 		return nil, err
 	}
 	if initial.NativeID != handle.nativeID() {
@@ -377,6 +417,10 @@ func (p *workerProcess) Call(ctx context.Context, operation string, body, result
 	select {
 	case reply := <-response:
 		if reply.Error != "" {
+			if operation == "init" && reply.Error == subscriptionInitRefused && len(reply.Body) == 0 &&
+				reply.Event == "" && len(reply.NativeEvent) == 0 && ctx.Err() == nil {
+				return errWorkerSubscriptionInitRefused
+			}
 			return ErrHeld
 		}
 		if operation == "unload" {
@@ -437,6 +481,7 @@ func (p *workerProcess) hostFrame(frame workerReply) {
 		return
 	}
 	p.mu.Lock()
+	p.hostCalled = true
 	if frame.Event == "host_cancel" {
 		cancel := p.hostPending[frame.ID]
 		p.mu.Unlock()
@@ -502,7 +547,7 @@ func (s *supervisor) identityProofLocked(ctx context.Context, c *conversation) (
 	if err := c.worker.Call(ctx, "identity_v1", struct{}{}, &proof); err != nil {
 		return proof, err
 	}
-	if proof.NativeID != c.record.Conversation.NativeID || !filepath.IsAbs(proof.HistoryFile) || filepath.Clean(proof.HistoryFile) != proof.HistoryFile || filepath.Dir(proof.HistoryFile) != filepath.Join(c.root, "history") || proof.HistoryFile != c.record.HistoryFile || proof.Model != c.record.Settings.Model || proof.Provider != c.record.Settings.Provider || proof.Thinking != c.record.Settings.Thinking || proof.InstructionsDigest != instructionsDigest(c.record.Instructions) {
+	if proof.NativeID != c.record.Conversation.NativeID || !filepath.IsAbs(proof.HistoryFile) || filepath.Clean(proof.HistoryFile) != proof.HistoryFile || filepath.Dir(proof.HistoryFile) != filepath.Join(c.root, "history") || proof.HistoryFile != c.record.HistoryFile || proof.Model != c.record.Settings.Model || proof.Provider != c.record.Settings.Provider || proof.Thinking != c.record.Settings.Thinking || proof.Subscription != c.record.Settings.Subscription || proof.SubscriptionAccountProof != s.config.SubscriptionAccountProof || proof.InstructionsDigest != instructionsDigest(c.record.Instructions) {
 		return workerIdentityProof{}, ErrScope
 	}
 	proof.Held = proof.Held || c.record.HeldReason != "" || c.record.PendingSettings != nil || c.record.PendingToolPolicy != nil

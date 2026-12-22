@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
+	"golang.org/x/sys/unix"
 )
 
 func fixture(t *testing.T) (*Store, *Backend) {
@@ -399,11 +401,11 @@ func TestInitialDraftExpiryAcceptanceAndDeletionEpoch(t *testing.T) {
 		t.Fatal(err)
 	}
 	accepted := create(t, backend, "accepted", []byte("yes"))
-	wire, err := backend.Prepare(ctx, "initial", "second", "", []string{accepted.ID})
+	wire, err := backend.Prepare(ctx, "initial", DirectCreationAttempt("", []string{accepted.ID}), "", []string{accepted.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = store.RetainCreations(ctx, map[string]Scope{wire: {Slug: "creating", Epoch: "before"}}); err != nil {
+	if err = store.RetainCreations(ctx, map[string][]CreationUploadOwner{wire: {{ReceiptID: "original", Slug: "creating", Epoch: "before"}}}); err != nil {
 		t.Fatal(err)
 	}
 	now := store.Now()
@@ -447,8 +449,9 @@ func TestInitialAdoptionAfterForkAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.BindCreation(ctx, wire, "source", "source-thread", "epoch"); err != nil {
-		t.Fatal(err)
+	status(t, store.BindCreation(ctx, wire, "source", "source-thread", "epoch"), 409)
+	if err := store.AdoptInitial(ctx, digestText(wire), "source", "source-thread", "epoch"); err != nil {
+		t.Fatalf("legitimate manifest-only adoption failed: %v", err)
 	}
 	child, err := store.SessionScope(ctx, "child", "child-thread", "epoch")
 	if err != nil {
@@ -540,7 +543,7 @@ func TestCatalogReclaimsExpiredMetadataAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	file := create(t, backend, "rejected", []byte("input"))
 	if len(file.Checksums) != 0 {
-		t.Fatal("completed upload retained chunk hashes")
+		t.Fatal("completed upload exposed internal chunk hashes")
 	}
 	if _, err := backend.Prepare(ctx, "initial", "rejected", "", []string{file.ID}); err != nil {
 		t.Fatal(err)
@@ -592,28 +595,68 @@ func TestConflictedCreationReleasesDraftAndCanBeRetried(t *testing.T) {
 	scope, _ := store.NewDraft(ctx)
 	backend := &Backend{Store: store, ScopeID: scope.ID}
 	file := create(t, backend, "input", nil)
-	wire, err := backend.Prepare(ctx, "initial", "attempt", "", []string{file.ID})
+	wire, err := backend.Prepare(ctx, "initial", DirectCreationAttempt("", []string{file.ID}), "", []string{file.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RetainCreations(ctx, map[string]Scope{wire: {Slug: "conflict", Epoch: "epoch"}}); err != nil {
+	if err := store.RetainCreations(ctx, map[string][]CreationUploadOwner{wire: {{ReceiptID: "original", Slug: "conflict", Epoch: "epoch"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RetainCreations(ctx, map[string]Scope{wire: {Slug: "conflict", Epoch: "epoch", Deleted: true}}); err != nil {
+	if err := store.RetainCreations(ctx, map[string][]CreationUploadOwner{wire: {{ReceiptID: "original", Slug: "conflict", Epoch: "epoch", Deleted: true}}}); err != nil {
 		t.Fatal(err)
 	}
 	scope, err = store.Scope(ctx, scope.ID)
 	if err != nil || scope.Slug != "" {
 		t.Fatal("conflicted draft remains bound", scope, err)
 	}
-	if _, err := backend.Prepare(ctx, "initial", "attempt", "", []string{file.ID}); err != nil {
+	if _, err := backend.Prepare(ctx, "initial", DirectCreationAttempt("", []string{file.ID}), "", []string{file.ID}); err != nil {
 		t.Fatal(err)
 	}
 	if err := backend.Delete(ctx, file.ID, false); err != nil {
 		t.Fatal("conflicted file remains pinned", err)
 	}
-	if _, err := backend.Prepare(ctx, "initial", "attempt", "", []string{file.ID}); err == nil {
+	if _, err := backend.Prepare(ctx, "initial", DirectCreationAttempt("", []string{file.ID}), "", []string{file.ID}); err == nil {
 		t.Fatal("removed prepared input replayed")
+	}
+}
+
+func TestBindCreationPreservesCancelledSubmissionAndUsesBoundClaim(t *testing.T) {
+	store, backend, file := preparationFixture(t)
+	ctx := t.Context()
+	ids := []string{file.ID}
+	attempt := DirectCreationAttempt("original", ids)
+	wire, err := backend.Prepare(ctx, "initial", attempt, "original", ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := CreationUploadOwner{ReceiptID: "failed", Slug: "old-session", Epoch: "epoch"}
+	if err := store.RetainCreations(ctx, map[string][]CreationUploadOwner{wire: {owner}}); err != nil {
+		t.Fatal(err)
+	}
+	owner.Deleted = true
+	if err := store.RetainCreations(ctx, map[string][]CreationUploadOwner{wire: {owner}}); err != nil {
+		t.Fatal(err)
+	}
+	status(t, store.BindCreation(ctx, wire, "new-session", "thread", "epoch"), 409)
+	requestID := "00000000-0000-4000-8000-000000000221"
+	if got, err := store.ClaimPreparation(ctx, requestID, backend.ScopeID, "original", ids); err != nil || got != wire {
+		t.Fatalf("new claim for the unchanged wire: %q, %v", got, err)
+	}
+	if err := store.BindPreparation(ctx, requestID, backend.ScopeID, wire, "new-session", "epoch"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BindCreation(ctx, wire, "new-session", "thread", "epoch"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := store.readCatalog(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old := data.Submissions[backend.ScopeID+"/initial/"+attempt]; old.State != "cancelled" {
+		t.Fatalf("old submission changed: %+v", old)
+	}
+	if current := data.Submissions[backend.ScopeID+"/initial/preparation:"+requestID]; current.State != "observed" {
+		t.Fatalf("current bound preparation was not observed: %+v", current)
 	}
 }
 
@@ -631,35 +674,95 @@ func TestSessionRemovalRequiresThreadForExistingOwner(t *testing.T) {
 }
 
 func TestMetadataByteLimitRetainsRecoveryHeadroom(t *testing.T) {
-	store, backend := fixture(t)
-	ctx := context.Background()
-	file := create(t, backend, "input", nil)
-	// Seed a realistic-sized sent history close to admission capacity without
-	// quadratic fixture writes. All entries belong to the same removable session.
+	store, uploads := fixture(t)
+	ctx := t.Context()
+	file := create(t, uploads, "input", []byte("first!"))
+	attempt, err := newID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := uploads.Prepare(ctx, "send", attempt, "caption", []string{file.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newUpload := func(name string) conversation.Upload {
+		t.Helper()
+		id, err := newID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		file, err := uploads.Create(ctx, conversation.UploadRequest{ClientID: id, Name: name, Size: 4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	growth, completing := newUpload("growth"), newUpload("completing")
+	chunk := []byte("data")
+	if _, err := uploads.Append(ctx, completing.ID, 0, hash(chunk), bytes.NewReader(chunk)); err != nil {
+		t.Fatal(err)
+	}
+	// Position the existing history just below the reserve in one write.
+	// Retained and in-progress digest bytes both count toward the same cap.
 	if err := store.transaction(ctx, func(data *catalog) (bool, error) {
 		for i := 0; i < 740; i++ {
-			id, _ := newID()
-			data.Submissions[id] = submission{Scope: backend.ScopeID, Kind: "send", Attempt: id, Text: strings.Repeat("x", 10000), Wire: strings.Repeat("y", 10000), Files: []string{file.ID}, State: "observed"}
+			id, err := newID()
+			if err != nil {
+				return false, err
+			}
+			data.Submissions[id] = submission{Scope: uploads.ScopeID, Kind: "send", Attempt: id,
+				Text: strings.Repeat("x", 10000), Wire: strings.Repeat("y", 10000), Files: []string{file.ID}, State: "observed"}
 		}
+		padding := submission{Scope: uploads.ScopeID, State: "observed"}
+		data.Submissions["padding"] = padding
+		encoded, err := json.Marshal(data)
+		if err != nil {
+			return false, err
+		}
+		padding.Text = strings.Repeat("z", maxCatalogBytes-(1<<20)-32-len(encoded))
+		data.Submissions["padding"] = padding
 		return true, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Additional metadata is rejected before it consumes the recovery reserve.
-	err := store.transaction(ctx, func(data *catalog) (bool, error) {
-		for i := 0; i < 80; i++ {
-			id, _ := newID()
-			data.Submissions[id] = submission{Scope: backend.ScopeID, Text: strings.Repeat("z", 10000)}
-		}
-		return true, nil
-	})
-	status(t, err, 507)
+	if _, err := uploads.Append(ctx, growth.ID, 0, hash(chunk), bytes.NewReader(chunk)); err == nil {
+		t.Fatal("new chunk growth consumed the recovery reserve")
+	} else {
+		status(t, err, 507)
+	}
+	data, err := store.readCatalog(true)
+	if err != nil || data.Files[growth.ID].Offset != 0 || len(data.Files[growth.ID].Checksums) != 0 {
+		t.Fatalf("refused chunk was visible in the catalog: %v", err)
+	}
+	if data.Files[completing.ID].State != "uploading" || len(data.Files[file.ID].Checksums) != 2 {
+		t.Fatal("headroom fixture lost retained checksum cost")
+	}
+	if _, err := uploads.Complete(ctx, completing.ID); err != nil {
+		t.Fatal("capacity prevented completing already counted chunks", err)
+	}
+	if err := uploads.ObserveNeutralTranscript(ctx, &backend.Transcript{Entries: []backend.TranscriptEntry{{
+		Kind: "userMessage", Text: wire, ClientUserMessageID: attempt, ItemID: strings.Repeat("i", 128),
+	}}}); err != nil {
+		t.Fatal("capacity prevented resolving a retained claim", err)
+	}
+	data, err = store.readCatalog(true)
+	if err != nil || data.Submissions[uploads.ScopeID+"/send/"+attempt].State != "observed" ||
+		len(data.Files[completing.ID].Checksums) != 1 {
+		t.Fatalf("completion or claim resolution was not durable: %v", err)
+	}
+	if err := uploads.Delete(ctx, file.ID, true); err != nil {
+		t.Fatal("capacity prevented deletion", err)
+	}
+	data, err = store.readCatalog(true)
+	if err != nil || data.Files[file.ID].State != "deleted" || len(data.Files[file.ID].Checksums) != 0 {
+		t.Fatalf("deleted attachment retained checksum cost: %v", err)
+	}
 	restarted, err := New(store.Directory, store.Workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := restarted.RemoveSession(ctx, "example", "thread", "epoch"); err != nil {
-		t.Fatal("history capacity prevented deletion", err)
+		t.Fatal("history capacity prevented reclamation", err)
 	}
 	if err := restarted.transaction(ctx, func(data *catalog) (bool, error) {
 		if len(data.Submissions) != 0 || len(data.Files) != 0 {
@@ -852,5 +955,747 @@ func TestNeutralUploadObservationKeepsWireDigestAndOrderedGenericFiles(t *testin
 	}
 	if err := files.ObserveNeutralTranscript(ctx, &backend.Transcript{Entries: []backend.TranscriptEntry{entry}}); err != nil {
 		t.Fatal("reload observation", err)
+	}
+}
+
+func TestConfirmPreparationAcceptanceBatchConfirmsOneDirectory(t *testing.T) {
+	for _, count := range []int{1, 24} {
+		store, _ := fixture(t)
+		store.UploadLimits = DefaultLimits()
+		ctx := t.Context()
+		var claims []PreparationClaim
+		for i := 0; i < count; i++ {
+			scope, err := store.NewDraft(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend := &Backend{Store: store, ScopeID: scope.ID}
+			file := create(t, backend, "batch-fixture", []byte("actual bytes"))
+			requestID, err := newID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			files := []string{file.ID}
+			wire, err := store.ClaimPreparation(ctx, requestID, scope.ID, "original", files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claims = append(claims, PreparationClaim{RequestID: requestID, ScopeID: scope.ID, OriginalText: "original", Wire: wire, FileIDs: files})
+		}
+		syncs := 0
+		store.directorySync = func(path string) error {
+			syncs++
+			dir, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer dir.Close()
+			return dir.Sync()
+		}
+		if err := store.ConfirmPreparationAcceptance(ctx, claims); err != nil || syncs != 1 {
+			t.Fatalf("%d claims: %d directory syncs, %v", count, syncs, err)
+		}
+		claims[len(claims)-1].Wire += "\nchanged"
+		if err := store.ConfirmPreparationAcceptance(ctx, claims); err == nil || syncs != 1 {
+			t.Fatalf("%d claims: changed last claim was confirmed: %d directory syncs, %v", count, syncs, err)
+		}
+		firstFile := store.filePath(fileRecord{ID: claims[0].FileIDs[0], Name: "batch-fixture"}, false)
+		if err := os.Remove(firstFile); err != nil {
+			t.Fatal(err)
+		}
+		if held, err := store.InspectPreparationPayloads(ctx, claims); held != nil || err == nil || syncs != 1 {
+			t.Fatalf("%d claims: payload loss hid invalid claim: %v, %v (%d syncs)", count, held, err, syncs)
+		}
+		claims[len(claims)-1].Wire = strings.TrimSuffix(claims[len(claims)-1].Wire, "\nchanged")
+		held, err := store.InspectPreparationPayloads(ctx, claims)
+		var payload *InitialUploadPayloadError
+		if err != nil || len(held) != 1 || !errors.As(held[claims[0].RequestID], &payload) || syncs != 2 {
+			t.Fatalf("%d claims: payload failure was not localized: %v, %v (%d syncs)", count, held, err, syncs)
+		}
+		store.directorySync = func(string) error { return errors.New("fixture directory sync failure") }
+		if held, err := store.InspectPreparationPayloads(ctx, claims); held != nil || !errors.Is(err, ErrPersistenceUnconfirmed) {
+			t.Fatalf("%d claims: payload loss hid failed durability: %v, %v", count, held, err)
+		}
+	}
+}
+
+func TestRetainCreationsHoldsCompetingAcceptedClaimsInOneDraft(t *testing.T) {
+	store, _ := fixture(t)
+	ctx := t.Context()
+	draft, err := store.NewDraft(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &Backend{Store: store, ScopeID: draft.ID}
+	file := create(t, backend, "original", []byte("file payload"))
+	files := []string{file.ID}
+	first, err := backend.Prepare(ctx, "initial", DirectCreationAttempt("first", files), "first", files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := backend.Prepare(ctx, "initial", DirectCreationAttempt("second", files), "second", files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goals := map[string][]CreationUploadOwner{
+		first:  {{ReceiptID: "original", Slug: "first", Epoch: "epoch"}},
+		second: {{ReceiptID: "foreign", Slug: "second", Epoch: "epoch"}},
+	}
+	if err := store.RetainCreations(ctx, goals); err == nil {
+		t.Fatal("competing accepted wires selected a draft owner")
+	}
+	if scope, err := store.Scope(ctx, backend.ScopeID); err != nil || scope.Slug != "" {
+		t.Fatalf("ambiguous claims changed scope: %+v %v", scope, err)
+	}
+	delete(goals, second)
+	if err := store.RetainCreations(ctx, goals); err != nil {
+		t.Fatalf("unaccepted edited wire interfered with the sole owner: %v", err)
+	}
+	if scope, err := store.Scope(ctx, backend.ScopeID); err != nil || scope.Slug != "first" {
+		t.Fatalf("sole durable receipt did not pin the files: %+v %v", scope, err)
+	}
+}
+
+func TestTextPreparationRequiresTheOriginalUploadSelection(t *testing.T) {
+	store, backend := fixture(t)
+	ctx := t.Context()
+	file := create(t, backend, "input.txt", []byte("actual input"))
+	original := "original with trailing whitespace \t"
+	wire, err := backend.Prepare(ctx, "initial", DirectCreationAttempt(original, []string{file.ID}), original, []string{file.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestID, err := newID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := "  " + wire + "\n"
+	status(t, store.ValidatePreparation(ctx, requestID, "", text, nil), 409)
+	_, err = store.ClaimPreparation(ctx, requestID, "", text, nil)
+	status(t, err, 409)
+	_, err = store.ReadPreparationClaim(ctx, PreparationClaim{
+		RequestID: requestID, Slug: "copied", Epoch: strings.Repeat("a", 64),
+		OriginalText: text, Wire: wire,
+	})
+	status(t, err, 409)
+
+	prose := "Explain the heading:\n" + initialAttachmentHeading + "without any file selection."
+	if err := store.ValidatePreparation(ctx, requestID, backend.ScopeID, prose, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.ClaimPreparation(ctx, requestID, backend.ScopeID, prose, nil); err != nil || got != prose {
+		t.Fatalf("ordinary prose with an unused scope changed: %q %v", got, err)
+	}
+}
+
+func TestRetentionPayloadFailureDoesNotMaskOtherFileMetadata(t *testing.T) {
+	store, _ := fixture(t)
+	ctx := t.Context()
+	draft, err := store.NewDraft(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &Backend{Store: store, ScopeID: draft.ID}
+	missing := create(t, backend, "missing.txt", []byte("original"))
+	changed := create(t, backend, "changed.txt", []byte("expected"))
+	ids := []string{missing.ID, changed.ID}
+	wire, err := backend.Prepare(ctx, "initial", DirectCreationAttempt("original", ids), "original", ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(store.filePath(fileRecord{ID: missing.ID, Name: missing.Name}, false)); err != nil {
+		t.Fatal(err)
+	}
+	goals := map[string][]CreationUploadOwner{
+		wire: {{ReceiptID: "original", Slug: "test", Epoch: "epoch", Unfinished: true}},
+	}
+	var unavailable *InitialUploadPayloadError
+	if err := store.RetainCreations(ctx, goals); !errors.As(err, &unavailable) {
+		t.Fatalf("expected a local payload failure: %v", err)
+	}
+	if err := store.transaction(ctx, func(data *catalog) (bool, error) {
+		record := data.Files[changed.ID]
+		record.Offset--
+		data.Files[changed.ID] = record
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RetainCreations(ctx, goals); err == nil || errors.As(err, &unavailable) {
+		t.Fatalf("local payload failure hid the other file's metadata damage: %v", err)
+	}
+	if scope, err := store.Scope(ctx, draft.ID); err != nil || scope.Slug != "" {
+		t.Fatalf("failed retention changed custody: %+v %v", scope, err)
+	}
+}
+
+func TestDeleteRechecksOriginalPreparationThroughInheritedReference(t *testing.T) {
+	for _, change := range []string{"none", "scope", "claim"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			store, original, file := preparationFixture(t)
+			const requestID = "00000000-0000-4000-8000-000000000230"
+			wire, err := store.ClaimPreparation(ctx, requestID, original.ScopeID, "original files", []string{file.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.BindPreparation(ctx, requestID, original.ScopeID, wire, "parent", "epoch"); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.BindCreation(ctx, wire, "parent", "parent-thread", "epoch"); err != nil {
+				t.Fatal(err)
+			}
+			child, err := store.SessionScope(ctx, "child", "child-thread", "epoch")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Fork(ctx, "parent-thread", child, []codex.TranscriptEntry{{Kind: "userMessage", ItemID: "initial", Text: wire}}); err != nil {
+				t.Fatal(err)
+			}
+			checked := false
+			inherited := Backend{Store: store, ScopeID: child.ID,
+				CheckIdle: func(context.Context, []Scope) error { return nil },
+				LockReferences: func(ctx context.Context, _ []Scope) (func(), error) {
+					if change == "none" {
+						return func() {}, nil
+					}
+					return func() {}, store.transaction(ctx, func(data *catalog) (bool, error) {
+						if change == "scope" {
+							scope := data.Scopes[original.ScopeID]
+							scope.Epoch = "changed-epoch"
+							data.Scopes[scope.ID] = scope
+						} else {
+							key := original.ScopeID + "/initial/preparation:" + requestID
+							claim := data.Submissions[key]
+							claim.Text = "changed text"
+							data.Submissions[key] = claim
+						}
+						return true, nil
+					})
+				},
+				CheckPreparedDelete: func(_ context.Context, owner Scope, id, actualWire string) error {
+					checked = true
+					if owner.ID != original.ScopeID || owner.Thread != "parent-thread" || id != requestID || actualWire != wire {
+						t.Fatalf("deletion used inherited ownership: %+v %q %q", owner, id, actualWire)
+					}
+					return problem(409, "active preparation")
+				},
+			}
+			status(t, inherited.Delete(ctx, file.ID, true), 409)
+			if checked != (change == "none") {
+				t.Fatalf("owner recheck ran for a changed reference: %t", checked)
+			}
+			if view, err := original.Status(ctx, file.ID); err != nil || view.State != "ready" {
+				t.Fatalf("held delete changed the original file: %+v %v", view, err)
+			}
+		})
+	}
+}
+
+func TestDeleteReclaimsOnlyItsSelectedFile(t *testing.T) {
+	store, backend, previous := preparationFixture(t)
+	ctx := t.Context()
+	const requestID = "00000000-0000-4000-8000-000000000240"
+	wire, err := store.ClaimPreparation(ctx, requestID, backend.ScopeID, "original files", []string{previous.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BindPreparation(ctx, requestID, backend.ScopeID, wire, "parent", "epoch"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BindCreation(ctx, wire, "parent", "parent-thread", "epoch"); err != nil {
+		t.Fatal(err)
+	}
+	// A predecessor saved its tombstone and stopped before unlink. An
+	// unrelated deletion must leave its bytes to the guarded collector.
+	if err := store.transaction(ctx, func(data *catalog) (bool, error) {
+		file := data.Files[previous.ID]
+		file.State = "deleted"
+		data.Files[file.ID] = file
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	selected := create(t, backend, "another.txt", []byte("later file"))
+	if err := backend.Delete(ctx, selected.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(store.Directory, "files", selected.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("selected file was not reclaimed: %v", err)
+	}
+	if _, err := os.Stat(store.filePath(fileRecord{ID: previous.ID, Name: previous.Name}, false)); err != nil {
+		t.Fatalf("unrelated delete reclaimed the predecessor's held payload: %v", err)
+	}
+}
+
+func TestDeleteObserverConfirmsTombstoneBeforeUnlink(t *testing.T) {
+	ctx := t.Context()
+	writer, backend := fixture(t)
+	file := create(t, backend, "test.txt", []byte("original"))
+	path := writer.filePath(fileRecord{ID: file.ID, Name: file.Name}, false)
+	writer.directorySync = func(string) error { return errors.New("writer lost catalog directory sync") }
+	if err := backend.Delete(ctx, file.ID, true); !errors.Is(err, ErrPersistenceUnconfirmed) {
+		t.Fatalf("expected the writer's uncertain tombstone: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	observer, err := New(writer.Directory, writer.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := &Backend{Store: observer, ScopeID: backend.ScopeID}
+	observer.directorySync = func(string) error { return errors.New("observer cannot confirm catalog directory") }
+	if err := other.Delete(ctx, file.ID, true); !errors.Is(err, ErrPersistenceUnconfirmed) {
+		t.Errorf("observer did not hold the unconfirmed tombstone: %v", err)
+	}
+	if content, err := os.ReadFile(path); err != nil || string(content) != "original" {
+		t.Errorf("observer unlinked before confirmation: %q, %v", content, err)
+	}
+	observer.directorySync = nil
+	if err := other.Delete(ctx, file.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("confirmed observed tombstone did not finish: %v", err)
+	}
+}
+
+func TestRemoveSessionReclaimsOnlyItsAuthorizedScope(t *testing.T) {
+	ctx := t.Context()
+	writer, foreign := fixture(t)
+	protected := create(t, foreign, "protected.txt", []byte("held predecessor tombstone"))
+	if err := writer.transaction(ctx, func(data *catalog) (bool, error) {
+		record := data.Files[protected.ID]
+		record.State = "deleted"
+		data.Files[record.ID] = record
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	scope, err := writer.SessionScope(ctx, "removed", "original-thread", "epoch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := &Backend{Store: writer, ScopeID: scope.ID}
+	file := create(t, target, "authorized.txt", []byte("authorized deletion"))
+	writer.directorySync = func(string) error { return errors.New("lost directory sync before scoped reclamation") }
+	if err := writer.RemoveSession(ctx, "removed", "original-thread", "epoch"); !errors.Is(err, ErrPersistenceUnconfirmed) {
+		t.Fatalf("expected an interrupted removal: %v", err)
+	}
+	path := writer.filePath(fileRecord{ID: file.ID, Name: file.Name}, false)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	observer, err := New(writer.Directory, writer.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer.directorySync = func(string) error { return errors.New("observing removal cannot confirm directory") }
+	if err := observer.RemoveSession(ctx, "removed", "original-thread", "epoch"); !errors.Is(err, ErrPersistenceUnconfirmed) {
+		t.Errorf("observed session removal reclaimed before confirming catalog: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("uncertain retry removed the authorized bytes: %v", err)
+	}
+	observer.directorySync = nil
+	if err := observer.RemoveSession(ctx, "removed", "original-thread", "epoch"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("authorized retry did not reclaim original file: %v", err)
+	}
+	protectedPath := writer.filePath(fileRecord{ID: protected.ID, Name: protected.Name}, false)
+	if content, err := os.ReadFile(protectedPath); err != nil || string(content) != "held predecessor tombstone" {
+		t.Errorf("session removal reclaimed unrelated bytes: %q, %v", content, err)
+	}
+}
+
+func pendingSendClaim(t *testing.T) (*Store, *Backend, SendClaim) {
+	t.Helper()
+	ctx := t.Context()
+	store, backend := fixture(t)
+	epoch := hash([]byte("retained Send epoch"))
+	scope, err := store.SessionScope(ctx, "2026-12-11-send", "original-thread", epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.ScopeID = scope.ID
+	sample := create(t, backend, "proof.txt", []byte("réf\n"))
+	empty := create(t, backend, "empty.txt", nil)
+	attempt, err := newID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := SendClaim{ScopeID: scope.ID, Attempt: attempt, Slug: scope.Slug, Thread: scope.Thread,
+		Epoch: scope.Epoch, Text: "caption", FileIDs: []string{sample.ID, empty.ID}}
+	claim.Wire, err = backend.Prepare(ctx, "send", attempt, "  caption ", claim.FileIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store, backend, claim
+}
+
+func TestUploadCustodySendRequiresOriginalClaim(t *testing.T) {
+	store, uploads, claim := pendingSendClaim(t)
+	ctx := t.Context()
+	data, err := store.readCatalog(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := data.Files[claim.FileIDs[0]]
+	if !slices.Equal(file.Checksums, []string{hash([]byte("réf")), hash([]byte("\n"))}) ||
+		len(data.Files[claim.FileIDs[1]].Checksums) != 0 {
+		t.Fatal("completion and submission did not retain the exact ordered digests")
+	}
+	cold, err := New(store.Directory, store.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cold.UploadLimits = store.UploadLimits
+	check, err := cold.VerifySendClaim(ctx, claim)
+	if err != nil || check == nil || check.Recheck(ctx) != nil {
+		t.Fatalf("read-only Send custody = %v", err)
+	}
+	for name, edit := range map[string]func(*SendClaim){
+		"scope":  func(claim *SendClaim) { claim.ScopeID = claim.Attempt },
+		"owner":  func(claim *SendClaim) { claim.Thread += "-other" },
+		"epoch":  func(claim *SendClaim) { claim.Epoch = hash([]byte("other")) },
+		"key":    func(claim *SendClaim) { claim.Attempt = claim.FileIDs[0] },
+		"text":   func(claim *SendClaim) { claim.Text = " caption" },
+		"wire":   func(claim *SendClaim) { claim.Wire += "\n" },
+		"order":  func(claim *SendClaim) { slices.Reverse(claim.FileIDs) },
+		"repeat": func(claim *SendClaim) { claim.FileIDs[1] = claim.FileIDs[0] },
+	} {
+		t.Run(name, func(t *testing.T) {
+			crossed := claim
+			crossed.FileIDs = slices.Clone(claim.FileIDs)
+			edit(&crossed)
+			if check, err := cold.VerifySendClaim(ctx, crossed); check != nil || !errors.Is(err, ErrUploadCustody) {
+				t.Fatalf("crossed claim = %v", err)
+			}
+		})
+	}
+	status(t, uploads.Delete(ctx, file.ID, true), 409)
+	if err := uploads.ObserveNeutralTranscript(ctx, &backend.Transcript{Entries: []backend.TranscriptEntry{{
+		Kind: "userMessage", Text: claim.Wire, ClientUserMessageID: claim.Attempt, ItemID: "original-item",
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := check.Recheck(ctx); !errors.Is(err, ErrUploadCustody) {
+		t.Fatalf("saved proof accepted a changed pending claim: %v", err)
+	}
+	if again, err := uploads.Status(ctx, file.ID); err != nil || again.State != "ready" || len(again.Checksums) != 0 {
+		t.Fatalf("ordinary status after observation = %+v, %v", again, err)
+	}
+}
+
+// Trigger the fault at an Err check in the body read with the exact selected
+// descriptor already open, without adding a production test seam.
+type uploadCustodyContext struct {
+	context.Context
+	path string
+	cut  func()
+}
+
+func (ctx *uploadCustodyContext) Err() error {
+	if ctx.cut != nil {
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+			if err == nil && target == ctx.path {
+				cut := ctx.cut
+				ctx.cut = nil
+				cut()
+				break
+			}
+		}
+	}
+	return ctx.Context.Err()
+}
+
+func TestUploadCustodySendConfirmsVisibleClaim(t *testing.T) {
+	writer, uploads := fixture(t)
+	ctx := t.Context()
+	writer.UploadLimits = DefaultLimits()
+	scope, err := writer.SessionScope(ctx, "2026-12-11-send", "original-thread", hash([]byte("retained Send epoch")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploads.ScopeID = scope.ID
+	const chunkSize = 4 << 20
+	chunk := bytes.Repeat([]byte("x"), chunkSize)
+	tail := []byte("tail")
+	file := create(t, uploads, "boundary.txt", append(chunk, tail...))
+	data, err := writer.readCatalog(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := data.Files[file.ID]
+	if !slices.Equal(record.Checksums, []string{hash(chunk), hash(tail)}) {
+		t.Fatal("completion lost the default 4 MiB boundary")
+	}
+	claim := SendClaim{ScopeID: scope.ID, Attempt: "00000000-0000-4000-8000-000000000001",
+		Slug: scope.Slug, Thread: scope.Thread, Epoch: scope.Epoch, Text: "caption", FileIDs: []string{file.ID}}
+	testUploadCustodyUnconfirmedRename(t, writer, writer.filePath(record, false), func() error {
+		claim.Wire, err = uploads.Prepare(ctx, "send", claim.Attempt, claim.Text, claim.FileIDs)
+		if claim.Wire == "" {
+			t.Fatal("Prepare did not return the original wire")
+		}
+		return err
+	}, func(store *Store, ctx context.Context) (*UploadClaimProof, error) {
+		return store.VerifySendClaim(ctx, claim)
+	})
+}
+
+func testUploadCustodyUnconfirmedRename(t *testing.T, writer *Store, path string, publish func() error, verify func(*Store, context.Context) (*UploadClaimProof, error)) {
+	t.Helper()
+	ctx := t.Context()
+	coldStore := func() *Store {
+		t.Helper()
+		store, err := New(writer.Directory, writer.Workspace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.UploadLimits = writer.UploadLimits
+		return store
+	}
+	failSync := func(string) error { return errors.New("injected post-rename sync failure") }
+	writer.directorySync = failSync
+	if err := publish(); !errors.Is(err, ErrPersistenceUnconfirmed) {
+		t.Fatalf("publish = %v", err)
+	}
+	writer.directorySync = func(string) error {
+		t.Fatal("verification retried the writer's known-unconfirmed transaction")
+		return nil
+	}
+	if check, err := verify(writer, ctx); check != nil || !errors.Is(err, ErrPersistenceUnconfirmed) {
+		t.Fatalf("writer proof = %v", err)
+	}
+
+	observer := coldStore()
+	lock, err := os.Open(filepath.Join(writer.Directory, "catalog.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	syncs, fail := 0, true
+	var afterSync func()
+	observer.directorySync = func(directory string) error {
+		syncs++
+		if directory != writer.Directory {
+			t.Fatal("wrong catalog directory")
+		}
+		if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+			t.Fatalf("catalog exclusion during sync = %v", err)
+		}
+		if fail {
+			return failSync(directory)
+		}
+		dir, err := os.Open(directory)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		if err := dir.Sync(); err != nil {
+			return err
+		}
+		if afterSync != nil {
+			afterSync()
+		}
+		return nil
+	}
+	noPayload := func() { t.Fatal("unexpected payload read") }
+	watch := &uploadCustodyContext{Context: ctx, path: path, cut: noPayload}
+	if check, err := verify(observer, watch); check != nil || !errors.Is(err, ErrPersistenceUnconfirmed) || syncs != 1 {
+		t.Fatalf("cold proof after failed sync = %v, syncs=%d", err, syncs)
+	}
+	fail = false
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if check, err := verify(observer, cancelCtx); check != nil || !errors.Is(err, context.Canceled) || syncs != 1 {
+		t.Fatalf("already cancelled proof = %v, syncs=%d", err, syncs)
+	}
+	cancelCtx, cancel = context.WithCancel(ctx)
+	defer cancel()
+	afterSync = cancel
+	watch.Context = cancelCtx
+	if check, err := verify(observer, watch); check != nil || !errors.Is(err, context.Canceled) || syncs != 2 {
+		t.Fatalf("cancellation during confirmation = %v, syncs=%d", err, syncs)
+	}
+	afterSync = nil
+	watch.Context = ctx
+	read := false
+	watch.cut = func() { read = true }
+	check, err := verify(observer, watch)
+	if err != nil || check == nil || !read || syncs != 4 {
+		t.Fatalf("cold proof after real sync = %v, payload=%v, syncs=%d", err, read, syncs)
+	}
+
+	// A later writer can leave another visible rename with the same claim.
+	later := coldStore()
+	later.directorySync = failSync
+	if _, err := later.NewDraft(ctx); !errors.Is(err, ErrPersistenceUnconfirmed) {
+		t.Fatalf("later catalog publication = %v", err)
+	}
+	catalogPath := filepath.Join(writer.Directory, "catalog.json")
+	before, err := os.ReadFile(catalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := os.Stat(catalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch.cut = noPayload
+	fail = true
+	if err := check.Recheck(watch); !errors.Is(err, ErrPersistenceUnconfirmed) || syncs != 5 {
+		t.Fatalf("recheck after visible rename = %v, syncs=%d", err, syncs)
+	}
+	fail = false
+	if err := check.Recheck(watch); err != nil || syncs != 6 {
+		t.Fatalf("recheck after real sync = %v, syncs=%d", err, syncs)
+	}
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterSync = func() {
+		if err := os.WriteFile(path+".replacement", payload, 0400); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path+".replacement", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := check.Recheck(watch); !errors.Is(err, ErrUploadCustody) || syncs != 7 {
+		t.Fatalf("recheck after replacement at sync = %v, syncs=%d", err, syncs)
+	}
+	after, err := os.ReadFile(catalogPath)
+	afterInfo, statErr := os.Stat(catalogPath)
+	if err != nil || statErr != nil || !bytes.Equal(before, after) || !os.SameFile(beforeInfo, afterInfo) {
+		t.Fatal("verification changed the catalog")
+	}
+	if !writer.catalogUnconfirmed.Load() || !later.catalogUnconfirmed.Load() {
+		t.Fatal("observer cleared a writer's known uncertainty")
+	}
+}
+
+func TestUploadCustodyPayloadRunsOutsideCatalogLock(t *testing.T) {
+	for _, fault := range []string{"none", "identical replacement", "claim removed", "cancelled"} {
+		t.Run(fault, func(t *testing.T) {
+			store, _, claim := pendingSendClaim(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			path := store.filePath(fileRecord{ID: claim.FileIDs[0], Name: "proof.txt"}, false)
+			lock, err := os.Open(filepath.Join(store.Directory, "catalog.lock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			atRead := &uploadCustodyContext{Context: ctx, path: path}
+			atRead.cut = func() {
+				if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+					t.Fatalf("payload read held the catalog lock: %v", err)
+				}
+				if err := unix.Flock(int(lock.Fd()), unix.LOCK_UN); err != nil {
+					t.Fatal(err)
+				}
+				switch fault {
+				case "identical replacement":
+					if err := os.WriteFile(path+".replace", []byte("réf\n"), 0400); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(path+".replace", path); err != nil {
+						t.Fatal(err)
+					}
+				case "claim removed":
+					if err := store.transaction(ctx, func(data *catalog) (bool, error) {
+						delete(data.Submissions, claim.ScopeID+"/send/"+claim.Attempt)
+						return true, nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				case "cancelled":
+					cancel()
+				}
+			}
+			check, err := store.VerifySendClaim(atRead, claim)
+			if atRead.cut != nil {
+				t.Fatal("fixture did not reach the pinned body read")
+			}
+			if fault == "none" {
+				if err != nil || check == nil || check.Recheck(ctx) != nil {
+					t.Fatalf("unlocked verification = %v", err)
+				}
+				return
+			}
+			want := ErrUploadCustody
+			if fault == "cancelled" {
+				want = context.Canceled
+			}
+			if check != nil || !errors.Is(err, want) {
+				t.Fatalf("unsafe payload observation = %v, want %v", err, want)
+			}
+		})
+	}
+}
+
+func TestUploadCustodyInterruptedCompletionKeepsAppendEvidence(t *testing.T) {
+	store, uploads := fixture(t)
+	ctx := t.Context()
+	epoch := hash([]byte("retained Send epoch"))
+	scope, err := store.SessionScope(ctx, "2026-12-11-send", "original-thread", epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploads.ScopeID = scope.ID
+	client, err := newID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := uploads.Create(ctx, conversation.UploadRequest{ClientID: client, Name: "proof.txt", Size: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bytes := []byte("réf")
+	file, err = uploads.Append(ctx, file.ID, 0, hash(bytes), strings.NewReader(string(bytes)))
+	if err != nil || !slices.Equal(file.Checksums, []string{hash(bytes)}) {
+		t.Fatalf("uploading view lost resumable checksum: %v", err)
+	}
+	record := fileRecord{ID: file.ID, Name: file.Name}
+	if err := os.Rename(store.filePath(record, true), store.filePath(record, false)); err != nil {
+		t.Fatal(err)
+	}
+	// Crash after rename but before the ready catalog. The cold Complete
+	// uses only the original Append evidence for the exact object.
+	cold, err := New(store.Directory, store.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cold.UploadLimits = store.UploadLimits
+	uploads.Store = cold
+	attempt, err := newID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := uploads.Prepare(ctx, "send", attempt, "caption", []string{file.ID}); err == nil {
+		t.Fatal("interrupted completion supported a claim")
+	}
+	file, err = uploads.Complete(ctx, file.ID)
+	if err != nil || len(file.Checksums) != 0 || file.State != "ready" {
+		t.Fatalf("completed upload exposed resumable hashes: %v", err)
+	}
+	claim := SendClaim{ScopeID: scope.ID, Attempt: attempt, Slug: scope.Slug, Thread: scope.Thread,
+		Epoch: scope.Epoch, Text: "caption", FileIDs: []string{file.ID}}
+	claim.Wire, err = uploads.Prepare(ctx, "send", attempt, claim.Text, claim.FileIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if check, err := cold.VerifySendClaim(ctx, claim); err != nil || check == nil || check.Recheck(ctx) != nil {
+		t.Fatalf("completed claim lost its original append checksum: %v", err)
 	}
 }

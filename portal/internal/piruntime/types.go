@@ -12,10 +12,11 @@ import (
 )
 
 var (
-	ErrScope       = errors.New("Pi runtime scope mismatch")
-	ErrHeld        = errors.New("Pi runtime has unresolved work")
-	ErrUnavailable = errors.New("Pi runtime operation unavailable")
-	ErrConflict    = errors.New("Pi runtime immutable request conflict")
+	ErrScope                   = errors.New("Pi runtime scope mismatch")
+	ErrHeld                    = errors.New("Pi runtime has unresolved work")
+	ErrUnavailable             = errors.New("Pi runtime operation unavailable")
+	ErrConflict                = errors.New("Pi runtime immutable request conflict")
+	ErrSubscriptionInitRefused = errors.New("Pi subscription refused before session initialization")
 )
 
 type Controller interface {
@@ -38,6 +39,8 @@ type StartRequest struct {
 	BindingRevision                                         uint64
 	RequestID, AppStorePath, ProfilePath, ProfileGeneration string
 	ReplacesRequestID                                       string `json:",omitempty"`
+	DirectSubscription                                      bool   `json:",omitempty"`
+	SubscriptionAccountProof                                string `json:",omitempty"`
 }
 type RuntimeRef struct {
 	Session                                   agentbackend.SessionRef
@@ -55,8 +58,19 @@ type CreateRequest struct {
 	Member, Incarnation, CreationID string
 	Instructions                    string `json:",omitempty"`
 	Settings                        EffectiveSettings
-	ToolPolicy                      *ToolPolicyTarget `json:",omitempty"`
+	ToolPolicy                      *ToolPolicyTarget         `json:",omitempty"`
+	SubscriptionRequirements        []SubscriptionRequirement `json:",omitempty"`
+	RetryQualification              *QualificationRefusal     `json:",omitempty"`
 }
+
+// QualificationRefusal identifies the retained mapping eligible for explicit
+// recovery. The supervisor must still prove its own durable refusal.
+type QualificationRefusal struct {
+	NativeID, HistoryRef string
+}
+
+const SubscriptionInitRefusedState = "qualification_refused"
+
 type ConversationState struct {
 	Conversation      agentbackend.ConversationRef
 	Generation, State string
@@ -70,7 +84,20 @@ type ConversationState struct {
 type EffectiveSettings struct {
 	Provider, AccountRef, Model, Thinking, PolicyRevision string
 	Revision                                              uint64
+	Subscription                                          string `json:",omitempty"`
 }
+
+const MaxSubscriptionRequirements = 16
+
+// SubscriptionRequirement is a nonsecret target of the initial roster check.
+type SubscriptionRequirement struct {
+	Model, Thinking string
+}
+
+func ValidSubscription(provider, mode string) bool {
+	return mode == "" || (provider == "openai-codex" && (mode == "standard" || mode == "daybreak"))
+}
+
 type SettingsResult struct {
 	Requested, Effective EffectiveSettings
 	Outcome              string

@@ -13,7 +13,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 )
 
-type preparedPlanClient interface {
+type preparedSendClient interface {
 	IsPreparedSendWithOptions(string, string, string, string, codex.TurnOptions) (bool, error)
 }
 
@@ -38,7 +38,7 @@ func planDeliveryIdentity(body implementPlanRequest) *workspacecodex.PreparedSen
 // neither operation grants execution or changes settings.
 func (s *Server) reconcilePlanDelivery(w http.ResponseWriter, r *http.Request, summary *session.Summary, body implementPlanRequest) (*workspacecodex.PreparedSend, bool) {
 	p := planDeliveryIdentity(body)
-	client, ok := s.config.Codex.(preparedPlanClient)
+	client, ok := s.config.Codex.(preparedSendClient)
 	if p == nil || !ok {
 		return nil, false
 	}
