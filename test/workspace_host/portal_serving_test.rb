@@ -373,19 +373,27 @@ class WorkspaceHostTest < Minitest::Test
       assert_equal(File.join(successor_root, 'bin/dev-session'), execution.fetch(execution.index('--dev-session') + 1))
       ordinary = execution.dup
       execution.clear
-      intake_options = %w[--initialize-snajpagent-intake --durable-snajpagent-send]
-      intake_options.each do |option|
+      initialize_options = %w[--initialize-snajpagent-intake]
+      send_options = %w[--durable-snajpagent-send]
+      composer_options = %w[--durable-snajpagent-send --durable-snajpagent-composer]
+      intake_option_sets = [initialize_options, send_options, composer_options]
+      intake_option_sets.each do |options|
         expected = ordinary.dup
-        expected.insert(expected.index('--compatible-serving') + 1, option)
-        host.send(:run_selected_portal, ['fixture', option])
+        expected.insert(expected.index('--compatible-serving') + 1, *options)
+        host.send(:run_selected_portal, ['fixture', *options])
         assert_equal(expected, execution)
         execution.clear
-        [%w[other] + [option], ['fixture', option, option], ['fixture', option, 'extra']].each do |argv|
+        [['other', *options], ['fixture', *options, *options], ['fixture', *options, 'extra']].each do |argv|
           assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, argv) }
         end
       end
-      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', *intake_options]) }
-      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', '--unknown']) }
+      [initialize_options + send_options, initialize_options + composer_options,
+       composer_options + initialize_options, composer_options.reverse,
+       %w[--durable-snajpagent-composer], %w[--initialize-snajpagent-intake --durable-snajpagent-composer],
+       %w[--durable-snajpagent-send --durable-snajpagent-composer --durable-snajpagent-composer],
+       %w[--durable-snajpagent-send --durable-snajpagent-composer=true], %w[--unknown]].each do |options|
+        assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', *options]) }
+      end
       {
         web_marker => [web_declaration, successor, successor_viewer.merge('primaryPackage' => web)],
         successor_marker => [own_writer]
@@ -393,8 +401,8 @@ class WorkspaceHostTest < Minitest::Test
         original = File.read(marker)
         invalid_declarations.each do |invalid|
           File.write(marker, JSON.generate(invalid))
-          intake_options.each do |option|
-            assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', option]) }
+          intake_option_sets.each do |options|
+            assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', *options]) }
           end
         end
         File.write(marker, original)
@@ -402,8 +410,8 @@ class WorkspaceHostTest < Minitest::Test
       {paths.fetch(:cli) => File.join(web, 'bin/dev-session'), paths.fetch(:link) => unit}.each do |link, target|
         original = File.readlink(link)
         FileUtils.ln_sf(target, link)
-        intake_options.each do |option|
-          assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', option]) }
+        intake_option_sets.each do |options|
+          assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', *options]) }
         end
         assert_raises(DevWorkspaceHost::Error) { host.send(:dispatch_serving_packages, entry, 'worktree') }
         FileUtils.ln_sf(original, link)
@@ -480,12 +488,18 @@ class WorkspaceHostTest < Minitest::Test
       host.send(:run_selected_portal, ['fixture'])
       assert_equal(File.join(web, 'bin/workspace-portal'), execution.first)
       assert_equal(File.join(newest, 'bin/dev-session'), execution.fetch(execution.index('--dev-session') + 1))
+      expected = execution.dup
+      expected.insert(expected.index('--compatible-serving') + 1, *composer_options)
+      execution.clear
+      host.send(:run_selected_portal, ['fixture', *composer_options])
+      assert_equal(expected, execution)
       assert_equal([runtime, newest], host.send(:dispatch_serving_packages, entry, 'attach'))
       assert_equal([runtime, web], host.send(:dispatch_serving_packages, entry, 'archive', managed_lifecycle: true))
       assert_snajpagent_start_dispatch(host, paths, runtime, web)
       host.define_singleton_method(:package_root) { newest }
       assert_equal([runtime, newest], host.send(:dispatch_serving_packages, entry, 'start', managed_start: true))
       assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', *composer_options]) }
       host.define_singleton_method(:package_root) { web }
       execution.clear
 
@@ -498,11 +512,13 @@ class WorkspaceHostTest < Minitest::Test
         invalid_declarations.each do |invalid|
           File.write(marker, JSON.generate(invalid))
           assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+          assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', *composer_options]) }
         end
         File.write(marker, original)
       end
       FileUtils.ln_sf(File.join(successor_root, 'bin/dev-session'), paths.fetch(:cli))
       assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture']) }
+      assert_raises(DevWorkspaceHost::Error) { host.send(:run_selected_portal, ['fixture', *composer_options]) }
       FileUtils.ln_sf(cli, paths.fetch(:cli))
       assert_equal(paths.fetch(:candidate), File.readlink(paths.fetch(:link)))
 
