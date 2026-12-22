@@ -1955,7 +1955,7 @@ test("mounted protected Work shows authenticated timing and retries failed Activ
     appSection("  const mountProtectedLeadActivity =", "  const mountProtectedPlan =") + `
     ({
       display: mountProtectedLeadActivity({page, browser, currentScope: () => true}),
-      mountStop: client => mountProtectedStop({page, browser, client, currentScope: () => true}),
+      mountStop: client => mountProtectedStop({page, browser, client, currentScope: () => true, memberSelected: () => true}),
     });`, {
     page: {getElementById: id => elements.get(id)}, browser, Date: class extends Date { static now() { return now; } },
     refreshPolicy: {activityIdleMs: 30_000, activityActiveMs: 5_000, activityIdleFreshMs: 35_000, activityActiveFreshMs: 15_000},
