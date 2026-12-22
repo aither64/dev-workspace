@@ -124,9 +124,9 @@ async function continuingRecovery(browser) {
   try {
     if (!red) await continuingRecovery(browser);
     if (process.env.PORTAL_ACK_P34_ONLY === "1") return;
-    for (const phase of red ? ["unsent"] : ["unknown", "quota", "unsent", "terminal", "omitted", "acknowledged"]) {
-      const checkable = ["unknown", "quota", "unsent", "acknowledged"].includes(phase);
-      const unsent = !["unknown", "quota", "acknowledged"].includes(phase);
+    for (const phase of red ? ["unsent"] : ["fifo-write", "unknown", "quota", "unsent", "terminal", "omitted", "acknowledged"]) {
+      const checkable = ["fifo-write", "unknown", "quota", "unsent", "acknowledged"].includes(phase);
+      const unsent = !["fifo-write", "unknown", "quota", "acknowledged"].includes(phase);
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       const errors = [], posts = [];
       let reads = 0, rollbackMounted = false, oldScripts = 0, lookupStatus = 409, acknowledgements = 0;
@@ -154,6 +154,11 @@ async function continuingRecovery(browser) {
       if (phase === "quota") await page.route(url => url.pathname.endsWith("/message-ack"), route => {
         acknowledgements++;
         return route.fulfill({status: 503, json: {error: "Acknowledgement unavailable"}});
+      });
+      if (phase === "fifo-write") await page.route(url => url.pathname.endsWith("/message-ack"), route => {
+        acknowledgements++;
+        const ids = route.request().postDataJSON().acknowledgements.map(row => row.clientUserMessageId);
+        return route.fulfill({json: {acknowledgedClientUserMessageIds: ids}});
       });
       await page.route(url => url.pathname.endsWith("/message"), async route => {
         const data = route.request().postDataJSON();
@@ -284,7 +289,7 @@ async function continuingRecovery(browser) {
       if (phase === "terminal" || phase === "omitted") {
         await expect(original.getByRole("button", {name: "Retry original"})).toHaveCount(phase === "terminal" ? 0 : 1);
       }
-      if (phase === "unknown" || phase === "quota") {
+      if (phase === "unknown" || phase === "quota" || phase === "fifo-write") {
         const observed = {kind: "userMessage", itemId: "original", turnId: "turn-2", text: first.message,
           clientUserMessageId: first.clientUserMessageId,
           clientUserMessageDigest: require("node:crypto").createHash("sha256").update(first.message).digest("hex")};
@@ -324,8 +329,52 @@ async function continuingRecovery(browser) {
           assert.equal(posts.filter(post => !post.condition).length, 1, "the follower must wait for durable observation");
           await input.fill("Keep the draft");
         }
+        if (phase === "fifo-write") {
+          await page.evaluate(id => {
+            const key = "workspace-portal.message-dispatch.example.thread-1";
+            const setItem = Storage.prototype.setItem;
+            window.rejectedFIFORemovals = 0;
+            Storage.prototype.setItem = function(name, value) {
+              if (this === sessionStorage && name === key && JSON.parse(this.getItem(key)).entries[0]?.id === id &&
+                  !JSON.parse(value).entries.some(entry => entry.id === id)) {
+                window.rejectedFIFORemovals++;
+                throw new DOMException("FIFO write unavailable", "QuotaExceededError");
+              }
+              return setItem.call(this, name, value);
+            };
+          }, first.clientUserMessageId);
+          transcript.entries.push(observed);
+          await history();
+          await expect.poll(() => page.evaluate(() => window.rejectedFIFORemovals)).toBeGreaterThan(0);
+          // Let the acknowledgement scheduler and response finish while only
+          // writes which remove this FIFO head are refused.
+          await history();
+          const held = await records();
+          assert.deepEqual(held.order, saved.order);
+          assert.deepEqual(held.receipt, {...saved.receipt, state: "observed", transcriptDigest: observed.clientUserMessageDigest},
+            "an observed receipt must survive a failed FIFO write");
+          assert.equal(acknowledgements, 0, "the queued receipt must remain unacknowledged");
+          assert.equal(posts.length, beforeRollback + 1, "the follower must wait for the FIFO write");
+
+          // The delivered row is absent on reload. Working storage and the
+          // exact preserved observation alone release the waiting follower.
+          transcript.entries.pop();
+          const beforeReload = reads;
+          await page.reload();
+          await readAfter(beforeReload);
+          await input.fill("Keep the draft");
+          await expect.poll(() => posts.length).toBe(beforeRollback + 2);
+          assert.equal(posts.findLast(post => !post.condition).data.message, "Waiting successor");
+          assert.deepEqual((await records()).receipt, held.receipt);
+          assert.equal(acknowledgements, 0);
+          assert.equal(posts.filter(post => post.data.clientUserMessageId === first.clientUserMessageId).length, beforeRollback + 1);
+        }
         transcript.entries.push(observed);
         await history();
+        if (phase === "fifo-write") {
+          await expect.poll(() => acknowledgements).toBe(1);
+          await expect.poll(async () => (await records()).receipt).toBe(null);
+        }
         if (phase === "quota") {
           await expect.poll(async () => (await records()).receipt?.state).toBe("observed");
           await expect(original).toHaveCount(0);

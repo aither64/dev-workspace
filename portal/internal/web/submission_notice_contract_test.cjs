@@ -19,7 +19,7 @@ function fixture(options = {}) {
     confirm:()=>true, crypto:{randomUUID:()=>"00000000-0000-4000-8000-000000000100"},
     executionHeld:false, liveSettingsSaving:false, messageDispatchInFlight:false, planImplementationInFlight:false, messageDispatcher:null, enqueueMessageCopy:null, updateMessageActions(){}, form, composerUploads:uploads, pendingMessages,
     canSubmitExplicitInput:()=>true,
-    inFlightMessageIDs:new Set(), sendAttemptStorage:{}, pageReads:{paused:false}, transcriptEntries:[],
+    inFlightMessageIDs:new Set(), sendAttemptStorage:{getItem:()=>null}, pageReads:{paused:false}, transcriptEntries:[],
     document:{getElementById:id=>id==="message-submission-status" ? status : form},
     conversationAssets:{sameAttachments:(a=[],b=[])=>JSON.stringify(a)===JSON.stringify(b),
       submissionFailurePresentation:error=>({message:typeof error.notSent!=="boolean" ? error.message : error.notSent ? "Definitely not sent" : "Delivery remains uncertain"})},
@@ -38,6 +38,7 @@ function fixture(options = {}) {
     section('  const sameAttemptAttachments =', '  const configureDurableAttemptStore ='),
     section('  const submissionStatus =', '  const form = document.getElementById("message-form");'),
     section('  const markMessageOutcomeUnknown =', '  const recoverPlanAttempts ='),
+    section('  const messageDispatchStorageKey =', '  // This tab owns dispatch order'),
     section('  const acknowledgeTranscriptMessages =', '  const renderPlanActions ='),
     section('  const observePageReceipts =', '  const renderThread ='),
     'globalThis.test = {showSubmissionFailure, clearSubmissionFailure, submissionIdentity, beginSubmission, acceptMessageReceipt, retryMessageReceipt, resendMessageReceipt, observePageReceipts, acknowledgeTranscriptMessages};',
@@ -190,12 +191,16 @@ function fixture(options = {}) {
   f.context.test.acknowledgeTranscriptMessages(); await tick(); await tick();
   assert.equal(acknowledgements,2); assert(!f.records.has(f.attempt.id));
 
-  // Recheck durable links after the asynchronous ACK, including failed reads.
-  for (const scenario of ["new-link","storage-unavailable"]) {
+  // Recheck durable links and dispatch order after ACK, including failed reads.
+  for (const scenario of ["new-link","fifo-reference","storage-unavailable"]) {
     f=fixture({directACK:true}); let resolveAck;
     f.context.client.acknowledgeMessages=batch=>new Promise(resolve=>{resolveAck=()=>resolve({acknowledgedClientUserMessageIds:batch.map(x=>x.clientUserMessageId)});});
     await f.observe(); assert(resolveAck);
     if (scenario==="new-link") f.records.set("parent",{id:"parent",message:"Original",state:"unknown",replacementId:f.attempt.id});
+    else if (scenario==="fifo-reference") f.context.sendAttemptStorage.getItem=key=>{
+      assert.equal(key,"workspace-portal.message-dispatch.session.thread");
+      return JSON.stringify({schema:1,entries:[{id:f.attempt.id}]});
+    };
     else f.context.loadSendAttempts=()=>null;
     resolveAck(); await tick(); await tick();
     assert(f.records.has(f.attempt.id),"post-ACK reference/read uncertainty must retain proof");

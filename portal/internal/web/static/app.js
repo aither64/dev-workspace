@@ -510,6 +510,12 @@
   };
   const messageReceiptDescription = entry => entry.state === "pending" && isPiDelivery(entry) ?
     (entry.delivery === "steer" ? "Waiting for Pi to accept the steer." : "Waiting for Pi to accept the follow-up.") : "";
+  const messageDispatchStorageKey = (slug, storageID) => `workspace-portal.message-dispatch.${encodeURIComponent(slug)}.${storageID}`;
+  const loadSavedMessageOrder = (storage, key) => {
+    const saved = JSON.parse(storage.getItem(key) || '{"schema":1,"entries":[]}');
+    if (saved.schema !== 1 || !Array.isArray(saved.entries)) throw new Error("Invalid saved message order");
+    return saved.entries;
+  };
   // This tab owns dispatch order; the existing send/queue records still own
   // retry identity. Persist uncertainty before HTTP so reload never replays it.
   const createMessageDispatch = ({storage, key, send, accepted, pending, changed, failed, canDispatch, recoveryCondition, reconcile = entry => entry, backend = "codex", limit = 20, promote, validateWaiting, selectWaitingIndex, bindWaiting = entry => entry}) => {
@@ -822,9 +828,7 @@
       },
       stop(error) { storageError = error; paused = true; publish(); },
       references(id) {
-        const saved = JSON.parse(storage.getItem(key) || '{"schema":1,"entries":[]}');
-        if (saved.schema !== 1 || !Array.isArray(saved.entries)) throw new Error("Invalid saved message order");
-        return saved.entries.some(entry => entry.id === id);
+        return loadSavedMessageOrder(storage, key).some(entry => entry.id === id);
       },
       drain,
     };
@@ -12270,7 +12274,11 @@
     const threadID = currentThreadId;
     const attempts = loadSendAttempts(sendAttemptStorage, slug, threadID);
     if (!attempts?.length) return;
-    const referenced = new Set(attempts.map(attempt => attempt.replacementId).filter(Boolean));
+    const key = messageDispatchStorageKey(slug, encodeURIComponent(threadID));
+    // The durable order still needs the positive receipt if removing its
+    // entry failed. Acknowledge only after that dependency has been cleared.
+    const referenced = new Set(loadSavedMessageOrder(sendAttemptStorage, key).map(entry => entry.id));
+    for (const attempt of attempts) if (attempt.replacementId) referenced.add(attempt.replacementId);
     const observedAttempts = attempts.filter((attempt) => !referenced.has(attempt.id) && pendingMessages.get(attempt.id)?.state === "observed");
     const candidates = sendAcknowledgementCandidates(transcriptEntries, observedAttempts, inFlightMessageIDs, attempts.length)
       .filter((attempt) => pendingMessages.get(attempt.id)?.transcriptDigest === attempt.transcriptDigest);
@@ -12284,7 +12292,8 @@
     // until the referencing original has its own positive delivery evidence.
     const currentAttempts = loadSendAttempts(sendAttemptStorage, slug, threadID);
     if (currentAttempts === null) return {retry: true};
-    const currentReferences = new Set(currentAttempts.map(attempt => attempt.replacementId).filter(Boolean));
+    const currentReferences = new Set(loadSavedMessageOrder(sendAttemptStorage, key).map(entry => entry.id));
+    for (const attempt of currentAttempts) if (attempt.replacementId) currentReferences.add(attempt.replacementId);
     const acknowledged = new Set(result.acknowledgedClientUserMessageIds || []);
     let removedAll = true;
     for (const attempt of batch) {
@@ -14108,7 +14117,7 @@
       backend: piBackend ? "pi" : "codex",
       reconcile: reconcileDispatchAttempt,
       recoveryCondition,
-      key: `workspace-portal.message-dispatch.${encodeURIComponent(slug)}.${dispatchStorageID}`,
+      key: messageDispatchStorageKey(slug, dispatchStorageID),
       canDispatch: (attempt, explicit) => dispatchInitialized && codexMemberReady && !document.hidden && navigator.onLine !== false && !pageReads.paused &&
         (!attempt.codexObservation || attempt.codexObservation === codexOwner) &&
         piAttemptReady(attempt) && (dispatchReadReady || explicit && !piBackend && executionHeld) &&
