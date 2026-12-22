@@ -77,6 +77,55 @@ described in the [development instructions](../../README.md#development).
 Run the application check with `nix build --no-link --print-build-logs
 .#checks.x86_64-linux.package` after the required review.
 
+## Conversation return
+
+Measure the first visible transcript separately from the fresh History
+result. On a retained document, focus and section changes leave the
+painted view in place while the selected read resumes. A protected
+seat switch can retain one inert History window per eligible roster
+seat. The window with context is bounded to 100 top-level nodes,
+4,096 elements and 512 Ki UTF-16 code units of markup.
+The window belongs to the mounted document and exact owner, grant,
+roster and seat. A fresh scoped result still owns paging, masking,
+receipt observation and action readiness. Room and Sessions have
+independent source proofs.
+
+Park the reading row and visible History before adjacent context.
+Keep the tail when following new output. If the eligible visible
+rows exhaust the context allowance, keep only those original inert
+nodes.
+A rejected shared landing evicts the parked windows for its seats.
+
+The session template preloads the same conversation module URL that
+the app imports. Codex History publishes through its ordinary sync
+cycle. The optional Goal read has a separate bounded lifetime and can
+apply only after current History for the same thread and edit epoch.
+Successful History refreshes for that binding share the pending Goal
+read and preserve the last confirmed Goal controls while it runs.
+New invalidations coalesce into one follow-up Goal read without
+repeating History. A superseded response cannot grant Goal actions.
+Keep the post-reconnect read that supersedes a read started before the
+event stream opened.
+
+A recreated conversation document starts with the normal loading frame.
+A small, versioned position in the current browser history entry can
+restore a matching row or the tail before the first fresh History frame.
+It carries a digest of the landing binding and an opaque row identifier
+with its offset. Apply it only to the same selection and projection on
+the first authorized Newest. The page makes its ordinary read immediately
+and falls back to the cold viewport when the proof or row is missing.
+
+A verified protected lead return can refresh Room after a bare History
+503. Apply the separately verified Room page alongside the inert
+History window without using either for delivery reconciliation. Keep
+the signed read through a same-binding retry and withdraw its rows
+when the next landing changes the Room binding.
+
+In mounted checks, gate History and Goal independently, count duplicate
+requests and sample the first visible frame. Hold a returning seat's
+History while a previous seat's request settles. Check dismissal on
+denial and preserve the separate cold-document tests for reloads.
+
 ## Portal execution parallelism
 
 At startup, `workspace-portal serve` caps Go execution parallelism at eight when

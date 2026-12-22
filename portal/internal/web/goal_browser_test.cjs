@@ -324,6 +324,7 @@ test("held policy Retry preserves the hold and goal controls follow recovery on 
   const document = {getElementById: id => policy.document.getElementById(id) || native.document.getElementById(id)};
   const writes = [], app = fs.readFileSync(path.join(__dirname, "static/app.js"), "utf8");
   const context = {document, mountGoalPolicyView, mountGoalView, interactive: true, executionHeld: true,
+    goalStrip: native.get("strip"), codexBackend: true, codexGoalReady: true, codexMemberReady: true,
     body: {dataset: {archived: "false"}}, goalIsCurrent: () => true, slug: "example", apiPath: () => "/goal-policy",
     client: {goal: () => assert.fail("native read"), mutateGoal: () => assert.fail("native mutation")}, sync: null,
     request: async (_path, options = {}) => {
@@ -377,7 +378,10 @@ test("thread replacement retires goals until explicit page reload restores the n
   const {mountGoalView, mountGoalPolicyView} = await viewModule, f = fixture(), p = policyFixture();
   const app = fs.readFileSync(path.join(__dirname, "static/app.js"), "utf8");
   let releaseGoal, goalSignal, releasePolicy, policyReads = 0, reloads = 0, writes = 0, imageResets = 0, receiptChecksCleared = 0;
+  let readingPositionCanceled = 0;
   const context = {goalPageInvalid: false, currentThreadId: "thread-1", piBackend: false, stopNotice: null,
+    pauseCodexGoal() {},
+    codexReadingPosition: {cancel() { readingPositionCanceled++; }},
     piWorkflows: null, resetMode() {}, resetImageViewer() {imageResets++;}, requestInputDrafts: new Map(), promptStatuses: new Map(), answeredOffers: new Map(),
     clearCodexReceiptCheck() { receiptChecksCleared++; },
     pendingMessages: new Map(), transcriptHistory: null, piLiveEntries: [], historyError: "", historyFailure: null};
@@ -405,6 +409,7 @@ test("thread replacement retires goals until explicit page reload restores the n
   const replace = vm.runInNewContext(invalidate + "\n" + app.slice(renderStart, renderEnd) + "\n}; renderThread;", context);
   replace({threadId: "thread-2"});
   assert.equal(imageResets, 1);
+  assert.equal(readingPositionCanceled, 1);
   assert.equal(receiptChecksCleared, 1);
   assert.equal(context.currentThreadId, "thread-2"); assert(goalSignal.aborted);
   assert.equal(f.get("dialog").open, false); assert.equal(f.get("draft").value, "");
@@ -428,41 +433,58 @@ test("thread replacement retires goals until explicit page reload restores the n
   assert.equal(fresh.get("strip").getAttribute("aria-haspopup"), "dialog");
   assert.equal(fresh.get("strip").getAttribute("aria-controls"), "goal-dialog");
   assert.equal(fresh.get("summary").textContent, "New active goal"); assert(freshView.hasActiveGoal());
-  const stop = app.split("\n").find(line => line.includes("composerView?.setInterruptEnabled("));
+  const stopStart = app.indexOf("  const canStopConversation =");
+  const stopEnd = app.indexOf("  const updateMessageActions =", stopStart);
+  const stop = app.slice(stopStart, stopEnd) + app.split("\n").find(line => line.includes("composerView?.setInterruptEnabled("));
   let stopEnabled;
   vm.runInNewContext(stop, {composerView: {setInterruptEnabled: value => {stopEnabled = value;}}, interactive: true,
-    executionHeld: false, threadActive: false, goalView: freshView, codexBackend: true, composerReady: true, client: {isCurrentConversation: () => true}});
+    executionHeld: false, threadActive: false, activeGoal: () => freshView.hasActiveGoal(), codexBackend: true,
+    composerReady: true, client: {isCurrentConversation: () => true}});
   assert.equal(stopEnabled, true, "fresh active goal enables Stop even while its thread is idle");
 });
 
 function syncFixture(supported, goalReader = null) {
   const app = fs.readFileSync(path.join(__dirname, "static/app.js"), "utf8");
-  const start = app.indexOf("  const restartConversationSync ="), end = app.indexOf("  setInterval(() => { void refreshPending();", start);
-  let options, goalReads = 0, snapshot = goal(), failThread = false, failGoal = false;
-  const applied = [], observedGoals = [];
+  const pause = app.indexOf("  let codexGoalRead ="), invalidate = app.indexOf("  const invalidateGoalPage =", pause);
+  const start = app.indexOf("  let lastSyncStatus ="), end = app.indexOf("  setInterval(() => { void refreshPending();", start);
+  let options, goalReads = 0, snapshot = goal(), failThread = false, failGoal = false, binding = "binding";
+  const applied = [], observedGoals = [], stopReadiness = [];
   const context = {sync: null, conversationAssets: {
     createConversationSync(value) { options = value; return {}; },
     readTranscriptPage: async () => { if (failThread) throw Error("thread failed"); return {threadId: "thread-1", status: "idle"}; },
+    renderConnectionStatus() {},
   }, interactive: true, executionHeld: false, piBackend: false,
   piPageScope: {epoch: 0}, settingsWriteGeneration: 0, piDispatchRevision: 0,
   client: {eventsPath: () => "/events", goal: async ({signal}) => { assert(signal); goalReads++; if (goalReader) return goalReader({signal}); if (failGoal) throw Error("goal failed"); return {threadId: "thread-1", goal: snapshot}; }},
-  goalView: supported ? {apply: value => observedGoals.push(value)} : null, goalPolicyView: null, piWorkflows: null,
+  goalView: supported ? {apply: value => observedGoals.push(value), capture: () => 0, refreshAccess() {}} : null,
+  goalMounted: supported ? Promise.resolve(() => true) : null, goalIsCurrent: () => true, goalBinding: () => binding,
+  pageReads: {begin: () => ({signal: new AbortController().signal, finish() {}, error: error => error})},
+  document: {hidden: false, getElementById() {}}, goalPolicyView: null, piWorkflows: null, latestThreadPayload: null,
   currentThreadId: "thread-1", threadActive: false, threadStatusBadge: {isVerifiedIdle: () => false},
-  renderThread: value => applied.push(value), refreshActivityForTranscript() {}, scheduleHistoryRepair() {}, updateMessageActions() {}, messageDispatcher: null, checkCodexRecovery() {}, resetCodexRecovery() {}, codexBackend: true,
+  currentActivityDisplay: () => ({active: false}),
+  renderThread: value => applied.push(value), refreshActivityForTranscript() {}, scheduleHistoryRepair() {},
+  updateMessageActions() { stopReadiness.push(vm.runInNewContext("codexGoalReady", context)); },
+  messageDispatcher: null, checkCodexRecovery() {}, resetCodexRecovery() {}, codexBackend: true,
   activityDisplayBinding: () => "binding", updateCodexWork() {},
   pagingHelpersAvailable: true, pagingUnavailable: false, refreshPending() {}, refreshQueue() {}, refreshActivity() {}, loadCollaborationModes() {},
-  Promise, Error};
-  vm.runInNewContext(app.slice(start, end) + "restartConversationSync();", context);
+  Promise, Error, AbortController, AbortSignal};
+  vm.runInNewContext(app.slice(pause, invalidate) + app.slice(start, end) + "restartConversationSync();", context);
   return {read: (signal = new AbortController().signal) => options.read(signal), count: () => goalReads,
     apply: (value, isCurrent = () => true) => options.apply(value, {isCurrent}), applied, observedGoals,
+    notify: status => options.onStateChange({status}), stopReadiness,
+    setBinding: value => { binding = value; },
     setGoal: value => { snapshot = value; }, failThread: () => {failThread = true;}, failGoal: () => {failGoal = true;}};
 }
 
-test("existing sync owns one passive goal read per cycle including goal-only changes", async () => {
+test("existing sync refreshes settled goals including goal-only changes", async () => {
   const f = syncFixture(true);
-  assert.equal((await f.read()).goalObservation.snapshot.goal.status, "active");
+  f.apply(await f.read());
+  await settled();
+  assert.equal(f.observedGoals[0].snapshot.goal.status, "active");
   f.setGoal(goal({status: "paused"}));
-  assert.equal((await f.read()).goalObservation.snapshot.goal.status, "paused");
+  f.apply(await f.read());
+  await settled();
+  assert.equal(f.observedGoals[1].snapshot.goal.status, "paused");
   assert.equal(f.count(), 2);
   const unsupported = syncFixture(false); await unsupported.read(); await unsupported.read();
   assert.equal(unsupported.count(), 0);
@@ -501,9 +523,12 @@ test("hung optional goal reaches its client deadline while healthy transcript ap
   let release, requests = 0;
   const client = createConversationClient({id: "fixture", fetch: () => {requests++; return new Promise(resolve => {release = resolve;});}});
   const f = syncFixture(true, client.goal), reading = f.read();
+  f.apply(await reading);
   await settled();
+  assert.equal(f.applied.length, 1);
+  assert.equal(f.observedGoals.length, 0);
   t.mock.timers.tick(Math.min(refreshPolicy.readDeadlineMs, refreshPolicy.transcriptDeadlineMs / 2));
-  const value = await reading; f.apply(value);
+  await settled();
   assert.equal(f.applied.length, 1); assert.equal(f.applied[0].threadId, "thread-1");
   assert.match(f.observedGoals[0].error.message, /timed out/); assert.equal(requests, 1);
   release({ok: true, json: async () => ({threadId: "thread-1", goal: goal()})}); await settled();
@@ -525,12 +550,173 @@ test("parent cancellation retires the joined goal observation before late transp
 
 test("optional goal failure leaves required transcript semantics intact", async () => {
   const f = syncFixture(true); f.failGoal();
-  const value = await f.read();
-  assert.equal(value.threadId, "thread-1"); assert(value.goalObservation.error);
+  f.apply(await f.read());
+  await settled();
+  assert.equal(f.applied[0].threadId, "thread-1"); assert(f.observedGoals[0].error);
   f.failThread(); await assert.rejects(f.read(), /thread failed/);
 });
 
+test("changed binding cannot reuse a held Codex Goal", async () => {
+  const reads = [];
+  const f = syncFixture(true, ({signal}) => {
+    const pending = Promise.withResolvers();
+    reads.push({signal, pending});
+    return pending.promise;
+  });
+  f.apply(await f.read());
+  await settled();
+  f.setBinding("next binding");
+  f.apply(await f.read());
+  await settled();
+  assert.equal(reads.length, 2);
+  assert.equal(reads[0].signal.aborted, true);
+  reads[0].pending.resolve({threadId: "thread-1", goal: goal({objective: "Old binding"})});
+  await settled();
+  assert.equal(f.observedGoals.length, 0);
+  reads[1].pending.resolve({threadId: "thread-1", goal: goal({objective: "Current binding"})});
+  await settled();
+  assert.equal(f.observedGoals.length, 1);
+  assert.equal(f.observedGoals[0].snapshot.goal.objective, "Current binding");
+});
+
+test("stream recovery cancels a held Codex Goal after accepted History", async () => {
+  const pending = Promise.withResolvers();
+  let reading;
+  const f = syncFixture(true, ({signal}) => { reading = signal; return pending.promise; });
+  f.apply(await f.read());
+  f.notify("connected");
+  await settled();
+  f.notify("syncing");
+  assert.equal(reading.aborted, true);
+  pending.resolve({threadId: "thread-1", goal: goal()});
+  await settled();
+  assert.equal(f.observedGoals.length, 0);
+});
+
+test("withdrawn Codex Goal confirmation refreshes Stop immediately", async () => {
+  const f = syncFixture(true);
+  f.apply(await f.read());
+  f.notify("connected");
+  await settled();
+  assert.equal(f.stopReadiness.at(-1), true);
+  f.notify("syncing");
+  assert.equal(f.stopReadiness.at(-1), false);
+});
+
 const baseURL = process.argv[2]?.startsWith("https://") ? process.argv[2] : null;
+
+test("mounted Codex History publishes while its single Goal read is held", {skip: !baseURL}, async () => {
+  const {chromium, expect} = require("@playwright/test");
+  const browser = await chromium.launch({headless: true, channel: "chromium"});
+  const held = Promise.withResolvers();
+  const activeReply = Promise.withResolvers(), pausedReply = Promise.withResolvers();
+  try {
+    const page = await browser.newPage({ignoreHTTPSErrors: true});
+    await page.addInitScript(() => {
+      window.EventSource = class {
+        constructor() { window.goalFixtureEvents = this; queueMicrotask(() => this.onopen?.()); }
+        addEventListener() {}
+        close() {}
+      };
+    });
+    const requests = [], writes = [];
+    let updated = 0, historyFailed = false, newerGoal = false, goalStatus = "active", statusChange = false;
+    const statusReads = [];
+    await page.route("**/api/sessions/goal-fixture/**", async route => {
+      const request = route.request(), operation = new URL(request.url()).pathname.split("/").at(-1);
+      if (operation === "interrupt") {
+        writes.push(request.method());
+        return route.fulfill({json: {}});
+      }
+      if (operation === "goal" && request.method() !== "GET") writes.push(request.method());
+      if (operation === "page" || operation === "thread") {
+        if (updated) requests.push("history");
+        if (historyFailed) return route.fulfill({status: 503, json: {}});
+        return route.fulfill({json: {threadId: "thread-1", status: "idle", hasOlder: false,
+          entries: [{itemId: "earlier", kind: "userMessage", text: "Earlier row"},
+            ...(updated ? [{itemId: "next", kind: "agentMessage", text: `Updated row ${updated}`}] : [])]}});
+      }
+      if (operation === "goal") {
+        const objective = newerGoal ? "New Goal" : updated ? "First observation" : "Earlier Goal";
+        const status = goalStatus;
+        if (statusChange) {
+          statusReads.push(status);
+          await (status === "active" ? activeReply : pausedReply).promise;
+        } else if (updated) { requests.push("goal"); await held.promise; }
+        return route.fulfill({json: {threadId: "thread-1", goal: goal({objective, status})}}).catch(() => {});
+      }
+      if (operation === "details") return route.fulfill({json: {readyMembers: [], interactive: true,
+        recovery: {state: "idle"}, repositoriesHTML: "", artifactsHTML: ""}});
+      if (operation === "pending" || operation === "queue") return route.fulfill({json: []});
+      return route.continue();
+    });
+    await page.goto(`${baseURL}/goal-fixture/?capable=true&root=true`);
+    const rows = page.locator("#transcript .message"), summary = page.locator("#goal-summary");
+    await expect(rows).toHaveCount(1);
+    await expect(summary).toHaveText("Earlier Goal");
+    const stop = page.locator("#interrupt");
+    await expect(stop).toBeEnabled();
+    await page.locator("#goal-strip").click();
+    const pause = page.locator("#goal-pause");
+    await expect(pause).toBeEnabled();
+    for (let revision = 1; revision <= 3; revision++) {
+      updated = revision;
+      await page.evaluate(() => window.goalFixtureEvents.onmessage());
+      await expect(rows).toHaveCount(2);
+      await expect(rows.last()).toContainText(`Updated row ${updated}`);
+      await expect(summary).toHaveText("Earlier Goal");
+      await expect(stop).toBeEnabled();
+      await expect(pause).toBeEnabled();
+    }
+    newerGoal = true;
+    await page.evaluate(() => window.goalFixtureEvents.onmessage());
+    await expect.poll(() => requests.filter(op => op === "history").length).toBe(4);
+    await expect(rows.last()).toContainText("Updated row 3");
+    assert.deepEqual(requests.slice().sort(), ["goal", "history", "history", "history", "history"]);
+    held.resolve();
+    await expect(summary).toHaveText("New Goal");
+    await expect(stop).toBeEnabled();
+    assert.deepEqual(requests.slice().sort(), ["goal", "goal", "history", "history", "history", "history"]);
+
+    statusChange = true;
+    updated = 4;
+    await page.evaluate(() => window.goalFixtureEvents.onmessage());
+    await expect.poll(() => statusReads.slice()).toEqual(["active"]);
+    await expect(rows.last()).toContainText("Updated row 4");
+    goalStatus = "paused";
+    updated = 5;
+    await page.evaluate(() => window.goalFixtureEvents.onmessage());
+    await expect(rows.last()).toContainText("Updated row 5");
+    activeReply.resolve();
+    await expect.poll(() => statusReads.slice()).toEqual(["active", "paused"]);
+    await expect(stop).toBeDisabled();
+    await expect(pause).toBeDisabled();
+    pausedReply.resolve();
+    await expect(page.locator("#goal-resume")).toBeEnabled();
+    await expect(stop).toBeDisabled();
+
+    await page.keyboard.press("Escape");
+    statusChange = false;
+    goalStatus = "active";
+    updated = 6;
+    await page.evaluate(() => window.goalFixtureEvents.onmessage());
+    await expect(rows.last()).toContainText("Updated row 6");
+    await expect(stop).toBeEnabled();
+    historyFailed = true;
+    await page.evaluate(() => window.goalFixtureEvents.onmessage());
+    await expect(stop).toBeDisabled();
+    const attempted = await stop.evaluate(button => {
+      let received = false;
+      button.addEventListener("click", () => { received = true; }, {once: true});
+      button.disabled = false;
+      button.click();
+      return received;
+    });
+    assert.equal(attempted, true);
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    assert.deepEqual(writes, []);
+  } finally { held.resolve(); activeReply.resolve(); pausedReply.resolve(); await browser.close(); }
+});
 
 test("the Codex composer retires a confirmed Stop when the conversation continues", {skip: !baseURL}, async () => {
   const {chromium, expect} = require("@playwright/test");

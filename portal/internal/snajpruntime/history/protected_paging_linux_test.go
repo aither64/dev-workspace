@@ -1500,6 +1500,16 @@ func fakeProtectedPager(scanner *bufio.Scanner, out *json.Encoder, log *os.File,
 			} else {
 				reply = map[string]any{"type": "coverage_hold", "reason": "unsupported", "rows": []Row{}}
 			}
+		case "paging-earlier-step":
+			if req.Live != 0 || req.Turns != 1 || req.Watermark.Sequence != 40 {
+				return 2
+			}
+			if reads == 1 {
+				reply = pagingTestProgress(session, req, 20, 10)
+			} else {
+				reply, _, _ = pagingTestPage(session, req, 22)
+				reply["type"] = "protected_turns_page"
+			}
 		case "paging-progress":
 			switch {
 			case reads == 1:

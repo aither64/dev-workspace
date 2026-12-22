@@ -59,11 +59,13 @@
 let
   previousPrimary = if portalServing == null then null else portalServing.previousPrimaryPackage or null;
   servingReader = if portalServing == null then null else portalServing.historyReader or null;
-  retainedReaderProof = {
-    revision = "6e5946ded608756dd15f6cd114fc1e569aeeca00";
-    sha256 = "c070fab4a9904b983710f2832f376f86fdc83619d77f8ed355aae2b6c14a517b";
+  earlierHistoryReaderRevision = "f4ccd57b02be9dc3ad5b6922cca285ad2f103557";
+  retainedReaderProofs = {
+    "6e5946ded608756dd15f6cd114fc1e569aeeca00" = "c070fab4a9904b983710f2832f376f86fdc83619d77f8ed355aae2b6c14a517b";
+    "${earlierHistoryReaderRevision}" = "af621540625233207250a604f2f0ae661ba6b45bd9048ab1e0757737e76aec07";
   };
-  qualifiedRetainedReader = servingReader != null && servingReader.revision == retainedReaderProof.revision;
+  retainedReaderSHA256 = if servingReader == null then null else retainedReaderProofs.${servingReader.revision} or null;
+  qualifiedRetainedReader = retainedReaderSHA256 != null;
   primaryPackage = if portalServing == null then null else portalServing.primaryPackage or null;
   primaryServingReader = if portalServing == null then null else portalServing.primaryHistoryReader or null;
   newPrimaryWriterRevision = "a3b672cd62b73af1f699eda0de2512473da174ed";
@@ -117,6 +119,7 @@ let
         && toString previousPrimary != toString portalServing.runtimePackage
       ))
       && (!qualifiedRetainedReader || (!ownWriter && (reader.nativePlain or false) == true))
+      && (!(reader.earlier or false) || (reader.revision == earlierHistoryReaderRevision && (reader.readSteps or false)))
       && (!newPrimaryOwnWriter || (
         previousPrimary != null && reader.revision == originalPrimaryReaderProof.revision
       ))
@@ -134,10 +137,11 @@ let
       ))
       && (reader == null || (
         (builtins.attrNames reader == [ "package" "revision" ]
-          || (builtins.attrNames (builtins.removeAttrs reader (lib.optionals qualifiedRetainedReader [ "readSteps" "sessionTiming" ]))
+          || (builtins.attrNames (builtins.removeAttrs reader (lib.optionals qualifiedRetainedReader [ "readSteps" "sessionTiming" "earlier" ]))
               == [ "nativePlain" "package" "revision" ]
             && reader.nativePlain == true && paired != null && (primary != null || previousPrimary != null)
-            && builtins.isBool (reader.readSteps or false) && builtins.isBool (reader.sessionTiming or false)))
+            && builtins.isBool (reader.readSteps or false) && builtins.isBool (reader.sessionTiming or false)
+            && builtins.isBool (reader.earlier or false)))
         && lib.isDerivation reader.package
         && builtins.match "[0-9a-f]{40}" reader.revision != null
         && (reader.package.sourceRevision or null) == reader.revision
@@ -720,11 +724,13 @@ buildGoModule ({
       "fce8cadf93f0a74239ece1b052fae2e66fbee8b4"
     ]) "-X main.portalServingGoalFieldReader=${servingReader.package}/bin/snajpagent"
   ) ++ lib.optionals qualifiedRetainedReader (
-    [ "-X main.portalServingRetainedReaderSHA256=${retainedReaderProof.sha256}" ]
+    [ "-X main.portalServingRetainedReaderSHA256=${retainedReaderSHA256}" ]
     ++ lib.optional (servingReader.readSteps or false)
       "-X main.portalServingReadStepsReader=${servingReader.package}/bin/snajpagent"
     ++ lib.optional (servingReader.sessionTiming or false)
       "-X main.portalServingSessionTimingReader=${servingReader.package}/bin/snajpagent"
+    ++ lib.optional (servingReader.earlier or false)
+      "-X main.portalServingEarlierReader=${servingReader.package}/bin/snajpagent"
   ) ++ lib.optionals (primaryServingReader != null) (
     [
       "-X main.portalServingPrimaryReader=${primaryServingReader.package}/bin/snajpagent"
@@ -1343,7 +1349,7 @@ buildGoModule ({
         fi
       ''}
       ${lib.optionalString qualifiedRetainedReader ''
-        printf '%s  %s\n' '${retainedReaderProof.sha256}' '${servingReader.package}/bin/snajpagent' | \
+        printf '%s  %s\n' '${retainedReaderSHA256}' '${servingReader.package}/bin/snajpagent' | \
           ${coreutils}/bin/sha256sum --check
       ''}
       ${lib.optionalString newPrimaryOwnWriter ''

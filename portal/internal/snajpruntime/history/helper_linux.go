@@ -73,6 +73,8 @@ type helperMember struct {
 	display, room         bool
 	objective             bool
 	forkTransfer          bool
+	earlier               bool
+	earlierPage           bool
 }
 
 type helperKey struct {
@@ -124,6 +126,7 @@ type helperSource struct {
 	timerDue       bool
 	readSteps      bool
 	goalRead       goalReadIdentity
+	earlierRead    earlierReadIdentity
 	admissionOrder uint64
 	slot           *helperSlot // protected by pool.mu, pinned once used
 	closed         bool        // protected by pool.mu
@@ -455,6 +458,9 @@ func (source *helperSource) readyChild(ctx context.Context, slot *helperSlot) er
 		return err
 	}
 	slot.child = child
+	if source.member.earlier {
+		return child.readyEarlier(source.key.ref.NativeID)
+	}
 	if source.member.display {
 		return child.readyPublicDisplay(source.startup, source.key.ref.NativeID, source.timerDue, source.readSteps)
 	}

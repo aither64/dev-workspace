@@ -218,6 +218,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
   const passiveActivity = scenario.endsWith("-passive-activity");
   const passiveRetry = scenario.endsWith("-passive-retry");
   const historyDenial = scenario.endsWith("-history-denial");
+  const earlierHistory = scenario === "durable-composer-earlier-history";
   const url = `${baseURL}/${slug}/`;
   const scope = "e".repeat(64), inboxScope = "2".repeat(64), selection = "1".repeat(64);
   const threadId = "a".repeat(32), turnId = "b".repeat(32);
@@ -228,6 +229,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
     itemId: `${turnId}/${index}`, kind: "agentMessage", text: `History row ${index}`,
   });
   const committed = new Map(), posts = [], lookups = [], drops = [], legacy = [];
+  const goalWrites = [];
   const lookupPages = [], postPages = [];
   const newestReads = [], observedSent = Promise.withResolvers();
   const collectionReads = [];
@@ -236,6 +238,7 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
   const first = Promise.withResolvers(), second = Promise.withResolvers();
   let history = Promise.withResolvers(), working = false, lost = false;
   let historyStatus = 200;
+  let earlier = false;
   let canEnqueue = true, sendRights = true;
   let reloadAdmissionHeld = true;
   let currentSelection = selection, selectionProbe = false, refusalVisible = false;
@@ -292,12 +295,27 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
       return route.fulfill({json: {members: [{address: "implementer0",
         snapshot: {threadId: memberScope, currentState: "idle", observedAtMs: Date.now()}}]}});
     });
-    await context.route("**/thread/page", async route => {
+    await context.route(earlierHistory ? "**/thread/page*" : "**/thread/page", async route => {
       if (foreground) newestReads.push(Date.now());
       const status = historyStatus;
       await history.promise;
+      if (earlierHistory) {
+        assert.equal(route.request().headers()["x-workspace-history-accept"], "earlier-v1");
+      }
       if (status !== 200) return route.fulfill({status, headers: status === 503 ? {"X-Workspace-History-Retry": "1"} : {},
         json: {code: "fixture_history_unavailable"}});
+      if (earlier) {
+        const cursor = new URL(route.request().url()).searchParams.get("cursor");
+        assert.ok(!cursor || cursor === "prefix-older");
+        const seq = cursor ? 2 : 3, turn = (cursor ? "d" : "c").repeat(32);
+        const rows = [
+          {itemId: `event/${seq}/input_received`, kind: "userMessage", text: cursor ? "Past prompt [masked]" : "Earlier prompt [masked]"},
+          {itemId: `${turn}/0`, kind: "agentMessage", text: cursor ? "Past answer [masked]" : "Earlier answer [masked]"},
+        ].map(row => ({...row, turnId: turn, turnStatus: "completed"}));
+        return route.fulfill({headers: {"X-Workspace-History-Projection": "earlier-v1",
+          "X-Workspace-History-Earlier-Bound": "7".repeat(64)}, json: {threadId, entries: rows, status: "unknown",
+          hasOlder: !cursor, olderCursor: cursor ? null : "prefix-older", metadataPending: false}});
+      }
       return route.fulfill({headers: {"X-Workspace-History-Projection": "public-v1",
         ...(ordinarySend ? {"X-Workspace-Ordinary-Send": "1"} : {}),
         ...(!working ? {"X-Workspace-Send-Frontier": selection} : {})}, json: {
@@ -314,6 +332,19 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
     });
     await context.route("**/queue", route => route.fulfill({json: passiveActivity && working ?
       [{id: "9".repeat(64), text: "Native queue fixture", editable: false}] : []}));
+    if (earlierHistory) await context.route("**/goal?*", route => {
+      const request = route.request(), params = new URL(request.url()).searchParams;
+      assert.equal(request.headers()["x-workspace-conversation-scope"], scope);
+      if (request.method() !== "GET") {
+        goalWrites.push(request.method());
+        return route.fulfill({status: 403, json: {}});
+      }
+      if (params.has("field")) return route.fulfill({status: 503, json: {code: "goal_unavailable"}});
+      const goals = [1, 2].map(value => ({id: String(value).padStart(32, "0"), status: "blocked", revision: "1",
+        locked: false, turns: "0", parent: null, replacedBy: null,
+        accounting: {tokenBudget: null, tokensUsed: String(value), activeMs: "0"}}));
+      return route.fulfill({json: {scope: "fixture-goals", goals, next: null}});
+    });
     await context.route(`**/uploads/s-${slug}`, route => {
       assert.equal(route.request().method(), "GET");
       assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
@@ -465,6 +496,72 @@ async function checkProtectedDurableComposer(browser, baseURL, slug, scenario) {
     await page.locator('[data-session-tab="codex"]').click();
   };
   let acceptedWinnerID = "";
+  if (earlierHistory) {
+    first.resolve(); second.resolve(); history.resolve();
+    checkFailure = false;
+    const target = await mount();
+    try {
+      const {page, draft, send, receipts} = target;
+      const users = page.locator("#transcript .message.user .message-text");
+      const banner = page.getByRole("status").filter({hasText: "Only earlier messages are shown."});
+      await expect(users).toHaveText([message]);
+      await draft.fill("Existing independent delivery");
+      await expect(send).toBeEnabled();
+      await send.click();
+      await expect(receipts.filter({hasText: "Existing independent delivery"})).toHaveAttribute("data-receipt-state", "queued");
+      await expect.poll(() => posts.length).toBe(1);
+      const id = posts[0].clientUserMessageId;
+      await draft.fill("Keep the next draft");
+      earlier = true;
+      await returnToConversation(page);
+      await expect(users).toHaveText(["Earlier prompt [masked]"]);
+      await expect(banner).toHaveText("Only earlier messages are shown. The portal couldn’t verify the newer messages.");
+      await expect(send).toBeDisabled();
+      await page.getByRole("button", {name: "Goals", exact: true}).click();
+      const goals = page.getByRole("dialog", {name: "Goals"});
+      await expect(goals.locator(".codex-goal-entry")).toHaveCount(2);
+      for (const row of await goals.locator(".codex-goal-entry").all()) {
+        await expect(row.getByRole("button", {name: "Resume"})).toBeEnabled();
+      }
+      await expect(goals.getByText("Blocked", {exact: true})).toHaveCount(2);
+      await goals.getByRole("button", {name: "Close", exact: true}).click();
+      assert.deepEqual(goalWrites, []);
+      const delivery = receipts.filter({hasText: "Existing independent delivery"});
+      await expect(delivery.getByRole("button", {name: "Drop message"})).toBeDisabled();
+      await send.dispatchEvent("click");
+      await delivery.getByRole("button", {name: "Drop message"}).dispatchEvent("click");
+      await page.getByRole("button", {name: "Load older"}).click();
+      await expect(users).toHaveText(["Past prompt [masked]", "Earlier prompt [masked]"]);
+      await expect(banner).toBeVisible();
+      await expect(draft).toHaveValue("Keep the next draft");
+      const receipt = committed.get(id);
+      committed.set(id, {...receipt, state: "sent", receipt: {eventKind: "input_received", eventSequence: 60, turnId}});
+      await expect.poll(() => lookups.includes(id)).toBe(true);
+      await expect(delivery).toContainText("Accepted");
+      assert.equal(posts.length, 1);
+      assert.deepEqual(drops, []);
+      assert.deepEqual(legacy, []);
+      await page.locator('[data-session-tab="settings"]').click();
+      history = Promise.withResolvers();
+      await page.locator('[data-session-tab="codex"]').click();
+      await expect(users).toHaveCount(0);
+      await expect(banner).toBeHidden();
+      await expect(send).toBeDisabled();
+      earlier = false;
+      history.resolve();
+      await expect(users).toHaveText([message]);
+      await expect(send).toBeEnabled();
+      await expect(draft).toHaveValue("Keep the next draft");
+      await send.click();
+      await expect.poll(() => posts.length).toBe(2);
+      assert.equal(posts[1].message, "Keep the next draft");
+      assert.notEqual(posts[1].clientUserMessageId, id);
+      assert.deepEqual(drops, []);
+      assert.deepEqual(legacy, []);
+      console.log("Mounted earlier-only History preserves independent delivery and draft, with one new Send after recovery");
+    } finally { await target.context.close(); }
+    return;
+  }
   const bodyMessage = id => posts.find(body => body.clientUserMessageId === id)?.message;
   const clearComposerRace = async (target, delivery) => {
     await expect.poll(() => composerRaces.at(-1)?.delivery).toBe(delivery);
@@ -5515,7 +5612,12 @@ async function checkProtectedReadSteps(page, baseURL, slug) {
   assert.deepEqual(errors, []);
 }
 
-async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold = false, memberReturn = false) {
+async function checkProtectedTabRetention(page, baseURL, slug, scenario) {
+  const memberReturn = scenario === "tabs-member-return-hold";
+  const coldHistoryHold = scenario === "tabs-history-hold" || memberReturn;
+  const seatReturn = scenario === "tabs-seat-return";
+  const earlierHold = scenario === "tabs-earlier-history-hold";
+  let earlier = false;
   const turn = "1".repeat(32), threadId = "2".repeat(32), frontier = "f".repeat(64);
   const scope = "e".repeat(64), teamScope = "b".repeat(64), generation = "c".repeat(32);
   const entries = Array.from({length: 55}, (_, index) => ({
@@ -5524,31 +5626,58 @@ async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold =
   }));
   const history = {threadId, entries, status: "idle", hasOlder: false, olderCursor: null};
   const errors = [], irc = [];
+  const arrivals = [];
+  if (seatReturn) page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith("/thread/page")) arrivals.push("history");
+    if (path.endsWith("/activity") || path.endsWith("/queue")) arrivals.push("enrichment");
+  });
   let reads = 0, sessionReads = 0, roomSequence = 40, roomMode = "", deny = false, sessionMode = "rows", pending;
   let historyHeld = coldHistoryHold;
   let roomRaces = 0, genericRoomRefusals = 0, authorizationLost = false, wrongRoomBoundary = false;
   let afterRoomRace, holdRoomRead;
-  let leadLanding = "", landingReads = 0;
+  let leadLanding = "", landingReads = 0, memberReads = 0, pendingMember, pendingQueue;
+  const memberOlder = [];
+  let memberCursor = null, memberAppend = false, memberTail = false;
   page.setDefaultTimeout(5000);
   await page.clock.install();
   page.on("pageerror", error => errors.push(error.message));
-  await page.route("**/thread/page", async route => {
+  await page.route(earlierHold ? "**/thread/page*" : "**/thread/page", async route => {
     assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
     ++reads;
+    if (earlierHold) {
+      assert.equal(route.request().headers()["x-workspace-history-accept"], "earlier-v1");
+      const cursor = new URL(route.request().url()).searchParams.get("cursor");
+      if (cursor) {
+        assert.equal(cursor, "earlier-room-control");
+        earlier = false;
+        historyHeld = true;
+      }
+    }
     const held = pending;
     if (held) await held.promise;
     await route.fulfill(deny ? {status: 403, json: {error: "Denied"}} :
       historyHeld ? {status: 503, json: {error: "Unavailable"}} :
-      {json: history, headers: {"X-Workspace-Send-Frontier": frontier}}).catch(() => {});
+      earlier ? {json: {...history, entries: [{...entries[0], text: "Earlier masked message"}], status: "unknown", hasOlder: true,
+        olderCursor: "earlier-room-control"}, headers: {"X-Workspace-History-Projection": "earlier-v1",
+        "X-Workspace-History-Earlier-Bound": "7".repeat(64)}} :
+      {json: history, headers: {"X-Workspace-Send-Frontier": frontier,
+        ...(earlierHold ? {"X-Workspace-History-Projection": "strict-v1"} : {})}}).catch(() => {});
   });
   await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
-  await page.route("**/queue", route => route.fulfill({json: []}));
-  if (memberReturn) {
+  await page.route("**/queue", async route => {
+    if (pendingQueue) await pendingQueue.promise;
+    return route.fulfill({json: seatReturn ?
+      [{id: "c".repeat(64), text: "Lead queue item", editable: true}] : []}).catch(() => {});
+  });
+  if (memberReturn || seatReturn || earlierHold) {
     const memberScope = "a".repeat(64), owner = "b".repeat(64);
     await page.route(url => url.pathname === `/${slug}/`, async route => {
       if (route.request().isNavigationRequest()) return route.continue();
       assert.equal(route.request().method(), "GET");
-      assert.equal(new URL(route.request().url()).search, "");
+      const search = new URL(route.request().url()).search;
+      if (seatReturn && search === "?member=implementer0") return route.continue();
+      assert.equal(search, "");
       landingReads++;
       if (leadLanding === "denied") return route.fulfill({status: 404, json: {}});
       const response = await route.fetch();
@@ -5556,13 +5685,33 @@ async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold =
       const binding = `name="protected-conversation-binding" content="${owner}" data-scope="${scope}"`;
       assert.ok(source.includes(binding), "fresh landing has the actual continuity and current lead scope");
       await route.fulfill({response, body: leadLanding === "crossed" ?
-        source.replace(binding, binding.replace(owner, "9".repeat(64))) : source});
+        source.replace(binding, binding.replace(owner, "9".repeat(64))) :
+        leadLanding === "roster" ? source.replace(/data-protected-roster="[^"]+"/, 'data-protected-roster="changed"') : source});
     });
-    await page.route("**/team-thread?member=implementer0", route => {
+    await page.route("**/team-thread?member=implementer0**", async route => {
       assert.equal(route.request().headers()["x-workspace-conversation-scope"], memberScope);
+      const cursor = new URL(route.request().url()).searchParams.get("cursor");
+      if (cursor) {
+        assert.equal(cursor, memberCursor);
+        memberOlder.push(cursor);
+        if (cursor === "reading-expired") {
+          memberCursor = null;
+          return route.fulfill({status: 409, json: {code: "transcript_cursor_expired"}});
+        }
+        return route.fulfill({response: await route.fetch({url: `${baseURL}/fixture/seat-reading?cursor=${cursor}`})});
+      }
+      const request = pendingMember;
+      memberReads++;
+      const status = await request?.promise;
+      if (status) return route.fulfill({status, json: {}}).catch(() => {});
+      if (memberTail) return route.fulfill({response: await route.fetch({url: `${baseURL}/fixture/seat-reading?cursor=reading-over`})});
+      const selected = seatReturn ? entries.map((entry, index) => ({...entry, text: `Member message ${index}`})) :
+        entries.slice(0, 1);
+      if (memberAppend) selected.push({...selected.at(-1), itemId: `${turn}/55`, text: "Fresh member append"});
       return route.fulfill({json: {member: "implementer0", transcript: {
-        ...history, threadId: memberScope, status: "unknown", entries: entries.slice(0, 1),
-      }}});
+          ...history, threadId: memberScope, status: "unknown", entries: selected,
+          hasOlder: memberCursor !== null, olderCursor: memberCursor,
+      }}}).catch(() => {});
     });
     await page.route("**/team-stats?member=implementer0", route => route.fulfill({json: {
       threadId: memberScope, currentState: "idle", observedAtMs: Date.now(),
@@ -5648,6 +5797,408 @@ async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold =
     await page.clock.fastForward(300);
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
   };
+  if (seatReturn) {
+    const picker = page.locator("#codex-member"), log = page.locator("#transcript-entries");
+    const transcript = page.locator("#transcript");
+    const queued = page.getByText("Lead queue item", {exact: true});
+    const lead = page.getByText("Synthetic message 4", {exact: true});
+    const peer = page.getByText("Member message 4", {exact: true});
+    const readCount = () => ({lead: reads, member: memberReads, landing: landingReads});
+    const sends = [];
+    page.on("request", request => {
+      if (request.method() === "POST" && request.url().endsWith("/message")) sends.push(request);
+    });
+    await expect(lead).toBeVisible();
+    await expect(queued).toBeVisible();
+    await filter("All").click();
+    await expect(lead).toBeVisible();
+    const anchor = () => transcript.evaluate(element => {
+      const top = element.getBoundingClientRect().top;
+      const row = [...element.querySelectorAll(".message")].find(node => node.getBoundingClientRect().bottom > top);
+      return row && {key: row.dataset.transcriptEntryKey, offset: Math.round(row.getBoundingClientRect().top - top)};
+    });
+    await transcript.evaluate(element => {
+      element.dispatchEvent(new WheelEvent("wheel", {deltaY: -120, bubbles: true}));
+      element.scrollTop = 90;
+      element.dispatchEvent(new Event("scroll"));
+    });
+    const leadAnchor = await anchor();
+    assert(leadAnchor?.key);
+    await draft.fill("Keep the lead draft across the seat switch");
+    pendingMember = Promise.withResolvers();
+    const before = readCount();
+    await picker.selectOption("implementer0");
+    await expect.poll(() => memberReads).toBe(before.member + 1);
+    await expect(rows).toHaveCount(0);
+    pendingMember.resolve();
+    await expect(peer).toBeVisible();
+    await expect(lead).toHaveCount(0);
+    await expect(queued).toHaveCount(0);
+
+    pending = Promise.withResolvers();
+    pendingQueue = Promise.withResolvers();
+    await page.evaluate(anchorKey => {
+      window.fixtureFirstSeatFrame = new Promise(resolve => {
+        const sample = () => {
+          if (new URLSearchParams(location.search).has("member")) return requestAnimationFrame(sample);
+          const log = document.getElementById("transcript-entries");
+          const anchor = log.querySelector(`[data-transcript-entry-key="${CSS.escape(anchorKey)}"]`);
+          resolve({hasAnchor: Boolean(anchor), text: log.textContent, inert: log.inert});
+        };
+        requestAnimationFrame(sample);
+      });
+    }, leadAnchor.key);
+    await picker.selectOption("lead");
+    const firstSeatFrame = await page.evaluate(() => window.fixtureFirstSeatFrame);
+    assert.equal(firstSeatFrame.hasAnchor, true, "the first lead frame includes its retained reading row");
+    assert.doesNotMatch(firstSeatFrame.text, /Member message|Loading conversation/);
+    assert.equal(firstSeatFrame.inert, true);
+    await expect.poll(readCount).toEqual({lead: before.lead + 1, member: before.member + 1,
+      landing: before.landing + 1});
+    await expect(lead).toBeVisible();
+    await expect(peer).toHaveCount(0);
+    await expect(log).toHaveAttribute("inert", "");
+    await expect(queued).toBeVisible();
+    await expect(queued.locator("xpath=ancestor::li")).toHaveAttribute("inert", "");
+    await expect(filter("All")).toHaveAttribute("aria-selected", "true");
+    await expect.poll(anchor).toEqual(leadAnchor);
+    await expect(draft).toHaveValue("Keep the lead draft across the seat switch");
+    await expect(send).toBeDisabled();
+
+    pendingMember = Promise.withResolvers();
+    await picker.selectOption("implementer0");
+    await expect.poll(() => memberReads).toBe(before.member + 2);
+    await expect(peer).toBeVisible();
+    await expect(lead).toHaveCount(0);
+    await expect(log).toHaveAttribute("inert", "");
+    pending.resolve();
+    pendingQueue.resolve();
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    await expect(peer).toBeVisible();
+    await expect(lead).toHaveCount(0);
+    pendingMember.resolve(403);
+    await expect(rows).toHaveCount(0);
+
+    await picker.selectOption("lead");
+    await expect(lead).toBeVisible();
+    pendingMember = Promise.withResolvers();
+    await picker.selectOption("implementer0");
+    await expect.poll(() => memberReads).toBe(before.member + 3);
+    await expect(rows).toHaveCount(0);
+    pendingMember.resolve();
+    await expect(peer).toBeVisible();
+    leadLanding = "roster";
+    pending = Promise.withResolvers();
+    const beforeRoster = readCount();
+    await picker.selectOption("lead");
+    await expect.poll(readCount).toEqual({lead: beforeRoster.lead + 1, member: beforeRoster.member,
+      landing: beforeRoster.landing + 1});
+    await expect(lead).toHaveCount(0);
+    pending.resolve();
+    await expect(lead).toBeVisible();
+    await expect(filter("All")).toHaveAttribute("aria-selected", "true");
+
+    leadLanding = "same";
+    await picker.selectOption("implementer0");
+    await expect(peer).toBeVisible();
+    roomSequence += 5;
+    historyHeld = true;
+    const roomStart = irc.length;
+    const landingStart = landingReads;
+    await roomRead(0, () => picker.selectOption("lead"));
+    await expect(roomMessages.last()).toContainText(`Shared content ${roomSequence}`);
+    await expect(lead).toBeVisible();
+    await expect(log).toHaveAttribute("inert", "");
+    await expect(send).toBeDisabled();
+    assert.equal(landingReads, landingStart + 1);
+    assert.deepEqual(irc.slice(roomStart).slice(-2).map(input => input.action), ["irc-status", "irc-read"]);
+
+    leadLanding = "roster";
+    historyHeld = false;
+    const changedRoomStart = irc.length;
+    const refreshed = page.waitForResponse(item => item.url().endsWith("/thread/page") && item.ok());
+    await refreshRoom();
+    await refreshed;
+    await expect(log).not.toHaveAttribute("inert", "");
+    await expect(lead).toBeVisible();
+    await expect(roomMessages).toHaveCount(0);
+    assert.equal(irc.length, changedRoomStart, "changed roster must not reread against the old Room binding");
+
+    await picker.selectOption("implementer0");
+    await expect(peer).toBeVisible();
+    leadLanding = "same";
+    historyHeld = true;
+    const heldRoom = holdRoomRead = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
+    const sameRoomStart = irc.length;
+    const roomReply = roomRead(0, () => picker.selectOption("lead"));
+    await heldRoom.ready.promise;
+    const retry = page.waitForResponse(item => item.url().endsWith("/thread/page") && item.status() === 503);
+    await refreshRoom();
+    await retry;
+    await expect(log).toHaveAttribute("inert", "");
+    heldRoom.release.resolve();
+    await roomReply;
+    await expect(roomMessages.last()).toContainText(`Shared content ${roomSequence}`);
+    assert.deepEqual(irc.slice(sameRoomStart).map(input => input.action), ["irc-status", "irc-read"]);
+
+    await picker.selectOption("implementer0");
+    await expect(peer).toBeVisible();
+    authorizationLost = true;
+    await roomResponse(0, 403, () => picker.selectOption("lead"));
+    await expect(roomMessages).toHaveCount(0);
+    await expect(sourceNotice).toHaveText("The team room is unavailable.");
+    await expect(lead).toBeVisible();
+    await expect(log).toHaveAttribute("inert", "");
+    await expect(send).toBeDisabled();
+    assert.equal(arrivals[0], "history");
+
+    historyHeld = authorizationLost = false;
+    pendingMember = undefined;
+    const older = page.locator("#load-older");
+    const earlierRows = log.locator(`[data-transcript-entry-key*="${"6".repeat(32)}/"]`);
+    const moveReadingRow = async row => {
+      const target = await row.evaluate(element => {
+        const row = element.closest("[data-transcript-entry-key]");
+        const viewport = document.getElementById("transcript");
+        viewport.dispatchEvent(new WheelEvent("wheel", {bubbles: true, deltaY: -120}));
+        viewport.scrollTop += row.getBoundingClientRect().top - viewport.getBoundingClientRect().top + 17;
+        viewport.dispatchEvent(new Event("scroll"));
+        return row.dataset.transcriptEntryKey;
+      });
+      await expect.poll(async () => (await anchor())?.key).toBe(target);
+      return anchor();
+    };
+    for (const [variant, count] of [["crowd", 11], ["under", 1], ["over", 1], ["neighbor", 2]]) {
+      memberCursor = `reading-${variant}`;
+      await picker.selectOption("implementer0");
+      await expect(peer).toBeVisible();
+      await filter("Messages").click();
+      await older.click();
+      await expect(earlierRows).toHaveCount(count);
+      const rendered = await earlierRows.evaluateAll(rows => rows.reduce(({elements, markup}, row) =>
+        ({elements: elements + 1 + row.querySelectorAll("*").length, markup: markup + row.outerHTML.length}),
+      {elements: 0, markup: 0}));
+      assert.equal(rendered.elements > 4096, variant !== "under");
+      assert(rendered.markup < 512 * 1024);
+      const reading = await moveReadingRow(variant === "neighbor" ? earlierRows.first() : earlierRows.last());
+      const originalReading = await earlierRows.last().elementHandle();
+      await picker.selectOption("lead");
+      await expect(lead).toBeVisible();
+      pendingMember = Promise.withResolvers();
+      const beforeReturn = memberReads, beforeOlder = memberOlder.length;
+      await page.evaluate(() => {
+        window.fixtureMemberFirstFrame = new Promise(resolve => {
+          const sample = () => {
+            if (!new URLSearchParams(location.search).has("member")) return requestAnimationFrame(sample);
+            const viewport = document.getElementById("transcript");
+            const top = viewport.getBoundingClientRect().top;
+            const row = [...viewport.querySelectorAll(".message")].find(node => node.getBoundingClientRect().bottom > top);
+            resolve(row ? {key: row.dataset.transcriptEntryKey, offset: Math.round(row.getBoundingClientRect().top - top)} : null);
+          };
+          requestAnimationFrame(sample);
+        });
+      });
+      await picker.selectOption("implementer0");
+      const firstFrame = await page.evaluate(() => window.fixtureMemberFirstFrame);
+      await expect.poll(() => memberReads).toBe(beforeReturn + 1);
+      assert.deepEqual(firstFrame, reading, "the first retained member frame keeps its reading row and offset");
+      await expect.poll(anchor).toEqual(reading);
+      assert(await originalReading.evaluate(row => row.isConnected));
+      await expect(log).toHaveAttribute("inert", "");
+      await expect(lead).toHaveCount(0);
+      await expect(queued).toHaveCount(0);
+      await expect(send).toBeDisabled();
+      assert.equal(memberOlder.length, beforeOlder);
+      const parked = await log.evaluate(list => ({
+        nodes: list.children.length, elements: list.querySelectorAll("*").length,
+        markup: [...list.children].reduce((size, node) => size + node.outerHTML.length, 0),
+      }));
+      if (variant === "over" || variant === "neighbor") assert.deepEqual(parked, {nodes: count, ...rendered});
+      else assert(parked.nodes <= 100 && parked.elements <= 4096 && parked.markup <= 512 * 1024);
+      console.log("Mounted member Older reading placement", {variant, rendered, parked, offset: firstFrame?.offset ?? null});
+      if (variant === "crowd") {
+        const unavailable = page.waitForResponse(item => item.url().includes("/team-thread?") && item.status() === 503);
+        pendingMember.resolve(503);
+        await unavailable;
+        await expect.poll(anchor).toEqual(reading);
+        pendingMember = undefined;
+        memberAppend = true;
+        await refreshRoom();
+        await expect(page.getByText("Fresh member append", {exact: true})).toHaveCount(1);
+        await expect(earlierRows).toHaveCount(0);
+        assert.equal(memberOlder.length, beforeOlder);
+      } else if (variant !== "over") {
+        pendingMember.resolve();
+        await expect(peer).toBeVisible();
+        await expect(earlierRows).toHaveCount(0);
+      } else {
+        await picker.selectOption("lead");
+        await expect(lead).toBeVisible();
+        await expect(draft).toHaveValue("Keep the lead draft across the seat switch");
+        pendingMember.resolve();
+        pendingMember = Promise.withResolvers();
+        const beforeRepark = memberReads;
+        await picker.selectOption("implementer0");
+        await expect.poll(() => memberReads).toBe(beforeRepark + 1);
+        await expect.poll(anchor).toEqual(reading);
+        await expect(rows).toHaveCount(1);
+        assert(await originalReading.evaluate(row => row.isConnected));
+        await expect(log).toHaveAttribute("inert", "");
+        assert.equal(memberOlder.length, beforeOlder);
+        pendingMember.resolve(403);
+        await expect(rows).toHaveCount(0);
+      }
+      await originalReading.dispose();
+      pendingMember = undefined;
+      await picker.selectOption("lead");
+      await expect(lead).toBeVisible();
+    }
+    memberCursor = "reading-expired";
+    await picker.selectOption("implementer0");
+    await expect(peer).toBeVisible();
+    const beforeExpiry = await moveReadingRow(peer);
+    const expiry = page.waitForResponse(item => item.url().includes("cursor=reading-expired") && item.status() === 409);
+    await older.click();
+    await expiry;
+    await expect(older).toBeHidden();
+    await expect(peer).toBeVisible();
+    await expect.poll(anchor).toEqual(beforeExpiry);
+    assert.deepEqual(memberOlder, ["reading-crowd", "reading-under", "reading-over", "reading-neighbor", "reading-expired"]);
+    memberTail = true;
+    await refreshRoom();
+    await expect(earlierRows).toHaveCount(1);
+    const tail = await earlierRows.first().elementHandle();
+    await transcript.evaluate(element => {
+      element.dispatchEvent(new WheelEvent("wheel", {bubbles: true, deltaY: -120}));
+      element.scrollTop = 0;
+      element.dispatchEvent(new Event("scroll"));
+      element.dispatchEvent(new WheelEvent("wheel", {bubbles: true, deltaY: 120}));
+      element.scrollTop = element.scrollHeight;
+      element.dispatchEvent(new Event("scroll"));
+    });
+    await picker.selectOption("lead");
+    await expect(lead).toBeVisible();
+    pendingMember = Promise.withResolvers();
+    const beforeTailRead = memberReads;
+    await picker.selectOption("implementer0");
+    await expect.poll(() => memberReads).toBe(beforeTailRead + 1);
+    await expect(rows).toHaveCount(1);
+    assert(await tail.evaluate(row => row.isConnected));
+    await expect.poll(() => transcript.evaluate(element =>
+      Math.round(element.scrollHeight - element.scrollTop - element.clientHeight))).toBe(0);
+    await expect(log).toHaveAttribute("inert", "");
+    await expect(send).toBeDisabled();
+    pendingMember.resolve(403);
+    await expect(rows).toHaveCount(0);
+    await tail.dispose();
+
+    // A crossed lead landing invalidates the shared mount even though the
+    // next addressed member read can still establish its own authority.
+    memberTail = false;
+    pendingMember = undefined;
+    await picker.selectOption("lead");
+    await expect(lead).toBeVisible();
+    await expect(draft).toHaveValue("Keep the lead draft across the seat switch");
+    await picker.selectOption("implementer0");
+    await expect(peer).toBeVisible();
+    leadLanding = "crossed";
+    pending = Promise.withResolvers();
+    const beforeCrossed = readCount();
+    await picker.selectOption("lead");
+    await expect.poll(readCount).toEqual({lead: beforeCrossed.lead + 1, member: beforeCrossed.member,
+      landing: beforeCrossed.landing + 1});
+    await expect(rows).toHaveCount(0);
+    pendingMember = Promise.withResolvers();
+    await picker.selectOption("implementer0");
+    const crossedFrame = await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() =>
+      resolve(document.querySelectorAll("#transcript-entries .message").length))));
+    assert.equal(crossedFrame, 0, "a rejected shared landing must evict the other seat's parked rows");
+    await expect.poll(() => memberReads).toBe(beforeCrossed.member + 1);
+    await expect(rows).toHaveCount(0);
+    await expect(send).toBeDisabled();
+    pending.resolve();
+    pendingMember.resolve();
+    await expect(peer).toBeVisible();
+    assert.deepEqual(memberOlder, ["reading-crowd", "reading-under", "reading-over", "reading-neighbor", "reading-expired"]);
+    assert.deepEqual(sends, []);
+    assert.deepEqual(errors, []);
+    console.log("Mounted one-read seat return, crossed late History and denial eviction passed");
+    return;
+  }
+  if (earlierHold) {
+    const picker = page.locator("#codex-member");
+    const transcript = page.locator("#transcript");
+    const position = () => page.evaluate(() => history.state?.conversationReadingPosition ?? null);
+    const older = page.locator("#load-older");
+    const prefix = rows.filter({hasText: "Earlier masked message"});
+    const sends = [];
+    page.on("request", request => {
+      if (request.method() === "POST" && request.url().endsWith("/message")) sends.push(request);
+    });
+    await expect(rows).toHaveCount(entries.length);
+    await filter("Messages").click();
+    await transcript.evaluate(node => {
+      node.dispatchEvent(new WheelEvent("wheel", {bubbles: true, deltaY: -120}));
+      node.scrollTop = 90;
+      node.dispatchEvent(new Event("scroll"));
+    });
+    await page.clock.fastForward(250);
+    await expect.poll(position).toMatchObject({projection: "strict-v1"});
+    await draft.fill("Keep the draft after losing the earlier proof");
+
+    earlier = true;
+    await refreshRoom();
+    await expect(sourceNotice).toContainText("Only earlier messages are shown.");
+    await expect(rows).toHaveCount(1);
+    await expect(prefix).toBeVisible();
+    await expect(send).toBeDisabled();
+    assert.equal(await position(), null);
+    await page.clock.fastForward(200);
+    assert.equal(await position(), null, "Earlier must not write a current reading-position checkpoint");
+
+    await picker.selectOption("implementer0");
+    await expect(rows).toHaveText(["Synthetic message 0"]);
+    pending = Promise.withResolvers();
+    const beforeReturn = reads;
+    await picker.selectOption("lead");
+    await expect.poll(() => reads).toBe(beforeReturn + 1);
+    await expect(rows).toHaveCount(0);
+    await expect(older).toBeHidden();
+    await expect(send).toBeDisabled();
+    await expect(draft).toHaveValue("Keep the draft after losing the earlier proof");
+    pending.resolve();
+    pending = undefined;
+    await expect(prefix).toBeVisible();
+    await expect(older).toBeEnabled();
+
+    const refused = page.waitForResponse(response => response.url().includes("cursor=earlier-room-control") &&
+      response.status() === 503);
+    await page.locator("#load-older").click();
+    await refused;
+    await expect(rows).toHaveCount(0);
+    await expect(page.locator("#load-older")).toBeHidden();
+    await expect.poll(() => landingReads).toBeGreaterThan(0);
+    await roomRead(0, () => filter("Team").click());
+    await expect(roomMessages).toHaveCount(10);
+    await expect(page.locator("#transcript-entries")).not.toHaveAttribute("inert", "");
+    await expect(send).toBeDisabled();
+    await expect(draft).toHaveValue("Keep the draft after losing the earlier proof");
+
+    authorizationLost = true;
+    await roomResponse(0, 403, refreshRoom);
+    await expect(roomMessages).toHaveCount(0);
+    await expect(sourceNotice).toHaveText("The team room is unavailable.");
+    await filter("Messages").click();
+    await expect(rows).toHaveCount(0);
+    historyHeld = false;
+    await refreshRoom();
+    await expect(rows).toHaveCount(entries.length);
+    await expect(send).toBeEnabled();
+    await expect(draft).toHaveValue("Keep the draft after losing the earlier proof");
+    assert.equal(sends.length, 0);
+    assert.deepEqual(errors, []);
+    return;
+  }
   if (coldHistoryHold) {
     const notice = page.locator("#conversation-connection");
     const heldHistory = () => page.waitForResponse(response => response.url().endsWith("/thread/page") && response.status() === 503);
@@ -7248,6 +7799,13 @@ async function checkProtectedMemberDirect(page, baseURL, slug) {
   assert.deepEqual(refusedCalls, [refusedCalls[0], ...Array(3).fill({...refusedCalls[0], retry: true})]);
   assert.equal(refusedCalls[0].retry, false);
 
+  const sendsBeforeSeatReturn = calls.length;
+  await picker.selectOption("lead");
+  await expect(editor).toHaveValue("Lead draft");
+  await picker.selectOption("implementer0");
+  await expect(editor).toHaveValue("A newer member draft");
+  assert.equal(calls.length, sendsBeforeSeatReturn);
+
   await page.goto(`${baseURL}/${slug}/?member-send-only=1`);
   await expect(editor).toBeHidden();
   await expect(page.locator("#interrupt")).toBeVisible();
@@ -8096,10 +8654,9 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       await checkProtectedReadSteps(page, baseURL, protectedSlug);
       return;
     }
-    if (protectedSlug && ["tabs", "tabs-history-hold", "tabs-member-return-hold"].includes(process.argv[4])) {
+    if (protectedSlug && ["tabs", "tabs-history-hold", "tabs-member-return-hold", "tabs-earlier-history-hold", "tabs-seat-return"].includes(process.argv[4])) {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
-      await checkProtectedTabRetention(page, baseURL, protectedSlug, process.argv[4] !== "tabs",
-        process.argv[4] === "tabs-member-return-hold");
+      await checkProtectedTabRetention(page, baseURL, protectedSlug, process.argv[4]);
       return;
     }
     if (protectedSlug && process.argv[4]?.startsWith("durable-composer")) {

@@ -220,6 +220,7 @@ type protectedScope struct {
 	snapshot         uint8
 	fork             protectedFork
 	sealed           Watermark
+	earlier          Watermark
 	continuityDigest [32]byte
 }
 
@@ -1164,8 +1165,12 @@ func (source *helperSource) readProtectedPagingStep(ctx context.Context, page Pa
 	scope, current := source.key.protected, source.pagingBound
 	step := activeReadStep(ctx)
 	if step != nil {
-		if !scope.turns || !source.liveOlder || source.key.protected.stoppedLock.Inode != 0 ||
-			step.Lane() != 0 && step.Lane() != ReadStepStrict {
+		expectedLane := ReadStepStrict
+		if source.member.earlierPage {
+			expectedLane = ReadStepEarlier
+		}
+		if !scope.turns || !source.liveOlder && !source.member.earlierPage || source.key.protected.stoppedLock.Inode != 0 ||
+			step.Lane() != 0 && (step.Lane() != expectedLane || step.cursor.earlier != source.earlierRead) {
 			return protectedPagingResult{}, ErrReadStepDenied
 		}
 		var err error
@@ -1276,7 +1281,8 @@ func (source *helperSource) readProtectedPagingStep(ctx context.Context, page Pa
 		if step == nil || progress == (pagingProgress{}) {
 			return nil
 		}
-		return source.nextReadStep(slot, step, readStepCursor{cut: current, page: page, frame: frame, live: req.Live == 1, result: progress})
+		return source.nextReadStep(slot, step, readStepCursor{cut: current, page: page, frame: frame,
+			live: req.Live == 1, result: progress, earlier: source.earlierRead})
 	})
 }
 

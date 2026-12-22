@@ -439,22 +439,25 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     const privatePage = (rows, cursor = null) => ({threadId: pageResult.threadId, status: "idle", entries: rows, hasOlder: cursor !== null, olderCursor: cursor});
     const protectedResponse = (value, frontier, status = 200) =>
       new Response(JSON.stringify(value), {status, headers: frontier ? {"X-Workspace-Send-Frontier": frontier} : {}});
-    const mountedPaging = (fetchRequest, turns = false, viewport = null) => {
+    const mountedPaging = (fetchRequest, turns = false, viewport = null, earlier = false) => {
       const tab = Object.assign(new EventTarget(), {hidden: false});
       const window = Object.assign(new EventTarget(), {
         MutationObserver, location: {hash: "", search: "", replace: path => navigations.push(path)},
       });
-      const elements = Object.fromEntries(["transcript-entries", "conversation-connection", "load-older", "repair-history", "history-controls"].map(id => [id, new Element()]));
+      const elements = Object.fromEntries(["transcript-entries", "conversation-connection", "load-older",
+        "repair-history", "history-controls", "protected-transcript-source"].map(id => [id, new Element()]));
       tab.createElement = () => new Element();
       tab.getElementById = id => id === "transcript" ? viewport : elements[id];
       tab.querySelectorAll = () => [];
       tab.querySelector = () => null;
       const target = {dataset: {...body.dataset, protectedPaging: "true", protectedTurns: String(turns)}};
+      if (earlier) target.dataset.sessionBackend = "snajpagent";
       const view = mountProtectedLeadConversation({body: target, page: tab, browser: window, assets: sharedAssets,
         request: createRequest((path, options) => {
           assert.equal(options.headers.get("X-Workspace-Conversation-Scope"), target.dataset.conversationScope);
           const url = new URL(path, "https://workspace.example.test");
           assert.equal(url.pathname, "/codex/conversations/original-lead/thread/page");
+          assert.equal(options.headers.get("X-Workspace-History-Accept"), earlier ? "earlier-v1" : null);
           return fetchRequest(url.searchParams.get("cursor"), options.signal);
         })});
       return {tab, window, target, elements, view, sync, runImmediate};
@@ -513,6 +516,93 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     secondTab.sync.destroy();
 
     const settle = () => new Promise(resolve => setImmediate(resolve));
+    {
+      const closed = (rows, turn) => rows.map(row => ({...row, turnId: turn.repeat(32), turnStatus: "completed"}));
+      const complete = closed(latest, "c"), earlier = closed(original, "b");
+      const older = closed(pair(2, "a", "Earliest"), "a");
+      const bound = "e".repeat(64), crossed = "f".repeat(64);
+      const partial = ({rows = earlier, cursor = "prefix-older", token = bound, extra, headers} = {}) => new Response(
+        JSON.stringify({...privatePage(rows, cursor), status: "unknown", ...extra}), {headers: {
+          "X-Workspace-History-Projection": "earlier-v1",
+          "X-Workspace-History-Earlier-Bound": token, ...headers,
+        }});
+      let newest = () => protectedResponse(privatePage(complete, "normal-older"), tokenA);
+      let past = () => partial({rows: older, cursor: null});
+      const calls = [];
+      const fixture = mountedPaging(cursor => {
+        calls.push(cursor);
+        assert.notEqual(cursor, "normal-older", "normal cursor must never be used under the prefix");
+        return cursor ? past() : newest();
+      }, true, null, true);
+      const mounted = fixture.elements["transcript-entries"];
+      const banner = fixture.elements["protected-transcript-source"];
+      const messages = () => mounted.children.map(row => row.firstChild.textContent);
+      const texts = rows => rows.map(row => row.text);
+      const olderButton = fixture.elements["load-older"];
+      assert.equal(await fixture.sync.refresh(), true);
+      assert.deepEqual(messages(), texts(complete));
+      assert.equal(fixture.view.sendFrontier(), tokenA);
+      newest = () => partial();
+      assert.equal(await fixture.sync.refresh(), true);
+      assert.deepEqual(messages(), texts(earlier));
+      assert.equal(fixture.view.sendFrontier(), "");
+      assert.equal(banner.hidden, false);
+      assert.equal(banner.textContent, "Only earlier messages are shown. The portal couldn’t verify the newer messages.");
+      assert.equal(olderButton.hidden, false);
+      olderButton.dispatchEvent(new Event("click"));
+      await settle();
+      assert.equal(calls.at(-1), "prefix-older");
+      assert.deepEqual(messages(), texts([...older, ...earlier]));
+      const oldRow = mounted.children[0];
+      assert.equal(await fixture.sync.refresh(), true);
+      assert.equal(mounted.children[0], oldRow, "verified growth must keep paged earlier rows");
+      assert.equal(olderButton.hidden, true, "Newest must keep the exhausted earlier cursor");
+
+      fixture.tab.hidden = true;
+      fixture.tab.dispatchEvent(new Event("visibilitychange"));
+      assert.equal(mounted.children.length, 0, "return starts with the prefix withheld");
+      assert.equal(banner.hidden, true);
+      fixture.tab.hidden = false;
+      fixture.tab.dispatchEvent(new Event("visibilitychange"));
+      assert.equal(await fixture.sync.refresh(), true);
+      assert.deepEqual(messages(), texts(earlier));
+      past = () => partial({rows: older, cursor: null, token: crossed});
+      olderButton.dispatchEvent(new Event("click"));
+      await settle();
+      assert.deepEqual(messages(), []);
+      assert.equal(banner.hidden, true);
+      assert.equal(olderButton.disabled, true);
+      assert.equal(fixture.view.sendFrontier(), "");
+
+      for (const bad of [() => partial({rows: []}), () => partial({token: ""}),
+        () => partial({rows: [{...earlier[0], html: "<b>raw</b>"}, earlier[1]]}),
+        () => partial({extra: {assistantPreview: {}}}),
+        () => partial({headers: {"X-Workspace-Send-Frontier": tokenB}}),
+        () => protectedResponse({error: "unavailable"}, undefined, 503)]) {
+        newest = bad;
+        assert.equal(await fixture.sync.refresh(), false);
+        assert.deepEqual(messages(), []);
+        assert.equal(banner.hidden, true);
+        assert.equal(fixture.view.sendFrontier(), "");
+      }
+      newest = () => partial();
+      assert.equal(await fixture.sync.refresh(), true);
+      newest = () => protectedResponse({error: "denied"}, undefined, 403);
+      assert.equal(await fixture.sync.refresh(), false);
+      assert.deepEqual(messages(), []);
+      assert.equal(banner.hidden, true);
+      newest = () => partial();
+      assert.equal(await fixture.sync.refresh(), true);
+      newest = () => protectedResponse(privatePage(complete), tokenB);
+      assert.equal(await fixture.sync.refresh(), true);
+      assert.deepEqual(messages(), texts(complete));
+      assert.equal(banner.hidden, true);
+      assert.equal(fixture.view.sendFrontier(), tokenB);
+      fixture.sync.destroy();
+      const legacy = mountedPaging(() => partial(), true);
+      assert.equal(await legacy.sync.refresh(), false, "unsupported clients must not paint an earlier-only page");
+      legacy.sync.destroy();
+    }
     for (const projected of [false, true]) {
       const withTime = (pair, time, turnId) => pair.map((entry, index) => ({...entry,
         ...(index ? {} : {timestamp: time}), ...(projected ? {} : {turnId})}));

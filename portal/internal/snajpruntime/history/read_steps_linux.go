@@ -20,6 +20,7 @@ const (
 	ReadStepDisplay
 	ReadStepRoom
 	ReadStepGoal
+	ReadStepEarlier
 )
 
 // ErrReadStepDenied is a stale or competing continuation. It must not cause
@@ -56,6 +57,7 @@ type readStepCursor struct {
 	inputs      displayInputOffsets
 	timer       *time.Timer
 	roomLive    roomReadObservation
+	earlier     earlierReadIdentity
 	publication chan struct{}
 }
 
@@ -126,6 +128,8 @@ func (step *ReadStep) Lane() ReadStepLane {
 		return 0
 	}
 	switch {
+	case step.member.earlierPage:
+		return ReadStepEarlier
 	case step.member.room:
 		return ReadStepRoom
 	case step.member.objective:

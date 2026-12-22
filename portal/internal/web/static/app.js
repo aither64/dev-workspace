@@ -15,6 +15,8 @@
   const protectedTurnCounts = Symbol("protectedTurnCounts");
   const protectedPlanOffer = Symbol("protectedPlanOffer");
   const protectedHistoryProjection = Symbol("protectedHistoryProjection");
+  const protectedHistoryEarlierBound = Symbol("protectedHistoryEarlierBound");
+  const earlierHistoryVersion = "earlier-v1";
   const protectedHistoryQueueOrigins = Symbol("protectedHistoryQueueOrigins");
   const protectedQueueOrigin = Symbol("protectedQueueOrigin");
   const protectedProvisionalInput = Symbol("protectedProvisionalInput");
@@ -79,6 +81,14 @@
     }
     if (readHistoryProjection && data && typeof data === "object") {
       data[protectedHistoryProjection] = response.headers.get("X-Workspace-History-Projection");
+      if (data[protectedHistoryProjection] === earlierHistoryVersion && response.status === 200) {
+        if (["X-Workspace-Send-Frontier", "X-Workspace-Ordinary-Send", "X-Workspace-Plan-Row",
+          "X-Workspace-Plan-Same", "X-Workspace-Plan-Transfer", "X-Workspace-History-Queue-Origins",
+          "X-Workspace-History-Markdown"].some(header => response.headers.has(header))) {
+          throw new Error(conversationLoadFailure);
+        }
+        data[protectedHistoryEarlierBound] = response.headers.get("X-Workspace-History-Earlier-Bound");
+      }
       data[protectedHistoryMarkdown] = response.headers.get("X-Workspace-History-Markdown") === "1";
       if (response.status === 200) data[protectedHistoryQueueOrigins] = response.headers.get("X-Workspace-History-Queue-Origins");
     }
@@ -1165,7 +1175,139 @@
     const top = container.getBoundingClientRect?.().top;
     return Number.isFinite(top) ? Array.from(rows).find(row => row.getBoundingClientRect?.().bottom > top) : null;
   };
-  const mountProtectedTranscriptViewport = ({page, browser, transcript, entries, queuePanel, newOutput, getView, current, onIntent}) => {
+  const readingPositionKey = "conversationReadingPosition";
+  const readingFilters = new Set(["all", "messages", "activity"]);
+  const readingProjections = new Set(["codex-page", "codex-legacy", "protected-page", "public-v1", "strict-v1"]);
+  const readingKinds = new Set(["userMessage", "agentMessage", "tool", "commandExecution", "fileChange", "mcpToolCall", "reasoning", "plan"]);
+  const readingID = value => typeof value === "string" && /^[A-Za-z0-9_:/.-]{1,128}$/.test(value);
+  const readingOffset = value => Number.isFinite(value) && Math.abs(value) <= 16_777_216;
+  const readingRowIdentity = (entry, projection) => {
+    if (!entry || !readingKinds.has(entry.kind) || entry.communication || !readingID(entry.itemId) ||
+        entry.turnStatus && !["completed", "interrupted", "failed"].includes(entry.turnStatus)) return null;
+    const turn = projection === "public-v1" ? "" : entry.turnId;
+    if (projection !== "public-v1" && !readingID(turn)) return null;
+    return [entry.kind, turn, entry.itemId];
+  };
+  const decodeReadingPosition = record => {
+    if (record?.version !== 1 || Object.keys(record).length !== 5 ||
+        typeof record.binding !== "string" || !/^[0-9a-f]{64}$/.test(record.binding) ||
+        !readingFilters.has(record.filter) || !readingProjections.has(record.projection)) return null;
+    const {version, binding, filter, projection, position} = record;
+    if (position?.tail === true && Object.keys(position).length === 1) {
+      return {version, binding, filter, projection, position: {tail: true}};
+    }
+    const row = position?.row;
+    if (!row || Object.keys(position).length !== 2 || !Array.isArray(row) || row.length !== 3 || !readingKinds.has(row[0]) ||
+        (record.projection === "public-v1" ? row[1] !== "" : !readingID(row[1])) ||
+        !readingID(row[2]) || !readingOffset(position.offset)) return null;
+    return {version, binding, filter, projection, position: {row: [...row], offset: position.offset}};
+  };
+  const matchReadingAnchor = (position, projection, newest, rows, visible) => {
+    if (!position?.row) return null;
+    const match = entry => {
+      const row = readingRowIdentity(entry, projection);
+      return row && row.every((part, index) => part === position.row[index]) && visible(entry);
+    };
+    if (newest.filter(match).length !== 1) return null;
+    const found = rows.filter(({entry}) => match(entry));
+    return found.length === 1 ? {key: found[0].key, offset: position.offset} : null;
+  };
+  const createEntryReadingPosition = browser => {
+    const currentEntry = () => browser.navigation?.currentEntry?.key || browser.location.href;
+    let entry = currentEntry(), url = browser.location.href, binding, digest = "", pending = null, sample, timer;
+    try { pending = decodeReadingPosition(browser.history.state?.[readingPositionKey]); } catch (_) {}
+    const sameEntry = () => entry === currentEntry() && url === browser.location.href;
+    const write = record => {
+      if (!sameEntry()) return;
+      try {
+        const previous = browser.history.state;
+        if (previous != null && (typeof previous !== "object" || Object.getPrototypeOf(previous) !== Object.prototype)) return;
+        const state = {...previous};
+        if (record) {
+          if (JSON.stringify(state[readingPositionKey]) === JSON.stringify(record)) return;
+          state[readingPositionKey] = record;
+        } else {
+          if (!(readingPositionKey in state)) return;
+          delete state[readingPositionKey];
+        }
+        browser.history.replaceState(state, "");
+      } catch (_) { /* A blocked browser history is an ordinary cold return. */ }
+    };
+    const abandon = () => {
+      clearTimeout(timer);
+      sample = undefined;
+      pending = null;
+    };
+    const cancel = () => { abandon(); write(null); };
+    const flush = () => {
+      clearTimeout(timer);
+      if (sample === undefined || !digest || !sameEntry()) return;
+      const checkpoint = sample && {version: 1, binding: digest, ...sample};
+      sample = undefined;
+      write(checkpoint);
+    };
+    browser.navigation?.addEventListener("navigate", event => {
+      if (event.navigationType !== "replace") flush();
+    });
+    return {
+      bind(next) {
+        const same = sameEntry();
+        if (same && next === binding) return;
+        if (!same || binding !== undefined) {
+          if (same) cancel();
+          else abandon();
+        }
+        entry = currentEntry();
+        url = browser.location.href;
+        binding = next;
+        digest = "";
+        if (!next) return;
+        const startedAt = entry;
+        void sha256Hex(next).then(value => {
+          if (binding === next && entry === startedAt && sameEntry()) digest = value;
+        }).catch(() => {});
+      },
+      abortRestore() {
+        if (pending) cancel();
+      },
+      cancel,
+      note(filter, projection, position) {
+        if (pending || !binding || !sameEntry()) return;
+        sample = position && readingFilters.has(filter) && readingProjections.has(projection) ?
+          {filter, projection, position} : null;
+        clearTimeout(timer);
+        timer = setTimeout(flush, 150);
+      },
+      flush,
+      take(filter, projection) {
+        const saved = pending;
+        if (!saved) return null;
+        pending = null;
+        write(null);
+        return sameEntry() && digest && saved.binding === digest && saved.filter === filter &&
+          saved.projection === projection ? saved.position : null;
+      },
+    };
+  };
+  const firstReadablePosition = (container, children, identify) => {
+    const bounds = container.getBoundingClientRect();
+    let start = 0, end = children.length;
+    // The History rows are ordered in normal flow. Skip the offscreen prefix.
+    while (start < end) {
+      const middle = Math.floor((start + end) / 2);
+      if (children[middle].getBoundingClientRect().bottom <= bounds.top) start = middle + 1;
+      else end = middle;
+    }
+    for (let i = start; i < children.length; i++) {
+      const node = children[i], rect = node.getBoundingClientRect();
+      if (rect.top >= bounds.bottom) break;
+      const row = identify(node), offset = rect.top - bounds.top;
+      if (row && readingOffset(offset)) return {row, offset};
+    }
+    return null;
+  };
+  const mountProtectedTranscriptViewport = ({page, browser, transcript, entries, queuePanel, newOutput, getView, current, onIntent,
+    readingRow, noteReadingPosition, abortReadingRestore}) => {
     let inputUntil = 0, touchY = null, scrollbar = null;
     const active = () => current() && transcript.clientHeight > 0;
     const resetInput = () => { inputUntil = 0; touchY = null; scrollbar = null; };
@@ -1174,15 +1316,22 @@
       const view = getView();
       view.top = transcript.scrollTop;
       view.anchors = [];
-      if (view.follows) return;
+      if (view.follows) { noteReadingPosition?.({tail: true}); return; }
       const bounds = transcript.getBoundingClientRect();
+      let readingAnchor = null;
       for (const row of entries.children) {
         const key = row.dataset.transcriptEntryKey;
         if (!key) continue;
         const rect = row.getBoundingClientRect();
         if (rect.top >= bounds.bottom) break;
-        if (rect.bottom > bounds.top) view.anchors.push({key, offset: rect.top - bounds.top});
+        if (rect.bottom > bounds.top) {
+          const offset = rect.top - bounds.top;
+          view.anchors.push({key, offset});
+          const identity = !readingAnchor && readingRow?.(row);
+          if (identity && readingOffset(offset)) readingAnchor = {row: identity, offset};
+        }
       }
+      noteReadingPosition?.(readingAnchor);
     };
     const position = top => {
       if (!active()) return;
@@ -1195,7 +1344,7 @@
     const restore = () => {
       if (!active()) return;
       const view = getView();
-      if (view.follows) { follow(); return; }
+      if (view.follows) { follow(); noteReadingPosition?.({tail: true}); return; }
       if (view.anchors?.length) {
         const rows = new Map([...entries.children].map(row => [row.dataset.transcriptEntryKey, row]));
         for (const {key, offset} of view.anchors) {
@@ -1219,6 +1368,7 @@
     };
     const beginInput = upward => {
       if (!active()) return;
+      abortReadingRestore?.();
       inputUntil = Date.now() + 800;
       if (upward && getView().follows) pauseFollowing();
     };
@@ -1246,7 +1396,10 @@
       if (!active() || !["mouse", "pen"].includes(event.pointerType) || transcript.scrollHeight <= transcript.clientHeight) return;
       const bounds = transcript.getBoundingClientRect();
       if (event.clientX >= bounds.right - 22 && event.clientX <= bounds.right &&
-          event.clientY >= bounds.top && event.clientY <= bounds.bottom) scrollbar = event.pointerId;
+          event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
+        abortReadingRestore?.();
+        scrollbar = event.pointerId;
+      }
     }, true);
     browser.addEventListener("pointerup", event => {
       if (event.pointerId === scrollbar) { scrollbar = null; beginInput(false); }
@@ -1269,8 +1422,10 @@
     newOutput?.addEventListener("click", () => {
       if (!active()) return;
       resetInput();
+      abortReadingRestore?.();
       Object.assign(getView(), {follows: true, unread: false, anchors: []});
       follow();
+      noteReadingPosition?.({tail: true});
       onIntent();
     });
     if (browser.ResizeObserver) {
@@ -2444,7 +2599,7 @@
     element.append(content);
   };
 
-  const createProtectedLeadClient = ({slug, scope, getScope = () => scope, paging = false, direct = false, stop = false, activity = stop, activityTiming = false, composer = false, request, requestPage = request, onRetired}) => {
+  const createProtectedLeadClient = ({slug, scope, getScope = () => scope, paging = false, earlier = false, direct = false, stop = false, activity = stop, activityTiming = false, composer = false, request, requestPage = request, onRetired}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(slug) || !/^[0-9a-f]{64}$/.test(scope)) return null;
     const unavailable = () => new Error(conversationLoadFailure);
     const readOrSend = (path, signal, options, send = request) => send(`/codex/conversations/${encodeURIComponent(slug)}/${path}`, {
@@ -2459,7 +2614,10 @@
       threadPage({cursor, signal, onAdvance}) {
         if (!paging && cursor != null) throw unavailable();
         const query = cursor == null ? "" : `?cursor=${encodeURIComponent(cursor)}`;
-        return readOrSend(`thread/page${query}`, signal, {readHistoryProjection: true, readSendFrontier: paging && cursor == null},
+        return readOrSend(`thread/page${query}`, signal, {
+          readHistoryProjection: true, readSendFrontier: paging && cursor == null,
+          headers: earlier ? {"X-Workspace-History-Accept": earlierHistoryVersion} : {},
+        },
           (path, options) => requestPage(path, options, onAdvance));
       },
       ...(direct ? {message(attempt, retry, signal, renewal = false) {
@@ -2540,7 +2698,7 @@
   };
 
   const ordinarySendEvents = new Set(["input_received", "steering_added", "future_turn_queued"]);
-  const createProtectedDeliveryInbox = ({api, access, online, storage, key, legacyKey, owner, validText, validDraft, draftText, changed,
+  const createProtectedDeliveryInbox = ({api, access, canMutate = () => true, online, storage, key, legacyKey, owner, validText, validDraft, draftText, changed,
     storageFailure, onRefused, onRetired, onSent, deliveryDelay}) => {
     let statuses = new Map(), statusRead = null, statusScope = "", denied = false, revision = 0;
     let withdrawalAdmission = null;
@@ -2600,7 +2758,7 @@
       }
       return binding;
     };
-    const canWithdraw = binding => Boolean(binding && online() && !denied && withdrawalAdmission === binding.admission && readyStorage());
+    const canWithdraw = binding => Boolean(canMutate() && binding && online() && !denied && withdrawalAdmission === binding.admission && readyStorage());
     const following = row => row.mode === "send" && ["queued", "dispatching", "pending"].includes(row.state);
     const ownsEcho = (binding, id) => sameBinding(echoes.get(id)?.binding, binding);
     const stopFollow = () => {
@@ -2703,13 +2861,13 @@
       selectWaitingIndex: usingLegacy ? entries => entries.findIndex(entry => entry[protectedWaitingOwner] === owner) : undefined,
       canDispatch: entry => {
         const binding = selected();
-        return readyStorage() && binding && online() && !denied && currentEntry(binding, entry) && !withdrawals.has(entry.id);
+        return canMutate() && readyStorage() && binding && online() && !denied && currentEntry(binding, entry) && !withdrawals.has(entry.id);
       },
       // Reuse the saved FIFO head, retiring it only once the portal proves custody.
       promote: (entry, removeWaiting) => ({entry, removeWaiting}),
       send: async ({entry, removeWaiting}) => {
         const binding = selected();
-        if (!binding || !currentEntry(binding, entry) || withdrawals.has(entry.id)) return;
+        if (!canMutate() || !binding || !currentEntry(binding, entry) || withdrawals.has(entry.id)) return;
         const saved = savedRefusal(binding, entry.id);
         if (saved) {
           if (saved.message !== entry.message) throw new Error("Saved refusal changed");
@@ -2735,7 +2893,7 @@
           if (!sameScope(binding) || withdrawals.has(entry.id)) return;
           if (!entry.dropRequested && !receipt) {
             const current = access(), waiting = head(current);
-            if (waiting?.id !== entry.id || waiting.dropRequested || !current?.selection) return;
+            if (!canMutate() || waiting?.id !== entry.id || waiting.dropRequested || !current?.selection) return;
             freshEnqueue = first && sameSelection(current, entry);
             if (!freshEnqueue && !canWithdraw(current)) return;
             // The original selector can recover a winner or record a durable
@@ -2779,7 +2937,7 @@
     let dispatch = openDispatch(usingLegacy ? legacyKey : key);
     if (!readyStorage()) storageFailure();
     const drain = async () => {
-      if (draining) return;
+        if (draining || !canMutate()) return;
       draining = true;
       try {
         // A held head waits for the next visible refresh. The next matching
@@ -2808,7 +2966,7 @@
           [...statuses.values()].some(row => ["queued", "dispatching", "pending", "unknown"].includes(row.state))));
       },
       canCapture(binding) {
-        return Boolean(readyStorage() && !usingLegacy && selected() && !denied && binding?.selection);
+        return Boolean(canMutate() && readyStorage() && !usingLegacy && selected() && !denied && binding?.selection);
       },
       restoredDraft() {
         const draft = refusalDraft(selected());
@@ -2823,7 +2981,7 @@
         }
       },
       capture(binding, entry) {
-        if (usingLegacy || denied || !sameScope(binding) || !sameSelection(binding, entry) ||
+        if (!canMutate() || usingLegacy || denied || !sameScope(binding) || !sameSelection(binding, entry) ||
             !dispatch.capture({...entry, action: "send", [protectedWaitingOwner]: binding.owner})) return false;
         echoes.set(entry.id, {text: entry.message, owner: binding.owner, binding});
         fresh.add(entry.id);
@@ -2930,7 +3088,7 @@
       canDrop: () => canWithdraw(selected()),
     };
   };
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired, deliveryAPI, deliveryAccess, deliveryDraftAccess, onDeliverySent}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, ownsScope = currentScope, getScope = () => page.body?.dataset.conversationScope, canRenew = () => false, hasNewest = () => true, hasFreshNewest = hasNewest, frontier, ordinaryFrontier, composerOffers, consume, refresh, presentPending, holdPreview, historyDisplayOnly = () => false, selectedTarget = () => true, paintLocal = () => false, uploadClient, memberDirect = false, onRetired, deliveryAPI, deliveryAccess, deliveryDraftAccess, onDeliverySent}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -3182,7 +3340,7 @@
             (state.renewal?.id === entry.id ? !state.renewal.capped : eligibleWaiting(entry)));
         },
         canDispatch: entry => form && target === state && !blocked && !active &&
-          !state.attempts?.some(attempt => automaticAttempt(state, attempt)) && currentScope() && ownsScope() && online() &&
+          !state.attempts?.some(attempt => automaticAttempt(state, attempt)) && canAct() && online() &&
           (!(entry.delivery === "steer" || entry.delivery === "followUp") || !inbox?.holdsComposer()) &&
           eligibleWaiting(entry) && Boolean(selectionFor(entry)),
         bindWaiting(entry) {
@@ -3199,7 +3357,7 @@
         promote(entry, removeWaiting) {
           const {id, message, ordinary} = entry;
           const selection = selectionFor(entry);
-          if (!selection || !currentScope() || !ownsScope()) throw new Error(storageError);
+          if (!selection || !canAct()) throw new Error(storageError);
           const offer = liveActions()[entry.action];
           const unbound = unboundWaiting(entry) && wakeSteer(offer);
           const {delivery, turn} = unbound ? offer : entry;
@@ -3312,18 +3470,22 @@
       if (reconcile()) update(false);
       else renderPreviews();
     };
-    const clearPreviews = () => {
+    const clearHistoryAnchors = () => {
       target.cut = null;
-      target.previewReadable = false;
+      target.caption = "";
       target.visible.clear();
       target.known.clear();
       target.visibleOrigins.clear(); target.knownOrigins.clear();
+    };
+    const clearPreviews = () => {
+      clearHistoryAnchors();
+      target.previewReadable = false;
       target.queue.clear();
       target.previews = target.previews.filter(row => !row.failed);
       renderPreviews();
     };
     const dropUnconfirmed = (state, original) => {
-      if (target !== state || blocked || !currentScope() || !ownsScope() ||
+      if (target !== state || blocked || !canAct() ||
           active?.state === state && active.original.id === original.id && !active.retry) return;
       const saved = load(state);
       if (!saved || !same(saved.attempts.find(entry => entry.id === original.id), original)) {
@@ -3351,7 +3513,7 @@
       const local = selected && state.previewReadable && paintLocal();
       const preview = selected && (canPreview() || local);
       const attempts = state.attempts || [], waiting = state.dispatch?.entries || [];
-      const current = currentScope() && ownsScope();
+      const current = canAct();
       const hideCheck = Boolean(preview) || !receiptCandidates(state).some(original => manualAttempt(state, original));
       const disableCheck = blocked || Boolean(active || state.dispatch?.active) || !current;
       if (check.hidden !== hideCheck) check.hidden = hideCheck;
@@ -3440,7 +3602,7 @@
           const superseded = supersededSteer(entry, offer);
           const drop = {name: "Drop message", disabled: blocked || !current, run: () => {
             try {
-              if (target === state && currentScope() && ownsScope() && !blocked && state.dispatch.dropWaiting(entry.id)) {
+              if (target === state && canAct() && !blocked && state.dispatch.dropWaiting(entry.id)) {
                 state.fresh.delete(entry.id);
                 state.gestures.delete(entry.id);
                 state.ownedWaiting.delete(entry.id);
@@ -3451,7 +3613,7 @@
           const controls = [drop];
           if (index === 0 && !eligibleWaiting(entry) && !plainLead(entry) && !superseded) {
             controls.unshift({name: "Resume sending", disabled: blocked || !current, run: () => {
-              if (target !== state || !currentScope() || !ownsScope() || blocked || state.dispatch.entries[0]?.id !== entry.id) return;
+              if (target !== state || !canAct() || blocked || state.dispatch.entries[0]?.id !== entry.id) return;
               state.fresh.add(entry.id);
               update();
             }});
@@ -3501,7 +3663,8 @@
       steering = send?.delivery === "steer";
       queueVisible = Boolean(queue);
     };
-    const canCapture = (current = currentScope() && ownsScope(), full = outstanding(target) >= limit) =>
+    const canAct = () => !historyDisplayOnly() && currentScope() && ownsScope();
+    const canCapture = (current = canAct(), full = outstanding(target) >= limit) =>
       form && current && !blocked && target.dispatch?.available && !full;
     const portalCapture = (text, offer, count) => target.key === leadKey && !steering && !offer?.delivery &&
       Boolean(text) && !text.startsWith("/") && !count ? deliveryAccess?.() : null;
@@ -3568,7 +3731,7 @@
       deliveryCheckTimer = setTimeout(() => {
         deliveryCheckTimer = null;
         if (target !== state || blocked || active || state.dispatch?.active ||
-            !currentScope() || !ownsScope() || !online() || !scheduledReceipts(state).includes(next) ||
+            !canAct() || !online() || !scheduledReceipts(state).includes(next) ||
             !deliveryReady(state, next)) { update(); return; }
         // Give the qualified FIFO head its turn as soon as its backoff expires.
         const head = automaticHead(state);
@@ -3584,7 +3747,7 @@
       }, Math.max(0, nextDeliveryCheckAt - Date.now(), due(next) - Date.now()));
     };
     const update = (drain = true) => {
-      const sending = Boolean(active || target.dispatch?.active), current = currentScope() && ownsScope();
+      const sending = Boolean(active || target.dispatch?.active), current = canAct();
       if (inbox && textarea && target.key === leadKey && !restoredDeliveryDraft && deliveryAccess?.()) {
         restoredDeliveryDraft = true;
         if (!textarea.value) textarea.value = inbox.restoredDraft() ?? "";
@@ -3652,7 +3815,7 @@
       update();
     };
     const checkDelivery = id => {
-      if (blocked || active || target.dispatch?.active || !currentScope() || !ownsScope() || !online()) return;
+      if (blocked || active || target.dispatch?.active || !canAct() || !online()) return;
       const unresolved = target.attempts?.find(entry => entry.id === id);
       const preview = target.previews.find(row => row.id === id && !row.failed && !row.anchor);
       const original = unresolved || preview?.original;
@@ -3852,6 +4015,7 @@
       }
     };
     const capture = (actionName, mutation, plan) => {
+      if (historyDisplayOnly()) return;
       const sending = Boolean(active || target.dispatch?.active || automaticHead(target));
       const offers = liveActions();
       const offer = offers[actionName] || (sending || target.dispatch?.entries.length ? lastActions[actionName] : null);
@@ -4019,7 +4183,7 @@
       } catch (_) { inboxStorage = null; }
       const prefix = `workspace-portal.protected-direct.${key}`;
       inbox = createProtectedDeliveryInbox({
-        api: deliveryAPI, access: deliveryAccess, online, storage: inboxStorage, owner,
+        api: deliveryAPI, access: deliveryAccess, canMutate: () => !historyDisplayOnly(), online, storage: inboxStorage, owner,
         key: `${prefix}.${owner}${order}`, legacyKey: `${prefix}${order}`, changed: () => update(false),
         validText: freshText, validDraft: value => typeof value === "string" && value.length <= maxBytes,
         draftText: () => textarea?.value || "", storageFailure: failStorage, onRetired, deliveryDelay,
@@ -4057,7 +4221,7 @@
       if (inbox) { inbox.pause(); update(false); }
     });
     browser.addEventListener?.("online", () => update());
-    return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, observeQueue, deniedDelivery, reauthorizeDelivery,
+    return {update, pause, selectTarget, observeNewest, reconcileVisible, clearPreviews, clearHistoryAnchors, observeQueue, deniedDelivery, reauthorizeDelivery,
       refreshDeliveries: (signal, passive) => inbox?.refresh(signal, passive), pauseDeliveries: () => inbox?.pause(),
       rememberDeliveryDraft,
       observeActionOffers, clearActionMode,
@@ -4110,7 +4274,7 @@
     return positionSidebarMenu;
   };
 
-  const mountSessionRail = (page, browser) => {
+  const mountSessionRail = (page, browser, beforeNavigate) => {
     const sessionTabBar = page.querySelector?.('[aria-label="Session sections"]');
     if (!sessionTabBar) return {sessionTabs: [], sessionPanels: [], defaultSessionTab: "", activateSessionTab: () => {}, activateResourceHash: () => false};
     const sessionTabs = Array.from(sessionTabBar?.children || []).filter((element) => (
@@ -4147,7 +4311,10 @@
     resourceTabs.forEach((tab, index) => {
       tab.addEventListener("click", () => {
         const oldURL = browser.location.href, hash = `#${tab.dataset.resourceTab}`;
-        if (browser.location.hash !== hash) browser.history.pushState(null, "", hash);
+        if (browser.location.hash !== hash) {
+          beforeNavigate?.();
+          browser.history.pushState(null, "", hash);
+        }
         browser.dispatchEvent(new browser.HashChangeEvent("hashchange", {oldURL, newURL: browser.location.href}));
       });
       tab.addEventListener("keydown", event => {
@@ -4161,7 +4328,9 @@
     const activateResourceHash = () => activateResourceTab(browser.location.hash.slice(1) ||
       new URLSearchParams(browser.location.search).get("tab"));
     sessionTabs.forEach((tab, index) => {
-      tab.addEventListener("click", () => {
+      tab.addEventListener("click", event => {
+        if (!event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey &&
+            !event.shiftKey && !event.altKey && tab.href !== browser.location.href) beforeNavigate?.();
         if (tab.dataset.sessionTab === "resources" && activateResourceTab("resources")) return;
         activateSessionTab(tab.dataset.sessionTab);
       });
@@ -4173,7 +4342,10 @@
         event.preventDefault();
         // Native fragment navigation can move focus away after the key handler.
         const oldURL = browser.location.href;
-        if (oldURL !== sessionTabs[next].href) browser.history.pushState(null, "", sessionTabs[next].href);
+        if (oldURL !== sessionTabs[next].href) {
+          beforeNavigate?.();
+          browser.history.pushState(null, "", sessionTabs[next].href);
+        }
         browser.dispatchEvent(new browser.HashChangeEvent("hashchange", {oldURL, newURL: browser.location.href}));
         sessionTabs[next].focus();
       });
@@ -4598,9 +4770,10 @@
         if (row.inert !== inert) row.inert = inert;
       }
     };
+    let nativeParked = false;
     const renderList = (focused = page.activeElement) => {
       if (paused) return;
-      const native = currentScope() ? [...nativeRows.values()].map(({row}) => row) : [];
+      const native = currentScope() && !nativeParked ? [...nativeRows.values()].map(({row}) => row) : [];
       const rows = [...native, ...pendingRows];
       updateInert();
       // Move only rows whose position changes. A pending update must leave
@@ -4716,6 +4889,8 @@
         }
         firstSeen = new Map(rows.map(({id}) => [id, firstSeen.get(id) ?? performance.now()]));
         awaitingQueue = false;
+        const reveal = nativeParked;
+        nativeParked = false;
         updateInert();
         const changed = JSON.stringify(entries) !== JSON.stringify(rows);
         entries = rows;
@@ -4723,7 +4898,10 @@
         // rows so the accepted local row yields in this same update.
         composer()?.observeQueue(rows[protectedQueueSequences] || []);
         if (changed) render(passiveDelivery);
-        else renderWait();
+        else {
+          if (reveal) renderList();
+          renderWait();
+        }
         queueNotice().success();
       } catch (error) {
         if (!current()) return;
@@ -4731,6 +4909,7 @@
           editing = null;
           entries = [];
           firstSeen.clear();
+          nativeParked = false;
           composer()?.observeQueue([]);
           render(passiveDelivery);
           resetNotice();
@@ -4756,6 +4935,7 @@
     const clear = (retired = false) => {
       pause();
       paused = awaitingQueue = false;
+      nativeParked = false;
       updateInert();
       entries = []; firstSeen.clear(); resetNotice();
       nativeRows.clear();
@@ -4766,6 +4946,17 @@
     retry?.addEventListener("click", () => { void readQueue(true, true); });
     return {clear, pause, read: readQueue, refreshWait() {
       if (!paused && currentScope()) renderWait();
+    }, selectConversation(showNative = false) {
+      pause();
+      paused = false;
+      nativeParked = !showNative;
+      renderList();
+      renderWait();
+    }, revealConversation() {
+      if (!nativeParked) return;
+      nativeParked = false;
+      renderList();
+      renderWait();
     }, resumePaint() {
       paused = false;
       renderWait();
@@ -5681,7 +5872,10 @@
       else display?.freeze();
       setComposerOffers?.(undefined, false, undefined, passiveDelivery); update();
     };
-    return {read, readAfterHistory, invalidate, clear() {
+    return {read, readAfterHistory, invalidate, holdOffer() {
+      frontier = "";
+      update();
+    }, clear() {
       invalidate();
       stopping?.abort();
       stopping = null;
@@ -5871,6 +6065,8 @@
     const initialBinding = page.querySelector(bindingMeta);
     const identity = initialBinding?.content;
     const scopeToken = value => /^[0-9a-f]{64}$/.test(value || "");
+    const seatPaint = new Map();
+    let returningSeat = false;
     const deliveryBinding = proof => proof?.dataset.durableDelivery === "2" ?
       {selection: scopeToken(proof.dataset.deliverySelection) ? proof.dataset.deliverySelection : "", scope: ""} : null;
     let deliveryAdmission = scopeToken(identity) && initialBinding.dataset.scope === scope ? deliveryBinding(initialBinding) : null;
@@ -5897,7 +6093,7 @@
       return requested.length === 0 ? "lead" : requested.length === 1 ? requested[0] : "";
     };
     if (memberSelect) memberSelect.closest("label").hidden = !memberScopes.size;
-    let member = null, memberFrontier = "";
+    let member = null, memberFrontier = "", readingPosition = null;
     let retired = false, recovering = false, goalView = null, protectedSettings = null;
     let bindingFence = new AbortController();
     const scopedTransport = send => async (path, options = {}) => {
@@ -5927,7 +6123,8 @@
     let updateGoalActivity = null;
     const stopAvailable = Boolean(page.getElementById("interrupt"));
     const activityTiming = Boolean(page.getElementById("codex-duration"));
-    const client = createProtectedLeadClient({slug, scope, getScope, paging, direct, composer: composerEnabled, stop: stopAvailable,
+    const acceptEarlier = backend === "snajpagent" && turns;
+    const client = createProtectedLeadClient({slug, scope, getScope, paging, earlier: acceptEarlier, direct, composer: composerEnabled, stop: stopAvailable,
       activity: stopAvailable || Boolean(page.getElementById("codex-work")), activityTiming, request, requestPage, onRetired: retire});
     if (!entries || !notice) return;
     if (!client || !hasTranscriptPagingHelpers(assets)) {
@@ -6004,7 +6201,7 @@
     const forkOpen = page.getElementById("fork-open");
     const forkOnlyMenu = forkOpen && !page.getElementById("delete-session-open") ? page.getElementById("session-actions-toggle") : null;
     const wholeFork = forkForm?.dataset.wholeSession === "true";
-    const canFork = () => forkOpen && !forkOpen.disabled && !historyStale && currentGoalScope() &&
+    const canFork = () => forkOpen && !forkOpen.disabled && !historyStale && !earlierHistory && currentGoalScope() &&
       (!member || (wholeFork && Boolean(member.scope)));
     forkOpen?.addEventListener("click", () => { if (canFork()) forkDialog?.showModal(); });
     forkDialog?.querySelector("[data-dialog-close]")?.addEventListener("click", () => forkDialog.close());
@@ -6044,6 +6241,7 @@
     const repair = page.getElementById("repair-history");
     let threadID = "", newestStatus = "", sync = null;
     let historyRead = null, displayedOffer = null, retryKind = "", recoveryViews = null;
+    let earlierHistory = null;
     let pendingEarlier = "", historyRefreshPending = false;
     let restoreScroll = false, rejoiningHistory = false, historyStale = false;
     let newestRead = null, lastCountRefresh = -Infinity, countRefreshPending = false;
@@ -6069,12 +6267,13 @@
     const currentLeadScope = () => !member && currentGoalScope();
     const activeConversation = () => !retired && currentScope() && (conversationPanel?.classList.contains("active") ?? true);
     const leadConversation = () => !member && activeConversation();
+    const leadHistoryActions = () => !earlierHistory && leadConversation();
     const currentHistoryScope = activeConversation;
     const composerForm = page.getElementById("message-form"), interrupt = page.getElementById("interrupt");
     const composerView = (composerForm || interrupt) ?
       createComposerView(page.getElementById("plan-actions"), composerForm, null, interrupt) : null;
     const planView = mountProtectedPlan({page, browser, assets, request, client, view: composerView,
-      key: directKey || scope, currentScope: leadConversation, composer: () => composer});
+      key: directKey || scope, currentScope: leadHistoryActions, composer: () => composer});
     const invalidateHistoryOffer = (passiveDelivery = false) => {
       displayedOffer = null;
       planView?.clear();
@@ -6089,13 +6288,15 @@
     const renderHistoryControls = () => {
       if (!controls) return;
       const conversation = filter !== "team" && filter !== "sessions";
-      older.hidden = filter === "team" ? !roomPage?.before : !conversation || !history.hasOlder || history.gap || Boolean(retryKind);
+      const historyFilter = conversation && (!earlierHistory || filter === "messages" || filter === "all");
+      older.hidden = filter === "team" ? !roomPage?.before : !historyFilter || !history.hasOlder || history.gap || Boolean(retryKind);
       repair.hidden = !conversation || !history.repairCursor && !retryKind;
-      older.disabled = historyStale || (filter === "team" ? Boolean(roomRead) : Boolean(historyRead || pendingEarlier));
-      repair.disabled = historyStale || Boolean(historyRead || pendingEarlier);
+      const historyPagingHeld = Boolean(earlierHistory && !earlierHistory.bound || historyRead || pendingEarlier);
+      older.disabled = historyStale || (filter === "team" ? Boolean(roomRead) : historyPagingHeld);
+      repair.disabled = historyStale || historyPagingHeld;
       controls.hidden = older.hidden && repair.hidden;
     };
-    const pauseHistoryReads = (passiveDelivery = false) => {
+    const pauseHistoryReads = (passiveDelivery = false, keepRoom = false) => {
       if (!passiveDelivery) deliveryRefresh = null;
       historyDispatched = false;
       newestApplied = false;
@@ -6105,21 +6306,36 @@
       pendingEarlier = "";
       historyRefreshPending = false;
       reads.pause();
-      pauseRoomRead();
+      if (!keepRoom) pauseRoomRead();
       historyRead = null;
       invalidateHistoryOffer(passiveDelivery);
+      renderHistoryControls();
+    };
+    const withdrawEarlierHistory = () => {
+      if (!earlierHistory?.bound) return;
+      earlierHistory = {};
+      pendingEarlier = "";
+      removeSourceRows(history.rows);
+      history.clear(threadID);
+      if (historyStale) {
+        for (const row of [...entries.children]) if (row.dataset.transcriptDateKey) row.remove();
+      } else {
+        paintRows();
+      }
+      sourceWarning();
       renderHistoryControls();
     };
     const setHistoryStale = stale => {
       historyStale = stale;
       entries.inert = stale;
+      if (stale) withdrawEarlierHistory();
       renderHistoryControls();
     };
-    const holdHistoryRead = (passiveDelivery = false) => {
+    const holdHistoryRead = (passiveDelivery = false, keepRoom = false) => {
       setHistoryStale(renderedPage);
       memberFrontier = "";
       activeOffers = {};
-      pauseHistoryReads(passiveDelivery);
+      pauseHistoryReads(passiveDelivery, keepRoom);
       stop?.invalidate(false, passiveDelivery);
       if (historyVisible) { reads.resume(); roomReads.resume(); }
     };
@@ -6131,7 +6347,8 @@
         if (keys.has(row.dataset.transcriptEntryKey)) row.remove();
       }
     };
-    const clear = (keepActivity = false, keepHistory = false, passiveDelivery = false) => {
+    const clear = (keepActivity = false, keepHistory = false, passiveDelivery = false, changedSeat = false) => {
+      keepHistory = keepHistory && !earlierHistory;
       viewport?.resetInput();
       rejoiningHistory = keepHistory;
       setHistoryStale(keepHistory);
@@ -6145,7 +6362,8 @@
         updateGoalActivity?.();
         stop?.invalidate(true, passiveDelivery);
       }
-      queueView?.clear();
+      if (changedSeat) queueView?.selectConversation(!member && !leadLandingPending);
+      else queueView?.clear();
       if (historyVisible) { reads.resume(); roomReads.resume(); }
       retryKind = "";
       if (keepHistory) removeSourceRows([...roomRows, ...sessionRows]);
@@ -6153,6 +6371,9 @@
       sessionRows = [];
       sessionRead = "";
       if (keepHistory) { sourceWarning(); return; }
+      returningSeat = false;
+      if (earlierHistory) forkOpen?.removeAttribute("inert");
+      earlierHistory = null;
       history.clear();
       workingToolRows = [];
       workingCaption = null;
@@ -6185,6 +6406,7 @@
     const loseHistory = (keepActivity = true, passiveDelivery = false) => {
       // Fence the old result before updating the composer or clearing rows.
       historyLost = true;
+      seatPaint.delete(member?.address ?? "lead");
       // The same scope can recover before an old receipt response arrives.
       composer?.pauseDeliveries();
       activeOffers = {};
@@ -6210,6 +6432,9 @@
         return;
       }
       retired = true;
+      readingPosition?.cancel();
+      seatPaint.clear();
+      discardReturningSeat();
       if (memberSelect) memberSelect.disabled = true;
       recovering = reconnect && typeof fetchResponse === "function" && scopeToken(identity) && boundScope() &&
         (!member || Boolean(member.scope)) && composer?.reconnectSafe() !== false;
@@ -6272,12 +6497,13 @@
         Number.isSafeInteger(value) ?
         {scope: team.dataset.protectedTeam, roster: team.dataset.protectedRoster, value} : null;
       return {scope: proof.dataset.scope, seats, selected, teamCount,
+        teamRoster: team?.dataset.protectedRoster, teamScope: team?.dataset.protectedTeam,
         readSteps: readStepsBinding(proof),
         deliveryAdmission: !selected ? deliveryBinding(proof) : null,
         sendLookupRenewal: proof.hasAttribute("data-send-lookup-renewal")};
     };
     const applyFreshBinding = binding => {
-      if (!recovering || !currentScope()) return;
+      if (!recovering || !currentScope() || requestedMember() !== (member?.address ?? "lead")) return;
       if (!binding || composer?.reconnectSafe() === false) {
         holdRetirement(conversationLoadFailure);
         return;
@@ -6295,6 +6521,7 @@
       if (member) { member.scope = memberScopes.get(member.address); member.scopeChecked = null; }
       scope = binding.scope;
       readSteps = binding.readSteps;
+      applyRoomLanding(binding);
       deliveryAdmission = binding.deliveryAdmission;
       sendLookupRenewal = binding.sendLookupRenewal;
       leadLandingPending = leadLandingRejected = false;
@@ -6555,6 +6782,23 @@
       }
       return true;
     };
+    const validEarlierEntries = rows => {
+      if (!Array.isArray(rows) || !rows.length || rows.length > 100) return false;
+      const groups = new Map(), ids = new Set();
+      let turn = "";
+      for (const entry of rows) {
+        if (!validTurnEntry(entry) || typeof entry.itemId !== "string" ||
+            !["userMessage", "agentMessage"].includes(entry.kind) || !entry.turnStatus ||
+            Object.keys(entry).some(key => !["itemId", "kind", "text", "turnId", "turnStatus", "timestamp"].includes(key)) ||
+            ids.has(entry.itemId)) return false;
+        if (turn !== entry.turnId && groups.has(entry.turnId) ||
+            groups.has(entry.turnId) && groups.get(entry.turnId) !== entry.turnStatus) return false;
+        turn = entry.turnId;
+        groups.set(turn, entry.turnStatus);
+        ids.add(entry.itemId);
+      }
+      return rows.some(entry => Boolean(entry.text));
+    };
     const readPage = async (signal, cursor, onAdvance) => {
       if (retired || !currentHistoryScope()) throw new Error(conversationLoadFailure);
       const selected = member;
@@ -6564,6 +6808,11 @@
       const result = await assets.readTranscriptPage({async threadPage(options) {
         const response = await source.threadPage({...options, onAdvance});
         if (!response?.threadId || expected && response.threadId !== expected) throw changedHistory;
+        if (response[protectedHistoryProjection] === earlierHistoryVersion &&
+            (selected || !acceptEarlier || !scopeToken(response[protectedHistoryEarlierBound]) ||
+             response.status !== "unknown" || (response.metadataPending !== undefined && response.metadataPending !== false) ||
+             Object.keys(response).some(key => !["threadId", "status", "entries", "hasOlder", "olderCursor", "metadataPending"].includes(key)) ||
+             !validEarlierEntries(response.entries))) throw changedHistory;
         return response;
       }}, {
         signal, cursor,
@@ -6584,6 +6833,10 @@
            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp) ||
            !Number.isFinite(Date.parse(timestamp))))) throw changedHistory;
       const projection = result[protectedHistoryProjection];
+      if (projection === earlierHistoryVersion) {
+        if (result.hasOlder !== (result.olderCursor != null)) throw changedHistory;
+        return result;
+      }
       const projected = projection === "public-v1";
       const strict = projection === "strict-v1" && !cursor;
       if (result.entries.some(entry => entry?.kind === "tool" && !normalizeTool(entry, projected))) throw changedHistory;
@@ -6635,12 +6888,14 @@
     const roomReads = createReadScope();
     const communicationPanel = page.getElementById("communication");
     const communicationScope = communicationPanel?.dataset.communicationScope;
-    let roomRead = null, roomPage = null, roomRows = [], roomStatus = "";
+    let roomRead = null, roomPage = null, roomRows = [], roomStatus = "", roomLanding = null;
     let roomRechecking = false, roomAwaitingBoundary = false;
     let sessionRows = [], sessionRead = "";
     const showSessions = () => !member && ["all", "sessions"].includes(filter);
     const showRoom = () => ["all", "team"].includes(filter);
-    const roomBound = () => teamScope && roomGeneration &&
+    const roomLandingCurrent = () => !roomLanding ||
+      roomLanding.roster === teamPanel?.dataset.protectedRoster && roomLanding.team === teamPanel?.dataset.protectedTeam;
+    const roomBound = () => roomLandingCurrent() && teamScope && roomGeneration &&
       room.hasAttribute("data-team-irc-automatic") && teamScope === room.dataset.protectedTeam &&
       roomGeneration === room.dataset.teamIrc;
     const roomCurrent = () => currentHistoryScope() && showRoom() && roomBound();
@@ -6660,11 +6915,27 @@
         discardRoom();
       }
     };
+    const invalidateRoomBinding = () => {
+      pauseRoomRead();
+      removeSourceRows(roomRows);
+      discardRoom();
+      if (historyVisible) roomReads.resume();
+    };
+    const applyRoomLanding = binding => {
+      if (member || !binding) return;
+      roomLanding = {roster: binding.teamRoster, team: binding.teamScope};
+      if (!roomLandingCurrent()) {
+        seatPaint.clear();
+        invalidateRoomBinding();
+        discardReturningSeat();
+      }
+      sourceWarning();
+    };
     const roomUnavailable = "The team room is unavailable.";
-    const withdrawRoomPage = () => {
+    const withdrawRoomPage = (paint = paintRows) => {
       if (!roomPage) return;
       discardRoom();
-      paintRows();
+      paint();
       renderHistoryControls();
       sourceWarning();
     };
@@ -6673,20 +6944,25 @@
       const sessionNotice = sessionRead === "failed" ? "Couldn’t load session messages." :
         sessionRead === "loaded" && !sessionRows.length ? "No session messages." : "";
       const loadingRoom = showRoom() && roomBound() && !roomPage && (roomRead || roomAwaitingBoundary) && !roomStatus;
-      const text = filter === "sessions" && showSessions() ? sessionNotice :
+      const earlier = earlierHistory?.bound && filter !== "team" && filter !== "sessions";
+      const text = earlier ? "Only earlier messages are shown. The portal couldn’t verify the newer messages." :
+        filter === "sessions" && showSessions() ? sessionNotice :
         showRoom() && (roomGeneration || filter === "team") ?
           roomStatus || (!roomBound() ? roomUnavailable : loadingRoom ? "Loading room messages…" : "") : "";
       if (sourceNotice.textContent !== text) sourceNotice.textContent = text;
-      sourceNotice.classList.toggle("warning", !loadingRoom);
+      sourceNotice.classList.toggle("warning", earlier || !loadingRoom);
       sourceNotice.hidden = !text;
     };
-    const updateRoom = async (olderPage = false) => {
-      if (historyStale || !roomCurrent() || roomRead || olderPage && !roomPage?.before) return;
+    const updateRoom = async (olderPage = false, verifiedLeadReturn = false) => {
+      const parkedBinding = verifiedLeadReturn && returningSeat ? seatPaintBinding() : "";
+      if (historyStale && !parkedBinding || !roomCurrent() || roomRead || olderPage && !roomPage?.before) return;
       const read = roomReads.begin(8_000);
       roomRead = read;
       renderHistoryControls();
       sourceWarning();
-      const current = () => read.isCurrent() && roomRead === read && roomCurrent();
+      const current = () => read.isCurrent() && roomRead === read && roomCurrent() &&
+        (!parkedBinding || parkedBinding === seatPaintBinding());
+      const paint = changed => paintRows(changed, Boolean(parkedBinding && returningSeat && historyStale));
       let stepped = false, advanced = false;
       const readRoom = (path, options) => {
         stepped = readSteps;
@@ -6709,7 +6985,7 @@
           if (routes.length !== 1 || !routes[0].token || !status.boundary) throw new Error();
           if (attempt === 0) {
             route = routes[0].token;
-            if (roomPage && roomPage.route !== route) withdrawRoomPage();
+            if (roomPage && roomPage.route !== route) withdrawRoomPage(paint);
             before = olderPage && roomPage?.route === route ? roomPage.before : 0;
           } else if (routes[0].token !== route) throw new Error();
           boundary = status.boundary;
@@ -6740,7 +7016,7 @@
               recheckNewest = true;
               before = 0;
               roomRechecking = Boolean(roomPage);
-              if (roomRechecking) paintRows();
+              if (roomRechecking) paint();
             }
           }
         }
@@ -6759,7 +7035,7 @@
         const continuing = sameRoom && !replacingPage && !interrupted && (roomPage.stream !== "" || !roomRows.length);
         const incomplete = "Message or tool history is incomplete.";
         if (before && !continuing) {
-          withdrawRoomPage();
+          withdrawRoomPage(paint);
           roomStatus = incomplete;
           return;
         }
@@ -6793,12 +7069,12 @@
           const view = views.get(name);
           if (!first && !before && changed.size && view && !view.follows) view.unread = true;
         }
-        paintRows(changed);
+        paint(changed);
       } catch (_) {
         if (!current()) return;
         discardRoom();
         roomStatus = roomUnavailable;
-        paintRows();
+        paint();
       } finally {
         read.finish();
         if (roomRead === read) {
@@ -6810,8 +7086,14 @@
       }
     };
     let filter = filters.length ? "messages" : "all", renderedPage = false;
-    if (room || communicationScope) {
-      const scopedSources = new browser.MutationObserver(() => {
+    if (teamPanel || communicationScope) {
+      const scopedSources = new browser.MutationObserver(changes => {
+        if (changes.some(change => change.target === body || change.target === initialBinding ||
+            ["data-protected-team", "data-protected-roster"].includes(change.attributeName))) {
+          seatPaint.clear();
+          if (returningSeat) invalidateRoomBinding();
+          discardReturningSeat();
+        }
         if (!roomBound()) {
           pauseRoomRead();
           if (historyVisible) roomReads.resume();
@@ -6826,25 +7108,53 @@
         renderHistoryControls();
         sourceWarning();
       });
-      if (room) {
-        scopedSources.observe(room, {attributes: true,
-          attributeFilter: ["data-protected-team", "data-team-irc", "data-team-irc-automatic"]});
+      if (teamPanel) {
+        scopedSources.observe(teamPanel, {attributes: true,
+          attributeFilter: ["data-protected-team", "data-protected-roster", "data-team-irc", "data-team-irc-automatic"]});
+      }
+      if (scopeToken(identity)) {
+        scopedSources.observe(body, {attributes: true, attributeFilter: ["data-session", "data-session-backend",
+          "data-session-observation", "data-lifecycle", "data-lifecycle-target-id", "data-archived"]});
+        scopedSources.observe(initialBinding, {attributes: true, attributeFilter: ["content"]});
       }
       if (communicationScope) scopedSources.observe(communicationPanel, {attributes: true, attributeFilter: ["data-communication-scope"]});
     }
     const visible = (entry, name = filter) => member && entry.kind === "teamMessage" ?
       name === "all" || name === "messages" : transcriptEntryVisible(entry, name);
     const activeView = () => views.get(filter) || allView;
+    readingPosition = transcript ? createEntryReadingPosition(browser) : null;
+    let readingProjection = "";
+    const protectedReadingBinding = () => {
+      const address = member?.address ?? "lead";
+      const proof = page.querySelector(bindingMeta);
+      const roster = teamPanel?.dataset.protectedRoster;
+      if (retired || !boundScope() || !scopeToken(identity) || proof?.content !== identity ||
+          proof.dataset.scope !== scope || !scopeToken(scope) || address !== requestedMember() ||
+          (!member && leadLandingRejected) || (teamPanel && (!teamScope || !roster || teamPanel.dataset.protectedTeam !== teamScope))) return "";
+      if (member && (!scopeToken(member.scope) || memberScopes.get(address) !== member.scope ||
+          [...(memberSelect?.options || [])].find(option => option.value === address)?.dataset.memberScope !== member.scope)) return "";
+      return JSON.stringify([browser.location.origin, slug, backend, body.dataset.sessionObservation,
+        body.dataset.lifecycle, body.dataset.lifecycleTargetId, body.dataset.archived, identity, scope, teamScope, roster, address, member?.scope]);
+    };
+    const mountedRows = new WeakMap();
     const updateOutput = () => { if (newOutput) newOutput.hidden = !activeView().unread; };
     const viewport = transcript && mountProtectedTranscriptViewport({
       page, browser, transcript, entries, queuePanel: page.getElementById("queue-panel"), newOutput,
       getView: activeView, current: () => historyVisible && currentHistoryScope() && !historyLost,
       onIntent: updateOutput,
+      readingRow: node => {
+        const row = mountedRows.get(node);
+        return !earlierHistory && row?.source === "history" && row.entry !== workingCaption?.entry &&
+          !workingToolRows.some(({entry}) => entry === row.entry) ? readingRowIdentity(row.entry, readingProjection) : null;
+      },
+      noteReadingPosition: position => {
+        if (renderedPage && !earlierHistory && !historyStale && !historyLost) readingPosition.note(filter, readingProjection, position);
+      },
+      abortReadingRestore: () => readingPosition.abortRestore(),
     });
-    const mountedRows = new WeakMap();
     const contentWithoutTimestamp = ({timestamp, timestampApproximate, ...content}) => JSON.stringify(content);
-    const renderRows = (changed, reset) => {
-      if (historyStale) return;
+    const renderRows = (changed, reset, roomOnly = false) => {
+      if (historyStale && !roomOnly) return;
       const current = new Map(), separators = new Map();
       if (!reset) {
         for (const node of entries.children) {
@@ -6852,15 +7162,20 @@
           if (node.dataset.transcriptDateKey) separators.set(node.dataset.transcriptDateKey, node);
         }
       }
-      const knownHistory = [...history.rows, ...workingRows()];
+      // The authorized Room result can replace its own rows beside inert paint.
+      // Keep that paint out of both the History model and receipt reconciliation.
+      const parkedHistory = roomOnly ? [...entries.children].filter(node => mountedRows.get(node)?.source !== "room") : [];
+      const knownHistory = roomOnly ? [] : [...history.rows, ...workingRows()];
       const historyRows = filter === "team" || filter === "sessions" ? [] : knownHistory.filter(({entry}) => visible(entry));
-      const visibleSessions = showSessions() ? sessionRows : [];
+      const earlier = earlierHistory && filter === "all";
+      const visibleSessions = !roomOnly && !earlier && showSessions() ? sessionRows : [];
       const participants = new Set(historyRows.filter(({entry}) => entry.kind === "teamMessage").map(({entry}) => entry.itemId));
-      const sharedRoom = showRoom() ? roomRows.filter(({key}) => !participants.has(key)) : [];
+      for (const node of parkedHistory) participants.add(node.dataset.transcriptEntryKey);
+      const sharedRoom = !earlier && showRoom() ? roomRows.filter(({key}) => !participants.has(key)) : [];
       const visibleRows = [...historyRows, ...sharedRoom, ...visibleSessions];
       const dateOccurrences = new Map();
       let lastDate = "";
-      const nodes = [];
+      const nodes = parkedHistory;
       for (const [index, {entry, key}] of visibleRows.entries()) {
         const source = index < historyRows.length ? "history" :
           index < historyRows.length + sharedRoom.length ? "room" : "session";
@@ -6917,8 +7232,10 @@
           if (turns && entry.attachments?.length) message.append(assets.renderAttachments(entry.attachments));
           const footer = page.createElement("div");
           footer.className = "message-footer";
-          footer.append(assets.createTranscriptCopyButton(tool ?
-            {...tool, kind: entry.kind, text: tool.activity.status} : entry));
+          if (!earlierHistory || source !== "history") {
+            footer.append(assets.createTranscriptCopyButton(tool ?
+              {...tool, kind: entry.kind, text: tool.activity.status} : entry));
+          }
           message.append(footer);
           mounted = {source, footer, time: null};
           mountedRows.set(message, mounted);
@@ -6947,12 +7264,12 @@
       nodes.forEach((node, index) => {
         if (entries.children[index] !== node) entries.insertBefore(node, entries.children[index] || null);
       });
-      composer?.reconcileVisible(historyRows, workingCaption?.entry, knownHistory);
+      if (!roomOnly && !earlierHistory) composer?.reconcileVisible(historyRows, workingCaption?.entry, knownHistory);
     };
-    const paintRows = (changed = new Set()) => {
+    const paintRows = (changed = new Set(), roomOnly = false) => {
       // The response can arrive before the browser dispatches a queued scroll event.
       viewport?.captureScroll();
-      renderRows(changed, false);
+      renderRows(changed, false, roomOnly);
       viewport?.restore();
     };
     const clearWorkingCaption = () => {
@@ -6967,6 +7284,7 @@
     };
     const selectFilter = button => {
       if (historyStale || button.dataset.transcriptFilter === filter) return;
+      readingPosition?.cancel();
       viewport?.captureScroll();
       viewport?.resetInput();
       filter = button.dataset.transcriptFilter;
@@ -6988,6 +7306,158 @@
       sourceWarning();
       restoreView();
       if (showRoom()) void updateRoom();
+    };
+    const seatPaintBinding = () => {
+      const roster = teamPanel?.dataset.protectedRoster;
+      const selected = member && [...(memberSelect?.options || [])].find(option => option.value === member.address);
+      if (!boundScope() || !scopeToken(identity) || page.querySelector(bindingMeta)?.content !== identity ||
+          !scopeToken(scope) || !roster ||
+          !teamScope || teamPanel.dataset.protectedTeam !== teamScope ||
+          (!member && leadLandingRejected) ||
+          (member && (!member.scope || memberScopes.get(member.address) !== member.scope ||
+            selected?.dataset.memberScope !== member.scope))) return "";
+      return JSON.stringify([browser.location.origin, slug, backend, body.dataset.sessionObservation,
+        body.dataset.lifecycle, body.dataset.lifecycleTargetId, body.dataset.archived,
+        identity, scope, teamScope, roster, member?.address ?? "lead", member?.scope]);
+    };
+    const rememberSeatPaint = () => {
+      const address = member?.address ?? "lead";
+      const binding = seatPaintBinding();
+      seatPaint.delete(address);
+      if (!binding || !transcript || !renderedPage || earlierHistory || historyLost)
+        return;
+      viewport?.captureScroll();
+      const view = activeView();
+      const maxNodes = 100;
+      const historyNode = node => {
+        if (!node) return false;
+        const source = mountedRows.get(node)?.source;
+        // Room and Sessions require their own proofs.
+        return Boolean(node.dataset.transcriptDateKey) || source === "history" ||
+          returningSeat && source === undefined;
+      };
+      const nodeFor = key => key && entries.querySelector(`[data-transcript-entry-key="${CSS.escape(key)}"]`);
+      const visible = view.follows ? [] : view.anchors || [];
+      let candidatesRemaining = maxNodes;
+      let anchor;
+      if (view.follows) {
+        for (let node = entries.lastElementChild; node && candidatesRemaining; node = node.previousElementSibling) {
+          candidatesRemaining--;
+          if (node.dataset.transcriptEntryKey && historyNode(node)) { anchor = node; break; }
+        }
+      } else {
+        for (const {key} of visible.slice(0, maxNodes)) {
+          const node = nodeFor(key);
+          if (historyNode(node)) { anchor = node; candidatesRemaining--; break; }
+        }
+      }
+      if (visible.length && !anchor) return;
+      const start = anchor || (view.follows ? entries.lastElementChild : entries.firstElementChild);
+      const nodes = [];
+      let markupRemaining = 512 * 1024;
+      let descendantsRemaining = 4096;
+      const keep = (node, readingRow = false) => {
+        const size = node.outerHTML.length;
+        const descendants = 1 + node.querySelectorAll("*").length;
+        if (size > markupRemaining || descendants > descendantsRemaining || nodes.length === maxNodes) {
+          if (!readingRow) return false;
+          // Keep the visible slice whole and exhaust the optional context budget.
+          markupRemaining = descendantsRemaining = candidatesRemaining = 0;
+        } else {
+          markupRemaining -= size;
+          descendantsRemaining -= descendants;
+        }
+        nodes.push(node);
+        return true;
+      };
+      const collect = (first, direction, count, stopBefore = null) => {
+        let node = first;
+        for (let i = 0; node && node !== stopBefore && i < count && candidatesRemaining; node = node[direction], i++) {
+          candidatesRemaining--;
+          if (!historyNode(node)) continue;
+          if (!keep(node)) return null;
+        }
+        return node;
+      };
+      if (view.follows) {
+        if (anchor) {
+          const bounds = historyVisible && !page.hidden && transcript.clientHeight ? transcript.getBoundingClientRect() : null;
+          const visibleTail = !bounds || anchor.getBoundingClientRect().bottom > bounds.top;
+          let previous = anchor.previousElementSibling;
+          if (visibleTail) {
+            keep(anchor, true);
+            while (bounds && previous && previous.getBoundingClientRect().bottom > bounds.top) {
+              if (historyNode(previous)) keep(previous, true);
+              previous = previous.previousElementSibling;
+            }
+          } else if (!keep(anchor)) previous = null;
+          collect(previous, "previousElementSibling", maxNodes - nodes.length);
+        }
+        nodes.reverse();
+      } else {
+        // The viewport already captured its reading rows. Reserve those rows
+        // before spending the balance on either side, even when now hidden.
+        const lastVisible = nodeFor(visible.at(-1)?.key);
+        const end = anchor && lastVisible &&
+          (anchor.compareDocumentPosition(lastVisible) & browser.Node.DOCUMENT_POSITION_FOLLOWING) ? lastVisible : anchor;
+        if (anchor) {
+          for (let node = anchor; node; node = node.nextElementSibling) {
+            if (historyNode(node)) keep(node, true);
+            if (node === end) break;
+          }
+        }
+        const onward = end ? end.nextElementSibling : start;
+        const readingRows = nodes.splice(0);
+        collect(start?.previousElementSibling, "previousElementSibling",
+          Math.min(Math.floor(maxNodes / 3), maxNodes - readingRows.length));
+        nodes.reverse();
+        nodes.push(...readingRows);
+        collect(onward, "nextElementSibling", maxNodes - nodes.length);
+      }
+      if (start && !nodes.some(node => node.dataset.transcriptEntryKey) &&
+          filter !== "team" && filter !== "sessions") return;
+      const fragment = page.createDocumentFragment();
+      for (const node of nodes) {
+        mountedRows.delete(node);
+        for (const image of node.querySelectorAll("img")) {
+          // A parked view must not start a resource read when reattached.
+          if (!image.complete || !image.naturalWidth) {
+            image.removeAttribute("srcset");
+            image.removeAttribute("src");
+          }
+        }
+        fragment.append(node);
+      }
+      const savedViews = new Map([...views, [null, allView]].map(([name, value]) =>
+        [name, {...value, anchors: value.anchors?.slice(0, maxNodes)}]));
+      seatPaint.set(address, {binding, fragment, filter, views: savedViews});
+    };
+    const restoreSeatPaint = () => {
+      const address = member?.address ?? "lead";
+      const saved = seatPaint.get(address);
+      seatPaint.delete(address);
+      if (!saved || saved.binding !== seatPaintBinding()) return;
+      // These filters select their own source, shared across eligible seats.
+      // Preserve the selection and let that source obtain its own proof.
+      if (filter === "team" || filter === "sessions") return;
+      filter = saved.filter;
+      for (const control of filters) {
+        const selected = control.dataset.transcriptFilter === filter;
+        control.classList.toggle("active", selected);
+        control.setAttribute("aria-selected", String(selected));
+        control.tabIndex = selected ? 0 : -1;
+      }
+      for (const [name, value] of saved.views) Object.assign(views.get(name) || allView, value);
+      if (!saved.fragment.childNodes.length && (filter === "team" || filter === "sessions")) return;
+      returningSeat = renderedPage = true;
+      setHistoryStale(true);
+      entries.replaceChildren(saved.fragment);
+      restoreView();
+    };
+    const discardReturningSeat = () => {
+      if (!returningSeat) return;
+      returningSeat = renderedPage = false;
+      entries.replaceChildren();
     };
     page.addEventListener("session-communication-updated", event => {
       if (!communicationBound() || event.detail?.scope !== communicationScope || !currentHistoryScope() || !showSessions()) return;
@@ -7023,13 +7493,80 @@
         selectFilter(filters[next]); filters[next].focus();
       });
     });
+    const replaceHistory = threadId => {
+      reads.pause(); reads.resume();
+      historyRead = null; retryKind = "";
+      displayedOffer = null;
+      planView?.clear();
+      history.clear(threadId);
+    };
+    const resetProjectionPosition = () => {
+      readingPosition?.cancel();
+      viewport?.resetInput();
+      for (const view of [...views.values(), allView]) Object.assign(view, {top: 0, follows: true, unread: false, anchors: []});
+    };
+    const applyEarlierPage = (result, kind) => {
+      const bound = result[protectedHistoryEarlierBound];
+      const replacing = earlierHistory?.bound !== bound;
+      let update;
+      if (kind === "newest") {
+        const newest = JSON.stringify(result.entries);
+        if (!replacing && newest !== earlierHistory.newest) throw changedHistory;
+        if (replacing) {
+          pendingEarlier = "";
+          replaceHistory(result.threadId);
+          seatPaint.delete("lead");
+          returningSeat = false;
+          resetProjectionPosition();
+        }
+        earlierHistory = {bound, newest};
+        forkOpen?.setAttribute("inert", "");
+        if (forkDialog?.open && forkForm.dataset.requestLocked !== "true") forkDialog.close();
+        threadID = result.threadId;
+        workingToolRows = [];
+        workingCaption = null;
+        if (replacing) {
+          newestStatus = "";
+          activeOffers = {};
+          composer?.clearActionMode();
+          // Earlier rows never settle an existing receipt. Keep the delivery
+          // state, but detach its previous History anchors.
+          composer?.clearHistoryAnchors();
+          stop?.holdOffer();
+        }
+        newestApplied = false;
+        rejoiningHistory = restoreScroll = false;
+        setHistoryStale(false);
+        update = history.applyNewest(result);
+        renderedPage = true;
+      } else {
+        if (kind !== "older" || replacing) throw changedHistory;
+        const ids = new Set(history.rows.map(({entry}) => entry.itemId));
+        const knownTurns = new Set(history.rows.map(({entry}) => entry.turnId));
+        if (result.entries.some(entry => ids.has(entry.itemId) || knownTurns.has(entry.turnId))) throw changedHistory;
+        update = history.applyOlder(result);
+      }
+      renderRows(update.changed, replacing);
+      renderHistoryControls();
+      sourceWarning();
+      composer?.update(false);
+      viewport?.restore();
+      updateOutput();
+    };
     const applyPage = (result, isCurrent, kind, requestedGeneration, passiveDelivery = false) => {
       if (!isCurrent()) return;
       if (retired || !currentHistoryScope()) return;
       const projection = result[protectedHistoryProjection];
+      viewport?.captureScroll();
+      if (projection === earlierHistoryVersion) {
+        applyEarlierPage(result, kind);
+        return;
+      }
+      const recoveringEarlier = Boolean(earlierHistory);
+      if (recoveringEarlier && kind !== "newest") throw changedHistory;
       const projected = projection === "public-v1";
       const switching = projected !== publicHistory;
-      if (switching && (kind !== "newest" || !projected && projection !== "strict-v1")) throw changedHistory;
+      if (!recoveringEarlier && switching && (kind !== "newest" || !projected && projection !== "strict-v1")) throw changedHistory;
       // Open rows have no sealed turn group and cannot anchor paging.
       const tools = projected ? [] : result.entries.filter(openToolEntry);
       const captions = member ? result.entries.filter(provisionalInput) : [];
@@ -7041,20 +7578,21 @@
         const open = new Set([...captions, ...tools]);
         result = {...result, entries: result.entries.filter(entry => !open.has(entry))};
       }
-      viewport?.captureScroll();
-      const replacing = switching || rejoiningHistory;
-      const savedViews = replacing ? [...views.values(), allView].filter(view => view.anchors?.length) : [];
+      const replacing = switching || rejoiningHistory || recoveringEarlier;
+      const savedViews = replacing && !recoveringEarlier ? [...views.values(), allView].filter(view => view.anchors?.length) : [];
       const previousKeys = savedViews.length ?
         new Map(history.rows.map(({entry, key}) => [key, entry.itemId])) : null;
       if (replacing) {
         // Cursors belong to their original reader and scope. Replace the
         // displayed snapshot once a current Newest has passed validation.
-        reads.pause(); reads.resume();
-        historyRead = null; retryKind = "";
-        displayedOffer = null;
-        planView?.clear();
-        history.clear(result.threadId);
+        replaceHistory(result.threadId);
+        if (recoveringEarlier) {
+          pendingEarlier = "";
+          resetProjectionPosition();
+        }
       }
+      earlierHistory = null;
+      if (recoveringEarlier) forkOpen?.removeAttribute("inert");
       if (paging || member) {
         const rowContent = entry => {
           const {html: _html, ...content} = entry;
@@ -7112,7 +7650,7 @@
             caption.html !== workingCaption.entry.html)) changed.add(caption.itemId);
         workingCaption = caption ? {entry: caption, key: caption.itemId} : null;
       }
-      if (kind === "newest" && renderedPage && !reset) {
+      if (kind === "newest" && renderedPage && !returningSeat && !reset) {
         const changedRows = [...history.rows, ...workingRows()].filter(({key}) => changed.has(key));
         for (const [name, view] of views.size ? views : [["all", allView]]) {
           if (!view.follows && changedRows.some(({entry}) => visible(entry, name))) view.unread = true;
@@ -7122,13 +7660,24 @@
       const restoredHistory = historyStale;
       if (kind === "newest") {
         rejoiningHistory = false;
+        returningSeat = false;
         setHistoryStale(false);
         queueView?.resumePreviews();
         composer?.observeNewest([...result.entries, ...tools, ...captions]);
       }
       renderRows(changed, reset || replacing);
+      let restoredReadingPosition = false;
       if (kind === "newest") {
         renderedPage = true;
+        readingProjection = result[protectedHistoryProjection] || "protected-page";
+        readingPosition?.bind(protectedReadingBinding());
+        const saved = readingPosition?.take(filter, readingProjection);
+        const point = matchReadingAnchor(saved, readingProjection, result.entries, history.rows, visible);
+        if (point || saved?.tail) {
+          restoredReadingPosition = true;
+          Object.assign(activeView(), {follows: !point, unread: false, anchors: point ? [point] : []});
+          viewport?.resetInput();
+        }
         if (restoreScroll) {
           if (forkOpen && wholeFork) forkOpen.disabled = false;
           viewport?.resetInput();
@@ -7171,15 +7720,17 @@
         if (!member && (reset || changed.size)) protectedSettings?.refresh();
       }
       renderHistoryControls();
+      if (recoveringEarlier) sourceWarning();
       viewport?.restore();
       updateOutput();
+      return restoredReadingPosition;
     };
     const pageCursor = kind => kind === "older" ? history.olderCursor : history.repairCursor;
     const readEarlier = async kind => {
       if (retired || historyStale || !currentHistoryScope() || historyRead) return;
       const cursor = pageCursor(kind);
       if (!cursor) return;
-      if (readSteps && newestRead) {
+      if ((readSteps || earlierHistory) && newestRead) {
         pendingEarlier ||= kind;
         renderHistoryControls();
         return;
@@ -7217,7 +7768,15 @@
         if (!samePage()) return;
         displayedOffer = null;
         composer?.update();
-        if (error.code === "transcript_reset_required") {
+        if (earlierHistory) {
+          if ([401, 403, 404].includes(error.status)) {
+            loseHistory(false);
+          } else {
+            withdrawEarlierHistory();
+            showConnectionLoss(conversationReconnecting, retryHistory);
+          }
+          sync.scheduleRefresh(0);
+        } else if (error.code === "transcript_reset_required") {
           loseHistory();
           sync.scheduleRefresh(0);
         } else if (error.code === "transcript_cursor_expired") {
@@ -7256,6 +7815,7 @@
       void readEarlier(history.repairCursor ? "repair" : retryKind);
     });
     const setComposerOffers = (offers, verified = false, read, passiveDelivery = false) => {
+      if (earlierHistory) return;
       if (read !== undefined && read <= idleThroughActivityRead) return;
       const offered = value => /^[0-9a-f]{64}$/.test(value || "") ? value : "";
       const turn = /^[0-9a-f]{32}$/.test(offers?.turn || "") ? offers.turn : "";
@@ -7290,7 +7850,7 @@
       selected: () => member, currentScope: activeConversation, onChange: activityDisplay.render});
     stop = mountProtectedStop({page, browser, client: activityClient || client, view: composerView, display: activityDisplay,
       currentScope: activeConversation,
-      canStop: leadConversation, consume, refresh: retryHistory,
+      canStop: leadHistoryActions, consume, refresh: retryHistory,
       setComposerOffers: composerEnabled ? setComposerOffers : null,
       activityCurrent: snapshot => member || snapshot[protectedActivityRead] > idleThroughActivityRead ||
         !["working", "goals_active"].includes(snapshot.currentState),
@@ -7322,7 +7882,7 @@
           planView?.clear();
           composer?.update(!passiveDelivery);
         }
-        void queueView?.read(false, false, passiveDelivery);
+        if (!leadLandingPending) void queueView?.read(false, false, passiveDelivery);
       }});
     const refresh = (queueChanged, sent, attempt) => {
       if (queueChanged === true) queueView?.changed(sent, attempt);
@@ -7367,9 +7927,10 @@
         updateGoalActivity?.();
         return;
       }
-      if (historyDispatched) void peerActivity?.refresh();
+      if (!historyDispatched) return;
+      void peerActivity?.refresh();
       void stop?.read();
-      if (!member) void queueView?.read();
+      if (!member && !leadLandingPending) void queueView?.read();
     };
     browser.addEventListener("focus", observeLead);
     page.addEventListener("session-section-change", observeLead);
@@ -7378,12 +7939,15 @@
       window: browser,
       document: page,
       read: async (signal, {renewDeadline} = {}) => {
-        if (recovering) return {binding: await readFreshBinding(signal)};
-        if (!currentHistoryScope()) {
+        if (recovering) {
+          if (requestedMember() !== (member?.address ?? "lead")) return null;
+          return {binding: await readFreshBinding(signal)};
+        }
+        if (!currentHistoryScope() || requestedMember() !== (member?.address ?? "lead")) {
           void refreshRepositories?.();
           return null;
         }
-        if (readSteps && historyRead) {
+        if ((readSteps || earlierHistory) && historyRead) {
           historyRefreshPending = true;
           return null;
         }
@@ -7410,39 +7974,83 @@
           if (!historyDispatched) {
             historyDispatched = true;
             void peerActivity?.refresh();
+            if (!leadLanding) {
+              void stop?.read();
+              if (!member) void queueView?.read();
+            }
           }
           void refreshRepositories?.();
           const sendBinding = checkBinding ? await pending : null;
           currentRead.throwIfAborted();
+          applyRoomLanding(sendBinding);
           if (sendBinding?.scope === scope) readSteps = sendBinding.readSteps;
           if (leadLanding && sendBinding !== undefined) {
             leadLandingRejected = sendBinding === null;
             provedLeadLanding = sendBinding?.scope === scope;
             if (provedLeadLanding) deliveryAdmission = sendBinding.deliveryAdmission;
+            if (leadLandingRejected) {
+              readingPosition?.cancel();
+              seatPaint.clear();
+              if (returningSeat) {
+                invalidateRoomBinding();
+                discardReturningSeat();
+              }
+            }
             composer?.update(false);
           }
           if (sendBinding && sendBinding.scope !== scope) return {fence, denial, leadLanding, sendBinding};
           if (leadLanding && sendBinding) composer?.refreshDeliveries(bindingFence.signal, passiveDelivery);
-          const result = checkBinding ? await readPage(currentRead, undefined, renewDeadline) : await pending;
+          const resultRead = checkBinding ? readPage(currentRead, undefined, renewDeadline) : pending;
+          if (leadLanding && !fence.aborted && !signal.aborted) {
+            void stop?.read();
+            if (provedLeadLanding) {
+              queueView?.revealConversation();
+              void queueView?.read();
+            } else if (leadLandingRejected) queueView?.clear(true);
+          }
+          const result = await resultRead;
           return {result, fence, ...read, denial, leadLanding, sendBinding, passiveDelivery};
         } catch (error) {
-          if (fence.aborted || signal.aborted || !currentHistoryScope()) return null;
+          if (fence.aborted || signal.aborted || !currentHistoryScope() ||
+              requestedMember() !== (member?.address ?? "lead")) return null;
           const denied = [401, 403, 404].includes(error.status);
           const changed = error === changedHistory || error.code === "transcript_reset_required";
+          if (denied || changed) readingPosition?.cancel();
           const unavailable = error.status === 503 && !error[protectedHistoryRetry];
           const transient = historyTransportLost(error) || unavailable;
-          if (transient && canCheckHistoryBinding()) {
-            holdHistoryRead(passiveDelivery);
+          const verifyingEarlierBinding = Boolean(earlierHistory) && !denied;
+          if ((transient || verifyingEarlierBinding) && canCheckHistoryBinding()) {
+            if (verifyingEarlierBinding) {
+              withdrawEarlierHistory();
+            } else {
+              const keepRoom = provedLeadLanding && returningSeat && unavailable && !error.code && roomBound();
+              holdHistoryRead(passiveDelivery, keepRoom);
+              if (provedLeadLanding) {
+                if (keepRoom && !read.countRefresh) void updateRoom(false, true);
+                throw error;
+              }
+            }
             const proofFence = newestFence.signal;
-            const binding = await readFreshBinding(AbortSignal.any([signal, proofFence]), true);
+            const proof = readFreshBinding(AbortSignal.any([signal, proofFence]), true);
+            const binding = await (verifyingEarlierBinding ? proof.catch(() => null) : proof);
             if (proofFence.aborted || signal.aborted || !currentHistoryScope()) return null;
-            if (binding?.scope === scope) throw error;
+            applyRoomLanding(binding);
+            if (binding?.scope === scope) {
+              if (verifyingEarlierBinding) {
+                if (historyStale) {
+                  setHistoryStale(false);
+                  paintRows();
+                }
+                if (!read.countRefresh && leadConversation()) void updateRoom();
+              }
+              throw error;
+            }
             if (binding) { retire(); return {binding}; }
             // A generic refusal does not establish continued authority.
             loseHistory(true, passiveDelivery);
           } else if (historyTransportLost(error)) {
             holdHistoryRead(passiveDelivery);
-          } else if (changed || denied || transient || member && !error[protectedHistoryRetry]) {
+          } else if (earlierHistory || changed || denied || transient || member && !error[protectedHistoryRetry]) {
             loseHistory(!denied, passiveDelivery);
             // A cold History refusal clears Room rows. Recheck the visible
             // Room through its own scope and boundary on this refresh.
@@ -7461,7 +8069,8 @@
       },
       apply: (reply, {isCurrent}) => {
         if (reply && "binding" in reply) { if (isCurrent()) applyFreshBinding(reply.binding); return; }
-        if (!reply || reply.fence.aborted || !currentHistoryScope()) return;
+        if (!reply || reply.fence.aborted || !currentHistoryScope() ||
+            requestedMember() !== (member?.address ?? "lead")) return;
         const {denial, sendBinding} = reply;
         const reauthorized = isCurrent() && sendBinding?.selected === member &&
           (reply.leadLanding && leadLandingPending || denial && denial === composer?.deniedDelivery());
@@ -7471,16 +8080,19 @@
           return;
         }
         if (!reply.result) return;
+        let restoredReadingPosition;
         try {
-          applyPage(reply.result, isCurrent, "newest", undefined, reply.passiveDelivery);
+          restoredReadingPosition = applyPage(reply.result, isCurrent, "newest", undefined, reply.passiveDelivery);
           if (!reply.countRefresh) void updateRoom();
         } catch (error) {
+          readingPosition?.cancel();
           loseHistory(true, reply.passiveDelivery);
           throw error;
         }
         if (isCurrent() && deliveryRefresh === reply.deliveryRefresh) deliveryRefresh = null;
         if (historyLost && isCurrent() && currentScope() && !retired) {
           historyLost = false;
+          if (restoredReadingPosition) viewport?.restore();
           composer?.update(!reply.passiveDelivery);
           ircLookup?.refresh();
           // The sync lane may already have completed a fenced cycle internally.
@@ -7493,6 +8105,11 @@
           }
           composer?.reauthorizeDelivery(denial);
           composer?.update();
+        }
+        if (reply.leadLanding && !reauthorized && !leadLandingRejected) {
+          // History can be valid while the optional write landing is unavailable.
+          // The Queue still has to re-establish its own authority.
+          void queueView?.read();
         }
         if (pendingEarlier && isCurrent() && currentHistoryScope()) {
           const kind = pendingEarlier;
@@ -7508,7 +8125,8 @@
         }
         if (state.status === "offline") deliveryRefresh = null;
         if (historyLost) return;
-        if (!historyStale && (state.status === "offline" || state.status === "reconnecting" && !state.httpStatus)) {
+        if (!historyStale && (state.status === "offline" ||
+            state.status === "reconnecting" && !state.httpStatus && (!earlierHistory || earlierHistory.bound))) {
           holdHistoryRead(Boolean(deliveryRefresh));
         }
         if (state.showWarning && (state.status === "offline" || state.status === "reconnecting" &&
@@ -7607,14 +8225,16 @@
       const uploadClient = page.getElementById("message-uploads") && assets.createUploadClient &&
         assets.createUploadClient(`/uploads/s-${encodeURIComponent(slug)}`, {
           fetch: (path, options) => {
-            if (!leadConversation()) return Promise.reject(Object.assign(new Error("File is unavailable"), {status: 403}));
+            if (!leadConversation() || earlierHistory && (options.method || "GET") !== "GET") {
+              return Promise.reject(Object.assign(new Error("File is unavailable"), {status: 403}));
+            }
             const headers = new Headers(options.headers);
             headers.set("X-Workspace-Conversation-Scope", scope);
             return fetchRequest(path, {...options, headers});
           },
           XMLHttpRequest: browser.XMLHttpRequest ? class extends browser.XMLHttpRequest {
             send(content) {
-              if (!leadConversation()) { this.dispatchEvent(new Event("abort")); return; }
+              if (!leadHistoryActions()) { this.dispatchEvent(new Event("abort")); return; }
               this.setRequestHeader("X-Workspace-Conversation-Scope", scope);
               return super.send(content);
             }
@@ -7646,6 +8266,7 @@
         composerOffers: composerEnabled ? () => member ? null : activeOffers : null,
         consume: () => { if (member) memberFrontier = ""; else consume(); }, refresh, presentPending: queueView?.presentPending,
         holdPreview: () => !historyVisible || historyStale,
+        historyDisplayOnly: () => Boolean(earlierHistory),
         selectedTarget, paintLocal: () => verifiedLanding && !historyLost && activeConversation(), deliveryAPI, deliveryAccess, deliveryDraftAccess,
         onDeliverySent: scheduleDeliveryRefresh,
       });
@@ -7771,7 +8392,7 @@
       clearNavigation = navigation.clear;
       refreshRepositories = navigation.refresh;
     }
-    const rail = mountSessionRail(page, browser);
+    const rail = mountSessionRail(page, browser, readingPosition?.flush);
     const tabs = rail.sessionTabs.map(tab => tab.dataset.sessionTab);
     const activateSettingsHash = mountSettingsTabs(page, browser);
     function openMember(address, memberScope) {
@@ -7780,13 +8401,26 @@
       target.search = "";
       if (address !== "lead") target.searchParams.set("member", address);
       target.hash = "codex";
-      if (target.href !== browser.location.href) browser.history.pushState(null, "", target.href);
+      if (target.href !== browser.location.href) {
+        readingPosition?.flush();
+        browser.history.pushState(null, "", target.href);
+      }
       selectSection();
     }
     const selectMember = () => {
-      if (retired) return;
       const address = requestedMember();
-      if (address === (member?.address ?? "lead")) return;
+      if (retired) {
+        if (address !== (member?.address ?? "lead")) {
+          seatPaint.clear();
+          clear(false, false, true);
+          if (memberSelect) memberSelect.value = address;
+        }
+        return false;
+      }
+      if (address === (member?.address ?? "lead")) return false;
+      rememberSeatPaint();
+      // Remove the outgoing DOM before the next seat becomes current.
+      entries.replaceChildren();
       composer?.rememberDeliveryDraft();
       member = address === "lead" ? null : {address, scope: memberScopes.get(address)};
       deliveryAdmission = null;
@@ -7796,7 +8430,6 @@
       const memberKey = member?.scope && memberDirectKeys.get(address);
       conversationPanel?.toggleAttribute("data-protected-member-composer", Boolean(memberKey));
       composer?.selectTarget(member ? memberKey || "" : directKey, member ? memberClient(member) : client);
-      page.dispatchEvent(new browser.CustomEvent("session-transcript-filter-change", {detail: member ? "" : filter}));
       if (memberSelect) memberSelect.value = address;
       conversationPanel?.toggleAttribute("data-protected-member", Boolean(member));
       const hideFork = Boolean(member && (!wholeFork || !member.scope));
@@ -7811,26 +8444,34 @@
       composer?.pause();
       stop?.clear();
       peerActivity?.pause(true);
-      clear();
+      clear(false, false, false, true);
       invalidateHistoryOffer();
       threadID = newestStatus = "";
       publicHistory = historyLost = false;
+      restoreSeatPaint();
+      page.dispatchEvent(new browser.CustomEvent("session-transcript-filter-change", {detail: member ? "" : filter}));
       assets.renderConnectionStatus(notice, {status: "connected"}, refresh);
-      sync.retry();
-      sync.scheduleRefresh(0);
+      return true;
     };
     memberSelect?.addEventListener("change", () => openMember(memberSelect.value, memberScopes.get(memberSelect.value)));
     const selectSection = () => {
-      selectMember();
-      if (rail.activateResourceHash()) return;
-      rail.activateSessionTab(activateSettingsHash() ? "settings" :
-        sessionTabFromLocation(browser.location, tabs, rail.defaultSessionTab));
+      const changed = selectMember();
+      readingPosition?.bind(protectedReadingBinding());
+      if (!rail.activateResourceHash()) {
+        rail.activateSessionTab(activateSettingsHash() ? "settings" :
+          sessionTabFromLocation(browser.location, tabs, rail.defaultSessionTab));
+      }
+      if (changed) {
+        sync.retry();
+        sync.scheduleRefresh(0);
+      }
     };
     browser.addEventListener("hashchange", selectSection);
     browser.addEventListener("popstate", selectSection);
     selectSection();
     if (!tabs.length) observeLead();
     const observeVisibility = () => {
+      if (page.hidden || !inPage) readingPosition?.flush();
       observeLead();
       if (!currentScope()) {
         protectedSettings?.suspend(!boundScope());
@@ -8541,7 +9182,7 @@
       storeQueueAttempt, storeRequestInputDraft, storeSendAttempt,
       captureTranscriptDisclosureState, captureTranscriptViewState, hasTranscriptPagingHelpers,
       legacyTranscriptEntryKey, legacyTranscriptChanges, piTranscriptEntryKey, splitPiTranscriptEntries,
-      refreshLegacyTranscriptView,
+      refreshLegacyTranscriptView, createEntryReadingPosition, decodeReadingPosition, matchReadingAnchor,
       cleanupCompletedDeleteStorage,
       encodeQuestionAnswer,
       createReadScope, createTimingClock, projectActivityDisplay, createActivityPresentation, activityAge, activityPresentation, fileChangeDiffs, formatElapsed, queueWaitPresentation, indexStatusFreshForPage,
@@ -8558,10 +9199,11 @@
   }
 
   const body = document.body;
+  const conversationModule = import("/codex/assets/conversation.js?v=53");
   // Coordination can publish the first reservation count while assets load.
   const applyCount = body.dataset.session && !body.hasAttribute("data-protected-lead")
     ? mountResourceCounts(document) : null;
-  const conversationAssets = await import("/codex/assets/conversation.js?v=53");
+  const conversationAssets = await conversationModule;
   sharedTranscriptPresentation = conversationAssets.transcriptEntryPresentation;
   sharedTranscriptVisible = conversationAssets.transcriptEntryVisible;
   refreshPolicy = conversationAssets.refreshPolicy;
@@ -8645,8 +9287,19 @@
   const piBackend = body.dataset.sessionBackend === "pi";
   const piPageScope = createPiConversationScope({body, fetchRequest: globalThis.fetch.bind(globalThis)});
   let piWorkflows = null, goalView = null, goalPolicyView = null, goalPageInvalid = false, goalIsCurrent = () => false;
+  let codexGoalRead = null, codexGoalReady = false, codexGoalConfirmedEdit = null;
+  const pauseCodexGoal = () => {
+    const confirmed = codexGoalReady;
+    codexGoalRead?.abort.abort();
+    codexGoalRead = null;
+    codexGoalReady = false;
+    codexGoalConfirmedEdit = null;
+    if (codexBackend) goalView?.refreshAccess();
+    if (confirmed) updateMessageActions();
+  };
   const invalidateGoalPage = (options = {}) => {
     goalPageInvalid = true;
+    pauseCodexGoal();
     goalView?.invalidate(options);
     goalPolicyView?.suspend(options.reloadRequired ? "Reload this page to view automatic goal settings." : "");
   };
@@ -8776,23 +9429,49 @@
   client.isCurrentConversation = () => !piBackend || piPageScope.current();
 
   let currentThreadId = body.dataset.threadId || "";
+  const codexReadingPosition = codexBackend && document.getElementById("transcript") ?
+    createEntryReadingPosition(window) : null;
+  const codexReadingBinding = () => {
+    const {sessionObservation, rootThreadId, lifecycle, lifecycleTargetId, archived} = body.dataset;
+    const requested = new URLSearchParams(location.search).getAll("member");
+    if (!sessionObservation || !rootThreadId || !currentThreadId || !conversationID || requested.length > 1 ||
+        (requested[0] || "lead") !== (selectedMember || "lead")) return "";
+    return JSON.stringify([location.origin, slug, "codex", lifecycle, lifecycleTargetId, archived,
+      selectedMember || "lead", sessionObservation, rootThreadId, conversationID, currentThreadId]);
+  };
+  codexReadingPosition?.bind(codexReadingBinding());
+  let codexReadingProjection = "";
   const goalBinding = () => JSON.stringify([body.dataset.session, body.dataset.sessionObservation,
-    body.dataset.conversationId, body.dataset.conversationScope, body.dataset.selectedMember, currentThreadId]);
+    body.dataset.conversationId, body.dataset.conversationScope, body.dataset.selectedMember, currentThreadId,
+    ...(codexBackend ? [body.dataset.sessionBackend, body.dataset.rootThreadId, body.dataset.lifecycleTargetId,
+      body.dataset.archived] : [])]);
   const initialGoalBinding = goalBinding();
   goalIsCurrent = () => !goalPageInvalid && goalBinding() === initialGoalBinding && client.isCurrentConversation();
-  if (document.getElementById("goal-strip")) {
+  const goalStrip = document.getElementById("goal-strip");
+  const activeGoal = () => goalView?.hasActiveGoal() && (!codexBackend || codexGoalReady);
+  const mountGoal = async () => {
     try {
-      const {mountGoalView} = await import("/static/goal-ui.js?v=5");
+      const {mountGoalView, validGoalSnapshot} = await import("/static/goal-ui.js?v=5");
       if (goalIsCurrent()) goalView = mountGoalView({document, isCurrent: goalIsCurrent,
-        canWrite: () => document.getElementById("goal-strip").dataset.goalWrite === "true" && interactive && !executionHeld,
-        readGoal: options => client.goal(options), writeGoal: (change, options) => client.mutateGoal(change, options),
+        canWrite: () => goalStrip.dataset.goalWrite === "true" && interactive && !executionHeld &&
+          (!codexBackend || codexMemberReady && !document.hidden &&
+            (codexGoalReady || codexGoalConfirmedEdit === goalView?.capture())),
+        readGoal: async options => {
+          const snapshot = await client.goal(options);
+          // A mutation already underway has its own fresh confirmation.
+          if (codexBackend && !options.signal.aborted && goalIsCurrent()) codexGoalConfirmedEdit = goalView.capture();
+          return snapshot;
+        },
+        writeGoal: (change, options) => client.mutateGoal(change, options),
         onSettled: () => sync?.scheduleRefresh(0), confirm: message => globalThis.confirm(message)});
+      return validGoalSnapshot;
     } catch (_) {
-      const strip = document.getElementById("goal-strip");
       document.getElementById("goal-summary").textContent = "Information unavailable";
-      strip.hidden = false; strip.disabled = true;
+      goalStrip.hidden = false; goalStrip.disabled = true;
     }
-  }
+  };
+  const goalMounted = goalStrip ? mountGoal() : null;
+  if (!codexBackend && goalMounted) await goalMounted;
   let selectedWorkerProviderLabel = "";
   const setDaybreakBadge = (badge, state) => {
     if (badge) badge.hidden = state !== "on";
@@ -11255,7 +11934,7 @@
   restoreManagedCreationDrafts();
   if (document.querySelector("[data-model-select]")) loadModels();
 
-  const {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab, activateResourceHash} = mountSessionRail(document, window);
+  const {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab, activateResourceHash} = mountSessionRail(document, window, codexReadingPosition?.flush);
   const activateSettingsHash = mountSettingsTabs(document, window);
   const activateSessionHash = () => {
     if (activateResourceHash()) return;
@@ -11367,6 +12046,7 @@
   }
   document.getElementById("codex-member")?.addEventListener("change", (event) => {
     resetImageViewer();
+    codexReadingPosition?.flush();
     const target = new URL(location.href);
     const member = event.target.value;
     if (member === "lead") target.searchParams.delete("member");
@@ -11886,12 +12566,14 @@
     codexMemberReady = ready;
     if (!ready) {
       dispatchReadReady = false;
+      pauseCodexGoal();
       document.getElementById("message-send")?.toggleAttribute("disabled", true);
     }
     document.getElementById("codex-member")?.toggleAttribute("disabled", !ready);
     for (const controls of document.querySelectorAll(
       "#message-form .chat-actions, #message-uploads, #message-receipts, #queue-panel, #pending, #plan-actions, #codex-settings-dialog, #session-recovery button",
     )) controls.inert = !ready;
+    goalView?.refreshAccess();
   };
   const refreshSessionDetails = async () => {
     liveSettingsController?.refreshProvider(); teamSettingsController?.refreshProvider();
@@ -11909,6 +12591,7 @@
       const payload = await client.details({signal: read.signal});
       if (!currentDetails() || read.signal.aborted) return;
       if (payload.observationIdentity && payload.observationIdentity !== body.dataset.sessionObservation) {
+        codexReadingPosition?.cancel();
         invalidateGoalPage();
         throw new Error("Session identity changed. Reload the session.");
       }
@@ -11937,6 +12620,7 @@
         const membersKnown = Array.isArray(payload.readyMembers);
         if (selectedMember && membersKnown && !payload.readyMembers.includes(selectedMember)) {
           setCodexMemberReady(false);
+          codexReadingPosition?.cancel();
           const target = new URL(location.href);
           target.searchParams.delete("member");
           target.hash = "codex";
@@ -12039,8 +12723,10 @@
     }
   };
   const suspendPageReads = (leaving = false) => {
+    codexReadingPosition?.flush();
     dispatchReadReady = false;
     setCodexMemberReady(false);
+    pauseCodexGoal();
     pageLeaving ||= leaving;
     pageReads.pause(); pauseFiles(); clearTimeout(detailsTimer); detailsTimer = null;
     pauseConversationReads();
@@ -12656,7 +13342,18 @@
     if (view.unread && transcriptReadable() && shouldFollowTranscript(transcript)) view.unread = false;
     if (newOutput) newOutput.hidden = !view.unread;
   };
+  const noteCodexReadingPosition = view => {
+    if (!codexReadingPosition || !codexReadingProjection || !transcriptInitialized || !conversationSectionActive || !transcriptReadable()) return;
+    const position = view.follow ? {tail: true} : firstReadablePosition(transcript, transcriptEntriesRoot.children,
+      node => {
+        const entry = transcriptNodeEntries.get(node);
+        if (latestThreadPayload?.status === "active" && entry?.turnId === latestThreadPayload.latestTurnId) return null;
+        return readingRowIdentity(entry, codexReadingProjection);
+      });
+    codexReadingPosition.note(transcriptFilter, codexReadingProjection, position);
+  };
   const followTranscript = () => {
+    codexReadingPosition?.abortRestore();
     resetHistoryNavigation();
     const view = transcriptViews.get(transcriptFilter);
     view.follow = true;
@@ -12665,9 +13362,11 @@
     if (transcriptScrollTimer !== null) clearTimeout(transcriptScrollTimer);
     transcript.scrollTop = transcript.scrollHeight;
     scrollbarLastTop = historyScrollTop();
+    noteCodexReadingPosition(view);
     updateNewOutput();
   };
   const beginTranscriptScroll = (pause = false) => {
+    codexReadingPosition?.abortRestore();
     transcriptUserScroll = true;
     if (pause) transcriptViews.get(transcriptFilter).follow = false;
     if (transcriptScrollTimer !== null) clearTimeout(transcriptScrollTimer);
@@ -12704,6 +13403,7 @@
       event.clientX >= bounds.right - 22 && event.clientX <= bounds.right &&
       event.clientY >= bounds.top && event.clientY <= bounds.bottom &&
       transcript.scrollHeight > transcript.clientHeight ? event.pointerId : null;
+    if (scrollbarPointer !== null) codexReadingPosition?.abortRestore();
     scrollbarLastTop = historyScrollTop();
     scrollbarFresh = scrollbarPointer !== null && Boolean(canReadOlderHistory());
   }, true);
@@ -12737,6 +13437,7 @@
     view.follow = transcriptFollowOnScroll(view.follow, transcript, transcriptUserScroll || transcriptPointerDown);
     view.scrollTop = transcript.scrollTop;
     view.initialized = true;
+    if (transcriptUserScroll || transcriptPointerDown || upwardScrollbarDrag) noteCodexReadingPosition(view);
     updateNewOutput();
     if (upwardScrollbarDrag && position <= 200 && canReadOlderHistory()) {
       clearHistoryInput();
@@ -12757,6 +13458,7 @@
   document.addEventListener("session-section-change", (event) => {
     const wasActive = conversationSectionActive;
     conversationSectionActive = event.detail === "codex";
+    codexReadingPosition?.bind(codexReadingBinding());
     if (!conversationSectionActive) return;
     if (!wasActive) scheduleRefresh(0);
     if (!transcriptReadable()) return;
@@ -12770,6 +13472,8 @@
   addEventListener("pageshow", resizeTranscript);
   addEventListener("pagehide", resetHistoryNavigation);
 
+  const canStopConversation = () => interactive && !executionHeld && (threadActive || activeGoal()) &&
+    (codexBackend || composerReady) && (client.isCurrentConversation?.() ?? true);
   const updateMessageActions = () => {
     checkCodexRecovery();
     if (piBackend) updatePiPlanConversation();
@@ -12788,7 +13492,7 @@
       queueTitle: daybreakOn ? "Daybreak requires a direct send." : "",
     });
     if (queueStart) queueStart.disabled = daybreakOn || !interactive || threadActive || queueStartInFlight || liveSettingsSaving;
-    composerView?.setInterruptEnabled(interactive && !executionHeld && (threadActive || goalView?.hasActiveGoal()) && (codexBackend || composerReady) && (client.isCurrentConversation?.() ?? true));
+    composerView?.setInterruptEnabled(canStopConversation());
     const inputStatus = document.getElementById("message-input-status");
     if (inputStatus) { inputStatus.textContent = inputBlockedReason; inputStatus.hidden = !inputBlockedReason; }
   };
@@ -13045,7 +13749,7 @@
     }
   };
 
-  const patchTranscriptEntries = (rows, changed, {follow = false, prepend = false} = {}) => {
+  const patchTranscriptEntries = (rows, changed, {follow = false, prepend = false, readingAnchor = null} = {}) => {
     rows = displayedTranscriptRows(rows);
     changed = new Set([...changed, ...rows.filter(row => row.entry.kind === "sessionMessage" || row.entry.piPlanId || piBackend && piLiveEntries.includes(row.entry)).map(row => row.key)]);
     resetHistoryNavigation();
@@ -13053,7 +13757,7 @@
       .map((node) => [node.dataset.transcriptEntryKey, node]));
     const oldDates = new Map([...transcriptEntriesRoot.children].filter((node) => node.dataset.transcriptDateKey)
       .map((node) => [node.dataset.transcriptDateKey, node]));
-    const anchor = !follow ? firstVisibleTranscriptRow(transcript, transcriptEntriesRoot.children) : null;
+    const anchor = !follow && !readingAnchor ? firstVisibleTranscriptRow(transcript, transcriptEntriesRoot.children) : null;
     const anchorTop = anchor?.getBoundingClientRect().top;
     const anchorKey = anchor?.dataset.transcriptEntryKey;
     const anchorDateKey = anchor?.dataset.transcriptDateKey;
@@ -13107,7 +13811,10 @@
     const currentAnchor = anchor?.isConnected ? anchor : desired.find((node) =>
       (anchorKey && node.dataset.transcriptEntryKey === anchorKey) ||
       (anchorDateKey && node.dataset.transcriptDateKey === anchorDateKey));
-    if (follow) transcript.scrollTop = transcript.scrollHeight;
+    const readingRow = readingAnchor && desired.find(node => node.dataset.transcriptEntryKey === readingAnchor.key);
+    if (readingRow) {
+      transcript.scrollTop += readingRow.getBoundingClientRect().top - transcript.getBoundingClientRect().top - readingAnchor.offset;
+    } else if (follow) transcript.scrollTop = transcript.scrollHeight;
     else if (currentAnchor && Number.isFinite(anchorTop)) {
       transcript.scrollTop += currentAnchor.getBoundingClientRect().top - anchorTop;
     } else if (prepend) transcript.scrollTop = previousTop + Math.max(0, transcript.scrollHeight - previousHeight);
@@ -13162,6 +13869,7 @@
     button.addEventListener("click", () => {
       const nextFilter = button.dataset.transcriptFilter;
       if (!transcriptViews.has(nextFilter) || nextFilter === transcriptFilter) return;
+      codexReadingPosition?.cancel();
       resetHistoryNavigation();
       saveTranscriptView();
       transcriptFilter = nextFilter;
@@ -13178,6 +13886,7 @@
       view.scrollTop = transcript.scrollTop;
       scrollbarLastTop = historyScrollTop();
       view.initialized = true;
+      noteCodexReadingPosition(view);
       updateNewOutput();
     });
   });
@@ -13231,6 +13940,7 @@
     if (piBackend && !composerReady && kind !== "newest") return;
     const threadChanged = Boolean(currentThreadId && currentThreadId !== payload.threadId);
     if (threadChanged) {
+      codexReadingPosition?.cancel();
       clearCodexReceiptCheck();
       if (stopNotice && stopNotice.threadId !== payload.threadId) {
         stopNotice = null;
@@ -13260,7 +13970,7 @@
     const historyPayload = piBackend ? {...payload, entries: projected.entries} : payload;
     transcriptTimestamps.observe(historyPayload);
     const view = transcriptViews.get(transcriptFilter);
-    const follow = transcriptReadable() && (!transcriptInitialized || threadChanged || kind === "newest" && view.follow);
+    let follow = transcriptReadable() && (!transcriptInitialized || threadChanged || kind === "newest" && view.follow);
     saveTranscriptView();
     const previousEntries = [...transcriptEntries, ...piLiveEntries];
     const update = transcriptHistory ? (kind === "older" ? transcriptHistory.applyOlder(historyPayload) :
@@ -13283,7 +13993,19 @@
         content: (entry, index, entries, disclosures) => transcriptVisibleContent(appendMessage(entry, index, entries, disclosures, true)),
       });
     }
-    if (transcriptHistory) patchTranscriptEntries(transcriptHistory.rows, update.changed, {follow, prepend: kind !== "newest"});
+    let readingAnchor = null;
+    if (codexReadingPosition && kind === "newest") {
+      codexReadingProjection = payload.legacy ? "codex-legacy" : "codex-page";
+      codexReadingPosition.bind(codexReadingBinding());
+      const saved = codexReadingPosition.take(transcriptFilter, codexReadingProjection);
+      if (transcriptHistory && saved && conversationSectionActive && transcriptReadable()) {
+        readingAnchor = matchReadingAnchor(saved, codexReadingProjection, payload.entries, transcriptHistory.rows, entry =>
+          transcriptEntryVisible(entry, transcriptFilter) &&
+          !(payload.status === "active" && entry.turnId === payload.latestTurnId));
+        if (readingAnchor || saved.tail) view.follow = follow = !readingAnchor;
+      }
+    }
+    if (transcriptHistory) patchTranscriptEntries(transcriptHistory.rows, update.changed, {follow, prepend: kind !== "newest", readingAnchor});
     else {
       refreshLegacyTranscriptView(transcript, view, follow, (disclosures) =>
         renderTranscriptEntries(transcriptEntries, disclosures), transcriptEntriesRoot);
@@ -13360,6 +14082,7 @@
       } else metadataRetryDelay = refreshPolicy.retryInitialMs;
     }
     transcriptInitialized = true;
+    noteCodexReadingPosition(view);
     observePageReceipts(transcriptEntries, currentThreadId);
     renderMessageReceipts();
     renderHistoryControls();
@@ -14877,7 +15600,8 @@
       submit: () => submitMessage(false), queue: () => submitMessage(true),
     });
     listen(interruptButton, "click", async () => {
-      if (!dispatchCurrent() || interruptButton.disabled || piBackend && (!interactive || executionHeld)) return;
+      if (!dispatchCurrent() || interruptButton.disabled ||
+          codexBackend && !canStopConversation() || piBackend && (!interactive || executionHeld)) return;
       const notice = stopNotice = {threadId: currentThreadId, turnId: latestThreadPayload?.latestTurnId, continued: false, confirmed: false};
       composerView?.setInterruptPending(true);
       showStopFeedback("Stopping…");
@@ -15643,19 +16367,93 @@
   });
 
   let lastSyncStatus = "";
+  const readCodexGoal = goal => {
+    goal.started = false;
+    const read = pageReads.begin();
+    const signal = AbortSignal.any([goal.abort.signal, read.signal]);
+    return goalMounted.then(async validSnapshot => {
+      if (!goalView || !goalIsCurrent() || goal.binding !== goalBinding() || signal.aborted) return null;
+      const observedEpoch = goal.epoch = goalView.capture();
+      goal.started = true;
+      try {
+        const snapshot = await client.goal({signal});
+        return {snapshot, epoch: observedEpoch, valid: validSnapshot(snapshot)};
+      } catch (error) {
+        return {error: read.error(error), epoch: observedEpoch};
+      }
+    }).finally(read.finish);
+  };
+  const settleCodexGoal = async goal => {
+    try {
+      for (;;) {
+        const observation = await goal.result;
+        if (codexGoalRead !== goal || goal.abort.signal.aborted || pageReads.paused || document.hidden ||
+            !goalIsCurrent() || goal.binding !== goalBinding() ||
+            !observation || observation.epoch !== goalView.capture()) return;
+        if (goal.refreshPending) {
+          // A newer hint makes this observation ineligible for Goal actions.
+          // Fold overlapping hints into one follow-up on the same binding.
+          codexGoalReady = false;
+          goalView.refreshAccess();
+          updateMessageActions();
+          goal.refreshPending = false;
+          goal.result = readCodexGoal(goal);
+          continue;
+        }
+        codexGoalReady = observation.valid === true && observation.snapshot?.threadId === currentThreadId;
+        const goalIdle = goal.historyStatus === "idle" || threadStatusBadge.isVerifiedIdle(currentThreadId);
+        goalView.apply(observation.snapshot?.threadId === currentThreadId || observation.error ? observation :
+          {error: new Error("Goal identity changed.")}, {idle: goalIdle && !currentActivityDisplay().active});
+        updateMessageActions();
+        return;
+      }
+    } finally {
+      if (codexGoalRead === goal) codexGoalRead = null;
+    }
+  };
+  const observeCodexGoal = historySignal => {
+    if (!goalMounted || !goalIsCurrent()) {
+      if (codexGoalRead || codexGoalReady) pauseCodexGoal();
+      return null;
+    }
+    const binding = goalBinding(), epoch = goalView?.capture();
+    if (!codexGoalRead || codexGoalRead.binding !== binding || codexGoalRead.epoch !== epoch) {
+      if (codexGoalRead?.binding === binding) codexGoalRead.abort.abort();
+      else if (codexGoalRead) pauseCodexGoal();
+      const goal = {abort: new AbortController(), binding, epoch};
+      codexGoalRead = goal;
+      goal.result = readCodexGoal(goal);
+    } else if (codexGoalRead.started) codexGoalRead.refreshPending = true;
+    const goal = codexGoalRead;
+    goal.historySignal = historySignal;
+    goal.historyApplied = false;
+    historySignal.addEventListener("abort", () => {
+      // Sync ends its signal even after applying successful History.
+      if (codexGoalRead === goal && goal.historySignal === historySignal && !goal.historyApplied) pauseCodexGoal();
+    }, {once: true});
+    return goal;
+  };
   const restartConversationSync = () => {
   sync?.destroy();
+  pauseCodexGoal();
   sync = conversationAssets.createConversationSync({
     live: interactive && !executionHeld, eventsPath: interactive && !executionHeld ? (piBackend ? piPageScope.eventsPath(client.eventsPath()) : client.eventsPath()) : null,
     read: signal => {
       const settingsGeneration = settingsWriteGeneration, epoch = piPageScope.epoch, dispatchRevision = piDispatchRevision;
       const binding = activityDisplayBinding();
       transcriptActivityRead = {signal, binding};
-      updateCodexWork();
       const reading = pagingHelpersAvailable ?
         conversationAssets.readTranscriptPage(client, {signal, legacy: pagingUnavailable}) : client.thread({signal});
+      updateCodexWork();
       // Goal-only native events invalidate this same owner even when no
       // transcript item changed. Unsupported pages perform no goal reads.
+      if (codexBackend) {
+        const codexGoal = observeCodexGoal(signal);
+        return reading.then(payload => ({...payload, settingsGeneration, codexGoal}), error => {
+          if (!signal.aborted && error.code === "transcript_reset_required") codexReadingPosition?.cancel();
+          throw error;
+        });
+      }
       const goalEpoch = goalView?.capture?.();
       const goalReading = goalView ? Promise.resolve().then(() => client.goal({signal})).then(
         snapshot => ({snapshot, epoch: goalEpoch}), error => ({error, epoch: goalEpoch}),
@@ -15671,13 +16469,29 @@
       const appliedRead = transcriptActivityRead;
       dispatchReadReady = false;
       if (piBackend) piIdleRevision = piDeliveryRevision = null;
-      const wasActive = threadActive;
+      const wasActive = threadActive, previousStatus = latestThreadPayload?.status;
       renderThread(thread, isCurrent);
       if (!isCurrent()) return;
-      goalView?.apply(thread.goalObservation?.snapshot?.threadId === currentThreadId || thread.goalObservation?.error ?
-        thread.goalObservation : {error: new Error("Goal identity changed.")},
-        {idle: thread.status === "idle" || threadStatusBadge.isVerifiedIdle(currentThreadId)});
-      goalPolicyView?.setIdle(thread.status === "idle" || threadStatusBadge.isVerifiedIdle(currentThreadId));
+      const idle = () => thread.status === "idle" || threadStatusBadge.isVerifiedIdle(currentThreadId);
+      if (codexBackend) {
+        if (codexGoalReady && previousStatus !== thread.status && !idle()) {
+          codexGoalReady = false;
+          goalView?.refreshAccess();
+        }
+        const goal = thread.codexGoal;
+        if (goal && codexGoalRead === goal) {
+          goal.historyApplied = true;
+          goal.historyStatus = thread.status;
+          if (!goal.observing) {
+            goal.observing = true;
+            void settleCodexGoal(goal);
+          }
+        }
+      } else {
+        goalView?.apply(thread.goalObservation?.snapshot?.threadId === currentThreadId || thread.goalObservation?.error ?
+          thread.goalObservation : {error: new Error("Goal identity changed.")}, {idle: idle()});
+      }
+      goalPolicyView?.setIdle(idle());
       updateMessageActions();
       transcriptActivityRead = null;
       transcriptReadFailed = false; updateCodexWork(true);
@@ -15713,8 +16527,14 @@
       }
       if (state.error || state.httpStatus || state.status === "offline") { transcriptActivityRead = null; transcriptReadFailed = true; updateCodexWork(true); }
       if (state.error || state.httpStatus || state.status === "offline") dispatchReadReady = false;
+      const streamRecovery = lastSyncStatus === "connected" && ["syncing", "reconnecting"].includes(state.status);
+      if (codexBackend && (streamRecovery || state.error || state.httpStatus || state.status === "offline")) pauseCodexGoal();
       if (codexBackend && (state.error || state.httpStatus || ["offline", "reconnecting"].includes(state.status))) {
         dispatchReadReady = false;
+        if ([401, 403, 404].includes(state.httpStatus)) {
+          codexReadingProjection = "";
+          codexReadingPosition?.cancel();
+        }
         resetCodexRecovery(state.httpStatus);
       }
       if (piBackend && (state.error || state.httpStatus)) { piIdleRevision = piDeliveryRevision = null; updateMessageActions(); }
