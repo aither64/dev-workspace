@@ -16,6 +16,7 @@ require_relative 'workspace-profile-identity'
 require_relative 'workspace-maintenance'
 require_relative 'workspace-session-services'
 require_relative 'workspace-session-backends'
+require_relative 'workspace-start-options'
 require_relative 'workspace-codex-providers'
 require_relative 'workspace-coordination-host'
 require_relative 'workspace-coordination-claims-host'
@@ -1916,7 +1917,9 @@ module DevWorkspaceHost
           argv.drop(2).any? { |arg| arg == '--grant-id' || arg.start_with?('--grant-id=') || arg == '--request-stdin' } ||
         argv.first(2) == %w[communication allow] && argv.include?('--request-stdin') && !@env['DEV_WORKSPACE_HOST_HOME'].to_s.empty?
       command = communication_report ? 'communication-report' : argv.first
-      runtime_package, command_package = dispatch_serving_packages(entry, command, managed_lifecycle:, managed_start:)
+      paired_daybreak = !managed_start && name && codex_daybreak_team_start?(argv) && serving_declaration_present? &&
+                        portal_serving_declaration(allow_paired_package: true, allow_own_writer: true, allow_primary_package: true).first.key?('primaryPackage')
+      runtime_package, command_package = dispatch_serving_packages(entry, command, managed_lifecycle:, managed_start:, paired_daybreak:)
       if argv.first == 'coordination'
         if runtime_package != package_root
           exec(File.join(runtime_package, 'bin/dev-session'), '--workspace', entry.fetch('name'), *argv)
@@ -1942,12 +1945,12 @@ module DevWorkspaceHost
       environment, private_command, arguments = dev_session_invocation(
         entry,
         argv,
-        transition_lock: true, package: runtime_package, command_package:
+        transition_lock: true, package: runtime_package, command_package:, paired_daybreak:
       )
       exec_with_workspace(entry, private_command, *arguments, environment:)
     end
 
-    def dev_session_invocation(entry, argv, transition_lock:, package: package_root, command_package: package, borrowed_transition: nil)
+    def dev_session_invocation(entry, argv, transition_lock:, package: package_root, command_package: package, borrowed_transition: nil, paired_daybreak: false)
       runtime = instance_runtime(entry)
       FileUtils.mkdir_p(runtime.fetch(:authority), mode: 0o700)
       codex = package == package_root ? active_codex : active_codex(package)
@@ -1964,6 +1967,7 @@ module DevWorkspaceHost
       extension_catalog(package).cluster_providers.each do |provider_id, provider|
         arguments.concat(['--cluster-provider', "#{provider_id}=#{provider.fetch('command')}"])
       end
+      arguments.concat(['--paired-codex-daybreak', runtime.fetch(:portal), @home]) if paired_daybreak
       arguments.concat(['--', *argv])
       if File.symlink?(@profile)
         token = profile_link_token
@@ -2280,7 +2284,19 @@ module DevWorkspaceHost
       false
     end
 
-    def dispatch_serving_packages(entry, command, managed_lifecycle: false, managed_start: false)
+    def codex_daybreak_team_start?(argv)
+      return false unless argv.first == 'start'
+
+      options = {run_codex: true}
+      parser = WorkspaceStartOptions.configure(WorkspaceStartOptions::IntentParser.new, options, Error)
+      operands = parser.parse(argv.drop(1))
+      operands.length == 1 && options[:run_codex] && options[:daybreak] && options[:team] &&
+        !options[:team_binding] && !options[:team_preset] && [nil, 'codex'].include?(options[:backend])
+    rescue OptionParser::ParseError, Error
+      false
+    end
+
+    def dispatch_serving_packages(entry, command, managed_lifecycle: false, managed_start: false, paired_daybreak: false)
       unless serving_declaration_present?
         raise Error, SNAJPAGENT_START_SELECTION_ERROR if managed_start
         raise Error, 'paired managed lifecycle is not selected' if managed_lifecycle
@@ -2289,7 +2305,7 @@ module DevWorkspaceHost
       end
 
       declaration, _, unit_file, unit_link = portal_serving_declaration(
-        allow_paired_package: command == 'attach' || managed_lifecycle, allow_own_writer: true,
+        allow_paired_package: command == 'attach' || managed_lifecycle || paired_daybreak, allow_own_writer: true,
         allow_primary_package: true
       )
       primary = declaration['primaryPackage']
@@ -2303,9 +2319,12 @@ module DevWorkspaceHost
       if managed_start && !((declaration['useOwnWriter'] || primary) && entry.fetch('name') == declaration.fetch('workspaceName'))
         raise Error, SNAJPAGENT_START_SELECTION_ERROR
       end
+      if paired_daybreak && !(primary && declaration['freshManagedNew'] && entry.fetch('name') == declaration.fetch('workspaceName'))
+        raise Error, 'Daybreak Blue requires the selected viewer for this workspace'
+      end
       original = File.realpath(@profile)
       unless declaration['freshManagedNew'] && entry.fetch('name') == declaration.fetch('workspaceName') &&
-             (managed_start || viewer_command || %w[attach worktree team archive delete revive list].include?(command))
+             (managed_start || paired_daybreak || viewer_command || %w[attach worktree team archive delete revive list].include?(command))
         return [original, original]
       end
       require_portal_serving_runtime!(declaration)
@@ -2319,7 +2338,7 @@ module DevWorkspaceHost
       end
       return [original, package_root] if primary && previous_root && command == 'worktree'
 
-      [original, (managed_start || viewer_command) ? package_root : (primary || package_root)]
+      [original, (managed_start || paired_daybreak || viewer_command) ? package_root : (primary || package_root)]
     end
 
     def serving_cli_link

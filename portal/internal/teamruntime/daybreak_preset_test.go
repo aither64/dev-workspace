@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/aither64/codex-web/codex"
 )
 
 func TestProjectDaybreakPresetPreservesSourceAndEffort(t *testing.T) {
@@ -36,6 +38,93 @@ func TestProjectDaybreakPresetPreservesSourceAndEffort(t *testing.T) {
 	}
 }
 
+func TestProjectDaybreakBluePreservesRosterAndEfforts(t *testing.T) {
+	sol := MemberSpec{Role: "implementer", Model: "gpt-6.2-sol", Effort: "xhigh", Purpose: "implementation", Access: "workspace_write"}
+	astra := MemberSpec{Role: "architect", Model: "gpt-6.3-astra", Effort: "xhigh", Purpose: "design", Access: "read_only"}
+	reviewer := astra
+	reviewer.Role, reviewer.Purpose = "reviewer", "review"
+	for _, tt := range []struct {
+		id, effort string
+		members    []MemberSpec
+	}{
+		{"solo", "high", nil},
+		{"lead_reviewed", "xhigh", []MemberSpec{reviewer, sol}},
+		{"lead_designed", "xhigh", []MemberSpec{sol, sol}},
+		{"delegated", "high", []MemberSpec{astra, sol, sol}},
+		{"delegated_3", "high", []MemberSpec{astra, sol, sol, sol}},
+		{"delegated_4", "high", []MemberSpec{astra, sol, sol, sol, sol}},
+		{"delegated_6", "high", []MemberSpec{astra, sol, sol, sol, sol, sol, sol}},
+	} {
+		t.Run(tt.id, func(t *testing.T) {
+			base := Preset{ID: tt.id, LeadModel: sol.Model, LeadEffort: tt.effort, Members: tt.members,
+				LeadInstructions: "Lead.", CatalogDigest: "catalog", TeamDigest: "team", Roles: []string{"lead"}}
+			projected, err := ProjectDaybreakPreset(base, DaybreakBluePreset)
+			if err != nil || projected.LeadModel != "gpt-6.1-sol" || len(projected.Members) != len(base.Members) {
+				t.Fatalf("Blue lead projection: %#v, %v", projected, err)
+			}
+			projected.LeadModel = sol.Model
+			for i, member := range projected.Members {
+				want := "gpt-6.1-sol"
+				if base.Members[i].Model == astra.Model {
+					want = "gpt-6-astra"
+				}
+				if member.Model != want {
+					t.Fatalf("%s model = %s, want %s", member.Role, member.Model, want)
+				}
+				projected.Members[i].Model = base.Members[i].Model
+			}
+			if !reflect.DeepEqual(projected, base) {
+				t.Fatal("Blue projection changed the retained roster or effort")
+			}
+		})
+	}
+	for _, base := range []Preset{
+		{LeadModel: "gpt-6.3-astra-preview"},
+		{LeadModel: sol.Model, Members: []MemberSpec{{Model: "gpt-6-sol"}}},
+	} {
+		if _, err := ProjectDaybreakPreset(base, DaybreakBluePreset); err == nil {
+			t.Fatal("unmapped source model accepted")
+		}
+	}
+}
+
+func TestDaybreakBlueValidationKeepsLegacyRed(t *testing.T) {
+	lead := codex.ThreadSettings{Model: "gpt-6.1-sol", ReasoningEffort: "high"}
+	member := MemberSpec{Address: "architect0", Model: "gpt-6-astra", Effort: "xhigh"}
+	catalog := []codex.Model{
+		{Model: lead.Model, SupportedReasoningEfforts: []codex.ReasoningEffortOption{{ReasoningEffort: "high"}},
+			AvailableAccessPrograms: &codex.ModelAccessPrograms{Cyber: []string{"daybreakBlue"}, DaybreakAvailability: "available"}},
+		{Model: member.Model, SupportedReasoningEfforts: []codex.ReasoningEffortOption{{ReasoningEffort: "xhigh"}},
+			AvailableAccessPrograms: &codex.ModelAccessPrograms{Cyber: []string{"daybreakBlue"}, DaybreakAvailability: "available"}},
+	}
+	members := []MemberSpec{member}
+	if err := ValidateDaybreakBlueWorkers(catalog, lead, members); err != nil {
+		t.Fatal(err)
+	}
+	catalog[1].AvailableAccessPrograms.Cyber[0] = "daybreakRed"
+	if err := ValidateDaybreakWorkers(catalog, lead, members); err != nil {
+		t.Fatal(err)
+	}
+	for _, programs := range []codex.ModelAccessPrograms{
+		{Cyber: []string{"daybreakRed"}, DaybreakAvailability: "available"},
+		{Cyber: []string{"daybreakBlue"}, DaybreakAvailability: "enrollmentRequired"},
+		{Cyber: []string{"daybreakBlue"}, DaybreakAvailability: ""},
+	} {
+		catalog[1].AvailableAccessPrograms = &programs
+		if err := ValidateDaybreakBlueWorkers(catalog, lead, members); err == nil {
+			t.Fatalf("unavailable program accepted: %#v", programs)
+		}
+	}
+	catalog[1].AvailableAccessPrograms = catalog[0].AvailableAccessPrograms
+	if err := ValidateDaybreakBlueWorkers(append(catalog, catalog[1]), lead, members); err == nil {
+		t.Fatal("duplicate catalog model accepted")
+	}
+	members[0].Effort = "high"
+	if err := ValidateDaybreakBlueWorkers(catalog, lead, members); err == nil {
+		t.Fatal("unsupported effort accepted")
+	}
+}
+
 func TestLoadDaybreakStartingPresetExactOptionalPolicy(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "share/dev-workspace/daybreak-starting-preset.json")
@@ -48,6 +137,11 @@ func TestLoadDaybreakStartingPresetExactOptionalPolicy(t *testing.T) {
 	for _, test := range []struct{ body, model string }{
 		{"{\"schema\":1,\"model\":\"fixture-model\"}\n", "fixture-model"},
 		{"{\"schema\":2,\"model\":\"fixture-model\"}\n", ""},
+		{"{\"schema\":2,\"model\":\"gpt-6-sol\",\"codexPolicy\":\"blue-v2\",\"offerCodex\":false}\n", "gpt-6-sol"},
+		{"{\"schema\":2,\"model\":\"gpt-6-sol\",\"codexPolicy\":\"blue-v2\",\"offerCodex\":true}\n", "gpt-6-sol"},
+		{"{\"schema\":2,\"model\":\"gpt-6-sol\",\"codexPolicy\":\"blue-v2\"}\n", ""},
+		{"{\"schema\":2,\"model\":\"gpt-6-sol\",\"codexPolicy\":\"blue-v2\",\"offerCodex\":false,\"offerCodex\":true}\n", ""},
+		{"{\"schema\":2,\"model\":\"gpt-6-sol\",\"codexPolicy\":\"next\",\"offerCodex\":true}\n", ""},
 		{"{\"schema\":1,\"model\":\"fixture-model\",\"model\":\"other\"}\n", ""},
 		{"{\"schema\":1,\"model\":\"../invalid\"}\n", ""},
 	} {

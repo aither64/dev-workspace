@@ -43,7 +43,7 @@
     <p data-coordination-warning class="notice warning" role="status" hidden></p>
     <section class="panel new-session">
       <div><p class="eyebrow">Start work</p><h2>New session</h2><p class="muted" data-codex-creation-guidance>Codex will decide which repositories the request affects. From {{.HostLabel}}, use <code>dev-session start &lt;short-name&gt;</code>.</p></div>
-      <form id="new-session-form" method="post" action="/sessions" class="stack" data-new-codex-provider-default="{{.NewCodexProviderDefault}}" data-daybreak-starting-model="{{.DaybreakStartingModel}}">
+      <form id="new-session-form" method="post" action="/sessions" class="stack" data-new-codex-provider-default="{{.NewCodexProviderDefault}}" data-daybreak-starting-model="{{.DaybreakStartingModel}}" data-codex-daybreak-policy="{{.CodexDaybreakPolicy}}"{{with .CodexDaybreakCLI}} data-codex-daybreak-cli="{{.}}" data-codex-daybreak-cli-workspace="{{$.CodexDaybreakCLIWorkspace}}"{{end}}>
         <input type="hidden" name="creation_date" value="{{.CreationDate}}">
         <label>Backend<select name="backend" data-creation-backend disabled><option value="codex" data-automatic-goals-supported="{{.CodexAutomaticGoalsSupported}}" data-supports-daybreak selected>Codex</option>{{if .PiCreation}}<option value="pi" data-automatic-goals-supported="false"{{with .PiCreation.ProviderOptionsJSON}} data-creation-provider-options="{{.}}"{{end}}>Pi</option>{{end}}{{if .SnajpagentGateway}}<option value="snajpagent" {{if .SnajpagentProviderOptions}}data-creation-provider-options="{{.SnajpagentProviderOptions}}"{{else}}data-fixed-provider="{{.SnajpagentGateway}}"{{end}} data-text-only{{if .ManagedNewAttachments}} data-managed-attachments{{end}} data-cli-preview="false" data-automatic-goals-supported="{{.SnajpagentAutomaticGoalsSupported}}" data-full-automatic-goals-supported="{{.SnajpagentFullGoalsSupported}}">snajpagent</option>{{end}}</select></label>
         <p class="muted" data-pi-creation-help hidden>For Pi, select a starting team and add a message or files. Leave the name blank for automatic naming. If you attach files without a message, enter a name.</p>
@@ -51,14 +51,14 @@
         <label>Initial request<textarea name="goal" required maxlength="{{.MaxMessageBytes}}" rows="5" placeholder="Describe the outcome you want…"></textarea></label>
         {{if .AgentTeams.Managed}}
         <input type="hidden" name="catalogDigest" value="{{.AgentTeams.CatalogDigest}}" data-current-catalog-digest="{{.AgentTeams.CatalogDigest}}">
-        <label>Starting team<select name="team" data-team-select required>{{range .AgentTeams.Teams}}<option value="{{.Name}}"{{if eq .Name $.AgentTeams.DefaultTeam}} selected{{end}} title="{{.Description}}" data-description="{{.Description}}" data-roles="{{.RoleSummary}}" {{if .SnajpagentTeam}}data-snajpagent-team data-creation-provider-ids="{{.SnajpagentProviderIDs}}" {{end}}data-lead-model="{{.LeadModel}}" data-lead-effort="{{.LeadEffort}}" data-pi-lead-model="{{.PiLeadModel}}" data-pi-lead-effort="{{.PiLeadEffort}}" data-starting-members="{{.StartingMembers}}" data-pi-starting-members="{{.PiStartingMembers}}">{{.Label}} ({{.MemberCount}}): {{.RoleSummary}}</option>{{end}}</select></label>
+        <label>Starting team<select name="team" data-team-select required>{{range .AgentTeams.Teams}}<option value="{{.Name}}"{{if eq .Name $.AgentTeams.DefaultTeam}} selected{{end}} title="{{.Description}}" data-description="{{.Description}}" data-roles="{{.RoleSummary}}" {{if .SnajpagentTeam}}data-snajpagent-team data-creation-provider-ids="{{.SnajpagentProviderIDs}}" {{end}}data-lead-model="{{.LeadModel}}" data-lead-effort="{{.LeadEffort}}" data-pi-lead-model="{{.PiLeadModel}}" data-pi-lead-effort="{{.PiLeadEffort}}" data-starting-members="{{.StartingMembers}}" data-pi-starting-members="{{.PiStartingMembers}}"{{if .DaybreakBlueLeadModel}} data-daybreak-blue-lead-model="{{.DaybreakBlueLeadModel}}" data-daybreak-blue-members="{{.DaybreakBlueMembers}}"{{end}}>{{.Label}} ({{.MemberCount}}): {{.RoleSummary}}</option>{{end}}</select></label>
         <p class="muted" data-team-description></p>
         <p class="notice warning" data-team-catalog-changed role="status" aria-live="polite" hidden>Available teams changed since you saved this draft. Check the team and lead settings before creating the session.</p>
         <label data-team-catalog-acknowledgement hidden><input type="checkbox" data-team-catalog-acknowledge> I checked the current team and lead settings.</label>
         {{end}}
         <label data-creation-provider-label>Provider<select name="provider" data-creation-provider disabled><option value="">Loading providers…</option></select></label>
         <p class="muted" data-creation-provider-help></p>
-        {{if .DaybreakStartingModel}}
+        {{if or .DaybreakStartingModel .CodexDaybreakPolicy}}
         <label>Starting preset<select name="daybreak" aria-describedby="creation-daybreak-help creation-starting-models"><option value="">Standard</option><option value="true">Daybreak</option></select></label>
         <p id="creation-daybreak-help" class="muted" data-creation-daybreak-help hidden>Choose Codex subscription to enable Daybreak.</p>
         <div id="creation-starting-models" data-creation-starting-models hidden>
@@ -71,7 +71,7 @@
           <button type="button" class="quiet" data-confirm-pi-provider-settings>Use current provider settings</button>
         </div>{{end}}
         <label class="checkbox"><input type="checkbox" name="sensitive" value="true"> Sensitive session (records stay local)</label>
-        {{if not .DaybreakStartingModel}}<label class="checkbox"><input type="checkbox" name="daybreak" value="true"> Enable Daybreak for the lead and starting team</label>{{end}}
+        {{if not (or .DaybreakStartingModel .CodexDaybreakPolicy)}}<label class="checkbox"><input type="checkbox" name="daybreak" value="true"> Enable Daybreak for the lead and starting team</label>{{end}}
         <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox" checked> Browser notifications for this session</label>
         <div class="notice warning" role="status" data-creation-daybreak-conflict hidden>
           <p>Choose Codex subscription to enable Daybreak.</p>
@@ -131,7 +131,7 @@
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
   <script src="/static/preparation.js?v=16" defer></script>
-  <script src="/static/app.js?v=1728" defer></script>
+  <script src="/static/app.js?v=1729" defer></script>
   <script src="/static/coordination.js?v=7" defer></script>
 </body>
 </html>

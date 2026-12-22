@@ -420,6 +420,7 @@ class WorkspaceHostTest < Minitest::Test
       end
       assert_successor_viewer_worktree_dispatch(host, paths, runtime, web, successor_root, entry)
       assert_snajpagent_start_dispatch(host, paths, runtime, web)
+      assert_codex_daybreak_dispatch(host, paths, runtime, web, paired)
       assert_marked_viewer_lifecycle_dispatch(host, paths, runtime, web, entry)
 
       updated_viewer = successor_viewer.merge('reader' => File.join(updated_reader_root, 'bin/snajpagent'))
@@ -649,6 +650,82 @@ class WorkspaceHostTest < Minitest::Test
     assert_equal(File.join(runtime, 'libexec/workspace-portal/dev-session'), dispatch.first)
   ensure
     prior_home.nil? ? env.delete('DEV_WORKSPACE_HOST_HOME') : env['DEV_WORKSPACE_HOST_HOME'] = prior_home
+  end
+
+  private def assert_codex_daybreak_dispatch(host, paths, runtime, viewer, paired)
+    dispatch = []
+    host.define_singleton_method(:exec_with_workspace) do |_entry, command, *args, environment:|
+      dispatch.replace([command, args, environment])
+    end
+    owner_home = host.instance_variable_get(:@home)
+    start = %w[--workspace fixture start sample --daybreak --team solo]
+    assert_equal(0, host.run('dev-session', start.dup))
+    command, args, environment = dispatch
+    assert_equal(File.join(viewer, 'libexec/workspace-portal/dev-session'), command)
+    assert_equal(start.drop(2), args.drop(args.index('--') + 1))
+    assert_equal(File.join(runtime, 'bin/workspace-portal'), args.fetch(args.index('--portal-command') + 1))
+    assert_equal(runtime, args.fetch(args.index('--expected-host-generation') + 1))
+    assert_equal(host.send(:profile_link_token), args.fetch(args.index('--expected-host-profile-token') + 1))
+    assert_equal(File.join(paths.fetch(:state), 'transition.lock'), args.fetch(args.index('--transition-lock') + 1))
+    socket = File.join(host.instance_variable_get(:@runtime), 'fixture', 'portal.sock')
+    assert_equal([socket, owner_home], args.slice(args.index('--paired-codex-daybreak') + 1, 2))
+    refute(environment.key?('DEV_WORKSPACE_HOST_HOME'))
+    [
+      %w[--workspace fixture start fixture-blue --daybreak --team lead_reviewed --model fixture-override --effort medium],
+      %w[--workspace=fixture start sample --backend codex --provider openai --daybreak --team=lead_reviewed],
+      %w[--workspace=fixture start sample --d --te=solo --ba=codex --p=openai --goal-f goal.txt],
+      %w[--workspace=fixture start sample --DaY --TEAM=solo],
+      %w[--workspace=fixture start sample -d --team solo --no-at]
+    ].each do |argv|
+      expected = argv.drop_while { |option| option != 'start' }
+      assert_equal(0, host.run('dev-session', argv))
+      assert_equal(command, dispatch.first)
+      assert_equal(expected, dispatch.fetch(1).drop(dispatch.fetch(1).index('--') + 1))
+    end
+    assert_raises(DevWorkspaceHost::Error) do
+      host.send(:dispatch_serving_packages, {'name' => 'other'}, 'start', paired_daybreak: true)
+    end
+
+    [
+      %w[start sample --team solo], %w[start sample --daybreak --model synthetic],
+      %w[start sample --daybreak --team solo --backend pi],
+      %w[start sample --goal-file --daybreak --team solo],
+      %w[start sample --daybreak --goal-file --team],
+      %w[start sample --daybreak -- --team solo],
+      %w[start sample --daybreak --team-preset snapshot.json],
+      %w[start sample --da --te-p snapshot.json], %w[start sample --d --te-b token],
+      %w[start sample --goal-f --d --te solo], %w[start sample --day --te solo --no-co],
+      %w[start sample --d --te solo --ba=pi], %w[start sample --d --te solo --help],
+      %w[start --team solo -- sample --da]
+    ].each do |argv|
+      assert_equal(0, host.run('dev-session', ['--workspace', 'fixture', *argv]))
+      assert_equal(File.join(runtime, 'libexec/workspace-portal/dev-session'), dispatch.first)
+      refute_includes(dispatch.fetch(1), '--paired-codex-daybreak')
+    end
+
+    incumbent = DevWorkspaceHost::Host.new(env: host.instance_variable_get(:@env))
+    incumbent.define_singleton_method(:package_root) { paired }
+    incumbent.define_singleton_method(:portal_serving_store_path?) { |path| [runtime, paired].include?(path) }
+    incumbent.define_singleton_method(:codex_version) { |_command| '1.2.3' }
+    incumbent.define_singleton_method(:exec_with_workspace) do |_entry, next_command, *argv, environment:|
+      dispatch.replace([next_command, argv, environment])
+    end
+    assert_equal(0, incumbent.run('dev-session', start.dup))
+    assert_equal(File.join(runtime, 'libexec/workspace-portal/dev-session'), dispatch.first)
+    refute_includes(dispatch.fetch(1), '--paired-codex-daybreak')
+
+    links = paths.values_at(:profile, :link, :cli)
+    before = links.map { |path| File.readlink(path) }
+    links.zip(before).each do |link, target|
+      File.unlink(link)
+      File.symlink(File.join(viewer, 'bin/dev-session'), link)
+      dispatch.clear
+      assert_equal(1, host.run('dev-session', start.dup))
+      assert_empty(dispatch)
+      File.unlink(link)
+      File.symlink(target, link)
+    end
+    assert_equal(before, links.map { |path| File.readlink(path) })
   end
 
   private def assert_snajpagent_start_dispatch(host, paths, runtime, web)

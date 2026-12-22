@@ -1167,6 +1167,117 @@ async function protectedScheduledWake(page) {
   try {
     const wakeFixture = process.argv[3] === "snajpagent-scheduled-wake";
     const page = await browser.newPage({ignoreHTTPSErrors: true, ...(wakeFixture ? {locale: "en-US", timezoneId: "UTC"} : {})});
+    if (process.argv[3] === "codex-blue-preset") {
+      const form = page.locator("#new-session-form");
+      const field = name => form.locator(`[name=${name}]`);
+      const preview = form.locator("[data-creation-starting-models]");
+      const conflict = form.locator("[data-creation-daybreak-conflict]");
+      const submit = form.getByRole("button", {name: "Create session", exact: true});
+      const command = form.locator("[data-cli-command]");
+      const copy = form.locator(".cli-preview [data-copy]");
+      const blueCommand = "'/nix/store/fixture-viewer/bin/dev-session' --workspace 'fixture' start 'fixture-blue' --daybreak --team 'lead_reviewed' --model 'fixture-override' --effort 'medium'";
+      const draft = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), draftKey);
+      const attempts = [], errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      await page.route("**/sessions", async route => {
+        attempts.push(route.request().postData());
+        const reply = await route.fetch();
+        assert.equal(reply.status(), 202);
+        if (attempts.length === 1) await route.abort("failed");
+        else await route.fulfill({response: reply});
+      });
+      await page.goto(baseURL);
+      await expect(field("provider").locator("option:checked")).toHaveText("Workspace default (Subscription)");
+      await expect(preview).toContainText("Lead · gpt-6.2-sol / xhigh");
+      await field("daybreak").selectOption("true");
+      await expect(preview).toContainText("Lead · gpt-6.1-sol / xhigh");
+      await expect(preview).toContainText("Reviewer · gpt-6-astra / xhigh");
+      await field("team").selectOption("solo");
+      await expect(preview).toContainText("Lead · gpt-6.1-sol / high");
+      await expect(preview).not.toContainText("Reviewer");
+      await field("team").selectOption("lead_reviewed");
+      await field("daybreak").selectOption("");
+      await expect(preview).toContainText("Lead · gpt-6.2-sol / xhigh");
+      await field("daybreak").selectOption("true");
+      await form.locator("summary").click();
+      await field("model").selectOption("gpt-6-sol");
+      await expect(conflict).toContainText("lead's model");
+      await expect(submit).toBeDisabled();
+      await field("model").selectOption("fixture-override");
+      await expect(preview).toContainText("Lead · fixture-override / medium");
+      await expect(preview).toContainText("Reviewer · gpt-6-astra / xhigh");
+      await expect(conflict).toBeHidden();
+      await field("goal").fill("Synthetic Blue browser request");
+      await field("name").fill("fixture-blue");
+      await expect(command).toHaveValue(blueCommand);
+      await expect(copy).toBeEnabled();
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {value: {
+          writeText: async text => { globalThis.copiedFixtureCommand = text; },
+        }});
+      });
+      await copy.click();
+      assert.equal(await page.evaluate(() => globalThis.copiedFixtureCommand), blueCommand);
+      await form.evaluate(node => {
+        delete node.dataset.codexDaybreakCli;
+        node.elements.name.dispatchEvent(new Event("input", {bubbles: true}));
+      });
+      await expect(command).toHaveValue("");
+      await expect(copy).toBeDisabled();
+      const original = await draft();
+      for (const oldMarker of ["gpt-6-sol", null]) {
+        await page.evaluate(({key, oldMarker}) => {
+          const stored = JSON.parse(sessionStorage.getItem(key));
+          if (oldMarker) stored.daybreakPreset = oldMarker;
+          else {
+            stored.schema = 7;
+            delete stored.daybreakPreset;
+          }
+          sessionStorage.setItem(key, JSON.stringify(stored));
+        }, {key: draftKey, oldMarker});
+        await page.reload();
+        await expect(conflict).toContainText("Use the current Daybreak preset or switch to Standard.");
+        await expect(submit).toBeDisabled();
+        await expect(field("name")).toHaveValue("fixture-blue");
+        await expect(preview).toContainText("Lead · fixture-override / medium");
+        await expect(command).toHaveValue("");
+        await expect(copy).toBeDisabled();
+        await form.getByRole("button", {name: "Use Daybreak settings"}).click();
+        await expect(preview).toContainText("Lead · fixture-override / medium");
+        await expect(preview).toContainText("Reviewer · gpt-6-astra / xhigh");
+        await expect(submit).toBeEnabled();
+        await expect(command).toHaveValue(blueCommand);
+        await expect(copy).toBeEnabled();
+        assert.equal((await draft()).requestId, original.requestId);
+        assert.equal((await draft()).daybreakPreset, "blue-v2");
+      }
+      await form.locator("summary").click();
+      await field("name").fill("");
+      await expect(field("uploadScope")).not.toHaveValue("");
+      await form.locator("#creation-upload-controls input[type=file]").setInputFiles({
+        name: "fixture.txt", mimeType: "text/plain", buffer: Buffer.from("Synthetic Blue attachment"),
+      });
+      await expect(form.locator("#creation-uploads .codex-attachment")).toContainText("Ready");
+      await expect(submit).toBeEnabled();
+      await submit.click();
+      await expect.poll(() => attempts.length).toBe(1);
+      await expect(form.getByRole("button", {name: "Recover saved request", exact: true})).toBeEnabled();
+      const posted = new URLSearchParams(attempts[0]);
+      assert.equal(posted.get("clientRequestId"), original.requestId);
+      assert.equal(posted.get("daybreakPreset"), "blue-v2");
+      assert.equal(posted.get("model"), "fixture-override");
+      assert.equal(posted.has("provider"), false);
+      assert.equal(posted.getAll("attachmentIds").length, 1);
+      assert.equal((await draft()).body, attempts[0]);
+      const recovered = page.waitForResponse(response => response.request().method() === "GET" &&
+        new URL(response.url()).pathname === `/api/session-creations/${original.requestId}`);
+      await page.reload({waitUntil: "domcontentloaded"});
+      assert.equal((await recovered).status(), 200);
+      await page.waitForURL(`**/creations/${original.requestId}/`);
+      assert.equal(attempts.length, 1);
+      assert.deepEqual(errors, []);
+      return;
+    }
     if (process.argv[3] === "starting-preset") {
       page.setDefaultTimeout(7500);
       const url = baseURL + "/fixture/starting-preset";
