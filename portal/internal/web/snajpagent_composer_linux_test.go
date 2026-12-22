@@ -257,7 +257,7 @@ func TestProtectedComposerBrowser(t *testing.T) {
 		"composer", "durable-composer", "durable-composer-foreground", "durable-composer-owner-order",
 		"durable-composer-passive-activity", "durable-composer-passive-retry", "durable-composer-history-denial",
 		"public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "automatic-send", "member",
-		"member-irc", "irc-lookup", "member-direct", "member-caption", "tabs", "tabs-history-hold", "tabs-member-return-hold", "read-steps", "whole-fork", "peer-status",
+		"member-irc", "irc-lookup", "member-direct", "member-caption", "tabs", "tabs-history-hold", "tabs-member-return-hold", "tabs-seat-return", "read-steps", "whole-fork", "peer-status",
 		"automatic-send-manual-first", "automatic-send-retained-steer",
 		"automatic-send-denied-401", "automatic-send-denied-403", "automatic-send-denied-404", "automatic-send-denied-owner",
 		"automatic-send-member-lead", "automatic-send-member-lead-retained", "automatic-send-denied-capability",
@@ -320,10 +320,14 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 	memberLead := strings.HasPrefix(scenario, "automatic-send-member-lead")
 	queueReturn := scenario == "layout-queue-return"
 	offerOrder := scenario == "layout-composer-offer-order"
-	roomTabs := scenario == "tabs" || scenario == "tabs-history-hold" || scenario == "tabs-member-return-hold" || scenario == "read-steps"
+	roomTabs := strings.HasPrefix(scenario, "tabs") || scenario == "read-steps"
 	foregroundLayout := strings.HasPrefix(scenario, "layout-browser-return")
 	steadyTranscript := strings.HasPrefix(scenario, "steady-transcript-")
 	web.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if scenario == "tabs-seat-return" && r.URL.Path == "/fixture/seat-reading" {
+			serveSeatReadingPage(t, f.server, w, r.URL.Query().Get("cursor"))
+			return
+		}
 		if scenario == "composer" && r.URL.Path == "/fixture/ordinary-composer" {
 			f.server.render(w, "session", pageData{
 				Session:        &session.Summary{Manifest: session.Manifest{Slug: "ordinary-fixture"}},
@@ -375,7 +379,7 @@ func testProtectedComposerBrowser(t *testing.T, scenario string) {
 				data.ProtectedContinuity = strings.Repeat("b", 64)
 				data.ProtectedSendLookupRenewal = data.SelectedMember == "" && scenario == "automatic-send-member-lead"
 			}
-			if scenario == "member-direct" || scenario == "tabs-member-return-hold" || scenario == "read-steps" {
+			if scenario == "member-direct" || scenario == "tabs-member-return-hold" || scenario == "tabs-seat-return" || scenario == "read-steps" {
 				data.ProtectedContinuity = strings.Repeat("b", 64)
 			}
 			if queueReturn {
@@ -641,6 +645,48 @@ func servePublicHistoryBrowserPage(t *testing.T, f *protectedDirectHTTPFixture, 
 	}
 	w.Header().Set(snajpagentHistoryMarkdownHeader, "1")
 	f.server.writeJSON(w, http.StatusOK, page)
+}
+
+func serveSeatReadingPage(t *testing.T, server *Server, w http.ResponseWriter, cursor string) {
+	t.Helper()
+	rows, items := 11, 400
+	switch cursor {
+	case "reading-crowd":
+	case "reading-under":
+		rows, items = 1, 4000
+	case "reading-over":
+		rows, items = 1, 4095
+	case "reading-neighbor":
+		rows, items = 2, 4095
+	default:
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	turn := strings.Repeat("6", 32)
+	page := backend.TranscriptPage{Transcript: backend.Transcript{ThreadID: strings.Repeat("a", 64), Status: "unknown"}}
+	for i := range rows {
+		listItems := items
+		if cursor == "reading-crowd" && i == rows-1 {
+			listItems = 96
+		}
+		if cursor == "reading-neighbor" && i == 0 {
+			listItems = 1
+		}
+		page.Entries = append(page.Entries, backend.TranscriptEntry{
+			ItemID: fmt.Sprintf("%s/%d", turn, i), Kind: "agentMessage", TurnID: turn, TurnStatus: "completed",
+			Text: strings.Repeat("- x\n", listItems),
+		})
+	}
+	server.presentSnajpagentHistory(&page)
+	payload := map[string]any{"member": "implementer0", "transcript": page}
+	data, err := json.Marshal(payload)
+	if err != nil || len(data)+1 > history.MaxPageBytes || page.Entries[0].HTML == "" {
+		t.Errorf("rendered Older fixture: %d bytes, HTML present %t, %v", len(data), page.Entries[0].HTML != "", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set(snajpagentHistoryMarkdownHeader, "1")
+	server.writeJSON(w, http.StatusOK, payload)
 }
 
 func TestProtectedComposerHTTPRetainedFullQueue(t *testing.T) {

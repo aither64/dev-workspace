@@ -5515,7 +5515,7 @@ async function checkProtectedReadSteps(page, baseURL, slug) {
   assert.deepEqual(errors, []);
 }
 
-async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold = false, memberReturn = false) {
+async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold = false, memberReturn = false, seatReturn = false) {
   const turn = "1".repeat(32), threadId = "2".repeat(32), frontier = "f".repeat(64);
   const scope = "e".repeat(64), teamScope = "b".repeat(64), generation = "c".repeat(32);
   const entries = Array.from({length: 55}, (_, index) => ({
@@ -5524,11 +5524,19 @@ async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold =
   }));
   const history = {threadId, entries, status: "idle", hasOlder: false, olderCursor: null};
   const errors = [], irc = [];
+  const arrivals = [];
+  if (seatReturn) page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith("/thread/page")) arrivals.push("history");
+    if (path.endsWith("/activity") || path.endsWith("/queue")) arrivals.push("enrichment");
+  });
   let reads = 0, sessionReads = 0, roomSequence = 40, roomMode = "", deny = false, sessionMode = "rows", pending;
   let historyHeld = coldHistoryHold;
   let roomRaces = 0, genericRoomRefusals = 0, authorizationLost = false, wrongRoomBoundary = false;
   let afterRoomRace, holdRoomRead;
-  let leadLanding = "", landingReads = 0;
+  let leadLanding = "", landingReads = 0, memberReads = 0, pendingMember, pendingQueue;
+  const memberOlder = [];
+  let memberCursor = null, memberAppend = false, memberTail = false;
   page.setDefaultTimeout(5000);
   await page.clock.install();
   page.on("pageerror", error => errors.push(error.message));
@@ -5542,13 +5550,19 @@ async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold =
       {json: history, headers: {"X-Workspace-Send-Frontier": frontier}}).catch(() => {});
   });
   await page.route("**/activity", route => route.fulfill({json: {threadId, currentState: "idle", observedAtMs: Date.now()}}));
-  await page.route("**/queue", route => route.fulfill({json: []}));
-  if (memberReturn) {
+  await page.route("**/queue", async route => {
+    if (pendingQueue) await pendingQueue.promise;
+    return route.fulfill({json: seatReturn ?
+      [{id: "c".repeat(64), text: "Lead queue item", editable: true}] : []}).catch(() => {});
+  });
+  if (memberReturn || seatReturn) {
     const memberScope = "a".repeat(64), owner = "b".repeat(64);
     await page.route(url => url.pathname === `/${slug}/`, async route => {
       if (route.request().isNavigationRequest()) return route.continue();
       assert.equal(route.request().method(), "GET");
-      assert.equal(new URL(route.request().url()).search, "");
+      const search = new URL(route.request().url()).search;
+      if (seatReturn && search === "?member=implementer0") return route.continue();
+      assert.equal(search, "");
       landingReads++;
       if (leadLanding === "denied") return route.fulfill({status: 404, json: {}});
       const response = await route.fetch();
@@ -5556,13 +5570,33 @@ async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold =
       const binding = `name="protected-conversation-binding" content="${owner}" data-scope="${scope}"`;
       assert.ok(source.includes(binding), "fresh landing has the actual continuity and current lead scope");
       await route.fulfill({response, body: leadLanding === "crossed" ?
-        source.replace(binding, binding.replace(owner, "9".repeat(64))) : source});
+        source.replace(binding, binding.replace(owner, "9".repeat(64))) :
+        leadLanding === "roster" ? source.replace(/data-protected-roster="[^"]+"/, 'data-protected-roster="changed"') : source});
     });
-    await page.route("**/team-thread?member=implementer0", route => {
+    await page.route("**/team-thread?member=implementer0**", async route => {
       assert.equal(route.request().headers()["x-workspace-conversation-scope"], memberScope);
+      const cursor = new URL(route.request().url()).searchParams.get("cursor");
+      if (cursor) {
+        assert.equal(cursor, memberCursor);
+        memberOlder.push(cursor);
+        if (cursor === "reading-expired") {
+          memberCursor = null;
+          return route.fulfill({status: 409, json: {code: "transcript_cursor_expired"}});
+        }
+        return route.fulfill({response: await route.fetch({url: `${baseURL}/fixture/seat-reading?cursor=${cursor}`})});
+      }
+      const request = pendingMember;
+      memberReads++;
+      const status = await request?.promise;
+      if (status) return route.fulfill({status, json: {}}).catch(() => {});
+      if (memberTail) return route.fulfill({response: await route.fetch({url: `${baseURL}/fixture/seat-reading?cursor=reading-over`})});
+      const selected = seatReturn ? entries.map((entry, index) => ({...entry, text: `Member message ${index}`})) :
+        entries.slice(0, 1);
+      if (memberAppend) selected.push({...selected.at(-1), itemId: `${turn}/55`, text: "Fresh member append"});
       return route.fulfill({json: {member: "implementer0", transcript: {
-        ...history, threadId: memberScope, status: "unknown", entries: entries.slice(0, 1),
-      }}});
+          ...history, threadId: memberScope, status: "unknown", entries: selected,
+          hasOlder: memberCursor !== null, olderCursor: memberCursor,
+      }}}).catch(() => {});
     });
     await page.route("**/team-stats?member=implementer0", route => route.fulfill({json: {
       threadId: memberScope, currentState: "idle", observedAtMs: Date.now(),
@@ -5648,6 +5682,334 @@ async function checkProtectedTabRetention(page, baseURL, slug, coldHistoryHold =
     await page.clock.fastForward(300);
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
   };
+  if (seatReturn) {
+    const picker = page.locator("#codex-member"), log = page.locator("#transcript-entries");
+    const transcript = page.locator("#transcript");
+    const queued = page.getByText("Lead queue item", {exact: true});
+    const lead = page.getByText("Synthetic message 4", {exact: true});
+    const peer = page.getByText("Member message 4", {exact: true});
+    const readCount = () => ({lead: reads, member: memberReads, landing: landingReads});
+    const sends = [];
+    page.on("request", request => {
+      if (request.method() === "POST" && request.url().endsWith("/message")) sends.push(request);
+    });
+    await expect(lead).toBeVisible();
+    await expect(queued).toBeVisible();
+    await filter("All").click();
+    await expect(lead).toBeVisible();
+    const anchor = () => transcript.evaluate(element => {
+      const top = element.getBoundingClientRect().top;
+      const row = [...element.querySelectorAll(".message")].find(node => node.getBoundingClientRect().bottom > top);
+      return row && {key: row.dataset.transcriptEntryKey, offset: Math.round(row.getBoundingClientRect().top - top)};
+    });
+    await transcript.evaluate(element => {
+      element.dispatchEvent(new WheelEvent("wheel", {deltaY: -120, bubbles: true}));
+      element.scrollTop = 90;
+      element.dispatchEvent(new Event("scroll"));
+    });
+    const leadAnchor = await anchor();
+    assert(leadAnchor?.key);
+    await draft.fill("Keep the lead draft across the seat switch");
+    pendingMember = Promise.withResolvers();
+    const before = readCount();
+    await picker.selectOption("implementer0");
+    await expect.poll(() => memberReads).toBe(before.member + 1);
+    await expect(rows).toHaveCount(0);
+    pendingMember.resolve();
+    await expect(peer).toBeVisible();
+    await expect(lead).toHaveCount(0);
+    await expect(queued).toHaveCount(0);
+
+    pending = Promise.withResolvers();
+    pendingQueue = Promise.withResolvers();
+    await page.evaluate(anchorKey => {
+      window.fixtureFirstSeatFrame = new Promise(resolve => {
+        const sample = () => {
+          if (new URLSearchParams(location.search).has("member")) return requestAnimationFrame(sample);
+          const log = document.getElementById("transcript-entries");
+          const anchor = log.querySelector(`[data-transcript-entry-key="${CSS.escape(anchorKey)}"]`);
+          resolve({hasAnchor: Boolean(anchor), text: log.textContent, inert: log.inert});
+        };
+        requestAnimationFrame(sample);
+      });
+    }, leadAnchor.key);
+    await picker.selectOption("lead");
+    const firstSeatFrame = await page.evaluate(() => window.fixtureFirstSeatFrame);
+    assert.equal(firstSeatFrame.hasAnchor, true, "the first lead frame includes its retained reading row");
+    assert.doesNotMatch(firstSeatFrame.text, /Member message|Loading conversation/);
+    assert.equal(firstSeatFrame.inert, true);
+    await expect.poll(readCount).toEqual({lead: before.lead + 1, member: before.member + 1,
+      landing: before.landing + 1});
+    await expect(lead).toBeVisible();
+    await expect(peer).toHaveCount(0);
+    await expect(log).toHaveAttribute("inert", "");
+    await expect(queued).toBeVisible();
+    await expect(queued.locator("xpath=ancestor::li")).toHaveAttribute("inert", "");
+    await expect(filter("All")).toHaveAttribute("aria-selected", "true");
+    await expect.poll(anchor).toEqual(leadAnchor);
+    await expect(draft).toHaveValue("Keep the lead draft across the seat switch");
+    await expect(send).toBeDisabled();
+
+    pendingMember = Promise.withResolvers();
+    await picker.selectOption("implementer0");
+    await expect.poll(() => memberReads).toBe(before.member + 2);
+    await expect(peer).toBeVisible();
+    await expect(lead).toHaveCount(0);
+    await expect(log).toHaveAttribute("inert", "");
+    pending.resolve();
+    pendingQueue.resolve();
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    await expect(peer).toBeVisible();
+    await expect(lead).toHaveCount(0);
+    pendingMember.resolve(403);
+    await expect(rows).toHaveCount(0);
+
+    await picker.selectOption("lead");
+    await expect(lead).toBeVisible();
+    pendingMember = Promise.withResolvers();
+    await picker.selectOption("implementer0");
+    await expect.poll(() => memberReads).toBe(before.member + 3);
+    await expect(rows).toHaveCount(0);
+    pendingMember.resolve();
+    await expect(peer).toBeVisible();
+    leadLanding = "roster";
+    pending = Promise.withResolvers();
+    const beforeRoster = readCount();
+    await picker.selectOption("lead");
+    await expect.poll(readCount).toEqual({lead: beforeRoster.lead + 1, member: beforeRoster.member,
+      landing: beforeRoster.landing + 1});
+    await expect(lead).toHaveCount(0);
+    pending.resolve();
+    await expect(lead).toBeVisible();
+    await expect(filter("All")).toHaveAttribute("aria-selected", "true");
+
+    leadLanding = "same";
+    await picker.selectOption("implementer0");
+    await expect(peer).toBeVisible();
+    roomSequence += 5;
+    historyHeld = true;
+    const roomStart = irc.length;
+    const landingStart = landingReads;
+    await roomRead(0, () => picker.selectOption("lead"));
+    await expect(roomMessages.last()).toContainText(`Shared content ${roomSequence}`);
+    await expect(lead).toBeVisible();
+    await expect(log).toHaveAttribute("inert", "");
+    await expect(send).toBeDisabled();
+    assert.equal(landingReads, landingStart + 1);
+    assert.deepEqual(irc.slice(roomStart).slice(-2).map(input => input.action), ["irc-status", "irc-read"]);
+
+    leadLanding = "roster";
+    historyHeld = false;
+    const changedRoomStart = irc.length;
+    const refreshed = page.waitForResponse(item => item.url().endsWith("/thread/page") && item.ok());
+    await refreshRoom();
+    await refreshed;
+    await expect(log).not.toHaveAttribute("inert", "");
+    await expect(lead).toBeVisible();
+    await expect(roomMessages).toHaveCount(0);
+    assert.equal(irc.length, changedRoomStart, "changed roster must not reread against the old Room binding");
+
+    await picker.selectOption("implementer0");
+    await expect(peer).toBeVisible();
+    leadLanding = "same";
+    historyHeld = true;
+    const heldRoom = holdRoomRead = {ready: Promise.withResolvers(), release: Promise.withResolvers()};
+    const sameRoomStart = irc.length;
+    const roomReply = roomRead(0, () => picker.selectOption("lead"));
+    await heldRoom.ready.promise;
+    const retry = page.waitForResponse(item => item.url().endsWith("/thread/page") && item.status() === 503);
+    await refreshRoom();
+    await retry;
+    await expect(log).toHaveAttribute("inert", "");
+    heldRoom.release.resolve();
+    await roomReply;
+    await expect(roomMessages.last()).toContainText(`Shared content ${roomSequence}`);
+    assert.deepEqual(irc.slice(sameRoomStart).map(input => input.action), ["irc-status", "irc-read"]);
+
+    await picker.selectOption("implementer0");
+    await expect(peer).toBeVisible();
+    authorizationLost = true;
+    await roomResponse(0, 403, () => picker.selectOption("lead"));
+    await expect(roomMessages).toHaveCount(0);
+    await expect(sourceNotice).toHaveText("The team room is unavailable.");
+    await expect(lead).toBeVisible();
+    await expect(log).toHaveAttribute("inert", "");
+    await expect(send).toBeDisabled();
+    assert.equal(arrivals[0], "history");
+
+    historyHeld = authorizationLost = false;
+    pendingMember = undefined;
+    const older = page.locator("#load-older");
+    const earlierRows = log.locator(`[data-transcript-entry-key*="${"6".repeat(32)}/"]`);
+    const moveReadingRow = async row => {
+      const target = await row.evaluate(element => {
+        const row = element.closest("[data-transcript-entry-key]");
+        const viewport = document.getElementById("transcript");
+        viewport.dispatchEvent(new WheelEvent("wheel", {bubbles: true, deltaY: -120}));
+        viewport.scrollTop += row.getBoundingClientRect().top - viewport.getBoundingClientRect().top + 17;
+        viewport.dispatchEvent(new Event("scroll"));
+        return row.dataset.transcriptEntryKey;
+      });
+      await expect.poll(async () => (await anchor())?.key).toBe(target);
+      return anchor();
+    };
+    for (const [variant, count] of [["crowd", 11], ["under", 1], ["over", 1], ["neighbor", 2]]) {
+      memberCursor = `reading-${variant}`;
+      await picker.selectOption("implementer0");
+      await expect(peer).toBeVisible();
+      await filter("Messages").click();
+      await older.click();
+      await expect(earlierRows).toHaveCount(count);
+      const rendered = await earlierRows.evaluateAll(rows => rows.reduce(({elements, markup}, row) =>
+        ({elements: elements + 1 + row.querySelectorAll("*").length, markup: markup + row.outerHTML.length}),
+      {elements: 0, markup: 0}));
+      assert.equal(rendered.elements > 4096, variant !== "under");
+      assert(rendered.markup < 512 * 1024);
+      const reading = await moveReadingRow(variant === "neighbor" ? earlierRows.first() : earlierRows.last());
+      const originalReading = await earlierRows.last().elementHandle();
+      await picker.selectOption("lead");
+      await expect(lead).toBeVisible();
+      pendingMember = Promise.withResolvers();
+      const beforeReturn = memberReads, beforeOlder = memberOlder.length;
+      await page.evaluate(() => {
+        window.fixtureMemberFirstFrame = new Promise(resolve => {
+          const sample = () => {
+            if (!new URLSearchParams(location.search).has("member")) return requestAnimationFrame(sample);
+            const viewport = document.getElementById("transcript");
+            const top = viewport.getBoundingClientRect().top;
+            const row = [...viewport.querySelectorAll(".message")].find(node => node.getBoundingClientRect().bottom > top);
+            resolve(row ? {key: row.dataset.transcriptEntryKey, offset: Math.round(row.getBoundingClientRect().top - top)} : null);
+          };
+          requestAnimationFrame(sample);
+        });
+      });
+      await picker.selectOption("implementer0");
+      const firstFrame = await page.evaluate(() => window.fixtureMemberFirstFrame);
+      await expect.poll(() => memberReads).toBe(beforeReturn + 1);
+      assert.deepEqual(firstFrame, reading, "the first retained member frame keeps its reading row and offset");
+      await expect.poll(anchor).toEqual(reading);
+      assert(await originalReading.evaluate(row => row.isConnected));
+      await expect(log).toHaveAttribute("inert", "");
+      await expect(lead).toHaveCount(0);
+      await expect(queued).toHaveCount(0);
+      await expect(send).toBeDisabled();
+      assert.equal(memberOlder.length, beforeOlder);
+      const parked = await log.evaluate(list => ({
+        nodes: list.children.length, elements: list.querySelectorAll("*").length,
+        markup: [...list.children].reduce((size, node) => size + node.outerHTML.length, 0),
+      }));
+      if (variant === "over" || variant === "neighbor") assert.deepEqual(parked, {nodes: count, ...rendered});
+      else assert(parked.nodes <= 100 && parked.elements <= 4096 && parked.markup <= 512 * 1024);
+      console.log("Mounted member Older reading placement", {variant, rendered, parked, offset: firstFrame?.offset ?? null});
+      if (variant === "crowd") {
+        const unavailable = page.waitForResponse(item => item.url().includes("/team-thread?") && item.status() === 503);
+        pendingMember.resolve(503);
+        await unavailable;
+        await expect.poll(anchor).toEqual(reading);
+        pendingMember = undefined;
+        memberAppend = true;
+        await refreshRoom();
+        await expect(page.getByText("Fresh member append", {exact: true})).toHaveCount(1);
+        await expect(earlierRows).toHaveCount(0);
+        assert.equal(memberOlder.length, beforeOlder);
+      } else if (variant !== "over") {
+        pendingMember.resolve();
+        await expect(peer).toBeVisible();
+        await expect(earlierRows).toHaveCount(0);
+      } else {
+        await picker.selectOption("lead");
+        await expect(lead).toBeVisible();
+        await expect(draft).toHaveValue("Keep the lead draft across the seat switch");
+        pendingMember.resolve();
+        pendingMember = Promise.withResolvers();
+        const beforeRepark = memberReads;
+        await picker.selectOption("implementer0");
+        await expect.poll(() => memberReads).toBe(beforeRepark + 1);
+        await expect.poll(anchor).toEqual(reading);
+        await expect(rows).toHaveCount(1);
+        assert(await originalReading.evaluate(row => row.isConnected));
+        await expect(log).toHaveAttribute("inert", "");
+        assert.equal(memberOlder.length, beforeOlder);
+        pendingMember.resolve(403);
+        await expect(rows).toHaveCount(0);
+      }
+      await originalReading.dispose();
+      pendingMember = undefined;
+      await picker.selectOption("lead");
+      await expect(lead).toBeVisible();
+    }
+    memberCursor = "reading-expired";
+    await picker.selectOption("implementer0");
+    await expect(peer).toBeVisible();
+    const beforeExpiry = await moveReadingRow(peer);
+    const expiry = page.waitForResponse(item => item.url().includes("cursor=reading-expired") && item.status() === 409);
+    await older.click();
+    await expiry;
+    await expect(older).toBeHidden();
+    await expect(peer).toBeVisible();
+    await expect.poll(anchor).toEqual(beforeExpiry);
+    assert.deepEqual(memberOlder, ["reading-crowd", "reading-under", "reading-over", "reading-neighbor", "reading-expired"]);
+    memberTail = true;
+    await refreshRoom();
+    await expect(earlierRows).toHaveCount(1);
+    const tail = await earlierRows.first().elementHandle();
+    await transcript.evaluate(element => {
+      element.dispatchEvent(new WheelEvent("wheel", {bubbles: true, deltaY: -120}));
+      element.scrollTop = 0;
+      element.dispatchEvent(new Event("scroll"));
+      element.dispatchEvent(new WheelEvent("wheel", {bubbles: true, deltaY: 120}));
+      element.scrollTop = element.scrollHeight;
+      element.dispatchEvent(new Event("scroll"));
+    });
+    await picker.selectOption("lead");
+    await expect(lead).toBeVisible();
+    pendingMember = Promise.withResolvers();
+    const beforeTailRead = memberReads;
+    await picker.selectOption("implementer0");
+    await expect.poll(() => memberReads).toBe(beforeTailRead + 1);
+    await expect(rows).toHaveCount(1);
+    assert(await tail.evaluate(row => row.isConnected));
+    await expect.poll(() => transcript.evaluate(element =>
+      Math.round(element.scrollHeight - element.scrollTop - element.clientHeight))).toBe(0);
+    await expect(log).toHaveAttribute("inert", "");
+    await expect(send).toBeDisabled();
+    pendingMember.resolve(403);
+    await expect(rows).toHaveCount(0);
+    await tail.dispose();
+
+    // A crossed lead landing invalidates the shared mount even though the
+    // next addressed member read can still establish its own authority.
+    memberTail = false;
+    pendingMember = undefined;
+    await picker.selectOption("lead");
+    await expect(lead).toBeVisible();
+    await expect(draft).toHaveValue("Keep the lead draft across the seat switch");
+    await picker.selectOption("implementer0");
+    await expect(peer).toBeVisible();
+    leadLanding = "crossed";
+    pending = Promise.withResolvers();
+    const beforeCrossed = readCount();
+    await picker.selectOption("lead");
+    await expect.poll(readCount).toEqual({lead: beforeCrossed.lead + 1, member: beforeCrossed.member,
+      landing: beforeCrossed.landing + 1});
+    await expect(rows).toHaveCount(0);
+    pendingMember = Promise.withResolvers();
+    await picker.selectOption("implementer0");
+    const crossedFrame = await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() =>
+      resolve(document.querySelectorAll("#transcript-entries .message").length))));
+    assert.equal(crossedFrame, 0, "a rejected shared landing must evict the other seat's parked rows");
+    await expect.poll(() => memberReads).toBe(beforeCrossed.member + 1);
+    await expect(rows).toHaveCount(0);
+    await expect(send).toBeDisabled();
+    pending.resolve();
+    pendingMember.resolve();
+    await expect(peer).toBeVisible();
+    assert.deepEqual(memberOlder, ["reading-crowd", "reading-under", "reading-over", "reading-neighbor", "reading-expired"]);
+    assert.deepEqual(sends, []);
+    assert.deepEqual(errors, []);
+    console.log("Mounted one-read seat return, crossed late History and denial eviction passed");
+    return;
+  }
   if (coldHistoryHold) {
     const notice = page.locator("#conversation-connection");
     const heldHistory = () => page.waitForResponse(response => response.url().endsWith("/thread/page") && response.status() === 503);
@@ -8096,10 +8458,11 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       await checkProtectedReadSteps(page, baseURL, protectedSlug);
       return;
     }
-    if (protectedSlug && ["tabs", "tabs-history-hold", "tabs-member-return-hold"].includes(process.argv[4])) {
+    if (protectedSlug && ["tabs", "tabs-history-hold", "tabs-member-return-hold", "tabs-seat-return"].includes(process.argv[4])) {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
-      await checkProtectedTabRetention(page, baseURL, protectedSlug, process.argv[4] !== "tabs",
-        process.argv[4] === "tabs-member-return-hold");
+      await checkProtectedTabRetention(page, baseURL, protectedSlug,
+        ["tabs-history-hold", "tabs-member-return-hold"].includes(process.argv[4]),
+        process.argv[4] === "tabs-member-return-hold", process.argv[4] === "tabs-seat-return");
       return;
     }
     if (protectedSlug && process.argv[4]?.startsWith("durable-composer")) {

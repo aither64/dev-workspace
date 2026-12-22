@@ -55,6 +55,10 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 		}
 	}
 	session := read("templates/session.html")
+	if preload := versionAfter(session, "/codex/assets/conversation.js", 52); preload != conversationVersion ||
+		!strings.Contains(session, `rel="modulepreload" href="/codex/assets/conversation.js?v=`+strconv.Itoa(preload)+`"`) {
+		t.Fatal("session must preload the exact module selected by app.js")
+	}
 	conversationCSS := versionAfter(session, "/codex/assets/conversation.css", 15)
 	if creationCSS := versionAfter(read("templates/creation.html"), "/codex/assets/conversation.css", 15); creationCSS != conversationCSS {
 		t.Fatalf("creation selects conversation CSS v%d, expected v%d", creationCSS, conversationCSS)
@@ -83,7 +87,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// bytes, including navigation from index/archival to the conversation.
 	var appVersion int
 	for _, name := range []string{"session.html", "index.html", "automatic-archival.html"} {
-		version := versionAfter(read("templates/"+name), "/static/app.js", 1715)
+		version := versionAfter(read("templates/"+name), "/static/app.js", 1723)
 		if appVersion != 0 && version != appVersion {
 			t.Fatalf("%s selects app v%d, expected v%d", name, version, appVersion)
 		}
