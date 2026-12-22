@@ -1417,10 +1417,16 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 	if d.access.recoverIssued != nil && (err != nil || settled.Outcome == backend.Unknown) {
 		return recover(err)
 	}
-	if err != nil || settled.Outcome != backend.Pending || issue.commitIssue != nil {
-		// The durable dispatcher can reopen this exact claim without
-		// occupying the destination while native execution settles.
+	if err != nil || settled.Outcome != backend.Pending {
 		return settled, err
+	}
+	if issue.commitIssue != nil {
+		// Only the fresh plain worker has onUnwritten. Readmission and
+		// misses leave the saved Pending for normal passive reconciliation.
+		if issue.onUnwritten == nil || issued.InputProof.State != inputdelivery.ManagedProofPending ||
+			!d.access.Client.BufferCommittedDirectReceipt(ctx, request) {
+			return settled, nil
+		}
 	}
 	// The Pending CAS completed before reading settlement on the same client.
 	observation, err = adapter.AwaitClient(ctx, identity, d.access.Client, observation.Native, d.recheck)
