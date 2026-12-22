@@ -767,6 +767,10 @@ delivery; accepted queued work appears under **Queued messages**. Native FIFO
 and **Start next** still apply to that queue. The local dispatch order does not
 promise a combined execution order across steers, queued turns and other clients.
 
+When the portal knows which action you chose, it shows that action separately
+from the delivery status. If the confirmed action differs, **Requested** shows
+your choice and **Confirmed** shows how the message reached the session.
+
 The queue shows why the first message is waiting and how long this page
 has seen it in the queue. Codex supplies no enqueue timestamp. Reloading
 starts the displayed time over. The display follows the existing queue
@@ -783,10 +787,10 @@ forwards saved messages in order and continues after a restart if
 automatic delivery is still enabled. To withdraw one message before
 the portal starts forwarding it, choose **Drop message** on that message.
 
-For actions without automatic delivery and for earlier clients, the tab
-keeps a preview until the message appears in the conversation or under
-**Queued messages**. When delivery is uncertain, the tab checks the
-original receipt while the conversation is visible and access is current.
+For actions without automatic delivery and for earlier clients, the tab keeps
+a preview until the message appears in the conversation or the queue. When
+delivery is uncertain, the tab checks the original receipt while the conversation
+is visible and access is current.
 This includes messages with attachments, queue edits and removals, and
 **Implement here**. **Check delivery**, where shown, checks the same receipt.
 
@@ -804,10 +808,10 @@ With tab-based delivery, **Drop message** removes a waiting or unresolved
 message from the tab's sending queue. A request the tab already submitted
 can still arrive.
 
-Messages accepted into the native queue appear under **Queued messages**. You
-can edit or remove them there. To start the next message from the terminal, use
-`/next`. For a serving-only portal update, see the
-[host guide](snajpagent-runtime-host.md#compatible-portal-serving).
+In Snajpagent, look under **Message delivery** to edit or remove messages in the
+native queue. Earlier clients call this panel **Queued messages**. To start the
+next message from the terminal, use `/next`. For a serving-only portal update, see
+the [host guide](snajpagent-runtime-host.md#compatible-portal-serving).
 
 In Codex, reloading the same tab retains submission order. A saved message that has not
 been dispatched resumes automatically when the current conversation is ready.

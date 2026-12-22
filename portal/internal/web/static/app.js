@@ -449,6 +449,28 @@
         !sameAttemptAttachments(receipt.attachmentIds, (entry.attachments || []).map(file => file.id))) return [];
     return messageModeText(requested, receipt.confirmedMode, true);
   };
+  const reconcileCodexChatRows = (entries, pending, previous) => {
+    const next = new Map();
+    if (!pending.size && !previous.size) return next;
+    for (const entry of entries) {
+      const id = entry.clientUserMessageId;
+      if (!id || !pending.has(id) && !previous.get(id)?.labels) continue;
+      if (next.has(id) || entry.kind !== "userMessage" || entry[protectedProvisionalInput] ||
+          !entry.turnId || !entry.itemId || entry.itemId.startsWith("fork/") ||
+          !/^[0-9a-f]{64}$/.test(entry.clientUserMessageDigest || "")) {
+        next.set(id, null);
+        continue;
+      }
+      const identity = JSON.stringify([entry.turnId, entry.itemId, id, entry.clientUserMessageDigest,
+        (entry.attachments || []).map(file => file.id)]);
+      const prior = previous.get(id);
+      // Reuse the proof only while this exact row remains in the current transcript.
+      const row = prior?.identity === identity ? prior : {identity};
+      row.entry = entry;
+      next.set(id, row);
+    }
+    return next;
+  };
   const updateMessageModeFooter = (page, footer, previous, labels) => {
     const signature = labels.join("\n");
     if (previous?.signature === signature) return previous;
@@ -14021,17 +14043,26 @@
 
   const transcriptNodeEntries = new WeakMap();
   const codexModeFooters = new WeakMap(), codexModeRows = new WeakMap();
-  let codexMessageModes = new WeakMap(), codexModeEpoch = 0;
+  let codexChatRows = new Map(), codexChatBinding = "";
+  const currentCodexChatBinding = () => {
+    const reading = codexReadingBinding();
+    return reading && JSON.stringify([reading, body.dataset.sessionBackend, body.dataset.session,
+      body.dataset.selectedMember, body.dataset.conversationId, body.dataset.conversationScope]);
+  };
   const renderCodexChatMode = (node, entry) => {
     const mounted = codexModeFooters.get(node);
     if (!mounted) return;
-    if (entry) codexModeRows.set(entry, node);
-    mounted.mode = updateMessageModeFooter(document, mounted.footer, mounted.mode, codexMessageModes.get(entry) || []);
+    const row = codexChatRows.get(entry?.clientUserMessageId);
+    if (row && row.entry === entry) codexModeRows.set(entry, node);
+    mounted.mode = updateMessageModeFooter(document, mounted.footer, mounted.mode,
+      row && row.entry === entry ? row.labels || [] : []);
   };
   const clearCodexChatModes = () => {
-    codexModeEpoch++;
-    codexMessageModes = new WeakMap();
-    for (const node of transcriptEntriesRoot.children) renderCodexChatMode(node, transcriptNodeEntries.get(node));
+    if (codexChatRows.size) {
+      codexChatRows.clear();
+      for (const node of transcriptEntriesRoot.children) renderCodexChatMode(node, transcriptNodeEntries.get(node));
+    }
+    codexChatBinding = "";
   };
   const transcriptContent = ({timestamp, timestampApproximate, piPlanRequest, ...content}) => JSON.stringify(content);
 
@@ -14320,7 +14351,11 @@
   };
   const observePageReceipts = (entries, threadID, newest) => {
     const storage = sendAttemptStorage, dispatcher = messageDispatcher;
-    const owner = body.dataset.sessionObservation, modeEpoch = codexModeEpoch;
+    const owner = body.dataset.sessionObservation, binding = codexChatBinding;
+    const modeCandidates = newest.flatMap(entry => {
+      const row = codexChatRows.get(entry.clientUserMessageId);
+      return row?.entry === entry ? [row] : [];
+    });
     void markTranscriptMessagesObserved(new Map(pendingMessages), entries).then((observed) => {
       if (currentThreadId !== threadID || pageReads.paused || storage !== sendAttemptStorage ||
           dispatcher !== messageDispatcher || client.isCurrentConversation?.() === false) return;
@@ -14341,20 +14376,13 @@
         catch (error) { showSubmissionFailure(error, submissionIdentity(threadID, receipt.id)); }
       }
       if (observed.length) renderMessageReceipts();
-      if (codexBackend && pendingMessages.size && newest.length && modeEpoch === codexModeEpoch &&
-          owner === body.dataset.sessionObservation) {
-        const ids = new Set(), repeated = new Set();
-        for (const {clientUserMessageId: id} of newest) {
-          if (!id) continue;
-          if (ids.has(id)) repeated.add(id);
-          ids.add(id);
-        }
-        for (const entry of newest) {
-          const id = entry.clientUserMessageId;
-          if (!id || repeated.has(id)) continue;
+      if (binding && binding === codexChatBinding && binding === currentCodexChatBinding()) {
+        for (const row of modeCandidates) {
+          const entry = row.entry, id = entry.clientUserMessageId;
+          if (codexChatRows.get(id) !== row) continue;
           const modes = codexChatModes(entry, pendingMessages.get(id), owner);
           if (!modes.length) continue;
-          codexMessageModes.set(entry, modes);
+          row.labels = modes;
           const node = codexModeRows.get(entry);
           if (node?.isConnected && transcriptNodeEntries.get(node) === entry) renderCodexChatMode(node, entry);
         }
@@ -14409,6 +14437,12 @@
       kind === "repair" ? transcriptHistory.applyRepair(historyPayload) : transcriptHistory.applyNewest(historyPayload)) :
       {changed: legacyTranscriptChanges(transcriptEntries, projected.entries, transcriptDisplayKey), reset: false};
     transcriptEntries = transcriptHistory ? transcriptHistory.entries : projected.entries;
+    if (codexBackend) {
+      const binding = currentCodexChatBinding();
+      if (binding !== codexChatBinding || update.reset) clearCodexChatModes();
+      codexChatBinding = binding;
+      if (binding) codexChatRows = reconcileCodexChatRows(transcriptEntries, pendingMessages, codexChatRows);
+    }
     if (piBackend && kind === "newest") piLiveEntries = projected.live;
     const displayedEntries = [...transcriptEntries, ...piLiveEntries];
     for (const entry of piLiveEntries) update.changed.add(transcriptDisplayKey(entry));
@@ -14547,6 +14581,8 @@
       if (historyRead !== read || !read.isCurrent() || threadID !== currentThreadId ||
           readVersion !== transcriptHistory.repairVersion) return;
       error = read.error(error);
+      if (codexBackend && ([401, 403, 404].includes(error.status) ||
+          error.code === "transcript_cursor_expired" || error.code === "transcript_reset_required")) clearCodexChatModes();
       if (error.code === "transcript_cursor_expired" || error.code === "transcript_reset_required") {
         transcriptHistory.invalidateCursor();
         historyError = "History changed. Reconnecting…";
@@ -16891,7 +16927,10 @@
       if (codexBackend) {
         const codexGoal = observeCodexGoal(signal);
         return reading.then(payload => ({...payload, settingsGeneration, codexGoal}), error => {
-          if (!signal.aborted && error.code === "transcript_reset_required") codexReadingPosition?.cancel();
+          if (!signal.aborted && error.code === "transcript_reset_required") {
+            if (codexBackend) clearCodexChatModes();
+            codexReadingPosition?.cancel();
+          }
           throw error;
         });
       }

@@ -17,8 +17,9 @@ const digest = text => createHash("sha256").update(text).digest("hex");
       let entries = [], holdReads = false, holdAck = true, ackCount = 0, interruptCount = 0, queueCount = 0;
       let lost = false, validationRefusal = null, phase = "startup", transientRefusals = 0;
       let threadReads = 0, threadResponses = 0, streamHints = 0, lastTranscript = null;
+      const acknowledged = new Map();
       let lateLookupReply = false;
-      let threadStatus = "active";
+      let threadStatus = "active", denyHistory = false;
       const nativeQueue = [];
       const transcriptTimeline = [];
       const uploadTimeline = [];
@@ -68,6 +69,7 @@ const digest = text => createHash("sha256").update(text).digest("hex");
           const read = ++threadReads;
           trace("request", {read, held: holdReads});
           if (holdReads) await new Promise(resolve => readHolds.push(resolve));
+          if (denyHistory) return json({error: "Fixture History access denied"}, 403);
           const payload = {threadId, latestTurnId: "turn-1", status: threadStatus, collaborationMode: "default",
             model: "model-1", reasoningEffort: "medium", entries, hasOlder: false};
           lastTranscript = {read, response: ++threadResponses, identities: entries.filter(entry => entry.clientUserMessageId)
@@ -90,8 +92,10 @@ const digest = text => createHash("sha256").update(text).digest("hex");
         }
         if (operation === "message-ack") {
           ackCount++;
-          return holdAck ? json({error: "Fixture acknowledgment unavailable"}, 503) : json({acknowledgedClientUserMessageIds:
-            route.request().postDataJSON().acknowledgements.map(row => row.clientUserMessageId)});
+          if (holdAck) return json({error: "Fixture acknowledgment unavailable"}, 503);
+          const attempts = route.request().postDataJSON().acknowledgements;
+          for (const {clientUserMessageId, digest} of attempts) acknowledged.set(clientUserMessageId, digest);
+          return json({acknowledgedClientUserMessageIds: attempts.map(row => row.clientUserMessageId)});
         }
         if (operation === "message") {
           const body = route.request().postDataJSON(); sends.push({body, url: route.request().url(), condition: route.request().headers()["x-workspace-worker-condition"]});
@@ -344,8 +348,75 @@ const digest = text => createHash("sha256").update(text).digest("hex");
             assert.equal(body.retry, true);
             assert.ok(condition.endsWith("/" + threadId));
           }
+          phase = "mode-equivalent-newest-after-ack";
+          const modeWords = [previewChatWords ? "Steer now" : "Steer",
+            previewChatWords ? "Confirmed · Queue next" : "Confirmed · Queued"];
+          await expectModes(sameChat.first(), [modeWords[0]]);
+          await expectModes(queuedChat, ["Requested · Send", modeWords[1]]);
+          const watchModes = async () => {
+            await page.evaluate(keys => {
+              const rows = new Set(keys);
+              window.fixtureModeRemovals = [];
+              const observer = new MutationObserver(records => records.forEach(record => {
+                const row = record.target.closest?.("[data-transcript-entry-key]");
+                if (rows.has(row?.dataset.transcriptEntryKey) &&
+                    [...record.removedNodes].some(node => node.matches?.(".message-mode, .message-mode-labels"))) {
+                  window.fixtureModeRemovals.push(row.dataset.transcriptEntryKey);
+                }
+              }));
+              observer.observe(document.getElementById("transcript-entries"), {childList: true, subtree: true});
+            }, [await sameChat.first().getAttribute("data-transcript-entry-key"),
+              await queuedChat.getAttribute("data-transcript-entry-key")]);
+          };
+          const refreshWithMarker = async sequence => {
+            const marker = `Verified fresh Newest ${sequence}`;
+            entries = [...entries.filter(entry => entry.itemId !== "ack-refresh-marker"),
+              {turnId: "turn-1", itemId: "ack-refresh-marker", kind: "agentMessage", text: marker}];
+            await refresh();
+            await expect(chat.getByText(marker, {exact: true})).toBeVisible();
+          };
+          await watchModes();
+          await refreshWithMarker(0);
+          await expectModes(sameChat.first(), [modeWords[0]]);
+          await expectModes(queuedChat, ["Requested · Send", modeWords[1]]);
+          assert.deepEqual(await page.evaluate(() => window.fixtureModeRemovals), [], "equivalent Newest does not flash before acknowledgment");
+          holdAck = false;
+          await refreshWithMarker(1);
+          await expect.poll(() => [acknowledged.get(steerID), acknowledged.get(queuedID)])
+            .toEqual([digest(identical), digest(queuedMessage)]);
+          await expect.poll(async () => (await stored()).some(attempt => [steerID, queuedID].includes(attempt.id))).toBe(false);
+          await refreshWithMarker(2);
+          await expectModes(sameChat.first(), [modeWords[0]]);
+          await expectModes(queuedChat, ["Requested · Send", modeWords[1]]);
+          assert.deepEqual(await page.evaluate(() => window.fixtureModeRemovals), [], "equivalent Newest preserves the painted labels");
+
+          if (member) {
+            phase = "mode-chat-denial";
+            denyHistory = true;
+            const denied = page.waitForResponse(response => /\/thread(?:\/page)?$/.test(new URL(response.url()).pathname) &&
+              response.status() === 403);
+            await page.evaluate(() => window.composerFixtureEvents.onmessage());
+            await denied;
+            await expect(queuedChat.locator(".message-mode")).toHaveCount(0);
+            denyHistory = false;
+            await refreshWithMarker(3);
+          } else {
+            phase = "mode-crossed-and-evicted-chat";
+            const provedEntries = entries;
+            entries = entries.filter(entry => entry.clientUserMessageId !== steerID).map(entry =>
+              entry.clientUserMessageId === queuedID ? {...entry, clientUserMessageDigest: digest("different message")} : entry);
+            await refreshWithMarker(3);
+            await expect(sameChat).toHaveCount(1);
+            await expect(queuedChat.locator(".message-mode")).toHaveCount(0);
+            entries = provedEntries;
+            await refreshWithMarker(4);
+          }
+          await expect(sameChat).toHaveCount(2);
+          await expect(sameChat.locator(".message-mode")).toHaveCount(0);
+          await expect(queuedChat.locator(".message-mode")).toHaveCount(0);
+          assert.deepEqual(requestSnapshot(), beforeNavigation, "refresh and proof discard add no submissions");
           assert.deepEqual(errors, []);
-          console.log(`P42 Codex ${label}: ${member ? "Queue → Steer" : "Steer → Queue"}, exact Chat match, no Accepted flash, differing typed receipt survives navigation, six unique submissions and no replay`);
+          console.log(`P42 Codex ${label}: ${member ? "Queue → Steer" : "Steer → Queue"}, exact Chat match, no Accepted flash, proof retained across ack and equivalent Newest, six unique submissions and no replay`);
           continue;
         }
         for (const kind of ["text", "attachments", "both"]) {

@@ -163,6 +163,34 @@ test("Codex mode display uses only matching typed receipts and owner-bound trans
   assert.equal(protectedMode({delivery: "followUp"}), "queue");
 });
 
+test("Codex chat proofs survive equivalent projection and stop at crossed or evicted rows", () => {
+  const provisional = Symbol("provisional");
+  const reconcile = vm.runInNewContext(messageModeSource + "\nreconcileCodexChatRows",
+    {protectedProvisionalInput: provisional});
+  const id = "accepted", digest = "a".repeat(64);
+  const entry = {kind: "userMessage", itemId: "item", turnId: "turn", clientUserMessageId: id,
+    clientUserMessageDigest: digest, attachments: [{id: "a"}, {id: "b"}]};
+  const pending = new Map([[id, {}]]);
+  const first = reconcile([entry], pending, new Map());
+  const proof = first.get(id);
+  proof.labels = ["Steer"];
+  pending.clear();
+  const equivalent = {...entry, timestamp: "2026-12-22T21:40:00Z", attachments: entry.attachments.map(file => ({...file}))};
+  const next = reconcile([equivalent], pending, first);
+  assert.equal(next.get(id), proof);
+  assert.equal(proof.entry, equivalent);
+  for (const entries of [[], [entry, {...entry, itemId: "duplicate"}], [{...entry, itemId: "moved"}],
+    [{...entry, turnId: "other"}], [{...entry, clientUserMessageId: "other"}],
+    [{...entry, clientUserMessageDigest: ""}], [{...entry, clientUserMessageDigest: "b".repeat(64)}],
+    [{...entry, attachments: [...entry.attachments].reverse()}], [{...entry, [provisional]: true}],
+    [{...entry, itemId: "fork/a/user"}], [{...entry, kind: "agentMessage"}]]) {
+    const crossed = reconcile(entries, pending, next);
+    assert.equal(crossed.get(id)?.labels, undefined);
+    assert.equal(reconcile([equivalent], pending, crossed).get(id)?.labels, undefined);
+  }
+  assert.equal(reconcile([equivalent], pending, new Map()).size, 0);
+});
+
 for (const length of [2, 180]) test(`protected transcript retains ${length} rows and formats only new timestamps`, () => {
   const h = protectedTranscriptFixture();
   const timestamp = "2026-12-20T12:00:00Z";
@@ -1385,7 +1413,8 @@ function historyLane({gap = true, citationsPending = false} = {}) {
   const context = {AbortController, DOMException, monitorView: null, document: {hidden: false, getElementById: id => elements.get(id)},
     setTimeout: (fn, delay) => {timers.set(++timerID, {fn, delay}); return timerID;}, clearTimeout: id => timers.delete(id),
     refreshPolicy: {transcriptDeadlineMs: 35000, historyPageMs: 40, retryInitialMs: 2000, retryMaxMs: 30000},
-    transcriptHistory: retained, pagingUnavailable: false, currentThreadId: "thread-1", draft,
+    transcriptHistory: retained, pagingUnavailable: false, currentThreadId: "thread-1", draft, codexBackend: true,
+    clearCodexChatModes: () => effects.push("clear-chat-modes"),
     resetHistoryNavigation: () => effects.push("controls"),
     renderThread: (page, isCurrent, kind) => {assert(isCurrent()); applied.push({page, kind}); retained.gap = false; retained.citationsPending = false;},
     client: {threadPage(options) {const read = deferred(); reads.push({...read, ...options}); return read.promise;}},
@@ -1525,6 +1554,7 @@ test("history current deadline and access failures remain visible", async () => 
     assert.equal(h.api.state().failure.kind, "repair");
     if (status === "deadline") {assert.equal(expected.name, "TimeoutError"); assert(h.api.state().timer);}
     else assert.equal(h.api.state().timer, null, "access errors do not auto retry");
+    assert.equal(h.effects.includes("clear-chat-modes"), status !== "deadline");
     h.api.suspend();
   }
 });
