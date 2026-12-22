@@ -1408,7 +1408,7 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
   const lateAdmission = Promise.withResolvers();
   const omitted = new Set();
   const deferredIDs = new Set();
-  let olderPlainRead, interruptedDrop, waitingAdmission;
+  let olderPlainRead, interruptedDrop, waitingAdmission, freshRefusal;
   let active = false, enabled = true, listed = 0, queueReads = 0, origins, endBeforePost = false;
   let issueWins = false, denyCollection = false, denyDrop = false;
   let nativeQueue = [], history = [];
@@ -1509,6 +1509,10 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
         ...rows.get(id), ...(issueWins ? {state:"sent", receipt:{eventKind:"future_turn_queued", eventSequence:34}} :
           {state:"withdrawn"})};
       rows.set(id, row);
+      if (interruptedDrop?.id === id && interruptedDrop.denial) {
+        await interruptedDrop.denial.promise;
+        return route.fulfill({status:403, json:{code:"delivery_forbidden"}});
+      }
       return json(route, row);
     }
     assert.equal(req.method(), "POST");
@@ -1528,6 +1532,10 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     assert.ok(!rows.has(body.clientUserMessageId), "the lost acknowledged admission must only be reconciled");
     posts.push(body);
     if (endBeforePost) return route.fulfill({status:409, json:{code:"delivery_selection_changed"}});
+    if (body.message === freshRefusal?.text) {
+      await freshRefusal.release.promise;
+      return route.fulfill({status:400, json:{code:"delivery_invalid"}});
+    }
     const row = {version:2, scope:inboxScope, mode:body.mode, clientUserMessageId:body.clientUserMessageId,
       state:"queued", sequence: posts.length + 1};
     rows.set(row.clientUserMessageId, row);
@@ -1611,7 +1619,9 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     else await expect.poll(savedInboxIDs).not.toContain(id);
     const laterDraft = `Keep the separate draft after ${text}`;
     await draft.fill(laterDraft);
-    interruptedDrop = {id, requests:0, effects:0, release:Promise.withResolvers(), commit:Promise.withResolvers()};
+    const lateDenial = waiting && mode === "steer";
+    interruptedDrop = {id, requests:0, effects:0, release:Promise.withResolvers(), commit:Promise.withResolvers(),
+      ...(lateDenial && {denial:Promise.withResolvers()})};
     const drop = card.getByRole("button", {name:"Drop message", exact:true});
     await drop.click();
     await expect.poll(() => interruptedDrop.requests).toBe(1);
@@ -1640,13 +1650,55 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     assert.equal(posts.length, before + 1, "reload cannot replay the target");
     interruptedDrop.commit.resolve();
     await expect.poll(() => rows.get(id).state).toBe("withdrawn");
+    if (lateDenial) await refresh();
     await expect(card.and(queue.locator("[data-receipt-state=queued]"))).toHaveCount(0);
     await expect.poll(savedInboxIDs).not.toContain(id);
     await expect(draft).toHaveValue(laterDraft);
     assert.equal(interruptedDrop.effects, 1);
     assert.equal(posts.length, before + 1, "reload cannot replay the target");
+    if (lateDenial) {
+      // The collection already settled the marked head. A later denial
+      // at DELETE publication must still fence this document.
+      await click(enqueue, "Follower after withdrawals");
+      await expect.poll(() => posts.length).toBe(before + 2);
+      const follower = pending.filter({hasText:"Follower after withdrawals"});
+      await expect(follower).toHaveAttribute("data-receipt-state", "queued");
+      await draft.fill(laterDraft);
+      const rejected = page.waitForResponse(response => response.request().method() === "DELETE" &&
+        response.url().endsWith(`/deliveries/${id}`) && response.status() === 403);
+      interruptedDrop.denial.resolve();
+      await (await rejected).finished();
+      await expect(follower).toHaveCount(0);
+      await expect(draft).toHaveValue(laterDraft);
+      assert.deepEqual(drops.slice(beforeDrops), [id, id], "the late denial is the one resumed DELETE reply");
+      assert.equal(posts.length, before + 2);
+    }
     interruptedDrop = null;
     waitingAdmission = null;
+  };
+  const checkFreshRefusal = async (control, mode) => {
+    const text = `Definite fresh ${mode} refusal`, newer = `A newer ${mode} draft`;
+    const before = posts.length, beforeDrops = drops.length;
+    freshRefusal = {text, release:Promise.withResolvers()};
+    await click(control, text);
+    await expect.poll(() => posts.length).toBe(before + 1);
+    const {clientUserMessageId:id} = posts.at(-1);
+    assert.equal(posts.at(-1).mode, mode);
+    await expect.poll(savedInboxIDs).toContain(id);
+    await draft.fill(newer);
+    freshRefusal.release.resolve();
+    const card = pending.filter({hasText:text});
+    await expect(card).toHaveAttribute("data-receipt-state", "not_sent");
+    await expect.poll(savedInboxIDs).not.toContain(id);
+    await expect(draft).toHaveValue(newer);
+    await page.reload();
+    await expect(card).toHaveCount(1);
+    await expect(card).toHaveAttribute("data-receipt-state", "not_sent");
+    await expect(draft).toHaveValue(newer);
+    assert.equal(posts.length, before + 1, "a definite refusal cannot replay");
+    assert.equal(drops.length, beforeDrops);
+    assert.ok(!lookups.includes(id));
+    freshRefusal = null;
   };
   try {
     await page.goto(target);
@@ -1871,12 +1923,10 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     await checkResumedDrop(steer, "steer");
     await checkResumedDrop(enqueue, "queue", true);
     await checkResumedDrop(steer, "steer", true);
-    await click(enqueue, "Follower after withdrawals");
-    await expect.poll(() => posts.length).toBe(13);
-    await expect(pending.filter({hasText:"Follower after withdrawals"}))
-      .toHaveAttribute("data-receipt-state", "queued");
     status(12, "sent", {eventKind:"future_turn_queued", eventSequence:45});
     await refresh();
+    await checkFreshRefusal(enqueue, "queue");
+    await checkFreshRefusal(steer, "steer");
   } finally {
     lost.resolve();
     lookup.resolve();
@@ -1884,7 +1934,9 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
     olderPlainRead?.release.resolve();
     interruptedDrop?.release.resolve();
     interruptedDrop?.commit.resolve();
+    interruptedDrop?.denial?.resolve();
     waitingAdmission?.release.resolve();
+    freshRefusal?.release.resolve();
   }
 
   enabled = false;
@@ -1894,7 +1946,7 @@ async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
   await expect.poll(() => legacy.length).toBe(1);
   assert.equal(legacy[0].delivery, "followUp");
   assert.equal(legacy[0].retry, false);
-  assert.equal(posts.length, 13);
+  assert.equal(posts.length, 15);
 }
 
 async function checkComposerDiscoveryOrder(page, baseURL, slug, outcome) {

@@ -2714,7 +2714,7 @@
     let observation = 0;
     let submitting = null, draining = false;
     let followTimer = null, followRead = null, followCheck = null;
-    const echoes = new Map(), fresh = new Set(), withdrawals = new Map(), refusals = new Map(), queueHandoffs = new Set();
+    const echoes = new Map(), fresh = new Set(), withdrawals = new Map(), queueHandoffs = new Set();
     const limit = 20;
     const refusalKey = `${key}.refused`, pendingKey = `${key}.pending`, draftKey = `${key}.draft`;
     const validTurn = turn => typeof turn === "string" && /^[0-9a-f]{32}$/.test(turn);
@@ -2809,7 +2809,6 @@
         queueHandoffs.clear();
         modes = [];
         conflictingReceipts.clear();
-        refusals.clear();
         statusBinding = binding;
         denied = false;
       }
@@ -2967,7 +2966,6 @@
         statuses.clear();
         queueHandoffs.clear();
         echoes.clear();
-        refusals.clear();
         if (error.status === 404 && error.code === "conversation_scope_retired") onRetired?.();
         changed();
       } else if (hadWithdrawal) {
@@ -3082,12 +3080,9 @@
         } catch (error) {
           if (!live()) return;
           if (freshEnqueue && !statuses.has(id) && sameSelection(access(), entry) && api.refused(error)) {
-            releaseWaiting = true;
+            if (!onRefused(entry) && !retainRefusal(binding, entry)) return;
             echoes.delete(id);
-            if (!onRefused(entry)) {
-              if (refusals.size === limit) refusals.delete(refusals.keys().next().value);
-              refusals.set(id, {id, state: "not_sent", message: entry.message});
-            }
+            releaseWaiting = true;
           } else failAccess(binding, started, error);
         } finally {
           submitting = null;
@@ -3151,7 +3146,12 @@
         if (!authorized(binding, started) || !canWithdraw(binding)) return;
         const receipt = await requestReceipt(() => api.drop(binding, id));
         if (authorized(binding, started)) return observe(receipt, saved || waiting || row);
-      })().finally(() => {
+      })().catch(error => {
+        // A collection may already have released the FIFO, but only
+        // the HTTP settlement observes a late publication denial.
+        if (accessDenied(error)) failAccess(binding, started, error);
+        else throw error;
+      }).finally(() => {
         if (withdrawals.get(id) === withdrawal) withdrawals.delete(id);
         changed();
         scheduleFollow();
@@ -3294,7 +3294,7 @@
           }
         }
         for (const {id, message} of retainedRows.values()) displayed.push({id, state: "not_sent", message});
-        return [...displayed, ...refusals.values()];
+        return displayed;
       },
       drop,
       canDrop: id => Boolean(dropTarget(selected(), id)),
