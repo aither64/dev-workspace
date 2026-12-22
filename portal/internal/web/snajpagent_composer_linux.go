@@ -433,7 +433,7 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 			return op.recoverComposer(ctx, input, saved, delivery)
 		})
 	}
-	got, err := exchange.dispatch(ctx, controller)
+	got, err := exchange.dispatch(ctx, controller, nil)
 	if err != nil {
 		return recoverSteer(err)
 	}

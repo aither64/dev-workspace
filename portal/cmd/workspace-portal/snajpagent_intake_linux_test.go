@@ -12,6 +12,22 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestSnajpagentComposerServingRequiresDurableSend(t *testing.T) {
+	for _, args := range [][]string{
+		{"--durable-snajpagent-composer"},
+		{"--durable-snajpagent-composer", "--durable-snajpagent-send", "--initialize-snajpagent-intake"},
+	} {
+		err := serve(args)
+		if err == nil || err.Error() != "durable Composer requires durable Send serving without intake initialization" {
+			t.Errorf("serve(%v) = %v", args, err)
+		}
+	}
+	_, options := newServeFlagSet()
+	if options.durableSnajpagentComposer {
+		t.Fatal("Composer enabled by default")
+	}
+}
+
 func TestSnajpagentIntakeServingBindsWritePair(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()

@@ -255,6 +255,9 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	for _, scenario := range []string{
 		"normal-return-link", "normal-return-back", "normal-return-copy",
 		"composer", "durable-composer", "durable-composer-foreground", "durable-composer-owner-order",
+		"durable-composer-active", "durable-composer-discovery-order", "durable-composer-discovery-reload",
+		"durable-composer-discovery-ended", "durable-composer-discovery-deferred-ended",
+		"durable-composer-discovery-deferred-idle", "durable-composer-discovery-posted-ended",
 		"durable-composer-earlier-history",
 		"durable-composer-passive-activity", "durable-composer-passive-retry", "durable-composer-history-denial",
 		"public-v1", "tool-details", "ordinary-recovery", "renewable-fifo", "automatic-send", "member",

@@ -186,7 +186,8 @@ func (s *Server) processSnajpagentDurableSend(parent context.Context, discovery 
 		s.config.Logger.Printf("protected_durable_send_held stage=%s check=%s outcome=%s duration_ms=%d",
 			hold.stage, hold.check, hold.outcome, time.Since(started).Milliseconds())
 	}
-	if ctx.Err() == nil && errors.Is(err, errSnajpagentDurableSendCustody) && snajpagentDurablePlainHead(due) {
+	if ctx.Err() == nil && errors.Is(err, errSnajpagentDurableSendCustody) &&
+		(snajpagentDurablePlainHead(due) || snajpagentDurableComposerHead(due)) {
 		var settled bool
 		var settlementErr error
 		switch due.State {
@@ -273,6 +274,10 @@ func (s *Server) advanceSnajpagentDurableSend(ctx context.Context, lead *snajpag
 		row.Destination.BindingRevision == lead.originalBinding.Revision
 	if !custodyMatches {
 		return errSnajpagentDurableSendCustody
+	}
+	if row.Request != nil && len(row.Request.AttachmentIDs) == 0 &&
+		snajpagentDurableComposerAction(row.Request.Mode, row.Request.TurnID) != "" {
+		return s.advanceSnajpagentDurableComposer(ctx, lead, store, row, admit)
 	}
 	if !snajpagentDurablePlainHead(row) {
 		return sessionlaunch.ErrHeld
@@ -450,7 +455,11 @@ func (s *Server) reconcileRetainedSnajpagentDurableSend(ctx context.Context, row
 		attempt.InputProof.State != inputdelivery.ManagedProofRefused {
 		return false, err
 	}
-	if _, err := snajpagentDurableSavedDirect(ctx, store, row, attempt); err != nil {
+	if snajpagentDurableComposerHead(row) {
+		if _, err := snajpagentSavedComposerIntake(ctx, store, row, attempt); err != nil {
+			return false, err
+		}
+	} else if _, err := snajpagentDurableSavedDirect(ctx, store, row, attempt); err != nil {
 		return false, err
 	}
 	if err := admit(); err != nil {

@@ -1391,6 +1391,834 @@ async function checkProtectedCompletedDeliveryReturn(mount, {scope, inboxScope, 
   }
 }
 
+async function checkProtectedDurableActiveComposer(page, baseURL, slug) {
+  page.setDefaultTimeout(7500);
+  await page.clock.install();
+  let elapsed = 0;
+  const forward = async milliseconds => {
+    elapsed += milliseconds;
+    await page.clock.fastForward(milliseconds);
+  };
+  const threadId = "1".repeat(32), turn = "2".repeat(32);
+  const scope = "e".repeat(64), inboxScope = "3".repeat(64);
+  const steerSelection = "4".repeat(64), queueSelection = "5".repeat(64), plainSelection = "6".repeat(64);
+  let plain;
+  const target = `${baseURL}/${slug}/`, posts = [], lookups = [], drops = [], legacy = [], rows = new Map();
+  const lost = Promise.withResolvers(), lookup = Promise.withResolvers();
+  const lateAdmission = Promise.withResolvers();
+  const omitted = new Set();
+  const deferredIDs = new Set();
+  let olderPlainRead, interruptedDrop, waitingAdmission;
+  let active = false, enabled = true, listed = 0, queueReads = 0, origins, endBeforePost = false;
+  let issueWins = false, denyCollection = false, denyDrop = false;
+  let nativeQueue = [], history = [];
+  const repeated = "Identical queued input";
+  const user = (seq, event, text) => ({itemId: `event/${seq}/${event}`, kind: "userMessage",
+    text, turnId: turn, turnStatus: "completed"});
+  const json = (route, value, headers = {}) => route.fulfill({json: value, headers});
+  await page.route(url => url.href === target, async route => {
+    const response = await route.fetch();
+    const body = await response.text();
+    return route.fulfill({response, body: body.replace(/<meta name="protected-conversation-binding"/,
+      '<meta name="protected-conversation-binding" data-durable-delivery="2"')});
+  });
+  const checkScope = route => assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
+  await page.route("**/thread/page", route => {
+    checkScope(route);
+    return json(route, {threadId, entries: history, status: active ? "active" : "idle", hasOlder: false},
+      origins ? {"X-Workspace-History-Queue-Origins": origins} : {});
+  });
+  await page.route("**/activity", route => {
+    checkScope(route);
+    return json(route, {threadId, observedAtMs: Date.now() + elapsed, currentState: active ? "working" : "idle",
+      currentTurnId: active ? turn : ""}, active ? {
+      "X-Workspace-Steer-Frontier": steerSelection, "X-Workspace-Queue-Frontier": queueSelection,
+    } : {});
+  });
+  await page.route("**/queue", route => {
+    checkScope(route);
+    queueReads++;
+    return json(route, nativeQueue.map(({sequence, ...row}) => row),
+      nativeQueue.length ? {"X-Workspace-Queue-Sequences": nativeQueue.map(row => row.sequence).join(",")} : {});
+  });
+  await page.route("**/queue/mutate", route => {
+    checkScope(route);
+    throw new Error("The browser must not mutate native Queue from a delivery receipt");
+  });
+  await page.route("**/message", route => {
+    checkScope(route);
+    const body = route.request().postDataJSON();
+    legacy.push(body);
+    return route.fulfill({status: 202, headers: {"X-Workspace-Input-Event": "event/57/future_turn_queued"},
+      json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}});
+  });
+  await page.route("**/deliveries{,/**}", async route => {
+    checkScope(route);
+    const req = route.request(), path = new URL(req.url()).pathname;
+    const id = /\/deliveries\/([^/]+)$/.exec(path)?.[1];
+    if (req.method() === "GET" && !id) {
+      listed++;
+      if (denyCollection) return route.fulfill({status:403, json:{code:"delivery_forbidden"}});
+      return json(route, {version:2, scope: inboxScope, modes: enabled ? ["send", "steer", "queue"] : ["send"],
+        canEnqueue:!active, ...(!active ? {selection: plainSelection} : {}),
+        entries:[...(plain ? [plain] : []), ...[...rows.values()].filter(row =>
+          !omitted.has(row.clientUserMessageId) &&
+          (row.clientUserMessageId !== waitingAdmission?.id || waitingAdmission.reopened) &&
+          (row.clientUserMessageId !== posts[0]?.clientUserMessageId || lookup.seen))]});
+    }
+    if (req.method() === "GET") {
+      if (id === plain?.clientUserMessageId) {
+        const reply = plain;
+        const held = olderPlainRead;
+        if (!held || held.started) return json(route, reply);
+        held.started = true;
+        try {
+          await held.release.promise;
+          await json(route, reply);
+        } catch (error) {
+          if (!held.released) throw error;
+          // A fresh collection can cancel the superseded exact lookup.
+        } finally { held.finished.resolve(); }
+        return;
+      }
+      lookups.push(id);
+      if (id === posts[0]?.clientUserMessageId) {
+        await lookup.promise;
+        lookup.seen = true;
+      }
+      const row = rows.get(id);
+      if (row) return json(route, row);
+      assert.ok(deferredIDs.has(id) || id === posts[4]?.clientUserMessageId, "lookup targets only the original saved UUIDs");
+      return route.fulfill({status:404, json:{code:"delivery_not_found"}});
+    }
+    if (req.method() === "DELETE") {
+      drops.push(id);
+      if (denyDrop) return route.fulfill({status:403, json:{code:"delivery_forbidden"}});
+      if (interruptedDrop?.id === id) {
+        const held = interruptedDrop;
+        if (++held.requests === 1) {
+          await held.release.promise;
+          return route.abort();
+        }
+        assert.equal(held.requests, 2, "resume only the original explicit withdrawal");
+        assert.equal(rows.get(id).state, "queued", "the first DELETE did not commit");
+        await held.commit.promise;
+        held.effects++;
+      }
+      const row = {version:2, scope:inboxScope, clientUserMessageId:id, sequence:posts.length + 1,
+        ...rows.get(id), ...(issueWins ? {state:"sent", receipt:{eventKind:"future_turn_queued", eventSequence:34}} :
+          {state:"withdrawn"})};
+      rows.set(id, row);
+      return json(route, row);
+    }
+    assert.equal(req.method(), "POST");
+    const body = req.postDataJSON();
+    if (body.mode === "send") {
+      assert.equal(plain, undefined);
+      assert.equal(body.selection, plainSelection);
+      assert.equal(body.turnId, undefined);
+      assert.equal(body.message, "Earlier plain Send");
+      plain = {version:2, scope:inboxScope, mode:"send", clientUserMessageId:body.clientUserMessageId,
+        state:"queued", sequence:1};
+      return route.fulfill({status:202, json:plain});
+    }
+    assert.deepEqual(body, {version:2, clientUserMessageId: body.clientUserMessageId, message: body.message,
+      selection: body.mode === "steer" ? steerSelection : queueSelection, mode: body.mode,
+      ...(body.mode === "steer" ? {turnId:turn} : {})});
+    assert.ok(!rows.has(body.clientUserMessageId), "the lost acknowledged admission must only be reconciled");
+    posts.push(body);
+    if (endBeforePost) return route.fulfill({status:409, json:{code:"delivery_selection_changed"}});
+    const row = {version:2, scope:inboxScope, mode:body.mode, clientUserMessageId:body.clientUserMessageId,
+      state:"queued", sequence: posts.length + 1};
+    rows.set(row.clientUserMessageId, row);
+    if (posts.length === 1) { await lost.promise; return route.abort(); }
+    if (body.message === waitingAdmission?.text) {
+      waitingAdmission.id = body.clientUserMessageId;
+      await waitingAdmission.release.promise;
+      return route.abort();
+    }
+    if (body.message === "Admission reply after denial") await lateAdmission.promise;
+    return route.fulfill({status:202, json:row});
+  });
+  const status = (index, state, receipt) => {
+    const id = posts[index].clientUserMessageId;
+    rows.set(id, {...rows.get(id), state, ...(receipt ? {receipt} : {})});
+  };
+  const draft = page.locator("#message-form textarea"), queue = page.locator("#queue-list");
+  const pending = queue.locator("[data-portal-delivery]");
+  const savedInboxIDs = () => page.evaluate(() => {
+    const prefix = `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}.`;
+    const key = Object.keys(sessionStorage).find(key => key.startsWith(prefix) && key.endsWith(".delivery-v2"));
+    return JSON.parse(sessionStorage.getItem(key))?.entries.map(entry => entry.id) || [];
+  });
+  const steer = page.getByRole("button", {name:"Steer now", exact:true});
+  const enqueue = page.getByRole("button", {name:"Queue next", exact:true});
+  const refresh = async () => {
+    const current = listed;
+    await forward(300);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect.poll(() => listed).toBeGreaterThan(current);
+  };
+  const click = async (control, value) => {
+    await draft.fill(value);
+    await control.click();
+    await expect(draft).toHaveValue("");
+  };
+  const checkPlainRequeue = async plainCard => {
+    const drop = plainCard.getByRole("button", {name:"Drop message", exact:true});
+    const original = plain;
+    const show = async state => {
+      await expect(plainCard).toHaveAttribute("data-receipt-state", state);
+      if (state === "queued") await expect(drop).toBeEnabled();
+      else await expect(drop).toHaveCount(0);
+    };
+    await draft.fill("Keep the draft during plain Send recovery");
+    plain = {...original, state:"dispatching"};
+    await refresh();
+    await show("dispatching");
+    for (const state of ["queued", "dispatching"]) {
+      olderPlainRead = {release:Promise.withResolvers(), finished:Promise.withResolvers()};
+      for (let i = 0; i < 4 && !olderPlainRead.started; i++) await forward(1_100);
+      await expect.poll(() => olderPlainRead.started).toBe(true);
+      // RetryIntake can restore queued custody after proving nonissue.
+      // The collection retains the same admitted ID and sequence.
+      plain = {...original, state};
+      await refresh();
+      await show(state);
+      olderPlainRead.released = true;
+      olderPlainRead.release.resolve();
+      await olderPlainRead.finished.promise;
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await show(state);
+    }
+    plain = original;
+    await refresh();
+    await show("queued");
+    await expect(draft).toHaveValue("Keep the draft during plain Send recovery");
+    assert.deepEqual(drops, []);
+  };
+  const checkResumedDrop = async (control, mode, waiting = false) => {
+    const text = `${waiting ? "Waiting" : "Acknowledged"} ${mode} withdrawal`;
+    const before = posts.length, beforeDrops = drops.length;
+    if (waiting) waitingAdmission = {text, release:Promise.withResolvers()};
+    await click(control, text);
+    await expect.poll(() => posts.length).toBe(before + 1);
+    const {clientUserMessageId:id} = posts.at(-1);
+    assert.equal(posts.at(-1).mode, mode);
+    const card = pending.filter({hasText:text});
+    await expect(card).toHaveAttribute("data-receipt-state", waiting ? "submitting" : "queued");
+    if (waiting) await expect.poll(savedInboxIDs).toContain(id);
+    else await expect.poll(savedInboxIDs).not.toContain(id);
+    const laterDraft = `Keep the separate draft after ${text}`;
+    await draft.fill(laterDraft);
+    interruptedDrop = {id, requests:0, effects:0, release:Promise.withResolvers(), commit:Promise.withResolvers()};
+    const drop = card.getByRole("button", {name:"Drop message", exact:true});
+    await drop.click();
+    await expect.poll(() => interruptedDrop.requests).toBe(1);
+    assert.equal(rows.get(id).state, "queued");
+    assert.equal(interruptedDrop.effects, 0);
+
+    const reloaded = page.reload();
+    if (waiting) waitingAdmission.reopened = true;
+    await reloaded;
+    waitingAdmission?.release.resolve();
+    interruptedDrop.release.resolve();
+    await forward(1_100);
+    await expect.poll(() => interruptedDrop.requests).toBe(2);
+    if (waiting) {
+      await expect.poll(savedInboxIDs).toContain(id);
+      // Even a click event sent directly to the disabled control must
+      // respect the request owner of the resumed waiting withdrawal.
+      const disabled = await drop.isDisabled();
+      await drop.dispatchEvent("click");
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.deepEqual(drops.slice(beforeDrops), [id, id], "the resumed request and same-ID click must not overlap");
+      assert.equal(disabled, true);
+    } else {
+      assert.ok(!(await savedInboxIDs()).includes(id), "acknowledged Drop does not reinsert the posting row");
+    }
+    assert.equal(posts.length, before + 1, "reload cannot replay the target");
+    interruptedDrop.commit.resolve();
+    await expect.poll(() => rows.get(id).state).toBe("withdrawn");
+    await expect(card.and(queue.locator("[data-receipt-state=queued]"))).toHaveCount(0);
+    await expect.poll(savedInboxIDs).not.toContain(id);
+    await expect(draft).toHaveValue(laterDraft);
+    assert.equal(interruptedDrop.effects, 1);
+    assert.equal(posts.length, before + 1, "reload cannot replay the target");
+    interruptedDrop = null;
+    waitingAdmission = null;
+  };
+  try {
+    await page.goto(target);
+    await expect.poll(() => listed).toBeGreaterThan(0);
+    await draft.fill("Earlier plain Send");
+    await draft.press("Enter");
+    const plainCard = pending.filter({hasText:"Earlier plain Send"});
+    await expect(plainCard).toHaveAttribute("data-receipt-state", "queued");
+    await checkPlainRequeue(plainCard);
+    active = true;
+    // The added idle observations can leave Activity on its idle cadence.
+    await forward(31_000);
+    await refresh();
+    await expect(steer).toBeVisible();
+    await expect.poll(() => queueReads).toBeGreaterThan(0);
+    const before = {listed, queueReads};
+    await click(enqueue, repeated);
+    await expect.poll(() => posts.length).toBe(1);
+    await click(enqueue, repeated);
+    await draft.fill("Steer for the original turn");
+    await draft.press("Enter");
+    await expect(draft).toHaveValue("");
+    await expect(pending).toHaveCount(4);
+    await expect(pending.filter({hasText:"Steer for the original turn"})).toHaveAttribute("data-receipt-state", "waiting");
+    const saved = await page.evaluate(() => {
+      const prefix = `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}.`;
+      const key = Object.keys(sessionStorage).find(key => key.startsWith(prefix) && key.endsWith(".delivery-v2"));
+      return JSON.parse(sessionStorage.getItem(key)).entries;
+    });
+    assert.deepEqual(saved.map(({mode, offer, turn: targetTurn, selection}) => [mode, offer, targetTurn, selection]),
+      [["queue", queueSelection, undefined, undefined], ["queue", queueSelection, undefined, undefined],
+       ["steer", steerSelection, turn, undefined]]);
+    for (const {id} of saved.slice(1)) deferredIDs.add(id);
+    assert.deepEqual({listed, queueReads}, before, "capture uses only the existing refresh cadence");
+    assert.equal(posts.length, 1, "one admission at a time");
+    lost.resolve();
+    await expect(pending.filter({hasText:repeated}).first()).toHaveAttribute("data-receipt-state", "unconfirmed");
+    await draft.fill("Later draft before the first acknowledgement");
+    await page.reload();
+    await expect(draft).toHaveValue("Later draft before the first acknowledgement");
+    await expect(pending.filter({hasText:repeated})).toHaveCount(2);
+    await expect.poll(() => lookups).toEqual([posts[0].clientUserMessageId]);
+    assert.equal(posts.length, 1, "the FIFO waits for exact-ID recovery");
+    lookup.resolve();
+    await expect.poll(() => posts.map(row => row.mode)).toEqual(["queue", "queue", "steer"]);
+    assert.equal(new Set(posts.map(row => row.clientUserMessageId)).size, 3);
+    assert.deepEqual(lookups, saved.map(row => row.id), "lookup precedes first issue for each restored capture");
+    assert.deepEqual([plain, ...rows.values()].map(({mode, sequence}) => [mode, sequence]),
+      [["send", 1], ["queue", 2], ["queue", 3], ["steer", 4]]);
+    assert.equal(plain.state, "queued", "all three new admissions precede release of the plain head");
+    plain = {...plain, state:"sent", receipt:{eventKind:"input_received", eventSequence:19, turnId:turn}};
+
+    // One queued input was edited before its first Queue read. The other
+    // has already been consumed and appears through its original sequence.
+    const queued = sequence => ({eventKind:"future_turn_queued", eventSequence:sequence});
+    status(0, "sent", queued(20));
+    status(1, "sent", queued(24));
+    await draft.fill("Keep the later draft through settlement");
+    await refresh();
+    await expect(pending.filter({hasText:repeated})).toHaveCount(2);
+    nativeQueue = [{id:"8".repeat(64), text:repeated, sequence:"18", editable:true},
+      {id:"9".repeat(64), text:"Edited before first Queue read", sequence:"20", editable:true}];
+    active = false;
+    await forward(5_100);
+    await expect(queue.getByText("Edited before first Queue read", {exact:true})).toBeVisible();
+    await expect(pending.filter({hasText:repeated})).toHaveCount(1);
+    assert.equal(await queue.getByRole("button", {name:"Edit", exact:true}).count(), 2);
+    history = [user(29, "future_turn_edited", "Consumed edited input")];
+    origins = "29:24";
+    await refresh();
+    await expect(page.locator("#transcript .message.user")).toHaveText("Consumed edited input");
+    await expect(pending.filter({hasText:repeated})).toHaveCount(0);
+    const originalSteer = pending.filter({hasText:"Steer for the original turn"});
+    await expect(originalSteer).toHaveAttribute("data-receipt-state", "queued");
+    const originalID = posts[2].clientUserMessageId;
+    assert.ok(!(await savedInboxIDs()).includes(originalID), "the retained text is outside the posting FIFO");
+    await page.reload();
+    await expect(originalSteer).toHaveAttribute("data-receipt-state", "queued");
+    await expect(draft).toHaveValue("Keep the later draft through settlement");
+    const queuedSteer = rows.get(originalID);
+    rows.set(originalID, {...queuedSteer, sequence:40, state:"not_sent"});
+    const crossed = page.waitForResponse(response => response.url().endsWith("/deliveries") && response.status() === 200);
+    await refresh();
+    await (await crossed).finished();
+    await expect(originalSteer).not.toHaveAttribute("data-receipt-state", "not_sent");
+    // Omit the acknowledgement from the bounded list and return only the
+    // original sequence from the scoped exact lookup on a fresh document.
+    omitted.add(originalID);
+    rows.set(originalID, {...queuedSteer, state:"not_sent"});
+    await page.reload();
+    await forward(1_100);
+    await expect.poll(() => lookups).toContain(originalID);
+    await expect(originalSteer).toHaveAttribute("data-receipt-state", "not_sent");
+    await expect(draft).toHaveValue("Keep the later draft through settlement");
+    await draft.fill("");
+    const settledLookups = lookups.filter(id => id === originalID).length;
+    await page.reload();
+    await expect(originalSteer).toHaveCount(1);
+    await expect(originalSteer).toHaveAttribute("data-receipt-state", "not_sent");
+    await expect(draft).toHaveValue("");
+    assert.equal(lookups.filter(id => id === originalID).length, settledLookups, "settled text is restored without reading it again");
+    assert.equal(posts.length, 3, "the ended turn never reissues or retargets");
+
+    // The local echo stays handed off even after disappearance from Queue.
+    nativeQueue = nativeQueue.slice(0,1);
+    await forward(31_000);
+    await refresh();
+    await expect(pending.filter({hasText:repeated})).toHaveCount(0);
+    await expect(queue.getByText(repeated, {exact:true})).toHaveCount(1);
+
+    active = true;
+    await forward(31_000);
+    await click(enqueue, "Exact Drop target");
+    await expect.poll(() => posts.length).toBe(4);
+    const card = pending.filter({hasText:"Exact Drop target"});
+    await expect(card).toHaveAttribute("data-receipt-state","queued");
+    active = false;
+    await forward(5_100);
+    await refresh();
+    issueWins = true;
+    await card.getByRole("button", {name:"Drop message", exact:true}).click();
+    await expect(card).toHaveAttribute("data-receipt-state","sent");
+    await expect(card.getByRole("button", {name:"Drop message", exact:true})).toHaveCount(0);
+    issueWins = false;
+    assert.deepEqual(drops,[posts[3].clientUserMessageId]);
+    assert.deepEqual(legacy,[]);
+
+    // A server-side refusal after authority moves never uses the legacy endpoint.
+    active = true;
+    await forward(31_000);
+    endBeforePost = true;
+    await click(steer, "Offer already stale");
+    await expect.poll(() => posts.length).toBe(5);
+    await refresh();
+    await expect.poll(() => lookups).toContain(posts[4].clientUserMessageId);
+    assert.equal(posts.length, 5, "a missing receipt cannot replay even while the captured offer is still displayed");
+    active = false;
+    await forward(5_100);
+    await refresh();
+    await expect.poll(() => lookups).toContain(posts[4].clientUserMessageId);
+    assert.equal(posts.length, 5, "a missing receipt and an ended offer do not replay");
+    await draft.fill("Keep editing after the stale offer");
+    const stale = pending.filter({hasText:"Offer already stale"});
+    await stale.getByRole("button", {name:"Drop message", exact:true}).click();
+    await expect(stale).toHaveAttribute("data-receipt-state","withdrawn");
+    await expect(draft).toHaveValue("Keep editing after the stale offer");
+    assert.deepEqual(drops,[posts[3].clientUserMessageId, posts[4].clientUserMessageId]);
+    assert.deepEqual(legacy,[]);
+
+    active = true;
+    endBeforePost = false;
+    await forward(31_000);
+    await click(steer, "Steer in the same turn");
+    await expect.poll(() => posts.length).toBe(6);
+    const sameTurnSteer = pending.filter({hasText:"Steer in the same turn"});
+    await expect(sameTurnSteer).toHaveAttribute("data-receipt-state", "queued");
+    const sameTurnID = posts[5].clientUserMessageId;
+    await expect.poll(savedInboxIDs).not.toContain(sameTurnID);
+    status(5, "sent", {eventKind:"steering_added", eventSequence:30, turnId:"b".repeat(32)});
+    await refresh();
+    await expect(sameTurnSteer).toHaveAttribute("data-receipt-state", "queued");
+    status(5, "sent", {eventKind:"steering_added", eventSequence:30, turnId:turn});
+    await refresh();
+    await expect(sameTurnSteer).toHaveAttribute("data-receipt-state", "sent");
+    await page.reload();
+    await expect(sameTurnSteer).toHaveCount(0);
+
+    await click(enqueue, "Queued original before refusal");
+    await expect.poll(() => posts.length).toBe(7);
+    const queuedText = pending.filter({hasText:"Queued original before refusal"});
+    await expect(queuedText).toHaveAttribute("data-receipt-state", "queued");
+    await expect.poll(savedInboxIDs).not.toContain(posts[6].clientUserMessageId);
+    await draft.fill("Independent Queue draft");
+    await page.reload();
+    await expect(queuedText).toHaveAttribute("data-receipt-state", "queued");
+    status(6, "not_sent");
+    await refresh();
+    await expect(queuedText).toHaveAttribute("data-receipt-state", "not_sent");
+    omitted.add(posts[6].clientUserMessageId);
+    await page.reload();
+    await expect(queuedText).toHaveCount(1);
+    await expect(queuedText).toHaveAttribute("data-receipt-state", "not_sent");
+    await expect(draft).toHaveValue("Independent Queue draft");
+
+    await click(steer, "Admission reply after denial");
+    await expect.poll(() => posts.length).toBe(8);
+    const lateID = posts[7].clientUserMessageId;
+    await draft.fill("Keep the draft after denied delivery access");
+    denyCollection = true;
+    const denied = page.waitForResponse(response => response.url().endsWith("/deliveries") && response.status() === 403);
+    await refresh();
+    await (await denied).finished();
+    const late = pending.filter({hasText:"Admission reply after denial"});
+    await expect(late).toHaveCount(0);
+    const acknowledged = page.waitForResponse(response => response.request().method() === "POST" &&
+      response.url().endsWith("/deliveries") && response.status() === 202);
+    lateAdmission.resolve();
+    await (await acknowledged).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.ok((await savedInboxIDs()).includes(lateID), "the retired callback cannot remove the original waiting entry");
+    await expect(late).toHaveCount(0);
+    await expect(draft).toHaveValue("Keep the draft after denied delivery access");
+    assert.equal(posts.length, 8);
+
+    denyCollection = false;
+    await page.reload();
+    await expect(late).toHaveAttribute("data-receipt-state", "queued");
+    await expect(draft).toHaveValue("Keep the draft after denied delivery access");
+    denyDrop = true;
+    const refusedDrop = page.waitForResponse(response => response.request().method() === "DELETE" &&
+      response.url().endsWith(`/deliveries/${lateID}`) && response.status() === 403);
+    await late.getByRole("button", {name:"Drop message", exact:true}).click();
+    await (await refusedDrop).finished();
+    await expect(late).toHaveCount(0);
+    assert.equal(rows.get(lateID).state, "queued");
+    assert.equal(drops.at(-1), lateID);
+    assert.equal(posts.length, 8);
+    denyDrop = false;
+    status(7, "sent", {eventKind:"steering_added", eventSequence:38, turnId:turn});
+    await refresh();
+    await checkResumedDrop(enqueue, "queue");
+    await checkResumedDrop(steer, "steer");
+    await checkResumedDrop(enqueue, "queue", true);
+    await checkResumedDrop(steer, "steer", true);
+    await click(enqueue, "Follower after withdrawals");
+    await expect.poll(() => posts.length).toBe(13);
+    await expect(pending.filter({hasText:"Follower after withdrawals"}))
+      .toHaveAttribute("data-receipt-state", "queued");
+    status(12, "sent", {eventKind:"future_turn_queued", eventSequence:45});
+    await refresh();
+  } finally {
+    lost.resolve();
+    lookup.resolve();
+    lateAdmission.resolve();
+    olderPlainRead?.release.resolve();
+    interruptedDrop?.release.resolve();
+    interruptedDrop?.commit.resolve();
+    waitingAdmission?.release.resolve();
+  }
+
+  enabled = false;
+  active = true;
+  await page.reload();
+  await click(enqueue, "Existing legacy control");
+  await expect.poll(() => legacy.length).toBe(1);
+  assert.equal(legacy[0].delivery, "followUp");
+  assert.equal(legacy[0].retry, false);
+  assert.equal(posts.length, 13);
+}
+
+async function checkComposerDiscoveryOrder(page, baseURL, slug, outcome) {
+  page.setDefaultTimeout(7500);
+  const ended = outcome === "ended", reload = outcome === "reload", steerLegacy = ended || reload;
+  const idleEnded = outcome === "deferred-idle", postedEnded = outcome === "posted-ended";
+  const deferredEnded = outcome === "deferred-ended" || idleEnded;
+  const deferredSteer = deferredEnded || postedEnded;
+  if (!reload) await page.clock.install();
+  let elapsed = 0;
+  const forward = async milliseconds => {
+    elapsed += milliseconds;
+    await page.clock.fastForward(milliseconds);
+  };
+  const threadId = "1".repeat(32);
+  let turn = "2".repeat(32), steerSelection = "4".repeat(64), staleActivity = false, idle = false;
+  const scope = "e".repeat(64), inboxScope = "3".repeat(64), selection = "5".repeat(64);
+  const target = `${baseURL}/${slug}/`;
+  const collection = Promise.withResolvers(), first = Promise.withResolvers(), second = Promise.withResolvers();
+  let collectionReads = 0, activityReads = 0, composerEnabled = true, readOnly = false;
+  const plainSelection = "8".repeat(64), lastDrop = Promise.withResolvers();
+  let earlierId, deferredId, steerId, queuedReply, conflictingReply;
+  const releaseLatePost = Promise.withResolvers();
+  let latePost, tombstone, reopenedDrop = false, withdrawalEffects = 0;
+  const requests = [], drops = [], lookups = [];
+  const checked = route => assert.equal(route.request().headers()["x-workspace-conversation-scope"], scope);
+  await page.route(url => url.href === target, async route => {
+    const response = await route.fetch();
+    const body = await response.text();
+    return route.fulfill({response, body: body.replace(/<meta name="protected-conversation-binding"/,
+      '<meta name="protected-conversation-binding" data-durable-delivery="2"' +
+      (reload ? ' data-send-lookup-renewal' : ''))});
+  });
+  await page.route("**/thread/page", route => {
+    checked(route);
+    return route.fulfill({headers:idle ? {"X-Workspace-Send-Frontier":plainSelection} : {},
+      json:{threadId, entries:[], status:idle ? "idle" : "active", hasOlder:false}});
+  });
+  await page.route("**/activity", route => {
+    checked(route);
+    activityReads++;
+    return route.fulfill({headers:idle ? {} : {"X-Workspace-Steer-Frontier":steerSelection, "X-Workspace-Queue-Frontier":selection},
+      json:{threadId, observedAtMs:Date.now() + elapsed - (staleActivity ? 60_000 : 0),
+        currentState:idle ? "idle" : "working", currentTurnId:idle ? "" : turn}});
+  });
+  await page.route("**/queue", route => route.fulfill({json:[]}));
+  await page.route("**/deliveries{,/**}", async route => {
+    checked(route);
+    const request = route.request(), id = /\/deliveries\/([^/]+)$/.exec(new URL(request.url()).pathname)?.[1];
+    const representation = route.request().headers()["x-workspace-delivery-receipts"];
+    if (request.method() === "GET" && !id) {
+      assert.equal(representation, "queue-sequence");
+      collectionReads++;
+      await collection.promise;
+      return route.fulfill({json:{version:2, scope:inboxScope,
+        modes:readOnly ? [] : composerEnabled ? ["send","queue","steer"] : ["send"], canEnqueue:idle && !readOnly,
+        ...(idle && !readOnly ? {selection:plainSelection} : {}),
+        entries:[conflictingReply, queuedReply].filter(Boolean)}});
+    }
+    assert.equal(representation, undefined);
+    if (request.method() === "GET") {
+      lookups.push(id);
+      if (reopenedDrop && tombstone?.clientUserMessageId === id) return route.fulfill({json:tombstone});
+      if (postedEnded && queuedReply?.mode === "send" && queuedReply.clientUserMessageId === id) {
+        return route.fulfill({json:queuedReply});
+      }
+      return route.fulfill({status:404, json:{code:"delivery_not_found"}});
+    }
+    if (request.method() === "DELETE") {
+      drops.push(id);
+      if (postedEnded && id === steerId) {
+        if (tombstone) return route.fulfill({json:tombstone});
+        tombstone = {version:2, scope:inboxScope, state:"withdrawn", clientUserMessageId:id, sequence:1};
+        withdrawalEffects++;
+        return route.abort();
+      }
+      if (postedEnded && id === deferredId) await lastDrop.promise;
+      return route.fulfill({json:{version:2, scope:inboxScope, state:"withdrawn", clientUserMessageId:id, sequence:1}});
+    }
+    assert.equal(request.method(), "POST");
+    const body = route.request().postDataJSON();
+    requests.push(["inbox", body.message]);
+    if (postedEnded && body.mode === "send") {
+      assert.equal(body.selection, plainSelection);
+      assert.notEqual(body.clientUserMessageId, steerId);
+      assert.notEqual(body.clientUserMessageId, deferredId);
+      queuedReply = {version:2, scope:inboxScope, mode:"send", state:"queued", clientUserMessageId:body.clientUserMessageId, sequence:3};
+      return route.fulfill({status:202, json:queuedReply});
+    }
+    if (postedEnded && body.clientUserMessageId === steerId) {
+      assert.deepEqual(body, {version:2, clientUserMessageId:steerId, message:"Deferred old turn", selection:steerSelection, mode:"steer", turnId:turn});
+      assert.equal(latePost, undefined, "the original admission is never posted again");
+      latePost = releaseLatePost.promise.then(() => tombstone?.clientUserMessageId === body.clientUserMessageId ? tombstone :
+        {version:2, scope:inboxScope, mode:body.mode, state:"queued", clientUserMessageId:body.clientUserMessageId, sequence:1});
+      return route.abort();
+    }
+    assert.equal(body.clientUserMessageId, deferredId);
+    assert.deepEqual(body, {version:2, clientUserMessageId:body.clientUserMessageId,
+      message:"Later click", selection, mode:"queue"});
+    queuedReply = {version:2, scope:inboxScope, mode:"queue", state:"queued", clientUserMessageId:body.clientUserMessageId, sequence:2};
+    return route.fulfill({status:202, json:queuedReply});
+  });
+  await page.route("**/message", async route => {
+    checked(route);
+    const body = route.request().postDataJSON();
+    requests.push([body.retry ? "lookup" : "legacy", body.message]);
+    assert.equal(body.delivery, steerLegacy ? "steer" : "followUp");
+    assert.equal(route.request().headers()["x-workspace-send-frontier"], steerLegacy ? "4".repeat(64) : selection);
+    if (body.message === "Earlier issue") {
+      if (body.retry) assert.equal(body.clientUserMessageId, earlierId);
+      else earlierId = body.clientUserMessageId;
+    }
+    const [barrier, sequence] = body.message === "Earlier issue" && !body.retry ? [first, 20] : [second, 24];
+    await barrier.promise;
+    if (reload && !body.retry) return route.abort();
+    if (ended) return route.fulfill({status:503, json:{code:"message_not_sent", notSent:true, retryable:false}});
+    const kind = steerLegacy ? "steering_added" : "future_turn_queued";
+    return route.fulfill({status:202, headers:{"X-Workspace-Input-Event":`event/${sequence}/${kind}`},
+      json:{clientUserMessageId:body.clientUserMessageId, turnId:steerLegacy ? turn : "", steered:steerLegacy}});
+  });
+  const draft = page.locator("#message-form textarea"), queue = page.getByRole("button",{name:"Queue next",exact:true});
+  const steer = page.getByRole("button",{name:"Steer now",exact:true});
+  const earlier = steerLegacy ? steer : queue;
+  const capture = async (control, text) => { await draft.fill(text); await control.click(); await expect(draft).toHaveValue(""); };
+  const savedInbox = () => page.evaluate(() => {
+    const prefix = `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}.`;
+    const key = Object.keys(sessionStorage).find(key => key.startsWith(prefix) && key.endsWith(".delivery-v2"));
+    return JSON.parse(sessionStorage.getItem(key)).entries;
+  });
+  const earlierRows = page.locator("#queue-list");
+  const updateActivity = async () => {
+    const refreshed = page.waitForResponse(response => response.url().endsWith("/activity"));
+    await forward(5_100);
+    assert.equal((await refreshed).status(), 200);
+  };
+  try {
+    await page.goto(target);
+    await expect.poll(() => collectionReads).toBe(1);
+    await capture(earlier, "Earlier issue");
+    await expect.poll(() => requests).toEqual([["legacy","Earlier issue"]]);
+    if (!reload) {
+      await capture(earlier, "Earlier wait");
+      await expect(earlierRows).toContainText("Earlier wait");
+    }
+    const disclosed = page.waitForResponse(response => response.url().endsWith("/deliveries"));
+    collection.resolve();
+    await (await disclosed).finished();
+    const beforeActivity = activityReads;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect.poll(() => activityReads).toBeGreaterThan(beforeActivity);
+    if (ended) await capture(queue, "Drop before admission");
+    if (deferredSteer) await capture(steer, "Deferred old turn");
+    await capture(queue, "Later click");
+    const later = earlierRows.locator("[data-portal-delivery]").filter({hasText:"Later click"});
+    await expect(later).toHaveCount(1);
+    const saved = await savedInbox();
+    deferredId = saved.at(-1).id;
+    const expired = deferredSteer ? saved[0] : null;
+    if (expired) {
+      assert.equal(expired.message, "Deferred old turn");
+      assert.equal(expired.mode, "steer");
+      assert.equal(expired.turn, turn);
+      steerId = expired.id;
+    }
+    assert.ok(saved.every(entry => entry.deferred === true && (entry === expired || entry.mode === "queue" && entry.offer === selection)));
+    if (deferredEnded) {
+      await draft.fill("Preserved later draft");
+      steerSelection = "7".repeat(64);
+      await updateActivity();
+    }
+    assert.deepEqual(requests,[["legacy","Earlier issue"]]);
+    if (ended) {
+      const drop = earlierRows.locator("[data-portal-delivery]").filter({hasText:"Drop before admission"});
+      await drop.getByRole("button",{name:"Drop message",exact:true}).click();
+      await expect(drop).toHaveAttribute("data-receipt-state", "withdrawn");
+      assert.deepEqual(drops,[saved[0].id]);
+      turn = "6".repeat(32);
+      await forward(5_100);
+      await expect(earlierRows).toContainText("The original turn is no longer active.");
+    }
+    if (reload) {
+      const previous = collectionReads;
+      const reopened = page.reload();
+      await page.waitForEvent("framenavigated");
+      first.resolve();
+      await reopened;
+      assert.equal(await page.evaluate(() => performance.getEntriesByType("navigation")[0]?.type), "reload");
+      await expect.poll(() => collectionReads).toBeGreaterThan(previous);
+      await expect.poll(() => requests).toEqual([["legacy","Earlier issue"],["lookup","Earlier issue"]]);
+      assert.deepEqual(lookups,[]);
+      assert.equal((await savedInbox())[0].id, deferredId);
+      second.resolve();
+      await expect.poll(() => requests).toEqual([["legacy","Earlier issue"],["lookup","Earlier issue"],["inbox","Later click"]]);
+      assert.deepEqual(lookups,[deferredId]);
+      await expect(later).toHaveAttribute("data-receipt-state", "queued");
+      return;
+    }
+    first.resolve();
+    if (ended) {
+      await expect.poll(() => requests).toEqual([["legacy","Earlier issue"],["inbox","Later click"]]);
+      await expect(later).toHaveAttribute("data-receipt-state", "queued");
+      assert.deepEqual(lookups,[]);
+      return;
+    }
+    await expect(earlierRows.locator("[data-receipt-state=accepted]")).toContainText("Earlier issue");
+    await forward(5_100);
+    await expect.poll(() => requests).toEqual([["legacy","Earlier issue"],["legacy","Earlier wait"]]);
+    assert.equal(requests.length, 2, "the newer inbox capture waits through legacy promotion");
+    second.resolve();
+    const old = earlierRows.locator("[data-portal-delivery]").filter({hasText:"Deferred old turn"});
+    if (postedEnded) {
+      await expect.poll(() => requests).toEqual([["legacy","Earlier issue"],["legacy","Earlier wait"],["inbox","Deferred old turn"]]);
+      await expect(old).toHaveAttribute("data-receipt-state", "unconfirmed");
+      assert.equal((await savedInbox())[0].deferred, undefined);
+      turn = "6".repeat(32);
+      const before = lookups.length;
+      await updateActivity();
+      await expect.poll(() => lookups.length).toBeGreaterThan(before);
+      await expect(old).toHaveAttribute("data-receipt-state", "unconfirmed");
+      assert.ok(lookups.every(id => id === steerId));
+      assert.equal(requests.length, 3);
+      assert.deepEqual(drops, []);
+
+      // The aware viewer still recognizes the original local UUIDs when
+      // Composer is disabled and the active offer has been withdrawn.
+      composerEnabled = false;
+      readOnly = true;
+      idle = true;
+      await page.reload();
+      const dropOld = old.getByRole("button", {name:"Drop message", exact:true});
+      const dropLater = later.getByRole("button", {name:"Drop message", exact:true});
+      const dropControls = earlierRows.getByRole("button", {name:"Drop message", exact:true});
+      await expect(dropControls).toHaveCount(2);
+      await expect(dropControls.first()).toBeDisabled();
+      await expect(dropControls.last()).toBeDisabled();
+      readOnly = false;
+      conflictingReply = {version:2, scope:inboxScope, mode:"queue", state:"queued", clientUserMessageId:steerId, sequence:1};
+      await page.reload();
+      await expect(dropLater).toBeEnabled();
+      await expect(dropOld).toBeDisabled();
+      assert.deepEqual(drops, []);
+      conflictingReply = undefined;
+      await page.reload();
+      await expect(dropOld).toBeEnabled();
+      await expect(old).toHaveAttribute("data-receipt-state", "unconfirmed");
+      await expect(later).toHaveAttribute("data-receipt-state", "waiting");
+      await capture(page.getByRole("button", {name:"Send", exact:true}), "Plain Send after withdrawal");
+      await draft.fill("Keep a separate draft after mode withdrawal");
+      assert.deepEqual((await savedInbox()).slice(0, 2).map(row => row.id), [steerId, deferredId]);
+      assert.equal(requests.length, 3);
+
+      await dropOld.click();
+      await expect.poll(() => drops).toEqual([steerId]);
+      await expect(old).toHaveAttribute("data-receipt-state", "withdrawal_unconfirmed");
+      const dropIntent = (await savedInbox()).find(entry => entry.id === steerId);
+      assert.equal(dropIntent?.dropRequested, true);
+      assert.equal(requests.length, 3, "the lost DELETE cannot release the follower");
+      const recovered = page.reload();
+      // The original POST reached the wire before the DELETE. Model its
+      // deferred server admission against the already committed tombstone.
+      reopenedDrop = true;
+      await recovered;
+      releaseLatePost.resolve();
+      assert.deepEqual(await latePost, {version:2, scope:inboxScope, state:"withdrawn", clientUserMessageId:steerId, sequence:1});
+      await expect.poll(async () => (await savedInbox()).map(row => row.id)).not.toContain(steerId);
+      await expect(draft).toHaveValue("Keep a separate draft after mode withdrawal");
+      assert.equal(withdrawalEffects, 1);
+      assert.equal(requests.length, 3, "the later Send still waits behind the deferred Queue");
+      await dropLater.click();
+      await expect.poll(() => drops).toEqual([steerId, deferredId]);
+      assert.equal(requests.length, 3, "a held withdrawal reply does not release the FIFO");
+      lastDrop.resolve();
+      await expect.poll(() => requests).toEqual([
+        ["legacy","Earlier issue"], ["legacy","Earlier wait"], ["inbox","Deferred old turn"],
+        ["inbox","Plain Send after withdrawal"],
+      ]);
+      await expect(earlierRows.locator("[data-receipt-state=queued]")).toContainText("Plain Send after withdrawal");
+      await expect(draft).toHaveValue("Keep a separate draft after mode withdrawal");
+      assert.ok(lookups.every(id => id === steerId || id === deferredId || id === queuedReply.clientUserMessageId));
+      assert.deepEqual(drops, [steerId, deferredId]);
+      return;
+    }
+    if (deferredEnded) {
+      await expect(earlierRows.locator("[data-receipt-state=accepted]").filter({hasText:"Earlier wait"})).toHaveCount(1);
+      await expect(old).toHaveAttribute("data-receipt-state", "waiting");
+      turn = "6".repeat(32);
+      staleActivity = true;
+      await updateActivity();
+      await expect(old).toHaveAttribute("data-receipt-state", "waiting");
+      assert.equal(requests.length, 2);
+      staleActivity = false;
+      idle = idleEnded;
+      if (idle) {
+        const newest = page.waitForResponse(response => response.url().endsWith("/thread/page"));
+        await page.evaluate(() => window.dispatchEvent(new Event("online")));
+        assert.equal((await newest).status(), 200);
+      } else {
+        await updateActivity();
+      }
+      await expect(old).toHaveAttribute("data-receipt-state", "not_sent");
+      if (idle) {
+        assert.equal(requests.length, 2);
+        idle = false;
+        await updateActivity();
+        // Queue continues through its existing scoped collection refresh.
+        for (let n = 0; n < 3 && requests.length === 2; n++) await forward(5_100);
+      }
+      assert.ok((await savedInbox()).every(entry => entry.id !== steerId));
+    }
+    await expect.poll(() => requests).toEqual([["legacy","Earlier issue"],["legacy","Earlier wait"],["inbox","Later click"]]);
+    await expect(later).toHaveAttribute("data-receipt-state", "queued");
+    if (deferredEnded) {
+      await expect(draft).toHaveValue("Preserved later draft");
+      await page.reload();
+      await expect(old).toHaveAttribute("data-receipt-state", "not_sent");
+      await expect(old).toContainText("Deferred old turn");
+      await expect(draft).toHaveValue("Preserved later draft");
+      assert.equal(requests.length, 3);
+      assert.deepEqual(lookups, []);
+      assert.deepEqual(drops, []);
+    }
+  } finally { collection.resolve(); first.resolve(); second.resolve(); lastDrop.resolve(); releaseLatePost.resolve(); }
+}
+
 async function checkProtectedPendingLead(page, baseURL, slug) {
   const threadId = "a".repeat(32);
   let turnId = "b".repeat(32);
@@ -8788,6 +9616,20 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     if (protectedSlug && ["tabs", "tabs-history-hold", "tabs-member-return-hold", "tabs-earlier-history-hold", "tabs-seat-return"].includes(process.argv[4])) {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkProtectedTabRetention(page, baseURL, protectedSlug, process.argv[4]);
+      return;
+    }
+    if (protectedSlug && process.argv[4]?.startsWith("durable-composer-discovery-")) {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      try { await checkComposerDiscoveryOrder(page, baseURL, protectedSlug, process.argv[4].slice("durable-composer-discovery-".length)); }
+      finally { await page.unrouteAll({behavior: "wait"}); await page.close(); }
+      console.log("Mounted legacy Composer waits kept their original route and order");
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "durable-composer-active") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      try { await checkProtectedDurableActiveComposer(page, baseURL, protectedSlug); }
+      finally { await page.unrouteAll({behavior: "wait"}); await page.close(); }
+      console.log("Mounted gated Composer FIFO, exact Queue handoff and legacy fallback passed");
       return;
     }
     if (protectedSlug && process.argv[4]?.startsWith("durable-composer")) {

@@ -29,7 +29,7 @@ type Receipt struct {
 // Submit sends one plain rollout submission with the caller's exact ID. It
 // sends neither a route nor a draft revision, preserving the shared CLI draft.
 func (c *Client) Submit(ctx context.Context, controller Controller, id, text string) (Receipt, error) {
-	return c.submit(ctx, controller, "submit", id, text)
+	return c.submit(ctx, controller, "submit", id, text, nil)
 }
 
 // SubmitPrivate sends one managed initial input with the upload owner's
@@ -43,22 +43,28 @@ func (c *Client) SubmitPrivate(ctx context.Context, controller Controller, id, t
 	}
 	return c.submitAdmission(ctx, controller, "submit", id, turnExpectation{}, map[string]any{
 		"text": text, "private_input": private,
-	})
+	}, nil)
 }
 
 // Queue submits one future rollout input with the caller's exact ID.
 func (c *Client) Queue(ctx context.Context, controller Controller, id, text string) (Receipt, error) {
-	return c.submit(ctx, controller, "queue", id, text)
+	return c.QueueWithFrameCheck(ctx, controller, id, text, nil)
 }
 
-func (c *Client) submit(ctx context.Context, controller Controller, operation, id, text string) (Receipt, error) {
+// QueueWithFrameCheck calls the issuer's gate only after local admission and
+// immediately before the adapter may send its first input frame.
+func (c *Client) QueueWithFrameCheck(ctx context.Context, controller Controller, id, text string, beforeFrame func(context.Context) error) (Receipt, error) {
+	return c.submit(ctx, controller, "queue", id, text, beforeFrame)
+}
+
+func (c *Client) submit(ctx context.Context, controller Controller, operation, id, text string, beforeFrame func(context.Context) error) (Receipt, error) {
 	if !validInput(id, text) {
 		return Receipt{}, ErrInvalidInput
 	}
-	return c.submitAdmission(ctx, controller, operation, id, turnExpectation{}, map[string]any{"text": text})
+	return c.submitAdmission(ctx, controller, operation, id, turnExpectation{}, map[string]any{"text": text}, beforeFrame)
 }
 
-func (c *Client) submitAdmission(ctx context.Context, controller Controller, operation, id string, turn turnExpectation, request map[string]any) (Receipt, error) {
+func (c *Client) submitAdmission(ctx context.Context, controller Controller, operation, id string, turn turnExpectation, request map[string]any, beforeFrame func(context.Context) error) (Receipt, error) {
 	done, err := c.begin(ctx, true)
 	if err != nil {
 		return Receipt{}, err
@@ -72,6 +78,11 @@ func (c *Client) submitAdmission(ctx context.Context, controller Controller, ope
 	}
 	unknown := Receipt{RequestID: id, Status: Unknown}
 	request["type"], request["generation"], request["id"] = operation, c.generation, id
+	if beforeFrame != nil {
+		if err := beforeFrame(ctx); err != nil {
+			return unknown, err
+		}
+	}
 	reply, err := c.sendSubmission(ctx, request, id)
 	if err != nil {
 		return unknown, err

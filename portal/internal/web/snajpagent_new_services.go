@@ -51,6 +51,7 @@ type SnajpagentNewServices struct {
 	// DurableSend requires a serving package and lifecycle paths that
 	// understand retained durable Send intake before admitting any jobs.
 	DurableSend                         bool
+	DurableSendComposer                 bool
 	HostStateRoot, HostHelper, NixStore string
 	AuthDirectory, GatewayProvider      string
 	CheckAuthority                      func(context.Context) error

@@ -991,6 +991,7 @@ type serveOptions struct {
 	clusterProviders                                         clusterProviderValues
 	compatibleServing                                        bool
 	durableSnajpagentSend, initializeSnajpagentIntake        bool
+	durableSnajpagentComposer                                bool
 	pairedCommand                                            bool
 	serving                                                  *portalServingSelection
 }
@@ -1050,6 +1051,7 @@ func newServeFlagSet() (*flag.FlagSet, *serveOptions) {
 	flags.StringVar(&options.transitionLock, "transition-lock", "", "host-wide runtime transition lock")
 	flags.BoolVar(&options.compatibleServing, "compatible-serving", false, "use the installed workspace serving selection")
 	flags.BoolVar(&options.durableSnajpagentSend, "durable-snajpagent-send", false, "enable initialized plain Send intake for the installed paired viewer")
+	flags.BoolVar(&options.durableSnajpagentComposer, "durable-snajpagent-composer", false, "enable lead Steer and Queue intake for a qualified installed pair")
 	flags.BoolVar(&options.initializeSnajpagentIntake, "initialize-snajpagent-intake", false, "initialize the provisioned paired viewer intake and exit")
 	flags.StringVar(&options.codexSocket, "codex-socket", codex.DefaultSocket(), "Codex App Server Unix socket")
 	flags.StringVar(&options.codexVersion, "codex-version", "", "Codex client version used by attached terminal sessions")
@@ -1090,6 +1092,9 @@ func serve(args []string) error {
 	}
 	if flags.NArg() != 0 {
 		return errors.New("serve accepts no positional arguments")
+	}
+	if options.durableSnajpagentComposer && (!options.durableSnajpagentSend || options.initializeSnajpagentIntake) {
+		return errors.New("durable Composer requires durable Send serving without intake initialization")
 	}
 	if options.userStateRoot == "" || options.packageRoot == "" || options.workspaceName == "" || options.registrationMarker == "" {
 		return errors.New("serve requires --user-state-root, --package-root, --workspace-name and --registration-marker")
@@ -1213,6 +1218,7 @@ func serve(args []string) error {
 		// Startup opens and verifies the provisioned schema before enabling
 		// the dispatcher. It never invokes the explicit initializer.
 		snajpagentNew.DurableSend = true
+		snajpagentNew.DurableSendComposer = options.durableSnajpagentComposer
 	}
 	installed, catalogErr := agentteams.LoadInstalled(options.packageRoot)
 	var monitorExecutable string

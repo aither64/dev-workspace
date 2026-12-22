@@ -7,7 +7,7 @@
   <meta name="style-nonce" content="{{.StyleNonce}}">
   {{if .ProtectedContinuity}}<meta name="protected-conversation-binding" content="{{.ProtectedContinuity}}" data-scope="{{.ConversationScope}}"{{if .ProtectedOriginalPrevious}} data-original-previous-primary{{end}}{{if .ProtectedSendLookupRenewal}} data-send-lookup-renewal{{end}}{{if .ProtectedDurableDelivery}} data-durable-delivery="2"{{end}}{{if .ProtectedDeliverySelection}} data-delivery-selection="{{.ProtectedDeliverySelection}}"{{end}}{{if .ProtectedReadSteps}} data-protected-read-steps="1"{{end}}>{{end}}
   <title>{{.Session.Slug}} · Workspace</title>
-  {{if or .ProtectedLead .HasConversation}}<link rel="modulepreload" href="/codex/assets/conversation.js?v=54">{{end}}
+  {{if or .ProtectedLead .HasConversation}}<link rel="modulepreload" href="/codex/assets/conversation.js?v=55">{{end}}
   {{if and .HasConversation (eq .SessionBackend "codex") (not .ProtectedLead) (not .LifecycleOnly)}}
   <link rel="modulepreload" href="/static/codex-providers.js?v=14">
   <link rel="modulepreload" href="/static/reset-credits.js?v=1">
@@ -309,7 +309,7 @@
   {{template "session-goal-dialog" .}}
   {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
   {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
-  <script src="/static/app.js?v=1734" defer></script>
+  <script src="/static/app.js?v=1735" defer></script>
   {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>

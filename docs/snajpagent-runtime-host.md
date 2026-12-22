@@ -422,6 +422,24 @@ HTTP requests and the worker under the site's guarded transition. Verify
 that zero deliveries remain outstanding under the stopped serving fence.
 Restore the compatible viewer if that check cannot be verified.
 
+For a qualified installed viewer and writer pair, the portal supports
+`--durable-snajpagent-composer` alongside `--durable-snajpagent-send` after
+the intake store has been initialized. Enable it through a compatible
+selected host wrapper that passes both options to the portal. The
+protected lead needs a fresh action offer. Admission saves the request
+behind earlier deliveries. Steer applies only to its original turn and
+Queue keeps its native enqueue behavior.
+
+After enabling durable Steer or Queue, keep a viewer and lifecycle
+commands that can read their saved outcomes and pre-frame refusals.
+Keep the browser SDK that understands Queue creation sequence receipts.
+These readers are required after the inbox drains.
+
+Before disabling a mode, verify that the inbox has drained under the
+same serving fence. Select a compatible portal with that mode disabled.
+Preserve the inbox and its receipts. The portal returns a compatible list
+to older tabs. A lookup by exact ID still returns the original receipt.
+
 Some retained Team leads lack a protected history record for a long turn. To
 display those turns, the paired reader needs independent evidence of the original
 login revision and running owner. Keep the owner and revision digests in the

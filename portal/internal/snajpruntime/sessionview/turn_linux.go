@@ -53,24 +53,30 @@ type TurnReceipt struct {
 // Steer sends text to the exact active turn using the bound controller. The
 // native owner compares the turn at admission, regardless of cached state.
 func (c *Client) Steer(ctx context.Context, controller Controller, target TurnRequest, text string) (TurnReceipt, error) {
+	return c.SteerWithFrameCheck(ctx, controller, target, text, nil)
+}
+
+// SteerWithFrameCheck applies the issuer's gate immediately before possible
+// input on the exact native turn, after the adapter's local checks.
+func (c *Client) SteerWithFrameCheck(ctx context.Context, controller Controller, target TurnRequest, text string, beforeFrame func(context.Context) error) (TurnReceipt, error) {
 	if !validInput(target.RequestID, text) || len(text) > maxSteerBytes || strings.Trim(text, " \t\r\n") == "" ||
 		(strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "//")) {
 		return TurnReceipt{}, ErrInvalidInput
 	}
-	return c.submitTurn(ctx, controller, target, TurnSteer, map[string]any{"turn_id": target.TurnID, "text": text})
+	return c.submitTurn(ctx, controller, target, TurnSteer, map[string]any{"turn_id": target.TurnID, "text": text}, beforeFrame)
 }
 
 // CancelTurn requests cancellation intent for the exact active turn using
 // the bound controller. It does not claim that a turn stopped or pause a goal.
 func (c *Client) CancelTurn(ctx context.Context, controller Controller, target TurnRequest) (TurnReceipt, error) {
-	return c.submitTurn(ctx, controller, target, TurnCancel, map[string]any{"turn_id": target.TurnID})
+	return c.submitTurn(ctx, controller, target, TurnCancel, map[string]any{"turn_id": target.TurnID}, nil)
 }
 
-func (c *Client) submitTurn(ctx context.Context, controller Controller, target TurnRequest, op TurnOperation, request map[string]any) (TurnReceipt, error) {
+func (c *Client) submitTurn(ctx context.Context, controller Controller, target TurnRequest, op TurnOperation, request map[string]any, beforeFrame func(context.Context) error) (TurnReceipt, error) {
 	if err := c.checkTurn(target, op); err != nil {
 		return TurnReceipt{}, err
 	}
-	receipt, err := c.submitAdmission(ctx, controller, string(op), target.RequestID, turnExpectation{target.TurnID, op}, request)
+	receipt, err := c.submitAdmission(ctx, controller, string(op), target.RequestID, turnExpectation{target.TurnID, op}, request, beforeFrame)
 	return TurnReceipt{target, op, receipt}, err
 }
 

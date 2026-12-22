@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,17 +30,44 @@ import (
 )
 
 func TestSnajpagentCompletedFullNewRemoval(t *testing.T) {
+	testCompletedFullNewRemoval(t, false, []inputdelivery.ManagedIntakeMode{inputdelivery.ManagedIntakeSend, inputdelivery.ManagedIntakeSend})
+}
+
+func TestSnajpagentDurableComposerCompletedFullNewRemoval(t *testing.T) {
+	testCompletedFullNewRemoval(t, true, []inputdelivery.ManagedIntakeMode{
+		inputdelivery.ManagedIntakeSteer, inputdelivery.ManagedIntakeQueue, inputdelivery.ManagedIntakeSend,
+	})
+}
+
+func testCompletedFullNewRemoval(t *testing.T, composer bool, modes []inputdelivery.ManagedIntakeMode) {
+	t.Helper()
 	for _, replace := range []bool{false, true} {
 		t.Run(fmt.Sprintf("replacement=%t", replace), func(t *testing.T) {
 			f, receipt, original, roster, dest := fullNewLeadRetirementFixture(t)
 			ctx := t.Context()
 			ref := dest.Handle.Conversation
+			var browserScope string
+			if composer {
+				installed := f.server.config.SnajpagentNew
+				installed.DurableSendComposer = true
+				installed.PairedWriter.AllowsDirectReadmission = true
+				f.server.snajpagentHistory.services.protected.turns = true
+				landing := f.mountedRequest(t, "/"+ref.Session.Slug+"/", "", nil)
+				grant, _ := f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
+				if landing.Code != http.StatusOK || grant == nil {
+					t.Fatalf("retirement landing did not bind original scope: %d", landing.Code)
+				}
+				browserScope = grant.scope
+			}
 			key := inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation}
 			var rows []inputdelivery.ManagedIntake
 			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
-				for i, mode := range []inputdelivery.ManagedIntakeMode{inputdelivery.ManagedIntakeSend, inputdelivery.ManagedIntakeSend} {
+				for i, mode := range modes {
 					key.ID = fmt.Sprintf("dddddddd-0000-4000-8000-%012x", i+1)
 					request := inputdelivery.ManagedIntakeRequest{Mode: mode, Message: directHTTPText, SelectionSHA256: planDigest("original offer")}
+					if mode == inputdelivery.ManagedIntakeSteer {
+						request.TurnID = strings.Repeat("a", 32)
+					}
 					row, err := store.AdmitIntake(ctx, key, dest, request, context.Context.Err)
 					if err != nil {
 						return err
@@ -131,6 +159,15 @@ func TestSnajpagentCompletedFullNewRemoval(t *testing.T) {
 				}
 				return nil
 			})
+			if composer {
+				path := "/codex/conversations/" + ref.Session.Slug + "/deliveries"
+				for _, suffix := range []string{"", "/" + rows[0].Key.ID} {
+					w := f.mountedRequest(t, path+suffix, browserScope, nil)
+					if w.Code < 400 || strings.Contains(w.Body.String(), rows[0].Key.ID) {
+						t.Errorf("removed conversation exposed an inbox receipt: HTTP %d %s", w.Code, w.Body)
+					}
+				}
+			}
 			if f.connects.Load() != 0 {
 				t.Fatal("retirement contacted native")
 			}

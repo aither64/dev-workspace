@@ -1695,6 +1695,13 @@ func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
 }
 
 func TestSnajpagentIntakeRetirementRequiresTerminalArchive(t *testing.T) {
+	for _, mode := range []inputdelivery.ManagedIntakeMode{inputdelivery.ManagedIntakeSend, inputdelivery.ManagedIntakeSteer, inputdelivery.ManagedIntakeQueue} {
+		t.Run(string(mode), func(t *testing.T) { checkSnajpagentIntakeRetirementRequiresTerminalArchive(t, mode) })
+	}
+}
+
+func checkSnajpagentIntakeRetirementRequiresTerminalArchive(t *testing.T, mode inputdelivery.ManagedIntakeMode) {
+	t.Helper()
 	ctx := t.Context()
 	peer := newSnajpagentCompositionPeer()
 	peer.launchAppStorePath = "/nix/store/" + strings.Repeat("a", 32) + "-fixture"
@@ -1716,9 +1723,11 @@ func TestSnajpagentIntakeRetirementRequiresTerminalArchive(t *testing.T) {
 		BindingRevision: f.lead.Binding.Revision, DeletionEpoch: f.admitted.DeletionHistorySHA256, OwnerInstance: f.lead.Owner.InstanceID,
 		SettingsSHA256: planDigest("fixture settings"), PolicySHA256: planDigest("fixture policy"),
 	}
-	row, err := store.AdmitIntake(ctx, key, dest, inputdelivery.ManagedIntakeRequest{
-		Mode: inputdelivery.ManagedIntakeSend, Message: "fixture Send", SelectionSHA256: planDigest("fixture selection"),
-	}, func(ctx context.Context) error { return ctx.Err() })
+	request := inputdelivery.ManagedIntakeRequest{Mode: mode, Message: "fixture Send", SelectionSHA256: planDigest("fixture selection")}
+	if mode == inputdelivery.ManagedIntakeSteer {
+		request.TurnID = strings.Repeat("a", 32)
+	}
+	row, err := store.AdmitIntake(ctx, key, dest, request, context.Context.Err)
 	if err != nil {
 		t.Fatal(err)
 	}
