@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -154,6 +155,112 @@ func TestProtectedStopBorrowedCustodyRechecksAdmission(t *testing.T) {
 			} else if !errors.Is(err, stop.ErrHeld) || op.retire != (mode == "changed origin") ||
 				(op.withdraw != 0) != (mode == "authority withdrawn") || (recoveryChecks == 1) != (mode == "recovery denied") {
 				t.Fatalf("failed custody = %v, retire %t, withdraw %d, recovery checks %d", err, op.retire, op.withdraw, recoveryChecks)
+			}
+		})
+	}
+}
+
+// Keep dispatch observable without adding another native Stop fixture.
+type stopDispatchFunc func(context.Context, backend.Identity) (backend.StopResult, error)
+
+func (f stopDispatchFunc) Stop(ctx context.Context, id backend.Identity) (backend.StopResult, error) {
+	return f(ctx, id)
+}
+
+func TestProtectedStopHTTPDestinationWait(t *testing.T) {
+	for _, mode := range []string{"slow custody", "busy destination", "canceled custody"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			f.reopenPaired(t, GatewayTurnsWrite)
+			s := f.server
+			services := s.snajpagentHistory.services.protected
+			services.turns = true
+			services.admitStop = func(ctx context.Context, _ SnajpagentReceiptScope, _ sessionlaunch.LeadCustody, _ snajpagentFrontierSelection) error {
+				return ctx.Err()
+			}
+			scope := f.directLanding(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if mode == "busy destination" {
+				release, err := s.lockSnajpagentDeliveryConversation(ctx, f.audience.handle.Conversation, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release()
+			}
+			checkPair, checked := services.checkPair, false
+			services.checkPair = func(ctx context.Context) error {
+				if !checked {
+					checked = true
+					switch mode {
+					case "slow custody":
+						select {
+						case <-time.After(300 * time.Millisecond):
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					case "canceled custody":
+						cancel()
+					}
+				}
+				return checkPair(ctx)
+			}
+			resolveCalls, stopCalls := 0, 0
+			handler, err := conversation.NewBackendHandler(conversation.BackendOptions{
+				AllowedOrigins: []string{f.config.BaseURL}, BasePath: "/codex",
+				Resolver: conversation.BackendResolverFunc(func(ctx context.Context, req conversation.ResolveRequest) (conversation.BackendTarget, error) {
+					resolveCalls++
+					target, err := s.resolveSnajpagentHistory(ctx, req)
+					if err != nil {
+						return target, err
+					}
+					op := target.Operations.Stop.(*snajpagentWebStop)
+					target.Operations.Stop = stopDispatchFunc(func(ctx context.Context, id backend.Identity) (backend.StopResult, error) {
+						stopCalls++
+						if !op.held || id != op.identity || ctx.Err() != nil || op.ctx.Err() != nil {
+							t.Fatal("Stop dispatched without the verified, locked target")
+						}
+						return backend.StopResult{GoalPaused: true, Interrupted: true, Idle: true}, nil
+					})
+					return target, nil
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			slug := f.audience.receipt.Slug
+			requestURL := f.config.BaseURL + "/codex/conversations/" + slug + "/interrupt"
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, requestURL, strings.NewReader("{}"))
+			req.Header.Set("Origin", f.config.BaseURL)
+			req.Header.Set(snajpagentConversationScopeHeader, scope)
+			req.Header.Set(snajpagentStopFrontierHeader, strings.Repeat("a", 32))
+			w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+			var aborted bool
+			func() {
+				defer func() {
+					if err := recover(); err == http.ErrAbortHandler {
+						aborted = true
+					} else if err != nil {
+						panic(err)
+					}
+				}()
+				if !s.dispatchSnajpagentHistory(w, req, s.snajpagentHistory.protectedHandler(handler), slug, "", "interrupt") {
+					t.Fatal("protected Stop did not reach its mounted route")
+				}
+			}()
+			if mode == "canceled custody" {
+				if !checked || resolveCalls != 1 || !aborted || stopCalls != 0 || w.Body.Len() != 0 {
+					t.Fatal("canceled Stop did not abort publication with zero dispatches")
+				}
+				return
+			}
+			wantStatus, wantCalls := http.StatusNotFound, 0
+			if mode == "slow custody" {
+				wantStatus, wantCalls = http.StatusAccepted, 1
+			}
+			if !checked || aborted || resolveCalls != 1 || w.Code != wantStatus || stopCalls != wantCalls {
+				t.Fatalf("Stop HTTP = %d, resolver calls %d, dispatched %d, custody checked %t; want HTTP %d and %d dispatches",
+					w.Code, resolveCalls, stopCalls, checked, wantStatus, wantCalls)
 			}
 		})
 	}

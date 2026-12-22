@@ -125,6 +125,7 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 		return s.checkSnajpagentHistoryAuthority(ctx, op.transition, false)
 	}
 	slugLock, err := session.LockExistingRuntimeSharedContext(wait, s.config.AuthorityDir, slug)
+	stopWaiting()
 	if err != nil {
 		return target, err
 	}
@@ -138,6 +139,8 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 	ref := grant.audience.handle.Conversation
 	op.target = stop.Target{Execution: grant.audience.handle, OriginalRoot: op.lead.custody.Owner.SessionID,
 		BindingRevision: op.lead.originalBinding.Revision, Owner: op.lead.custody.Owner}
+	// Custody can outlast the initial lock wait. Bound just destination acquisition here.
+	destinationWait, stopDestination := context.WithTimeout(ctx, 200*time.Millisecond)
 	var onContention func()
 	if installed := s.config.SnajpagentNew; installed != nil && installed.DurableSend {
 		var triedPriority bool
@@ -148,17 +151,17 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 			}
 		}()
 		onContention = func() {
-			if !triedPriority && wait.Err() == nil && s.snajpagentPlainSendPriority.hasYieldableWorker(op.target.Execution) {
+			if !triedPriority && destinationWait.Err() == nil && s.snajpagentPlainSendPriority.hasYieldableWorker(op.target.Execution) {
 				triedPriority = true
-				releasePriority = op.prioritizePlainSend(wait)
+				releasePriority = op.prioritizePlainSend(destinationWait)
 			}
 		}
 	}
-	unlockDestination, err = op.lead.lockDeliveryDestinationOnContention(wait, s, ref, onContention)
+	unlockDestination, err = op.lead.lockDeliveryDestinationOnContention(destinationWait, s, ref, onContention)
+	stopDestination()
 	if err != nil {
 		return target, err
 	}
-	stopWaiting()
 	op.fresh, _, _, err = observeSnajpagentHistoryOwner(ctx, runtime.services.protected.host, op.lead.custody)
 	if err != nil {
 		return target, err
