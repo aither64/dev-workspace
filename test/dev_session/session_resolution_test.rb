@@ -4,6 +4,43 @@ require_relative '../support/dev_session_test_case'
 require 'timeout'
 
 class DevSessionTest < Minitest::Test
+  def test_tasks_check_every_commit_message_and_addition
+    with_workspace do |workspace|
+      output = StringIO.new
+      runner = runner_for(workspace, out: output)
+      create_bare_repo(workspace, 'project')
+      path = File.join(workspace, 'source-project')
+      git = ['git', '-C', path]
+      rev = -> { git_capture_success(*git, 'rev-parse', 'HEAD').strip }
+      reference = "DEV-#{42}"
+      commit = lambda do |text, message|
+        File.binwrite(File.join(path, 'README.md'), text)
+        Tempfile.create('message') do |file|
+          file.write(message)
+          file.close
+          assert_git_success(*git, 'commit', '-a', '-F', file.path)
+        end
+        rev.call
+      end
+      base = rev.call
+      File.write(File.join(path, '.gitattributes'), "README.md -diff\n")
+      assert_git_success(*git, 'add', '.gitattributes')
+      first = commit.call("++private #{reference}\n", 'add text')
+      last = commit.call("X#{reference} #{reference}b\n", "remove it\n\npeer/#{reference}")
+      assert_raises(DevSession::Error) { runner.check_task_refs(path, base, last) }
+      assert_includes output.string, "#{first} addition #{reference}"
+      assert_includes output.string, "#{last} message #{reference}"
+      refute_includes output.string, 'private'
+      refute_includes output.string, "#{last} addition"
+      clean = commit.call("ordinary text\n", 'publish')
+      runner.check_task_refs(path, last, clean)
+      assert_includes output.string, "No task references in #{last}..#{clean}"
+      assert_raises(DevSession::Error) { runner.check_task_refs(path, clean, first) }
+      assert_raises(DevSession::Error) { runner.check_task_refs(path, 'master', clean) }
+      assert_raises(DevSession::Error) { runner.check_task_refs(path, base, 'f' * 40) }
+    end
+  end
+
   def test_tasks_keep_session_origin_for_peer_reads
     with_workspace do |workspace|
       output = StringIO.new
