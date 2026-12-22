@@ -401,6 +401,14 @@ cursor out of parked seats and saved reading positions. A fresh ordinary
 History response replaces the earlier rows and cursor together.
 Older clients continue to receive ordinary History responses or refusals.
 
+On the original H writer, a fresh stepped Newest can use the protected turns
+reader when the launch login changed and the exact idle cut is fully covered.
+The viewer checks the original launch, source files and settled delivery
+proofs before choosing strict. An opted-in Earlier result keeps precedence.
+An existing public selection keeps its lane. A gap or a changed proof holds
+the request. A successful strict page has ordinary strict cursors and carries
+no Send offer from this read.
+
 A qualified retained reader can also verify the predecessor of one
 unchanged older Direct with no receipt. The predecessor must equal the
 sealed prefix or be a verified batch end between that prefix and the

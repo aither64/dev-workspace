@@ -45,14 +45,15 @@ func (p EarlierHistory) Recheck(ctx context.Context) error {
 	if p.pin == nil || p.pin.RecheckFiles(ctx) != nil {
 		return ErrSourceLost
 	}
-	index, err := earlierHistoryIndex(p.pin)
+	index, err := SampleProtectedHistoryIndex(p.pin)
 	if err != nil || index != p.index {
 		return ErrSourceLost
 	}
 	return ctx.Err()
 }
 
-func earlierHistoryIndex(pin *ownerlaunch.JournalPin) (unix.Stat_t, error) {
+// SampleProtectedHistoryIndex binds the named private index to a pinned journal.
+func SampleProtectedHistoryIndex(pin *ownerlaunch.JournalPin) (unix.Stat_t, error) {
 	dir, journal, err := pin.EvidenceFiles()
 	var stat unix.Stat_t
 	if err != nil {
@@ -86,7 +87,7 @@ func (p *HelperPool) EarlierTurnsSource(ctx context.Context, admission Protected
 	defer probe.Close()
 	h := probe.source
 	h.key.mode, h.member.earlier = "earlier", true
-	index, err := earlierHistoryIndex(admission.Pin)
+	index, err := SampleProtectedHistoryIndex(admission.Pin)
 	if err != nil {
 		return EarlierHistory{}, nil, err
 	}

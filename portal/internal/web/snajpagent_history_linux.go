@@ -2176,6 +2176,7 @@ type snajpagentHistoryTransport struct {
 	detailsBudget    *snajpagentDetailsWriteBudget
 	stageBody        bool
 	checkBodyFirst   bool
+	afterFlush       func(context.Context) error
 	detailsTerminal  bool
 	single           bool
 	status           int
@@ -2421,6 +2422,9 @@ func (w *snajpagentHistoryTransport) finish() {
 		// Completing the body can make the proxy close this connection.
 		// Keep the verified timing after local flush even if cleanup aborts.
 		w.rememberTiming()
+	}
+	if w.afterFlush != nil && w.afterFlush(w.deadline.ctx) != nil {
+		w.abort()
 	}
 	if w.deadline.end(true) != nil {
 		w.abort()
@@ -2831,6 +2835,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
 	var lead *snajpagentHistoryLead
 	var unpin, unlockPublication, unlockDestination, closePublicStore, closeEarlierStore func()
+	var renewal snajpagentLeadRenewal
 	var publicProjection, publicClipped bool
 	var publicReader snajpagentPublicHistoryReader
 	var publicFiles snajpagentPublicHistoryFiles
@@ -2858,6 +2863,9 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 			}
 			if closeEarlierStore != nil {
 				closeEarlierStore()
+			}
+			if renewal.close != nil {
+				renewal.close()
 			}
 			if unlockDestination != nil {
 				unlockDestination()
@@ -2940,10 +2948,6 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 	}
 	readSteps := mounted && paging && services.turns && services.historyReadSteps(readerExecutable)
 	earlierCtx := ctx
-	ctx, step, err = beginSnajpagentReadStep(ctx, grant, readStep, "lead-history", selector, readSteps)
-	if err != nil {
-		return target, err
-	}
 	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: custody.Spec.Worker.WorkingDirectory, Generation: audience.handle.Generation}
 	source := pinned.source
@@ -2956,6 +2960,33 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 	}
 	if planPage != nil {
 		source = planPage
+	}
+	selectedReader := grant.publicReader.Load()
+	canRecover := readSteps && readStep != "" && selector == "" && selectedReader == nil &&
+		!pinned.active && !pinned.state.Active && pinned.state.ActiveTurnID == "" && pinned.idlePin != nil &&
+		pinned.observe != nil && continuity == nil && lead.fork == nil &&
+		s.prefersSnajpagentPrimaryLeadDisplay(lead, planPage) &&
+		s.isSnajpagentLeadRenewalWriter(custody.Spec.Descriptor.AppStorePath)
+	beginRenewal := func() (context.Context, *history.ReadStep, error) {
+		proof, err := s.bindSnajpagentLeadRenewal(earlierCtx, grant, lead, pinned, executable, readerExecutable)
+		if err != nil || proof.check == nil {
+			return earlierCtx, nil, err
+		}
+		renewal = proof
+		return beginSnajpagentReadStep(earlierCtx, grant, readStep, "lead-history-renewal",
+			proof.selector+strconv.FormatBool(acceptEarlier), true)
+	}
+	ctx, step, err = beginSnajpagentReadStep(earlierCtx, grant, readStep, "lead-history", selector, readSteps)
+	if err != nil {
+		if !canRecover || !errors.Is(err, history.ErrReadStepDenied) {
+			return target, err
+		}
+		// A renewal continuation has its own private scope. Re-admit it
+		// against the same witness and cut before resuming the strict child.
+		ctx, step, err = beginRenewal()
+		if err != nil || step == nil || step.Lane() != history.ReadStepStrict {
+			return target, sessionlaunch.ErrHeld
+		}
 	}
 	var annotated *snajpagentAttachmentHistorySource
 	if paging && services.turns {
@@ -2987,7 +3018,17 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 			s.presentSnajpagentHistory(page)
 			transport.Header().Set(snajpagentHistoryMarkdownHeader, "1")
 		}}
-	selectedReader := grant.publicReader.Load()
+	if canRecover && readStep == "1" {
+		historyPage.beginRenewal = func() error {
+			recoveryCtx, recoveryStep, err := beginRenewal()
+			if err == nil && recoveryStep != nil {
+				ctx, step = recoveryCtx, recoveryStep
+				historyPage.ctx, historyPage.step, historyPage.strictRenewal = ctx, step, true
+			}
+			return err
+		}
+	}
+	historyPage.strictRenewal = renewal.check != nil
 	if acceptEarlier && mounted && paging && services.turns && continuity == nil &&
 		(step == nil || step.Lane() == 0 || step.Lane() == history.ReadStepEarlier) {
 		historyPage.readEarlier = func(cursor backend.HistoryCursor) (backend.TranscriptPage, bool, error) {
@@ -3111,7 +3152,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 			return sessionlaunch.ErrHeld
 		}
 		currentGroup, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
-		if err != nil || currentGroup != group || pinned.recheck(ctx) != nil {
+		if err != nil || currentGroup != group || renewal.check == nil && pinned.recheck(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		reader, err := services.openReader(ctx, executable)
@@ -3119,6 +3160,12 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 			return sessionlaunch.ErrHeld
 		}
 		selected := grant.publicReader.Load()
+		if renewal.check != nil {
+			if selected != nil {
+				return sessionlaunch.ErrHeld
+			}
+			return renewal.check(ctx)
+		}
 		if !publicProjection {
 			if selected != selectedReader && selected != snajpagentStrictHistorySelection {
 				return sessionlaunch.ErrHeld
@@ -3146,6 +3193,16 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug, re
 		return &backend.ReadProgress{Continuation: progress.Continuation}
 	}
 	historyPage.publish = func(newest bool, page *backend.TranscriptPage) error {
+		if renewal.check != nil {
+			runtime.publication.RLock()
+			if !newest || checkReadStep(ctx) != nil || renewal.attach(annotated.rows, page) != nil || transport.boundJSON(ctx) != nil {
+				runtime.publication.RUnlock()
+				return sessionlaunch.ErrHeld
+			}
+			unlockPublication = runtime.publication.RUnlock
+			bindSnajpagentLeadRenewalPublication(transport, grant, checkReadStep)
+			return nil
+		}
 		lagged := step != nil && step.Cut() != (history.Watermark{}) && step.Cut() != pinned.bound
 		var queueOrigins string
 		if annotated != nil && !publicProjection {
@@ -3763,6 +3820,8 @@ type snajpagentProtectedHistoryPage struct {
 	preferPublic     bool
 	tryPublicNewest  bool
 	strictFallback   bool
+	beginRenewal     func() error
+	strictRenewal    bool
 }
 
 func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backend.Identity, cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
@@ -3792,6 +3851,11 @@ func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backen
 	if p.step != nil && p.step.Lane() == history.ReadStepEarlier {
 		return backend.TranscriptPage{}, history.ErrReadStepDenied
 	}
+	if cursor == "" && p.beginRenewal != nil {
+		if err := p.beginRenewal(); err != nil {
+			return backend.TranscriptPage{}, err
+		}
+	}
 	var page backend.TranscriptPage
 	var err error
 	var lane history.ReadStepLane
@@ -3799,6 +3863,11 @@ func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backen
 		lane = p.step.Lane()
 	}
 	switch {
+	case p.strictRenewal:
+		if cursor != "" || lane != 0 && lane != history.ReadStepStrict {
+			return backend.TranscriptPage{}, history.ErrReadStepDenied
+		}
+		page, err = p.Reader.ReadPage(p.ctx, id, "")
 	case lane == history.ReadStepDisplay:
 		if p.readPublic == nil {
 			return backend.TranscriptPage{}, history.ErrReadStepDenied

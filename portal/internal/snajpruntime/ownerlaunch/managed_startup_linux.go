@@ -49,6 +49,11 @@ type managedStartupRecord struct {
 	AuthRevision string                      `json:"auth_revision"`
 }
 
+// SourceFiles returns the private witness and writer-lock identities for continuation binding.
+func (w ManagedStartupWitness) SourceFiles() [2]JournalFileID {
+	return [2]JournalFileID{w.file, w.lock}
+}
+
 func (pin *JournalPin) ReadManagedStartupWitness(initialSequence uint64) (ManagedStartupWitness, error) {
 	return pin.readManagedStartupWitness(initialSequence, sessionview.StartupAnchor{})
 }
