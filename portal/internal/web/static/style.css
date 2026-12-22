@@ -356,6 +356,11 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 #goal-details dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
 @media (max-width: 480px) { #goal-details > div { grid-template-columns: minmax(0, 1fr); } }
 #goal-dialog .goal-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Blocker is the first detail in the shared Goal directory. Let the dialog body scroll it. */
+#goal-dialog .codex-goal-entry-details > div:first-child > dd.goal-text {
+  max-block-size: none;
+  overflow: visible;
+}
 #goal-dialog .dialog-actions { flex-wrap: wrap; }
 .chat-actions > div { display: flex; gap: .55rem; }
 .chat-actions .composer-actions, .chat-actions .composer-controls { display: flex; align-items: center; gap: .55rem; }

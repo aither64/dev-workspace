@@ -1774,7 +1774,8 @@ async function checkExpandedGoalLayout(browser, expect, viewport) {
   const firstPage = [set(first), set(second)];
   const nextPage = [set(second, "active", "2"), set(first)];
   const fieldRequests = [], pages = [], posts = [];
-  const firstBlocker = "Fixture review stopped the first goal. " + "The full first reason stays readable. ".repeat(35);
+  const firstBlocker = "Fixture review stopped the first goal.\n" +
+    "Keep this literal <b> text wrapped. ".repeat(35) + "unbroken".repeat(20);
   const secondBlocker = "Fixture review stopped the second goal. " + "The full second reason stays readable. ".repeat(35);
   const waitFor = "Wait for the operator’s fixture decision. " + "Keep the whole waiting note. ".repeat(35);
   const held = new Map();
@@ -1796,6 +1797,20 @@ async function checkExpandedGoalLayout(browser, expect, viewport) {
   };
   const literal = text => dialog.getByText(text, {exact: true});
   const visibleExact = text => expect(literal(text)).toBeVisible();
+  const blocker = entries.locator(".codex-goal-entry-details > div")
+    .filter({has: page.getByText("Blocker", {exact: true})}).locator("dd");
+  const fullReason = async (reason, text) => {
+    await expect(reason).toBeVisible();
+    assert.equal(await reason.textContent(), text);
+    const layout = await reason.evaluate(node => ({
+      height: node.clientHeight,
+      fits: node.scrollHeight <= node.clientHeight + 1 && node.scrollWidth <= node.clientWidth + 1,
+      literal: node.childElementCount === 0,
+    }));
+    assert.ok(layout.fits, "the entire Blocker fits without internal scrolling");
+    assert.ok(layout.literal, "the Blocker remains literal text");
+    return layout.height;
+  };
   const inBody = (locator, whole = true) => expect.poll(() => locator.evaluate((node, whole) => {
     const body = node.closest(".codex-goal-scrollport").getBoundingClientRect();
     const rect = node.getBoundingClientRect();
@@ -1897,10 +1912,16 @@ async function checkExpandedGoalLayout(browser, expect, viewport) {
     await expect.poll(() => fieldRequests.length).toBe(4);
     assert.deepEqual(fieldRequests.slice(2).map(({id, field}) => fieldKey(id, field)).sort(),
       [fieldKey(first, "blocker"), fieldKey(second, "blocker")]);
+    const loadingHeight = await blocker.first().evaluate(node => node.clientHeight);
     await release(second, "blocker", secondBlocker);
-    await visibleExact(secondBlocker);
+    await expect(blocker.last()).toHaveText(secondBlocker);
+    await fullReason(blocker.last(), secondBlocker);
     await release(first, "blocker", firstBlocker);
-    await visibleExact(firstBlocker);
+    await expect(blocker.first()).toHaveText(firstBlocker);
+    const firstHeight = await fullReason(blocker.first(), firstBlocker);
+    assert.ok(firstHeight > loadingHeight, "the Blocker grows when its read settles");
+    // A taller first row can move the second row outside the scrollport.
+    await entries.last().getByRole("heading", {name: "Goal 2"}).scrollIntoViewIfNeeded();
     await expect.poll(() => fieldRequests.length).toBe(6);
     const waiting = dialog.locator("dt:visible").filter({hasText: /^Waiting for$/});
     await expect(waiting).toHaveCount(2);
@@ -1909,7 +1930,18 @@ async function checkExpandedGoalLayout(browser, expect, viewport) {
     if (!mobile) {
       await release(second, "wait_for", waitFor);
       await visibleExact(waitFor);
+      assert.ok(await literal(waitFor).evaluate(node => node.scrollHeight > node.clientHeight));
     }
+    await blocker.first().focus();
+    await page.setViewportSize({width: mobile ? 1100 : 360, height: viewport.height});
+    const resizedHeight = await fullReason(blocker.first(), firstBlocker);
+    assert.ok(mobile ? resizedHeight < firstHeight : resizedHeight > firstHeight,
+      "wrapped Blocker height follows the available width");
+    await expect(blocker.first()).toBeFocused();
+    await footerIsSeparate();
+    await page.setViewportSize(viewport);
+    assert.equal(await fullReason(blocker.first(), firstBlocker), firstHeight);
+    await body.evaluate(node => { node.scrollTop = 0; });
 
     // Block a refresh while the old Working sample expires. On mobile the
     // second optional field stays pending through all three Activity states.
@@ -1950,10 +1982,7 @@ async function checkExpandedGoalLayout(browser, expect, viewport) {
     if (!mobile) {
       assert.equal(await body.evaluate(node => node.scrollTop), 0);
       await inBody(resume.first());
-      await inBody(resume.last());
-      await inBody(literal(firstBlocker), false);
-      await inBody(literal(secondBlocker), false);
-      await inBody(literal(waitFor), false);
+      await inBody(blocker.first(), false);
     }
     const scrollRange = await body.evaluate(node => node.scrollHeight - node.clientHeight);
     if (mobile) assert.ok(scrollRange > 0, "mobile Goals must have a scrollable body");
@@ -1976,13 +2005,11 @@ async function checkExpandedGoalLayout(browser, expect, viewport) {
     await expect(resume.first()).toBeFocused();
     await inBody(resume.first());
 
-    const secondReason = literal(secondBlocker);
+    const secondReason = blocker.last();
     await secondReason.focus();
     await expect(secondReason).toBeFocused();
-    assert.equal(await secondReason.evaluate(node => node.scrollHeight > node.clientHeight), true);
-    await inBody(secondReason);
-    await secondReason.press("ArrowDown");
-    await expect.poll(() => secondReason.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+    await fullReason(secondReason, secondBlocker);
+    await footerIsSeparate();
     await resume.last().focus();
     await inBody(resume.last());
     if (mobile) await resume.last().tap();
