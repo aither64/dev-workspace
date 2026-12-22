@@ -287,10 +287,11 @@ func TestSnajpagentEnrollmentAllowsBoundedSlowObservation(t *testing.T) {
 	}
 	for _, entry := range []string{"one-shot", "pinned"} {
 		t.Run(entry, func(t *testing.T) {
-			t.Parallel()
 			dir := enrollmentFixtureDirectory(t)
 			invocations := filepath.Join(t.TempDir(), "invocations")
 			helper := writeEnrollmentHelper(t, fmt.Sprintf("printf 'observed\\n' >> %q\n%q 2.2\nprintf 'enrollment-v1 expired\\n'", invocations, sleep))
+			// Close both fixture scripts before either subtest can fork.
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			checks := 0
