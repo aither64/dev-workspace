@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
 func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
@@ -117,5 +119,62 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	goalModuleVersion, err := strconv.Atoi(goalModuleURLs[0][1])
 	if err != nil || goalModuleVersion <= 13 {
 		t.Fatalf("Goals reuses cached predecessor identity: %s", goalModuleURLs[0][0])
+	}
+}
+
+func TestSessionCodexControlPreloads(t *testing.T) {
+	server := newTestServer(t)
+	app, err := assets.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		backend   string
+		chat      bool
+		protected bool
+		lifecycle bool
+		want      int
+	}{
+		{name: "Codex", backend: "codex", chat: true, want: 1},
+		{name: "protected", backend: "snajpagent", chat: true, protected: true},
+		{name: "Pi", backend: "pi", chat: true},
+		{name: "Codex without chat", backend: "codex"},
+		{name: "lifecycle only", backend: "codex", chat: true, lifecycle: true},
+		{name: "unspecified backend", chat: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			server.render(response, "session", pageData{
+				Session:        &session.Summary{Manifest: session.Manifest{Slug: "example"}},
+				SessionBackend: tc.backend, HasConversation: tc.chat,
+				ProtectedLead: tc.protected, LifecycleOnly: tc.lifecycle,
+			})
+			if response.Code != http.StatusOK {
+				t.Fatal(response.Code)
+			}
+			head, _, ok := strings.Cut(response.Body.String(), "</head>")
+			if !ok {
+				t.Fatal("missing session head")
+			}
+			for _, path := range []string{"/static/codex-providers.js", "/static/reset-credits.js"} {
+				suffix := regexp.QuoteMeta(path) + `[?]v=[0-9]+`
+				imports := regexp.MustCompile(`import\("(`+suffix+`)"\)`).FindAllStringSubmatch(string(app), -1)
+				if len(imports) == 0 {
+					t.Fatalf("app.js does not import %s", path)
+				}
+				hints := regexp.MustCompile(`<link rel="modulepreload" href="(`+suffix+`)">`).FindAllStringSubmatch(head, -1)
+				if len(hints) != tc.want {
+					t.Fatalf("expected %d hints for %s, got %d", tc.want, path, len(hints))
+				}
+				for _, hint := range hints {
+					for _, imported := range imports {
+						if hint[1] != imported[1] {
+							t.Fatalf("hint %s does not match import %s", hint[1], imported[1])
+						}
+					}
+				}
+			}
+		})
 	}
 }

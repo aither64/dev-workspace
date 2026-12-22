@@ -8,6 +8,10 @@
   {{if .ProtectedContinuity}}<meta name="protected-conversation-binding" content="{{.ProtectedContinuity}}" data-scope="{{.ConversationScope}}"{{if .ProtectedOriginalPrevious}} data-original-previous-primary{{end}}{{if .ProtectedSendLookupRenewal}} data-send-lookup-renewal{{end}}{{if .ProtectedDurableDelivery}} data-durable-delivery="2"{{end}}{{if .ProtectedDeliverySelection}} data-delivery-selection="{{.ProtectedDeliverySelection}}"{{end}}{{if .ProtectedReadSteps}} data-protected-read-steps="1"{{end}}>{{end}}
   <title>{{.Session.Slug}} · Workspace</title>
   {{if or .ProtectedLead .HasConversation}}<link rel="modulepreload" href="/codex/assets/conversation.js?v=53">{{end}}
+  {{if and .HasConversation (eq .SessionBackend "codex") (not .ProtectedLead) (not .LifecycleOnly)}}
+  <link rel="modulepreload" href="/static/codex-providers.js?v=14">
+  <link rel="modulepreload" href="/static/reset-credits.js?v=1">
+  {{end}}
   <link rel="stylesheet" href="/codex/assets/conversation.css?v=16">
   <link rel="stylesheet" href="/static/style.css?v=159">
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
