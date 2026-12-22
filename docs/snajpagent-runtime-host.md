@@ -403,11 +403,12 @@ Older clients continue to receive ordinary History responses or refusals.
 
 On the original H writer, a fresh stepped Newest can use the protected turns
 reader when the launch login changed and the exact idle cut is fully covered.
-The viewer checks the original launch, source files and settled delivery
-proofs before choosing strict. An opted-in Earlier result keeps precedence.
-An existing public selection keeps its lane. A gap or a changed proof holds
-the request. A successful strict page has ordinary strict cursors and carries
-no Send offer from this read.
+The viewer checks the original launch, source files, settled delivery proofs
+and absence of queued intake for that lead before choosing strict. An opted-in
+Earlier result keeps precedence. An existing public selection keeps its lane.
+A gap or a changed proof before body publication holds the request. The final
+check selects strict before any rows are written. A successful strict page has
+ordinary strict cursors and carries no Send offer from this read.
 
 A qualified retained reader can also verify the predecessor of one
 unchanged older Direct with no receipt. The predecessor must equal the

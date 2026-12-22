@@ -199,6 +199,10 @@ func readSnajpagentLeadRenewalDeliveries(ctx context.Context, lead *snajpagentHi
 	if err != nil || limit.bound != bound || limit.pending {
 		return digest, nil, nil, sessionlaunch.ErrHeld
 	}
+	key := inputdelivery.ManagedIntakeKey{Session: ref.Session, Member: ref.Member, Conversation: ref.Incarnation}
+	if outstanding, err := store.HasRecipientIntakeWork(ctx, key); err != nil || outstanding {
+		return digest, nil, nil, sessionlaunch.ErrHeld
+	}
 	copy(digest[:], hash.Sum(nil))
 	return digest, inputs, attached, ctx.Err()
 }
@@ -218,17 +222,19 @@ func (renewal snajpagentLeadRenewal) attach(rows []history.Row, page *backend.Tr
 	return renewal.files.attach(page)
 }
 
-// Release the staged body only after the final pre-body proof. Remember the
-// strict selection after the guarded flush and never overwrite another lane.
+// Claim strict at the last authority check, while the opening brace is the
+// only byte that may have left. A competing public choice can win before this
+// point. After it, public selection cannot replace strict, even on an I/O error.
 func bindSnajpagentLeadRenewalPublication(transport *snajpagentHistoryTransport, grant *snajpagentHistoryGrant,
 	check func(context.Context) error,
 ) {
 	transport.stageBody, transport.checkBodyFirst = true, true
 	transport.Header().Set(snajpagentPublicHistoryHeader, snajpagentStrictHistoryVersion)
-	transport.checkPublication = check
-	transport.afterFlush = func(ctx context.Context) error {
-		if check(ctx) != nil || ctx.Err() != nil || transport.status != http.StatusOK ||
-			!grant.publicReader.CompareAndSwap(nil, snajpagentStrictHistorySelection) {
+	transport.checkPublication = func(ctx context.Context) error {
+		if check(ctx) != nil || ctx.Err() != nil || transport.status != http.StatusOK {
+			return sessionlaunch.ErrHeld
+		}
+		if transport.wrote && !grant.publicReader.CompareAndSwap(nil, snajpagentStrictHistorySelection) {
 			return sessionlaunch.ErrHeld
 		}
 		return nil

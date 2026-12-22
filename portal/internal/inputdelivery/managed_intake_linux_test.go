@@ -155,6 +155,51 @@ func TestManagedIntakeExplicitSchemaDedupAndFIFO(t *testing.T) {
 	}
 }
 
+func TestManagedRecipientIntakeWork(t *testing.T) {
+	root, scope, owner := provisionManagedV2(t)
+	ctx := t.Context()
+	reader, err := OpenProvisionedManaged(ctx, root, scope, testGate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close(context.Background())
+	key, destination, request := intakeFixture(scope.Workspace, 1)
+	check := func(store *ManagedStore, key ManagedIntakeKey, want bool) {
+		t.Helper()
+		if got, err := store.HasRecipientIntakeWork(ctx, key); err != nil || got != want {
+			t.Fatalf("recipient outstanding = %t, %v; want %t", got, err, want)
+		}
+	}
+	check(reader, key, false)
+	legacy, err := CreateManaged(ctx, t.TempDir(), scope.Workspace, testGate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close(context.Background())
+	check(legacy, key, false)
+	if err := owner.InitializeIntake(ctx); err != nil {
+		t.Fatal(err)
+	}
+	row, err := owner.AdmitIntake(ctx, key, destination, request, intakeAllow)
+	if err != nil || row.State != ManagedIntakeQueued || !row.Head || row.Attempt != 0 || row.Native != nil {
+		t.Fatalf("queued unissued head: %v", err)
+	}
+	check(reader, key, true)
+	other := key
+	other.Member = "implementer0"
+	check(reader, other, false)
+	other = key
+	other.Conversation = strings.Repeat("d", 64)
+	check(reader, other, false)
+	if stored, err := owner.LoadIntake(ctx, key); err != nil || !reflect.DeepEqual(stored, row) {
+		t.Fatal("passive recipient check changed the queued row", err)
+	}
+	if dropped, err := owner.DropIntake(ctx, key, destination, intakeAllow); err != nil || dropped.State != ManagedIntakeDropped {
+		t.Fatal("could not seed terminal control", err)
+	}
+	check(reader, key, false)
+}
+
 func TestManagedIntakeLegacyAndPrePostDrop(t *testing.T) {
 	root, scope, owner := provisionManagedV2(t)
 	ctx := t.Context()

@@ -2176,7 +2176,6 @@ type snajpagentHistoryTransport struct {
 	detailsBudget    *snajpagentDetailsWriteBudget
 	stageBody        bool
 	checkBodyFirst   bool
-	afterFlush       func(context.Context) error
 	detailsTerminal  bool
 	single           bool
 	status           int
@@ -2422,9 +2421,6 @@ func (w *snajpagentHistoryTransport) finish() {
 		// Completing the body can make the proxy close this connection.
 		// Keep the verified timing after local flush even if cleanup aborts.
 		w.rememberTiming()
-	}
-	if w.afterFlush != nil && w.afterFlush(w.deadline.ctx) != nil {
-		w.abort()
 	}
 	if w.deadline.end(true) != nil {
 		w.abort()
