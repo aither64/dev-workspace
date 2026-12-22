@@ -2132,6 +2132,7 @@ module DevWorkspaceHost
       case intake_mode
       when :initialize then arguments << '--initialize-snajpagent-intake'
       when :enabled then arguments << '--durable-snajpagent-send'
+      when :composer then arguments.concat(%w[--durable-snajpagent-send --durable-snajpagent-composer])
       end
       workspace.fetch('developmentClusterProviders').each do |provider_id|
         provider = catalog.cluster_providers.fetch(provider_id)
@@ -2375,6 +2376,7 @@ module DevWorkspaceHost
                     when [] then nil
                     when ['--initialize-snajpagent-intake'] then :initialize
                     when ['--durable-snajpagent-send'] then :enabled
+                    when %w[--durable-snajpagent-send --durable-snajpagent-composer] then :composer
                     else raise Error, 'invalid selected portal serving options'
                     end
       if intake_mode && !(declaration['freshManagedNew'] && declaration.key?('primaryPackage') && previous_root)
